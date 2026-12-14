@@ -41,6 +41,8 @@ export interface ChainStageOutcome {
 export interface RequestChain {
   traceId: number;
   parentTraceId?: number;
+  transactionId?: number;
+  trigger?: InteractionTrace['trigger'];
   mainRequestId?: number;
   field?: string;
   version: { photoEpoch?: number; recipeRevision?: number; geometryRevision?: number };
@@ -187,6 +189,7 @@ export function buildRequestChain(trace: Readonly<InteractionTrace>): RequestCha
 
   push(span('input.queue', trace.tInputEventMs, trace.tInputMs));
   push(span('input.dispatch', trace.tInputMs ?? trace.tClickMs, trace.tStrategyMs));
+  push(span('viewport.queue', trace.tViewportQueuedMs, trace.tViewportDequeuedMs));
   push(span('ipc.wall', trace.tIpcStartMs, trace.tIpcEndMs));
   push(span('present.reactCommit', trace.tIpcEndMs, trace.tReactCommitMs));
   push(span('present.glDraw', trace.tReactCommitMs, trace.tGlDrawMs));
@@ -244,6 +247,8 @@ export function buildRequestChain(trace: Readonly<InteractionTrace>): RequestCha
   return {
     traceId: trace.traceId,
     parentTraceId: trace.parentTraceId,
+    transactionId: trace.transactionId,
+    trigger: trace.trigger,
     mainRequestId: trace.mainProcess?.requestId,
     field: trace.field,
     version: { photoEpoch: trace.photoEpoch, recipeRevision: trace.recipeRevision, geometryRevision: trace.geometryRevision },

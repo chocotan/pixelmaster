@@ -14,7 +14,8 @@ export const sha256 = (bytes) => createHash('sha256').update(bytes).digest('hex'
 export const acceptanceCatalogSourceSHA = sha256(fs.readFileSync(fileURLToPath(import.meta.url)));
 export const featureId = ({ tab, parent, featureKey }) => `${tab}/${parent}/${featureKey}`;
 export const pendingStates = () => ({ function: 'pending', visual: 'pending', performance: 'pending' });
-const schemaFiles = ['controls', 'portraitSchema', 'facialPresets'].map((name) => `electron/src/schema/${name}.ts`);
+const schemaFiles = ['controls', 'portraitSchema', 'facialPresets', 'portrait/shape', 'portrait/skin']
+  .map((name) => `electron/src/schema/${name}.ts`);
 const uiFiles = [
   'ResetSlider', 'HslGrid', 'CurveEditor', 'CameraProfilePanel', 'inspector/InspectorCommon',
   'inspector/PortraitTab', 'inspector/AdjustTab', 'inspector/AdjustDetailAndEffects',
@@ -86,7 +87,7 @@ function jsxSliders(relative, tab, fallbackByKey) {
 
 export function buildCatalog() {
   const c = loadSchema(schemaFiles[0]);
-  const p = loadSchema(schemaFiles[1]);
+  const p = { ...loadSchema(schemaFiles[1]), ...loadSchema(schemaFiles[3]), ...loadSchema(schemaFiles[4]) };
   const facial = loadSchema(schemaFiles[2]);
   const entries = [];
   const add = (item) => {
@@ -97,7 +98,7 @@ export function buildCatalog() {
     return entry;
   };
   const presets = { skinPreset: p.SKIN_TONE_PRESETS, hairColorPreset: p.HAIR_COLOR_PRESETS, eyelightPreset: p.EYELIGHT_PRESETS };
-  function portrait(controls, section, parent, prerequisites = [], faceTab = null) {
+  function portrait(controls, section, parent, prerequisites = [], faceTab = null, sourcePath = schemaFiles[1]) {
     for (const ctrl of controls) {
       const isPreset = Boolean(presets[ctrl.kind] || ctrl.kind === 'makeupSwatch');
       const entry = add({ tab: 'portrait', parent, section, faceTab, featureKey: ctrl.key,
@@ -105,18 +106,19 @@ export function buildCatalog() {
         schemaKind: ctrl.kind, kind: isPreset ? 'preset' : ctrl.kind === 'switch' ? 'switch' : 'slider',
         min: ctrl.min ?? 0, max: ctrl.max ?? 100, step: ctrl.step ?? 1, defaultValue: ctrl.defaultValue ?? 0,
         choices: isPreset ? Array.from(ctrl.swatches ?? presets[ctrl.kind], ({ id, label }) => ({ value: id, label })) : undefined,
-        prerequisites, presence: 'ui_declared_unverified', source: { path: schemaFiles[1] },
+        prerequisites, presence: 'ui_declared_unverified', source: { path: sourcePath },
       });
       if (ctrl.children) {
         const activation = { featureKey: ctrl.key, parent, kind: entry.kind, value: isPreset ? 1 : 50 };
-        portrait(ctrl.children, section, ctrl.key, [...prerequisites, activation], faceTab);
+        portrait(ctrl.children, section, ctrl.key, [...prerequisites, activation], faceTab, sourcePath);
       }
     }
   }
   for (const section of [...p.PORTRAIT_SECTIONS_TOP, ...p.PORTRAIT_SECTIONS_BOTTOM]) {
-    for (const group of section.subGroups) portrait(group.controls, section.title, section.id);
+    const sourcePath = p.PORTRAIT_SECTIONS_TOP.includes(section) ? schemaFiles[4] : schemaFiles[1];
+    for (const group of section.subGroups) portrait(group.controls, section.title, section.id, [], null, sourcePath);
   }
-  for (const tab of p.FACE_RESHAPE_TABS) portrait(tab.controls, '面部重塑', `reshape:${tab.id}`, [], tab.id);
+  for (const tab of p.FACE_RESHAPE_TABS) portrait(tab.controls, '面部重塑', `reshape:${tab.id}`, [], tab.id, schemaFiles[3]);
   add({ tab: 'portrait', parent: 'reshape', section: '面部重塑', featureKey: 'facialPreset', label: '脸型预设', kind: 'preset',
     choices: Array.from(facial.FACIAL_PRESETS, ({ id, label }) => ({ value: id, label })), prerequisites: [], presence: 'ui_declared_unverified' });
   add({ tab: 'portrait', parent: 'reshape', section: '面部重塑', featureKey: 'facialPresetStrength', label: '预设程度', kind: 'slider',

@@ -25,7 +25,7 @@ impl TypedRenderCommand for RegionCommand {
         if stage == CommandStage::Prepare {
             let started = Instant::now();
             let params = session.prepare_materialized_recipe(recipe, self.neutral)?;
-            session.render_timings.prepare_ms = started.elapsed().as_secs_f64() * 1000.0;
+            session.diagnostics.timings.prepare_ms = started.elapsed().as_secs_f64() * 1000.0;
             let (fw, fh) = session.engine.as_ref().context("renderer unavailable")?.output_size(&backend_params(session,
                 &retouch::native_params(&params, session.config.retouch_models_dir.as_deref())))?;
             let ox = self.origin[0].min(fw.saturating_sub(1));
@@ -51,10 +51,10 @@ impl TypedRenderCommand for RegionCommand {
         let raster = self.raster.as_mut().context("region not prepared")?;
         if stage == CommandStage::Publish {
             session.record_request_cache_timings();
-            if session.render_timings.cache_status.is_empty() { session.render_timings.cache_status = "miss".into(); }
+            if session.diagnostics.timings.cache_status.is_empty() { session.diagnostics.timings.cache_status = "miss".into(); }
             let f = raster.frame.as_ref().unwrap();
-            session.render_timings.output_width = Some(f.width);
-            session.render_timings.output_height = Some(f.height);
+            session.diagnostics.timings.output_width = Some(f.width);
+            session.diagnostics.timings.output_height = Some(f.height);
             return Ok(command_completed("RegionOutput"));
         }
         let state = raster.execute(stage, session, recipe)?;
@@ -78,7 +78,7 @@ impl TypedRenderCommand for RegionCommand {
         let origin = [raster.rect[0], raster.rect[1]];
         let full = raster.full;
         let f = raster.finish(session)?;
-        let mut timings = session.render_timings.clone();
+        let mut timings = session.diagnostics.timings.clone();
         timings.total_native_ms = self.started.elapsed().as_secs_f64() * 1000.0;
         Ok(RegionFrame { origin_x: origin[0], origin_y: origin[1], width: self.logical[0], height: self.logical[1],
             pixel_width: f.width, pixel_height: f.height, full_width: full[0], full_height: full[1],
@@ -103,14 +103,28 @@ struct RegionRaster {
     interactive: bool,
     manual: bool,
     retouch: bool,
+    scaled: bool,
     frame: Option<pm_engine::Frame>,
 }
 impl RegionRaster {
     fn new(session: &Session, params: AdjustParams, full: [u32; 2], rect: [u32; 4], neutral: bool,
         interactive: bool, manual: bool) -> Self {
+        Self::new_inner(session, params, full, rect, neutral, interactive, manual, false)
+    }
+    fn new_scaled(session: &Session, params: AdjustParams, full: [u32; 2], rect: [u32; 4], neutral: bool,
+        interactive: bool, manual: bool) -> Self {
+        Self::new_inner(session, params, full, rect, neutral, interactive, manual, true)
+    }
+    #[allow(clippy::too_many_arguments)]
+    fn new_inner(session: &Session, params: AdjustParams, full: [u32; 2], rect: [u32; 4], neutral: bool,
+        interactive: bool, manual: bool, scaled: bool) -> Self {
         let [ox, oy, w, h] = rect;
         let retouch = !neutral && retouch::enabled_with_dir(&params, session.config.retouch_models_dir.as_deref());
-        let (cw, ch) = region_caps(retouch);
+        let (cw, ch) = if scaled {
+            (pm_render_contract::MAX_PREVIEW_WIDTH, pm_render_contract::MAX_PREVIEW_HEIGHT)
+        } else {
+            region_caps(retouch)
+        };
         // A bounded output tile may span a larger source window; caps only limit extra padding.
         let (cw, ch) = (cw.max(w), ch.max(h));
         let (l, t, r, b) = if !neutral && manual {
@@ -119,7 +133,7 @@ impl RegionRaster {
         let (fx, fy) = (ox - l, oy - t);
         let fetch = [fx, fy, ((ox + w + r).min(full[0]) - fx).clamp(1, cw),
             ((oy + h + b).min(full[1]) - fy).clamp(1, ch)];
-        Self { params, full, rect, fetch, neutral, interactive, manual, retouch, frame: None }
+        Self { params, full, rect, fetch, neutral, interactive, manual, retouch, scaled, frame: None }
     }
 }
 impl TypedRenderCommand for RegionRaster {
@@ -128,9 +142,23 @@ impl TypedRenderCommand for RegionRaster {
         let [fx, fy, fw, fh] = self.fetch;
         match stage {
             CommandStage::Render => {
-                self.frame = Some(if self.retouch {
+                self.frame = Some(if self.scaled && self.retouch {
+                    session.render_retouch_scaled_region_with_mode(
+                        recipe,
+                        &self.params,
+                        self.full,
+                        [fx, fy, fw, fh],
+                        self.interactive,
+                    )?
+                } else if self.retouch {
                     session.render_retouch_models_with_mode(recipe, &self.params,
                         retouch::View::Region { x: fx, y: fy, width: fw, height: fh }, self.interactive)?
+                } else if self.scaled {
+                    let native = retouch::native_params(&self.params, session.config.retouch_models_dir.as_deref());
+                    let hp = backend_params(session, &masks::strip_halide_vertical_stretch_if_pose(session.doc.analysis.as_deref(), &native));
+                    run_with_renderer_retry(session, &hp, |engine| {
+                        engine.render_scaled_region_rgba(self.full[0], self.full[1], fx, fy, fw, fh, &hp)
+                    })?
                 } else {
                     let native = retouch::native_params(&self.params, session.config.retouch_models_dir.as_deref());
                     let hp = backend_params(session, &masks::strip_halide_vertical_stretch_if_pose(session.doc.analysis.as_deref(), &native));
@@ -195,12 +223,36 @@ impl Session {
     pub(crate) fn render_viewport_source_slice(&mut self, recipe: &Recipe, params: &AdjustParams, full_width: u32,
         full_height: u32, src_x: u32, src_y: u32, src_w: u32, src_h: u32, out_w: u32, out_h: u32,
         neutral: bool, interactive: bool, manual: bool) -> Result<pm_engine::Frame> {
+        let can_scaled = (out_w < src_w || out_h < src_h)
+            && self.engine.as_ref().is_some_and(|e| e.supports_scaled_region())
+            && pm_render_contract::RenderExtent::preview(out_w, out_h).is_ok();
+        if can_scaled {
+            let sx = out_w as f64 / src_w.max(1) as f64;
+            let sy = out_h as f64 / src_h.max(1) as f64;
+            let scaled_fw = ((full_width as f64 * sx).round() as u32).clamp(out_w, full_width);
+            let scaled_fh = ((full_height as f64 * sy).round() as u32).clamp(out_h, full_height);
+            let scaled_ox = ((src_x as f64 * sx).round() as u32).min(scaled_fw - out_w);
+            let scaled_oy = ((src_y as f64 * sy).round() as u32).min(scaled_fh - out_h);
+            if scaled_fw < full_width || scaled_fh < full_height {
+                let command = RegionRaster::new_scaled(
+                    self,
+                    params.clone(),
+                    [scaled_fw, scaled_fh],
+                    [scaled_ox, scaled_oy, out_w, out_h],
+                    neutral,
+                    interactive,
+                    manual,
+                );
+                let registry = self.materials.registry.clone();
+                return registry.execute_fragment(self, recipe, command);
+            }
+        }
         let mut frame = self.render_source_region_core(recipe, params, full_width, full_height, src_x, src_y, src_w, src_h,
             neutral, interactive, manual)?;
         if frame.width != out_w || frame.height != out_h {
             let started = Instant::now();
             frame = retouch::fit_frame_to(frame, out_w, out_h);
-            self.detailed_timings.cpu_resample_ms += started.elapsed().as_secs_f64() * 1000.0;
+            self.diagnostics.detailed.cpu_resample_ms += started.elapsed().as_secs_f64() * 1000.0;
         }
         Ok(frame)
     }

@@ -3,6 +3,7 @@ use crate::dto::{
 };
 use anyhow::anyhow;
 use napi::bindgen_prelude::*;
+use napi::{Env, JsObject};
 use napi_derive::napi;
 use pm_engine::{
     dcp,
@@ -15,6 +16,192 @@ use std::{
     fs,
     path::{Path, PathBuf},
 };
+use tokio::sync::oneshot;
+
+#[derive(Default)]
+struct FileQueue {
+    tail: Option<oneshot::Receiver<()>>,
+    last_write: Option<oneshot::Receiver<()>>,
+}
+
+impl FileQueue {
+    fn submit<T: ToNapiValue + Send + 'static>(
+        &mut self,
+        env: Env,
+        write: bool,
+        work: impl FnOnce() -> Result<T> + Send + 'static,
+    ) -> Result<JsObject> {
+        // Register in JS call order, before Tokio can poll the futures out of order.
+        let (done, tail) = oneshot::channel();
+        let previous = self.tail.replace(tail);
+        let written = write.then(|| {
+            let (tx, rx) = oneshot::channel();
+            self.last_write = Some(rx);
+            tx
+        });
+        env.spawn_future(async move {
+            if let Some(previous) = previous {
+                let _ = previous.await;
+            }
+            let result = tokio::task::spawn_blocking(work).await.map_err(napi_err)?;
+            if let Some(written) = written {
+                let _ = written.send(());
+            }
+            let _ = done.send(());
+            result
+        })
+    }
+
+    fn drain_writes(&mut self) {
+        if let Some(last) = self.last_write.take() {
+            let _ = last.blocking_recv();
+        }
+    }
+}
+
+// Keep the synchronous SDK exports intact. The desktop owns one ordered lane per file family.
+#[napi]
+#[derive(Default)]
+pub struct ProjectFileIo {
+    projects: FileQueue,
+    profiles: FileQueue,
+    presets: FileQueue,
+}
+
+#[napi]
+impl ProjectFileIo {
+    #[napi(constructor)]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    #[napi]
+    pub fn drain_writes(&mut self) {
+        self.projects.drain_writes();
+        self.profiles.drain_writes();
+        self.presets.drain_writes();
+    }
+
+    #[napi]
+    pub fn list_projects_summary(&mut self, env: Env) -> Result<JsObject> {
+        self.projects.submit(env, false, list_projects_summary)
+    }
+
+    #[napi]
+    pub fn create_project_file(&mut self, env: Env, name: String) -> Result<JsObject> {
+        self.projects
+            .submit(env, true, move || create_project_file(name))
+    }
+
+    #[napi]
+    pub fn load_project_json(&mut self, env: Env, path: String) -> Result<JsObject> {
+        self.projects
+            .submit(env, false, move || load_project_json(path))
+    }
+
+    #[napi]
+    pub fn save_project_json(&mut self, env: Env, path: String, json: String) -> Result<JsObject> {
+        self.projects
+            .submit(env, true, move || save_project_json(path, json))
+    }
+
+    #[napi]
+    pub fn append_photos_to_project(
+        &mut self,
+        env: Env,
+        path: String,
+        photos: Vec<String>,
+    ) -> Result<JsObject> {
+        self.projects
+            .submit(env, true, move || append_photos_to_project(path, photos))
+    }
+
+    #[napi]
+    pub fn rename_project_file(
+        &mut self,
+        env: Env,
+        path: String,
+        name: String,
+    ) -> Result<JsObject> {
+        self.projects
+            .submit(env, true, move || rename_project_file(path, name))
+    }
+
+    #[napi]
+    pub fn delete_project_file(&mut self, env: Env, path: String) -> Result<JsObject> {
+        self.projects
+            .submit(env, true, move || delete_project_file(path))
+    }
+
+    #[napi]
+    pub fn list_dcp_profiles(
+        &mut self,
+        env: Env,
+        make: Option<String>,
+        model: Option<String>,
+    ) -> Result<JsObject> {
+        self.profiles
+            .submit(env, false, move || list_dcp_profiles(make, model))
+    }
+
+    #[napi]
+    pub fn list_dcp_profile_dirs(&mut self, env: Env) -> Result<JsObject> {
+        self.profiles
+            .submit(env, false, || Ok(list_dcp_profile_dirs()))
+    }
+
+    #[napi]
+    pub fn add_dcp_profile_dir(&mut self, env: Env, dir: String) -> Result<JsObject> {
+        self.profiles
+            .submit(env, true, move || add_dcp_profile_dir(dir))
+    }
+
+    #[napi]
+    pub fn remove_dcp_profile_dir(&mut self, env: Env, dir: String) -> Result<JsObject> {
+        self.profiles
+            .submit(env, true, move || remove_dcp_profile_dir(dir))
+    }
+
+    #[napi]
+    pub fn import_dcp_profile_files(&mut self, env: Env, paths: Vec<String>) -> Result<JsObject> {
+        self.profiles
+            .submit(env, true, move || import_dcp_profile_files(paths))
+    }
+
+    #[napi]
+    pub fn list_presets_all(&mut self, env: Env) -> Result<JsObject> {
+        self.presets.submit(env, false, list_presets_all)
+    }
+
+    #[napi]
+    pub fn save_preset_file(
+        &mut self,
+        env: Env,
+        name: String,
+        params: String,
+        curves: Option<String>,
+    ) -> Result<JsObject> {
+        self.presets
+            .submit(env, true, move || save_preset_file(name, params, curves))
+    }
+
+    #[napi]
+    pub fn apply_preset_file(
+        &mut self,
+        env: Env,
+        path: String,
+        params: String,
+    ) -> Result<JsObject> {
+        self.presets
+            .submit(env, false, move || apply_preset_file(path, params))
+    }
+
+    #[napi]
+    pub fn delete_preset_file(&mut self, env: Env, path: String) -> Result<JsObject> {
+        self.presets
+            .submit(env, true, move || delete_preset_file(path))
+    }
+}
 
 #[napi]
 pub fn sdk_version() -> String {

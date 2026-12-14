@@ -1,17 +1,11 @@
-import fs from 'node:fs';
+import type { WarpGridRequest } from "../../shared/renderProtocol";
+import fs from 'node:fs/promises';
 import path from 'node:path';
 import type { appLogger } from '../appLogger';
 import { bufferToUint8Array } from '../nativeBridge';
-import type { WarpGridOutput } from '../renderProtocol';
+import type { WarpGridOutput } from '../../shared/renderProtocol';
 import type { NativeBridge, TraceOperation, WithBridgeReset } from './ControllerPorts';
 import { collectPhotoFiles, PHOTO_EXTENSIONS } from './photoFiles';
-
-export interface WarpGridRequest {
-  baseParamsJson: string;
-  liveParamsJson: string;
-  gridW?: number;
-  gridH?: number;
-}
 
 type PhotoBridge = Pick<NativeBridge,
   'probeBackend' | 'loadPhoto' | 'analyzeCurrentPhoto' | 'computeWarpGrid' | 'readThumbnailCached'>;
@@ -34,38 +28,27 @@ export class PhotoController {
     this.pendingWarpGridRequests.clear();
   }
 
-  getStartupPhoto() {
-    const arg = this.ports.argv().find((a) => a.startsWith('--open='));
+  async getStartupPhoto() {
+    const argv = this.ports.argv();
+    const arg = argv.find((a) => a.startsWith('--open='));
     if (arg) return arg.slice('--open='.length);
-    const bare = this.ports.argv().slice(1).find((a) => {
-      if (a.startsWith('-')) return false;
-      if (!PHOTO_EXTENSIONS.has(path.extname(a).toLowerCase())) return false;
-      try {
-        return fs.statSync(a).isFile();
-      } catch {
-        return false;
-      }
-    });
-    return bare ?? null;
+    for (const a of argv.slice(1)) {
+      if (a.startsWith('-') || !PHOTO_EXTENSIONS.has(path.extname(a).toLowerCase())) continue;
+      const stat = await fs.stat(a).catch(() => null);
+      if (stat?.isFile()) return a;
+    }
+    return null;
   }
 
-  getStartupPhotos() {
-    let dir: string | null = null;
-    const eqArg = this.ports.argv().find((a) => a.startsWith('--open-dir='));
-    if (eqArg) {
-      dir = eqArg.slice('--open-dir='.length);
-    } else {
-      const idx = this.ports.argv().indexOf('--open-dir');
-      if (idx >= 0 && this.ports.argv()[idx + 1]) dir = this.ports.argv()[idx + 1];
-    }
-    if (!dir && this.ports.projectDirectory()) {
-      dir = this.ports.projectDirectory()!;
-    }
+  async getStartupPhotos() {
+    const argv = this.ports.argv();
+    const eqArg = argv.find((a) => a.startsWith('--open-dir='));
+    const idx = argv.indexOf('--open-dir');
+    const dir = (eqArg ? eqArg.slice('--open-dir='.length) : idx >= 0 ? argv[idx + 1] : null)
+      || this.ports.projectDirectory();
     if (!dir) return [];
     try {
-      const resolved = path.resolve(dir);
-      if (!fs.statSync(resolved).isDirectory()) return [];
-      return collectPhotoFiles(resolved);
+      return await collectPhotoFiles(path.resolve(dir));
     } catch {
       return [];
     }

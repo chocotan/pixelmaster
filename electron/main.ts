@@ -1,8 +1,9 @@
 import { app, BrowserWindow } from 'electron';
 import path from 'node:path';
-import { appLogger } from './appLogger';
-import { exportQueue } from './exportQueue';
-import { registerIpc } from './ipcHandlers';
+import { appLogger } from './electron-src/appLogger';
+import { exportQueue } from './electron-src/exportQueue';
+import { registerIpc } from './electron-src/ipcHandlers';
+import { windowCloseCoordinator } from './electron-src/windowCloseCoordinator';
 
 export { registerIpc };
 
@@ -21,6 +22,8 @@ function createWindow() {
       sandbox: false,
     },
   });
+
+  windowCloseCoordinator.attachWindow(win);
 
   if (process.env.VITE_DEV_SERVER_URL) {
     void win.loadURL(process.env.VITE_DEV_SERVER_URL);
@@ -49,16 +52,17 @@ if (process.env.PM_ELECTRON_LIBRARY_ONLY !== '1') {
     });
   });
 
-  let shuttingDownForQuit = false;
   app.on('before-quit', (event) => {
-    if (shuttingDownForQuit) return;
-    event.preventDefault();
-    shuttingDownForQuit = true;
-    appLogger.info('APP', 'session_quit');
-    appLogger.flushSync();
-    void exportQueue.shutdown().finally(() => {
-      app.exit(0);
-    });
+    windowCloseCoordinator.handleBeforeQuit(
+      event,
+      () => BrowserWindow.getAllWindows(),
+      async () => {
+        appLogger.info('APP', 'session_quit');
+        appLogger.flushSync();
+        await exportQueue.shutdown();
+      },
+      () => app.exit(0),
+    );
   });
 
   app.on('window-all-closed', () => {

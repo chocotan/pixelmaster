@@ -1048,6 +1048,7 @@ fn shared_semantic_stencil_matches_scalar_projection_and_protection_bit_for_bit(
             composed_l2: None,
             base_rgb_f32: None,
             roi_inputs: std::collections::HashMap::new(),
+            native_hd_roi_inputs: std::collections::HashMap::new(),
             roi_masks: std::collections::HashMap::new(),
         }
     }

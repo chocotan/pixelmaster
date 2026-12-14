@@ -17,6 +17,11 @@ pub(super) use delta::{
 use crate::retouch::makeup_protect::build_makeup_protect_proxy;
 use crate::retouch::registry::{is_tiled_stage, StageId};
 
+/// The producer omits zero masks. Missing material is safe only with the same proof.
+pub(super) fn empty_preview_roi(cache: &mut Cache, roi: Roi, edge: usize) -> Result<bool> {
+    Ok(!mask_cache::roi_mask_cached_with_gate(cache, roi, roi.rect, edge, false)?.any_nonzero)
+}
+
 pub(crate) fn features_enabled_with_dir(p: &AdjustParams, dir: Option<&Path>) -> bool {
     degrees_with_dir(p, dir)
         .iter()
@@ -105,6 +110,7 @@ pub(crate) struct Context {
     makeup_proxy: Vec<f32>,
     warp_active: bool,
     heads: Vec<Roi>,
+    wrinkle_heads: std::sync::OnceLock<Vec<Roi>>,
     eye_face_heads: std::sync::OnceLock<Vec<Roi>>,
     sypt_heads: std::sync::OnceLock<Vec<Roi>>,
     quzhi_heads: std::sync::OnceLock<Vec<Roi>>,
@@ -181,6 +187,7 @@ impl Context {
             makeup_proxy,
             warp_active,
             heads: vec![],
+            wrinkle_heads: std::sync::OnceLock::new(),
             eye_face_heads: std::sync::OnceLock::new(),
             sypt_heads: std::sync::OnceLock::new(),
             quzhi_heads: std::sync::OnceLock::new(),

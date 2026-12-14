@@ -68,6 +68,7 @@ impl FaceParser {
     }
 
     pub fn parse(&mut self, img: &image::RgbImage, bbox: &[f32; 4]) -> Result<FaceMask> {
+        let prepare = crate::portrait_trace::timer();
         let (iw, ih) = img.dimensions();
         let side = (((bbox[2] - bbox[0]).max(bbox[3] - bbox[1]) * 1.6).round() as u32)
             .max(8)
@@ -95,6 +96,7 @@ impl FaceParser {
             }
         }
         let value = ort::value::Value::from_array(input).map_err(|e| anyhow::anyhow!("{e:?}"))?;
+        let prepare_ms = crate::portrait_trace::ms(prepare);
         let (dims, data) = crate::session::SessionRunExt::run_shrunk(
             &mut self.session,
             ort::inputs![value],
@@ -112,6 +114,7 @@ impl FaceParser {
                 Ok((dims, data.to_vec()))
             },
         )?;
+        let postprocess = crate::portrait_trace::timer();
         let (height, width) = (dims[2], dims[3]);
         let plane = width * height;
         let mut soft_parts = vec![[0u8; SOFT_PARTS]; plane];
@@ -165,6 +168,10 @@ impl FaceParser {
                 soft_parts[pixel][part] = (value * 255.0).round() as u8;
             }
         }
+        crate::portrait_trace::event("face_phases", || serde_json::json!({
+            "rect":[x0, y0, side], "prepare_ms":prepare_ms,
+            "soft_parts_ms":crate::portrait_trace::ms(postprocess),
+        }));
         Ok(FaceMask {
             rect: [x0, y0, side],
             soft_parts,

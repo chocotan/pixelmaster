@@ -9,21 +9,21 @@ impl Session {
             timing.provider = self.sync.raw_owned.accepted_snapshot()
                 .and_then(|snapshot| provider_from_identity(&snapshot.model_identity));
         }
-        self.render_timings.ort_ms += timing.ort_run_ms();
-        self.detailed_timings.ort_run_ms += timing.ort_run_ms();
-        self.detailed_timings.ort_load_ms += timing.model_load.wall_ms;
+        self.diagnostics.timings.ort_ms += timing.ort_run_ms();
+        self.diagnostics.detailed.ort_run_ms += timing.ort_run_ms();
+        self.diagnostics.detailed.ort_load_ms += timing.model_load.wall_ms;
         if let Some(provider) = &timing.provider {
             let mut providers = provider.graph_providers.clone();
             providers.sort();
             providers.dedup();
             let provider_name = providers.join("+");
             if !provider_name.is_empty() {
-                self.render_timings.provider = Some(provider_name.clone());
+                self.diagnostics.timings.provider = Some(provider_name.clone());
             }
             if let Some(uuid) = &provider.gpu_uuid {
-                self.render_timings.device_name = Some(uuid.clone());
+                self.diagnostics.timings.device_name = Some(uuid.clone());
             }
-            self.last_stage_records.push(StageExecutionRecord {
+            self.diagnostics.stages.push(StageExecutionRecord {
                 stage_id: "RawNindDenoise".into(),
                 execution_provider: provider_name,
                 cache_outcome: if !timing.success { "failed" }
@@ -38,9 +38,9 @@ impl Session {
                 gpu_fallback: false,
             });
         }
-        self.detailed_timings.raw_prepare.push(timing.clone());
-        self.render_timings.raw_prepare.push(timing);
-        self.last_execution_contract.stage_providers = self.last_stage_records.clone();
+        self.diagnostics.detailed.raw_prepare.push(timing.clone());
+        self.diagnostics.timings.raw_prepare.push(timing);
+        self.diagnostics.contract.stage_providers = self.diagnostics.stages.clone();
     }
 }
 

@@ -267,7 +267,9 @@ use super::*;
         assert_eq!(eye.canonical_prewarm_shape(), (256, 256));
         let flw = RetouchEndpointModel::new_research(RetouchPreset::Flw, paths.clone())?;
         assert_eq!(flw.canonical_prewarm_shape(), (512, 512));
-        let tiled = RetouchEndpointModel::new_research(RetouchPreset::Blemish, paths.clone())?;
+        let roi_blemish = RetouchEndpointModel::new_research(RetouchPreset::Blemish, paths.clone())?;
+        assert_eq!(roi_blemish.canonical_prewarm_shape(), (1024, 1024));
+        let tiled = RetouchEndpointModel::new_research(RetouchPreset::Textured, paths.clone())?;
         assert_eq!(tiled.canonical_prewarm_shape(), (832, 832));
 
         // 2048px speculative dummy must be rejected explicitly.

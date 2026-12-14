@@ -1,12 +1,13 @@
+import type { PrepProgressSnapshot, SyncPrebakeSnapshot, ExportQueueSnapshot } from "./shared/tasks";
+import type { PixelMasterElectronApi } from "./shared/desktopApi";
 import type {
   GlobalHistogramRequest,
   GlobalHistogramResult,
-  RenderVersion,
   RenderViewportFrame,
   RenderViewportRequest,
   WarpGridOutput,
-} from './renderProtocol';
-import type { LocalOverlayRequest } from './renderProtocol';
+} from './shared/renderProtocol';
+import type { LocalOverlayRequest } from './shared/renderProtocol';
 import { contextBridge, ipcRenderer } from 'electron';
 
 interface ViewportMessagePort {
@@ -107,7 +108,7 @@ function attachViewportPort() {
 
 attachViewportPort();
 
-export const api = {
+export const api: Required<PixelMasterElectronApi> = {
   getStartupPhoto: () => ipcRenderer.invoke('pm:getStartupPhoto'),
   getStartupPhotos: () => ipcRenderer.invoke('pm:getStartupPhotos'),
   probeBackend: () => ipcRenderer.invoke('pm:probeBackend'),
@@ -145,29 +146,8 @@ export const api = {
   },
   computeGlobalHistogram: (req: GlobalHistogramRequest): Promise<GlobalHistogramResult> =>
     ipcRenderer.invoke('pm:computeGlobalHistogram', req),
-  renderPreview: (req: RenderVersion & {
-    paramsJson: string;
-    curvesJson: string | null;
-    localCurvesJson: string | null;
-    maxWidth: number;
-    maxHeight: number;
-    neutralCompare: boolean;
-    interactive?: boolean;
-    skipHistogram?: boolean;
-  }) => ipcRenderer.invoke('pm:renderPreview', req),
-  renderRegion: (req: RenderVersion & {
-    paramsJson: string;
-    curvesJson: string | null;
-    localCurvesJson: string | null;
-    originX: number;
-    originY: number;
-    width: number;
-    height: number;
-    outputWidth?: number;
-    outputHeight?: number;
-    neutralCompare: boolean;
-    interactive?: boolean;
-  }) => ipcRenderer.invoke('pm:renderRegion', req),
+  renderPreview: (req) => ipcRenderer.invoke('pm:renderPreview', req),
+  renderRegion: (req) => ipcRenderer.invoke('pm:renderRegion', req),
   getLocalOverlay: (mask: number, semantic: number, request?: LocalOverlayRequest) =>
     ipcRenderer.invoke('pm:getLocalOverlay', mask, semantic, request),
   getCustomMaskOverlay: (docJson: string, slot: number, request: LocalOverlayRequest) =>
@@ -180,12 +160,7 @@ export const api = {
   liquifyCommand: (cmdJson: string) => ipcRenderer.invoke('pm:liquifyCommand', cmdJson),
   liquifyFreezeOverlay: (request: LocalOverlayRequest) => ipcRenderer.invoke('pm:liquifyFreezeOverlay', request),
   liquifyWarpGrid: (maxEdge?: number) => ipcRenderer.invoke('pm:liquifyWarpGrid', maxEdge ?? 128),
-  computeWarpGrid: (req: {
-    baseParamsJson: string;
-    liveParamsJson: string;
-    gridW?: number;
-    gridH?: number;
-  }): Promise<WarpGridOutput | null> => ipcRenderer.invoke('pm:computeWarpGrid', req),
+  computeWarpGrid: (req): Promise<WarpGridOutput | null> => ipcRenderer.invoke('pm:computeWarpGrid', req),
   repairCommand: (cmdJson: string) => ipcRenderer.invoke('pm:repairCommand', cmdJson),
   aiRemoveCommand: (cmdJson: string) => ipcRenderer.invoke('pm:aiRemoveCommand', cmdJson),
   autoStraighten: (paramsJson: string) => ipcRenderer.invoke('pm:autoStraighten', paramsJson),
@@ -193,15 +168,7 @@ export const api = {
     ipcRenderer.invoke('pm:autoPerspective', paramsJson, mode),
   pickPointColor: (nx: number, ny: number, paramsJson: string) =>
     ipcRenderer.invoke('pm:pickPointColor', nx, ny, paramsJson),
-  exportPhoto: (req: {
-    outPath: string;
-    paramsJson: string;
-    curvesJson: string | null;
-    localCurvesJson: string | null;
-    format: string;
-    quality: number;
-    dcpProfilePath?: string | null;
-  }) => ipcRenderer.invoke('pm:exportPhoto', req),
+  exportPhoto: (req) => ipcRenderer.invoke('pm:exportPhoto', req),
   listDcpProfiles: (cameraMake?: string | null, cameraModel?: string | null) =>
     ipcRenderer.invoke('pm:profiles:list', cameraMake ?? null, cameraModel ?? null),
   listDcpProfileDirs: () => ipcRenderer.invoke('pm:profiles:dirs'),
@@ -210,40 +177,32 @@ export const api = {
   importDcpProfileFiles: (paths: string[]) => ipcRenderer.invoke('pm:profiles:importFiles', paths),
   setDcpProfile: (dcpPath: string | null, amount: number) =>
     ipcRenderer.invoke('pm:profiles:setDcp', dcpPath, amount),
+  getDcpProfileEvidence: (dcpPath: string) =>
+    ipcRenderer.invoke('pm:profiles:evidence', dcpPath),
   readThumbnail: (photoPath: string, maxEdge = 240) =>
     ipcRenderer.invoke('pm:readThumbnail', photoPath, maxEdge),
   prewarmStartupModels: () => ipcRenderer.invoke('pm:prewarmStartupModels'),
   scheduleRawWindow: (libraryPaths: string[], activeIndex: number) =>
     ipcRenderer.invoke('pm:scheduleRawWindow', libraryPaths, activeIndex),
   cancelRawWindow: () => ipcRenderer.invoke('pm:cancelRawWindow'),
-  loadEffectPyramidPreview: (req: {
-    photoPath: string;
-    paramsJson: string;
-    curvesJson: string | null;
-    localCurvesJson: string | null;
-    dcpProfilePath: string | null;
-    customMaskDigestHex?: string | null;
-    targetEpoch: number;
-    maxEdge: number;
-    hasAuxiliaryState?: boolean;
-  }) => ipcRenderer.invoke('pm:loadEffectPyramidPreview', req),
-  syncPrebakeEnqueue: (req: unknown) => ipcRenderer.invoke('pm:syncPrebake:enqueue', req),
+  loadEffectPyramidPreview: (req) => ipcRenderer.invoke('pm:loadEffectPyramidPreview', req),
+  syncPrebakeEnqueue: (req) => ipcRenderer.invoke('pm:syncPrebake:enqueue', req),
   syncPrebakeInvalidate: (photoPaths: string[]) =>
     ipcRenderer.invoke('pm:syncPrebake:invalidate', photoPaths),
   syncPrebakeInvalidateProject: () => ipcRenderer.invoke('pm:syncPrebake:invalidateProject'),
   syncPrebakeGetState: () => ipcRenderer.invoke('pm:syncPrebake:getState'),
-  prepStartProject: (req: unknown) => ipcRenderer.invoke('pm:prep:startProject', req),
+  prepStartProject: (req) => ipcRenderer.invoke('pm:prep:startProject', req),
   prepCancelProject: () => ipcRenderer.invoke('pm:prep:cancelProject'),
   prepGetState: () => ipcRenderer.invoke('pm:prep:getState'),
-  onPrepEvent: (cb: (snapshot: unknown) => void) => {
-    const listener = (_event: Electron.IpcRendererEvent, snapshot: unknown) => cb(snapshot);
+  onPrepEvent: (cb) => {
+    const listener = (_event: Electron.IpcRendererEvent, snapshot: PrepProgressSnapshot) => cb(snapshot);
     ipcRenderer.on('pm:prep:event', listener);
     return () => {
       ipcRenderer.removeListener('pm:prep:event', listener);
     };
   },
-  onSyncPrebakeEvent: (cb: (snapshot: unknown) => void) => {
-    const listener = (_event: Electron.IpcRendererEvent, snapshot: unknown) => cb(snapshot);
+  onSyncPrebakeEvent: (cb) => {
+    const listener = (_event: Electron.IpcRendererEvent, snapshot: SyncPrebakeSnapshot) => cb(snapshot);
     ipcRenderer.on('pm:syncPrebake:event', listener);
     return () => {
       ipcRenderer.removeListener('pm:syncPrebake:event', listener);
@@ -270,13 +229,13 @@ export const api = {
   pickFolderPhotos: () => ipcRenderer.invoke('pm:dialog:pickFolderPhotos'),
   openDcpFilesDialog: () => ipcRenderer.invoke('pm:dialog:openDcpFiles'),
   cancelRender: () => ipcRenderer.invoke('pm:cancelRender'),
-  exportEnqueue: (jobs: unknown[]) => ipcRenderer.invoke('pm:export:enqueue', jobs),
+  exportEnqueue: (jobs) => ipcRenderer.invoke('pm:export:enqueue', jobs),
   exportCancel: (id: string) => ipcRenderer.invoke('pm:export:cancel', id),
   exportCancelAll: () => ipcRenderer.invoke('pm:export:cancelAll'),
   exportClearFinished: () => ipcRenderer.invoke('pm:export:clearFinished'),
   exportGetState: () => ipcRenderer.invoke('pm:export:getState'),
-  onExportEvent: (cb: (snapshot: unknown) => void) => {
-    const listener = (_event: Electron.IpcRendererEvent, snapshot: unknown) => cb(snapshot);
+  onExportEvent: (cb) => {
+    const listener = (_event: Electron.IpcRendererEvent, snapshot: ExportQueueSnapshot) => cb(snapshot);
     ipcRenderer.on('pm:export:event', listener);
     return () => {
       ipcRenderer.removeListener('pm:export:event', listener);
@@ -285,16 +244,25 @@ export const api = {
   openPath: (targetPath: string) => ipcRenderer.invoke('pm:shell:openPath', targetPath),
   showItemInFolder: (targetPath: string) => ipcRenderer.invoke('pm:shell:showItemInFolder', targetPath),
   pickFolderDialog: (defaultPath?: string) => ipcRenderer.invoke('pm:dialog:pickFolder', defaultPath),
-  logEvent: (payload: {
-    level?: 'INFO' | 'WARN' | 'ERROR';
-    category: string;
-    action: string;
-    detail?: Record<string, unknown> | string;
-    timestampMs?: number;
-  }) => ipcRenderer.send('pm:logEvent', payload),
+  logEvent: (payload) => ipcRenderer.send('pm:logEvent', payload),
   getLogsInfo: () => ipcRenderer.invoke('pm:logs:getInfo'),
   openLogsDir: () => ipcRenderer.invoke('pm:logs:openDir'),
   exportDiagnosticLogs: () => ipcRenderer.invoke('pm:logs:export'),
+  onCloseRequest: (cb) => {
+    const listener = (
+      _event: Electron.IpcRendererEvent,
+      requestId: number,
+      reason: 'window-close' | 'app-quit',
+    ) => cb(requestId, reason);
+    ipcRenderer.on('pm:app:closeRequest', listener);
+    return () => {
+      ipcRenderer.removeListener('pm:app:closeRequest', listener);
+    };
+  },
+  respondCloseRequest: (requestId: number, result: { allowClose: boolean; error?: string }) => {
+    ipcRenderer.send('pm:app:closeResponse', requestId, result);
+  },
+  promptUnsavedCloseDialog: () => ipcRenderer.invoke('pm:dialog:unsavedClose'),
 };
 
 if (typeof contextBridge?.exposeInMainWorld === 'function') {

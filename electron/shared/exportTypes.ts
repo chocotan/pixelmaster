@@ -24,4 +24,16 @@ export interface ExportJobInput {
   customMasksCropJson: string | null;
   manualLiquify: string | null;
   manualRepair: string | null;
+  /** Optional known source content digest verified by the export worker right after opening the source. */
+  expectedSourceSha256?: string | null;
+}
+
+export interface ExportPhotoRequest {
+  outPath: string;
+  paramsJson: string;
+  curvesJson: string | null;
+  localCurvesJson: string | null;
+  format: string;
+  quality: number;
+  dcpProfilePath?: string | null;
 }

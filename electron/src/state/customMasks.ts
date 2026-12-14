@@ -503,6 +503,7 @@ export function duplicateCustomSlot(
     active: nextActive,
     names: nextNames,
     armedTool: 'none',
+    overlay: true,
     document: { version: 1, slots: nextSlots },
   };
   const srcRecord = 102 + srcSlot;
@@ -527,7 +528,7 @@ export function convertAiRecordToCustomSlot(
   const freeIdx = ui.active.findIndex((a) => !a);
   if (freeIdx < 0) return null;
   const isBg = aiRecord === 17;
-  const mask = isBg ? 1 : Math.floor(aiRecord / 17) === 0 ? 0 : Math.floor(aiRecord / 17) + 1;
+  const mask = isBg ? 1 : Math.floor(aiRecord / 17);
   const semantic = isBg ? 11 : aiRecord % 17;
   const nextSlots = [...ui.document.slots] as CustomMaskDocument['slots'];
   nextSlots[freeIdx] = {
@@ -553,6 +554,7 @@ export function convertAiRecordToCustomSlot(
     names: nextNames,
     addedAiRecords: ui.addedAiRecords.filter((r) => r !== aiRecord),
     armedTool: 'none',
+    overlay: true,
     document: { version: 1, slots: nextSlots },
   };
   const dstRecord = 102 + freeIdx;
@@ -668,6 +670,40 @@ export function sourceRadialToDisplay(
   return { center, radii: [rx, ry] };
 }
 
+function simplifyPolylineRdp(points: ReadonlyArray<[number, number]>, eps: number): Array<[number, number]> {
+  if (points.length <= 2) return points.map((p) => [p[0], p[1]]);
+  let maxDist = 0;
+  let splitIdx = 0;
+  const [ax, ay] = points[0];
+  const [bx, by] = points[points.length - 1];
+  const dx = bx - ax;
+  const dy = by - ay;
+  const lenSq = dx * dx + dy * dy;
+  for (let i = 1; i < points.length - 1; i++) {
+    const [px, py] = points[i];
+    let dist: number;
+    if (lenSq <= 1e-12) {
+      dist = Math.hypot(px - ax, py - ay);
+    } else {
+      const t = Math.max(0, Math.min(1, ((px - ax) * dx + (py - ay) * dy) / lenSq));
+      dist = Math.hypot(px - (ax + t * dx), py - (ay + t * dy));
+    }
+    if (dist > maxDist) {
+      maxDist = dist;
+      splitIdx = i;
+    }
+  }
+  if (maxDist > eps) {
+    const left = simplifyPolylineRdp(points.slice(0, splitIdx + 1), eps);
+    const right = simplifyPolylineRdp(points.slice(splitIdx), eps);
+    return [...left.slice(0, -1), ...right];
+  }
+  return [
+    [ax, ay],
+    [bx, by],
+  ];
+}
+
 export function splitBrushGeometryChunks(
   pointsSrc: ReadonlyArray<[number, number]>,
   radiusSrc: number,
@@ -676,18 +712,21 @@ export function splitBrushGeometryChunks(
   maxPoints = 220,
 ): CustomMaskGeometry[] {
   if (pointsSrc.length === 0) return [];
+  const simplified = pointsSrc.length > 3
+    ? simplifyPolylineRdp(pointsSrc, Math.max(0.0012, radiusSrc * 0.08))
+    : pointsSrc.map((p): [number, number] => [p[0], p[1]]);
   const stepLimit = Math.max(2, maxPoints);
-  if (pointsSrc.length <= stepLimit) {
-    return [{ kind: 'brush', points: pointsSrc.map((p) => [p[0], p[1]]), radius: radiusSrc, feather, density }];
+  if (simplified.length <= stepLimit) {
+    return [{ kind: 'brush', points: simplified, radius: radiusSrc, feather, density }];
   }
   const chunks: CustomMaskGeometry[] = [];
   const stride = stepLimit - 1;
-  for (let i = 0; i < pointsSrc.length; i += stride) {
-    const slice = pointsSrc.slice(i, i + stepLimit).map((p): [number, number] => [p[0], p[1]]);
+  for (let i = 0; i < simplified.length; i += stride) {
+    const slice = simplified.slice(i, i + stepLimit);
     if (slice.length > 0) {
       chunks.push({ kind: 'brush', points: slice, radius: radiusSrc, feather, density });
     }
-    if (i + stepLimit >= pointsSrc.length) break;
+    if (i + stepLimit >= simplified.length) break;
   }
   return chunks;
 }

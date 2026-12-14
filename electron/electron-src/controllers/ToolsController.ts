@@ -1,5 +1,5 @@
 import { bufferToUint8Array } from '../nativeBridge';
-import type { LocalOverlayRequest } from '../renderProtocol';
+import type { LocalOverlayRequest } from '../../shared/renderProtocol';
 import type { NativeBridge, TraceOperation, WithBridgeReset } from './ControllerPorts';
 
 type ToolsBridge = Pick<NativeBridge,

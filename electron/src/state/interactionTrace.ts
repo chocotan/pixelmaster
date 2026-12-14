@@ -1,4 +1,4 @@
-import type { MainProcessTiming, RenderVersion } from '../../electron-src/renderProtocol';
+import type { MainProcessTiming, RenderVersion } from '../../shared/renderProtocol';
 import { logClientEvent } from '../utils/clientLogger';
 import { buildRequestChain, type RequestChain } from './requestChain';
 
@@ -17,7 +17,13 @@ export interface InteractionTrace {
   tInputEventMs?: number;
   tFirstInputMs?: number;
   tCommitMs?: number;
+  tReleaseMs?: number;
+  releaseToExactMs?: number;
+  viewportSeq?: number;
+  viewportRole?: 'after' | 'uncropped';
   tStrategyMs?: number;
+  tViewportQueuedMs?: number;
+  tViewportDequeuedMs?: number;
   tIpcStartMs?: number;
   tIpcEndMs?: number;
   tReactCommitMs?: number;
@@ -58,6 +64,8 @@ export interface EditTransaction {
   firstInputAtMs?: number;
   firstFeedbackAtMs?: number;
   committedAtMs?: number;
+  releasedAtMs?: number;
+  releasedExactAtMs?: number;
   exactViewportAtMs?: number;
   cancelled: boolean;
   committed: boolean;
@@ -183,6 +191,7 @@ export function commitEdit(
   transactionId: number | undefined,
   finalValue?: number,
   trigger: InteractionTrigger = 'pointer_up',
+  releasedAtMs?: number,
 ): number | undefined {
   const tx = transactionId === undefined ? undefined : transactions.get(transactionId);
   if (!tx || tx.cancelled || tx.committed) return undefined;
@@ -190,6 +199,10 @@ export function commitEdit(
   const now = performance.now();
   tx.committed = true;
   tx.committedAtMs = now;
+  if (trigger === 'pointer_up' && releasedAtMs !== undefined && Number.isFinite(releasedAtMs) &&
+      releasedAtMs > 0 && releasedAtMs <= now) {
+    tx.releasedAtMs = releasedAtMs;
+  }
   if (tx.firstInputAtMs === undefined) tx.firstInputAtMs = tx.startedAtMs;
   if (finalValue !== undefined) tx.finalValue = finalValue;
   tx.trigger = trigger;
@@ -370,6 +383,7 @@ export function markTraceUiPaint(id: number | undefined): void {
   let firstFeedbackMs: number | undefined;
   let releaseToCommitMs: number | undefined;
   let fullViewportExactMs: number | undefined;
+  let releaseToExactMs: number | undefined;
   if (tx && !tx.cancelled) {
     if (tx.firstFeedbackAtMs === undefined) {
       tx.firstFeedbackAtMs = paintMs;
@@ -377,6 +391,16 @@ export function markTraceUiPaint(id: number | undefined): void {
     }
     if (tx.committed && tx.committedAtMs !== undefined && trace.parentTraceId === undefined && trace.trigger === 'pointer_up') {
       releaseToCommitMs = Math.max(0, paintMs - tx.committedAtMs);
+    }
+    // An Exact frame can arrive during the drag. Only a child of this commit counts here.
+    if (tx.releasedAtMs !== undefined && tx.releasedExactAtMs === undefined &&
+        trace.viewportExact && trace.viewportRole === 'after' && trace.trigger === 'pointer_up' &&
+        trace.parentTraceId !== undefined && trace.parentTraceId === tx.lastTraceId &&
+        trace.photoEpoch === tx.photoEpoch && trace.photoEpoch === activePhotoEpoch &&
+        trace.recipeRevision !== undefined && trace.geometryRevision !== undefined && trace.viewportSeq !== undefined &&
+        trace.tGlDrawMs >= tx.releasedAtMs && paintMs >= trace.tGlDrawMs) {
+      tx.releasedExactAtMs = paintMs;
+      releaseToExactMs = paintMs - tx.releasedAtMs;
     }
     if (trace.viewportExact && tx.exactViewportAtMs === undefined) {
       tx.exactViewportAtMs = paintMs;
@@ -397,6 +421,8 @@ export function markTraceUiPaint(id: number | undefined): void {
     releaseToCommitMs,
     fullViewportExactMs,
     ...trace.timings,
+    tReleaseMs: tx?.releasedAtMs,
+    releaseToExactMs,
     cacheStatus: trace.cacheStatus ?? (typeof trace.timings?.cacheStatus==='string' ? trace.timings.cacheStatus : undefined),
   };
   summary.requestChain = buildRequestChain(summary);

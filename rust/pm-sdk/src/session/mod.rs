@@ -4,6 +4,7 @@ use crate::*;
 
 mod analysis;
 mod background;
+mod diagnostics;
 mod effect_pyramid;
 mod export;
 mod histogram;
@@ -21,17 +22,13 @@ pub use analysis::{
 pub(crate) use source::source_stamp;
 
 pub struct Session {
-    pub(crate) render_timings: RenderStageTimings,
-    pub(crate) detailed_timings: DetailedRenderTimings,
-    pub(crate) last_execution_contract: ExecutionContract,
-    pub(crate) last_stage_records: Vec<StageExecutionRecord>,
-    pub(crate) lock_wait_ms: f64,
+    pub(crate) diagnostics: diagnostics::SessionDiagnostics,
     pub(crate) warmup: retouch::model_pool::WarmupState,
     pub(crate) config: SdkConfig,
     pub(crate) cache_hub: Arc<cache_hub::SessionCacheHub>,
     pub(crate) materials: materials::MaterialServices,
     pub(crate) retouch_pool: Arc<retouch::model_pool::RetouchModelPool>,
-    pub(crate) last_pyramid_digest: Option<String>,
+    last_pyramid_digest: Option<(String, u32)>,
     pub(crate) latest_recipe: Option<Arc<Recipe>>,
     pub(crate) histogram_cache: Option<GlobalHistogramResult>,
     pub(crate) async_histogram: Arc<std::sync::Mutex<Option<GlobalHistogramResult>>>,

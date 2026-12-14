@@ -1,16 +1,7 @@
+import type { ExportPhotoRequest } from "../../shared/exportTypes";
 import path from 'node:path';
 import type { exportQueue, ExportJobInput } from '../exportQueue';
 import type { NativeBridge, TraceOperation, WithBridgeReset } from './ControllerPorts';
-
-export interface ExportPhotoRequest {
-  outPath: string;
-  paramsJson: string;
-  curvesJson: string | null;
-  localCurvesJson: string | null;
-  format: string;
-  quality: number;
-  dcpProfilePath?: string | null;
-}
 
 export interface ExportControllerPorts {
   withBridgeReset: WithBridgeReset<Pick<NativeBridge, 'exportPhoto'>>;

@@ -110,7 +110,7 @@ impl PixelMasterBridge {
             let mut session = state.lock().map_err(|_| anyhow!("SDK session lock poisoned"))?;
             session.set_lock_wait_ms(waiting.elapsed().as_secs_f64() * 1000.0);
             let result = session.with_operation(prepare_stamp, |s| {
-                if !neutral && s.analysis_snapshot().is_none() {
+                if !neutral {
                     if let Some(job) = s.prepare_render_analysis_job(&analysis_recipe, false)? {
                         return Ok(Step::Analyze(job, op));
                     }
@@ -125,14 +125,26 @@ impl PixelMasterBridge {
             Step::Analyze(job, op) => (job, op),
         };
 
+        enum Analysis {
+            Installed(pm_sdk::PreparedAnalysisJob),
+            Fresh(pm_sdk::PreparedAnalysisOutcome),
+        }
         let dependency_started = std::time::Instant::now();
         let analysis_gate = self.analysis_gate.clone().lock_owned().await;
         if superseded() {
             return Err(napi::Error::new(napi::Status::Cancelled, "SDK operation cancelled: superseded render"));
         }
         self.cancel.check_stamp(&stamp).map_err(dto::sdk_err)?;
+        let state = self.state.clone();
         let (outcome, analysis_gate) = tokio::task::spawn_blocking(move || {
-            Session::run_prepared_analysis(job).map(|outcome| (outcome, analysis_gate))
+            let installed = state.lock().map_err(|_| anyhow!("SDK session lock poisoned"))?
+                .installed_analysis_for(&job)?;
+            let outcome = if installed.is_some() {
+                Analysis::Installed(job)
+            } else {
+                Analysis::Fresh(Session::run_prepared_analysis(job)?)
+            };
+            Ok::<_, anyhow::Error>((outcome, analysis_gate))
         }).await.map_err(napi_err)?.map_err(dto::sdk_err)?;
         eprintln!("[pm-napi] render analysis_dependency_ms={:.2} required=true neutral=false", dependency_started.elapsed().as_secs_f64() * 1000.0);
 
@@ -151,9 +163,16 @@ impl PixelMasterBridge {
             session.set_lock_wait_ms(waiting.elapsed().as_secs_f64() * 1000.0);
             let result = session.with_operation(stamp, |s| {
                 // Commit and render under the same source/close barrier, without a second job.
-                s.commit_prepared_analysis(outcome.clone())?;
+                match outcome {
+                    Analysis::Fresh(fresh) => {
+                        s.commit_prepared_analysis(fresh.clone())?;
+                        tokio::task::spawn_blocking(move || fresh.persist());
+                    }
+                    Analysis::Installed(previous) => {
+                        s.installed_analysis_for(&previous)?.context("analysis changed while waiting for render")?;
+                    }
+                }
                 drop(analysis_gate);
-                tokio::task::spawn_blocking(move || outcome.persist());
                 op(s)
             });
             session_task::update_analysis_snapshot(&session, &snapshot);
@@ -361,9 +380,9 @@ impl PixelMasterBridge {
     }
 
     #[napi]
-    pub fn load_photo(&self, path: String) -> AsyncTask<SessionTask<LoadedPhotoInfo>> {
+    pub fn load_photo(&self, path: String, defer_analysis: Option<bool>) -> AsyncTask<SessionTask<LoadedPhotoInfo>> {
         self.with_session(move |s| {
-            let photo = s.open(path)?;
+            let photo = if defer_analysis.unwrap_or(false) { s.open_for_preview(path)? } else { s.open(path)? };
             convert_dto(photo)
         })
     }
@@ -377,9 +396,7 @@ impl PixelMasterBridge {
         let analysis_gate = self.analysis_gate.clone().lock_owned().await;
         tokio::task::spawn_blocking(move || -> anyhow::Result<AiAnalysisSummary> {
             let _analysis_gate = analysis_gate;
-            let summary = session_task::run_analysis_session(&state, &snapshot, stamp, |s| {
-                s.prepare_analysis_job(force_run).map(Some)
-            })?.context("analysis returned no result")?;
+            let summary = session_task::run_analysis_session(&state, &snapshot, stamp, force_run)?;
             convert_dto(summary)
         })
         .await

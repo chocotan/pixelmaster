@@ -11,7 +11,7 @@ use sha2::{Digest, Sha256};
 use super::{INPUT_H, INPUT_W, MEAN, STD};
 
 pub const PAD_RGB: [u8; 3] = [124, 116, 104];
-pub const OUTPUT_HW: [u32; 2] = [512, 384];
+pub const OUTPUT_HW: [u32; 2] = [256, 192];
 
 #[derive(Debug, Clone, Copy, Deserialize)]
 pub struct Calibration {
@@ -158,9 +158,9 @@ pub(super) fn read_contract(session: &Session) -> Result<Calibration> {
         );
         Ok(())
     };
-    check(&session.inputs()[0], "rgb", &[1, 3, 1024, 768])?;
-    check(&session.outputs()[0], "semantic_logits", &[1, 29, 512, 384])?;
-    check(&session.outputs()[1], "task_logits", &[1, 4, 512, 384])?;
+    check(&session.inputs()[0], "rgb", &[1, 3, INPUT_H as i64, INPUT_W as i64])?;
+    check(&session.outputs()[0], "semantic_logits", &[1, 29, OUTPUT_HW[0] as i64, OUTPUT_HW[1] as i64])?;
+    check(&session.outputs()[1], "task_logits", &[1, 4, OUTPUT_HW[0] as i64, OUTPUT_HW[1] as i64])?;
     Ok(calibration)
 }
 

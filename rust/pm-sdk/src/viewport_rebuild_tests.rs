@@ -225,7 +225,7 @@ fn render_viewport_unified_path_handles_tiling_pan_overscan_and_never_wipes_glob
         pm_render_contract::RenderExtent::unchecked(31, 23),
         RenderFidelity::ExactSettled,
     );
-    let exact = sdk.render_viewport(&recipe, exact_extent)?;
+    let exact = sdk.render_viewport(&recipe, exact_extent, None)?;
     assert_eq!((exact.width, exact.height), (31, 23));
     assert_eq!(preview_extents.lock().unwrap().last(), Some(&(31, 23)));
     let previews_after_hist = preview_calls.load(Ordering::Relaxed);
@@ -241,7 +241,7 @@ fn render_viewport_unified_path_handles_tiling_pan_overscan_and_never_wipes_glob
     let plan = vp_zoom.validate_and_plan()?;
     assert_eq!(plan.render_rect, ViewportRect::new(8, 6, 24, 20));
     assert_eq!(plan.algorithm_padded_rect, ViewportRect::new(0, 0, 40, 34));
-    let zoom_res = sdk.render_viewport(&recipe, vp_zoom)?;
+    let zoom_res = sdk.render_viewport(&recipe, vp_zoom, None)?;
     assert_eq!(zoom_res.width, 24);
     assert_eq!(zoom_res.height, 20);
     assert_eq!(&zoom_res.pixels[..4], &[8, 6, 99, 255]);
@@ -268,7 +268,7 @@ fn render_viewport_unified_path_handles_tiling_pan_overscan_and_never_wipes_glob
     let tiled_plan = vp_tiled.validate_and_plan()?;
     assert!(tiled_plan.needs_interior_tiling);
     let region_calls_before_tiled = region_calls.load(Ordering::Relaxed);
-    let tiled_res = sdk.render_viewport(&recipe, vp_tiled)?;
+    let tiled_res = sdk.render_viewport(&recipe, vp_tiled, None)?;
     assert_eq!(tiled_res.width, 64);
     assert_eq!(tiled_res.height, 48);
     assert!(tiled_res.execution_contract.tiled_execution);
@@ -310,7 +310,7 @@ fn real_wgpu_brow_thick_render_viewport_succeeds_without_prior_sidecar() -> Resu
         pm_render_contract::RenderExtent::unchecked(64, 48),
         RenderFidelity::InteractiveApprox,
     );
-    let rendered = sdk.render_viewport(&recipe, job)?;
+    let rendered = sdk.render_viewport(&recipe, job, None)?;
     assert_eq!((rendered.width, rendered.height), (64, 48));
     assert!(sdk.engine.as_ref().is_some());
     Ok(())

@@ -11,7 +11,7 @@ function buildPath(bins: number[], maxVal: number, width: number, height: number
   if (!bins.length || maxVal <= 0) return `M 0 ${height} L ${width} ${height} Z`;
   const stepX = width / Math.max(bins.length - 1, 1);
   const parts: string[] = [`M 0 ${height}`];
-  for (let i = 0; i < bins.length; i += 2) {
+  for (let i = 0; i < bins.length; i += 1) {
     const x = i * stepX;
     const norm = Math.min(1, bins[i] / maxVal);
     const y = height - norm * (height - 4);

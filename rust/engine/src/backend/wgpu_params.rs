@@ -211,17 +211,17 @@ pub(crate) fn pack_with_geometry_for_output(
     let _ = local_records(params)?;
     let mut effective = crate::profiles::effective(params);
     // Halide resolves the source default before temperature/tint matrix packing.
-    if effective.kelvin == 0.0 {
-        let shot = source.as_shot_wb.or_else(|| {
-            (source.encoding == SourceEncoding::LinearSrgb).then_some(AsShotWb {
-                kelvin: 6500.0,
-                tint: 0.0,
-            })
-        });
-        if let Some(shot) = shot {
+    let shot = source.as_shot_wb.or_else(|| {
+        (source.encoding == SourceEncoding::LinearSrgb).then_some(AsShotWb {
+            kelvin: 6500.0,
+            tint: 0.0,
+        })
+    });
+    if let Some(shot) = shot {
+        if effective.kelvin == 0.0 {
             effective.kelvin = shot.kelvin;
-            effective.tint = (shot.tint + effective.tint).clamp(-100.0, 100.0);
         }
+        effective.tint = (shot.tint + effective.tint).clamp(-100.0, 100.0);
     }
     let p = &effective;
     portrait::pack(p)?;

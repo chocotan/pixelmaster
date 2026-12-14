@@ -1,7 +1,7 @@
 use crate::{ElementType,MappingDescriptor,MappingRole,ProtocolError,ProtocolResult,RenderExtent};
 use serde::{Deserialize,Serialize};
-pub const MAX_CUSTOM_MASK_COMPONENTS:usize=256;
-pub const MAX_CUSTOM_MASK_POINTS:usize=256;
+pub const MAX_CUSTOM_MASK_COMPONENTS:usize=512;
+pub const MAX_CUSTOM_MASK_POINTS:usize=4096;
 pub const CUSTOM_MASK_PROXY_EDGE:u32=1024;
 pub const CUSTOM_MASK_CONTROL_FLOATS:usize=16;
 pub const MAX_CUSTOM_MASK_PRIMITIVES:usize=MAX_CUSTOM_MASK_COMPONENTS+MAX_CUSTOM_MASK_POINTS;
@@ -226,8 +226,8 @@ mod tests {
         r=request();r.document.slots[0].components[0].geometry=CustomMaskGeometry::Linear {
             start:[0.5,0.5],end:[0.5,0.5],feather:0.5,density:1.0};assert!(r.validate().is_err());
         r=request();r.document.slots[0].components[0].geometry=CustomMaskGeometry::Brush {
-            points:vec![[0.5,0.5];257],radius:0.1,feather:0.5,density:1.0};assert!(r.validate().is_err());
-        r=request();r.document.slots[0].components=vec![r.document.slots[0].components[0].clone();257];assert!(r.validate().is_err());
+            points:vec![[0.5,0.5];MAX_CUSTOM_MASK_POINTS+1],radius:0.1,feather:0.5,density:1.0};assert!(r.validate().is_err());
+        r=request();r.document.slots[0].components=vec![r.document.slots[0].components[0].clone();MAX_CUSTOM_MASK_COMPONENTS+1];assert!(r.validate().is_err());
         r=request();r.document.slots[0].components[0].geometry=CustomMaskGeometry::LuminanceRange {
             lower:1.0,upper:0.0,feather:0.1,density:1.0};assert!(r.validate().is_err());
         r=request();r.document.slots[0].components[0].geometry=CustomMaskGeometry::Radial {

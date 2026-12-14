@@ -52,6 +52,7 @@ fn all_render_entries_and_export_share_real_source_materials() -> Result<()> {
     sdk.render_viewport(
         &recipe,
         ViewportJob::for_full_canvas(extent, extent, RenderFidelity::ExactSettled),
+        None,
     )?;
     assert_registered(&sdk);
     let viewport_stages = stages(&sdk);
@@ -203,7 +204,8 @@ fn invalid_recipe_closes_each_entered_render_lifecycle_once() -> Result<()> {
     assert!(sdk
         .render_viewport(
             &invalid,
-            ViewportJob::for_full_canvas(extent, extent, RenderFidelity::ExactSettled)
+            ViewportJob::for_full_canvas(extent, extent, RenderFidelity::ExactSettled),
+            None,
         )
         .is_err());
     let metrics = sdk.render_metrics();
@@ -258,9 +260,9 @@ fn cache_disabled_requests_and_identity_stages_have_no_lookup_key() -> Result<()
     let (mut sdk, _, _) = session(0, false);
     let _photo = photo_fixture(&mut sdk)?;
     for (interactive, neutral_compare) in [(true, false), (false, true)] {
-        sdk.render_preview_with_mode(&Recipe::default(), PreviewOptions {
+        sdk.render_preview_with_flags(&Recipe::default(), PreviewOptions {
             neutral_compare, ..PreviewOptions::default()
-        }, interactive)?;
+        }, interactive, false)?;
         let render = sdk.materials.trace.iter().find(|t| t.stage_id == "RenderPixels").unwrap();
         assert!(render.cache_lookups.is_empty());
         assert!(render.materials.lookups.is_empty());

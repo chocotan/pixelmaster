@@ -190,6 +190,25 @@ export class AtomicPresenter {
   };
 
   private failedVersion: VersionBarrier | null = null;
+  private cameraOverview: TextureSlotState | null = null;
+
+  getCameraOverview = (): TextureSlotState | null => this.cameraOverview;
+
+  /** An overview follows the edit across camera positions, never satisfying an exact viewport request. */
+  setCameraOverview(frame: StageTextureCandidate): void {
+    const { version, fullSize, validRect, width, height, rgba } = frame;
+    const target = this.target;
+    if (target.cropEditing || frame.role !== 'after' || frame.kind === 'original' || frame.quality !== 'exact' ||
+        version.photoEpoch !== target.version.photoEpoch || version.intentSeq !== target.version.intentSeq ||
+        version.geometryRevision !== target.version.geometryRevision || !target.crop ||
+        !textureMatchesCrop(frame, target.crop, false) || !sameSizeWithTolerance(fullSize, target.canvasSize, 0) ||
+        validRect.x !== 0 || validRect.y !== 0 || validRect.width !== fullSize.width || validRect.height !== fullSize.height ||
+        !Number.isSafeInteger(width) || !Number.isSafeInteger(height) || width < 1 || height < 1 ||
+        rgba.byteLength !== width * height * 4 || this.cameraOverview) return;
+    this.cameraOverview = { ...frame, kind: 'edited', uploadedToGl: false, visibleRectCovered: true, targetDensityMet: false,
+      contentDigest: frame.contentDigest ?? computeContentDigest('after', width, height, validRect, version, rgba) };
+    this.notify();
+  }
 
   private presented: PresentedSnapshot = {
     version: { photoEpoch: 0, intentSeq: 0, geometryRevision: 0, viewportSeq: 0 },
@@ -269,6 +288,7 @@ export class AtomicPresenter {
     };
     this.staged = { after: null, neutral: null, uncropped: null, overlay: null };
     this.failedVersion = null;
+    this.cameraOverview = null;
     this.presented = {
       version,
       afterViewport: null,
@@ -284,6 +304,8 @@ export class AtomicPresenter {
     if (next.version.photoEpoch !== this.target.version.photoEpoch) {
       this.reset(next.version.photoEpoch);
     }
+    if (next.version.intentSeq !== this.target.version.intentSeq ||
+        next.version.geometryRevision !== this.target.version.geometryRevision) this.cameraOverview = null;
     this.target = next;
     for (const role of ['after', 'neutral', 'uncropped', 'overlay'] as const) {
       const slot = this.staged[role];
@@ -404,7 +426,7 @@ export class AtomicPresenter {
       if (version.geometryRevision < this.target.version.geometryRevision) return 'stale_geometry';
       if (version.intentSeq < this.target.version.intentSeq) return 'stale_intent';
     }
-    if (version.viewportSeq < this.target.version.viewportSeq) return 'stale_viewport';
+    if (role !== 'overlay' && version.viewportSeq < this.target.version.viewportSeq) return 'stale_viewport';
 
     for (const baseline of [this.getPresentedSlot(role), this.staged[role]]) {
       if (!baseline) continue;
@@ -417,7 +439,7 @@ export class AtomicPresenter {
       const sameRecipe = version.geometryRevision === baseline.version.geometryRevision &&
         (recipeIndependent || version.intentSeq === baseline.version.intentSeq);
       if (!sameRecipe) continue;
-      if (version.viewportSeq < baseline.version.viewportSeq) return 'stale_viewport';
+      if (role !== 'overlay' && version.viewportSeq < baseline.version.viewportSeq) return 'stale_viewport';
       if (QUALITY_RANK[candidate.quality] < QUALITY_RANK[baseline.quality]) return 'quality_downgrade';
       if (
         role !== 'overlay' &&
@@ -559,6 +581,11 @@ export class AtomicPresenter {
 
     if (sceneReady && this.isReadyToPromote('after') && this.staged.after) {
       nextAfter = this.staged.after;
+      if (nextAfter.kind === 'edited' && nextAfter.quality === 'exact' &&
+          nextAfter.validRect.x === 0 && nextAfter.validRect.y === 0 &&
+          nextAfter.validRect.width === nextAfter.fullSize.width && nextAfter.validRect.height === nextAfter.fullSize.height) {
+        this.cameraOverview = nextAfter;
+      }
       nextStaged.after = null;
       nextVersion = nextAfter.version;
       promotedRoles.push('after');
@@ -576,7 +603,8 @@ export class AtomicPresenter {
       promotedRoles.push('uncropped');
     }
 
-    if (sceneReady && this.isReadyToPromote('overlay') && this.staged.overlay) {
+    // Overlay masks depend only on photoEpoch + geometryRevision, never on a pending color render.
+    if (this.isReadyToPromote('overlay') && this.staged.overlay) {
       nextOverlay = this.staged.overlay;
       nextStaged.overlay = null;
       promotedRoles.push('overlay');

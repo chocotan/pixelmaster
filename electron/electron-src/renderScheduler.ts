@@ -1,13 +1,27 @@
-type Job = {
+import type { NativeOperationIntent } from '../shared/renderProtocol';
+
+type SerialPolicy = {
+  mode?: 'serial';
   key?: string;
   priority: number;
   preemptible?: boolean;
+  boundary?: 'photo' | 'close';
+  idleTrim?: boolean;
+};
+
+// Session ownership is serial by default. Only serial calls enter the priority queue.
+export type NativeOperationPolicy =
+  | SerialPolicy
+  | { mode: 'independent'; priority: number; preemptible?: never }
+  | { mode: 'tracked'; priority: number; preemptible?: never };
+
+type Job = SerialPolicy & {
   run: () => Promise<unknown>;
   resolve: (value: unknown) => void;
   reject: (reason: unknown) => void;
 };
 
-/** One native Session call at a time; foreground edits outrank background histogram, neutral, and analysis. */
+/** Serial Session calls only; invalidation also cancels concurrent snapshot analysis. */
 export function createNativeRenderScheduler(cancel: () => void) {
   const pending: Job[] = [];
   let active: Job | undefined;
@@ -32,12 +46,11 @@ export function createNativeRenderScheduler(cancel: () => void) {
       for (const job of pending.splice(0)) {
         job.reject(new Error('SDK operation cancelled: photo epoch changed'));
       }
-      if (active && !cancelled) {
-        cancelled = true;
-        cancel();
-      }
+      // Analysis runs outside this queue but shares the submitted operation generation.
+      cancelled = true;
+      cancel();
     },
-    submit<T>(options: { key?: string; priority: number; preemptible?: boolean }, run: () => Promise<T>): Promise<T> {
+    submit<T>(options: SerialPolicy, run: () => Promise<T>): Promise<T> {
       return new Promise<T>((resolve, reject) => {
         if (options.key) {
           const index = pending.findIndex((job) => job.key === options.key);
@@ -68,57 +81,133 @@ function parseManualCommandAction(raw: unknown): string | null {
   }
 }
 
-/** Native method routing describes lock ownership, not renderer backend names. */
-export function nativeRequestPolicy(
-  method: string,
-  args: unknown[],
-): { key?: string; priority: number; preemptible?: boolean } {
-  if (method === 'loadPhoto' || method === 'close') return { priority: -10 };
+const independent = new Set([
+  'cancel', 'cancelModelWork', 'resetCancellation', 'getProgress', 'clearProgress',
+  'cancellationState', 'setProgressCallback', 'capabilitiesJson', 'revisionSnapshotJson',
+  'computeWarpGrid', 'prepareSinglePhoto', 'loadProjectPrepState', 'gpuBudgetSnapshotJson',
+  'scheduleRawWindow', 'cancelRawWindow', 'readThumbnailCached', 'loadEffectPyramidPreview',
+]);
+
+/**
+ * Pure intent-based scheduling policy.
+ * Routes priority, preemption, coalescing key, and lifecycle boundaries strictly from named intent fields.
+ */
+export function policyForOperationIntent(intent: NativeOperationIntent): NativeOperationPolicy {
+  switch (intent.kind) {
+    case 'independent':
+      return { mode: 'independent', priority: 90 };
+    case 'analyze':
+      // Snapshot analysis shares cancellation and idle accounting, but not the serial queue.
+      return { mode: 'tracked', priority: 60 };
+    case 'loadPhoto':
+      return { priority: -10, boundary: 'photo' };
+    case 'close':
+      return { priority: -10, boundary: 'close' };
+    case 'renderCropPreview':
+      return intent.neutralCompare
+        ? { key: 'viewport-neutral', priority: 55, preemptible: true }
+        : { key: 'viewport-settled', priority: 25, preemptible: true };
+    case 'renderViewport':
+      if (intent.cameraOverview) return { key: 'camera-overview', priority: 60, preemptible: true };
+      if (intent.neutralCompare) {
+        return intent.interactive
+          ? { key: 'viewport-neutral', priority: 5 }
+          : { key: 'viewport-neutral', priority: 55, preemptible: true };
+      }
+      return intent.interactive
+        ? { key: 'viewport-draft', priority: 0 }
+        : { key: 'viewport-settled', priority: 25, preemptible: true };
+    case 'computeGlobalHistogram':
+      return { key: 'global-histogram', priority: 65, preemptible: true };
+    case 'renderPreview':
+      if (intent.neutralCompare) {
+        return intent.interactive
+          ? { key: 'before', priority: 5 }
+          : { key: 'before', priority: 70, preemptible: true };
+      }
+      if (intent.skipHistogram) {
+        return { key: `blend:${intent.blendKey ?? ''}`, priority: 20 };
+      }
+      return intent.interactive
+        ? { key: 'draft', priority: 0 }
+        : { key: 'settled', priority: 30, preemptible: true };
+    case 'renderRegion':
+      return intent.interactive
+        ? { key: 'region-draft', priority: 0 }
+        : { key: 'region-tile', priority: 40, preemptible: true };
+    case 'localOverlay':
+      return { key: 'local-overlay', priority: 35, preemptible: true };
+    case 'liquifyOverlay':
+      return { priority: 45, preemptible: true };
+    case 'manualCommand':
+      if (intent.action === 'status') {
+        return { priority: 50, preemptible: true };
+      }
+      if (intent.action === 'exportState') {
+        return { priority: 30 };
+      }
+      return { priority: 10 };
+    case 'applyDocumentState':
+      return { priority: 15 };
+    case 'planSyncPrebake':
+      return { priority: 55, preemptible: true };
+    case 'prebakeTargetPhoto':
+      return { key: 'prebake', priority: 75, preemptible: true };
+    case 'prewarmStartupModels':
+      return { key: 'warmup', priority: 80, preemptible: true };
+    case 'trimIdleResources':
+      return { key: 'trim', priority: 85, preemptible: true, idleTrim: true };
+    case 'serialDefault':
+      return { priority: 10 };
+  }
+}
+
+/**
+ * Translate legacy positional N-API method calls into named `NativeOperationIntent`.
+ * Used by `nativeBridge` proxy calls and preserved for compatibility with existing policy tests.
+ */
+export function intentFromNativeCall(method: string, args: unknown[]): NativeOperationIntent {
+  if (independent.has(method)) return { kind: 'independent', method };
+  if (method === 'analyzeCurrentPhoto') return { kind: 'analyze' };
+  if (method === 'loadPhoto') return { kind: 'loadPhoto' };
+  if (method === 'close') return { kind: 'close' };
   if (method === 'renderCropPreview') {
-    return args[5] ? { key: 'viewport-neutral', priority: 55, preemptible: true }
-      : { key: 'viewport-settled', priority: 25, preemptible: true };
+    return { kind: 'renderCropPreview', neutralCompare: Boolean(args[5]) };
   }
   if (method === 'renderViewport') {
-    if (args[9]) {
-      return args[10]
-        ? { key: 'viewport-neutral', priority: 5 }
-        : { key: 'viewport-neutral', priority: 55, preemptible: true };
-    }
-    return args[10] ? { key: 'viewport-draft', priority: 0 } : { key: 'viewport-settled', priority: 25, preemptible: true };
+    return {
+      kind: 'renderViewport',
+      neutralCompare: Boolean(args[9]),
+      interactive: Boolean(args[10]),
+    };
   }
-  if (method === 'computeGlobalHistogram') {
-    return { key: 'global-histogram', priority: 65, preemptible: true };
-  }
+  if (method === 'computeGlobalHistogram') return { kind: 'computeGlobalHistogram' };
   if (method === 'renderPreview') {
-    if (args[5]) {
-      return args[6]
-        ? { key: 'before', priority: 5 }
-        : { key: 'before', priority: 70, preemptible: true };
-    }
-    if (args[7]) return { key: `blend:${String(args[0])}`, priority: 20 };
-    return args[6] ? { key: 'draft', priority: 0 } : { key: 'settled', priority: 30, preemptible: true };
+    return {
+      kind: 'renderPreview',
+      neutralCompare: Boolean(args[5]),
+      interactive: Boolean(args[6]),
+      skipHistogram: Boolean(args[7]),
+      blendKey: String(args[0] ?? ''),
+    };
   }
   if (method === 'renderRegion') {
-    return args[8] ? { key: 'region-draft', priority: 0 } : { key: 'region-tile', priority: 40, preemptible: true };
+    return { kind: 'renderRegion', interactive: Boolean(args[8]) };
   }
-  if (method === 'analyzeCurrentPhoto') return { key: 'analyze', priority: 60, preemptible: true };
-  if (method === 'getLocalOverlay') return { key: 'local-overlay', priority: 35, preemptible: true };
-  if (method === 'liquifyFreezeOverlay' || method === 'liquifyWarpGrid') {
-    return { priority: 45, preemptible: true };
-  }
+  if (method === 'getLocalOverlay' || method === 'getCustomMaskOverlay') return { kind: 'localOverlay' };
+  if (method === 'liquifyFreezeOverlay' || method === 'liquifyWarpGrid') return { kind: 'liquifyOverlay' };
   if (method === 'liquifyCommand' || method === 'repairCommand') {
-    const action = parseManualCommandAction(args[0]);
-    if (action === 'exportState' || action === 'status') {
-      return { priority: 50, preemptible: true };
-    }
+    return { kind: 'manualCommand', action: parseManualCommandAction(args[0]) };
   }
-  if (method === 'applyCustomMasks' || method === 'setDcpProfile') return { priority: 15 };
-  if (method === 'planSyncPrebake') return { priority: 55, preemptible: true };
-  if (method === 'prebakeTargetPhoto') return { key: 'prebake', priority: 75, preemptible: true };
-  if (method === 'prewarmStartupModels') return { key: 'warmup', priority: 80, preemptible: true };
-  if (method === 'trimIdleResources') return { key: 'trim', priority: 85, preemptible: true };
-  if (method === 'scheduleRawWindow' || method === 'cancelRawWindow' || method === 'readThumbnailCached' || method === 'loadEffectPyramidPreview') {
-    return { priority: 90, preemptible: true };
-  }
-  return { priority: 10 };
+  if (method === 'applyCustomMasks' || method === 'setDcpProfile') return { kind: 'applyDocumentState' };
+  if (method === 'planSyncPrebake') return { kind: 'planSyncPrebake' };
+  if (method === 'prebakeTargetPhoto') return { kind: 'prebakeTargetPhoto' };
+  if (method === 'prewarmStartupModels') return { kind: 'prewarmStartupModels' };
+  if (method === 'trimIdleResources') return { kind: 'trimIdleResources' };
+  return { kind: 'serialDefault' };
+}
+
+/** Native method routing describes lock ownership, not renderer backend names. */
+export function nativeRequestPolicy(method: string, args: unknown[]): NativeOperationPolicy {
+  return policyForOperationIntent(intentFromNativeCall(method, args));
 }

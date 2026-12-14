@@ -8,13 +8,22 @@ impl WgpuBackend {
         height: u32,
         params: &AdjustParams,
     ) -> Result<Frame> {
-        self.render_geometry(region, Some([width, height]), params)
+        self.render_geometry(region, Some([width, height]), None, params)
+    }
+    pub(super) fn render_geometry_scaled_region(
+        &self,
+        canvas: [u32; 2],
+        region: [u32; 4],
+        params: &AdjustParams,
+    ) -> Result<Frame> {
+        self.render_geometry(Some(region), Some([region[2], region[3]]), Some(canvas), params)
     }
     pub(super) fn render_geometry_export(&self, params: &AdjustParams) -> Result<Frame> {
-        self.render_geometry(None, None, params)
+        self.render_geometry(None, None, None, params)
     }
     fn render_geometry(
         &self, region: Option<[u32; 4]>, requested_size: Option<[u32; 2]>,
+        canvas_override: Option<[u32; 2]>,
         params: &AdjustParams,
     ) -> Result<Frame> {
         let state = self.state()?;
@@ -41,7 +50,13 @@ impl WgpuBackend {
             )
             .collect();
         let local_color = wgpu_params::local_color_sidecars(params)?;
-        let (canvas_width, canvas_height) = if region.is_some() {
+        let (canvas_width, canvas_height) = if let Some([cw, ch]) = canvas_override {
+            ensure!(
+                pm_render_contract::RenderExtent::source(cw, ch).is_ok(),
+                "scaled viewport canvas exceeds supported source envelope"
+            );
+            (cw, ch)
+        } else if region.is_some() {
             params
                 .crop
                 .frame(crate::crop::SourceSize {

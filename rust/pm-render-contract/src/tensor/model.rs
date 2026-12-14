@@ -18,7 +18,7 @@ impl TensorModel {
         match self {
             Self::Scrfd | Self::Pose => (640, 640),
             Self::Landmark => (192, 192),
-            Self::BodyParser => (768, 1024),
+            Self::BodyParser => (384, 512),
             Self::FaceParser | Self::Lama | Self::RawNindBayer => (512, 512),
         }
     }
@@ -57,7 +57,7 @@ mod tests {
             assert_eq!(model.input_extent(), extent);
             assert_eq!(model.aot_input_extent(), extent);
         }
-        assert_eq!(BodyParser.input_extent(), (768, 1024));
+        assert_eq!(BodyParser.input_extent(), (384, 512));
         assert_eq!(BodyParser.aot_input_extent(), (512, 512));
         assert_eq!(
             serde_json::to_string(&BodyParser).unwrap(),

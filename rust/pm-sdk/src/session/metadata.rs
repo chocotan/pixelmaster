@@ -8,15 +8,15 @@ impl Session {
     }
 
     pub fn detailed_timings(&self) -> &DetailedRenderTimings {
-        &self.detailed_timings
+        &self.diagnostics.detailed
     }
 
     pub fn render_timings_snapshot(&self) -> RenderStageTimings {
-        self.render_timings.clone()
+        self.diagnostics.timings.clone()
     }
 
     pub fn last_execution_contract(&self) -> &ExecutionContract {
-        &self.last_execution_contract
+        &self.diagnostics.contract
     }
 
     /// Preflight the identity and local prerequisites without loading or running a model.
@@ -28,7 +28,7 @@ impl Session {
         let model = pm_ai::model_paths::resolve_model_file(self.config.models()?, "rawnind_bayer.onnx");
         anyhow::ensure!(model.is_file(), "RawNIND model is unavailable");
         let engine = self.engine.as_ref().context("RAW renderer unavailable")?;
-        anyhow::ensure!(engine.backend_identity().backend.starts_with("wgpu-"), "RAW native denoise requires wgpu");
+        anyhow::ensure!(uses_wgpu_backend(self), "RAW native denoise requires wgpu");
         if self.config.backend != Backend::Cpu {
             anyhow::ensure!(std::env::var_os("PM_AI_CPU").is_none(), "RAW GPU denoise cannot fall back to PM_AI_CPU");
             anyhow::ensure!(pm_ai::session::render_cuda_device(engine.backend_identity())?.is_some(),
@@ -42,7 +42,7 @@ impl Session {
             "scrfd_2.5g_bnkps.onnx",
             "landmark_2d106.onnx",
             "yolov8n_pose.onnx",
-            "body_parsing_v5_base.onnx",
+            pm_ai::body_parser::MODEL_FILENAME,
             "face_parsing_segnext22.onnx",
         ];
         Capabilities {
@@ -134,6 +134,7 @@ pub(super) fn loaded_photo_info(
             .map(|wb| vec![wb.kelvin as f64, wb.tint as f64]),
         raw_denoise_ready: false,
         raw_denoise_unavailable_reason: Some("RAW runtime identity has not been verified".into()),
+        source_sha256: None,
         ai_analysis: None,
     }
 }

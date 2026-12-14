@@ -382,13 +382,70 @@ export const CurveEditor: React.FC<CurveEditorProps> = ({
     return 3;
   };
 
+  const dragStateRef = useRef<{
+    mode: 'point' | 'param';
+    idx: number;
+    region: number;
+    startY: number;
+    startVal: number;
+    pts: CurvePoint[];
+    moved: boolean;
+    regions: [number, number, number, number];
+  } | null>(null);
+  const attachWindowDrag = () => {
+    if (typeof window === 'undefined') return;
+    const onMove = (ev: MouseEvent) => {
+      const ds = dragStateRef.current;
+      if (!ds) return;
+      const [nx, ny] = toLocal(ev.clientX, ev.clientY);
+      if (ds.mode === 'param' && parametric) {
+        const nextVal = Math.round(
+          Math.min(100, Math.max(-100, ds.startVal + (ny - ds.startY) * 200)),
+        );
+        if (nextVal !== ds.regions[ds.region]) {
+          ds.moved = true;
+          ds.regions = [...ds.regions] as [number, number, number, number];
+          ds.regions[ds.region] = nextVal;
+          parametric.onChangeRegions(ds.regions, false);
+        }
+      } else if (ds.mode === 'point') {
+        const nextPts = moveCurvePoint(ds.pts, ds.idx, [nx, ny]);
+        ds.pts = nextPts;
+        ds.moved = true;
+        updateChannel(nextPts, false);
+      }
+    };
+    const onUp = () => {
+      window.removeEventListener('mousemove', onMove);
+      window.removeEventListener('mouseup', onUp);
+      const ds = dragStateRef.current;
+      dragStateRef.current = null;
+      if (!ds) return;
+      if (ds.mode === 'param' && parametric) {
+        if (ds.moved) parametric.onChangeRegions([...ds.regions] as [number, number, number, number], true);
+        setParamDrag(null);
+      } else if (ds.mode === 'point') {
+        setDragIdx(null);
+        if (ds.moved) updateChannel(ds.pts, true);
+      }
+    };
+    window.addEventListener('mousemove', onMove);
+    window.addEventListener('mouseup', onUp);
+  };
+
   const handleMouseDown = (e: React.MouseEvent<SVGSVGElement>) => {
     const [nx, ny] = toLocal(e.clientX, e.clientY);
     if (isParam && parametric) {
       if (e.button === 2) return;
       const zone = resolveZone(nx);
-      setParamDrag({ region: zone, startY: ny, startVal: parametric.regions[zone] ?? 0 });
+      const regions = [...parametric.regions] as [number, number, number, number];
+      setParamDrag({ region: zone, startY: ny, startVal: regions[zone] ?? 0 });
+      dragStateRef.current = {
+        mode: 'param', idx: -1, region: zone, startY: ny, startVal: regions[zone] ?? 0,
+        pts, moved: false, regions,
+      };
       parametric.onActiveRegionChange?.(zone);
+      attachWindowDrag();
       return;
     }
     const hitIdx = findHitIndex(nx, ny);
@@ -401,12 +458,36 @@ export const CurveEditor: React.FC<CurveEditorProps> = ({
         return;
       }
       setDragIdx(hitIdx);
+      dragStateRef.current = {
+        mode: 'point', idx: hitIdx, region: -1, startY: ny, startVal: 0,
+        pts, moved: false, regions: [0, 0, 0, 0],
+      };
+      attachWindowDrag();
       return;
     }
-    const inserted = [...pts, [nx, ny] as CurvePoint].sort((a, b) => a[0] - b[0]);
-    const idx = inserted.findIndex(([px, py]) => px === nx && py === ny);
+    // Enforce strict X monotonicity (>= 0.005 gap) so preset/engine curve validation never fails.
+    const safeX = Math.min(0.995, Math.max(0.005, nx));
+    const nearXIdx = pts.findIndex(([px]) => Math.abs(px - safeX) < 0.005);
+    if (nearXIdx >= 0) {
+      const moved = moveCurvePoint(pts, nearXIdx, [pts[nearXIdx][0], ny]);
+      setDragIdx(nearXIdx);
+      dragStateRef.current = {
+        mode: 'point', idx: nearXIdx, region: -1, startY: ny, startVal: 0,
+        pts: moved, moved: true, regions: [0, 0, 0, 0],
+      };
+      updateChannel(moved, false);
+      attachWindowDrag();
+      return;
+    }
+    const inserted = [...pts, [safeX, ny] as CurvePoint].sort((a, b) => a[0] - b[0]);
+    const idx = inserted.findIndex(([px, py]) => px === safeX && py === ny);
     setDragIdx(idx);
+    dragStateRef.current = {
+      mode: 'point', idx, region: -1, startY: ny, startVal: 0,
+      pts: inserted, moved: true, regions: [0, 0, 0, 0],
+    };
     updateChannel(inserted, false);
+    attachWindowDrag();
   };
 
   const handleDoubleClick = (e: React.MouseEvent<SVGSVGElement>) => {
@@ -424,6 +505,10 @@ export const CurveEditor: React.FC<CurveEditorProps> = ({
         );
         const next = [...parametric.regions] as [number, number, number, number];
         next[paramDrag.region] = nextVal;
+        if (dragStateRef.current) {
+          dragStateRef.current.regions = next;
+          dragStateRef.current.moved = true;
+        }
         parametric.onChangeRegions(next, false);
       } else {
         const zone = resolveZone(nx);
@@ -433,24 +518,37 @@ export const CurveEditor: React.FC<CurveEditorProps> = ({
       return;
     }
     if (dragIdx === null) return;
-    updateChannel(moveCurvePoint(pts, dragIdx, [nx, ny]), false);
+    const nextPts = moveCurvePoint(pts, dragIdx, [nx, ny]);
+    if (dragStateRef.current) {
+      dragStateRef.current.pts = nextPts;
+      dragStateRef.current.moved = true;
+    }
+    updateChannel(nextPts, false);
   };
 
-  const handleMouseUp = (commitOrLeave?: boolean) => {
-    if (isParam && parametric) {
-      if (paramDrag) {
-        parametric.onChangeRegions([...parametric.regions] as [number, number, number, number], true);
-        setParamDrag(null);
-      }
-      if (commitOrLeave) {
+  const handleMouseUp = (isLeave?: boolean) => {
+    if (isLeave) {
+      if (!paramDrag && isParam && parametric) {
         setHoverRegion(null);
         parametric.onActiveRegionChange?.(null);
       }
       return;
     }
+    const rawDs = dragStateRef.current;
+    const ds = rawDs && (rawDs.mode === 'point' || rawDs.mode === 'param') ? rawDs : null;
+    dragStateRef.current = null;
+    if (isParam && parametric) {
+      if (paramDrag) {
+        if (!ds || ds.moved) {
+          parametric.onChangeRegions([...parametric.regions] as [number, number, number, number], true);
+        }
+        setParamDrag(null);
+      }
+      return;
+    }
     if (dragIdx !== null) {
       setDragIdx(null);
-      updateChannel(pts, true);
+      if (!ds || ds.moved) updateChannel(pts, true);
     }
   };
 

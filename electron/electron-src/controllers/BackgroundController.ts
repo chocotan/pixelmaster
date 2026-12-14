@@ -1,7 +1,6 @@
+import type { EffectPyramidRequest, PrepareProjectRequest, SyncPrebakeRequest } from "../../shared/tasks";
 import {
   BackgroundCoordinator,
-  type PrepareProjectRequest,
-  type SyncPrebakeRequest,
 } from '../backgroundCoordinator';
 import type { exportQueue } from '../exportQueue';
 import { bufferToUint8Array } from '../nativeBridge';
@@ -15,18 +14,6 @@ export interface BackgroundControllerPorts {
   queue: Pick<typeof exportQueue, 'runBackgroundWorkerTask' | 'hasPendingExportWork'>;
   windows: () => Pick<Electron.BrowserWindow, 'isDestroyed' | 'webContents'>[];
   traceOp: TraceOperation;
-}
-
-export interface EffectPyramidRequest {
-  photoPath: string;
-  paramsJson: string;
-  curvesJson: string | null;
-  localCurvesJson: string | null;
-  dcpProfilePath: string | null;
-  customMaskDigestHex?: string | null;
-  targetEpoch: number;
-  maxEdge: number;
-  hasAuxiliaryState?: boolean;
 }
 
 /** Adapts the existing coordinator to its native planning and shared worker services. */

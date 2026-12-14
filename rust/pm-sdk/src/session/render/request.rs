@@ -67,6 +67,14 @@ impl Session {
         context: RenderContext,
         command: C,
     ) -> Result<C::Output> {
+        use pm_ai::portrait_trace as trace;
+        let _trace = trace::enter(trace::start(self.doc.source_sha256));
+        let started = trace::timer();
+        trace::event("render_start", || serde_json::json!({
+            "kind":format!("{:?}",context.kind),"neutral":context.neutral,"interactive":context.interactive,
+            "width":context.requested_width,"height":context.requested_height,
+            "installed_payload":self.doc.analysis_payload_key,
+        }));
         self.materials.trace.clear();
         let _span_scope = pm_render_contract::span_timing::SpanRequestScope::start();
         let neutral = context.neutral;
@@ -102,6 +110,10 @@ impl Session {
                 total_ms: outcome.total_ms,
             });
         }
+        trace::event("render_finish", || serde_json::json!({
+            "request_ms":trace::ms(started), "installed_payload":self.doc.analysis_payload_key,
+            "error":result.as_ref().err().map(|e|format!("{e:#}")),
+        }));
         result
     }
 }

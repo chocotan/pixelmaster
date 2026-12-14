@@ -12,8 +12,8 @@ pub(super) fn process_stage(
     let raw = StageCache::new(session).raw_wrinkle_prefix(frame, stage);
     let raw_hit = raw.is_some_and(|(_, hit)| hit);
     let acquired = if raw_hit {
-        session.render_timings.stage_hits += 1;
-        session.detailed_timings.stage_hits += 1;
+        session.diagnostics.timings.stage_hits += 1;
+        session.diagnostics.detailed.stage_hits += 1;
         session.retouch.touch_model(stage.index());
         None
     } else {
@@ -102,9 +102,9 @@ pub(super) fn process_stage(
     let cache_ms = (cache_after.key_build_ms - cache_before.key_build_ms)
         + (cache_after.restore_ms - cache_before.restore_ms)
         + (cache_after.persist_ms - cache_before.persist_ms);
-    session.render_timings.ort_ms += ort_ms;
-    session.detailed_timings.ort_run_ms += ort_ms;
-    session.detailed_timings.cpu_resample_ms += (wall_ms - ort_ms - cache_ms).max(0.0);
+    session.diagnostics.timings.ort_ms += ort_ms;
+    session.diagnostics.detailed.ort_run_ms += ort_ms;
+    session.diagnostics.detailed.cpu_resample_ms += (wall_ms - ort_ms - cache_ms).max(0.0);
     let provider = if ort_ms == 0.0 {
         "Cached".into()
     } else if let Some(model) = acquired.as_ref() {
@@ -136,6 +136,240 @@ pub(super) fn process_stage(
     })
 }
 
+/// Face ROI stages whose fine specular/pore fidelity benefits from native full-res L1 crops
+/// when `cache.base` is a downscaled preview canvas (`PREVIEW_EDGE`).
+#[inline]
+fn supports_native_hd_roi(stage_id: StageId) -> bool {
+    matches!(
+        stage_id,
+        StageId::Blemish | StageId::BlemishMultiHead | StageId::Qyg
+    )
+}
+
+/// Populate native full-resolution L1 RGB crops into `cache.native_hd_roi_inputs` for
+/// super-resolved face ROI stages (`Blemish` 1024px, `Qyg` 512px, `BlemishMultiHead` 512px)
+/// when `cache.base` is a downscaled preview canvas (`PREVIEW_EDGE`).
+fn populate_native_hd_roi_inputs(
+    session: &mut Session,
+    frame: &FrameExchange<'_>,
+    stage: &StageExchange,
+) -> Result<()> {
+    if !supports_native_hd_roi(stage.spec.id)
+        || !matches!(frame.request.view, View::Preview | View::Comparison)
+    {
+        return Ok(());
+    }
+    let ExecKind::RoiPatch { edge, .. } = stage.spec.exec else {
+        return Ok(());
+    };
+    let (full_w, full_h) = frame.request.full;
+    let mut cpu_reused: Vec<([u32; 4], Arc<SourceRgb>)> = Vec::new();
+    let pending: Vec<([u32; 4], [u32; 4])> = {
+        let Some(cache) = session.retouch.caches[frame.request.view.slot()].as_ref() else {
+            return Ok(());
+        };
+        let (base_w, base_h) = (cache.base.width, cache.base.height);
+        if full_w <= base_w && full_h <= base_h {
+            return Ok(());
+        }
+        let Some(ctx) = cache.features.as_ref() else {
+            return Ok(());
+        };
+        let origin = ctx.origin;
+        ctx.rois(stage.index())
+            .iter()
+            .filter_map(|roi| {
+                let rect = [
+                    roi.rect[0].saturating_sub(origin[0]),
+                    roi.rect[1].saturating_sub(origin[1]),
+                    roi.rect[2].saturating_sub(origin[0]).min(base_w),
+                    roi.rect[3].saturating_sub(origin[1]).min(base_h),
+                ];
+                if rect[2] <= rect[0] || rect[3] <= rect[1] {
+                    return None;
+                }
+                if (rect[2] - rect[0]).max(rect[3] - rect[1]) >= edge as u32 {
+                    return None;
+                }
+                if cache.native_hd_roi_inputs.contains_key(&(rect, edge)) {
+                    return None;
+                }
+                // Reuse an already-fetched higher-resolution native HD crop for the same rect
+                // (e.g. 1024px Blemish -> 512px Qyg) via fast CPU area downsample, avoiding a
+                // redundant GPU region readback.
+                if let Some((_, higher)) = cache
+                    .native_hd_roi_inputs
+                    .iter()
+                    .find(|((r, e), _)| *r == rect && *e > edge)
+                {
+                    if let Ok(down) = downsample_source_rgb_area(higher, edge) {
+                        cpu_reused.push((rect, Arc::new(down)));
+                        return None;
+                    }
+                }
+                let sx0 = ((rect[0] as f64 * full_w as f64 / base_w as f64).floor() as u32)
+                    .min(full_w.saturating_sub(1));
+                let sy0 = ((rect[1] as f64 * full_h as f64 / base_h as f64).floor() as u32)
+                    .min(full_h.saturating_sub(1));
+                let sx1 = ((rect[2] as f64 * full_w as f64 / base_w as f64).ceil() as u32)
+                    .clamp(sx0 + 1, full_w);
+                let sy1 = ((rect[3] as f64 * full_h as f64 / base_h as f64).ceil() as u32)
+                    .clamp(sy0 + 1, full_h);
+                if (sx1 - sx0) <= (rect[2] - rect[0]) && (sy1 - sy0) <= (rect[3] - rect[1]) {
+                    return None;
+                }
+                Some((rect, [sx0, sy0, sx1 - sx0, sy1 - sy0]))
+            })
+            .collect()
+    };
+    if !cpu_reused.is_empty() {
+        if let Some(cache) = session.retouch.caches[frame.request.view.slot()].as_mut() {
+            for (rect, rgb) in cpu_reused {
+                cache.native_hd_roi_inputs.insert((rect, edge), rgb);
+            }
+        }
+    }
+    if pending.is_empty() {
+        return Ok(());
+    }
+    // Ensure neutral curves before rendering L1 native crops (matching `prepare_retouch_base`).
+    let neutral_curves = Recipe::default().curves;
+    let empty_local = HashMap::new();
+    apply_curves_if_changed(session, &neutral_curves, &empty_local)?;
+    let l1_p = l1_params(frame.request.params);
+    let l1_hp = backend_params(
+        session,
+        &crate::masks::strip_halide_vertical_stretch_if_pose(
+            session.doc.analysis.as_deref(),
+            &l1_p,
+        ),
+    );
+    let mut prepared = Vec::with_capacity(pending.len());
+    for (rect, [sx, sy, sw, sh]) in pending {
+        session.cancel.check()?;
+        let region = run_with_renderer_retry(session, &l1_hp, |engine| {
+            super::super::base::render_base_region(engine, sx, sy, sw, sh, &l1_hp)
+        })?;
+        let rgb = resample_rgba_to_source_rgb(
+            &region.rgba,
+            region.width as usize,
+            region.height as usize,
+            edge,
+        )?;
+        prepared.push((rect, Arc::new(rgb)));
+    }
+    if let Some(cache) = session.retouch.caches[frame.request.view.slot()].as_mut() {
+        for (rect, rgb) in prepared {
+            cache.native_hd_roi_inputs.insert((rect, edge), rgb);
+        }
+    }
+    Ok(())
+}
+
+/// Area-averaging downsample from a higher-resolution `SourceRgb` into `edge x edge`.
+fn downsample_source_rgb_area(src: &SourceRgb, edge: usize) -> Result<SourceRgb> {
+    let (sw, sh) = (src.width(), src.height());
+    anyhow::ensure!(sw > 0 && sh > 0 && edge > 0, "invalid SourceRgb downsample");
+    let px_in = src.pixels();
+    let mut pixels = vec![0.0f32; edge * edge * 3];
+    let sx_scale = sw as f64 / edge as f64;
+    let sy_scale = sh as f64 / edge as f64;
+    pixels.par_chunks_exact_mut(edge * 3).enumerate().for_each(|(y, row)| {
+        let y0 = y as f64 * sy_scale;
+        let y1 = (y as f64 + 1.0) * sy_scale;
+        let iy0 = y0.floor() as usize;
+        let iy1 = (y1.ceil() as usize).min(sh);
+        for x in 0..edge {
+            let x0 = x as f64 * sx_scale;
+            let x1 = (x as f64 + 1.0) * sx_scale;
+            let ix0 = x0.floor() as usize;
+            let ix1 = (x1.ceil() as usize).min(sw);
+            let mut sum = [0.0f64; 3];
+            let mut wsum = 0.0f64;
+            for py in iy0..iy1 {
+                let wy = (y1.min(py as f64 + 1.0) - y0.max(py as f64)).max(0.0);
+                let row_off = py * sw;
+                for px in ix0..ix1 {
+                    let w = wy * (x1.min(px as f64 + 1.0) - x0.max(px as f64)).max(0.0);
+                    let i = (row_off + px) * 3;
+                    sum[0] += w * px_in[i] as f64;
+                    sum[1] += w * px_in[i + 1] as f64;
+                    sum[2] += w * px_in[i + 2] as f64;
+                    wsum += w;
+                }
+            }
+            let inv = if wsum > 0.0 { (1.0 / wsum) as f32 } else { 0.0 };
+            row[x * 3] = (sum[0] as f32 * inv).clamp(0.0, 1.0);
+            row[x * 3 + 1] = (sum[1] as f32 * inv).clamp(0.0, 1.0);
+            row[x * 3 + 2] = (sum[2] as f32 * inv).clamp(0.0, 1.0);
+        }
+    });
+    SourceRgb::new(edge, edge, pixels)
+}
+
+/// Area-averaging downsample (or bilinear upsample) from an RGBA region into `edge x edge` `SourceRgb`.
+fn resample_rgba_to_source_rgb(rgba: &[u8], sw: usize, sh: usize, edge: usize) -> Result<SourceRgb> {
+    anyhow::ensure!(sw > 0 && sh > 0 && edge > 0 && rgba.len() == sw * sh * 4, "invalid native ROI frame");
+    let inv255 = 1.0f32 / 255.0;
+    let mut pixels = vec![0.0f32; edge * edge * 3];
+    let sx_scale = sw as f64 / edge as f64;
+    let sy_scale = sh as f64 / edge as f64;
+    let use_area = sx_scale > 1.0 || sy_scale > 1.0;
+    pixels.par_chunks_exact_mut(edge * 3).enumerate().for_each(|(y, row)| {
+        if use_area {
+            let y0 = y as f64 * sy_scale;
+            let y1 = (y as f64 + 1.0) * sy_scale;
+            let iy0 = y0.floor() as usize;
+            let iy1 = (y1.ceil() as usize).min(sh);
+            for x in 0..edge {
+                let x0 = x as f64 * sx_scale;
+                let x1 = (x as f64 + 1.0) * sx_scale;
+                let ix0 = x0.floor() as usize;
+                let ix1 = (x1.ceil() as usize).min(sw);
+                let mut sum = [0.0f64; 3];
+                let mut wsum = 0.0f64;
+                for py in iy0..iy1 {
+                    let wy = (y1.min(py as f64 + 1.0) - y0.max(py as f64)).max(0.0);
+                    let row_off = py * sw;
+                    for px in ix0..ix1 {
+                        let w = wy * (x1.min(px as f64 + 1.0) - x0.max(px as f64)).max(0.0);
+                        let i = (row_off + px) * 4;
+                        sum[0] += w * rgba[i] as f64;
+                        sum[1] += w * rgba[i + 1] as f64;
+                        sum[2] += w * rgba[i + 2] as f64;
+                        wsum += w;
+                    }
+                }
+                let inv = if wsum > 0.0 { (1.0 / (wsum * 255.0)) as f32 } else { 0.0 };
+                row[x * 3] = (sum[0] as f32 * inv).clamp(0.0, 1.0);
+                row[x * 3 + 1] = (sum[1] as f32 * inv).clamp(0.0, 1.0);
+                row[x * 3 + 2] = (sum[2] as f32 * inv).clamp(0.0, 1.0);
+            }
+        } else {
+            let fy = ((y as f64 + 0.5) * sy_scale - 0.5).clamp(0.0, (sh - 1) as f64);
+            let iy0 = fy.floor() as usize;
+            let iy1 = (iy0 + 1).min(sh - 1);
+            let ty = (fy - iy0 as f64) as f32;
+            for x in 0..edge {
+                let fx = ((x as f64 + 0.5) * sx_scale - 0.5).clamp(0.0, (sw - 1) as f64);
+                let ix0 = fx.floor() as usize;
+                let ix1 = (ix0 + 1).min(sw - 1);
+                let tx = (fx - ix0 as f64) as f32;
+                let i00 = (iy0 * sw + ix0) * 4;
+                let i10 = (iy0 * sw + ix1) * 4;
+                let i01 = (iy1 * sw + ix0) * 4;
+                let i11 = (iy1 * sw + ix1) * 4;
+                for c in 0..3 {
+                    let top = rgba[i00 + c] as f32 * (1.0 - tx) + rgba[i10 + c] as f32 * tx;
+                    let bot = rgba[i01 + c] as f32 * (1.0 - tx) + rgba[i11 + c] as f32 * tx;
+                    row[x * 3 + c] = (top * (1.0 - ty) + bot * ty) * inv255;
+                }
+            }
+        }
+    });
+    SourceRgb::new(edge, edge, pixels)
+}
+
 /// ROI adapter already returns protected/refined/normalized deltas. Resume entries are kept
 /// separately from complete feature caches on every inference/cancellation failure.
 fn process_roi(
@@ -148,6 +382,7 @@ fn process_roi(
     raw_prefix: Option<u64>,
     runtime: &ModelRuntime,
 ) -> Result<(StageData, Vec<features::CachedFeatureDelta512>)> {
+    populate_native_hd_roi_inputs(session, frame, stage)?;
     let (partial_key, mut completed) = StageCache::new(session).take_partial(frame, stage, input);
     let resumed = !completed.is_empty();
     let gpu = StageCache::new(session).use_gpu512(

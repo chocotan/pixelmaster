@@ -1,4 +1,5 @@
 import React from 'react';
+import { RotateCw } from 'lucide-react';
 import type { CropOverlayGuide, CropSettings } from '../../types/editor';
 import { sourceRectToDisplayRect, type CropDragHandle } from '../../state/cropMath';
 
@@ -6,6 +7,7 @@ interface CropOverlayProps {
   crop: CropSettings;
   frameWidth: number;
   frameHeight: number;
+  displayWidth?: number;
   guide: CropOverlayGuide;
   straightenToolActive: boolean;
   rotating: boolean;
@@ -20,6 +22,7 @@ export const CropOverlay: React.FC<CropOverlayProps> = React.memo(
     crop,
     frameWidth,
     frameHeight,
+    displayWidth,
     guide,
     straightenToolActive,
     rotating,
@@ -35,38 +38,48 @@ export const CropOverlay: React.FC<CropOverlayProps> = React.memo(
       crop.flipV,
     );
     const activeGuide = rotating ? 'grid' : guide;
+    const displayScale = displayWidth && displayWidth > 0 ? displayWidth / Math.max(1, frameWidth) : 1;
+    const px = 1 / Math.max(1e-4, displayScale);
 
     return (
       <>
         {straightenLine && (
           <svg
             viewBox={`0 0 ${frameWidth} ${frameHeight}`}
-            className="absolute inset-0 w-full h-full pointer-events-none z-30"
+            className="absolute inset-0 w-full h-full pointer-events-none z-30 overflow-visible"
           >
             <line
               x1={straightenLine.start[0] * frameWidth}
               y1={straightenLine.start[1] * frameHeight}
               x2={straightenLine.end[0] * frameWidth}
               y2={straightenLine.end[1] * frameHeight}
+              stroke="rgba(0, 0, 0, 0.7)"
+              strokeWidth={3.6 * px}
+            />
+            <line
+              x1={straightenLine.start[0] * frameWidth}
+              y1={straightenLine.start[1] * frameHeight}
+              x2={straightenLine.end[0] * frameWidth}
+              y2={straightenLine.end[1] * frameHeight}
               stroke="#EE2B5B"
-              strokeWidth={Math.max(2, Math.min(frameWidth, frameHeight) * 0.003)}
-              strokeDasharray="6 4"
+              strokeWidth={2 * px}
+              strokeDasharray={`${6 * px} ${4 * px}`}
             />
             <circle
               cx={straightenLine.start[0] * frameWidth}
               cy={straightenLine.start[1] * frameHeight}
-              r={Math.max(4, Math.min(frameWidth, frameHeight) * 0.005)}
+              r={5.5 * px}
               fill="#FFFFFF"
               stroke="#EE2B5B"
-              strokeWidth={2}
+              strokeWidth={2 * px}
             />
             <circle
               cx={straightenLine.end[0] * frameWidth}
               cy={straightenLine.end[1] * frameHeight}
-              r={Math.max(4, Math.min(frameWidth, frameHeight) * 0.005)}
+              r={5.5 * px}
               fill="#FFFFFF"
               stroke="#EE2B5B"
-              strokeWidth={2}
+              strokeWidth={2 * px}
             />
           </svg>
         )}
@@ -135,36 +148,48 @@ export const CropOverlay: React.FC<CropOverlayProps> = React.memo(
                 key={`rot-${corner}`}
                 title="拖动自由旋转角度"
                 onMouseDown={onRotateDown}
-                className={`absolute w-6 h-6 cursor-grab active:cursor-grabbing ${
+                className={`group/rot absolute w-7 h-7 flex items-center justify-center cursor-grab active:cursor-grabbing ${
                   corner === 'nw'
-                    ? '-top-6 -left-6'
+                    ? '-top-7 -left-7'
                     : corner === 'ne'
-                      ? '-top-6 -right-6'
+                      ? '-top-7 -right-7'
                       : corner === 'sw'
-                        ? '-bottom-6 -left-6'
-                        : '-bottom-6 -right-6'
+                        ? '-bottom-7 -left-7'
+                        : '-bottom-7 -right-7'
                 }`}
-              />
+              >
+                <span className="w-5 h-5 rounded-full bg-black/55 border border-white/50 text-white/85 opacity-60 group-hover/rot:opacity-100 group-hover/rot:scale-110 transition flex items-center justify-center shadow">
+                  <RotateCw className="w-3 h-3" />
+                </span>
+              </div>
             ))}
 
           {!straightenToolActive && (
             <>
               <div
                 onMouseDown={(e) => onHandleDown(e, 'n')}
-                className="absolute -top-1 left-1/2 -translate-x-1/2 w-7 h-2 bg-white rounded-sm shadow cursor-ns-resize"
-              />
+                className="absolute -top-2.5 left-1/2 -translate-x-1/2 w-12 h-5 flex items-center justify-center cursor-ns-resize"
+              >
+                <span className="w-8 h-1.5 bg-white rounded-sm shadow" />
+              </div>
               <div
                 onMouseDown={(e) => onHandleDown(e, 's')}
-                className="absolute -bottom-1 left-1/2 -translate-x-1/2 w-7 h-2 bg-white rounded-sm shadow cursor-ns-resize"
-              />
+                className="absolute -bottom-2.5 left-1/2 -translate-x-1/2 w-12 h-5 flex items-center justify-center cursor-ns-resize"
+              >
+                <span className="w-8 h-1.5 bg-white rounded-sm shadow" />
+              </div>
               <div
                 onMouseDown={(e) => onHandleDown(e, 'w')}
-                className="absolute -left-1 top-1/2 -translate-y-1/2 w-2 h-7 bg-white rounded-sm shadow cursor-ew-resize"
-              />
+                className="absolute -left-2.5 top-1/2 -translate-y-1/2 w-5 h-12 flex items-center justify-center cursor-ew-resize"
+              >
+                <span className="w-1.5 h-8 bg-white rounded-sm shadow" />
+              </div>
               <div
                 onMouseDown={(e) => onHandleDown(e, 'e')}
-                className="absolute -right-1 top-1/2 -translate-y-1/2 w-2 h-7 bg-white rounded-sm shadow cursor-ew-resize"
-              />
+                className="absolute -right-2.5 top-1/2 -translate-y-1/2 w-5 h-12 flex items-center justify-center cursor-ew-resize"
+              >
+                <span className="w-1.5 h-8 bg-white rounded-sm shadow" />
+              </div>
             </>
           )}
 
@@ -173,14 +198,14 @@ export const CropOverlay: React.FC<CropOverlayProps> = React.memo(
               <div
                 key={corner}
                 onMouseDown={(e) => onHandleDown(e, corner)}
-                className={`absolute w-4 h-4 ${
+                className={`absolute w-6 h-6 ${
                   corner === 'nw'
-                    ? '-top-1 -left-1 border-t-[3px] border-l-[3px] border-white cursor-nwse-resize'
+                    ? '-top-1.5 -left-1.5 border-t-[3.5px] border-l-[3.5px] border-white cursor-nwse-resize'
                     : corner === 'ne'
-                      ? '-top-1 -right-1 border-t-[3px] border-r-[3px] border-white cursor-nesw-resize'
+                      ? '-top-1.5 -right-1.5 border-t-[3.5px] border-r-[3.5px] border-white cursor-nesw-resize'
                       : corner === 'sw'
-                        ? '-bottom-1 -left-1 border-b-[3px] border-l-[3px] border-white cursor-nesw-resize'
-                        : '-bottom-1 -right-1 border-b-[3px] border-r-[3px] border-white cursor-nwse-resize'
+                        ? '-bottom-1.5 -left-1.5 border-b-[3.5px] border-l-[3.5px] border-white cursor-nesw-resize'
+                        : '-bottom-1.5 -right-1.5 border-b-[3.5px] border-r-[3.5px] border-white cursor-nwse-resize'
                 }`}
               />
             ))}

@@ -72,11 +72,19 @@ pub(crate) fn decoder_identity(path: &Path) -> ContentDigest {
     .0
 }
 
-pub(crate) fn analysis_request(model_id: ContentDigest, required: bool) -> AnalysisRequest {
+pub(crate) fn analysis_request_for_scope(
+    model_id: ContentDigest,
+    scope: pm_ai::analyzer::AnalysisScope,
+    required: bool,
+) -> AnalysisRequest {
+    let domain = match scope {
+        pm_ai::analyzer::AnalysisScope::Full => "analysis/combined-preprocess",
+        pm_ai::analyzer::AnalysisScope::Base => "analysis/base-preprocess",
+    };
     AnalysisRequest {
         model_id,
         preprocess_id: ArtifactKey::new(
-            "analysis/combined-preprocess",
+            domain,
             1,
             &[
                 pm_ai::analyzer::MODEL_REVISION.as_bytes(),
@@ -95,17 +103,22 @@ impl Session {
         self.materials.cache.clone()
     }
 
-    pub(super) fn remember_analysis_contract(&mut self, model_id: ContentDigest) -> Result<()> {
+    pub(super) fn remember_analysis_contract_for_scope(
+        &mut self,
+        model_id: ContentDigest,
+        scope: pm_ai::analyzer::AnalysisScope,
+    ) -> Result<()> {
         let analysis = self
             .doc
             .analysis
             .as_ref()
             .context("no installed analysis")?;
+        self.doc.analysis_scope = Some(scope);
         self.doc.analysis_contract = Some(InstalledAnalysisContract::new(
             self.doc
                 .source_sha256
                 .context("analysis source identity unavailable")?,
-            analysis_request(model_id, true),
+            analysis_request_for_scope(model_id, scope, true),
             self.cache_hub.analysis_component_digest_cached(analysis),
             analysis_resident_bytes(analysis),
             analysis,
@@ -126,6 +139,7 @@ impl Session {
         recipe: Arc<Recipe>,
         context: RenderContext,
     ) -> Result<RenderExchange> {
+        use pm_ai::analyzer::AnalysisScope;
         self.materials.trace.clear();
         let path = self.doc.path.as_ref().context("no photo loaded")?;
         let source_id = self
@@ -144,24 +158,93 @@ impl Session {
         if needs_features {
             retouch::validate_feature_geometry(&recipe.params)?;
         }
+        let body_demand = if context.neutral {
+            super::analysis::BodyShapingDemand::default()
+        } else {
+            super::analysis::BodyShapingDemand::from_params(&recipe.params)
+        };
+        let required_scope = if required {
+            body_demand.required_scope()
+        } else {
+            self.doc.analysis_scope.unwrap_or(AnalysisScope::Full)
+        };
+        let installed_scope = self.doc.analysis_scope.unwrap_or(AnalysisScope::Full);
+        let installed_satisfies =
+            self.doc.analysis.is_some() && installed_scope.satisfies(required_scope);
+        if required && body_demand.requires_explicit_models() && installed_satisfies {
+            if let Some(models_dir) = self.config.models_dir.as_deref() {
+                super::analysis::validate_explicit_body_shaping_demand(
+                    models_dir,
+                    body_demand,
+                    self.doc.analysis.as_deref(),
+                )?;
+            }
+        }
         let wants_analysis =
             !context.neutral && (self.doc.analysis.is_some() || required || context.retouch_active);
+        let effective_scope = if !installed_satisfies && required_scope == AnalysisScope::Base {
+            let has_full_cache = self
+                .config
+                .models_dir
+                .as_deref()
+                .and_then(|models| {
+                    self.cache_hub.analysis_cache_key_cached_for_scope(
+                        path,
+                        source_id,
+                        models,
+                        AnalysisScope::Full,
+                    )
+                })
+                .is_some_and(|full_key| {
+                    self.cache_hub
+                        .store()
+                        .and_then(|s| analysis_cache::read_from_store(s, &full_key))
+                        .or_else(|| {
+                            self.config
+                                .cache_dir
+                                .as_ref()
+                                .and_then(|dir| analysis_cache::read_in(&full_key, dir))
+                        })
+                        .is_some()
+                });
+            if has_full_cache {
+                AnalysisScope::Full
+            } else {
+                AnalysisScope::Base
+            }
+        } else {
+            required_scope
+        };
         let analysis = if !wants_analysis {
             None
-        } else if let Some(contract) = self.doc.analysis_contract.as_ref() {
-            let mut request = contract.request().clone();
-            request.required = required;
-            Some(request)
+        } else if installed_satisfies {
+            if let Some(contract) = self.doc.analysis_contract.as_ref() {
+                let mut request = contract.request().clone();
+                request.required = required;
+                Some(request)
+            } else {
+                self.config
+                    .models_dir
+                    .as_deref()
+                    .and_then(|models| {
+                        self.cache_hub
+                            .modelset_digest_cached_for_scope(models, installed_scope)
+                    })
+                    .map(|model| analysis_request_for_scope(model, installed_scope, required))
+            }
         } else {
             self.config
                 .models_dir
                 .as_deref()
-                .and_then(|models| self.cache_hub.modelset_digest_cached(models))
-                .map(|model| analysis_request(model, required))
+                .and_then(|models| {
+                    self.cache_hub
+                        .modelset_digest_cached_for_scope(models, effective_scope)
+                })
+                .map(|model| analysis_request_for_scope(model, effective_scope, required))
         };
-        if required && analysis.is_none() && self.doc.analysis.is_none() {
+        if required && analysis.is_none() && !installed_satisfies {
             // Preserve the native service's precise missing-model/configuration error.
-            self.analyze(false)?;
+            self.analyze_for_scope_and_demand(false, effective_scope, body_demand)?;
             bail!("analysis producer identity unavailable");
         }
         let version = self
@@ -191,12 +274,15 @@ impl Session {
                     .map_err(|error| material_error(error, &cancel))
             },
         )?;
-        let installed_material = self
-            .doc
-            .analysis
-            .clone()
-            .zip(self.doc.analysis_contract.as_ref())
-            .map(|(analysis, contract)| contract.bind(source_id, analysis))
+        let installed_material = installed_satisfies
+            .then(|| {
+                self.doc
+                    .analysis
+                    .clone()
+                    .zip(self.doc.analysis_contract.as_ref())
+                    .map(|(analysis, contract)| contract.bind(source_id, analysis))
+            })
+            .flatten()
             .transpose()?;
         let mut analyzer = |request: &AnalysisRequest,
                             source: &MaterialLease<SourceMaterial>,
@@ -210,7 +296,7 @@ impl Session {
                     return Ok(material.clone());
                 }
             }
-            self.analyze(false)
+            self.analyze_for_scope_and_demand(false, effective_scope, body_demand)
                 .map_err(|error| material_error(error, &self.cancel))?;
             production.check_cancelled()?;
             let contract = self.doc.analysis_contract.as_ref().ok_or_else(|| {

@@ -1,4 +1,5 @@
 use super::*;
+use crate::retouch::render::plan::FIRST_ACTIVATION_STAGES;
 use crate::execution::{ArtifactId, CacheAccess, LookupRequest, MaterialIdentity, MaterialLookup};
 
 pub(super) fn raw_prefix(geometry: &str, upstream: &[f32]) -> u64 {
@@ -84,8 +85,8 @@ impl<'a> StageCache<'a> {
     }
 
     fn hit(&mut self) {
-        self.session.render_timings.stage_hits += 1;
-        self.session.detailed_timings.stage_hits += 1;
+        self.session.diagnostics.timings.stage_hits += 1;
+        self.session.diagnostics.detailed.stage_hits += 1;
     }
 
     pub(super) fn enter(
@@ -102,7 +103,7 @@ impl<'a> StageCache<'a> {
             {
                 self.proven_noop(frame, stage)?;
             } else {
-                self.session.last_stage_records.push(stage.record(
+                self.session.diagnostics.stages.push(stage.record(
                     "Identity",
                     "not_required",
                     "outside_stage_closure",
@@ -113,7 +114,7 @@ impl<'a> StageCache<'a> {
             return Ok(true);
         }
         if request.strengths[i] == 0.0 {
-            self.session.last_stage_records.push(stage.record(
+            self.session.diagnostics.stages.push(stage.record(
                 "Identity",
                 "identity",
                 "zero_strength",
@@ -172,8 +173,8 @@ impl<'a> StageCache<'a> {
             )?;
             "proven_noop_scoped"
         };
-        self.session.detailed_timings.stage_proven_noops += 1;
-        self.session.last_stage_records.push(stage.record(
+        self.session.diagnostics.detailed.stage_proven_noops += 1;
+        self.session.diagnostics.stages.push(stage.record(
             "NoOp",
             outcome,
             "roi_outside_viewport",
@@ -210,7 +211,7 @@ impl<'a> StageCache<'a> {
                 .resident(request.view)
                 .and_then(|c| self.session.retouch.coverage_for(&c.key, i));
             self.hit();
-            self.session.last_stage_records.push(stage.record(
+            self.session.diagnostics.stages.push(stage.record(
                 "Cached",
                 if exact {
                     "ram_stage_hit"
@@ -257,7 +258,7 @@ impl<'a> StageCache<'a> {
                 )?;
                 stage.access.set(Some(CacheAccess::Hit));
                 self.session.retouch.touch_model(i);
-                self.session.last_stage_records.push(stage.record(
+                self.session.diagnostics.stages.push(stage.record(
                     "Cached",
                     "ram_tiled_hit",
                     "ram_stage_lru",
@@ -290,7 +291,7 @@ impl<'a> StageCache<'a> {
                 )?;
                 stage.access.set(Some(CacheAccess::Hit));
                 self.session.retouch.touch_model(i);
-                self.session.last_stage_records.push(stage.record(
+                self.session.diagnostics.stages.push(stage.record(
                     "Cached",
                     "disk_tiled_hit",
                     "request_cache",
@@ -345,7 +346,7 @@ impl<'a> StageCache<'a> {
                 &deltas,
                 &self.session.cancel,
             )?;
-            self.session.detailed_timings.cpu_resample_ms +=
+            self.session.diagnostics.detailed.cpu_resample_ms +=
                 started.elapsed().as_secs_f64() * 1000.0;
             StageData::Sparse(patches)
         };
@@ -359,7 +360,7 @@ impl<'a> StageCache<'a> {
             quality,
         )?;
         stage.access.set(Some(CacheAccess::Hit));
-        self.session.last_stage_records.push(stage.record(
+        self.session.diagnostics.stages.push(stage.record(
             "Cached",
             origin,
             if gpu { "roi_512_gpu" } else { "roi_512_cached" },
@@ -370,29 +371,67 @@ impl<'a> StageCache<'a> {
     }
 
     fn feature_material_covers(
-        &self,
+        &mut self,
         view: View,
         stage: usize,
         deltas: &[features::CachedFeatureDelta512],
-    ) -> bool {
-        let Some(cache) = self.resident(view) else { return false; };
-        let Some(context) = cache.features.as_ref() else { return false; };
+    ) -> Result<bool> {
+        let Some(cache) = self.session.retouch.cache_mut(view) else { return Ok(false); };
+        let Some(context) = cache.features.as_ref() else { return Ok(false); };
         let rois = context.rois(stage);
+        let spec = &STAGE_SPECS[stage];
+        let ExecKind::RoiPatch { edge, .. } = spec.exec else { return Ok(false); };
+        let activation = matches!(view, View::Preview | View::Comparison)
+            && FIRST_ACTIVATION_STAGES.contains(&spec.id);
+        let multihead = spec.id == StageId::BlemishMultiHead;
         if deltas.iter().enumerate().any(|(index, entry)| {
             entry.roi_idx >= rois.len()
                 || entry.edge == 0
+                || (activation && (entry.edge != edge
+                    || entry.multihead_masks_512.is_some() != multihead
+                    || entry.high_freq_512.is_some() != multihead))
                 || deltas[..index].iter().any(|previous| previous.roi_idx == entry.roi_idx)
         }) {
-            return false;
+            return Ok(false);
         }
         let [left, top] = cache.origin;
         let right = left.saturating_add(cache.base.width);
         let bottom = top.saturating_add(cache.base.height);
-        rois.iter().enumerate().all(|(index, roi)| {
+        let missing: Vec<_> = rois.iter().enumerate().filter_map(|(index, roi)| {
             let [rl, rt, rr, rb] = roi.rect;
-            rr <= rl || rb <= rt || rr <= left || rb <= top || rl >= right || rt >= bottom
-                || deltas.iter().any(|entry| entry.roi_idx == index)
-        })
+            (rr > rl && rb > rt && rr > left && rb > top && rl < right && rt < bottom
+                && !deltas.iter().any(|entry| entry.roi_idx == index)).then_some(*roi)
+        }).collect();
+        if missing.is_empty() {
+            return Ok(true);
+        }
+        if !activation || cache.origin != [0, 0]
+            || context.origin != cache.origin || context.canvas != (right, bottom)
+        {
+            return Ok(false);
+        }
+        for roi in missing {
+            self.session.cancel.check()?;
+            if roi.rect[2] > right || roi.rect[3] > bottom || !features::empty_preview_roi(cache, roi, edge)? {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    fn cached_feature(
+        &mut self,
+        view: View,
+        key: &FeatureDeltaKey,
+    ) -> Result<Option<Vec<features::CachedFeatureDelta512>>> {
+        let mut hit = self.session.retouch.feature_delta_cache.get(key).cloned();
+        if let Some(entries) = &hit {
+            if !self.feature_material_covers(view, key.stage, entries)? {
+                hit = None;
+            }
+        }
+        self.observe_feature(key, hit.as_deref());
+        Ok(hit)
     }
 
     fn feature_lookup(
@@ -415,15 +454,12 @@ impl<'a> StageCache<'a> {
             i,
             StageQuality::Exact,
         );
-        let exact = self.session.retouch.feature_delta_cache.get(&key).cloned()
-            .filter(|hit| self.feature_material_covers(request.view, i, hit));
-        self.observe_feature(&key, exact.as_deref());
-        if let Some(hit) = exact {
+        if let Some(hit) = self.cached_feature(request.view, &key)? {
             return Ok(Some((hit, StageQuality::Exact, "ram_delta_hit")));
         }
         if request.interactive {
             if let Some((selected, hit)) = self.session.retouch.find_interactive_feature_delta(frame.geom_key, i) {
-                let covers = self.feature_material_covers(request.view, i, &hit);
+                let covers = self.feature_material_covers(request.view, i, &hit)?;
                 self.observe_feature(&selected, covers.then_some(hit.as_slice()));
                 if covers {
                     return Ok(Some((hit, StageQuality::InteractiveApprox, "interactive_delta_approx_hit")));
@@ -432,27 +468,16 @@ impl<'a> StageCache<'a> {
         } else if let Some(hit) =
             self.session.try_load_persistent_feature_delta(request, i, &stage.upstream)?
         {
-            if self.feature_material_covers(request.view, i, &hit) {
+            if self.feature_material_covers(request.view, i, &hit)? {
                 self.session.retouch.insert_feature_delta(key.clone(), hit.clone());
-                self.insert_cross_scale(frame, stage, &hit);
+                self.session.insert_cross_scale_delta_if_eligible(frame, stage, &hit);
                 return Ok(Some((hit, StageQuality::Exact, "disk_request_cache_hit")));
             }
         }
         if matches!(request.view, View::Region { .. }) {
-            let cross = frame.cross_geom_key.as_deref().and_then(|geom| {
-                let key = feature_delta_key(
-                    geom,
-                    request.strengths,
-                    frame.sub.wocan_keep,
-                    i,
-                    StageQuality::Exact,
-                );
-                let deltas = self.session.retouch.feature_delta_cache.get(&key)
-                    .filter(|deltas| self.feature_material_covers(request.view, i, deltas));
-                self.observe_feature(&key, deltas.map(Vec::as_slice));
-                deltas.cloned()
-            });
-            if let Some(hit) = cross {
+            let Some(geom) = frame.cross_geom_key.as_deref() else { return Ok(None); };
+            let cross = FeatureDeltaKey { geom_key: geom.to_owned(), ..key.clone() };
+            if let Some(hit) = self.cached_feature(request.view, &cross)? {
                 self.session.retouch.insert_feature_delta(key, hit.clone());
                 return Ok(Some((hit, StageQuality::Exact, "preview_cross_scale_hit")));
             }
@@ -537,7 +562,7 @@ impl<'a> StageCache<'a> {
                     &stage.upstream,
                     &deltas,
                 )?;
-                self.insert_cross_scale(frame, stage, &deltas);
+                self.session.insert_cross_scale_delta_if_eligible(frame, stage, &deltas);
             }
             if !frame.request.interactive
                 || matches!(frame.request.view, View::Preview | View::Comparison)
@@ -563,7 +588,7 @@ impl<'a> StageCache<'a> {
             StageQuality::for_request(frame.request.interactive),
         )?;
         self.session.retouch.touch_model(stage.index());
-        self.session.last_stage_records.push(stage.record(
+        self.session.diagnostics.stages.push(stage.record(
             &output.provider,
             if output.raw_hit {
                 "raw_wrinkle_shared_hit"
@@ -583,23 +608,6 @@ impl<'a> StageCache<'a> {
             output.fallback,
         ));
         Ok(())
-    }
-
-    fn insert_cross_scale(
-        &mut self,
-        frame: &FrameExchange<'_>,
-        stage: &StageExchange,
-        deltas: &[features::CachedFeatureDelta512],
-    ) {
-        self.session.insert_cross_scale_delta_if_eligible(
-            frame.request.view,
-            frame.request.canvas,
-            frame.cross_geom_key.as_deref(),
-            frame.request.strengths,
-            frame.sub.wocan_keep,
-            stage.index(),
-            deltas,
-        );
     }
 
     pub(super) fn take_partial(
@@ -670,9 +678,10 @@ impl<'a> StageCache<'a> {
                 pixels,
                 &blocks,
             )?;
-        }
-        for (key, block) in blocks {
-            self.session.retouch.insert_tiled_block(key, block);
+            // TiledBlockKey has no quality dimension; approximate blocks must stay local.
+            for (key, block) in blocks {
+                self.session.retouch.insert_tiled_block(key, block);
+            }
         }
         Ok(())
     }

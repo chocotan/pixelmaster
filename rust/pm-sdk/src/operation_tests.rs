@@ -275,7 +275,7 @@ fn lockfree_prepared_analysis_discards_stale_result_after_photo_switch() -> Resu
     };
     let outcome = PreparedAnalysisOutcome {
         path: job.path.clone(),
-        stamp: job.stamp,
+        version: job.version,
         stamp_token: job.stamp_token.clone(),
         key: None,
         modelset_digest: None,
@@ -284,6 +284,8 @@ fn lockfree_prepared_analysis_discards_stale_result_after_photo_switch() -> Resu
         from_cache: true,
         analysis_payload_key: snapshot::analysis_payload_key(&analysis),
         analysis: Arc::new(analysis),
+        scope: pm_ai::analyzer::AnalysisScope::Full,
+        force: true,
     };
     let err = sdk.commit_prepared_analysis(outcome).unwrap_err();
     assert!(

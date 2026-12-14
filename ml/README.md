@@ -26,6 +26,9 @@ ml/
 | 路径 | 实际用途 |
 |---|---|
 | [train/train_retouch_v2.py](train/train_retouch_v2.py) | 用户自备成对 PNG 的 3/4 通道 `RetouchUNetV2` 训练、验证与 ONNX 导出 |
+| [train/train_retouch_candidate.py](train/train_retouch_candidate.py) | 分组清单的候选训练、完整验证选模及按轮恢复，不执行部署 |
+| [scripts/retouch_baseline.py](scripts/retouch_baseline.py) · [train/retouch_quality.py](train/retouch_quality.py) | 非部署候选的全量验证基线、按来源质量合同和开训条件检查 |
+| [train/retouch_objective.py](train/retouch_objective.py) · [端点适配](train/retouch_endpoint_metrics.py) | 训练与离线复核共用的原像素指标、来源与标签统计 |
 | [train/train_face_parsing.py](train/train_face_parsing.py) | 自备 22 类面部标签的 MSCAN/FPN 监督训练与 ONNX 导出 |
 | [train/unet.py](train/unet.py) | 可复用的 RGB 轻量残差 U-Net 定义 |
 | [train/masked_body_unet.py](train/masked_body_unet.py) | 可复用的 RGB+掩码残差 U-Net 定义与端点混合；无独立训练入口 |
@@ -127,13 +130,33 @@ CUDA_VISIBLE_DEVICES=0 python3 train/train_retouch_v2.py \
 
 内置验证指标包括方向余弦、残差幅度比、活跃区 MAE、无需修改样本误差与掩码零区误差。内置五列图只选最多 6 个明显变化的验证样本；必须另看完整验证集和无需修改样本。每次训练完成另保留两张长图：原图 / 新模型 / 自备目标，以及原图和两者的逐像素差值图。所有权重、清单、运行汇总、数值报告与图像仅留本地。
 
+### 新精修候选的验证约定
+
+上面的 `train_retouch_v2.py` 是历史入口，不用其截断验证结果定稿。新候选使用 `python3 train/train_retouch_candidate.py --help` 核对参数，先用 `--preflight` 校验，再用新的 `--run-id` 隔离运行。CPU 显式设置 `CUDA_VISIBLE_DEVICES=''` 并传 `--device cpu`；GPU 作业经预算和选卡确认后用一张卡的完整 `GPU-…` UUID 设置 `CUDA_VISIBLE_DEVICES`，进程内传 `--device cuda:0`。`retouch_objective.evaluate_val` 的快速抽样按来源、显式正负标签和难度分层；只用 `max_eval=None` 的完整验证定稿。禁止用测试或盲测调参。
+
+- 对同一输入、目标与允许区，报告不处理基线、活跃区及非活跃区 MAE、方向余弦、幅度比、全图 MAE、非活跃改动 P99 和负例误改。按图等权，空集合为 `null`。负例必须有可编辑像素；`neg_fp_u8` 在这些负例上按每张**全图**取均值，`by_label.negative.inactive_fp_u8` 只在每张**有效区**取均值，两者不能混用。四通道模型额外报告零掩码处原始输出的最大变化，不能先合成再量保护区。
+- 诊断复合分越小越好：`活跃 MAE + 6 × (1 − 方向余弦) + 3 × |幅度比 − 1|`；有可编辑负例时另加 `2 × 负例误改`。只有 `max_eval=None` 且 `expected` 绑定原清单分母、分源正负数、组归属与选择摘要，并且每个来源都有活跃正例和可编辑负例，才提供 `selection_score`。任何显式上限或未绑定清单的调用只作诊断。空集、缺标签、四通道缺掩码和非原生尺寸均报错；纯零掩码只作旁路检查，不计入负例误改。只能在输入、划分、后处理和公式完全相同的运行间比较。
+- 选模公式不是验收门槛。正式训练前按任务冻结目标改善、保护区与误修容差、关键来源和样本量，另核实数据权利与独立性。没有签署阈值、独立来源、真实应用对照与授权的结果不能用于发布。
+
+从 `ml/` 执行 `CUDA_VISIBLE_DEVICES='' python3 -B scripts/retouch_baseline.py --help`。针对显式标签、按组划分的 RGB 或 RGB+mask 同尺寸 PNG 配对，给出 `--feature`、`--sources`、`--in-ch`、`--native-size`、`--act-thr-u8`、`--mask-kind` 和唯一 `--run-id`。可用 `--candidate` 指定 `runs/retouch_candidate/` 下的相对 ONNX 路径。同批 CPU 对照会在 `evaluations/retouch_baseline/<run-id>/` 写出基线和未签署模板。旧双头、多头、需预合成的教师目标不能直接套入此入口。
+
+快速核对在同一命令加 `--quick N --seed 2026`，要求 `0 < N < 验证集数量`。按来源、正负和难度分层，优先使用清单条目 `difficulty`（非空字符串或有限数值），缺失时用本来源、同标签的有效区域目标变化中位数分层。该模式只限推理数量，仍会读取数据以核实身份和分层，记录实际入选清单，不接受独立审核凭证，不生成 `unsigned.json`，也不提供选模分数。
+
+1. 无合同 `--preflight` 仅检查数据，输出 `admitted:false`，不授予训练资格。`--independence-evidence` 指向独立数据复核记录，须匹配 `task`、`deployed`，包含 `reviewer`、`independent`、`unknown_groups` 和 `overlap_groups`。已知历史训练暴露不能签入基线；补齐证据后使用新的运行名生成基线，不改旧结果。
+2. `all` 为总体保留名，不得作为单独来源。来源以清单目录及条目中的 `source_id` 或 `dataset_id` 分层；清单级 `dataset_id` 为默认值。旧手部清单按已核对的 CRHD、PPR、EP 原组前缀分开；PPR10K、CRHD3K、CRHD-3K、EasyPortrait 分别归一为 `ppr`、`crhd`、`crhd`、`ep`。已知前缀忽略大小写，保留后缀和原组名；跨集检查与组数预算采用同一规范键。同组跨目录也要核对实际来源，来源缺失或冲突时拒绝。`task.population_sha256` 保留目录级样本身份，`selection_sha256` 还绑定新的分层身份。`task.evaluation_sources` 记录逐来源训练和验证标签数量；`val_active`、`val_inactive` 分别是活跃和非活跃指标实际参与平均的图数，一张图可同时计入两者。某来源缺少正例或负例，其他来源的数量不能代替。按功能、总体及每个数据来源分别预先约定 `unsigned.json` 中的 `plan.thresholds`。`min_active_improvement` 是相对现用活跃 MAE 的改善比例，`min_*_groups` 为独立组最低数，`*_u8` 用 RGB255 量纲；方向按余弦降幅、幅度按相对 1 的绝对偏差增量。缺测或超限分别记录，不能把同一模型的不同用途合并签署。
+3. 在独立审核版本中填写 `reviews` 的 data、rights、training、qa、product 五项。每项 `{path, sha256}` 指向以 `ml/` 为根的本地审核记录，记录 `reviewer`、`role`、`approved` 和 `plan_sha256`。摘要采用 `retouch_quality.digest(plan)`。这只核对材料和版本一致性，不验证审核人的身份或授予法律许可。
+4. 新训练和恢复都传 `--quality-contract`。合同摘要、基线、数据和代码版本均参与运行指纹。旧版本断点须用原版本恢复，不能跨版本忽略指纹。每轮推进断点和最终落盘前均核对部署基线、审核记录、数据清单和有序配对内容摘要。若任一材料失效即停止，不把本轮结果当作已验收。每轮保存 `quality_review`；最佳分数不替代质量通过。未满足准入不创建训练目录。分发检查和独立盲评另行执行。
+
+5. `--preflight` 只核数据和质量准入，不能与 `--resume` 合用。恢复粒度为完整轮次。`--stop-after` 只改变本次停点，不改变总轮数及学习率计划；`--resume` 只恢复同版 `ckpt/last.pt`，核对其中的最佳轮次、指纹、验证记录、EMA 更新数及调度进度，不读取独立 `best.pt` 续训。若在提交 `last.pt` 后、写当轮 JSON 前中断，可从该断点补出当轮记录；发现更晚的记录、此前记录缺失或当轮内容冲突则拒绝续写。`final.pt` 始终是完整末轮 EMA，记录该轮是否达标，禁止直接发布。`best.pt` 只保留总体及各来源均合格的最低分轮次，没有合格轮则不写 `best.pt`。`research_min` 另记研究最低分。已有 `evaluation.json` 的运行不再续写。未完成但留下 `final.pt`、`best.pt`、对照图或图像索引的运行须人工核对，不自动覆盖。每轮记录 EMA 张量摘要，恢复时核对当前 EMA 和最佳轮内容；仅 `last.pt` 可滚动替换，其余单文件用硬链接独占提交，目标文件系统须支持硬链接。正式新建和恢复在读数据前对 `run_id` 加非阻塞文件锁；锁文件保留不代表仍有作业，勿手动删除运行中的锁。
+
 ## 模型说明索引
 
 | 模型 | 功能 | 配方 |
 |---|---|---|
 | `face_parsing_segnext22` | 22 类面部解析 | [说明](models/face_parsing_segnext22/README.md) |
 | `body_parsing_convnext29` | 29 类人体解析接口；独立公共训练入口未提供 | [说明](models/body_parsing_convnext29/README.md) |
-| `body_parsing_v5` | DINOv2-B/DPT 29 类语义与四任务软蒙版；运行合同、下载和数据要求 | [说明](models/body_parsing_v5/README.md) |
+| `body_parsing_v5` | DINOv2-B/DPT 29 类语义与四任务软蒙版（已退休）；历史合同参考 | [说明](models/body_parsing_v5/README.md) |
+| `body_parsing_lite_v3` | ConvNeXt-Pico <40 MB 轻量化 29 类人体语义与四任务软蒙版；运行合同与下载要求 | [说明](models/body_parsing_lite_v3/README.md) |
 | `blemish` | 面部祛痘祛斑 | [说明](models/blemish/README.md) |
 | `textured` | 质感磨皮 | [说明](models/textured/README.md) |
 | `neutral_gray` | 中性灰磨皮 | [说明](models/neutral_gray/README.md) |

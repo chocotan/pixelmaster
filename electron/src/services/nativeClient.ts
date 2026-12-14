@@ -1,5 +1,5 @@
 import type { LiveGpuWarpGrid } from '../components/CanvasViewport';
-import type { RenderVersion } from '../../electron-src/renderProtocol';
+import type { RenderVersion } from '../../shared/renderProtocol';
 import type { AdjustParams, CropSettings, LocalOverlayFrame } from '../types/editor';
 
 export type LiquifyDabPayload = {
@@ -40,6 +40,9 @@ export interface LiquifyCommandResult {
   hasFreeze: boolean;
   canUndo: boolean;
   canRedo: boolean;
+  undoDepth?: number;
+  redoDepth?: number;
+  applied?: boolean;
   revision: number;
   width?: number;
   height?: number;
@@ -72,6 +75,9 @@ export interface RepairCommandResult {
   count: number;
   canUndo: boolean;
   canRedo: boolean;
+  undoDepth?: number;
+  redoDepth?: number;
+  applied?: boolean;
   revision: number;
   state?: string | null;
 }
@@ -96,6 +102,9 @@ export function parseLiquifyResult(raw: string): LiquifyCommandResult {
     hasFreeze: Boolean(st.hasFreeze),
     canUndo: Boolean(st.canUndo),
     canRedo: Boolean(st.canRedo),
+    ...(typeof st.undoDepth === 'number' ? { undoDepth: st.undoDepth } : {}),
+    ...(typeof st.redoDepth === 'number' ? { redoDepth: st.redoDepth } : {}),
+    ...(typeof st.applied === 'boolean' ? { applied: st.applied } : {}),
     revision: Number(st.revision ?? 0),
     width: typeof st.width === 'number' ? st.width : undefined,
     height: typeof st.height === 'number' ? st.height : undefined,
@@ -112,6 +121,9 @@ export function parseRepairResult(raw: string): RepairCommandResult {
     count: Number(st.count ?? 0),
     canUndo: Boolean(st.canUndo),
     canRedo: Boolean(st.canRedo),
+    ...(typeof st.undoDepth === 'number' ? { undoDepth: st.undoDepth } : {}),
+    ...(typeof st.redoDepth === 'number' ? { redoDepth: st.redoDepth } : {}),
+    ...(typeof st.applied === 'boolean' ? { applied: st.applied } : {}),
     revision: Number(st.revision ?? 0),
     state: st.state === undefined ? undefined : (st.state as string | null),
   };

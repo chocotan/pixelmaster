@@ -9,9 +9,9 @@ fn provider() -> RawProviderTiming {
 #[test]
 fn raw_publication_preserves_wall_totals_and_propagates_real_run_and_provider() {
     let (mut session, _, _) = crate::backend_tests::session(0, false);
-    session.render_timings.prepare_ms = 37.0;
-    session.render_timings.backend_wall_ms = 2.0;
-    session.render_timings.total_native_ms = 40.0;
+    session.diagnostics.timings.prepare_ms = 37.0;
+    session.diagnostics.timings.backend_wall_ms = 2.0;
+    session.diagnostics.timings.total_native_ms = 40.0;
     let scope = RawRequestScope::start();
     observe_provider(provider()); // Metadata fixture only; this test never initializes CUDA.
     measure(RawPhase::ModelLoad, || Ok::<_, ()>(())).unwrap();
@@ -19,20 +19,20 @@ fn raw_publication_preserves_wall_totals_and_propagates_real_run_and_provider() 
         measure(RawPhase::OrtRun, || Ok::<_, ()>(())))).unwrap();
     measure(RawPhase::Execution, || measure(RawPhase::OrtRun, || Ok::<_, ()>(()))).unwrap();
     session.record_raw_prepare_timings(scope.finish(true));
-    assert_eq!(session.render_timings.prepare_ms, 37.0);
-    assert_eq!(session.render_timings.backend_wall_ms, 2.0);
-    assert_eq!(session.render_timings.total_native_ms, 40.0);
-    assert!(session.render_timings.ort_ms > 0.0);
-    assert!(session.detailed_timings.ort_load_ms > 0.0);
-    assert_eq!(session.render_timings.ort_ms, session.detailed_timings.ort_run_ms);
-    assert_eq!(session.render_timings.provider.as_deref(), Some("CUDAExecutionProvider"));
-    let json = serde_json::to_value(&session.detailed_timings).unwrap();
+    assert_eq!(session.diagnostics.timings.prepare_ms, 37.0);
+    assert_eq!(session.diagnostics.timings.backend_wall_ms, 2.0);
+    assert_eq!(session.diagnostics.timings.total_native_ms, 40.0);
+    assert!(session.diagnostics.timings.ort_ms > 0.0);
+    assert!(session.diagnostics.detailed.ort_load_ms > 0.0);
+    assert_eq!(session.diagnostics.timings.ort_ms, session.diagnostics.detailed.ort_run_ms);
+    assert_eq!(session.diagnostics.timings.provider.as_deref(), Some("CUDAExecutionProvider"));
+    let json = serde_json::to_value(&session.diagnostics.detailed).unwrap();
     assert_eq!(json["rawPrepare"][0]["provider"]["gpuUuid"], "GPU-cpu-test-fixture");
     assert_eq!(json["rawPrepare"][0]["inference"]["runAttempts"], 1);
     assert_eq!(json["rawPrepare"][0]["calibration"]["runs"]["runAttempts"], 1);
-    assert_eq!(session.last_stage_records[0].stage_id, "RawNindDenoise");
-    assert_eq!(session.last_stage_records[0].cache_outcome, "miss");
-    let legacy = serde_json::to_value(&session.render_timings).unwrap();
+    assert_eq!(session.diagnostics.stages[0].stage_id, "RawNindDenoise");
+    assert_eq!(session.diagnostics.stages[0].cache_outcome, "miss");
+    let legacy = serde_json::to_value(&session.diagnostics.timings).unwrap();
     assert_eq!(legacy["rawPrepare"], json["rawPrepare"]);
     let mut old = json.as_object().unwrap().clone();
     old.remove("rawPrepare");
@@ -46,16 +46,16 @@ fn replay_and_failed_raw_work_have_honest_run_counts_and_stage_outcomes() {
     observe_provider(provider());
     measure(RawPhase::Replay, || Ok::<_, ()>(())).unwrap();
     session.record_raw_prepare_timings(replay.finish(true));
-    assert_eq!(session.render_timings.ort_ms, 0.0);
-    assert_eq!(session.last_stage_records.last().unwrap().cache_outcome, "replay");
+    assert_eq!(session.diagnostics.timings.ort_ms, 0.0);
+    assert_eq!(session.diagnostics.stages.last().unwrap().cache_outcome, "replay");
     let failed = RawRequestScope::start();
     observe_provider(provider());
     let _ = measure(RawPhase::Execution, || Err::<(), _>(()));
     session.record_raw_prepare_timings(failed.finish(false));
-    let failed = session.detailed_timings.raw_prepare.last().unwrap();
+    let failed = session.diagnostics.detailed.raw_prepare.last().unwrap();
     assert!(!failed.success);
     assert_eq!((failed.inference.attempts, failed.inference.completed), (1, 0));
-    assert_eq!(session.last_stage_records.last().unwrap().cache_outcome, "failed");
+    assert_eq!(session.diagnostics.stages.last().unwrap().cache_outcome, "failed");
 }
 #[cfg(feature = "wgpu-backend")]
 #[test]

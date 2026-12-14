@@ -65,6 +65,13 @@ interface RightInspectorProps {
     ltMask: number,
     ltSemantic: number,
   ) => void;
+  onLocalFieldsReset?: (
+    record: number,
+    fields: Array<{ key: (typeof LOCAL_FIELD_KEYS)[number]; defaultValue: number }>,
+    ltMask: number,
+    ltSemantic: number,
+    label: string,
+  ) => void;
   onLocalHslChange: (record: number, nextBank: number[], commit: boolean) => void;
   onResetLocalRecord: (record: number) => void;
   onDeleteAllMasks: () => void;
@@ -113,6 +120,7 @@ interface RightInspectorProps {
   onAiCreativeCommitSession: () => void;
   onAiCreativeCancelSession: () => void;
   onRepairAction: (action: 'undo' | 'redo' | 'clear') => void;
+  onCanvasToolChange?: (tool: import('../types/editor').CanvasToolMode) => void;
   onJumpHistory: (cursor: number) => void;
   onSavePreset: (name: string) => void;
   onSyncSelected: () => void;
@@ -145,6 +153,7 @@ export const RightInspector: React.FC<RightInspectorProps> = React.memo(({
   onPreviewCustomMaskOverlay,
   onUpdateCustomMaskUi,
   onLocalFieldChange,
+  onLocalFieldsReset,
   onLocalHslChange,
   onResetLocalRecord,
   onDeleteAllMasks,
@@ -188,6 +197,7 @@ export const RightInspector: React.FC<RightInspectorProps> = React.memo(({
   onAiCreativeCommitSession,
   onAiCreativeCancelSession,
   onRepairAction,
+  onCanvasToolChange,
   onJumpHistory,
   onSavePreset,
   onSyncSelected,
@@ -210,7 +220,10 @@ export const RightInspector: React.FC<RightInspectorProps> = React.memo(({
   const repairStatus = useEditorStore((s) => s.repairStatus);
   const onUpdateEditorUi = editorActions.updateEditorUi;
   const onTogglePointPicking = () => editorActions.setPointPicking((p) => !p);
-  const onActivateRepairTool = () => editorActions.setCanvasTool('remove');
+  const onActivateRepairTool = () => {
+    if (onCanvasToolChange) onCanvasToolChange('remove');
+    else editorActions.setCanvasTool('remove');
+  };
   const [collapsed, setCollapsed] = React.useState(false);
 
   return (
@@ -246,6 +259,7 @@ export const RightInspector: React.FC<RightInspectorProps> = React.memo(({
                 onPreviewCustomMaskOverlay={onPreviewCustomMaskOverlay}
                 onUpdateCustomMaskUi={onUpdateCustomMaskUi}
                 onLocalFieldChange={onLocalFieldChange}
+                onLocalFieldsReset={onLocalFieldsReset}
                 onLocalHslChange={onLocalHslChange}
                 onResetLocalRecord={onResetLocalRecord}
                 onDeleteAllMasks={onDeleteAllMasks}
@@ -290,6 +304,8 @@ export const RightInspector: React.FC<RightInspectorProps> = React.memo(({
             {tab === 'clothes' && (
               <ClothesTab
                 params={params}
+                hasPhoto={hasPhoto}
+                aiBusy={aiBusy}
                 onParamsChange={onParamsChange}
               />
             )}
@@ -374,9 +390,9 @@ export const RightInspector: React.FC<RightInspectorProps> = React.memo(({
                     onTabChange(item.id);
                   }}
                   title={item.label}
-                  className={`w-8 h-8 rounded-md flex items-center justify-center transition ${
+                  className={`w-9 h-9 rounded-md flex items-center justify-center transition ${
                     active
-                      ? 'bg-pm-hover text-white'
+                      ? 'bg-pm-hover text-pm-text-1 font-medium shadow-sm'
                       : 'text-pm-text-3 hover:bg-pm-surface-3 hover:text-pm-text-1'
                   }`}
                 >
@@ -392,10 +408,10 @@ export const RightInspector: React.FC<RightInspectorProps> = React.memo(({
           type="button"
           onClick={() => setCollapsed((v) => !v)}
           title={collapsed ? '展开右侧面板' : '收起右侧面板'}
-          className="w-7 h-7 rounded hover:bg-pm-surface-3 text-pm-text-muted hover:text-white flex items-center justify-center transition"
+          className="w-8 h-8 rounded hover:bg-pm-surface-3 text-pm-text-muted hover:text-pm-text-1 flex items-center justify-center transition"
         >
           <ChevronRight
-            className={`w-3.5 h-3.5 transition-transform ${collapsed ? 'rotate-180' : ''}`}
+            className={`w-4 h-4 transition-transform ${collapsed ? 'rotate-180' : ''}`}
           />
         </button>
       </nav>

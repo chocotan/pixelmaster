@@ -211,7 +211,7 @@ fn observed<T: Default>(result: Result<T>) -> (T, Option<String>) {
     }
 }
 
-fn graph_assignments(session: &Session) -> Result<Vec<RawNindGraphAssignment>> {
+pub(crate) fn graph_assignments(session: &Session) -> Result<Vec<RawNindGraphAssignment>> {
     let api = ort::api();
     let mut ptr = std::ptr::null();
     let mut count = 0;

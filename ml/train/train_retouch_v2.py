@@ -285,6 +285,7 @@ class RetouchV2Dataset(Dataset):
         act_thr: float = 3.0 / 255.0,
         hflip_prob: float = 0.5,
         color_jitter_prob: float = 0.25,
+        wide_exposure_aug: bool = False,
     ):
         self.records = records
         self.crop = crop
@@ -294,6 +295,7 @@ class RetouchV2Dataset(Dataset):
         self.act_thr = act_thr
         self.hflip_prob = hflip_prob
         self.color_jitter_prob = color_jitter_prob
+        self.wide_exposure_aug = wide_exposure_aug
 
     def __len__(self) -> int:
         return len(self.records)
@@ -335,8 +337,24 @@ class RetouchV2Dataset(Dataset):
             tgt = np.ascontiguousarray(tgt[:, ::-1])
             msk = np.ascontiguousarray(msk[:, ::-1])
 
-        # Mild synchronized brightness/gain jitter (preserves exact residual physics)
-        if random.random() < self.color_jitter_prob:
+        # Synchronized exposure / white-balance augmentation
+        if self.wide_exposure_aug and random.random() < 0.65:
+            # Physics-accurate linear-light exposure scaling covering dark stage RAWs (-1.75 EV) to bright flash (+0.40 EV)
+            if random.random() < 0.55:
+                ev = random.uniform(-1.75, -0.25)
+            else:
+                ev = random.uniform(-0.25, 0.40)
+            g_ev = 2.0 ** ev
+            r_wb = random.uniform(0.92, 1.08)
+            b_wb = random.uniform(0.92, 1.08)
+            gains = np.array([g_ev * r_wb, g_ev, g_ev * b_wb], dtype=np.float32)
+            src_lin = np.power(np.clip(src, 0.0, 1.0), 2.2) * gains
+            tgt_lin = np.power(np.clip(tgt, 0.0, 1.0), 2.2) * gains
+            src = np.power(np.clip(src_lin, 0.0, 1.0), 1.0 / 2.2)
+            tgt = np.power(np.clip(tgt_lin, 0.0, 1.0), 1.0 / 2.2)
+            if self.in_ch == 4:
+                tgt[msk == 0] = src[msk == 0]
+        elif random.random() < self.color_jitter_prob:
             gain = random.uniform(0.92, 1.08)
             bias = random.uniform(-0.025, 0.025)
             delta = tgt - src
@@ -667,6 +685,7 @@ def main() -> None:
     ap.add_argument("--w-bg", type=float, default=0.65)
     ap.add_argument("--w-neg", type=float, default=0.90)
     ap.add_argument("--darken-only-penalty", type=float, default=0.0)
+    ap.add_argument("--wide-exposure-aug", action="store_true", help="Linear-light -1.75..+0.40 EV & WB aug for low-key/stage RAW generalization")
     ap.add_argument("--publish", action="store_true", help="Copy exported ONNX into ml/exports/retouch/<feature>.onnx")
     ap.add_argument("--seed", type=int, default=2026)
     args = ap.parse_args()
@@ -708,6 +727,7 @@ def main() -> None:
         in_ch=args.in_ch,
         effect_crop_prob=args.effect_crop_prob,
         act_thr=act_thr,
+        wide_exposure_aug=args.wide_exposure_aug,
     )
     sample_weights = torch.DoubleTensor([r["weight"] for r in train_recs])
     num_samples = max(args.batch * 20, min(len(train_recs) * 2, args.steps_per_epoch * args.batch))

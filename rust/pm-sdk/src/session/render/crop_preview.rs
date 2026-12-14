@@ -1,6 +1,7 @@
 //! Full-source Crop scenes, derived from a legal selection without relaxing export validation.
 use crate::*;
 use pm_engine::crop::{CropAspect, CropFrame, CropRect, SourceSize};
+use rayon::prelude::*;
 
 struct CropPreviewMap {
     selected: CropFrame,
@@ -54,33 +55,53 @@ impl Session {
             straighten: 0.0, ..recipe.params.crop };
         if recipe.params.crop.straighten == 0.0 {
             return self.render_viewport(&base,
-                ViewportJob::for_full_canvas(canvas, output, RenderFidelity::ExactSettled).with_neutral(neutral));
+                ViewportJob::for_full_canvas(canvas, output, RenderFidelity::ExactSettled).with_neutral(neutral), None);
         }
-        // shortcut: straighten retains one native-size frame; tile resampling if Crop memory becomes a bottleneck.
-        // Sample native pixels once: rotating an already downsampled preview loses photo detail.
-        let mut frame = self.render_viewport(&base,
-            ViewportJob::for_full_canvas(canvas, canvas, RenderFidelity::ExactSettled).with_neutral(neutral))?;
+        // Sample up to 2x supersampled preview (capped at 2560px) instead of full native 24-60MP,
+        // and parallelize row resampling across CPU cores so live straightening stays interactive.
+        let sample_cap = 2560u32;
+        let (sw, sh) = map
+            .source
+            .fit(
+                width.saturating_mul(2).min(full_width).min(sample_cap).max(1),
+                height.saturating_mul(2).min(full_height).min(sample_cap).max(1),
+            )
+            .map_err(anyhow::Error::msg)?;
+        let sample_extent = pm_render_contract::RenderExtent::unchecked(sw, sh);
+        let mut frame = self.render_viewport(
+            &base,
+            ViewportJob::for_full_canvas(canvas, sample_extent, RenderFidelity::ExactSettled)
+                .with_neutral(neutral),
+            None,
+        )?;
         let started = Instant::now();
+        self.cancel.check()?;
+        let src_w = frame.width;
+        let src_h = frame.height;
+        let src_pixels = &frame.pixels;
         let mut pixels = vec![0u8; width as usize * height as usize * 4];
-        for y in 0..height {
-            self.cancel.check()?;
-            for x in 0..width {
-                let uv = map.sample_uv([(f64::from(x) + 0.5) / f64::from(width),
-                    (f64::from(y) + 0.5) / f64::from(height)]);
-                let rgba = sample_rgba(&frame.pixels, full_width, full_height, uv);
-                let index = (y as usize * width as usize + x as usize) * 4;
-                pixels[index..index + 4].copy_from_slice(&rgba);
-            }
-        }
+        pixels
+            .par_chunks_exact_mut(width as usize * 4)
+            .enumerate()
+            .for_each(|(y, row)| {
+                let v = (f64::from(y as u32) + 0.5) / f64::from(height);
+                for x in 0..width {
+                    let uv = map.sample_uv([(f64::from(x) + 0.5) / f64::from(width), v]);
+                    let rgba = sample_rgba(src_pixels, src_w, src_h, uv);
+                    let index = x as usize * 4;
+                    row[index..index + 4].copy_from_slice(&rgba);
+                }
+            });
+        self.cancel.check()?;
         let resample_ms = started.elapsed().as_secs_f64() * 1000.0;
         frame.width = width; frame.height = height; frame.output_extent = output; frame.pixels = pixels;
         frame.timings.cpu_resample_ms += resample_ms;
         frame.timings.total_native_ms += resample_ms;
-        self.detailed_timings.cpu_resample_ms += resample_ms;
-        self.detailed_timings.total_native_ms += resample_ms;
-        self.render_timings.total_native_ms += resample_ms;
-        self.render_timings.output_width = Some(width);
-        self.render_timings.output_height = Some(height);
+        self.diagnostics.detailed.cpu_resample_ms += resample_ms;
+        self.diagnostics.detailed.total_native_ms += resample_ms;
+        self.diagnostics.timings.total_native_ms += resample_ms;
+        self.diagnostics.timings.output_width = Some(width);
+        self.diagnostics.timings.output_height = Some(height);
         Ok(frame)
     }
 }

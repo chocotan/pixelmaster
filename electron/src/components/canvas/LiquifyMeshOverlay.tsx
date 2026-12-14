@@ -4,6 +4,8 @@ import type { LiveGpuWarpGrid } from './webglRenderer';
 interface LiquifyMeshOverlayProps {
   frameWidth: number;
   frameHeight: number;
+  displayWidth?: number;
+  displayHeight?: number;
   grid: LiveGpuWarpGrid | null;
 }
 
@@ -25,19 +27,25 @@ function sampleGrid(grid: LiveGpuWarpGrid, u: number, v: number): [number, numbe
 }
 
 /** Native deformation diagnostics only; photo pixels belong to the viewport snapshot. */
-export const LiquifyMeshOverlay: React.FC<LiquifyMeshOverlayProps> = React.memo(({ frameWidth, frameHeight, grid }) => {
+export const LiquifyMeshOverlay: React.FC<LiquifyMeshOverlayProps> = React.memo(({ frameWidth, frameHeight, displayWidth, displayHeight, grid }) => {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   useEffect(() => {
     const canvas = canvasRef.current;
     if (!canvas) return;
     const ctx = canvas.getContext('2d');
     if (!ctx) return;
-    const width = Math.max(1, Math.round(frameWidth)), height = Math.max(1, Math.round(frameHeight));
-    canvas.width = width; canvas.height = height;
+    const dpr = Math.min(2, Math.max(1, typeof window !== 'undefined' ? window.devicePixelRatio || 1 : 1));
+    const cssW = displayWidth && displayWidth > 0 ? displayWidth : frameWidth;
+    const cssH = displayHeight && displayHeight > 0 ? displayHeight : frameHeight;
+    const scale = Math.min(1, 1920 / Math.max(1, cssW * dpr, cssH * dpr));
+    const width = Math.max(1, Math.round(cssW * dpr * scale));
+    const height = Math.max(1, Math.round(cssH * dpr * scale));
+    if (canvas.width !== width) canvas.width = width;
+    if (canvas.height !== height) canvas.height = height;
     ctx.clearRect(0, 0, width, height);
     const validGrid = grid && grid.width > 0 && grid.height > 0 && grid.data.length === grid.width * grid.height * 2 ? grid : null;
     const cols = 28, rows = Math.max(12, Math.round(cols * height / width));
-    ctx.lineWidth = Math.max(1, Math.min(width, height) * 0.0014);
+    ctx.lineWidth = Math.max(1, 1.15 * dpr * scale);
     const point = (u: number, v: number): [number, number, number] => {
       const [du, dv] = validGrid ? sampleGrid(validGrid, u, v) : [0, 0];
       return [(u - du) * width, (v - dv) * height, Math.hypot(du, dv)];
@@ -53,7 +61,7 @@ export const LiquifyMeshOverlay: React.FC<LiquifyMeshOverlayProps> = React.memo(
     };
     for (let row = 0; row <= rows; row++) line(Array.from({ length: cols + 1 }, (_, col) => point(col / cols, row / rows)));
     for (let col = 0; col <= cols; col++) line(Array.from({ length: rows + 1 }, (_, row) => point(col / cols, row / rows)));
-  }, [frameWidth, frameHeight, grid]);
+  }, [frameWidth, frameHeight, displayWidth, displayHeight, grid]);
   return <canvas ref={canvasRef} data-testid="pm-liquify-mesh" className="absolute inset-0 w-full h-full pointer-events-none" />;
 });
 LiquifyMeshOverlay.displayName = 'LiquifyMeshOverlay';

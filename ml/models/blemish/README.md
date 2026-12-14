@@ -5,11 +5,11 @@
 | 模型标识 | `blemish` |
 | 中文功能 | 面部祛痘祛斑 |
 | 所属类别 | 面部与皮肤 |
-| 通用训练架构 | `RetouchUNetV2`，4 级下采样；这是自备成对数据的训练配方 |
-| 输入张量 | `[N, 3, 512, 512]` `float32`，RGB 范围 `[0,1]` |
-| 输出张量 | `[N, 3, 512, 512]` `float32` 原始 RGB 端点；展示前裁到 `[0,1]` |
-| ONNX 张量名 | `input` → `output` |
-| 掩码语义 | `none`，定义见 [公共训练说明](../../README.md#成对数据与掩码约定) |
+| 通用训练架构 | `RetouchUNetV2`，5 级下采样（`--stages 5 --base 32 --in-ch 4`）；蒸馏自成对精修目标 |
+| 输入张量 | `[N, 4, 1024, 1024]` `float32`（支持动态 32 倍数尺寸），RGB + `skin_face_seg` 软掩码，范围 `[0,1]` |
+| 输出张量 | `[N, 3, 1024, 1024]` `float32` 原始 RGB 端点；展示前裁到 `[0,1]` |
+| ONNX 张量名 | `rgb_mask` → `rgb` |
+| 掩码语义 | `skin_face_seg`（与运行期 `FaceSkin = [1, 2, 8, 9]` 软皮肤区域一致），定义见 [公共训练说明](../../README.md#成对数据与掩码约定) |
 
 ## 1. 公共数据、官方获取方式与存放位置
 
@@ -30,10 +30,10 @@ python3 ml/scripts/download_datasets.py --list
 
 ## 2. 预处理：裁剪、背景与输入标签
 
-- **ROI 约定 `face_head`**：以头部为中心的方形裁剪，保留完整五官与轮廓，参考头部框扩展 1.35 倍。输入、目标与掩码必须使用同一个裁剪变换，再同步缩放到 `512×512`。
-- **背景策略**：保留自然 RGB 背景。四通道网络读取完整 RGB 上下文，只在输出端对掩码为 0 的像素硬直通；训练入口不负责检测、分割或生成目标。
-- **样本选择**：建议优先筛选含痘印、粉刺、斑点的面部正样本，并混入约 15% 干净皮肤负样本以防止误修痣或五官边缘。
-- **掩码约束**：本模型使用 RGB 三通道，不要求掩码；需要保护的背景、五官或纹理应在目标中保持原样。
+- **ROI 约定 `head_1.4x`**：以人脸/头部为中心的方形裁剪（`1.4×` head ROI，`self.heads`），保留完整额头、鼻部与脸颊区域，输入、目标与掩码使用同一几何变换并同步缩放到 `1024×1024`。
+- **背景策略**：保留自然 RGB 上下文。四通道网络读取完整 RGB 与面部皮肤软掩码 `rgb_mask`，在掩码为 0 的区域直接直通原图。
+- **样本选择**：覆盖多源高清人像与多样肤色/光线（FFHQ、PPR10K、CelebAMask-HQ、EasyPortrait、LaPa），兼顾痘印、斑点与额鼻油光。
+- **掩码约束**：使用与运行期 `face_parsing_segnext22.onnx` 一致的 `FaceSkin` 软掩码（`[1, 2, 8, 9]`，排除眼耳唇眉发与颈部），保护五官边缘、毛发与背景。
 
 公开配方从已经对齐的用户自备 PNG 开始。人工检查 ROI、左右方向、色彩空间与边界后再训练；同一原图、同一人物或其派生裁剪应按来源分组划分，不能跨训练/验证集。
 
@@ -42,7 +42,8 @@ python3 ml/scripts/download_datasets.py --list
 ```text
 ml/data/models/blemish/pairs/v1-custom/
 ├── input/<id>.png   # 512×512，8-bit RGB，无损 PNG
-├── target/<id>.png  # 同名同尺寸的用户自备目标，表示完整修改强度
+├── target/<id>.png  # 同名同尺寸的成对精修目标（100% 强度）
+├── masks/<id>.png   # 512×512，8-bit 灰度软掩码（skin_face_seg）
 └── manifest.json    # 仅在本地生成，train/val + items + 兼容划分字段
 ```
 
@@ -51,21 +52,24 @@ ml/data/models/blemish/pairs/v1-custom/
 ```bash
 python3 ml/scripts/build_pair_manifest.py \
   --pair-dir ml/data/models/blemish/pairs/v1-custom \
-  --feature blemish --mask-kind none --val-ratio 0.08 --check-pixels
+  --feature blemish --mask-kind skin_face_seg --val-ratio 0.08 --check-pixels
 ```
 
 该脚本检查所有图像、尺寸、ID 对齐和掩码零区，错误时停止；默认按 ID 随机划分，**不会自动识别人物或原图分组**。存在关联样本时，须在本地清单中按分组同步设置 `train` / `val` 与兼容的 `train_ids` / `val_ids`，并同步校正 `val_pos_ids` / `val_neg_ids`。
 
 ## 4. 训练目录、导出与验收
 
-从项目根目录切入 `ml/` 后训练；通用训练器要求支持 BF16 的 CUDA 环境：
+从项目根目录切入 `ml/` 后训练；通用训练器要求支持 BF16 的 CUDA 环境（使用 `--native-size 1024 --crop 512 --wide-exposure-aug --effect-crop-prob 0.70` 兼顾高分辨率精细瑕疵/鼻尖高光与宽曝光稳健性）：
 
 ```bash
 cd ml
 CUDA_VISIBLE_DEVICES=0 python3 train/train_retouch_v2.py \
-  --feature blemish --run-name blemish-v1 \
+  --feature blemish --run-name blemish-v2-hd1024 \
   --sources data/models/blemish/pairs/v1-custom:1.0 \
-  --in-ch 3 --base 32 --stages 4 --native-size 512 --crop 384 --mask-kind none --epochs 28 --steps-per-epoch 250 --batch 16 --lr 3e-4 --act-thr-u8 3.0
+  --in-ch 4 --base 32 --stages 5 --native-size 1024 --crop 512 \
+  --mask-kind skin_face_seg --epochs 40 --steps-per-epoch 600 \
+  --batch 6 --lr 3e-4 --act-thr-u8 2.5 --effect-crop-prob 0.70 \
+  --w-bg 0.75 --w-neg 1.00 --wide-exposure-aug --workers 6
 ```
 
 网络使用 SE 注意力、多尺度瓶颈和 EMA；损失包含活跃像素加权 L1、残差方向/幅度、梯度与未修改区域约束。预处理与超参数应针对自己的数据验证，本配方不声明可复现任何既有权重。

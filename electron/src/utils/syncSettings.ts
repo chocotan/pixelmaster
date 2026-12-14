@@ -406,13 +406,9 @@ const CROP_KEYS: ReadonlyArray<keyof AdjustParams> = [
   'panY',
 ];
 
-function copyKeys(dst: AdjustParams, src: AdjustParams, keys: ReadonlyArray<keyof AdjustParams>) {
-  const dstRec = dst as unknown as Record<string, unknown>;
-  const srcRec = src as unknown as Record<string, unknown>;
+function copyKeys<K extends keyof AdjustParams>(dst: AdjustParams, src: AdjustParams, keys: readonly K[]) {
   for (const key of keys) {
-    if (key in srcRec) {
-      dstRec[key as string] = structuredClone(srcRec[key as string]);
-    }
+    if (key in src) dst[key] = src[key];
   }
 }
 
@@ -441,7 +437,7 @@ export function applySyncSettings(
   target: PhotoRecord,
   groups: SyncGroups,
 ): PhotoRecord {
-  const nextParams: AdjustParams = structuredClone(target.params);
+  const nextParams = { ...target.params };
   if (groups.color) {
     copyKeys(nextParams, source.params, COLOR_KEYS);
   }
@@ -458,20 +454,14 @@ export function applySyncSettings(
     copyKeys(nextParams, source.params, CROP_KEYS);
   }
 
-  return {
+  return structuredClone({
     ...target,
     params: nextParams,
-    curves: groups.color ? structuredClone(source.curves) : target.curves,
-    dcpProfilePath: groups.color ? (source.dcpProfilePath ?? null) : target.dcpProfilePath,
-    localCurves: groups.localMasks
-      ? structuredClone(source.localCurves ?? {})
-      : target.localCurves,
-    customMasks: groups.localMasks
-      ? source.customMasks !== undefined
-        ? structuredClone(source.customMasks)
-        : undefined
-      : target.customMasks,
+    curves: groups.color ? source.curves : target.curves,
+    dcpProfilePath: (groups.color ? source : target).dcpProfilePath ?? null,
+    localCurves: (groups.localMasks ? source : target).localCurves ?? {},
+    customMasks: (groups.localMasks ? source : target).customMasks,
     manualLiquify: groups.manual ? (source.manualLiquify ?? null) : target.manualLiquify,
     manualRepair: groups.manual ? (source.manualRepair ?? null) : target.manualRepair,
-  };
+  });
 }

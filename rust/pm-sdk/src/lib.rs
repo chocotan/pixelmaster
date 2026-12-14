@@ -42,7 +42,7 @@ use pm_ai::{
     analyzer::{NativePhotoAnalyzer, PhotoAnalysis},
 };
 use pm_engine::{
-    auto_geometry, crop::CropSettings, dcp, decode::decode_file_with_meta, encode_jpeg_turbo,
+    auto_geometry, crop::CropSettings, dcp, encode_jpeg_turbo,
     point_color::PointColor, RenderBackend,
 };
 use pm_render_contract::gpu_budget::GpuBudgetCoordinator;

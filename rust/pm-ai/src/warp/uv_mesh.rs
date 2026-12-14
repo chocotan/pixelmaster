@@ -842,10 +842,12 @@ fn compute_vertex_scales(atlas: &FaceUvAtlas, scale_526: &[[f32; 2]; NUM_VERTS])
     scales[102] = d1;
 
     for ring in 1..=5 {
-        let w = (1.0 - 0.20 * ring as f32).max(0.0);
+        let t = ring as f32 / 5.0;
+        let w = 0.5 * (1.0 + (std::f32::consts::PI * t).cos());
         let start = 246 + (ring - 1) * 56;
         for v in start..(start + 56) {
             scales[v][0] *= w;
+            scales[v][1] *= w;
         }
     }
     scales

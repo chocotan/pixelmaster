@@ -43,6 +43,8 @@ pub struct RuntimeModelEntry {
     pub required: bool,
     #[serde(default)]
     pub manifest_id: Option<String>,
+    #[serde(default)]
+    pub development_only: bool,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -91,6 +93,33 @@ fn find_runtime_entry<'a>(
                 .chain(cfg.custom.values())
                 .find(|entry| entry.filename == key_or_filename || entry.path == key_or_filename)
         })
+}
+
+/// Returns `true` when `key_or_filename` is permitted for automatic runtime discovery in the
+/// active build. Official/release runs exclude `developmentOnly` entries and unpinned
+/// development-only manifest placeholders from organized, symlink, and flat-fallback pickup.
+pub fn runtime_discovery_allowed(key_or_filename: &str) -> bool {
+    let (entry_dev_only, filename) = load_config()
+        .ok()
+        .and_then(|cfg| {
+            find_runtime_entry(&cfg, key_or_filename)
+                .map(|entry| (entry.development_only, entry.filename.clone()))
+        })
+        .unwrap_or((false, key_or_filename.to_string()));
+    if entry_dev_only && !crate::model_manifest::dev_manifest_enabled() {
+        return false;
+    }
+    !crate::model_manifest::is_unpinned_development_placeholder(&filename)
+}
+
+/// Resolve a runtime model underneath `models_dir` honoring official vs development discovery scope.
+/// Returns `None` when a development-only model is excluded from automatic discovery so organized
+/// paths, symlinks, and flat `models_dir/<filename>` fallbacks are never auto-picked in production.
+pub fn resolve_runtime_model_file(models_dir: &Path, key_or_filename: &str) -> Option<PathBuf> {
+    if !runtime_discovery_allowed(key_or_filename) {
+        return None;
+    }
+    Some(resolve_model_file(models_dir, key_or_filename))
 }
 
 /// Resolve a runtime model (pretrained or custom) underneath `models_dir`.
@@ -269,7 +298,7 @@ mod tests {
         assert_eq!(cfg.schema_version, 1);
         assert!(cfg.pretrained.contains_key("scrfd"));
         assert!(cfg.pretrained.contains_key("yolov8n_pose"));
-        assert!(cfg.custom.contains_key("body_parsing_v5"));
+        assert!(cfg.custom.contains_key("body_parsing_lite_v3"));
         assert!(cfg.custom.contains_key("face_parsing_segnext22"));
         assert!(cfg.custom.contains_key("pm_landmark_142"));
         assert!(cfg.custom.contains_key("pm_landmark_ext52"));

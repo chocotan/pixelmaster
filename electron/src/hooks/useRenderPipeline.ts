@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
-import type { RenderVersion } from '../../electron-src/renderProtocol';
+import type { RenderVersion } from '../../shared/renderProtocol';
 import type {
   AdjustParams,
   BackendInfo,
@@ -8,7 +8,7 @@ import type {
   LoadedPhotoInfo,
   PhotoRecord,
 } from '../types/editor';
-import { computePhotoExtent, toPreviewParams } from '../state/renderHelpers';
+import { croppedCanvasSize, uncroppedCanvasSize } from '../viewport/viewMath';
 
 import { editorActions, editorStore, useEditorStore } from '../store/editorStore';
 import {
@@ -33,8 +33,8 @@ export interface UseRenderPipelineOptions {
   backend: BackendInfo | null;
   tab: InspectorTab;
   viewportSize: { width: number; height: number };
-  dcpProfilePathRef: React.MutableRefObject<string | null>;
-  localCurvesRef: React.MutableRefObject<Record<string, CurveBank>>;
+  dcpProfilePathRef?: React.MutableRefObject<string | null>;
+  localCurvesRef?: React.MutableRefObject<Record<string, CurveBank>>;
   setPhotoLoading: React.Dispatch<React.SetStateAction<boolean>>;
   setErrorMsg: React.Dispatch<React.SetStateAction<string | null>>;
 }
@@ -81,8 +81,6 @@ export function useRenderPipeline({
   const controllerRef = useRef<ViewportController | null>(null);
   if (!controllerRef.current) {
     controllerRef.current = new ViewportController({
-      onRenderFrameChange: (f, crop) => callbackProxyRef.current.onRenderFrameChange?.(f, crop),
-      onBeforeFrameChange: (f) => callbackProxyRef.current.onBeforeFrameChange?.(f),
       onGlobalHistChange: (h) => callbackProxyRef.current.onGlobalHistChange?.(h),
       onOriginalHistChange: (h) => callbackProxyRef.current.onOriginalHistChange?.(h),
       onRenderingChange: (r) => callbackProxyRef.current.onRenderingChange?.(r),
@@ -96,16 +94,23 @@ export function useRenderPipeline({
       onError: (msg) => callbackProxyRef.current.onError?.(msg),
       getAnalysisKey: () => callbackProxyRef.current.getAnalysisKey?.() ?? 'none',
       getDcpProfilePath: () => callbackProxyRef.current.getDcpProfilePath?.() ?? null,
+      getDcpEvidence: (p) => callbackProxyRef.current.getDcpEvidence?.(p) ?? null,
+      getSourceIdentity: () => callbackProxyRef.current.getSourceIdentity?.() ?? null,
     });
     // Seed once; subsequent edit targets belong to explicit controller commands.
     controllerRef.current.params = params;
     controllerRef.current.curves = curves;
-    controllerRef.current.localCurves = localCurvesRef.current ?? localCurves;
+    controllerRef.current.localCurves = localCurvesRef?.current ?? localCurves;
   }
   const ctrl = controllerRef.current;
-  const snapshot = useSyncExternalStore(ctrl.presenter.subscribe, ctrl.presenter.getPresented);
-  const afterFrame = useMemo(() => ctrl.getAfterFrame(), [ctrl, snapshot, globalHist]);
-  const beforeFrame = useMemo(() => ctrl.getBeforeFrame(), [ctrl, snapshot, originalHist]);
+  // A covered camera move updates viewportSeq but keeps the same image buffer.
+  const afterPixels = useSyncExternalStore(ctrl.presenter.subscribe, () => {
+    const scene = ctrl.presenter.getPresented();
+    return (scene.view?.cropEditing ? scene.uncroppedOverview : scene.afterViewport)?.rgba;
+  });
+  const beforePixels = useSyncExternalStore(ctrl.presenter.subscribe, () => ctrl.presenter.getPresented().neutralBefore?.rgba);
+  const afterFrame = useMemo(() => ctrl.getAfterFrame(), [ctrl, afterPixels]);
+  const beforeFrame = useMemo(() => ctrl.getBeforeFrame(), [ctrl, beforePixels]);
 
   const photoEpoch = useMemo(() => makePropRef(() => ctrl.photoEpoch, (v) => { ctrl.photoEpoch = v; }), [ctrl]);
   const nativeReadyEpoch = useMemo(
@@ -170,7 +175,9 @@ export function useRenderPipeline({
       const a = editorStore.getState().aiSummary;
       return a ? `${a.facesCount}:${a.posesCount}:${a.hasMasks}` : 'none';
     },
-    getDcpProfilePath: () => dcpProfilePathRef.current,
+    getDcpProfilePath: () => dcpProfilePathRef?.current ?? editorStore.getState().dcpProfilePath,
+    getDcpEvidence: (dcpPath: string) => editorStore.getState().dcpEvidenceByPath[dcpPath] ?? null,
+    getSourceIdentity: () => ctrl.activeMeta?.sourceSha256 ?? null,
   };
 
   ctrl.activePhotoPath = activePhoto?.path ?? null;
@@ -188,8 +195,9 @@ export function useRenderPipeline({
     };
   }, [dpr]);
 
-  const cameraInputsRef = useRef({ viewportSize, dpr, cropEditing: tab === 'crop' });
-  cameraInputsRef.current = { viewportSize, dpr, cropEditing: tab === 'crop' };
+  const cropEditing = tab === 'crop';
+  const cameraInputsRef = useRef({ viewportSize, dpr, cropEditing });
+  cameraInputsRef.current = { viewportSize, dpr, cropEditing };
 
   useEffect(() => {
     const { zoom, pan } = editorStore.getState();
@@ -198,9 +206,9 @@ export function useRenderPipeline({
       dpr,
       zoom,
       pan,
-      cropEditing: tab === 'crop',
+      cropEditing,
     });
-  }, [ctrl, viewportSize, dpr, tab]);
+  }, [ctrl, viewportSize, dpr, cropEditing]);
 
   useEffect(() => {
     let prevZoom = editorStore.getState().zoom;
@@ -251,11 +259,13 @@ export function useRenderPipeline({
       nextParams: AdjustParams,
       nextCurves: CurveBank,
       mode: 'none' | 'before' | 'split',
-      nextLocalCurves: Record<string, CurveBank> = localCurvesRef.current,
+      nextLocalCurves: Record<string, CurveBank> = localCurvesRef?.current ?? editorStore.getState().localCurves,
       settled = true,
       onSettled?: () => void,
     ) => {
-      ctrl.scheduleRender(nextParams, nextCurves, mode, nextLocalCurves, settled, onSettled);
+      // A tab command can schedule its frame before React runs the camera effect.
+      ctrl.scheduleRender(nextParams, nextCurves, mode, nextLocalCurves, settled, onSettled,
+        editorStore.getState().tab === 'crop');
     },
     [ctrl, localCurvesRef],
   );
@@ -267,15 +277,12 @@ export function useRenderPipeline({
 
   const getOverlayVersion = useCallback(() => ctrl.getTargetVersion(), [ctrl]);
 
-  const targetVersion: RenderVersion = {
-    photoEpoch: ctrl.photoEpoch,
-    recipeRevision: ctrl.intentSeq,
-    geometryRevision: ctrl.geometryRevision,
-  };
-  const photoExtent = computePhotoExtent(
-    activeMeta,
-    params ? toPreviewParams(params, tab === 'crop') : null,
-  );
+  const targetVersion = useMemo<RenderVersion>(() => ctrl.getTargetVersion(),
+    [ctrl, ctrl.photoEpoch, ctrl.intentSeq, ctrl.geometryRevision]);
+  const crop = params?.crop;
+  const photoExtent = useMemo(() => activeMeta && crop
+    ? (cropEditing ? uncroppedCanvasSize : croppedCanvasSize)(activeMeta, crop)
+    : null, [activeMeta, crop, cropEditing]);
 
   return {
     presenter: ctrl.presenter,

@@ -2,7 +2,10 @@ pub use pm_gpu_engine::aux;
 use pm_gpu_engine::aux::custom_mask;
 mod custom_mask_cases;
 use custom_mask::*;
-use pm_render_contract::{CustomMaskComponent, CustomMaskGeometry, CustomMaskOperation};
+use pm_render_contract::{
+    CustomMaskComponent, CustomMaskGeometry, CustomMaskOperation, MAX_CUSTOM_MASK_COMPONENTS,
+    MAX_CUSTOM_MASK_POINTS, MAX_CUSTOM_MASK_PRIMITIVES,
+};
 
 #[test]
 fn shaders_validate_actual_production_modules_and_uniform_sizes() {
@@ -46,7 +49,9 @@ fn contract_limits_resource_plans_keys_and_missing_semantics() {
             });
         let plan = p.resource_plan(semantics).unwrap();
         assert_eq!(plan.bank_bytes, p.metadata().byte_len().unwrap());
-        assert!(plan.scratch_bytes <= 512 * 64 + 256 + 32 + 48 + 4);
+        assert!(
+            plan.scratch_bytes <= MAX_CUSTOM_MASK_PRIMITIVES as u64 * 64 + 256 + 32 + 48 + 4
+        );
         if c.request.document.requires_semantics() {
             assert!(PreparedMask::new(&c.request, 0).is_err());
             assert!(p.resource_plan(None).is_err());
@@ -61,7 +66,7 @@ fn contract_limits_resource_plans_keys_and_missing_semantics() {
     c.request.document.slots[0].components = vec![CustomMaskComponent {
         operation: CustomMaskOperation::Add,
         geometry: CustomMaskGeometry::Brush {
-            points: vec![[0.5, 0.5]; 257],
+            points: vec![[0.5, 0.5]; MAX_CUSTOM_MASK_POINTS + 1],
             radius: 0.1,
             feather: 0.5,
             density: 1.0,
@@ -69,7 +74,7 @@ fn contract_limits_resource_plans_keys_and_missing_semantics() {
     }];
     assert!(PreparedMask::new(&c.request, 0).is_err());
     c.request.document.slots[0].components =
-        vec![c.request.document.slots[0].components[0].clone(); 257];
+        vec![c.request.document.slots[0].components[0].clone(); MAX_CUSTOM_MASK_COMPONENTS + 1];
     assert!(PreparedMask::new(&c.request, 0).is_err());
     c.request.document.slots[0].components.clear();
     c.request.document.slots[0].amount = f32::NAN;

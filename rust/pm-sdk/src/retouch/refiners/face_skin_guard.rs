@@ -1,0 +1,533 @@
+//! Physics- and morphology-based non-skin face color protection (`FaceSkinPaintGuard`).
+//!
+//! Automatically detects intentional non-skin facial coloration—cosplay cheek whiskers,
+//! stage/opera blush, face paint (blue/green/purple/gold/magenta), and painted stickers—so
+//! facial blemish removal, de-oil, skin unification, and smoothing never bleach or smear
+//! cheek artwork, while preserving 100% efficacy on red acne, pimples, pores, and oil glare.
+
+use super::{DeltaRefiner, RefineCtx};
+use crate::retouch::dsp::bilinear;
+use rayon::prelude::*;
+use std::sync::LazyLock;
+
+static SRGB_TO_LIN: LazyLock<[f32; 256]> = LazyLock::new(|| {
+    std::array::from_fn(|i| {
+        let v = i as f32 / 255.0;
+        if v <= 0.04045 {
+            v / 12.92
+        } else {
+            ((v + 0.055) / 1.055).powf(2.4)
+        }
+    })
+});
+
+#[inline]
+fn srgb_f32_to_lin(v: f32) -> f32 {
+    let idx = (v.clamp(0.0, 1.0) * 255.0 + 0.5) as usize;
+    SRGB_TO_LIN[idx.min(255)]
+}
+
+#[inline]
+fn lab_f(t: f32) -> f32 {
+    if t > 0.008856452 {
+        t.cbrt()
+    } else {
+        7.787037 * t + (16.0 / 116.0)
+    }
+}
+
+/// Convert sRGB `[0..1]` to D65 CIELAB `(L in [0..100], a in [-128..127], b in [-128..127])`.
+#[inline]
+fn srgb_to_lab(r: f32, g: f32, b: f32) -> (f32, f32, f32) {
+    let lr = srgb_f32_to_lin(r);
+    let lg = srgb_f32_to_lin(g);
+    let lb = srgb_f32_to_lin(b);
+    let x = (0.4124564 * lr + 0.3575761 * lg + 0.1804375 * lb) / 0.95047;
+    let y = 0.2126729 * lr + 0.7151522 * lg + 0.0721750 * lb;
+    let z = (0.0193339 * lr + 0.1191920 * lg + 0.9503041 * lb) / 1.08883;
+    let fx = lab_f(x);
+    let fy = lab_f(y);
+    let fz = lab_f(z);
+    (116.0 * fy - 16.0, 500.0 * (fx - fy), 200.0 * (fy - fz))
+}
+
+#[inline]
+fn smoothstep(e0: f32, e1: f32, x: f32) -> f32 {
+    let denom = e1 - e0;
+    if denom.abs() < 1e-6 {
+        return if x >= e1 { 1.0 } else { 0.0 };
+    }
+    let t = ((x - e0) / denom).clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
+}
+
+fn box_blur_sep(src: &[f32], w: usize, h: usize, radius: usize) -> Vec<f32> {
+    if radius == 0 || w == 0 || h == 0 {
+        return src.to_vec();
+    }
+    let mut tmp = vec![0.0f32; w * h];
+    let r = radius as isize;
+    let win = (2 * radius + 1) as f32;
+    let inv = 1.0 / win;
+    for y in 0..h {
+        let row = y * w;
+        let mut sum = 0.0f32;
+        for dx in -r..=r {
+            let sx = dx.clamp(0, w as isize - 1) as usize;
+            sum += src[row + sx];
+        }
+        tmp[row] = sum * inv;
+        for x in 1..w {
+            let remove = (x as isize - r - 1).clamp(0, w as isize - 1) as usize;
+            let add = (x as isize + r).clamp(0, w as isize - 1) as usize;
+            sum += src[row + add] - src[row + remove];
+            tmp[row + x] = sum * inv;
+        }
+    }
+    let mut out = vec![0.0f32; w * h];
+    for x in 0..w {
+        let mut sum = 0.0f32;
+        for dy in -r..=r {
+            let sy = dy.clamp(0, h as isize - 1) as usize;
+            sum += tmp[sy * w + x];
+        }
+        out[x] = sum * inv;
+        for y in 1..h {
+            let remove = (y as isize - r - 1).clamp(0, h as isize - 1) as usize;
+            let add = (y as isize + r).clamp(0, h as isize - 1) as usize;
+            sum += tmp[add * w + x] - tmp[remove * w + x];
+            out[y * w + x] = sum * inv;
+        }
+    }
+    out
+}
+
+/// 2-pass separable box blur approximating a smooth Gaussian kernel.
+fn smooth_blur_2d(src: &[f32], w: usize, h: usize, radius: usize) -> Vec<f32> {
+    if radius == 0 || w == 0 || h == 0 {
+        return src.to_vec();
+    }
+    let b1 = box_blur_sep(src, w, h, radius);
+    box_blur_sep(&b1, w, h, radius)
+}
+
+/// Separable min-erosion (`erode=true`) or max-dilation (`erode=false`) with square radius `r`.
+fn morph_sep_2d(src: &[f32], w: usize, h: usize, radius: usize, erode: bool) -> Vec<f32> {
+    if radius == 0 || w == 0 || h == 0 {
+        return src.to_vec();
+    }
+    let mut tmp = vec![0.0f32; w * h];
+    let r = radius as isize;
+    for y in 0..h {
+        let row = y * w;
+        for x in 0..w {
+            let x0 = (x as isize - r).max(0) as usize;
+            let x1 = (x as isize + r).min(w as isize - 1) as usize;
+            let mut acc = src[row + x0];
+            for sx in (x0 + 1)..=x1 {
+                let v = src[row + sx];
+                acc = if erode { acc.min(v) } else { acc.max(v) };
+            }
+            tmp[row + x] = acc;
+        }
+    }
+    let mut out = vec![0.0f32; w * h];
+    for y in 0..h {
+        let y0 = (y as isize - r).max(0) as usize;
+        let y1 = (y as isize + r).min(h as isize - 1) as usize;
+        let row = y * w;
+        for x in 0..w {
+            let mut acc = tmp[y0 * w + x];
+            for sy in (y0 + 1)..=y1 {
+                let v = tmp[sy * w + x];
+                acc = if erode { acc.min(v) } else { acc.max(v) };
+            }
+            out[row + x] = acc;
+        }
+    }
+    out
+}
+
+fn percentile_mut(vals: &mut [f32], p: f32) -> f32 {
+    if vals.is_empty() {
+        return 0.0;
+    }
+    let k = ((vals.len() - 1) as f32 * p.clamp(0.0, 1.0)).round() as usize;
+    let (_, nth, _) = vals.select_nth_unstable_by(k, |a, b| a.total_cmp(b));
+    *nth
+}
+
+/// Core `[0..1]` non-skin facial paint / blush / cheek-art protection field computed on a compact
+/// `gw x gh` (<= 256px) grid from RGB `[0..1]` and face skin mask `[0..1]`.
+/// Also returns the estimated base-skin `(L0, C0)` and per-pixel `(L, C)` when `include_specular_dark` is true.
+fn compute_paint_guard_grid(
+    rgb: &[f32],
+    mask: &[f32],
+    w: usize,
+    h: usize,
+    include_specular_dark: bool,
+) -> Option<(usize, usize, Vec<f32>)> {
+    if w < 32 || h < 32 || rgb.len() != w * h * 3 || mask.len() != w * h {
+        return None;
+    }
+    let max_dim = w.max(h);
+    let scale = if max_dim > 256 { 256.0 / max_dim as f64 } else { 1.0 };
+    let gw = ((w as f64 * scale).round() as usize).clamp(32, 256);
+    let gh = ((h as f64 * scale).round() as usize).clamp(32, 256);
+    let n = gw * gh;
+
+    let mut l_arr = vec![0.0f32; n];
+    let mut a_arr = vec![0.0f32; n];
+    let mut b_arr = vec![0.0f32; n];
+    let mut c_arr = vec![0.0f32; n];
+    let mut hue_arr = vec![0.0f32; n];
+    let mut w_skin = vec![0.0f32; n];
+    let mut valid_idx = Vec::with_capacity(n / 2);
+
+    let sx = w as f64 / gw as f64;
+    let sy = h as f64 / gh as f64;
+    for y in 0..gh {
+        let y0 = ((y as f64 * sy).floor() as usize).min(h - 1);
+        let y1 = (((y + 1) as f64 * sy).ceil() as usize).clamp(y0 + 1, h);
+        for x in 0..gw {
+            let x0 = ((x as f64 * sx).floor() as usize).min(w - 1);
+            let x1 = (((x + 1) as f64 * sx).ceil() as usize).clamp(x0 + 1, w);
+            let mut sr = 0.0f32;
+            let mut sg = 0.0f32;
+            let mut sb = 0.0f32;
+            let mut sm = 0.0f32;
+            let count = ((y1 - y0) * (x1 - x0)) as f32;
+            for py in y0..y1 {
+                let row = py * w;
+                for px in x0..x1 {
+                    let si = row + px;
+                    sr += rgb[si * 3];
+                    sg += rgb[si * 3 + 1];
+                    sb += rgb[si * 3 + 2];
+                    sm += mask[si];
+                }
+            }
+            let inv = 1.0 / count;
+            let m = sm * inv;
+            let dst_i = y * gw + x;
+            let (l, a, b) = srgb_to_lab(sr * inv, sg * inv, sb * inv);
+            let c = a.hypot(b);
+            l_arr[dst_i] = l;
+            a_arr[dst_i] = a;
+            b_arr[dst_i] = b;
+            c_arr[dst_i] = c;
+            hue_arr[dst_i] = b.atan2(a).to_degrees();
+            if m > 0.10 {
+                w_skin[dst_i] = 1.0;
+                if m > 0.35 {
+                    valid_idx.push(dst_i);
+                }
+            }
+        }
+    }
+    if valid_idx.len() < 64 {
+        return None;
+    }
+
+    // Estimate base skin color from the lower-chroma 55% of actual face skin pixels so heavy
+    // blush, face paint, or dense red acne never skew the base skin reference.
+    let mut c_skin: Vec<f32> = valid_idx.iter().map(|&i| c_arr[i]).collect();
+    let c_thr = percentile_mut(&mut c_skin, 0.55);
+    let mut base_l = Vec::with_capacity(valid_idx.len());
+    let mut base_a = Vec::with_capacity(valid_idx.len());
+    let mut base_b = Vec::with_capacity(valid_idx.len());
+    let mut base_c = Vec::with_capacity(valid_idx.len());
+    for &i in &valid_idx {
+        if c_arr[i] <= c_thr {
+            base_l.push(l_arr[i]);
+            base_a.push(a_arr[i]);
+            base_b.push(b_arr[i]);
+            base_c.push(c_arr[i]);
+        }
+    }
+    if base_a.len() < 32 {
+        base_l = valid_idx.iter().map(|&i| l_arr[i]).collect();
+        base_a = valid_idx.iter().map(|&i| a_arr[i]).collect();
+        base_b = valid_idx.iter().map(|&i| b_arr[i]).collect();
+        base_c = valid_idx.iter().map(|&i| c_arr[i]).collect();
+    }
+    let l0 = percentile_mut(&mut base_l, 0.50);
+    let a0 = percentile_mut(&mut base_a, 0.50);
+    let b0 = percentile_mut(&mut base_b, 0.50);
+    let c0 = percentile_mut(&mut base_c, 0.50);
+    let hue0 = b0.atan2(a0).to_degrees();
+
+    let mut d_ab = vec![0.0f32; n];
+    let mut pink_shift = vec![0.0f32; n];
+    let mut non_skin_hue = vec![0.0f32; n];
+    let mut nsh_gate = vec![0.0f32; n];
+
+    for i in 0..n {
+        let ws = w_skin[i];
+        if ws <= 0.0 {
+            continue;
+        }
+        let da = a_arr[i] - a0;
+        let db = b_arr[i] - b0;
+        let dab = da.hypot(db);
+        d_ab[i] = dab;
+        pink_shift[i] = (da - 0.65 * db.max(0.0)).max(0.0);
+
+        // 1. Alien non-skin hue strictly outside the human skin + crimson acne band [10°, 78°]
+        // (protects blue/cyan/green/yellow-green/purple/violet/magenta face paint without
+        // misfiring on inflamed red pimples).
+        let hue = hue_arr[i];
+        let hue_out = if (10.0..=78.0).contains(&hue) {
+            0.0
+        } else if (-90.0..10.0).contains(&hue) {
+            10.0 - hue
+        } else if hue > 78.0 {
+            hue - 78.0
+        } else {
+            90.0
+        };
+        let hue_out_gate = if (20.0..=72.0).contains(&hue) {
+            0.0
+        } else if (-90.0..20.0).contains(&hue) {
+            20.0 - hue
+        } else if hue > 72.0 {
+            hue - 72.0
+        } else {
+            90.0
+        };
+        non_skin_hue[i] = smoothstep(3.0, 10.0, hue_out)
+            * smoothstep(10.0, 17.0, c_arr[i])
+            * smoothstep(6.0, 12.0, dab);
+        nsh_gate[i] = smoothstep(2.0, 8.0, hue_out_gate) * smoothstep(5.0, 11.0, dab);
+    }
+
+    // 2. Coherent cosmetic pink / blush / cheek-whisker strokes and vivid warm paint evaluated
+    // directly on the clean area-averaged grid (no extra pre-blur before erosion so tiny skin
+    // gaps inside dense cheek acne clusters are never bridged).
+    let mut pink_cand = vec![0.0f32; n];
+    let mut pink_gate = vec![0.0f32; n];
+    let mut vivid_cand = vec![0.0f32; n];
+    let mut vivid_gate = vec![0.0f32; n];
+    for i in 0..n {
+        if w_skin[i] <= 0.0 {
+            continue;
+        }
+        let hue = hue_arr[i];
+        let hc = (hue0 - hue).max(0.0);
+        let ps = pink_shift[i];
+        pink_cand[i] = smoothstep(11.0, 17.5, ps)
+            * smoothstep(33.5, 25.5, hue)
+            * smoothstep(7.0, 14.0, hc);
+        pink_gate[i] = smoothstep(3.0, 8.0, ps)
+            * smoothstep(42.0, 34.0, hue)
+            * smoothstep(5.0, 11.0, hc);
+        vivid_cand[i] = smoothstep(20.0, 30.0, d_ab[i]);
+        vivid_gate[i] = smoothstep(10.0, 18.0, d_ab[i]);
+    }
+
+    // Morphological erosion (`r ≈ 0.85%` of ROI) destroys isolated pimples & dense acne dots
+    // (which have skin gaps between spots) while preserving coherent paint strokes & blush.
+    let min_g = gw.min(gh) as f32;
+    let er_r = (0.0085 * min_g).round().max(2.0) as usize;
+    let step_r = (0.015 * min_g).round().max(3.0) as usize;
+
+    let mut pink_seed: Vec<f32> = morph_sep_2d(&pink_cand, gw, gh, er_r, true)
+        .into_iter()
+        .map(|v| smoothstep(0.15, 0.45, v))
+        .collect();
+    let any_pink = pink_seed.iter().any(|&v| v > 1e-3);
+    if any_pink {
+        for _ in 0..4 {
+            let dil = morph_sep_2d(&pink_seed, gw, gh, step_r, false);
+            for i in 0..n {
+                pink_seed[i] = pink_seed[i].max(dil[i] * pink_gate[i]);
+            }
+        }
+    }
+
+    let mut vivid_seed: Vec<f32> = morph_sep_2d(&vivid_cand, gw, gh, er_r, true)
+        .into_iter()
+        .map(|v| smoothstep(0.20, 0.50, v))
+        .collect();
+    let any_vivid = vivid_seed.iter().any(|&v| v > 1e-3);
+    if any_vivid {
+        for _ in 0..3 {
+            let dil = morph_sep_2d(&vivid_seed, gw, gh, step_r, false);
+            for i in 0..n {
+                vivid_seed[i] = vivid_seed[i].max(dil[i] * vivid_gate[i]);
+            }
+        }
+    }
+
+    // 1px erosion on alien hues suppresses 1px chromatic aberration speckles while preserving
+    // even thin painted lines/stars, then geodesic dilation restores exact stroke edges.
+    let mut nsh_seed: Vec<f32> = morph_sep_2d(&non_skin_hue, gw, gh, 1, true)
+        .into_iter()
+        .map(|v| smoothstep(0.15, 0.45, v))
+        .collect();
+    let any_nsh = nsh_seed.iter().any(|&v| v > 1e-3);
+    if any_nsh {
+        for _ in 0..3 {
+            let dil = morph_sep_2d(&nsh_seed, gw, gh, step_r, false);
+            for i in 0..n {
+                nsh_seed[i] = nsh_seed[i].max(dil[i] * nsh_gate[i]);
+            }
+        }
+    }
+
+    if !any_pink && !any_vivid && !any_nsh && !include_specular_dark {
+        return None;
+    }
+
+    let mut raw = vec![0.0f32; n];
+    let mut any_nonzero = false;
+    for i in 0..n {
+        if w_skin[i] <= 0.0 {
+            continue;
+        }
+        let mut g = nsh_seed[i].max(pink_seed[i]).max(vivid_seed[i]);
+        if include_specular_dark {
+            // Physically, oil specular glare increases luminance and reduces chroma. A patch
+            // strictly darker AND more chromatic than base skin cannot be oil glare.
+            let dark_colored =
+                smoothstep(-3.0, -10.0, l_arr[i] - l0) * smoothstep(6.0, 14.0, c_arr[i] - c0);
+            g = g.max(dark_colored);
+        }
+        if g > 1e-4 {
+            any_nonzero = true;
+            raw[i] = g;
+        }
+    }
+    if !any_nonzero {
+        return None;
+    }
+    // Gentle 1px boundary halo + soft feather so crisp paint fringes stay seamlessly intact.
+    let halo_r = (0.005 * min_g).round().max(1.0) as usize;
+    let dilated = morph_sep_2d(&raw, gw, gh, halo_r, false);
+    let soft_r = (0.005 * min_g).round().max(1.0) as usize;
+    let mut guard = smooth_blur_2d(&dilated, gw, gh, soft_r);
+    for i in 0..n {
+        guard[i] = (guard[i] * w_skin[i]).clamp(0.0, 1.0);
+    }
+    Some((gw, gh, guard))
+}
+
+fn attenuate_roi_delta_with_guard(
+    input_px: &[f32],
+    mask_px: &[f32],
+    edge: usize,
+    delta_512: &mut [f32],
+    include_specular_dark: bool,
+) {
+    let Some((gw, gh, guard)) =
+        compute_paint_guard_grid(input_px, mask_px, edge, edge, include_specular_dark)
+    else {
+        return;
+    };
+    let sx = gw as f64 / edge as f64;
+    let sy = gh as f64 / edge as f64;
+    delta_512
+        .par_chunks_exact_mut(edge * 3)
+        .enumerate()
+        .for_each(|(y, row)| {
+            let fy = ((y as f64 + 0.5) * sy - 0.5).clamp(0.0, (gh - 1) as f64);
+            for x in 0..edge {
+                let fx = ((x as f64 + 0.5) * sx - 0.5).clamp(0.0, (gw - 1) as f64);
+                let g = bilinear(fx, fy, gw, gh, |px, py| guard[py * gw + px]).clamp(0.0, 1.0);
+                if g > 1e-4 {
+                    let keep = 1.0 - g;
+                    let i = x * 3;
+                    row[i] *= keep;
+                    row[i + 1] *= keep;
+                    row[i + 2] *= keep;
+                }
+            }
+        });
+}
+
+/// Attenuate a full-frame `FaceSkin` mask (`NeutralGray` / `Textured`) over detected non-skin
+/// painted cheek art / blush within each detected face ROI bbox so smoothing never smears artwork.
+pub(crate) fn attenuate_face_skin_mask_for_paint(
+    base_rgba: &[u8],
+    width: usize,
+    height: usize,
+    face_rois: &[[u32; 4]],
+    origin: [u32; 2],
+    face_mask: &mut [f32],
+) {
+    if width == 0
+        || height == 0
+        || base_rgba.len() != width * height * 4
+        || face_mask.len() != width * height
+    {
+        return;
+    }
+    let inv255 = 1.0f32 / 255.0;
+    for &full_rect in face_rois {
+        let l = full_rect[0].saturating_sub(origin[0]) as usize;
+        let t = full_rect[1].saturating_sub(origin[1]) as usize;
+        let r = full_rect[2].saturating_sub(origin[0]).min(width as u32) as usize;
+        let b = full_rect[3].saturating_sub(origin[1]).min(height as u32) as usize;
+        if r <= l || b <= t {
+            continue;
+        }
+        let rw = r - l;
+        let rh = b - t;
+        if rw < 32 || rh < 32 {
+            continue;
+        }
+        let mut roi_rgb = vec![0.0f32; rw * rh * 3];
+        let mut roi_mask = vec![0.0f32; rw * rh];
+        for y in 0..rh {
+            let src_row = (t + y) * width + l;
+            let dst_row = y * rw;
+            for x in 0..rw {
+                let si = src_row + x;
+                let di = dst_row + x;
+                roi_rgb[di * 3] = base_rgba[si * 4] as f32 * inv255;
+                roi_rgb[di * 3 + 1] = base_rgba[si * 4 + 1] as f32 * inv255;
+                roi_rgb[di * 3 + 2] = base_rgba[si * 4 + 2] as f32 * inv255;
+                roi_mask[di] = face_mask[si];
+            }
+        }
+        let Some((gw, gh, guard)) = compute_paint_guard_grid(&roi_rgb, &roi_mask, rw, rh, false)
+        else {
+            continue;
+        };
+        let sx = gw as f64 / rw as f64;
+        let sy = gh as f64 / rh as f64;
+        for y in 0..rh {
+            let fy = ((y as f64 + 0.5) * sy - 0.5).clamp(0.0, (gh - 1) as f64);
+            let dst_row = (t + y) * width + l;
+            for x in 0..rw {
+                let fx = ((x as f64 + 0.5) * sx - 0.5).clamp(0.0, (gw - 1) as f64);
+                let g = bilinear(fx, fy, gw, gh, |px, py| guard[py * gw + px]).clamp(0.0, 1.0);
+                if g > 1e-4 {
+                    face_mask[dst_row + x] *= 1.0 - g;
+                }
+            }
+        }
+    }
+}
+
+/// Refiner for `StageId::Blemish` and `StageId::FaceSkinUnify`: preserves non-skin cheek paint /
+/// blush / cosplay artwork without touching acne, spots, pores, or nose highlights.
+pub(crate) struct FaceSkinPaintGuardRefiner;
+
+impl DeltaRefiner for FaceSkinPaintGuardRefiner {
+    fn refine(&self, ctx: &RefineCtx<'_>, delta_512: &mut [f32]) -> Option<Vec<f32>> {
+        attenuate_roi_delta_with_guard(ctx.input_px, ctx.mask_px, ctx.edge, delta_512, false);
+        None
+    }
+}
+
+/// Refiner for `StageId::Qyg` (de-oil): preserves non-skin cheek paint / blush AND matte colored
+/// dark patches while keeping full specular highlight removal.
+pub(crate) struct DeoilSpecularGuardRefiner;
+
+impl DeltaRefiner for DeoilSpecularGuardRefiner {
+    fn refine(&self, ctx: &RefineCtx<'_>, delta_512: &mut [f32]) -> Option<Vec<f32>> {
+        attenuate_roi_delta_with_guard(ctx.input_px, ctx.mask_px, ctx.edge, delta_512, true);
+        None
+    }
+}

@@ -21,7 +21,7 @@ function setup() {
     photoEpoch: { current: 7 }, nativeReadyEpoch: { current: 7 },
     dcpProfilePathRef: { current: '/profiles/a.dcp' }, dcpAmountTimer: { current: null },
     localCurvesRef: { current: {} }, customMaskUiRef: { current: state.customMaskUi }, runAiRef: { current: null },
-    renderQueue: { clear: vi.fn() }, comparisonFrames: { clear: vi.fn() }, setDcpProfilePath: vi.fn(),
+    runPhotoEdit: vi.fn(), setDcpProfilePath: vi.fn(),
     setOriginalHist: vi.fn(), refreshDcpProfiles: vi.fn(), commitState: vi.fn(), scheduleRender: vi.fn(), showToast: vi.fn(),
   };
   const liquifyCommand = vi.fn().mockResolvedValue('{"state":null}');

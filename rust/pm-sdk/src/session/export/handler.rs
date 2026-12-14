@@ -54,7 +54,7 @@ impl TypedRenderCommand for ExportCommand {
                 }
                 let params = self.params.as_ref().unwrap();
                 #[cfg(feature = "wgpu-backend")]
-                if session.uses_bounded_export() {
+                if uses_wgpu_backend(session) {
                     let hp = masks::strip_halide_vertical_stretch_if_pose(session.doc.analysis.as_deref(), params);
                     self.result = Some(session.export_bounded(recipe, &hp, self.options.take().unwrap(), self.started)?);
                     return Ok(command_completed("BoundedExport"));

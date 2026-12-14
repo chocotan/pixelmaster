@@ -1,44 +1,14 @@
-import { hasActiveHdr } from '../electron-src/exportTypes';
+import { WorkspaceDialogs } from "./features/workspace/WorkspaceDialogs";
 import React, { Suspense, useCallback, useEffect, useRef, useState } from 'react';
-import type {
-  AdjustParams,
-  AdjustSubMode,
-  AiAnalysisSummary,
-  BackendInfo,
-  CanvasToolMode,
-  CurveBank,
-  DcpProfileInfo,
-  ExportTaskRecord,
-  InspectorTab,
-  LoadedPhotoInfo,
-  PhotoMetaState,
-  PhotoRecord,
-  PresetItem,
-  ProjectSummary,
-  WorkspaceMode,
-} from './types/editor';
 import { pathBasename } from './utils/platform';
-import { beginInteraction, currentInteractionTrigger, currentTraceId, markInteraction, observePointer } from './state/interactionTrace';
-import { PostFirstPaintScheduler } from './state/postFirstPaintScheduler';
-import { editorEventBus } from './state/eventBus';
-import { defaultCurves } from './schema/controls';
-import {
-  createDefaultCustomMaskUiState,
-  serializeCustomMaskDocumentForCrop,
-  type CustomMaskUiState,
-} from './state/customMasks';
-import {
-  createInitialHistory,
-  pushHistoryStep,
-  type EditorHistoryState,
-} from './state/history';
-import { createDefaultEditorUiState, type EditorUiState } from './state/editorUiState';
+import { useCommitState } from './features/history/useCommitState';
+import { canReachHistoryCursor, nativeDepthsFromStatus } from './state/history';
 import { useTheme } from './state/theme';
 import { useRenderPipeline } from './hooks/useRenderPipeline';
 import { useManualTools } from './hooks/useManualTools';
 import { useAiCreative } from './hooks/useAiCreative';
 import { usePhotoSession } from './hooks/usePhotoSession';
-import { useViewportThumbnails } from './hooks/useViewportThumbnails';
+import { useWorkspaceBackground } from "./features/workspace/useWorkspaceBackground";
 import { useLocalMasks } from './hooks/useLocalMasks';
 import { useCameraProfilesAndExport } from './hooks/useCameraProfilesAndExport';
 import { useProjectsAndPresets } from './hooks/useProjectsAndPresets';
@@ -49,12 +19,6 @@ import { BottomFilmstrip } from './components/BottomFilmstrip';
 import { CanvasViewport } from './components/CanvasViewport';
 import { RightInspector } from './components/RightInspector';
 import {
-  DEFAULT_SYNC_GROUPS,
-  type SyncGroups,
-  type SyncScope,
-} from './utils/syncSettings';
-import { updateActivePhotoWithSync } from './state/photoSyncMutation';
-import {
   editorActions,
   editorStore,
   useEditorStore,
@@ -62,12 +26,6 @@ import {
 
 const ProjectHome = React.lazy(() =>
   import('./components/ProjectHome').then((m) => ({ default: m.ProjectHome })),
-);
-const BatchExportModal = React.lazy(() =>
-  import('./components/BatchExportModal').then((m) => ({ default: m.BatchExportModal })),
-);
-const SyncSettingsModal = React.lazy(() =>
-  import('./components/SyncSettingsModal').then((m) => ({ default: m.SyncSettingsModal })),
 );
 const LibraryGridOverlay = React.lazy(() =>
   import('./components/LibraryGridOverlay').then((m) => ({ default: m.LibraryGridOverlay })),
@@ -77,74 +35,39 @@ export const App: React.FC = () => {
   const { resolvedTheme, toggleTheme } = useTheme();
   const view = useEditorStore((s) => s.view);
   const workspaceMode = useEditorStore((s) => s.workspaceMode);
-  const canvasTool = useEditorStore((s) => s.canvasTool);
-  const pointPicking = useEditorStore((s) => s.pointPicking);
   const editorUi = useEditorStore((s) => s.editorUi);
   const photoMetaMap = useEditorStore((s) => s.photoMetaMap);
   const tasks = useEditorStore((s) => s.tasks);
   const backend = useEditorStore((s) => s.backend);
-  const defaultParams = useEditorStore((s) => s.defaultParams);
   const projects = useEditorStore((s) => s.projects);
   const activeProjectPath = useEditorStore((s) => s.activeProjectPath);
   const photos = useEditorStore((s) => s.photos);
   const activeIndex = useEditorStore((s) => s.activeIndex);
   const thumbnails = useEditorStore((s) => s.thumbnails);
   const activeMeta = useEditorStore((s) => s.activeMeta);
-  const presets = useEditorStore((s) => s.presets);
 
   const historyByPhoto = useEditorStore((s) => s.historyByPhoto);
+  const desyncedPhotos = useEditorStore((s) => s.desyncedPhotos);
+  const liquifyStatus = useEditorStore((s) => s.liquifyStatus);
+  const repairStatus = useEditorStore((s) => s.repairStatus);
   const params = useEditorStore((s) => s.params);
   const curves = useEditorStore((s) => s.curves);
   const localCurves = useEditorStore((s) => s.localCurves);
-  const localCurvesRef = useRef(localCurves);
-  localCurvesRef.current = localCurves;
-  const dcpProfilePath = useEditorStore((s) => s.dcpProfilePath);
-  const dcpProfilePathRef = useRef<string | null>(dcpProfilePath);
-  dcpProfilePathRef.current = dcpProfilePath;
-  const dcpProfiles = useEditorStore((s) => s.dcpProfiles);
-  const dcpDirs = useEditorStore((s) => s.dcpDirs);
-  const dcpBusy = useEditorStore((s) => s.dcpBusy);
   const dcpAmountTimer = useRef<number | null>(null);
 
   const [viewportSize, setViewportSize] = useState({ width: 1280, height: 800 });
-  const overlayFrame = useEditorStore((s) => s.overlayFrame);
 
   const tab = useEditorStore((s) => s.tab);
-  const tabRef = useRef<InspectorTab>(tab);
-  tabRef.current = tab;
-  const adjustSubMode = useEditorStore((s) => s.adjustSubMode);
-  const customMaskUi = useEditorStore((s) => s.customMaskUi);
-  const customMaskUiRef = useRef<CustomMaskUiState>(customMaskUi);
-  customMaskUiRef.current = customMaskUi;
-  const setCustomMaskUi = useCallback(
-    (updater: CustomMaskUiState | ((prev: CustomMaskUiState) => CustomMaskUiState)) => {
-      editorActions.setCustomMaskUi(updater);
-      customMaskUiRef.current = editorStore.getState().customMaskUi;
-    },
-    [],
-  );
-
-  const photoLoading = useEditorStore((s) => s.photoLoading);
   const photoStage = useEditorStore((s) => s.photoStage);
   const prepSnapshot = useEditorStore((s) => s.prepSnapshot);
-  const loadingThumbUrl = useEditorStore((s) => s.loadingThumbUrl);
-  const thumbnailsRef = useRef(thumbnails);
-  thumbnailsRef.current = thumbnails;
 
-  const aiSummary = useEditorStore((s) => s.aiSummary);
   const aiBusy = useEditorStore((s) => s.aiBusy);
-  const faceThumbnails = useEditorStore((s) => s.faceThumbnails);
   const hoverPreviewSeqRef = useRef(0);
   const runAiRef = useRef<(() => Promise<void>) | null>(null);
   const errorMsg = useEditorStore((s) => s.errorMsg);
 
-  const exportOpen = useEditorStore((s) => s.exportOpen);
   const exporting = useEditorStore((s) => s.exporting);
-  const exportProgress = useEditorStore((s) => s.exportProgress);
 
-  const syncOpen = useEditorStore((s) => s.syncOpen);
-  const syncScope = useEditorStore((s) => s.syncScope);
-  const syncGroups = useEditorStore((s) => s.syncGroups);
   const autoSync = useEditorStore((s) => s.autoSync);
   const selectedPhotoIndices = useEditorStore((s) => s.selectedPhotoIndices);
   const toastMsg = useEditorStore((s) => s.toastMsg);
@@ -152,28 +75,31 @@ export const App: React.FC = () => {
 
   const {
     setWorkspaceMode,
-    setCanvasTool,
-    setPointPicking,
-    setPhotos,
-    setHistoryByPhoto,
-    setParams,
-    setCurves,
     setZoom,
     setPan,
     setPhotoLoading,
     setErrorMsg,
     setExportOpen,
-    setExportProgress,
-    setSyncOpen,
-    setSyncScope,
-    setSyncGroups,
-    setAutoSync,
     setToastMsg,
     updateEditorUi,
   } = editorActions;
 
   const activePhoto = photos[activeIndex] ?? null;
   const activeHistory = activePhoto ? historyByPhoto[activePhoto.path] : undefined;
+  const activeDesyncedReason = activePhoto ? desyncedPhotos[activePhoto.path] : undefined;
+  const nativeHistoryDepths = nativeDepthsFromStatus(liquifyStatus, repairStatus);
+  const canUndoHistory = Boolean(
+    !activeDesyncedReason &&
+    activeHistory &&
+    activeHistory.cursor > 0 &&
+    canReachHistoryCursor(activeHistory, activeHistory.cursor - 1, nativeHistoryDepths),
+  );
+  const canRedoHistory = Boolean(
+    !activeDesyncedReason &&
+    activeHistory &&
+    activeHistory.cursor < activeHistory.steps.length - 1 &&
+    canReachHistoryCursor(activeHistory, activeHistory.cursor + 1, nativeHistoryDepths),
+  );
 
   const [toastAction, setToastAction] = useState<{ label: string; onClick: () => void } | null>(null);
   const showToast = useCallback(
@@ -199,7 +125,6 @@ export const App: React.FC = () => {
   const {
     presenter,
     afterFrame,
-    beforeFrame,
     targetVersion,
     getOverlayVersion,
     invalidateRecipeCaches,
@@ -214,11 +139,7 @@ export const App: React.FC = () => {
     nativeReadyEpoch,
     recipeRevisionRef,
     paramsRef,
-    curvesRef,
-    activeMetaRef,
     photoExtent,
-    renderQueue,
-    comparisonFrames,
     markNativeReady,
     invalidateRenderPipeline,
     prepareBeforeFrame,
@@ -233,15 +154,12 @@ export const App: React.FC = () => {
     backend,
     tab,
     viewportSize,
-    dcpProfilePathRef,
-    localCurvesRef,
     setPhotoLoading,
     setErrorMsg,
   });
 
   const setDcpProfilePath = useCallback(
     (path: string | null, invalidate = true) => {
-      dcpProfilePathRef.current = path;
       if (invalidate) invalidateRecipeCaches();
       editorActions.setDcpProfilePath(path);
     },
@@ -251,15 +169,14 @@ export const App: React.FC = () => {
   // 2. Manual Liquify, Repair/Clone & AI-Remove native bridge
   const stepRepairHistoryRef = useRef<((dir: 'undo' | 'redo') => void) | null>(null);
   const {
-    liquifyStatus,
-    liquifyMeshGrid,
     liquifyDeltaGrid,
-    confirmLiquifyFrameSettled,
-    repairStatus,
     pendingRepairStroke,
     resetManualToolsState,
     flushManualTools,
     resumeManualTools,
+    runPhotoEdit,
+    enqueueWriteBarrier,
+    hasPendingBarrier,
     runAiRemoveCmd,
     handleCanvasToolChange,
     handleLiquifyStrokeBegin,
@@ -267,7 +184,6 @@ export const App: React.FC = () => {
     handleLiquifyAction,
     handleRepairStroke,
     handleRepairAction,
-    handleRemoveClick,
   } = useManualTools({
     photoEpoch,
     compareModeRef,
@@ -319,13 +235,9 @@ export const App: React.FC = () => {
     compareModeRef,
     photoEpoch,
     nativeReadyEpoch,
-    dcpProfilePathRef,
     dcpAmountTimer,
-    localCurvesRef,
-    thumbnailsRef,
     hoverPreviewSeqRef,
     setDcpProfilePath,
-    setCustomMaskUi,
     markNativeReady,
     invalidateRenderPipeline,
     resetManualToolsState,
@@ -335,182 +247,19 @@ export const App: React.FC = () => {
     scheduleRender,
   });
 
-  const [postFirstPaintReady, setPostFirstPaintReady] = useState(false);
-  const [postFirstPaintScheduler] = useState(
-    () =>
-      new PostFirstPaintScheduler({
-        onWindowAndThumbsReady: () => {
-          setPostFirstPaintReady(true);
-          const s = editorStore.getState();
-          if (s.photos.length > 1 && s.activeIndex >= 0) {
-            void window.pixelmaster
-              ?.scheduleRawWindow?.(
-                s.photos.map((p) => p.path),
-                s.activeIndex,
-              )
-              ?.catch?.(() => {});
-          }
-        },
-        onStartupPrewarmIdle: () => {
-          void window.pixelmaster?.prewarmStartupModels?.().catch?.(() => {});
-        },
-      }),
-  );
-
-  useEffect(() => {
-    const unsubPrep = window.pixelmaster?.onPrepEvent?.((snap) => {
-      editorActions.setPrepSnapshot(snap);
-    });
-    const unsubSync = window.pixelmaster?.onSyncPrebakeEvent?.((snap) => {
-      editorActions.setSyncPrebakeSnapshot(snap);
-    });
-    const unsubPointer = observePointer((active) => {
-      postFirstPaintScheduler.setInteractivePaused(active);
-    });
-    return () => {
-      unsubPrep?.();
-      unsubSync?.();
-      unsubPointer();
-      postFirstPaintScheduler.dispose();
-    };
-  }, [postFirstPaintScheduler]);
-
-  useEffect(() => {
-    setPostFirstPaintReady(false);
-    postFirstPaintScheduler.onPhotoChanged(photoEpoch.current);
-  }, [activePhoto?.path, photoEpoch, postFirstPaintScheduler]);
-
-  useEffect(() => {
-    if (
-      activePhoto &&
-      (basePaintEpoch === photoEpoch.current ||
-        afterFrame !== null ||
-        photoStage === 'proxy_visible' ||
-        photoStage === 'exact_preview_ready')
-    ) {
-      setPostFirstPaintReady(true);
-    }
-    if (activePhoto && photoStage === 'exact_preview_ready') {
-      postFirstPaintScheduler.onFirstPaintSettled(photoEpoch.current, activePhoto.path);
-    }
-  }, [activePhoto, afterFrame, basePaintEpoch, photoStage, photoEpoch, postFirstPaintScheduler]);
-
-  const { reportWindow: reportThumbnailWindow } = useViewportThumbnails({
-    epoch: photoEpoch.current,
-    activePhotoPath: activePhoto?.path ?? null,
-    paused: (photoLoading && !afterFrame) || (Boolean(activePhoto) && !postFirstPaintReady),
-    thumbnailsRef,
+  const { handleFilmstripVisiblePaths, handleLibraryVisiblePaths } = useWorkspaceBackground({
+    epoch: photoEpoch.current, path: activePhoto?.path, hasFrame: afterFrame !== null,
+    basePaintEpoch,
   });
-  const handleFilmstripVisiblePaths = useCallback(
-    (win: Parameters<typeof reportThumbnailWindow>[1]) =>
-      reportThumbnailWindow('filmstrip', win),
-    [reportThumbnailWindow],
-  );
-  const handleLibraryVisiblePaths = useCallback(
-    (win: Parameters<typeof reportThumbnailWindow>[1]) =>
-      reportThumbnailWindow('library', win),
-    [reportThumbnailWindow],
-  );
 
-  const commitStateRevision=useRef(0);
-  const commitState = useCallback(
-    (nextParams: AdjustParams, nextCurves: CurveBank, commit: boolean, field?: string) => {
-      const commitRevision=++commitStateRevision.current;
-      const recipeRevision=recipeRevisionRef.current;
-      const s = editorStore.getState();
-      const prevParams = s.params;
-      const cropChanged = prevParams ? nextParams.crop !== prevParams.crop : false;
-      const cropOverlayOnlyInCropTab =
-        s.tab === 'crop' &&
-        Boolean(prevParams) &&
-        cropChanged &&
-        prevParams!.crop.quarterTurns === nextParams.crop.quarterTurns &&
-        prevParams!.crop.flipH === nextParams.crop.flipH &&
-        prevParams!.crop.flipV === nextParams.crop.flipV &&
-        prevParams!.keystoneV === nextParams.keystoneV &&
-        prevParams!.keystoneH === nextParams.keystoneH &&
-        prevParams!.distortion === nextParams.distortion;
-      if (currentTraceId() === undefined) beginInteraction('preset');
-      markInteraction(currentTraceId(), { field });
-      const settled=commit && currentInteractionTrigger()!=='drag_input';
-      if (commit || cropOverlayOnlyInCropTab) setParams(nextParams);
-      if (commit || nextCurves !== s.curves) setCurves(nextCurves);
-      if (activePhoto) {
-        if (commit) {
-          const val = field ? (nextParams as unknown as Record<string, unknown>)[field] : undefined;
-          editorEventBus.emit({
-            type: 'param:committed',
-            tab: s.tab,
-            field: field ?? 'adjust',
-            ...(typeof val === 'number' || typeof val === 'boolean' || typeof val === 'string'
-              ? { value: val }
-              : {}),
-          });
-          setPhotos((prev) =>
-            updateActivePhotoWithSync(
-              prev,
-              activeIndex,
-              {
-                params: nextParams,
-                curves: nextCurves,
-                customMasks: s.customMaskUi,
-                localCurves: s.localCurves,
-              },
-              {
-                autoSync: s.autoSync,
-                syncScope: s.syncScope,
-                syncGroups: s.syncGroups,
-                selectedIndices: s.selectedPhotoIndices,
-              },
-            ),
-          );
-          setHistoryByPhoto((prev) => {
-            const cur =
-              prev[activePhoto.path] ??
-              createInitialHistory(nextParams, nextCurves, s.customMaskUi, s.localCurves);
-            return {
-              ...prev,
-              [activePhoto.path]: pushHistoryStep(
-                cur,
-                {
-                  label: field ?? '调整',
-                  field,
-                  params: nextParams,
-                  curves: nextCurves,
-                  customMasks: structuredClone(s.customMaskUi),
-                  localCurves: structuredClone(s.localCurves),
-                },
-                true,
-              ),
-            };
-          });
-        }
-        if (cropOverlayOnlyInCropTab) return;
-        if (cropChanged && s.tab !== 'crop' && s.customMaskUi.active.some(Boolean)) {
-          const epoch = photoEpoch.current;
-          const { docJson, cropJson } = serializeCustomMaskDocumentForCrop(
-            s.customMaskUi.document,
-            nextParams.crop,
-          );
-          void window.pixelmaster
-            .applyCustomMasks(docJson, cropJson)
-            .then(() => {
-              if (epoch === photoEpoch.current && commitRevision===commitStateRevision.current && recipeRevision===recipeRevisionRef.current) {
-                void scheduleRender(nextParams, nextCurves, compareMode, editorStore.getState().localCurves, settled);
-              }
-            })
-            .catch(() => {
-              if (epoch === photoEpoch.current && commitRevision===commitStateRevision.current && recipeRevision===recipeRevisionRef.current) {
-                void scheduleRender(nextParams, nextCurves, compareMode, editorStore.getState().localCurves, settled);
-              }
-            });
-          return;
-        }
-        void scheduleRender(nextParams, nextCurves, compareMode, s.localCurves, settled);
-      }
-    },
-    [activePhoto, activeIndex, compareMode, scheduleRender, photoEpoch, recipeRevisionRef, setParams, setCurves, setPhotos, setHistoryByPhoto],
-  );
+  const commitState = useCommitState({
+    photoEpoch,
+    recipeRevisionRef,
+    compareMode,
+    runPhotoEdit,
+    hasPendingBarrier,
+    scheduleRender,
+  });
 
   // 4. Local Masks & Custom Mask Geometry
   const {
@@ -527,11 +276,11 @@ export const App: React.FC = () => {
     handleDuplicateCustomSlot,
     handleConvertAiToCustom,
     handleRenameCustomSlot,
-    handleCommitCanvasMaskGeometry,
     handleCommitCanvasMaskGeometries,
     handleCommitDirectGeometry,
     handleMaskColorPick,
     handleLocalFieldChange,
+    handleLocalFieldsReset,
     handleLocalHslChange,
     handleResetLocalRecord,
     handleDeleteAllMasks,
@@ -543,11 +292,10 @@ export const App: React.FC = () => {
     compareModeRef,
     photoEpoch,
     getOverlayVersion,
-    localCurvesRef,
-    customMaskUiRef,
     hoverPreviewSeqRef,
     runAiRef,
-    setCustomMaskUi,
+    runPhotoEdit,
+    hasPendingBarrier,
     commitState,
     scheduleRender,
   });
@@ -573,13 +321,10 @@ export const App: React.FC = () => {
     compareModeRef,
     photoEpoch,
     nativeReadyEpoch,
-    dcpProfilePathRef,
     dcpAmountTimer,
-    localCurvesRef,
-    customMaskUiRef,
     runAiRef,
-    renderQueue,
-    comparisonFrames,
+    runPhotoEdit,
+    enqueueWriteBarrier,
     setDcpProfilePath,
     setOriginalHist,
     refreshDcpProfiles,
@@ -602,7 +347,6 @@ export const App: React.FC = () => {
     handleDeletePreset,
   } = useProjectsAndPresets({
     photoEpoch,
-    localCurvesRef,
     invalidatePhoto,
     beginSourceChange,
     selectPhoto,
@@ -622,6 +366,7 @@ export const App: React.FC = () => {
     photoEpoch,
     compareModeRef,
     handleAiCreativeClearSelection,
+    onCanvasToolChange: handleCanvasToolChange,
     commitState,
     scheduleRender,
     showToast,
@@ -640,6 +385,12 @@ export const App: React.FC = () => {
     handleResetAll,
   } = useHistoryAndSync({
     photoEpoch,
+    nativeReadyEpoch,
+    viewportSize,
+    runPhotoEdit,
+    enqueueWriteBarrier,
+    dcpAmountTimer,
+    invalidateRecipeCaches,
     compareMode,
     setDcpProfilePath,
     commitState,
@@ -652,12 +403,6 @@ export const App: React.FC = () => {
     if (dir === 'undo') handleUndo();
     else handleRedo();
   };
-
-  useEffect(() => {
-    if (!rendering && afterFrame && afterFrame.width > 0) {
-      confirmLiquifyFrameSettled();
-    }
-  }, [rendering, afterFrame, confirmLiquifyFrameSettled]);
 
   if (view === 'home') {
     return (
@@ -690,8 +435,8 @@ export const App: React.FC = () => {
         activeProjectPath={activeProjectPath}
         workspaceMode={workspaceMode}
         theme={resolvedTheme}
-        canUndo={Boolean(activeHistory && activeHistory.cursor > 0)}
-        canRedo={Boolean(activeHistory && activeHistory.cursor < activeHistory.steps.length - 1)}
+        canUndo={canUndoHistory}
+        canRedo={canRedoHistory}
         hasPhoto={Boolean(activePhoto)}
         canSync={Boolean(activePhoto && photos.length > 1)}
         autoSync={autoSync}
@@ -717,7 +462,16 @@ export const App: React.FC = () => {
         }}
         onGoHome={() => void handleGoHome()}
         onToggleTheme={toggleTheme}
-        onWorkspaceModeChange={setWorkspaceMode}
+        onWorkspaceModeChange={(mode) => {
+          setWorkspaceMode(mode);
+          if (mode === 'retouch') {
+            const s = editorStore.getState();
+            const target = s.photos[s.activeIndex];
+            if (target && s.activeMeta?.path !== target.path) {
+              void selectPhoto(s.activeIndex);
+            }
+          }
+        }}
         onSelectProject={(p) => void handleSelectProject(p)}
         onUndo={handleUndo}
         onRedo={handleRedo}
@@ -734,9 +488,20 @@ export const App: React.FC = () => {
       {errorMsg && (
         <div className="bg-[#381A22] border-b border-[#803044] px-4 py-1.5 text-xs text-[#F5B0C0] flex justify-between items-center shrink-0">
           <span>{errorMsg}</span>
-          <button type="button" onClick={() => setErrorMsg(null)} className="underline ml-4">
-            关闭
-          </button>
+          <div className="flex items-center gap-3 ml-4 shrink-0">
+            {activeDesyncedReason && activeIndex >= 0 && (
+              <button
+                type="button"
+                onClick={() => void selectPhoto(activeIndex)}
+                className="px-2 py-0.5 rounded bg-pm-accent hover:bg-pm-accent-hover text-white font-medium"
+              >
+                重新加载照片
+              </button>
+            )}
+            <button type="button" onClick={() => setErrorMsg(null)} className="underline">
+              关闭
+            </button>
+          </div>
         </div>
       )}
 
@@ -745,12 +510,20 @@ export const App: React.FC = () => {
           <LibraryGridOverlay
             photos={photos}
             activeIndex={activeIndex}
+            selectedIndices={selectedPhotoIndices}
             thumbnails={thumbnails}
             photoMetaMap={photoMetaMap}
-            onSelectPhoto={(i) => void selectPhoto(i)}
+            onSelectPhoto={(i, mods) => {
+              if (mods?.ctrlKey || mods?.shiftKey) {
+                handleFilmstripSelect(i, mods);
+              } else {
+                editorActions.setSelectedPhotoIndices(new Set());
+                editorActions.setActiveIndex(i);
+              }
+            }}
             onEnterRetouch={(i) => {
-              void selectPhoto(i);
               setWorkspaceMode('retouch');
+              void selectPhoto(i);
             }}
             onAddPhotos={() => void handleOpenPhotos(true)}
             onAddFolder={() => void handleOpenFolder(true)}
@@ -764,7 +537,6 @@ export const App: React.FC = () => {
           <CanvasViewport
             presenter={presenter}
             afterFrame={afterFrame}
-            beforeFrame={beforeFrame}
             targetVersion={targetVersion}
             compareMode={compareMode}
             crop={
@@ -808,9 +580,7 @@ export const App: React.FC = () => {
               if (!params) return;
               commitState({ ...params, crop: nextCrop }, curves, commit, 'crop');
             }}
-            onRemoveClick={handleRemoveClick}
             onPointColorPick={(nx, ny) => void handlePointColorPick(nx, ny)}
-            onCommitMaskGeometry={handleCommitCanvasMaskGeometry}
             onCommitMaskGeometries={handleCommitCanvasMaskGeometries}
             onUpdateCustomComponent={handleUpdateCustomComponent}
             onUpdateCustomMaskUi={handleUpdateCustomMaskUi}
@@ -838,6 +608,7 @@ export const App: React.FC = () => {
               onPreviewCustomMaskOverlay={handlePreviewCustomMaskOverlay}
               onUpdateCustomMaskUi={handleUpdateCustomMaskUi}
               onLocalFieldChange={handleLocalFieldChange}
+              onLocalFieldsReset={handleLocalFieldsReset}
               onLocalHslChange={handleLocalHslChange}
               onResetLocalRecord={handleResetLocalRecord}
               onDeleteAllMasks={handleDeleteAllMasks}
@@ -854,8 +625,11 @@ export const App: React.FC = () => {
               onLocalCurveRecordChange={handleLocalCurveRecordChange}
               onToggleMaskOverlay={handleToggleMaskOverlay}
               onTabChange={handleTabChange}
-              onParamsChange={(next, commit, field) => commitState(next, curves, commit, field)}
-              onCurvesChange={(nextCurves, commit) => commitState(params, nextCurves, commit, 'curves')}
+              onParamsChange={(next, commit, field) => commitState(next, editorStore.getState().curves, commit, field)}
+              onCurvesChange={(nextCurves, commit) => {
+                const liveParams = editorStore.getState().params;
+                if (liveParams) commitState(liveParams, nextCurves, commit, 'curves');
+              }}
               onSelectBuiltinProfile={(id) => void handleSelectBuiltinProfile(id)}
               onSelectDcpProfile={(p) => void handleSelectDcpProfile(p)}
               onProfileAmountChange={handleProfileAmountChange}
@@ -888,6 +662,7 @@ export const App: React.FC = () => {
                 handleTabChange('adjust');
               }}
               onRepairAction={handleRepairAction}
+              onCanvasToolChange={handleCanvasToolChange}
               onJumpHistory={handleJumpHistory}
               onSavePreset={(name) => void handleSavePreset(name)}
               onSyncSelected={handleSyncSelected}
@@ -913,60 +688,7 @@ export const App: React.FC = () => {
         onVisiblePathsChange={handleFilmstripVisiblePaths}
       />
 
-      {syncOpen && (
-        <Suspense fallback={null}>
-          <SyncSettingsModal
-            open={syncOpen}
-            sourceName={activePhoto ? pathBasename(activePhoto.path) : ''}
-            totalPhotos={photos.length}
-            activeIndex={activeIndex}
-            selectedOtherCount={
-              Array.from(selectedPhotoIndices).filter(
-                (i) => i !== activeIndex && i >= 0 && i < photos.length,
-              ).length
-            }
-            followingCount={activeIndex >= 0 ? Math.max(0, photos.length - 1 - activeIndex) : 0}
-            scope={syncScope}
-            groups={syncGroups}
-            autoSync={autoSync}
-            onScopeChange={setSyncScope}
-            onGroupsChange={setSyncGroups}
-            onAutoSyncChange={(enabled) => {
-              setAutoSync(enabled);
-              showToast(
-                enabled ? '已开启自动同步：后续修改将自动同步至目标照片' : '已关闭自动同步',
-              );
-            }}
-            onConfirm={executeSyncSettings}
-            onClose={() => setSyncOpen(false)}
-          />
-        </Suspense>
-      )}
-
-      {exportOpen && (
-        <Suspense fallback={null}>
-          <BatchExportModal
-            open={exportOpen}
-            activePhotoPath={activePhoto?.path ?? null}
-            photoCount={photos.length}
-            selectedCount={selectedPhotoIndices.size}
-            hdrReady={{
-              current: Boolean(params && hasActiveHdr(params)),
-              selected: selectedPhotoIndices.size > 0 && [...selectedPhotoIndices].every((index) => {
-                const photo = photos[index];
-                return Boolean(photo && hasActiveHdr(photo.path === activePhoto?.path && params ? params : photo.params));
-              }),
-              all: photos.length > 0 && photos.every((photo) =>
-                hasActiveHdr(photo.path === activePhoto?.path && params ? params : photo.params)),
-            }}
-            exporting={exporting}
-            progressText={exportProgress}
-            tasks={tasks}
-            onClose={() => setExportOpen(false)}
-            onExport={(opts) => void handleExport(opts)}
-          />
-        </Suspense>
-      )}
+      <WorkspaceDialogs executeSyncSettings={executeSyncSettings} handleExport={handleExport} showToast={showToast} />
 
       {toastMsg && (
         <div

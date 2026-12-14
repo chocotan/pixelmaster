@@ -1,13 +1,13 @@
 import { useCallback, useEffect, useRef } from 'react';
-import type { AdjustParams, CropSettings, CurveBank, InspectorTab } from '../types/editor';
+import type { AdjustParams, CanvasToolMode, CropSettings, CurveBank, InspectorTab } from '../types/editor';
 import { constrainCrop } from '../state/cropMath';
-import { serializeCustomMaskDocumentForCrop } from '../state/customMasks';
 import { isDefaultUncroppedRect, toPreviewParams } from '../state/renderHelpers';
 import { editorActions, editorStore, selectActivePhoto } from '../store/editorStore';
 
 export interface UseCompositionOptions {
   photoEpoch: React.MutableRefObject<number>;
   compareModeRef: React.MutableRefObject<'none' | 'before' | 'split'>;
+  onCanvasToolChange?: (tool: CanvasToolMode) => void;
   handleAiCreativeClearSelection: () => void;
   commitState: (
     nextParams: AdjustParams,
@@ -28,6 +28,7 @@ export interface UseCompositionOptions {
 export function useComposition({
   photoEpoch,
   compareModeRef,
+  onCanvasToolChange,
   handleAiCreativeClearSelection,
   commitState,
   scheduleRender,
@@ -61,12 +62,14 @@ export function useComposition({
             distortion: s.params.distortion,
           };
         }
-        editorActions.setCanvasTool('none');
+        if (onCanvasToolChange) onCanvasToolChange('none');
+        else editorActions.setCanvasTool('none');
         editorActions.updateEditorUi({ cropStraightenTool: false });
       }
 
       if (nextTab === 'aiCreative') {
-        editorActions.setCanvasTool('none');
+        if (onCanvasToolChange) onCanvasToolChange('none');
+        else editorActions.setCanvasTool('none');
       }
 
       if (prevTab === 'aiCreative') {
@@ -85,23 +88,16 @@ export function useComposition({
           ? constrainCrop(curParams.crop, meta.width, meta.height)
           : curParams.crop;
         const finalParams = { ...curParams, crop: safeCrop };
-        editorActions.setParams(finalParams);
-        if (s.customMaskUi.active.some(Boolean)) {
-          const { docJson, cropJson } = serializeCustomMaskDocumentForCrop(
-            s.customMaskUi.document,
-            finalParams.crop,
-          );
-          void window.pixelmaster.applyCustomMasks(docJson, cropJson).finally(() => {
-            const latest = editorStore.getState();
-            void scheduleRender(
-              finalParams,
-              latest.curves,
-              compareModeRef.current,
-              latest.localCurves,
-              true,
-            );
-          });
+        const snap = cropSnapshotRef.current;
+        const changed = !snap ||
+          JSON.stringify(snap.crop) !== JSON.stringify(finalParams.crop) ||
+          snap.keystoneV !== finalParams.keystoneV ||
+          snap.keystoneH !== finalParams.keystoneH ||
+          snap.distortion !== finalParams.distortion;
+        if (changed) {
+          commitState(finalParams, s.curves, true, 'crop');
         } else {
+          editorActions.setParams(finalParams);
           void scheduleRender(
             finalParams,
             s.curves,
@@ -122,7 +118,7 @@ export function useComposition({
         }
       }
     },
-    [compareModeRef, handleAiCreativeClearSelection, scheduleRender],
+    [compareModeRef, commitState, handleAiCreativeClearSelection, onCanvasToolChange, scheduleRender],
   );
 
   const handleResetComposition = useCallback(() => {
@@ -156,6 +152,11 @@ export function useComposition({
     editorActions.updateEditorUi({ cropStraightenTool: false });
     editorActions.setTab(targetTab);
     if (s.params && snap) {
+      const changed =
+        JSON.stringify(snap.crop) !== JSON.stringify(s.params.crop) ||
+        snap.keystoneV !== s.params.keystoneV ||
+        snap.keystoneH !== s.params.keystoneH ||
+        snap.distortion !== s.params.distortion;
       const restored: AdjustParams = {
         ...s.params,
         crop: snap.crop,
@@ -163,16 +164,20 @@ export function useComposition({
         keystoneH: snap.keystoneH,
         distortion: snap.distortion,
       };
-      editorActions.setParams(restored);
-      void scheduleRender(
-        restored,
-        s.curves,
-        compareModeRef.current,
-        s.localCurves,
-        true,
-      );
+      if (changed) {
+        commitState(restored, s.curves, true, '取消构图修改');
+      } else {
+        editorActions.setParams(restored);
+        void scheduleRender(
+          restored,
+          s.curves,
+          compareModeRef.current,
+          s.localCurves,
+          true,
+        );
+      }
     }
-  }, [compareModeRef, scheduleRender]);
+  }, [compareModeRef, commitState, scheduleRender]);
 
   const handleConfirmComposition = useCallback(() => {
     const targetTab = prevNonCropTabRef.current === 'crop' ? 'adjust' : prevNonCropTabRef.current;
@@ -187,15 +192,13 @@ export function useComposition({
     const epoch = photoEpoch.current;
     try {
       const neutral = toPreviewParams(curParams, true);
-      const angle = await window.pixelmaster.autoStraighten(JSON.stringify(neutral));
+      const rawAngle = await window.pixelmaster.autoStraighten(JSON.stringify(neutral));
       if (epoch !== photoEpoch.current) return;
+      const flipSign = curParams.crop.flipH !== curParams.crop.flipV ? -1 : 1;
+      const angle = Math.max(-45, Math.min(45, Math.round(rawAngle * flipSign * 10) / 10));
       const nextCrop = meta
-        ? constrainCrop(
-            { ...curParams.crop, straighten: Math.round(angle * 10) / 10 },
-            meta.width,
-            meta.height,
-          )
-        : { ...curParams.crop, straighten: Math.round(angle * 10) / 10 };
+        ? constrainCrop({ ...curParams.crop, straighten: angle }, meta.width, meta.height)
+        : { ...curParams.crop, straighten: angle };
       commitState(
         { ...curParams, crop: nextCrop },
         editorStore.getState().curves,
@@ -217,26 +220,32 @@ export function useComposition({
       try {
         const res = await window.pixelmaster.autoPerspective(JSON.stringify(curParams), mode);
         if (epoch !== photoEpoch.current) return;
+        const flipSign = curParams.crop.flipH !== curParams.crop.flipV ? -1 : 1;
+        const nextStraighten = mode === 'auto'
+          ? Math.max(-45, Math.min(45, Math.round(res.straighten * flipSign * 10) / 10))
+          : curParams.crop.straighten;
+        const nextKeystoneV = mode === 'horizontal' ? curParams.keystoneV : res.keystoneV;
+        const nextKeystoneH = mode === 'vertical' ? curParams.keystoneH : res.keystoneH;
         const nextCrop = meta
           ? constrainCrop(
-              { ...curParams.crop, straighten: res.straighten },
+              { ...curParams.crop, straighten: nextStraighten },
               meta.width,
               meta.height,
             )
-          : { ...curParams.crop, straighten: res.straighten };
+          : { ...curParams.crop, straighten: nextStraighten };
         commitState(
           {
             ...curParams,
             crop: nextCrop,
-            keystoneV: res.keystoneV,
-            keystoneH: res.keystoneH,
+            keystoneV: nextKeystoneV,
+            keystoneH: nextKeystoneH,
           },
           editorStore.getState().curves,
           true,
           'autoPerspective',
         );
         showToast(
-          `透视校正完成：水平 ${res.straighten.toFixed(1)}° · 竖向 ${res.keystoneV.toFixed(0)} · 横向 ${res.keystoneH.toFixed(0)}`,
+          `透视校正完成：水平 ${nextStraighten.toFixed(1)}° · 竖向 ${nextKeystoneV.toFixed(0)} · 横向 ${nextKeystoneH.toFixed(0)}`,
         );
       } catch (err) {
         if (epoch === photoEpoch.current) editorActions.setErrorMsg(String(err));
@@ -249,14 +258,14 @@ export function useComposition({
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       const target = e.target as HTMLElement | null;
-      if (
-        target &&
-        (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.tagName === 'SELECT')
-      ) {
-        return;
+      if (target) {
+        if (target.isContentEditable || target.tagName === 'TEXTAREA' || target.tagName === 'SELECT') return;
+        if (target instanceof HTMLInputElement && !['range', 'checkbox', 'radio', 'button', 'submit', 'reset'].includes(target.type)) {
+          return;
+        }
       }
       const s = editorStore.getState();
-      if (s.view !== 'workspace' || s.workspaceMode !== 'retouch' || !selectActivePhoto(s)) return;
+      if (s.view !== 'workspace' || s.workspaceMode !== 'retouch' || s.syncOpen || s.exportOpen || !selectActivePhoto(s)) return;
       if (!e.ctrlKey && !e.metaKey && !e.altKey && (e.key === 'c' || e.key === 'C')) {
         e.preventDefault();
         if (s.tab === 'crop') handleConfirmComposition();

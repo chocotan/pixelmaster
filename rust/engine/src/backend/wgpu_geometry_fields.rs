@@ -1,5 +1,5 @@
 //! SDK-owned target/flow controls; no duplicate AdjustParams deformation in GPU shaders.
-//! Generated from pm-sdk/src/masks.rs::liquify_params_from_adjust (bodyHeight/longLegs remain uniforms).
+//! Generated from pm-sdk/src/masks/warp.rs::liquify_params_from_adjust (bodyHeight/longLegs remain uniforms).
 #[cfg(test)]
 use crate::AdjustParams;
 #[cfg(test)]

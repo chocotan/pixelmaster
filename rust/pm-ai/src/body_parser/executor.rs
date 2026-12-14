@@ -18,9 +18,9 @@ impl crate::tensor_boundary::PreparedModelExecutor for BodyParser {
         anyhow::ensure!(
             slots.len() == 1
                 && slots[0].slot == 0
-                && slots[0].shape == [1, 3, 1024, 768]
+                && slots[0].shape == [1, 3, 512, 384]
                 && slots[0].element_type == pm_render_contract::ElementType::F32,
-            "BodyParser prepared input differs from model NCHW contract [1,3,1024,768]"
+            "BodyParser prepared input differs from model NCHW contract [1,3,512,384]"
         );
         anyhow::ensure!(
             prepared
@@ -81,7 +81,7 @@ fn validate_outputs(descriptor: &pm_render_contract::TensorBundleDescriptor) -> 
     for (slot, channels) in [(0, 29), (1, 4)] {
         anyhow::ensure!(
             descriptor.slots.iter().any(|s| s.slot == slot
-                && s.shape == [1, channels, 512, 384]
+                && s.shape == [1, channels, 256, 192]
                 && s.element_type == pm_render_contract::ElementType::F32),
             "body v5 output slot {slot} violates fixed F32 ABI"
         );

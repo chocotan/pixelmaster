@@ -1,16 +1,17 @@
-import type { RenderVersion } from '../../electron-src/renderProtocol';
+import { sameViewportVersion, type RenderVersion } from '../../shared/renderProtocol';
 import type { AdjustParams, BackendInfo, BodySupportReport, CropSettings, CurveBank, LoadedPhotoInfo,
   LocalOverlayFrame, RenderFrame, RenderStageTimings, RenderViewportFrame } from '../types/editor';
 import { createRenderScheduler } from '../state/renderScheduler';
 import { comparisonFrameKey, createComparisonFrameCache } from '../state/comparisonFrame';
 import { geometryChanged } from '../state/liveGpuPreview';
-import { computePhotoExtent, hasAiRetouchParams, isSdkCancellationError, renderIpcOverheadMs, toPreviewParams } from '../state/renderHelpers';
+import { hasAiRetouchParams } from '../schema/retouchCapabilities';
+import { computePhotoExtent, isSdkCancellationError, renderIpcOverheadMs, toPreviewParams } from '../state/renderHelpers';
 import { editorEventBus } from '../state/eventBus';
 import { photoPreviewCache } from '../state/photoPreviewCache';
 import { finishTraceOutcome, forkRenderTrace, invalidateTraceEpoch, isInteractionActive, markInteraction,
   markViewportExact, traceIpc } from '../state/interactionTrace';
 import { AtomicPresenter, type PresenterTarget, type TextureSlotState, type VersionBarrier } from './AtomicPresenter';
-import { canvasToTexelMatrix, clampDpr, computeScreenMatchedEdge, computeViewportGeometry,
+import { clampDpr, computeScreenMatchedEdge, computeViewportGeometry, rectCovers,
   type PixelRect, type PixelSize, type ViewportGeometry } from './viewMath';
 import { requestGlobalHistogram, requestViewportRender } from './viewportTransport';
 
@@ -33,6 +34,8 @@ export interface ViewportControllerCallbacks {
   onCompareModeChange?: (mode: 'none' | 'before' | 'split') => void;
   onError?: (message: string) => void;
   getDcpProfilePath?: () => string | null;
+  getDcpEvidence?: (dcpPath: string) => string | null;
+  getSourceIdentity?: () => string | null;
   getCacheEpoch?: () => number;
   getAnalysisKey?: () => string;
 }
@@ -52,6 +55,14 @@ function renderFrame(slot: TextureSlotState | null, hist: GlobalHistogramData | 
     geometryRevision: slot.version.geometryRevision, width: slot.width, height: slot.height, rgba: slot.rgba,
     gpuMs: slot.gpuMs ?? 0, timings: slot.timings, histR: hist?.histR ?? [], histG: hist?.histG ?? [],
     histB: hist?.histB ?? [], histLuma: hist?.histLuma ?? [] };
+}
+function matchesVersion(frame: RenderViewportFrame, version: VersionBarrier): boolean {
+  return frame.photoEpoch === version.photoEpoch && frame.intentSeq === version.intentSeq &&
+    frame.recipeRevision === version.intentSeq && frame.geometryRevision === version.geometryRevision &&
+    frame.viewportSeq === version.viewportSeq;
+}
+function sameInput(a: unknown, b: unknown): boolean {
+  return a === b || JSON.stringify(a) === JSON.stringify(b);
 }
 function slotInput(frame: RenderViewportFrame, version: VersionBarrier, crop: CropSettings) {
   return { role: frame.role, width: frame.pixelWidth, height: frame.pixelHeight, rgba: frame.rgba,
@@ -85,6 +96,7 @@ export class ViewportController {
   private editedCacheEligible = true;
   private cameraTimer: ReturnType<typeof setTimeout> | null = null;
   private histogramTimer: ReturnType<typeof setTimeout> | null = null;
+  private overviewTimer: ReturnType<typeof setTimeout> | null = null;
   private lastHistogramKey: string | null = null;
   private pendingOnSettled: (() => void) | undefined;
   private completedVersion = '';
@@ -101,9 +113,7 @@ export class ViewportController {
       geometryRevision: this.geometryRevision, viewportSeq: this.viewportSeq };
   }
   private current(version: VersionBarrier): boolean {
-    const now = this.version();
-    return this.nativeReadyEpoch === now.photoEpoch && Object.keys(now).every((key) =>
-      now[key as keyof VersionBarrier] === version[key as keyof VersionBarrier]);
+    return this.nativeReadyEpoch === this.photoEpoch && sameViewportVersion(this, version);
   }
   private setRendering(value: boolean): void {
     if (this.rendering === value) return;
@@ -175,8 +185,9 @@ export class ViewportController {
     this.globalHist = null; this.originalHist = null; this.lastHistogramKey = null;
     if (this.cameraTimer !== null) clearTimeout(this.cameraTimer);
     if (this.histogramTimer !== null) clearTimeout(this.histogramTimer);
-    this.cameraTimer = null; this.histogramTimer = null;
-    invalidateTraceEpoch(this.photoEpoch); this.renderQueue.clear(); this.comparisonFrames.clear();
+    if (this.overviewTimer !== null) clearTimeout(this.overviewTimer);
+    this.cameraTimer = null; this.histogramTimer = null; this.overviewTimer = null;
+    this.renderQueue.clear(); invalidateTraceEpoch(this.photoEpoch); this.comparisonFrames.clear();
     this.presenter.reset(this.photoEpoch); this.setRendering(false);
     this.callbacks.onPhotoLoadingChange?.(Boolean(path)); this.callbacks.onBodySupportChange?.(null);
     this.callbacks.onRenderFrameChange?.(null, null); this.callbacks.onBeforeFrameChange?.(null);
@@ -199,7 +210,10 @@ export class ViewportController {
   }
   updateCamera(next: Partial<ViewportCameraInput>): void {
     const camera = { ...this.camera, ...next, dpr: clampDpr(next.dpr ?? this.camera.dpr) };
-    if (JSON.stringify(camera) === JSON.stringify(this.camera)) return;
+    const prev = this.camera;
+    if (camera.dpr === prev.dpr && camera.zoom === prev.zoom && camera.cropEditing === prev.cropEditing &&
+      camera.viewportSize.width === prev.viewportSize.width && camera.viewportSize.height === prev.viewportSize.height &&
+      camera.pan.x === prev.pan.x && camera.pan.y === prev.pan.y) return;
     this.camera = camera; this.viewportSeq++;
     if (this.cameraTimer !== null) {
       clearTimeout(this.cameraTimer);
@@ -222,33 +236,44 @@ export class ViewportController {
       this.cameraTimer = null;
       if (!this.current(version) || !this.params || !this.curves) return;
       if (isInteractionActive()) { this.cameraTimer = setTimeout(refresh, 75); return; }
-      this.enqueue(this.params, this.curves, this.localCurves, true);
+      this.enqueue(this.params, this.curves, this.localCurves, true, false, built?.geom);
     };
     this.cameraTimer = setTimeout(refresh, 75);
   }
   scheduleRender(params: AdjustParams, curves: CurveBank, mode: 'none' | 'before' | 'split',
-    localCurves: Record<string, CurveBank> = this.localCurves, settled = true, onSettled?: () => void): void {
-    const sameRecipe = JSON.stringify([this.params, this.curves, this.localCurves]) === JSON.stringify([params, curves, localCurves]);
+    localCurves: Record<string, CurveBank> = this.localCurves, settled = true, onSettled?: () => void,
+    cropEditing = this.camera.cropEditing): void {
+    const modeChanged = this.camera.cropEditing !== cropEditing;
+    if (modeChanged) {
+      this.camera = { ...this.camera, cropEditing };
+      this.viewportSeq++;
+    }
+    const sameRecipe = !modeChanged && sameInput(this.params, params) && sameInput(this.curves, curves) && sameInput(this.localCurves, localCurves);
     if (this.lastGeometryParams && geometryChanged(this.lastGeometryParams, params)) this.geometryRevision++;
     this.lastGeometryParams = params; this.params = params; this.curves = curves; this.localCurves = localCurves;
     this.compareMode = mode;
     if (this.nativeReadyEpoch !== this.photoEpoch) return;
     this.intentSeq++; this.afterDirty = true; this.pendingOnSettled = onSettled;
     if (this.cameraTimer !== null) clearTimeout(this.cameraTimer);
-    this.cameraTimer = null; this.renderQueue.cancelSettled(); this.syncTarget();
+    this.cameraTimer = null; this.renderQueue.cancelSettled();
     this.enqueue(params, curves, localCurves, sameRecipe ? false : settled ? true : undefined, !settled);
   }
   private enqueue(params: AdjustParams, curves: CurveBank, localCurves: Record<string, CurveBank>,
-    preemptInFlight: boolean | undefined, interactiveRender = false): void {
+    preemptInFlight: boolean | undefined, interactiveRender = false, geom = this.syncTarget()!): void {
     const version = this.version();
-    const geom = this.syncTarget()!;
+    const targetEpoch = this.callbacks.getCacheEpoch?.() ?? 1;
     const effectiveCrop = viewportCrop(params, this.camera.cropEditing);
     const role = this.camera.cropEditing ? 'uncropped' : 'after';
     const traceId = forkRenderTrace(geom.mode === 'roi' ? 'viewport_roi' : undefined, version.photoEpoch);
-    markInteraction(traceId, { renderMode: 'viewport_exact',
+    markInteraction(traceId, { renderMode: 'viewport_exact', viewportRole: role, viewportSeq: version.viewportSeq,
       photoEpoch: version.photoEpoch, recipeRevision: version.intentSeq, geometryRevision: version.geometryRevision });
     this.setRendering(true);
+    markInteraction(traceId, { tViewportQueuedMs: performance.now() });
     this.renderQueue.enqueue({ kind: this.compareMode === 'before' ? 'compare' : 'preview', epoch: version.photoEpoch,
+      onDrop: () => {
+        markInteraction(traceId, { tViewportDequeuedMs: performance.now() });
+        finishTraceOutcome(traceId, 'stale_discarded', 'dropped in viewport queue');
+      },
       preemptible: hasAiRetouchParams(params) || this.camera.zoom > 1.05, preemptInFlight,
       isCurrent: () => this.current(version), onError: (error) => {
         if (this.current(version)) {
@@ -257,6 +282,7 @@ export class ViewportController {
           if (!isSdkCancellationError(error)) this.callbacks.onError?.(String(error));
         }
       }, run: async () => {
+        markInteraction(traceId, { tViewportDequeuedMs: performance.now() });
         if (!this.current(version)) { finishTraceOutcome(traceId, 'stale_discarded', 'superseded before run'); return; }
         try {
           await this.prepareOpening(params, curves, localCurves, version, geom, role);
@@ -266,7 +292,7 @@ export class ViewportController {
             if (!this.current(version)) { finishTraceOutcome(traceId, 'stale_discarded', 'superseded during neutral before'); return; }
           }
           const started = performance.now();
-          const frame = await traceIpc(traceId, () => requestViewportRender({ traceId, photoEpoch: version.photoEpoch,
+          const frame = await traceIpc(traceId, () => requestViewportRender({ traceId, targetEpoch, photoEpoch: version.photoEpoch,
             recipeRevision: version.intentSeq, intentSeq: version.intentSeq, geometryRevision: version.geometryRevision,
             viewportSeq: version.viewportSeq, paramsJson: JSON.stringify(params), curvesJson: JSON.stringify(curves),
             localCurvesJson: Object.keys(localCurves).length ? JSON.stringify(localCurves) : null,
@@ -295,7 +321,12 @@ export class ViewportController {
             if (!isExact) return;
             this.editedPainted(slot.version);
             markViewportExact(traceId); onSettled?.();
+            // The session's comparison prewarm claims the opening pixels synchronously.
+            this.comparisonFrames.releaseTemporary();
             if (role === 'after' && geom.mode === 'full' && this.activePhotoPath && this.editedCacheEligible) this.cache(slot, params, curves, localCurves);
+            if (role === 'after' && geom.mode === 'roi' && !this.presenter.getCameraOverview()) {
+              this.scheduleCameraOverview(version, geom.canvasSize, params, curves, localCurves);
+            }
             this.scheduleGlobalHistogram(version.photoEpoch, version.intentSeq, version.geometryRevision, params, curves, localCurves);
           });
         } catch (error) {
@@ -304,6 +335,28 @@ export class ViewportController {
         }
       } });
   }
+  private scheduleCameraOverview(version: VersionBarrier, size: PixelSize, params: AdjustParams,
+    curves: CurveBank, localCurves: Record<string, CurveBank>): void {
+    if (this.overviewTimer !== null) clearTimeout(this.overviewTimer);
+    this.overviewTimer = setTimeout(() => {
+      this.overviewTimer = null;
+      if (this.presenter.getCameraOverview() || this.camera.cropEditing || this.nativeReadyEpoch !== version.photoEpoch ||
+          this.intentSeq !== version.intentSeq || this.geometryRevision !== version.geometryRevision) return;
+      const edge = computeScreenMatchedEdge(this.camera.viewportSize, this.camera.dpr, hasAiRetouchParams(params), size);
+      const scale = Math.min(1, edge / Math.max(size.width, size.height));
+      void requestViewportRender({ ...version, recipeRevision: version.intentSeq, cameraOverview: true,
+        paramsJson: JSON.stringify(params), curvesJson: JSON.stringify(curves),
+        localCurvesJson: Object.keys(localCurves).length ? JSON.stringify(localCurves) : null,
+        role: 'after', neutralCompare: false, uncropped: false, interactive: false, quality: 'exact', roi: null,
+        fullWidth: size.width, fullHeight: size.height, outputWidth: Math.max(1, Math.round(size.width * scale)),
+        outputHeight: Math.max(1, Math.round(size.height * scale)),
+      }).then(frame => {
+        if (matchesVersion(frame, version)) this.presenter.setCameraOverview(slotInput(frame, version, params.crop));
+      }).catch(error => {
+        if (!isSdkCancellationError(error)) console.warn('Camera overview unavailable', error);
+      });
+    }, 100);
+  }
   private roi(geom: ViewportGeometry) {
     return geom.mode === 'roi' ? { originX: geom.renderRect.x, originY: geom.renderRect.y,
       width: geom.renderRect.width, height: geom.renderRect.height } : null;
@@ -311,27 +364,69 @@ export class ViewportController {
   private accept(frame: RenderViewportFrame, version: VersionBarrier, crop: CropSettings,
     role: 'after' | 'neutral' | 'uncropped', allowInteractive = false): TextureSlotState | null {
     const qualityOk = frame.quality === 'exact' || (allowInteractive && frame.quality === 'interactive');
-    if (!qualityOk || frame.role !== role || frame.photoEpoch !== version.photoEpoch || frame.intentSeq !== version.intentSeq ||
-      frame.recipeRevision !== version.intentSeq || frame.geometryRevision !== version.geometryRevision || frame.viewportSeq !== version.viewportSeq) return null;
+    if (!qualityOk || frame.role !== role || !matchesVersion(frame, version)) return null;
     const decision = this.presenter.stageTexture(slotInput(frame, version, crop));
     return decision.accept && decision.slot.visibleRectCovered && decision.slot.targetDensityMet ? decision.slot : null;
   }
-  private recipeKey(params: AdjustParams, curves: CurveBank, localCurves: Record<string, CurveBank>): string {
-    return JSON.stringify([this.activePhotoPath, this.activeMeta?.width, this.activeMeta?.height,
-      params, curves, localCurves, this.callbacks.getDcpProfilePath?.() ?? null, this.callbacks.getCacheEpoch?.() ?? 1]);
+  private buildCacheKey(
+    params: AdjustParams,
+    curves: CurveBank,
+    localCurves: Record<string, CurveBank>,
+  ): string | null {
+    // Verify opaque source content identity from SDK before reading or writing exact preview cache.
+    let sourceIdentity: string;
+    if (this.callbacks.getSourceIdentity) {
+      const id = this.callbacks.getSourceIdentity();
+      if (!id) return null;
+      sourceIdentity = id;
+    } else if (this.activeMeta && 'sourceSha256' in this.activeMeta) {
+      const id = this.activeMeta.sourceSha256;
+      if (!id) return null;
+      sourceIdentity = id;
+    } else {
+      sourceIdentity = 'legacy-compat';
+    }
+
+    const dcpPath = this.callbacks.getDcpProfilePath?.() ?? null;
+    let dcpEvidence: string | null = null;
+    if (dcpPath !== null && this.callbacks.getDcpEvidence) {
+      dcpEvidence = this.callbacks.getDcpEvidence(dcpPath);
+      if (!dcpEvidence) return null;
+    }
+
+    const analysisKey = this.callbacks.getAnalysisKey?.() ?? 'none';
+    if (hasAiRetouchParams(params) && this.callbacks.getAnalysisKey && analysisKey === 'none') {
+      return null;
+    }
+
+    return JSON.stringify([
+      this.activePhotoPath,
+      sourceIdentity,
+      this.activeMeta?.width,
+      this.activeMeta?.height,
+      params,
+      curves,
+      localCurves,
+      dcpPath,
+      dcpEvidence,
+      analysisKey,
+      this.callbacks.getCacheEpoch?.() ?? 1,
+    ]);
   }
   private cache(slot: TextureSlotState, params: AdjustParams, curves: CurveBank, localCurves: Record<string, CurveBank>): void {
-    const frame: CachedFrame = { ...renderFrame(slot, this.globalHist)!, recipeKey: this.recipeKey(params, curves, localCurves),
+    const key = this.buildCacheKey(params, curves, localCurves);
+    if (!key) return;
+    const frame: CachedFrame = { ...renderFrame(slot, this.globalHist)!, recipeKey: key,
       fullSize: slot.fullSize, validRect: slot.validRect };
     photoPreviewCache.set(this.activePhotoPath!, { frame, crop: slot.crop! });
   }
   private async prepareOpening(params: AdjustParams, curves: CurveBank, localCurves: Record<string, CurveBank>,
     version: VersionBarrier, geom: ViewportGeometry, role: 'after' | 'uncropped'): Promise<void> {
     if (this.openedEpoch === version.photoEpoch) return;
-    const key = this.recipeKey(params, curves, localCurves);
-    const cached = this.editedCacheEligible && this.activePhotoPath ? photoPreviewCache.get(this.activePhotoPath) : null;
+    const expectedKey = this.editedCacheEligible ? this.buildCacheKey(params, curves, localCurves) : null;
+    const cached = expectedKey && this.activePhotoPath ? photoPreviewCache.get(this.activePhotoPath) : null;
     const frame = cached?.frame as CachedFrame | undefined;
-    if (role === 'after' && frame?.recipeKey === key) {
+    if (role === 'after' && expectedKey && frame && frame.recipeKey === expectedKey) {
       const decision = this.presenter.stageTexture({ role, width: frame.width, height: frame.height, rgba: frame.rgba,
         fullSize: frame.fullSize, validRect: frame.validRect, version, quality: 'exact', crop: cached!.crop });
       this.openedEpoch = version.photoEpoch;
@@ -368,14 +463,14 @@ export class ViewportController {
       } catch (error) { this.callbacks.onError?.(String(error)); return; }
     }
     if (!this.current(version)) return;
+    const key = this.neutralKey(version.photoEpoch, params, geom);
+    const original = await this.loadNeutral(key, params, version, geom, true, true);
+    if (this.comparisonFrames.peek(key) !== original) return;
+    if (!this.current(version) || !matchesVersion(original, version) || this.neutralKey(version.photoEpoch, params, geom) !== key) {
+      this.comparisonFrames.releaseTemporary();
+      return;
+    }
     const effectiveCrop = viewportCrop(params, this.camera.cropEditing);
-    const original = await requestViewportRender({ photoEpoch: version.photoEpoch, recipeRevision: version.intentSeq,
-      intentSeq: version.intentSeq, geometryRevision: version.geometryRevision, viewportSeq: version.viewportSeq,
-      paramsJson: JSON.stringify(params), curvesJson: null, localCurvesJson: null, role: 'neutral', neutralCompare: true,
-      uncropped: role === 'uncropped', interactive: false, quality: 'exact', roi: this.roi(geom), outputWidth: geom.outputSize.width,
-      outputHeight: geom.outputSize.height, fullWidth: geom.canvasSize.width, fullHeight: geom.canvasSize.height });
-    if (!this.current(version) || original.quality !== 'exact' || original.role !== 'neutral' || original.photoEpoch !== version.photoEpoch ||
-      original.intentSeq !== version.intentSeq || original.recipeRevision !== version.intentSeq || original.geometryRevision !== version.geometryRevision || original.viewportSeq !== version.viewportSeq) return;
     const decision = this.presenter.stageTexture({ ...slotInput(original, version, effectiveCrop), role, kind: 'original' });
     if (!decision.accept || !decision.slot.visibleRectCovered || !decision.slot.targetDensityMet) return;
     this.openedEpoch = version.photoEpoch;
@@ -398,8 +493,7 @@ export class ViewportController {
     for (const [digest, entry] of this.paints) {
       if (!this.current(entry.version)) { this.paints.delete(digest); continue; }
       if ([current.afterViewport, current.uncroppedOverview].some((slot) => slot?.contentDigest === digest &&
-        slot.kind === entry.kind && slot.uploadedToGl && Object.entries(entry.version).every(([key, value]) =>
-          slot.version[key as keyof VersionBarrier] === value))) {
+        slot.kind === entry.kind && slot.uploadedToGl && sameViewportVersion(slot.version, entry.version))) {
         this.paints.delete(digest); entry.complete();
       }
     }
@@ -421,30 +515,48 @@ export class ViewportController {
       !presentedAfter.targetDensityMet ||
       presentedAfter.version.viewportSeq !== this.viewportSeq;
     if (mode !== 'before' && this.curves && (this.afterDirty || afterStaleForCamera)) {
-      this.enqueue(this.params, this.curves, this.localCurves, false);
+      this.enqueue(this.params, this.curves, this.localCurves, false, false, geom);
     }
   }
   private neutralKey(epoch: number, params: AdjustParams, geom: ViewportGeometry): string {
-    return `${comparisonFrameKey(epoch, params, Math.max(geom.outputSize.width, geom.outputSize.height), this.callbacks.getDcpProfilePath?.() ?? null)}:${JSON.stringify(geom.renderRect)}`;
+    const source = comparisonFrameKey(epoch, params, Math.max(geom.outputSize.width, geom.outputSize.height),
+      this.callbacks.getDcpProfilePath?.() ?? null);
+    return `${source}:${JSON.stringify([this.camera.cropEditing, geom.mode, geom.canvasSize, geom.renderRect, geom.outputSize])}`;
+  }
+  private loadNeutral(key: string, params: AdjustParams, version: VersionBarrier, geom: ViewportGeometry,
+    urgent: boolean, temporary = false): Promise<RenderViewportFrame> {
+    const uncropped = this.camera.cropEditing;
+    return this.comparisonFrames.prepare(key, () => requestViewportRender({
+      ...version, recipeRevision: version.intentSeq, paramsJson: JSON.stringify(params), curvesJson: null, localCurvesJson: null,
+      role: 'neutral', neutralCompare: true, uncropped, interactive: false, quality: 'exact', roi: this.roi(geom),
+      outputWidth: geom.outputSize.width, outputHeight: geom.outputSize.height,
+      fullWidth: geom.canvasSize.width, fullHeight: geom.canvasSize.height }), urgent, {
+      temporary,
+      // Validate the producer's identity before color-independent pixels can be rebound to a new intent.
+      accept: (frame) => frame.role === 'neutral' && frame.quality === 'exact' && matchesVersion(frame, version) &&
+        Number.isSafeInteger(frame.pixelWidth) && Number.isSafeInteger(frame.pixelHeight) &&
+        frame.pixelWidth > 0 && frame.pixelHeight > 0 && frame.rgba.byteLength === frame.pixelWidth * frame.pixelHeight * 4 &&
+        Math.abs(frame.fullWidth - geom.canvasSize.width) <= 2 && Math.abs(frame.fullHeight - geom.canvasSize.height) <= 2 &&
+        rectCovers({ x: frame.originX, y: frame.originY, width: frame.width, height: frame.height },
+          uncropped ? geom.renderRect : geom.visibleRect, uncropped ? 0 : 2) &&
+        frame.pixelWidth + 1 >= frame.width * geom.targetDensity && frame.pixelHeight + 1 >= frame.height * geom.targetDensity,
+    });
   }
   prepareBeforeFrame(params: AdjustParams, epoch: number, interactive = false): Promise<RenderViewportFrame> {
     return this.prepareNeutralBefore(params, epoch, this.geometry(params), this.viewportSeq, interactive);
   }
   async prepareNeutralBefore(params: AdjustParams, epoch: number, geom: ViewportGeometry, vpSeq: number, interactive = false): Promise<RenderViewportFrame> {
     const version = { ...this.version(), photoEpoch: epoch, viewportSeq: vpSeq };
-    const cropEditing = this.camera.cropEditing;
-    const effectiveCrop = viewportCrop(params, cropEditing);
-    const frame = await this.comparisonFrames.prepare(this.neutralKey(epoch, params, geom), () => requestViewportRender({
-      photoEpoch: epoch, recipeRevision: version.intentSeq, intentSeq: version.intentSeq, geometryRevision: version.geometryRevision,
-      viewportSeq: vpSeq, paramsJson: JSON.stringify(params), curvesJson: null, localCurvesJson: null,
-      role: 'neutral', neutralCompare: true, uncropped: cropEditing, interactive: false, quality: 'exact', roi: this.roi(geom),
-      outputWidth: geom.outputSize.width, outputHeight: geom.outputSize.height,
-      fullWidth: geom.canvasSize.width, fullHeight: geom.canvasSize.height }), interactive);
-    if (this.current(version) && frame.photoEpoch === epoch && frame.role === 'neutral') {
-      const decision = this.presenter.stageTexture({ ...slotInput(frame, version, effectiveCrop), role: 'neutral' });
-      if (decision.accept && decision.slot.visibleRectCovered && decision.slot.targetDensityMet)
-        this.callbacks.onBeforeFrameChange?.(renderFrame(decision.slot, this.originalHist));
-    }
+    const key = this.neutralKey(epoch, params, geom);
+    const frame = await this.loadNeutral(key, params, version, geom, interactive);
+    if (!this.current(version) || this.comparisonFrames.peek(key) !== frame || this.neutralKey(epoch, params, geom) !== key ||
+      this.compareMode === 'none') return frame;
+    const neutral = this.presenter.getStaged().neutral ?? this.presenter.getPresented().neutralBefore;
+    if (neutral?.rgba === frame.rgba && sameViewportVersion(neutral.version, version) &&
+      neutral.visibleRectCovered && neutral.targetDensityMet) return frame;
+    const decision = this.presenter.stageTexture(slotInput(frame, version, viewportCrop(params, this.camera.cropEditing)));
+    if (decision.accept && decision.slot.visibleRectCovered && decision.slot.targetDensityMet)
+      this.callbacks.onBeforeFrameChange?.(renderFrame(decision.slot, this.originalHist));
     return frame;
   }
   setOverlayMask(overlay: ViewportOverlayFrame | null, epoch = this.photoEpoch): void {
@@ -463,14 +575,14 @@ export class ViewportController {
   }
   scheduleGlobalHistogram(epoch: number, recipeRevision: number, geometryRevision: number,
     params: AdjustParams, curves: CurveBank, localCurves: Record<string, CurveBank>): void {
-    const paramsJson = JSON.stringify(toPreviewParams(params, false));
-    const curvesJson = JSON.stringify(curves); const localCurvesJson = JSON.stringify(localCurves);
-    const key = JSON.stringify([epoch, paramsJson, curvesJson, localCurvesJson, this.callbacks.getDcpProfilePath?.()]);
-    if (key === this.lastHistogramKey && this.globalHist) return;
     if (this.histogramTimer !== null) clearTimeout(this.histogramTimer);
     this.histogramTimer = setTimeout(() => {
       this.histogramTimer = null;
       if (epoch !== this.photoEpoch || recipeRevision !== this.intentSeq || geometryRevision !== this.geometryRevision) return;
+      const paramsJson = JSON.stringify(toPreviewParams(params, false));
+      const curvesJson = JSON.stringify(curves); const localCurvesJson = JSON.stringify(localCurves);
+      const key = JSON.stringify([epoch, paramsJson, curvesJson, localCurvesJson, this.callbacks.getDcpProfilePath?.()]);
+      if (key === this.lastHistogramKey && this.globalHist) return;
       void requestGlobalHistogram({ photoEpoch: epoch, recipeRevision, intentSeq: recipeRevision, geometryRevision,
         paramsJson, curvesJson, localCurvesJson, neutralCompare: false, maxEdge: 512 }).then((result) => {
         if (epoch !== this.photoEpoch || recipeRevision !== this.intentSeq || geometryRevision !== this.geometryRevision ||

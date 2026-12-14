@@ -1,5 +1,6 @@
 use super::*;
 use crate::runtime::{default_vram_strategy, VramBudgetStrategy};
+use crate::session_state::SourceVersion;
 use pm_ai::retouch_endpoint::{RetouchEndpointModel, SourceRgb};
 #[cfg(test)]
 use pm_ai::retouch_endpoint::RetouchPreset;
@@ -105,6 +106,13 @@ fn coarse_upstream_bucket(v: f32) -> f32 {
     }
 }
 
+fn future_tiled_halo(exec_pos: usize, strengths: &[f32]) -> u32 {
+    HALO * EXEC_ORDER[exec_pos + 1..]
+        .iter()
+        .filter(|&&i| is_tiled_stage(i) && strengths.get(i).is_some_and(|&s| s != 0.0))
+        .count() as u32
+}
+
 /// Unified upstream dependency signature for ANY stage (Tiled or ROI) derived purely from
 /// `EXEC_ORDER` and `DomainMask` intersection.
 #[cfg(test)]
@@ -158,6 +166,11 @@ pub(super) fn feature_upstream_for_view_mode(
             };
             up.push(wk);
         }
+    }
+    // A later tiled pass expands this endpoint's computed support. A cache hit
+    // from a single-pass edit may otherwise supply a narrower input to the cascade.
+    if is_tiled_stage(stage) {
+        up.push(future_tiled_halo(registry::stage_exec_pos(stage), strengths) as f32);
     }
     up
 }
@@ -320,7 +333,7 @@ pub(super) fn proven_noop_scope_digest(
 
 struct StashedPhotoRetouch {
     path: PathBuf,
-    stamp: (u64, std::time::SystemTime),
+    version: SourceVersion,
     preview_cache: Option<Cache>,
     draft_cache: Option<DraftL1L2Cache>,
     preview_coverage: Option<[Option<pm_render_contract::StageCoverage>; COUNT]>,
@@ -610,6 +623,7 @@ impl RetouchRuntime {
             composed_l2: None,
             base_rgb_f32: None,
             roi_inputs: HashMap::new(),
+            native_hd_roi_inputs: HashMap::new(),
             roi_masks: HashMap::new(),
         });
     }
@@ -618,11 +632,11 @@ impl RetouchRuntime {
     /// (`min(1 GiB, R / 32)`) and count capacity, without discarding other photos (`P1-5`).
     pub(crate) fn stash_outgoing_photo(
         &mut self,
-        prev: Option<(PathBuf, (u64, std::time::SystemTime))>,
+        prev: Option<(PathBuf, SourceVersion)>,
         max_stash_bytes: u64,
     ) {
         let lru_cap = self.vram_strategy.photo_l2_lru_capacity();
-        if let Some((prev_path, prev_stamp)) = prev {
+        if let Some((prev_path, version)) = prev {
             let prev_preview = self.caches[View::Preview.slot()].take();
             let prev_draft = self.draft_l1_l2_cache.take();
             let prev_cov = prev_preview
@@ -635,7 +649,7 @@ impl RetouchRuntime {
                 self.photo_l2_lru.retain(|e| e.path != prev_path);
                 self.photo_l2_lru.push(StashedPhotoRetouch {
                     path: prev_path,
-                    stamp: prev_stamp,
+                    version,
                     preview_cache: prev_preview,
                     draft_cache: prev_draft,
                     preview_coverage: prev_cov,
@@ -648,15 +662,11 @@ impl RetouchRuntime {
     }
 
     /// Restore a matching stashed preview L2 cache after `analysis`, `dcp`, and `masks` are ready.
-    pub(crate) fn restore_stashed_photo(
-        &mut self,
-        next_path: &Path,
-        next_stamp: (u64, std::time::SystemTime),
-    ) {
+    pub(crate) fn restore_stashed_photo(&mut self, next_path: &Path, version: SourceVersion) {
         if let Some(pos) = self
             .photo_l2_lru
             .iter()
-            .position(|e| e.path == next_path && e.stamp == next_stamp)
+            .position(|e| e.path == next_path && e.version == version)
         {
             let restored = self.photo_l2_lru.remove(pos);
             if let Some(c) = &restored.preview_cache {
@@ -685,64 +695,6 @@ impl RetouchRuntime {
             let removed = self.photo_l2_lru.remove(0);
             total_bytes = total_bytes.saturating_sub(estimate_stashed_entry_bytes(&removed));
         }
-    }
-
-    /// Per-photo L2 host-RAM cache switch: stash the outgoing photo's preview retouch
-    /// stages (0 GPU VRAM) and restore the incoming photo's cached stages if previously
-    /// edited, avoiding ONNX re-inference on filmstrip back-and-forth.
-    #[allow(dead_code)]
-    pub(crate) fn switch_photo(
-        &mut self,
-        prev: Option<(PathBuf, (u64, std::time::SystemTime))>,
-        next_path: &Path,
-        next_stamp: (u64, std::time::SystemTime),
-    ) {
-        let lru_cap = self.vram_strategy.photo_l2_lru_capacity();
-        if let Some((prev_path, prev_stamp)) = prev {
-            let prev_preview = self.caches[View::Preview.slot()].take();
-            let prev_draft = self.draft_l1_l2_cache.take();
-            let prev_cov = prev_preview
-                .as_ref()
-                .and_then(|c| self.stage_coverages.remove(&c.key));
-            let prev_l1 = prev_preview
-                .as_ref()
-                .and_then(|c| self.l1_snapshots.remove(&c.key));
-            if prev_preview.is_some() && lru_cap > 0 {
-                self.photo_l2_lru.retain(|e| e.path != prev_path);
-                while self.photo_l2_lru.len() >= lru_cap {
-                    self.photo_l2_lru.remove(0);
-                }
-                self.photo_l2_lru.push(StashedPhotoRetouch {
-                    path: prev_path,
-                    stamp: prev_stamp,
-                    preview_cache: prev_preview,
-                    draft_cache: prev_draft,
-                    preview_coverage: prev_cov,
-                    preview_l1: prev_l1,
-                });
-            }
-        }
-        self.invalidate_active_photo_preserving_l2();
-        if let Some(pos) = self
-            .photo_l2_lru
-            .iter()
-            .position(|e| e.path == next_path && e.stamp == next_stamp)
-        {
-            let restored = self.photo_l2_lru.remove(pos);
-            if let Some(c) = &restored.preview_cache {
-                if let Some(cov) = restored.preview_coverage {
-                    self.stage_coverages.insert(c.key.clone(), cov);
-                }
-                if let Some(l1) = restored.preview_l1 {
-                    self.l1_snapshots.insert(c.key.clone(), l1);
-                }
-            }
-            self.caches[View::Preview.slot()] = restored.preview_cache;
-            self.draft_l1_l2_cache = restored.draft_cache;
-        }
-        // Release excess GPU ONNX sessions across photo switches to keep VRAM low.
-        let keep = self.vram_strategy.trim_on_photo_switch_keep();
-        self.trim_resident_sessions(keep);
     }
 
     fn insert_feature_delta(
@@ -897,6 +849,8 @@ struct Cache {
     base_rgb_f32: Option<Vec<f32>>,
     /// Shared resized ROI RGB inputs `(rect, edge) -> SourceRgb` for zero-dependency stages.
     roi_inputs: HashMap<([u32; 4], usize), Arc<SourceRgb>>,
+    /// Native full-resolution L1 RGB crops `(rect, edge) -> SourceRgb` for super-resolved face ROIs.
+    native_hd_roi_inputs: HashMap<([u32; 4], usize), Arc<SourceRgb>>,
     /// Shared ROI semantic masks + pixel gates (geometry/mask invariant within this Cache).
     roi_masks: HashMap<features::RoiMaskKey, Arc<features::CachedRoiMask>>,
 }
@@ -1307,6 +1261,7 @@ mod rebuild_tests {
             composed_l2: None,
             base_rgb_f32: None,
             roi_inputs: HashMap::new(),
+            native_hd_roi_inputs: HashMap::new(),
             roi_masks: HashMap::new(),
         });
 

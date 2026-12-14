@@ -64,7 +64,7 @@ impl EditPreset {
                     "hdrMaxEv"=>(0.0,5.0),
                     "noiseReduction"|"noiseReductionDetail"|"noiseReductionContrast"|"colorNoise"|"colorNoiseDetail"|
                     "colorNoiseSmoothness"|"sharpenDetail"|"sharpenMasking"|"grainAmount"|"vignetteMid"|
-                    "vignetteFeather"|"vignetteRoundness"|"vignetteHighlights"|"grainRoughness"|"gradingBlending"|
+                    "vignetteFeather"|"vignetteHighlights"|"grainRoughness"|"gradingBlending"|
                     "fade"|"softGlow"|"portraitBlur"|"colorDispersion"|"radialBlur"=>(0.0,100.0),
                     _ => (-100.0,100.0),
                 };
@@ -140,7 +140,10 @@ fn validate_values(value: &Value) -> Result<()> {
 }
 
 pub fn directory() -> PathBuf {
-    PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join("PixelMaster/presets")
+    let home = std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .unwrap_or_default();
+    PathBuf::from(home).join("PixelMaster/presets")
 }
 
 pub fn list() -> Result<Vec<(PathBuf,EditPreset)>> {
@@ -150,7 +153,10 @@ pub fn list() -> Result<Vec<(PathBuf,EditPreset)>> {
     files.retain(|path| path.extension().is_some_and(|ext| ext=="pmpreset"));
     files.sort();
     anyhow::ensure!(files.len()<=128,"预设库超过 128 项，请整理后重试");
-    files.into_iter().map(|path| Ok((path.clone(),EditPreset::load(&path)?))).collect()
+    Ok(files
+        .into_iter()
+        .filter_map(|path| EditPreset::load(&path).ok().map(|preset| (path, preset)))
+        .collect())
 }
 
 #[cfg(test)]

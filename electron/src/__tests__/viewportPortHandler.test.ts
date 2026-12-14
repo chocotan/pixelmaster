@@ -1,7 +1,7 @@
 import { describe, expect, it, vi } from 'vitest';
 import { RenderController } from '../../electron-src/controllers/RenderController';
 import type { RenderBridge } from '../../electron-src/controllers/renderAdapter';
-import type { RenderViewportRequest } from '../../electron-src/renderProtocol';
+import type { RenderViewportRequest } from '../../shared/renderProtocol';
 
 vi.mock('../../electron-src/nativeBridge', () => ({
   bufferToUint8Array: (b: Buffer) => new Uint8Array(b.buffer, b.byteOffset, b.byteLength),

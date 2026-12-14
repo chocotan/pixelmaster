@@ -94,10 +94,21 @@ pub(super) fn resized_source_for_stage(
 ) -> Result<Arc<SourceRgb>> {
     if let Some(full_rgb) = running_rgb {
         let full_w = cache.base.width as usize;
+        if let (Some(hd_base), Some(base_rgb)) = (
+            cache.native_hd_roi_inputs.get(&(rect, edge)),
+            cache.base_rgb_f32.as_deref(),
+        ) {
+            return Ok(Arc::new(compose_hd_running_roi(
+                cache, stage, strengths, full_rgb, base_rgb, full_w, hd_base, rect, edge,
+            )?));
+        }
         return Ok(Arc::new(resize_roi_from_rgb(full_rgb, full_w, rect, edge)?));
     }
     let has_dep = has_active_earlier_dep(stage, strengths);
     if !has_dep {
+        if let Some(hd) = cache.native_hd_roi_inputs.get(&(rect, edge)) {
+            return Ok(hd.clone());
+        }
         if let Some(cached) = cache.roi_inputs.get(&(rect, edge)) {
             return Ok(cached.clone());
         }
@@ -153,6 +164,76 @@ pub(super) fn resized_source_for_stage(
         cache.roi_inputs.insert((rect, edge), arc.clone());
     }
     Ok(arc)
+}
+
+/// Transfer upstream canonical deltas (plus super-resolved `Blemish` high-frequency residual when
+/// active) onto a native full-resolution L1 crop so downstream HD ROI stages (e.g. `Qyg` 512px)
+/// keep crisp pinpoint highlights while respecting earlier face-skin edits.
+#[allow(clippy::too_many_arguments)]
+fn compose_hd_running_roi(
+    cache: &Cache,
+    stage: usize,
+    strengths: &[f32; COUNT],
+    running_rgb: &[f32],
+    base_rgb: &[f32],
+    full_w: usize,
+    hd_base: &SourceRgb,
+    rect: [u32; 4],
+    edge: usize,
+) -> Result<SourceRgb> {
+    let [l, t, r, b] = rect;
+    let rw = (r - l) as usize;
+    let rh = (b - t) as usize;
+    anyhow::ensure!(
+        rw > 0 && rh > 0 && hd_base.width() == edge && hd_base.height() == edge,
+        "invalid HD running ROI geometry"
+    );
+    let mut pixels = hd_base.pixels().to_vec();
+    let xs: Vec<(usize, usize, f32)> = (0..edge)
+        .map(|x| {
+            let fx = ((x as f64 + 0.5) * rw as f64 / edge as f64 - 0.5)
+                .clamp(0.0, (rw - 1) as f64);
+            let ix = fx.floor() as usize;
+            (
+                l as usize + ix,
+                l as usize + (ix + 1).min(rw - 1),
+                (fx - ix as f64) as f32,
+            )
+        })
+        .collect();
+    pixels.par_chunks_exact_mut(edge * 3).enumerate().for_each(|(y, row)| {
+        let fy = ((y as f64 + 0.5) * rh as f64 / edge as f64 - 0.5)
+            .clamp(0.0, (rh - 1) as f64);
+        let iy = fy.floor() as usize;
+        let ty = (fy - iy as f64) as f32;
+        let y0 = (t as usize + iy) * full_w;
+        let y1 = (t as usize + (iy + 1).min(rh - 1)) * full_w;
+        for (x, &(x0, x1, tx)) in xs.iter().enumerate() {
+            for c in 0..3 {
+                let d_at = |p: usize| running_rgb[p * 3 + c] - base_rgb[p * 3 + c];
+                let top = d_at(y0 + x0) * (1.0 - tx) + d_at(y0 + x1) * tx;
+                let bot = d_at(y1 + x0) * (1.0 - tx) + d_at(y1 + x1) * tx;
+                row[x * 3 + c] += top * (1.0 - ty) + bot * ty;
+            }
+        }
+    });
+    if stage != StageId::Blemish.index() {
+        if let Some(blemish_hd) =
+            crate::retouch::gpu_compose::high_res_stage_detail(cache, StageId::Blemish, strengths)
+        {
+            crate::retouch::gpu_compose::add_hd_roi_hf_into_patch(
+                &mut pixels,
+                edge,
+                rect,
+                cache.origin,
+                blemish_hd,
+            );
+        }
+    }
+    for v in &mut pixels {
+        *v = v.clamp(0.0, 1.0);
+    }
+    SourceRgb::new(edge, edge, pixels)
 }
 
 // Preserve each former path's rounding: resident base uses multiplication; streaming uses division.

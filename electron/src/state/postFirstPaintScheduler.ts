@@ -1,6 +1,6 @@
 export interface PostFirstPaintCallbacks {
   onWindowAndThumbsReady: (photoPath: string) => void;
-  onStartupPrewarmIdle: (photoPath: string) => void;
+  onStartupPrewarmIdle?: (photoPath: string) => void;
 }
 
 export interface PostFirstPaintConfig {
@@ -9,8 +9,7 @@ export interface PostFirstPaintConfig {
 }
 
 /**
- * Pure state machine scheduling background RAW `±15 / ±4` predecode + `VisibleIds`
- * thumbnails (`500ms` post-first-paint) and speculative ORT model warmup (`2000ms` idle),
+ * Schedules the caller's RAW window once per photo and optional idle model warmup,
  * strictly after the active photo finishes its first settled paint so startup & first-open
  * edits never compete for CPU/GPU/I/O.
  */
@@ -22,6 +21,7 @@ export class PostFirstPaintScheduler {
   private windowTimer: ReturnType<typeof setTimeout> | null = null;
   private warmupTimer: ReturnType<typeof setTimeout> | null = null;
   private activeEpoch = -1;
+  private windowSent = false;
   private warmupSentOnce = false;
   private interactivePaused = false;
 
@@ -40,23 +40,25 @@ export class PostFirstPaintScheduler {
 
   onPhotoChanged(epoch: number): void {
     this.activeEpoch = epoch;
+    this.windowSent = false;
     this.clearTimers();
   }
 
   onFirstPaintSettled(epoch: number, photoPath: string): void {
-    if (epoch !== this.activeEpoch) return;
-    this.clearTimers();
-
+    if (epoch !== this.activeEpoch || this.windowSent || this.windowTimer !== null) return;
     this.windowTimer = setTimeout(() => {
+      this.windowTimer = null;
       if (epoch !== this.activeEpoch || this.interactivePaused) return;
+      this.windowSent = true;
       this.callbacks.onWindowAndThumbsReady(photoPath);
     }, this.rawWindowDelayMs);
 
-    if (!this.warmupSentOnce) {
+    const prewarm = this.callbacks.onStartupPrewarmIdle;
+    if (prewarm && !this.warmupSentOnce && this.warmupTimer === null) {
       this.warmupTimer = setTimeout(() => {
         if (epoch !== this.activeEpoch || this.interactivePaused || this.warmupSentOnce) return;
         this.warmupSentOnce = true;
-        this.callbacks.onStartupPrewarmIdle(photoPath);
+        prewarm(photoPath);
       }, this.startupWarmupDelayMs);
     }
   }

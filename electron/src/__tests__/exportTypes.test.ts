@@ -4,7 +4,7 @@ import path from 'node:path';
 import React from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { EXR_HDR_REQUIREMENT, hasActiveHdr, isExportFormat } from '../../electron-src/exportTypes';
+import { EXR_HDR_REQUIREMENT, hasActiveHdr, isExportFormat } from '../../shared/exportTypes';
 import { BatchExportModal } from '../components/BatchExportModal';
 vi.mock('electron', () => ({ app: { isPackaged: false } }));
 import { resolveQaNativeAddon } from '../../electron-src/nativeBridge';

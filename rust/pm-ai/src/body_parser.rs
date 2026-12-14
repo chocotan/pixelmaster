@@ -15,9 +15,9 @@ mod executor;
 use contract::{bilinear, OUTPUT_HW, PAD_RGB};
 pub use contract::{Calibration, CropGeometry};
 
-pub const MODEL_FILENAME: &str = "body_parsing_v5_base.onnx";
-const INPUT_W: u32 = 768;
-const INPUT_H: u32 = 1024;
+pub const MODEL_FILENAME: &str = "body_parsing_lite_v3.onnx";
+const INPUT_W: u32 = 384;
+const INPUT_H: u32 = 512;
 const MEAN: [f32; 3] = [0.485, 0.456, 0.406];
 const STD: [f32; 3] = [0.229, 0.224, 0.225];
 const BACKGROUND_CHANNEL: usize = 11;
@@ -121,7 +121,7 @@ impl BodyParser {
                         .try_extract_tensor::<f32>()
                         .map_err(|e| anyhow::anyhow!("body v5 {name}: {e:?}"))?;
                     ensure!(
-                        shape.iter().copied().eq([1, channels as i64, 512, 384]),
+                        shape.iter().copied().eq([1, channels as i64, OUTPUT_HW[0] as i64, OUTPUT_HW[1] as i64]),
                         "body v5 {name} shape mismatch: {shape:?}"
                     );
                     ensure!(
@@ -778,7 +778,7 @@ mod tests {
     use super::*;
 
     fn crop(rect: [u32; 4], task: [f32; 4], class: usize) -> PersonCrop {
-        let plane = 512 * 384;
+        let plane = (OUTPUT_HW[0] * OUTPUT_HW[1]) as usize;
         let mut logits = vec![-20.0; 29 * plane];
         logits[class * plane..(class + 1) * plane].fill(20.0);
         PersonCrop {
@@ -786,8 +786,8 @@ mod tests {
             classes: vec![class as u8; plane],
             logits,
             task_logits: task.into_iter().flat_map(|z| vec![z; plane]).collect(),
-            out_width: 384,
-            out_height: 512,
+            out_width: OUTPUT_HW[1],
+            out_height: OUTPUT_HW[0],
             geometry: CropGeometry::new(rect[2] - rect[0], rect[3] - rect[1]).unwrap(),
             calibration: Calibration {
                 a: [1.0; 4],
@@ -801,8 +801,8 @@ mod tests {
         let rect = person_rect([400.0, 100.0, 500.0, 900.0], 1600, 1000).unwrap();
         assert_eq!(rect, [392, 36, 508, 964]);
         let geometry = CropGeometry::new(116, 928).unwrap();
-        assert_eq!(geometry.resized_hw, [1024, 128]);
-        assert_eq!(geometry.pad_ltrb, [320, 0, 320, 0]);
+        assert_eq!(geometry.resized_hw, [512, 64]);
+        assert_eq!(geometry.pad_ltrb, [160, 0, 160, 0]);
     }
 
     #[test]
@@ -814,28 +814,28 @@ mod tests {
         assert!(person_rect([f32::NAN, 0.0, 1.0, 1.0], 100, 100).is_err());
         assert!(person_rect([200.0, 0.0, 300.0, 100.0], 100, 100).is_err());
         let g = CropGeometry::new(5, 3).unwrap();
-        assert_eq!(g.resized_hw, [461, 768]);
-        assert_eq!(g.pad_ltrb, [0, 281, 0, 282]);
+        assert_eq!(g.resized_hw, [230, 384]);
+        assert_eq!(g.pad_ltrb, [0, 141, 0, 141]);
     }
 
     #[test]
     fn inverse_geometry_uses_pixel_centers_and_valid_taps() {
         // The v5 inverse clamps taps to valid centers, without a boundary shift.
         let g = CropGeometry {
-            resized_hw: [1024, 768],
+            resized_hw: [512, 384],
             pad_ltrb: [0; 4],
         };
-        assert_eq!(g.output_axis(0, 768, 384, false).unwrap(), (0, 1, 0.0));
-        assert_eq!(g.output_axis(1, 768, 384, false).unwrap(), (0, 1, 0.25));
+        assert_eq!(g.output_axis(0, 384, 192, false).unwrap(), (0, 1, 0.0));
+        assert_eq!(g.output_axis(1, 384, 192, false).unwrap(), (0, 1, 0.25));
         let odd = CropGeometry::new(5, 3).unwrap();
-        let (first, _, _) = odd.output_axis(0, 3, 512, true).unwrap();
-        assert!(first >= 140);
+        let (first, _, _) = odd.output_axis(0, 3, 256, true).unwrap();
+        assert!(first >= 70);
         assert!(CropGeometry::new(0, 1).is_err());
         let invalid = CropGeometry {
-            resized_hw: [0, 768],
-            pad_ltrb: [0, 512, 0, 512],
+            resized_hw: [0, 384],
+            pad_ltrb: [0, 256, 0, 256],
         };
-        assert!(invalid.output_axis(0, 1, 512, true).is_err());
+        assert!(invalid.output_axis(0, 1, 256, true).is_err());
         let image = RgbImage::from_pixel(5, 3, image::Rgb([20, 80, 140]));
         let input = prepare_input(&image, [0, 0, 5, 3], odd);
         for channel in 0..3 {
@@ -844,7 +844,7 @@ mod tests {
                 (PAD_RGB[channel] as f32 / 255.0 - MEAN[channel]) / STD[channel]
             );
             assert_eq!(
-                input[[0, channel, 281, 0]],
+                input[[0, channel, 141, 0]],
                 ([20.0, 80.0, 140.0][channel] / 255.0 - MEAN[channel]) / STD[channel]
             );
         }

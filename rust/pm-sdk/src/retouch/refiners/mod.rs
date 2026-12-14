@@ -1,6 +1,7 @@
 mod body_furu;
 mod body_skin;
 pub(crate) mod face_double_chin;
+pub(crate) mod face_skin_guard;
 mod face_undereye;
 mod face_wrinkles;
 mod hair;
@@ -50,12 +51,18 @@ static FACE_PERIORAL: face_wrinkles::PerioralZoneRefiner = face_wrinkles::Perior
 static FACE_LIP: face_wrinkles::LipWrinkleRefiner = face_wrinkles::LipWrinkleRefiner;
 static FACE_EYELID_TAPE: face_wrinkles::EyelidTapeSideRefiner = face_wrinkles::EyelidTapeSideRefiner;
 static FACE_DOUBLE_CHIN: face_double_chin::DoubleChinRefiner = face_double_chin::DoubleChinRefiner;
+static FACE_SKIN_PAINT_GUARD: face_skin_guard::FaceSkinPaintGuardRefiner =
+    face_skin_guard::FaceSkinPaintGuardRefiner;
+static DEOIL_SPECULAR_GUARD: face_skin_guard::DeoilSpecularGuardRefiner =
+    face_skin_guard::DeoilSpecularGuardRefiner;
 static FACE_UNDER_EYE: face_undereye::UnderEyeRefiner = face_undereye::UnderEyeRefiner;
 static HAIR_GRAY: hair::HairGrayRefiner = hair::HairGrayRefiner;
 
 /// Compile-time static strategy lookup for each [`StageId`] (zero heap allocation).
 pub(crate) fn refiner_for(stage: StageId) -> &'static dyn DeltaRefiner {
     match stage {
+        StageId::Blemish | StageId::FaceSkinUnify => &FACE_SKIN_PAINT_GUARD,
+        StageId::Qyg => &DEOIL_SPECULAR_GUARD,
         StageId::Furu => &BODY_FURU,
         StageId::HairGray => &HAIR_GRAY,
         StageId::BodyNeutralGray => &BODY_NG,

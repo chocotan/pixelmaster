@@ -1,4 +1,4 @@
-import React from 'react';
+import React, { useEffect } from 'react';
 import { Check, CopyCheck, RefreshCw, X } from 'lucide-react';
 import type { SyncGroups, SyncScope } from '../utils/syncSettings';
 
@@ -72,6 +72,19 @@ export const SyncSettingsModal: React.FC<SyncSettingsModalProps> = ({
   onConfirm,
   onClose,
 }) => {
+  useEffect(() => {
+    if (!open) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        e.stopImmediatePropagation();
+        onClose();
+      }
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [open, onClose]);
+
   if (!open) return null;
 
   const otherTotal = Math.max(0, totalPhotos - 1);
@@ -101,7 +114,7 @@ export const SyncSettingsModal: React.FC<SyncSettingsModalProps> = ({
           <div className="flex items-center gap-2 min-w-0">
             <CopyCheck className="w-4 h-4 text-pm-accent shrink-0" />
             <div className="min-w-0">
-              <h3 className="text-sm font-semibold text-white">同步修图配置</h3>
+              <h3 className="text-sm font-semibold text-pm-text-1">同步修图配置</h3>
               <p className="text-[11px] text-pm-text-3 truncate">
                 来源照片：{sourceName || `第 ${activeIndex + 1} 张`}
               </p>
@@ -110,7 +123,7 @@ export const SyncSettingsModal: React.FC<SyncSettingsModalProps> = ({
           <button
             type="button"
             onClick={onClose}
-            className="w-7 h-7 rounded-md hover:bg-pm-hover text-pm-text-2 hover:text-white flex items-center justify-center transition"
+            className="w-7 h-7 rounded-md hover:bg-pm-hover text-pm-text-2 hover:text-pm-text-1 flex items-center justify-center transition"
           >
             <X className="w-4 h-4" />
           </button>
@@ -173,7 +186,7 @@ export const SyncSettingsModal: React.FC<SyncSettingsModalProps> = ({
                     onClick={() => onScopeChange(opt.id)}
                     className={`rounded-lg border px-2.5 py-2 text-left transition ${
                       active
-                        ? 'bg-pm-accent/15 border-pm-accent text-white'
+                        ? 'bg-pm-accent/15 border-pm-accent text-pm-text-1'
                         : 'bg-pm-surface-1 border-pm-border text-pm-text-1 hover:border-pm-border-strong'
                     } disabled:opacity-40 disabled:cursor-not-allowed`}
                   >
@@ -205,7 +218,7 @@ export const SyncSettingsModal: React.FC<SyncSettingsModalProps> = ({
                       manual: true,
                     })
                   }
-                  className="text-pm-text-2 hover:text-white transition"
+                  className="text-pm-text-2 hover:text-pm-text-1 transition"
                 >
                   全选
                 </button>
@@ -222,7 +235,7 @@ export const SyncSettingsModal: React.FC<SyncSettingsModalProps> = ({
                       manual: false,
                     })
                   }
-                  className="text-pm-text-2 hover:text-white transition"
+                  className="text-pm-text-2 hover:text-pm-text-1 transition"
                 >
                   推荐默认
                 </button>

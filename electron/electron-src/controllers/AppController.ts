@@ -1,4 +1,4 @@
-import fs from 'node:fs';
+import fs from 'node:fs/promises';
 import path from 'node:path';
 import type { appLogger, LogLevel } from '../appLogger';
 import { collectPhotoFiles, PHOTO_FILTER_EXTENSIONS } from './photoFiles';
@@ -59,7 +59,7 @@ export class AppController {
     const dir = res.filePaths[0];
     return {
       folderName: path.basename(dir) || '未命名项目',
-      filePaths: collectPhotoFiles(dir),
+      filePaths: await collectPhotoFiles(dir),
     };
   }
 
@@ -73,9 +73,16 @@ export class AppController {
   }
 
   async pickFolder(defaultPath?: string) {
+    if (defaultPath) {
+      try {
+        await fs.access(defaultPath);
+      } catch {
+        defaultPath = undefined;
+      }
+    }
     const res = await this.ports.dialog.showOpenDialog({
       title: '选择目录',
-      defaultPath: defaultPath && fs.existsSync(defaultPath) ? defaultPath : undefined,
+      defaultPath: defaultPath || undefined,
       properties: ['openDirectory', 'createDirectory'],
     });
     return res.canceled ? null : (res.filePaths[0] ?? null);

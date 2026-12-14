@@ -3,7 +3,7 @@ import {
   viewportVersion,
   type GlobalHistogramRequest,
   type RenderViewportRequest,
-} from '../renderProtocol';
+} from '../../shared/renderProtocol';
 import type { ControllerLogger, TraceOperation, WithBridgeReset } from './ControllerPorts';
 import {
   executeNativeGlobalHistogram,
@@ -96,16 +96,20 @@ export class RenderController {
       'RENDER',
       interactive ? 'preview_draft' : 'preview_settled',
       async () => {
-        const out = await this.ports.withBridgeReset((b) => b.renderPreview(
-          req.paramsJson,
-          req.curvesJson,
-          req.localCurvesJson,
-          req.maxWidth,
-          req.maxHeight,
-          req.neutralCompare,
-          interactive,
-          req.skipHistogram,
-        ));
+        const out = await this.ports.withBridgeReset((b) =>
+          typeof b.renderPreviewRequest === 'function'
+            ? b.renderPreviewRequest(req)
+            : b.renderPreview(
+              req.paramsJson,
+              req.curvesJson,
+              req.localCurvesJson,
+              req.maxWidth,
+              req.maxHeight,
+              req.neutralCompare,
+              interactive,
+              req.skipHistogram,
+            ),
+        );
         return { ...version, ...previewFrame(out) };
       },
       (out, durMs) => ({
@@ -128,19 +132,23 @@ export class RenderController {
       'RENDER',
       interactive ? 'region_draft' : 'region_settled',
       async () => {
-        const out = await this.ports.withBridgeReset((b) => b.renderRegion(
-          req.paramsJson,
-          req.curvesJson,
-          req.localCurvesJson,
-          req.originX,
-          req.originY,
-          req.width,
-          req.height,
-          req.neutralCompare,
-          interactive,
-          req.outputWidth ?? null,
-          req.outputHeight ?? null,
-        ));
+        const out = await this.ports.withBridgeReset((b) =>
+          typeof b.renderRegionRequest === 'function'
+            ? b.renderRegionRequest(req)
+            : b.renderRegion(
+              req.paramsJson,
+              req.curvesJson,
+              req.localCurvesJson,
+              req.originX,
+              req.originY,
+              req.width,
+              req.height,
+              req.neutralCompare,
+              interactive,
+              req.outputWidth ?? null,
+              req.outputHeight ?? null,
+            ),
+        );
         return { ...version, ...regionFrame(out) };
       },
       (out, durMs) => ({

@@ -28,9 +28,9 @@ export const AccordionSection: React.FC<AccordionSectionProps> = ({
       >
         <div className="flex items-center gap-1.5 min-w-0">
           {open ? (
-            <ChevronDown className="w-3 h-3 text-pm-text-3 shrink-0" />
+            <ChevronDown className="w-3.5 h-3.5 text-pm-text-3 shrink-0" />
           ) : (
-            <ChevronRight className="w-3 h-3 text-pm-text-3 shrink-0" />
+            <ChevronRight className="w-3.5 h-3.5 text-pm-text-3 shrink-0" />
           )}
           <span className="text-[12px] font-medium text-pm-text-1 truncate">{title}</span>
           {badge && (
@@ -46,9 +46,9 @@ export const AccordionSection: React.FC<AccordionSectionProps> = ({
               type="button"
               onClick={onReset}
               title={`重置${title}`}
-              className="text-pm-text-muted hover:text-pm-accent p-0.5 transition-colors"
+              className="text-pm-text-muted hover:text-pm-accent p-1 rounded transition-colors"
             >
-              <RotateCcw className="w-3 h-3" />
+              <RotateCcw className="w-3.5 h-3.5" />
             </button>
           )}
         </div>
@@ -91,7 +91,7 @@ export const BottomPresetBar: React.FC<BottomPresetBarProps> = ({
             value={name}
             onChange={(e) => setName(e.target.value)}
             placeholder="输入预设名称..."
-            className="flex-1 min-w-0 h-7 bg-pm-surface-0 border border-pm-accent rounded px-2 text-xs text-white outline-none"
+            className="flex-1 min-w-0 h-7 bg-pm-surface-0 border border-pm-accent rounded px-2 text-xs text-pm-text-1 outline-none"
           />
           <button
             type="submit"
@@ -131,7 +131,7 @@ export const BottomPresetBar: React.FC<BottomPresetBarProps> = ({
             disabled={!hasPhoto}
             onClick={onSyncSelected}
             title="同步选项"
-            className="w-7 h-7 rounded bg-pm-surface-3 hover:bg-pm-hover disabled:opacity-40 border border-pm-border-strong text-pm-text-2 hover:text-white flex items-center justify-center shrink-0"
+            className="w-7 h-7 rounded bg-pm-surface-3 hover:bg-pm-hover disabled:opacity-40 border border-pm-border-strong text-pm-text-2 hover:text-pm-text-1 flex items-center justify-center shrink-0"
           >
             <Settings className="w-3.5 h-3.5" />
           </button>
@@ -149,8 +149,8 @@ export const ClearSectionIcon: React.FC<{ onClick: () => void; title?: string }>
     type="button"
     onClick={onClick}
     title={title}
-    className="text-pm-text-muted hover:text-pm-accent p-0.5 transition-colors"
+    className="text-pm-text-muted hover:text-pm-accent p-1 rounded transition-colors"
   >
-    <Eraser className="w-3 h-3" />
+    <Eraser className="w-3.5 h-3.5" />
   </button>
 );

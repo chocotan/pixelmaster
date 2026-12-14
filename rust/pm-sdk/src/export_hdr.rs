@@ -27,7 +27,7 @@ impl Session {
         let params =
             masks::strip_halide_vertical_stretch_if_pose(self.doc.analysis.as_deref(), &params);
         #[cfg(feature = "wgpu-backend")]
-        if self.uses_bounded_export() {
+        if uses_wgpu_backend(self) {
             return self.export_bounded(recipe, &params, options, started);
         }
         let frame =

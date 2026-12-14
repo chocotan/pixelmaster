@@ -5,6 +5,7 @@ use execution::{command_completed, command_identity, CommandStage, StageState, T
 
 pub(super) struct ViewportCommand {
     job: ViewportJob,
+    target_epoch: Option<u64>,
     retouch_active: bool,
     started: Instant,
     params: Option<AdjustParams>,
@@ -14,8 +15,8 @@ pub(super) struct ViewportCommand {
     body_support: Option<pm_ai::warp::BodySupportReport>,
 }
 impl ViewportCommand {
-    pub(super) fn new(job: ViewportJob, retouch_active: bool, started: Instant) -> Self {
-        Self { job, retouch_active, started, params: None, plan: None, full: (0, 0), pixels: Vec::new(), body_support: None }
+    pub(super) fn new(job: ViewportJob, target_epoch: Option<u64>, retouch_active: bool, started: Instant) -> Self {
+        Self { job, target_epoch, retouch_active, started, params: None, plan: None, full: (0, 0), pixels: Vec::new(), body_support: None }
     }
 }
 impl TypedRenderCommand for ViewportCommand {
@@ -32,8 +33,8 @@ impl TypedRenderCommand for ViewportCommand {
                 self.full = session.engine.as_ref().context("renderer unavailable")?.output_size(&backend_params(session,
                     &retouch::native_params(&params, session.config.retouch_models_dir.as_deref())))?;
                 let ms = started.elapsed().as_secs_f64() * 1000.0;
-                session.render_timings.prepare_ms += ms;
-                session.detailed_timings.prepare_ms += ms;
+                session.diagnostics.timings.prepare_ms += ms;
+                session.diagnostics.detailed.prepare_ms += ms;
                 self.params = Some(params);
             }
             CommandStage::Render => {
@@ -44,20 +45,13 @@ impl TypedRenderCommand for ViewportCommand {
                 session.record_request_cache_timings();
                 session.record_viewport_timings(self.job.output_extent.width, self.job.output_extent.height,
                     self.started.elapsed().as_secs_f64() * 1000.0);
-                session.last_execution_contract = execution_contract(session, &self.job, self.plan.as_ref().unwrap(),
-                    self.job.output_extent.width, self.job.output_extent.height, self.retouch_active);
-                let full_canvas = self.plan.as_ref().is_some_and(|p| {
-                    p.render_rect == ViewportRect::new(0, 0, self.job.canvas_size.width, self.job.canvas_size.height)
-                });
+                let plan = self.plan.as_ref().unwrap();
                 let (out_w, out_h) = (self.job.output_extent.width, self.job.output_extent.height);
-                if !self.job.fidelity.is_interactive()
-                    && !self.job.neutral_compare
-                    && full_canvas
-                    && out_w > 0
-                    && out_h > 0
-                    && self.pixels.len() == (out_w as usize) * (out_h as usize) * 4
-                {
-                    session.publish_effect_pyramid_async(recipe, out_w, out_h, &self.pixels);
+                session.diagnostics.contract = execution_contract(session, &self.job, plan, out_w, out_h, self.retouch_active);
+                if let Some(epoch) = self.target_epoch.filter(|_| {
+                    self.job.fidelity == RenderFidelity::ExactSettled && !self.job.neutral_compare && plan.is_full_canvas
+                }) {
+                    session.publish_effect_pyramid_async(recipe, epoch, out_w, out_h, &self.pixels);
                 }
             }
             _ => return Ok(command_identity()), // Raster fragments already execute their own compose/resample.
@@ -67,14 +61,14 @@ impl TypedRenderCommand for ViewportCommand {
     fn finish(self, session: &mut Session) -> Result<ViewportResult> {
         let plan = self.plan.context("viewport command produced no plan")?;
         // Bitmap caches do not retain their warp report; never borrow the current session's evidence.
-        let body_support = if session.render_timings.cache_status == "base_hit" { None } else {
+        let body_support = if session.diagnostics.timings.cache_status == "base_hit" { None } else {
             self.body_support.map(viewport_body_support)
         };
         Ok(ViewportResult { width: self.job.output_extent.width, height: self.job.output_extent.height,
             canvas_size: self.job.canvas_size, visible_rect: plan.visible_rect, render_rect: plan.render_rect,
             output_extent: self.job.output_extent, fidelity: self.job.fidelity,
-            revision: session.retouch_revision.load(Ordering::Acquire), execution_contract: session.last_execution_contract.clone(),
-            timings: session.detailed_timings.clone(), body_support, pixels: self.pixels })
+            revision: session.retouch_revision.load(Ordering::Acquire), execution_contract: session.diagnostics.contract.clone(),
+            timings: session.diagnostics.detailed.clone(), body_support, pixels: self.pixels })
     }
     fn outcome(f: &ViewportResult) -> RenderOutcome {
         RenderOutcome { width: f.width, height: f.height, gpu_ms: f.timings.wgpu_ms, total_ms: f.timings.total_native_ms }
@@ -126,7 +120,7 @@ impl TypedRenderCommand for FullCanvasCommand<'_> {
                 let lookup = super::preview::base_lookup(session, self.key.as_deref(), (w, h), hit.is_some());
                 let (frame, id) = if let Some((frame, id)) = hit {
                     self.hit = true;
-                    session.render_timings.cache_status = "base_hit".into();
+                    session.diagnostics.timings.cache_status = "base_hit".into();
                     (frame, id)
                 } else {
                     let frame = session.render_base_preview_frame(recipe, self.params, opts, w, h,
@@ -310,9 +304,9 @@ pub(super) fn execution_contract(
         tiled_execution: plan.needs_interior_tiling,
         gpu_mip_pyramid_used: plan.use_mip_pyramid && !retouch_active,
         transient_cpu_stage_fallbacks: session
-            .last_execution_contract
+            .diagnostics.contract
             .transient_cpu_stage_fallbacks,
-        stage_providers: session.last_stage_records.clone(),
+        stage_providers: session.diagnostics.stages.clone(),
         contract_digest,
     }
 }

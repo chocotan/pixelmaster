@@ -1,4 +1,4 @@
-import React, { useRef, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import type { AdjustParams } from '../types/editor';
 import { ResetSlider } from './ResetSlider';
 
@@ -49,6 +49,23 @@ export const ColorGradingPanel: React.FC<ColorWheelProps> = ({ params, onChange 
     setWheel(deg, (dist / 50) * 100, cur[2] ?? 0, commit);
   };
 
+  const applyPointerRef = useRef(applyPointer);
+  applyPointerRef.current = applyPointer;
+  useEffect(() => {
+    if (!dragging) return;
+    const onMove = (ev: MouseEvent) => applyPointerRef.current(ev.clientX, ev.clientY, false);
+    const onUp = (ev: MouseEvent) => {
+      setDragging(false);
+      applyPointerRef.current(ev.clientX, ev.clientY, true);
+    };
+    window.addEventListener('mousemove', onMove);
+    window.addEventListener('mouseup', onUp);
+    return () => {
+      window.removeEventListener('mousemove', onMove);
+      window.removeEventListener('mouseup', onUp);
+    };
+  }, [dragging]);
+
   return (
     <div className="select-none space-y-2.5">
       <div className="grid grid-cols-4 gap-1">
@@ -59,7 +76,7 @@ export const ColorGradingPanel: React.FC<ColorWheelProps> = ({ params, onChange 
             onClick={() => setActive(w.idx)}
             className={`py-1 text-[11px] rounded border transition ${
               active === w.idx
-                ? 'border-pm-border-strong bg-pm-hover text-white font-medium'
+                ? 'border-pm-accent bg-pm-accent-soft text-pm-text-1 font-medium'
                 : 'border-pm-border bg-pm-surface-1 text-pm-text-3 hover:text-pm-text-1'
             }`}
           >
@@ -83,23 +100,9 @@ export const ColorGradingPanel: React.FC<ColorWheelProps> = ({ params, onChange 
             viewBox="0 0 128 128"
             className="relative w-32 h-32 cursor-crosshair"
             onMouseDown={(e) => {
+              e.preventDefault();
               setDragging(true);
               applyPointer(e.clientX, e.clientY, false);
-            }}
-            onMouseMove={(e) => {
-              if (dragging) applyPointer(e.clientX, e.clientY, false);
-            }}
-            onMouseUp={(e) => {
-              if (dragging) {
-                setDragging(false);
-                applyPointer(e.clientX, e.clientY, true);
-              }
-            }}
-            onMouseLeave={() => {
-              if (dragging) {
-                setDragging(false);
-                onChange(params, true);
-              }
             }}
             onDoubleClick={() => setWheel(0, 0, 0, true)}
           >

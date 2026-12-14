@@ -93,7 +93,7 @@ describe('background export snapshot replay (mock native, not GUI acceptance)', 
     const job = input(); const completed = nextBatch();
     expect(queue.enqueue([job]).items[0]).toMatchObject({ status: 'running', progress: 0.04 });
     const final = await completed; const item = final.items[0];
-    expect(mocks.createBridgeInstance).toHaveBeenCalledExactlyOnceWith({ pipelineCacheSlot: 'worker' });
+    expect(mocks.createBridgeInstance).toHaveBeenCalledExactlyOnceWith();
     expect(bridge.loadPhoto).toHaveBeenCalledExactlyOnceWith(job.photoPath);
     expect(bridge.setDcpProfile).toHaveBeenCalledExactlyOnceWith(job.dcpProfilePath, 65);
     expect(bridge.applyCustomMasks).toHaveBeenCalledExactlyOnceWith(job.customMasksDocJson, job.customMasksCropJson);

@@ -7,6 +7,7 @@ mod cache;
 mod input;
 mod model;
 mod process;
+mod reuse;
 #[cfg(test)]
 mod tests;
 
@@ -16,8 +17,10 @@ use model::ModelRuntime;
 
 /// The existing immutable request/geometry contract, shared by foreground and prebake callers.
 /// Material slots remain in RetouchRuntime: Cache, ROI masks/inputs, endpoints and shared deltas.
+#[derive(Clone)]
 pub(super) struct FrameExchange<'a> {
     pub request: request_cache::PersistentStageCtx<'a>,
+    pub(super) exact_activation: [bool; COUNT],
     pub geom_key: &'a str,
     pub cross_geom_key: Option<String>,
     pub rect: ViewportRect,
@@ -53,6 +56,7 @@ impl<'a> FrameExchange<'a> {
                 .count() as u32;
         Self {
             request,
+            exact_activation: [false; COUNT],
             geom_key,
             rect,
             sub,
@@ -164,11 +168,16 @@ fn execute_with(
     let mut fallback_count = 0;
     let mut primary_provider = None;
     let registry = session.materials.registry.clone();
+    let exact = frame.exact_activation.contains(&true).then(|| FrameExchange {
+        request: request_cache::PersistentStageCtx { interactive: false, ..frame.request },
+        ..frame.clone()
+    });
     for ((exec_pos, &i), registered) in EXEC_ORDER.iter().enumerate().zip(registry.retouch_stages()) {
+        let frame = exact.as_ref().filter(|_| frame.exact_activation[i]).unwrap_or(frame);
         let stage = frame.stage(exec_pos, STAGE_SPECS[i].id);
         debug_assert_eq!(registered.id, stage.spec.id.component_id());
         let started = Instant::now();
-        let record_start = session.last_stage_records.len();
+        let record_start = session.diagnostics.stages.len();
         let observation = crate::execution::request_observation(session);
         let inherited = observation.take();
         let inherited_materials = observation.take_materials();
@@ -184,7 +193,7 @@ fn execute_with(
             let output = compute(session, frame, &stage)?;
             if output.provider == "Cpu"
                 && session.config.backend != crate::config::Backend::Cpu
-                && std::env::var_os("PM_AI_CPU").is_none()
+                && !pm_ai::session::pm_ai_cpu_enabled()
             {
                 fallback_count += 1;
             } else if output.provider != "Cpu" && output.provider != "Cached" {
@@ -199,7 +208,7 @@ fn execute_with(
                 StageState::Failed(if error.is::<crate::SdkCancellation>() { MaterialError::Cancelled }
                     else { MaterialError::ProducerFailed(format!("{error:#}")) })
             } else {
-                let record = session.last_stage_records.get(record_start).context("retouch stage returned no execution record")?;
+                let record = session.diagnostics.stages.get(record_start).context("retouch stage returned no execution record")?;
                 if record.execution_provider == "Identity" {
                     StageState::Identity(if record.cache_outcome == "identity" { IdentityReason::ZeroStrength }
                         else { IdentityReason::NotRequired })
@@ -228,7 +237,7 @@ fn execute_with(
         });
         if let Err(error) = result {
             let cancelled = error.is::<crate::SdkCancellation>();
-            session.last_stage_records.push(stage.record(
+            session.diagnostics.stages.push(stage.record(
                 "None",
                 if cancelled { "cancelled" } else { "failed" },
                 if cancelled {
@@ -249,20 +258,20 @@ fn execute_with(
 
 fn finish_records(session: &mut Session, primary: Option<String>, fallbacks: u32) {
     if let Some(provider) = primary {
-        session.render_timings.provider = Some(provider);
-    } else if session.render_timings.provider.is_none() {
+        session.diagnostics.timings.provider = Some(provider);
+    } else if session.diagnostics.timings.provider.is_none() {
         if session.config.backend == crate::config::Backend::Cpu {
-            session.render_timings.provider = Some("Cpu".into());
+            session.diagnostics.timings.provider = Some("Cpu".into());
         } else if session
-            .last_stage_records
+            .diagnostics.stages
             .iter()
             .any(|r| !matches!(r.execution_provider.as_str(), "Identity" | "None"))
         {
-            session.render_timings.provider = Some("Cuda".into());
+            session.diagnostics.timings.provider = Some("Cuda".into());
         }
     }
     session
-        .last_execution_contract
+        .diagnostics.contract
         .transient_cpu_stage_fallbacks = fallbacks;
-    session.last_execution_contract.stage_providers = session.last_stage_records.clone();
+    session.diagnostics.contract.stage_providers = session.diagnostics.stages.clone();
 }

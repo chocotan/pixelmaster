@@ -246,6 +246,10 @@ fn vignette(v: vec3f, xy: vec2f) -> vec3f {
     if p.vignette_extra.y>1.5 {
         let sr=encode(v); return decode(clamp(select(sr*gain,sr+(1.-sr)*(1.-gain),amount>=0.),vec3f(0.),vec3f(1.)));
     }
+    if p.vignette_extra.y>0.5 {
+        let cl=max(v,vec3f(0.));
+        return select(cl*gain,cl+max(vec3f(1.)-cl,vec3f(0.))*(1.-gain),amount>=0.);
+    }
     let cl=clamp(v,vec3f(0.),vec3f(1.));
     let pp=clamp(vec3f(dot(cl,vec3f(0.529360,0.330103,0.140661)),dot(cl,vec3f(0.098388,0.873463,0.028098)),dot(cl,vec3f(0.016851,0.117711,0.865681))),vec3f(0.),vec3f(1.));
     let sc=vec3f(lut(pp.x,0u),lut(pp.y,0u),lut(pp.z,0u));

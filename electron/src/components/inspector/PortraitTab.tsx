@@ -1,4 +1,6 @@
-import React, { useMemo, useState } from 'react';
+import { FACE_RESHAPE_TABS } from "../../schema/portrait/shape";
+import { PORTRAIT_SECTIONS_TOP } from "../../schema/portrait/skin";
+import React, { useEffect, useMemo, useState } from 'react';
 import { SlidersHorizontal, Wand2 } from 'lucide-react';
 import type { AdjustParams, AiAnalysisSummary } from '../../types/editor';
 import { type EditorUiState } from '../../state/editorUiState';
@@ -6,10 +8,8 @@ import {
   collectControlDefaults,
   collectSectionDefaults,
   EYELIGHT_PRESETS,
-  FACE_RESHAPE_TABS,
   HAIR_COLOR_PRESETS,
   PORTRAIT_SECTIONS_BOTTOM,
-  PORTRAIT_SECTIONS_TOP,
   SKIN_TONE_PRESETS,
   type NumericParamKey,
   type PortraitControlDef,
@@ -19,7 +19,7 @@ import { applyFacialPreset, FACIAL_PRESETS } from '../../schema/facialPresets';
 import { LinkedPairSlider, ResetSlider, EditorSwitch } from '../ResetSlider';
 import { AccordionSection, ClearSectionIcon } from './InspectorCommon';
 import { BodySupportHint } from './BodySupportHint';
-import { useEditorStore } from '../../store/editorStore';
+import { selectActivePhoto, useEditorStore } from '../../store/editorStore';
 
 interface PortraitTabProps {
   params: AdjustParams;
@@ -86,6 +86,7 @@ export const PortraitTab: React.FC<PortraitTabProps> = React.memo(
     onRunAiAnalysis,
   }) => {
     const bodySupport = useEditorStore((state) => state.bodySupport);
+    const activePhotoPath = useEditorStore((state) => selectActivePhoto(state)?.path ?? null);
     const [open, setOpen] = useState<Record<string, boolean>>({
       blemish: true,
       skin: true,
@@ -113,6 +114,16 @@ export const PortraitTab: React.FC<PortraitTabProps> = React.memo(
       () => countModified(params, FACE_ALL_DEFAULTS),
       [params],
     );
+    useEffect(() => {
+      setFacePresetId(0);
+      setFacePresetStrength(100);
+    }, [activePhotoPath]);
+    useEffect(() => {
+      if (faceActiveCount === 0 && facePresetId !== 0) {
+        setFacePresetId(0);
+        setFacePresetStrength(100);
+      }
+    }, [faceActiveCount, facePresetId]);
     const activeFaceTab = useMemo(
       () => FACE_RESHAPE_TABS.find((t) => t.id === faceSubTab) ?? FACE_RESHAPE_TABS[0],
       [faceSubTab],
@@ -566,9 +577,11 @@ export const PortraitTab: React.FC<PortraitTabProps> = React.memo(
             <div className="flex items-center gap-1.5">
               <SectionBadge count={faceActiveCount} />
               <ClearSectionIcon
-                onClick={() =>
-                  onParamsChange({ ...params, ...resetPatch(FACE_ALL_DEFAULTS) }, true, 'reshape')
-                }
+                onClick={() => {
+                  setFacePresetId(0);
+                  setFacePresetStrength(100);
+                  onParamsChange({ ...params, ...resetPatch(FACE_ALL_DEFAULTS) }, true, 'reshape');
+                }}
               />
             </div>
           }

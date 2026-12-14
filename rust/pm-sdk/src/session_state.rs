@@ -10,6 +10,12 @@ use pm_ai::analyzer::PhotoAnalysis;
 use pm_engine::dcp::{DcpProfile, RawColorMeta};
 use std::{collections::HashMap, path::PathBuf, sync::Arc};
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) struct SourceVersion {
+    pub stamp: (u64, std::time::SystemTime),
+    pub sha256: [u8; 32],
+}
+
 /// Currently opened photograph, decoded pixel buffer, RAW metadata, and AI analysis.
 #[derive(Default)]
 pub(crate) struct LoadedDocument {
@@ -23,6 +29,7 @@ pub(crate) struct LoadedDocument {
     pub dcp_content_sha256: Option<[u8; 32]>,
     pub raw_color_meta: Option<RawColorMeta>,
     pub analysis: Option<Arc<PhotoAnalysis>>,
+    pub analysis_scope: Option<pm_ai::analyzer::AnalysisScope>,
     pub analysis_payload_key: Option<String>,
     pub analysis_contract: Option<crate::execution::InstalledAnalysisContract>,
     pub last_crop: Option<pm_engine::crop::CropSettings>,
@@ -33,7 +40,7 @@ pub(crate) struct LoadedDocument {
 pub(crate) struct DecodedLruCache {
     entries: Vec<(
         PathBuf,
-        (u64, std::time::SystemTime),
+        SourceVersion,
         Arc<pm_engine::DecodedImage>,
         Option<RawColorMeta>,
     )>,
@@ -54,15 +61,19 @@ impl DecodedLruCache {
         }
     }
 
+    pub fn has_candidate(&self, path: &std::path::Path, stamp: (u64, std::time::SystemTime)) -> bool {
+        self.entries.iter().any(|(p, v, _, _)| p == path && v.stamp == stamp)
+    }
+
     pub fn get(
         &mut self,
         path: &std::path::Path,
-        stamp: (u64, std::time::SystemTime),
+        version: SourceVersion,
     ) -> Option<(Arc<pm_engine::DecodedImage>, Option<RawColorMeta>)> {
         let pos = self
             .entries
             .iter()
-            .position(|(p, s, _, _)| p == path && *s == stamp)?;
+            .position(|(p, v, _, _)| p == path && *v == version)?;
         let item = self.entries.remove(pos);
         let out = (item.2.clone(), item.3.clone());
         self.entries.push(item);
@@ -72,7 +83,7 @@ impl DecodedLruCache {
     pub fn insert(
         &mut self,
         path: PathBuf,
-        stamp: (u64, std::time::SystemTime),
+        version: SourceVersion,
         decoded: Arc<pm_engine::DecodedImage>,
         raw_meta: Option<RawColorMeta>,
     ) {
@@ -80,7 +91,7 @@ impl DecodedLruCache {
         while self.entries.len() >= self.capacity {
             self.entries.remove(0);
         }
-        self.entries.push((path, stamp, decoded, raw_meta));
+        self.entries.push((path, version, decoded, raw_meta));
     }
 
     #[cfg(feature = "wgpu-backend")]
@@ -136,8 +147,8 @@ mod tests {
     #[test]
     fn decoded_lru_cache_hits_promotes_mru_invalidates_stamp_and_evicts_oldest() {
         let mut cache = DecodedLruCache::with_capacity(2);
-        let s1 = (100u64, UNIX_EPOCH + Duration::from_secs(1));
-        let s2 = (200u64, UNIX_EPOCH + Duration::from_secs(2));
+        let s1 = SourceVersion { stamp: (100, UNIX_EPOCH + Duration::from_secs(1)), sha256: [1; 32] };
+        let s2 = SourceVersion { stamp: (200, UNIX_EPOCH + Duration::from_secs(2)), ..s1 };
         let p1 = PathBuf::from("/tmp/a.arw");
         let p2 = PathBuf::from("/tmp/b.arw");
         let p3 = PathBuf::from("/tmp/c.arw");
@@ -165,6 +176,10 @@ mod tests {
 }
 
 impl LoadedDocument {
+    pub fn source_version(&self) -> Option<SourceVersion> {
+        Some(SourceVersion { stamp: self.source_stamp?, sha256: self.source_sha256? })
+    }
+
     pub fn clear(&mut self) {
         self.path = None;
         self.decoded = None;
@@ -179,6 +194,7 @@ impl LoadedDocument {
         self.dcp_content_sha256 = None;
         self.raw_color_meta = None;
         self.analysis = None;
+        self.analysis_scope = None;
         self.analysis_payload_key = None;
         self.analysis_contract = None;
         self.last_crop = None;

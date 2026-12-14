@@ -429,22 +429,41 @@ export function computeViewportGeometry(input: ViewportGeometryInput): ViewportG
     height: Math.max(0, vy1 - vy0),
   };
 
+  const fullCap = input.hasAiRetouch ? 2048 : 2560;
   const fullMaxEdge = computeScreenMatchedEdge(input.viewportCss, safeDpr, input.hasAiRetouch, canvasSize);
-  const fullScale = Math.min(1, fullMaxEdge / Math.max(canvasSize.width, canvasSize.height));
-  const maxRoiEdge = input.hasAiRetouch ? 1536 : 4096;
-  const maxRoiPixels = input.hasAiRetouch ? 1536 * 1536 : 25_165_824;
+  const maxFullScale = Math.min(1, fullCap / Math.max(canvasSize.width, canvasSize.height));
+  const targetScale = Math.min(1, physicalScale);
+  const maxRoiOutputEdge = input.hasAiRetouch ? 2560 : 4096;
+  const maxRoiOutputPixels = input.hasAiRetouch ? 2560 * 2560 : 25_165_824;
   const overscanRatio = Math.max(0, Math.min(0.5, input.overscanRatio ?? 0.2));
+
+  const isSubRegion =
+    visibleRect.width < canvasSize.width || visibleRect.height < canvasSize.height;
+  const compactNativeAiRoi =
+    input.hasAiRetouch &&
+    targetScale >= 0.999 &&
+    visibleRect.width <= 1536 &&
+    visibleRect.height <= 1536;
+  const maxRectEdge = compactNativeAiRoi
+    ? 1536
+    : Math.min(
+        Math.max(canvasSize.width, canvasSize.height),
+        Math.max(1, Math.floor(maxRoiOutputEdge / Math.max(1e-6, targetScale))),
+      );
+  const maxRectPixels = compactNativeAiRoi
+    ? 1536 * 1536
+    : Math.min(
+        canvasSize.width * canvasSize.height,
+        Math.max(1, Math.floor(maxRoiOutputPixels / Math.max(1e-6, targetScale * targetScale))),
+      );
 
   const needsHighResRoi =
     !input.cropEditing &&
     input.zoom > 1.05 &&
     visibleRect.width > 0 &&
     visibleRect.height > 0 &&
-    Math.min(1, physicalScale) > fullScale * 1.12 &&
-    visibleRect.width <= maxRoiEdge &&
-    visibleRect.height <= maxRoiEdge &&
-    visibleRect.width * visibleRect.height <= maxRoiPixels &&
-    (canvasSize.width > maxRoiEdge || canvasSize.height > maxRoiEdge || fullScale < Math.min(1, physicalScale) / 1.12);
+    isSubRegion &&
+    targetScale > maxFullScale * 1.02;
 
   let mode: 'full' | 'roi' = 'full';
   let renderRect: PixelRect = { x: 0, y: 0, width: canvasSize.width, height: canvasSize.height };
@@ -452,15 +471,23 @@ export function computeViewportGeometry(input: ViewportGeometryInput): ViewportG
 
   if (needsHighResRoi) {
     mode = 'roi';
-    renderRect = clampBoundedOverscanRect(visibleRect, canvasSize, overscanRatio, maxRoiEdge, maxRoiPixels);
-    const desiredScale = Math.min(1, physicalScale, maxRoiEdge / Math.max(renderRect.width, renderRect.height));
+    renderRect = clampBoundedOverscanRect(visibleRect, canvasSize, overscanRatio, maxRectEdge, maxRectPixels);
+    let desiredScale = Math.min(
+      1,
+      physicalScale,
+      maxRoiOutputEdge / Math.max(renderRect.width, renderRect.height),
+    );
+    const estOutPixels = renderRect.width * renderRect.height * desiredScale * desiredScale;
+    if (estOutPixels > maxRoiOutputPixels) {
+      desiredScale *= Math.sqrt(maxRoiOutputPixels / estOutPixels);
+    }
     outputSize = {
       width: Math.max(64, Math.min(renderRect.width, Math.round(renderRect.width * desiredScale))),
       height: Math.max(64, Math.min(renderRect.height, Math.round(renderRect.height * desiredScale))),
     };
   } else {
     const zoomedEdge = Math.ceil(Math.max(imgRect.width, imgRect.height) * safeDpr);
-    const edge = Math.min(input.hasAiRetouch ? 2048 : 2560, Math.max(fullMaxEdge, zoomedEdge));
+    const edge = Math.min(fullCap, Math.max(fullMaxEdge, zoomedEdge));
     const scale = Math.min(1, edge / Math.max(canvasSize.width, canvasSize.height));
     outputSize = {
       width: Math.max(1, Math.round(canvasSize.width * scale)),

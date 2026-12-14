@@ -67,12 +67,12 @@
       "required": true,
       "manifestId": "face-parsing-segnext22-protected"
     },
-    "body_parsing_v5": {
+    "body_parsing_lite_v3": {
       "category": "body_parsing",
-      "filename": "body_parsing_v5_base.onnx",
-      "path": "custom/body_parsing_v5_base.onnx",
+      "filename": "body_parsing_lite_v3.onnx",
+      "path": "custom/body_parsing_lite_v3.onnx",
       "required": true,
-      "manifestId": "body-parsing-v5-base"
+      "manifestId": "body-parsing-lite-v3"
     },
     "face_slim_flow": {
       "category": "face_warp",
@@ -99,21 +99,24 @@
       "filename": "body_condition_v1.onnx",
       "path": "../ml/exports/body_condition_v1/body_condition_v1.onnx",
       "required": false,
-      "manifestId": "body-condition-v1"
+      "manifestId": "body-condition-v1",
+      "developmentOnly": true
     },
     "body_shaping_v1": {
       "category": "body_warp",
       "filename": "body_shaping_v1.onnx",
       "path": "custom/body_shaping_v1.onnx",
       "required": false,
-      "manifestId": "body-shaping-v1"
+      "manifestId": "body-shaping-v1",
+      "developmentOnly": true
     },
     "body_shaping_local_v1": {
       "category": "body_warp",
       "filename": "body_shaping_local_v1.onnx",
       "path": "custom/body_shaping_local_v1.onnx",
       "required": false,
-      "manifestId": "body-shaping-local-v1"
+      "manifestId": "body-shaping-local-v1",
+      "developmentOnly": true
     },
     "pm_landmark_142": {
       "category": "face_landmark",
@@ -136,8 +139,8 @@
     "blemish": {
       "model": "retouch/blemish.onnx",
       "report": "retouch/blemish.onnx.export.json",
-      "legacyModel": "blemish-v6-strength100-effectcrop128-3080.onnx",
-      "referenceManifest": "../data/models/blemish/pairs/v5-blemish100-ffhq10k-t2/manifest.json"
+      "legacyModel": "../runs/retouch_v2/blemish_qxc-v2-hd1024/blemish.onnx",
+      "referenceManifest": "../data/models/blemish/pairs/v2-qxc-hd1024/manifest.json"
     },
     "blemish_multihead": {
       "model": "retouch/blemish_multihead.onnx",
@@ -156,7 +159,7 @@
       "referenceManifest": "../data/shared/pairs-v4-strength100-10k/manifest.json"
     },
     "flw": {
-      "model": "retouch/wrinkles_v2.onnx",
+      "model": "retouch/flw.onnx",
       "report": "retouch/flw.onnx.export.json",
       "legacyModel": "../runs/v12-flw100-head-roi-mask4-5090/masked-flw.onnx",
       "referenceManifest": "../data/models/flw/pairs/v12-flw100-head-roi-mask4/manifest.json"
@@ -206,11 +209,11 @@
       "report": "retouch/quzhi.onnx.export.json"
     },
     "ttw": {
-      "model": "retouch/wrinkles_v2.onnx",
+      "model": "retouch/ttw.onnx",
       "report": "retouch/ttw.onnx.export.json"
     },
     "yzw": {
-      "model": "retouch/wrinkles_v2.onnx",
+      "model": "retouch/yzw.onnx",
       "report": "retouch/yzw.onnx.export.json"
     },
     "hyq": {
@@ -230,11 +233,11 @@
       "report": "retouch/cw.onnx.export.json"
     },
     "mow": {
-      "model": "retouch/wrinkles_v2.onnx",
+      "model": "retouch/mow.onnx",
       "report": "retouch/mow.onnx.export.json"
     },
     "czw": {
-      "model": "retouch/wrinkles_v2.onnx",
+      "model": "retouch/czw.onnx",
       "report": "retouch/czw.onnx.export.json"
     },
     "qhq": {
@@ -326,15 +329,15 @@
       "report": "retouch/hand_neutral.onnx.export.json"
     },
     "bbw": {
-      "model": "retouch/wrinkles_v2.onnx",
+      "model": "retouch/bbw.onnx",
       "report": "retouch/bbw.onnx.export.json"
     },
     "ljw": {
-      "model": "retouch/wrinkles_v2.onnx",
+      "model": "retouch/ljw.onnx",
       "report": "retouch/ljw.onnx.export.json"
     },
     "zzw": {
-      "model": "retouch/wrinkles_v2.onnx",
+      "model": "retouch/zzw.onnx",
       "report": "retouch/zzw.onnx.export.json"
     },
     "yjfg": {

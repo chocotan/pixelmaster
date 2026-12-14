@@ -208,6 +208,52 @@ pub fn compute_candidate_fingerprint(path: &Path) -> Result<CandidateFingerprint
     })
 }
 
+/// Hash exactly the opened version, optionally copying it into a reserved spool.
+fn verify_open_source(
+    path: &Path,
+    canonical: &Path,
+    file: &File,
+    stat: &SourceFileStat,
+    mut dst: impl Write,
+) -> Result<[u8; 32]> {
+    let mut reader = file.take(stat.byte_len);
+    let mut hasher = Sha256::new();
+    let mut buf = vec![0u8; 1024 * 1024];
+    loop {
+        let n = reader.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        dst.write_all(&buf[..n])?;
+        hasher.update(&buf[..n]);
+    }
+    dst.flush()?;
+    // Also re-resolve the original path: a symlink can be retargeted during the read.
+    if reader.limit() != 0
+        || stat_from_metadata(canonical, &file.metadata()?)? != *stat
+        || !stat_file(path).is_ok_and(|s| s == *stat)
+    {
+        bail!(SourceChangedError {
+            path: path.to_path_buf(),
+            detail: "source changed during verification".into(),
+        });
+    }
+    Ok(hasher.finalize().into())
+}
+
+/// Full-content identity for a read-only lookup, never a substitute for a decoder snapshot.
+pub fn verified_file_sha256(path: &Path, expected: &SourceFileStat) -> Result<[u8; 32]> {
+    let canonical = fs::canonicalize(path)?;
+    let file = File::open(&canonical)?;
+    if stat_from_metadata(&canonical, &file.metadata()?)? != *expected {
+        bail!(SourceChangedError {
+            path: path.to_path_buf(),
+            detail: "source changed before verification".into(),
+        });
+    }
+    verify_open_source(path, &canonical, &file, expected, std::io::sink())
+}
+
 /// Stage-2 authoritative verification: stream into a controlled immutable spool snapshot (never a plain hardlink),
 /// computing full SHA-256 and verifying source identity both before and after copy.
 /// Retries once automatically on concurrent modification; returns `SourceChangedError` on repeated change.
@@ -250,54 +296,17 @@ fn try_capture_once(
         SPOOL_SEQ.fetch_add(1, Ordering::Relaxed)
     ));
 
-    let copy_res = (|| -> Result<(u64, [u8; 32])> {
-        let mut reader = std::io::BufReader::new(&src_file);
-        let mut dst = OpenOptions::new()
-            .create_new(true)
-            .write(true)
-            .open(&snapshot_path)?;
-        let mut hasher = Sha256::new();
-        let mut buf = vec![0u8; 1024 * 1024];
-        let mut copied = 0u64;
-        loop {
-            let n = reader.read(&mut buf)?;
-            if n == 0 {
-                break;
-            }
-            dst.write_all(&buf[..n])?;
-            hasher.update(&buf[..n]);
-            copied = copied.saturating_add(n as u64);
-        }
-        dst.flush()?;
-        Ok((copied, hasher.finalize().into()))
-    })();
-
-    let (copied_len, source_sha256) = match copy_res {
-        Ok(v) => v,
+    let dst = OpenOptions::new()
+        .create_new(true)
+        .write(true)
+        .open(&snapshot_path)?;
+    let source_sha256 = match verify_open_source(path, &canonical, &src_file, &stat_before, dst) {
+        Ok(digest) => digest,
         Err(err) => {
             let _ = fs::remove_file(&snapshot_path);
             return Err(err);
         }
     };
-
-    // Re-check both fd metadata AND canonical path metadata to detect rename/replace/truncate.
-    let meta_fd_after = src_file.metadata()?;
-    let stat_fd_after = stat_from_metadata(&canonical, &meta_fd_after)?;
-    let path_stat_after = stat_file(&canonical);
-    let unchanged = copied_len == stat_before.byte_len
-        && stat_fd_after == stat_before
-        && path_stat_after.is_ok_and(|s| s == stat_before);
-
-    if !unchanged {
-        let _ = fs::remove_file(&snapshot_path);
-        bail!(SourceChangedError {
-            path: canonical,
-            detail: format!(
-                "source file mutated during snapshot copy (expected len={}, copied={})",
-                stat_before.byte_len, copied_len
-            ),
-        });
-    }
 
     Ok(Arc::new(VerifiedSourceToken {
         stat: stat_before,

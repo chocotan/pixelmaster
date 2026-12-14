@@ -48,7 +48,36 @@ export interface ViewportRoi {
   height: number;
 }
 
+export interface RenderPreviewRequest extends RenderVersion {
+  paramsJson: string;
+  curvesJson: string | null;
+  localCurvesJson: string | null;
+  maxWidth: number;
+  maxHeight: number;
+  neutralCompare: boolean;
+  interactive?: boolean;
+  skipHistogram?: boolean;
+}
+
+export interface RenderRegionRequest extends RenderVersion {
+  paramsJson: string;
+  curvesJson: string | null;
+  localCurvesJson: string | null;
+  originX: number;
+  originY: number;
+  width: number;
+  height: number;
+  outputWidth?: number;
+  outputHeight?: number;
+  neutralCompare: boolean;
+  interactive?: boolean;
+}
+
 export interface RenderViewportRequest extends ViewportVersion {
+  /** Full-frame material for camera motion only, preemptible by foreground work. */
+  cameraOverview?: boolean;
+  /** Cache publication epoch, not part of the display version. */
+  targetEpoch?: number;
   paramsJson: string;
   curvesJson: string | null;
   localCurvesJson: string | null;
@@ -155,3 +184,34 @@ export function viewportVersion(request: ViewportVersion): ViewportVersion {
   }
   return version;
 }
+
+export interface WarpGridRequest {
+  baseParamsJson: string;
+  liveParamsJson: string;
+  gridW?: number;
+  gridH?: number;
+}
+
+/**
+ * Explicit named native operation intent passed from `nativeBridge` to `renderScheduler`.
+ * Keeps scheduling priority and preemption independent of positional N-API argument indices.
+ */
+export type NativeOperationIntent =
+  | { kind: 'independent'; method: string }
+  | { kind: 'analyze' }
+  | { kind: 'loadPhoto' }
+  | { kind: 'close' }
+  | { kind: 'renderViewport'; neutralCompare: boolean; interactive: boolean; cameraOverview?: boolean }
+  | { kind: 'renderCropPreview'; neutralCompare: boolean }
+  | { kind: 'renderPreview'; neutralCompare: boolean; interactive: boolean; skipHistogram: boolean; blendKey?: string }
+  | { kind: 'renderRegion'; interactive: boolean }
+  | { kind: 'computeGlobalHistogram' }
+  | { kind: 'localOverlay' }
+  | { kind: 'liquifyOverlay' }
+  | { kind: 'manualCommand'; action: string | null }
+  | { kind: 'applyDocumentState' }
+  | { kind: 'planSyncPrebake' }
+  | { kind: 'prebakeTargetPhoto' }
+  | { kind: 'prewarmStartupModels' }
+  | { kind: 'trimIdleResources' }
+  | { kind: 'serialDefault' };

@@ -37,7 +37,7 @@ mod tests {
             key: "accepted".into(), geom_key: "geometry".into(), mask_key: "mask".into(), non_face_l1_key: "non-face".into(),
             origin: [0, 0], base: Frame { width: 1, height: 1, rgba: vec![91, 73, 55, 255], mip: 0, gpu_ms: 0. },
             stages: std::array::from_fn(|_| None), features: None, skin_masks: [None, None], composed_l2: None,
-            base_rgb_f32: None, roi_inputs: HashMap::new(), roi_masks: HashMap::new(),
+            base_rgb_f32: None, roi_inputs: HashMap::new(), native_hd_roi_inputs: HashMap::new(), roi_masks: HashMap::new(),
         });
         let pointer = runtime.caches[0].as_ref().unwrap().base.rgba.as_ptr();
         let before = runtime.published_snapshot();
@@ -48,7 +48,7 @@ mod tests {
             key: "private-region".into(), geom_key: "geometry".into(), mask_key: "mask".into(), non_face_l1_key: "non-face".into(),
             origin: [0, 0], base: Frame { width: 1, height: 1, rgba: vec![11, 13, 15, 255], mip: 0, gpu_ms: 0. },
             stages: std::array::from_fn(|_| None), features: None, skin_masks: [None, None], composed_l2: None,
-            base_rgb_f32: None, roi_inputs: HashMap::new(), roi_masks: HashMap::new(),
+            base_rgb_f32: None, roi_inputs: HashMap::new(), native_hd_roi_inputs: HashMap::new(), roi_masks: HashMap::new(),
         });
         assert_eq!(runtime.published_snapshot(), before);
         runtime.end_private_file_cache();

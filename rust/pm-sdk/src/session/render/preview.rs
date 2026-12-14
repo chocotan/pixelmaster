@@ -106,7 +106,7 @@ impl TypedRenderCommand for PreviewCommand {
                     pm_render_contract::RenderExtent::unchecked(tw, th), if self.interactive {
                         RenderFidelity::InteractiveApprox
                     } else { RenderFidelity::ExactSettled }).validate_and_plan()?;
-                session.render_timings.prepare_ms = started.elapsed().as_secs_f64() * 1000.0;
+                session.diagnostics.timings.prepare_ms = started.elapsed().as_secs_f64() * 1000.0;
                 #[cfg(feature = "wgpu-backend")]
                 let can_cache = !session.sync.raw_owned.has_source();
                 #[cfg(not(feature = "wgpu-backend"))]
@@ -122,7 +122,7 @@ impl TypedRenderCommand for PreviewCommand {
                 let lookup = base_lookup(session, self.cache_key.as_deref(), expected, hit.is_some());
                 let (frame, id) = if let Some((frame, id)) = hit {
                     self.base_hit = true;
-                    session.render_timings.cache_status = "base_hit".into();
+                    session.diagnostics.timings.cache_status = "base_hit".into();
                     (frame, id)
                 } else {
                     let frame = session.render_base_preview_frame(recipe, self.params.as_ref().unwrap(), self.options,
@@ -147,7 +147,7 @@ impl TypedRenderCommand for PreviewCommand {
                         self.pending_cache = Some((key, f.width, f.height, f.rgba.clone()));
                     }
                 }
-                session.render_timings.cpu_compose_ms += started.elapsed().as_secs_f64() * 1000.0;
+                session.diagnostics.timings.cpu_compose_ms += started.elapsed().as_secs_f64() * 1000.0;
                 if self.base_hit || self.options.neutral_compare { return Ok(command_identity()); }
             }
             CommandStage::ManualTools => {
@@ -155,7 +155,7 @@ impl TypedRenderCommand for PreviewCommand {
                 if self.options.neutral_compare || !session.tools.is_active() { return Ok(command_identity()); }
                 let f = self.frame.as_mut().unwrap();
                 session.tools.apply_full(&mut f.rgba, f.width, f.height, !self.interactive);
-                session.render_timings.cpu_compose_ms += started.elapsed().as_secs_f64() * 1000.0;
+                session.diagnostics.timings.cpu_compose_ms += started.elapsed().as_secs_f64() * 1000.0;
             }
             CommandStage::Resample => return Ok(command_identity()),
             CommandStage::Histogram => {
@@ -174,7 +174,7 @@ impl TypedRenderCommand for PreviewCommand {
                         }
                     }
                 }
-                session.render_timings.histogram_ms = started.elapsed().as_secs_f64() * 1000.0;
+                session.diagnostics.timings.histogram_ms = started.elapsed().as_secs_f64() * 1000.0;
                 if self.skip_histogram { return Ok(command_identity()); }
             }
             CommandStage::Publish => {
@@ -184,18 +184,14 @@ impl TypedRenderCommand for PreviewCommand {
                 }
                 session.notify("render", "ready", 1.0);
                 session.record_request_cache_timings();
-                if session.render_timings.cache_status.is_empty() { session.render_timings.cache_status = "miss".into(); }
-                let f = self.frame.as_ref().unwrap();
-                if !self.interactive && !self.options.neutral_compare && f.width > 0 && f.height > 0 {
-                    session.publish_effect_pyramid_async(recipe, f.width, f.height, &f.rgba);
-                }
+                if session.diagnostics.timings.cache_status.is_empty() { session.diagnostics.timings.cache_status = "miss".into(); }
             }
         }
         Ok(command_completed(stage.spec().id))
     }
     fn finish(mut self, session: &mut Session) -> Result<RenderedFrame> {
         let f = self.frame.take().context("preview command produced no pixels")?;
-        let mut timings = session.render_timings.clone();
+        let mut timings = session.diagnostics.timings.clone();
         timings.total_native_ms = self.started.elapsed().as_secs_f64() * 1000.0;
         Ok(RenderedFrame { width: f.width, height: f.height, rgba: f.rgba, gpu_ms: timings.backend_wall_ms,
             timings, histogram_r: self.histogram.0, histogram_g: self.histogram.1,

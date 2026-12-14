@@ -15,6 +15,7 @@ dependencies = [
   "onnxruntime>=1.16",
   "onnx>=1.14",
   "torch>=2.3",
+  "filelock>=3.13",
   "torchvision>=0.18",
   "pillow>=10.0",
 ]

@@ -28,6 +28,12 @@ MODEL_ALLOW_PATTERNS = [
 # Retired models must never be pulled or shipped into release bundles.
 MODEL_IGNORE_PATTERNS = [
     "models/custom/body_parsing_convnext29.onnx",
+    "models/custom/body_parsing_v5_base.onnx",
+    "models/custom/hand_slim_flow.onnx",
+    "models/custom/teeth_align_flow.onnx",
+    "ml/exports/retouch/body_hlsmooth.onnx",
+    "ml/exports/retouch/body_hlsmooth.onnx.export.json",
+    "ml/exports/retouch/wrinkles_v2.onnx",
 ]
 
 MODEL_EXTRA_RESOURCES = [

@@ -1,6 +1,6 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import type { ExportJobInput } from '../../electron-src/exportQueue';
-import type { RenderViewportRequest } from '../../electron-src/renderProtocol';
+import type { RenderViewportRequest } from '../../shared/renderProtocol';
 import { ExportController } from '../../electron-src/controllers/ExportController';
 import { RenderController } from '../../electron-src/controllers/RenderController';
 import type { TraceOperation } from '../../electron-src/controllers/ControllerPorts';

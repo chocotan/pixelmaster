@@ -1,48 +1,5 @@
-export interface SyncPrebakeTargetInput {
-  photoPath: string;
-  targetEpoch: number;
-  paramsJson: string;
-  curvesJson: string | null;
-  localCurvesJson: string | null;
-  dcpProfilePath: string | null;
-  customMaskDigestHex?: string | null;
-  hasAuxiliaryState?: boolean;
-}
-
-export interface SyncPrebakeRequest {
-  projectEpoch: number;
-  sourceParamsJson: string;
-  sourceCurvesJson: string | null;
-  sourceLocalCurvesJson: string | null;
-  sourceDcpProfilePath: string | null;
-  hasCustomMasks: boolean;
-  hasManualTools: boolean;
-  targets: SyncPrebakeTargetInput[];
-}
-
-export interface PrepareProjectRequest {
-  projectEpoch: number;
-  photoPaths: string[];
-  includeAnalysis: boolean;
-}
-
-export interface PrepProgressSnapshot {
-  projectEpoch: number;
-  running: boolean;
-  total: number;
-  completed: number;
-  skipped: number;
-  failed: number;
-  currentPhoto: string | null;
-}
-
-export interface SyncPrebakeSnapshot {
-  projectEpoch: number;
-  running: boolean;
-  mode: 'idle' | 'fastPalette' | 'fullPortrait';
-  total: number;
-  completed: number;
-}
+import type { SyncPrebakeTargetInput, SyncPrebakeRequest, PrepareProjectRequest } from "../shared/tasks";
+import type { PrepProgressSnapshot, SyncPrebakeSnapshot } from '../shared/tasks';
 
 export interface SyncPlanResult {
   kind: 'fastPalette' | 'fullPortrait';
@@ -85,6 +42,32 @@ export interface BackgroundWorkerPort {
 
 type VoidListener<T> = (snapshot: T) => void;
 
+// A replacement at the same cache epoch must also supersede an in-flight plan.
+interface TargetGeneration { epoch: number }
+interface SyncJob {
+  generation: TargetGeneration;
+  target: SyncPrebakeTargetInput;
+  mode: SyncPlanResult['kind'];
+  completed?: boolean;
+}
+
+function prepProgress(projectEpoch: number, total = 0): PrepProgressSnapshot {
+  return { projectEpoch, running: total > 0, total, completed: 0, skipped: 0, failed: 0, currentPhoto: null };
+}
+
+function isPrepared(stateJson: string, includeAnalysis: boolean): boolean {
+  const state = JSON.parse(stateJson) as {
+    rawReady?: boolean;
+    thumbReady?: boolean;
+    analysisReady?: boolean;
+  };
+  return Boolean(state.rawReady && state.thumbReady && (!includeAnalysis || state.analysisReady));
+}
+
+function delay(ms: number) {
+  return new Promise<void>((resolve) => setTimeout(resolve, ms));
+}
+
 /**
  * Coordinates background `SyncPrebake` (`fastPalette` vs serial `fullPortrait` capped at
  * `heavy_gpu_concurrency=1`) and resumable `"准备整个项目"` project preparation while
@@ -93,27 +76,12 @@ type VoidListener<T> = (snapshot: T) => void;
 export class BackgroundCoordinator {
   private readonly port: BackgroundWorkerPort;
   private projectEpoch = 1;
-  private readonly targetEpochs = new Map<string, number>();
-
-  private syncQueue: Array<{
-    projectEpoch: number;
-    targetEpoch: number;
-    mode: 'fastPalette' | 'fullPortrait';
-    target: SyncPrebakeTargetInput;
-  }> = [];
-  private syncRunning = false;
-  private syncMode: SyncPrebakeSnapshot['mode'] = 'idle';
-  private syncTotal = 0;
+  private readonly targets = new Map<string, TargetGeneration>();
+  private syncQueue: SyncJob[] = [];
+  private pumping = false;
+  private activeSync: SyncJob | null = null;
   private syncCompleted = 0;
-
-  private prepRunning = false;
-  private prepCancelRequested = false;
-  private prepTotal = 0;
-  private prepCompleted = 0;
-  private prepSkipped = 0;
-  private prepFailed = 0;
-  private prepCurrent: string | null = null;
-  private prepProjectEpoch = 1;
+  private prep = prepProgress(this.projectEpoch);
 
   private readonly syncListeners = new Set<VoidListener<SyncPrebakeSnapshot>>();
   private readonly prepListeners = new Set<VoidListener<PrepProgressSnapshot>>();
@@ -132,56 +100,78 @@ export class BackgroundCoordinator {
     return () => this.prepListeners.delete(listener);
   }
 
-  getTargetEpoch(photoPath: string): number {
-    return this.targetEpochs.get(photoPath) ?? 1;
+  private getTargetEpoch(photoPath: string): number {
+    return this.targets.get(photoPath)?.epoch ?? 1;
+  }
+
+  private isCurrent(job: SyncJob): boolean {
+    return this.targets.get(job.target.photoPath) === job.generation;
+  }
+
+  private discardSuperseded() {
+    this.syncQueue = this.syncQueue.filter((job) => this.isCurrent(job));
+    if (this.activeSync && !this.isCurrent(this.activeSync)) this.activeSync = null;
+    if (!this.activeSync && !this.syncQueue.length) this.syncCompleted = 0;
   }
 
   invalidateTargets(photoPaths: string[]): number {
-    let bumped = 0;
-    for (const p of photoPaths) {
-      const next = this.getTargetEpoch(p) + 1;
-      this.targetEpochs.set(p, next);
-      this.syncQueue = this.syncQueue.filter((item) => item.target.photoPath !== p);
-      bumped += 1;
+    for (const path of photoPaths) {
+      this.targets.set(path, { epoch: this.getTargetEpoch(path) + 1 });
     }
+    this.discardSuperseded();
     this.emitSync();
-    return bumped;
+    return photoPaths.length;
+  }
+
+  private advanceProject(epoch: number) {
+    if (epoch <= this.projectEpoch) return;
+    this.projectEpoch = epoch;
+    this.targets.clear();
+    this.discardSuperseded();
+    this.prep = prepProgress(epoch);
+    this.emitPrep();
+    this.emitSync();
   }
 
   invalidateProject(): number {
-    this.projectEpoch += 1;
-    this.syncQueue = [];
-    this.prepCancelRequested = true;
-    this.emitSync();
+    this.advanceProject(this.projectEpoch + 1);
     return this.projectEpoch;
   }
 
   getSyncSnapshot(): SyncPrebakeSnapshot {
+    const current = this.activeSync ?? this.syncQueue[0];
     return {
       projectEpoch: this.projectEpoch,
-      running: this.syncRunning,
-      mode: this.syncMode,
-      total: this.syncTotal,
-      completed: this.syncCompleted,
+      running: Boolean(current),
+      mode: current?.mode ?? 'idle',
+      total: this.syncCompleted + this.syncQueue.length + (this.activeSync ? 1 : 0),
+      completed: this.syncCompleted + (this.activeSync?.completed ? 1 : 0),
     };
   }
 
   getPrepSnapshot(): PrepProgressSnapshot {
-    return {
-      projectEpoch: this.prepProjectEpoch,
-      running: this.prepRunning,
-      total: this.prepTotal,
-      completed: this.prepCompleted,
-      skipped: this.prepSkipped,
-      failed: this.prepFailed,
-      currentPhoto: this.prepCurrent,
-    };
+    return { ...this.prep };
   }
 
   async enqueueSyncPrebake(req: SyncPrebakeRequest): Promise<SyncPrebakeSnapshot> {
-    if (!req.targets.length) {
-      return this.getSyncSnapshot();
+    if (!req.targets.length || req.projectEpoch < this.projectEpoch) return this.getSyncSnapshot();
+    this.advanceProject(req.projectEpoch);
+    const pending = [];
+    for (const target of req.targets) {
+      if (target.targetEpoch < this.getTargetEpoch(target.photoPath)) continue;
+      const generation = { epoch: target.targetEpoch };
+      this.targets.set(target.photoPath, generation);
+      pending.push({
+        generation,
+        target: {
+          ...target,
+          hasAuxiliaryState: target.hasAuxiliaryState || req.hasManualTools || req.hasCustomMasks,
+        },
+      });
     }
+    if (!pending.length) return this.getSyncSnapshot();
+    this.discardSuperseded();
+    this.emitSync();
     const plan = await this.port.planSyncPrebake(
       req.sourceParamsJson,
       req.sourceCurvesJson,
@@ -190,47 +180,26 @@ export class BackgroundCoordinator {
       req.hasCustomMasks,
       req.hasManualTools,
     );
-    const activeProjectEpoch = Math.max(this.projectEpoch, req.projectEpoch);
-    this.projectEpoch = activeProjectEpoch;
-
-    // Supersede queued items for incoming targets cleanly before enqueueing new epoch targets.
-    const incomingPaths = new Set(req.targets.map((t) => t.photoPath));
-    this.syncQueue = this.syncQueue.filter((item) => !incomingPaths.has(item.target.photoPath));
-
-    for (const target of req.targets) {
-      const nextEpoch = Math.max(this.getTargetEpoch(target.photoPath), target.targetEpoch);
-      this.targetEpochs.set(target.photoPath, nextEpoch);
-      this.syncQueue.push({
-        projectEpoch: activeProjectEpoch,
-        targetEpoch: nextEpoch,
-        mode: plan.kind,
-        target: { ...target, hasAuxiliaryState: target.hasAuxiliaryState || req.hasManualTools || req.hasCustomMasks },
-      });
+    const jobs = pending.map((entry) => ({ ...entry, mode: plan.kind })).filter((job) => this.isCurrent(job));
+    if (jobs.length) {
+      this.syncQueue.push(...jobs);
+      this.emitSync();
+      void this.pumpSyncQueue();
     }
-    this.syncMode = plan.kind;
-    this.syncTotal = this.syncCompleted + this.syncQueue.length;
-    this.emitSync();
-    void this.pumpSyncQueue();
     return this.getSyncSnapshot();
   }
 
   private async pumpSyncQueue(): Promise<void> {
-    if (this.syncRunning) return;
-    this.syncRunning = true;
-    this.emitSync();
+    if (this.pumping) return;
+    this.pumping = true;
     try {
       while (this.syncQueue.length > 0) {
         if (this.port.isForegroundBusy?.()) {
-          await new Promise((r) => setTimeout(r, 80));
+          await delay(80);
           continue;
         }
         const job = this.syncQueue.shift()!;
-        if (
-          job.projectEpoch !== this.projectEpoch ||
-          job.targetEpoch !== this.getTargetEpoch(job.target.photoPath)
-        ) {
-          continue;
-        }
+        this.activeSync = job;
         try {
           await this.port.prebakeTargetPhoto(
             job.target.photoPath,
@@ -239,109 +208,80 @@ export class BackgroundCoordinator {
             job.target.localCurvesJson,
             job.target.dcpProfilePath,
             job.target.customMaskDigestHex ?? null,
-            job.targetEpoch,
+            job.generation.epoch,
             job.target.hasAuxiliaryState ?? false,
           );
-          if (
-            job.projectEpoch === this.projectEpoch &&
-            job.targetEpoch === this.getTargetEpoch(job.target.photoPath)
-          ) {
-            this.syncCompleted += 1;
-          }
+          job.completed = true;
         } catch {
           // Non-fatal background prebake error (e.g. cancelled on P0 preemption or source changed).
         }
+        if (this.activeSync !== job) continue;
         this.emitSync();
-        await new Promise((r) => setTimeout(r, job.mode === 'fastPalette' ? 5 : 20));
+        await delay(job.mode === 'fastPalette' ? 5 : 20);
+        if (this.activeSync !== job) continue;
+        this.activeSync = null;
+        if (job.completed) this.syncCompleted++;
+        if (!this.syncQueue.length) {
+          this.syncCompleted = 0;
+          this.emitSync();
+        }
       }
     } finally {
-      this.syncRunning = false;
-      if (this.syncQueue.length === 0) {
-        this.syncMode = 'idle';
-        this.syncTotal = 0;
-        this.syncCompleted = 0;
-      }
-      this.emitSync();
+      this.pumping = false;
     }
   }
 
   async startPrepareProject(req: PrepareProjectRequest): Promise<PrepProgressSnapshot> {
-    if (this.prepRunning) {
-      this.prepCancelRequested = true;
-    }
-    this.prepCancelRequested = false;
-    this.prepRunning = true;
-    this.prepProjectEpoch = req.projectEpoch;
-    this.prepTotal = req.photoPaths.length;
-    this.prepCompleted = 0;
-    this.prepSkipped = 0;
-    this.prepFailed = 0;
-    this.prepCurrent = null;
+    if (req.projectEpoch < this.projectEpoch) return this.getPrepSnapshot();
+    this.advanceProject(req.projectEpoch);
+    const run = prepProgress(req.projectEpoch, req.photoPaths.length);
+    this.prep = run;
     this.emitPrep();
-
-    void this.runPrepareProjectLoop(req);
+    if (run.running) void this.runPrepareProjectLoop(req, run);
     return this.getPrepSnapshot();
   }
 
   cancelPrepareProject(): PrepProgressSnapshot {
-    this.prepCancelRequested = true;
-    this.prepRunning = false;
-    this.prepCurrent = null;
+    this.prep = { ...this.prep, running: false, currentPhoto: null };
     this.emitPrep();
     return this.getPrepSnapshot();
   }
 
-  private async runPrepareProjectLoop(req: PrepareProjectRequest): Promise<void> {
+  private async runPrepareProjectLoop(req: PrepareProjectRequest, run: PrepProgressSnapshot): Promise<void> {
+    // The progress object is the run identity, even for restarts in the same project epoch.
     try {
       for (const photoPath of req.photoPaths) {
-        if (this.prepCancelRequested || req.projectEpoch !== this.prepProjectEpoch) {
-          break;
-        }
-        while (this.port.isForegroundBusy?.()) {
-          if (this.prepCancelRequested) break;
-          await new Promise((r) => setTimeout(r, 80));
-        }
-        if (this.prepCancelRequested) break;
-
-        this.prepCurrent = photoPath;
+        while (this.prep === run && this.port.isForegroundBusy?.()) await delay(80);
+        if (this.prep !== run) return;
+        run.currentPhoto = photoPath;
         this.emitPrep();
-
+        if (this.prep !== run) return;
+        const targetEpoch = this.getTargetEpoch(photoPath);
+        const current = () => this.prep === run && this.getTargetEpoch(photoPath) === targetEpoch;
+        let skipped = false;
+        let failed = false;
         try {
-          const targetEpoch = this.getTargetEpoch(photoPath);
-          const existing = await this.port.loadProjectPrepState(req.projectEpoch, photoPath);
-          if (existing && existing.targetEpoch === targetEpoch) {
-            const parsed = JSON.parse(existing.stateJson) as {
-              rawReady?: boolean;
-              thumbReady?: boolean;
-              analysisReady?: boolean;
-            };
-            const complete =
-              Boolean(parsed.rawReady) &&
-              Boolean(parsed.thumbReady) &&
-              (!req.includeAnalysis || Boolean(parsed.analysisReady));
-            if (complete) {
-              this.prepSkipped += 1;
-              this.prepCompleted += 1;
-              this.emitPrep();
-              continue;
-            }
+          const existing = await this.port.loadProjectPrepState(run.projectEpoch, photoPath);
+          if (!current()) continue;
+          skipped = existing?.targetEpoch === targetEpoch && isPrepared(existing.stateJson, req.includeAnalysis);
+          if (!skipped) {
+            await this.port.prepareSinglePhoto(photoPath, req.includeAnalysis, run.projectEpoch, targetEpoch);
           }
-          await this.port.prepareSinglePhoto(
-            photoPath,
-            req.includeAnalysis,
-            req.projectEpoch,
-            targetEpoch,
-          );
-          this.prepCompleted += 1;
         } catch {
-          this.prepFailed += 1;
+          failed = true;
         }
+        if (!current()) continue;
+        if (failed) run.failed++;
+        else run.completed++;
+        if (skipped) run.skipped++;
         this.emitPrep();
       }
     } finally {
-      this.prepRunning = false;
-      this.prepCurrent = null;
-      this.emitPrep();
+      if (this.prep === run) {
+        run.running = false;
+        run.currentPhoto = null;
+        this.emitPrep();
+      }
     }
   }
 

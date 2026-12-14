@@ -17,6 +17,7 @@ uniform sampler2D u_after;
 uniform sampler2D u_neutral;
 uniform sampler2D u_uncropped;
 uniform sampler2D u_overlay;
+uniform sampler2D u_overview;
 uniform vec2 u_viewportCss;
 uniform vec4 u_imgRectCss;
 uniform vec3 u_bgColor;
@@ -24,9 +25,11 @@ uniform int u_compareMode;
 uniform float u_splitPos;
 uniform int u_hasAfter;
 uniform vec4 u_afterRect;
+uniform int u_hasOverview;
 uniform int u_hasNeutral;
 uniform vec4 u_neutralRect;
 uniform int u_hasUncropped;
+uniform vec4 u_uncroppedRect;
 uniform int u_hasOverlay;
 uniform int u_cropEditing;
 uniform vec4 u_clonePreview;
@@ -46,6 +49,7 @@ vec4 samplePhoto(vec2 imgUv, out bool available, out vec2 baseUv) {
   available = false;
   baseUv = imgUv;
   if (u_cropEditing == 1) {
+    baseUv = u_uncroppedRect.xy + imgUv * u_uncroppedRect.zw;
     if (u_hasUncropped == 1 && insideUv(baseUv)) {
       available = true;
       return sampleBilinearAligned(u_uncropped, baseUv);
@@ -85,8 +89,16 @@ void main() {
     if (distNorm <= 1.0) {
       vec2 srcImgUv = imgUv + u_cloneSource.xy;
       vec2 srcTexUv = (srcImgUv - u_afterRect.xy) / max(u_afterRect.zw, vec2(1e-6));
+      bool hasSrc = false;
+      vec4 srcCol = vec4(0.0);
       if (insideUv(srcTexUv)) {
-        vec4 srcCol = sampleBilinearAligned(u_after, srcTexUv);
+        srcCol = sampleBilinearAligned(u_after, srcTexUv);
+        hasSrc = true;
+      } else if (u_hasOverview == 1 && insideUv(srcImgUv)) {
+        srcCol = sampleBilinearAligned(u_overview, srcImgUv);
+        hasSrc = true;
+      }
+      if (hasSrc) {
         float innerEdge = max(0.0, 1.0 - clamp(u_cloneSource.z, 0.0, 0.98));
         float radial = 1.0 - smoothstep(innerEdge, 1.0, distNorm);
         color.rgb = mix(color.rgb, srcCol.rgb, clamp(radial * u_clonePreview.w, 0.0, 1.0));

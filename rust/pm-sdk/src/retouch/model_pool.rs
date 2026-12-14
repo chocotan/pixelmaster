@@ -139,7 +139,7 @@ impl Session {
         let gpu_coord = self.cache_hub.gpu_coordinator();
         let (tier, _) = gpu_coord.resolved_tier();
         let cpu =
-            self.config.backend == crate::Backend::Cpu || std::env::var_os("PM_AI_CPU").is_some();
+            self.config.backend == crate::Backend::Cpu || pm_ai::session::pm_ai_cpu_enabled();
 
         // In conservative unknown-VRAM mode, speculative GPU prewarm is explicitly forbidden.
         if !cpu && (tier.conservative_mode || tier.startup_top_k == 0) {

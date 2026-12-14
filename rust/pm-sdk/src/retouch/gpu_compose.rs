@@ -4,23 +4,277 @@ use super::*;
 #[cfg(feature = "wgpu-backend")]
 mod trace;
 
+/// Reference to a high-resolution `StageData::Gpu512` ROI batch (e.g. 1024px `StageId::Blemish`)
+/// whose fine detail would otherwise be blurred when projected through a smaller canonical canvas.
+#[derive(Clone, Copy)]
+pub(super) struct HighResRoiDetail<'a> {
+    pub batch: &'a Gpu512Batch,
+    pub degree: f32,
+    pub mask_div_080: bool,
+}
+
+/// Extract a single active high-res `StageData::Gpu512` ROI batch if its model edge exceeds its canonical ROI size.
+pub(super) fn high_res_stage_detail<'a>(
+    cache: &'a Cache,
+    stage_id: StageId,
+    strengths: &[f32; COUNT],
+) -> Option<HighResRoiDetail<'a>> {
+    let idx = stage_id.index();
+    let deg = (strengths[idx] / 100.0).clamp(0.0, 1.0);
+    if deg <= 0.0 {
+        return None;
+    }
+    let StageData::Gpu512(batch) = &cache.stages[idx].as_ref()?.data else {
+        return None;
+    };
+    let has_super_res = batch.deltas.iter().zip(&batch.full_roi_rects).any(|(d, r)| {
+        let rw = r[2].saturating_sub(r[0]);
+        let rh = r[3].saturating_sub(r[1]);
+        rw > 0 && rh > 0 && d.edge as u32 > rw.max(rh)
+    });
+    has_super_res.then_some(HighResRoiDetail {
+        batch,
+        degree: deg,
+        mask_div_080: true,
+    })
+}
+
+/// Extract all active super-resolved face ROI delta batches (`Blemish` 1024px, `Qyg` 512px) in `EXEC_ORDER`.
+pub(super) fn high_res_roi_details<'a>(
+    cache: &'a Cache,
+    strengths: &[f32; COUNT],
+) -> Vec<HighResRoiDetail<'a>> {
+    let mut details = Vec::new();
+    for stage_id in [StageId::Blemish, StageId::Qyg] {
+        if let Some(detail) = high_res_stage_detail(cache, stage_id, strengths) {
+            details.push(detail);
+        }
+    }
+    details
+}
+
+/// Add a super-resolved ROI stage's high-frequency residual `(D_hd - D_canon)` in `[0..1]` unit
+/// space directly into an `edge x edge` f32 RGB patch covering cache-local `rect`.
+pub(super) fn add_hd_roi_hf_into_patch(
+    pixels: &mut [f32],
+    edge: usize,
+    rect: [u32; 4],
+    origin: [u32; 2],
+    detail: HighResRoiDetail<'_>,
+) {
+    let [l, t, r, b] = rect;
+    let rw = (r - l) as f64;
+    let rh = (b - t) as f64;
+    if rw <= 0.0 || rh <= 0.0 || edge == 0 || pixels.len() != edge * edge * 3 {
+        return;
+    }
+    let full_cx0 = (origin[0] + l) as f64 - 1.0;
+    let full_cy0 = (origin[1] + t) as f64 - 1.0;
+    let full_cx1 = (origin[0] + r) as f64 + 1.0;
+    let full_cy1 = (origin[1] + b) as f64 + 1.0;
+    let hd_rois = prepare_hd_rois(&[detail], full_cx0, full_cy0, full_cx1, full_cy1);
+    if hd_rois.is_empty() {
+        return;
+    }
+    let inv255 = 1.0f32 / 255.0;
+    pixels.par_chunks_exact_mut(edge * 3).enumerate().for_each(|(y, row)| {
+        let cy = (origin[1] + t) as f64 + (y as f64 + 0.5) * rh / edge as f64 - 0.5;
+        for x in 0..edge {
+            let cx = (origin[0] + l) as f64 + (x as f64 + 0.5) * rw / edge as f64 - 0.5;
+            for roi in &hd_rois {
+                let [rl, rt, rr, rb] = roi.rect;
+                let u = (cx + 0.5 - rl as f64) / (rr - rl) as f64;
+                let v = (cy + 0.5 - rt as f64) / (rb - rt) as f64;
+                if (0.0..=1.0).contains(&u) && (0.0..=1.0).contains(&v) {
+                    let target = sample_hd_roi_masked(
+                        roi.delta,
+                        roi.mask,
+                        roi.edge,
+                        u,
+                        v,
+                        roi.degree,
+                        roi.mask_div_080,
+                    );
+                    let lx = cx - rl as f64 + 1.0;
+                    let ly = cy - rt as f64 + 1.0;
+                    for c in 0..3 {
+                        let canon_d = dsp::bilinear(
+                            lx,
+                            ly,
+                            roi.canon_pad_w,
+                            roi.canon_pad_h,
+                            |sx, sy| roi.canon_padded[(sy * roi.canon_pad_w + sx) * 3 + c],
+                        );
+                        row[x * 3 + c] += (target[c] - canon_d) * inv255;
+                    }
+                }
+            }
+        }
+    });
+}
+
+struct PreparedHdRoi<'a> {
+    rect: [u32; 4],
+    edge: usize,
+    delta: &'a [f32],
+    mask: &'a [f32],
+    degree: f32,
+    mask_div_080: bool,
+    /// Canonical-resolution masked delta padded with a 1px zero border (`(rw + 2) x (rh + 2) x 3`).
+    canon_pad_w: usize,
+    canon_pad_h: usize,
+    canon_padded: Vec<f32>,
+}
+
+#[inline]
+fn sample_hd_roi_masked(
+    delta: &[f32],
+    mask: &[f32],
+    edge: usize,
+    u: f64,
+    v: f64,
+    degree: f32,
+    mask_div_080: bool,
+) -> [f32; 3] {
+    let fx = (u * edge as f64 - 0.5).clamp(0.0, (edge - 1) as f64);
+    let fy = (v * edge as f64 - 0.5).clamp(0.0, (edge - 1) as f64);
+    let m = dsp::bilinear(fx, fy, edge, edge, |px, py| mask[py * edge + px]);
+    if m <= 0.0 {
+        return [0.0; 3];
+    }
+    let alpha = if mask_div_080 {
+        (m / 0.80).clamp(0.0, 1.0)
+    } else {
+        m.clamp(0.0, 1.0)
+    };
+    let scale = alpha * degree * 255.0;
+    [
+        dsp::bilinear(fx, fy, edge, edge, |px, py| delta[(py * edge + px) * 3]) * scale,
+        dsp::bilinear(fx, fy, edge, edge, |px, py| delta[(py * edge + px) * 3 + 1]) * scale,
+        dsp::bilinear(fx, fy, edge, edge, |px, py| delta[(py * edge + px) * 3 + 2]) * scale,
+    ]
+}
+
+fn prepare_hd_rois<'a>(
+    details: &[HighResRoiDetail<'a>],
+    vis_cx0: f64,
+    vis_cy0: f64,
+    vis_cx1: f64,
+    vis_cy1: f64,
+) -> Vec<PreparedHdRoi<'a>> {
+    if details.is_empty() {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    for hd in details {
+        for (entry, &rect) in hd.batch.deltas.iter().zip(&hd.batch.full_roi_rects) {
+            let [rl, rt, rr, rb] = rect;
+            let rw = rr.saturating_sub(rl) as usize;
+            let rh = rb.saturating_sub(rt) as usize;
+            if rw == 0 || rh == 0 || entry.edge <= rw.max(rh) {
+                continue;
+            }
+            if (rr as f64) < vis_cx0 || (rl as f64) > vis_cx1 || (rb as f64) < vis_cy0 || (rt as f64) > vis_cy1 {
+                continue;
+            }
+            let pw = rw + 2;
+            let ph = rh + 2;
+            let mut canon_padded = vec![0.0f32; pw * ph * 3];
+            let delta = entry.delta_512.as_ref();
+            let mask = entry.mask_512.as_ref();
+            let edge = entry.edge;
+            let degree = hd.degree;
+            let div080 = hd.mask_div_080;
+            canon_padded
+                .par_chunks_exact_mut(pw * 3)
+                .enumerate()
+                .skip(1)
+                .take(rh)
+                .for_each(|(py, row)| {
+                    let v = ((py - 1) as f64 + 0.5) / rh as f64;
+                    for px in 0..rw {
+                        let u = (px as f64 + 0.5) / rw as f64;
+                        let d = sample_hd_roi_masked(delta, mask, edge, u, v, degree, div080);
+                        let dst = (px + 1) * 3;
+                        row[dst] = d[0];
+                        row[dst + 1] = d[1];
+                        row[dst + 2] = d[2];
+                    }
+                });
+            out.push(PreparedHdRoi {
+                rect,
+                edge,
+                delta,
+                mask,
+                degree,
+                mask_div_080: div080,
+                canon_pad_w: pw,
+                canon_pad_h: ph,
+                canon_padded,
+            });
+        }
+    }
+    out
+}
+
 /// Project the canonical retouch correction, never the canonical image, onto a source-rendered base.
 /// Both canvases cover the same transformed source bounds; pixel centers define the ROI mapping.
+#[cfg(test)]
 pub(super) fn project_display_residual(
     reference_rgba: &[u8],
     canonical: &Frame,
     source: Frame,
 ) -> Result<Frame> {
-    let full_extent = [source.width, source.height];
-    project_region_residual(reference_rgba, canonical, source, full_extent, [0, 0])
+    project_display_residual_with_hd_rois(reference_rgba, None, canonical, source, &[])
 }
 
+pub(super) fn project_display_residual_with_hd_rois(
+    reference_rgba: &[u8],
+    l1_base_rgba: Option<&[u8]>,
+    canonical: &Frame,
+    source: Frame,
+    hd_details: &[HighResRoiDetail<'_>],
+) -> Result<Frame> {
+    let full_extent = [source.width, source.height];
+    project_region_residual_with_hd_rois(
+        reference_rgba,
+        l1_base_rgba,
+        canonical,
+        source,
+        full_extent,
+        [0, 0],
+        hd_details,
+    )
+}
+
+#[cfg(test)]
 pub(super) fn project_region_residual(
     reference_rgba: &[u8],
+    canonical: &Frame,
+    source: Frame,
+    full_extent: [u32; 2],
+    origin: [u32; 2],
+) -> Result<Frame> {
+    project_region_residual_with_hd_rois(
+        reference_rgba,
+        None,
+        canonical,
+        source,
+        full_extent,
+        origin,
+        &[],
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn project_region_residual_with_hd_rois(
+    reference_rgba: &[u8],
+    l1_base_rgba: Option<&[u8]>,
     canonical: &Frame,
     mut source: Frame,
     full_extent: [u32; 2],
     origin: [u32; 2],
+    hd_details: &[HighResRoiDetail<'_>],
 ) -> Result<Frame> {
     let (cw, ch) = (canonical.width as usize, canonical.height as usize);
     let (dw, dh) = (source.width as usize, source.height as usize);
@@ -37,12 +291,23 @@ pub(super) fn project_region_residual(
             && dw.checked_mul(dh).and_then(|n| n.checked_mul(4)) == Some(source.rgba.len()),
         "retouch display correction buffer size mismatch"
     );
+    let l1_base = l1_base_rgba.filter(|b| b.len() == reference_rgba.len());
     // Shrinking display: the correction is area-averaged over each output pixel's footprint so a
     // sparse bilinear tap cannot alias it. Pixels whose footprint carries no correction keep the
-    // source-rendered value byte-for-byte. Upscaling keeps the original bilinear projection.
+    // source-rendered value byte-for-byte. Upscaling keeps the original bilinear projection plus
+    // L3-gain-matched high-frequency restoration for super-resolved ROI deltas (Blemish, Qyg).
     let scale_x = cw as f64 / full_extent[0] as f64;
     let scale_y = ch as f64 / full_extent[1] as f64;
     let shrink = scale_x > 1.0 || scale_y > 1.0;
+    let hd_rois = if !shrink && (scale_x < 0.999 || scale_y < 0.999) {
+        let vis_cx0 = (origin[0] as f64 * scale_x) - 1.0;
+        let vis_cy0 = (origin[1] as f64 * scale_y) - 1.0;
+        let vis_cx1 = ((origin[0] + source.width) as f64 * scale_x) + 1.0;
+        let vis_cy1 = ((origin[1] + source.height) as f64 * scale_y) + 1.0;
+        prepare_hd_rois(hd_details, vis_cx0, vis_cy0, vis_cx1, vis_cy1)
+    } else {
+        Vec::new()
+    };
     let delta_at = |sx: usize, sy: usize, c: usize| {
         let i = (sy * cw + sx) * 4 + c;
         canonical.rgba[i] as f32 - reference_rgba[i] as f32
@@ -97,8 +362,54 @@ pub(super) fn project_region_residual(
                 }
                 continue;
             }
+            let mut hd_hf = [0.0f32; 3];
+            for roi in &hd_rois {
+                let [rl, rt, rr, rb] = roi.rect;
+                let rw = (rr - rl) as f64;
+                let rh = (rb - rt) as f64;
+                let u = (cx + 0.5 - rl as f64) / rw;
+                let v = (cy + 0.5 - rt as f64) / rh;
+                if (0.0..=1.0).contains(&u) && (0.0..=1.0).contains(&v) {
+                    let target = sample_hd_roi_masked(
+                        roi.delta,
+                        roi.mask,
+                        roi.edge,
+                        u,
+                        v,
+                        roi.degree,
+                        roi.mask_div_080,
+                    );
+                    let lx = cx - rl as f64 + 1.0;
+                    let ly = cy - rt as f64 + 1.0;
+                    for c in 0..3 {
+                        let canon_d = dsp::bilinear(
+                            lx,
+                            ly,
+                            roi.canon_pad_w,
+                            roi.canon_pad_h,
+                            |sx, sy| roi.canon_padded[(sy * roi.canon_pad_w + sx) * 3 + c],
+                        );
+                        hd_hf[c] += target[c] - canon_d;
+                    }
+                }
+            }
             for c in 0..3 {
-                let delta = dsp::bilinear(cx, cy, cw, ch, |sx, sy| delta_at(sx, sy, c));
+                let hf = if hd_hf[c] != 0.0 {
+                    if let Some(base_rgba) = l1_base {
+                        let ref_c = dsp::bilinear(cx, cy, cw, ch, |sx, sy| {
+                            reference_rgba[(sy * cw + sx) * 4 + c] as f32
+                        });
+                        let base_c = dsp::bilinear(cx, cy, cw, ch, |sx, sy| {
+                            base_rgba[(sy * cw + sx) * 4 + c] as f32
+                        });
+                        hd_hf[c] * ((ref_c + 12.0) / (base_c + 12.0)).clamp(0.5, 2.5)
+                    } else {
+                        hd_hf[c]
+                    }
+                } else {
+                    0.0
+                };
+                let delta = dsp::bilinear(cx, cy, cw, ch, |sx, sy| delta_at(sx, sy, c)) + hf;
                 pixel[c] = (pixel[c] as f32 + delta).round().clamp(0.0, 255.0) as u8;
             }
         }

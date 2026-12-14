@@ -214,6 +214,8 @@ pub struct LoadedPhotoInfo {
     pub raw_denoise_ready: bool,
     #[serde(default)]
     pub raw_denoise_unavailable_reason: Option<String>,
+    #[serde(default)]
+    pub source_sha256: Option<String>,
     pub ai_analysis: Option<AnalysisSummary>,
 }
 

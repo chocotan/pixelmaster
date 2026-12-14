@@ -554,6 +554,7 @@ impl AiRemoveRuntime {
                 height: p.rgba.height(),
                 rgba: p.rgba.into_raw(),
                 base_alpha: None,
+                cached_png_b64: None,
             })
             .collect())
     }
@@ -568,6 +569,7 @@ impl AiRemoveRuntime {
         rgb: &RgbImage,
         ai_ctx: Option<&AIContext>,
         analysis_source_size: Option<(u32, u32)>,
+        crop_frame: Option<pm_engine::crop::CropFrame>,
     ) -> Result<serde_json::Value> {
         let poses = self.ensure_pose(models_dir)?.detect_with_limit(rgb, 24, 0.30)?;
         let faces = ai_ctx.map(|c| c.faces.as_slice()).unwrap_or(&[]);
@@ -576,6 +578,7 @@ impl AiRemoveRuntime {
             faces,
             (rgb.width(), rgb.height()),
             analysis_source_size,
+            crop_frame,
         );
 
         let depth_map = self
@@ -612,7 +615,15 @@ impl AiRemoveRuntime {
             results.push((person, seg.mask));
         }
 
-        let overlay = passersby_overlay_data_url(rgb.width(), rgb.height(), &results, None, None, None)?;
+        let overlay = passersby_overlay_data_url(
+            rgb.width(),
+            rgb.height(),
+            &results,
+            None,
+            None,
+            None,
+            14,
+        )?;
         let candidates_json: Vec<_> = results.iter().map(|(p, _)| p).collect();
         let payload = serde_json::json!({
             "candidates": candidates_json,
@@ -635,7 +646,12 @@ impl AiRemoveRuntime {
         has_selected || has_custom
     }
 
-    fn compose_passerby_raw_mask(&self, w: u32, h: u32, selected_ids: &[usize]) -> GrayImage {
+    pub(crate) fn compose_passerby_raw_mask(
+        &self,
+        w: u32,
+        h: u32,
+        selected_ids: &[usize],
+    ) -> GrayImage {
         let mut to_erase: Vec<(GrayImage, [f32; 4])> = Vec::new();
         let mut protected: Vec<GrayImage> = Vec::new();
         for (person, mask) in &self.last_passersby {
@@ -671,13 +687,13 @@ impl AiRemoveRuntime {
         combined
     }
 
-    /// Re-render passerby highlight overlay (detected candidates + manual brush edits).
+    /// Re-render passerby highlight overlay (detected candidates + manual brush edits + WYSIWYG dilation).
     pub fn render_passerby_overlay_with_edits(
         &self,
         width: u32,
         height: u32,
         selected_ids: &[usize],
-        _dilate_px: u32,
+        dilate_px: u32,
     ) -> Result<Option<String>> {
         let has_add = self
             .passerby_custom_add
@@ -694,6 +710,7 @@ impl AiRemoveRuntime {
             Some(selected_ids),
             self.passerby_custom_add.as_ref(),
             self.passerby_custom_sub.as_ref(),
+            dilate_px,
         )?))
     }
 
@@ -763,15 +780,17 @@ impl AiRemoveRuntime {
                 height: p.rgba.height(),
                 rgba: p.rgba.into_raw(),
                 base_alpha: None,
+                cached_png_b64: None,
             })
             .collect())
     }
 }
 
 /// Derive a subject protection mask from cached body-parsing semantics in
-/// `PhotoAnalysis::local_tone_bank`, without additional ONNX inference.
+/// `PhotoAnalysis::local_tone_bank`, projected into the current cropped/transformed output space.
 pub(crate) fn build_subject_protect_mask(
     analysis: Option<&PhotoAnalysis>,
+    params: Option<&pm_engine::AdjustParams>,
     w: u32,
     h: u32,
     mode: SubjectProtectMode,
@@ -814,7 +833,34 @@ pub(crate) fn build_subject_protect_mask(
         return None;
     }
 
-    let mut mask = if pw == w && ph == h {
+    let mut mask = if let Some(mapper) =
+        params.and_then(|p| crate::masks::OutputToSourceMapper::new(analysis, p).ok())
+    {
+        let mut projected = GrayImage::new(w, h);
+        let mut any_proj = false;
+        let pw_f = pw as f32;
+        let ph_f = ph as f32;
+        for y in 0..h {
+            let v = (y as f32 + 0.5) / h as f32;
+            for x in 0..w {
+                let u = (x as f32 + 0.5) / w as f32;
+                let (su, sv) = mapper.map_output_norm(u, v);
+                if !(0.0..=1.0).contains(&su) || !(0.0..=1.0).contains(&sv) {
+                    continue;
+                }
+                let sx = ((su * pw_f).floor() as u32).min(pw - 1);
+                let sy = ((sv * ph_f).floor() as u32).min(ph - 1);
+                if small.get_pixel(sx, sy)[0] > 127 {
+                    projected.put_pixel(x, y, image::Luma([255]));
+                    any_proj = true;
+                }
+            }
+        }
+        if !any_proj {
+            return None;
+        }
+        projected
+    } else if pw == w && ph == h {
         small
     } else {
         image::imageops::resize(&small, w, h, image::imageops::FilterType::Nearest)
@@ -944,6 +990,7 @@ fn passersby_overlay_data_url(
     override_selected: Option<&[usize]>,
     custom_add: Option<&GrayImage>,
     custom_sub: Option<&GrayImage>,
+    dilate_px: u32,
 ) -> Result<String> {
     let max_edge = 768u32;
     let scale = (max_edge as f32 / w.max(h).max(1) as f32).min(1.0);
@@ -951,66 +998,111 @@ fn passersby_overlay_data_url(
     let oh = ((h as f32 * scale).round() as u32).max(1);
     let mut rgba = RgbaImage::new(ow, oh);
 
-    let small_sub = custom_sub
-        .map(|m| image::imageops::resize(m, ow, oh, image::imageops::FilterType::Nearest));
+    let mut to_erase: Vec<(GrayImage, [f32; 4])> = Vec::new();
+    let mut protected: Vec<GrayImage> = Vec::new();
+    let mut small_protected = GrayImage::new(ow, oh);
 
     for (person, mask) in items {
         let is_erase = override_selected
             .map(|ids| ids.contains(&person.id))
             .unwrap_or(person.is_passerby);
-        let (fill, border) = if is_erase {
-            ([238, 43, 91, 135], [255, 105, 145, 240]) // crimson = passerby to erase
-        } else {
-            ([46, 204, 113, 35], [64, 232, 138, 210]) // subtle emerald outline = protected hero
-        };
         let small = image::imageops::resize(mask, ow, oh, image::imageops::FilterType::Nearest);
-        for y in 0..oh {
-            for x in 0..ow {
-                if small.get_pixel(x, y)[0] <= 127 {
-                    continue;
+        if is_erase {
+            to_erase.push((small, person.bbox_norm));
+        } else {
+            for y in 0..oh {
+                for x in 0..ow {
+                    if small.get_pixel(x, y)[0] > 127 {
+                        small_protected.put_pixel(x, y, image::Luma([255]));
+                    }
                 }
-                if is_erase
-                    && small_sub
-                        .as_ref()
-                        .is_some_and(|s| s.get_pixel(x, y)[0] > 127)
-                {
-                    continue;
-                }
-                let is_edge = x == 0
-                    || y == 0
-                    || x + 1 == ow
-                    || y + 1 == oh
-                    || small.get_pixel(x - 1, y)[0] <= 127
-                    || small.get_pixel(x + 1, y)[0] <= 127
-                    || small.get_pixel(x, y - 1)[0] <= 127
-                    || small.get_pixel(x, y + 1)[0] <= 127;
-                rgba.put_pixel(x, y, image::Rgba(if is_edge { border } else { fill }));
             }
+            protected.push(small);
         }
     }
+
+    let mut core_erase = if to_erase.is_empty() {
+        GrayImage::new(ow, oh)
+    } else {
+        combine_passerby_masks(ow, oh, &to_erase, &protected)
+    };
 
     if let Some(add) = custom_add {
         let small_add = image::imageops::resize(add, ow, oh, image::imageops::FilterType::Nearest);
         for y in 0..oh {
             for x in 0..ow {
-                if small_add.get_pixel(x, y)[0] <= 127 {
-                    continue;
+                if small_add.get_pixel(x, y)[0] > 127 {
+                    core_erase.put_pixel(x, y, image::Luma([255]));
+                    small_protected.put_pixel(x, y, image::Luma([0]));
                 }
-                let is_edge = x == 0
-                    || y == 0
-                    || x + 1 == ow
-                    || y + 1 == oh
-                    || small_add.get_pixel(x - 1, y)[0] <= 127
-                    || small_add.get_pixel(x + 1, y)[0] <= 127
-                    || small_add.get_pixel(x, y - 1)[0] <= 127
-                    || small_add.get_pixel(x, y + 1)[0] <= 127;
+            }
+        }
+    }
+    if let Some(sub) = custom_sub {
+        let small_sub = image::imageops::resize(sub, ow, oh, image::imageops::FilterType::Nearest);
+        for y in 0..oh {
+            for x in 0..ow {
+                if small_sub.get_pixel(x, y)[0] > 127 {
+                    core_erase.put_pixel(x, y, image::Luma([0]));
+                }
+            }
+        }
+    }
+
+    let eff_dil_full = normalize_dilate_px(dilate_px, w, h, !items.is_empty());
+    let small_dil_r = ((eff_dil_full as f32) * scale).round() as u32;
+    let dil_erase = if small_dil_r > 0 && core_erase.pixels().any(|p| p[0] > 127) {
+        dilate_disk_mask(&core_erase, small_dil_r)
+    } else {
+        core_erase.clone()
+    };
+
+    let is_border = |img: &GrayImage, x: u32, y: u32| -> bool {
+        x == 0
+            || y == 0
+            || x + 1 == ow
+            || y + 1 == oh
+            || img.get_pixel(x - 1, y)[0] <= 127
+            || img.get_pixel(x + 1, y)[0] <= 127
+            || img.get_pixel(x, y - 1)[0] <= 127
+            || img.get_pixel(x, y + 1)[0] <= 127
+    };
+
+    for y in 0..oh {
+        for x in 0..ow {
+            if small_protected.get_pixel(x, y)[0] > 127 {
+                let edge = is_border(&small_protected, x, y);
                 rgba.put_pixel(
                     x,
                     y,
-                    image::Rgba(if is_edge {
+                    image::Rgba(if edge {
+                        [64, 232, 138, 210]
+                    } else {
+                        [46, 204, 113, 35]
+                    }),
+                );
+                continue;
+            }
+            if core_erase.get_pixel(x, y)[0] > 127 {
+                let edge = is_border(&core_erase, x, y);
+                rgba.put_pixel(
+                    x,
+                    y,
+                    image::Rgba(if edge {
                         [255, 105, 145, 240]
                     } else {
-                        [238, 43, 91, 140]
+                        [238, 43, 91, 135]
+                    }),
+                );
+            } else if dil_erase.get_pixel(x, y)[0] > 127 {
+                let edge = is_border(&dil_erase, x, y);
+                rgba.put_pixel(
+                    x,
+                    y,
+                    image::Rgba(if edge {
+                        [255, 130, 165, 235]
+                    } else {
+                        [238, 43, 91, 60]
                     }),
                 );
             }
@@ -1057,12 +1149,45 @@ fn build_person_detections(
     faces: &[pm_ai::Face],
     rgb_size: (u32, u32),
     analysis_source_size: Option<(u32, u32)>,
+    crop_frame: Option<pm_engine::crop::CropFrame>,
 ) -> Vec<PersonDetection> {
     let (w, h) = (rgb_size.0.max(1) as f32, rgb_size.1.max(1) as f32);
     let (face_w, face_h) = match analysis_source_size {
         Some((sw, sh)) if sw > 0 && sh > 0 => (sw as f32, sh as f32),
         _ => (w, h),
     };
+    let map_face_box = |bbox: [f32; 4]| -> [f32; 4] {
+        if let Some(frame) = crop_frame {
+            let corners = [
+                frame.source_to_output([bbox[0] as f64, bbox[1] as f64]),
+                frame.source_to_output([bbox[2] as f64, bbox[1] as f64]),
+                frame.source_to_output([bbox[0] as f64, bbox[3] as f64]),
+                frame.source_to_output([bbox[2] as f64, bbox[3] as f64]),
+            ];
+            let mut x0 = f32::INFINITY;
+            let mut y0 = f32::INFINITY;
+            let mut x1 = f32::NEG_INFINITY;
+            let mut y1 = f32::NEG_INFINITY;
+            for [cx, cy] in corners {
+                x0 = x0.min(cx as f32);
+                y0 = y0.min(cy as f32);
+                x1 = x1.max(cx as f32);
+                y1 = y1.max(cy as f32);
+            }
+            [x0, y0, x1, y1]
+        } else {
+            [
+                bbox[0] / face_w,
+                bbox[1] / face_h,
+                bbox[2] / face_w,
+                bbox[3] / face_h,
+            ]
+        }
+    };
+    let norm_faces: Vec<([f32; 4], f32)> = faces
+        .iter()
+        .map(|f| (map_face_box(f.bbox), f.score))
+        .collect();
     let mut detections: Vec<PersonDetection> = poses
         .iter()
         .filter_map(|p| {
@@ -1072,9 +1197,9 @@ fn build_person_detections(
                 (p.bbox[2] / w).clamp(0.0, 1.0),
                 (p.bbox[3] / h).clamp(0.0, 1.0),
             ];
-            let has_face = faces.iter().any(|f| {
-                let fcx = 0.5 * (f.bbox[0] + f.bbox[2]) / face_w;
-                let fcy = 0.5 * (f.bbox[1] + f.bbox[3]) / face_h;
+            let has_face = norm_faces.iter().any(|(fb, _)| {
+                let fcx = 0.5 * (fb[0] + fb[2]);
+                let fcy = 0.5 * (fb[1] + fb[3]);
                 fcx >= bx[0] && fcx <= bx[2] && fcy >= bx[1] && fcy <= bx[3]
             });
             let visible_kps = p.keypoints.iter().filter(|kp| kp[2] >= 0.30).count();
@@ -1089,9 +1214,9 @@ fn build_person_detections(
         })
         .collect();
 
-    for f in faces {
-        let fcx = 0.5 * (f.bbox[0] + f.bbox[2]) / face_w;
-        let fcy = 0.5 * (f.bbox[1] + f.bbox[3]) / face_h;
+    for (fb, score) in norm_faces {
+        let fcx = 0.5 * (fb[0] + fb[2]);
+        let fcy = 0.5 * (fb[1] + fb[3]);
         if !(0.0..=1.0).contains(&fcx) || !(0.0..=1.0).contains(&fcy) {
             continue;
         }
@@ -1102,16 +1227,16 @@ fn build_person_detections(
                 && fcy <= d.bbox_norm[3]
         });
         if !covered {
-            let fw = (f.bbox[2] - f.bbox[0]) / face_w;
-            let fh = (f.bbox[3] - f.bbox[1]) / face_h;
+            let fw = (fb[2] - fb[0]).abs();
+            let fh = (fb[3] - fb[1]).abs();
             detections.push(PersonDetection {
                 bbox_norm: [
-                    (f.bbox[0] / face_w - fw * 0.7).clamp(0.0, 1.0),
-                    (f.bbox[1] / face_h - fh * 0.4).clamp(0.0, 1.0),
-                    (f.bbox[2] / face_w + fw * 0.7).clamp(0.0, 1.0),
-                    (f.bbox[3] / face_h + fh * 3.0).clamp(0.0, 1.0),
+                    (fb[0] - fw * 0.7).clamp(0.0, 1.0),
+                    (fb[1] - fh * 0.4).clamp(0.0, 1.0),
+                    (fb[2] + fw * 0.7).clamp(0.0, 1.0),
+                    (fb[3] + fh * 3.0).clamp(0.0, 1.0),
                 ],
-                confidence: f.score,
+                confidence: score,
                 has_face: true,
             });
         }
@@ -1160,6 +1285,7 @@ mod tests {
             &[hero_face],
             (1000, 1500),
             Some((4688, 7028)),
+            None,
         );
         assert_eq!(dets.len(), 1, "phantom corner box must be rejected and face must not spawn duplicate");
         assert!(dets[0].has_face, "hero pose must match source-normalized face bbox");

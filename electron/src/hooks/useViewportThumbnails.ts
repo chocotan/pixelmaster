@@ -5,9 +5,9 @@ import {
 } from '../state/thumbnailViewport';
 import { isInteractionActive } from '../state/interactionTrace';
 import { putBoundedThumbnail } from '../state/renderHelpers';
-import { editorActions } from '../store/editorStore';
+import { editorActions, editorStore } from '../store/editorStore';
 
-const DEFAULT_THUMB_EDGE = 240;
+const DEFAULT_THUMB_EDGE = 256;
 const MAX_CONCURRENT_THUMBS = 2;
 const PRIORITY_RETRY_MS = 90;
 
@@ -15,7 +15,7 @@ export interface UseViewportThumbnailsOptions {
   epoch: number;
   activePhotoPath: string | null;
   paused: boolean;
-  thumbnailsRef: React.MutableRefObject<Record<string, string>>;
+  thumbnailsRef?: React.MutableRefObject<Record<string, string>>;
 }
 
 /**
@@ -44,14 +44,19 @@ export function useViewportThumbnails({
   const retryTimerRef = useRef<number | null>(null);
   const windowSeqRef = useRef(0);
 
+  const readThumbnails = useCallback(
+    () => thumbnailsRef?.current ?? editorStore.getState().thumbnails,
+    [thumbnailsRef],
+  );
+
   const wantedPaths = useCallback((): string[] => {
     const priority = activePathRef.current ? [activePathRef.current] : [];
     return buildPrioritizedThumbnailQueue(
       Array.from(windowsRef.current.values()),
-      thumbnailsRef.current,
+      readThumbnails(),
       priority,
     );
-  }, [thumbnailsRef]);
+  }, [readThumbnails]);
 
   const pump = useCallback(() => {
     if (retryTimerRef.current !== null) {
@@ -78,7 +83,7 @@ export function useViewportThumbnails({
     for (const path of candidates) {
       if (inFlightRef.current.size >= MAX_CONCURRENT_THUMBS) break;
       if (inFlightRef.current.has(path) || failedRef.current.has(path)) continue;
-      if (thumbnailsRef.current[path]) continue;
+      if (readThumbnails()[path]) continue;
 
       const reqEpoch = epochRef.current;
       const reqSeq = windowSeqRef.current;
@@ -111,7 +116,7 @@ export function useViewportThumbnails({
           }
         });
     }
-  }, [thumbnailsRef, wantedPaths]);
+  }, [readThumbnails, wantedPaths]);
 
   const reportWindow = useCallback(
     (sourceId: string, request: ThumbnailWindowRequest) => {

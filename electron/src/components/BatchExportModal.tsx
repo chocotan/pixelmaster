@@ -1,7 +1,7 @@
 import React, { useEffect, useState } from 'react';
 import { Folder, FolderOpen, Layers, X } from 'lucide-react';
 import type { ExportFormat, ExportTaskRecord } from '../types/editor';
-import { EXR_HDR_REQUIREMENT, isExportFormat } from '../../electron-src/exportTypes';
+import { EXR_HDR_REQUIREMENT, isExportFormat } from '../../shared/exportTypes';
 import { pathDirname, pathJoin } from '../utils/platform';
 
 const EXPORT_PREFS_KEY = 'pm_export_prefs_v1';
@@ -80,22 +80,34 @@ export const BatchExportModal: React.FC<BatchExportModalProps> = ({
 }) => {
   const [prefs, setPrefs] = useState<StoredExportPrefs>(() => loadExportPrefs());
   const [scope, setScope] = useState<ExportScope>('current');
+  const [submitting, setSubmitting] = useState(false);
 
   const defaultPhotoSubdir = activePhotoPath
     ? pathJoin(pathDirname(activePhotoPath), 'pixelmaster_export')
     : 'pixelmaster_export';
 
   useEffect(() => {
-    if (!open) return;
+    if (!open) {
+      setSubmitting(false);
+      return;
+    }
     const onKey = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
         e.preventDefault();
+        e.stopImmediatePropagation();
         onClose();
       }
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
   }, [open, onClose]);
+
+  useEffect(() => {
+    if (submitting) {
+      const t = window.setTimeout(() => setSubmitting(false), 600);
+      return () => window.clearTimeout(t);
+    }
+  }, [submitting]);
 
   if (!open) return null;
 
@@ -111,7 +123,7 @@ export const BatchExportModal: React.FC<BatchExportModalProps> = ({
   const runningTask = tasks.find((t) => t.status === 'running');
   const displayDir = prefs.dirMode === 'custom' ? prefs.customDir : defaultPhotoSubdir;
   const hdrError = prefs.format === 'exr' && !hdrReady[scope] ? EXR_HDR_REQUIREMENT : null;
-  const canSubmit = !hdrError && (prefs.dirMode === 'photoSubdir' || prefs.customDir.trim().length > 0);
+  const canSubmit = !submitting && !hdrError && (prefs.dirMode === 'photoSubdir' || prefs.customDir.trim().length > 0);
   const targetCount =
     scope === 'all' ? photoCount : scope === 'selected' ? Math.max(1, selectedCount) : 1;
 
@@ -125,7 +137,7 @@ export const BatchExportModal: React.FC<BatchExportModalProps> = ({
       <div role="dialog" aria-modal="true" aria-labelledby="export-title" className="w-[480px] bg-pm-surface-2 border border-pm-border-strong rounded-xl shadow-2xl overflow-hidden">
         <div className="px-4 py-3 border-b border-pm-border flex items-center justify-between">
           <div className="flex items-center gap-2">
-            <h2 id="export-title" className="text-sm font-semibold text-white">导出全分辨率成片</h2>
+            <h2 id="export-title" className="text-sm font-semibold text-pm-text-1">导出全分辨率成片</h2>
             {exporting && (
               <span className="px-1.5 py-0.5 rounded bg-pm-accent/20 text-pm-accent text-[10px] font-medium">
                 后台队列运行中 ({activeTasks.length})
@@ -136,7 +148,7 @@ export const BatchExportModal: React.FC<BatchExportModalProps> = ({
             type="button"
             onClick={onClose}
             title="隐藏窗口（不中断后台导出）"
-            className="text-pm-text-3 hover:text-white"
+            className="text-pm-text-3 hover:text-pm-text-1"
           >
             <X className="w-4 h-4" />
           </button>
@@ -153,7 +165,7 @@ export const BatchExportModal: React.FC<BatchExportModalProps> = ({
                   onClick={() => updatePrefs({ dirMode: 'photoSubdir' })}
                   className={`px-2.5 py-0.5 rounded text-[11px] transition ${
                     prefs.dirMode === 'photoSubdir'
-                      ? 'bg-pm-hover text-white font-medium'
+                      ? 'bg-pm-surface-3 text-pm-text-1 font-medium'
                       : 'text-pm-text-3 hover:text-pm-text-1'
                   }`}
                 >
@@ -164,7 +176,7 @@ export const BatchExportModal: React.FC<BatchExportModalProps> = ({
                   onClick={() => updatePrefs({ dirMode: 'custom' })}
                   className={`px-2.5 py-0.5 rounded text-[11px] transition ${
                     prefs.dirMode === 'custom'
-                      ? 'bg-pm-hover text-white font-medium'
+                      ? 'bg-pm-surface-3 text-pm-text-1 font-medium'
                       : 'text-pm-text-3 hover:text-pm-text-1'
                   }`}
                 >
@@ -230,7 +242,7 @@ export const BatchExportModal: React.FC<BatchExportModalProps> = ({
                 onClick={() => setScope('current')}
                 className={`px-2.5 py-1.5 rounded border text-center transition ${
                   scope === 'current'
-                    ? 'bg-pm-accent/15 border-pm-accent text-white font-medium'
+                    ? 'bg-pm-accent/15 border-pm-accent text-pm-text-1 font-medium'
                     : 'bg-pm-surface-1 border-pm-border text-pm-text-2 hover:bg-pm-surface-3'
                 }`}
               >
@@ -238,11 +250,11 @@ export const BatchExportModal: React.FC<BatchExportModalProps> = ({
               </button>
               <button
                 type="button"
-                disabled={selectedCount <= 1}
+                disabled={selectedCount === 0}
                 onClick={() => setScope('selected')}
                 className={`px-2.5 py-1.5 rounded border text-center transition disabled:opacity-35 ${
                   scope === 'selected'
-                    ? 'bg-pm-accent/15 border-pm-accent text-white font-medium'
+                    ? 'bg-pm-accent/15 border-pm-accent text-pm-text-1 font-medium'
                     : 'bg-pm-surface-1 border-pm-border text-pm-text-2 hover:bg-pm-surface-3'
                 }`}
               >
@@ -254,7 +266,7 @@ export const BatchExportModal: React.FC<BatchExportModalProps> = ({
                 onClick={() => setScope('all')}
                 className={`px-2.5 py-1.5 rounded border text-center transition disabled:opacity-35 ${
                   scope === 'all'
-                    ? 'bg-pm-accent/15 border-pm-accent text-white font-medium'
+                    ? 'bg-pm-accent/15 border-pm-accent text-pm-text-1 font-medium'
                     : 'bg-pm-surface-1 border-pm-border text-pm-text-2 hover:bg-pm-surface-3'
                 }`}
               >
@@ -348,15 +360,17 @@ export const BatchExportModal: React.FC<BatchExportModalProps> = ({
             <button
               type="button"
               disabled={!canSubmit}
-              onClick={() =>
+              onClick={() => {
+                if (submitting) return;
+                setSubmitting(true);
                 onExport({
                   dirMode: prefs.dirMode,
                   customDir: prefs.customDir.trim(),
                   format: prefs.format,
                   quality: prefs.quality,
                   scope,
-                })
-              }
+                });
+              }}
               className="px-4 py-1.5 rounded bg-pm-accent hover:bg-pm-accent-hover disabled:opacity-40 text-white font-semibold text-xs"
             >
               {exporting ? `追加至后台队列 (${targetCount})` : `开始导出 (${targetCount})`}

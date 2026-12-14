@@ -133,6 +133,7 @@ use super::*;
             height: 2,
             rgba: patch_rgba.clone(),
             base_alpha: None,
+            cached_png_b64: None,
         }]);
         let exported = st.export_state_json().expect("v2 export");
         assert!(exported.contains("\"version\":2"));

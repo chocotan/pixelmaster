@@ -71,16 +71,16 @@ export const AiCreativeTab: React.FC<AiCreativeTabProps> = ({
   const activeMode = editorUi.aiCreativeMode;
   const selectedSet = new Set(aiState.selectedPasserbyIds);
   const protectedCount = aiState.passerbyCandidates.length - aiState.selectedPasserbyIds.length;
-  const hasObjectSelection = Boolean(aiState.hasMask || aiState.overlayDataUrl);
+  const hasObjectSelection = Boolean(aiState.hasMask);
   const canErasePasserby = aiState.selectedPasserbyIds.length > 0 || aiState.hasMask;
 
   return (
-    <div className="flex flex-col h-full bg-[#141414]">
+    <div className="flex flex-col h-full bg-pm-surface-1">
       {/* Header */}
-      <div className="px-3 py-2.5 border-b border-white/[0.08] flex items-center justify-between shrink-0">
+      <div className="px-3 py-2.5 border-b border-pm-border flex items-center justify-between shrink-0">
         <div className="flex items-center gap-1.5">
-          <Sparkles className="w-3.5 h-3.5 text-pm-accent" />
-          <h2 className="text-xs font-semibold text-white">
+          <Sparkles className="w-4 h-4 text-pm-accent" />
+          <h2 className="text-xs font-semibold text-pm-text-1">
             {activeMode === 'object' ? '智能消除' : 'AI 祛路人'}
           </h2>
         </div>
@@ -88,28 +88,28 @@ export const AiCreativeTab: React.FC<AiCreativeTabProps> = ({
           type="button"
           onClick={() => onUpdateEditorUi({ aiShowMaskOverlay: !editorUi.aiShowMaskOverlay })}
           title={editorUi.aiShowMaskOverlay ? '隐藏选区高亮' : '显示选区高亮'}
-          className={`h-6 px-2 rounded-md border text-[10px] flex items-center gap-1 transition ${
+          className={`h-7 px-2.5 rounded-md border text-[11px] flex items-center gap-1 transition ${
             editorUi.aiShowMaskOverlay
-              ? 'bg-[#272727] border-white/15 text-white'
-              : 'bg-[#1C1C1C] border-white/[0.06] text-pm-text-muted'
+              ? 'bg-pm-surface-3 border-pm-border-strong text-pm-text-1 font-medium'
+              : 'bg-pm-surface-0 border-pm-border text-pm-text-muted'
           }`}
         >
-          {editorUi.aiShowMaskOverlay ? <Eye className="w-3 h-3" /> : <EyeOff className="w-3 h-3" />}
+          {editorUi.aiShowMaskOverlay ? <Eye className="w-3.5 h-3.5" /> : <EyeOff className="w-3.5 h-3.5" />}
           <span>选区显示</span>
         </button>
       </div>
 
       {/* Top Mode Switcher */}
       <div className="px-3 pt-2.5 pb-2 shrink-0">
-        <div className="grid grid-cols-2 gap-1 p-1 rounded-xl bg-[#1E1E1E] border border-white/[0.06]">
+        <div className="grid grid-cols-2 gap-1 p-1 rounded-xl bg-pm-surface-0 border border-pm-border">
           <button
             type="button"
-            disabled={!hasPhoto}
+            disabled={!hasPhoto || aiState.busy}
             onClick={() => onSelectMode('object')}
             className={`h-8 rounded-lg text-xs font-medium flex items-center justify-center gap-1.5 transition disabled:opacity-40 ${
               activeMode === 'object'
-                ? 'bg-[#2E2E2E] text-white shadow-sm border border-white/10'
-                : 'text-pm-text-3 hover:text-white'
+                ? 'bg-pm-surface-3 text-pm-text-1 shadow-sm border border-pm-border-strong'
+                : 'text-pm-text-3 hover:text-pm-text-1'
             }`}
           >
             <Eraser className="w-3.5 h-3.5 text-pm-accent" />
@@ -117,12 +117,12 @@ export const AiCreativeTab: React.FC<AiCreativeTabProps> = ({
           </button>
           <button
             type="button"
-            disabled={!hasPhoto}
+            disabled={!hasPhoto || aiState.busy}
             onClick={() => onSelectMode('passerby')}
             className={`h-8 rounded-lg text-xs font-medium flex items-center justify-center gap-1.5 transition disabled:opacity-40 ${
               activeMode === 'passerby'
-                ? 'bg-[#2E2E2E] text-white shadow-sm border border-white/10'
-                : 'text-pm-text-3 hover:text-white'
+                ? 'bg-pm-surface-3 text-pm-text-1 shadow-sm border border-pm-border-strong'
+                : 'text-pm-text-3 hover:text-pm-text-1'
             }`}
           >
             <Users className="w-3.5 h-3.5 text-pm-accent" />
@@ -131,10 +131,10 @@ export const AiCreativeTab: React.FC<AiCreativeTabProps> = ({
         </div>
       </div>
 
-      {/* Scrollable Dark-Card Content */}
+      {/* Scrollable Card Content */}
       <div className="flex-1 overflow-y-auto px-3 pb-3 space-y-2.5">
         {aiState.hint && (
-          <div className="rounded-xl bg-[#272727] border border-pm-accent/35 px-3 py-2 text-[11px] text-[#F5B0C0] leading-snug">
+          <div className="rounded-xl bg-pm-accent/10 border border-pm-accent/35 px-3 py-2 text-[11px] text-pm-text-1 leading-snug">
             {aiState.hint}
           </div>
         )}
@@ -143,16 +143,16 @@ export const AiCreativeTab: React.FC<AiCreativeTabProps> = ({
         {activeMode === 'object' && (
           <>
             {/* Card 1: Dual Engine Mode Cards + Auto-Erase Toggle */}
-            <div className="rounded-xl bg-[#272727] border border-white/[0.06] p-3 space-y-2.5">
-              <div className="text-[11px] font-medium text-white/90">消除模式</div>
+            <div className="rounded-xl bg-pm-surface-2 border border-pm-border p-3 space-y-2.5">
+              <div className="text-[11px] font-medium text-pm-text-1">消除模式</div>
               <div className="grid grid-cols-2 gap-2">
                 <button
                   type="button"
                   onClick={() => onUpdateEditorUi({ aiEraseEngine: 'deep' })}
                   className={`p-2.5 rounded-lg border text-left transition space-y-1 ${
                     editorUi.aiEraseEngine === 'deep'
-                      ? 'border-pm-accent bg-pm-accent/15 text-white'
-                      : 'border-white/[0.08] bg-[#1D1D1D] text-pm-text-2 hover:border-white/20'
+                      ? 'border-pm-accent bg-pm-accent/15 text-pm-text-1'
+                      : 'border-pm-border bg-pm-surface-1 text-pm-text-2 hover:border-pm-border-strong'
                   }`}
                 >
                   <div className="flex items-center justify-between">
@@ -160,12 +160,12 @@ export const AiCreativeTab: React.FC<AiCreativeTabProps> = ({
                       <Wand2 className="w-3.5 h-3.5 text-pm-accent" />
                       深度消除
                     </span>
-                    <span className="px-1.5 py-0.5 rounded bg-pm-accent/25 text-[#FF8EAA] text-[9px] font-semibold">
+                    <span className="px-1.5 py-0.5 rounded bg-pm-accent/20 text-pm-accent text-[9px] font-semibold">
                       AI
                     </span>
                   </div>
                   <div className="text-[10px] text-pm-text-3 leading-tight">
-                    防回生纹理重建 · 复杂背景首选
+                    无缝纹理重建 · 复杂背景首选
                   </div>
                 </button>
 
@@ -174,8 +174,8 @@ export const AiCreativeTab: React.FC<AiCreativeTabProps> = ({
                   onClick={() => onUpdateEditorUi({ aiEraseEngine: 'fast' })}
                   className={`p-2.5 rounded-lg border text-left transition space-y-1 ${
                     editorUi.aiEraseEngine === 'fast'
-                      ? 'border-pm-accent bg-pm-accent/15 text-white'
-                      : 'border-white/[0.08] bg-[#1D1D1D] text-pm-text-2 hover:border-white/20'
+                      ? 'border-pm-accent bg-pm-accent/15 text-pm-text-1'
+                      : 'border-pm-border bg-pm-surface-1 text-pm-text-2 hover:border-pm-border-strong'
                   }`}
                 >
                   <div className="flex items-center justify-between">
@@ -193,7 +193,7 @@ export const AiCreativeTab: React.FC<AiCreativeTabProps> = ({
                 </button>
               </div>
 
-              <label className="flex items-center justify-between pt-1 border-t border-white/[0.06] cursor-pointer">
+              <label className="flex items-center justify-between pt-1.5 border-t border-pm-border cursor-pointer">
                 <span className="text-[11px] text-pm-text-2">每次涂抹笔触后自动消除</span>
                 <input
                   type="checkbox"
@@ -207,16 +207,16 @@ export const AiCreativeTab: React.FC<AiCreativeTabProps> = ({
             </div>
 
             {/* Card 2: Smart Selection & Brush Range Editing */}
-            <div className="rounded-xl bg-[#272727] border border-white/[0.06] p-3 space-y-2.5">
+            <div className="rounded-xl bg-pm-surface-2 border border-pm-border p-3 space-y-2.5">
               <div className="flex items-center justify-between">
-                <span className="text-[11px] font-medium text-white/90">选区与画笔范围</span>
+                <span className="text-[11px] font-medium text-pm-text-1">选区与画笔范围</span>
                 <div className="flex items-center gap-1">
                   <button
                     type="button"
                     disabled={aiState.busy || !hasObjectSelection}
                     onClick={onInvertMask}
                     title="反选蒙版"
-                    className="h-6 px-1.5 rounded bg-[#1E1E1E] hover:bg-[#333] disabled:opacity-35 text-[10px] text-pm-text-2 hover:text-white flex items-center gap-1"
+                    className="h-6 px-2 rounded bg-pm-surface-1 hover:bg-pm-hover border border-pm-border disabled:opacity-35 text-[11px] text-pm-text-2 hover:text-pm-text-1 flex items-center gap-1"
                   >
                     <Contrast className="w-3 h-3" />
                     <span>反选</span>
@@ -228,7 +228,7 @@ export const AiCreativeTab: React.FC<AiCreativeTabProps> = ({
                     }
                     onClick={onClearTargetMask}
                     title="清空当前选区"
-                    className="h-6 px-1.5 rounded bg-[#1E1E1E] hover:bg-[#333] disabled:opacity-35 text-[10px] text-pm-text-2 hover:text-white flex items-center gap-1"
+                    className="h-6 px-2 rounded bg-pm-surface-1 hover:bg-pm-hover border border-pm-border disabled:opacity-35 text-[11px] text-pm-text-2 hover:text-pm-text-1 flex items-center gap-1"
                   >
                     <Trash2 className="w-3 h-3" />
                     <span>清空</span>
@@ -242,8 +242,8 @@ export const AiCreativeTab: React.FC<AiCreativeTabProps> = ({
                   onClick={() => onUpdateEditorUi({ aiObjectTool: 'select' })}
                   className={`h-8 rounded-lg border text-[11px] flex items-center justify-center gap-1 transition ${
                     editorUi.aiObjectTool === 'select'
-                      ? 'border-pm-accent bg-pm-accent/20 text-white font-medium'
-                      : 'border-white/[0.08] bg-[#1D1D1D] text-pm-text-2 hover:text-white'
+                      ? 'border-pm-accent bg-pm-accent/15 text-pm-text-1 font-medium'
+                      : 'border-pm-border bg-pm-surface-1 text-pm-text-2 hover:text-pm-text-1'
                   }`}
                 >
                   <MousePointerClick className="w-3.5 h-3.5" />
@@ -254,8 +254,8 @@ export const AiCreativeTab: React.FC<AiCreativeTabProps> = ({
                   onClick={() => onUpdateEditorUi({ aiObjectTool: 'brush' })}
                   className={`h-8 rounded-lg border text-[11px] flex items-center justify-center gap-1 transition ${
                     editorUi.aiObjectTool === 'brush'
-                      ? 'border-pm-accent bg-pm-accent/20 text-white font-medium'
-                      : 'border-white/[0.08] bg-[#1D1D1D] text-pm-text-2 hover:text-white'
+                      ? 'border-pm-accent bg-pm-accent/15 text-pm-text-1 font-medium'
+                      : 'border-pm-border bg-pm-surface-1 text-pm-text-2 hover:text-pm-text-1'
                   }`}
                 >
                   <Brush className="w-3.5 h-3.5" />
@@ -266,8 +266,8 @@ export const AiCreativeTab: React.FC<AiCreativeTabProps> = ({
                   onClick={() => onUpdateEditorUi({ aiObjectTool: 'eraser' })}
                   className={`h-8 rounded-lg border text-[11px] flex items-center justify-center gap-1 transition ${
                     editorUi.aiObjectTool === 'eraser'
-                      ? 'border-[#F59E0B] bg-[#F59E0B]/20 text-white font-medium'
-                      : 'border-white/[0.08] bg-[#1D1D1D] text-pm-text-2 hover:text-white'
+                      ? 'border-[#F59E0B] bg-[#F59E0B]/15 text-pm-text-1 font-medium'
+                      : 'border-pm-border bg-pm-surface-1 text-pm-text-2 hover:text-pm-text-1'
                   }`}
                 >
                   <Eraser className="w-3.5 h-3.5" />
@@ -318,17 +318,17 @@ export const AiCreativeTab: React.FC<AiCreativeTabProps> = ({
             </div>
 
             {/* Card 3: Collapsible Subject Protection Card */}
-            <div className="rounded-xl bg-[#272727] border border-white/[0.06] overflow-hidden">
+            <div className="rounded-xl bg-pm-surface-2 border border-pm-border overflow-hidden">
               <div className="px-3 py-2.5 flex items-center justify-between">
                 <button
                   type="button"
                   onClick={() => setProtectOpen((v) => !v)}
-                  className="flex items-center gap-1.5 text-[11px] font-medium text-white/90"
+                  className="flex items-center gap-1.5 text-[11px] font-medium text-pm-text-1"
                 >
                   <Shield className="w-3.5 h-3.5 text-pm-success" />
                   <span>主体保护</span>
                   <ChevronDown
-                    className={`w-3 h-3 text-pm-text-3 transition-transform ${
+                    className={`w-3.5 h-3.5 text-pm-text-3 transition-transform ${
                       protectOpen ? '' : '-rotate-90'
                     }`}
                   />
@@ -344,7 +344,7 @@ export const AiCreativeTab: React.FC<AiCreativeTabProps> = ({
               </div>
 
               {protectOpen && (
-                <div className="px-3 pb-3 pt-1 border-t border-white/[0.06] space-y-2.5">
+                <div className="px-3 pb-3 pt-1.5 border-t border-pm-border space-y-2.5">
                   <div className="space-y-1">
                     <div className="text-[10px] text-pm-text-3">保护范围</div>
                     <div className="grid grid-cols-2 gap-1.5">
@@ -354,8 +354,8 @@ export const AiCreativeTab: React.FC<AiCreativeTabProps> = ({
                         onClick={() => onUpdateEditorUi({ aiSubjectProtectScope: 'subject' })}
                         className={`h-7 rounded-md border text-[11px] transition disabled:opacity-40 ${
                           editorUi.aiSubjectProtectScope === 'subject'
-                            ? 'border-pm-success/70 bg-pm-success/15 text-[#9FF0BC] font-medium'
-                            : 'border-white/[0.08] bg-[#1D1D1D] text-pm-text-2'
+                            ? 'border-pm-success/70 bg-pm-success/15 text-pm-success font-medium'
+                            : 'border-pm-border bg-pm-surface-1 text-pm-text-2'
                         }`}
                       >
                         仅主体
@@ -368,8 +368,8 @@ export const AiCreativeTab: React.FC<AiCreativeTabProps> = ({
                         }
                         className={`h-7 rounded-md border text-[11px] transition disabled:opacity-40 ${
                           editorUi.aiSubjectProtectScope === 'subjectRelated'
-                            ? 'border-pm-success/70 bg-pm-success/15 text-[#9FF0BC] font-medium'
-                            : 'border-white/[0.08] bg-[#1D1D1D] text-pm-text-2'
+                            ? 'border-pm-success/70 bg-pm-success/15 text-pm-success font-medium'
+                            : 'border-pm-border bg-pm-surface-1 text-pm-text-2'
                         }`}
                       >
                         主体及关联物品
@@ -395,12 +395,12 @@ export const AiCreativeTab: React.FC<AiCreativeTabProps> = ({
             </div>
 
             {/* Card 4: Selection Status & Primary Action */}
-            <div className="rounded-xl bg-[#272727] border border-white/[0.06] p-3 space-y-2.5">
+            <div className="rounded-xl bg-pm-surface-2 border border-pm-border p-3 space-y-2.5">
               <div className="flex items-center justify-between text-[11px]">
                 <span className="text-pm-text-3">当前选区</span>
                 {hasObjectSelection ? (
                   <span className="text-pm-success flex items-center gap-1 font-medium">
-                    <CheckCircle2 className="w-3 h-3" />
+                    <CheckCircle2 className="w-3.5 h-3.5" />
                     已就绪
                     {aiState.objectIou !== null && ` (${Math.round(aiState.objectIou * 100)}%)`}
                   </span>
@@ -432,13 +432,13 @@ export const AiCreativeTab: React.FC<AiCreativeTabProps> = ({
         {activeMode === 'passerby' && (
           <>
             {/* Top Dual Actions: 智能识别 | 编辑选区 */}
-            <div className="rounded-xl bg-[#272727] border border-white/[0.06] p-3 space-y-2.5">
+            <div className="rounded-xl bg-pm-surface-2 border border-pm-border p-3 space-y-2.5">
               <div className="grid grid-cols-2 gap-2">
                 <button
                   type="button"
                   disabled={!hasPhoto || aiState.busy}
                   onClick={onDetectPassersby}
-                  className="h-9 rounded-lg bg-[#323232] hover:bg-[#3C3C3C] disabled:opacity-45 border border-white/10 text-xs text-white font-medium flex items-center justify-center gap-1.5 transition"
+                  className="h-9 rounded-lg bg-pm-surface-3 hover:bg-pm-hover disabled:opacity-45 border border-pm-border-strong text-xs text-pm-text-1 font-medium flex items-center justify-center gap-1.5 transition"
                 >
                   <ScanSearch className="w-3.5 h-3.5 text-pm-accent" />
                   <span>{aiState.busy ? '识别中...' : '智能识别'}</span>
@@ -454,8 +454,8 @@ export const AiCreativeTab: React.FC<AiCreativeTabProps> = ({
                   }
                   className={`h-9 rounded-lg border text-xs font-medium flex items-center justify-center gap-1.5 transition disabled:opacity-45 ${
                     editorUi.aiPasserbyEditMask
-                      ? 'border-pm-accent bg-pm-accent/20 text-white'
-                      : 'border-white/10 bg-[#1D1D1D] text-pm-text-1 hover:bg-[#2E2E2E]'
+                      ? 'border-pm-accent bg-pm-accent/15 text-pm-text-1'
+                      : 'border-pm-border bg-pm-surface-1 text-pm-text-1 hover:bg-pm-hover'
                   }`}
                 >
                   <Brush className="w-3.5 h-3.5 text-pm-accent" />
@@ -465,13 +465,13 @@ export const AiCreativeTab: React.FC<AiCreativeTabProps> = ({
 
               {/* 3-State Guidance & Clickable Person Badges */}
               {!aiState.passerbyScanned && !aiState.busy && (
-                <div className="rounded-lg bg-[#1C1C1C] border border-white/[0.05] px-2.5 py-2 text-[11px] text-pm-text-3 leading-relaxed">
+                <div className="rounded-lg bg-pm-surface-1 border border-pm-border px-2.5 py-2 text-[11px] text-pm-text-3 leading-relaxed">
                   点击「智能识别」自动区分主角与背景路人，或点击「编辑选区」直接在画布涂抹待祛除区域。
                 </div>
               )}
 
               {aiState.passerbyScanned && aiState.passerbyCandidates.length === 0 && !aiState.busy && (
-                <div className="rounded-lg bg-[#1C1C1C] border border-white/[0.06] px-2.5 py-2 text-[11px] text-pm-text-2 leading-relaxed">
+                <div className="rounded-lg bg-pm-surface-1 border border-pm-border px-2.5 py-2 text-[11px] text-pm-text-2 leading-relaxed">
                   {aiState.passerbyApplied
                     ? '已完成路人祛除。可开启下方「蒙版精修」擦回局部原图细节，或重新识别。'
                     : '未检测到明显背景路人，请点击「编辑选区」使用画笔手动涂抹需要祛除的路人。'}
@@ -490,7 +490,7 @@ export const AiCreativeTab: React.FC<AiCreativeTabProps> = ({
                       <button
                         type="button"
                         onClick={() => onSelectAllPassersby(true)}
-                        className="text-[10px] text-pm-text-2 hover:text-white px-1"
+                        className="text-[11px] text-pm-text-2 hover:text-pm-text-1 px-1"
                       >
                         全选
                       </button>
@@ -498,7 +498,7 @@ export const AiCreativeTab: React.FC<AiCreativeTabProps> = ({
                       <button
                         type="button"
                         onClick={() => onSelectAllPassersby(false)}
-                        className="text-[10px] text-pm-text-2 hover:text-white px-1"
+                        className="text-[11px] text-pm-text-2 hover:text-pm-text-1 px-1"
                       >
                         全保护
                       </button>
@@ -516,8 +516,8 @@ export const AiCreativeTab: React.FC<AiCreativeTabProps> = ({
                           onClick={() => onTogglePasserby(cand.id)}
                           className={`w-full px-2.5 py-1.5 rounded-lg border text-left flex items-center justify-between transition ${
                             willErase
-                              ? 'border-pm-accent/70 bg-pm-accent/15 text-white'
-                              : 'border-[#2ECC71]/40 bg-[#1D2621] text-[#C6F3D6]'
+                              ? 'border-pm-accent/70 bg-pm-accent/15 text-pm-text-1'
+                              : 'border-pm-success/45 bg-pm-success/10 text-pm-text-1'
                           }`}
                         >
                           <div className="flex items-center gap-2 min-w-0">
@@ -530,17 +530,17 @@ export const AiCreativeTab: React.FC<AiCreativeTabProps> = ({
                               <div className="text-[11px] font-medium truncate">
                                 人物 #{idx + 1} · {willErase ? '路人（待祛除）' : '主角（已保护）'}
                               </div>
-                              <div className="text-[9px] text-pm-text-3">
+                              <div className="text-[10px] text-pm-text-3">
                                 占比 {(cand.areaRatio * 100).toFixed(1)}% · 景深{' '}
                                 {Math.round(cand.depthScore * 100)}
                               </div>
                             </div>
                           </div>
                           <span
-                            className={`text-[10px] px-1.5 py-0.5 rounded shrink-0 ${
+                            className={`text-[10px] px-1.5 py-0.5 rounded shrink-0 font-medium ${
                               willErase
-                                ? 'bg-pm-accent/25 text-[#FF8EAA]'
-                                : 'bg-pm-success/20 text-[#7CE5A5]'
+                                ? 'bg-pm-accent/20 text-pm-accent'
+                                : 'bg-pm-success/20 text-pm-success'
                             }`}
                           >
                             {willErase ? '祛除' : '保留'}
@@ -557,7 +557,7 @@ export const AiCreativeTab: React.FC<AiCreativeTabProps> = ({
             </div>
 
             {/* Fine-tune Sliders Card */}
-            <div className="rounded-xl bg-[#272727] border border-white/[0.06] p-3 space-y-2.5">
+            <div className="rounded-xl bg-pm-surface-2 border border-pm-border p-3 space-y-2.5">
               <ResetSlider
                 label="脚影与边缘扩展"
                 value={editorUi.aiPasserbyDilatePx}
@@ -598,9 +598,9 @@ export const AiCreativeTab: React.FC<AiCreativeTabProps> = ({
 
             {/* Post-Apply Mask Erase-Back Card (蒙版精修 / 擦回原图) */}
             {(aiState.passerbyApplied || (repairStatus?.count ?? 0) > 0) && (
-              <div className="rounded-xl bg-[#272727] border border-white/[0.06] p-3 space-y-2">
+              <div className="rounded-xl bg-pm-surface-2 border border-pm-border p-3 space-y-2">
                 <div className="flex items-center justify-between">
-                  <div className="flex items-center gap-1.5 text-[11px] font-medium text-white/90">
+                  <div className="flex items-center gap-1.5 text-[11px] font-medium text-pm-text-1">
                     <Paintbrush2 className="w-3.5 h-3.5 text-pm-success" />
                     <span>蒙版精修（擦回原图）</span>
                   </div>
@@ -612,10 +612,10 @@ export const AiCreativeTab: React.FC<AiCreativeTabProps> = ({
                         aiPasserbyEditMask: false,
                       })
                     }
-                    className={`h-6 px-2.5 rounded-md text-[11px] font-medium transition ${
+                    className={`h-7 px-2.5 rounded-md text-[11px] font-medium transition ${
                       editorUi.aiPasserbyEraseBack
-                        ? 'bg-pm-success/20 text-[#9FF0BC] border border-pm-success/60'
-                        : 'bg-[#1D1D1D] text-pm-text-2 hover:text-white border border-white/10'
+                        ? 'bg-pm-success/20 text-pm-success border border-pm-success/60'
+                        : 'bg-pm-surface-1 text-pm-text-2 hover:text-pm-text-1 border border-pm-border'
                     }`}
                   >
                     {editorUi.aiPasserbyEraseBack ? '精修中' : '开启画笔'}
@@ -630,9 +630,9 @@ export const AiCreativeTab: React.FC<AiCreativeTabProps> = ({
         )}
 
         {/* Shared Undo / Redo / Clear Card */}
-        <div className="rounded-xl bg-[#272727] border border-white/[0.06] p-3 space-y-2">
+        <div className="rounded-xl bg-pm-surface-2 border border-pm-border p-3 space-y-2">
           <div className="flex items-center justify-between text-[11px]">
-            <span className="text-white/85 font-medium">消除历史记录</span>
+            <span className="text-pm-text-1 font-medium">消除历史记录</span>
             <span className="text-[10px] text-pm-text-3">
               {repairStatus && repairStatus.count > 0
                 ? `已应用 ${repairStatus.count} 处无损修补`
@@ -644,35 +644,35 @@ export const AiCreativeTab: React.FC<AiCreativeTabProps> = ({
               type="button"
               disabled={!repairStatus?.canUndo || aiState.busy}
               onClick={() => onRepairAction('undo')}
-              className="h-7 rounded-lg bg-[#1D1D1D] hover:bg-[#333] disabled:opacity-35 border border-white/[0.08] text-[11px] text-pm-text-1 flex items-center justify-center gap-1"
+              className="h-7 rounded-lg bg-pm-surface-1 hover:bg-pm-hover disabled:opacity-35 border border-pm-border text-[11px] text-pm-text-1 flex items-center justify-center gap-1"
             >
-              <Undo2 className="w-3 h-3" />
+              <Undo2 className="w-3.5 h-3.5" />
               <span>撤销</span>
             </button>
             <button
               type="button"
               disabled={!repairStatus?.canRedo || aiState.busy}
               onClick={() => onRepairAction('redo')}
-              className="h-7 rounded-lg bg-[#1D1D1D] hover:bg-[#333] disabled:opacity-35 border border-white/[0.08] text-[11px] text-pm-text-1 flex items-center justify-center gap-1"
+              className="h-7 rounded-lg bg-pm-surface-1 hover:bg-pm-hover disabled:opacity-35 border border-pm-border text-[11px] text-pm-text-1 flex items-center justify-center gap-1"
             >
-              <Redo2 className="w-3 h-3" />
+              <Redo2 className="w-3.5 h-3.5" />
               <span>重做</span>
             </button>
             <button
               type="button"
               disabled={!repairStatus?.active || aiState.busy}
               onClick={() => onRepairAction('clear')}
-              className="h-7 rounded-lg bg-[#1D1D1D] hover:bg-[#333] disabled:opacity-35 border border-white/[0.08] text-[11px] text-pm-text-1 flex items-center justify-center gap-1"
+              className="h-7 rounded-lg bg-pm-surface-1 hover:bg-pm-hover disabled:opacity-35 border border-pm-border text-[11px] text-pm-text-1 flex items-center justify-center gap-1"
             >
-              <RotateCcw className="w-3 h-3" />
+              <RotateCcw className="w-3.5 h-3.5" />
               <span>清空</span>
             </button>
           </div>
         </div>
       </div>
 
-      {/* Transaction Footer: 取消退出 | 应用确定 */}
-      <div className="px-3 py-2.5 border-t border-white/[0.08] bg-[#1A1A1A] grid grid-cols-2 gap-2 shrink-0">
+      {/* Session Footer: 关闭返回 | 完成返回 */}
+      <div className="px-3 py-2.5 border-t border-pm-border bg-pm-surface-2 grid grid-cols-2 gap-2 shrink-0">
         <button
           type="button"
           disabled={aiState.busy}
@@ -680,9 +680,9 @@ export const AiCreativeTab: React.FC<AiCreativeTabProps> = ({
             onClearSelection();
             onCancelSession();
           }}
-          className="h-8 rounded-lg bg-[#272727] hover:bg-[#333] disabled:opacity-40 border border-white/10 text-xs text-pm-text-1 font-medium transition"
+          className="h-8 rounded-lg bg-pm-surface-3 hover:bg-pm-hover disabled:opacity-40 border border-pm-border-strong text-xs text-pm-text-1 font-medium transition"
         >
-          取消退出
+          关闭返回
         </button>
         <button
           type="button"
@@ -691,7 +691,7 @@ export const AiCreativeTab: React.FC<AiCreativeTabProps> = ({
           className="h-8 rounded-lg bg-pm-accent hover:bg-pm-accent-hover disabled:opacity-40 text-xs text-white font-semibold flex items-center justify-center gap-1 transition"
         >
           <Check className="w-3.5 h-3.5" />
-          <span>应用确定</span>
+          <span>完成返回</span>
         </button>
       </div>
     </div>

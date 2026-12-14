@@ -1,18 +1,21 @@
+import type { WarpGridRequest } from "../shared/renderProtocol";
+import type { ExportPhotoRequest } from "../shared/exportTypes";
+import type { SyncPrebakeRequest, PrepareProjectRequest, EffectPyramidRequest } from "../shared/tasks";
 import * as electron from 'electron';
 import { appLogger, traceOp } from './appLogger';
-import type { PrepareProjectRequest, SyncPrebakeRequest } from './backgroundCoordinator';
 import { exportQueue, type ExportJobInput } from './exportQueue';
 import { ensureBridge } from './nativeBridge';
-import type { GlobalHistogramRequest, RenderViewportRequest } from './renderProtocol';
+import type { GlobalHistogramRequest, RenderViewportRequest } from '../shared/renderProtocol';
 import { AppController, type LogEventPayload } from './controllers/AppController';
-import { BackgroundController, type EffectPyramidRequest } from './controllers/BackgroundController';
+import { BackgroundController } from './controllers/BackgroundController';
 import type { NativeBridge } from './controllers/ControllerPorts';
-import { ExportController, type ExportPhotoRequest } from './controllers/ExportController';
-import { PhotoController, type WarpGridRequest } from './controllers/PhotoController';
+import { ExportController } from './controllers/ExportController';
+import { PhotoController } from './controllers/PhotoController';
 import { ProjectController } from './controllers/ProjectController';
 import { RenderController, type RenderPreviewRequest, type RenderRegionRequest } from './controllers/RenderController';
-import type { LocalOverlayRequest } from './renderProtocol';
+import type { LocalOverlayRequest } from '../shared/renderProtocol';
 import { ToolsController } from './controllers/ToolsController';
+import { windowCloseCoordinator, type CloseConfirmResponse } from './windowCloseCoordinator';
 export { executeNativeViewportRender, executeNativeGlobalHistogram } from './controllers/renderAdapter';
 
 const { ipcMain, dialog, shell } = electron;
@@ -94,6 +97,7 @@ export function registerIpc() {
   ipcMain.handle('pm:profiles:removeDir', (_e, dir: string) => project.removeProfileDir(dir));
   ipcMain.handle('pm:profiles:importFiles', (_e, paths: string[]) => project.importProfileFiles(paths));
   ipcMain.handle('pm:profiles:setDcp', (_e, p: string | null, amount: number) => project.setDcp(p, amount));
+  ipcMain.handle('pm:profiles:evidence', (_e, p: string) => project.getDcpEvidence(p));
   ipcMain.handle('pm:readThumbnail', (_e, p: string, maxEdge: number) => photo.readThumbnail(p, maxEdge));
   ipcMain.handle('pm:projects:list', () => project.listProjects());
   ipcMain.handle('pm:projects:create', (_e, name: string) => project.createProject(name));
@@ -122,4 +126,13 @@ export function registerIpc() {
   ipcMain.handle('pm:dialog:pickFolderPhotos', () => app.pickFolderPhotos());
   ipcMain.handle('pm:dialog:openDcpFiles', () => app.openDcpFiles());
   ipcMain.handle('pm:dialog:pickFolder', (_e, defaultPath?: string) => app.pickFolder(defaultPath));
+  if (typeof ipcMain.on === 'function') {
+    ipcMain.on('pm:app:closeResponse', (_e, requestId: number, result: CloseConfirmResponse) => {
+      windowCloseCoordinator.handleCloseResponse(requestId, result);
+    });
+  }
+  ipcMain.handle('pm:dialog:unsavedClose', (event) => {
+    const win = BrowserWindow?.fromWebContents?.(event.sender) ?? BrowserWindow?.getFocusedWindow() ?? undefined;
+    return windowCloseCoordinator.promptUnsavedCloseDialog(win, dialog);
+  });
 }

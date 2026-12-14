@@ -17,27 +17,30 @@ impl Context {
         use StageId as S;
         match StageId::from_index(stage) {
             Some(
-                S::BlemishMultiHead
-                | S::Flw
+                S::Blemish
+                | S::BlemishMultiHead
                 | S::FaceSkinUnify
-                | S::Ttw
-                | S::Yzw
                 | S::Hyq
                 | S::Qyd
                 | S::Qwc
-                | S::Mow
-                | S::Czw
                 | S::Qhq
                 | S::Qhz
                 | S::Wg
                 | S::Lk
                 | S::Qyg
-                | S::Bbw
-                | S::Ljw
-                | S::Zzw
                 | S::MakeupRemoval
                 | S::Plump,
             ) => &self.heads,
+            Some(
+                S::Flw
+                | S::Ttw
+                | S::Yzw
+                | S::Mow
+                | S::Czw
+                | S::Bbw
+                | S::Ljw
+                | S::Zzw,
+            ) => self.wrinkle_head_rois(),
             Some(S::Yjfg) => Self::derive_from_slice(&self.eye_face_heads, &self.heads, 12, MaskMode::Standard),
             Some(S::Sypt) => Self::derive_from_slice(&self.sypt_heads, &self.heads, 3, MaskMode::UpperEyelidOnly),
             Some(S::Quzhi) => Self::derive_from_slice(&self.quzhi_heads, &self.heads, 3, MaskMode::StrictMole),
@@ -108,6 +111,32 @@ impl Context {
                     ..*r
                 })
                 .collect()
+        })
+    }
+
+    /// Training-aligned face ROI for dedicated facial wrinkle stages (`Flw/Ttw/Yzw/Mow/Czw/Bbw/Ljw/Zzw`).
+    /// Keeps face-skin height near the ~0.77-0.80 training framing (`1.26x` base, `1.30x` when warped)
+    /// instead of shrinking faces inside the wider `1.40x/1.55x` general head box.
+    fn wrinkle_head_rois(&self) -> &[Roi] {
+        self.wrinkle_heads.get_or_init(|| {
+            let exp = if self.warp_active { 1.30 } else { 1.26 };
+            let mut rois = Vec::new();
+            for slot in 0..4 {
+                let face_id = self.analysis.slot_faces.get(slot).copied().unwrap_or(-1);
+                if self.active_face.is_some_and(|id| id != face_id) {
+                    continue;
+                }
+                if let Some(rect) = self.project_raw_bound(slot, 1, exp) {
+                    rois.push(Roi {
+                        rect,
+                        slot,
+                        semantic: 3,
+                        iris: false,
+                        mode: MaskMode::Standard,
+                    });
+                }
+            }
+            rois
         })
     }
 

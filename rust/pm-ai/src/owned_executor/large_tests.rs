@@ -113,7 +113,7 @@ fn owned_executor_actual_body1024_native_contract() -> Result<()> {
     old_descriptor.slots[0].length = (old_values.len() as u64) * 4;
     old_descriptor.byte_len = old_descriptor.slots[0].length;
     let mut executor =
-        crate::body_parser::BodyParser::new(&s::path("body_parsing_v5_base.onnx")?)?;
+        crate::body_parser::BodyParser::new(&s::path(crate::body_parser::MODEL_FILENAME)?)?;
     let prepared_rejection = s::legacy_output(&mut executor, &t, &old_descriptor, &old_values)
         .err()
         .context("old512 prepared input reached ORT")?;
@@ -123,26 +123,26 @@ fn owned_executor_actual_body1024_native_contract() -> Result<()> {
     );
     drop(executor);
     let output = s::compare(
-        "actual-BodyParser-native-v5",
-        "body_parsing_v5_base.onnx",
+        "actual-BodyParser-native-lite-v3",
+        crate::body_parser::MODEL_FILENAME,
         input,
         crate::body_parser::BodyParser::new,
     )?;
     ensure!(
         output.descriptor().slots.len() == 2
-            && output.nchw(0)?.0 == [1, 29, 512, 384]
-            && output.nchw(1)?.0 == [1, 4, 512, 384],
-        "native body v5 semantic/task outputs differ"
+            && output.nchw(0)?.0 == [1, 29, 256, 192]
+            && output.nchw(1)?.0 == [1, 4, 256, 192],
+        "native body lite v3 semantic/task outputs differ"
     );
     s::write_json(
-        "body-old512-rejected-v5",
+        "body-old512-rejected-lite-v3",
         &json!({
-            "model": "BodyParser", "filename": "body_parsing_v5_base.onnx",
-            "manifest_model_identity": "body parsing v5 base",
-            "old_input_shape": [1,3,512,512], "native_input_shape": [1,3,1024,768],
+            "model": "BodyParser", "filename": crate::body_parser::MODEL_FILENAME,
+            "manifest_model_identity": "body parsing lite v3",
+            "old_input_shape": [1,3,512,512], "native_input_shape": [1,3,512,384],
             "native_outputs": [
-                {"slot": 0, "name": "semantic_logits", "shape": [1,29,512,384]},
-                {"slot": 1, "name": "task_logits", "shape": [1,4,512,384]}
+                {"slot": 0, "name": "semantic_logits", "shape": [1,29,256,192]},
+                {"slot": 1, "name": "task_logits", "shape": [1,4,256,192]}
             ],
             "error": format!("{rejection:#}"), "prepared_error": format!("{prepared_rejection:#}"),
             "inference_ran_for_old512": false,

@@ -1,5 +1,5 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
-import type { RenderViewportFrame, RenderViewportRequest } from '../../electron-src/renderProtocol';
+import type { RenderViewportFrame, RenderViewportRequest } from '../../shared/renderProtocol';
 import { nativeRequestPolicy } from '../../electron-src/renderScheduler';
 
 const mocks = vi.hoisted(() => ({

@@ -2,7 +2,7 @@ use super::*;
 use crate::retouch::model_pool::{AcquireSlotOutcome, PoolSlotLease, RetouchModelKey};
 use crate::runtime::GlobalGpuBudgetCoordinator;
 use pm_render_contract::gpu_budget::{
-    GpuAdmissionDecision, GpuConsumerKind, GpuPriority, GpuReservationLease, GpuReservationRequest,
+    GpuAdmissionDecision, GpuBudgetCoordinator, GpuConsumerKind, GpuPriority, GpuReservationLease, GpuReservationRequest,
 };
 
 pub(super) struct ModelRuntime {
@@ -22,12 +22,38 @@ pub(super) struct AcquiredModel {
 }
 
 impl ModelRuntime {
+    /// Reserve ONLY transient GPU workspace (`adds_model_session = false`) when reusing an
+    /// already-resident ORT session from `RetouchModelPool`, preventing slot #9 CPU fallback.
+    fn reserve_foreground_workspace_only(
+        &self,
+        preset: pm_ai::retouch_endpoint::RetouchPreset,
+    ) -> (bool, Option<GpuReservationLease>) {
+        let gpu = &self.gpu;
+        let workspace_bytes = preset.model_bytes().max(48 * 1024 * 1024);
+        match gpu.try_acquire(&GpuReservationRequest {
+            consumer: GpuConsumerKind::ModelLoad,
+            priority: GpuPriority::Foreground,
+            resident_bytes: 0,
+            verified_peak_workspace_bytes: Some(workspace_bytes),
+            fallback_workspace_bytes: 96 * 1024 * 1024,
+            adds_model_session: false,
+            allow_cpu_fallback: false,
+            label: format!("fg-ws:{}", preset.key()),
+        }) {
+            GpuAdmissionDecision::Granted { reservation_id } => {
+                (false, Some(GpuReservationLease::new(reservation_id, gpu.clone())))
+            }
+            GpuAdmissionDecision::DegradeToCpu { .. } => (true, None),
+            GpuAdmissionDecision::Rejected { .. } => (true, None),
+        }
+    }
+
     pub(super) fn new(session: &mut Session, _frame: &FrameExchange<'_>) -> Self {
         let gpu = session.cache_hub.gpu_coordinator();
         session.retouch_pool.ensure_reclaim_hook(&gpu);
         let device_uuid = gpu.device_key().canonical_uuid_or_key();
         let cpu = session.config.backend == crate::config::Backend::Cpu
-            || std::env::var_os("PM_AI_CPU").is_some();
+            || pm_ai::session::pm_ai_cpu_enabled();
         Self {
             gpu,
             cpu,
@@ -54,8 +80,8 @@ impl ModelRuntime {
     ) -> Result<AcquiredModel> {
         let i = stage.index();
         let preset = stage.spec.preset;
-        session.render_timings.stage_misses += 1;
-        session.detailed_timings.stage_misses += 1;
+        session.diagnostics.timings.stage_misses += 1;
+        session.diagnostics.detailed.stage_misses += 1;
         let started = Instant::now();
         session.configure_ai_runtime()?;
         session.tools.ai_remove.unload_heavy_models();
@@ -70,10 +96,8 @@ impl ModelRuntime {
             .dir
             .context("retouch models directory unavailable")?;
         let paths = pm_ai::model_paths::resolve_retouch_paths(dir, preset.key());
-        let (model_sha, ext_sha) = session
-            .cache_hub
-            .model_digests(&paths.model)
-            .unwrap_or(([0; 32], None));
+        let (model_sha, ext_sha) = session.retouch.last_model_digests[i]
+            .context("active retouch model identity unavailable")?;
         let resident_bytes = crate::retouch::model_pool::estimate_model_resident_bytes(preset);
         let tiling = if stage.spec.id.is_tiled() {
             "tiled"
@@ -102,20 +126,21 @@ impl ModelRuntime {
             true,
         );
         let mut fallback = false;
-        let (slot, slot_lease, workspace, cpu) = match session.retouch_pool.acquire_or_begin_load(
+        let (slot, slot_lease, workspace, cpu) = match session.retouch_pool.acquire_or_begin_load_checked(
             &key,
             Arc::clone(&session.retouch.models[i]),
             &self.gpu,
-        ) {
+            &|| session.cancel.check(),
+        )? {
             AcquireSlotOutcome::Hit { slot, lease, .. } => {
                 if self.cpu {
                     (slot, lease, None, true)
                 } else {
                     let (mut rejected, mut workspace) =
-                        session.reserve_foreground_workspace_only(preset);
+                        self.reserve_foreground_workspace_only(preset);
                     if rejected {
                         let _ = session.retouch_pool.unload_idle_models(&self.gpu);
-                        (rejected, workspace) = session.reserve_foreground_workspace_only(preset);
+                        (rejected, workspace) = self.reserve_foreground_workspace_only(preset);
                     }
                     if rejected {
                         drop(lease);
@@ -196,7 +221,7 @@ impl ModelRuntime {
             }
         };
         session.retouch.models[i] = Arc::clone(&slot);
-        session.detailed_timings.ort_load_ms += started.elapsed().as_secs_f64() * 1000.0;
+        session.diagnostics.detailed.ort_load_ms += started.elapsed().as_secs_f64() * 1000.0;
         Ok(AcquiredModel {
             slot,
             key,

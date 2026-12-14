@@ -22,11 +22,7 @@ impl Session {
                 cache_hub.spool_budget(),
             ));
         Ok(Self {
-            render_timings: RenderStageTimings::default(),
-            detailed_timings: DetailedRenderTimings::default(),
-            last_execution_contract: ExecutionContract::default(),
-            last_stage_records: Vec::new(),
-            lock_wait_ms: 0.0,
+            diagnostics: Default::default(),
             warmup: Default::default(),
             config,
             cache_hub,
@@ -96,7 +92,7 @@ impl Session {
 
     /// Supplied by the bridge after acquiring the Session lock.
     pub fn set_lock_wait_ms(&mut self, ms: f64) {
-        self.lock_wait_ms = ms;
+        self.diagnostics.lock_wait_ms = ms;
     }
 
     pub fn set_progress_handler(&mut self, handler: Option<ProgressHandler>) {
@@ -152,6 +148,7 @@ impl Session {
         self.engine = None;
         self.doc.clear();
         self.materials.close();
+        self.last_pyramid_digest = None;
         self.latest_recipe = None;
         self.decoded_cache.clear();
         self.sync.reset_all();
@@ -162,9 +159,7 @@ impl Session {
             .async_histogram
             .lock()
             .unwrap_or_else(|p| p.into_inner()) = None;
-        self.last_stage_records.clear();
-        self.last_execution_contract = ExecutionContract::default();
-        self.detailed_timings = DetailedRenderTimings::default();
+        self.diagnostics = Default::default();
     }
 
     /// Reclaim idle retouch models and GPU staging/texture pools on 30s worker idle or VRAM pressure.

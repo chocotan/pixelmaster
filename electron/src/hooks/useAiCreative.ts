@@ -42,8 +42,10 @@ export function useAiCreative({
   stateRef.current = aiCreativeState;
   const uiRef = useRef(editorUi);
   uiRef.current = editorUi;
+  const reqSeqRef = useRef(0);
 
   useEffect(() => {
+    reqSeqRef.current += 1;
     setAiCreativeState(createEmptyAiCreativeState());
     updateEditorUi({ aiPasserbyEditMask: false, aiPasserbyEraseBack: false });
   }, [activePhotoPath, updateEditorUi]);
@@ -56,12 +58,13 @@ export function useAiCreative({
       : 'none';
 
   const clearSelection = useCallback(() => {
+    reqSeqRef.current += 1;
     setAiCreativeState((prev) => ({
       ...createEmptyAiCreativeState(),
       passerbyScanned: prev.passerbyScanned,
       passerbyApplied: prev.passerbyApplied,
     }));
-    updateEditorUi({ aiPasserbyEditMask: false });
+    updateEditorUi({ aiPasserbyEditMask: false, aiPasserbyEraseBack: false });
     void runAiRemoveCmd({ action: 'clearSelection' });
   }, [runAiRemoveCmd, updateEditorUi]);
 
@@ -79,6 +82,7 @@ export function useAiCreative({
           ? st.hasMask || st.overlayDataUrl !== null || ui.aiSubjectProtectEnabled
           : st.hasMask || st.passerbyCandidates.length > 0;
       if (!hasAnything) return;
+      const seq = reqSeqRef.current;
       const res = await runAiRemoveCmd({
         action: 'previewMask',
         target,
@@ -89,6 +93,7 @@ export function useAiCreative({
         subjectProtect: overrides?.subjectProtect ?? currentSubjectProtect(),
         outerEdgeOptimize: overrides?.outerEdgeOptimize ?? ui.aiSubjectOuterEdgeOpt,
       });
+      if (seq !== reqSeqRef.current) return;
       if (res) {
         setAiCreativeState((prev) => ({
           ...prev,
@@ -123,6 +128,7 @@ export function useAiCreative({
   ]);
 
   const detectPassersby = useCallback(async () => {
+    const seq = ++reqSeqRef.current;
     updateEditorUi({ aiPasserbyEditMask: false, aiPasserbyEraseBack: false });
     setAiCreativeState((prev) => ({
       ...prev,
@@ -131,6 +137,7 @@ export function useAiCreative({
     }));
     try {
       const res = await runAiRemoveCmd({ action: 'detectPassersby' });
+      if (seq !== reqSeqRef.current) return;
       if (!res) {
         setAiCreativeState((prev) => ({ ...prev, busy: false, hint: null }));
         return;
@@ -158,12 +165,15 @@ export function useAiCreative({
         selectedPasserbyIds: initSelected,
       });
     } finally {
-      setAiCreativeState((prev) => ({ ...prev, busy: false }));
+      if (seq === reqSeqRef.current) {
+        setAiCreativeState((prev) => ({ ...prev, busy: false }));
+      }
     }
   }, [runAiRemoveCmd, updateEditorUi]);
 
   const selectMode = useCallback(
     (mode: AiCreativeSubMode) => {
+      reqSeqRef.current += 1;
       updateEditorUi({
         aiCreativeMode: mode,
         aiPasserbyEditMask: false,
@@ -171,15 +181,13 @@ export function useAiCreative({
       });
       setAiCreativeState(createEmptyAiCreativeState());
       void runAiRemoveCmd({ action: 'clearSelection' });
-      if (mode === 'passerby') {
-        void detectPassersby();
-      }
     },
-    [updateEditorUi, runAiRemoveCmd, detectPassersby],
+    [updateEditorUi, runAiRemoveCmd],
   );
 
   const addObjectPoint = useCallback(
     async (nx: number, ny: number, positive: boolean) => {
+      const seq = ++reqSeqRef.current;
       const nextPts = [...stateRef.current.objectPoints, { x: nx, y: ny, positive }];
       // Preserve prior bounding box so +/- refinement points refine inside the box instead of losing it!
       const preservedBox = stateRef.current.objectBox;
@@ -198,6 +206,7 @@ export function useAiCreative({
           subjectProtect: currentSubjectProtect(),
           outerEdgeOptimize: uiRef.current.aiSubjectOuterEdgeOpt,
         });
+        if (seq !== reqSeqRef.current) return;
         if (res) {
           setAiCreativeState((prev) => ({
             ...prev,
@@ -209,9 +218,13 @@ export function useAiCreative({
               ? '已吸附目标边缘；可继续左键加选、右键排除，或切换到画笔精修'
               : '已排除误选区域；点击「开始消除」执行无痕擦除',
           }));
+        } else {
+          setAiCreativeState((prev) => ({ ...prev, busy: false, hint: null }));
         }
       } finally {
-        setAiCreativeState((prev) => ({ ...prev, busy: false }));
+        if (seq === reqSeqRef.current) {
+          setAiCreativeState((prev) => ({ ...prev, busy: false }));
+        }
       }
     },
     [runAiRemoveCmd],
@@ -219,6 +232,7 @@ export function useAiCreative({
 
   const selectObjectBox = useCallback(
     async (box: [number, number, number, number]) => {
+      const seq = ++reqSeqRef.current;
       setAiCreativeState((prev) => ({
         ...prev,
         busy: true,
@@ -235,6 +249,7 @@ export function useAiCreative({
           subjectProtect: currentSubjectProtect(),
           outerEdgeOptimize: uiRef.current.aiSubjectOuterEdgeOpt,
         });
+        if (seq !== reqSeqRef.current) return;
         if (res) {
           setAiCreativeState((prev) => ({
             ...prev,
@@ -244,15 +259,20 @@ export function useAiCreative({
             objectIou: typeof res.iou === 'number' ? res.iou : prev.objectIou,
             hint: '已框选吸附目标边缘；可左/右键微调选区，或点击「开始消除」',
           }));
+        } else {
+          setAiCreativeState((prev) => ({ ...prev, busy: false, hint: null }));
         }
       } finally {
-        setAiCreativeState((prev) => ({ ...prev, busy: false }));
+        if (seq === reqSeqRef.current) {
+          setAiCreativeState((prev) => ({ ...prev, busy: false }));
+        }
       }
     },
     [runAiRemoveCmd],
   );
 
   const eraseObject = useCallback(async () => {
+    const seq = ++reqSeqRef.current;
     const ui = uiRef.current;
     setAiCreativeState((prev) => ({
       ...prev,
@@ -271,20 +291,26 @@ export function useAiCreative({
         subjectProtect: currentSubjectProtect(),
         outerEdgeOptimize: ui.aiSubjectOuterEdgeOpt,
       });
+      if (seq !== reqSeqRef.current) return;
       if (res) {
         setAiCreativeState({
           ...createEmptyAiCreativeState(),
           hint: '已无痕消除杂物（支持撤销或继续涂抹/点选）',
         });
+      } else {
+        setAiCreativeState((prev) => ({ ...prev, busy: false, hint: null }));
       }
     } finally {
-      setAiCreativeState((prev) => ({ ...prev, busy: false }));
+      if (seq === reqSeqRef.current) {
+        setAiCreativeState((prev) => ({ ...prev, busy: false }));
+      }
     }
   }, [runAiRemoveCmd]);
 
   const brushMaskStroke = useCallback(
     async (points: Array<[number, number]>, add: boolean) => {
       if (points.length === 0) return;
+      const seq = reqSeqRef.current;
       const ui = uiRef.current;
       const target = ui.aiCreativeMode;
       const sizePx = target === 'object' ? ui.aiBrushSize : ui.aiPasserbyBrushSize;
@@ -300,6 +326,7 @@ export function useAiCreative({
         subjectProtect: currentSubjectProtect(),
         outerEdgeOptimize: ui.aiSubjectOuterEdgeOpt,
       });
+      if (seq !== reqSeqRef.current) return;
       if (res) {
         const hasMask = Boolean(res.hasMask);
         setAiCreativeState((prev) => ({
@@ -323,6 +350,7 @@ export function useAiCreative({
   );
 
   const invertMask = useCallback(async () => {
+    const seq = reqSeqRef.current;
     const ui = uiRef.current;
     const target = ui.aiCreativeMode;
     const res = await runAiRemoveCmd({
@@ -333,6 +361,7 @@ export function useAiCreative({
       subjectProtect: currentSubjectProtect(),
       outerEdgeOptimize: ui.aiSubjectOuterEdgeOpt,
     });
+    if (seq !== reqSeqRef.current) return;
     if (res) {
       setAiCreativeState((prev) => ({
         ...prev,
@@ -344,8 +373,10 @@ export function useAiCreative({
   }, [runAiRemoveCmd]);
 
   const clearTargetMask = useCallback(async () => {
+    const seq = ++reqSeqRef.current;
     const target = uiRef.current.aiCreativeMode;
     await runAiRemoveCmd({ action: 'clearMask', target });
+    if (seq !== reqSeqRef.current) return;
     if (target === 'object') {
       setAiCreativeState((prev) => ({
         ...prev,
@@ -377,13 +408,14 @@ export function useAiCreative({
 
   const togglePasserby = useCallback(
     async (id: number) => {
+      const seq = reqSeqRef.current;
       const cur = stateRef.current.selectedPasserbyIds;
       const total = stateRef.current.passerbyCandidates.length;
       const next = cur.includes(id) ? cur.filter((x) => x !== id) : [...cur, id];
       setAiCreativeState((prev) => ({
         ...prev,
         selectedPasserbyIds: next,
-        hasMask: next.length > 0 || prev.hasMask,
+        hasMask: next.length > 0,
         hint: formatPasserbyHint(total, next.length),
       }));
       const res = await runAiRemoveCmd({
@@ -391,10 +423,12 @@ export function useAiCreative({
         candidateIds: next,
         dilatePx: uiRef.current.aiPasserbyDilatePx,
       });
-      if (res && typeof res.overlayDataUrl === 'string') {
+      if (seq !== reqSeqRef.current) return;
+      if (res) {
         setAiCreativeState((prev) => ({
           ...prev,
-          overlayDataUrl: res.overlayDataUrl as string,
+          overlayDataUrl: typeof res.overlayDataUrl === 'string' ? res.overlayDataUrl : null,
+          hasMask: typeof res.hasMask === 'boolean' ? res.hasMask : next.length > 0,
         }));
       }
     },
@@ -403,6 +437,7 @@ export function useAiCreative({
 
   const selectAllPassersby = useCallback(
     async (selectAll: boolean) => {
+      const seq = reqSeqRef.current;
       const total = stateRef.current.passerbyCandidates.length;
       const next = selectAll ? stateRef.current.passerbyCandidates.map((c) => c.id) : [];
       setAiCreativeState((prev) => ({
@@ -416,10 +451,12 @@ export function useAiCreative({
         candidateIds: next,
         dilatePx: uiRef.current.aiPasserbyDilatePx,
       });
-      if (res && typeof res.overlayDataUrl === 'string') {
+      if (seq !== reqSeqRef.current) return;
+      if (res) {
         setAiCreativeState((prev) => ({
           ...prev,
-          overlayDataUrl: res.overlayDataUrl as string,
+          overlayDataUrl: typeof res.overlayDataUrl === 'string' ? res.overlayDataUrl : null,
+          hasMask: typeof res.hasMask === 'boolean' ? res.hasMask : next.length > 0,
         }));
       }
     },
@@ -429,6 +466,7 @@ export function useAiCreative({
   const erasePassersby = useCallback(async () => {
     const ids = stateRef.current.selectedPasserbyIds;
     if (ids.length === 0 && !stateRef.current.hasMask) return;
+    const seq = ++reqSeqRef.current;
     const ui = uiRef.current;
     updateEditorUi({ aiPasserbyEditMask: false });
     setAiCreativeState((prev) => ({
@@ -446,6 +484,7 @@ export function useAiCreative({
         dilatePx: ui.aiPasserbyDilatePx,
         featherPx: ui.aiPasserbyFeatherPx,
       });
+      if (seq !== reqSeqRef.current) return;
       if (res) {
         setAiCreativeState({
           ...createEmptyAiCreativeState(),
@@ -453,9 +492,13 @@ export function useAiCreative({
           passerbyApplied: true,
           hint: '路人已无痕祛除！如需还原局部细节可开启「蒙版精修」擦回原图',
         });
+      } else {
+        setAiCreativeState((prev) => ({ ...prev, busy: false, hint: null }));
       }
     } finally {
-      setAiCreativeState((prev) => ({ ...prev, busy: false }));
+      if (seq === reqSeqRef.current) {
+        setAiCreativeState((prev) => ({ ...prev, busy: false }));
+      }
     }
   }, [runAiRemoveCmd, updateEditorUi]);
 

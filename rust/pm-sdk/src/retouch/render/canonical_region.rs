@@ -23,13 +23,35 @@ impl Session {
         native_params: AdjustParams,
         interactive: bool,
         full_extent: [u32; 2],
+        rect: [u32; 4],
+    ) -> Result<Frame> {
+        self.render_canonical_retouch_region_on_canvas(
+            recipe,
+            params,
+            native_params,
+            interactive,
+            full_extent,
+            full_extent,
+            rect,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn render_canonical_retouch_region_on_canvas(
+        &mut self,
+        recipe: &Recipe,
+        params: &AdjustParams,
+        native_params: AdjustParams,
+        interactive: bool,
+        full_extent: [u32; 2],
+        display_canvas: [u32; 2],
         [x, y, width, height]: [u32; 4],
     ) -> Result<Frame> {
         anyhow::ensure!(
             width > 0 && height > 0
-                && x.checked_add(width).is_some_and(|end| end <= full_extent[0])
-                && y.checked_add(height).is_some_and(|end| end <= full_extent[1]),
-            "retouch display region exceeds full canvas"
+                && x.checked_add(width).is_some_and(|end| end <= display_canvas[0])
+                && y.checked_add(height).is_some_and(|end| end <= display_canvas[1]),
+            "retouch display region exceeds display canvas"
         );
         let canonical_extent = preview_extent(full_extent[0], full_extent[1]);
         // The regular Preview path validates upstream/quality/coverage and reuses its GPU composer.
@@ -45,7 +67,20 @@ impl Session {
             engine.render_preview_rgba(canonical_extent.0, canonical_extent.1, &hp)
         })?;
         let source = run_with_renderer_retry(self, &hp, |engine| {
-            render_base_region(engine, x, y, width, height, &hp)
+            if display_canvas == full_extent {
+                render_base_region(engine, x, y, width, height, &hp)
+            } else {
+                base::render_base_scaled_region(
+                    engine,
+                    display_canvas[0],
+                    display_canvas[1],
+                    x,
+                    y,
+                    width,
+                    height,
+                    &hp,
+                )
+            }
         })?;
         self.cancel.check()?;
         anyhow::ensure!(
@@ -53,12 +88,24 @@ impl Session {
                 && (source.width, source.height) == (width, height),
             "retouch region source/reference extent mismatch"
         );
-        let mut output = gpu_compose::project_region_residual(
-            &reference.rgba, &canonical, source, full_extent, [x, y],
+        let strengths = degrees_with_dir(params, self.config.retouch_models_dir.as_deref());
+        let preview_cache = self.retouch.caches[View::Preview.slot()].as_ref();
+        let hd_details = preview_cache
+            .map(|c| gpu_compose::high_res_roi_details(c, &strengths))
+            .unwrap_or_default();
+        let l1_base_rgba = preview_cache.map(|c| c.base.rgba.as_slice());
+        let mut output = gpu_compose::project_region_residual_with_hd_rois(
+            &reference.rgba,
+            l1_base_rgba,
+            &canonical,
+            source,
+            display_canvas,
+            [x, y],
+            &hd_details,
         )?;
         self.cancel.check()?;
-        output.gpu_ms = self.render_timings.backend_wall_ms;
-        self.render_timings.cache_status = "canonical_region_material".into();
+        output.gpu_ms = self.diagnostics.timings.backend_wall_ms;
+        self.diagnostics.timings.cache_status = "canonical_region_material".into();
         Ok(output)
     }
 }

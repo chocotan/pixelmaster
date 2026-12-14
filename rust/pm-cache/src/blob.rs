@@ -1,7 +1,7 @@
 //! `PMCBLOB1` immutable container format with 4 MiB independent Zstd level-1 chunks,
 //! per-chunk + full-payload SHA-256 verification, bounded header parsing, and atomic writes.
 
-use anyhow::{bail, ensure, Context, Result};
+use anyhow::{ensure, Context, Result};
 use sha2::{Digest, Sha256};
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
@@ -373,17 +373,28 @@ pub fn read_blob_from_locked_file_with_check(
         .context("header bounds overflow")?;
     ensure!(header_end <= file_len, "blob truncated before chunk payloads");
 
+    // One page covers 4 GiB at the default chunk size. Tiny chunks must not force an
+    // allocation proportional to an untrusted directory, even for a sparse file.
+    const PAGE: usize = 1024;
+    let count = chunk_count as usize;
+    let mut entries = Vec::with_capacity(count.min(PAGE));
+    let mut reader = std::io::BufReader::new(file);
+    let mut max_compressed = 0;
     let mut raw_sum = 0u64;
     let mut comp_sum = 0u64;
-    for _ in 0..chunk_count {
+    for idx in 0..count {
         check()?;
-        let meta = read_chunk_meta(file, chunk_size)?;
+        let meta = read_chunk_meta(&mut reader, chunk_size)?;
         raw_sum = raw_sum
             .checked_add(meta.raw_len as u64)
             .context("chunk raw sum overflow")?;
         comp_sum = comp_sum
             .checked_add(meta.compressed_len as u64)
             .context("chunk compressed sum overflow")?;
+        max_compressed = max_compressed.max(meta.compressed_len as usize);
+        if idx < PAGE {
+            entries.push(meta);
+        }
     }
     ensure!(raw_sum == logical_len, "chunk raw sum != logical_len");
     ensure!(
@@ -391,38 +402,48 @@ pub fn read_blob_from_locked_file_with_check(
         "blob compressed payload bounds mismatch"
     );
 
+    check()?;
     let payload_cap = usize::try_from(logical_len).context("payload exceeds address space")?;
     let mut payload = Vec::new();
     payload.try_reserve_exact(payload_cap).context("allocate verified blob payload")?;
     let mut decompressor = zstd::bulk::Decompressor::new()
         .context("create zstd chunk decompressor")?;
+    let mut compressed = vec![0u8; max_compressed];
+    let mut digest = Sha256::new();
     let mut payload_offset = header_end;
-    for idx in 0..chunk_count {
+    for idx in 0..count {
         check()?;
-        file.seek(SeekFrom::Start(FIXED_HEADER_BYTES as u64 + 32 + manifest_len as u64 + idx as u64 * CHUNK_ENTRY_BYTES as u64))?;
-        let meta = read_chunk_meta(file, chunk_size)?;
-        file.seek(SeekFrom::Start(payload_offset))?;
-        let mut comp = vec![0u8; meta.compressed_len as usize];
-        file.read_exact(&mut comp)
+        if idx != 0 && idx % PAGE == 0 {
+            reader.seek(SeekFrom::Start(header_end - table_bytes + idx as u64 * CHUNK_ENTRY_BYTES as u64))?;
+            entries.clear();
+            for _ in 0..PAGE.min(count - idx) {
+                check()?;
+                entries.push(read_chunk_meta(&mut reader, chunk_size)?);
+            }
+            reader.seek(SeekFrom::Start(payload_offset))?;
+        }
+        let meta = &entries[idx % PAGE];
+        let comp = compressed.get_mut(..meta.compressed_len as usize).context("chunk size changed")?;
+        reader.read_exact(comp)
             .with_context(|| format!("truncated compressed chunk {idx}"))?;
         check()?;
-        let raw = decompressor.decompress(&comp, meta.raw_len as usize)
+        let start = payload.len();
+        let len = meta.raw_len as usize;
+        ensure!(len <= payload_cap - start, "chunk exceeds logical length");
+        payload.resize(start + len, 0);
+        let raw = &mut payload[start..];
+        let written = decompressor.decompress_to_buffer(comp, raw)
             .with_context(|| format!("zstd decompress failed on chunk {idx}"))?;
-        ensure!(
-            raw.len() == meta.raw_len as usize,
-            "decompressed chunk {idx} length mismatch"
-        );
-        ensure!(
-            sha256_bytes(&raw) == meta.raw_sha256,
-            "chunk {idx} sha256 mismatch"
-        );
-        payload.extend_from_slice(&raw);
+        ensure!(written == len, "decompressed chunk {idx} length mismatch");
+        check()?;
+        ensure!(sha256_bytes(raw) == meta.raw_sha256, "chunk {idx} sha256 mismatch");
+        check()?;
+        digest.update(raw);
         payload_offset += meta.compressed_len as u64;
     }
-
-    if sha256_bytes_with_check(&payload, check)? != logical_sha256 {
-        bail!("blob full payload sha256 mismatch");
-    }
+    check()?;
+    ensure!(payload.len() == payload_cap && payload_offset == file_len, "blob payload bounds mismatch");
+    ensure!(<[u8; 32]>::from(digest.finalize()) == logical_sha256, "blob full payload sha256 mismatch");
 
     Ok(DecodedBlob {
         manifest_bytes,
@@ -431,7 +452,7 @@ pub fn read_blob_from_locked_file_with_check(
     })
 }
 
-fn read_chunk_meta(file: &mut File, chunk_size: u32) -> Result<ChunkMeta> {
+fn read_chunk_meta(file: &mut impl Read, chunk_size: u32) -> Result<ChunkMeta> {
     let mut entry = [0u8; CHUNK_ENTRY_BYTES];
     file.read_exact(&mut entry)?;
     let meta = ChunkMeta {
@@ -444,16 +465,6 @@ fn read_chunk_meta(file: &mut File, chunk_size: u32) -> Result<ChunkMeta> {
         && meta.compressed_len as usize <= zstd::zstd_safe::compress_bound(meta.raw_len as usize),
         "invalid chunk compressed_len {} for raw_len {}", meta.compressed_len, meta.raw_len);
     Ok(meta)
-}
-
-fn sha256_bytes_with_check(data: &[u8], check: &dyn Fn() -> Result<()>) -> Result<[u8; 32]> {
-    let mut hasher = Sha256::new();
-    for chunk in data.chunks(DEFAULT_CHUNK_BYTES as usize) {
-        check()?;
-        hasher.update(chunk);
-    }
-    check()?;
-    Ok(hasher.finalize().into())
 }
 
 pub fn fsync_dir(dir: &Path) -> Result<()> {

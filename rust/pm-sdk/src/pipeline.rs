@@ -3,11 +3,31 @@ use super::*;
 #[path = "raw_owned/mod.rs"]
 pub(crate) mod raw_owned;
 
+pub(crate) fn uses_wgpu_backend(session: &Session) -> bool {
+    session.engine.as_ref().is_some_and(|engine| engine.backend_identity().backend.starts_with("wgpu-"))
+}
+
+/// WGPU receives native controls only; the SDK composes model stages and overlays separately.
 pub(crate) fn backend_params(session: &Session, params: &AdjustParams) -> AdjustParams {
-    #[cfg(feature = "wgpu-backend")]
-    if session.uses_bounded_export() { return crate::bounded_export::backend_params(params); }
-    let _ = session;
-    *params
+    if !cfg!(feature = "wgpu-backend") || !uses_wgpu_backend(session) {
+        return *params;
+    }
+    let d = AdjustParams::default();
+    let params = retouch::without_retouch_model_params(*params, false, false, false, false);
+    AdjustParams {
+        hair_color_preset: d.hair_color_preset, hair_color_amount: d.hair_color_amount,
+        eyelight_preset: d.eyelight_preset, eyelight_amount: d.eyelight_amount,
+        eyelight_left: d.eyelight_left, eyelight_right: d.eyelight_right,
+        eyelight_rotation: d.eyelight_rotation, eyelight_offset_x: d.eyelight_offset_x,
+        eyelight_offset_y: d.eyelight_offset_y, eyelight_flip: d.eyelight_flip,
+        skin_picker_amount: d.skin_picker_amount, skin_picker_r: d.skin_picker_r,
+        skin_picker_g: d.skin_picker_g, skin_picker_b: d.skin_picker_b,
+        makeup_lip_color: d.makeup_lip_color, makeup_lip_amount: d.makeup_lip_amount,
+        makeup_blush_color: d.makeup_blush_color, makeup_blush_amount: d.makeup_blush_amount,
+        makeup_contact_preset: d.makeup_contact_preset, makeup_contact_amount: d.makeup_contact_amount,
+        makeup_theme: d.makeup_theme, makeup_theme_amount: d.makeup_theme_amount,
+        ..params
+    }
 }
 
 pub(crate) fn ensure_denoise_prepared(
@@ -34,11 +54,7 @@ fn ensure_denoise_prepared_inner(
 ) -> anyhow::Result<()> {
     let _lease = guard.cancel.enter(None)?;
     #[cfg(feature = "wgpu-backend")]
-    if guard
-        .engine
-        .as_ref()
-        .is_some_and(|engine| engine.backend_identity().backend.starts_with("wgpu-"))
-    {
+    if uses_wgpu_backend(guard) {
         return raw_owned::ensure(guard, params);
     }
     if params.ai_denoise_amount <= 0.0 {
@@ -175,7 +191,8 @@ pub(crate) fn run_with_renderer_retry<T>(
 }
 
 pub(crate) fn record_backend_timings(session:&mut Session,elapsed:f64,readback:Option<f64>) {
-    let timings=&mut session.render_timings;
+    let is_wgpu = uses_wgpu_backend(session);
+    let timings=&mut session.diagnostics.timings;
     timings.backend_wall_ms+=elapsed;
     if let Some(engine)=&session.engine {
         timings.device_name=Some(engine.backend_identity().name.clone());
@@ -184,7 +201,7 @@ pub(crate) fn record_backend_timings(session:&mut Session,elapsed:f64,readback:O
             timings.gpu_dispatches = Some(timings.gpu_dispatches.unwrap_or(0) + dispatches);
             timings.gpu_dirty_mask = Some(timings.gpu_dirty_mask.unwrap_or(0) | dirty);
         }
-        if engine.backend_identity().backend.starts_with("wgpu-") {
+        if is_wgpu {
             if let Some(readback)=readback {
                 timings.wgpu_ms=Some(timings.wgpu_ms.unwrap_or(0.)+(elapsed-readback).max(0.));
                 timings.readback_ms=Some(timings.readback_ms.unwrap_or(0.)+readback);

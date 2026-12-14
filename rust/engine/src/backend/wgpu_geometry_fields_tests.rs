@@ -1,12 +1,12 @@
 //! Prevent the explicit ownership table from drifting away from the real SDK producer.
 #[test]
 fn sdk_liquify_fields_have_explicit_sidecar_ownership() {
-    let sdk = include_str!("../../../pm-sdk/src/masks.rs");
+    let sdk = include_str!("../../../pm-sdk/src/masks/warp.rs");
     let body = sdk
-        .split("pub fn liquify_params_from_adjust")
+        .split("fn liquify_params_from_adjust(")
         .nth(1)
         .unwrap()
-        .split("\n#[allow(dead_code)]")
+        .split("\n}")
         .next()
         .unwrap();
     let mut expected = std::collections::BTreeSet::new();

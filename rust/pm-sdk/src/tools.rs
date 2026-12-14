@@ -112,7 +112,11 @@ impl Session {
             .filter(|s| !s.trim().is_empty())
             .map(serde_json::from_str)
             .transpose()?;
-        let next_mask_digest = if doc.slots.iter().all(|s| s.components.is_empty()) {
+        let next_mask_digest = if doc
+            .slots
+            .iter()
+            .all(|s| s.components.is_empty() && !s.invert)
+        {
             [0u8; 32]
         } else {
             let encoded = serde_json::to_vec(&(&doc, &crop))?;
@@ -364,6 +368,7 @@ impl Session {
         let cmd: Cmd = serde_json::from_str(json).context("parse liquify command")?;
         let mut exported_state: Option<Option<String>> = None;
         let mut warning: Option<String> = None;
+        let mut applied: Option<bool> = None;
         match cmd {
             Cmd::BeginSession { crop } => {
                 if let Some(c) = crop {
@@ -428,10 +433,10 @@ impl Session {
             Cmd::ClearFreeze => self.tools.liquify.clear_freeze(),
             Cmd::ScaleWarp { factor } => self.tools.liquify.scale_warp(factor),
             Cmd::Undo => {
-                self.tools.liquify.undo();
+                applied = Some(self.tools.liquify.undo());
             }
             Cmd::Redo => {
-                self.tools.liquify.redo();
+                applied = Some(self.tools.liquify.redo());
             }
             Cmd::Reset => self.tools.liquify.clear(),
             Cmd::ExportState => {
@@ -453,11 +458,16 @@ impl Session {
             "hasFreeze": self.tools.liquify.has_freeze_mask(),
             "canUndo": self.tools.liquify.can_undo(),
             "canRedo": self.tools.liquify.can_redo(),
+            "undoDepth": self.tools.liquify.undo_depth(),
+            "redoDepth": self.tools.liquify.redo_depth(),
             "revision": self.tools.liquify.revision(),
             "width": fw,
             "height": fh,
             "pinEdges": self.tools.liquify.pin_edges(),
         });
+        if let Some(v) = applied {
+            payload["applied"] = serde_json::Value::Bool(v);
+        }
         if let Some(st) = exported_state {
             payload["state"] = serde_json::to_value(st)?;
         }
@@ -526,6 +536,7 @@ impl Session {
         }
         let cmd: Cmd = serde_json::from_str(json).context("parse repair command")?;
         let mut exported_state: Option<Option<String>> = None;
+        let mut applied: Option<bool> = None;
         match cmd {
             Cmd::AddStroke { stroke, crop } => {
                 if let Some(c) = crop {
@@ -543,10 +554,10 @@ impl Session {
                 self.tools.repair.push_stroke(stroke, ref_slice);
             }
             Cmd::Undo => {
-                self.tools.repair.undo();
+                applied = Some(self.tools.repair.undo());
             }
             Cmd::Redo => {
-                self.tools.repair.redo();
+                applied = Some(self.tools.repair.redo());
             }
             Cmd::Clear => {
                 self.tools.repair.clear();
@@ -564,12 +575,51 @@ impl Session {
             "count": self.tools.repair.count(),
             "canUndo": self.tools.repair.can_undo(),
             "canRedo": self.tools.repair.can_redo(),
+            "undoDepth": self.tools.repair.undo_depth(),
+            "redoDepth": self.tools.repair.redo_depth(),
             "revision": self.tools.repair.revision(),
         });
+        if let Some(v) = applied {
+            payload["applied"] = serde_json::Value::Bool(v);
+        }
         if let Some(st) = exported_state {
             payload["state"] = serde_json::to_value(st)?;
         }
         Ok(payload.to_string())
+    }
+
+    /// Zero-render mask dimensions matching `current_rgb_for_ai_remove()` (max edge 1536),
+    /// used by mask editing/preview commands so brushing or dragging dilation never triggers a GPU render.
+    fn ai_remove_mask_dimensions(&self) -> Result<(u32, u32)> {
+        let (cw, ch) = self.cropped_source_dimensions(None)?;
+        let scale = (1536.0f64 / cw.max(ch).max(1) as f64).min(1.0);
+        let pw = ((cw as f64 * scale).round() as u32).max(16);
+        let ph = ((ch as f64 * scale).round() as u32).max(16);
+        Ok((pw, ph))
+    }
+
+    fn ai_remove_protect_mask(
+        &self,
+        w: u32,
+        h: u32,
+        subject_protect: Option<&str>,
+        outer_edge_optimize: Option<bool>,
+    ) -> Option<image::GrayImage> {
+        let crop = self.active_crop(None);
+        let mut params = self
+            .latest_recipe
+            .as_deref()
+            .map(|r| r.params.clone())
+            .unwrap_or_default();
+        params.crop = crop;
+        ai_remove::build_subject_protect_mask(
+            self.doc.analysis.as_deref(),
+            Some(&params),
+            w,
+            h,
+            ai_remove::SubjectProtectMode::parse(subject_protect),
+            outer_edge_optimize.unwrap_or(true),
+        )
     }
 
     /// Build a current-state sRGB image (including prior repair strokes & AI erasures)
@@ -728,12 +778,11 @@ impl Session {
                 let photo_path = self.doc.path.clone().context("no photo loaded")?;
                 let repair_rev = self.tools.repair.revision();
                 let rgb = self.current_rgb_for_ai_remove()?;
-                let protect = ai_remove::build_subject_protect_mask(
-                    self.doc.analysis.as_deref(),
+                let protect = self.ai_remove_protect_mask(
                     rgb.width(),
                     rgb.height(),
-                    ai_remove::SubjectProtectMode::parse(subject_protect.as_deref()),
-                    outer_edge_optimize.unwrap_or(true),
+                    subject_protect.as_deref(),
+                    outer_edge_optimize,
                 );
                 let res = self.tools.ai_remove.segment_object(
                     &models_dir,
@@ -757,18 +806,17 @@ impl Session {
                 subject_protect,
                 outer_edge_optimize,
             } => {
-                let rgb = self.current_rgb_for_ai_remove()?;
-                let protect = ai_remove::build_subject_protect_mask(
-                    self.doc.analysis.as_deref(),
-                    rgb.width(),
-                    rgb.height(),
-                    ai_remove::SubjectProtectMode::parse(subject_protect.as_deref()),
-                    outer_edge_optimize.unwrap_or(true),
+                let (mw, mh) = self.ai_remove_mask_dimensions()?;
+                let protect = self.ai_remove_protect_mask(
+                    mw,
+                    mh,
+                    subject_protect.as_deref(),
+                    outer_edge_optimize,
                 );
                 let res = self.tools.ai_remove.brush_mask_stroke(
                     ai_remove::MaskTarget::parse(target.as_deref()),
-                    rgb.width(),
-                    rgb.height(),
+                    mw,
+                    mh,
                     &points,
                     radius,
                     add,
@@ -785,18 +833,17 @@ impl Session {
                 subject_protect,
                 outer_edge_optimize,
             } => {
-                let rgb = self.current_rgb_for_ai_remove()?;
-                let protect = ai_remove::build_subject_protect_mask(
-                    self.doc.analysis.as_deref(),
-                    rgb.width(),
-                    rgb.height(),
-                    ai_remove::SubjectProtectMode::parse(subject_protect.as_deref()),
-                    outer_edge_optimize.unwrap_or(true),
+                let (mw, mh) = self.ai_remove_mask_dimensions()?;
+                let protect = self.ai_remove_protect_mask(
+                    mw,
+                    mh,
+                    subject_protect.as_deref(),
+                    outer_edge_optimize,
                 );
                 let res = self.tools.ai_remove.invert_mask(
                     ai_remove::MaskTarget::parse(target.as_deref()),
-                    rgb.width(),
-                    rgb.height(),
+                    mw,
+                    mh,
                     &candidate_ids,
                     dilate_px.unwrap_or(14),
                     protect.as_ref(),
@@ -817,18 +864,17 @@ impl Session {
                 subject_protect,
                 outer_edge_optimize,
             } => {
-                let rgb = self.current_rgb_for_ai_remove()?;
-                let protect = ai_remove::build_subject_protect_mask(
-                    self.doc.analysis.as_deref(),
-                    rgb.width(),
-                    rgb.height(),
-                    ai_remove::SubjectProtectMode::parse(subject_protect.as_deref()),
-                    outer_edge_optimize.unwrap_or(true),
+                let (mw, mh) = self.ai_remove_mask_dimensions()?;
+                let protect = self.ai_remove_protect_mask(
+                    mw,
+                    mh,
+                    subject_protect.as_deref(),
+                    outer_edge_optimize,
                 );
                 let res = self.tools.ai_remove.preview_mask(
                     ai_remove::MaskTarget::parse(target.as_deref()),
-                    rgb.width(),
-                    rgb.height(),
+                    mw,
+                    mh,
                     &candidate_ids,
                     dilate_px.unwrap_or(14),
                     protect.as_ref(),
@@ -846,12 +892,11 @@ impl Session {
                 self.retouch.trim_resident_sessions(2);
                 let models_dir = self.config.models()?.to_path_buf();
                 let rgb = self.current_rgb_for_ai_remove()?;
-                let protect = ai_remove::build_subject_protect_mask(
-                    self.doc.analysis.as_deref(),
+                let protect = self.ai_remove_protect_mask(
                     rgb.width(),
                     rgb.height(),
-                    ai_remove::SubjectProtectMode::parse(subject_protect.as_deref()),
-                    outer_edge_optimize.unwrap_or(true),
+                    subject_protect.as_deref(),
+                    outer_edge_optimize,
                 );
                 let engine_mode = match engine.as_deref() {
                     Some("fast") => pm_ai::inpaint::InpaintEngine::Fast,
@@ -893,6 +938,15 @@ impl Session {
                     .analysis
                     .as_ref()
                     .map(|a| (a.source_width, a.source_height));
+                let crop_frame = self.sync.last_params.as_ref().and_then(|p| {
+                    if p.crop == pm_engine::crop::CropSettings::default() {
+                        return None;
+                    }
+                    let (sw, sh) = ai_src_size.or_else(|| self.doc.source_dimensions().ok())?;
+                    p.crop
+                        .frame(pm_engine::crop::SourceSize { width: sw, height: sh })
+                        .ok()
+                });
                 let res = self.tools.ai_remove.detect_passersby(
                     &models_dir,
                     &photo_path,
@@ -900,6 +954,7 @@ impl Session {
                     &rgb,
                     ai_ctx.as_ref(),
                     ai_src_size,
+                    crop_frame,
                 )?;
                 Ok(res.to_string())
             }
@@ -907,14 +962,20 @@ impl Session {
                 candidate_ids,
                 dilate_px,
             } => {
-                let rgb = self.current_rgb_for_ai_remove()?;
+                let (mw, mh) = self.ai_remove_mask_dimensions()?;
                 let overlay = self.tools.ai_remove.render_passerby_overlay_with_edits(
-                    rgb.width(),
-                    rgb.height(),
+                    mw,
+                    mh,
                     &candidate_ids,
                     dilate_px.unwrap_or(14),
                 )?;
-                Ok(serde_json::json!({ "overlayDataUrl": overlay }).to_string())
+                let has_mask = self
+                    .tools
+                    .ai_remove
+                    .compose_passerby_raw_mask(mw, mh, &candidate_ids)
+                    .pixels()
+                    .any(|p| p[0] > 127);
+                Ok(serde_json::json!({ "overlayDataUrl": overlay, "hasMask": has_mask }).to_string())
             }
             Cmd::ErasePassersby {
                 candidate_ids,
@@ -954,8 +1015,9 @@ impl Session {
                 opacity,
                 restore,
             } => {
+                let (cw, ch) = self.cropped_source_dimensions(None).unwrap_or((1, 1));
                 let modified = self.tools.repair.erase_back_last_ai_patch(
-                    &points, radius, feather, opacity, restore,
+                    &points, radius, feather, opacity, restore, cw, ch,
                 );
                 if modified {
                     self.retouch_revision

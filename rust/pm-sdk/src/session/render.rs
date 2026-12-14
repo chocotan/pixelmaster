@@ -9,20 +9,18 @@ mod timings;
 mod viewport;
 
 impl Session {
-    pub fn render_viewport(&mut self, recipe: &Recipe, job: ViewportJob) -> Result<ViewportResult> {
+    /// Only a versioned, settled full-canvas request can publish a display pyramid.
+    pub fn render_viewport(
+        &mut self,
+        recipe: &Recipe,
+        job: ViewportJob,
+        target_epoch: Option<u64>,
+    ) -> Result<ViewportResult> {
         let _foreground = self.warmup.enter_with_gpu(self.cache_hub.gpu_coordinator());
         let _lease = self.cancel.enter(None)?;
         let started = Instant::now();
         self.cache_hub.take_request_cache_timings();
-        self.render_timings = RenderStageTimings {
-            lock_wait_ms: self.lock_wait_ms,
-            ..Default::default()
-        };
-        self.detailed_timings = DetailedRenderTimings {
-            lock_wait_ms: self.lock_wait_ms,
-            ..Default::default()
-        };
-        self.last_stage_records.clear();
+        self.diagnostics.begin_render();
         let neutral = job.neutral_compare;
         let interactive = job.fidelity.is_interactive();
         let retouch_active = !neutral
@@ -47,7 +45,7 @@ impl Session {
         self.execute_render_request(
             recipe,
             context,
-            viewport::ViewportCommand::new(job, retouch_active, started),
+            viewport::ViewportCommand::new(job, target_epoch, retouch_active, started),
         )
     }
 
@@ -56,16 +54,7 @@ impl Session {
         recipe: &Recipe,
         options: PreviewOptions,
     ) -> Result<RenderedFrame> {
-        self.render_preview_with_mode(recipe, options, false)
-    }
-
-    pub fn render_preview_with_mode(
-        &mut self,
-        recipe: &Recipe,
-        options: PreviewOptions,
-        interactive: bool,
-    ) -> Result<RenderedFrame> {
-        self.render_preview_with_flags(recipe, options, interactive, false)
+        self.render_preview_with_flags(recipe, options, false, false)
     }
 
     /// Endpoint preparation can omit histogram work without changing preview defaults.
@@ -80,15 +69,7 @@ impl Session {
         let _lease = self.cancel.enter(None)?;
         let started = Instant::now();
         self.cache_hub.take_request_cache_timings();
-        self.render_timings = RenderStageTimings {
-            lock_wait_ms: self.lock_wait_ms,
-            ..Default::default()
-        };
-        self.detailed_timings = DetailedRenderTimings {
-            lock_wait_ms: self.lock_wait_ms,
-            ..Default::default()
-        };
-        self.last_stage_records.clear();
+        self.diagnostics.begin_render();
         let context = RenderContext {
             kind: RenderKind::Preview,
             requested_width: options.max_width,
@@ -117,30 +98,7 @@ impl Session {
         height: u32,
         neutral: bool,
     ) -> Result<RegionFrame> {
-        self.render_region_with_mode(recipe, origin_x, origin_y, width, height, neutral, false)
-    }
-
-    pub fn render_region_with_mode(
-        &mut self,
-        recipe: &Recipe,
-        origin_x: u32,
-        origin_y: u32,
-        width: u32,
-        height: u32,
-        neutral: bool,
-        interactive: bool,
-    ) -> Result<RegionFrame> {
-        self.render_region_with_options(
-            recipe,
-            origin_x,
-            origin_y,
-            width,
-            height,
-            None,
-            None,
-            neutral,
-            interactive,
-        )
+        self.render_region_with_options(recipe, origin_x, origin_y, width, height, None, None, neutral, false)
     }
 
     pub fn render_region_with_options(
@@ -159,15 +117,7 @@ impl Session {
         let _lease = self.cancel.enter(None)?;
         let started = Instant::now();
         self.cache_hub.take_request_cache_timings();
-        self.render_timings = RenderStageTimings {
-            lock_wait_ms: self.lock_wait_ms,
-            ..Default::default()
-        };
-        self.detailed_timings = DetailedRenderTimings {
-            lock_wait_ms: self.lock_wait_ms,
-            ..Default::default()
-        };
-        self.last_stage_records.clear();
+        self.diagnostics.begin_render();
         let context = RenderContext {
             kind: RenderKind::Region,
             requested_width: width,

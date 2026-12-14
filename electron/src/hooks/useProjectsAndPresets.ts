@@ -1,14 +1,16 @@
-import { useEffect } from 'react';
-import type { AdjustParams, CurveBank, PhotoRecord } from '../types/editor';
+import { useEffect, useRef } from 'react';
+import type { AdjustParams, CurveBank, PhotoMetaState, PhotoRecord } from '../types/editor';
 import { defaultCurves } from '../schema/controls';
 import { createDefaultCustomMaskUiState } from '../state/customMasks';
+import { photoEditSnapshot } from '../features/history/photoEditSnapshot';
+import { projectPersistence } from '../services/projectPersistence';
 import { defaultParamsForPhoto } from '../state/renderHelpers';
 import { editorActions, editorStore, useEditorStore } from '../store/editorStore';
 import type { SourceChange } from './usePhotoSession';
 
 export interface UseProjectsAndPresetsOptions {
   photoEpoch: React.MutableRefObject<number>;
-  localCurvesRef: React.MutableRefObject<Record<string, CurveBank>>;
+  localCurvesRef?: React.MutableRefObject<Record<string, CurveBank>>;
   invalidatePhoto: () => number;
   beginSourceChange: () => SourceChange;
   selectPhoto: (idx: number, listOverride?: PhotoRecord[], projectPath?: string | null) => Promise<void>;
@@ -34,6 +36,7 @@ export function useProjectsAndPresets({
   const params = useEditorStore((s) => s.params);
   const curves = useEditorStore((s) => s.curves);
   const photos = useEditorStore((s) => s.photos);
+  const photoMetaMap = useEditorStore((s) => s.photoMetaMap);
   const activeIndex = useEditorStore((s) => s.activeIndex);
   const activeProjectPath = useEditorStore((s) => s.activeProjectPath);
   const {
@@ -52,24 +55,37 @@ export function useProjectsAndPresets({
     setCustomMaskUi,
     setErrorMsg,
   } = editorActions;
+  const lastBoundProjectRef = useRef<string | null>(null);
   useEffect(() => {
-    if (!activeProjectPath) return;
-    const timer = window.setTimeout(() => {
-      const current = editorStore.getState();
-      if (current.activeProjectPath !== activeProjectPath) return;
-      void window.pixelmaster
-        .saveProject(
-          activeProjectPath,
-          JSON.stringify({ version: 2, current: current.activeIndex, photos: current.photos }),
-        )
-        .catch((err) => setErrorMsg(String(err)));
-    }, 600);
-    return () => window.clearTimeout(timer);
-  }, [activeProjectPath, activeIndex, photos]);
+    if (!activeProjectPath) {
+      if (lastBoundProjectRef.current !== null) {
+        lastBoundProjectRef.current = null;
+        projectPersistence.bindProject(null, true);
+      }
+      return;
+    }
+    if (lastBoundProjectRef.current !== activeProjectPath) {
+      lastBoundProjectRef.current = activeProjectPath;
+      projectPersistence.bindProject(activeProjectPath, true);
+      return;
+    }
+    projectPersistence.scheduleDebouncedSave(activeProjectPath, (err) => setErrorMsg(String(err)), 600);
+    return () => projectPersistence.cancelDebounce(activeProjectPath);
+  }, [activeProjectPath, activeIndex, photos, photoMetaMap, setErrorMsg]);
 
   const resetEmptyWorkspace = () => {
     invalidatePhoto();
+    projectPersistence.bindProject(null, true);
     setPhotos([]);
+    editorStore.setState({
+      historyByPhoto: {},
+      desyncedPhotos: {},
+      commitSeqByPhoto: {},
+      sourceSha256ByPhoto: {},
+      photoMetaMap: {},
+      dcpProfilePath: null,
+      selectedPhotoIndices: new Set(),
+    });
     setActiveIndex(-1);
     setActiveMeta(null);
     setOverlayFrame(null);
@@ -79,7 +95,7 @@ export function useProjectsAndPresets({
     if (defaultParams) {
       setParams(structuredClone(defaultParams));
       setCurves(defaultCurves());
-      localCurvesRef.current = {};
+      if (localCurvesRef) localCurvesRef.current = {};
       setLocalCurves({});
     }
   };
@@ -94,27 +110,32 @@ export function useProjectsAndPresets({
       if (!change.isCurrent()) return;
       const parsed = JSON.parse(json) as {
         current?: number;
-        photos?: Array<{
-          path: string;
-          params?: AdjustParams;
-          curves?: CurveBank;
-          localCurves?: Record<string, CurveBank>;
-          customMasks?: unknown;
-          dcpProfilePath?: string | null;
-          manualLiquify?: string | null;
-          manualRepair?: string | null;
-        }>;
+        photos?: Array<Pick<PhotoRecord, 'path'> & Partial<PhotoRecord>>;
+        meta?: Record<string, PhotoMetaState>;
       };
       const loadedPhotos: PhotoRecord[] = (parsed.photos ?? []).map((p) => ({
         path: p.path,
-        params: { ...defaultParams, ...(p.params ?? {}) },
-        curves: p.curves ?? defaultCurves(),
-        localCurves: p.localCurves ?? {},
-        customMasks: p.customMasks,
-        dcpProfilePath: p.dcpProfilePath ?? null,
+        ...photoEditSnapshot({
+          ...p,
+          params: { ...defaultParams, ...p.params },
+          curves: p.curves ?? defaultCurves(),
+        }),
         manualLiquify: p.manualLiquify ?? null,
         manualRepair: p.manualRepair ?? null,
       }));
+      const loadedMeta: Record<string, PhotoMetaState> = {};
+      if (parsed.meta && typeof parsed.meta === 'object') {
+        const pathSet = new Set(loadedPhotos.map((p) => p.path));
+        for (const [k, v] of Object.entries(parsed.meta)) {
+          if (pathSet.has(k) && v && typeof v === 'object') {
+            loadedMeta[k] = {
+              rating: typeof v.rating === 'number' ? Math.max(0, Math.min(5, Math.round(v.rating))) : 0,
+              flag: v.flag === 'picked' || v.flag === 'rejected' ? v.flag : 'pending',
+            };
+          }
+        }
+      }
+      editorActions.setPhotoMetaMap(loadedMeta);
       setView('workspace');
       if (loadedPhotos.length > 0) {
         const idx = Math.max(0, Math.min(loadedPhotos.length - 1, parsed.current ?? 0));
@@ -143,8 +164,9 @@ export function useProjectsAndPresets({
         curves: defaultCurves(),
         localCurves: {},
       }));
-      await window.pixelmaster.saveProject(createdPath, JSON.stringify({ version: 2, current: 0, photos: initialPhotos }));
+      await projectPersistence.saveNow(createdPath, { current: 0, photos: initialPhotos });
       if (!change.isCurrent()) return;
+      projectPersistence.bindProject(createdPath, true);
       setView('workspace');
       await selectPhoto(0, initialPhotos, createdPath);
       await refreshProjects();
@@ -203,6 +225,8 @@ export function useProjectsAndPresets({
     try {
       const renamedPath = await window.pixelmaster.renameProject(projPath, nextName.trim());
       if (activeProjectPath === projPath) {
+        const wasDirty = projectPersistence.isProjectDirty(projPath);
+        projectPersistence.bindProject(renamedPath, !wasDirty);
         setActiveProjectPath(renamedPath);
       }
       await refreshProjects();
@@ -240,11 +264,17 @@ export function useProjectsAndPresets({
   };
 
   const handleApplyPreset = async (presetPath: string) => {
-    if (!params) return;
+    const curParams = editorStore.getState().params;
+    if (!curParams) return;
     const epoch = photoEpoch.current;
     try {
-      const applied = await window.pixelmaster.applyPreset(presetPath, JSON.stringify(params));
+      const applied = await window.pixelmaster.applyPreset(presetPath, JSON.stringify(curParams));
       if (epoch !== photoEpoch.current) return;
+      if (editorStore.getState().dcpProfilePath) {
+        await window.pixelmaster.setDcpProfile(null, 100).catch(() => {});
+        if (epoch !== photoEpoch.current) return;
+        editorActions.setDcpProfilePath(null);
+      }
       const nextParams = JSON.parse(applied.paramsJson) as AdjustParams;
       const nextCurves = JSON.parse(applied.curvesJson) as CurveBank;
       commitState(nextParams, nextCurves, true, `应用预设: ${applied.name}`);
@@ -254,9 +284,10 @@ export function useProjectsAndPresets({
   };
 
   const handleSavePreset = async (name: string) => {
-    if (!params) return;
+    const cur = editorStore.getState();
+    if (!cur.params) return;
     try {
-      await window.pixelmaster.savePreset(name, JSON.stringify(params), JSON.stringify(curves));
+      await window.pixelmaster.savePreset(name, JSON.stringify(cur.params), JSON.stringify(cur.curves));
       setPresets(await window.pixelmaster.listPresets());
     } catch (err) {
       setErrorMsg(String(err));
@@ -264,8 +295,12 @@ export function useProjectsAndPresets({
   };
 
   const handleDeletePreset = async (presetPath: string) => {
-    await window.pixelmaster.deletePreset(presetPath);
-    setPresets(await window.pixelmaster.listPresets());
+    try {
+      await window.pixelmaster.deletePreset(presetPath);
+      setPresets(await window.pixelmaster.listPresets());
+    } catch (err) {
+      setErrorMsg(String(err));
+    }
   };
 
   return {

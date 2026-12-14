@@ -7,32 +7,36 @@ import type {
   PointColorSelection,
 } from '../types/editor';
 import { defaultCurves } from '../schema/controls';
+import { checkHistoryCursorReachability, nativeDepthsFromStatus, stepRedo, stepUndo } from '../state/history';
+import { defaultParamsForPhoto } from '../state/renderHelpers';
+import { activeEditSnapshot, photoEditSnapshot, type PhotoEditSnapshot } from '../features/history/photoEditSnapshot';
+import { invalidateSyncTargets } from '../features/history/commitPhotoEdit';
 import {
-  createDefaultCustomMaskUiState,
-  serializeCustomMaskDocumentForCrop,
-  type CustomMaskDocument,
-  type CustomMaskUiState,
-} from '../state/customMasks';
-import {
-  countNativeStepsCrossed,
-  createInitialHistory,
-  pushHistoryStep,
-  stepRedo,
-  stepUndo,
-  type EditorHistoryState,
-} from '../state/history';
-import { defaultParamsForPhoto, hasAuxiliaryPhotoState } from '../state/renderHelpers';
+  clearDcpTimer,
+  createMutationTracker,
+  replayManualHistory,
+  restoreNativeEdit,
+  rollbackNativeEdit,
+} from '../features/history/nativeReplay';
+import { syncSelectedPhotos } from '../features/history/syncSelectedPhotos';
+import { projectPersistence } from '../services/projectPersistence';
+import { nativeClient } from '../services/nativeClient';
+import type { useManualTools } from './useManualTools';
 import {
   readActivePointColors,
   writeActivePointColors,
 } from '../components/PointColorPanel';
-import { applySyncSettings, resolveSyncTargetIndices } from '../utils/syncSettings';
-import type { LiquifyStatus, RepairStatus } from './useManualTools';
-import { nativeClient } from '../services/nativeClient';
+import { computeImageDisplayRect, croppedCanvasSize, uncroppedCanvasSize } from '../viewport/viewMath';
 import { editorActions, editorStore, selectActivePhoto } from '../store/editorStore';
 
 export interface UseHistoryAndSyncOptions {
   photoEpoch: React.MutableRefObject<number>;
+  nativeReadyEpoch: React.MutableRefObject<number>;
+  viewportSize?: { width: number; height: number };
+  runPhotoEdit: ReturnType<typeof useManualTools>['runPhotoEdit'];
+  enqueueWriteBarrier?: ReturnType<typeof useManualTools>['enqueueWriteBarrier'];
+  dcpAmountTimer: React.MutableRefObject<number | null>;
+  invalidateRecipeCaches: () => void;
   compareMode: 'none' | 'before' | 'split';
   setDcpProfilePath: (path: string | null) => void;
   commitState: (
@@ -55,6 +59,12 @@ export interface UseHistoryAndSyncOptions {
 
 export function useHistoryAndSync({
   photoEpoch,
+  nativeReadyEpoch,
+  viewportSize,
+  runPhotoEdit,
+  enqueueWriteBarrier,
+  dcpAmountTimer,
+  invalidateRecipeCaches,
   compareMode,
   setDcpProfilePath,
   commitState,
@@ -63,148 +73,135 @@ export function useHistoryAndSync({
   selectPhoto,
   showToast,
 }: UseHistoryAndSyncOptions) {
-  const syncNativeManualDeltas = useCallback(
-    async (
-      repairDelta: number,
-      liquifyDelta: number,
-      snapParams: AdjustParams,
-      snapCurves: CurveBank,
-      snapLocalCurves?: Record<string, CurveBank>,
-      customDocToApply?: CustomMaskDocument | null,
-    ) => {
-      const targetLocal = snapLocalCurves ?? editorStore.getState().localCurves;
-      if (repairDelta === 0 && liquifyDelta === 0 && !customDocToApply) {
-        void scheduleRender(snapParams, snapCurves, compareMode, targetLocal, true);
+  const applyHistoryTransition = useCallback((move: 'undo' | 'redo' | 'reset' | number) => {
+    if (nativeReadyEpoch.current !== photoEpoch.current ||
+        (typeof move === 'number' && !Number.isInteger(move))) return;
+    clearDcpTimer(dcpAmountTimer);
+    void runPhotoEdit(async (isCurrent) => {
+      const s = editorStore.getState();
+      const photo = selectActivePhoto(s);
+      const before = activeEditSnapshot(s);
+      if (!photo || !before || s.canvasTool === 'liquify') return;
+      if (s.desyncedPhotos[photo.path]) {
+        const msg = '当前照片原生状态不一致，请先重新加载该照片后再继续操作。';
+        editorActions.setErrorMsg(msg);
+        showToast(msg);
         return;
       }
-      const epoch = photoEpoch.current;
-      try {
-        if (customDocToApply) {
-          const { docJson, cropJson } = serializeCustomMaskDocumentForCrop(
-            customDocToApply,
-            snapParams.crop,
-          );
-          await window.pixelmaster.applyCustomMasks(docJson, cropJson);
-          if (epoch !== photoEpoch.current) return;
+      const history = s.historyByPhoto[photo.path];
+      if (!history) return;
+      const next = move === 'undo' ? stepUndo(history) : move === 'redo' ? stepRedo(history)
+        : typeof move === 'number'
+          ? { ...history, cursor: Math.max(0, Math.min(history.steps.length - 1, move)) }
+          : history;
+      let edit: PhotoEditSnapshot;
+      if (move === 'reset') {
+        if (!s.defaultParams) return;
+        edit = photoEditSnapshot({ params: defaultParamsForPhoto(s.defaultParams, photo.path), curves: defaultCurves() });
+      } else {
+        if (next.cursor === history.cursor) return;
+        const reachability = checkHistoryCursorReachability(
+          history,
+          next.cursor,
+          nativeDepthsFromStatus(s.liquifyStatus, s.repairStatus),
+        );
+        if (!reachability.reachable) {
+          showToast(reachability.reason ?? '该历史步骤当前不可达');
+          return;
         }
-        if (repairDelta !== 0) {
-          const action = repairDelta > 0 ? 'redo' : 'undo';
-          let lastSt: RepairStatus | null = null;
-          for (let i = 0; i < Math.abs(repairDelta); i++) {
-            const st = await nativeClient.repair({ action });
-            if (epoch !== photoEpoch.current) return;
-            lastSt = { active: st.active, count: st.count, canUndo: st.canUndo, canRedo: st.canRedo };
-          }
-          if (lastSt) editorActions.setRepairStatus(lastSt);
-        }
-        if (liquifyDelta !== 0) {
-          const action = liquifyDelta > 0 ? 'redo' : 'undo';
-          let lastSt: LiquifyStatus | null = null;
-          for (let i = 0; i < Math.abs(liquifyDelta); i++) {
-            const st = await nativeClient.liquify({ action });
-            if (epoch !== photoEpoch.current) return;
-            lastSt = {
-              active: st.active,
-              hasFreeze: st.hasFreeze,
-              canUndo: st.canUndo,
-              canRedo: st.canRedo,
-            };
-          }
-          if (lastSt) editorActions.setLiquifyStatus(lastSt);
-        }
-        const currentPhoto = selectActivePhoto(editorStore.getState());
-        if (currentPhoto) {
-          editorActions.bumpTargetEpochs([currentPhoto.path]);
-          void window.pixelmaster?.syncPrebakeInvalidate?.([currentPhoto.path]).catch(() => {});
-        }
-        void scheduleRender(snapParams, snapCurves, compareMode, targetLocal, true);
-      } catch (err) {
-        if (epoch === photoEpoch.current) editorActions.setErrorMsg(String(err));
+        edit = structuredClone(photoEditSnapshot(next.steps[next.cursor]));
       }
-    },
-    [compareMode, scheduleRender, photoEpoch],
-  );
+      const previousCommitted = structuredClone(photoEditSnapshot(photo));
+      const previousManual = {
+        manualLiquify: photo.manualLiquify ?? null,
+        manualRepair: photo.manualRepair ?? null,
+      };
+      const tracker = createMutationTracker();
+      let restored: { profileChanged: boolean; masksChanged: boolean } | undefined;
+      let manual: Partial<{ manualLiquify: string | null; manualRepair: string | null }> = {};
+      try {
+        restored = await restoreNativeEdit(before, edit, history.steps[history.cursor], isCurrent, tracker);
+        if (!restored || !isCurrent()) return;
+        if (move === 'reset') {
+          if (s.liquifyStatus?.active || photo.manualLiquify) {
+            const st = await nativeClient.liquify({ action: 'reset' });
+            if (!isCurrent()) return;
+            tracker.liquifyChanged = true;
+            editorActions.setLiquifyStatus(st);
+            manual.manualLiquify = null;
+          }
+          if (s.repairStatus?.active || photo.manualRepair) {
+            const st = await nativeClient.repair({ action: 'clear' });
+            if (!isCurrent()) return;
+            tracker.repairChanged = true;
+            editorActions.setRepairStatus(st);
+            manual.manualRepair = null;
+          }
+        } else {
+          manual = await replayManualHistory(history, next.cursor, isCurrent, tracker);
+          if (!isCurrent()) return;
+        }
+      } catch (err) {
+        if (!isCurrent()) return;
+        const hasNativeMutation =
+          tracker.profileChanged || tracker.masksChanged || tracker.liquifyChanged || tracker.repairChanged;
+        if (hasNativeMutation) {
+          try {
+            await rollbackNativeEdit(previousCommitted, previousManual, tracker, isCurrent);
+            if (!isCurrent()) return;
+            invalidateRecipeCaches();
+            scheduleRender(
+              previousCommitted.params,
+              previousCommitted.curves,
+              compareMode,
+              previousCommitted.localCurves,
+              true,
+            );
+            editorActions.setErrorMsg(`历史切换失败，已恢复到上一个已提交状态: ${String(err)}`);
+          } catch (rollbackErr) {
+            if (!isCurrent()) return;
+            const reason = `历史回放失败且无法恢复原生状态（${String(rollbackErr)}）`;
+            editorActions.markPhotoDesynced(photo.path, reason);
+            editorActions.setErrorMsg(`${reason}。已暂停该照片的提交与导出，请重新加载该照片。`);
+          }
+        } else {
+          editorActions.setErrorMsg(`历史切换失败: ${String(err)}`);
+        }
+        return;
+      }
+      const latest = editorStore.getState();
+      if (latest.historyByPhoto[photo.path] !== history) return;
+      const { params, curves, localCurves, customMasks, dcpProfilePath } = edit;
+      if (restored.profileChanged) setDcpProfilePath(dcpProfilePath);
+      else if (restored.masksChanged || Object.keys(manual).length) invalidateRecipeCaches();
+      editorStore.setState({ localCurves, customMaskUi: customMasks, overlayFrame: null });
+      invalidateSyncTargets([photo.path]);
+      if (move === 'reset') {
+        if (Object.keys(manual).length > 0 && latest.activeIndex >= 0 && latest.photos[latest.activeIndex]) {
+          const nextPhotos = latest.photos.slice();
+          nextPhotos[latest.activeIndex] = { ...nextPhotos[latest.activeIndex], ...manual };
+          editorStore.setState({ photos: nextPhotos });
+        }
+        commitState(params, curves, true, '全部重置');
+        return;
+      }
+      const photos = latest.photos.slice();
+      photos[latest.activeIndex] = { ...photos[latest.activeIndex], ...edit, ...manual };
+      editorStore.setState({
+        photos, params, curves, dcpProfilePath,
+        historyByPhoto: { ...latest.historyByPhoto, [photo.path]: next },
+      });
+      editorActions.bumpCommitSeqs([photo.path]);
+      projectPersistence.markDirty(latest.activeProjectPath);
+      scheduleRender(params, curves, compareMode, localCurves, true);
+    });
+  }, [nativeReadyEpoch, photoEpoch, dcpAmountTimer, runPhotoEdit, setDcpProfilePath, invalidateRecipeCaches,
+    commitState, scheduleRender, compareMode, showToast]);
 
-  const applyHistoryTransition = useCallback(
-    (next: EditorHistoryState) => {
-      const s = editorStore.getState();
-      const activePhoto = selectActivePhoto(s);
-      const activeHistory = activePhoto ? s.historyByPhoto[activePhoto.path] : undefined;
-      if (!activePhoto || !activeHistory || next === activeHistory) return;
-      const repairDelta = countNativeStepsCrossed(
-        activeHistory.steps,
-        activeHistory.cursor,
-        next.cursor,
-        'repair',
-      );
-      const liquifyDelta = countNativeStepsCrossed(
-        activeHistory.steps,
-        activeHistory.cursor,
-        next.cursor,
-        'liquify',
-      );
-      const snap = next.steps[next.cursor];
-      const nextLocal = snap.localCurves ?? s.localCurves;
-      const nextCustomMasks = snap.customMasks ?? s.customMaskUi;
-      const customDocChanged =
-        JSON.stringify(nextCustomMasks.document) !== JSON.stringify(s.customMaskUi.document) ||
-        JSON.stringify(snap.params.crop) !== JSON.stringify(s.params?.crop ?? null);
-      editorActions.setHistoryByPhoto((prev) => ({ ...prev, [activePhoto.path]: next }));
-      editorActions.setParams(snap.params);
-      editorActions.setCurves(snap.curves);
-      if (snap.localCurves) editorActions.setLocalCurves(snap.localCurves);
-      if (snap.customMasks) editorActions.setCustomMaskUi(snap.customMasks);
-      editorActions.setPhotos((prev) =>
-        prev.map((p, i) =>
-          i === s.activeIndex
-            ? {
-                ...p,
-                params: snap.params,
-                curves: snap.curves,
-                ...(snap.localCurves ? { localCurves: snap.localCurves } : {}),
-                ...(snap.customMasks ? { customMasks: snap.customMasks } : {}),
-              }
-            : p,
-        ),
-      );
-      void syncNativeManualDeltas(
-        repairDelta,
-        liquifyDelta,
-        snap.params,
-        snap.curves,
-        nextLocal,
-        customDocChanged ? nextCustomMasks.document : null,
-      );
-    },
-    [syncNativeManualDeltas],
-  );
-
-  const handleUndo = useCallback(() => {
-    const s = editorStore.getState();
-    const activePhoto = selectActivePhoto(s);
-    const activeHistory = activePhoto ? s.historyByPhoto[activePhoto.path] : undefined;
-    if (activeHistory) applyHistoryTransition(stepUndo(activeHistory));
-  }, [applyHistoryTransition]);
-
-  const handleRedo = useCallback(() => {
-    const s = editorStore.getState();
-    const activePhoto = selectActivePhoto(s);
-    const activeHistory = activePhoto ? s.historyByPhoto[activePhoto.path] : undefined;
-    if (activeHistory) applyHistoryTransition(stepRedo(activeHistory));
-  }, [applyHistoryTransition]);
-
-  const handleJumpHistory = useCallback(
-    (targetCursor: number) => {
-      const s = editorStore.getState();
-      const activePhoto = selectActivePhoto(s);
-      const activeHistory = activePhoto ? s.historyByPhoto[activePhoto.path] : undefined;
-      if (!activeHistory) return;
-      const clamped = Math.max(0, Math.min(activeHistory.steps.length - 1, targetCursor));
-      if (clamped === activeHistory.cursor) return;
-      applyHistoryTransition({ ...activeHistory, cursor: clamped });
-    },
-    [applyHistoryTransition],
-  );
+  const handleUndo = useCallback(() => applyHistoryTransition('undo'), [applyHistoryTransition]);
+  const handleRedo = useCallback(() => applyHistoryTransition('redo'), [applyHistoryTransition]);
+  const handleResetAll = useCallback(() => applyHistoryTransition('reset'), [applyHistoryTransition]);
+  const handleJumpHistory = useCallback((cursor: number) => applyHistoryTransition(cursor), [applyHistoryTransition]);
 
   const handlePointColorPick = useCallback(
     async (nx: number, ny: number) => {
@@ -216,9 +213,9 @@ export function useHistoryAndSync({
         const picked = await window.pixelmaster.pickPointColor(nx, ny, JSON.stringify(curParams));
         if (epoch !== photoEpoch.current || picked.length < 3) return;
         const newPoint: PointColorSelection = {
-          lum: picked[0],
+          hue: picked[0],
           chroma: picked[1],
-          hue: picked[2],
+          lum: picked[2],
           hueShift: 0,
           satShift: 0,
           lumShift: 0,
@@ -259,103 +256,22 @@ export function useHistoryAndSync({
   }, []);
 
   const executeSyncSettings = useCallback(() => {
-    const s = editorStore.getState();
-    if (!s.params || s.activeIndex < 0 || s.photos.length <= 1) return;
-    const sourceRecord: PhotoRecord = {
-      ...(s.photos[s.activeIndex] ?? { path: '', params: s.params, curves: s.curves }),
-      params: s.params,
-      curves: s.curves,
-      localCurves: s.localCurves,
-      dcpProfilePath: s.dcpProfilePath,
-      customMasks: s.customMaskUi,
-    };
-    const targets = resolveSyncTargetIndices(
-      s.photos.length,
-      s.activeIndex,
-      s.syncScope,
-      s.selectedPhotoIndices,
-    );
-    if (targets.length === 0) {
-      editorActions.setSyncOpen(false);
-      return;
-    }
-    const targetSet = new Set(targets);
-    editorActions.setPhotos((prev) =>
-      prev.map((item, idx) =>
-        idx === s.activeIndex
-          ? sourceRecord
-          : targetSet.has(idx)
-            ? applySyncSettings(sourceRecord, item, s.syncGroups)
-            : item,
-      ),
-    );
-    editorActions.setHistoryByPhoto((prev) => {
-      const next = { ...prev };
-      for (const idx of targets) {
-        const targetPhoto = s.photos[idx];
-        if (!targetPhoto) continue;
-        const synced = applySyncSettings(sourceRecord, targetPhoto, s.syncGroups);
-        const syncedCustomMasks = synced.customMasks as CustomMaskUiState | undefined;
-        const cur =
-          next[targetPhoto.path] ??
-          createInitialHistory(synced.params, synced.curves, syncedCustomMasks, synced.localCurves);
-        next[targetPhoto.path] = pushHistoryStep(
-          cur,
-          {
-            label: '同步配置',
-            field: 'syncSettings',
-            params: synced.params,
-            curves: synced.curves,
-            customMasks: syncedCustomMasks,
-            localCurves: synced.localCurves,
-          },
-          true,
-        );
-      }
-      return next;
-    });
-    editorActions.setSyncOpen(false);
-    const syncedPaths = targets
-      .map((idx) => s.photos[idx]?.path)
-      .filter((p): p is string => Boolean(p));
-    const nextEpochs = editorActions.bumpTargetEpochs(syncedPaths);
-    void window.pixelmaster?.syncPrebakeInvalidate?.(syncedPaths).catch(() => {});
-    const prebakeTargets = targets
-      .map((idx) => s.photos[idx])
-      .filter((p): p is PhotoRecord => Boolean(p))
-      .map((targetPhoto) => {
-        const synced = applySyncSettings(sourceRecord, targetPhoto, s.syncGroups);
-        return {
-          photoPath: synced.path,
-          targetEpoch: nextEpochs[synced.path] ?? 1,
-          paramsJson: JSON.stringify(synced.params),
-          curvesJson: JSON.stringify(synced.curves),
-          localCurvesJson: JSON.stringify(synced.localCurves ?? {}),
-          dcpProfilePath: synced.dcpProfilePath ?? null,
-          hasAuxiliaryState: hasAuxiliaryPhotoState(synced),
-        };
-      });
-    const hasCustomMasks = s.customMaskUi.active.some(Boolean);
-    const hasManualTools = Boolean(
-      s.liquifyStatus.active || s.repairStatus.active || (s.liquifyStatus.hasFreeze ?? false),
-    );
-    void window.pixelmaster
-      ?.syncPrebakeEnqueue?.({
-        projectEpoch: s.projectEpoch,
-        sourceParamsJson: JSON.stringify(sourceRecord.params),
-        sourceCurvesJson: JSON.stringify(sourceRecord.curves),
-        sourceLocalCurvesJson: JSON.stringify(sourceRecord.localCurves ?? {}),
-        sourceDcpProfilePath: sourceRecord.dcpProfilePath ?? null,
-        hasCustomMasks,
-        hasManualTools,
-        targets: prebakeTargets,
+    void syncSelectedPhotos(enqueueWriteBarrier)
+      .then((count) => {
+        if (count) showToast(`已将修图配置同步至 ${count} 张照片`);
       })
-      .catch(() => {});
-    showToast(`已将修图配置同步至 ${targets.length} 张照片`);
-  }, [showToast]);
+      .catch((err) => {
+        const msg = String(err).replace(/^Error:\s*/i, '');
+        editorActions.setErrorMsg(msg);
+        showToast(msg);
+      });
+  }, [enqueueWriteBarrier, showToast]);
 
   const handleFilmstripSelect = useCallback(
-    (idx: number, modifiers?: { ctrlKey?: boolean; shiftKey?: boolean }) => {
+    (
+      idx: number,
+      modifiers?: { ctrlKey?: boolean; shiftKey?: boolean; visibleOrder?: number[] },
+    ) => {
       const activeIndex = editorStore.getState().activeIndex;
       if (modifiers?.ctrlKey) {
         editorActions.setSelectedPhotoIndices((prev) => {
@@ -367,11 +283,20 @@ export function useHistoryAndSync({
         return;
       }
       if (modifiers?.shiftKey && activeIndex >= 0) {
-        const lo = Math.min(activeIndex, idx);
-        const hi = Math.max(activeIndex, idx);
+        const order = modifiers.visibleOrder;
+        const posA = order ? order.indexOf(activeIndex) : -1;
+        const posB = order ? order.indexOf(idx) : -1;
         editorActions.setSelectedPhotoIndices((prev) => {
           const next = new Set(prev);
-          for (let i = lo; i <= hi; i += 1) next.add(i);
+          if (order && posA >= 0 && posB >= 0) {
+            const lo = Math.min(posA, posB);
+            const hi = Math.max(posA, posB);
+            for (let p = lo; p <= hi; p += 1) next.add(order[p]);
+          } else {
+            const lo = Math.min(activeIndex, idx);
+            const hi = Math.max(activeIndex, idx);
+            for (let i = lo; i <= hi; i += 1) next.add(i);
+          }
           return next;
         });
         return;
@@ -388,69 +313,64 @@ export function useHistoryAndSync({
         const cur = prev[photoPath] ?? { rating: 0, flag: 'pending' as const };
         return { ...prev, [photoPath]: { ...cur, ...patch } };
       });
+      projectPersistence.markDirty(editorStore.getState().activeProjectPath);
     },
     [],
   );
 
-  const handleResetAll = useCallback(() => {
-    const s = editorStore.getState();
-    if (!s.defaultParams) return;
-    const activePhoto = selectActivePhoto(s);
-    const hadCustomMasks = s.customMaskUi.active.some(Boolean);
-    const emptyUi = createDefaultCustomMaskUiState();
-    if (activePhoto) {
-      editorActions.bumpTargetEpochs([activePhoto.path]);
-      void window.pixelmaster?.syncPrebakeInvalidate?.([activePhoto.path]).catch(() => {});
-    }
-    editorActions.setCustomMaskUi(emptyUi);
-    editorActions.setOverlayFrame(null);
-    editorActions.setLocalCurves({});
-    const freshParams = activePhoto
-      ? defaultParamsForPhoto(s.defaultParams, activePhoto.path)
-      : structuredClone(s.defaultParams);
-    if (hadCustomMasks) {
-      const { docJson, cropJson } = serializeCustomMaskDocumentForCrop(
-        emptyUi.document,
-        freshParams.crop,
-      );
-      void window.pixelmaster.applyCustomMasks(docJson, cropJson).catch(() => {});
-    }
-    editorActions.setPhotos((prev) =>
-      prev.map((item, i) =>
-        i === s.activeIndex
-          ? {
-              ...item,
-              localCurves: {},
-              customMasks: emptyUi,
-              ...(s.dcpProfilePath ? { dcpProfilePath: null } : {}),
-            }
-          : item,
-      ),
-    );
-    if (s.dcpProfilePath) {
-      const epoch = photoEpoch.current;
-      setDcpProfilePath(null);
-      void window.pixelmaster
-        .setDcpProfile(null, 100)
-        .then(() => {
-          if (epoch === photoEpoch.current) {
-            commitState(freshParams, defaultCurves(), true, '全部重置');
-          }
-        })
-        .catch((err) => {
-          if (epoch === photoEpoch.current) editorActions.setErrorMsg(String(err));
-        });
-    } else {
-      commitState(freshParams, defaultCurves(), true, '全部重置');
-    }
-  }, [photoEpoch, setDcpProfilePath, commitState]);
-
-  // Global keyboard shortcuts (Undo / Redo / Sync / Hold \ Compare)
+  // Global keyboard shortcuts (Undo / Redo / Sync / Zoom / PointColor Escape / Hold \ Compare)
+  const viewportSizeRef = useRef(viewportSize);
+  viewportSizeRef.current = viewportSize;
   const keyHoldPrevModeRef = useRef<'none' | 'split' | null>(null);
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
-      if (e.target instanceof HTMLInputElement || e.target instanceof HTMLTextAreaElement) return;
+      const target = e.target;
+      if (target instanceof HTMLElement) {
+        if (target.isContentEditable || target instanceof HTMLTextAreaElement || target instanceof HTMLSelectElement) return;
+        if (target instanceof HTMLInputElement && !['range', 'checkbox', 'radio', 'button', 'submit', 'reset'].includes(target.type)) {
+          return;
+        }
+      }
       const s = editorStore.getState();
+      if (s.view !== 'workspace' || s.workspaceMode !== 'retouch' || s.syncOpen || s.exportOpen) return;
+      if (e.key === 'Escape' && s.pointPicking) {
+        e.preventDefault();
+        editorActions.setPointPicking(false);
+        return;
+      }
+      if ((e.ctrlKey || e.metaKey) && !e.altKey && selectActivePhoto(s)) {
+        if (e.key === '=' || e.key === '+') {
+          e.preventDefault();
+          editorActions.setZoom((z) => Math.min(16, Math.max(0.1, Number((z * 1.25).toFixed(4)))));
+          return;
+        }
+        if (e.key === '-') {
+          e.preventDefault();
+          editorActions.setZoom((z) => Math.min(16, Math.max(0.1, Number((z / 1.25).toFixed(4)))));
+          return;
+        }
+        if (e.key === '0') {
+          e.preventDefault();
+          editorActions.setZoom(1);
+          editorActions.setPan({ x: 0, y: 0 });
+          return;
+        }
+        if (e.key === '1') {
+          e.preventDefault();
+          const vp = viewportSizeRef.current;
+          let targetZoom = 1;
+          if (vp && vp.width > 0 && vp.height > 0 && s.activeMeta && s.params) {
+            const extent = (s.tab === 'crop' ? uncroppedCanvasSize : croppedCanvasSize)(s.activeMeta, s.params.crop);
+            const rect = computeImageDisplayRect(extent, vp, 1, { x: 0, y: 0 });
+            if (rect.baseScale > 1e-4) {
+              targetZoom = Math.min(16, Math.max(0.1, 1 / rect.baseScale));
+            }
+          }
+          editorActions.setZoom(targetZoom);
+          editorActions.setPan({ x: 0, y: 0 });
+          return;
+        }
+      }
       // While the Manual Liquify session is active, yield Ctrl+Z / Ctrl+Y / \ to Liquify's own handler
       if (s.canvasTool === 'liquify') return;
       if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'z') {

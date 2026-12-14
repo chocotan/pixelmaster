@@ -53,6 +53,10 @@ export interface EditorStoreState {
   curves: CurveBank;
   localCurves: Record<string, CurveBank>;
   historyByPhoto: Record<string, EditorHistoryState>;
+  desyncedPhotos: Record<string, string>;
+  commitSeqByPhoto: Record<string, number>;
+  sourceSha256ByPhoto: Record<string, string>;
+  dcpEvidenceByPath: Record<string, string>;
   customMaskUi: CustomMaskUiState;
   adjustSubMode: AdjustSubMode;
   dcpDirs: string[];
@@ -119,6 +123,10 @@ export function createInitialEditorState(): EditorStoreState {
     curves: defaultCurves(),
     localCurves: {},
     historyByPhoto: {},
+    desyncedPhotos: {},
+    commitSeqByPhoto: {},
+    sourceSha256ByPhoto: {},
+    dcpEvidenceByPath: {},
     customMaskUi: createDefaultCustomMaskUiState(),
     adjustSubMode: 'full',
     dcpDirs: [],
@@ -152,9 +160,9 @@ export function createInitialEditorState(): EditorStoreState {
     canvasTool: 'none',
     pointPicking: false,
     editorUi: createDefaultEditorUiState(),
-    liquifyStatus: { active: false, hasFreeze: false, canUndo: false, canRedo: false },
+    liquifyStatus: { active: false, hasFreeze: false, canUndo: false, canRedo: false, undoDepth: 0, redoDepth: 0 },
     liquifyMeshGrid: null,
-    repairStatus: { active: false, count: 0, canUndo: false, canRedo: false },
+    repairStatus: { active: false, count: 0, canUndo: false, canRedo: false, undoDepth: 0, redoDepth: 0 },
     exportOpen: false,
     exporting: false,
     exportProgress: '',
@@ -193,6 +201,51 @@ export const editorActions = {
   setCurves: makeFieldSetter(editorStore, 'curves'),
   setLocalCurves: makeFieldSetter(editorStore, 'localCurves'),
   setHistoryByPhoto: makeFieldSetter(editorStore, 'historyByPhoto'),
+  markPhotoDesynced: (photoPath: string, reason: string) =>
+    editorStore.setState((prev) => ({
+      desyncedPhotos: { ...prev.desyncedPhotos, [photoPath]: reason },
+    })),
+  clearPhotoDesynced: (photoPath: string) =>
+    editorStore.setState((prev) => {
+      if (!(photoPath in prev.desyncedPhotos)) return prev;
+      const next = { ...prev.desyncedPhotos };
+      delete next[photoPath];
+      return { desyncedPhotos: next };
+    }),
+  bumpCommitSeqs: (paths: string[]): Record<string, number> => {
+    let nextMap: Record<string, number> = {};
+    editorStore.setState((prev) => {
+      const updated = { ...prev.commitSeqByPhoto };
+      for (const p of paths) {
+        updated[p] = (updated[p] ?? 0) + 1;
+      }
+      nextMap = updated;
+      return { commitSeqByPhoto: updated };
+    });
+    return nextMap;
+  },
+  setPhotoSourceSha256: (photoPath: string, sha256: string | null | undefined) =>
+    editorStore.setState((prev) => {
+      if (!sha256) {
+        if (!(photoPath in prev.sourceSha256ByPhoto)) return prev;
+        const next = { ...prev.sourceSha256ByPhoto };
+        delete next[photoPath];
+        return { sourceSha256ByPhoto: next };
+      }
+      if (prev.sourceSha256ByPhoto[photoPath] === sha256) return prev;
+      return { sourceSha256ByPhoto: { ...prev.sourceSha256ByPhoto, [photoPath]: sha256 } };
+    }),
+  setDcpEvidence: (dcpPath: string, evidence: string | null | undefined) =>
+    editorStore.setState((prev) => {
+      if (!evidence) {
+        if (!(dcpPath in prev.dcpEvidenceByPath)) return prev;
+        const next = { ...prev.dcpEvidenceByPath };
+        delete next[dcpPath];
+        return { dcpEvidenceByPath: next };
+      }
+      if (prev.dcpEvidenceByPath[dcpPath] === evidence) return prev;
+      return { dcpEvidenceByPath: { ...prev.dcpEvidenceByPath, [dcpPath]: evidence } };
+    }),
   setCustomMaskUi: makeFieldSetter(editorStore, 'customMaskUi'),
   setAdjustSubMode: makeFieldSetter(editorStore, 'adjustSubMode'),
   setDcpDirs: makeFieldSetter(editorStore, 'dcpDirs'),

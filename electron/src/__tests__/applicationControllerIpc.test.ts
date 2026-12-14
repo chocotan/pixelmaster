@@ -143,21 +143,21 @@ describe('application controller IPC boundary', () => {
     if (process.platform !== 'win32') fs.symlinkSync(path.join(directory, 'a.JPG'), path.join(directory, 'linked.jpg'));
     const expected = [path.join(directory, 'a.JPG'), path.join(directory, 'nested/b.NEF')].sort();
     process.argv = ['electron', '--open=explicit.raw', expected[0]];
-    expect(route('pm:getStartupPhoto')()).toBe('explicit.raw');
+    expect(await route('pm:getStartupPhoto')()).toBe('explicit.raw');
     process.argv = ['electron', '--flag', path.join(directory, 'missing.jpg'), expected[0]];
-    expect(route('pm:getStartupPhoto')()).toBe(expected[0]);
+    expect(await route('pm:getStartupPhoto')()).toBe(expected[0]);
     process.argv = ['electron', `--open-dir=${directory}`];
-    expect(route('pm:getStartupPhotos')()).toEqual(expected);
+    expect(await route('pm:getStartupPhotos')()).toEqual(expected);
     process.argv = ['electron', '--open-dir', directory];
-    expect(route('pm:getStartupPhotos')()).toEqual(expected);
+    expect(await route('pm:getStartupPhotos')()).toEqual(expected);
     process.argv = ['electron']; vi.stubEnv('PM_E2E_PROJECT_DIR', directory);
-    expect(route('pm:getStartupPhotos')()).toEqual(expected);
+    expect(await route('pm:getStartupPhotos')()).toEqual(expected);
     process.argv = ['electron', `--open-dir=${expected[0]}`];
-    expect(route('pm:getStartupPhotos')()).toEqual([]);
+    expect(await route('pm:getStartupPhotos')()).toEqual([]);
     mocks.dialog.showOpenDialog.mockResolvedValueOnce({ canceled: false, filePaths: [directory] });
     expect(await route('pm:dialog:pickFolderPhotos')()).toEqual({ folderName: path.basename(directory), filePaths: expected });
     mocks.dialog.showOpenDialog.mockResolvedValueOnce({ canceled: false, filePaths: [directory] });
-    vi.spyOn(fs, 'readdirSync').mockImplementationOnce(() => { throw new Error('unreadable folder'); });
+    vi.spyOn(fs.promises, 'readdir').mockRejectedValueOnce(new Error('unreadable folder'));
     expect(await route('pm:dialog:openPhotosFolder')()).toEqual([]);
   });
 

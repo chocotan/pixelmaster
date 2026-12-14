@@ -5,7 +5,7 @@
 | 模型标识 | `qyg` |
 | 中文功能 | 面部去油光 |
 | 所属类别 | 面部与皮肤 |
-| 通用训练架构 | `RetouchUNetV2`，4 级下采样；这是自备成对数据的训练配方 |
+| 通用训练架构 | `RetouchUNetV2`，5 级下采样（`--stages 5 --base 32 --in-ch 4`）；这是自备成对数据的训练配方 |
 | 输入张量 | `[N, 4, 512, 512]` `float32`，RGB + mask 范围 `[0,1]` |
 | 输出张量 | `[N, 3, 512, 512]` `float32` 原始 RGB 端点；展示前裁到 `[0,1]` |
 | ONNX 张量名 | `rgb_mask` → `rgb` |
@@ -64,9 +64,13 @@ python3 ml/scripts/build_pair_manifest.py \
 ```bash
 cd ml
 CUDA_VISIBLE_DEVICES=0 python3 train/train_retouch_v2.py \
-  --feature qyg --run-name qyg-v1 \
+  --feature qyg --run-name qyg-v5 \
   --sources data/models/qyg/pairs/v1-custom:1.0 \
-  --in-ch 4 --base 32 --stages 4 --native-size 512 --crop 512 --mask-kind skin_face_seg --epochs 30 --steps-per-epoch 220 --batch 12 --lr 3e-4 --act-thr-u8 3.0
+  --in-ch 4 --base 32 --stages 5 --native-size 512 --crop 384 \
+  --mask-kind skin_face_seg --epochs 40 --steps-per-epoch 500 \
+  --batch 16 --lr 3e-4 --act-thr-u8 3.0 --effect-crop-prob 0.50 \
+  --w-bg 0.85 --w-neg 1.00 --darken-only-penalty 0.25 \
+  --wide-exposure-aug --workers 8
 ```
 
 网络使用 SE 注意力、多尺度瓶颈和 EMA；损失包含活跃像素加权 L1、残差方向/幅度、梯度与未修改区域约束。预处理与超参数应针对自己的数据验证，本配方不声明可复现任何既有权重。

@@ -198,23 +198,104 @@ impl AcceleratedProvider {
     }
 }
 
+/// True only when `PM_AI_CPU` explicitly requests CPU execution (`"0"`, `"false"`, `"off"`, `"no"`,
+/// and empty values do NOT disable CUDA, preventing the desktop `PM_AI_CPU=0` silent-CPU hazard).
+pub fn pm_ai_cpu_enabled() -> bool {
+    match std::env::var("PM_AI_CPU") {
+        Ok(val) => {
+            let trimmed = val.trim();
+            !trimmed.is_empty()
+                && !trimmed.eq_ignore_ascii_case("0")
+                && !trimmed.eq_ignore_ascii_case("false")
+                && !trimmed.eq_ignore_ascii_case("off")
+                && !trimmed.eq_ignore_ascii_case("no")
+        }
+        Err(_) => false,
+    }
+}
+
+/// Canonical, single-source CUDA EP execution policy shared by key construction,
+/// ORT session creation, and `[pm-portrait]` diagnostic logs.
+#[derive(Debug, Clone)]
+pub struct CudaExecutionPolicy {
+    pub conv_algo_search: ort::ep::cuda::ConvAlgorithmSearch,
+    pub conv_max_workspace: bool,
+    pub strict_fp32: bool,
+}
+
+impl CudaExecutionPolicy {
+    pub fn conv_algo_label(&self) -> &'static str {
+        match self.conv_algo_search {
+            ort::ep::cuda::ConvAlgorithmSearch::Default => "Default",
+            ort::ep::cuda::ConvAlgorithmSearch::Heuristic => "Heuristic",
+            ort::ep::cuda::ConvAlgorithmSearch::Exhaustive => "Exhaustive",
+        }
+    }
+
+    pub fn tf32_label(&self) -> &'static str {
+        if self.strict_fp32 {
+            "disabled"
+        } else {
+            "ort_default"
+        }
+    }
+
+    pub fn precision_label(&self, ep: &str) -> &'static str {
+        if self.strict_fp32 {
+            "fp32_strict"
+        } else if ep.eq_ignore_ascii_case("cuda") {
+            "fp32_tf32_default"
+        } else {
+            "fp32"
+        }
+    }
+}
+
+/// Fingerprint of the actual ORT runtime dynamic library selected for this process
+/// so `ModelKey.session_options_hash` differentiates library swaps.
+pub fn ort_runtime_fingerprint() -> String {
+    let path = ORT_STATE
+        .lock()
+        .ok()
+        .and_then(|s| s.selected.clone())
+        .unwrap_or_else(resolve_ort_dylib);
+    let canonical = std::fs::canonicalize(&path).unwrap_or(path);
+    match std::fs::metadata(&canonical) {
+        Ok(meta) => {
+            let mtime = meta
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map_or(0, |d| d.as_nanos());
+            format!("{}:{}:{}", canonical.display(), meta.len(), mtime)
+        }
+        Err(_) => canonical.display().to_string(),
+    }
+}
+
 fn configured_cuda_device_id() -> Option<i32> {
-    if std::env::var_os("PM_AI_CPU").is_some() {
+    if pm_ai_cpu_enabled() {
         return None;
     }
     cuda_device_id()
 }
 
-fn configured_conv_algo_search() -> ort::ep::cuda::ConvAlgorithmSearch {
-    match std::env::var("PM_CUDA_CONV_ALGO")
-        .ok()
-        .as_deref()
-        .map(str::trim)
-    {
-        Some("heuristic" | "HEURISTIC") => ort::ep::cuda::ConvAlgorithmSearch::Heuristic,
-        Some("exhaustive" | "EXHAUSTIVE") => ort::ep::cuda::ConvAlgorithmSearch::Exhaustive,
-        _ => ort::ep::cuda::ConvAlgorithmSearch::Default,
+/// Parse explicit operator `PM_CUDA_CONV_ALGO` override.
+/// Explicit `DEFAULT` returns `Some(Default)` so rollback overrides model defaults instead of
+/// falling through as unset.
+pub(crate) fn configured_conv_algo_override() -> Option<ort::ep::cuda::ConvAlgorithmSearch> {
+    let raw = std::env::var("PM_CUDA_CONV_ALGO").ok()?;
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "" => None,
+        "default" => Some(ort::ep::cuda::ConvAlgorithmSearch::Default),
+        "heuristic" => Some(ort::ep::cuda::ConvAlgorithmSearch::Heuristic),
+        "exhaustive" => Some(ort::ep::cuda::ConvAlgorithmSearch::Exhaustive),
+        _ => Some(ort::ep::cuda::ConvAlgorithmSearch::Default),
     }
+}
+
+pub(crate) fn configured_conv_algo_search() -> ort::ep::cuda::ConvAlgorithmSearch {
+    configured_conv_algo_override().unwrap_or(ort::ep::cuda::ConvAlgorithmSearch::Default)
 }
 
 pub(crate) fn ensure_shared_cuda_env_allocator(device_id: i32) -> bool {
@@ -388,11 +469,19 @@ impl SessionRunExt for ort::session::Session {
         extract: impl FnOnce(&ort::session::SessionOutputs<'_>) -> Result<T>,
     ) -> Result<T> {
         let ro = cuda_shrink_run_options_for_session(self)?;
+        let trace = crate::portrait_trace::SessionTrace::current(self);
+        let started = trace.as_ref().map(|_| std::time::Instant::now());
         let outputs = match ro.as_ref() {
-            Some(ro) => self.run_with_options(inputs, ro).map_err(map_err)?,
-            None => self.run(inputs).map_err(map_err)?,
+            Some(ro) => self.run_with_options(inputs, ro),
+            None => self.run(inputs),
         };
-        extract(&outputs)
+        let run_ms = crate::portrait_trace::ms(started);
+        let ok = outputs.is_ok();
+        let result = outputs.map_err(map_err).and_then(|outputs| extract(&outputs));
+        if let Some(trace) = trace {
+            trace.finish_run(self, run_ms, ok);
+        }
+        result
     }
 }
 
@@ -406,10 +495,35 @@ pub(crate) fn accelerated_providers(
     AcceleratedProvider,
     ort::execution_providers::ExecutionProviderDispatch,
 )> {
+    accelerated_providers_for(strict_fp32, None)
+}
+
+pub(crate) fn accelerated_providers_for(
+    strict_fp32: bool,
+    model: Option<crate::analysis_models::AnalysisModelKind>,
+) -> Vec<(AcceleratedProvider, ort::execution_providers::ExecutionProviderDispatch)> {
+    let policy = model.map_or_else(
+        || crate::session::CudaExecutionPolicy {
+            conv_algo_search: configured_conv_algo_search(),
+            conv_max_workspace: false,
+            strict_fp32,
+        },
+        |kind| {
+            let mut p = kind.cuda_policy();
+            p.strict_fp32 = strict_fp32;
+            p
+        },
+    );
+    accelerated_providers_for_policy(policy)
+}
+
+pub(crate) fn accelerated_providers_for_policy(
+    policy: crate::session::CudaExecutionPolicy,
+) -> Vec<(AcceleratedProvider, ort::execution_providers::ExecutionProviderDispatch)> {
     let mut eps = Vec::new();
     #[cfg(target_os = "macos")]
     {
-        let _ = strict_fp32;
+        let _ = policy;
         eps.push((
             AcceleratedProvider::CoreMl,
             ort::ep::CoreML::default().build().error_on_failure(),
@@ -421,9 +535,9 @@ pub(crate) fn accelerated_providers(
             let mut cuda = ort::ep::CUDA::default()
                 .with_device_id(device_id)
                 .with_arena_extend_strategy(ort::ep::ArenaExtendStrategy::SameAsRequested)
-                .with_conv_max_workspace(false)
-                .with_conv_algorithm_search(configured_conv_algo_search());
-            if strict_fp32 {
+                .with_conv_max_workspace(policy.conv_max_workspace)
+                .with_conv_algorithm_search(policy.conv_algo_search);
+            if policy.strict_fp32 {
                 cuda = cuda.with_tf32(false);
             }
             eps.push((AcceleratedProvider::Cuda, cuda.build().error_on_failure()));
@@ -524,7 +638,7 @@ fn pm_session_with_precision(
     let mut selection = SessionSelection {
         registered_accelerator: None,
         accelerator_failures: Vec::new(),
-        acceleration_requested: !cpu && std::env::var_os("PM_AI_CPU").is_none(),
+        acceleration_requested: !cpu && !pm_ai_cpu_enabled(),
         runtime_library: ORT_STATE
             .lock()
             .map_err(|_| anyhow::anyhow!("ORT initialization lock poisoned"))?

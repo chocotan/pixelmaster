@@ -4,6 +4,8 @@
 //! `final_recipe_digest` and `target_epoch`, persisted in `CachePartition::EffectPyramidAndSnapshots`,
 //! and NEVER fed back into AI models, semantic analysis, or L3 color grading.
 
+use super::sync_prebake::{derive_sync_execution_plan, SyncEpochGuard};
+use crate::{cache_hub::SessionCacheHub, Recipe, SdkConfig};
 use anyhow::{ensure, Result};
 use pm_cache::{sha256_bytes, CachePartition, CacheStore, PinLevel, PutBlobRequest};
 use pm_engine::Frame;
@@ -25,6 +27,38 @@ pub struct EffectPyramidIdentity {
 }
 
 impl EffectPyramidIdentity {
+    /// Resolve the rendered or stored source only after cheap exclusions and verified model checks.
+    pub(crate) fn resolve(
+        hub: &SessionCacheHub,
+        config: &SdkConfig,
+        recipe: &Recipe,
+        target_epoch: u64,
+        custom_mask_digest: [u8; 32],
+        has_auxiliary_state: bool,
+        source: impl FnOnce() -> Result<([u8; 32], Option<[u8; 32]>)>,
+    ) -> Result<Option<Self>> {
+        if has_auxiliary_state || custom_mask_digest != [0; 32] || recipe.params.ai_denoise_amount > 0.0 {
+            return Ok(None);
+        }
+        let Some(render_dependency_digest) = hub.effect_render_dependency_digest(recipe, config, false)? else {
+            return Ok(None);
+        };
+        let (source_sha256, analysis) = source()?;
+        if analysis.is_none()
+            && derive_sync_execution_plan(recipe, false, false, config.retouch_models_dir.as_deref()).needs_analysis
+        {
+            return Ok(None);
+        }
+        Ok(Some(Self {
+            source_sha256,
+            final_recipe_digest: SyncEpochGuard::recipe_digest(recipe)?,
+            analysis_component_digest: analysis.unwrap_or([0; 32]),
+            custom_mask_digest,
+            target_epoch,
+            render_dependency_digest,
+        }))
+    }
+
     pub fn digest_hex(&self) -> String {
         let mut buf = Vec::with_capacity(136);
         buf.extend_from_slice(EFFECT_PYRAMID_ROLE.as_bytes());

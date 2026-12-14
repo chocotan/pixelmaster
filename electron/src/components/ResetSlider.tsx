@@ -55,6 +55,7 @@ export const ResetSlider: React.FC<ResetSliderProps> = React.memo(({
   onChange,
 }) => {
   const [editing, setEditing] = useState(false);
+  const editingRef = useRef(false);
   const [draft, setDraft] = useState('');
   const [dragValue, setDragValue] = useState<number | null>(null);
   const suppressNextChangeRef = useRef(false);
@@ -104,7 +105,7 @@ export const ResetSlider: React.FC<ResetSliderProps> = React.memo(({
   const originPct = Math.min(100, Math.max(0, (-min / span) * 100));
   const changed = isModified ?? Math.abs(displayValue - defaultValue) > Math.max(step * 0.25, 1e-4);
 
-  const flushDragCommit = (finalVal: number, keyboard = false) => {
+  const flushDragCommit = (finalVal: number, keyboard = false, releasedAtMs?: number) => {
     if (rafIdRef.current !== null) {
       cancelAnimationFrame(rafIdRef.current);
       rafIdRef.current = null;
@@ -129,7 +130,7 @@ export const ResetSlider: React.FC<ResetSliderProps> = React.memo(({
     setDragValue(null);
     const trigger: InteractionTrigger = keyboard ? 'drag_input' : 'pointer_up';
     const commitTrace = txId !== null
-      ? commitEdit(txId, finalVal, trigger)
+      ? commitEdit(txId, finalVal, trigger, releasedAtMs)
       : beginInteraction(trigger, label, field);
     if (txId === null && wasPointerHeld) setPointerActive(false);
     if (commitTrace !== undefined) {
@@ -179,7 +180,7 @@ export const ResetSlider: React.FC<ResetSliderProps> = React.memo(({
     suppressNextChangeRef.current = false;
     if (onReset) {
       onReset();
-    } else {
+    } else if (changed) {
       onChange(defaultValue, true);
     }
   };
@@ -192,18 +193,23 @@ export const ResetSlider: React.FC<ResetSliderProps> = React.memo(({
   };
 
   const formatted =
-    step < 0.2
+    step < 0.05
       ? displayValue.toFixed(2)
       : step < 1
         ? displayValue.toFixed(1)
         : Math.round(displayValue).toString();
 
   const commitText = () => {
+    if (!editingRef.current) return;
+    editingRef.current = false;
     setEditing(false);
     const parsed = Number.parseFloat(draft.replace(/[^\d.+-]/g, ''));
     if (Number.isFinite(parsed)) {
-      beginInteraction('drag_input', label, field);
-      onChange(Math.min(max, Math.max(min, parsed)), true);
+      const clamped = Math.min(max, Math.max(min, parsed));
+      if (Math.abs(clamped - value) > 1e-6) {
+        beginInteraction('drag_input', label, field);
+        onChange(clamped, true);
+      }
     }
   };
 
@@ -248,10 +254,10 @@ export const ResetSlider: React.FC<ResetSliderProps> = React.memo(({
             <button
               type="button"
               onClick={triggerReset}
-              className="opacity-0 group-hover:opacity-100 text-pm-text-muted hover:text-pm-accent transition-opacity"
+              className="opacity-55 group-hover:opacity-100 p-0.5 rounded text-pm-text-muted hover:text-pm-accent transition-opacity"
               title="重置"
             >
-              <RotateCcw className="w-2.5 h-2.5" />
+              <RotateCcw className="w-3 h-3" />
             </button>
           )}
           {editing ? (
@@ -262,8 +268,14 @@ export const ResetSlider: React.FC<ResetSliderProps> = React.memo(({
               onChange={(e) => setDraft(e.target.value)}
               onBlur={commitText}
               onKeyDown={(e) => {
-                if (e.key === 'Enter') commitText();
-                if (e.key === 'Escape') setEditing(false);
+                if (e.key === 'Enter') {
+                  e.preventDefault();
+                  commitText();
+                }
+                if (e.key === 'Escape') {
+                  editingRef.current = false;
+                  setEditing(false);
+                }
               }}
               className="w-12 bg-pm-surface-0 border border-pm-accent rounded px-1 py-0 text-right text-[11px] text-pm-text-1 outline-none font-mono"
             />
@@ -273,10 +285,12 @@ export const ResetSlider: React.FC<ResetSliderProps> = React.memo(({
               disabled={disabled}
               onClick={() => {
                 setDraft(formatted);
+                editingRef.current = true;
                 setEditing(true);
               }}
               onDoubleClick={(e) => {
                 e.stopPropagation();
+                editingRef.current = false;
                 setEditing(false);
                 triggerReset();
               }}
@@ -344,7 +358,7 @@ export const ResetSlider: React.FC<ResetSliderProps> = React.memo(({
           }}
           onPointerUp={(e) => {
             if (e.detail >= 2 || suppressNextChangeRef.current) return;
-            flushDragCommit(Number.parseFloat(e.currentTarget.value));
+            flushDragCommit(Number.parseFloat(e.currentTarget.value), false, e.nativeEvent.timeStamp);
           }}
           onPointerCancel={(e) => flushDragCommit(Number.parseFloat(e.currentTarget.value))}
           onLostPointerCapture={() => {

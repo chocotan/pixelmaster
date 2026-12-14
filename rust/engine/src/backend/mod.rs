@@ -171,6 +171,22 @@ pub trait RenderBackend: RawDenoiseBackend {
     ) -> Result<Frame> {
         unsupported("region rendering")
     }
+    fn supports_scaled_region(&self) -> bool {
+        false
+    }
+    #[allow(clippy::too_many_arguments)]
+    fn render_scaled_region_rgba(
+        &self,
+        _canvas_width: u32,
+        _canvas_height: u32,
+        _origin_x: u32,
+        _origin_y: u32,
+        _width: u32,
+        _height: u32,
+        _params: &AdjustParams,
+    ) -> Result<Frame> {
+        unsupported("scaled region rendering")
+    }
     fn export_rgba(&self, _params: &AdjustParams) -> Result<Frame> {
         unsupported("tiled export")
     }

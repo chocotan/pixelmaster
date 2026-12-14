@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { Pipette, Trash2 } from 'lucide-react';
 import type { AdjustParams, PointColorSelection } from '../types/editor';
 import { ResetSlider } from './ResetSlider';
@@ -55,6 +55,13 @@ export const PointColorPanel: React.FC<PointColorPanelProps> = ({
 }) => {
   const [selectedIdx, setSelectedIdx] = useState(0);
   const points = readActivePointColors(params);
+  const prevCountRef = useRef(points.length);
+  useEffect(() => {
+    if (points.length > prevCountRef.current) {
+      setSelectedIdx(points.length - 1);
+    }
+    prevCountRef.current = points.length;
+  }, [points.length]);
   const activeIdx = Math.min(selectedIdx, Math.max(0, points.length - 1));
   const activePoint = points[activeIdx];
 

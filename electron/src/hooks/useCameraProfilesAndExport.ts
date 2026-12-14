@@ -6,36 +6,27 @@ const startedFaceThumbKeys = new WeakMap<object, string>();
 import type {
   AdjustParams,
   CurveBank,
-  ExportJobInput,
-  ExportQueueSnapshot,
   LoadedPhotoInfo,
   RenderFrame,
 } from '../types/editor';
-import type { BatchExportRequest } from '../components/BatchExportModal';
-import {
-  createDefaultCustomMaskUiState,
-  serializeCustomMaskDocumentForCrop,
-  type CustomMaskUiState,
-} from '../state/customMasks';
-import { pathDirname, pathJoin } from '../utils/platform';
+import { usePhotoExport, type PhotoExportOptions } from '../features/export/usePhotoExport';
+import { clearDcpTimer } from '../features/history/nativeReplay';
+import type { useManualTools } from './useManualTools';
 import type { OriginalHist } from './useRenderPipeline';
 import { editorActions, editorStore, selectActivePhoto, useEditorStore } from '../store/editorStore';
 
-export interface UseCameraProfilesAndExportOptions {
+export interface UseCameraProfilesAndExportOptions extends PhotoExportOptions {
+  dcpProfilePathRef: React.MutableRefObject<string | null>;
+  localCurvesRef: React.MutableRefObject<Record<string, CurveBank>>;
+  customMaskUiRef: React.MutableRefObject<import('../state/customMasks').CustomMaskUiState>;
   afterFrame: RenderFrame | null;
   paramsRef: React.MutableRefObject<AdjustParams | null>;
   invalidateRecipeCaches: () => void;
   compareMode: 'none' | 'before' | 'split';
   compareModeRef: React.MutableRefObject<'none' | 'before' | 'split'>;
-  photoEpoch: React.MutableRefObject<number>;
-  nativeReadyEpoch: React.MutableRefObject<number>;
-  dcpProfilePathRef: React.MutableRefObject<string | null>;
   dcpAmountTimer: React.MutableRefObject<number | null>;
-  localCurvesRef: React.MutableRefObject<Record<string, CurveBank>>;
-  customMaskUiRef: React.MutableRefObject<CustomMaskUiState>;
   runAiRef: React.MutableRefObject<(() => Promise<void>) | null>;
-  renderQueue: { clear: () => void };
-  comparisonFrames: { clear: () => void };
+  runPhotoEdit: ReturnType<typeof useManualTools>['runPhotoEdit'];
   setDcpProfilePath: (path: string | null) => void;
   setOriginalHist: React.Dispatch<React.SetStateAction<OriginalHist | null>>;
   refreshDcpProfiles: (meta?: LoadedPhotoInfo | null) => Promise<void>;
@@ -52,8 +43,13 @@ export interface UseCameraProfilesAndExportOptions {
     nextLocalCurves?: Record<string, CurveBank>,
     settled?: boolean,
   ) => void;
-  showToast?: (msg: string, action?: { label: string; onClick: () => void } | null) => void;
 }
+
+export type UseCameraProfilesAndExportInput = Omit<
+  UseCameraProfilesAndExportOptions,
+  'dcpProfilePathRef' | 'localCurvesRef' | 'customMaskUiRef'
+> &
+  Partial<Pick<UseCameraProfilesAndExportOptions, 'dcpProfilePathRef' | 'localCurvesRef' | 'customMaskUiRef'>>;
 
 export function useCameraProfilesAndExport({
   afterFrame,
@@ -68,39 +64,29 @@ export function useCameraProfilesAndExport({
   localCurvesRef,
   customMaskUiRef,
   runAiRef,
-  renderQueue,
-  comparisonFrames,
+  runPhotoEdit,
+  enqueueWriteBarrier,
   setDcpProfilePath,
   setOriginalHist,
   refreshDcpProfiles,
   commitState,
   scheduleRender,
   showToast,
-}: UseCameraProfilesAndExportOptions) {
+}: UseCameraProfilesAndExportInput) {
   const activePhoto = useEditorStore(selectActivePhoto);
-  const activeIndex = useEditorStore((s) => s.activeIndex);
   const activeMeta = useEditorStore((s) => s.activeMeta);
-  const photos = useEditorStore((s) => s.photos);
-  const params = useEditorStore((s) => s.params);
-  const curves = useEditorStore((s) => s.curves);
-  const localCurves = useEditorStore((s) => s.localCurves);
   const aiSummary = useEditorStore((s) => s.aiSummary);
   const aiBusy = useEditorStore((s) => s.aiBusy);
   const photoLoading = useEditorStore((s) => s.photoLoading);
   const rendering = useEditorStore((s) => s.rendering);
   const faceThumbnails = useEditorStore((s) => s.faceThumbnails);
-  const dcpProfilePath = useEditorStore((s) => s.dcpProfilePath);
   const {
     setParams,
-    setPhotos,
     setAiBusy,
     setAiSummary,
     setFaceThumbnails,
     setDcpBusy,
     setOverlayFrame,
-    setExporting,
-    setExportProgress,
-    setTasks,
     setErrorMsg,
   } = editorActions;
   const handleRunAiAnalysis = async () => {
@@ -116,7 +102,7 @@ export function useCameraProfilesAndExport({
       const current=editorStore.getState();
       const liveParams=paramsRef.current ?? current.params;
       if (liveParams) {
-        void scheduleRender(liveParams,current.curves,compareModeRef.current,localCurvesRef.current,!isInteractionActive());
+        void scheduleRender(liveParams,current.curves,compareModeRef.current,localCurvesRef?.current ?? current.localCurves,!isInteractionActive());
       }
     } catch (err) {
       if (epoch === photoEpoch.current && !isSdkCancellationError(err)) setErrorMsg(String(err));
@@ -221,54 +207,38 @@ export function useCameraProfilesAndExport({
     };
   }, [activePhoto, aiSummary, afterFrame, photoLoading, rendering, faceThumbnails, photoEpoch, setFaceThumbnails]);
 
-  const handleSelectBuiltinProfile = async (profileId: number) => {
-    if (!params) return;
-    const epoch = photoEpoch.current;
-    setDcpBusy(true);
-    try {
-      if (dcpProfilePath) {
-        await window.pixelmaster.setDcpProfile(null, 100);
-        if (epoch !== photoEpoch.current) return;
-        setDcpProfilePath(null);
-        setPhotos((prev) =>
-          prev.map((item, i) => (i === activeIndex ? { ...item, dcpProfilePath: null } : item)),
-        );
+  const selectProfile = async (path: string | null, profileId: number) => {
+    if (nativeReadyEpoch.current !== photoEpoch.current) return;
+    clearDcpTimer(dcpAmountTimer);
+    await runPhotoEdit(async (isCurrent) => {
+      const s = editorStore.getState();
+      if (!s.params) return;
+      setDcpBusy(true);
+      try {
+        if (path || s.dcpProfilePath) {
+          await window.pixelmaster.setDcpProfile(path, path ? s.params.profileAmount ?? 100 : 100);
+          if (!isCurrent()) return;
+          if (path && window.pixelmaster.getDcpProfileEvidence) {
+            const evidence = await window.pixelmaster.getDcpProfileEvidence(path);
+            if (!isCurrent()) return;
+            editorActions.setDcpEvidence(path, evidence);
+          }
+          setDcpProfilePath(path);
+        }
+        const latest = editorStore.getState();
+        if (latest.params) commitState({ ...latest.params, profileId }, latest.curves, true, path ? 'dcpProfile' : 'profileId');
+      } finally {
+        if (isCurrent()) setDcpBusy(false);
       }
-      commitState({ ...params, profileId }, curves, true, 'profileId');
-    } catch (err) {
-      if (epoch === photoEpoch.current) setErrorMsg(String(err));
-    } finally {
-      setDcpBusy(false);
-    }
+    });
   };
 
-  const handleSelectDcpProfile = async (nextPath: string) => {
-    if (!params || !activePhoto) return;
-    const epoch = photoEpoch.current;
-    setDcpBusy(true);
-    try {
-      const nextAmount = params.profileAmount ?? 100;
-      await window.pixelmaster.setDcpProfile(nextPath, nextAmount);
-      if (epoch !== photoEpoch.current) return;
-      setDcpProfilePath(nextPath);
-      const nextParams = { ...params, profileId: 0 };
-      setPhotos((prev) =>
-        prev.map((item, i) =>
-          i === activeIndex
-            ? { ...item, params: nextParams, curves, dcpProfilePath: nextPath }
-            : item,
-        ),
-      );
-      commitState(nextParams, curves, true, 'dcpProfile');
-    } catch (err) {
-      if (epoch === photoEpoch.current) setErrorMsg(String(err));
-    } finally {
-      setDcpBusy(false);
-    }
-  };
+  const handleSelectBuiltinProfile = (id: number) => selectProfile(null, id);
+  const handleSelectDcpProfile = (path: string) => selectProfile(path, 0);
 
   const handleProfileAmountChange = (amount: number, commit: boolean) => {
-    if (!params) return;
+    const { params, curves, dcpProfilePath } = editorStore.getState();
+    if (!params || nativeReadyEpoch.current !== photoEpoch.current) return;
     const nextParams = { ...params, profileAmount: amount };
     if (!dcpProfilePath) {
       commitState(nextParams, curves, commit, 'profileAmount');
@@ -277,34 +247,29 @@ export function useCameraProfilesAndExport({
     setParams(nextParams);
     setOverlayFrame(null);
     setOriginalHist(null);
-    if (dcpAmountTimer.current !== null) {
-      window.clearTimeout(dcpAmountTimer.current);
-      dcpAmountTimer.current = null;
-    }
+    clearDcpTimer(dcpAmountTimer);
     const epoch = photoEpoch.current;
-    const applyAmount = async (settled: boolean) => {
+    const applyAmount = () => {
       if (epoch !== photoEpoch.current) return;
-      try {
+      dcpAmountTimer.current = null;
+      void runPhotoEdit(async (isCurrent) => {
+        if (editorStore.getState().dcpProfilePath !== dcpProfilePath) return;
         await window.pixelmaster.setDcpProfile(dcpProfilePath, amount);
-        if (epoch !== photoEpoch.current) return;
-        if (settled) {
-          commitState(nextParams, curves, true, 'profileAmount');
-        } else {
-          void scheduleRender(nextParams, curves, compareMode, localCurves, false);
+        if (!isCurrent()) return;
+        if (window.pixelmaster.getDcpProfileEvidence) {
+          const evidence = await window.pixelmaster.getDcpProfileEvidence(dcpProfilePath);
+          if (!isCurrent()) return;
+          editorActions.setDcpEvidence(dcpProfilePath, evidence);
         }
-      } catch (err) {
-        if (epoch === photoEpoch.current) setErrorMsg(String(err));
-      }
+        const latest = editorStore.getState();
+        if (latest.params?.profileAmount !== amount || latest.dcpProfilePath !== dcpProfilePath) return;
+        invalidateRecipeCaches();
+        if (commit) commitState(latest.params, latest.curves, true, 'profileAmount');
+        else scheduleRender(latest.params, latest.curves, compareMode, latest.localCurves, false);
+      });
     };
-    if (commit) {
-      void applyAmount(true);
-    } else {
-      dcpAmountTimer.current = window.setTimeout(() => {
-        if (epoch !== photoEpoch.current) return;
-        dcpAmountTimer.current = null;
-        void applyAmount(false);
-      }, 120);
-    }
+    if (commit) applyAmount();
+    else dcpAmountTimer.current = window.setTimeout(applyAmount, 120);
   };
 
   const handleImportDcpFiles = async () => {
@@ -344,125 +309,15 @@ export function useCameraProfilesAndExport({
     }
   };
 
-  // Subscribe to Electron Main background export queue events so progress stays live across UI views
-  useEffect(() => {
-    const applySnapshot = (snap: ExportQueueSnapshot) => {
-      setTasks(snap.items);
-      setExporting(snap.activeCount > 0);
-      const running = snap.items.find((t) => t.status === 'running');
-      if (running) {
-        const pct = Math.round((running.progress ?? 0) * 100);
-        setExportProgress(`${running.fileName} · ${running.stage ?? '处理中'} (${pct}%)`);
-      } else if (snap.activeCount === 0 && snap.batchCompleted) {
-        const { succeeded, failed, canceled, lastOutDir } = snap.batchCompleted;
-        const parts: string[] = [];
-        if (succeeded > 0) parts.push(`成功导出 ${succeeded} 张`);
-        if (failed > 0) parts.push(`失败 ${failed} 张`);
-        if (canceled > 0) parts.push(`已取消 ${canceled} 张`);
-        const summary = parts.join('，') || '导出任务已结束';
-        setExportProgress(summary);
-        if (showToast) {
-          showToast(
-            summary,
-            lastOutDir
-              ? {
-                  label: '打开目录',
-                  onClick: () => void window.pixelmaster.openPath(lastOutDir),
-                }
-              : null,
-          );
-        }
-      }
-    };
-
-    void window.pixelmaster
-      ?.exportGetState?.()
-      .then((snap) => {
-        if (snap) applySnapshot(snap);
-      })
-      .catch(() => {});
-
-    const unsub = window.pixelmaster?.onExportEvent?.((snap) => {
-      applySnapshot(snap);
-    });
-    return () => {
-      unsub?.();
-    };
-  }, [setTasks, setExporting, setExportProgress, showToast]);
-
-  const handleExport = async (opts: BatchExportRequest) => {
-    if (!activePhoto || !params) return;
-    const epoch = photoEpoch.current;
-    try {
-      const state = editorStore.getState();
-      const targets = opts.scope === 'all'
-        ? state.photos
-        : opts.scope === 'selected'
-          ? [...state.selectedPhotoIndices].sort((a, b) => a - b)
-            .map((idx) => state.photos[idx]).filter((p): p is NonNullable<typeof p> => Boolean(p))
-          : [activePhoto];
-      if (!targets.length) return;
-
-      // Serialize every recipe before awaiting native state so subsequent editing cannot change a queued snapshot.
-      const jobs: ExportJobInput[] = targets.map((item) => {
-        const isCurrent = item.path === activePhoto.path;
-        const itemParams = isCurrent ? params : item.params;
-        const itemLocalCurves = isCurrent ? localCurvesRef.current : (item.localCurves ?? {});
-        const maskUi = isCurrent ? customMaskUiRef.current
-          : ((item.customMasks as CustomMaskUiState | undefined) ?? createDefaultCustomMaskUiState());
-        const { docJson, cropJson } = serializeCustomMaskDocumentForCrop(maskUi.document, itemParams.crop);
-        return {
-          photoPath: item.path,
-          outDir: opts.dirMode === 'custom' && opts.customDir.trim()
-            ? opts.customDir.trim() : pathJoin(pathDirname(item.path), 'pixelmaster_export'),
-          format: opts.format, quality: opts.quality,
-          paramsJson: JSON.stringify(itemParams), curvesJson: JSON.stringify(isCurrent ? curves : item.curves),
-          localCurvesJson: Object.keys(itemLocalCurves).length ? JSON.stringify(itemLocalCurves) : null,
-          dcpProfilePath: isCurrent ? dcpProfilePathRef.current : (item.dcpProfilePath ?? null),
-          customMasksDocJson: docJson, customMasksCropJson: cropJson,
-          manualLiquify: item.manualLiquify ?? null, manualRepair: item.manualRepair ?? null,
-        };
-      });
-      const currentJob = jobs.find((job) => job.photoPath === activePhoto.path);
-      if (currentJob) {
-        if (nativeReadyEpoch.current !== epoch) throw new Error('原图尚未加载完成，请等待预览就绪后导出。');
-        for (const [command, field] of [
-          [window.pixelmaster.liquifyCommand, 'manualLiquify'],
-          [window.pixelmaster.repairCommand, 'manualRepair'],
-        ] as const) {
-          const result = JSON.parse(await command(JSON.stringify({ action: 'exportState' }))) as { state?: unknown };
-          if (photoEpoch.current !== epoch || nativeReadyEpoch.current !== epoch) {
-            throw new Error('导出快照期间切换了原图，请重新提交导出。');
-          }
-          if (!result || !(result.state === null || typeof result.state === 'string')) {
-            throw new Error('无法读取完整的手工编辑快照，请重试导出。');
-          }
-          currentJob[field] = result.state;
-        }
-      }
-      const snap = await window.pixelmaster.exportEnqueue(jobs);
-      setTasks(snap.items);
-      setExporting(snap.activeCount > 0);
-      setExportProgress(`已加入后台导出队列 (${jobs.length} 张)`);
-      showToast?.(`已加入后台导出队列 (${jobs.length} 张)，可继续修图`);
-    } catch (err) {
-      const message = `提交导出任务失败: ${String(err)}`;
-      setExportProgress(message);
-      setErrorMsg(message);
-    }
-  };
-
-  const handleCancelExportTask = (id: string) => {
-    void window.pixelmaster.exportCancel(id).catch((err) => setErrorMsg(String(err)));
-  };
-
-  const handleCancelAllExports = () => {
-    void window.pixelmaster.exportCancelAll().catch((err) => setErrorMsg(String(err)));
-  };
-
-  const handleClearFinishedExports = () => {
-    void window.pixelmaster.exportClearFinished().catch((err) => setErrorMsg(String(err)));
-  };
+  const exportActions = usePhotoExport({
+    photoEpoch,
+    nativeReadyEpoch,
+    dcpProfilePathRef,
+    localCurvesRef,
+    customMaskUiRef,
+    enqueueWriteBarrier,
+    showToast,
+  });
 
   return {
     handleRunAiAnalysis,
@@ -472,9 +327,6 @@ export function useCameraProfilesAndExport({
     handleImportDcpFiles,
     handleAddDcpDir,
     handleRemoveDcpDir,
-    handleExport,
-    handleCancelExportTask,
-    handleCancelAllExports,
-    handleClearFinishedExports,
+    ...exportActions,
   };
 }

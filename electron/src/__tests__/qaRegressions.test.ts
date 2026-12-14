@@ -4,8 +4,8 @@ import { describe, expect, it } from 'vitest';
 import {
   collectSectionDefaults,
   PORTRAIT_SECTIONS_BOTTOM,
-  FACE_RESHAPE_TABS,
 } from '../schema/portraitSchema';
+import { FACE_RESHAPE_TABS } from '../schema/portrait/shape';
 import { PORTRAIT_GROUPS } from '../schema/controls';
 
 const srcDir = path.resolve(__dirname, '..');

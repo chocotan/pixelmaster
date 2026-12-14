@@ -73,7 +73,7 @@ describe('manual liquify backend command order', () => {
     expect(JSON.parse(editorStore.getState().photos[0].manualLiquify!)).toEqual(applied);
     expect(rafs.size).toBe(0);
     expect(options.scheduleRender).toHaveBeenLastCalledWith(editorStore.getState().params,
-      editorStore.getState().curves, 'none', {}, true);
+      editorStore.getState().curves, 'none', {}, true, expect.any(Function));
   });
 
   it('flushes the previous stroke before a second beginStroke without dropping its pending RAF', async () => {

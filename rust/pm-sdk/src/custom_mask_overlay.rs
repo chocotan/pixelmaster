@@ -129,6 +129,7 @@ impl Session {
         let cy = (sv.clamp(0.0, 1.0) * (sh.saturating_sub(1) as f32)).round() as isize;
         let mut acc = [0.0f64; 3];
         let mut count = 0.0f64;
+        let needs_linearize = !decoded.is_linear();
         for dy in -1..=1 {
             let y = (cy + dy).clamp(0, sh as isize - 1) as usize;
             for dx in -1..=1 {
@@ -139,7 +140,13 @@ impl Session {
                     let bits = u16::from_le_bytes([decoded.pixels_f16[b], decoded.pixels_f16[b + 1]]);
                     let v = f16_bits_to_f32(bits);
                     if v.is_finite() {
-                        acc[c] += f64::from(v.max(0.0));
+                        let clamped = v.max(0.0);
+                        let lin = if needs_linearize {
+                            pm_engine::srgb_to_linear(clamped.min(1.0))
+                        } else {
+                            clamped
+                        };
+                        acc[c] += f64::from(lin);
                     }
                 }
                 count += 1.0;

@@ -63,7 +63,7 @@ impl RunningInput {
             extent: (cache.base.width, cache.base.height),
             rgb,
         };
-        session.detailed_timings.mask_and_roi_ms += started.elapsed().as_secs_f64() * 1000.0;
+        session.diagnostics.detailed.mask_and_roi_ms += started.elapsed().as_secs_f64() * 1000.0;
         Ok(input)
     }
 }

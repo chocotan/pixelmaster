@@ -93,66 +93,6 @@ fn encode_jpeg(rgb: &[u8], w: u32, h: u32, quality: u8) -> Result<Vec<u8>> {
     Ok(out.into_inner())
 }
 
-fn thumbnail_cache_dir() -> Option<std::path::PathBuf> {
-    if let Ok(explicit) = std::env::var("PM_THUMB_CACHE_DIR") {
-        if !explicit.is_empty() {
-            return Some(std::path::PathBuf::from(explicit));
-        }
-    }
-    #[cfg(target_os = "macos")]
-    {
-        std::env::var_os("HOME").map(|h| {
-            std::path::PathBuf::from(h)
-                .join("Library")
-                .join("Caches")
-                .join("pixelmaster")
-                .join("thumbs")
-        })
-    }
-    #[cfg(target_os = "windows")]
-    {
-        std::env::var_os("LOCALAPPDATA")
-            .or_else(|| std::env::var_os("APPDATA"))
-            .map(|d| std::path::PathBuf::from(d).join("pixelmaster").join("thumbs"))
-    }
-    #[cfg(all(not(target_os = "macos"), not(target_os = "windows")))]
-    {
-        std::env::var_os("XDG_CACHE_HOME")
-            .map(std::path::PathBuf::from)
-            .or_else(|| std::env::var_os("HOME").map(|h| std::path::PathBuf::from(h).join(".cache")))
-            .map(|d| d.join("pixelmaster").join("thumbs"))
-    }
-}
-
-fn thumbnail_cache_key(path: &Path, max_dim: u32) -> Option<String> {
-    let meta = std::fs::metadata(path).ok()?;
-    let len = meta.len();
-    let mtime = meta
-        .modified()
-        .ok()
-        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-        .map(|d| (d.as_secs(), d.subsec_nanos()))
-        .unwrap_or((0, 0));
-    let canonical = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
-    // 128-bit dual FNV-1a digest for collision-free, zero-dependency cache filenames.
-    let mut h1: u64 = 0xcbf2_9ce4_8422_2325;
-    let mut h2: u64 = 0x8422_2325_cbf2_9ce4;
-    let mut feed = |bytes: &[u8]| {
-        for &b in bytes {
-            h1 ^= b as u64;
-            h1 = h1.wrapping_mul(0x0000_0100_0000_01b3);
-            h2 = h2.wrapping_mul(0x0000_0100_0000_01b3) ^ (b as u64).wrapping_add(0x9e37);
-        }
-    };
-    feed(b"v2-exif-fit");
-    feed(canonical.to_string_lossy().as_bytes());
-    feed(&len.to_le_bytes());
-    feed(&mtime.0.to_le_bytes());
-    feed(&mtime.1.to_le_bytes());
-    feed(&max_dim.to_le_bytes());
-    Some(format!("{h1:016x}{h2:016x}.jpg"))
-}
-
 struct ThumbGate {
     active: std::sync::Mutex<usize>,
     cv: std::sync::Condvar,
@@ -209,6 +149,38 @@ fn encode_oriented_jpeg_thumbnail(
     encode_jpeg(t.as_raw(), t.width(), t.height(), 82)
 }
 
+fn decode_thumbnail_pixels(bytes: &[u8], max_dim: u32) -> Result<image::DynamicImage> {
+    #[cfg(feature = "turbo")]
+    if bytes.starts_with(&[0xff, 0xd8]) {
+        if let Some(scaled) = scaled_jpeg(bytes, max_dim) {
+            return Ok(scaled);
+        }
+    }
+    #[cfg(not(feature = "turbo"))]
+    let _ = max_dim;
+    Ok(image::ImageReader::new(std::io::Cursor::new(bytes)).with_guessed_format()?.decode()?)
+}
+
+#[cfg(feature = "turbo")]
+fn scaled_jpeg(bytes: &[u8], max_dim: u32) -> Option<image::DynamicImage> {
+    use turbojpeg::{Decompressor, Image, PixelFormat, ScalingFactor};
+    let mut decoder = Decompressor::new().ok()?;
+    let header = decoder.read_header(bytes).ok()?;
+    let edge = header.width.max(header.height);
+    let scale = [ScalingFactor::ONE_EIGHTH, ScalingFactor::ONE_QUARTER, ScalingFactor::ONE_HALF]
+        .into_iter().find(|factor| factor.scale(edge) >= max_dim as usize)?;
+    decoder.set_scaling_factor(scale).ok()?;
+    let (width, height) = (scale.scale(header.width), scale.scale(header.height));
+    let pitch = width.checked_mul(3)?;
+    let len = pitch.checked_mul(height)?;
+    if len > 128 * 1024 * 1024 { return None; }
+    let mut pixels = vec![0; len];
+    decoder.decompress(bytes, Image {
+        pixels: &mut pixels[..], width, pitch, height, format: PixelFormat::RGB,
+    }).ok()?;
+    image::RgbImage::from_raw(width as u32, height as u32, pixels).map(image::DynamicImage::ImageRgb8)
+}
+
 fn fit_embedded_jpeg_thumbnail(jpg: Vec<u8>, max_dim: u32) -> Result<Vec<u8>> {
     let orientation = read_source_orientation(&mut std::io::Cursor::new(&jpg));
     let dims = image::ImageReader::with_format(std::io::Cursor::new(&jpg), image::ImageFormat::Jpeg)
@@ -217,42 +189,24 @@ fn fit_embedded_jpeg_thumbnail(jpg: Vec<u8>, max_dim: u32) -> Result<Vec<u8>> {
     if orientation == 1 && dims.is_some_and(|(w, h)| w.max(h) <= max_dim) {
         return Ok(jpg);
     }
-    let img = image::ImageReader::with_format(std::io::Cursor::new(&jpg), image::ImageFormat::Jpeg)
-        .decode()?;
+    let img = decode_thumbnail_pixels(&jpg, max_dim)?;
     encode_oriented_jpeg_thumbnail(img, orientation, max_dim)
 }
 
-/// Small JPEG thumbnail for a photo path with persistent cross-platform disk caching.
+/// Generate a JPEG without consulting or populating a cache.
 /// RAW: embedded preview first (resized to `max_dim`), full background decode as fallback.
 pub fn thumbnail(path: &Path, max_dim: u32) -> Result<Vec<u8>> {
-    let cache_path = thumbnail_cache_dir()
-        .zip(thumbnail_cache_key(path, max_dim))
-        .map(|(dir, key)| dir.join(key));
-    if let Some(cp) = &cache_path {
-        if let Ok(bytes) = std::fs::read(cp) {
-            if bytes.len() > 2 && bytes[0] == 0xFF && bytes[1] == 0xD8 {
-                return Ok(bytes);
-            }
-        }
-    }
     let max_dim = max_dim.max(1);
-    let ext = path
-        .extension()
-        .and_then(|e| e.to_str())
-        .map(|e| e.to_ascii_lowercase())
-        .unwrap_or_default();
-    let jpg = if RAW_EXTS.contains(&ext.as_str()) {
+    if source_decoder_route(path) == "libraw" {
         // Isolate fast camera-embedded JPEG extraction from the heavy full-RAW decode gate.
         let slot = acquire_thumb_slot();
         if let Some(jpg) = crate::raw::extract_thumb_jpeg(path) {
-            let fitted = fit_embedded_jpeg_thumbnail(jpg, max_dim)?;
-            drop(slot);
-            fitted
+            fit_embedded_jpeg_thumbnail(jpg, max_dim)
         } else {
             drop(slot);
             let (d, _) = pm_render_contract::memory::in_background(|| decode_file_with_meta(path))?;
-            let scale = (d.width.max(d.height) + max_dim - 1) / max_dim;
-            let (tw, th) = (d.width / scale, d.height / scale);
+            let scale = d.width.max(d.height).div_ceil(max_dim);
+            let (tw, th) = ((d.width / scale).max(1), (d.height / scale).max(1));
             let px = &d.pixels_f16;
             let mut rgb = vec![0u8; (tw * th * 3) as usize];
             for y in 0..th {
@@ -268,7 +222,7 @@ pub fn thumbnail(path: &Path, max_dim: u32) -> Result<Vec<u8>> {
                     }
                 }
             }
-            encode_jpeg(&rgb, tw, th, 82)?
+            encode_jpeg(&rgb, tw, th, 82)
         }
     } else {
         let _slot = acquire_thumb_slot();
@@ -276,23 +230,10 @@ pub fn thumbnail(path: &Path, max_dim: u32) -> Result<Vec<u8>> {
             let _permit = decode_permit();
             let bytes = std::fs::read(path)?;
             let orientation = read_source_orientation(&mut std::io::Cursor::new(&bytes));
-            let img = image::ImageReader::new(std::io::Cursor::new(&bytes))
-                .with_guessed_format()?
-                .decode()?;
+            let img = decode_thumbnail_pixels(&bytes, max_dim)?;
             encode_oriented_jpeg_thumbnail(img, orientation, max_dim)
-        })?
-    };
-    if let Some(cp) = cache_path {
-        if let Some(parent) = cp.parent() {
-            if std::fs::create_dir_all(parent).is_ok() {
-                let tmp = cp.with_extension(format!("tmp.{}", std::process::id()));
-                if std::fs::write(&tmp, &jpg).is_ok() {
-                    let _ = std::fs::rename(&tmp, &cp);
-                }
-            }
-        }
+        })
     }
-    Ok(jpg)
 }
 
 pub fn decode_file(path: &Path) -> Result<DecodedImage> {
@@ -300,7 +241,7 @@ pub fn decode_file(path: &Path) -> Result<DecodedImage> {
 }
 
 /// Decode `path` and return RAW camera calibration metadata without acquiring a nested decode permit.
-/// Callers (`RawDecodeCoordinator`, `decode_file_with_meta`) hold a single outer permit (`M2`).
+/// Callers (`RawDecodeCoordinator`, `decode_file_with_meta_and_route`) hold a single outer permit (`M2`).
 pub fn decode_file_with_meta_unlocked(
     path: &Path,
     route_hint: &Path,
@@ -316,16 +257,23 @@ pub fn decode_file_with_meta_unlocked(
 /// Decode `path` and also return RAW camera calibration metadata (`RawColorMeta`)
 /// when decoded via LibRaw so `.dcp` camera profiles can be evaluated without re-decoding.
 pub fn decode_file_with_meta(path: &Path) -> Result<(DecodedImage, Option<crate::dcp::RawColorMeta>)> {
+    decode_file_with_meta_and_route(path, path)
+}
+
+/// Decode a pinned snapshot with its original RAW/raster route and camera metadata.
+pub fn decode_file_with_meta_and_route(
+    path: &Path,
+    route_hint: &Path,
+) -> Result<(DecodedImage, Option<crate::dcp::RawColorMeta>)> {
     let _permit = decode_permit();
-    decode_file_with_meta_unlocked(path, path)
+    decode_file_with_meta_unlocked(path, route_hint)
 }
 
 /// Decode bytes exposed at `path` while selecting the decoder from `route_hint`.
 /// This lets qualification tools decode an immutable `/proc/.../fd/...` snapshot
 /// without losing the original filename's RAW/raster route.
 pub fn decode_file_with_route(path: &Path, route_hint: &Path) -> Result<DecodedImage> {
-    let _permit = decode_permit();
-    decode_file_with_meta_unlocked(path, route_hint).map(|(img, _)| img)
+    decode_file_with_meta_and_route(path, route_hint).map(|(img, _)| img)
 }
 
 fn decode_permit() -> pm_render_contract::memory::Permit<'static> {
@@ -384,10 +332,6 @@ fn read_exif(path: &Path) -> ExifInfo {
         focal: get(exif::Tag::FocalLength),
         exposure_bias: bias,
     }
-}
-
-fn decode_raw(path: &Path, exif: ExifInfo) -> Result<DecodedImage> {
-    decode_raw_with_meta(path, exif).map(|(img, _)| img)
 }
 
 fn u16_to_f16_lut() -> &'static [u16] {

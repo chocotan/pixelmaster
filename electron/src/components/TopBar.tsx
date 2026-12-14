@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
   ChevronDown,
   CopyCheck,
@@ -97,6 +97,33 @@ export const TopBar: React.FC<TopBarProps> = React.memo(({
 }) => {
   const [historyMenuOpen, setHistoryMenuOpen] = useState(false);
   const [progressOpen, setProgressOpen] = useState(false);
+  const historyMenuRef = useRef<HTMLDivElement | null>(null);
+  const progressMenuRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    if (!historyMenuOpen && !progressOpen) return;
+    const onPointerDown = (e: MouseEvent) => {
+      const target = e.target as Node | null;
+      if (historyMenuOpen && historyMenuRef.current && target && !historyMenuRef.current.contains(target)) {
+        setHistoryMenuOpen(false);
+      }
+      if (progressOpen && progressMenuRef.current && target && !progressMenuRef.current.contains(target)) {
+        setProgressOpen(false);
+      }
+    };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        setHistoryMenuOpen(false);
+        setProgressOpen(false);
+      }
+    };
+    window.addEventListener('mousedown', onPointerDown);
+    window.addEventListener('keydown', onKeyDown);
+    return () => {
+      window.removeEventListener('mousedown', onPointerDown);
+      window.removeEventListener('keydown', onKeyDown);
+    };
+  }, [historyMenuOpen, progressOpen]);
 
   const activeTasks = tasks.filter((t) => t.status === 'running' || t.status === 'queued');
   const runningTask = tasks.find((t) => t.status === 'running');
@@ -107,19 +134,19 @@ export const TopBar: React.FC<TopBarProps> = React.memo(({
   const runningPct = runningTask ? Math.round((runningTask.progress ?? 0) * 100) : 0;
 
   return (
-    <header className="relative h-11 bg-pm-surface-2 border-b border-pm-border px-3 flex items-center justify-between gap-3 select-none shrink-0 z-30">
+    <header className="relative h-12 bg-pm-surface-2 border-b border-pm-border px-3 grid grid-cols-[1fr_auto_1fr] items-center gap-3 select-none shrink-0 z-30">
       {/* Left: Home + Project title */}
       <div className="flex items-center gap-2.5 min-w-0">
         <button
           type="button"
           onClick={onGoHome}
           title="返回项目管理"
-          className="w-7 h-7 rounded hover:bg-pm-surface-3 text-pm-text-1 hover:text-white flex items-center justify-center transition shrink-0"
+          className="w-8 h-8 rounded hover:bg-pm-surface-3 text-pm-text-1 flex items-center justify-center transition shrink-0"
         >
           <Home className="w-4 h-4" />
         </button>
 
-        <div className="w-px h-3.5 bg-pm-hover" />
+        <div className="w-px h-4 bg-pm-hover" />
 
         <div className="flex items-center gap-1.5 min-w-0">
           <select
@@ -131,7 +158,7 @@ export const TopBar: React.FC<TopBarProps> = React.memo(({
                 onGoHome();
               }
             }}
-            className="h-7 max-w-[160px] bg-transparent hover:bg-pm-surface-3 rounded px-1.5 text-xs font-medium text-pm-text-1 outline-none cursor-pointer truncate"
+            className="h-8 max-w-[160px] bg-transparent hover:bg-pm-surface-3 rounded px-1.5 text-xs font-medium text-pm-text-1 outline-none cursor-pointer truncate"
             title="切换工程项目"
           >
             {!activeProjectPath && <option value="" className="bg-pm-surface-2">本地修图</option>}
@@ -150,15 +177,15 @@ export const TopBar: React.FC<TopBarProps> = React.memo(({
         </div>
       </div>
 
-      {/* Center: 图库 / 精修 switcher */}
-      <div className="flex items-center">
+      {/* Center: 图库 / 精修 switcher (dead-center via 3-column grid) */}
+      <div className="flex items-center justify-center">
         <div className="flex items-center bg-pm-surface-0 border border-pm-border rounded-md p-0.5">
           <button
             type="button"
             onClick={() => onWorkspaceModeChange('library')}
-            className={`h-6 px-5 rounded text-xs transition ${
+            className={`h-7 px-5 rounded text-xs transition ${
               workspaceMode === 'library'
-                ? 'bg-pm-hover text-white font-medium shadow-sm'
+                ? 'bg-pm-surface-3 text-pm-text-1 font-semibold shadow-sm'
                 : 'text-pm-text-3 hover:text-pm-text-1'
             }`}
           >
@@ -167,9 +194,9 @@ export const TopBar: React.FC<TopBarProps> = React.memo(({
           <button
             type="button"
             onClick={() => onWorkspaceModeChange('retouch')}
-            className={`h-6 px-5 rounded text-xs transition ${
+            className={`h-7 px-5 rounded text-xs transition ${
               workspaceMode === 'retouch'
-                ? 'bg-pm-hover text-white font-medium shadow-sm'
+                ? 'bg-pm-surface-3 text-pm-text-1 font-semibold shadow-sm'
                 : 'text-pm-text-3 hover:text-pm-text-1'
             }`}
           >
@@ -179,31 +206,28 @@ export const TopBar: React.FC<TopBarProps> = React.memo(({
       </div>
 
       {/* Right: Undo/Reset dropdown + Progress + Export */}
-      <div className="flex items-center gap-2">
-        <div className="relative flex items-center">
+      <div className="flex items-center justify-end gap-2">
+        <div ref={historyMenuRef} className="relative flex items-center">
           <button
             type="button"
             disabled={!canUndo}
             onClick={onUndo}
             title={`撤销 (${MOD_KEY_LABEL}+Z)`}
-            className="h-7 px-2 rounded-l hover:bg-pm-surface-3 disabled:opacity-35 text-pm-text-1 flex items-center transition"
+            className="h-8 px-2 rounded-l hover:bg-pm-surface-3 disabled:opacity-35 text-pm-text-1 flex items-center transition"
           >
-            <Undo2 className="w-3.5 h-3.5" />
+            <Undo2 className="w-4 h-4" />
           </button>
           <button
             type="button"
             onClick={() => setHistoryMenuOpen((v) => !v)}
             title="撤销 / 重做 / 重置操作"
-            className="h-7 px-1 rounded-r hover:bg-pm-surface-3 text-pm-text-2 hover:text-white flex items-center transition"
+            className="h-8 px-1.5 rounded-r hover:bg-pm-surface-3 text-pm-text-2 hover:text-pm-text-1 flex items-center transition"
           >
-            <ChevronDown className="w-3 h-3" />
+            <ChevronDown className="w-3.5 h-3.5" />
           </button>
 
           {historyMenuOpen && (
-            <div
-              className="absolute right-0 top-8 w-40 rounded-lg bg-pm-surface-3 border border-pm-border-strong shadow-2xl py-1 z-50 text-xs"
-              onMouseLeave={() => setHistoryMenuOpen(false)}
-            >
+            <div className="absolute right-0 top-9 w-40 rounded-lg bg-pm-surface-3 border border-pm-border-strong shadow-2xl py-1 z-50 text-xs">
               <button
                 type="button"
                 disabled={!canUndo}
@@ -251,22 +275,22 @@ export const TopBar: React.FC<TopBarProps> = React.memo(({
           )}
         </div>
 
-        <div className="relative">
+        <div ref={progressMenuRef} className="relative">
           <button
             type="button"
             onClick={() => setProgressOpen((v) => !v)}
-            className={`h-7 px-2.5 rounded-md border text-xs flex items-center gap-1.5 transition ${
+            className={`h-8 px-2.5 rounded-md border text-xs flex items-center gap-1.5 transition ${
               activeTasks.length > 0 || exporting
-                ? 'bg-pm-accent/15 border-pm-accent/50 text-white'
+                ? 'bg-pm-accent/15 border-pm-accent/50 text-pm-text-1'
                 : progressOpen
-                  ? 'bg-pm-surface-3 border-pm-border-strong text-white'
+                  ? 'bg-pm-surface-3 border-pm-border-strong text-pm-text-1'
                   : 'bg-pm-surface-3 hover:bg-pm-hover border-pm-border text-pm-text-1'
             }`}
           >
             {activeTasks.length > 0 || aiBusy ? (
-              <Loader2 className="w-3.5 h-3.5 text-pm-accent animate-spin" />
+              <Loader2 className="w-4 h-4 text-pm-accent animate-spin" />
             ) : (
-              <ListChecks className="w-3.5 h-3.5 text-pm-text-2" />
+              <ListChecks className="w-4 h-4 text-pm-text-2" />
             )}
             {activeTasks.length > 0 ? (
               <span className="font-medium tabular-nums">
@@ -281,7 +305,7 @@ export const TopBar: React.FC<TopBarProps> = React.memo(({
           </button>
 
           {progressOpen && (
-            <div className="absolute right-0 top-8 w-96 rounded-xl bg-pm-surface-2 border border-pm-border-strong shadow-2xl p-3 z-50 space-y-2.5 text-xs">
+            <div className="absolute right-0 top-9 w-96 rounded-xl bg-pm-surface-2 border border-pm-border-strong shadow-2xl p-3 z-50 space-y-2.5 text-xs">
               <div className="flex items-center justify-between pb-2 border-b border-pm-border">
                 <div className="flex items-center gap-2">
                   <span className="text-pm-text-1 font-medium">后台任务队列</span>
@@ -306,12 +330,20 @@ export const TopBar: React.FC<TopBarProps> = React.memo(({
                       type="button"
                       onClick={onClearFinishedExports}
                       title="清除已完成记录"
-                      className="text-[11px] text-pm-text-3 hover:text-white flex items-center gap-0.5"
+                      className="text-[11px] text-pm-text-3 hover:text-pm-text-1 flex items-center gap-0.5"
                     >
-                      <Trash2 className="w-3 h-3" />
+                      <Trash2 className="w-3.5 h-3.5" />
                       <span>清空</span>
                     </button>
                   )}
+                  <button
+                    type="button"
+                    onClick={() => setProgressOpen(false)}
+                    title="关闭队列面板"
+                    className="p-0.5 rounded hover:bg-pm-hover text-pm-text-3 hover:text-pm-text-1"
+                  >
+                    <X className="w-3.5 h-3.5" />
+                  </button>
                 </div>
               </div>
 
@@ -430,18 +462,18 @@ export const TopBar: React.FC<TopBarProps> = React.memo(({
             }
           }}
           title="导出诊断日志（点击导出日志文件，Shift+点击打开日志目录）"
-          className="h-7 w-7 rounded-md bg-pm-surface-3 hover:bg-pm-hover border border-pm-border text-pm-text-1 hover:text-white flex items-center justify-center transition"
+          className="h-8 w-8 rounded-md bg-pm-surface-3 hover:bg-pm-hover border border-pm-border text-pm-text-1 flex items-center justify-center transition"
         >
-          <FileText className="w-3.5 h-3.5 text-pm-text-muted" />
+          <FileText className="w-4 h-4 text-pm-text-2" />
         </button>
 
         <button
           type="button"
           onClick={onToggleTheme}
           title={theme === 'dark' ? '切换至亮色主题' : '切换至暗色主题'}
-          className="h-7 w-7 rounded-md bg-pm-surface-3 hover:bg-pm-hover border border-pm-border text-pm-text-1 hover:text-white flex items-center justify-center transition"
+          className="h-8 w-8 rounded-md bg-pm-surface-3 hover:bg-pm-hover border border-pm-border text-pm-text-1 flex items-center justify-center transition"
         >
-          {theme === 'dark' ? <Sun className="w-3.5 h-3.5 text-pm-gold" /> : <Moon className="w-3.5 h-3.5 text-pm-text-muted" />}
+          {theme === 'dark' ? <Sun className="w-4 h-4 text-pm-gold" /> : <Moon className="w-4 h-4 text-pm-text-2" />}
         </button>
 
         <button
@@ -453,13 +485,13 @@ export const TopBar: React.FC<TopBarProps> = React.memo(({
               ? `同步配置（自动同步已启用）(${MOD_KEY_LABEL}+Shift+S)`
               : `同步当前照片配置到其他照片 (${MOD_KEY_LABEL}+Shift+S)`
           }
-          className={`h-7 px-2.5 rounded-md border text-xs flex items-center gap-1.5 transition disabled:opacity-40 ${
+          className={`h-8 px-2.5 rounded-md border text-xs flex items-center gap-1.5 transition disabled:opacity-40 ${
             autoSync
-              ? 'bg-pm-surface-3 hover:bg-pm-hover border-[#356445] text-[#8CE6AA]'
+              ? 'bg-pm-success/15 hover:bg-pm-hover border-pm-success/50 text-pm-success'
               : 'bg-pm-surface-3 hover:bg-pm-hover border-pm-border text-pm-text-1'
           }`}
         >
-          <CopyCheck className="w-3.5 h-3.5" />
+          <CopyCheck className="w-4 h-4" />
           <span>{autoSync ? '自动同步' : '同步配置'}</span>
           {autoSync && <span className="w-1.5 h-1.5 rounded-full bg-pm-success" />}
         </button>
@@ -473,15 +505,15 @@ export const TopBar: React.FC<TopBarProps> = React.memo(({
                 ? '点击取消全项目后台准备（支持断点续传）'
                 : '在后台准备整个项目的 RAW 解码、缩略图与人像分析缓存（可随时中断并续传）'
             }
-            className={`h-7 px-2.5 rounded-md border text-xs flex items-center gap-1.5 transition ${
+            className={`h-8 px-2.5 rounded-md border text-xs flex items-center gap-1.5 transition ${
               prepSnapshot?.running
-                ? 'bg-[#2C2415] hover:bg-[#3A2F1C] border-[#7A5E28] text-[#F4CA64]'
+                ? 'bg-pm-gold/15 hover:bg-pm-hover border-pm-gold/50 text-pm-gold'
                 : 'bg-pm-surface-3 hover:bg-pm-hover border-pm-border text-pm-text-1'
             }`}
           >
             {prepSnapshot?.running ? (
               <>
-                <Loader2 className="w-3.5 h-3.5 animate-spin text-[#F4CA64]" />
+                <Loader2 className="w-4 h-4 animate-spin text-pm-gold" />
                 <span>
                   准备 {prepSnapshot.completed}/{prepSnapshot.total} · 取消
                 </span>
@@ -506,9 +538,9 @@ export const TopBar: React.FC<TopBarProps> = React.memo(({
           type="button"
           disabled={!hasPhoto}
           onClick={onOpenExport}
-          className="h-7 px-3.5 rounded-md bg-pm-accent hover:bg-pm-accent-hover disabled:opacity-40 text-white font-medium text-xs flex items-center gap-1.5 transition shadow-sm"
+          className="h-8 px-3.5 rounded-md bg-pm-accent hover:bg-pm-accent-hover disabled:opacity-40 text-white font-medium text-xs flex items-center gap-1.5 transition shadow-sm"
         >
-          <Download className="w-3.5 h-3.5" />
+          <Download className="w-4 h-4" />
           <span>导出</span>
         </button>
       </div>

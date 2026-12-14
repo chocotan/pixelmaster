@@ -1,13 +1,13 @@
 //! Unified Session cache coordinator owning `pm_cache::{CacheStore, SpoolBudget}`,
-//! `RawDecodeCoordinator`, `RamLruBudgets`, `GlobalGpuBudgetCoordinator`, and stamped
-//! SHA-256 digest caches for source files, ONNX models, and `.dcp` profiles.
+//! `RawDecodeCoordinator`, `RamLruBudgets`, `GlobalGpuBudgetCoordinator`,
+//! verified source identities and stamped SHA-256 digests for ONNX models and `.dcp` profiles.
 
 use anyhow::{Context, Result};
 use pm_cache::{
     stat_file, stream_file_sha256, CachePartition, CacheStore, PinLevel, PutBlobRequest, RamLruBudgets,
     SourceFileStat, SpoolBudget,
 };
-use pm_engine::raw_decode_cache::RawDecodeCoordinator;
+use pm_engine::raw_decode_cache::{DecodePriority, DecodedWithMeta, RawDecodeCoordinator};
 use pm_render_contract::gpu_budget::{GpuBudgetCoordinator, PhysicalDeviceKey};
 use pm_render_contract::GpuIdentity;
 use std::collections::HashMap;
@@ -84,9 +84,8 @@ pub(crate) struct SessionCacheHub {
     ram_budgets: RamLruBudgets,
     gpu_coordinator: Mutex<Arc<crate::runtime::GlobalGpuBudgetCoordinator>>,
     model_digests: Mutex<HashMap<PathBuf, (SourceFileStat, Option<SourceFileStat>, [u8; 32], Option<[u8; 32]>)>>,
-    modelset_digests: Mutex<HashMap<PathBuf, (Vec<Option<SourceFileStat>>, [u8; 32])>>,
+    modelset_digests: Mutex<HashMap<(PathBuf, pm_ai::analyzer::AnalysisScope), (Vec<Option<SourceFileStat>>, [u8; 32])>>,
     dcp_digests: Mutex<HashMap<PathBuf, (SourceFileStat, [u8; 32])>>,
-    source_digests: Mutex<HashMap<PathBuf, (SourceFileStat, [u8; 32])>>,
     analysis_component_digests: Mutex<HashMap<(String, [u8; 32]), [u8; 32]>>,
     live_analysis_digest: Mutex<Option<(Weak<pm_ai::analyzer::PhotoAnalysis>, [u8; 32])>>,
     request_cache_timings: Mutex<RequestCacheTimings>,
@@ -142,7 +141,6 @@ impl SessionCacheHub {
             model_digests: Mutex::new(HashMap::new()),
             modelset_digests: Mutex::new(HashMap::new()),
             dcp_digests: Mutex::new(HashMap::new()),
-            source_digests: Mutex::new(HashMap::new()),
             analysis_component_digests: Mutex::new(HashMap::new()),
             live_analysis_digest: Mutex::new(None),
             request_cache_timings: Mutex::new(RequestCacheTimings::default()),
@@ -205,27 +203,26 @@ impl SessionCacheHub {
     }
 
     pub fn source_sha256(&self, path: &Path) -> Result<[u8; 32]> {
-        let stamp = stat_file(path)?;
-        let key_path = fs::canonicalize(path)?;
-        if let Some((cached_stamp, digest)) = self
-            .source_digests
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .get(&key_path)
-            .cloned()
-        {
-            if cached_stamp == stamp {
-                return Ok(digest);
-            }
+        if let Some(coord) = self.raw_coordinator() {
+            return coord.source_sha256(path);
         }
-        let digest = stream_file_sha256(&key_path)?;
-        anyhow::ensure!(stat_file(path)? == stamp, "source changed while hashing");
-        let mut guard = self.source_digests.lock().unwrap_or_else(|p| p.into_inner());
-        if guard.len() >= 1024 {
-            guard.clear();
+        pm_cache::source_token::verified_file_sha256(path, &stat_file(path)?)
+    }
+
+    pub(crate) fn decode_source(&self, path: &Path, priority: DecodePriority) -> Result<Arc<DecodedWithMeta>> {
+        if let Some(coord) = self.raw_coordinator() {
+            return coord.load_or_decode_default(path, priority, true).map(|(entry, _)| entry);
         }
-        guard.insert(key_path, (stamp, digest));
-        Ok(digest)
+        // Even without a persistent store, hash and decode the same immutable bytes.
+        let spool = tempfile::tempdir()?;
+        let token = pm_cache::capture_verified_source_snapshot(path, spool.path(), &self.spool_budget)?;
+        let (image, raw_meta) = pm_engine::decode::decode_file_with_meta_and_route(token.snapshot_path(), path)?;
+        anyhow::ensure!(stat_file(path)? == token.stat, "source changed during decode; reopen the photo");
+        Ok(Arc::new(DecodedWithMeta {
+            image: Arc::new(image),
+            raw_meta,
+            source_sha256: token.source_sha256,
+        }))
     }
 
     pub fn dcp_sha256(&self, path: &Path) -> Result<[u8; 32]> {
@@ -336,17 +333,34 @@ impl SessionCacheHub {
         Some(pair)
     }
 
-    fn modelset_digest_verified(&self, path: &Path) -> Option<[u8; 32]> {
+    fn modelset_role(scope: pm_ai::analyzer::AnalysisScope) -> &'static str {
+        match scope {
+            pm_ai::analyzer::AnalysisScope::Full => "analysis-modelset",
+            pm_ai::analyzer::AnalysisScope::Base => "analysis-modelset-base",
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn modelset_digest_verified(&self, path: &Path) -> Option<[u8; 32]> {
+        self.modelset_digest_verified_for_scope(path, pm_ai::analyzer::AnalysisScope::Full)
+    }
+
+    pub(crate) fn modelset_digest_verified_for_scope(
+        &self,
+        path: &Path,
+        scope: pm_ai::analyzer::AnalysisScope,
+    ) -> Option<[u8; 32]> {
         let canonical = fs::canonicalize(path).ok()?;
-        let stamps = pm_ai::analysis_cache::modelset_file_stamps(&canonical)?;
-        if let Some((saved, digest)) = self.modelset_digests.lock().unwrap_or_else(|p| p.into_inner()).get(&canonical) {
+        let stamps = pm_ai::analysis_cache::modelset_file_stamps_for_scope(&canonical, scope)?;
+        let cache_key = (canonical.clone(), scope);
+        if let Some((saved, digest)) = self.modelset_digests.lock().unwrap_or_else(|p| p.into_inner()).get(&cache_key) {
             if saved == &stamps { return Some(*digest); }
         }
-        let digests = self.verified_digests("analysis-modelset", &canonical,
+        let digests = self.verified_digests(Self::modelset_role(scope), &canonical,
             stamps.iter().cloned().map(|s| s.map(strong_stamp)).collect())?;
         if digests.len() != 1 { return None; }
         let digest = digests[0]?;
-        self.modelset_digests.lock().unwrap_or_else(|p| p.into_inner()).insert(canonical, (stamps, digest));
+        self.modelset_digests.lock().unwrap_or_else(|p| p.into_inner()).insert(cache_key, (stamps, digest));
         Some(digest)
     }
 
@@ -396,47 +410,94 @@ impl SessionCacheHub {
         Ok(Some(pm_cache::sha256_bytes(&serde_json::to_vec(&(models, dcp))?)))
     }
 
+    #[cfg(test)]
     pub fn modelset_digest_cached(&self, models_dir: &Path) -> Option<[u8; 32]> {
+        self.modelset_digest_cached_for_scope(models_dir, pm_ai::analyzer::AnalysisScope::Full)
+    }
+
+    pub fn modelset_digest_cached_for_scope(
+        &self,
+        models_dir: &Path,
+        scope: pm_ai::analyzer::AnalysisScope,
+    ) -> Option<[u8; 32]> {
         let key_path = fs::canonicalize(models_dir).unwrap_or_else(|_| models_dir.to_path_buf());
-        let stamps = pm_ai::analysis_cache::modelset_file_stamps(&key_path)?;
+        let stamps = pm_ai::analysis_cache::modelset_file_stamps_for_scope(&key_path, scope)?;
+        let cache_key = (key_path.clone(), scope);
         if let Some((cached_stamps, digest)) = self
             .modelset_digests
             .lock()
             .unwrap_or_else(|p| p.into_inner())
-            .get(&key_path)
+            .get(&cache_key)
         {
             if cached_stamps == &stamps {
                 return Some(*digest);
             }
         }
-        if let Some(digest) = self.modelset_digest_verified(&key_path) {
+        if let Some(digest) = self.modelset_digest_verified_for_scope(&key_path, scope) {
             return Some(digest);
         }
-        let digest = pm_ai::analysis_cache::modelset_key(&key_path)?;
-        if pm_ai::analysis_cache::modelset_file_stamps(&key_path)? != stamps {
+        let (digest, file_hashes) =
+            pm_ai::analysis_cache::modelset_key_with_file_hashes_for_scope(&key_path, scope)?;
+        if pm_ai::analysis_cache::modelset_file_stamps_for_scope(&key_path, scope)? != stamps {
             return None;
+        }
+        // Seed per-file model digests from the single verified pass so SharedAnalysisModels::with_model
+        // does not re-hash multi-hundred-MB ONNX weights.
+        {
+            let mut mguard = self.model_digests.lock().unwrap_or_else(|p| p.into_inner());
+            if mguard.len() >= 256 {
+                mguard.clear();
+            }
+            for (model_path, model_stat, model_sha) in file_hashes {
+                if external_weights_candidate(&model_path).is_none() {
+                    self.persist_verified_digests(
+                        "model",
+                        &model_path,
+                        vec![Some(strong_stamp(model_stat.clone())), None],
+                        vec![Some(model_sha), None],
+                    );
+                    mguard.insert(model_path, (model_stat, None, model_sha, None));
+                }
+            }
         }
         let mut guard = self
             .modelset_digests
             .lock()
             .unwrap_or_else(|p| p.into_inner());
-        if guard.len() >= 32 {
+        if guard.len() >= 64 {
             guard.clear();
         }
-        self.persist_verified_digests("analysis-modelset", &key_path,
+        self.persist_verified_digests(Self::modelset_role(scope), &key_path,
             stamps.iter().cloned().map(|s| s.map(strong_stamp)).collect(), vec![Some(digest)]);
-        guard.insert(key_path, (stamps, digest));
+        guard.insert(cache_key, (stamps, digest));
         Some(digest)
     }
 
     pub fn analysis_cache_key_cached(
         &self,
         path: &Path,
+        photo_sha: [u8; 32],
         models_dir: &Path,
     ) -> Option<pm_ai::analysis_cache::AnalysisCacheKey> {
-        let photo_sha = self.source_sha256(path).ok()?;
-        let modelset = self.modelset_digest_cached(models_dir)?;
-        pm_ai::analysis_cache::AnalysisCacheKey::from_digests(path, photo_sha, modelset)
+        self.analysis_cache_key_cached_for_scope(
+            path,
+            photo_sha,
+            models_dir,
+            pm_ai::analyzer::AnalysisScope::Full,
+        )
+    }
+
+    pub fn analysis_cache_key_cached_for_scope(
+        &self,
+        path: &Path,
+        photo_sha: [u8; 32],
+        models_dir: &Path,
+        scope: pm_ai::analyzer::AnalysisScope,
+    ) -> Option<pm_ai::analysis_cache::AnalysisCacheKey> {
+        let modelset = self.modelset_digest_cached_for_scope(models_dir, scope)?;
+        pm_ai::analysis_cache::AnalysisCacheKey::from_digests_with_scope(
+            path, photo_sha, modelset, scope,
+        )
     }
 
     /// Weak ownership keeps the version identity alive without retaining analysis buffers.
@@ -528,38 +589,63 @@ impl SessionCacheHub {
             .and_then(|s| s.load_prep_manifest(project_epoch, photo_id).ok().flatten())
     }
 
-    /// Persist canonical thumbnail JPEG into `OriginalPyramidAndThumbs` so cold launches never decode RAW again.
-    pub fn store_thumbnail_blob(&self, source_sha256: [u8; 32], max_edge: u32, jpeg_bytes: &[u8]) {
+    /// Return the JPEG and whether it is available in the persistent store.
+    fn thumbnail_for_source(
+        &self,
+        path: &Path,
+        known_sha256: Option<[u8; 32]>,
+        max_edge: u32,
+        stop: impl Fn() -> bool,
+    ) -> Result<(Vec<u8>, bool)> {
+        const MAX_BYTES: u64 = 16 * 1024 * 1024;
+        anyhow::ensure!(!stop(), "thumbnail cancelled");
         let Some(store) = &self.store else {
-            return;
+            return Ok((pm_engine::thumbnail(path, max_edge)?, false));
+        };
+        let source_sha256 = match known_sha256 {
+            Some(sha) => sha,
+            None => self.source_sha256(path)?,
         };
         let key_hex: String = source_sha256.iter().map(|b| format!("{b:02x}")).collect();
-        let blob_key = format!("thumb-{key_hex}-{max_edge}");
-        let manifest = serde_json::json!({
+        let route = pm_engine::source_decoder_route(path);
+        let blob_key = format!("thumb-v2-{route}-{key_hex}-{max_edge}");
+        let manifest = serde_json::to_vec(&serde_json::json!({
             "role": "ThumbnailJpeg",
             "source_sha256": key_hex,
+            "decoder_route": route,
+            "decoder_revision": pm_engine::decode::SOURCE_DECODER_REVISION,
             "max_edge": max_edge,
-        })
-        .to_string();
-        let _ = store.put_blob(PutBlobRequest {
-            blob_key: &blob_key,
-            partition: CachePartition::OriginalPyramidAndThumbs,
-            manifest_bytes: manifest.as_bytes(),
-            payload: jpeg_bytes,
-            pin_level: PinLevel::SoftProject,
-            epoch: 1,
-        });
-    }
-
-    pub fn load_thumbnail_blob(&self, source_sha256: [u8; 32], max_edge: u32) -> Option<Vec<u8>> {
-        let store = self.store.as_ref()?;
-        let key_hex: String = source_sha256.iter().map(|b| format!("{b:02x}")).collect();
-        let blob_key = format!("thumb-{key_hex}-{max_edge}");
-        store
-            .get_blob(&blob_key, 16 * 1024 * 1024)
-            .ok()
-            .flatten()
-            .map(|b| b.payload)
+        }))?;
+        let valid_jpeg = |bytes: &[u8]| {
+            image::ImageReader::with_format(std::io::Cursor::new(bytes), image::ImageFormat::Jpeg)
+                .into_dimensions()
+                .is_ok_and(|(w, h)| w > 0 && h > 0 && w.max(h) <= max_edge)
+        };
+        if let Ok(Some(blob)) = store.get_blob(&blob_key, MAX_BYTES) {
+            if blob.manifest_bytes == manifest && valid_jpeg(&blob.payload) {
+                return Ok((blob.payload, true));
+            }
+        }
+        anyhow::ensure!(!stop(), "thumbnail cancelled");
+        let stat = stat_file(path)?;
+        let jpeg = pm_engine::thumbnail(path, max_edge)?;
+        anyhow::ensure!(!stop(), "thumbnail cancelled");
+        anyhow::ensure!(
+            pm_cache::source_token::verified_file_sha256(path, &stat)? == source_sha256,
+            "source changed during thumbnail generation"
+        );
+        anyhow::ensure!(valid_jpeg(&jpeg), "invalid thumbnail JPEG");
+        let stored = !stop()
+            && jpeg.len() as u64 <= MAX_BYTES
+            && store.put_blob(PutBlobRequest {
+                blob_key: &blob_key,
+                partition: CachePartition::OriginalPyramidAndThumbs,
+                manifest_bytes: &manifest,
+                payload: &jpeg,
+                pin_level: PinLevel::SoftProject,
+                epoch: 1,
+            }).is_ok();
+        Ok((jpeg, stored))
     }
 }
 
@@ -577,16 +663,9 @@ pub struct BackgroundCacheHandle {
 
 impl BackgroundCacheHandle {
     pub fn read_thumbnail_cached(&self, path: &Path, max_edge: u32) -> Result<Vec<u8>> {
-        let edge = max_edge.max(64);
-        if let Ok(source_sha) = self.hub.source_sha256(path) {
-            if let Some(hit) = self.hub.load_thumbnail_blob(source_sha, edge) {
-                return Ok(hit);
-            }
-            let bytes = pm_engine::thumbnail(path, edge)?;
-            self.hub.store_thumbnail_blob(source_sha, edge, &bytes);
-            return Ok(bytes);
-        }
-        pm_engine::thumbnail(path, edge)
+        self.hub
+            .thumbnail_for_source(path, None, max_edge.max(64), || false)
+            .map(|(jpeg, _)| jpeg)
     }
 
     pub fn load_effect_pyramid_preview(
@@ -598,54 +677,64 @@ impl BackgroundCacheHandle {
         requested_edge: u32,
         has_auxiliary_state: bool,
     ) -> Result<Option<crate::retouch::effect_pyramid::CachedEffectLevel>> {
-        if has_auxiliary_state || custom_mask_digest != [0; 32] || recipe.params.ai_denoise_amount > 0.0 {
-            return Ok(None);
-        }
-        let Some(store) = self.hub.store() else {
-            return Ok(None);
-        };
-        let Some(render_dependency_digest) = self.hub.effect_render_dependency_digest(recipe, &self.config, false)? else {
-            return Ok(None);
-        };
-        let source_sha256 = self.hub.source_sha256(path)?;
-        let final_recipe_digest = crate::retouch::sync_prebake::SyncEpochGuard::recipe_digest(recipe)?;
-        let analysis_component_digest = self
-            .config
-            .models_dir
-            .as_ref()
-            .and_then(|models| {
-                let modelset = self.hub.modelset_digest_verified(models)?;
-                let key = pm_ai::analysis_cache::AnalysisCacheKey::from_digests(path, source_sha256, modelset)?;
-                let blob_key = pm_ai::analysis_cache::store_blob_key(&key);
-                if let Some(hit) = self
-                    .hub
-                    .cached_analysis_component_digest(&blob_key, source_sha256)
-                {
-                    return Some(hit);
+        use crate::retouch::effect_pyramid::{load_best_effect_pyramid_level, EffectPyramidIdentity};
+
+        let Some(store) = self.hub.store() else { return Ok(None); };
+        let body_active = crate::masks::liquify_params_from_adjust(&recipe.params).body_active();
+        let source = || {
+            let source_sha256 = self.hub.source_sha256(path)?;
+            let scopes: &[pm_ai::analyzer::AnalysisScope] = if body_active {
+                &[pm_ai::analyzer::AnalysisScope::Full]
+            } else {
+                &[
+                    pm_ai::analyzer::AnalysisScope::Full,
+                    pm_ai::analyzer::AnalysisScope::Base,
+                ]
+            };
+            let analysis = self.config.models_dir.as_ref().and_then(|models| {
+                for &scope in scopes {
+                    let Some(modelset) = self.hub.modelset_digest_verified_for_scope(models, scope)
+                    else {
+                        continue;
+                    };
+                    let Some(key) = pm_ai::analysis_cache::AnalysisCacheKey::from_digests_with_scope(
+                        path,
+                        source_sha256,
+                        modelset,
+                        scope,
+                    ) else {
+                        continue;
+                    };
+                    let blob_key = pm_ai::analysis_cache::store_blob_key(&key);
+                    if let Some(hit) = self
+                        .hub
+                        .cached_analysis_component_digest(&blob_key, source_sha256)
+                    {
+                        return Some(hit);
+                    }
+                    let Some(analysis) =
+                        pm_ai::analysis_cache::read_from_store(store, &key).or_else(|| {
+                            self.config
+                                .cache_dir
+                                .as_ref()
+                                .and_then(|d| pm_ai::analysis_cache::read_in(&key, d))
+                        })
+                    else {
+                        continue;
+                    };
+                    let digest = compute_analysis_component_digest(&analysis);
+                    self.hub
+                        .cache_analysis_component_digest(blob_key, source_sha256, digest);
+                    return Some(digest);
                 }
-                let analysis = pm_ai::analysis_cache::read_from_store(store, &key).or_else(|| {
-                    self.config
-                        .cache_dir
-                        .as_ref()
-                        .and_then(|d| pm_ai::analysis_cache::read_in(&key, d))
-                })?;
-                let digest = compute_analysis_component_digest(&analysis);
-                self.hub
-                    .cache_analysis_component_digest(blob_key, source_sha256, digest);
-                Some(digest)
+                None
             });
-        let needs_analysis = crate::retouch::sync_prebake::derive_sync_execution_plan(recipe, false, false, self.config.retouch_models_dir.as_deref()).needs_analysis;
-        if needs_analysis && analysis_component_digest.is_none() { return Ok(None); }
-        let analysis_component_digest = analysis_component_digest.unwrap_or([0; 32]);
-        let id = crate::retouch::effect_pyramid::EffectPyramidIdentity {
-            source_sha256,
-            final_recipe_digest,
-            analysis_component_digest,
-            custom_mask_digest,
-            target_epoch,
-            render_dependency_digest,
+            Ok((source_sha256, analysis))
         };
-        crate::retouch::effect_pyramid::load_best_effect_pyramid_level(store, &id, requested_edge)
+        let Some(id) = EffectPyramidIdentity::resolve(
+            &self.hub, &self.config, recipe, target_epoch, custom_mask_digest, has_auxiliary_state, source,
+        )? else { return Ok(None); };
+        load_best_effect_pyramid_level(store, &id, requested_edge)
     }
 
     pub fn schedule_raw_window(
@@ -662,28 +751,29 @@ impl BackgroundCacheHandle {
             active_index,
             &library_paths,
         );
-        if window.is_empty() {
+        use std::sync::atomic::Ordering;
+        if window.is_empty() || cancel_flag.load(Ordering::Acquire) {
             return;
         }
         let hub = Arc::clone(&self.hub);
         let _ = std::thread::Builder::new()
             .name("pm-bg-raw-window".into())
             .spawn(move || {
+                let stop = || cancel_flag.load(Ordering::Acquire) || foreground.load(Ordering::Acquire) > 0;
                 for (prio, path) in window {
-                    while foreground.load(std::sync::atomic::Ordering::Acquire) > 0 {
-                        if cancel_flag.load(std::sync::atomic::Ordering::Acquire) {
+                    while foreground.load(Ordering::Acquire) > 0 {
+                        if cancel_flag.load(Ordering::Acquire) {
                             return;
                         }
                         std::thread::sleep(std::time::Duration::from_millis(25));
                     }
-                    if cancel_flag.load(std::sync::atomic::Ordering::Acquire) {
+                    if cancel_flag.load(Ordering::Acquire) {
                         return;
                     }
-                    if let Ok((decoded, _)) = raw_coord.load_or_decode_default(&path, prio, true) {
-                        if let Ok(thumb) = pm_engine::thumbnail(&path, 256) {
-                            hub.store_thumbnail_blob(decoded.source_sha256, 256, &thumb);
-                        }
-                    }
+                    let Ok(Some(sha)) = raw_coord.prefetch_raw(&path, prio, stop) else {
+                        continue;
+                    };
+                    let _ = hub.thumbnail_for_source(&path, Some(sha), 256, stop);
                 }
             });
     }
@@ -695,25 +785,16 @@ impl BackgroundCacheHandle {
         project_epoch: i64,
         target_epoch: i64,
     ) -> Result<()> {
-        let source_sha = self.hub.source_sha256(path)?;
-        let decoded = if let Some(raw_coord) = self.hub.raw_coordinator() {
-            let (entry, _) = raw_coord.load_or_decode_default(
-                path,
-                pm_engine::raw_decode_cache::DecodePriority::WindowNeighbor,
-                true,
-            )?;
-            Arc::clone(&entry.image)
-        } else {
-            let (img, _) = pm_engine::decode::decode_file_with_meta(path)?;
-            Arc::new(img)
-        };
-        if let Ok(thumb) = pm_engine::thumbnail(path, 256) {
-            self.hub.store_thumbnail_blob(source_sha, 256, &thumb);
-        }
+        let entry = self.hub.decode_source(path, DecodePriority::WindowNeighbor)?;
+        let source_sha = entry.source_sha256;
+        let (_, thumb_ready) = self.hub.thumbnail_for_source(path, Some(source_sha), 256, || false)?;
         let mut analysis_ready = false;
         if include_analysis {
+            use pm_ai::portrait_trace as trace;
+            let _trace = trace::enter(trace::start(Some(source_sha)));
+            trace::event("background_prepare", || serde_json::json!({"project_epoch":project_epoch, "target_epoch":target_epoch}));
             if let Some(models) = &self.config.models_dir {
-                if let Some(key) = self.hub.analysis_cache_key_cached(path, models) {
+                if let Some(key) = self.hub.analysis_cache_key_cached(path, source_sha, models) {
                     let cached = self
                         .hub
                         .store()
@@ -724,6 +805,7 @@ impl BackgroundCacheHandle {
                                 .as_ref()
                                 .and_then(|d| pm_ai::analysis_cache::read_in(&key, d))
                         });
+                    trace::event("analysis_cache", || serde_json::json!({"from_cache":cached.is_some()}));
                     if cached.is_some() {
                         analysis_ready = true;
                     } else {
@@ -734,12 +816,7 @@ impl BackgroundCacheHandle {
                             models.clone(), self.config.backend == crate::Backend::Cpu,
                             self.hub.clone(), pm_render_contract::gpu_budget::GpuPriority::BackgroundPrep, None,
                         );
-                        let fresh_res = pm_ai::analyzer::NativePhotoAnalyzer::with_provider(models, provider)
-                            .analyze(&decoded);
-                        let _ = crate::runtime::analysis_models::unload_idle_analysis_models(
-                            &self.hub.gpu_coordinator(),
-                        );
-                        let fresh = fresh_res?;
+                        let (fresh, _, _) = provider.analyze(&entry.image)?;
                         if let Some(store) = self.hub.store() {
                             let _ = pm_ai::analysis_cache::write_to_store(
                                 store,
@@ -759,7 +836,7 @@ impl BackgroundCacheHandle {
         let hex_id: String = source_sha.iter().map(|b| format!("{b:02x}")).collect();
         let state_json = serde_json::json!({
             "rawReady": true,
-            "thumbReady": true,
+            "thumbReady": thumb_ready,
             "analysisReady": analysis_ready,
             "path": path.display().to_string(),
         })

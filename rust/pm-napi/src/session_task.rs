@@ -58,13 +58,16 @@ pub(super) fn run_analysis_session(
     state: &Mutex<Session>,
     snapshot: &RwLock<Option<PhotoAnalysisHandle>>,
     stamp: pm_sdk::OperationStamp,
-    prepare: impl FnOnce(&mut Session) -> anyhow::Result<Option<pm_sdk::PreparedAnalysisJob>>,
-) -> anyhow::Result<Option<pm_sdk::AnalysisSummary>> {
+    force: bool,
+) -> anyhow::Result<pm_sdk::AnalysisSummary> {
     let job = {
         let mut session = state.lock().map_err(|_| anyhow!("SDK session lock poisoned"))?;
-        session.with_operation(stamp.clone(), prepare)?
+        let job = session.with_operation(stamp.clone(), |s| s.prepare_analysis_job(force))?;
+        if let Some(summary) = session.installed_analysis_for(&job)? {
+            return Ok(summary);
+        }
+        job
     };
-    let Some(job) = job else { return Ok(None); };
     let outcome = Session::run_prepared_analysis(job)?;
     let summary = {
         let mut session = state.lock().map_err(|_| anyhow!("SDK session lock poisoned"))?;
@@ -73,7 +76,7 @@ pub(super) fn run_analysis_session(
         summary
     };
     tokio::task::spawn_blocking(move || outcome.persist());
-    Ok(Some(summary))
+    Ok(summary)
 }
 
 pub(super) fn update_analysis_snapshot(

@@ -158,6 +158,7 @@ mod observation;
 #[cfg(feature = "wgpu-backend")]
 pub use calibration::{RawNindCalibrationRun, RawNindRuntimeEstimate};
 mod runtime;
+pub(crate) use runtime::graph_assignments;
 pub use observation::RawNindAllocatorObservation;
 pub use runtime::{
     RawNindExecutionStats, RawNindGraphAssignment, RawNindIdentity, RawNindInputDevice,

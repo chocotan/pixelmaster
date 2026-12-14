@@ -135,9 +135,15 @@ export const CompositionTab: React.FC<CompositionTabProps> = ({
   };
 
   const applyCustomRatio = (wStr: string, hStr: string) => {
-    const wVal = Number.parseFloat(wStr);
-    const hVal = Number.parseFloat(hStr);
+    let wVal = Number.parseFloat(wStr);
+    let hVal = Number.parseFloat(hStr);
     if (!Number.isFinite(wVal) || !Number.isFinite(hVal) || wVal <= 0 || hVal <= 0) return;
+    const maxVal = Math.max(wVal, hVal);
+    if (maxVal > 1000) {
+      const scale = 1000 / maxVal;
+      wVal = Math.max(0.1, Number((wVal * scale).toFixed(2)));
+      hVal = Math.max(0.1, Number((hVal * scale).toFixed(2)));
+    }
     applyAspect({ kind: 'custom', width: wVal, height: hVal });
   };
 
@@ -186,8 +192,8 @@ export const CompositionTab: React.FC<CompositionTabProps> = ({
                     onClick={() => applyAspect(preset.aspect)}
                     className={`h-7 rounded text-[11px] border transition disabled:opacity-40 ${
                       active
-                        ? 'border-pm-accent bg-pm-accent-soft text-white font-medium'
-                        : 'border-pm-border bg-pm-surface-1 text-pm-text-2 hover:border-pm-border-strong hover:text-white'
+                        ? 'border-pm-accent bg-pm-accent-soft text-pm-accent font-medium'
+                        : 'border-pm-border bg-pm-surface-1 text-pm-text-2 hover:border-pm-border-strong hover:text-pm-text-1'
                     }`}
                   >
                     {preset.label}
@@ -217,35 +223,37 @@ export const CompositionTab: React.FC<CompositionTabProps> = ({
             </select>
 
             {/* Custom Ratio / Live Pixel Dimensions + Swap */}
-            <div className="flex items-end gap-1.5">
-              <div className="flex-1">
-                <div className="text-[10px] text-pm-text-3 mb-1">
-                  宽 ({activeMeta ? `${cropW}px` : '--'})
-                </div>
+            <div className="space-y-1.5">
+              <div className="flex items-center justify-between text-[11px] text-pm-text-3">
+                <span>自定义比例</span>
+                <span className="font-mono tabular-nums text-pm-text-2">
+                  输出: {activeMeta ? `${cropW} × ${cropH} px` : '--'}
+                </span>
+              </div>
+              <div className="flex items-center gap-1.5">
                 <input
                   type="number"
-                  min={1}
+                  min={0.1}
                   max={1000}
                   step="any"
                   disabled={!hasPhoto}
+                  placeholder={params.crop.aspect.kind === 'custom' ? String(params.crop.aspect.width) : '宽比'}
                   value={
                     customW !== ''
                       ? customW
                       : params.crop.aspect.kind === 'custom'
                         ? String(params.crop.aspect.width)
-                        : String(cropW)
+                        : ''
                   }
                   onChange={(e) => setCustomW(e.target.value)}
                   onBlur={() => {
                     if (customW !== '') {
-                      applyCustomRatio(
-                        customW,
-                        customH !== ''
-                          ? customH
-                          : params.crop.aspect.kind === 'custom'
-                            ? String(params.crop.aspect.height)
-                            : String(cropH),
-                      );
+                      const fallbackH = customH !== ''
+                        ? customH
+                        : params.crop.aspect.kind === 'custom'
+                          ? String(params.crop.aspect.height)
+                          : String(Math.max(1, Number((cropH / Math.max(1, cropW) * Number.parseFloat(customW)).toFixed(2))));
+                      applyCustomRatio(customW, fallbackH);
                       setCustomW('');
                       setCustomH('');
                     }
@@ -253,37 +261,32 @@ export const CompositionTab: React.FC<CompositionTabProps> = ({
                   onKeyDown={(e) => {
                     if (e.key === 'Enter') (e.target as HTMLInputElement).blur();
                   }}
-                  className="w-full h-7 bg-pm-stage border border-pm-border focus:border-pm-accent rounded px-2 text-xs font-mono text-pm-text-1 outline-none"
+                  className="flex-1 min-w-0 h-7 bg-pm-stage border border-pm-border focus:border-pm-accent rounded px-2 text-xs font-mono text-pm-text-1 outline-none"
                 />
-              </div>
-              <div className="flex-1">
-                <div className="text-[10px] text-pm-text-3 mb-1">
-                  高 ({activeMeta ? `${cropH}px` : '--'})
-                </div>
+                <span className="text-pm-text-3 text-xs">:</span>
                 <input
                   type="number"
-                  min={1}
+                  min={0.1}
                   max={1000}
                   step="any"
                   disabled={!hasPhoto}
+                  placeholder={params.crop.aspect.kind === 'custom' ? String(params.crop.aspect.height) : '高比'}
                   value={
                     customH !== ''
                       ? customH
                       : params.crop.aspect.kind === 'custom'
                         ? String(params.crop.aspect.height)
-                        : String(cropH)
+                        : ''
                   }
                   onChange={(e) => setCustomH(e.target.value)}
                   onBlur={() => {
                     if (customH !== '') {
-                      applyCustomRatio(
-                        customW !== ''
-                          ? customW
-                          : params.crop.aspect.kind === 'custom'
-                            ? String(params.crop.aspect.width)
-                            : String(cropW),
-                        customH,
-                      );
+                      const fallbackW = customW !== ''
+                        ? customW
+                        : params.crop.aspect.kind === 'custom'
+                          ? String(params.crop.aspect.width)
+                          : String(Math.max(1, Number((cropW / Math.max(1, cropH) * Number.parseFloat(customH)).toFixed(2))));
+                      applyCustomRatio(fallbackW, customH);
                       setCustomW('');
                       setCustomH('');
                     }
@@ -291,18 +294,18 @@ export const CompositionTab: React.FC<CompositionTabProps> = ({
                   onKeyDown={(e) => {
                     if (e.key === 'Enter') (e.target as HTMLInputElement).blur();
                   }}
-                  className="w-full h-7 bg-pm-stage border border-pm-border focus:border-pm-accent rounded px-2 text-xs font-mono text-pm-text-1 outline-none"
+                  className="flex-1 min-w-0 h-7 bg-pm-stage border border-pm-border focus:border-pm-accent rounded px-2 text-xs font-mono text-pm-text-1 outline-none"
                 />
+                <button
+                  type="button"
+                  disabled={!hasPhoto}
+                  title="横竖比例互换"
+                  onClick={swapOrientation}
+                  className="w-7 h-7 rounded bg-pm-surface-3 hover:bg-pm-hover disabled:opacity-40 border border-pm-border text-pm-text-2 hover:text-pm-text-1 flex items-center justify-center shrink-0"
+                >
+                  <ArrowLeftRight className="w-3.5 h-3.5" />
+                </button>
               </div>
-              <button
-                type="button"
-                disabled={!hasPhoto}
-                title="横竖比例互换"
-                onClick={swapOrientation}
-                className="w-7 h-7 rounded bg-pm-surface-3 hover:bg-pm-hover disabled:opacity-40 border border-pm-border text-pm-text-2 hover:text-white flex items-center justify-center shrink-0"
-              >
-                <ArrowLeftRight className="w-3.5 h-3.5" />
-              </button>
             </div>
           </div>
         </AccordionSection>
@@ -344,7 +347,7 @@ export const CompositionTab: React.FC<CompositionTabProps> = ({
                 title="在画布沿地平线或竖直边拉一条直线自动拉直"
                 className={`h-7 rounded border text-[11px] flex items-center justify-center gap-1.5 transition disabled:opacity-40 ${
                   editorUi.cropStraightenTool
-                    ? 'border-pm-accent bg-pm-accent-soft text-white'
+                    ? 'border-pm-accent bg-pm-accent-soft text-pm-accent font-medium'
                     : 'border-pm-border-strong bg-pm-surface-3 hover:bg-pm-hover text-pm-text-1'
                 }`}
               >
@@ -515,8 +518,8 @@ export const CompositionTab: React.FC<CompositionTabProps> = ({
                 onClick={() => onUpdateEditorUi({ cropGuide: g.id })}
                 className={`h-7 rounded text-[11px] border flex items-center justify-center gap-1 transition ${
                   editorUi.cropGuide === g.id
-                    ? 'border-pm-accent bg-pm-accent-soft text-white'
-                    : 'border-pm-border bg-pm-surface-1 text-pm-text-2 hover:text-white'
+                    ? 'border-pm-accent bg-pm-accent-soft text-pm-accent font-medium'
+                    : 'border-pm-border bg-pm-surface-1 text-pm-text-2 hover:text-pm-text-1'
                 }`}
               >
                 {g.id !== 'none' && <Grid3X3 className="w-3 h-3" />}

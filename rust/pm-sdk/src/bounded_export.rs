@@ -7,25 +7,6 @@ pub(crate) mod manual;
 #[path = "bounded_export/sampling.rs"]
 pub(crate) mod sampling;
 
-pub(crate) fn backend_params(params: &AdjustParams) -> AdjustParams {
-    let d = AdjustParams::default();
-    let params = retouch::without_retouch_model_params(*params, false, false, false, false);
-    AdjustParams {
-        hair_color_preset: d.hair_color_preset, hair_color_amount: d.hair_color_amount,
-        eyelight_preset: d.eyelight_preset, eyelight_amount: d.eyelight_amount,
-        eyelight_left: d.eyelight_left, eyelight_right: d.eyelight_right,
-        eyelight_rotation: d.eyelight_rotation, eyelight_offset_x: d.eyelight_offset_x,
-        eyelight_offset_y: d.eyelight_offset_y, eyelight_flip: d.eyelight_flip,
-        skin_picker_amount: d.skin_picker_amount, skin_picker_r: d.skin_picker_r,
-        skin_picker_g: d.skin_picker_g, skin_picker_b: d.skin_picker_b,
-        makeup_lip_color: d.makeup_lip_color, makeup_lip_amount: d.makeup_lip_amount,
-        makeup_blush_color: d.makeup_blush_color, makeup_blush_amount: d.makeup_blush_amount,
-        makeup_contact_preset: d.makeup_contact_preset, makeup_contact_amount: d.makeup_contact_amount,
-        makeup_theme: d.makeup_theme, makeup_theme_amount: d.makeup_theme_amount,
-        ..params
-    }
-}
-
 fn retry_backend(error: &anyhow::Error) -> Option<&pm_engine::backend::snapshot::BackendRevisionSnapshot> {
     if error.is::<SdkCancellation>() { return None; }
     error.downcast_ref::<native::ExportRetryWitness>().map(|work| &work.backend)
@@ -105,7 +86,7 @@ impl ExportSdrTiles for SdrTiles<'_, '_> {
     fn render(&mut self, origin: [u32; 2], extent: pm_render_contract::RenderExtent) -> Result<pm_engine::Frame> {
         self.current.check()?;
         let mut sdk = self.current.session.borrow_mut();
-        let full = sdk.engine.as_ref().context("renderer unavailable")?.output_size(&backend_params(&self.recipe.params))?;
+        let full = sdk.engine.as_ref().context("renderer unavailable")?.output_size(&backend_params(&sdk, &self.recipe.params))?;
         let completed = u64::from(origin[1]) * u64::from(full.0) + u64::from(origin[0]);
         sdk.notify("export", "render", 0.3 + 0.45 * completed as f32 / (u64::from(full.0) * u64::from(full.1)) as f32);
         // This preserves retouch's existing aligned halo, F/C/O transfer, shared model
@@ -123,9 +104,6 @@ impl ExportSdrTiles for SdrTiles<'_, '_> {
     }
 }
 impl Session {
-    pub(crate) fn uses_bounded_export(&self) -> bool {
-        self.engine.as_ref().is_some_and(|engine| engine.backend_identity().backend.starts_with("wgpu-"))
-    }
     pub(crate) fn export_bounded(&mut self, recipe: &Recipe, params: &AdjustParams,
         options: ExportOptions, started: Instant) -> Result<ExportResult> {
         let format = match options.format.to_ascii_lowercase().as_str() {
@@ -176,7 +154,7 @@ impl Session {
             &self.sync.active_dcp_stamp, self.doc.raw_color_meta.as_ref().map(|m| format!("{m:?}")),
             &files, self.sync.raw_owned.export_input_identity()))?;
         let device = self.engine.as_ref().context("renderer unavailable")?.backend_identity().clone();
-        let native_params = backend_params(params);
+        let native_params = backend_params(self, params);
         let extent = self.engine.as_ref().context("renderer unavailable")?.output_size(&native_params)?;
         let operation = self.cancel.operation_stamp();
         self.notify("export", "render", 0.3);
@@ -360,7 +338,7 @@ mod tests {
         recipe.params.hair_color_preset = 3.;
         recipe.params.hair_color_amount = 38.;
         let params = sdk.prepare_recipe(&recipe, false)?;
-        let mut reference = sdk.engine.as_ref().unwrap().export_rgba(&backend_params(&params))?;
+        let mut reference = sdk.engine.as_ref().unwrap().export_rgba(&backend_params(&sdk, &params))?;
         overlays::apply_frame_overlays(&mut reference.rgba, 601, 533, 0, 0, 601, 533, 601, 533, sdk.doc.analysis.as_deref(), &params);
         sdk.tools.apply_full(&mut reference.rgba, 601, 533, true);
         image::RgbaImage::from_raw(601, 533, reference.rgba.clone()).unwrap().save(root.join("effects-whole-reference.png"))?;

@@ -273,15 +273,15 @@ fn unordered_unique_requests_and_explicit_executor_failure() {
 #[test]
 fn body_native_shape_is_separate_from_square_aot_prototype() {
     let t = transaction(TensorModel::BodyParser);
-    assert_eq!(t.model.input_extent(), (768, 1024));
+    assert_eq!(t.model.input_extent(), (384, 512));
     assert_eq!(t.model.aot_input_extent(), (512, 512));
     let d = descriptor(31, 19, 4, ElementType::U8);
     let native = PreparePlan::new(t.clone(), d, Sampling::Letterbox).unwrap();
     let aot = PreparePlan::native_aot(t.clone(), d, Sampling::Letterbox).unwrap();
-    assert_eq!(native.descriptor().slots[0].shape, [1, 3, 1024, 768]);
+    assert_eq!(native.descriptor().slots[0].shape, [1, 3, 512, 384]);
     assert_eq!(aot.descriptor().slots[0].shape, [1, 3, 512, 512]);
     assert!(native.resource_plan().gpu_bytes > native.descriptor().byte_len);
-    for shape in [[1, 3, 512, 512], [1, 3, 768, 1024], [1, 4, 1024, 768]] {
+    for shape in [[1, 3, 512, 512], [1, 3, 384, 512], [1, 4, 512, 384]] {
         let values = vec![0.0; shape.iter().product::<u32>() as usize];
         let error = OwnedTensorBundle::pack(
             &t,

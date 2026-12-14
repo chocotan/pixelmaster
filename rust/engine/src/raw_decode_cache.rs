@@ -8,8 +8,8 @@ use crate::raw::AsShotWb;
 use crate::{DecodedImage, ExifInfo, SourceEncoding};
 use anyhow::{bail, ensure, Context, Result};
 use pm_cache::{
-    capture_verified_source_snapshot, compute_candidate_fingerprint, CachePartition, CacheStore,
-    JoinResult, PinLevel, PutBlobRequest, SingleFlight, SpoolBudget, VerifiedSourceToken,
+    capture_verified_source_snapshot, stat_file, CachePartition, CacheStore,
+    JoinResult, PinLevel, PutBlobRequest, SingleFlight, SourceFileStat, SpoolBudget, VerifiedSourceToken,
     VerifiedSourceTokenCache, WaiterOutcome,
 };
 use serde::{Deserialize, Serialize};
@@ -92,17 +92,15 @@ pub struct RawDecodeManifest {
 
 impl RawDecodeManifest {
     pub fn has_complete_raw_color_meta(&self) -> bool {
-        let Some(meta) = &self.raw_color_meta else {
-            return false;
-        };
-        if meta.make.trim().is_empty() && meta.model.trim().is_empty() {
-            return false;
-        }
-        meta.rgb_cam
-            .iter()
-            .flatten()
-            .all(|v| v.is_finite())
+        complete_raw_meta(self.raw_color_meta.as_ref())
     }
+}
+
+fn complete_raw_meta(meta: Option<&RawColorMeta>) -> bool {
+    meta.is_some_and(|m| {
+        !(m.make.trim().is_empty() && m.model.trim().is_empty())
+            && m.rgb_cam.iter().flatten().all(|v| v.is_finite())
+    })
 }
 
 #[derive(Clone, Debug)]
@@ -277,13 +275,37 @@ pub enum DecodePriority {
     WindowNeighbor = 4,   // P4: +-15 around active
 }
 
+struct SourceIdentity {
+    sha256: [u8; 32],
+    snapshot: Option<Arc<VerifiedSourceToken>>,
+}
+
+type PendingMap = Arc<Mutex<HashMap<RawDecodeKey, Arc<DecodedWithMeta>>>>;
+
+struct PendingPersist {
+    map: PendingMap,
+    key: RawDecodeKey,
+    value: Arc<DecodedWithMeta>,
+}
+
+impl Drop for PendingPersist {
+    fn drop(&mut self) {
+        let mut map = self.map.lock().unwrap_or_else(|p| p.into_inner());
+        if map.get(&self.key).is_some_and(|v| Arc::ptr_eq(v, &self.value)) {
+            map.remove(&self.key);
+        }
+    }
+}
+
 pub struct RawDecodeCoordinator {
     store: Arc<CacheStore>,
     spool_budget: Arc<SpoolBudget>,
     spool_dir: PathBuf,
     token_cache: VerifiedSourceTokenCache,
-    flights: SingleFlight<RawDecodeKey, DecodedWithMeta>,
-    pending_persists: Arc<Mutex<HashMap<RawDecodeKey, Arc<DecodedWithMeta>>>>,
+    source_flights: SingleFlight<SourceFileStat, SourceIdentity>,
+    source_digests: Mutex<HashMap<SourceFileStat, [u8; 32]>>,
+    flights: SingleFlight<RawDecodeKey, (Arc<DecodedWithMeta>, bool)>,
+    pending_persists: PendingMap,
     bg_raw_gate: ConcurrencySlot,
     bg_sha_gate: ConcurrencySlot,
     compress_gate: Arc<ConcurrencySlot>,
@@ -297,6 +319,8 @@ impl RawDecodeCoordinator {
             spool_budget,
             spool_dir,
             token_cache: VerifiedSourceTokenCache::default(),
+            source_flights: SingleFlight::new(),
+            source_digests: Mutex::new(HashMap::new()),
             flights: SingleFlight::new(),
             pending_persists: Arc::new(Mutex::new(HashMap::new())),
             bg_raw_gate: ConcurrencySlot::new(1),
@@ -314,18 +338,20 @@ impl RawDecodeCoordinator {
         if library_paths.is_empty() || active_index >= library_paths.len() {
             return Vec::new();
         }
-        let mut out = Vec::with_capacity(RAW_PREDECODE_WINDOW_RADIUS * 2 + 1);
+        let mut seen = HashSet::from([&library_paths[active_index]]);
+        let mut out = Vec::with_capacity(RAW_PREDECODE_WINDOW_RADIUS * 2);
         for dist in 1..=RAW_PREDECODE_WINDOW_RADIUS {
             let prio = if dist <= RAW_NEAREST_PRIORITY_RADIUS {
                 DecodePriority::NearestNeighbor
             } else {
                 DecodePriority::WindowNeighbor
             };
-            if active_index + dist < library_paths.len() {
-                out.push((prio.clone(), library_paths[active_index + dist].clone()));
-            }
-            if let Some(left) = active_index.checked_sub(dist) {
-                out.push((prio, library_paths[left].clone()));
+            for path in [library_paths.get(active_index + dist), active_index.checked_sub(dist).map(|i| &library_paths[i])]
+                .into_iter().flatten()
+            {
+                if crate::decode::source_decoder_route(path) == "libraw" && seen.insert(path) {
+                    out.push((prio.clone(), path.clone()));
+                }
             }
         }
         out
@@ -337,14 +363,112 @@ impl RawDecodeCoordinator {
         path: &Path,
         background: bool,
     ) -> Result<Arc<VerifiedSourceToken>> {
-        let fp = compute_candidate_fingerprint(path)?;
-        if let Some(existing) = self.token_cache.get_live(&fp.stat) {
+        let stat = stat_file(path)?;
+        if let Some(existing) = self.token_cache.get_live(&stat) {
             return Ok(existing);
         }
         let _bg = background.then(|| self.bg_sha_gate.acquire());
+        if background {
+            if let Some(existing) = self.token_cache.get_live(&stat_file(path)?) {
+                return Ok(existing);
+            }
+        }
         let token = capture_verified_source_snapshot(path, &self.spool_dir, &self.spool_budget)?;
         self.token_cache.insert(&token);
         Ok(token)
+    }
+
+    /// Scheduling hint only. Cache hits require a live snapshot or full verification.
+    fn cached_source_sha256(&self, stat: &SourceFileStat) -> Option<[u8; 32]> {
+        self.source_digests.lock().unwrap_or_else(|p| p.into_inner()).get(stat).copied()
+    }
+
+    pub fn source_sha256(&self, path: &Path) -> Result<[u8; 32]> {
+        let stat = stat_file(path)?;
+        if !cfg!(unix) {
+            // Without inode/ctime, a new file can share the stat of an in-flight snapshot.
+            return pm_cache::source_token::verified_file_sha256(path, &stat);
+        }
+        Ok(self.identify_source(path, &stat, false, false)?.sha256)
+    }
+
+    /// Skip speculative work only. A lease is not a verified RAW hit.
+    pub fn prefetch_raw(
+        &self, path: &Path, priority: DecodePriority, stop: impl Fn() -> bool,
+    ) -> Result<Option<[u8; 32]>> {
+        if stop() || crate::decode::source_decoder_route(path) != "libraw" {
+            return Ok(None);
+        }
+        let stat = stat_file(path)?;
+        let present = |digest| -> Result<bool> {
+            let key = RawDecodeKey::for_libraw(digest);
+            if self.pending_persists.lock().unwrap_or_else(|p| p.into_inner()).contains_key(&key) {
+                return Ok(true);
+            }
+            Ok(self.store.acquire_read_lease(&key.blob_key())?.is_some())
+        };
+        let hint = self.cached_source_sha256(&stat);
+        if let Some(digest) = hint {
+            if present(digest)? {
+                return Ok(None);
+            }
+        }
+        // Keep the snapshot alive through the normal load path on a cold miss.
+        let source = self.identify_source(path, &stat, true, true)?;
+        if stop() || (hint != Some(source.sha256) && present(source.sha256)?) {
+            return Ok(None);
+        }
+        let (decoded, _) = self.load_or_decode_default(path, priority, true)?;
+        Ok(Some(decoded.source_sha256))
+    }
+
+    fn identify_source(
+        &self, path: &Path, stat: &SourceFileStat, background: bool, snapshot: bool,
+    ) -> Result<Arc<SourceIdentity>> {
+        let producer = match self.source_flights.join_or_start(stat.clone(), !background, background, false) {
+            JoinResult::Waiter(w) => return match w.wait() {
+                WaiterOutcome::Ok(identity) => Ok(identity),
+                WaiterOutcome::Err(e) => bail!("source verification failed: {e}"),
+                WaiterOutcome::Cancelled => bail!("source verification cancelled"),
+            },
+            JoinResult::Producer(p) => p,
+        };
+        let result = (|| -> Result<SourceIdentity> {
+            let token = if snapshot {
+                Some(self.verify_source_token(path, background)?)
+            } else {
+                self.token_cache.get_live(stat)
+            };
+            let sha256 = if let Some(t) = &token {
+                if t.stat != *stat {
+                    bail!(pm_cache::SourceChangedError {
+                        path: path.to_path_buf(), detail: "source changed before snapshot".into(),
+                    });
+                }
+                t.source_sha256
+            } else {
+                let _bg = background.then(|| self.bg_sha_gate.acquire());
+                pm_cache::source_token::verified_file_sha256(path, stat)?
+            };
+            Ok(SourceIdentity { sha256, snapshot: token })
+        })();
+        match result {
+            Ok(identity) => {
+                let identity = Arc::new(identity);
+                let mut digests = self.source_digests.lock().unwrap_or_else(|p| p.into_inner());
+                if digests.len() >= 1024 {
+                    digests.clear();
+                }
+                digests.insert(stat.clone(), identity.sha256);
+                drop(digests);
+                producer.complete_in_memory(Arc::clone(&identity));
+                Ok(identity)
+            }
+            Err(err) => {
+                producer.fail(format!("{err:#}"));
+                Err(err)
+            }
+        }
     }
 
     /// Update active `±15` window set; tasks outside window can be gracefully unpinned if not waited on.
@@ -365,7 +489,7 @@ impl RawDecodeCoordinator {
             .get(key)
             .cloned()
         {
-            if !require_raw_color_meta || pending.raw_meta.is_some() {
+            if !require_raw_color_meta || complete_raw_meta(pending.raw_meta.as_ref()) {
                 return Ok(Some((*pending).clone()));
             }
         }
@@ -383,6 +507,8 @@ impl RawDecodeCoordinator {
             || manifest.libraw_compat_revision != key.libraw_compat_revision
             || manifest.fixed_decode_parameters_revision != key.fixed_decode_parameters_revision
             || manifest.f16_layout_revision != key.f16_layout_revision
+            || manifest.orientation_and_crop_contract != 1
+            || manifest.width == 0 || manifest.height == 0
         {
             return Ok(None);
         }
@@ -392,11 +518,13 @@ impl RawDecodeCoordinator {
         let expected_pixels = (manifest.width as usize)
             .checked_mul(manifest.height as usize)
             .context("cached RAW extent overflow")?;
+        let expected_bytes = expected_pixels.checked_mul(8).context("cached RAW size overflow")?;
+        ensure!(expected_bytes as u64 <= MAX_DECODED_RAW_BYTES, "cached RAW exceeds size cap");
         let pixels_f16 = if manifest.alpha_stripped {
             restore_rgba_f16_from_rgb_f16(&blob.payload, expected_pixels)?
         } else {
             ensure!(
-                blob.payload.len() == expected_pixels * 8,
+                blob.payload.len() == expected_bytes,
                 "cached RGBA-f16 payload length mismatch"
             );
             blob.payload
@@ -434,10 +562,11 @@ impl RawDecodeCoordinator {
             DecodePriority::Foreground | DecodePriority::ExportNext
         );
         let held_by_export = priority == DecodePriority::ExportNext;
-        let token_before = self.verify_source_token(path, background)?;
         let route = crate::decode::source_decoder_route(path);
+        let stat = stat_file(path)?;
+        let identity = self.identify_source(path, &stat, background, background || route != "libraw")?;
         let key = RawDecodeKey {
-            source_sha256: token_before.source_sha256,
+            source_sha256: identity.sha256,
             decoder_route: route,
             decoder_revision: SOURCE_DECODER_REVISION,
             libraw_compat_revision: LIBRAW_COMPAT_REVISION,
@@ -445,123 +574,105 @@ impl RawDecodeCoordinator {
             f16_layout_revision: F16_LAYOUT_REVISION,
         };
 
-        if route == "libraw" {
-            if let Some(hit) = self.try_load_cached_raw(&key, require_raw_color_meta)? {
-                return Ok((Arc::new(hit), true));
+        let check_source = || -> Result<()> {
+            if stat_file(path)? != stat
+                || (!cfg!(unix) && pm_cache::source_token::verified_file_sha256(path, &stat)? != key.source_sha256)
+            {
+                bail!(pm_cache::SourceChangedError {
+                    path: path.to_path_buf(), detail: "source changed during RAW lookup or decode".into(),
+                });
             }
-        }
-
-        let foreground = priority == DecodePriority::Foreground || held_by_export;
-        match self.flights.join_or_start(
-            key.clone(),
-            foreground,
-            background,
-            held_by_export,
-        ) {
-            JoinResult::Waiter(w) => match w.wait() {
-                WaiterOutcome::Ok(val) => Ok((val, false)),
-                WaiterOutcome::Err(e) => bail!("single-flight raw decode failed: {e}"),
-                WaiterOutcome::Cancelled => bail!("single-flight raw decode cancelled"),
-            },
-            JoinResult::Producer(prod) => {
-                let ctrl = prod.control();
-                let res = (|| -> Result<Arc<DecodedWithMeta>> {
-                    let _bg_guard = if background && !ctrl.is_foreground_promoted() {
-                        Some(self.bg_raw_gate.acquire())
-                    } else {
-                        None
-                    };
-                    if ctrl.is_cancelled() {
-                        bail!("cancelled before decode");
-                    }
-
-                    // Single outer permit (background vs urgent foreground); inner decode_fn is unlocked (`M2`)!
-                    let (decoded, meta) = if background && !ctrl.is_foreground_promoted() {
-                        pm_render_contract::memory::in_background(|| {
-                            let bytes = pm_render_contract::memory::decode_share(
-                                pm_render_contract::memory::budget(),
-                            );
-                            let _p = pm_render_contract::memory::work_gate().acquire(bytes);
-                            decode_fn(token_before.snapshot_path(), path)
-                        })?
-                    } else {
-                        let bytes = pm_render_contract::memory::decode_share(
-                            pm_render_contract::memory::budget(),
-                        );
-                        let _p = pm_render_contract::memory::work_gate().acquire_urgent(bytes);
-                        decode_fn(token_before.snapshot_path(), path)?
-                    };
-
-                    // Re-verify source stat before committing cache entry (no old pixels under new key!)
-                    let stat_after = pm_cache::stat_file(path)?;
-                    if stat_after != token_before.stat {
-                        bail!(pm_cache::SourceChangedError {
-                            path: path.to_path_buf(),
-                            detail: "source mutated between snapshot start and decode completion".into(),
-                        });
-                    }
-
-                    let val = Arc::new(DecodedWithMeta {
-                        image: Arc::new(decoded),
-                        raw_meta: meta.clone(),
-                        source_sha256: token_before.source_sha256,
-                    });
-
-                    if persist_to_disk && route == "libraw" {
-                        if priority == DecodePriority::Foreground && !held_by_export {
-                            self.pending_persists
-                                .lock()
-                                .unwrap_or_else(|p| p.into_inner())
-                                .insert(key.clone(), Arc::clone(&val));
-                            let store = Arc::clone(&self.store);
-                            let compress_gate = Arc::clone(&self.compress_gate);
-                            let pending_persists = Arc::clone(&self.pending_persists);
-                            let key_bg = key.clone();
-                            let val_bg = Arc::clone(&val);
-                            let spawned = std::thread::Builder::new()
-                                .name("pm-raw-persist".into())
-                                .spawn(move || {
-                                    let _ = Self::persist_raw_and_pyramid_with(
-                                        &store,
-                                        &compress_gate,
-                                        &key_bg,
-                                        &val_bg,
-                                        false,
-                                    );
-                                    pending_persists
-                                        .lock()
-                                        .unwrap_or_else(|p| p.into_inner())
-                                        .remove(&key_bg);
-                                });
-                            if spawned.is_err() {
-                                self.persist_raw_and_pyramid(&key, &val, held_by_export)?;
-                                self.pending_persists
-                                    .lock()
-                                    .unwrap_or_else(|p| p.into_inner())
-                                    .remove(&key);
-                                prod.mark_durable_ready();
-                            }
-                        } else {
-                            self.persist_raw_and_pyramid(&key, &val, held_by_export)?;
-                            prod.mark_durable_ready();
+            Ok(())
+        };
+        let prod = loop {
+            match self.flights.join_or_start(key.clone(), !background, background, held_by_export) {
+                JoinResult::Producer(p) => break p,
+                JoinResult::Waiter(w) => match w.wait() {
+                    WaiterOutcome::Ok(result) => {
+                        check_source()?;
+                        // A pixel-only disk hit cannot satisfy a stricter waiter.
+                        if result.1 && require_raw_color_meta && !complete_raw_meta(result.0.raw_meta.as_ref()) {
+                            continue;
                         }
+                        return Ok((*result).clone());
                     }
-                    Ok(val)
-                })();
-
-                match res {
-                    Ok(val) => {
-                        prod.complete_in_memory(Arc::clone(&val));
-                        Ok((val, false))
-                    }
-                    Err(err) => {
-                        let msg = format!("{err:#}");
-                        prod.fail(msg.clone());
-                        Err(err)
-                    }
+                    WaiterOutcome::Err(e) => bail!("single-flight raw decode failed: {e}"),
+                    WaiterOutcome::Cancelled => bail!("single-flight raw decode cancelled"),
+                },
+            }
+        };
+        let ctrl = prod.control();
+        let res = (|| -> Result<(Arc<DecodedWithMeta>, bool)> {
+            use pm_render_contract::memory;
+            let _bg = (background && !ctrl.is_foreground_promoted()).then(|| self.bg_raw_gate.acquire());
+            ensure!(!ctrl.is_cancelled(), "cancelled before RAW restore");
+            let bytes = memory::decode_share(memory::budget());
+            let _permit = if background && !ctrl.is_foreground_promoted() {
+                memory::work_gate().acquire(bytes)
+            } else {
+                memory::work_gate().acquire_urgent(bytes)
+            };
+            if route == "libraw" {
+                if let Some(hit) = self.try_load_cached_raw(&key, require_raw_color_meta)? {
+                    check_source()?;
+                    return Ok((Arc::new(hit), true));
                 }
             }
+            let token = match &identity.snapshot {
+                Some(token) => Arc::clone(token),
+                None => self.verify_source_token(path, background && !ctrl.is_foreground_promoted())?,
+            };
+            if token.stat != stat || token.source_sha256 != key.source_sha256 {
+                bail!(pm_cache::SourceChangedError {
+                    path: path.to_path_buf(), detail: "source changed before decode snapshot".into(),
+                });
+            }
+            ensure!(!ctrl.is_cancelled(), "cancelled before decode");
+            let decode = || decode_fn(token.snapshot_path(), path);
+            let (decoded, meta) = if background && !ctrl.is_foreground_promoted() {
+                memory::in_background(decode)?
+            } else {
+                decode()?
+            };
+            check_source()?;
+            Ok((Arc::new(DecodedWithMeta {
+                image: Arc::new(decoded), raw_meta: meta, source_sha256: key.source_sha256,
+            }), false))
+        })();
+        let (val, hit) = match res {
+            Ok(result) => result,
+            Err(err) => {
+                prod.fail(format!("{err:#}"));
+                return Err(err);
+            }
+        };
+        let pending = (!hit && persist_to_disk && route == "libraw" && complete_raw_meta(val.raw_meta.as_ref()))
+            .then(|| {
+                self.pending_persists.lock().unwrap_or_else(|p| p.into_inner())
+                    .insert(key.clone(), Arc::clone(&val));
+                Arc::new(PendingPersist {
+                    map: Arc::clone(&self.pending_persists), key: key.clone(), value: Arc::clone(&val),
+                })
+            });
+        // Register pending before removing the flight: even a late opener can reuse these pixels.
+        prod.complete_in_memory(Arc::new((Arc::clone(&val), hit)));
+        if let Some(pending) = pending {
+            if priority == DecodePriority::Foreground {
+                let store = Arc::clone(&self.store);
+                let gate = Arc::clone(&self.compress_gate);
+                let job = Arc::clone(&pending);
+                let spawned = std::thread::Builder::new().name("pm-raw-persist".into()).spawn(move || {
+                    let _ = Self::persist_raw_and_pyramid_with(&store, &gate, &job.key, &job.value, false);
+                });
+                if spawned.is_ok() {
+                    return Ok((val, hit));
+                }
+            }
+            if self.persist_raw_and_pyramid(&key, &val, held_by_export)? {
+                self.flights.mark_durable_ready(&key);
+            }
         }
+        Ok((val, hit))
     }
 
     pub fn load_or_decode_default(
@@ -580,7 +691,7 @@ impl RawDecodeCoordinator {
         key: &RawDecodeKey,
         val: &DecodedWithMeta,
         held_by_export: bool,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         Self::persist_raw_and_pyramid_with(&self.store, &self.compress_gate, key, val, held_by_export)
     }
 
@@ -590,18 +701,11 @@ impl RawDecodeCoordinator {
         key: &RawDecodeKey,
         val: &DecodedWithMeta,
         held_by_export: bool,
-    ) -> Result<()> {
-        let Some(meta) = &val.raw_meta else {
-            return Ok(());
-        };
-        let orientation = std::fs::File::open(&val.image.format)
-            .ok()
-            .map(|_| 1u32)
-            .unwrap_or(1);
+    ) -> Result<bool> {
         let _c = compress_gate.acquire();
-        let stripped = strip_constant_libraw_alpha_f16(&val.image.pixels_f16);
-        let alpha_stripped = stripped.is_some();
-        let payload = stripped.as_deref().unwrap_or(&val.image.pixels_f16);
+        let pixels = &val.image.pixels_f16;
+        let alpha_stripped = pixels.len() % 8 == 0
+            && pixels.chunks_exact(8).all(|px| px[6..] == F16_ONE_LE);
 
         let manifest = RawDecodeManifest {
             magic: PMRAW_MAGIC,
@@ -613,17 +717,14 @@ impl RawDecodeCoordinator {
             f16_layout_revision: key.f16_layout_revision,
             width: val.image.width,
             height: val.image.height,
-            orientation_and_crop_contract: orientation,
+            orientation_and_crop_contract: 1,
             encoding: val.image.encoding,
             exif: val.image.exif.clone(),
             as_shot_wb: val.image.as_shot_wb,
-            raw_color_meta: Some(meta.clone()),
+            raw_color_meta: val.raw_meta.clone(),
             format: val.image.format.clone(),
             alpha_stripped,
         };
-        if !manifest.has_complete_raw_color_meta() {
-            return Ok(());
-        }
         let manifest_bytes = serde_json::to_vec(&manifest)?;
         let pin = if held_by_export {
             PinLevel::HardPinned
@@ -631,14 +732,29 @@ impl RawDecodeCoordinator {
             PinLevel::SoftProject
         };
         let blob_key = key.blob_key();
-        let _ = store.put_blob(PutBlobRequest {
+        let published = store.put_blob_stream_with_check(pm_cache::store::PutBlobStreamRequest {
             blob_key: &blob_key,
             partition: CachePartition::RawFixedDecode,
             manifest_bytes: &manifest_bytes,
-            payload,
+            payload_len: if alpha_stripped { pixels.len() / 8 * 6 } else { pixels.len() },
             pin_level: pin,
             epoch: 1,
-        });
+        }, &|| Ok(()), |out| {
+            if alpha_stripped {
+                // Pack bounded batches, not a second full-resolution RGB image.
+                let mut rgb = Vec::with_capacity(6 * 8192);
+                for batch in pixels.chunks(8 * 8192) {
+                    rgb.clear();
+                    for px in batch.chunks_exact(8) {
+                        rgb.extend_from_slice(&px[..6]);
+                    }
+                    out.write_all(&rgb)?;
+                }
+            } else {
+                out.write_all(pixels)?;
+            }
+            Ok(())
+        }).is_ok();
 
         // Also store `original_pyramid` display levels (256/512/1024/2048px, never upscaled).
         for edge in ORIGINAL_PYRAMID_EDGES {
@@ -665,7 +781,7 @@ impl RawDecodeCoordinator {
                 });
             }
         }
-        Ok(())
+        Ok(published)
     }
 
     pub fn load_original_pyramid_level(

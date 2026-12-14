@@ -1,0 +1,222 @@
+import type { PortraitSectionDef } from "../portraitSchema";
+
+export const PORTRAIT_SECTIONS_TOP: PortraitSectionDef[] = [
+  {
+    id: 'blemish',
+    title: '祛除瑕疵',
+    resetField: 'blemish',
+    defaultOpen: true,
+    extraResetKeys: [
+      ['blemish', 0],
+      ['retouchBodyBlemishDeep', 0],
+    ],
+    subGroups: [
+      {
+        title: '痘印与体表瑕疵',
+        controls: [
+          {
+            kind: 'slider',
+            key: 'retouchBlemish',
+            label: '祛斑祛痘',
+            isAi: true,
+            subKey: 'blemish_sub',
+            children: [
+              { kind: 'slider', key: 'retouchAcne', label: '祛痘', isAi: true, defaultValue: 100 },
+              { kind: 'slider', key: 'retouchSpot', label: '祛斑', isAi: true, defaultValue: 100 },
+              { kind: 'slider', key: 'retouchBlemishTexture', label: '质感保留', isAi: true },
+            ],
+          },
+          { kind: 'slider', key: 'retouchBlemishLegacy', label: '祛斑祛痘(老)', isAi: true },
+          { kind: 'slider', key: 'retouchBodyBlemish', label: '身体祛瑕疵', isAi: true },
+          { kind: 'switch', key: 'retouchQuzhi', label: '祛痣' },
+          { kind: 'slider', key: 'deoil', label: '祛油光（脸部）', isAi: true },
+          { kind: 'slider', key: 'retouchYjfg', label: '眼镜祛反光', isAi: true },
+          {
+            kind: 'slider',
+            key: 'retouchSypt',
+            label: '祛双眼皮贴',
+            isAi: true,
+            subKey: 'syptSplit',
+            children: [
+              { kind: 'slider', key: 'retouchSyptLeft', label: '祛双眼皮贴-左', isAi: true },
+              { kind: 'slider', key: 'retouchSyptRight', label: '祛双眼皮贴-右', isAi: true },
+            ],
+          },
+          { kind: 'slider', key: 'retouchFuru', label: '祛副乳', isAi: true },
+          {
+            kind: 'switch',
+            key: 'makeupProtect',
+            label: '妆容保护',
+            hint: '祛瑕疵时自动保护眼影、腮红与口红等彩妆区域',
+          },
+        ],
+      },
+      {
+        title: '眼周与面部纹路',
+        controls: [
+          { kind: 'slider', key: 'darkCircle', label: '祛黑眼圈', isAi: true },
+          {
+            kind: 'slider',
+            key: 'retouchQyd',
+            label: '祛眼袋',
+            isAi: true,
+            subKey: 'yandai',
+            children: [{ kind: 'slider', key: 'retouchWocanKeep', label: '卧蚕保留', isAi: true }],
+          },
+          {
+            kind: 'slider',
+            key: 'retouchFlw',
+            label: '祛法令纹',
+            isAi: true,
+            subKey: 'flwSplit',
+            children: [
+              { kind: 'slider', key: 'retouchFlwLeft', label: '祛法令纹-左', isAi: true },
+              { kind: 'slider', key: 'retouchFlwRight', label: '祛法令纹-右', isAi: true },
+            ],
+          },
+          { kind: 'slider', key: 'retouchYzw', label: '祛眼周纹', isAi: true },
+          { kind: 'slider', key: 'retouchCzw', label: '祛川字纹', isAi: true },
+          { kind: 'slider', key: 'retouchBbw', label: '祛鼻背纹', isAi: true },
+          { kind: 'slider', key: 'retouchLjw', label: '祛脸颊纹', isAi: true },
+          { kind: 'slider', key: 'retouchZzw', label: '祛嘴周纹', isAi: true },
+          { kind: 'slider', key: 'retouchMow', label: '祛木偶纹', isAi: true },
+          { kind: 'slider', key: 'retouchTtw', label: '祛抬头纹', isAi: true },
+          { kind: 'slider', key: 'retouchCw', label: '唇纹修整', isAi: true },
+        ],
+      },
+      {
+        title: '颈部、下颌与胡须',
+        controls: [
+          { kind: 'slider', key: 'retouchJw', label: '祛颈纹', isAi: true },
+          { kind: 'slider', key: 'retouchJawline', label: 'AI 下颌线增强', isAi: true },
+          { kind: 'slider', key: 'retouchStretchMarks', label: '祛妊娠纹', isAi: true },
+          { kind: 'slider', key: 'retouchTattooRemove', label: 'AI 祛纹身', isAi: true },
+          {
+            kind: 'slider',
+            key: 'retouchSxb',
+            label: '祛双下巴',
+            isAi: true,
+            subKey: 'sxb',
+            children: [
+              { kind: 'slider', key: 'retouchSxbCd', label: '祛除程度', isAi: true },
+              { kind: 'slider', key: 'retouchSxbYy', label: '阴影程度', isAi: true },
+            ],
+          },
+          {
+            kind: 'slider',
+            key: 'retouchHuxu',
+            label: '祛胡须',
+            isAi: true,
+            subKey: 'huxu',
+            children: [
+              { kind: 'slider', key: 'retouchQhq', label: '祛胡青', isAi: true },
+              { kind: 'slider', key: 'retouchQhz', label: '祛胡渣', isAi: true },
+              {
+                kind: 'switch',
+                key: 'retouchHuxuProtect',
+                label: '胡型保护',
+                hint: '祛除杂乱胡渣/胡青时自动保留原有造型胡须',
+              },
+            ],
+          },
+        ],
+      },
+    ],
+  },
+  {
+    id: 'skin',
+    title: '皮肤调整',
+    resetField: 'skin',
+    defaultOpen: true,
+    extraResetKeys: [
+      ['retouchTextured', 0],
+      ['retouchBodyNeutralGray', 0],
+      ['keepTexture', 50],
+      ['faceSkinUniform', 0],
+    ],
+    subGroups: [
+      {
+        title: '磨皮',
+        controls: [
+          {
+            kind: 'slider',
+            key: 'retouchNeutralGray',
+            label: '质感磨皮',
+            isAi: true,
+            subKey: 'neutralGray',
+            children: [
+              { kind: 'slider', key: 'skinSmooth', label: '中性灰平整', isAi: true },
+              { kind: 'slider', key: 'neutralGrayStereoscopic', label: '中性灰立体', isAi: true },
+              { kind: 'slider', key: 'retouchWg', label: '五官', isAi: true },
+              { kind: 'slider', key: 'retouchLk', label: '轮廓', isAi: true },
+            ],
+          },
+          {
+            kind: 'slider',
+            key: 'faceHlSmooth',
+            label: '高低频磨皮（脸部）',
+            isAi: true,
+            subKey: 'faceHlSmooth',
+            children: [
+              { kind: 'slider', key: 'faceHlHigh', label: '高频', isAi: true, defaultValue: 55 },
+              { kind: 'slider', key: 'faceHlLow', label: '低频', isAi: true, defaultValue: 50 },
+            ],
+          },
+          {
+            kind: 'slider',
+            key: 'retouchBodyHLSmooth',
+            label: '高低频磨皮（身体）',
+            isAi: true,
+            subKey: 'bodyHlSmooth',
+            children: [
+              { kind: 'slider', key: 'bodyHlHigh', label: '高频', isAi: true, defaultValue: 55 },
+              { kind: 'slider', key: 'bodyHlLow', label: '低频', isAi: true, defaultValue: 50 },
+            ],
+          },
+          { kind: 'slider', key: 'faceMoisturize', label: '水润磨皮（脸部）', isAi: true },
+          { kind: 'slider', key: 'bodyMoisturize', label: '水润磨皮（身体）', isAi: true },
+        ],
+      },
+      {
+        title: '皮肤质感',
+        controls: [
+          { kind: 'slider', key: 'skinGlow', label: '光泽度', isAi: true },
+          { kind: 'slider', key: 'skinTexture', label: '纹理度', isAi: true, min: -100, max: 100 },
+          { kind: 'slider', key: 'skinClarity', label: '清晰度', isAi: true, min: -100, max: 100 },
+        ],
+      },
+      {
+        title: '皮肤颜色',
+        controls: [
+          { kind: 'skinPreset', key: 'skinTonePreset', label: '肤色选择', isAi: true },
+          { kind: 'slider', key: 'skinTonePresetAmount', label: '肤色选择程度', isAi: true },
+          { kind: 'skinPicker', key: 'skinPickerAmount', label: '吸管目标肤色', isAi: true },
+          { kind: 'slider', key: 'retouchFaceSkinUnify', label: 'AI 肤色统一（脸部）', isAi: true },
+          { kind: 'slider', key: 'bodySkinUniform', label: '肤色统一（身体）', isAi: true },
+          { kind: 'slider', key: 'skinWhiten', label: '肤色美白', isAi: true },
+          { kind: 'slider', key: 'skinTranslucency', label: '肤色透亮', isAi: true },
+          { kind: 'slider', key: 'skinRuddy', label: '皮肤红润', isAi: true },
+          {
+            kind: 'slider',
+            key: 'skinTemperature',
+            label: '肤色色温',
+            isAi: true,
+            min: -100,
+            max: 100,
+            trackColors: ['#5E9DF5', '#E8D9CF', '#F28E5C'],
+          },
+          {
+            kind: 'slider',
+            key: 'skinTint',
+            label: '肤色色调',
+            isAi: true,
+            min: -100,
+            max: 100,
+            trackColors: ['#70D493', '#E8D9CF', '#E878BA'],
+          },
+          { kind: 'slider', key: 'faceBright', label: '皮肤明度', isAi: true },
+        ],
+      },
+    ],
+  },
+];

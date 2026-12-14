@@ -14,6 +14,22 @@ pub(super) fn decode_rgba_png_b64(b64: &str) -> Option<(u32, u32, Vec<u8>)> {
     Some((w, h, img.into_raw()))
 }
 
+pub(super) fn encode_gray_png_b64(width: u32, height: u32, gray: &[u8]) -> Option<String> {
+    let img = image::GrayImage::from_raw(width, height, gray.to_vec())?;
+    let mut buf = std::io::Cursor::new(Vec::new());
+    img.write_to(&mut buf, image::ImageFormat::Png).ok()?;
+    Some(base64_encode(buf.get_ref()))
+}
+
+pub(super) fn decode_gray_png_b64(b64: &str) -> Option<(u32, u32, Vec<u8>)> {
+    let bytes = base64_decode(b64)?;
+    let img = image::load_from_memory_with_format(&bytes, image::ImageFormat::Png)
+        .ok()?
+        .to_luma8();
+    let (w, h) = img.dimensions();
+    Some((w, h, img.into_raw()))
+}
+
 fn base64_encode(data: &[u8]) -> String {
     const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let mut out = String::with_capacity((data.len() + 2) / 3 * 4);

@@ -14,11 +14,16 @@ import {
   type CustomMaskUiState,
 } from '../state/customMasks';
 import { createInitialHistory } from '../state/history';
+import { buildLiquifyImportCommand, buildRepairImportCommand } from '../../shared/toolCommands';
+import { photoEditSnapshot } from '../features/history/photoEditSnapshot';
+import { clearDcpTimer } from '../features/history/nativeReplay';
+import { projectPersistence } from '../services/projectPersistence';
 import { photoPreviewCache } from '../state/photoPreviewCache';
 import { editorEventBus } from '../state/eventBus';
 import {
   defaultParamsForPhoto,
   hasAuxiliaryPhotoState,
+  isRawPhotoPath,
   isSdkCancellationError,
   putBoundedThumbnail,
 } from '../state/renderHelpers';
@@ -38,13 +43,13 @@ export interface UsePhotoSessionOptions {
   compareModeRef: React.MutableRefObject<'none' | 'before' | 'split'>;
   photoEpoch: React.MutableRefObject<number>;
   nativeReadyEpoch: React.MutableRefObject<number>;
-  dcpProfilePathRef: React.MutableRefObject<string | null>;
+  dcpProfilePathRef?: React.MutableRefObject<string | null>;
   dcpAmountTimer: React.MutableRefObject<number | null>;
-  localCurvesRef: React.MutableRefObject<Record<string, CurveBank>>;
-  thumbnailsRef: React.MutableRefObject<Record<string, string>>;
+  localCurvesRef?: React.MutableRefObject<Record<string, CurveBank>>;
+  thumbnailsRef?: React.MutableRefObject<Record<string, string>>;
   hoverPreviewSeqRef: React.MutableRefObject<number>;
   setDcpProfilePath: (path: string | null, invalidate?: boolean) => void;
-  setCustomMaskUi: (
+  setCustomMaskUi?: (
     updater: CustomMaskUiState | ((prev: CustomMaskUiState) => CustomMaskUiState),
   ) => void;
   markNativeReady?: (epoch: number, meta: LoadedPhotoInfo) => void;
@@ -101,6 +106,7 @@ export function usePhotoSession({
   }),[photoEpoch]);
   const bootstrappedRef = useRef(false);
   const sourceChangeSeqRef = useRef(0);
+  const loadingSource = useRef(false);
   const sourceWorkRef = useRef<Promise<void>>(Promise.resolve());
   const runSourceTask = useCallback(<T,>(run: () => Promise<T>): Promise<T> => {
     const work = sourceWorkRef.current.then(run);
@@ -118,9 +124,7 @@ export function usePhotoSession({
         if (seq !== sourceChangeSeqRef.current) return;
         const current = editorStore.getState();
         if (current.activeProjectPath) {
-          await window.pixelmaster.saveProject(current.activeProjectPath, JSON.stringify({
-            version: 2, current: current.activeIndex, photos: current.photos,
-          }));
+          await projectPersistence.saveNow(current.activeProjectPath);
         }
       }).catch((err) => {
         if (seq === sourceChangeSeqRef.current && nativeReadyEpoch.current === photoEpoch.current) resumeManualTools();
@@ -163,10 +167,8 @@ export function usePhotoSession({
     resetManualToolsState();
     setCanvasTool('none');
     setOverlayFrame(null);
-    if (dcpAmountTimer.current !== null) {
-      window.clearTimeout(dcpAmountTimer.current);
-      dcpAmountTimer.current = null;
-    }
+    clearDcpTimer(dcpAmountTimer);
+    editorActions.setDcpBusy(false);
     return epoch;
   }, [invalidateRenderPipeline, resetManualToolsState, setCanvasTool, setOverlayFrame, dcpAmountTimer]);
 
@@ -276,37 +278,49 @@ export function usePhotoSession({
       const beforeDrain = editorStore.getState().photos;
       const targetPath = (listOverride ?? beforeDrain)[idx]?.path;
       if (!targetPath) return;
+      // Cancel only a superseded decode, never the manual-tool flush or an import.
+      if (loadingSource.current) void window.pixelmaster.cancelRender?.().catch(() => {});
       const change = beginSourceChange();
       let epoch = photoEpoch.current;
       try {
         await change.ready;
         if (!change.isCurrent()) return;
         const livePhotos = editorStore.getState().photos;
-        const list = listOverride ? listOverride.map(photo => {
-          const before = beforeDrain.find(item => item.path === photo.path);
-          const live = livePhotos.find(item => item.path === photo.path);
-          return before && live ? { ...photo,
-            ...(before.manualLiquify !== live.manualLiquify ? { manualLiquify: live.manualLiquify } : {}),
-            ...(before.manualRepair !== live.manualRepair ? { manualRepair: live.manualRepair } : {}),
-          } : photo;
-        }) : livePhotos;
+        let list = listOverride ?? livePhotos;
+        if (listOverride && projectPath === undefined) {
+          // Add/remove may have captured this list before queued edits drained. Never merge across projects.
+          const byPath = new Map(livePhotos.map((photo) => [photo.path, photo]));
+          list = listOverride.map((photo) => byPath.get(photo.path) ?? photo);
+        }
         const targetIndex = list.findIndex(photo => photo.path === targetPath);
         const target = list[targetIndex];
         if (!target) { resumeManualTools(); return; }
-        setPhotos(list);
-        if (projectPath !== undefined) editorActions.setActiveProjectPath(projectPath);
+        if (listOverride) {
+          const selected = new Set<number>();
+          if (projectPath === undefined) {
+            const paths = new Set([...editorStore.getState().selectedPhotoIndices].map(i => livePhotos[i]?.path));
+            list.forEach((photo, i) => { if (paths.has(photo.path)) selected.add(i); });
+          }
+          editorStore.setState({ photos: list, activeIndex: targetIndex, selectedPhotoIndices: selected });
+        }
+        if (projectPath !== undefined) {
+          editorStore.setState({
+            historyByPhoto: {},
+            desyncedPhotos: {},
+            commitSeqByPhoto: {},
+            sourceSha256ByPhoto: {},
+            activeProjectPath: projectPath,
+          });
+        }
         // Reset zoom/pan only after the old source has been saved.
         setZoom(1);
         setPan({ x: 0, y: 0 });
-        const nextDcp = target.dcpProfilePath ?? null;
-        const restoredMaskUi: CustomMaskUiState = target.customMasks
-          ? {
-              ...(target.customMasks as CustomMaskUiState),
-              overlay: false,
-              layersViewOpen: false,
-              armedTool: 'none',
-            }
-          : createDefaultCustomMaskUiState();
+        const edit = photoEditSnapshot(target);
+        const currentDcpPath = dcpProfilePathRef?.current ?? editorStore.getState().dcpProfilePath;
+        const restoreProfile = edit.dcpProfilePath !== null || currentDcpPath !== null;
+        const restoredMaskUi: CustomMaskUiState = {
+          ...edit.customMasks, overlay: false, layersViewOpen: false, armedTool: 'none',
+        };
         const hasCustomMasks = restoredMaskUi.active.some(Boolean) ||
           restoredMaskUi.document.slots.some((slot) => slot.components.length > 0);
         const editedCacheEligible = !hasAuxiliaryPhotoState(target);
@@ -320,50 +334,72 @@ export function usePhotoSession({
         setActiveIndex(targetIndex);
         setActiveMeta(null);
         setPhotoLoading(true);
-        const quickThumb = thumbnailsRef.current[target.path] ?? null;
+        const quickThumb = (thumbnailsRef?.current ?? editorStore.getState().thumbnails)[target.path] ?? null;
         setLoadingThumbUrl(quickThumb);
         setPhotoStage(quickThumb ? 'proxy_visible' : 'idle');
         setAiSummary(null);
+        setAiBusy(false);
         setFaceThumbnails({});
         hoverPreviewSeqRef.current += 1;
         setOverlayFrame(null);
         setErrorMsg(null);
-        setParams(target.params);
-        setCurves(target.curves);
-        setLocalCurves(target.localCurves ?? {});
-        setCustomMaskUi(restoredMaskUi);
-        setDcpProfilePath(nextDcp, false);
+        setParams(edit.params);
+        setCurves(edit.curves);
+        if (localCurvesRef) localCurvesRef.current = edit.localCurves;
+        setLocalCurves(edit.localCurves);
+        (setCustomMaskUi ?? editorActions.setCustomMaskUi)(restoredMaskUi);
+        setDcpProfilePath(edit.dcpProfilePath, false);
 
-        void window.pixelmaster.readThumbnail?.(target.path, 1600)?.then((url) => {
-          if (epoch === photoEpoch.current && editorStore.getState().photoLoading && url) {
-            setLoadingThumbUrl(url);
-            setPhotoStage('proxy_visible');
+        if (!quickThumb && (isRawPhotoPath(target.path) || /\.jpe?g$/i.test(target.path))) {
+          void window.pixelmaster.readThumbnail?.(target.path, 1600)?.then((url) => {
+            if (epoch === photoEpoch.current && editorStore.getState().photoLoading && url) {
+              setLoadingThumbUrl(url);
+              setPhotoStage('proxy_visible');
+            }
+          }).catch(() => {});
+        }
+
+        const meta = await runSourceTask(async () => {
+          loadingSource.current = true;
+          try {
+            return await window.pixelmaster.loadPhoto(target.path);
+          } finally {
+            loadingSource.current = false;
           }
-        }).catch(() => {});
-
-        const meta = await runSourceTask(() => window.pixelmaster.loadPhoto(target.path));
+        });
         if (epoch !== photoEpoch.current || !change.isCurrent()) return;
         setActiveMeta(meta);
+        editorActions.setPhotoSourceSha256(target.path, meta.sourceSha256 ?? null);
         setAiSummary(meta.aiAnalysis ?? null);
         setPhotoStage(meta.aiAnalysis ? 'analysis_ready' : 'source_ready');
         void refreshDcpProfiles(meta);
-        setHistoryByPhoto((prev) =>
-          prev[target.path]
-            ? prev
-            : {
-                ...prev,
-                [target.path]: createInitialHistory(
-                  target.params,
-                  target.curves,
-                  restoredMaskUi,
-                  target.localCurves,
-                ),
-              },
-        );
-        if (nextDcp) {
-          await runSourceTask(() => window.pixelmaster.setDcpProfile(nextDcp, target.params.profileAmount ?? 100));
+        if (restoreProfile) {
+          try {
+            await runSourceTask(() => window.pixelmaster.setDcpProfile(
+              edit.dcpProfilePath, edit.dcpProfilePath ? edit.params.profileAmount ?? 100 : 100,
+            ));
+            if (epoch !== photoEpoch.current || !change.isCurrent()) return;
+            if (edit.dcpProfilePath && window.pixelmaster.getDcpProfileEvidence) {
+              const evidence = await window.pixelmaster.getDcpProfileEvidence(edit.dcpProfilePath);
+              if (epoch !== photoEpoch.current || !change.isCurrent()) return;
+              editorActions.setDcpEvidence(edit.dcpProfilePath, evidence);
+            }
+          } catch (error) {
+            if (epoch !== photoEpoch.current || !change.isCurrent()) return;
+            if (!edit.dcpProfilePath || isSdkCancellationError(error) || !window.confirm(
+              `无法加载相机配置 ${edit.dcpProfilePath}。\n${String(error)}\n\n是否移除此照片的配置引用并使用内置配置继续打开？`,
+            )) throw error;
+            await runSourceTask(() => window.pixelmaster.setDcpProfile(null, 100));
+            if (epoch !== photoEpoch.current || !change.isCurrent()) return;
+            edit.dcpProfilePath = null;
+            setDcpProfilePath(null, false);
+            setPhotos(photos => photos.map(p => p.path === target.path ? { ...p, dcpProfilePath: null } : p));
+          }
           if (epoch !== photoEpoch.current || !change.isCurrent()) return;
         }
+        setHistoryByPhoto(prev => prev[target.path] ? prev : {
+          ...prev, [target.path]: createInitialHistory({ ...edit, customMasks: restoredMaskUi }),
+        });
         if (hasCustomMasks) {
           const { docJson, cropJson } = serializeCustomMaskDocumentForCrop(
             restoredMaskUi.document,
@@ -374,7 +410,7 @@ export function usePhotoSession({
         }
         if (target.manualLiquify) {
           const rawL = await runSourceTask(() => window.pixelmaster
-            .liquifyCommand(JSON.stringify({ action: 'importState', state: target.manualLiquify })));
+            .liquifyCommand(JSON.stringify(buildLiquifyImportCommand(target.manualLiquify ?? null, edit.params.crop))));
           if (epoch !== photoEpoch.current || !change.isCurrent()) return;
           if (rawL) {
             const st = JSON.parse(rawL);
@@ -383,12 +419,14 @@ export function usePhotoSession({
               hasFreeze: Boolean(st.hasFreeze),
               canUndo: Boolean(st.canUndo),
               canRedo: Boolean(st.canRedo),
+              undoDepth: typeof st.undoDepth === 'number' ? st.undoDepth : 0,
+              redoDepth: typeof st.redoDepth === 'number' ? st.redoDepth : 0,
             });
           }
         }
         if (target.manualRepair) {
           const rawR = await runSourceTask(() => window.pixelmaster
-            .repairCommand(JSON.stringify({ action: 'importState', state: target.manualRepair })));
+            .repairCommand(JSON.stringify(buildRepairImportCommand(target.manualRepair ?? null))));
           if (epoch !== photoEpoch.current || !change.isCurrent()) return;
           if (rawR) {
             const st = JSON.parse(rawR);
@@ -397,10 +435,13 @@ export function usePhotoSession({
               count: Number(st.count ?? 0),
               canUndo: Boolean(st.canUndo),
               canRedo: Boolean(st.canRedo),
+              undoDepth: typeof st.undoDepth === 'number' ? st.undoDepth : Number(st.count ?? 0),
+              redoDepth: typeof st.redoDepth === 'number' ? st.redoDepth : 0,
             });
           }
         }
         if (epoch !== photoEpoch.current || !change.isCurrent()) return;
+        editorActions.clearPhotoDesynced(target.path);
         markNativeReady?.(epoch, meta);
         nativeReadyEpoch.current = epoch;
         resumeManualTools();
@@ -453,6 +494,7 @@ export function usePhotoSession({
       setZoom,
       setPan,
       setAiSummary,
+      setAiBusy,
       setFaceThumbnails,
       setOverlayFrame,
       setErrorMsg,
@@ -465,6 +507,7 @@ export function usePhotoSession({
       photoEpoch,
       nativeReadyEpoch,
       dcpProfilePathRef,
+      localCurvesRef,
       thumbnailsRef,
       hoverPreviewSeqRef,
     ],
@@ -505,9 +548,7 @@ export function usePhotoSession({
     await selectPhoto(current.activeIndex < 0 ? 0 : current.photos.length, nextPhotos);
     const latest = editorStore.getState();
     if (latest.activeProjectPath) {
-      await window.pixelmaster.saveProject(latest.activeProjectPath, JSON.stringify({
-        version: 2, current: latest.activeIndex, photos: latest.photos,
-      }));
+      await projectPersistence.saveNow(latest.activeProjectPath);
       void refreshProjects();
     }
   };
@@ -541,31 +582,34 @@ export function usePhotoSession({
       const nextIdx = activePath === removedPath
         ? Math.min(removedIndex, nextPhotos.length - 1)
         : nextPhotos.findIndex(photo => photo.path === activePath);
+      setHistoryByPhoto((prev) => {
+        const next = { ...prev };
+        delete next[removedPath];
+        return next;
+      });
       editorActions.bumpTargetEpochs([removedPath]);
       void window.pixelmaster?.syncPrebakeInvalidate?.([removedPath]).catch(() => {});
       if (nextIdx >= 0) {
         await selectPhoto(nextIdx, nextPhotos);
       } else {
         invalidatePhoto();
-        setPhotos(nextPhotos);
-        setActiveIndex(-1);
+        editorStore.setState({ photos: nextPhotos, activeIndex: -1, selectedPhotoIndices: new Set() });
+        setDcpProfilePath(null, false);
         setActiveMeta(null);
         setOverlayFrame(null);
         setAiSummary(null);
         setFaceThumbnails({});
-        setCustomMaskUi(createDefaultCustomMaskUiState());
+        (setCustomMaskUi ?? editorActions.setCustomMaskUi)(createDefaultCustomMaskUiState());
         if (defaultParams) {
           setParams(structuredClone(defaultParams));
           setCurves(defaultCurves());
           setLocalCurves({});
-          localCurvesRef.current = {};
+          if (localCurvesRef) localCurvesRef.current = {};
         }
       }
       const latest = editorStore.getState();
       if (latest.activeProjectPath) {
-        await window.pixelmaster.saveProject(latest.activeProjectPath, JSON.stringify({
-          version: 2, current: latest.activeIndex, photos: latest.photos,
-        }));
+        await projectPersistence.saveNow(latest.activeProjectPath);
         void refreshProjects();
       }
     } catch (err) {
@@ -574,9 +618,16 @@ export function usePhotoSession({
   };
 
   const hasAfterFrame = afterFrame !== null;
+  // Recipes that require analysis already request it in the native render path.
+  const needsAnalysisUi = useEditorStore((s) => s.view === 'workspace' && s.workspaceMode === 'retouch' &&
+    (s.tab === 'portrait' || s.tab === 'clothes' ||
+      (s.tab === 'aiCreative' && s.editorUi.aiSubjectProtectEnabled) ||
+      (s.tab === 'adjust' && s.adjustSubMode === 'local' && s.customMaskUi.areaScope !== 'custom') || s.canvasTool === 'liquify') &&
+    !s.aiSummary && !s.aiBusy);
   useEffect(() => {
     const epoch = photoEpoch.current;
     if (
+      !needsAnalysisUi ||
       !activeMeta ||
       photoLoading ||
       rendering ||
@@ -600,7 +651,7 @@ export function usePhotoSession({
         const state = editorStore.getState();
         const curParams = paramsRef.current ?? state.params;
         // Native beauty, geometry and local masks all depend on the newly installed analysis.
-        if(curParams)scheduleRender(curParams,state.curves,compareModeRef.current,localCurvesRef.current,!isInteractionActive());
+        if(curParams)scheduleRender(curParams,state.curves,compareModeRef.current,localCurvesRef?.current ?? state.localCurves,!isInteractionActive());
       })
       .catch((error) => {
         if(epoch===photoEpoch.current && isSdkCancellationError(error)) {
@@ -615,6 +666,7 @@ export function usePhotoSession({
         }
       });
   }, [
+    needsAnalysisUi,
     autoAnalysisRetry,
     paramsRef,
     invalidateRecipeCaches,
@@ -630,6 +682,60 @@ export function usePhotoSession({
     localCurvesRef,
     scheduleRender,
   ]);
+
+  const closeInFlightRef = useRef<Promise<{ allowClose: boolean; error?: string }> | null>(null);
+  useEffect(() => {
+    const onClose = window.pixelmaster?.onCloseRequest;
+    const respond = window.pixelmaster?.respondCloseRequest;
+    if (!onClose || !respond) return;
+    return onClose((requestId) => {
+      const runClose = async (): Promise<{ allowClose: boolean; error?: string }> => {
+        clearDcpTimer(dcpAmountTimer);
+        let toolsFlushed = false;
+        try {
+          await Promise.all([flushManualTools(), sourceWorkRef.current]);
+          toolsFlushed = true;
+          const current = editorStore.getState();
+          if (current.activeProjectPath) {
+            await projectPersistence.saveNow(current.activeProjectPath);
+            return { allowClose: true };
+          }
+          if (projectPersistence.hasUnsavedWorkspaceEdits()) {
+            const choice = window.pixelmaster.promptUnsavedCloseDialog
+              ? await window.pixelmaster.promptUnsavedCloseDialog()
+              : 'cancel';
+            if (choice === 'cancel') {
+              resumeManualTools();
+              return { allowClose: false };
+            }
+            if (choice === 'save') {
+              const projectName = `PixelMaster_${new Date().toISOString().replace(/[:T]/g, '-').slice(0, 16)}`;
+              const createdPath = await window.pixelmaster.createProject(projectName);
+              const latest = editorStore.getState();
+              await projectPersistence.saveNow(createdPath, {
+                current: latest.activeIndex,
+                photos: latest.photos,
+              });
+              editorActions.setActiveProjectPath(createdPath);
+              projectPersistence.bindProject(createdPath, true);
+              return { allowClose: true };
+            }
+          }
+          return { allowClose: true };
+        } catch (err) {
+          const msg = String(err);
+          if (toolsFlushed) resumeManualTools();
+          setErrorMsg(`关闭前保存失败: ${msg}`);
+          return { allowClose: false, error: msg };
+        }
+      };
+      const pending = closeInFlightRef.current ?? runClose().finally(() => {
+        if (closeInFlightRef.current === pending) closeInFlightRef.current = null;
+      });
+      closeInFlightRef.current = pending;
+      void pending.then((result) => respond(requestId, result));
+    });
+  }, [dcpAmountTimer, flushManualTools, resumeManualTools, setErrorMsg]);
 
   return {
     invalidatePhoto,

@@ -167,8 +167,8 @@ fn all_registered_stages_enter_in_order_identity_is_not_a_cache_hit() -> Result<
         &frame(&params, &strengths, "g:2x2", false),
         |_, _, _| panic!("identity must not infer"),
     )?;
-    assert_eq!(session.last_stage_records.len(), COUNT);
-    assert_eq!(session.render_timings.stage_hits, 0);
+    assert_eq!(session.diagnostics.stages.len(), COUNT);
+    assert_eq!(session.diagnostics.timings.stage_hits, 0);
     for trace in &session.materials.trace {
         assert!(trace.materials.lookups.is_empty());
         assert!(trace.materials.inputs.is_empty());
@@ -176,7 +176,7 @@ fn all_registered_stages_enter_in_order_identity_is_not_a_cache_hit() -> Result<
         assert!(trace.cache_lookups.is_empty());
         assert!(matches!(trace.state, crate::execution::StageState::Identity(_)));
     }
-    for (record, &i) in session.last_stage_records.iter().zip(&EXEC_ORDER) {
+    for (record, &i) in session.diagnostics.stages.iter().zip(&EXEC_ORDER) {
         assert_eq!(record.stage_id, STAGE_SPECS[i].id.component_id());
         assert_eq!(record.cache_outcome, "identity");
     }
@@ -194,7 +194,7 @@ fn cached_raw_values_publish_postprocessed_stage_without_claiming_new_ort() -> R
         output.provider = "Cached".into();
         Ok(output)
     })?;
-    let record = session.last_stage_records.iter().find(|record| record.execution_provider == "Cached").unwrap();
+    let record = session.diagnostics.stages.iter().find(|record| record.execution_provider == "Cached").unwrap();
     assert_eq!(record.cache_outcome, "miss_computed");
     assert_eq!(record.hit_miss_reason, "postprocessed_without_ort_wave_0");
     assert!(session.retouch.cache_mut(View::Preview).unwrap().stages[StageId::Textured.index()].is_some());
@@ -228,7 +228,7 @@ fn same_request_hits_real_material_and_own_strength_only_recomposes() -> Result<
         true,
     )?;
     strengths[i] = 75.0;
-    session.last_stage_records.clear();
+    session.diagnostics.stages.clear();
     execute_with(
         &mut session,
         &frame(&params, &strengths, "g:2x2", false),
@@ -246,7 +246,7 @@ fn same_request_hits_real_material_and_own_strength_only_recomposes() -> Result<
     )?;
     assert_ne!(output_a, output_b);
     assert!(session
-        .last_stage_records
+        .diagnostics.stages
         .iter()
         .any(|r| r.cache_outcome == "ram_stage_hit"));
     let second_trace = session.materials.trace.iter().rev().find(|trace|
@@ -282,23 +282,23 @@ fn exact_feature_material_reuses_across_own_strength_and_fidelity_only() -> Resu
     let tag = session.retouch.cache_mut(View::Preview).unwrap().stages[i].as_ref().unwrap().gpu_tag;
 
     strengths[i] = 71.0;
-    session.last_stage_records.clear();
+    session.diagnostics.stages.clear();
     execute_with(&mut session, &feature_frame(&params, &strengths, "g:96x128", true),
         |s, f, st| compute(s, f, st, &mut calls))?;
     assert_eq!(calls.len(), 2, "warm own-strength draft must not invoke the provider");
     let stage = session.retouch.cache_mut(View::Preview).unwrap().stages[i].as_ref().unwrap();
     assert_eq!(stage.gpu_tag, tag);
     assert_eq!(stage.quality, StageQuality::Exact);
-    assert!(session.last_stage_records.iter().filter(|r| r.execution_provider != "Identity")
+    assert!(session.diagnostics.stages.iter().filter(|r| r.execution_provider != "Identity")
         .all(|r| r.cache_outcome == "ram_stage_hit"));
 
     // Force feature_lookup rather than the resident-stage shortcut.
     session.retouch.cache_mut(View::Preview).unwrap().stages[i] = None;
-    session.last_stage_records.clear();
+    session.diagnostics.stages.clear();
     execute_with(&mut session, &feature_frame(&params, &strengths, "g:96x128", true),
         |s, f, st| compute(s, f, st, &mut calls))?;
     assert_eq!(calls.len(), 2, "compatible Exact deltas must bind without provider work");
-    assert_eq!(session.last_stage_records.iter()
+    assert_eq!(session.diagnostics.stages.iter()
         .find(|r| r.stage_id == StageId::Qwc.component_id()).unwrap().cache_outcome,
         "ram_delta_hit");
     let stage = session.retouch.cache_mut(View::Preview).unwrap().stages[i].as_ref().unwrap();
@@ -309,11 +309,11 @@ fn exact_feature_material_reuses_across_own_strength_and_fidelity_only() -> Resu
     assert_eq!(calls.len(), 2, "restored Exact remains Exact on settle");
 
     strengths[StageId::Qyd.index()] = 31.000_01;
-    session.last_stage_records.clear();
+    session.diagnostics.stages.clear();
     let changed = feature_frame(&params, &strengths, "g:96x128", true);
     execute_with(&mut session, &changed, |s, f, st| compute(s, f, st, &mut calls))?;
     assert_eq!(calls.len(), 2, "existing interactive approximation policy stays independent");
-    assert_eq!(session.last_stage_records.iter()
+    assert_eq!(session.diagnostics.stages.iter()
         .find(|r| r.stage_id == StageId::Qwc.component_id()).unwrap().cache_outcome,
         "interactive_stage_approx_hit");
     assert!(!stage_matches(&session.retouch.cache_mut(View::Preview).unwrap().stages[i],
@@ -507,7 +507,7 @@ fn partial_resume_uses_real_store_and_never_advertises_complete_after_cancel() -
     .unwrap_err();
     assert!(error.is::<crate::SdkCancellation>());
     assert_eq!(
-        session.last_stage_records.last().unwrap().cache_outcome,
+        session.diagnostics.stages.last().unwrap().cache_outcome,
         "cancelled"
     );
     assert!(
@@ -581,7 +581,7 @@ fn ram_delta_lookup_rejects_same_bucket_and_approximate_origins() -> Result<()> 
     );
     assert!(StageCache::new(&mut session).lookup(&frame_a, &stage_a)?);
     assert_eq!(
-        session.last_stage_records.last().unwrap().cache_outcome,
+        session.diagnostics.stages.last().unwrap().cache_outcome,
         "ram_delta_hit"
     );
     let cache = session.retouch.cache_mut(View::Preview).unwrap();
@@ -607,7 +607,7 @@ fn ram_delta_lookup_rejects_same_bucket_and_approximate_origins() -> Result<()> 
     );
     assert!(StageCache::new(&mut session).lookup(&draft, &stage_a)?);
     assert_eq!(
-        session.last_stage_records.last().unwrap().cache_outcome,
+        session.diagnostics.stages.last().unwrap().cache_outcome,
         "interactive_delta_approx_hit"
     );
     Ok(())
@@ -695,7 +695,7 @@ fn stage_cache_persists_and_restores_exact_deltas_without_loading_models() -> Re
     );
     assert!(StageCache::new(&mut second).lookup(&exact, &stage)?);
     assert_eq!(
-        second.last_stage_records.last().unwrap().cache_outcome,
+        second.diagnostics.stages.last().unwrap().cache_outcome,
         "disk_request_cache_hit"
     );
     let key = feature_delta_key(
@@ -787,7 +787,7 @@ fn interactive_region_uses_exact_canonical_material_before_model_execution() -> 
         view, interactive: true, any_features: true, dir: None,
     }, "g:192x256", ViewportRect::new(0, 0, 192, 256), SparseSubParams::default(), None, None);
     execute_with(&mut session, &frame, |_, _, _| panic!("zoom must not acquire/infer a model"))?;
-    assert!(session.last_stage_records.iter().any(|record| record.cache_outcome == "preview_cross_scale_hit"));
+    assert!(session.diagnostics.stages.iter().any(|record| record.cache_outcome == "preview_cross_scale_hit"));
     let cache = session.retouch.region_caches.last_mut().unwrap();
     assert_eq!(cache.stages[id.index()].as_ref().unwrap().quality, StageQuality::Exact);
     let base = cache.base.rgba.clone();
@@ -820,12 +820,12 @@ fn errors_close_entered_stage_records_and_keep_successful_upstream() {
             .is_some()
     );
     assert_eq!(
-        session.last_stage_records.last().unwrap().cache_outcome,
+        session.diagnostics.stages.last().unwrap().cache_outcome,
         "failed"
     );
     assert_eq!(
         session
-            .last_execution_contract
+            .diagnostics.contract
             .stage_providers
             .last()
             .unwrap()

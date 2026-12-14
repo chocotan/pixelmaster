@@ -101,7 +101,7 @@ fn cancelled_partial_features_are_retained_but_never_advertised_as_complete() {
                 RetouchPreset::Blemish,
                 RetouchPreset::Textured,
                 RetouchPreset::NeutralGray,
-                RetouchPreset::WrinklesV2,
+                RetouchPreset::Flw,
                 RetouchPreset::FaceSkinUnify,
                 RetouchPreset::BodyNeutralGray,
                 RetouchPreset::EyeHxs,
@@ -191,6 +191,7 @@ fn cancelled_partial_features_are_retained_but_never_advertised_as_complete() {
             composed_l2: None,
             base_rgb_f32: None,
             roi_inputs: HashMap::new(),
+            native_hd_roi_inputs: HashMap::new(),
             roi_masks: HashMap::new(),
         };
         // L2 retouch lifts blemish at pixel 0 and brightens pixel 2, leaves pixel 1 untouched
@@ -464,6 +465,7 @@ fn cancelled_partial_features_are_retained_but_never_advertised_as_complete() {
             composed_l2: None,
             base_rgb_f32: None,
             roi_inputs: HashMap::new(),
+            native_hd_roi_inputs: HashMap::new(),
             roi_masks: HashMap::new(),
         };
         let mut strengths = [0.0f32; COUNT];
@@ -965,6 +967,7 @@ fn cancelled_partial_features_are_retained_but_never_advertised_as_complete() {
             composed_l2: None,
             base_rgb_f32: None,
             roi_inputs: HashMap::new(),
+            native_hd_roi_inputs: HashMap::new(),
             roi_masks: HashMap::new(),
         };
 
@@ -1142,6 +1145,7 @@ fn cancelled_partial_features_are_retained_but_never_advertised_as_complete() {
                 composed_l2: None,
                 base_rgb_f32: None,
                 roi_inputs: HashMap::new(),
+                native_hd_roi_inputs: HashMap::new(),
                 roi_masks: HashMap::new(),
             }
         };

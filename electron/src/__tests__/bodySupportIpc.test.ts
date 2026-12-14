@@ -1,6 +1,6 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import type { NativeAddon } from '../../electron-src/nativeBridge';
-import type { BodySupportReport, WarpGridOutput } from '../../electron-src/renderProtocol';
+import type { BodySupportReport, WarpGridOutput } from '../../shared/renderProtocol';
 
 const mocks = vi.hoisted(() => ({ handle: vi.fn(), computeWarpGrid: vi.fn(), liquifyWarpGrid: vi.fn() }));
 vi.mock('electron', () => ({ ipcMain: { handle: mocks.handle, on: vi.fn() }, dialog: {}, shell: {} }));

@@ -344,24 +344,24 @@ use StageId as S;
 
 /// Authoritative specification table indexed by `StageId as usize`.
 pub(crate) const STAGE_SPECS: [StageSpec; COUNT] = [
-    tiled(S::Blemish, P::Blemish, D::FACE_SKIN.union(D::BODY_SKIN), M::AllSkin),
+    roi_stage(S::Blemish, P::Blemish, D::FACE_SKIN, 1024, 1.00, false, false),
     tiled(S::Textured, P::Textured, D::FACE_SKIN, M::FaceSkin),
     tiled(S::NeutralGray, P::NeutralGray, D::FACE_SKIN, M::FaceSkin),
-    roi_stage(S::Flw, P::WrinklesV2, D::FACE_SKIN, 512, 1.00, false, false),
+    roi_stage(S::Flw, P::Flw, D::FACE_SKIN, 512, 1.00, false, false),
     roi_stage(S::FaceSkinUnify, P::FaceSkinUnify, D::FACE_SKIN, 512, 1.00, false, false),
     roi_stage(S::BodyNeutralGray, P::BodyNeutralGray, D::BODY_SKIN, 512, 1.00, true, true),
     roi_stage(S::EyeHxs, P::EyeHxs, D::EYE, 256, 1.00, false, false),
     roi_stage(S::BodyBlemish, P::BodyBlemish, D::BODY_SKIN, 512, 1.00, true, true),
     roi_stage(S::BodyBlemishDeep, P::BodyBlemishDeep, D::BODY_SKIN, 512, 1.55, true, true),
     roi_stage(S::Quzhi, P::Quzhi, D::FACE_SKIN, 512, 1.15, false, false),
-    roi_stage(S::Ttw, P::WrinklesV2, D::FACE_SKIN, 512, 1.00, false, false),
-    roi_stage(S::Yzw, P::WrinklesV2, D::FACE_SKIN, 512, 1.00, false, false),
+    roi_stage(S::Ttw, P::Ttw, D::FACE_SKIN, 512, 1.00, false, false),
+    roi_stage(S::Yzw, P::Yzw, D::FACE_SKIN, 512, 1.00, false, false),
     roi_stage(S::Hyq, P::Hyq, D::FACE_SKIN, 512, 1.00, false, false),
     roi_stage(S::Qyd, P::Qyd, D::FACE_SKIN, 512, 1.00, false, false),
     roi_stage(S::Qwc, P::Qwc, D::FACE_SKIN, 512, 1.00, false, false),
     roi_stage(S::Cw, P::Cw, D::FACE_SKIN, 512, 1.50, false, false),
-    roi_stage(S::Mow, P::WrinklesV2, D::FACE_SKIN, 512, 1.00, false, false),
-    roi_stage(S::Czw, P::WrinklesV2, D::FACE_SKIN, 512, 1.00, false, false),
+    roi_stage(S::Mow, P::Mow, D::FACE_SKIN, 512, 1.00, false, false),
+    roi_stage(S::Czw, P::Czw, D::FACE_SKIN, 512, 1.00, false, false),
     roi_stage(S::Qhq, P::Qhq, D::FACE_SKIN, 512, 1.00, false, false),
     roi_stage(S::Qhz, P::Qhz, D::FACE_SKIN, 512, 1.00, false, false),
     roi_stage(S::Jw, P::Jw, D::BODY_SKIN, 512, 1.00, false, false),
@@ -384,9 +384,9 @@ pub(crate) const STAGE_SPECS: [StageSpec; COUNT] = [
     roi_stage(S::Qyg, P::Qyg, D::FACE_SKIN, 512, 1.00, false, false),
     roi_stage(S::HandVeins, P::HandVeins, D::BODY_SKIN, 512, 1.00, true, true),
     roi_stage(S::HandNeutral, P::HandNeutral, D::BODY_SKIN, 512, 1.00, true, true),
-    roi_stage(S::Bbw, P::WrinklesV2, D::FACE_SKIN, 512, 1.00, false, false),
-    roi_stage(S::Ljw, P::WrinklesV2, D::FACE_SKIN, 512, 1.00, false, false),
-    roi_stage(S::Zzw, P::WrinklesV2, D::FACE_SKIN, 512, 1.00, false, false),
+    roi_stage(S::Bbw, P::Bbw, D::FACE_SKIN, 512, 1.00, false, false),
+    roi_stage(S::Ljw, P::Ljw, D::FACE_SKIN, 512, 1.00, false, false),
+    roi_stage(S::Zzw, P::Zzw, D::FACE_SKIN, 512, 1.00, false, false),
     roi_stage(S::Yjfg, P::Yjfg, D::FACE_SKIN.union(D::EYE), 512, 1.00, false, false),
     roi_stage(S::Sypt, P::Sypt, D::FACE_SKIN.union(D::EYE), 512, 1.00, false, false),
     roi_stage(S::BlemishMultiHead, P::BlemishMultiHead, D::FACE_SKIN, 512, 1.00, false, false),
@@ -509,19 +509,7 @@ pub(crate) fn stage_domains(stage: usize) -> DomainMask {
 
 #[inline]
 pub(crate) const fn is_wrinkle_v2_stage(stage: usize) -> bool {
-    matches!(
-        StageId::from_index(stage),
-        Some(
-            StageId::Yzw
-                | StageId::Ttw
-                | StageId::Czw
-                | StageId::Bbw
-                | StageId::Ljw
-                | StageId::Zzw
-                | StageId::Flw
-                | StageId::Mow
-        )
-    )
+    stage < COUNT && matches!(STAGE_SPECS[stage].preset, RetouchPreset::WrinklesV2)
 }
 
 #[inline]

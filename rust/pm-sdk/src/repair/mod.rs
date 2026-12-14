@@ -72,6 +72,8 @@ pub struct AiInpaintPatch {
     /// Optional original alpha snapshot (lazily populated on first erase-back stroke)
     /// so post-apply mask erase-back supports both Subtract (restore original) and Add (restore erased).
     pub base_alpha: Option<Vec<u8>>,
+    /// Cached lossless PNG Base64 payload to avoid re-encoding unchanged patches on every `export_state_json`.
+    pub cached_png_b64: Option<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -149,6 +151,14 @@ impl RepairState {
         !self.redo_ops.is_empty()
     }
 
+    pub fn undo_depth(&self) -> usize {
+        self.ops.len()
+    }
+
+    pub fn redo_depth(&self) -> usize {
+        self.redo_ops.len()
+    }
+
     pub fn strokes(&self) -> Vec<RepairStroke> {
         self.ops
             .iter()
@@ -160,9 +170,14 @@ impl RepairState {
     }
 
     /// Push a batch of AI inpaint patches as a single atomic undoable operation.
-    pub fn push_ai_patches(&mut self, patches: Vec<AiInpaintPatch>) -> bool {
+    pub fn push_ai_patches(&mut self, mut patches: Vec<AiInpaintPatch>) -> bool {
         if patches.is_empty() {
             return false;
+        }
+        for p in &mut patches {
+            if p.cached_png_b64.is_none() {
+                p.cached_png_b64 = encode_rgba_png_b64(p.width, p.height, &p.rgba);
+            }
         }
         if self.ops.len() >= MAX_REPAIR_STROKES {
             self.ops.remove(0);
@@ -173,9 +188,12 @@ impl RepairState {
         true
     }
 
-    /// True if the most recent repair op is a batch of AI inpaint patches.
+    /// True if any active repair op contains a non-empty batch of AI inpaint patches.
     pub fn has_recent_ai_patches(&self) -> bool {
-        matches!(self.ops.last(), Some(RepairOp::AiPatches(p)) if !p.is_empty())
+        self.ops
+            .iter()
+            .rev()
+            .any(|op| matches!(op, RepairOp::AiPatches(p) if !p.is_empty()))
     }
 
     /// Post-apply mask erase-back brush on the most recent AI inpaint patch batch:
@@ -188,16 +206,27 @@ impl RepairState {
         feather: f32,
         opacity: f32,
         restore: bool,
+        canvas_w: u32,
+        canvas_h: u32,
     ) -> bool {
         if points.is_empty() || !radius.is_finite() {
             return false;
         }
-        let Some(RepairOp::AiPatches(patches)) = self.ops.last_mut() else {
+        let Some(patches) = self.ops.iter_mut().rev().find_map(|op| match op {
+            RepairOp::AiPatches(p) if !p.is_empty() => Some(p),
+            _ => None,
+        }) else {
             return false;
         };
+        let cw = canvas_w.max(1) as f32;
+        let ch = canvas_h.max(1) as f32;
         let r_norm = radius.clamp(0.002, 0.35);
+        let r_px = (r_norm * cw.min(ch)).max(1.0);
+        let r_norm_x = r_px / cw;
+        let r_norm_y = r_px / ch;
         let feather_c = feather.clamp(0.0, 1.0);
         let opacity_c = opacity.clamp(0.01, 1.0);
+        let pts_px: Vec<[f32; 2]> = points.iter().map(|p| [p[0] * cw, p[1] * ch]).collect();
         let mut modified = false;
 
         for patch in patches.iter_mut() {
@@ -219,7 +248,11 @@ impl RepairState {
                 max_x = max_x.max(p[0]);
                 max_y = max_y.max(p[1]);
             }
-            if max_x + r_norm < nx0 || min_x - r_norm > nx1 || max_y + r_norm < ny0 || min_y - r_norm > ny1 {
+            if max_x + r_norm_x < nx0
+                || min_x - r_norm_x > nx1
+                || max_y + r_norm_y < ny0
+                || min_y - r_norm_y > ny1
+            {
                 continue;
             }
 
@@ -233,26 +266,28 @@ impl RepairState {
             let base_alpha = patch.base_alpha.as_ref().unwrap();
             let pw = patch.width as usize;
             let ph = patch.height as usize;
-            let inner_r = r_norm * (1.0 - feather_c * 0.85);
+            let inner_r = r_px * (1.0 - feather_c * 0.85);
+            let mut patch_modified = false;
 
             for py in 0..ph {
                 let ny = ny0 + ((py as f32 + 0.5) / ph as f32) * nh;
-                if ny + r_norm < min_y || ny - r_norm > max_y {
+                if ny + r_norm_y < min_y || ny - r_norm_y > max_y {
                     continue;
                 }
+                let cy = ny * ch;
                 for px in 0..pw {
                     let nx = nx0 + ((px as f32 + 0.5) / pw as f32) * nw;
-                    if nx + r_norm < min_x || nx - r_norm > max_x {
+                    if nx + r_norm_x < min_x || nx - r_norm_x > max_x {
                         continue;
                     }
-                    let d = dist_to_polyline(nx, ny, points);
-                    if d >= r_norm {
+                    let d = dist_to_polyline(nx * cw, cy, &pts_px);
+                    if d >= r_px {
                         continue;
                     }
                     let w = if feather_c <= 1e-4 {
                         opacity_c
                     } else {
-                        (1.0 - smoothstep(inner_r, r_norm, d)) * opacity_c
+                        (1.0 - smoothstep(inner_r, r_px, d)) * opacity_c
                     };
                     if w <= 1e-4 {
                         continue;
@@ -263,9 +298,13 @@ impl RepairState {
                     let next = (cur + (target - cur) * w).round().clamp(0.0, 255.0) as u8;
                     if next != patch.rgba[idx * 4 + 3] {
                         patch.rgba[idx * 4 + 3] = next;
+                        patch_modified = true;
                         modified = true;
                     }
                 }
+            }
+            if patch_modified {
+                patch.cached_png_b64 = encode_rgba_png_b64(patch.width, patch.height, &patch.rgba);
             }
         }
 
@@ -286,7 +325,7 @@ impl RepairState {
         if stroke.points.is_empty() || !stroke.radius.is_finite() {
             return false;
         }
-        stroke.radius = stroke.radius.clamp(0.002, 0.35);
+        stroke.radius = stroke.radius.clamp(0.0008, 0.35);
         stroke.feather = stroke.feather.clamp(0.0, 1.0);
         stroke.opacity = stroke.opacity.clamp(0.01, 1.0);
         stroke
@@ -354,6 +393,8 @@ impl RepairState {
             width: u32,
             height: u32,
             png_b64: String,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            base_alpha_b64: Option<String>,
         }
         #[derive(Serialize)]
         #[serde(tag = "kind", rename_all = "camelCase")]
@@ -375,12 +416,21 @@ impl RepairState {
                 RepairOp::AiPatches(patches) => {
                     let mut saved = Vec::with_capacity(patches.len());
                     for p in patches {
-                        if let Some(png_b64) = encode_rgba_png_b64(p.width, p.height, &p.rgba) {
+                        let png_b64 = p
+                            .cached_png_b64
+                            .clone()
+                            .or_else(|| encode_rgba_png_b64(p.width, p.height, &p.rgba));
+                        if let Some(png_b64) = png_b64 {
+                            let base_alpha_b64 = p
+                                .base_alpha
+                                .as_deref()
+                                .and_then(|ba| encode_gray_png_b64(p.width, p.height, ba));
                             saved.push(SavedAiPatch {
                                 rect_norm: p.rect_norm,
                                 width: p.width,
                                 height: p.height,
                                 png_b64,
+                                base_alpha_b64,
                             });
                         }
                     }
@@ -397,9 +447,11 @@ impl RepairState {
     }
 
     /// Restore repair operations from compact JSON (supports both v2 chronological ops and v1 strokes).
+    /// Validates the serialized payload completely before mutating the current repair state so
+    /// corrupted or unsupported states never degrade silently to empty.
     pub fn import_state_json(&mut self, json: Option<&str>) -> anyhow::Result<()> {
-        self.reset();
         let Some(raw) = json.map(str::trim).filter(|s| !s.is_empty()) else {
+            self.reset();
             return Ok(());
         };
         #[derive(Deserialize)]
@@ -409,6 +461,8 @@ impl RepairState {
             width: u32,
             height: u32,
             png_b64: String,
+            #[serde(default)]
+            base_alpha_b64: Option<String>,
         }
         #[derive(Deserialize)]
         #[serde(tag = "kind", rename_all = "camelCase")]
@@ -420,47 +474,72 @@ impl RepairState {
         #[serde(rename_all = "camelCase")]
         struct Saved {
             #[serde(default)]
-            ops: Vec<SavedOp>,
+            version: Option<u32>,
             #[serde(default)]
-            strokes: Vec<RepairStroke>,
+            ops: Option<Vec<SavedOp>>,
+            #[serde(default)]
+            strokes: Option<Vec<RepairStroke>>,
         }
-        if let Ok(saved) = serde_json::from_str::<Saved>(raw) {
-            if !saved.ops.is_empty() {
-                for op in saved.ops.into_iter().take(MAX_REPAIR_STROKES) {
+        let mut staged = RepairState::default();
+        let value: serde_json::Value = serde_json::from_str(raw)?;
+        if value.is_array() {
+            let strokes: Vec<RepairStroke> = serde_json::from_value(value)?;
+            for stroke in strokes.into_iter().take(MAX_REPAIR_STROKES) {
+                staged.push_stroke(stroke, None);
+            }
+        } else if value.is_object() {
+            let saved: Saved = serde_json::from_value(value)?;
+            if let Some(version) = saved.version {
+                anyhow::ensure!(
+                    version == 1 || version == 2,
+                    "unsupported repair saved-state version: {version}"
+                );
+            }
+            if let Some(ops) = saved.ops {
+                for op in ops.into_iter().take(MAX_REPAIR_STROKES) {
                     match op {
                         SavedOp::Stroke { stroke } => {
-                            self.push_stroke(stroke, None);
+                            staged.push_stroke(stroke, None);
                         }
                         SavedOp::AiPatches { patches } => {
                             let mut decoded = Vec::with_capacity(patches.len());
                             for p in patches {
-                                if let Some((w, h, rgba)) = decode_rgba_png_b64(&p.png_b64) {
-                                    if w == p.width && h == p.height {
-                                        decoded.push(AiInpaintPatch {
-                                            rect_norm: p.rect_norm,
-                                            width: w,
-                                            height: h,
-                                            rgba,
-                                            base_alpha: None,
-                                        });
-                                    }
-                                }
+                                let (w, h, rgba) = decode_rgba_png_b64(&p.png_b64)
+                                    .ok_or_else(|| anyhow::anyhow!("corrupted repair AI patch PNG data"))?;
+                                anyhow::ensure!(
+                                    w == p.width && h == p.height,
+                                    "repair AI patch dimension mismatch"
+                                );
+                                let base_alpha = p
+                                    .base_alpha_b64
+                                    .as_deref()
+                                    .and_then(decode_gray_png_b64)
+                                    .filter(|(bw, bh, _)| *bw == w && *bh == h)
+                                    .map(|(_, _, g)| g);
+                                decoded.push(AiInpaintPatch {
+                                    rect_norm: p.rect_norm,
+                                    width: w,
+                                    height: h,
+                                    rgba,
+                                    base_alpha,
+                                    cached_png_b64: Some(p.png_b64),
+                                });
                             }
-                            self.push_ai_patches(decoded);
+                            staged.push_ai_patches(decoded);
                         }
                     }
                 }
-            } else {
-                for stroke in saved.strokes.into_iter().take(MAX_REPAIR_STROKES) {
-                    self.push_stroke(stroke, None);
+            } else if let Some(strokes) = saved.strokes {
+                for stroke in strokes.into_iter().take(MAX_REPAIR_STROKES) {
+                    staged.push_stroke(stroke, None);
                 }
+            } else {
+                anyhow::bail!("invalid repair saved state: missing ops or strokes");
             }
         } else {
-            let strokes: Vec<RepairStroke> = serde_json::from_str(raw)?;
-            for stroke in strokes.into_iter().take(MAX_REPAIR_STROKES) {
-                self.push_stroke(stroke, None);
-            }
+            anyhow::bail!("invalid repair saved state payload");
         }
+        self.ops = staged.ops;
         self.redo_ops.clear();
         self.revision = self.revision.wrapping_add(1);
         Ok(())
@@ -757,9 +836,14 @@ pub(crate) fn find_best_source_offset_with(w: u32, h: u32, stroke: &RepairStroke
     let mut best_dx = (2.4 * search_r).min(wf * 0.25);
     let mut best_dy = 0.0f32;
 
-    let dist_mults = [2.2f32, 3.0, 4.0];
-    for &dm in &dist_mults {
-        let dist = dm * search_r;
+    let mut candidate_dists = Vec::with_capacity(6);
+    if stroke_px.len() > 1 && max_span > r * 1.8 {
+        candidate_dists.extend_from_slice(&[1.8 * r, 2.6 * r, 3.6 * r]);
+    }
+    for dm in [2.2f32, 3.0, 4.0] {
+        candidate_dists.push(dm * search_r);
+    }
+    for dist in candidate_dists {
         for a in 0..ANGLES {
             let ang = (a as f32) * std::f32::consts::TAU / ANGLES as f32;
             let dx = ang.cos() * dist;
@@ -1054,7 +1138,9 @@ mod codec;
 #[cfg(feature = "wgpu-backend")]
 pub(crate) mod bounded;
 mod poisson;
-use codec::{decode_rgba_png_b64, encode_rgba_png_b64};
+use codec::{
+    decode_gray_png_b64, decode_rgba_png_b64, encode_gray_png_b64, encode_rgba_png_b64,
+};
 
 #[cfg(test)]
 mod tests;

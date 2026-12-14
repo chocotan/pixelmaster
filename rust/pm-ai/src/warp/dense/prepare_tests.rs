@@ -1,9 +1,9 @@
 //! Saved-analysis CPU preparation replay; never creates a model or device.
-use super::*;
+use super::filters::box_blur_f32;
+use super::jacobian::enforce_jacobian_safety;
+use super::prepare_reference as reference;
+use super::{build_dense_warp_with_report, LiquifyParams};
 use sha2::{Digest, Sha256};
-
-#[path = "prepare_reference.rs"]
-mod reference;
 
 fn assert_bits_equal(actual: &[f32], expected: &[f32]) {
     assert_eq!(actual.len(), expected.len());

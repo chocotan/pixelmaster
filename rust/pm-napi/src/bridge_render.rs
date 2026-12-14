@@ -90,6 +90,7 @@ impl PixelMasterBridge {
         output_height: u32,
         neutral_compare: Option<bool>,
         interactive: Option<bool>,
+        target_epoch: Option<u32>,
     ) -> Result<RegionOutput> {
         let is_interactive = interactive.unwrap_or(false);
         let neutral = neutral_compare.unwrap_or(false);
@@ -136,7 +137,7 @@ impl PixelMasterBridge {
             }
             .with_neutral(neutral);
             let preflight_ms = preflight_started.elapsed().as_secs_f64() * 1000.0;
-            let vp = s.render_viewport(&recipe, job)?;
+            let vp = s.render_viewport(&recipe, job, target_epoch.map(u64::from))?;
             let legacy = s.render_timings_snapshot();
             let mut output = dto::viewport_region_output(vp, &legacy);
             if let serde_json::Value::Object(ref mut timings) = output.timings {

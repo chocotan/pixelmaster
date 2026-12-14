@@ -83,6 +83,7 @@ pub struct LoadedPhotoInfo {
     pub as_shot_wb: Option<Vec<f64>>,
     pub raw_denoise_ready: bool,
     pub raw_denoise_unavailable_reason: Option<String>,
+    pub source_sha256: Option<String>,
     /// Analysis restored from the persistent cache for this photo, if any.
     pub ai_analysis: Option<AiAnalysisSummary>,
 }

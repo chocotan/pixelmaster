@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from 'vitest';
-import { renderVersion, sameRenderVersion } from '../../electron-src/renderProtocol';
+import { renderVersion, sameRenderVersion } from '../../shared/renderProtocol';
 import { createNativeRenderScheduler, nativeRequestPolicy } from '../../electron-src/renderScheduler';
 const flush=async () => {for(let i=0;i<12;i++)await Promise.resolve();};
 describe('native Session priority scheduler', () => {

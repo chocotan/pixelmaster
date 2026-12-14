@@ -201,6 +201,21 @@ impl RenderBackend for WgpuBackend {
     ) -> Result<Frame> {
         self.render_geometry_region(Some([x, y, w, h]), w, h, p)
     }
+    fn supports_scaled_region(&self) -> bool {
+        true
+    }
+    fn render_scaled_region_rgba(
+        &self,
+        canvas_w: u32,
+        canvas_h: u32,
+        x: u32,
+        y: u32,
+        w: u32,
+        h: u32,
+        p: &AdjustParams,
+    ) -> Result<Frame> {
+        self.render_geometry_scaled_region([canvas_w, canvas_h], [x, y, w, h], p)
+    }
     fn supports_gpu_retouch_composite(&self) -> bool {
         true
     }

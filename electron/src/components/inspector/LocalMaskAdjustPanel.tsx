@@ -29,6 +29,13 @@ interface LocalMaskAdjustPanelProps {
     ltMask: number,
     ltSemantic: number,
   ) => void;
+  onLocalFieldsReset?: (
+    record: number,
+    fields: Array<{ key: (typeof LOCAL_FIELD_KEYS)[number]; defaultValue: number }>,
+    ltMask: number,
+    ltSemantic: number,
+    label: string,
+  ) => void;
   onLocalHslChange: (record: number, nextBank: number[], commit: boolean) => void;
   onLocalCurveChange: (record: number, nextBank: CurveBank, commit: boolean) => void;
   onResetRecord: (record: number) => void;
@@ -43,10 +50,12 @@ export const LocalMaskAdjustPanel: React.FC<LocalMaskAdjustPanelProps> = React.m
   localCurves,
   originalHist,
   onLocalFieldChange,
+  onLocalFieldsReset,
   onLocalHslChange,
   onLocalCurveChange,
   onResetRecord,
 }) => {
+  const hist = originalHist ?? null;
   const [localOpen, setLocalOpen] = useState<Record<string, boolean>>({
     color: true,
     tone: true,
@@ -103,6 +112,19 @@ export const LocalMaskAdjustPanel: React.FC<LocalMaskAdjustPanelProps> = React.m
         open={localOpen.color}
         onToggle={() => toggleLocalSection('color')}
         onReset={() => {
+          if (onLocalFieldsReset) {
+            onLocalFieldsReset(
+              record,
+              colorControls.map((c) => ({
+                key: c.id as (typeof LOCAL_FIELD_KEYS)[number],
+                defaultValue: c.defaultValue,
+              })),
+              ltMask,
+              ltSemantic,
+              '重置局部颜色',
+            );
+            return;
+          }
           for (const ctrl of colorControls) {
             onLocalFieldChange(
               record,
@@ -123,6 +145,19 @@ export const LocalMaskAdjustPanel: React.FC<LocalMaskAdjustPanelProps> = React.m
         open={localOpen.tone}
         onToggle={() => toggleLocalSection('tone')}
         onReset={() => {
+          if (onLocalFieldsReset) {
+            onLocalFieldsReset(
+              record,
+              toneControls.map((c) => ({
+                key: c.id as (typeof LOCAL_FIELD_KEYS)[number],
+                defaultValue: c.defaultValue,
+              })),
+              ltMask,
+              ltSemantic,
+              '重置局部影调',
+            );
+            return;
+          }
           for (const ctrl of toneControls) {
             onLocalFieldChange(
               record,
@@ -146,10 +181,10 @@ export const LocalMaskAdjustPanel: React.FC<LocalMaskAdjustPanelProps> = React.m
       >
         <CurveEditor
           curves={localCurves[String(record)] ?? defaultCurves()}
-          histR={originalHist?.histR}
-          histG={originalHist?.histG}
-          histB={originalHist?.histB}
-          histLuma={originalHist?.histLuma}
+          histR={hist?.histR}
+          histG={hist?.histG}
+          histB={hist?.histB}
+          histLuma={hist?.histLuma}
           onChange={(nextBank, commit) => onLocalCurveChange(record, nextBank, commit)}
         />
       </AccordionSection>

@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
   Check,
   ChevronDown,
@@ -51,6 +51,22 @@ export const ProjectHome: React.FC<ProjectHomeProps> = ({
   const [createModalOpen, setCreateModalOpen] = useState(false);
   const [newName, setNewName] = useState('');
   const [importMenuOpen, setImportMenuOpen] = useState(false);
+  const importMenuRef = useRef<HTMLDivElement | null>(null);
+  useEffect(() => {
+    if (!importMenuOpen) return;
+    const onDown = (e: MouseEvent) => {
+      if (importMenuRef.current && !importMenuRef.current.contains(e.target as Node)) setImportMenuOpen(false);
+    };
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setImportMenuOpen(false);
+    };
+    document.addEventListener('mousedown', onDown);
+    window.addEventListener('keydown', onKey);
+    return () => {
+      document.removeEventListener('mousedown', onDown);
+      window.removeEventListener('keydown', onKey);
+    };
+  }, [importMenuOpen]);
   const [editingPath, setEditingPath] = useState<string | null>(null);
   const [editingName, setEditingName] = useState('');
   const [confirmDeletePath, setConfirmDeletePath] = useState<string | null>(null);
@@ -119,7 +135,7 @@ export const ProjectHome: React.FC<ProjectHomeProps> = ({
             <span>新建项目</span>
           </button>
 
-          <div className="relative">
+          <div ref={importMenuRef} className="relative">
             <button
               type="button"
               onClick={() => setImportMenuOpen((v) => !v)}
@@ -131,10 +147,7 @@ export const ProjectHome: React.FC<ProjectHomeProps> = ({
             </button>
 
             {importMenuOpen && (
-              <div
-                className="absolute left-0 top-10 w-52 rounded-lg bg-pm-surface-3 border border-pm-border-strong shadow-2xl py-1 z-40"
-                onMouseLeave={() => setImportMenuOpen(false)}
-              >
+              <div className="absolute left-0 top-10 w-52 rounded-lg bg-pm-surface-3 border border-pm-border-strong shadow-2xl py-1 z-40">
                 <button
                   type="button"
                   onClick={() => {

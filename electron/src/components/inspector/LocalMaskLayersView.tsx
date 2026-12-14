@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { ArrowLeft, Check, Eye, EyeOff, MoreHorizontal, Pencil, Trash2 } from 'lucide-react';
 import {
   describeRecordName,
@@ -55,8 +55,26 @@ export const LocalMaskLayersView: React.FC<LocalMaskLayersViewProps> = React.mem
   onRenameCustomSlot,
 }) => {
   const [openMenu, setOpenMenu] = useState<string | null>(null);
+  const containerRef = useRef<HTMLDivElement | null>(null);
   const [editingSlot, setEditingSlot] = useState<number | null>(null);
   const [draftName, setDraftName] = useState('');
+
+  useEffect(() => {
+    if (!openMenu) return;
+    const onDown = (e: MouseEvent) => {
+      const target = e.target as HTMLElement | null;
+      if (!target?.closest('[data-mask-menu-root]')) setOpenMenu(null);
+    };
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setOpenMenu(null);
+    };
+    document.addEventListener('mousedown', onDown);
+    window.addEventListener('keydown', onKey);
+    return () => {
+      document.removeEventListener('mousedown', onDown);
+      window.removeEventListener('keydown', onKey);
+    };
+  }, [openMenu]);
 
   const beginRename = (slotIdx: number) => {
     setEditingSlot(slotIdx);
@@ -72,7 +90,7 @@ export const LocalMaskLayersView: React.FC<LocalMaskLayersViewProps> = React.mem
   };
 
   return (
-    <div className="p-3 space-y-2.5">
+    <div ref={containerRef} className="p-3 space-y-2.5">
       <div className="flex items-center justify-between pb-1.5 border-b border-pm-border">
         <div className="flex items-center gap-2">
           <button
@@ -83,23 +101,20 @@ export const LocalMaskLayersView: React.FC<LocalMaskLayersViewProps> = React.mem
           >
             <ArrowLeft className="w-3.5 h-3.5" />
           </button>
-          <span className="text-xs font-semibold text-white">蒙板列表</span>
+          <span className="text-xs font-semibold text-pm-text-1">蒙版列表</span>
         </div>
 
-        <div className="relative">
+        <div data-mask-menu-root className="relative">
           <button
             type="button"
             onClick={() => setOpenMenu((v) => (v === 'top' ? null : 'top'))}
-            className="w-6 h-6 rounded hover:bg-pm-surface-3 text-pm-text-2 hover:text-white flex items-center justify-center"
+            className="w-6 h-6 rounded hover:bg-pm-surface-3 text-pm-text-2 hover:text-pm-text-1 flex items-center justify-center"
             title="蒙版菜单"
           >
             <MoreHorizontal className="w-3.5 h-3.5" />
           </button>
           {openMenu === 'top' && (
-            <div
-              className="absolute right-0 top-7 w-36 rounded-lg bg-pm-surface-3 border border-pm-border-strong shadow-2xl py-1 z-50 text-[11px]"
-              onMouseLeave={() => setOpenMenu(null)}
-            >
+            <div className="absolute right-0 top-7 w-36 rounded-lg bg-pm-surface-3 border border-pm-border-strong shadow-2xl py-1 z-50 text-[11px]">
               <button
                 type="button"
                 onClick={() => {
@@ -125,7 +140,7 @@ export const LocalMaskLayersView: React.FC<LocalMaskLayersViewProps> = React.mem
                 }}
                 className="w-full px-3 py-1.5 text-left text-pm-text-1 hover:bg-pm-hover disabled:opacity-40"
               >
-                删除当前蒙板
+                删除当前蒙版
               </button>
               <button
                 type="button"
@@ -135,7 +150,7 @@ export const LocalMaskLayersView: React.FC<LocalMaskLayersViewProps> = React.mem
                 }}
                 className="w-full px-3 py-1.5 text-left text-pm-accent hover:bg-pm-hover"
               >
-                删除所有蒙板
+                删除所有蒙版
               </button>
             </div>
           )}
@@ -171,11 +186,12 @@ export const LocalMaskLayersView: React.FC<LocalMaskLayersViewProps> = React.mem
           return (
             <div
               key={`ai-${rec}`}
+              data-mask-menu-root
               onMouseEnter={() => onPreviewAiMaskOverlay(hoverTarget)}
               onMouseLeave={() => onPreviewAiMaskOverlay(null)}
               className={`relative px-2.5 py-2 rounded-md border flex items-center justify-between gap-1.5 text-xs ${
                 isSelected
-                  ? 'border-pm-accent bg-pm-surface-2 text-white'
+                  ? 'border-pm-accent bg-pm-accent-soft text-pm-accent font-medium'
                   : 'border-pm-border bg-pm-surface-1 hover:bg-pm-surface-3 text-pm-text-1'
               }`}
             >
@@ -203,15 +219,12 @@ export const LocalMaskLayersView: React.FC<LocalMaskLayersViewProps> = React.mem
                 type="button"
                 onClick={() => setOpenMenu((v) => (v === menuKey ? null : menuKey))}
                 title="AI 蒙版操作"
-                className="text-pm-text-2 hover:text-white p-0.5"
+                className="text-pm-text-2 hover:text-pm-text-1 p-0.5"
               >
                 <MoreHorizontal className="w-3.5 h-3.5" />
               </button>
               {openMenu === menuKey && (
-                <div
-                  className="absolute right-1 top-8 w-36 rounded-lg bg-pm-surface-3 border border-pm-border-strong shadow-2xl py-1 z-50 text-[11px]"
-                  onMouseLeave={() => setOpenMenu(null)}
-                >
+                <div className="absolute right-1 top-8 w-36 rounded-lg bg-pm-surface-3 border border-pm-border-strong shadow-2xl py-1 z-50 text-[11px]">
                   <button
                     type="button"
                     onClick={() => {
@@ -249,11 +262,12 @@ export const LocalMaskLayersView: React.FC<LocalMaskLayersViewProps> = React.mem
           return (
             <div
               key={`custom-${slotIdx}`}
+              data-mask-menu-root
               onMouseEnter={() => onPreviewCustomMaskOverlay(slotIdx)}
               onMouseLeave={() => onPreviewCustomMaskOverlay(null)}
               className={`relative px-2.5 py-2 rounded-md border flex items-center justify-between gap-1.5 text-xs ${
                 isSelected
-                  ? 'border-pm-accent bg-pm-surface-2 text-white'
+                  ? 'border-pm-accent bg-pm-accent-soft text-pm-accent font-medium'
                   : 'border-pm-border bg-pm-surface-1 hover:bg-pm-surface-3 text-pm-text-1'
               }`}
             >
@@ -346,10 +360,7 @@ export const LocalMaskLayersView: React.FC<LocalMaskLayersViewProps> = React.mem
               </button>
 
               {openMenu === menuKey && (
-                <div
-                  className="absolute right-1 top-8 w-36 rounded-lg bg-pm-surface-3 border border-pm-border-strong shadow-2xl py-1 z-50 text-[11px]"
-                  onMouseLeave={() => setOpenMenu(null)}
-                >
+                <div className="absolute right-1 top-8 w-36 rounded-lg bg-pm-surface-3 border border-pm-border-strong shadow-2xl py-1 z-50 text-[11px]">
                   <button
                     type="button"
                     onClick={() => {

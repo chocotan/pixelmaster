@@ -1,4 +1,4 @@
-import type { RenderViewportFrame, RenderViewportRequest } from '../renderProtocol';
+import type { RenderViewportFrame, RenderViewportRequest } from '../../shared/renderProtocol';
 import type { ControllerLogger } from './ControllerPorts';
 
 export type CreateViewportChannel = () => Pick<Electron.MessageChannelMain, 'port1' | 'port2'>;

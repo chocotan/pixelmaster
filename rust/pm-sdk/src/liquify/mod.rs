@@ -131,7 +131,54 @@ impl LiquifyState {
 
     pub fn ensure_initialized(&mut self, source_w: u32, source_h: u32) {
         let (fw, fh) = compute_field_size(source_w, source_h);
-        if self.width != fw || self.height != fh || self.dx.len() != (fw as usize) * (fh as usize) {
+        let new_n = (fw as usize) * (fh as usize);
+        if self.width == fw && self.height == fh && self.dx.len() == new_n {
+            return;
+        }
+        let old_w = self.width as usize;
+        let old_h = self.height as usize;
+        if old_w > 0
+            && old_h > 0
+            && (self.dirty || self.has_freeze)
+            && self.dx.len() == old_w * old_h
+            && self.dy.len() == old_w * old_h
+            && self.freeze.len() == old_w * old_h
+        {
+            let resample = |src: &[f32]| -> Vec<f32> {
+                let mut out = vec![0.0f32; new_n];
+                let ow = old_w as f32;
+                let oh = old_h as f32;
+                for y in 0..fh as usize {
+                    let sy = (((y as f32 + 0.5) / fh as f32) * oh - 0.5).clamp(0.0, (old_h - 1) as f32);
+                    let y0 = sy.floor() as usize;
+                    let y1 = (y0 + 1).min(old_h - 1);
+                    let ty = sy - y0 as f32;
+                    for x in 0..fw as usize {
+                        let sx = (((x as f32 + 0.5) / fw as f32) * ow - 0.5).clamp(0.0, (old_w - 1) as f32);
+                        let x0 = sx.floor() as usize;
+                        let x1 = (x0 + 1).min(old_w - 1);
+                        let tx = sx - x0 as f32;
+                        let top = src[y0 * old_w + x0] * (1.0 - tx) + src[y0 * old_w + x1] * tx;
+                        let bot = src[y1 * old_w + x0] * (1.0 - tx) + src[y1 * old_w + x1] * tx;
+                        out[y * fw as usize + x] = top * (1.0 - ty) + bot * ty;
+                    }
+                }
+                out
+            };
+            self.dx = resample(&self.dx);
+            self.dy = resample(&self.dy);
+            self.freeze = resample(&self.freeze);
+            self.width = fw;
+            self.height = fh;
+            if self.density_lut.is_empty() {
+                self.density_lut = build_density_lut();
+            }
+            self.undo_stack.clear();
+            self.redo_stack.clear();
+            self.session_snapshot = None;
+            self.session_undo_base = None;
+            self.revision = self.revision.wrapping_add(1);
+        } else {
             self.reset_for_source(source_w, source_h);
         }
     }
@@ -180,6 +227,14 @@ impl LiquifyState {
 
     pub fn can_redo(&self) -> bool {
         !self.redo_stack.is_empty()
+    }
+
+    pub fn undo_depth(&self) -> usize {
+        self.undo_stack.len()
+    }
+
+    pub fn redo_depth(&self) -> usize {
+        self.redo_stack.len()
     }
 
     fn snapshot(&self) -> FieldSnapshot {
@@ -611,8 +666,8 @@ impl LiquifyState {
 
         let point_diff_x = dab.dx * mesh_w;
         let point_diff_y = dab.dy * mesh_h;
-        // Scale pressure cleanly from subtle 2% without an 18% baseline jump.
-        let eff_pressure_push = (0.02 + 0.84 * pressure).clamp(0.02, 0.86);
+        // Responsive Photoshop-grade push feel: high follow-through at default pressure without over-diffusion.
+        let eff_pressure_push = (0.14 + 0.86 * pressure.powf(0.65)).clamp(0.14, 1.0);
         let eff_pressure_radial = (0.01 + 0.23 * pressure * rate).clamp(0.01, 0.35);
         let eff_pressure_twirl = (0.01 + 0.18 * pressure * rate).clamp(0.01, 0.25);
         let eff_pressure_reconstruct = (0.03 + 0.64 * pressure).clamp(0.02, 0.75);
@@ -720,7 +775,7 @@ impl LiquifyState {
                         continue;
                     }
                     LiquifyBrushMode::Push => {
-                        let scale1 = density * eff_pressure_push * freeze_w * edge_w;
+                        let scale1 = density.sqrt() * eff_pressure_push * freeze_w * edge_w;
                         let dst_u = u - (point_diff_x * scale1 / mesh_w);
                         let dst_v = v - (point_diff_y * scale1 / mesh_h);
                         let (res_u, res_v) = self.compose_warp(u, v, src_u, src_v, dst_u, dst_v);
@@ -729,7 +784,7 @@ impl LiquifyState {
                         modified = true;
                     }
                     LiquifyBrushMode::PushLeft => {
-                        let scale2 = density * eff_pressure_push * mask;
+                        let scale2 = density.sqrt() * eff_pressure_push * mask;
                         // Perpendicular (-dy, +dx) in pixel space converted cleanly to normalized (u, v).
                         let dst_u = u - (point_diff_y * scale2 / mesh_w);
                         let dst_v = v + (point_diff_x * scale2 / mesh_h);
@@ -758,9 +813,10 @@ impl LiquifyState {
                         let dy6 = v - cy / mesh_h;
                         let _dlr6 = (1.0 - dl / radius).clamp(0.0, 1.0);
                         let scale6 = density * eff_pressure_radial * freeze_w * edge_w;
-                        let density_rate6 = 1.0
+                        let density_rate6 = (1.0
                             - _dlr6.powf((1.0 - rate) * 30.0 + 3.25)
-                            - (4.0f32.powf(-_dlr6)).powi(2) * (1.0 - rate);
+                            - (4.0f32.powf(-_dlr6)).powi(2) * (1.0 - rate))
+                            .max(0.0);
                         let max_diff_x6 = (radius * dx6 / dl_safe - dx6) * mesh_w * density_rate6;
                         let max_diff_y6 = (radius * dy6 / dl_safe - dy6) * mesh_h * density_rate6;
                         let step_x6 = max_diff_x6 / mesh_w - (src_u - u);

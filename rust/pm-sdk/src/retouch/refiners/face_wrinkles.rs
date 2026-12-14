@@ -6,7 +6,7 @@ use crate::retouch::guards::{
 };
 
 /// Suppress hair strand overlap (`SEM_HAIR = 5`) inside facial wrinkle zones so
-/// bangs/wisps over forehead, temples, or cheeks are never blurred by `wrinkles_v2`.
+/// bangs/wisps over forehead, temples, or cheeks are never blurred by facial wrinkle removal.
 fn suppress_hair_overlap(ctx: &RefineCtx<'_>, delta_512: &mut [f32]) {
     let [l, t, r, b] = ctx.rect;
     let rw = (r.saturating_sub(l)).max(1) as f64;
@@ -362,7 +362,7 @@ impl DeltaRefiner for GlabellaBeltRefiner {
     }
 }
 
-/// Smooth marionette-line zone below mouth corners down to jawline (`Mow`).
+/// Smooth marionette-line zone below the nasal base down to jawline (`Mow`).
 pub(super) struct MarionetteZoneRefiner;
 
 impl DeltaRefiner for MarionetteZoneRefiner {
@@ -371,16 +371,13 @@ impl DeltaRefiner for MarionetteZoneRefiner {
         let eye_mid = HeadFrame::eye_mid(&lm);
         let frame = HeadFrame::from_landmarks(&lm, eye_mid, lm[80])?;
         let ie = frame.inter_eye;
-        let mouth_v = frame.proj_v([
-            (lm[52][0] + lm[61][0]) * 0.5,
-            (lm[52][1] + lm[61][1]) * 0.5,
-        ]);
+        let nose_v = 0.5 * (frame.proj_v(lm[80]) + frame.proj_v(lm[86]));
         let chin_v = frame.proj_v(lm[0]);
         HeadRollBelt::KeepBox {
             u_full: ie * 0.96,
             u_zero: ie * 1.28,
-            v_top_zero: mouth_v - ie * 0.16,
-            v_top_full: mouth_v + ie * 0.02,
+            v_top_zero: nose_v - ie * 0.04,
+            v_top_full: nose_v + ie * 0.16,
             v_bot_full: chin_v + ie * 0.15,
             v_bot_zero: chin_v + ie * 0.40,
         }

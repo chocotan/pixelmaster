@@ -1,7 +1,8 @@
 import { describe, expect, it, vi } from 'vitest';
 import type { AdjustParams } from '../types/editor';
 import { EditorEventBus } from '../state/eventBus';
-import { hasAuxiliaryPhotoState, stripAiColdPreviewParams, stripAiRetouchParams } from '../state/renderHelpers';
+import { hasAuxiliaryPhotoState } from '../state/renderHelpers';
+import { stripAiColdPreviewParams, stripAiRetouchParams } from '../schema/retouchCapabilities';
 import { createDefaultCustomMaskUiState } from '../state/customMasks';
 
 function makeParams(): AdjustParams {

@@ -1,3 +1,4 @@
+import { photoEditSnapshot } from '../features/history/photoEditSnapshot';
 import { describe, expect, expectTypeOf, it } from 'vitest';
 import { ADJUSTMENT_GROUPS, LOCAL_CONTROLS, PORTRAIT_GROUPS, defaultCurves, resetGroupDefaults } from '../schema/controls';
 import { createInitialHistory, pushHistoryStep, stepRedo, stepUndo } from '../state/history';
@@ -533,11 +534,11 @@ describe('Electron control catalog and history state', () => {
     expect(JSON.parse(JSON.stringify(restored))).toEqual(expected);
     expect(photo.curves).toEqual(curves);
 
-    const initial = createInitialHistory(restored, photo.curves);
+    const initial = createInitialHistory(photoEditSnapshot({ params: restored, curves: photo.curves }));
     for (const ctrl of group.controls) {
       const edited = ctrl.set(restored, 90);
       const history = pushHistoryStep(initial, {
-        label: ctrl.id, field: ctrl.id, params: edited, curves: photo.curves,
+        label: ctrl.id, field: ctrl.id, ...photoEditSnapshot({ params: edited, curves: photo.curves }),
       });
       const undone = stepUndo(history);
       expect(undone.steps[undone.cursor].params).toEqual(expected);
@@ -549,14 +550,14 @@ describe('Electron control catalog and history state', () => {
 
   it('mutates, resets group defaults, and coalesces undo/redo history cleanly', () => {
     const base = makeStubParams();
-    let hist = createInitialHistory(base, defaultCurves());
+    let hist = createInitialHistory(photoEditSnapshot({ params: base, curves: defaultCurves() }));
 
     const fxGroup = ADJUSTMENT_GROUPS.find((g) => g.id === 'fx')!;
     const fadeCtrl = fxGroup.controls.find((c) => c.id === 'fade')!;
     const s1 = fadeCtrl.set(base, 40);
-    hist = pushHistoryStep(hist, { label: 'fade', field: 'fade', params: s1, curves: defaultCurves() }, true);
+    hist = pushHistoryStep(hist, { label: 'fade', field: 'fade', ...photoEditSnapshot({ params: s1, curves: defaultCurves() }) }, true);
     const s2 = fadeCtrl.set(s1, 75);
-    hist = pushHistoryStep(hist, { label: 'fade', field: 'fade', params: s2, curves: defaultCurves() }, true);
+    hist = pushHistoryStep(hist, { label: 'fade', field: 'fade', ...photoEditSnapshot({ params: s2, curves: defaultCurves() }) }, true);
 
     expect(hist.steps).toHaveLength(2);
     expect(hist.steps[1].params.fade).toBe(75);
@@ -682,7 +683,8 @@ describe('Electron control catalog and history state', () => {
   });
 
   it('restores V 脸 label, widened bidirectional ranges, hidden face sculpt controls, preset philtrum signs, and separate body smooth controls', async () => {
-    const { FACE_RESHAPE_TABS, PORTRAIT_SECTIONS_TOP } = await import('../schema/portraitSchema');
+    const { FACE_RESHAPE_TABS } = await import('../schema/portrait/shape');
+    const { PORTRAIT_SECTIONS_TOP } = await import('../schema/portrait/skin');
     const { FACIAL_PRESET_KEYS, FACIAL_PRESETS, applyFacialPreset } = await import('../schema/facialPresets');
 
     const faceTab = FACE_RESHAPE_TABS.find((t) => t.id === 'face')!;
