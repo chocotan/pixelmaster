@@ -295,14 +295,27 @@ function loadNativeAddon(): NativeAddon {
   ];
   for (const candidate of candidates) {
     if (fs.existsSync(candidate)) {
-      // eslint-disable-next-line @typescript-eslint/no-require-imports
-      return require(candidate) as NativeAddon;
+      try {
+        // eslint-disable-next-line @typescript-eslint/no-require-imports
+        return require(candidate) as NativeAddon;
+      } catch (error) {
+        if (process.platform !== 'win32') throw error;
+        throw new Error(
+          `无法加载原生模块 ${candidate}。请检查同目录的依赖 DLL 是否完整，以及 Microsoft Visual C++ 运行库（${process.arch}）是否已安装。\n${String(error)}`,
+          { cause: error },
+        );
+      }
     }
+  }
+  if (process.platform === 'win32') {
+    throw new Error(`找不到原生模块 pm_napi.node，请完整解压或重新安装应用。\n已检查：\n${candidates.join('\n')}`);
   }
   throw new Error(`Unable to find pm_napi.node in: ${candidates.join(', ')}`);
 }
 
 function configureRuntimeEnv() {
+  // Windows lacks renderer/CUDA UUID matching. Cover both bridge slots and models that read the env directly.
+  if (process.platform === 'win32') process.env.PM_AI_CPU ??= '1';
   const roots = [
     ...(process.resourcesPath ? [process.resourcesPath] : []),
     process.cwd(),

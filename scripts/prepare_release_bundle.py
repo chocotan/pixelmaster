@@ -24,7 +24,7 @@ DEFAULT_MODEL_REPO = "chocotan2026/pixelmaster"
 MODEL_ROOTS = ("models", "ml/exports/body_condition_v1", "ml/exports/retouch")
 # Refuse stale model resources even on a subsequent model-free build.
 BASE_RESOURCES = [
-    {"from": "native", "to": "native", "filter": ["*.node", "*.so*", "*.dylib", "*.dll"]},
+    {"from": "native", "to": "native", "filter": ["*.node", "*.so*", "*.dylib", "*.dll", "LibRaw-*.txt"]},
     {"from": "../config", "to": "config", "filter": ["model-paths.json", "model-manifest.json"]},
 ]
 

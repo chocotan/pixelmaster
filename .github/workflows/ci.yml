@@ -87,7 +87,8 @@ jobs:
         if: matrix.platform == 'linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y libraw-dev libclang-dev pkg-config cmake nasm mesa-vulkan-drivers
+          sudo apt-get install -y build-essential libjpeg-dev liblcms2-dev zlib1g-dev libclang-dev pkg-config cmake nasm mesa-vulkan-drivers
+          python3 scripts/prepare-libraw.py
       - name: Install native dependencies (macOS)
         if: matrix.platform == 'macos'
         run: |
@@ -100,7 +101,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: build/.vcpkg-bincache
-          key: native-vcpkg-x64-windows-libraw-jpegturbo-v2
+          key: native-vcpkg-x64-windows-jpegturbo-v3
       - name: Install native dependencies (Windows)
         if: matrix.platform == 'windows'
         shell: pwsh
@@ -114,12 +115,16 @@ jobs:
           $binCache = Join-Path $env:GITHUB_WORKSPACE "build\.vcpkg-bincache"
           New-Item -ItemType Directory -Force -Path $binCache | Out-Null
           $env:VCPKG_DEFAULT_BINARY_CACHE = $binCache
-          & "$vcpkgRoot\vcpkg.exe" --vcpkg-root "$vcpkgRoot" install libraw:x64-windows 'libjpeg-turbo[turbojpeg]:x64-windows'
+          & "$vcpkgRoot\vcpkg.exe" --vcpkg-root "$vcpkgRoot" install 'libjpeg-turbo[turbojpeg]:x64-windows'
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $installed = Join-Path $vcpkgRoot "installed\x64-windows"
           if (-not (Test-Path "$installed\lib\turbojpeg.lib")) { throw "TurboJPEG import library is missing" }
           if (-not (Test-Path "$installed\bin\turbojpeg.dll")) { throw "TurboJPEG runtime DLL is missing" }
-          "LIBRAW_DIR=$installed" | Out-File -FilePath $env:GITHUB_ENV -Append
+          $librawDir = python scripts/prepare-libraw.py
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          "LIBRAW_DIR=$librawDir" | Out-File -FilePath $env:GITHUB_ENV -Append
+          "$librawDir\bin" | Out-File -FilePath $env:GITHUB_PATH -Append
+          "VCPKG_ROOT=$vcpkgRoot" | Out-File -FilePath $env:GITHUB_ENV -Append
           "TURBOJPEG_LIB_DIR=$installed\lib" | Out-File -FilePath $env:GITHUB_ENV -Append
           "TURBOJPEG_INCLUDE_DIR=$installed\include" | Out-File -FilePath $env:GITHUB_ENV -Append
           "TURBOJPEG_DYNAMIC=1" | Out-File -FilePath $env:GITHUB_ENV -Append
@@ -146,6 +151,9 @@ jobs:
         run: cargo build --locked --release --manifest-path rust/Cargo.toml --target ${{ matrix.target }} -p pm-napi -p pm-sdk-cli -p pm-sdk-capi
       - name: Publish native addon locally
         run: node electron/scripts/copy-napi.cjs
+      - name: Bundle Windows runtime libraries
+        if: matrix.platform == 'windows'
+        run: python scripts/bundle-native-deps.py --platform windows --binary electron/native/pm_napi.node --out electron/native
       - name: Check default native API (no GPU)
         env:
           PM_SDK_NATIVE_ADDON: ${{ github.workspace }}/electron/native/pm_napi.node
@@ -158,6 +166,7 @@ jobs:
           name: native-${{ matrix.platform }}-${{ matrix.arch }}
           path: |
             electron/native/pm_napi.node
+            electron/native/*.dll
             rust/target/${{ matrix.target }}/release/${{ matrix.cli }}
             rust/target/${{ matrix.target }}/release/${{ matrix.capi }}
           if-no-files-found: error

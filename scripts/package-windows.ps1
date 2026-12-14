@@ -15,7 +15,7 @@ param(
     [switch]$BundleModels,
     [string]$ModelRepo = $(if ($env:HF_MODEL_REPO) { $env:HF_MODEL_REPO } else { "chocotan2026/pixelmaster" }),
     [string]$RustTarget = "x86_64-pc-windows-msvc",
-    [ValidateSet("x64", "arm64")]
+    [ValidateSet("x64")]
     [string]$Arch = "x64",
     [switch]$InstallNativeDeps,
     [switch]$SkipInstallDeps,
@@ -140,16 +140,14 @@ function Initialize-WindowsToolchain {
     $installed = Join-Path $vcpkgRoot "installed\$Triplet"
     $turboLib = Join-Path $installed "lib\turbojpeg.lib"
     $turboDll = Join-Path $installed "bin\turbojpeg.dll"
-    $librawHeader = Join-Path $installed "include\libraw\libraw.h"
-
-    if (-not ((Test-Path $turboLib) -and (Test-Path $turboDll) -and (Test-Path $librawHeader))) {
+    if (-not ((Test-Path $turboLib) -and (Test-Path $turboDll))) {
         $vcpkgExe = Join-Path $vcpkgRoot "vcpkg.exe"
         if ($InstallNativeDeps -and (Test-Path $vcpkgExe)) {
             Invoke-Checked "Install vcpkg native dependencies ($Triplet)" {
-                & $vcpkgExe --vcpkg-root $vcpkgRoot install "libraw:$Triplet" "libjpeg-turbo[turbojpeg]:$Triplet"
+                & $vcpkgExe --vcpkg-root $vcpkgRoot install "libjpeg-turbo[turbojpeg]:$Triplet"
             }
         } else {
-            throw "Missing libraw / turbojpeg under $installed. Install them via vcpkg or pass -InstallNativeDeps."
+            throw "Missing TurboJPEG under $installed. Install it via vcpkg or pass -InstallNativeDeps."
         }
     }
 
@@ -158,7 +156,10 @@ function Initialize-WindowsToolchain {
 
     $env:VCPKG_ROOT = $vcpkgRoot
     $env:VCPKG_DEFAULT_TRIPLET = $Triplet
-    $env:LIBRAW_DIR = $installed
+    $librawDir = & $PythonExe (Join-Path $RepoRoot 'scripts\prepare-libraw.py')
+    if ($LASTEXITCODE -ne 0 -or -not $librawDir) { throw 'LibRaw SDK preparation failed' }
+    $env:LIBRAW_DIR = $librawDir.Trim()
+    $env:PATH = "$env:LIBRAW_DIR\bin;$env:PATH"
     $env:TURBOJPEG_SOURCE = "explicit"
     $env:TURBOJPEG_LIB_DIR = Join-Path $installed "lib"
     $env:TURBOJPEG_INCLUDE_DIR = Join-Path $installed "include"
@@ -177,8 +178,7 @@ function Initialize-WindowsToolchain {
     $env:LIBCLANG_PATH = $libclangDir
 
     if ($env:VCToolsInstallDir) {
-        $hostArchDir = if ($Arch -eq "arm64") { "arm64" } else { "x64" }
-        $msvcLink = Join-Path $env:VCToolsInstallDir "bin\Hostx64\$hostArchDir\link.exe"
+        $msvcLink = Join-Path $env:VCToolsInstallDir "bin\Hostx64\x64\link.exe"
         if (-not (Test-Path $msvcLink)) {
             throw "MSVC linker not found: $msvcLink"
         }
@@ -188,6 +188,7 @@ function Initialize-WindowsToolchain {
 }
 
 $PythonExe = Resolve-PythonExe
+if ($RustTarget -ne 'x86_64-pc-windows-msvc') { throw 'The bundled LibRaw SDK requires Windows x64 MSVC' }
 $Triplet = "$Arch-windows"
 Initialize-WindowsToolchain -Triplet $Triplet
 
@@ -237,7 +238,7 @@ try {
         & $PythonExe scripts\fetch-ort-runtime.py --platform windows --out electron\native
     }
 
-    Invoke-Checked "Bundle vcpkg shared libraries alongside native addon" {
+    Invoke-Checked "Bundle LibRaw, TurboJPEG and MSVC runtimes alongside native addon" {
         & $PythonExe scripts\bundle-native-deps.py --platform windows --binary electron\native\pm_napi.node --out electron\native
     }
 

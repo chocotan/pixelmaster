@@ -657,11 +657,13 @@ export function usePhotoSession({
         if(curParams)scheduleRender(curParams,state.curves,compareModeRef.current,localCurvesRef?.current ?? state.localCurves,!isInteractionActive());
       })
       .catch((error) => {
-        if(epoch===photoEpoch.current && isSdkCancellationError(error)) {
-          autoAnalyzedEpochRef.current=-1;
-          setAutoAnalysisRetry(value=>value+1);
+        if (epoch !== photoEpoch.current) return;
+        if (isSdkCancellationError(error)) {
+          autoAnalyzedEpochRef.current = -1;
+          setAutoAnalysisRetry(value => value + 1);
+        } else if (typeof navigator !== 'undefined' && /^Win/i.test(navigator.platform)) {
+          setErrorMsg(`AI 自动分析失败：${String(error)}`);
         }
-        // Silent background auto-analysis; manual Analyze button surfaces explicit errors if needed.
       })
       .finally(() => {
         if (epoch === photoEpoch.current) {
@@ -682,6 +684,7 @@ export function usePhotoSession({
     photoEpoch,
     setAiBusy,
     setAiSummary,
+    setErrorMsg,
     localCurvesRef,
     scheduleRender,
   ]);

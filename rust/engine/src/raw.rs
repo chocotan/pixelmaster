@@ -1,4 +1,4 @@
-//! Safe-ish wrapper over system LibRaw (bindgen C API).
+//! LibRaw bindgen C API.
 //!
 //! One instance per decode call — LibRaw instances are not thread-safe,
 //! but independent instances decode concurrently without issue.
@@ -7,6 +7,7 @@
 //! 16-bit linear sRGB, AHD, no auto-bright) -> unpack -> dcraw_process -> make_mem_image.
 
 use anyhow::{bail, Context, Result};
+#[cfg(any(not(windows), test))]
 use std::ffi::CString;
 use std::path::Path;
 
@@ -15,16 +16,57 @@ mod ffi {
     include!(concat!(env!("OUT_DIR"), "/libraw_bindings.rs"));
 }
 
+pub(crate) const LIBRAW_VERSION: u32 = (ffi::LIBRAW_MAJOR_VERSION << 16)
+    | (ffi::LIBRAW_MINOR_VERSION << 8)
+    | ffi::LIBRAW_PATCH_VERSION;
+
+// We access libraw_data_t fields directly. Check the ABI before allocating a handle.
+fn check_runtime() -> Result<()> {
+    let version = unsafe { ffi::libraw_versionNumber() } as u32;
+    anyhow::ensure!(
+        version >> 8 == LIBRAW_VERSION >> 8 && version >= LIBRAW_VERSION,
+        "LibRaw {}.{}.{} does not match build headers {}.{}.{}",
+        version >> 16,
+        (version >> 8) & 255,
+        version & 255,
+        ffi::LIBRAW_MAJOR_VERSION,
+        ffi::LIBRAW_MINOR_VERSION,
+        ffi::LIBRAW_PATCH_VERSION
+    );
+    Ok(())
+}
+
+#[cfg(windows)]
+fn raw_path(path: &Path) -> Result<Vec<u16>> {
+    use std::os::windows::ffi::OsStrExt;
+    check_runtime()?;
+    let mut name: Vec<u16> = path.as_os_str().encode_wide().collect();
+    anyhow::ensure!(!name.contains(&0), "NUL in RAW path");
+    name.push(0);
+    Ok(name)
+}
+
+#[cfg(not(windows))]
+fn raw_path(path: &Path) -> Result<CString> {
+    check_runtime()?;
+    Ok(CString::new(path.as_os_str().as_encoded_bytes())?)
+}
+
+#[cfg(windows)]
+use ffi::libraw_open_wfile as open_raw;
+#[cfg(not(windows))]
+use ffi::libraw_open_file as open_raw;
+
 /// Try to extract the embedded JPEG preview from a RAW file (fast, no demosaic).
 pub fn extract_thumb_jpeg(path: &Path) -> Option<Vec<u8>> {
-    let c = CString::new(path.to_str()?).ok()?;
+    let c = raw_path(path).ok()?;
     unsafe {
         let h = ffi::libraw_init(0);
         if h.is_null() {
             return None;
         }
         let out = (|| -> Option<Vec<u8>> {
-            if ffi::libraw_open_file(h, c.as_ptr()) != 0 {
+            if open_raw(h, c.as_ptr()) != 0 {
                 return None;
             }
             if ffi::libraw_unpack_thumb(h) != 0 {
@@ -316,7 +358,7 @@ unsafe fn copy_unpacked_bayer(raw: &ffi::libraw_rawdata_t) -> Result<BayerRaw> {
 /// alone unpacks the sensor. Halide must perform all later pixel processing.
 pub fn acquire_bayer(path: &Path) -> Result<BayerRaw> {
     (|| {
-        let cpath = CString::new(path.as_os_str().as_encoded_bytes())?;
+        let cpath = raw_path(path)?;
         unsafe {
             let ptr = ffi::libraw_init(0);
             if ptr.is_null() {
@@ -326,7 +368,7 @@ pub fn acquire_bayer(path: &Path) -> Result<BayerRaw> {
             (*handle.0).rawparams.max_raw_memory_mb = (MAX_BAYER_RAW_BYTES / (1024 * 1024)) as u32;
             (*handle.0).rawparams.use_rawspeed = 0;
             (*handle.0).rawparams.use_dngsdk = 0;
-            let ret = ffi::libraw_open_file(handle.0, cpath.as_ptr());
+            let ret = open_raw(handle.0, cpath.as_ptr());
             if ret != 0 {
                 bail!("libraw_open_file: {}", err_str(ret));
             }
@@ -563,7 +605,7 @@ fn c_str(bytes: &[std::ffi::c_char]) -> String {
 }
 
 pub fn develop(path: &Path) -> Result<DevelopedRaw> {
-    let cpath = CString::new(path.as_os_str().to_string_lossy().as_bytes())?;
+    let cpath = raw_path(path)?;
     unsafe {
         let data = ffi::libraw_init(0);
         if data.is_null() {
@@ -580,7 +622,7 @@ pub fn develop(path: &Path) -> Result<DevelopedRaw> {
             params.gamm[0] = 1.0;
             params.gamm[1] = 1.0;
 
-            let ret = ffi::libraw_open_file(data, cpath.as_ptr());
+            let ret = open_raw(data, cpath.as_ptr());
             if ret != 0 {
                 bail!("libraw_open_file: {}", err_str(ret));
             }

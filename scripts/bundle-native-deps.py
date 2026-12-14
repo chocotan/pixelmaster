@@ -180,20 +180,46 @@ def bundle_macos(binary: Path, out_dir: Path) -> None:
 
 
 def bundle_windows(out_dir: Path) -> None:
+    import ctypes
+
     out_dir.mkdir(parents=True, exist_ok=True)
     vcpkg_root = os.environ.get("VCPKG_ROOT") or os.environ.get("VCPKG_INSTALLATION_ROOT") or r"C:\vcpkg"
     triplet = os.environ.get("VCPKG_DEFAULT_TRIPLET", "x64-windows")
     bin_dir = Path(vcpkg_root) / "installed" / triplet / "bin"
-    if not bin_dir.is_dir():
-        raise RuntimeError(f"vcpkg bin dir not found at {bin_dir}")
-    count = 0
-    for dll in sorted(bin_dir.glob("*.dll")):
+    sdk = Path(os.environ["LIBRAW_DIR"])
+    redist = os.environ.get("VCToolsRedistDir")
+    if not redist:
+        raise RuntimeError("VCToolsRedistDir missing; run from the Visual Studio x64 Developer Prompt")
+    required_crt = ("vcruntime140.dll", "vcruntime140_1.dll", "msvcp140.dll", "msvcp140_1.dll")
+    crt = next((folder for folder in (Path(redist) / "x64").glob("Microsoft.VC*.CRT")
+                if all((folder / file).is_file() for file in required_crt)), None)
+    if not crt:
+        raise RuntimeError(f"Visual C++ x64 redistributable DLLs missing under {redist}")
+    # TurboJPEG can import spng and zlib depending on the vcpkg revision.
+    libraries = {"turbojpeg.dll": bin_dir / "turbojpeg.dll"}
+    queue = list(libraries.values())
+    while queue:
+        imports = subprocess.check_output(["dumpbin", "/nologo", "/dependents", str(queue.pop())])
+        for name in re.findall(rb"(?im)^\s*([\w.+-]+\.dll)\s*$", imports):
+            key = name.decode('ascii').lower()
+            if key not in libraries and (bin_dir / key).is_file():
+                libraries[key] = bin_dir / key
+                queue.append(bin_dir / key)
+    for dll in (sdk / "bin/libraw.dll", *libraries.values(), *sorted(crt.glob("*.dll"))):
         shutil.copy2(dll, out_dir / dll.name)
         print(f"  bundled {dll.name}")
-        count += 1
-    if not count:
-        raise RuntimeError(f"No native DLLs found in {bin_dir}")
-    print(f"Windows DLLs bundled into {out_dir}: {count}")
+    for notice in ("COPYRIGHT", "LICENSE.LGPL", "LICENSE.CDDL"):
+        shutil.copy2(sdk / notice, out_dir / f"LibRaw-{notice}.txt")
+    with os.add_dll_directory(str(out_dir.resolve())):
+        ctypes.CDLL(str(out_dir / "turbojpeg.dll"))
+        if (out_dir / 'onnxruntime.dll').exists():
+            ctypes.CDLL(str(out_dir / 'onnxruntime.dll'))
+        raw = ctypes.CDLL(str(out_dir / "libraw.dll"))
+        raw.libraw_version.restype = ctypes.c_char_p
+        version = raw.libraw_version().decode('ascii')
+        if version != '0.22.3-Release':
+            raise RuntimeError(f"Unexpected Windows LibRaw version: {version}")
+        print(f"Verified Windows LibRaw {version} in {out_dir}")
 
 
 def main() -> int:

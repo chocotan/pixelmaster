@@ -117,7 +117,7 @@
 | **Linux (x64)** | Vulkan 渲染、桌面端及 SDK 已实际验证，按下文构建 |
 | **macOS / Windows** | 待验证，不作为本轮交付阻塞，不声称已通过 |
 
-> Linux 默认使用 wgpu/Vulkan 渲染，需要可用的 Vulkan 设备。桌面端推理默认使用 Auto，受物理设备校验和资源预算限制。设置 `PM_AI_CPU=1` 可使用 CPU 推理。独立 SDK 和 CLI 的默认配置使用 CPU 推理。
+> Linux 默认使用 wgpu/Vulkan 渲染，需要可用的 Vulkan 设备。Linux 桌面端推理默认 Auto，受物理设备校验和资源预算限制。设置 `PM_AI_CPU=1` 可使用 CPU 推理。Windows 桌面端、独立 SDK 和 CLI 默认使用 CPU 推理。
 
 ---
 
@@ -127,7 +127,8 @@
 
 ### 1. 环境准备
 安装 **Rust**（stable）、**Node.js 22+**、**pnpm 10+** 及系统构建依赖：
-- **Ubuntu / Debian**：`sudo apt install libraw-dev libclang-dev libturbojpeg0-dev pkg-config`
+- **Ubuntu / Debian**：`sudo apt install python3 build-essential libjpeg-dev liblcms2-dev zlib1g-dev libclang-dev libturbojpeg0-dev pkg-config`
+- **LibRaw 0.22.3**：Linux 运行 `python3 scripts/prepare-libraw.py`，Windows x64 运行 `python scripts/prepare-libraw.py`（打包脚本会自动执行），macOS 通过 Homebrew 安装或升级 `libraw`。脚本校验官方压缩包的 SHA-256，放在 `build/`，不覆盖系统库。离线构建时可预先放入 [官方](https://www.libraw.org/download) 的 `LibRaw-0.22.3.tar.gz` 或 `LibRaw-0.22.3-Win64.zip`。Windows 本地开发还需将脚本输出目录的 `bin` 加入当前进程的 `PATH`。
 - 另需可用的 Vulkan 驱动；其他平台构建条件尚待验证。
 
 ### 2. 下载模型

@@ -24,6 +24,10 @@ def main():
         'docs/c-api.md':repo/'rust/pm-sdk-capi/README.md',
         'docs/cli.md':repo/'rust/pm-sdk-cli/README.md',
     }
+    libraw = repo/'build/libraw-0.22.3-linux'
+    if libraw.is_dir():
+        for file in ('COPYRIGHT', 'LICENSE.LGPL', 'LICENSE.CDDL'):
+            required['licenses/LibRaw-'+file+'.txt'] = libraw/file
     for name,source in required.items():
         if not source.is_file():parser.error(f'missing {source}; build SDK release targets first')
     out.mkdir(parents=True)
@@ -37,7 +41,7 @@ def main():
     notice.write_text('PixelMaster SDK local development distribution.\n\n'
       'Models and ONNX Runtime are supplied separately by the host. Model redistribution is not granted by this bundle.\n'
       'The current model provenance and usage restrictions are recorded in docs/08-模型来源与合规清单.md in the source repository.\n'
-      'System LibRaw, JPEG and C/C++ runtime dependencies must be installed. Rendering uses the local wgpu adapter.\n')
+      'The prepared Linux build links LibRaw 0.22.3; system builds need a matching LibRaw runtime. Install JPEG, LCMS2, zlib and the C/C++ and OpenMP runtimes. Rendering uses the local wgpu adapter.\n')
     version=tomllib.loads((repo/'rust/pm-sdk/Cargo.toml').read_text())['package']['version']
     (out/'sdk.json').write_text(json.dumps({'renderBackend':'wgpu','backend':'cpu','cacheDir':'cache'},indent=2)+'\n')
     (out/'models-config.example.json').write_text(json.dumps({'renderBackend':'wgpu','backend':'cpu','cacheDir':'cache','modelsDir':'/absolute/path/to/authorized/models','ortLibrary':'/absolute/path/to/libonnxruntime.so'},indent=2)+'\n')

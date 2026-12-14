@@ -1,11 +1,19 @@
-import { app, BrowserWindow } from 'electron';
+import { app, BrowserWindow, dialog } from 'electron';
 import path from 'node:path';
 import { appLogger } from './electron-src/appLogger';
 import { exportQueue } from './electron-src/exportQueue';
 import { registerIpc } from './electron-src/ipcHandlers';
+import { ensureBridge } from './electron-src/nativeBridge';
 import { windowCloseCoordinator } from './electron-src/windowCloseCoordinator';
 
 export { registerIpc };
+
+function failStartup(error: unknown) {
+  appLogger.error('APP', 'startup_failed', { error: error instanceof Error ? error.stack : String(error) });
+  appLogger.flushSync();
+  dialog.showErrorBox('PixelMaster Studio 启动失败', `${String(error)}\n\n日志：${appLogger.getCurrentLogFile()}`);
+  app.exit(1);
+}
 
 function createWindow() {
   const win = new BrowserWindow({
@@ -25,11 +33,10 @@ function createWindow() {
 
   windowCloseCoordinator.attachWindow(win);
 
-  if (process.env.VITE_DEV_SERVER_URL) {
-    void win.loadURL(process.env.VITE_DEV_SERVER_URL);
-  } else {
-    void win.loadFile(path.resolve(__dirname, '../dist/index.html'));
-  }
+  const loading = process.env.VITE_DEV_SERVER_URL
+    ? win.loadURL(process.env.VITE_DEV_SERVER_URL)
+    : win.loadFile(path.resolve(__dirname, '../dist/index.html'));
+  if (process.platform === 'win32') void loading.catch(failStartup);
 }
 
 if (process.env.PM_ELECTRON_LIBRARY_ONLY !== '1') {
@@ -41,8 +48,9 @@ if (process.env.PM_ELECTRON_LIBRARY_ONLY !== '1') {
     appLogger.error('APP', 'unhandled_rejection', { error: String(reason) });
   });
 
-  void app.whenReady().then(() => {
+  const startup = app.whenReady().then(() => {
     appLogger.logStartup();
+    if (process.platform === 'win32') ensureBridge();
     registerIpc();
     createWindow();
     app.on('activate', () => {
@@ -51,6 +59,7 @@ if (process.env.PM_ELECTRON_LIBRARY_ONLY !== '1') {
       }
     });
   });
+  if (process.platform === 'win32') void startup.catch(failStartup);
 
   app.on('before-quit', (event) => {
     windowCloseCoordinator.handleBeforeQuit(

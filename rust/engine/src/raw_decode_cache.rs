@@ -19,7 +19,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex};
 
 pub const PMRAW_MAGIC: [u8; 8] = *b"PMRAW01\0";
-pub const LIBRAW_COMPAT_REVISION: u32 = 1;
+pub const LIBRAW_COMPAT_REVISION: u32 = crate::raw::LIBRAW_VERSION;
 pub const FIXED_DECODE_PARAMS_REVISION: u32 = 1;
 pub const F16_LAYOUT_REVISION: u32 = 1;
 pub const ORIGINAL_PYRAMID_EDGES: [u32; 4] = [256, 512, 1024, 2048];

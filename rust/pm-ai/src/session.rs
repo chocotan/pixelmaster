@@ -27,6 +27,10 @@ pub fn render_cuda_device(identity: &pm_render_contract::GpuIdentity) -> Result<
         || !(identity.device_vendor.eq_ignore_ascii_case("0x10de") || identity.name.to_ascii_lowercase().contains("nvidia")) {
         return Ok(None);
     }
+    if cfg!(target_os = "windows") {
+        eprintln!("[pm-ai] Windows cannot verify renderer/CUDA UUIDs; skipping CUDA for {}", identity.name);
+        return Ok(None);
+    }
     #[cfg(all(target_os = "linux", feature = "wgpu-backend"))]
     {
         let explicit = std::env::var("PM_CUDA_DEVICE_ID").ok()
@@ -45,6 +49,10 @@ pub(crate) fn render_device_cache_key()->String {
 pub(crate) fn cuda_device_id() -> Option<i32> {
     if let Some((_, id)) = CUDA_DEVICE.lock().unwrap_or_else(|p| p.into_inner()).as_ref() {
         return *id;
+    }
+    // Background analysis can start before the renderer is pinned. Never guess a Windows ordinal.
+    if cfg!(target_os = "windows") {
+        return None;
     }
     let visible = std::env::var("CUDA_VISIBLE_DEVICES").ok();
     if visible
