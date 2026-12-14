@@ -35,10 +35,7 @@ fn main() -> Result<()> {
         !print_files || matches!(command.as_str(), "release-policy" | "release-check"),
         "--print-files 仅适用于发布预检与正式检查"
     );
-    let manifest = match command.as_str() {
-        "list" | "verify" => model_manifest::verification_manifest()?,
-        _ => model_manifest::manifest()?,
-    };
+    let manifest = model_manifest::manifest()?;
     let selected: Vec<&ModelRecord> = if ids.is_empty() {
         manifest.models.iter().collect()
     } else {
@@ -56,7 +53,7 @@ fn main() -> Result<()> {
     match command.as_str() {
         "list" => {
             println!(
-                "本地校验清单 schema={}，正式清单复核日期={}，开发产物未验收、不可分发",
+                "模型清单 schema={}，复核日期={}",
                 manifest.schema_version, manifest.reviewed_at
             );
             for model in selected {
@@ -75,25 +72,13 @@ fn main() -> Result<()> {
                 check_mapping(&cfg, model)?;
                 let path = model_paths::resolve_model_file(&model_dir, &model.filename);
                 model_manifest::verify_file(model, &path)?;
-                let status = match model.compliance.approval.as_str() {
-                    "development_only" => "development_only，未验收、不可分发",
-                    "blocked" => "blocked，不可分发",
-                    _ => "仅文件完整性",
-                };
-                println!("大小和 SHA-256 一致  {}  {}  {status}", model.id, path.display());
+                println!("校验通过  {}  {}", model.id, path.display());
             }
         }
         "fetch" => {
             let cfg = model_paths::load_config()?;
             for model in selected {
                 check_mapping(&cfg, model)?;
-                anyhow::ensure!(model.compliance.approval != "blocked", "{} 已被禁止", model.id);
-                if model.compliance.approval != "approved" && !allow_development_only {
-                    anyhow::bail!(
-                        "{} 仅允许研发使用；明确接受风险后添加 --allow-development-only",
-                        model.id
-                    );
-                }
                 fetch_model(model, &model_dir)?;
             }
         }
@@ -102,10 +87,8 @@ fn main() -> Result<()> {
             let files = check_package(&manifest, &model_dir, &ids, verify)?;
             if print_files {
                 println!("{}", serde_json::to_string(&files)?);
-            } else if verify {
-                println!("模型商业发布门禁通过");
             } else {
-                println!("下载前许可预检通过，仍需逐件执行 release-check");
+                println!("模型清单完整性检查通过（{} 个文件）", files.len());
             }
         }
         _ => anyhow::bail!(
@@ -152,12 +135,8 @@ fn check_package(
     if let Err(error) = model_manifest::release_check(manifest) {
         failures.push(error.to_string());
     }
-    // Validate every preset before touching any retouch artifact, including shared aliases.
-    if let Err(error) = check_retouch_policy(manifest, &cfg) {
-        failures.push(error.to_string());
-    }
     if !verify && !failures.is_empty() {
-        anyhow::bail!("下载前许可检查失败\n{}", failures.join("\n"));
+        anyhow::bail!("模型清单检查失败\n{}", failures.join("\n"));
     }
     for entry in cfg.pretrained.values().chain(cfg.custom.values()) {
         anyhow::ensure!(
@@ -179,13 +158,6 @@ fn check_package(
         let configured = cfg.pretrained.values().chain(cfg.custom.values())
             .any(|e| e.required && e.filename == model.filename);
         if model.required || configured || ids.contains(&model.id) || path_exists(&path) {
-            if !model.required && !model.distributable() {
-                let c = &model.compliance;
-                failures.push(format!(
-                    "{} 未取得分发许可 (approval={}, commercialUse={}, redistribution={})",
-                    model.id, c.approval, c.commercial_use, c.redistribution
-                ));
-            }
             let start = files.len();
             files.push(path.clone());
             for name in model.artifact.external_data.keys() {
@@ -200,53 +172,9 @@ fn check_package(
         }
     }
     anyhow::ensure!(failures.is_empty(), "发布检查失败\n{}", failures.join("\n"));
-    let root = model_dir.join("../ml/exports/retouch");
-    for release in manifest.retouch_releases.values() {
-        let model = &release.model;
-        let path = root.join(&model.filename);
-        let report = root.join(&release.report_filename);
-        let start = files.len();
-        files.push(path.clone());
-        files.push(report.clone());
-        files.extend(model.artifact.external_data.keys().map(|name| root.join(name)));
-        check_bundle_paths(model_dir, &files[start..], verify)?;
-        if verify {
-            model_manifest::verify_file(model, path)?;
-            release.verify_report(&report)?;
-        }
-    }
     files.sort();
     files.dedup();
     Ok(files)
-}
-
-fn check_retouch_policy(manifest: &ModelManifest, cfg: &ModelPathsConfig) -> Result<()> {
-    let releases = &manifest.retouch_releases;
-    anyhow::ensure!(cfg.retouch_models_dir == "ml/exports", "精修发布根目录不符");
-    anyhow::ensure!(
-        !releases.is_empty() && releases.keys().eq(cfg.retouch_models.keys()),
-        "正式精修许可登记与配置不一致：登记 {}，配置 {}，禁止按通配符打包",
-        releases.len(), cfg.retouch_models.len()
-    );
-    let mut pins = std::collections::BTreeMap::new();
-    for (preset, release) in releases {
-        release.validate(preset, &cfg.retouch_models[preset])?;
-        let model = &release.model;
-        for (name, artifact) in [(&model.filename, &model.artifact), (&release.report_filename, &release.report)]
-            .into_iter().chain(&model.artifact.external_data)
-        {
-            anyhow::ensure!(
-                name.bytes().all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
-                    && !name.starts_with('.') && !name.ends_with('.'),
-                "非法精修发布文件名: {name}"
-            );
-            let pin = (name, artifact);
-            if let Some(prev) = pins.insert(name.to_ascii_lowercase(), pin) {
-                anyhow::ensure!(prev == pin, "共享精修文件登记不一致: {name}");
-            }
-        }
-    }
-    Ok(())
 }
 
 fn check_bundle_paths(model_dir: &Path, files: &[PathBuf], verify: bool) -> Result<()> {

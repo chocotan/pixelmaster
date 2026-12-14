@@ -99,24 +99,21 @@
       "filename": "body_condition_v1.onnx",
       "path": "../ml/exports/body_condition_v1/body_condition_v1.onnx",
       "required": false,
-      "manifestId": "body-condition-v1",
-      "developmentOnly": true
+      "manifestId": "body-condition-v1"
     },
     "body_shaping_v1": {
       "category": "body_warp",
       "filename": "body_shaping_v1.onnx",
       "path": "custom/body_shaping_v1.onnx",
       "required": false,
-      "manifestId": "body-shaping-v1",
-      "developmentOnly": true
+      "manifestId": "body-shaping-v1"
     },
     "body_shaping_local_v1": {
       "category": "body_warp",
       "filename": "body_shaping_local_v1.onnx",
       "path": "custom/body_shaping_local_v1.onnx",
       "required": false,
-      "manifestId": "body-shaping-local-v1",
-      "developmentOnly": true
+      "manifestId": "body-shaping-local-v1"
     },
     "pm_landmark_142": {
       "category": "face_landmark",

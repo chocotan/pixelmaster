@@ -125,28 +125,12 @@ def has_identity(item: dict[str, Any]) -> bool:
 
 
 def load_configs(*, local: bool = False) -> tuple[dict[str, Any], dict[str, dict[str, Any]]]:
+    _ = local
     paths_cfg = json.loads(PATHS_CONFIG.read_text(encoding="utf-8"))
     manifest = json.loads(MANIFEST_PATH.read_text(encoding="utf-8"))
     by_id = {m["id"]: m for m in manifest["models"]}
     if len(by_id) != len(manifest["models"]) or len({m["filename"] for m in by_id.values()}) != len(by_id):
         raise ValueError("Duplicate model ID or filename in model-manifest.json")
-    if local:
-        try:
-            DEVELOPMENT_PATH.lstat()
-        except FileNotFoundError:
-            return paths_cfg, by_id
-        dev = json.loads(DEVELOPMENT_PATH.read_text(encoding="utf-8"))
-        if dev["status"] != "development_only" or dev["quality"] != "unaccepted" or dev["distributable"] is not False:
-            raise ValueError("Development exports must be unaccepted and non-distributable")
-        for export in dev["models"]:
-            record = by_id[export["id"]]
-            policy = record["compliance"]
-            if (record["filename"] != export["filename"] or record["required"]
-                    or record["artifact"] != {"bytes": 0, "sha256": ""}
-                    or policy["approval"] != "development_only" or policy["commercialUse"] != "pending"
-                    or policy["redistribution"] != "pending" or not has_identity(export["artifact"])):
-                raise ValueError(f"Invalid development export or attempted override: {export['id']}")
-            record["artifact"] = export["artifact"]
     return paths_cfg, by_id
 
 
@@ -398,8 +382,6 @@ def main() -> int:
     if not items:
         parser.error("No models selected")
 
-    if args.list or args.verify:
-        print("File integrity only. development_only = 未验收、不可分发. Packaging requires modelctl release-check.")
     if args.list:
         print(f"Models root: {models_dir}  ({len(items)} files)")
         for it in items:

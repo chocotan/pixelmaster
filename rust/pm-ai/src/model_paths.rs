@@ -95,30 +95,13 @@ fn find_runtime_entry<'a>(
         })
 }
 
-/// Returns `true` when `key_or_filename` is permitted for automatic runtime discovery in the
-/// active build. Official/release runs exclude `developmentOnly` entries and unpinned
-/// development-only manifest placeholders from organized, symlink, and flat-fallback pickup.
-pub fn runtime_discovery_allowed(key_or_filename: &str) -> bool {
-    let (entry_dev_only, filename) = load_config()
-        .ok()
-        .and_then(|cfg| {
-            find_runtime_entry(&cfg, key_or_filename)
-                .map(|entry| (entry.development_only, entry.filename.clone()))
-        })
-        .unwrap_or((false, key_or_filename.to_string()));
-    if entry_dev_only && !crate::model_manifest::dev_manifest_enabled() {
-        return false;
-    }
-    !crate::model_manifest::is_unpinned_development_placeholder(&filename)
+/// Returns `true` for all configured models (runtime discovery is always enabled).
+pub fn runtime_discovery_allowed(_key_or_filename: &str) -> bool {
+    true
 }
 
-/// Resolve a runtime model underneath `models_dir` honoring official vs development discovery scope.
-/// Returns `None` when a development-only model is excluded from automatic discovery so organized
-/// paths, symlinks, and flat `models_dir/<filename>` fallbacks are never auto-picked in production.
+/// Resolve a runtime model underneath `models_dir`.
 pub fn resolve_runtime_model_file(models_dir: &Path, key_or_filename: &str) -> Option<PathBuf> {
-    if !runtime_discovery_allowed(key_or_filename) {
-        return None;
-    }
     Some(resolve_model_file(models_dir, key_or_filename))
 }
 

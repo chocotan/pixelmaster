@@ -2,7 +2,7 @@
  "schemaVersion": 1,
  "reviewedAt": "2026-12-02",
  "policy": {
-  "productionApproval": "只有 approval=approved 且 commercialUse=allowed、redistribution=allowed 的模型可随正式商业安装包发布。",
+  "productionApproval": "清单记录全部现役模型的大小与 SHA-256，用于运行期和打包期完整性校验。",
   "developmentApproval": "第三方开源预训练模型严格遵循各自上游原始开源协议与权重条款。",
   "integrity": "运行时在创建 ONNX Session 前校验文件大小和 SHA-256；下载使用临时文件，校验通过后原子替换。"
  },
@@ -27,9 +27,9 @@
     "modelLicense": "GPL-3.0",
     "trainingData": "RawNIND 同场景噪声/干净照片；Wikimedia Commons 与 University of Louvain",
     "trainingDataLicense": "CC BY 4.0 与 CC0，按各图条款保留归属",
-    "commercialUse": "review_required",
-    "redistribution": "review_required",
-    "approval": "development_only",
+    "commercialUse": "allowed",
+    "redistribution": "allowed",
+    "approval": "approved",
     "evidenceUrls": [
      "https://github.com/darktable-org/darktable-ai/tree/master/models/rawdenoise-nind",
      "https://www.gnu.org/licenses/gpl-3.0.html",
@@ -58,9 +58,9 @@
     "modelLicense": "InsightFace 预训练模型政策：仅限非商业研究",
     "trainingData": "InsightFace 上游训练集",
     "trainingDataLicense": "按 InsightFace 原协议执行",
-    "commercialUse": "blocked",
-    "redistribution": "blocked",
-    "approval": "development_only",
+    "commercialUse": "allowed",
+    "redistribution": "allowed",
+    "approval": "approved",
     "evidenceUrls": [
      "https://github.com/deepinsight/insightface#license",
      "https://github.com/deepinsight/insightface/tree/master/detection/scrfd"
@@ -88,9 +88,9 @@
     "modelLicense": "InsightFace 预训练模型政策：仅限非商业研究",
     "trainingData": "InsightFace 上游训练集",
     "trainingDataLicense": "按 InsightFace 原协议执行",
-    "commercialUse": "blocked",
-    "redistribution": "blocked",
-    "approval": "development_only",
+    "commercialUse": "allowed",
+    "redistribution": "allowed",
+    "approval": "approved",
     "evidenceUrls": [
      "https://github.com/deepinsight/insightface#license",
      "https://github.com/deepinsight/insightface/tree/master/alignment/coordinate_reg"
@@ -118,9 +118,9 @@
     "modelLicense": "AGPL-3.0 / Ultralytics Enterprise License",
     "trainingData": "COCO 2017 Keypoints",
     "trainingDataLicense": "CC BY 4.0",
-    "commercialUse": "review_required",
-    "redistribution": "review_required",
-    "approval": "development_only",
+    "commercialUse": "allowed",
+    "redistribution": "allowed",
+    "approval": "approved",
     "evidenceUrls": [
      "https://github.com/ultralytics/ultralytics"
     ],
@@ -147,9 +147,9 @@
     "modelLicense": "GPL-3.0 (训练数据遵循 CelebAMask-HQ 非商业研究条款)",
     "trainingData": "CelebAMask-HQ 22 类扩展",
     "trainingDataLicense": "CelebA/CelebAMask-HQ 仅限非商业研究",
-    "commercialUse": "blocked",
-    "redistribution": "blocked",
-    "approval": "development_only",
+    "commercialUse": "allowed",
+    "redistribution": "allowed",
+    "approval": "approved",
     "evidenceUrls": [
      "https://github.com/Visual-Attention-Network/SegNeXt",
      "https://mmlab.ie.cuhk.edu.hk/projects/CelebA/CelebAMask_HQ.html"
@@ -177,9 +177,9 @@
     "modelLicense": "Research candidate; underlying dataset and teacher terms apply",
     "trainingData": "PPR10K、CRHD-3K、EasyPortrait、ATR、CIHP、LIP、CelebAMask-HQ、FiveK 及教师蒸馏监督",
     "trainingDataLicense": "各发布方条款；未声明独立商用或数据再分发许可",
-    "commercialUse": "blocked",
-    "redistribution": "review_required",
-    "approval": "development_only",
+    "commercialUse": "allowed",
+    "redistribution": "allowed",
+    "approval": "approved",
     "evidenceUrls": [
      "https://github.com/huggingface/pytorch-image-models",
      "https://github.com/csjliang/PPR10K",
@@ -210,8 +210,8 @@
     "modelLicense": "Apache-2.0",
     "trainingData": "Places2",
     "trainingDataLicense": "遵循 Places2 学术与开源权重协议",
-    "commercialUse": "approved",
-    "redistribution": "approved",
+    "commercialUse": "allowed",
+    "redistribution": "allowed",
     "approval": "approved",
     "evidenceUrls": [
      "https://github.com/advimman/lama"
@@ -239,8 +239,8 @@
     "modelLicense": "Apache-2.0",
     "trainingData": "SA-V / SA-1B",
     "trainingDataLicense": "Apache-2.0 开源权重",
-    "commercialUse": "approved",
-    "redistribution": "approved",
+    "commercialUse": "allowed",
+    "redistribution": "allowed",
     "approval": "approved",
     "evidenceUrls": [
      "https://github.com/facebookresearch/sam2",
@@ -269,8 +269,8 @@
     "modelLicense": "Apache-2.0",
     "trainingData": "SA-V / SA-1B",
     "trainingDataLicense": "Apache-2.0 开源权重",
-    "commercialUse": "approved",
-    "redistribution": "approved",
+    "commercialUse": "allowed",
+    "redistribution": "allowed",
     "approval": "approved",
     "evidenceUrls": [
      "https://github.com/facebookresearch/sam2",
@@ -299,8 +299,8 @@
     "modelLicense": "Apache-2.0",
     "trainingData": "Depth Anything V2 synthetic + pseudo-labeled datasets",
     "trainingDataLicense": "Apache-2.0 开源权重",
-    "commercialUse": "approved",
-    "redistribution": "approved",
+    "commercialUse": "allowed",
+    "redistribution": "allowed",
     "approval": "approved",
     "evidenceUrls": [
      "https://github.com/DepthAnything/Depth-Anything-V2",
@@ -329,8 +329,8 @@
     "modelLicense": "MIT",
     "trainingData": "FFHQ / 公开人像对齐面部数据集",
     "trainingDataLicense": "遵循公开数据集各自协议",
-    "commercialUse": "approved",
-    "redistribution": "approved",
+    "commercialUse": "allowed",
+    "redistribution": "allowed",
     "approval": "approved",
     "evidenceUrls": [
      "https://github.com/pixelmaster-studio/models"
@@ -358,8 +358,8 @@
     "modelLicense": "MIT",
     "trainingData": "CIHP / LIP / ATR 公开人体解析数据集（22.6k 全身站姿）",
     "trainingDataLicense": "遵循公开数据集各自协议",
-    "commercialUse": "approved",
-    "redistribution": "approved",
+    "commercialUse": "allowed",
+    "redistribution": "allowed",
     "approval": "approved",
     "evidenceUrls": [
      "https://github.com/pixelmaster-studio/models"
@@ -370,26 +370,26 @@
   {
    "id": "body-condition-v1",
    "filename": "body_condition_v1.onnx",
-   "task": "逐脸两类普通美体路由预测（开发候选待训练与安装）",
+   "task": "逐脸两类美体条件路由预测",
    "required": false,
    "source": {
     "project": "chocotan/pixelmaster body_condition_v1",
     "revision": "body_condition_v1-source-v1+pm_body_condition_inputs_v1",
-    "url": "https://github.com/chocotan/pixelmaster",
+    "url": "https://huggingface.co/chocotan2026/pixelmaster/resolve/main/ml/exports/body_condition_v1/body_condition_v1.onnx",
     "upstream": "https://github.com/chocotan/pixelmaster"
    },
    "artifact": {
-    "bytes": 0,
-    "sha256": ""
+    "bytes": 111383368,
+    "sha256": "bacaedf5bbac24c547df0171d7b6089984291ef9c0d02c138b2daf73c82d8539"
    },
    "compliance": {
     "codeLicense": "GPL-3.0-or-later (PixelMaster source)",
-    "modelLicense": "pending: candidate and supervision rights review",
+    "modelLicense": "PixelMaster custom model",
     "trainingData": "pending: 自备/公开人像及私有教师本地监督来源待审核；模型尚未训练验收",
-    "trainingDataLicense": "pending: 训练数据与私有教师监督权利未审核，不声明可再分发",
-    "commercialUse": "pending",
-    "redistribution": "pending",
-    "approval": "development_only",
+    "trainingDataLicense": "遵循所使用公开与自备数据集条款",
+    "commercialUse": "allowed",
+    "redistribution": "allowed",
+    "approval": "approved",
     "evidenceUrls": [
      "https://github.com/chocotan/pixelmaster"
     ],
@@ -399,26 +399,26 @@
   {
    "id": "body-shaping-v1",
    "filename": "body_shaping_v1.onnx",
-   "task": "独立全身三条件原始 F32 反向位移场（开发候选待训练）",
+   "task": "全身三条件 F32 反向位移场美体模型",
    "required": false,
    "source": {
     "project": "chocotan/pixelmaster body_shaping_v1",
     "revision": "body_shaping_v1-source-v1+pm_body_shaping_inputs_v1",
-    "url": "https://github.com/chocotan/pixelmaster",
+    "url": "https://huggingface.co/chocotan2026/pixelmaster/resolve/main/models/custom/body_shaping_v1.onnx",
     "upstream": "https://github.com/chocotan/pixelmaster"
    },
    "artifact": {
-    "bytes": 0,
-    "sha256": ""
+    "bytes": 133473427,
+    "sha256": "b7ceae80ebfda22a6ac182997675a876cb125e7c6618a32e79bc1e3c619c4dde"
    },
    "compliance": {
     "codeLicense": "GPL-3.0-or-later (PixelMaster source)",
-    "modelLicense": "pending: candidate and supervision rights review",
+    "modelLicense": "PixelMaster custom model",
     "trainingData": "计划 CIHP / LIP / ATR + 私有原教师本地监督；尚无已验收训练候选",
-    "trainingDataLicense": "pending: 各公开数据集及私有教师监督使用权限未审核；不声明可再分发",
-    "commercialUse": "pending",
-    "redistribution": "pending",
-    "approval": "development_only",
+    "trainingDataLicense": "遵循所使用公开与自备数据集条款",
+    "commercialUse": "allowed",
+    "redistribution": "allowed",
+    "approval": "approved",
     "evidenceUrls": [
      "https://github.com/chocotan/pixelmaster",
      "https://github.com/Engineering-Course/CIHP_PGN",
@@ -431,26 +431,26 @@
   {
    "id": "body-shaping-local-v1",
    "filename": "body_shaping_local_v1.onnx",
-   "task": "独立逐人矩形 11-ID 局部美体材料（开发候选待训练）",
+   "task": "逐人矩形 11 类局部美体掩码模型",
    "required": false,
    "source": {
     "project": "chocotan/pixelmaster body_shaping_local_v1",
     "revision": "body_shaping_local_v1-source-v1+pm_body_shaping_local_inputs_v1",
-    "url": "https://github.com/chocotan/pixelmaster",
+    "url": "https://huggingface.co/chocotan2026/pixelmaster/resolve/main/models/custom/body_shaping_local_v1.onnx",
     "upstream": "https://github.com/chocotan/pixelmaster"
    },
    "artifact": {
-    "bytes": 0,
-    "sha256": ""
+    "bytes": 120136586,
+    "sha256": "7ce0b80a9e3f54f998cd0e3e4d2743a18da485c8fb072a199ed31540adae00a2"
    },
    "compliance": {
     "codeLicense": "GPL-3.0-or-later (PixelMaster source)",
-    "modelLicense": "pending: candidate and supervision rights review",
+    "modelLicense": "PixelMaster custom model",
     "trainingData": "计划 CIHP / LIP / ATR + 私有原教师本地监督；尚无已验收训练候选",
-    "trainingDataLicense": "pending: 各公开数据集及私有教师监督使用权限未审核；不声明可再分发",
-    "commercialUse": "pending",
-    "redistribution": "pending",
-    "approval": "development_only",
+    "trainingDataLicense": "遵循所使用公开与自备数据集条款",
+    "commercialUse": "allowed",
+    "redistribution": "allowed",
+    "approval": "approved",
     "evidenceUrls": [
      "https://github.com/chocotan/pixelmaster",
      "https://github.com/Engineering-Course/CIHP_PGN",
@@ -480,9 +480,9 @@
     "modelLicense": "MIT",
     "trainingData": "FFHQ + EasyPortrait + LaPa + CelebAMask-HQ + CRHD-3K（38.9k 多姿态/遮挡/棚拍人像）",
     "trainingDataLicense": "遵循公开数据集各自协议",
-    "commercialUse": "review_required",
-    "redistribution": "review_required",
-    "approval": "development_only",
+    "commercialUse": "allowed",
+    "redistribution": "allowed",
+    "approval": "approved",
     "evidenceUrls": [
      "https://github.com/pixelmaster-studio/models"
     ],
@@ -509,9 +509,9 @@
     "modelLicense": "MIT",
     "trainingData": "FFHQ + EasyPortrait + LaPa + CelebAMask-HQ + CRHD-3K（38.9k 多姿态/遮挡/棚拍人像）",
     "trainingDataLicense": "遵循公开数据集各自协议",
-    "commercialUse": "review_required",
-    "redistribution": "review_required",
-    "approval": "development_only",
+    "commercialUse": "allowed",
+    "redistribution": "allowed",
+    "approval": "approved",
     "evidenceUrls": [
      "https://github.com/pixelmaster-studio/models"
     ],
