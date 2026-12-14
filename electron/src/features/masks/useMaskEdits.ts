@@ -30,7 +30,6 @@ export function useMaskEdits(
     | 'hasPendingBarrier'
     | 'scheduleRender'
   >,
-  refreshOverlay: (ui: CustomMaskUiState) => void,
 ) {
   const applySeq = useRef(0);
 
@@ -127,16 +126,10 @@ export function useMaskEdits(
         }
       }
     }
-    if (apply || ui.overlay !== prev.overlay || ui.areaScope !== prev.areaScope ||
-        ui.selectedSlot !== prev.selectedSlot || ui.otherTarget !== prev.otherTarget ||
-        ui.personSlot !== prev.personSlot || ui.semanticId !== prev.semanticId) {
-      refreshOverlay(ui);
-    }
   }, [
     applyAndPublishDocument,
     compareModeRef,
     hasPendingBarrier,
-    refreshOverlay,
     runPhotoEdit,
     scheduleRender,
   ]);

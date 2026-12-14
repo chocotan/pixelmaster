@@ -15,6 +15,7 @@ import { AccordionSection } from './InspectorCommon';
 
 interface LocalMaskAdjustPanelProps {
   record: number;
+  name?: string;
   ltMask: number;
   ltSemantic: number;
   params: AdjustParams;
@@ -43,6 +44,7 @@ interface LocalMaskAdjustPanelProps {
 
 export const LocalMaskAdjustPanel: React.FC<LocalMaskAdjustPanelProps> = React.memo(({
   record,
+  name,
   ltMask,
   ltSemantic,
   params,
@@ -93,14 +95,14 @@ export const LocalMaskAdjustPanel: React.FC<LocalMaskAdjustPanelProps> = React.m
   return (
     <div data-acceptance-tab="local" data-local-record={record} className="pt-2 border-t border-pm-border -mx-3">
       <div className="flex items-center justify-between px-3 pb-2 border-b border-pm-border">
-        <span className="text-[11px] font-medium text-pm-text-1 truncate">
-          局部调节 · {describeRecordName(record)}
+        <span title={name} className="text-[11px] font-medium text-pm-text-1 truncate">
+          局部调节 · {name ?? describeRecordName(record)}
         </span>
         <button
           type="button"
           onClick={() => onResetRecord(record)}
           title="重置当前蒙版局部参数"
-          className="text-pm-text-muted hover:text-pm-accent p-0.5 flex items-center gap-1 text-[10px]"
+          className="shrink-0 text-pm-text-2 hover:text-pm-accent p-0.5 flex items-center gap-1 text-[10px]"
         >
           <RotateCcw className="w-3 h-3" />
           <span>重置</span>

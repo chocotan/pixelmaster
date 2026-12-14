@@ -87,12 +87,12 @@ export function MaskAndBrushOverlay({
       >
         {canvasTool === 'remove' && repairPath && repairPath.points.length > 0 && (
           <g>
-            {strokeOffset && (
+            {strokeOffset && editorUi.repairShowGuides && (
               <path
                 d={strokePath(repairPath.points, svgW, svgH, strokeOffset)}
                 fill="none"
                 stroke="rgba(56, 217, 245, 0.45)"
-                strokeWidth={Math.max(2 * px, 1.5 * px)}
+                strokeWidth={2 * px}
                 strokeLinecap="round"
                 strokeLinejoin="round"
                 strokeDasharray={`${5 * px} ${4 * px}`}

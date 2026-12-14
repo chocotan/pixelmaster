@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState, type MouseEvent } from 'react';
 import { selectActivePhoto, useEditorStore } from '../../store/editorStore';
-import { imagePointer, type Point } from './gestures/coordinates';
+import { imagePointer, type ImagePointer, type Point } from './gestures/coordinates';
 import { useCameraGestures } from './gestures/useCameraGestures';
 import { useToolShortcuts } from './gestures/useToolShortcuts';
 import type { CanvasLayout } from './presentation/useCanvasLayout';
@@ -37,7 +37,15 @@ export function useCanvasInteractions(props: CanvasViewportProps, layout: Canvas
       else props.onCanvasToolChange('none');
     },
   }, props);
-  const toolHover = keys.spacePanning ? null : hover;
+  const panning = keys.spacePanning || camera.panning;
+  const before = props.compareMode === 'before';
+  const [splitCursor, setSplitCursor] = useState<string | null>(null);
+  const compareCursor = (pointer: ImagePointer | null) => {
+    if (props.compareMode !== 'split' || !pointer?.inside) return null;
+    const dx = (pointer.point[0] - camera.splitPos) * pointer.box.width;
+    return Math.abs(dx) < 12 ? 'col-resize' : dx < 0 ? 'grab' : null;
+  };
+  const toolHover = panning || before || camera.splitting ? null : hover;
   const repair = useRepairStroke(
     canvasTool === 'remove',
     editorUi,
@@ -58,41 +66,49 @@ export function useCanvasInteractions(props: CanvasViewportProps, layout: Canvas
   };
 
   const onMouseDown = (e: MouseEvent) => {
-    if (e.button === 1) {
+    if (e.button === 1 || (e.button === 0 && (keys.spaceHeld.current || before))) {
       e.preventDefault();
       camera.begin(e);
       return;
     }
     const pointer = imagePointer(imageBoxRef.current, e);
     if (pointer?.inside) {
-      const { point } = pointer;
+      const { point, box } = pointer;
+      if (e.button === 0 && compareCursor(pointer)) {
+        camera.begin(e, box);
+        return;
+      }
       if (straighten && e.button === 0) {
         crop.setLine({ start: point, end: point });
         return;
       }
-      if (!keys.spaceHeld.current) {
-        if (aiActive && ai.begin(e, point)) return;
-        if (mask.armed && e.button === 0) return mask.begin(point, e.altKey);
-        if (canvasTool === 'liquify' && e.button === 0) {
-          liquify.begin(point, e.altKey);
-          setHover(point);
-          return;
-        }
-        if (canvasTool === 'remove') {
-          repair.begin(e, point);
-          if (e.button === 0) setHover(point);
-          return;
-        }
+      if (aiActive && ai.begin(e, point)) return;
+      if (mask.armed && e.button === 0) return mask.begin(point, e.altKey);
+      if (canvasTool === 'liquify' && e.button === 0) {
+        liquify.begin(point, e.altKey);
+        setHover(point);
+        return;
+      }
+      if (canvasTool === 'remove') {
+        repair.begin(e, point);
+        if (e.button === 0) setHover(point);
+        return;
       }
       if (pointPicking && e.button === 0) return props.onPointColorPick(...point);
     }
-    camera.begin(e, pointer?.box);
+    if (e.button === 0) camera.begin(e, pointer?.box);
   };
 
   const onMouseMove = (e: MouseEvent) => {
     const needsPoint = manual || ai.brushSizeKey || ai.boxDrag || mask.armed || mask.dragging ||
-      crop.line || crop.dragging || camera.splitting;
+      crop.line || crop.dragging || props.compareMode === 'split';
     const pointer = needsPoint ? imagePointer(imageBoxRef.current, e) : null;
+    const cursor = compareCursor(pointer);
+    if (cursor !== splitCursor) setSplitCursor(cursor);
+    if (cursor && !hasActiveDrag()) {
+      clearHover();
+      return;
+    }
     if (crop.line && pointer) {
       crop.setLine({ ...crop.line, end: pointer.point });
       return;
@@ -118,7 +134,11 @@ export function useCanvasInteractions(props: CanvasViewportProps, layout: Canvas
     if (crop.line && pointer) return crop.finishLine(pointer.box);
     if (ai.finish()) return;
     repair.finish();
-    mask.finish(pointer, e.altKey);
+    mask.finish(pointer);
+    if (!pointer?.inside) {
+      setHover(null);
+      mask.clearHover();
+    }
     crop.update(e, pointer?.box, true);
     crop.reset();
     camera.finish();
@@ -138,12 +158,14 @@ export function useCanvasInteractions(props: CanvasViewportProps, layout: Canvas
   const handlersRef = useRef({ onMouseMove, onMouseUp, hasActiveDrag });
   handlersRef.current = { onMouseMove, onMouseUp, hasActiveDrag };
   useEffect(() => {
+    const outsideCanvas = (ev: globalThis.MouseEvent) =>
+      !(ev.target instanceof Node && layout.containerRef.current?.contains(ev.target));
     const onWindowMove = (ev: globalThis.MouseEvent) => {
-      if (!handlersRef.current.hasActiveDrag()) return;
+      if (!outsideCanvas(ev) || !handlersRef.current.hasActiveDrag()) return;
       handlersRef.current.onMouseMove(ev as unknown as MouseEvent);
     };
     const onWindowUp = (ev: globalThis.MouseEvent) => {
-      if (!handlersRef.current.hasActiveDrag()) return;
+      if (!outsideCanvas(ev) || !handlersRef.current.hasActiveDrag()) return;
       handlersRef.current.onMouseUp(ev as unknown as MouseEvent);
     };
     window.addEventListener('mousemove', onWindowMove);
@@ -152,11 +174,13 @@ export function useCanvasInteractions(props: CanvasViewportProps, layout: Canvas
       window.removeEventListener('mousemove', onWindowMove);
       window.removeEventListener('mouseup', onWindowUp);
     };
-  }, []);
+  }, [layout.containerRef]);
 
   const cursor = () => {
     const panCursor = camera.panning ? 'grabbing' : 'grab';
-    if (keys.spacePanning) return panCursor;
+    if (camera.splitting) return 'col-resize';
+    if (panning || before) return panCursor;
+    if (props.compareMode === 'split' && splitCursor && !hasActiveDrag()) return splitCursor;
     if (manual) return toolHover ? 'none' : 'crosshair';
     if (ai.brushSizeKey) return ai.hover ? 'none' : 'crosshair';
     if (straighten) return 'crosshair';
@@ -169,7 +193,7 @@ export function useCanvasInteractions(props: CanvasViewportProps, layout: Canvas
   return {
     handlers: { onContextMenu, onMouseDown, onMouseMove, onMouseUp, onMouseLeave },
     clearHover,
-    imageBoxRef, cursor: cursor(), splitPos: camera.splitPos, spacePanning: keys.spacePanning, altPressed: keys.altPressed,
-    editorUi, canvasTool, localModeActive, customMaskUi, toolHover, ai, mask, crop, liquify, repair,
+    imageBoxRef, cursor: cursor(), splitPos: camera.splitPos, spacePanning: panning, altPressed: keys.altPressed,
+    editorUi, canvasTool, customMaskUi, toolHover, ai, mask, crop, liquify, repair,
   };
 }

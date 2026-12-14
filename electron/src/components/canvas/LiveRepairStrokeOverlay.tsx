@@ -6,6 +6,7 @@ type CloneBlendMode = EditorUiState['repairBlendMode'];
 import type { TextureSlotState } from '../../viewport/AtomicPresenter';
 import { prepareCpu } from './presentation/cpuCanvas';
 import type { RepairPath } from './tools/useRepairStroke';
+import type { ClonePreviewParams } from './webglRenderer';
 
 interface LiveRepairStrokeOverlayProps {
   afterSlot: TextureSlotState | null;
@@ -13,6 +14,7 @@ interface LiveRepairStrokeOverlayProps {
   imageRect: { left: number; top: number; width: number; height: number };
   viewportSize: { width: number; height: number } | null;
   repairDrag: RepairPath | null;
+  hoverPreview: ClonePreviewParams | null;
   pendingRepairStroke?: RepairStrokePayload | null;
   repairMode: 'patch' | 'stamp' | 'spot';
   blendMode: CloneBlendMode;
@@ -33,6 +35,7 @@ export const LiveRepairStrokeOverlay: React.FC<LiveRepairStrokeOverlayProps> = R
     imageRect,
     viewportSize,
     repairDrag,
+    hoverPreview,
     pendingRepairStroke,
     repairMode,
     blendMode,
@@ -44,14 +47,16 @@ export const LiveRepairStrokeOverlay: React.FC<LiveRepairStrokeOverlayProps> = R
     const canvasRef = useRef<HTMLCanvasElement | null>(null);
     const strokeCanvasRef = useRef<HTMLCanvasElement | null>(null);
     const dabCanvasRef = useRef<HTMLCanvasElement | null>(null);
-    const activeStroke = repairDrag ?? pendingRepairStroke ?? null;
-    const offset = activeStroke?.sourceOffset ?? null;
-    const points = activeStroke?.points ?? null;
-    const activeMode = pendingRepairStroke && !repairDrag ? pendingRepairStroke.mode : repairMode;
-    const activeBlend = pendingRepairStroke && !repairDrag ? pendingRepairStroke.blendMode : blendMode;
-    const activeRadius = pendingRepairStroke && !repairDrag ? pendingRepairStroke.radius : radiusNorm;
-    const activeFeather = pendingRepairStroke && !repairDrag ? pendingRepairStroke.feather : feather;
-    const activeOpacity = pendingRepairStroke && !repairDrag ? pendingRepairStroke.opacity : opacity;
+    const pending = repairDrag ? null : pendingRepairStroke;
+    const activeStroke = repairDrag ?? pending;
+    const preview = activeStroke ? null : hoverPreview;
+    const offset = activeStroke?.sourceOffset ?? preview?.offset ?? null;
+    const points = activeStroke?.points ?? (preview ? [preview.hover] : null);
+    const activeMode = pending?.mode ?? repairMode;
+    const activeBlend = !preview && activeMode === 'stamp' ? pending?.blendMode ?? blendMode : 'normal';
+    const activeRadius = pending?.radius ?? preview?.radius ?? radiusNorm;
+    const activeFeather = pending?.feather ?? preview?.feather ?? feather;
+    const activeOpacity = pending?.opacity ?? preview?.opacity ?? opacity;
 
     const shouldDraw = Boolean(
       visible &&
@@ -152,8 +157,8 @@ export const LiveRepairStrokeOverlay: React.FC<LiveRepairStrokeOverlayProps> = R
         dctx.globalCompositeOperation = 'destination-in';
         const cx = diam * 0.5;
         const cy = diam * 0.5;
-        const grad = dctx.createRadialGradient(cx, cy, rPx * innerFrac, cx, cy, rPx);
-        grad.addColorStop(0, 'rgba(255,255,255,1)');
+        const grad = dctx.createRadialGradient(cx, cy, 0, cx, cy, rPx);
+        grad.addColorStop(innerFrac, 'rgba(255,255,255,1)');
         grad.addColorStop(1, 'rgba(255,255,255,0)');
         dctx.fillStyle = grad;
         dctx.fillRect(0, 0, diam, diam);
@@ -186,7 +191,7 @@ export const LiveRepairStrokeOverlay: React.FC<LiveRepairStrokeOverlayProps> = R
       sctx.restore();
 
       ctx.save();
-      ctx.globalAlpha = Math.max(0.05, Math.min(1, activeOpacity));
+      ctx.globalAlpha = Math.max(0.01, Math.min(1, activeOpacity));
       ctx.globalCompositeOperation = 'source-over';
       ctx.drawImage(strokeCanvas, 0, 0);
       ctx.restore();
@@ -216,7 +221,7 @@ export const LiveRepairStrokeOverlay: React.FC<LiveRepairStrokeOverlayProps> = R
         className="absolute inset-0 w-full h-full pointer-events-none"
         style={{
           opacity: shouldDraw ? 1 : 0,
-          mixBlendMode: activeMode === 'stamp' ? activeBlend : 'normal',
+          mixBlendMode: activeBlend,
         }}
       />
     );

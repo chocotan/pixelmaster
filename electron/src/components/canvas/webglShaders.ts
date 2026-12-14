@@ -99,8 +99,8 @@ void main() {
         hasSrc = true;
       }
       if (hasSrc) {
-        float innerEdge = max(0.0, 1.0 - clamp(u_cloneSource.z, 0.0, 0.98));
-        float radial = 1.0 - smoothstep(innerEdge, 1.0, distNorm);
+        float innerEdge = 1.0 - clamp(u_cloneSource.z, 0.0, 1.0) * 0.85;
+        float radial = u_cloneSource.z <= 1e-4 ? 1.0 : 1.0 - smoothstep(innerEdge, 1.0, distNorm);
         color.rgb = mix(color.rgb, srcCol.rgb, clamp(radial * u_clonePreview.w, 0.0, 1.0));
       }
     }

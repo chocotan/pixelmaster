@@ -74,7 +74,6 @@ export interface CustomMaskUiState {
   colorTolerance: number;
   layersViewOpen: boolean;
   overlay: boolean;
-  pickedRgb?: [number, number, number] | null;
 }
 
 export const LOCAL_RECORDS_COUNT = 110;
@@ -121,7 +120,6 @@ export function createDefaultCustomMaskUiState(): CustomMaskUiState {
     colorTolerance: 0.25,
     layersViewOpen: false,
     overlay: false,
-    pickedRgb: null,
   };
 }
 

@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
 import type { CustomMaskUiState } from '../../../state/customMasks';
 import type { EditorUiState } from '../../../state/editorUiState';
-import { editorActions } from '../../../store/editorStore';
+import { editorActions, editorStore } from '../../../store/editorStore';
 import type { CanvasToolMode } from '../../../types/editor';
 import type { CanvasViewportProps } from '../viewportProps';
 import type { useAiGestures } from '../tools/useAiGestures';
@@ -48,12 +48,14 @@ export function useToolShortcuts(state: ShortcutState, actions: ShortcutActions)
       latest.current.actions.onLiquifyAction('compareEnd');
     };
     const onKeyDown = (e: KeyboardEvent) => {
+      const { syncOpen, exportOpen } = editorStore.getState();
+      if (syncOpen || exportOpen || isTextEditableTarget(e.target) || e.defaultPrevented) return;
       if (e.key === 'Alt') {
         e.preventDefault();
         setAltPressed(true);
       }
-      if (isTextEditableTarget(e.target)) return;
-      if (e.code === 'Space') {
+      if (e.key === 'Enter' && e.target instanceof HTMLButtonElement) return;
+      if (e.code === 'Space' || e.key === ' ') {
         e.preventDefault();
         spaceHeld.current = true;
         setSpacePanning(true);
@@ -70,7 +72,7 @@ export function useToolShortcuts(state: ShortcutState, actions: ShortcutActions)
         } else if (canvasTool === 'remove') {
           const step = ui.repairSize <= 12 ? 1 : ui.repairSize <= 30 ? 2 : 5;
           updateEditorUi({ repairSize: Math.max(1, Math.min(180, ui.repairSize + dir * step)) });
-        } else if (maskActive) {
+        } else if (maskActive && mask.armedTool === 'brush') {
           actions.onUpdateCustomMaskUi(p => ({
             ...p, brushRadius: Math.max(0.005, Math.min(0.15, p.brushRadius + dir * 0.005)),
           }), false);
@@ -86,7 +88,7 @@ export function useToolShortcuts(state: ShortcutState, actions: ShortcutActions)
           return;
         }
         if (maskActive) {
-          if (e.key === '{' || e.key === '}') {
+          if ((e.key === '{' || e.key === '}') && mask.armedTool !== 'none' && mask.armedTool !== 'semantic') {
             e.preventDefault();
             const dir = e.key === '}' ? 1 : -1;
             actions.onUpdateCustomMaskUi(p => ({
@@ -142,7 +144,7 @@ export function useToolShortcuts(state: ShortcutState, actions: ShortcutActions)
     };
     const onKeyUp = (e: KeyboardEvent) => {
       if (e.key === 'Alt') setAltPressed(false);
-      if (e.code === 'Space') releaseSpace();
+      if (e.code === 'Space' || e.key === ' ') releaseSpace();
       if (e.key === '\\') releaseCompare();
     };
     const onBlur = () => {

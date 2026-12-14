@@ -1,5 +1,4 @@
 import { useState } from 'react';
-import { Layers } from 'lucide-react';
 import { ActiveMaskBar } from '../../features/masks/ActiveMaskBar';
 import { CustomMaskEditor } from '../../features/masks/CustomMaskEditor';
 import { PeopleTargets, RegionTargets } from '../../features/masks/MaskTargets';
@@ -78,10 +77,11 @@ export function LocalMaskSection(props: LocalMaskSectionProps) {
       {customMaskUi.areaScope === 'custom' && (
         <CustomMaskEditor {...props} semantic={{ person, part, setPerson, setPart }} />
       )}
-      <ActiveMaskBar {...props} record={record} openLayers={openLayers} />
+      <ActiveMaskBar {...props} activeCustomSlots={customMaskUi.areaScope === 'custom' ? [] : activeCustomSlots} record={record} openLayers={openLayers} />
       {record !== null && (
         <LocalMaskAdjustPanel
           record={record}
+          name={record >= 102 ? customMaskUi.names[record - 102] : undefined}
           ltMask={ltMask}
           ltSemantic={ltSemantic}
           params={params}
@@ -95,12 +95,6 @@ export function LocalMaskSection(props: LocalMaskSectionProps) {
           onResetRecord={props.onResetLocalRecord}
         />
       )}
-      <div className="pt-1 flex justify-end">
-        <button type="button" onClick={openLayers} className="text-[11px] text-pm-text-2 hover:text-pm-text-1 flex items-center gap-1">
-          <Layers className="w-3.5 h-3.5" />
-          <span>打开蒙板列表</span>
-        </button>
-      </div>
     </div>
   );
 }

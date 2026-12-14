@@ -58,6 +58,7 @@ export const LocalMaskLayersView: React.FC<LocalMaskLayersViewProps> = React.mem
   const containerRef = useRef<HTMLDivElement | null>(null);
   const [editingSlot, setEditingSlot] = useState<number | null>(null);
   const [draftName, setDraftName] = useState('');
+  const atLimit = activeCustomSlots.length >= customMaskUi.active.length;
 
   useEffect(() => {
     if (!openMenu) return;
@@ -227,12 +228,14 @@ export const LocalMaskLayersView: React.FC<LocalMaskLayersViewProps> = React.mem
                 <div className="absolute right-1 top-8 w-36 rounded-lg bg-pm-surface-3 border border-pm-border-strong shadow-2xl py-1 z-50 text-[11px]">
                   <button
                     type="button"
+                    disabled={atLimit}
+                    title={atLimit ? '已达到 8 个蒙版上限' : undefined}
                     onClick={() => {
                       onPreviewAiMaskOverlay(null);
                       onConvertAiToCustom(rec);
                       setOpenMenu(null);
                     }}
-                    className="w-full px-3 py-1.5 text-left text-pm-text-1 hover:bg-pm-hover"
+                    className="w-full px-3 py-1.5 text-left text-pm-text-1 enabled:hover:bg-pm-hover disabled:opacity-40"
                   >
                     转为可编辑蒙版
                   </button>
@@ -276,6 +279,7 @@ export const LocalMaskLayersView: React.FC<LocalMaskLayersViewProps> = React.mem
                   <input
                     type="text"
                     value={draftName}
+                    aria-label="蒙版名称"
                     autoFocus
                     onChange={(e) => setDraftName(e.target.value)}
                     onKeyDown={(e) => {
@@ -297,7 +301,8 @@ export const LocalMaskLayersView: React.FC<LocalMaskLayersViewProps> = React.mem
               ) : (
                 <button
                   type="button"
-                  onDoubleClick={() => beginRename(slotIdx)}
+                  title={customMaskUi.names[slotIdx]}
+                  aria-pressed={isSelected}
                   onClick={() => {
                     onPreviewCustomMaskOverlay(null);
                     onUpdateCustomMaskUi(
@@ -312,11 +317,11 @@ export const LocalMaskLayersView: React.FC<LocalMaskLayersViewProps> = React.mem
                   }}
                   className="flex-1 text-left flex items-center gap-1.5 min-w-0"
                 >
-                  <span className="px-1 py-px text-[9px] rounded border border-pm-border-strong text-pm-text-2">
+                  <span className="shrink-0 px-1 py-px text-[9px] rounded border border-pm-border-strong text-pm-text-2">
                     自定义
                   </span>
                   <span className="truncate">{customMaskUi.names[slotIdx]}</span>
-                  <span className="text-[10px] text-pm-text-muted">({slot.components.length})</span>
+                  <span className="shrink-0 text-[10px] text-pm-text-2">({slot.components.length})</span>
                 </button>
               )}
 
@@ -373,21 +378,25 @@ export const LocalMaskLayersView: React.FC<LocalMaskLayersViewProps> = React.mem
                   </button>
                   <button
                     type="button"
+                    disabled={atLimit}
+                    title={atLimit ? '已达到 8 个蒙版上限' : undefined}
                     onClick={() => {
                       onDuplicateCustomSlot(slotIdx, false);
                       setOpenMenu(null);
                     }}
-                    className="w-full px-3 py-1.5 text-left text-pm-text-1 hover:bg-pm-hover"
+                    className="w-full px-3 py-1.5 text-left text-pm-text-1 enabled:hover:bg-pm-hover disabled:opacity-40"
                   >
                     复制蒙版图层
                   </button>
                   <button
                     type="button"
+                    disabled={atLimit}
+                    title={atLimit ? '已达到 8 个蒙版上限' : undefined}
                     onClick={() => {
                       onDuplicateCustomSlot(slotIdx, true);
                       setOpenMenu(null);
                     }}
-                    className="w-full px-3 py-1.5 text-left text-pm-text-1 hover:bg-pm-hover"
+                    className="w-full px-3 py-1.5 text-left text-pm-text-1 enabled:hover:bg-pm-hover disabled:opacity-40"
                   >
                     复制并反相蒙版
                   </button>

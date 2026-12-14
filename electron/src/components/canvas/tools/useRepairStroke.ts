@@ -16,29 +16,32 @@ export function useRepairStroke(
   altPressed: boolean,
   photoKey?: string | null,
 ) {
-  const [source, setSource] = useState<Point | null>(null);
+  const [stampSource, setStampSource] = useState<Point | null>(null);
+  const [patchSource, setPatchSource] = useState<Point | null>(null);
+  const source = ui.repairMode === 'stamp' ? stampSource : ui.repairMode === 'patch' ? patchSource : null;
   const [alignedOffset, setAlignedOffset] = useState<Point | null>(null);
   const [pickingSource, setPickingSource] = useState(false);
   const [drag, setDrag] = useState<RepairPath | null>(null);
   const radius = Math.max(0.0008, ui.repairSize / 1200);
   const feather = repairFeather(ui.repairDensity);
+  const strokeOpacity = Math.max(0.01, Math.min(1, ui.repairPressure / 100));
+  const blendMode = ui.repairMode === 'stamp' ? ui.repairBlendMode : 'normal';
   const canSample = ui.repairMode === 'stamp' || ui.repairMode === 'patch';
 
   useEffect(() => {
-    setSource(null);
-    setAlignedOffset(null);
-    setPickingSource(false);
-    setDrag(null);
+    setStampSource(null);
+    setPatchSource(null);
   }, [photoKey]);
 
   useEffect(() => {
-    if (!active || !ui.repairAligned) setAlignedOffset(null);
-    if (!active || !canSample) setPickingSource(false);
-  }, [active, ui.repairAligned, canSample]);
+    if (!ui.repairAligned) setAlignedOffset(null);
+  }, [ui.repairAligned]);
 
   useEffect(() => {
+    setPickingSource(false);
     setAlignedOffset(null);
-  }, [ui.repairMode]);
+    setDrag(null);
+  }, [active, ui.repairMode, photoKey]);
 
   const begin = (e: MouseEvent, point: Point) => {
     if (e.button === 2 && pickingSource) {
@@ -48,7 +51,8 @@ export function useRepairStroke(
     }
     if (e.button !== 0) return;
     if (canSample && (e.altKey || pickingSource || (ui.repairMode === 'stamp' && !source))) {
-      setSource(point);
+      if (ui.repairMode === 'stamp') setStampSource(point);
+      else setPatchSource(point);
       setAlignedOffset(null);
       setPickingSource(false);
       return;
@@ -71,10 +75,7 @@ export function useRepairStroke(
   const finish = () => {
     if (!drag) return;
     setDrag(null);
-    onRepairStroke({
-      ...drag, mode: ui.repairMode, blendMode: ui.repairBlendMode, radius, feather,
-      opacity: Math.max(0.05, ui.repairPressure / 100),
-    });
+    onRepairStroke({ ...drag, mode: ui.repairMode, blendMode, radius, feather, opacity: strokeOpacity });
   };
 
   const offset = useMemo<Point | null>(() => drag?.sourceOffset ?? (
@@ -91,8 +92,13 @@ export function useRepairStroke(
 
   return {
     begin, move, finish, drag, radius, feather, source, offset, clonePreview,
-    strokeOpacity: Math.max(0.05, ui.repairPressure / 100),
+    strokeOpacity, blendMode,
     pickingSource, setPickingSource, hasAlignedOffset: Boolean(alignedOffset),
     resetAligned: () => setAlignedOffset(null),
+    clearSource: () => {
+      setPatchSource(null);
+      setAlignedOffset(null);
+      setPickingSource(false);
+    },
   };
 }

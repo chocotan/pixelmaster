@@ -28,12 +28,14 @@ export function useViewportCanvas(layout: CanvasLayout, splitPos: number, cloneP
   }, []);
 
   const cropEditing = activeTab === 'crop';
+  const cpuClonePreview = glFailedRef.current ? clonePreview : null;
+  const glClonePreview = glFailedRef.current ? null : clonePreview;
   const dpr = typeof window !== 'undefined' ? window.devicePixelRatio || 1 : 1;
   const drawArgs = useMemo(() => ({
     hasRenderablePhoto, crop, cropEditing, compareMode, splitPos,
-    containerSize, computedImgRect, zoom, clonePreview,
+    containerSize, computedImgRect, zoom, clonePreview: glClonePreview,
   }), [hasRenderablePhoto, crop, cropEditing, compareMode, splitPos,
-    containerSize, computedImgRect, zoom, clonePreview, themeTick, dpr]);
+    containerSize, computedImgRect, zoom, glClonePreview, themeTick, dpr]);
   const drawArgsRef = useRef(drawArgs);
   drawArgsRef.current = drawArgs;
   const lastPaintedRef = useRef<{
@@ -145,5 +147,5 @@ export function useViewportCanvas(layout: CanvasLayout, splitPos: number, cloneP
     left: rect.left * physicalRatio, top: rect.top * physicalRatio,
     width: rect.width * physicalRatio, height: rect.height * physicalRatio,
   } : { left: 0, top: 0, ...logicalSize };
-  return { canvasRef, imageRect, showingCropPreview: Boolean(preview?.selection) };
+  return { canvasRef, imageRect, cpuClonePreview, showingCropPreview: Boolean(preview?.selection) };
 }

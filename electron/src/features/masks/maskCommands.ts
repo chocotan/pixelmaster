@@ -101,7 +101,7 @@ export function createMaskSlot(state: MaskState, armedTool: CustomMaskToolKind) 
   if (index < 0) return null;
   const name = `蒙版 ${index + 1}`;
   const ui = activateSlot({
-    ...state.ui, areaScope: 'custom', armedTool, overlay: true, layersViewOpen: false,
+    ...state.ui, areaScope: 'custom', armedTool, operation: 'add', overlay: true, layersViewOpen: false,
   }, index, name, emptySlot());
   const { params, localCurves } = clearSlotRecord(state, 102 + index);
   return { ui, params: selectRecord(params, ui), localCurves, historyLabel: `新建${name}` };

@@ -6,7 +6,7 @@ import {
   type CustomMaskUiState,
 } from '../../state/customMasks';
 import { strokePath } from './gestures/coordinates';
-import { hasMaskSlot, type MaskHandleKind, type MaskDragState } from './tools/useMaskGestures';
+import type { MaskHandleKind, MaskDragState } from './tools/useMaskGestures';
 
 interface LocalMaskOverlayProps {
   frameWidth: number;
@@ -39,13 +39,10 @@ export function LocalMaskOverlay({
   onStartMaskHandleDrag,
   onFlipLinearGradient,
 }: LocalMaskOverlayProps) {
-  const hasActiveCustomSlot = hasMaskSlot(customMaskUi) && customMaskUi.selectedSlot !== null &&
-    customMaskUi.active[customMaskUi.selectedSlot];
-  const currentSlot = hasActiveCustomSlot && customMaskUi.selectedSlot !== null
+  const currentSlot = handlesEnabled && customMaskUi.selectedSlot !== null
     ? customMaskUi.document.slots[customMaskUi.selectedSlot]
     : null;
-  const showHandles = handlesEnabled && Boolean(currentSlot?.visible);
-  if (!maskDrawArmed && !showHandles && !maskDrag) return null;
+  if (!maskDrawArmed && !currentSlot && !maskDrag) return null;
 
   const minEdge = Math.min(svgW, svgH);
   const displayScale = displayWidth > 0 ? displayWidth / Math.max(1, svgW) : 1;
@@ -63,6 +60,7 @@ export function LocalMaskOverlay({
       <g
         className={center ? 'pointer-events-auto cursor-move' : 'pointer-events-auto cursor-grab'}
         onMouseDown={(e) => {
+          if (e.button !== 0) return;
           e.stopPropagation();
           onStartMaskHandleDrag(idx, kind, e);
         }}
@@ -85,7 +83,7 @@ export function LocalMaskOverlay({
       viewBox={`0 0 ${svgW} ${svgH}`}
       className="absolute inset-0 w-full h-full pointer-events-none overflow-visible"
     >
-      {showHandles && currentSlot &&
+      {currentSlot &&
         currentSlot.components.map((comp, idx) => {
           const g = comp.geometry;
           if (g.kind === 'radial') {
@@ -200,6 +198,7 @@ export function LocalMaskOverlay({
                 <g
                   className="pointer-events-auto cursor-pointer"
                   onMouseDown={(e) => {
+                    if (e.button !== 0) return;
                     e.stopPropagation();
                     onFlipLinearGradient(idx);
                   }}
@@ -239,7 +238,7 @@ export function LocalMaskOverlay({
               ? 'rgba(56, 148, 255, 0.55)'
               : 'rgba(238, 43, 91, 0.58)'
           }
-          strokeWidth={Math.max(12 * px, customMaskUi.brushRadius * 2 * minEdge)}
+          strokeWidth={customMaskUi.brushRadius * 2 * minEdge}
           strokeLinecap="round"
           strokeLinejoin="round"
         />
@@ -298,9 +297,8 @@ export function LocalMaskOverlay({
         const cy = maskHover[1] * svgH;
         const outerR = Math.max(3.5 * px, customMaskUi.brushRadius * minEdge);
         const innerR = outerR * Math.max(0.08, 1 - customMaskUi.feather * 0.85);
-        const isSub = altPressed
-          ? customMaskUi.operation !== 'subtract'
-          : customMaskUi.operation === 'subtract';
+        const reverse = maskDrag?.altKey ?? altPressed;
+        const isSub = reverse ? customMaskUi.operation !== 'subtract' : customMaskUi.operation === 'subtract';
         const strokeCol = isSub ? '#38BDF8' : '#FFFFFF';
         return (
           <g>
@@ -345,7 +343,7 @@ export function LocalMaskOverlay({
                 textAnchor="middle"
                 dominantBaseline="central"
               >
-                {isSub ? '−' : '+'}
+                {isSub ? '−' : !reverse && customMaskUi.operation === 'intersect' ? '∩' : '+'}
               </text>
             ) : (
               <circle

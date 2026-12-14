@@ -34,11 +34,12 @@ export function useMaskPreview({
   const request = useCallback(async (ui: CustomMaskUiState, hover?: OverlayTarget | null) => {
     const seq = ++hoverPreviewSeqRef.current;
     const state = editorStore.getState();
+    if (state.canvasTool !== 'none') return;
     const sourcePath = selectActivePhoto(state)?.path;
     const params = state.params;
     const target = hover ?? (suppressedRef.current ? null : selectedTarget(ui));
     if (!target || !params || !sourcePath) {
-      if (state.canvasTool !== 'liquify') editorActions.setOverlayFrame(null);
+      editorActions.setOverlayFrame(null);
       return;
     }
 
@@ -46,7 +47,7 @@ export function useMaskPreview({
     // Color edits can reuse a projection, but a geometry round trip cannot.
     const isCurrent = () => {
       const current = editorStore.getState();
-      return seq === hoverPreviewSeqRef.current && version.photoEpoch === photoEpoch.current &&
+      return current.canvasTool === 'none' && seq === hoverPreviewSeqRef.current && version.photoEpoch === photoEpoch.current &&
         version.geometryRevision === getOverlayVersion().geometryRevision &&
         selectActivePhoto(current)?.path === sourcePath && current.params !== null &&
         !geometryChanged(params, current.params);
@@ -70,17 +71,12 @@ export function useMaskPreview({
 
   useEffect(() => {
     const localActive = tab === 'adjust' && adjustSubMode === 'local' && canvasTool === 'none';
-    if (!localActive) {
-      if (canvasTool !== 'liquify' && editorStore.getState().overlayFrame !== null) {
-        hoverPreviewSeqRef.current += 1;
-        editorActions.setOverlayFrame(null);
-      }
+    if (localActive && customMaskUi.overlay && !suppressedRef.current) {
+      void request(customMaskUi);
       return;
     }
-    if (customMaskUi.overlay && !suppressedRef.current) {
-      void request(customMaskUi);
-    } else if (!customMaskUi.overlay && editorStore.getState().overlayFrame !== null) {
-      hoverPreviewSeqRef.current += 1;
+    hoverPreviewSeqRef.current += 1;
+    if (canvasTool !== 'liquify' && editorStore.getState().overlayFrame !== null) {
       editorActions.setOverlayFrame(null);
     }
   }, [
@@ -93,6 +89,7 @@ export function useMaskPreview({
     customMaskUi.document,
     customMaskUi.overlay,
     customMaskUi.areaScope,
+    customMaskUi.layersViewOpen,
     customMaskUi.selectedSlot,
     customMaskUi.otherTarget,
     customMaskUi.personSlot,
@@ -108,10 +105,8 @@ export function useMaskPreview({
     const s = editorStore.getState();
     if (s.canvasTool === 'liquify') return;
     if (suppressed) {
-      if (s.overlayFrame !== null) {
-        hoverPreviewSeqRef.current += 1;
-        editorActions.setOverlayFrame(null);
-      }
+      hoverPreviewSeqRef.current += 1;
+      if (s.overlayFrame !== null) editorActions.setOverlayFrame(null);
     } else if (s.tab === 'adjust' && s.adjustSubMode === 'local' && s.customMaskUi.overlay) {
       void request(s.customMaskUi);
     }
@@ -128,13 +123,10 @@ export function useMaskPreview({
 
   const handleToggleMaskOverlay = useCallback((overlay: boolean) => {
     suppressedRef.current = false;
-    const ui = { ...editorStore.getState().customMaskUi, overlay };
-    editorActions.setCustomMaskUi(ui);
-    void request(ui);
-  }, [request]);
+    editorActions.setCustomMaskUi(ui => ({ ...ui, overlay }));
+  }, []);
 
   return {
-    refreshOverlay: request,
     setOverlaySuppressed,
     handlePreviewAiMaskOverlay,
     handlePreviewCustomMaskOverlay,

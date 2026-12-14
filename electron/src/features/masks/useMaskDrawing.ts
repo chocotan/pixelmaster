@@ -62,7 +62,7 @@ export function useMaskDrawing(
       ...ui.document.slots[slot].components,
       ...geometries.map((geometry) => ({ operation: operation ?? ui.operation, geometry })),
     ];
-    edit({ ui: { ...patchSlot(ui, slot, { components }), overlay: true, ...patch }, historyLabel });
+    edit({ ui: { ...patchSlot(ui, slot, { components }), ...patch }, historyLabel });
   }, [edit, runAiRef]);
 
   const handleCommitCanvasMaskGeometries = useCallback((
@@ -80,7 +80,8 @@ export function useMaskDrawing(
     const epoch = photoEpoch.current;
     const sample = await nativeClient.pickCustomMaskSample(nx, ny, params).catch(() => null);
     const ui = editorStore.getState().customMaskUi;
-    if (epoch !== photoEpoch.current || ui.selectedSlot !== selectedSlot || ui.armedTool !== armedTool) return;
+    if (epoch !== photoEpoch.current || ui.selectedSlot !== selectedSlot || ui.armedTool !== armedTool ||
+        ui.layersViewOpen || !ui.document.slots[selectedSlot].visible || editorStore.getState().canvasTool !== 'none') return;
     const rgb: [number, number, number] = sample
       ? [sample[0], sample[1], sample[2]]
       : sampleFrame(afterFrame, nx, ny);
@@ -91,11 +92,11 @@ export function useMaskDrawing(
       const lower = Math.max(0, Math.min(0.95, luma - span * 0.5));
       const upper = Math.min(1, Math.max(lower + 0.04, luma + span * 0.5));
       append(selectedSlot, [{ kind: 'luminance-range', lower, upper, feather, density }],
-        ui.operation, { lumLower: lower, lumUpper: upper, pickedRgb: rgb }, '吸取亮度范围');
+        ui.operation, { lumLower: lower, lumUpper: upper }, '吸取亮度范围');
     } else {
       append(selectedSlot, [{
         kind: 'color-range', colorSpace: 'linear-srgb', rgb, tolerance: ui.colorTolerance, feather, density,
-      }], ui.operation, { pickedRgb: rgb }, '吸取颜色范围');
+      }], ui.operation, undefined, '吸取颜色范围');
     }
   }, [afterFrame, append, photoEpoch]);
 

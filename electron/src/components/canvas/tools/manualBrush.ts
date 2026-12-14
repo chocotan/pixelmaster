@@ -13,5 +13,5 @@ export function liquifyMode(tool: LiquifyMode, alt: boolean) {
 }
 
 export function repairFeather(density: number) {
-  return Math.max(0.05, 1 - density / 100);
+  return Math.max(0, 1 - density / 100);
 }

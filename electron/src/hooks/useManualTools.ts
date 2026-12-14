@@ -48,6 +48,11 @@ export function useManualTools(options: UseManualToolsOptions) {
     const state = editorStore.getState();
     if (sourceChangingRef.current || (nextTool !== 'none' && !selectActivePhoto(state))) return;
     const prevTool = state.canvasTool;
+    if (nextTool !== 'none' && prevTool === 'none') {
+      if (state.adjustSubMode === 'local') editorActions.setAdjustSubMode('full');
+      if (state.pointPicking) editorActions.setPointPicking(false);
+      editorActions.setOverlayFrame(null);
+    }
     editorActions.setCanvasTool(nextTool);
     onLiquifyToolChange(prevTool, nextTool);
     if (nextTool === 'remove' && prevTool !== 'remove') refreshRepairStatus();

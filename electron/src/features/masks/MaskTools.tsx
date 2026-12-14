@@ -28,7 +28,7 @@ export function ToolPicker({ selected, onSelect, disabled }: {
           disabled={disabled}
           aria-pressed={selected === undefined ? undefined : selected === id}
           onClick={() => onSelect(selected === id ? 'none' : id)}
-          className={`rounded text-[10px] border flex items-center justify-center gap-1 transition ${
+          className={`min-h-7 rounded text-[11px] border flex items-center justify-center gap-1 transition-colors ${
             selected === undefined
               ? 'py-1.5 px-1 bg-pm-surface-2 hover:bg-pm-surface-3 disabled:opacity-40 border-pm-border text-pm-text-2 hover:text-pm-text-1'
               : selected === id
@@ -44,13 +44,10 @@ export function ToolPicker({ selected, onSelect, disabled }: {
   );
 }
 
-function ColorSample({ components, pickedRgb }: {
-  components: CustomMaskComponent[];
-  pickedRgb?: [number, number, number] | null;
-}) {
+function ColorSample({ components }: { components: CustomMaskComponent[] }) {
   const latest = [...components].reverse().find((c) => c.geometry.kind === 'color-range')?.geometry;
-  const swatchRgb = pickedRgb ?? (latest?.kind === 'color-range' ? latest.rgb : null);
-  if (!swatchRgb) return null;
+  if (latest?.kind !== 'color-range') return null;
+  const swatchRgb = latest.rgb;
   return (
     <div className="flex items-center justify-between text-[10px] text-pm-text-2 px-1 py-0.5 rounded bg-pm-surface-2 border border-pm-border">
       <span>已取样目标色</span>
@@ -80,7 +77,7 @@ type ToolProps = Pick<MaskPanelProps, 'customMaskUi' | 'onUpdateCustomMaskUi' | 
 };
 
 export function MaskTools({ customMaskUi, selectedSlot, semantic, onUpdateCustomMaskUi, onCommitDirectGeometry }: ToolProps) {
-  const { armedTool, feather, density, brushRadius, colorTolerance, pickedRgb } = customMaskUi;
+  const { armedTool, feather, density, brushRadius, colorTolerance } = customMaskUi;
   const draw = armedTool === 'brush' || armedTool === 'linear' || armedTool === 'radial';
   const range = armedTool === 'luminance-range' || armedTool === 'color-range';
   return (
@@ -96,8 +93,9 @@ export function MaskTools({ customMaskUi, selectedSlot, semantic, onUpdateCustom
           <button
             key={item.op}
             type="button"
+            aria-pressed={customMaskUi.operation === item.op}
             onClick={() => onUpdateCustomMaskUi((p) => ({ ...p, operation: item.op }), false)}
-            className={`py-1 rounded text-[10px] border transition ${
+            className={`min-h-7 rounded text-[11px] border transition-colors ${
               customMaskUi.operation === item.op
                 ? 'border-pm-accent bg-pm-accent-soft text-pm-accent font-medium'
                 : 'border-pm-border bg-pm-surface-2 text-pm-text-3 hover:text-pm-text-1'
@@ -109,13 +107,7 @@ export function MaskTools({ customMaskUi, selectedSlot, semantic, onUpdateCustom
       </div>
       <ToolPicker
         selected={armedTool}
-        onSelect={(tool) =>
-          onUpdateCustomMaskUi(
-            (p) => ({ ...p, armedTool: tool, overlay: tool !== 'none' ? true : p.overlay }),
-            false,
-            false,
-          )
-        }
+        onSelect={(tool) => onUpdateCustomMaskUi((p) => ({ ...p, armedTool: tool }), false, false)}
       />
       {(draw || range) && (
         <div className={`pt-1 border-t border-pm-border ${draw ? 'space-y-0.5' : 'space-y-1'}`}>
@@ -161,35 +153,31 @@ export function MaskTools({ customMaskUi, selectedSlot, semantic, onUpdateCustom
           )}
           {armedTool === 'color-range' && (
             <>
-              <ColorSample components={customMaskUi.document.slots[selectedSlot].components} pickedRgb={pickedRgb} />
+              <ColorSample components={customMaskUi.document.slots[selectedSlot].components} />
               <ResetSlider
-                label="颜色容差" value={Math.round(colorTolerance * 100)} min={1} max={100} step={1} defaultValue={25}
+                label="颜色容差" unit="%" value={Math.round(colorTolerance * 100)} min={1} max={100} step={1} defaultValue={25}
                 onChange={(v) => onUpdateCustomMaskUi((p) => ({ ...p, colorTolerance: v / 100 }), false, false)}
               />
             </>
           )}
           <ResetSlider
-            label="羽化" value={Math.round(feather * 100)} min={0} max={100} step={1} defaultValue={50}
+            label="羽化" unit="%" value={Math.round(feather * 100)} min={0} max={100} step={1} defaultValue={50}
             onChange={(v) => onUpdateCustomMaskUi((p) => ({ ...p, feather: v / 100 }), false, false)}
           />
+          <ResetSlider
+            label="密度" unit="%" value={Math.round(density * 100)} min={1} max={100} step={1} defaultValue={100}
+            onChange={(v) => onUpdateCustomMaskUi((p) => ({ ...p, density: v / 100 }), false, false)}
+          />
           {draw && (
-            <>
-              <ResetSlider
-                label="密度" value={Math.round(density * 100)} min={1} max={100} step={1} defaultValue={100}
-                onChange={(v) => onUpdateCustomMaskUi((p) => ({ ...p, density: v / 100 }), false, false)}
-              />
-              <div className="text-[10px] text-pm-text-muted">
-                {armedTool === 'brush' ? '在左侧照片画布上涂抹以添加画笔区域'
-                  : armedTool === 'linear' ? '在左侧照片上按住拖拽绘制线性渐变'
-                    : '在左侧照片上按住拖拽绘制椭圆径向蒙版'}
-              </div>
-            </>
+            <p className="text-[11px] text-pm-text-2 leading-relaxed">
+              {armedTool === 'brush' ? '在照片上涂抹，按 [ / ] 调节大小。'
+                : armedTool === 'linear' ? '在照片上拖出线性渐变。' : '从中心向外拖出椭圆选区。'}
+              按 Esc 取消，按住空格平移。
+            </p>
           )}
           {armedTool === 'luminance-range' && (
             <>
-              <div className="text-[10px] text-pm-accent">
-                点击左侧照片吸取目标亮度范围，或滑块微调后添加
-              </div>
+              <p className="text-[11px] text-pm-text-2">点击照片直接添加亮度范围，或设置上下限后手动添加。</p>
               <button
                 type="button"
                 onClick={() =>
@@ -208,7 +196,7 @@ export function MaskTools({ customMaskUi, selectedSlot, semantic, onUpdateCustom
             </>
           )}
           {armedTool === 'color-range' && (
-            <div className="text-[10px] text-pm-accent">点击左侧照片画布吸取线性目标颜色范围</div>
+            <p className="text-[11px] text-pm-text-2">设置容差后，点击照片取色并添加颜色范围。</p>
           )}
         </div>
       )}
@@ -216,6 +204,7 @@ export function MaskTools({ customMaskUi, selectedSlot, semantic, onUpdateCustom
         <div className="pt-1 border-t border-pm-border space-y-1.5">
           <div className="grid grid-cols-2 gap-1.5">
             <select
+              aria-label="语义目标"
               value={semantic.person}
               onChange={(e) => semantic.setPerson(Number.parseInt(e.target.value, 10))}
               className="h-7 bg-pm-surface-2 border border-pm-border rounded px-1.5 text-[11px] text-pm-text-1 outline-none"
@@ -228,6 +217,7 @@ export function MaskTools({ customMaskUi, selectedSlot, semantic, onUpdateCustom
               <option value={5}>人物 4</option>
             </select>
             <select
+              aria-label="语义区域"
               value={semantic.person === 1 ? 11 : semantic.part}
               disabled={semantic.person === 1}
               onChange={(e) => semantic.setPart(Number.parseInt(e.target.value, 10))}

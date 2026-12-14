@@ -26,6 +26,8 @@ function MaskChip({ active, label, custom, preview, select, remove }: {
     >
       <button
         type="button"
+        aria-pressed={active}
+        title={label}
         onClick={select}
         className={`px-2 py-0.5 truncate ${custom ? 'max-w-[110px]' : 'max-w-[130px]'}`}
       >
@@ -53,7 +55,7 @@ export function ActiveMaskBar({
   return (
     <div className="pt-2 border-t border-pm-border space-y-1.5">
       <div className="flex items-center justify-between text-[10px] text-pm-text-3">
-        <span>已添加蒙版 ({total})</span>
+        <span>{customMaskUi.areaScope === 'custom' ? '已添加 AI 蒙版' : '已添加蒙版'} ({total})</span>
         <button type="button" onClick={openLayers} className="text-pm-text-2 hover:text-white flex items-center gap-1">
           <Layers className="w-3 h-3" />
           <span>管理列表</span>

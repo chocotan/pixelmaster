@@ -2,7 +2,7 @@ import { useEffect, useRef, useState, type MouseEvent, type RefObject } from 're
 import {
   displayBrushRadiusToSource, displayLinearToSource, displayRadialToSource, displayStrokePointsToSource,
   sourceLinearToDisplay, sourceRadialToDisplay, splitBrushGeometryChunks,
-  type CustomMaskGeometry, type CustomMaskUiState,
+  type CustomMaskComponent, type CustomMaskGeometry, type CustomMaskUiState,
 } from '../../../state/customMasks';
 import { useEditorStore } from '../../../store/editorStore';
 import { displayNormToSourceNorm, type PixelSize } from '../../../viewport/viewMath';
@@ -25,11 +25,6 @@ export type MaskDragState =
   | { kind: 'radial'; center: Point; edge: Point; altKey?: boolean }
   | null;
 
-export function hasMaskSlot(ui: CustomMaskUiState) {
-  return (ui.areaScope === 'custom' || (ui.areaScope === 'other' && ui.otherTarget !== 'bg')) &&
-    ui.selectedSlot !== null;
-}
-
 export function useMaskGestures(
   { crop, onCommitMaskGeometries, onUpdateCustomComponent, onMaskColorPick, onUpdateCustomMaskUi }:
     Pick<CanvasViewportProps, 'crop' | 'onCommitMaskGeometries' | 'onUpdateCustomComponent' | 'onMaskColorPick' | 'onUpdateCustomMaskUi'>,
@@ -38,8 +33,10 @@ export function useMaskGestures(
   size: PixelSize,
   imageBoxRef: RefObject<HTMLDivElement | null>,
 ) {
-  const active = enabled && hasMaskSlot(customMaskUi);
-  const armed = active && customMaskUi.armedTool !== 'none';
+  const { selectedSlot, armedTool, overlay } = customMaskUi;
+  const active = enabled && !customMaskUi.layersViewOpen && customMaskUi.areaScope === 'custom' &&
+    selectedSlot !== null && customMaskUi.active[selectedSlot] && customMaskUi.document.slots[selectedSlot].visible;
+  const armed = active && armedTool !== 'none' && armedTool !== 'semantic';
   const sourceSize = { width: Math.max(1, size.width), height: Math.max(1, size.height) };
   const [maskHover, setMaskHover] = useState<Point | null>(null);
   const [maskDrag, setMaskDrag] = useState<MaskDragState>(null);
@@ -55,14 +52,8 @@ export function useMaskGestures(
     const timer = window.setTimeout(() => setPendingMaskDrag(null), 1500);
     return () => window.clearTimeout(timer);
   }, [overlayFrame, pendingMaskDrag]);
-  useEffect(() => {
-    if (!active) {
-      setMaskDrag(null);
-      setPendingMaskDrag(null);
-      setMaskHover(null);
-    }
-  }, [active]);
   const [maskHandleDrag, setMaskHandleDrag] = useState<{
+    original: CustomMaskComponent;
     slotIdx: number;
     compIdx: number;
     handle: MaskHandleKind;
@@ -70,6 +61,13 @@ export function useMaskGestures(
     midEndDisp?: Point;
     midOriginDisp?: Point;
   } | null>(null);
+
+  useEffect(() => {
+    setMaskDrag(null);
+    setMaskHandleDrag(null);
+    setPendingMaskDrag(null);
+    setMaskHover(null);
+  }, [active, selectedSlot, armedTool]);
 
   const begin = (point: Point, altKey: boolean) => {
     switch (customMaskUi.armedTool) {
@@ -173,7 +171,7 @@ export function useMaskGestures(
     return [{ kind: 'radial', center, radii, feather, density }];
   };
 
-  const finish = (pointer?: ImagePointer | null, altKey = false) => {
+  const finish = (pointer?: ImagePointer | null) => {
     if (maskHandleDrag) {
       const { slotIdx, compIdx } = maskHandleDrag;
       if (pointer) applyMaskHandleDragUpdate(...pointer.point, true);
@@ -182,13 +180,13 @@ export function useMaskGestures(
     }
     if (!pointer) setMaskHover(null);
     if (!maskDrag) return;
-    const operation = maskDrag.altKey || altKey
+    const operation = maskDrag.altKey
       ? customMaskUi.operation === 'subtract' ? 'add' : 'subtract'
       : undefined;
     const result = geometries(maskDrag);
     if (result.length) {
       pendingOverlayAtCommitRef.current = overlayFrame;
-      setPendingMaskDrag(maskDrag);
+      if (overlay) setPendingMaskDrag(maskDrag);
       onCommitMaskGeometries(result, operation);
     }
     setMaskDrag(null);
@@ -208,6 +206,7 @@ export function useMaskGestures(
     if (handle === 'linear-mid' && comp.geometry.kind === 'linear') {
       const disp = sourceLinearToDisplay(comp.geometry.start, comp.geometry.end, sourceSize, crop);
       setMaskHandleDrag({
+        original: comp,
         slotIdx,
         compIdx,
         handle,
@@ -216,7 +215,7 @@ export function useMaskGestures(
         midOriginDisp: pointer.point,
       });
     } else {
-      setMaskHandleDrag({ slotIdx, compIdx, handle });
+      setMaskHandleDrag({ original: comp, slotIdx, compIdx, handle });
     }
   };
 
@@ -242,12 +241,15 @@ export function useMaskGestures(
   };
 
   const escape = () => {
-    if (maskHandleDrag) setMaskHandleDrag(null);
-    else if (maskDrag) setMaskDrag(null);
-    else if (armed) onUpdateCustomMaskUi(p => ({ ...p, armedTool: 'none' }), false, false);
+    if (maskHandleDrag) {
+      const { slotIdx, compIdx, original } = maskHandleDrag;
+      onUpdateCustomComponent(slotIdx, compIdx, () => original, false);
+      setMaskHandleDrag(null);
+    } else if (maskDrag) setMaskDrag(null);
+    else if (armedTool !== 'none') onUpdateCustomMaskUi(p => ({ ...p, armedTool: 'none' }), false, false);
   };
   return { active, armed, dragging: Boolean(maskHandleDrag || maskDrag), begin, move, finish, escape,
     clearHover: () => setMaskHover(null),
-    maskHover, maskDrag: maskDrag ?? pendingMaskDrag,
+    maskHover, maskDrag: maskDrag ?? (overlay ? pendingMaskDrag : null),
     handleStartMaskHandleDrag, handleFlipLinearGradient };
 }

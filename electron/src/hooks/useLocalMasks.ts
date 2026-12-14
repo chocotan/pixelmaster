@@ -52,8 +52,8 @@ function isIdentityCurveBank(bank: CurveBank): boolean {
 
 export function useLocalMasks(options: UseLocalMasksOptions) {
   const { runAiRef, commitState } = options;
-  const { refreshOverlay, setOverlaySuppressed, ...preview } = useMaskPreview(options);
-  const edit = useMaskEdits(options, refreshOverlay);
+  const { setOverlaySuppressed, ...preview } = useMaskPreview(options);
+  const edit = useMaskEdits(options);
   const drawing = useMaskDrawing(options, edit);
 
   const run = useCallback((command: (state: MaskState) => MaskEdit | null) => {
@@ -176,14 +176,13 @@ export function useLocalMasks(options: UseLocalMasksOptions) {
       if (mode === 'full') {
         const next = { ...ui, overlay: false, armedTool: 'none' as const, layersViewOpen: false };
         edit({ ui: next, commit: false });
-        if (!ui.overlay) refreshOverlay(next);
         return;
       }
       const s = editorStore.getState();
       if (s.params) editorActions.setParams(selectRecord(s.params, ui));
       if (selectActivePhoto(s) && !s.aiSummary && !s.aiBusy) void runAiRef.current?.();
     },
-  }), [commitState, edit, refreshOverlay, run, runAiRef, setOverlaySuppressed]);
+  }), [commitState, edit, run, runAiRef, setOverlaySuppressed]);
 
   return { ...preview, ...drawing, ...commands };
 }

@@ -219,7 +219,10 @@ export const RightInspector: React.FC<RightInspectorProps> = React.memo(({
   const editorUi = useEditorStore((s) => s.editorUi);
   const repairStatus = useEditorStore((s) => s.repairStatus);
   const onUpdateEditorUi = editorActions.updateEditorUi;
-  const onTogglePointPicking = () => editorActions.setPointPicking((p) => !p);
+  const onTogglePointPicking = () => {
+    if (!pointPicking) onCanvasToolChange?.('none');
+    editorActions.setPointPicking((p) => !p);
+  };
   const onActivateRepairTool = () => {
     if (onCanvasToolChange) onCanvasToolChange('remove');
     else editorActions.setCanvasTool('remove');
@@ -253,7 +256,13 @@ export const RightInspector: React.FC<RightInspectorProps> = React.memo(({
                 dcpDirs={dcpDirs}
                 dcpBusy={dcpBusy}
                 editorUi={editorUi}
-                onSubModeChange={onAdjustSubModeChange}
+                onSubModeChange={(mode) => {
+                  if (mode === 'local') {
+                    onCanvasToolChange?.('none');
+                    editorActions.setPointPicking(false);
+                  }
+                  onAdjustSubModeChange(mode);
+                }}
                 onRunAiAnalysis={onRunAiAnalysis}
                 onPreviewAiMaskOverlay={onPreviewAiMaskOverlay}
                 onPreviewCustomMaskOverlay={onPreviewCustomMaskOverlay}
