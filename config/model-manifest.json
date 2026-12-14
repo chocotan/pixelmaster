@@ -134,13 +134,13 @@
    "required": true,
    "source": {
     "project": "PixelMaster FaceParsing-SegNeXt (基于开源 SegNeXt)",
-    "revision": "checkpoint-c56bcfd70876c257-state-dict-f0161264f47ed495",
-    "url": "https://github.com/Visual-Attention-Network/SegNeXt",
+    "revision": "checkpoint-c56bcfd70876c257-state-dict-f0161264f47ed495-fp16fold",
+    "url": "https://huggingface.co/chocotan2026/pixelmaster/resolve/main/models/custom/face_parsing_segnext22.onnx",
     "upstream": "https://github.com/Visual-Attention-Network/SegNeXt"
    },
    "artifact": {
-    "bytes": 110638153,
-    "sha256": "03400e4e3266df56c8f1ab6eca2bce90965b8d553f651999415f0072b2684eab"
+    "bytes": 55887808,
+    "sha256": "9573db10bfb82aa998a2fcc5409b7c669f3654d48b3f04f6d99e9a71ba158ae6"
    },
    "compliance": {
     "codeLicense": "Apache-2.0",
@@ -196,14 +196,14 @@
    "task": "AI 去杂物 / 去路人局部背景重建（Big-LaMa 512x512 FP32）",
    "required": false,
    "source": {
-    "project": "advimman/lama (Big-LaMa ONNX)",
-    "revision": "main",
-    "url": "https://huggingface.co/Carve/LaMa-ONNX/resolve/main/lama_fp32.onnx",
+    "project": "advimman/lama (Big-LaMa ONNX, FP16-folded weights)",
+    "revision": "main-fp16fold",
+    "url": "https://huggingface.co/chocotan2026/pixelmaster/resolve/main/models/pretrained/inpaint/lama_fp32_512.onnx",
     "upstream": "https://github.com/advimman/lama"
    },
    "artifact": {
-    "bytes": 208044816,
-    "sha256": "1faef5301d78db7dda502fe59966957ec4b79dd64e16f03ed96913c7a4eb68d6"
+    "bytes": 106286530,
+    "sha256": "e21349aa4d8e20d75439bb6724cd1eb90cba984ada29f1f31dc0b4a4f4913c29"
    },
    "compliance": {
     "codeLicense": "Apache-2.0",
@@ -225,14 +225,14 @@
    "task": "AI 点选/框选精准抠边图像编码器（SAM 2 Hiera-Tiny）",
    "required": false,
    "source": {
-    "project": "facebookresearch/sam2 (onnx-community/sam2-hiera-tiny)",
-    "revision": "main",
-    "url": "https://huggingface.co/onnx-community/sam2-hiera-tiny/resolve/main/onnx/vision_encoder.onnx",
+    "project": "facebookresearch/sam2 (onnx-community/sam2-hiera-tiny, FP16-folded weights)",
+    "revision": "main-fp16fold",
+    "url": "https://huggingface.co/chocotan2026/pixelmaster/resolve/main/models/pretrained/inpaint/sam2_hiera_tiny_encoder.onnx",
     "upstream": "https://github.com/facebookresearch/sam2"
    },
    "artifact": {
-    "bytes": 134261339,
-    "sha256": "fecccb8e954751e63020123f554951c15ca5bff6351b2c7c5a16967062ee53dd"
+    "bytes": 67342977,
+    "sha256": "3015d93793c67039cbe47fce7bf830eed1e65fe61b70f3bd800c22ffdbce4827"
    },
    "compliance": {
     "codeLicense": "Apache-2.0",
@@ -255,14 +255,14 @@
    "task": "AI 点选/框选精准抠边提示解码器（SAM 2 Hiera-Tiny）",
    "required": false,
    "source": {
-    "project": "facebookresearch/sam2 (onnx-community/sam2-hiera-tiny)",
-    "revision": "main",
-    "url": "https://huggingface.co/onnx-community/sam2-hiera-tiny/resolve/main/onnx/prompt_encoder_mask_decoder.onnx",
+    "project": "facebookresearch/sam2 (onnx-community/sam2-hiera-tiny, FP16-folded weights)",
+    "revision": "main-fp16fold",
+    "url": "https://huggingface.co/chocotan2026/pixelmaster/resolve/main/models/pretrained/inpaint/sam2_hiera_tiny_decoder.onnx",
     "upstream": "https://github.com/facebookresearch/sam2"
    },
    "artifact": {
-    "bytes": 20657357,
-    "sha256": "ca28fac6340e2429cb6412690bfac68b8c1a98b828ef611ab252a25827eb325c"
+    "bytes": 12575602,
+    "sha256": "437636f832f17f7a6cdf790f201fc4a49622246fed5ac79f60830f1175c74d40"
    },
    "compliance": {
     "codeLicense": "Apache-2.0",
@@ -285,14 +285,14 @@
    "task": "单目相对景深估计（用于一键去路人区分前景主角与背景路人）",
    "required": false,
    "source": {
-    "project": "DepthAnything/Depth-Anything-V2 (Small ONNX)",
-    "revision": "main",
-    "url": "https://huggingface.co/onnx-community/depth-anything-v2-small/resolve/main/onnx/model.onnx",
+    "project": "DepthAnything/Depth-Anything-V2 (Small ONNX, INT8-folded weights)",
+    "revision": "main-int8fold",
+    "url": "https://huggingface.co/chocotan2026/pixelmaster/resolve/main/models/pretrained/depth/depth_anything_v2_small.onnx",
     "upstream": "https://github.com/DepthAnything/Depth-Anything-V2"
    },
    "artifact": {
-    "bytes": 99060839,
-    "sha256": "afb6a5c28f3b6bf1618c6e43f02073ef9dfdc70e937502d51603e57b0a1df10c"
+    "bytes": 26984077,
+    "sha256": "8494674c18cedca7ec60daeb4ac1148b85b9e71782c9ff6c9c8bd7f6ce0725a4"
    },
    "compliance": {
     "codeLicense": "Apache-2.0",
@@ -379,8 +379,8 @@
     "upstream": "https://github.com/chocotan/pixelmaster"
    },
    "artifact": {
-    "bytes": 111383368,
-    "sha256": "bacaedf5bbac24c547df0171d7b6089984291ef9c0d02c138b2daf73c82d8539"
+    "bytes": 28371591,
+    "sha256": "817ddda550717a0acb8204310c0cc9604c28e529828b08f205e80f02d88c73df"
    },
    "compliance": {
     "codeLicense": "GPL-3.0-or-later (PixelMaster source)",
@@ -408,8 +408,8 @@
     "upstream": "https://github.com/chocotan/pixelmaster"
    },
    "artifact": {
-    "bytes": 133473427,
-    "sha256": "b7ceae80ebfda22a6ac182997675a876cb125e7c6618a32e79bc1e3c619c4dde"
+    "bytes": 33962789,
+    "sha256": "e3cb61d631406f95c7f7c284cf9b71a6813ecb219fba59a2bdfd21ed347423e4"
    },
    "compliance": {
     "codeLicense": "GPL-3.0-or-later (PixelMaster source)",
@@ -440,8 +440,8 @@
     "upstream": "https://github.com/chocotan/pixelmaster"
    },
    "artifact": {
-    "bytes": 120136586,
-    "sha256": "7ce0b80a9e3f54f998cd0e3e4d2743a18da485c8fb072a199ed31540adae00a2"
+    "bytes": 30563719,
+    "sha256": "3b2c8c6b574312513f4e323ff0ba9552019bf5a11e938255493301b12b57c2a9"
    },
    "compliance": {
     "codeLicense": "GPL-3.0-or-later (PixelMaster source)",

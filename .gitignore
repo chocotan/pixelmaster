@@ -71,6 +71,7 @@ tests/visual-artifacts/
 !/ml/scripts/prepare_face_parsing_22.py
 !/ml/scripts/prepare_body_shaping_sources.py
 !/ml/scripts/test_prepare_body_shaping_sources.py
+!/ml/scripts/quantize_models.py
 
 !/ml/config/
 /ml/config/*
