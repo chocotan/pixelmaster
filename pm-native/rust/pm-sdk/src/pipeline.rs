@@ -1,0 +1,468 @@
+use super::*;
+#[cfg(feature = "wgpu-backend")]
+#[path = "raw_owned/mod.rs"]
+pub(crate) mod raw_owned;
+
+pub(crate) fn uses_wgpu_backend(session: &Session) -> bool {
+    session.engine.as_ref().is_some_and(|engine| engine.backend_identity().backend.starts_with("wgpu-"))
+}
+
+/// WGPU receives native controls only; the SDK composes model stages and overlays separately.
+pub(crate) fn backend_params(session: &Session, params: &AdjustParams) -> AdjustParams {
+    if !cfg!(feature = "wgpu-backend") || !uses_wgpu_backend(session) {
+        return *params;
+    }
+    let d = AdjustParams::default();
+    let params = retouch::without_retouch_model_params(*params, false, false, false, false);
+    AdjustParams {
+        hair_color_preset: d.hair_color_preset, hair_color_amount: d.hair_color_amount,
+        eyelight_preset: d.eyelight_preset, eyelight_amount: d.eyelight_amount,
+        eyelight_left: d.eyelight_left, eyelight_right: d.eyelight_right,
+        eyelight_rotation: d.eyelight_rotation, eyelight_offset_x: d.eyelight_offset_x,
+        eyelight_offset_y: d.eyelight_offset_y, eyelight_flip: d.eyelight_flip,
+        skin_picker_amount: d.skin_picker_amount, skin_picker_r: d.skin_picker_r,
+        skin_picker_g: d.skin_picker_g, skin_picker_b: d.skin_picker_b,
+        makeup_lip_color: d.makeup_lip_color, makeup_lip_amount: d.makeup_lip_amount,
+        makeup_blush_color: d.makeup_blush_color, makeup_blush_amount: d.makeup_blush_amount,
+        makeup_contact_preset: d.makeup_contact_preset, makeup_contact_amount: d.makeup_contact_amount,
+        makeup_theme: d.makeup_theme, makeup_theme_amount: d.makeup_theme_amount,
+        ..params
+    }
+}
+
+pub(crate) fn ensure_denoise_prepared(
+    guard: &mut Session,
+    params: &AdjustParams,
+) -> anyhow::Result<()> {
+    #[cfg(feature = "wgpu-backend")]
+    let retained = guard.sync.raw_owned.has_source();
+    #[cfg(not(feature = "wgpu-backend"))]
+    let retained = false;
+    if params.ai_denoise_amount <= 0.0 && !retained {
+        return ensure_denoise_prepared_inner(guard, params);
+    }
+    let scope = pm_render_contract::raw_timing::RawRequestScope::start();
+    let result = ensure_denoise_prepared_inner(guard, params);
+    let timing = scope.finish(result.is_ok());
+    guard.record_raw_prepare_timings(timing);
+    result
+}
+
+fn ensure_denoise_prepared_inner(
+    guard: &mut Session,
+    params: &AdjustParams,
+) -> anyhow::Result<()> {
+    let _lease = guard.cancel.enter(None)?;
+    #[cfg(feature = "wgpu-backend")]
+    if uses_wgpu_backend(guard) {
+        return raw_owned::ensure(guard, params);
+    }
+    if params.ai_denoise_amount <= 0.0 {
+        return Ok(());
+    }
+    let decoded = guard
+        .doc
+        .decoded
+        .as_ref()
+        .ok_or_else(|| anyhow!("no photograph loaded for AI denoise"))?;
+    if decoded.as_shot_wb.is_none() {
+        return Err(anyhow!("AI 原生降噪仅支持相机 RAW 原片，非 RAW 图片不支持"));
+    }
+    let path = guard
+        .doc
+        .path
+        .clone()
+        .ok_or_else(|| anyhow!("AI denoise source path is unavailable"))?;
+    let (id, revision, width, height) = {
+        let engine = guard
+            .engine
+            .as_ref()
+            .ok_or_else(|| anyhow!("renderer missing"))?;
+        let (id, revision) = engine
+            .source_identity()
+            .ok_or_else(|| anyhow!("renderer source identity missing"))?;
+        let (width, height) = engine
+            .source_size()
+            .ok_or_else(|| anyhow!("renderer source size missing"))?;
+        (id, revision, width, height)
+    };
+    if guard.sync.denoise_ready == Some((id, revision)) {
+        return Ok(());
+    }
+    guard.configure_ai_runtime()?;
+    let model =
+        pm_ai::model_paths::resolve_model_file(guard.config.models()?, "rawnind_bayer.onnx");
+    if !model.is_file() {
+        return Err(anyhow!("AI 降噪模型缺失: {}", model.display()));
+    }
+    let (raw, crop) = pm_engine::decode::acquire_bayer_for_source(&path, width, height)?;
+    let model_str = model
+        .to_str()
+        .ok_or_else(|| anyhow!("invalid RawNIND model path"))?;
+    let mut executor = pm_ai::denoise::RawNindDenoise::new(model_str)?;
+    {
+        let engine = guard
+            .engine
+            .as_ref()
+            .ok_or_else(|| anyhow!("renderer missing"))?;
+        let result = executor.run_bayer_job(
+            engine.as_ref(),
+            id,
+            revision,
+            &raw,
+            crop,
+            guard.cancel.operation_flag().as_ref(),
+        );
+        guard.cancel.check()?;
+        result?;
+    }
+    guard.cancel.check()?;
+    guard.sync.denoise_ready = Some((id, revision));
+    Ok(())
+}
+
+pub(crate) fn run_with_renderer_retry<T>(
+    guard: &mut Session,
+    params: &AdjustParams,
+    op: impl Fn(&dyn RenderBackend) -> anyhow::Result<T>,
+) -> anyhow::Result<T> {
+    guard.cancel.check()?;
+    let was_unavailable = {
+        let engine = guard
+            .engine
+            .as_ref()
+            .ok_or_else(|| anyhow!("renderer missing"))?;
+        if engine.renderer_state().ok() == Some(pm_render_contract::RendererState::Unavailable) {
+            engine.explicit_retry_renderer()?;
+            true
+        } else {
+            false
+        }
+    };
+    if was_unavailable {
+        guard.sync.denoise_ready = None;
+    }
+    ensure_denoise_prepared(guard, params)?;
+    guard.cancel.check()?;
+    let first_err = {
+        let engine = guard
+            .engine
+            .as_ref()
+            .ok_or_else(|| anyhow!("renderer missing"))?;
+        let readback_before=engine.readback_ms_total();
+        engine.set_cancellation_flag(Some(guard.cancel.operation_flag()));
+        let backend_started = Instant::now();
+        let result = op(engine.as_ref());
+        engine.set_cancellation_flag(None);
+        let elapsed=backend_started.elapsed().as_secs_f64()*1000.0;
+        let readback=readback_before.zip(engine.readback_ms_total()).map(|(before,after)|(after-before).max(0.0));
+        record_backend_timings(guard,elapsed,readback);
+        match result {
+            Ok(val) => { guard.cancel.check()?; return Ok(val); }
+            Err(err) if err.is::<SdkCancellation>() => return Err(err),
+            Err(err) => err,
+        }
+    };
+    guard.cancel.check()?;
+    {
+        let engine = guard
+            .engine
+            .as_ref()
+            .ok_or_else(|| anyhow!("renderer missing"))?;
+        engine
+            .explicit_retry_renderer()
+            .map_err(|retry_err| anyhow!("{first_err}; retry failed: {retry_err}"))?;
+    }
+    guard.sync.denoise_ready = None;
+    ensure_denoise_prepared(guard, params)?;
+    let engine = guard
+        .engine
+        .as_ref()
+        .ok_or_else(|| anyhow!("renderer missing"))?;
+    let readback_before=engine.readback_ms_total();
+    engine.set_cancellation_flag(Some(guard.cancel.operation_flag()));
+    let backend_started = Instant::now();
+    let result = op(engine.as_ref()).map_err(|second| anyhow!("{first_err}; retry failed: {second}"));
+    engine.set_cancellation_flag(None);
+    let elapsed=backend_started.elapsed().as_secs_f64()*1000.0;
+    let readback=readback_before.zip(engine.readback_ms_total()).map(|(before,after)|(after-before).max(0.0));
+    record_backend_timings(guard,elapsed,readback);
+    result
+}
+
+pub(crate) fn record_backend_timings(session:&mut Session,elapsed:f64,readback:Option<f64>) {
+    let is_wgpu = uses_wgpu_backend(session);
+    let timings=&mut session.diagnostics.timings;
+    timings.backend_wall_ms+=elapsed;
+    if let Some(engine)=&session.engine {
+        timings.device_name=Some(engine.backend_identity().name.clone());
+        if let Some((hits, dispatches, _bypasses, dirty)) = engine.graph_stats() {
+            timings.gpu_hits = Some(timings.gpu_hits.unwrap_or(0) + hits);
+            timings.gpu_dispatches = Some(timings.gpu_dispatches.unwrap_or(0) + dispatches);
+            timings.gpu_dirty_mask = Some(timings.gpu_dirty_mask.unwrap_or(0) | dirty);
+        }
+        if is_wgpu {
+            if let Some(readback)=readback {
+                timings.wgpu_ms=Some(timings.wgpu_ms.unwrap_or(0.)+(elapsed-readback).max(0.));
+                timings.readback_ms=Some(timings.readback_ms.unwrap_or(0.)+readback);
+            }
+        }
+    }
+}
+
+pub(crate) fn geometry_sig(params: &AdjustParams) -> Vec<f32> {
+    let mut sig = vec![params.active_face];
+    sig.extend(crate::masks::liquify_params_from_adjust(params).as_sig_vec());
+    sig
+}
+
+pub(crate) fn geometry_sidecar_required(params: &AdjustParams) -> bool {
+    static DEFAULT_SIG: std::sync::OnceLock<Vec<f32>> = std::sync::OnceLock::new();
+    let default_sig = DEFAULT_SIG.get_or_init(|| geometry_sig(&AdjustParams::default()));
+    geometry_sig(params)
+        .iter()
+        .map(|v| v.to_bits())
+        .ne(default_sig.iter().map(|v| v.to_bits()))
+}
+
+pub(crate) fn apply_curves_if_changed(
+    state: &mut Session,
+    curves: &CurveBank,
+    local_curves: &HashMap<u8, CurveBank>,
+) -> anyhow::Result<()> {
+    let ordered: std::collections::BTreeMap<_, _> = local_curves.iter().collect();
+    let sig = format!("{:016x}",crate::structured_hash::structured_hash(&(curves,ordered))?);
+    if sig == state.sync.last_curves_sig {
+        return Ok(());
+    }
+    // A cached RGBA frame must not bypass input/device/auxiliary publication guards.
+    // RAW-owned sources disable this cache at the preview boundary.
+    state.sync.base_preview_cache = None;
+    let engine = state
+        .engine
+        .as_ref()
+        .ok_or_else(|| anyhow!("renderer missing"))?;
+    let identity_pts: &[(f32, f32)] = &[(0.0, 0.0), (1.0, 1.0)];
+    for (channel, points) in curves.iter().enumerate() {
+        let changed = state
+            .sync
+            .last_global_curves
+            .as_ref()
+            .is_none_or(|prev| prev[channel] != *points);
+        if changed {
+            engine.set_curve_points(channel as u8, points)?;
+        }
+    }
+    for (record, prev_bank) in &state.sync.last_local_curves {
+        if !local_curves.contains_key(record) {
+            for (channel, prev_pts) in prev_bank.iter().enumerate() {
+                if prev_pts.as_slice() != identity_pts {
+                    engine.set_local_curve_points(*record, channel as u8, identity_pts)?;
+                }
+            }
+        }
+    }
+    for (record, bank) in local_curves {
+        let prev_bank = state.sync.last_local_curves.get(record);
+        for (channel, points) in bank.iter().enumerate() {
+            let prev_pts = prev_bank
+                .map(|b| b[channel].as_slice())
+                .unwrap_or(identity_pts);
+            if points.as_slice() != prev_pts {
+                engine.set_local_curve_points(*record, channel as u8, points)?;
+            }
+        }
+    }
+    state.sync.last_global_curves = Some(curves.clone());
+    state.sync.last_local_curves = local_curves.clone();
+    state.sync.last_curves_sig = sig;
+    Ok(())
+}
+
+pub(crate) fn upload_analysis_to_engine(
+    engine: &dyn RenderBackend,
+    analysis: &PhotoAnalysis,
+    active_face: f32,
+) -> anyhow::Result<()> {
+    if let (Some(bank), w, h) = (
+        analysis.local_tone_bank.as_deref(),
+        analysis.proxy_width,
+        analysis.proxy_height,
+    ) {
+        if w > 0 && h > 0 {
+            engine.set_local_mask_bank(w, h, 68, bank)?;
+        }
+    }
+    if let Some((w, h, rgba)) = masks::build_portrait_mask_rgba(analysis, active_face) {
+        engine.set_selected_face_mask_rgba(w, h, &rgba, active_face)?;
+    }
+    if !analysis.retouch_patches.is_empty() {
+        let patches: Vec<_> = analysis
+            .retouch_patches
+            .iter()
+            .map(|patch| (patch.source_rect, patch.rgba.as_slice()))
+            .collect();
+        engine.replace_automatic_inpaint_patches(&patches)?;
+    }
+    Ok(())
+}
+
+pub(crate) fn analysis_summary(analysis: &PhotoAnalysis, from_cache: bool) -> AnalysisSummary {
+    AnalysisSummary {
+        source_width: analysis.source_width,
+        source_height: analysis.source_height,
+        proxy_width: analysis.proxy_width,
+        proxy_height: analysis.proxy_height,
+        faces_count: analysis.context.faces.len() as u32,
+        poses_count: analysis.context.poses.len() as u32,
+        has_masks: analysis.local_tone_bank.is_some() || analysis.face_mask_rgba.is_some(),
+        from_cache,
+        has_retouch_patches: !analysis.retouch_patches.is_empty(),
+        warnings: Vec::new(),
+    }
+}
+
+/// Make `analysis` the session's current analysis: upload every sidecar for
+/// all faces and reset the per-render caches so the next render re-applies
+/// the active face and geometry exactly as after a fresh analysis.
+pub(crate) fn install_analysis(
+    guard: &mut Session,
+    analysis: Arc<PhotoAnalysis>,
+) -> anyhow::Result<()> {
+    guard.cancel.check()?;
+    let analysis_payload_key = crate::snapshot::analysis_payload_key_for_handle(&analysis);
+    install_analysis_with_payload_key(guard, analysis, analysis_payload_key)
+}
+
+pub(crate) fn install_analysis_with_payload_key(
+    guard: &mut Session,
+    analysis: Arc<PhotoAnalysis>,
+    analysis_payload_key: String,
+) -> anyhow::Result<()> {
+    guard.cancel.check()?;
+    if guard.doc.analysis.is_some() && guard.doc.analysis_payload_key.as_ref()==Some(&analysis_payload_key) {
+        guard.events.emit(DomainEvent::AnalysisInstalled {
+            faces:analysis.context.faces.len() as u32,poses:analysis.context.poses.len() as u32,from_cache:false,
+        });
+        guard.doc.analysis=Some(analysis);
+        schedule_installed_analysis_prepare(guard)?;
+        return Ok(());
+    }
+    if let Some(engine) = guard.engine.as_ref() {
+        upload_analysis_to_engine(engine.as_ref(), &analysis, -1.0)?;
+        guard.sync.last_active_face = -1.0;
+    }
+    guard.sync.last_geometry_sig.clear();
+    guard.retouch.invalidate_active_photo_preserving_l2();
+    guard.events.emit(DomainEvent::RetouchInvalidated {
+        reason: "analysis_installed",
+    });
+    guard.events.emit(DomainEvent::AnalysisInstalled {
+        faces: analysis.context.faces.len() as u32,
+        poses: analysis.context.poses.len() as u32,
+        from_cache: false,
+    });
+    guard.doc.analysis = Some(analysis);
+    guard.doc.analysis_payload_key = Some(analysis_payload_key);
+    guard.sync.base_preview_cache = None;
+    schedule_installed_analysis_prepare(guard)?;
+    Ok(())
+}
+
+fn schedule_installed_analysis_prepare(guard: &mut Session) -> anyhow::Result<()> {
+    guard.doc.analysis_contract = None;
+    if let Some(source_id) = guard.doc.source_sha256 {
+        guard.materials.cache.invalidate_analysis(source_id);
+    }
+    if let Some(analysis) = guard.doc.analysis.as_ref() {
+        guard.cache_hub.analysis_component_digest_cached(analysis);
+    }
+    if let Some(recipe) = guard.latest_recipe.as_ref() {
+        if let Err(error) = guard.schedule_retouch_preprocess_for_current_recipe(recipe) {
+            if error.is::<SdkCancellation>() { return Err(error); }
+            eprintln!("[pm-sdk] semantic preparation unavailable: {error:#}");
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn apply_dcp_to_session(
+    guard: &mut Session,
+    dcp_path: Option<&str>,
+    amount: f32,
+) -> anyhow::Result<bool> {
+    let amt_i = amount.round().clamp(0.0, 200.0) as i32;
+    let cleaned = dcp_path.map(str::trim).filter(|s| !s.is_empty());
+    let target_key = cleaned.map(|p| (p.to_string(), amt_i));
+    let target_stamp = cleaned.map(|p| source_stamp(Path::new(p))).transpose()?;
+    if guard.sync.active_dcp_key == target_key && guard.sync.active_dcp_stamp == target_stamp {
+        return Ok(false);
+    }
+    let Some(base) = guard.doc.decoded.clone() else {
+        guard.sync.active_dcp_key = target_key;
+        guard.sync.active_dcp_stamp = target_stamp;
+        return Ok(false);
+    };
+
+    let profiled = match target_key.as_ref() {
+        None => None,
+        Some((path, amt)) => {
+            let cached = (guard.sync.active_dcp_stamp == target_stamp
+                && guard
+                    .sync
+                    .active_dcp_key
+                    .as_ref()
+                    .is_some_and(|(active, _)| active == path))
+            .then(|| guard.sync.dcp_cache.get(path).cloned())
+            .flatten();
+            let loaded = match cached {
+                Some(profile) => profile,
+                None => Arc::new(dcp::load_dcp(Path::new(path))?),
+            };
+            guard.sync.dcp_cache.insert(path.clone(), loaded.clone());
+            Some(Arc::new(loaded.apply_to_decoded(
+                &base,
+                guard.doc.raw_color_meta.as_ref(),
+                *amt as f32,
+            )))
+        }
+    };
+
+    if cleaned.map(|p| source_stamp(Path::new(p))).transpose()? != target_stamp {
+        bail!("DCP profile changed while developing the source; retry");
+    }
+    guard.cancel.check()?;
+    {
+        let engine = guard.ensure_engine()?;
+        if engine.renderer_state().ok() == Some(pm_render_contract::RendererState::Unavailable) {
+            let _ = engine.explicit_retry_renderer();
+        }
+        if let Some(ref img) = profiled {
+            engine.load_source(img)?;
+        } else {
+            engine.load_source(&base)?;
+        }
+    }
+
+    #[cfg(feature = "wgpu-backend")]
+    guard.sync.raw_owned.source_loaded(profiled.unwrap_or(base));
+    guard.doc.dcp_content_sha256 = target_key
+        .as_ref()
+        .and_then(|(path, _)| guard.cache_hub.dcp_sha256(Path::new(path)).ok());
+    guard.sync.active_dcp_key = target_key;
+    guard.sync.active_dcp_stamp = target_stamp;
+    guard.sync.denoise_ready = None;
+    guard.sync.base_preview_cache = None;
+    guard.sync.last_active_face = -2.0;
+    guard.sync.last_geometry_sig.clear();
+    guard.sync.last_curves_sig.clear();
+    if let Some(analysis) = guard.doc.analysis.clone() {
+        if let Some(engine) = guard.engine.as_ref() {
+            upload_analysis_to_engine(engine.as_ref(), &analysis, -1.0)?;
+        }
+    }
+    guard.events.emit(DomainEvent::RetouchInvalidated {
+        reason: "dcp_profile_changed",
+    });
+    Ok(true)
+}

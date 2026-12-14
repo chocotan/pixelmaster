@@ -1,0 +1,593 @@
+mod analysis;
+
+use crate::{
+    masks::{self, OverlayTarget},
+    models, tools,
+};
+use anyhow::{ensure, Context, Result};
+use pm_engine::project::PhotoEntry;
+use pm_render_contract::RenderExtent;
+use pm_sdk::{LoadedPhotoInfo, Recipe, RenderFidelity, Session, ViewportJob, ViewportRect};
+use std::{
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        mpsc, Arc, Mutex,
+    },
+    thread,
+    time::Instant,
+};
+
+// A render never needs the undo stack. Manual state is transferred only on open/restore.
+pub fn snapshot(src: &PhotoEntry, include_tools: bool) -> PhotoEntry {
+    let mut photo = PhotoEntry::new(src.path.clone());
+    photo.params = src.params;
+    photo.set_dcp_profile_path(src.dcp_profile_path());
+    photo.curves = src.curves.clone();
+    photo.local_curves = src.local_curves.clone();
+    photo.local_masks = src.local_masks.clone();
+    if include_tools {
+        photo.tool_state = src.tool_state.clone();
+    }
+    photo
+}
+
+pub fn recipe(photo: &PhotoEntry) -> Recipe {
+    Recipe {
+        params: photo.params,
+        dcp_profile_path: photo.dcp_profile_path().map(Into::into),
+        curves: photo.curves.clone(),
+        local_curves: photo.local_curves.clone(),
+        ..Recipe::default()
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Target {
+    pub source: u64,
+    pub edit: u64,
+    pub region: Option<ViewportRect>,
+    pub edge: u32,
+    pub original: bool,
+    pub liquify_compare: bool,
+    pub split: bool,
+    pub interactive: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct OverlayKey {
+    pub source: u64,
+    pub revision: u64,
+    pub slot: OverlayTarget,
+}
+
+impl Target {
+    pub fn rect(self, size: RenderExtent) -> ViewportRect {
+        self.region
+            .unwrap_or_else(|| ViewportRect::new(0, 0, size.width, size.height))
+    }
+
+    pub fn extent(self, size: RenderExtent) -> Result<RenderExtent> {
+        let rect = self.rect(size);
+        let scale = (self.edge as f64 / rect.width.max(rect.height) as f64).min(1.);
+        let fit = |v: u32| ((v as f64 * scale).round() as u32).max(1);
+        Ok(RenderExtent::preview(fit(rect.width), fit(rect.height))?)
+    }
+}
+
+pub struct Frame {
+    pub target: Target,
+    pub pixels: egui::ColorImage,
+    pub neutral: Option<egui::ColorImage>,
+    pub histogram: Option<Box<[[u32; 256]; 4]>>,
+    pub canvas: RenderExtent,
+    pub sdk_ms: f64,
+    pub start: Instant,
+    pub info: LoadedPhotoInfo,
+}
+
+pub enum Command {
+    Geometry {
+        source: u64,
+        recipe: Box<Recipe>,
+        mode: crate::composition::Auto,
+        reply: mpsc::Sender<Result<pm_engine::auto_geometry::AutoPerspective>>,
+    },
+    Render {
+        target: Target,
+        photo: Box<PhotoEntry>,
+        restore: bool,
+        start: Instant,
+    },
+    Overlay {
+        key: OverlayKey,
+        photo: Box<PhotoEntry>,
+    },
+    Tool {
+        source: u64,
+        photo: Box<PhotoEntry>,
+        action: tools::Action,
+    },
+    Sample {
+        source: u64,
+        recipe: Box<Recipe>,
+        uv: [f64; 2],
+        raw: bool,
+        reply: mpsc::Sender<Result<[f32; 3]>>,
+    },
+    Close,
+}
+
+pub enum Event {
+    Analysis(
+        u64,
+        Result<(pm_sdk::AnalysisSummary, pm_sdk::PhotoAnalysisHandle)>,
+    ),
+    Render(Target, Result<Box<Frame>>),
+    Overlay(OverlayKey, Result<Option<Arc<egui::ColorImage>>>),
+    Tool(u64, Result<serde_json::Value>),
+}
+
+// Detach only this photo's analysis, without waiting for the renderer or cancelling its session.
+#[derive(Default)]
+struct Foreground {
+    source: AtomicU64,
+    interest: Mutex<pm_sdk::CancellationToken>,
+}
+
+impl Foreground {
+    fn current(&self) -> u64 {
+        self.source.load(Ordering::Acquire)
+    }
+
+    fn interest(&self, source: u64) -> Result<pm_sdk::CancellationToken> {
+        let token = self.interest.lock().unwrap_or_else(|e| e.into_inner());
+        ensure!(self.current() == source, "照片已切换");
+        Ok(token.clone())
+    }
+}
+
+pub struct Worker {
+    analysis: mpsc::Sender<(u64, bool)>,
+    shared: Arc<Mutex<Renderer>>,
+    send: mpsc::Sender<Command>,
+    foreground: Arc<Foreground>,
+    pub events: mpsc::Receiver<Event>,
+}
+
+impl Worker {
+    pub fn new(ctx: egui::Context, gpu: egui_wgpu::RenderState) -> Result<Self> {
+        let shared = Arc::new(Mutex::new(Renderer::default()));
+        let background = shared.clone();
+        let (send, work) = mpsc::channel();
+        let (emit, events) = mpsc::channel();
+        let foreground = Arc::new(Foreground::default());
+        let latest = foreground.clone();
+        let analysis = analysis::start(ctx.clone(), shared.clone(), latest.clone(), emit.clone())?;
+        thread::Builder::new()
+            .name("pm-preview".into())
+            .stack_size(8 << 20)
+            .spawn(move || {
+                for cmd in work {
+                    let mut guard = background.lock().unwrap_or_else(|e| e.into_inner());
+                    let renderer = &mut *guard;
+                    let event = match cmd {
+                        Command::Geometry {
+                            source,
+                            recipe,
+                            mode,
+                            reply,
+                        } => {
+                            if reply
+                                .send(
+                                    renderer
+                                        .session
+                                        .as_mut()
+                                        .filter(|_| {
+                                            renderer.source == source
+                                                && latest.current() == source
+                                        })
+                                        .context("照片已切换，自动校正已取消")
+                                        .and_then(|session| mode.run(session, *recipe)),
+                                )
+                                .is_ok()
+                            {
+                                ctx.request_repaint();
+                            }
+                            continue;
+                        }
+                        Command::Overlay { key, photo } => {
+                            if latest.current() != key.source {
+                                continue;
+                            }
+                            Event::Overlay(key, renderer.render_overlay(key, &photo))
+                        }
+                        Command::Render {
+                            target,
+                            photo,
+                            restore,
+                            start,
+                        } => {
+                            if latest.current() != target.source {
+                                continue;
+                            }
+                            Event::Render(
+                                target,
+                                renderer.render(target, &photo, restore, start, &gpu, &latest),
+                            )
+                        }
+                        Command::Tool {
+                            source,
+                            photo,
+                            action,
+                        } => {
+                            let result = renderer
+                                .session
+                                .as_mut()
+                                .filter(|_| renderer.source == source)
+                                .context("照片已切换，笔触未应用")
+                                .and_then(|session| tools::execute(session, &photo, action));
+                            Event::Tool(source, result)
+                        }
+                        Command::Sample {
+                            source,
+                            recipe,
+                            uv: [x, y],
+                            raw,
+                            reply,
+                        } => {
+                            let result = renderer
+                                .session
+                                .as_mut()
+                                .filter(|_| renderer.source == source)
+                                .context("照片已切换，取样取消")
+                                .and_then(|session| {
+                                    if raw {
+                                        let [r, g, b, _] = session.pick_custom_mask_sample(
+                                            x,
+                                            y,
+                                            &recipe.params,
+                                        )?;
+                                        Ok([r, g, b])
+                                    } else {
+                                        let values = session.pick_point_color(x, y, &recipe)?;
+                                        ensure!(values.len() >= 3, "未取得颜色数据");
+                                        Ok([values[0] as f32, values[1] as f32, values[2] as f32])
+                                    }
+                                });
+                            let _ = reply.send(result);
+                            ctx.request_repaint();
+                            continue;
+                        }
+                        Command::Close => {
+                            *renderer = Renderer::default();
+                            continue;
+                        }
+                    };
+                    drop(guard);
+                    if emit.send(event).is_err() {
+                        break;
+                    }
+                    ctx.request_repaint();
+                }
+            })?;
+        Ok(Self {
+            analysis,
+            shared,
+            send,
+            foreground,
+            events,
+        })
+    }
+
+    pub fn select_source(&self, source: u64) {
+        let mut slot = self
+            .foreground
+            .interest
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let old = self.foreground.source.swap(source, Ordering::AcqRel);
+        if old != source && old != 0 {
+            let interest = std::mem::take(&mut *slot);
+            drop(slot);
+            interest.cancel();
+            if std::env::var_os("PM_DESKTOP_TRACE").is_some() {
+                eprintln!("[preview] cancel analysis source={old} next={source}");
+            }
+        }
+    }
+
+    pub fn cache_handle(&self) -> Option<pm_sdk::BackgroundCacheHandle> {
+        let state = self.shared.try_lock().ok()?;
+        state.session.as_ref().map(Session::background_cache_handle)
+    }
+
+    pub fn mask_projection(&self, photo: &PhotoEntry) -> Result<Option<masks::Projection>> {
+        let Ok(state) = self.shared.try_lock() else { return Ok(None) };
+        ensure!(state.source == self.foreground.current() && state.info.is_some(), "照片已切换");
+        let session = state.session.as_ref().context("照片未就绪")?;
+        masks::Projection::new(session, &photo.params).map(Some)
+    }
+
+    // Only a materialized, idle session can encode on the current window frame.
+    pub fn grade(
+        &self,
+        target: Target,
+        photo: &PhotoEntry,
+        texture: &wgpu::Texture,
+        gpu: &egui_wgpu::RenderState,
+        warp: &mut Option<crate::display::Warp>,
+    ) -> Result<bool> {
+        let Ok(mut state) = self.shared.try_lock() else {
+            return Ok(false);
+        };
+        if state.source != target.source
+            || state.info.is_none()
+            || !state.opaque
+            || state.masks.as_ref() != Some(&(masks::document(photo)?, photo.params.crop))
+        {
+            return Ok(false);
+        }
+        let session = state.session.as_mut().context("照片未就绪")?;
+        let recipe = recipe(photo);
+        if target.interactive && target.region.is_none() && session.display_warp().is_some() {
+            let warp = warp.get_or_insert_with(|| crate::display::Warp::new(&gpu.device, texture));
+            let input = warp.input(&gpu.device, texture);
+            if !session.try_render_display(&recipe, input, None, true)? {
+                return Ok(false);
+            }
+            let field = session.display_warp().context("液化位移场已失效")?;
+            warp.submit(gpu, target.source, field, texture);
+            return Ok(true);
+        }
+        session.try_render_display(&recipe, texture, target.region, false)
+    }
+
+    pub fn sample(&self, photo: &PhotoEntry, uv: egui::Vec2, raw: bool) -> Result<Sample> {
+        let (reply, rx) = mpsc::channel();
+        self.submit(Command::Sample {
+            source: self.foreground.current(),
+            recipe: Box::new(recipe(photo)),
+            uv: [uv.x as f64, uv.y as f64],
+            raw,
+            reply,
+        })?;
+        Ok(Sample(rx))
+    }
+
+    pub fn analyze(&self, source: u64, force: bool) -> Result<()> {
+        if std::env::var_os("PM_DESKTOP_TRACE").is_some() {
+            eprintln!("[local-masks] request source={source} force={force}");
+        }
+        self.analysis
+            .send((source, force))
+            .context("人物识别线程已退出")
+    }
+
+    pub fn submit(&self, cmd: Command) -> Result<()> {
+        if matches!(cmd, Command::Close) {
+            self.select_source(0);
+        }
+        self.send
+            .send(cmd)
+            .map_err(|_| anyhow::anyhow!("预览线程已退出，请保存工程并重新打开应用"))
+    }
+}
+
+pub struct Sample(mpsc::Receiver<Result<[f32; 3]>>);
+impl Sample {
+    pub fn result(&self) -> Result<Option<[f32; 3]>> {
+        match self.0.try_recv() {
+            Ok(value) => value.map(Some),
+            Err(mpsc::TryRecvError::Empty) => Ok(None),
+            Err(mpsc::TryRecvError::Disconnected) => anyhow::bail!("取样已中断"),
+        }
+    }
+}
+
+#[derive(Default)]
+struct Renderer {
+    source: u64,
+    opaque: bool,
+    session: Option<Session>,
+    info: Option<LoadedPhotoInfo>,
+    masks: Option<(
+        pm_render_contract::CustomMaskDocument,
+        pm_engine::crop::CropSettings,
+    )>,
+}
+
+impl Renderer {
+    fn render_overlay(
+        &mut self,
+        key: OverlayKey,
+        photo: &PhotoEntry,
+    ) -> Result<Option<Arc<egui::ColorImage>>> {
+        if self.source != key.source || self.info.is_none() {
+            return Ok(None);
+        }
+        let session = self.session.as_mut().context("照片未就绪")?;
+        let pixels = match key.slot {
+            OverlayTarget::Custom(i) => {
+                let doc = masks::document(photo)?;
+                masks::overlay(session, photo, &doc, i)?
+            }
+            OverlayTarget::Semantic { mask, semantic } => session.local_overlay_for_params(
+                mask,
+                semantic,
+                &photo.params,
+                Some(&photo.path),
+            )?,
+        }
+        .map(|o| overlay_image(o.width, o.height, &o.rgba).map(Arc::new))
+        .transpose()?;
+        Ok(pixels)
+    }
+
+    fn render(
+        &mut self,
+        target: Target,
+        photo: &PhotoEntry,
+        restore: bool,
+        start: Instant,
+        gpu: &egui_wgpu::RenderState,
+        foreground: &Foreground,
+    ) -> Result<Box<Frame>> {
+        if self.session.is_none() {
+            let index = gpu
+                .available_adapters
+                .iter()
+                .position(|a| a == &gpu.adapter)
+                .or_else(|| std::env::var("PM_GPU_INDEX").ok()?.parse().ok())
+                .unwrap_or(0);
+            self.session = Some(Session::for_display(
+                models::config(pm_sdk::PipelineCacheSlotKind::Ui),
+                &gpu.adapter,
+                index,
+                gpu.device.clone(),
+                gpu.queue.clone(),
+            )?);
+        }
+        let session = self.session.as_mut().unwrap();
+        let opening = self.source != target.source || self.info.is_none();
+        if opening {
+            self.info = None;
+            let info = session.open_for_preview(&photo.path)?;
+            self.masks = None;
+            tools::restore(session, photo)?;
+            self.source = target.source;
+            self.info = Some(info);
+        } else if restore {
+            tools::restore(session, photo)?;
+        }
+        let info = self.info.as_mut().context("照片没有加载完成")?;
+        let mask_key = (masks::document(photo)?, photo.params.crop);
+        let interest = foreground.interest(target.source)?;
+        if let Some(summary) = models::restore(session, photo, &mask_key.0, Some(interest))? {
+            info.ai_analysis = Some(summary);
+        }
+        if self.masks.as_ref() != Some(&mask_key) {
+            masks::apply(session, photo, &mask_key.0)?;
+            self.masks = Some(mask_key);
+        }
+        let crop = photo
+            .params
+            .crop
+            .frame(pm_engine::crop::SourceSize {
+                width: info.width,
+                height: info.height,
+            })
+            .map_err(anyhow::Error::msg)?;
+        let (w, h) = crop.native_size();
+        let canvas = RenderExtent::source(w, h)?;
+        let rect = target.rect(canvas);
+        let extent = target.extent(canvas)?;
+        let quality = if target.interactive {
+            RenderFidelity::InteractiveApprox
+        } else {
+            RenderFidelity::ExactSettled
+        };
+        let job = ViewportJob::for_region(canvas, rect, extent, 0, 0, quality)
+            .with_neutral(target.original);
+        let recipe = recipe(photo);
+        let before = Instant::now();
+        let neutral = if target.split {
+            let base = session.render_viewport(&recipe, job.clone().with_neutral(true), None)?;
+            Some(image(extent.width, extent.height, &base.pixels)?)
+        } else {
+            None
+        };
+        let frame = if target.liquify_compare {
+            session.render_liquify_comparison(&recipe, job)?
+        } else {
+            session.render_viewport(&recipe, job, None)?
+        };
+        let sdk_ms = before.elapsed().as_secs_f64() * 1000.;
+        ensure!(
+            frame.fidelity == quality && frame.output_extent == extent && frame.render_rect == rect,
+            "渲染帧与请求的视口不一致"
+        );
+        if target.region.is_none() {
+            self.opaque = frame.pixels.chunks_exact(4).all(|px| px[3] == 255);
+        }
+        let pixels = image(extent.width, extent.height, &frame.pixels)?;
+        // A zoomed tile must never replace the whole-photo histogram.
+        let histogram = if target.original || target.region.is_some() {
+            None
+        } else {
+            let mut bins = Box::new([[0u32; 256]; 4]);
+            for rgba in frame
+                .pixels
+                .chunks_exact(4)
+                .step_by((frame.pixels.len() / 4 / 262144).max(1))
+            {
+                let (r, g, b) = (rgba[0] as usize, rgba[1] as usize, rgba[2] as usize);
+                bins[0][(54 * r + 183 * g + 19 * b) / 256] += 1;
+                bins[1][r] += 1;
+                bins[2][g] += 1;
+                bins[3][b] += 1;
+            }
+            Some(bins)
+        };
+        if std::env::var_os("PM_DESKTOP_TRACE").is_some() {
+            eprintln!("[preview] target={target:?} size={}x{} sdk_ms={sdk_ms:.3} readback_ms={:.3} dispatch_to_ready_ms={:.3}",extent.width,extent.height,frame.timings.readback_ms,start.elapsed().as_secs_f64()*1000.);
+        }
+        Ok(Box::new(Frame {
+            target,
+            pixels,
+            neutral,
+            histogram,
+            canvas,
+            sdk_ms,
+            start,
+            info: info.clone(),
+        }))
+    }
+}
+
+fn image(width: u32, height: u32, pixels: &[u8]) -> Result<egui::ColorImage> {
+    ensure!(
+        width > 0
+            && height > 0
+            && width as u64 * height as u64 == (pixels.len() / 4) as u64
+            && pixels.len().is_multiple_of(4),
+        "收到不完整的像素缓冲区"
+    );
+    Ok(egui::ColorImage::from_rgba_unmultiplied(
+        [width as usize, height as usize],
+        pixels,
+    ))
+}
+
+// Overlay textures blend directly in egui's sRGB framebuffer; linear premultiplication avoids
+// Color32::from_rgba_unmultiplied's gamma lift on tiny alpha (a=1 -> r=13/255), which otherwise
+// turns 0.4% soft mask tails into a sharp translucent border around subjects.
+fn overlay_image(width: u32, height: u32, pixels: &[u8]) -> Result<egui::ColorImage> {
+    ensure!(
+        width > 0
+            && height > 0
+            && width as u64 * height as u64 == (pixels.len() / 4) as u64
+            && pixels.len().is_multiple_of(4),
+        "收到不完整的像素缓冲区"
+    );
+    let data = pixels
+        .chunks_exact(4)
+        .map(|px| {
+            let a = px[3];
+            if a == 0 {
+                egui::Color32::TRANSPARENT
+            } else {
+                let premul = |c: u8| ((u16::from(c) * u16::from(a) + 127) / 255) as u8;
+                egui::Color32::from_rgba_premultiplied(
+                    premul(px[0]),
+                    premul(px[1]),
+                    premul(px[2]),
+                    a,
+                )
+            }
+        })
+        .collect();
+    Ok(egui::ColorImage {
+        size: [width as usize, height as usize],
+        pixels: data,
+    })
+}

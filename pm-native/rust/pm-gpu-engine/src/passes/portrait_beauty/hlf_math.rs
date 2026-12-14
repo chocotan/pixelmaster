@@ -1,0 +1,289 @@
+//! Prepared RGB8 HLF mathematics. UI percentages use the project's /100 mapping;
+//! native UI normalization, photo ROI and mask production are not certified here.
+use anyhow::{ensure, Result};
+
+pub const INV255: f32 = f32::from_bits(0x3b808081);
+pub const LUT_BYTES: u64 = 256 * 256 * 256;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Preset { Face, Body }
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Resolved {
+    pub decomposition_radius: u32,
+    pub processing: [u32; 2],
+    pub radius: u32,
+    pub range: u32,
+}
+fn interpolate(side: u32, knots: &[(u32, u32)]) -> f32 {
+    if side <= knots[0].0 { return knots[0].1 as f32; }
+    for pair in knots.windows(2) {
+        let [(x0, y0), (x1, y1)] = [pair[0], pair[1]];
+        if side <= x1 {
+            return (y1 as f32 - y0 as f32) * ((side - x0) as f32 / (x1 - x0) as f32) + y0 as f32;
+        }
+    }
+    knots.last().unwrap().1 as f32
+}
+pub fn resolve(size: [u32; 2], canvas: [u32; 2], preset: Preset, low: f32) -> Resolved {
+    let side = canvas[0].max(canvas[1]);
+    let (dec, radius, range, divisor) = match preset {
+        Preset::Face => (
+            interpolate(side, &[(384, 3), (768, 5), (2048, 13)]),
+            interpolate(side, &[(384, 5), (768, 20), (2048, 40)]) as u32,
+            15u32, interpolate(side, &[(768, 1), (769, 2), (2047, 2), (2048, 3)]) as u32),
+        Preset::Body => (
+            interpolate(side, &[(768, 3), (2048, 8)]),
+            interpolate(side, &[(768, 8), (2048, 24)]) as u32,
+            10u32, interpolate(side, &[(768, 1), (769, 2)]) as u32),
+    };
+    let d = low.clamp(0., 1.) - 0.5;
+    Resolved {
+        decomposition_radius: (dec + 0.5) as u32,
+        processing: size.map(|v| v / divisor),
+        radius: ((radius as f32 * d + radius as f32) as u32) / divisor,
+        range: ((range as f32 * d + range as f32) as u32).min(255),
+    }
+}
+pub fn work_size(size: [u32; 2]) -> [u32; 2] {
+    let [mut w, mut h] = size;
+    if u64::from(w) * u64::from(h) > 9_000_000 {
+        let aspect = f64::from(w) / f64::from(h);
+        h = (9_000_000. / aspect).sqrt() as u32;
+        w = (f64::from(h) * aspect + 0.5) as u32;
+    }
+    [((w >> 1) << 1) + 2, ((h >> 1) << 1) + 2]
+}
+pub fn clipped_radius(radius: u32, size: [u32; 2]) -> u32 {
+    radius.min((size[0].min(size[1]) / 2).saturating_sub(1) / 2)
+}
+pub fn degree(amount: f32) -> f32 {
+    let a = amount.clamp(0., 1.);
+    if a <= 0.3 { a / 0.3 * 0.5 } else { 0.5 + (a - 0.3) / (1.0 - 0.3) * 0.5 }
+}
+pub fn area_gain(face_area_percent: f32) -> f32 {
+    0.3 + ((face_area_percent - 1.) / 4.).clamp(0., 1.) * 0.4
+}
+pub fn high_byte(source: u8, low: u8) -> u8 {
+    ((f32::from(source) - f32::from(low)) * 0.5 + 128.).clamp(0., 255.) as u8
+}
+pub fn recombine(source: u8, low: u8, high: u8, mask: u8, amount: f32, detail: f32, scale: f32) -> u8 {
+    if mask == 0 || amount <= 0. { return source; }
+    let gain = ((detail + detail) - 1.) * scale + 1.;
+    let residual = f32::from(high) - 128.;
+    let c = ((residual + residual) * gain + f32::from(low)).trunc().clamp(0., 255.);
+    let d = degree(amount);
+    let b = (f32::from(source) * (1. - d) + c * d).trunc();
+    let p = f32::from(mask) * INV255;
+    (f32::from(source) * (1. - p) + b * p).trunc() as u8
+}
+pub fn detail_blend(original: u8, corrected: u8, permission: u8) -> u8 {
+    ((u32::from(corrected) * u32::from(permission) + u32::from(original) * (255 - u32::from(permission))) as f32 * INV255) as u8
+}
+
+/// CPU doubles construct the native spline once; GPU uses its exact LOW8 bytes.
+/// Index 255 deliberately takes the original tangent-extrapolation branch.
+pub fn brightness_lut(new_mean: u8, target: u8) -> [u8; 256] {
+    let mut table = std::array::from_fn(|i| i as u8);
+    if new_mean == 0 || new_mean == 255 { return table; }
+    let x = f64::from(f32::from(new_mean) / 255.);
+    let y = f64::from(f32::from(target) / 255.);
+    let h = 1. - x;
+    let s0 = y / x;
+    let s1 = (1. - y) / h;
+    let b = (s1 - s0) * 1.5;
+    let third = f64::from_bits(0x3fd5555555555555);
+    let a0 = b * third / x;
+    let a1 = -b * third / h;
+    let c0 = b * -third * x + s0;
+    let c1 = (b + b) * -third * h + s1;
+    let c2 = ((a1 * 3.) * h) * h + (b + b) * h + c1;
+    for (index, out) in table.iter_mut().enumerate() {
+        let u = index as f64 * f64::from_bits(0x3f70101010101027);
+        let t = u - x;
+        let e = u - 1.;
+        let value = if u <= x { ((a0 * u) * u + c0) * u }
+            else if u <= 1. { ((a1 * t + b) * t + c1) * t + y }
+            else { c2 * e + 1. };
+        *out = (value * 255.) as i32 as u8;
+    }
+    table
+}
+pub fn packed_brightness_lut() -> &'static [u32] {
+    static TABLE: std::sync::OnceLock<Vec<u32>> = std::sync::OnceLock::new();
+    TABLE.get_or_init(|| {
+        let mut packed = Vec::with_capacity(LUT_BYTES as usize / 4);
+        for mean in 0..=255u8 {
+            for old in 0..=255u8 {
+                let lut = brightness_lut(mean, old.saturating_add(2));
+                packed.extend(lut.chunks_exact(4).map(|v| u32::from_le_bytes(v.try_into().unwrap())));
+            }
+        }
+        packed
+    })
+}
+
+/// Native RGB8 linear resize coefficients: binary64 center -> binary32 -> 11-bit nearest-even.
+/// Stored per axis so WGSL never approximates binary64 coordinate construction.
+pub fn resize_axes(source: [u32; 2], output: [u32; 2]) -> Vec<[i32; 4]> {
+    let mut out = Vec::with_capacity((output[0] + output[1]) as usize);
+    for axis in 0..2 {
+        for i in 0..output[axis] {
+            let p = ((f64::from(i) + 0.5) * (f64::from(source[axis]) / f64::from(output[axis])) - 0.5) as f32;
+            let base = p.floor() as i32;
+            let fraction = if axis == 0 && (base < 0 || base >= source[axis] as i32 - 1) { 0. } else { p - base as f32 };
+            out.push([base, ((1. - fraction) * 2048.).round_ties_even() as i32, (fraction * 2048.).round_ties_even() as i32, 0]);
+        }
+    }
+    out
+}
+pub fn resize_rgb(source: &[[u8; 3]], size: [u32; 2], output: [u32; 2]) -> Vec<[u8; 3]> {
+    let axes = resize_axes(size, output);
+    let at = |x: i32, y: i32, c: usize| i32::from(source[(y.clamp(0, size[1] as i32 - 1) as u32 * size[0] + x.clamp(0, size[0] as i32 - 1) as u32) as usize][c]);
+    (0..output[0] * output[1]).map(|i| {
+        let x = axes[(i % output[0]) as usize];
+        let y = axes[(output[0] + i / output[0]) as usize];
+        std::array::from_fn(|c| {
+            if size == output.map(|v| 2 * v) {
+                let xx = (i % output[0] * 2) as i32;
+                let yy = (i / output[0] * 2) as i32;
+                return ((at(xx, yy, c) + at(xx+1, yy, c) + at(xx, yy+1, c) + at(xx+1, yy+1, c) + 2) >> 2) as u8;
+            }
+            let left = x[0].clamp(0, size[0] as i32 - 1);
+            let horizontal = |row| at(left, row, c) * x[1] + at(left+1, row, c) * x[2];
+            let v0 = ((horizontal(y[0]) >> 4) * y[1]) >> 16;
+            let v1 = ((horizontal(y[0]+1) >> 4) * y[2]) >> 16;
+            ((v0 + v1 + 2) >> 2) as u8
+        })
+    }).collect()
+}
+pub fn triangular(source: &[[u8; 3]], size: [u32; 2], radius: u32, vertical: bool) -> Vec<[u8; 3]> {
+    let r = radius as i32;
+    (0..size[0] * size[1]).map(|i| std::array::from_fn(|c| {
+        let x = (i % size[0]) as i32;
+        let y = (i / size[0]) as i32;
+        let sum: u32 = (-r..=r).map(|k| {
+            let xx = (x + if vertical { 0 } else { k }).clamp(0, size[0] as i32 - 1);
+            let yy = (y + if vertical { k } else { 0 }).clamp(0, size[1] as i32 - 1);
+            (r + 1 - k.abs()) as u32 * u32::from(source[(yy as u32 * size[0] + xx as u32) as usize][c])
+        }).sum();
+        (sum / ((radius + 1) * (radius + 1))) as u8
+    })).collect()
+}
+pub fn histogram_surface(source: &[[u8; 3]], size: [u32; 2], radius: u32, range: u32) -> Vec<[u8; 3]> {
+    if radius == 0 { return source.to_vec(); }
+    assert!((1..=255).contains(&range) && radius <= 255);
+    let scale = 255. / (range as f32 * 2.5);
+    let r = radius as i32;
+    (0..size[0] * size[1]).map(|i| std::array::from_fn(|c| {
+        let center = source[i as usize][c];
+        let mut hist = [0u32; 256];
+        for dy in -r..=r { for dx in -r..=r {
+            let x = (i as i32 % size[0] as i32 + dx).clamp(0, size[0] as i32 - 1);
+            let y = (i as i32 / size[0] as i32 + dy).clamp(0, size[1] as i32 - 1);
+            hist[source[(y as u32 * size[0] + x as u32) as usize][c] as usize] += 1;
+        }}
+        let (mut numerator, mut denominator) = (0f32, 0f32);
+        for (bin, &count) in hist.iter().enumerate() { if count != 0 {
+            let w = (((bin as i32 - i32::from(center)).abs() as f32 * -INV255) * scale + 1.).max(0.);
+            let weighted = count as f32 * w;
+            numerator += bin as f32 * weighted;
+            denominator += weighted;
+        }}
+        if denominator == 0. { center } else { (numerator / denominator).clamp(0., 255.) as u8 }
+    })).collect()
+}
+fn means(source: &[[u8; 3]], mask: &[u8]) -> [u8; 3] {
+    let mut sums = [0u64; 3]; let mut count = 0;
+    for (rgb, m) in source.iter().zip(mask) { if *m >= 200 {
+        count += 1; for c in 0..3 { sums[c] += u64::from(rgb[c]); }
+    }}
+    sums.map(|v| if count == 0 { 0 } else { (v / count) as u8 })
+}
+#[derive(Debug)]
+pub struct PreparedStages {
+    pub work_size: [u32; 2], pub work: Vec<[u8; 3]>, pub horizontal: Vec<[u8; 3]>,
+    pub vertical: Vec<[u8; 3]>, pub low: Vec<[u8; 3]>, pub high: Vec<[u8; 3]>,
+    pub filtered: Vec<[u8; 3]>, pub restored: Vec<[u8; 3]>, pub output: Vec<[u8; 3]>,
+    pub before_mean: [u8; 3], pub after_mean: [u8; 3],
+}
+/// Independent scalar reference for one explicitly prepared ROI, including every byte boundary.
+pub fn prepared(source: &[[u8; 3]], mask: &[u8], detail_permission: Option<&[u8]>, size: [u32; 2], resolved: Resolved, amount: f32, high: f32, scale: f32) -> Result<PreparedStages> {
+    let pixels = u64::from(size[0]) * u64::from(size[1]);
+    ensure!(size.iter().all(|v| *v > 0 && *v <= 16384) && pixels <= 100_000_000 && source.len() as u64 == pixels && mask.len() == source.len(), "invalid prepared RGB8/mask extent");
+    ensure!(detail_permission.is_none_or(|m| m.len() == source.len()), "HLF detail permission extent mismatch");
+    ensure!(resolved.processing.iter().all(|v| *v > 0 && *v <= 16384) && resolved.radius <= 255 && (1..=255).contains(&resolved.range) && resolved.decomposition_radius <= 255, "invalid resolved HLF parameters");
+    ensure!([amount, high, scale].iter().all(|v| v.is_finite()) && (0. ..=1.).contains(&amount) && (0. ..=1.).contains(&high) && (0. ..=1.).contains(&scale), "invalid HLF coefficients");
+    let work_size = work_size(size);
+    let work = resize_rgb(source, size, work_size);
+    let radius = clipped_radius(resolved.decomposition_radius, work_size);
+    let horizontal = triangular(&work, work_size, radius, false);
+    let vertical = triangular(&horizontal, work_size, radius, true);
+    let low = resize_rgb(&vertical, work_size, size);
+    let high_bytes: Vec<_> = source.iter().zip(&low).map(|(s, l)| std::array::from_fn(|c| high_byte(s[c], l[c]))).collect();
+    let filtered = if resolved.radius == 0 { low.clone() } else {
+        let small = if resolved.processing == size { low.clone() } else { resize_rgb(&low, size, resolved.processing) };
+        let filtered = histogram_surface(&small, resolved.processing, resolved.radius, resolved.range);
+        if resolved.processing == size { filtered } else { resize_rgb(&filtered, resolved.processing, size) }
+    };
+    let before_mean = means(&low, mask); let after_mean = means(&filtered, mask);
+    let tables: [[u8; 256]; 3] = std::array::from_fn(|c| brightness_lut(after_mean[c], before_mean[c].saturating_add(2)));
+    let restored: Vec<_> = filtered.iter().enumerate().map(|(i, rgb)| std::array::from_fn(|c| {
+        let v = if resolved.radius == 0 || before_mean == after_mean { rgb[c] } else { tables[c][rgb[c] as usize] };
+        if resolved.radius == 0 { v } else { detail_permission.map_or(v, |m| detail_blend(low[i][c], v, m[i])) }
+    })).collect();
+    let output = source.iter().enumerate().map(|(i, rgb)| std::array::from_fn(|c| recombine(rgb[c], restored[i][c], high_bytes[i][c], mask[i], amount, high, scale))).collect();
+    Ok(PreparedStages { work_size, work, horizontal, vertical, low, high: high_bytes, filtered, restored, output, before_mean, after_mean })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn resolver_presets_and_integer_order() {
+        assert_eq!(resolve([768, 600], [768, 600], Preset::Face, 0.5), Resolved { decomposition_radius: 5, processing: [768, 600], radius: 20, range: 15 });
+        assert_eq!(resolve([769, 600], [769, 600], Preset::Face, 0.5), Resolved { decomposition_radius: 5, processing: [384, 300], radius: 10, range: 15 });
+        assert_eq!(resolve([2048, 1024], [2048, 1024], Preset::Face, 1.), Resolved { decomposition_radius: 13, processing: [682, 341], radius: 20, range: 22 });
+        assert_eq!(resolve([2048, 1024], [2048, 1024], Preset::Body, 1.), Resolved { decomposition_radius: 8, processing: [1024, 512], radius: 18, range: 15 });
+        assert_eq!(work_size([4000, 3000]), [3466, 2600]);
+        assert_eq!(work_size([3, 2]), [4, 4]);
+        assert_eq!([degree(0.), degree(0.3), degree(1.)], [0., 0.5, 1.]);
+        assert_eq!([area_gain(1.), area_gain(3.), area_gain(5.)], [0.3, 0.5, 0.70000005]);
+    }
+    #[test]
+    fn integer_axes_and_lossy_high_are_observable() {
+        let src = [[0; 3], [1; 3], [4; 3], [9; 3]];
+        let horizontal = triangular(&src, [2, 2], 1, false);
+        assert_eq!(horizontal, [[0; 3], [0; 3], [5; 3], [7; 3]]);
+        assert_eq!(triangular(&horizontal, [2, 2], 1, true), [[1; 3], [1; 3], [3; 3], [5; 3]]);
+        assert_eq!(high_byte(99, 100), 127);
+        assert_eq!(high_byte(101, 100), 128);
+        assert_eq!(recombine(99, 100, 127, 255, 1., 0.5, 1.), 98);
+        assert_eq!(recombine(99, 100, 127, 0, 1., 0.5, 1.), 99);
+        assert_eq!(recombine(99, 100, 127, 255, 0., 0.5, 1.), 99);
+    }
+    #[test]
+    fn histogram_is_per_channel_replicated_and_not_skin_gated() {
+        let src = [[10, 100, 230], [20, 110, 220], [30, 120, 210]];
+        assert_eq!(histogram_surface(&src, [3, 1], 1, 10), [[12, 102, 227], [19, 109, 219], [27, 117, 212]]);
+        let r = Resolved { decomposition_radius: 0, processing: [3, 1], radius: 1, range: 10 };
+        let stages = prepared(&src, &[0; 3], None, [3, 1], r, 1., 0.5, 1.).unwrap();
+        assert_eq!(stages.before_mean, [0; 3]); assert_eq!(stages.after_mean, [0; 3]);
+        assert_eq!(stages.output, src); assert_ne!(stages.filtered, stages.low);
+    }
+    #[test]
+    fn spline_mean_threshold_detail_and_stepwise_blend() {
+        assert_eq!(brightness_lut(0, 80), std::array::from_fn(|i| i as u8));
+        assert_eq!(brightness_lut(255, 80), std::array::from_fn(|i| i as u8));
+        // Native normalized-f32 knots put this value just below 102 before truncation.
+        assert_eq!(brightness_lut(100, 102)[100], 101);
+        assert_eq!(means(&[[10, 20, 30], [200, 210, 220]], &[199, 200]), [200, 210, 220]);
+        assert_eq!(detail_blend(17, 198, 0), 17); assert_eq!(detail_blend(17, 198, 255), 198);
+        assert_eq!(detail_blend(17, 198, 128), 107);
+        assert_eq!(recombine(101, 123, 120, 128, 0.3, 0.7, 0.5), 101);
+        let src = [[90, 120, 140], [130, 160, 200], [200, 190, 180], [40, 90, 130]];
+        let r = Resolved { decomposition_radius: 1, processing: [2, 2], radius: 1, range: 15 };
+        let result = prepared(&src, &[255; 4], Some(&[0; 4]), [2, 2], r, 0.3, 0.55, 0.5).unwrap();
+        assert_eq!(result.restored, result.low);
+        assert!(prepared(&src, &[255; 3], None, [2, 2], r, 1., 0.5, 1.).is_err());
+    }
+}

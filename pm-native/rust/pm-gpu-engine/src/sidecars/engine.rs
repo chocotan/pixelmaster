@@ -1,0 +1,94 @@
+use crate::{aux::local_controls::MaskMetadata, Inner, WgpuRenderEngine};
+use anyhow::{anyhow, Result};
+impl WgpuRenderEngine {
+    /// Publish 110 record-major 256xRGBA LUTs prepared by the shared host CurveBank.
+    pub fn set_local_curve_lut(&self, lut: &[[f32; 4]]) -> Result<()> {
+        self.context.check()?;
+        let mut inner = self
+            .inner
+            .lock()
+            .map_err(|_| anyhow!("GPU renderer state poisoned"))?;
+        if let Some(scope) = &inner.private_file_cache {
+            scope.check_owner()?;
+            scope.sidecars().check_curve_lut(lut)?;
+        }
+        let Inner { sidecars, pool, .. } = &mut *inner;
+        sidecars.replace_local_curves(&self.context, pool, lut)
+    }
+    /// Atomically replaces a source-owned AI/person semantic bank after peak-budget reservation.
+    pub fn set_local_mask_bank(
+        &self,
+        width: u32,
+        height: u32,
+        channels: u32,
+        bank: &[u8],
+    ) -> Result<()> {
+        self.set_mask_bank(
+            MaskMetadata {
+                width,
+                height,
+                channels,
+            },
+            bank,
+            false,
+        )
+    }
+    /// Interleaved custom mask channels 1..8. Missing channels retain zero coverage.
+    pub fn set_custom_mask_bank(
+        &self,
+        width: u32,
+        height: u32,
+        channels: u32,
+        bank: &[u8],
+    ) -> Result<()> {
+        self.set_mask_bank(
+            MaskMetadata {
+                width,
+                height,
+                channels,
+            },
+            bank,
+            true,
+        )
+    }
+    /// Rasterize a persistent source-owned document to an eight-channel GPU bank.
+    /// Only an explicitly requested diagnostic overlay crosses the GPU boundary.
+    pub fn set_custom_mask_document(
+        &self,
+        document: pm_render_contract::CustomMaskDocument,
+        diagnostic_slot: Option<u8>,
+        diagnostic_transform: Option<pm_render_contract::AiTransform>,
+    ) -> Result<Option<Vec<u8>>> {
+        self.context.check()?;
+        let mut inner = self
+            .inner
+            .lock()
+            .map_err(|_| anyhow!("GPU renderer state poisoned"))?;
+        let Inner {
+            sidecars,
+            pool,
+            source,
+            ..
+        } = &mut *inner;
+        let source = source
+            .as_ref()
+            .ok_or_else(|| anyhow!("custom document requires a loaded source"))?;
+        sidecars.replace_document(
+            &self.context,
+            pool,
+            source,
+            document,
+            diagnostic_slot,
+            diagnostic_transform,
+        )
+    }
+    fn set_mask_bank(&self, metadata: MaskMetadata, bank: &[u8], custom: bool) -> Result<()> {
+        self.context.check()?;
+        let mut inner = self
+            .inner
+            .lock()
+            .map_err(|_| anyhow!("GPU renderer state poisoned"))?;
+        let Inner { sidecars, pool, graph, .. } = &mut *inner;
+        sidecars.replace_cached(&self.context, pool, metadata, bank, custom, Some(&mut graph.cache))
+    }
+}

@@ -1,0 +1,50 @@
+use super::*;
+
+pub(crate) fn validate_finite_params(params: &AdjustParams) -> Result<()> {
+    anyhow::ensure!([params.skin_temperature, params.skin_tint, params.body_slim, params.long_legs,
+        params.distortion, params.chromatic_aberration, params.keystone_v, params.keystone_h]
+        .iter().all(|value| value.is_finite() && (-100.0..=100.0).contains(value)),
+        "signed skin, body reshape, and lens geometry controls must be finite within -100..100");
+    anyhow::ensure!([params.silkworm, params.fade, params.soft_glow, params.portrait_blur, params.color_dispersion, params.radial_blur]
+        .iter().all(|value| value.is_finite() && (0.0..=100.0).contains(value)),
+        "silkworm and optical/film effect controls must be finite within 0..100");
+    anyhow::ensure!([params.teeth_brightness, params.teeth_desaturation]
+        .iter().all(|value| (0.0..=100.0).contains(value)), "invalid teeth color settings");
+    anyhow::ensure!((0.0..=5.0).contains(&params.hdr_max_ev) && [params.sdr_brightness,params.sdr_contrast,params.sdr_highlights,
+        params.sdr_shadows,params.sdr_whites,params.sdr_clarity].iter().all(|v|(-100.0..=100.0).contains(v)),"invalid HDR/SDR rendition settings");
+    if !(0.0..=2.0).contains(&params.vignette_style) || params.vignette_style.fract() != 0.0 {
+        bail!("invalid vignette style");
+    }
+    if !(0.0..=crate::point_color::MAX_POINTS as f32).contains(&params.point_count)
+        || params.point_count.fract() != 0.0
+    {
+        bail!("invalid point color sample count");
+    }
+    if !(0.0..=5.0).contains(&params.profile_id)
+        || params.profile_id.fract() != 0.0
+        || !(0.0..=200.0).contains(&params.profile_amount)
+    {
+        bail!("unsupported profile or profile amount");
+    }
+    let mut value = serde_json::to_value(params).context("serialize typed Halide parameters")?;
+    if let Some(object)=value.as_object_mut() {
+        object.remove("hdrEnabled");
+    }
+    // Crop has a typed enum and booleans; its finite values and ranges are
+    // validated explicitly in new()/with_crop_source(), not as scalar controls.
+    if let Some(fields) = value.as_object_mut() {
+        fields.remove("crop");
+    }
+    fn finite(value: &serde_json::Value) -> bool {
+        match value {
+            serde_json::Value::Number(number) => number.as_f64().is_some_and(f64::is_finite),
+            serde_json::Value::Array(values) => values.iter().all(finite),
+            serde_json::Value::Object(values) => values.values().all(finite),
+            _ => false,
+        }
+    }
+    if !finite(&value) {
+        bail!("typed Halide parameters contain a non-finite or unexpected value");
+    }
+    Ok(())
+}

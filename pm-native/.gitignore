@@ -1,0 +1,12 @@
+/target/
+/ml/qa/
+/ml/data/
+/ml/exports/
+/ml/runs/
+/ml/logs/
+/ml/evaluations/
+/models/
+/docs/internal/
+/docs/research/
+*.pmp
+*.log

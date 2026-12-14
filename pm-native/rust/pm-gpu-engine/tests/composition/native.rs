@@ -1,0 +1,72 @@
+#[path = "../../../test-support/reference_fixture.rs"]
+mod reference_fixture;
+use super::support::*;
+use pm_gpu_engine::{GpuContext,passes::{portrait_beauty::{composition::*,correction::*,moisture::SourcePrecision,statistics::*,unification::SemanticPackedMask,BeautyInputs,BeautyDispatch,resource_plan::MaskCoverage},skin_tone::{SkinMeanSource,SkinMeanPixels}},texture_pool::{TexturePool,DEFAULT_TEXTURE_BUDGET},uniforms::{beauty::BeautyParams,skin::ActiveFace},graph::node::{RenderPassNode,NodeId}};
+use std::{fs,path::Path};
+use wgpu::util::DeviceExt;
+#[test]
+#[ignore="GPU + saved genuine native complete S3 JIT/runtime fixtures"]
+fn genuine_complete_native_graph_combinations() {
+    let ctx=GpuContext::new().unwrap();ctx.device.on_uncaptured_error(Box::new(|error|panic!("composition GPU validation: {error}")));let root=Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");let dir=root.join("ml/qa/wgpu-phase2/portrait/composition/oracle-v2");let index=fs::read_to_string(dir.join("cases.tsv")).unwrap();let manifest=fs::read_to_string(dir.join(&reference_fixture::name("reference.json"))).unwrap();
+    assert!(manifest.contains(&sha(&dir.join("cases.tsv"))));
+    for path in ["ml/tools/s3_composition_native_v2.cpp","ml/tools/prepare_s3_composition_v2.py",&reference_fixture::name("local-provider/portrait_unification_reference"),"rust/pm-halide-worker/halide/generator/graph/portrait.h","rust/pm-halide-worker/halide/generator/tone_color.cpp","rust/pm-halide-worker/halide/runtime/source_bridge.cpp","rust/pm-halide-worker/halide/runtime/portraiture_water.h","rust/pm-halide-worker/halide/runtime/portrait_host_stats.h"] {assert!(manifest.contains(&format!("\"{path}\": \"{}\"",sha(&root.join(path)))),"stale native provider {path}");}
+    let passes=[CompositionPass::new(&ctx.device).unwrap(),CompositionPass::with_output_format(&ctx.device,wgpu::TextureFormat::Rgba16Float).unwrap()];
+    let mut results=Vec::new();let mut failures=Vec::new();let mut contract_checked=std::env::var_os("PM_S3_ISOLATE").is_some();let mut count=0;
+    for (ordinal,line) in index.lines().enumerate() {
+        let c:Vec<_>=line.split_whitespace().collect();let name=c[0];let n=|i:usize|c[i].parse::<u32>().unwrap();let [w,h]=[n(1),n(2)];let size=[w,h];let mask_size=[n(3),n(4)];let epoch=u64::from(n(5));let out=dir.join(name);
+        for file in ["source32.f32","source16.f32","source.f16","face.u8","semantic.u8","fields.f32","lookup.u8",&reference_fixture::name("stats.reference.f32"),&reference_fixture::name("reference16.rgb8"),&reference_fixture::name("reference32.rgb8"),"native-mask.rgba8","outer-mask.u8"] {assert!(manifest.contains(&format!("\"{name}/{file}\": \"{}\"",sha(&out.join(file)))),"stale fixture {name}/{file}");}
+        let values:Vec<f32>=c[6..].iter().map(|s|s.parse().unwrap()).collect();let p=BeautyParams {face_hl:values[0..4].try_into().unwrap(),body_hl:values[4..8].try_into().unwrap(),smooth:values[8..12].try_into().unwrap(),repair:values[12..16].try_into().unwrap(),unify:values[16..20].try_into().unwrap(),moisturize:values[20..24].try_into().unwrap()};
+        let face_data=fs::read(out.join("face.u8")).unwrap();let semantic_data=fs::read(out.join("semantic.u8")).unwrap();let original32=rgba(&fs::read(out.join("source32.f32")).unwrap(),wgpu::TextureFormat::Rgba32Float);
+        let sk=StatisticsKey::new([ordinal as u64+1,1],1,1,1,ActiveFace::All,StatisticsOrigin::Original).unwrap();
+        let stats=measure_portrait_statistics(StatisticsSource {pixels:SkinMeanSource {extent:size,pixels:SkinMeanPixels::LinearF32(&original32)},origin:StatisticsOrigin::Original},Some(StatisticsMask {extent:mask_size,channels:4,bytes:&face_data}),Some(StatisticsMask {extent:mask_size,channels:68,bytes:&semantic_data}),sk).unwrap().unwrap();
+        let measured:Vec<u8>=std::iter::once(stats.mean().mean_luma()).chain(stats.body_deltas().iter().flatten().copied()).flat_map(f32::to_le_bytes).collect();assert_eq!(measured,fs::read(out.join(&reference_fixture::name("stats.reference.f32"))).unwrap(),"actual host robust median statistics {name}");
+        let mask=texture(&ctx.device,mask_size[0],mask_size[1],wgpu::TextureFormat::Rgba8Unorm);upload(&ctx,&mask,&face_data);let fields=texture(&ctx.device,w,h,wgpu::TextureFormat::Rgba32Float);upload(&ctx,&fields,&fs::read(out.join("fields.f32")).unwrap());
+        let lookup=texture(&ctx.device,if epoch==0 {1} else {mask_size[0]},if epoch==0 {1} else {mask_size[1]},wgpu::TextureFormat::Rgba8Uint);upload(&ctx,&lookup,&fs::read(out.join("lookup.u8")).unwrap());
+        let semantics=ctx.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {label:Some("actual native semantic bank"),contents:&semantic_data,usage:wgpu::BufferUsages::STORAGE});
+        let key=CorrectionKey {source_id:sk.source_id,source_revision:sk.source_revision,mask_revision:1,geometry_revision:u64::from(name.contains("source-flip")||name.contains("source-fraction")||name.contains("moist-flip")),repair_revision:epoch,canvas:size};
+        let coverage=if name.ends_with("empty-mask") {MaskCoverage::Empty} else {MaskCoverage::Present};let plan=CompositionPlan::new(w,h,&p,coverage).unwrap();
+        for (suffix,precision) in [("32",SourcePrecision::LinearRgba32),("16",SourcePrecision::LinearRgba16)] {
+            let source=fs::read(out.join(if suffix=="16" {"source.f16"} else {"source32.f32"})).unwrap();let original=rgba(&source,precision.format());let input=texture(&ctx.device,w,h,precision.format());upload(&ctx,&input,&source);let native=fs::read(out.join(reference_fixture::name(&format!("reference{suffix}.rgb8")))).unwrap();
+            let inputs=CompositionInputs {beauty:BeautyInputs {face_mask:Some(&mask),source_fields:Some(&fields),coverage,mask_revision:1,geometry_revision:key.geometry_revision,canvas:size,tile_origin:[0,0]},source_precision:precision,key,inpaint:Some(InpaintProtection {occupancy:&lookup,key}),statistics:Some(&stats),statistics_key:sk,semantics:Some(SemanticPackedMask {buffer:&semantics,extent:mask_size,key:sk})};
+            for pass in &passes {
+                let output=texture(&ctx.device,w,h,pass.output_format());let staging=u64::from((w*16).div_ceil(256)*256)*u64::from(h);let caller=CallerReservation::for_inputs(&input,&output,&inputs,staging).unwrap();let mut pool=TexturePool::new(DEFAULT_TEXTURE_BUDGET);let a=plan.allocate(&ctx.device,&mut pool,key,caller).unwrap();assert_eq!(pool.allocated_bytes(),a.reserved_bytes());
+                if !contract_checked && !plan.is_identity() && p.unify[1]>0. {super::contracts::rejections(&ctx,pass,&input,&output,&plan,&inputs,&a);contract_checked=true;}
+                let node=CompositionNode::new(pass,&plan,inputs,Some(&a)).unwrap();assert_eq!(node.id(),NodeId::PortraitBeauty);assert_eq!(node.output_format(),pass.output_format());assert_eq!(node.plan().dispatch_count(),plan.dispatch_count());
+                let mut e=ctx.device.create_command_encoder(&Default::default());let state=pass.encode(&ctx.device,&mut e,&input,&output,&plan,&inputs,Some(&a)).unwrap();ctx.check().unwrap();let bypass=state==BeautyDispatch::Bypassed;let format=if bypass {precision.format()} else {pass.output_format()};let raw=read(&ctx,e,if bypass {&input} else {&output});let actual=rgba(&raw,format);ctx.check().unwrap();if bypass {assert_eq!(raw,source);assert_eq!(pool.allocated_bytes(),0);}
+                for (pixel,(v,o)) in actual.iter().zip(&original).enumerate() {let expected=if format==wgpu::TextureFormat::Rgba16Float {half::f16::from_f32(o[3]).to_f32()} else {o[3]};assert_eq!(v[3].to_bits(),expected.to_bits(),"original alpha {name}/{suffix}/{pixel}: rgba={v:?}, source={o:?}");}
+                let mut byte_max=0;let mut byte_psnr=f64::INFINITY;let mut linear_delta=0f32;let mut expected_display=encoded(&original);
+                if !bypass {
+                    let final_byte=a.image(&plan,plan.final_byte_image().unwrap());let bytes=read(&ctx,ctx.device.create_command_encoder(&Default::default()),final_byte);let rgb:Vec<_>=bytes.chunks_exact(4).flat_map(|v|v[..3].iter().copied()).collect();(byte_max,byte_psnr)=metric(&rgb,&native);
+                    let mask_image=plan.images.iter().position(|i|i.name=="native masks").unwrap();
+                    // Only compare masks while their lifetime actually reaches the exit;
+                    // the final raw gate is independently supplied by the native oracle.
+                    if plan.images[mask_image].last_dispatch+1==plan.dispatch_count() {assert_eq!(read(&ctx,ctx.device.create_command_encoder(&Default::default()),a.image(&plan,mask_image)),fs::read(out.join("native-mask.rgba8")).unwrap());}
+                    let outer=fs::read(out.join("outer-mask.u8")).unwrap();let baseline=exit_baseline(&ctx,&input,final_byte,&mask,&fields,p.repair[1]);
+                    let expected_linear:Vec<[f32;4]>=original.iter().enumerate().map(|(i,o)|std::array::from_fn(|ch|if ch==3 || outer[i]==0 {o[ch]} else {decode(native[i*3+ch])+(o[ch]-1.).max(0.)})).collect();
+                    expected_display=encoded(&expected_linear);
+                    for (i,(v,o)) in actual.iter().zip(&original).enumerate() {for ch in 0..3 {
+                        let expected=if outer[i]!=0 {baseline[i][ch]+(o[ch]-1.).max(0.)} else {o[ch]};let expected=if format==wgpu::TextureFormat::Rgba16Float {half::f16::from_f32(expected).to_f32()} else {expected};
+                        assert_eq!(v[ch].to_bits(),expected.to_bits(),"single F32 HDR residual and native raw gate {name}/{suffix}/{i}/{ch}, outer={} actual={} original={} baseline={}",outer[i],v[ch],o[ch],baseline[i][ch]);linear_delta=linear_delta.max((v[ch]-expected_linear[i][ch]).abs());
+                    }}
+                    fs::write(out.join(format!("in{suffix}-out{:?}.gpu.byte.rgba8",pass.output_format())),&bytes).unwrap();
+                }
+                let (max,psnr)=metric(&encoded(&actual),&expected_display);let gate=if bypass {65.} else {52.};let ok=max<=1 && psnr>=gate && byte_max<=1 && byte_psnr>=gate;let label=format!("in{suffix}-out{:?}",pass.output_format());
+                eprintln!("S3 {name} {label}: max={max} PSNR={psnr:.5} byte max={byte_max} PSNR={byte_psnr:.5} F32 delta={linear_delta}");
+                ppm(&out.join(format!("{label}-gpu.ppm")),&encoded(&actual),w,h);ppm(&out.join(reference_fixture::name(&format!("{label}-reference.ppm"))),&expected_display,w,h);let difference:Vec<_>=encoded(&actual).iter().zip(&expected_display).map(|(a,b)|a.abs_diff(*b).saturating_mul(16)).collect();ppm(&out.join(format!("{label}-diff-x16.ppm")),&difference,w,h);fs::write(out.join(format!("{label}.gpu.linear")),&raw).unwrap();
+                let finite=|v:f64|if v.is_finite() {v.to_string()} else {"null".into()};results.push(format!("{{\"case\":\"{name}\",\"format\":\"{label}\",\"max_delta\":{max},\"psnr_db\":{},\"byte_max\":{byte_max},\"byte_psnr_db\":{},\"linear_max_delta\":{linear_delta},\"physical_bytes\":{},\"dispatches\":{},\"passed\":{ok}}}",finite(psnr),finite(byte_psnr),a.reserved_bytes(),plan.dispatch_count()));if !ok {failures.push(format!("{name}/{label}"));}
+                if suffix=="32" && pass.output_format()==wgpu::TextureFormat::Rgba32Float && (name.contains("prefix-") || std::env::var_os("PM_S3_CHECKPOINTS").is_some()) {super::diagnostics::snapshots(&ctx,pass,&input,&output,&plan,&inputs,&out);}
+                if suffix=="32" && pass.output_format()==wgpu::TextureFormat::Rgba32Float && std::env::var("PM_S3_FLOAT_CASES").is_ok_and(|s|s.split(',').any(|n|n==name)) {
+                    let mut smooth=p;smooth.smooth[2]=0.;let smooth_plan=CompositionPlan::new(w,h,&smooth,coverage).unwrap();let folder=out.join("smooth-diagnostic");fs::create_dir_all(&folder).unwrap();super::diagnostics::snapshots(&ctx,pass,&input,&output,&smooth_plan,&inputs,&folder);
+                }
+                a.release(&mut pool).unwrap();assert_eq!(pool.allocated_bytes(),0);count+=1;
+            }
+        }
+    }
+    fs::write(dir.join("report.json"),format!("{{\"gpu\":\"{}\",\"comparisons\":{count},\"failed\":{},\"cases\":[{}]}}\n",ctx.identity.name,failures.len(),results.join(",\n"))).unwrap();assert_eq!(count,384);assert!(failures.is_empty(),"native complete S3 failures: {}",failures.join(", "));
+}
+fn exit_baseline(ctx:&GpuContext,original:&wgpu::Texture,bytes:&wgpu::Texture,mask:&wgpu::Texture,fields:&wgpu::Texture,pouch:f32)->Vec<[f32;4]> {
+    let data=read(ctx,ctx.device.create_command_encoder(&Default::default()),original);let source=rgba(&data,original.format());let clamped:Vec<u8>=source.iter().flat_map(|v|[v[0].min(1.),v[1].min(1.),v[2].min(1.),v[3]]).flat_map(f32::to_le_bytes).collect();let input=texture(&ctx.device,original.width(),original.height(),wgpu::TextureFormat::Rgba32Float);upload(ctx,&input,&clamped);let output=texture(&ctx.device,original.width(),original.height(),wgpu::TextureFormat::Rgba32Float);
+    let source=shader_sources(wgpu::TextureFormat::Rgba32Float).unwrap().into_iter().find(|(n,_)|*n=="exit").unwrap().1;let module=ctx.device.create_shader_module(wgpu::ShaderModuleDescriptor {label:Some("public production final exit baseline"),source:wgpu::ShaderSource::Wgsl(source.into())});let pipeline=ctx.device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {label:None,layout:None,module:&module,entry_point:Some("finish"),compilation_options:Default::default(),cache:None});
+    let mut u=bytemuck::cast_slice(&[original.width(),original.height(),0,0]).to_vec();u.extend_from_slice(bytemuck::cast_slice(&[pouch,0.,0.,0.]));let uniform=ctx.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {label:None,contents:&u,usage:wgpu::BufferUsages::UNIFORM});
+    let views:Vec<_>=[&input,mask,fields,bytes,&output].iter().map(|t|t.create_view(&Default::default())).collect();let mut entries:Vec<_>=views.iter().enumerate().map(|(i,v)|wgpu::BindGroupEntry {binding:i as u32,resource:wgpu::BindingResource::TextureView(v)}).collect();entries.push(wgpu::BindGroupEntry {binding:5,resource:uniform.as_entire_binding()});let bind=ctx.device.create_bind_group(&wgpu::BindGroupDescriptor {label:None,layout:&pipeline.get_bind_group_layout(0),entries:&entries});let mut e=ctx.device.create_command_encoder(&Default::default());{let mut p=e.begin_compute_pass(&Default::default());p.set_pipeline(&pipeline);p.set_bind_group(0,&bind,&[]);p.dispatch_workgroups(original.width().div_ceil(8),original.height().div_ceil(8),1);}rgba(&read(ctx,e,&output),wgpu::TextureFormat::Rgba32Float)
+}

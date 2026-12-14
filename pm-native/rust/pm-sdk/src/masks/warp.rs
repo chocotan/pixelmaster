@@ -1,0 +1,273 @@
+use anyhow::Result;
+use pm_ai::analyzer::PhotoAnalysis;
+use pm_ai::warp::LiquifyParams;
+use pm_engine::{AdjustParams, RenderBackend};
+
+#[derive(Clone, PartialEq, Eq)]
+struct WarpFieldCacheKey {
+    analysis_key: String,
+    source_w: u32,
+    source_h: u32,
+    max_edge: u32,
+    active_face: Option<usize>,
+    sig_bits: Vec<u32>,
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(super) static DENSE_WARP_BUILD_COUNT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+pub(super) fn build_dense_warp_cached(
+    analysis: &PhotoAnalysis,
+    params: &AdjustParams,
+    max_edge: u32,
+) -> Result<std::sync::Arc<pm_ai::warp::DenseWarpBuild>> {
+    use std::sync::{Arc, Mutex, OnceLock};
+    let liquify = liquify_params_from_adjust(params);
+    let active_face = if params.active_face >= 0.0 {
+        Some(params.active_face as usize)
+    } else {
+        None
+    };
+    let sig_bits: Vec<u32> = liquify.as_sig_vec().into_iter().map(f32::to_bits).collect();
+    let key = WarpFieldCacheKey {
+        analysis_key: crate::snapshot::analysis_payload_key(analysis),
+        source_w: analysis.source_width,
+        source_h: analysis.source_height,
+        max_edge,
+        active_face,
+        sig_bits,
+    };
+    static CACHE: OnceLock<Mutex<Vec<(WarpFieldCacheKey, Arc<pm_ai::warp::DenseWarpBuild>)>>> =
+        OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new(Vec::with_capacity(6)));
+    if let Ok(mut guard) = cache.lock() {
+        if let Some(pos) = guard.iter().position(|(k, _)| *k == key) {
+            let item = guard.remove(pos);
+            let out = item.1.clone();
+            guard.push(item);
+            return Ok(out);
+        }
+    }
+    #[cfg(test)]
+    DENSE_WARP_BUILD_COUNT.with(|count| count.set(count.get() + 1));
+    let built = Arc::new(pm_ai::warp::build_dense_warp_with_report(
+        analysis,
+        &liquify,
+        active_face,
+        max_edge,
+    )?);
+    if let Ok(mut guard) = cache.lock() {
+        if guard.len() >= 6 {
+            guard.remove(0);
+        }
+        guard.push((key, built.clone()));
+    }
+    Ok(built)
+}
+
+#[cfg(test)]
+pub(crate) fn body_support_for_params(
+    analysis: &PhotoAnalysis,
+    params: &AdjustParams,
+) -> Result<pm_ai::warp::BodySupportReport> {
+    Ok(build_dense_warp_cached(analysis, params, 768)?
+        .body_support
+        .clone())
+}
+
+#[cfg(test)]
+pub(crate) fn build_dense_warp_for_params(
+    analysis: &PhotoAnalysis,
+    params: &AdjustParams,
+) -> Result<pm_ai::warp::DenseWarpField> {
+    Ok(build_dense_warp_cached(analysis, params, 768)?
+        .field
+        .clone())
+}
+
+pub(crate) fn upload_geometry_anchors(
+    engine: &dyn RenderBackend,
+    analysis: &PhotoAnalysis,
+    params: &AdjustParams,
+) -> Result<pm_ai::warp::BodySupportReport> {
+    let built = pm_render_contract::span_timing::measure(
+        "prepare.denseWarpBuild",
+        "prepare.geometry",
+        || build_dense_warp_cached(analysis, params, 768),
+    )?;
+    let field = &built.field;
+    pm_render_contract::span_timing::measure("prepare.warpUpload", "prepare.geometry", || {
+        if field.is_identity() {
+            engine.set_warp_field(1, 1, &[0.0, 0.0])
+        } else {
+            engine.set_warp_field(field.width, field.height, &field.xy)
+        }
+    })?;
+    Ok(built.body_support.clone())
+}
+
+/// Backend uniforms must never reapply a fixed-band body fallback, even without analysis.
+#[inline]
+pub(crate) fn strip_halide_vertical_stretch_if_pose(
+    _analysis: Option<&PhotoAnalysis>,
+    params: &AdjustParams,
+) -> AdjustParams {
+    let mut out = *params;
+    out.long_legs = 0.0;
+    out.body_height = 0.0;
+    out
+}
+
+#[inline]
+pub(crate) fn effective_leg_k_for_analysis(
+    _analysis: &PhotoAnalysis,
+    _params: &AdjustParams,
+) -> f32 {
+    0.0
+}
+
+pub(crate) fn liquify_params_from_adjust(params: &AdjustParams) -> LiquifyParams {
+    LiquifyParams {
+        face_slim: params.face_slim,
+        face_slim_left: params.face_slim_left,
+        face_slim_right: params.face_slim_right,
+        face_fluency: params.face_fluency,
+        face_small: params.face_small,
+        v_face: params.v_face,
+        chin_len: params.chin_len,
+        chin_sharp: params.chin_sharp,
+        eye_size: params.eye_size,
+        eye_dist: params.eye_dist,
+        nose_size: params.nose_size,
+        mouth_size: params.mouth_size,
+        mouth_width: params.mouth_width,
+        body_slim: params.body_slim,
+        quangu: params.quangu,
+        hegu: params.hegu,
+        face_width: params.face_width,
+        temple: params.temple,
+        dianxiaba: params.dianxiaba,
+        shouxiaba: params.shouxiaba,
+        sym_liquify: params.sym_liquify,
+        eye_width: params.eye_width,
+        eye_height: params.eye_height,
+        eye_tilt: params.eye_tilt,
+        eye_corner_in: params.eye_corner_in,
+        eye_corner_out: params.eye_corner_out,
+        eye_lid_down: params.eye_lid_down,
+        nose_len: params.nose_len,
+        nose_tip: params.nose_tip,
+        nose_wing: params.nose_wing,
+        nose_bridge: params.nose_bridge,
+        nose_root: params.nose_root,
+        mouth_pos: params.mouth_pos,
+        upper_lip: params.upper_lip,
+        lower_lip: params.lower_lip,
+        smile: params.smile,
+        brow_height: params.brow_height,
+        brow_thick: params.brow_thick,
+        brow_len: params.brow_len,
+        brow_tilt: params.brow_tilt,
+        brow_tail: params.brow_tail,
+        hairline: params.hairline,
+        hair_crown: params.hair_crown,
+        hair_volume: params.hair_volume,
+        hair_volume_left: params.hair_volume_left,
+        hair_volume_right: params.hair_volume_right,
+        body_slim_inc: params.body_slim_inc,
+        body_height: params.body_height,
+        long_legs: params.long_legs,
+        little_head: params.little_head,
+        neck_len: params.neck_len,
+        slim_neck: params.slim_neck,
+        swan_neck: params.swan_neck,
+        right_shoulder: params.right_shoulder,
+        slim_arm: params.slim_arm,
+        slim_waist: params.slim_waist,
+        hips: params.hips,
+        thigh: params.thigh,
+        calf: params.calf,
+        pregnant_protect: params.pregnant_protect,
+        // Keep submental double-chin removal (`retouch_sxb` / `retouch_sxb_cd`) strictly
+        // in the AI retouch model (`sxb.onnx`) instead of pushing the chin geometry upward.
+        double_chin: 0.0,
+        v_face_left: params.v_face_left,
+        v_face_right: params.v_face_right,
+        temple_left: params.temple_left,
+        temple_right: params.temple_right,
+        face_width_left: params.face_width_left,
+        face_width_right: params.face_width_right,
+        quangu_left: params.quangu_left,
+        quangu_right: params.quangu_right,
+        hegu_left: params.hegu_left,
+        hegu_right: params.hegu_right,
+        chin_sharp_left: params.chin_sharp_left,
+        chin_sharp_right: params.chin_sharp_right,
+        short_face: params.short_face,
+        chin_tuck: params.chin_tuck,
+        philtrum: params.philtrum,
+        mid_face: params.mid_face,
+        lower_face: params.lower_face,
+        forehead_width: params.forehead_width,
+        forehead_height: params.forehead_height,
+        pupil_size: params.pupil_size,
+        eye_pos: params.eye_pos,
+        nose_shift: params.nose_shift,
+        mouth_shift: params.mouth_shift,
+        mouth_m: params.mouth_m,
+        mouth_tilt: params.mouth_tilt,
+        brow_dist: params.brow_dist,
+        brow_shape: params.brow_shape,
+        body_fluency: params.body_fluency,
+        chest_enlarge: params.chest_enlarge,
+        chest_lift: params.chest_lift,
+        shoulder_width: params.shoulder_width,
+        waist_len: params.waist_len,
+        upper_body_len: params.upper_body_len,
+        long_legs_thigh: params.long_legs_thigh,
+        long_legs_calf: params.long_legs_calf,
+        eye_size_left: params.eye_size_left,
+        eye_size_right: params.eye_size_right,
+        pupil_size_left: params.pupil_size_left,
+        pupil_size_right: params.pupil_size_right,
+        eye_height_left: params.eye_height_left,
+        eye_height_right: params.eye_height_right,
+        eye_width_left: params.eye_width_left,
+        eye_width_right: params.eye_width_right,
+        eye_pos_left: params.eye_pos_left,
+        eye_pos_right: params.eye_pos_right,
+        eye_corner_in_left: params.eye_corner_in_left,
+        eye_corner_in_right: params.eye_corner_in_right,
+        eye_corner_out_left: params.eye_corner_out_left,
+        eye_corner_out_right: params.eye_corner_out_right,
+        eye_lid_down_left: params.eye_lid_down_left,
+        eye_lid_down_right: params.eye_lid_down_right,
+        eye_tilt_left: params.eye_tilt_left,
+        eye_tilt_right: params.eye_tilt_right,
+        brow_thick_left: params.brow_thick_left,
+        brow_thick_right: params.brow_thick_right,
+        brow_tilt_left: params.brow_tilt_left,
+        brow_tilt_right: params.brow_tilt_right,
+        brow_height_left: params.brow_height_left,
+        brow_height_right: params.brow_height_right,
+        brow_shape_left: params.brow_shape_left,
+        brow_shape_right: params.brow_shape_right,
+        brow_len_left: params.brow_len_left,
+        brow_len_right: params.brow_len_right,
+        brow_tail_left: params.brow_tail_left,
+        brow_tail_right: params.brow_tail_right,
+        gum_reduce: params.gum_reduce,
+        gum_reduce_left: params.gum_reduce_left,
+        gum_reduce_right: params.gum_reduce_right,
+        eye_sym: params.eye_sym,
+        eye_sym_hori: params.eye_sym_hori,
+        eye_sym_size: params.eye_sym_size,
+        eye_sym_ref: params.eye_sym_ref,
+        face3d_pitch: params.face3d_pitch,
+        face3d_yaw: params.face3d_yaw,
+        face3d_roll: params.face3d_roll,
+        smile_3d: params.smile_3d,
+    }
+}

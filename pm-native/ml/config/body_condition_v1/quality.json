@@ -1,0 +1,19 @@
+{
+  "schema": "pm_body_condition_acceptance_v1",
+  "frozen_before_formal_training": true,
+  "minimum_train_sources": 10000,
+  "target_train_sources": 30000,
+  "minimum_val_sources": 1500,
+  "minimum_test_sources": 1500,
+  "minimum_teacher_Agreement": 0.98,
+  "minimum_per_class_Recall": 0.97,
+  "teacher_strong_logit_margin": 2.0,
+  "minimum_teacher_strong_Agreement": 0.99,
+  "maximum_CPU_ONNX_absolute_error": 0.0001,
+  "raw_class_tie": 0,
+  "ordinary_body_condition": "1 - SDK raw-class index",
+  "classification_validity_is_separate_from_numeric_zero": true,
+  "unknown_third_class": false,
+  "ground_truth_demographic_accuracy_claimed": false,
+  "weights_require_actual_qualification_before_installation": true
+}

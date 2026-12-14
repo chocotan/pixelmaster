@@ -1,0 +1,23 @@
+[workspace]
+members = [
+    "rust/pm-desktop",
+    "rust/pm-sdk",
+    "rust/engine",
+    "rust/pm-cache",
+    "rust/pm-gpu-engine",
+    "rust/pm-ai",
+    "rust/pm-domain",
+    "rust/pm-render-contract",
+]
+default-members = ["rust/pm-desktop"]
+resolver = "2"
+
+# 开发迭代优先编译速度（单机 16 核并行），发布时再换回 lto=true + codegen-units=1
+[profile.release]
+lto = "thin"
+codegen-units = 16
+
+[profile.release-dist]
+inherits = "release"
+lto = true
+codegen-units = 1

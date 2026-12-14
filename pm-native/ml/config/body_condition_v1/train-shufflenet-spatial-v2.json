@@ -1,0 +1,11 @@
+{
+  "architecture": "shufflenetv2_spatial_v2",
+  "epochs": 40,
+  "batch": 64,
+  "workers": 0,
+  "seed": 71,
+  "minimum_sources": 10000,
+  "checkpoint_every": 100,
+  "lr": 0.0003,
+  "weight_decay": 0.0001
+}

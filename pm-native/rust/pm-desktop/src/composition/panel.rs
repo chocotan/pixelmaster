@@ -1,0 +1,453 @@
+use super::{Action, Auto, Composition, Guide};
+use crate::{
+    adjust::slider,
+    library::widgets::{icon, target, text, truncate, Palette, ACCENT},
+    widgets::{button, line, Look},
+};
+use egui::{vec2, Align2, FontId, Rect, Ui, UiBuilder};
+use pm_engine::crop::CropAspect;
+
+pub(super) struct PanelState {
+    open: [bool; 4],
+    ratio: [String; 2],
+}
+
+impl Default for PanelState {
+    fn default() -> Self {
+        Self {
+            open: [true, true, true, false],
+            ratio: Default::default(),
+        }
+    }
+}
+
+const fn custom(width: f64, height: f64) -> CropAspect {
+    CropAspect::Custom { width, height }
+}
+
+const ASPECTS: [(&str, CropAspect); 12] = [
+    ("原图", CropAspect::Original),
+    ("自由", CropAspect::Free),
+    ("1:1", CropAspect::Square),
+    ("2:3", custom(2., 3.)),
+    ("3:2", CropAspect::ThreeTwo),
+    ("3:4", custom(3., 4.)),
+    ("4:3", CropAspect::FourThree),
+    ("4:5", CropAspect::FourFive),
+    ("5:7", CropAspect::FiveSeven),
+    ("9:16", custom(9., 16.)),
+    ("16:9", CropAspect::SixteenNine),
+    ("16:10", CropAspect::SixteenTen),
+];
+
+const PRINTS: [(&str, CropAspect); 6] = [
+    ("1寸证件照 (25×35mm)", custom(25., 35.)),
+    ("小2寸证件照 (33×48mm)", custom(33., 48.)),
+    ("2寸证件照 (35×49mm)", custom(35., 49.)),
+    ("5寸冲印 (3.5×5)", custom(3.5, 5.)),
+    ("6寸冲印 (4×6)", custom(4., 6.)),
+    ("7寸冲印 (5×7)", custom(5., 7.)),
+];
+
+fn row(ui: &mut Ui, height: f32) -> Rect {
+    ui.allocate_space(vec2(ui.available_width(), height)).1
+}
+
+fn cells<const N: usize>(r: Rect, gap: f32) -> [Rect; N] {
+    let step = (r.width() + gap) / N as f32;
+    std::array::from_fn(|i| {
+        r.with_min_x(r.left() + (i as f32 * step).round())
+            .with_max_x(r.left() + ((i + 1) as f32 * step).round() - gap)
+    })
+}
+
+fn choice(ui: &mut Ui, r: Rect, icon: &str, label: &str, hint: &str, active: bool) -> bool {
+    let mut child = ui.new_child(UiBuilder::new().max_rect(r));
+    if active {
+        let v = child.visuals_mut();
+        v.faint_bg_color = v.selection.bg_fill;
+        v.widgets.hovered.weak_bg_fill = v.selection.bg_fill;
+        v.widgets.noninteractive.bg_stroke.color = ACCENT;
+        v.widgets.inactive.fg_stroke.color = ACCENT;
+    }
+    button(&mut child, r, icon, label, hint, Look::Box).clicked()
+}
+
+fn section(
+    ui: &mut Ui,
+    title: &str,
+    open: &mut bool,
+    reset: bool,
+    body: impl FnOnce(&mut Ui),
+) -> bool {
+    ui.push_id(title, |ui| {
+        let p = Palette::get(ui.ctx());
+        let r = row(ui, 38.);
+        let clear = Rect::from_center_size(r.right_center() - vec2(23., 0.), vec2(22., 22.));
+        let toggle = if reset { r.with_max_x(clear.left()) } else { r };
+        let header = target(ui, toggle, title, true);
+        if header.clicked() {
+            *open = !*open;
+        }
+        if header.hovered() || header.has_focus() {
+            ui.painter().rect_filled(r, 0, p.raised);
+        }
+        let arrow = if *open {
+            "chevron-down"
+        } else {
+            "chevron-right"
+        };
+        icon(ui, r.left_center() + vec2(19., 0.), arrow, 14., p.subtle);
+        text(ui, r.left_center() + vec2(32., 0.), title, 12., p.text);
+        let clicked = reset
+            && p.icon_button(ui, clear, "rotate-ccw", &format!("重置{title}"))
+                .clicked();
+        if *open {
+            egui::Frame::NONE
+                .inner_margin(egui::Margin {
+                    top: 4,
+                    ..egui::Margin::same(12)
+                })
+                .show(ui, |ui| {
+                    ui.spacing_mut().item_spacing = vec2(4., 4.);
+                    body(ui);
+                });
+        }
+        let divider = row(ui, 1.);
+        ui.painter().rect_filled(divider, 0, p.line);
+        clicked
+    })
+    .inner
+}
+
+impl Composition {
+    pub fn panel(&mut self, ui: &mut Ui) -> Option<Action> {
+        let p = Palette::get(ui.ctx());
+        let busy = self.busy();
+        let r = ui.available_rect_before_wrap();
+        let footer = r.with_min_y(r.bottom() - 57.);
+        let mut head = r.with_max_y(r.top() + 38.);
+        ui.painter().rect_filled(r, 0, p.panel);
+        line(ui, r.left_top(), r.left_bottom());
+        text(
+            ui,
+            head.left_center() + vec2(13., 0.),
+            "构图调整",
+            12.,
+            p.text,
+        );
+        let reset = head.with_min_x(head.right() - 72.).shrink2(vec2(6., 6.));
+        let look = if busy { Look::Off } else { Look::Flat };
+        if button(ui, reset, "", "全部重置", "", look).clicked() && !busy {
+            self.reset();
+        }
+        if let Some(error) = &self.error {
+            let note = r
+                .with_min_y(head.bottom())
+                .with_max_y(head.bottom() + 22.)
+                .shrink2(vec2(12., 0.));
+            truncate(ui, note, error, FontId::proportional(11.), p.warning);
+            ui.interact(note, ui.id().with("crop-error"), egui::Sense::hover())
+                .on_hover_text(error.as_str());
+            head.max.y = note.bottom();
+        }
+        line(ui, head.left_bottom(), head.right_bottom());
+
+        let mut action = None;
+        let middle = r.with_min_y(head.bottom() + 1.).with_max_y(footer.top());
+        let mut scroll = ui.new_child(UiBuilder::new().id_salt("composition").max_rect(middle));
+        scroll.set_clip_rect(ui.clip_rect().intersect(middle));
+        egui::ScrollArea::vertical().show(&mut scroll, |ui| {
+            ui.spacing_mut().item_spacing = egui::Vec2::ZERO;
+            if busy {
+                ui.disable();
+            }
+            let mut open = self.panel.open;
+            section(ui, "裁剪比例", &mut open[0], false, |ui| {
+                self.crop_controls(ui, p)
+            });
+            if section(ui, "旋转与翻转", &mut open[1], true, |ui| {
+                if self.rotation_controls(ui) {
+                    action = Some(Action::Auto(Auto::Level));
+                }
+            }) {
+                self.reset_rotation();
+            }
+            if section(ui, "透视与畸变矫正", &mut open[2], true, |ui| {
+                if let Some(mode) = self.perspective_controls(ui) {
+                    action = Some(Action::Auto(mode));
+                }
+            }) {
+                self.params.keystone_v = 0.;
+                self.params.keystone_h = 0.;
+                self.params.distortion = 0.;
+            }
+            section(ui, "构图辅助线", &mut open[3], false, |ui| {
+                let guides = [
+                    ("三分线", Guide::Thirds),
+                    ("网格", Guide::Grid),
+                    ("对角线", Guide::Diagonal),
+                    ("黄金比", Guide::Golden),
+                    ("关闭", Guide::None),
+                ];
+                for group in guides.chunks(3) {
+                    let rects = cells::<3>(row(ui, 28.), 4.);
+                    for (&(label, guide), rect) in group.iter().zip(rects) {
+                        let icon = if guide == Guide::None { "" } else { "grid-3x3" };
+                        if choice(ui, rect, icon, label, "", self.guide == guide) {
+                            self.guide = guide;
+                        }
+                    }
+                }
+            });
+            self.panel.open = open;
+        });
+
+        line(ui, footer.left_top(), footer.right_top());
+        let bar = footer.shrink(12.).with_min_y(footer.top() + 13.);
+        let [reset, cancel, confirm] = cells::<3>(bar, 6.);
+        if p.button(ui, reset, "重置", false, 4, !busy).clicked() && !busy {
+            self.reset();
+        }
+        if p.button(ui, cancel, "取消", false, 4, true).clicked() {
+            return Some(Action::Cancel);
+        }
+        let label = if busy { "处理中…" } else { "确认" };
+        if p.button(ui, confirm, label, true, 4, !busy).clicked() && !busy {
+            return Some(Action::Confirm);
+        }
+        action
+    }
+
+    fn crop_controls(&mut self, ui: &mut Ui, p: Palette) {
+        let current = self.params.crop.aspect;
+        for group in ASPECTS.chunks(4) {
+            let rects = cells::<4>(row(ui, 28.), 4.);
+            for (&(label, aspect), rect) in group.iter().zip(rects) {
+                if choice(ui, rect, "", label, "", current == aspect) {
+                    self.aspect(aspect);
+                }
+            }
+        }
+        ui.add_space(6.);
+        let selected = PRINTS.iter().find(|(_, a)| *a == current);
+        ui.spacing_mut().interact_size.y = 28.;
+        ui.visuals_mut().widgets.inactive.weak_bg_fill = p.stage;
+        egui::ComboBox::from_id_salt("print")
+            .width(ui.available_width())
+            .selected_text(selected.map_or("证件照 / 冲印尺寸预设…", |s| s.0))
+            .show_ui(ui, |ui| {
+                for (label, aspect) in PRINTS {
+                    if ui.selectable_label(current == aspect, label).clicked() && !self.busy() {
+                        self.aspect(aspect);
+                    }
+                }
+            });
+
+        ui.add_space(6.);
+        let size = self
+            .params
+            .crop
+            .frame(self.source)
+            .ok()
+            .map(|f| f.native_size());
+        let caption = row(ui, 16.);
+        text(ui, caption.left_center(), "自定义比例", 11., p.subtle);
+        let output = size.map_or_else(|| "输出: --".into(), |(w, h)| format!("输出: {w} × {h} px"));
+        ui.painter().text(
+            caption.right_center(),
+            Align2::RIGHT_CENTER,
+            output,
+            FontId::monospace(11.),
+            p.secondary,
+        );
+
+        let r = row(ui, 28.);
+        let swap = r.with_min_x(r.right() - 28.);
+        let fields = r.with_max_x(swap.left() - 6.);
+        text(ui, fields.center() - vec2(2., 0.), ":", 12., p.subtle);
+        let rects = cells::<2>(fields.shrink2(vec2(0., 1.)), 16.);
+        let hints = ["宽比", "高比"];
+        let ids = hints.map(|hint| ui.make_persistent_id(hint));
+        let values = match self.params.crop.aspect {
+            CropAspect::Original | CropAspect::Free => {
+                original_ratio_fields(self.source, self.params.crop.quarter_turns)
+            }
+            CropAspect::Square => ["1".into(), "1".into()],
+            CropAspect::FourThree => ["4".into(), "3".into()],
+            CropAspect::FourFive => ["4".into(), "5".into()],
+            CropAspect::EightFiveEleven => ["8.5".into(), "11".into()],
+            CropAspect::FiveSeven => ["5".into(), "7".into()],
+            CropAspect::ThreeTwo => ["3".into(), "2".into()],
+            CropAspect::SixteenNine => ["16".into(), "9".into()],
+            CropAspect::SixteenTen => ["16".into(), "10".into()],
+            CropAspect::Custom { width, height } => {
+                [format_ratio_1dp(width), format_ratio_1dp(height)]
+            }
+        };
+        // Moving between the two fields keeps a single draft, without refitting twice.
+        if !ui.memory(|m| {
+            ids.iter()
+                .any(|&id| m.has_focus(id) || m.had_focus_last_frame(id))
+        }) {
+            self.panel.ratio.clone_from(&values);
+        }
+        let mut lost = false;
+        for i in 0..2 {
+            lost |= p
+                .input(
+                    ui,
+                    rects[i],
+                    ids[i],
+                    &mut self.panel.ratio[i],
+                    hints[i],
+                    true,
+                )
+                .lost_focus();
+        }
+        if lost
+            && ui.is_enabled()
+            && self.panel.ratio != values
+            && !ui.memory(|m| ids.iter().any(|&id| m.has_focus(id)))
+            && !ui.input(|i| i.key_pressed(egui::Key::Escape))
+        {
+            if let Some(aspect) = parse_ratio(&self.panel.ratio, size) {
+                self.aspect(aspect);
+            }
+        }
+        if button(ui, swap, "arrow-left-right", "", "横竖比例互换", Look::Box).clicked() {
+            self.swap();
+        }
+    }
+
+    fn rotation_controls(&mut self, ui: &mut Ui) -> bool {
+        ui.spacing_mut().item_spacing.y = 10.;
+        let [level, ruler] = cells::<2>(row(ui, 28.), 6.);
+        let auto = button(ui, level, "scan", "AI 水平校正", "", Look::Box).clicked();
+        let label = if self.ruler {
+            "拉线中…"
+        } else {
+            "画线拉直"
+        };
+        if choice(
+            ui,
+            ruler,
+            "ruler",
+            label,
+            "沿地平线或竖直边画线拉直",
+            self.ruler,
+        ) {
+            self.ruler = !self.ruler;
+        }
+        let [left, right, h, v] = cells::<4>(row(ui, 32.), 6.);
+        if button(ui, left, "rotate-ccw", "", "逆时针旋转 90°", Look::Box).clicked() {
+            self.rotate(false);
+        }
+        if button(ui, right, "rotate-cw", "", "顺时针旋转 90°", Look::Box).clicked() {
+            self.rotate(true);
+        }
+        let crop = &mut self.params.crop;
+        if choice(ui, h, "flip-horizontal-2", "", "水平翻转", crop.flip_h) {
+            crop.flip_h = !crop.flip_h;
+        }
+        if choice(ui, v, "flip-vertical-2", "", "垂直翻转", crop.flip_v) {
+            crop.flip_v = !crop.flip_v;
+        }
+        let mut degrees = crop.straighten as f32;
+        if slider(ui, "自由角度 (°)", &mut degrees, -45.0..=45.0, 0., 1) {
+            self.angle(degrees as f64);
+        }
+        auto
+    }
+
+    fn perspective_controls(&mut self, ui: &mut Ui) -> Option<Auto> {
+        ui.spacing_mut().item_spacing.y = 8.;
+        let rects = cells::<3>(row(ui, 28.), 4.);
+        let mut auto = None;
+        for (rect, (icon, label, hint, mode)) in rects.into_iter().zip([
+            ("sparkles", "AI 智能", "平衡水平与竖向透视", Auto::Both),
+            (
+                "move-vertical",
+                "竖向校正",
+                "校正建筑竖向透视",
+                Auto::Vertical,
+            ),
+            (
+                "move-horizontal",
+                "横向校正",
+                "校正横向倾斜与透视",
+                Auto::Horizontal,
+            ),
+        ]) {
+            if button(ui, rect, icon, label, hint, Look::Box).clicked() {
+                auto = Some(mode);
+            }
+        }
+        for (label, value) in [
+            ("垂直透视", &mut self.params.keystone_v),
+            ("水平透视", &mut self.params.keystone_h),
+            ("镜头畸变", &mut self.params.distortion),
+        ] {
+            slider(ui, label, value, -100.0..=100.0, 0., 0);
+        }
+        auto
+    }
+}
+
+fn gcd(mut a: u32, mut b: u32) -> u32 {
+    while b != 0 {
+        let r = a % b;
+        a = b;
+        b = r;
+    }
+    a
+}
+
+fn format_ratio_1dp(v: f64) -> String {
+    let rounded = (v * 10.0).round() / 10.0;
+    if (rounded - rounded.round()).abs() < 1e-6 {
+        format!("{:.0}", rounded.round())
+    } else {
+        format!("{rounded:.1}")
+    }
+}
+
+fn original_ratio_fields(source: pm_engine::crop::SourceSize, quarter_turns: u8) -> [String; 2] {
+    let (w, h) = if quarter_turns % 2 == 0 {
+        (source.width, source.height)
+    } else {
+        (source.height, source.width)
+    };
+    let g = gcd(w, h).max(1);
+    let (rw, rh) = (w / g, h / g);
+    if rw <= 20 && rh <= 20 {
+        [rw.to_string(), rh.to_string()]
+    } else if w >= h {
+        [format_ratio_1dp(w as f64 / h.max(1) as f64), "1".into()]
+    } else {
+        ["1".into(), format_ratio_1dp(h as f64 / w.max(1) as f64)]
+    }
+}
+
+fn parse_ratio([w, h]: &[String; 2], size: Option<(u32, u32)>) -> Option<CropAspect> {
+    let parse = |s: &str| s.parse::<f64>().ok().filter(|v| v.is_finite() && *v > 0.);
+    let round = |v: f64| (v * 100.).round() / 100.;
+    let ratio = size.map(|(w, h)| w as f64 / h as f64);
+    let (mut w, mut h) = match (w.trim(), h.trim()) {
+        ("", h) => {
+            let h = parse(h)?;
+            (round(h * ratio?).max(1.), h)
+        }
+        (w, "") => {
+            let w = parse(w)?;
+            (w, round(w / ratio?).max(1.))
+        }
+        (w, h) => (parse(w)?, parse(h)?),
+    };
+    if w.max(h) > 1000. {
+        let scale = 1000. / w.max(h);
+        w = round(w * scale).max(0.1);
+        h = round(h * scale).max(0.1);
+    }
+    Some(custom(w, h))
+}

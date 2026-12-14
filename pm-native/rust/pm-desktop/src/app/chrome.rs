@@ -1,0 +1,107 @@
+mod actions;
+mod navigation;
+
+use super::{Desktop, Leave};
+use crate::{
+    filmstrip::Action,
+    layout::{STRIP_COLLAPSED, STRIP_HEIGHT, TOP_BAR},
+    library::widgets::Palette,
+    widgets::{at, button, line, Look},
+};
+use egui::{pos2, Ui};
+
+const ACTIONS_WIDTH: f32 = 510.;
+
+impl Desktop {
+    pub(super) fn top_bar(&mut self, ctx: &egui::Context) {
+        let p = Palette::get(ctx);
+        egui::TopBottomPanel::top("top")
+            .frame(egui::Frame::NONE.fill(p.panel))
+            .exact_height(TOP_BAR)
+            .show(ctx, |ui| {
+                let r = ui.max_rect();
+                line(
+                    ui,
+                    pos2(r.left(), r.bottom() - 0.5),
+                    pos2(r.right(), r.bottom() - 0.5),
+                );
+                let enabled = self.file_op.is_none() && !self.crop_busy();
+                if button(
+                    ui,
+                    at(r, 12., 8., 32., 32.),
+                    "house",
+                    "",
+                    "返回项目管理",
+                    if enabled { Look::Flat } else { Look::Off },
+                )
+                .clicked()
+                    && !self.editor.tool_pending
+                {
+                    self.request_leave(ctx, Leave::Library);
+                    return;
+                }
+                self.project_menu(ui, r, p);
+                if self.doc.is_none() {
+                    return;
+                }
+                self.workspace_tabs(ui, r, p);
+                self.export_button(ui, r, enabled);
+
+                let ready =
+                    self.photo().is_some() && enabled && !self.editor.activity.is_composing();
+                self.prepare_and_sync(ui, r, enabled, ready);
+                self.view_actions(ui, r, p);
+                self.history_actions(ui, r, ready);
+            });
+    }
+
+    pub(super) fn bottom(&mut self, ctx: &egui::Context) {
+        let height = if self.strip.collapsed {
+            STRIP_COLLAPSED
+        } else {
+            STRIP_HEIGHT
+        };
+        egui::TopBottomPanel::bottom("strip")
+            .frame(egui::Frame::NONE.fill(ctx.style().visuals.panel_fill))
+            .exact_height(height)
+            .show(ctx, |ui| self.photos_ui(ui, false));
+    }
+    pub(super) fn gallery(&mut self, ctx: &egui::Context) {
+        egui::CentralPanel::default()
+            .frame(egui::Frame::NONE.fill(Palette::get(ctx).base))
+            .show(ctx, |ui| self.photos_ui(ui, true));
+    }
+    fn photos_ui(&mut self, ui: &mut Ui, gallery: bool) {
+        if self.strip.cache.is_none() {
+            self.strip.cache = self.worker.cache_handle();
+        }
+        let busy = self.crop_busy();
+        let doc = self.doc.as_mut().unwrap();
+        if busy {
+            ui.disable();
+        }
+        let action = if gallery {
+            self.strip.gallery(ui, doc, self.editor.index)
+        } else {
+            self.strip
+                .show(ui, doc, self.editor.index, self.editor.canvas.size)
+        };
+        if self.editor.tool_pending {
+            return;
+        }
+        match action {
+            Some(Action::Open(i)) => {
+                self.workspace.gallery = false;
+                if self.editor.index != i {
+                    self.select(i);
+                }
+            }
+            Some(Action::Select(i)) if self.editor.index != i => self.select(i),
+            Some(Action::Import(paths)) => self.open_paths(ui.ctx(), paths),
+            Some(Action::Changed) => self.modified += 1,
+            Some(Action::Sync) => self.workspace.sync = true,
+            Some(Action::Remove(i)) if self.finish_crop(true) => self.workspace.remove = Some(i),
+            _ => (),
+        }
+    }
+}

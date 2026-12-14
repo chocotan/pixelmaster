@@ -1,0 +1,46 @@
+use super::{ExportPoint,JobSnapshot,JobSnapshotCurrent,ProductWindows,Reservation};
+use crate::{export::{portrait_checkpoint::{CheckpointLedger,CheckpointMemory},SourceDescriptor,SourceReader,
+    SourceWindow,SourceWindowData,SourceWindowPlanner,Tile}, passes::s1_geometry::{SourceWindowFactory,
+    window::{GeometryWindowDomain,GeometryWindowTexture,SourceWindowBinding,SourceWindowBudget}},
+    texture_pool::TexturePool,GpuContext};
+use anyhow::{ensure,Result};
+use std::{cell::RefCell,rc::Rc,sync::{Arc,atomic::AtomicBool}};
+
+/// Original-source tap proof and prepared S6 W remain distinct coordinate domains.
+pub struct ProductSourceWindows<'a,'ctx,C> {
+    pub(super) ctx:&'ctx GpuContext,pub(super) pool:Rc<RefCell<&'a mut TexturePool>>,
+    pub(super) factory:Arc<SourceWindowFactory<'ctx>>,pub(super) binding:Rc<RefCell<Option<SourceWindowBinding<'ctx>>>>,
+    pub(super) windows:ProductWindows,pub(super) original:SourceDescriptor,
+    pub(super) geometry:crate::uniforms::geometry::GeometryParams,
+    pub(super) warp:Option<GeometryWindowTexture<'a>>,pub(super) person:Option<GeometryWindowTexture<'a>>,
+    pub(super) ledger:Arc<dyn CheckpointLedger>,pub(super) snapshot:&'a JobSnapshot,pub(super) current:&'a C,
+}
+impl<C:JobSnapshotCurrent> SourceWindowPlanner for ProductSourceWindows<'_,'_,C> {
+    fn window(&self,tile:&Tile,source:SourceDescriptor)->Result<SourceWindow> {
+        self.current.check(self.snapshot,ExportPoint::BeforeTile)?;
+        ensure!(source==self.original,"product job original source descriptor differs");
+        let plan=self.windows.plan(*tile)?;let w=plan.source_window;
+        let domain=GeometryWindowDomain {geometry:self.geometry,render_origin:[w.origin[0]as i32-4,w.origin[1]as i32-4],
+            render_extent:[w.extent[0]+8,w.extent[1]+8],mip:self.windows.mip};
+        let _host=Reservation::new(self.ledger.clone(),CheckpointMemory {host_bytes:272,..Default::default()})?;
+        let binding=self.factory.preflight(self.ctx,&mut self.pool.borrow_mut(),domain,source,self.warp,self.person,
+            SourceWindowBudget {resident_host_bytes:0,host_limit:u64::MAX},&AtomicBool::new(false))?;
+        self.current.check(self.snapshot,ExportPoint::AfterGpu)?;
+        let window=binding.window();*self.binding.borrow_mut()=Some(binding);Ok(window)
+    }
+}
+/// Bounded original bytes already gathered by ExportJob. No relabelled reference/prepared image.
+pub(super) struct GatheredOriginal<'a> {pub data:SourceWindowData<'a>}
+impl SourceReader for GatheredOriginal<'_> {
+    fn descriptor(&self)->SourceDescriptor {self.data.descriptor}
+    fn read_window(&mut self,w:SourceWindow,out:&mut[u8])->Result<()> {
+        let d=self.data.descriptor;let stored=self.data.window;
+        ensure!(out.len()==w.byte_len(d)? && self.data.bytes.len()==stored.byte_len(d)?
+            && (0..2).all(|i|w.origin[i]>=stored.origin[i]),"original gather layout/origin differs");
+        let extent=[w.extent.width,w.extent.height];let full=[stored.extent.width,stored.extent.height];
+        ensure!((0..2).all(|i|u64::from(w.origin[i])+u64::from(extent[i])<=u64::from(stored.origin[i])+u64::from(full[i])),"original tap window escapes gathered bytes");
+        let bpp=d.bytes_per_pixel()? as usize;let stride=stored.extent.width as usize*bpp;let row=w.extent.width as usize*bpp;
+        for(dy,dest)in out.chunks_exact_mut(row).enumerate(){let at=(w.origin[1]as usize-stored.origin[1]as usize+dy)*stride
+            +(w.origin[0]as usize-stored.origin[0]as usize)*bpp;dest.copy_from_slice(&self.data.bytes[at..at+row]);}Ok(())
+    }
+}

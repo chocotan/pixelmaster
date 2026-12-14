@@ -1,0 +1,244 @@
+//! Per-photo UI state. Document edits live in PhotoEntry, GPU state in pm_sdk::Session.
+use super::*;
+use crate::composition::Composition;
+
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub(super) enum Adjustment {
+    #[default]
+    Global,
+    Local,
+}
+
+/// Only one tool can own canvas gestures. The underlying adjustment tab survives switching photos.
+#[derive(Default)]
+pub(super) enum Activity {
+    #[default]
+    Adjust,
+    Manual {
+        tool: Tool,
+        before: serde_json::Value,
+    },
+    Compose(Box<Composition>),
+}
+
+impl Activity {
+    pub(super) fn is_composing(&self) -> bool {
+        matches!(self, Self::Compose(_))
+    }
+
+    pub(super) fn manual(&self) -> Option<Tool> {
+        match self {
+            Self::Manual { tool, .. } => Some(*tool),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Default, PartialEq)]
+pub(super) struct OverlayFingerprint {
+    pub(super) analysis: u64,
+    pub(super) crop: pm_engine::crop::CropSettings,
+    pub(super) distortion: f32,
+    pub(super) keystone_h: f32,
+    pub(super) keystone_v: f32,
+    pub(super) dense: Vec<f32>,
+    pub(super) local_masks: serde_json::Value,
+    pub(super) liquify: serde_json::Value,
+}
+
+impl OverlayFingerprint {
+    pub(super) fn from_photo(analysis: u64, photo: &PhotoEntry) -> Self {
+        Self {
+            analysis,
+            crop: photo.params.crop,
+            distortion: photo.params.distortion,
+            keystone_h: photo.params.keystone_h,
+            keystone_v: photo.params.keystone_v,
+            dense: pm_sdk::Session::mask_warp_signature(&photo.params),
+            local_masks: photo.local_masks.clone(),
+            liquify: photo.tool_state["manualLiquify"].clone(),
+        }
+    }
+}
+
+#[derive(Default)]
+pub(super) struct PhotoSession {
+    pub(super) index: usize,
+    pub(super) source: u64,
+    pub(super) edit: u64,
+    pub(super) adjustment: Adjustment,
+    pub(super) canvas: Canvas,
+    pub(super) activity: Activity,
+    pub(super) info: Option<LoadedPhotoInfo>,
+    pub(super) masks: Masks,
+    pub(super) analysis_rev: u64,
+    pub(super) overlay_rev: u64,
+    pub(super) overlay_edit: u64,
+    pub(super) overlay_fingerprint: Option<OverlayFingerprint>,
+    pub(super) overlay_cache: std::collections::HashMap<crate::masks::OverlayTarget, Option<egui::TextureHandle>>,
+    pub(super) overlay_requested: Option<render::OverlayKey>,
+    pub(super) picking_color: bool,
+    pub(super) color_sample: Option<(u64, render::Sample)>,
+    pub(super) tools: Tools,
+    pub(super) requested: Option<Target>,
+    pub(super) failed: Option<Target>,
+    pub(super) restore_tools: bool,
+    pub(super) sync_tools: bool,
+    pub(super) tool_pending: bool,
+    pub(super) committed: Option<EditorSnapshot>,
+    pub(super) gesture: bool,
+    pub(super) sdk_ms: f64,
+    pub(super) before: bool,
+    pub(super) changed_at: Option<Instant>,
+}
+
+impl PhotoSession {
+    pub(super) fn empty(source: u64) -> Self {
+        Self {
+            source,
+            ..Self::default()
+        }
+    }
+
+    fn change_source(&mut self, index: usize, photo: Option<&PhotoEntry>) {
+        *self = Self {
+            index,
+            adjustment: self.adjustment,
+            committed: photo.map(PhotoEntry::editor_snapshot),
+            sync_tools: true,
+            ..Self::empty(self.source + 1)
+        };
+    }
+
+    pub(super) fn desired_overlay(&self) -> Option<crate::masks::OverlayTarget> {
+        if self.adjustment == Adjustment::Local
+            && matches!(self.activity, Activity::Adjust)
+            && !self.before
+            && !self.canvas.original
+        {
+            self.masks.overlay_slot()
+        } else {
+            None
+        }
+    }
+
+    pub(super) fn sync_overlay_revision(&mut self, photo: &PhotoEntry) {
+        if self.overlay_fingerprint.is_some() && self.overlay_edit == self.edit {
+            return;
+        }
+        self.overlay_edit = self.edit;
+        let next = OverlayFingerprint::from_photo(self.analysis_rev, photo);
+        if self.overlay_fingerprint.as_ref().is_none_or(|old| {
+            old.analysis != next.analysis || old.crop != next.crop || old.dense != next.dense
+                || old.distortion != next.distortion || old.keystone_h != next.keystone_h
+                || old.keystone_v != next.keystone_v || old.liquify != next.liquify
+        }) {
+            self.masks.invalidate_projection();
+        }
+        if self.overlay_fingerprint.as_ref() != Some(&next) {
+            self.overlay_fingerprint = Some(next);
+            self.overlay_rev += 1;
+            self.overlay_cache.clear();
+            self.overlay_requested = None;
+        }
+    }
+
+    pub(super) fn target(&self) -> Target {
+        self.canvas.target(
+            self.source,
+            self.edit,
+            self.gesture || self.canvas.view_moving(),
+            self.before,
+            self.tools.comparing,
+        )
+    }
+}
+
+impl Desktop {
+    pub(super) fn select(&mut self, index: usize) {
+        if self.editor.tool_pending || !self.finish_crop(true) {
+            return;
+        }
+        self.commit(None);
+        let Some(doc) = &mut self.doc else {
+            return;
+        };
+        let photo = doc.project.photos.get(index);
+        doc.project.current = if photo.is_some() { index as i32 } else { -1 };
+        self.editor.change_source(index, photo);
+        self.worker.select_source(self.editor.source);
+        self.presented = None;
+        self.strip.reveal = true;
+        if photo.is_none() {
+            self.strip.selected.clear();
+            self.workspace.presets = None;
+            self.workspace.preset_name = None;
+            self.workspace.delete_preset = None;
+            self.workspace.sync = false;
+        } else if !self.strip.selected.contains(&index) {
+            self.strip.selected = vec![index];
+        }
+        self.error = None;
+    }
+
+    pub(super) fn commit(&mut self, label: Option<&str>) {
+        let editor = &mut self.editor;
+        if !std::mem::take(&mut editor.gesture) {
+            return;
+        }
+        let Some(photo) = self
+            .doc
+            .as_mut()
+            .and_then(|d| d.project.photos.get_mut(editor.index))
+        else {
+            return;
+        };
+        let current = photo.editor_snapshot();
+        let Some(previous) = editor.committed.replace(current.clone()) else {
+            return;
+        };
+        match photo.history.record(previous, current, label) {
+            Ok(true) => {
+                self.modified += 1;
+                self.notice.clear();
+            }
+            Ok(false) => (),
+            Err(err) => {
+                self.modified += 1;
+                self.error = Some(format!("无法写入历史 · {err}"));
+            }
+        }
+    }
+
+    pub(super) fn history(&mut self, action: HistoryAction) {
+        if self.editor.tool_pending || self.editor.activity.is_composing() {
+            return;
+        }
+        self.commit(None);
+        let Some(photo) = self
+            .doc
+            .as_mut()
+            .and_then(|d| d.project.photos.get_mut(self.editor.index))
+        else {
+            return;
+        };
+        if let Some(snapshot) = photo.apply_history(action) {
+            if self
+                .editor
+                .committed
+                .as_ref()
+                .is_some_and(|old| old.params.crop != snapshot.params.crop)
+            {
+                self.editor.canvas.fit();
+            }
+            self.editor.committed = Some(snapshot);
+            self.editor.edit += 1;
+            self.editor.restore_tools = true;
+            self.editor.sync_tools = true;
+            self.editor.canvas.original = false;
+            self.modified += 1;
+            self.notice.clear();
+            self.error = None;
+        }
+    }
+}

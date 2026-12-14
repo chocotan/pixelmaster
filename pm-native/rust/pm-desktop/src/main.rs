@@ -1,0 +1,23 @@
+mod adjust;
+mod app;
+mod canvas;
+mod composition;
+mod display;
+mod export;
+mod filmstrip;
+mod icons;
+mod layout;
+mod library;
+mod masks;
+mod models;
+mod render;
+mod style;
+mod tools;
+mod widgets;
+mod window;
+
+use std::path::PathBuf;
+
+fn main() -> anyhow::Result<()> {
+    window::run(std::env::args_os().skip(1).map(PathBuf::from).collect())
+}

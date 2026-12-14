@@ -1,0 +1,60 @@
+//! PixelMaster rendering, decoding, and neutral data interfaces.
+//! The default production renderer is the in-process wgpu backend.
+
+#[cfg(feature = "native-capi")]
+pub mod capi;
+#[cfg(feature = "native-capi")]
+pub mod edit_capi;
+#[cfg(feature = "native-capi")]
+pub mod crop_capi;
+
+// Fixed 64-bit native ABI; Qt headers assert these layouts independently.
+pub const PM_FRAME_SIZE: usize = 32;
+pub const PM_BYTES_SIZE: usize = 16;
+pub const PM_ADJUSTMENTS_SIZE: usize = 16548;
+pub const PM_ADJUSTMENTS_LT_ADJUSTMENT_BANK_OFFSET: usize = 220;
+pub const PM_ADJUSTMENTS_LT_HSL_BANK_OFFSET: usize = 5500;
+pub const PM_ADJUSTMENTS_LT_CURVE_ACTIVE_OFFSET: usize = 16060;
+pub const PM_ADJUSTMENTS_NEUTRAL_GRAY_STEREOSCOPIC_OFFSET: usize = 16256;
+
+pub mod backend;
+pub mod crop;
+mod curves;
+pub mod dcp;
+pub mod project;
+pub mod presets;
+mod parameter_document;
+pub mod decode;
+pub mod raw_decode_cache;
+pub mod native_wb_tables;
+pub mod hdr;
+pub mod profiles;
+pub mod point_color;
+pub mod auto_geometry;
+pub mod raw;
+pub mod visual_regression;
+
+
+pub mod render_types;
+pub mod render_params;
+// Data-only compatibility path; no worker or IPC implementation is registered.
+pub use render_params as halide_params;
+pub use render_params::{HalideParameterSnapshot, HalideSidecarDescriptor, HALIDE_PARAMETER_SCHEMA_REVISION};
+pub use render_types::*;
+pub use backend::RenderBackend;
+#[cfg(feature = "wgpu-backend")]
+pub use backend::WgpuBackend;
+pub use pm_gpu_engine::{default_gpu_cache_dir, PipelineCacheSlot};
+mod color_math;
+pub(crate) use color_math::calibration_matrix;
+mod encode;
+pub use encode::encode_jpeg;
+#[cfg(feature = "turbo")]
+pub use encode::encode_jpeg_turbo;
+
+pub use decode::{
+    decode_file, decode_file_with_route, linear_to_srgb, read_source_orientation,
+    source_decoder_route, srgb_to_linear, thumbnail, DecodedImage, ExifInfo, SourceEncoding,
+    SOURCE_DECODER_REVISION,
+};
+pub use raw::AsShotWb;

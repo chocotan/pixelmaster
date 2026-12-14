@@ -1,0 +1,234 @@
+use super::*;
+use egui::{Button, Key};
+
+impl Desktop {
+    pub(crate) fn poll_background(&mut self) -> bool {
+        self.export.poll();
+        self.workspace.preparation.poll();
+        self.export.busy() || self.workspace.preparation.running()
+    }
+
+    pub fn update(&mut self, ctx: &egui::Context) {
+        self.poll_files();
+        self.poll_worker(ctx);
+        self.poll_composition();
+        self.poll_background();
+        if ctx.input(|i| i.viewport().close_requested())
+            && (self.dirty()
+                || self.editor.activity.is_composing()
+                || self.file_op.is_some()
+                || self.export.busy())
+        {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            self.request_leave(ctx, Leave::Quit);
+        }
+        if !self.dirty() && self.file_op.is_none() {
+            if let Some(leave) = self.leave.take() {
+                self.finish_leave(ctx, leave);
+            }
+        }
+        self.editor.before = false;
+        if self.leave.is_none() && !self.export.open {
+            let paths: Vec<_> = ctx.input(|i| {
+                i.raw
+                    .dropped_files
+                    .iter()
+                    .filter_map(|f| f.path.clone())
+                    .collect()
+            });
+            if !paths.is_empty() {
+                self.open_paths(ctx, paths);
+            }
+            if self.doc.is_some()
+                && self.workspace.preset_name.is_none()
+                && self.workspace.delete_preset.is_none()
+                && !self.workspace.sync
+                && self.workspace.remove.is_none()
+            {
+                self.shortcuts(ctx);
+            }
+        }
+        if self.error.is_some() {
+            egui::TopBottomPanel::top("alert").show(ctx, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.colored_label(
+                        ui.visuals().error_fg_color,
+                        self.error.as_deref().unwrap_or_default(),
+                    );
+                    if self.editor.failed.is_some() && ui.button("重试预览").clicked() {
+                        self.editor.failed = None;
+                        self.error = None;
+                    }
+                    if self.editor.failed.is_some()
+                        && self.photo().is_some_and(|p| p.dcp_profile_path().is_some())
+                        && ui.button("清除 DCP").clicked()
+                    {
+                        self.commit(None);
+                        let photo =
+                            &mut self.doc.as_mut().unwrap().project.photos[self.editor.index];
+                        photo.set_dcp_profile_path(None);
+                        photo.params.profile_id = 0.;
+                        photo.params.profile_amount = 100.;
+                        self.editor.failed = None;
+                        self.editor.edit += 1;
+                        self.editor.gesture = true;
+                        self.commit(Some("清除 DCP"));
+                        self.error = None;
+                    }
+                    if ui.button("关闭提示").clicked() {
+                        self.error = None;
+                    }
+                });
+            });
+        }
+        if self.doc.is_none() {
+            let cmd = egui::CentralPanel::default()
+                .frame(egui::Frame::NONE)
+                .show(ctx, |ui| {
+                    ui.add_enabled_ui(self.file_op.is_none(), |ui| self.library.show(ui))
+                        .inner
+                })
+                .inner;
+            if let Some(cmd) = cmd {
+                self.command(ctx, cmd);
+            }
+            return;
+        }
+        self.top_bar(ctx);
+        if self.doc.is_none() {
+            return;
+        }
+        if self.workspace.gallery {
+            self.bottom(ctx);
+            self.gallery(ctx);
+        } else if self.photo().is_some() {
+            self.bottom(ctx);
+            self.workspace(ctx);
+            self.schedule(ctx);
+        } else {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                ui.vertical_centered(|ui| {
+                    ui.add_space(ui.available_height() * 0.33);
+                    ui.heading("把照片或文件夹拖到这里");
+                    ui.weak("支持 RAW、JPEG、PNG、TIFF 和 WebP，保留原片");
+                    if ui
+                        .add_enabled(self.file_op.is_none(), Button::new("导入照片…"))
+                        .clicked()
+                    {
+                        self.open_paths(ctx, library::pick_files());
+                    }
+                });
+            });
+        }
+        self.dialogs(ctx);
+        if let Some(doc) = &self.doc {
+            self.export.show(
+                ctx,
+                &doc.project,
+                self.editor.index,
+                &self.strip.selected,
+                !self.editor.tool_pending
+                    && (self.workspace.gallery || self.editor.info.is_some())
+                    && self.editor.failed.is_none(),
+            );
+        }
+        if let Some(leave) = self.leave.clone() {
+            egui::Modal::new(egui::Id::new("leave")).show(ctx, |ui| {
+                ui.heading("保存项目更改？");
+                ui.label("原片始终保留。不保存将放弃上次保存后的所有编辑。");
+                if self.file_op.is_some() {
+                    ui.label("正在保存…");
+                    return;
+                }
+                ui.horizontal(|ui| {
+                    if ui.button("取消").clicked() {
+                        self.leave = None;
+                    }
+                    if ui.button("不保存").clicked() {
+                        self.finish_leave(ctx, leave);
+                    }
+                    if ui.button("保存并继续").clicked() {
+                        self.save(ctx);
+                    }
+                });
+            });
+        }
+    }
+}
+
+impl Desktop {
+    fn shortcuts(&mut self, ctx: &egui::Context) {
+        let editing_text = ctx
+            .memory(|m| m.focused())
+            .is_some_and(|id| egui::TextEdit::load_state(ctx, id).is_some());
+        self.editor.before = !editing_text
+            && !self.editor.activity.is_composing()
+            && ctx.input(|i| i.key_down(Key::Backslash));
+        if editing_text {
+            return;
+        }
+        let cmd = egui::Modifiers::COMMAND;
+        let consume = |modifiers, key| ctx.input_mut(|i| i.consume_key(modifiers, key));
+        if !self.workspace.gallery && consume(egui::Modifiers::NONE, Key::C) {
+            self.toggle_crop();
+            return;
+        }
+        if self.editor.activity.is_composing() {
+            if consume(egui::Modifiers::NONE, Key::Escape) {
+                self.finish_crop(false);
+                return;
+            }
+            if consume(egui::Modifiers::NONE, Key::Enter) {
+                self.finish_crop(true);
+                return;
+            }
+        }
+        if consume(cmd | egui::Modifiers::SHIFT, Key::S) {
+            if self
+                .doc
+                .as_ref()
+                .is_some_and(|d| d.project.photos.len() > 1)
+                && !self.editor.tool_pending
+                && self.finish_crop(true)
+            {
+                self.workspace.sync = true;
+            }
+        } else if consume(cmd, Key::S) {
+            self.save(ctx);
+        }
+        if consume(cmd | egui::Modifiers::SHIFT, Key::Z) || consume(cmd, Key::Y) {
+            self.history(HistoryAction::Redo);
+        } else if consume(cmd, Key::Z) {
+            self.history(HistoryAction::Undo);
+        }
+        if consume(cmd, Key::E) && self.photo().is_some() && self.finish_crop(true) {
+            self.export.open = true;
+        }
+        if !self.workspace.gallery && !self.editor.activity.is_composing() {
+            if consume(cmd, Key::Num0) {
+                self.editor.canvas.fit();
+            } else if consume(cmd, Key::Num1) {
+                self.editor.canvas.actual_size();
+            } else if consume(cmd, Key::Plus) || consume(cmd, Key::Equals) {
+                self.editor.canvas.step_zoom(1.25);
+            } else if consume(cmd, Key::Minus) {
+                self.editor.canvas.step_zoom(0.8);
+            }
+        }
+        if consume(cmd, Key::O) {
+            self.open_paths(ctx, library::pick_files());
+        }
+        if ctx.wants_keyboard_input() {
+            return;
+        }
+        let next = consume(egui::Modifiers::NONE, Key::ArrowRight);
+        if next || consume(egui::Modifiers::NONE, Key::ArrowLeft) {
+            if let Some(index) = self.doc.as_ref().and_then(|doc| {
+                self.strip
+                    .adjacent(doc, self.editor.index, self.workspace.gallery, next)
+            }) {
+                self.select(index);
+            }
+        }
+    }
+}

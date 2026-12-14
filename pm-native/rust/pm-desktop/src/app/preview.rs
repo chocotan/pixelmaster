@@ -1,0 +1,240 @@
+use super::*;
+
+impl Desktop {
+    pub(super) fn direct_preview(&mut self) {
+        let e = &mut self.editor;
+        if e.activity.is_composing() {
+            return;
+        }
+        let Some(size) = e.canvas.size else {
+            return;
+        };
+        let target = e.target();
+        if self.display.fallback_only
+            || e.requested.is_some()
+            || e.restore_tools
+            || e.tool_pending
+            || target.original
+            || target.liquify_compare
+            || target.split
+            || e.failed.is_some()
+            || e.canvas.displayed == Some(target)
+        {
+            return;
+        }
+        let start = e.changed_at.unwrap_or_else(Instant::now);
+        let photo = &self.doc.as_ref().unwrap().project.photos[e.index];
+        let submit = Instant::now();
+        match self.display.grade(&self.worker, photo, target, size) {
+            Ok(Some(id)) => {
+                e.sdk_ms = submit.elapsed().as_secs_f64() * 1000.;
+                e.canvas.accept_direct(id, target);
+                e.changed_at = None;
+                self.presented = Some((target.source, target.edit, start));
+                if self.display.trace {
+                    eprintln!("[direct] source={} edit={} interactive={} ev={:.2} encode_submit_ms={:.3} parameter_to_submit_ms={:.3}",target.source,target.edit,target.interactive,photo.params.exposure,e.sdk_ms,start.elapsed().as_secs_f64()*1000.);
+                }
+            }
+            Ok(None) => (),
+            Err(err) => {
+                eprintln!("[preview] texture path unavailable, using composited viewport: {err:#}")
+            }
+        }
+    }
+
+    pub(super) fn sync_overlay(&mut self) {
+        let Some(photo) = self
+            .doc
+            .as_ref()
+            .and_then(|d| d.project.photos.get(self.editor.index))
+        else {
+            self.editor.canvas.set_overlay(None);
+            return;
+        };
+        let e = &mut self.editor;
+        let slot = e.desired_overlay();
+        if slot.is_some() || (e.adjustment == Adjustment::Local && e.masks.handles_canvas()) {
+            e.sync_overlay_revision(photo);
+        }
+        let Some(slot) = slot.filter(|_| !e.restore_tools) else {
+            e.canvas.set_overlay(None);
+            return;
+        };
+        if let Some(cached) = e.overlay_cache.get(&slot) {
+            e.canvas.set_overlay(cached.clone());
+            return;
+        }
+        if e.info.is_none() || e.tool_pending {
+            return;
+        }
+        let key = render::OverlayKey {
+            source: e.source,
+            revision: e.overlay_rev,
+            slot,
+        };
+        if e.overlay_requested == Some(key) {
+            return;
+        }
+        let cmd = render::Command::Overlay {
+            key,
+            photo: Box::new(render::snapshot(photo, false)),
+        };
+        if self.worker.submit(cmd).is_ok() {
+            e.overlay_requested = Some(key);
+        }
+    }
+
+    pub(super) fn schedule(&mut self, ctx: &egui::Context) {
+        if let Some(force) = self.editor.masks.take_analysis_request() {
+            if let Err(err) = self.worker.analyze(self.editor.source, force) {
+                self.editor.masks.set_analysis(Err(err.to_string()));
+            } else {
+                self.editor.tools.local_masks_pending = true;
+            }
+        }
+        let Some(photo) = self.photo() else {
+            return;
+        };
+        let e = &self.editor;
+        if e.tool_pending || e.requested.is_some() {
+            return;
+        }
+        let target = e.target();
+        if e.failed == Some(target) || (e.canvas.displayed == Some(target) && !e.restore_tools) {
+            return;
+        }
+        // While zooming/panning with an up-to-date full-photo overview already visible on screen,
+        // wait for the short motion burst to pause before kicking off a heavy CPU-readback tile render.
+        if e.canvas.view_moving()
+            && target.region.is_some()
+            && !e.restore_tools
+            && e.canvas.has_current_overview(
+                target.source,
+                target.edit,
+                target.original,
+                target.liquify_compare,
+            )
+        {
+            return;
+        }
+        let mut snapshot = render::snapshot(photo, e.restore_tools || e.info.is_none());
+        if let Activity::Compose(draft) = &e.activity {
+            snapshot.params = draft.preview();
+        }
+        let cmd = render::Command::Render {
+            target,
+            photo: Box::new(snapshot),
+            restore: e.restore_tools,
+            start: e.changed_at.unwrap_or_else(Instant::now),
+        };
+        match self.worker.submit(cmd) {
+            Ok(()) => {
+                self.editor.requested = Some(target);
+                ctx.request_repaint_after(Duration::from_millis(150));
+            }
+            Err(err) => {
+                self.editor.failed = Some(target);
+                self.error = Some(err.to_string());
+            }
+        }
+    }
+
+    pub(super) fn poll_worker(&mut self, ctx: &egui::Context) {
+        while let Ok(event) = self.worker.events.try_recv() {
+            match event {
+                Event::Analysis(source, result) if source == self.editor.source => {
+                    let e = &mut self.editor;
+                    e.tools.local_masks_pending = false;
+                    match result {
+                        Ok((summary, snapshot)) => {
+                            if self.display.trace {
+                                eprintln!("[local-masks] source={source} {summary:?}");
+                            }
+                            e.analysis_rev += 1;
+                            e.overlay_fingerprint = None;
+                            e.overlay_cache.clear();
+                            e.overlay_requested = None;
+                            e.edit += 1;
+                            e.failed = None;
+                            e.masks.set_analysis(Ok(summary));
+                            e.masks.set_person_previews(ctx, &snapshot.person_previews);
+                        }
+                        Err(err) => {
+                            eprintln!("[local-masks] source={source} {err:#}");
+                            e.masks.set_analysis(Err(format!("{err:#}")));
+                        }
+                    }
+                }
+                Event::Render(target, result) => {
+                    let e = &mut self.editor;
+                    if e.requested != Some(target) {
+                        continue;
+                    }
+                    e.requested = None;
+                    match result {
+                        Ok(f) => {
+                            if target.edit == e.edit {
+                                e.restore_tools = false;
+                            }
+                            e.info = Some(f.info.clone());
+                            e.tools.set_size(f.canvas.width, f.canvas.height);
+                            if target != e.target() {
+                                continue;
+                            }
+                            e.failed = None;
+                            e.sdk_ms = f.sdk_ms;
+                            if self.display.trace {
+                                eprintln!(
+                                    "[present] source={} edit={} received_ms={:.3}",
+                                    target.source,
+                                    target.edit,
+                                    f.start.elapsed().as_secs_f64() * 1000.
+                                );
+                            }
+                            if !self.workspace.gallery {
+                                self.presented = Some((target.source, target.edit, f.start));
+                            }
+                            e.changed_at = None;
+                            e.canvas.present(ctx, *f);
+                        }
+                        Err(error) => {
+                            e.failed = Some(target);
+                            self.error = Some(format!("预览失败 · {error:#}"));
+                        }
+                    }
+                }
+                Event::Overlay(key, result) => {
+                    let e = &mut self.editor;
+                    if e.overlay_requested == Some(key) {
+                        e.overlay_requested = None;
+                    }
+                    if key.source != e.source || key.revision != e.overlay_rev {
+                        continue;
+                    }
+                    match result {
+                        Ok(pixels) => {
+                            let handle = pixels.map(|img| {
+                                ctx.load_texture(
+                                    "mask-overlay",
+                                    img,
+                                    egui::TextureOptions::LINEAR,
+                                )
+                            });
+                            e.overlay_cache.insert(key.slot, handle.clone());
+                            if e.desired_overlay() == Some(key.slot) {
+                                e.canvas.set_overlay(handle);
+                            }
+                        }
+                        Err(err) => {
+                            eprintln!("[overlay] {err:#}");
+                        }
+                    }
+                }
+                Event::Tool(source, result) if source == self.editor.source => {
+                    self.finish_stroke(result)
+                }
+                _ => (),
+            }
+        }
+    }
+}
