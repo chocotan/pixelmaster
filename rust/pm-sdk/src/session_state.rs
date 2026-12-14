@@ -45,20 +45,17 @@ pub(crate) struct DecodedLruCache {
         Option<RawColorMeta>,
     )>,
     capacity: usize,
-}
-
-impl Default for DecodedLruCache {
-    fn default() -> Self {
-        Self::with_capacity(4)
-    }
+    byte_limit: u64,
 }
 
 impl DecodedLruCache {
-    pub fn with_capacity(capacity: usize) -> Self {
-        Self {
-            entries: Vec::new(),
-            capacity: capacity.max(1),
-        }
+    pub fn new(byte_limit: u64) -> Self {
+        Self { entries: Vec::new(), capacity: 4, byte_limit }
+    }
+
+    #[cfg(test)]
+    fn with_capacity(capacity: usize) -> Self {
+        Self { capacity, ..Self::new(u64::MAX) }
     }
 
     pub fn has_candidate(&self, path: &std::path::Path, stamp: (u64, std::time::SystemTime)) -> bool {
@@ -88,7 +85,10 @@ impl DecodedLruCache {
         raw_meta: Option<RawColorMeta>,
     ) {
         self.entries.retain(|(p, _, _, _)| p != &path);
-        while self.entries.len() >= self.capacity {
+        let size = decoded.pixels_f16.len() as u64;
+        if size > self.byte_limit { return; }
+        while self.entries.len() >= self.capacity ||
+            self.entries.iter().map(|e| e.2.pixels_f16.len() as u64).sum::<u64>() > self.byte_limit - size {
             self.entries.remove(0);
         }
         self.entries.push((path, version, decoded, raw_meta));
@@ -314,75 +314,24 @@ impl ManualToolsState {
         }
     }
 
-    /// Apply active repair strokes/AI patches followed by manual Liquify warp to a region tile.
-    #[allow(clippy::too_many_arguments)]
-    pub fn apply_region(
-        &mut self,
-        rgba: &mut Vec<u8>,
-        width: u32,
-        height: u32,
-        origin_x: u32,
-        origin_y: u32,
-        full_w: u32,
-        full_h: u32,
-        high_quality: bool,
-    ) {
-        if self.repair.is_active() {
-            self.repair
-                .apply_region(rgba, width, height, origin_x, origin_y, full_w, full_h);
-        }
-        if self.liquify.is_active() {
-            *rgba = self.liquify.warp_rgba_region(
-                rgba,
-                width,
-                height,
-                origin_x,
-                origin_y,
-                full_w,
-                full_h,
-                high_quality,
-            );
-        }
-    }
-
-    /// Compute combined asymmetric pixel padding `(pad_l, pad_t, pad_r, pad_b)` for a 100% zoom
-    /// region tile so cross-boundary clone sampling and liquify displacements stay artifact-free.
-    #[allow(clippy::too_many_arguments)]
-    pub fn padding_for_region(
-        &self,
-        ox: u32,
-        oy: u32,
-        w: u32,
-        h: u32,
-        full_w: u32,
-        full_h: u32,
-        cap_w: u32,
-        cap_h: u32,
-    ) -> (u32, u32, u32, u32) {
-        let (mut pad_l, mut pad_t, mut pad_r, mut pad_b) = (0u32, 0u32, 0u32, 0u32);
-        if self.repair.is_active() {
-            let (rl, rt, rr, rb) = self.repair.padding_for_region(ox, oy, w, h, full_w, full_h);
-            pad_l = pad_l.max(rl.min(2048));
-            pad_t = pad_t.max(rt.min(2048));
-            pad_r = pad_r.max(rr.min(2048));
-            pad_b = pad_b.max(rb.min(2048));
-        }
+    /// Liquify samples the repaired image. Trace repairs from its input, not just the output tile.
+    pub fn region_fetch(&self, [ox, oy, w, h]: [u32; 4], [full_w, full_h]: [u32; 2],
+        [cap_w, cap_h]: [u32; 2]) -> ([u32; 4], bool) {
+        let mut pad_l = 0;
+        let mut pad_t = 0;
+        let mut pad_r = 0;
+        let mut pad_b = 0;
         if self.liquify.is_active() {
             let (max_du, max_dv) = self.liquify.max_displacement_uv();
             if max_du > 1e-6 || max_dv > 1e-6 {
-                let px = ((max_du * full_w as f32).ceil() as u32 + 4).min(192);
-                let py = ((max_dv * full_h as f32).ceil() as u32 + 4).min(192);
-                pad_l = pad_l.max(px);
-                pad_r = pad_r.max(px);
-                pad_t = pad_t.max(py);
-                pad_b = pad_b.max(py);
+                let px = ((max_du * full_w as f32).ceil() as u32).saturating_add(4).min(192);
+                let py = ((max_dv * full_h as f32).ceil() as u32).saturating_add(4).min(192);
+                pad_l = px.min(ox);
+                pad_t = py.min(oy);
+                pad_r = px.min(full_w.saturating_sub(ox + w));
+                pad_b = py.min(full_h.saturating_sub(oy + h));
             }
         }
-        pad_l = pad_l.min(ox);
-        pad_t = pad_t.min(oy);
-        pad_r = pad_r.min(full_w.saturating_sub(ox + w));
-        pad_b = pad_b.min(full_h.saturating_sub(oy + h));
-
         let max_extra_w = cap_w.saturating_sub(w);
         if pad_l + pad_r > max_extra_w {
             let scale = max_extra_w as f64 / (pad_l + pad_r).max(1) as f64;
@@ -404,6 +353,18 @@ impl ManualToolsState {
             pad_t /= 2;
             pad_b /= 2;
         }
-        (pad_l, pad_t, pad_r, pad_b)
+        let local = [ox - pad_l, oy - pad_t, w + pad_l + pad_r, h + pad_t + pad_b];
+        if !self.repair.is_active() { return (local, false); }
+        let [x, y, width, height] = local;
+        let (l, t, r, b) = self.repair.padding_for_region(x, y, width, height, full_w, full_h);
+        let fetch_w = width + l + r;
+        let fetch_h = height + t + b;
+        if [l + pad_l, t + pad_t, r + pad_r, b + pad_b].into_iter().any(|p| p > 2048)
+            || fetch_w > cap_w || fetch_h > cap_h
+            || u64::from(fetch_w) * u64::from(fetch_h) > pm_render_contract::MAX_PREVIEW_PIXELS
+        {
+            return (local, true);
+        }
+        ([x - l, y - t, fetch_w, fetch_h], false)
     }
 }

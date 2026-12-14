@@ -4,6 +4,8 @@ const path = require('node:path');
 class PixelMaster {
   static async create(options = {}) {
     const { nativeAddonPath, ...config } = options;
+    // The native bridge inherits desktop cache defaults when this key is absent.
+    config.cacheDir ??= null;
     const addon = require(nativeAddonPath ? path.resolve(nativeAddonPath) : path.join(__dirname, 'native/pm_napi.node'));
     return new PixelMaster(addon, config);
   }

@@ -55,13 +55,12 @@ impl SdkConfig {
                 .as_deref()
                 .map(|d| d.join("pm-cache").join("gpu"))
                 .or_else(pm_engine::default_gpu_cache_dir);
-            Ok((
-                Box::new(pm_engine::WgpuBackend::new_with_cache_slot(
-                    slot,
-                    gpu_cache_dir,
-                )?),
-                String::new(),
-            ))
+            let backend = if self.pipeline_cache_slot == Some(super::PipelineCacheSlotKind::Ui) {
+                pm_engine::WgpuBackend::new_on_demand(slot, gpu_cache_dir)?
+            } else {
+                pm_engine::WgpuBackend::new_with_cache_slot(slot, gpu_cache_dir)?
+            };
+            Ok((Box::new(backend), String::new()))
         }
         #[cfg(not(feature = "wgpu-backend"))]
         bail!("wgpu rendering requires the SDK wgpu-backend Cargo feature")

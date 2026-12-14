@@ -81,6 +81,7 @@ pub(crate) struct SessionCacheHub {
     sparse_persistence: Option<crate::retouch::SparseDeltaPersistence>,
     spool_budget: Arc<SpoolBudget>,
     raw_coordinator: Option<Arc<RawDecodeCoordinator>>,
+    pub(crate) decoded_cache: Mutex<crate::DecodedLruCache>,
     ram_budgets: RamLruBudgets,
     gpu_coordinator: Mutex<Arc<crate::runtime::GlobalGpuBudgetCoordinator>>,
     model_digests: Mutex<HashMap<PathBuf, (SourceFileStat, Option<SourceFileStat>, [u8; 32], Option<[u8; 32]>)>>,
@@ -136,6 +137,7 @@ impl SessionCacheHub {
             sparse_persistence,
             spool_budget,
             raw_coordinator,
+            decoded_cache: Mutex::new(crate::DecodedLruCache::new(ram_budgets.decode_lru_bytes)),
             ram_budgets,
             gpu_coordinator,
             model_digests: Mutex::new(HashMap::new()),
@@ -760,7 +762,7 @@ impl BackgroundCacheHandle {
             .name("pm-bg-raw-window".into())
             .spawn(move || {
                 let stop = || cancel_flag.load(Ordering::Acquire) || foreground.load(Ordering::Acquire) > 0;
-                for (prio, path) in window {
+                for (index, (prio, path)) in window.into_iter().enumerate() {
                     while foreground.load(Ordering::Acquire) > 0 {
                         if cancel_flag.load(Ordering::Acquire) {
                             return;
@@ -770,8 +772,20 @@ impl BackgroundCacheHandle {
                     if cancel_flag.load(Ordering::Acquire) {
                         return;
                     }
-                    let Ok(Some(sha)) = raw_coord.prefetch_raw(&path, prio, stop) else {
-                        continue;
+                    // Retain the closest neighbor in the same bounded LRU used by foreground opens.
+                    let sha = if index == 0 && prio == DecodePriority::NearestNeighbor {
+                        let Ok(canonical) = path.canonicalize() else { continue };
+                        let Ok(stamp) = crate::source_stamp(&canonical) else { continue };
+                        let Ok((entry, _)) = raw_coord.load_or_decode_default(&canonical, prio, true) else { continue };
+                        if cancel_flag.load(Ordering::Acquire) { return; }
+                        let version = crate::session_state::SourceVersion { stamp, sha256: entry.source_sha256 };
+                        hub.decoded_cache.lock().unwrap_or_else(|e| e.into_inner()).insert(
+                            canonical, version, Arc::clone(&entry.image), entry.raw_meta.clone(),
+                        );
+                        entry.source_sha256
+                    } else {
+                        let Ok(Some(sha)) = raw_coord.prefetch_raw(&path, prio, stop) else { continue };
+                        sha
                     };
                     let _ = hub.thumbnail_for_source(&path, Some(sha), 256, stop);
                 }

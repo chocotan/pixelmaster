@@ -25,7 +25,7 @@ use crate::{
 
 const ANALYSIS_MAX_EDGE: u32 = 2048;
 pub const MODEL_REVISION: &str =
-    "scrfd_2.5g+lm106+lm194-ext52-v1+yolov8n-pose17+body-parsing-lite-v3-retouch-mask-v1+segnext22-protected+eye-white-iris-v1+face-slim-flow-v1+face-smooth-flow-v1+body-slim-flow-v1+body-shaping-v1-three-conditions+scoped-feedback-bilinear-rgb8-v1+body-shaping-local-v1+body-condition-v1+no-face-sdk-profile0+scrfd-grid0+lm106-bbox-rgb+lm106-topology+face-slot-fallback+pipeline-v50";
+    "scrfd_2.5g+lm106+lm194-ext52-v1+yolov8n-pose17+body-parsing-lite-v3-retouch-mask-v1+segnext22-protected+eye-white-iris-v1+face-slim-flow-v1+face-smooth-flow-v1+body-slim-flow-v1+body-shaping-v1-three-conditions+scoped-feedback-bilinear-rgb8-v1+body-shaping-local-v1+body-condition-v1+no-face-sdk-profile0+scrfd-grid0+lm106-bbox-rgb+lm106-topology+face-slot-fallback+pipeline-v51";
 
 /// Analysis material scope: base person/face/clothes parsing vs full body-shaping materials.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Default)]
@@ -511,17 +511,17 @@ fn face_slot(slot: Option<usize>, face: Option<usize>, status: &str, start: Opti
 }
 
 fn fill_face_slots(slots: &mut [i32; 4], face_count: usize) {
-    let mut assigned = [false; 8];
-    for slot in slots.iter_mut() {
-        if *slot >= 0 && (*slot as usize) < face_count.min(8) && !assigned[*slot as usize] {
-            assigned[*slot as usize] = true;
-        } else { *slot = -1; }
+    // Pose matching uses the full face list. Only empty slots need fallback faces.
+    for i in 0..slots.len() {
+        let face = slots[i];
+        if face < 0 || face as usize >= face_count || slots[..i].contains(&face) {
+            slots[i] = -1;
+        }
     }
     for face in 0..face_count.min(8) {
-        if assigned[face] { continue; }
+        if slots.contains(&(face as i32)) { continue; }
         let Some(slot) = slots.iter_mut().find(|slot| **slot < 0) else { break; };
         *slot = face as i32;
-        assigned[face] = true;
     }
 }
 

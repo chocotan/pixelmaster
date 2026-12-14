@@ -5,7 +5,7 @@ use std::{
 
 use anyhow::{Context, Result};
 use pm_ai::model_manifest::{self, ModelManifest, ModelRecord};
-use pm_ai::model_paths::{self, ModelPathsConfig};
+use pm_ai::model_paths::{self, ModelPathsConfig, RuntimeModelEntry};
 
 fn main() -> Result<()> {
     let mut args = std::env::args().skip(1);
@@ -88,7 +88,8 @@ fn main() -> Result<()> {
             if print_files {
                 println!("{}", serde_json::to_string(&files)?);
             } else {
-                println!("模型清单完整性检查通过（{} 个文件）", files.len());
+                let phase = if verify { "发布文件检查" } else { "下载前许可预检" };
+                println!("{phase}通过（{} 个文件）", files.len());
             }
         }
         _ => anyhow::bail!(
@@ -98,7 +99,7 @@ fn main() -> Result<()> {
     Ok(())
 }
 
-fn check_mapping(cfg: &ModelPathsConfig, model: &ModelRecord) -> Result<()> {
+fn check_mapping<'a>(cfg: &'a ModelPathsConfig, model: &ModelRecord) -> Result<&'a RuntimeModelEntry> {
     let entry = cfg
         .pretrained
         .values()
@@ -117,7 +118,7 @@ fn check_mapping(cfg: &ModelPathsConfig, model: &ModelRecord) -> Result<()> {
             "{} 的外部权重未登记或路径不符: {data_path}", model.id
         );
     }
-    Ok(())
+    Ok(entry)
 }
 
 // Explicit IDs add to the package. They cannot exclude required or installed files.
@@ -129,52 +130,107 @@ fn check_package(
 ) -> Result<Vec<PathBuf>> {
     anyhow::ensure!(std::env::var_os("PM_MODEL_PATHS_CONFIG").is_none(), "发布禁止覆盖模型路径配置");
     let cfg = model_paths::load_config()?;
-    anyhow::ensure!(cfg.models_dir == "models", "发布目录必须与桌面端 models 一致");
-    let mut files = Vec::new();
+    anyhow::ensure!(cfg.schema_version == 1 && cfg.models_dir == "models", "发布路径配置版本或目录不符");
+    let mut weights = Vec::new();
     let mut failures = Vec::new();
     if let Err(error) = model_manifest::release_check(manifest) {
         failures.push(error.to_string());
     }
-    if !verify && !failures.is_empty() {
-        anyhow::bail!("模型清单检查失败\n{}", failures.join("\n"));
+    if let Err(error) = check_retouch_policy(manifest, &cfg) {
+        failures.push(error.to_string());
     }
+    let mut filenames = std::collections::HashSet::new();
     for entry in cfg.pretrained.values().chain(cfg.custom.values()) {
+        anyhow::ensure!(
+            filenames.insert(entry.filename.to_ascii_lowercase()),
+            "重复发布文件名: {}", entry.filename
+        );
         anyhow::ensure!(
             Path::new(&entry.path).file_name().and_then(|s| s.to_str()) == Some(entry.filename.as_str()),
             "发布路径与文件名不符: {}", entry.path
         );
-        let path = model_paths::resolve_model_file(model_dir, &entry.filename);
-        if !entry.required && !path_exists(&path) {
+        let path = model_dir.join(&entry.path);
+        if !entry.required && !path_exists(&path) && !path_exists(&model_dir.join(&entry.filename)) {
             continue;
         }
-        if !manifest.models.iter().any(|m| {
+        if entry.development_only {
+            failures.push(format!("仅供本地开发，禁止分发: {}", path.display()));
+        } else if !manifest.models.iter().any(|m| {
             m.filename == entry.filename && Some(m.id.as_str()) == entry.manifest_id.as_deref()
         }) {
             failures.push(format!("发布模型未登记或路径错配: {}", path.display()));
         }
     }
     for model in &manifest.models {
-        let path = model_paths::resolve_model_file(model_dir, &model.filename);
-        let configured = cfg.pretrained.values().chain(cfg.custom.values())
-            .any(|e| e.required && e.filename == model.filename);
-        if model.required || configured || ids.contains(&model.id) || path_exists(&path) {
-            let start = files.len();
-            files.push(path.clone());
-            for name in model.artifact.external_data.keys() {
-                files.push(path.with_file_name(name));
-            }
-            if let Err(error) = check_mapping(&cfg, model)
-                .and_then(|_| check_bundle_paths(model_dir, &files[start..], verify))
-                .and_then(|_| if verify { model_manifest::verify_file(model, &path) } else { Ok(()) })
-            {
-                failures.push(format!("{}: {error:#}", model.id));
+        let entry = check_mapping(&cfg, model)?;
+        let path = model_dir.join(&entry.path);
+        let approved = model.distributable() && !entry.development_only;
+        if !(model.required || entry.required || approved || ids.contains(&model.id)
+            || path_exists(&path) || path_exists(&model_dir.join(&model.filename))) {
+            continue;
+        }
+        if !approved {
+            let c = &model.compliance;
+            failures.push(format!(
+                "{} 禁止分发 (approval={}, commercialUse={}, redistribution={}): {}",
+                model.id, c.approval, c.commercial_use, c.redistribution,
+                c.notes.split('。').next().unwrap_or_default()
+            ));
+        }
+        weights.push((model, path));
+    }
+    anyhow::ensure!(failures.is_empty(), "发布检查失败\n{}", failures.join("\n"));
+    let mut files = Vec::new();
+    let retouch = model_dir.join("../ml/exports/retouch");
+    for release in manifest.retouch_releases.values() {
+        weights.push((&release.model, retouch.join(&release.model.filename)));
+        files.push(retouch.join(&release.report_filename));
+    }
+    for (model, path) in &weights {
+        files.push(path.clone());
+        files.extend(model.artifact.external_data.keys().map(|name| path.with_file_name(name)));
+    }
+    files.sort();
+    files.dedup();
+    check_bundle_paths(model_dir, &files, verify)?;
+    if verify {
+        for (model, path) in weights {
+            model_manifest::verify_file(model, path)?;
+        }
+        for release in manifest.retouch_releases.values() {
+            release.verify_report(&retouch.join(&release.report_filename))?;
+        }
+    }
+    Ok(files)
+}
+
+// Retired presets remain resolvable for local work, never for distribution.
+const RETIRED_RETOUCH: [&str; 2] = ["body_hlsmooth", "wrinkles_v2"];
+
+fn check_retouch_policy(manifest: &ModelManifest, cfg: &ModelPathsConfig) -> Result<()> {
+    let releases = &manifest.retouch_releases;
+    let active = cfg.retouch_models.keys().filter(|key| !RETIRED_RETOUCH.contains(&key.as_str()));
+    anyhow::ensure!(cfg.retouch_models_dir == "ml/exports", "精修发布根目录不符");
+    anyhow::ensure!(
+        !releases.is_empty() && releases.keys().eq(active.clone()),
+        "精修缺少逐项审批或登记不符，retouchReleases 登记 {}，现役预设 {}",
+        releases.len(), active.count()
+    );
+    let mut pins = std::collections::BTreeMap::new();
+    for (preset, release) in releases {
+        release.validate(preset, &cfg.retouch_models[preset])?;
+        let model = &release.model;
+        for (name, pin) in [(&model.filename, &model.artifact), (&release.report_filename, &release.report)]
+            .into_iter().chain(&model.artifact.external_data)
+        {
+            anyhow::ensure!(Path::new(name).file_name().and_then(|s| s.to_str()) == Some(name),
+                "非法精修发布文件名: {name}");
+            if let Some(prev) = pins.insert(name.to_ascii_lowercase(), (name, pin)) {
+                anyhow::ensure!(prev == (name, pin), "共享精修文件登记不一致: {name}");
             }
         }
     }
-    anyhow::ensure!(failures.is_empty(), "发布检查失败\n{}", failures.join("\n"));
-    files.sort();
-    files.dedup();
-    Ok(files)
+    Ok(())
 }
 
 fn check_bundle_paths(model_dir: &Path, files: &[PathBuf], verify: bool) -> Result<()> {
@@ -186,9 +242,26 @@ fn check_bundle_paths(model_dir: &Path, files: &[PathBuf], verify: bool) -> Resu
                 || rel.components().all(|c| matches!(c, std::path::Component::Normal(_))),
             "非法模型路径: {}", path.display()
         );
+        let name = rel.file_name().and_then(|s| s.to_str()).context("缺少发布文件名")?;
+        let lower = name.to_ascii_lowercase();
+        let stem = lower.split(".onnx").next().unwrap_or_default();
+        anyhow::ensure!(
+            !RETIRED_RETOUCH.contains(&stem)
+                && !matches!(stem, "body_parsing_convnext29" | "body_parsing_v5_base"
+                    | "hand_slim_flow" | "teeth_align_flow" | "face_slim_flow"),
+            "退休或仅限本地的模型不可分发: {name}"
+        );
         let mut part = model_dir.to_path_buf();
         for component in std::iter::once(None).chain(rel.components().map(Some)) {
             if let Some(c) = component {
+                if let std::path::Component::Normal(value) = c {
+                    let s = value.to_string_lossy();
+                    anyhow::ensure!(
+                        s.bytes().all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+                            && !s.starts_with('.') && !s.ends_with('.'),
+                        "非法发布路径: {}", path.display()
+                    );
+                }
                 part.push(c);
             }
             match part.symlink_metadata() {

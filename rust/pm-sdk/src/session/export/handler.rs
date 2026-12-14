@@ -14,8 +14,8 @@ impl ExportHandler {
             bail!("unsupported export format: {format}");
         }
         if options.path.as_os_str().is_empty() { bail!("export path is empty"); }
-        if let (Some(source), Ok(destination)) = (&session.doc.path, fs::canonicalize(&options.path)) {
-            if *source == destination { bail!("export cannot overwrite the source photograph"); }
+        if let Some(source) = &session.doc.path {
+            check_export_path(source, &options.path)?;
         }
         let started = Instant::now();
         let (width, height) = session.doc.source_dimensions()?;

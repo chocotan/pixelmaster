@@ -198,7 +198,7 @@ $BinDir = Join-Path $TargetRoot "$RustTarget\release"
 
 Push-Location $RepoRoot
 try {
-    $Script:BackupDir = Join-Path $RepoRoot "ml\build\.pkg-backup-$PID"
+    $Script:BackupDir = Join-Path $RepoRoot "ml\build\.pkg-backup-$([guid]::NewGuid())"
     $prepArgs = @(
         "scripts\prepare_release_bundle.py",
         "--backup-dir", $Script:BackupDir,
@@ -206,7 +206,6 @@ try {
     )
     if ($Version) { $prepArgs += @("--sync-version", $Version) }
     if ($RequireValidVersion) { $prepArgs += "--require-valid-version" }
-    if ($BundleModels) { $prepArgs += @("--bundle-models", "--model-repo", $ModelRepo) }
     if ($env:GITHUB_ENV) { $prepArgs += @("--github-env", $env:GITHUB_ENV) }
 
     Write-Host "==> Preparing release metadata (BundleModels=$BundleModels)"
@@ -257,6 +256,13 @@ try {
         pnpm --dir electron run build
     }
 
+    if ($BundleModels) {
+        Invoke-Checked "Stage and verify approved model resources" {
+            & $PythonExe scripts\prepare_release_bundle.py --backup-dir (Join-Path $Script:BackupDir "bundle") `
+                --bundle-models --model-repo $ModelRepo
+        }
+    }
+
     Push-Location (Join-Path $RepoRoot "electron")
     try {
         Invoke-Checked "Package Electron Windows installers (--win --$Arch)" {
@@ -301,14 +307,13 @@ try {
     Get-ChildItem -Path $ReleaseDir -File | Sort-Object Name | Format-Table Name, Length
 } finally {
     if ($Script:BackupDir -and (Test-Path $Script:BackupDir)) {
-        if (-not $KeepManifestEdits) {
-            try {
-                & $PythonExe (Join-Path $RepoRoot "scripts\prepare_release_bundle.py") --restore-dir $Script:BackupDir *> $null
-            } catch {
-                Write-Warning "Failed to restore package manifests from $($Script:BackupDir): $_"
+        $restoreDir = if ($KeepManifestEdits) { Join-Path $Script:BackupDir "bundle" } else { $Script:BackupDir }
+        if (Test-Path $restoreDir) {
+            Invoke-Checked "Restore package manifests from $restoreDir" {
+                & $PythonExe (Join-Path $RepoRoot "scripts\prepare_release_bundle.py") --restore-dir $restoreDir
             }
         }
-        Remove-Item -Recurse -Force $Script:BackupDir -ErrorAction SilentlyContinue
+        Remove-Item -Recurse -Force $Script:BackupDir
     }
     Pop-Location
 }

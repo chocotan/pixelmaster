@@ -5,7 +5,8 @@ impl WgpuBackend {
         let engine = WgpuRenderEngine::new()?;
         engine.prepare_portrait_pipelines()?;
         Ok(Self {
-            engine,
+            engine: Arc::new(engine),
+            portrait_warmup: Once::new(),
             state: Mutex::new(BackendState::default()),
         })
     }
@@ -13,10 +14,17 @@ impl WgpuBackend {
         slot: pm_gpu_engine::PipelineCacheSlot,
         cache_dir: Option<std::path::PathBuf>,
     ) -> Result<Self> {
-        let engine = WgpuRenderEngine::new_with_cache_slot(slot, cache_dir)?;
-        engine.prepare_portrait_pipelines()?;
+        let backend = Self::new_on_demand(slot, cache_dir)?;
+        backend.engine.prepare_portrait_pipelines()?;
+        Ok(backend)
+    }
+    pub fn new_on_demand(
+        slot: pm_gpu_engine::PipelineCacheSlot,
+        cache_dir: Option<std::path::PathBuf>,
+    ) -> Result<Self> {
         Ok(Self {
-            engine,
+            engine: Arc::new(WgpuRenderEngine::new_with_cache_slot(slot, cache_dir)?),
+            portrait_warmup: Once::new(),
             state: Mutex::new(BackendState::default()),
         })
     }

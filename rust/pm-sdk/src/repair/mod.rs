@@ -7,6 +7,7 @@
 //! - Resolution-independent normalized `[0, 1]` stroke geometry so Preview, 100% Region,
 //!   and Full-Res Export produce identical results with unlimited strokes and full Undo/Redo.
 
+use pm_render_contract::ViewportRect;
 use serde::{Deserialize, Serialize};
 
 const MAX_REPAIR_STROKES: usize = 256;
@@ -53,6 +54,45 @@ pub struct RepairStroke {
     pub source_offset: Option<[f32; 2]>,
 }
 
+impl RepairStroke {
+    fn bounds(&self, [w, h]: [u32; 2]) -> ViewportRect {
+        let radius = (self.radius * w.min(h) as f32).max(1.5);
+        let margin = if self.mode == RepairMode::Stamp { 2.0 } else { (radius * 0.45 + 6.0).min(48.0) };
+        let pad = (radius + margin).ceil();
+        let axis = |i: usize, size: u32| {
+            let mut lo = f32::INFINITY;
+            let mut hi = f32::NEG_INFINITY;
+            for p in &self.points {
+                let v = p[i] * size as f32;
+                lo = lo.min(v);
+                hi = hi.max(v);
+            }
+            ((lo - pad).floor() as u32, ((hi + pad).ceil() as u32).saturating_add(1).min(size))
+        };
+        let (x0, x1) = axis(0, w);
+        let (y0, y1) = axis(1, h);
+        ViewportRect::from_bounds(x0, y0, x1, y1)
+    }
+
+    // A heal reads the complete solver boundary. A stamp only reads the requested overlap.
+    fn reads(&self, dest: ViewportRect, [w, h]: [u32; 2]) -> [ViewportRect; 2] {
+        let Some([u, v]) = self.source_offset else {
+            // Automatic matching searches globally against the preceding operations.
+            return [ViewportRect::new(0, 0, w, h), ViewportRect::default()];
+        };
+        let axis = |lo: u32, end: u32, offset: f32, size: u32| {
+            let delta = offset * size as f32;
+            let sample = |x: u32| (x as f32 + 0.5 + delta - 0.5).clamp(0.0, (size - 1) as f32);
+            (sample(lo).floor() as u32, sample(end - 1).ceil() as u32 + 1)
+        };
+        let (x0, x1) = axis(dest.x, dest.right(), u, w);
+        let (y0, y1) = axis(dest.y, dest.bottom(), v, h);
+        let source = ViewportRect::from_bounds(x0, y0, x1, y1);
+        let boundary = if self.mode == RepairMode::Stamp { ViewportRect::default() } else { dest };
+        [source, boundary]
+    }
+}
+
 fn default_feather() -> f32 {
     0.35
 }
@@ -80,6 +120,21 @@ pub struct AiInpaintPatch {
 enum RepairOp {
     Stroke(RepairStroke),
     AiPatches(Vec<AiInpaintPatch>),
+}
+
+#[cfg(feature = "wgpu-backend")]
+impl RepairOp {
+    fn bounds(&self, full: [u32; 2]) -> ViewportRect {
+        match self {
+            Self::Stroke(stroke) => stroke.bounds(full),
+            Self::AiPatches(patches) => patches.iter().fold(ViewportRect::default(), |rect, patch| {
+                let [x0, y0, x1, y1] = patch.rect_norm;
+                let [w, h] = full.map(|size| size as f32);
+                rect.union(ViewportRect::from_bounds((x0 * w).floor() as u32, (y0 * h).floor() as u32,
+                    (x1 * w).ceil() as u32, (y1 * h).ceil() as u32).clamp_to_canvas(full[0], full[1]))
+            }),
+        }
+    }
 }
 
 #[derive(Clone, Debug, Default)]
@@ -561,64 +616,26 @@ impl RepairState {
         if self.ops.is_empty() || width == 0 || height == 0 || full_w == 0 || full_h == 0 {
             return (0, 0, 0, 0);
         }
-        let fw = full_w as f32;
-        let fh = full_h as f32;
-        let min_dim = fw.min(fh);
-        let rx0 = origin_x as f32;
-        let ry0 = origin_y as f32;
-        let rx1 = (origin_x + width) as f32;
-        let ry1 = (origin_y + height) as f32;
+        let output = ViewportRect::new(origin_x, origin_y, width, height);
+        let needed = self.region_reads(output, [full_w, full_h]).into_iter().flatten()
+            .fold(output, ViewportRect::union);
+        (output.x - needed.x, output.y - needed.y,
+            needed.right() - output.right(), needed.bottom() - output.bottom())
+    }
 
-        let mut pad_l = 0u32;
-        let mut pad_t = 0u32;
-        let mut pad_r = 0u32;
-        let mut pad_b = 0u32;
-
-        for op in &self.ops {
-            let RepairOp::Stroke(stroke) = op else {
-                continue;
-            };
-            if stroke.points.is_empty() {
-                continue;
-            }
-            let r = (stroke.radius * min_dim).max(1.5);
-            let mut min_x = f32::INFINITY;
-            let mut min_y = f32::INFINITY;
-            let mut max_x = f32::NEG_INFINITY;
-            let mut max_y = f32::NEG_INFINITY;
-            for p in &stroke.points {
-                let px = p[0] * fw;
-                let py = p[1] * fh;
-                min_x = min_x.min(px);
-                min_y = min_y.min(py);
-                max_x = max_x.max(px);
-                max_y = max_y.max(py);
-            }
-            let heal_margin = if stroke.mode != RepairMode::Stamp {
-                (r * 0.5 + 8.0).min(48.0)
-            } else {
-                4.0
-            };
-            let reach = r + heal_margin;
-            if max_x + reach < rx0 || min_x - reach > rx1 || max_y + reach < ry0 || min_y - reach > ry1 {
-                continue;
-            }
-            let [off_u, off_v] = stroke.source_offset.unwrap_or([2.4 * stroke.radius, 0.0]);
-            let dx = off_u * fw;
-            let dy = off_v * fh;
-
-            // Source pixels needed for this stroke cover [min_x-reach+dx .. max_x+reach+dx].
-            let need_l = (rx0 - ((min_x - reach).min(min_x - reach + dx))).ceil().max(0.0) as u32;
-            let need_t = (ry0 - ((min_y - reach).min(min_y - reach + dy))).ceil().max(0.0) as u32;
-            let need_r = (((max_x + reach).max(max_x + reach + dx)) - rx1).ceil().max(0.0) as u32;
-            let need_b = (((max_y + reach).max(max_y + reach + dy)) - ry1).ceil().max(0.0) as u32;
-
-            pad_l = pad_l.max(need_l);
-            pad_t = pad_t.max(need_t);
-            pad_r = pad_r.max(need_r);
-            pad_b = pad_b.max(need_b);
+    fn region_reads(&self, output: ViewportRect, full: [u32; 2]) -> Vec<[ViewportRect; 2]> {
+        let mut reads = vec![[ViewportRect::default(); 2]; self.ops.len()];
+        // Walk backwards so a later clone's source is itself an output required of earlier strokes.
+        for (index, op) in self.ops.iter().enumerate().rev() {
+            let RepairOp::Stroke(stroke) = op else { continue };
+            let bounds = stroke.bounds(full);
+            let overlap = reads[index + 1..].iter().flatten().fold(bounds.intersect(output),
+                |area, read| area.union(bounds.intersect(*read)));
+            if overlap.is_empty() { continue; }
+            let dest = if stroke.mode == RepairMode::Stamp { overlap } else { bounds };
+            reads[index] = stroke.reads(dest, full);
         }
-        (pad_l, pad_t, pad_r, pad_b)
+        reads
     }
 
     /// Apply all repair operations sequentially in-place to a full RGBA8 image.
@@ -641,21 +658,30 @@ impl RepairState {
         full_w: u32,
         full_h: u32,
     ) {
-        if self.ops.is_empty() || width < 2 || height < 2 || full_w < 2 || full_h < 2 {
-            return;
-        }
+        self.apply_ops(rgba, ViewportRect::new(origin_x, origin_y, width, height), [full_w, full_h], true);
+    }
+
+    pub(crate) fn apply_for_histogram(&mut self, rgba: &mut [u8], w: u32, h: u32) {
+        // Mip-3 source matching must not change the saved stroke or a later full-size export.
+        self.apply_ops(rgba, ViewportRect::new(0, 0, w, h), [w, h], false);
+    }
+
+    fn apply_ops(&mut self, rgba: &mut [u8], region: ViewportRect, [full_w, full_h]: [u32; 2], persist: bool) {
+        let ViewportRect { x: origin_x, y: origin_y, width, height } = region;
+        if region.is_empty() || full_w < 2 || full_h < 2 { return; }
         for op in &mut self.ops {
             match op {
                 RepairOp::Stroke(stroke) => {
-                    if stroke.source_offset.is_none()
-                        && origin_x == 0
-                        && origin_y == 0
-                        && width == full_w
-                        && height == full_h
-                    {
-                        stroke.source_offset = Some(find_best_source_offset(rgba, width, height, stroke));
-                    }
-                    apply_single_stroke(rgba, width, height, origin_x, origin_y, full_w, full_h, stroke);
+                    let offset = match stroke.source_offset {
+                        Some(offset) => offset,
+                        None if width == full_w && height == full_h && origin_x == 0 && origin_y == 0 => {
+                            let offset = find_best_source_offset(rgba, width, height, stroke);
+                            if persist { stroke.source_offset = Some(offset); }
+                            offset
+                        }
+                        None => [2.4 * stroke.radius, 0.0],
+                    };
+                    apply_single_stroke(rgba, region, [full_w, full_h], stroke, offset);
                 }
                 RepairOp::AiPatches(patches) => {
                     for patch in patches.iter() {
@@ -908,65 +934,25 @@ pub(crate) fn find_best_source_offset_with(w: u32, h: u32, stroke: &RepairStroke
 
 fn apply_single_stroke(
     rgba: &mut [u8],
-    width: u32,
-    height: u32,
-    origin_x: u32,
-    origin_y: u32,
-    full_w: u32,
-    full_h: u32,
+    region: ViewportRect,
+    full: [u32; 2],
     stroke: &RepairStroke,
+    [off_u, off_v]: [f32; 2],
 ) {
-    let w = width as usize;
-    let h = height as usize;
-    let fw = full_w as f32;
-    let fh = full_h as f32;
-    let ox = origin_x as f32;
-    let oy = origin_y as f32;
+    let bounds = stroke.bounds(full).intersect(region);
+    if bounds.is_empty() { return; }
+    let w = region.width as usize;
+    let h = region.height as usize;
+    let [fw, fh] = full.map(|size| size as f32);
     let r = (stroke.radius * fw.min(fh)).max(1.5);
-    let [off_u, off_v] = stroke.source_offset.unwrap_or([2.4 * stroke.radius, 0.0]);
     let dx = off_u * fw;
     let dy = off_v * fh;
-
-    // Convert polyline points to local buffer pixel coordinates
-    let pts: Vec<[f32; 2]> = stroke
-        .points
-        .iter()
-        .map(|p| [p[0] * fw - ox, p[1] * fh - oy])
-        .collect();
-
-    let mut min_x = f32::INFINITY;
-    let mut min_y = f32::INFINITY;
-    let mut max_x = f32::NEG_INFINITY;
-    let mut max_y = f32::NEG_INFINITY;
-    for p in &pts {
-        min_x = min_x.min(p[0]);
-        min_y = min_y.min(p[1]);
-        max_x = max_x.max(p[0]);
-        max_y = max_y.max(p[1]);
-    }
-
+    let pts: Vec<[f32; 2]> = stroke.points.iter().map(|p| [p[0] * fw, p[1] * fh]).collect();
     let heal_mode = stroke.mode != RepairMode::Stamp;
-    let pad = if heal_mode {
-        (r + (r * 0.45 + 6.0).min(48.0)).ceil()
-    } else {
-        (r + 2.0).ceil()
-    };
-
-    let bx0 = ((min_x - pad).floor() as i32).clamp(0, w as i32 - 1) as usize;
-    let by0 = ((min_y - pad).floor() as i32).clamp(0, h as i32 - 1) as usize;
-    let bx1 = ((max_x + pad).ceil() as i32).clamp(0, w as i32 - 1) as usize;
-    let by1 = ((max_y + pad).ceil() as i32).clamp(0, h as i32 - 1) as usize;
-    if bx0 >= bx1 || by0 >= by1 {
-        return;
-    }
-
-    // Quick overlap check against stroke radius
-    if max_x + r < 0.0 || max_y + r < 0.0 || min_x - r >= w as f32 || min_y - r >= h as f32 {
-        return;
-    }
-
-    let rw = bx1 - bx0 + 1;
-    let rh = by1 - by0 + 1;
+    let bx0 = (bounds.x - region.x) as usize;
+    let by0 = (bounds.y - region.y) as usize;
+    let rw = bounds.width as usize;
+    let rh = bounds.height as usize;
     let inner_r = r * (1.0 - stroke.feather * 0.85);
     let opacity = stroke.opacity;
 
@@ -975,9 +961,9 @@ fn apply_single_stroke(
     let mut dest_orig = vec![[0.0f32; 3]; rw * rh];
 
     for ly in 0..rh {
-        let py = (by0 + ly) as f32 + 0.5;
+        let py = (bounds.y + ly as u32) as f32 + 0.5;
         for lx in 0..rw {
-            let px = (bx0 + lx) as f32 + 0.5;
+            let px = (bounds.x + lx as u32) as f32 + 0.5;
             let d = dist_to_polyline(px, py, &pts);
             let a = if d >= r {
                 0.0
@@ -994,7 +980,7 @@ fn apply_single_stroke(
                 rgba[off + 1] as f32 / 255.0,
                 rgba[off + 2] as f32 / 255.0,
             ];
-            sampled[idx] = sample_rgb_f32(rgba, w, h, px + dx, py + dy);
+            sampled[idx] = sample_rgb_f32(rgba, w, h, px + dx - region.x as f32, py + dy - region.y as f32);
         }
     }
 

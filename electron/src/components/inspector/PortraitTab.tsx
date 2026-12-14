@@ -1,7 +1,7 @@
 import { FACE_RESHAPE_TABS } from "../../schema/portrait/shape";
 import { PORTRAIT_SECTIONS_TOP } from "../../schema/portrait/skin";
 import React, { useEffect, useMemo, useState } from 'react';
-import { SlidersHorizontal, Wand2 } from 'lucide-react';
+import { Search, SlidersHorizontal, Star, Wand2 } from 'lucide-react';
 import type { AdjustParams, AiAnalysisSummary } from '../../types/editor';
 import { type EditorUiState } from '../../state/editorUiState';
 import {
@@ -66,6 +66,30 @@ function resetPatch(entries: Array<[NumericParamKey, number]>): Partial<AdjustPa
   return patch as Partial<AdjustParams>;
 }
 
+const FAVORITES_KEY = 'pixelmaster.portraitFavorites';
+const symmetry: PortraitControlDef = {
+  kind: 'switch', key: 'symLiquify', label: '对称液化', hint: '自动对称修正左右脸颊与五官比例',
+};
+const portraitGroups = [
+  ...[...PORTRAIT_SECTIONS_TOP, ...PORTRAIT_SECTIONS_BOTTOM].flatMap(section =>
+    section.subGroups.map(group => ({
+      title: [section.title, group.title].filter(Boolean).join(' · '), parent: section.id, controls: group.controls,
+    }))),
+  ...FACE_RESHAPE_TABS.map(tab => ({
+    title: `面部重塑 · ${tab.label}`, parent: `reshape:${tab.id}`, controls: tab.controls,
+  })),
+  { title: '面部重塑', parent: 'reshape', controls: [symmetry] },
+];
+
+function loadFavorites(): string[] {
+  try {
+    const keys = JSON.parse(localStorage.getItem(FAVORITES_KEY) ?? '[]');
+    return Array.isArray(keys) ? keys.filter(key => typeof key === 'string') : [];
+  } catch {
+    return [];
+  }
+}
+
 const FACE_ALL_DEFAULTS: Array<[NumericParamKey, number]> = [
   ...FACE_RESHAPE_TABS.flatMap((t) => collectControlDefaults(t.controls)),
   ['symLiquify', 0],
@@ -106,9 +130,30 @@ export const PortraitTab: React.FC<PortraitTabProps> = React.memo(
     const [facePresetStrength, setFacePresetStrength] = useState<number>(100);
     const [subExpand, setSubExpand] = useState<Record<string, boolean>>({});
     const [roleFixTip, setRoleFixTip] = useState(false);
+    const [query, setQuery] = useState('');
+    const [filter, setFilter] = useState<'收藏' | '已调整' | null>(null);
+    const [favorites, setFavorites] = useState(loadFavorites);
+    const term = query.trim().toLowerCase();
+    const filtering = Boolean(term || filter);
+    const toggleFavorite = (key: string) => {
+      const next = favorites.includes(key) ? favorites.filter(k => k !== key) : [...favorites, key];
+      setFavorites(next);
+      try { localStorage.setItem(FAVORITES_KEY, JSON.stringify(next)); } catch { /* Keep in this session. */ }
+    };
+    const matchesChild = (ctrl: PortraitControlDef) => ctrl.children?.some(child =>
+      (term && child.label.toLowerCase().includes(term)) ||
+      (filter === '已调整' && countModified(params, collectControlDefaults([child])) > 0));
+    const results = filtering ? portraitGroups.map(group => ({
+      ...group,
+      controls: group.controls.filter(ctrl => {
+        if (filter === '收藏' && !favorites.includes(ctrl.key)) return false;
+        if (filter === '已调整' && !countModified(params, collectControlDefaults([ctrl]))) return false;
+        return !term || `${group.title} ${ctrl.label}`.toLowerCase().includes(term) ||
+          ctrl.children?.some(child => child.label.toLowerCase().includes(term));
+      }),
+    })).filter(group => group.controls.length) : [];
 
     const toggle = (k: string) => setOpen((p) => ({ ...p, [k]: !p[k] }));
-    const toggleSub = (k: string) => setSubExpand((p) => ({ ...p, [k]: !p[k] }));
 
     const faceActiveCount = useMemo(
       () => countModified(params, FACE_ALL_DEFAULTS),
@@ -129,9 +174,23 @@ export const PortraitTab: React.FC<PortraitTabProps> = React.memo(
       [faceSubTab],
     );
 
-    const renderControl = (ctrl: PortraitControlDef, parent: string): React.ReactNode => (
-      <div key={ctrl.key} data-feature-parent={parent}>{renderControlContent(ctrl)}</div>
-    );
+    const renderControl = (ctrl: PortraitControlDef, parent: string, child = false): React.ReactNode => {
+      const favorite = favorites.includes(ctrl.key);
+      return (
+        <div key={ctrl.key} data-feature-parent={parent} className={child ? '' : 'relative pl-6 group/control'}>
+          {!child && (
+            <button type="button" aria-pressed={favorite} aria-label={`收藏${ctrl.label}`}
+              title={favorite ? '取消收藏' : '收藏此项'} onClick={() => toggleFavorite(ctrl.key)}
+              className={`absolute -left-1 top-0 size-6 grid place-items-center rounded hover:bg-pm-hover ${
+                favorite ? 'text-pm-gold' : 'text-pm-text-muted opacity-60 group-hover/control:opacity-100 focus-visible:opacity-100'
+              }`}>
+              <Star className="size-3.5" fill={favorite ? 'currentColor' : 'none'} />
+            </button>
+          )}
+          {renderControlContent(ctrl)}
+        </div>
+      );
+    };
 
     const renderControlContent = (ctrl: PortraitControlDef): React.ReactNode => {
       const value = params[ctrl.key];
@@ -140,7 +199,7 @@ export const PortraitTab: React.FC<PortraitTabProps> = React.memo(
       const max = ctrl.max ?? 100;
       const step = ctrl.step ?? 1;
       const hasChildren = Boolean(ctrl.children && ctrl.children.length > 0 && ctrl.subKey);
-      const subOpen = ctrl.subKey ? Boolean(subExpand[ctrl.subKey]) : false;
+      const subOpen = ctrl.subKey ? subExpand[ctrl.subKey] ?? Boolean(matchesChild(ctrl)) : false;
 
       if (ctrl.kind === 'skinPreset') {
         const selectedId = Math.round(params.skinTonePreset);
@@ -297,7 +356,7 @@ export const PortraitTab: React.FC<PortraitTabProps> = React.memo(
             </div>
             {selectedId > 0 && ctrl.children && (
               <div className="pl-2.5 border-l border-pm-border space-y-0.5">
-                {ctrl.children.map((child) => renderControl(child, ctrl.key))}
+                {ctrl.children.map((child) => renderControl(child, ctrl.key, true))}
               </div>
             )}
           </div>
@@ -441,13 +500,13 @@ export const PortraitTab: React.FC<PortraitTabProps> = React.memo(
             trackColors={ctrl.trackColors}
             hasSubPanel={hasChildren}
             subPanelOpen={subOpen}
-            onToggleSubPanel={ctrl.subKey ? () => toggleSub(ctrl.subKey!) : undefined}
+            onToggleSubPanel={ctrl.subKey ? () => setSubExpand(p => ({ ...p, [ctrl.subKey!]: !subOpen })) : undefined}
             onChange={(v, c) => onParamsChange({ ...params, [ctrl.key]: v }, c, ctrl.key)}
           />
           <BodySupportHint feature={hasPhoto ? bodySupport?.features.find((feature) => feature.featureKey === ctrl.key) : undefined} />
           {hasChildren && subOpen && (
             <div className="pl-3 border-l border-pm-border">
-              {ctrl.children!.map((child) => renderControl(child, ctrl.key))}
+              {ctrl.children!.map((child) => renderControl(child, ctrl.key, true))}
             </div>
           )}
         </React.Fragment>
@@ -563,8 +622,35 @@ export const PortraitTab: React.FC<PortraitTabProps> = React.memo(
               <span className="text-pm-text-muted">未运行 AI 分析，部分人像功能需先分析</span>
             )}
           </div>
+          <div className="flex items-center gap-1 text-[11px]">
+            <label className="flex min-w-0 flex-1 items-center gap-1 rounded-md h-7 px-2 border border-pm-border bg-pm-surface-0 focus-within:border-pm-accent">
+              <Search className="size-3.5 shrink-0 text-pm-text-3" />
+              <input type="search" aria-label="搜索人像功能" placeholder="搜索人像功能" value={query}
+                onChange={e => setQuery(e.target.value)} className="w-full min-w-0 bg-transparent outline-none" />
+            </label>
+            {(['收藏', '已调整'] as const).map(mode => (
+              <button key={mode} type="button" aria-pressed={filter === mode}
+                onClick={() => setFilter(filter === mode ? null : mode)}
+                className="h-7 rounded-md border border-pm-border px-2 text-pm-text-2 hover:bg-pm-hover aria-pressed:bg-pm-accent-soft aria-pressed:border-pm-accent aria-pressed:text-pm-accent">
+                {mode}
+              </button>
+            ))}
+          </div>
         </div>
 
+        {filtering ? (
+          <div className="px-3 py-2 space-y-1">
+            {results.map(({ title, parent, controls }) => (
+              <section key={`${parent}:${title}`}>
+                <SubGroupLabel title={title} />
+                {controls.map(ctrl => renderControl(ctrl, parent))}
+              </section>
+            ))}
+            {!results.length && <p role="status" className="py-5 text-center text-xs text-pm-text-3">
+              {term ? '没有匹配的功能' : filter === '收藏' ? '点击功能旁的星标即可收藏' : '当前照片还没有人像调整'}
+            </p>}
+          </div>
+        ) : <>
         {/* 1. 祛除瑕疵 & 2. 皮肤调整 */}
         {PORTRAIT_SECTIONS_TOP.map(renderSection)}
 
@@ -658,20 +744,13 @@ export const PortraitTab: React.FC<PortraitTabProps> = React.memo(
           <div className="space-y-0.5">{activeFaceTab.controls.map((ctrl) => renderControl(ctrl, `reshape:${faceSubTab}`))}</div>
 
           <div className="pt-1.5 mt-1 border-t border-pm-border">
-            <EditorSwitch
-              field="symLiquify"
-              label="对称液化"
-              hint="自动对称修正左右脸颊与五官比例"
-              checked={params.symLiquify > 0.5}
-              onChange={(v) =>
-                onParamsChange({ ...params, symLiquify: v ? 100 : 0 }, true, 'symLiquify')
-              }
-            />
+            {renderControl(symmetry, 'reshape')}
           </div>
         </AccordionSection>
 
         {/* 4. 眼睛增强 · 5. 牙齿与表情 · 6. 头发调整 · 7. 手部美化 · 8. 全身美型 */}
         {PORTRAIT_SECTIONS_BOTTOM.map(renderSection)}
+        </>}
       </div>
     );
   },

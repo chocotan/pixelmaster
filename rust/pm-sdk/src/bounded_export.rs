@@ -122,7 +122,7 @@ impl Session {
         let witness = self.capture_revision_witness()?.context("missing prepared export witness")?;
         let mut backend = witness.snapshot.backend.clone().context("missing native export witness")?;
         let budget = self.sync.raw_owned.export_budget();
-        let mut sources = self.decoded_cache.export_sources();
+        let mut sources = self.cache_hub.decoded_cache.lock().unwrap_or_else(|e| e.into_inner()).export_sources();
         sources.extend(self.doc.decoded.iter().cloned());
         let _decoded = self.sync.raw_owned.reserve_export_decoded(&sources)?;
         let mut files = vec![FilePin::capture(self.doc.path.as_deref().context("no photo loaded")?)?];

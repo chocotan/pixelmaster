@@ -26,7 +26,7 @@ class BackgroundExportQueue {
   private readonly bgQueue: BackgroundTask[] = [];
   private pumpPromise: Promise<void> | null = null;
   private shutdownPromise?: Promise<void>;
-  private batch: Batch | null = null;
+  private readonly batches: Batch[] = [];
 
   getWorkerState(): WorkerBridgeState {
     return this.worker.state;
@@ -38,11 +38,12 @@ class BackgroundExportQueue {
 
   getSnapshot(batchCompleted: Batch | null = null): ExportQueueSnapshot {
     const items = this.jobs.map(({ item }) => ({ ...item }));
+    const batch = this.batches[0] ?? batchCompleted ?? this.jobs[0]?.batch;
     return {
       items,
       activeCount: items.filter(isActive).length,
-      doneCount: items.filter((item) => item.status === 'done').length,
-      errorCount: items.filter((item) => item.status === 'error').length,
+      doneCount: batch?.succeeded ?? 0,
+      errorCount: batch?.failed ?? 0,
       workerState: this.getWorkerState(),
       batchCompleted,
     };
@@ -73,7 +74,7 @@ class BackgroundExportQueue {
     const added = createExportJobs(inputs, this.jobs);
     if (!added.length) return this.getSnapshot();
     this.worker.wake();
-    this.batch ??= { succeeded: 0, failed: 0, canceled: 0, lastOutDir: null };
+    this.batches.push(added[0].batch);
     // Display newest first, execute from the tail in FIFO order.
     this.jobs = [...added.reverse(), ...this.jobs];
     if (this.jobs.length > MAX_HISTORY_ITEMS) {
@@ -94,7 +95,7 @@ class BackgroundExportQueue {
       job.item.status = 'canceled';
       job.item.stage = '已取消';
       job.item.detail = '已从队列取消';
-      this.batch!.canceled++;
+      job.batch.canceled++;
     } else {
       job.item.stage = '正在取消...';
       job.item.detail = '正在中止渲染...';
@@ -130,7 +131,7 @@ class BackgroundExportQueue {
     if (this.pumpPromise || this.worker.stopping) return;
     this.pumpPromise = this.drain().finally(() => {
       this.pumpPromise = null;
-      if (this.batch || this.bgQueue.length) this.kickPump();
+      if (this.batches.length || this.bgQueue.length) this.kickPump();
     });
   }
 
@@ -139,10 +140,10 @@ class BackgroundExportQueue {
     if (this.worker.trimming) await this.worker.trimming;
     while (!this.worker.stopping) {
       const job = this.pickNextQueued();
-      if (job) {
+      if (job && job.batch === this.batches[0]) {
         const next = this.pickNextQueued(this.jobs.indexOf(job));
-        await runExportJob(job, this.worker, next?.input.photoPath, () => this.broadcast());
-        const batch = this.batch!;
+        await runExportJob(job, this.worker, next?.input.photoPath, () => this.broadcast(), () => this.jobs);
+        const { batch } = job;
         if (job.item.status === 'done') {
           batch.succeeded++;
           batch.lastOutDir = job.item.outDir;
@@ -155,10 +156,9 @@ class BackgroundExportQueue {
         continue;
       }
 
-      // Detach this batch before idle telemetry yields to a new enqueue.
-      const completed = this.batch;
-      this.batch = null;
-      if (!this.bgQueue.length) {
+      // Retain a summary even when every queued item was canceled and cleared.
+      const completed = this.batches.shift() ?? null;
+      if (!this.batches.length && !this.bgQueue.length) {
         await this.worker.idle();
         this.broadcast(completed);
         return;

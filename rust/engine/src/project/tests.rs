@@ -26,6 +26,7 @@ fn qt_created_pmp_loads() {
             version: 2,
             current: 0,
             path: Some(path.clone()),
+            meta: Default::default(),
             photos: vec![
                 PhotoEntry::new("a.ARW".into()),
                 PhotoEntry::new("b.ARW".into()),
@@ -74,6 +75,7 @@ fn qt_created_pmp_loads() {
             version: 2,
             current: 0,
             path: None,
+            meta: Default::default(),
             photos: vec![PhotoEntry::new("a.ARW".into())],
         };
         project.photos[0].history.begin_gesture();
@@ -116,6 +118,7 @@ fn qt_created_pmp_loads() {
             version: 2,
             current: -1,
             photos: vec![],
+            meta: Default::default(),
             path: Some(root.join("a.pmp")),
         };
         let b = Project {

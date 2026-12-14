@@ -13,7 +13,7 @@ export interface UseProjectsAndPresetsOptions {
   localCurvesRef?: React.MutableRefObject<Record<string, CurveBank>>;
   invalidatePhoto: () => number;
   beginSourceChange: () => SourceChange;
-  selectPhoto: (idx: number, listOverride?: PhotoRecord[], projectPath?: string | null) => Promise<void>;
+  selectPhoto: (idx: number, listOverride?: PhotoRecord[], projectPath?: string | null, projectMeta?: Record<string, PhotoMetaState>) => Promise<void>;
   refreshProjects: () => Promise<void>;
   commitState: (
     nextParams: AdjustParams,
@@ -135,11 +135,10 @@ export function useProjectsAndPresets({
           }
         }
       }
-      editorActions.setPhotoMetaMap(loadedMeta);
       setView('workspace');
       if (loadedPhotos.length > 0) {
         const idx = Math.max(0, Math.min(loadedPhotos.length - 1, parsed.current ?? 0));
-        await selectPhoto(idx, loadedPhotos, projPath);
+        await selectPhoto(idx, loadedPhotos, projPath, loadedMeta);
       } else {
         resetEmptyWorkspace();
         setActiveProjectPath(projPath);

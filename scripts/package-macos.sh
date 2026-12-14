@@ -20,7 +20,7 @@ usage() {
 Usage: scripts/package-macos.sh [options]
   --version <tag>            Release tag/version override (e.g. v0.1.3)
   --require-valid-version    Fail if --version is empty or invalid semver
-  --bundle-models            Download AI models from HF and bundle as extraResources
+  --bundle-models            Stage approved AI models from HF and verify before packaging
   --model-repo <repo>        HF model repo ID (default: chocotan2026/pixelmaster)
   --arch <arm64|x64>         Target macOS arch (default: host uname -m)
   --rust-target <triple>     Cargo target triple (default matches --arch)
@@ -118,14 +118,20 @@ if command -v rustup >/dev/null 2>&1; then
   fi
 fi
 
-backup_dir="$repo_root/ml/build/.pkg-backup-$$"
+mkdir -p "$repo_root/ml/build"
+backup_dir="$(mktemp -d "$repo_root/ml/build/.pkg-backup.XXXXXXXX")"
 cleanup() {
-  if [[ -d "$backup_dir" ]]; then
-    if (( ! keep_manifest_edits )); then
-      "$python_bin" "$repo_root/scripts/prepare_release_bundle.py" --restore-dir "$backup_dir" >/dev/null 2>&1 || true
-    fi
-    rm -rf "$backup_dir"
+  local restore_dir="$backup_dir"
+  if (( keep_manifest_edits )); then
+    restore_dir="$backup_dir/bundle"
   fi
+  if [[ -d "$restore_dir" ]]; then
+    "$python_bin" "$repo_root/scripts/prepare_release_bundle.py" --restore-dir "$restore_dir" || {
+      printf 'Manifest restore failed, backups kept in %s\n' "$backup_dir" >&2
+      exit 1
+    }
+  fi
+  rm -rf "$backup_dir"
 }
 trap cleanup EXIT
 
@@ -141,9 +147,6 @@ if [[ -n "$version" ]]; then
 fi
 if (( require_valid_version )); then
   prep_args+=("--require-valid-version")
-fi
-if (( bundle_models )); then
-  prep_args+=("--bundle-models" "--model-repo" "$model_repo")
 fi
 if [[ -n "${GITHUB_ENV:-}" ]]; then
   prep_args+=("--github-env" "$GITHUB_ENV")
@@ -191,6 +194,11 @@ fi
 
 printf '==> Building Electron UI\n'
 pnpm --dir electron run build
+
+if (( bundle_models )); then
+  "$python_bin" scripts/prepare_release_bundle.py --backup-dir "$backup_dir/bundle" \
+    --bundle-models --model-repo "$model_repo"
+fi
 
 printf '==> Packaging macOS app and DMG (--mac --%s)\n' "$arch"
 (

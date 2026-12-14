@@ -15,6 +15,7 @@ interface CommitOptions {
   label?: string;
   field?: string;
   sync?: 'localMasks' | 'all' | 'batch' | false;
+  manual?: Partial<ManualState>;
 }
 
 function manualChange(before: PhotoRecord, after: PhotoRecord) {
@@ -38,7 +39,7 @@ export function invalidateSyncTargets(paths: string[]) {
 export function commitPhotoEdit(
   path: string,
   patch: Partial<PhotoEditSnapshot>,
-  { label, field, sync }: CommitOptions,
+  { label, field, sync, manual }: CommitOptions,
 ) {
   const s = editorStore.getState();
   if (s.desyncedPhotos[path]) {
@@ -49,7 +50,7 @@ export function commitPhotoEdit(
   if (!source || source.path !== path) return;
   const edit = activeEditSnapshot(s, patch);
   if (!edit) return;
-  const photos = updateActivePhotoWithSync(s.photos, s.activeIndex, edit, {
+  const photos = updateActivePhotoWithSync(s.photos, s.activeIndex, { ...edit, ...manual }, {
     autoSync: sync === 'batch' || (Boolean(sync) && s.autoSync),
     syncScope: s.syncScope,
     syncGroups: s.syncGroups,
@@ -61,7 +62,9 @@ export function commitPhotoEdit(
   const historyByPhoto = { ...s.historyByPhoto };
   if (label) {
     const history = historyByPhoto[path] ?? createInitialHistory(photoEditSnapshot(source));
-    historyByPhoto[path] = pushHistoryStep(history, { ...edit, label, field }, Boolean(field));
+    historyByPhoto[path] = pushHistoryStep(history, {
+      ...edit, label, field, manualSync: manualChange(source, photos[s.activeIndex]),
+    }, Boolean(field));
   }
   return publishPhotoChanges(s.photos, photos, s.activeIndex, historyByPhoto, edit, field, sync === 'batch');
 }

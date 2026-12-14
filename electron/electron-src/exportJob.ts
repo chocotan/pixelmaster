@@ -1,11 +1,12 @@
+import { randomUUID } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import {
   EXR_HDR_REQUIREMENT, hasActiveHdr, isExportFormat, type ExportJobInput,
 } from '../shared/exportTypes';
-import type { ExportTaskRecord } from '../shared/tasks';
+import type { ExportQueueSnapshot, ExportTaskRecord } from '../shared/tasks';
 import { buildLiquifyImportCommand, buildRepairImportCommand, isCropSettings } from '../shared/toolCommands';
-import { cancellationError, isExportCancellation, type ExportWorker } from './exportWorker';
+import { cancellationError, isExportCancellation, type ExportWorker, type WorkerBridge } from './exportWorker';
 
 type ExportItem = ExportTaskRecord & Required<Pick<ExportTaskRecord,
   'photoPath' | 'outDir' | 'outPath' | 'format' | 'progress' | 'stage' | 'createdAt'>>;
@@ -13,6 +14,8 @@ type ExportItem = ExportTaskRecord & Required<Pick<ExportTaskRecord,
 export interface ExportJob {
   item: ExportItem;
   input: ExportJobInput;
+  sourceIdentity: ReturnType<typeof sourceIdentity>;
+  batch: NonNullable<ExportQueueSnapshot['batchCompleted']>;
   canceled: boolean;
 }
 
@@ -21,7 +24,7 @@ const STAGE_LABELS: Record<string, string> = {
   render: '全分辨率渲染',
   finish: '局部精修合成',
   encode: '编码写入文件',
-  ready: '导出完成',
+  ready: '正在提交文件',
 };
 
 export function isActive({ status }: ExportTaskRecord): boolean {
@@ -45,7 +48,15 @@ function pathKey(file: string): string {
   return process.platform === 'win32' ? file.toLowerCase() : file;
 }
 
-function reserveOutput(input: ExportJobInput, reserved: Set<string>) {
+function activePaths(jobs: ExportJob[]) {
+  return new Set(jobs.filter(({ item }) => isActive(item)).map(({ item }) => pathKey(item.outPath)));
+}
+
+function reserveOutput(
+  input: ExportJobInput,
+  reserved: Set<string>,
+  claim = (file: string) => !fs.existsSync(file),
+) {
   const outDir = input.outDir.trim() || path.join(path.dirname(input.photoPath), 'pixelmaster_export');
   const stem = path.parse(input.photoPath).name || 'photo';
   for (let idx = 1; idx <= 10_000; idx++) {
@@ -53,12 +64,33 @@ function reserveOutput(input: ExportJobInput, reserved: Set<string>) {
     const fileName = `${stem}${suffix}.${input.format}`;
     const outPath = path.join(outDir, fileName);
     const key = pathKey(outPath);
-    if (!reserved.has(key) && !fs.existsSync(outPath)) {
+    if (!reserved.has(key) && claim(outPath)) {
       reserved.add(key);
       return { outDir, outPath, fileName };
     }
   }
   throw new Error('无法分配唯一的导出文件名');
+}
+
+function sourceIdentity(file: string) {
+  try {
+    const stat = fs.statSync(file, { bigint: true, throwIfNoEntry: false });
+    if (!stat) return null;
+    if (stat.isFile()) return [stat.dev, stat.ino, stat.size, stat.mtimeNs, stat.ctimeNs].join(':');
+  } catch {
+    // Fail just this item when the worker picks it up.
+  }
+  return undefined;
+}
+
+const SOURCE_CHANGED = '源文件无法核对或已被修改、替换，请重新加载照片后再导出。';
+
+function sourceChanged(job: ExportJob) {
+  return job.sourceIdentity === undefined || job.sourceIdentity !== sourceIdentity(job.input.photoPath);
+}
+
+function checkSource(job: ExportJob) {
+  if (sourceChanged(job)) throw new Error(SOURCE_CHANGED);
 }
 
 let nextId = 1;
@@ -67,16 +99,21 @@ export function createExportJobs(inputs: ExportJobInput[], jobs: ExportJob[]): E
   if (!Array.isArray(inputs) || !inputs.every(validInput)) {
     throw new Error('无效的导出任务：请检查文件、格式和保存参数。');
   }
-  const reserved = new Set(jobs.filter(({ item }) => isActive(item)).map(({ item }) => pathKey(item.outPath)));
+  const reserved = activePaths(jobs);
+  const batch = { succeeded: 0, failed: 0, canceled: 0, lastOutDir: null };
   const now = Date.now();
-  return inputs.map((input) => {
+  return inputs.map((input, index) => {
     const output = reserveOutput(input, reserved);
     return {
       input: { ...input, outDir: output.outDir },
+      sourceIdentity: sourceIdentity(input.photoPath),
+      batch,
       canceled: false,
       item: {
         ...output,
         id: `exp-${now}-${nextId++}`,
+        batchIndex: index + 1,
+        batchTotal: inputs.length,
         photoPath: input.photoPath,
         format: input.format,
         status: 'queued',
@@ -100,11 +137,55 @@ interface ExportResult {
   bytesWritten: number;
 }
 
+async function exportFile(job: ExportJob, bridge: WorkerBridge, getJobs: () => ExportJob[]) {
+  const { item, input } = job;
+  const render = (file: string) => bridge.exportPhoto(
+    file, input.paramsJson, input.curvesJson, input.localCurvesJson,
+    input.format, input.quality, input.dcpProfilePath,
+  ) as Promise<ExportResult>;
+  fs.mkdirSync(item.outDir, { recursive: true });
+  // Legacy virtual sources have neither a filesystem entry nor native load metadata.
+  if (job.sourceIdentity === null) return render(item.outPath);
+
+  const temporary = path.join(item.outDir, `.pixelmaster-${randomUUID()}.${input.format}`);
+  const fd = fs.openSync(temporary, 'wx', 0o600);
+  try {
+    fs.closeSync(fd);
+    const result = await render(temporary);
+    checkCancellation(job);
+    checkSource(job);
+    const output = fs.lstatSync(temporary);
+    if (!output.isFile() || !output.size) throw new Error('未生成有效的导出文件。');
+
+    // Linking a complete file creates the destination atomically or leaves it untouched.
+    const publish = (file: string) => {
+      try {
+        fs.linkSync(temporary, file);
+        return true;
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code === 'EEXIST') return false;
+        throw error;
+      }
+    };
+    if (!publish(item.outPath)) {
+      Object.assign(item, reserveOutput(input, activePaths(getJobs()), publish));
+    }
+    return result;
+  } finally {
+    try {
+      fs.rmSync(temporary, { force: true });
+    } catch (error) {
+      console.error('Export temporary file cleanup failed:', error);
+    }
+  }
+}
+
 export async function runExportJob(
   job: ExportJob,
   worker: ExportWorker,
   nextPath: string | undefined,
   broadcast: () => void,
+  getJobs: () => ExportJob[] = () => [],
 ) {
   const { item, input } = job;
   item.status = 'running';
@@ -122,17 +203,22 @@ export async function runExportJob(
 
     const result = await worker.run('Exporting', async (bridge) => {
       checkCancellation(job);
+      checkSource(job);
       bridge.clearProgress();
       if (nextPath && nextPath !== input.photoPath) worker.prefetch(nextPath);
 
-      let lastSeq = 0;
+      let operation: 'open' | 'export' | null = 'open';
+      let lastSeq: number | undefined;
       const pollTimer = setInterval(() => {
-        if (job.canceled || item.status !== 'running') return;
+        if (!operation || job.canceled || item.status !== 'running') return;
         const progress = bridge.getProgress();
-        if (!progress || progress.seq === lastSeq) return;
+        if (!progress || progress.operation !== operation || progress.seq === lastSeq ||
+          !Number.isFinite(progress.fraction)) return;
         lastSeq = progress.seq;
-        item.progress = Math.max(item.progress, 0.08, Math.min(0.98, 0.1 + progress.fraction * 0.88));
-        item.stage = STAGE_LABELS[progress.stage] ?? progress.stage;
+        const fraction = Math.max(0, Math.min(1, progress.fraction));
+        const loading = operation === 'open';
+        item.progress = Math.max(item.progress, loading ? 0.04 + fraction * 0.06 : 0.12 + fraction * 0.86);
+        item.stage = loading ? '加载原图' : STAGE_LABELS[progress.stage] ?? progress.stage;
         item.detail = `${item.stage} (${Math.round(item.progress * 100)}%)`;
         broadcast();
       }, 120);
@@ -140,15 +226,17 @@ export async function runExportJob(
       try {
         const loaded = (await bridge.loadPhoto(input.photoPath)) as { sourceSha256?: string | null } | null;
         checkCancellation(job);
-        if (
-          input.expectedSourceSha256 &&
-          loaded &&
-          typeof loaded.sourceSha256 === 'string' &&
-          loaded.sourceSha256 &&
-          loaded.sourceSha256 !== input.expectedSourceSha256
-        ) {
-          throw new Error('源文件在导出排队期间已被修改或替换，请重新加载照片后再导出。');
+        checkSource(job);
+        if ((job.sourceIdentity === null && loaded !== null) ||
+          (input.expectedSourceSha256 && loaded?.sourceSha256 !== input.expectedSourceSha256)) {
+          throw new Error(SOURCE_CHANGED);
         }
+        operation = null;
+        item.progress = 0.1;
+        item.stage = '应用编辑参数';
+        item.detail = '正在应用相机配置、蒙版和手工编辑...';
+        broadcast();
+        checkCancellation(job);
         await bridge.setDcpProfile(input.dcpProfilePath,
           typeof params.profileAmount === 'number' ? params.profileAmount : 100);
         checkCancellation(job);
@@ -162,28 +250,28 @@ export async function runExportJob(
         await bridge.repairCommand(JSON.stringify(buildRepairImportCommand(input.manualRepair)));
         checkCancellation(job);
 
-        item.progress = Math.max(item.progress, 0.12);
-        item.stage = STAGE_LABELS.render;
+        operation = 'export';
+        lastSeq = undefined;
+        item.progress = 0.12;
+        item.stage = STAGE_LABELS.prepare;
         item.detail = '正在渲染成片...';
         broadcast();
         checkCancellation(job);
-        fs.mkdirSync(item.outDir, { recursive: true });
-        return await bridge.exportPhoto(
-          item.outPath, input.paramsJson, input.curvesJson, input.localCurvesJson,
-          input.format, input.quality, input.dcpProfilePath,
-        ) as ExportResult;
+        checkSource(job);
+        return await exportFile(job, bridge, getJobs);
       } finally {
         clearInterval(pollTimer);
       }
     }, () => {
       if (job.canceled) return false;
+      item.progress = 0.04;
       item.stage = '重建 GPU 渲染器';
       item.detail = '检测到设备重置，正在重试导出 (1/1)...';
       broadcast();
       return true;
     });
 
-    // Native success is the atomic commit point. A late cancel cannot undo it.
+    // A late cancellation cannot undo a published file.
     item.status = 'done';
     item.progress = 1;
     item.stage = '已完成';
@@ -201,7 +289,9 @@ export async function runExportJob(
     } else {
       item.status = 'error';
       item.stage = '导出失败';
-      item.detail = String(error).replace(/^Error:\s*/i, '');
+      const detail = String(error).replace(/^Error:\s*/i, '');
+      item.detail = sourceChanged(job) || /^(SourceChanged\b|source changed during\b)/i.test(detail)
+        ? SOURCE_CHANGED : detail;
     }
   }
 }

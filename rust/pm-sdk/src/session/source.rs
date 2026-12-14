@@ -29,7 +29,7 @@ impl Session {
             from_decode_cache,
         } = read_source(
             path,
-            Some(&mut self.decoded_cache),
+            Some(&self.cache_hub.decoded_cache),
             &self.cache_hub,
             &self.cancel,
         )?;
@@ -46,14 +46,25 @@ impl Session {
         self.notify("open", "upload", 0.6);
         self.cancel.check()?;
         let cancel = self.cancel.clone();
+        let config = self.config.clone();
         let engine = self.ensure_engine()?;
         if engine.renderer_state()? == pm_render_contract::RendererState::Unavailable {
             engine.explicit_retry_renderer()?;
         }
         cancel.check()?;
-        engine.load_source(&decoded)?;
+        let readiness = || Self::check_raw_source(&config, engine, raw_meta.is_some());
+        let ready = if raw_meta.is_some() && config.backend != Backend::Cpu {
+            let (loaded, ready) = rayon::join(|| engine.load_source(&decoded), readiness);
+            loaded?;
+            ready
+        } else {
+            engine.load_source(&decoded)?;
+            readiness()
+        };
+        info.raw_denoise_unavailable_reason = ready.err().map(|error| format!("{error:#}"));
+        info.raw_denoise_ready = info.raw_denoise_unavailable_reason.is_none();
         if !from_decode_cache {
-            self.decoded_cache
+            self.cache_hub.decoded_cache.lock().unwrap_or_else(|e| e.into_inner())
                 .insert(path.clone(), version, decoded.clone(), raw_meta.clone());
         }
         self.materials.document_opened()?;
@@ -89,8 +100,6 @@ impl Session {
         }
         let analysis_restore_ms = analysis_started.elapsed().as_secs_f64() * 1000.0;
         eprintln!("[pm-sdk] open phases decode_ms={decode_ms:.2} upload_ms={upload_ms:.2} analysis_restore_ms={analysis_restore_ms:.2} total_ms={:.2} decoded_cache={from_decode_cache} analysis_cached={} analysis_deferred={}", started.elapsed().as_secs_f64() * 1000.0, info.ai_analysis.is_some(), !restore_analysis);
-        info.raw_denoise_unavailable_reason = self.raw_denoise_readiness().err().map(|error| format!("{error:#}"));
-        info.raw_denoise_ready = info.raw_denoise_unavailable_reason.is_none();
         self.notify("open", "ready", 1.0);
         self.events.emit(DomainEvent::PhotoOpened {
             path, width: info.width, height: info.height, is_raw: info.is_raw,
@@ -177,17 +186,18 @@ struct DecodedSource {
 /// Read a stable source without publishing it to the active document or renderer.
 fn read_source(
     path: &Path,
-    decoded_cache: Option<&mut DecodedLruCache>,
+    decoded_cache: Option<&std::sync::Mutex<DecodedLruCache>>,
     cache_hub: &cache_hub::SessionCacheHub,
     cancel: &CancellationToken,
 ) -> Result<DecodedSource> {
     let path = fs::canonicalize(path).with_context(|| format!("open {}", path.display()))?;
     let stamp = source_stamp(&path)?;
     // A stamp only locates a candidate. Verify the bytes before promoting it.
-    if let Some(cache) = decoded_cache.filter(|c| c.has_candidate(&path, stamp)) {
+    if let Some(cache) = decoded_cache.filter(|c| c.lock().unwrap_or_else(|e| e.into_inner()).has_candidate(&path, stamp)) {
         let version = SourceVersion { stamp, sha256: cache_hub.source_sha256(&path)? };
         cancel.check()?;
-        if let Some((decoded, raw_meta)) = cache.get(&path, version) {
+        let hit = cache.lock().unwrap_or_else(|e| e.into_inner()).get(&path, version);
+        if let Some((decoded, raw_meta)) = hit {
             if source_stamp(&path)? != stamp {
                 bail!("source changed during decode; reopen the photo");
             }

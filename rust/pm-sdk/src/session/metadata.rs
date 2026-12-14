@@ -21,15 +21,19 @@ impl Session {
 
     /// Preflight the identity and local prerequisites without loading or running a model.
     pub(crate) fn raw_denoise_readiness(&self) -> Result<()> {
+        let engine = self.engine.as_deref().context("RAW renderer unavailable")?;
+        Self::check_raw_source(&self.config, engine, self.doc.raw_color_meta.is_some())
+    }
+
+    pub(super) fn check_raw_source(config: &SdkConfig, engine: &dyn RenderBackend, is_raw: bool) -> Result<()> {
         anyhow::ensure!(cfg!(all(feature = "wgpu-backend", target_os = "linux")),
             "RAW native runtime accounting requires the Linux wgpu backend");
-        anyhow::ensure!(self.doc.raw_color_meta.is_some(), "RAW native denoise requires a RAW source");
-        anyhow::ensure!(self.config.cache_dir.is_some(), "RAW native denoise requires cacheDir");
-        let model = pm_ai::model_paths::resolve_model_file(self.config.models()?, "rawnind_bayer.onnx");
+        anyhow::ensure!(is_raw, "RAW native denoise requires a RAW source");
+        anyhow::ensure!(config.cache_dir.is_some(), "RAW native denoise requires cacheDir");
+        let model = pm_ai::model_paths::resolve_model_file(config.models()?, "rawnind_bayer.onnx");
         anyhow::ensure!(model.is_file(), "RawNIND model is unavailable");
-        let engine = self.engine.as_ref().context("RAW renderer unavailable")?;
-        anyhow::ensure!(uses_wgpu_backend(self), "RAW native denoise requires wgpu");
-        if self.config.backend != Backend::Cpu {
+        anyhow::ensure!(engine.backend_identity().backend.starts_with("wgpu-"), "RAW native denoise requires wgpu");
+        if config.backend != Backend::Cpu {
             anyhow::ensure!(std::env::var_os("PM_AI_CPU").is_none(), "RAW GPU denoise cannot fall back to PM_AI_CPU");
             anyhow::ensure!(pm_ai::session::render_cuda_device(engine.backend_identity())?.is_some(),
                 "RAW GPU denoise requires a verified visible CUDA physical UUID");

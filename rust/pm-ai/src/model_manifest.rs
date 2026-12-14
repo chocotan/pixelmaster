@@ -196,9 +196,11 @@ impl RetouchRelease {
         verify_artifact(&self.report, path)?;
         let report: serde_json::Value = serde_json::from_reader(File::open(path)?)?;
         anyhow::ensure!(
-            report["onnx_bytes"].as_u64() == Some(self.model.artifact.bytes)
+            report["feature"].as_str() == Some(self.model.id.as_str())
+                && report["status"] == "passed"
+                && report["onnx_bytes"].as_u64() == Some(self.model.artifact.bytes)
                 && report["onnx_sha256"].as_str().is_some_and(|s| s.eq_ignore_ascii_case(&self.model.artifact.sha256)),
-            "{} 精修报告与实际权重不匹配", self.model.id
+            "{} 精修报告未通过或与预设、权重不匹配", self.model.id
         );
         Ok(())
     }

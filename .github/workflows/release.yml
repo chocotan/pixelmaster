@@ -19,7 +19,7 @@ on:
         type: boolean
         default: false
       bundle_models:
-        description: "Bundle AI models from Hugging Face (chocotan2026/pixelmaster) into installers"
+        description: "Bundle reviewed, SHA-256 verified AI models into installers (requires release approvals)"
         type: boolean
         default: false
       platforms:
@@ -253,13 +253,11 @@ jobs:
           fi
           bash scripts/package-macos.sh "${args[@]}"
 
-      - name: Sync version and optional models (Linux)
+      - name: Sync version and check base resources (Linux)
         if: matrix.platform == 'linux'
         env:
           RAW_TAG: ${{ inputs.version || github.ref_name }}
           REQUIRE_VALID_VERSION: ${{ github.event_name == 'push' || inputs.publish || false }}
-          BUNDLE_MODELS: ${{ github.event_name != 'workflow_dispatch' || inputs.bundle_models }}
-          HF_TOKEN: ${{ secrets.HF_TOKEN }}
         run: |
           args=(--github-env "$GITHUB_ENV")
           if [ -n "${RAW_TAG:-}" ]; then
@@ -267,9 +265,6 @@ jobs:
           fi
           if [ "${REQUIRE_VALID_VERSION:-false}" = "true" ]; then
             args+=(--require-valid-version)
-          fi
-          if [ "${BUNDLE_MODELS:-false}" = "true" ]; then
-            args+=(--bundle-models --model-repo "$HF_MODEL_REPO")
           fi
           python scripts/prepare_release_bundle.py "${args[@]}"
 
@@ -306,6 +301,12 @@ jobs:
       - name: Build Electron UI (Linux)
         if: matrix.platform == 'linux'
         run: pnpm --dir electron run build
+
+      - name: Stage and verify approved model resources (Linux)
+        if: matrix.platform == 'linux' && (github.event_name != 'workflow_dispatch' || inputs.bundle_models)
+        env:
+          HF_TOKEN: ${{ secrets.HF_TOKEN }}
+        run: python scripts/prepare_release_bundle.py --bundle-models --model-repo "$HF_MODEL_REPO"
 
       - name: Package Electron desktop installer (Linux x64)
         if: matrix.platform == 'linux'

@@ -35,7 +35,6 @@ pub struct Session {
     pub(crate) engine: Option<Box<dyn RenderBackend>>,
     pub(crate) worker_path: String,
     pub(crate) doc: LoadedDocument,
-    pub(crate) decoded_cache: DecodedLruCache,
     pub(crate) sync: RendererSyncState,
     pub(crate) tools: ManualToolsState,
     pub(crate) cancel: CancellationToken,

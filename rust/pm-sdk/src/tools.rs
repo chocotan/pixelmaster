@@ -204,6 +204,7 @@ impl Session {
             self.doc.remove_ops_digest = pm_cache::sha256_bytes(&fold);
             self.retouch_revision.fetch_add(1, Ordering::AcqRel);
             self.sync.base_preview_cache = None;
+            self.invalidate_global_histogram();
             return Ok(revision);
         }
         // Friendly fallback for `{ kind: "spotHeal", source: [nx, ny], radius }` or `RepairStroke`
@@ -231,7 +232,9 @@ impl Session {
         };
         let ref_buf = self.cropped_reference_rgba(1536, None)?;
         let ref_slice = ref_buf.as_ref().map(|(b, w, h)| (b.as_slice(), *w, *h));
-        self.tools.repair.push_stroke(stroke, ref_slice);
+        if self.tools.repair.push_stroke(stroke, ref_slice) {
+            self.invalidate_global_histogram();
+        }
         Ok(self.tools.repair.revision())
     }
 
@@ -366,6 +369,7 @@ impl Session {
             Status,
         }
         let cmd: Cmd = serde_json::from_str(json).context("parse liquify command")?;
+        let revision = self.tools.liquify.revision();
         let mut exported_state: Option<Option<String>> = None;
         let mut warning: Option<String> = None;
         let mut applied: Option<bool> = None;
@@ -452,6 +456,9 @@ impl Session {
             }
             Cmd::Status => {}
         }
+        if revision != self.tools.liquify.revision() {
+            self.invalidate_global_histogram();
+        }
         let (fw, fh) = self.tools.liquify.field_dimensions();
         let mut payload = serde_json::json!({
             "active": self.tools.liquify.is_active(),
@@ -535,6 +542,7 @@ impl Session {
             Status,
         }
         let cmd: Cmd = serde_json::from_str(json).context("parse repair command")?;
+        let revision = self.tools.repair.revision();
         let mut exported_state: Option<Option<String>> = None;
         let mut applied: Option<bool> = None;
         match cmd {
@@ -569,6 +577,9 @@ impl Session {
                 self.tools.repair.import_state_json(state.as_deref())?;
             }
             Cmd::Status => {}
+        }
+        if revision != self.tools.repair.revision() {
+            self.invalidate_global_histogram();
         }
         let mut payload = serde_json::json!({
             "active": self.tools.repair.is_active(),
@@ -756,7 +767,8 @@ impl Session {
         }
 
         let cmd: Cmd = serde_json::from_str(json).context("parse ai_remove command")?;
-        match cmd {
+        let revision = self.tools.repair.revision();
+        let result = match cmd {
             Cmd::Status => Ok(ai_remove::AiRemoveRuntime::capabilities(
                 self.config.models_dir.as_deref(),
             )
@@ -1044,7 +1056,11 @@ impl Session {
                 })
                 .to_string())
             }
+        };
+        if revision != self.tools.repair.revision() {
+            self.invalidate_global_histogram();
         }
+        result
     }
     pub fn auto_straighten(&mut self, recipe: &Recipe) -> Result<f64> {
         let _lease = self.cancel.enter(None)?;

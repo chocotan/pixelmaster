@@ -1,8 +1,8 @@
 export interface SdkConfig {
   modelsDir?: string;
   retouchModelsDir?: string;
-  /** Omit to disable persistent analysis caching. */
-  cacheDir?: string;
+  /** Omit or pass null to disable persistent analysis caching, even with PM_AI_CACHE_DIR set. */
+  cacheDir?: string | null;
   /** ONNX Runtime is initialized once per process. */
   ortLibrary?: string;
   /** Defaults to cpu for analysis/retouch/RawNIND; rendering remains wgpu. Explicit auto is preserved; other values are retired and rejected. */

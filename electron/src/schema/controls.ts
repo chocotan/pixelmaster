@@ -309,7 +309,7 @@ export const PORTRAIT_GROUPS: ControlGroupDef[] = [
       scalar('retouchAcne', '祛痘', 0, 100, 1, 100, { isAi: true }),
       scalar('retouchSpot', '祛斑', 0, 100, 1, 100, { isAi: true }),
       scalar('retouchBlemishTexture', '质感保留', 0, 100, 1, 0, { isAi: true }),
-      scalar('retouchBlemishLegacy', '祛斑祛痘(老)', 0, 100, 1, 0, { isAi: true }),
+      scalar('retouchBlemishLegacy', '祛斑祛痘（兼容旧版）', 0, 100, 1, 0, { isAi: true }),
     ],
   },
   {

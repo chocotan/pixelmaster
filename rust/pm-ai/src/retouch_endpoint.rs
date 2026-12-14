@@ -347,6 +347,18 @@ pub struct RetouchEndpointModel {
     warmed_shapes: HashSet<WarmedShapeKey>,
 }
 
+pub fn retouch_cuda_policy(preset_key: &str) -> crate::session::CudaExecutionPolicy {
+    use ort::ep::cuda::ConvAlgorithmSearch;
+    crate::session::CudaExecutionPolicy {
+        conv_algo_search: crate::session::configured_conv_algo_override().unwrap_or_else(|| {
+            if preset_key == RetouchPreset::Qsf.key() { ConvAlgorithmSearch::Heuristic }
+            else { ConvAlgorithmSearch::Default }
+        }),
+        conv_max_workspace: false,
+        strict_fp32: true,
+    }
+}
+
 impl RetouchEndpointModel {
     /// Unchanged CPU-only, four-thread numerical baseline.
     pub fn new_research(preset: RetouchPreset, paths: RetouchPaths) -> Result<Self> {
@@ -723,7 +735,7 @@ impl RetouchEndpointModel {
                 if crate::session::pm_ai_cpu_enabled() {
                     self.cuda_fallback_reason = Some("PM_AI_CPU is enabled".into());
                 } else {
-                    let providers=crate::session::accelerated_providers(true);
+                    let providers = crate::session::accelerated_providers_for_policy(retouch_cuda_policy(self.preset.key()));
                     let had_accelerated_provider = !providers.is_empty();
                     let mut last_err: Option<String> = (!had_accelerated_provider).then(||"CUDA disabled or unavailable on the selected render adapter".into());
                     for (kind, ep) in providers {

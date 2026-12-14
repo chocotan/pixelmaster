@@ -1,4 +1,5 @@
-import React, { useEffect } from 'react';
+import React from 'react';
+import { Modal } from './Modal';
 import { Check, CopyCheck, RefreshCw, X } from 'lucide-react';
 import type { SyncGroups, SyncScope } from '../utils/syncSettings';
 
@@ -72,19 +73,6 @@ export const SyncSettingsModal: React.FC<SyncSettingsModalProps> = ({
   onConfirm,
   onClose,
 }) => {
-  useEffect(() => {
-    if (!open) return;
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') {
-        e.preventDefault();
-        e.stopImmediatePropagation();
-        onClose();
-      }
-    };
-    window.addEventListener('keydown', onKey);
-    return () => window.removeEventListener('keydown', onKey);
-  }, [open, onClose]);
-
   if (!open) return null;
 
   const otherTotal = Math.max(0, totalPhotos - 1);
@@ -101,20 +89,14 @@ export const SyncSettingsModal: React.FC<SyncSettingsModalProps> = ({
   };
 
   return (
-    <div
-      className="fixed inset-0 z-50 bg-black/70 backdrop-blur-xs flex items-center justify-center p-4 select-none"
-      onClick={onClose}
-    >
-      <div
-        className="w-full max-w-[500px] rounded-xl bg-pm-surface-2 border border-pm-border shadow-2xl overflow-hidden flex flex-col"
-        onClick={(e) => e.stopPropagation()}
-      >
+    <Modal labelledBy="sync-title" onClose={onClose}>
+      <div className="w-full max-w-[500px] max-h-full rounded-xl bg-pm-surface-2 border border-pm-border shadow-2xl overflow-y-auto select-none">
         {/* Header */}
         <div className="px-4 py-3 border-b border-pm-border flex items-center justify-between">
           <div className="flex items-center gap-2 min-w-0">
             <CopyCheck className="w-4 h-4 text-pm-accent shrink-0" />
             <div className="min-w-0">
-              <h3 className="text-sm font-semibold text-pm-text-1">同步修图配置</h3>
+              <h3 id="sync-title" className="text-sm font-semibold text-pm-text-1">同步修图配置</h3>
               <p className="text-[11px] text-pm-text-3 truncate">
                 来源照片：{sourceName || `第 ${activeIndex + 1} 张`}
               </p>
@@ -123,6 +105,7 @@ export const SyncSettingsModal: React.FC<SyncSettingsModalProps> = ({
           <button
             type="button"
             onClick={onClose}
+            aria-label="关闭同步配置"
             className="w-7 h-7 rounded-md hover:bg-pm-hover text-pm-text-2 hover:text-pm-text-1 flex items-center justify-center transition"
           >
             <X className="w-4 h-4" />
@@ -300,6 +283,6 @@ export const SyncSettingsModal: React.FC<SyncSettingsModalProps> = ({
           </div>
         </div>
       </div>
-    </div>
+    </Modal>
   );
 };

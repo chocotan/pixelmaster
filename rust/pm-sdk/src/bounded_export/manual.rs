@@ -12,19 +12,18 @@ pub(super) fn finish(current: &Current<'_, '_>, raster: &mut dyn ExportRgbaRaste
     current.check()
 }
 pub(crate) fn apply(tools: &ManualToolsState, host: &RawHostBudget, raster: &mut dyn ExportRgbaRaster) -> Result<()> {
-    for index in 0..tools.repair.export_operations() {
-        // Resolve a legal auto-source once against this exact globally repaired input;
-        // job-local preparation leaves accepted tool/source/cache owners unchanged on failure.
-        let prepared = {
-            let mut source = Samples::new(raster, host)?;
-            repair::bounded::Prepared::new(tools.repair.export_stroke(index), &mut source, host)?
-        };
+    let mut index = 0;
+    while index < tools.repair.count() {
+        let batch = tools.repair.export_batch(index, &mut Samples::new(raster, host)?, host)?;
         raster.transform(&mut |reader, origin, extent| {
             let mut source = Samples::new(reader, host)?;
             let mut frame = source.frame(origin, extent)?;
-            tools.repair.apply_export(index, &prepared, &mut source, origin, &mut frame)?;
+            for op in &batch {
+                op.apply(&mut source, origin, &mut frame)?;
+            }
             Ok(frame)
         })?;
+        index += batch.len();
     }
     if tools.liquify.is_active() {
         raster.transform(&mut |reader, origin, extent| {

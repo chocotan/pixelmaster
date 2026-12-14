@@ -278,12 +278,18 @@ impl Session {
     }
 
     pub fn prepare_analysis_job(&mut self, force: bool) -> Result<PreparedAnalysisJob> {
-        self.prepare_analysis_job_with_scope(
+        let job = self.prepare_analysis_job_with_scope(
             force,
             AnalysisScope::Full,
             BodyShapingDemand::default(),
             None,
-        )
+        )?;
+        if self.config.pipeline_cache_slot == Some(crate::PipelineCacheSlotKind::Ui) {
+            if let Some(engine) = &self.engine {
+                engine.prepare_portrait_background();
+            }
+        }
+        Ok(job)
     }
 
     pub(crate) fn prepare_analysis_job_with_scope(

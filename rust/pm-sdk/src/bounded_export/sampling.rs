@@ -4,7 +4,7 @@ use native::ExportRgbaRead;
 use pm_engine::backend::raw_owned::{RawHostBudget, RawHostReservation};
 use pm_render_contract::RenderExtent;
 use std::collections::VecDeque;
-const EDGE: u32 = 64;
+pub(crate) const EDGE: u32 = 64;
 const BLOCKS: usize = 16;
 pub(crate) struct Samples<'a> {
     reader: &'a mut dyn ExportRgbaRead,

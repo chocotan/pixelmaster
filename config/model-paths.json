@@ -78,7 +78,8 @@
       "category": "face_warp",
       "filename": "face_slim_flow.onnx",
       "path": "custom/face_slim_flow.onnx",
-      "required": false
+      "required": false,
+      "developmentOnly": true
     },
     "face_smooth_flow": {
       "category": "face_warp",

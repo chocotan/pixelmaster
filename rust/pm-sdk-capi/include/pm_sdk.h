@@ -120,11 +120,11 @@ PM_SDK_API const char *pm_sdk_v1_last_error(const PmSdkSession *session);
  */
 PM_SDK_API PmSdkStatus pm_sdk_v1_default_recipe(char **out_json, char **out_error);
 
-/* These metadata JSON values are produced directly by the public Rust SDK.
- * capabilities is a lazy query: it starts no GPU and loads no models. It
- * reports SDK/ABI/recipe/render/AOT/analysis versions, pixel/color contracts,
- * cache/model configuration and missing models. probe_backend starts/probes the
- * configured renderer and reports actual device identity.
+/* capabilities starts no GPU and loads no models. It reports SDK/ABI/recipe/
+ * render/AOT/analysis versions, pixel/color contracts, cache/model configuration
+ * and missing models. C v1 lists jpg, png and tiff in exportFormats. Its
+ * hdrExport.supportedScopes is empty and renderBackends omit HDR export.
+ * probe_backend starts/probes the configured renderer and reports actual device identity.
  */
 PM_SDK_API PmSdkStatus pm_sdk_v1_capabilities(PmSdkSession *session, char **out_json);
 PM_SDK_API PmSdkStatus pm_sdk_v1_probe_backend(PmSdkSession *session, char **out_json);

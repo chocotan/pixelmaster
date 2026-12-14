@@ -36,6 +36,7 @@ mod viewport_rebuild_tests;
 use anyhow::{anyhow, bail, Context, Result};
 pub use cache_hub::BackgroundCacheHandle;
 pub use config::{Backend, PipelineCacheSlotKind, RenderBackendKind, SdkConfig};
+pub use export_file::{check_export_path, PendingExport};
 use pipeline::*;
 use pm_ai::{
     analysis_cache::{self, AnalysisCacheKey},

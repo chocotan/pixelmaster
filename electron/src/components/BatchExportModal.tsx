@@ -1,4 +1,5 @@
 import React, { useEffect, useState } from 'react';
+import { Modal } from './Modal';
 import { Folder, FolderOpen, Layers, X } from 'lucide-react';
 import type { ExportFormat, ExportTaskRecord } from '../types/editor';
 import { EXR_HDR_REQUIREMENT, isExportFormat } from '../../shared/exportTypes';
@@ -87,20 +88,8 @@ export const BatchExportModal: React.FC<BatchExportModalProps> = ({
     : 'pixelmaster_export';
 
   useEffect(() => {
-    if (!open) {
-      setSubmitting(false);
-      return;
-    }
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') {
-        e.preventDefault();
-        e.stopImmediatePropagation();
-        onClose();
-      }
-    };
-    window.addEventListener('keydown', onKey);
-    return () => window.removeEventListener('keydown', onKey);
-  }, [open, onClose]);
+    if (!open) setSubmitting(false);
+  }, [open]);
 
   useEffect(() => {
     if (submitting) {
@@ -128,13 +117,8 @@ export const BatchExportModal: React.FC<BatchExportModalProps> = ({
     scope === 'all' ? photoCount : scope === 'selected' ? Math.max(1, selectedCount) : 1;
 
   return (
-    <div
-      className="fixed inset-0 z-50 bg-black/70 backdrop-blur-[1px] flex items-center justify-center p-4"
-      onMouseDown={(e) => {
-        if (e.target === e.currentTarget) onClose();
-      }}
-    >
-      <div role="dialog" aria-modal="true" aria-labelledby="export-title" className="w-[480px] bg-pm-surface-2 border border-pm-border-strong rounded-xl shadow-2xl overflow-hidden">
+    <Modal labelledBy="export-title" onClose={onClose}>
+      <div className="w-[480px] max-h-full bg-pm-surface-2 border border-pm-border-strong rounded-xl shadow-2xl overflow-y-auto">
         <div className="px-4 py-3 border-b border-pm-border flex items-center justify-between">
           <div className="flex items-center gap-2">
             <h2 id="export-title" className="text-sm font-semibold text-pm-text-1">导出全分辨率成片</h2>
@@ -296,8 +280,9 @@ export const BatchExportModal: React.FC<BatchExportModalProps> = ({
               </select>
             </div>
             <div>
-              <label className="block text-pm-text-2 mb-1">JPEG 品质 ({prefs.quality}%)</label>
+              <label htmlFor="export-quality" className="block text-pm-text-2 mb-1">JPEG 品质 ({prefs.quality}%)</label>
               <input
+                id="export-quality"
                 type="range"
                 min={50}
                 max={100}
@@ -378,6 +363,6 @@ export const BatchExportModal: React.FC<BatchExportModalProps> = ({
           </div>
         </div>
       </div>
-    </div>
+    </Modal>
   );
 };

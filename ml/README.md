@@ -149,6 +149,14 @@ CUDA_VISIBLE_DEVICES=0 python3 train/train_retouch_v2.py \
 
 5. `--preflight` 只核数据和质量准入，不能与 `--resume` 合用。恢复粒度为完整轮次。`--stop-after` 只改变本次停点，不改变总轮数及学习率计划；`--resume` 只恢复同版 `ckpt/last.pt`，核对其中的最佳轮次、指纹、验证记录、EMA 更新数及调度进度，不读取独立 `best.pt` 续训。若在提交 `last.pt` 后、写当轮 JSON 前中断，可从该断点补出当轮记录；发现更晚的记录、此前记录缺失或当轮内容冲突则拒绝续写。`final.pt` 始终是完整末轮 EMA，记录该轮是否达标，禁止直接发布。`best.pt` 只保留总体及各来源均合格的最低分轮次，没有合格轮则不写 `best.pt`。`research_min` 另记研究最低分。已有 `evaluation.json` 的运行不再续写。未完成但留下 `final.pt`、`best.pt`、对照图或图像索引的运行须人工核对，不自动覆盖。每轮记录 EMA 张量摘要，恢复时核对当前 EMA 和最佳轮内容；仅 `last.pt` 可滚动替换，其余单文件用硬链接独占提交，目标文件系统须支持硬链接。正式新建和恢复在读数据前对 `run_id` 加非阻塞文件锁；锁文件保留不代表仍有作业，勿手动删除运行中的锁。
 
+## 5. 离线量化一致性检查
+
+[scripts/quantize_models.py](scripts/quantize_models.py) 从原始 FP32 ONNX 生成候选，在 CUDA 和 CPU 检查常量折叠，主要在 CUDA 上对比同一输入的原始输出。需要本机 ONNX Runtime CUDA 提供程序。用 `--stage-dir ml/runs/quantize/<run_id>` 和 `--qa-dir ml/qa/quantize/<run_id>` 指定新目录。不要把已量化文件当作 FP32 基线。`report.json` 的 `passed` 只覆盖量化一致性与折叠，`effect_evaluation` 固定为 `not_evaluated`。分割一致率比较两版逐像素类别，不能用作人工标注准确率。修图效果、边界保护、无目标误改及多人场景需另行验收。
+
+- 使用未舍入的数值判定。各项 `requested_thresholds` 与 `effective_thresholds` 相同。`failed_metrics` 列出候选超限项，`baseline_review` 单列 FP32 超限项。两者都阻止通过，基线波动不放宽门槛，也不靠切换量化精度消除。面部分割和局部塑形分割各重复推理三张图，候选和 FP32 自身的最低一致率分别按任务要求达到 99.95% 和 99.8%。
+- 精修每个模型取三份输入。仅 `textured`、`neutral_gray`、`face_skin_unify` 直接使用人脸 RGB。其余按脚本 `RETOUCH_PAIRS` 中的部位与版本，从 `ml/data/models/` 下的验证清单或 `val/input/` 读取原生尺寸裁片。眼部 RGB 模型只接收三通道。四通道按同一 ID 拼接 `masks/<id>.png`，保留原背景和软掩码，要求同时有可编辑与保护像素。全零掩码只作直通检查。排除已知合成输入，优先覆盖带有效掩码的标注负例。来源、尺寸和取样见 `metrics`，缺少代表性输入或掩码时记录 `missing_samples` 并阻止通过。
+- 精修在全部原始输出通道上检查最低 PSNR ≥ 58 dB、平均 MAE ≤ 0.10 和最大误差 ≤ 2.5（RGB255 量纲），另记录同批 FP32 重复误差。完全相同时 PSNR 为无穷，JSON 用 `null` 配合 `exact_match: true` 表示。首张图的 CUDA/CPU 最大绝对差 ≤ `1e-3`，四通道全零掩码误差 ≤ `1e-4`。可编辑区 RGB MAE 和保护区 `max_bg_leak_u8` 衡量候选与 FP32 的差异。两张对照长图只供查看，数值计算使用未裁切、未缩略的输出。
+
 ## 模型说明索引
 
 | 模型 | 功能 | 配方 |

@@ -513,17 +513,10 @@ export const App: React.FC = () => {
             selectedIndices={selectedPhotoIndices}
             thumbnails={thumbnails}
             photoMetaMap={photoMetaMap}
-            onSelectPhoto={(i, mods) => {
-              if (mods?.ctrlKey || mods?.shiftKey) {
-                handleFilmstripSelect(i, mods);
-              } else {
-                editorActions.setSelectedPhotoIndices(new Set());
-                editorActions.setActiveIndex(i);
-              }
-            }}
+            onSelectPhoto={handleFilmstripSelect}
             onEnterRetouch={(i) => {
               setWorkspaceMode('retouch');
-              void selectPhoto(i);
+              if (editorStore.getState().activeIndex !== i) void selectPhoto(i);
             }}
             onAddPhotos={() => void handleOpenPhotos(true)}
             onAddFolder={() => void handleOpenFolder(true)}

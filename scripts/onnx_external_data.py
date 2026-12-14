@@ -53,6 +53,18 @@ def _fields(data: mmap, end: int):
         data.seek(stop)
 
 
+def _string_entry(data: mmap, end: int) -> tuple[str, str]:
+    entry = {}
+    for field, kind, stop in _fields(data, end):
+        if field in (1, 2):
+            if kind != 2 or field in entry:
+                raise ValueError("invalid ONNX string entry")
+            entry[field] = data[data.tell():stop].decode("utf-8")
+    if not entry.get(1):
+        raise ValueError("missing ONNX metadata key")
+    return entry[1], entry.get(2, "")
+
+
 def _tensor(data: mmap, end: int, names: set[str]) -> None:
     storage = None
     metadata = {}
@@ -64,15 +76,10 @@ def _tensor(data: mmap, end: int, names: set[str]) -> None:
         elif number == 13:  # external_data: repeated StringStringEntryProto
             if wire != 2:
                 raise ValueError("invalid ONNX external_data")
-            entry = {}
-            for field, kind, stop in _fields(data, value):
-                if field in (1, 2):
-                    if kind != 2 or field in entry:
-                        raise ValueError("invalid ONNX external_data entry")
-                    entry[field] = data[data.tell():stop].decode("utf-8")
-            if not entry.get(1) or entry[1] in metadata:
-                raise ValueError("missing or duplicate ONNX external_data key")
-            metadata[entry[1]] = entry.get(2, "")
+            key, text = _string_entry(data, value)
+            if key in metadata:
+                raise ValueError("duplicate ONNX external_data key")
+            metadata[key] = text
     if storage or metadata:
         if storage != 1 or not metadata.get("location"):
             raise ValueError("expected EXTERNAL tensor with one nonempty location")
@@ -108,3 +115,22 @@ def verify_external_data(path: Path, declared: Iterable[str]) -> None:
     if names != expected:
         raise ValueError(f"ONNX externalData mismatch: unregistered={sorted(names - expected)}, "
                          f"unused={sorted(expected - names)}")
+
+
+def verify_release_model(path: Path, declared: Iterable[str]) -> None:
+    """An explicit restriction embedded in the reviewed graph also blocks release."""
+    verify_external_data(path, declared)
+    metadata = {}
+    with path.open("rb") as source, mmap(source.fileno(), 0, access=ACCESS_READ) as data:
+        for number, wire, end in _fields(data, len(data)):
+            if number != 14:  # ModelProto.metadata_props
+                continue
+            if wire != 2:
+                raise ValueError(f"{path}: invalid ONNX metadata_props")
+            key, value = _string_entry(data, end)
+            if key in metadata:
+                raise ValueError(f"{path}: duplicate ONNX metadata {key}")
+            metadata[key] = value
+    if (metadata.get("research_candidate", "false").lower() != "false"
+            or metadata.get("deployment_allowed", "true").lower() != "true"):
+        raise ValueError(f"{path}: ONNX metadata does not permit deployment")

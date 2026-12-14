@@ -21,6 +21,7 @@ export class PostFirstPaintScheduler {
   private windowTimer: ReturnType<typeof setTimeout> | null = null;
   private warmupTimer: ReturnType<typeof setTimeout> | null = null;
   private activeEpoch = -1;
+  private settledPath: string | null = null;
   private windowSent = false;
   private warmupSentOnce = false;
   private interactivePaused = false;
@@ -34,19 +35,24 @@ export class PostFirstPaintScheduler {
   setInteractivePaused(paused: boolean): void {
     this.interactivePaused = paused;
     if (paused) {
-      this.cancelWarmupTimer();
+      this.clearTimers();
+    } else if (this.settledPath) {
+      this.onFirstPaintSettled(this.activeEpoch, this.settledPath);
     }
   }
 
   onPhotoChanged(epoch: number): void {
     this.activeEpoch = epoch;
+    this.settledPath = null;
     this.windowSent = false;
     this.clearTimers();
   }
 
   onFirstPaintSettled(epoch: number, photoPath: string): void {
-    if (epoch !== this.activeEpoch || this.windowSent || this.windowTimer !== null) return;
-    this.windowTimer = setTimeout(() => {
+    if (epoch !== this.activeEpoch) return;
+    this.settledPath = photoPath;
+    if (this.interactivePaused) return;
+    if (!this.windowSent && this.windowTimer === null) this.windowTimer = setTimeout(() => {
       this.windowTimer = null;
       if (epoch !== this.activeEpoch || this.interactivePaused) return;
       this.windowSent = true;
@@ -64,6 +70,7 @@ export class PostFirstPaintScheduler {
   }
 
   dispose(): void {
+    this.settledPath = null;
     this.clearTimers();
   }
 

@@ -35,7 +35,6 @@ impl Session {
             engine: None,
             worker_path: String::new(),
             doc: LoadedDocument::default(),
-            decoded_cache: DecodedLruCache::default(),
             sync,
             tools: ManualToolsState::default(),
             cancel,
@@ -150,7 +149,7 @@ impl Session {
         self.materials.close();
         self.last_pyramid_digest = None;
         self.latest_recipe = None;
-        self.decoded_cache.clear();
+        self.cache_hub.decoded_cache.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.sync.reset_all();
         self.tools.reset_all();
         self.retouch = retouch::RetouchRuntime::default();

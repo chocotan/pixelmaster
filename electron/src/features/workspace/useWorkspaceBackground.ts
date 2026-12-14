@@ -24,7 +24,15 @@ export function useWorkspaceBackground({ epoch, path, hasFrame, basePaintEpoch }
   const stage = useEditorStore(s => s.photoStage);
   const loading = useEditorStore(s => s.photoLoading);
   const workspaceMode = useEditorStore(s => s.workspaceMode);
-  const [scheduler] = useState(() => new PostFirstPaintScheduler({ onWindowAndThumbsReady: prefetchNeighbors }));
+  const [scheduler] = useState(() => new PostFirstPaintScheduler({
+    onWindowAndThumbsReady: prefetchNeighbors,
+    onStartupPrewarmIdle: (path) => {
+      const s = editorStore.getState();
+      if (s.aiSummary && !s.aiBusy && s.activeMeta?.path === path && !document.hidden) {
+        void window.pixelmaster?.prewarmStartupModels?.().catch(() => {});
+      }
+    },
+  }, { rawWindowDelayMs: 150 }));
 
   useEffect(() => {
     const prep = window.pixelmaster?.onPrepEvent?.(editorActions.setPrepSnapshot);

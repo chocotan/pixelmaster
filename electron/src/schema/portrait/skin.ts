@@ -18,6 +18,7 @@ export const PORTRAIT_SECTIONS_TOP: PortraitSectionDef[] = [
             kind: 'slider',
             key: 'retouchBlemish',
             label: '祛斑祛痘',
+            hint: '展开后可分别调整祛痘、祛斑和质感保留',
             isAi: true,
             subKey: 'blemish_sub',
             children: [
@@ -26,7 +27,7 @@ export const PORTRAIT_SECTIONS_TOP: PortraitSectionDef[] = [
               { kind: 'slider', key: 'retouchBlemishTexture', label: '质感保留', isAi: true },
             ],
           },
-          { kind: 'slider', key: 'retouchBlemishLegacy', label: '祛斑祛痘(老)', isAi: true },
+          { kind: 'slider', key: 'retouchBlemishLegacy', label: '祛斑祛痘（兼容旧版）', hint: '用于沿用旧工程和预设的祛斑祛痘效果', isAi: true },
           { kind: 'slider', key: 'retouchBodyBlemish', label: '身体祛瑕疵', isAi: true },
           { kind: 'switch', key: 'retouchQuzhi', label: '祛痣' },
           { kind: 'slider', key: 'deoil', label: '祛油光（脸部）', isAi: true },

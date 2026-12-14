@@ -3,6 +3,12 @@
 use crate::*;
 
 impl Session {
+    pub(crate) fn invalidate_global_histogram(&mut self) {
+        self.histogram_cache = None;
+        // In-flight workers own the old slot and cannot publish into the new edit.
+        self.async_histogram = Arc::default();
+    }
+
     pub fn cached_global_histogram(&self) -> Option<GlobalHistogramResult> {
         if let Some(cached) = &self.histogram_cache {
             return Some(cached.clone());
@@ -33,6 +39,8 @@ impl Session {
             "{:016x}",
             structured_hash::structured_hash(&(
                 self.retouch_revision.load(Ordering::Acquire),
+                self.tools.repair.revision(),
+                self.tools.liquify.revision(),
                 retouch::l1_params(&recipe.params),
                 recipe.dcp_profile_path.as_deref(),
             ))?
@@ -92,9 +100,13 @@ impl Session {
         let scale = (256.0 / long as f64).min(1.0);
         let tw = ((full_w as f64 * scale).round() as u32).max(1);
         let th = ((full_h as f64 * scale).round() as u32).max(1);
-        let frame = pipeline::run_with_renderer_retry(self, &hist_hp, |engine| {
+        let mut frame = pipeline::run_with_renderer_retry(self, &hist_hp, |engine| {
             engine.render_preview_rgba(tw, th, &hist_hp)
         })?;
+        self.tools.repair.apply_for_histogram(&mut frame.rgba, frame.width, frame.height);
+        if self.tools.liquify.is_active() {
+            frame.rgba = self.tools.liquify.warp_rgba_full(&frame.rgba, frame.width, frame.height, true);
+        }
         let (bins_r, bins_g, bins_b, bins_luma) =
             masks::histogram_rgba_bins(&frame.rgba, frame.width, frame.height);
         let result = GlobalHistogramResult {

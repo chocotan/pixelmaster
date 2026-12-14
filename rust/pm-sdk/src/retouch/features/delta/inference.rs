@@ -402,7 +402,7 @@ pub(super) fn collect_or_compute_rois_512(
             mask_ref: cached_mask,
         });
         if batch.len() >= MAX_ROI_INFER_BATCH {
-            flush_roi_batch_512(
+            let mut flush = || flush_roi_batch_512(
                 model.as_deref_mut(),
                 outputs,
                 cache,
@@ -413,7 +413,32 @@ pub(super) fn collect_or_compute_rois_512(
                 &mut out,
                 &mut raw_wrinkles,
                 cancel,
-            )?;
+            );
+            // Keep inference on its owning thread. Only the canonical preview binds prepare_access.
+            let next = &rois[roi_idx + 1..];
+            let Some((context, access)) = cache.features.as_ref()
+                .and_then(|ctx| ctx.prepare_access.as_ref().map(|access| (ctx, access)))
+                .filter(|_| stage_id == StageId::HairStrand && !next.is_empty()
+                    && outputs.is_some_and(|s| s.model.ep.eq_ignore_ascii_case("cuda")))
+            else {
+                flush()?;
+                continue;
+            };
+            std::thread::scope(|scope| -> Result<()> {
+                let masks = std::thread::Builder::new().spawn_scoped(scope, || -> Result<()> {
+                    for &roi in next.iter().take(MAX_ROI_INFER_BATCH) {
+                        if access.get_or_prepare(context, roi, roi.rect, edge, need_gate)?.is_none() {
+                            break; // Budget denied. The normal foreground path still builds every mask.
+                        }
+                    }
+                    Ok(())
+                });
+                let inferred = flush();
+                if let Ok(worker) = masks {
+                    worker.join().map_err(|_| anyhow::anyhow!("hair mask preparation panicked"))??;
+                }
+                inferred
+            })?;
         }
     }
 

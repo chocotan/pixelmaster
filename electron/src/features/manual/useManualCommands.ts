@@ -35,19 +35,13 @@ export function useManualCommands(photoEpoch: React.MutableRefObject<number>) {
   const manualFailureRef = useRef<unknown>(null);
   const sourceChangingRef = useRef(false);
   const flushPromiseRef = useRef<Promise<void> | null>(null);
-  const insideQueueRef = useRef(false);
   const pendingBarriersRef = useRef(0);
 
   const enqueueManualSync = useCallback(<T,>(fn: () => Promise<T>): Promise<T | undefined> => {
     const epoch = photoEpoch.current;
     const work = manualSyncChainRef.current.then(async () => {
       if (epoch !== photoEpoch.current) return undefined;
-      insideQueueRef.current = true;
-      try {
-        return await fn();
-      } finally {
-        insideQueueRef.current = false;
-      }
+      return fn();
     });
     manualSyncChainRef.current = work.then(() => {}, (err) => {
       const msg = String(err);
@@ -64,9 +58,6 @@ export function useManualCommands(photoEpoch: React.MutableRefObject<number>) {
    * tool or rejecting new edits. Subsequent edits queue behind this barrier.
    */
   const enqueueWriteBarrier = useCallback(<T,>(fn: () => Promise<T> | T): Promise<T> => {
-    if (insideQueueRef.current) {
-      return Promise.resolve().then(fn);
-    }
     const epoch = photoEpoch.current;
     pendingBarriersRef.current += 1;
     const work = manualSyncChainRef.current.then(async () => {
@@ -78,12 +69,7 @@ export function useManualCommands(photoEpoch: React.MutableRefObject<number>) {
         manualFailureRef.current = null;
         throw error;
       }
-      insideQueueRef.current = true;
-      try {
-        return await fn();
-      } finally {
-        insideQueueRef.current = false;
-      }
+      return fn();
     }).finally(() => {
       pendingBarriersRef.current = Math.max(0, pendingBarriersRef.current - 1);
     });
@@ -111,7 +97,8 @@ export function useManualCommands(photoEpoch: React.MutableRefObject<number>) {
 
   const persistManualToolState = useCallback(
     async (epoch: number, kind: 'liquify' | 'repair', sync = true): Promise<string | null | undefined> => {
-      const sourcePath = selectActivePhoto(editorStore.getState())?.path;
+      const current = editorStore.getState();
+      const sourcePath = current.activeMeta?.path ?? selectActivePhoto(current)?.path;
       if (epoch !== photoEpoch.current || !sourcePath) return undefined;
       const st = kind === 'liquify'
         ? await nativeClient.liquify({ action: 'exportState' })

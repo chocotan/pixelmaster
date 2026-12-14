@@ -93,13 +93,21 @@ impl SdkConfig {
     }
     /// Deserialize partial configuration JSON while preserving environment defaults
     /// for omitted fields (`modelsDir`, `retouchModelsDir`, `cacheDir`, `ortLibrary`).
+    /// An explicit `cacheDir: null` disables persistent caching.
     pub fn from_json_with_environment(json: &str) -> Result<Self> {
+        fn present_cache_dir<'de, D: serde::Deserializer<'de>>(
+            deserializer: D,
+        ) -> Result<Option<Option<PathBuf>>, D::Error> {
+            Option::deserialize(deserializer).map(Some)
+        }
+
         #[derive(Deserialize, Default)]
         #[serde(default, rename_all = "camelCase", deny_unknown_fields)]
         struct SdkConfigPatch {
             models_dir: Option<PathBuf>,
             retouch_models_dir: Option<PathBuf>,
-            cache_dir: Option<PathBuf>,
+            #[serde(deserialize_with = "present_cache_dir")]
+            cache_dir: Option<Option<PathBuf>>,
             ort_library: Option<PathBuf>,
             backend: Option<Backend>,
             render_backend: Option<RenderBackendKind>,
@@ -113,8 +121,8 @@ impl SdkConfig {
         if patch.retouch_models_dir.is_some() {
             cfg.retouch_models_dir = patch.retouch_models_dir;
         }
-        if patch.cache_dir.is_some() {
-            cfg.cache_dir = patch.cache_dir;
+        if let Some(cache_dir) = patch.cache_dir {
+            cfg.cache_dir = cache_dir;
         }
         if patch.ort_library.is_some() {
             cfg.ort_library = patch.ort_library;

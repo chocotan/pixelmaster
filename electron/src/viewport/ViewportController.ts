@@ -92,6 +92,7 @@ export class ViewportController {
   originalHist: GlobalHistogramData | null = null;
   private lastGeometryParams: AdjustParams | null = null;
   private afterDirty = true;
+  private activeHairDraft?: { params: AdjustParams; curves: CurveBank; localCurves: Record<string, CurveBank> };
   private openedEpoch = -1;
   private editedCacheEligible = true;
   private cameraTimer: ReturnType<typeof setTimeout> | null = null;
@@ -104,7 +105,7 @@ export class ViewportController {
 
   constructor(private readonly callbacks: ViewportControllerCallbacks = {}) {
     this.renderQueue = createRenderScheduler(() => this.photoEpoch, () => this.setRendering(false), () => {
-      if (typeof window !== 'undefined') void window.pixelmaster?.cancelRender?.().catch(() => {});
+      if (typeof window !== 'undefined') return window.pixelmaster?.cancelRender?.();
     });
     this.presenter.subscribe(() => this.publishPainted());
   }
@@ -180,7 +181,7 @@ export class ViewportController {
     this.photoEpoch++; this.activePhotoPath = path; this.activeMeta = null; this.nativeReadyEpoch = -1;
     this.intentSeq = 0; this.geometryRevision++; this.viewportSeq++;
     this.camera = { ...this.camera, zoom: 1, pan: { x: 0, y: 0 } };
-    this.lastGeometryParams = null; this.afterDirty = true; this.openedEpoch = -1;
+    this.lastGeometryParams = null; this.afterDirty = true; this.activeHairDraft = undefined; this.openedEpoch = -1;
     this.pendingOnSettled = undefined; this.paints.clear(); this.completedVersion = '';
     this.globalHist = null; this.originalHist = null; this.lastHistogramKey = null;
     if (this.cameraTimer !== null) clearTimeout(this.cameraTimer);
@@ -248,7 +249,11 @@ export class ViewportController {
       this.camera = { ...this.camera, cropEditing };
       this.viewportSeq++;
     }
-    const sameRecipe = !modeChanged && sameInput(this.params, params) && sameInput(this.curves, curves) && sameInput(this.localCurves, localCurves);
+    // The last hair strength may still be queued. Compare the release to the actual native consumer.
+    const previous = settled && this.activeHairDraft &&
+      this.activeHairDraft.params.retouchHairStrand !== this.params?.retouchHairStrand ? this.activeHairDraft : this;
+    const sameRecipe = !modeChanged && sameInput(previous.params, params) && sameInput(previous.curves, curves) &&
+      sameInput(previous.localCurves, localCurves);
     if (this.lastGeometryParams && geometryChanged(this.lastGeometryParams, params)) this.geometryRevision++;
     this.lastGeometryParams = params; this.params = params; this.curves = curves; this.localCurves = localCurves;
     this.compareMode = mode;
@@ -292,6 +297,11 @@ export class ViewportController {
             if (!this.current(version)) { finishTraceOutcome(traceId, 'stale_discarded', 'superseded during neutral before'); return; }
           }
           const started = performance.now();
+          // Other active stages may not have a producer independent of UI cancellation.
+          if (interactiveRender && role === 'after' && params.retouchHairStrand > 0 &&
+              !hasAiRetouchParams({ ...params, retouchHairStrand: 0 })) {
+            this.activeHairDraft = { params, curves, localCurves };
+          }
           const frame = await traceIpc(traceId, () => requestViewportRender({ traceId, targetEpoch, photoEpoch: version.photoEpoch,
             recipeRevision: version.intentSeq, intentSeq: version.intentSeq, geometryRevision: version.geometryRevision,
             viewportSeq: version.viewportSeq, paramsJson: JSON.stringify(params), curvesJson: JSON.stringify(curves),
@@ -332,6 +342,8 @@ export class ViewportController {
         } catch (error) {
           if (role === 'after' && this.current(version)) this.callbacks.onBodySupportChange?.(null);
           throw error;
+        } finally {
+          this.activeHairDraft = undefined;
         }
       } });
   }

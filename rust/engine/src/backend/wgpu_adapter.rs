@@ -8,7 +8,7 @@ use anyhow::{anyhow, ensure, Context, Result};
 use pm_gpu_engine::uniforms::RenderParams;
 use pm_gpu_engine::WgpuRenderEngine;
 use pm_render_contract::{GpuIdentity, RendererState};
-use std::sync::{Mutex, MutexGuard, TryLockError};
+use std::sync::{Arc, Mutex, MutexGuard, Once, TryLockError};
 #[path = "wgpu_backend/custom_document.rs"]
 mod custom_document;
 #[path = "wgpu_backend/geometry.rs"]
@@ -41,7 +41,8 @@ use lifecycle::validate_source;
 use state::BackendState;
 /// Product strategy; one transaction guard spans source resolution, GPU work and publication.
 pub struct WgpuBackend {
-    engine: WgpuRenderEngine,
+    engine: Arc<WgpuRenderEngine>,
+    portrait_warmup: Once,
     state: Mutex<BackendState>,
 }
 impl RenderBackend for WgpuBackend {
@@ -86,6 +87,19 @@ impl RenderBackend for WgpuBackend {
             .graph_stats()
             .ok()
             .map(|s| (s.hits, s.dispatches, s.bypasses, s.dirty.bits()))
+    }
+    fn prepare_portrait_background(&self) {
+        self.portrait_warmup.call_once(|| {
+            let engine = Arc::clone(&self.engine);
+            let result = std::thread::Builder::new().name("pm-portrait-warmup".into()).spawn(move || {
+                if let Err(error) = engine.prepare_portrait_pipelines() {
+                    eprintln!("[portrait_prepare] deferred warmup failed: {error:#}");
+                }
+            });
+            if let Err(error) = result {
+                eprintln!("[portrait_prepare] deferred warmup unavailable: {error}");
+            }
+        });
     }
     fn backend_identity(&self) -> &GpuIdentity {
         self.engine.backend_identity()

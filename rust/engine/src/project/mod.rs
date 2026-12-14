@@ -271,6 +271,8 @@ pub struct Project {
     pub current: i32,
     #[serde(default)]
     pub photos: Vec<PhotoEntry>,
+    #[serde(default, skip_serializing_if = "Map::is_empty")]
+    pub meta: Map<String, Value>,
     #[serde(skip)]
     pub path: Option<PathBuf>,
 }
@@ -341,6 +343,7 @@ impl Project {
             version: 2,
             current: -1,
             photos: Vec::new(),
+            meta: Map::new(),
             path: Some(path),
         };
         project.save()?;

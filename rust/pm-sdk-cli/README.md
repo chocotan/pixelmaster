@@ -93,7 +93,7 @@ pixelmaster render portrait.ARW \
 
 The positive integer supplied to `--preview` is passed as both maximum width and maximum height. The SDK determines the resulting aspect ratio and dimensions. The CLI encodes the returned RGBA8 frame and prints `path`, `width`, `height`, `gpuMs`, and `preview: true` as JSON. Preview output encoding uses the `image` crate's format defaults; full exports use the SDK exporter.
 
-Output files use the requested destination and may overwrite an existing file. Parent directories for previews are created as needed; full export destination handling belongs to the SDK.
+Both preview and full export reject the source photograph as the destination, including aliases. A preview creates missing parent directories and encodes into a temporary file in the destination directory. It checks the destination again before replacing an existing output. A failed encode or commit leaves the previous output intact.
 
 ## Automation and argument handling
 

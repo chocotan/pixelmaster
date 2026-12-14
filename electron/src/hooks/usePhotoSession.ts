@@ -4,6 +4,7 @@ import type {
   AdjustParams,
   CurveBank,
   LoadedPhotoInfo,
+  PhotoMetaState,
   PhotoRecord,
   RenderViewportFrame,
 } from '../types/editor';
@@ -274,7 +275,7 @@ export function usePhotoSession({
   ]);
 
   const selectPhoto = useCallback(
-    async (idx: number, listOverride?: PhotoRecord[], projectPath?: string | null) => {
+    async (idx: number, listOverride?: PhotoRecord[], projectPath?: string | null, projectMeta?: Record<string, PhotoMetaState>) => {
       const beforeDrain = editorStore.getState().photos;
       const targetPath = (listOverride ?? beforeDrain)[idx]?.path;
       if (!targetPath) return;
@@ -301,15 +302,12 @@ export function usePhotoSession({
             const paths = new Set([...editorStore.getState().selectedPhotoIndices].map(i => livePhotos[i]?.path));
             list.forEach((photo, i) => { if (paths.has(photo.path)) selected.add(i); });
           }
-          editorStore.setState({ photos: list, activeIndex: targetIndex, selectedPhotoIndices: selected });
-        }
-        if (projectPath !== undefined) {
           editorStore.setState({
-            historyByPhoto: {},
-            desyncedPhotos: {},
-            commitSeqByPhoto: {},
-            sourceSha256ByPhoto: {},
-            activeProjectPath: projectPath,
+            photos: list, activeIndex: targetIndex, selectedPhotoIndices: selected,
+            ...(projectPath !== undefined && {
+              historyByPhoto: {}, desyncedPhotos: {}, commitSeqByPhoto: {}, sourceSha256ByPhoto: {},
+              activeProjectPath: projectPath, photoMetaMap: projectMeta ?? {},
+            }),
           });
         }
         // Reset zoom/pan only after the old source has been saved.
@@ -587,6 +585,11 @@ export function usePhotoSession({
         delete next[removedPath];
         return next;
       });
+      editorActions.setPhotoMetaMap((prev) => {
+        const next = { ...prev };
+        delete next[removedPath];
+        return next;
+      });
       editorActions.bumpTargetEpochs([removedPath]);
       void window.pixelmaster?.syncPrebakeInvalidate?.([removedPath]).catch(() => {});
       if (nextIdx >= 0) {
@@ -715,6 +718,7 @@ export function usePhotoSession({
               await projectPersistence.saveNow(createdPath, {
                 current: latest.activeIndex,
                 photos: latest.photos,
+                photoMetaMap: latest.photoMetaMap,
               });
               editorActions.setActiveProjectPath(createdPath);
               projectPersistence.bindProject(createdPath, true);

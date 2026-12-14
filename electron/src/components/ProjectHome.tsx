@@ -17,6 +17,8 @@ import {
 import type { BackendInfo, ProjectSummary } from '../types/editor';
 import type { ResolvedTheme } from '../state/theme';
 
+import { Modal } from './Modal';
+
 interface ProjectHomeProps {
   backend: BackendInfo | null;
   theme: ResolvedTheme;
@@ -342,20 +344,17 @@ export const ProjectHome: React.FC<ProjectHomeProps> = ({
       </main>
 
       {createModalOpen && (
-        <div
-          className="fixed inset-0 z-50 bg-black/70 flex items-center justify-center p-4"
-          onClick={() => setCreateModalOpen(false)}
-        >
+        <Modal labelledBy="create-title" onClose={() => setCreateModalOpen(false)}>
           <form
             onSubmit={handleCreateSubmit}
-            onClick={(e) => e.stopPropagation()}
             className="w-full max-w-sm rounded-xl bg-pm-surface-2 border border-pm-border-strong shadow-2xl p-5 space-y-4"
           >
             <div className="flex items-center justify-between">
-              <h3 className="text-sm font-semibold text-pm-text-1">新建项目</h3>
+              <h3 id="create-title" className="text-sm font-semibold text-pm-text-1">新建项目</h3>
               <button
                 type="button"
                 onClick={() => setCreateModalOpen(false)}
+                aria-label="关闭新建项目"
                 className="p-1 rounded hover:bg-pm-surface-3 text-pm-text-3 hover:text-white"
               >
                 <X className="w-4 h-4" />
@@ -364,12 +363,10 @@ export const ProjectHome: React.FC<ProjectHomeProps> = ({
 
             <input
               type="text"
-              autoFocus
+              data-initial-focus
+              aria-label="项目名称"
               value={newName}
               onChange={(e) => setNewName(e.target.value)}
-              onKeyDown={(e) => {
-                if (e.key === 'Escape') setCreateModalOpen(false);
-              }}
               placeholder={`项目名称（默认：${defaultProjectName}）`}
               className="h-9 w-full bg-pm-surface-0 border border-pm-border focus:border-pm-accent rounded-lg px-3 text-xs text-pm-text-1 outline-none"
             />
@@ -390,7 +387,7 @@ export const ProjectHome: React.FC<ProjectHomeProps> = ({
               </button>
             </div>
           </form>
-        </div>
+        </Modal>
       )}
     </div>
   );

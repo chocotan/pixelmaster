@@ -38,14 +38,17 @@ export function usePhotoExport({
       if (running) {
         const pct = Math.round((running.progress ?? 0) * 100);
         setExportProgress(`${running.fileName} · ${running.stage ?? '处理中'} (${pct}%)`);
-      } else if (snap.activeCount === 0 && snap.batchCompleted) {
+      } else if (snap.activeCount > 0) {
+        setExportProgress('等待后台导出...');
+      }
+      if (snap.batchCompleted) {
         const { succeeded, failed, canceled, lastOutDir } = snap.batchCompleted;
         const parts: string[] = [];
         if (succeeded > 0) parts.push(`成功导出 ${succeeded} 张`);
         if (failed > 0) parts.push(`失败 ${failed} 张`);
         if (canceled > 0) parts.push(`已取消 ${canceled} 张`);
         const summary = parts.join('，') || '导出任务已结束';
-        setExportProgress(summary);
+        if (snap.activeCount === 0) setExportProgress(summary);
         if (showToast) {
           showToast(
             summary,
@@ -60,17 +63,19 @@ export function usePhotoExport({
       }
     };
 
+    let awaitingInitial = true;
+    const unsub = window.pixelmaster?.onExportEvent?.((snap) => {
+      awaitingInitial = false;
+      applySnapshot(snap);
+    });
     void window.pixelmaster
       ?.exportGetState?.()
       .then((snap) => {
-        if (snap) applySnapshot(snap);
+        if (awaitingInitial && snap) applySnapshot(snap);
       })
       .catch(() => {});
-
-    const unsub = window.pixelmaster?.onExportEvent?.((snap) => {
-      applySnapshot(snap);
-    });
     return () => {
+      awaitingInitial = false;
       unsub?.();
     };
   }, [setTasks, setExporting, setExportProgress, showToast]);
@@ -198,10 +203,14 @@ export function usePhotoExport({
         }
       }
 
+      const previousTasks = editorStore.getState().tasks;
       const snap = await window.pixelmaster.exportEnqueue(jobs);
-      setTasks(snap.items);
-      setExporting(snap.activeCount > 0);
-      setExportProgress(`已加入后台导出队列 (${jobs.length} 张)`);
+      // The queue can broadcast newer progress before the enqueue reply arrives.
+      if (editorStore.getState().tasks === previousTasks) {
+        setTasks(snap.items);
+        setExporting(snap.activeCount > 0);
+        setExportProgress(`已加入后台导出队列 (${jobs.length} 张)`);
+      }
       showToast?.(`已加入后台导出队列 (${jobs.length} 张)，可继续修图`);
     } catch (err) {
       const message = `提交导出任务失败: ${String(err)}`;

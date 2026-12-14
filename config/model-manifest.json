@@ -2,10 +2,11 @@
  "schemaVersion": 1,
  "reviewedAt": "2026-12-02",
  "policy": {
-  "productionApproval": "清单记录全部现役模型的大小与 SHA-256，用于运行期和打包期完整性校验。",
+  "productionApproval": "基础模型使用 models 中的 artifact 和 compliance，精修按预设在 retouchReleases 登记 model、reportFilename 和 report。发布前核对分发许可、文件大小和 SHA-256。仅供开发的模型不随安装包分发。",
   "developmentApproval": "第三方开源预训练模型严格遵循各自上游原始开源协议与权重条款。",
   "integrity": "运行时在创建 ONNX Session 前校验文件大小和 SHA-256；下载使用临时文件，校验通过后原子替换。"
  },
+ "retouchReleases": {},
  "models": [
   {
    "id": "rawnind-utnet2-bayer",
@@ -58,9 +59,9 @@
     "modelLicense": "InsightFace 预训练模型政策：仅限非商业研究",
     "trainingData": "InsightFace 上游训练集",
     "trainingDataLicense": "按 InsightFace 原协议执行",
-    "commercialUse": "allowed",
-    "redistribution": "allowed",
-    "approval": "approved",
+    "commercialUse": "blocked",
+    "redistribution": "review_required",
+    "approval": "development_only",
     "evidenceUrls": [
      "https://github.com/deepinsight/insightface#license",
      "https://github.com/deepinsight/insightface/tree/master/detection/scrfd"
@@ -88,9 +89,9 @@
     "modelLicense": "InsightFace 预训练模型政策：仅限非商业研究",
     "trainingData": "InsightFace 上游训练集",
     "trainingDataLicense": "按 InsightFace 原协议执行",
-    "commercialUse": "allowed",
-    "redistribution": "allowed",
-    "approval": "approved",
+    "commercialUse": "blocked",
+    "redistribution": "review_required",
+    "approval": "development_only",
     "evidenceUrls": [
      "https://github.com/deepinsight/insightface#license",
      "https://github.com/deepinsight/insightface/tree/master/alignment/coordinate_reg"
@@ -147,9 +148,9 @@
     "modelLicense": "GPL-3.0 (训练数据遵循 CelebAMask-HQ 非商业研究条款)",
     "trainingData": "CelebAMask-HQ 22 类扩展",
     "trainingDataLicense": "CelebA/CelebAMask-HQ 仅限非商业研究",
-    "commercialUse": "allowed",
-    "redistribution": "allowed",
-    "approval": "approved",
+    "commercialUse": "review_required",
+    "redistribution": "review_required",
+    "approval": "development_only",
     "evidenceUrls": [
      "https://github.com/Visual-Attention-Network/SegNeXt",
      "https://mmlab.ie.cuhk.edu.hk/projects/CelebA/CelebAMask_HQ.html"
@@ -175,11 +176,11 @@
    "compliance": {
     "codeLicense": "GPL-3.0-or-later; timm ConvNeXt-Pico Apache-2.0",
     "modelLicense": "Research candidate; underlying dataset and teacher terms apply",
-    "trainingData": "PPR10K、CRHD-3K、EasyPortrait、ATR、CIHP、LIP、CelebAMask-HQ、FiveK 及教师蒸馏监督",
-    "trainingDataLicense": "各发布方条款；未声明独立商用或数据再分发许可",
-    "commercialUse": "allowed",
-    "redistribution": "allowed",
-    "approval": "approved",
+    "trainingData": "PPR10K、CRHD-3K、EasyPortrait、ATR、CIHP、LIP、CelebAMask-HQ、FiveK、本地 RAW、v4 回放及 v5 教师蒸馏监督",
+    "trainingDataLicense": "各样本来源及教师模型条款待核验，训练清单限定研究用途，G2/G3/G4 待验收",
+    "commercialUse": "blocked",
+    "redistribution": "review_required",
+    "approval": "development_only",
     "evidenceUrls": [
      "https://github.com/huggingface/pytorch-image-models",
      "https://github.com/csjliang/PPR10K",
@@ -187,7 +188,7 @@
      "https://github.com/switchablenorms/CelebAMask-HQ",
      "https://data.csail.mit.edu/graphics/fivek/"
     ],
-    "notes": "轻量化人体解析（37.00MB FP32，单文件无外置权重）。固定 RGB NCHW [1,3,512,384] 等比 letterbox，输出 semantic_logits [1,29,256,192] 与 task_logits [1,4,256,192]，内嵌 Platt 校准与合同元数据，CUDA 禁用 TF32。LIP-128 基准：校准四任务均值 IoU 74.67%（对比 Sapiens2-1B 76.47%、v5 352MB 77.64%）；推理耗时 RTX 5090 5.73ms、RTX A4000 11.45ms、CPU 6T 46.89ms（较 v5 352MB 提速 7.5x–26.9x）。"
+    "notes": "本摘要对应的 ONNX 与导出记录均为 research_candidate=true、deployment_allowed=false，导出状态 FAIL_PARITY，未通过未融合严格一致性检查，禁止分发。轻量化人体解析（37.00MB FP32，单文件无外置权重）。固定 RGB NCHW [1,3,512,384] 等比 letterbox，输出 semantic_logits [1,29,256,192] 与 task_logits [1,4,256,192]，内嵌 Platt 校准与合同元数据，CUDA 禁用 TF32。LIP-128 基准：校准四任务均值 IoU 74.67%（对比 Sapiens2-1B 76.47%、v5 352MB 77.64%）；推理耗时 RTX 5090 5.73ms、RTX A4000 11.45ms、CPU 6T 46.89ms（较 v5 352MB 提速 7.5x–26.9x）。"
    }
   },
   {

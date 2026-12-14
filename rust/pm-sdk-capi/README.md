@@ -77,6 +77,9 @@ coordinates. These checks reject invalid requests before GPU work is begun.
 Metadata JSON is returned directly from the shared SDK. Call
 `pm_sdk_v1_capabilities(session, &json)` to query SDK/ABI/recipe/render/AOT/analysis
 versions, pixel/color contracts, configured cache/models and missing model names.
+C v1 lists `jpg`, `png` and `tiff` in `exportFormats`. `pm_sdk_v1_export` also
+accepts `jpeg` and `tif`. The `hdrExport` object keeps its JSON shape with an
+empty `supportedScopes` array. The backend scopes also exclude HDR export.
 This query is valid on a default lazy session and starts no GPU or inference.
 Capabilities report wgpu's compiled scopes and Halide as retired with no scopes.
 `pm_sdk_v1_probe_backend` separately starts/probes the configured backend and

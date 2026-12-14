@@ -1,13 +1,12 @@
 mod args;
 
-use std::fs;
-use std::io::{self, Write};
+use std::io::{self, BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use anyhow::{anyhow, Context, Result};
 use image::{DynamicImage, ImageFormat, RgbaImage};
-use pm_sdk::{ExportOptions, PreviewOptions, Recipe, SdkConfig, Session};
+use pm_sdk::{ExportOptions, PendingExport, PreviewOptions, Recipe, SdkConfig, Session};
 use serde::Serialize;
 
 use args::Command;
@@ -53,6 +52,9 @@ fn run() -> Result<()> {
             preview,
         } => {
             let format = output_format(&output)?;
+            if preview.is_some() {
+                pm_sdk::check_export_path(&input, &output)?;
+            }
             let recipe = match recipe {
                 Some(path) => Recipe::from_file(&path)
                     .with_context(|| format!("load recipe {}", path.display()))?,
@@ -78,7 +80,8 @@ fn run() -> Result<()> {
                         },
                     )
                     .context("render preview")?;
-                write_preview(&output, &format, frame.width, frame.height, frame.rgba)?;
+                write_preview(&output, &format, frame.width, frame.height, frame.rgba)?
+                    .commit(&session)?;
                 print_json(&serde_json::json!({
                     "path": output,
                     "width": frame.width,
@@ -135,7 +138,13 @@ fn output_format(path: &Path) -> Result<String> {
     }
 }
 
-fn write_preview(path: &Path, format: &str, width: u32, height: u32, rgba: Vec<u8>) -> Result<()> {
+fn write_preview<'a>(
+    path: &'a Path,
+    format: &str,
+    width: u32,
+    height: u32,
+    rgba: Vec<u8>,
+) -> Result<PendingExport<'a>> {
     anyhow::ensure!(width > 0 && height > 0, "SDK returned an empty preview");
     let expected = (width as usize)
         .checked_mul(height as usize)
@@ -149,22 +158,20 @@ fn write_preview(path: &Path, format: &str, width: u32, height: u32, rgba: Vec<u
         height
     );
     let image = RgbaImage::from_raw(width, height, rgba).context("invalid SDK preview layout")?;
-    if let Some(parent) = path
-        .parent()
-        .filter(|parent| !parent.as_os_str().is_empty())
-    {
-        fs::create_dir_all(parent)
-            .with_context(|| format!("create preview output directory {}", parent.display()))?;
-    }
     let image = DynamicImage::ImageRgba8(image);
-    let result = match format {
-        // JPEG cannot encode RGBA; discard the alpha only at the encoding boundary.
-        "jpg" => image.to_rgb8().save_with_format(path, ImageFormat::Jpeg),
-        "png" => image.save_with_format(path, ImageFormat::Png),
-        "tiff" => image.save_with_format(path, ImageFormat::Tiff),
-        _ => return Err(anyhow!("unsupported preview format {format}")),
-    };
-    result.with_context(|| format!("write preview {}", path.display()))
+    PendingExport::encode(path, |file| {
+        let mut writer = BufWriter::new(file);
+        match format {
+            // JPEG cannot encode RGBA; discard the alpha only at the encoding boundary.
+            "jpg" => image.to_rgb8().write_to(&mut writer, ImageFormat::Jpeg)?,
+            "png" => image.write_to(&mut writer, ImageFormat::Png)?,
+            "tiff" => image.write_to(&mut writer, ImageFormat::Tiff)?,
+            _ => return Err(anyhow!("unsupported preview format {format}")),
+        }
+        writer.flush()?;
+        Ok(())
+    })
+    .with_context(|| format!("write preview {}", path.display()))
 }
 
 #[cfg(test)]

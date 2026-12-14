@@ -10,7 +10,8 @@ import { defaultCurves } from '../schema/controls';
 import { checkHistoryCursorReachability, nativeDepthsFromStatus, stepRedo, stepUndo } from '../state/history';
 import { defaultParamsForPhoto } from '../state/renderHelpers';
 import { activeEditSnapshot, photoEditSnapshot, type PhotoEditSnapshot } from '../features/history/photoEditSnapshot';
-import { invalidateSyncTargets } from '../features/history/commitPhotoEdit';
+import { commitPhotoEdit, invalidateSyncTargets } from '../features/history/commitPhotoEdit';
+import { editorEventBus } from '../state/eventBus';
 import {
   clearDcpTimer,
   createMutationTracker,
@@ -177,12 +178,10 @@ export function useHistoryAndSync({
       editorStore.setState({ localCurves, customMaskUi: customMasks, overlayFrame: null });
       invalidateSyncTargets([photo.path]);
       if (move === 'reset') {
-        if (Object.keys(manual).length > 0 && latest.activeIndex >= 0 && latest.photos[latest.activeIndex]) {
-          const nextPhotos = latest.photos.slice();
-          nextPhotos[latest.activeIndex] = { ...nextPhotos[latest.activeIndex], ...manual };
-          editorStore.setState({ photos: nextPhotos });
-        }
-        commitState(params, curves, true, '全部重置');
+        editorStore.setState({ params, curves });
+        commitPhotoEdit(photo.path, edit, { label: '全部重置', sync: 'all', manual });
+        editorEventBus.emit({ type: 'param:committed', tab: latest.tab, field: '全部重置' });
+        scheduleRender(params, curves, compareMode, localCurves, true);
         return;
       }
       const photos = latest.photos.slice();
@@ -196,7 +195,7 @@ export function useHistoryAndSync({
       scheduleRender(params, curves, compareMode, localCurves, true);
     });
   }, [nativeReadyEpoch, photoEpoch, dcpAmountTimer, runPhotoEdit, setDcpProfilePath, invalidateRecipeCaches,
-    commitState, scheduleRender, compareMode, showToast]);
+    scheduleRender, compareMode, showToast]);
 
   const handleUndo = useCallback(() => applyHistoryTransition('undo'), [applyHistoryTransition]);
   const handleRedo = useCallback(() => applyHistoryTransition('redo'), [applyHistoryTransition]);

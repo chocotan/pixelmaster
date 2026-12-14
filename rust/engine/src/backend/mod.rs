@@ -81,6 +81,7 @@ pub trait RenderBackend: RawDenoiseBackend {
     fn readback_ms_total(&self) -> Option<f64> { None }
     /// Last executed graph cache stats `(hits, dispatches, bypasses, dirty_mask)` if tracked.
     fn graph_stats(&self) -> Option<(u32, u32, u32, u16)> { None }
+    fn prepare_portrait_background(&self) {}
     fn backend_identity(&self) -> &GpuIdentity;
     fn renderer_state(&self) -> Result<RendererState>;
     fn load_source(&self, decoded: &DecodedImage) -> Result<()>;

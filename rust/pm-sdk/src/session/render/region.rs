@@ -99,6 +99,7 @@ struct RegionRaster {
     full: [u32; 2],
     rect: [u32; 4],
     fetch: [u32; 4],
+    sampled_repair: bool,
     neutral: bool,
     interactive: bool,
     manual: bool,
@@ -118,7 +119,7 @@ impl RegionRaster {
     #[allow(clippy::too_many_arguments)]
     fn new_inner(session: &Session, params: AdjustParams, full: [u32; 2], rect: [u32; 4], neutral: bool,
         interactive: bool, manual: bool, scaled: bool) -> Self {
-        let [ox, oy, w, h] = rect;
+        let [_, _, w, h] = rect;
         let retouch = !neutral && retouch::enabled_with_dir(&params, session.config.retouch_models_dir.as_deref());
         let (cw, ch) = if scaled {
             (pm_render_contract::MAX_PREVIEW_WIDTH, pm_render_contract::MAX_PREVIEW_HEIGHT)
@@ -127,15 +128,39 @@ impl RegionRaster {
         };
         // A bounded output tile may span a larger source window; caps only limit extra padding.
         let (cw, ch) = (cw.max(w), ch.max(h));
-        let (l, t, r, b) = if !neutral && manual {
-            session.tools.padding_for_region(ox, oy, w, h, full[0], full[1], cw, ch)
-        } else { (0, 0, 0, 0) };
-        let (fx, fy) = (ox - l, oy - t);
-        let fetch = [fx, fy, ((ox + w + r).min(full[0]) - fx).clamp(1, cw),
-            ((oy + h + b).min(full[1]) - fy).clamp(1, ch)];
-        Self { params, full, rect, fetch, neutral, interactive, manual, retouch, scaled, frame: None }
+        let (fetch, sampled_repair) = if !neutral && manual {
+            session.tools.region_fetch(rect, full, [cw, ch])
+        } else { (rect, false) };
+        Self { params, full, rect, fetch, sampled_repair, neutral, interactive, manual, retouch, scaled, frame: None }
     }
 }
+#[cfg(feature = "wgpu-backend")]
+struct RegionSource<'a> {
+    session: &'a mut Session,
+    recipe: &'a Recipe,
+    params: &'a AdjustParams,
+    full: [u32; 2],
+    interactive: bool,
+    scaled: bool,
+}
+
+#[cfg(feature = "wgpu-backend")]
+impl pm_engine::backend::export_file::ExportRgbaRead for RegionSource<'_> {
+    fn extent(&self) -> pm_render_contract::RenderExtent {
+        pm_render_contract::RenderExtent::unchecked(self.full[0], self.full[1])
+    }
+    fn read(&mut self, [x, y]: [u32; 2], size: pm_render_contract::RenderExtent, pixels: &mut [u8]) -> Result<()> {
+        let fragment = RegionRaster::new_inner(self.session, self.params.clone(), self.full,
+            [x, y, size.width, size.height], false, self.interactive, false, self.scaled);
+        let registry = self.session.materials.registry.clone();
+        let frame = registry.execute_fragment(self.session, self.recipe, fragment)?;
+        anyhow::ensure!((frame.width, frame.height) == (size.width, size.height) && frame.rgba.len() == pixels.len(),
+            "repair source window differs from requested extent");
+        pixels.copy_from_slice(&frame.rgba);
+        Ok(())
+    }
+}
+
 impl TypedRenderCommand for RegionRaster {
     type Output = pm_engine::Frame;
     fn execute(&mut self, stage: CommandStage, session: &mut Session, recipe: &Recipe) -> Result<StageState> {
@@ -174,7 +199,26 @@ impl TypedRenderCommand for RegionRaster {
             CommandStage::ManualTools => {
                 if self.neutral || !self.manual { return Ok(command_identity()); }
                 let f = self.frame.as_mut().unwrap();
-                session.tools.apply_region(&mut f.rgba, f.width, f.height, fx, fy, self.full[0], self.full[1], !self.interactive);
+                if self.sampled_repair {
+                    #[cfg(not(feature = "wgpu-backend"))]
+                    bail!("repair source exceeds the region limit and requires bounded WGPU sampling");
+                    #[cfg(feature = "wgpu-backend")]
+                    {
+                        let host = session.sync.raw_owned.export_budget().host;
+                        let repair = std::mem::take(&mut session.tools.repair);
+                        let mut source = RegionSource { session, recipe, params: &self.params, full: self.full,
+                            interactive: self.interactive, scaled: self.scaled };
+                        let result = repair.apply_sampled_region(&mut source, &host, [fx, fy], f);
+                        session.tools.repair = repair;
+                        result?;
+                    }
+                } else if session.tools.repair.is_active() {
+                    session.tools.repair.apply_region(&mut f.rgba, f.width, f.height, fx, fy, self.full[0], self.full[1]);
+                }
+                if session.tools.liquify.is_active() {
+                    f.rgba = session.tools.liquify.warp_rgba_region(&f.rgba, f.width, f.height, fx, fy,
+                        self.full[0], self.full[1], !self.interactive);
+                }
             }
             CommandStage::Resample => {
                 let [ox, oy, w, h] = self.rect;

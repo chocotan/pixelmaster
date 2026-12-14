@@ -52,6 +52,13 @@ impl ModelKey {
         opts_buf.extend_from_slice(tiling_mode.as_bytes());
         opts_buf.push(u8::from(optimize_graph));
         opts_buf.extend_from_slice(device_uuid.as_bytes());
+        if ep.eq_ignore_ascii_case("cuda") {
+            let policy = pm_ai::retouch_endpoint::retouch_cuda_policy(preset_key);
+            if policy.conv_algo_label() != "Default" {
+                opts_buf.push(0);
+                opts_buf.extend_from_slice(policy.conv_algo_label().as_bytes());
+            }
+        }
         Self {
             preset_key,
             actual_model_sha256: model_sha256,

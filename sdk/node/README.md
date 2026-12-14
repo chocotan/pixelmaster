@@ -25,6 +25,8 @@ try {
 }
 ```
 
+`PixelMaster.create()` disables persistent analysis caching when `cacheDir` is omitted or `null`, even when `PM_AI_CACHE_DIR` is set. Pass a directory to enable it. Both `sdk.capabilities()` and `photo.capabilities()` report the setting in `cacheEnabled`.
+
 Each `sdk.open()` owns an independent native session and in-process renderer. Avoid retaining many full-resolution photos simultaneously. Close photos promptly. Calls on a photo are serialized by its native session. Set adjustments/recipe before submitting a render; the wrapper snapshots JSON at submission. Pixel buffers remain valid after a photo is closed.
 
 `getRecipe()` returns a serializable version-1 recipe; `setRecipe()` replays it. Use `curves`, `localCurves`, and `dcpProfilePath` in the recipe for explicit color processing. A recipe without a DCP profile clears any previously selected profile for that render. `renderRegion()` uses output-canvas coordinates after crop/rotation.

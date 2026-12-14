@@ -129,12 +129,13 @@ export const TopBar: React.FC<TopBarProps> = React.memo(({
   const runningTask = tasks.find((t) => t.status === 'running');
   const finishedCount = tasks.length - activeTasks.length;
   const activeCount = (aiBusy ? 1 : 0) + activeTasks.length;
-  const completedInBatch = tasks.filter((t) => t.status === 'done').length;
-  const totalVisible = activeTasks.length + completedInBatch;
+  const currentTask = runningTask ?? activeTasks.at(-1);
+  const batchIndex = currentTask?.batchIndex ?? 1;
+  const batchTotal = currentTask?.batchTotal ?? activeTasks.length;
   const runningPct = runningTask ? Math.round((runningTask.progress ?? 0) * 100) : 0;
 
   return (
-    <header className="relative h-12 bg-pm-surface-2 border-b border-pm-border px-3 grid grid-cols-[1fr_auto_1fr] items-center gap-3 select-none shrink-0 z-30">
+    <header className="relative h-12 bg-pm-surface-2 border-b border-pm-border px-3 grid grid-cols-[minmax(0,1fr)_auto_max-content] 2xl:grid-cols-[1fr_auto_1fr] items-center gap-3 select-none shrink-0 z-30">
       {/* Left: Home + Project title */}
       <div className="flex items-center gap-2.5 min-w-0">
         <button
@@ -158,7 +159,7 @@ export const TopBar: React.FC<TopBarProps> = React.memo(({
                 onGoHome();
               }
             }}
-            className="h-8 max-w-[160px] bg-transparent hover:bg-pm-surface-3 rounded px-1.5 text-xs font-medium text-pm-text-1 outline-none cursor-pointer truncate"
+            className="h-8 max-w-[120px] xl:max-w-[160px] bg-transparent hover:bg-pm-surface-3 rounded px-1.5 text-xs font-medium text-pm-text-1 cursor-pointer truncate"
             title="切换工程项目"
           >
             {!activeProjectPath && <option value="" className="bg-pm-surface-2">本地修图</option>}
@@ -170,7 +171,7 @@ export const TopBar: React.FC<TopBarProps> = React.memo(({
           </select>
 
           {projectTitle && projectTitle !== '未打开照片' && (
-            <span className="text-[11px] text-pm-text-muted truncate max-w-[140px] hidden xl:inline" title={projectTitle}>
+            <span className="text-xs text-pm-text-3 truncate max-w-[180px]" title={projectTitle}>
               · {projectTitle}
             </span>
           )}
@@ -206,7 +207,7 @@ export const TopBar: React.FC<TopBarProps> = React.memo(({
       </div>
 
       {/* Right: Undo/Reset dropdown + Progress + Export */}
-      <div className="flex items-center justify-end gap-2">
+      <div className="flex items-center justify-end gap-1.5 xl:gap-2 whitespace-nowrap">
         <div ref={historyMenuRef} className="relative flex items-center">
           <button
             type="button"
@@ -294,7 +295,7 @@ export const TopBar: React.FC<TopBarProps> = React.memo(({
             )}
             {activeTasks.length > 0 ? (
               <span className="font-medium tabular-nums">
-                导出中 {Math.min(completedInBatch + 1, totalVisible)}/{totalVisible} · {runningPct}%
+                导出中 {batchIndex}/{batchTotal} · {runningPct}%
               </span>
             ) : (
               <span>进度</span>
@@ -519,7 +520,7 @@ export const TopBar: React.FC<TopBarProps> = React.memo(({
                 </span>
               </>
             ) : (
-              <span>准备整个项目</span>
+              <span>准备<span className="max-xl:sr-only">整个</span>项目</span>
             )}
           </button>
         )}

@@ -7,7 +7,7 @@
 
 <p align="center">
   <a href="LICENSE"><img alt="License: GPL-3.0" src="https://img.shields.io/badge/License-GPL--3.0-blue?style=flat-square"></a>
-  <a href="https://huggingface.co/chocotan2026/pixelmaster"><img alt="Models on Hugging Face" src="https://img.shields.io/badge/HuggingFace-47%20Models%20(~1.03%20GB)-ffd21e?style=flat-square&logo=huggingface&logoColor=black"></a>
+  <a href="https://huggingface.co/chocotan2026/pixelmaster"><img alt="Models on Hugging Face" src="https://img.shields.io/badge/HuggingFace-Models-ffd21e?style=flat-square&logo=huggingface&logoColor=black"></a>
   <img alt="Platforms" src="https://img.shields.io/badge/Platform-Linux%20verified-2b2b34?style=flat-square">
   <img alt="Tech Stack" src="https://img.shields.io/badge/Stack-Rust%20%C2%B7%20wgpu%20%C2%B7%20ONNX%20Runtime%20%C2%B7%20Electron-ee2b5b?style=flat-square">
 </p>
@@ -117,7 +117,7 @@
 | **Linux (x64)** | Vulkan 渲染、桌面端及 SDK 已实际验证，按下文构建 |
 | **macOS / Windows** | 待验证，不作为本轮交付阻塞，不声称已通过 |
 
-> 默认使用 wgpu/Vulkan 渲染，模型推理默认 CPU。渲染需要可用的 Vulkan 设备；可显式选择推理 Auto，但仍受资源校准和预算限制。
+> Linux 默认使用 wgpu/Vulkan 渲染，需要可用的 Vulkan 设备。桌面端推理默认使用 Auto，受物理设备校验和资源预算限制。设置 `PM_AI_CPU=1` 可使用 CPU 推理。独立 SDK 和 CLI 的默认配置使用 CPU 推理。
 
 ---
 
@@ -137,6 +137,8 @@
 hf download chocotan2026/pixelmaster --local-dir .
 ```
 
+运行 `pnpm models:verify` 可以检查本地文件完整性。带模型的安装包另需执行 `pnpm models:release-check`，按 `config/model-manifest.json` 的许可和摘要筛选文件，并核对精修预设的权重与报告。当前研究用途的模型和未完成审核的精修预设不能随安装包分发。需要生成无模型包时，在手动发布流程中关闭 `bundle_models`。
+
 ### 3. 构建并启动
 
 ```bash
@@ -149,7 +151,7 @@ pnpm dev
 
 ## 模型训练与 SDK
 
-- **模型训练与导出**：通用训练入口、43 个模型的方法/接口说明与公共数据获取指引见 [**`ml/README.md`**](ml/README.md)。目录结构、数据准备、训练和提交边界统一见 [**`AGENTS.md`**](AGENTS.md)；权重、标签、运行产物及专用数据生成工具不随源码发布。
+- **模型训练与导出**：通用训练入口、各模型的方法/接口说明与公共数据获取指引见 [**`ml/README.md`**](ml/README.md)。目录结构、数据准备、训练和提交边界统一见 [**`AGENTS.md`**](AGENTS.md)；权重、标签、运行产物及专用数据生成工具不随源码发布。
   - 成对精修数据需自行准备并核验对齐、掩码与授权，公开训练入口读取符合合同的输入和目标；方法说明不代表附带训练材料或全部模型训练链。
 - **CLI 与多语言 SDK**：命令行工具、Node.js（`@pixelmaster/sdk`）与 C ABI 接入文档见 [**`sdk/README.md`**](sdk/README.md)
 

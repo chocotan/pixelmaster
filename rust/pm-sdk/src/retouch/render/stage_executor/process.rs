@@ -398,7 +398,9 @@ fn process_roi(
             view => rt.caches[view.slot()].as_mut().unwrap(),
         };
         let raw = raw_prefix.map(|prefix| (&mut rt.raw_wrinkles_512, prefix));
-        let result = if gpu {
+        // Resumed hair patches need one joint projection below, including the already completed tiles.
+        let defer_projection = resumed && stage.spec.id == StageId::HairStrand;
+        let result = if gpu || defer_projection {
             features::gpu512_deltas(
                 model.as_deref_mut(),
                 outputs,

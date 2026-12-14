@@ -16,15 +16,20 @@ type RenderRequest = {
 export function createRenderScheduler(
   getEpoch: () => number,
   onIdle: () => void,
-  onCancelInFlight?: () => void,
+  onCancelInFlight?: () => void | Promise<unknown>,
 ) {
   let inFlight = false;
   let inFlightKind: 'compare' | 'preview' | 'region' | null = null;
   let inFlightPreemptible = false;
-  let inFlightCancelled = false;
+  let cancelAck: Promise<unknown> | undefined;
   let pending: RenderRequest | null = null;
   let settleTimer: ReturnType<typeof setTimeout> | null = null;
   const retriedRequests = new WeakSet<RenderRequest>();
+
+  function cancelInFlight() {
+    if (!inFlight || cancelAck || !onCancelInFlight) return;
+    cancelAck = Promise.resolve(onCancelInFlight()).catch(() => {});
+  }
 
   async function drain() {
     if (inFlight) return;
@@ -39,7 +44,6 @@ export function createRenderScheduler(
         }
         inFlightKind = request.kind;
         inFlightPreemptible = Boolean(request.preemptible);
-        inFlightCancelled = false;
         try {
           await request.run();
         } catch (error) {
@@ -58,16 +62,17 @@ export function createRenderScheduler(
           }
           if (request.epoch === getEpoch()) request.onError?.(error);
         } finally {
+          // Cancel uses IPC while frames use MessagePort. Don't let a late cancel reach the next frame.
+          if (cancelAck) await cancelAck;
+          cancelAck = undefined;
           inFlightKind = null;
           inFlightPreemptible = false;
-          inFlightCancelled = false;
         }
       }
     } finally {
       inFlight = false;
       inFlightKind = null;
       inFlightPreemptible = false;
-      inFlightCancelled = false;
       onIdle();
     }
   }
@@ -79,10 +84,7 @@ export function createRenderScheduler(
 
   function preemptHeavy() {
     cancelSettled();
-    if (inFlight && inFlightPreemptible && !inFlightCancelled) {
-      inFlightCancelled = true;
-      onCancelInFlight?.();
-    }
+    if (inFlightPreemptible) cancelInFlight();
   }
 
   return {
@@ -115,17 +117,14 @@ export function createRenderScheduler(
       }
       pending = request;
       if (
-        inFlight &&
         inFlightPreemptible &&
         request.preemptInFlight !== false &&
         (request.preemptInFlight ||
           !request.preemptible ||
           request.kind === 'compare' ||
-          (request.kind === 'preview' && inFlightKind === 'region')) &&
-        !inFlightCancelled
+          (request.kind === 'preview' && inFlightKind === 'region'))
       ) {
-        inFlightCancelled = true;
-        onCancelInFlight?.();
+        cancelInFlight();
       }
       void drain();
     },
@@ -147,9 +146,7 @@ export function createRenderScheduler(
       pending = null;
       prev?.onDrop?.();
       cancelSettled();
-      if (inFlight) {
-        onCancelInFlight?.();
-      }
+      cancelInFlight();
     },
   };
 }

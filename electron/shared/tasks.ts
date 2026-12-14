@@ -2,6 +2,9 @@ import type { ExportFormat } from "./exportTypes";
 
 export interface ExportTaskRecord {
   id: string;
+  /** One-based position in the original submission, independent of retained history. */
+  batchIndex?: number;
+  batchTotal?: number;
   photoPath?: string;
   fileName: string;
   outDir?: string;
@@ -20,7 +23,9 @@ export interface ExportTaskRecord {
 
 export interface ExportQueueSnapshot {
   items: ExportTaskRecord[];
+  /** All running and queued jobs, including later submissions. */
   activeCount: number;
+  /** Success and error counts for the current batch, or the latest one while idle. */
   doneCount: number;
   errorCount: number;
   batchCompleted?: {

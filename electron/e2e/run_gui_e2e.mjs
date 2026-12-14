@@ -318,9 +318,9 @@ async function waitForNativePhoto(cdp, photoTitle, timeoutMs = 10000) {
   throw new Error(`Timed out waiting for native metadata: ${photoTitle}`);
 }
 
-async function getActiveImageSampleBox(cdp) {
+async function getActiveImageSampleBox(cdp, pendingPhoto = false) {
   const box = await cdp.evaluate(`(() => {
-    const canvas = document.querySelector('canvas');
+    const canvas = document.querySelector('[data-testid="pm-viewport-canvas"]');
     if (!canvas) return null;
     const cr = canvas.getBoundingClientRect();
     const imgBox = document.querySelector('[data-testid="pm-image-box"]') || canvas.nextElementSibling;
@@ -332,6 +332,7 @@ async function getActiveImageSampleBox(cdp) {
     if (x1 - x0 < 8 || y1 - y0 < 8) return { x: cr.left, y: cr.top, width: cr.width, height: cr.height };
     return { x: x0, y: y0, width: x1 - x0, height: y1 - y0, imageBox: { width: ir.width, height: ir.height } };
   })()`);
+  if (pendingPhoto && !box) return null;
   assert.ok(box && box.width > 8 && box.height > 8, 'Canvas/image box not visible');
   return box;
 }
@@ -339,9 +340,8 @@ async function getActiveImageSampleBox(cdp) {
 async function waitForNonBlackCanvas(cdp, timeoutMs = 20000) {
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
-    const hasCanvas = await cdp.evaluate(`Boolean(document.querySelector('canvas'))`);
-    if (hasCanvas) {
-      const box = await getActiveImageSampleBox(cdp);
+    const box = await getActiveImageSampleBox(cdp, true);
+    if (box) {
       const sample = await cdp.sampleRegionPixels(box, 7);
       if (sample.isNonBlack) return { box, sample };
     }
@@ -945,7 +945,7 @@ async function runMixedPreviewProfile(cdp, opts, sessionDir) {
         result.comparisons.push({ name, check: 'same_recipe_camera_repeat', regions: assertSamePixels(before.pixels, edited.pixels) });
         assert.equal(edited.slotPixelHash, before.slotPixelHash, 'Repeated camera must return identical native slot RGBA');
       } else baseline.set(zoom, edited);
-      const compare = await getElementBox(cdp, 'button[title="按住查看原图，松开恢复效果图"]');
+      const compare = await getElementBox(cdp, '[data-testid="pm-hold-original"]');
       assert.ok(compare, 'Mixed profile needs original hold/release');
       const x = compare.x + compare.width / 2, y = compare.y + compare.height / 2;
       await cdp.mouseMove(x, y);
@@ -1239,7 +1239,7 @@ async function runLiveE2E(opts) {
     await sleep(100);
 
     const editedSample = await cdp.sampleRegionPixels(await getActiveImageSampleBox(cdp), 9);
-    const compareBtnBox = await getElementBox(cdp, 'button[title="按住查看原图，松开恢复效果图"]');
+    const compareBtnBox = await getElementBox(cdp, '[data-testid="pm-hold-original"]');
     assert.ok(compareBtnBox, 'Compare hold button not found');
     await cdp.mouseMove(compareBtnBox.x + compareBtnBox.width / 2, compareBtnBox.y + compareBtnBox.height / 2, 0);
     await cdp.mouseDown(compareBtnBox.x + compareBtnBox.width / 2, compareBtnBox.y + compareBtnBox.height / 2, 'left');
@@ -1270,7 +1270,7 @@ async function runLiveE2E(opts) {
     await sleep(250);
 
     const cropEditedSample = await cdp.sampleRegionPixels(await getActiveImageSampleBox(cdp), 9);
-    const cmpBtn2 = await getElementBox(cdp, 'button[title="按住查看原图，松开恢复效果图"]');
+    const cmpBtn2 = await getElementBox(cdp, '[data-testid="pm-hold-original"]');
     assert.ok(cmpBtn2, 'Compare hold button missing in Crop tab');
     await cdp.mouseMove(cmpBtn2.x + cmpBtn2.width / 2, cmpBtn2.y + cmpBtn2.height / 2, 0);
     await cdp.mouseDown(cmpBtn2.x + cmpBtn2.width / 2, cmpBtn2.y + cmpBtn2.height / 2, 'left');
@@ -1322,11 +1322,12 @@ async function runLiveE2E(opts) {
 
     let nonBlackAtMs = null;
     while (performance.now() - tSwitch < 500) {
-      const hasCanvas = await cdp.evaluate(`Boolean(document.querySelector('canvas'))`);
-      if (hasCanvas) {
-        const box = await getActiveImageSampleBox(cdp);
+      const box = await getActiveImageSampleBox(cdp, true);
+      if (box) {
         const s = await cdp.sampleRegionPixels(box, 5);
-        if (s.isNonBlack && (await readWorkingViewport(cdp)).ready) {
+        const current = await readWorkingViewport(cdp);
+        const file = current.source?.path?.split(/[\\/]/).pop();
+        if (s.isNonBlack && current.ready && file && targetPhotoBtn.title.startsWith(file)) {
           nonBlackAtMs = performance.now() - tSwitch;
           break;
         }

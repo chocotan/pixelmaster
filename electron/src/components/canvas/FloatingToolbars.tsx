@@ -156,6 +156,7 @@ export const BottomCompareButton: React.FC<BottomCompareButtonProps> = React.mem
             onHoldEnd();
           }
         }}
+        data-testid="pm-hold-original"
         title="按住查看原图，松开恢复效果图（快捷键 \\）"
         className={`h-8 min-w-[86px] px-3 rounded-lg border text-xs flex items-center justify-center gap-1.5 transition shadow-lg select-none ${
           compareMode === 'before'

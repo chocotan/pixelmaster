@@ -404,7 +404,11 @@ pub unsafe extern "C" fn pm_sdk_v1_default_recipe(
     }
 }
 
-/// Return SDK/runtime/model capabilities without starting a worker or loading models.
+fn supports_export_format(format: &str) -> bool {
+    matches!(format, "jpg" | "jpeg" | "png" | "tiff" | "tif")
+}
+
+/// Return C v1 capabilities without starting a worker or loading models.
 ///
 /// # Safety
 /// Handle must be live; out_json writable; calls on the handle serialized.
@@ -415,7 +419,17 @@ pub unsafe extern "C" fn pm_sdk_v1_capabilities(
 ) -> i32 {
     session_operation(handle, |handle| {
         clear_json_output(out_json)?;
-        json_output(&handle.session.capabilities(), out_json)
+        let mut caps = handle.session.capabilities();
+        caps.export_formats
+            .retain(|format| supports_export_format(format));
+        for backend in &mut caps.render_backends {
+            backend
+                .supported_scopes
+                .retain(|scope| !caps.hdr_export.supported_scopes.contains(scope));
+        }
+        caps.hdr_export.supported_scopes.clear();
+        caps.hdr_export.limitations = vec!["C ABI v1 supports SDR export only".into()];
+        json_output(&caps, out_json)
     })
 }
 
@@ -573,10 +587,7 @@ pub unsafe extern "C" fn pm_sdk_v1_export(
         if !(1..=100).contains(&options.quality) {
             return Err(Failure::invalid("export quality must be between 1 and 100"));
         }
-        if !matches!(
-            options.format.to_ascii_lowercase().as_str(),
-            "jpg" | "jpeg" | "png" | "tiff" | "tif"
-        ) {
+        if !supports_export_format(&options.format.to_ascii_lowercase()) {
             return Err(Failure::invalid("export format must be jpg, png, or tiff"));
         }
         let result = handle
