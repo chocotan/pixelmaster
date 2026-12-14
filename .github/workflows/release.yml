@@ -353,6 +353,46 @@ jobs:
           path: release-artifacts
           merge-multiple: true
 
+      - uses: actions/setup-python@v5
+        if: github.event_name != 'workflow_dispatch' || inputs.bundle_models
+        with:
+          python-version: "3.12"
+
+      - name: Package AI Creative & Depth addon models archive
+        if: github.event_name != 'workflow_dispatch' || inputs.bundle_models
+        env:
+          HF_TOKEN: ${{ secrets.HF_TOKEN }}
+          RELEASE_TAG: ${{ inputs.version || github.ref_name }}
+        run: |
+          python -m pip install --quiet --upgrade "huggingface_hub>=0.26"
+          python - <<'PY'
+          import os, pathlib, zipfile
+          from huggingface_hub import snapshot_download
+
+          stage = pathlib.Path("ai-creative-models")
+          patterns = [
+              "models/pretrained/inpaint/lama_fp32_512.onnx",
+              "models/pretrained/inpaint/sam2_hiera_tiny_encoder.onnx",
+              "models/pretrained/inpaint/sam2_hiera_tiny_decoder.onnx",
+              "models/pretrained/depth/depth_anything_v2_small.onnx",
+          ]
+          snapshot_download(
+              repo_id=os.environ["HF_MODEL_REPO"],
+              local_dir=str(stage),
+              allow_patterns=patterns,
+              token=os.environ.get("HF_TOKEN") or None,
+          )
+          ver = os.environ["RELEASE_TAG"].lstrip("v")
+          out_zip = pathlib.Path("release-artifacts") / f"PixelMaster-AI-Creative-Models-{ver}.zip"
+          with zipfile.ZipFile(out_zip, "w", compression=zipfile.ZIP_STORED) as zf:
+              for rel in patterns:
+                  src = stage / rel
+                  if not src.is_file():
+                      raise SystemExit(f"Missing AI Creative model: {rel}")
+                  zf.write(src, arcname=rel)
+          print(f"Created {out_zip} ({out_zip.stat().st_size / 1048576:.1f} MiB)")
+          PY
+
       - name: Generate SHA256SUMS.txt
         working-directory: release-artifacts
         run: |

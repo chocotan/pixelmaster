@@ -22,13 +22,9 @@
     "appId": "studio.pixelmaster.app",
     "productName": "PixelMaster Studio",
     "asar": true,
-    "asarUnpack": [
-      "native/**"
-    ],
     "files": [
       "dist/**/*",
       "dist-electron/**/*",
-      "native/**/*",
       "package.json"
     ],
     "extraResources": [
@@ -72,6 +68,9 @@
       ],
       "artifactName": "PixelMaster-${version}-linux-${arch}.${ext}"
     },
+    "deb": {
+      "compression": "gz"
+    },
     "mac": {
       "category": "public.app-category.photography",
       "target": [
@@ -79,6 +78,10 @@
         "zip"
       ],
       "artifactName": "PixelMaster-${version}-macos-${arch}.${ext}"
+    },
+    "dmg": {
+      "format": "UDZO",
+      "writeUpdateInfo": false
     },
     "win": {
       "target": [
@@ -99,7 +102,8 @@
     },
     "nsis": {
       "oneClick": false,
-      "allowToChangeInstallationDirectory": true
+      "allowToChangeInstallationDirectory": true,
+      "differentialPackage": false
     }
   },
   "dependencies": {
