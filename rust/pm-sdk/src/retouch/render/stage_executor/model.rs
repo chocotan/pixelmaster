@@ -37,7 +37,7 @@ impl ModelRuntime {
             verified_peak_workspace_bytes: Some(workspace_bytes),
             fallback_workspace_bytes: 96 * 1024 * 1024,
             adds_model_session: false,
-            allow_cpu_fallback: false,
+            allow_cpu_fallback: cfg!(windows),
             label: format!("fg-ws:{}", preset.key()),
         }) {
             GpuAdmissionDecision::Granted { reservation_id } => {
@@ -91,6 +91,20 @@ impl ModelRuntime {
             preset.key(),
             0.2 + (stage.exec_pos as f32 / COUNT as f32) * 0.7,
         );
+        let model = self.acquire_for(session, frame, stage, self.cpu)?;
+        session.diagnostics.detailed.ort_load_ms += started.elapsed().as_secs_f64() * 1000.0;
+        Ok(model)
+    }
+
+    fn acquire_for(
+        &self,
+        session: &mut Session,
+        frame: &FrameExchange<'_>,
+        stage: &StageExchange,
+        use_cpu: bool,
+    ) -> Result<AcquiredModel> {
+        let i = stage.index();
+        let preset = stage.spec.preset;
         let dir = frame
             .request
             .dir
@@ -104,18 +118,7 @@ impl ModelRuntime {
         } else {
             "single_pass"
         };
-        let preferred_ep = if self.cpu {
-            "cpu"
-        } else {
-            #[cfg(target_os = "macos")]
-            {
-                "coreml"
-            }
-            #[cfg(not(target_os = "macos"))]
-            {
-                "cuda"
-            }
-        };
+        let preferred_ep = crate::retouch::model_pool::preferred_provider(use_cpu);
         let key = RetouchModelKey::build_with_contract(
             preset.key(),
             model_sha,
@@ -125,7 +128,6 @@ impl ModelRuntime {
             tiling,
             true,
         );
-        let mut fallback = false;
         let (slot, slot_lease, workspace, cpu) = match session.retouch_pool.acquire_or_begin_load_checked(
             &key,
             Arc::clone(&session.retouch.models[i]),
@@ -133,7 +135,10 @@ impl ModelRuntime {
             &|| session.cancel.check(),
         )? {
             AcquireSlotOutcome::Hit { slot, lease, .. } => {
-                if self.cpu {
+                let on_cpu = use_cpu || (cfg!(windows) && slot.lock()
+                    .map_err(|_| anyhow::anyhow!("retouch model lock poisoned"))?
+                    .as_ref().is_some_and(|m| m.execution_provider() == Some(pm_ai::retouch_endpoint::RetouchExecutionProvider::Cpu)));
+                if on_cpu {
                     (slot, lease, None, true)
                 } else {
                     let (mut rejected, mut workspace) =
@@ -144,13 +149,16 @@ impl ModelRuntime {
                     }
                     if rejected {
                         drop(lease);
+                        if cfg!(windows) {
+                            return self.acquire_for(session, frame, stage, true);
+                        }
                         bail!("GPU VRAM workspace exhausted for pooled retouch stage '{}' after LRU eviction", preset.key());
                     }
                     (slot, lease, workspace, false)
                 }
             }
             AcquireSlotOutcome::LoadOwner(ticket) => {
-                let admission = if !self.cpu {
+                let admission = if !use_cpu {
                     Some(ticket.reserve_gpu_slot(&GpuReservationRequest {
                         consumer: GpuConsumerKind::ModelLoad,
                         priority: GpuPriority::Foreground,
@@ -160,7 +168,7 @@ impl ModelRuntime {
                         ),
                         fallback_workspace_bytes: 96 * 1024 * 1024,
                         adds_model_session: true,
-                        allow_cpu_fallback: false,
+                        allow_cpu_fallback: cfg!(windows),
                         label: format!("fg:{}", preset.key()),
                     }))
                 } else {
@@ -172,6 +180,9 @@ impl ModelRuntime {
                         | GpuAdmissionDecision::Rejected { reason },
                     ) => {
                         ticket.cancel();
+                        if cfg!(windows) {
+                            return self.acquire_for(session, frame, stage, true);
+                        }
                         bail!("GPU VRAM budget rejected retouch stage '{}' (CPU fallback disabled): {}", preset.key(), reason);
                     }
                     decision => {
@@ -197,6 +208,10 @@ impl ModelRuntime {
                                 .with_context(|| format!("load retouch model {}", preset.key()))?;
                                 model.set_cache_dir(session.config.cache_dir.clone());
                                 model.set_cache_store(session.cache_hub.store().cloned());
+                                #[cfg(windows)]
+                                if !cpu {
+                                    model.initialize_session()?;
+                                }
                                 *guard = Some(model);
                             }
                             Ok(guard.as_ref().is_some_and(|m| {
@@ -206,10 +221,9 @@ impl ModelRuntime {
                         })();
                         match load {
                             Ok(actual_cpu) => {
-                                fallback = !cpu && actual_cpu;
                                 let lease =
                                     ticket.finish_running(resident_bytes, cpu || actual_cpu);
-                                (slot, lease, workspace, cpu || actual_cpu)
+                                (slot, lease, workspace.filter(|_| !actual_cpu), cpu || actual_cpu)
                             }
                             Err(error) => {
                                 ticket.cancel();
@@ -221,14 +235,13 @@ impl ModelRuntime {
             }
         };
         session.retouch.models[i] = Arc::clone(&slot);
-        session.diagnostics.detailed.ort_load_ms += started.elapsed().as_secs_f64() * 1000.0;
         Ok(AcquiredModel {
             slot,
             key,
             _slot_lease: slot_lease,
             _workspace: workspace,
             cpu,
-            fallback,
+            fallback: !self.cpu && cpu,
         })
     }
 }

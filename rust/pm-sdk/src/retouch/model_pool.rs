@@ -15,6 +15,18 @@ pub(crate) type RetouchModelKey = model_manager::ModelKey;
 pub(crate) type AcquireSlotOutcome = model_manager::AcquireSlotOutcome<RetouchEndpointModel>;
 pub(crate) type PoolSlotLease = model_manager::PoolSlotLease<RetouchEndpointModel>;
 
+pub(super) fn preferred_provider(cpu: bool) -> &'static str {
+    if cpu {
+        "cpu"
+    } else if cfg!(windows) {
+        "auto"
+    } else if cfg!(target_os = "macos") {
+        "coreml"
+    } else {
+        "cuda"
+    }
+}
+
 impl ManagedModel for RetouchEndpointModel {
     const RECLAIM_HOOK_ID: &'static str = "retouch_model_pool";
 
@@ -239,7 +251,7 @@ impl Session {
                         preset.key(),
                         model_sha,
                         ext_sha,
-                        if use_cpu { "cpu" } else { "cuda" },
+                        preferred_provider(use_cpu),
                         &device_uuid,
                         tiling,
                         true,

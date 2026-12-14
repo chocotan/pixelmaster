@@ -264,7 +264,7 @@ impl AnalysisModelKind {
         };
         let builder = crate::session::apply_shared_session_options(
             Session::builder()?,
-            ep != "cpu",
+            Some(&provider),
         )?
             .with_no_environment_execution_providers()
             .map_err(|e| anyhow::anyhow!("{e:?}"))?

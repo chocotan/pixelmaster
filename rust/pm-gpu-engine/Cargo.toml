@@ -13,8 +13,11 @@ pollster = "0.4"
 sha2 = "0.10"
 wgpu = "24"
 
-[target.'cfg(target_os = "linux")'.dependencies]
+[target.'cfg(any(target_os = "linux", windows))'.dependencies]
 ash = "0.38"
+libloading = "0.8"
+
+[target.'cfg(target_os = "linux")'.dependencies]
 libc = "0.2"
 
 [dev-dependencies]

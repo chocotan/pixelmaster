@@ -356,20 +356,9 @@ impl Session {
         };
         let gpu_coord = self.cache_hub.gpu_coordinator();
         let provider_id = gpu_coord.device_key().canonical_uuid_or_key();
-        let ep_id = if self.config.backend == crate::config::Backend::Cpu
-            || std::env::var_os("PM_AI_CPU").is_some()
-        {
-            "cpu"
-        } else {
-            #[cfg(target_os = "macos")]
-            {
-                "coreml"
-            }
-            #[cfg(not(target_os = "macos"))]
-            {
-                "cuda"
-            }
-        };
+        let ep_id = crate::retouch::model_pool::preferred_provider(
+            self.config.backend == crate::config::Backend::Cpu || pm_ai::session::pm_ai_cpu_enabled(),
+        );
         // The persisted delta is already zone-refined. Distinct stages may share
         // a preset and ROI, but only the raw inference result is interchangeable.
         let execution_contract = compute_execution_contract_digest(

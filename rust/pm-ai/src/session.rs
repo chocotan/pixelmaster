@@ -27,19 +27,24 @@ pub fn render_cuda_device(identity: &pm_render_contract::GpuIdentity) -> Result<
         || !(identity.device_vendor.eq_ignore_ascii_case("0x10de") || identity.name.to_ascii_lowercase().contains("nvidia")) {
         return Ok(None);
     }
-    if cfg!(target_os = "windows") {
-        eprintln!("[pm-ai] Windows cannot verify renderer/CUDA UUIDs; skipping CUDA for {}", identity.name);
-        return Ok(None);
-    }
-    #[cfg(all(target_os = "linux", feature = "wgpu-backend"))]
+    #[cfg(all(any(target_os = "linux", windows), feature = "wgpu-backend"))]
     {
         let explicit = std::env::var("PM_CUDA_DEVICE_ID").ok()
             .map(|value| value.trim().parse::<i32>().context("invalid PM_CUDA_DEVICE_ID"))
             .transpose()?;
-        let visible = pm_gpu_engine::device_identity::cuda_visible_uuids()?;
-        pm_gpu_engine::device_identity::cuda_ordinal_for_uuid(&identity.uuid, &visible, explicit).map(Some)
+        use pm_gpu_engine::device_identity::{cuda_ordinal_for_uuid, cuda_visible_uuids};
+        match cuda_visible_uuids().and_then(|ids| cuda_ordinal_for_uuid(&identity.uuid, &ids, explicit)) {
+            Ok(ordinal) => Ok(Some(ordinal)),
+            Err(error) if cfg!(windows) && explicit.is_none() => {
+                eprintln!("[pm-ai] skipping CUDA for {}: {error:#}", identity.name);
+                Ok(None)
+            }
+            Err(error) => Err(error),
+        }
     }
-    #[cfg(not(all(target_os = "linux", feature = "wgpu-backend")))]
+    #[cfg(all(windows, not(feature = "wgpu-backend")))]
+    { Ok(None) }
+    #[cfg(not(any(windows, all(target_os = "linux", feature = "wgpu-backend"))))]
     anyhow::bail!("verified renderer/CUDA physical UUID mapping is unavailable on this backend")
 }
 
@@ -78,9 +83,7 @@ pub(crate) fn cuda_device_id() -> Option<i32> {
     Some(0)
 }
 
-/// Active CUDA device ordinal resolved from pinned render adapter, `PM_CUDA_DEVICE_ID`,
-/// or `PM_GPU_INDEX` (returns `None` when `CUDA_VISIBLE_DEVICES` disables CUDA or a
-/// non-NVIDIA render adapter was configured).
+/// On Windows, CUDA requires a pinned render adapter. Never infer a CUDA ordinal from wgpu.
 pub fn active_cuda_device_id() -> Option<i32> {
     cuda_device_id()
 }
@@ -420,9 +423,15 @@ pub(crate) fn session_cuda_shrink_device(session: &Session) -> Option<i32> {
 
 pub(crate) fn apply_shared_session_options(
     builder: ort::session::builder::SessionBuilder,
-    use_cuda: bool,
+    provider: Option<&ort::ep::ExecutionProviderDispatch>,
 ) -> Result<ort::session::builder::SessionBuilder> {
-    if use_cuda {
+    #[cfg(windows)]
+    if provider.is_some_and(|ep| ep.downcast_ref::<ort::ep::DirectML>().is_some()) {
+        return builder.with_memory_pattern(false)
+            .and_then(|b| b.with_parallel_execution(false))
+            .map_err(|e| anyhow::anyhow!("ORT DirectML options: {e:?}"));
+    }
+    if provider.is_some_and(|ep| ep.downcast_ref::<ort::ep::CUDA>().is_some()) {
         if let Some(dev) = configured_cuda_device_id() {
             if ensure_shared_cuda_env_allocator(dev) {
                 return builder
@@ -574,10 +583,10 @@ fn build_session_with_provider(
     ep: Option<ort::execution_providers::ExecutionProviderDispatch>,
     verified_bytes: Option<&[u8]>,
 ) -> Result<Session> {
-    let is_gpu = ep.is_some();
+    let is_gpu = ep.as_ref().is_some_and(|p| p.downcast_ref::<ort::ep::CPU>().is_none());
     let builder = apply_shared_session_options(
         Session::builder().map_err(|e| anyhow::anyhow!("{e:?}"))?,
-        is_gpu,
+        ep.as_ref(),
     )?;
     let builder = if let Some(provider) = ep {
         builder

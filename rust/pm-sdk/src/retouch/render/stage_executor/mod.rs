@@ -260,14 +260,10 @@ fn finish_records(session: &mut Session, primary: Option<String>, fallbacks: u32
     if let Some(provider) = primary {
         session.diagnostics.timings.provider = Some(provider);
     } else if session.diagnostics.timings.provider.is_none() {
-        if session.config.backend == crate::config::Backend::Cpu {
-            session.diagnostics.timings.provider = Some("Cpu".into());
-        } else if session
-            .diagnostics.stages
-            .iter()
-            .any(|r| !matches!(r.execution_provider.as_str(), "Identity" | "None"))
+        if fallbacks > 0 || session.config.backend == crate::config::Backend::Cpu
+            || pm_ai::session::pm_ai_cpu_enabled()
         {
-            session.diagnostics.timings.provider = Some("Cuda".into());
+            session.diagnostics.timings.provider = Some("Cpu".into());
         }
     }
     session

@@ -1452,6 +1452,7 @@ dependencies = [
  "bytemuck",
  "half",
  "libc",
+ "libloading 0.8.9",
  "naga",
  "pm-cache",
  "pm-render-contract",

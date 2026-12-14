@@ -319,7 +319,7 @@ fn retouch_session_builder_with_ep(
     let provider = ep.unwrap_or_else(|| ort::ep::CPU::default().build().error_on_failure());
     let builder = crate::session::apply_shared_session_options(
         Session::builder().map_err(|e| anyhow::anyhow!("ORT builder: {e:?}"))?,
-        is_gpu,
+        Some(&provider),
     )?
         .with_no_environment_execution_providers()
         .map_err(|e| anyhow::anyhow!("disable global GPU providers: {e:?}"))?
@@ -396,8 +396,8 @@ impl RetouchEndpointModel {
         Ok(sha256)
     }
 
-    /// Prefer CUDA device 0, falling back to CPU if CUDA session creation fails.
-    /// Honors the shared PM_AI_CPU override (any set value). Uses the library
+    /// Try the platform accelerators in order; Windows Auto can fall back to CPU at initialization.
+    /// Honors the shared PM_AI_CPU override. Uses the library
     /// selected by configure_ort_library / ORT_DYLIB_PATH through ensure_ort_dylib.
     /// CUDA: FP32 (TF32 disabled), heuristic cuDNN, 32 MiB search workspace,
     /// arena extended only as requested. CUDA's own allocations
@@ -528,7 +528,12 @@ impl RetouchEndpointModel {
     pub fn preset(&self) -> RetouchPreset { self.preset }
     pub fn model_path(&self) -> &Path { &self.paths.model }
     pub fn session_loaded(&self) -> bool { self.session.is_some() }
-    /// None until the first nonzero inference initializes a session.
+    /// Resolve Windows Auto before the model pool commits its GPU reservation.
+    #[cfg(windows)]
+    pub fn initialize_session(&mut self) -> Result<()> {
+        self.session().map(|_| ())
+    }
+    /// None until the session is initialized.
     pub fn execution_provider(&self) -> Option<RetouchExecutionProvider> { self.execution_provider }
     /// True when CUDA acceleration is configured and CPU fallback has not been forced.
     pub fn prefers_cuda(&self) -> bool {
@@ -760,13 +765,13 @@ impl RetouchEndpointModel {
                                 break;
                             }
                             Err(error) => {
-                                last_err = Some(format!("{error:#}"));
+                                last_err = Some(format!("{}: {error:#}", kind.label()));
                             }
                         }
                     }
                     self.cuda_fallback_reason = last_err;
                     if let Some(reason) = &self.cuda_fallback_reason {
-                        if had_accelerated_provider && self.session.is_none() {
+                        if !cfg!(windows) && had_accelerated_provider && self.session.is_none() {
                             anyhow::bail!(
                                 "retouch {} GPU session init failed (CPU fallback disabled): {reason}",
                                 self.preset.key()

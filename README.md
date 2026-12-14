@@ -117,7 +117,7 @@
 | **Linux (x64)** | Vulkan 渲染、桌面端及 SDK 已实际验证，按下文构建 |
 | **macOS / Windows** | 待验证，不作为本轮交付阻塞，不声称已通过 |
 
-> Linux 默认使用 wgpu/Vulkan 渲染，需要可用的 Vulkan 设备。Linux 桌面端推理默认 Auto，受物理设备校验和资源预算限制。设置 `PM_AI_CPU=1` 可使用 CPU 推理。Windows 桌面端、独立 SDK 和 CLI 默认使用 CPU 推理。
+> 桌面端 AI 推理默认 Auto。Windows 优先尝试与渲染显卡匹配的 CUDA，再尝试当前 ONNX Runtime 支持的 DirectML；加速后端均无法初始化时使用 CPU。CUDA 需要兼容的驱动、CUDA 和 cuDNN 运行库，无需设置 `PM_CUDA_DEVICE_ID`。`PM_AI_CPU=1` 可强制使用 CPU 推理，不改变图像渲染后端。独立 SDK 和 CLI 默认使用 CPU 推理。Linux 默认使用 wgpu/Vulkan 渲染，需要可用的 Vulkan 设备。
 
 ---
 

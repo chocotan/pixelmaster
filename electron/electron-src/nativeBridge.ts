@@ -314,8 +314,6 @@ function loadNativeAddon(): NativeAddon {
 }
 
 function configureRuntimeEnv() {
-  // Windows lacks renderer/CUDA UUID matching. Cover both bridge slots and models that read the env directly.
-  if (process.platform === 'win32') process.env.PM_AI_CPU ??= '1';
   const roots = [
     ...(process.resourcesPath ? [process.resourcesPath] : []),
     process.cwd(),
