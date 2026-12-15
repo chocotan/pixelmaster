@@ -511,7 +511,7 @@ impl Masks {
         changed
     }
 
-    fn cancel(&mut self) {
+    pub(crate) fn cancel(&mut self) {
         self.drag = None;
         self.pick = None;
         self.hovering_handle = false;

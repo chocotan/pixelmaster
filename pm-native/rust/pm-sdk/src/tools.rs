@@ -452,9 +452,7 @@ impl Session {
                     self.doc.last_crop = Some(c);
                 }
                 let (cw, ch) = self.cropped_source_dimensions(crop)?;
-                for dab in &dabs {
-                    self.tools.liquify.apply_dab(cw, ch, dab);
-                }
+                self.tools.liquify.apply_dabs(cw, ch, &dabs);
             }
             Cmd::SetPinEdges { pin_edges } => self.tools.liquify.set_pin_edges(pin_edges),
             Cmd::SetCompare { held } => self.tools.liquify.set_compare(held),

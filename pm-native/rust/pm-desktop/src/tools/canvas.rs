@@ -2,23 +2,24 @@ use super::{
     overlay::{self, SOURCE},
     Action, Blend, LiquifyDab, Mode, RepairMode, RepairStroke, Sample, Tool, Tools,
 };
-use crate::style::ACCENT;
+use crate::{layout::CanvasControls, stroke_preview::LiveStroke, style::ACCENT};
 use egui::{self, Color32, Painter, Pos2, Rect, Vec2};
 
-#[derive(Default)]
 pub(super) struct Drag {
     points: Vec<[f32; 2]>,
     offset: Option<Vec2>,
     radius: f32,
     dabs: Vec<LiquifyDab>,
     last_tick: f64,
+    preview: LiveStroke,
+    feather: f32,
 }
 
 impl Drag {
     fn update(
         &mut self,
         point: Vec2,
-        size: Vec2,
+        rect: Rect,
         radius: f32,
         dab: Option<LiquifyDab>,
         time: f64,
@@ -26,10 +27,18 @@ impl Drag {
     ) {
         let last = self.points.last().map(Vec2::from);
         let delta = point - last.unwrap_or(point);
-        let distance = (delta * size).length();
+        let distance = (delta * rect.size()).length();
         let step = (radius * 0.15).max(0.5);
         let moved = distance >= step || (released && distance > 0.0);
         if last.is_none() || moved {
+            if let Some(prev) = last {
+                self.preview.stamp_segment(
+                    rect.lerp_inside(prev),
+                    rect.lerp_inside(point),
+                    radius,
+                    self.feather,
+                );
+            }
             self.points.push(point.into());
         }
         let Some(mut dab) = dab else { return };
@@ -61,21 +70,6 @@ impl Drag {
             }
         }
         self.last_tick = time;
-    }
-
-    fn paint(&self, painter: &Painter, rect: Rect, radius: f32, color: Color32) {
-        let path: Vec<_> = self
-            .points
-            .iter()
-            .map(|p| rect.lerp_inside(p.into()))
-            .collect();
-        let tint = color.gamma_multiply(0.32);
-        if let Some(&first) = path.first() {
-            painter.circle_filled(first, radius, tint);
-            if path.len() > 1 {
-                painter.line(path, (radius * 2.0, tint));
-            }
-        }
     }
 }
 
@@ -165,7 +159,7 @@ impl Tools {
             overlay::mesh(&painter, rect, self.warp.as_ref());
         }
         let ctx = &response.ctx;
-        let (press, released, down, alt, time, cancel, pos) = ctx.input(|i| {
+        let (press, released, down, alt, time, cancel, pos, hover) = ctx.input(|i| {
             let p = &i.pointer;
             let press = i.events.iter().find_map(|event| match event {
                 egui::Event::PointerButton {
@@ -184,16 +178,20 @@ impl Tools {
                 i.time,
                 i.key_pressed(egui::Key::Escape) || !i.focused,
                 crate::widgets::gesture_position(i),
+                p.hover_pos(),
             )
         });
-        if cancel || response.secondary_clicked() || (self.drag.is_some() && !down && !released) {
-            if self.drag.take().is_some() || self.picking {
-                self.message = "";
+        let cancel = cancel || response.secondary_clicked();
+        if cancel || (self.drag.is_some() && !down && !released) {
+            if self.drag.is_some() || self.picking {
                 ctx.request_repaint();
             }
-            self.picking = false;
-            return None;
+            self.cancel_stroke();
+        } else if busy {
+            self.drag = None;
         }
+        let controls = CanvasControls::new(response.rect, false);
+        let on_photo = |p: Pos2| visible.contains(p) && !controls.contains(p);
         let uv = |p: Pos2| (p - rect.min) / rect.size();
         let alt = press.map_or(alt, |(_, key)| key);
         let radius = self.screen_radius(tool);
@@ -215,17 +213,21 @@ impl Tools {
         if picking {
             color = SOURCE;
         }
-        // egui does not report a drag when press and release arrive in one frame.
+        // The egui hover flag is derived from the previous pass's widget layout.
+        // After entering a tool or returning from a system grab, also hit-test the
+        // current canvas layer. A press on a control or another layer is never ours.
+        let over_image = ctx.rect_contains_pointer(response.layer_id, visible);
         if !busy
+            && !cancel
             && (response.is_pointer_button_down_on()
                 || response.clicked_by(egui::PointerButton::Primary)
-                || (released && response.hovered() && self.drag.is_none()))
+                || (over_image && !ctx.is_using_pointer()))
         {
-            if let Some((origin, _)) = press.filter(|(p, _)| {
-                visible.contains(*p)
-                    && !crate::layout::CanvasControls::new(response.rect, false).contains(*p)
-            }) {
+            if let Some((origin, _)) = press
+                .filter(|(p, _)| on_photo(*p) && ctx.layer_id_at(*p) == Some(response.layer_id))
+            {
                 let start = uv(origin);
+                let offset = sample.and_then(|s| s.offset.or_else(|| s.source.map(|p| p - start)));
                 if picking {
                     if let Some(s) = self.sample(tool) {
                         *s = Sample {
@@ -236,28 +238,48 @@ impl Tools {
                     self.picking = false;
                     self.message = "";
                     ctx.request_repaint();
-                    return None;
-                }
-                let offset = sample.and_then(|s| s.offset.or_else(|| s.source.map(|p| p - start)));
-                if offset.is_some_and(|o| !inside(start + o)) {
+                } else if offset.is_some_and(|o| !inside(start + o)) {
                     self.message = "取样点在照片外";
                     ctx.request_repaint();
-                    return None;
+                } else {
+                    let (tint, feather, opacity) = if tool == Tool::Liquify {
+                        (color, 0., 1.)
+                    } else {
+                        (
+                            ACCENT,
+                            0.85 * (1. - self.hardness / 100.),
+                            self.opacity / 100.,
+                        )
+                    };
+                    let mut drag = Drag {
+                        points: Vec::new(),
+                        offset,
+                        radius: norm_radius,
+                        dabs: Vec::new(),
+                        last_tick: 0.,
+                        preview: LiveStroke::tinted(
+                            ctx,
+                            visible,
+                            origin,
+                            radius,
+                            feather,
+                            [tint.r(), tint.g(), tint.b()],
+                            82. * opacity,
+                        ),
+                        feather,
+                    };
+                    drag.update(start, rect, radius, dab.clone(), time, false);
+                    self.drag = Some(drag);
                 }
-                let mut drag = Drag {
-                    offset,
-                    radius: norm_radius,
-                    ..Drag::default()
-                };
-                drag.update(start, rect.size(), radius, dab.clone(), time, false);
-                self.drag = Some(drag);
             }
         }
-        if busy {
-            self.drag = None;
-        }
-        let cursor =
-            pos.filter(|p| visible.contains(*p) && (response.hovered() || self.drag.is_some()));
+        // The release position terminates the stroke; a later motion in this same
+        // frame must still move the brush cursor, even without a new pointer event.
+        let cursor = hover.filter(|p| {
+            on_photo(*p)
+                && over_image
+                && (self.drag.is_some() || response.hovered() || !ctx.is_using_pointer())
+        });
         let offset = self
             .drag
             .as_ref()
@@ -286,7 +308,9 @@ impl Tools {
             }
         }
         if let Some(drag) = &mut self.drag {
-            if let Some(p) = cursor.filter(|_| valid) {
+            if let Some(p) =
+                pos.filter(|p| on_photo(*p) && drag.offset.is_none_or(|o| inside(uv(*p) + o)))
+            {
                 if dab.as_ref().is_some_and(|d| {
                     !matches!(
                         d.mode,
@@ -295,7 +319,7 @@ impl Tools {
                 }) {
                     ctx.request_repaint_after_secs(0.03);
                 }
-                drag.update(uv(p), rect.size(), radius, dab, time, released);
+                drag.update(uv(p), rect, radius, dab, time, released);
             }
             if self.guides {
                 if let Some(offset) = drag.offset {
@@ -312,15 +336,12 @@ impl Tools {
                     ));
                 }
             }
-            let tint = if tool == Tool::Liquify { color } else { ACCENT };
-            drag.paint(&painter, rect, radius, tint);
-            if released {
-                ctx.request_repaint();
-                return self.finish(tool);
-            }
+            drag.preview.paint(&painter);
         }
         if let Some(p) = cursor {
-            ctx.set_cursor_icon(if valid {
+            ctx.set_cursor_icon(if busy {
+                egui::CursorIcon::Wait
+            } else if valid {
                 egui::CursorIcon::None
             } else {
                 egui::CursorIcon::NotAllowed
@@ -341,6 +362,10 @@ impl Tools {
                 mode,
                 alt,
             );
+        }
+        if released && self.drag.is_some() {
+            ctx.request_repaint();
+            return self.finish(tool);
         }
         None
     }

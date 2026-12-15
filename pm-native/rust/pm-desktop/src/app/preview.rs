@@ -13,6 +13,7 @@ impl PhotoSession {
 
     fn advance_analysis(&mut self, id: u64) {
         self.analysis_rev = id;
+        self.canvas.invalidate_comparison();
         self.overlay_rev += 1;
         self.overlay_fingerprint = None;
         self.overlay_cache.clear();
@@ -37,6 +38,34 @@ impl PhotoSession {
 }
 
 impl Desktop {
+    pub(super) fn restore_comparison(&mut self) {
+        let e = &mut self.editor;
+        if e.restore_tools || e.tool_pending || e.activity.is_composing() {
+            return;
+        }
+        let target = e.target();
+        if !e
+            .canvas
+            .displayed
+            .is_some_and(|shown| shown.original != target.original)
+        {
+            return;
+        }
+        let start = *e.changed_at.get_or_insert_with(Instant::now);
+        if e.failed == Some(target) || !e.canvas.restore_comparison(target) {
+            return;
+        }
+        e.changed_at = None;
+        e.sdk_ms = 0.;
+        self.presented = Some((target.source, target.edit, start));
+        if self.display.trace {
+            eprintln!(
+                "[compare] source={} edit={} original={} path=texture",
+                target.source, target.edit, target.original
+            );
+        }
+    }
+
     pub(super) fn direct_preview(&mut self) {
         let e = &mut self.editor;
         if e.activity.is_composing() {

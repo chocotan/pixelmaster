@@ -68,6 +68,9 @@ impl Desktop {
         }
         if let Some(tool) = self.editor.activity.manual() {
             self.manual_panel(ctx, tool);
+            if self.editor.activity.manual() != Some(tool) {
+                ctx.request_repaint();
+            }
         }
         if self.workspace.inspector != InspectorTab::Adjust
             || self.editor.adjustment != Adjustment::Global
@@ -134,6 +137,7 @@ impl Desktop {
                     || self.editor.canvas.original
                     || space;
                 let view = self.editor.canvas.interact(ui, allow_pan);
+                self.restore_comparison();
                 self.direct_preview();
                 if let Some(bins) = self.display.histogram(
                     ctx,
@@ -174,14 +178,22 @@ impl Desktop {
                         && !space
                         && !e.before
                         && !e.canvas.original;
-                    if (!allow_pan || local_guides)
+                    if let Some(tool) = manual {
+                        // A captured stroke still needs its release when the pointer crosses
+                        // a floating control. Only a press inside the image can start one.
+                        if allow_pan || panning || e.canvas.split || e.failed.is_some() {
+                            e.tools.cancel_stroke();
+                        } else {
+                            action = e.tools.canvas(&response, &painter, rect, tool, busy);
+                        }
+                    } else if (!allow_pan || local_guides)
                         && !panning
                         && !e.canvas.split
                         && e.failed.is_none()
-                        && (!busy || manual.is_some())
+                        && !busy
                         && (!over_controls || response.dragged() || response.drag_stopped())
                     {
-                        action = e.handle_canvas(
+                        e.handle_canvas(
                             &response,
                             &painter,
                             rect,
@@ -190,6 +202,8 @@ impl Desktop {
                             &mut self.error,
                         );
                     }
+                } else if manual.is_some() {
+                    self.editor.tools.cancel_stroke();
                 }
             });
         if self.editor.gesture && !ctx.input(|i| i.pointer.primary_down()) {
@@ -197,6 +211,7 @@ impl Desktop {
         }
         if let Some(tool) = open {
             self.activate_tool(tool);
+            ctx.request_repaint();
         }
         if let Some(action) = action {
             self.tool(action);
@@ -216,9 +231,9 @@ impl PhotoSession {
         photo: &mut PhotoEntry,
         worker: &Worker,
         error: &mut Option<String>,
-    ) -> Option<tools::Action> {
-        match (self.activity.manual(), self.adjustment) {
-            (None, Adjustment::Local) => {
+    ) {
+        match self.adjustment {
+            Adjustment::Local => {
                 if let Some(info) = &self.info {
                     let size = pm_engine::crop::SourceSize {
                         width: info.width,
@@ -234,11 +249,7 @@ impl PhotoSession {
                     }
                 }
             }
-            (Some(tool), _) => {
-                let busy = self.tool_pending || self.restore_tools;
-                return self.tools.canvas(response, painter, rect, tool, busy);
-            }
-            (None, Adjustment::Global) if self.picking_color => {
+            Adjustment::Global if self.picking_color => {
                 if response.hovered() {
                     response.ctx.set_cursor_icon(egui::CursorIcon::Crosshair);
                 }
@@ -255,6 +266,5 @@ impl PhotoSession {
             }
             _ => (),
         }
-        None
     }
 }

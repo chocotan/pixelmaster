@@ -87,6 +87,13 @@ struct FieldSnapshot {
     has_freeze: bool,
 }
 
+/// Transient base for one continuous freeze or thaw pass, never saved in history.
+#[derive(Clone, Debug, Default)]
+struct MaskStroke {
+    mode: Option<LiquifyBrushMode>,
+    base: Vec<f32>,
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct LiquifyState {
     width: u32,
@@ -105,6 +112,7 @@ pub struct LiquifyState {
     redo_stack: Vec<FieldSnapshot>,
     session_snapshot: Option<FieldSnapshot>,
     session_undo_base: Option<usize>,
+    mask_stroke: Option<MaskStroke>,
     compare_held: bool,
 }
 
@@ -126,6 +134,7 @@ impl LiquifyState {
         self.redo_stack.clear();
         self.session_snapshot = None;
         self.session_undo_base = None;
+        self.mask_stroke = None;
         self.compare_held = false;
     }
 
@@ -177,6 +186,7 @@ impl LiquifyState {
             self.redo_stack.clear();
             self.session_snapshot = None;
             self.session_undo_base = None;
+            self.mask_stroke = None;
             self.revision = self.revision.wrapping_add(1);
         } else {
             self.reset_for_source(source_w, source_h);
@@ -249,6 +259,7 @@ impl LiquifyState {
     }
 
     fn restore(&mut self, snap: FieldSnapshot) {
+        self.mask_stroke = None;
         self.dx = snap.dx;
         self.dy = snap.dy;
         self.freeze = snap.freeze;
@@ -259,6 +270,7 @@ impl LiquifyState {
     }
 
     pub fn begin_session(&mut self, source_w: u32, source_h: u32) {
+        self.mask_stroke = None;
         self.set_compare(false);
         self.ensure_initialized(source_w, source_h);
         if self.session_snapshot.is_none() {
@@ -268,6 +280,7 @@ impl LiquifyState {
     }
 
     pub fn commit_session(&mut self) {
+        self.mask_stroke = None;
         self.set_compare(false);
         let base = self.session_undo_base.take().unwrap_or(self.undo_stack.len());
         if let Some(snap) = self.session_snapshot.take() {
@@ -289,6 +302,7 @@ impl LiquifyState {
     }
 
     pub fn cancel_session(&mut self) -> bool {
+        self.mask_stroke = None;
         self.set_compare(false);
         let base = self.session_undo_base.take();
         if let Some(snap) = self.session_snapshot.take() {
@@ -305,6 +319,7 @@ impl LiquifyState {
 
     pub fn begin_stroke(&mut self, source_w: u32, source_h: u32) {
         self.ensure_initialized(source_w, source_h);
+        self.mask_stroke = Some(MaskStroke::default());
         let snap = self.snapshot();
         if self.undo_stack.len() >= MAX_HISTORY {
             self.undo_stack.remove(0);
@@ -334,6 +349,7 @@ impl LiquifyState {
     }
 
     pub fn clear(&mut self) {
+        self.mask_stroke = None;
         if self.width == 0 || self.height == 0 {
             return;
         }
@@ -362,6 +378,7 @@ impl LiquifyState {
 
     /// Clear only the freeze mask while keeping the accumulated warp displacement intact.
     pub fn clear_freeze(&mut self) {
+        self.mask_stroke = None;
         if !self.has_freeze || self.width == 0 || self.height == 0 {
             return;
         }
@@ -379,6 +396,7 @@ impl LiquifyState {
     /// Invert the freeze mask (`frozen <-> movable`).
     pub fn invert_freeze(&mut self, source_w: u32, source_h: u32) {
         self.ensure_initialized(source_w, source_h);
+        self.mask_stroke = None;
         let snap = self.snapshot();
         if self.undo_stack.len() >= MAX_HISTORY {
             self.undo_stack.remove(0);
@@ -394,6 +412,7 @@ impl LiquifyState {
 
     /// Uniformly scale the accumulated manual liquify displacement (`0.0` = reset, `1.0` = unchanged).
     pub fn scale_warp(&mut self, factor: f32) {
+        self.mask_stroke = None;
         if !self.dirty || self.width == 0 || self.height == 0 {
             return;
         }
@@ -447,6 +466,7 @@ impl LiquifyState {
             return false;
         }
         self.ensure_initialized(source_w, source_h);
+        self.mask_stroke = None;
         let snap = self.snapshot();
         if self.undo_stack.len() >= MAX_HISTORY {
             self.undo_stack.remove(0);
@@ -607,7 +627,34 @@ impl LiquifyState {
 
     /// Apply one brush dab directly to the differential warp field.
     pub fn apply_dab(&mut self, source_w: u32, source_h: u32, dab: &LiquifyDab) -> bool {
+        self.apply_dabs(source_w, source_h, std::slice::from_ref(dab))
+    }
+
+    /// Desktop submits one complete gesture per batch. Streaming callers use
+    /// begin_stroke to keep the same mask baseline across multiple commands.
+    pub(crate) fn apply_dabs(&mut self, source_w: u32, source_h: u32, dabs: &[LiquifyDab]) -> bool {
+        if dabs.is_empty() {
+            return false;
+        }
         self.ensure_initialized(source_w, source_h);
+        let streaming = self.mask_stroke.is_some();
+        let mut stroke = self.mask_stroke.take().unwrap_or_default();
+        let mut changed = false;
+        let mut painted = false;
+        for dab in dabs {
+            painted |= matches!(dab.mode, LiquifyBrushMode::Freeze | LiquifyBrushMode::Thaw);
+            changed |= self.apply_stroke_dab(dab, &mut stroke);
+        }
+        if painted {
+            self.has_freeze = self.freeze.iter().any(|&v| v < 0.995);
+        }
+        if streaming {
+            self.mask_stroke = Some(stroke);
+        }
+        changed
+    }
+
+    fn apply_stroke_dab(&mut self, dab: &LiquifyDab, stroke: &mut MaskStroke) -> bool {
         self.pin_edges = dab.pin_edges;
 
         let fw = self.width as usize;
@@ -634,8 +681,14 @@ impl LiquifyState {
 
         // Freeze / Thaw brush paints `freeze` mask directly (1.0 = unfrozen, 0.0 = frozen).
         if matches!(dab.mode, LiquifyBrushMode::Freeze | LiquifyBrushMode::Thaw) {
-            let target = if dab.mode == LiquifyBrushMode::Freeze { 0.0 } else { 1.0 };
+            // Alt can reverse the brush midway: start a new pass at the current mask.
+            if stroke.mode != Some(dab.mode) {
+                stroke.base.clone_from(&self.freeze);
+                stroke.mode = Some(dab.mode);
+            }
+            let freezing = dab.mode == LiquifyBrushMode::Freeze;
             let strength = (0.35 + 0.65 * pressure).clamp(0.05, 1.0);
+            let mut modified = false;
             for y in y0..=y1 {
                 let sy = y as f32 + 0.5;
                 for x in x0..=x1 {
@@ -648,13 +701,24 @@ impl LiquifyState {
                     let dens = sample_lut(&self.density_lut, d2);
                     let w = (dens * strength).clamp(0.0, 1.0);
                     let idx = y * fw + x;
-                    self.freeze[idx] = self.freeze[idx] * (1.0 - w) + target * w;
+                    // The strongest dab wins; overlap never compounds opacity.
+                    let base = stroke.base[idx];
+                    let value = &mut self.freeze[idx];
+                    let next = if freezing {
+                        value.min(base * (1.0 - w))
+                    } else {
+                        value.max(base * (1.0 - w) + w)
+                    };
+                    modified |= next != *value;
+                    *value = next;
                 }
             }
-            self.has_freeze = self.freeze.iter().any(|&v| v < 0.995);
-            self.revision = self.revision.wrapping_add(1);
-            return true;
+            if modified {
+                self.revision = self.revision.wrapping_add(1);
+            }
+            return modified;
         }
+        stroke.mode = None;
 
         // Snapshot only the affected bounding box from the previous field so reads inside the
         // circle see the exact prior field (matching `LiquifyRunWarp.frag` sampling `s_texture`).

@@ -12,6 +12,7 @@ mod library;
 mod masks;
 mod models;
 mod render;
+mod stroke_preview;
 mod style;
 mod tools;
 mod widgets;

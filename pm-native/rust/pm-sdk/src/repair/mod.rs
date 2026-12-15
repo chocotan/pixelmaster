@@ -321,7 +321,6 @@ impl RepairState {
             let base_alpha = patch.base_alpha.as_ref().unwrap();
             let pw = patch.width as usize;
             let ph = patch.height as usize;
-            let inner_r = r_px * (1.0 - feather_c * 0.85);
             let mut patch_modified = false;
 
             for py in 0..ph {
@@ -335,15 +334,7 @@ impl RepairState {
                     if nx + r_norm_x < min_x || nx - r_norm_x > max_x {
                         continue;
                     }
-                    let d = dist_to_polyline(nx * cw, cy, &pts_px);
-                    if d >= r_px {
-                        continue;
-                    }
-                    let w = if feather_c <= 1e-4 {
-                        opacity_c
-                    } else {
-                        (1.0 - smoothstep(inner_r, r_px, d)) * opacity_c
-                    };
+                    let w = stroke_alpha([nx * cw, cy], &pts_px, r_px, feather_c, opacity_c);
                     if w <= 1e-4 {
                         continue;
                     }
@@ -953,8 +944,6 @@ fn apply_single_stroke(
     let by0 = (bounds.y - region.y) as usize;
     let rw = bounds.width as usize;
     let rh = bounds.height as usize;
-    let inner_r = r * (1.0 - stroke.feather * 0.85);
-    let opacity = stroke.opacity;
 
     let mut alpha = vec![0.0f32; rw * rh];
     let mut sampled = vec![[0.0f32; 3]; rw * rh];
@@ -964,16 +953,8 @@ fn apply_single_stroke(
         let py = (bounds.y + ly as u32) as f32 + 0.5;
         for lx in 0..rw {
             let px = (bounds.x + lx as u32) as f32 + 0.5;
-            let d = dist_to_polyline(px, py, &pts);
-            let a = if d >= r {
-                0.0
-            } else if stroke.feather <= 1e-4 {
-                opacity
-            } else {
-                (1.0 - smoothstep(inner_r, r, d)) * opacity
-            };
             let idx = ly * rw + lx;
-            alpha[idx] = a;
+            alpha[idx] = stroke_alpha([px, py], &pts, r, stroke.feather, stroke.opacity);
             let off = ((by0 + ly) * w + (bx0 + lx)) * 4;
             dest_orig[idx] = [
                 rgba[off] as f32 / 255.0,
@@ -1069,6 +1050,21 @@ fn clone_blend(src: [f32; 3], dst: [f32; 3], mode: CloneBlendMode) -> [f32; 3] {
 fn smoothstep(a: f32, b: f32, x: f32) -> f32 {
     let t = ((x - a) / (b - a).max(1e-6)).clamp(0.0, 1.0);
     t * t * (3.0 - 2.0 * t)
+}
+
+/// The nearest segment gives maximum coverage for the whole stroke, even at
+/// self-intersections. Only separate operations blend on top of prior output.
+#[inline]
+fn stroke_alpha([x, y]: [f32; 2], points: &[[f32; 2]], radius: f32, feather: f32, opacity: f32) -> f32 {
+    let d = dist_to_polyline(x, y, points);
+    if d >= radius {
+        0.0
+    } else if feather <= 1e-4 {
+        opacity
+    } else {
+        let inner = radius * (1.0 - feather * 0.85);
+        (1.0 - smoothstep(inner, radius, d)) * opacity
+    }
 }
 
 #[inline]

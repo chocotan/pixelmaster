@@ -369,7 +369,55 @@ impl ApplicationHandler<Wake> for Runner {
         if studio.window.id() != id {
             return;
         }
+        // A system grab (for example a screenshot) can consume the matching
+        // key/button releases. PointerGone alone does not end an egui drag.
+        if matches!(
+            event,
+            WindowEvent::Focused(false) | WindowEvent::Occluded(true)
+        ) {
+            let ctx = studio.input.egui_ctx();
+            ctx.stop_dragging();
+            ctx.input_mut(|input| {
+                input.pointer = Default::default();
+                input.keys_down.clear();
+                input.modifiers = Default::default();
+            });
+            let raw = studio.input.egui_input_mut();
+            raw.modifiers = Default::default();
+            raw.events.retain(|ev| {
+                !matches!(
+                    ev,
+                    egui::Event::PointerButton { .. }
+                        | egui::Event::PointerMoved(_)
+                        | egui::Event::Key { .. }
+                        | egui::Event::MouseWheel { .. }
+                )
+            });
+            raw.events.push(egui::Event::PointerGone);
+            studio.desktop.interrupt_input();
+        }
+        // Some window managers do not balance Occluded(true) after dismissing
+        // a fullscreen overlay. A real return to this window can resume drawing.
+        if studio.occluded
+            && matches!(
+                event,
+                WindowEvent::Focused(true)
+                    | WindowEvent::CursorEntered { .. }
+                    | WindowEvent::MouseInput { .. }
+                    | WindowEvent::CursorMoved { .. }
+                    | WindowEvent::Resized(_)
+            )
+            && studio.window.is_minimized() != Some(true)
+        {
+            studio.occluded = false;
+            studio.window.request_redraw();
+        }
         let response = studio.input.on_window_event(&studio.window, &event);
+        if let WindowEvent::Focused(focused) = event {
+            if studio.trace.is_some() {
+                eprintln!("[input] focused={focused} occluded={}", studio.occluded);
+            }
+        }
         match event {
             WindowEvent::Destroyed => return events.exit(),
             WindowEvent::RedrawRequested | WindowEvent::CloseRequested => {

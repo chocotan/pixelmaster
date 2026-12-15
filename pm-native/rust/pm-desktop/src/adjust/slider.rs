@@ -57,10 +57,8 @@ impl ResetSlider<'_> {
         };
         let pos = |v: f32| ((v - min) / (max - min).max(1e-6)).clamp(0., 1.);
         let modified = (*value - default).abs() > (0.25 / scale).max(1e-4);
-        let (id, rect) = ui.allocate_space(vec2(
-            ui.available_width(),
-            if modified { 42. } else { 39.75 },
-        ));
+        // Keep the reset slot and the track fixed across edits, including zero crossings.
+        let (id, rect) = ui.allocate_space(vec2(ui.available_width(), 42.));
         let editor = id.with("input");
         let editing = ui.memory(|m| m.has_focus(editor) || m.had_focus_last_frame(editor));
         let top = rect
@@ -164,19 +162,10 @@ impl ResetSlider<'_> {
         );
         let number = format!("{formatted}{}", self.unit);
         let font = FontId::monospace(11.);
-        let width = if editing {
-            48.
-        } else {
-            (ui.fonts(|f| f.glyph_width(&font, '0')) * number.chars().count() as f32 + 4.).max(32.)
-        };
-        let field = top.with_min_x(top.right() - width);
+        let field = top.with_min_x(top.right() - 60.);
         let reset_rect =
             Rect::from_center_size(field.left_center() - vec2(12., 0.), vec2(16., 16.));
-        let title = top.with_max_x(if modified {
-            reset_rect.left()
-        } else {
-            field.left()
-        });
+        let title = top.with_max_x(reset_rect.left());
         let label_response =
             button(ui, title, id.with("label"), label).on_hover_text("双击滑块或名称重置为默认值");
         let mut reset = bar.double_clicked() || label_response.double_clicked();
@@ -187,7 +176,7 @@ impl ResetSlider<'_> {
             let mut draft = ui
                 .data_mut(|d| d.remove_temp::<String>(editor))
                 .unwrap_or_default();
-            let input_rect = Rect::from_center_size(field.center(), vec2(48., 17.));
+            let input_rect = Rect::from_center_size(field.center(), vec2(field.width(), 17.));
             box_fill(
                 ui,
                 input_rect,

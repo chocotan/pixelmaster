@@ -35,6 +35,10 @@ pub struct CanvasView {
 pub struct Canvas {
     pub displayed: Option<Target>,
     pub size: Option<RenderExtent>,
+    // Comparison never overwrites the edited GPU texture or its zoom tile.
+    // Keep just one matching neutral view and the identity of the edited one.
+    original_view: Option<(Target, TextureHandle)>,
+    edited_view: Option<Target>,
     direct: Option<egui::TextureId>,
     direct_tile: Option<egui::TextureId>,
     overview: Option<TextureHandle>,
@@ -121,6 +125,7 @@ impl Canvas {
             && (self.direct.is_some() || self.overview.is_some());
         self.size = Some(size);
         self.displayed = None;
+        self.invalidate_comparison();
         self.tile_target = None;
         self.tile = None;
         self.direct_tile = None;
@@ -133,6 +138,52 @@ impl Canvas {
         }
         self.overview_meta = None;
         full
+    }
+
+    pub fn invalidate_comparison(&mut self) {
+        self.original_view = None;
+        self.edited_view = None;
+    }
+
+    pub fn restore_comparison(&mut self, target: Target) -> bool {
+        let Some(previous) = self.displayed else {
+            return false;
+        };
+        if previous.original == target.original || target.interactive {
+            return false;
+        }
+        if target.original {
+            if self.original_view.as_ref().map(|v| v.0) != Some(target) {
+                // Split view already rendered the exact same neutral viewport.
+                let split = Target {
+                    original: false,
+                    split: true,
+                    liquify_compare: previous.liquify_compare,
+                    ..target
+                };
+                let Some(texture) = self.neutral.as_ref().filter(|_| previous == split) else {
+                    return false;
+                };
+                self.original_view = Some((target, texture.clone()));
+            }
+        } else if self.edited_view != Some(target) {
+            return false;
+        }
+        self.displayed = Some(target);
+        true
+    }
+
+    fn edited(&mut self, target: Target) {
+        if self.original_view.as_ref().is_some_and(|(saved, _)| {
+            saved.source != target.source
+                || saved.edit != target.edit
+                || saved.edge != target.edge
+                || saved.region != target.region
+        }) {
+            self.original_view = None;
+        }
+        self.edited_view = Some(target);
+        self.displayed = Some(target);
     }
 
     pub fn set_overlay(&mut self, overlay: Option<TextureHandle>) {
@@ -196,13 +247,22 @@ impl Canvas {
             self.tile_target = Some(target);
         }
         self.crop_preview = None;
-        self.displayed = Some(target);
+        self.edited(target);
         self.neutral = None;
     }
 
     pub fn present(&mut self, ctx: &egui::Context, frame: Frame) {
         let target = frame.target;
+        if self.size != Some(frame.canvas) {
+            self.invalidate_comparison();
+        }
         self.size = Some(frame.canvas);
+        if target.original {
+            let texture = ctx.load_texture("original", frame.pixels, TextureOptions::LINEAR);
+            self.original_view = Some((target, texture));
+            self.displayed = Some(target);
+            return;
+        }
         if let Some(bins) = frame.histogram {
             self.histogram.update(bins);
         }
@@ -231,7 +291,7 @@ impl Canvas {
             self.tile_target = None;
         }
         self.crop_preview = None;
-        self.displayed = Some(target);
+        self.edited(target);
     }
 
     pub fn fit(&mut self) {
@@ -347,7 +407,8 @@ impl Canvas {
             "按住鼠标或反斜杠对比原图",
             if held { Look::Active } else { Look::Float },
         );
-        let down = original.is_pointer_button_down_on();
+        let down = original.is_pointer_button_down_on()
+            && ui.input(|i| i.focused && i.pointer.primary_down());
         if down != self.original {
             ui.ctx().request_repaint();
         }
@@ -388,7 +449,12 @@ impl Canvas {
                     .clamp(MIN_PREVIEW_EDGE, tile_cap);
                 // Reuse the already-rendered overscan tile whenever the viewport stays inside it
                 // and its effective texel density remains sharp enough for the current zoom.
-                if let Some(cached) = self.tile_target.filter(|c| {
+                let tile = if original {
+                    self.original_view.as_ref().map(|v| v.0)
+                } else {
+                    self.tile_target
+                };
+                if let Some(cached) = tile.filter(|c| {
                     c.source == source
                         && c.edit == edit
                         && c.original == original
@@ -449,6 +515,12 @@ impl Canvas {
 
     /// Process zoom/pan input before `direct_preview()` so same-frame GPU grading sees the latest view.
     pub fn interact(&mut self, ui: &mut egui::Ui, allow_pan: bool) -> CanvasView {
+        // Resolve pointer capture before painting; the floating toolbar is drawn last.
+        self.original = ui.input(|i| i.focused && i.pointer.primary_down())
+            && ui
+                .ctx()
+                .read_response(ui.id().with("hold-original"))
+                .is_some_and(|r| r.is_pointer_button_down_on());
         let (viewport, response) = ui.allocate_exact_size(
             ui.available_size().max(Vec2::splat(1.)),
             Sense::click_and_drag(),
@@ -556,6 +628,19 @@ impl Canvas {
         let display = full * (self.scale / self.dpi);
         let rect = Rect::from_center_size(view.bounds.center() + self.pan, display);
         let painter = painter.with_clip_rect(view.bounds.intersect(rect));
+        if let Some((target, texture)) = self
+            .original_view
+            .as_ref()
+            .filter(|(target, _)| self.displayed == Some(*target))
+        {
+            let original_rect = target.region.map_or(rect, |region| {
+                let pos = rect.min + egui::vec2(region.x as f32, region.y as f32) / full * display;
+                let scaled = egui::vec2(region.width as f32, region.height as f32) / full * display;
+                Rect::from_min_size(pos, scaled)
+            });
+            painter.image(texture.id(), original_rect, UV, Color32::WHITE);
+            return None;
+        }
         if let Some(id) = self
             .direct
             .or_else(|| self.overview.as_ref().map(TextureHandle::id))

@@ -2,6 +2,16 @@ use super::*;
 use egui::{Button, Key};
 
 impl Desktop {
+    pub(crate) fn interrupt_input(&mut self) {
+        let e = &mut self.editor;
+        e.before = false;
+        e.canvas.original = false;
+        e.tools.cancel_stroke();
+        e.masks.cancel();
+        // Preserve any edits already applied by a slider or a mask handle.
+        self.commit(None);
+    }
+
     pub(crate) fn poll_background(&mut self) -> bool {
         self.export.poll();
         self.workspace.preparation.poll();
@@ -172,7 +182,7 @@ impl Desktop {
             .is_some_and(|id| egui::TextEdit::load_state(ctx, id).is_some());
         self.editor.before = !editing_text
             && !self.editor.activity.is_composing()
-            && ctx.input(|i| i.key_down(Key::Backslash));
+            && ctx.input(|i| i.focused && i.key_down(Key::Backslash));
         if editing_text {
             return;
         }

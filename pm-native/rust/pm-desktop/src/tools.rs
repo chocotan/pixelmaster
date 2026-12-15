@@ -210,16 +210,21 @@ impl Tools {
         }
     }
 
-    /// Call on tool entry and exit. Keep brush settings and sampled source points.
-    pub fn reset_interaction(&mut self) {
+    /// Drop transient pointer state without losing the chosen source or alignment.
+    pub fn cancel_stroke(&mut self) {
         self.drag = None;
-        self.stamp.offset = None;
-        self.patch.offset = None;
         self.picking = false;
         self.comparing = false;
         self.editing_text = false;
         self.history_request = None;
         self.message = "";
+    }
+
+    /// Call on tool entry and exit. Keep brush settings and sampled source points.
+    pub fn reset_interaction(&mut self) {
+        self.cancel_stroke();
+        self.stamp.offset = None;
+        self.patch.offset = None;
     }
 
     fn sample(&mut self, tool: Tool) -> Option<&mut Sample> {
