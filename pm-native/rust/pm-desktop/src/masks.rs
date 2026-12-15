@@ -173,9 +173,18 @@ pub struct Masks {
     open: [bool; 4],
     drag: Option<canvas::Drag>,
     projection: Option<Projection>,
+    projection_stale: bool,
     pick: Option<crate::render::Sample>,
     hovering_handle: bool,
     error: Option<String>,
+}
+
+impl Drop for Masks {
+    fn drop(&mut self) {
+        if let Analysis::Running(token) = &self.analysis {
+            token.cancel();
+        }
+    }
 }
 
 impl Default for Masks {
@@ -208,6 +217,7 @@ impl Default for Masks {
             open: [true, true, false, false],
             drag: None,
             projection: None,
+            projection_stale: false,
             pick: None,
             hovering_handle: false,
             error: None,
@@ -217,10 +227,14 @@ impl Default for Masks {
 
 impl Masks {
     pub fn invalidate_projection(&mut self) {
-        self.projection = None;
-        self.drag = None;
-        self.pick = None;
+        // An analysis update may arrive before button-up. Finish the gesture
+        // with its original inverse map; switching photos cancels it separately.
+        self.projection_stale = true;
         self.hovering_handle = false;
+    }
+
+    pub fn dragging(&self) -> bool {
+        self.drag.is_some()
     }
 
     pub fn layers_open(&self) -> bool {
@@ -240,6 +254,12 @@ impl Masks {
     }
 
     pub fn leave_local(&mut self) {
+        if let Analysis::Running(token) = &self.analysis {
+            token.cancel();
+        }
+        if matches!(self.analysis, Analysis::Running(_) | Analysis::Queued(_)) {
+            self.analysis = Analysis::Idle;
+        }
         self.layers = false;
         self.preview = None;
         self.overlay = false;
@@ -254,12 +274,13 @@ impl Masks {
         self.cancel();
     }
 
-    pub fn take_analysis_request(&mut self) -> Option<bool> {
+    pub fn take_analysis_request(&mut self) -> Option<(bool, pm_sdk::CancellationToken)> {
         let Analysis::Queued(force) = self.analysis else {
             return None;
         };
-        self.analysis = Analysis::Running;
-        Some(force)
+        let interest = pm_sdk::CancellationToken::default();
+        self.analysis = Analysis::Running(interest.clone());
+        Some((force, interest))
     }
 
     pub fn set_analysis(&mut self, result: Result<pm_sdk::AnalysisSummary, String>) {
@@ -277,7 +298,12 @@ impl Masks {
         let dragging_handle = matches!(self.drag, Some(canvas::Drag::Handle { .. }));
         let record = self
             .preview
-            .or_else(|| dragging_handle.then_some(self.selected).flatten().map(custom_record))
+            .or_else(|| {
+                dragging_handle
+                    .then_some(self.selected)
+                    .flatten()
+                    .map(custom_record)
+            })
             .or_else(|| self.active_record().filter(|_| self.overlay))?;
         if record >= AI_RECORDS {
             return Some(OverlayTarget::Custom((record - AI_RECORDS) as u32));

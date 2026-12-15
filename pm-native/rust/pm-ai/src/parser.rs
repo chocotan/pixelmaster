@@ -55,6 +55,8 @@ pub struct FaceMask {
 impl FaceParser {
     pub(crate) fn from_session(session: Session) -> Self { Self { session } }
 
+    pub(crate) fn session(&self) -> &Session { &self.session }
+
     pub fn new(model_path: &str) -> Result<Self> {
         Ok(Self {
             session: crate::session::pm_session(model_path)?,
@@ -108,9 +110,12 @@ impl FaceParser {
                     .map_err(|e| anyhow::anyhow!("{e:?}"))?;
                 let dims: Vec<usize> = shape.iter().map(|dim| *dim as usize).collect();
                 anyhow::ensure!(
-                    dims.len() == 4 && dims[0] == 1 && dims[1] == CLASSES,
+                    dims.len() == 4 && dims[0] == 1 && dims[1] == CLASSES
+                        && !data.is_empty()
+                        && dims.iter().copied().try_fold(1usize, usize::checked_mul) == Some(data.len()),
                     "unexpected segnext22 output {dims:?}"
                 );
+                anyhow::ensure!(data.iter().all(|v| v.is_finite()), "non-finite segnext22 output");
                 Ok((dims, data.to_vec()))
             },
         )?;

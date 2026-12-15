@@ -88,19 +88,33 @@ struct ScrfdTensor {
 
 pub struct Scrfd {
     session: Session,
+    max_observed_canvas: (u32, u32),
 }
 
 impl Scrfd {
-    pub(crate) fn from_session(session: Session) -> Self { Self { session } }
+    pub(crate) fn from_session(session: Session) -> Self {
+        Self {
+            session,
+            max_observed_canvas: (0, 0),
+        }
+    }
+
+    pub(crate) fn session(&self) -> &Session {
+        &self.session
+    }
+
+    pub(crate) fn covered_worst_case_canvas(&self) -> bool {
+        self.max_observed_canvas.0 >= INPUT && self.max_observed_canvas.1 >= INPUT
+    }
 
     pub fn new(model_path: &str) -> Result<Self> {
         let session = crate::session::pm_session(model_path)?;
-        Ok(Self { session })
+        Ok(Self::from_session(session))
     }
 
     pub fn new_cpu(model_path: &str) -> Result<Self> {
         let session = crate::session::pm_session_cpu(model_path)?;
-        Ok(Self { session })
+        Ok(Self::from_session(session))
     }
 
     /// Detect faces in an RGB image. Returns boxes in original-image pixels.
@@ -154,6 +168,8 @@ impl Scrfd {
         } else {
             (nw.div_ceil(32) * 32, nh.div_ceil(32) * 32, 0, 0)
         };
+        self.max_observed_canvas.0 = self.max_observed_canvas.0.max(pw);
+        self.max_observed_canvas.1 = self.max_observed_canvas.1.max(ph);
 
         let mut input = Array4::<f32>::zeros((1, 3, ph as usize, pw as usize));
         for y in 0..nh {
@@ -294,12 +310,17 @@ fn decode_scrfd_outputs_with_thresh(
         let points = keypoints
             .iter()
             .find(|candidate| candidate.len() == score.len() * 10);
+        anyhow::ensure!(
+            score.iter().chain(bbox.iter()).all(|v| v.is_finite())
+                && points.is_none_or(|p| p.iter().all(|v| v.is_finite())),
+            "non-finite SCRFD output at stride {stride}"
+        );
         for anchor_y in 0..feature_height {
             for anchor_x in 0..feature_width {
                 for anchor in 0..2usize {
                     let index = (anchor_y * feature_width + anchor_x) * 2 + anchor;
                     let confidence = score[index];
-                    if !confidence.is_finite() || confidence < score_thresh {
+                    if confidence < score_thresh {
                         continue;
                     }
                     // SCRFD regresses from integer grid origins, not cell centers.
@@ -337,13 +358,17 @@ fn decode_scrfd_outputs_with_thresh(
                             );
                         }
                     }
+                    let bbox = [
+                        x_min.clamp(0.0, geometry.source_width as f32),
+                        y_min.clamp(0.0, geometry.source_height as f32),
+                        x_max.clamp(0.0, geometry.source_width as f32),
+                        y_max.clamp(0.0, geometry.source_height as f32),
+                    ];
+                    if bbox[0] >= bbox[2] || bbox[1] >= bbox[3] {
+                        continue;
+                    }
                     faces.push(Face {
-                        bbox: [
-                            x_min.clamp(0.0, geometry.source_width as f32),
-                            y_min.clamp(0.0, geometry.source_height as f32),
-                            x_max.clamp(0.0, geometry.source_width as f32),
-                            y_max.clamp(0.0, geometry.source_height as f32),
-                        ],
+                        bbox,
                         score: confidence,
                         kps,
                         landmarks: Vec::new(),

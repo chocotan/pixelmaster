@@ -94,6 +94,8 @@ impl BodyParser {
         })
     }
 
+    pub(crate) fn session(&self) -> &Session { &self.session }
+
     /// Expand the person ROI by 8%, then letterbox without changing its aspect.
     pub fn parse_crop(&mut self, img: &RgbImage, bbox: [f32; 4]) -> Result<PersonCrop> {
         ensure!(

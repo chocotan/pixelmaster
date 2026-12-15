@@ -17,11 +17,15 @@ pub(super) struct Preparation {
 struct Run {
     cancel: CancellationToken,
     events: mpsc::Receiver<Event>,
+    worker: Option<thread::JoinHandle<()>>,
 }
 
 impl Drop for Run {
     fn drop(&mut self) {
         self.cancel.cancel();
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.join();
+        }
     }
 }
 
@@ -41,7 +45,11 @@ impl Desktop {
         }
         let Some(doc) = self.doc.as_ref() else { return };
         let paths = doc.project.photos.iter().map(|p| p.path.clone()).collect();
-        let cache = self.worker.cache_handle();
+        let cache = self
+            .strip
+            .cache
+            .clone()
+            .or_else(|| self.worker.cache_handle());
         match Preparation::start(ctx.clone(), paths, cache) {
             Ok(preparation) => {
                 self.workspace.preparation = preparation;
@@ -61,11 +69,8 @@ impl Preparation {
         let (tx, events) = mpsc::channel();
         let total = paths.len();
         let cancel = CancellationToken::default();
-        let run = Run {
-            cancel: cancel.clone(),
-            events,
-        };
-        thread::Builder::new()
+        let token = cancel.clone();
+        let worker = thread::Builder::new()
             .name("pm-project-prep".into())
             .stack_size(8 << 20)
             .spawn(move || {
@@ -77,7 +82,7 @@ impl Preparation {
                     let _ = tx.send(event);
                     ctx.request_repaint();
                 };
-                // The gallery may open without a display session. No render device is needed here.
+                // Gallery preparation can acquire the compute device without a display session.
                 let cache = match cache {
                     Some(cache) => cache,
                     None => match Session::new(models::config(PipelineCacheSlotKind::Worker)) {
@@ -87,6 +92,10 @@ impl Preparation {
                         }
                     },
                 };
+                #[cfg(unix)]
+                if !paths.is_empty() && !cancel.is_cancelled() {
+                    cache.prewarm_base_weights(&cancel);
+                }
                 // Submit even during export: the SDK can join an in-flight analysis.
                 for (index, path) in paths.into_iter().enumerate() {
                     if cancel.is_cancelled() {
@@ -118,7 +127,11 @@ impl Preparation {
             })?;
         Ok(Self {
             total,
-            run: Some(run),
+            run: Some(Run {
+                cancel: token,
+                events,
+                worker: Some(worker),
+            }),
             ..Default::default()
         })
     }

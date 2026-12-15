@@ -353,7 +353,10 @@ impl Export {
             {
                 run.cancel.cancel();
                 if std::env::var_os("PM_DESKTOP_TRACE").is_some() {
-                    eprintln!("[export] cancel total={} finished={}", run.total, run.finished);
+                    eprintln!(
+                        "[export] cancel total={} finished={}",
+                        run.total, run.finished
+                    );
                 }
             }
             ui.painter()

@@ -243,9 +243,14 @@ impl CoreResources {
                 &upload.bytes,
                 if wide { 16 } else { 8 },
             );
-            ctx.queue.submit([]);
+            let uploaded = ctx.queue.submit([]);
             pool.confirm_upload(&mut batch.owned, std::slice::from_mut(&mut transfer));
-            ctx.queue.on_submitted_work_done(move || drop(transfer));
+            if direct {
+                ctx.queue.on_submitted_work_done(move || drop(transfer));
+            } else {
+                ctx.device.poll(wgpu::Maintain::WaitForSubmissionIndex(uploaded));
+                drop(transfer);
+            }
             ctx.check()?;
             Ok(input)
         })();

@@ -2,6 +2,35 @@ use super::*;
 use input::{RunningInput, StageInput};
 use model::ModelRuntime;
 
+/// Expand real post-detection ROIs for an ROI retouch stage and count how many intersect the
+/// current cache canvas. Returns `None` when `features::Context` is absent (preserving the
+/// existing missing-context error path).
+fn expanded_roi_count(
+    session: &Session,
+    frame: &FrameExchange<'_>,
+    stage: &StageExchange,
+) -> Option<usize> {
+    let cache = match frame.request.view {
+        View::Region { .. } => session.retouch.region_caches.last(),
+        view => session.retouch.caches[view.slot()].as_ref(),
+    }?;
+    let ctx = cache.features.as_ref()?;
+    let (w, h) = (cache.base.width, cache.base.height);
+    let origin = ctx.origin;
+    let count = ctx
+        .rois(stage.index())
+        .iter()
+        .filter(|roi| {
+            let l = roi.rect[0].saturating_sub(origin[0]);
+            let t = roi.rect[1].saturating_sub(origin[1]);
+            let r = roi.rect[2].saturating_sub(origin[0]).min(w);
+            let b = roi.rect[3].saturating_sub(origin[1]).min(h);
+            r > l && b > t
+        })
+        .count();
+    Some(count)
+}
+
 pub(super) fn process_stage(
     session: &mut Session,
     frame: &FrameExchange<'_>,
@@ -9,6 +38,43 @@ pub(super) fn process_stage(
     running: &mut RunningInput,
     runtime: &ModelRuntime,
 ) -> Result<ProcessedStage> {
+    // Expand real post-detection ROIs BEFORE acquiring ONNX sessions or GPU VRAM.
+    // When detection/semantics produced 0 ROIs intersecting this canvas, skip model load entirely.
+    if matches!(stage.spec.prepare(), PreparePolicy::RoiMask { .. })
+        && expanded_roi_count(session, frame, stage) == Some(0)
+    {
+        session.cancel.check()?;
+        StageCache::new(session).invalidate(frame, stage);
+        let gpu = StageCache::new(session).use_gpu512(
+            frame,
+            stage,
+            matches!(frame.request.view, View::Region { .. }),
+        );
+        pm_ai::portrait_trace::event("retouch_roi_pruned", || {
+            serde_json::json!({
+                "stage": stage.spec.id.component_id(),
+                "preset": stage.spec.preset.key(),
+                "wave": stage.wave,
+                "reason": "zero_expanded_rois",
+            })
+        });
+        let data = if gpu {
+            StageData::Gpu512(Gpu512Batch {
+                full_roi_rects: Vec::new(),
+                deltas: Vec::new(),
+            })
+        } else {
+            StageData::Sparse(Vec::new())
+        };
+        return Ok(ProcessedStage {
+            data,
+            feature_deltas: Some(Vec::new()),
+            provider: "Cached".into(),
+            fallback: false,
+            raw_hit: false,
+            _model: None,
+        });
+    }
     let raw = StageCache::new(session).raw_wrinkle_prefix(frame, stage);
     let raw_hit = raw.is_some_and(|(_, hit)| hit);
     let acquired = if raw_hit {

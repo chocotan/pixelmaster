@@ -208,6 +208,7 @@ fn compute_analysis_payload_key(analysis: &PhotoAnalysis) -> String {
 pub struct RevisionWitness {
     pub snapshot: SessionRevisionSnapshot,
     analysis: Option<PhotoAnalysisHandle>,
+    pub(crate) export_uses_analysis: bool,
 }
 impl Session {
     /// No source returns None without creating a GPU, worker, model or analysis.
@@ -247,6 +248,7 @@ impl Session {
         Ok(self.revision_snapshot()?.map(|snapshot| RevisionWitness {
             snapshot,
             analysis: self.doc.analysis.clone(),
+            export_uses_analysis: false,
         }))
     }
     pub fn verify_revision_witness(&self, witness: &RevisionWitness) -> Result<()> {

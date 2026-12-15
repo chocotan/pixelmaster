@@ -204,6 +204,12 @@ impl CacheStore {
                 updated_ns INTEGER NOT NULL
             );
 
+            CREATE TABLE IF NOT EXISTS analysis_revisions (
+                source BLOB PRIMARY KEY,
+                issued INTEGER NOT NULL,
+                active INTEGER NOT NULL DEFAULT 0
+            );
+
             CREATE TABLE IF NOT EXISTS prep_manifests (
                 project_epoch INTEGER NOT NULL,
                 photo_id TEXT NOT NULL,
@@ -215,6 +221,45 @@ impl CacheStore {
             ",
         )?;
         Ok(())
+    }
+
+    /// Reserve a new identity without invalidating the last successful analysis.
+    pub fn analysis_revision(&self, source: &[u8; 32], force: bool) -> Result<(u64, u64)> {
+        let conn = self.open_conn()?;
+        let query = if force {
+            "INSERT INTO analysis_revisions(source,issued) VALUES(?1,1)
+             ON CONFLICT(source) DO UPDATE SET issued=issued+1 RETURNING active,issued"
+        } else {
+            "SELECT active,issued FROM analysis_revisions WHERE source=?1"
+        };
+        let (active, issued): (i64, i64) = conn
+            .query_row(query, [source], |row| Ok((row.get(0)?, row.get(1)?)))
+            .optional()?
+            .unwrap_or_default();
+        ensure!(active <= issued, "invalid analysis revision");
+        Ok((active.try_into()?, issued.try_into()?))
+    }
+
+    pub fn publish_analysis_revision(&self, source: &[u8; 32], revision: u64) -> Result<()> {
+        let _publication = self.publication_lock(true)?;
+        let changed = self.open_conn()?.execute(
+            "UPDATE analysis_revisions SET active=?2 WHERE source=?1 AND issued=?2 AND active<?2",
+            params![source, i64::try_from(revision)?],
+        )?;
+        ensure!(changed == 1, "analysis superseded by re-identification");
+        Ok(())
+    }
+
+    /// A queue submission needs only refreshed photos, not a hash pass over the originals.
+    pub fn active_analysis_revisions(&self) -> Result<std::collections::HashMap<[u8; 32], u64>> {
+        let conn = self.open_conn()?;
+        let mut stmt = conn.prepare("SELECT source,active FROM analysis_revisions WHERE active>0")?;
+        let rows = stmt.query_map([], |row| Ok((row.get(0)?, row.get::<_, i64>(1)?)))?;
+        rows.map(|entry| {
+            let (source, generation) = entry?;
+            Ok((source, u64::try_from(generation)?))
+        })
+        .collect()
     }
 
     /// Sweep dead `.tmp.*` files, prune missing blobs, and finish/restore interrupted deletions.
@@ -330,6 +375,46 @@ impl CacheStore {
         check: &dyn Fn() -> Result<()>,
         encode: impl FnOnce(&mut dyn std::io::Write) -> Result<()>,
     ) -> Result<u64> {
+        self.publish_stream(req, check, encode, None)
+    }
+
+    /// Only analysis uses first-valid-writer semantics. The decoder must not reenter this store.
+    pub fn put_analysis_if_missing(
+        &self,
+        req: PutBlobRequest<'_>,
+        source: &[u8; 32],
+        generation: u64,
+        max_bytes: u64,
+        valid: impl Fn(&[u8]) -> bool,
+    ) -> Result<u64> {
+        ensure!(req.partition == CachePartition::BaseCache, "expected an analysis entry");
+        ensure!(req.payload.len() as u64 <= max_bytes, "analysis exceeds read limit");
+        let existing = || -> Result<Option<u64>> {
+            ensure!(self.analysis_revision(source, false)?.0 == generation, "analysis superseded");
+            let Some(mut lease) = self.acquire_read_lease_locked(req.blob_key)? else {
+                return Ok(None);
+            };
+            let Ok(blob) = crate::blob::read_blob_from_locked_file(lease.file_mut(), max_bytes) else {
+                return Ok(None);
+            };
+            if blob.logical_sha256.as_slice() == lease.content_sha256 && valid(&blob.payload) {
+                return Ok(Some(lease.file_mut().metadata()?.len()));
+            }
+            Ok(None)
+        };
+        self.publish_stream(PutBlobStreamRequest {
+            blob_key: req.blob_key, partition: req.partition, manifest_bytes: req.manifest_bytes,
+            payload_len: req.payload.len(), pin_level: req.pin_level, epoch: req.epoch,
+        }, &|| Ok(()), |out| { out.write_all(req.payload)?; Ok(()) }, Some(&existing))
+    }
+
+    fn publish_stream(
+        &self,
+        req: PutBlobStreamRequest<'_>,
+        check: &dyn Fn() -> Result<()>,
+        encode: impl FnOnce(&mut dyn std::io::Write) -> Result<()>,
+        existing: Option<&dyn Fn() -> Result<Option<u64>>>,
+    ) -> Result<u64> {
         check()?;
         let staging_est = self.preflight_blob_write(
             req.partition, req.manifest_bytes.len(), req.payload_len,
@@ -351,6 +436,11 @@ impl CacheStore {
         )?;
         let publication = self.publication_lock(true)?;
         check()?;
+        if let Some(existing) = existing {
+            if let Some(bytes) = existing()? {
+                return Ok(bytes);
+            }
+        }
         self.check_blob_write_space(req.partition, staging_est, 0)?;
         self.ensure_partition_headroom_locked(req.partition, staging_est, Some(req.blob_key), &publication)?;
         let written = staged.publish(check)?;
@@ -407,6 +497,10 @@ impl CacheStore {
     pub fn acquire_read_lease(&self, blob_key: &str) -> Result<Option<LeaseGuard>> {
         // Bind the row and opened inode to one completed publication, then release this lock.
         let _publication = self.publication_lock(false)?;
+        self.acquire_read_lease_locked(blob_key)
+    }
+
+    fn acquire_read_lease_locked(&self, blob_key: &str) -> Result<Option<LeaseGuard>> {
         let now = self.now_ns();
         let lease_id = format!(
             "lease-{}-{}",
@@ -762,6 +856,7 @@ impl CacheStore {
                 target_epoch = excluded.target_epoch,
                 state_json = excluded.state_json,
                 updated_ns = excluded.updated_ns
+            WHERE excluded.target_epoch >= prep_manifests.target_epoch
             ",
             params![project_epoch, photo_id, target_epoch, state_json, now],
         )?;

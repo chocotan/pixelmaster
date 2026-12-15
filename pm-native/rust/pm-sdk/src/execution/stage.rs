@@ -106,10 +106,11 @@ struct RegisteredStage {
     spec: StageSpec,
     implementation: Box<dyn RenderStage>,
 }
-/// Validated once. Every request traverses this plan, including identity stages.
+/// Validated once; builds request-level target-pruned execution plans from its [`DependencyGraph`].
 /// Request-level enter/after/error/cancel closure remains runtime::RenderInvocation's job.
 pub struct StageRegistry {
     plan: Vec<RegisteredStage>,
+    graph: DependencyGraph,
 }
 impl StageRegistry {
     pub fn new(stages: Vec<Box<dyn RenderStage>>) -> Result<Self, MaterialError> {
@@ -120,18 +121,19 @@ impl StageRegistry {
                 implementation,
             })
             .collect();
-        let mut ids = HashSet::new();
-        for stage in &pending {
-            if stage.spec.id.is_empty() || !ids.insert(stage.spec.id) {
-                return Err(MaterialError::ContractMismatch("empty/duplicate stage id"));
-            }
-        }
-        if pending
+        // Validate the complete dependency graph (unique IDs, unique writers, bound inputs, acyclicity)
+        // before sorting or loading any runtime resources.
+        let nodes = pending
             .iter()
-            .any(|s| s.spec.requires.iter().any(|id| !ids.contains(id)))
-        {
-            return Err(MaterialError::ContractMismatch("missing stage dependency"));
-        }
+            .map(|s| GraphNodeSpec {
+                id: s.spec.id,
+                order: s.spec.order,
+                inputs: s.spec.requires.to_vec(),
+                outputs: vec![s.spec.id],
+            })
+            .collect();
+        let graph = DependencyGraph::build(nodes, &[])?;
+
         let mut ready = HashSet::new();
         let mut plan = Vec::with_capacity(pending.len());
         while !pending.is_empty() {
@@ -146,7 +148,7 @@ impl StageRegistry {
             ready.insert(stage.spec.id);
             plan.push(stage);
         }
-        Ok(Self { plan })
+        Ok(Self { plan, graph })
     }
     pub fn foundation() -> Self {
         use FoundationStage::*;
@@ -278,6 +280,33 @@ impl StageRegistry {
     pub fn stages(&self) -> impl Iterator<Item = StageSpec> + '_ {
         self.plan.iter().map(|s| s.spec)
     }
+
+    /// Build a target-pruned, wave-partitioned execution plan for explicit target stage IDs.
+    pub fn plan_for_targets(
+        &self,
+        target_stages: &[&'static str],
+    ) -> Result<ExecutionPlan, MaterialError> {
+        self.graph.plan_for_nodes(target_stages, &[])
+    }
+
+    /// Build a request-level pruned execution plan from the immutable request's active targets.
+    pub fn plan_for_request(
+        &self,
+        request: &ImmutableRenderRequest,
+    ) -> Result<ExecutionPlan, MaterialError> {
+        let targets = super::plan::target_stages_for_request(&self.graph, request);
+        self.graph.plan_for_nodes(&targets, &[])
+    }
+
+    /// Build a pre-validated, target-pruned wave schedule over active retouch stages.
+    pub(crate) fn plan_retouch(
+        &self,
+        active: &[bool; crate::retouch::COUNT],
+        filter: Option<&[bool; crate::retouch::COUNT]>,
+    ) -> Result<RetouchSchedule, MaterialError> {
+        RetouchSchedule::plan(active, filter)
+    }
+
     pub fn execute(
         &self,
         exchange: &mut RenderExchange,
@@ -286,7 +315,19 @@ impl StageRegistry {
         if !exchange.trace.is_empty() {
             return Err(MaterialError::ContractMismatch("Exchange already executed"));
         }
+        let active_plan = self.plan_for_request(exchange.request())?;
         for stage in &self.plan {
+            if !active_plan.contains(stage.spec.id) {
+                exchange.trace.push(StageTrace {
+                    stage_id: stage.spec.id,
+                    contract: stage.spec.materials,
+                    materials: StageMaterialTrace::default(),
+                    elapsed: std::time::Duration::ZERO,
+                    cache_lookups: Vec::new(),
+                    state: StageState::Identity(IdentityReason::NotRequired),
+                });
+                continue;
+            }
             let started = Instant::now();
             let result = exchange
                 .request()

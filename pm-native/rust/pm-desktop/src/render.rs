@@ -74,6 +74,8 @@ impl Target {
     }
 }
 
+pub type InstalledAnalysis = (u64, pm_sdk::AnalysisSummary, pm_sdk::PhotoAnalysisHandle);
+
 pub struct Frame {
     pub target: Target,
     pub pixels: egui::ColorImage,
@@ -83,6 +85,7 @@ pub struct Frame {
     pub sdk_ms: f64,
     pub start: Instant,
     pub info: LoadedPhotoInfo,
+    pub analysis: Option<InstalledAnalysis>,
 }
 
 pub enum Command {
@@ -118,10 +121,7 @@ pub enum Command {
 }
 
 pub enum Event {
-    Analysis(
-        u64,
-        Result<(pm_sdk::AnalysisSummary, pm_sdk::PhotoAnalysisHandle)>,
-    ),
+    Analysis(u64, pm_sdk::CancellationToken, Result<InstalledAnalysis>),
     Render(Target, Result<Box<Frame>>),
     Overlay(OverlayKey, Result<Option<Arc<egui::ColorImage>>>),
     Tool(u64, Result<serde_json::Value>),
@@ -147,11 +147,24 @@ impl Foreground {
 }
 
 pub struct Worker {
-    analysis: mpsc::Sender<(u64, bool)>,
+    analysis: Option<mpsc::Sender<analysis::Request>>,
     shared: Arc<Mutex<Renderer>>,
-    send: mpsc::Sender<Command>,
+    send: Option<mpsc::Sender<Command>>,
+    threads: Vec<thread::JoinHandle<()>>,
     foreground: Arc<Foreground>,
     pub events: mpsc::Receiver<Event>,
+}
+
+impl Drop for Worker {
+    fn drop(&mut self) {
+        self.select_source(0);
+        self.analysis.take();
+        self.send.take();
+        // Keep the renderer alive here until both workers release their GPU references.
+        for handle in self.threads.drain(..) {
+            let _ = handle.join();
+        }
+    }
 }
 
 impl Worker {
@@ -162,8 +175,9 @@ impl Worker {
         let (emit, events) = mpsc::channel();
         let foreground = Arc::new(Foreground::default());
         let latest = foreground.clone();
-        let analysis = analysis::start(ctx.clone(), shared.clone(), latest.clone(), emit.clone())?;
-        thread::Builder::new()
+        let (analysis, analysis_thread) =
+            analysis::start(ctx.clone(), shared.clone(), latest.clone(), emit.clone())?;
+        let preview_thread = thread::Builder::new()
             .name("pm-preview".into())
             .stack_size(8 << 20)
             .spawn(move || {
@@ -183,8 +197,7 @@ impl Worker {
                                         .session
                                         .as_mut()
                                         .filter(|_| {
-                                            renderer.source == source
-                                                && latest.current() == source
+                                            renderer.source == source && latest.current() == source
                                         })
                                         .context("照片已切换，自动校正已取消")
                                         .and_then(|session| mode.run(session, *recipe)),
@@ -271,9 +284,10 @@ impl Worker {
                 }
             })?;
         Ok(Self {
-            analysis,
+            analysis: Some(analysis),
             shared,
-            send,
+            send: Some(send),
+            threads: vec![analysis_thread, preview_thread],
             foreground,
             events,
         })
@@ -302,8 +316,13 @@ impl Worker {
     }
 
     pub fn mask_projection(&self, photo: &PhotoEntry) -> Result<Option<masks::Projection>> {
-        let Ok(state) = self.shared.try_lock() else { return Ok(None) };
-        ensure!(state.source == self.foreground.current() && state.info.is_some(), "照片已切换");
+        let Ok(state) = self.shared.try_lock() else {
+            return Ok(None);
+        };
+        ensure!(
+            state.source == self.foreground.current() && state.info.is_some(),
+            "照片已切换"
+        );
         let session = state.session.as_ref().context("照片未就绪")?;
         masks::Projection::new(session, &photo.params).map(Some)
     }
@@ -354,12 +373,19 @@ impl Worker {
         Ok(Sample(rx))
     }
 
-    pub fn analyze(&self, source: u64, force: bool) -> Result<()> {
+    pub fn analyze(
+        &self,
+        source: u64,
+        force: bool,
+        interest: pm_sdk::CancellationToken,
+    ) -> Result<()> {
         if std::env::var_os("PM_DESKTOP_TRACE").is_some() {
             eprintln!("[local-masks] request source={source} force={force}");
         }
         self.analysis
-            .send((source, force))
+            .as_ref()
+            .context("人物识别线程已退出")?
+            .send((source, force, interest))
             .context("人物识别线程已退出")
     }
 
@@ -368,6 +394,8 @@ impl Worker {
             self.select_source(0);
         }
         self.send
+            .as_ref()
+            .context("预览线程已退出")?
             .send(cmd)
             .map_err(|_| anyhow::anyhow!("预览线程已退出，请保存工程并重新打开应用"))
     }
@@ -409,7 +437,12 @@ impl Renderer {
         let pixels = match key.slot {
             OverlayTarget::Custom(i) => {
                 let doc = masks::document(photo)?;
-                masks::overlay(session, photo, &doc, i)?
+                let mask_key = (doc, photo.params.crop);
+                if self.masks.as_ref() != Some(&mask_key) {
+                    masks::apply(session, photo, &mask_key.0)?;
+                    self.masks = Some(mask_key.clone());
+                }
+                masks::overlay(session, photo, &mask_key.0, i)?
             }
             OverlayTarget::Semantic { mask, semantic } => session.local_overlay_for_params(
                 mask,
@@ -439,13 +472,22 @@ impl Renderer {
                 .position(|a| a == &gpu.adapter)
                 .or_else(|| std::env::var("PM_GPU_INDEX").ok()?.parse().ok())
                 .unwrap_or(0);
-            self.session = Some(Session::for_display(
-                models::config(pm_sdk::PipelineCacheSlotKind::Ui),
-                &gpu.adapter,
-                index,
-                gpu.device.clone(),
-                gpu.queue.clone(),
-            )?);
+            let config = models::config(pm_sdk::PipelineCacheSlotKind::Ui);
+            self.session = Some(if crate::display::separate_device() {
+                // A presentation-only adapter cannot share its texture handles with the engine.
+                let mut session = Session::new(config)?;
+                let backend = session.probe_backend()?;
+                eprintln!("[desktop] compute={} transfer=rgba", backend.device_name);
+                session
+            } else {
+                Session::for_display(
+                    config,
+                    &gpu.adapter,
+                    index,
+                    gpu.device.clone(),
+                    gpu.queue.clone(),
+                )?
+            });
         }
         let session = self.session.as_mut().unwrap();
         let opening = self.source != target.source || self.info.is_none();
@@ -531,7 +573,12 @@ impl Renderer {
         if std::env::var_os("PM_DESKTOP_TRACE").is_some() {
             eprintln!("[preview] target={target:?} size={}x{} sdk_ms={sdk_ms:.3} readback_ms={:.3} dispatch_to_ready_ms={:.3}",extent.width,extent.height,frame.timings.readback_ms,start.elapsed().as_secs_f64()*1000.);
         }
+        let analysis = session.installed_analysis_snapshot();
+        if let Some((_, summary, _)) = &analysis {
+            info.ai_analysis = Some(summary.clone());
+        }
         Ok(Box::new(Frame {
+            analysis,
             target,
             pixels,
             neutral,

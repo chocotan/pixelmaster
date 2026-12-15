@@ -118,29 +118,14 @@ fn local_curve(value:f32,record:u32,channel:u32)->f32 {
     let result=mix(local_curves[record*256u+lo][channel],local_curves[record*256u+min(lo+1u,255u)][channel],t);
     return select(0.,result,abs(result)<=65504.);
 }
-// The shared record list includes tone-only adjustments. Check the entire LUT once
-// per group: a curve may be active even where it leaves this pixel unchanged.
-var<workgroup> color_enabled_records: array<atomic<u32>,110>;
-fn mark_color_records(lane:u32) {
-    for(var dense=0u;dense<lp.config.x;dense++) {
-        let record=local_data[lp.config.z+dense*4u+2u];
-        var changed=false;
-        if lane<24u { changed=abs(bitcast<f32>(local_data[record*24u+lane]))>1.1920929e-7; }
-        for(var i=lane;i<256u;i+=64u) {
-            let identity=vec4f(f32(i)/255.);
-            changed=changed || any(abs(local_curves[record*256u+i]-identity)>vec4f(4.7683716e-7));
-        }
-        if changed { atomicOr(&color_enabled_records[dense],1u); }
-    }
-    workgroupBarrier();
-}
 fn local_apply(base:vec3f,xy:vec2i)->vec3f {
     if lp.config.x==0u{return base;}
     let uv=textureLoad(guide_coordinates,xy,0).rg;var delta=vec3f(0.);var weight=0.;
     if any(uv<vec2f(0.)) || any(uv>vec2f(1.)) {return base;}
     for(var dense=0u;dense<lp.config.x;dense++){
-        if atomicLoad(&color_enabled_records[dense])==0u {continue;}
-        let offset=lp.config.z+dense*4u;let mask=local_data[offset];let semantic=local_data[offset+1u];let record=local_data[offset+2u];
+        let offset=lp.config.z+dense*4u;
+        if local_data[offset+3u]==0u {continue;}
+        let mask=local_data[offset];let semantic=local_data[offset+1u];let record=local_data[offset+2u];
         var coverage=0.;
         if mask==1u {for(var person=0u;person<4u;person++){coverage=max(coverage,local_mask(uv,person*17u+semantic,false));}}
         else if mask==2u && semantic==0u{coverage=local_mask(uv,11u,false);}
@@ -335,8 +320,7 @@ fn write_finish(xy: vec2i, color: vec3f) {
     textureStore(output,xy,floor(vec4f(color,alpha)*255.+0.5)/255.);
 }
 @compute @workgroup_size(8,8)
-fn main(@builtin(global_invocation_id) id: vec3u, @builtin(local_invocation_index) lane:u32) {
-    if lp.config.x!=0u {mark_color_records(lane);}
+fn main(@builtin(global_invocation_id) id: vec3u) {
     let dims=textureDimensions(output);if any(id.xy>=dims) {return;}
     let xy=vec2i(id.xy);let input=textureLoad(source,xy,0);
     let base=display_input(input.rgb);

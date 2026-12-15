@@ -43,6 +43,9 @@ impl Session {
                 self.tools.liquify.revision(),
                 retouch::l1_params(&recipe.params),
                 recipe.dcp_profile_path.as_deref(),
+                recipe.dcp_profile_path.as_deref()
+                    .filter(|p| !p.as_os_str().is_empty())
+                    .map(|p| self.cache_hub.dcp_sha256(p)).transpose()?,
             ))?
         );
         Ok((source_digest, recipe_digest, geom_digest))

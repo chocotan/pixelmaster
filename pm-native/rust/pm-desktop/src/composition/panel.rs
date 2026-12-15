@@ -413,7 +413,7 @@ fn format_ratio_1dp(v: f64) -> String {
 }
 
 fn original_ratio_fields(source: pm_engine::crop::SourceSize, quarter_turns: u8) -> [String; 2] {
-    let (w, h) = if quarter_turns % 2 == 0 {
+    let (w, h) = if quarter_turns.is_multiple_of(2) {
         (source.width, source.height)
     } else {
         (source.height, source.width)

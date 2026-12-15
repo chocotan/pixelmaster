@@ -70,7 +70,10 @@ pub fn restore(
         return Ok(None);
     }
     if interest.is_some() && env::var_os("PM_DESKTOP_TRACE").is_some() {
-        eprintln!("[local-masks] request restore file={:?}", photo.path.file_name());
+        eprintln!(
+            "[local-masks] request restore file={:?}",
+            photo.path.file_name()
+        );
     }
     let mut job = session.prepare_local_masks(false)?;
     if let Some(interest) = interest {

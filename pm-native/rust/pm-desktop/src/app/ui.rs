@@ -28,6 +28,7 @@ impl Desktop {
             }
         }
         self.editor.before = false;
+        let mut shortcuts_after_canvas = false;
         if self.leave.is_none() && !self.export.open {
             let paths: Vec<_> = ctx.input(|i| {
                 i.raw
@@ -45,7 +46,11 @@ impl Desktop {
                 && !self.workspace.sync
                 && self.workspace.remove.is_none()
             {
-                self.shortcuts(ctx);
+                if self.editor.masks.dragging() {
+                    shortcuts_after_canvas = !ctx.input(|i| i.pointer.primary_down());
+                } else {
+                    self.shortcuts(ctx);
+                }
             }
         }
         if self.error.is_some() {
@@ -104,6 +109,9 @@ impl Desktop {
         } else if self.photo().is_some() {
             self.bottom(ctx);
             self.workspace(ctx);
+            if shortcuts_after_canvas && !self.editor.masks.dragging() {
+                self.shortcuts(ctx);
+            }
             self.schedule(ctx);
         } else {
             egui::CentralPanel::default().show(ctx, |ui| {

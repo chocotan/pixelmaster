@@ -53,6 +53,40 @@ pub enum AnalysisModel {
     BodyShapingLocal(BodyShapingLocalV1),
 }
 
+impl AnalysisModel {
+    pub fn session(&self) -> &Session {
+        match self {
+            Self::Scrfd(m) => m.session(),
+            Self::Landmark(m) => m.session(),
+            Self::Landmark142(s) | Self::LandmarkExt52(s) => s,
+            Self::Pose(m) => m.session(),
+            Self::BodyParser(m) => m.session(),
+            Self::FaceParser(m) => m.session(),
+            Self::FaceFlow(m) => m.session(),
+            Self::FaceSmoothFlow(m) => m.session(),
+            Self::BodySlimFlow(m) => m.session(),
+            Self::BodyCondition(m) => m.session(),
+            Self::BodyShaping(m) => m.session(),
+            Self::BodyShapingLocal(m) => m.session(),
+        }
+    }
+
+    /// Query genuine ORT private CUDA BFC arena statistics on `cuda_device`.
+    pub fn cuda_arena_stats(&self, cuda_device: i32) -> Result<crate::session::CudaArenaStats> {
+        crate::session::session_cuda_arena_stats(self.session(), cuda_device)
+    }
+
+    /// Whether this model's executions have covered its full declared workspace shape bound.
+    /// Fixed-shape batch-1 adapters always exercise their full declared shape once run;
+    /// dynamic-canvas SCRFD only covers its worst-case bound after running a 640x640 canvas.
+    pub fn covered_shape_bound(&self) -> bool {
+        match self {
+            Self::Scrfd(m) => m.covered_worst_case_canvas(),
+            _ => true,
+        }
+    }
+}
+
 /// The callback's lifetime is the active model lease; outputs must own their tensors.
 pub trait AnalysisModelProvider: Send + Sync {
     fn parallel_ready(&self) -> bool {
@@ -85,8 +119,22 @@ impl AnalysisModelKind {
         (Self::BodyShapingLocal, "body_shaping_local_v1", AnalysisScope::Full),
     ];
 
+    fn adapter(self) -> &'static (Self, &'static str, AnalysisScope) {
+        Self::ADAPTERS.iter().find(|a| a.0 == self).expect("analysis adapter")
+    }
+
     pub fn id(self) -> &'static str {
-        Self::ADAPTERS.iter().find(|a| a.0 == self).expect("analysis adapter").1
+        self.adapter().1
+    }
+
+    pub(crate) fn scope(self) -> AnalysisScope {
+        self.adapter().2
+    }
+
+    fn catalog(self) -> Result<ModelCatalogSnapshot> {
+        let snapshot = ModelCatalogSnapshot::capture_runtime()?;
+        snapshot.validate_analysis(self.scope())?;
+        Ok(snapshot)
     }
 
     /// Legacy filename for diagnostics and adapter identification, not version selection.
@@ -137,7 +185,7 @@ impl AnalysisModelKind {
     }
 
     fn resolve_selected(self, directory: &Path, explicit: bool) -> Result<Option<PathBuf>> {
-        let snapshot = ModelCatalogSnapshot::capture()?;
+        let snapshot = self.catalog()?;
         let Some(binding) = snapshot.binding(self).filter(|b| b.record.is_some()) else {
             trace::event("not_loaded", || {
                 serde_json::json!({"model": self.id(), "reason": "disabled_or_unregistered"})
@@ -243,7 +291,13 @@ impl AnalysisModelKind {
     }
 
     pub fn load_for_pool(self, path: &Path, ep: &str) -> Result<(AnalysisModel, Option<Arc<SessionTrace>>)> {
-        let snapshot = ModelCatalogSnapshot::capture()?;
+        self.load_with_arena_limit(path, ep, None)
+    }
+
+    /// A session-specific CUDA cap must not inherit the unbounded environment allocator.
+    pub fn load_with_arena_limit(self, path: &Path, ep: &str, arena: Option<usize>) -> Result<(AnalysisModel, Option<Arc<SessionTrace>>)> {
+        ensure!(arena.is_none_or(|bytes| bytes > 0 && ep == "cuda"), "invalid analysis arena limit");
+        let snapshot = self.catalog()?;
         let record = snapshot.analysis_record(self)
             .with_context(|| format!("{}: disabled or unregistered", self.id()))?;
         ensure!(path.file_name().and_then(|s| s.to_str()) == Some(record.filename.as_str()),
@@ -254,13 +308,14 @@ impl AnalysisModelKind {
             ort::ep::CPU::default().build().error_on_failure()
         } else {
             let policy = self.cuda_policy();
-            let selected = crate::session::accelerated_providers_for_policy(policy.clone())
+            let selected = crate::session::accelerated_providers_with_limit(policy.clone(), arena)
                 .into_iter()
                 .find(|(kind, _)| kind.label().eq_ignore_ascii_case(ep))
                 .context("analysis execution provider unavailable")?;
             if selected.0 == crate::session::AcceleratedProvider::Cuda {
                 trace::event("cuda_options", || serde_json::json!({
                     "model":self.filename(), "cuda_ordinal":crate::session::active_cuda_device_id(),
+                    "session_arena_limit":arena,
                     "conv_algo_search":policy.conv_algo_label(),
                     "conv_max_workspace":policy.conv_max_workspace, "tf32":policy.tf32_label(),
                     "precision":policy.precision_label(ep),
@@ -270,7 +325,7 @@ impl AnalysisModelKind {
         };
         let builder = crate::session::apply_shared_session_options(
             Session::builder()?,
-            ep != "cpu",
+            ep != "cpu" && arena.is_none(),
         )?
             .with_no_environment_execution_providers()
             .map_err(|e| anyhow::anyhow!("{e:?}"))?
@@ -296,7 +351,9 @@ impl AnalysisModelKind {
             }), "{}: weights changed before load", self.id());
         let session = loader.load(builder)?;
         let trace = trace.map(|t| t.loaded(&session, ep));
-        let shrink_dev = if ep.eq_ignore_ascii_case("cuda") {
+        let shrink_dev = if arena.is_some() {
+            crate::session::active_cuda_device_id()
+        } else if ep.eq_ignore_ascii_case("cuda") {
             crate::session::active_cuda_device_id()
                 .filter(|&d| crate::session::ensure_shared_cuda_env_allocator(d))
         } else {

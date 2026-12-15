@@ -340,12 +340,10 @@ impl Canvas {
                 let ov_start = (vis_start - pad).floor().max(Vec2::ZERO);
                 let ov_end = (vis_end + pad).ceil().min(full);
                 let ov_extent = (ov_end - ov_start).max(Vec2::splat(1.));
-                let tile_cap = (bounds.max_elem() * 1.5)
-                    .ceil()
-                    .clamp(
-                        MIN_PREVIEW_EDGE as f32,
-                        pm_render_contract::MAX_PREVIEW_WIDTH as f32,
-                    ) as u32;
+                let tile_cap = (bounds.max_elem() * 1.5).ceil().clamp(
+                    MIN_PREVIEW_EDGE as f32,
+                    pm_render_contract::MAX_PREVIEW_WIDTH as f32,
+                ) as u32;
                 let edge = ((ov_extent.max_elem() * self.scale.min(1.)).ceil() as u32)
                     .clamp(MIN_PREVIEW_EDGE, tile_cap);
                 // Reuse the already-rendered overscan tile whenever the viewport stays inside it
@@ -368,7 +366,11 @@ impl Canvas {
                         let cached_density =
                             (cached.edge as f32 / r.width.max(r.height).max(1) as f32).min(1.);
                         let desired_density = (edge as f32 / ov_extent.max_elem()).min(1.);
-                        let (lo, hi) = if interactive { (0.65, 1.85) } else { (0.92, 1.60) };
+                        let (lo, hi) = if interactive {
+                            (0.65, 1.85)
+                        } else {
+                            (0.92, 1.60)
+                        };
                         let sharp_ok = cached_density >= desired_density * lo
                             && (desired_density >= 0.99 || cached_density <= desired_density * hi);
                         if covered && sharp_ok {
@@ -419,7 +421,10 @@ impl Canvas {
             let full = egui::vec2(size.width as f32, size.height as f32);
             let fit = (self.area * self.dpi / full).min_elem().min(1.);
             self.scale = self.zoom.unwrap_or(fit);
-            if response.hovered() {
+            if response.hovered()
+                && (allow_pan
+                    || !ui.input(|i| i.pointer.primary_down() || i.pointer.primary_released()))
+            {
                 let scroll = ui.input(|i| i.raw_scroll_delta.y);
                 if scroll != 0. {
                     let next = (self.scale * (scroll * 0.003).exp()).clamp(fit.min(0.1), 16.);

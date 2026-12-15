@@ -14,7 +14,7 @@ use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 
 mod catalog;
-pub use catalog::{ModelCatalogGuard, ModelCatalogSnapshot};
+pub use catalog::{ModelCatalogGuard, ModelCatalogSnapshot, VerifiedRuntimeBinding};
 
 pub use crate::retouch_endpoint::RetouchPaths;
 
@@ -111,17 +111,12 @@ fn find_runtime_entry<'a>(
 
 /// Runtime discovery never revives a removed binding via a legacy flat filename.
 pub fn runtime_discovery_allowed(key_or_filename: &str) -> bool {
-    ModelCatalogSnapshot::capture().is_ok_and(|snapshot| snapshot.runtime_entry(key_or_filename).is_some())
+    ModelCatalogSnapshot::capture_runtime().is_ok_and(|snapshot| snapshot.runtime_entry(key_or_filename).is_some())
 }
 
 /// Resolve a runtime model underneath `models_dir`.
 pub fn resolve_runtime_model_file(models_dir: &Path, key_or_filename: &str) -> Option<PathBuf> {
-    let catalog = ModelCatalogSnapshot::capture().ok()?;
-    let (entry, binding) = catalog.runtime_entry(key_or_filename)?;
-    match binding {
-        Some(binding) => binding.installed_path(models_dir).ok()?.or_else(|| Some(models_dir.join(&entry.path))),
-        None => Some(configured_file(models_dir, entry)),
-    }
+    ModelCatalogSnapshot::capture_runtime().ok()?.runtime_path(models_dir, key_or_filename).ok()
 }
 
 fn configured_file(models_dir: &Path, entry: &RuntimeModelEntry) -> PathBuf {

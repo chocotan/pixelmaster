@@ -3,7 +3,8 @@ use crate::{library::FileStamp, masks, models, render, tools};
 use anyhow::{ensure, Context, Result};
 use pm_engine::project::PhotoEntry;
 use pm_sdk::{
-    CancellationToken, ExportOptions, ModelCatalogSnapshot, PipelineCacheSlotKind, Session,
+    AnalysisRevisions, BackgroundCacheHandle, CancellationToken, ExportOptions,
+    ModelCatalogSnapshot, PipelineCacheSlotKind, Session,
 };
 use std::{
     fs, io,
@@ -18,11 +19,13 @@ use std::{
 pub(super) struct Batch {
     pub items: Vec<(PhotoEntry, Result<Inputs>)>,
     pub prefs: Preferences,
+    pub revisions: Option<Result<AnalysisRevisions>>,
 }
 
 pub(super) struct Inputs {
     source: FileStamp,
     document: pm_render_contract::CustomMaskDocument,
+    pub(super) needs_analysis: bool,
     catalog: Option<ModelCatalogSnapshot>,
 }
 
@@ -34,11 +37,20 @@ impl Inputs {
         let source = source_stamp(&photo.path)?;
         let document = masks::document(photo)?;
         // Pin once per submission. A broken catalog must not reject unrelated photos.
-        let catalog = if models::required(photo, &document) {
+        let geometry = Session::geometry_analysis_scope(&photo.params);
+        let needs_analysis = models::required(photo, &document) || geometry.is_some();
+        let catalog = if needs_analysis || photo.params.ai_denoise_amount > 0. {
             let snapshot = batch
-                .get_or_insert_with(ModelCatalogSnapshot::capture)
+                .get_or_insert_with(ModelCatalogSnapshot::capture_runtime)
                 .as_ref()
-                .map_err(|e| anyhow::anyhow!("无法锁定局部识别模型 · {e:#}"))?;
+                .map_err(|e| anyhow::anyhow!("无法锁定导出模型 · {e:#}"))?;
+            if let Some(scope) = geometry {
+                snapshot
+                    .validate_analysis(scope)
+                    .context("无法锁定几何识别模型")?;
+            } else if needs_analysis {
+                snapshot.validate_base().context("无法锁定局部识别模型")?;
+            }
             Some(snapshot.clone())
         } else {
             None
@@ -46,6 +58,7 @@ impl Inputs {
         Ok(Self {
             source,
             document,
+            needs_analysis,
             catalog,
         })
     }
@@ -64,7 +77,9 @@ pub(super) enum Event {
 }
 
 pub(super) struct Run {
-    pub send: mpsc::Sender<Batch>,
+    send: Option<mpsc::Sender<Batch>>,
+    worker: Option<thread::JoinHandle<()>>,
+    pub cache: BackgroundCacheHandle,
     pending: Arc<AtomicUsize>,
     pub events: mpsc::Receiver<Event>,
     pub cancel: CancellationToken,
@@ -77,7 +92,26 @@ pub(super) struct Run {
     pub progress: f32,
 }
 
+impl Drop for Run {
+    fn drop(&mut self) {
+        self.cancel.cancel();
+        // Disconnect a receiver waiting on a reserved but never submitted batch.
+        self.send.take();
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.join();
+        }
+    }
+}
+
 impl Run {
+    pub fn submit(&self, batch: Batch) -> Result<()> {
+        self.send
+            .as_ref()
+            .context("导出线程已关闭")?
+            .send(batch)
+            .map_err(|_| anyhow::anyhow!("导出线程已关闭"))
+    }
+
     // Zero is terminal: the worker has sent its last result and won't receive again.
     pub fn reserve_batch(&self) -> bool {
         self.pending
@@ -106,6 +140,7 @@ impl Run {
         let pending = Arc::new(AtomicUsize::new(1));
         let remaining = pending.clone();
         let mut session = Session::new(models::config(PipelineCacheSlotKind::Worker))?;
+        let cache = session.background_cache_handle();
         let cancel = session.cancellation_token();
         let report = tx.clone();
         let repaint = ctx.clone();
@@ -125,7 +160,7 @@ impl Run {
             repaint.request_repaint();
         })));
         // The worker releases the session when drained, even if the window never repaints.
-        thread::Builder::new()
+        let worker = thread::Builder::new()
             .name("pm-export".into())
             .stack_size(8 << 20)
             .spawn(move || {
@@ -145,7 +180,9 @@ impl Run {
                             return;
                         }
                         ctx.request_repaint();
-                        let result = export_one(&mut session, &item, inputs, &batch.prefs);
+                        let result = export_one(
+                            &mut session, &item, inputs, &batch.prefs, batch.revisions.as_ref(),
+                        );
                         let cancelled = result
                             .as_ref()
                             .is_err_and(|e| e.is::<pm_sdk::SdkCancellation>());
@@ -168,7 +205,9 @@ impl Run {
                 }
             })?;
         Ok(Self {
-            send,
+            send: Some(send),
+            worker: Some(worker),
+            cache,
             pending,
             events,
             cancel,
@@ -210,6 +249,7 @@ fn export_one(
     photo: &PhotoEntry,
     inputs: Result<Inputs>,
     prefs: &Preferences,
+    revisions: Option<&Result<AnalysisRevisions>>,
 ) -> Result<PathBuf> {
     let cancel = session.cancellation_token();
     let operation = cancel.capture();
@@ -217,6 +257,7 @@ fn export_one(
     let Inputs {
         source,
         document,
+        needs_analysis,
         catalog,
     } = inputs?;
     let _guard = catalog.as_ref().map(ModelCatalogSnapshot::enter);
@@ -235,6 +276,13 @@ fn export_one(
     let format = &prefs.format;
     fs::create_dir_all(&dir).with_context(|| format!("无法创建导出目录 {}", dir.display()))?;
     session.open_for_preview(&photo.path)?;
+    if needs_analysis {
+        let revisions = revisions
+            .context("缺少导出识别快照")?
+            .as_ref()
+            .map_err(|e| anyhow::anyhow!("无法锁定导出识别版本 · {e:#}"))?;
+        session.pin_export_analysis(revisions)?;
+    }
     cancel.check_stamp(&operation)?;
     check_source()?;
     tools::restore(session, photo)?;
@@ -261,7 +309,9 @@ fn export_one(
         output.is_file() && output.len() > 0 && output.len() == result.bytes_written,
         "导出文件为空或不完整"
     );
-    if catalog.is_some() {
+    if let Some(scope) = Session::geometry_analysis_scope(&photo.params) {
+        session.verify_export_analysis(scope, models::required(photo, &document))?;
+    } else if needs_analysis {
         let job = session.prepare_local_masks(false)?;
         ensure!(
             session

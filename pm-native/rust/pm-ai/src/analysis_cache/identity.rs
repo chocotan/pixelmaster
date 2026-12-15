@@ -39,6 +39,7 @@ fn model_files_for_scope<'a>(
     directory: &Path,
     scope: AnalysisScope,
 ) -> Option<(Vec<ModelFile<'a>>, bool)> {
+    catalog.validate_analysis(scope).ok()?;
     let mut files = Vec::new();
     let mut incomplete = false;
     for binding in catalog.bindings(scope) {

@@ -39,7 +39,10 @@ impl Session {
         let bytes_written = export_file::encode(
             &options.path,
             |file| frame.write_exr_to(file),
-            |temporary| self.cancel.with_current_operation_commit(&operation, || export_file::persist(&options.path, temporary)),
+            |temporary| {
+                self.verify_export_inputs(self.export_uses_analysis(recipe))?;
+                self.cancel.with_current_operation_commit(&operation, || export_file::persist(&options.path, temporary))
+            },
         )?;
         self.notify("export", "ready", 1.0);
         Ok(ExportResult {

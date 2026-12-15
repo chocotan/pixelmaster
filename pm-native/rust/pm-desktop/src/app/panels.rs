@@ -74,6 +74,8 @@ impl PhotoSession {
     fn select_adjustment(&mut self, mode: Adjustment) {
         if self.adjustment == Adjustment::Local && mode == Adjustment::Global {
             self.masks.leave_local();
+            self.tools.local_masks_pending = false;
+            self.pending_frame_analysis = None;
         }
         self.adjustment = mode;
     }

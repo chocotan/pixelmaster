@@ -24,9 +24,12 @@ use std::{
 const CPU_RESIDENT_BUDGET: u64 = 1536 * 1024 * 1024;
 
 struct AnalysisSession {
+    kind: AnalysisModelKind,
+    catalog: ModelCatalogSnapshot,
     model: Option<AnalysisModel>,
     trace: Option<Arc<trace::SessionTrace>>,
     actual_ep: &'static str,
+    post_load_arena: Option<pm_ai::session::CudaArenaStats>,
 }
 impl ManagedModel for AnalysisSession {
     const RECLAIM_HOOK_ID: &'static str = "analysis_model_pool";
@@ -59,6 +62,26 @@ pub(crate) fn unload_idle_analysis_models(gpu: &GlobalGpuBudgetCoordinator) -> u
     global_manager().unload_idle_models(gpu)
 }
 
+pub(crate) fn unload_stale_device_generation_analysis_models(
+    gpu: &GlobalGpuBudgetCoordinator,
+) -> usize {
+    global_manager().unload_stale_device_generation(gpu)
+}
+
+pub(crate) fn retire_idle_analysis_models(gpu: &GlobalGpuBudgetCoordinator) -> usize {
+    let Ok(current) = ModelCatalogSnapshot::current_runtime() else {
+        return 0;
+    };
+    let retired = global_manager().unload_idle_matching(gpu, |session| {
+        current.retires_analysis(session.kind, &session.catalog)
+    });
+    if retired != 0 {
+        trace::event("analysis_retire", || json!({"count":retired,
+            "catalog":trace::hex(current.catalog_fingerprint())}));
+    }
+    retired
+}
+
 pub(crate) struct SharedAnalysisModels {
     directory: PathBuf,
     cpu: bool,
@@ -68,6 +91,10 @@ pub(crate) struct SharedAnalysisModels {
     priority: GpuPriority,
     cancellation: Option<(CancellationToken, OperationStamp)>,
     production: Option<crate::execution::ProductionContext>,
+    node_cache: Option<(
+        Arc<pm_ai::analyzer::AnalysisNodeCache>,
+        pm_ai::analyzer::AnalysisNodeCacheContext,
+    )>,
 }
 impl SharedAnalysisModels {
     pub(crate) fn new(
@@ -86,22 +113,27 @@ impl SharedAnalysisModels {
             priority,
             cancellation,
             production: None,
+            node_cache: None,
         })
     }
-    pub(crate) fn shared(directory: PathBuf, cpu: bool, hub: Arc<SessionCacheHub>, production: &crate::execution::ProductionContext) -> Arc<Self> {
+    pub(crate) fn shared(
+        directory: PathBuf,
+        cpu: bool,
+        hub: Arc<SessionCacheHub>,
+        production: &crate::execution::ProductionContext,
+        node_cache: Option<(
+            Arc<pm_ai::analyzer::AnalysisNodeCache>,
+            pm_ai::analyzer::AnalysisNodeCacheContext,
+        )>,
+    ) -> Arc<Self> {
         let mut provider = Self::new(directory, cpu, hub, production.priority(), None);
-        Arc::get_mut(&mut provider).expect("new analysis provider").production = Some(production.clone());
+        let inner = Arc::get_mut(&mut provider).expect("new analysis provider");
+        inner.production = Some(production.clone());
+        inner.node_cache = node_cache;
         provider
     }
     pub(crate) fn fell_back(&self) -> bool {
         self.fell_back.load(Ordering::Acquire)
-    }
-
-    pub(crate) fn analyze(
-        self: Arc<Self>,
-        decoded: &pm_engine::DecodedImage,
-    ) -> Result<(pm_ai::analyzer::PhotoAnalysis, f64, f64)> {
-        self.analyze_with_scope(decoded, pm_ai::analyzer::AnalysisScope::Full)
     }
 
     pub(crate) fn analyze_with_scope(
@@ -129,6 +161,9 @@ impl SharedAnalysisModels {
         let _catalog = ModelCatalogSnapshot::capture()?.enter();
         let gpu = self.gpu.clone();
         let mut analyzer = crate::NativePhotoAnalyzer::with_provider(&self.directory, self.clone());
+        if let Some((cache, ctx)) = &self.node_cache {
+            analyzer = analyzer.with_node_cache(Arc::clone(cache), ctx.clone());
+        }
         trace::event("analysis_start", || json!({
             "priority":format!("{:?}",self.priority), "cpu_backend":self.cpu,
             "scope":format!("{:?}", scope), "upgrade_from_base": base.is_some(),
@@ -151,7 +186,8 @@ impl SharedAnalysisModels {
         let unloaded = if std::env::var("PM_UNLOAD_ANALYSIS_AFTER_RUN").as_deref() == Ok("1") {
             unload_idle_analysis_models(&gpu)
         } else {
-            0
+            // The directory may have changed while the last lease was running.
+            retire_idle_analysis_models(&gpu)
         };
         let unload_ms = started.elapsed().as_secs_f64() * 1000.0;
         trace::event("analysis_finish", || json!({"analysis_ms":analysis_ms, "unload_ms":unload_ms,
@@ -173,6 +209,17 @@ impl SharedAnalysisModels {
         }
         Ok(())
     }
+}
+
+// Enforced per-session CUDA arena ceilings, not calibration samples. The arena can
+// retain scratch after Run, so its entire limit stays charged until slot eviction.
+fn cuda_arena_limit(kind: AnalysisModelKind) -> usize {
+    let mib = match kind {
+        AnalysisModelKind::FaceParser => 1536,
+        AnalysisModelKind::BodyParser => 1024,
+        _ => 512,
+    };
+    mib * 1024 * 1024
 }
 
 fn model_key(
@@ -199,6 +246,8 @@ fn model_key(
     options.extend_from_slice(&(kind.intra_threads(ep) as u64).to_le_bytes());
     options.extend_from_slice(pm_ai::session::ort_runtime_fingerprint().as_bytes());
     if ep == "cuda" {
+        options.extend_from_slice(b"cuda:private-arena:v1");
+        options.extend_from_slice(&(cuda_arena_limit(kind) as u64).to_le_bytes());
         options.extend_from_slice(b"cuda:same-as-requested:max-workspace=");
         options.push(u8::from(policy.conv_max_workspace));
         options.extend_from_slice(b":tf32=");
@@ -208,6 +257,41 @@ fn model_key(
     }
     key.session_options_hash = pm_cache::sha256_bytes(&options);
     key
+}
+
+// Calibration covers the entire adapter input contract, not just one observed crop.
+// SCRFD can use any stride-32 canvas up to 640 on either axis, including its second pass.
+fn workspace_shape_bound(kind: AnalysisModelKind) -> &'static str {
+    use AnalysisModelKind::*;
+    match kind {
+        Scrfd => "analysis-v1:1x3x[32:32:640]x[32:32:640]",
+        Landmark | Landmark142 => "analysis-v1:1x3x192x192",
+        LandmarkExt52 => "analysis-v1:1x3x128x128",
+        Pose => "analysis-v1:1x3x640x640",
+        BodyParser | BodyShapingLocal => "analysis-v1:1x3x512x384",
+        FaceParser => "analysis-v1:1x3x512x512",
+        FaceFlow => "analysis-v1:1x3x256x256",
+        FaceSmoothFlow => "analysis-v1:1x4x256x256",
+        BodySlimFlow => "analysis-v1:1x18x256x256",
+        BodyCondition => "analysis-v1:1x3x96x96",
+        BodyShaping => "analysis-v1:1x3x256x256+1x14x256x256+1i64",
+    }
+}
+
+/// Separate host<->device staging transfer bytes for one batch-1 input+output tensor exchange.
+fn estimated_transfer_bytes(kind: AnalysisModelKind) -> u64 {
+    use AnalysisModelKind::*;
+    const MIB: u64 = 1024 * 1024;
+    match kind {
+        Scrfd | Pose => 6 * MIB,
+        Landmark | Landmark142 | LandmarkExt52 | BodyCondition => MIB,
+        BodyParser => 24 * MIB,
+        FaceParser => 24 * MIB,
+        FaceFlow | FaceSmoothFlow => 2 * MIB,
+        BodySlimFlow => 6 * MIB,
+        BodyShaping => 6 * MIB,
+        BodyShapingLocal => 16 * MIB,
+    }
 }
 
 impl AnalysisModelProvider for SharedAnalysisModels {
@@ -235,6 +319,7 @@ impl AnalysisModelProvider for SharedAnalysisModels {
         let Some(path) = kind.resolve(&self.directory).inspect_err(|e| {
             if !strict {
                 self.fell_back.store(true, Ordering::Release);
+                pm_ai::analyzer::mark_current_node_fallback();
             }
             trace::event("not_loaded", || json!({"model":kind.id(),"reason":"resolve_error","error":format!("{e:#}")}));
         })? else {
@@ -258,8 +343,7 @@ impl AnalysisModelProvider for SharedAnalysisModels {
         let model_bytes = artifact.external_data.values().fold(artifact.bytes, |sum, data| {
             sum.saturating_add(data.bytes)
         });
-        // Estimates are conservative admission inputs, not measured VRAM peaks.
-        let resident_bytes = model_bytes
+        let host_estimate = model_bytes
             .saturating_add(model_bytes / 2)
             .saturating_add(160 * 1024 * 1024);
         let providers = kind.providers(self.cpu);
@@ -270,162 +354,404 @@ impl AnalysisModelProvider for SharedAnalysisModels {
         let mut last_error = None;
         for (index, &ep) in providers.iter().enumerate() {
             let next_ep = providers.get(index + 1);
-            self.check()?;
-            let cpu = ep == "cpu";
-            let mut key = model_key(
-                kind,
-                sha,
-                external,
-                ep,
-                &self.gpu.device_key().canonical_uuid_or_key(),
-            );
-            key.session_options_hash = ArtifactKey::new(
-                "analysis/session",
-                1,
-                &[
-                    &key.session_options_hash,
-                    record.id.as_bytes(),
-                    model_name.as_bytes(),
-                    record.source.revision.as_bytes(),
-                ],
-            ).0;
-            let _work = crate::runtime::work_admission::admit_model(
-                &self.gpu, model_name, resident_bytes.max(256 * 1024 * 1024),
-                || self.production.as_ref().map_or(self.priority, |p| p.priority()),
-                || self.check(),
-            )?;
-            let started = trace::timer();
-            let acquisition = self.manager.acquire_or_begin_load_checked(
-                &key,
-                Arc::new(Mutex::new(None)),
-                &self.gpu,
-                &|| self.check(),
-            )?;
-            let pool_wait_ms = trace::ms(started);
-            let request = GpuReservationRequest {
-                consumer: GpuConsumerKind::Analysis,
-                priority: self.production.as_ref().map_or(self.priority, |p| p.priority()),
-                resident_bytes,
-                verified_peak_workspace_bytes: None,
-                fallback_workspace_bytes: resident_bytes.max(256 * 1024 * 1024),
-                adds_model_session: matches!(&acquisition, AcquireSlotOutcome::LoadOwner(_)),
-                allow_cpu_fallback: true,
-                label: key.slot_label(),
-            };
-            let mut request = request;
-            if !request.adds_model_session {
-                request.resident_bytes = 0;
-            }
-            let started = trace::timer();
-            let admission = if cpu {
-                None
-            } else {
-                Some(match &acquisition {
-                    AcquireSlotOutcome::LoadOwner(ticket) => ticket.reserve_gpu_slot(&request),
-                    AcquireSlotOutcome::Hit { .. } => self.gpu.try_acquire(&request),
-                })
-            };
-            let budget_ms = trace::ms(started);
-            trace::event("admission", || json!({"model":model_name,"attempt_ep":ep,"pool_wait_ms":pool_wait_ms,
-                "session_options_sha256":trace::hex(key.session_options_hash),
-                "pool":if request.adds_model_session {"load_owner"} else {"hit"},
-                "resident_bytes":request.resident_bytes,"fallback_workspace_bytes":request.fallback_workspace_bytes,
-                "cpu_budget_bytes":CPU_RESIDENT_BUDGET,"budget_ms":budget_ms,
-                "decision":admission.as_ref().map(|d|format!("{d:?}")).unwrap_or_else(||"cpu_no_gpu_request".into())}));
-            let _workspace = match admission {
-                None => None,
-                Some(GpuAdmissionDecision::Granted { reservation_id }) => {
-                    Some(GpuReservationLease::new(reservation_id, self.gpu.clone()))
+            let mut device_loss_retried = false;
+            loop {
+                self.check()?;
+                let cpu = ep == "cpu";
+                let arena = (ep == "cuda").then(|| cuda_arena_limit(kind));
+                // Keep a separate allowance for driver/library allocations outside the ORT arena.
+                let resident_bytes = arena.map_or(host_estimate, |limit| limit as u64 + (128 << 20));
+                let transfer_bytes = if cpu { 0 } else { estimated_transfer_bytes(kind) };
+                let mut key = model_key(
+                    kind,
+                    sha,
+                    external,
+                    ep,
+                    &self.gpu.device_key().canonical_uuid_or_key(),
+                );
+                key.session_options_hash = ArtifactKey::new(
+                    "analysis/session",
+                    1,
+                    &[
+                        &key.session_options_hash,
+                        record.id.as_bytes(),
+                        model_name.as_bytes(),
+                        record.source.revision.as_bytes(),
+                    ],
+                ).0;
+                let label = key.slot_label();
+                let shape_bound = workspace_shape_bound(kind);
+                let generation = self.gpu.device_generation();
+                let verified_peak_workspace_bytes = if cpu {
+                    None
+                } else {
+                    self.gpu
+                        .verified_shape_peak_for_generation(generation, &label, shape_bound)
+                };
+                let fallback_workspace_bytes = if arena.is_some() { 256 << 20 } else { 0 };
+                if !cpu && verified_peak_workspace_bytes.is_none() && fallback_workspace_bytes == 0 {
+                    trace::event("fallback", || json!({"model":model_name,"attempt_ep":ep,
+                        "next_ep":next_ep,"reason":"unbounded_workspace"}));
+                    last_error = Some(anyhow::anyhow!("{model_name}: no workspace bound for {ep}"));
+                    break;
                 }
-                Some(decision) => {
-                    trace::event("fallback", || json!({"model":model_name,"attempt_ep":ep,"next_ep":next_ep,
-                        "reason":"budget","decision":format!("{decision:?}")}));
-                    last_error = Some(anyhow::anyhow!("analysis budget admission: {decision:?}"));
-                    drop(acquisition);
-                    continue;
-                }
-            };
-            let (slot, lease) = match acquisition {
-                AcquireSlotOutcome::Hit { slot, lease, .. } => (slot, lease),
-                AcquireSlotOutcome::LoadOwner(ticket) => {
-                    if cpu {
-                        self.manager.trim_idle_cpu_to_budget(
-                            CPU_RESIDENT_BUDGET.saturating_sub(resident_bytes),
-                            &self.gpu,
-                        );
-                    }
-                    let started = trace::timer();
-                    // load_for_pool binds exactly one EP or fails; retries get their own key.
-                    let loaded = kind.load_for_pool(path, ep);
-                    let create_ms = trace::ms(started);
-                    trace::event("create", || json!({"model":model_name,"attempt_ep":ep,"create_ms":create_ms,
-                        "ok":loaded.is_ok(),"session_id":loaded.as_ref().ok().and_then(|(_,t)|t.as_ref().map(|t|t.id))}));
-                    self.check()?;
-                    match loaded {
-                        Ok((model, trace)) => {
-                            ensure!(
-                                kind.resolve(&self.directory)?.as_ref() == Some(path),
-                                "analysis model changed during load"
-                            );
-                            let slot = ticket.slot().clone();
-                            *slot
-                                .lock()
-                                .map_err(|_| anyhow::anyhow!("analysis model lock poisoned"))? =
-                                Some(AnalysisSession {
-                                    model: Some(model),
-                                    trace,
-                                    actual_ep: ep,
-                                });
-                            let lease = ticket.finish_running_checked(resident_bytes, cpu)?;
-                            (slot, lease)
+                // Wait before taking a pool ticket; contention is not an EP failure.
+                let work = crate::runtime::work_admission::admit_model(
+                    &self.gpu, model_name, cpu, verified_peak_workspace_bytes, fallback_workspace_bytes,
+                    || self.production.as_ref().map_or((self.priority, None, None), |p| p.scheduling_interest()),
+                    || self.check(),
+                )?;
+                let started = trace::timer();
+                let acquisition = match self.manager.acquire_or_begin_load_checked(
+                    &key,
+                    Arc::new(Mutex::new(None)),
+                    &self.gpu,
+                    &|| self.check(),
+                ) {
+                    Ok(acq) => acq,
+                    Err(error) if !cpu && (self.gpu.device_generation() != generation
+                        || pm_ai::session::is_cuda_device_loss_message(&format!("{error:#}"))) =>
+                    {
+                        drop(work);
+                        if self.gpu.device_generation() == generation {
+                            self.gpu.device_lost();
                         }
-                        Err(error) => {
-                            trace::event("fallback", || json!({"model":model_name, "attempt_ep":ep, "next_ep":next_ep,
-                                "reason":"load_failed", "error":format!("{error:#}")}));
-                            last_error = Some(error);
+                        let evicted = self.manager.unload_stale_device_generation(&self.gpu);
+                        if !device_loss_retried {
+                            device_loss_retried = true;
+                            trace::event("device_loss_recovery", || json!({
+                                "model": model_name, "phase": "acquire", "attempt": 1,
+                                "old_generation": generation, "new_generation": self.gpu.device_generation(),
+                                "evicted_stale_slots": evicted, "reason": format!("{error:#}"),
+                            }));
                             continue;
                         }
+                        trace::event("device_loss_terminal", || json!({
+                            "model": model_name, "phase": "acquire",
+                            "old_generation": generation, "new_generation": self.gpu.device_generation(),
+                            "error": format!("{error:#}"),
+                        }));
+                        return Err(error.context("analysis device lost during recovery retry"));
                     }
+                    Err(error) => return Err(error),
+                };
+                let pool_wait_ms = trace::ms(started);
+                if !cpu && self.gpu.device_generation() != generation {
+                    drop(acquisition);
+                    drop(work);
+                    let evicted = self.manager.unload_stale_device_generation(&self.gpu);
+                    if !device_loss_retried {
+                        device_loss_retried = true;
+                        trace::event("device_loss_recovery", || json!({
+                            "model": model_name, "phase": "post_acquire", "attempt": 1,
+                            "old_generation": generation, "new_generation": self.gpu.device_generation(),
+                            "evicted_stale_slots": evicted,
+                        }));
+                        continue;
+                    }
+                    trace::event("device_loss_terminal", || json!({
+                        "model": model_name, "phase": "post_acquire",
+                        "old_generation": generation, "new_generation": self.gpu.device_generation(),
+                    }));
+                    anyhow::bail!("device lost during recovery retry for {model_name}");
                 }
-            };
-            let result = (|| {
-                self.check()?;
+                let mut request = GpuReservationRequest {
+                    consumer: GpuConsumerKind::Analysis,
+                    priority: self.production.as_ref().map_or(self.priority, |p| p.priority()),
+                    resident_bytes,
+                    verified_peak_workspace_bytes,
+                    fallback_workspace_bytes,
+                    adds_model_session: matches!(&acquisition, AcquireSlotOutcome::LoadOwner(_)),
+                    allow_cpu_fallback: true,
+                    label: label.clone(),
+                };
+                if !request.adds_model_session {
+                    request.resident_bytes = 0;
+                }
                 let started = trace::timer();
-                let mut guard = loop {
-                    match slot.try_lock() {
-                        Ok(guard) => break guard,
-                        Err(std::sync::TryLockError::Poisoned(_)) => {
-                            anyhow::bail!("analysis model lock poisoned")
+                let admission = if cpu {
+                    None
+                } else {
+                    Some(match &acquisition {
+                        AcquireSlotOutcome::LoadOwner(ticket) => {
+                            ticket.reserve_gpu_slot_with_transfer(&request, transfer_bytes)
                         }
-                        Err(std::sync::TryLockError::WouldBlock) => {
-                            self.check()?;
-                            std::thread::park_timeout(std::time::Duration::from_millis(10));
+                        AcquireSlotOutcome::Hit { .. } => {
+                            self.gpu.try_acquire_with_transfer(&request, transfer_bytes)
+                        }
+                    })
+                };
+                let budget_ms = trace::ms(started);
+                trace::event("admission", || json!({"model":model_name,"attempt_ep":ep,"pool_wait_ms":pool_wait_ms,
+                    "session_options_sha256":trace::hex(key.session_options_hash),
+                    "slot":request.label,"shape_bound":shape_bound,"verified_peak_workspace_bytes":verified_peak_workspace_bytes,
+                    "session_arena_limit":arena,"transfer_bytes":transfer_bytes,"device_generation":generation,
+                    "pool":if request.adds_model_session {"load_owner"} else {"hit"},
+                    "resident_bytes":request.resident_bytes,"fallback_workspace_bytes":request.fallback_workspace_bytes,
+                    "cpu_budget_bytes":CPU_RESIDENT_BUDGET,"budget_ms":budget_ms,
+                    "decision":admission.as_ref().map(|d|format!("{d:?}")).unwrap_or_else(||"cpu_no_gpu_request".into())}));
+                let workspace = match admission {
+                    None => None,
+                    Some(GpuAdmissionDecision::Granted { reservation_id }) => {
+                        Some(GpuReservationLease::new(reservation_id, self.gpu.clone()))
+                    }
+                    Some(decision) => {
+                        if !cpu && self.gpu.device_generation() != generation && !device_loss_retried {
+                            drop(acquisition);
+                            drop(work);
+                            let evicted = self.manager.unload_stale_device_generation(&self.gpu);
+                            device_loss_retried = true;
+                            trace::event("device_loss_recovery", || json!({
+                                "model": model_name, "phase": "admission", "attempt": 1,
+                                "old_generation": generation, "new_generation": self.gpu.device_generation(),
+                                "evicted_stale_slots": evicted,
+                            }));
+                            continue;
+                        }
+                        trace::event("fallback", || json!({"model":model_name,"attempt_ep":ep,"next_ep":next_ep,
+                            "reason":"budget","decision":format!("{decision:?}")}));
+                        last_error = Some(anyhow::anyhow!("analysis budget admission: {decision:?}"));
+                        drop(acquisition);
+                        drop(work);
+                        break;
+                    }
+                };
+                let cuda_dev = if ep == "cuda" && arena.is_some() {
+                    pm_ai::session::active_cuda_device_id()
+                } else {
+                    None
+                };
+                let (slot, lease) = match acquisition {
+                    AcquireSlotOutcome::Hit { slot, lease, .. } => (slot, lease),
+                    AcquireSlotOutcome::LoadOwner(ticket) => {
+                        if cpu {
+                            self.manager.trim_idle_cpu_to_budget(
+                                CPU_RESIDENT_BUDGET.saturating_sub(resident_bytes),
+                                &self.gpu,
+                            );
+                        }
+                        let started = trace::timer();
+                        // load_for_pool binds exactly one EP or fails; retries get their own key.
+                        let loaded = kind.load_with_arena_limit(path, ep, arena);
+                        let create_ms = trace::ms(started);
+                        trace::event("create", || json!({"model":model_name,"attempt_ep":ep,"create_ms":create_ms,
+                            "ok":loaded.is_ok(),"session_id":loaded.as_ref().ok().and_then(|(_,t)|t.as_ref().map(|t|t.id))}));
+                        self.check()?;
+                        match loaded {
+                            Ok((model, trace)) => {
+                                ensure!(
+                                    kind.resolve(&self.directory)?.as_ref() == Some(path),
+                                    "analysis model changed during load"
+                                );
+                                let post_load_arena =
+                                    cuda_dev.and_then(|dev| model.cuda_arena_stats(dev).ok());
+                                let slot = ticket.slot().clone();
+                                *slot
+                                    .lock()
+                                    .map_err(|_| anyhow::anyhow!("analysis model lock poisoned"))? =
+                                    Some(AnalysisSession {
+                                        kind,
+                                        catalog: catalog.clone(),
+                                        model: Some(model),
+                                        trace,
+                                        actual_ep: ep,
+                                        post_load_arena,
+                                    });
+                                match ticket.finish_running_checked(resident_bytes, cpu) {
+                                    Ok(lease) => (slot, lease),
+                                    Err(error) if !cpu && self.gpu.device_generation() != generation => {
+                                        drop(workspace);
+                                        drop(work);
+                                        let evicted = self.manager.unload_stale_device_generation(&self.gpu);
+                                        if !device_loss_retried {
+                                            device_loss_retried = true;
+                                            trace::event("device_loss_recovery", || json!({
+                                                "model": model_name, "phase": "publish", "attempt": 1,
+                                                "old_generation": generation, "new_generation": self.gpu.device_generation(),
+                                                "evicted_stale_slots": evicted, "reason": format!("{error:#}"),
+                                            }));
+                                            continue;
+                                        }
+                                        trace::event("device_loss_terminal", || json!({
+                                            "model": model_name, "phase": "publish",
+                                            "old_generation": generation, "new_generation": self.gpu.device_generation(),
+                                            "error": format!("{error:#}"),
+                                        }));
+                                        return Err(error.context("analysis device lost during recovery retry"));
+                                    }
+                                    Err(error) => return Err(error),
+                                }
+                            }
+                            Err(error) => {
+                                let is_dev_loss = !cpu
+                                    && (self.gpu.device_generation() != generation
+                                        || pm_ai::session::is_cuda_device_loss_message(&format!("{error:#}")));
+                                drop(ticket);
+                                drop(workspace);
+                                drop(work);
+                                if is_dev_loss {
+                                    if self.gpu.device_generation() == generation {
+                                        self.gpu.device_lost();
+                                    }
+                                    let evicted = self.manager.unload_stale_device_generation(&self.gpu);
+                                    if !device_loss_retried {
+                                        device_loss_retried = true;
+                                        trace::event("device_loss_recovery", || json!({
+                                            "model": model_name, "phase": "load", "attempt": 1,
+                                            "old_generation": generation, "new_generation": self.gpu.device_generation(),
+                                            "evicted_stale_slots": evicted, "reason": format!("{error:#}"),
+                                        }));
+                                        continue;
+                                    }
+                                    trace::event("device_loss_terminal", || json!({
+                                        "model": model_name, "phase": "load",
+                                        "old_generation": generation, "new_generation": self.gpu.device_generation(),
+                                        "error": format!("{error:#}"),
+                                    }));
+                                    return Err(error.context("analysis CUDA device lost during recovery retry"));
+                                }
+                                trace::event("fallback", || json!({"model":model_name, "attempt_ep":ep, "next_ep":next_ep,
+                                    "reason":"load_failed", "error":format!("{error:#}")}));
+                                last_error = Some(error);
+                                break;
+                            }
                         }
                     }
                 };
-                self.check()?;
-                let lock_wait_ms = trace::ms(started);
-                let session = guard.as_mut().context("leased analysis model was unloaded")?;
-                let fallback = session.actual_ep != providers[0];
-                let model = session.model.as_mut().context("leased analysis model was unloaded")?;
-                let _trace_lease = session.trace.as_ref().map(|t| t.lease());
-                let started = trace::timer();
-                let result = run(model);
-                let callback_ms = trace::ms(started);
-                if fallback || (!strict && result.is_err()) {
-                    self.fell_back.store(true, Ordering::Release);
+                let mut observed_device_loss = false;
+                let result = (|| {
+                    self.check()?;
+                    let started = trace::timer();
+                    let mut guard = loop {
+                        match slot.try_lock() {
+                            Ok(guard) => break guard,
+                            Err(std::sync::TryLockError::Poisoned(_)) => {
+                                anyhow::bail!("analysis model lock poisoned")
+                            }
+                            Err(std::sync::TryLockError::WouldBlock) => {
+                                self.check()?;
+                                std::thread::park_timeout(std::time::Duration::from_millis(10));
+                            }
+                        }
+                    };
+                    self.check()?;
+                    let lock_wait_ms = trace::ms(started);
+                    let session = guard.as_mut().context("leased analysis model was unloaded")?;
+                    let fallback = session.actual_ep != providers[0];
+                    let post_load_arena = session.post_load_arena;
+                    let session_ep = session.actual_ep;
+                    let session_id = session.trace.as_ref().map(|t| t.id);
+                    let model = session.model.as_mut().context("leased analysis model was unloaded")?;
+                    let before_allocs = cuda_dev
+                        .and_then(|dev| model.cuda_arena_stats(dev).ok())
+                        .map(|s| s.num_allocs);
+                    let _trace_lease = session.trace.as_ref().map(|t| t.lease());
+                    let started = trace::timer();
+                    let result = run(model);
+                    let callback_ms = trace::ms(started);
+                    if !cpu {
+                        let gen_changed = self.gpu.device_generation() != generation;
+                        let err_dev_loss = result.as_ref().err().is_some_and(|e| {
+                            pm_ai::session::is_cuda_device_loss_message(&format!("{e:#}"))
+                        });
+                        if gen_changed || err_dev_loss {
+                            observed_device_loss = true;
+                        } else if result.is_ok() {
+                            // Genuine ORT private CUDA BFC arena peak calibration:
+                            // requires actual CUDA allocations during this run and full shape-bound coverage.
+                            if let (Some(dev), Some(before)) = (cuda_dev, before_allocs) {
+                                if model.covered_shape_bound() {
+                                    if let Ok(after) = model.cuda_arena_stats(dev) {
+                                        let delta_allocs = after.num_allocs.saturating_sub(before);
+                                        if delta_allocs > 0 {
+                                            let baseline_in_use =
+                                                post_load_arena.map_or(0, |b| b.in_use_bytes);
+                                            let arena_peak = after
+                                                .max_in_use_bytes
+                                                .max(after.total_allocated_bytes);
+                                            let workspace_delta =
+                                                arena_peak.saturating_sub(baseline_in_use);
+                                            let observed_workspace =
+                                                workspace_delta.max(after.max_alloc_size_bytes);
+                                            if observed_workspace > 0 {
+                                                let recorded = self
+                                                    .gpu
+                                                    .record_verified_shape_peak_for_generation(
+                                                        generation,
+                                                        &request.label,
+                                                        shape_bound,
+                                                        observed_workspace,
+                                                        "ort_cuda_arena_stats",
+                                                    );
+                                                trace::event("cuda_calibrate", || json!({
+                                                    "model": model_name,
+                                                    "slot": request.label,
+                                                    "shape_bound": shape_bound,
+                                                    "batch": 1,
+                                                    "device_generation": generation,
+                                                    "cuda_device": dev,
+                                                    "baseline_in_use": baseline_in_use,
+                                                    "after_max_in_use": after.max_in_use_bytes,
+                                                    "after_total_allocated": after.total_allocated_bytes,
+                                                    "after_max_alloc_size": after.max_alloc_size_bytes,
+                                                    "delta_allocs": delta_allocs,
+                                                    "verified_peak_workspace_bytes": observed_workspace,
+                                                    "recorded": recorded,
+                                                    "source": "ort_cuda_arena_stats",
+                                                }));
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if !observed_device_loss && (fallback || (!strict && result.is_err())) {
+                        self.fell_back.store(true, Ordering::Release);
+                        pm_ai::analyzer::mark_current_node_fallback();
+                    }
+                    trace::event("execute", || json!({"model":model_name, "session_ep":session_ep,
+                        "session_id":session_id, "hot_hit":!request.adds_model_session,
+                        "lock_wait_ms":lock_wait_ms,"callback_ms":callback_ms, "fallback":fallback,
+                        "device_loss":observed_device_loss,
+                        "error":result.as_ref().err().map(|e|format!("{e:#}"))}));
+                    self.check()?;
+                    result
+                })();
+                drop(lease);
+                drop(workspace);
+                drop(work);
+                if observed_device_loss {
+                    if self.gpu.device_generation() == generation {
+                        self.gpu.device_lost();
+                    }
+                    let evicted = self.manager.unload_stale_device_generation(&self.gpu);
+                    if !device_loss_retried {
+                        device_loss_retried = true;
+                        trace::event("device_loss_recovery", || json!({
+                            "model": model_name, "phase": "execute", "attempt": 1,
+                            "old_generation": generation, "new_generation": self.gpu.device_generation(),
+                            "evicted_stale_slots": evicted,
+                            "reason": result.as_ref().err().map(|e| format!("{e:#}")),
+                        }));
+                        continue;
+                    }
+                    trace::event("device_loss_terminal", || json!({
+                        "model": model_name, "phase": "execute",
+                        "old_generation": generation, "new_generation": self.gpu.device_generation(),
+                        "error": result.as_ref().err().map(|e| format!("{e:#}")),
+                    }));
+                    return match result {
+                        Err(err) => Err(err.context("analysis CUDA device lost during recovery retry")),
+                        Ok(()) => Err(anyhow::anyhow!(
+                            "analysis device generation lost during recovery retry for {model_name}"
+                        )),
+                    };
                 }
-                trace::event("execute", || json!({"model":model_name, "session_ep":session.actual_ep,
-                    "session_id":session.trace.as_ref().map(|t|t.id), "hot_hit":!request.adds_model_session,
-                    "lock_wait_ms":lock_wait_ms,"callback_ms":callback_ms, "fallback":fallback,
-                    "error":result.as_ref().err().map(|e|format!("{e:#}"))}));
-                self.check()?;
-                result
-            })();
-            drop(lease);
-            self.manager
-                .trim_idle_cpu_to_budget(CPU_RESIDENT_BUDGET, &self.gpu);
-            return result;
+                self.manager
+                    .trim_idle_cpu_to_budget(CPU_RESIDENT_BUDGET, &self.gpu);
+                return result;
+            }
         }
         self.check()?;
         trace::event("not_loaded", || json!({"model":model_name, "reason":"providers_exhausted",
@@ -434,6 +760,7 @@ impl AnalysisModelProvider for SharedAnalysisModels {
             return Err(last_error.context("no analysis execution provider available")?);
         }
         self.fell_back.store(true, Ordering::Release);
+        pm_ai::analyzer::mark_current_node_fallback();
         Ok(())
     }
 }

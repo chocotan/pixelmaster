@@ -44,6 +44,9 @@ pub(super) struct OverlayFingerprint {
     pub(super) dense: Vec<f32>,
     pub(super) local_masks: serde_json::Value,
     pub(super) liquify: serde_json::Value,
+    pub(super) dcp_profile_path: Option<String>,
+    pub(super) profile_amount_bits: u32,
+    pub(super) ai_denoise_amount_bits: u32,
 }
 
 impl OverlayFingerprint {
@@ -57,6 +60,9 @@ impl OverlayFingerprint {
             dense: pm_sdk::Session::mask_warp_signature(&photo.params),
             local_masks: photo.local_masks.clone(),
             liquify: photo.tool_state["manualLiquify"].clone(),
+            dcp_profile_path: photo.dcp_profile_path().map(str::to_owned),
+            profile_amount_bits: photo.params.profile_amount.to_bits(),
+            ai_denoise_amount_bits: photo.params.ai_denoise_amount.to_bits(),
         }
     }
 }
@@ -72,10 +78,12 @@ pub(super) struct PhotoSession {
     pub(super) info: Option<LoadedPhotoInfo>,
     pub(super) masks: Masks,
     pub(super) analysis_rev: u64,
+    pub(super) pending_frame_analysis: Option<render::InstalledAnalysis>,
     pub(super) overlay_rev: u64,
     pub(super) overlay_edit: u64,
     pub(super) overlay_fingerprint: Option<OverlayFingerprint>,
-    pub(super) overlay_cache: std::collections::HashMap<crate::masks::OverlayTarget, Option<egui::TextureHandle>>,
+    pub(super) overlay_cache:
+        std::collections::HashMap<crate::masks::OverlayTarget, Option<egui::TextureHandle>>,
     pub(super) overlay_requested: Option<render::OverlayKey>,
     pub(super) picking_color: bool,
     pub(super) color_sample: Option<(u64, render::Sample)>,
@@ -129,9 +137,13 @@ impl PhotoSession {
         self.overlay_edit = self.edit;
         let next = OverlayFingerprint::from_photo(self.analysis_rev, photo);
         if self.overlay_fingerprint.as_ref().is_none_or(|old| {
-            old.analysis != next.analysis || old.crop != next.crop || old.dense != next.dense
-                || old.distortion != next.distortion || old.keystone_h != next.keystone_h
-                || old.keystone_v != next.keystone_v || old.liquify != next.liquify
+            old.analysis != next.analysis
+                || old.crop != next.crop
+                || old.dense != next.dense
+                || old.distortion != next.distortion
+                || old.keystone_h != next.keystone_h
+                || old.keystone_v != next.keystone_v
+                || old.liquify != next.liquify
         }) {
             self.masks.invalidate_projection();
         }

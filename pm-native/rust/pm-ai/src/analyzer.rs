@@ -6,10 +6,21 @@ use anyhow::{Context, Result};
 use crate::portrait_trace as trace;
 use serde_json::json;
 
-fn optional<T>(kind: AnalysisModelKind, index: Option<usize>, result: Result<T>) -> Result<T> {
-    result.inspect_err(|error| trace::event("optional_failure", || json!({
-        "model":kind.filename(), "index":index, "error":format!("{error:#}")
-    })))
+fn model_output<T>(kind: AnalysisModelKind, index: Option<usize>, result: Result<T>) -> Result<Option<T>> {
+    match result {
+        Ok(value) => Ok(Some(value)),
+        Err(error) if kind.strict() => Err(error).with_context(|| match index {
+            Some(i) => format!("{} inference failed at ROI {i}", kind.id()),
+            None => format!("{} inference failed", kind.id()),
+        }),
+        Err(error) => {
+            node_cache::mark_current_node_fallback();
+            trace::event("optional_failure", || json!({
+                "model":kind.filename(), "index":index, "error":format!("{error:#}")
+            }));
+            Ok(None)
+        }
+    }
 }
 
 use crate::{
@@ -25,7 +36,7 @@ use crate::{
 
 const ANALYSIS_MAX_EDGE: u32 = 2048;
 pub const MODEL_REVISION: &str =
-    "scrfd_2.5g+lm106+lm194-ext52-v1+yolov8n-pose17+body-parsing-lite-v3-retouch-mask-v1+segnext22-protected+eye-white-iris-v1+face-slim-flow-v1+face-smooth-flow-v1+body-slim-flow-v1+body-shaping-v1-three-conditions+scoped-feedback-bilinear-rgb8-v1+body-shaping-local-v1+body-condition-v1+no-face-sdk-profile0+scrfd-grid0+lm106-bbox-rgb+lm106-topology+face-slot-fallback+garment-roi-v2+pipeline-v50";
+    "scrfd_2.5g+lm106+lm194-ext52-v1+yolov8n-pose17+body-parsing-lite-v3-retouch-mask-v1+segnext22-protected+eye-white-iris-v1+face-slim-flow-v1+face-smooth-flow-v1+body-slim-flow-v1+body-shaping-v1-three-conditions+scoped-feedback-bilinear-rgb8-v1+body-shaping-local-v1+body-condition-v1+no-face-sdk-profile0+scrfd-grid0+lm106-bbox-rgb+lm106-topology+face-slot-fallback+garment-roi-v2+pipeline-v51";
 
 /// Analysis material scope: base person/face/clothes parsing vs full body-shaping materials.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Default)]
@@ -87,6 +98,7 @@ pub struct PhotoAnalysis {
 pub struct NativePhotoAnalyzer {
     models_dir: PathBuf,
     provider: Arc<dyn AnalysisModelProvider>,
+    node_cache: Option<(Arc<AnalysisNodeCache>, AnalysisNodeCacheContext)>,
 }
 
 macro_rules! with_model {
@@ -98,7 +110,12 @@ macro_rules! with_model {
     };
 }
 
+mod node_cache;
 mod plan;
+pub use node_cache::{
+    mark_current_node_fallback, AnalysisNodeBlobStore, AnalysisNodeCache, AnalysisNodeCacheContext,
+};
+pub use plan::current_analysis_node;
 
 impl NativePhotoAnalyzer {
     pub fn new(models_dir: impl Into<PathBuf>) -> Self {
@@ -113,14 +130,29 @@ impl NativePhotoAnalyzer {
     }
 
     pub fn with_provider(models_dir: impl Into<PathBuf>, provider: Arc<dyn AnalysisModelProvider>) -> Self {
-        Self { models_dir: models_dir.into(), provider }
+        Self {
+            models_dir: models_dir.into(),
+            provider,
+            node_cache: None,
+        }
+    }
+
+    /// Attach a node-level result cache so individual analysis DAG ports reuse across
+    /// unrelated model changes or single-branch invalidations.
+    pub fn with_node_cache(
+        mut self,
+        cache: Arc<AnalysisNodeCache>,
+        context: AnalysisNodeCacheContext,
+    ) -> Self {
+        self.node_cache = Some((cache, context));
+        self
     }
 
     pub fn models_dir(&self) -> &Path {
         &self.models_dir
     }
 
-    /// Analyze one immutable decoded photo. SCRFD is required; all other models are optional.
+    /// Analyze one immutable decoded photo using the selected catalog's required bindings.
     pub fn analyze(&mut self, decoded: &pm_engine::DecodedImage) -> Result<PhotoAnalysis> {
         self.analyze_with_scope(decoded, AnalysisScope::Full)
     }
@@ -148,7 +180,7 @@ impl NativePhotoAnalyzer {
         let mut faces = detected.to_vec();
         with_model!(self, Landmark, |model| {
             for (index, face) in faces.iter_mut().enumerate() {
-                face.landmarks = optional(AnalysisModelKind::Landmark, Some(index), model.infer(proxy, &face.bbox)).unwrap_or_default();
+                face.landmarks = model_output(AnalysisModelKind::Landmark, Some(index), model.infer(proxy, &face.bbox))?.unwrap_or_default();
                 face.regions = crate::derive_regions(face);
             }
             Ok(())
@@ -162,9 +194,12 @@ impl NativePhotoAnalyzer {
             with_model!(self, LandmarkExt52, |stage2| {
                 for (index, face) in faces.iter_mut().enumerate() {
                     let result = crate::landmark::Landmark194::infer_sessions(stage1, stage2, proxy, &face.bbox);
-                    if let Ok(out) = result.inspect_err(|error| trace::event("optional_failure", || json!({
-                        "model":"Landmark142+LandmarkExt52", "index":index, "error":format!("{error:#}")
-                    }))) {
+                    let kind = if AnalysisModelKind::LandmarkExt52.strict() {
+                        AnalysisModelKind::LandmarkExt52
+                    } else {
+                        AnalysisModelKind::Landmark142
+                    };
+                    if let Some(out) = model_output(kind, Some(index), result.context("Landmark142+LandmarkExt52"))? {
                         face.landmarks_194 = Some(out.landmarks_194);
                         face.pose_euler = Some(out.pose_euler);
                     }
@@ -178,9 +213,9 @@ impl NativePhotoAnalyzer {
 
     fn infer_face_flows(&self, proxy: &image::RgbImage, faces: &[Face]) -> Result<Vec<Option<FaceFlowField>>> {
         Ok(with_model!(self, FaceFlow, |flow_model| {
-            Ok(faces.iter().enumerate().map(|(i, face)| {
-                optional(AnalysisModelKind::FaceFlow, Some(i), flow_model.infer(proxy, face)).ok()
-            }).collect())
+            faces.iter().enumerate().map(|(i, face)| {
+                model_output(AnalysisModelKind::FaceFlow, Some(i), flow_model.infer(proxy, face))
+            }).collect::<Result<Vec<_>>>()
         })?.unwrap_or_default())
     }
 
@@ -193,10 +228,10 @@ impl NativePhotoAnalyzer {
     ) -> Result<Vec<Option<FaceFlowField>>> {
         let pixels = proxy.width() as usize * proxy.height() as usize;
         Ok(with_model!(self, FaceSmoothFlow, |model| {
-            Ok(faces.iter().enumerate().map(|(i, face)| {
+            faces.iter().enumerate().map(|(i, face)| {
                 let mask = local_tone_bank.map(|bank| extract_face_skin_plane(bank, pixels, slot_faces, i));
-                optional(AnalysisModelKind::FaceSmoothFlow, Some(i), model.infer(proxy, face, mask.as_deref())).ok()
-            }).collect())
+                model_output(AnalysisModelKind::FaceSmoothFlow, Some(i), model.infer(proxy, face, mask.as_deref()))
+            }).collect::<Result<Vec<_>>>()
         })?.unwrap_or_default())
     }
 
@@ -228,21 +263,20 @@ impl NativePhotoAnalyzer {
         let (proxy_width, proxy_height) = proxy.dimensions();
         Ok(with_model!(self, BodySlimFlow, |body_model| {
             let pixels = (proxy_width as usize) * (proxy_height as usize);
-            Ok(poses
+            poses
                 .iter()
                 .enumerate()
                 .map(|(pose_idx, pose)| {
                     let mask = local_tone_bank.map(|bank| {
                         extract_person_plane(bank, pixels, slot_faces, pose.face_index)
                     });
-                    optional(
+                    model_output(
                         AnalysisModelKind::BodySlimFlow,
                         Some(pose_idx),
                         body_model.infer(proxy, pose, mask.as_deref()),
                     )
-                    .ok()
                 })
-                .collect())
+                .collect::<Result<Vec<_>>>()
         })?
         .unwrap_or_default())
     }
@@ -253,6 +287,11 @@ impl NativePhotoAnalyzer {
             result = Some(run(model)?);
             Ok(())
         })?;
+        if result.is_none() && crate::model_paths::ModelCatalogSnapshot::entered()
+            .is_some_and(|c| c.binding(kind).is_some_and(|b| b.entry.required))
+        {
+            anyhow::bail!("required analysis provider skipped {}", kind.id());
+        }
         Ok(result)
     }
 
@@ -347,6 +386,9 @@ impl NativePhotoAnalyzer {
                     Err(error) => {
                         instances.slot_face_indices[slot] = -1;
                         face_slot(Some(slot), index, "parse_failed", start, Some(&error));
+                        if AnalysisModelKind::FaceParser.strict() {
+                            return Err(error).with_context(|| format!("face_parsing_segnext22 failed at slot {slot}, face {face_index}"));
+                        }
                         continue;
                     }
                 };

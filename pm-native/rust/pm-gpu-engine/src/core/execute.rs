@@ -220,17 +220,19 @@ impl CorePipeline {
         color.validate()?;
         let need_coordinates = color.controls[3] != 0. || local_color.is_some();
         let read_size = [requested_roi.width, requested_roi.height];
-        if !direct {
-            let projected = staging.projected_bytes_for_format(read_size[0], read_size[1], texture_format)?;
-            if pool.reserve_staging(projected).is_err() {
-                staging.trim();
-                pool.reserve_staging(0)?;
-                pool.reserve_staging(staging.projected_bytes_for_format(read_size[0], read_size[1], texture_format)?)?;
-            }
-        }
         let prepared: Result<_> = pm_render_contract::span_timing::measure("wgpu.sourceUpload", "backend.wgpu", || {
             let wide = native.is_some() || source.is_f32() || portrait.as_ref().is_some_and(|p| p.has_coverage) || repair.is_some() || self.resources.alpha_wide();
             let (input, key, hit) = self.resources.source_for_output(ctx, pool, graph, source, roi, wide, direct)?;
+            // S0 upload and offscreen readback are sequential. Keep existing ring
+            // capacity charged, but reserve its growth only after the upload retires.
+            if !direct {
+                let projected = staging.projected_bytes_for_format(read_size[0], read_size[1], texture_format)?;
+                if pool.reserve_staging(projected).is_err() {
+                    staging.trim();
+                    pool.reserve_staging(0)?;
+                    pool.reserve_staging(staging.projected_bytes_for_format(read_size[0], read_size[1], texture_format)?)?;
+                }
+            }
             let guide = if s2_active || need_tone || color.controls[3] != 0. {
                 Some(
                     self.resources
@@ -338,11 +340,11 @@ impl CorePipeline {
                     pool.reserve_staging(0)?;
                     store_ref.release_mask_banks(pool)?;
                     pool.trim(true);
+                    let (retry_input, retry_key, retry_hit) =
+                        self.resources.source(ctx, pool, graph, source, roi, wide)?;
                     let projected_retry =
                         staging.projected_bytes_for_format(read_size[0], read_size[1], texture_format)?;
                     pool.reserve_staging(projected_retry)?;
-                    let (retry_input, retry_key, retry_hit) =
-                        self.resources.source(ctx, pool, graph, source, roi, wide)?;
                     roi.mip = retry_key.roi.mip;
                     if retry_hit {
                         stats.hits += 1;

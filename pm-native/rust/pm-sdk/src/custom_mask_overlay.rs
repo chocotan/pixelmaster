@@ -146,10 +146,23 @@ impl Session {
         };
         let (pw, ph) = proxy_size(decoded.width, decoded.height);
         ensure!(source.len() == pw * ph * 4, "invalid custom mask proxy extent");
-        let (width, height, rgba) = project_overlay(
-            &mapper, Some(&self.tools.liquify), CUSTOM_MASK_PROXY_EDGE, [238, 43, 75],
-            |u, v| sample_channel(&source, pw, ph, u, v, 4, 3),
-        );
+        let (width, height, rgba) = if mapper.is_identity() && !self.tools.liquify.is_active() {
+            let mut out = Vec::with_capacity(pw * ph * 4);
+            for pixel in source.chunks_exact(4) {
+                let alpha = ((u16::from(pixel[3]) * 140 + 127) / 255) as u8;
+                out.extend_from_slice(&[238, 43, 75, alpha]);
+            }
+            (pw as u32, ph as u32, out)
+        } else {
+            let edge = CUSTOM_MASK_PROXY_EDGE.min(decoded.width.max(decoded.height).max(1));
+            project_overlay(
+                &mapper,
+                Some(&self.tools.liquify),
+                edge,
+                [238, 43, 75],
+                |u, v| sample_channel(&source, pw, ph, u, v, 4, 3),
+            )
+        };
         self.cancel.check()?;
         Ok(Some(OverlayFrame {
             width,

@@ -78,10 +78,18 @@ impl View {
     // Ellipse axes are stored in the EXIF-oriented source, even after rotation or flips.
     fn radius(&self, axis: usize, center: [f32; 2], edge: [f32; 2]) -> f32 {
         let pixels = [self.source.width, self.source.height][axis] as f32;
-        (edge[axis] - center[axis]).abs().clamp(min_radius(pixels), 1.)
+        (edge[axis] - center[axis])
+            .abs()
+            .clamp(min_radius(pixels), 1.)
     }
 
-    fn moved(&self, original: &Geometry, handle: Handle, origin: Pos2, p: Pos2) -> Result<Geometry> {
+    fn moved(
+        &self,
+        original: &Geometry,
+        handle: Handle,
+        origin: Pos2,
+        p: Pos2,
+    ) -> Result<Geometry> {
         let mut result = original.clone();
         match &mut result {
             Geometry::Linear { start, end, .. } => match handle {
@@ -90,7 +98,8 @@ impl View {
                 Handle::Flip => std::mem::swap(start, end),
                 Handle::Mid => {
                     let delta = p - origin;
-                    *start = self.source(self.display(*start).context("无法定位渐变起点")? + delta)?;
+                    *start =
+                        self.source(self.display(*start).context("无法定位渐变起点")? + delta)?;
                     *end = self.source(self.display(*end).context("无法定位渐变终点")? + delta)?;
                 }
                 _ => {}
@@ -139,11 +148,17 @@ impl Masks {
             .map_err(anyhow::Error::msg)
             .context("无法换算裁剪坐标")
             .and_then(|frame| {
+                if self.projection_stale && !self.dragging() {
+                    self.projection = None;
+                    self.projection_stale = false;
+                }
                 if self.projection.is_none() {
                     self.projection = worker.mask_projection(photo)?;
                 }
                 let Some(projection) = self.projection.clone() else {
-                    response.ctx.request_repaint_after(std::time::Duration::from_millis(16));
+                    response
+                        .ctx
+                        .request_repaint_after(std::time::Duration::from_millis(16));
                     return Ok(false);
                 };
                 self.interact(
@@ -413,7 +428,10 @@ impl Masks {
                 let min_edge = view.source.width.min(view.source.height) as f32;
                 let ratio = view.frame.native_width.min(view.frame.native_height) as f32 / min_edge;
                 Ok(Geometry::Brush {
-                    points: points.iter().map(|&p| view.source(p)).collect::<Result<_>>()?,
+                    points: points
+                        .iter()
+                        .map(|&p| view.source(p))
+                        .collect::<Result<_>>()?,
                     radius: (self.radius * ratio).clamp(min_radius(min_edge), 1.),
                     feather,
                     density,

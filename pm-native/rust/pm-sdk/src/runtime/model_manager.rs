@@ -162,6 +162,11 @@ impl<M: ManagedModel> ModelManager<M> {
         check()?;
         self.ensure_reclaim_hook(gpu);
         let device_generation = gpu.device_generation();
+        if !key.is_cpu()
+            && self.has_stale_device_generation(&gpu.device_key().canonical_uuid_or_key(), device_generation)
+        {
+            let _ = self.unload_stale_device_generation(gpu);
+        }
         let key = &key.for_device_generation(device_generation);
         anyhow::ensure!(key.is_cpu() || key.device_uuid == gpu.device_key().canonical_uuid_or_key(),
             "model key and GPU coordinator refer to different devices");

@@ -50,6 +50,8 @@ pub struct PoseEstimator {
 impl PoseEstimator {
     pub(crate) fn from_session(session: Session) -> Self { Self { session } }
 
+    pub(crate) fn session(&self) -> &Session { &self.session }
+
     pub fn new(model_path: &str) -> Result<Self> {
         let session = crate::session::pm_session(model_path)?;
         Ok(Self { session })
@@ -170,7 +172,11 @@ fn decode_output_with_limit(
     } else {
         anyhow::bail!("unexpected pose output {dimensions:?}");
     };
-    anyhow::ensure!(data.len() == candidates * features, "truncated pose output");
+    anyhow::ensure!(
+        candidates > 0 && candidates.checked_mul(features) == Some(data.len()),
+        "empty or truncated pose output"
+    );
+    anyhow::ensure!(data.iter().all(|v| v.is_finite()), "non-finite pose output");
     let at = |candidate: usize, feature: usize| {
         if feature_major {
             data[feature * candidates + candidate]
@@ -182,7 +188,7 @@ fn decode_output_with_limit(
     let mut poses = Vec::new();
     for candidate in 0..candidates {
         let score = at(candidate, 4);
-        if score < conf_threshold || !score.is_finite() {
+        if score < conf_threshold {
             continue;
         }
         let center_x = at(candidate, 0);

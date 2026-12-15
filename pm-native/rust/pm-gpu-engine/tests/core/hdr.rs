@@ -1,5 +1,5 @@
 use super::*;
-use crate::export::{OutputContract, TilePixels};
+use crate::export::OutputContract;
 use pm_render_contract::{render_parameter_index as ix, RenderParameterBlock};
 fn contract(ev: f32) -> (OutputContract, NativeHdrParams) {
     let mut block = RenderParameterBlock::default();
@@ -185,7 +185,7 @@ fn gpu_hdr_f32_bundle_cache_alpha_roi_and_failure() {
     params.denoise.dehaze = 0.;
     let sub = NodeRoi { origin_x: 3, origin_y: 2, width: 9, height: 7, ..roi };
     params.geometry.tile_origin = [3, 2];
-    let TilePixels::Rgba32Float(tile) = render(&mut core, &mut pool, &mut graph, &mut staging, &params, sub).unwrap().pixels else { panic!("Float tile") };
+    let tile = render(&mut core, &mut pool, &mut graph, &mut staging, &params, sub).unwrap().into_hdr(output).unwrap().rgba;
     for y in 0..7 {
         assert_eq!(&tile[y * 9 * 4..(y + 1) * 9 * 4], &first.rgba[((y + 2) * 17 + 3) * 4..((y + 2) * 17 + 12) * 4]);
     }

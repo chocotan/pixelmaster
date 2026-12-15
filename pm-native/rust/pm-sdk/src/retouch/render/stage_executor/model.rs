@@ -37,24 +37,45 @@ impl Drop for AcquiredModel {
 }
 
 impl ModelRuntime {
+    fn canonical_shape_and_transfer(
+        preset: pm_ai::retouch_endpoint::RetouchPreset,
+    ) -> (String, u64) {
+        let (h, w) = match preset {
+            pm_ai::retouch_endpoint::RetouchPreset::Textured
+            | pm_ai::retouch_endpoint::RetouchPreset::NeutralGray => (832usize, 832usize),
+            _ => (512usize, 512usize),
+        };
+        let shape = format!("1x{}x{h}x{w}", preset.input_channels());
+        let transfer = (h * w * (preset.input_channels() + preset.output_channels()) * 4) as u64;
+        (shape, transfer)
+    }
+
     /// Reserve ONLY transient GPU workspace (`adds_model_session = false`) when reusing an
     /// already-resident ORT session from `RetouchModelPool`, preventing slot #9 CPU fallback.
+    /// Never fabricates `verified_peak_workspace_bytes` from weight file sizes.
     fn reserve_foreground_workspace_only(
         &self,
         preset: pm_ai::retouch_endpoint::RetouchPreset,
+        key: &RetouchModelKey,
     ) -> (bool, Option<GpuReservationLease>) {
         let gpu = &self.gpu;
-        let workspace_bytes = preset.model_bytes().max(48 * 1024 * 1024);
-        match gpu.try_acquire(&GpuReservationRequest {
-            consumer: GpuConsumerKind::ModelLoad,
-            priority: GpuPriority::Foreground,
-            resident_bytes: 0,
-            verified_peak_workspace_bytes: Some(workspace_bytes),
-            fallback_workspace_bytes: 96 * 1024 * 1024,
-            adds_model_session: false,
-            allow_cpu_fallback: false,
-            label: format!("fg-ws:{}", preset.key()),
-        }) {
+        let (shape, transfer) = Self::canonical_shape_and_transfer(preset);
+        let generation = gpu.device_generation();
+        let verified_peak = gpu.verified_shape_peak_for_generation(generation, &key.slot_label(), &shape);
+        let fallback_workspace = preset.model_bytes().max(96 * 1024 * 1024);
+        match gpu.try_acquire_with_transfer(
+            &GpuReservationRequest {
+                consumer: GpuConsumerKind::ModelLoad,
+                priority: GpuPriority::Foreground,
+                resident_bytes: 0,
+                verified_peak_workspace_bytes: verified_peak,
+                fallback_workspace_bytes: fallback_workspace,
+                adds_model_session: false,
+                allow_cpu_fallback: false,
+                label: format!("fg-ws:{}", preset.key()),
+            },
+            transfer,
+        ) {
             GpuAdmissionDecision::Granted { reservation_id } => {
                 (false, Some(GpuReservationLease::new(reservation_id, gpu.clone())))
             }
@@ -153,10 +174,11 @@ impl ModelRuntime {
                     (slot, Some(lease), None, true)
                 } else {
                     let (mut rejected, mut workspace) =
-                        self.reserve_foreground_workspace_only(preset);
+                        self.reserve_foreground_workspace_only(preset, &key);
                     if rejected {
                         let _ = session.retouch_pool.unload_idle_models(&self.gpu);
-                        (rejected, workspace) = self.reserve_foreground_workspace_only(preset);
+                        (rejected, workspace) =
+                            self.reserve_foreground_workspace_only(preset, &key);
                     }
                     if rejected {
                         drop(lease);
@@ -172,12 +194,43 @@ impl ModelRuntime {
                         .lock()
                         .map_err(|_| anyhow::anyhow!("retouch model lock poisoned"))?;
                     if guard.as_ref().is_none_or(|m| !m.session_loaded()) {
+                        // Delayed load must strictly honor the pinned weight+external-data digest;
+                        // if the pinned version was replaced or vanished, fail instead of borrowing a newer file.
+                        let current_digests = session
+                            .cache_hub
+                            .model_digests(&paths.model)
+                            .with_context(|| {
+                                format!(
+                                    "pinned retouch model '{}' unavailable during delayed load: {}",
+                                    preset.key(),
+                                    paths.model.display()
+                                )
+                            })?;
+                        anyhow::ensure!(
+                            current_digests == (model_sha, ext_sha),
+                            "pinned retouch model '{}' version changed during delayed load (refusing newer weights)",
+                            preset.key()
+                        );
                         let mut model = if self.cpu {
                             RetouchEndpointModel::new_research(preset, paths)
                         } else {
                             RetouchEndpointModel::new_accelerated(preset, paths)
                         }
                         .with_context(|| format!("load retouch model {}", preset.key()))?;
+                        let post_digests = session
+                            .cache_hub
+                            .model_digests(model.model_path())
+                            .with_context(|| {
+                                format!(
+                                    "pinned retouch model '{}' missing after load",
+                                    preset.key()
+                                )
+                            })?;
+                        anyhow::ensure!(
+                            post_digests == (model_sha, ext_sha),
+                            "pinned retouch model '{}' changed during load (refusing mismatched weights)",
+                            preset.key()
+                        );
                         model.set_cache_dir(session.config.cache_dir.clone());
                         model.set_cache_store(session.cache_hub.store().cloned());
                         *guard = Some(model);
@@ -190,18 +243,27 @@ impl ModelRuntime {
                 let workspace = if self.cpu {
                     None
                 } else {
-                    match ticket.reserve_gpu_slot(&GpuReservationRequest {
-                        consumer: GpuConsumerKind::ModelLoad,
-                        priority: GpuPriority::Foreground,
-                        resident_bytes,
-                        verified_peak_workspace_bytes: Some(
-                            preset.model_bytes().max(48 * 1024 * 1024),
-                        ),
-                        fallback_workspace_bytes: 96 * 1024 * 1024,
-                        adds_model_session: true,
-                        allow_cpu_fallback: false,
-                        label: format!("fg:{}", preset.key()),
-                    }) {
+                    let (shape, transfer) = Self::canonical_shape_and_transfer(preset);
+                    let generation = self.gpu.device_generation();
+                    let verified_peak = self.gpu.verified_shape_peak_for_generation(
+                        generation,
+                        &key.slot_label(),
+                        &shape,
+                    );
+                    let fallback_workspace = preset.model_bytes().max(96 * 1024 * 1024);
+                    match ticket.reserve_gpu_slot_with_transfer(
+                        &GpuReservationRequest {
+                            consumer: GpuConsumerKind::ModelLoad,
+                            priority: GpuPriority::Foreground,
+                            resident_bytes,
+                            verified_peak_workspace_bytes: verified_peak,
+                            fallback_workspace_bytes: fallback_workspace,
+                            adds_model_session: true,
+                            allow_cpu_fallback: false,
+                            label: format!("fg:{}", preset.key()),
+                        },
+                        transfer,
+                    ) {
                         GpuAdmissionDecision::Granted { reservation_id } => {
                             Some(GpuReservationLease::new(reservation_id, self.gpu.clone()))
                         }

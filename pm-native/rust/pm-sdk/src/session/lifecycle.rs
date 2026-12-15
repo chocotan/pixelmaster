@@ -33,6 +33,7 @@ impl Session {
             histogram_cache: None,
             async_histogram: Arc::new(std::sync::Mutex::new(None)),
             engine: None,
+            owns_renderer: true,
             worker_path: String::new(),
             doc: LoadedDocument::default(),
             sync,
@@ -113,7 +114,7 @@ impl Session {
 
     pub(crate) fn ensure_engine(&mut self) -> Result<&dyn RenderBackend> {
         if self.engine.is_none() {
-            let (engine, path) = self.config.spawn()?;
+            let (engine, path) = self.cache_hub.take_renderer(&self.config)?;
             self.install_engine(engine)?;
             self.worker_path = path;
         }
@@ -123,8 +124,6 @@ impl Session {
     fn install_engine(&mut self, engine: Box<dyn RenderBackend>) -> Result<()> {
         #[cfg(feature = "wgpu-backend")]
         engine.set_node_cache_coordinator(Some(self.materials.cache.clone()))?;
-        self.cache_hub
-            .update_gpu_device_identity(engine.backend_identity());
         self.retouch_pool
             .ensure_reclaim_hook(&self.cache_hub.gpu_coordinator());
         self.engine = Some(engine);
@@ -134,7 +133,10 @@ impl Session {
     #[cfg(feature="wgpu-backend")]
     pub fn for_display(config: SdkConfig, adapter:&wgpu::Adapter, index:usize, device:wgpu::Device, queue:wgpu::Queue) -> Result<Self> {
         let mut session=Self::new(config)?;
-        session.install_engine(Box::new(pm_engine::WgpuBackend::for_display(adapter,index,device,queue)?))?;
+        session.owns_renderer = false;
+        let engine = Box::new(pm_engine::WgpuBackend::for_display(adapter,index,device,queue)?);
+        session.cache_hub.update_gpu_device_identity(engine.backend_identity())?;
+        session.install_engine(engine)?;
         Ok(session)
     }
 
@@ -162,6 +164,7 @@ impl Session {
         self.last_pyramid_digest = None;
         self.latest_recipe = None;
         self.cache_hub.decoded_cache.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        cache_hub::SessionCacheHub::close_renderer(&mut self.cache_hub);
         self.sync.reset_all();
         self.tools.reset_all();
         self.retouch = retouch::RetouchRuntime::default();
@@ -176,6 +179,7 @@ impl Session {
     /// Reclaim idle retouch models and GPU staging/texture pools on 30s worker idle or VRAM pressure.
     pub fn trim_idle_resources(&self, aggressive: bool) -> Result<bool> {
         let gpu = self.cache_hub.gpu_coordinator();
+        crate::runtime::analysis_models::retire_idle_analysis_models(&gpu);
         let _unloaded = self.retouch_pool.unload_idle_models(gpu.as_ref());
         if let Some(engine) = self.engine.as_ref() {
             engine.trim_vram(aggressive)?;

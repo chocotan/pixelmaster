@@ -8,11 +8,15 @@ use pm_engine::project::PhotoEntry;
 use pm_render_contract::RenderExtent;
 use std::{sync::mpsc, time::Instant};
 
+pub(crate) fn separate_device() -> bool {
+    std::env::var_os("PM_DISPLAY_GPU_INDEX").is_some()
+}
+
 pub struct Display {
     gpu: RenderState,
     overview: Option<(wgpu::Texture, egui::TextureId)>,
     tile: Option<(wgpu::Texture, egui::TextureId)>,
-    histogram: Histogram,
+    histogram: Option<Histogram>,
     warp: Option<Warp>,
     pub trace: bool,
     pub fallback_only: bool,
@@ -20,7 +24,8 @@ pub struct Display {
 
 impl Display {
     pub fn new(gpu: RenderState) -> Self {
-        let histogram = Histogram::new(&gpu.device);
+        let fallback_only = separate_device() || std::env::var_os("PM_DESKTOP_RGBA").is_some();
+        let histogram = (!fallback_only).then(|| Histogram::new(&gpu.device));
         Self {
             gpu,
             overview: None,
@@ -28,7 +33,7 @@ impl Display {
             histogram,
             warp: None,
             trace: std::env::var_os("PM_DESKTOP_TRACE").is_some(),
-            fallback_only: std::env::var_os("PM_DESKTOP_RGBA").is_some(),
+            fallback_only,
         }
     }
 
@@ -75,7 +80,9 @@ impl Display {
             return Ok(None);
         }
         if !target.original && target.region.is_none() {
-            self.histogram.schedule(target);
+            if let Some(histogram) = &mut self.histogram {
+                histogram.schedule(target);
+            }
         }
         Ok(Some(*id))
     }
@@ -84,9 +91,12 @@ impl Display {
         &mut self,
         ctx: &egui::Context,
         shown: Option<Target>,
+        defer_interactive_dispatch: bool,
     ) -> Option<Box<[[u32; 256]; 4]>> {
         let (texture, _) = self.overview.as_ref()?;
-        self.histogram.poll(ctx, &self.gpu, texture, shown)
+        self.histogram
+            .as_mut()?
+            .poll(ctx, &self.gpu, texture, shown, defer_interactive_dispatch)
     }
 }
 
@@ -117,6 +127,8 @@ fn view(texture: &wgpu::Texture) -> wgpu::TextureView {
 }
 
 const BYTES: u64 = 4 * 256 * 4;
+const INTERACTIVE_HISTOGRAM_INTERVAL_MS: u64 = 100;
+const INTERACTIVE_HISTOGRAM_DEFER_MS: u64 = 16;
 struct Histogram {
     pipeline: wgpu::ComputePipeline,
     bins: wgpu::Buffer,
@@ -166,6 +178,7 @@ impl Histogram {
         gpu: &RenderState,
         texture: &wgpu::Texture,
         shown: Option<Target>,
+        defer_interactive_dispatch: bool,
     ) -> Option<Box<[[u32; 256]; 4]>> {
         use std::time::Duration;
         // egui subtracts predicted_dt. Do not turn deferred histogram work into a busy loop.
@@ -196,19 +209,24 @@ impl Histogram {
                 other => eprintln!("[histogram] {other:?}"),
             }
         }
-        if let Some(target) = self
-            .queued
-            .take()
-            .filter(|t| shown.is_some_and(|s| s.source == t.source && s.edit == t.edit && !s.original))
-        {
+        if let Some(target) = self.queued.take().filter(|t| {
+            shown.is_some_and(|s| s.source == t.source && s.edit == t.edit && !s.original)
+        }) {
             if target.interactive {
-                if let Some(last) = self.last_dispatched {
-                    let delay = Duration::from_millis(33).saturating_sub(last.elapsed());
-                    if !delay.is_zero() {
-                        self.queued = Some(target);
-                        repaint_after(delay);
-                        return result;
-                    }
+                let min_interval = Duration::from_millis(INTERACTIVE_HISTOGRAM_INTERVAL_MS);
+                let interval_delay = self
+                    .last_dispatched
+                    .map(|last| min_interval.saturating_sub(last.elapsed()))
+                    .unwrap_or(Duration::ZERO);
+                let delay = if defer_interactive_dispatch {
+                    interval_delay.max(Duration::from_millis(INTERACTIVE_HISTOGRAM_DEFER_MS))
+                } else {
+                    interval_delay
+                };
+                if !delay.is_zero() {
+                    self.queued = Some(target);
+                    repaint_after(delay);
+                    return result;
                 }
             }
             let source = texture.create_view(&Default::default());

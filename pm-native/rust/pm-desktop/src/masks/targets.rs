@@ -74,7 +74,7 @@ pub(super) fn semantic_geometry(record: usize) -> Geometry {
 pub(super) enum Analysis {
     Idle,
     Queued(bool),
-    Running,
+    Running(pm_sdk::CancellationToken),
     Ready(AnalysisSummary, [Option<TextureHandle>; 4]),
     Failed(String),
 }

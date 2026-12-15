@@ -407,12 +407,50 @@ impl GlobalGpuBudgetCoordinator {
     }
 
     pub fn record_verified_shape_peak(&self, model_id: &str, shape_key: &str, peak_bytes: u64) {
+        if peak_bytes == 0 {
+            return;
+        }
         let mut st = self.state.lock().unwrap_or_else(|p| p.into_inner());
         let entry = st
             .verified_shape_peaks
             .entry((model_id.to_string(), shape_key.to_string()))
             .or_insert(0);
         *entry = (*entry).max(peak_bytes);
+    }
+
+    /// Record a genuinely observed workspace peak only if the device generation has not changed.
+    /// Rejects zero-byte observations and traces provenance so calibration is strictly auditable.
+    pub fn record_verified_shape_peak_for_generation(
+        &self,
+        expected_generation: u64,
+        model_id: &str,
+        shape_key: &str,
+        peak_bytes: u64,
+        source: &'static str,
+    ) -> bool {
+        if peak_bytes == 0 {
+            return false;
+        }
+        let mut st = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        if self.device_generation() != expected_generation {
+            return false;
+        }
+        let entry = st
+            .verified_shape_peaks
+            .entry((model_id.to_string(), shape_key.to_string()))
+            .or_insert(0);
+        let updated = (*entry).max(peak_bytes);
+        *entry = updated;
+        self.trace(&st, "calibrate", || {
+            serde_json::json!({
+                "slot": model_id,
+                "shape": shape_key,
+                "observed_peak_bytes": peak_bytes,
+                "recorded_peak_bytes": updated,
+                "source": source,
+            })
+        });
+        true
     }
 
     pub fn verified_shape_peak(&self, model_id: &str, shape_key: &str) -> Option<u64> {
@@ -422,6 +460,30 @@ impl GlobalGpuBudgetCoordinator {
             .verified_shape_peaks
             .get(&(model_id.to_string(), shape_key.to_string()))
             .copied()
+    }
+
+    pub fn verified_shape_peak_for_generation(
+        &self,
+        expected_generation: u64,
+        model_id: &str,
+        shape_key: &str,
+    ) -> Option<u64> {
+        let st = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        if self.device_generation() != expected_generation {
+            return None;
+        }
+        st.verified_shape_peaks
+            .get(&(model_id.to_string(), shape_key.to_string()))
+            .copied()
+            .filter(|&bytes| bytes > 0)
+    }
+
+    pub fn try_acquire_with_transfer(
+        &self,
+        request: &GpuReservationRequest,
+        transfer_bytes: u64,
+    ) -> GpuAdmissionDecision {
+        self.try_acquire_inner(request, None, transfer_bytes)
     }
 
     /// Track a model slot transition (`Unloaded / Loading / Ready / Running / Evicting`).

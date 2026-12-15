@@ -33,6 +33,7 @@ pub struct Session {
     pub(crate) histogram_cache: Option<GlobalHistogramResult>,
     pub(crate) async_histogram: Arc<std::sync::Mutex<Option<GlobalHistogramResult>>>,
     pub(crate) engine: Option<Box<dyn RenderBackend>>,
+    pub(crate) owns_renderer: bool,
     pub(crate) worker_path: String,
     pub(crate) doc: LoadedDocument,
     pub(crate) sync: RendererSyncState,

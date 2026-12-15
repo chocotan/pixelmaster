@@ -60,6 +60,7 @@ impl ExportFileGuard for Current<'_, '_> {
     fn commit(&self, publish: &mut dyn FnMut() -> Result<()>) -> Result<()> {
         self.check()?;
         let sdk = self.session.borrow();
+        sdk.verify_export_inputs(self.witness.export_uses_analysis)?;
         sdk.cancel.with_current_operation_commit(&self.operation, || {
             // Only SDK owners and immutable file stamps here; no cancellation/backend reentry.
             self.inputs(&sdk)?;
@@ -148,7 +149,9 @@ impl Session {
         // Unload any idle RawNIND ORT session before bounded export so its real CUDA VRAM and
         // external reservation on the ONE 384 MiB pool are freed (export only reads sealed spools).
         self.sync.raw_owned.unload_idle_model_for_export();
-        let witness = self.capture_revision_witness()?.context("missing prepared export witness")?;
+        let mut witness = self.capture_revision_witness()?.context("missing prepared export witness")?;
+        witness.export_uses_analysis = self.export_uses_analysis(recipe);
+        self.verify_export_inputs(witness.export_uses_analysis)?;
         let mut backend = witness.snapshot.backend.clone().context("missing native export witness")?;
         let budget = self.sync.raw_owned.export_budget();
         let mut sources = self.cache_hub.decoded_cache.lock().unwrap_or_else(|e| e.into_inner()).export_sources();

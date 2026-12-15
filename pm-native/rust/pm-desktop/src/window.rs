@@ -76,19 +76,25 @@ async fn configure(
         ..Default::default()
     });
     let surface = instance.create_surface(window)?;
-    let adapter = if let Some(index) = std::env::var_os("PM_GPU_INDEX") {
+    let presentation_only = crate::display::separate_device();
+    let selector = if presentation_only {
+        "PM_DISPLAY_GPU_INDEX"
+    } else {
+        "PM_GPU_INDEX"
+    };
+    let adapter = if let Some(index) = std::env::var_os(selector) {
         let index = index
             .to_str()
             .and_then(|s| s.parse::<usize>().ok())
-            .context("PM_GPU_INDEX must be a nonnegative integer")?;
+            .with_context(|| format!("{selector} must be a nonnegative integer"))?;
         let adapter = instance
             .enumerate_adapters(wgpu::Backends::all())
             .into_iter()
             .nth(index)
-            .with_context(|| format!("PM_GPU_INDEX={index} is outside enumerate_adapters"))?;
+            .with_context(|| format!("{selector}={index} is outside enumerate_adapters"))?;
         ensure!(
             adapter.is_surface_supported(&surface),
-            "PM_GPU_INDEX={index} cannot present to this window"
+            "{selector}={index} cannot present to this window"
         );
         adapter
     } else {
@@ -113,9 +119,20 @@ async fn configure(
     };
 
     let supported = adapter.limits();
-    let mut limits = wgpu::Limits::default().using_resolution(supported.clone());
-    limits.max_storage_buffer_binding_size = supported.max_storage_buffer_binding_size;
-    limits.max_buffer_size = supported.max_buffer_size;
+    let limits = if presentation_only {
+        // This device only draws egui and the RGBA frame from the compute device.
+        wgpu::Limits {
+            max_color_attachments: 1,
+            ..wgpu::Limits::downlevel_webgl2_defaults()
+                .using_resolution(supported.clone())
+                .using_alignment(supported)
+        }
+    } else {
+        let mut limits = wgpu::Limits::default().using_resolution(supported.clone());
+        limits.max_storage_buffer_binding_size = supported.max_storage_buffer_binding_size;
+        limits.max_buffer_size = supported.max_buffer_size;
+        limits
+    };
     let (device, queue) = adapter
         .request_device(
             &wgpu::DeviceDescriptor {
@@ -451,11 +468,22 @@ impl ApplicationHandler<Wake> for Runner {
 struct Trace {
     queue: wgpu::Queue,
     tx: mpsc::Sender<Timing>,
+    worker: Option<thread::JoinHandle<()>>,
+}
+
+impl Drop for Trace {
+    fn drop(&mut self) {
+        let _ = self.tx.send(Timing::Shutdown);
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.join();
+        }
+    }
 }
 
 enum Timing {
     Submitted,
     Done(u64, f64),
+    Shutdown,
 }
 
 impl Trace {
@@ -465,12 +493,13 @@ impl Trace {
         }
         let device = gpu.device.clone();
         let (tx, rx) = mpsc::channel();
-        thread::Builder::new()
+        let worker = thread::Builder::new()
             .name("pm-display-trace".into())
             .spawn(move || Self::poll(device, rx))?;
         Ok(Some(Self {
             queue: gpu.queue.clone(),
             tx,
+            worker: Some(worker),
         }))
     }
 
@@ -500,7 +529,10 @@ impl Trace {
                     pending -= 1;
                     eprintln!("[gpu-done] seq={seq} gpu_done_ms={ms:.3}");
                 }
-                None => break,
+                Some(Timing::Shutdown) | None => {
+                    device.poll(wgpu::Maintain::Wait);
+                    break;
+                }
             }
         }
     }

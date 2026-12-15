@@ -11,35 +11,99 @@ use std::{
         atomic::{AtomicBool, AtomicU64, Ordering},
         Arc, Condvar, Mutex, Weak,
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 #[derive(Clone)]
+enum CancellationSource {
+    Request {
+        token: CancellationToken,
+        stamp: OperationStamp,
+        interest: Option<(CancellationToken, OperationStamp)>,
+        priority: GpuPriority,
+    },
+    Production(ProductionContext),
+}
+
+#[derive(Clone)]
 pub struct RequestCancellation {
-    token: CancellationToken,
-    stamp: OperationStamp,
-    interest: Option<(CancellationToken, OperationStamp)>,
-    priority: GpuPriority,
+    source: CancellationSource,
 }
 impl RequestCancellation {
     pub fn new(token: CancellationToken, stamp: OperationStamp) -> Self {
-        Self { token, stamp, interest: None, priority: GpuPriority::Foreground }
+        Self {
+            source: CancellationSource::Request {
+                token,
+                stamp,
+                interest: None,
+                priority: GpuPriority::Foreground,
+            },
+        }
     }
-    pub(crate) fn subscriber(mut self, interest: Option<(CancellationToken, OperationStamp)>, priority: GpuPriority) -> Self {
-        self.interest = interest;
-        self.priority = priority;
+    pub(crate) fn subscriber(
+        mut self,
+        interest: Option<(CancellationToken, OperationStamp)>,
+        priority: GpuPriority,
+    ) -> Self {
+        if let CancellationSource::Request {
+            interest: slot,
+            priority: prio,
+            ..
+        } = &mut self.source
+        {
+            *slot = interest;
+            *prio = priority;
+        }
         self
+    }
+    /// Subscribe an upstream flight to a parent flight's shared consumer set.
+    /// Caller must never form a cycle between flights.
+    pub(crate) fn from_production(production: ProductionContext) -> Self {
+        Self {
+            source: CancellationSource::Production(production),
+        }
     }
     pub fn capture(token: &CancellationToken) -> Self {
         Self::new(token.clone(), token.capture())
     }
     pub fn check(&self) -> Result<(), MaterialError> {
-        if let Some((token, stamp)) = &self.interest {
-            token.check_stamp(stamp).map_err(|_| MaterialError::Cancelled)?;
+        match &self.source {
+            CancellationSource::Request {
+                token,
+                stamp,
+                interest,
+                ..
+            } => {
+                if let Some((token, stamp)) = interest {
+                    token
+                        .check_stamp(stamp)
+                        .map_err(|_| MaterialError::Cancelled)?;
+                }
+                token
+                    .check_stamp(stamp)
+                    .map_err(|_| MaterialError::Cancelled)
+            }
+            CancellationSource::Production(production) => production.check_cancelled(),
         }
-        self.token
-            .check_stamp(&self.stamp)
-            .map_err(|_| MaterialError::Cancelled)
+    }
+    fn active_scheduling(&self, joined: Instant) -> Option<(GpuPriority, Instant, Option<Instant>)> {
+        match &self.source {
+            CancellationSource::Request { priority, .. } => {
+                self.check().ok()?;
+                let export_since = (*priority == GpuPriority::ExportActive).then_some(joined);
+                Some((*priority, joined, export_since))
+            }
+            CancellationSource::Production(production) => {
+                let (priority, since, export_since) = production.scheduling_interest();
+                Some((priority, since?, export_since))
+            }
+        }
+    }
+    fn trace_priority(&self) -> GpuPriority {
+        match &self.source {
+            CancellationSource::Request { priority, .. } => *priority,
+            CancellationSource::Production(production) => production.priority(),
+        }
     }
 }
 
@@ -181,7 +245,7 @@ struct Flight {
     transient: AtomicBool,
     result: Mutex<Option<Result<Arc<Resident>, MaterialError>>>,
     changed: Condvar,
-    consumers: Mutex<Vec<(u64, RequestCancellation)>>,
+    consumers: Mutex<Vec<(u64, RequestCancellation, Instant)>>,
     next_consumer: AtomicU64,
 }
 impl Flight {
@@ -196,16 +260,17 @@ impl Flight {
             next_consumer: AtomicU64::new(0),
         }
     }
-    fn join(self: &Arc<Self>, cancel: &RequestCancellation) -> Interest {
+    fn join(self: &Arc<Self>, cancel: &RequestCancellation) -> Option<Interest> {
+        let mut consumers = self.consumers.lock().unwrap_or_else(|p| p.into_inner());
+        if self.resource_cancelled.load(Ordering::Acquire) {
+            return None;
+        }
         let id = self.next_consumer.fetch_add(1, Ordering::Relaxed);
-        self.consumers
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .push((id, cancel.clone()));
-        Interest {
+        consumers.push((id, cancel.clone(), Instant::now()));
+        Some(Interest {
             flight: self.clone(),
             id,
-        }
+        })
     }
 }
 struct Interest {
@@ -218,7 +283,7 @@ impl Drop for Interest {
             .consumers
             .lock()
             .unwrap_or_else(|p| p.into_inner())
-            .retain(|(id, _)| *id != self.id);
+            .retain(|(id, ..)| *id != self.id);
     }
 }
 /// Providers check shared interest, not the initiating request's cancellation token.
@@ -234,9 +299,32 @@ impl ProductionContext {
     }
 
     pub(crate) fn priority(&self) -> GpuPriority {
-        self.flight.consumers.lock().unwrap_or_else(|p| p.into_inner()).iter()
-            .filter(|(_, request)| request.check().is_ok())
-            .map(|(_, request)| request.priority).min().unwrap_or(GpuPriority::Speculative)
+        self.scheduling_interest().0
+    }
+
+    /// A foreground join neither inherits nor resets an export's wait.
+    pub(crate) fn scheduling_interest(&self) -> (GpuPriority, Option<Instant>, Option<Instant>) {
+        if self.flight.resource_cancelled.load(Ordering::Acquire) {
+            return (GpuPriority::Speculative, None, None);
+        }
+        let consumers = self.flight.consumers.lock().unwrap_or_else(|p| p.into_inner());
+        let mut priority = GpuPriority::Speculative;
+        let mut since = None;
+        let mut export_since = None;
+        for (_, request, joined) in consumers.iter() {
+            if let Some((req_priority, req_since, req_export_since)) =
+                request.active_scheduling(*joined)
+            {
+                if since.is_none() || req_priority < priority {
+                    priority = req_priority;
+                    since = Some(req_since);
+                }
+                if let Some(exp) = req_export_since {
+                    export_since = Some(export_since.map_or(exp, |cur: Instant| cur.min(exp)));
+                }
+            }
+        }
+        (priority, since, export_since)
     }
     /// A started raw-model job belongs to the cache, not one UI consumer.
     pub(crate) fn check_model_production(&self) -> Result<(), MaterialError> {
@@ -251,16 +339,12 @@ impl ProductionContext {
         if self.flight.resource_cancelled.load(Ordering::Acquire) {
             return Err(MaterialError::Cancelled);
         }
-        if self
-            .flight
-            .consumers
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .iter()
-            .any(|(_, c)| c.check().is_ok())
-        {
+        let consumers = self.flight.consumers.lock().unwrap_or_else(|p| p.into_inner());
+        if consumers.iter().any(|(_, c, _)| c.check().is_ok()) {
             Ok(())
         } else {
+            // Seal the flight before releasing the same lock used by join().
+            self.flight.resource_cancelled.store(true, Ordering::Release);
             Err(MaterialError::Cancelled)
         }
     }
@@ -357,6 +441,44 @@ impl CacheManager {
             _ => 0,
         }
     }
+    /// Non-blocking lookup of an already committed host material. Never joins an in-flight
+    /// producer, allowing Base requests to probe ready Full materials without creating a cycle.
+    pub(crate) fn get_ready<T: CacheMaterial>(
+        &self,
+        request: &ArtifactRequest,
+    ) -> Result<Option<AcquiredMaterial<T>>, MaterialError> {
+        self.check_open()?;
+        request.contract.validate()?;
+        if request.contract.kind != T::KIND {
+            return Err(MaterialError::ContractMismatch("requested material type"));
+        }
+        if !matches!(
+            request.location,
+            RequiredLocation::Host | RequiredLocation::Any
+        ) {
+            return Err(MaterialError::UnsupportedRepresentation);
+        }
+        let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        self.check_open()?;
+        state.clock = state.clock.wrapping_add(1);
+        let clock = state.clock;
+        match state.entries.get_mut(&request.key) {
+            Some(Entry::Ready { value, touched }) => {
+                *touched = clock;
+                self.bind(value.clone(), request, CacheAccess::Hit)
+                    .map(Some)
+            }
+            _ => Ok(None),
+        }
+    }
+    /// Demote a superseded entry to the tail of LRU so budget pressure evicts it first
+    /// without discarding it while RAM headroom remains.
+    pub(crate) fn demote_lru(&self, key: ArtifactKey) {
+        let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(Entry::Ready { touched, .. }) = state.entries.get_mut(&key) {
+            *touched = 0;
+        }
+    }
     pub fn acquire<T: CacheMaterial>(
         &self,
         request: &ArtifactRequest,
@@ -407,12 +529,13 @@ impl CacheManager {
         ) {
             return Err(MaterialError::UnsupportedRepresentation);
         }
-        let (flight, produce, interest, observation_index) = {
+        let (flight, produce, interest, observation_index) = loop {
+            cancel.check()?;
             let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
             self.check_open()?;
             state.clock = state.clock.wrapping_add(1);
             let clock = state.clock;
-            match state.entries.get_mut(&request.key) {
+            break match state.entries.get_mut(&request.key) {
                 Some(Entry::Ready { value, touched }) => {
                     *touched = clock;
                     let result = self.bind(value.clone(), request, CacheAccess::Hit);
@@ -429,8 +552,18 @@ impl CacheManager {
                             "in-flight material contract/quality",
                         ));
                     }
+                    let Some(interest) = flight.join(cancel) else {
+                        // The old producer is draining. Do not inherit its cancellation
+                        // or launch a second producer before cleanup has finished.
+                        let old = flight.clone();
+                        drop(state);
+                        let result = old.result.lock().unwrap_or_else(|p| p.into_inner());
+                        drop(old.changed.wait_timeout_while(result, Duration::from_millis(5), |r| r.is_none())
+                            .unwrap_or_else(|p| p.into_inner()));
+                        continue;
+                    };
                     let index = observation.map(|o| o.begin(request, Some(CacheAccess::Shared)));
-                    (flight.clone(), false, flight.join(cancel), index)
+                    (flight.clone(), false, interest, index)
                 }
                 None => {
                     if state
@@ -444,7 +577,7 @@ impl CacheManager {
                     }
                     let flight = Arc::new(Flight::new(request.contract.clone()));
                     let index = observation.map(|o| o.begin(request, Some(CacheAccess::Produced)));
-                    let interest = flight.join(cancel);
+                    let interest = flight.join(cancel).expect("new flight accepts its owner");
                     state
                         .entries
                         .insert(request.key, Entry::Loading(flight.clone()));
@@ -456,7 +589,7 @@ impl CacheManager {
         if !produce {
             if request.contract.kind == MaterialKind::CombinedAnalysis {
                 pm_ai::portrait_trace::event("analysis_join", || serde_json::json!({
-                    "key":pm_ai::portrait_trace::hex(request.key.0), "priority":format!("{:?}", cancel.priority)
+                    "key":pm_ai::portrait_trace::hex(request.key.0), "priority":format!("{:?}", cancel.trace_priority())
                 }));
             }
             let mut result = flight.result.lock().unwrap_or_else(|p| p.into_inner());
@@ -512,6 +645,8 @@ impl CacheManager {
             let bytes = output.value.resident_bytes();
             let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
             self.check_open()?;
+            // Serialize the last resource cancellation check with cancel_model_productions.
+            context.check_model_production()?;
             let retained = !context.flight.transient.load(Ordering::Acquire) && match self.make_room(&mut state, bytes) {
                 Ok(()) => true,
                 Err(MaterialError::QuotaBlocked) if output.value.has_external_owner() => false,

@@ -10,14 +10,27 @@ static CUDA_DEVICE: Mutex<Option<(String, Option<i32>)>> = Mutex::new(None);
 
 /// Match the selected renderer to CUDA's visible physical UUIDs, including CVD reordering.
 pub fn configure_render_device(identity: &pm_render_contract::GpuIdentity) -> Result<()> {
+    select_render_device(identity, true).map(|_| ())
+}
+
+/// Validate the process choice without reserving it for a cache reader.
+pub fn probe_render_device(identity: &pm_render_contract::GpuIdentity) -> Result<Option<i32>> {
+    select_render_device(identity, false)
+}
+
+fn select_render_device(identity: &pm_render_contract::GpuIdentity, commit: bool) -> Result<Option<i32>> {
     let mut selection = CUDA_DEVICE.lock().map_err(|_| anyhow::anyhow!("CUDA device selection lock poisoned"))?;
     let key = format!("{}:{}:{}", identity.backend, identity.uuid, identity.name);
-    if selection.as_ref().is_some_and(|(selected, _)| selected == &key) { return Ok(()); }
-    anyhow::ensure!(selection.is_none(), "ORT render adapter is already pinned to another device; use a separate process");
+    if let Some((selected, device)) = selection.as_ref() {
+        anyhow::ensure!(selected == &key, "ORT render adapter is already pinned to another device; use a separate process");
+        return Ok(*device);
+    }
     let device = render_cuda_device(identity)?;
-    eprintln!("[pm-ai] render adapter={} UUID={}; CUDA visible ordinal={device:?}", identity.name, identity.uuid);
-    *selection = Some((key, device));
-    Ok(())
+    if commit {
+        eprintln!("[pm-ai] render adapter={} UUID={}; CUDA visible ordinal={device:?}", identity.name, identity.uuid);
+        *selection = Some((key, device));
+    }
+    Ok(device)
 }
 
 /// Identity/readiness probe only; initializes the driver but creates no CUDA context or model.
@@ -259,7 +272,20 @@ pub fn ort_runtime_fingerprint() -> String {
         .ok()
         .and_then(|s| s.selected.clone())
         .unwrap_or_else(resolve_ort_dylib);
-    let canonical = std::fs::canonicalize(&path).unwrap_or(path);
+    fingerprint_library(std::fs::canonicalize(&path).unwrap_or(path))
+}
+
+/// Resolve a requested library without changing the first real ORT user's selection.
+pub fn probe_ort_fingerprint(requested: Option<&Path>) -> Result<String> {
+    let Some(path) = requested else { return Ok(ort_runtime_fingerprint()); };
+    let path = std::fs::canonicalize(path).with_context(|| format!("ORT library {}", path.display()))?;
+    let state = ORT_STATE.lock().map_err(|_| anyhow::anyhow!("ORT initialization lock poisoned"))?;
+    anyhow::ensure!(state.selected.as_ref().is_none_or(|p| p == &path), "conflicting ONNX Runtime library configuration");
+    drop(state);
+    Ok(fingerprint_library(path))
+}
+
+fn fingerprint_library(canonical: PathBuf) -> String {
     match std::fs::metadata(&canonical) {
         Ok(meta) => {
             let mtime = meta
@@ -520,10 +546,17 @@ pub(crate) fn accelerated_providers_for(
 pub(crate) fn accelerated_providers_for_policy(
     policy: crate::session::CudaExecutionPolicy,
 ) -> Vec<(AcceleratedProvider, ort::execution_providers::ExecutionProviderDispatch)> {
+    accelerated_providers_with_limit(policy, None)
+}
+
+pub(crate) fn accelerated_providers_with_limit(
+    policy: crate::session::CudaExecutionPolicy,
+    cuda_arena_bytes: Option<usize>,
+) -> Vec<(AcceleratedProvider, ort::execution_providers::ExecutionProviderDispatch)> {
     let mut eps = Vec::new();
     #[cfg(target_os = "macos")]
     {
-        let _ = policy;
+        let _ = (policy, cuda_arena_bytes);
         eps.push((
             AcceleratedProvider::CoreMl,
             ort::ep::CoreML::default().build().error_on_failure(),
@@ -537,6 +570,9 @@ pub(crate) fn accelerated_providers_for_policy(
                 .with_arena_extend_strategy(ort::ep::ArenaExtendStrategy::SameAsRequested)
                 .with_conv_max_workspace(policy.conv_max_workspace)
                 .with_conv_algorithm_search(policy.conv_algo_search);
+            if let Some(limit) = cuda_arena_bytes {
+                cuda = cuda.with_memory_limit(limit);
+            }
             if policy.strict_fp32 {
                 cuda = cuda.with_tf32(false);
             }
@@ -692,4 +728,142 @@ pub fn pm_session(model_path: &str) -> Result<Session> {
 /// Load a project-registered model with only the CPU execution provider.
 pub fn pm_session_cpu(model_path: &str) -> Result<Session> {
     pm_session_with_selection(model_path, None, true).map(|(session, _)| session)
+}
+
+/// Real ORT private CUDA BFC arena statistics queried directly from the session's
+/// selected-device allocator (`OrtApi::AllocatorGetStats`). Never fabricated from
+/// file sizes or whole-GPU VRAM sampling.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
+pub struct CudaArenaStats {
+    pub device_id: i32,
+    pub in_use_bytes: u64,
+    pub max_in_use_bytes: u64,
+    pub total_allocated_bytes: u64,
+    pub max_alloc_size_bytes: u64,
+    pub num_allocs: u64,
+    pub limit_bytes: Option<u64>,
+}
+
+/// Query actual ORT CUDA BFC arena statistics on `cuda_device` for `session`.
+/// Fails explicitly if the allocator does not match `("Cuda", cuda_device)` or
+/// if any required statistic is missing/invalid.
+pub fn session_cuda_arena_stats(session: &Session, cuda_device: i32) -> Result<CudaArenaStats> {
+    use ort::{
+        memory::{AllocationDevice, Allocator, AllocatorType, MemoryInfo, MemoryType},
+        AsPointer,
+    };
+    use std::collections::BTreeMap;
+    use std::ffi::CStr;
+
+    anyhow::ensure!(cuda_device >= 0, "CUDA allocator device ordinal must be non-negative");
+    let info = MemoryInfo::new(
+        AllocationDevice::CUDA,
+        cuda_device,
+        AllocatorType::Arena,
+        MemoryType::Default,
+    )
+    .map_err(|e| anyhow::anyhow!("CUDA arena MemoryInfo: {e:?}"))?;
+    let allocator = Allocator::new(session, info)
+        .map_err(|e| anyhow::anyhow!("CUDA arena Allocator: {e:?}"))?;
+
+    let api = ort::api();
+    let mut mem_info_ptr = std::ptr::null();
+    let mut name_ptr = std::ptr::null();
+    let mut actual_id = -1;
+    let actual_name = unsafe {
+        ort::Error::result_from_status((api.AllocatorGetInfo)(allocator.ptr(), &mut mem_info_ptr))
+            .map_err(|e| anyhow::anyhow!("AllocatorGetInfo: {e}"))?;
+        anyhow::ensure!(!mem_info_ptr.is_null(), "null allocator memory info");
+        ort::Error::result_from_status((api.MemoryInfoGetName)(mem_info_ptr, &mut name_ptr))
+            .map_err(|e| anyhow::anyhow!("MemoryInfoGetName: {e}"))?;
+        ort::Error::result_from_status((api.MemoryInfoGetId)(mem_info_ptr, &mut actual_id))
+            .map_err(|e| anyhow::anyhow!("MemoryInfoGetId: {e}"))?;
+        anyhow::ensure!(!name_ptr.is_null(), "null allocator name");
+        CStr::from_ptr(name_ptr).to_str()?.to_owned()
+    };
+    anyhow::ensure!(
+        actual_name.eq_ignore_ascii_case("Cuda") && actual_id == cuda_device,
+        "ORT allocator mismatch: expected Cuda/{cuda_device}, got {actual_name}/{actual_id}"
+    );
+
+    let mut pairs = std::ptr::null_mut();
+    unsafe {
+        ort::Error::result_from_status((api.AllocatorGetStats)(allocator.ptr(), &mut pairs))
+            .map_err(|e| anyhow::anyhow!("AllocatorGetStats: {e}"))?;
+    }
+    anyhow::ensure!(!pairs.is_null(), "ORT CUDA allocator returned no statistics");
+    let stats = (|| -> Result<BTreeMap<String, String>> {
+        let mut keys = std::ptr::null();
+        let mut values = std::ptr::null();
+        let mut count = 0;
+        unsafe {
+            (api.GetKeyValuePairs)(pairs, &mut keys, &mut values, &mut count);
+        }
+        anyhow::ensure!(
+            count == 0 || (!keys.is_null() && !values.is_null()),
+            "null CUDA allocator statistics"
+        );
+        let mut map = BTreeMap::new();
+        for i in 0..count {
+            unsafe {
+                let k = *keys.add(i);
+                let v = *values.add(i);
+                anyhow::ensure!(!k.is_null() && !v.is_null(), "null CUDA allocator statistic entry");
+                map.insert(
+                    CStr::from_ptr(k).to_str()?.to_owned(),
+                    CStr::from_ptr(v).to_str()?.to_owned(),
+                );
+            }
+        }
+        Ok(map)
+    })();
+    unsafe {
+        (api.ReleaseKeyValuePairs)(pairs);
+    }
+    let stats = stats?;
+    let parse_req = |key: &str| -> Result<u64> {
+        let raw = stats
+            .get(key)
+            .with_context(|| format!("ORT CUDA arena stat '{key}' unavailable"))?;
+        raw.parse::<u64>()
+            .with_context(|| format!("ORT CUDA arena stat '{key}' invalid: {raw}"))
+    };
+    let in_use_bytes = parse_req("InUse")?;
+    let max_in_use_bytes = parse_req("MaxInUse")?;
+    let total_allocated_bytes = parse_req("TotalAllocated")?;
+    let max_alloc_size_bytes = parse_req("MaxAllocSize")?;
+    let num_allocs = parse_req("NumAllocs")?;
+    let limit_bytes = stats.get("Limit").and_then(|v| v.parse::<u64>().ok());
+    Ok(CudaArenaStats {
+        device_id: actual_id,
+        in_use_bytes,
+        max_in_use_bytes,
+        total_allocated_bytes,
+        max_alloc_size_bytes,
+        num_allocs,
+        limit_bytes,
+    })
+}
+
+/// Detect fatal CUDA/GPU device or context loss errors that require isolating the
+/// old device generation and permitting at most one clean recovery attempt.
+pub fn is_cuda_device_loss_message(message: &str) -> bool {
+    let lower = message.to_ascii_lowercase();
+    [
+        "device lost",
+        "device reset",
+        "cudaerrordeviceunavailable",
+        "cudaerrorillegaladdress",
+        "cudaerrorlaunchfailure",
+        "cudaerroreccuncorrectable",
+        "cudaerrorhardwarestackerror",
+        "cudaerrorassert",
+        "cuda_error_launch_failed",
+        "cuda_error_illegal_address",
+        "cuda_error_context_is_destroyed",
+        "cuda_error_ecc_uncorrectable",
+        "vk_error_device_lost",
+    ]
+    .iter()
+    .any(|needle| lower.contains(needle))
 }

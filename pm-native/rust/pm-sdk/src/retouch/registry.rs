@@ -569,6 +569,7 @@ pub(crate) fn stage_warp_footprint(stage: usize) -> WarpZoneMask {
 /// `DomainMask`-disjoint and have no unresolved earlier dependency in `EXEC_ORDER`.
 /// Disjoint stages within each wave touch disjoint pixel domains and are safe for parallel or
 /// batched dispatch while preserving exact anatomical order on every shared domain.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn consolidate_disjoint_domain_batches(active: &[bool; COUNT]) -> Vec<Vec<usize>> {
     let mut batches: Vec<Vec<usize>> = Vec::new();
     let mut remaining: Vec<usize> = EXEC_ORDER

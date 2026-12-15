@@ -186,29 +186,35 @@ impl Export {
             .collect();
         let count = items.len();
         anyhow::ensure!(count > 0, "未选择导出照片");
-        let batch = Batch {
-            items,
-            prefs: self.prefs.clone(),
-        };
         if self.run.as_ref().is_none_or(|run| !run.reserve_batch()) {
             let mut next = Run::new(ctx.clone())?;
             // An append can outlive the worker, but still belongs to the same queue.
-            if let Some(previous) = self.drain_events() {
+            if let Some(mut previous) = self.drain_events() {
                 debug_assert_eq!(previous.finished, previous.total);
                 next.total = previous.total;
                 next.finished = previous.finished;
                 next.failed = previous.failed;
-                next.first_error = previous.first_error;
+                next.first_error = previous.first_error.take();
             }
             self.run = Some(next);
         }
         let run = self.run.as_mut().unwrap();
-        run.send
-            .send(batch)
-            .map_err(|_| anyhow::anyhow!("导出线程已关闭"))?;
+        let revisions = items
+            .iter()
+            .any(|(_, input)| input.as_ref().is_ok_and(|i| i.needs_analysis))
+            .then(|| run.cache.analysis_revisions());
+        let batch = Batch {
+            items,
+            prefs: self.prefs.clone(),
+            revisions,
+        };
+        run.submit(batch)?;
         run.total += count;
         if std::env::var_os("PM_DESKTOP_TRACE").is_some() {
-            eprintln!("[export] queued count={count} total={} catalog={catalog:?}", run.total);
+            eprintln!(
+                "[export] queued count={count} total={} catalog={catalog:?}",
+                run.total
+            );
         }
         self.message = format!("正在导出 {}/{}", run.finished, run.total);
         self.submitted = Some(Instant::now());

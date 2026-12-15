@@ -165,7 +165,9 @@ impl Masks {
         let mut remove = None;
         let mut selected_idx = None;
         let mut changed = false;
-        let active = self.active_component.or_else(|| self.editable_component(layer));
+        let active = self
+            .active_component
+            .or_else(|| self.editable_component(layer));
         let spacing = ui.spacing().item_spacing.y;
         ui.spacing_mut().item_spacing.y = 4.;
         egui::ScrollArea::vertical()

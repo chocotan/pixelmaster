@@ -74,6 +74,7 @@ use std::{
 pub use types::*;
 
 pub use operation::{CancellationToken, OperationStamp, SdkCancellation};
+pub use session_state::AnalysisRevisions;
 pub use pm_ai::model_paths::ModelCatalogSnapshot;
 pub use pm_ai::warp::{BodyFeatureSupport, BodySupportReport, BodySupportStatus};
 

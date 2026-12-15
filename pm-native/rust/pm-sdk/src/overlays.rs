@@ -219,10 +219,8 @@ pub fn apply_frame_overlays(
         return Ok(());
     }
     let selected_slot = if params.active_face >= 0.0 {
-        let Some(slot) = analysis.slot_faces.iter().position(|&face| face as f32 == params.active_face) else {
-            return Ok(()); // An unbound selection is not the all-people selection.
-        };
-        Some(slot)
+        // Legacy frame overlays use the aggregate bank for an unmapped face index.
+        analysis.slot_faces.iter().position(|&face| face == params.active_face as i32)
     } else {
         None
     };

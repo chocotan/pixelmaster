@@ -279,7 +279,10 @@ fn gpu_core_exposure_cpu_frames_cache_roi_and_source_replacement() {
         )
         .unwrap();
     assert_eq!(detailed.rgba.len(), 32 * 24 * 4);
-    assert_eq!(graph.last_stats.dispatches, 4);
+    assert_eq!(
+        graph.last_stats.dispatches, 5,
+        "S1, S2, pre-S2 ToneFields, S5 and S7"
+    );
     std::fs::write(root.join("neutral-cpu.ppm"), ppm(&cpu, 32, 24)).unwrap();
     std::fs::write(root.join("neutral-wgpu.ppm"), ppm(&baseline.rgba, 32, 24)).unwrap();
     std::fs::write(root.join("exposure-wgpu.ppm"), ppm(&exposed.rgba, 32, 24)).unwrap();

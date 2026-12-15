@@ -1,6 +1,9 @@
 use crate::{model_paths::ModelCatalogSnapshot, portrait_trace as trace};
 use anyhow::{ensure, Context, Result};
 use std::{
+    cell::Cell,
+    cmp::Reverse,
+    collections::BTreeMap,
     panic::{catch_unwind, resume_unwind, AssertUnwindSafe},
     sync::{
         atomic::{AtomicBool, Ordering},
@@ -11,10 +14,37 @@ use std::{
 
 type Port = &'static str;
 
+thread_local! {
+    static CURRENT_NODE: Cell<Option<(Port, usize)>> = const { Cell::new(None) };
+}
+
+/// Output port and longest remaining chain including this node, independent of tracing.
+pub fn current_analysis_node() -> Option<(&'static str, usize)> {
+    CURRENT_NODE.get()
+}
+
 pub(super) struct Node<'a> {
     pub output: Port,
     pub inputs: &'static [Port],
     pub run: Box<dyn FnOnce() -> Result<()> + Send + 'a>,
+}
+
+impl Node<'_> {
+    fn execute(self, steps: usize) -> Result<()> {
+        struct Restore(Option<(Port, usize)>);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                CURRENT_NODE.set(self.0);
+            }
+        }
+        let _restore = Restore(CURRENT_NODE.replace(Some((self.output, steps))));
+        trace::event("analysis_node", || {
+            serde_json::json!({
+                "output":self.output, "inputs":self.inputs, "remaining_steps":steps
+            })
+        });
+        (self.run)()
+    }
 }
 
 // Resolve all required producers before taking a single model lease. A supplied
@@ -29,8 +59,13 @@ fn require(
     if ready.contains(&port) || selected.contains(&port) {
         return Ok(());
     }
-    ensure!(!path.contains(&port), "cyclic analysis dependency {path:?} -> {port}");
-    let node = nodes.iter().find(|node| node.output == port)
+    ensure!(
+        !path.contains(&port),
+        "cyclic analysis dependency {path:?} -> {port}"
+    );
+    let node = nodes
+        .iter()
+        .find(|node| node.output == port)
         .with_context(|| format!("unbound analysis input {path:?} -> {port}"))?;
     path.push(port);
     for &input in node.inputs {
@@ -48,24 +83,48 @@ pub(super) fn execute(
     parallel: bool,
 ) -> Result<()> {
     for (index, node) in nodes.iter().enumerate() {
-        ensure!(!nodes[..index].iter().any(|other| other.output == node.output),
-            "conflicting analysis writers: {}", node.output);
+        ensure!(
+            !nodes[..index]
+                .iter()
+                .any(|other| other.output == node.output),
+            "conflicting analysis writers: {}",
+            node.output
+        );
     }
     let mut selected = Vec::new();
     for &target in targets {
         require(target, &nodes, &ready, &mut selected, &mut Vec::new())?;
     }
-    let mut nodes: Vec<_> = nodes.into_iter().enumerate()
-        .filter(|(_, node)| selected.contains(&node.output)).collect();
+    // `require` emits producers before consumers. Count only edges in this request.
+    let mut remaining = BTreeMap::new();
+    for &port in selected.iter().rev() {
+        let steps = nodes
+            .iter()
+            .filter(|node| node.inputs.contains(&port))
+            .filter_map(|node| remaining.get(node.output).copied())
+            .max()
+            .unwrap_or(0usize)
+            + 1;
+        remaining.insert(port, steps);
+    }
+    let mut nodes: Vec<_> = nodes
+        .into_iter()
+        .enumerate()
+        .filter(|(_, node)| remaining.contains_key(node.output))
+        .collect();
+    nodes.sort_by_key(|(_, node)| Reverse(remaining[node.output]));
     let next = |nodes: &[(usize, Node<'_>)], ready: &[Port]| {
-        nodes.iter().position(|(_, node)| node.inputs.iter().all(|input| ready.contains(input)))
+        nodes
+            .iter()
+            .position(|(_, node)| node.inputs.iter().all(|input| ready.contains(input)))
     };
     if !parallel {
         while !nodes.is_empty() {
             let index = next(&nodes, &ready).context("no ready analysis node")?;
             let (_, node) = nodes.remove(index);
-            (node.run)()?;
-            ready.push(node.output);
+            let output = node.output;
+            node.execute(remaining[output])?;
+            ready.push(output);
         }
         return Ok(());
     }
@@ -80,20 +139,24 @@ pub(super) fn execute(
         let mut panics = Vec::new();
         loop {
             while let Some(index) = next(&nodes, &ready) {
-                if stopped.load(Ordering::Acquire) { break; }
+                if stopped.load(Ordering::Acquire) {
+                    break;
+                }
                 let (order, node) = nodes.remove(index);
+                let output = node.output;
+                let steps = remaining[output];
                 let (send, catalog, stopped) = (send.clone(), &catalog, &stopped);
                 if let Err(error) = thread::Builder::new().spawn_scoped(scope, move || {
                     // Always notify the coordinator, even if a model panics.
                     let result = catch_unwind(AssertUnwindSafe(|| {
                         let _catalog = catalog.enter();
                         let _trace = trace::enter(call);
-                        (node.run)()
+                        node.execute(steps)
                     }));
                     if !matches!(result, Ok(Ok(()))) {
                         stopped.store(true, Ordering::Release);
                     }
-                    let _ = send.send((order, node.output, result));
+                    let _ = send.send((order, output, result));
                 }) {
                     stopped.store(true, Ordering::Release);
                     errors.push((order, error.into()));
@@ -101,7 +164,9 @@ pub(super) fn execute(
                 }
                 running += 1;
             }
-            if running == 0 { break; }
+            if running == 0 {
+                break;
+            }
             let (order, port, result) = completed.recv()?;
             running -= 1;
             match result {

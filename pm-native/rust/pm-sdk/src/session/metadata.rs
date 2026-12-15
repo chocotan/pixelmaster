@@ -30,8 +30,9 @@ impl Session {
             "RAW native runtime accounting requires the Linux wgpu backend");
         anyhow::ensure!(is_raw, "RAW native denoise requires a RAW source");
         anyhow::ensure!(config.cache_dir.is_some(), "RAW native denoise requires cacheDir");
-        let model = pm_ai::model_paths::resolve_model_file(config.models()?, "rawnind_bayer.onnx");
-        anyhow::ensure!(model.is_file(), "RawNIND model is unavailable");
+        ModelCatalogSnapshot::capture_runtime()?
+            .runtime_path(config.models()?, "rawnind_bayer")
+            .context("RawNIND model is unavailable")?;
         anyhow::ensure!(engine.backend_identity().backend.starts_with("wgpu-"), "RAW native denoise requires wgpu");
         if config.backend != Backend::Cpu {
             anyhow::ensure!(std::env::var_os("PM_AI_CPU").is_none(), "RAW GPU denoise cannot fall back to PM_AI_CPU");
@@ -42,13 +43,17 @@ impl Session {
     }
 
     pub fn capabilities(&self) -> Capabilities {
-        let names = [
-            "scrfd_2.5g_bnkps.onnx",
-            "landmark_2d106.onnx",
-            "yolov8n_pose.onnx",
-            pm_ai::body_parser::MODEL_FILENAME,
-            "face_parsing_segnext22.onnx",
-        ];
+        let catalog = ModelCatalogSnapshot::capture();
+        let missing_models = match catalog {
+            Ok(catalog) => catalog
+                .required_analysis_models(pm_ai::analyzer::AnalysisScope::Base)
+                .filter(|kind| self.config.models_dir.as_ref().is_none_or(|dir| {
+                    catalog.runtime_path(dir, kind.id()).is_err()
+                }))
+                .map(|kind| kind.filename().to_owned())
+                .collect(),
+            Err(error) => vec![format!("model catalog: {error:#}")],
+        };
         Capabilities {
             sdk_version: SDK_VERSION.into(),
             sdk_abi_version: SDK_ABI_VERSION,
@@ -92,17 +97,7 @@ impl Session {
             }).collect(),
             models_configured: self.config.models_dir.is_some(),
             cache_enabled: self.config.cache_dir.is_some(),
-            missing_models: names
-                .iter()
-                .filter(|n| {
-                    self.config
-                        .models_dir
-                        .as_ref()
-                        .map(|p| !pm_ai::model_paths::resolve_model_file(p, n).is_file())
-                        .unwrap_or(true)
-                })
-                .map(|n| n.to_string())
-                .collect(),
+            missing_models,
         }
     }
 }

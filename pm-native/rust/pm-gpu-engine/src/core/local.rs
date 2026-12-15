@@ -24,7 +24,7 @@ pub(super) fn validate_display_color(
         let state = store.revision_witness();
         if state.local_curve != 0 || color.hsl.iter().flatten().any(|v| *v != 0.) {
             validate_display_masks(store)?;
-            ensure!(state.local_data_key == Some(fingerprint(&color.packed(records)?)),
+            ensure!(state.local_data_key == Some(fingerprint(&store.packed_local_color(records, color)?)),
                 "display requires resident local curves and HSL bindings for these records");
         }
     }
@@ -82,8 +82,9 @@ impl LocalStage {
         budget_buffers: bool,
         direct: bool,
     ) -> Result<Option<LocalFrame>> {
-        crate::uniforms::local::validate_records(records)?;
-        if !records.iter().any(|record| record.values.iter().any(|v| *v != 0.0)) {
+        let tone = crate::uniforms::local::tone_records(records)?;
+        let records = tone.as_ref();
+        if records.is_empty() {
             self.clear(pool);
             return Ok(None);
         }

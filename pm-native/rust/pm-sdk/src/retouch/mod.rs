@@ -57,8 +57,10 @@ use params::{
     geometry_cache_key, l1_cache_key, non_face_l1_params, recipe_has_l3_grading, SparseSubParams,
 };
 pub(crate) use registry::stage_exec_pos;
+#[cfg(test)]
+pub(crate) use registry::consolidate_disjoint_domain_batches;
 pub(crate) use registry::{
-    consolidate_disjoint_domain_batches, has_active_earlier_dep,
+    has_active_earlier_dep,
     is_tiled_stage, stage_domains, stage_warp_footprint, DomainMask, ExecKind, SkinMaskSlot,
     StageId, WarpZoneMask, COUNT, EXEC_ORDER, STAGE_SPECS,
 };

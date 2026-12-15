@@ -121,6 +121,7 @@ impl Session {
             .filter(|s| !s.trim().is_empty())
             .map(serde_json::from_str)
             .transpose()?;
+        let needs_analysis = doc.requires_semantics();
         let next_mask_digest = if doc
             .slots
             .iter()
@@ -135,6 +136,7 @@ impl Session {
             .as_ref()
             .context("no photo loaded")?
             .set_custom_mask_document_for_crop(doc, None, crop)?;
+        self.doc.custom_masks_need_analysis.store(needs_analysis, Ordering::Release);
         *self
             .doc
             .custom_masks_digest
@@ -834,6 +836,9 @@ impl Session {
 
         let cmd: Cmd = serde_json::from_str(json).context("parse ai_remove command")?;
         let revision = self.tools.repair.revision();
+        if let Some(path) = self.doc.path.as_deref() {
+            self.tools.ai_remove.bind_photo(path, revision);
+        }
         let result = match cmd {
             Cmd::Status => Ok(ai_remove::AiRemoveRuntime::capabilities(
                 self.config.models_dir.as_deref(),

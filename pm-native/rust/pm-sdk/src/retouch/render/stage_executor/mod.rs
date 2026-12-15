@@ -28,7 +28,7 @@ pub(super) struct FrameExchange<'a> {
     pub sub: SparseSubParams,
     pub filter: Option<&'a [bool; COUNT]>,
     pub completeness: Option<sync_prebake::ClosureCompleteness>,
-    wave_of_stage: [usize; COUNT],
+    schedule: crate::execution::RetouchSchedule,
 }
 
 impl<'a> FrameExchange<'a> {
@@ -41,15 +41,8 @@ impl<'a> FrameExchange<'a> {
         completeness: Option<sync_prebake::ClosureCompleteness>,
     ) -> Self {
         let active = std::array::from_fn(|i| request.strengths[i] != 0.0);
-        let mut wave_of_stage = [0; COUNT];
-        for (wave, stages) in consolidate_disjoint_domain_batches(&active)
-            .iter()
-            .enumerate()
-        {
-            for &stage in stages {
-                wave_of_stage[stage] = wave;
-            }
-        }
+        let schedule = crate::execution::RetouchSchedule::plan(&active, filter)
+            .expect("built-in retouch stage dependency graph must be acyclic");
         let halo = HALO
             * (0..COUNT)
                 .filter(|&i| active[i] && is_tiled_stage(i))
@@ -63,7 +56,7 @@ impl<'a> FrameExchange<'a> {
             filter,
             completeness,
             halo,
-            wave_of_stage,
+            schedule,
             cross_geom_key: geom_key
                 .rsplit_once(':')
                 .map(|(head, _)| format!("{head}:cross_scale")),
@@ -84,7 +77,7 @@ impl<'a> FrameExchange<'a> {
             spec,
             access: std::cell::Cell::new(None),
             exec_pos,
-            wave: self.wave_of_stage[id.index()],
+            wave: self.schedule.wave_of_stage[id.index()],
             upstream: feature_upstream_for_view_mode(
                 self.request.strengths,
                 self.sub.wocan_keep,
@@ -168,14 +161,69 @@ fn execute_with(
     let mut fallback_count = 0;
     let mut primary_provider = None;
     let registry = session.materials.registry.clone();
+    let active = std::array::from_fn(|i| frame.request.strengths[i] != 0.0);
+    let schedule = registry
+        .plan_retouch(&active, frame.filter)
+        .map_err(anyhow::Error::from)?;
+    pm_ai::portrait_trace::event("retouch_plan", || {
+        serde_json::json!({
+            "waves": schedule.waves.len(),
+            "active_stages": schedule.waves.iter().map(Vec::len).sum::<usize>(),
+            "total_stages": COUNT,
+            "max_depth": schedule.remaining_depth.iter().copied().max().unwrap_or(0),
+        })
+    });
     let exact = frame.exact_activation.contains(&true).then(|| FrameExchange {
         request: request_cache::PersistentStageCtx { interactive: false, ..frame.request },
         ..frame.clone()
     });
     for ((exec_pos, &i), registered) in EXEC_ORDER.iter().enumerate().zip(registry.retouch_stages()) {
+        let spec = &STAGE_SPECS[i];
+        debug_assert_eq!(registered.id, spec.id.component_id());
+        let filtered_out = frame.filter.is_some_and(|filter| !filter[i]);
+        let needs_proven_noop = filtered_out
+            && matches!(frame.request.view, View::Region { .. })
+            && frame.request.strengths[i] != 0.0
+            && !spec.id.is_tiled();
+        // Pruned inactive stages bypass StageExchange/upstream allocation and CacheObservation locks,
+        // while keeping canonical EXEC_ORDER diagnostics intact.
+        if !schedule.included[i] && !needs_proven_noop && session.cancel.check().is_ok() {
+            let (outcome, reason, identity) = if filtered_out {
+                (
+                    "not_required",
+                    "outside_stage_closure",
+                    crate::execution::IdentityReason::NotRequired,
+                )
+            } else {
+                (
+                    "identity",
+                    "zero_strength",
+                    crate::execution::IdentityReason::ZeroStrength,
+                )
+            };
+            session.diagnostics.stages.push(StageExecutionRecord {
+                stage_id: registered.id.into(),
+                execution_provider: "Identity".into(),
+                cache_outcome: outcome.into(),
+                hit_miss_reason: format!("{reason}_wave_{}", schedule.wave_of_stage[i]),
+                coverage: None,
+                gpu_fallback: false,
+            });
+            crate::execution::record_request_stage(
+                session,
+                crate::execution::StageTrace {
+                    stage_id: registered.id,
+                    elapsed: std::time::Duration::ZERO,
+                    cache_lookups: Vec::new(),
+                    state: crate::execution::StageState::Identity(identity),
+                    contract: spec.materials(),
+                    materials: Default::default(),
+                },
+            );
+            continue;
+        }
         let frame = exact.as_ref().filter(|_| frame.exact_activation[i]).unwrap_or(frame);
-        let stage = frame.stage(exec_pos, STAGE_SPECS[i].id);
-        debug_assert_eq!(registered.id, stage.spec.id.component_id());
+        let stage = frame.stage(exec_pos, spec.id);
         let started = Instant::now();
         let record_start = session.diagnostics.stages.len();
         let observation = crate::execution::request_observation(session);

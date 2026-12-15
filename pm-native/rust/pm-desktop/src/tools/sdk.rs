@@ -147,12 +147,16 @@ impl Tools {
             let mut image = egui::ColorImage::new(dimensions, egui::Color32::TRANSPARENT);
             for (px, value) in image.pixels.iter_mut().zip(freeze) {
                 if value < 0.99 {
-                    *px = egui::Color32::from_rgba_unmultiplied(
-                        238,
-                        43,
-                        91,
-                        ((1.0 - value) * 128.0).round() as u8,
-                    );
+                    let a = ((1.0 - value) * 128.0).round() as u8;
+                    if a > 0 {
+                        let premul = |c: u8| ((u16::from(c) * u16::from(a) + 127) / 255) as u8;
+                        *px = egui::Color32::from_rgba_premultiplied(
+                            premul(238),
+                            premul(43),
+                            premul(91),
+                            a,
+                        );
+                    }
                 }
             }
             self.mask =

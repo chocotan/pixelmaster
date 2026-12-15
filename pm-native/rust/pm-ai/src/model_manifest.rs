@@ -223,7 +223,7 @@ impl RetouchRelease {
     }
 
     pub fn verify_report(&self, path: &Path) -> Result<()> {
-        verify_artifact(&self.report, path)?;
+        verify_artifact(&self.report, path, &|| true)?;
         let report: serde_json::Value = serde_json::from_reader(File::open(path)?)?;
         anyhow::ensure!(
             report["feature"].as_str() == Some(self.model.id.as_str())
@@ -337,12 +337,15 @@ pub fn verify_model_path(filename: &str, path: impl AsRef<Path>) -> Result<()> {
 
 /// Verify exactly the supplied record, including any declared external weights.
 pub fn verify_file(model: &ModelRecord, path: impl AsRef<Path>) -> Result<()> {
+    verify_file_while(model, path.as_ref(), &|| true)
+}
+
+pub(crate) fn verify_file_while(model: &ModelRecord, path: &Path, active: &dyn Fn() -> bool) -> Result<()> {
     model.artifact.validate(&model.filename)?;
-    let path = path.as_ref();
-    verify_artifact(&model.artifact, path)?;
+    verify_artifact(&model.artifact, path, active)?;
     check_companion(model, path)?;
     for (name, data) in &model.artifact.external_data {
-        verify_artifact(data, &path.with_file_name(name))?;
+        verify_artifact(data, &path.with_file_name(name), active)?;
     }
     Ok(())
 }
@@ -368,6 +371,12 @@ fn verified_file_sha_cache() -> &'static std::sync::Mutex<std::collections::Hash
 /// On Unix, reuse requires exact canonical path and strong file identity (`len`, `mtime`, `ctime`, `dev`, `ino`).
 /// Never skips cryptographic hashing on first observation or after any file modification.
 pub fn cached_or_compute_file_sha256(path: &Path) -> Result<([u8; 32], pm_cache::SourceFileStat)> {
+    file_sha256_while(path, &|| true)
+}
+
+fn file_sha256_while(path: &Path, active: &dyn Fn() -> bool) -> Result<([u8; 32], pm_cache::SourceFileStat)> {
+    use std::io::Read;
+    anyhow::ensure!(active(), "weight verification interrupted");
     let canonical = std::fs::canonicalize(path)
         .with_context(|| format!("解析模型规范路径失败: {}", path.display()))?;
     let stamp = pm_cache::stat_file(&canonical)
@@ -387,7 +396,13 @@ pub fn cached_or_compute_file_sha256(path: &Path) -> Result<([u8; 32], pm_cache:
     let mut file =
         File::open(&canonical).with_context(|| format!("打开模型失败: {}", canonical.display()))?;
     let mut hash = Sha256::new();
-    let bytes = std::io::copy(&mut file, &mut hash)?;
+    let mut bytes = 0;
+    loop {
+        let n = std::io::copy(&mut file.by_ref().take(1 << 20), &mut hash)?;
+        anyhow::ensure!(active(), "weight verification interrupted");
+        bytes += n;
+        if n < 1 << 20 { break; }
+    }
     let sha: [u8; 32] = hash.finalize().into();
     let after = pm_cache::stat_file(&canonical)
         .with_context(|| format!("复核模型文件状态失败: {}", canonical.display()))?;
@@ -408,7 +423,7 @@ pub fn cached_or_compute_file_sha256(path: &Path) -> Result<([u8; 32], pm_cache:
     Ok((sha, stamp))
 }
 
-fn verify_artifact(artifact: &ModelArtifact, path: &Path) -> Result<()> {
+fn verify_artifact(artifact: &ModelArtifact, path: &Path, active: &dyn Fn() -> bool) -> Result<()> {
     let metadata = path
         .metadata()
         .with_context(|| format!("读取模型元数据失败: {}", path.display()))?;
@@ -417,7 +432,7 @@ fn verify_artifact(artifact: &ModelArtifact, path: &Path) -> Result<()> {
         "模型大小不匹配: {} ({} != {})",
         path.display(), metadata.len(), artifact.bytes
     );
-    let (sha, stamp) = cached_or_compute_file_sha256(path)?;
+    let (sha, stamp) = file_sha256_while(path, active)?;
     anyhow::ensure!(
         stamp.byte_len == artifact.bytes && artifact.matches_sha(&sha),
         "模型 SHA-256 不匹配: {}", path.display()

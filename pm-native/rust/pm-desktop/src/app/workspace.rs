@@ -41,7 +41,10 @@ impl Desktop {
                 self.error = Some(format!("无法恢复工具状态 · {err:#}"));
             }
         }
-        if let Some(bins) = self.display.histogram(ctx, self.editor.canvas.displayed) {
+        if let Some(bins) = self
+            .display
+            .histogram(ctx, self.editor.canvas.displayed, false)
+        {
             self.editor.canvas.histogram.update(bins);
         }
         self.inspector(ctx);
@@ -65,7 +68,10 @@ impl Desktop {
             self.editor.picking_color = false;
         }
         self.poll_color();
-        if self.editor.gesture && !ctx.input(|i| i.pointer.primary_down()) {
+        if self.editor.gesture
+            && !self.editor.masks.dragging()
+            && !ctx.input(|i| i.pointer.primary_down())
+        {
             self.editor.changed_at.get_or_insert_with(Instant::now);
             self.commit(None);
         }
@@ -109,8 +115,7 @@ impl Desktop {
                 let viewport = ui.max_rect();
                 let manual = self.editor.activity.manual();
                 let controls = CanvasControls::new(viewport, manual.is_none());
-                let space =
-                    !ctx.wants_keyboard_input() && ctx.input(|i| i.key_down(Key::Space));
+                let space = !ctx.wants_keyboard_input() && ctx.input(|i| i.key_down(Key::Space));
                 let local_pan = self.editor.adjustment == Adjustment::Local
                     && !self.editor.masks.captures_canvas_drag();
                 let allow_pan = (manual.is_none()
@@ -121,7 +126,11 @@ impl Desktop {
                     || space;
                 let view = self.editor.canvas.interact(ui, allow_pan);
                 self.direct_preview();
-                if let Some(bins) = self.display.histogram(ctx, self.editor.canvas.displayed) {
+                if let Some(bins) = self.display.histogram(
+                    ctx,
+                    self.editor.canvas.displayed,
+                    self.presented.is_some(),
+                ) {
                     self.editor.canvas.histogram.update(bins);
                 }
                 self.sync_overlay();
@@ -141,7 +150,9 @@ impl Desktop {
                 {
                     presets = true;
                 }
-                self.editor.canvas.toolbar(ui, &controls, self.editor.before);
+                self.editor
+                    .canvas
+                    .toolbar(ui, &controls, self.editor.before);
                 if let Some((response, painter, rect, panning)) = active {
                     let e = &mut self.editor;
                     let photo = &mut self.doc.as_mut().unwrap().project.photos[e.index];
@@ -168,7 +179,6 @@ impl Desktop {
                             photo,
                             &self.worker,
                             &mut self.error,
-                            busy,
                         );
                     }
                 }
@@ -197,7 +207,6 @@ impl PhotoSession {
         photo: &mut PhotoEntry,
         worker: &Worker,
         error: &mut Option<String>,
-        busy: bool,
     ) -> Option<tools::Action> {
         match (self.activity.manual(), self.adjustment) {
             (None, Adjustment::Local) => {
@@ -216,7 +225,10 @@ impl PhotoSession {
                     }
                 }
             }
-            (Some(tool), _) => return self.tools.canvas(response, painter, rect, tool, busy),
+            (Some(tool), _) => {
+                let busy = self.tool_pending || self.restore_tools;
+                return self.tools.canvas(response, painter, rect, tool, busy);
+            }
             (None, Adjustment::Global) if self.picking_color => {
                 if response.hovered() {
                     response.ctx.set_cursor_icon(egui::CursorIcon::Crosshair);

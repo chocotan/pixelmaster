@@ -32,11 +32,15 @@ pub(crate) fn ensure(session: &mut Session, params: &AdjustParams) -> Result<()>
         Some(source.stamp()) == session.doc.source_stamp,
         "RAW source changed since open; reopen before denoise"
     );
-    let weights_path =
-        pm_ai::model_paths::resolve_model_file(session.config.models()?, "rawnind_bayer.onnx");
-    // The loaded model uses immutable verified bytes. A replacement cannot reuse cleaned evidence.
-    pm_ai::model_manifest::verify_model_path("rawnind_bayer.onnx", &weights_path)?;
-    let weights = FilePin::capture(&weights_path)?;
+    // Zero replays the accepted original. Its pins still have to pass Guard::check.
+    let catalog = (amount > 0.).then(crate::ModelCatalogSnapshot::capture_runtime).transpose()?;
+    let _catalog = catalog.as_ref().map(crate::ModelCatalogSnapshot::enter);
+    let weights = if let Some(catalog) = &catalog {
+        let path = catalog.verified_runtime_path(session.config.models()?, "rawnind_bayer")?;
+        FilePin::capture(&path)?
+    } else {
+        session.sync.raw_owned.accepted.as_ref().context("missing RAW replay")?.input.pins.weights.clone()
+    };
     let engine = session
         .engine
         .as_deref()
@@ -66,6 +70,7 @@ pub(crate) fn ensure(session: &mut Session, params: &AdjustParams) -> Result<()>
         .as_ref()
         .filter(|a| compatible(&a.input))
         .cloned();
+    ensure!(amount > 0. || accepted.is_some(), "RAW original development changed; reopen before replay");
     let input = if let Some(accepted) = &accepted {
         ensure!(
             stamp.content == accepted.lineage.accepted_stamp().content,

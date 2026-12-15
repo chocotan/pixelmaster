@@ -199,8 +199,8 @@ impl super::Composition {
         let fallback_origin = (self.overlay.drag.is_none()
             && (response.drag_started_by(egui::PointerButton::Primary)
                 || response.is_pointer_button_down_on()))
-            .then(|| ctx.input(|i| i.pointer.press_origin()))
-            .flatten();
+        .then(|| ctx.input(|i| i.pointer.press_origin()))
+        .flatten();
         if cancel || confirm || changed_tool || (!down && !released) || response.secondary_clicked()
         {
             self.overlay.drag = None;

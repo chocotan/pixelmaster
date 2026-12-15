@@ -16,6 +16,35 @@ pub(crate) struct SourceVersion {
     pub sha256: [u8; 32],
 }
 
+#[derive(Default)]
+pub(crate) struct AnalysisRevision {
+    pub current: std::sync::atomic::AtomicU64,
+    pub issued: std::sync::atomic::AtomicU64,
+    pub persisted: std::sync::Mutex<std::collections::HashSet<[u8; 32]>>,
+}
+
+pub struct AnalysisRevisions {
+    pub(crate) root: Option<PathBuf>,
+    pub(crate) active: HashMap<[u8; 32], u64>,
+}
+
+#[derive(Clone)]
+pub(crate) struct AnalysisVersion {
+    pub revision: Arc<AnalysisRevision>,
+    pub generation: u64,
+    pub pinned: bool,
+    pub refresh: bool,
+    pub runtime: [u8; 32],
+    pub device: String,
+    pub device_generation: u64,
+    pub catalog: [u8; 32],
+    pub models: PathBuf,
+    pub ort_library: Option<PathBuf>,
+    pub usable_masks: bool,
+    pub transient: bool,
+    pub legacy: bool,
+}
+
 /// Currently opened photograph, decoded pixel buffer, RAW metadata, and AI analysis.
 #[derive(Default)]
 pub(crate) struct LoadedDocument {
@@ -24,6 +53,7 @@ pub(crate) struct LoadedDocument {
     pub source_stamp: Option<(u64, std::time::SystemTime)>,
     pub source_sha256: Option<[u8; 32]>,
     pub custom_masks_digest: std::sync::Mutex<[u8; 32]>,
+    pub custom_masks_need_analysis: std::sync::atomic::AtomicBool,
     pub remove_ops_digest: [u8; 32],
     pub has_unkeyed_auxiliary_state: bool,
     pub dcp_content_sha256: Option<[u8; 32]>,
@@ -32,6 +62,10 @@ pub(crate) struct LoadedDocument {
     pub analysis_scope: Option<pm_ai::analyzer::AnalysisScope>,
     pub analysis_payload_key: Option<String>,
     pub analysis_contract: Option<crate::execution::InstalledAnalysisContract>,
+    pub analysis_version: Option<AnalysisVersion>,
+    pub analysis_install_id: u64,
+    pub analysis_from_cache: bool,
+    pub export_generation: Option<u64>,
     pub last_crop: Option<pm_engine::crop::CropSettings>,
 }
 
@@ -185,6 +219,7 @@ impl LoadedDocument {
         self.decoded = None;
         self.source_stamp = None;
         self.source_sha256 = None;
+        *self.custom_masks_need_analysis.get_mut() = false;
         *self
             .custom_masks_digest
             .lock()
@@ -197,6 +232,10 @@ impl LoadedDocument {
         self.analysis_scope = None;
         self.analysis_payload_key = None;
         self.analysis_contract = None;
+        self.analysis_version = None;
+        self.analysis_install_id = 0;
+        self.analysis_from_cache = false;
+        self.export_generation = None;
         self.last_crop = None;
     }
 

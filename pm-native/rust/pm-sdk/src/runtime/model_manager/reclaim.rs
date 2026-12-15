@@ -130,6 +130,23 @@ impl<M: ManagedModel> ModelManager<M> {
 
     /// Reclaim all idle (not locked by active render/export) pooled sessions on idle trim or pressure.
     pub fn unload_idle_models(&self, gpu: &GlobalGpuBudgetCoordinator) -> usize {
+        self.unload_idle_matching(gpu, |_| true)
+    }
+
+    pub(super) fn has_stale_device_generation(&self, device_uuid: &str, current_gen: u64) -> bool {
+        let inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        inner.entries.iter().any(|(key, entry)| {
+            !entry.cpu
+                && entry.idle()
+                && key.device_uuid == device_uuid
+                && entry.device_generation != current_gen
+        })
+    }
+
+    /// Immediately isolate and evict all idle GPU slots belonging to superseded device generations.
+    pub fn unload_stale_device_generation(&self, gpu: &GlobalGpuBudgetCoordinator) -> usize {
+        let target_uuid = gpu.device_key().canonical_uuid_or_key();
+        let current_gen = gpu.device_generation();
         let candidates: Vec<_> = {
             let inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
             inner
@@ -137,13 +154,43 @@ impl<M: ManagedModel> ModelManager<M> {
                 .iter()
                 .filter_map(|key| {
                     let entry = inner.entries.get(key)?;
-                    entry.idle().then(|| (key.clone(), entry.generation))
+                    (!entry.cpu
+                        && entry.idle()
+                        && key.device_uuid == target_uuid
+                        && entry.device_generation != current_gen)
+                        .then(|| (key.clone(), entry.generation))
                 })
                 .collect()
         };
         candidates
             .into_iter()
             .filter(|(key, generation)| self.evict(key, *generation, gpu))
+            .count()
+    }
+
+    pub(crate) fn unload_idle_matching(
+        &self,
+        gpu: &GlobalGpuBudgetCoordinator,
+        matches: impl Fn(&M) -> bool,
+    ) -> usize {
+        let candidates: Vec<_> = {
+            let inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+            inner
+                .lru
+                .iter()
+                .filter_map(|key| {
+                    let entry = inner.entries.get(key)?;
+                    entry.idle().then(|| (key.clone(), entry.generation, entry.slot.clone()))
+                })
+                .collect()
+        };
+        candidates
+            .into_iter()
+            .filter(|(key, generation, slot)| {
+                // Release the model lock before evict rechecks generation and active leases.
+                let selected = slot.try_lock().is_ok_and(|model| model.as_ref().is_none_or(&matches));
+                selected && self.evict(key, *generation, gpu)
+            })
             .count()
     }
 }

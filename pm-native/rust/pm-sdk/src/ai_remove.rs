@@ -21,7 +21,7 @@ use pm_ai::{
         dilate_disk_mask, fast_inpaint_adaptive, normalize_dilate_px, InpaintEngine,
         InpaintOptions, LamaInpaint,
     },
-    model_paths::resolve_model_file,
+    model_paths::ModelCatalogSnapshot,
     passerby::{classify_passersby, combine_passerby_masks, PersonDetection, ScoredPerson},
     pose::PoseEstimator,
     sam2::{Sam2Embeddings, Sam2Point, Sam2Segmenter},
@@ -68,9 +68,9 @@ pub(crate) struct AiRemoveRuntime {
     cached_photo_key: Option<(PathBuf, u64)>,
     sam2_emb: Option<Sam2Embeddings>,
     sam2: Option<Sam2Segmenter>,
-    depth: Option<DepthEstimator>,
+    sam2_binding: Option<([u8; 32], [u8; 32])>,
     lama: Option<LamaInpaint>,
-    pose: Option<PoseEstimator>,
+    lama_binding: Option<[u8; 32]>,
     last_object_mask: Option<GrayImage>,
     object_mask_from_sam2: bool,
     last_passersby: Vec<(ScoredPerson, GrayImage)>,
@@ -79,6 +79,13 @@ pub(crate) struct AiRemoveRuntime {
 }
 
 impl AiRemoveRuntime {
+    pub fn bind_photo(&mut self, path: &Path, repair_rev: u64) {
+        if !self.cached_photo_key.as_ref().is_some_and(|(p, rev)| p == path && *rev == repair_rev) {
+            self.reset_photo();
+            self.cached_photo_key = Some((path.to_owned(), repair_rev));
+        }
+    }
+
     pub fn reset_photo(&mut self) {
         self.cached_photo_key = None;
         self.sam2_emb = None;
@@ -87,25 +94,21 @@ impl AiRemoveRuntime {
         self.last_passersby.clear();
         self.passerby_custom_add = None;
         self.passerby_custom_sub = None;
-        // Release heavy transient GPU models on photo switch while keeping SAM2 ready if needed.
-        self.depth = None;
-        self.pose = None;
     }
 
-    /// Drop heavy GPU sessions (LaMa/Depth/Pose) when VRAM is needed by other pipelines.
+    /// Drop LaMa when VRAM is needed by other pipelines.
     pub fn unload_heavy_models(&mut self) {
         self.lama = None;
-        self.depth = None;
-        self.pose = None;
+        self.lama_binding = None;
     }
 
     /// Release all cached state and all ONNX Runtime sessions (used on `Session::close`).
     pub fn reset_all(&mut self) {
         self.reset_photo();
         self.sam2 = None;
+        self.sam2_binding = None;
         self.lama = None;
-        self.depth = None;
-        self.pose = None;
+        self.lama_binding = None;
     }
 
     pub fn clear_selection(&mut self) {
@@ -129,10 +132,11 @@ impl AiRemoveRuntime {
     }
 
     pub fn capabilities(models_dir: Option<&Path>) -> serde_json::Value {
+        let catalog = ModelCatalogSnapshot::capture_runtime().ok();
         let has = |key: &str| {
             models_dir
-                .map(|d| resolve_model_file(d, key).is_file())
-                .unwrap_or(false)
+                .zip(catalog.as_ref())
+                .is_some_and(|(dir, catalog)| catalog.runtime_path(dir, key).is_ok())
         };
         let lama = has("lama_inpaint");
         let sam2 = has("sam2_encoder") && has("sam2_decoder");
@@ -148,55 +152,38 @@ impl AiRemoveRuntime {
     }
 
     fn ensure_sam2(&mut self, models_dir: &Path) -> Result<&mut Sam2Segmenter> {
-        if self.sam2.is_none() {
-            let enc = resolve_model_file(models_dir, "sam2_encoder");
-            let dec = resolve_model_file(models_dir, "sam2_decoder");
-            anyhow::ensure!(
-                enc.is_file() && dec.is_file(),
-                "SAM 2 models missing ({}, {}). Run `python3 scripts/download-models.py`.",
-                enc.display(),
-                dec.display()
-            );
+        let catalog = ModelCatalogSnapshot::capture_runtime()?;
+        let enc = catalog.verified_runtime_binding(models_dir, "sam2_encoder")?;
+        let dec = catalog.verified_runtime_binding(models_dir, "sam2_decoder")?;
+        let key = (enc.artifact_digest, dec.artifact_digest);
+        if self.sam2.is_none() || self.sam2_binding != Some(key) {
+            // Drop stale embeddings whenever the encoder/decoder catalog binding changes.
+            self.sam2 = None;
+            self.sam2_binding = None;
+            self.sam2_emb = None;
             self.sam2 = Some(Sam2Segmenter::new(
-                &enc.to_string_lossy(),
-                &dec.to_string_lossy(),
+                &enc.path.to_string_lossy(),
+                &dec.path.to_string_lossy(),
             )?);
+            self.sam2_binding = Some(key);
         }
         self.sam2.as_mut().context("SAM2 segmenter unavailable")
     }
 
-    fn ensure_lama(&mut self, models_dir: &Path) -> Result<&mut LamaInpaint> {
-        if self.lama.is_none() {
-            let p = resolve_model_file(models_dir, "lama_inpaint");
-            anyhow::ensure!(
-                p.is_file(),
-                "LaMa inpaint model missing ({}).",
-                p.display()
-            );
-            self.lama = Some(LamaInpaint::new(&p.to_string_lossy())?);
+    fn ensure_lama<'a>(
+        slot: &'a mut Option<LamaInpaint>,
+        binding: &mut Option<[u8; 32]>,
+        models_dir: &Path,
+    ) -> Result<&'a mut LamaInpaint> {
+        let verified =
+            ModelCatalogSnapshot::capture_runtime()?.verified_runtime_binding(models_dir, "lama_inpaint")?;
+        if slot.is_none() || *binding != Some(verified.artifact_digest) {
+            *slot = None;
+            *binding = None;
+            *slot = Some(LamaInpaint::new(&verified.path.to_string_lossy())?);
+            *binding = Some(verified.artifact_digest);
         }
-        self.lama.as_mut().context("LaMa inpaint unavailable")
-    }
-
-    fn ensure_depth(&mut self, models_dir: &Path) -> Option<&mut DepthEstimator> {
-        if self.depth.is_none() {
-            let p = resolve_model_file(models_dir, "depth_anything_v2");
-            if p.is_file() {
-                if let Ok(est) = DepthEstimator::new(&p.to_string_lossy()) {
-                    self.depth = Some(est);
-                }
-            }
-        }
-        self.depth.as_mut()
-    }
-
-    fn ensure_pose(&mut self, models_dir: &Path) -> Result<&mut PoseEstimator> {
-        if self.pose.is_none() {
-            let p = resolve_model_file(models_dir, "yolov8n_pose");
-            anyhow::ensure!(p.is_file(), "YOLOv8n-Pose model missing ({}).", p.display());
-            self.pose = Some(PoseEstimator::new(&p.to_string_lossy())?);
-        }
-        self.pose.as_mut().context("YOLOv8n-Pose unavailable")
+        slot.as_mut().context("LaMa inpaint unavailable")
     }
 
     fn ensure_embeddings(
@@ -206,14 +193,14 @@ impl AiRemoveRuntime {
         repair_rev: u64,
         rgb: &RgbImage,
     ) -> Result<()> {
-        let key = (photo_path.to_path_buf(), repair_rev);
-        if self.cached_photo_key.as_ref() == Some(&key) && self.sam2_emb.is_some() {
+        self.bind_photo(photo_path, repair_rev);
+        self.ensure_sam2(models_dir)?;
+        if self.sam2_emb.is_some() {
             return Ok(());
         }
-        let sam2 = self.ensure_sam2(models_dir)?;
+        let sam2 = self.sam2.as_mut().context("SAM2 segmenter unavailable")?;
         let emb = sam2.encode(rgb)?;
         self.sam2_emb = Some(emb);
-        self.cached_photo_key = Some(key);
         Ok(())
     }
 
@@ -230,9 +217,9 @@ impl AiRemoveRuntime {
         protect_mask: Option<&GrayImage>,
     ) -> Result<serde_json::Value> {
         self.ensure_embeddings(models_dir, photo_path, repair_rev, rgb)?;
-        let emb = self.sam2_emb.as_ref().context("missing SAM2 embeddings")?.clone();
-        let sam2 = self.ensure_sam2(models_dir)?;
-        let res = sam2.segment(&emb, points, box_norm, rgb.width(), rgb.height())?;
+        let emb = self.sam2_emb.as_ref().context("missing SAM2 embeddings")?;
+        let sam2 = self.sam2.as_mut().context("SAM2 segmenter unavailable")?;
+        let res = sam2.segment(emb, points, box_norm, rgb.width(), rgb.height())?;
         self.last_object_mask = Some(res.mask);
         self.object_mask_from_sam2 = true;
         let overlay = self.render_object_wysiwyg_overlay(
@@ -529,10 +516,9 @@ impl AiRemoveRuntime {
     ) -> Result<Vec<AiInpaintPatch>> {
         let mask = self
             .last_object_mask
-            .take()
+            .as_ref()
             .context("请先点选、框选或涂抹需要消除的杂物")?;
         let from_sam2 = self.object_mask_from_sam2;
-        self.object_mask_from_sam2 = false;
         let opts = InpaintOptions {
             dilate_px: dilate_px.unwrap_or(14),
             feather_px,
@@ -540,11 +526,13 @@ impl AiRemoveRuntime {
             engine,
         };
         let adaptive = if engine == InpaintEngine::Fast {
-            fast_inpaint_adaptive(rgb, &mask, protect_mask, opts)?
+            fast_inpaint_adaptive(rgb, mask, protect_mask, opts)?
         } else {
-            let lama = self.ensure_lama(models_dir)?;
-            lama.inpaint_adaptive_with_options(rgb, &mask, protect_mask, opts)?
+            Self::ensure_lama(&mut self.lama, &mut self.lama_binding, models_dir)?
+                .inpaint_adaptive_with_options(rgb, mask, protect_mask, opts)?
         };
+        self.last_object_mask = None;
+        self.object_mask_from_sam2 = false;
         self.sam2_emb = None; // background changed; next click re-encodes fresh pixels
         Ok(adaptive
             .into_iter()
@@ -571,7 +559,11 @@ impl AiRemoveRuntime {
         analysis_source_size: Option<(u32, u32)>,
         crop_frame: Option<pm_engine::crop::CropFrame>,
     ) -> Result<serde_json::Value> {
-        let poses = self.ensure_pose(models_dir)?.detect_with_limit(rgb, 24, 0.30)?;
+        let catalog = ModelCatalogSnapshot::capture_runtime()?;
+        let _catalog = catalog.enter();
+        let pose_binding = catalog.verified_runtime_binding(models_dir, "yolov8n_pose")?;
+        let poses =
+            PoseEstimator::new(&pose_binding.path.to_string_lossy())?.detect_with_limit(rgb, 24, 0.30)?;
         let faces = ai_ctx.map(|c| c.faces.as_slice()).unwrap_or(&[]);
         let detections = build_person_detections(
             &poses,
@@ -581,27 +573,52 @@ impl AiRemoveRuntime {
             crop_frame,
         );
 
-        let depth_map = self
-            .ensure_depth(models_dir)
-            .and_then(|d| d.estimate(rgb).ok());
-        // Release one-shot Depth & Pose sessions immediately to keep VRAM free for SAM 2 & LaMa.
-        self.depth = None;
-        self.pose = None;
+        let mut depth_manifest = None;
+        let mut depth_error = None;
+        let depth_map = match catalog.verified_runtime_binding(models_dir, "depth_anything_v2") {
+            Ok(binding) => {
+                depth_manifest = Some(binding.manifest_id.clone());
+                match DepthEstimator::new(&binding.path.to_string_lossy())
+                    .and_then(|mut depth| depth.estimate(rgb))
+                {
+                    Ok(map) => Some(map),
+                    Err(error) => {
+                        depth_error = Some(format!("{error:#}"));
+                        None
+                    }
+                }
+            }
+            Err(error) => {
+                depth_error = Some(format!("{error:#}"));
+                None
+            }
+        };
+        let depth_used = depth_map.is_some();
+        pm_ai::portrait_trace::event("passerby_detect", || {
+            serde_json::json!({
+                "pose_manifest": pose_binding.manifest_id,
+                "pose_revision": pose_binding.revision,
+                "detections": detections.len(),
+                "depth_used": depth_used,
+                "depth_manifest": depth_manifest,
+                "depth_error": depth_error,
+            })
+        });
         let scored = classify_passersby(rgb, &detections, depth_map.as_ref());
 
-        self.last_passersby.clear();
-        self.passerby_custom_add = None;
-        self.passerby_custom_sub = None;
         if scored.is_empty() {
+            self.last_passersby.clear();
+            self.clear_target_mask(MaskTarget::Passerby);
             return Ok(serde_json::json!({
                 "candidates": [],
                 "overlayDataUrl": null,
+                "depthUsed": depth_used,
             }));
         }
 
         self.ensure_embeddings(models_dir, photo_path, repair_rev, rgb)?;
-        let emb = self.sam2_emb.as_ref().context("missing SAM2 embeddings")?.clone();
-        let sam2 = self.ensure_sam2(models_dir)?;
+        let emb = self.sam2_emb.as_ref().context("missing SAM2 embeddings")?;
+        let sam2 = self.sam2.as_mut().context("SAM2 segmenter unavailable")?;
 
         let mut results = Vec::with_capacity(scored.len());
         for person in scored {
@@ -611,7 +628,7 @@ impl AiRemoveRuntime {
                 y: b[1] + 0.42 * (b[3] - b[1]),
                 positive: true,
             };
-            let seg = sam2.segment(&emb, &[pt], Some(b), rgb.width(), rgb.height())?;
+            let seg = sam2.segment(emb, &[pt], Some(b), rgb.width(), rgb.height())?;
             results.push((person, seg.mask));
         }
 
@@ -628,7 +645,9 @@ impl AiRemoveRuntime {
         let payload = serde_json::json!({
             "candidates": candidates_json,
             "overlayDataUrl": overlay,
+            "depthUsed": depth_used,
         });
+        self.clear_target_mask(MaskTarget::Passerby);
         self.last_passersby = results;
         Ok(payload)
     }
@@ -761,7 +780,7 @@ impl AiRemoveRuntime {
             from_sam2: !self.last_passersby.is_empty(),
             engine: InpaintEngine::Deep,
         };
-        let lama = self.ensure_lama(models_dir)?;
+        let lama = Self::ensure_lama(&mut self.lama, &mut self.lama_binding, models_dir)?;
         let adaptive = lama.inpaint_adaptive_with_options(
             rgb,
             &combined_erase,

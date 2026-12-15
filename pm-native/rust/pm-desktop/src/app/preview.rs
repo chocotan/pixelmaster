@@ -1,5 +1,30 @@
 use super::*;
 
+impl PhotoSession {
+    fn advance_analysis(&mut self, id: u64) {
+        self.analysis_rev = id;
+        self.overlay_rev += 1;
+        self.overlay_fingerprint = None;
+        self.overlay_cache.clear();
+        self.overlay_requested = None;
+        self.canvas.set_overlay(None);
+        self.masks.invalidate_projection();
+    }
+
+    fn accept_analysis(
+        &mut self,
+        ctx: &egui::Context,
+        (id, summary, snapshot): &render::InstalledAnalysis,
+    ) {
+        if *id > self.analysis_rev {
+            self.advance_analysis(*id);
+        }
+        self.masks.set_analysis(Ok(summary.clone()));
+        self.masks
+            .set_person_previews(ctx, &snapshot.person_previews);
+    }
+}
+
 impl Desktop {
     pub(super) fn direct_preview(&mut self) {
         let e = &mut self.editor;
@@ -64,6 +89,7 @@ impl Desktop {
             e.canvas.set_overlay(cached.clone());
             return;
         }
+        e.canvas.set_overlay(None);
         if e.info.is_none() || e.tool_pending {
             return;
         }
@@ -85,8 +111,8 @@ impl Desktop {
     }
 
     pub(super) fn schedule(&mut self, ctx: &egui::Context) {
-        if let Some(force) = self.editor.masks.take_analysis_request() {
-            if let Err(err) = self.worker.analyze(self.editor.source, force) {
+        if let Some((force, interest)) = self.editor.masks.take_analysis_request() {
+            if let Err(err) = self.worker.analyze(self.editor.source, force, interest) {
                 self.editor.masks.set_analysis(Err(err.to_string()));
             } else {
                 self.editor.tools.local_masks_pending = true;
@@ -142,22 +168,33 @@ impl Desktop {
     pub(super) fn poll_worker(&mut self, ctx: &egui::Context) {
         while let Ok(event) = self.worker.events.try_recv() {
             match event {
-                Event::Analysis(source, result) if source == self.editor.source => {
+                Event::Analysis(source, interest, result)
+                    if source == self.editor.source && !interest.is_cancelled() =>
+                {
                     let e = &mut self.editor;
                     e.tools.local_masks_pending = false;
-                    match result {
-                        Ok((summary, snapshot)) => {
-                            if self.display.trace {
-                                eprintln!("[local-masks] source={source} {summary:?}");
+                    // A newer render can arrive while the analysis thread persists its result.
+                    if let Some(frame) = e.pending_frame_analysis.take() {
+                        if !result.as_ref().is_ok_and(|installed| installed.0 > frame.0) {
+                            if let Err(err) = &result {
+                                self.error = Some(format!("识别失败，保留当前画面：{err:#}"));
                             }
-                            e.analysis_rev += 1;
-                            e.overlay_fingerprint = None;
-                            e.overlay_cache.clear();
-                            e.overlay_requested = None;
+                            e.accept_analysis(ctx, &frame);
+                            continue;
+                        }
+                    }
+                    match result {
+                        Ok(installed) => {
+                            let (id, summary, _) = &installed;
+                            if *id < e.analysis_rev {
+                                continue;
+                            }
+                            if self.display.trace {
+                                eprintln!("[local-masks] source={source} install={id} {summary:?}");
+                            }
+                            e.accept_analysis(ctx, &installed);
                             e.edit += 1;
                             e.failed = None;
-                            e.masks.set_analysis(Ok(summary));
-                            e.masks.set_person_previews(ctx, &snapshot.person_previews);
                         }
                         Err(err) => {
                             eprintln!("[local-masks] source={source} {err:#}");
@@ -173,6 +210,9 @@ impl Desktop {
                     e.requested = None;
                     match result {
                         Ok(f) => {
+                            if f.analysis.as_ref().map_or(0, |a| a.0) < e.analysis_rev {
+                                continue;
+                            }
                             if target.edit == e.edit {
                                 e.restore_tools = false;
                             }
@@ -180,6 +220,22 @@ impl Desktop {
                             e.tools.set_size(f.canvas.width, f.canvas.height);
                             if target != e.target() {
                                 continue;
+                            }
+                            if let Some(installed) = &f.analysis {
+                                if installed.0 > e.analysis_rev {
+                                    if e.tools.local_masks_pending {
+                                        e.advance_analysis(installed.0);
+                                        e.pending_frame_analysis = Some(installed.clone());
+                                    } else {
+                                        e.accept_analysis(ctx, installed);
+                                    }
+                                    if self.display.trace {
+                                        eprintln!(
+                                            "[local-masks] frame source={} install={}",
+                                            target.source, installed.0
+                                        );
+                                    }
+                                }
                             }
                             e.failed = None;
                             e.sdk_ms = f.sdk_ms;
@@ -214,11 +270,7 @@ impl Desktop {
                     match result {
                         Ok(pixels) => {
                             let handle = pixels.map(|img| {
-                                ctx.load_texture(
-                                    "mask-overlay",
-                                    img,
-                                    egui::TextureOptions::LINEAR,
-                                )
+                                ctx.load_texture("mask-overlay", img, egui::TextureOptions::LINEAR)
                             });
                             e.overlay_cache.insert(key.slot, handle.clone());
                             if e.desired_overlay() == Some(key.slot) {
@@ -226,6 +278,7 @@ impl Desktop {
                             }
                         }
                         Err(err) => {
+                            e.overlay_cache.insert(key.slot, None);
                             eprintln!("[overlay] {err:#}");
                         }
                     }
