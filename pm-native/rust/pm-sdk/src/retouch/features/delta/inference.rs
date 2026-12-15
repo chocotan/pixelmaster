@@ -158,8 +158,9 @@ fn flush_roi_batch_512(
             && services.model.actual_model_sha256 != [0; 32]
     }) {
         let actual_sha = m.actual_model_sha256()?;
-        if actual_sha == services.model.actual_model_sha256
-            && m.execution_provider()
+        anyhow::ensure!(actual_sha == services.model.actual_model_sha256,
+            "pinned retouch model changed before inference");
+        if m.execution_provider()
                 .is_none_or(|ep| ep.label().eq_ignore_ascii_case(services.model.ep))
         {
             let context = cache
@@ -295,7 +296,14 @@ pub(super) fn collect_or_compute_rois_512(
     cancel: &CancellationToken,
 ) -> Result<Vec<ComputedRoi512>> {
     let mut out = Vec::with_capacity(rois.len());
-    let mut batch: Vec<PendingBatchRoi> = Vec::with_capacity(MAX_ROI_INFER_BATCH);
+    // The GPU coordinator reserves one ROI's transfer and workspace at a time.
+    // A larger batch cannot reuse that calibration or charge its bytes to one ROI.
+    let limit = if model.as_deref().is_some_and(RetouchEndpointModel::prefers_cuda) {
+        1
+    } else {
+        MAX_ROI_INFER_BATCH
+    };
+    let mut batch: Vec<PendingBatchRoi> = Vec::with_capacity(limit);
 
     for (roi_idx, roi) in rois.iter().copied().enumerate() {
         if completed.iter().any(|entry| entry.roi_idx == roi_idx) {
@@ -401,7 +409,7 @@ pub(super) fn collect_or_compute_rois_512(
             input,
             mask_ref: cached_mask,
         });
-        if batch.len() >= MAX_ROI_INFER_BATCH {
+        if batch.len() >= limit {
             let mut flush = || flush_roi_batch_512(
                 model.as_deref_mut(),
                 outputs,

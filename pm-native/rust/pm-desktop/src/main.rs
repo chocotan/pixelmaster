@@ -1,5 +1,6 @@
 mod adjust;
 mod app;
+mod beauty;
 mod canvas;
 mod composition;
 mod display;

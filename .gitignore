@@ -69,6 +69,7 @@ tests/visual-artifacts/
 !/ml/scripts/audit_model_evidence.py
 !/ml/scripts/retouch_baseline.py
 !/ml/scripts/prepare_face_parsing_22.py
+!/ml/scripts/export_face_parsing_segnext22_deterministic.py
 !/ml/scripts/prepare_body_shaping_sources.py
 !/ml/scripts/test_prepare_body_shaping_sources.py
 !/ml/scripts/quantize_models.py

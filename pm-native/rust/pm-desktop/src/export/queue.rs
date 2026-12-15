@@ -1,5 +1,5 @@
 use super::options::Preferences;
-use crate::{library::FileStamp, masks, models, render, tools};
+use crate::{beauty, library::FileStamp, masks, models, render, tools};
 use anyhow::{ensure, Context, Result};
 use pm_engine::project::PhotoEntry;
 use pm_sdk::{
@@ -49,7 +49,7 @@ impl Inputs {
                     .validate_analysis(scope)
                     .context("无法锁定几何识别模型")?;
             } else if needs_analysis {
-                snapshot.validate_base().context("无法锁定局部识别模型")?;
+                snapshot.validate_base().context("无法锁定人像识别模型")?;
             }
             Some(snapshot.clone())
         } else {
@@ -261,6 +261,18 @@ fn export_one(
         catalog,
     } = inputs?;
     let _guard = catalog.as_ref().map(ModelCatalogSnapshot::enter);
+    // The batch pins the release selection at submission. File verification stays off the UI thread.
+    let verify_beauty = |session: &Session| -> Result<()> {
+        if beauty::is_active(&photo.params) {
+            models::verify_beauty(
+                catalog.as_ref().context("缺少导出美颜模型快照")?,
+                session.config().retouch_models_dir.as_deref(),
+                beauty::active_models(&photo.params),
+            )?;
+        }
+        Ok(())
+    };
+    verify_beauty(session)?;
     if std::env::var_os("PM_DESKTOP_TRACE").is_some() {
         eprintln!("[export] restore catalog={catalog:?}");
     }
@@ -317,9 +329,10 @@ fn export_one(
             session
                 .installed_analysis_for(&job)?
                 .is_some_and(|s| s.has_masks),
-            "局部识别模型已变更或不可用，请重新导出"
+            "人像识别模型已变更或不可用，请重新导出"
         );
     }
+    verify_beauty(session)?;
     let stem = photo
         .path
         .file_stem()

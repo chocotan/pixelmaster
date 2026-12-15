@@ -245,7 +245,9 @@ impl<'a> StageCache<'a> {
                 width: frame.rect.width,
                 height: frame.rect.height,
             };
-            if let Some(buf) = self.session.retouch.get_ram_tiled_stage(&ram_key) {
+            let resident = self.session.retouch.get_ram_tiled_stage(&ram_key);
+            let shared = resident.is_none();
+            if let Some(buf) = resident.or_else(|| shared::tiled(self.session, frame, stage)) {
                 self.hit();
                 self.invalidate(frame, stage);
                 self.publish(
@@ -260,8 +262,8 @@ impl<'a> StageCache<'a> {
                 self.session.retouch.touch_model(i);
                 self.session.diagnostics.stages.push(stage.record(
                     "Cached",
-                    "ram_tiled_hit",
-                    "ram_stage_lru",
+                    if shared { "shared_tiled_hit" } else { "ram_tiled_hit" },
+                    if shared { "exact_canonical_endpoint" } else { "ram_stage_lru" },
                     Some(stage.coverage),
                     false,
                 ));
@@ -424,7 +426,7 @@ impl<'a> StageCache<'a> {
         view: View,
         key: &FeatureDeltaKey,
     ) -> Result<Option<Vec<features::CachedFeatureDelta512>>> {
-        let mut hit = self.session.retouch.feature_delta_cache.get(key).cloned();
+        let mut hit = self.session.retouch.feature_delta_cache.get(key).map(|d| d.as_ref().clone());
         if let Some(entries) = &hit {
             if !self.feature_material_covers(view, key.stage, entries)? {
                 hit = None;
@@ -456,6 +458,13 @@ impl<'a> StageCache<'a> {
         );
         if let Some(hit) = self.cached_feature(request.view, &key)? {
             return Ok(Some((hit, StageQuality::Exact, "ram_delta_hit")));
+        }
+        if let Some(hit) = shared::roi(self.session, frame, stage) {
+            if self.feature_material_covers(request.view, i, &hit)? {
+                let deltas = hit.as_ref().clone();
+                self.session.retouch.insert_feature_delta(key.clone(), deltas.clone());
+                return Ok(Some((deltas, StageQuality::Exact, "shared_delta_hit")));
+            }
         }
         if request.interactive {
             if let Some((selected, hit)) = self.session.retouch.find_interactive_feature_delta(frame.geom_key, i) {

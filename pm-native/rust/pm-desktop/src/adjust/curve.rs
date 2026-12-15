@@ -5,21 +5,25 @@ use egui::{
 use pm_engine::{project::CurveBank, AdjustParams};
 
 pub(super) const IDENTITY: [(f32, f32); 2] = [(0.0, 0.0), (1.0, 1.0)];
-const COLORS: [Color32; 5] = [
-    rgb(0xf0f0f4),
-    rgb(0xe5424a),
-    rgb(0x25b853),
-    rgb(0x3478e8),
-    TEXT,
-];
+fn channel_color(palette: Palette, channel: usize) -> Color32 {
+    match channel {
+        0 if !palette.light => rgb(0xf0f0f4),
+        1 => rgb(if palette.light { 0xb8212b } else { 0xe5424a }),
+        2 => rgb(if palette.light { 0x16753b } else { 0x25b853 }),
+        3 => rgb(if palette.light { 0x2057b4 } else { 0x3478e8 }),
+        _ => palette.text,
+    }
+}
+
 const GAP: f32 = 1.0 / 255.0;
 
 fn channels(ui: &mut Ui, global: bool) -> (usize, bool) {
+    let palette = Palette::get(ui.ctx());
     let id = ui.make_persistent_id(("curve-channel", global));
     let mut channel = ui.data(|d| d.get_temp::<usize>(id)).unwrap_or(0);
     let rect = row(ui, 25.);
     let group = rect.with_max_x(rect.left() + if global { 158. } else { 104. });
-    box_fill(ui, group, STAGE, BORDER);
+    box_fill(ui, group, palette.stage, palette.line);
     let mut x = group.left() + 3.;
     for (i, name, width) in [
         (4, "参数曲线", 52.),
@@ -38,12 +42,22 @@ fn channels(ui: &mut Ui, global: bool) -> (usize, bool) {
             ui.data_mut(|d| d.insert_temp(id, i));
         }
         let color = if i == channel {
-            ui.painter().rect_filled(tab, 4, HOVER);
-            COLORS[i]
-        } else if r.hovered() {
-            TEXT
+            ui.painter().rect_filled(
+                tab,
+                4,
+                if palette.light {
+                    palette.panel
+                } else {
+                    palette.hover
+                },
+            );
+            channel_color(palette, i)
+        } else if r.hovered() || r.has_focus() {
+            palette.text
+        } else if palette.light {
+            palette.secondary
         } else {
-            MUTED
+            palette.muted
         };
         ui.painter().text(
             tab.center(),
@@ -70,7 +84,13 @@ fn channels(ui: &mut Ui, global: bool) -> (usize, bool) {
         Align2::RIGHT_CENTER,
         name,
         FontId::proportional(10.),
-        if reset.hovered() { ACCENT } else { MUTED },
+        if reset.hovered() || reset.has_focus() {
+            ACCENT
+        } else if palette.light {
+            palette.subtle
+        } else {
+            palette.muted
+        },
     );
     ui.add_space(8. - ui.spacing().item_spacing.y);
     (channel, reset.clicked())
@@ -230,7 +250,14 @@ fn channel_editor(ui: &mut Ui, bank: &mut CurveBank, channel: usize, reset: bool
     }
     ui.data_mut(|d| d.insert_temp(id, selected));
     if ui.is_rect_visible(rect) {
-        draw(ui, plot, points, selected, hover, COLORS[channel]);
+        draw(
+            ui,
+            plot,
+            points,
+            selected,
+            hover,
+            channel_color(Palette::get(ui.ctx()), channel),
+        );
     }
     if points.len() == 256 {
         ui.small("已达 256 点 · 双击或右键删除中间点");
@@ -293,6 +320,7 @@ fn parametric(ui: &mut Ui, p: &mut AdjustParams, reset: bool) -> bool {
         }
     }
     if ui.is_rect_visible(plot) {
+        let palette = Palette::get(ui.ctx());
         grid(ui, plot);
         if let Some(i) = active {
             let bounds = [0., splits[0], splits[1], splits[2], 1.];
@@ -300,12 +328,21 @@ fn parametric(ui: &mut Ui, p: &mut AdjustParams, reset: bool) -> bool {
                 screen(plot, (bounds[i], 0.)),
                 screen(plot, (bounds[i + 1], 1.)),
             );
-            ui.painter()
-                .rect_filled(band, 0, Color32::from_white_alpha(14));
+            ui.painter().rect_filled(
+                band,
+                0,
+                if palette.light {
+                    Color32::from_black_alpha(14)
+                } else {
+                    Color32::from_white_alpha(14)
+                },
+            );
         }
         let samples = parametric_samples(plot, p.parametric_regions, splits);
-        ui.painter()
-            .add(egui::Shape::line(samples, Stroke::new(1.8_f32, COLORS[0])));
+        ui.painter().add(egui::Shape::line(
+            samples,
+            Stroke::new(1.8_f32, channel_color(palette, 0)),
+        ));
     }
     before != (p.parametric_regions, p.parametric_splits)
 }
@@ -384,33 +421,56 @@ fn set_point(points: &mut [(f32, f32)], i: usize, (x, y): (f32, f32)) {
 }
 
 fn axis_labels(ui: &mut Ui) {
+    let palette = Palette::get(ui.ctx());
     let axis = row(ui, 10.);
     for (pos, align, text) in [
         (axis.left_center(), Align2::LEFT_CENTER, "阴影"),
         (axis.center(), Align2::CENTER_CENTER, "中间调"),
         (axis.right_center(), Align2::RIGHT_CENTER, "高光"),
     ] {
-        ui.painter()
-            .text(pos, align, text, FontId::proportional(10.), MUTED);
+        ui.painter().text(
+            pos,
+            align,
+            text,
+            FontId::proportional(10.),
+            if palette.light {
+                palette.subtle
+            } else {
+                palette.muted
+            },
+        );
     }
 }
 
 fn grid(ui: &Ui, plot: Rect) {
     let painter = ui.painter();
-    box_fill(ui, plot.expand(1.), rgb(0x26262b), BORDER);
+    let palette = Palette::get(ui.ctx());
+    let (shadow, mid, highlight) = if palette.light {
+        (palette.stage, palette.inset, palette.panel)
+    } else {
+        (rgb(0x19191c), rgb(0x26262b), rgb(0x323238))
+    };
+    box_fill(ui, plot.expand(1.), mid, palette.line);
     let mut mesh = egui::Mesh::default();
     for (pos, color) in [
-        (plot.left_bottom(), 0x19191c),
-        (plot.left_top(), 0x26262b),
-        (plot.right_bottom(), 0x26262b),
-        (plot.right_top(), 0x323238),
+        (plot.left_bottom(), shadow),
+        (plot.left_top(), mid),
+        (plot.right_bottom(), mid),
+        (plot.right_top(), highlight),
     ] {
-        mesh.colored_vertex(pos, rgb(color));
+        mesh.colored_vertex(pos, color);
     }
     mesh.add_triangle(0, 1, 2);
     mesh.add_triangle(1, 2, 3);
     painter.add(mesh);
-    let grid = Stroke::new(1.0_f32, Color32::from_white_alpha(23));
+    let grid = Stroke::new(
+        1.0_f32,
+        if palette.light {
+            palette.line
+        } else {
+            Color32::from_white_alpha(23)
+        },
+    );
     for step in 1..4 {
         let t = step as f32 / 4.;
         painter.line_segment([screen(plot, (t, 0.)), screen(plot, (t, 1.))], grid);
@@ -418,7 +478,14 @@ fn grid(ui: &Ui, plot: Rect) {
     }
     painter.line_segment(
         [plot.left_bottom(), plot.right_top()],
-        Stroke::new(1.0_f32, Color32::from_white_alpha(36)),
+        Stroke::new(
+            1.0_f32,
+            if palette.light {
+                palette.strong
+            } else {
+                Color32::from_white_alpha(36)
+            },
+        ),
     );
 }
 
@@ -432,7 +499,7 @@ fn draw(
 ) {
     grid(ui, plot);
     let painter = ui.painter().with_clip_rect(plot.expand(1.));
-    let bg = STAGE;
+    let bg = Palette::get(ui.ctx()).stage;
     painter.add(egui::Shape::line(
         samples(plot, points),
         Stroke::new(1.8_f32, color),

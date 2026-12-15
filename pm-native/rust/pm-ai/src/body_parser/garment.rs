@@ -85,8 +85,17 @@ impl PersonCrop {
             let base = pixel * LOCAL_TONE_CHANNELS + owner;
             let inset = x.saturating_sub(x0).min(x1.saturating_sub(x+1)).min(edge.saturating_sub(y+1));
             let fade = ((x1 - x0) / 12).max(1);
-            let weight = ((y - start).min(fade) as f32 / fade as f32)
-                * (1.0 - inset.min(fade) as f32 / fade as f32);
+            // A truncated pose can make even the *interior* of a seated skirt look
+            // like background. Admit the connected wider crop there as well, but
+            // only for confident garment pixels not owned by skin, hair or face.
+            // Keep the existing edge blend and the other-person veto above.
+            let protected = bank[base + LocalToneSemantic::AllSkin as usize]
+                .max(bank[base + LocalToneSemantic::Hair as usize])
+                .max(bank[base + LocalToneSemantic::AllFace as usize]);
+            let confidence = (alpha.saturating_sub(128) as f32 / 64.0).min(1.0);
+            let interior = confidence * (1.0 - protected as f32 / 128.0).max(0.0);
+            let border = 1.0 - inset.min(fade) as f32 / fade as f32;
+            let weight = (y - start).min(fade) as f32 / fade as f32 * border.max(interior);
             let add = (alpha as f32 * weight).round() as u8;
             bank[base + PERSON] = bank[base + PERSON].max(add);
             bank[base + CLOTHES] = bank[base + CLOTHES].max(add);

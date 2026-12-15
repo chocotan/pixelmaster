@@ -260,10 +260,30 @@ impl Masks {
         if matches!(self.analysis, Analysis::Running(_) | Analysis::Queued(_)) {
             self.analysis = Analysis::Idle;
         }
+        self.hide_local_controls();
+    }
+
+    // Switching directly from local masks to beauty keeps the same Base subscriber.
+    pub fn hide_local_controls(&mut self) {
         self.layers = false;
         self.preview = None;
         self.overlay = false;
         self.hovering_handle = false;
+    }
+
+    pub fn portrait_status(&mut self) -> Option<Result<u32, &str>> {
+        self.analysis.request();
+        match &self.analysis {
+            Analysis::Ready(summary, _) => Some(Ok(summary.faces_count)),
+            Analysis::Failed(message) => Some(Err(message)),
+            _ => None,
+        }
+    }
+
+    pub fn retry_portrait(&mut self) {
+        if matches!(self.analysis, Analysis::Failed(_)) {
+            self.analysis = Analysis::Queued(false);
+        }
     }
 
     pub fn toggle_layers(&mut self, photo: &PhotoEntry) {
@@ -295,15 +315,9 @@ impl Masks {
     }
 
     pub fn overlay_slot(&self) -> Option<OverlayTarget> {
-        let dragging_handle = matches!(self.drag, Some(canvas::Drag::Handle { .. }));
+        // A handle drag changes one component, never the user's overlay preference.
         let record = self
             .preview
-            .or_else(|| {
-                dragging_handle
-                    .then_some(self.selected)
-                    .flatten()
-                    .map(custom_record)
-            })
             .or_else(|| self.active_record().filter(|_| self.overlay))?;
         if record >= AI_RECORDS {
             return Some(OverlayTarget::Custom((record - AI_RECORDS) as u32));
@@ -366,7 +380,7 @@ impl Masks {
         match geometry {
             Geometry::Brush { .. } => Some(Tool::Brush),
             Geometry::Linear { .. } => Some(Tool::Linear),
-            Geometry::Radial { .. } => Some(Tool::Radial),
+            Geometry::Radial { .. } | Geometry::RotatedRadial { .. } => Some(Tool::Radial),
             Geometry::LuminanceRange { .. } => Some(Tool::Luminance),
             Geometry::ColorRange { .. } => Some(Tool::Color),
             Geometry::Semantic { .. } => Some(Tool::Semantic),
@@ -381,17 +395,13 @@ impl Masks {
         ) {
             return None;
         }
-        let matches_tool = |idx: usize| {
+        self.active_component.filter(|&idx| {
             layer
                 .components
                 .get(idx)
                 .and_then(|c| Self::tool_for_geometry(&c.geometry))
                 == Some(self.tool)
-        };
-        if let Some(idx) = self.active_component.filter(|&i| matches_tool(i)) {
-            return Some(idx);
-        }
-        (0..layer.components.len()).rev().find(|&i| matches_tool(i))
+        })
     }
 
     pub(super) fn sync_from_geometry(&mut self, geometry: &Geometry) {
@@ -400,6 +410,9 @@ impl Masks {
                 feather, density, ..
             }
             | Geometry::Radial {
+                feather, density, ..
+            }
+            | Geometry::RotatedRadial {
                 feather, density, ..
             } => {
                 self.feather = feather;
@@ -437,6 +450,9 @@ impl Masks {
                 feather, density, ..
             }
             | Geometry::Radial {
+                feather, density, ..
+            }
+            | Geometry::RotatedRadial {
                 feather, density, ..
             } => {
                 if (*feather - self.feather).abs() > 1e-6 {
@@ -532,6 +548,17 @@ impl Masks {
             let first = (0..SLOTS).find(|&i| photo.local_masks.get(key(i)).is_some());
             if self.selected != first {
                 self.select(first);
+            }
+        }
+        // History can undo a newly drawn shape without going through remove_component.
+        // Do not let its old selection attach to a later component at the same index.
+        if let (Some(slot), Some(index)) = (self.selected, self.active_component) {
+            if photo.local_masks[key(slot)]["mask"]["components"]
+                .get(index)
+                .is_none()
+            {
+                self.active_component = None;
+                self.cancel();
             }
         }
     }

@@ -1,4 +1,4 @@
-use super::Desktop;
+use super::{workspace::InspectorTab, Desktop};
 use crate::{
     icons,
     layout::RAIL,
@@ -10,8 +10,20 @@ use egui::vec2;
 #[derive(Clone, Copy)]
 enum Page {
     Adjust,
+    Beauty,
     Composition,
     History,
+}
+
+impl Page {
+    fn tab(self) -> Option<InspectorTab> {
+        match self {
+            Self::Adjust => Some(InspectorTab::Adjust),
+            Self::Beauty => Some(InspectorTab::Beauty),
+            Self::History => Some(InspectorTab::History),
+            Self::Composition => None,
+        }
+    }
 }
 
 impl Desktop {
@@ -29,9 +41,9 @@ impl Desktop {
             .show(ctx, |ui| {
                 let r = ui.max_rect();
                 line(ui, r.left_top(), r.left_bottom());
-                // Preserve the desktop rail spacing without creating inactive tool buttons.
                 for (slot, page, icon, label) in [
                     (0, Page::Adjust, "sliders-horizontal", "图像调整"),
+                    (1, Page::Beauty, "smile", "人像美颜"),
                     (4, Page::Composition, "crop", "构图调整 (C)"),
                     (6, Page::History, "clock", "历史记录"),
                 ] {
@@ -42,10 +54,9 @@ impl Desktop {
                         } else {
                             0.
                         };
-                    let active = match page {
-                        Page::Adjust => !composing && !ws.history && !ws.folded,
-                        Page::Composition => composing,
-                        Page::History => ws.history && !ws.folded,
+                    let active = match page.tab() {
+                        Some(tab) => !composing && !ws.folded && ws.inspector == tab,
+                        None => composing,
                     };
                     let look = if active {
                         Look::Active
@@ -58,7 +69,7 @@ impl Desktop {
                         clicked = Some(page);
                     }
                 }
-                for (slot, icon) in [(1, "smile"), (2, "shirt"), (3, "image"), (5, "sparkles")] {
+                for (slot, icon) in [(2, "shirt"), (3, "image"), (5, "sparkles")] {
                     let rect = at(r, PAD, 8. + slot as f32 * RAIL, BUTTON, BUTTON);
                     icons::paint(ui.painter(), rect.shrink(10.), icon, p.subtle);
                     ui.interact(rect, ui.id().with(icon), egui::Sense::hover())
@@ -87,13 +98,15 @@ impl Desktop {
                     ws.folded = !ws.folded;
                 }
             });
-        match clicked {
-            Some(Page::Composition) => self.toggle_crop(),
-            Some(page) if self.finish_crop(true) => {
-                self.workspace.history = matches!(page, Page::History);
-                self.workspace.folded = false;
+        if let Some(page) = clicked {
+            if let Some(tab) = page.tab() {
+                if self.finish_crop(true) {
+                    self.workspace.inspector = tab;
+                    self.workspace.folded = false;
+                }
+            } else {
+                self.toggle_crop();
             }
-            _ => (),
         }
     }
 }

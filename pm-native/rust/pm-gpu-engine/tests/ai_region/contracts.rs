@@ -273,15 +273,15 @@ fn unordered_unique_requests_and_explicit_executor_failure() {
 #[test]
 fn body_native_shape_is_separate_from_square_aot_prototype() {
     let t = transaction(TensorModel::BodyParser);
-    assert_eq!(t.model.input_extent(), (384, 512));
+    assert_eq!(t.model.input_extent(), (768, 1024));
     assert_eq!(t.model.aot_input_extent(), (512, 512));
     let d = descriptor(31, 19, 4, ElementType::U8);
     let native = PreparePlan::new(t.clone(), d, Sampling::Letterbox).unwrap();
     let aot = PreparePlan::native_aot(t.clone(), d, Sampling::Letterbox).unwrap();
-    assert_eq!(native.descriptor().slots[0].shape, [1, 3, 512, 384]);
+    assert_eq!(native.descriptor().slots[0].shape, [1, 3, 1024, 768]);
     assert_eq!(aot.descriptor().slots[0].shape, [1, 3, 512, 512]);
     assert!(native.resource_plan().gpu_bytes > native.descriptor().byte_len);
-    for shape in [[1, 3, 512, 512], [1, 3, 384, 512], [1, 4, 512, 384]] {
+    for shape in [[1, 3, 512, 512], [1, 3, 768, 1024], [1, 4, 1024, 768]] {
         let values = vec![0.0; shape.iter().product::<u32>() as usize];
         let error = OwnedTensorBundle::pack(
             &t,
@@ -295,7 +295,7 @@ fn body_native_shape_is_separate_from_square_aot_prototype() {
         .unwrap_err();
         assert!(error.to_string().contains("NCHW contract"));
     }
-    for shape in [[1, 29, 512, 512], [1, 29, 192, 256], [1, 22, 256, 192]] {
+    for shape in [[1, 29, 512, 512], [1, 29, 384, 512], [1, 22, 512, 384]] {
         let values = vec![0.0; shape.iter().product::<u32>() as usize];
         let output = OwnedTensorBundle::pack(
             &t,
@@ -310,14 +310,14 @@ fn body_native_shape_is_separate_from_square_aot_prototype() {
         assert!(PostprocessPlan::new(t.clone(), &output).is_err());
         assert!(PostprocessPlan::native_aot(t.clone(), &output).is_ok());
     }
-    let mut values = vec![0.0; 29 * 256 * 192];
+    let mut values = vec![0.0; 29 * 512 * 384];
     values[0] = f32::NAN;
     let output = OwnedTensorBundle::pack(
         &t,
         TensorDirection::Output,
         vec![TensorValues {
             slot: 0,
-            shape: vec![1, 29, 256, 192],
+            shape: vec![1, 29, 512, 384],
             values,
         }],
     )

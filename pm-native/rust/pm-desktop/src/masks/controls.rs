@@ -30,6 +30,7 @@ impl Masks {
         ui.add_space(8.);
         let r = row(ui, 60.);
         if let Some(tool) = picker(ui, r, self.tool) {
+            self.active_component = None;
             self.tool = tool;
             self.cancel();
         }
@@ -69,26 +70,23 @@ impl Masks {
                 ui.add_space(4.);
             }
             Tool::Color => {
-                let sample = layer
-                    .components
-                    .iter()
-                    .rev()
-                    .find_map(|c| match c.geometry {
-                        Geometry::ColorRange { rgb, .. } => Some(rgb),
-                        _ => None,
-                    });
+                let palette = Palette::get(ui.ctx());
+                let sample = target.and_then(|idx| match layer.components[idx].geometry {
+                    Geometry::ColorRange { rgb, .. } => Some(rgb),
+                    _ => None,
+                });
                 if let Some([red, green, blue]) = sample {
                     let r = row(ui, 22.);
                     ui.painter()
-                        .rect(r, 4, PANEL, (1., BORDER), StrokeKind::Inside);
+                        .rect(r, 4, palette.panel, (1., palette.line), StrokeKind::Inside);
                     let inner = r.shrink2(vec2(5., 3.));
-                    label(ui, inner, "已取样目标色", 10., SECOND);
+                    label(ui, inner, "已取样目标色", 10., palette.secondary);
                     let swatch = end(inner, 20.).translate(vec2(-135., 0.));
                     ui.painter().rect(
                         swatch,
                         3,
                         egui::Rgba::from_rgb(red, green, blue),
-                        (1., DIM),
+                        (1., palette.subtle),
                         StrokeKind::Inside,
                     );
                     label(
@@ -96,12 +94,12 @@ impl Masks {
                         end(inner, 130.),
                         &format!("{red:.2}, {green:.2}, {blue:.2}"),
                         9.,
-                        MUTED,
+                        caption(palette),
                     );
                     ui.add_space(4.);
                 }
                 let inner = row(ui, 22.).shrink2(vec2(5., 3.));
-                label(ui, inner, "手动选择目标颜色", 10., SECOND);
+                label(ui, inner, "手动选择目标颜色", 10., palette.secondary);
                 let mut child = ui.new_child(UiBuilder::new().max_rect(end(inner, 22.)));
                 child.spacing_mut().interact_size = vec2(22., 16.);
                 child
@@ -128,7 +126,7 @@ impl Masks {
             match self.tool {
                 Tool::Brush => "在照片上涂抹，按 [ / ] 调节大小。按 Esc 取消，按住空格平移。",
                 Tool::Linear => "在照片上拖出线性渐变。按 Esc 取消，按住空格平移。",
-                Tool::Radial => "从中心向外拖出椭圆选区。按 Esc 取消，按住空格平移。",
+                Tool::Radial => "从中心拖出椭圆。拖中点移动，拖轮廓缩放，拖虚线调羽化，拖外侧圆柄旋转。Delete 删除选中组件。",
                 Tool::Luminance => "点击照片直接添加亮度范围，或设置上下限后手动添加。",
                 Tool::Color => "设置容差后，点击照片取色并添加颜色范围。",
                 Tool::None | Tool::Semantic => return (None, edited),
@@ -154,8 +152,9 @@ impl Masks {
 }
 
 pub(super) fn empty(ui: &mut Ui) -> Option<Tool> {
+    let palette = Palette::get(ui.ctx());
     let r = row(ui, 120.);
-    ui.painter().rect_filled(r, 8, CARD);
+    ui.painter().rect_filled(r, 8, palette.inset);
     ui.painter().extend(egui::Shape::dashed_line(
         &[
             r.left_top(),
@@ -164,7 +163,7 @@ pub(super) fn empty(ui: &mut Ui) -> Option<Tool> {
             r.left_bottom(),
             r.left_top(),
         ],
-        (1., STRONG),
+        (1., palette.strong),
         4.,
         3.,
     ));
@@ -173,7 +172,7 @@ pub(super) fn empty(ui: &mut Ui) -> Option<Tool> {
         Align2::CENTER_CENTER,
         "选择工具创建自定义蒙版",
         FontId::proportional(12.),
-        SECOND,
+        palette.secondary,
     );
     picker(ui, r.shrink(17.).with_min_y(r.top() + 43.), Tool::None)
 }

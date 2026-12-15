@@ -8,6 +8,7 @@ mod input;
 mod model;
 mod process;
 mod reuse;
+mod shared;
 #[cfg(test)]
 mod tests;
 
@@ -229,13 +230,14 @@ fn execute_with(
         let observation = crate::execution::request_observation(session);
         let inherited = observation.take();
         let inherited_materials = observation.take_materials();
-        let mut result = (|| {
+        let mut result: Result<()> = (|| {
             session.cancel.check()?;
             if StageCache::new(session).enter(frame, &stage)? {
                 return Ok(());
             }
             StageCache::new(session).trace_inputs(frame, &stage);
             if StageCache::new(session).lookup(frame, &stage)? {
+                shared::offer(session, frame, &stage);
                 return Ok(());
             }
             let output = compute(session, frame, &stage)?;
@@ -247,8 +249,13 @@ fn execute_with(
             } else if output.provider != "Cpu" && output.provider != "Cached" {
                 primary_provider.get_or_insert_with(|| output.provider.clone());
             }
+            let reusable = !output.fallback;
             StageCache::new(session).commit(frame, &stage, output)?;
-            session.cancel.check()
+            session.cancel.check()?;
+            if reusable {
+                shared::offer(session, frame, &stage);
+            }
+            Ok(())
         })();
         use crate::execution::{IdentityReason, MaterialError, StageState, StageTrace};
         let state_result: Result<StageState> = (|| {
@@ -257,6 +264,10 @@ fn execute_with(
                     else { MaterialError::ProducerFailed(format!("{error:#}")) })
             } else {
                 let record = session.diagnostics.stages.get(record_start).context("retouch stage returned no execution record")?;
+                pm_ai::portrait_trace::event("retouch_stage", || serde_json::json!({
+                    "preset": spec.preset.key(), "provider": record.execution_provider,
+                    "outcome": record.cache_outcome, "reason": record.hit_miss_reason,
+                }));
                 if record.execution_provider == "Identity" {
                     StageState::Identity(if record.cache_outcome == "identity" { IdentityReason::ZeroStrength }
                         else { IdentityReason::NotRequired })

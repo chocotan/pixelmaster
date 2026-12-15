@@ -92,13 +92,14 @@ pub(super) fn duplicate(photo: &mut PhotoEntry, src: usize, dst: usize) {
 }
 
 fn header(ui: &mut Ui, title: &str, open: &mut bool) -> bool {
+    let palette = Palette::get(ui.ctx());
     let r = row(ui, 38.);
     let toggle = hit(ui, r.with_max_x(r.right() - 24.));
     if toggle.clicked() {
         *open = !*open;
     }
-    if toggle.hovered() {
-        ui.painter().rect_filled(r, 0, RAISED);
+    if toggle.hovered() || toggle.has_focus() {
+        ui.painter().rect_filled(r, 0, palette.raised);
     }
     icon(
         ui,
@@ -109,9 +110,9 @@ fn header(ui: &mut Ui, title: &str, open: &mut bool) -> bool {
             "chevron-right"
         },
         14.,
-        DIM,
+        palette.subtle,
     );
-    label(ui, r.with_min_x(r.left() + 20.), title, 12., TEXT);
+    label(ui, r.with_min_x(r.left() + 20.), title, 12., palette.text);
     let reset = Rect::from_center_size(r.right_center() - vec2(11., 0.), vec2(22., 22.));
     action(ui, reset, "rotate-ccw", &format!("重置{title}")).clicked()
 }
@@ -123,6 +124,7 @@ pub(super) fn panel(
     open: &mut [bool; 4],
     axis: &mut usize,
 ) -> bool {
+    let palette = Palette::get(ui.ctx());
     let key = record as u8;
     line(ui);
     let r = row(ui, 35.);
@@ -131,13 +133,13 @@ pub(super) fn panel(
         r.with_max_x(r.right() - 52.),
         &format!("局部调节 · {}", targets::title(photo, record)),
         11.,
-        TEXT,
+        palette.text,
     );
     let reset = hit(ui, r.with_min_x(r.right() - 46.)).on_hover_text("重置当前蒙版局部参数");
-    let color = if reset.hovered() {
-        crate::style::ACCENT
+    let color = if reset.hovered() || reset.has_focus() {
+        accent_text(palette)
     } else {
-        SECOND
+        palette.secondary
     };
     icon(
         ui,

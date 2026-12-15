@@ -104,6 +104,7 @@ impl Desktop {
             return;
         }
         if self.workspace.gallery {
+            self.editor.close_beauty(ctx);
             self.bottom(ctx);
             self.gallery(ctx);
         } else if self.photo().is_some() {
@@ -177,6 +178,41 @@ impl Desktop {
         }
         let cmd = egui::Modifiers::COMMAND;
         let consume = |modifiers, key| ctx.input_mut(|i| i.consume_key(modifiers, key));
+        if !self.workspace.gallery
+            && !self.workspace.folded
+            && self.workspace.inspector == super::workspace::InspectorTab::Adjust
+            && self.editor.adjustment == Adjustment::Local
+            && matches!(self.editor.activity, Activity::Adjust)
+            && !self.editor.before
+            && !self.editor.canvas.original
+            && !self.editor.canvas.split
+            && !self.editor.masks.dragging()
+            && !self.editor.tool_pending
+            && self.editor.masks.has_selected_component()
+            && consume(egui::Modifiers::NONE, Key::Delete)
+        {
+            self.commit(None);
+            let e = &mut self.editor;
+            if let Some(photo) = self
+                .doc
+                .as_mut()
+                .and_then(|doc| doc.project.photos.get_mut(e.index))
+            {
+                match e.masks.delete_selected_component(photo) {
+                    Ok(true) => {
+                        e.edit += 1;
+                        e.changed_at = Some(Instant::now());
+                        e.gesture = true;
+                        e.failed = None;
+                        self.commit(Some("删除蒙版组件"));
+                        ctx.request_repaint();
+                    }
+                    Ok(false) => (),
+                    Err(error) => self.error = Some(format!("删除蒙版组件失败 · {error:#}")),
+                }
+            }
+            return;
+        }
         if !self.workspace.gallery && consume(egui::Modifiers::NONE, Key::C) {
             self.toggle_crop();
             return;

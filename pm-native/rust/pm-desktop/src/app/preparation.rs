@@ -1,5 +1,5 @@
 use super::Desktop;
-use crate::{filmstrip::THUMB_EDGE, models};
+use crate::{beauty, filmstrip::THUMB_EDGE, models};
 use pm_sdk::{BackgroundCacheHandle, CancellationToken, PipelineCacheSlotKind, Session};
 use std::{path::PathBuf, sync::mpsc, thread};
 
@@ -12,6 +12,11 @@ pub(super) struct Preparation {
     failed: usize,
     error: Option<String>,
     cancelled: bool,
+}
+
+struct Photo {
+    path: PathBuf,
+    effects: Vec<&'static beauty::Effect>,
 }
 
 struct Run {
@@ -44,13 +49,21 @@ impl Desktop {
             return;
         }
         let Some(doc) = self.doc.as_ref() else { return };
-        let paths = doc.project.photos.iter().map(|p| p.path.clone()).collect();
+        let photos = doc
+            .project
+            .photos
+            .iter()
+            .map(|photo| Photo {
+                path: photo.path.clone(),
+                effects: beauty::active_models(&photo.params).collect(),
+            })
+            .collect();
         let cache = self
             .strip
             .cache
             .clone()
             .or_else(|| self.worker.cache_handle());
-        match Preparation::start(ctx.clone(), paths, cache) {
+        match Preparation::start(ctx.clone(), photos, cache) {
             Ok(preparation) => {
                 self.workspace.preparation = preparation;
                 self.workspace.progress = true;
@@ -63,11 +76,11 @@ impl Desktop {
 impl Preparation {
     fn start(
         ctx: egui::Context,
-        paths: Vec<PathBuf>,
+        photos: Vec<Photo>,
         cache: Option<BackgroundCacheHandle>,
     ) -> std::io::Result<Self> {
         let (tx, events) = mpsc::channel();
-        let total = paths.len();
+        let total = photos.len();
         let cancel = CancellationToken::default();
         let token = cancel.clone();
         let worker = thread::Builder::new()
@@ -83,9 +96,11 @@ impl Preparation {
                     ctx.request_repaint();
                 };
                 // Gallery preparation can acquire the compute device without a display session.
+                let config = models::config(PipelineCacheSlotKind::Worker);
+                let retouch_dir = config.retouch_models_dir.clone();
                 let cache = match cache {
                     Some(cache) => cache,
-                    None => match Session::new(models::config(PipelineCacheSlotKind::Worker)) {
+                    None => match Session::new(config) {
                         Ok(session) => session.background_cache_handle(),
                         Err(e) => {
                             return finish(Event::InitFailed(format!("初始化缓存失败 · {e:#}")));
@@ -93,11 +108,11 @@ impl Preparation {
                     },
                 };
                 #[cfg(unix)]
-                if !paths.is_empty() && !cancel.is_cancelled() {
+                if !photos.is_empty() && !cancel.is_cancelled() {
                     cache.prewarm_base_weights(&cancel);
                 }
                 // Submit even during export: the SDK can join an in-flight analysis.
-                for (index, path) in paths.into_iter().enumerate() {
+                for (index, Photo { path, effects }) in photos.into_iter().enumerate() {
                     if cancel.is_cancelled() {
                         return finish(Event::Cancelled);
                     }
@@ -105,7 +120,15 @@ impl Preparation {
                         eprintln!("[project-prep] request={index} scope=Base total={total}");
                     }
                     // A late cancellation must not discard a completed photo.
-                    let result = match cache.prepare_local_photo(&path, THUMB_EDGE, &cancel) {
+                    let prepare = || {
+                        // Join the existing Base job. Preflight the photo's releases without
+                        // launching a second renderer or speculatively running retouch stages.
+                        let catalog = pm_sdk::ModelCatalogSnapshot::capture()?;
+                        let _guard = catalog.enter();
+                        models::verify_beauty(&catalog, retouch_dir.as_deref(), effects)?;
+                        cache.prepare_local_photo(&path, THUMB_EDGE, &cancel)
+                    };
+                    let result = match prepare() {
                         Err(e) if e.is::<pm_sdk::SdkCancellation>() || cancel.is_cancelled() => {
                             return finish(Event::Cancelled);
                         }

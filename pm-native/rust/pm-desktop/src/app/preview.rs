@@ -1,12 +1,23 @@
 use super::*;
 
 impl PhotoSession {
+    pub(super) fn leave_portrait(&mut self, ctx: &egui::Context) {
+        self.masks.leave_local();
+        self.tools.local_masks_pending = false;
+        // The render thread may already have installed a newer result while the
+        // analysis thread was persisting. Its event is suppressed after cancellation.
+        if let Some(frame) = self.pending_frame_analysis.take() {
+            self.accept_analysis(ctx, &frame);
+        }
+    }
+
     fn advance_analysis(&mut self, id: u64) {
         self.analysis_rev = id;
         self.overlay_rev += 1;
         self.overlay_fingerprint = None;
         self.overlay_cache.clear();
         self.overlay_requested = None;
+        self.overlay_shown = None;
         self.canvas.set_overlay(None);
         self.masks.invalidate_projection();
     }
@@ -49,6 +60,11 @@ impl Desktop {
         }
         let start = e.changed_at.unwrap_or_else(Instant::now);
         let photo = &self.doc.as_ref().unwrap().project.photos[e.index];
+        // SDK display-only grading cannot use portrait materials. Avoid allocating a
+        // replacement display texture for every interactive frame on this path.
+        if e.analysis_rev != 0 || crate::beauty::is_active(&photo.params) {
+            return;
+        }
         let submit = Instant::now();
         match self.display.grade(&self.worker, photo, target, size) {
             Ok(Some(id)) => {
@@ -57,7 +73,8 @@ impl Desktop {
                 e.changed_at = None;
                 self.presented = Some((target.source, target.edit, start));
                 if self.display.trace {
-                    eprintln!("[direct] source={} edit={} interactive={} ev={:.2} encode_submit_ms={:.3} parameter_to_submit_ms={:.3}",target.source,target.edit,target.interactive,photo.params.exposure,e.sdk_ms,start.elapsed().as_secs_f64()*1000.);
+                    let extent = target.extent(size).expect("validated display extent");
+                    eprintln!("[direct] source={} edit={} interactive={} ev={:.2} encode_submit_ms={:.3} parameter_to_submit_ms={:.3} size={}x{}",target.source,target.edit,target.interactive,photo.params.exposure,e.sdk_ms,start.elapsed().as_secs_f64()*1000.,extent.width,extent.height);
                 }
             }
             Ok(None) => (),
@@ -73,6 +90,7 @@ impl Desktop {
             .as_ref()
             .and_then(|d| d.project.photos.get(self.editor.index))
         else {
+            self.editor.overlay_shown = None;
             self.editor.canvas.set_overlay(None);
             return;
         };
@@ -82,15 +100,19 @@ impl Desktop {
             e.sync_overlay_revision(photo);
         }
         let Some(slot) = slot.filter(|_| !e.restore_tools) else {
+            e.overlay_shown = None;
             e.canvas.set_overlay(None);
             return;
         };
+        if e.overlay_shown != Some(slot) {
+            e.canvas.set_overlay(None);
+            e.overlay_shown = Some(slot);
+        }
         if let Some(cached) = e.overlay_cache.get(&slot) {
             e.canvas.set_overlay(cached.clone());
             return;
         }
-        e.canvas.set_overlay(None);
-        if e.info.is_none() || e.tool_pending {
+        if e.info.is_none() || e.tool_pending || e.overlay_requested.is_some() {
             return;
         }
         let key = render::OverlayKey {
@@ -98,9 +120,6 @@ impl Desktop {
             revision: e.overlay_rev,
             slot,
         };
-        if e.overlay_requested == Some(key) {
-            return;
-        }
         let cmd = render::Command::Overlay {
             key,
             photo: Box::new(render::snapshot(photo, false)),
@@ -217,10 +236,19 @@ impl Desktop {
                                 e.restore_tools = false;
                             }
                             e.info = Some(f.info.clone());
-                            e.tools.set_size(f.canvas.width, f.canvas.height);
-                            if target != e.target() {
+                            let current = e.target();
+                            let latest = target == current;
+                            if !latest
+                                && !(target.advances(current, e.canvas.displayed)
+                                    && e.canvas.size == Some(f.canvas)
+                                    && !e.restore_tools
+                                    && !e.tool_pending
+                                    && !e.activity.is_composing()
+                                    && f.analysis.as_ref().map_or(0, |a| a.0) == e.analysis_rev)
+                            {
                                 continue;
                             }
+                            e.tools.set_size(f.canvas.width, f.canvas.height);
                             if let Some(installed) = &f.analysis {
                                 if installed.0 > e.analysis_rev {
                                     if e.tools.local_masks_pending {
@@ -237,23 +265,32 @@ impl Desktop {
                                     }
                                 }
                             }
-                            e.failed = None;
+                            if latest {
+                                e.failed = None;
+                                e.changed_at = None;
+                            }
                             e.sdk_ms = f.sdk_ms;
                             if self.display.trace {
                                 eprintln!(
-                                    "[present] source={} edit={} received_ms={:.3}",
+                                    "[present] source={} edit={} received_ms={:.3} interactive={} current_edit={}",
                                     target.source,
                                     target.edit,
-                                    f.start.elapsed().as_secs_f64() * 1000.
+                                    f.start.elapsed().as_secs_f64() * 1000., target.interactive, current.edit
                                 );
                             }
                             if !self.workspace.gallery {
                                 self.presented = Some((target.source, target.edit, f.start));
                             }
-                            e.changed_at = None;
                             e.canvas.present(ctx, *f);
                         }
                         Err(error) => {
+                            if target != e.target() {
+                                continue;
+                            }
+                            if let Some(panel) = &mut e.beauty {
+                                // A release may have been removed or replaced while the panel was open.
+                                panel.recheck(&self.worker);
+                            }
                             e.failed = Some(target);
                             self.error = Some(format!("预览失败 · {error:#}"));
                         }
@@ -261,10 +298,25 @@ impl Desktop {
                 }
                 Event::Overlay(key, result) => {
                     let e = &mut self.editor;
-                    if e.overlay_requested == Some(key) {
-                        e.overlay_requested = None;
+                    if key.source != e.source || e.overlay_requested != Some(key) {
+                        continue;
                     }
-                    if key.source != e.source || key.revision != e.overlay_rev {
+                    e.overlay_requested = None;
+                    if key.revision != e.overlay_rev {
+                        // An in-flight mask may lag the pointer. Only the same slot
+                        // and unchanged projection may display it while dragging.
+                        if e.masks.dragging()
+                            && e.overlay_shown == Some(key.slot)
+                            && e.desired_overlay() == Some(key.slot)
+                        {
+                            if let Ok(Some(img)) = result {
+                                e.canvas.set_overlay(Some(ctx.load_texture(
+                                    "mask-overlay",
+                                    img,
+                                    egui::TextureOptions::LINEAR,
+                                )));
+                            }
+                        }
                         continue;
                     }
                     match result {
@@ -274,6 +326,7 @@ impl Desktop {
                             });
                             e.overlay_cache.insert(key.slot, handle.clone());
                             if e.desired_overlay() == Some(key.slot) {
+                                e.overlay_shown = Some(key.slot);
                                 e.canvas.set_overlay(handle);
                             }
                         }

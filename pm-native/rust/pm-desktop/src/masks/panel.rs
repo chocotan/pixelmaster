@@ -115,13 +115,14 @@ impl Masks {
         doc: &mut CustomMaskDocument,
         edit: &mut Option<Edit>,
     ) -> bool {
+        let palette = Palette::get(ui.ctx());
         let r = row(ui, if active.is_empty() { 16. } else { 28. });
         label(
             ui,
             r,
             &format!("自定义蒙版 ({}/{SLOTS})", active.len()),
             11.,
-            SECOND,
+            palette.secondary,
         );
         ui.add_space(10.);
         if active.is_empty() {
@@ -135,11 +136,8 @@ impl Masks {
             child.disable();
         }
         if button(&mut child, end(r, 56.), "plus", "新建", Button::New)
-            .on_hover_text(if free {
-                "新建自定义蒙版"
-            } else {
-                LIMIT.as_str()
-            })
+            .on_hover_text("新建自定义蒙版")
+            .on_disabled_hover_text(LIMIT.as_str())
             .clicked()
         {
             *edit = Some(Edit::Create(Tool::Brush));
@@ -155,22 +153,23 @@ impl Masks {
             ui.add_space(10.);
         }
         let Some(i) = self.selected else { return false };
-        let frame = ui
-            .push_id(("card", i), |ui| {
-                egui::Frame::NONE
-                    .inner_margin(10)
-                    .corner_radius(8)
-                    .fill(CARD)
-                    .stroke((1., BORDER))
-                    .show(ui, |ui| {
-                        self.card(ui, photo, i, &mut doc.slots[i], free, edit)
-                    })
-            })
-            .inner;
-        if ui.rect_contains_pointer(frame.response.rect) {
-            self.preview = Some(custom_record(i));
-        }
-        frame.inner
+        ui.push_id(("card", i), |ui| {
+            egui::Frame::NONE
+                .inner_margin(10)
+                .corner_radius(8)
+                .fill(palette.inset)
+                .stroke((1., palette.line))
+                .show(ui, |ui| {
+                    self.card(ui, photo, i, &mut doc.slots[i], free, edit)
+                })
+        })
+        .inner
+        .inner
+    }
+
+    // Never replace the current drag's overlay with a different layer under the pointer.
+    pub(super) fn can_preview_hover(&self, ui: &Ui) -> bool {
+        ui.is_enabled() && !self.dragging() && !ui.input(|i| i.pointer.any_down())
     }
 
     pub(super) fn overlay_button(&mut self, ui: &mut Ui, r: Rect) {

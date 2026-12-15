@@ -64,10 +64,11 @@ pub struct Desktop {
     notice: String,
     export: Export,
     strip: Filmstrip,
+    // Drop the photo's analysis interest before Worker joins the inference thread.
+    editor: PhotoSession,
     worker: Worker,
     display: crate::display::Display,
     presented: Option<(u64, u64, Instant)>,
-    editor: PhotoSession,
     workspace: workspace::Workspace,
 }
 

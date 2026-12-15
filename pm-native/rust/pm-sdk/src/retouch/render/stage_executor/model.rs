@@ -40,14 +40,52 @@ impl ModelRuntime {
     fn canonical_shape_and_transfer(
         preset: pm_ai::retouch_endpoint::RetouchPreset,
     ) -> (String, u64) {
-        let (h, w) = match preset {
-            pm_ai::retouch_endpoint::RetouchPreset::Textured
-            | pm_ai::retouch_endpoint::RetouchPreset::NeutralGray => (832usize, 832usize),
-            _ => (512usize, 512usize),
-        };
+        let (h, w) = RetouchEndpointModel::canonical_shape(preset);
         let shape = format!("1x{}x{h}x{w}", preset.input_channels());
         let transfer = (h * w * (preset.input_channels() + preset.output_channels()) * 4) as u64;
         (shape, transfer)
+    }
+
+    pub(super) fn calibrate(
+        &self,
+        generation: u64,
+        key: &RetouchModelKey,
+        model: &RetouchEndpointModel,
+        before: Option<pm_ai::session::CudaArenaStats>,
+    ) {
+        if self.cpu || self.gpu.device_generation() != generation
+            || model.execution_provider() != Some(RetouchExecutionProvider::Cuda) {
+            return;
+        }
+        let preset = model.preset();
+        let (h, w) = RetouchEndpointModel::canonical_shape(preset);
+        if model.last_inferred_shape() != Some((preset.input_channels(), h, w)) {
+            return;
+        }
+        let (Some(baseline), Some(after)) = (model.post_load_arena_stats(), model.cuda_arena_stats()) else {
+            return;
+        };
+        // The first real run lazily constructs ORT. Its post-load snapshot is also
+        // the pre-run sample. Hot sessions use the counter taken under this lease.
+        let delta_allocs = after.num_allocs.saturating_sub(before.unwrap_or(baseline).num_allocs);
+        let peak = after.max_in_use_bytes.max(after.total_allocated_bytes)
+            .saturating_sub(baseline.in_use_bytes).max(after.max_alloc_size_bytes);
+        if delta_allocs == 0 || peak == 0 || baseline.device_id != after.device_id {
+            return;
+        }
+        let (shape, _) = Self::canonical_shape_and_transfer(preset);
+        let label = key.slot_label();
+        let recorded = self.gpu.record_verified_shape_peak_for_generation(
+            generation, &label, &shape, peak, "ort_cuda_arena_stats",
+        );
+        pm_ai::portrait_trace::event("cuda_calibrate", || serde_json::json!({
+            "model": preset.key(), "slot": label, "shape_bound": shape,
+            "device_generation": generation, "cuda_device": after.device_id,
+            "baseline_in_use": baseline.in_use_bytes, "after_max_in_use": after.max_in_use_bytes,
+            "after_total_allocated": after.total_allocated_bytes, "after_max_alloc_size": after.max_alloc_size_bytes,
+            "delta_allocs": delta_allocs, "verified_peak_workspace_bytes": peak,
+            "source": "ort_cuda_arena_stats", "recorded": recorded,
+        }));
     }
 
     /// Reserve ONLY transient GPU workspace (`adds_model_session = false`) when reusing an
@@ -62,7 +100,7 @@ impl ModelRuntime {
         let (shape, transfer) = Self::canonical_shape_and_transfer(preset);
         let generation = gpu.device_generation();
         let verified_peak = gpu.verified_shape_peak_for_generation(generation, &key.slot_label(), &shape);
-        let fallback_workspace = preset.model_bytes().max(96 * 1024 * 1024);
+        let fallback_workspace = 96 * 1024 * 1024;
         match gpu.try_acquire_with_transfer(
             &GpuReservationRequest {
                 consumer: GpuConsumerKind::ModelLoad,
@@ -102,6 +140,9 @@ impl ModelRuntime {
             return false;
         }
         let message = error.to_string();
+        if pm_ai::session::is_cuda_device_loss_message(&format!("{error:#}")) {
+            return false;
+        }
         let oom = message.contains("CUDA VRAM exhausted")
             || message.contains("Failed to allocate memory")
             || message.contains("BFCArena");
@@ -131,7 +172,9 @@ impl ModelRuntime {
             .request
             .dir
             .context("retouch models directory unavailable")?;
-        let paths = pm_ai::model_paths::resolve_retouch_paths(dir, preset.key());
+        let catalog = pm_ai::model_paths::ModelCatalogSnapshot::capture_runtime()?;
+        let binding = catalog.verified_retouch_binding(dir, preset.key()).map_err(anyhow::Error::msg)?;
+        let paths = pm_ai::retouch_endpoint::RetouchPaths::from_model(&binding.path);
         let (model_sha, ext_sha) = session.retouch.last_model_digests[i]
             .context("active retouch model identity unavailable")?;
         let resident_bytes = crate::retouch::model_pool::estimate_model_resident_bytes(preset);
@@ -227,7 +270,8 @@ impl ModelRuntime {
                                 )
                             })?;
                         anyhow::ensure!(
-                            post_digests == (model_sha, ext_sha),
+                            post_digests == (model_sha, ext_sha)
+                                && catalog.verified_retouch_binding(dir, preset.key()).map_err(anyhow::Error::msg)? == binding,
                             "pinned retouch model '{}' changed during load (refusing mismatched weights)",
                             preset.key()
                         );
@@ -250,7 +294,7 @@ impl ModelRuntime {
                         &key.slot_label(),
                         &shape,
                     );
-                    let fallback_workspace = preset.model_bytes().max(96 * 1024 * 1024);
+                    let fallback_workspace = 96 * 1024 * 1024;
                     match ticket.reserve_gpu_slot_with_transfer(
                         &GpuReservationRequest {
                             consumer: GpuConsumerKind::ModelLoad,

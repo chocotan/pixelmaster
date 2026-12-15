@@ -1,12 +1,16 @@
-//! Local masks share one model set and analysis cache between display and export.
+//! Preview, project preparation and export share the same SDK model roots and cache.
+use crate::beauty;
 use anyhow::{ensure, Context, Result};
 use pm_engine::{project::PhotoEntry, PM_LOCAL_ADJUSTMENT_HSL_VALUES as HSL};
 use pm_render_contract::{
     CustomMaskDocument, LOCAL_ADJUSTMENT_AI_RECORDS as RECORDS,
     LOCAL_ADJUSTMENT_VALUE_COUNT as CONTROLS,
 };
-use pm_sdk::{AnalysisSummary, Backend, PipelineCacheSlotKind, SdkConfig, Session};
+use pm_sdk::{
+    AnalysisSummary, Backend, ModelCatalogSnapshot, PipelineCacheSlotKind, SdkConfig, Session,
+};
 use std::{
+    collections::BTreeMap,
     env,
     path::{Path, PathBuf},
 };
@@ -15,6 +19,12 @@ fn path(name: &str) -> Option<PathBuf> {
     env::var_os(name)
         .filter(|p| !p.is_empty())
         .map(PathBuf::from)
+}
+
+fn retouch_dir(bundled: &Path) -> Option<PathBuf> {
+    // PM_RETOUCH_MODELS points at the parent of retouch/. Never fall through a bad override.
+    let dir = path("PM_RETOUCH_MODELS").unwrap_or_else(|| bundled.to_owned());
+    dir.join("retouch").is_dir().then_some(dir)
 }
 
 pub fn config(slot: PipelineCacheSlotKind) -> SdkConfig {
@@ -39,6 +49,7 @@ pub fn config(slot: PipelineCacheSlotKind) -> SdkConfig {
     });
     SdkConfig {
         models_dir: Some(models),
+        retouch_models_dir: retouch_dir(&bundled),
         cache_dir: cache,
         ort_library: ort,
         backend: Backend::Auto,
@@ -47,10 +58,73 @@ pub fn config(slot: PipelineCacheSlotKind) -> SdkConfig {
     }
 }
 
+pub enum Availability {
+    Available,
+    Missing,
+    Unreviewed(String),
+}
+
+pub type BeautyAvailability = BTreeMap<&'static str, Availability>;
+
+fn verify(snapshot: &ModelCatalogSnapshot, dir: &Path, key: &str) -> Result<()> {
+    snapshot
+        .verified_retouch_binding(dir, key)
+        .map_err(anyhow::Error::msg)?;
+    Ok(())
+}
+
+/// Hashing the initial release set belongs on a worker, never in the egui paint loop.
+pub fn phase1_beauty_availability(dir: Option<&Path>) -> BeautyAvailability {
+    let catalog = ModelCatalogSnapshot::capture_runtime();
+    beauty::effects()
+        .map(|effect| {
+            let key = effect.key;
+            let state = match (&catalog, dir) {
+                (_, None) => Availability::Missing,
+                (Err(error), _) => Availability::Unreviewed(format!("{error:#}")),
+                (Ok(snapshot), Some(dir)) => match verify(snapshot, dir, key) {
+                    Ok(()) => Availability::Available,
+                    Err(_)
+                        if dir
+                            .join("retouch")
+                            .join(format!("{key}.onnx"))
+                            .try_exists()
+                            .is_ok_and(|exists| !exists) =>
+                    {
+                        Availability::Missing
+                    }
+                    Err(error) => Availability::Unreviewed(format!("{error:#}")),
+                },
+            };
+            (key, state)
+        })
+        .collect()
+}
+
+/// Validate the requested fields before SDK parameter routing, including warm cache hits.
+pub fn verify_beauty(
+    catalog: &ModelCatalogSnapshot,
+    dir: Option<&Path>,
+    effects: impl IntoIterator<Item = &'static beauty::Effect>,
+) -> Result<()> {
+    for effect in effects {
+        let dir = dir.with_context(|| {
+            format!(
+                "{}缺少模型 retouch/{}.onnx，请检查 PM_RETOUCH_MODELS",
+                effect.label, effect.key
+            )
+        })?;
+        verify(catalog, dir, effect.key)
+            .with_context(|| format!("{}模型不可用（{}）", effect.label, effect.key))?;
+    }
+    Ok(())
+}
+
 // The last custom records can have curves and HSL without needing portrait inference.
 pub fn required(photo: &PhotoEntry, doc: &CustomMaskDocument) -> bool {
     let p = &photo.params;
-    doc.requires_semantics()
+    beauty::is_active(p)
+        || doc.requires_semantics()
         || p.lt_adjustment_bank[..RECORDS * CONTROLS]
             .iter()
             .any(|v| *v != 0.)
@@ -79,7 +153,7 @@ pub fn restore(
     if let Some(interest) = interest {
         job = job.with_interest(interest);
     }
-    let outcome = Session::run_prepared_analysis(job).context("恢复局部识别失败")?;
+    let outcome = Session::run_prepared_analysis(job).context("恢复人像识别失败")?;
     let summary = session.commit_prepared_analysis(outcome.clone())?;
     ensure!(summary.has_masks, "无法恢复此照片的语义蒙版");
     outcome.persist();

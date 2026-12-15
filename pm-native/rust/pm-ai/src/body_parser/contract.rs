@@ -11,7 +11,7 @@ use sha2::{Digest, Sha256};
 use super::{INPUT_H, INPUT_W, MEAN, STD};
 
 pub const PAD_RGB: [u8; 3] = [124, 116, 104];
-pub const OUTPUT_HW: [u32; 2] = [256, 192];
+pub const OUTPUT_HW: [u32; 2] = [512, 384];
 
 #[derive(Debug, Clone, Copy, Deserialize)]
 pub struct Calibration {

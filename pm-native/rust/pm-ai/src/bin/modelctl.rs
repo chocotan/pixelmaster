@@ -35,8 +35,16 @@ fn main() -> Result<()> {
         !print_files || matches!(command.as_str(), "release-policy" | "release-check"),
         "--print-files 仅适用于发布预检与正式检查"
     );
-    let manifest = model_manifest::manifest()?;
-    let selected: Vec<&ModelRecord> = if ids.is_empty() {
+    let mut manifest = model_manifest::manifest()?;
+    let catalog = model_paths::ModelCatalogSnapshot::capture_runtime()?;
+    for (filename, selected) in catalog.selected_analysis_records() {
+        if let Some(model) = manifest.models.iter_mut().find(|m| m.filename == filename) {
+            *model = selected.clone();
+        }
+    }
+    // The embedded registry is already validated. Check packaging on the resolved set.
+    manifest.analysis_versions.clear();
+    let selected: Vec<&ModelRecord> = if ids.is_empty() || command == "verify-retouch" {
         manifest.models.iter().collect()
     } else {
         ids.iter()
@@ -66,6 +74,17 @@ fn main() -> Result<()> {
                 );
             }
         }
+        "verify-retouch" => {
+            let entries = if ids.is_empty() {
+                manifest.retouch_releases.keys().collect::<Vec<_>>()
+            } else {
+                ids.iter().collect()
+            };
+            for key in entries {
+                let binding = catalog.verified_retouch_binding(&model_dir, key).map_err(anyhow::Error::msg)?;
+                println!("校验通过  {key}  {}", binding.path.display());
+            }
+        }
         "verify" => {
             let cfg = model_paths::load_config()?;
             for model in selected {
@@ -93,7 +112,7 @@ fn main() -> Result<()> {
             }
         }
         _ => anyhow::bail!(
-            "用法: modelctl <list|verify|fetch|release-policy|release-check> [--dir models] [--print-files] [--allow-development-only] [model-id ...]"
+            "用法: modelctl <list|verify|verify-retouch|fetch|release-policy|release-check> [--dir models] [--print-files] [--allow-development-only] [model-id ...]"
         ),
     }
     Ok(())
@@ -181,7 +200,7 @@ fn check_package(
     }
     anyhow::ensure!(failures.is_empty(), "发布检查失败\n{}", failures.join("\n"));
     let mut files = Vec::new();
-    let retouch = model_dir.join("../ml/exports/retouch");
+    let retouch = model_dir.join("retouch");
     for release in manifest.retouch_releases.values() {
         weights.push((&release.model, retouch.join(&release.model.filename)));
         files.push(retouch.join(&release.report_filename));
@@ -209,13 +228,10 @@ const RETIRED_RETOUCH: [&str; 2] = ["body_hlsmooth", "wrinkles_v2"];
 
 fn check_retouch_policy(manifest: &ModelManifest, cfg: &ModelPathsConfig) -> Result<()> {
     let releases = &manifest.retouch_releases;
-    let active = cfg.retouch_models.keys().filter(|key| !RETIRED_RETOUCH.contains(&key.as_str()));
-    anyhow::ensure!(cfg.retouch_models_dir == "ml/exports", "精修发布根目录不符");
-    anyhow::ensure!(
-        !releases.is_empty() && releases.keys().eq(active.clone()),
-        "精修缺少逐项审批或登记不符，retouchReleases 登记 {}，现役预设 {}",
-        releases.len(), active.count()
-    );
+    // The path catalog includes research presets. The shipping surface is exactly Phase 1.
+    let active = ["blemish", "eye_hxs", "face_skin_unify", "hyq", "neutral_gray", "qsf", "qyd", "qyg", "textured"];
+    anyhow::ensure!(cfg.retouch_models_dir == cfg.models_dir, "精修发布根目录不符");
+    anyhow::ensure!(releases.keys().map(String::as_str).eq(active), "精修预设与一期发布清单不符");
     let mut pins = std::collections::BTreeMap::new();
     for (preset, release) in releases {
         release.validate(preset, &cfg.retouch_models[preset])?;
@@ -238,7 +254,6 @@ fn check_bundle_paths(model_dir: &Path, files: &[PathBuf], verify: bool) -> Resu
         let rel = path.strip_prefix(model_dir)?;
         anyhow::ensure!(
             rel.parent() == Some(Path::new("../ml/exports/body_condition_v1"))
-                || rel.parent() == Some(Path::new("../ml/exports/retouch"))
                 || rel.components().all(|c| matches!(c, std::path::Component::Normal(_))),
             "非法模型路径: {}", path.display()
         );
@@ -247,7 +262,7 @@ fn check_bundle_paths(model_dir: &Path, files: &[PathBuf], verify: bool) -> Resu
         let stem = lower.split(".onnx").next().unwrap_or_default();
         anyhow::ensure!(
             !RETIRED_RETOUCH.contains(&stem)
-                && !matches!(stem, "body_parsing_convnext29" | "body_parsing_v5_base"
+                && !matches!(stem, "body_parsing_convnext29" | "body_parsing_lite_v3"
                     | "hand_slim_flow" | "teeth_align_flow" | "face_slim_flow"),
             "退休或仅限本地的模型不可分发: {name}"
         );
@@ -291,6 +306,8 @@ fn fetch_model(model: &ModelRecord, model_dir: &Path) -> Result<()> {
         return Ok(());
     }
 
+    anyhow::ensure!(model.source.url.starts_with("https://"),
+        "{} 是本地导出产物，请按清单校验并安装 {}", model.id, model.source.url);
     let temp_dir = destination.parent().unwrap_or(model_dir);
     let temporary = temp_dir.join(format!(".{}.{}.part", model.filename, std::process::id()));
     let backup = temp_dir.join(format!(".{}.{}.backup", model.filename, std::process::id()));

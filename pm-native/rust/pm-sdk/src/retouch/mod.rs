@@ -50,12 +50,16 @@ use l3_transfer::{
     transfer_l3_after_l2_slices,
 };
 pub(crate) use params::{
-    degrees, degrees_with_dir, enabled_with_dir, l1_params, native_params,
+    enabled_with_dir, l1_params, native_params, released_degrees,
     warp_delta_mask, without_retouch_model_params,
 };
 use params::{
-    geometry_cache_key, l1_cache_key, non_face_l1_params, recipe_has_l3_grading, SparseSubParams,
+    degrees_with_dir, geometry_cache_key, l1_cache_key, non_face_l1_params, recipe_has_l3_grading, SparseSubParams,
 };
+pub(crate) fn degrees(p: &AdjustParams) -> [f32; COUNT] {
+    degrees_with_dir(p, None)
+}
+
 pub(crate) use registry::stage_exec_pos;
 #[cfg(test)]
 pub(crate) use registry::consolidate_disjoint_domain_batches;
@@ -347,7 +351,7 @@ pub(crate) struct RetouchRuntime {
     model_lru: Vec<usize>,
     caches: [Option<Cache>; 4],
     region_caches: Vec<Cache>,
-    feature_delta_cache: HashMap<FeatureDeltaKey, Vec<features::CachedFeatureDelta512>>,
+    feature_delta_cache: HashMap<FeatureDeltaKey, Arc<Vec<features::CachedFeatureDelta512>>>,
     partial_feature_deltas: HashMap<FeatureDeltaKey, Vec<features::CachedFeatureDelta512>>,
     feature_delta_order: std::collections::VecDeque<FeatureDeltaKey>,
     pub(super) raw_wrinkles_512: HashMap<u64, Vec<f32>>,
@@ -708,7 +712,7 @@ impl RetouchRuntime {
             self.feature_delta_order.remove(pos);
         }
         self.feature_delta_order.push_back(key.clone());
-        self.feature_delta_cache.insert(key, deltas);
+        self.feature_delta_cache.insert(key, Arc::new(deltas));
         while self.feature_delta_cache.len() > FEATURE_DELTA_CACHE_LIMIT {
             if let Some(evict) = self.feature_delta_order.pop_front() {
                 self.feature_delta_cache.remove(&evict);
@@ -735,7 +739,7 @@ impl RetouchRuntime {
             .iter()
             .rev()
             .find(|k| k.stage == stage && k.geom_key == geom_key)
-            .and_then(|k| self.feature_delta_cache.get(k).map(|deltas| (k.clone(), deltas.clone())))
+            .and_then(|k| self.feature_delta_cache.get(k).map(|deltas| (k.clone(), deltas.as_ref().clone())))
     }
 
     pub(super) fn insert_tiled_block(

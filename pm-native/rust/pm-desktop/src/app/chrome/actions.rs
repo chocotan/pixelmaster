@@ -172,7 +172,7 @@ impl Desktop {
         }
         ui.separator();
         if history_menu_row(ui, true, "历史记录", None) && self.finish_crop(true) {
-            self.workspace.history = true;
+            self.workspace.inspector = crate::app::workspace::InspectorTab::History;
             self.workspace.folded = false;
             self.workspace.gallery = false;
         }

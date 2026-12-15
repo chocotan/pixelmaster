@@ -64,7 +64,7 @@ impl Session {
         } = view
         {
             if !interactive {
-                let strengths = degrees_with_dir(params, self.config.retouch_models_dir.as_deref());
+                let strengths = released_degrees(params, self.config.retouch_models_dir.as_deref());
                 let native_p = without_retouch_model_params(
                     *params,
                     strengths[StageId::Hyq.index()] > 0.0,
@@ -127,7 +127,7 @@ impl Session {
             bail!("source changed since open; reopen before retouch");
         }
         let dir = self.config.retouch_models_dir.clone();
-        let strengths = degrees_with_dir(params, dir.as_deref());
+        let strengths = released_degrees(params, dir.as_deref());
         let any_enabled = strengths.iter().any(|&d| d != 0.0);
         if any_enabled && dir.is_none() {
             bail!(
@@ -210,7 +210,7 @@ impl Session {
             bail!("source changed since open; reopen before retouch");
         }
         let dir = self.config.retouch_models_dir.clone();
-        let strengths = degrees_with_dir(params, dir.as_deref());
+        let strengths = released_degrees(params, dir.as_deref());
         let any_enabled = strengths.iter().any(|&d| d != 0.0);
         let any_features = strengths
             .iter()

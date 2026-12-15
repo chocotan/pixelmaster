@@ -476,7 +476,7 @@ impl RequestCapabilityPlan {
             }
 
             if context.retouch_active || context.kind == RenderKind::Export {
-                let strengths = retouch::degrees_with_dir(&recipe.params, retouch_dir);
+                let strengths = retouch::released_degrees(&recipe.params, retouch_dir);
                 for &idx in &EXEC_ORDER {
                     if strengths[idx] != 0.0 {
                         if let Some(id) = StageId::from_index(idx) {

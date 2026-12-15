@@ -69,7 +69,7 @@ pub struct RetouchModelEntry {
     pub reference_manifest: Option<String>,
 }
 
-fn cached_default() -> Result<&'static ModelPathsConfig> {
+pub(crate) fn cached_default() -> Result<&'static ModelPathsConfig> {
     static CONFIG: OnceLock<Result<ModelPathsConfig, String>> = OnceLock::new();
     match CONFIG.get_or_init(|| {
         serde_json::from_str(DEFAULT_MODEL_PATHS_JSON).map_err(|e| format!("parse model-paths.json: {e}"))
@@ -299,7 +299,7 @@ mod tests {
         assert_eq!(cfg.schema_version, 1);
         assert!(cfg.pretrained.contains_key("scrfd"));
         assert!(cfg.pretrained.contains_key("yolov8n_pose"));
-        assert!(cfg.custom.contains_key("body_parsing_lite_v3"));
+        assert!(cfg.custom.contains_key("body_parsing_v5"));
         assert!(cfg.custom.contains_key("face_parsing_segnext22"));
         assert!(cfg.custom.contains_key("pm_landmark_142"));
         assert!(cfg.custom.contains_key("pm_landmark_ext52"));

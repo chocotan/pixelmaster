@@ -177,6 +177,7 @@ impl Masks {
     fn analysis_status(&mut self, ui: &mut Ui) {
         self.analysis.request();
         let r = row(ui, 28.);
+        let palette = Palette::get(ui.ctx());
         let status = r.with_max_x(r.right() - 78.);
         let retry = match &self.analysis {
             Analysis::Ready(summary, _) => {
@@ -185,7 +186,7 @@ impl Masks {
                     n @ 1..=4 => format!("已识别 {n} 位人物"),
                     n => format!("已识别 {n} 位人物，显示前 4 位"),
                 };
-                label(ui, status, &text, 11., SECOND);
+                label(ui, status, &text, 11., palette.secondary);
                 "重识别"
             }
             Analysis::Failed(message) => {
@@ -203,7 +204,7 @@ impl Masks {
                 "重试"
             }
             _ => {
-                label(ui, r, "正在识别人物与背景…", 11., SECOND);
+                label(ui, r, "正在识别人物与背景…", 11., palette.secondary);
                 return;
             }
         };
@@ -243,7 +244,7 @@ impl Masks {
             ui.painter()
                 .circle_filled(resp.rect.right_top() + vec2(-5., 5.), 2., ACCENT);
         }
-        let hovered = resp.hovered();
+        let hovered = resp.hovered() && self.can_preview_hover(ui);
         if resp.clicked() {
             self.select_record(record);
             if !active {
@@ -288,7 +289,13 @@ impl Masks {
             return;
         }
         let header = row(ui, 28.);
-        label(ui, header, "选择部位", 11., SECOND);
+        label(
+            ui,
+            header,
+            "选择部位",
+            11.,
+            Palette::get(ui.ctx()).secondary,
+        );
         self.overlay_button(ui, header);
         ui.add_space(6.);
         let mask = self.subject / SEMANTICS;
@@ -323,7 +330,13 @@ impl Masks {
         self.analysis_status(ui);
         ui.add_space(6.);
         let header = row(ui, 28.);
-        label(ui, header, "选择区域", 11., SECOND);
+        label(
+            ui,
+            header,
+            "选择区域",
+            11.,
+            Palette::get(ui.ctx()).secondary,
+        );
         self.overlay_button(ui, header);
         ui.add_space(6.);
         let mut r = row(ui, 34.);
@@ -350,7 +363,7 @@ impl Masks {
                 Button::Layer
             };
             let resp = button(&mut child, rect, "", title, style);
-            let hovered = resp.hovered();
+            let hovered = resp.hovered() && self.can_preview_hover(ui);
             if resp.clicked() {
                 self.tool = Tool::None;
                 if let Some(i) = existing {
@@ -382,6 +395,7 @@ fn person_button(
     portrait: Option<egui::TextureId>,
     selected: bool,
 ) -> egui::Response {
+    let palette = Palette::get(ui.ctx());
     let text = if person == 0 {
         "所有人".into()
     } else {
@@ -397,11 +411,11 @@ fn person_button(
         egui::WidgetInfo::labeled(egui::WidgetType::Button, ui.is_enabled(), &text)
     });
     let color = if selected {
-        ACCENT
-    } else if resp.hovered() {
-        TEXT
+        accent_text(palette)
+    } else if resp.hovered() || resp.has_focus() {
+        palette.text
     } else {
-        SECOND
+        palette.secondary
     };
     let center = r.center_top() + vec2(0., 20.);
     let avatar = Rect::from_center_size(center, vec2(28., 28.));
@@ -410,7 +424,7 @@ fn person_button(
             .corner_radius(14)
             .paint_at(ui, avatar);
     } else {
-        ui.painter().circle_filled(center, 14., PANEL);
+        ui.painter().circle_filled(center, 14., palette.panel);
         let offsets: &[f32] = if person == 0 { &[-5., 5.] } else { &[0.] };
         for &x in offsets {
             ui.painter()
@@ -419,8 +433,11 @@ fn person_button(
             ui.painter().rect_filled(shoulders, 2, color);
         }
     }
-    ui.painter()
-        .circle_stroke(center, 14., (1., if selected { ACCENT } else { STRONG }));
+    ui.painter().circle_stroke(
+        center,
+        14.,
+        (1., if selected { ACCENT } else { palette.strong }),
+    );
     ui.painter().text(
         r.center_bottom() - vec2(0., 12.),
         Align2::CENTER_CENTER,

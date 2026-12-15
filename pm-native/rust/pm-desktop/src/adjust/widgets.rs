@@ -5,13 +5,7 @@ pub(super) const fn rgb(hex: u32) -> Color32 {
     Color32::from_rgb((hex >> 16) as u8, (hex >> 8) as u8, hex as u8)
 }
 
-pub(super) use crate::style::{ACCENT, CANVAS as STAGE, LINE as BORDER, MUTED};
-pub(super) const SURFACE: Color32 = rgb(0x222228);
-pub(super) const HOVER: Color32 = rgb(0x2c2c34);
-pub(super) const STRONG: Color32 = rgb(0x32323a);
-pub(super) const TEXT: Color32 = rgb(0xececef);
-pub(super) const LABEL: Color32 = rgb(0xb4b4c0);
-pub(super) const DIM: Color32 = rgb(0x8e8e98);
+pub(super) use crate::{library::widgets::Palette, style::ACCENT};
 
 pub(super) fn row(ui: &mut Ui, height: f32) -> Rect {
     ui.allocate_space(vec2(ui.available_width(), height)).1
@@ -36,14 +30,15 @@ pub(super) fn button(ui: &Ui, rect: Rect, id: egui::Id, name: &str) -> egui::Res
 }
 
 pub(super) fn reset_button(ui: &Ui, rect: Rect, id: egui::Id, label: &str, dim: bool) -> bool {
+    let palette = Palette::get(ui.ctx());
     let name = format!("重置{label}");
     let r = button(ui, rect, id, &name).on_hover_text(name);
     let color = if r.hovered() || r.has_focus() {
         ACCENT
     } else if dim {
-        MUTED.gamma_multiply(0.55)
+        palette.muted.gamma_multiply(0.55)
     } else {
-        MUTED
+        palette.muted
     };
     let padding = if rect.width() > 16. { 4. } else { 2. };
     paint(ui.painter(), rect.shrink(padding), "rotate-ccw", color);
@@ -52,12 +47,14 @@ pub(super) fn reset_button(ui: &Ui, rect: Rect, id: egui::Id, label: &str, dim: 
 
 pub(super) fn divider(ui: &mut Ui, bleed: f32) {
     let rect = row(ui, 1.).expand2(vec2(bleed, 0.));
-    ui.painter().rect_filled(rect, 0, BORDER);
+    ui.painter()
+        .rect_filled(rect, 0, Palette::get(ui.ctx()).line);
 }
 
 pub(super) fn disclosure(ui: &mut Ui, label: &str) -> bool {
     let id = ui.make_persistent_id(label);
     let rect = row(ui, 24.);
+    let palette = Palette::get(ui.ctx());
     let mut open = ui.data(|d| d.get_temp::<bool>(id)).unwrap_or(false);
     let r = button(ui, rect, id, label);
     if r.clicked() {
@@ -65,9 +62,9 @@ pub(super) fn disclosure(ui: &mut Ui, label: &str) -> bool {
         ui.data_mut(|d| d.insert_temp(id, open));
     }
     let color = if r.hovered() || r.has_focus() {
-        TEXT
+        palette.text
     } else {
-        LABEL
+        palette.secondary
     };
     paint(
         ui.painter(),
@@ -91,11 +88,18 @@ pub(super) fn disclosure(ui: &mut Ui, label: &str) -> bool {
 
 // The caller already provides the 287 px content column; only the chrome bleeds into the gutter.
 pub(super) fn section(ui: &mut Ui, title: &str, body: impl FnOnce(&mut Ui)) -> bool {
+    section_with_default(ui, title, matches!(title, "颜色" | "影调"), body)
+}
+
+pub(crate) fn section_with_default(
+    ui: &mut Ui,
+    title: &str,
+    default_open: bool,
+    body: impl FnOnce(&mut Ui),
+) -> bool {
     ui.push_id(title, |ui| {
         let id = ui.id();
-        let mut open = ui
-            .data(|d| d.get_temp::<bool>(id))
-            .unwrap_or(matches!(title, "颜色" | "影调"));
+        let mut open = ui.data(|d| d.get_temp::<bool>(id)).unwrap_or(default_open);
         let rect = row(ui, 42.);
         let full = rect.expand2(vec2(12., 0.));
         let reset_rect =
@@ -110,9 +114,10 @@ pub(super) fn section(ui: &mut Ui, title: &str, body: impl FnOnce(&mut Ui)) -> b
             open = !open;
             ui.data_mut(|d| d.insert_temp(id, open));
         }
+        let palette = Palette::get(ui.ctx());
         let painter = ui.painter();
-        if ui.rect_contains_pointer(full) || header.has_focus() {
-            painter.rect_filled(full, 0, SURFACE);
+        if ui.is_enabled() && (ui.rect_contains_pointer(full) || header.has_focus()) {
+            painter.rect_filled(full, 0, palette.raised);
         }
         paint(
             painter,
@@ -122,14 +127,14 @@ pub(super) fn section(ui: &mut Ui, title: &str, body: impl FnOnce(&mut Ui)) -> b
             } else {
                 "chevron-right"
             },
-            DIM,
+            palette.subtle,
         );
         painter.text(
             rect.left_center() + vec2(20., 0.),
             Align2::LEFT_CENTER,
             title,
             FontId::proportional(12.),
-            TEXT,
+            palette.text,
         );
         let reset = reset_button(ui, reset_rect, id.with("reset"), title, false);
         if open {
@@ -147,6 +152,7 @@ pub(super) fn section(ui: &mut Ui, title: &str, body: impl FnOnce(&mut Ui)) -> b
 }
 
 pub(super) fn switch(ui: &mut Ui, label: &str, checked: &mut bool, hint: Option<&str>) -> bool {
+    let palette = Palette::get(ui.ctx());
     let rect = row(ui, 28.5);
     let id = ui.make_persistent_id(label);
     let toggle = Rect::from_center_size(rect.right_center() - vec2(14., 0.), vec2(28., 14.));
@@ -160,7 +166,7 @@ pub(super) fn switch(ui: &mut Ui, label: &str, checked: &mut bool, hint: Option<
         Align2::LEFT_CENTER,
         label,
         FontId::proportional(11.),
-        LABEL,
+        palette.secondary,
     );
     if let Some(hint) = hint {
         let icon = Rect::from_center_size(title.right_center() + vec2(9., 0.), vec2(10., 10.));
@@ -171,20 +177,30 @@ pub(super) fn switch(ui: &mut Ui, label: &str, checked: &mut bool, hint: Option<
             painter,
             icon,
             "info",
-            if hover.hovered() { LABEL } else { MUTED },
+            if hover.hovered() {
+                palette.secondary
+            } else {
+                palette.muted
+            },
         );
     }
-    let edge = if r.has_focus() {
-        TEXT
+    let edge = if r.has_focus() || (palette.light && r.hovered()) {
+        palette.text
     } else if *checked {
         ACCENT
     } else {
-        STRONG
+        palette.strong
     };
     painter.rect(
         toggle,
         7,
-        if *checked { ACCENT } else { HOVER },
+        if *checked {
+            ACCENT
+        } else if palette.light {
+            palette.strong
+        } else {
+            palette.hover
+        },
         Stroke::new(1.0_f32, edge),
         egui::StrokeKind::Inside,
     );
@@ -199,6 +215,7 @@ pub(super) fn switch(ui: &mut Ui, label: &str, checked: &mut bool, hint: Option<
 
 pub(super) fn select(ui: &mut Ui, label: &str, value: &mut f32, names: &[&str]) -> bool {
     let id = ui.make_persistent_id(label);
+    let palette = Palette::get(ui.ctx());
     let rect = if label.is_empty() {
         row(ui, 28.)
     } else {
@@ -208,7 +225,7 @@ pub(super) fn select(ui: &mut Ui, label: &str, value: &mut f32, names: &[&str]) 
             Align2::LEFT_CENTER,
             label,
             FontId::proportional(11.),
-            LABEL,
+            palette.secondary,
         );
         line.with_min_x(line.right() - 84.).shrink2(vec2(0., 4.))
     };
@@ -225,11 +242,15 @@ pub(super) fn select(ui: &mut Ui, label: &str, value: &mut f32, names: &[&str]) 
     box_fill(
         ui,
         rect,
-        STAGE,
-        if active || r.has_focus() {
+        if palette.light {
+            palette.inset
+        } else {
+            palette.stage
+        },
+        if active || r.has_focus() || (palette.light && r.hovered()) {
             ACCENT
         } else {
-            BORDER
+            palette.line
         },
     );
     let font = FontId::proportional(if label.is_empty() { 12. } else { 11. });
@@ -238,13 +259,13 @@ pub(super) fn select(ui: &mut Ui, label: &str, value: &mut f32, names: &[&str]) 
         Align2::LEFT_CENTER,
         selected,
         font,
-        TEXT,
+        palette.text,
     );
     paint(
         ui.painter(),
         Rect::from_center_size(rect.right_center() - vec2(11., 0.), vec2(12., 12.)),
         "chevron-down",
-        TEXT,
+        palette.text,
     );
     let mut changed = false;
     egui::popup_below_widget(

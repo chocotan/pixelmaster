@@ -16,32 +16,31 @@ fn ellipse(c: Pos2, x: Vec2, y: Vec2) -> Vec<Pos2> {
         .collect()
 }
 
+fn near_segment(point: Pos2, start: Pos2, end: Pos2) -> f32 {
+    let edge = end - start;
+    let t = ((point - start).dot(edge) / edge.length_sq().max(1e-8)).clamp(0., 1.);
+    point.distance(start + edge * t)
+}
+
+fn point(p: &Painter, c: Pos2, selected: bool) {
+    p.circle(
+        c,
+        if selected { 6.5 } else { 4. },
+        if selected { ACCENT } else { SHADOW },
+        (1.5, WHITE),
+    );
+}
+
 pub(super) fn handles(
     p: &Painter,
     view: &View,
     geometry: &Geometry,
     hover: Option<Pos2>,
+    selected: bool,
+    tool: Tool,
 ) -> Option<Handle> {
-    let mut hit = None;
-    let mut point = |c: Pos2, kind: Handle, r: f32| {
-        let edge = matches!(kind, Handle::Radius(_));
-        let fill = if edge {
-            WHITE
-        } else if kind == Handle::Mid {
-            Color32::from_rgba_unmultiplied(24, 24, 27, 235)
-        } else {
-            ACCENT
-        };
-        let radius = if matches!(kind, Handle::Center | Handle::Mid) {
-            r * 1.15
-        } else {
-            r
-        };
-        p.circle(c, radius, fill, (1.6, if edge { ACCENT } else { WHITE }));
-        if hover.is_some_and(|pos| pos.distance(c) <= r * 1.9) {
-            hit = Some(kind);
-        }
-    };
+    let near = |pos: Pos2, radius: f32| hover.is_some_and(|h| h.distance(pos) <= radius);
+    let color = if selected { ACCENT } else { DASH };
     match *geometry {
         Geometry::Linear {
             start,
@@ -51,7 +50,7 @@ pub(super) fn handles(
         } => {
             let (a, b) = (view.display(start)?, view.display(end)?);
             let mid = a.lerp(b, 0.5);
-            if feather > 0.02 {
+            if selected && feather > 0.02 {
                 let normal =
                     (b - a).normalized().rot90() * (view.rect.size().min_elem() * 0.14).max(56.);
                 let offset = (b - a) * feather * 0.5;
@@ -65,65 +64,143 @@ pub(super) fn handles(
                 }
             }
             p.line_segment([a, b], (3., SHADOW));
-            p.line_segment([a, b], (1.8, ACCENT));
-            point(a, Handle::Start, 7.);
-            point(mid, Handle::Mid, 7.);
-            point(b, Handle::End, 7.);
-            let flip = mid + vec2(22., -22.);
-            p.circle(
-                flip,
-                11.,
-                Color32::from_rgba_unmultiplied(18, 18, 22, 230),
-                (1.2, Color32::from_white_alpha(217)),
-            );
-            icons::paint(
-                p,
-                Rect::from_center_size(flip, Vec2::splat(14.)),
-                "arrow-left-right",
-                WHITE,
-            );
-            if hover.is_some_and(|pos| pos.distance(flip) <= 11.) {
-                hit = Some(Handle::Flip);
+            p.line_segment([a, b], (1.6, color));
+            point(p, mid, selected);
+            if selected {
+                point(p, a, true);
+                point(p, b, true);
+                let flip = mid + vec2(22., -22.);
+                p.circle(flip, 11., SHADOW, (1.2, WHITE));
+                icons::paint(
+                    p,
+                    Rect::from_center_size(flip, Vec2::splat(14.)),
+                    "arrow-left-right",
+                    WHITE,
+                );
+                if near(flip, 11.) {
+                    return Some(Handle::Flip);
+                }
+                if near(a, 10.) {
+                    return Some(Handle::Start);
+                }
+                if near(b, 10.) {
+                    return Some(Handle::End);
+                }
+            }
+            if near(mid, 10.) || hover.is_some_and(|h| near_segment(h, a, b) <= 5.) {
+                return Some(Handle::Mid);
             }
         }
-        Geometry::Radial {
-            center,
-            radii,
-            feather,
-            ..
-        } => {
-            let c = view.display(center)?;
-            let at = |x: f32, y: f32| {
-                let q = view.display([center[0] + x * radii[0], center[1] + y * radii[1]])?;
-                let v = q - c;
-                Some(c + v.normalized() * v.length().max(13.))
+        Geometry::Radial { .. } | Geometry::RotatedRadial { .. } => {
+            let radial = super::radial::Radial::new(view, geometry)?;
+            let c = view.display(radial.center)?;
+            let x = view.display(radial.point(Vec2::X))? - c;
+            let y = view.display(radial.point(Vec2::Y))? - c;
+            let mid = radial.middle();
+            let line = ellipse(c, x * mid, y * mid);
+            let distance = |points: &[Pos2]| {
+                hover.map_or(f32::INFINITY, |h| {
+                    points
+                        .windows(2)
+                        .map(|s| near_segment(h, s[0], s[1]))
+                        .fold(f32::INFINITY, f32::min)
+                })
             };
-            let ends = [[at(-1., 0.)?, at(1., 0.)?], [at(0., -1.)?, at(0., 1.)?]];
-            let [x, y] = ends.map(|[a, b]| (b - a) * 0.5);
-            let path = ellipse(c, x, y);
-            p.add(Shape::line(
-                path.clone(),
-                (2.8, Color32::from_black_alpha(153)),
-            ));
-            p.add(Shape::line(path, (1.6, Color32::from_white_alpha(240))));
-            if feather > 0.04 {
-                let f = (1. - feather).max(0.05);
-                p.extend(Shape::dashed_line(
-                    &ellipse(c, x * f, y * f),
-                    (1.15, DASH),
-                    5.,
-                    4.,
-                ));
+            let mut closest = (distance(&line), Handle::Scale);
+            p.add(Shape::line(line.clone(), (3., SHADOW)));
+            p.add(Shape::line(line, (1.6, color)));
+            if selected && radial.feather > 0.02 {
+                for (outer, scale) in [(true, 1.), (false, 1. - radial.feather)] {
+                    if scale <= 0. {
+                        continue;
+                    }
+                    let ring = ellipse(c, x * scale, y * scale);
+                    let d = distance(&ring);
+                    if d < closest.0 {
+                        closest = (d, Handle::Feather { outer });
+                    }
+                    p.extend(Shape::dashed_line(&ring, (1.2, DASH), 5., 4.));
+                }
             }
-            point(c, Handle::Center, 6.5);
-            for (idx, [a, b]) in ends.into_iter().enumerate() {
-                point(a, Handle::Radius(idx), 6.5);
-                point(b, Handle::Radius(idx), 6.5);
+            point(p, c, selected);
+            let mut hit = None;
+            if selected {
+                for (axis, vector) in [x, y].into_iter().enumerate() {
+                    for end in [c - vector * mid, c + vector * mid] {
+                        p.circle(end, 5., WHITE, (1.5, ACCENT));
+                        if near(end, 8.) {
+                            hit = Some(Handle::Radius(axis));
+                        }
+                    }
+                }
+                // Put the rotation knob on a visible side even when an ellipse touches the edge.
+                let clip = p.clip_rect().intersect(view.rect).shrink(11.);
+                for axis in [-y, y, x, -x] {
+                    let end = c + axis;
+                    let knob = end + axis.normalized() * 26.;
+                    if !clip.contains(knob) {
+                        continue;
+                    }
+                    p.line_segment([end, knob], (2.5, SHADOW));
+                    p.line_segment([end, knob], (1., WHITE));
+                    p.circle(knob, 10., ACCENT, (1.3, WHITE));
+                    icons::paint(
+                        p,
+                        Rect::from_center_size(knob, Vec2::splat(13.)),
+                        "rotate-cw",
+                        WHITE,
+                    );
+                    if near(knob, 12.) {
+                        hit = Some(Handle::Rotate);
+                    }
+                    break;
+                }
+            }
+            if near(c, 8.) {
+                return Some(Handle::Center);
+            }
+            if hit.is_some() {
+                return hit;
+            }
+            if closest.0 <= 5.5 {
+                return Some(closest.1);
+            }
+            if matches!(tool, Tool::None | Tool::Radial) {
+                let q = hover? - c;
+                let det = x.x * y.y - x.y * y.x;
+                if (q.x * y.y - q.y * y.x).hypot(x.x * q.y - x.y * q.x) < det.abs() {
+                    return Some(Handle::Interior);
+                }
+            }
+        }
+        Geometry::Brush {
+            ref points, radius, ..
+        } => {
+            // Keep painted strokes out of the way of the next dab. In selection mode
+            // use the actual source-space capsule, including single-point strokes.
+            if selected {
+                if let Some(pos) = points.first().and_then(|&xy| view.display(xy)) {
+                    point(p, pos, true);
+                }
+            }
+            if tool == Tool::None {
+                let size = vec2(view.source.width as f32, view.source.height as f32);
+                let px = |xy: [f32; 2]| (Vec2::from(xy) * size).to_pos2();
+                let cursor = px(view.source(hover?).ok()?);
+                let radius = radius * size.min_elem();
+                let mut previous = px(*points.first()?);
+                for &xy in points {
+                    let next = px(xy);
+                    if near_segment(cursor, previous, next) <= radius {
+                        return Some(Handle::Stroke);
+                    }
+                    previous = next;
+                }
             }
         }
         _ => {}
     }
-    hit
+    None
 }
 
 pub(super) fn draft(p: &Painter, tool: Tool, a: Pos2, b: Pos2) {

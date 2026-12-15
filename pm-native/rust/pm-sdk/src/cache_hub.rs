@@ -434,7 +434,7 @@ impl SessionCacheHub {
 
     pub(crate) fn active_retouch_model_digests(&self, params: &pm_engine::AdjustParams, dir: Option<&Path>, hash_missing: bool)
         -> Result<Option<std::collections::BTreeMap<&'static str, ([u8; 32], Option<[u8; 32]>)>>> {
-        let degrees = crate::retouch::degrees_with_dir(params, dir);
+        let degrees = crate::retouch::released_degrees(params, dir);
         let mut models = std::collections::BTreeMap::new();
         for (degree, spec) in degrees.iter().zip(crate::retouch::STAGE_SPECS.iter()) {
             if *degree == 0.0 || models.contains_key(spec.preset.key()) { continue; }
@@ -453,7 +453,7 @@ impl SessionCacheHub {
     /// without foreground SHA-256 hashing of multi-MB ONNX weights; invariant before/after verification.
     pub(crate) fn active_retouch_model_identity_fast(&self, params: &pm_engine::AdjustParams, dir: Option<&Path>)
         -> Result<Vec<(&'static str, (StrongStamp, Option<StrongStamp>))>> {
-        let degrees = crate::retouch::degrees_with_dir(params, dir);
+        let degrees = crate::retouch::released_degrees(params, dir);
         let mut out = Vec::new();
         let mut seen = std::collections::HashSet::new();
         for (degree, spec) in degrees.iter().zip(crate::retouch::STAGE_SPECS.iter()) {

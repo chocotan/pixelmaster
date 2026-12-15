@@ -79,6 +79,9 @@ impl Session {
             self.engine = Some(engine_box);
             crate::pipeline::record_backend_timings(self, elapsed, readback);
             let mut out = gpu_res?;
+            pm_ai::portrait_trace::event("retouch_gpu_compose", || serde_json::json!({
+                "interactive": interactive, "elapsed_ms": elapsed,
+            }));
             self.cancel.check()?;
             out.gpu_ms = self.diagnostics.timings.backend_wall_ms;
             return Ok(out);

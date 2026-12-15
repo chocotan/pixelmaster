@@ -39,6 +39,9 @@ pub struct Canvas {
     direct_tile: Option<egui::TextureId>,
     overview: Option<TextureHandle>,
     overview_meta: Option<OverviewMeta>,
+    // The current uncropped texture can show the confirmed crop immediately while
+    // the worker rebuilds geometry-dependent materials. It is never an export input.
+    crop_preview: Option<(pm_engine::crop::CropFrame, pm_engine::crop::SourceSize)>,
     tile: Option<TextureHandle>,
     tile_target: Option<Target>,
     overlay: Option<TextureHandle>,
@@ -95,6 +98,41 @@ impl Canvas {
         let (rect, mesh) = draft.scene(texture, work, self.dpi);
         painter.add(mesh);
         !draft.busy() && draft.overlay(&response, &painter, rect)
+    }
+
+    pub fn confirm_crop(
+        &mut self,
+        crop: pm_engine::crop::CropSettings,
+        source: pm_engine::crop::SourceSize,
+    ) -> bool {
+        let Ok(frame) = crop.frame(source) else {
+            return false;
+        };
+        let (w, h) = frame.native_size();
+        let Ok(size) = RenderExtent::source(w, h) else {
+            return false;
+        };
+        let full = self
+            .size
+            .is_some_and(|s| (s.width, s.height) == (source.width, source.height))
+            && self
+                .overview_meta
+                .is_some_and(|m| !m.original && !m.liquify_compare)
+            && (self.direct.is_some() || self.overview.is_some());
+        self.size = Some(size);
+        self.displayed = None;
+        self.tile_target = None;
+        self.tile = None;
+        self.direct_tile = None;
+        self.neutral = None;
+        self.overlay = None;
+        self.crop_preview = full.then_some((frame, source));
+        if !full {
+            self.direct = None;
+            self.overview = None;
+        }
+        self.overview_meta = None;
+        full
     }
 
     pub fn set_overlay(&mut self, overlay: Option<TextureHandle>) {
@@ -157,6 +195,7 @@ impl Canvas {
             self.tile = None;
             self.tile_target = Some(target);
         }
+        self.crop_preview = None;
         self.displayed = Some(target);
         self.neutral = None;
     }
@@ -191,6 +230,7 @@ impl Canvas {
             self.tile = None;
             self.tile_target = None;
         }
+        self.crop_preview = None;
         self.displayed = Some(target);
     }
 
@@ -516,10 +556,24 @@ impl Canvas {
         let display = full * (self.scale / self.dpi);
         let rect = Rect::from_center_size(view.bounds.center() + self.pan, display);
         let painter = painter.with_clip_rect(view.bounds.intersect(rect));
-        if let Some(id) = self.direct {
-            painter.image(id, rect, UV, Color32::WHITE);
-        } else if let Some(base) = &self.overview {
-            painter.image(base.id(), rect, UV, Color32::WHITE);
+        if let Some(id) = self
+            .direct
+            .or_else(|| self.overview.as_ref().map(TextureHandle::id))
+        {
+            if let Some((frame, source)) = self.crop_preview {
+                let mut mesh = egui::Mesh::with_texture(id);
+                mesh.add_rect_with_uv(rect, UV, Color32::WHITE);
+                for vertex in &mut mesh.vertices {
+                    let [x, y] = frame.output_to_source([vertex.uv.x as f64, vertex.uv.y as f64]);
+                    vertex.uv = egui::pos2(
+                        (x / source.width as f64) as f32,
+                        (y / source.height as f64) as f32,
+                    );
+                }
+                painter.add(mesh);
+            } else {
+                painter.image(id, rect, UV, Color32::WHITE);
+            }
         }
         let tile = self
             .direct_tile

@@ -169,7 +169,7 @@ impl Session {
             files.push(FilePin::capture(&pm_ai::session::ensure_ort_library_file()?)?);
         }
         if let Some(dir) = self.config.retouch_models_dir.as_deref() {
-            let strengths = retouch::degrees_with_dir(params, Some(dir));
+            let strengths = retouch::released_degrees(params, Some(dir));
             for (i, degree) in strengths.iter().enumerate() {
                 if *degree == 0.0 { continue; }
                 let paths = pm_ai::model_paths::resolve_retouch_paths(dir, retouch::STAGE_SPECS[i].preset.key());

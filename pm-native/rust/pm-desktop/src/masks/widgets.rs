@@ -2,18 +2,23 @@ use crate::{icons, style::ACCENT};
 use egui::{self, vec2, Align2, Color32, FontId, Rect, Response, Sense, StrokeKind, Ui, Vec2};
 use std::sync::Arc;
 
-pub(super) const STAGE: Color32 = Color32::from_rgb(18, 18, 20);
-pub(super) const CARD: Color32 = Color32::from_rgb(20, 20, 22);
-pub(super) const PANEL: Color32 = Color32::from_rgb(26, 26, 29);
-pub(super) const RAISED: Color32 = Color32::from_rgb(34, 34, 40);
-pub(super) const HOVER: Color32 = Color32::from_rgb(44, 44, 52);
-pub(super) const BORDER: Color32 = Color32::from_rgb(38, 38, 44);
-pub(super) const STRONG: Color32 = Color32::from_rgb(50, 50, 58);
-pub(super) const TEXT: Color32 = Color32::from_rgb(236, 236, 239);
-pub(super) const SECOND: Color32 = Color32::from_rgb(180, 180, 192);
-pub(super) const DIM: Color32 = Color32::from_rgb(142, 142, 152);
-pub(super) const MUTED: Color32 = Color32::from_rgb(118, 118, 130);
-pub(super) const SOFT: Color32 = Color32::from_rgb(45, 24, 32);
+pub(super) use crate::library::widgets::Palette;
+
+pub(super) fn caption(palette: Palette) -> Color32 {
+    if palette.light {
+        palette.subtle
+    } else {
+        palette.muted
+    }
+}
+
+pub(super) fn accent_text(palette: Palette) -> Color32 {
+    if palette.light {
+        palette.warning
+    } else {
+        ACCENT
+    }
+}
 
 pub(super) fn row(ui: &mut Ui, h: f32) -> Rect {
     ui.allocate_space(vec2(ui.available_width(), h)).1
@@ -37,7 +42,7 @@ pub(super) fn hint(ui: &mut Ui, text: &str) {
             egui::RichText::new(text)
                 .size(11.)
                 .line_height(Some(18.))
-                .color(SECOND),
+                .color(Palette::get(ui.ctx()).secondary),
         )
         .wrap(),
     );
@@ -45,7 +50,7 @@ pub(super) fn hint(ui: &mut Ui, text: &str) {
 
 pub(super) fn line(ui: &mut Ui) {
     let r = row(ui, 1.);
-    ui.painter().rect_filled(r, 0, BORDER);
+    ui.painter().rect_filled(r, 0, Palette::get(ui.ctx()).line);
 }
 
 pub(super) fn cell(r: Rect, col: usize, n: usize) -> Rect {
@@ -83,15 +88,16 @@ pub(super) fn icon(ui: &Ui, r: Rect, glyph: &str, size: f32, color: Color32) {
 }
 
 pub(super) fn action(ui: &mut Ui, r: Rect, glyph: &str, tip: &str) -> Response {
+    let palette = Palette::get(ui.ctx());
     let response = hit(ui, r);
-    let hover = response.hovered();
+    let hover = response.hovered() || response.has_focus();
     if hover {
-        ui.painter().rect_filled(r, 4, HOVER);
+        ui.painter().rect_filled(r, 4, palette.hover);
     }
     let color = match (hover, glyph) {
-        (true, "minus" | "trash-2" | "rotate-ccw") | (_, "check") => ACCENT,
-        (true, _) => TEXT,
-        _ => SECOND,
+        (true, "minus" | "trash-2" | "rotate-ccw") | (_, "check") => accent_text(palette),
+        (true, _) => palette.text,
+        _ => palette.secondary,
     };
     icon(
         ui,
@@ -104,13 +110,18 @@ pub(super) fn action(ui: &mut Ui, r: Rect, glyph: &str, tip: &str) -> Response {
 }
 
 pub(super) fn link(ui: &mut Ui, r: Rect, text: &str) -> bool {
+    let palette = Palette::get(ui.ctx());
     let response = hit(ui, r);
     ui.painter().text(
         r.right_center(),
         Align2::RIGHT_CENTER,
         text,
         FontId::proportional(10.),
-        if response.hovered() { ACCENT } else { DIM },
+        if response.hovered() || response.has_focus() {
+            accent_text(palette)
+        } else {
+            palette.subtle
+        },
     );
     response.clicked()
 }
@@ -143,16 +154,41 @@ pub(super) fn button_galley(
     galley: Arc<egui::Galley>,
     style: Button,
 ) -> Response {
+    let palette = Palette::get(ui.ctx());
     let response = hit(ui, r);
-    let hover = response.hovered();
+    let hover = response.hovered() || response.has_focus();
+    let text = if hover {
+        palette.text
+    } else {
+        palette.secondary
+    };
     let (bg, border, fg) = match style {
-        Button::Plain => (PANEL, BORDER, if hover { TEXT } else { SECOND }),
-        Button::Layer => (CARD, BORDER, if hover { TEXT } else { SECOND }),
-        Button::Selected => (SOFT, ACCENT, ACCENT),
-        Button::Solid => (ACCENT, ACCENT, Color32::WHITE),
-        Button::New => (if hover { HOVER } else { RAISED }, STRONG, TEXT),
-        Button::Tab => (STAGE, STAGE, if hover { TEXT } else { DIM }),
-        Button::ActiveTab => (RAISED, RAISED, TEXT),
+        Button::Plain | Button::Layer if palette.light && hover => {
+            (palette.raised, palette.strong, text)
+        }
+        Button::Plain => (palette.panel, palette.line, text),
+        Button::Layer => (palette.inset, palette.line, text),
+        Button::Selected => (ui.visuals().selection.bg_fill, ACCENT, accent_text(palette)),
+        Button::Solid => {
+            let fill = if palette.light {
+                palette.accent_hover
+            } else {
+                ACCENT
+            };
+            (fill, fill, Color32::WHITE)
+        }
+        Button::New => (
+            if hover { palette.hover } else { palette.raised },
+            palette.strong,
+            palette.text,
+        ),
+        Button::Tab => (
+            palette.stage,
+            palette.stage,
+            if hover { palette.text } else { palette.subtle },
+        ),
+        Button::ActiveTab if palette.light => (palette.panel, palette.panel, palette.text),
+        Button::ActiveTab => (palette.raised, palette.raised, palette.text),
     };
     let p = ui.painter_at(r);
     p.rect(
@@ -175,7 +211,11 @@ pub(super) fn button_galley(
             &p,
             Rect::from_center_size(center, Vec2::splat(size)),
             glyph,
-            if glyph == "plus" { ACCENT } else { fg },
+            if glyph == "plus" {
+                accent_text(palette)
+            } else {
+                fg
+            },
         );
     }
     p.galley(
@@ -187,9 +227,10 @@ pub(super) fn button_galley(
 }
 
 pub(super) fn tabs(ui: &mut Ui, labels: [&str; 3], selected: usize) -> usize {
+    let palette = Palette::get(ui.ctx());
     let r = row(ui, 30.);
     ui.painter()
-        .rect(r, 4, STAGE, (1., BORDER), StrokeKind::Inside);
+        .rect(r, 4, palette.stage, (1., palette.line), StrokeKind::Inside);
     let mut next = selected;
     for (i, text) in labels.into_iter().enumerate() {
         let style = if i == selected {
@@ -215,18 +256,34 @@ pub(super) fn percent(ui: &mut Ui, title: &str, v: &mut f32, min: f32, default: 
 }
 
 pub(super) fn invert(ui: &mut Ui, value: &mut bool) -> bool {
+    let palette = Palette::get(ui.ctx());
     let r = row(ui, 28.);
     let response = hit(ui, r);
     if response.clicked() {
         *value = !*value;
     }
-    label(ui, r, "反相蒙版", 11., SECOND);
+    label(ui, r, "反相蒙版", 11., palette.secondary);
     let track = Rect::from_center_size(r.right_center() - vec2(14., 0.), vec2(28., 14.));
     ui.painter().rect(
         track,
         7,
-        if *value { ACCENT } else { HOVER },
-        (1., if *value { ACCENT } else { STRONG }),
+        if *value {
+            ACCENT
+        } else if palette.light {
+            palette.strong
+        } else {
+            palette.hover
+        },
+        (
+            1.,
+            if response.has_focus() || (palette.light && response.hovered()) {
+                palette.text
+            } else if *value {
+                ACCENT
+            } else {
+                palette.strong
+            },
+        ),
         StrokeKind::Inside,
     );
     ui.painter().circle_filled(

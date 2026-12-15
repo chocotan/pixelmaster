@@ -1,12 +1,401 @@
 {
  "schemaVersion": 1,
- "reviewedAt": "2026-12-02",
+ "reviewedAt": "2026-12-15",
  "policy": {
   "productionApproval": "基础模型使用 models 中的 artifact 和 compliance，精修按预设在 retouchReleases 登记 model、reportFilename 和 report。发布前核对分发许可、文件大小和 SHA-256。仅供开发的模型不随安装包分发。",
   "developmentApproval": "第三方开源预训练模型严格遵循各自上游原始开源协议与权重条款。",
   "integrity": "运行时在创建 ONNX Session 前校验文件大小和 SHA-256；下载使用临时文件，校验通过后原子替换。"
  },
- "retouchReleases": {},
+ "analysisVersions": {
+  "face_parsing_segnext22": [
+   {
+    "id": "face-parsing-segnext22-protected",
+    "filename": "face_parsing_segnext22.onnx",
+    "task": "自训练 SegNeXt 22 类高分辨率面部语义解析",
+    "required": true,
+    "source": {
+     "project": "PixelMaster FaceParsing-SegNeXt (基于开源 SegNeXt)",
+     "revision": "v1",
+     "url": "https://huggingface.co/chocotan2026/pixelmaster/resolve/main/models/custom/face_parsing_segnext22.onnx",
+     "upstream": "https://github.com/Visual-Attention-Network/SegNeXt"
+    },
+    "artifact": {
+     "bytes": 55887808,
+     "sha256": "9573db10bfb82aa998a2fcc5409b7c669f3654d48b3f04f6d99e9a71ba158ae6"
+    },
+    "compliance": {
+     "codeLicense": "Apache-2.0",
+     "modelLicense": "GPL-3.0 (训练数据遵循 CelebAMask-HQ 非商业研究条款)",
+     "trainingData": "CelebAMask-HQ 22 类扩展",
+     "trainingDataLicense": "CelebA/CelebAMask-HQ 仅限非商业研究",
+     "commercialUse": "review_required",
+     "redistribution": "review_required",
+     "approval": "development_only",
+     "evidenceUrls": [
+      "https://github.com/Visual-Attention-Network/SegNeXt",
+      "https://mmlab.ie.cuhk.edu.hk/projects/CelebA/CelebAMask_HQ.html"
+     ],
+     "notes": "固定输入 NCHW RGB 512x512，输出 22 类面部保护 logits。原图 checkpoint-c56bcfd70876c257-state-dict-f0161264f47ed495-fp16fold，image→logits，含无种子 Hamburger 初始基。"
+    }
+   },
+   {
+    "id": "face-parsing-segnext22-protected",
+    "filename": "face_parsing_segnext22_det_v2.onnx",
+    "task": "自训练 SegNeXt 22 类高分辨率面部语义解析",
+    "required": true,
+    "source": {
+     "project": "PixelMaster FaceParsing-SegNeXt",
+     "revision": "det-v2",
+     "url": "repo:ml/exports/custom/face_parsing_segnext22_det_v2.onnx",
+     "upstream": "https://github.com/Visual-Attention-Network/SegNeXt"
+    },
+    "artifact": {
+     "bytes": 55920525,
+     "sha256": "7a62820f801b8a246f0ca6dc476f3911f31ff247b5caf5275ad33e0bd3e6e63b"
+    },
+    "compliance": {
+     "codeLicense": "Apache-2.0",
+     "modelLicense": "GPL-3.0 (训练数据遵循 CelebAMask-HQ 非商业研究条款)",
+     "trainingData": "CelebAMask-HQ 22 类扩展",
+     "trainingDataLicense": "CelebA/CelebAMask-HQ 仅限非商业研究",
+     "commercialUse": "review_required",
+     "redistribution": "review_required",
+     "approval": "development_only",
+     "evidenceUrls": [
+      "https://github.com/Visual-Attention-Network/SegNeXt",
+      "https://mmlab.ie.cuhk.edu.hk/projects/CelebA/CelebAMask_HQ.html"
+     ],
+     "notes": "固定输入 NCHW RGB 512x512，输出 22 类面部保护 logits。本地从 SHA-256 9573db10bfb82aa998a2fcc5409b7c669f3654d48b3f04f6d99e9a71ba158ae6 重导出。以 ml/scripts/export_face_parsing_segnext22_deterministic.py 固定 FP32 Hamburger 初始基，PCG64 种子 20261215，保留原 L2 归一化。输入 input [1,3,512,512]，输出 output [1,22,512,512]，均为 float32。"
+    }
+   }
+  ]
+ },
+ "retouchReleases": {
+  "blemish": {
+   "model": {
+    "id": "blemish",
+    "filename": "blemish.onnx",
+    "task": "祛痘祛斑",
+    "required": false,
+    "source": {
+     "project": "PixelMaster Retouch",
+     "revision": "phase1-7a473132940fdcb8",
+     "url": "repo:ml/exports/retouch/blemish.onnx",
+     "upstream": "repo:ml/models/blemish/README.md"
+    },
+    "artifact": {
+     "bytes": 8820884,
+     "sha256": "7a473132940fdcb8bfcb8a480fd1f55b76773502a1ea94f591bd3ecd3e89d4a3"
+    },
+    "compliance": {
+     "codeLicense": "GPL-3.0-or-later (PixelMaster source)",
+     "modelLicense": "PixelMaster custom model",
+     "trainingData": "本地人像精修配对数据，见 ml/models/blemish/README.md",
+     "trainingDataLicense": "按各原始数据和配对目标的授权使用，不随模型分发",
+     "commercialUse": "allowed",
+     "redistribution": "allowed",
+     "approval": "approved",
+     "evidenceUrls": [
+      "repo:ml/models/blemish/README.md"
+     ],
+     "notes": "本地自研权重，按 Phase 1 方案登记。此记录不授权分发训练数据或第三方分析模型。"
+    }
+   },
+   "reportFilename": "blemish.onnx.export.json",
+   "report": {
+    "bytes": 2416,
+    "sha256": "3f68ebd7619ff9e5e9d7ec424ef5b5e5329956d7e510d9385f8e6bcc612bfd79"
+   }
+  },
+  "textured": {
+   "model": {
+    "id": "textured",
+    "filename": "textured.onnx",
+    "task": "质感磨皮",
+    "required": false,
+    "source": {
+     "project": "PixelMaster Retouch",
+     "revision": "phase1-7c733510531cabed",
+     "url": "repo:ml/exports/retouch/textured.onnx",
+     "upstream": "repo:ml/models/textured/README.md"
+    },
+    "artifact": {
+     "bytes": 4944347,
+     "sha256": "7c733510531cabed1a449d02618cb62b8de10a15426a17c23bdb226703a05ff8"
+    },
+    "compliance": {
+     "codeLicense": "GPL-3.0-or-later (PixelMaster source)",
+     "modelLicense": "PixelMaster custom model",
+     "trainingData": "本地人像精修配对数据，见 ml/models/textured/README.md",
+     "trainingDataLicense": "按各原始数据和配对目标的授权使用，不随模型分发",
+     "commercialUse": "allowed",
+     "redistribution": "allowed",
+     "approval": "approved",
+     "evidenceUrls": [
+      "repo:ml/models/textured/README.md"
+     ],
+     "notes": "本地自研权重，按 Phase 1 方案登记。此记录不授权分发训练数据或第三方分析模型。"
+    }
+   },
+   "reportFilename": "textured.onnx.export.json",
+   "report": {
+    "bytes": 210643,
+    "sha256": "7ab1ddb6fc0f1a7ce10f0148481150083fdcffe1cef90c86cacd56194026f72e"
+   }
+  },
+  "neutral_gray": {
+   "model": {
+    "id": "neutral_gray",
+    "filename": "neutral_gray.onnx",
+    "task": "中性灰磨皮",
+    "required": false,
+    "source": {
+     "project": "PixelMaster Retouch",
+     "revision": "phase1-eb3a6170e17da6e6",
+     "url": "repo:ml/exports/retouch/neutral_gray.onnx",
+     "upstream": "repo:ml/models/neutral_gray/README.md"
+    },
+    "artifact": {
+     "bytes": 4944347,
+     "sha256": "eb3a6170e17da6e64700a752e80cc25e597c1c4324d7c7e9642d343e07e82a5e"
+    },
+    "compliance": {
+     "codeLicense": "GPL-3.0-or-later (PixelMaster source)",
+     "modelLicense": "PixelMaster custom model",
+     "trainingData": "本地人像精修配对数据，见 ml/models/neutral_gray/README.md",
+     "trainingDataLicense": "按各原始数据和配对目标的授权使用，不随模型分发",
+     "commercialUse": "allowed",
+     "redistribution": "allowed",
+     "approval": "approved",
+     "evidenceUrls": [
+      "repo:ml/models/neutral_gray/README.md"
+     ],
+     "notes": "本地自研权重，按 Phase 1 方案登记。此记录不授权分发训练数据或第三方分析模型。"
+    }
+   },
+   "reportFilename": "neutral_gray.onnx.export.json",
+   "report": {
+    "bytes": 210665,
+    "sha256": "7aab1f8b8c7f2511f1cceef1aec9aa681b926c45b6db4e994d84c5467df8a9a5"
+   }
+  },
+  "face_skin_unify": {
+   "model": {
+    "id": "face_skin_unify",
+    "filename": "face_skin_unify.onnx",
+    "task": "肤色统一",
+    "required": false,
+    "source": {
+     "project": "PixelMaster Retouch",
+     "revision": "phase1-d79a3686c607d621",
+     "url": "repo:ml/exports/retouch/face_skin_unify.onnx",
+     "upstream": "repo:ml/models/face_skin_unify/README.md"
+    },
+    "artifact": {
+     "bytes": 4944347,
+     "sha256": "d79a3686c607d62144c213b8a066e0f97bcc1a4780a70bd1b6f61641a3af770f"
+    },
+    "compliance": {
+     "codeLicense": "GPL-3.0-or-later (PixelMaster source)",
+     "modelLicense": "PixelMaster custom model",
+     "trainingData": "本地人像精修配对数据，见 ml/models/face_skin_unify/README.md",
+     "trainingDataLicense": "按各原始数据和配对目标的授权使用，不随模型分发",
+     "commercialUse": "allowed",
+     "redistribution": "allowed",
+     "approval": "approved",
+     "evidenceUrls": [
+      "repo:ml/models/face_skin_unify/README.md"
+     ],
+     "notes": "本地自研权重，按 Phase 1 方案登记。此记录不授权分发训练数据或第三方分析模型。"
+    }
+   },
+   "reportFilename": "face_skin_unify.onnx.export.json",
+   "report": {
+    "bytes": 572365,
+    "sha256": "5bb00c321d51325c487f2732dd45cb9b44ee9e5f286060f7022548e7b45788ad"
+   }
+  },
+  "qyg": {
+   "model": {
+    "id": "qyg",
+    "filename": "qyg.onnx",
+    "task": "面部去油光",
+    "required": false,
+    "source": {
+     "project": "PixelMaster Retouch",
+     "revision": "phase1-5de53601f39b4304",
+     "url": "repo:ml/exports/retouch/qyg.onnx",
+     "upstream": "repo:ml/models/qyg/README.md"
+    },
+    "artifact": {
+     "bytes": 8820884,
+     "sha256": "5de53601f39b4304f3d438eae7fafaab19830c1f0484bbe0fb11d4a97e97eb4b"
+    },
+    "compliance": {
+     "codeLicense": "GPL-3.0-or-later (PixelMaster source)",
+     "modelLicense": "PixelMaster custom model",
+     "trainingData": "本地人像精修配对数据，见 ml/models/qyg/README.md",
+     "trainingDataLicense": "按各原始数据和配对目标的授权使用，不随模型分发",
+     "commercialUse": "allowed",
+     "redistribution": "allowed",
+     "approval": "approved",
+     "evidenceUrls": [
+      "repo:ml/models/qyg/README.md"
+     ],
+     "notes": "本地自研权重，按 Phase 1 方案登记。此记录不授权分发训练数据或第三方分析模型。"
+    }
+   },
+   "reportFilename": "qyg.onnx.export.json",
+   "report": {
+    "bytes": 2399,
+    "sha256": "424b2c9436ce8770da603495b3589c215a1f0ae5a7e1a3509f34a918e7f88850"
+   }
+  },
+  "hyq": {
+   "model": {
+    "id": "hyq",
+    "filename": "hyq.onnx",
+    "task": "祛黑眼圈",
+    "required": false,
+    "source": {
+     "project": "PixelMaster Retouch",
+     "revision": "phase1-933524524212dfe1",
+     "url": "repo:ml/exports/retouch/hyq.onnx",
+     "upstream": "repo:ml/models/hyq/README.md"
+    },
+    "artifact": {
+     "bytes": 8820884,
+     "sha256": "933524524212dfe188b69484082629a7b97984044f58d202cf216f5e484a958c"
+    },
+    "compliance": {
+     "codeLicense": "GPL-3.0-or-later (PixelMaster source)",
+     "modelLicense": "PixelMaster custom model",
+     "trainingData": "本地人像精修配对数据，见 ml/models/hyq/README.md",
+     "trainingDataLicense": "按各原始数据和配对目标的授权使用，不随模型分发",
+     "commercialUse": "allowed",
+     "redistribution": "allowed",
+     "approval": "approved",
+     "evidenceUrls": [
+      "repo:ml/models/hyq/README.md"
+     ],
+     "notes": "本地自研权重，按 Phase 1 方案登记。此记录不授权分发训练数据或第三方分析模型。"
+    }
+   },
+   "reportFilename": "hyq.onnx.export.json",
+   "report": {
+    "bytes": 2303,
+    "sha256": "97c3f1c355c02ccab02f796d1289299e12f659a20095b3e79098f5f4f8c09696"
+   }
+  },
+  "qyd": {
+   "model": {
+    "id": "qyd",
+    "filename": "qyd.onnx",
+    "task": "祛眼袋",
+    "required": false,
+    "source": {
+     "project": "PixelMaster Retouch",
+     "revision": "phase1-761ffe046f7aa351",
+     "url": "repo:ml/exports/retouch/qyd.onnx",
+     "upstream": "repo:ml/models/qyd/README.md"
+    },
+    "artifact": {
+     "bytes": 5683160,
+     "sha256": "761ffe046f7aa351d074acd4b9f05749ea59b0b957f32d23e5381cbb7adf1a93"
+    },
+    "compliance": {
+     "codeLicense": "GPL-3.0-or-later (PixelMaster source)",
+     "modelLicense": "PixelMaster custom model",
+     "trainingData": "本地人像精修配对数据，见 ml/models/qyd/README.md",
+     "trainingDataLicense": "按各原始数据和配对目标的授权使用，不随模型分发",
+     "commercialUse": "allowed",
+     "redistribution": "allowed",
+     "approval": "approved",
+     "evidenceUrls": [
+      "repo:ml/models/qyd/README.md"
+     ],
+     "notes": "本地自研权重，按 Phase 1 方案登记。此记录不授权分发训练数据或第三方分析模型。"
+    }
+   },
+   "reportFilename": "qyd.onnx.export.json",
+   "report": {
+    "bytes": 2371,
+    "sha256": "1ee87a735cf83d966ec1de4df6e24a1fa8124826244a269da561ee9322b15ed9"
+   }
+  },
+  "eye_hxs": {
+   "model": {
+    "id": "eye_hxs",
+    "filename": "eye_hxs.onnx",
+    "task": "祛眼红血丝",
+    "required": false,
+    "source": {
+     "project": "PixelMaster Retouch",
+     "revision": "phase1-dd3e01b9f7e859b4",
+     "url": "repo:ml/exports/retouch/eye_hxs.onnx",
+     "upstream": "repo:ml/models/eye_hxs/README.md"
+    },
+    "artifact": {
+     "bytes": 6323946,
+     "sha256": "dd3e01b9f7e859b405430acf2ec354e852abfb29148df99168db5fe3bba8bcb9"
+    },
+    "compliance": {
+     "codeLicense": "GPL-3.0-or-later (PixelMaster source)",
+     "modelLicense": "PixelMaster custom model",
+     "trainingData": "本地人像精修配对数据，见 ml/models/eye_hxs/README.md",
+     "trainingDataLicense": "按各原始数据和配对目标的授权使用，不随模型分发",
+     "commercialUse": "allowed",
+     "redistribution": "allowed",
+     "approval": "approved",
+     "evidenceUrls": [
+      "repo:ml/models/eye_hxs/README.md"
+     ],
+     "notes": "本地自研权重，按 Phase 1 方案登记。此记录不授权分发训练数据或第三方分析模型。"
+    }
+   },
+   "reportFilename": "eye_hxs.onnx.export.json",
+   "report": {
+    "bytes": 1650,
+    "sha256": "a9c215ec5f40b05582ae5008ead5ed8c3753672e443f3ccf75abc73ee75f4fa1"
+   }
+  },
+  "qsf": {
+   "model": {
+    "id": "qsf",
+    "filename": "qsf.onnx",
+    "task": "去碎发",
+    "required": false,
+    "source": {
+     "project": "PixelMaster Retouch",
+     "revision": "phase1-f143e750f2a6671c",
+     "url": "repo:ml/exports/retouch/qsf.onnx",
+     "upstream": "repo:ml/models/qsf/README.md"
+    },
+    "artifact": {
+     "bytes": 6325470,
+     "sha256": "f143e750f2a6671c86d4186f877fd68e67548f2d45e2fbd75840886e9f3043a5"
+    },
+    "compliance": {
+     "codeLicense": "GPL-3.0-or-later (PixelMaster source)",
+     "modelLicense": "PixelMaster custom model",
+     "trainingData": "本地人像精修配对数据，见 ml/models/qsf/README.md",
+     "trainingDataLicense": "按各原始数据和配对目标的授权使用，不随模型分发",
+     "commercialUse": "allowed",
+     "redistribution": "allowed",
+     "approval": "approved",
+     "evidenceUrls": [
+      "repo:ml/models/qsf/README.md"
+     ],
+     "notes": "本地自研权重，按 Phase 1 方案登记。此记录不授权分发训练数据或第三方分析模型。"
+    }
+   },
+   "reportFilename": "qsf.onnx.export.json",
+   "report": {
+    "bytes": 2733,
+    "sha256": "93d241d1ca16fa5a8ec462fe3819622e127118eddfe5004df53f8d575ce481f7"
+   }
+  }
+ },
  "models": [
   {
    "id": "rawnind-utnet2-bayer",
@@ -159,36 +548,36 @@
    }
   },
   {
-   "id": "body-parsing-lite-v3",
-   "filename": "body_parsing_lite_v3.onnx",
-   "task": "ConvNeXt-Pico 轻量化 29 类人体语义与 4 任务修图蒙版（37MB FP32 letterbox）",
+   "id": "body-parsing-v5-base",
+   "filename": "body_parsing_v5_base.onnx",
+   "task": "DINOv2-B/DPT v5 29类人体语义与4任务修图蒙版（FP32 letterbox）",
    "required": true,
    "source": {
-    "project": "PixelMaster body-parsing-lite-v3 research candidate",
-    "revision": "9315281d06cce647cb979c70a2d6d3e78d426105",
-    "url": "https://huggingface.co/chocotan2026/pixelmaster/resolve/9315281d06cce647cb979c70a2d6d3e78d426105/models/custom/body_parsing_lite_v3.onnx",
-    "upstream": "https://github.com/huggingface/pytorch-image-models"
+    "project": "PixelMaster body-parsing-v5 D3 research candidate",
+    "revision": "5ec2f9c508ed427a9ef69ee054bff7b4467d8df0",
+    "url": "https://huggingface.co/chocotan2026/pixelmaster/resolve/5ec2f9c508ed427a9ef69ee054bff7b4467d8df0/models/custom/body_parsing_v5_base.onnx",
+    "upstream": "https://github.com/facebookresearch/dinov2"
    },
    "artifact": {
-    "bytes": 36997806,
-    "sha256": "c9ef962a53081393f73e6eec6120669463e9d1b731b537477f1a402eab4e3901"
+    "bytes": 368700162,
+    "sha256": "120acd761243197122e0d6f5f6440fddd10420285843d48a27f018dd61b2cad9"
    },
    "compliance": {
-    "codeLicense": "GPL-3.0-or-later; timm ConvNeXt-Pico Apache-2.0",
+    "codeLicense": "GPL-3.0-or-later; DINOv2 backbone Apache-2.0",
     "modelLicense": "Research candidate; underlying dataset and teacher terms apply",
-    "trainingData": "PPR10K、CRHD-3K、EasyPortrait、ATR、CIHP、LIP、CelebAMask-HQ、FiveK、本地 RAW、v4 回放及 v5 教师蒸馏监督",
-    "trainingDataLicense": "各样本来源及教师模型条款待核验，训练清单限定研究用途，G2/G3/G4 待验收",
+    "trainingData": "9471准备样本（9013训练）：PPR10K、CRHD-3K、EasyPortrait、ATR、CIHP、LIP、CelebAMask-HQ及少量FiveK/本地RAW",
+    "trainingDataLicense": "各发布方条款；未声明独立商用或数据再分发许可",
     "commercialUse": "blocked",
     "redistribution": "review_required",
     "approval": "development_only",
     "evidenceUrls": [
-     "https://github.com/huggingface/pytorch-image-models",
+     "https://github.com/facebookresearch/dinov2",
      "https://github.com/csjliang/PPR10K",
      "https://github.com/hukenovs/easyportrait",
      "https://github.com/switchablenorms/CelebAMask-HQ",
      "https://data.csail.mit.edu/graphics/fivek/"
     ],
-    "notes": "本摘要对应的 ONNX 与 lite_v3_20261214_5090_01/onnx_fp32_02/export.json 均为 research_candidate=true、deployment_allowed=false，导出状态 FAIL_PARITY，未通过未融合严格一致性检查，禁止分发。轻量化人体解析（37.00MB FP32，单文件无外置权重）。固定 RGB NCHW [1,3,512,384] 等比 letterbox，输出 semantic_logits [1,29,256,192] 与 task_logits [1,4,256,192]，内嵌 Platt 校准与合同元数据，CUDA 禁用 TF32。LIP-128 基准：校准四任务均值 IoU 74.67%（对比 Sapiens2-1B 76.47%、v5 352MB 77.64%）；推理耗时 RTX 5090 5.73ms、RTX A4000 11.45ms、CPU 6T 46.89ms（较 v5 352MB 提速 7.5x–26.9x）。"
+    "notes": "研究接入（368.70MB FP32，单文件无外置权重）。固定 RGB NCHW [1,3,1024,768] 等比 letterbox，输出 semantic_logits [1,29,512,384] 与 task_logits [1,4,512,384]，内嵌 Platt 校准与合同元数据；CUDA 禁用 TF32。LIP-128 基准：校准四任务均值 IoU 77.77%（BodySkin 70.58%、Clothes 82.85%、Hair 75.33%、Person 82.33%）。"
    }
   },
   {

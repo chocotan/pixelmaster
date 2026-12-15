@@ -1,4 +1,5 @@
 mod guides;
+mod radial;
 
 use super::{document, edit::save, Geometry, Masks, Operation, Tool};
 use anyhow::{ensure, Context, Result};
@@ -22,6 +23,11 @@ pub(super) enum Handle {
     Flip,
     Center,
     Radius(usize),
+    Rotate,
+    Scale,
+    Feather { outer: bool },
+    Interior,
+    Stroke,
 }
 
 pub(super) enum Drag {
@@ -104,11 +110,11 @@ impl View {
                 }
                 _ => {}
             },
-            Geometry::Radial { center, radii, .. } => match handle {
-                Handle::Center => *center = self.source(p)?,
-                Handle::Radius(axis) => radii[axis] = self.radius(axis, *center, self.source(p)?),
-                _ => {}
-            },
+            Geometry::Radial { .. } | Geometry::RotatedRadial { .. } => {
+                return radial::Radial::new(self, original)
+                    .context("未找到径向蒙版")?
+                    .moved(self, handle, origin, p);
+            }
             _ => {}
         }
         Ok(result)
@@ -229,6 +235,7 @@ impl Masks {
             let drag = self.drag.take();
             if drag.is_none() && self.pick.is_none() {
                 self.tool = Tool::None;
+                self.active_component = None;
             }
             self.cancel();
             ctx.request_repaint();
@@ -258,9 +265,47 @@ impl Masks {
             }
         }
         let mut hit = None;
-        for (index, component) in layer.components.iter().enumerate() {
-            if let Some(kind) = guides::handles(painter, &view, &component.geometry, hover) {
-                hit = Some((index, kind));
+        let mut priority = 0;
+        let handle_drag =
+            matches!(self.drag, Some(Drag::Handle { .. })) && !pressed && (down || released);
+        let pointer = if pressed {
+            origin.or(hover)
+        } else if self.drag.is_some() {
+            None
+        } else {
+            hover
+        };
+        let selected = self
+            .active_component
+            .filter(|&idx| idx < layer.components.len());
+        // Draw the active guide last. Only its controls win over another contour.
+        for index in (0..layer.components.len())
+            .filter(|idx| Some(*idx) != selected)
+            .chain(selected)
+        {
+            let component = &layer.components[index];
+            let active = selected == Some(index);
+            if active && handle_drag {
+                // Paint this guide from the current input below, not last frame's geometry.
+                continue;
+            }
+            if let Some(kind) = guides::handles(
+                painter,
+                &view,
+                &component.geometry,
+                pointer,
+                active,
+                self.tool,
+            ) {
+                let rank = match kind {
+                    Handle::Interior | Handle::Stroke => 1,
+                    Handle::Scale | Handle::Feather { .. } => 2,
+                    _ => 3,
+                };
+                if rank >= priority && !alt {
+                    hit = Some((index, kind));
+                    priority = rank;
+                }
             }
         }
         self.hovering_handle = hit.is_some();
@@ -274,12 +319,21 @@ impl Masks {
         if let Some(p) = hover {
             if let Some((_, handle)) = hit {
                 ctx.set_cursor_icon(match handle {
-                    Handle::Mid | Handle::Center => CursorIcon::Move,
-                    Handle::Flip => CursorIcon::PointingHand,
+                    Handle::Mid | Handle::Center | Handle::Interior => CursorIcon::Move,
+                    Handle::Flip | Handle::Stroke => CursorIcon::PointingHand,
                     _ => CursorIcon::Grab,
                 });
-                if handle == Handle::Flip {
-                    response.clone().on_hover_text("反转渐变方向");
+                if self.drag.is_none() {
+                    response.clone().on_hover_text(match handle {
+                        Handle::Flip => "反转渐变方向",
+                        Handle::Scale => "拖动中圈等比缩放",
+                        Handle::Radius(_) => "拖动调整单轴半径",
+                        Handle::Rotate => "拖动旋转径向渐变",
+                        Handle::Feather { .. } => "拖动虚线调节羽化",
+                        Handle::Stroke => "点击选中画笔，按 Delete 删除",
+                        Handle::Start | Handle::End => "拖动调整渐变方向和范围",
+                        _ => "拖动移动，按 Delete 删除选中组件",
+                    });
                 }
             } else if armed && self.pick.is_none() {
                 ctx.set_cursor_icon(if self.tool == Tool::Brush {
@@ -297,14 +351,18 @@ impl Masks {
             if let Some(p) = origin.or(pos).filter(|p| visible.contains(*p)) {
                 self.error = None;
                 if let Some((index, handle)) = hit {
-                    self.active_component = Some(index);
-                    let geometry = &mut layer.components[index].geometry;
-                    self.sync_from_geometry(geometry);
-                    if self.tool == Tool::None {
-                        if let Some(t) = Self::tool_for_geometry(geometry) {
-                            self.tool = t;
-                        }
+                    self.select_component(layer, index);
+                    ctx.request_repaint();
+                    if handle == Handle::Stroke {
+                        self.tool = Tool::None;
+                        return Ok(false);
                     }
+                    let handle = if handle == Handle::Interior {
+                        Handle::Center
+                    } else {
+                        handle
+                    };
+                    let geometry = &mut layer.components[index].geometry;
                     if handle == Handle::Flip {
                         *geometry = view.moved(geometry, handle, p, p)?;
                         save(photo, i, layer)?;
@@ -325,6 +383,7 @@ impl Masks {
                         )?);
                     }
                 } else if armed {
+                    self.active_component = None;
                     let live = (self.tool == Tool::Brush).then(|| {
                         guides::LiveStroke::new(ctx, visible, operation, p, radius, self.feather)
                     });
@@ -333,6 +392,8 @@ impl Masks {
                         operation,
                         live,
                     });
+                } else if self.active_component.take().is_some() {
+                    ctx.request_repaint();
                 }
             }
         }
@@ -367,18 +428,24 @@ impl Masks {
                         origin,
                     });
                 }
-                if c.geometry == next {
-                    return Ok(false);
+                let mut changed = c.geometry != next;
+                if changed {
+                    let previous = std::mem::replace(&mut c.geometry, next);
+                    if doc
+                        .validate_source(view.source.width, view.source.height)
+                        .is_ok()
+                    {
+                        save(photo, i, &doc.slots[i])?;
+                    } else {
+                        doc.slots[i].components[index].geometry = previous;
+                        changed = false;
+                    }
                 }
-                c.geometry = next;
-                if doc
-                    .validate_source(view.source.width, view.source.height)
-                    .is_err()
-                {
-                    return Ok(false);
+                if handle_drag {
+                    let geometry = &doc.slots[i].components[index].geometry;
+                    guides::handles(painter, &view, geometry, None, true, self.tool);
                 }
-                save(photo, i, &doc.slots[i])?;
-                Ok(true)
+                Ok(changed)
             }
             Drag::Draw {
                 mut points,
@@ -411,6 +478,10 @@ impl Masks {
                         operation,
                         live,
                     });
+                    return Ok(false);
+                }
+                if self.tool != Tool::Brush && points[0].distance(p) < 1. {
+                    ctx.request_repaint();
                     return Ok(false);
                 }
                 let geometry = self.geometry(&view, &points, p)?;

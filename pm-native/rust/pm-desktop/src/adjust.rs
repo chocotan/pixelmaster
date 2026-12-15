@@ -11,6 +11,7 @@ pub(crate) use color::hsl_channel;
 pub use curve::curves;
 pub use slider::slider;
 use slider::ResetSlider;
+pub(crate) use widgets::section_with_default;
 use widgets::*;
 
 // A group reset must not replace the rest of the recipe or create an empty history entry.
@@ -115,6 +116,7 @@ fn profile(ui: &mut Ui, photo: &mut PhotoEntry, info: &LoadedPhotoInfo) -> bool 
         "人像 (Portrait)",
         "单色 (Monochrome)",
     ];
+    let palette = Palette::get(ui.ctx());
     let make = info.camera_make.trim();
     let model = info.camera_model.trim();
     let camera = if make.is_empty() && model.is_empty() {
@@ -139,21 +141,23 @@ fn profile(ui: &mut Ui, photo: &mut PhotoEntry, info: &LoadedPhotoInfo) -> bool 
             Align2::LEFT_CENTER,
             "RAW / 相机配置文件",
             FontId::proportional(11.),
-            DIM,
+            palette.subtle,
         );
     } else {
-        let galley = ui
-            .painter()
-            .layout_no_wrap(camera.clone(), FontId::proportional(10.), LABEL);
+        let galley = ui.painter().layout_no_wrap(
+            camera.clone(),
+            FontId::proportional(10.),
+            palette.secondary,
+        );
         let badge = Rect::from_min_size(
             origin - vec2(0., 10.5),
             vec2((galley.size().x + 14.).min(rect.width() - 20.), 21.),
         );
-        box_fill(ui, badge, rgb(0x141416), BORDER);
+        box_fill(ui, badge, palette.inset, palette.line);
         ui.painter().with_clip_rect(badge).galley(
             origin + vec2(7., -galley.size().y * 0.5),
             galley,
-            LABEL,
+            palette.secondary,
         );
         ui.interact(badge, ui.id().with("camera"), egui::Sense::hover())
             .on_hover_text(camera);

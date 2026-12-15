@@ -15,10 +15,18 @@ pub(super) enum SyncScope {
     All,
 }
 
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub(super) enum InspectorTab {
+    #[default]
+    Adjust,
+    Beauty,
+    History,
+}
+
 #[derive(Default)]
 pub(super) struct Workspace {
     pub gallery: bool,
-    pub history: bool,
+    pub(super) inspector: InspectorTab,
     pub folded: bool,
     pub progress: bool,
     pub(super) preparation: super::preparation::Preparation,
@@ -61,7 +69,8 @@ impl Desktop {
         if let Some(tool) = self.editor.activity.manual() {
             self.manual_panel(ctx, tool);
         }
-        if self.editor.adjustment != Adjustment::Global
+        if self.workspace.inspector != InspectorTab::Adjust
+            || self.editor.adjustment != Adjustment::Global
             || self.editor.activity.manual().is_some()
             || ctx.input(|i| i.key_pressed(Key::Escape))
         {

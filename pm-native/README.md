@@ -50,7 +50,7 @@ pretrained/face/scrfd_2.5g_bnkps.onnx
 pretrained/face/landmark_2d106.onnx
 pretrained/face/yolov8n_pose.onnx
 custom/face_parsing_segnext22.onnx
-custom/body_parsing_lite_v3.onnx
+custom/body_parsing_v5_base.onnx
 onnxruntime-gpu/lib/libonnxruntime.so 及其配套动态库
 ```
 

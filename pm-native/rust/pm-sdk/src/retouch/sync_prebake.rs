@@ -4,7 +4,7 @@
 //! Never duplicates a manual slider whitelist; all stage/domain knowledge is derived
 //! directly from `registry::{STAGE_SPECS, EXEC_ORDER, stage_domains, COUNT}`.
 
-use super::params::degrees_with_dir;
+use super::params::released_degrees;
 use super::registry::{stage_domains, DomainMask, COUNT, EXEC_ORDER};
 use crate::{AdjustParams, Recipe};
 use pm_cache::sha256_bytes;
@@ -38,7 +38,7 @@ pub fn derive_sync_execution_plan(
     retouch_dir: Option<&Path>,
 ) -> SyncExecutionPlan {
     let p: &AdjustParams = &recipe.params;
-    let strengths = degrees_with_dir(p, retouch_dir);
+    let strengths = released_degrees(p, retouch_dir);
     let active_stage_count = EXEC_ORDER
         .iter()
         .filter(|&&idx| strengths[idx] != 0.0 && stage_domains(idx) != DomainMask::NONE)

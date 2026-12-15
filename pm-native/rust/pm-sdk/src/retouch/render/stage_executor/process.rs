@@ -75,6 +75,52 @@ pub(super) fn process_stage(
             _model: None,
         });
     }
+    use pm_render_contract::gpu_budget::GpuBudgetCoordinator;
+    let gpu = &runtime.gpu;
+    for attempt in 0..=1 {
+        let generation = gpu.device_generation();
+        let result = process_once(session, frame, stage, running, runtime, generation);
+        let lost = !runtime.cpu && (gpu.device_generation() != generation
+            || result.as_ref().is_err_and(|err| pm_ai::session::is_cuda_device_loss_message(&format!("{err:#}"))));
+        if !lost {
+            return result;
+        }
+        // Release the model mutex, slot lease and transfer/workspace before eviction.
+        let error = result.err();
+        if gpu.device_generation() == generation {
+            gpu.device_lost();
+        }
+        let evicted = session.retouch_pool.unload_stale_device_generation(gpu);
+        // Another worker can advance the generation while this request is cancelled.
+        // Drain stale slots but never report the cancellation as a terminal GPU fault.
+        let reason = match error {
+            Some(err) if err.is::<crate::SdkCancellation>() => return Err(err),
+            Some(err) => format!("{err:#}"),
+            None => "GPU generation changed during retouch".into(),
+        };
+        session.cancel.check()?;
+        let event = if attempt == 0 { "device_loss_recovery" } else { "device_loss_terminal" };
+        pm_ai::portrait_trace::event(event, || serde_json::json!({
+            "model": stage.spec.preset.key(), "phase": "retouch", "attempt": attempt + 1,
+            "old_generation": generation, "new_generation": gpu.device_generation(),
+            "evicted_stale_slots": evicted, "reason": reason,
+        }));
+        session.cancel.check()?;
+        if attempt == 1 {
+            bail!("device_loss_terminal: {}: {reason}", stage.spec.preset.key());
+        }
+    }
+    unreachable!()
+}
+
+fn process_once(
+    session: &mut Session,
+    frame: &FrameExchange<'_>,
+    stage: &StageExchange,
+    running: &mut RunningInput,
+    runtime: &ModelRuntime,
+    generation: u64,
+) -> Result<ProcessedStage> {
     let raw = StageCache::new(session).raw_wrinkle_prefix(frame, stage);
     let raw_hit = raw.is_some_and(|(_, hit)| hit);
     let acquired = if raw_hit {
@@ -110,6 +156,8 @@ pub(super) fn process_stage(
     });
     let started = Instant::now();
     let cache_before = session.cache_hub.request_cache_timings();
+    let arena_before = loaded.as_deref().and_then(Option::as_ref)
+        .and_then(RetouchEndpointModel::cuda_arena_stats);
     let inference_before = loaded
         .as_ref()
         .and_then(|g| g.as_ref())
@@ -164,6 +212,16 @@ pub(super) fn process_stage(
     } else {
         0.0
     };
+    if let (Some(acquired), Some(model)) = (acquired.as_ref(), loaded.as_deref().and_then(Option::as_ref)) {
+        if ort_ms > 0.0 {
+            // ORT is loaded lazily by the adapter. Revalidate the release after the
+            // first actual load as well as around construction of the pool slot.
+            let dir = frame.request.dir.context("retouch models directory unavailable")?;
+            pm_ai::model_paths::ModelCatalogSnapshot::capture_runtime()?
+                .verified_retouch_binding(dir, model.preset().key()).map_err(anyhow::Error::msg)?;
+            runtime.calibrate(generation, &acquired.key, model, arena_before);
+        }
+    }
     let cache_after = session.cache_hub.request_cache_timings();
     let cache_ms = (cache_after.key_build_ms - cache_before.key_build_ms)
         + (cache_after.restore_ms - cache_before.restore_ms)

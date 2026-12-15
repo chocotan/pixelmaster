@@ -693,7 +693,7 @@ impl GlobalGpuBudgetCoordinator {
         self.trace(st, "grant", || serde_json::json!({
             "id":id, "tier":tier.tier_name, "cap":tier.app_cap_bytes,
             "physical_free":sample.map(|s|s.free_bytes), "floor":tier.min_physical_free_bytes,
-            "consumer":request.consumer, "priority":request.priority, "slot":slot_binding,
+            "consumer":request.consumer, "priority":request.priority, "slot":slot_binding, "label":request.label,
             "resident":if request.adds_model_session {request.resident_bytes} else {0},
             "workspace":workspace_reserve, "estimated":request.verified_peak_workspace_bytes.is_none(),
             "transfer":transfer, "headroom":headroom
@@ -889,44 +889,60 @@ impl GpuBudgetCoordinator for GlobalGpuBudgetCoordinator {
     fn try_update_wgpu_pool_with_pending(
         &self, owner: &GpuOwnerFootprint, pending_bytes: Option<u64>,
     ) -> Result<(), String> {
-        let _gate = self.admission.lock().unwrap_or_else(|p| p.into_inner());
-        let mut st = self.state.lock().unwrap_or_else(|p| p.into_inner());
-        let before = st.owners.get(&owner.owner_id).map_or(0, GpuOwnerFootprint::total_bytes);
-        let after = owner.total_bytes();
-        let growth = after.saturating_sub(before);
-        let previous = st.pending_pools.get(&owner.owner_id).copied().unwrap_or(0);
-        let pending = pending_bytes.unwrap_or_else(|| {
-            previous.saturating_sub(before.saturating_sub(after)).saturating_add(growth)
-        });
-        if pending > after || pending > previous.saturating_add(growth) {
-            return Err("invalid pending GPU pool bytes".into());
-        }
-        let mut sample = None;
-        if growth > 0 {
-            drop(st);
-            let (tier, physical) = self.resolved_tier();
-            sample = physical;
-            st = self.state.lock().unwrap_or_else(|p| p.into_inner());
-            self.prewarm_epoch.fetch_add(1, Ordering::AcqRel);
-            // Rebinding charges all live bytes to the cap, but residency is already in the sample.
-            if let Err(reason) = st.check_growth(growth, pending.saturating_sub(previous), &tier, sample, 0) {
-                self.pressure_active.store(true, Ordering::Release);
-                self.speculative_paused.store(true, Ordering::Release);
-                self.trace(&st, "pool_deny", || serde_json::json!({"owner":owner.owner_id,
-                    "requested":growth,"reason":reason}));
-                return Err(reason);
+        // Composition can grow after all inference leases are released. Recheck
+        // the full ledger after each successful eviction, outside both locks.
+        for round in 0..=16 {
+            let _gate = self.admission.lock().unwrap_or_else(|p| p.into_inner());
+            let mut st = self.state.lock().unwrap_or_else(|p| p.into_inner());
+            let before = st.owners.get(&owner.owner_id).map_or(0, GpuOwnerFootprint::total_bytes);
+            let after = owner.total_bytes();
+            let growth = after.saturating_sub(before);
+            let previous = st.pending_pools.get(&owner.owner_id).copied().unwrap_or(0);
+            let pending = pending_bytes.unwrap_or_else(|| {
+                previous.saturating_sub(before.saturating_sub(after)).saturating_add(growth)
+            });
+            if pending > after || pending > previous.saturating_add(growth) {
+                return Err("invalid pending GPU pool bytes".into());
             }
+            let mut sample = None;
+            if growth > 0 {
+                drop(st);
+                let (tier, physical) = self.resolved_tier();
+                sample = physical;
+                st = self.state.lock().unwrap_or_else(|p| p.into_inner());
+                self.prewarm_epoch.fetch_add(1, Ordering::AcqRel);
+                // Rebinding charges all live bytes to the cap, but residency is already in the sample.
+                if let Err(reason) = st.check_growth(growth, pending.saturating_sub(previous), &tier, sample, 0) {
+                    self.pressure_active.store(true, Ordering::Release);
+                    self.speculative_paused.store(true, Ordering::Release);
+                    self.trace(&st, "pool_deny", || serde_json::json!({"owner":owner.owner_id,
+                        "requested":growth,"reason":reason}));
+                    // Only model-pool callbacks are safe here. A generic hook might
+                    // re-enter the renderer while it is growing its own buffer pool.
+                    let reclaim: Vec<_> = st.reclaim_hooks.iter().filter(|h| {
+                        h.id.as_deref().is_some_and(|id| id.starts_with("retouch_model_pool:")
+                            || id.starts_with("analysis_model_pool:"))
+                    }).map(|h| h.hook.clone()).collect();
+                    drop(st);
+                    drop(_gate);
+                    if round < 16 && reclaim.iter().any(|hook| hook() > 0) {
+                        continue;
+                    }
+                    return Err(reason);
+                }
+            }
+            if pending == 0 {
+                st.pending_pools.remove(&owner.owner_id);
+            } else if pending != previous {
+                st.pending_pools.insert(owner.owner_id.clone(), pending);
+            }
+            st.owners.insert(owner.owner_id.clone(), owner.clone());
+            st.recompute_peaks(sample);
+            self.trace(&st, "pool", || serde_json::json!({"owner":owner,"before":before,
+                "after":after,"physical_free":sample.map(|s|s.free_bytes)}));
+            return Ok(());
         }
-        if pending == 0 {
-            st.pending_pools.remove(&owner.owner_id);
-        } else if pending != previous {
-            st.pending_pools.insert(owner.owner_id.clone(), pending);
-        }
-        st.owners.insert(owner.owner_id.clone(), owner.clone());
-        st.recompute_peaks(sample);
-        self.trace(&st, "pool", || serde_json::json!({"owner":owner,"before":before,
-            "after":after,"physical_free":sample.map(|s|s.free_bytes)}));
-        Ok(())
+        unreachable!()
     }
 
     fn confirm_wgpu_pool(&self, owner_id: &str) {

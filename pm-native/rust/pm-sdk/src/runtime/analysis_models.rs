@@ -216,7 +216,7 @@ impl SharedAnalysisModels {
 fn cuda_arena_limit(kind: AnalysisModelKind) -> usize {
     let mib = match kind {
         AnalysisModelKind::FaceParser => 1536,
-        AnalysisModelKind::BodyParser => 1024,
+        AnalysisModelKind::BodyParser => 2048,
         _ => 512,
     };
     mib * 1024 * 1024
@@ -268,7 +268,8 @@ fn workspace_shape_bound(kind: AnalysisModelKind) -> &'static str {
         Landmark | Landmark142 => "analysis-v1:1x3x192x192",
         LandmarkExt52 => "analysis-v1:1x3x128x128",
         Pose => "analysis-v1:1x3x640x640",
-        BodyParser | BodyShapingLocal => "analysis-v1:1x3x512x384",
+        BodyParser => "analysis-v1:1x3x1024x768",
+        BodyShapingLocal => "analysis-v1:1x3x512x384",
         FaceParser => "analysis-v1:1x3x512x512",
         FaceFlow => "analysis-v1:1x3x256x256",
         FaceSmoothFlow => "analysis-v1:1x4x256x256",
@@ -285,7 +286,7 @@ fn estimated_transfer_bytes(kind: AnalysisModelKind) -> u64 {
     match kind {
         Scrfd | Pose => 6 * MIB,
         Landmark | Landmark142 | LandmarkExt52 | BodyCondition => MIB,
-        BodyParser => 24 * MIB,
+        BodyParser => 48 * MIB,
         FaceParser => 24 * MIB,
         FaceFlow | FaceSmoothFlow => 2 * MIB,
         BodySlimFlow => 6 * MIB,

@@ -1,6 +1,6 @@
-use super::*;
+use super::{workspace::InspectorTab, *};
 use crate::{
-    adjust,
+    adjust, beauty,
     layout::{INSET, INSPECTOR, INSPECTOR_CONTENT, PANEL_FOOTER},
     library::widgets::Palette,
     masks::PanelAction,
@@ -12,6 +12,13 @@ use egui::{vec2, Align2, Color32, FontId, Rect, StrokeKind, Ui};
 impl Desktop {
     pub(super) fn inspector(&mut self, ctx: &egui::Context) {
         self.rail(ctx);
+        let tab = self.workspace.inspector;
+        if tab != InspectorTab::Beauty
+            || self.workspace.folded
+            || self.editor.activity.is_composing()
+        {
+            self.editor.close_beauty(ctx);
+        }
         if self.workspace.folded {
             return;
         }
@@ -31,10 +38,10 @@ impl Desktop {
             .show(ctx, |ui| {
                 let r = ui.max_rect();
                 line(ui, r.left_top(), r.left_bottom());
-                let head = if self.workspace.history {
-                    "历史记录"
-                } else {
-                    "图像调整"
+                let head = match tab {
+                    InspectorTab::Adjust => "图像调整",
+                    InspectorTab::Beauty => "人像美颜",
+                    InspectorTab::History => "历史记录",
                 };
                 ui.painter().text(
                     r.min + vec2(INSET, 21.),
@@ -43,12 +50,31 @@ impl Desktop {
                     FontId::proportional(12.),
                     p.text,
                 );
-                if self.workspace.history {
+                if tab == InspectorTab::History {
                     jump = history(ui, r, photo);
                     return;
                 }
                 summary(ui, r, e, p);
-                tabs(ui, r, e, photo, p);
+                if tab == InspectorTab::Beauty {
+                    if e.beauty.is_none() {
+                        e.masks.hide_local_controls();
+                        e.adjustment = Adjustment::Global;
+                        e.picking_color = false;
+                        e.color_sample = None;
+                    }
+                    e.beauty
+                        .get_or_insert_with(|| beauty::Panel::new(&self.worker))
+                        .status(
+                            ui,
+                            at(r, INSET, 118., INSPECTOR_CONTENT, 50.),
+                            &mut e.masks,
+                            e.info.is_some(),
+                            e.failed.is_some(),
+                            &self.worker,
+                        );
+                } else {
+                    tabs(ui, r, e, photo, p);
+                }
                 if adjustments(ui, r, e, photo) {
                     self.error = None;
                 }
@@ -71,11 +97,15 @@ impl PhotoSession {
         !self.before && !self.canvas.original
     }
 
-    fn select_adjustment(&mut self, mode: Adjustment) {
+    pub(super) fn close_beauty(&mut self, ctx: &egui::Context) {
+        if self.beauty.take().is_some() {
+            self.leave_portrait(ctx);
+        }
+    }
+
+    fn select_adjustment(&mut self, mode: Adjustment, ctx: &egui::Context) {
         if self.adjustment == Adjustment::Local && mode == Adjustment::Global {
-            self.masks.leave_local();
-            self.tools.local_masks_pending = false;
-            self.pending_frame_analysis = None;
+            self.leave_portrait(ctx);
         }
         self.adjustment = mode;
     }
@@ -162,12 +192,12 @@ fn tabs(ui: &mut Ui, r: Rect, e: &mut PhotoSession, photo: &mut PhotoEntry, p: P
         .clicked()
             && !e.tool_pending
         {
-            e.select_adjustment(mode);
+            e.select_adjustment(mode, ui.ctx());
         }
     }
     let layers = at(r, 272., 127., 28., 28.);
     if button(ui, layers, "layers", "", "蒙版列表", Look::Box).clicked() && !e.tool_pending {
-        e.select_adjustment(Adjustment::Local);
+        e.select_adjustment(Adjustment::Local, ui.ctx());
         e.masks.toggle_layers(photo);
     }
     if e.adjustment == Adjustment::Local && e.masks.layers_open() {
@@ -204,26 +234,41 @@ fn adjustments(ui: &mut Ui, r: Rect, e: &mut PhotoSession, photo: &mut PhotoEntr
         (y - 171.).max(1.),
     )));
     area.set_clip_rect(area.max_rect());
-    if let Some(info) = &e.info {
+    if e.info.is_some() || e.beauty.is_some() {
         let local = e.adjustment == Adjustment::Local;
+        let editable = e.can_adjust() && !e.tool_pending;
         let change_start = Instant::now();
         let action = egui::ScrollArea::vertical()
-            .id_salt(("adjust", local, local && e.masks.layers_open()))
+            .id_salt((
+                "adjust",
+                e.beauty.is_some(),
+                local,
+                local && e.masks.layers_open(),
+            ))
             .auto_shrink([false, false])
             .show(&mut area, |ui| {
                 ui.set_width(INSPECTOR_CONTENT);
-                if local {
+                if let Some(panel) = &e.beauty {
+                    if !editable {
+                        ui.disable();
+                    }
+                    if let Some(label) = panel.controls(ui, photo) {
+                        e.beauty_edit = Some(label);
+                        return PanelAction::Changed;
+                    }
+                } else if local {
                     ui.add_space(12.);
-                    e.masks.panel(ui, photo)
-                } else if adjust::panel(ui, photo, info, &mut e.picking_color) {
-                    PanelAction::Changed
-                } else {
-                    PanelAction::None
+                    return e.masks.panel(ui, photo);
+                } else if let Some(info) = &e.info {
+                    if adjust::panel(ui, photo, info, &mut e.picking_color) {
+                        return PanelAction::Changed;
+                    }
                 }
+                PanelAction::None
             })
             .inner;
         if matches!(action, PanelAction::Global) {
-            e.select_adjustment(Adjustment::Global);
+            e.select_adjustment(Adjustment::Global, &ctx);
             ctx.request_repaint();
         } else if matches!(action, PanelAction::Changed) {
             let marker = ctx.data_mut(|d| d.get_temp::<Instant>(egui::Id::new("parameter-change")));

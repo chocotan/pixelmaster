@@ -36,13 +36,14 @@ impl Masks {
         ui.add_space(10.);
         line(ui);
         ui.add_space(6.);
+        let palette = Palette::get(ui.ctx());
         let header = row(ui, 26.);
         let title = if self.scope == Scope::Custom && !records.is_empty() {
             format!("已添加 AI 蒙版 ({})", records.len())
         } else {
             format!("已添加蒙版 ({})", records.len().max(active.len()))
         };
-        label(ui, header, &title, 11., SECOND);
+        label(ui, header, &title, 11., palette.secondary);
         if button(ui, end(header, 86.), "layers", "管理列表", Button::Plain).clicked() {
             self.toggle_layers(photo);
         }
@@ -92,7 +93,7 @@ impl Masks {
                 style,
             )
             .on_hover_text(title);
-            let hovered = ui.rect_contains_pointer(rect);
+            let hovered = ui.rect_contains_pointer(rect) && self.can_preview_hover(ui);
             if resp.clicked() {
                 self.select_record(record);
             }
@@ -130,6 +131,7 @@ impl Masks {
         doc: &mut CustomMaskDocument,
         edit: &mut Option<Edit>,
     ) -> bool {
+        let palette = Palette::get(ui.ctx());
         let mut semantic = semantics(photo).peekable();
         let empty = active.is_empty() && semantic.peek().is_none();
         let current = self
@@ -151,7 +153,7 @@ impl Masks {
             header.with_min_x(header.left() + 32.),
             "蒙版列表",
             12.,
-            TEXT,
+            palette.text,
         );
         let menu = action(ui, end(header, 24.), "ellipsis", "蒙版菜单");
         popup(ui, &menu, |ui| {
@@ -184,18 +186,22 @@ impl Masks {
         ui.painter().rect(
             base,
             6,
-            if response.hovered() { RAISED } else { CARD },
-            (1., BORDER),
+            if response.hovered() || response.has_focus() {
+                palette.raised
+            } else {
+                palette.inset
+            },
+            (1., palette.line),
             StrokeKind::Inside,
         );
         let content = base.shrink2(vec2(10., 0.));
-        label(ui, content, "全图", 12., TEXT);
+        label(ui, content, "全图", 12., palette.text);
         ui.painter().text(
             content.right_center(),
             Align2::RIGHT_CENTER,
             "基础图层",
             FontId::proportional(10.),
-            MUTED,
+            caption(palette),
         );
         if response.clicked() {
             return true;
@@ -207,7 +213,7 @@ impl Masks {
                 Align2::CENTER_CENTER,
                 "暂无已激活的局部蒙版图层",
                 FontId::proportional(11.),
-                MUTED,
+                caption(palette),
             );
         }
         for record in semantic {
@@ -246,39 +252,44 @@ impl Masks {
     ) -> egui::Rect {
         ui.add_space(6.);
         let r = row(ui, 36.);
+        let palette = Palette::get(ui.ctx());
         let sel = self.active_record() == Some(record);
-        let hovered = ui.rect_contains_pointer(r);
+        let hovered = ui.rect_contains_pointer(r) && self.can_preview_hover(ui);
         ui.painter().rect(
             r,
             6,
             if sel {
-                SOFT
+                ui.visuals().selection.bg_fill
             } else if hovered {
-                RAISED
+                palette.raised
             } else {
-                CARD
+                palette.inset
             },
-            (1., if sel { ACCENT } else { BORDER }),
+            (1., if sel { ACCENT } else { palette.line }),
             StrokeKind::Inside,
         );
         let content = r.shrink2(vec2(10., 6.));
         let title = content.with_max_x(content.right() - actions_width);
         let badge = title.with_max_x(title.left() + 38.).shrink2(vec2(0., 4.));
         ui.painter()
-            .rect_stroke(badge, 3, (1., STRONG), StrokeKind::Inside);
+            .rect_stroke(badge, 3, (1., palette.strong), StrokeKind::Inside);
         ui.painter().text(
             badge.center(),
             Align2::CENTER_CENTER,
             kind,
             FontId::proportional(9.),
-            SECOND,
+            palette.secondary,
         );
         label(
             ui,
             title.with_min_x(title.left() + 44.),
             name,
             12.,
-            if sel { ACCENT } else { TEXT },
+            if sel {
+                accent_text(palette)
+            } else {
+                palette.text
+            },
         );
         if hit(ui, title).on_hover_text(name).clicked() {
             self.select_record(record);
@@ -367,14 +378,15 @@ fn popup(ui: &Ui, menu: &egui::Response, show: impl FnOnce(&mut Ui)) {
 }
 
 fn menu_item(ui: &mut Ui, text: &str, enabled: bool) -> bool {
+    let palette = Palette::get(ui.ctx());
     let r = row(ui, 28.);
     let mut child = ui.new_child(UiBuilder::new().max_rect(r));
     if !enabled {
         child.disable();
     }
     let resp = hit(&mut child, r);
-    if resp.hovered() {
-        ui.painter().rect_filled(r, 4, HOVER);
+    if resp.hovered() || resp.has_focus() {
+        ui.painter().rect_filled(r, 4, palette.hover);
     }
     label(
         &child,
@@ -382,9 +394,9 @@ fn menu_item(ui: &mut Ui, text: &str, enabled: bool) -> bool {
         text,
         11.,
         if text.starts_with("删除") {
-            ACCENT
+            accent_text(palette)
         } else {
-            TEXT
+            palette.text
         },
     );
     resp.clicked()

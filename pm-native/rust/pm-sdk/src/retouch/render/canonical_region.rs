@@ -88,7 +88,7 @@ impl Session {
                 && (source.width, source.height) == (width, height),
             "retouch region source/reference extent mismatch"
         );
-        let strengths = degrees_with_dir(params, self.config.retouch_models_dir.as_deref());
+        let strengths = released_degrees(params, self.config.retouch_models_dir.as_deref());
         let preview_cache = self.retouch.caches[View::Preview.slot()].as_ref();
         let hd_details = preview_cache
             .map(|c| gpu_compose::high_res_roi_details(c, &strengths))

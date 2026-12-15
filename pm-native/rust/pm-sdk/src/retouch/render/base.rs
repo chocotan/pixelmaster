@@ -166,7 +166,7 @@ impl Session {
                                     StageQuality::Exact,
                                 );
                                 if let Some(d) =
-                                    self.retouch.feature_delta_cache.get(&old_dk).cloned()
+                                    self.retouch.feature_delta_cache.get(&old_dk).map(|d| d.as_ref().clone())
                                 {
                                     carried_delta_pairs.push((
                                         feature_delta_key(

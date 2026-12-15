@@ -57,6 +57,7 @@ struct Catalog {
     analysis_errors: BTreeMap<&'static str, (AnalysisScope, String)>,
     disabled_required: Vec<AnalysisModelKind>,
     auxiliary: BTreeMap<&'static str, ModelRecord>,
+    retouch: BTreeMap<String, (model_manifest::RetouchRelease, OnceLock<()>)>,
     fingerprint: [u8; 32],
     base: [u8; 32],
     full: [u8; 32],
@@ -427,6 +428,9 @@ impl ModelCatalogSnapshot {
             analysis_errors,
             disabled_required,
             auxiliary,
+            retouch: manifest.retouch_releases.into_iter()
+                .map(|(key, release)| (key, (release, OnceLock::new())))
+                .collect(),
             fingerprint: hash.finalize().into(),
             base,
             full,
@@ -440,6 +444,13 @@ impl ModelCatalogSnapshot {
     /// Exact reviewed release selected for this adapter, without opening any files.
     pub fn analysis_record(&self, kind: AnalysisModelKind) -> Option<&ModelRecord> {
         self.binding(kind)?.record.as_ref()
+    }
+
+    /// Enumerate only the reviewed versions selected by this catalog, keyed by adapter filename.
+    pub fn selected_analysis_records(&self) -> impl Iterator<Item = (&'static str, &ModelRecord)> {
+        self.0.analysis.values().filter_map(|binding| {
+            Some((binding.kind.filename(), binding.record.as_ref()?))
+        })
     }
 
     /// Invalid replacements are not authority to retire an accepted release.
@@ -540,6 +551,53 @@ impl ModelCatalogSnapshot {
     ) -> Result<VerifiedRuntimeBinding> {
         let (path, record) = self.installed_model(directory, key)?;
         model_manifest::verify_file(record, &path)?;
+        Ok(VerifiedRuntimeBinding {
+            path,
+            manifest_id: record.id.clone(),
+            revision: record.source.revision.clone(),
+            artifact_digest: record_artifact_digest(record),
+        })
+    }
+
+    /// Routing uses the release inventory, even if a missing file must fail at validation.
+    pub fn has_retouch_release(&self, preset: &str) -> bool {
+        self.0.retouch.contains_key(preset)
+    }
+
+    /// Verify the reviewed weight and its companion report under the configured root.
+    /// A development layout or a legacy flat file is never a substitute for a release.
+    pub fn verified_retouch_binding(
+        &self,
+        directory: &Path,
+        preset: &str,
+    ) -> Result<VerifiedRuntimeBinding, String> {
+        self.retouch_binding(directory, preset)
+            .map_err(|e| format!("精修模型 {preset}: {e:#}"))
+    }
+
+    fn retouch_binding(&self, directory: &Path, preset: &str) -> Result<VerifiedRuntimeBinding> {
+        let (release, checked) = self.0.retouch.get(preset).context("未登记的精修预设 (retouchReleases)")?;
+        let entry = self.config().retouch_models.get(preset).context("精修模型路径未配置")?;
+        release.validate(preset, entry)?;
+        let root = directory.canonicalize().with_context(|| format!("模型目录不可用 {}", directory.display()))?;
+        let resolve = |rel: &str| -> Result<PathBuf> {
+            let file = root.join(rel);
+            let actual = file.canonicalize().with_context(|| format!("文件缺失或不可访问 {}", file.display()))?;
+            ensure!(actual.starts_with(&root) && actual.is_file(), "非法精修文件或链接: {rel}");
+            Ok(file)
+        };
+        let path = resolve(&entry.model)?;
+        let report = resolve(&entry.report)?;
+        let record = &release.model;
+        model_manifest::verify_file(record, &path)?;
+        // The pinned report's contents only need parsing once per snapshot. Its digest
+        // is rechecked on every lookup, including cache hits and delayed session loads.
+        if checked.get().is_some() {
+            release.verify_report_artifact(&report)?;
+        } else {
+            release.verify_report(&report)?;
+            let _ = checked.set(());
+        }
         Ok(VerifiedRuntimeBinding {
             path,
             manifest_id: record.id.clone(),

@@ -77,6 +77,8 @@ pub(super) struct PhotoSession {
     pub(super) activity: Activity,
     pub(super) info: Option<LoadedPhotoInfo>,
     pub(super) masks: Masks,
+    pub(super) beauty: Option<crate::beauty::Panel>,
+    pub(super) beauty_edit: Option<&'static str>,
     pub(super) analysis_rev: u64,
     pub(super) pending_frame_analysis: Option<render::InstalledAnalysis>,
     pub(super) overlay_rev: u64,
@@ -85,6 +87,7 @@ pub(super) struct PhotoSession {
     pub(super) overlay_cache:
         std::collections::HashMap<crate::masks::OverlayTarget, Option<egui::TextureHandle>>,
     pub(super) overlay_requested: Option<render::OverlayKey>,
+    pub(super) overlay_shown: Option<crate::masks::OverlayTarget>,
     pub(super) picking_color: bool,
     pub(super) color_sample: Option<(u64, render::Sample)>,
     pub(super) tools: Tools,
@@ -136,7 +139,7 @@ impl PhotoSession {
         }
         self.overlay_edit = self.edit;
         let next = OverlayFingerprint::from_photo(self.analysis_rev, photo);
-        if self.overlay_fingerprint.as_ref().is_none_or(|old| {
+        let geometry_changed = self.overlay_fingerprint.as_ref().is_none_or(|old| {
             old.analysis != next.analysis
                 || old.crop != next.crop
                 || old.dense != next.dense
@@ -144,15 +147,37 @@ impl PhotoSession {
                 || old.keystone_h != next.keystone_h
                 || old.keystone_v != next.keystone_v
                 || old.liquify != next.liquify
-        }) {
+        });
+        if geometry_changed {
             self.masks.invalidate_projection();
         }
         if self.overlay_fingerprint.as_ref() != Some(&next) {
-            self.overlay_fingerprint = Some(next);
             self.overlay_rev += 1;
-            self.overlay_cache.clear();
-            self.overlay_requested = None;
+            if let Some(old) = self.overlay_fingerprint.as_ref().filter(|old| {
+                !geometry_changed
+                    && old.dcp_profile_path == next.dcp_profile_path
+                    && old.profile_amount_bits == next.profile_amount_bits
+                    && old.ai_denoise_amount_bits == next.ai_denoise_amount_bits
+            }) {
+                // A stroke changes just one custom layer. Keep the last good red
+                // overlay visible until its successor arrives, even during a drag.
+                self.overlay_cache.retain(|slot, _| match *slot {
+                    crate::masks::OverlayTarget::Semantic { .. } => true,
+                    crate::masks::OverlayTarget::Custom(i) => {
+                        let key = pm_engine::project::record_key(
+                            pm_render_contract::LOCAL_ADJUSTMENT_AI_RECORDS + i as usize,
+                        );
+                        old.local_masks.get(&key) == next.local_masks.get(&key)
+                    }
+                });
+            } else {
+                self.overlay_cache.clear();
+                self.overlay_requested = None;
+                self.overlay_shown = None;
+                self.canvas.set_overlay(None);
+            }
         }
+        self.overlay_fingerprint = Some(next);
     }
 
     pub(super) fn target(&self) -> Target {
@@ -205,12 +230,23 @@ impl Desktop {
         else {
             return;
         };
+        let beauty_label = editor
+            .beauty_edit
+            .take()
+            .map(|name| format!("人像美颜 · {name}"));
+        let label = label.or(beauty_label.as_deref());
         let current = photo.editor_snapshot();
         let Some(previous) = editor.committed.replace(current.clone()) else {
             return;
         };
         match photo.history.record(previous, current, label) {
             Ok(true) => {
+                if let Some(label) = beauty_label.filter(|_| self.display.trace) {
+                    eprintln!(
+                        "[beauty] source={} edit={} commit={label}",
+                        editor.source, editor.edit
+                    );
+                }
                 self.modified += 1;
                 self.notice.clear();
             }

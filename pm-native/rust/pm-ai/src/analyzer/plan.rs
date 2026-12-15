@@ -206,7 +206,7 @@ impl NativePhotoAnalyzer {
                 let up = [digest_people(&people.faces, &people.poses)];
                 let (pixels, slots) = self.cached_node(
                     "bank",
-                    "body-parsing-lite-v3+segnext22-protected+garment-roi-v2",
+                    "body-parsing-v5-base+segnext22-protected+garment-roi-v3",
                     &[AnalysisModelKind::BodyParser, AnalysisModelKind::FaceParser],
                     &up,
                     proxy_dims,

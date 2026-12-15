@@ -11,7 +11,7 @@ use pm_cache::{hash_canonical_f32_slice, sha256_bytes};
 use pm_render_contract::gpu_budget::GpuBudgetCoordinator;
 
 const REQUEST_CACHE_SCHEMA_VER: u32 = 2;
-pub(super) const REQUEST_CACHE_PRODUCER_REV: &str = "pm-retouch-req-v8-paint-guard";
+pub(super) const REQUEST_CACHE_PRODUCER_REV: &str = "pm-retouch-req-v9-bounded-tiles";
 pub(super) const REQUEST_BLOB_KEY_LEN: usize = "retouchreq-".len() + 64;
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq, serde::Serialize)]

@@ -101,52 +101,77 @@ fn screen_combine(a: f32, b: f32) -> f32 {
     (100.0 - (100.0 - a) * (100.0 - b) / 100.0).clamp(0.0, 100.0)
 }
 
-pub(super) fn cached_retouch_model_exists(dir: &Path, key: &'static str) -> bool {
-    static CACHE: std::sync::OnceLock<std::sync::Mutex<HashMap<(PathBuf, &'static str), bool>>> =
-        std::sync::OnceLock::new();
-    let map = CACHE.get_or_init(|| std::sync::Mutex::new(HashMap::new()));
-    let cache_key = (dir.to_path_buf(), key);
-    if let Ok(guard) = map.lock() {
-        if let Some(&exists) = guard.get(&cache_key) {
-            return exists;
+impl Session {
+    /// Pin the same selection for preflight, preprocess, key building and execution.
+    /// An explicit AI control remains a request even when its file is missing.
+    pub(crate) fn verify_retouch_request(
+        &self,
+        params: &AdjustParams,
+    ) -> Result<Option<pm_ai::model_paths::ModelCatalogGuard>> {
+        let dir = self.config.retouch_models_dir.as_deref();
+        if !enabled_with_dir(params, dir) {
+            return Ok(None);
         }
-    }
-    let exists = pm_ai::model_paths::resolve_retouch_paths(dir, key)
-        .model
-        .is_file();
-    if let Ok(mut guard) = map.lock() {
-        if guard.len() > 512 {
-            guard.clear();
+        let dir = dir.context("active retouch model requires retouchModelsDir")?;
+        let catalog = pm_ai::model_paths::ModelCatalogSnapshot::capture_runtime()?;
+        let guard = catalog.enter();
+        for (strength, spec) in released_degrees(params, Some(dir)).iter().zip(&STAGE_SPECS) {
+            if *strength > 0.0 {
+                catalog.verified_retouch_binding(dir, spec.preset.key()).map_err(anyhow::Error::msg)?;
+            }
         }
-        guard.insert(cache_key, exists);
+        Ok(Some(guard))
     }
-    exists
-}
 
-pub(crate) fn hyq_model_available(dir: Option<&Path>) -> bool {
-    dir.is_some_and(|d| cached_retouch_model_exists(d, "hyq"))
-}
-
-pub(crate) fn qyg_model_available(dir: Option<&Path>) -> bool {
-    dir.is_some_and(|d| cached_retouch_model_exists(d, "qyg"))
-}
-
-pub(crate) fn eye_whiten_model_available(dir: Option<&Path>) -> bool {
-    dir.is_some_and(|d| cached_retouch_model_exists(d, "eye_whiten"))
-}
-
-pub(super) fn batch_model_available(dir: Option<&Path>, preset: RetouchPreset) -> bool {
-    if !preset.is_batch_masked_v3() {
-        return true;
+    pub(crate) fn prune_faceless_retouch(&self, params: &mut AdjustParams) {
+        if !self.doc.analysis.as_ref().is_some_and(|a| a.context.faces.is_empty()) {
+            return;
+        }
+        for (id, value) in [
+            (StageId::Blemish, &mut params.retouch_blemish),
+            (StageId::Blemish, &mut params.retouch_blemish_legacy),
+            (StageId::Textured, &mut params.retouch_textured),
+            (StageId::NeutralGray, &mut params.retouch_neutral_gray),
+            (StageId::FaceSkinUnify, &mut params.retouch_face_skin_unify),
+            (StageId::Qyg, &mut params.deoil),
+            (StageId::Hyq, &mut params.dark_circle),
+            (StageId::Qyd, &mut params.retouch_qyd),
+            (StageId::EyeHxs, &mut params.retouch_eye_hxs),
+            (StageId::Qsf, &mut params.retouch_qsf),
+        ] {
+            if *value > 0.0 {
+                *value = 0.0;
+                pm_ai::portrait_trace::event("retouch_roi_pruned", || serde_json::json!({
+                    "stage": id.component_id(), "preset": id.spec().preset.key(), "reason": "no_faces",
+                }));
+            }
+        }
+        params.retouch_wocan_keep = 0.0;
     }
-    dir.is_none_or(|d| cached_retouch_model_exists(d, preset.key()))
 }
 
-pub(crate) fn degrees(p: &AdjustParams) -> [f32; COUNT] {
-    degrees_with_dir(p, None)
+/// Unbound parameter conversion for recipe validation and legacy inventory mapping.
+/// This helper never authorizes a producer. Requests use `released_degrees` instead.
+pub(super) fn degrees_with_dir(p: &AdjustParams, dir: Option<&Path>) -> [f32; COUNT] {
+    map_degrees(p, |preset| {
+        dir.is_some_and(|d| d.join("retouch").join(format!("{}.onnx", preset.key())).is_file())
+    })
 }
 
-pub(crate) fn degrees_with_dir(p: &AdjustParams, dir: Option<&Path>) -> [f32; COUNT] {
+/// Only reviewed releases may take over a native control or select an alternate
+/// producer. File presence, hashes and reports are checked by the request preflight,
+/// never used to quietly disable an explicitly requested stage.
+pub(crate) fn released_degrees(p: &AdjustParams, dir: Option<&Path>) -> [f32; COUNT] {
+    let mut catalog = None;
+    map_degrees(p, |preset| {
+        dir.is_some() && catalog
+            .get_or_insert_with(pm_ai::model_paths::ModelCatalogSnapshot::capture_runtime)
+            .as_ref()
+            .is_ok_and(|c| c.has_retouch_release(preset.key()))
+    })
+}
+
+fn map_degrees(p: &AdjustParams, mut selected: impl FnMut(RetouchPreset) -> bool) -> [f32; COUNT] {
     let qyd = p.retouch_qyd;
     let sxb = if p.retouch_sxb > 0.0 || p.retouch_sxb_cd > 0.0 || p.retouch_sxb_yy > 0.0 {
         p.retouch_sxb
@@ -158,24 +183,25 @@ pub(crate) fn degrees_with_dir(p: &AdjustParams, dir: Option<&Path>) -> [f32; CO
     };
     let qhq = screen_combine(p.retouch_huxu, p.retouch_qhq);
     let qhz = screen_combine(p.retouch_huxu, p.retouch_qhz);
-    let hyq = if dir.is_some() && hyq_model_available(dir) {
+    let hyq = if p.dark_circle != 0.0 && selected(RetouchPreset::Hyq) {
         p.dark_circle
     } else {
         0.0
     };
-    let qyg = if dir.is_some() && qyg_model_available(dir) {
+    let qyg = if p.deoil != 0.0 && selected(RetouchPreset::Qyg) {
         p.deoil
     } else {
         0.0
     };
-    let eye_whiten = if dir.is_some() && eye_whiten_model_available(dir) {
+    let eye_whiten = if p.eye_red != 0.0 && selected(RetouchPreset::EyeWhiten) {
         p.eye_red
     } else {
         0.0
     };
     let use_multihead_blemish =
-        dir.is_some() && batch_model_available(dir, RetouchPreset::BlemishMultiHead);
-    let legacy_model_present = dir.is_none_or(|d| cached_retouch_model_exists(d, "blemish"));
+        (p.retouch_blemish > 0.0 || p.retouch_blemish_legacy > 0.0)
+        && selected(RetouchPreset::BlemishMultiHead);
+    let legacy_model_present = !use_multihead_blemish || selected(RetouchPreset::Blemish);
     let blemish_legacy = if use_multihead_blemish {
         if p.retouch_blemish_legacy > 0.0 && legacy_model_present {
             p.retouch_blemish_legacy
@@ -194,7 +220,7 @@ pub(crate) fn degrees_with_dir(p: &AdjustParams, dir: Option<&Path>) -> [f32; CO
     } else {
         0.0
     };
-    let mut out = [
+    [
         blemish_legacy,
         p.retouch_textured,
         p.retouch_neutral_gray,
@@ -258,7 +284,11 @@ pub(crate) fn degrees_with_dir(p: &AdjustParams, dir: Option<&Path>) -> [f32; CO
             .clamp(0.0, 100.0),
         blemish_mh,
         eye_whiten,
-        p.body_skin_uniform,
+        if p.body_skin_uniform != 0.0 && selected(RetouchPreset::BodySkinUnify) {
+            p.body_skin_uniform
+        } else {
+            0.0
+        },
         p.retouch_foot_veins,
         p.retouch_stretch_marks,
         p.retouch_tooth_repair,
@@ -268,19 +298,11 @@ pub(crate) fn degrees_with_dir(p: &AdjustParams, dir: Option<&Path>) -> [f32; CO
         p.retouch_plump,
         p.retouch_jawline,
         p.retouch_tattoo_remove,
-    ];
-    if dir.is_some() {
-        for (i, d) in out.iter_mut().enumerate() {
-            if *d > 0.0 && !batch_model_available(dir, STAGE_SPECS[i].preset) {
-                *d = 0.0;
-            }
-        }
-    }
-    out
+    ]
 }
 
 pub(crate) fn enabled_with_dir(p: &AdjustParams, dir: Option<&Path>) -> bool {
-    degrees_with_dir(p, dir).iter().any(|&d| d != 0.0)
+    released_degrees(p, dir).iter().any(|&d| d != 0.0)
 }
 
 pub(crate) fn l1_params(p: &AdjustParams) -> AdjustParams {
@@ -439,7 +461,7 @@ pub(crate) fn l1_params(p: &AdjustParams) -> AdjustParams {
 
 // Native queries/renders must not receive controls consumed by the SDK's ONNX stages.
 pub(crate) fn native_params(p: &AdjustParams, dir: Option<&Path>) -> AdjustParams {
-    let strengths = degrees_with_dir(p, dir);
+    let strengths = released_degrees(p, dir);
     without_retouch_model_params(
         *p,
         strengths[StageId::Hyq.index()] > 0.0,

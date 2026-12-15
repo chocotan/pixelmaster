@@ -1,6 +1,7 @@
 mod analysis;
 
 use crate::{
+    beauty,
     masks::{self, OverlayTarget},
     models, tools,
 };
@@ -61,6 +62,19 @@ pub struct OverlayKey {
 }
 
 impl Target {
+    /// Only advance an ongoing gesture. Exact, comparison and view transitions
+    /// must never be overwritten by a late interactive response.
+    pub fn advances(self, current: Self, displayed: Option<Self>) -> bool {
+        self.interactive
+            && current.interactive
+            && self.edit < current.edit
+            && Self {
+                edit: current.edit,
+                ..self
+            } == current
+            && displayed.is_none_or(|old| old.source != self.source || old.edit < self.edit)
+    }
+
     pub fn rect(self, size: RenderExtent) -> ViewportRect {
         self.region
             .unwrap_or_else(|| ViewportRect::new(0, 0, size.width, size.height))
@@ -89,6 +103,7 @@ pub struct Frame {
 }
 
 pub enum Command {
+    CheckBeauty(mpsc::Sender<models::BeautyAvailability>),
     Geometry {
         source: u64,
         recipe: Box<Recipe>,
@@ -185,6 +200,23 @@ impl Worker {
                     let mut guard = background.lock().unwrap_or_else(|e| e.into_inner());
                     let renderer = &mut *guard;
                     let event = match cmd {
+                        Command::CheckBeauty(reply) => {
+                            let dir = match &renderer.session {
+                                Some(session) => session.config().retouch_models_dir.clone(),
+                                None => {
+                                    models::config(pm_sdk::PipelineCacheSlotKind::Ui)
+                                        .retouch_models_dir
+                                }
+                            };
+                            drop(guard);
+                            if reply
+                                .send(models::phase1_beauty_availability(dir.as_deref()))
+                                .is_ok()
+                            {
+                                ctx.request_repaint();
+                            }
+                            continue;
+                        }
                         Command::Geometry {
                             source,
                             recipe,
@@ -342,7 +374,7 @@ impl Worker {
         if state.source != target.source
             || state.info.is_none()
             || !state.opaque
-            || state.masks.as_ref() != Some(&(masks::document(photo)?, photo.params.crop))
+            || !Renderer::masks_match(&state.masks, &masks::document(photo)?, photo.params.crop)
         {
             return Ok(false);
         }
@@ -416,15 +448,35 @@ impl Sample {
 struct Renderer {
     source: u64,
     opaque: bool,
+    histogram_at: Option<Instant>,
     session: Option<Session>,
     info: Option<LoadedPhotoInfo>,
-    masks: Option<(
-        pm_render_contract::CustomMaskDocument,
-        pm_engine::crop::CropSettings,
-    )>,
+    masks: Option<MaskKey>,
 }
 
+type MaskKey = (
+    pm_render_contract::CustomMaskDocument,
+    pm_engine::crop::CropSettings,
+);
+
 impl Renderer {
+    // The SDK uses a zero digest for an empty bank independently of crop. Keep
+    // nonempty masks tied to their projection, and never skip clearing old masks.
+    fn masks_match(
+        masks: &Option<MaskKey>,
+        doc: &pm_render_contract::CustomMaskDocument,
+        crop: pm_engine::crop::CropSettings,
+    ) -> bool {
+        masks.as_ref().is_some_and(|(installed, previous)| {
+            installed == doc
+                && (*previous == crop
+                    || doc
+                        .slots
+                        .iter()
+                        .all(|s| s.components.is_empty() && !s.invert))
+        })
+    }
+
     fn render_overlay(
         &mut self,
         key: OverlayKey,
@@ -438,7 +490,7 @@ impl Renderer {
             OverlayTarget::Custom(i) => {
                 let doc = masks::document(photo)?;
                 let mask_key = (doc, photo.params.crop);
-                if self.masks.as_ref() != Some(&mask_key) {
+                if !Self::masks_match(&self.masks, &mask_key.0, mask_key.1) {
                     masks::apply(session, photo, &mask_key.0)?;
                     self.masks = Some(mask_key.clone());
                 }
@@ -490,9 +542,23 @@ impl Renderer {
             });
         }
         let session = self.session.as_mut().unwrap();
+        // Pin the same catalog for preflight, Base restoration and SDK cache lookup.
+        let _catalog = if !target.original && beauty::is_active(&photo.params) {
+            let catalog = pm_sdk::ModelCatalogSnapshot::capture_runtime()?;
+            models::verify_beauty(
+                &catalog,
+                session.config().retouch_models_dir.as_deref(),
+                beauty::active_models(&photo.params),
+            )?;
+            Some(catalog.enter())
+        } else {
+            None
+        };
         let opening = self.source != target.source || self.info.is_none();
         if opening {
             self.info = None;
+            self.opaque = false;
+            self.histogram_at = None;
             let info = session.open_for_preview(&photo.path)?;
             self.masks = None;
             tools::restore(session, photo)?;
@@ -504,12 +570,14 @@ impl Renderer {
         let info = self.info.as_mut().context("照片没有加载完成")?;
         let mask_key = (masks::document(photo)?, photo.params.crop);
         let interest = foreground.interest(target.source)?;
-        if let Some(summary) = models::restore(session, photo, &mask_key.0, Some(interest))? {
-            info.ai_analysis = Some(summary);
-        }
-        if self.masks.as_ref() != Some(&mask_key) {
-            masks::apply(session, photo, &mask_key.0)?;
-            self.masks = Some(mask_key);
+        if !target.original {
+            if let Some(summary) = models::restore(session, photo, &mask_key.0, Some(interest))? {
+                info.ai_analysis = Some(summary);
+            }
+            if !Self::masks_match(&self.masks, &mask_key.0, mask_key.1) {
+                masks::apply(session, photo, &mask_key.0)?;
+                self.masks = Some(mask_key);
+            }
         }
         let crop = photo
             .params
@@ -522,7 +590,18 @@ impl Renderer {
         let (w, h) = crop.native_size();
         let canvas = RenderExtent::source(w, h)?;
         let rect = target.rect(canvas);
-        let extent = target.extent(canvas)?;
+        // Bound only the worker's full-overview readback. SDK model inputs keep
+        // their canonical canvas, and both native display and zoom tiles stay sharp.
+        let draft = target.interactive && target.region.is_none();
+        let extent = if draft {
+            Target {
+                edge: target.edge.min(1280),
+                ..target
+            }
+            .extent(canvas)?
+        } else {
+            target.extent(canvas)?
+        };
         let quality = if target.interactive {
             RenderFidelity::InteractiveApprox
         } else {
@@ -548,14 +627,19 @@ impl Renderer {
             frame.fidelity == quality && frame.output_extent == extent && frame.render_rect == rect,
             "渲染帧与请求的视口不一致"
         );
-        if target.region.is_none() {
+        if target.region.is_none() && !draft && !target.original {
             self.opaque = frame.pixels.chunks_exact(4).all(|px| px[3] == 255);
         }
         let pixels = image(extent.width, extent.height, &frame.pixels)?;
         // A zoomed tile must never replace the whole-photo histogram.
-        let histogram = if target.original || target.region.is_some() {
+        let throttle = draft
+            && self
+                .histogram_at
+                .is_some_and(|at| at.elapsed().as_millis() < 100);
+        let histogram = if target.original || target.region.is_some() || throttle {
             None
         } else {
+            self.histogram_at = Some(Instant::now());
             let mut bins = Box::new([[0u32; 256]; 4]);
             for rgba in frame
                 .pixels

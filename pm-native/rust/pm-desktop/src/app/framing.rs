@@ -42,7 +42,7 @@ impl Desktop {
             return;
         };
         let params = photo.params;
-        self.workspace.history = false;
+        self.workspace.inspector = super::workspace::InspectorTab::Adjust;
         self.workspace.folded = false;
         let e = &mut self.editor;
         e.picking_color = false;
@@ -71,6 +71,7 @@ impl Desktop {
         let Activity::Compose(draft) = &mut e.activity else {
             return true;
         };
+        let start = std::time::Instant::now();
         let photo = &mut self.doc.as_mut().unwrap().project.photos[e.index];
         if accept && !draft.apply(photo) {
             return false;
@@ -78,10 +79,31 @@ impl Desktop {
         e.activity = Activity::Adjust;
         e.canvas.fit();
         e.edit += 1;
-        e.restore_tools = true;
-        e.sync_tools = true;
+        // An empty tool stack needs no snapshot replay. The direct renderer uses
+        // the new crop dimensions and can present in this same window frame.
+        let manual = !photo.tool_state["manualLiquify"].is_null()
+            || !photo.tool_state["manualRepair"].is_null();
+        e.restore_tools |= manual;
+        e.sync_tools |= manual;
         e.failed = None;
-        e.changed_at = None;
+        e.changed_at = Some(start);
+        if let Some(info) = &e.info {
+            let source = SourceSize {
+                width: info.width,
+                height: info.height,
+            };
+            let reused = e.canvas.confirm_crop(photo.params.crop, source);
+            e.overlay_fingerprint = None;
+            e.overlay_cache.clear();
+            e.overlay_requested = None;
+            e.masks.invalidate_projection();
+            if let Some(size) = e.canvas.size {
+                e.tools.set_size(size.width, size.height);
+            }
+            if self.display.trace {
+                eprintln!("[crop] source={} edit={} accept={accept} reused={reused} manual={manual} prepare_ms={:.3}", e.source, e.edit, start.elapsed().as_secs_f64()*1000.);
+            }
+        }
         e.gesture = accept;
         self.commit(Some("构图调整"));
         true

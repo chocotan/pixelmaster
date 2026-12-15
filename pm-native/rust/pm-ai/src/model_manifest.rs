@@ -150,6 +150,12 @@ pub fn validate_manifest(manifest: &ModelManifest) -> Result<()> {
         );
         validate_provenance(model)?;
     }
+    let defaults = crate::model_paths::cached_default()?;
+    for (preset, release) in &manifest.retouch_releases {
+        let entry = defaults.retouch_models.get(preset)
+            .with_context(|| format!("精修预设未登记: {preset}"))?;
+        release.validate(preset, entry)?;
+    }
     for (id, versions) in &manifest.analysis_versions {
         let (kind, _, _) = crate::analysis_models::AnalysisModelKind::ADAPTERS.iter()
             .find(|(_, key, _)| *key == id.as_str())
@@ -176,9 +182,15 @@ pub fn validate_manifest(manifest: &ModelManifest) -> Result<()> {
 }
 
 fn validate_provenance(model: &ModelRecord) -> Result<()> {
+    // Self-hosted exports are repository references, never invented download URLs.
+    let local = match model.source.project.as_str() {
+        "PixelMaster Retouch" => model.source.url == format!("repo:ml/exports/retouch/{}", model.filename),
+        "PixelMaster FaceParsing-SegNeXt" => model.source.url == format!("repo:ml/exports/custom/{}", model.filename),
+        _ => false,
+    };
     anyhow::ensure!(
-        model.source.url.starts_with("https://") && !model.source.revision.is_empty(),
-        "{} 缺少固定 HTTPS 来源或 revision",
+        (model.source.url.starts_with("https://") || local) && !model.source.revision.is_empty(),
+        "{} 缺少已登记的来源或 revision",
         model.id
     );
     anyhow::ensure!(
@@ -212,8 +224,8 @@ impl RetouchRelease {
         validate_provenance(m)?;
         anyhow::ensure!(m.id == preset && m.distributable(), "精修入口 {preset} 缺少逐项许可");
         anyhow::ensure!(
-            m.filename.ends_with(".onnx") && entry.model == format!("retouch/{}", m.filename)
-                && self.report_filename.ends_with(".onnx.export.json")
+            m.filename == format!("{preset}.onnx") && entry.model == format!("retouch/{}", m.filename)
+                && self.report_filename == format!("{}.export.json", m.filename)
                 && entry.report == format!("retouch/{}", self.report_filename)
                 && self.report.external_data.is_empty(),
             "精修入口 {preset} 权重或报告路径不符"
@@ -222,8 +234,12 @@ impl RetouchRelease {
         self.report.validate(&self.report_filename)
     }
 
+    pub(crate) fn verify_report_artifact(&self, path: &Path) -> Result<()> {
+        verify_artifact(&self.report, path, &|| true)
+    }
+
     pub fn verify_report(&self, path: &Path) -> Result<()> {
-        verify_artifact(&self.report, path, &|| true)?;
+        self.verify_report_artifact(path)?;
         let report: serde_json::Value = serde_json::from_reader(File::open(path)?)?;
         anyhow::ensure!(
             report["feature"].as_str() == Some(self.model.id.as_str())
@@ -238,7 +254,7 @@ impl RetouchRelease {
 
 fn ensure_not_retired(filename: &str) -> Result<()> {
     anyhow::ensure!(
-        !matches!(filename, "body_parsing_convnext29.onnx" | "body_parsing_convnext29_fp16.onnx" | "body_parsing_v5_base.onnx"),
+        !matches!(filename, "body_parsing_convnext29.onnx" | "body_parsing_convnext29_fp16.onnx" | "body_parsing_lite_v3.onnx"),
         "旧人体模型已退休，请安装 {}；不支持静默重定向",
         crate::body_parser::MODEL_FILENAME
     );
@@ -493,7 +509,7 @@ mod tests {
         assert!(manifest
             .models
             .iter()
-            .any(|model| model.id == "body-parsing-lite-v3" && model.required));
+            .any(|model| model.id == "body-parsing-v5-base" && model.required));
         assert!(manifest.models.iter().any(|model|
             model.id == "rawnind-utnet2-bayer" && !model.required));
     }

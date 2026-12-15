@@ -46,6 +46,72 @@ fn copy_record(photo: &PhotoEntry, src: usize, invert: bool) -> Result<Value> {
 }
 
 impl Masks {
+    pub(super) fn select_component(&mut self, layer: &CustomMaskSlot, index: usize) {
+        let Some(component) = layer.components.get(index) else {
+            return;
+        };
+        self.cancel();
+        self.active_component = Some(index);
+        self.tool = Self::tool_for_geometry(&component.geometry).unwrap_or(Tool::None);
+        if let Geometry::ColorRange { rgb, .. } = component.geometry {
+            self.color =
+                rgb.map(|v| (pm_engine::linear_to_srgb(v.clamp(0., 1.)) * 255.).round() as u8);
+        }
+        self.sync_from_geometry(&component.geometry);
+    }
+
+    pub(super) fn remove_component(&mut self, layer: &mut CustomMaskSlot, index: usize) -> bool {
+        if index >= layer.components.len() {
+            return false;
+        }
+        self.cancel();
+        layer.components.remove(index);
+        // Restore the layer flag when its previously frozen inversion is once again last.
+        if matches!(
+            layer.components.last().map(|c| &c.geometry),
+            Some(Geometry::InvertPrevious)
+        ) {
+            layer.components.pop();
+            layer.invert = !layer.invert;
+        }
+        self.active_component = match self.active_component {
+            Some(a) if a == index => None,
+            Some(a) if a > index => Some(a - 1),
+            other => other,
+        }
+        .filter(|&i| i < layer.components.len());
+        if layer.components.is_empty() {
+            self.operation = Operation::Add;
+        }
+        true
+    }
+
+    pub fn has_selected_component(&self) -> bool {
+        self.drawable()
+            && self.active_component.is_some()
+            && !self.dragging()
+            && self.pick.is_none()
+    }
+
+    /// The caller records the same history step as a removal from the component list.
+    pub fn delete_selected_component(&mut self, photo: &mut PhotoEntry) -> Result<bool> {
+        self.sync_selection(photo);
+        if !self.has_selected_component() {
+            return Ok(false);
+        }
+        let (Some(slot), Some(index)) = (self.selected, self.active_component) else {
+            return Ok(false);
+        };
+        let mut doc = super::document(photo)?;
+        if !self.remove_component(&mut doc.slots[slot], index) {
+            self.active_component = None;
+            return Ok(false);
+        }
+        self.panel_document = None;
+        save(photo, slot, &doc.slots[slot])?;
+        Ok(true)
+    }
+
     pub(super) fn apply_edit(
         &mut self,
         photo: &mut PhotoEntry,

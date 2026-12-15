@@ -83,6 +83,11 @@ impl Session {
         let invocation = self.interceptors.begin(context.clone())?;
         let result = (|| {
             recipe.validate()?;
+            let _retouch_catalog = if neutral {
+                None
+            } else {
+                self.verify_retouch_request(&recipe.params)?
+            };
             let snapshot = Arc::new(recipe.clone());
             if !neutral && kind != RenderKind::Export {
                 self.latest_recipe = Some(snapshot.clone());

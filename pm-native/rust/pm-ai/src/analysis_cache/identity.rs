@@ -15,7 +15,7 @@ pub(super) const ANALYSIS_MODEL_FILES: [&str; 13] = [
     "landmark_2d106.onnx",
     "yolov8n_pose.onnx",
     crate::body_parser::MODEL_FILENAME,
-    "face_parsing_segnext22.onnx",
+    "face_parsing_segnext22_det_v2.onnx",
     "face_slim_flow.onnx",
     "face_smooth_flow.onnx",
     "body_slim_flow.onnx",

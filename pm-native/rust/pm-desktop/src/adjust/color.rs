@@ -5,11 +5,12 @@ use egui::{self, pos2, vec2, Align2, Color32, CursorIcon, FontId, Rect, Sense, S
 use pm_engine::AdjustParams;
 
 fn tabs(ui: &mut Ui, names: &[&str], segmented: bool) -> usize {
+    let palette = Palette::get(ui.ctx());
     let id = ui.make_persistent_id(names);
     let mut active = ui.data(|d| d.get_temp::<usize>(id)).unwrap_or(0);
     let area = if segmented {
         let outer = row(ui, 32.5);
-        box_fill(ui, outer, STAGE, BORDER);
+        box_fill(ui, outer, palette.stage, palette.line);
         outer.shrink(3.)
     } else {
         row(ui, 26.5)
@@ -27,17 +28,26 @@ fn tabs(ui: &mut Ui, names: &[&str], segmented: bool) -> usize {
         }
         if i == active {
             if segmented {
-                box_fill(ui, rect, HOVER, STRONG);
+                box_fill(
+                    ui,
+                    rect,
+                    if palette.light {
+                        palette.panel
+                    } else {
+                        palette.hover
+                    },
+                    palette.strong,
+                );
             } else {
-                box_fill(ui, rect, rgb(0x2d1820), ACCENT);
+                box_fill(ui, rect, ui.visuals().selection.bg_fill, ACCENT);
             }
         } else if !segmented {
-            box_fill(ui, rect, rgb(0x141416), BORDER);
+            box_fill(ui, rect, palette.inset, palette.line);
         }
         let color = if i == active || r.hovered() || r.has_focus() {
-            TEXT
+            palette.text
         } else {
-            DIM
+            palette.subtle
         };
         ui.painter().text(
             rect.center(),
@@ -128,6 +138,7 @@ pub(super) fn hsl(ui: &mut Ui, p: &mut AdjustParams) -> bool {
 
 pub(super) fn calibration(ui: &mut Ui, p: &mut AdjustParams) -> bool {
     let mut changed = false;
+    let palette = Palette::get(ui.ctx());
     for (label, tint, hue, h, s) in [
         (
             "红原色",
@@ -158,7 +169,11 @@ pub(super) fn calibration(ui: &mut Ui, p: &mut AdjustParams) -> bool {
             Align2::LEFT_CENTER,
             label,
             FontId::proportional(11.),
-            rgb(tint),
+            if palette.light {
+                rgb(tint).lerp_to_gamma(palette.text, 0.42)
+            } else {
+                rgb(tint)
+            },
         );
         changed |= gradient(ui, "色相", h, &hue);
         changed |= gradient(ui, "饱和度", s, &[0x585860, hue[1]]);
@@ -187,6 +202,7 @@ pub(super) fn grading(ui: &mut Ui, p: &mut AdjustParams) -> bool {
 }
 
 fn wheel(ui: &mut Ui, values: &mut [f32; 3]) -> bool {
+    let palette = Palette::get(ui.ctx());
     let before = *values;
     let center = row(ui, 128.).center();
     let rect = Rect::from_center_size(center, vec2(128., 128.));
@@ -224,7 +240,14 @@ fn wheel(ui: &mut Ui, values: &mut [f32; 3]) -> bool {
         }
         let painter = ui.painter();
         painter.add(mesh);
-        let stroke = Stroke::new(1.0_f32, Color32::from_white_alpha(41));
+        let stroke = Stroke::new(
+            1.0_f32,
+            if palette.light {
+                palette.strong
+            } else {
+                Color32::from_white_alpha(41)
+            },
+        );
         painter.circle_stroke(center, 52., stroke);
         for v in [vec2(52., 0.), vec2(0., 52.)] {
             painter.line_segment([center - v, center + v], stroke);
@@ -232,7 +255,14 @@ fn wheel(ui: &mut Ui, values: &mut [f32; 3]) -> bool {
         let pointer = center + egui::Vec2::angled(-hue) * (sat * 50.);
         painter.line_segment(
             [center, pointer],
-            Stroke::new(1.2_f32, Color32::from_white_alpha(166)),
+            Stroke::new(
+                1.2_f32,
+                if palette.light {
+                    palette.secondary
+                } else {
+                    Color32::from_white_alpha(166)
+                },
+            ),
         );
         painter.circle(
             pointer,
@@ -255,13 +285,13 @@ fn wheel(ui: &mut Ui, values: &mut [f32; 3]) -> bool {
     .enumerate()
     {
         let cell = Rect::from_min_size(row.min + vec2(i as f32 * pitch, 0.), vec2(pitch - 6., 21.));
-        box_fill(ui, cell, rgb(0x141416), BORDER);
+        box_fill(ui, cell, palette.inset, palette.line);
         ui.painter().text(
             cell.center(),
             Align2::CENTER_CENTER,
             format!("{val:.2}"),
             FontId::monospace(10.),
-            TEXT,
+            palette.text,
         );
         let strip = Rect::from_min_size(cell.min + vec2(0., 23.), vec2(cell.width(), 15.5));
         ui.painter().rect_filled(strip, 4, rgb(bg));
@@ -277,6 +307,7 @@ fn wheel(ui: &mut Ui, values: &mut [f32; 3]) -> bool {
 }
 
 pub(super) fn points(ui: &mut Ui, p: &mut AdjustParams, picking: &mut bool) -> bool {
+    let palette = Palette::get(ui.ctx());
     let limit = p.point_colors.len();
     let count = (p.point_count as usize).min(limit);
     let label = if *picking {
@@ -294,7 +325,11 @@ pub(super) fn points(ui: &mut Ui, p: &mut AdjustParams, picking: &mut bool) -> b
         ui.painter(),
         Rect::from_center_size(pick.rect.left_center() + vec2(15., 0.), vec2(14., 14.)),
         "pipette",
-        if pick.enabled() { TEXT } else { MUTED },
+        if pick.enabled() {
+            palette.text
+        } else {
+            palette.muted
+        },
     );
     if pick
         .on_disabled_hover_text("已达到点颜色选区上限")
@@ -340,9 +375,9 @@ pub(super) fn points(ui: &mut Ui, p: &mut AdjustParams, picking: &mut bool) -> b
             remove = Some(i);
         }
         if active == i {
-            box_fill(ui, rect, SURFACE, ACCENT);
+            box_fill(ui, rect, palette.raised, ACCENT);
         } else {
-            box_fill(ui, rect, rgb(0x141416), BORDER);
+            box_fill(ui, rect, palette.inset, palette.line);
         }
         let swatch = egui::ecolor::Hsva::new(
             point.hue.rem_euclid(360.) / 360.,
@@ -360,13 +395,17 @@ pub(super) fn points(ui: &mut Ui, p: &mut AdjustParams, picking: &mut bool) -> b
             Align2::CENTER_CENTER,
             name,
             FontId::proportional(10.),
-            TEXT,
+            palette.text,
         );
         crate::icons::paint(
             ui.painter(),
             bin.shrink(3.),
             "trash-2",
-            if delete.hovered() { ACCENT } else { DIM },
+            if delete.hovered() {
+                ACCENT
+            } else {
+                palette.subtle
+            },
         );
     }
     if let Some(i) = remove {

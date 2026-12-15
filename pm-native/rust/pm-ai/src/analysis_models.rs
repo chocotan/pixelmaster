@@ -107,7 +107,7 @@ impl AnalysisModelKind {
         (Self::Scrfd, "scrfd", AnalysisScope::Base),
         (Self::Landmark, "landmark_2d106", AnalysisScope::Base),
         (Self::Pose, "yolov8n_pose", AnalysisScope::Base),
-        (Self::BodyParser, "body_parsing_lite_v3", AnalysisScope::Base),
+        (Self::BodyParser, "body_parsing_v5", AnalysisScope::Base),
         (Self::FaceParser, "face_parsing_segnext22", AnalysisScope::Base),
         (Self::FaceFlow, "face_slim_flow", AnalysisScope::Base),
         (Self::FaceSmoothFlow, "face_smooth_flow", AnalysisScope::Base),
@@ -198,7 +198,7 @@ impl AnalysisModelKind {
                 for retired in [
                     "body_parsing_convnext29.onnx",
                     "body_parsing_convnext29_fp16.onnx",
-                    "body_parsing_v5_base.onnx",
+                    "body_parsing_lite_v3.onnx",
                 ] {
                     ensure!(
                         ![directory.join("custom").join(retired), directory.join(retired)]
