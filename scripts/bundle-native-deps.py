@@ -9,6 +9,7 @@ import os
 import re
 import shutil
 import subprocess
+import sys
 from pathlib import Path
 
 LINUX_SYSTEM_PREFIXES = (
@@ -205,8 +206,6 @@ def _find_windows_crt_dir() -> Path:
 
 
 def bundle_windows(out_dir: Path, notices_dir: Path | None = None) -> list[str]:
-    import ctypes
-
     out_dir.mkdir(parents=True, exist_ok=True)
     sdk = Path(os.environ["LIBRAW_DIR"])
     crt = _find_windows_crt_dir()
@@ -226,11 +225,21 @@ def bundle_windows(out_dir: Path, notices_dir: Path | None = None) -> list[str]:
         if src.is_file():
             shutil.copy2(src, notice_target / f"LibRaw-{notice}.txt")
 
-    with os.add_dll_directory(str(out_dir.resolve())):
-        raw = ctypes.CDLL(str(out_dir / "libraw.dll"))
-        raw.libraw_version.restype = ctypes.c_char_p
-        version = raw.libraw_version().decode("ascii")
-        print(f"[deps] Verified Windows LibRaw {version} in {out_dir}", flush=True)
+    # Verify in a short-lived child process so Windows releases libraw.dll before staging cleanup.
+    probe = (
+        "import ctypes, os, sys; "
+        "d = sys.argv[1]; "
+        "os.add_dll_directory(d); "
+        "raw = ctypes.CDLL(os.path.join(d, 'libraw.dll')); "
+        "raw.libraw_version.restype = ctypes.c_char_p; "
+        "print(raw.libraw_version().decode('ascii'))"
+    )
+    version = subprocess.check_output(
+        [sys.executable, "-c", probe, str(out_dir.resolve())],
+        text=True,
+        encoding="utf-8",
+    ).strip()
+    print(f"[deps] Verified Windows LibRaw {version} in {out_dir}", flush=True)
 
     return sorted(bundled)
 

@@ -278,7 +278,9 @@ def main() -> int:
     ort_mod = _load_helper("fetch-ort-runtime.py")
     models_mod = _load_helper("fetch-release-models.py")
 
-    with tempfile.TemporaryDirectory(dir=dist, prefix=f"stage-{spec.name}-") as temp:
+    with tempfile.TemporaryDirectory(
+        dir=dist, prefix=f"stage-{spec.name}-", ignore_cleanup_errors=True
+    ) as temp:
         staging = Path(temp) / bundle_name
         staging.mkdir()
 
