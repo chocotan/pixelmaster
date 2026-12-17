@@ -24,6 +24,7 @@ concurrency:
 env:
   CARGO_TERM_COLOR: always
   CARGO_BUILD_JOBS: 2
+  PYTHONUTF8: "1"
   TURBOJPEG_SOURCE: vendor
   TURBOJPEG_STATIC: "1"
   HF_MODEL_REPO: chocotan2026/pixelmaster

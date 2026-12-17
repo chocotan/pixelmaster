@@ -45,7 +45,7 @@ MACOS_SYSTEM_PREFIXES = (
 
 def run(cmd: list[str], capture: bool = False) -> str:
     if capture:
-        return subprocess.check_output(cmd, text=True)
+        return subprocess.check_output(cmd, text=True, encoding="utf-8")
     subprocess.run(cmd, check=True)
     return ""
 

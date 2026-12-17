@@ -72,7 +72,7 @@ PLATFORMS: dict[str, PlatformSpec] = {
 
 
 def output(*args: str) -> str:
-    return subprocess.check_output(args, cwd=ROOT, text=True).strip()
+    return subprocess.check_output(args, cwd=ROOT, text=True, encoding="utf-8").strip()
 
 
 def write_notices(staging: Path, packages: list[dict]) -> Path:
@@ -243,6 +243,7 @@ def main() -> int:
             ],
             cwd=ROOT,
             text=True,
+            encoding="utf-8",
             env=env,
         )
     )

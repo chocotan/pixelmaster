@@ -55,7 +55,7 @@ def stage_release_models(
     out_dir.mkdir(parents=True, exist_ok=True)
     hf_files = [src for src, _ in mappings]
 
-    def copy_from(source_root: Path) -> list[str]:
+    def stage_from(source_root: Path, *, move_files: bool) -> list[str]:
         staged: list[str] = []
         total_bytes = 0
         for hf_rel, bundle_rel in mappings:
@@ -66,7 +66,10 @@ def stage_release_models(
                 )
             dst = out_dir / bundle_rel
             dst.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copy2(src, dst, follow_symlinks=True)
+            if move_files:
+                shutil.move(str(src), str(dst))
+            else:
+                shutil.copy2(src, dst, follow_symlinks=True)
             total_bytes += dst.stat().st_size
             staged.append(bundle_rel)
         print(
@@ -76,7 +79,7 @@ def stage_release_models(
         return staged
 
     if local_source is not None:
-        return copy_from(local_source.resolve())
+        return stage_from(local_source.resolve(), move_files=False)
 
     try:
         from huggingface_hub import snapshot_download
@@ -86,7 +89,7 @@ def stage_release_models(
             'python -m pip install "huggingface_hub>=0.26"'
         ) from exc
 
-    with tempfile.TemporaryDirectory(prefix="pm-hf-models-") as tmp:
+    with tempfile.TemporaryDirectory(prefix="pm-hf-models-", dir=out_dir.parent) as tmp:
         download_root = Path(tmp)
         print(
             f"[models] Downloading {len(hf_files)} active model files from {repo_id} ...",
@@ -98,7 +101,7 @@ def stage_release_models(
             allow_patterns=hf_files,
             token=os.environ.get("HF_TOKEN") or None,
         )
-        return copy_from(download_root)
+        return stage_from(download_root, move_files=True)
 
 
 def main() -> int:
