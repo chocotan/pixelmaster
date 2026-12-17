@@ -390,19 +390,38 @@ fn populate_native_hd_roi_inputs(
             &l1_p,
         ),
     );
+    // Cluster spatially adjacent native HD crops (e.g. tiled BodyBlemish) into <= 2200px source
+    // regions so GPU L1 readbacks run in 2-3 batches instead of one round-trip per tile.
+    let clusters = cluster_native_hd_pending(&pending, 2200);
     let mut prepared = Vec::with_capacity(pending.len());
-    for (rect, [sx, sy, sw, sh]) in pending {
+    for cluster in clusters {
         session.cancel.check()?;
+        let [cx, cy, cw, ch] = cluster.source_box;
         let region = run_with_renderer_retry(session, &l1_hp, |engine| {
-            super::super::base::render_base_region(engine, sx, sy, sw, sh, &l1_hp)
+            super::super::base::render_base_region(engine, cx, cy, cw, ch, &l1_hp)
         })?;
-        let rgb = resample_rgba_to_source_rgb(
-            &region.rgba,
-            region.width as usize,
-            region.height as usize,
-            edge,
-        )?;
-        prepared.push((rect, Arc::new(rgb)));
+        let reg_w = region.width as usize;
+        let reg_h = region.height as usize;
+        for &idx in &cluster.indices {
+            let (rect, [sx, sy, sw, sh]) = pending[idx];
+            let rgb = if cluster.indices.len() == 1 && sx == cx && sy == cy && sw == cw && sh == ch {
+                resample_rgba_to_source_rgb(&region.rgba, reg_w, reg_h, edge)?
+            } else {
+                let ox = (sx - cx) as usize;
+                let oy = (sy - cy) as usize;
+                let sub_w = (sw as usize).min(reg_w.saturating_sub(ox));
+                let sub_h = (sh as usize).min(reg_h.saturating_sub(oy));
+                let mut sub_rgba = vec![0u8; sub_w * sub_h * 4];
+                for y in 0..sub_h {
+                    let src_off = ((oy + y) * reg_w + ox) * 4;
+                    let dst_off = y * sub_w * 4;
+                    sub_rgba[dst_off..dst_off + sub_w * 4]
+                        .copy_from_slice(&region.rgba[src_off..src_off + sub_w * 4]);
+                }
+                resample_rgba_to_source_rgb(&sub_rgba, sub_w, sub_h, edge)?
+            };
+            prepared.push((rect, Arc::new(rgb)));
+        }
     }
     if let Some(cache) = session.retouch.caches[frame.request.view.slot()].as_mut() {
         for (rect, rgb) in prepared {
@@ -410,6 +429,50 @@ fn populate_native_hd_roi_inputs(
         }
     }
     Ok(())
+}
+
+struct NativeHdCluster {
+    source_box: [u32; 4], // [x, y, w, h]
+    indices: Vec<usize>,
+}
+
+fn cluster_native_hd_pending(pending: &[([u32; 4], [u32; 4])], max_span: u32) -> Vec<NativeHdCluster> {
+    let mut clusters: Vec<NativeHdCluster> = Vec::new();
+    for (idx, &(_, [sx, sy, sw, sh])) in pending.iter().enumerate() {
+        let sx1 = sx.saturating_add(sw);
+        let sy1 = sy.saturating_add(sh);
+        let mut best: Option<(usize, u64, [u32; 4])> = None;
+        for (ci, c) in clusters.iter().enumerate() {
+            let [cx, cy, cw, ch] = c.source_box;
+            let nx0 = cx.min(sx);
+            let ny0 = cy.min(sy);
+            let nx1 = cx.saturating_add(cw).max(sx1);
+            let ny1 = cy.saturating_add(ch).max(sy1);
+            let nw = nx1 - nx0;
+            let nh = ny1 - ny0;
+            if nw <= max_span && nh <= max_span {
+                let merged_area = nw as u64 * nh as u64;
+                let sum_area = cw as u64 * ch as u64 + sw as u64 * sh as u64;
+                // Only merge when the bounding box does not waste > 2.2x pixels in empty space.
+                if merged_area * 10 <= sum_area * 22 {
+                    let overhead = merged_area.saturating_sub(sum_area);
+                    if best.is_none_or(|b| overhead < b.1) {
+                        best = Some((ci, overhead, [nx0, ny0, nw, nh]));
+                    }
+                }
+            }
+        }
+        if let Some((ci, _, merged_box)) = best {
+            clusters[ci].source_box = merged_box;
+            clusters[ci].indices.push(idx);
+        } else {
+            clusters.push(NativeHdCluster {
+                source_box: [sx, sy, sw, sh],
+                indices: vec![idx],
+            });
+        }
+    }
+    clusters
 }
 
 /// Area-averaging downsample from a higher-resolution `SourceRgb` into `edge x edge`.

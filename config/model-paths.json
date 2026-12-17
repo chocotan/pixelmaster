@@ -202,7 +202,8 @@
     },
     "body_blemish_deep": {
       "model": "retouch/body_blemish_deep.onnx",
-      "report": "retouch/body_blemish_deep.onnx.export.json"
+      "report": "retouch/body_blemish_deep.onnx.export.json",
+      "developmentOnly": true
     },
     "quzhi": {
       "model": "retouch/quzhi.onnx",

@@ -240,3 +240,109 @@ pub(crate) fn rasterize_strict_mole_landmark_protection(lm: &[[f32; 2]], edge: u
     }
     prot
 }
+
+fn fill_rotated_smooth_ellipse(
+    buf: &mut [f32],
+    edge: usize,
+    frame: &HeadFrame,
+    u_c: f32,
+    v_c: f32,
+    rx: f32,
+    ry: f32,
+    inner_r: f32,
+) {
+    if rx <= 1e-3 || ry <= 1e-3 || edge == 0 {
+        return;
+    }
+    let cx = frame.origin[0] + frame.ex[0] * u_c + frame.ey[0] * v_c;
+    let cy = frame.origin[1] + frame.ex[1] * u_c + frame.ey[1] * v_c;
+    let bound = rx.max(ry) + 1.5;
+    let x0 = ((cx - bound).floor() as isize).clamp(0, edge as isize) as usize;
+    let x1 = ((cx + bound).ceil() as isize).clamp(0, edge as isize) as usize;
+    let y0 = ((cy - bound).floor() as isize).clamp(0, edge as isize) as usize;
+    let y1 = ((cy + bound).ceil() as isize).clamp(0, edge as isize) as usize;
+    let inv_rx = 1.0 / rx;
+    let inv_ry = 1.0 / ry;
+    for y in y0..y1 {
+        let py = y as f32 + 0.5;
+        let row = y * edge;
+        for x in x0..x1 {
+            let pt = [x as f32 + 0.5, py];
+            let du = (frame.proj_u(pt) - u_c) * inv_rx;
+            let dv = (frame.proj_v(pt) - v_c) * inv_ry;
+            let r2 = du * du + dv * dv;
+            if r2 >= 1.0 {
+                continue;
+            }
+            let r = r2.sqrt();
+            let val = if r <= inner_r {
+                1.0
+            } else {
+                smoothstep(1.0, inner_r, r)
+            };
+            let dst = &mut buf[row + x];
+            if val > *dst {
+                *dst = val;
+            }
+        }
+    }
+}
+
+/// Head-roll-aware upper/lower eyelash and eye-rim protection mask for facial blemish removal.
+/// Covers flared upper eyelashes and lower lash roots missing from 22-class `FaceParsing`
+/// while staying well clear of under-eye tear moles and cheek freckles (`>= 1.5 * eye_height`).
+pub(crate) fn rasterize_eyelash_rim_protection(lm: &[[f32; 2]], edge: usize) -> Vec<f32> {
+    let mut prot = vec![0.0f32; edge * edge];
+    if lm.len() != 106 || edge == 0 {
+        return prot;
+    }
+    let Some(frame) = HeadFrame::from_landmarks(lm, HeadFrame::eye_mid(lm), lm[86]) else {
+        return prot;
+    };
+    const EYES: [&[usize]; 2] = [
+        &[33, 34, 35, 36, 37, 38, 39, 40, 41, 42],
+        &[87, 88, 89, 90, 91, 92, 93, 94, 95, 96],
+    ];
+    for idxs in EYES {
+        let (mut u0, mut u1, mut v0, mut v1) =
+            (f32::INFINITY, f32::NEG_INFINITY, f32::INFINITY, f32::NEG_INFINITY);
+        for &i in idxs {
+            let u = frame.proj_u(lm[i]);
+            let v = frame.proj_v(lm[i]);
+            u0 = u0.min(u);
+            u1 = u1.max(u);
+            v0 = v0.min(v);
+            v1 = v1.max(v);
+        }
+        let u_c = 0.5 * (u0 + u1);
+        let v_c = 0.5 * (v0 + v1);
+        let ew = (u1 - u0).max(10.0);
+        // Clamp eye height for squinted/blinking eyes so lash protection stays physically sized.
+        let eh = (v1 - v0).max(ew * 0.28);
+        // Upper lid + flared upper lash arc (reaches ~0.68*eh above upper lid, clears eyebrows
+        // while keeping outer temple blemishes outside `0.60*ew` editable).
+        fill_rotated_smooth_ellipse(
+            &mut prot,
+            edge,
+            &frame,
+            u_c,
+            v_c - 0.24 * eh,
+            (0.60 * ew).max(6.0),
+            (0.94 * eh).max(5.0),
+            0.76,
+        );
+        // Lower lash rim + curled mascara lower lashes (reaches ~0.88*eh below lower lid,
+        // still >=0.55*eh clear of under-eye tear moles at ~2.0*eh).
+        fill_rotated_smooth_ellipse(
+            &mut prot,
+            edge,
+            &frame,
+            u_c,
+            v_c + 0.36 * eh,
+            (0.56 * ew).max(5.5),
+            (1.02 * eh).max(4.5),
+            0.78,
+        );
+    }
+    prot
+}

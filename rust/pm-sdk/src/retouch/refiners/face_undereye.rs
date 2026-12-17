@@ -6,7 +6,7 @@ use super::{DeltaRefiner, RefineCtx};
 use crate::retouch::dsp::smoothstep;
 use crate::retouch::features::{Context, Roi};
 use crate::retouch::guards::anatomy::BOTH_BROW_LANDMARKS;
-use crate::retouch::guards::face_landmarks_in_roi;
+use crate::retouch::guards::{face_landmarks_in_roi, HeadFrame, HeadRollBelt};
 use crate::retouch::registry::StageId;
 
 struct UnderEyeZones {
@@ -65,13 +65,18 @@ fn under_eye_zones(lm: &[[f32; 2]], edge: usize) -> UnderEyeZones {
             (p_left[1] + p_right[1]) * 0.5,
         ];
         let half_w = eye_w * 0.5;
+        let d_scale = eye_w.max(ie * 0.42);
         let low_sag = ((p_low[0] - c_mid[0]) * ey[0] + (p_low[1] - c_mid[1]) * ey[1]).max(0.0);
 
-        let pad = eye_w * 1.25;
-        let x0 = ((c_mid[0] - pad).floor() as isize).max(0) as usize;
-        let x1 = ((c_mid[0] + pad).ceil() as isize).min(edge as isize - 1) as usize;
-        let y0 = ((c_mid[1] - eye_w * 0.3).floor() as isize).max(0) as usize;
-        let y1 = ((c_mid[1] + eye_w * 1.35).ceil() as isize).min(edge as isize - 1) as usize;
+        let pad = d_scale * 1.35;
+        let x0_i = ((c_mid[0] - pad).floor() as isize).max(0);
+        let x1_i = ((c_mid[0] + pad).ceil() as isize).min(edge as isize - 1);
+        let y0_i = ((c_mid[1] - d_scale * 0.35).floor() as isize).max(0);
+        let y1_i = ((c_mid[1] + d_scale * 1.40).ceil() as isize).min(edge as isize - 1);
+        if x0_i > x1_i || y0_i > y1_i {
+            continue;
+        }
+        let (x0, x1, y0, y1) = (x0_i as usize, x1_i as usize, y0_i as usize, y1_i as usize);
 
         for y in y0..=y1 {
             let row = y * edge;
@@ -79,12 +84,12 @@ fn under_eye_zones(lm: &[[f32; 2]], edge: usize) -> UnderEyeZones {
                 let dx = x as f32 + 0.5 - c_mid[0];
                 let dy = y as f32 + 0.5 - c_mid[1];
                 let u = (dx * ex[0] + dy * ex[1]) / half_w;
-                if u.abs() > 1.20 {
+                if u.abs() > 1.24 {
                     continue;
                 }
                 let v = dx * ey[0] + dy * ey[1];
                 let y_lid = low_sag * (1.0 - (u * u).min(1.0));
-                let d_rel = (v - y_lid) / eye_w;
+                let d_rel = (v - y_lid) / d_scale;
                 if d_rel <= 0.0 || d_rel > 1.05 {
                     continue;
                 }
@@ -129,7 +134,7 @@ fn under_eye_zones(lm: &[[f32; 2]], edge: usize) -> UnderEyeZones {
                 if eb_gw > eyebag_gate[row + x] {
                     eyebag_gate[row + x] = eb_gw;
                 }
-                let dc_gw = corridor_gate(0.09, 0.19, 0.52, 0.74, 1.00, 1.12);
+                let dc_gw = corridor_gate(0.09, 0.19, 0.58, 0.82, 1.10, 1.18);
                 if dc_gw > dark_circle_gate[row + x] {
                     dark_circle_gate[row + x] = dc_gw;
                 }
@@ -151,29 +156,17 @@ impl DeltaRefiner for UnderEyeRefiner {
         let edge = ctx.edge;
 
         if let Some(lm) = face_landmarks_in_roi(ctx.context, ctx.roi, ctx.rect, edge) {
-            let brow_y = BOTH_BROW_LANDMARKS
-                .iter()
-                .map(|&i| lm[i][1])
-                .fold(f32::NEG_INFINITY, f32::max);
-            let eye_y = 0.5 * (lm[33][1] + lm[87][1]);
-            let band = (eye_y - brow_y).abs().max(12.0);
-            let y_zero = brow_y;
-            let y_full = brow_y + band * 0.65;
-            if y_full > y_zero + 1.0 {
-                for y in 0..edge {
-                    let yf = y as f32 + 0.5;
-                    if yf >= y_full {
-                        break;
-                    }
-                    let keep = if yf <= y_zero {
-                        0.0
-                    } else {
-                        smoothstep(y_zero, y_full, yf)
-                    };
-                    let row = y * edge * 3;
-                    for x in 0..edge * 3 {
-                        delta_512[row + x] *= keep;
-                    }
+            if let Some(frame) = HeadFrame::from_landmarks(&lm, HeadFrame::eye_mid(&lm), lm[80]) {
+                let brow_v = BOTH_BROW_LANDMARKS
+                    .iter()
+                    .map(|&i| frame.proj_v(lm[i]))
+                    .fold(f32::NEG_INFINITY, f32::max);
+                let eye_v = 0.5 * (frame.proj_v(lm[33]) + frame.proj_v(lm[87]));
+                let band = (eye_v - brow_v).abs().max(12.0);
+                let v_zero = brow_v;
+                let v_full = brow_v + band * 0.65;
+                if v_full > v_zero + 1.0 {
+                    HeadRollBelt::KeepBelow { v_zero, v_full }.apply(&frame, edge, delta_512);
                 }
             }
         }
@@ -197,7 +190,7 @@ impl DeltaRefiner for UnderEyeRefiner {
             }
         }
 
-        let w_scale = if ctx.stage == StageId::Hyq { 0.55f32 } else { 1.0f32 };
+        let w_scale = if ctx.stage == StageId::Hyq { 0.95f32 } else { 1.0f32 };
         if (w_scale - 1.0).abs() > 1e-4 {
             Some(zones.wocan.into_iter().map(|v| v * w_scale).collect())
         } else {

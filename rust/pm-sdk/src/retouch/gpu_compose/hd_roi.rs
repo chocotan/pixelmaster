@@ -1,18 +1,24 @@
 //! High-resolution ROI delta preparation and high-frequency patch restoration.
 
+use std::borrow::Cow;
+
 use rayon::prelude::*;
 
 use crate::retouch::dsp;
+use crate::retouch::params::SparseSubParams;
 use crate::retouch::registry::{StageId, COUNT};
 use crate::retouch::{Cache, Gpu512Batch, StageData};
 
-/// Reference to a high-resolution `StageData::Gpu512` ROI batch (e.g. 1024px `StageId::Blemish`)
+/// Reference to a high-resolution ROI delta batch (from `StageData::Gpu512` or `Stage::hd_batch`)
 /// whose fine detail would otherwise be blurred when projected through a smaller canonical canvas.
 #[derive(Clone, Copy)]
 pub(in crate::retouch) struct HighResRoiDetail<'a> {
+    pub stage_id: StageId,
     pub batch: &'a Gpu512Batch,
     pub degree: f32,
     pub mask_div_080: bool,
+    pub feather_overlap: bool,
+    pub sub: SparseSubParams,
 }
 
 #[derive(Clone, Copy)]
@@ -34,40 +40,57 @@ pub(in crate::retouch) fn flyaway_guide<'a>(
     Some(FlyawayGuide { coverage, scale })
 }
 
-/// Extract a single active high-res `StageData::Gpu512` ROI batch if its model edge exceeds its canonical ROI size.
+/// Extract a single active high-res ROI batch if its model edge exceeds its canonical ROI size.
 pub(in crate::retouch) fn high_res_stage_detail<'a>(
     cache: &'a Cache,
     stage_id: StageId,
     strengths: &[f32; COUNT],
+    sub: SparseSubParams,
 ) -> Option<HighResRoiDetail<'a>> {
     let idx = stage_id.index();
     let deg = (strengths[idx] / 100.0).clamp(0.0, 1.0);
     if deg <= 0.0 {
         return None;
     }
-    let StageData::Gpu512(batch) = &cache.stages[idx].as_ref()?.data else {
-        return None;
+    let stage = cache.stages[idx].as_ref()?;
+    let batch = match &stage.data {
+        StageData::Gpu512(batch) => batch,
+        StageData::Sparse(_) => stage.hd_batch.as_ref()?,
+        StageData::Full(_) => return None,
     };
     let has_super_res = batch.deltas.iter().zip(&batch.full_roi_rects).any(|(d, r)| {
         let rw = r[2].saturating_sub(r[0]);
         let rh = r[3].saturating_sub(r[1]);
         rw > 0 && rh > 0 && d.edge as u32 > rw.max(rh)
     });
+    let feather_overlap = stage_id == StageId::BodyBlemish && batch.deltas.len() > 1;
     has_super_res.then_some(HighResRoiDetail {
+        stage_id,
         batch,
         degree: deg,
-        mask_div_080: true,
+        mask_div_080: !matches!(stage_id, StageId::BlemishMultiHead | StageId::Hyq),
+        feather_overlap,
+        sub,
     })
 }
 
-/// Extract all active super-resolved face ROI delta batches (`Blemish` 1024px, `Quzhi` 768px, `Qyg` 512px) in `EXEC_ORDER`.
+/// Extract all active super-resolved ROI delta batches (`Blemish`, `BlemishMultiHead`,
+/// `Quzhi`, `Hyq`, `Qyg`, `BodyBlemish`) in `EXEC_ORDER`.
 pub(in crate::retouch) fn high_res_roi_details<'a>(
     cache: &'a Cache,
     strengths: &[f32; COUNT],
+    sub: SparseSubParams,
 ) -> Vec<HighResRoiDetail<'a>> {
     let mut details = Vec::new();
-    for stage_id in [StageId::Blemish, StageId::Quzhi, StageId::Qyg] {
-        if let Some(detail) = high_res_stage_detail(cache, stage_id, strengths) {
+    for stage_id in [
+        StageId::Blemish,
+        StageId::BlemishMultiHead,
+        StageId::Quzhi,
+        StageId::Hyq,
+        StageId::Qyg,
+        StageId::BodyBlemish,
+    ] {
+        if let Some(detail) = high_res_stage_detail(cache, stage_id, strengths, sub) {
             details.push(detail);
         }
     }
@@ -111,8 +134,8 @@ pub(in crate::retouch) fn add_hd_roi_hf_into_patch(
                     let v = (cy + 0.5 - rt as f64) / (rb - rt) as f64;
                     if (0.0..=1.0).contains(&u) && (0.0..=1.0).contains(&v) {
                         let target = sample_hd_roi_masked(
-                            roi.delta,
-                            roi.mask,
+                            &roi.delta,
+                            &roi.mask,
                             roi.edge,
                             u,
                             v,
@@ -140,8 +163,8 @@ pub(in crate::retouch) fn add_hd_roi_hf_into_patch(
 pub(super) struct PreparedHdRoi<'a> {
     pub(super) rect: [u32; 4],
     pub(super) edge: usize,
-    pub(super) delta: &'a [f32],
-    pub(super) mask: &'a [f32],
+    pub(super) delta: Cow<'a, [f32]>,
+    pub(super) mask: Cow<'a, [f32]>,
     pub(super) degree: f32,
     pub(super) mask_div_080: bool,
     /// Canonical-resolution masked delta padded with a 1px zero border (`(rw + 2) x (rh + 2) x 3`).
@@ -179,6 +202,126 @@ pub(super) fn sample_hd_roi_masked(
     ]
 }
 
+#[inline]
+fn feather_uv(u: f32, v: f32) -> f32 {
+    let du = u.min(1.0 - u);
+    let dv = v.min(1.0 - v);
+    let tx = (du / 0.12).clamp(0.0, 1.0);
+    let ty = (dv / 0.12).clamp(0.0, 1.0);
+    (tx * tx * (3.0 - 2.0 * tx)) * (ty * ty * (3.0 - 2.0 * ty))
+}
+
+#[inline]
+fn rects_overlap(a: [u32; 4], b: [u32; 4]) -> bool {
+    a[0].max(b[0]) < a[2].min(b[2]) && a[1].max(b[1]) < a[3].min(b[3])
+}
+
+/// Bake `BlemishMultiHead` tri-mask + optional texture-keep high-frequency term into an effective
+/// 512px delta matching `stages.rs::apply_sparse_patch_row` 1:1.
+fn bake_multihead_hd_delta(
+    delta: &[f32],
+    mm: &[f32],
+    hf: Option<&[f32]>,
+    edge: usize,
+    deg: f32,
+    sub: SparseSubParams,
+) -> Vec<f32> {
+    let n = edge * edge;
+    let a_val = sub.blemish_acne.clamp(0.0, 1.0);
+    let f_val = sub.blemish_spot.clamp(0.0, 1.0);
+    let t_val = sub.blemish_texture.clamp(0.0, 1.0);
+    let hf_opt = (t_val > 0.0).then_some(hf).flatten();
+    let mut baked = vec![0.0f32; n * 3];
+    for p in 0..n {
+        let s = p * 3;
+        let bm = mm[s];
+        let am = mm[s + 1];
+        let fm = mm[s + 2];
+        let base_u = am.max(fm);
+        let rem = (bm - base_u).max(0.0);
+        let alpha = (deg * ((am * a_val).max(fm * f_val) + rem * (a_val * f_val))).clamp(0.0, 1.0);
+        if alpha > 1e-4 {
+            let tw = 0.45 * t_val * alpha;
+            if let Some(hf_buf) = hf_opt {
+                baked[s] = delta[s] * alpha + hf_buf[s] * tw;
+                baked[s + 1] = delta[s + 1] * alpha + hf_buf[s + 1] * tw;
+                baked[s + 2] = delta[s + 2] * alpha + hf_buf[s + 2] * tw;
+            } else {
+                baked[s] = delta[s] * alpha;
+                baked[s + 1] = delta[s + 1] * alpha;
+                baked[s + 2] = delta[s + 2] * alpha;
+            }
+        }
+    }
+    baked
+}
+
+/// Build an effective 512px mask for a tiled `BodyBlemish` ROI with 12% edge feathering and
+/// partition-of-unity overlap normalization matching `overlap.rs::normalize_overlapping_patches`.
+fn build_feathered_overlap_mask(
+    batch: &Gpu512Batch,
+    roi_idx: usize,
+    mask_div_080: bool,
+) -> Vec<f32> {
+    let entry = &batch.deltas[roi_idx];
+    let rect = batch.full_roi_rects[roi_idx];
+    let [rl, rt, rr, rb] = rect;
+    let rw = (rr - rl) as f64;
+    let rh = (rb - rt) as f64;
+    let edge = entry.edge;
+    let raw_mask = entry.mask_512.as_ref();
+    let neighbors: Vec<usize> = (0..batch.deltas.len())
+        .filter(|&j| j != roi_idx && rects_overlap(rect, batch.full_roi_rects[j]))
+        .collect();
+    let mut out = vec![0.0f32; edge * edge];
+    out.par_chunks_exact_mut(edge)
+        .enumerate()
+        .for_each(|(py, row)| {
+            let v = (py as f64 + 0.5) / edge as f64;
+            let cy = rt as f64 + v * rh;
+            let base = py * edge;
+            for px in 0..edge {
+                let m = raw_mask[base + px];
+                if m <= 0.0 {
+                    continue;
+                }
+                let alpha = if mask_div_080 {
+                    (m / 0.80).clamp(0.0, 1.0)
+                } else {
+                    m.clamp(0.0, 1.0)
+                };
+                let u = (px as f64 + 0.5) / edge as f64;
+                let w_self = feather_uv(u as f32, v as f32);
+                if w_self <= 0.0 {
+                    continue;
+                }
+                let mut w_sum = w_self;
+                if !neighbors.is_empty() {
+                    let cx = rl as f64 + u * rw;
+                    for &j in &neighbors {
+                        let [nl, nt, nr, nb] = batch.full_roi_rects[j];
+                        if cx < nl as f64 || cx >= nr as f64 || cy < nt as f64 || cy >= nb as f64 {
+                            continue;
+                        }
+                        let nu = (cx - nl as f64) / (nr - nl) as f64;
+                        let nv = (cy - nt as f64) / (nb - nt) as f64;
+                        let n_entry = &batch.deltas[j];
+                        let n_edge = n_entry.edge;
+                        let nx = ((nu * n_edge as f64).floor() as isize)
+                            .clamp(0, n_edge as isize - 1) as usize;
+                        let ny = ((nv * n_edge as f64).floor() as isize)
+                            .clamp(0, n_edge as isize - 1) as usize;
+                        if n_entry.mask_512[ny * n_edge + nx] > 0.0 {
+                            w_sum += feather_uv(nu as f32, nv as f32);
+                        }
+                    }
+                }
+                row[px] = alpha * (w_self / w_sum.max(1.0));
+            }
+        });
+    out
+}
+
 pub(super) fn prepare_hd_rois<'a>(
     details: &[HighResRoiDetail<'a>],
     vis_cx0: f64,
@@ -191,7 +334,13 @@ pub(super) fn prepare_hd_rois<'a>(
     }
     let mut out = Vec::new();
     for hd in details {
-        for (entry, &rect) in hd.batch.deltas.iter().zip(&hd.batch.full_roi_rects) {
+        for (roi_idx, (entry, &rect)) in hd
+            .batch
+            .deltas
+            .iter()
+            .zip(&hd.batch.full_roi_rects)
+            .enumerate()
+        {
             let [rl, rt, rr, rb] = rect;
             let rw = rr.saturating_sub(rl) as usize;
             let rh = rb.saturating_sub(rt) as usize;
@@ -205,14 +354,77 @@ pub(super) fn prepare_hd_rois<'a>(
             {
                 continue;
             }
+            let edge = entry.edge;
+            let (delta, mask, degree, div080): (Cow<'a, [f32]>, Cow<'a, [f32]>, f32, bool) =
+                if hd.stage_id == StageId::BlemishMultiHead {
+                    if let Some(mm) = entry.multihead_masks_512.as_deref() {
+                        let baked = bake_multihead_hd_delta(
+                            entry.delta_512.as_ref(),
+                            mm,
+                            entry.high_freq_512.as_deref(),
+                            edge,
+                            hd.degree,
+                            hd.sub,
+                        );
+                        (
+                            Cow::Owned(baked),
+                            Cow::Owned(vec![1.0f32; edge * edge]),
+                            1.0,
+                            false,
+                        )
+                    } else {
+                        (
+                            Cow::Borrowed(entry.delta_512.as_ref()),
+                            Cow::Borrowed(entry.mask_512.as_ref()),
+                            hd.degree,
+                            hd.mask_div_080,
+                        )
+                    }
+                } else if hd.stage_id == StageId::Hyq {
+                    let wk = hd.sub.wocan_keep.clamp(0.0, 1.0);
+                    let w_src = (wk > 0.0).then_some(entry.wocan_512.as_deref()).flatten();
+                    let eff_mask: Vec<f32> = entry
+                        .mask_512
+                        .iter()
+                        .enumerate()
+                        .map(|(i, &m)| {
+                            if m <= 0.0 {
+                                0.0
+                            } else if let Some(w) = w_src {
+                                (1.0 - wk * w[i].clamp(0.0, 1.0)).clamp(0.0, 1.0)
+                            } else {
+                                1.0
+                            }
+                        })
+                        .collect();
+                    (
+                        Cow::Borrowed(entry.delta_512.as_ref()),
+                        Cow::Owned(eff_mask),
+                        hd.degree,
+                        false,
+                    )
+                } else if hd.feather_overlap {
+                    let feathered = build_feathered_overlap_mask(hd.batch, roi_idx, hd.mask_div_080);
+                    (
+                        Cow::Borrowed(entry.delta_512.as_ref()),
+                        Cow::Owned(feathered),
+                        hd.degree,
+                        false,
+                    )
+                } else {
+                    (
+                        Cow::Borrowed(entry.delta_512.as_ref()),
+                        Cow::Borrowed(entry.mask_512.as_ref()),
+                        hd.degree,
+                        hd.mask_div_080,
+                    )
+                };
+
             let pw = rw + 2;
             let ph = rh + 2;
             let mut canon_padded = vec![0.0f32; pw * ph * 3];
-            let delta = entry.delta_512.as_ref();
-            let mask = entry.mask_512.as_ref();
-            let edge = entry.edge;
-            let degree = hd.degree;
-            let div080 = hd.mask_div_080;
+            let delta_ref = delta.as_ref();
+            let mask_ref = mask.as_ref();
             canon_padded
                 .par_chunks_exact_mut(pw * 3)
                 .enumerate()
@@ -222,7 +434,7 @@ pub(super) fn prepare_hd_rois<'a>(
                     let v = ((py - 1) as f64 + 0.5) / rh as f64;
                     for px in 0..rw {
                         let u = (px as f64 + 0.5) / rw as f64;
-                        let d = sample_hd_roi_masked(delta, mask, edge, u, v, degree, div080);
+                        let d = sample_hd_roi_masked(delta_ref, mask_ref, edge, u, v, degree, div080);
                         let dst = (px + 1) * 3;
                         row[dst] = d[0];
                         row[dst + 1] = d[1];

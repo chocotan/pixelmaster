@@ -169,9 +169,10 @@ impl Session {
         );
         let sampled = Instant::now();
         let strengths = released_degrees(params, self.config.retouch_models_dir.as_deref());
+        let sub = SparseSubParams::from_params(params);
         let preview_cache = self.retouch.caches[View::Preview.slot()].as_ref();
         let hd_details = preview_cache
-            .map(|c| gpu_compose::high_res_roi_details(c, &strengths))
+            .map(|c| gpu_compose::high_res_roi_details(c, &strengths, sub))
             .unwrap_or_default();
         let l1_base_rgba = preview_cache.map(|c| c.base.rgba.as_slice());
         let mut output = gpu_compose::project_region_residual_with_hd_rois(
@@ -210,7 +211,8 @@ impl Session {
         if self.zoom_key(recipe, params, [full.0, full.1]).ok().flatten().as_ref() != Some(&material.key) { return; }
         material.gpu.get_or_init(|| {
             let strengths = released_degrees(params, self.config.retouch_models_dir.as_deref());
-            let details = gpu_compose::high_res_roi_details(cache, &strengths);
+            let sub = SparseSubParams::from_params(params);
+            let details = gpu_compose::high_res_roi_details(cache, &strengths, sub);
             let guide = gpu_compose::flyaway_guide(cache, &strengths);
             gpu_compose::zoom::ZoomProjector::new(device, &material.reference, &cache.base.rgba, &material.canonical, &details, guide)
                 .map(|p| (device.clone(), p))

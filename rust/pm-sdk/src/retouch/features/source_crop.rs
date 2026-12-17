@@ -28,8 +28,8 @@ pub(in crate::retouch) fn resized_source_for_stage(
     if let Some(full_rgb) = running_rgb {
         let full_w = cache.base.width as usize;
         if let (Some(hd_base), Some(base_rgb)) = (hd, cache.base_rgb_f32.as_deref()) {
-            return Ok(Arc::new(compose_hd_running_roi(
-                cache, stage, strengths, full_rgb, base_rgb, full_w, hd_base, rect, edge,
+            return Ok(Arc::new(compose_hd_running_roi_with_sub(
+                cache, stage, strengths, sub, full_rgb, base_rgb, full_w, hd_base, rect, edge,
             )?));
         }
         return Ok(Arc::new(resize_roi_from_rgb(full_rgb, full_w, rect, edge)?));
@@ -112,6 +112,33 @@ pub(in crate::retouch) fn compose_hd_running_roi(
     rect: [u32; 4],
     edge: usize,
 ) -> Result<SourceRgb> {
+    compose_hd_running_roi_with_sub(
+        cache,
+        stage,
+        strengths,
+        SparseSubParams::default(),
+        running_rgb,
+        base_rgb,
+        full_w,
+        hd_base,
+        rect,
+        edge,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(in crate::retouch) fn compose_hd_running_roi_with_sub(
+    cache: &Cache,
+    stage: usize,
+    strengths: &[f32; COUNT],
+    sub: SparseSubParams,
+    running_rgb: &[f32],
+    base_rgb: &[f32],
+    full_w: usize,
+    hd_base: &SourceRgb,
+    rect: [u32; 4],
+    edge: usize,
+) -> Result<SourceRgb> {
     let [l, t, r, b] = rect;
     let rw = (r - l) as usize;
     let rh = (b - t) as usize;
@@ -151,11 +178,11 @@ pub(in crate::retouch) fn compose_hd_running_roi(
                 }
             }
         });
-    for earlier_hd in [StageId::Blemish, StageId::Quzhi] {
+    for earlier_hd in [StageId::Blemish, StageId::BlemishMultiHead, StageId::Quzhi] {
         if stage == earlier_hd.index() {
             break;
         }
-        if let Some(hd_detail) = high_res_stage_detail(cache, earlier_hd, strengths) {
+        if let Some(hd_detail) = high_res_stage_detail(cache, earlier_hd, strengths, sub) {
             add_hd_roi_hf_into_patch(&mut pixels, edge, rect, cache.origin, hd_detail);
         }
     }

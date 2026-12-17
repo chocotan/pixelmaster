@@ -7,7 +7,10 @@ use rayon::prelude::*;
 use crate::retouch::dsp::{box_blur_gray_2d, dilate_blur_2d, smoothstep};
 use crate::retouch::features::rois::{eye_sclera_and_iris_core, SemanticPoint};
 use crate::retouch::features::{Context, MaskMode, Roi};
-use crate::retouch::guards::{face_landmarks_in_roi, rasterize_strict_mole_landmark_protection};
+use crate::retouch::guards::{
+    face_landmarks_in_roi, rasterize_eyelash_rim_protection,
+    rasterize_strict_mole_landmark_protection,
+};
 
 type Checkpoint<'a> = &'a (dyn Fn() -> Result<()> + Sync);
 
@@ -200,9 +203,23 @@ pub(super) fn apply_prot_dilation(
     context: &Context, roi: Roi, rect: [u32; 4], edge: usize, raw_skin: &[f32], raw_prot: &[f32],
 ) -> Vec<f32> {
     let strict = roi.mode == MaskMode::StrictMole;
-    let prot_dil = dilate_blur_2d(raw_prot, edge, if strict { 4 } else { 3 }, 2);
-    let lm_prot = strict.then(|| face_landmarks_in_roi(context, roi, rect, edge))
-        .flatten().map(|lm| rasterize_strict_mole_landmark_protection(&lm, edge));
+    let eye_safe = roi.mode == MaskMode::BlemishEyeSafe;
+    // Scale morphology radii proportionally with model edge so 1024px stages keep full physical protection width.
+    let edge_scale = (edge as f32 / 512.0).max(1.0);
+    let dil_r = ((if strict { 4.0 } else { 3.0 }) * edge_scale).round() as usize;
+    let blur_r = (2.0 * edge_scale).round() as usize;
+    let prot_dil = dilate_blur_2d(raw_prot, edge, dil_r, blur_r);
+    let lm_prot = if strict || eye_safe {
+        face_landmarks_in_roi(context, roi, rect, edge).map(|lm| {
+            if strict {
+                rasterize_strict_mole_landmark_protection(&lm, edge)
+            } else {
+                rasterize_eyelash_rim_protection(&lm, edge)
+            }
+        })
+    } else {
+        None
+    };
     let scale = if strict { 1.50 } else { 1.35 };
     (0..edge * edge).map(|i| {
         let p_seg = (prot_dil[i] * scale).clamp(0.0, 1.0);

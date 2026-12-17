@@ -240,26 +240,35 @@ impl Context {
         rects
     }
 
-    /// Connected-component exposed body-skin ROIs (`BodySkin \ AllFace`) matching
-    /// `prepare_exposed_skin_inputs.py` so arms, neck/chest, and legs are inferred at crisp
-    /// local resolution rather than crushed inside one full-person bounding box.
+    /// Connected-component & scale-bounded exposed body-skin ROIs (`BodySkin \ AllFace`).
+    /// Keeps compact limbs as tight `1.35x` crops while tiling oversized torso/leg regions
+    /// (`> 1024px` on HD photos or `> 0.42 * src_max` / aspect `> 1.9`) into an overlapping
+    /// non-nested 2D skin grid so `512px` body models never suffer 6x-7x downscaling or
+    /// coarse-over-fine overlap dilution.
     pub(in crate::retouch::features) fn body_blemish_rois_for_slot(&self, slot: usize) -> Vec<[u32; 4]> {
+        const MAX_SLOT_TILES: usize = 10;
         let a = &self.analysis;
         let (Some(bank), pw, ph) = (a.local_tone_bank.as_deref(), a.proxy_width as usize, a.proxy_height as usize) else {
             return Vec::new();
         };
-        if pw == 0 || ph == 0 { return Vec::new(); }
+        if pw == 0 || ph == 0 {
+            return Vec::new();
+        }
         let (body_ch, face_ch) = (Sem::BodySkin as usize, Sem::AllFace as usize);
-        let active: Vec<bool> = (0..pw * ph).map(|i| {
-            let sbase = i * LOCAL_TONE_CHANNELS + slot * LOCAL_TONE_SEMANTICS;
-            bank[sbase + body_ch] > 24 && bank[sbase + face_ch] <= 24
-        }).collect();
+        let active: Vec<bool> = (0..pw * ph)
+            .map(|i| {
+                let sbase = i * LOCAL_TONE_CHANNELS + slot * LOCAL_TONE_SEMANTICS;
+                bank[sbase + body_ch] > 24 && bank[sbase + face_ch] <= 24
+            })
+            .collect();
         let min_area = ((pw * ph) / 1500).max(20);
         let (mut visited, mut queue, mut comps) = (vec![false; pw * ph], Vec::with_capacity(256), Vec::new());
         for sy in 0..ph {
             for sx in 0..pw {
                 let start = sy * pw + sx;
-                if !active[start] || visited[start] { continue; }
+                if !active[start] || visited[start] {
+                    continue;
+                }
                 visited[start] = true;
                 queue.clear();
                 queue.push((sx, sy));
@@ -267,7 +276,10 @@ impl Context {
                 while head < queue.len() {
                     let (cx, cy) = queue[head];
                     head += 1;
-                    x0 = x0.min(cx); y0 = y0.min(cy); x1 = x1.max(cx + 1); y1 = y1.max(cy + 1);
+                    x0 = x0.min(cx);
+                    y0 = y0.min(cy);
+                    x1 = x1.max(cx + 1);
+                    y1 = y1.max(cy + 1);
                     for ny in cy.saturating_sub(1)..=(cy + 1).min(ph - 1) {
                         for nx in cx.saturating_sub(1)..=(cx + 1).min(pw - 1) {
                             let ni = ny * pw + nx;
@@ -278,32 +290,177 @@ impl Context {
                         }
                     }
                 }
-                if queue.len() >= min_area { comps.push((queue.len(), x0, y0, x1, y1)); }
+                if queue.len() >= min_area {
+                    comps.push((queue.len(), x0, y0, x1, y1));
+                }
             }
         }
         comps.sort_by(|a, b| b.0.cmp(&a.0));
-        let (sx_scale, sy_scale) = (a.source_width as f64 / pw as f64, a.source_height as f64 / ph as f64);
-        let src_max = (a.source_width.max(a.source_height) as f64).max(1.0);
-        let mut rects = Vec::new();
-        for (_, x0, y0, x1, y1) in comps.into_iter().take(8) {
-            let (sl, st, sr, sb) = (x0 as f64 * sx_scale, y0 as f64 * sy_scale, x1 as f64 * sx_scale, y1 as f64 * sy_scale);
-            let (cw, ch) = ((sr - sl).max(1.0), (sb - st).max(1.0));
-            let oversized = cw.max(ch) > 0.42 * src_max || cw / ch > 1.9 || ch / cw > 1.9;
-            if oversized && rects.len() <= 8 {
-                let sub_boxes = if cw >= ch {
-                    [[sl, st, sl + cw * 0.58, sb], [sl + cw * 0.42, st, sr, sb]]
-                } else {
-                    [[sl, st, sr, st + ch * 0.58], [sl, st + ch * 0.42, sr, sb]]
-                };
-                for sub_box in sub_boxes {
-                    if let Some(rect) = self.project(sub_box, 1.25) { rects.push(rect); }
+        let (src_w, src_h) = (a.source_width as f64, a.source_height as f64);
+        let (sx_scale, sy_scale) = (src_w / pw as f64, src_h / ph as f64);
+        let src_max = src_w.max(src_h).max(1.0);
+        // On high-res photos (> 2048px), cap individual body tiles at 1024px native pixels
+        // (~2.0x to 512px model). On smaller photos, retain the existing 0.42 * src_max scale.
+        let base_tile = (0.42 * src_max).min(1024.0).max(1.0);
+
+        let count_skin_and_centroid = |bx0: f64, by0: f64, bx1: f64, by1: f64| -> (usize, f64, f64, usize) {
+            let px0 = ((bx0 / sx_scale).floor() as isize).clamp(0, pw as isize) as usize;
+            let py0 = ((by0 / sy_scale).floor() as isize).clamp(0, ph as isize) as usize;
+            let px1 = ((bx1 / sx_scale).ceil() as isize).clamp(0, pw as isize) as usize;
+            let py1 = ((by1 / sy_scale).ceil() as isize).clamp(0, ph as isize) as usize;
+            let cell_px = (px1.saturating_sub(px0) * py1.saturating_sub(py0)).max(1);
+            let (mut cnt, mut sx_sum, mut sy_sum) = (0usize, 0.0f64, 0.0f64);
+            for py in py0..py1 {
+                let row = py * pw;
+                for px in px0..px1 {
+                    if active[row + px] {
+                        cnt += 1;
+                        sx_sum += (px as f64 + 0.5) * sx_scale;
+                        sy_sum += (py as f64 + 0.5) * sy_scale;
+                    }
                 }
-            } else if let Some(rect) = self.project([sl, st, sr, sb], 1.35) {
-                rects.push(rect);
             }
-            if rects.len() >= 10 { break; }
+            if cnt == 0 {
+                (0, 0.5 * (bx0 + bx1), 0.5 * (by0 + by1), cell_px)
+            } else {
+                (cnt, sx_sum / cnt as f64, sy_sum / cnt as f64, cell_px)
+            }
+        };
+
+        for scale in [1.0f64, 1.30] {
+            let tile_cap = base_tile * scale;
+            let stride = (tile_cap * 0.80).max(1.0);
+            let mut src_candidates: Vec<(usize, [f64; 4], bool)> = Vec::new();
+            for &(comp_px, x0, y0, x1, y1) in comps.iter().take(10) {
+                let (sl, st, sr, sb) = (
+                    x0 as f64 * sx_scale,
+                    y0 as f64 * sy_scale,
+                    x1 as f64 * sx_scale,
+                    y1 as f64 * sy_scale,
+                );
+                let (cw, ch) = ((sr - sl).max(1.0), (sb - st).max(1.0));
+                let span_over = cw.max(ch) > tile_cap;
+                let aspect_over = cw / ch > 1.9 || ch / cw > 1.9;
+                if span_over {
+                    let nx = if cw <= tile_cap {
+                        1usize
+                    } else {
+                        ((cw - tile_cap) / stride).ceil() as usize + 1
+                    };
+                    let ny = if ch <= tile_cap {
+                        1usize
+                    } else {
+                        ((ch - tile_cap) / stride).ceil() as usize + 1
+                    };
+                    let span_x = if nx > 1 { (cw - tile_cap).max(0.0) / (nx - 1) as f64 } else { 0.0 };
+                    let span_y = if ny > 1 { (ch - tile_cap).max(0.0) / (ny - 1) as f64 } else { 0.0 };
+                    for gy in 0..ny {
+                        for gx in 0..nx {
+                            let bx0 = if nx == 1 {
+                                (0.5 * (sl + sr) - 0.5 * tile_cap).clamp(0.0, (src_w - tile_cap).max(0.0))
+                            } else {
+                                (sl + gx as f64 * span_x).clamp(0.0, (src_w - tile_cap).max(0.0))
+                            };
+                            let by0 = if ny == 1 {
+                                (0.5 * (st + sb) - 0.5 * tile_cap).clamp(0.0, (src_h - tile_cap).max(0.0))
+                            } else {
+                                (st + gy as f64 * span_y).clamp(0.0, (src_h - tile_cap).max(0.0))
+                            };
+                            let bx1 = (bx0 + tile_cap).min(src_w);
+                            let by1 = (by0 + tile_cap).min(src_h);
+                            let (skin_cnt, mx, my, cell_px) = count_skin_and_centroid(bx0, by0, bx1, by1);
+                            if skin_cnt < min_area / 2 || (skin_cnt as f64 / cell_px as f64) < 0.035 {
+                                continue;
+                            }
+                            let cx = 0.65 * (0.5 * (bx0 + bx1)) + 0.35 * mx;
+                            let cy = 0.65 * (0.5 * (by0 + by1)) + 0.35 * my;
+                            let tx0 = (cx - 0.5 * tile_cap).clamp(0.0, (src_w - tile_cap).max(0.0));
+                            let ty0 = (cy - 0.5 * tile_cap).clamp(0.0, (src_h - tile_cap).max(0.0));
+                            src_candidates.push((
+                                skin_cnt,
+                                [tx0, ty0, (tx0 + tile_cap).min(src_w), (ty0 + tile_cap).min(src_h)],
+                                true,
+                            ));
+                        }
+                    }
+                } else if aspect_over {
+                    let sub_boxes = if cw >= ch {
+                        [[sl, st, sl + cw * 0.58, sb], [sl + cw * 0.42, st, sr, sb]]
+                    } else {
+                        [[sl, st, sr, st + ch * 0.58], [sl, st + ch * 0.42, sr, sb]]
+                    };
+                    for sb_box in sub_boxes {
+                        let cx = 0.5 * (sb_box[0] + sb_box[2]);
+                        let cy = 0.5 * (sb_box[1] + sb_box[3]);
+                        let half = (sb_box[2] - sb_box[0]).max(sb_box[3] - sb_box[1]) * 1.25 * 0.5;
+                        src_candidates.push((
+                            comp_px / 2,
+                            [
+                                (cx - half).max(0.0),
+                                (cy - half).max(0.0),
+                                (cx + half).min(src_w),
+                                (cy + half).min(src_h),
+                            ],
+                            false,
+                        ));
+                    }
+                } else {
+                    // Compact component: preserve exact tight 1.35x expansion (no artificial bloating).
+                    let cx = 0.5 * (sl + sr);
+                    let cy = 0.5 * (st + sb);
+                    let half = cw.max(ch) * 1.35 * 0.5;
+                    src_candidates.push((
+                        comp_px,
+                        [
+                            (cx - half).max(0.0),
+                            (cy - half).max(0.0),
+                            (cx + half).min(src_w),
+                            (cy + half).min(src_h),
+                        ],
+                        false,
+                    ));
+                }
+            }
+
+            // Deduplicate near-identical tiles and suppress same-slot cross-scale nesting
+            // (a small ROI fully nested inside a larger tile causes overlap.rs dilution).
+            let mut kept: Vec<(usize, [f64; 4])> = Vec::new();
+            for (px, cand, _tiled) in src_candidates {
+                let cand_area = ((cand[2] - cand[0]) * (cand[3] - cand[1])).max(1.0);
+                let redundant = kept.iter().any(|&(_, prev)| {
+                    let ix = (cand[2].min(prev[2]) - cand[0].max(prev[0])).max(0.0);
+                    let iy = (cand[3].min(prev[3]) - cand[1].max(prev[1])).max(0.0);
+                    let inter = ix * iy;
+                    if inter <= 0.0 {
+                        return false;
+                    }
+                    let prev_area = ((prev[2] - prev[0]) * (prev[3] - prev[1])).max(1.0);
+                    let containment = inter / cand_area;
+                    let iou = inter / (cand_area + prev_area - inter).max(1.0);
+                    containment >= 0.80 || iou >= 0.72
+                });
+                if !redundant {
+                    kept.push((px, cand));
+                }
+            }
+
+            if kept.len() <= MAX_SLOT_TILES || scale > 1.0 {
+                if kept.len() > MAX_SLOT_TILES {
+                    kept.sort_by(|a, b| b.0.cmp(&a.0));
+                    kept.truncate(MAX_SLOT_TILES);
+                }
+                let mut rects = Vec::with_capacity(kept.len());
+                for (_, box_src) in kept {
+                    if let Some(rect) = self.project(box_src, 1.0) {
+                        if !rects.contains(&rect) {
+                            rects.push(rect);
+                        }
+                    }
+                }
+                return rects;
+            }
         }
-        rects
+        Vec::new()
     }
 
     /// Pose-wrist-guided square hand/forearm ROIs matching `gen_batch3_pairs.py::detect_hand_crops` 1:1.

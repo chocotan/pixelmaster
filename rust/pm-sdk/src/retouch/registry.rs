@@ -482,7 +482,8 @@ const STAGE_SPEC_LIST: &[StageSpec] = &[
     roi_stage(S::BodyNeutralGray, P::BodyNeutralGray, D::BODY_SKIN, 512, 1.00, true, true),
     roi_stage(S::EyeHxs, P::EyeHxs, D::EYE, 256, 1.00, false, false)
         .with_warp_footprint(FOOTPRINT_EYE),
-    roi_stage(S::BodyBlemish, P::BodyBlemish, D::BODY_SKIN, 512, 1.00, true, true),
+    roi_stage(S::BodyBlemish, P::BodyBlemish, D::BODY_SKIN, 512, 1.00, true, true)
+        .native_hd_roi(),
     roi_stage(S::BodyBlemishDeep, P::BodyBlemishDeep, D::BODY_SKIN, 512, 1.55, true, true),
     roi_stage(S::Quzhi, P::Quzhi, D::FACE_SKIN, 768, 1.00, false, false)
         .native_hd_roi()
@@ -490,7 +491,8 @@ const STAGE_SPEC_LIST: &[StageSpec] = &[
     roi_stage(S::Ttw, P::Ttw, D::FACE_SKIN, 512, 1.00, false, false),
     roi_stage(S::Yzw, P::Yzw, D::FACE_SKIN, 512, 1.00, false, false)
         .with_warp_footprint(FOOTPRINT_EYE_CHEEK),
-    roi_stage(S::Hyq, P::Hyq, D::FACE_SKIN, 512, 1.00, false, false)
+    roi_stage(S::Hyq, P::Hyq, D::FACE_SKIN, 384, 1.00, false, false)
+        .native_hd_roi()
         .with_gpu_fallback()
         .with_warp_footprint(FOOTPRINT_EYE_CHEEK),
     roi_stage(S::Qyd, P::Qyd, D::FACE_SKIN, 512, 1.00, false, false)

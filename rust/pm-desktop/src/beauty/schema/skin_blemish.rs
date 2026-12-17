@@ -8,6 +8,11 @@ pub(super) const BLEMISH_SECTION: Section = Section {
     default_open: true,
     extra_reset: &[
         control!(blemish, "祛瑕疵", []),
+        control!(
+            retouch_body_blemish_deep,
+            "深度身体祛瑕疵",
+            ["body_blemish_deep"]
+        ),
     ],
     groups: &[
         (
@@ -33,15 +38,14 @@ pub(super) const BLEMISH_SECTION: Section = Section {
                 control!(retouch_quzhi, "祛痣", ["quzhi"], kind: Kind::Switch),
                 control!(deoil, "祛油光（脸部）", ["qyg"]),
                 control!(dark_circle, "祛黑眼圈", ["hyq"]),
-                control!(retouch_qyd, "祛眼袋", ["qyd"], children: &[
-                    control!(
-                        retouch_wocan_keep,
-                        "卧蚕保留",
-                        [],
-                        modifier_only: true,
-                        hint: Some("减弱祛黑眼圈和祛眼袋对卧蚕的修饰")
-                    ),
-                ]),
+                control!(retouch_qyd, "祛眼袋", ["qyd"]),
+                control!(
+                    retouch_wocan_keep,
+                    "卧蚕保留",
+                    [],
+                    modifier_only: true,
+                    hint: Some("减弱祛黑眼圈和祛眼袋对卧蚕的修饰")
+                ),
                 control!(retouch_cw, "唇纹修整", ["cw"]),
                 control!(retouch_sxb, "祛双下巴", ["sxb"], children: &[
                     control!(retouch_sxb_cd, "祛除程度", ["sxb"]),
@@ -91,11 +95,6 @@ pub(super) const BLEMISH_SECTION: Section = Section {
             "身体祛瑕疵",
             &[
                 control!(retouch_body_blemish, "身体祛瑕疵", ["body_blemish"]),
-                control!(
-                    retouch_body_blemish_deep,
-                    "深度身体祛瑕疵",
-                    ["body_blemish_deep"]
-                ),
                 control!(retouch_furu, "祛副乳", ["furu"]),
                 control!(retouch_stretch_marks, "祛妊娠纹", ["stretch_marks"]),
                 control!(retouch_tattoo_remove, "AI 祛纹身", ["tattoo_remove"]),

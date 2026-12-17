@@ -75,7 +75,7 @@
 | 权重键 | SHA 前缀 | 旧 UI 功能 / 键 | 阶段、实际生产者或限制 |
 |---|---|---|---|
 | `blemish` | `7a47313294` | 祛斑祛痘（旧版独立滑杆）+BlemishLegacy | Blemish，1024；多头缺失时可合入 +Blemish |
-| `blemish_multihead` | `84a873188e` | 祛斑祛痘 +Blemish | BlemishMultiHead，6 通道；+Acne、+Spot、+BlemishTexture 共用。两权重齐备时可与旧阶段并存；仅旧权重缺失时合入 +BlemishLegacy |
+| `blemish_multihead` | `7e9de14fe2` | 祛斑祛痘 +Blemish | BlemishMultiHead，6 通道（`BlemishEyeSafe` 眼缘睫毛保护 + `native_hd_roi`）；+Acne、+Spot、+BlemishTexture 共用。两权重齐备时可与旧阶段并存；仅旧权重缺失时合入 +BlemishLegacy |
 | `textured` | `7c73351053` | 兼容 +Textured | Textured，全幅分块，脸皮肤面 |
 | `neutral_gray` | `eb3a6170e1` | 当前“质感磨皮” +NeutralGray | NeutralGray，全幅分块；不同于隐藏的 Textured |
 | `flw` | `5edf3fdffe` | 法令纹 +Flw、左右 | Flw，左右共用 |
@@ -85,12 +85,12 @@
 | `body_neutral_gray` | `321a54045c` | 兼容 +BodyNeutralGray | BodyNeutralGray，专用强度曲线 |
 | `eye_hxs` | `dd3e01b9f7` | 红血丝 +EyeHxs | EyeHxs，256 |
 | `eye_whiten` | `cb83f097c5` | 眼白净化 eyeRed | EyeWhiten，256，按可用性选路 |
-| `body_blemish` | `ec8b3c0c55` | 身体祛瑕疵 +BodyBlemish | BodyBlemish |
-| `body_blemish_deep` | `39e77c40cd` | 兼容 +BodyBlemishDeep | BodyBlemishDeep |
+| `body_blemish` | `c4aac076d4` | 身体祛瑕疵 +BodyBlemish | BodyBlemish，`≤1024px` 非嵌套分块 + `native_hd_roi` |
+| `body_blemish_deep` | `39e77c40cd` | 兼容 +BodyBlemishDeep | BodyBlemishDeep，`developmentOnly`（当前未接入桌面 UI、发版不打包） |
 | `quzhi` | `e6612d03fc` | 祛痣 +Quzhi | Quzhi，开关 |
 | `ttw` | `06c2f1f86f` | 抬头纹 +Ttw | Ttw |
 | `yzw` | `2582254299` | 眼周纹 +Yzw | Yzw |
-| `hyq` | `9335245242` | 黑眼圈 darkCircle | Hyq，按可用性选路 |
+| `hyq` | `8f32e27b7a` | 黑眼圈 darkCircle | Hyq，384 单眼无重叠 ROI，`native_hd_roi` + WocanKeep，按可用性选路 |
 | `qyd` | `761ffe046f` | 眼袋 +Qyd | Qyd，+WocanKeep 控制保护 |
 | `qwc` | `71a559a9ad` | 无独立控件 | Qwc 强度固定 0；卧蚕保留不调用它 |
 | `cw` | `69d5266f2c` | 唇纹 +Cw | Cw |

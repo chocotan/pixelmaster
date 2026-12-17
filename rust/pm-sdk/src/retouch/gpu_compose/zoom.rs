@@ -126,7 +126,7 @@ impl ZoomProjector {
             for (word, dst) in words.iter().zip(packed[start..].chunks_exact_mut(4)) {
                 dst.copy_from_slice(&word.to_le_bytes());
             }
-            for plane in [roi.delta, roi.mask, roi.canon_padded.as_slice()] {
+            for plane in [roi.delta.as_ref(), roi.mask.as_ref(), roi.canon_padded.as_slice()] {
                 packed.extend(plane.iter().flat_map(|v| v.to_le_bytes()));
             }
         }

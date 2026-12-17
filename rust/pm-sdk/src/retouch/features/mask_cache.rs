@@ -133,7 +133,7 @@ pub(super) fn build_roi_mask_with_gate(
         "ROI mask lies outside its canvas"
     );
 
-    let need_prot_dilation = matches!(roi.mode, MaskMode::StrictMole)
+    let need_prot_dilation = matches!(roi.mode, MaskMode::StrictMole | MaskMode::BlemishEyeSafe)
         || (roi.mode == MaskMode::Standard
             && (roi.semantic == LocalToneSemantic::FaceSkin as usize
                 || roi.semantic == LocalToneSemantic::AllSkin as usize));

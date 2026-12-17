@@ -237,8 +237,8 @@ pub(in crate::retouch) fn project_region_residual_with_hd_rois(
                     let v = (cy + 0.5 - rt as f64) / rh;
                     if (0.0..=1.0).contains(&u) && (0.0..=1.0).contains(&v) {
                         let target = sample_hd_roi_masked(
-                            roi.delta,
-                            roi.mask,
+                            &roi.delta,
+                            &roi.mask,
                             roi.edge,
                             u,
                             v,

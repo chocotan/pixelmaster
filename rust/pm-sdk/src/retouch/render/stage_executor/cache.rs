@@ -176,6 +176,7 @@ impl<'a> StageCache<'a> {
                 stage,
                 stage.upstream.clone(),
                 StageData::Sparse(Vec::new()),
+                None,
                 coverage,
                 StageQuality::Exact,
             )?;
@@ -263,6 +264,7 @@ impl<'a> StageCache<'a> {
                     stage,
                     stage.upstream.clone(),
                     StageData::Full(Pixels::Memory(buf)),
+                    None,
                     stage.coverage,
                     StageQuality::Exact,
                 )?;
@@ -296,6 +298,7 @@ impl<'a> StageCache<'a> {
                     stage,
                     stage.upstream.clone(),
                     StageData::Full(pixels),
+                    None,
                     stage.coverage,
                     StageQuality::Exact,
                 )?;
@@ -326,7 +329,7 @@ impl<'a> StageCache<'a> {
         self.hit();
         self.invalidate(frame, stage);
         let gpu = self.use_gpu512(frame, stage, false);
-        let data = if gpu {
+        let (data, hd_batch) = if gpu {
             let cache = self
                 .resident(frame.request.view)
                 .context("retouch cache missing during delta restore")?;
@@ -339,10 +342,13 @@ impl<'a> StageCache<'a> {
                 .iter()
                 .filter_map(|e| rois.get(e.roi_idx).map(|r| r.rect))
                 .collect();
-            StageData::Gpu512(Gpu512Batch {
-                full_roi_rects,
-                deltas,
-            })
+            (
+                StageData::Gpu512(Gpu512Batch {
+                    full_roi_rects,
+                    deltas,
+                }),
+                None,
+            )
         } else {
             let started = Instant::now();
             let cache = self
@@ -356,9 +362,24 @@ impl<'a> StageCache<'a> {
                 &deltas,
                 &self.session.cancel,
             )?;
+            let hd_batch = stage.spec.id.supports_native_hd_roi().then(|| {
+                let rois = cache
+                    .features
+                    .as_ref()
+                    .map(|c| c.rois(stage.index()))
+                    .unwrap_or(&[]);
+                let full_roi_rects = deltas
+                    .iter()
+                    .filter_map(|e| rois.get(e.roi_idx).map(|r| r.rect))
+                    .collect();
+                Gpu512Batch {
+                    full_roi_rects,
+                    deltas,
+                }
+            });
             self.session.diagnostics.detailed.cpu_resample_ms +=
                 started.elapsed().as_secs_f64() * 1000.0;
-            StageData::Sparse(patches)
+            (StageData::Sparse(patches), hd_batch)
         };
         self.session.cancel.check()?;
         self.publish(
@@ -366,6 +387,7 @@ impl<'a> StageCache<'a> {
             stage,
             stage.upstream.clone(),
             data,
+            hd_batch,
             stage.coverage,
             quality,
         )?;
@@ -548,6 +570,7 @@ impl<'a> StageCache<'a> {
         stage: &StageExchange,
         upstream: Vec<f32>,
         data: StageData,
+        hd_batch: Option<Gpu512Batch>,
         coverage: StageCoverage,
         quality: StageQuality,
     ) -> Result<()> {
@@ -557,6 +580,7 @@ impl<'a> StageCache<'a> {
             .cache_mut(frame.request.view)
             .context("retouch cache missing during stage commit")?;
         let mut material = Stage::with_quality(upstream, data, quality);
+        material.hd_batch = hd_batch;
         if needs_flyaway_guide(frame, stage) {
             if let StageData::Sparse(patches) = &mut material.data {
                 material.flyaway_coverage =
@@ -579,6 +603,24 @@ impl<'a> StageCache<'a> {
         stage: &StageExchange,
         output: ProcessedStage,
     ) -> Result<()> {
+        let hd_batch = if matches!(output.data, StageData::Sparse(_))
+            && stage.spec.id.supports_native_hd_roi()
+        {
+            output.feature_deltas.as_ref().and_then(|deltas| {
+                let cache = self.resident(frame.request.view)?;
+                let rois = cache.features.as_ref()?.rois(stage.index());
+                let full_roi_rects: Vec<[u32; 4]> = deltas
+                    .iter()
+                    .filter_map(|e| rois.get(e.roi_idx).map(|r| r.rect))
+                    .collect();
+                (full_roi_rects.len() == deltas.len()).then(|| Gpu512Batch {
+                    full_roi_rects,
+                    deltas: deltas.clone(),
+                })
+            })
+        } else {
+            None
+        };
         if let Some(deltas) = output.feature_deltas {
             if !frame.request.interactive {
                 self.session.persist_feature_deltas_if_settled(
@@ -609,6 +651,7 @@ impl<'a> StageCache<'a> {
             stage,
             stage.upstream.clone(),
             output.data,
+            hd_batch,
             stage.coverage,
             StageQuality::for_request(frame.request.interactive),
         )?;

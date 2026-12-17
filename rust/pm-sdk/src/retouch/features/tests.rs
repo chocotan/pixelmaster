@@ -45,7 +45,7 @@ fn under_eye_refiner_preserves_signed_high_frequency_bits_and_never_invents_corr
                 let p = (y * edge + x) * 3;
                 assert_eq!(&delta[p..p + 3], &[0.0; 3], "{stage:?}: anatomical safety");
             }
-            assert_eq!(aux[48 * edge + 56], if stage == StageId::Hyq { 0.55 } else { 1.0 });
+            assert_eq!(aux[48 * edge + 56], if stage == StageId::Hyq { 0.95 } else { 1.0 });
             let bits: Vec<_> = delta.iter().map(|d| d.to_bits()).collect();
             if let Some(previous) = previous { assert_eq!(bits, previous, "source RGB must not add a refiner correction"); }
             previous = Some(bits);

@@ -45,7 +45,8 @@ pub(in crate::retouch) fn apply_stage_to_cpu_input(
             let patches = features::sparse_deltas_from_cached(cache, stage_idx, &batch.deltas, cancel)?;
             Some(Stage {
                 upstream: stage.upstream.clone(), quality: stage.quality,
-                gpu_tag: stage.gpu_tag, flyaway_coverage: None, data: StageData::Sparse(patches),
+                gpu_tag: stage.gpu_tag, flyaway_coverage: None, hd_batch: None,
+                data: StageData::Sparse(patches),
             })
         }
         _ => None,
@@ -66,12 +67,24 @@ pub(in crate::retouch) fn materialize_gpu512_stages(
         if pos >= limit { break; }
         if strengths[stage_idx] == 0.0 { continue; }
         let cached_opt = cache.stages[stage_idx].as_ref().and_then(|st| match &st.data {
-            StageData::Gpu512(batch) => Some((st.upstream.clone(), st.quality, batch.deltas.clone())),
+            StageData::Gpu512(batch) => Some((
+                st.upstream.clone(),
+                st.quality,
+                batch.full_roi_rects.clone(),
+                batch.deltas.clone(),
+            )),
             _ => None,
         });
-        if let Some((upstream, quality, deltas)) = cached_opt {
+        if let Some((upstream, quality, full_roi_rects, deltas)) = cached_opt {
             let patches = features::sparse_deltas_from_cached(cache, stage_idx, &deltas, cancel)?;
-            cache.stages[stage_idx] = Some(Stage::with_quality(upstream, StageData::Sparse(patches), quality));
+            let mut materialized = Stage::with_quality(upstream, StageData::Sparse(patches), quality);
+            if StageId::from_index(stage_idx).is_some_and(StageId::supports_native_hd_roi) {
+                materialized.hd_batch = Some(crate::retouch::Gpu512Batch {
+                    full_roi_rects,
+                    deltas,
+                });
+            }
+            cache.stages[stage_idx] = Some(materialized);
         }
     }
     Ok(())

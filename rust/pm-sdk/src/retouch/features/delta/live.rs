@@ -239,6 +239,13 @@ pub(in crate::retouch) fn sparse_deltas(
                         let row0 = iy0 * edge;
                         let row1 = iy1 * edge;
                         let gate_row = ly * rw;
+                        let wy = if do_feather {
+                            let dy = (ly as f32 + 0.5).min((rh - ly) as f32 - 0.5);
+                            let t_y = (dy / bh_f).clamp(0.0, 1.0);
+                            t_y * t_y * (3.0 - 2.0 * t_y)
+                        } else {
+                            1.0
+                        };
                         for lx in 0..rw {
                             if gate_roi[gate_row + lx] == 0 {
                                 continue;
@@ -257,6 +264,14 @@ pub(in crate::retouch) fn sparse_deltas(
                             if alpha <= 0.0 {
                                 continue;
                             }
+                            let feather = if do_feather {
+                                let dx = (lx as f32 + 0.5).min((rw - lx) as f32 - 0.5);
+                                let t_x = (dx / bw_f).clamp(0.0, 1.0);
+                                (t_x * t_x * (3.0 - 2.0 * t_x)) * wy
+                            } else {
+                                1.0
+                            };
+                            let weight = alpha * feather;
                             let i00 = (row0 + ix0) * 3;
                             let i10 = (row0 + ix1) * 3;
                             let i01 = (row1 + ix0) * 3;
@@ -267,7 +282,7 @@ pub(in crate::retouch) fn sparse_deltas(
                                     delta_512_ref[i00 + c] * itx + delta_512_ref[i10 + c] * tx;
                                 let bot =
                                     delta_512_ref[i01 + c] * itx + delta_512_ref[i11 + c] * tx;
-                                d_row[dst + c] = (top * ity + bot * ty) * alpha;
+                                d_row[dst + c] = (top * ity + bot * ty) * weight;
                             }
                             let w00 = w_src[row0 + ix0];
                             let w10 = w_src[row0 + ix1];

@@ -106,7 +106,10 @@ impl Context {
     }
 
     pub(in crate::retouch::features) fn allowed(&self, x: f64, y: f64, roi: Roi) -> f32 {
-        if matches!(roi.mode, MaskMode::Standard | MaskMode::StrictMole) {
+        if matches!(
+            roi.mode,
+            MaskMode::Standard | MaskMode::StrictMole | MaskMode::BlemishEyeSafe
+        ) {
             let point = self.semantic_point(x, y);
             let m = point.mask(roi.slot, roi.semantic);
             return if roi.iris && point.mask(roi.slot, LocalToneSemantic::Iris as usize) > 0.0 {
@@ -203,7 +206,7 @@ impl Context {
                         .clamp(0.0, 1.0);
                 (m * (1.0 - face_excl)).clamp(0.0, 1.0)
             }
-            MaskMode::Standard | MaskMode::StrictMole => unreachable!(),
+            MaskMode::Standard | MaskMode::StrictMole | MaskMode::BlemishEyeSafe => unreachable!(),
         }
     }
 }

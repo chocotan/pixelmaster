@@ -26,11 +26,15 @@ impl Context {
         use LocalToneSemantic as Sem;
         use StageId as S;
         match StageId::from_index(stage) {
+            Some(S::Blemish | S::BlemishMultiHead) => Self::derive_from_slice(
+                &self.blemish_heads,
+                &self.heads,
+                Sem::FaceSkin as usize,
+                MaskMode::BlemishEyeSafe,
+            ),
+            Some(S::Hyq) => self.undereye_rois(),
             Some(
-                S::Blemish
-                | S::BlemishMultiHead
-                | S::FaceSkinUnify
-                | S::Hyq
+                S::FaceSkinUnify
                 | S::Qyd
                 | S::Qwc
                 | S::Qhq

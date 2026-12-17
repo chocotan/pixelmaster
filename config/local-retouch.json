@@ -5,22 +5,22 @@
   "pins": {
     "blemish_multihead": {
       "model": {
-        "bytes": 13853919,
-        "sha256": "84a873188edfb2e67e81ad49045f5247e5d8b91c3f94de16d4750bedbc3b8d1b"
+        "bytes": 13853901,
+        "sha256": "7e9de14fe2a3009acf8706b58ddc90a6bf36c5b05d2d13a0ffdff4322867118e"
       },
       "report": {
-        "bytes": 1139,
-        "sha256": "94be0a8b508af5e840501189bb3d85243cfb730cd819a07a482e5de3376bd97d"
+        "bytes": 1714,
+        "sha256": "b751a0e6a8d6e2efcd0f13913177e175e4208c2d354c8c48f2b42b693aac1525"
       }
     },
     "body_blemish": {
       "model": {
-        "bytes": 3682336,
-        "sha256": "ec8b3c0c552cdecbfd93e02ddfdb77735bc1cb4a0b28deb3bbbf20af93d56f27"
+        "bytes": 3683587,
+        "sha256": "c4aac076d4ee7cc5c6d911295e6752ae43fdcf0f86fb2385fe9af03ff6d42224"
       },
       "report": {
-        "bytes": 2594,
-        "sha256": "6cbde9a3af8fb97207dc56c952f010d82c716a9fca18ab3241464b066a0fa11e"
+        "bytes": 1518,
+        "sha256": "90b65048f49a25bc4ef987841cf74f027884fa60db34f6fbbfc6b6300dcc0c96"
       }
     },
     "body_blemish_deep": {

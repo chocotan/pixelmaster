@@ -102,6 +102,161 @@ impl Context {
         })
     }
 
+    /// Dedicated non-overlapping square single-eye ROIs for `StageId::Hyq` (`384x384` native).
+    /// Splits left/right eyes strictly along the nose-bridge midline (`left.r <= right.l` for
+    /// upright/tilted faces, or `top.b <= bottom.t` for sideways faces) so each eye receives ~3x
+    /// higher resolution than a full-head 512px crop while staying strictly disjoint for the
+    /// `Gpu512` fast path. Falls back to the slot's head box when 106 landmarks are absent.
+    pub(super) fn undereye_rois(&self) -> &[Roi] {
+        self.undereye_rois.get_or_init(|| {
+            let mut rois = Vec::new();
+            let cw = self.canvas.0 as f64;
+            let ch = self.canvas.1 as f64;
+            let w_i = self.canvas.0 as i64;
+            let h_i = self.canvas.1 as i64;
+            let head_exp = if self.warp_active { 1.55 } else { 1.4 };
+
+            for slot in 0..LOCAL_TONE_PERSON_SLOTS {
+                let face_id = self.analysis.slot_faces.get(slot).copied().unwrap_or(-1);
+                if self.active_face.is_some_and(|id| id != face_id) {
+                    continue;
+                }
+                let mut added = false;
+                if let Some(face) = usize::try_from(face_id)
+                    .ok()
+                    .and_then(|id| self.analysis.context.faces.get(id))
+                    .filter(|f| f.landmarks.len() == 106)
+                {
+                    let proj = |idx: usize| -> Option<[f64; 2]> {
+                        let [sx, sy] = face.landmarks[idx];
+                        if !sx.is_finite() || !sy.is_finite() {
+                            return None;
+                        }
+                        let uv = self.source_to_output([sx as f64, sy as f64])?;
+                        Some([uv[0] * cw, uv[1] * ch])
+                    };
+                    if let (Some(p35), Some(p39), Some(p89), Some(p93), Some(p72), Some(p80)) =
+                        (proj(35), proj(39), proj(89), proj(93), proj(72), proj(80))
+                    {
+                        let down_ref = proj(86).unwrap_or(p80);
+                        let el_mid = [0.5 * (p35[0] + p39[0]), 0.5 * (p35[1] + p39[1])];
+                        let er_mid = [0.5 * (p89[0] + p93[0]), 0.5 * (p89[1] + p93[1])];
+                        let ew_l = (p39[0] - p35[0]).hypot(p39[1] - p35[1]);
+                        let ew_r = (p93[0] - p89[0]).hypot(p93[1] - p89[1]);
+                        let dx = er_mid[0] - el_mid[0];
+                        let dy = er_mid[1] - el_mid[1];
+                        let ie = dx.hypot(dy);
+                        if ie.is_finite() && ie >= 10.0 && ew_l.min(ew_r) >= 3.0 {
+                            let eye_ctr = [
+                                0.5 * (el_mid[0] + er_mid[0]),
+                                0.5 * (el_mid[1] + er_mid[1]),
+                            ];
+                            let mut dn = [-dy / ie, dx / ie];
+                            if dn[0] * (down_ref[0] - eye_ctr[0])
+                                + dn[1] * (down_ref[1] - eye_ctr[1])
+                                < 0.0
+                            {
+                                dn = [-dn[0], -dn[1]];
+                            }
+                            let min_side: i64 = 16;
+                            let base_side = (ie.max(2.20 * ew_l.max(ew_r)).round() as i64)
+                                .clamp(min_side, w_i.min(h_i).max(min_side));
+                            let mut push_rect = |l: i64, t: i64, r: i64, b: i64| {
+                                if r > l && b > t && l >= 0 && t >= 0 && r <= w_i && b <= h_i {
+                                    rois.push(Roi {
+                                        rect: [l as u32, t as u32, r as u32, b as u32],
+                                        slot,
+                                        semantic: LocalToneSemantic::FaceSkin as usize,
+                                        iris: false,
+                                        mode: MaskMode::Standard,
+                                    });
+                                    added = true;
+                                }
+                            };
+                            if dx.abs() >= dy.abs() {
+                                let (p0, p1) = if el_mid[0] <= er_mid[0] {
+                                    (el_mid, er_mid)
+                                } else {
+                                    (er_mid, el_mid)
+                                };
+                                let raw_mid = 0.5 * (p72[0] + p80[0]);
+                                let lo_c = p0[0] + 0.15 * ie;
+                                let hi_c = p1[0] - 0.15 * ie;
+                                let mid_f = if hi_c > lo_c {
+                                    raw_mid.clamp(lo_c, hi_c)
+                                } else {
+                                    0.5 * (p0[0] + p1[0])
+                                };
+                                if w_i >= min_side * 2 {
+                                    let mid_x =
+                                        (mid_f.floor() as i64).clamp(min_side, w_i - min_side);
+                                    let side0 = base_side.min(mid_x).min(h_i);
+                                    if side0 >= min_side {
+                                        let c0y = p0[1] + 0.22 * ie * dn[1];
+                                        let top0 = ((c0y - 0.5 * side0 as f64).round() as i64)
+                                            .clamp(0, h_i - side0);
+                                        push_rect(mid_x - side0, top0, mid_x, top0 + side0);
+                                    }
+                                    let side1 = base_side.min(w_i - mid_x).min(h_i);
+                                    if side1 >= min_side {
+                                        let c1y = p1[1] + 0.22 * ie * dn[1];
+                                        let top1 = ((c1y - 0.5 * side1 as f64).round() as i64)
+                                            .clamp(0, h_i - side1);
+                                        push_rect(mid_x, top1, mid_x + side1, top1 + side1);
+                                    }
+                                }
+                            } else {
+                                let (p0, p1) = if el_mid[1] <= er_mid[1] {
+                                    (el_mid, er_mid)
+                                } else {
+                                    (er_mid, el_mid)
+                                };
+                                let raw_mid = 0.5 * (p72[1] + p80[1]);
+                                let lo_c = p0[1] + 0.15 * ie;
+                                let hi_c = p1[1] - 0.15 * ie;
+                                let mid_f = if hi_c > lo_c {
+                                    raw_mid.clamp(lo_c, hi_c)
+                                } else {
+                                    0.5 * (p0[1] + p1[1])
+                                };
+                                if h_i >= min_side * 2 {
+                                    let mid_y =
+                                        (mid_f.floor() as i64).clamp(min_side, h_i - min_side);
+                                    let side0 = base_side.min(mid_y).min(w_i);
+                                    if side0 >= min_side {
+                                        let c0x = p0[0] + 0.22 * ie * dn[0];
+                                        let l0 = ((c0x - 0.5 * side0 as f64).round() as i64)
+                                            .clamp(0, w_i - side0);
+                                        push_rect(l0, mid_y - side0, l0 + side0, mid_y);
+                                    }
+                                    let side1 = base_side.min(h_i - mid_y).min(w_i);
+                                    if side1 >= min_side {
+                                        let c1x = p1[0] + 0.22 * ie * dn[0];
+                                        let l1 = ((c1x - 0.5 * side1 as f64).round() as i64)
+                                            .clamp(0, w_i - side1);
+                                        push_rect(l1, mid_y, l1 + side1, mid_y + side1);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                if !added {
+                    if let Some(rect) = self.project_raw_bound(slot, 1, head_exp) {
+                        rois.push(Roi {
+                            rect,
+                            slot,
+                            semantic: LocalToneSemantic::FaceSkin as usize,
+                            iris: false,
+                            mode: MaskMode::Standard,
+                        });
+                    }
+                }
+            }
+            rois
+        })
+    }
+
     pub(super) fn eyelid_gen_rois(&self) -> &[Roi] {
         self.eyelid_eyes.get_or_init(|| {
             self.eyes

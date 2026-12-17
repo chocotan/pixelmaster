@@ -46,6 +46,9 @@ pub(super) struct Stage {
     pub(super) data: StageData,
     pub(super) gpu_tag: u64,
     pub(super) flyaway_coverage: Option<Box<[u8]>>,
+    /// Retained 512/1024px ROI deltas when a `.native_hd_roi()` stage runs via `StageData::Sparse`
+    /// (e.g. overlapping multi-tile `BodyBlemish`), preserving crisp HD export and zoom detail.
+    pub(super) hd_batch: Option<Gpu512Batch>,
 }
 
 impl Stage {
@@ -61,6 +64,7 @@ impl Stage {
             data,
             gpu_tag: next_gpu_tag(),
             flyaway_coverage: None,
+            hd_batch: None,
         }
     }
 }

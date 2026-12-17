@@ -97,14 +97,30 @@ pub(crate) fn build_makeup_protect_proxy(analysis: &PhotoAnalysis, active_face: 
             }
         }
         if el[2] > 0.0 && er[2] > 0.0 {
-            let inter_eye = ((er[0] - el[0]).hypot(er[1] - el[1])).max(1.0);
-            let r_cheek = inter_eye * 0.44;
-            let lx = (el[0] - 0.20 * inter_eye) * sx;
-            let ly = (el[1] + 0.56 * inter_eye) * sy;
-            let rx_c = (er[0] + 0.20 * inter_eye) * sx;
-            let ry_c = (er[1] + 0.56 * inter_eye) * sy;
-            add_ellipse(lx, ly, r_cheek * sx, r_cheek * 0.88 * sy, 0.90, 1.15);
-            add_ellipse(rx_c, ry_c, r_cheek * sx, r_cheek * 0.88 * sy, 0.90, 1.15);
+            let dx_e = er[0] - el[0];
+            let dy_e = er[1] - el[1];
+            let inter_eye = dx_e.hypot(dy_e).max(1.0);
+            let ex = [dx_e / inter_eye, dy_e / inter_eye];
+            let mut ey = [-ex[1], ex[0]];
+            if regions.mouth[2] > 0.0 && regions.mouth[3] > 0.0 {
+                let mid = [0.5 * (el[0] + er[0]), 0.5 * (el[1] + er[1])];
+                let mouth = [0.5 * (regions.mouth[0] + regions.mouth[2]), 0.5 * (regions.mouth[1] + regions.mouth[3])];
+                if (mouth[0] - mid[0]) * ey[0] + (mouth[1] - mid[1]) * ey[1] < 0.0 {
+                    ey = [-ey[0], -ey[1]];
+                }
+            } else if ey[1] < 0.0 {
+                ey = [-ey[0], -ey[1]];
+            }
+            // Center blush ovals on the outer cheekbone below the dark-circle zone (d_rel >= 0.74)
+            // so makeup_protect guards cheek blush without suppressing under-eye dark-circle removal.
+            let rx_c = inter_eye * 0.36;
+            let ry_c = inter_eye * 0.28;
+            let lx = (el[0] - 0.30 * inter_eye * ex[0] + 0.68 * inter_eye * ey[0]) * sx;
+            let ly = (el[1] - 0.30 * inter_eye * ex[1] + 0.68 * inter_eye * ey[1]) * sy;
+            let rx_p = (er[0] + 0.30 * inter_eye * ex[0] + 0.68 * inter_eye * ey[0]) * sx;
+            let ry_p = (er[1] + 0.30 * inter_eye * ex[1] + 0.68 * inter_eye * ey[1]) * sy;
+            add_ellipse(lx, ly, rx_c * sx, ry_c * sy, 0.90, 1.50);
+            add_ellipse(rx_p, ry_p, rx_c * sx, ry_c * sy, 0.90, 1.50);
         }
     }
     out

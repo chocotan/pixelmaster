@@ -351,7 +351,13 @@ impl Session {
                 &cache_ref.unwrap().base.rgba
             };
             let hd_details = cache_ref
-                .map(|c| gpu_compose::high_res_roi_details(c, strengths))
+                .map(|c| {
+                    gpu_compose::high_res_roi_details(
+                        c,
+                        strengths,
+                        SparseSubParams::from_params(params),
+                    )
+                })
                 .unwrap_or_default();
             let l1_base_rgba = cache_ref.map(|c| c.base.rgba.as_slice());
             let mut display = pm_render_contract::span_timing::measure(
