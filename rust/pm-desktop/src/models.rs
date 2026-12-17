@@ -29,81 +29,46 @@ fn exe_dir() -> Option<PathBuf> {
         .and_then(|exe| exe.parent().map(Path::to_path_buf))
 }
 
-fn count_retouch_onnx(dir: &Path) -> Option<usize> {
-    let retouch = dir.join("retouch");
-    if !retouch.is_dir() {
-        return None;
+fn models_dir(exe: Option<&Path>) -> PathBuf {
+    if let Some(dir) = path("PM_MODELS") {
+        return dir;
     }
-    let count = fs::read_dir(&retouch)
-        .ok()?
-        .flatten()
-        .filter(|entry| {
-            entry
-                .path()
-                .extension()
-                .is_some_and(|ext| ext.eq_ignore_ascii_case("onnx"))
-                && entry.metadata().is_ok_and(|meta| meta.is_file() && meta.len() > 0)
-        })
-        .count();
-    Some(count)
+    // Packaged releases bundle models/ right next to pm-desktop; dev runs use the repo models/.
+    if let Some(bundled) = exe.map(|dir| dir.join("models")).filter(|p| p.is_dir()) {
+        return bundled;
+    }
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("../../models")
 }
 
-fn retouch_dir(exe: Option<&Path>, bundled: &Path) -> Option<PathBuf> {
-    // PM_RETOUCH_MODELS points at the parent of retouch/. Never fall through a bad override.
-    if let Some(dir) = path("PM_RETOUCH_MODELS") {
-        return dir.join("retouch").is_dir().then_some(dir);
-    }
-    let repo_exports = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../ml/exports");
-    let mut candidates: Vec<PathBuf> = Vec::with_capacity(4);
-    if let Some(exe) = exe {
-        candidates.push(exe.join("models"));
-        candidates.push(exe.join("ml/exports"));
-    }
-    candidates.push(bundled.to_owned());
-    candidates.push(repo_exports);
-    // Prefer the most complete retouch model directory, keeping candidate precedence on ties so
-    // packaged bundles win immediately while dev checkouts do not get trapped by partial models/retouch/.
-    let mut best: Option<(usize, PathBuf)> = None;
-    for dir in candidates {
-        let Some(count) = count_retouch_onnx(&dir) else {
-            continue;
-        };
-        if best.as_ref().is_none_or(|(best_count, _)| count > *best_count) {
-            best = Some((count, dir));
-        }
-    }
-    best.map(|(_, dir)| dir)
+fn retouch_dir(models: &Path) -> Option<PathBuf> {
+    // PM_RETOUCH_MODELS overrides the fixed <models>/retouch/ root. Never fall through a bad override.
+    let dir = path("PM_RETOUCH_MODELS").unwrap_or_else(|| models.to_path_buf());
+    dir.join("retouch").is_dir().then_some(dir)
 }
 
-fn bundled_ort_library(exe: Option<&Path>, bundled: &Path) -> Option<PathBuf> {
-    let lib_name = format!("{}onnxruntime{}", env::consts::DLL_PREFIX, env::consts::DLL_SUFFIX);
-    let mut candidates: Vec<PathBuf> = Vec::with_capacity(4);
-    if let Some(exe) = exe {
-        candidates.push(exe.join("models/onnxruntime-gpu/lib").join(&lib_name));
-        candidates.push(exe.join("onnxruntime-gpu/lib").join(&lib_name));
-        candidates.push(exe.join(&lib_name));
-    }
-    candidates.push(bundled.join("onnxruntime-gpu/lib").join(&lib_name));
-    candidates.into_iter().find(|p| p.is_file())
+fn bundled_ort_library(models: &Path) -> Option<PathBuf> {
+    let lib_name = format!(
+        "{}onnxruntime{}",
+        env::consts::DLL_PREFIX,
+        env::consts::DLL_SUFFIX
+    );
+    let path = models.join("onnxruntime-gpu/lib").join(lib_name);
+    path.is_file().then_some(path)
 }
 
 pub fn config(slot: PipelineCacheSlotKind) -> SdkConfig {
     let exe = exe_dir();
-    let bundled = exe
-        .as_ref()
-        .map(|dir| dir.join("models"))
-        .filter(|p| p.is_dir())
-        .unwrap_or_else(|| Path::new(env!("CARGO_MANIFEST_DIR")).join("../../models"));
-    let models = path("PM_MODELS").unwrap_or_else(|| bundled.clone());
+    let models = models_dir(exe.as_deref());
     let cache = path("PM_AI_CACHE_DIR").or_else(|| {
         path("XDG_CACHE_HOME")
             .or_else(|| path("HOME").map(|p| p.join(".cache")))
             .map(|p| p.join("pixelmaster-native/ai"))
     });
-    let ort = path("ORT_DYLIB_PATH").or_else(|| bundled_ort_library(exe.as_deref(), &bundled));
+    let ort = path("ORT_DYLIB_PATH").or_else(|| bundled_ort_library(&models));
+    let retouch = retouch_dir(&models);
     SdkConfig {
         models_dir: Some(models),
-        retouch_models_dir: retouch_dir(exe.as_deref(), &bundled),
+        retouch_models_dir: retouch,
         cache_dir: cache,
         ort_library: ort,
         backend: Backend::Auto,
