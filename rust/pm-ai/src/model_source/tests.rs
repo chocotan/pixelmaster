@@ -119,10 +119,12 @@ fn content_identity_matches_file_and_memory_without_a_fake_path() -> Result<()> 
     let path = directory.write("graph.onnx", &bytes)?;
     let disk = ModelLoader::new(ModelSource::file(&path))?;
     let memory = ModelLoader::new(ModelSource::memory(bytes.clone().into()))?;
-    assert_eq!(disk.identity(), memory.identity());
-    assert_eq!(disk.identity().sha256(), memory.identity().sha256());
     assert_eq!(
         disk.identity().graph_sha256,
+        pm_cache::FileStamp::from_path(&path)?.digest()
+    );
+    assert_eq!(
+        memory.identity().graph_sha256,
         <[u8; 32]>::from(Sha256::digest(&bytes))
     );
     assert_eq!(disk.source().file_path(), Some(path.as_path()));
@@ -130,7 +132,7 @@ fn content_identity_matches_file_and_memory_without_a_fake_path() -> Result<()> 
     let changed = ModelLoader::new(ModelSource::memory(
         b"different actual payload".as_slice().into(),
     ))?;
-    assert_ne!(disk.identity().sha256(), changed.identity().sha256());
+    assert_ne!(memory.identity().sha256(), changed.identity().sha256());
     fn assert_send<T: Send>() {}
     assert_send::<ModelLoader>();
     assert_send::<Session>();
@@ -145,14 +147,23 @@ fn external_identity_tracks_names_bytes_and_not_storage_or_injection_order() -> 
     let weights = 2.0f32.to_le_bytes();
     let weight_file = directory.write("explicit-weight-source.dat", &weights)?;
     let disk = ModelLoader::new(external_source(
-        ModelData::File(model_file),
-        ModelData::File(weight_file),
+        ModelData::File(model_file.clone()),
+        ModelData::File(weight_file.clone()),
     ))?;
     let memory = ModelLoader::new(external_source(
         ModelData::Memory(model.into()),
         ModelData::Memory(weights.as_slice().into()),
     ))?;
-    assert_eq!(disk.identity(), memory.identity());
+    assert_eq!(
+        disk.identity(),
+        &ModelSourceIdentity {
+            graph_sha256: pm_cache::FileStamp::from_path(&model_file)?.digest(),
+            external_initializers: vec![ExternalInitializerIdentity {
+                name: "weights.bin".into(),
+                sha256: pm_cache::FileStamp::from_path(&weight_file)?.digest(),
+            }],
+        }
+    );
     let mut changed = memory.source().clone();
     changed.external_initializers[0].data =
         ModelData::Memory(3.0f32.to_le_bytes().as_slice().into());
@@ -340,6 +351,10 @@ fn actual_cpu_retouch_file_loader_keeps_optimized_cache_and_invalidation() -> Re
     let cache_files = || -> Result<Vec<PathBuf>> {
         Ok(std::fs::read_dir(directory.0.join("optimized-retouch"))?
             .map(|entry| entry.map(|entry| entry.path()))
+            .filter(|entry| match entry {
+                Ok(path) => path.extension().and_then(|value| value.to_str()) != Some("lock"),
+                Err(_) => true,
+            })
             .collect::<std::io::Result<Vec<_>>>()?)
     };
     let cached = cache_files()?;

@@ -1,10 +1,15 @@
 use super::{validation, MakeupBoundary, MakeupDomain, MakeupNode};
 use crate::GpuContext;
 use anyhow::{ensure, Result};
+use std::borrow::Cow;
 use wgpu::util::DeviceExt;
+/// Build-time WGSL ABI header emitted from `pm_render_contract::gpu_abi`.
+pub const SHARED_ABI_WGSL: &str = include_str!(concat!(env!("OUT_DIR"), "/shared_abi.wgsl"));
 pub const SHADER_COMPONENTS: [&str; 3] = ["s6_common.wgsl", "s6_eyes.wgsl", "s6_cosmetics.wgsl"];
 pub fn shader_source() -> &'static str {
     concat!(
+        include_str!(concat!(env!("OUT_DIR"), "/shared_abi.wgsl")),
+        "\n",
         include_str!("../../shaders/s6_common.wgsl"),
         "\n",
         include_str!("../../shaders/s6_eyes.wgsl"),
@@ -19,10 +24,15 @@ pub fn production_shader_source(boundary: MakeupBoundary) -> String {
 }
 /// Pure composition hook: callers can validate the exact components loaded from disk.
 pub fn production_shader_from_components(boundary: MakeupBoundary, components: &str) -> String {
+    let with_abi: Cow<'_, str> = if components.starts_with(SHARED_ABI_WGSL) {
+        Cow::Borrowed(components)
+    } else {
+        Cow::Owned(format!("{SHARED_ABI_WGSL}\n{components}"))
+    };
     if boundary.domain() == MakeupDomain::LegacyLinear {
-        return crate::passes::precision::nearest_even_fp16(components, "output");
+        return crate::passes::precision::nearest_even_fp16(&with_abi, "output");
     }
-    components
+    with_abi
         .replace("texture_storage_2d<rgba16float,write>", "texture_storage_2d<rgba32float,write>")
         .replace("fn input_display(v:vec3f)->vec3f {return gamma(v);}",
                  "fn input_display(v:vec3f)->vec3f {return clamp(clean(v),vec3f(0.),vec3f(1.));}")

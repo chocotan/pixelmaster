@@ -397,8 +397,12 @@ impl fmt::Display for ContractError {
 }
 
 impl std::error::Error for ContractError {}
+pub mod gpu_abi;
 pub mod gpu_budget;
+pub mod hdr;
+pub mod math;
 pub mod memory;
+pub mod semantics;
 pub mod viewport;
 
 pub use viewport::*;

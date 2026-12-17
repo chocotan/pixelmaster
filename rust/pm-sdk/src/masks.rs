@@ -1,9 +1,11 @@
+pub(crate) mod constants;
 mod geometry;
 mod overlay;
 mod warp;
 
 pub(crate) use geometry::{
-    compute_relative_warp_grid, compute_relative_warp_grid_with_support, OutputToSourceMapper,
+    compute_relative_warp_grid, compute_relative_warp_grid_cached_768,
+    compute_relative_warp_grid_with_support, warp_rgba8_by_relative_grid, OutputToSourceMapper,
 };
 pub(crate) use overlay::{
     build_local_overlay_rgba, build_local_overlay_rgba_with_liquify, project_overlay,
@@ -12,11 +14,17 @@ pub(crate) use overlay::{
 #[cfg(test)]
 pub(crate) use warp::{body_support_for_params, build_dense_warp_for_params};
 pub(crate) use warp::{
-    effective_leg_k_for_analysis, liquify_params_from_adjust,
+    effective_leg_k_for_analysis, ensure_dense_warp_cached_report, liquify_params_from_adjust,
     strip_halide_vertical_stretch_if_pose, upload_geometry_anchors,
 };
 
 use pm_ai::analyzer::PhotoAnalysis;
+use pm_render_contract::gpu_abi::color_constants::{BT709_FIXED_SHIFT, BT709_FIXED_WEIGHTS};
+pub(crate) use pm_render_contract::semantics::BANK_STRIDE;
+use pm_render_contract::semantics::{
+    face_selection_coverage, FaceMaskChannel, LocalToneSemantic, FACE_FREEZE, FACE_MASK_CHANNELS,
+    FACE_PROTECTION, PERSON_SLOTS, SEMANTICS_PER_SLOT,
+};
 
 pub(crate) fn build_local_overlay_rgba_for_params(
     analysis: &PhotoAnalysis,
@@ -27,27 +35,10 @@ pub(crate) fn build_local_overlay_rgba_for_params(
     build_local_overlay_rgba_with_liquify(analysis, params, mask, semantic, None)
 }
 
-/// Person-major `local_tone_bank` layout: 4 person slots × 17 semantic channels = 68 bytes/pixel.
-const PERSON_SLOTS: usize = 4;
-const SEMANTICS_PER_SLOT: usize = 17;
-const BANK_STRIDE: usize = PERSON_SLOTS * SEMANTICS_PER_SLOT;
-
 pub(crate) fn semantic_bank(analysis: &PhotoAnalysis) -> Option<&[u8]> {
     let bank = analysis.local_tone_bank.as_deref()?;
     let pixels = (analysis.proxy_width as usize).checked_mul(analysis.proxy_height as usize)?;
     (pixels > 0 && bank.len() == pixels.checked_mul(BANK_STRIDE)?).then_some(bank)
-}
-
-/// Named semantic channel indices inside each 17-channel slot of `PhotoAnalysis::local_tone_bank`.
-mod semantic {
-    pub const FACE_SKIN: usize = 3;
-    pub const BODY_SKIN: usize = 4;
-    pub const BACKGROUND: usize = 11;
-    pub const NECK_OR_EXTRA_SKIN: usize = 13;
-    /// Facial features protected during skin retouching (eyes, brows, lips, teeth, hair/accessories).
-    pub const FACE_PROTECTION: [usize; 8] = [6, 7, 8, 9, 10, 14, 15, 16];
-    /// Complete face mask channels (skin + facial features) for AI Face Freeze.
-    pub const FACE_FREEZE: [usize; 10] = [3, 6, 7, 8, 9, 10, 13, 14, 15, 16];
 }
 
 fn under_eye_alpha(x: f32, y: f32, eye: [f32; 3], horizontal: [f32; 2]) -> u8 {
@@ -67,7 +58,10 @@ pub(crate) fn build_portrait_mask_rgba(
 ) -> Option<(u32, u32, Vec<u8>)> {
     if active_face < 0.0 {
         if let Some(rgba) = analysis.face_mask_rgba.as_ref() {
-            if rgba.len() == (analysis.proxy_width as usize) * (analysis.proxy_height as usize) * 4
+            if rgba.len()
+                == (analysis.proxy_width as usize)
+                    * (analysis.proxy_height as usize)
+                    * FACE_MASK_CHANNELS
             {
                 return Some((analysis.proxy_width, analysis.proxy_height, rgba.clone()));
             }
@@ -101,7 +95,7 @@ pub(crate) fn build_portrait_mask_rgba(
             ]
         })
         .collect();
-    let mut rgba = vec![0u8; width * height * 4];
+    let mut rgba = vec![0u8; width * height * FACE_MASK_CHANNELS];
     for y in 0..height {
         for x in 0..width {
             let base = (y * width + x) * BANK_STRIDE;
@@ -113,15 +107,16 @@ pub(crate) fn build_portrait_mask_rgba(
                     continue;
                 }
                 let slot_base = base + slot * SEMANTICS_PER_SLOT;
-                coverage = coverage
-                    .max(bank[slot_base + semantic::FACE_SKIN])
-                    .max(bank[slot_base + semantic::NECK_OR_EXTRA_SKIN]);
-                body = body.max(bank[slot_base + semantic::BODY_SKIN]);
-                for sem in semantic::FACE_PROTECTION {
-                    protection = protection.max(bank[slot_base + sem]);
+                coverage = coverage.max(face_selection_coverage(
+                    bank[slot_base + LocalToneSemantic::FaceSkin.as_usize()],
+                    bank[slot_base + LocalToneSemantic::NeckSkin.as_usize()],
+                ));
+                body = body.max(bank[slot_base + LocalToneSemantic::BodySkin.as_usize()]);
+                for sem in FACE_PROTECTION {
+                    protection = protection.max(bank[slot_base + sem.as_usize()]);
                 }
             }
-            let out = (y * width + x) * 4;
+            let out = (y * width + x) * FACE_MASK_CHANNELS;
             let under_eye = if coverage == 0 {
                 0
             } else {
@@ -132,7 +127,8 @@ pub(crate) fn build_portrait_mask_rgba(
                     .max()
                     .unwrap_or(0)
             };
-            rgba[out..out + 4].copy_from_slice(&[coverage, protection, body, under_eye]);
+            rgba[out..out + FACE_MASK_CHANNELS]
+                .copy_from_slice(&[coverage, protection, body, under_eye]);
         }
     }
     Some((analysis.proxy_width, analysis.proxy_height, rgba))
@@ -152,8 +148,8 @@ pub(crate) fn build_face_freeze_mask(analysis: &PhotoAnalysis) -> Option<(u32, u
             let mut v = 0u8;
             for slot in 0..PERSON_SLOTS {
                 let base = slot * SEMANTICS_PER_SLOT;
-                for sem in semantic::FACE_FREEZE {
-                    v = v.max(pixel[base + sem]);
+                for sem in FACE_FREEZE {
+                    v = v.max(pixel[base + sem.as_usize()]);
                 }
             }
             mask[i] = v;
@@ -163,8 +159,14 @@ pub(crate) fn build_face_freeze_mask(analysis: &PhotoAnalysis) -> Option<(u32, u
         }
     }
     if let Some(rgba) = analysis.face_mask_rgba.as_deref() {
-        if rgba.len() == w * h * 4 {
-            let mask: Vec<u8> = rgba.chunks_exact(4).map(|p| p[0].max(p[1])).collect();
+        if rgba.len() == w * h * FACE_MASK_CHANNELS {
+            let mask: Vec<u8> = rgba
+                .chunks_exact(FACE_MASK_CHANNELS)
+                .map(|p| {
+                    p[FaceMaskChannel::FaceSkinAndNeck.as_usize()]
+                        .max(p[FaceMaskChannel::Protection.as_usize()])
+                })
+                .collect();
             if mask.iter().any(|&v| v > 8) {
                 return Some((analysis.proxy_width, analysis.proxy_height, mask));
             }
@@ -181,7 +183,7 @@ pub(crate) fn build_background_freeze_mask(
     let bank = semantic_bank(analysis)?;
     let mask: Vec<u8> = bank
         .chunks_exact(BANK_STRIDE)
-        .map(|p| p[semantic::BACKGROUND])
+        .map(|p| p[LocalToneSemantic::Background.as_usize()])
         .collect();
     if mask.iter().any(|&v| v > 8) {
         Some((analysis.proxy_width, analysis.proxy_height, mask))
@@ -201,8 +203,8 @@ pub(crate) fn build_organs_freeze_mask(analysis: &PhotoAnalysis) -> Option<(u32,
         let mut v = 0u8;
         for slot in 0..PERSON_SLOTS {
             let base = slot * SEMANTICS_PER_SLOT;
-            for sem in semantic::FACE_PROTECTION {
-                v = v.max(pixel[base + sem]);
+            for sem in FACE_PROTECTION {
+                v = v.max(pixel[base + sem.as_usize()]);
             }
         }
         mask[i] = v;
@@ -223,7 +225,10 @@ pub(crate) fn build_person_freeze_mask(analysis: &PhotoAnalysis) -> Option<(u32,
     for (i, pixel) in bank.chunks_exact(BANK_STRIDE).enumerate() {
         let mut v = 0u8;
         for slot in 0..PERSON_SLOTS {
-            v = v.max(pixel[slot * SEMANTICS_PER_SLOT]);
+            v = v.max(pixel[LocalToneSemantic::channel_index(
+                slot,
+                LocalToneSemantic::WholePerson,
+            )]);
         }
         mask[i] = v;
     }
@@ -253,7 +258,10 @@ pub(crate) fn histogram_rgba_bins(
                 r[px[0] as usize] += 1;
                 g[px[1] as usize] += 1;
                 b[px[2] as usize] += 1;
-                let lum = ((px[0] as u32 * 54 + px[1] as u32 * 183 + px[2] as u32 * 19) >> 8)
+                let lum = ((px[0] as u32 * BT709_FIXED_WEIGHTS[0]
+                    + px[1] as u32 * BT709_FIXED_WEIGHTS[1]
+                    + px[2] as u32 * BT709_FIXED_WEIGHTS[2])
+                    >> BT709_FIXED_SHIFT)
                     .min(255) as usize;
                 luma[lum] += 1;
             }

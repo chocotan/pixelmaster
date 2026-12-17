@@ -5,6 +5,32 @@ pub(crate) mod hdr;
 pub(crate) mod retouch;
 use anyhow::ensure;
 
+pub(crate) fn ensure_core_pipeline_initialized(
+    core_slot: &mut Option<crate::core_pipeline::CorePipeline>,
+    pool: &mut TexturePool,
+    ctx: &GpuContext,
+) -> Result<()> {
+    if core_slot.is_none() {
+        let delta = crate::core_pipeline::CorePipeline::IMMUTABLE_ASSET_BYTES;
+        pool.reserve_pipeline_asset_delta(delta)?;
+        let cache = ctx.pipeline_cache();
+        let candidate = ctx.with_validation_scope("CorePipeline", |device, _| {
+            crate::core_pipeline::CorePipeline::new_cached(device, cache)
+        });
+        match candidate {
+            Ok(core) => {
+                ctx.mark_pipeline_cache_dirty();
+                *core_slot = Some(core);
+            }
+            Err(error) => {
+                pool.rollback_pipeline_asset_delta(delta);
+                return Err(error);
+            }
+        }
+    }
+    Ok(())
+}
+
 impl WgpuRenderEngine {
     pub fn render_adjusted_rgba(
         &self,
@@ -112,24 +138,6 @@ impl WgpuRenderEngine {
         if inner.source.is_none() {
             anyhow::bail!("no source loaded");
         }
-        if inner.core.is_none() {
-            let delta = crate::core_pipeline::CorePipeline::IMMUTABLE_ASSET_BYTES;
-            inner.pool.reserve_pipeline_asset_delta(delta)?;
-            let cache = self.context.pipeline_cache();
-            let candidate = self.context.with_validation_scope("CorePipeline", |device, _| {
-                crate::core_pipeline::CorePipeline::new_cached(device, cache)
-            });
-            match candidate {
-                Ok(core) => {
-                    self.context.mark_pipeline_cache_dirty();
-                    inner.core = Some(core);
-                }
-                Err(error) => {
-                    inner.pool.rollback_pipeline_asset_delta(delta);
-                    return Err(error);
-                }
-            }
-        }
         let Inner {
             core,
             pool,
@@ -139,6 +147,7 @@ impl WgpuRenderEngine {
             sidecars,
             ..
         } = &mut *inner;
+        ensure_core_pipeline_initialized(core, pool, &self.context)?;
         let roi = region.map(|[x, y, width, height]| NodeRoi {
             origin_x: x,
             origin_y: y,

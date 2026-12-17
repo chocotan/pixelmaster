@@ -1,6 +1,7 @@
 //! Native portrait_host_stats.h pose producer, from the unchanged 4x17 source bank.
 use crate::{aux::local_controls::MaskMetadata, passes::beauty_makeup::FacePose};
 use anyhow::{ensure, Result};
+use pm_render_contract::semantics::{LocalToneSemantic, BANK_STRIDE, PERSON_SLOTS};
 #[derive(Clone, Copy)]
 struct Point {
     x: f32,
@@ -24,9 +25,9 @@ pub(super) fn measure(
     metadata: MaskMetadata,
     bank: &[u8],
     full: [u32; 2],
-) -> Result<[FacePose; 4]> {
+) -> Result<[FacePose; PERSON_SLOTS]> {
     ensure!(
-        metadata.channels == 68 && metadata.byte_len()? == bank.len() as u64,
+        metadata.channels == BANK_STRIDE as u32 && metadata.byte_len()? == bank.len() as u64,
         "portrait pose requires native 68-channel source bank"
     );
     let step = (metadata.width.max(metadata.height) / 512).max(1) as usize;
@@ -39,22 +40,27 @@ pub(super) fn measure(
             let py = (y as f32 + 0.5) / metadata.height as f32 * full[1] as f32;
             for x in (0..metadata.width).step_by(step) {
                 let px = (x as f32 + 0.5) / metadata.width as f32 * full[0] as f32;
-                let p = &bank[((y * metadata.width + x) as usize * 68 + pid * 17)..];
+                let px_slice = &bank[(y * metadata.width + x) as usize * BANK_STRIDE..];
+                let ch = |sem| px_slice[LocalToneSemantic::channel_index(pid, sem)];
                 let point = |w| Point {
                     x: px,
                     y: py,
                     w: f32::from(w),
                 };
-                if p[7] > 32 {
-                    eyes.push(point(p[7]));
-                } else if p[15].max(p[16]) > 32 {
-                    fallback.push(point(p[15].max(p[16])));
+                let eye_w = ch(LocalToneSemantic::Eyes);
+                let eye_fb = ch(LocalToneSemantic::EyeWhite).max(ch(LocalToneSemantic::Iris));
+                if eye_w > 32 {
+                    eyes.push(point(eye_w));
+                } else if eye_fb > 32 {
+                    fallback.push(point(eye_fb));
                 }
-                if p[8] > 32 {
-                    mouth.push(point(p[8]));
+                let lips_w = ch(LocalToneSemantic::Lips);
+                if lips_w > 32 {
+                    mouth.push(point(lips_w));
                 }
-                if p[10] > 32 {
-                    mouth_fallback.push(point(p[10]));
+                let mouth_w = ch(LocalToneSemantic::Mouth);
+                if mouth_w > 32 {
+                    mouth_fallback.push(point(mouth_w));
                 }
             }
         }

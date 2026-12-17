@@ -44,8 +44,8 @@ mod tests;
 #[cfg(test)]
 mod routing_tests;
 
-pub use dense::{prewarm_semantic_guard, build_dense_warp_field, build_dense_warp_field_with_max_edge,
-    build_dense_warp_with_report, DenseWarpBuild, DenseWarpField};
+pub use dense::{prewarm_semantic_guard, register_analysis_warp_identity, build_dense_warp_field,
+    build_dense_warp_field_with_max_edge, build_dense_warp_with_report, DenseWarpBuild, DenseWarpField};
 pub use body_shaping_program::{BodyFeatureSupport, BodySupportReport, BodySupportStatus, PreparedBodyProgram};
 pub use face::{build_anchors, build_geometry_table, build_geometry_tables};
 
@@ -400,6 +400,65 @@ impl LiquifyParams {
         ]
         .iter()
         .any(|v| v.abs() > 0.01)
+    }
+
+    /// Deterministic signature of body-only reshape controls (23 fields).
+    pub fn body_sig_bits(&self) -> [u32; 23] {
+        [
+            self.body_slim,
+            self.body_slim_inc,
+            self.body_height,
+            self.long_legs,
+            self.little_head,
+            self.neck_len,
+            self.slim_neck,
+            self.swan_neck,
+            self.right_shoulder,
+            self.slim_arm,
+            self.slim_waist,
+            self.hips,
+            self.thigh,
+            self.calf,
+            self.pregnant_protect,
+            self.body_fluency,
+            self.chest_enlarge,
+            self.chest_lift,
+            self.shoulder_width,
+            self.waist_len,
+            self.upper_body_len,
+            self.long_legs_thigh,
+            self.long_legs_calf,
+        ]
+        .map(f32::to_bits)
+    }
+
+    /// Deterministic signature of face/head/hair-only reshape controls (excludes body controls).
+    pub fn face_sig_bits(&self) -> Vec<u32> {
+        let mut p = *self;
+        p.body_slim = 0.0;
+        p.body_slim_inc = 0.0;
+        p.body_height = 0.0;
+        p.long_legs = 0.0;
+        p.little_head = 0.0;
+        p.neck_len = 0.0;
+        p.slim_neck = 0.0;
+        p.swan_neck = 0.0;
+        p.right_shoulder = 0.0;
+        p.slim_arm = 0.0;
+        p.slim_waist = 0.0;
+        p.hips = 0.0;
+        p.thigh = 0.0;
+        p.calf = 0.0;
+        p.pregnant_protect = 0.0;
+        p.body_fluency = 0.0;
+        p.chest_enlarge = 0.0;
+        p.chest_lift = 0.0;
+        p.shoulder_width = 0.0;
+        p.waist_len = 0.0;
+        p.upper_body_len = 0.0;
+        p.long_legs_thigh = 0.0;
+        p.long_legs_calf = 0.0;
+        p.as_sig_vec().into_iter().map(f32::to_bits).collect()
     }
 
     /// Deterministic signature slice for geometry cache invalidation.

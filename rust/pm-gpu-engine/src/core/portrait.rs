@@ -330,7 +330,7 @@ impl PortraitStage {
             catchlight_horizontal: &scratch[1],
         };
         let (face, semantics) = portrait.masks();
-        let node = pass.prepare(
+        let node = pass.prepare_with_slot_mask(
             ctx,
             pool,
             &mut self.registry,
@@ -348,6 +348,7 @@ impl PortraitStage {
                 revision_hash: key.sidecars,
             },
             Some(resources),
+            portrait.selected_slot_mask,
         )?;
         batch.reserve_buffers(pool, std::mem::size_of::<crate::uniforms::makeup::MakeupUniform>() as u64)?;
         node.encode(&ctx.device, encoder.as_mut().unwrap(), input, &output)?;

@@ -57,7 +57,7 @@ struct Catalog {
     analysis_errors: BTreeMap<&'static str, (AnalysisScope, String)>,
     disabled_required: Vec<AnalysisModelKind>,
     auxiliary: BTreeMap<&'static str, ModelRecord>,
-    retouch: BTreeMap<String, (model_manifest::RetouchRelease, OnceLock<()>)>,
+    retouch: BTreeMap<String, model_manifest::RetouchRelease>,
     #[cfg(feature = "local-retouch")]
     local: BTreeMap<String, model_manifest::LocalPin>,
     fingerprint: [u8; 32],
@@ -89,21 +89,25 @@ impl RuntimeModelEntry {
         if matches!(path.symlink_metadata(), Err(e) if e.kind() == std::io::ErrorKind::NotFound) {
             return Ok(None);
         }
-        let root = directory.canonicalize()?;
+        let root = std::fs::canonicalize(directory)?;
         let allowed = if path.starts_with(directory.join("../ml/exports/body_condition_v1")) {
-            root.parent()
+            let cond_root = root
+                .parent()
                 .context("missing condition export root")?
-                .join("ml/exports/body_condition_v1")
+                .join("ml/exports/body_condition_v1");
+            std::fs::canonicalize(&cond_root)
+                .with_context(|| format!("resolve condition export root {}", cond_root.display()))?
         } else {
             root
         };
         let check = |file: &Path| -> Result<()> {
-            let actual = file
-                .canonicalize()
+            let actual = std::fs::canonicalize(file)
                 .with_context(|| format!("resolve {}", file.display()))?;
+            let meta = std::fs::metadata(&actual)
+                .with_context(|| format!("stat {}", actual.display()))?;
             ensure!(
-                actual.starts_with(&allowed) && actual.is_file(),
-                "{}: invalid model file or link: {}",
+                actual.starts_with(&allowed) && meta.is_file() && meta.len() > 0,
+                "{}: invalid or empty model file or link: {}",
                 self.filename,
                 file.display()
             );
@@ -111,7 +115,6 @@ impl RuntimeModelEntry {
         };
         check(&path)?;
         if let Some(record) = record {
-            model_manifest::check_companion(record, &path)?;
             for name in record.artifact.external_data.keys() {
                 check(&path.with_file_name(name))?;
             }
@@ -440,9 +443,7 @@ impl ModelCatalogSnapshot {
             auxiliary,
             #[cfg(feature = "local-retouch")]
             local,
-            retouch: manifest.retouch_releases.into_iter()
-                .map(|(key, release)| (key, (release, OnceLock::new())))
-                .collect(),
+            retouch: manifest.retouch_releases,
             fingerprint: hash.finalize().into(),
             base,
             full,
@@ -555,7 +556,7 @@ impl ModelCatalogSnapshot {
         Ok(self.installed_model(directory, key)?.0)
     }
 
-    /// Recheck the pinned digest and return its verified path + artifact binding identity.
+    /// Verify regular non-empty file containment and return its path + `FileStamp` binding digest.
     pub fn verified_runtime_binding(
         &self,
         directory: &Path,
@@ -563,23 +564,26 @@ impl ModelCatalogSnapshot {
     ) -> Result<VerifiedRuntimeBinding> {
         let (path, record) = self.installed_model(directory, key)?;
         model_manifest::verify_file(record, &path)?;
+        let artifact_digest = runtime_file_stamp_digest(&path, record)?;
         Ok(VerifiedRuntimeBinding {
             path,
             manifest_id: record.id.clone(),
             revision: record.source.revision.clone(),
-            artifact_digest: record_artifact_digest(record),
+            artifact_digest,
         })
     }
 
-    /// Routing uses the compiled inventory. Missing files must fail validation.
+    /// Routing uses the compiled inventory (manifest release or `local-retouch` pin).
     pub fn has_retouch_release(&self, preset: &str) -> bool {
         #[cfg(feature = "local-retouch")]
-        if self.0.local.contains_key(preset) { return true; }
+        if self.0.local.contains_key(preset) {
+            return true;
+        }
         self.0.retouch.contains_key(preset)
     }
 
-    /// Verify both pinned artifacts under the configured root. The development
-    /// feature may add local pins, but cannot replace a release or its digest.
+    /// Verify canonical containment and non-empty regular `.onnx` file under `directory`,
+    /// returning a `FileStamp`-based binding identity without SHA-256 or `.export.json` gates.
     pub fn verified_retouch_binding(
         &self,
         directory: &Path,
@@ -590,51 +594,59 @@ impl ModelCatalogSnapshot {
     }
 
     fn retouch_binding(&self, directory: &Path, preset: &str) -> Result<VerifiedRuntimeBinding> {
-        ensure!(self.has_retouch_release(preset), "未登记的精修预设 (retouchReleases)");
-        let entry = self.config().retouch_models.get(preset).context("精修模型路径未配置")?;
-        let root = directory.canonicalize().with_context(|| format!("模型目录不可用 {}", directory.display()))?;
-        let resolve = |rel: &str| -> Result<PathBuf> {
-            let file = root.join(rel);
-            let actual = file.canonicalize().with_context(|| format!("文件缺失或不可访问 {}", file.display()))?;
-            ensure!(actual.starts_with(&root) && actual.is_file(), "非法精修文件或链接: {rel}");
-            Ok(file)
+        let rel_model = if let Some(entry) = self.config().retouch_models.get(preset) {
+            validate_retouch_relative_path(preset, &entry.model)?;
+            entry.model.clone()
+        } else {
+            ensure!(
+                !preset.is_empty()
+                    && preset
+                        .bytes()
+                        .all(|c| c.is_ascii_alphanumeric() || c == b'_' || c == b'-'),
+                "非法精修预设名: {preset}"
+            );
+            format!("retouch/{preset}.onnx")
         };
+        let root = std::fs::canonicalize(directory)
+            .with_context(|| format!("模型目录不可用 {}", directory.display()))?;
+        let file = root.join(&rel_model);
+        let actual = std::fs::canonicalize(&file)
+            .with_context(|| format!("文件缺失或不可访问 {}", file.display()))?;
+        let meta = std::fs::metadata(&actual)
+            .with_context(|| format!("读取精修模型元数据失败 {}", actual.display()))?;
+        ensure!(
+            actual.starts_with(&root) && meta.is_file() && meta.len() > 0,
+            "非法或空的精修文件或链接: {rel_model}"
+        );
+        let stamp = pm_cache::FileStamp::from_metadata(actual.clone(), &meta)
+            .with_context(|| format!("读取精修模型标识失败 {}", actual.display()))?;
+        let artifact_digest = stamp.digest();
         #[cfg(feature = "local-retouch")]
         if let Some(pin) = self.0.local.get(preset) {
-            ensure!(entry.model == format!("retouch/{preset}.onnx")
-                && entry.report == format!("retouch/{preset}.onnx.export.json"), "本地精修模型路径不符");
-            let path = resolve(&entry.model)?;
-            pin.verify(preset, &path, &resolve(&entry.report)?)?;
             return Ok(VerifiedRuntimeBinding {
-                path,
+                path: actual,
                 manifest_id: preset.into(),
                 revision: format!("local-{}", &pin.model.sha256[..16]),
-                artifact_digest: Sha256::digest(serde_json::to_vec(&pin.model)?).into(),
+                artifact_digest,
             });
         }
-        let (release, checked) = self.0.retouch.get(preset).context("未登记的精修预设 (retouchReleases)")?;
-        release.validate(preset, entry)?;
-        let path = resolve(&entry.model)?;
-        let report = resolve(&entry.report)?;
-        let record = &release.model;
-        model_manifest::verify_file(record, &path)?;
-        // The pinned report's contents only need parsing once per snapshot. Its digest
-        // is rechecked on every lookup, including cache hits and delayed session loads.
-        if checked.get().is_some() {
-            release.verify_report_artifact(&report)?;
-        } else {
-            release.verify_report(&report)?;
-            let _ = checked.set(());
+        if let Some(release) = self.0.retouch.get(preset) {
+            return Ok(VerifiedRuntimeBinding {
+                path: actual,
+                manifest_id: release.model.id.clone(),
+                revision: release.model.source.revision.clone(),
+                artifact_digest,
+            });
         }
         Ok(VerifiedRuntimeBinding {
-            path,
-            manifest_id: record.id.clone(),
-            revision: record.source.revision.clone(),
-            artifact_digest: record_artifact_digest(record),
+            path: actual,
+            manifest_id: preset.into(),
+            revision: "local".into(),
+            artifact_digest,
         })
     }
 
-    /// Recheck the pinned digest even when the caller already owns a loaded session.
+    /// Recheck regular file presence and canonical containment under `directory`.
     pub fn verified_runtime_path(&self, directory: &Path, key: &str) -> Result<PathBuf> {
         Ok(self.verified_runtime_binding(directory, key)?.path)
     }
@@ -655,7 +667,7 @@ impl ModelCatalogSnapshot {
             .map(|binding| binding.kind)
     }
 
-    /// Speculation may yield mid-file. Only complete hashes enter the normal verification cache.
+    /// Fast stat-only preflight check; never reads or SHA-256 hashes weight contents.
     pub fn preflight_weight(
         &self,
         kind: AnalysisModelKind,
@@ -687,6 +699,38 @@ impl ModelCatalogSnapshot {
         }
         Ok(models)
     }
+}
+
+fn runtime_file_stamp_digest(path: &Path, record: &ModelRecord) -> Result<[u8; 32]> {
+    let stamp = pm_cache::FileStamp::from_path(path)
+        .with_context(|| format!("读取模型文件状态失败: {}", path.display()))?;
+    if record.artifact.external_data.is_empty() {
+        return Ok(stamp.digest());
+    }
+    let mut hash = Sha256::new();
+    hash.update(b"pm-model-stamp-binding-v1\0");
+    hash.update(stamp.digest());
+    for name in record.artifact.external_data.keys() {
+        let ext_path = path.with_file_name(name);
+        let ext_stamp = pm_cache::FileStamp::from_path(&ext_path)
+            .with_context(|| format!("读取外部权重状态失败: {}", ext_path.display()))?;
+        hash.update((name.len() as u64).to_le_bytes());
+        hash.update(name.as_bytes());
+        hash.update(ext_stamp.digest());
+    }
+    Ok(hash.finalize().into())
+}
+
+fn validate_retouch_relative_path(preset: &str, rel: &str) -> Result<()> {
+    let path = Path::new(rel);
+    ensure!(
+        !rel.is_empty()
+            && !rel.contains(['\\', ':', '\0'])
+            && rel.ends_with(".onnx")
+            && path.components().all(|c| matches!(c, Component::Normal(_))),
+        "{preset}: invalid retouch model path {rel}"
+    );
+    Ok(())
 }
 
 fn validate_path(id: &str, entry: &RuntimeModelEntry) -> Result<()> {

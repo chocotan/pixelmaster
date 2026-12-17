@@ -4,328 +4,158 @@ use anyhow::Result;
 const REFERENCE_MANIFEST_SHA: &str =
     "035d899f36a0a9767e27366daa7d9a2d3e9ea283040e21ee65905b5deab8fe8f";
 
+/// Declarative static specification for a fixed retouch model preset.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum RetouchPreset {
-    Textured,
-    NeutralGray,
-    Blemish,
-    BlemishMultiHead,
-    FaceSkinUnify,
-    EyeHxs,
-    BodyNeutralGray,
-    BodyHLSmooth,
-    Flw,
-    BodyBlemish,
-    BodyBlemishDeep,
-    Quzhi,
-    Ttw,
-    Yzw,
-    Hyq,
-    Qyd,
-    Qwc,
-    Cw,
-    Mow,
-    Czw,
-    Qhq,
-    Qhz,
-    Jw,
-    Sxb,
-    Furu,
-    Wg,
-    Lk,
-    Ycxc,
-    Ycby,
-    Qsf,
-    HairSmooth,
-    HairGloss,
-    HairGray,
-    HairPart,
-    HairStrand,
-    HairColPos,
-    HairColNeg,
-    ClothesDetail,
-    ClothesCoarse,
-    Qyg,
-    HandVeins,
-    HandNeutral,
-    Bbw,
-    Ljw,
-    Zzw,
-    Yjfg,
-    Sypt,
-    EyeWhiten,
-    BodySkinUnify,
-    FootVeins,
-    StretchMarks,
-    ToothRepair,
-    EyelidGen,
-    MakeupRemoval,
-    ClavicleEnhance,
-    Plump,
-    JawlineEnhance,
-    TattooRemove,
-    WrinklesV2,
+pub struct RetouchPresetDescriptor {
+    pub key: &'static str,
+    pub is_batch_masked_v3: bool,
+    pub input_channels: u8,
+    pub output_channels: u8,
+    pub canonical_shape: (u32, u32),
+    pub default_bytes: u64,
+}
+
+macro_rules! define_retouch_presets {
+    ($(
+        $variant:ident => {
+            key: $key:literal,
+            batch_v3: $batch_v3:literal,
+            in_ch: $in_ch:literal,
+            out_ch: $out_ch:literal,
+            shape: ($h:literal, $w:literal),
+            bytes: $bytes:literal $(,)?
+        }
+    ),* $(,)?) => {
+        #[repr(u8)]
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        pub enum RetouchPreset {
+            $($variant,)*
+        }
+
+        const ALL_PRESETS: &[RetouchPreset] = &[
+            $(RetouchPreset::$variant,)*
+        ];
+
+        const PRESET_COUNT: usize = ALL_PRESETS.len();
+
+        const PRESET_SPECS: [RetouchPresetDescriptor; PRESET_COUNT] = [
+            $(RetouchPresetDescriptor {
+                key: $key,
+                is_batch_masked_v3: $batch_v3,
+                input_channels: $in_ch,
+                output_channels: $out_ch,
+                canonical_shape: ($h, $w),
+                default_bytes: $bytes,
+            },)*
+        ];
+    };
+}
+
+define_retouch_presets! {
+    Textured         => { key: "textured",          batch_v3: false, in_ch: 3, out_ch: 3, shape: (832, 832),   bytes: 19_616_960 },
+    NeutralGray      => { key: "neutral_gray",      batch_v3: false, in_ch: 3, out_ch: 3, shape: (832, 832),   bytes: 19_616_960 },
+    Blemish          => { key: "blemish",           batch_v3: true,  in_ch: 4, out_ch: 3, shape: (1024, 1024), bytes: 34_880_817 },
+    BlemishMultiHead => { key: "blemish_multihead", batch_v3: true,  in_ch: 4, out_ch: 6, shape: (512, 512),   bytes: 27_636_076 },
+    FaceSkinUnify    => { key: "face_skin_unify",   batch_v3: false, in_ch: 3, out_ch: 3, shape: (512, 512),   bytes: 19_616_960 },
+    EyeHxs           => { key: "eye_hxs",           batch_v3: false, in_ch: 3, out_ch: 3, shape: (256, 256),   bytes: 24_750_465 },
+    BodyNeutralGray  => { key: "body_neutral_gray", batch_v3: false, in_ch: 4, out_ch: 3, shape: (512, 512),   bytes: 22_413_725 },
+    BodyHLSmooth     => { key: "body_hlsmooth",     batch_v3: false, in_ch: 4, out_ch: 3, shape: (512, 512),   bytes: 22_413_725 },
+    Flw              => { key: "flw",               batch_v3: false, in_ch: 4, out_ch: 3, shape: (512, 512),   bytes: 34_880_817 },
+    BodyBlemish      => { key: "body_blemish",      batch_v3: true,  in_ch: 4, out_ch: 3, shape: (512, 512),   bytes: 19_620_795 },
+    BodyBlemishDeep  => { key: "body_blemish_deep", batch_v3: true,  in_ch: 4, out_ch: 3, shape: (512, 512),   bytes: 19_620_795 },
+    Quzhi            => { key: "quzhi",             batch_v3: true,  in_ch: 4, out_ch: 3, shape: (512, 512),   bytes: 19_620_795 },
+    Ttw              => { key: "ttw",               batch_v3: true,  in_ch: 4, out_ch: 3, shape: (512, 512),   bytes: 19_620_795 },
+    Yzw              => { key: "yzw",               batch_v3: true,  in_ch: 4, out_ch: 3, shape: (512, 512),   bytes: 19_620_795 },
+    Hyq              => { key: "hyq",               batch_v3: true,  in_ch: 4, out_ch: 3, shape: (512, 512),   bytes: 34_880_817 },
+    Qyd              => { key: "qyd",               batch_v3: true,  in_ch: 4, out_ch: 3, shape: (512, 512),   bytes: 22_413_725 },
+    Qwc              => { key: "qwc",               batch_v3: true,  in_ch: 4, out_ch: 3, shape: (512, 512),   bytes: 19_620_795 },
+    Cw               => { key: "cw",                batch_v3: true,  in_ch: 4, out_ch: 3, shape: (512, 512),   bytes: 22_413_725 },
+    Mow              => { key: "mow",               batch_v3: true,  in_ch: 4, out_ch: 3, shape: (512, 512),   bytes: 19_620_795 },
+    Czw              => { key: "czw",               batch_v3: true,  in_ch: 4, out_ch: 3, shape: (512, 512),   bytes: 19_620_795 },
+    Qhq              => { key: "qhq",               batch_v3: true,  in_ch: 4, out_ch: 3, shape: (512, 512),   bytes: 22_413_725 },
+    Qhz              => { key: "qhz",               batch_v3: true,  in_ch: 4, out_ch: 3, shape: (512, 512),   bytes: 22_413_725 },
+    Jw               => { key: "jw",                batch_v3: true,  in_ch: 4, out_ch: 3, shape: (512, 512),   bytes: 24_753_859 },
+    Sxb              => { key: "sxb",               batch_v3: true,  in_ch: 4, out_ch: 3, shape: (512, 512),   bytes: 22_413_725 },
+    Furu             => { key: "furu",              batch_v3: true,  in_ch: 4, out_ch: 3, shape: (256, 256),   bytes: 22_413_725 },
+    Wg               => { key: "wg",                batch_v3: true,  in_ch: 4, out_ch: 3, shape: (512, 512),   bytes: 19_620_795 },
+    Lk               => { key: "lk",                batch_v3: true,  in_ch: 4, out_ch: 3, shape: (512, 512),   bytes: 19_620_795 },
+    Ycxc             => { key: "ycxc",              batch_v3: true,  in_ch: 4, out_ch: 3, shape: (512, 512),   bytes: 19_620_795 },
+    Ycby             => { key: "ycby",              batch_v3: true,  in_ch: 4, out_ch: 3, shape: (512, 512),   bytes: 19_620_795 },
+    Qsf              => { key: "qsf",               batch_v3: true,  in_ch: 4, out_ch: 3, shape: (512, 512),   bytes: 24_753_069 },
+    HairSmooth       => { key: "hair_smooth",       batch_v3: true,  in_ch: 4, out_ch: 3, shape: (512, 512),   bytes: 19_620_795 },
+    HairGloss        => { key: "hair_gloss",        batch_v3: true,  in_ch: 4, out_ch: 3, shape: (512, 512),   bytes: 38_241_135 },
+    HairGray         => { key: "hair_gray",         batch_v3: true,  in_ch: 4, out_ch: 3, shape: (512, 512),   bytes: 22_413_725 },
+    HairPart         => { key: "hair_part",         batch_v3: true,  in_ch: 4, out_ch: 3, shape: (512, 512),   bytes: 19_620_795 },
+    HairStrand       => { key: "hair_strand",       batch_v3: true,  in_ch: 4, out_ch: 3, shape: (512, 512),   bytes: 24_753_069 },
+    HairColPos       => { key: "hair_col_pos",      batch_v3: true,  in_ch: 4, out_ch: 3, shape: (512, 512),   bytes: 19_620_795 },
+    HairColNeg       => { key: "hair_col_neg",      batch_v3: true,  in_ch: 4, out_ch: 3, shape: (512, 512),   bytes: 19_620_795 },
+    ClothesDetail    => { key: "clothes_detail",    batch_v3: true,  in_ch: 4, out_ch: 3, shape: (512, 512),   bytes: 29_717_466 },
+    ClothesCoarse    => { key: "clothes_coarse",    batch_v3: true,  in_ch: 4, out_ch: 3, shape: (512, 512),   bytes: 29_717_466 },
+    Qyg              => { key: "qyg",               batch_v3: true,  in_ch: 4, out_ch: 3, shape: (512, 512),   bytes: 34_880_817 },
+    HandVeins        => { key: "hand_veins",        batch_v3: true,  in_ch: 4, out_ch: 3, shape: (512, 512),   bytes: 22_413_725 },
+    HandNeutral      => { key: "hand_neutral",      batch_v3: true,  in_ch: 4, out_ch: 3, shape: (512, 512),   bytes: 22_413_725 },
+    Bbw              => { key: "bbw",               batch_v3: true,  in_ch: 4, out_ch: 3, shape: (512, 512),   bytes: 19_620_795 },
+    Ljw              => { key: "ljw",               batch_v3: true,  in_ch: 4, out_ch: 3, shape: (512, 512),   bytes: 19_620_795 },
+    Zzw              => { key: "zzw",               batch_v3: true,  in_ch: 4, out_ch: 3, shape: (512, 512),   bytes: 19_620_795 },
+    Yjfg             => { key: "yjfg",              batch_v3: true,  in_ch: 4, out_ch: 3, shape: (512, 512),   bytes: 24_753_069 },
+    Sypt             => { key: "sypt",              batch_v3: true,  in_ch: 4, out_ch: 3, shape: (512, 512),   bytes: 24_753_069 },
+    EyeWhiten        => { key: "eye_whiten",        batch_v3: false, in_ch: 3, out_ch: 3, shape: (256, 256),   bytes: 24_750_465 },
+    BodySkinUnify    => { key: "body_skin_unify",   batch_v3: true,  in_ch: 4, out_ch: 3, shape: (512, 512),   bytes: 24_753_069 },
+    FootVeins        => { key: "foot_veins",        batch_v3: true,  in_ch: 4, out_ch: 3, shape: (512, 512),   bytes: 15_881_047 },
+    StretchMarks     => { key: "stretch_marks",     batch_v3: true,  in_ch: 4, out_ch: 3, shape: (512, 512),   bytes: 15_881_047 },
+    ToothRepair      => { key: "tooth_repair",      batch_v3: true,  in_ch: 4, out_ch: 3, shape: (512, 512),   bytes: 15_881_047 },
+    EyelidGen        => { key: "eyelid_gen",        batch_v3: true,  in_ch: 4, out_ch: 3, shape: (256, 256),   bytes: 24_753_069 },
+    MakeupRemoval    => { key: "makeup_removal",    batch_v3: true,  in_ch: 4, out_ch: 3, shape: (512, 512),   bytes: 24_753_069 },
+    ClavicleEnhance  => { key: "clavicle_enhance",  batch_v3: true,  in_ch: 4, out_ch: 3, shape: (512, 512),   bytes: 15_881_047 },
+    Plump            => { key: "plump",             batch_v3: true,  in_ch: 4, out_ch: 3, shape: (512, 512),   bytes: 15_881_047 },
+    JawlineEnhance   => { key: "jawline_enhance",   batch_v3: true,  in_ch: 4, out_ch: 3, shape: (512, 512),   bytes: 15_881_047 },
+    TattooRemove     => { key: "tattoo_remove",     batch_v3: true,  in_ch: 4, out_ch: 3, shape: (512, 512),   bytes: 15_881_047 },
+    WrinklesV2       => { key: "wrinkles_v2",       batch_v3: true,  in_ch: 4, out_ch: 3, shape: (512, 512),   bytes: 24_753_859 },
 }
 
 impl RetouchPreset {
+    #[inline]
+    pub(crate) const fn descriptor(self) -> &'static RetouchPresetDescriptor {
+        &PRESET_SPECS[self as usize]
+    }
+
     pub fn parse(value: &str) -> Result<Self> {
-        match value {
-            "textured" => Ok(Self::Textured),
-            "neutral_gray" => Ok(Self::NeutralGray),
-            "blemish" => Ok(Self::Blemish),
-            "blemish_multihead" => Ok(Self::BlemishMultiHead),
-            "face_skin_unify" => Ok(Self::FaceSkinUnify),
-            "eye_hxs" => Ok(Self::EyeHxs),
-            "body_neutral_gray" => Ok(Self::BodyNeutralGray),
-            "body_hlsmooth" => Ok(Self::BodyHLSmooth),
-            "flw" => Ok(Self::Flw),
-            "body_blemish" => Ok(Self::BodyBlemish),
-            "body_blemish_deep" => Ok(Self::BodyBlemishDeep),
-            "quzhi" => Ok(Self::Quzhi),
-            "ttw" => Ok(Self::Ttw),
-            "yzw" => Ok(Self::Yzw),
-            "hyq" => Ok(Self::Hyq),
-            "qyd" => Ok(Self::Qyd),
-            "qwc" => Ok(Self::Qwc),
-            "cw" => Ok(Self::Cw),
-            "mow" => Ok(Self::Mow),
-            "czw" => Ok(Self::Czw),
-            "qhq" => Ok(Self::Qhq),
-            "qhz" => Ok(Self::Qhz),
-            "jw" => Ok(Self::Jw),
-            "sxb" => Ok(Self::Sxb),
-            "furu" => Ok(Self::Furu),
-            "wg" => Ok(Self::Wg),
-            "lk" => Ok(Self::Lk),
-            "ycxc" => Ok(Self::Ycxc),
-            "ycby" => Ok(Self::Ycby),
-            "qsf" => Ok(Self::Qsf),
-            "hair_smooth" => Ok(Self::HairSmooth),
-            "hair_gloss" => Ok(Self::HairGloss),
-            "hair_gray" => Ok(Self::HairGray),
-            "hair_part" => Ok(Self::HairPart),
-            "hair_strand" => Ok(Self::HairStrand),
-            "hair_col_pos" => Ok(Self::HairColPos),
-            "hair_col_neg" => Ok(Self::HairColNeg),
-            "clothes_detail" => Ok(Self::ClothesDetail),
-            "clothes_coarse" => Ok(Self::ClothesCoarse),
-            "qyg" => Ok(Self::Qyg),
-            "hand_veins" => Ok(Self::HandVeins),
-            "hand_neutral" => Ok(Self::HandNeutral),
-            "bbw" => Ok(Self::Bbw),
-            "ljw" => Ok(Self::Ljw),
-            "zzw" => Ok(Self::Zzw),
-            "yjfg" => Ok(Self::Yjfg),
-            "sypt" => Ok(Self::Sypt),
-            "eye_whiten" => Ok(Self::EyeWhiten),
-            "body_skin_unify" => Ok(Self::BodySkinUnify),
-            "foot_veins" => Ok(Self::FootVeins),
-            "stretch_marks" => Ok(Self::StretchMarks),
-            "tooth_repair" => Ok(Self::ToothRepair),
-            "eyelid_gen" => Ok(Self::EyelidGen),
-            "makeup_removal" => Ok(Self::MakeupRemoval),
-            "clavicle_enhance" => Ok(Self::ClavicleEnhance),
-            "plump" => Ok(Self::Plump),
-            "jawline_enhance" => Ok(Self::JawlineEnhance),
-            "tattoo_remove" => Ok(Self::TattooRemove),
-            "wrinkles_v2" => Ok(Self::WrinklesV2),
-            _ => anyhow::bail!("unsupported fixed retouch preset: {value}"),
-        }
+        PRESET_SPECS
+            .iter()
+            .position(|spec| spec.key == value)
+            .map(|idx| ALL_PRESETS[idx])
+            .ok_or_else(|| anyhow::anyhow!("unsupported fixed retouch preset: {value}"))
     }
 
-    pub fn key(self) -> &'static str {
-        match self {
-            Self::Textured => "textured",
-            Self::NeutralGray => "neutral_gray",
-            Self::Blemish => "blemish",
-            Self::BlemishMultiHead => "blemish_multihead",
-            Self::FaceSkinUnify => "face_skin_unify",
-            Self::EyeHxs => "eye_hxs",
-            Self::BodyNeutralGray => "body_neutral_gray",
-            Self::BodyHLSmooth => "body_hlsmooth",
-            Self::Flw => "flw",
-            Self::BodyBlemish => "body_blemish",
-            Self::BodyBlemishDeep => "body_blemish_deep",
-            Self::Quzhi => "quzhi",
-            Self::Ttw => "ttw",
-            Self::Yzw => "yzw",
-            Self::Hyq => "hyq",
-            Self::Qyd => "qyd",
-            Self::Qwc => "qwc",
-            Self::Cw => "cw",
-            Self::Mow => "mow",
-            Self::Czw => "czw",
-            Self::Qhq => "qhq",
-            Self::Qhz => "qhz",
-            Self::Jw => "jw",
-            Self::Sxb => "sxb",
-            Self::Furu => "furu",
-            Self::Wg => "wg",
-            Self::Lk => "lk",
-            Self::Ycxc => "ycxc",
-            Self::Ycby => "ycby",
-            Self::Qsf => "qsf",
-            Self::HairSmooth => "hair_smooth",
-            Self::HairGloss => "hair_gloss",
-            Self::HairGray => "hair_gray",
-            Self::HairPart => "hair_part",
-            Self::HairStrand => "hair_strand",
-            Self::HairColPos => "hair_col_pos",
-            Self::HairColNeg => "hair_col_neg",
-            Self::ClothesDetail => "clothes_detail",
-            Self::ClothesCoarse => "clothes_coarse",
-            Self::Qyg => "qyg",
-            Self::HandVeins => "hand_veins",
-            Self::HandNeutral => "hand_neutral",
-            Self::Bbw => "bbw",
-            Self::Ljw => "ljw",
-            Self::Zzw => "zzw",
-            Self::Yjfg => "yjfg",
-            Self::Sypt => "sypt",
-            Self::EyeWhiten => "eye_whiten",
-            Self::BodySkinUnify => "body_skin_unify",
-            Self::FootVeins => "foot_veins",
-            Self::StretchMarks => "stretch_marks",
-            Self::ToothRepair => "tooth_repair",
-            Self::EyelidGen => "eyelid_gen",
-            Self::MakeupRemoval => "makeup_removal",
-            Self::ClavicleEnhance => "clavicle_enhance",
-            Self::Plump => "plump",
-            Self::JawlineEnhance => "jawline_enhance",
-            Self::TattooRemove => "tattoo_remove",
-            Self::WrinklesV2 => "wrinkles_v2",
-        }
+    #[inline]
+    pub const fn key(self) -> &'static str {
+        self.descriptor().key
     }
 
-    pub fn is_batch_masked_v3(self) -> bool {
-        matches!(
-            self,
-            Self::Blemish
-                | Self::BlemishMultiHead
-                | Self::BodyBlemish
-                | Self::BodyBlemishDeep
-                | Self::Quzhi
-                | Self::Ttw
-                | Self::Yzw
-                | Self::Hyq
-                | Self::Qyd
-                | Self::Qwc
-                | Self::Cw
-                | Self::Mow
-                | Self::Czw
-                | Self::Qhq
-                | Self::Qhz
-                | Self::Jw
-                | Self::Sxb
-                | Self::Furu
-                | Self::Wg
-                | Self::Lk
-                | Self::Ycxc
-                | Self::Ycby
-                | Self::Qsf
-                | Self::HairSmooth
-                | Self::HairGloss
-                | Self::HairGray
-                | Self::HairPart
-                | Self::HairStrand
-                | Self::HairColPos
-                | Self::HairColNeg
-                | Self::ClothesDetail
-                | Self::ClothesCoarse
-                | Self::Qyg
-                | Self::HandVeins
-                | Self::HandNeutral
-                | Self::Bbw
-                | Self::Ljw
-                | Self::Zzw
-                | Self::Yjfg
-                | Self::Sypt
-                | Self::BodySkinUnify
-                | Self::FootVeins
-                | Self::StretchMarks
-                | Self::ToothRepair
-                | Self::EyelidGen
-                | Self::MakeupRemoval
-                | Self::ClavicleEnhance
-                | Self::Plump
-                | Self::JawlineEnhance
-                | Self::TattooRemove
-                | Self::WrinklesV2
-        )
+    #[inline]
+    pub const fn is_batch_masked_v3(self) -> bool {
+        self.descriptor().is_batch_masked_v3
     }
 
-    pub fn input_channels(self) -> usize {
-        if matches!(self, Self::BodyNeutralGray | Self::BodyHLSmooth | Self::Flw)
-            || self.is_batch_masked_v3()
-        {
-            4
-        } else {
-            3
-        }
+    #[inline]
+    pub const fn input_channels(self) -> usize {
+        self.descriptor().input_channels as usize
     }
 
-    pub fn output_channels(self) -> usize {
-        if matches!(self, Self::BlemishMultiHead) {
-            6
-        } else {
-            3
-        }
+    #[inline]
+    pub const fn output_channels(self) -> usize {
+        self.descriptor().output_channels as usize
     }
 
-    pub fn model_bytes(self) -> u64 {
-        match self {
-            Self::Textured | Self::NeutralGray | Self::FaceSkinUnify => 19_616_960,
-            Self::BodyBlemish
-            | Self::BodyBlemishDeep
-            | Self::Quzhi
-            | Self::Ttw
-            | Self::Yzw
-            | Self::Mow
-            | Self::Czw
-            | Self::Qwc
-            | Self::Wg
-            | Self::Lk
-            | Self::Ycxc
-            | Self::Ycby
-            | Self::HairSmooth
-            | Self::HairPart
-            | Self::HairColPos
-            | Self::HairColNeg
-            | Self::Bbw
-            | Self::Ljw
-            | Self::Zzw => 19_620_795,
-            Self::BodyNeutralGray
-            | Self::BodyHLSmooth
-            | Self::Qyd
-            | Self::Cw
-            | Self::Qhq
-            | Self::Qhz
-            | Self::Sxb
-            | Self::Furu
-            | Self::HairGray
-            | Self::HandVeins
-            | Self::HandNeutral => 22_413_725,
-            Self::FootVeins
-            | Self::StretchMarks
-            | Self::ToothRepair
-            | Self::ClavicleEnhance
-            | Self::Plump
-            | Self::JawlineEnhance
-            | Self::TattooRemove => 15_881_047,
-            Self::EyeHxs | Self::EyeWhiten => 24_750_465,
-            Self::Qsf
-            | Self::HairStrand
-            | Self::Yjfg
-            | Self::Sypt
-            | Self::BodySkinUnify
-            | Self::EyelidGen
-            | Self::MakeupRemoval => 24_753_069,
-            Self::Jw | Self::WrinklesV2 => 24_753_859,
-            Self::BlemishMultiHead => 27_636_076,
-            Self::ClothesDetail | Self::ClothesCoarse => 29_717_466,
-            Self::Flw | Self::Hyq | Self::Qyg | Self::Blemish => 34_880_817,
-            Self::HairGloss => 38_241_135,
-        }
+    #[inline]
+    pub const fn model_bytes(self) -> u64 {
+        self.descriptor().default_bytes
+    }
+
+    #[inline]
+    pub const fn canonical_shape(self) -> (usize, usize) {
+        let (h, w) = self.descriptor().canonical_shape;
+        (h as usize, w as usize)
     }
 
     pub fn identity(self) -> RetouchIdentity {

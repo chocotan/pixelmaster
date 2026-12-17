@@ -1,6 +1,8 @@
 //! Shared cross-process cache primitives for PixelMaster (`pm-cache`).
 
 pub mod blob;
+pub mod file_stamp;
+pub mod memory_cache;
 pub mod quota;
 pub mod single_flight;
 pub mod source_token;
@@ -11,6 +13,8 @@ pub use blob::{
     write_blob_atomic, CanonicalF32Digest, DecodedBlob, WrittenBlobInfo, BLOB_MAGIC,
     DEFAULT_CHUNK_BYTES, MAX_MANIFEST_BYTES,
 };
+pub use file_stamp::{FileStamp, StampStrength};
+pub use memory_cache::{ByteBudgetLru, SmallLru, WeakOwnerCache};
 pub use quota::{
     CachePartition, CacheQuotaBlocked, OsVolumeSpaceProbe, PinLevel, RamLruBudgets, SpoolBudget,
     SpoolReservation, VolumeSpace, VolumeSpaceProbe, GLOBAL_CACHE_CAP_BYTES,

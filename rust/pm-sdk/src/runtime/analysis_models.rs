@@ -8,6 +8,7 @@ use crate::{
 use anyhow::{ensure, Context, Result};
 use pm_ai::analysis_models::{AnalysisModel, AnalysisModelKind, AnalysisModelProvider};
 use pm_ai::portrait_trace as trace;
+use pm_cache::FileStamp;
 use serde_json::json;
 use pm_render_contract::gpu_budget::{
     GpuAdmissionDecision, GpuBudgetCoordinator, GpuConsumerKind, GpuPriority, GpuReservationLease,
@@ -26,6 +27,9 @@ const CPU_RESIDENT_BUDGET: u64 = 1536 * 1024 * 1024;
 struct AnalysisSession {
     kind: AnalysisModelKind,
     catalog: ModelCatalogSnapshot,
+    model_path: PathBuf,
+    file_stamp: FileStamp,
+    external_stamps: Vec<(PathBuf, FileStamp)>,
     model: Option<AnalysisModel>,
     trace: Option<Arc<trace::SessionTrace>>,
     actual_ep: &'static str,
@@ -74,6 +78,10 @@ pub(crate) fn retire_idle_analysis_models(gpu: &GlobalGpuBudgetCoordinator) -> u
     };
     let retired = global_manager().unload_idle_matching(gpu, |session| {
         current.retires_analysis(session.kind, &session.catalog)
+            || FileStamp::from_path(&session.model_path).ok().as_ref() != Some(&session.file_stamp)
+            || session.external_stamps.iter().any(|(ext_path, ext_stamp)| {
+                FileStamp::from_path(ext_path).ok().as_ref() != Some(ext_stamp)
+            })
     });
     if retired != 0 {
         trace::event("analysis_retire", || json!({"count":retired,
@@ -327,30 +335,51 @@ impl AnalysisModelProvider for SharedAnalysisModels {
             return Ok(());
         };
         let path = &path;
-        // resolve() verified the graph and all named initializers against this pinned release.
-        let record = catalog.analysis_record(kind).context("missing analysis model release")?;
-        let model_name = record.filename.as_str();
-        let artifact = &record.artifact;
-        let mut sha = [0; 32];
-        ensure!(artifact.sha256.len() == 2 * sha.len(), "invalid graph SHA-256 for {model_name}");
-        for (byte, pair) in sha.iter_mut().zip(artifact.sha256.as_bytes().chunks_exact(2)) {
-            *byte = u8::from_str_radix(std::str::from_utf8(pair)?, 16)?;
+        let stamp = FileStamp::from_path(path)
+            .with_context(|| format!("stat analysis model {}", path.display()))?;
+        let sha = stamp.digest();
+        let record = catalog.analysis_record(kind);
+        let model_name = record.map_or_else(|| kind.filename(), |r| r.filename.as_str());
+        let manifest_id = record.map_or_else(|| kind.id(), |r| r.id.as_str());
+        let revision = record.map_or("local", |r| r.source.revision.as_str());
+        let mut ext_paths: std::collections::BTreeMap<String, PathBuf> =
+            std::collections::BTreeMap::new();
+        if let Some(rec) = record {
+            for name in rec.artifact.external_data.keys() {
+                let candidate = path.with_file_name(name);
+                if candidate.is_file() {
+                    ext_paths.insert(name.clone(), candidate);
+                }
+            }
         }
-        let external = if artifact.external_data.is_empty() {
+        if let Some(ext) = crate::cache_hub::external_weights_candidate(path) {
+            if let Some(name) = ext.file_name().and_then(|s| s.to_str()) {
+                ext_paths.entry(name.to_string()).or_insert(ext);
+            }
+        }
+        let mut model_bytes = stamp.byte_len;
+        let mut external_stamps = Vec::with_capacity(ext_paths.len());
+        let external = if ext_paths.is_empty() {
             None
         } else {
-            Some(pm_cache::sha256_bytes(&serde_json::to_vec(&artifact.external_data)?))
+            let mut ext_entries = Vec::with_capacity(ext_paths.len());
+            for (name, ext_path) in &ext_paths {
+                let ext_stamp = FileStamp::from_path(ext_path).with_context(|| {
+                    format!("stat analysis external weights {}", ext_path.display())
+                })?;
+                model_bytes = model_bytes.saturating_add(ext_stamp.byte_len);
+                ext_entries.push((name.as_str(), ext_stamp.digest()));
+                external_stamps.push((ext_path.clone(), ext_stamp));
+            }
+            Some(pm_cache::sha256_bytes(&serde_json::to_vec(&ext_entries)?))
         };
-        let model_bytes = artifact.external_data.values().fold(artifact.bytes, |sum, data| {
-            sum.saturating_add(data.bytes)
-        });
         let host_estimate = model_bytes
             .saturating_add(model_bytes / 2)
             .saturating_add(160 * 1024 * 1024);
         let providers = kind.providers(self.cpu);
         trace::event("model", || json!({"model":model_name,"strict":strict, "providers":providers,
-            "manifest_id":record.id,"revision":record.source.revision,
-            "sha256":artifact.sha256, "external_sha256":external.map(trace::hex),
+            "manifest_id":manifest_id,"revision":revision,
+            "sha256":trace::hex(sha), "external_sha256":external.map(trace::hex),
             "model_bytes":model_bytes, "resolve_ms":trace::ms(resolve)}));
         let mut last_error = None;
         for (index, &ep) in providers.iter().enumerate() {
@@ -375,9 +404,9 @@ impl AnalysisModelProvider for SharedAnalysisModels {
                     1,
                     &[
                         &key.session_options_hash,
-                        record.id.as_bytes(),
+                        manifest_id.as_bytes(),
                         model_name.as_bytes(),
-                        record.source.revision.as_bytes(),
+                        revision.as_bytes(),
                     ],
                 ).0;
                 let label = key.slot_label();
@@ -540,8 +569,15 @@ impl AnalysisModelProvider for SharedAnalysisModels {
                         self.check()?;
                         match loaded {
                             Ok((model, trace)) => {
+                                let post_stamp = FileStamp::from_path(path).with_context(|| {
+                                    format!("stat analysis model {} after load", path.display())
+                                })?;
+                                let external_unchanged = external_stamps.iter().all(|(ext_path, ext_stamp)| {
+                                    FileStamp::from_path(ext_path).ok().as_ref() == Some(ext_stamp)
+                                }) && crate::cache_hub::external_weights_candidate(path)
+                                    .is_none_or(|ext| external_stamps.iter().any(|(p, _)| p == &ext));
                                 ensure!(
-                                    kind.resolve(&self.directory)?.as_ref() == Some(path),
+                                    post_stamp == stamp && external_unchanged,
                                     "analysis model changed during load"
                                 );
                                 let post_load_arena =
@@ -553,6 +589,9 @@ impl AnalysisModelProvider for SharedAnalysisModels {
                                     Some(AnalysisSession {
                                         kind,
                                         catalog: catalog.clone(),
+                                        model_path: path.to_path_buf(),
+                                        file_stamp: stamp.clone(),
+                                        external_stamps: external_stamps.clone(),
                                         model: Some(model),
                                         trace,
                                         actual_ep: ep,

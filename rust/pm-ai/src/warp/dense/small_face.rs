@@ -151,9 +151,13 @@ fn delaunay_2d(pts: &[[f32; 2]]) -> Vec<[usize; 3]> {
 pub(super) struct SmallFaceField {
     fw: usize,
     fh: usize,
+    ox: usize,
+    oy: usize,
+    rw: usize,
+    rh: usize,
     /// Conservative source-pixel bounding box `[x0, y0, x1, y1]`.
     bounds: [f32; 4],
-    /// Backward displacement `(dx, dy)` in full source pixels, length `fw * fh * 2`.
+    /// Backward displacement `(dx, dy)` in full source pixels, tight sub-rect length `rw * rh * 2`.
     xy: Vec<f32>,
 }
 
@@ -387,7 +391,6 @@ impl SmallFaceField {
         }
         let fscale_x = fw as f32 / sw_safe;
         let fscale_y = fh_grid as f32 / sh_safe;
-        let mut xy = vec![0.0f32; fw * fh_grid * 2];
         let organ_shield_width_only = small_t.abs() <= 1e-4 && !f3_active;
 
         struct SmallTri {
@@ -451,98 +454,125 @@ impl SmallFaceField {
             });
         }
 
+        if active_tris.is_empty() {
+            return None;
+        }
+        let mut gx0 = fw;
+        let mut gy0 = fh_grid;
+        let mut gx1 = 0usize;
+        let mut gy1 = 0usize;
+        for tri in &active_tris {
+            gx0 = gx0.min(tri.min_x);
+            gy0 = gy0.min(tri.min_y);
+            gx1 = gx1.max(tri.max_x);
+            gy1 = gy1.max(tri.max_y);
+        }
+        if gx0 > gx1 || gy0 > gy1 {
+            return None;
+        }
+        let ox = gx0.saturating_sub(1);
+        let oy = gy0.saturating_sub(1);
+        let ex = (gx1 + 1).min(fw - 1);
+        let ey = (gy1 + 1).min(fh_grid - 1);
+        let rw = ex - ox + 1;
+        let rh = ey - oy + 1;
+        let mut xy = vec![0.0f32; rw * rh * 2];
+
         let n_threads = std::thread::available_parallelism()
             .map(|n| n.get().clamp(1, 8))
             .unwrap_or(4);
-        let rows_per_chunk = fh_grid.div_ceil(n_threads).max(1);
+        let rows_per_chunk = rh.div_ceil(n_threads).max(1);
         let inv_fscale_x = 1.0 / fscale_x;
         let inv_fscale_y = 1.0 / fscale_y;
         let inv_sw_safe = 1.0 / sw_safe;
         let inv_sh_safe = 1.0 / sh_safe;
 
-        std::thread::scope(|scope| {
-            let tris_ref = &active_tris;
-            for (chunk_idx, chunk) in xy.chunks_mut(rows_per_chunk * fw * 2).enumerate() {
-                let y_start = chunk_idx * rows_per_chunk;
-                let chunk_rows = chunk.len() / (fw * 2);
+        use rayon::prelude::*;
+        let tris_ref = &active_tris;
+        xy.par_chunks_mut(rows_per_chunk * rw * 2)
+            .enumerate()
+            .for_each(|(chunk_idx, chunk)| {
+                let y_start = oy + chunk_idx * rows_per_chunk;
+                let chunk_rows = chunk.len() / (rw * 2);
                 let y_end = y_start + chunk_rows;
-                scope.spawn(move || {
-                    for tri in tris_ref {
-                        if tri.max_y < y_start || tri.min_y >= y_end {
-                            continue;
-                        }
-                        let ry0 = tri.min_y.max(y_start);
-                        let ry1 = tri.max_y.min(y_end - 1);
-                        let p0 = tri.p0;
-                        let p1 = tri.p1;
-                        let p2 = tri.p2;
-                        let d0 = tri.d0;
-                        let d1 = tri.d1;
-                        let d2 = tri.d2;
-                        let inv_det = tri.inv_det;
-                        for py_i in ry0..=ry1 {
-                            let py = py_i as f32;
-                            let vd_y = (py + 0.5) * inv_fscale_y - 0.5;
-                            let row_off = (py_i - y_start) * fw * 2;
-                            for px_i in tri.min_x..=tri.max_x {
-                                let px = px_i as f32;
-                                let w0 = ((p1[0] - px) * (p2[1] - py)
-                                    - (p2[0] - px) * (p1[1] - py))
-                                    * inv_det;
-                                if w0 < -1e-4 {
-                                    continue;
-                                }
-                                let w1 = ((p2[0] - px) * (p0[1] - py)
-                                    - (p0[0] - px) * (p2[1] - py))
-                                    * inv_det;
-                                if w1 < -1e-4 {
-                                    continue;
-                                }
-                                let w2 = 1.0 - w0 - w1;
-                                if w2 < -1e-4 {
-                                    continue;
-                                }
-                                let w0 = w0.max(0.0);
-                                let w1 = w1.max(0.0);
-                                let w2 = w2.max(0.0);
-                                let wsum = (w0 + w1 + w2).max(1e-6);
-                                let inv_wsum = 1.0 / wsum;
-                                let mut dx = (w0 * d0[0] + w1 * d1[0] + w2 * d2[0]) * inv_wsum;
-                                let mut dy = (w0 * d0[1] + w1 * d1[1] + w2 * d2[1]) * inv_wsum;
-
-                                let vd_x = (px + 0.5) * inv_fscale_x - 0.5;
-                                let vs_u = ((vd_x + dx) * inv_sw_safe).clamp(0.0, 1.0);
-                                let vs_v = ((vd_y + dy) * inv_sh_safe).clamp(0.0, 1.0);
-                                let edge_f = smoothstep(0.0, 0.025, vs_u)
-                                    * smoothstep(0.0, 0.025, 1.0 - vs_u)
-                                    * smoothstep(0.0, 0.025, vs_v)
-                                    * smoothstep(0.0, 0.025, 1.0 - vs_v);
-                                dx *= edge_f;
-                                dy *= edge_f;
-
-                                if let Some(g) = guard {
-                                    let fx = px_i as f32;
-                                    let fy = py_i as f32;
-                                    let mut allow = g.small_face_at(fx, fy);
-                                    if organ_shield_width_only {
-                                        allow *= 1.0 - 0.85 * g.organ_lock_at(fx, fy);
-                                    }
-                                    dx *= allow;
-                                    dy *= allow;
-                                }
-                                let idx = row_off + px_i * 2;
-                                chunk[idx] = dx;
-                                chunk[idx + 1] = dy;
+                for tri in tris_ref {
+                    if tri.max_y < y_start || tri.min_y >= y_end {
+                        continue;
+                    }
+                    let ry0 = tri.min_y.max(y_start);
+                    let ry1 = tri.max_y.min(y_end - 1);
+                    let p0 = tri.p0;
+                    let p1 = tri.p1;
+                    let p2 = tri.p2;
+                    let d0 = tri.d0;
+                    let d1 = tri.d1;
+                    let d2 = tri.d2;
+                    let inv_det = tri.inv_det;
+                    for py_i in ry0..=ry1 {
+                        let py = py_i as f32;
+                        let vd_y = (py + 0.5) * inv_fscale_y - 0.5;
+                        let row_off = (py_i - y_start) * rw * 2;
+                        for px_i in tri.min_x..=tri.max_x {
+                            let px = px_i as f32;
+                            let w0 = ((p1[0] - px) * (p2[1] - py)
+                                - (p2[0] - px) * (p1[1] - py))
+                                * inv_det;
+                            if w0 < -1e-4 {
+                                continue;
                             }
+                            let w1 = ((p2[0] - px) * (p0[1] - py)
+                                - (p0[0] - px) * (p2[1] - py))
+                                * inv_det;
+                            if w1 < -1e-4 {
+                                continue;
+                            }
+                            let w2 = 1.0 - w0 - w1;
+                            if w2 < -1e-4 {
+                                continue;
+                            }
+                            let w0 = w0.max(0.0);
+                            let w1 = w1.max(0.0);
+                            let w2 = w2.max(0.0);
+                            let wsum = (w0 + w1 + w2).max(1e-6);
+                            let inv_wsum = 1.0 / wsum;
+                            let mut dx = (w0 * d0[0] + w1 * d1[0] + w2 * d2[0]) * inv_wsum;
+                            let mut dy = (w0 * d0[1] + w1 * d1[1] + w2 * d2[1]) * inv_wsum;
+
+                            let vd_x = (px + 0.5) * inv_fscale_x - 0.5;
+                            let vs_u = ((vd_x + dx) * inv_sw_safe).clamp(0.0, 1.0);
+                            let vs_v = ((vd_y + dy) * inv_sh_safe).clamp(0.0, 1.0);
+                            let edge_f = smoothstep(0.0, 0.025, vs_u)
+                                * smoothstep(0.0, 0.025, 1.0 - vs_u)
+                                * smoothstep(0.0, 0.025, vs_v)
+                                * smoothstep(0.0, 0.025, 1.0 - vs_v);
+                            dx *= edge_f;
+                            dy *= edge_f;
+
+                            if let Some(g) = guard {
+                                let fx = px_i as f32;
+                                let fy = py_i as f32;
+                                let mut allow = g.small_face_at(fx, fy);
+                                if organ_shield_width_only {
+                                    allow *= 1.0 - 0.85 * g.organ_lock_at(fx, fy);
+                                }
+                                dx *= allow;
+                                dy *= allow;
+                            }
+                            let idx = row_off + (px_i - ox) * 2;
+                            chunk[idx] = dx;
+                            chunk[idx + 1] = dy;
                         }
                     }
-                });
-            }
-        });
+                }
+            });
 
         Some(Self {
             fw,
             fh: fh_grid,
+            ox,
+            oy,
+            rw,
+            rh,
             bounds: [
                 (bx0 - 8.0).clamp(0.0, sw_safe),
                 (by0 - 8.0).clamp(0.0, sh_safe),
@@ -551,6 +581,25 @@ impl SmallFaceField {
             ],
             xy,
         })
+    }
+
+    #[inline]
+    pub(super) fn bounds(&self) -> [f32; 4] {
+        self.bounds
+    }
+
+    #[inline]
+    fn sample_grid(&self, x: usize, y: usize) -> (f32, f32) {
+        if x < self.ox || y < self.oy {
+            return (0.0, 0.0);
+        }
+        let lx = x - self.ox;
+        let ly = y - self.oy;
+        if lx >= self.rw || ly >= self.rh {
+            return (0.0, 0.0);
+        }
+        let i = (ly * self.rw + lx) * 2;
+        (self.xy[i], self.xy[i + 1])
     }
 
     #[inline]
@@ -566,14 +615,14 @@ impl SmallFaceField {
         let y1 = (y0 + 1).min(self.fh - 1);
         let tx = fx - x0 as f32;
         let ty = fy - y0 as f32;
-        let i00 = (y0 * self.fw + x0) * 2;
-        let i10 = (y0 * self.fw + x1) * 2;
-        let i01 = (y1 * self.fw + x0) * 2;
-        let i11 = (y1 * self.fw + x1) * 2;
-        let dx_t = self.xy[i00] + (self.xy[i10] - self.xy[i00]) * tx;
-        let dx_b = self.xy[i01] + (self.xy[i11] - self.xy[i01]) * tx;
-        let dy_t = self.xy[i00 + 1] + (self.xy[i10 + 1] - self.xy[i00 + 1]) * tx;
-        let dy_b = self.xy[i01 + 1] + (self.xy[i11 + 1] - self.xy[i01 + 1]) * tx;
+        let (dx00, dy00) = self.sample_grid(x0, y0);
+        let (dx10, dy10) = self.sample_grid(x1, y0);
+        let (dx01, dy01) = self.sample_grid(x0, y1);
+        let (dx11, dy11) = self.sample_grid(x1, y1);
+        let dx_t = dx00 + (dx10 - dx00) * tx;
+        let dx_b = dx01 + (dx11 - dx01) * tx;
+        let dy_t = dy00 + (dy10 - dy00) * tx;
+        let dy_b = dy01 + (dy11 - dy01) * tx;
         (dx_t + (dx_b - dx_t) * ty, dy_t + (dy_b - dy_t) * ty)
     }
 }

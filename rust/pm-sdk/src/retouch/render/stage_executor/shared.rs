@@ -92,10 +92,10 @@ pub(super) fn offer(session: &Session, frame: &FrameExchange<'_>, stage: &StageE
         StageData::Full(Pixels::Memory(rgb)) => Entry::Tiled(Arc::downgrade(rgb)),
         StageData::Full(_) => return,
         _ => {
-            let dk = feature_delta_key(
+            let dk = feature_delta_key_sub(
                 frame.geom_key,
                 frame.request.strengths,
-                frame.sub.wocan_keep,
+                frame.sub,
                 stage.index(),
                 StageQuality::Exact,
             );

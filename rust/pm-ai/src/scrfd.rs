@@ -8,10 +8,27 @@ use ort::session::Session;
 use pm_engine::{HalideAiArtifact, HalideAiArtifactPayload};
 use pm_render_contract::{AiArtifactKind, TensorDirection, TensorModel};
 
-use crate::{tensor_boundary::ModelTensorBundle, Face};
+use crate::{
+    anatomy::{Face5Keypoint, FACE5_FLAT_FLOATS, FACE5_KEYPOINT_COUNT},
+    tensor_boundary::ModelTensorBundle,
+    Face,
+};
 
-const INPUT: u32 = 640;
+const SCRFD_INPUT_EDGE: u32 = 640;
+const SCRFD_STRIDES: [u32; 3] = [8, 16, 32];
+const SCRFD_STRIDE: u32 = 32;
+const SCRFD_NUM_FPN_LEVELS: usize = SCRFD_STRIDES.len();
+const SCRFD_ANCHORS_PER_CELL: usize = 2;
+const SCRFD_SCORE_CHANNELS: usize = 1;
+const SCRFD_BBOX_CHANNELS: usize = 4;
+const SCRFD_KPS_CHANNELS: usize = FACE5_FLAT_FLOATS;
+const SCRFD_PIXEL_MEAN: f32 = 127.5;
+const SCRFD_PIXEL_SCALE: f32 = 128.0;
 const SCORE_THRESH: f32 = 0.5;
+const FALLBACK_SCORE_THRESH: f32 = 0.35;
+const FALLBACK_SCALE_FACTOR: f32 = 0.5;
+const LARGE_FACE_MIN_RATIO: f32 = 0.38;
+const FALLBACK_KEEP_MIN_RATIO: f32 = 0.35;
 const NMS_THRESH: f32 = 0.4;
 
 #[derive(Clone, Copy, Debug)]
@@ -29,16 +46,19 @@ impl ScrfdDecodeGeometry {
         if source_width == 0 || source_height == 0 {
             bail!("SCRFD source extent must be non-zero");
         }
-        let scale = (INPUT as f32 / source_width as f32).min(INPUT as f32 / source_height as f32);
-        let scaled_width = ((source_width as f32 * scale + 0.5).floor() as u32).clamp(1, INPUT);
-        let scaled_height = ((source_height as f32 * scale + 0.5).floor() as u32).clamp(1, INPUT);
-        let offset_x = (INPUT - scaled_width) / 2;
-        let offset_y = (INPUT - scaled_height) / 2;
+        let scale = (SCRFD_INPUT_EDGE as f32 / source_width as f32)
+            .min(SCRFD_INPUT_EDGE as f32 / source_height as f32);
+        let scaled_width =
+            ((source_width as f32 * scale + 0.5).floor() as u32).clamp(1, SCRFD_INPUT_EDGE);
+        let scaled_height =
+            ((source_height as f32 * scale + 0.5).floor() as u32).clamp(1, SCRFD_INPUT_EDGE);
+        let offset_x = (SCRFD_INPUT_EDGE - scaled_width) / 2;
+        let offset_y = (SCRFD_INPUT_EDGE - scaled_height) / 2;
         let scale_x = source_width as f32 / scaled_width as f32;
         let scale_y = source_height as f32 / scaled_height as f32;
         Ok(Self {
-            prepared_width: INPUT,
-            prepared_height: INPUT,
+            prepared_width: SCRFD_INPUT_EDGE,
+            prepared_height: SCRFD_INPUT_EDGE,
             source_width,
             source_height,
             source_from_prepared: [
@@ -57,8 +77,8 @@ impl ScrfdDecodeGeometry {
             || self.prepared_height == 0
             || self.source_width == 0
             || self.source_height == 0
-            || !self.prepared_width.is_multiple_of(32)
-            || !self.prepared_height.is_multiple_of(32)
+            || !self.prepared_width.is_multiple_of(SCRFD_STRIDE)
+            || !self.prepared_height.is_multiple_of(SCRFD_STRIDE)
             || self
                 .source_from_prepared
                 .iter()
@@ -104,7 +124,8 @@ impl Scrfd {
     }
 
     pub(crate) fn covered_worst_case_canvas(&self) -> bool {
-        self.max_observed_canvas.0 >= INPUT && self.max_observed_canvas.1 >= INPUT
+        self.max_observed_canvas.0 >= SCRFD_INPUT_EDGE
+            && self.max_observed_canvas.1 >= SCRFD_INPUT_EDGE
     }
 
     pub fn new(model_path: &str) -> Result<Self> {
@@ -124,7 +145,7 @@ impl Scrfd {
         let has_large_face = faces.iter().any(|f| {
             let bw = (f.bbox[2] - f.bbox[0]).max(0.0);
             let bh = (f.bbox[3] - f.bbox[1]).max(0.0);
-            bw.max(bh) >= min_dim * 0.38
+            bw.max(bh) >= min_dim * LARGE_FACE_MIN_RATIO
         });
         if faces.is_empty() || !has_large_face {
             // Fallback for tight close-up headshots where a face fills >70% of the 640x640 input
@@ -132,9 +153,17 @@ impl Scrfd {
             // 50%-scale padded canvas so large close-up faces land in the optimal anchor range.
             // Also runs when only small background passersby were detected at 1.0x, merging any
             // newly discovered large foreground face via NMS.
-            let thresh = if faces.is_empty() { 0.35 } else { SCORE_THRESH };
-            let extra = self.detect_at_scale(img, 0.5, thresh)?;
-            let keep_min_span = if faces.is_empty() { 0.0 } else { min_dim * 0.35 };
+            let thresh = if faces.is_empty() {
+                FALLBACK_SCORE_THRESH
+            } else {
+                SCORE_THRESH
+            };
+            let extra = self.detect_at_scale(img, FALLBACK_SCALE_FACTOR, thresh)?;
+            let keep_min_span = if faces.is_empty() {
+                0.0
+            } else {
+                min_dim * FALLBACK_KEEP_MIN_RATIO
+            };
             let mut merged = false;
             for f in extra {
                 let bw = (f.bbox[2] - f.bbox[0]).max(0.0);
@@ -158,15 +187,25 @@ impl Scrfd {
         score_thresh: f32,
     ) -> Result<Vec<Face>> {
         let (w, h) = (img.width() as f32, img.height() as f32);
-        let max_side = INPUT as f32 * scale_factor;
+        let max_side = SCRFD_INPUT_EDGE as f32 * scale_factor;
         let ratio = (max_side / w).min(max_side / h).min(1.0);
         let nw = ((w * ratio) as u32).max(1);
         let nh = ((h * ratio) as u32).max(1);
         let resized = image::imageops::resize(img, nw, nh, image::imageops::FilterType::Triangle);
         let (pw, ph, ox, oy) = if scale_factor < 0.999 {
-            (INPUT, INPUT, (INPUT - nw) / 2, (INPUT - nh) / 2)
+            (
+                SCRFD_INPUT_EDGE,
+                SCRFD_INPUT_EDGE,
+                (SCRFD_INPUT_EDGE - nw) / 2,
+                (SCRFD_INPUT_EDGE - nh) / 2,
+            )
         } else {
-            (nw.div_ceil(32) * 32, nh.div_ceil(32) * 32, 0, 0)
+            (
+                nw.div_ceil(SCRFD_STRIDE) * SCRFD_STRIDE,
+                nh.div_ceil(SCRFD_STRIDE) * SCRFD_STRIDE,
+                0,
+                0,
+            )
         };
         self.max_observed_canvas.0 = self.max_observed_canvas.0.max(pw);
         self.max_observed_canvas.1 = self.max_observed_canvas.1.max(ph);
@@ -176,9 +215,12 @@ impl Scrfd {
             for x in 0..nw {
                 let p = resized.get_pixel(x, y);
                 // (x - 127.5) / 128, RGB order (insightface feeds RGB)
-                input[[0, 0, (oy + y) as usize, (ox + x) as usize]] = (p[0] as f32 - 127.5) / 128.0;
-                input[[0, 1, (oy + y) as usize, (ox + x) as usize]] = (p[1] as f32 - 127.5) / 128.0;
-                input[[0, 2, (oy + y) as usize, (ox + x) as usize]] = (p[2] as f32 - 127.5) / 128.0;
+                input[[0, 0, (oy + y) as usize, (ox + x) as usize]] =
+                    (p[0] as f32 - SCRFD_PIXEL_MEAN) / SCRFD_PIXEL_SCALE;
+                input[[0, 1, (oy + y) as usize, (ox + x) as usize]] =
+                    (p[1] as f32 - SCRFD_PIXEL_MEAN) / SCRFD_PIXEL_SCALE;
+                input[[0, 2, (oy + y) as usize, (ox + x) as usize]] =
+                    (p[2] as f32 - SCRFD_PIXEL_MEAN) / SCRFD_PIXEL_SCALE;
             }
         }
 
@@ -279,37 +321,36 @@ fn decode_scrfd_outputs_with_thresh(
     let mut keypoints = Vec::new();
     for tensor in tensors {
         match tensor.shape.last().copied().unwrap_or(0) {
-            1 => scores.push(&tensor.values),
-            4 => bboxes.push(&tensor.values),
-            10 => keypoints.push(&tensor.values),
+            SCRFD_SCORE_CHANNELS => scores.push(&tensor.values),
+            SCRFD_BBOX_CHANNELS => bboxes.push(&tensor.values),
+            SCRFD_KPS_CHANNELS => keypoints.push(&tensor.values),
             _ => {}
         }
     }
     anyhow::ensure!(
-        scores.len() == 3 && bboxes.len() == 3,
+        scores.len() == SCRFD_NUM_FPN_LEVELS && bboxes.len() == SCRFD_NUM_FPN_LEVELS,
         "unexpected SCRFD outputs"
     );
 
     let mut order: Vec<usize> = (0..scores.len()).collect();
     order.sort_by_key(|&index| std::cmp::Reverse(scores[index].len()));
-    let strides = [8u32, 16, 32];
     let mut faces = Vec::new();
     for (rank, &score_index) in order.iter().enumerate() {
-        let stride = strides[rank];
+        let stride = SCRFD_STRIDES[rank];
         let feature_height = (geometry.prepared_height / stride) as usize;
         let feature_width = (geometry.prepared_width / stride) as usize;
         let score = scores[score_index];
         anyhow::ensure!(
-            score.len() == feature_width * feature_height * 2,
+            score.len() == feature_width * feature_height * SCRFD_ANCHORS_PER_CELL,
             "SCRFD score tensor does not match its stride geometry"
         );
         let bbox = bboxes
             .iter()
-            .find(|candidate| candidate.len() == score.len() * 4)
+            .find(|candidate| candidate.len() == score.len() * SCRFD_BBOX_CHANNELS)
             .context("bbox tensor mismatch")?;
         let points = keypoints
             .iter()
-            .find(|candidate| candidate.len() == score.len() * 10);
+            .find(|candidate| candidate.len() == score.len() * SCRFD_KPS_CHANNELS);
         anyhow::ensure!(
             score.iter().chain(bbox.iter()).all(|v| v.is_finite())
                 && points.is_none_or(|p| p.iter().all(|v| v.is_finite())),
@@ -317,8 +358,9 @@ fn decode_scrfd_outputs_with_thresh(
         );
         for anchor_y in 0..feature_height {
             for anchor_x in 0..feature_width {
-                for anchor in 0..2usize {
-                    let index = (anchor_y * feature_width + anchor_x) * 2 + anchor;
+                for anchor in 0..SCRFD_ANCHORS_PER_CELL {
+                    let index =
+                        (anchor_y * feature_width + anchor_x) * SCRFD_ANCHORS_PER_CELL + anchor;
                     let confidence = score[index];
                     if confidence < score_thresh {
                         continue;
@@ -326,7 +368,8 @@ fn decode_scrfd_outputs_with_thresh(
                     // SCRFD regresses from integer grid origins, not cell centers.
                     let center_x = anchor_x as f32 * stride as f32;
                     let center_y = anchor_y as f32 * stride as f32;
-                    let distance = &bbox[index * 4..index * 4 + 4];
+                    let bbox_base = index * SCRFD_BBOX_CHANNELS;
+                    let distance = &bbox[bbox_base..bbox_base + SCRFD_BBOX_CHANNELS];
                     let prepared_box = [
                         center_x - distance[0] * stride as f32,
                         center_y - distance[1] * stride as f32,
@@ -349,12 +392,14 @@ fn decode_scrfd_outputs_with_thresh(
                         x_max = x_max.max(x);
                         y_max = y_max.max(y);
                     }
-                    let mut kps = [[0.0f32; 2]; 5];
+                    let mut kps = [[0.0f32; 2]; FACE5_KEYPOINT_COUNT];
                     if let Some(points) = points {
-                        for point in 0..5 {
+                        let kp_base = index * SCRFD_KPS_CHANNELS;
+                        for kp in Face5Keypoint::ALL {
+                            let point = kp as usize;
                             kps[point] = geometry.source_point(
-                                center_x + points[index * 10 + point * 2] * stride as f32,
-                                center_y + points[index * 10 + point * 2 + 1] * stride as f32,
+                                center_x + points[kp_base + point * 2] * stride as f32,
+                                center_y + points[kp_base + point * 2 + 1] * stride as f32,
                             );
                         }
                     }

@@ -48,6 +48,22 @@ pub(crate) fn ensure_denoise_prepared(
     result
 }
 
+fn rawnind_model_digest(model: &Path) -> anyhow::Result<[u8; 32]> {
+    let mut digest = pm_cache::FileStamp::from_path(model)
+        .with_context(|| format!("stat RawNIND model {}", model.display()))?
+        .digest();
+    if let Some(ext) = crate::cache_hub::external_weights_candidate(model) {
+        let ext_digest = pm_cache::FileStamp::from_path(&ext)
+            .with_context(|| format!("stat RawNIND external weights {}", ext.display()))?
+            .digest();
+        let mut combined = [0u8; 64];
+        combined[..32].copy_from_slice(&digest);
+        combined[32..].copy_from_slice(&ext_digest);
+        digest = pm_cache::sha256_bytes(&combined);
+    }
+    Ok(digest)
+}
+
 fn ensure_denoise_prepared_inner(
     guard: &mut Session,
     params: &AdjustParams,
@@ -88,7 +104,8 @@ fn ensure_denoise_prepared_inner(
     };
     let model = ModelCatalogSnapshot::capture_runtime()?
         .verified_runtime_path(guard.config.models()?, "rawnind_bayer")?;
-    if guard.sync.denoise_ready == Some((id, revision)) {
+    let model_digest = rawnind_model_digest(&model)?;
+    if guard.sync.denoise_ready == Some((id, revision, model_digest)) {
         return Ok(());
     }
     guard.configure_ai_runtime()?;
@@ -114,7 +131,11 @@ fn ensure_denoise_prepared_inner(
         result?;
     }
     guard.cancel.check()?;
-    guard.sync.denoise_ready = Some((id, revision));
+    anyhow::ensure!(
+        rawnind_model_digest(&model)? == model_digest,
+        "RawNIND model changed during denoise; retry"
+    );
+    guard.sync.denoise_ready = Some((id, revision, model_digest));
     Ok(())
 }
 
@@ -153,6 +174,8 @@ fn recover_headless_renderer_after_device_loss(
     guard.sync.base_preview_cache = None;
     guard.sync.last_active_face = -2.0;
     guard.sync.last_geometry_sig.clear();
+    guard.sync.body_support_sig.clear();
+    guard.sync.gpu_warp_deferred = false;
     guard.sync.last_curves_sig.clear();
     guard.sync.last_global_curves = None;
     guard.sync.last_local_curves.clear();
@@ -406,6 +429,7 @@ pub(crate) fn analysis_summary(analysis: &PhotoAnalysis, from_cache: bool) -> An
         from_cache,
         has_retouch_patches: !analysis.retouch_patches.is_empty(),
         warnings: Vec::new(),
+        slot_faces: analysis.slot_faces,
     }
 }
 
@@ -428,6 +452,8 @@ pub(crate) fn install_analysis_with_payload_key(
     publish: impl FnOnce() -> Result<()>,
 ) -> anyhow::Result<()> {
     guard.cancel.check()?;
+    pm_ai::warp::register_analysis_warp_identity(&analysis);
+    crate::overlays::register_analysis_handle(&analysis);
     if guard.doc.analysis.is_some() && guard.doc.analysis_payload_key.as_ref()==Some(&analysis_payload_key) {
         publish()?;
         guard.events.emit(DomainEvent::AnalysisInstalled {
@@ -452,6 +478,8 @@ pub(crate) fn install_analysis_with_payload_key(
         publish()?;
     }
     guard.sync.last_geometry_sig.clear();
+    guard.sync.body_support_sig.clear();
+    guard.sync.gpu_warp_deferred = false;
     guard.retouch.invalidate_active_photo_preserving_l2();
     guard.events.emit(DomainEvent::RetouchInvalidated {
         reason: "analysis_installed",
@@ -559,6 +587,8 @@ pub(crate) fn apply_dcp_to_session(
     guard.sync.base_preview_cache = None;
     guard.sync.last_active_face = -2.0;
     guard.sync.last_geometry_sig.clear();
+    guard.sync.body_support_sig.clear();
+    guard.sync.gpu_warp_deferred = false;
     guard.sync.last_curves_sig.clear();
     if let Some(analysis) = guard.doc.analysis.clone() {
         if let Some(engine) = guard.engine.as_ref() {

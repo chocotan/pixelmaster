@@ -257,11 +257,13 @@ pub(crate) struct RendererSyncState {
     pub dcp_cache: HashMap<String, Arc<DcpProfile>>,
     pub last_active_face: f32,
     pub last_geometry_sig: Vec<f32>,
+    pub body_support_sig: Vec<f32>,
+    pub gpu_warp_deferred: bool,
     pub geometry_body_support: Option<pm_ai::warp::BodySupportReport>,
     pub last_curves_sig: String,
     pub last_global_curves: Option<crate::types::CurveBank>,
     pub last_local_curves: HashMap<u8, crate::types::CurveBank>,
-    pub denoise_ready: Option<(u64, u64)>,
+    pub denoise_ready: Option<(u64, u64, [u8; 32])>,
     pub base_preview_cache: Option<(String, u32, u32, Vec<u8>)>,
     pub base_preview_artifact: Option<crate::execution::ArtifactId>,
     pub last_params: Option<pm_engine::AdjustParams>,
@@ -277,6 +279,8 @@ impl Default for RendererSyncState {
             dcp_cache: HashMap::new(),
             last_active_face: -2.0,
             last_geometry_sig: Vec::new(),
+            body_support_sig: Vec::new(),
+            gpu_warp_deferred: false,
             geometry_body_support: None,
             last_curves_sig: String::new(),
             last_global_curves: None,
@@ -298,6 +302,8 @@ impl RendererSyncState {
         self.raw_owned.reset_for_photo();
         self.last_active_face = -2.0;
         self.last_geometry_sig.clear();
+        self.body_support_sig.clear();
+        self.gpu_warp_deferred = false;
         self.geometry_body_support = None;
         self.last_curves_sig.clear();
         self.last_global_curves = None;

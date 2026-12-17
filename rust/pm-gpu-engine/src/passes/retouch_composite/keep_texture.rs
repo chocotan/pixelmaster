@@ -1,6 +1,7 @@
 use super::atlas::create_sampled_2d;
 use super::{format_shader, RetouchColorSpace};
 use anyhow::{ensure, Result};
+use pm_render_contract::gpu_abi::{retouch_constants, RetouchKeepTextureFlags};
 use wgpu::util::DeviceExt;
 
 #[repr(C, align(16))]
@@ -19,14 +20,22 @@ unsafe impl bytemuck::Pod for KeepTextureParams {}
 #[inline]
 pub fn keep_texture_gain_and_soften(ng_degree: f32, keep_texture: f32) -> Option<(f32, bool)> {
     let ng_deg = ng_degree.clamp(0.0, 1.0);
-    let delta_kt = keep_texture.clamp(0.0, 1.0) - 0.5;
-    if ng_deg <= 1e-4 || delta_kt.abs() <= 1e-3 {
+    let delta_kt = keep_texture.clamp(0.0, 1.0) - retouch_constants::KEEP_TEX_NEUTRAL;
+    if ng_deg <= retouch_constants::KEEP_TEX_NG_DEGREE_EPS
+        || delta_kt.abs() <= retouch_constants::KEEP_TEX_DELTA_EPS
+    {
         return None;
     }
     if delta_kt > 0.0 {
-        Some(((delta_kt * 2.0) * 0.72 * ng_deg, false))
+        Some((
+            (delta_kt * 2.0) * retouch_constants::KEEP_TEX_RESTORE_GAIN * ng_deg,
+            false,
+        ))
     } else {
-        Some(((-delta_kt * 2.0) * 0.35 * ng_deg, true))
+        Some((
+            (-delta_kt * 2.0) * retouch_constants::KEEP_TEX_SOFTEN_GAIN * ng_deg,
+            true,
+        ))
     }
 }
 
@@ -61,7 +70,7 @@ impl RetouchKeepTextureStage<'_> {
 
     #[inline]
     pub fn is_soften(&self) -> bool {
-        self.keep_texture.clamp(0.0, 1.0) < 0.5
+        self.keep_texture.clamp(0.0, 1.0) < retouch_constants::KEEP_TEX_NEUTRAL
     }
 }
 
@@ -85,7 +94,7 @@ impl GpuRetouchKeepTexture<'_> {
 
     #[inline]
     pub fn is_soften(&self) -> bool {
-        self.keep_texture.clamp(0.0, 1.0) < 0.5
+        self.keep_texture.clamp(0.0, 1.0) < retouch_constants::KEEP_TEX_NEUTRAL
     }
 }
 
@@ -184,22 +193,20 @@ impl RetouchKeepTexturePass {
             "RetouchKeepTexturePass mask texture missing TEXTURE_BINDING"
         );
 
-        let mut flags = 0u32;
-        if inputs.face_mask.is_some() {
-            flags |= 1 << 0;
-        }
-        if is_soften {
-            flags |= 1 << 1;
-        }
-        if inputs.color_space == RetouchColorSpace::LinearSrgb {
-            flags |= 1 << 2;
-        }
-        if self.format == wgpu::TextureFormat::Rgba16Float {
-            flags |= 1 << 3;
-        }
+        let mut flags = RetouchKeepTextureFlags::EMPTY;
+        flags.set(RetouchKeepTextureFlags::HAS_MASK, inputs.face_mask.is_some());
+        flags.set(RetouchKeepTextureFlags::SOFTEN, is_soften);
+        flags.set(
+            RetouchKeepTextureFlags::LINEAR_WORKING,
+            inputs.color_space == RetouchColorSpace::LinearSrgb,
+        );
+        flags.set(
+            RetouchKeepTextureFlags::QUANTIZE_F16,
+            self.format == wgpu::TextureFormat::Rgba16Float,
+        );
         let roi_rect = inputs.mask_roi_rect.unwrap_or([0, 0, w as i32, h as i32]);
         let params = KeepTextureParams {
-            extent: [w, h, flags, 0],
+            extent: [w, h, flags.bits(), 0],
             roi_rect,
             mask_dims: [mask_tex.width(), mask_tex.height(), 0, 0],
             weights: [gain, 0.0, 0.0, 0.0],

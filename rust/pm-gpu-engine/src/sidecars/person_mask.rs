@@ -6,6 +6,7 @@ use crate::{
     GpuContext,
 };
 use anyhow::{ensure, Result};
+use pm_render_contract::semantics::{LocalToneSemantic, BANK_STRIDE, PERSON_SLOTS};
 use std::sync::Arc;
 
 #[derive(Clone)]
@@ -17,7 +18,7 @@ struct PersonHost {
 impl PersonHost {
     fn derive(source: (u64, u64), revision: u64, mask: &MaskSlot) -> Result<Self> {
         ensure!(
-            mask.metadata.channels == 68,
+            mask.metadata.channels == BANK_STRIDE as u32,
             "S1 person coverage requires native 68-channel bank"
         );
         ensure!(
@@ -26,11 +27,18 @@ impl PersonHost {
         );
         let rgba = mask
             .host
-            .chunks_exact(68)
+            .chunks_exact(BANK_STRIDE)
             .flat_map(|pixel| {
+                let mut person = 0u8;
+                for slot in 0..PERSON_SLOTS {
+                    person = person.max(pixel[LocalToneSemantic::channel_index(
+                        slot,
+                        LocalToneSemantic::WholePerson,
+                    )]);
+                }
                 [
-                    pixel[0].max(pixel[17]).max(pixel[34]).max(pixel[51]),
-                    pixel[11],
+                    person,
+                    pixel[LocalToneSemantic::channel_index(0, LocalToneSemantic::Background)],
                     0,
                     255,
                 ]
@@ -93,7 +101,7 @@ pub(super) struct PersonMask {
 }
 impl PersonMask {
     pub(super) fn replacement_bytes(&self, ctx: &GpuContext, metadata: super::MaskMetadata) -> Result<u64> {
-        if metadata.channels != 68 || self.gpu.is_none() { return Ok(0); }
+        if metadata.channels != BANK_STRIDE as u32 || self.gpu.is_none() { return Ok(0); }
         ensure!(
             metadata.width <= ctx.device.limits().max_texture_dimension_2d
                 && metadata.height <= ctx.device.limits().max_texture_dimension_2d,
@@ -111,7 +119,7 @@ impl PersonMask {
         revision: u64,
         mask: &MaskSlot,
     ) -> Result<Self> {
-        if mask.metadata.channels != 68 || self.host.is_none() {
+        if mask.metadata.channels != BANK_STRIDE as u32 || self.host.is_none() {
             return Ok(Self::default());
         }
         let host = PersonHost::derive(source, revision, mask)?;
@@ -143,7 +151,7 @@ impl PersonMask {
         mask: &MaskSlot,
     ) -> Result<Option<GeometryTexture<'_>>> {
         // 1/20/48-channel banks do not enable source_bridge.cpp's local_masks slot.
-        if mask.metadata.channels != 68 {
+        if mask.metadata.channels != BANK_STRIDE as u32 {
             return Ok(None);
         }
         if self

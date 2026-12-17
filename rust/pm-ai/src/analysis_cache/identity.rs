@@ -1,6 +1,6 @@
 use super::CACHE_MAGIC;
 use crate::analyzer::{AnalysisScope, MODEL_REVISION};
-use crate::{model_manifest::ModelArtifact, model_paths::ModelCatalogSnapshot};
+use crate::model_paths::ModelCatalogSnapshot;
 use sha2::{Digest, Sha256};
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -30,7 +30,6 @@ struct ModelFile<'a> {
     id: &'static str,
     revision: &'a str,
     external: &'a str,
-    pin: Option<&'a ModelArtifact>,
     path: Option<PathBuf>,
 }
 
@@ -48,12 +47,11 @@ fn model_files_for_scope<'a>(
         incomplete |= binding.entry.required && path.is_none();
         let id = binding.kind.id();
         let revision = record.source.revision.as_str();
-        let pin = &record.artifact;
-        files.push(ModelFile { id, revision, external: "", pin: Some(pin), path: path.clone() });
+        files.push(ModelFile { id, revision, external: "", path: path.clone() });
         if let Some(path) = path {
-            for (external, data) in &pin.external_data {
+            for external in record.artifact.external_data.keys() {
                 files.push(ModelFile {
-                    id, revision, external, pin: Some(data), path: Some(path.with_file_name(external)),
+                    id, revision, external, path: Some(path.with_file_name(external)),
                 });
             }
         }
@@ -65,7 +63,7 @@ fn model_files_for_scope<'a>(
         // Legacy, standalone inventory also tracks unregistered development candidates.
         for binding in catalog.bindings(scope).filter(|b| b.record.is_none()) {
             files.push(ModelFile {
-                id: binding.kind.id(), revision: "", external: "", pin: None,
+                id: binding.kind.id(), revision: "", external: "",
                 path: binding.installed_path(directory).ok()?,
             });
         }
@@ -207,23 +205,22 @@ pub fn modelset_key_with_file_hashes_for_scope(
     let directory = std::fs::canonicalize(models_dir).ok()?;
     let catalog = ModelCatalogSnapshot::capture().ok()?;
     let (files, incomplete) = model_files_for_scope(&catalog, &directory, scope)?;
-    let entries = std::thread::scope(|threads| {
-        let handles: Vec<_> = files.iter().filter_map(|file| {
-            let path = file.path.as_deref()?;
-            Some(threads.spawn(move || {
-                let canonical = path.canonicalize().ok()?;
-                let (sha, stat) = crate::model_manifest::cached_or_compute_file_sha256(&canonical).ok()?;
-                if pm_cache::stat_file(path).ok()? != stat {
-                    return None;
-                }
-                Some((file, canonical, stat, sha))
-            }))
-        }).collect();
-        handles.into_iter().map(|h| h.join().ok()?).collect::<Option<Vec<_>>>()
-    })?;
+    let mut entries = Vec::new();
+    for file in &files {
+        let Some(path) = file.path.as_deref() else {
+            continue;
+        };
+        let stamp = pm_cache::FileStamp::from_path(path).ok()?;
+        let stat = pm_cache::stat_file(&stamp.canonical_path).ok()?;
+        if pm_cache::stat_file(path).ok()? != stat {
+            return None;
+        }
+        let digest = stamp.digest();
+        entries.push((file, stamp.canonical_path, stat, digest));
+    }
 
     let mut hash = Sha256::new();
-    hash.update(b"pm-analysis-modelset-v3\0");
+    hash.update(b"pm-analysis-modelset-v4\0");
     if scope == AnalysisScope::Base {
         hash.update(BASE_SCOPE_TAG);
     } else {
@@ -232,8 +229,8 @@ pub fn modelset_key_with_file_hashes_for_scope(
         hash.update(crate::body_shaping_local_v1::INPUT_VERSION.as_bytes());
         hash.update(crate::body_shaping_scene::RGB_RECONSTRUCTION_VERSION.as_bytes());
     }
-    // Standalone inventory callers can compare incomplete/unverified installations.
-    // These keys must never be usable by an entered, manifest-verified request.
+    // Standalone inventory callers can compare incomplete installations.
+    // These keys must never collide with entered complete-scope requests.
     if incomplete {
         hash.update(b"inventory\0");
         hash.update(catalog.fingerprint(scope));
@@ -241,23 +238,15 @@ pub fn modelset_key_with_file_hashes_for_scope(
         hash.update((directory_bytes.len() as u64).to_le_bytes());
         hash.update(directory_bytes);
     }
-    let mut file_hashes = Vec::new();
-    for (file, canonical, stat, sha) in entries {
-        if !incomplete || !file.external.is_empty() {
-            let pin = file.pin?;
-            if pin.bytes != stat.byte_len || !pin.matches_sha(&sha) {
-                return None;
-            }
-        } else {
-            hash.update(stat.mtime_ns.to_le_bytes());
-        }
+    let mut file_hashes = Vec::with_capacity(entries.len());
+    for (file, canonical, stat, digest) in entries {
         for field in [file.id, file.revision, file.external] {
             hash.update((field.len() as u64).to_le_bytes());
             hash.update(field.as_bytes());
         }
         hash.update(stat.byte_len.to_le_bytes());
-        hash.update(sha);
-        file_hashes.push((canonical, stat, sha));
+        hash.update(digest);
+        file_hashes.push((canonical, stat, digest));
     }
     Some((hash.finalize().into(), file_hashes))
 }

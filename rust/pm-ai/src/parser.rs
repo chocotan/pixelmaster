@@ -5,6 +5,8 @@ use anyhow::{Context, Result};
 use ndarray::Array4;
 use ort::session::Session;
 
+use crate::anatomy::face_parse22::{self, FaceParseClass};
+
 pub const SOFT_FACE_SKIN: usize = 0;
 pub const SOFT_NECK: usize = 1;
 pub const SOFT_BROWS: usize = 2;
@@ -19,25 +21,12 @@ pub const SOFT_HAIR: usize = 10;
 pub const SOFT_PARTS: usize = 11;
 
 const SIZE: u32 = 512;
+const FACE_CROP_SCALE: f32 = 1.6;
+const FACE_CROP_MIN_SIDE: u32 = 8;
+const OUTPUT_RANK: usize = 4;
 const MEAN: [f32; 3] = [123.675, 116.28, 103.53];
 const STD: [f32; 3] = [58.395, 57.12, 57.375];
-const CLASSES: usize = 22;
-const CLS_SKIN: usize = 1;
-const CLS_NOSE: usize = 2;
-const CLS_EYE_WHITE_L: usize = 4;
-const CLS_EYE_WHITE_R: usize = 5;
-const CLS_BROW_L: usize = 6;
-const CLS_BROW_R: usize = 7;
-const CLS_EAR_L: usize = 8;
-const CLS_EAR_R: usize = 9;
-const CLS_MOUTH: usize = 10;
-const CLS_LIP_U: usize = 11;
-const CLS_LIP_L: usize = 12;
-const CLS_HAIR: usize = 13;
-const CLS_NECK: usize = 17;
-const CLS_IRIS_L: usize = 19;
-const CLS_IRIS_R: usize = 20;
-const CLS_TEETH: usize = 21;
+const CLASSES: usize = face_parse22::NUM_CLASSES;
 
 pub struct FaceParser {
     session: Session,
@@ -72,8 +61,8 @@ impl FaceParser {
     pub fn parse(&mut self, img: &image::RgbImage, bbox: &[f32; 4]) -> Result<FaceMask> {
         let prepare = crate::portrait_trace::timer();
         let (iw, ih) = img.dimensions();
-        let side = (((bbox[2] - bbox[0]).max(bbox[3] - bbox[1]) * 1.6).round() as u32)
-            .max(8)
+        let side = (((bbox[2] - bbox[0]).max(bbox[3] - bbox[1]) * FACE_CROP_SCALE).round() as u32)
+            .max(FACE_CROP_MIN_SIDE)
             .min(iw)
             .min(ih);
         let cx = (bbox[0] + bbox[2]) * 0.5;
@@ -110,7 +99,7 @@ impl FaceParser {
                     .map_err(|e| anyhow::anyhow!("{e:?}"))?;
                 let dims: Vec<usize> = shape.iter().map(|dim| *dim as usize).collect();
                 anyhow::ensure!(
-                    dims.len() == 4 && dims[0] == 1 && dims[1] == CLASSES
+                    dims.len() == OUTPUT_RANK && dims[0] == 1 && dims[1] == CLASSES
                         && !data.is_empty()
                         && dims.iter().copied().try_fold(1usize, usize::checked_mul) == Some(data.len()),
                     "unexpected segnext22 output {dims:?}"
@@ -134,41 +123,25 @@ impl FaceParser {
                 probabilities[class] = probability;
                 denominator += probability;
             }
-            let sum = |classes: &[usize]| {
+            let sum = |classes: &[FaceParseClass]| {
                 classes
                     .iter()
-                    .map(|class| probabilities[*class])
+                    .map(|&class| probabilities[class as usize])
                     .sum::<f32>()
                     / denominator.max(f32::MIN_POSITIVE)
             };
-            let values = [
-                sum(&[CLS_SKIN, CLS_NOSE, CLS_EAR_L, CLS_EAR_R]),
-                sum(&[CLS_NECK]),
-                sum(&[CLS_BROW_L, CLS_BROW_R]),
-                sum(&[CLS_EYE_WHITE_L, CLS_EYE_WHITE_R, CLS_IRIS_L, CLS_IRIS_R]),
-                sum(&[CLS_LIP_U, CLS_LIP_L]),
-                sum(&[CLS_MOUTH]),
-                sum(&[
-                    CLS_SKIN,
-                    CLS_NOSE,
-                    CLS_EYE_WHITE_L,
-                    CLS_EYE_WHITE_R,
-                    CLS_BROW_L,
-                    CLS_BROW_R,
-                    CLS_EAR_L,
-                    CLS_EAR_R,
-                    CLS_MOUTH,
-                    CLS_LIP_U,
-                    CLS_LIP_L,
-                    CLS_IRIS_L,
-                    CLS_IRIS_R,
-                    CLS_TEETH,
-                ]),
-                sum(&[CLS_TEETH]),
-                sum(&[CLS_EYE_WHITE_L, CLS_EYE_WHITE_R]),
-                sum(&[CLS_IRIS_L, CLS_IRIS_R]),
-                sum(&[CLS_HAIR]),
-            ];
+            let mut values = [0.0f32; SOFT_PARTS];
+            values[SOFT_FACE_SKIN] = sum(face_parse22::FACE_SKIN_CLASSES);
+            values[SOFT_NECK] = sum(&[FaceParseClass::Neck]);
+            values[SOFT_BROWS] = sum(face_parse22::BROWS_CLASSES);
+            values[SOFT_EYES] = sum(face_parse22::EYES_CLASSES);
+            values[SOFT_LIPS] = sum(face_parse22::LIPS_CLASSES);
+            values[SOFT_MOUTH] = sum(&[FaceParseClass::Mouth]);
+            values[SOFT_ALL_FACE] = sum(face_parse22::ALL_FACE_CLASSES);
+            values[SOFT_TEETH] = sum(&[FaceParseClass::Teeth]);
+            values[SOFT_EYE_WHITE] = sum(face_parse22::EYE_WHITE_CLASSES);
+            values[SOFT_IRIS] = sum(face_parse22::IRIS_CLASSES);
+            values[SOFT_HAIR] = sum(&[FaceParseClass::Hair]);
             for (part, value) in values.into_iter().enumerate() {
                 soft_parts[pixel][part] = (value * 255.0).round() as u8;
             }

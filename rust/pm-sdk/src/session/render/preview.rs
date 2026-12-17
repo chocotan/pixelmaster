@@ -115,7 +115,16 @@ impl TypedRenderCommand for PreviewCommand {
             CommandStage::Prepare => {
                 let started = Instant::now();
                 session.notify("render", "prepare", 0.0);
-                let params = session.prepare_materialized_recipe(recipe, self.options.neutral_compare)?;
+                let is_unbounded_full = self.options.max_width == 0 && self.options.max_height == 0;
+                let skip_gpu_warp = self.interactive
+                    && !self.options.neutral_compare
+                    && !is_unbounded_full
+                    && session.can_use_interactive_warp_base(recipe);
+                let params = session.prepare_materialized_recipe_with_warp_upload(
+                    recipe,
+                    self.options.neutral_compare,
+                    !skip_gpu_warp,
+                )?;
                 let (w, h) = session.engine.as_ref().context("renderer unavailable")?.output_size(&backend_params(
                     session, &retouch::native_params(&params, session.config.retouch_models_dir.as_deref())))?;
                 self.full_extent = (w, h);

@@ -1,107 +1,222 @@
-# PixelMaster Native
+<h1 align="center">PixelMaster Studio</h1>
 
-原生修图工作台采用 Rust、egui、winit 和 wgpu，直接在进程内调用图像引擎。仓库根目录是原生 Cargo 工作区。旧版桌面应用、N-API、命令行、SDK 绑定及原有脚本保存在 [electron-old](electron-old/README.md)，不参与原生构建。
+<p align="center">
+  <b>开源本地 AI 人像精修与 RAW 调色工作台</b><br>
+  原生 Rust · egui · wgpu · ONNX Runtime · 全本地离线运行 · 高性能实时预览
+</p>
 
-## 启动
+<p align="center">
+  <a href="LICENSE"><img alt="License: GPL-3.0" src="https://img.shields.io/badge/License-GPL--3.0-blue?style=flat-square"></a>
+  <a href="https://huggingface.co/chocotan2026/pixelmaster"><img alt="Models on Hugging Face" src="https://img.shields.io/badge/HuggingFace-Models-ffd21e?style=flat-square&logo=huggingface&logoColor=black"></a>
+  <img alt="Platforms" src="https://img.shields.io/badge/Platform-Linux%20verified-2b2b34?style=flat-square">
+  <img alt="Tech Stack" src="https://img.shields.io/badge/Stack-Rust%20%C2%B7%20egui%20%C2%B7%20wgpu%20%C2%B7%20ONNX%20Runtime-ee2b5b?style=flat-square">
+</p>
 
-在仓库根目录运行下面的命令。Cargo 会先检查源文件和锁文件，代码有变化时自动重新构建。
+<p align="center">
+  <a href="#效果演示">效果演示</a> ·
+  <a href="#界面截图">界面截图</a> ·
+  <a href="#核心功能">核心功能</a> ·
+  <a href="#人像美颜">人像美颜</a> ·
+  <a href="#未来功能规划">未来功能规划</a> ·
+  <a href="#下载安装">下载安装</a> ·
+  <a href="#开发者快速开始">开发者构建</a> ·
+  <a href="#模型训练与架构">模型训练与架构</a>
+</p>
+
+> 原生桌面工作台现已晋升为仓库根目录主程序，采用 **Rust + egui + winit + wgpu** 在进程内直接调用图像处理与 AI 推理引擎。历史 Electron 工作区、N-API、命令行与旧版 SDK 绑定归档于 [electron-old](electron-old/README.md)，不参与原生构建。
+
+---
+
+## 效果演示
+
+<p align="center">
+  <img src="electron-old/docs/user/assets/retouch-before-after.gif" width="460" alt="PixelMaster Studio AI 人像精修前后对比（磨皮 / 祛法令纹 / 去红血丝 / 祛痘 / 牙齿美白 / 头发柔顺 / 衣服去褶皱）">
+</p>
+<p align="center">
+  <sub>全本地离线 AI 精修实机输出（原始待修人像 → PixelMaster Studio 实时渲染）：<b>祛斑祛痘 · 质感/中性灰磨皮 · 祛法令纹 · 眼部去红血丝 · 牙齿美白 · 头发柔顺 · 衣服去褶皱</b></sub>
+</p>
+
+## 界面截图
+
+<table>
+  <tr>
+    <td width="50%" align="center">
+      <img src="electron-old/docs/user/assets/screenshot-retouch.jpg" alt="PixelMaster Studio AI 人像美化工作台"><br>
+      <sub><b>AI 人像美化工作台</b>（人脸/姿态自动分析 + 全量 10 大分区局部精修）</sub>
+    </td>
+    <td width="50%" align="center">
+      <img src="electron-old/docs/user/assets/screenshot-mask.jpg" alt="PixelMaster Studio AI 人物语义蒙版与局部调色"><br>
+      <sub><b>AI 人物语义蒙版与局部调色</b>（自动识别皮肤/五官/牙齿/头发/服饰，支持多人独立隔离）</sub>
+    </td>
+  </tr>
+</table>
+
+---
+
+## 核心功能
+
+<table>
+<tr>
+<td width="50%" valign="top">
+
+### 🎨 基础调色与工程管理
+- 主流相机 RAW 解码（LibRaw）、自定义相机配置文件（`.dcp`）与 AI RAW 降噪（RawNIND）
+- 基础影调、白平衡、点曲线与区域曲线、实时异步直方图、HDR / EXR 输出
+- 8 色 HSL 混色器、三轮色彩分级、点颜色吸管微调、黑白混合、镜头畸变/暗角矫正、裁剪与自动水平/透视拉直
+- 原生 `.pmn` 多图工程管理、评星筛选、跨照片参数同步（`Ctrl+Shift+S`）与批量无阻塞导出（JPEG / PNG / TIFF / HDR EXR）
+
+### 🎭 智能语义蒙版
+- **AI 人物语义蒙版**：本机自动识别画面人物并支持多达 4 个单人槽位独立选择，一键隔离整人、面部皮肤、身体皮肤、眉毛、眼白、眼瞳、嘴唇、牙齿、头发、服装、背景及明暗范围
+- **自定义蒙版**：画笔、线性渐变、径向渐变、明度范围与颜色范围自由加/减/交集组合（每张照片最多 8 个自定义蒙版，支持 AI 图层转可编辑蒙版）
+- 每个蒙版图层均支持独立局部调色、局部 HSL 与局部曲线
+
+</td>
+<td width="50%" valign="top">
+
+### 🧬 液化与修复
+- **自动面部美型**：瘦脸（支持左右独立微调）、脸部流畅、V 脸、颧骨、下颌角、大小眼、眼距、开眼角、鼻翼/鼻梁、微笑嘴角、发际线、颅顶等精细五官微调
+- **自动美体塑形**：AI 塑形（全身瘦身/程度增强）、增高、长腿（大腿/小腿独立调节）、小头、天鹅颈、直角肩、肩宽、丰胸/挺胸、瘦手臂/瘦腰/美臀/瘦腿、孕妇护腹
+- **手动液化**：推挤、左推、平滑、旋转、收缩、膨胀、重建、冻结与解冻保护区（支持按人脸/五官/人物/背景一键生成保护蒙版）
+- **污点修复与图章**：污点修复、修补画笔、多混合模式仿制图章（Alt 取样，支持原图对比与分屏预览）
+
+### ✨ 全量人像美颜
+内置 10 大分区本地离线 AI 精修、实时 GPU 美颜着色器与妆容叠加能力，支持单人精准隔离、实时低延迟滑块交互与一键搜索/`已调整`筛选（详见下表）。
+
+</td>
+</tr>
+</table>
+
+---
+
+## 人像美颜
+
+| 分类 | 支持的本地 AI 精修、GPU 美颜与美型功能（全部支持无级调节与双击归零） |
+|---|---|
+| **祛除瑕疵与纹路** | 祛斑祛痘（多头祛痘/祛斑/质感保留）、祛痣、祛油光、黑眼圈、祛眼袋（卧蚕保留）、祛法令纹（左右独立）、抬头纹、鱼尾纹、川字纹、木偶纹、唇周纹、表情纹、泪沟纹、褶皱纹、去眼镜反光、颈纹、双下巴（含阴影/程度）、胡须淡化（含保护）、妆容减淡 |
+| **皮肤质感与肤色** | 质感磨皮、面部中性灰磨皮、身体中性灰磨皮、手部中性灰、面部/身体肤色统一、肤色美白、肤色红润、立体高光/阴影、水润光泽、自定义肤色吸管、全局妆容保护 |
+| **身体与手足精修** | 身体祛痘、深层祛痘、祛副乳、手部祛青筋、足部祛青筋、祛妊娠纹、祛纹身、锁骨增强、下颌线增强 |
+| **眼部、唇齿与妆容** | 眼睛去红血丝、眼白提亮、亮眼、卧蚕提亮、AI 双眼皮、眼神光预设、牙齿修复、牙齿美白/祛黄、主题妆容、口红色号、腮红、修容、眼妆增强 |
+| **智能美发与服装** | 去碎发、发丝柔顺、发丝光泽、白发覆盖、发缝填补、发色统一与换色预设；服装粗皱平整、服装细节祛皱（支持上下装分别调节） |
+| **面部与全身美型** | 30+ 项面部五官精细美型（含左右独立调节）与 20+ 项全身比例塑形，多人照片支持按 `全部人物` / `人物 #1..#4` 精准隔离生效 |
+
+---
+
+## 未来功能规划
+
+- **高精度复杂场景生成式消除（扩展包）**：面向大面积复杂建筑与强地面投影场景的可选扩散消除高精度模型包
+- **AI 仿色**：导入参考样片一键迁移影调与色彩风格，自动匹配人物肤色与氛围
+- **内置影楼与胶片滤镜包**：内置影楼人像、清新人像、胶片模拟与黑白纪实等多套精选预设与滤镜
+- **跨平台桌面安装包认证**：完善 macOS（Apple Silicon）与 Windows（x64）签名安装包与加速后端实机验收
+
+---
+
+## 下载安装
+
+预编译 Linux x64 候选包见 **[GitHub Releases](../../releases)**。发布包不包含模型权重或 ONNX Runtime 动态库，需按下方指引单独获取；基础 RAW 调色、局部手绘蒙版与构图工具无需模型即可直接使用。
+
+| 平台 | 当前状态 |
+|---|---|
+| **Linux (x64)** | Vulkan 渲染、原生 `pm-desktop` 桌面端、双卡 GPU 性能与实机 UI 回归已完整验证 |
+| **macOS / Windows** | GitHub Actions 持续构建验证通过，实机交付体验待进一步认证 |
+
+> 桌面端 AI 推理默认 `Auto`：Linux/Windows 优先尝试与渲染显卡匹配的 CUDA（Windows 回退 DirectML），macOS 尝试 CoreML，加速后端不可用时自动回退 CPU；设置 `PM_AI_CPU=1` 可强制 CPU 推理而不改变 wgpu 图像渲染后端。Linux 运行需具备可用 Vulkan 驱动与图形会话（X11/Wayland），建议安装 `fontconfig` 及 Noto Sans CJK 中文字体。
+
+---
+
+## 开发者快速开始
+
+核心技术栈：**Rust + egui + winit**（原生界面）+ **wgpu / WGSL**（GPU 图像引擎）+ **ONNX Runtime**（本地 AI 推理）+ **LibRaw**（RAW 解码）。
+
+### 1. 环境准备
+安装稳定版 **Rust** 与系统构建依赖：
+- **Ubuntu / Debian**：
+  ```bash
+  sudo apt install python3 build-essential cmake nasm pkg-config clang libclang-dev \
+    libraw-dev libssl-dev libwayland-dev libxkbcommon-dev libx11-dev libxcb1-dev
+  ```
+- **macOS**：`brew install libraw llvm pkgconf cmake`
+- **Windows (x64)**：安装 Visual Studio C++ 构建工具、LLVM（`libclang`）、CMake、NASM 与 LibRaw 0.22.3（配置 `LIBRAW_DIR` 与 `LIBCLANG_PATH`）。
+
+### 2. 下载模型（开源免 Hash 校验，即放即用）
+基础调色无需模型；人像识别与美颜模型可从 Hugging Face [**`chocotan2026/pixelmaster`**](https://huggingface.co/chocotan2026/pixelmaster) 获取：
 
 ```bash
-cargo run --release --locked
+hf download chocotan2026/pixelmaster --local-dir .
 ```
 
-也可以在命令行指定图片、文件夹或一个原生工程。相对路径按启动目录解释。
-
-```bash
-cargo run --release --locked -- /path/to/photos
-cargo run --release --locked -- '/path/to/项目.pmn'
-```
-
-已有构建可直接执行 `./target/release/pm-desktop`。该文件只反映上一次成功构建的代码。若要验证刚修改的功能，请使用上面的 Cargo 入口。
-
-当前开发环境为 Linux x64。需要稳定版 Rust、C/C++ 编译工具、CMake、pkg-config、LibRaw 开发文件、clang/libclang、libjpeg-turbo、Vulkan 驱动和可用图形会话。建议安装 fontconfig 与 Noto Sans CJK 中文字体。文件对话框优先使用系统门户，Linux 也可使用 Zenity。首次构建需要能获取锁文件中的 Rust 依赖。未进行其他桌面平台的交付认证。
-
-### 人像美颜
-
-“祛除瑕疵”按痘印与体表瑕疵、眼周与面部纹路、颈部下颌与胡须排列。点击名称右侧的箭头可展开细项。组复位恢复全部子项的默认值，包括祛痘、祛斑的 100；不改变其他分组。瘦脸及其左右微调在“面部重塑 → 脸型”。
-
-普通构建只接受发布清单中已批准的模型。已具备本地精修权重和配套报告的开发者可运行：
-
-```bash
-cargo run --release --locked --features local-retouch
-```
-
-此选项额外启用 [本地开发清单](config/local-retouch.json) 中逐项锁定的模型与导出报告，默认从 `ml/exports/retouch/` 读取。`PM_RETOUCH_MODELS` 指向包含 `retouch/` 的父目录。不会自动下载；缺项、摘要或报告不符会显示为不可用。开发清单不是商用或再分发授权，不进入发布包。
-
-“祛斑祛痘”使用多头模型 `blemish_multihead`，可分别调整祛痘、祛斑与质感保留。“祛斑祛痘（早期训练）”使用独立模型 `blemish`。两者可单独使用或叠加，各自保存强度，缺少其中一个时不会自动切换到另一个。
-
-### 构建与发布
-
-[CI](.github/workflows/ci.yml) 从根目录构建 `pm-desktop`。Linux 可用 `python3 scripts/package-linux.py dev-local` 生成原生候选包和校验和。发布流程见 [release.yml](.github/workflows/release.yml)，不打包本地模型、ONNX Runtime 或用户工程；需单独准备对应资源。网站仍由独立的 Pages 工作流发布。
-
-## 工作流程
-
-1. 从项目库新建项目，或拖入照片、目录。项目只记录原片路径，移动或删除原片会影响后续读取。顶部的房屋图标返回项目库，胶片条左端的加号可继续导入。
-2. 在图库中筛选、评星、标记入选或淘汰。双击照片进入精修。用 Ctrl 或 Shift 选择多张照片。同步之前确认目标数量，只有一张照片时不能同步。
-3. 右侧选择全图调色或局部调色。拖动滑杆，点击数值输入，双击名称或滑杆复位。曲线可加点和拖动，右键移除中间点。点颜色取样从当前渲染结果获取颜色。
-4. 在局部调色中新建自定义蒙版，使用画笔、线性、径向、亮度或颜色范围。添加、减去、交集控制组件组合。`O` 切换红膜，`[` 和 `]` 改变画笔大小。每张照片至多保留 8 个自定义蒙版。
-5. 左上切换液化、修复、图章。图章先在原片取样，再在目标区域涂抹。Alt 点击重新取样。修复支持污点与修补画笔。液化支持推挤、左推、平滑、旋转、收缩、膨胀、重建、冻结和解冻。笔触完成后提交，工具面板底部可确认或取消。单张图修复和图章累计达到 256 笔会提示上限。
-6. 画布滚轮以指针为中心缩放，空格拖动画面，左下选择缩放比例。右下按住原图或启用分屏，拖动分界线查看同一位置。分屏对比时先退出对比再绘制。
-7. 保存项目后可从项目库重开。导出范围包括当前、已选、全部，默认保存在每张原片旁的 `pixelmaster_export/` 文件夹。可指定其他目录。重名自动编号，导出过程中可取消，已完成的文件保留。JPEG、PNG、TIFF 和 HDR EXR 有不同的位深与编辑限制，EXR 需要启用 HDR 且满足引擎条件。
-
-### 工程、同步和相机配置
-
-顶栏工程下拉可直接切换项目。图库和精修共用底栏多选，方向键按当前视图的可见顺序导航。按 `Ctrl + Shift + S` 选择已选照片、当前照片之后或全部照片，勾选全局调色、曲线或两者。源照片不计入目标。单独选择“同步到选中照片”不会扩大为整个项目。
-
-RAW 照片在“相机配置文件”中导入本机 DCP 或扫描目录。配置路径随照片编辑记录保存，项目不嵌入 DCP 文件。跨图同步不复制外部路径。预览无法恢复时可在错误提示中清除 DCP。保存预设会刷新打开的列表；删除预设需单独确认。
-
-### 局部人物与背景
-
-进入“局部调色 → 主体”后，程序在本机识别人物。选择所有人或某个人，再选整个人、皮肤、头发或衣物等区域。“其他”提供背景和明暗范围。按 `O` 核对红膜，尤其要检查人物交叠和衣摆。界面最多显示四个单人按钮，编号只适用于当前照片，不代表跨照片身份。
-
-蒙版列表中可以返回全图，也可通过 AI 图层右侧菜单转为可编辑蒙版，再用画笔增减。转换占用一个自定义槽。液化保护支持人脸、五官、人物和背景；液化面板的按住对比只临时去掉液化变形。
-
-本机基础识别使用 [模型清单](config/model-manifest.json) 中的五个文件，不启动美颜。默认优先取可执行文件旁的 `models/` 目录，否则取仓库根目录的 `models/`。Linux 目录结构如下：
+运行时不再对本地 `.onnx` 模型做阻塞式文件体 SHA-256 校验，开发者可直接替换或升级本地模型文件（并自动通过文件元数据戳刷新 `.ort` 优化图缓存）。程序默认优先读取可执行文件旁的 `models/`，其次读取仓库根目录 `models/`：
 
 ```text
-pretrained/face/scrfd_2.5g_bnkps.onnx
-pretrained/face/landmark_2d106.onnx
-pretrained/face/yolov8n_pose.onnx
-custom/face_parsing_segnext22_det_v2.onnx
-custom/body_parsing_v5_base.onnx
-onnxruntime-gpu/lib/libonnxruntime.so 及其配套动态库
+models/
+├── pretrained/face/scrfd_2.5g_bnkps.onnx
+├── pretrained/face/landmark_2d106.onnx
+├── pretrained/face/yolov8n_pose.onnx
+├── custom/face_parsing_segnext22_det_v2.onnx
+├── custom/body_parsing_v5_base.onnx
+├── retouch/*.onnx
+└── onnxruntime-gpu/lib/libonnxruntime.so 及其配套动态库
 ```
 
-`PM_MODELS` 可单独指定权重根目录，`ORT_DYLIB_PATH` 指向运行库文件。`PM_AI_CACHE_DIR` 可覆盖默认的 `$XDG_CACHE_HOME/pixelmaster-native/ai/`（未设置 XDG 时使用 `~/.cache/pixelmaster-native/ai/`）。识别失败时悬停红字查看原因，补齐文件后重试。没有依赖识别的编辑时，仍可切到“自定义”手绘。已有语义调整的工程在重开和导出时需要恢复识别结果，不能用手绘回退替代原效果。
+常用环境变量：
+- `PM_MODELS`：自定义基础模型根目录
+- `PM_RETOUCH_MODELS`：指向包含 `retouch/` 子目录的精修模型父目录（使用 `--features local-retouch` 时默认指向 `ml/exports`）
+- `ORT_DYLIB_PATH`：指定 `libonnxruntime` 动态库路径
+- `PM_AI_CACHE_DIR`：自定义 AI 分析与 `.ort` 优化图缓存目录（默认 `$XDG_CACHE_HOME/pixelmaster-native/ai/`）
+- `PM_DESKTOP_VSYNC=1` / `PM_DESKTOP_TRACE=1`：开启同步呈现或实时帧计时日志
 
-### 构图调整
+### 3. 构建并启动
 
-点击右侧裁剪图标或按 `C`。在完整照片上拖动边框和四角改变尺寸，在框内拖动平移选区。框外旋转手柄可拉直画面，画线拉直按接近水平或垂直的方向校正。比例预设和自定义宽高只约束长宽比，不做固定 DPI 的冲印重采样。右栏显示确认后的原始像素尺寸。自动校正依据画面线条估计，线条不足时可手动调整。
+```bash
+# 标准构建并启动
+cargo run --release --locked
 
-按 `Enter`、再次按 `C`、双击框内或点击确认提交一步历史；`Esc` 或取消放弃本次修改。切换照片、离开构图页、保存和导出会先确认当前构图。自动校正期间可取消，不会把过期结果应用到下一张照片。
+# 启用本地 ml/exports 全部精修模型路径启动
+cargo run --release --locked --features local-retouch
+
+# 指定照片目录或原生工程文件启动
+cargo run --release --locked -- /path/to/photos
+cargo run --release --locked -- '/path/to/项目.pmn'
+
+# 生成 Linux x64 候选发布包与 SHA256SUMS.txt
+python3 scripts/package-linux.py dev-local
+```
+
+### 4. 常用快捷键
 
 | 快捷键 | 作用 |
 |---|---|
-| Ctrl + O | 添加图片 |
-| Ctrl + S | 保存工程 |
-| Ctrl + Z / Ctrl + Shift + Z | 撤销 / 重做 |
-| Ctrl + 0 | 适应窗口 |
-| Ctrl + 1 / Ctrl + 加号 / Ctrl + 减号 | 原始尺寸 / 放大 / 缩小 |
-| Ctrl + Shift + S | 同步配置 |
-| E | 在全局影调区聚焦曝光滑杆，左右键每步 0.01 EV |
-| Ctrl + E | 导出 |
-| 按住 `\` | 查看原图 |
+| `Ctrl + O` / `Ctrl + S` / `Ctrl + E` | 导入图片 / 保存 `.pmn` 工程 / 导出 |
+| `Ctrl + Z` / `Ctrl + Shift + Z` | 撤销 / 重做 |
+| `Ctrl + 0` / `Ctrl + 1` / `Ctrl + ±` | 适应窗口 / 100% 原始尺寸 / 缩放 |
+| `Ctrl + Shift + S` | 跨照片同步调色与曲线配置 |
+| `C` / `E` / `O` / `[` `]` / 按住 `\` | 裁剪构图 / 聚焦曝光滑杆 / 蒙版红膜 / 画笔大小 / 按住查看原图 |
 
-## 工程与隔离
+---
 
-开发入口：[照片会话与工具接入](docs/technical/ui-sessions.md)。文档说明切图时保留和丢弃的状态、手工工具与构图的确认和取消语义，以及工具注册、历史和预览路径。
+## 模型训练与架构
 
-- `Cargo.toml` 和 `Cargo.lock` 属于原生工作区，`target/` 存放其构建产物。所有本地库都在 `rust/` 下，默认构建目标为 `pm-desktop`。
-- 默认工程库为 `~/PixelMaster Native/`，原生工程后缀为 `.pmn`，旧 `.pmp` 在本程序中不打开。预设归原生工程库，GPU 缓存默认位于 `$XDG_CACHE_HOME/pixelmaster-native/gpu/` 或 `~/.cache/pixelmaster-native/gpu/`。不要让多个进程同时保存同一份工程。
-- 保存时写入同目录临时文件，同步完成后替换目标文件。新格式带独立版本与摘要头，项目列表读取封面路径和张数即可。正文通过 zstd 无损压缩并带校验，单个工具快照原始长度上限为 64 MiB，工程正文解压上限为 1 GiB。工具状态保留实际液化场和修复笔触。保存前请留意未保存标识和失败提示。
-- `rust/pm-desktop/src/app/` 负责窗口、选择和交互。`render.rs` 管理预览会话和请求代次，`canvas.rs` 管理显示与缩放，`adjust/`、`masks/`、`tools/` 分别负责具体编辑操作。`library/` 负责项目读写与导入，`export/` 使用单独的后台会话和提交时的编辑快照。
-- 默认在支持 Immediate 的窗口优先立即呈现，可能出现撕裂。需要同步显示时使用 `PM_DESKTOP_VSYNC=1 cargo run --release --locked`，程序优先选择 Mailbox，不支持时使用 FIFO。
-- `PM_DESKTOP_TRACE=1 cargo run --release --locked` 可查看实际窗口的计时。`[direct]` 表示同设备纹理直出，`[display]` 记录窗口交换链提交和 `present()` 返回耗时，`[gpu-done]` 是同一 `seq` 的 GPU 完成回调观测值。`[preview]` 和 `[present]` 分别是后台帧准备与界面接收，并不表示显示完成。以上均未测量物理屏幕发光时间。
-- 全图及已缓存的区域 SDR 调整复用 GPU 纹理，拖动和定稿使用同一视口分辨率。全图直方图在定稿后异步读回 4 KiB 统计数据，区域不覆盖全图统计。只有液化笔触的全图调色拖动可在 GPU 上预览变形，松手后恢复精确合成。大图区域缓存未命中、图章、修复、分屏、HDR 等仍使用合成路径。`PM_DESKTOP_RGBA=1` 可用于对照相同配方的画面。
+- **原生工作区架构**：根目录 `Cargo.toml` 统一组织 `rust/` 下的 7 个核心 crate：
+  - `pm-render-contract`：单源语义、WGSL ABI 常量生成、数学/几何/HDR 契约
+  - `pm-cache`：无损 `FileStamp`、`SmallLru` / `ByteBudgetLru` / `WeakOwnerCache` 与持久化存储
+  - `pm-domain` & `pm-engine`：RAW 解码、DCP 色彩配置、工程/历史与 CPU 参考路径
+  - `pm-gpu-engine`：wgpu/WGSL 渲染管线（含编译期 ABI 注入与有界分块导出）
+  - `pm-ai`：ONNX Runtime 分析与精修执行层（静态单表描述符、`ort-cache-v4` 并发安全缓存与面部/人体形变网格）
+  - `pm-sdk`：无头会话、多阶段声明式注册表与策略合成层
+  - `pm-desktop`：egui/winit 原生桌面工作台（详见 [照片会话与工具接入](docs/technical/ui-sessions.md)）
+- **模型训练与导出**：通用训练入口、各模型方法/接口说明与公开数据获取指引见 [**`ml/README.md`**](ml/README.md)；项目目录规范与提交边界见 [**`AGENTS.md`**](AGENTS.md)。
+- **历史 Electron 归档**：旧版 Electron 桌面端、CLI 与多语言 SDK 见 [**`electron-old/README.md`**](electron-old/README.md)。
 
-[第一期验收记录](docs/technical/phase-one.md) 说明当前实测范围与待验项目。美颜和 AI 创意没有纳入第一期。项目沿用 [GPL 许可](LICENSE)，相关 [算法](docs/technical/licenses/algorithm-MIT.txt) 和 [Lucide 图标](docs/technical/licenses/icons-ISC.txt) 的许可单独列出。
+---
+
+## 开源协议
+
+本项目源代码采用 **[GNU General Public License v3.0 (GPL-3.0)](LICENSE)**；算法与图标的补充许可见 [algorithm-MIT.txt](docs/technical/licenses/algorithm-MIT.txt) 与 [icons-ISC.txt](docs/technical/licenses/icons-ISC.txt)。源码仓库不附带模型权重，单独获取的模型按各自上游条款使用。
+
+运行时涉及的 **4 个第三方开源预训练模型**（共 51 MB）均保留各自原有上游协议与条款：
+
+| 模型文件 | 大小 | 用途 | 上游项目 | 原有协议 / 条款 |
+|---|---|---|---|---|
+| `scrfd_2.5g_bnkps.onnx` | 3.2 MB | 人脸检测 | [InsightFace (SCRFD)](https://github.com/deepinsight/insightface/tree/master/detection/scrfd) | 代码 MIT；预训练权重遵循 InsightFace 非商业研究条款 |
+| `landmark_2d106.onnx` | 4.9 MB | 人脸关键点 | [InsightFace (2d106det)](https://github.com/deepinsight/insightface/tree/master/alignment/coordinate_reg) | 代码 MIT；预训练权重遵循 InsightFace 非商业研究条款 |
+| `yolov8n_pose.onnx` | 13 MB | 人体姿态检测 | [Ultralytics YOLOv8-Pose](https://github.com/ultralytics/ultralytics) | **AGPL-3.0**（或 Ultralytics 商业授权） |
+| `rawnind_bayer.onnx` | 30 MB | Bayer RAW 降噪 | [darktable-ai (RawNIND UtNet2)](https://github.com/darktable-org/darktable-ai/tree/master/models/rawdenoise-nind) | **GPL-3.0**（数据集 CC BY 4.0 / CC0） |

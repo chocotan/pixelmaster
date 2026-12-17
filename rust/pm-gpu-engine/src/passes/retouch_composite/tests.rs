@@ -262,11 +262,7 @@ fn cpu_apply_patch(w: usize, h: usize, rgba: &mut [f32], p: &CpuPatch<'_>) {
                             let sxb_master = p.desc.sub_params[0];
                             let sxb_cd = p.desc.sub_params[1];
                             let sxb_yy = p.desc.sub_params[2].clamp(0.0, 1.0);
-                            let rem = if sxb_master > 0.0 {
-                                sxb_master * (1.0 + 0.55 * sxb_cd)
-                            } else {
-                                sxb_cd
-                            };
+                            let rem = (sxb_master + sxb_cd * (1.0 - 0.45 * sxb_master)).clamp(0.0, 1.55);
                             let mut rgb = [rgba[idx], rgba[idx + 1], rgba[idx + 2]];
                             if rem > 0.0 && d_raw != [0.0; 3] {
                                 let rg = if has_body {
@@ -288,9 +284,13 @@ fn cpu_apply_patch(w: usize, h: usize, rgba: &mut [f32], p: &CpuPatch<'_>) {
                                     };
                                     let sw = (sxb_yy * jv * yy_mask).clamp(0.0, 1.0);
                                     if sw > 1e-4 {
-                                        let k = [0.22f32, 0.25, 0.27];
+                                        let lum = 0.299 * rgb[0] + 0.587 * rgb[1] + 0.114 * rgb[2];
+                                        let ht = ((lum - 0.12) / 0.38).clamp(0.0, 1.0);
+                                        let head = ht * ht * (3.0 - 2.0 * ht);
+                                        let eff = sw * head;
+                                        let k = [0.125f32, 0.148, 0.162];
                                         for c in 0..3 {
-                                            rgb[c] = (rgb[c] * (1.0 - k[c] * sw)).clamp(0.0, 1.0);
+                                            rgb[c] = (rgb[c] * (1.0 - k[c] * eff)).clamp(0.0, 1.0);
                                         }
                                     }
                                 }

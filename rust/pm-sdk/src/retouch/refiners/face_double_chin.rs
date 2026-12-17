@@ -45,8 +45,8 @@ impl JawSubmentalGeom {
         let jaw_w = (lm[32][0] - lm[16][0])
             .hypot(lm[32][1] - lm[16][1])
             .max(frame.inter_eye * 1.1);
-        let off_down = jaw_w * 0.055;
-        let sigma = (jaw_w * 0.062).max(4.0);
+        let off_down = jaw_w * 0.026;
+        let sigma = (jaw_w * 0.032).max(2.5);
         let inv_2sig2 = 0.5 / (sigma * sigma);
         let pad = sigma * 3.2;
         let mut pts = [[0.0f32; 2]; 17];
@@ -131,7 +131,8 @@ impl JawSubmentalGeom {
             v,
         );
         let jaw_below_fold = smoothstep(-self.jaw_w * 0.015, self.jaw_w * 0.025, dy_below);
-        let jaw_below_yy = smoothstep(0.0, self.jaw_w * 0.032, dy_below);
+        let jaw_below_yy = smoothstep(-self.jaw_w * 0.004, self.jaw_w * 0.024, dy_below)
+            * (1.0 - smoothstep(self.jaw_w * 0.036, self.jaw_w * 0.145, dy_below));
         let neck_fade = 1.0 - smoothstep(self.jaw_w * 0.34, self.jaw_w * 0.54, dy_below);
         let lat_fade = 1.0 - smoothstep(self.jaw_w * 0.54, self.jaw_w * 0.74, u_abs);
 
@@ -139,7 +140,7 @@ impl JawSubmentalGeom {
         let fold_band = (common * jaw_below_fold).clamp(0.0, 1.0);
         let yy_band = (common * jaw_below_yy).clamp(0.0, 1.0);
         let ribbon = if best_d2 <= self.pad2 && yy_band > 1e-4 {
-            let end_taper = (std::f32::consts::PI * best_t).sin().max(0.0).powf(0.65);
+            let end_taper = (std::f32::consts::PI * best_t).sin().max(0.0).powf(0.85);
             ((-best_d2 * self.inv_2sig2).exp() * yy_band * end_taper).clamp(0.0, 1.0)
         } else {
             0.0
@@ -563,12 +564,36 @@ impl DeltaRefiner for DoubleChinRefiner {
             delta_512[p + 2] = (b - input_px[p + 2]) * fs;
         }
 
+        // Estimate clean neighboring neck skin reference luminance (excluding clothes/beard/highlights)
+        // so dark submental folds never double-darken into a muddy gray ring.
+        let mut neck_sum = 0.0f32;
+        let mut neck_cnt = 0u32;
+        for i in 0..n {
+            if skin_ref_w[i] > 0.5 && yy_safety[i] > 0.25 {
+                let p = i * 3;
+                let y = luma(cur_rgb[p], cur_rgb[p + 1], cur_rgb[p + 2]);
+                if y > 0.14 && y < 0.88 {
+                    neck_sum += y;
+                    neck_cnt += 1;
+                }
+            }
+        }
+        let neck_ref_y = if neck_cnt >= 16 {
+            neck_sum / neck_cnt as f32
+        } else {
+            0.48
+        };
+
         // Re-clamp blurred `wocan_512` strictly inside the submental safety band so blur never
         // leaks dark pixels onto white collars, clothes, mouth, hands, or upper jawline.
         let mut blurred = box_blur_gray_2d(&raw_yy, edge, 3);
-        for (w, &ys) in blurred.iter_mut().zip(yy_safety.iter()) {
-            let v = (*w * ys).clamp(0.0, 1.0);
-            *w = if v < 1e-4 { 0.0 } else { v };
+        for i in 0..n {
+            let p = i * 3;
+            let px_y = luma(cur_rgb[p], cur_rgb[p + 1], cur_rgb[p + 2]);
+            let headroom = smoothstep(0.14, 0.46, px_y)
+                * (0.55 + 0.45 * smoothstep(neck_ref_y * 0.70, neck_ref_y * 1.05, px_y));
+            let v = (blurred[i] * yy_safety[i] * headroom).clamp(0.0, 1.0);
+            blurred[i] = if v < 1e-4 { 0.0 } else { v };
         }
         Some(blurred)
     }

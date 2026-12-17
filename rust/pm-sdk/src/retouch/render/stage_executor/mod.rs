@@ -79,9 +79,9 @@ impl<'a> FrameExchange<'a> {
             access: std::cell::Cell::new(None),
             exec_pos,
             wave: self.schedule.wave_of_stage[id.index()],
-            upstream: feature_upstream_for_view_mode(
+            upstream: feature_upstream_for_view_mode_sub(
                 self.request.strengths,
-                self.sub.wocan_keep,
+                self.sub,
                 id.index(),
                 self.request.view,
                 true,

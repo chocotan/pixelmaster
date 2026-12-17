@@ -3,7 +3,7 @@
 //! Each DAG port depends strictly on:
 //! - source/proxy content identity + proxy dimensions
 //! - execution device, device generation, ORT runtime fingerprint, and EP policy of ONLY its own models
-//! - verified bindings (manifest ID, revision, graph + external weights SHA-256) of ONLY its own models
+//! - active model `FileStamp` digests (graph + declared external weights) of ONLY its own models
 //! - exact IEEE-754 / byte digests of its direct upstream ports
 //!
 //! Unrelated model changes or single-branch invalidations leave unaffected nodes cached in RAM
@@ -30,7 +30,7 @@ use std::{
     sync::{Arc, Mutex},
 };
 
-const NODE_KEY_MAGIC: &[u8] = b"pm-analysis-node-key-v1\0";
+const NODE_KEY_MAGIC: &[u8] = b"pm-analysis-node-key-v2\0";
 const NODE_BLOB_MAGIC: &[u8] = b"PMANOD01";
 const MAX_NODE_BLOB_BYTES: usize = 256 * 1024 * 1024;
 const MAX_FACES: usize = 256;
@@ -227,24 +227,18 @@ impl AnalysisNodeCache {
                 if let Some(record) = &binding.record {
                     let installed = binding.installed_path(models_dir).ok()?;
                     if let Some(path) = installed {
-                        // Cheap inode/mtime cached SHA check guards against on-disk tampering.
-                        let canonical = path.canonicalize().ok()?;
-                        let (sha, _) =
-                            crate::model_manifest::cached_or_compute_file_sha256(&canonical)
-                                .ok()?;
-                        if !record.artifact.matches_sha(&sha) {
-                            return None;
-                        }
-                        for (ext_name, ext_pin) in &record.artifact.external_data {
-                            let ext_canon = path.with_file_name(ext_name).canonicalize().ok()?;
-                            let (ext_sha, _) =
-                                crate::model_manifest::cached_or_compute_file_sha256(&ext_canon)
-                                    .ok()?;
-                            if !ext_pin.matches_sha(&ext_sha) {
-                                return None;
-                            }
-                        }
+                        let stamp = pm_cache::FileStamp::from_path(&path).ok()?;
                         h.update([1u8]);
+                        h.update(stamp.digest());
+                        h.update((record.artifact.external_data.len() as u32).to_le_bytes());
+                        for ext_name in record.artifact.external_data.keys() {
+                            let ext_stamp =
+                                pm_cache::FileStamp::from_path(&path.with_file_name(ext_name))
+                                    .ok()?;
+                            h.update((ext_name.len() as u64).to_le_bytes());
+                            h.update(ext_name.as_bytes());
+                            h.update(ext_stamp.digest());
+                        }
                         h.update(catalog.analysis_binding_digest(kind)?);
                         let policy = kind.cuda_policy();
                         let ep_policy = format!(

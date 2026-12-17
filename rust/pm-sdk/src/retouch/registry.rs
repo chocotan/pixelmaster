@@ -1,6 +1,6 @@
 use pm_ai::retouch_endpoint::RetouchPreset;
 
-pub(crate) const COUNT: usize = 57;
+pub(crate) const COUNT: usize = STAGE_SPEC_LIST.len();
 
 /// Semantic pixel-domain bitmask. Stages sharing any domain bit can touch the same pixels
 /// and MUST execute sequentially in `EXEC_ORDER` (cascading live output pixels).
@@ -83,6 +83,8 @@ macro_rules! define_stage_ids {
         #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
         pub(crate) enum StageId { $($name = $index),* }
         impl StageId {
+            pub(crate) const ALL: &'static [Self] = &[$(Self::$name),*];
+
             pub(crate) const fn component_id(self) -> &'static str {
                 match self { $(Self::$name => concat!("Retouch/", stringify!($name))),* }
             }
@@ -175,8 +177,14 @@ impl StageId {
     }
 
     /// Only these models consume native L1 crops on a downscaled preview.
+    #[inline]
     pub const fn supports_native_hd_roi(self) -> bool {
-        matches!(self, Self::Blemish | Self::BlemishMultiHead | Self::Quzhi | Self::Qyg | Self::Qsf)
+        self.spec().supports_native_hd_roi
+    }
+
+    #[inline]
+    pub const fn gpu512_eligible(self) -> bool {
+        self.spec().gpu512_eligible
     }
 
     #[inline]
@@ -215,6 +223,33 @@ pub(crate) struct WarmupPolicy {
     pub model_priority: Option<u8>,
 }
 
+impl WarmupPolicy {
+    pub const NONE: Self = Self {
+        prepare_priority: None,
+        model_priority: None,
+    };
+}
+
+/// Read-only capability descriptor for a registered retouch stage, suitable for
+/// downstream frontends without duplicating stage metadata tables.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RetouchStageCapability {
+    pub id: &'static str,
+    pub preset_key: &'static str,
+    pub requires_face: bool,
+    pub allow_gpu_fallback: bool,
+}
+
+/// Enumerate read-only capability descriptors for every registered retouch stage.
+pub fn all_stage_capabilities() -> impl Iterator<Item = RetouchStageCapability> {
+    STAGE_SPECS.iter().map(|spec| RetouchStageCapability {
+        id: spec.id.component_id(),
+        preset_key: spec.preset.key(),
+        requires_face: spec.requires_face,
+        allow_gpu_fallback: spec.allow_gpu_fallback,
+    })
+}
+
 /// Declarative specification for a single retouch stage (Single Source of Truth).
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct StageSpec {
@@ -225,6 +260,18 @@ pub(crate) struct StageSpec {
     pub gain: f32,
     /// True if stage output does NOT depend on face-local sculpting warps (faceSlim, eyeSize, etc.).
     pub non_face_geom: bool,
+    /// True if stage consumes native L1 HD crops on a downscaled preview.
+    pub supports_native_hd_roi: bool,
+    /// True if stage requires a detected face to produce meaningful ROIs/output.
+    pub requires_face: bool,
+    /// True if a native GPU shader path handles the control when the ONNX release is absent.
+    pub allow_gpu_fallback: bool,
+    /// True if stage can composite directly from 512x512 (or 256x256) `CachedFeatureDelta512` on GPU.
+    pub gpu512_eligible: bool,
+    /// Declarative preparation and model warmup priority.
+    pub warmup: WarmupPolicy,
+    /// Anatomical warp-zone footprint whose L1 pixels feed this stage.
+    pub warp_footprint: WarpZoneMask,
 }
 
 impl StageSpec {
@@ -263,29 +310,54 @@ impl StageSpec {
         StageCacheBoundary::OrderedUpstreamPixels
     }
 
+    #[inline]
     pub const fn warmup(self) -> WarmupPolicy {
-        let prepare_priority = match self.id {
-            StageId::Qsf => Some(0),
-            StageId::HairStrand => Some(1),
-            _ => None,
-        };
-        let model_priority = match self.id {
-            StageId::NeutralGray => Some(0),
-            StageId::BlemishMultiHead => Some(1),
-            StageId::Blemish => Some(2),
-            StageId::Textured => Some(3),
-            StageId::Qyg => Some(4),
-            StageId::Flw => Some(5),
-            _ => None,
-        };
-        WarmupPolicy { prepare_priority, model_priority }
+        self.warmup
+    }
+
+    const fn native_hd_roi(mut self) -> Self {
+        self.supports_native_hd_roi = true;
+        self
+    }
+
+    const fn with_requires_face(mut self, requires_face: bool) -> Self {
+        self.requires_face = requires_face;
+        self
+    }
+
+    const fn with_gpu_fallback(mut self) -> Self {
+        self.allow_gpu_fallback = true;
+        self
+    }
+
+    const fn disable_gpu512(mut self) -> Self {
+        self.gpu512_eligible = false;
+        self
+    }
+
+    const fn with_prepare_priority(mut self, priority: u8) -> Self {
+        self.warmup.prepare_priority = Some(priority);
+        self
+    }
+
+    const fn with_model_priority(mut self, priority: u8) -> Self {
+        self.warmup.model_priority = Some(priority);
+        self
+    }
+
+    const fn with_warp_footprint(mut self, footprint: WarpZoneMask) -> Self {
+        self.warp_footprint = footprint;
+        self
     }
 
     pub fn earlier_dependencies(self) -> impl Iterator<Item = StageId> {
-        EXEC_ORDER_IDS.into_iter().take_while(move |&id| id != self.id).filter(move |id| {
-            id.domains().intersects(self.domains)
-                && !(is_wrinkle_v2_stage(self.id.index()) && is_wrinkle_v2_stage(id.index()))
-        })
+        EXEC_ORDER_IDS
+            .into_iter()
+            .take(stage_exec_pos(self.id.index()))
+            .filter(move |id| {
+                id.domains().intersects(self.domains)
+                    && !(is_wrinkle_v2_stage(self.id.index()) && is_wrinkle_v2_stage(id.index()))
+            })
     }
 }
 
@@ -304,6 +376,35 @@ pub(crate) fn registered_model_warmup_stages() -> Vec<&'static StageSpec> {
     stages
 }
 
+// Canonical anatomical warp footprints referenced declaratively in `STAGE_SPECS`.
+// Skin, blemish, deoil, makeup, plump, and contour stages keep eye/mouth inner cores protected;
+// eye-only edits (`eyeSize`, `eyeWidth`, `eyeHeight`, `eyeTilt`, etc.) never perturb them.
+const FOOTPRINT_FACE_SKIN: WarpZoneMask = WarpZoneMask::GLOBAL_FRAME
+    .union(WarpZoneMask::LOWER_JAW_CHEEK)
+    .union(WarpZoneMask::NOSE)
+    .union(WarpZoneMask::MOUTH);
+// Hair tiles include the cheek silhouette and neckline; downstream hair stages depend on Qsf.
+const FOOTPRINT_HAIR: WarpZoneMask = WarpZoneMask::GLOBAL_FRAME
+    .union(WarpZoneMask::HAIR)
+    .union(WarpZoneMask::LOWER_JAW_CHEEK)
+    .union(WarpZoneMask::BODY);
+const FOOTPRINT_BODY: WarpZoneMask = WarpZoneMask::GLOBAL_FRAME.union(WarpZoneMask::BODY);
+const FOOTPRINT_EYE: WarpZoneMask = WarpZoneMask::GLOBAL_FRAME.union(WarpZoneMask::EYE);
+const FOOTPRINT_EYE_CHEEK: WarpZoneMask = WarpZoneMask::GLOBAL_FRAME
+    .union(WarpZoneMask::EYE)
+    .union(WarpZoneMask::LOWER_JAW_CHEEK);
+const FOOTPRINT_MOUTH: WarpZoneMask = WarpZoneMask::GLOBAL_FRAME.union(WarpZoneMask::MOUTH);
+const FOOTPRINT_MOUTH_CHEEK: WarpZoneMask = WarpZoneMask::GLOBAL_FRAME
+    .union(WarpZoneMask::MOUTH)
+    .union(WarpZoneMask::LOWER_JAW_CHEEK);
+const FOOTPRINT_NOSE_MOUTH_CHEEK: WarpZoneMask = WarpZoneMask::GLOBAL_FRAME
+    .union(WarpZoneMask::NOSE)
+    .union(WarpZoneMask::MOUTH)
+    .union(WarpZoneMask::LOWER_JAW_CHEEK);
+const FOOTPRINT_JAW_BODY: WarpZoneMask = WarpZoneMask::GLOBAL_FRAME
+    .union(WarpZoneMask::LOWER_JAW_CHEEK)
+    .union(WarpZoneMask::BODY);
+
 const fn tiled(
     id: StageId,
     preset: RetouchPreset,
@@ -317,6 +418,12 @@ const fn tiled(
         exec: ExecKind::TiledFullFrame { mask_slot },
         gain: 1.0,
         non_face_geom: false,
+        supports_native_hd_roi: false,
+        requires_face: true,
+        allow_gpu_fallback: false,
+        gpu512_eligible: false,
+        warmup: WarmupPolicy::NONE,
+        warp_footprint: FOOTPRINT_FACE_SKIN,
     }
 }
 
@@ -329,6 +436,14 @@ const fn roi_stage(
     normalize_multi_roi: bool,
     non_face_geom: bool,
 ) -> StageSpec {
+    let is_hair = domains.intersects(DomainMask::HAIR);
+    let warp_footprint = if is_hair {
+        FOOTPRINT_HAIR
+    } else if non_face_geom {
+        FOOTPRINT_BODY
+    } else {
+        FOOTPRINT_FACE_SKIN
+    };
     StageSpec {
         id,
         preset,
@@ -339,6 +454,12 @@ const fn roi_stage(
         },
         gain,
         non_face_geom,
+        supports_native_hd_roi: false,
+        requires_face: !non_face_geom && !is_hair,
+        allow_gpu_fallback: false,
+        gpu512_eligible: true,
+        warmup: WarmupPolicy::NONE,
+        warp_footprint,
     }
 }
 
@@ -347,66 +468,120 @@ use RetouchPreset as P;
 use SkinMaskSlot as M;
 use StageId as S;
 
-/// Authoritative specification table indexed by `StageId as usize`.
-pub(crate) const STAGE_SPECS: [StageSpec; COUNT] = [
-    roi_stage(S::Blemish, P::Blemish, D::FACE_SKIN, 1024, 1.00, false, false),
-    tiled(S::Textured, P::Textured, D::FACE_SKIN, M::FaceSkin),
-    tiled(S::NeutralGray, P::NeutralGray, D::FACE_SKIN, M::FaceSkin),
-    roi_stage(S::Flw, P::Flw, D::FACE_SKIN, 512, 1.00, false, false),
+/// Authoritative single-source specification list (derives `COUNT` and `STAGE_SPECS`).
+const STAGE_SPEC_LIST: &[StageSpec] = &[
+    roi_stage(S::Blemish, P::Blemish, D::FACE_SKIN, 1024, 1.00, false, false)
+        .native_hd_roi()
+        .with_model_priority(2),
+    tiled(S::Textured, P::Textured, D::FACE_SKIN, M::FaceSkin).with_model_priority(3),
+    tiled(S::NeutralGray, P::NeutralGray, D::FACE_SKIN, M::FaceSkin).with_model_priority(0),
+    roi_stage(S::Flw, P::Flw, D::FACE_SKIN, 512, 1.00, false, false)
+        .with_model_priority(5)
+        .with_warp_footprint(FOOTPRINT_NOSE_MOUTH_CHEEK),
     roi_stage(S::FaceSkinUnify, P::FaceSkinUnify, D::FACE_SKIN, 512, 1.00, false, false),
     roi_stage(S::BodyNeutralGray, P::BodyNeutralGray, D::BODY_SKIN, 512, 1.00, true, true),
-    roi_stage(S::EyeHxs, P::EyeHxs, D::EYE, 256, 1.00, false, false),
+    roi_stage(S::EyeHxs, P::EyeHxs, D::EYE, 256, 1.00, false, false)
+        .with_warp_footprint(FOOTPRINT_EYE),
     roi_stage(S::BodyBlemish, P::BodyBlemish, D::BODY_SKIN, 512, 1.00, true, true),
     roi_stage(S::BodyBlemishDeep, P::BodyBlemishDeep, D::BODY_SKIN, 512, 1.55, true, true),
-    roi_stage(S::Quzhi, P::Quzhi, D::FACE_SKIN, 768, 1.00, false, false),
+    roi_stage(S::Quzhi, P::Quzhi, D::FACE_SKIN, 768, 1.00, false, false)
+        .native_hd_roi()
+        .with_warp_footprint(FOOTPRINT_NOSE_MOUTH_CHEEK),
     roi_stage(S::Ttw, P::Ttw, D::FACE_SKIN, 512, 1.00, false, false),
-    roi_stage(S::Yzw, P::Yzw, D::FACE_SKIN, 512, 1.00, false, false),
-    roi_stage(S::Hyq, P::Hyq, D::FACE_SKIN, 512, 1.00, false, false),
-    roi_stage(S::Qyd, P::Qyd, D::FACE_SKIN, 512, 1.00, false, false),
-    roi_stage(S::Qwc, P::Qwc, D::FACE_SKIN, 512, 1.00, false, false),
-    roi_stage(S::Cw, P::Cw, D::FACE_SKIN, 512, 1.50, false, false),
-    roi_stage(S::Mow, P::Mow, D::FACE_SKIN, 512, 1.00, false, false),
-    roi_stage(S::Czw, P::Czw, D::FACE_SKIN, 512, 1.00, false, false),
-    roi_stage(S::Qhq, P::Qhq, D::FACE_SKIN, 512, 1.00, false, false),
-    roi_stage(S::Qhz, P::Qhz, D::FACE_SKIN, 512, 1.00, false, false),
-    roi_stage(S::Jw, P::Jw, D::BODY_SKIN, 512, 1.00, false, false),
-    roi_stage(S::Sxb, P::Sxb, D::FACE_SKIN.union(D::BODY_SKIN), 512, 1.20, false, false),
+    roi_stage(S::Yzw, P::Yzw, D::FACE_SKIN, 512, 1.00, false, false)
+        .with_warp_footprint(FOOTPRINT_EYE_CHEEK),
+    roi_stage(S::Hyq, P::Hyq, D::FACE_SKIN, 512, 1.00, false, false)
+        .with_gpu_fallback()
+        .with_warp_footprint(FOOTPRINT_EYE_CHEEK),
+    roi_stage(S::Qyd, P::Qyd, D::FACE_SKIN, 512, 1.00, false, false)
+        .with_warp_footprint(FOOTPRINT_EYE_CHEEK),
+    roi_stage(S::Qwc, P::Qwc, D::FACE_SKIN, 512, 1.00, false, false)
+        .with_warp_footprint(FOOTPRINT_EYE_CHEEK),
+    roi_stage(S::Cw, P::Cw, D::FACE_SKIN, 512, 1.50, false, false)
+        .with_warp_footprint(FOOTPRINT_MOUTH_CHEEK),
+    roi_stage(S::Mow, P::Mow, D::FACE_SKIN, 512, 1.00, false, false)
+        .with_warp_footprint(FOOTPRINT_MOUTH_CHEEK),
+    roi_stage(S::Czw, P::Czw, D::FACE_SKIN, 512, 1.00, false, false)
+        .with_warp_footprint(FOOTPRINT_MOUTH_CHEEK),
+    roi_stage(S::Qhq, P::Qhq, D::FACE_SKIN, 512, 1.00, false, false)
+        .with_warp_footprint(FOOTPRINT_MOUTH_CHEEK),
+    roi_stage(S::Qhz, P::Qhz, D::FACE_SKIN, 512, 1.00, false, false)
+        .with_warp_footprint(FOOTPRINT_MOUTH_CHEEK),
+    roi_stage(S::Jw, P::Jw, D::BODY_SKIN, 512, 1.00, false, false)
+        .with_warp_footprint(FOOTPRINT_JAW_BODY),
+    roi_stage(S::Sxb, P::Sxb, D::FACE_SKIN.union(D::BODY_SKIN), 512, 1.20, false, false)
+        .disable_gpu512(),
     roi_stage(S::Furu, P::Furu, D::BODY_SKIN, 256, 1.00, true, true),
     roi_stage(S::Wg, P::Wg, D::FACE_SKIN, 512, 1.00, false, false),
     roi_stage(S::Lk, P::Lk, D::FACE_SKIN, 512, 1.00, false, false),
-    roi_stage(S::Ycxc, P::Ycxc, D::TEETH, 512, 1.00, false, false),
-    roi_stage(S::Ycby, P::Ycby, D::TEETH, 512, 1.00, false, false),
-    roi_stage(S::Qsf, P::Qsf, D::HAIR, 512, 1.00, false, false),
+    roi_stage(S::Ycxc, P::Ycxc, D::TEETH, 512, 1.00, false, false)
+        .with_warp_footprint(FOOTPRINT_MOUTH),
+    roi_stage(S::Ycby, P::Ycby, D::TEETH, 512, 1.00, false, false)
+        .with_warp_footprint(FOOTPRINT_MOUTH),
+    roi_stage(S::Qsf, P::Qsf, D::HAIR, 512, 1.00, false, false)
+        .native_hd_roi()
+        .with_requires_face(true)
+        .with_prepare_priority(0),
     roi_stage(S::HairSmooth, P::HairSmooth, D::HAIR, 512, 1.00, false, false),
     roi_stage(S::HairGloss, P::HairGloss, D::HAIR, 512, 1.00, false, false),
     roi_stage(S::HairGray, P::HairGray, D::HAIR, 512, 1.00, false, false),
     roi_stage(S::HairPart, P::HairPart, D::HAIR, 512, 1.00, false, false),
-    roi_stage(S::HairStrand, P::Qsf, D::HAIR, 512, 1.00, false, false),
+    roi_stage(S::HairStrand, P::Qsf, D::HAIR, 512, 1.00, false, false).with_prepare_priority(1),
     roi_stage(S::HairColPos, P::HairColPos, D::HAIR, 512, 1.00, false, false),
     roi_stage(S::HairColNeg, P::HairColNeg, D::HAIR, 512, 1.00, false, false),
     roi_stage(S::ClothesDetail, P::ClothesDetail, D::CLOTHES, 512, 1.00, false, true),
     roi_stage(S::ClothesCoarse, P::ClothesCoarse, D::CLOTHES, 512, 1.00, false, true),
-    roi_stage(S::Qyg, P::Qyg, D::FACE_SKIN, 512, 1.00, false, false),
+    roi_stage(S::Qyg, P::Qyg, D::FACE_SKIN, 512, 1.00, false, false)
+        .native_hd_roi()
+        .with_gpu_fallback()
+        .with_model_priority(4),
     roi_stage(S::HandVeins, P::HandVeins, D::BODY_SKIN, 512, 1.00, true, true),
     roi_stage(S::HandNeutral, P::HandNeutral, D::BODY_SKIN, 512, 1.00, true, true),
     roi_stage(S::Bbw, P::Bbw, D::FACE_SKIN, 512, 1.00, false, false),
-    roi_stage(S::Ljw, P::Ljw, D::FACE_SKIN, 512, 1.00, false, false),
-    roi_stage(S::Zzw, P::Zzw, D::FACE_SKIN, 512, 1.00, false, false),
-    roi_stage(S::Yjfg, P::Yjfg, D::FACE_SKIN.union(D::EYE), 512, 1.00, false, false),
-    roi_stage(S::Sypt, P::Sypt, D::FACE_SKIN.union(D::EYE), 512, 1.00, false, false),
-    roi_stage(S::BlemishMultiHead, P::BlemishMultiHead, D::FACE_SKIN, 512, 1.00, false, false),
-    roi_stage(S::EyeWhiten, P::EyeWhiten, D::EYE, 256, 1.00, false, false),
-    roi_stage(S::BodySkinUnify, P::BodySkinUnify, D::BODY_SKIN, 512, 1.00, true, true),
+    roi_stage(S::Ljw, P::Ljw, D::FACE_SKIN, 512, 1.00, false, false)
+        .with_warp_footprint(FOOTPRINT_EYE_CHEEK),
+    roi_stage(S::Zzw, P::Zzw, D::FACE_SKIN, 512, 1.00, false, false)
+        .with_warp_footprint(FOOTPRINT_EYE_CHEEK),
+    roi_stage(S::Yjfg, P::Yjfg, D::FACE_SKIN.union(D::EYE), 512, 1.00, false, false)
+        .disable_gpu512()
+        .with_warp_footprint(FOOTPRINT_EYE_CHEEK),
+    roi_stage(S::Sypt, P::Sypt, D::FACE_SKIN.union(D::EYE), 512, 1.00, false, false)
+        .with_warp_footprint(FOOTPRINT_EYE_CHEEK),
+    roi_stage(S::BlemishMultiHead, P::BlemishMultiHead, D::FACE_SKIN, 512, 1.00, false, false)
+        .native_hd_roi()
+        .with_model_priority(1),
+    roi_stage(S::EyeWhiten, P::EyeWhiten, D::EYE, 256, 1.00, false, false)
+        .with_gpu_fallback()
+        .with_warp_footprint(FOOTPRINT_EYE),
+    roi_stage(S::BodySkinUnify, P::BodySkinUnify, D::BODY_SKIN, 512, 1.00, true, true)
+        .with_gpu_fallback(),
     roi_stage(S::FootVeins, P::FootVeins, D::BODY_SKIN, 512, 1.00, true, true),
     roi_stage(S::StretchMarks, P::StretchMarks, D::BODY_SKIN, 512, 1.00, true, true),
-    roi_stage(S::ToothRepair, P::ToothRepair, D::TEETH, 512, 1.00, false, false),
-    roi_stage(S::EyelidGen, P::EyelidGen, D::EYE, 256, 1.00, false, false),
+    roi_stage(S::ToothRepair, P::ToothRepair, D::TEETH, 512, 1.00, false, false)
+        .with_warp_footprint(FOOTPRINT_MOUTH),
+    roi_stage(S::EyelidGen, P::EyelidGen, D::EYE, 256, 1.00, false, false)
+        .disable_gpu512()
+        .with_warp_footprint(FOOTPRINT_EYE),
     roi_stage(S::MakeupRemoval, P::MakeupRemoval, D::FACE_SKIN, 512, 1.00, false, false),
-    roi_stage(S::ClavicleEnhance, P::ClavicleEnhance, D::BODY_SKIN, 512, 1.00, false, false),
+    roi_stage(S::ClavicleEnhance, P::ClavicleEnhance, D::BODY_SKIN, 512, 1.00, false, false)
+        .with_warp_footprint(FOOTPRINT_BODY),
     roi_stage(S::Plump, P::Plump, D::FACE_SKIN, 512, 1.00, false, false),
-    roi_stage(S::JawlineEnhance, P::JawlineEnhance, D::FACE_SKIN.union(D::BODY_SKIN), 512, 1.00, false, false),
-    roi_stage(S::TattooRemove, P::TattooRemove, D::BODY_SKIN, 512, 1.00, true, true),
+    roi_stage(S::JawlineEnhance, P::JawlineEnhance, D::FACE_SKIN.union(D::BODY_SKIN), 512, 1.00, false, false)
+        .with_warp_footprint(FOOTPRINT_JAW_BODY),
+    roi_stage(S::TattooRemove, P::TattooRemove, D::BODY_SKIN, 512, 1.00, true, true)
+        .disable_gpu512(),
 ];
+
+/// Authoritative fixed-size specification table indexed by `StageId as usize`.
+pub(crate) const STAGE_SPECS: [StageSpec; COUNT] = {
+    let mut out = [STAGE_SPEC_LIST[0]; COUNT];
+    let mut i = 0;
+    while i < COUNT {
+        out[i] = STAGE_SPEC_LIST[i];
+        i += 1;
+    }
+    out
+};
 
 /// Canonical anatomical execution order across all registered stages:
 ///   1. Facial blemishes/spots -> beard -> under-eye -> wrinkles -> deoil (BEFORE smoothing!)
@@ -498,11 +673,53 @@ pub(crate) const EXEC_ORDER: [usize; COUNT] = {
     out
 };
 
-/// Return the 0-based execution rank of `id` in `EXEC_ORDER_IDS`.
+/// Compile-time O(1) inverse of `EXEC_ORDER`: maps `stage_idx` -> 0-based execution rank.
+pub(crate) const EXEC_ORDER_RANK: [usize; COUNT] = {
+    let mut rank = [COUNT; COUNT];
+    let mut pos = 0;
+    while pos < COUNT {
+        let stage = EXEC_ORDER[pos];
+        assert!(stage < COUNT, "EXEC_ORDER contains out-of-range stage index");
+        assert!(rank[stage] == COUNT, "EXEC_ORDER contains duplicate stage index");
+        rank[stage] = pos;
+        pos += 1;
+    }
+    rank
+};
+
+const _: () = {
+    assert!(STAGE_SPECS.len() == COUNT, "STAGE_SPECS length must match COUNT");
+    assert!(StageId::ALL.len() == COUNT, "StageId::ALL length must match COUNT");
+    assert!(EXEC_ORDER_IDS.len() == COUNT, "EXEC_ORDER_IDS length must match COUNT");
+    let mut i = 0;
+    while i < COUNT {
+        assert!(
+            StageId::ALL[i].index() == i,
+            "StageId discriminants must be densely numbered 0..COUNT"
+        );
+        assert!(
+            STAGE_SPECS[i].id.index() == i,
+            "STAGE_SPECS must be densely ordered by StageId discriminant"
+        );
+        let rank = EXEC_ORDER_RANK[i];
+        assert!(rank < COUNT, "every registered stage must appear in EXEC_ORDER_IDS");
+        assert!(
+            EXEC_ORDER[rank] == i,
+            "EXEC_ORDER_RANK must be the exact inverse of EXEC_ORDER"
+        );
+        i += 1;
+    }
+};
+
+/// Return the 0-based execution rank of `stage` in `EXEC_ORDER_IDS` in O(1) time.
 #[cfg_attr(not(test), allow(dead_code))]
 #[inline]
-pub(crate) fn stage_exec_pos(stage: usize) -> usize {
-    EXEC_ORDER.iter().position(|&s| s == stage).unwrap_or(COUNT)
+pub(crate) const fn stage_exec_pos(stage: usize) -> usize {
+    if stage < COUNT {
+        EXEC_ORDER_RANK[stage]
+    } else {
+        COUNT
+    }
 }
 
 #[inline]
@@ -529,49 +746,11 @@ pub(crate) fn is_non_face_feature_stage(stage: usize) -> bool {
 
 /// Anatomical warp-zone footprint whose L1 pixels feed `stage`. Any L1 edit outside this mask
 /// keeps the stage's canonical input/ROI/mask pixels invariant so ORT does not need to re-run.
+#[inline]
 pub(crate) fn stage_warp_footprint(stage: usize) -> WarpZoneMask {
-    let Some(id) = StageId::from_index(stage) else {
-        return WarpZoneMask::ALL;
-    };
-    // Hair tiles include the cheek silhouette and neckline. Downstream hair
-    // stages also depend on Qsf's correction in this coordinate system.
-    if id.domains().intersects(DomainMask::HAIR) {
-        return WarpZoneMask::GLOBAL_FRAME
-            .union(WarpZoneMask::HAIR)
-            .union(WarpZoneMask::LOWER_JAW_CHEEK)
-            .union(WarpZoneMask::BODY);
-    }
-    if id.spec().non_face_geom {
-        return WarpZoneMask::GLOBAL_FRAME.union(WarpZoneMask::BODY);
-    }
-    match id {
-        S::EyeHxs | S::EyeWhiten | S::EyelidGen => {
-            WarpZoneMask::GLOBAL_FRAME.union(WarpZoneMask::EYE)
-        }
-        S::Yjfg | S::Sypt | S::Hyq | S::Qyd | S::Qwc | S::Yzw | S::Ljw | S::Zzw => {
-            WarpZoneMask::GLOBAL_FRAME
-                .union(WarpZoneMask::EYE)
-                .union(WarpZoneMask::LOWER_JAW_CHEEK)
-        }
-        S::ToothRepair | S::Ycxc | S::Ycby => WarpZoneMask::GLOBAL_FRAME.union(WarpZoneMask::MOUTH),
-        S::Cw | S::Mow | S::Czw | S::Qhq | S::Qhz => WarpZoneMask::GLOBAL_FRAME
-            .union(WarpZoneMask::MOUTH)
-            .union(WarpZoneMask::LOWER_JAW_CHEEK),
-        S::Flw | S::Quzhi => WarpZoneMask::GLOBAL_FRAME
-            .union(WarpZoneMask::NOSE)
-            .union(WarpZoneMask::MOUTH)
-            .union(WarpZoneMask::LOWER_JAW_CHEEK),
-        S::ClavicleEnhance => WarpZoneMask::GLOBAL_FRAME.union(WarpZoneMask::BODY),
-        S::Jw | S::JawlineEnhance => WarpZoneMask::GLOBAL_FRAME
-            .union(WarpZoneMask::LOWER_JAW_CHEEK)
-            .union(WarpZoneMask::BODY),
-        // Skin, blemish, deoil, makeup, plump, contour stages keep eye/mouth inner cores protected;
-        // eye-only edits (`eyeSize`, `eyeWidth`, `eyeHeight`, `eyeTilt`, etc.) never perturb them.
-        _ => WarpZoneMask::GLOBAL_FRAME
-            .union(WarpZoneMask::LOWER_JAW_CHEEK)
-            .union(WarpZoneMask::NOSE)
-            .union(WarpZoneMask::MOUTH),
-    }
+    StageId::from_index(stage)
+        .map(|id| id.spec().warp_footprint)
+        .unwrap_or(WarpZoneMask::ALL)
 }
 
 /// Consolidate active `EXEC_ORDER` stages into sequential waves whose members are mutually

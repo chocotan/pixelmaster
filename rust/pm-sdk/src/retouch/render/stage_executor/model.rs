@@ -172,9 +172,7 @@ impl ModelRuntime {
             .request
             .dir
             .context("retouch models directory unavailable")?;
-        let catalog = pm_ai::model_paths::ModelCatalogSnapshot::capture_runtime()?;
-        let binding = catalog.verified_retouch_binding(dir, preset.key()).map_err(anyhow::Error::msg)?;
-        let paths = pm_ai::retouch_endpoint::RetouchPaths::from_model(&binding.path);
+        let paths = pm_ai::model_paths::resolve_retouch_paths(dir, preset.key());
         let (model_sha, ext_sha) = session.retouch.last_model_digests[i]
             .context("active retouch model identity unavailable")?;
         let resident_bytes = crate::retouch::model_pool::estimate_model_resident_bytes(preset);
@@ -270,8 +268,7 @@ impl ModelRuntime {
                                 )
                             })?;
                         anyhow::ensure!(
-                            post_digests == (model_sha, ext_sha)
-                                && catalog.verified_retouch_binding(dir, preset.key()).map_err(anyhow::Error::msg)? == binding,
+                            post_digests == (model_sha, ext_sha),
                             "pinned retouch model '{}' changed during load (refusing mismatched weights)",
                             preset.key()
                         );

@@ -9,6 +9,7 @@ mod mask_cache;
 pub(super) use flyaway::refine_flyaways;
 pub(crate) mod preprocess;
 mod rois;
+mod source_crop;
 #[cfg(test)]
 mod tests;
 
@@ -16,6 +17,8 @@ pub(super) use delta::{
     can_use_gpu512_for_stage, gpu512_deltas, sparse_deltas, sparse_deltas_from_cached,
     wrinkle_roi_key, wrinkle_stage_prefix_hash, CachedFeatureDelta512,
 };
+#[allow(unused_imports)]
+pub(super) use source_crop::{compose_hd_running_roi, resize_base_roi, resized_source_for_stage};
 use crate::retouch::makeup_protect::build_makeup_protect_proxy;
 use crate::retouch::registry::{is_tiled_stage, StageId};
 
@@ -53,6 +56,8 @@ pub(in crate::retouch) enum MaskMode {
     HairPersonHalo,
     UpperEyelidOnly,
     EyeSclera,
+    EyelidCrease,
+    BodySkinFillInkHoles,
 }
 
 impl MaskMode {
@@ -67,6 +72,8 @@ impl MaskMode {
             Self::HairPersonHalo => (8, 1),
             Self::UpperEyelidOnly => (6, 0),
             Self::EyeSclera => (7, 1),
+            Self::EyelidCrease => (9, 1),
+            Self::BodySkinFillInkHoles => (10, 1),
         }
     }
 }
@@ -124,9 +131,11 @@ pub(crate) struct Context {
     clavicles: std::sync::OnceLock<Vec<Roi>>,
     bodies: Vec<Roi>,
     body_blemish_rois: std::sync::OnceLock<Vec<Roi>>,
+    tattoo_bodies: std::sync::OnceLock<Vec<Roi>>,
     upper_bodies: std::sync::OnceLock<Vec<Roi>>,
     hands: std::sync::OnceLock<Vec<Roi>>,
     eyes: Vec<Roi>,
+    eyelid_eyes: std::sync::OnceLock<Vec<Roi>>,
     eye_hxs_rois: std::sync::OnceLock<Vec<Roi>>,
     hairs: Vec<Roi>,
     hair_parts: std::sync::OnceLock<Vec<Roi>>,
@@ -201,9 +210,11 @@ impl Context {
             clavicles: std::sync::OnceLock::new(),
             bodies: vec![],
             body_blemish_rois: std::sync::OnceLock::new(),
+            tattoo_bodies: std::sync::OnceLock::new(),
             upper_bodies: std::sync::OnceLock::new(),
             hands: std::sync::OnceLock::new(),
             eyes: vec![],
+            eyelid_eyes: std::sync::OnceLock::new(),
             eye_hxs_rois: std::sync::OnceLock::new(),
             hairs: vec![],
             hair_parts: std::sync::OnceLock::new(),

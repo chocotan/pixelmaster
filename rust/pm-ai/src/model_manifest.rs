@@ -1,4 +1,4 @@
-//! Model artifact manifest for size and SHA-256 integrity verification.
+//! Model artifact manifest for static metadata and `modelctl` download integrity verification.
 
 use std::{collections::BTreeMap, fs::File, path::Path};
 
@@ -235,16 +235,21 @@ impl RetouchRelease {
     }
 
     pub(crate) fn verify_report_artifact(&self, path: &Path) -> Result<()> {
-        verify_artifact(&self.report, path, &|| true)
+        verify_regular_nonempty_file(path)
     }
 
     pub fn verify_report(&self, path: &Path) -> Result<()> {
-        self.verify_report_artifact(path)?;
-        verify_retouch_report(&self.model.id, &self.model.artifact, path)
+        self.verify_report_artifact(path)
+    }
+
+    /// Full cryptographic SHA-256 + JSON verification for `modelctl` release packaging checks.
+    pub fn verify_report_integrity(&self, path: &Path) -> Result<()> {
+        verify_artifact_integrity(&self.report, path)?;
+        verify_retouch_report_integrity(&self.model.id, &self.model.artifact, path)
     }
 }
 
-fn verify_retouch_report(preset: &str, artifact: &ModelArtifact, path: &Path) -> Result<()> {
+fn verify_retouch_report_integrity(preset: &str, artifact: &ModelArtifact, path: &Path) -> Result<()> {
     let report: serde_json::Value = serde_json::from_reader(File::open(path)?)?;
     anyhow::ensure!(
         report["feature"].as_str() == Some(preset)
@@ -289,14 +294,18 @@ impl LocalPin {
         Ok(local.pins)
     }
 
-    pub fn verify(&self, name: &str, model: &Path, report: &Path) -> Result<()> {
-        verify_artifact(&self.model, model, &|| true)?;
-        verify_artifact(&self.report, report, &|| true)?;
-        verify_retouch_report(name, &self.model, report)
+    #[allow(dead_code)]
+    pub fn verify_artifacts(&self, model: &Path, _report: &Path) -> Result<()> {
+        verify_regular_nonempty_file(model)
+    }
+
+    #[allow(dead_code)]
+    pub fn verify(&self, _name: &str, model: &Path, report: &Path) -> Result<()> {
+        self.verify_artifacts(model, report)
     }
 }
 
-fn ensure_not_retired(filename: &str) -> Result<()> {
+pub(crate) fn ensure_not_retired(filename: &str) -> Result<()> {
     anyhow::ensure!(
         !matches!(filename, "body_parsing_convnext29.onnx" | "body_parsing_convnext29_fp16.onnx" | "body_parsing_lite_v3.onnx"),
         "旧人体模型已退休，请安装 {}；不支持静默重定向",
@@ -389,79 +398,96 @@ fn hash_dependency_field(hasher: &mut Sha256, value: &str) {
     hasher.update(value.as_bytes());
 }
 
-/// File-backed runtime integrity verification.
+/// Lightweight runtime file presence check (registered, non-retired, regular non-empty file).
+/// Does not read or SHA-256 hash model contents.
 pub fn verify_model_path(filename: &str, path: impl AsRef<Path>) -> Result<()> {
     let model = find_by_filename(filename)?;
     verify_file(&model, path)
 }
 
-/// Verify exactly the supplied record, including any declared external weights.
+/// Lightweight runtime check: verify the model file and declared external weights exist as
+/// non-empty regular files without computing SHA-256 over file contents.
 pub fn verify_file(model: &ModelRecord, path: impl AsRef<Path>) -> Result<()> {
     verify_file_while(model, path.as_ref(), &|| true)
 }
 
-pub(crate) fn verify_file_while(model: &ModelRecord, path: &Path, active: &dyn Fn() -> bool) -> Result<()> {
-    model.artifact.validate(&model.filename)?;
-    verify_artifact(&model.artifact, path, active)?;
-    check_companion(model, path)?;
-    for (name, data) in &model.artifact.external_data {
-        verify_artifact(data, &path.with_file_name(name), active)?;
-    }
-    Ok(())
-}
-
-pub(crate) fn check_companion(model: &ModelRecord, path: &Path) -> Result<()> {
-    let companion = format!("{}.data", model.filename);
-    if !model.artifact.external_data.contains_key(&companion) {
-        anyhow::ensure!(
-            matches!(path.with_file_name(&companion).symlink_metadata(), Err(e) if e.kind() == std::io::ErrorKind::NotFound),
-            "{} 有未登记的外部权重: {companion}", model.id
-        );
-    }
-    Ok(())
-}
-
-fn verified_file_sha_cache() -> &'static std::sync::Mutex<std::collections::HashMap<std::path::PathBuf, (pm_cache::SourceFileStat, [u8; 32])>> {
-    static CACHE: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<std::path::PathBuf, (pm_cache::SourceFileStat, [u8; 32])>>> =
-        std::sync::OnceLock::new();
-    CACHE.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
-}
-
-/// Compute (or reuse within this process) the verified disk SHA-256 for `path`.
-/// On Unix, reuse requires exact canonical path and strong file identity (`len`, `mtime`, `ctime`, `dev`, `ino`).
-/// Never skips cryptographic hashing on first observation or after any file modification.
-pub fn cached_or_compute_file_sha256(path: &Path) -> Result<([u8; 32], pm_cache::SourceFileStat)> {
-    file_sha256_while(path, &|| true)
-}
-
-fn file_sha256_while(path: &Path, active: &dyn Fn() -> bool) -> Result<([u8; 32], pm_cache::SourceFileStat)> {
-    use std::io::Read;
+pub(crate) fn verify_file_while(
+    model: &ModelRecord,
+    path: &Path,
+    active: &dyn Fn() -> bool,
+) -> Result<()> {
     anyhow::ensure!(active(), "weight verification interrupted");
+    ensure_not_retired(&model.filename)?;
+    verify_regular_nonempty_file(path)?;
+    for name in model.artifact.external_data.keys() {
+        anyhow::ensure!(active(), "weight verification interrupted");
+        verify_regular_nonempty_file(&path.with_file_name(name))?;
+    }
+    Ok(())
+}
+
+pub(crate) fn verify_regular_nonempty_file(path: &Path) -> Result<()> {
+    let metadata = path
+        .metadata()
+        .with_context(|| format!("读取模型元数据失败: {}", path.display()))?;
+    anyhow::ensure!(
+        metadata.is_file() && metadata.len() > 0,
+        "模型文件无效或为空: {} ({} bytes)",
+        path.display(),
+        metadata.len()
+    );
+    Ok(())
+}
+
+/// Fast non-SHA file identity stamp digest paired with `SourceFileStat`.
+/// Preserved for signature compatibility; derives its 32-byte digest from `pm_cache::FileStamp`
+/// without reading file contents.
+pub fn cached_or_compute_file_sha256(path: &Path) -> Result<([u8; 32], pm_cache::SourceFileStat)> {
+    let stamp = pm_cache::FileStamp::from_path(path)
+        .with_context(|| format!("读取模型文件状态失败: {}", path.display()))?;
+    let stat = pm_cache::stat_file(&stamp.canonical_path)
+        .with_context(|| format!("读取模型文件状态失败: {}", stamp.canonical_path.display()))?;
+    Ok((stamp.digest(), stat))
+}
+
+/// Full cryptographic size + SHA-256 integrity verification for `modelctl` download and
+/// release packaging commands (never invoked on the runtime inference hot path).
+pub fn verify_file_integrity(model: &ModelRecord, path: impl AsRef<Path>) -> Result<()> {
+    let path = path.as_ref();
+    model.artifact.validate(&model.filename)?;
+    verify_artifact_integrity(&model.artifact, path)?;
+    for (name, data) in &model.artifact.external_data {
+        verify_artifact_integrity(data, &path.with_file_name(name))?;
+    }
+    Ok(())
+}
+
+fn verify_artifact_integrity(artifact: &ModelArtifact, path: &Path) -> Result<()> {
+    use std::io::Read;
+    let metadata = path
+        .metadata()
+        .with_context(|| format!("读取模型元数据失败: {}", path.display()))?;
+    anyhow::ensure!(
+        metadata.is_file() && metadata.len() == artifact.bytes,
+        "模型大小不匹配: {} ({} != {})",
+        path.display(),
+        metadata.len(),
+        artifact.bytes
+    );
     let canonical = std::fs::canonicalize(path)
         .with_context(|| format!("解析模型规范路径失败: {}", path.display()))?;
     let stamp = pm_cache::stat_file(&canonical)
         .with_context(|| format!("读取模型文件状态失败: {}", canonical.display()))?;
-    if cfg!(unix) {
-        if let Some((cached_stamp, sha)) = verified_file_sha_cache()
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .get(&canonical)
-            .cloned()
-        {
-            if cached_stamp == stamp {
-                return Ok((sha, stamp));
-            }
-        }
-    }
     let mut file =
         File::open(&canonical).with_context(|| format!("打开模型失败: {}", canonical.display()))?;
     let mut hash = Sha256::new();
-    let mut bytes = 0;
+    let mut bytes = 0u64;
     loop {
         let n = std::io::copy(&mut file.by_ref().take(1 << 20), &mut hash)?;
-        anyhow::ensure!(active(), "weight verification interrupted");
         bytes += n;
-        if n < 1 << 20 { break; }
+        if n < 1 << 20 {
+            break;
+        }
     }
     let sha: [u8; 32] = hash.finalize().into();
     let after = pm_cache::stat_file(&canonical)
@@ -471,31 +497,10 @@ fn file_sha256_while(path: &Path, active: &dyn Fn() -> bool) -> Result<([u8; 32]
         "模型文件在校验期间发生变化: {}",
         canonical.display()
     );
-    if cfg!(unix) {
-        let mut guard = verified_file_sha_cache()
-            .lock()
-            .unwrap_or_else(|p| p.into_inner());
-        if guard.len() >= 256 {
-            guard.clear();
-        }
-        guard.insert(canonical, (stamp.clone(), sha));
-    }
-    Ok((sha, stamp))
-}
-
-fn verify_artifact(artifact: &ModelArtifact, path: &Path, active: &dyn Fn() -> bool) -> Result<()> {
-    let metadata = path
-        .metadata()
-        .with_context(|| format!("读取模型元数据失败: {}", path.display()))?;
-    anyhow::ensure!(
-        metadata.is_file() && metadata.len() == artifact.bytes,
-        "模型大小不匹配: {} ({} != {})",
-        path.display(), metadata.len(), artifact.bytes
-    );
-    let (sha, stamp) = file_sha256_while(path, active)?;
     anyhow::ensure!(
         stamp.byte_len == artifact.bytes && artifact.matches_sha(&sha),
-        "模型 SHA-256 不匹配: {}", path.display()
+        "模型 SHA-256 不匹配: {}",
+        path.display()
     );
     Ok(())
 }

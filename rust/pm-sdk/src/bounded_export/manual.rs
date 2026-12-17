@@ -1,6 +1,8 @@
 //! Sequential full-image manual semantics over bounded sealed SDR windows.
 use super::*;
-use native::{ExportRgbaRaster, ExportRgbaRead};
+use native::ExportRgbaRaster;
+#[cfg(test)]
+use native::ExportRgbaRead;
 use pm_engine::backend::raw_owned::RawHostBudget;
 use sampling::Samples;
 

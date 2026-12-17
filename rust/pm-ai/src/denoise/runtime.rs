@@ -136,25 +136,20 @@ impl RawNindIdentity {
     pub fn runtime_library_verified(&self) -> bool {
         self.runtime_library_verified
     }
-    /// Hash the verified live library for a caller's typed resident producer key.
+    /// Derive a stable 32-byte identity digest for the verified live library from
+    /// its `pm_cache::FileStamp` without reading the entire shared library body.
     pub fn runtime_library_sha256(&self) -> Result<[u8; 32]> {
-        use sha2::{Digest, Sha256};
-        use std::io::Read;
         anyhow::ensure!(
             self.runtime_library_verified,
             "actual ORT library is not verified"
         );
-        let mut file = std::fs::File::open(&self.runtime_library)?;
-        let mut hash = Sha256::new();
-        let mut buffer = vec![0u8; 1024 * 1024];
-        loop {
-            let count = file.read(&mut buffer)?;
-            if count == 0 {
-                break;
-            }
-            hash.update(&buffer[..count]);
-        }
-        Ok(hash.finalize().into())
+        let stamp = pm_cache::FileStamp::from_path(&self.runtime_library).with_context(|| {
+            format!(
+                "stat verified ORT library {}",
+                self.runtime_library.display()
+            )
+        })?;
+        Ok(stamp.digest())
     }
     pub fn runtime_version(&self) -> Option<&str> {
         self.runtime_version.as_deref()

@@ -1,13 +1,10 @@
 //! ONNX artifact sources, independent of execution providers and device residency.
 //!
-//! Files and immutable memory use the same content identity when their graph and
-//! declared external initializer bytes match. Callers must declare every external
-//! ONNX `location` to obtain a complete identity; this module does not parse ONNX.
-//! File loading retains ORT's model-relative external lookup for compatibility.
-//! Memory loading never retries as a file, but is not a filesystem sandbox: ORT
-//! may attempt to resolve undeclared locations. NativePhotoAnalyzer's injected
-//! analysis provider uses this source contract; standalone model constructors
-//! using `session::pm_session*` still load directly.
+//! File-backed sources derive their identity from `pm_cache::FileStamp` without reading
+//! the entire `.onnx` body into Rust memory or SHA-256 hashing disk files, and commit
+//! directly via `SessionBuilder::commit_from_file`. Memory-backed sources hash their
+//! in-memory bytes cleanly. Callers must declare external ONNX `location` names as
+//! normalized relative paths; symlinks escaping the model parent directory are rejected.
 
 use anyhow::{ensure, Context, Result};
 use ort::session::{builder::SessionBuilder, Session};
@@ -15,7 +12,6 @@ use sha2::{Digest, Sha256};
 use std::borrow::Cow;
 use std::collections::HashSet;
 use std::fs::File;
-use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -79,7 +75,7 @@ pub struct ExternalInitializerIdentity {
     pub sha256: [u8; 32],
 }
 
-/// Actual graph/weight digests; provider and allocation/residency are separate axes.
+/// Graph/weight identity digests; provider and allocation/residency are separate axes.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ModelSourceIdentity {
     pub graph_sha256: [u8; 32],
@@ -88,7 +84,7 @@ pub struct ModelSourceIdentity {
 }
 
 impl ModelSourceIdentity {
-    /// Stable content key including all explicitly supplied external initializer files.
+    /// Stable identity key including all explicitly supplied external initializer entries.
     pub fn sha256(&self) -> [u8; 32] {
         let mut hash = Sha256::new();
         hash.update(b"pm-ai-model-source-v1\0");
@@ -102,7 +98,7 @@ impl ModelSourceIdentity {
     }
 }
 
-/// A verified source snapshot. Recreate after changing a file; stale sources fail load.
+/// A validated source snapshot. Recreate after changing a file; stale sources fail load.
 /// The supplied builder owns EP, precision, threading and optimization policy.
 /// This service never selects a provider or retries a failed load on another provider.
 pub struct ModelLoader {
@@ -127,11 +123,23 @@ impl ModelLoader {
             .external_initializers
             .sort_by(|a, b| a.name.cmp(&b.name));
         let (graph_sha256, graph_file) = verify_data(&source.graph)?;
+        let model_parent = graph_file
+            .as_ref()
+            .and_then(|g| g.stamp.canonical_path.parent())
+            .map(Path::to_path_buf);
         let mut external_files = Vec::new();
         let mut external_initializers = Vec::new();
         for external in &source.external_initializers {
             let (sha256, file) = verify_data(&external.data)
                 .with_context(|| format!("external initializer {}", external.name))?;
+            if let (Some(parent), Some(ext_digest)) = (&model_parent, &file) {
+                ensure!(
+                    ext_digest.stamp.canonical_path.starts_with(parent),
+                    "external initializer {} escapes model directory {}",
+                    external.name,
+                    parent.display()
+                );
+            }
             external_files.push(file);
             external_initializers.push(ExternalInitializerIdentity {
                 name: external.name.clone(),
@@ -161,7 +169,7 @@ impl ModelLoader {
         Self {
             source: ModelSource::file(path),
             identity: ModelSourceIdentity {
-                graph_sha256: digest.sha256,
+                graph_sha256: digest.digest,
                 external_initializers: Vec::new(),
             },
             graph_file: Some(digest.clone()),
@@ -169,14 +177,63 @@ impl ModelLoader {
         }
     }
 
+    pub(crate) fn from_verified_file_with_external(
+        path: &Path,
+        digest: &VerifiedFileDigest,
+        external: Option<(&Path, &VerifiedFileDigest)>,
+    ) -> Result<Self> {
+        let mut loader = Self::from_verified_file(path, digest);
+        if let Some((ext_path, ext_digest)) = external {
+            let ext_name = ext_path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .with_context(|| {
+                    format!(
+                        "external initializer filename is not valid UTF-8: {}",
+                        ext_path.display()
+                    )
+                })?
+                .to_owned();
+            validate_external_name(&ext_name)?;
+            loader.source.external_initializers.push(ExternalInitializer {
+                name: ext_name.clone(),
+                data: ModelData::File(ext_path.to_path_buf()),
+            });
+            loader
+                .identity
+                .external_initializers
+                .push(ExternalInitializerIdentity {
+                    name: ext_name,
+                    sha256: ext_digest.digest,
+                });
+            loader.external_files.push(Some(ext_digest.clone()));
+        }
+        Ok(loader)
+    }
+
     pub fn load(&self, mut builder: SessionBuilder) -> Result<Session> {
         self.ensure_current()?;
+        let model_parent = self
+            .graph_file
+            .as_ref()
+            .and_then(|g| g.stamp.canonical_path.parent());
         for (external, file) in self
             .source
             .external_initializers
             .iter()
             .zip(&self.external_files)
         {
+            // When both graph and external initializer are on disk at the exact model-relative
+            // location `<model_parent>/<external.name>`, ORT's `commit_from_file` reads the
+            // sibling file natively without duplicating it into Rust heap memory.
+            if let (Some(parent), Some(ext_digest)) = (model_parent, file.as_ref()) {
+                let native_target = parent.join(&external.name);
+                if std::fs::canonicalize(&native_target).ok().as_deref()
+                    == Some(ext_digest.stamp.canonical_path.as_path())
+                {
+                    continue;
+                }
+            }
             let bytes = read_initializer(&external.data, file.as_ref())?;
             builder = builder
                 .with_external_initializer_file_in_memory(&external.name, Cow::Owned(bytes))
@@ -236,8 +293,8 @@ fn verify_data(data: &ModelData) -> Result<([u8; 32], Option<VerifiedFileDigest>
                 metadata.is_file() && metadata.len() > 0,
                 "model source must be a nonempty file"
             );
-            let digest = verified_file_digest(path, None)?;
-            Ok((digest.sha256, Some(digest)))
+            let digest = VerifiedFileDigest::from_path(path)?;
+            Ok((digest.digest, Some(digest)))
         }
         ModelData::Memory(bytes) => {
             ensure!(!bytes.is_empty(), "model source bytes must be nonempty");
@@ -260,69 +317,29 @@ fn read_initializer(data: &ModelData, digest: Option<&VerifiedFileDigest>) -> Re
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct VerifiedFileDigest {
-    pub(crate) stat: pm_cache::SourceFileStat,
-    // Keep the original optimized key's Debug bytes, independently of the stronger reuse guard.
-    pub(crate) stamp: Option<(u64, Option<std::time::SystemTime>)>,
-    pub(crate) sha256: [u8; 32],
+    pub(crate) stamp: pm_cache::FileStamp,
+    pub(crate) digest: [u8; 32],
 }
 
-pub(crate) fn file_stamp(path: &Path) -> Option<(u64, Option<std::time::SystemTime>)> {
-    let meta = std::fs::metadata(path).ok()?;
-    Some((meta.len(), meta.modified().ok()))
-}
-
-pub(crate) fn file_sha256_digest(path: &Path) -> Result<[u8; 32]> {
-    let mut f = File::open(path).with_context(|| format!("open artifact {}", path.display()))?;
-    let mut h = Sha256::new();
-    let mut buffer = vec![0u8; 1024 * 1024];
-    #[cfg(test)]
-    let mut bytes_hashed = 0u64;
-    loop {
-        let n = f.read(&mut buffer)?;
-        if n == 0 {
-            break;
-        }
-        h.update(&buffer[..n]);
-        #[cfg(test)]
-        {
-            bytes_hashed += n as u64;
-        }
+impl VerifiedFileDigest {
+    pub(crate) fn from_path(path: &Path) -> Result<Self> {
+        let stamp = pm_cache::FileStamp::from_path(path)
+            .with_context(|| format!("stat artifact {}", path.display()))?;
+        File::open(&stamp.canonical_path)
+            .with_context(|| format!("open artifact {}", path.display()))?;
+        let digest = stamp.digest();
+        Ok(Self { stamp, digest })
     }
-    #[cfg(test)]
-    crate::retouch_endpoint::digest_tests::observe_digest_read(path, bytes_hashed);
-    Ok(h.finalize().into())
 }
 
-pub(crate) fn ensure_digest_current(path: &Path, digest: &VerifiedFileDigest) -> Result<()> {
-    File::open(path).with_context(|| format!("open artifact {}", path.display()))?;
+pub(crate) fn ensure_digest_current(path: &Path, expected: &VerifiedFileDigest) -> Result<()> {
+    let current = VerifiedFileDigest::from_path(path)?;
     ensure!(
-        pm_cache::stat_file(path)? == digest.stat && file_stamp(path) == digest.stamp,
+        current.stamp == expected.stamp,
         "artifact changed while verifying {}",
         path.display()
     );
     Ok(())
-}
-
-pub(crate) fn verified_file_digest(
-    path: &Path,
-    cached: Option<&VerifiedFileDigest>,
-) -> Result<VerifiedFileDigest> {
-    let stat = pm_cache::stat_file(path)?;
-    let stamp = file_stamp(path);
-    // SourceFileStat has no inode/ctime identity on non-Unix; keep full reads there.
-    let cached =
-        cached.filter(|digest| stat.file_id != 0 && digest.stat == stat && digest.stamp == stamp);
-    let sha256 = match cached {
-        Some(digest) => digest.sha256,
-        None => file_sha256_digest(path)?,
-    };
-    let digest = VerifiedFileDigest {
-        stat,
-        stamp,
-        sha256,
-    };
-    ensure_digest_current(path, &digest)?;
-    Ok(digest)
 }

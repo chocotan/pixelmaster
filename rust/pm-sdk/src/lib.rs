@@ -38,13 +38,11 @@ pub use cache_hub::BackgroundCacheHandle;
 pub use config::{Backend, PipelineCacheSlotKind, RenderBackendKind, SdkConfig};
 pub use export_file::{check_export_path, PendingExport};
 use pipeline::*;
-use pm_ai::{
-    analysis_cache::{self, AnalysisCacheKey},
-    analyzer::{NativePhotoAnalyzer, PhotoAnalysis},
-};
+#[cfg(test)]
+use pm_ai::analysis_cache::{self, AnalysisCacheKey};
+use pm_ai::analyzer::{NativePhotoAnalyzer, PhotoAnalysis};
 use pm_engine::{
-    auto_geometry, crop::CropSettings, dcp, encode_jpeg_turbo,
-    point_color::PointColor, RenderBackend,
+    crop::CropSettings, dcp, encode_jpeg_turbo, RenderBackend,
 };
 use pm_render_contract::gpu_budget::GpuBudgetCoordinator;
 pub use pm_render_contract::{
@@ -52,6 +50,7 @@ pub use pm_render_contract::{
     StageExecutionRecord, ViewportJob, ViewportRect, ViewportResult,
 };
 pub use retouch::effect_pyramid::CachedEffectLevel;
+pub use retouch::registry::{all_stage_capabilities, RetouchStageCapability};
 pub use retouch::sync_prebake::{SyncExecutionPlan, SyncPlanKind};
 pub use retouch::GpuDeltaAtlasBridge;
 use runtime::{

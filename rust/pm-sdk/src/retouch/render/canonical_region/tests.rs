@@ -150,7 +150,7 @@ fn half_strength_fit_zoom_pan_and_original_toggle_share_nonzero_canonical_layers
                 }])
             };
             cache.stages[id.index()] = Some(Stage::new(
-                feature_upstream_for_view_mode(&strengths, sub.wocan_keep, id.index(), View::Preview, true), data,
+                feature_upstream_for_view_mode_sub(&strengths, sub, id.index(), View::Preview, true), data,
             ));
         }
         cache.composed_l2 = None;

@@ -165,11 +165,22 @@ pub fn with_product_renderer<C:JobSnapshotCurrent,R>(resources:ExportResourceBor
         let windows=ProductWindows {full_source:params.geometry.full_size,full_canvas:params.geometry.canvas_size,mip,boundary,makeup:portrait.makeup,has_coverage,producer};
         let skin=SkinToneInputs {masks:has_face.then(||SkinMasks {face:face.packed(),semantics:semantics.as_ref().map(MaskBank::packed),active_face:portrait.skin.active_face,has_skin}),
             geometry:None,statistics:statistics.statistics.as_ref().map(|s|s.mean()),revision_hash:producer.input_domain};
+        let makeup_slot_mask = semantics.as_ref().map_or(0xFu32, |s| {
+            crate::sidecars::portrait::resolve_selected_slot_mask(
+                portrait.makeup.active_face,
+                [face.metadata.width, face.metadata.height],
+                &face.bytes,
+                [s.metadata.width, s.metadata.height],
+                s.metadata.channels,
+                &s.bytes,
+            )
+        });
         let makeup=MakeupTileInputs {full_source:params.geometry.full_size,producer,mask_owner:&ctx.device,
             masks:MakeupMasks {face:face.packed(),semantics:semantics.as_ref().map(MaskBank::packed),active_face:portrait.makeup.active_face,has_coverage},poses};
         let mut renderer=ExportProductRenderer::for_precision(ctx,ProductResources {pool,registry,original_mip:original_descriptor,prepared_scene:&mut scene,prepared_window_pixels,
             warp:warp_window,person:person_window,guide:&guide,statistics:&tone_statistics,local_controls:local.as_ref(),local_color:color.as_ref(),skin,makeup,makeup_assets,
-            repair:repair_canvas(),curves},params,portrait,hdr,windows,ledger.clone(),snapshot,current,s1_format,working_format)?;
+            repair:repair_canvas(),curves},params,portrait,hdr,windows,ledger.clone(),snapshot,current,s1_format,working_format)?
+            .with_makeup_slot_mask(makeup_slot_mask);
         consume(original.as_mut(),&mut renderer)
     })();
     if result.is_err() {ctx.queue.submit([]);ctx.device.poll(wgpu::Maintain::Wait);}

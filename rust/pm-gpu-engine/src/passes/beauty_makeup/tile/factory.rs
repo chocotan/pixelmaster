@@ -11,6 +11,8 @@ use crate::{
     GpuContext,
 };
 use anyhow::{ensure, Result};
+use pm_render_contract::gpu_abi::MakeupSlotMask;
+use pm_render_contract::semantics::{FaceMaskChannel, LocalToneSemantic, PERSON_SLOTS};
 use wgpu::util::DeviceExt;
 
 /// Ownership witness stamped by the producer at creation; retain the canonical
@@ -62,7 +64,7 @@ pub struct MakeupTileInputs<'a> {
     pub mask_owner: &'a wgpu::Device,
     /// Full original-source masks; their extent is never a tile extent.
     pub masks: MakeupMasks<'a>,
-    pub poses: Option<[FacePose; 4]>,
+    pub poses: Option<[FacePose; PERSON_SLOTS]>,
 }
 #[derive(Clone, Copy)]
 pub struct MakeupTileImages<'a> {
@@ -105,6 +107,29 @@ impl<'ctx> MakeupTileFactory<'ctx> {
         images: MakeupTileImages<'a>,
         reservation: &'a MakeupTileReservation,
     ) -> Result<MakeupTileNode<'a, 'ctx>> {
+        self.prepare_with_slot_mask(
+            pool,
+            registry,
+            plan,
+            params,
+            inputs,
+            images,
+            reservation,
+            MakeupSlotMask::All.to_uniform_u32(),
+        )
+    }
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn prepare_with_slot_mask<'a>(
+        &'a self,
+        pool: &mut TexturePool,
+        registry: &'a mut LutRegistry,
+        plan: &'a MakeupTilePlan,
+        params: &MakeupParams,
+        inputs: MakeupTileInputs<'a>,
+        images: MakeupTileImages<'a>,
+        reservation: &'a MakeupTileReservation,
+        selected_slot_mask: u32,
+    ) -> Result<MakeupTileNode<'a, 'ctx>> {
         let ctx = self.context;
         ctx.check()?;
         ensure!(
@@ -144,6 +169,7 @@ impl<'ctx> MakeupTileFactory<'ctx> {
         let active = plan.dispatches > 0;
         let mut packed = params.pack();
         packed.flags[1] = u32::from(self.boundary.domain() == MakeupDomain::NativeDisplaySrgb);
+        packed.flags[2] = MakeupSlotMask::from_uniform_u32(selected_slot_mask).to_uniform_u32();
         let bindings = if active {
             images
                 .source
@@ -190,11 +216,16 @@ impl<'ctx> MakeupTileFactory<'ctx> {
             packed.face_mask = [
                 inputs.masks.face.metadata.width,
                 inputs.masks.face.metadata.height,
-                4,
+                FaceMaskChannel::COUNT as u32,
                 1,
             ];
             if let Some(s) = inputs.masks.semantics {
-                packed.semantic_mask = [s.metadata.width, s.metadata.height, 68, 1];
+                packed.semantic_mask = [
+                    s.metadata.width,
+                    s.metadata.height,
+                    LocalToneSemantic::BANK_STRIDE as u32,
+                    1,
+                ];
             }
             for (i, pose) in inputs.poses.unwrap_or_default().iter().enumerate() {
                 packed.pose[2 * i] = [

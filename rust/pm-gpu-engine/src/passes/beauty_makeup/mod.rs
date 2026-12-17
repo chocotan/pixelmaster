@@ -21,7 +21,10 @@ use anyhow::{ensure, Result};
 pub use domain::{MakeupBoundary, MakeupCacheKey, MakeupDomain, NativeDisplaySrgbF32Pass};
 pub use pipeline::{
     production_shader_from_components, production_shader_source, shader_source, SHADER_COMPONENTS,
+    SHARED_ABI_WGSL,
 };
+use pm_render_contract::gpu_abi::MakeupSlotMask;
+use pm_render_contract::semantics::{FaceMaskChannel, LocalToneSemantic, PERSON_SLOTS};
 pub use resources::{MakeupResourcePlan, MakeupResources};
 pub use tile::*;
 
@@ -51,7 +54,7 @@ pub struct MakeupInputs<'a> {
     /// S1 RGBA32Float normalized full-source centers, after all geometry.
     pub geometry: Option<&'a wgpu::Texture>,
     /// None explicitly requests the production semantic fallback for eyelids.
-    pub poses: Option<[FacePose; 4]>,
+    pub poses: Option<[FacePose; PERSON_SLOTS]>,
     pub statistics: MakeupStats,
     /// Covers source, face/semantic masks, S1 geometry and SDK face selection revisions.
     pub revision_hash: u64,
@@ -109,6 +112,26 @@ impl MakeupPass {
         inputs: MakeupInputs<'a>,
         resources: Option<MakeupResources<'a>>,
     ) -> Result<MakeupNode<'a>> {
+        self.prepare_with_slot_mask(
+            context,
+            pool,
+            registry,
+            params,
+            inputs,
+            resources,
+            MakeupSlotMask::All.to_uniform_u32(),
+        )
+    }
+    pub(crate) fn prepare_with_slot_mask<'a>(
+        &'a self,
+        context: &GpuContext,
+        pool: &mut TexturePool,
+        registry: &'a mut LutRegistry,
+        params: &MakeupParams,
+        inputs: MakeupInputs<'a>,
+        resources: Option<MakeupResources<'a>>,
+        selected_slot_mask: u32,
+    ) -> Result<MakeupNode<'a>> {
         context.check()?;
         ensure!(
             self.accepts_device(&context.device),
@@ -125,6 +148,7 @@ impl MakeupPass {
         let mut packed = params.pack();
         // The graph parameter key must distinguish equal controls in different domains.
         packed.flags[1] = u32::from(self.domain == MakeupDomain::NativeDisplaySrgb);
+        packed.flags[2] = MakeupSlotMask::from_uniform_u32(selected_slot_mask).to_uniform_u32();
         let luts = if identity {
             None
         } else {
@@ -134,9 +158,19 @@ impl MakeupPass {
                 .ok_or_else(|| anyhow::anyhow!("S6 missing planned resources"))?;
             resources.validate(params)?;
             let m = inputs.masks.unwrap();
-            packed.face_mask = [m.face.metadata.width, m.face.metadata.height, 4, 1];
+            packed.face_mask = [
+                m.face.metadata.width,
+                m.face.metadata.height,
+                FaceMaskChannel::COUNT as u32,
+                1,
+            ];
             if let Some(s) = m.semantics {
-                packed.semantic_mask = [s.metadata.width, s.metadata.height, 68, 1];
+                packed.semantic_mask = [
+                    s.metadata.width,
+                    s.metadata.height,
+                    LocalToneSemantic::BANK_STRIDE as u32,
+                    1,
+                ];
             }
             for (i, pose) in inputs.poses.unwrap_or_default().iter().enumerate() {
                 packed.pose[2 * i] = [

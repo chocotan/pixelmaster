@@ -35,18 +35,22 @@ impl RawNindDenoise {
     fn load_inner(model_path: &str, cpu: bool) -> Result<Self> {
         #[cfg(all(feature = "wgpu-backend", target_os = "linux"))]
         let memory = calibration::LoadMeasurement::start(cpu)?;
-        crate::model_manifest::verify_model_path("rawnind_bayer.onnx", model_path)?;
-        let bytes = std::fs::read(model_path)?;
+        let path = std::path::Path::new(model_path);
+        if let Some(filename) = path.file_name().and_then(|s| s.to_str()) {
+            crate::model_manifest::ensure_not_retired(filename)?;
+        }
+        crate::model_manifest::verify_regular_nonempty_file(path)?;
+        let stamp = pm_cache::FileStamp::from_path(path)?;
+        let weights_sha256: String = stamp.digest().iter().map(|b| format!("{b:02x}")).collect();
         let (session, selection) =
-            crate::session::pm_session_with_selection(model_path, Some(&bytes), cpu)?;
-        let manifest = crate::model_manifest::find_by_filename("rawnind_bayer.onnx")?;
+            crate::session::pm_session_with_ep_assignments(model_path, cpu)?;
         let digest = crate::model_manifest::artifact_dependency_digest(
             &["rawnind_bayer.onnx"],
             "rawnind-bayer-gain-preserved-v1",
             "rawnind-f32-1x4x512x512-v1",
         )?;
         let identity =
-            RawNindIdentity::loaded(&session, selection, manifest.artifact.sha256, digest)?;
+            RawNindIdentity::loaded(&session, selection, weights_sha256, digest)?;
         Ok(Self {
             session,
             identity: Some(identity),

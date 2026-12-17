@@ -15,6 +15,7 @@ use anyhow::{anyhow, ensure, Result};
 mod analysis;
 mod beauty;
 pub(crate) use beauty::BeautyFrame;
+pub(crate) use analysis::resolve_selected_slot_mask;
 use analysis::{Analysis, SourceMip};
 #[cfg(test)]
 mod tests;
@@ -40,6 +41,7 @@ pub(crate) struct PortraitFrame {
     pub beauty_statistics: Option<std::sync::Arc<crate::passes::portrait_beauty::statistics::PortraitStatistics>>,
     pub mask_revision: u64,
     pub poses: Option<[FacePose; 4]>,
+    pub selected_slot_mask: u32,
     pub version: u64,
     pub has_skin: bool,
     pub has_coverage: bool,
@@ -224,6 +226,7 @@ impl SidecarStore {
             beauty_statistics: analysis.beauty_statistics,
             mask_revision: self.portrait.revision,
             poses: analysis.poses,
+            selected_slot_mask: analysis.selected_slot_mask,
             version: analysis.key,
             has_skin,
             has_coverage,

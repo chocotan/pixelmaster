@@ -11,7 +11,7 @@ use pm_cache::{hash_canonical_f32_slice, sha256_bytes};
 use pm_render_contract::gpu_budget::GpuBudgetCoordinator;
 
 const REQUEST_CACHE_SCHEMA_VER: u32 = 2;
-pub(super) const REQUEST_CACHE_PRODUCER_REV: &str = "pm-retouch-req-v9-bounded-tiles";
+pub(super) const REQUEST_CACHE_PRODUCER_REV: &str = "pm-retouch-req-v10-s1-refiners";
 pub(super) const REQUEST_BLOB_KEY_LEN: usize = "retouchreq-".len() + 64;
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq, serde::Serialize)]
@@ -366,9 +366,9 @@ impl Session {
         // Old face and hair deltas may include a different model's crop or
         // a proxy-only Qsf pass, including through ordered upstream pixels.
         let producer = if stage_id.domains().intersects(DomainMask::HAIR) {
-            "pm-retouch-req-v12-flyaway-rim-hd"
+            "pm-retouch-req-v13-flyaway-rim-hd-s1"
         } else if stage_id.domains().intersects(DomainMask::FACE_SKIN) {
-            "pm-retouch-req-v10-stage-hd-crops"
+            "pm-retouch-req-v11-stage-hd-crops-s1"
         } else {
             REQUEST_CACHE_PRODUCER_REV
         };

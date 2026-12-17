@@ -8,7 +8,7 @@ use image::RgbImage;
 use ndarray::Array4;
 use ort::session::Session;
 
-use crate::{pose::PoseInstance, Face};
+use crate::{anatomy::goliath29, pose::PoseInstance, Face};
 
 mod contract;
 mod executor;
@@ -21,7 +21,14 @@ const INPUT_W: u32 = 768;
 const INPUT_H: u32 = 1024;
 const MEAN: [f32; 3] = [0.485, 0.456, 0.406];
 const STD: [f32; 3] = [0.229, 0.224, 0.225];
-const BACKGROUND_CHANNEL: usize = 11;
+const BACKGROUND_CHANNEL: usize = LocalToneSemantic::Background as usize;
+const PERSON_BOX_PROB_THRESHOLD: f32 = 0.5;
+const PERSON_BOX_MIN_AREA_DIVISOR: usize = 500;
+const PERSON_BOX_MIN_AREA_PIXELS: usize = 64;
+const PERSON_ROI_MARGIN_RATIO: f64 = 0.08;
+const MASK_BINARY_THRESHOLD: u8 = 128;
+const CHAMFER_ORTHO_COST: u16 = 3;
+const CHAMFER_DIAG_COST: u16 = 4;
 pub const LOCAL_TONE_PERSON_SLOTS: usize = 4;
 pub const LOCAL_TONE_SEMANTICS: usize = 17;
 pub const LOCAL_TONE_CHANNELS: usize = LOCAL_TONE_PERSON_SLOTS * LOCAL_TONE_SEMANTICS;
@@ -137,13 +144,16 @@ impl BodyParser {
                     );
                     Ok(data.to_vec())
                 };
-                Ok((extract("semantic_logits", 29)?, extract("task_logits", 4)?))
+                Ok((
+                    extract("semantic_logits", goliath29::NUM_CLASSES)?,
+                    extract("task_logits", goliath29::TASK_LOGITS)?,
+                ))
             },
         )?;
         let plane = (OUTPUT_HW[0] * OUTPUT_HW[1]) as usize;
         let classes = (0..plane)
             .map(|pixel| {
-                (0..29)
+                (0..goliath29::NUM_CLASSES)
                     .max_by(|a, b| logits[a * plane + pixel].total_cmp(&logits[b * plane + pixel]))
                     .unwrap() as u8
             })
@@ -176,13 +186,13 @@ impl BodyParser {
                     && ix < (pl + rw) as f32
                     && iy >= pt as f32
                     && iy < (pt + rh) as f32
-                    && crop
-                        .calibration
-                        .probability(3, crop.task_logits[3 * plane + y * ow + x])?
-                        >= 0.5;
+                    && crop.calibration.probability(
+                        goliath29::TASK_PERSON,
+                        crop.task_logits[goliath29::TASK_PERSON * plane + y * ow + x],
+                    )? >= PERSON_BOX_PROB_THRESHOLD;
             }
         }
-        let min_area = (plane / 500).max(64);
+        let min_area = (plane / PERSON_BOX_MIN_AREA_DIVISOR).max(PERSON_BOX_MIN_AREA_PIXELS);
         let mut seen = vec![false; plane];
         let mut boxes = Vec::new();
         for start in 0..plane {
@@ -325,7 +335,7 @@ impl BodyParser {
 pub struct BodyInstances {
     pub rgba: Vec<u8>,
     pub local_tone_bank: Vec<u8>,
-    pub slot_face_indices: [i32; 4],
+    pub slot_face_indices: [i32; LOCAL_TONE_PERSON_SLOTS],
     pub legacy: bool,
 }
 
@@ -333,11 +343,11 @@ pub struct BodyInstances {
 pub(crate) struct ParsedPersons {
     width: u32,
     height: u32,
-    crops: [Option<PersonCrop>; 4],
+    crops: [Option<PersonCrop>; LOCAL_TONE_PERSON_SLOTS],
     garments: Vec<(usize, PersonCrop)>,
-    face_masks: [Option<crate::parser::FaceMask>; 4],
-    neck_owned: [bool; 4],
-    pub slot_face_indices: [i32; 4],
+    face_masks: [Option<crate::parser::FaceMask>; LOCAL_TONE_PERSON_SLOTS],
+    neck_owned: [bool; LOCAL_TONE_PERSON_SLOTS],
+    pub slot_face_indices: [i32; LOCAL_TONE_PERSON_SLOTS],
     legacy: bool,
 }
 
@@ -349,8 +359,8 @@ impl ParsedPersons {
             crops: std::array::from_fn(|_| None),
             garments: Vec::new(),
             face_masks: std::array::from_fn(|_| None),
-            neck_owned: [false; 4],
-            slot_face_indices: [-1; 4],
+            neck_owned: [false; LOCAL_TONE_PERSON_SLOTS],
+            slot_face_indices: [-1; LOCAL_TONE_PERSON_SLOTS],
             legacy: true,
         }
     }
@@ -362,7 +372,7 @@ impl ParsedPersons {
         same_body_owner: bool,
     ) -> Result<()> {
         ensure!(
-            slot < 4
+            slot < LOCAL_TONE_PERSON_SLOTS
                 && mask.width > 0
                 && mask.height > 0
                 && mask.rect[2] > 0
@@ -397,9 +407,9 @@ impl ParsedPersons {
                 .checked_mul(LOCAL_TONE_CHANNELS)
                 .context("body v5 bank size overflow")?
         ];
-        let mut rgba = vec![0; pixels * 4];
+        let mut rgba = vec![0; pixels * LOCAL_TONE_PERSON_SLOTS];
         let mut background = vec![1.0f32; pixels];
-        for slot in 0..4 {
+        for slot in 0..LOCAL_TONE_PERSON_SLOTS {
             let crop = self.crops[slot].as_ref();
             let face = self.face_masks[slot].as_ref();
             let mut rect = crop.map(|c| c.rect).or_else(|| {
@@ -476,7 +486,8 @@ impl ParsedPersons {
                     for (semantic, value) in values.into_iter().enumerate() {
                         bank[base + semantic] = quantize(value);
                     }
-                    rgba[pixel * 4 + slot] = bank[base + LocalToneSemantic::AllSkin as usize];
+                    rgba[pixel * LOCAL_TONE_PERSON_SLOTS + slot] =
+                        bank[base + LocalToneSemantic::AllSkin as usize];
                     background[pixel] = background[pixel]
                         .min(1.0 - values[LocalToneSemantic::WholePerson as usize]);
                 }
@@ -508,8 +519,8 @@ fn person_rect(bbox: [f32; 4], iw: u32, ih: u32) -> Result<[u32; 4]> {
             && bbox[3] > bbox[1],
         "invalid body v5 person ROI"
     );
-    let mx = (bbox[2] as f64 - bbox[0] as f64) * 0.08;
-    let my = (bbox[3] as f64 - bbox[1] as f64) * 0.08;
+    let mx = (bbox[2] as f64 - bbox[0] as f64) * PERSON_ROI_MARGIN_RATIO;
+    let my = (bbox[3] as f64 - bbox[1] as f64) * PERSON_ROI_MARGIN_RATIO;
     let rect = [
         (bbox[0] as f64 - mx).floor().clamp(0.0, iw as f64) as u32,
         (bbox[1] as f64 - my).floor().clamp(0.0, ih as f64) as u32,
@@ -569,25 +580,23 @@ fn sample_crop(
 ) -> Result<[f32; LOCAL_TONE_SEMANTICS]> {
     let plane = crop.out_width as usize * crop.out_height as usize;
     ensure!(
-        crop.logits.len() == 29 * plane && crop.task_logits.len() == 4 * plane,
+        crop.logits.len() == goliath29::NUM_CLASSES * plane
+            && crop.task_logits.len() == goliath29::TASK_LOGITS * plane,
         "body v5 crop is missing a logits head"
     );
     let sample = |data: &[f32], c| bilinear(data, crop.out_width as usize, plane, c, x, y);
     let mut result = [0.0; LOCAL_TONE_SEMANTICS];
     for (task, semantic) in [
-        LocalToneSemantic::BodySkin,
-        LocalToneSemantic::Clothes,
-        LocalToneSemantic::Hair,
-        LocalToneSemantic::WholePerson,
-    ]
-    .into_iter()
-    .enumerate()
-    {
+        (goliath29::TASK_BODY_SKIN, LocalToneSemantic::BodySkin),
+        (goliath29::TASK_CLOTHES, LocalToneSemantic::Clothes),
+        (goliath29::TASK_HAIR, LocalToneSemantic::Hair),
+        (goliath29::TASK_PERSON, LocalToneSemantic::WholePerson),
+    ] {
         result[semantic as usize] = crop
             .calibration
             .probability(task, sample(&crop.task_logits, task))?;
     }
-    let logits = std::array::from_fn::<_, 29, _>(|c| sample(&crop.logits, c));
+    let logits: [f32; goliath29::NUM_CLASSES] = std::array::from_fn(|c| sample(&crop.logits, c));
     ensure!(
         logits.iter().all(|v| v.is_finite()),
         "body v5 inverse semantic logits are not finite"
@@ -595,11 +604,13 @@ fn sample_crop(
     let maximum = logits.iter().copied().fold(f32::NEG_INFINITY, f32::max);
     let probs = logits.map(|v| (v - maximum).exp());
     let total: f32 = probs.iter().sum();
-    // Class 3 mixes face and neck; only the owned face parser may split it.
-    result[LocalToneSemantic::Lips as usize] = (probs[24] + probs[25]) / total;
-    result[LocalToneSemantic::Teeth as usize] = (probs[26] + probs[27]) / total;
-    result[LocalToneSemantic::Mouth as usize] = probs[24..29].iter().sum::<f32>() / total;
-    result[LocalToneSemantic::OralCavity as usize] = probs[28] / total;
+    // Class 3 (goliath29::FACE_NECK) mixes face and neck; only the owned face parser may split it.
+    result[LocalToneSemantic::Lips as usize] =
+        (probs[goliath29::LOWER_LIP] + probs[goliath29::UPPER_LIP]) / total;
+    result[LocalToneSemantic::Teeth as usize] =
+        (probs[goliath29::LOWER_TEETH] + probs[goliath29::UPPER_TEETH]) / total;
+    result[LocalToneSemantic::Mouth as usize] = probs[goliath29::MOUTH].iter().sum::<f32>() / total;
+    result[LocalToneSemantic::OralCavity as usize] = probs[goliath29::ORAL_CAVITY] / total;
     Ok(result)
 }
 
@@ -678,7 +689,7 @@ pub fn compose_face_details(
     image_height: u32,
     face: &crate::parser::FaceMask,
 ) {
-    if slot >= 4
+    if slot >= LOCAL_TONE_PERSON_SLOTS
         || face.width == 0
         || face.height == 0
         || face.rect[2] == 0
@@ -718,22 +729,22 @@ fn chamfer_distance(
 ) -> Vec<u16> {
     let mut distance = mask
         .iter()
-        .map(|v| if (*v >= 128) == seed_inside { 0 } else { limit })
+        .map(|v| if (*v >= MASK_BINARY_THRESHOLD) == seed_inside { 0 } else { limit })
         .collect::<Vec<_>>();
     for y in 0..height {
         for x in 0..width {
             let index = y * width + x;
             let mut best = distance[index];
             if x > 0 {
-                best = best.min(distance[index - 1].saturating_add(3));
+                best = best.min(distance[index - 1].saturating_add(CHAMFER_ORTHO_COST));
             }
             if y > 0 {
-                best = best.min(distance[index - width].saturating_add(3));
+                best = best.min(distance[index - width].saturating_add(CHAMFER_ORTHO_COST));
                 if x > 0 {
-                    best = best.min(distance[index - width - 1].saturating_add(4));
+                    best = best.min(distance[index - width - 1].saturating_add(CHAMFER_DIAG_COST));
                 }
                 if x + 1 < width {
-                    best = best.min(distance[index - width + 1].saturating_add(4));
+                    best = best.min(distance[index - width + 1].saturating_add(CHAMFER_DIAG_COST));
                 }
             }
             distance[index] = best;
@@ -744,15 +755,15 @@ fn chamfer_distance(
             let index = y * width + x;
             let mut best = distance[index];
             if x + 1 < width {
-                best = best.min(distance[index + 1].saturating_add(3));
+                best = best.min(distance[index + 1].saturating_add(CHAMFER_ORTHO_COST));
             }
             if y + 1 < height {
-                best = best.min(distance[index + width].saturating_add(3));
+                best = best.min(distance[index + width].saturating_add(CHAMFER_ORTHO_COST));
                 if x > 0 {
-                    best = best.min(distance[index + width - 1].saturating_add(4));
+                    best = best.min(distance[index + width - 1].saturating_add(CHAMFER_DIAG_COST));
                 }
                 if x + 1 < width {
-                    best = best.min(distance[index + width + 1].saturating_add(4));
+                    best = best.min(distance[index + width + 1].saturating_add(CHAMFER_DIAG_COST));
                 }
             }
             distance[index] = best;
@@ -772,18 +783,19 @@ pub fn feather_mask(
         return mask.to_vec();
     }
     let total = outward + inward;
-    let limit = ((total + 2) * 4).min(u16::MAX as usize) as u16;
+    let limit = ((total + 2) * CHAMFER_DIAG_COST as usize).min(u16::MAX as usize) as u16;
     let inside = chamfer_distance(mask, width, height, true, limit);
     let outside = chamfer_distance(mask, width, height, false, limit);
+    let ortho = CHAMFER_ORTHO_COST as f32;
     mask.iter()
         .enumerate()
         .map(|(i, original)| {
-            let level = if *original >= 128 {
-                outward as f32 * 3.0 + outside[i] as f32
+            let level = if *original >= MASK_BINARY_THRESHOLD {
+                outward as f32 * ortho + outside[i] as f32
             } else {
-                outward as f32 * 3.0 - inside[i] as f32 + 3.0
+                outward as f32 * ortho - inside[i] as f32 + ortho
             };
-            (level / (total as f32 * 3.0) * 255.0)
+            (level / (total as f32 * ortho) * 255.0)
                 .round()
                 .clamp(0.0, 255.0) as u8
         })

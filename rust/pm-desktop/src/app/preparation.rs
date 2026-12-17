@@ -107,10 +107,6 @@ impl Preparation {
                         }
                     },
                 };
-                #[cfg(unix)]
-                if !photos.is_empty() && !cancel.is_cancelled() {
-                    cache.prewarm_base_weights(&cancel);
-                }
                 // Submit even during export: the SDK can join an in-flight analysis.
                 for (index, Photo { path, effects }) in photos.into_iter().enumerate() {
                     if cancel.is_cancelled() {

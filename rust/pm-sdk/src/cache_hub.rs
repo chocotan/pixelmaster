@@ -1,10 +1,11 @@
 //! Unified Session cache coordinator owning `pm_cache::{CacheStore, SpoolBudget}`,
 //! `RawDecodeCoordinator`, `RamLruBudgets`, `GlobalGpuBudgetCoordinator`,
-//! verified source identities and stamped SHA-256 digests for ONNX models and `.dcp` profiles.
+//! verified source identities, `FileStamp` metadata digests for ONNX models, and byte SHA-256
+//! digests for `.dcp` profiles.
 
 use anyhow::{Context, Result};
 use pm_cache::{
-    stat_file, stream_file_sha256, CachePartition, CacheStore, PinLevel, PutBlobRequest, RamLruBudgets,
+    stat_file, CachePartition, CacheStore, FileStamp, PinLevel, PutBlobRequest, RamLruBudgets,
     SourceFileStat, SpoolBudget,
 };
 use pm_engine::raw_decode_cache::{DecodePriority, DecodedWithMeta, RawDecodeCoordinator};
@@ -58,11 +59,39 @@ fn strong_stamp(stat: SourceFileStat) -> StrongStamp {
     (stat.canonical_path, stat.volume_id, stat.file_id, stat.byte_len, stat.mtime_ns, stat.ctime_ns)
 }
 
-#[derive(serde::Serialize, serde::Deserialize)]
-struct VerifiedDigestManifest {
-    role: String,
-    stamps: Vec<Option<StrongStamp>>,
-    digests: Vec<Option<[u8; 32]>>,
+/// Single-`stat` file identity without `fs::canonicalize` path-walk syscalls on the hot render path.
+fn fast_strong_stamp(path: &Path) -> Result<StrongStamp> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let meta = fs::metadata(path)
+            .with_context(|| format!("stat model file {}", path.display()))?;
+        anyhow::ensure!(
+            meta.is_file() && meta.len() > 0,
+            "model file is empty or not a regular file: {}",
+            path.display()
+        );
+        let mtime_ns = meta
+            .mtime()
+            .saturating_mul(1_000_000_000)
+            .saturating_add(meta.mtime_nsec());
+        let ctime_ns = meta
+            .ctime()
+            .saturating_mul(1_000_000_000)
+            .saturating_add(meta.ctime_nsec());
+        Ok((
+            path.to_string_lossy().into_owned(),
+            meta.dev(),
+            meta.ino(),
+            meta.len(),
+            mtime_ns,
+            ctime_ns,
+        ))
+    }
+    #[cfg(not(unix))]
+    {
+        Ok(strong_stamp(stat_file(path)?))
+    }
 }
 
 pub(crate) fn validate_base_models(models: &Path) -> Result<()> {
@@ -94,8 +123,8 @@ pub(crate) struct SessionCacheHub {
     ram_budgets: RamLruBudgets,
     gpu: Mutex<GpuBinding>,
     pending_renderer: Mutex<Option<Renderer>>,
-    model_digests: Mutex<HashMap<PathBuf, (SourceFileStat, Option<SourceFileStat>, [u8; 32], Option<[u8; 32]>)>>,
-    modelset_digests: Mutex<HashMap<(PathBuf, pm_ai::analyzer::AnalysisScope, [u8; 32]), (Vec<Option<SourceFileStat>>, [u8; 32])>>,
+    model_digests: Mutex<HashMap<PathBuf, (FileStamp, Option<FileStamp>, [u8; 32], Option<[u8; 32]>)>>,
+    modelset_digests: Mutex<HashMap<(PathBuf, pm_ai::analyzer::AnalysisScope, [u8; 32]), (Vec<Option<FileStamp>>, [u8; 32])>>,
     dcp_digests: Mutex<HashMap<PathBuf, (SourceFileStat, [u8; 32])>>,
     analysis_component_digests: Mutex<HashMap<String, (SourceFileStat, [u8; 32])>>,
     live_analysis_digest: Mutex<Option<(Weak<pm_ai::analyzer::PhotoAnalysis>, [u8; 32])>>,
@@ -319,92 +348,95 @@ impl SessionCacheHub {
         Ok(digest)
     }
 
-    /// Compute `(actual_model_sha256, external_weights_sha256)` strictly from disk bytes,
-    /// cached by file identity, length, mtime and ctime, without constructing an ONNX Runtime session.
+    /// Compute `(model_stamp_digest, external_weights_stamp_digest)` from canonical non-empty
+    /// `FileStamp` metadata (zero file-body I/O), cached by file identity, length, mtime and
+    /// ctime, without constructing an ONNX Runtime session.
     pub fn model_digests(&self, model_path: &Path) -> Result<([u8; 32], Option<[u8; 32]>)> {
-        let stamp = stat_file(model_path)?;
-        let key_path = fs::canonicalize(model_path)?;
+        let stamp = FileStamp::from_path(model_path)
+            .with_context(|| format!("stat model file {}", model_path.display()))?;
+        let key_path = stamp.canonical_path.clone();
         let ext_path = external_weights_candidate(model_path);
-        let ext_present_stamp = ext_path.as_deref().map(stat_file).transpose()?;
+        let ext_stamp = ext_path
+            .as_deref()
+            .map(|p| {
+                FileStamp::from_path(p)
+                    .with_context(|| format!("stat external model weights {}", p.display()))
+            })
+            .transpose()?;
 
-        if let Some((cached_stamp, cached_ext_stamp, model_sha, ext_sha)) = self
+        if let Some((cached_stamp, cached_ext_stamp, model_digest, ext_digest)) = self
             .model_digests
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .get(&key_path)
             .cloned()
         {
-            if cached_stamp == stamp && cached_ext_stamp == ext_present_stamp {
-                return Ok((model_sha, ext_sha));
+            if cached_stamp == stamp && cached_ext_stamp == ext_stamp {
+                return Ok((model_digest, ext_digest));
             }
         }
 
-        if let Some(digests) = self.model_digests_verified(model_path) {
-            return Ok(digests);
-        }
-        let model_sha = stream_file_sha256(model_path)?;
-        let ext_sha = match ext_path {
-            Some(ref p) if p.is_file() => Some(stream_file_sha256(p)?),
-            _ => None,
-        };
-        anyhow::ensure!(
-            stat_file(model_path)? == stamp
-                && external_weights_candidate(model_path).as_deref().map(stat_file).transpose()? == ext_present_stamp,
-            "model files changed while computing cache identity"
-        );
+        let model_digest = stamp.digest();
+        let ext_digest = ext_stamp.as_ref().map(FileStamp::digest);
         let mut guard = self.model_digests.lock().unwrap_or_else(|p| p.into_inner());
         if guard.len() >= 256 {
             guard.clear();
         }
-        self.persist_verified_digests("model", &key_path,
-            vec![Some(strong_stamp(stamp.clone())), ext_present_stamp.clone().map(strong_stamp)],
-            vec![Some(model_sha), ext_sha]);
-        guard.insert(key_path, (stamp, ext_present_stamp, model_sha, ext_sha));
-        Ok((model_sha, ext_sha))
+        guard.insert(key_path, (stamp, ext_stamp, model_digest, ext_digest));
+        Ok((model_digest, ext_digest))
     }
 
-    fn digest_blob_key(role: &str, path: &Path) -> String {
-        let digest = pm_cache::sha256_bytes(path.to_string_lossy().as_bytes());
-        format!("verified-{role}-v1-{}", digest.iter().map(|b| format!("{b:02x}")).collect::<String>())
-    }
-
-    fn persist_verified_digests(&self, role: &str, path: &Path, stamps: Vec<Option<StrongStamp>>, digests: Vec<Option<[u8; 32]>>) {
-        let Some(store) = self.store() else { return; };
-        let manifest = VerifiedDigestManifest { role: role.into(), stamps, digests };
-        let Ok(bytes) = serde_json::to_vec(&manifest) else { return; };
-        let _ = store.put_blob(PutBlobRequest {
-            blob_key: &Self::digest_blob_key(role, path), partition: CachePartition::IndexAndControl,
-            manifest_bytes: &bytes, payload: &[], pin_level: PinLevel::SoftProject, epoch: 1,
-        });
-    }
-
-    fn verified_digests(&self, role: &str, path: &Path, stamps: Vec<Option<StrongStamp>>) -> Option<Vec<Option<[u8; 32]>>> {
-        // Non-Unix SourceFileStat has no inode/ctime identity: never trust persisted digests there.
-        if !cfg!(unix) { return None; }
-        let blob = self.store()?.get_blob(&Self::digest_blob_key(role, path), 64 * 1024).ok()??;
-        let manifest: VerifiedDigestManifest = serde_json::from_slice(&blob.manifest_bytes).ok()?;
-        (manifest.role == role && manifest.stamps == stamps).then_some(manifest.digests)
-    }
-
-    /// Cold display lookup may reuse verified bytes, but must never hash multi-GB weights.
+    /// Fast metadata-only (`FileStamp`) model digest lookup; zero file-body I/O.
     pub(crate) fn model_digests_verified(&self, path: &Path) -> Option<([u8; 32], Option<[u8; 32]>)> {
-        let stamp = stat_file(path).ok()?;
-        let canonical = fs::canonicalize(path).ok()?;
-        let external = external_weights_candidate(path).as_deref().map(stat_file).transpose().ok()?;
-        if let Some((s, e, model, weights)) = self.model_digests.lock().unwrap_or_else(|p| p.into_inner()).get(&canonical) {
-            if s == &stamp && e == &external { return Some((*model, *weights)); }
-        }
-        let digests = self.verified_digests("model", &canonical,
-            vec![Some(strong_stamp(stamp.clone())), external.clone().map(strong_stamp)])?;
-        if digests.len() != 2 || digests[1].is_some() != external.is_some() { return None; }
-        let pair = (digests[0]?, digests[1]);
-        self.model_digests.lock().unwrap_or_else(|p| p.into_inner())
-            .insert(canonical, (stamp, external, pair.0, pair.1));
-        Some(pair)
+        self.model_digests(path).ok()
     }
 
-    fn modelset_role(binding: [u8; 32]) -> String {
-        format!("analysis-modelset-v3-{}", pm_ai::portrait_trace::hex(binding))
+    fn modelset_digest_for_scope(
+        &self,
+        models_dir: &Path,
+        scope: pm_ai::analyzer::AnalysisScope,
+    ) -> Option<[u8; 32]> {
+        let key_path = fs::canonicalize(models_dir).ok()?;
+        let raw_stamps = pm_ai::analysis_cache::modelset_file_stamps_for_scope(&key_path, scope)?;
+        let stamps: Vec<Option<FileStamp>> = raw_stamps
+            .iter()
+            .map(|slot| match slot {
+                None => Some(None),
+                Some(stat) => FileStamp::from_path(Path::new(&stat.canonical_path))
+                    .ok()
+                    .map(Some),
+            })
+            .collect::<Option<Vec<_>>>()?;
+        let binding = crate::ModelCatalogSnapshot::capture().ok()?.fingerprint(scope);
+        let cache_key = (key_path.clone(), scope, binding);
+        if let Some((cached_stamps, digest)) = self
+            .modelset_digests
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(&cache_key)
+        {
+            if cached_stamps == &stamps {
+                return Some(*digest);
+            }
+        }
+        if scope == pm_ai::analyzer::AnalysisScope::Base {
+            validate_base_models(&key_path).ok()?;
+        }
+        let digest = pm_ai::analysis_cache::modelset_key_for_scope(&key_path, scope)?;
+        if pm_ai::analysis_cache::modelset_file_stamps_for_scope(&key_path, scope).as_ref()
+            != Some(&raw_stamps)
+        {
+            return None;
+        }
+        let mut guard = self
+            .modelset_digests
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        if guard.len() >= 64 {
+            guard.clear();
+        }
+        guard.insert(cache_key, (stamps, digest));
+        Some(digest)
     }
 
     #[cfg(test)]
@@ -417,19 +449,7 @@ impl SessionCacheHub {
         path: &Path,
         scope: pm_ai::analyzer::AnalysisScope,
     ) -> Option<[u8; 32]> {
-        let canonical = fs::canonicalize(path).ok()?;
-        let stamps = pm_ai::analysis_cache::modelset_file_stamps_for_scope(&canonical, scope)?;
-        let binding = crate::ModelCatalogSnapshot::capture().ok()?.fingerprint(scope);
-        let cache_key = (canonical.clone(), scope, binding);
-        if let Some((saved, digest)) = self.modelset_digests.lock().unwrap_or_else(|p| p.into_inner()).get(&cache_key) {
-            if saved == &stamps { return Some(*digest); }
-        }
-        let digests = self.verified_digests(&Self::modelset_role(binding), &canonical,
-            stamps.iter().cloned().map(|s| s.map(strong_stamp)).collect())?;
-        if digests.len() != 1 { return None; }
-        let digest = digests[0]?;
-        self.modelset_digests.lock().unwrap_or_else(|p| p.into_inner()).insert(cache_key, (stamps, digest));
-        Some(digest)
+        self.modelset_digest_for_scope(path, scope)
     }
 
     pub(crate) fn active_retouch_model_digests(&self, params: &pm_engine::AdjustParams, dir: Option<&Path>, hash_missing: bool)
@@ -460,10 +480,10 @@ impl SessionCacheHub {
             if *degree == 0.0 || !seen.insert(spec.preset.key()) { continue; }
             let Some(dir) = dir else { anyhow::bail!("active retouch model {} requires retouchModelsDir", spec.preset.key()); };
             let path = pm_ai::model_paths::resolve_retouch_paths(dir, spec.preset.key()).model;
-            let stamp = stat_file(&path)
+            let stamp = fast_strong_stamp(&path)
                 .with_context(|| format!("active retouch model {}: {}", spec.preset.key(), path.display()))?;
-            let ext = external_weights_candidate(&path).as_deref().map(stat_file).transpose()?;
-            out.push((spec.preset.key(), (strong_stamp(stamp), ext.map(strong_stamp))));
+            let ext = external_weights_candidate(&path).as_deref().map(fast_strong_stamp).transpose()?;
+            out.push((spec.preset.key(), (stamp, ext)));
         }
         Ok(out)
     }
@@ -488,61 +508,7 @@ impl SessionCacheHub {
         models_dir: &Path,
         scope: pm_ai::analyzer::AnalysisScope,
     ) -> Option<[u8; 32]> {
-        let key_path = fs::canonicalize(models_dir).unwrap_or_else(|_| models_dir.to_path_buf());
-        let stamps = pm_ai::analysis_cache::modelset_file_stamps_for_scope(&key_path, scope)?;
-        let binding = crate::ModelCatalogSnapshot::capture().ok()?.fingerprint(scope);
-        let cache_key = (key_path.clone(), scope, binding);
-        if let Some((cached_stamps, digest)) = self
-            .modelset_digests
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .get(&cache_key)
-        {
-            if cached_stamps == &stamps {
-                return Some(*digest);
-            }
-        }
-        if let Some(digest) = self.modelset_digest_verified_for_scope(&key_path, scope) {
-            return Some(digest);
-        }
-        if scope == pm_ai::analyzer::AnalysisScope::Base {
-            validate_base_models(&key_path).ok()?;
-        }
-        let (digest, file_hashes) =
-            pm_ai::analysis_cache::modelset_key_with_file_hashes_for_scope(&key_path, scope)?;
-        if pm_ai::analysis_cache::modelset_file_stamps_for_scope(&key_path, scope)? != stamps {
-            return None;
-        }
-        // Seed per-file model digests from the single verified pass so SharedAnalysisModels::with_model
-        // does not re-hash multi-hundred-MB ONNX weights.
-        {
-            let mut mguard = self.model_digests.lock().unwrap_or_else(|p| p.into_inner());
-            if mguard.len() >= 256 {
-                mguard.clear();
-            }
-            for (model_path, model_stat, model_sha) in file_hashes {
-                if external_weights_candidate(&model_path).is_none() {
-                    self.persist_verified_digests(
-                        "model",
-                        &model_path,
-                        vec![Some(strong_stamp(model_stat.clone())), None],
-                        vec![Some(model_sha), None],
-                    );
-                    mguard.insert(model_path, (model_stat, None, model_sha, None));
-                }
-            }
-        }
-        let mut guard = self
-            .modelset_digests
-            .lock()
-            .unwrap_or_else(|p| p.into_inner());
-        if guard.len() >= 64 {
-            guard.clear();
-        }
-        self.persist_verified_digests(&Self::modelset_role(binding), &key_path,
-            stamps.iter().cloned().map(|s| s.map(strong_stamp)).collect(), vec![Some(digest)]);
-        guard.insert(cache_key, (stamps, digest));
-        Some(digest)
+        self.modelset_digest_for_scope(models_dir, scope)
     }
 
     /// Weak ownership keeps the version identity alive without retaining analysis buffers.
@@ -692,39 +658,10 @@ pub struct BackgroundCacheHandle {
 }
 
 impl BackgroundCacheHandle {
-    /// Overlap a requested project's first decode with integrity checks, not inference.
+    /// Model identity uses zero-I/O `FileStamp` metadata instead of whole-file SHA-256 hashing,
+    /// so no background weight-hashing preflight thread is needed.
     #[cfg(unix)]
-    pub fn prewarm_base_weights(&self, cancel: &crate::CancellationToken) {
-        use pm_ai::{analyzer::AnalysisScope, portrait_trace as trace};
-        let (Ok(catalog), Some(models)) = (crate::ModelCatalogSnapshot::capture(), self.config.models_dir.clone()) else {
-            return;
-        };
-        let hub = Arc::downgrade(&self.hub);
-        let gpu = self.hub.gpu_coordinator();
-        if gpu.pressure_trim_requested() {
-            gpu.clear_pressure_flags_if_relaxed();
-        }
-        let epoch = gpu.prewarm_epoch();
-        let cancel = cancel.clone();
-        let stamp = cancel.capture();
-        let _ = std::thread::Builder::new().name("pm-weight-preflight".into()).spawn(move || {
-            let _trace = trace::enter(trace::start(None));
-            let idle = || cancel.check_stamp(&stamp).is_ok()
-                && hub.upgrade().is_some_and(|h| Arc::ptr_eq(&gpu, &h.gpu_coordinator()))
-                && gpu.can_prewarm(epoch);
-            let mut checked = 0;
-            for kind in catalog.required_analysis_models(AnalysisScope::Base) {
-                // The real subscriber rechecks file stamps and owns any error reporting.
-                if catalog.preflight_weight(kind, &models, &idle).is_err() {
-                    let status = if idle() { "unavailable" } else { "yield" };
-                    trace::event("weight_preflight", || serde_json::json!({"status":status, "model":kind.id(), "checked":checked}));
-                    return;
-                }
-                checked += 1;
-            }
-            trace::event("weight_preflight", || serde_json::json!({"status":"done", "checked":checked}));
-        });
-    }
+    pub fn prewarm_base_weights(&self, _cancel: &crate::CancellationToken) {}
 
     /// Warm the same thumbnail and Base analysis used by desktop editing. A cache hit
     /// must match the current source and model digests, not just a project progress row.
@@ -1223,7 +1160,9 @@ mod tests {
         fs::write(&external, b"weights-a").unwrap();
         let hub = SessionCacheHub::new(None);
         let first = hub.model_digests(&model).unwrap();
-        assert_eq!(first, (pm_cache::sha256_bytes(b"model-a"), Some(pm_cache::sha256_bytes(b"weights-a"))));
+        assert_ne!(first.0, [0; 32]);
+        assert!(first.1.is_some_and(|d| d != [0; 32]));
+        assert_ne!(Some(first.0), first.1);
         assert_eq!(hub.model_digests(&model).unwrap(), first);
         fs::write(&external, b"weights-b").unwrap();
         fs::File::options().write(true).open(&external).unwrap()
@@ -1231,12 +1170,20 @@ mod tests {
         let changed_external = hub.model_digests(&model).unwrap();
         assert_eq!(changed_external.0, first.0);
         assert_ne!(changed_external.1, first.1);
+        assert!(changed_external.1.is_some_and(|d| d != [0; 32]));
         #[cfg(unix)]
         {
             let modified = fs::metadata(&external).unwrap().modified().unwrap();
             fs::write(&external, b"weights-c").unwrap();
             fs::File::options().write(true).open(&external).unwrap().set_modified(modified).unwrap();
-            assert_eq!(hub.model_digests(&model).unwrap().1, Some(pm_cache::sha256_bytes(b"weights-c")), "ctime detects same-length edits even when mtime is restored");
+            let restored_mtime = hub.model_digests(&model).unwrap();
+            assert_eq!(restored_mtime.0, first.0);
+            assert_ne!(
+                restored_mtime.1,
+                changed_external.1,
+                "ctime detects same-length edits even when mtime is restored"
+            );
+            assert!(restored_mtime.1.is_some_and(|d| d != [0; 32]));
         }
         let external_before_model_change = hub.model_digests(&model).unwrap().1;
         fs::write(&model, b"model-b").unwrap();
@@ -1244,11 +1191,16 @@ mod tests {
             .set_modified(SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(2)).unwrap();
         let changed_model = hub.model_digests(&model).unwrap();
         assert_ne!(changed_model.0, first.0);
+        assert_ne!(changed_model.0, [0; 32]);
         assert_eq!(changed_model.1, external_before_model_change);
         fs::remove_file(&external).unwrap();
         assert_eq!(hub.model_digests(&model).unwrap(), (changed_model.0, None));
         fs::write(&external, b"weights-new").unwrap();
-        assert_eq!(hub.model_digests(&model).unwrap().1, Some(pm_cache::sha256_bytes(b"weights-new")));
+        let recreated = hub.model_digests(&model).unwrap();
+        assert_eq!(recreated.0, changed_model.0);
+        assert!(recreated.1.is_some_and(|d| d != [0; 32]));
+        assert_ne!(recreated.1, external_before_model_change);
+        assert_eq!(hub.model_digests(&model).unwrap(), recreated);
     }
 }
 

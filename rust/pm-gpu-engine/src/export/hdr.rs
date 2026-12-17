@@ -16,15 +16,7 @@ impl ExportFormat {
     }
 }
 
-/// Matches engine::hdr::HdrColorMetadata; encoders remain in the product layer.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct HdrColorMetadata {
-    pub primaries: [[f32; 2]; 3],
-    pub white_xy: [f32; 2],
-    pub reference_white_nits: f32,
-    pub peak_linear: f32,
-    pub transfer: &'static str,
-}
+pub use pm_render_contract::hdr::HdrColorMetadata;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct OutputContract {
@@ -45,13 +37,8 @@ impl OutputContract {
             } else {
                 ExportFormat::SdrRgba8
             },
-            hdr: hdr_export.then(|| HdrColorMetadata {
-                primaries: [[0.64, 0.33], [0.30, 0.60], [0.15, 0.06]],
-                white_xy: [0.3127, 0.3290],
-                reference_white_nits: 100.0,
-                peak_linear: 2.0f32.powf(parameters.get(index::HDR_MAX_EV)),
-                transfer: "linear",
-            }),
+            hdr: hdr_export
+                .then(|| HdrColorMetadata::linear_srgb_d65(parameters.get(index::HDR_MAX_EV))),
             sdr_rendition: std::array::from_fn(|i| {
                 if sdr_active {
                     parameters.get(index::SDR_RENDITION_BASE + i)

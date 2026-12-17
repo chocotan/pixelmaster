@@ -261,18 +261,14 @@ fn export_one(
         catalog,
     } = inputs?;
     let _guard = catalog.as_ref().map(ModelCatalogSnapshot::enter);
-    // The batch pins the release selection at submission. File verification stays off the UI thread.
-    let verify_beauty = |session: &Session| -> Result<()> {
-        if beauty::is_active(&photo.params) {
-            models::verify_beauty(
-                catalog.as_ref().context("缺少导出美颜模型快照")?,
-                session.config().retouch_models_dir.as_deref(),
-                beauty::active_models(&photo.params),
-            )?;
-        }
-        Ok(())
-    };
-    verify_beauty(session)?;
+    // The batch pins the release selection at submission. Fast file presence stays off the UI thread.
+    if beauty::is_active(&photo.params) {
+        models::verify_beauty(
+            catalog.as_ref().context("缺少导出美颜模型快照")?,
+            session.config().retouch_models_dir.as_deref(),
+            beauty::active_models(&photo.params),
+        )?;
+    }
     if std::env::var_os("PM_DESKTOP_TRACE").is_some() {
         eprintln!("[export] restore catalog={catalog:?}");
     }
@@ -298,15 +294,17 @@ fn export_one(
     cancel.check_stamp(&operation)?;
     check_source()?;
     tools::restore(session, photo)?;
-    models::restore(session, photo, &document, None)?;
+    let restored_summary = models::restore(session, photo, &document, None)?;
     masks::apply(session, photo, &document)?;
     cancel.check_stamp(&operation)?;
     // SDK 在目标的父目录中暂存编码结果，无需预先创建占位文件。
     let staging =
         StagingDir::new(&dir).with_context(|| format!("无法创建导出暂存目录 {}", dir.display()))?;
     let staged = staging.0.join(".pm-pending");
+    let mut export_recipe = render::recipe(photo);
+    beauty::sanitize_active_face(&mut export_recipe.params, restored_summary.as_ref());
     let result = session.export(
-        &render::recipe(photo),
+        &export_recipe,
         ExportOptions {
             path: staged.clone(),
             format: format.clone(),
@@ -332,7 +330,6 @@ fn export_one(
             "人像识别模型已变更或不可用，请重新导出"
         );
     }
-    verify_beauty(session)?;
     let stem = photo
         .path
         .file_stem()

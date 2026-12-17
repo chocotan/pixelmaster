@@ -174,6 +174,9 @@ impl Session {
                 if *degree == 0.0 { continue; }
                 let paths = pm_ai::model_paths::resolve_retouch_paths(dir, retouch::STAGE_SPECS[i].preset.key());
                 files.push(FilePin::capture(&paths.model)?);
+                if let Some(ext) = crate::cache_hub::external_weights_candidate(&paths.model) {
+                    files.push(FilePin::capture(&ext)?);
+                }
                 if paths.report.is_file() {
                     files.push(FilePin::capture(&paths.report)?);
                 }

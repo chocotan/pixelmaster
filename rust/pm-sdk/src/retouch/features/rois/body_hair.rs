@@ -1,0 +1,390 @@
+use pm_ai::body_parser::{
+    LocalToneSemantic as Sem, LOCAL_TONE_CHANNELS, LOCAL_TONE_PERSON_SLOTS, LOCAL_TONE_SEMANTICS,
+};
+
+use crate::retouch::features::{Context, MaskMode, Roi};
+
+const CORE_NEIGHBOR_DIRS: [(isize, isize); 8] = [
+    (-1, 0), (1, 0), (0, -1), (0, 1), (-1, -1), (1, -1), (-1, 1), (1, 1),
+];
+
+fn kp_midpoint(a: [f32; 3], a_ok: bool, b: [f32; 3], b_ok: bool) -> Option<(f64, f64)> {
+    match (a_ok, b_ok) {
+        (true, true) => Some(((a[0] + b[0]) as f64 * 0.5, (a[1] + b[1]) as f64 * 0.5)),
+        (true, false) => Some((a[0] as f64, a[1] as f64)),
+        (false, true) => Some((b[0] as f64, b[1] as f64)),
+        (false, false) => None,
+    }
+}
+
+#[inline]
+fn standard_roi(rect: [u32; 4], slot: usize, semantic: Sem) -> Roi {
+    Roi { rect, slot, semantic: semantic as usize, iris: false, mode: MaskMode::Standard }
+}
+
+impl Context {
+    fn active_slot_face(&self, slot: usize) -> Option<i32> {
+        let face_id = self.analysis.slot_faces.get(slot).copied().unwrap_or(-1);
+        (!self.active_face.is_some_and(|id| id != face_id)).then_some(face_id)
+    }
+
+    fn collect_body_slot_rois(
+        &self,
+        mut rects_for: impl FnMut(usize, i32) -> Vec<[u32; 4]>,
+        mut fallback: impl FnMut(usize, &mut Vec<Roi>),
+    ) -> Vec<Roi> {
+        let mut rois = Vec::new();
+        for slot in 0..LOCAL_TONE_PERSON_SLOTS {
+            let Some(face_id) = self.active_slot_face(slot) else { continue };
+            let rects = rects_for(slot, face_id);
+            if !rects.is_empty() {
+                rois.extend(rects.into_iter().map(|r| standard_roi(r, slot, Sem::BodySkin)));
+            } else {
+                fallback(slot, &mut rois);
+            }
+        }
+        rois
+    }
+
+    pub(super) fn clothes_rois(&self) -> &[Roi] {
+        self.clothes.get_or_init(|| {
+            let body_exp = if self.warp_active { 1.2 } else { 1.1 };
+            (0..LOCAL_TONE_PERSON_SLOTS)
+                .filter(|&slot| self.active_slot_face(slot).is_some())
+                .filter_map(|slot| {
+                    self.project_raw_bound(slot, 0, body_exp).map(|r| standard_roi(r, slot, Sem::Clothes))
+                })
+                .collect()
+        })
+    }
+
+    pub(super) fn upper_body_rois(&self) -> &[Roi] {
+        self.upper_bodies.get_or_init(|| {
+            self.collect_body_slot_rois(
+                |slot, face_id| self.armpit_rois_for_slot(slot, face_id),
+                |slot, rois| {
+                    if let Some(body) = self.bodies.iter().find(|r| r.slot == slot) {
+                        let bh = body.rect[3].saturating_sub(body.rect[1]);
+                        let upper_b = (body.rect[1] + ((bh as f64 * 0.55).ceil() as u32).max(64))
+                            .min(body.rect[3]);
+                        rois.push(standard_roi([body.rect[0], body.rect[1], body.rect[2], upper_b], slot, Sem::BodySkin));
+                    }
+                },
+            )
+        })
+    }
+
+    pub(super) fn hand_rois(&self) -> &[Roi] {
+        self.hands.get_or_init(|| {
+            self.collect_body_slot_rois(
+                |slot, face_id| self.hand_rois_for_slot(slot, face_id),
+                |slot, rois| {
+                    if let Some(body) = self.bodies.iter().find(|r| r.slot == slot) {
+                        rois.push(standard_roi(body.rect, slot, Sem::BodySkin));
+                    }
+                },
+            )
+        })
+    }
+
+    pub(super) fn body_blemish_rois(&self) -> &[Roi] {
+        self.body_blemish_rois.get_or_init(|| {
+            self.collect_body_slot_rois(
+                |slot, _| self.body_blemish_rois_for_slot(slot),
+                |slot, rois| rois.extend(self.bodies.iter().filter(|r| r.slot == slot).copied()),
+            )
+        })
+    }
+
+    pub(super) fn hair_halo_rois(&self) -> &(Vec<Roi>, Vec<Roi>) {
+        self.hair_halos.get_or_init(|| {
+            let (mut strands, mut halos) = (Vec::new(), Vec::new());
+            let hair_sem = Sem::Hair as usize;
+            for slot in 0..LOCAL_TONE_PERSON_SLOTS {
+                let Some(face_id) = self.active_slot_face(slot) else { continue };
+                for rect in self.qsf_hair_halo_rois_for_slot(slot, face_id, &self.raw_bounds[slot]) {
+                    strands.push(Roi { rect, slot, semantic: hair_sem, iris: false, mode: MaskMode::HairPersonHalo });
+                    halos.push(Roi { rect, slot, semantic: hair_sem, iris: false, mode: MaskMode::HairHalo });
+                }
+                if strands.is_empty() {
+                    strands.extend(self.hairs.iter().filter(|r| r.slot == slot).map(|r| {
+                        Roi { mode: MaskMode::HairPersonHalo, ..*r }
+                    }));
+                }
+            }
+            (strands, halos)
+        })
+    }
+
+    /// Build `StageId::Qsf` ROIs in source space:
+    /// 1. Primary `hair_head` block aligned with `ml/models/qsf/README.md` (`1.45x` face bbox shifted up 5%).
+    /// 2. Overlapping source-density outer-silhouette perimeter blocks (`<= 1280px` edge -> `<= 2.5x`
+    ///    downscale at 512px) covering hanging hair & crown outside `hair_head`'s safe interior so thin
+    ///    flyaway strands stay resolvable on large/tall portraits.
+    pub(in crate::retouch::features) fn qsf_hair_halo_rois_for_slot(
+        &self,
+        slot: usize,
+        face_id: i32,
+        slot_bounds: &[[usize; 4]; 4],
+    ) -> Vec<[u32; 4]> {
+        let [hl, ht, hr, hb] = slot_bounds[3];
+        let a = &self.analysis;
+        let (Some(bank), pw, ph) = (a.local_tone_bank.as_deref(), a.proxy_width as usize, a.proxy_height as usize) else {
+            return Vec::new();
+        };
+        if hr <= hl || hb <= ht || pw == 0 || ph == 0 { return Vec::new(); }
+        let (src_w, src_h) = (a.source_width as f64, a.source_height as f64);
+        let (sx, sy) = (src_w / pw as f64, src_h / ph as f64);
+        let hair_src = [hl as f64 * sx, ht as f64 * sy, hr as f64 * sx, hb as f64 * sy];
+
+        let [fl, ft, fr, fb] = slot_bounds[1];
+        let face_src = if fr > fl && fb > ft {
+            Some([fl as f64 * sx, ft as f64 * sy, fr as f64 * sx, fb as f64 * sy])
+        } else {
+            usize::try_from(face_id).ok().and_then(|id| a.context.faces.get(id)).and_then(|f| {
+                let [x0, y0, x1, y1] = f.bbox;
+                (x1 > x0 && y1 > y0 && f.bbox.iter().all(|v| v.is_finite()))
+                    .then_some([x0 as f64, y0 as f64, x1 as f64, y1 as f64])
+            })
+        };
+
+        let mut rects = Vec::new();
+        let mut head_box_opt = None;
+        if let Some([fl, ft, fr, fb]) = face_src {
+            let (fw, fh) = ((fr - fl).max(1.0), (fb - ft).max(1.0));
+            let (cx, cy) = (0.5 * (fl + fr), 0.5 * (ft + fb) - fh * 0.05);
+            let base_side = fw.max(fh) * 1.45;
+            // Expand head box upward cleanly when tall hair/crown flyaway halo rises above 1.45x face bbox.
+            let crown_pad = (fw.max(fh) * 0.25).clamp(24.0, 200.0);
+            let top = (cy - base_side * 0.5).min((hair_src[1] - crown_pad).max(0.0));
+            let bottom = cy + base_side * 0.5;
+            let head_side = base_side.max(bottom - top);
+            let head_box = [cx - head_side * 0.5, bottom - head_side, cx + head_side * 0.5, bottom];
+            if let Some(rect) = self.project(head_box, 1.0) {
+                rects.push(rect);
+                head_box_opt = Some((head_box, head_side));
+            }
+        }
+
+        const MAX_TILE_SRC: f64 = 1280.0;
+        let base_min = (src_w.max(src_h) * 0.5).clamp(64.0, 1120.0);
+        let tile_edge = head_box_opt.map_or(base_min, |(_, hs)| hs.max(base_min))
+            .min(MAX_TILE_SRC).min(src_w.max(src_h)).max(32.0);
+        let stride = (tile_edge * 0.68).max(16.0);
+        let pad = (tile_edge - stride) * 0.5;
+        let safe_head = head_box_opt.and_then(|(hb_src, hs)| {
+            (hs <= 1400.0).then(|| {
+                let m = hs * 0.10;
+                [
+                    if hb_src[0] <= 0.0 { 0.0 } else { hb_src[0] + m },
+                    if hb_src[1] <= 0.0 { 0.0 } else { hb_src[1] + m },
+                    if hb_src[2] >= src_w { src_w } else { hb_src[2] - m },
+                    if hb_src[3] >= src_h { src_h } else { hb_src[3] - m },
+                ]
+            })
+        });
+
+        let halo_px_x = ((tile_edge * 0.05) * pw as f64 / src_w).round().clamp(2.0, 24.0) as isize;
+        let halo_px_y = ((tile_edge * 0.05) * ph as f64 / src_h).round().clamp(2.0, 24.0) as isize;
+        let (grid_x0, grid_y0) = ((hair_src[0] - pad).max(0.0), (hair_src[1] - pad).max(0.0));
+        let grid_w = (((hair_src[2] + pad - grid_x0).max(1.0)) / stride).ceil() as usize + 1;
+        let grid_h = (((hair_src[3] + pad - grid_y0).max(1.0)) / stride).ceil() as usize + 1;
+        let mut active_cells = vec![false; grid_w * grid_h];
+        let mut any_uncovered = false;
+
+        let (hair_ch, face_ch) = (Sem::Hair as usize, Sem::FaceSkin as usize);
+        let is_solid_core = |px: usize, py: usize| {
+            CORE_NEIGHBOR_DIRS.iter().all(|&(dx, dy)| {
+                let nx = (px as isize + dx * halo_px_x).clamp(0, pw as isize - 1) as usize;
+                let ny = (py as isize + dy * halo_px_y).clamp(0, ph as isize - 1) as usize;
+                let nbase = (ny * pw + nx) * LOCAL_TONE_CHANNELS + slot * LOCAL_TONE_SEMANTICS;
+                bank[nbase + hair_ch] > 180 && bank[nbase + face_ch] < 40
+            })
+        };
+
+        for py in ht..hb {
+            let y_src = (py as f64 + 0.5) * sy;
+            let row = py * pw * LOCAL_TONE_CHANNELS;
+            for px in hl..hr {
+                let sbase = row + px * LOCAL_TONE_CHANNELS + slot * LOCAL_TONE_SEMANTICS;
+                let hair = bank[sbase + hair_ch];
+                if hair <= 12 || bank[sbase + face_ch] >= 180 || (hair > 200 && is_solid_core(px, py)) {
+                    continue;
+                }
+                let x_src = (px as f64 + 0.5) * sx;
+                if safe_head.is_some_and(|[sl, st, sr, sb]| x_src >= sl && x_src <= sr && y_src >= st && y_src <= sb) {
+                    continue;
+                }
+                let ci = ((x_src - grid_x0) / stride).floor().clamp(0.0, (grid_w - 1) as f64) as usize;
+                let cj = ((y_src - grid_y0) / stride).floor().clamp(0.0, (grid_h - 1) as f64) as usize;
+                active_cells[cj * grid_w + ci] = true;
+                any_uncovered = true;
+            }
+        }
+
+        if any_uncovered {
+            for cj in 0..grid_h {
+                for ci in 0..grid_w {
+                    if !active_cells[cj * grid_w + ci] { continue; }
+                    let tx0 = (grid_x0 + ci as f64 * stride - pad).clamp(0.0, (src_w - tile_edge).max(0.0));
+                    let ty0 = (grid_y0 + cj as f64 * stride - pad).clamp(0.0, (src_h - tile_edge).max(0.0));
+                    if let Some(rect) = self.project([tx0, ty0, (tx0 + tile_edge).min(src_w), (ty0 + tile_edge).min(src_h)], 1.0) {
+                        if !rects.contains(&rect) {
+                            rects.push(rect);
+                            if rects.len() >= 25 { return rects; }
+                        }
+                    }
+                }
+            }
+        }
+        rects
+    }
+
+    /// Connected-component exposed body-skin ROIs (`BodySkin \ AllFace`) matching
+    /// `prepare_exposed_skin_inputs.py` so arms, neck/chest, and legs are inferred at crisp
+    /// local resolution rather than crushed inside one full-person bounding box.
+    pub(in crate::retouch::features) fn body_blemish_rois_for_slot(&self, slot: usize) -> Vec<[u32; 4]> {
+        let a = &self.analysis;
+        let (Some(bank), pw, ph) = (a.local_tone_bank.as_deref(), a.proxy_width as usize, a.proxy_height as usize) else {
+            return Vec::new();
+        };
+        if pw == 0 || ph == 0 { return Vec::new(); }
+        let (body_ch, face_ch) = (Sem::BodySkin as usize, Sem::AllFace as usize);
+        let active: Vec<bool> = (0..pw * ph).map(|i| {
+            let sbase = i * LOCAL_TONE_CHANNELS + slot * LOCAL_TONE_SEMANTICS;
+            bank[sbase + body_ch] > 24 && bank[sbase + face_ch] <= 24
+        }).collect();
+        let min_area = ((pw * ph) / 1500).max(20);
+        let (mut visited, mut queue, mut comps) = (vec![false; pw * ph], Vec::with_capacity(256), Vec::new());
+        for sy in 0..ph {
+            for sx in 0..pw {
+                let start = sy * pw + sx;
+                if !active[start] || visited[start] { continue; }
+                visited[start] = true;
+                queue.clear();
+                queue.push((sx, sy));
+                let (mut head, mut x0, mut y0, mut x1, mut y1) = (0usize, sx, sy, sx + 1, sy + 1);
+                while head < queue.len() {
+                    let (cx, cy) = queue[head];
+                    head += 1;
+                    x0 = x0.min(cx); y0 = y0.min(cy); x1 = x1.max(cx + 1); y1 = y1.max(cy + 1);
+                    for ny in cy.saturating_sub(1)..=(cy + 1).min(ph - 1) {
+                        for nx in cx.saturating_sub(1)..=(cx + 1).min(pw - 1) {
+                            let ni = ny * pw + nx;
+                            if active[ni] && !visited[ni] {
+                                visited[ni] = true;
+                                queue.push((nx, ny));
+                            }
+                        }
+                    }
+                }
+                if queue.len() >= min_area { comps.push((queue.len(), x0, y0, x1, y1)); }
+            }
+        }
+        comps.sort_by(|a, b| b.0.cmp(&a.0));
+        let (sx_scale, sy_scale) = (a.source_width as f64 / pw as f64, a.source_height as f64 / ph as f64);
+        let src_max = (a.source_width.max(a.source_height) as f64).max(1.0);
+        let mut rects = Vec::new();
+        for (_, x0, y0, x1, y1) in comps.into_iter().take(8) {
+            let (sl, st, sr, sb) = (x0 as f64 * sx_scale, y0 as f64 * sy_scale, x1 as f64 * sx_scale, y1 as f64 * sy_scale);
+            let (cw, ch) = ((sr - sl).max(1.0), (sb - st).max(1.0));
+            let oversized = cw.max(ch) > 0.42 * src_max || cw / ch > 1.9 || ch / cw > 1.9;
+            if oversized && rects.len() <= 8 {
+                let sub_boxes = if cw >= ch {
+                    [[sl, st, sl + cw * 0.58, sb], [sl + cw * 0.42, st, sr, sb]]
+                } else {
+                    [[sl, st, sr, st + ch * 0.58], [sl, st + ch * 0.42, sr, sb]]
+                };
+                for sub_box in sub_boxes {
+                    if let Some(rect) = self.project(sub_box, 1.25) { rects.push(rect); }
+                }
+            } else if let Some(rect) = self.project([sl, st, sr, sb], 1.35) {
+                rects.push(rect);
+            }
+            if rects.len() >= 10 { break; }
+        }
+        rects
+    }
+
+    /// Pose-wrist-guided square hand/forearm ROIs matching `gen_batch3_pairs.py::detect_hand_crops` 1:1.
+    pub(in crate::retouch::features) fn hand_rois_for_slot(&self, slot: usize, face_id: i32) -> Vec<[u32; 4]> {
+        let Some(pose) = self.pose_for_slot(slot, face_id) else { return Vec::new(); };
+        let kps = &pose.keypoints;
+        let (w, h) = (self.analysis.source_width as f64, self.analysis.source_height as f64);
+        let mut rects = Vec::new();
+        // COCO-17: left (elbow=7, wrist=9), right (elbow=8, wrist=10)
+        for (el_i, wr_i) in [(7usize, 9usize), (8usize, 10usize)] {
+            let (wr, el) = (kps[wr_i], kps[el_i]);
+            if wr[2] < 0.35 || !wr[0].is_finite() || !wr[1].is_finite() { continue; }
+            let (wx, wy) = (wr[0] as f64, wr[1] as f64);
+            if wx < 0.0 || wy < 0.0 || wx >= w || wy >= h { continue; }
+            let (cx, cy, rad) = if el[2] >= 0.25 && el[0].is_finite() && el[1].is_finite() {
+                let (vx, vy) = (wx - el[0] as f64, wy - el[1] as f64);
+                let forearm = vx.hypot(vy);
+                if forearm < 16.0 { continue; }
+                (wx + 0.20 * vx, wy + 0.20 * vy, (forearm * 0.78).max(48.0))
+            } else {
+                (wx, wy, (w.min(h) * 0.14).max(48.0))
+            };
+            if let Some(rect) = self.project([cx - rad, cy - rad, cx + rad, cy + rad], 1.0) { rects.push(rect); }
+        }
+        rects
+    }
+
+    pub(in crate::retouch::features) fn armpit_rois_for_slot(&self, slot: usize, face_id: i32) -> Vec<[u32; 4]> {
+        let Some(pose) = self.pose_for_slot(slot, face_id) else { return Vec::new(); };
+        let face_opt = usize::try_from(face_id).ok().and_then(|id| self.analysis.context.faces.get(id));
+        let kps = &pose.keypoints;
+        // COCO-17: 5=left_shoulder, 6=right_shoulder, 7=left_elbow, 8=right_elbow, 11=left_hip, 12=right_hip
+        let (l_sh, r_sh, l_el, r_el, l_hip, r_hip) = (kps[5], kps[6], kps[7], kps[8], kps[11], kps[12]);
+        let kp_ok = |kp: [f32; 3], thr: f32| kp[2] >= thr && kp[0].is_finite() && kp[1].is_finite();
+        let (l_ok, r_ok) = (kp_ok(l_sh, 0.25), kp_ok(r_sh, 0.25));
+        let (lh_ok, rh_ok) = (kp_ok(l_hip, 0.20), kp_ok(r_hip, 0.20));
+        let (le_ok, re_ok) = (kp_ok(l_el, 0.25), kp_ok(r_el, 0.25));
+        let Some((sh_mx, sh_my)) = kp_midpoint(l_sh, l_ok, r_sh, r_ok) else { return Vec::new(); };
+        let hip_mid = kp_midpoint(l_hip, lh_ok, r_hip, rh_ok);
+        let (sh_dx, sh_dy) = if l_ok && r_ok {
+            ((r_sh[0] - l_sh[0]) as f64, (r_sh[1] - l_sh[1]) as f64)
+        } else { (0.0, 0.0) };
+        let sh_w = sh_dx.hypot(sh_dy);
+
+        // Pose-angle-invariant anatomical torso scale (`ref_scale`) for both front and side-profile poses.
+        let torso_scale = hip_mid.map_or(0.0, |(hx, hy)| (hx - sh_mx).hypot(hy - sh_my)) * 0.66;
+        let arm_len = |sh: [f32; 3], el: [f32; 3], ok: bool| {
+            if ok { ((el[0] - sh[0]) as f64).hypot((el[1] - sh[1]) as f64) } else { 0.0 }
+        };
+        let arm_raw = arm_len(l_sh, l_el, l_ok && le_ok).max(arm_len(r_sh, r_el, r_ok && re_ok)) * 1.15;
+        let arm_scale = if torso_scale > 16.0 { arm_raw.min(torso_scale * 1.45) } else { arm_raw };
+        let face_scale = face_opt.map_or(0.0, |f| (f.bbox[2] - f.bbox[0]).abs() as f64 * 2.1);
+        let mut ref_scale = sh_w.max(torso_scale).max(arm_scale);
+        if ref_scale < 16.0 { ref_scale = face_scale; }
+        if ref_scale < 16.0 { return Vec::new(); }
+
+        let (down_x, down_y) = if let Some((hx, hy)) = hip_mid {
+            let (vx, vy) = (hx - sh_mx, hy - sh_my);
+            let len = vx.hypot(vy);
+            if len > 10.0 { (vx / len, vy / len) } else { (0.0, 1.0) }
+        } else if sh_w > 12.0 {
+            let (px, py) = (-sh_dy / sh_w, sh_dx / sh_w);
+            if py >= 0.0 { (px, py) } else { (-px, -py) }
+        } else { (0.0, 1.0) };
+
+        let mut rects = Vec::new();
+        let mut push_sq = |cx: f64, cy: f64, rad: f64| {
+            if let Some(rect) = self.project([cx - rad, cy - rad, cx + rad, cy + rad], 1.0) { rects.push(rect); }
+        };
+        if l_ok && r_ok && sh_w >= ref_scale * 0.42 {
+            // Front / 3/4 pose: emit tight left & right armpit ROIs centered on the armpit crease.
+            let (in_x, in_y) = (sh_dx / sh_w, sh_dy / sh_w);
+            let radius = ref_scale * 0.28;
+            push_sq(l_sh[0] as f64 + down_x * ref_scale * 0.34 + in_x * sh_w * 0.08,
+                l_sh[1] as f64 + down_y * ref_scale * 0.34 + in_y * sh_w * 0.08, radius);
+            push_sq(r_sh[0] as f64 + down_x * ref_scale * 0.34 - in_x * sh_w * 0.08,
+                r_sh[1] as f64 + down_y * ref_scale * 0.34 - in_y * sh_w * 0.08, radius);
+        } else {
+            // Side-profile pose (collapsed `sh_w` or single visible shoulder): one centered armpit ROI.
+            push_sq(sh_mx + down_x * ref_scale * 0.36, sh_my + down_y * ref_scale * 0.36, ref_scale * 0.30);
+        }
+        rects
+    }
+}

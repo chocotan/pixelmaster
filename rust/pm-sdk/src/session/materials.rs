@@ -343,7 +343,10 @@ impl Session {
             self.doc.decoded = Some(source.material().decoded.clone());
         }
         if let Some(analysis) = exchange.materials.analysis.as_ref() {
-            self.doc.analysis = Some(analysis.material().analysis.clone());
+            let handle = analysis.material().analysis.clone();
+            pm_ai::warp::register_analysis_warp_identity(&handle);
+            crate::overlays::register_analysis_handle(&handle);
+            self.doc.analysis = Some(handle);
         }
         Ok(exchange)
     }

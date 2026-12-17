@@ -20,7 +20,6 @@ impl Session {
             width,
             height,
         } = req_rect;
-        let wocan_keep = plan.sub.wocan_keep;
         let exact_pos = match view {
             View::Region { .. } => self
                 .retouch
@@ -132,9 +131,9 @@ impl Session {
                         });
                     let mut dirty_domains = DomainMask::NONE;
                     for &i in &EXEC_ORDER {
-                        let expected_up = feature_upstream_for_view_mode(
+                        let expected_up = feature_upstream_for_view_mode_sub(
                             strengths,
-                            wocan_keep,
+                            plan.sub,
                             i,
                             view,
                             plan.exact_stage(i),
@@ -175,10 +174,10 @@ impl Session {
                             carried_cov[i] = self.retouch.coverage_for(&old.key, i);
                             self.diagnostics.detailed.stage_warp_carried += 1;
                             if matches!(view, View::Preview | View::Comparison) {
-                                let old_dk = feature_delta_key(
+                                let old_dk = feature_delta_key_sub(
                                     &old.geom_key,
                                     strengths,
-                                    wocan_keep,
+                                    plan.sub,
                                     i,
                                     StageQuality::Exact,
                                 );
@@ -186,10 +185,10 @@ impl Session {
                                     self.retouch.feature_delta_cache.get(&old_dk).map(|d| d.as_ref().clone())
                                 {
                                     carried_delta_pairs.push((
-                                        feature_delta_key(
+                                        feature_delta_key_sub(
                                             &plan.geom_key,
                                             strengths,
-                                            wocan_keep,
+                                            plan.sub,
                                             i,
                                             StageQuality::Exact,
                                         ),

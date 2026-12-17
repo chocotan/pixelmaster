@@ -33,8 +33,10 @@ pub fn snapshot(src: &PhotoEntry, include_tools: bool) -> PhotoEntry {
 }
 
 pub fn recipe(photo: &PhotoEntry) -> Recipe {
+    let mut params = photo.params;
+    crate::beauty::sanitize_active_face(&mut params, None);
     Recipe {
-        params: photo.params,
+        params,
         dcp_profile_path: photo.dcp_profile_path().map(Into::into),
         curves: photo.curves.clone(),
         local_curves: photo.local_curves.clone(),
@@ -641,7 +643,8 @@ impl Renderer {
         };
         let job = ViewportJob::for_region(canvas, rect, extent, 0, 0, quality)
             .with_neutral(target.original);
-        let recipe = recipe(photo);
+        let mut recipe = recipe(photo);
+        beauty::sanitize_active_face(&mut recipe.params, info.ai_analysis.as_ref());
         let before = Instant::now();
         let neutral = if target.split {
             let base = session.render_viewport(&recipe, job.clone().with_neutral(true), None)?;

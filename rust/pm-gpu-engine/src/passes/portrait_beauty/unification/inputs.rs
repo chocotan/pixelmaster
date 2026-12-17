@@ -5,6 +5,8 @@ use super::super::{
 };
 use super::UnificationParams;
 use anyhow::{ensure, Result};
+use pm_render_contract::semantics::BANK_STRIDE;
+use pm_render_contract::MAX_SOURCE_DIMENSION;
 /// Original-source interleaved 4 x 17 semantic bytes, packed little-endian in u32.
 #[derive(Clone, Copy)]
 pub struct SemanticPackedMask<'a> {
@@ -44,10 +46,10 @@ impl UnificationInputs<'_> {
             );
             let [w, h] = bank.extent;
             ensure!(
-                w > 0 && h > 0 && w.max(h) <= 16384,
+                w > 0 && h > 0 && w.max(h) <= MAX_SOURCE_DIMENSION,
                 "S3 unification semantic extent out of range"
             );
-            let bytes = u64::from(w) * u64::from(h) * 68;
+            let bytes = u64::from(w) * u64::from(h) * BANK_STRIDE as u64;
             ensure!(
                 bank.buffer.size() == bytes
                     && bytes <= u64::from(device.limits().max_storage_buffer_binding_size)

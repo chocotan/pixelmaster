@@ -47,6 +47,15 @@ impl Session {
         recipe: &Recipe,
         neutral: bool,
     ) -> Result<AdjustParams> {
+        self.prepare_materialized_recipe_with_warp_upload(recipe, neutral, true)
+    }
+
+    pub(crate) fn prepare_materialized_recipe_with_warp_upload(
+        &mut self,
+        recipe: &Recipe,
+        neutral: bool,
+        upload_warp_to_gpu: bool,
+    ) -> Result<AdjustParams> {
         self.cancel.check()?;
         recipe.validate()?;
         if self.doc.path.is_none() {
@@ -101,17 +110,35 @@ impl Session {
                     Ok(())
                 })?;
             }
-            if sig != self.sync.last_geometry_sig {
+            let gpu_stale = sig != self.sync.last_geometry_sig;
+            let support_stale = sig != self.sync.body_support_sig;
+            if upload_warp_to_gpu && gpu_stale {
                 self.sync.geometry_body_support = Some(pm_render_contract::span_timing::measure(
                     "prepare.geometry",
                     "backend.prepare",
                     || masks::upload_geometry_anchors(engine, &analysis, &params),
                 )?);
-                self.sync.last_geometry_sig = sig;
+                self.sync.last_geometry_sig = sig.clone();
+                self.sync.body_support_sig = sig;
+                self.sync.gpu_warp_deferred = false;
+            } else {
+                if !upload_warp_to_gpu && gpu_stale {
+                    self.sync.gpu_warp_deferred = true;
+                }
+                if support_stale {
+                    self.sync.geometry_body_support = Some(pm_render_contract::span_timing::measure(
+                        "prepare.geometry",
+                        "backend.prepare",
+                        || masks::ensure_dense_warp_cached_report(&analysis, &params),
+                    )?);
+                    self.sync.body_support_sig = sig;
+                }
             }
             self.sync.last_active_face = params.active_face;
         } else {
             self.sync.geometry_body_support = None;
+            self.sync.body_support_sig.clear();
+            self.sync.gpu_warp_deferred = false;
             if needs_geometry {
                 let sig = geometry_sig(&params);
                 let engine = self.engine.as_deref().context("renderer unavailable")?;

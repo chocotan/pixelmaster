@@ -1,0 +1,256 @@
+use std::collections::VecDeque;
+
+use anyhow::Result;
+use pm_ai::body_parser::LocalToneSemantic as Sem;
+use rayon::prelude::*;
+
+use crate::retouch::dsp::{box_blur_gray_2d, dilate_blur_2d, smoothstep};
+use crate::retouch::features::rois::{eye_sclera_and_iris_core, SemanticPoint};
+use crate::retouch::features::{Context, MaskMode, Roi};
+use crate::retouch::guards::{face_landmarks_in_roi, rasterize_strict_mole_landmark_protection};
+
+type Checkpoint<'a> = &'a (dyn Fn() -> Result<()> + Sync);
+
+#[derive(Clone, Copy)]
+struct RoiGrid { x0: u32, y0: u32, rw: usize, rh: usize, edge: usize }
+
+impl RoiGrid {
+    fn new(rect: [u32; 4], origin: [u32; 2], edge: usize) -> Self {
+        Self { x0: rect[0] + origin[0], y0: rect[1] + origin[1], rw: (rect[2] - rect[0]) as usize, rh: (rect[3] - rect[1]) as usize, edge }
+    }
+    #[inline]
+    fn x(self, ix: usize) -> f64 { self.x0 as f64 + (ix as f64 + 0.5) * self.rw as f64 / self.edge as f64 - 0.5 }
+    #[inline]
+    fn y(self, iy: usize) -> f64 { self.y0 as f64 + (iy as f64 + 0.5) * self.rh as f64 / self.edge as f64 - 0.5 }
+}
+
+fn sample_pair_grid(
+    context: &Context, rect: [u32; 4], edge: usize, checkpoint: Checkpoint<'_>,
+    sample_px: impl Fn(&SemanticPoint<'_>) -> (f32, f32) + Sync,
+) -> Result<(Vec<f32>, Vec<f32>)> {
+    let grid = RoiGrid::new(rect, context.origin, edge);
+    let (mut a, mut b) = (vec![0.0f32; edge * edge], vec![0.0f32; edge * edge]);
+    a.par_chunks_exact_mut(edge).zip(b.par_chunks_exact_mut(edge))
+        .enumerate().try_for_each(|(y, (ra, rb))| -> Result<()> {
+            checkpoint()?;
+            let py = grid.y(y);
+            for x in 0..edge {
+                let (va, vb) = sample_px(&context.semantic_point(grid.x(x), py));
+                ra[x] = va;
+                rb[x] = vb;
+            }
+            Ok(())
+        })?;
+    Ok((a, b))
+}
+
+#[inline]
+fn sample_eyelid_semantics(point: &SemanticPoint<'_>, slot: usize) -> (f32, f32, f32, f32) {
+    (
+        point.mask(slot, Sem::FaceSkin as usize),
+        point.mask(slot, Sem::EyeWhite as usize),
+        point.mask(slot, Sem::Iris as usize),
+        point.mask(slot, Sem::Brows as usize),
+    )
+}
+
+#[inline]
+pub(super) fn eyelid_crease_excluded(point: &SemanticPoint<'_>, slot: usize, max_sclera: f32, max_iris: f32) -> bool {
+    let (face_skin, sclera, iris, brow) = sample_eyelid_semantics(point, slot);
+    sclera > max_sclera || iris > max_iris || brow > 0.45 || face_skin < 0.15
+}
+
+#[inline]
+fn eyelid_crease_keep(
+    point: &SemanticPoint<'_>, slot: usize, base: f32, max_sclera: f32, max_iris: f32, eye_lo: f32,
+) -> Option<f32> {
+    let (face_skin, sclera, iris, brow) = sample_eyelid_semantics(point, slot);
+    if sclera > max_sclera || iris > max_iris || brow > 0.45 || face_skin < 0.15 { return None; }
+    let skin_pos = smoothstep(0.15, 0.50, face_skin);
+    let eye_excl = smoothstep(eye_lo, max_sclera, sclera.max(iris));
+    let brow_excl = smoothstep(0.18, 0.45, brow);
+    Some(base * skin_pos * (1.0 - eye_excl) * (1.0 - brow_excl))
+}
+
+/// Training-aligned upper-eyelid crease soft elliptical arc band matching
+/// `gen_eyelid_full_dataset.py` (`center=(128,135), axes=(56,25), 202..338 deg`,
+/// dilated 21x13 + Gaussian sigma=4.5 in 256x256 space), aligned to the face eye axis
+/// and gated away from sclera/iris/eyebrows.
+pub(super) fn sample_eyelid_crease(
+    context: &Context, roi: Roi, rect: [u32; 4], edge: usize, checkpoint: Checkpoint<'_>,
+) -> Result<Vec<f32>> {
+    let grid = RoiGrid::new(rect, context.origin, edge);
+    let [cos_a, sin_a] = context.eye_axis_in_output(roi.slot);
+    let scale = edge as f32 / 256.0;
+    let (cx, cy, ax, ay) = (edge as f32 * 0.5, edge as f32 * (135.0 / 256.0), 56.0 * scale, 25.0 * scale);
+    let arc_pts: [[f32; 2]; 49] = std::array::from_fn(|k| {
+        let rad = (202.0 + (338.0 - 202.0) * (k as f32 / 48.0)).to_radians();
+        [ax * rad.cos(), ay * rad.sin()]
+    });
+    let (inv_rx, inv_ry) = (1.0 / (10.5 * scale).max(1.0), 1.0 / (6.5 * scale).max(1.0));
+    let blur_r = (4.5 * scale).round().clamp(1.0, 8.0) as usize;
+    let mut raw_arc = vec![0.0f32; edge * edge];
+    raw_arc.par_chunks_exact_mut(edge).enumerate().try_for_each(|(y, row)| -> Result<()> {
+        checkpoint()?;
+        let (dy0, py) = ((y as f32 + 0.5) - cy, grid.y(y));
+        for (x, dst) in row.iter_mut().enumerate() {
+            let dx0 = (x as f32 + 0.5) - cx;
+            let (lx, ly) = (dx0 * cos_a + dy0 * sin_a, -dx0 * sin_a + dy0 * cos_a);
+            if lx.abs() > ax + 24.0 * scale || ly > 16.0 * scale || ly < -(ay + 24.0 * scale) { continue; }
+            let best_e2 = arc_pts.iter().fold(f32::INFINITY, |acc, pt| {
+                let (ex, ey) = ((lx - pt[0]) * inv_rx, (ly - pt[1]) * inv_ry);
+                acc.min(ex * ex + ey * ey)
+            });
+            if best_e2 >= 4.0 { continue; }
+            let point = context.semantic_point(grid.x(x), py);
+            let Some(skin_keep) = eyelid_crease_keep(&point, roi.slot, 1.0, 0.18, 0.12, 0.04) else { continue };
+            if skin_keep <= 1e-4 { continue; }
+            let band = if best_e2 <= 1.0 { 1.0 } else {
+                let d = best_e2.sqrt() - 1.0;
+                (-0.5 * d * d * 2.2).exp()
+            };
+            *dst = (band * skin_keep).clamp(0.0, 1.0);
+        }
+        Ok(())
+    })?;
+    let mut mask = box_blur_gray_2d(&raw_arc, edge, blur_r);
+    // Re-apply positive face-skin and hard sclera/iris/brow exclusion after blur.
+    mask.par_chunks_exact_mut(edge).enumerate().try_for_each(|(y, row)| -> Result<()> {
+        checkpoint()?;
+        let py = grid.y(y);
+        for (x, v) in row.iter_mut().enumerate() {
+            let c = if v.is_finite() { v.clamp(0.0, 1.0) } else { 0.0 };
+            if c < (1.0 / 255.0) { *v = 0.0; continue; }
+            let point = context.semantic_point(grid.x(x), py);
+            *v = eyelid_crease_keep(&point, roi.slot, c, 0.12, 0.08, 0.02).map_or(0.0, |g| {
+                let g = g.clamp(0.0, 1.0);
+                if g < (1.0 / 255.0) { 0.0 } else { g }
+            });
+        }
+        Ok(())
+    })?;
+    Ok(mask)
+}
+
+pub(super) fn sample_tattoo_body_skin(
+    context: &Context, roi: Roi, rect: [u32; 4], edge: usize, checkpoint: Checkpoint<'_>,
+) -> Result<(Vec<f32>, Vec<f32>)> {
+    sample_pair_grid(context, rect, edge, checkpoint, |point| {
+        let person = point.mask(roi.slot, Sem::WholePerson as usize);
+        let clothes = point.mask(roi.slot, Sem::Clothes as usize);
+        let hair = point.mask(roi.slot, Sem::Hair as usize);
+        let face = point.mask(roi.slot, Sem::AllFace as usize);
+        let body = point.mask(roi.slot, Sem::BodySkin as usize);
+        let skin = (body * (1.0 - (face * 1.25).clamp(0.0, 1.0))).clamp(0.0, 1.0);
+        let excl = clothes.max(hair).max(face).max((1.0 - person.max(body)).clamp(0.0, 1.0));
+        (skin, excl)
+    })
+}
+
+/// Strictly fill interior enclosed black-ink holes inside naked body skin (`BodySkin \ AllFace`)
+/// while never expanding into clothes, cuffs, hair, face, or background.
+pub(super) fn tattoo_fill_ink_holes(mask: &[f32], tattoo_excl_roi: &[f32], edge: usize) -> Vec<f32> {
+    let n = edge * edge;
+    let (mut outside, mut queue) = (vec![false; n], VecDeque::with_capacity(edge * 4));
+    let is_skin = |idx: usize| mask[idx] >= 0.22;
+    let is_excl = |idx: usize| tattoo_excl_roi[idx] >= 0.32;
+    for i in 0..n {
+        let (x, y) = (i % edge, i / edge);
+        if (x == 0 || y == 0 || x + 1 == edge || y + 1 == edge || is_excl(i)) && !is_skin(i) {
+            outside[i] = true;
+            queue.push_back(i);
+        }
+    }
+    while let Some(idx) = queue.pop_front() {
+        let (x, y) = (idx % edge, idx / edge);
+        for (nx, ny) in [(x.wrapping_sub(1), y), (x + 1, y), (x, y.wrapping_sub(1)), (x, y + 1)] {
+            if nx < edge && ny < edge {
+                let ni = ny * edge + nx;
+                if !outside[ni] && !is_skin(ni) {
+                    outside[ni] = true;
+                    queue.push_back(ni);
+                }
+            }
+        }
+    }
+    let (mut is_hole, mut filled) = (vec![false; n], mask.to_vec());
+    for i in 0..n {
+        if !is_skin(i) && !outside[i] && !is_excl(i) { is_hole[i] = true; filled[i] = 1.0; }
+    }
+    let closed = dilate_blur_2d(&filled, edge, 2, 1);
+    (0..n).map(|i| {
+        let excl = tattoo_excl_roi[i];
+        if excl >= 0.25 { return 0.0; }
+        let cand = if is_hole[i] { 1.0 } else if !outside[i] && mask[i] == 0.0 { closed[i] } else { mask[i] };
+        let v = (cand * (1.0 - (excl / 0.25).clamp(0.0, 1.0))).clamp(0.0, 1.0);
+        if v < (1.0 / 255.0) { 0.0 } else { v }
+    }).collect()
+}
+
+pub(super) fn sample_prot_dilation(
+    context: &Context, roi: Roi, rect: [u32; 4], edge: usize, checkpoint: Checkpoint<'_>,
+) -> Result<(Vec<f32>, Vec<f32>)> {
+    sample_pair_grid(context, rect, edge, checkpoint, |point| {
+        let skin = (point.mask(roi.slot, roi.semantic) * (1.0 - point.makeup_protection())).clamp(0.0, 1.0);
+        (skin, point.protection(roi.slot))
+    })
+}
+
+pub(super) fn apply_prot_dilation(
+    context: &Context, roi: Roi, rect: [u32; 4], edge: usize, raw_skin: &[f32], raw_prot: &[f32],
+) -> Vec<f32> {
+    let strict = roi.mode == MaskMode::StrictMole;
+    let prot_dil = dilate_blur_2d(raw_prot, edge, if strict { 4 } else { 3 }, 2);
+    let lm_prot = strict.then(|| face_landmarks_in_roi(context, roi, rect, edge))
+        .flatten().map(|lm| rasterize_strict_mole_landmark_protection(&lm, edge));
+    let scale = if strict { 1.50 } else { 1.35 };
+    (0..edge * edge).map(|i| {
+        let p_seg = (prot_dil[i] * scale).clamp(0.0, 1.0);
+        let p = lm_prot.as_ref().map_or(p_seg, |v| p_seg.max(v[i]));
+        let v = (raw_skin[i] * (1.0 - p)).clamp(0.0, 1.0);
+        if v < (1.0 / 255.0) { 0.0 } else { v }
+    }).collect()
+}
+
+pub(super) fn sample_standard_or_sclera(
+    context: &Context, roi: Roi, rect: [u32; 4], edge: usize, checkpoint: Checkpoint<'_>,
+) -> Result<(Vec<f32>, Vec<f32>)> {
+    let grid = RoiGrid::new(rect, context.origin, edge);
+    let is_eye_sclera = roi.mode == MaskMode::EyeSclera;
+    let mut mask = vec![0.0f32; edge * edge];
+    let fill_row = |y: usize, row: &mut [f32], mut preserve: Option<&mut [f32]>| -> Result<()> {
+        checkpoint()?;
+        let py = grid.y(y);
+        for (x, value) in row.iter_mut().enumerate() {
+            let px = grid.x(x);
+            if is_eye_sclera {
+                let pt = context.semantic_point(px, py);
+                let excl = pt.mask(roi.slot, Sem::FaceSkin as usize)
+                    .max(pt.mask(roi.slot, Sem::Hair as usize))
+                    .max(pt.mask(roi.slot, Sem::Brows as usize))
+                    .max(pt.mask(roi.slot, Sem::Background as usize));
+                let (gate, core) = eye_sclera_and_iris_core(
+                    pt.mask(roi.slot, Sem::EyeWhite as usize), pt.mask(roi.slot, Sem::Iris as usize), excl,
+                );
+                *value = gate;
+                if let Some(p) = preserve.as_deref_mut() { p[x] = core; }
+            } else {
+                *value = context.allowed(px, py, roi);
+                if let Some(p) = preserve.as_deref_mut() {
+                    p[x] = context.mask(px, py, roi.slot, Sem::Iris as usize);
+                }
+            }
+        }
+        Ok(())
+    };
+    let preserved = if roi.iris {
+        let mut preserved = vec![0.0f32; edge * edge];
+        mask.par_chunks_exact_mut(edge).zip(preserved.par_chunks_exact_mut(edge))
+            .enumerate().try_for_each(|(y, (row, preserve))| fill_row(y, row, Some(preserve)))?;
+        preserved
+    } else {
+        mask.par_chunks_exact_mut(edge).enumerate().try_for_each(|(y, row)| fill_row(y, row, None))?;
+        Vec::new()
+    };
+    Ok((mask, preserved))
+}

@@ -248,7 +248,7 @@ fn adjustments(ui: &mut Ui, r: Rect, e: &mut PhotoSession, photo: &mut PhotoEntr
             .auto_shrink([false, false])
             .show(&mut area, |ui| {
                 ui.set_width(INSPECTOR_CONTENT);
-                if let Some(panel) = &e.beauty {
+                if let Some(panel) = &mut e.beauty {
                     if e.tool_pending {
                         ui.disable();
                     }

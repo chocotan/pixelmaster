@@ -1,6 +1,7 @@
 use anyhow::Result;
 use pm_ai::analyzer::PhotoAnalysis;
 use pm_ai::warp::LiquifyParams;
+use pm_cache::SmallLru;
 use pm_engine::{AdjustParams, RenderBackend};
 
 #[derive(Clone, PartialEq, Eq)]
@@ -39,16 +40,16 @@ pub(super) fn build_dense_warp_cached(
         active_face,
         sig_bits,
     };
-    static CACHE: OnceLock<Mutex<Vec<(WarpFieldCacheKey, Arc<pm_ai::warp::DenseWarpBuild>)>>> =
+    const WARP_CACHE_LIMIT: usize = 6;
+    static CACHE: OnceLock<Mutex<SmallLru<WarpFieldCacheKey, Arc<pm_ai::warp::DenseWarpBuild>>>> =
         OnceLock::new();
-    let cache = CACHE.get_or_init(|| Mutex::new(Vec::with_capacity(6)));
-    if let Ok(mut guard) = cache.lock() {
-        if let Some(pos) = guard.iter().position(|(k, _)| *k == key) {
-            let item = guard.remove(pos);
-            let out = item.1.clone();
-            guard.push(item);
-            return Ok(out);
-        }
+    let cache = CACHE.get_or_init(|| Mutex::new(SmallLru::new(WARP_CACHE_LIMIT)));
+    let hit = {
+        let mut guard = cache.lock().unwrap_or_else(|poison| poison.into_inner());
+        guard.get(&key).cloned()
+    };
+    if let Some(hit) = hit {
+        return Ok(hit);
     }
     #[cfg(test)]
     DENSE_WARP_BUILD_COUNT.with(|count| count.set(count.get() + 1));
@@ -58,13 +59,18 @@ pub(super) fn build_dense_warp_cached(
         active_face,
         max_edge,
     )?);
-    if let Ok(mut guard) = cache.lock() {
-        if guard.len() >= 6 {
-            guard.remove(0);
+    let (result, evicted, unused_built) = {
+        let mut guard = cache.lock().unwrap_or_else(|poison| poison.into_inner());
+        if let Some(existing) = guard.get(&key).cloned() {
+            (existing, None, Some(built))
+        } else {
+            let evicted = guard.insert(key, built.clone());
+            (built, evicted, None)
         }
-        guard.push((key, built.clone()));
-    }
-    Ok(built)
+    };
+    drop(evicted);
+    drop(unused_built);
+    Ok(result)
 }
 
 #[cfg(test)]
@@ -85,6 +91,18 @@ pub(crate) fn build_dense_warp_for_params(
     Ok(build_dense_warp_cached(analysis, params, 768)?
         .field
         .clone())
+}
+
+pub(crate) fn ensure_dense_warp_cached_report(
+    analysis: &PhotoAnalysis,
+    params: &AdjustParams,
+) -> Result<pm_ai::warp::BodySupportReport> {
+    let built = pm_render_contract::span_timing::measure(
+        "prepare.denseWarpBuild",
+        "prepare.geometry",
+        || build_dense_warp_cached(analysis, params, 768),
+    )?;
+    Ok(built.body_support.clone())
 }
 
 pub(crate) fn upload_geometry_anchors(

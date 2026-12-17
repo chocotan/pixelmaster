@@ -28,6 +28,8 @@ struct RenderPlan<'a> {
     geom_key: String,
     mask_key: String,
     non_face_l1_key: String,
+    model_generation: u64,
+    model_stamps_sig: Option<u64>,
 }
 
 pub(super) fn transfer_region([x, y, w, h]: [u32; 4], [full_w, full_h]: [u32; 2]) -> [u32; 4] {
@@ -148,6 +150,7 @@ impl Session {
             .context("renderer unavailable")?
             .output_size(&backend_params(self, &native_p))?;
         if !any_enabled {
+            self.ensure_gpu_warp_synced(params)?;
             let hp = backend_params(
                 self,
                 &crate::masks::strip_halide_vertical_stretch_if_pose(
@@ -168,6 +171,7 @@ impl Session {
                 )
             });
         }
+        self.ensure_gpu_warp_synced(params)?;
         self.render_canonical_retouch_region_on_canvas(
             recipe,
             params,
@@ -197,6 +201,70 @@ impl Session {
             _ => frame,
         })
     }
+    /// Ensure the GPU warp texture matches `params` before any GPU pixel producer runs
+    /// whenever `Prepare` deferred warp upload for an interactive relative-grid fast path.
+    fn ensure_gpu_warp_synced(&mut self, params: &AdjustParams) -> Result<()> {
+        if !self.sync.gpu_warp_deferred {
+            return Ok(());
+        }
+        let sig = crate::pipeline::geometry_sig(params);
+        if sig == self.sync.last_geometry_sig {
+            self.sync.gpu_warp_deferred = false;
+            return Ok(());
+        }
+        if let (Some(analysis), Some(engine)) =
+            (self.doc.analysis.clone(), self.engine.as_deref())
+        {
+            self.sync.geometry_body_support =
+                Some(crate::masks::upload_geometry_anchors(engine, &analysis, params)?);
+            self.sync.last_geometry_sig = sig.clone();
+            self.sync.body_support_sig = sig;
+            self.sync.gpu_warp_deferred = false;
+        }
+        Ok(())
+    }
+
+    /// Fast single-`stat` signature over active retouch models (and optional `.data` weights)
+    /// without `canonicalize()` or file-body I/O, guarding interactive warp hits against hot-swaps.
+    pub(super) fn fast_retouch_models_sig(
+        &self,
+        params: &AdjustParams,
+        dir: Option<&Path>,
+    ) -> Option<u64> {
+        let identity = self
+            .cache_hub
+            .active_retouch_model_identity_fast(params, dir)
+            .ok()?;
+        crate::structured_hash::structured_hash(&identity).ok()
+    }
+
+    /// Fast pre-check used by `PreviewCommand::Prepare` to avoid uploading an unused 3MB GPU warp
+    /// texture when `render_retouch_target_inner` will satisfy an interactive liquify drag via
+    /// `interactive_warp_base` without invoking the GPU L1/L3 renderer.
+    pub(crate) fn can_use_interactive_warp_base(&self, recipe: &Recipe) -> bool {
+        let Some(base) = self.retouch.interactive_warp_base.as_ref() else {
+            return false;
+        };
+        if self.doc.analysis.is_none() || base.model_generation != self.retouch.model_generation {
+            return false;
+        }
+        let dir = self.config.retouch_models_dir.as_deref();
+        let params = &recipe.params;
+        let strengths = released_degrees(params, dir);
+        if !strengths.iter().any(|&v| v > 0.0) {
+            return false;
+        }
+        let sub_key = compose_sub_key(SparseSubParams::from_params(params));
+        let keep_tex_q = ((params.keep_texture / 100.0).clamp(0.0, 1.0) * 1000.0).round() as u32;
+        base.strengths == strengths
+            && base.sub_key == sub_key
+            && base.keep_tex_q == keep_tex_q
+            && crate::pipeline::geometry_sig(&base.base_params)
+                != crate::pipeline::geometry_sig(params)
+            && same_non_liquify_frame_transform(&base.base_params, params)
+            && self.fast_retouch_models_sig(params, dir) == Some(base.model_stamps_sig)
+    }
+
     fn render_retouch_target_inner(
         &mut self,
         recipe: &Recipe,
@@ -246,6 +314,7 @@ impl Session {
                 height,
             } = view
             {
+                self.ensure_gpu_warp_synced(params)?;
                 return self.render_canonical_retouch_region(
                     recipe,
                     params,
@@ -261,6 +330,78 @@ impl Session {
             View::Preview | View::Comparison => preview_extent(full_w, full_h),
             _ => (full_w, full_h),
         };
+        // Real-time interactive warp drag over an already-rendered retouched preview:
+        // when ONLY face/body/hair liquify sliders change while dragging (`interactive == true`),
+        // warp the cached exact retouched preview by the relative warp field `W_live o W_base^-1`
+        // so dragging stays <= 10ms without re-running all ONNX models per tick. Settled renders
+        // (`interactive == false`) always bypass this and compute exact warped retouch endpoints.
+        if interactive && matches!(view, View::Preview) && any_enabled {
+            if let (Some(base), Some(analysis)) = (
+                self.retouch.interactive_warp_base.as_ref(),
+                self.doc.analysis.as_ref(),
+            ) {
+                let want_extent = target_extent.unwrap_or(canvas);
+                let sub_key = compose_sub_key(SparseSubParams::from_params(params));
+                let keep_tex_q = ((params.keep_texture / 100.0).clamp(0.0, 1.0) * 1000.0).round() as u32;
+                if base.model_generation == self.retouch.model_generation
+                    && (base.width, base.height) == want_extent
+                    && base.strengths == strengths
+                    && base.sub_key == sub_key
+                    && base.keep_tex_q == keep_tex_q
+                    && crate::pipeline::geometry_sig(&base.base_params)
+                        != crate::pipeline::geometry_sig(params)
+                    && same_non_liquify_frame_transform(&base.base_params, params)
+                    && self.fast_retouch_models_sig(params, dir.as_deref())
+                        == Some(base.model_stamps_sig)
+                {
+                    let provenance = self.render_l1_material_identity(true)?;
+                    let material_scope: String = provenance.0.iter().map(|v| format!("{v:02x}")).collect();
+                    let mp_flag = u8::from(params.makeup_protect > 0.5);
+                    let cur_mask_key = format!(
+                        "{material_scope}:{mp_flag}:{}:0:0:{}:{}:{:?}",
+                        params.active_face.to_bits(),
+                        canvas.0,
+                        canvas.1,
+                        params.crop
+                    );
+                    let cur_non_warp_sig = crate::structured_hash::structured_hash(&(
+                        strip_liquify_params(params),
+                        recipe.dcp_profile_path.as_deref(),
+                        &self.sync.last_curves_sig,
+                    ))
+                    .unwrap_or(0);
+                    if base.mask_key == cur_mask_key && base.non_warp_l3_sig == cur_non_warp_sig {
+                        if let Ok(rel_grid) = crate::masks::compute_relative_warp_grid_cached_768(
+                            analysis,
+                            &base.base_params,
+                            params,
+                            64,
+                            64,
+                        ) {
+                            let rgba = crate::masks::warp_rgba8_by_relative_grid(
+                                &base.rgba,
+                                base.width,
+                                base.height,
+                                &rel_grid,
+                                64,
+                                64,
+                            );
+                            self.diagnostics.timings.cache_status = "interactive_warp_hit".into();
+                            return Ok(Frame {
+                                width: base.width,
+                                height: base.height,
+                                rgba,
+                                gpu_ms: self.diagnostics.timings.backend_wall_ms,
+                                mip: 0,
+                            });
+                        }
+                    }
+                }
+            }
+        }
+        // Any non-relative-grid path (View::Full, View::Comparison, View::Preview miss, or
+        // interactive_warp_base miss) produces GPU L1/L3 pixels and must have current warp uploaded.
+        self.ensure_gpu_warp_synced(params)?;
         let request = PersistentStageCtx {
             params,
             strengths: &strengths,

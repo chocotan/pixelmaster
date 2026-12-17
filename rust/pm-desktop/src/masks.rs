@@ -271,10 +271,12 @@ impl Masks {
         self.hovering_handle = false;
     }
 
-    pub fn portrait_status(&mut self) -> Option<Result<u32, &str>> {
+    pub fn portrait_counts(&mut self) -> Option<Result<(u32, u32, [i32; 4]), &str>> {
         self.analysis.request();
         match &self.analysis {
-            Analysis::Ready(summary, _) => Some(Ok(summary.faces_count)),
+            Analysis::Ready(summary, _) => {
+                Some(Ok((summary.faces_count, summary.poses_count, summary.slot_faces)))
+            }
             Analysis::Failed(message) => Some(Err(message)),
             _ => None,
         }
@@ -283,6 +285,12 @@ impl Masks {
     pub fn retry_portrait(&mut self) {
         if matches!(self.analysis, Analysis::Failed(_)) {
             self.analysis = Analysis::Queued(false);
+        }
+    }
+
+    pub fn reanalyze_portrait(&mut self) {
+        if !matches!(self.analysis, Analysis::Running(_) | Analysis::Queued(_)) {
+            self.analysis = Analysis::Queued(true);
         }
     }
 

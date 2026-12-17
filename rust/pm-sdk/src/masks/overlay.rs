@@ -1,8 +1,12 @@
-use super::{semantic, semantic_bank, OutputToSourceMapper, BANK_STRIDE, PERSON_SLOTS, SEMANTICS_PER_SLOT};
+use super::{semantic_bank, OutputToSourceMapper};
 use crate::liquify::LiquifyState;
 use anyhow::Result;
 use pm_ai::analyzer::PhotoAnalysis;
 use pm_engine::AdjustParams;
+use pm_render_contract::math::bilinear_mix_f32;
+use pm_render_contract::semantics::{
+    LocalMaskTarget, BANK_STRIDE, PERSON_SLOTS, SEMANTICS_PER_SLOT,
+};
 use rayon::prelude::*;
 
 #[inline]
@@ -13,11 +17,22 @@ pub(crate) fn sample_channel(
     let fy = (v * ph as f32 - 0.5).clamp(0.0, (ph - 1) as f32);
     let (x0, y0) = (fx.floor() as usize, fy.floor() as usize);
     let (x1, y1) = ((x0 + 1).min(pw - 1), (y0 + 1).min(ph - 1));
+    let b00 = bank[(y0 * pw + x0) * stride + channel];
+    let b10 = bank[(y0 * pw + x1) * stride + channel];
+    let b01 = bank[(y1 * pw + x0) * stride + channel];
+    let b11 = bank[(y1 * pw + x1) * stride + channel];
+    if (b00 | b10 | b01 | b11) == 0 {
+        return 0.0;
+    }
     let (tx, ty) = (fx - x0 as f32, fy - y0 as f32);
-    let read = |x, y| bank[(y * pw + x) * stride + channel] as f32 / 255.0;
-    let top = read(x0, y0) * (1.0 - tx) + read(x1, y0) * tx;
-    let bottom = read(x0, y1) * (1.0 - tx) + read(x1, y1) * tx;
-    top * (1.0 - ty) + bottom * ty
+    bilinear_mix_f32(
+        b00 as f32 / 255.0,
+        b10 as f32 / 255.0,
+        b01 as f32 / 255.0,
+        b11 as f32 / 255.0,
+        tx,
+        ty,
+    )
 }
 
 #[inline]
@@ -33,13 +48,14 @@ pub(crate) fn sample_bank_bilinear(
 }
 
 fn selection(mask: u8, channel: u8) -> Option<(Option<usize>, usize)> {
-    if channel as usize >= SEMANTICS_PER_SLOT { return None; }
-    match mask {
-        0 => Some((None, channel as usize)),
-        1 if channel == 0 || channel as usize == semantic::BACKGROUND => Some((Some(0), semantic::BACKGROUND)),
-        2..=5 => Some((Some(mask as usize - 2), channel as usize)),
-        _ => None,
-    }
+    let (target, sem) = LocalMaskTarget::from_overlay_pair(mask, channel)?;
+    let slot = match target {
+        LocalMaskTarget::AllPeople => None,
+        LocalMaskTarget::Background => Some(0),
+        LocalMaskTarget::PersonSlot(slot) => Some(slot as usize),
+        LocalMaskTarget::Custom(_) => return None,
+    };
+    Some((slot, sem.as_usize()))
 }
 
 /// Build visual ruby overlay RGBA for inspecting a local mask channel or semantic slot.

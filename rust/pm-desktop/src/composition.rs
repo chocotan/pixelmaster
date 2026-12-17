@@ -289,6 +289,7 @@ impl Composition {
         let (reply, receiver) = mpsc::channel();
         let mut recipe = render::recipe(photo);
         recipe.params = self.params;
+        crate::beauty::sanitize_active_face(&mut recipe.params, None);
         match worker.submit(render::Command::Geometry {
             source,
             recipe: Box::new(recipe),

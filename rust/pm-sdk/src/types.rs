@@ -177,6 +177,10 @@ pub struct BackendInfo {
     pub ptx_target: String,
 }
 
+fn default_slot_faces() -> [i32; 4] {
+    [-1; 4]
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AnalysisSummary {
@@ -190,6 +194,8 @@ pub struct AnalysisSummary {
     pub from_cache: bool,
     pub has_retouch_patches: bool,
     pub warnings: Vec<String>,
+    #[serde(default = "default_slot_faces")]
+    pub slot_faces: [i32; 4],
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

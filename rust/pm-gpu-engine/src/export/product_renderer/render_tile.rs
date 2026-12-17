@@ -115,7 +115,7 @@ impl<C:JobSnapshotCurrent> TileRenderer for ExportProductRenderer<'_,'_,C> {
             let resources=MakeupResources {curves:self.makeup_assets.curves,contour:self.makeup_assets.contour,catchlight_raw:&t[15].texture,catchlight_horizontal:&t[16].texture};
             let images=MakeupTileImages {source:MakeupTileTexture::new(&ctx.device,&t[8].texture,w),source_fields:MakeupTileTexture::new(&ctx.device,&t[2].texture,w),
                 output:MakeupTileTexture::new(&ctx.device,&t[10].texture,core),resources,resource_owner:&ctx.device};
-            let node=self.s6.prepare(pool,self.registry,&p,&self.portrait.makeup,self.makeup_inputs,images,&tile_budget)?;
+            let node=self.s6.prepare_with_slot_mask(pool,self.registry,&p,&self.portrait.makeup,self.makeup_inputs,images,&tile_budget,self.makeup_slot_mask)?;
             let active=!node.is_identity();
             if active {node.submit(&self.windows.producer,|_|self.current.check(self.snapshot,ExportPoint::BeforeSubmit))?;}drop(node);
             let input=if active{&t[10].texture}else{&t[17].texture};

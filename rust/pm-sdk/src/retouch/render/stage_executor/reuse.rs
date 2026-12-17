@@ -88,10 +88,10 @@ impl Session {
             });
         if eligible {
             self.retouch.insert_feature_delta(
-                feature_delta_key(
+                feature_delta_key_sub(
                     cgk,
                     strengths,
-                    frame.sub.wocan_keep,
+                    frame.sub,
                     stage,
                     StageQuality::Exact,
                 ),

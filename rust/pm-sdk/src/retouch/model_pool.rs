@@ -161,7 +161,6 @@ impl Session {
             Some((spec.preset, digests, if spec.id.is_tiled() { "tiled" } else { "single_pass" }))
         }).collect();
         if max_warmup == 0 || jobs.is_empty() || self.configure_ai_runtime().is_err() { return; }
-        let Ok(catalog) = pm_ai::model_paths::ModelCatalogSnapshot::capture_runtime() else { return };
         let current = self.warmup.generation.clone();
         let foreground = self.warmup.foreground.clone();
         let cache_dir = self.config.cache_dir.clone();
@@ -185,8 +184,7 @@ impl Session {
                     let key = RetouchModelKey::build_with_contract(
                         preset.key(), digests.0, digests.1, ep, &device_uuid, tiling, true,
                     );
-                    let Ok(binding) = catalog.verified_retouch_binding(&directory, preset.key()) else { continue };
-                    let paths = pm_ai::retouch_endpoint::RetouchPaths::from_model(&binding.path);
+                    let paths = pm_ai::model_paths::resolve_retouch_paths(&directory, preset.key());
                     if cache_hub.model_digests(&paths.model).ok() != Some(digests) { continue; }
                     let candidate = if cpu {
                         RetouchEndpointModel::new_research(preset, paths)
@@ -227,7 +225,6 @@ impl Session {
                     let mut model = model;
                     if !idle() || model.prewarm_shape(h, w).is_err() || !idle() { return; }
                     if !model.matches_provider(ep) || !model.is_shape_warmed(h, w)
-                        || catalog.verified_retouch_binding(&directory, preset.key()).ok() != Some(binding)
                         || cache_hub.model_digests(model.model_path()).ok() != Some(digests)
                         || !idle() { return; }
                     *ticket.slot().lock().unwrap_or_else(|p| p.into_inner()) = Some(model);

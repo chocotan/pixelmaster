@@ -115,9 +115,38 @@ impl Session {
         let dir = dir.context("active retouch model requires retouchModelsDir")?;
         let catalog = pm_ai::model_paths::ModelCatalogSnapshot::capture_runtime()?;
         let guard = catalog.enter();
+        let mut checked = std::collections::HashSet::new();
         for (strength, spec) in released_degrees(params, Some(dir)).iter().zip(&STAGE_SPECS) {
-            if *strength > 0.0 {
-                catalog.verified_retouch_binding(dir, spec.preset.key()).map_err(anyhow::Error::msg)?;
+            if *strength > 0.0 && checked.insert(spec.preset.key()) {
+                let paths = pm_ai::model_paths::resolve_retouch_paths(dir, spec.preset.key());
+                let meta = fs::metadata(&paths.model).with_context(|| {
+                    format!(
+                        "精修模型 {} 缺失或无法访问: {}",
+                        spec.preset.key(),
+                        paths.model.display()
+                    )
+                })?;
+                anyhow::ensure!(
+                    meta.is_file() && meta.len() > 0,
+                    "精修模型 {} 无效或为空: {}",
+                    spec.preset.key(),
+                    paths.model.display()
+                );
+                if let Some(ext) = crate::cache_hub::external_weights_candidate(&paths.model) {
+                    let ext_meta = fs::metadata(&ext).with_context(|| {
+                        format!(
+                            "精修模型 {} 外部权重缺失或无法访问: {}",
+                            spec.preset.key(),
+                            ext.display()
+                        )
+                    })?;
+                    anyhow::ensure!(
+                        ext_meta.is_file() && ext_meta.len() > 0,
+                        "精修模型 {} 外部权重无效或为空: {}",
+                        spec.preset.key(),
+                        ext.display()
+                    );
+                }
             }
         }
         Ok(Some(guard))
@@ -177,10 +206,18 @@ pub(super) fn degrees_with_dir(p: &AdjustParams, dir: Option<&Path>) -> [f32; CO
 pub(crate) fn released_degrees(p: &AdjustParams, dir: Option<&Path>) -> [f32; COUNT] {
     let mut catalog = None;
     map_degrees(p, |preset| {
-        dir.is_some() && catalog
+        let Some(dir) = dir else {
+            return false;
+        };
+        if catalog
             .get_or_insert_with(pm_ai::model_paths::ModelCatalogSnapshot::capture_runtime)
             .as_ref()
             .is_ok_and(|c| c.has_retouch_release(preset.key()))
+        {
+            return true;
+        }
+        let model_path = pm_ai::model_paths::resolve_retouch_paths(dir, preset.key()).model;
+        fs::metadata(&model_path).is_ok_and(|m| m.is_file() && m.len() > 0)
     })
 }
 
@@ -794,6 +831,170 @@ pub(super) fn non_face_l1_params(p: &AdjustParams) -> AdjustParams {
     nf.hair_volume_left = 0.0;
     nf.hair_volume_right = 0.0;
     nf
+}
+
+/// Return a copy of `p` with all face/body/hair liquify warp sliders reset to defaults while
+/// preserving every L3 grading, crop/lens, retouch strength, and overlay parameter.
+pub(super) fn strip_liquify_params(p: &AdjustParams) -> AdjustParams {
+    let mut out = *p;
+    // Eye & brow liquify
+    out.eye_size = 0.0;
+    out.eye_dist = 0.0;
+    out.eye_width = 0.0;
+    out.eye_height = 0.0;
+    out.eye_tilt = 0.0;
+    out.eye_corner_in = 0.0;
+    out.eye_corner_out = 0.0;
+    out.eye_lid_down = 0.0;
+    out.pupil_size = 0.0;
+    out.eye_pos = 0.0;
+    out.brow_height = 0.0;
+    out.brow_thick = 0.0;
+    out.brow_len = 0.0;
+    out.brow_tilt = 0.0;
+    out.brow_tail = 0.0;
+    out.brow_dist = 0.0;
+    out.brow_shape = 0.0;
+    out.eye_size_left = 0.0;
+    out.eye_size_right = 0.0;
+    out.pupil_size_left = 0.0;
+    out.pupil_size_right = 0.0;
+    out.eye_height_left = 0.0;
+    out.eye_height_right = 0.0;
+    out.eye_width_left = 0.0;
+    out.eye_width_right = 0.0;
+    out.eye_pos_left = 0.0;
+    out.eye_pos_right = 0.0;
+    out.eye_corner_in_left = 0.0;
+    out.eye_corner_in_right = 0.0;
+    out.eye_corner_out_left = 0.0;
+    out.eye_corner_out_right = 0.0;
+    out.eye_lid_down_left = 0.0;
+    out.eye_lid_down_right = 0.0;
+    out.eye_tilt_left = 0.0;
+    out.eye_tilt_right = 0.0;
+    out.brow_thick_left = 0.0;
+    out.brow_thick_right = 0.0;
+    out.brow_tilt_left = 0.0;
+    out.brow_tilt_right = 0.0;
+    out.brow_height_left = 0.0;
+    out.brow_height_right = 0.0;
+    out.brow_shape_left = 0.0;
+    out.brow_shape_right = 0.0;
+    out.brow_len_left = 0.0;
+    out.brow_len_right = 0.0;
+    out.brow_tail_left = 0.0;
+    out.brow_tail_right = 0.0;
+    out.eye_sym = 0.0;
+    out.eye_sym_hori = 100.0;
+    out.eye_sym_size = 100.0;
+    out.eye_sym_ref = 0.0;
+    // Nose liquify
+    out.nose_size = 0.0;
+    out.nose_len = 0.0;
+    out.nose_tip = 0.0;
+    out.nose_wing = 0.0;
+    out.nose_bridge = 0.0;
+    out.nose_root = 0.0;
+    out.nose_shift = 0.0;
+    // Mouth liquify
+    out.mouth_size = 0.0;
+    out.mouth_width = 0.0;
+    out.mouth_pos = 0.0;
+    out.upper_lip = 0.0;
+    out.lower_lip = 0.0;
+    out.smile = 0.0;
+    out.mouth_shift = 0.0;
+    out.mouth_m = 0.0;
+    out.mouth_tilt = 0.0;
+    out.philtrum = 0.0;
+    out.gum_reduce = 0.0;
+    out.gum_reduce_left = 0.0;
+    out.gum_reduce_right = 0.0;
+    // Jaw / cheek / contour / 3D face liquify
+    out.face_slim = 0.0;
+    out.face_slim_left = 0.0;
+    out.face_slim_right = 0.0;
+    out.face_fluency = 0.0;
+    out.face_small = 0.0;
+    out.v_face = 0.0;
+    out.chin_len = 0.0;
+    out.chin_sharp = 0.0;
+    out.quangu = 0.0;
+    out.hegu = 0.0;
+    out.face_width = 0.0;
+    out.temple = 0.0;
+    out.dianxiaba = 0.0;
+    out.shouxiaba = 0.0;
+    out.sym_liquify = 0.0;
+    out.v_face_left = 0.0;
+    out.v_face_right = 0.0;
+    out.temple_left = 0.0;
+    out.temple_right = 0.0;
+    out.face_width_left = 0.0;
+    out.face_width_right = 0.0;
+    out.quangu_left = 0.0;
+    out.quangu_right = 0.0;
+    out.hegu_left = 0.0;
+    out.hegu_right = 0.0;
+    out.chin_sharp_left = 0.0;
+    out.chin_sharp_right = 0.0;
+    out.short_face = 0.0;
+    out.chin_tuck = 0.0;
+    out.mid_face = 0.0;
+    out.lower_face = 0.0;
+    out.forehead_width = 0.0;
+    out.forehead_height = 0.0;
+    out.face3d_pitch = 0.0;
+    out.face3d_yaw = 0.0;
+    out.face3d_roll = 0.0;
+    out.smile_3d = 0.0;
+    // Body liquify
+    out.body_slim = 0.0;
+    out.body_slim_inc = 0.0;
+    out.body_height = 0.0;
+    out.little_head = 0.0;
+    out.neck_len = 0.0;
+    out.slim_neck = 0.0;
+    out.swan_neck = 0.0;
+    out.right_shoulder = 0.0;
+    out.slim_arm = 0.0;
+    out.slim_waist = 0.0;
+    out.hips = 0.0;
+    out.thigh = 0.0;
+    out.calf = 0.0;
+    out.pregnant_protect = 0.0;
+    out.long_legs = 0.0;
+    out.body_fluency = 0.0;
+    out.chest_enlarge = 0.0;
+    out.chest_lift = 0.0;
+    out.shoulder_width = 0.0;
+    out.waist_len = 0.0;
+    out.upper_body_len = 0.0;
+    out.long_legs_thigh = 0.0;
+    out.long_legs_calf = 0.0;
+    // Hair liquify
+    out.hairline = 0.0;
+    out.hair_crown = 0.0;
+    out.hair_volume = 0.0;
+    out.hair_volume_left = 0.0;
+    out.hair_volume_right = 0.0;
+    out
+}
+
+pub(super) fn same_non_liquify_frame_transform(a: &AdjustParams, b: &AdjustParams) -> bool {
+    a.active_face.to_bits() == b.active_face.to_bits()
+        && a.crop == b.crop
+        && a.rotate.to_bits() == b.rotate.to_bits()
+        && a.zoom.to_bits() == b.zoom.to_bits()
+        && a.pan_x.to_bits() == b.pan_x.to_bits()
+        && a.pan_y.to_bits() == b.pan_y.to_bits()
+        && a.distortion.to_bits() == b.distortion.to_bits()
+        && a.chromatic_aberration.to_bits() == b.chromatic_aberration.to_bits()
+        && a.keystone_v.to_bits() == b.keystone_v.to_bits()
+        && a.keystone_h.to_bits() == b.keystone_h.to_bits()
+        && a.ai_denoise_amount.to_bits() == b.ai_denoise_amount.to_bits()
+        && a.profile_amount.to_bits() == b.profile_amount.to_bits()
 }
 
 pub(super) fn l1_cache_key(params: &AdjustParams, dcp_profile_path: Option<&Path>) -> Result<String> {

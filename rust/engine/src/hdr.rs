@@ -1,15 +1,8 @@
 //! Linear sRGB/D65 HDR transport and OpenEXR encoding for the selected renderer.
 use anyhow::{ensure, Result};
 use exr::{meta::attribute::Chromaticities, prelude::*};
+pub use pm_render_contract::hdr::HdrColorMetadata;
 use std::path::Path;
-#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize)]
-pub struct HdrColorMetadata {
-    pub primaries: [[f32; 2]; 3],
-    pub white_xy: [f32; 2],
-    pub reference_white_nits: f32,
-    pub peak_linear: f32,
-    pub transfer: &'static str,
-}
 #[derive(Clone, Debug)]
 pub struct HdrFrame {
     pub width: u32,
@@ -38,13 +31,7 @@ impl HdrFrame {
                 .chunks_exact(4)
                 .map(|p| f32::from_ne_bytes(p.try_into().expect("four-byte chunk")))
                 .collect(),
-            color: HdrColorMetadata {
-                primaries: [[0.64, 0.33], [0.30, 0.60], [0.15, 0.06]],
-                white_xy: [0.3127, 0.3290],
-                reference_white_nits: 100.0,
-                peak_linear: 2.0f32.powf(max_ev),
-                transfer: "linear",
-            },
+            color: HdrColorMetadata::linear_srgb_d65(max_ev),
         };
         frame.validate()?;
         Ok(frame)

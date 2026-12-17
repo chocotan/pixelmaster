@@ -4,23 +4,24 @@ use super::{
     RetouchKeepTextureInputs, RetouchKeepTexturePass, RetouchKeepTextureStage,
 };
 use anyhow::{ensure, Result};
+use pm_render_contract::gpu_abi::{RetouchBlendModeCode, RetouchCompositeFlags};
 use wgpu::util::DeviceExt;
 
 #[repr(u32)]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum RetouchBlendMode {
-    Standard = 0,
-    BlemishMultiHead = 1,
-    BodyMask080 = 2,
-    BodyNeutralGraySat = 3,
-    WocanKeep = 4,
-    Sxb = 5,
-    FlwLeftRight = 6,
-    QhqProtect = 7,
-    ClothesTopBottom = 8,
-    LerpEndpoint = 9,
+    Standard = RetouchBlendModeCode::Standard as u32,
+    BlemishMultiHead = RetouchBlendModeCode::BlemishMultiHead as u32,
+    BodyMask080 = RetouchBlendModeCode::BodyMask080 as u32,
+    BodyNeutralGraySat = RetouchBlendModeCode::BodyNeutralGraySat as u32,
+    WocanKeep = RetouchBlendModeCode::WocanKeep as u32,
+    Sxb = RetouchBlendModeCode::Sxb as u32,
+    FlwLeftRight = RetouchBlendModeCode::FlwLeftRight as u32,
+    QhqProtect = RetouchBlendModeCode::QhqProtect as u32,
+    ClothesTopBottom = RetouchBlendModeCode::ClothesTopBottom as u32,
+    LerpEndpoint = RetouchBlendModeCode::LerpEndpoint as u32,
     /// Model RGB endpoint owns soft-mask magnitude; retain support and optional wocan protection.
-    MaskSupportOnly = 10,
+    MaskSupportOnly = RetouchBlendModeCode::MaskSupportOnly as u32,
 }
 
 #[repr(C, align(16))]
@@ -150,6 +151,21 @@ impl RetouchCompositePass {
         atlas: &RetouchDeltaAtlas,
         color_space: RetouchColorSpace,
     ) -> Result<()> {
+        self.encode_patch_inner(device, encoder, src, dst, desc, atlas, color_space, false)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn encode_patch_inner(
+        &self,
+        device: &wgpu::Device,
+        encoder: &mut wgpu::CommandEncoder,
+        src: &wgpu::Texture,
+        dst: &wgpu::Texture,
+        desc: &RetouchPatchDesc,
+        atlas: &RetouchDeltaAtlas,
+        color_space: RetouchColorSpace,
+        roi_dispatch: bool,
+    ) -> Result<()> {
         ensure!(src != dst, "RetouchCompositePass src and dst must not alias");
         let [w, h] = [src.width(), src.height()];
         ensure!(w > 0 && h > 0, "RetouchCompositePass empty working image");
@@ -180,34 +196,26 @@ impl RetouchCompositePass {
             rb.max(0).min(h as i32),
         ];
 
-        let mut flags = 0u32;
-        if atlas.mask.is_some() {
-            flags |= 1 << 0;
-        }
-        if atlas.body_mask.is_some() {
-            flags |= 1 << 1;
-        }
-        if atlas.wocan_mask.is_some() {
-            flags |= 1 << 2;
-        }
-        if atlas.multihead_masks.is_some() {
-            flags |= 1 << 3;
-        }
-        if atlas.high_freq.is_some() {
-            flags |= 1 << 4;
-        }
-        if desc.do_feather {
-            flags |= 1 << 5;
-        }
-        if desc.mask_alpha_div_080 {
-            flags |= 1 << 6;
-        }
-        if color_space == RetouchColorSpace::LinearSrgb {
-            flags |= 1 << 7;
-        }
-        if self.format == wgpu::TextureFormat::Rgba16Float {
-            flags |= 1 << 8;
-        }
+        let mut flags = RetouchCompositeFlags::EMPTY;
+        flags.set(RetouchCompositeFlags::HAS_MASK, atlas.mask.is_some());
+        flags.set(RetouchCompositeFlags::HAS_BODY_MASK, atlas.body_mask.is_some());
+        flags.set(RetouchCompositeFlags::HAS_WOCAN_MASK, atlas.wocan_mask.is_some());
+        flags.set(
+            RetouchCompositeFlags::HAS_MULTIHEAD,
+            atlas.multihead_masks.is_some(),
+        );
+        flags.set(RetouchCompositeFlags::HAS_HIGH_FREQ, atlas.high_freq.is_some());
+        flags.set(RetouchCompositeFlags::DO_FEATHER, desc.do_feather);
+        flags.set(RetouchCompositeFlags::MASK_DIV_080, desc.mask_alpha_div_080);
+        flags.set(
+            RetouchCompositeFlags::LINEAR_WORKING,
+            color_space == RetouchColorSpace::LinearSrgb,
+        );
+        flags.set(
+            RetouchCompositeFlags::QUANTIZE_F16,
+            self.format == wgpu::TextureFormat::Rgba16Float,
+        );
+        flags.set(RetouchCompositeFlags::ROI_DISPATCH, roi_dispatch);
 
         let params = CompositeParams {
             roi_rect: desc.roi_rect,
@@ -215,7 +223,7 @@ impl RetouchCompositePass {
             tex_dims: [
                 atlas.extent[0],
                 atlas.extent[1],
-                flags,
+                flags.bits(),
                 desc.mode as u32,
             ],
             weights0: [
@@ -297,13 +305,22 @@ impl RetouchCompositePass {
         });
         pass.set_pipeline(&self.pipeline);
         pass.set_bind_group(0, &bind, &[]);
-        pass.dispatch_workgroups(w.div_ceil(8), h.div_ceil(8), 1);
+        if roi_dispatch {
+            let rw = (clip_rect[2] - clip_rect[0]).max(0) as u32;
+            let rh = (clip_rect[3] - clip_rect[1]).max(0) as u32;
+            if rw > 0 && rh > 0 {
+                pass.dispatch_workgroups(rw.div_ceil(8), rh.div_ceil(8), 1);
+            }
+        } else {
+            pass.dispatch_workgroups(w.div_ceil(8), h.div_ceil(8), 1);
+        }
         Ok(())
     }
 
     /// Encode a dependent sequence of patches via ping-pong working textures; returns
-    /// `true` if final output landed in `ping` (odd count or 0 ops -> input preserved in `ping`),
-    /// `false` if it landed in `pong`.
+    /// `true` if the final output resides in `ping`, or `false` if it resides in `pong`.
+    /// Callers must always dispatch on the returned boolean (sparse in-place ROI updates and
+    /// clipped-out empty ROIs do not toggle ping/pong).
     #[allow(clippy::too_many_arguments)]
     pub fn encode_sequence(
         &self,
@@ -376,10 +393,74 @@ impl RetouchCompositePass {
             );
         }
         let mut in_ping = true;
+        if !ops.is_empty() {
+            ensure!(ping != pong, "RetouchCompositePass ping and pong must not alias");
+            ensure!(
+                ping.width() == pong.width()
+                    && ping.height() == pong.height()
+                    && ping.format() == self.format
+                    && pong.format() == self.format
+                    && ping.sample_count() == 1
+                    && pong.sample_count() == 1
+                    && ping.dimension() == wgpu::TextureDimension::D2
+                    && pong.dimension() == wgpu::TextureDimension::D2
+                    && ping.depth_or_array_layers() == 1
+                    && pong.depth_or_array_layers() == 1,
+                "RetouchCompositePass ping/pong extent, format, dimension, or sample_count mismatch"
+            );
+            ensure!(
+                ping.usage().contains(wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::STORAGE_BINDING)
+                    && pong.usage().contains(wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::STORAGE_BINDING),
+                "RetouchCompositePass ping/pong texture usage mismatch"
+            );
+        }
+        let can_copy_roi = ping != pong
+            && ping.width() == pong.width()
+            && ping.height() == pong.height()
+            && ping.format() == pong.format()
+            && ping.sample_count() == 1
+            && pong.sample_count() == 1
+            && ping.usage().contains(wgpu::TextureUsages::COPY_SRC | wgpu::TextureUsages::COPY_DST)
+            && pong.usage().contains(wgpu::TextureUsages::COPY_SRC | wgpu::TextureUsages::COPY_DST);
         for (idx, op) in ops.iter().enumerate() {
             let (src, dst) = if in_ping { (ping, pong) } else { (pong, ping) };
+            let kt_here = active_kt.filter(|k| k.after_op_index == idx);
+            if can_copy_roi && kt_here.is_none() {
+                let [w, h] = [src.width(), src.height()];
+                let [rl, rt, rr, rb] = op.desc.roi_rect;
+                if rr > rl && rb > rt {
+                    let cl = rl.max(0).min(w as i32);
+                    let ct = rt.max(0).min(h as i32);
+                    let cr = rr.max(0).min(w as i32);
+                    let cb = rb.max(0).min(h as i32);
+                    let rw = (cr - cl).max(0) as u32;
+                    let rh = (cb - ct).max(0) as u32;
+                    if rw == 0 || rh == 0 {
+                        // Clipped ROI is completely outside the canvas; `src` is already exact.
+                        continue;
+                    }
+                    if (rw as u64 * rh as u64) * 2 < (w as u64 * h as u64) {
+                        // Sparse ROI in-place update: copy ONLY the small ROI from `src` -> `dst`,
+                        // then dispatch compute ONLY over `[rw x rh]` writing back into `src`.
+                        // Pixels outside `clip_rect` are untouched in `src`, saving ~5-10x VRAM BW.
+                        let mut src_copy = src.as_image_copy();
+                        src_copy.origin = wgpu::Origin3d { x: cl as u32, y: ct as u32, z: 0 };
+                        let mut dst_copy = dst.as_image_copy();
+                        dst_copy.origin = wgpu::Origin3d { x: cl as u32, y: ct as u32, z: 0 };
+                        encoder.copy_texture_to_texture(
+                            src_copy,
+                            dst_copy,
+                            wgpu::Extent3d { width: rw, height: rh, depth_or_array_layers: 1 },
+                        );
+                        self.encode_patch_inner(
+                            device, encoder, dst, src, &op.desc, op.atlas, color_space, true,
+                        )?;
+                        continue;
+                    }
+                }
+            }
             self.encode_patch(device, encoder, src, dst, &op.desc, op.atlas, color_space)?;
-            if let Some(kt) = active_kt.filter(|k| k.after_op_index == idx) {
+            if let Some(kt) = kt_here {
                 let kp = keep_pass.unwrap();
                 let owned_snap;
                 let pre_tex: Option<&wgpu::Texture> = if kt.is_soften() {

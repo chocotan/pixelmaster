@@ -200,6 +200,10 @@ impl CranialArchField {
     }
 
     #[inline]
+    pub(super) fn bounds(&self) -> [f32; 4] {
+        self.bounds
+    }
+
     pub(super) fn eval(
         &self,
         sx: f32,

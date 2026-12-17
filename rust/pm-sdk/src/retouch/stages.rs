@@ -121,7 +121,7 @@ pub(super) fn apply_single_stage_mem(
     if strict_upstream {
         let st = stage.as_ref().context("missing retouch stage endpoint")?;
         let expected =
-            feature_upstream_for_view_mode(strengths, sub.wocan_keep, stage_idx, view, true);
+            feature_upstream_for_view_mode_sub(strengths, sub, stage_idx, view, true);
         anyhow::ensure!(
             st.quality == StageQuality::Exact && st.upstream == expected,
             "stale downstream retouch endpoint"
@@ -251,11 +251,7 @@ fn apply_sparse_patch_row(
         if deg <= 0.0 {
             return;
         }
-        let rem = if sub.sxb_master > 0.0 {
-            sub.sxb_master * (1.0 + 0.55 * sub.sxb_cd)
-        } else {
-            sub.sxb_cd
-        };
+        let rem = (sub.sxb_master + sub.sxb_cd * (1.0 - 0.45 * sub.sxb_master)).clamp(0.0, 1.55);
         let yy = sub.sxb_yy.clamp(0.0, 1.0);
         let jmask = if yy > 0.0 {
             patch.wocan_mask.as_deref()
@@ -289,9 +285,13 @@ fn apply_sparse_patch_row(
             if let Some(jm) = jmask {
                 let sw = (yy * jm[m_row + lx] * gate).clamp(0.0, 1.0);
                 if sw > 1e-4 {
-                    rr = (rr * (1.0 - sw * 0.22)).clamp(0.0, 1.0);
-                    gg = (gg * (1.0 - sw * 0.25)).clamp(0.0, 1.0);
-                    bb = (bb * (1.0 - sw * 0.27)).clamp(0.0, 1.0);
+                    let lum = 0.299 * rr + 0.587 * gg + 0.114 * bb;
+                    let ht = ((lum - 0.12) / 0.38).clamp(0.0, 1.0);
+                    let head = ht * ht * (3.0 - 2.0 * ht);
+                    let eff = sw * head;
+                    rr = (rr * (1.0 - eff * 0.125)).clamp(0.0, 1.0);
+                    gg = (gg * (1.0 - eff * 0.148)).clamp(0.0, 1.0);
+                    bb = (bb * (1.0 - eff * 0.162)).clamp(0.0, 1.0);
                     touched = true;
                 }
             }
@@ -1073,7 +1073,7 @@ pub(super) fn compose_sized_with_view(
             .context("missing retouch stage endpoint")?;
         if strict_upstream {
             let expected =
-                feature_upstream_for_view_mode(&strengths, sub.wocan_keep, stage_idx, view, true);
+                feature_upstream_for_view_mode_sub(&strengths, sub, stage_idx, view, true);
             anyhow::ensure!(
                 stage.quality == StageQuality::Exact && stage.upstream == expected,
                 "stale downstream retouch endpoint"

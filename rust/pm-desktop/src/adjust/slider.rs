@@ -36,7 +36,21 @@ pub(crate) fn beauty_slider(
     read_only: bool,
     details_rect: Option<&mut Rect>,
 ) -> bool {
+    beauty_slider_colored(ui, label, value, range, default, &[], read_only, details_rect)
+}
+
+pub(crate) fn beauty_slider_colored(
+    ui: &mut Ui,
+    label: &str,
+    value: &mut f32,
+    range: RangeInclusive<f32>,
+    default: f32,
+    colors: &[u32],
+    read_only: bool,
+    details_rect: Option<&mut Rect>,
+) -> bool {
     ResetSlider {
+        colors,
         read_only,
         details_rect,
         ..Default::default()

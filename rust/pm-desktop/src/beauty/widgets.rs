@@ -1,0 +1,288 @@
+//! Reusable beauty panel widgets: pills, chips, swatches, preset grids, skin picker, and controls.
+use super::{
+    availability::AvailabilityContext,
+    schema::{Control, Kind},
+};
+use crate::{adjust, icons, library::widgets::Palette, style::ACCENT};
+use egui::{vec2, Align2, Color32, CursorIcon, FontId, Rect, Sense, Stroke, StrokeKind, Ui};
+use pm_engine::AdjustParams;
+
+pub(super) fn pill_visuals(
+    palette: Palette,
+    selected: bool,
+    hovered: bool,
+    enabled: bool,
+) -> (Color32, Color32, Color32) {
+    if selected {
+        (ACCENT.gamma_multiply(0.18), ACCENT, ACCENT)
+    } else if hovered && enabled {
+        (palette.raised, palette.line, palette.text)
+    } else {
+        (palette.inset, palette.line, palette.secondary)
+    }
+}
+
+fn hex_color(hex: u32) -> Color32 {
+    Color32::from_rgb((hex >> 16) as u8, (hex >> 8) as u8, hex as u8)
+}
+
+fn paint_pill(ui: &Ui, rect: Rect, palette: Palette, selected: bool, hovered: bool) -> Color32 {
+    let (fill, border, fg) = pill_visuals(palette, selected, hovered, ui.is_enabled());
+    ui.painter()
+        .rect(rect, 4, fill, Stroke::new(1_f32, border), StrokeKind::Inside);
+    fg
+}
+
+fn render_children(
+    ui: &mut Ui,
+    avail: AvailabilityContext<'_>,
+    parent: &Control,
+    p: &mut AdjustParams,
+    parent_reason: &Option<String>,
+    comparing: bool,
+) -> Option<&'static str> {
+    let mut changed = None;
+    for child in parent.children {
+        let block = avail.child_unavailable(parent, child, p, parent_reason);
+        if control(ui, avail, child, p, block.as_deref(), comparing, None) {
+            changed = Some(child.label);
+        }
+    }
+    changed
+}
+
+pub(super) fn control_with_children(
+    ui: &mut Ui,
+    avail: AvailabilityContext<'_>,
+    c: &'static Control,
+    p: &mut AdjustParams,
+    comparing: bool,
+    force_open: bool,
+) -> Option<&'static str> {
+    let mut changed = None;
+    ui.push_id(c.label, |ui| {
+        let reason = avail.unavailable(c);
+
+        // Preset grids with conditional children (e.g., eyelightPreset)
+        if matches!(c.kind, Kind::PresetGrid { children_when_selected: true, .. }) {
+            if control(ui, avail, c, p, reason.as_deref(), comparing, None) {
+                changed = Some(c.label);
+            }
+            if (c.value)(p).round() >= 1. && !c.children.is_empty() {
+                ui.indent(ui.id().with("preset-children"), |ui| {
+                    changed = render_children(ui, avail, c, p, &reason, comparing).or(changed);
+                });
+            }
+            return;
+        }
+
+        let id = ui.id().with("details");
+        let mut open = force_open || ui.data(|d| d.get_temp::<bool>(id)).unwrap_or(false);
+        let mut rect = Rect::NOTHING;
+        let details =
+            (!c.children.is_empty() && matches!(c.kind, Kind::Slider)).then_some(&mut rect);
+        if control(ui, avail, c, p, reason.as_deref(), comparing, details) {
+            changed = Some(c.label);
+        }
+        if !rect.is_positive() {
+            return;
+        }
+        let response = ui
+            .interact(rect, id, Sense::click())
+            .on_hover_cursor(CursorIcon::PointingHand)
+            .on_hover_text(format!("{}{}细项", if open { "收起" } else { "展开" }, c.label));
+        if response.clicked() {
+            open = !open;
+            ui.data_mut(|d| d.insert_temp(id, open));
+        }
+        let palette = Palette::get(ui.ctx());
+        let modified = c.children.iter().any(|child| child.is_modified(p));
+        let tint = if modified {
+            ACCENT
+        } else if response.hovered() {
+            palette.text
+        } else {
+            palette.subtle
+        };
+        let icon = if open { "chevron-down" } else { "chevron-right" };
+        icons::paint(ui.painter(), rect.shrink(3.), icon, tint);
+        if open {
+            ui.indent(id.with("children"), |ui| {
+                changed = render_children(ui, avail, c, p, &reason, comparing).or(changed);
+            });
+        }
+    });
+    changed
+}
+
+pub(super) fn control(
+    ui: &mut Ui,
+    avail: AvailabilityContext<'_>,
+    c: &Control,
+    p: &mut AdjustParams,
+    reason: Option<&str>,
+    comparing: bool,
+    details: Option<&mut Rect>,
+) -> bool {
+    let enabled = avail.is_enabled(c, reason);
+    let (eff_min, eff_max, partial_reason) = avail.directional_bounds(c);
+    let row = ui.add_enabled_ui(enabled, |ui| match c.kind {
+        Kind::Switch => {
+            let value = (c.field)(p);
+            let mut checked = *value > 0.5;
+            if adjust::beauty_switch(ui, c.label, &mut checked, c.hint) && !comparing {
+                *value = if checked { 100. } else { 0. };
+                return true;
+            }
+            false
+        }
+        Kind::Slider => adjust::beauty_slider_colored(
+            ui, c.label, (c.field)(p), eff_min..=eff_max, c.default, c.colors, comparing, details,
+        ),
+        Kind::PresetGrid { .. } => preset_grid(ui, c, p, comparing),
+        Kind::SkinPicker => skin_picker_widget(ui, c.label, p, comparing),
+    });
+    if let Some(reason) = reason {
+        ui.interact(row.response.rect, row.response.id.with("reason"), Sense::hover())
+            .on_hover_text(reason);
+    } else if let Some(note) = partial_reason {
+        row.response.on_hover_text(note);
+    } else if let Some(hint) = c.hint {
+        row.response.on_hover_text(hint);
+    }
+    // Always permit resetting an existing non-zero value to default even when a control is
+    // disabled (e.g. missing both directional models after loading a project recipe).
+    let mut did_change = row.inner;
+    if !enabled && !comparing && c.is_modified(p) {
+        ui.horizontal(|ui| {
+            ui.add_space(4.);
+            if chip_button(ui, "归零复位", false, None) {
+                c.reset(p);
+                did_change = true;
+            }
+        });
+    }
+    did_change
+}
+
+pub(super) fn chip_button(ui: &mut Ui, text: &str, active: bool, swatch: Option<u32>) -> bool {
+    let palette = Palette::get(ui.ctx());
+    let font = FontId::proportional(11.);
+    let galley = ui.painter().layout_no_wrap(text.to_owned(), font.clone(), palette.text);
+    let pad = if swatch.is_some() { 24. } else { 14. };
+    let rect = ui.allocate_space(vec2(galley.size().x + pad, 22.)).1;
+    let resp = ui
+        .interact(rect, ui.id().with(("chip", text)), Sense::click())
+        .on_hover_cursor(CursorIcon::PointingHand);
+    let fg = paint_pill(ui, rect, palette, active, resp.hovered());
+    if let Some(hex) = swatch {
+        ui.painter()
+            .circle_filled(rect.left_center() + vec2(9., 0.), 4., hex_color(hex));
+        ui.painter()
+            .text(rect.left_center() + vec2(17., 0.), Align2::LEFT_CENTER, text, font, fg);
+    } else {
+        ui.painter()
+            .text(rect.center(), Align2::CENTER_CENTER, text, font, fg);
+    }
+    resp.clicked()
+}
+
+pub(super) fn swatch_cell(
+    ui: &mut Ui,
+    rect: Rect,
+    label: &str,
+    swatch: Option<u32>,
+    active: bool,
+) -> bool {
+    let palette = Palette::get(ui.ctx());
+    let resp = ui
+        .interact(rect, ui.id().with(("swatch", label)), Sense::click())
+        .on_hover_cursor(CursorIcon::PointingHand);
+    let fg = paint_pill(ui, rect, palette, active, resp.hovered());
+    let painter = ui.painter().with_clip_rect(rect.shrink2(vec2(3., 1.)));
+    let font = FontId::proportional(10.);
+    if let Some(hex) = swatch {
+        let dot = rect.left_center() + vec2(8., 0.);
+        painter.circle_filled(dot, 4., hex_color(hex));
+        painter.circle_stroke(dot, 4., Stroke::new(0.75_f32, Color32::from_white_alpha(60)));
+        painter.text(rect.left_center() + vec2(16., 0.), Align2::LEFT_CENTER, label, font, fg);
+    } else {
+        painter.text(rect.center(), Align2::CENTER_CENTER, label, font, fg);
+    }
+    resp.clicked()
+}
+
+fn preset_grid(ui: &mut Ui, c: &Control, p: &mut AdjustParams, comparing: bool) -> bool {
+    let Kind::PresetGrid { presets, amount_field, default_amount, columns, .. } = c.kind else {
+        return false;
+    };
+    let palette = Palette::get(ui.ctx());
+    let selected_id = (c.value)(p).round().max(0.) as u8;
+    let selected_name = presets
+        .iter()
+        .find(|preset| preset.id == selected_id)
+        .map_or("无", |preset| preset.label);
+    let header = ui.allocate_space(vec2(ui.available_width(), 20.)).1;
+    ui.painter().text(
+        header.left_center(), Align2::LEFT_CENTER, c.label, FontId::proportional(11.), palette.secondary,
+    );
+    ui.painter().text(
+        header.right_center(), Align2::RIGHT_CENTER, selected_name, FontId::proportional(10.), palette.muted,
+    );
+    ui.add_space(4.);
+    let gap = 4.;
+    let cols = columns.max(1);
+    let cell_w = ((ui.available_width() - gap * (cols as f32 - 1.)) / cols as f32).max(20.);
+    let mut changed = false;
+    for row in presets.chunks(cols) {
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing = vec2(gap, 0.);
+            for preset in row {
+                let rect = ui.allocate_space(vec2(cell_w, 22.)).1;
+                if swatch_cell(ui, rect, preset.label, preset.swatch, selected_id == preset.id)
+                    && !comparing
+                {
+                    *(c.field)(p) = preset.id as f32;
+                    let amount = amount_field(p);
+                    if preset.id == 0 {
+                        *amount = 0.;
+                    } else if *amount <= 0. {
+                        *amount = default_amount;
+                    }
+                    changed = true;
+                }
+            }
+        });
+        ui.add_space(4.);
+    }
+    ui.add_space(2.);
+    changed
+}
+
+fn skin_picker_widget(ui: &mut Ui, label: &str, p: &mut AdjustParams, comparing: bool) -> bool {
+    let palette = Palette::get(ui.ctx());
+    let mut changed = false;
+    let mut rgb = [p.skin_picker_r, p.skin_picker_g, p.skin_picker_b]
+        .map(|v| v.round().clamp(0., 255.) as u8);
+    let hex = format!("#{:02X}{:02X}{:02X}", rgb[0], rgb[1], rgb[2]);
+    ui.add_space(2.);
+    ui.horizontal(|ui| {
+        ui.label(egui::RichText::new(label).size(11.).color(palette.secondary));
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            ui.label(egui::RichText::new(&hex).font(FontId::monospace(10.)).color(palette.muted));
+            if !comparing && ui.color_edit_button_srgb(&mut rgb).changed() {
+                p.skin_picker_r = rgb[0] as f32;
+                p.skin_picker_g = rgb[1] as f32;
+                p.skin_picker_b = rgb[2] as f32;
+                if p.skin_picker_amount <= 0. {
+                    p.skin_picker_amount = 50.;
+                }
+                changed = true;
+            }
+        });
+    });
+    changed |= adjust::beauty_slider(
+        ui, "吸管肤色统一", &mut p.skin_picker_amount, 0.0..=100., 0., comparing, None,
+    );
+    changed
+}

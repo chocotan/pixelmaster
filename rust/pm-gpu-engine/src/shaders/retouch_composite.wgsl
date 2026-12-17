@@ -23,6 +23,7 @@ const FLAG_DO_FEATHER: u32 = 32u;
 const FLAG_MASK_DIV_080: u32 = 64u;
 const FLAG_LINEAR_WORKING: u32 = 128u;
 const FLAG_QUANTIZE_F16: u32 = 256u;
+const FLAG_ROI_DISPATCH: u32 = 512u;
 
 const MODE_STANDARD: u32 = 0u;
 const MODE_BLEMISH_MULTIHEAD: u32 = 1u;
@@ -120,11 +121,14 @@ fn bilerp_s(tex: texture_2d<f32>, i0: vec2i, i1: vec2i, t: vec2f) -> f32 {
 
 @compute @workgroup_size(8, 8)
 fn composite_patch(@builtin(global_invocation_id) id: vec3u) {
-    let dims = textureDimensions(dst_tex);
-    if any(id.xy >= dims) { return; }
-    let xy = vec2i(id.xy);
-    let src_px = textureLoad(src_tex, xy, 0);
     let flags = p.tex_dims.z;
+    let roi_dispatch = (flags & FLAG_ROI_DISPATCH) != 0u;
+    let origin = select(vec2i(0), p.clip_rect.xy, roi_dispatch);
+    let xy = origin + vec2i(id.xy);
+    let dims = vec2i(textureDimensions(dst_tex));
+    if any(xy < vec2i(0)) || any(xy >= dims) { return; }
+    if roi_dispatch && any(xy >= p.clip_rect.zw) { return; }
+    let src_px = textureLoad(src_tex, xy, 0);
     let quant_f16 = (flags & FLAG_QUANTIZE_F16) != 0u;
 
     if any(xy < p.clip_rect.xy) || any(xy >= p.clip_rect.zw) {
@@ -233,7 +237,7 @@ fn composite_patch(@builtin(global_invocation_id) id: vec3u) {
                 let sxb_master = p.weights0.z;
                 let sxb_cd = p.weights0.w;
                 let sxb_yy = clamp(p.weights1.x, 0., 1.);
-                let rem = select(sxb_cd, sxb_master * (1.0 + 0.55 * sxb_cd), sxb_master > 0.);
+                let rem = clamp(sxb_master + sxb_cd * (1.0 - 0.45 * sxb_master), 0., 1.55);
                 var rgb = canon;
                 if rem > 0. && any(delta_raw != vec3f(0.)) {
                     let rg = select(rem * gate, rem * gate * base_alpha, has_body);
@@ -244,7 +248,11 @@ fn composite_patch(@builtin(global_invocation_id) id: vec3u) {
                     let yy_mask = select(gate, gate * clamp(base_alpha, 0., 1.), has_body && has_mask);
                     let sw = clamp(sxb_yy * jm * yy_mask, 0., 1.);
                     if sw > 1e-4 {
-                        rgb = clamp(rgb * (1. - vec3f(0.22, 0.25, 0.27) * sw), vec3f(0.), vec3f(1.));
+                        let lum = dot(rgb, vec3f(0.299, 0.587, 0.114));
+                        let ht = clamp((lum - 0.12) / 0.38, 0., 1.);
+                        let head = ht * ht * (3. - 2. * ht);
+                        let eff = sw * head;
+                        rgb = clamp(rgb * (1. - vec3f(0.125, 0.148, 0.162) * eff), vec3f(0.), vec3f(1.));
                     }
                 }
                 out_canon = rgb;
@@ -301,20 +309,17 @@ fn composite_patch(@builtin(global_invocation_id) id: vec3u) {
     textureStore(dst_tex, xy, maybe_quant_f16(vec4f(final_rgb, src_px.a), quant_f16));
 }
 
-@compute @workgroup_size(8, 8)
-fn transfer_l3(@builtin(global_invocation_id) id: vec3u) {
-    if any(id.xy >= tp.extent.xy) { return; }
-    let out_xy = vec2i(id.xy);
+fn eval_transfer_l3(out_xy: vec2i) -> vec4f {
     let base_xy = out_xy + vec2i(tp.extent.zw);
     let max_out = vec2i(tp.extent.xy) - 1;
     let max_base = vec2i(tp.l1_extent.xy) - 1;
     let linear_io = tp.l1_extent.w != 0u;
-    let use_clean_nb = tp.l1_extent.z != 0u && all(tp.extent.xy >= vec2u(8u));
-    let quant_f16 = (tp.l1_extent.z & 2u) != 0u;
+    let l3_is_u8 = (tp.l1_extent.z & 4u) != 0u;
 
     let raw1 = textureLoad(l1_tex, clamp(base_xy, vec2i(0), max_base), 0);
     let raw2 = textureLoad(l2_tex, clamp(base_xy, vec2i(0), max_base), 0);
-    let raw3 = textureLoad(l3_tex, out_xy, 0);
+    let raw3_loaded = textureLoad(l3_tex, out_xy, 0);
+    let raw3 = select(raw3_loaded, vec4f(srgb_to_lin(raw3_loaded.rgb), raw3_loaded.a), l3_is_u8 && linear_io);
 
     let l1 = select(srgb_to_lin(raw1.rgb), max(clean3(raw1.rgb), vec3f(0.)), linear_io);
     let l2 = select(srgb_to_lin(raw2.rgb), max(clean3(raw2.rgb), vec3f(0.)), linear_io);
@@ -322,16 +327,12 @@ fn transfer_l3(@builtin(global_invocation_id) id: vec3u) {
 
     let s1 = select(clamp(raw1.rgb, vec3f(0.), vec3f(1.)), lin_to_srgb(l1), linear_io);
     let s2 = select(clamp(raw2.rgb, vec3f(0.), vec3f(1.)), lin_to_srgb(l2), linear_io);
-    let s3 = select(clamp(raw3.rgb, vec3f(0.), vec3f(1.)), lin_to_srgb(l3), linear_io);
 
     if all(abs(l2 - l1) < vec3f(1e-6)) {
-        textureStore(l3_out, out_xy, maybe_quant_f16(raw3, quant_f16));
-        return;
+        return raw3;
     }
     if all(abs(l3 - l1) < vec3f(1e-6)) {
-        let passthrough = select(vec4f(s2, raw3.a), vec4f(raw2.rgb, raw3.a), linear_io);
-        textureStore(l3_out, out_xy, maybe_quant_f16(passthrough, quant_f16));
-        return;
+        return select(vec4f(s2, raw3.a), vec4f(raw2.rgb, raw3.a), linear_io);
     }
 
     let eps = tp.thresholds.x;
@@ -355,7 +356,8 @@ fn transfer_l3(@builtin(global_invocation_id) id: vec3u) {
                 let nbase = clamp(nout + vec2i(tp.extent.zw), vec2i(0), max_base);
                 let nr1 = textureLoad(l1_tex, nbase, 0).rgb;
                 let nr2 = textureLoad(l2_tex, nbase, 0).rgb;
-                let nr3 = textureLoad(l3_tex, nout, 0).rgb;
+                let nr3_loaded = textureLoad(l3_tex, nout, 0).rgb;
+                let nr3 = select(nr3_loaded, srgb_to_lin(nr3_loaded), l3_is_u8 && linear_io);
                 let nl1 = select(srgb_to_lin(nr1), max(clean3(nr1), vec3f(0.)), linear_io);
                 let nl2 = select(srgb_to_lin(nr2), max(clean3(nr2), vec3f(0.)), linear_io);
                 let nl3 = select(srgb_to_lin(nr3), max(clean3(nr3), vec3f(0.)), linear_io);
@@ -392,7 +394,27 @@ fn transfer_l3(@builtin(global_invocation_id) id: vec3u) {
 
     let excess = select(vec3f(0.), max(clean3(raw3.rgb) - 1., vec3f(0.)), linear_io);
     let out_val = select(lin_to_srgb(out_lin), max(out_lin, vec3f(0.)) + excess, linear_io);
-    textureStore(l3_out, out_xy, maybe_quant_f16(vec4f(out_val, raw3.a), quant_f16));
+    return vec4f(out_val, raw3.a);
+}
+
+@compute @workgroup_size(8, 8)
+fn transfer_l3(@builtin(global_invocation_id) id: vec3u) {
+    if any(id.xy >= tp.extent.xy) { return; }
+    let out_xy = vec2i(id.xy);
+    let quant_f16 = (tp.l1_extent.z & 2u) != 0u;
+    textureStore(l3_out, out_xy, maybe_quant_f16(eval_transfer_l3(out_xy), quant_f16));
+}
+
+@compute @workgroup_size(8, 8)
+fn transfer_l3_u8(@builtin(global_invocation_id) id: vec3u) {
+    if any(id.xy >= tp.extent.xy) { return; }
+    let out_xy = vec2i(id.xy);
+    let linear_io = tp.l1_extent.w != 0u;
+    let px = eval_transfer_l3(out_xy);
+    let rgb = select(clean3(px.rgb), lin_to_srgb(px.rgb), linear_io);
+    let clamped = clamp(vec4f(rgb, px.a), vec4f(0.), vec4f(1.));
+    let rounded = floor(clamped * 255. + 0.5) / 255.;
+    textureStore(conv_u8_out, out_xy, rounded);
 }
 
 @compute @workgroup_size(8, 8)

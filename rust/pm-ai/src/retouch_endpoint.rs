@@ -23,11 +23,9 @@ use sha2::{Digest, Sha256};
 use std::collections::HashSet;
 #[cfg(test)]
 use std::fs::File;
-use crate::model_source::{ensure_digest_current, verified_file_digest, ModelLoader, VerifiedFileDigest};
-#[cfg(test)]
-use crate::model_source::{file_sha256_digest, file_stamp};
+use crate::model_source::{ensure_digest_current, ModelLoader, VerifiedFileDigest};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 
 mod features;
 mod inference;
@@ -182,30 +180,242 @@ fn validate_degree(degree: f32) -> Result<()> {
 
 #[cfg(test)]
 fn file_sha(path: &Path) -> Result<String> {
-    let digest = file_sha256_digest(path)?;
+    let bytes = std::fs::read(path).with_context(|| format!("read test image {}", path.display()))?;
+    let digest: [u8; 32] = Sha256::digest(&bytes).into();
     Ok(digest.iter().map(|b| format!("{b:02x}")).collect())
 }
 
 fn runtime_file_digest(path: &Path) -> Result<VerifiedFileDigest> {
-    static DIGESTS: std::sync::Mutex<Vec<VerifiedFileDigest>> = std::sync::Mutex::new(Vec::new());
-    const CAPACITY: usize = 4;
-    let stat = pm_cache::stat_file(path)?;
-    let cached = DIGESTS.lock().map_err(|_| anyhow::anyhow!("runtime digest lock poisoned"))?
-        .iter().find(|digest| digest.stat == stat).cloned();
-    let digest = verified_file_digest(path, cached.as_ref())?;
-    if cached.is_none() {
-        let mut cache = DIGESTS.lock().map_err(|_| anyhow::anyhow!("runtime digest lock poisoned"))?;
-        cache.retain(|entry| entry.stat.canonical_path != digest.stat.canonical_path);
-        if cache.len() >= CAPACITY { cache.remove(0); }
-        cache.push(digest.clone());
-    }
-    Ok(digest)
+    VerifiedFileDigest::from_path(path)
 }
 
-fn verify_model(path: &Path, cached: Option<&VerifiedFileDigest>) -> Result<VerifiedFileDigest> {
-    let metadata = path.metadata().with_context(|| format!("open retouch model {}", path.display()))?;
-    ensure!(metadata.is_file() && metadata.len() > 0, "retouch model must be a nonempty file");
-    verified_file_digest(path, cached)
+fn verify_model(path: &Path) -> Result<VerifiedFileDigest> {
+    let metadata = path
+        .metadata()
+        .with_context(|| format!("open retouch model {}", path.display()))?;
+    ensure!(
+        metadata.is_file() && metadata.len() > 0,
+        "retouch model must be a nonempty file"
+    );
+    VerifiedFileDigest::from_path(path)
+}
+
+fn external_data_candidate(model_path: &Path) -> Option<PathBuf> {
+    let mut os = model_path.as_os_str().to_os_string();
+    os.push(".data");
+    let candidate = PathBuf::from(os);
+    candidate.is_file().then_some(candidate)
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct VerifiedRetouchModel {
+    graph: VerifiedFileDigest,
+    external_data: Option<(PathBuf, VerifiedFileDigest)>,
+}
+
+impl VerifiedRetouchModel {
+    fn ensure_current(&self, model_path: &Path) -> Result<()> {
+        ensure_digest_current(model_path, &self.graph)?;
+        match &self.external_data {
+            Some((ext_path, ext_digest)) => ensure_digest_current(ext_path, ext_digest)?,
+            None => ensure!(
+                external_data_candidate(model_path).is_none(),
+                "external retouch weights appeared while verifying {}",
+                model_path.display()
+            ),
+        }
+        Ok(())
+    }
+
+    fn combined_digest(&self) -> [u8; 32] {
+        let Some((_, ext)) = &self.external_data else {
+            return self.graph.digest;
+        };
+        let mut hash = Sha256::new();
+        hash.update(b"pm-retouch-model-v1\0");
+        hash.update(self.graph.digest);
+        hash.update(ext.digest);
+        hash.finalize().into()
+    }
+
+    fn total_bytes(&self) -> u64 {
+        self.graph.stamp.byte_len.saturating_add(
+            self.external_data
+                .as_ref()
+                .map_or(0, |(_, ext)| ext.stamp.byte_len),
+        )
+    }
+
+    fn is_strong(&self) -> bool {
+        self.graph.stamp.is_strong()
+            && self
+                .external_data
+                .as_ref()
+                .is_none_or(|(_, ext)| ext.stamp.is_strong())
+    }
+}
+
+fn verify_retouch_model(path: &Path) -> Result<VerifiedRetouchModel> {
+    let graph = verify_model(path)?;
+    let external_data = match external_data_candidate(path) {
+        Some(ext_path) => {
+            let ext_digest = VerifiedFileDigest::from_path(&ext_path).with_context(|| {
+                format!("verify external retouch weights {}", ext_path.display())
+            })?;
+            Some((ext_path, ext_digest))
+        }
+        None => None,
+    };
+    Ok(VerifiedRetouchModel {
+        graph,
+        external_data,
+    })
+}
+
+fn validate_retouch_session_contract(session: &Session) -> Result<()> {
+    ensure!(
+        session.inputs().len() == 1 && session.outputs().len() == 1,
+        "retouch session contract mismatch: expected 1 input and 1 output, got {} inputs and {} outputs",
+        session.inputs().len(),
+        session.outputs().len()
+    );
+    Ok(())
+}
+
+enum OrtCacheLoadFailure {
+    /// Fatal or unrecognized load error (device loss, OOM, permission denied, I/O/FD/driver) —
+    /// preserve the cached `.ort` file and propagate immediately.
+    Fatal,
+    /// Cached `.ort` vanished concurrently (e.g. LRU prune) — rebuild without unlinking.
+    Missing,
+    /// Corrupt/incompatible `.ort` graph/protobuf/flatbuffer — unlink if stamp still matches, rebuild once.
+    CorruptOrIncompatible,
+}
+
+fn classify_ort_cache_load_error(message: &str) -> OrtCacheLoadFailure {
+    let lower = message.to_ascii_lowercase();
+    if crate::session::is_cuda_device_loss_message(&lower)
+        || inference::is_cuda_oom_message(&lower)
+        || lower.contains("bad_alloc")
+        || lower.contains("cannot allocate memory")
+        || lower.contains("enomem")
+        || lower.contains("permission denied")
+        || lower.contains("access is denied")
+        || lower.contains("operation not permitted")
+        || lower.contains("eacces")
+        || lower.contains("eperm")
+    {
+        return OrtCacheLoadFailure::Fatal;
+    }
+    if lower.contains("no such file")
+        || lower.contains("does not exist")
+        || lower.contains("file doesn't exist")
+        || lower.contains("enoent")
+    {
+        return OrtCacheLoadFailure::Missing;
+    }
+    const CORRUPT_OR_INCOMPATIBLE_PATTERNS: &[&str] = &[
+        "protobuf",
+        "invalid_protobuf",
+        "flatbuffer",
+        "corrupt",
+        "invalid model",
+        "invalid graph",
+        "invalid_graph",
+        "ort format",
+        "unsupported opset",
+        "deserializ",
+        "failed to parse",
+        "unexpected eof",
+        "truncated",
+        "bad magic",
+    ];
+    if CORRUPT_OR_INCOMPATIBLE_PATTERNS
+        .iter()
+        .any(|pattern| lower.contains(pattern))
+    {
+        return OrtCacheLoadFailure::CorruptOrIncompatible;
+    }
+    OrtCacheLoadFailure::Fatal
+}
+
+static ORT_KEY_LOCKS: OnceLock<(Mutex<HashSet<PathBuf>>, Condvar)> = OnceLock::new();
+
+struct InProcessKeyLock {
+    key: PathBuf,
+}
+
+impl InProcessKeyLock {
+    fn acquire(key: PathBuf) -> Self {
+        let (mutex, condvar) =
+            ORT_KEY_LOCKS.get_or_init(|| (Mutex::new(HashSet::new()), Condvar::new()));
+        let mut active = mutex.lock().unwrap_or_else(|p| p.into_inner());
+        while active.contains(&key) {
+            active = condvar.wait(active).unwrap_or_else(|p| p.into_inner());
+        }
+        active.insert(key.clone());
+        Self { key }
+    }
+
+    fn try_acquire(key: PathBuf) -> Option<Self> {
+        let (mutex, _) =
+            ORT_KEY_LOCKS.get_or_init(|| (Mutex::new(HashSet::new()), Condvar::new()));
+        let mut active = mutex.lock().unwrap_or_else(|p| p.into_inner());
+        if active.contains(&key) {
+            return None;
+        }
+        active.insert(key.clone());
+        Some(Self { key })
+    }
+}
+
+impl Drop for InProcessKeyLock {
+    fn drop(&mut self) {
+        if let Some((mutex, condvar)) = ORT_KEY_LOCKS.get() {
+            let mut active = mutex.lock().unwrap_or_else(|p| p.into_inner());
+            active.remove(&self.key);
+            condvar.notify_all();
+        }
+    }
+}
+
+struct OrtKeyLockGuard {
+    _file: std::fs::File,
+    _in_process: InProcessKeyLock,
+}
+
+fn acquire_ort_key_lock(lock_path: &Path) -> Result<OrtKeyLockGuard> {
+    let in_process = InProcessKeyLock::acquire(lock_path.to_path_buf());
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(lock_path)
+        .with_context(|| format!("open ORT cache lock {}", lock_path.display()))?;
+    file.lock()
+        .with_context(|| format!("lock ORT cache {}", lock_path.display()))?;
+    Ok(OrtKeyLockGuard {
+        _file: file,
+        _in_process: in_process,
+    })
+}
+
+fn try_acquire_ort_key_lock(lock_path: &Path) -> Option<OrtKeyLockGuard> {
+    let in_process = InProcessKeyLock::try_acquire(lock_path.to_path_buf())?;
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(lock_path)
+        .ok()?;
+    // Non-blocking lock: skip entries currently locked (`WouldBlock`) or on OS lock errors.
+    file.try_lock().ok()?;
+    Some(OrtKeyLockGuard {
+        _file: file,
+        _in_process: in_process,
+    })
 }
 
 /// Provider registered by the loaded session. Individual shape operators may
@@ -355,7 +565,7 @@ pub struct RetouchEndpointModel {
     prefer_cuda: bool,
     execution_provider: Option<RetouchExecutionProvider>,
     cuda_fallback_reason: Option<String>,
-    verified_model: Option<VerifiedFileDigest>,
+    verified_model: Option<VerifiedRetouchModel>,
     inference_ms: f64,
     cache_dir: Option<std::path::PathBuf>,
     cache_store: Option<Arc<pm_cache::CacheStore>>,
@@ -365,7 +575,7 @@ pub struct RetouchEndpointModel {
 impl RetouchEndpointModel {
     /// Unchanged CPU-only, four-thread numerical baseline.
     pub fn new_research(preset: RetouchPreset, paths: RetouchPaths) -> Result<Self> {
-        let verified_model = Some(verify_model(&paths.model, None)?);
+        let verified_model = Some(verify_retouch_model(&paths.model)?);
         Ok(Self {
             preset,
             paths,
@@ -382,21 +592,23 @@ impl RetouchEndpointModel {
     }
 
     pub fn actual_model_sha256(&mut self) -> Result<[u8; 32]> {
-        let verified = match verify_model(&self.paths.model, self.verified_model.as_ref()) {
+        let verified = match verify_retouch_model(&self.paths.model) {
             Ok(verified) => verified,
             Err(error) => {
                 self.unload_session();
                 return Err(error);
             }
         };
-        if self.verified_model.as_ref().is_some_and(|old| {
-            old.stat != verified.stat || old.stamp != verified.stamp || old.sha256 != verified.sha256
-        }) {
+        if self
+            .verified_model
+            .as_ref()
+            .is_some_and(|old| old != &verified)
+        {
             self.unload_session();
         }
-        let sha256 = verified.sha256;
+        let digest = verified.combined_digest();
         self.verified_model = Some(verified);
-        Ok(sha256)
+        Ok(digest)
     }
 
     /// Prefer the selected CUDA device. Return accelerated session creation failures.
@@ -567,8 +779,9 @@ impl RetouchEndpointModel {
     }
     /// Exact on-disk model weight size when verified/present, falling back to preset metadata.
     pub fn model_weight_bytes(&self) -> u64 {
-        self.verified_model.as_ref()
-            .map(|digest| digest.stat.byte_len)
+        self.verified_model
+            .as_ref()
+            .map(VerifiedRetouchModel::total_bytes)
             .or_else(|| std::fs::metadata(&self.paths.model).ok().map(|m| m.len()))
             .unwrap_or_else(|| self.preset.model_bytes())
     }
@@ -616,68 +829,139 @@ impl RetouchEndpointModel {
     /// Registration/load error or explicit CPU override; None for the CPU baseline.
     pub fn cuda_fallback_reason(&self) -> Option<&str> { self.cuda_fallback_reason.as_deref() }
 
-    /// Optional writable cache for derived optimized graphs; original artifacts are still verified.
+    /// Optional writable cache for derived optimized graphs keyed by `pm_cache::FileStamp`.
     pub fn set_cache_dir(&mut self, directory: Option<std::path::PathBuf>) { self.cache_dir=directory; }
-    fn optimized_cache_key(
+
+    fn optimized_cache_key_with_external(
         preset: RetouchPreset,
-        model_path: &Path,
-        model: &VerifiedFileDigest,
+        model: &pm_cache::FileStamp,
+        external_data: Option<&pm_cache::FileStamp>,
         provider: &str,
         cuda_device: Option<i32>,
         render_device: &str,
-        runtime_path: &Path,
-        runtime: &VerifiedFileDigest,
+        runtime: &pm_cache::FileStamp,
     ) -> String {
         let mut hash = Sha256::new();
-        hash.update(b"ort-cache-v2\0");
+        hash.update(b"ort-cache-v4\0");
+        hash.update((preset.key().len() as u64).to_le_bytes());
         hash.update(preset.key().as_bytes());
-        hash.update(model.sha256);
-        hash.update(model_path.to_string_lossy().as_bytes());
-        hash.update(format!("{:?}", model.stamp).as_bytes());
+        hash.update(model.digest());
+        match external_data {
+            Some(ext) => {
+                hash.update([1u8]);
+                hash.update(ext.digest());
+            }
+            None => hash.update([0u8]),
+        }
+        hash.update((provider.len() as u64).to_le_bytes());
         hash.update(provider.as_bytes());
-        hash.update(format!("{:?}", cuda_device).as_bytes());
+        match cuda_device {
+            Some(dev) => {
+                hash.update([1u8]);
+                hash.update(dev.to_le_bytes());
+            }
+            None => hash.update([0u8]),
+        }
+        hash.update((render_device.len() as u64).to_le_bytes());
         hash.update(render_device.as_bytes());
-        hash.update(&ort::MINOR_VERSION.to_le_bytes());
-        hash.update(runtime.sha256);
-        hash.update(runtime_path.to_string_lossy().as_bytes());
-        hash.update(format!("{:?}", runtime.stamp).as_bytes());
+        hash.update(ort::MINOR_VERSION.to_le_bytes());
+        hash.update(runtime.digest());
         hash.finalize().iter().map(|b| format!("{b:02x}")).collect()
     }
 
+    #[cfg(test)]
+    fn optimized_cache_key(
+        preset: RetouchPreset,
+        model: &pm_cache::FileStamp,
+        provider: &str,
+        cuda_device: Option<i32>,
+        render_device: &str,
+        runtime: &pm_cache::FileStamp,
+    ) -> String {
+        Self::optimized_cache_key_with_external(
+            preset,
+            model,
+            None,
+            provider,
+            cuda_device,
+            render_device,
+            runtime,
+        )
+    }
+
+    fn optimized_cache_target_with_runtime(
+        &self,
+        directory: &Path,
+        provider: &str,
+        runtime_path: &Path,
+    ) -> Result<(std::path::PathBuf, pm_cache::FileStamp)> {
+        let model = self
+            .verified_model
+            .as_ref()
+            .context("retouch model has no verified digest")?;
+        model.ensure_current(&self.paths.model)?;
+        let runtime = runtime_file_digest(runtime_path)?;
+        let hex = Self::optimized_cache_key_with_external(
+            self.preset,
+            &model.graph.stamp,
+            model.external_data.as_ref().map(|(_, ext)| &ext.stamp),
+            provider,
+            crate::session::cuda_device_id(),
+            &crate::session::render_device_cache_key(),
+            &runtime.stamp,
+        );
+        model.ensure_current(&self.paths.model)?;
+        ensure_digest_current(runtime_path, &runtime)?;
+        let opt_dir = directory.join("optimized-retouch");
+        std::fs::create_dir_all(&opt_dir)?;
+        Ok((
+            opt_dir.join(format!("{}-{}.ort", self.preset.key(), &hex[..24])),
+            runtime.stamp,
+        ))
+    }
+
+    #[cfg(test)]
     fn optimized_cache_path_with_runtime(
         &self,
         directory: &Path,
         provider: &str,
         runtime_path: &Path,
     ) -> Result<std::path::PathBuf> {
-        let model = self.verified_model.as_ref().context("retouch model has no verified digest")?;
-        ensure_digest_current(&self.paths.model, model)?;
-        let runtime = runtime_file_digest(runtime_path)?;
-        let hex = Self::optimized_cache_key(
-            self.preset, &self.paths.model, model, provider,
-            crate::session::cuda_device_id(), &crate::session::render_device_cache_key(),
-            runtime_path, &runtime,
-        );
-        ensure_digest_current(&self.paths.model, model)?;
-        ensure_digest_current(runtime_path, &runtime)?;
-        let opt_dir = directory.join("optimized-retouch");
-        std::fs::create_dir_all(&opt_dir)?;
-        Ok(opt_dir.join(format!("{}-{}.ort", self.preset.key(), &hex[..24])))
+        self.optimized_cache_target_with_runtime(directory, provider, runtime_path)
+            .map(|(path, _)| path)
     }
 
-    /// Enforce bounded 2 GiB quota on `optimized-retouch/` via LRU across ALL `.ort` files
-    /// (preserving other providers/runtime versions currently within budget, never blind-deleting peers!).
+    /// Enforce bounded 2 GiB quota on `optimized-retouch/` via LRU across published `.ort` files
+    /// (preserving other providers/runtime versions currently within budget, and strictly skipping
+    /// in-flight `.pending.ort`, `.lock`, and actively locked or freshly republished `.ort` files).
     pub fn prune_optimized_ort_cache(directory: &Path, cap_bytes: u64) -> Result<usize> {
+        #[cfg(unix)]
+        use std::os::unix::fs::MetadataExt;
+
+        struct PruneCandidate {
+            path: PathBuf,
+            len: u64,
+            modified: std::time::SystemTime,
+            #[cfg(unix)]
+            ino: u64,
+        }
+
         let opt_dir = directory.join("optimized-retouch");
         if !opt_dir.is_dir() {
             return Ok(0);
         }
-        let mut entries: Vec<(PathBuf, u64, std::time::SystemTime)> = Vec::new();
+        let mut entries: Vec<PruneCandidate> = Vec::new();
         let mut total_bytes = 0u64;
         for entry in std::fs::read_dir(&opt_dir)? {
             let entry = entry?;
             let path = entry.path();
-            if path.extension().and_then(|e| e.to_str()) != Some("ort") {
+            let Some(file_name) = path.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            if file_name.ends_with(".pending.ort")
+                || file_name.ends_with(".lock")
+                || !file_name.ends_with(".ort")
+            {
                 continue;
             }
             let Ok(meta) = entry.metadata() else {
@@ -686,71 +970,245 @@ impl RetouchEndpointModel {
             let modified = meta.modified().unwrap_or(std::time::UNIX_EPOCH);
             let len = meta.len();
             total_bytes = total_bytes.saturating_add(len);
-            entries.push((path, len, modified));
+            entries.push(PruneCandidate {
+                path,
+                len,
+                modified,
+                #[cfg(unix)]
+                ino: meta.ino(),
+            });
         }
         if total_bytes <= cap_bytes {
             return Ok(0);
         }
-        entries.sort_by_key(|(_, _, t)| *t);
+        entries.sort_by_key(|c| c.modified);
         let mut removed = 0usize;
-        for (path, len, _) in entries {
+        for candidate in entries {
             if total_bytes <= cap_bytes {
                 break;
             }
-            if std::fs::remove_file(&path).is_ok() {
-                total_bytes = total_bytes.saturating_sub(len);
+            let lock_path = candidate.path.with_extension("lock");
+            let Some(_lock_guard) = try_acquire_ort_key_lock(&lock_path) else {
+                continue;
+            };
+            let current_meta = match std::fs::metadata(&candidate.path) {
+                Ok(meta) => meta,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                    total_bytes = total_bytes.saturating_sub(candidate.len);
+                    continue;
+                }
+                Err(_) => continue,
+            };
+            let Ok(current_modified) = current_meta.modified() else {
+                continue;
+            };
+            if current_modified > candidate.modified {
+                continue;
+            }
+            #[cfg(unix)]
+            if current_meta.ino() != candidate.ino {
+                continue;
+            }
+            if std::fs::remove_file(&candidate.path).is_ok() {
+                total_bytes = total_bytes.saturating_sub(candidate.len);
                 removed += 1;
             }
         }
         Ok(removed)
     }
 
-    fn load_optimized(&self, builder: ort::session::builder::SessionBuilder, provider:&str) -> Result<Session> {
-        let source = ModelLoader::from_verified_file(
-            &self.paths.model, self.verified_model.as_ref().context("retouch model has no verified digest")?,
-        );
-        let Some(directory)=&self.cache_dir else {return source.load(builder).context("load retouch model");};
-        let path=match crate::session::ensure_ort_library_file().and_then(|runtime| {
-            self.optimized_cache_path_with_runtime(directory, provider, &runtime)
-        }) {Ok(path)=>path,Err(error)=>{eprintln!("[pm-ai] optimized cache unavailable: {error:#}");return source.load(builder).context("load retouch model");}};
-        if path.is_file() {
-            match builder.clone().commit_from_file(&path) {
-                Ok(session) => return Ok(session),
-                Err(error) if crate::session::is_cuda_device_loss_message(&format!("{error:?}")) => {
-                    anyhow::bail!("CUDA device lost loading optimized retouch graph: {error:?}")
-                }
-                Err(error) => eprintln!("[pm-ai] discard incompatible optimized graph: {error:?}"),
+    fn load_optimized(
+        &self,
+        builder: ort::session::builder::SessionBuilder,
+        provider: &str,
+    ) -> Result<Session> {
+        let verified_ref = self
+            .verified_model
+            .as_ref()
+            .context("retouch model has no verified digest")?;
+        let source = ModelLoader::from_verified_file_with_external(
+            &self.paths.model,
+            &verified_ref.graph,
+            verified_ref
+                .external_data
+                .as_ref()
+                .map(|(ext_path, ext_digest)| (ext_path.as_path(), ext_digest)),
+        )?;
+        let Some(directory) = &self.cache_dir else {
+            return source.load(builder).context("load retouch model");
+        };
+        let (path, runtime_stamp) = match crate::session::ensure_ort_library_file()
+            .and_then(|runtime| self.optimized_cache_target_with_runtime(directory, provider, &runtime))
+        {
+            Ok(target) => target,
+            Err(error) => {
+                eprintln!("[pm-ai] optimized cache unavailable: {error:#}");
+                return source.load(builder).context("load retouch model");
             }
-            let _=std::fs::remove_file(&path);
+        };
+        // Cross-process `.ort` disk reuse requires strong Unix inode/ctime stamps for
+        // the ONNX model, optional external `.data` weights, and the loaded ORT shared library.
+        if !(verified_ref.is_strong() && runtime_stamp.is_strong()) {
+            return source.load(builder).context("load retouch model");
         }
-        static NEXT:std::sync::atomic::AtomicU64=std::sync::atomic::AtomicU64::new(0);
-        let temporary=path.with_extension(format!("{}-{}.pending.ort",std::process::id(),NEXT.fetch_add(1,std::sync::atomic::Ordering::Relaxed)));
-        let optimized=builder.clone().with_optimized_model_path(&temporary)
-            .and_then(|b|b.with_config_entry("session.save_model_format","ORT"));
-        let session=match optimized {
-            Ok(builder)=>source.load(builder),
-            Err(error)=>{eprintln!("[pm-ai] optimized graph options unavailable: {error:?}");return source.load(builder).context("load retouch model");}
+        if let Ok(ort_stamp) = pm_cache::FileStamp::from_path(&path) {
+            match builder.clone().commit_from_file(&path) {
+                Ok(session) => match validate_retouch_session_contract(&session) {
+                    Ok(()) => return Ok(session),
+                    Err(error) => {
+                        eprintln!(
+                            "[pm-ai] discard invalid optimized graph contract: {error:#}"
+                        );
+                        return self.rebuild_optimized_under_lock(
+                            directory,
+                            &path,
+                            Some(&ort_stamp),
+                            verified_ref,
+                            &source,
+                            builder,
+                        );
+                    }
+                },
+                Err(error) => {
+                    let msg = format!("{error:?}");
+                    match classify_ort_cache_load_error(&msg) {
+                        OrtCacheLoadFailure::Fatal => {
+                            anyhow::bail!("failed loading optimized retouch graph: {error:?}");
+                        }
+                        OrtCacheLoadFailure::Missing => {}
+                        OrtCacheLoadFailure::CorruptOrIncompatible => {
+                            eprintln!(
+                                "[pm-ai] discard corrupt/incompatible optimized graph: {error:?}"
+                            );
+                            return self.rebuild_optimized_under_lock(
+                                directory,
+                                &path,
+                                Some(&ort_stamp),
+                                verified_ref,
+                                &source,
+                                builder,
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        self.rebuild_optimized_under_lock(directory, &path, None, verified_ref, &source, builder)
+    }
+
+    fn rebuild_optimized_under_lock(
+        &self,
+        directory: &Path,
+        path: &Path,
+        corrupt_stamp: Option<&pm_cache::FileStamp>,
+        verified_ref: &VerifiedRetouchModel,
+        source: &ModelLoader,
+        builder: ort::session::builder::SessionBuilder,
+    ) -> Result<Session> {
+        let lock_path = path.with_extension("lock");
+        let lock_guard = match acquire_ort_key_lock(&lock_path) {
+            Ok(guard) => guard,
+            Err(error) => {
+                eprintln!("[pm-ai] optimized cache lock unavailable: {error:#}");
+                return source.load(builder).context("load retouch model");
+            }
+        };
+        if let Some(bad_stamp) = corrupt_stamp {
+            if pm_cache::FileStamp::from_path(path).ok().as_ref() == Some(bad_stamp) {
+                let _ = std::fs::remove_file(path);
+            }
+        }
+        // Re-check `.ort` after acquiring lock in case a peer just published it.
+        if let Ok(ort_stamp) = pm_cache::FileStamp::from_path(path) {
+            match builder.clone().commit_from_file(path) {
+                Ok(session) => match validate_retouch_session_contract(&session) {
+                    Ok(()) => return Ok(session),
+                    Err(error) => {
+                        eprintln!(
+                            "[pm-ai] discard invalid optimized graph contract under lock: {error:#}"
+                        );
+                        if pm_cache::FileStamp::from_path(path).ok().as_ref() == Some(&ort_stamp) {
+                            let _ = std::fs::remove_file(path);
+                        }
+                    }
+                },
+                Err(error) => {
+                    let msg = format!("{error:?}");
+                    match classify_ort_cache_load_error(&msg) {
+                        OrtCacheLoadFailure::Fatal => {
+                            anyhow::bail!("failed loading optimized retouch graph: {error:?}");
+                        }
+                        OrtCacheLoadFailure::Missing => {}
+                        OrtCacheLoadFailure::CorruptOrIncompatible => {
+                            eprintln!(
+                                "[pm-ai] discard corrupt/incompatible optimized graph under lock: {error:?}"
+                            );
+                            if pm_cache::FileStamp::from_path(path).ok().as_ref() == Some(&ort_stamp)
+                            {
+                                let _ = std::fs::remove_file(path);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let stem = path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .context("invalid optimized cache filename")?;
+        let temporary = path.with_file_name(format!(
+            "{stem}.{}.{}.pending.ort",
+            std::process::id(),
+            NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        ));
+        let optimized = builder
+            .clone()
+            .with_optimized_model_path(&temporary)
+            .and_then(|b| b.with_config_entry("session.save_model_format", "ORT"));
+        let session = match optimized {
+            Ok(opt_builder) => source.load(opt_builder),
+            Err(error) => {
+                drop(lock_guard);
+                eprintln!("[pm-ai] optimized graph options unavailable: {error:?}");
+                return source.load(builder).context("load retouch model");
+            }
         };
         match session {
-            Ok(session)=>{
-                if let Err(error) = ensure_digest_current(
-                    &self.paths.model, self.verified_model.as_ref().context("retouch model has no verified digest")?,
-                ) {
+            Ok(session) => {
+                if let Err(error) = validate_retouch_session_contract(&session) {
                     let _ = std::fs::remove_file(&temporary);
                     return Err(error);
                 }
-                if let Err(error)=std::fs::rename(&temporary,&path){eprintln!("[pm-ai] optimized graph cache write: {error}");let _=std::fs::remove_file(&temporary);}
-                else {
+                if let Err(error) = verified_ref.ensure_current(&self.paths.model) {
+                    let _ = std::fs::remove_file(&temporary);
+                    return Err(error);
+                }
+                let published = match std::fs::rename(&temporary, path) {
+                    Ok(()) => true,
+                    Err(error) => {
+                        eprintln!("[pm-ai] optimized graph cache write: {error}");
+                        let _ = std::fs::remove_file(&temporary);
+                        false
+                    }
+                };
+                // Release the per-key build lock before running cross-key LRU pruning.
+                drop(lock_guard);
+                if published {
                     let _ = Self::prune_optimized_ort_cache(
                         directory,
                         pm_cache::CachePartition::OrtOptimizedGraph.cap_bytes(),
                     );
                 }
                 Ok(session)
-            },
+            }
             Err(error) => {
                 let _ = std::fs::remove_file(&temporary);
-                if crate::session::is_cuda_device_loss_message(&format!("{error:#}")) {
+                drop(lock_guard);
+                let msg = format!("{error:#}");
+                if crate::session::is_cuda_device_loss_message(&msg)
+                    || inference::is_cuda_oom_message(&msg)
+                {
                     return Err(error);
                 }
                 eprintln!("[pm-ai] optimized graph serialization failed: {error:?}");
@@ -762,9 +1220,10 @@ impl RetouchEndpointModel {
     fn session(&mut self) -> Result<&mut Session> {
         if self.session.is_none() {
             // Never silently adopt replacement bytes between pool admission and lazy load.
-            ensure_digest_current(
-                &self.paths.model, self.verified_model.as_ref().context("missing retouch model digest")?,
-            )?;
+            self.verified_model
+                .as_ref()
+                .context("missing retouch model digest")?
+                .ensure_current(&self.paths.model)?;
             crate::session::ensure_ort_dylib()?;
             if self.prefer_cuda {
                 self.cuda_fallback_reason = None;
@@ -822,9 +1281,12 @@ impl RetouchEndpointModel {
                 self.session = Some(cpu_session);
                 self.execution_provider = Some(RetouchExecutionProvider::Cpu);
             }
-            if let Err(error) = ensure_digest_current(
-                &self.paths.model, self.verified_model.as_ref().expect("verified above"),
-            ) {
+            if let Err(error) = self
+                .verified_model
+                .as_ref()
+                .expect("verified above")
+                .ensure_current(&self.paths.model)
+            {
                 self.unload_session();
                 return Err(error);
             }

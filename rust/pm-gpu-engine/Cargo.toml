@@ -19,3 +19,6 @@ libc = "0.2"
 
 [dev-dependencies]
 naga = { version = "24", features = ["wgsl-in"] }
+
+[build-dependencies]
+pm-render-contract = { path = "../pm-render-contract" }

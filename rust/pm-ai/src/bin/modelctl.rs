@@ -81,7 +81,17 @@ fn main() -> Result<()> {
                 ids.iter().collect()
             };
             for key in entries {
-                let binding = catalog.verified_retouch_binding(&model_dir, key).map_err(anyhow::Error::msg)?;
+                let release = manifest
+                    .retouch_releases
+                    .get(key)
+                    .with_context(|| format!("精修预设未登记在发布清单中: {key}"))?;
+                let binding = catalog
+                    .verified_retouch_binding(&model_dir, key)
+                    .map_err(anyhow::Error::msg)?;
+                model_manifest::verify_file_integrity(&release.model, &binding.path)?;
+                release.verify_report_integrity(
+                    &model_dir.join("retouch").join(&release.report_filename),
+                )?;
                 println!("校验通过  {key}  {}", binding.path.display());
             }
         }
@@ -90,7 +100,7 @@ fn main() -> Result<()> {
             for model in selected {
                 check_mapping(&cfg, model)?;
                 let path = model_paths::resolve_model_file(&model_dir, &model.filename);
-                model_manifest::verify_file(model, &path)?;
+                model_manifest::verify_file_integrity(model, &path)?;
                 println!("校验通过  {}  {}", model.id, path.display());
             }
         }
@@ -214,10 +224,10 @@ fn check_package(
     check_bundle_paths(model_dir, &files, verify)?;
     if verify {
         for (model, path) in weights {
-            model_manifest::verify_file(model, path)?;
+            model_manifest::verify_file_integrity(model, path)?;
         }
         for release in manifest.retouch_releases.values() {
-            release.verify_report(&retouch.join(&release.report_filename))?;
+            release.verify_report_integrity(&retouch.join(&release.report_filename))?;
         }
     }
     Ok(files)
@@ -301,7 +311,7 @@ fn fetch_model(model: &ModelRecord, model_dir: &Path) -> Result<()> {
         std::fs::create_dir_all(parent)
             .with_context(|| format!("创建模型目录失败: {}", parent.display()))?;
     }
-    if destination.exists() && model_manifest::verify_file(model, &destination).is_ok() {
+    if destination.exists() && model_manifest::verify_file_integrity(model, &destination).is_ok() {
         println!("已存在且校验通过  {}", model.id);
         return Ok(());
     }
@@ -325,7 +335,7 @@ fn fetch_model(model: &ModelRecord, model_dir: &Path) -> Result<()> {
         let _ = std::fs::remove_file(&temporary);
         anyhow::bail!("下载失败: {}", model.id);
     }
-    if let Err(error) = model_manifest::verify_file(model, &temporary) {
+    if let Err(error) = model_manifest::verify_file_integrity(model, &temporary) {
         let _ = std::fs::remove_file(&temporary);
         return Err(error).context(format!("下载产物校验失败: {}", model.id));
     }

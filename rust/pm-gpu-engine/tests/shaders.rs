@@ -86,14 +86,16 @@ fn every_wgsl_file_parses_and_validates() {
     let mut count = 0;
     let mut fragments = Vec::new();
     visit(&directory, &mut count, &mut fragments);
-    for (names, production, separator) in [
+    for (names, preamble, production, separator) in [
         (
             &warp_build::SHADER_COMPONENTS[..],
+            "",
             warp_build::shader_source(),
             "",
         ),
         (
             &beauty_makeup::SHADER_COMPONENTS[..],
+            beauty_makeup::SHARED_ABI_WGSL,
             beauty_makeup::shader_source(),
             "\n",
         ),
@@ -104,11 +106,16 @@ fn every_wgsl_file_parses_and_validates() {
                 "missing production component {name}"
             );
         }
-        let assembled = names
+        let body = names
             .iter()
             .map(|name| fs::read_to_string(directory.join(name)).unwrap())
             .collect::<Vec<_>>()
             .join(separator);
+        let assembled = if preamble.is_empty() {
+            body
+        } else {
+            format!("{preamble}{separator}{body}")
+        };
         assert_eq!(
             assembled, production,
             "test must validate actual production shader composition"

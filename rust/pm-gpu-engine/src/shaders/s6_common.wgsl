@@ -49,7 +49,19 @@ fn mask(uv:vec2f,ch:u32,semantic:bool)->f32 {
     let bottom=c+(byte_at(b+1,ch,semantic)-c)*f.x;
     return clamp((top+(bottom-top)*f.y)/255.,0.,1.);
 }
-fn semantic(uv:vec2f,ch:u32)->f32 {return max(max(mask(uv,ch,true),mask(uv,ch+17u,true)),max(mask(uv,ch+34u,true),mask(uv,ch+51u,true)));}
+fn active_slot_mask()->u32 {
+    return select(select(p.flags.z&PM_MAKEUP_SLOT_MASK_ALL_BITS,0u,p.flags.z==PM_MAKEUP_SLOT_MASK_NONE),PM_MAKEUP_SLOT_MASK_ALL_BITS,p.flags.z==PM_MAKEUP_SLOT_MASK_ALL);
+}
+fn slot_enabled(slot:u32)->bool {return (active_slot_mask()&(1u<<slot))!=0u;}
+fn semantic(uv:vec2f,ch:u32)->f32 {
+    let m=active_slot_mask();
+    var out=0.;
+    if (m&1u)!=0u {out=max(out,mask(uv,ch,true));}
+    if (m&2u)!=0u {out=max(out,mask(uv,ch+PM_SEMANTICS_PER_SLOT,true));}
+    if (m&4u)!=0u {out=max(out,mask(uv,ch+2u*PM_SEMANTICS_PER_SLOT,true));}
+    if (m&8u)!=0u {out=max(out,mask(uv,ch+3u*PM_SEMANTICS_PER_SLOT,true));}
+    return out;
+}
 fn lut_texel(table:u32,xy:vec2i)->vec3f {
     let cell=vec2u(clamp(xy,vec2i(0),vec2i(511)));
     let offset=p.lut_offsets[table/4u][table%4u]+(cell.y*512u+cell.x)*3u;var rgb=vec3f(0.);

@@ -1,22 +1,40 @@
 use super::filters::{box_blur_f32, dilate_max_f32};
+use super::identity::warp_analysis_identity;
 use super::smoothstep;
 use crate::analyzer::PhotoAnalysis;
+use crate::body_parser::{
+    LocalToneSemantic, LOCAL_TONE_CHANNELS, LOCAL_TONE_PERSON_SLOTS, LOCAL_TONE_SEMANTICS,
+};
+use pm_cache::SmallLru;
 use std::sync::{Arc, Mutex, OnceLock};
 
 /// Person-major `local_tone_bank` channel indices (4 slots × 17 semantics = 68 bytes/px).
-pub(super) const BANK_STRIDE: usize = 68;
-pub(super) const SEM_WHOLE_PERSON: usize = 0;
-pub(super) const SEM_CLOTHES: usize = 1;
-pub(super) const SEM_FACE_SKIN: usize = 3;
-pub(super) const SEM_BODY_SKIN: usize = 4;
-pub(super) const SEM_HAIR: usize = 5;
-const SEM_BROWS: usize = 6;
-pub(super) const SEM_EYES: usize = 7;
-pub(super) const SEM_LIPS: usize = 8;
-const SEM_TEETH: usize = 9;
-pub(super) const SEM_BACKGROUND: usize = 11;
-const SEM_NECK_SKIN: usize = 13;
-const SEM_FACE_FEATURES: [usize; 8] = [6, 7, 8, 9, 10, 14, 15, 16];
+pub(super) const BANK_STRIDE: usize = LOCAL_TONE_CHANNELS;
+pub(super) const SEM_WHOLE_PERSON: usize = LocalToneSemantic::WholePerson as usize;
+pub(super) const SEM_CLOTHES: usize = LocalToneSemantic::Clothes as usize;
+pub(super) const SEM_FACE_SKIN: usize = LocalToneSemantic::FaceSkin as usize;
+pub(super) const SEM_BODY_SKIN: usize = LocalToneSemantic::BodySkin as usize;
+pub(super) const SEM_HAIR: usize = LocalToneSemantic::Hair as usize;
+const SEM_BROWS: usize = LocalToneSemantic::Brows as usize;
+pub(super) const SEM_EYES: usize = LocalToneSemantic::Eyes as usize;
+pub(super) const SEM_LIPS: usize = LocalToneSemantic::Lips as usize;
+const SEM_TEETH: usize = LocalToneSemantic::Teeth as usize;
+const SEM_MOUTH: usize = LocalToneSemantic::Mouth as usize;
+pub(super) const SEM_BACKGROUND: usize = LocalToneSemantic::Background as usize;
+const SEM_NECK_SKIN: usize = LocalToneSemantic::NeckSkin as usize;
+const SEM_ORAL_CAVITY: usize = LocalToneSemantic::OralCavity as usize;
+const SEM_EYE_WHITE: usize = LocalToneSemantic::EyeWhite as usize;
+const SEM_IRIS: usize = LocalToneSemantic::Iris as usize;
+const SEM_FACE_FEATURES: [usize; 8] = [
+    SEM_BROWS,
+    SEM_EYES,
+    SEM_LIPS,
+    SEM_TEETH,
+    SEM_MOUTH,
+    SEM_ORAL_CAVITY,
+    SEM_EYE_WHITE,
+    SEM_IRIS,
+];
 
 /// Precomputed pixel-accurate semantic protection maps at dense warp field resolution.
 pub(in crate::warp) struct SemanticWarpGuard {
@@ -49,50 +67,12 @@ pub(in crate::warp) struct SemanticWarpGuard {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct GuardCacheKey {
-    bank_ptr: usize,
-    bank_len: usize,
-    fingerprint: u64,
+    analysis_id: [u64; 2],
+    proxy_width: u32,
+    proxy_height: u32,
     field_w: usize,
     field_h: usize,
     active_face: Option<usize>,
-}
-
-fn bank_fingerprint(analysis: &PhotoAnalysis, bank: &[u8]) -> u64 {
-    let mut h: u64 = (analysis.source_width as u64)
-        .wrapping_mul(0x9E37_79B9_7F4A_7C15)
-        ^ (analysis.source_height as u64).wrapping_mul(0xBF58_476D_1CE4_E5B9)
-        ^ (bank.len() as u64)
-        ^ ((analysis.context.faces.len() as u64).wrapping_mul(0x94D0_49BB_1331_11EB));
-    for f in &analysis.context.faces {
-        for v in f.bbox {
-            h = h.rotate_left(9) ^ (v.to_bits() as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
-        }
-        for pt in f.landmarks.iter().step_by(17) {
-            h = h.rotate_left(7)
-                ^ (pt[0].to_bits() as u64).wrapping_mul(0xBF58_476D_1CE4_E5B9)
-                ^ (pt[1].to_bits() as u64).wrapping_mul(0x94D0_49BB_1331_11EB);
-        }
-    }
-    for &sf in &analysis.slot_faces {
-        h = h.rotate_left(5) ^ (sf as u64);
-    }
-    let pixels = bank.len() / BANK_STRIDE;
-    if pixels > 0 {
-        let step = (pixels / 256).max(1);
-        for px in (0..pixels).step_by(step) {
-            let base = px * BANK_STRIDE;
-            // Sample active slot-0 semantic planes (face skin, hair, clothes, eyes, bg)
-            let w = (bank[base + SEM_FACE_SKIN] as u64)
-                | ((bank[base + SEM_HAIR] as u64) << 8)
-                | ((bank[base + SEM_CLOTHES] as u64) << 16)
-                | ((bank[base + SEM_EYES] as u64) << 24)
-                | ((bank[base + SEM_BACKGROUND] as u64) << 32)
-                | ((bank[base + SEM_BODY_SKIN] as u64) << 40)
-                | ((bank[base + SEM_WHOLE_PERSON] as u64) << 48);
-            h = h.rotate_left(11) ^ w.wrapping_mul(0x94D0_49BB_1331_11EB);
-        }
-    }
-    h
 }
 
 impl SemanticWarpGuard {
@@ -103,39 +83,27 @@ impl SemanticWarpGuard {
         active_face: Option<usize>,
     ) -> Option<Arc<Self>> {
         let bank = analysis.local_tone_bank.as_deref()?;
-        if analysis.proxy_width == 0
-            || analysis.proxy_height == 0
-            || bank.len() != (analysis.proxy_width as usize) * (analysis.proxy_height as usize) * BANK_STRIDE
-        {
+        let expected_len = (analysis.proxy_width as usize)
+            .checked_mul(analysis.proxy_height as usize)
+            .and_then(|pixels| pixels.checked_mul(BANK_STRIDE))?;
+        if analysis.proxy_width == 0 || analysis.proxy_height == 0 || bank.len() != expected_len {
             return None;
         }
         let key = GuardCacheKey {
-            bank_ptr: bank.as_ptr() as usize,
-            bank_len: bank.len(),
-            fingerprint: bank_fingerprint(analysis, bank),
+            analysis_id: warp_analysis_identity(analysis),
+            proxy_width: analysis.proxy_width,
+            proxy_height: analysis.proxy_height,
             field_w,
             field_h,
             active_face,
         };
-        static CACHE: OnceLock<Mutex<Vec<(GuardCacheKey, Option<Arc<SemanticWarpGuard>>)>>> =
+        const GUARD_CACHE_CAPACITY: usize = 6;
+        static CACHE: OnceLock<Mutex<SmallLru<GuardCacheKey, Option<Arc<SemanticWarpGuard>>>>> =
             OnceLock::new();
-        let cache = CACHE.get_or_init(|| Mutex::new(Vec::with_capacity(6)));
-        if let Ok(mut guard) = cache.lock() {
-            if let Some(pos) = guard.iter().position(|(k, _)| *k == key) {
-                let entry = guard.remove(pos);
-                let res = entry.1.clone();
-                guard.push(entry);
-                return res;
-            }
-        }
-        let built = Self::from_analysis(analysis, field_w, field_h, active_face).map(Arc::new);
-        if let Ok(mut guard) = cache.lock() {
-            if guard.len() >= 6 {
-                guard.remove(0);
-            }
-            guard.push((key, built.clone()));
-        }
-        built
+        let cache = CACHE.get_or_init(|| Mutex::new(SmallLru::new(GUARD_CACHE_CAPACITY)));
+        SmallLru::get_or_insert_with(cache, key, || {
+            Self::from_analysis(analysis, field_w, field_h, active_face).map(Arc::new)
+        })
     }
 
     fn from_analysis(
@@ -151,8 +119,13 @@ impl SemanticWarpGuard {
             return None;
         }
         // Determine which person slot(s) to read from the 4-slot semantic bank.
-        let mut slots = Vec::with_capacity(4);
-        for (slot, &face_idx) in analysis.slot_faces.iter().enumerate() {
+        let mut slots = Vec::with_capacity(LOCAL_TONE_PERSON_SLOTS);
+        for (slot, &face_idx) in analysis
+            .slot_faces
+            .iter()
+            .take(LOCAL_TONE_PERSON_SLOTS)
+            .enumerate()
+        {
             if face_idx >= 0 {
                 if active_face.is_none() || active_face == Some(face_idx as usize) {
                     slots.push(slot);
@@ -193,7 +166,7 @@ impl SemanticWarpGuard {
             let mut person = 0u8;
             let mut bg_min = 255u8;
             for &slot in &slots {
-                let s = base + slot * 17;
+                let s = base + slot * LOCAL_TONE_SEMANTICS;
                 face_skin = face_skin.max(bank[s + SEM_FACE_SKIN]);
                 neck_skin = neck_skin.max(bank[s + SEM_NECK_SKIN]);
                 body_skin = body_skin.max(bank[s + SEM_BODY_SKIN]);
@@ -201,11 +174,11 @@ impl SemanticWarpGuard {
                 clothes = clothes.max(bank[s + SEM_CLOTHES]);
                 eyes_only = eyes_only
                     .max(bank[s + SEM_EYES])
-                    .max(bank[s + 15])
-                    .max(bank[s + 16]);
+                    .max(bank[s + SEM_EYE_WHITE])
+                    .max(bank[s + SEM_IRIS]);
                 teeth_only = teeth_only
                     .max(bank[s + SEM_TEETH])
-                    .max(bank[s + 14]);
+                    .max(bank[s + SEM_ORAL_CAVITY]);
                 organs = organs
                     .max(bank[s + SEM_BROWS])
                     .max(bank[s + SEM_EYES])

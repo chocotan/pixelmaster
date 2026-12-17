@@ -1,21 +1,37 @@
 //! S1 lens coordinates are full-source pixel boundaries, before the dense backmap.
 
+/// Shared S1 lens distortion and keystone perspective constants.
+pub mod lens_constants {
+    pub const PERSPECTIVE_GAIN: f32 = 0.35;
+    pub const DISTORTION_GAIN: f32 = 0.35;
+    pub const BARREL_SCALE_GAIN: f32 = 0.25;
+    pub const PERSP_DENOM_MIN: f32 = 0.20;
+    pub const IDENTITY_EPS: f32 = 1e-4;
+    pub const INVERSE_BISECTION_ITERS: usize = 48;
+    pub const BISECTION_CONVERGE_EPS: f64 = 1e-12;
+
+    pub const PERSPECTIVE_GAIN_F64: f64 = 0.35;
+    pub const DISTORTION_GAIN_F64: f64 = 0.35;
+    pub const BARREL_SCALE_GAIN_F64: f64 = 0.25;
+    pub const PERSP_DENOM_MIN_F64: f64 = 0.20;
+}
+
 /// Coefficients are normalized distortion and vertical/horizontal perspective (±0.35).
 /// Positive distortion uses a division model: its radial derivative is
 /// (1 - a*r²)/(1 + a*r²)² >= 0.3/1.7², including the full signed slider domain.
 pub fn lens_backmap(p: [f32; 2], size: [f32; 2], coefficients: [f32; 3]) -> [f32; 2] {
     let [kd, kv, kh] = coefficients;
-    if coefficients.iter().all(|v| v.abs() <= 1e-4) { return p; }
+    if coefficients.iter().all(|v| v.abs() <= lens_constants::IDENTITY_EPS) { return p; }
     let n = [p[0] / size[0] * 2.0 - 1.0, p[1] / size[1] * 2.0 - 1.0];
-    let denominator = (1.0 - kv*n[1] - kh*n[0]).max(0.20);
-    let scale = 1.0 / (1.0 + 0.35*(kv.abs() + kh.abs()));
+    let denominator = (1.0 - kv*n[1] - kh*n[0]).max(lens_constants::PERSP_DENOM_MIN);
+    let scale = 1.0 / (1.0 + lens_constants::PERSPECTIVE_GAIN*(kv.abs() + kh.abs()));
     let pk = n.map(|v| v*scale/denominator);
     let aspect = size[0] / size[1];
     let a = [pk[0]*aspect.max(1.0), pk[1]*(1.0/aspect).max(1.0)];
     let normalizer = ((1.0 + (aspect*aspect).max(1.0/(aspect*aspect)))*0.5).max(1.0);
     let r2 = ((a[0]*a[0] + a[1]*a[1])/normalizer).clamp(0.0, 2.0);
-    let radius = (1.0 + 0.35*(-kd).max(0.0)*r2)
-        / ((1.0 + 0.35*kd.max(0.0)*r2)*(1.0 + 0.25*(-kd).max(0.0)));
+    let radius = (1.0 + lens_constants::DISTORTION_GAIN*(-kd).max(0.0)*r2)
+        / ((1.0 + lens_constants::DISTORTION_GAIN*kd.max(0.0)*r2)*(1.0 + lens_constants::BARREL_SCALE_GAIN*(-kd).max(0.0)));
     // Sampling and feathering handle outside-source points; coordinate saturation loses the inverse.
     [(pk[0]*radius + 1.0)*0.5*size[0], (pk[1]*radius + 1.0)*0.5*size[1]]
 }
@@ -23,31 +39,31 @@ pub fn lens_backmap(p: [f32; 2], size: [f32; 2], coefficients: [f32; 3]) -> [f32
 /// Inverse of `lens_backmap`, including the perspective denominator's linear extension.
 /// The radial map is strictly increasing, so every finite source point has one preimage.
 pub fn lens_inverse_backmap(p: [f64; 2], size: [f32; 2], coefficients: [f32; 3]) -> [f64; 2] {
-    if coefficients.iter().all(|v| v.abs() <= 1e-4) { return p; }
+    if coefficients.iter().all(|v| v.abs() <= lens_constants::IDENTITY_EPS) { return p; }
     let [kd, kv, kh] = coefficients.map(f64::from);
     let q = [p[0]/size[0] as f64*2.0 - 1.0, p[1]/size[1] as f64*2.0 - 1.0];
     let aspect = (size[0]/size[1]) as f64;
     let normalizer = ((1.0 + (aspect*aspect).max(1.0/(aspect*aspect)))*0.5).max(1.0);
     let radius = ((q[0]*aspect.max(1.0)).powi(2)
         + (q[1]*(1.0/aspect).max(1.0)).powi(2)).sqrt()/normalizer.sqrt();
-    let dist_scale = 1.0/(1.0 + 0.25*(-kd).max(0.0));
+    let dist_scale = 1.0/(1.0 + lens_constants::BARREL_SCALE_GAIN_F64*(-kd).max(0.0));
     let radial = |r: f64| {
         let r2 = (r*r).min(2.0);
-        r*(1.0 + 0.35*(-kd).max(0.0)*r2)/(1.0 + 0.35*kd.max(0.0)*r2)*dist_scale
+        r*(1.0 + lens_constants::DISTORTION_GAIN_F64*(-kd).max(0.0)*r2)/(1.0 + lens_constants::DISTORTION_GAIN_F64*kd.max(0.0)*r2)*dist_scale
     };
-    let (mut lo, mut hi) = (0.0, radius*(1.0 + 0.7*kd.max(0.0))/dist_scale);
-    for _ in 0..48 {
+    let (mut lo, mut hi) = (0.0, radius*(1.0 + (2.0 * lens_constants::DISTORTION_GAIN_F64)*kd.max(0.0))/dist_scale);
+    for _ in 0..lens_constants::INVERSE_BISECTION_ITERS {
         let mid = (lo + hi)*0.5;
         if radial(mid) < radius { lo = mid; } else { hi = mid; }
     }
-    let factor = if radius > 1e-12 { (lo + hi)*0.5/radius } else { 1.0 };
+    let factor = if radius > lens_constants::BISECTION_CONVERGE_EPS { (lo + hi)*0.5/radius } else { 1.0 };
     let pk = q.map(|v| v*factor);
-    let scale = 1.0/(1.0 + 0.35*(kv.abs() + kh.abs()));
+    let scale = 1.0/(1.0 + lens_constants::PERSPECTIVE_GAIN_F64*(kv.abs() + kh.abs()));
     let denominator = scale + kv*pk[1] + kh*pk[0];
-    let n = if denominator > 0.0 && scale/denominator >= 0.20 {
+    let n = if denominator > 0.0 && scale/denominator >= lens_constants::PERSP_DENOM_MIN_F64 {
         pk.map(|v| v/denominator)
     } else {
-        pk.map(|v| v*0.20/scale)
+        pk.map(|v| v*lens_constants::PERSP_DENOM_MIN_F64/scale)
     };
     [(n[0] + 1.0)*0.5*size[0] as f64, (n[1] + 1.0)*0.5*size[1] as f64]
 }

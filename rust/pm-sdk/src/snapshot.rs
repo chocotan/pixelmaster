@@ -108,30 +108,110 @@ fn hash_body_field(hasher: &mut DefaultHasher, field: &pm_ai::body_shaping_v1::B
     hash_f32_slice(hasher, &field.interleaved_xy);
 }
 
-type AnalysisPayloadKeys = Vec<(std::sync::Weak<PhotoAnalysis>, String)>;
+const ANALYSIS_PAYLOAD_KEY_CACHE_LIMIT: usize = 16;
+
+#[derive(Clone)]
+struct WeakAnalysisKey {
+    ptr: usize,
+    weak: std::sync::Weak<PhotoAnalysis>,
+}
+
+impl WeakAnalysisKey {
+    fn from_arc(analysis: &Arc<PhotoAnalysis>) -> Self {
+        Self {
+            ptr: Arc::as_ptr(analysis) as usize,
+            weak: Arc::downgrade(analysis),
+        }
+    }
+
+    fn is_dead(&self) -> bool {
+        self.weak.strong_count() == 0
+    }
+
+    fn matches(&self, analysis: &PhotoAnalysis) -> bool {
+        self.ptr == (analysis as *const PhotoAnalysis as usize)
+            && self
+                .weak
+                .upgrade()
+                .is_some_and(|live| std::ptr::eq(live.as_ref(), analysis))
+    }
+}
+
+impl PartialEq for WeakAnalysisKey {
+    fn eq(&self, other: &Self) -> bool {
+        self.ptr == other.ptr && self.weak.ptr_eq(&other.weak)
+    }
+}
+
+type AnalysisPayloadKeys = pm_cache::SmallLru<WeakAnalysisKey, String>;
 static ANALYSIS_PAYLOAD_KEYS: std::sync::OnceLock<std::sync::Mutex<AnalysisPayloadKeys>> =
     std::sync::OnceLock::new();
 
-fn cached_analysis_payload_key(analysis: &PhotoAnalysis) -> Option<String> {
-    let mut keys = ANALYSIS_PAYLOAD_KEYS.get_or_init(Default::default)
-        .lock().unwrap_or_else(|p| p.into_inner());
-    keys.retain(|(owner, _)| owner.strong_count() > 0);
-    keys.iter().find_map(|(owner, key)| {
-        owner.upgrade().filter(|a| std::ptr::eq(a.as_ref(), analysis)).map(|_| key.clone())
+fn analysis_payload_key_cache() -> &'static std::sync::Mutex<AnalysisPayloadKeys> {
+    ANALYSIS_PAYLOAD_KEYS.get_or_init(|| {
+        std::sync::Mutex::new(pm_cache::SmallLru::new(ANALYSIS_PAYLOAD_KEY_CACHE_LIMIT))
     })
+}
+
+fn prune_dead_analysis_keys(guard: &mut AnalysisPayloadKeys) -> Vec<String> {
+    if !guard.iter().any(|(owner, _)| owner.is_dead()) {
+        return Vec::new();
+    }
+    let dead_keys: Vec<WeakAnalysisKey> = guard
+        .iter()
+        .filter(|(owner, _)| owner.is_dead())
+        .map(|(owner, _)| owner.clone())
+        .collect();
+    let mut pruned = Vec::with_capacity(dead_keys.len());
+    for dead in &dead_keys {
+        if let Some(val) = guard.remove(dead) {
+            pruned.push(val);
+        }
+    }
+    pruned
+}
+
+fn cached_analysis_payload_key(analysis: &PhotoAnalysis) -> Option<String> {
+    let (hit, pruned) = {
+        let mut keys = analysis_payload_key_cache()
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let pruned = prune_dead_analysis_keys(&mut keys);
+        let matched = keys
+            .iter()
+            .find(|(owner, _)| owner.matches(analysis))
+            .map(|(owner, _)| owner.clone());
+        let hit = matched.and_then(|key| keys.get(&key).cloned());
+        (hit, pruned)
+    };
+    drop(pruned);
+    hit
 }
 
 /// Weak ownership prevents in-place Arc mutation and address reuse without retaining pixel banks.
 pub(crate) fn analysis_payload_key_for_handle(analysis: &Arc<PhotoAnalysis>) -> String {
+    pm_ai::warp::register_analysis_warp_identity(analysis);
+    crate::overlays::register_analysis_handle(analysis);
     if let Some(key) = cached_analysis_payload_key(analysis) {
         return key;
     }
     let key = compute_analysis_payload_key(analysis);
-    let mut keys = ANALYSIS_PAYLOAD_KEYS.get_or_init(Default::default)
-        .lock().unwrap_or_else(|p| p.into_inner());
-    if keys.len() >= 16 { keys.remove(0); }
-    keys.push((Arc::downgrade(analysis), key.clone()));
-    key
+    let owner_key = WeakAnalysisKey::from_arc(analysis);
+    let (result, pruned, evicted) = {
+        let mut keys = analysis_payload_key_cache()
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let pruned = prune_dead_analysis_keys(&mut keys);
+        if let Some(existing) = keys.get(&owner_key).cloned() {
+            (existing, pruned, None)
+        } else {
+            let evicted = keys.insert(owner_key, key.clone());
+            (key, pruned, evicted)
+        }
+    };
+    drop(pruned);
+    drop(evicted);
+    result
 }
 
 pub(crate) fn analysis_payload_key(analysis: &PhotoAnalysis) -> String {

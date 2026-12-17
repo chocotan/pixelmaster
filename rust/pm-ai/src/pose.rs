@@ -6,13 +6,24 @@ use ndarray::Array4;
 use ort::session::Session;
 use serde::{Deserialize, Serialize};
 
+use crate::anatomy::{
+    pose_confidence, Coco17Keypoint, COCO_HEAD_KEYPOINTS, COCO_IMPORTANT_KEYPOINTS,
+    COCO_KEYPOINT_COUNT, YOLO_POSE_KEYPOINT_OFFSET, YOLO_POSE_KEYPOINT_STRIDE,
+    YOLO_POSE_ROW_STRIDE, YOLO_POSE_SCORE_INDEX,
+};
 use crate::Face;
 
 const INPUT_SIZE: u32 = 640;
-const CONFIDENCE_THRESHOLD: f32 = 0.25;
-const KEYPOINT_THRESHOLD: f32 = 0.35;
+const CONFIDENCE_THRESHOLD: f32 = pose_confidence::MEDIUM;
+const KEYPOINT_THRESHOLD: f32 = pose_confidence::STRICT;
 const NMS_THRESHOLD: f32 = 0.45;
 const MAX_PERSONS: usize = 4;
+const LETTERBOX_PAD_FILL: f32 = 114.0 / 255.0;
+const MIN_BOX_EXTENT: f32 = 2.0;
+const YOLO_BOX_CX: usize = 0;
+const YOLO_BOX_CY: usize = 1;
+const YOLO_BOX_W: usize = 2;
+const YOLO_BOX_H: usize = 3;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -26,7 +37,7 @@ pub struct PoseInstance {
     pub bbox: [f32; 4],
     pub score: f32,
     /// COCO 17 keypoints, each [x, y, confidence].
-    pub keypoints: [[f32; 3]; 17],
+    pub keypoints: [[f32; 3]; COCO_KEYPOINT_COUNT],
     /// Runtime face-array link for body-slot compilation; never persistent identity authority.
     #[serde(default)]
     pub face_index: Option<usize>,
@@ -122,7 +133,7 @@ fn prepare_input(image: &image::RgbImage) -> (Array4<f32>, Letterbox) {
     );
     let mut input = Array4::<f32>::from_elem(
         (1, 3, INPUT_SIZE as usize, INPUT_SIZE as usize),
-        114.0 / 255.0,
+        LETTERBOX_PAD_FILL,
     );
     for y in 0..resized_height {
         for x in 0..resized_width {
@@ -165,9 +176,9 @@ fn decode_output_with_limit(
         dimensions.len() == 3 && dimensions[0] == 1,
         "unexpected pose output {dimensions:?}"
     );
-    let (candidates, features, feature_major) = if dimensions[1] == 56 {
+    let (candidates, features, feature_major) = if dimensions[1] == YOLO_POSE_ROW_STRIDE {
         (dimensions[2], dimensions[1], true)
-    } else if dimensions[2] == 56 {
+    } else if dimensions[2] == YOLO_POSE_ROW_STRIDE {
         (dimensions[1], dimensions[2], false)
     } else {
         anyhow::bail!("unexpected pose output {dimensions:?}");
@@ -187,14 +198,14 @@ fn decode_output_with_limit(
 
     let mut poses = Vec::new();
     for candidate in 0..candidates {
-        let score = at(candidate, 4);
+        let score = at(candidate, YOLO_POSE_SCORE_INDEX);
         if score < conf_threshold {
             continue;
         }
-        let center_x = at(candidate, 0);
-        let center_y = at(candidate, 1);
-        let width = at(candidate, 2).max(0.0);
-        let height = at(candidate, 3).max(0.0);
+        let center_x = at(candidate, YOLO_BOX_CX);
+        let center_y = at(candidate, YOLO_BOX_CY);
+        let width = at(candidate, YOLO_BOX_W).max(0.0);
+        let height = at(candidate, YOLO_BOX_H).max(0.0);
         let mut bbox = [
             (center_x - width * 0.5 - letterbox.pad_x) / letterbox.scale,
             (center_y - height * 0.5 - letterbox.pad_y) / letterbox.scale,
@@ -205,16 +216,17 @@ fn decode_output_with_limit(
         bbox[1] = bbox[1].clamp(0.0, letterbox.source_height as f32);
         bbox[2] = bbox[2].clamp(0.0, letterbox.source_width as f32);
         bbox[3] = bbox[3].clamp(0.0, letterbox.source_height as f32);
-        if bbox[2] - bbox[0] < 2.0 || bbox[3] - bbox[1] < 2.0 {
+        if bbox[2] - bbox[0] < MIN_BOX_EXTENT || bbox[3] - bbox[1] < MIN_BOX_EXTENT {
             continue;
         }
-        let mut keypoints = [[0.0; 3]; 17];
+        let mut keypoints = [[0.0; 3]; COCO_KEYPOINT_COUNT];
         for (index, keypoint) in keypoints.iter_mut().enumerate() {
-            keypoint[0] = ((at(candidate, 5 + index * 3) - letterbox.pad_x) / letterbox.scale)
+            let offset = YOLO_POSE_KEYPOINT_OFFSET + index * YOLO_POSE_KEYPOINT_STRIDE;
+            keypoint[0] = ((at(candidate, offset) - letterbox.pad_x) / letterbox.scale)
                 .clamp(0.0, letterbox.source_width as f32);
-            keypoint[1] = ((at(candidate, 6 + index * 3) - letterbox.pad_y) / letterbox.scale)
+            keypoint[1] = ((at(candidate, offset + 1) - letterbox.pad_y) / letterbox.scale)
                 .clamp(0.0, letterbox.source_height as f32);
-            keypoint[2] = at(candidate, 7 + index * 3).clamp(0.0, 1.0);
+            keypoint[2] = at(candidate, offset + 2).clamp(0.0, 1.0);
         }
         poses.push(PoseInstance {
             person_id: 0,
@@ -245,18 +257,17 @@ fn decode_output_with_limit(
     Ok(kept)
 }
 
-fn pose_reliability(keypoints: &[[f32; 3]; 17]) -> f32 {
-    const IMPORTANT: [usize; 9] = [0, 1, 2, 5, 6, 7, 8, 11, 12];
-    let visible = IMPORTANT
+fn pose_reliability(keypoints: &[[f32; 3]; COCO_KEYPOINT_COUNT]) -> f32 {
+    let visible = COCO_IMPORTANT_KEYPOINTS
         .iter()
-        .filter(|&&index| keypoints[index][2] >= KEYPOINT_THRESHOLD)
+        .filter(|&&kp| keypoints[kp as usize][2] >= KEYPOINT_THRESHOLD)
         .count() as f32
-        / IMPORTANT.len() as f32;
-    let confidence = IMPORTANT
+        / COCO_IMPORTANT_KEYPOINTS.len() as f32;
+    let confidence = COCO_IMPORTANT_KEYPOINTS
         .iter()
-        .map(|&index| keypoints[index][2])
+        .map(|&kp| keypoints[kp as usize][2])
         .sum::<f32>()
-        / IMPORTANT.len() as f32;
+        / COCO_IMPORTANT_KEYPOINTS.len() as f32;
     (visible * 0.65 + confidence * 0.35).clamp(0.0, 1.0)
 }
 
@@ -339,8 +350,8 @@ pub fn associate_faces(faces: &mut [Face], poses: &mut [PoseInstance]) {
 fn estimated_head(pose: &PoseInstance) -> [f32; 2] {
     let mut sum = [0.0f32; 2];
     let mut weight = 0.0f32;
-    for index in 0..=4 {
-        let keypoint = pose.keypoints[index];
+    for kp in COCO_HEAD_KEYPOINTS {
+        let keypoint = pose.keypoints[kp as usize];
         if keypoint[2] >= KEYPOINT_THRESHOLD {
             sum[0] += keypoint[0] * keypoint[2];
             sum[1] += keypoint[1] * keypoint[2];
@@ -350,23 +361,27 @@ fn estimated_head(pose: &PoseInstance) -> [f32; 2] {
     if weight > 0.0 {
         return [sum[0] / weight, sum[1] / weight];
     }
-    let shoulder_x = (pose.keypoints[5][0] + pose.keypoints[6][0]) * 0.5;
-    let shoulder_y = (pose.keypoints[5][1] + pose.keypoints[6][1]) * 0.5;
+    let left_shoulder = pose.keypoints[Coco17Keypoint::LeftShoulder as usize];
+    let right_shoulder = pose.keypoints[Coco17Keypoint::RightShoulder as usize];
+    let shoulder_x = (left_shoulder[0] + right_shoulder[0]) * 0.5;
+    let shoulder_y = (left_shoulder[1] + right_shoulder[1]) * 0.5;
     [
         shoulder_x,
         shoulder_y - (pose.bbox[3] - pose.bbox[1]) * 0.16,
     ]
 }
 
-fn face_visibility_reliability(keypoints: &[[f32; 3]; 17]) -> f32 {
-    let left = keypoints[1][2].max(keypoints[3][2]);
-    let right = keypoints[2][2].max(keypoints[4][2]);
+fn face_visibility_reliability(keypoints: &[[f32; 3]; COCO_KEYPOINT_COUNT]) -> f32 {
+    let left = keypoints[Coco17Keypoint::LeftEye as usize][2]
+        .max(keypoints[Coco17Keypoint::LeftEar as usize][2]);
+    let right = keypoints[Coco17Keypoint::RightEye as usize][2]
+        .max(keypoints[Coco17Keypoint::RightEar as usize][2]);
     let symmetry = left.min(right) / left.max(right).max(0.1);
-    let head_visible = [0usize, 1, 2, 3, 4]
+    let head_visible = COCO_HEAD_KEYPOINTS
         .iter()
-        .filter(|&&index| keypoints[index][2] >= KEYPOINT_THRESHOLD)
+        .filter(|&&kp| keypoints[kp as usize][2] >= KEYPOINT_THRESHOLD)
         .count() as f32
-        / 5.0;
+        / COCO_HEAD_KEYPOINTS.len() as f32;
     (0.35 + symmetry * 0.35 + head_visible * 0.30).clamp(0.25, 1.0)
 }
 

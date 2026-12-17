@@ -4,7 +4,7 @@ fn compare_swap(values:ptr<function,array<i32,8>>,a:u32,b:u32) {
 fn grayscale(xy:vec2i)->u32 {let v=vec3u(byte_color(pixel(xy)));return (v.r*9798u+v.g*19235u+v.b*3735u+16384u)>>15u;}
 fn catchlight_raw(xy:vec2i)->f32 {
     let uv=textureLoad(geometry,xy,0).xy;
-    if p.eyes.x<=0. || semantic(uv,16u)*mask(uv,1u,false)<=0.05 {return 0.;}
+    if p.eyes.x<=0. || semantic(uv,PM_SEM_IRIS)*mask(uv,PM_FACE_MASK_PROTECTION,false)<=0.05 {return 0.;}
     let g=i32(grayscale(xy));let size=textureDimensions(source);
     let ms=i32(clamp(round(clamp(f32(min(size.x,size.y))/720.,1.,6.)),1.,5.));
     let offsets=array<vec2i,8>(vec2i(1,0),vec2i(-1,0),vec2i(0,1),vec2i(0,-1),vec2i(1,1),vec2i(-1,1),vec2i(1,-1),vec2i(-1,-1));
@@ -17,7 +17,7 @@ fn catchlight_raw(xy:vec2i)->f32 {
     compare_swap(&rays,0u,4u);compare_swap(&rays,1u,5u);compare_swap(&rays,2u,6u);compare_swap(&rays,3u,7u);
     compare_swap(&rays,2u,4u);compare_swap(&rays,3u,5u);
     compare_swap(&rays,1u,2u);compare_swap(&rays,3u,4u);compare_swap(&rays,5u,6u);
-    return clamp((f32(g-rays[5])-18.)/28.,0.,1.)*smooth_unit((dot(pixel(xy),vec3f(0.299,0.587,0.114))-0.32)/0.18);
+    return clamp((f32(g-rays[5])-18.)/28.,0.,1.)*smooth_unit((dot(pixel(xy),PM_REC601_LUMA)-0.32)/0.18);
 }
 @compute @workgroup_size(8,8)
 fn detect(@builtin(global_invocation_id) id:vec3u) {
@@ -39,9 +39,10 @@ fn high_mask(xy:vec2i)->f32 {
     return clamp(total/255.,0.,1.);
 }
 fn brighten(rgb:vec3f,xy:vec2i,uv:vec2f)->vec3f {
-    let selected=mask(uv,1u,false);let pupil=clamp(semantic(uv,16u)*selected,0.,1.);
-    let eye=clamp(max(semantic(uv,7u),max(semantic(uv,15u),semantic(uv,16u)))*selected,0.,1.);
-    if p.eyes.x<=0. || eye<=0.05 {return rgb;}
+    if p.eyes.x<=0. {return rgb;}
+    let selected=mask(uv,PM_FACE_MASK_PROTECTION,false);let pupil=clamp(semantic(uv,PM_SEM_IRIS)*selected,0.,1.);
+    let eye=clamp(max(semantic(uv,PM_SEM_EYES),max(semantic(uv,PM_SEM_EYE_WHITE),semantic(uv,PM_SEM_IRIS)))*selected,0.,1.);
+    if eye<=0.05 {return rgb;}
     let white=curve(rgb,0u);let other=curve(rgb,1u);let highlight=curve(rgb,2u);
     let radius=clamp(f32(min(textureDimensions(source).x,textureDimensions(source).y))/720.,1.,6.);
     let offsets=array<vec2f,8>(vec2f(-1,0),vec2f(1,0),vec2f(0,-1),vec2f(0,1),vec2f(1,1),vec2f(-1,-1),vec2f(-1,1),vec2f(1,-1));
@@ -58,13 +59,14 @@ fn brighten(rgb:vec3f,xy:vec2i,uv:vec2f)->vec3f {
 }
 fn geometry_uv(xy:vec2i)->vec2f {return textureLoad(geometry,clamp(xy,vec2i(0),vec2i(textureDimensions(source))-1),0).xy;}
 fn sclera_prob(uv:vec2f)->f32 {
-    let iris=semantic(uv,16u);
+    let iris=semantic(uv,PM_SEM_IRIS);
     if iris>=0.35 {return 0.;}
-    return clamp(semantic(uv,15u)*(1.-iris*(1./0.35))*mask(uv,1u,false),0.,1.);
+    return clamp(semantic(uv,PM_SEM_EYE_WHITE)*(1.-iris*(1./0.35))*mask(uv,PM_FACE_MASK_PROTECTION,false),0.,1.);
 }
 fn remove_red(rgb:vec3f,xy:vec2i,uv:vec2f)->vec3f {
-    let iris=semantic(uv,16u);
-    if p.face.x<=0. || iris>=0.35 {return rgb;}
+    if p.face.x<=0. {return rgb;}
+    let iris=semantic(uv,PM_SEM_IRIS);
+    if iris>=0.35 {return rgb;}
     let sclera=sclera_prob(uv);
     if sclera<=0.001 {return rgb;}
     let size=textureDimensions(source);let rad=i32(clamp(round(f32(min(size.x,size.y))/240.),2.,12.));
@@ -85,7 +87,7 @@ fn remove_red(rgb:vec3f,xy:vec2i,uv:vec2f)->vec3f {
         let ref_rgb=clean_rgb/max(clean_w,1e-4);let ref_rg=max(ref_rgb.r-ref_rgb.g,0.);
         let vein_red=max((rgb.r-rgb.g)-ref_rg-0.012,0.);
         c1=clamp(rgb+vein_red*0.88*conf*vec3f(-0.701,0.299,0.299),vec3f(0.),vec3f(1.));
-        let heal=smooth_unit((vein_red-0.02)/0.06)*smooth_unit((dot(ref_rgb-c1,vec3f(0.299,0.587,0.114))-0.015)/0.06)*conf*0.55;
+        let heal=smooth_unit((vein_red-0.02)/0.06)*smooth_unit((dot(ref_rgb-c1,PM_REC601_LUMA)-0.015)/0.06)*conf*0.55;
         c1=mix_rgb(c1,ref_rgb,heal);
     }
     let warm_allow=clamp(0.45*max(c1.g-c1.b,0.),0.,0.032)+0.005;

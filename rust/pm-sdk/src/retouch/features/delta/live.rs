@@ -320,6 +320,19 @@ pub(in crate::retouch) fn sparse_deltas(
                 &mut safety,
             );
             body_mask_roi = Some(safety);
+        } else if stage_id == StageId::Yjfg {
+            let context = cache
+                .features
+                .as_ref()
+                .context("missing feature mask context")?;
+            crate::retouch::refiners::face_eyes::apply_yjfg_target_pupil_gate(
+                context,
+                roi,
+                rect,
+                &cache.base.rgba,
+                cache.base.width,
+                &mut delta_roi,
+            );
         }
         patch_meta.push(PatchOverlapMeta {
             rect,

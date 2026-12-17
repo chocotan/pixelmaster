@@ -92,19 +92,19 @@ pub(crate) fn build_makeup_protect_proxy(analysis: &PhotoAnalysis, active_face: 
         for [ex, ey, er_src] in [el, er] {
             if er_src > 0.0 {
                 let cx = ex * sx;
-                let cy = (ey - 0.55 * er_src) * sy;
-                add_ellipse(cx, cy, er_src * 1.45 * sx, er_src * 0.85 * sy, 0.88, 1.4);
+                let cy = (ey - 0.58 * er_src) * sy;
+                add_ellipse(cx, cy, er_src * 1.55 * sx, er_src * 0.95 * sy, 0.94, 1.15);
             }
         }
         if el[2] > 0.0 && er[2] > 0.0 {
             let inter_eye = ((er[0] - el[0]).hypot(er[1] - el[1])).max(1.0);
-            let r_cheek = inter_eye * 0.36;
-            let lx = (el[0] - 0.22 * inter_eye) * sx;
-            let ly = (el[1] + 0.58 * inter_eye) * sy;
-            let rx_c = (er[0] + 0.22 * inter_eye) * sx;
-            let ry_c = (er[1] + 0.58 * inter_eye) * sy;
-            add_ellipse(lx, ly, r_cheek * sx, r_cheek * 0.85 * sy, 0.72, 1.6);
-            add_ellipse(rx_c, ry_c, r_cheek * sx, r_cheek * 0.85 * sy, 0.72, 1.6);
+            let r_cheek = inter_eye * 0.44;
+            let lx = (el[0] - 0.20 * inter_eye) * sx;
+            let ly = (el[1] + 0.56 * inter_eye) * sy;
+            let rx_c = (er[0] + 0.20 * inter_eye) * sx;
+            let ry_c = (er[1] + 0.56 * inter_eye) * sy;
+            add_ellipse(lx, ly, r_cheek * sx, r_cheek * 0.88 * sy, 0.90, 1.15);
+            add_ellipse(rx_c, ry_c, r_cheek * sx, r_cheek * 0.88 * sy, 0.90, 1.15);
         }
     }
     out

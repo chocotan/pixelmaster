@@ -39,83 +39,110 @@ impl Session {
             None
         };
         if let Some((tw, th)) = draft_l3_target {
-            let cache_key = self.retouch.cache_mut(view).unwrap().key.clone();
-            let (draft_base, draft_l2) = {
-                let hit = self.retouch.draft_l1_l2_cache.as_ref().filter(|d| {
-                    d.key == cache_key
-                        && &d.strengths == strengths
-                        && d.sub_key == sub_key
-                        && d.keep_tex_q == keep_tex_q
-                        && d.width == tw
-                        && d.height == th
-                });
-                if let Some(d) = hit {
-                    if self.diagnostics.timings.cache_status.is_empty() {
-                        self.diagnostics.timings.cache_status = "draft_l2_hit".into();
-                    }
-                    (
-                        std::sync::Arc::clone(&d.base_rgba),
-                        std::sync::Arc::clone(&d.l2_rgba),
-                    )
-                } else {
-                    let (bw, bh, base_full) = {
-                        let cache = self.retouch.cache_mut(view).unwrap();
-                        (cache.base.width, cache.base.height, cache.base.rgba.clone())
-                    };
-                    let l2_frame = self.compose_l2_and_transfer_l3_for_cache(
-                        view,
-                        None,
-                        None,
-                        strengths,
-                        sub,
-                        keep_texture,
-                        true,
-                        false,
-                        [0, 0, bw, bh],
-                        None,
-                    )?;
-                    let b_small = fit_frame_to(
-                        Frame {
-                            width: bw,
-                            height: bh,
-                            rgba: base_full,
-                            gpu_ms: 0.0,
-                            mip: 0,
-                        },
-                        tw,
-                        th,
-                    );
-                    let l2_small = fit_frame_to(l2_frame, tw, th);
-                    let b_arc = std::sync::Arc::new(b_small.rgba);
-                    let l2_arc = std::sync::Arc::new(l2_small.rgba);
-                    self.retouch.draft_l1_l2_cache = Some(DraftL1L2Cache {
-                        key: cache_key,
-                        strengths: *strengths,
-                        sub_key,
-                        keep_tex_q,
-                        width: tw,
-                        height: th,
-                        base_rgba: std::sync::Arc::clone(&b_arc),
-                        l2_rgba: std::sync::Arc::clone(&l2_arc),
-                    });
-                    (b_arc, l2_arc)
-                }
+            let (cache_key, can_gpu_now) = {
+                let cache = self.retouch.cache_mut(view).unwrap();
+                let cg = gpu_compose::can_use_gpu_composite(
+                    self.engine.as_deref(),
+                    cache,
+                    strengths,
+                    keep_texture,
+                );
+                (cache.key.clone(), cg)
             };
-            apply_curves_if_changed(self, &recipe.curves, &recipe.local_curves)?;
-            let l3_hp = backend_params(
-                self,
-                &crate::masks::strip_halide_vertical_stretch_if_pose(
-                    self.doc.analysis.as_deref(),
-                    &native_p,
-                ),
-            );
-            let live_l3 = run_with_renderer_retry(self, &l3_hp, |engine| {
-                engine.render_preview_rgba(tw, th, &l3_hp)
-            })?;
-            let mut out =
-                transfer_l3_after_l2_slices(&draft_base, tw, th, &draft_l2, [0, 0], live_l3, true)?;
-            out.gpu_ms = self.diagnostics.timings.backend_wall_ms;
-            return Ok(out);
+            let cur_l2_sig = (cache_key.clone(), *strengths, sub_key, keep_tex_q);
+            let draft_hit = self.retouch.draft_l1_l2_cache.as_ref().filter(|d| {
+                d.key == cache_key
+                    && &d.strengths == strengths
+                    && d.sub_key == sub_key
+                    && d.keep_tex_q == keep_tex_q
+                    && d.width == tw
+                    && d.height == th
+            }).is_some();
+            // Only populate the draft L1/L2 cache when L2 stayed constant across interactive ticks
+            // (i.e. dragging an L3 grading slider) or when GPU composite is unavailable.
+            // Dragging an L2 strength slider goes directly through the single-submission GPU
+            // compositor + cached live_l3 + GPU display resize, avoiding double CPU fit_frame_to!
+            let use_draft_path = draft_hit
+                || !can_gpu_now
+                || self.retouch.last_interactive_l2_sig.as_ref() == Some(&cur_l2_sig);
+            self.retouch.last_interactive_l2_sig = Some(cur_l2_sig);
+            if use_draft_path {
+                let (draft_base, draft_l2) = {
+                    let hit = self.retouch.draft_l1_l2_cache.as_ref().filter(|d| {
+                        d.key == cache_key
+                            && &d.strengths == strengths
+                            && d.sub_key == sub_key
+                            && d.keep_tex_q == keep_tex_q
+                            && d.width == tw
+                            && d.height == th
+                    });
+                    if let Some(d) = hit {
+                        if self.diagnostics.timings.cache_status.is_empty() {
+                            self.diagnostics.timings.cache_status = "draft_l2_hit".into();
+                        }
+                        (
+                            std::sync::Arc::clone(&d.base_rgba),
+                            std::sync::Arc::clone(&d.l2_rgba),
+                        )
+                    } else {
+                        let (bw, bh, base_full) = {
+                            let cache = self.retouch.cache_mut(view).unwrap();
+                            (cache.base.width, cache.base.height, cache.base.rgba.clone())
+                        };
+                        let l2_small = self.compose_l2_and_transfer_l3_ref(
+                            view,
+                            None,
+                            None,
+                            strengths,
+                            sub,
+                            keep_texture,
+                            true,
+                            false,
+                            [0, 0, bw, bh],
+                            Some([tw, th]),
+                        )?;
+                        let b_small = fit_frame_to(
+                            Frame {
+                                width: bw,
+                                height: bh,
+                                rgba: base_full,
+                                gpu_ms: 0.0,
+                                mip: 0,
+                            },
+                            tw,
+                            th,
+                        );
+                        let b_arc = std::sync::Arc::new(b_small.rgba);
+                        let l2_arc = std::sync::Arc::new(l2_small.rgba);
+                        self.retouch.draft_l1_l2_cache = Some(DraftL1L2Cache {
+                            key: cache_key,
+                            strengths: *strengths,
+                            sub_key,
+                            keep_tex_q,
+                            width: tw,
+                            height: th,
+                            base_rgba: std::sync::Arc::clone(&b_arc),
+                            l2_rgba: std::sync::Arc::clone(&l2_arc),
+                        });
+                        (b_arc, l2_arc)
+                    }
+                };
+                apply_curves_if_changed(self, &recipe.curves, &recipe.local_curves)?;
+                let l3_hp = backend_params(
+                    self,
+                    &crate::masks::strip_halide_vertical_stretch_if_pose(
+                        self.doc.analysis.as_deref(),
+                        &native_p,
+                    ),
+                );
+                let live_l3 = run_with_renderer_retry(self, &l3_hp, |engine| {
+                    engine.render_preview_rgba(tw, th, &l3_hp)
+                })?;
+                let mut out =
+                    transfer_l3_after_l2_slices(&draft_base, tw, th, &draft_l2, [0, 0], live_l3, true)?;
+                out.gpu_ms = self.diagnostics.timings.backend_wall_ms;
+                return Ok(out);
+            }
         }
         let (cache_origin, base_w, base_h) = {
             let cache = match contain_region_idx {
@@ -133,7 +160,7 @@ impl Session {
             } => [ox - cache_origin[0], oy - cache_origin[1], w, h],
             _ => [0, 0, base_w, base_h],
         };
-        let live_l3 = if has_l3 {
+        let live_l3: Option<std::sync::Arc<Frame>> = if has_l3 {
             apply_curves_if_changed(self, &recipe.curves, &recipe.local_curves)?;
             let l3_hp = backend_params(
                 self,
@@ -142,20 +169,56 @@ impl Session {
                     &native_p,
                 ),
             );
-            let f = run_with_renderer_retry(self, &l3_hp, |engine| match view {
-                View::Full => engine.export_rgba(&l3_hp),
-                View::Preview | View::Comparison => {
-                    engine.render_preview_rgba(width, height, &l3_hp)
+            let cacheable_l3 = !matches!(view, View::Full);
+            let l3_key = if cacheable_l3 {
+                let hp_hash = crate::structured_hash::structured_hash(&l3_hp).unwrap_or(0);
+                Some(format!(
+                    "{}:{:016x}:{}:{}:{}:{}x{}",
+                    plan.key, hp_hash, self.sync.last_curves_sig, crop_rect[0], crop_rect[1], width, height
+                ))
+            } else {
+                None
+            };
+            if let Some(ref k) = l3_key {
+                if let Some(cached) = self.retouch.cached_live_l3.as_ref().filter(|c| &c.key == k) {
+                    Some(std::sync::Arc::clone(&cached.frame))
+                } else {
+                    let f = run_with_renderer_retry(self, &l3_hp, |engine| match view {
+                        View::Full => engine.export_rgba(&l3_hp),
+                        View::Preview | View::Comparison => {
+                            engine.render_preview_rgba(width, height, &l3_hp)
+                        }
+                        View::Region {
+                            x: ox,
+                            y: oy,
+                            width: w,
+                            height: h,
+                        } => render_base_region(engine, ox, oy, w, h, &l3_hp),
+                    })?;
+                    self.cancel.check()?;
+                    let arc = std::sync::Arc::new(f);
+                    self.retouch.cached_live_l3 = Some(CachedLiveL3 {
+                        key: k.clone(),
+                        frame: std::sync::Arc::clone(&arc),
+                    });
+                    Some(arc)
                 }
-                View::Region {
-                    x: ox,
-                    y: oy,
-                    width: w,
-                    height: h,
-                } => render_base_region(engine, ox, oy, w, h, &l3_hp),
-            })?;
-            self.cancel.check()?;
-            Some(f)
+            } else {
+                let f = run_with_renderer_retry(self, &l3_hp, |engine| match view {
+                    View::Full => engine.export_rgba(&l3_hp),
+                    View::Preview | View::Comparison => {
+                        engine.render_preview_rgba(width, height, &l3_hp)
+                    }
+                    View::Region {
+                        x: ox,
+                        y: oy,
+                        width: w,
+                        height: h,
+                    } => render_base_region(engine, ox, oy, w, h, &l3_hp),
+                })?;
+                self.cancel.check()?;
+                Some(std::sync::Arc::new(f))
+            }
         } else {
             None
         };
@@ -175,10 +238,10 @@ impl Session {
             "retouch.composeL2L3",
             "backend.total",
             || {
-                self.compose_l2_and_transfer_l3_for_cache(
+                self.compose_l2_and_transfer_l3_ref(
                     view,
                     contain_region_idx,
-                    live_l3,
+                    live_l3.as_deref(),
                     strengths,
                     sub,
                     keep_texture,
@@ -276,6 +339,45 @@ impl Session {
             display.gpu_ms = self.diagnostics.timings.backend_wall_ms;
             Ok(display)
         } else {
+            if matches!(view, View::Preview)
+                && (!interactive
+                    || self
+                        .retouch
+                        .interactive_warp_base
+                        .as_ref()
+                        .is_none_or(|b| b.model_generation != self.retouch.model_generation))
+            {
+                let non_warp_l3_sig = crate::structured_hash::structured_hash(&(
+                    strip_liquify_params(params),
+                    recipe.dcp_profile_path.as_deref(),
+                    &self.sync.last_curves_sig,
+                ))
+                .unwrap_or(0);
+                let current_sig = self.fast_retouch_models_sig(params, plan.request.dir);
+                if let Some(model_stamps_sig) = plan
+                    .model_stamps_sig
+                    .filter(|&frozen| {
+                        plan.model_generation == self.retouch.model_generation
+                            && current_sig == Some(frozen)
+                    })
+                {
+                    self.retouch.interactive_warp_base = Some(InteractiveWarpBase {
+                        mask_key: plan.mask_key.clone(),
+                        non_warp_l3_sig,
+                        strengths: *strengths,
+                        sub_key,
+                        keep_tex_q,
+                        model_generation: plan.model_generation,
+                        model_stamps_sig,
+                        width: out.width,
+                        height: out.height,
+                        base_params: *params,
+                        rgba: std::sync::Arc::new(out.rgba.clone()),
+                    });
+                } else {
+                    self.retouch.interactive_warp_base = None;
+                }
+            }
             Ok(out)
         }
     }

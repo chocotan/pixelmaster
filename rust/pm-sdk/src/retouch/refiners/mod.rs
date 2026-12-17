@@ -1,6 +1,7 @@
 mod body_furu;
 mod body_skin;
 pub(crate) mod face_double_chin;
+pub(crate) mod face_eyes;
 pub(crate) mod face_skin_guard;
 mod face_undereye;
 mod face_wrinkles;
@@ -56,6 +57,8 @@ static FACE_SKIN_PAINT_GUARD: face_skin_guard::FaceSkinPaintGuardRefiner =
 static DEOIL_SPECULAR_GUARD: face_skin_guard::DeoilSpecularGuardRefiner =
     face_skin_guard::DeoilSpecularGuardRefiner;
 static FACE_UNDER_EYE: face_undereye::UnderEyeRefiner = face_undereye::UnderEyeRefiner;
+static FACE_GLASSES_GLARE: face_eyes::GlassesGlareRefiner = face_eyes::GlassesGlareRefiner;
+static FACE_EYELID_CREASE: face_eyes::EyelidCreaseRefiner = face_eyes::EyelidCreaseRefiner;
 static HAIR_GRAY: hair::HairGrayRefiner = hair::HairGrayRefiner;
 
 /// Compile-time static strategy lookup for each [`StageId`] (zero heap allocation).
@@ -80,6 +83,8 @@ pub(crate) fn refiner_for(stage: StageId) -> &'static dyn DeltaRefiner {
         StageId::Sxb => &FACE_DOUBLE_CHIN,
         StageId::Sypt => &FACE_EYELID_TAPE,
         StageId::Hyq | StageId::Qyd | StageId::Qwc => &FACE_UNDER_EYE,
+        StageId::Yjfg => &FACE_GLASSES_GLARE,
+        StageId::EyelidGen => &FACE_EYELID_CREASE,
         _ => &NOOP,
     }
 }

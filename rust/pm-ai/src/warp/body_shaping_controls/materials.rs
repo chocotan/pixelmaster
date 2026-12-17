@@ -1,0 +1,363 @@
+//! Scene semantic bank & per-pose local mask sampling, ownership resolution, and torso sections.
+
+use super::geom::{
+    add, contains, distance_segment, fixed, in_canvas, kp, len, mix, mul, sub, unit, valid_pose,
+    variable, ARM_BONES, BONES, KP_LEFT_HIP, KP_LEFT_SHOULDER, KP_RIGHT_HIP, KP_RIGHT_SHOULDER,
+    MAX_OWNERS, P,
+};
+use super::ControlOwner;
+use crate::warp::body_shaping_mesh::MeshPoint;
+use crate::{
+    analyzer::PhotoAnalysis, body_shaping_local_v1::LocalBodyShapingMask, pose::PoseInstance,
+};
+
+const BANK_PERSON_SLOTS: usize = 4;
+const BANK_SEMANTICS_PER_SLOT: usize = 17;
+const BANK_STRIDE: usize = BANK_PERSON_SLOTS * BANK_SEMANTICS_PER_SLOT;
+const MAX_PROXY_SIDE: u32 = 2048;
+
+pub(super) const SEMANTIC_WHOLE_PERSON: usize = 0;
+const SEMANTIC_HAIR: usize = 5;
+const SEMANTIC_ALL_FACE: usize = 12;
+pub(super) const SEMANTIC_NECK_SKIN: usize = 13;
+pub(super) const SEMANTIC_THRESHOLD: u8 = 128;
+
+const LOCAL_CLASS_LIMB_MIN: u8 = 1;
+const LOCAL_CLASS_HAND_A: u8 = 5;
+const LOCAL_CLASS_HAND_B: u8 = 6;
+const LOCAL_CLASS_UPPER_LIMB_MAX: u8 = 6;
+const LOCAL_CLASS_LIMB_MAX: u8 = 10;
+
+pub(super) struct Materials<'a> {
+    pub(super) a: &'a PhotoAnalysis,
+    pub(super) dims: P,
+    pub(super) bank: Option<&'a [u8]>,
+    pub(super) poses_valid: bool,
+    pub(super) masks: Vec<Option<&'a LocalBodyShapingMask>>,
+    pub(super) step: f32,
+}
+
+impl<'a> Materials<'a> {
+    pub(super) fn new(a: &'a PhotoAnalysis) -> Self {
+        let dims = [a.source_width as f32, a.source_height as f32];
+        let (pw, ph) = (a.proxy_width, a.proxy_height);
+        let bank_len = (pw as usize)
+            .checked_mul(ph as usize)
+            .and_then(|n| n.checked_mul(BANK_STRIDE));
+        let bank = a.local_tone_bank.as_deref().filter(|b| {
+            pw > 1 && ph > 1 && pw <= MAX_PROXY_SIDE && ph <= MAX_PROXY_SIDE
+                && Some(b.len()) == bank_len
+        });
+        let poses = &a.context.poses;
+        let masks = poses.iter().enumerate().map(|(i, p)| {
+            let mut matches = a.body_shaping_materials.iter().filter(|m| m.pose_index == i);
+            let m = matches.next()?;
+            if matches.next().is_some() || m.source_bbox != p.bbox {
+                return None;
+            }
+            let mask = m.local_mask.as_ref()?;
+            let finite_extent = (0..2).all(|d| {
+                let span = mask.source_from_mask[d] * [mask.width, mask.height][d] as f32;
+                (mask.roi_origin[d] + span).is_finite()
+            });
+            let valid = mask.validate().is_ok()
+                && mask.source_width == a.source_width
+                && mask.source_height == a.source_height
+                && mask.roi_origin[0] >= 0.0 && mask.roi_origin[0] < dims[0]
+                && mask.roi_origin[1] >= 0.0 && mask.roi_origin[1] < dims[1]
+                && finite_extent;
+            valid.then_some(mask)
+        }).collect();
+        let step = if bank.is_some() {
+            ((dims[0] - 1.0) / (pw - 1) as f32).max((dims[1] - 1.0) / (ph - 1) as f32).max(0.5)
+        } else {
+            1.0
+        };
+        let face_count = a.context.faces.len();
+        let poses_valid =
+            poses.len() <= MAX_OWNERS && poses.iter().all(|p| valid_pose(p, dims, face_count));
+        Self { a, dims, bank, poses_valid, masks, step }
+    }
+
+    pub(super) fn semantic(&self, p: P, semantic: usize) -> Option<u8> {
+        let bank = self.bank?;
+        if !in_canvas(p, self.dims) || p[0] == self.dims[0] || p[1] == self.dims[1] {
+            return None;
+        }
+        let (pw, ph) = (self.a.proxy_width, self.a.proxy_height);
+        let x = (((p[0] - 0.5) * (pw - 1) as f32 / (self.dims[0] - 1.0) + 0.5).floor() as i64)
+            .clamp(0, i64::from(pw) - 1) as usize;
+        let y = (((p[1] - 0.5) * (ph - 1) as f32 / (self.dims[1] - 1.0) + 0.5).floor() as i64)
+            .clamp(0, i64::from(ph) - 1) as usize;
+        let base = (y * pw as usize + x) * BANK_STRIDE;
+        let max_val = (0..BANK_PERSON_SLOTS)
+            .map(|s| bank[base + s * BANK_SEMANTICS_PER_SLOT + semantic]).max().unwrap_or(0);
+        Some(max_val)
+    }
+
+    pub(super) fn class(&self, i: usize, p: P) -> Option<u8> {
+        self.masks.get(i).copied().flatten()?.sample_source_class(p[0], p[1]).ok().flatten()
+    }
+
+    pub(super) fn hand(&self, p: P) -> bool {
+        (0..self.masks.len())
+            .any(|i| matches!(self.class(i, p), Some(LOCAL_CLASS_HAND_A | LOCAL_CLASS_HAND_B)))
+    }
+
+    pub(super) fn owner(&self, p: P) -> Option<usize> {
+        if !self.poses_valid {
+            return None;
+        }
+        let mut distances = Vec::new();
+        for (i, pose) in self.a.context.poses.iter().enumerate() {
+            if !contains(pose.bbox, p) {
+                continue;
+            }
+            let distance = BONES
+                .iter()
+                .filter_map(|&(a, b)| Some(distance_segment(p, kp(pose, a)?, kp(pose, b)?)))
+                .fold(f32::INFINITY, f32::min);
+            if !distance.is_finite() {
+                // A real overlapping bbox with no reliable skeleton is not empty space.
+                return None;
+            }
+            distances.push((distance, i));
+        }
+        distances.sort_by(|a, b| a.0.total_cmp(&b.0));
+        let &(best, index) = distances.first()?;
+        let ambiguous = distances
+            .get(1)
+            .is_some_and(|&(other, _)| other - best <= (self.step * 2.0).max(best * 0.2));
+        (!ambiguous).then_some(index)
+    }
+
+    fn belongs(&self, owner: ControlOwner, p: P) -> bool {
+        if let Some(i) = owner.pose_index {
+            return self.owner(p) == Some(i);
+        }
+        // Face-only head selection still excludes every other face and every pose.
+        let Some(fi) = owner.face_index else { return false };
+        let faces = &self.a.context.faces;
+        let f = &faces[fi];
+        let (w, h) = (f.bbox[2] - f.bbox[0], f.bbox[3] - f.bbox[1]);
+        let b = [f.bbox[0] - w * 0.5, f.bbox[1] - h, f.bbox[2] + w * 0.5, f.bbox[3]];
+        contains(b, p)
+            && self.owner(p).is_none()
+            && !self.a.context.poses.iter().any(|p0| contains(p0.bbox, p))
+            && !faces.iter().enumerate().any(|(j, f)| j != fi && contains(f.bbox, p))
+    }
+
+    pub(super) fn scene_sample(&self, owner: ControlOwner, p: P, semantic: usize) -> Sample {
+        let Some(person) = self.semantic(p, SEMANTIC_WHOLE_PERSON) else { return Sample::Unknown };
+        if person < SEMANTIC_THRESHOLD { return Sample::Outside; }
+        if !self.belongs(owner, p) { return Sample::Unknown; }
+        match self.semantic(p, semantic) {
+            Some(v) if v >= SEMANTIC_THRESHOLD => Sample::Inside,
+            Some(_) => Sample::Outside,
+            None => Sample::Unknown,
+        }
+    }
+
+    pub(super) fn protected_head(&self, p: P) -> bool {
+        let faces = &self.a.context.faces;
+        if faces.iter().any(|f| contains(f.bbox, p))
+            || self.semantic(p, SEMANTIC_ALL_FACE).is_some_and(|v| v >= SEMANTIC_THRESHOLD)
+        {
+            return true;
+        }
+        if !self.semantic(p, SEMANTIC_HAIR).is_some_and(|v| v >= SEMANTIC_THRESHOLD) { return false; }
+        // Protect cranial/facial hair around or above the head, but allow long hair
+        // cascading below the chin onto the neck/shoulders/torso so neck & torso
+        // shaping controls remain usable on long-haired portraits.
+        if faces.is_empty() { return true; }
+        faces.iter().any(|f| {
+            let (fw, fh) = ((f.bbox[2] - f.bbox[0]).max(1.0), (f.bbox[3] - f.bbox[1]).max(1.0));
+            let chin_y = f.bbox[3] + 0.5 + fh * 0.04;
+            p[1] <= chin_y
+                && p[0] >= f.bbox[0] + 0.5 - fw * 0.75
+                && p[0] <= f.bbox[2] + 0.5 + fw * 0.75
+        })
+    }
+}
+
+#[derive(Clone, Copy, PartialEq)]
+pub(super) enum Sample { Inside, Outside, Unknown }
+
+#[derive(Clone, Copy)]
+pub(super) struct Section {
+    pub(super) c: P,
+    pub(super) ends: [P; 2],
+    pub(super) width: f32,
+}
+
+/// Nearest closed interval to the anatomical axis; Unknown never closes a mask.
+pub(super) fn section(
+    c: P, n: P, extent: f32, step: f32, sample: impl Fn(P) -> Sample,
+) -> Result<Section, &'static str> {
+    if !extent.is_finite() || extent <= 2.0 {
+        return Err("degenerate anatomical cross-section");
+    }
+    let count = ((2.0 * extent / step.max(0.25)).ceil() as usize).clamp(8, 2048);
+    let dt = 2.0 * extent / count as f32;
+    let at = |t| add(c, mul(n, t));
+    let boundary = |mut a: f32, mut b: f32, inside_a: bool| {
+        for _ in 0..10 {
+            let m = (a + b) * 0.5;
+            match sample(at(m)) {
+                Sample::Unknown => return None,
+                s if (s == Sample::Inside) == inside_a => a = m,
+                _ => b = m,
+            }
+        }
+        Some((a + b) * 0.5)
+    };
+    let mut previous = sample(at(-extent));
+    let mut start = None;
+    let mut best: Option<(f32, f32, f32)> = None;
+    for i in 1..=count {
+        let t = -extent + i as f32 * dt;
+        let current = sample(at(t));
+        if current == Sample::Inside && previous != Sample::Inside {
+            start = if previous == Sample::Outside { boundary(t - dt, t, false) } else { None };
+        }
+        if previous == Sample::Inside && current != Sample::Inside {
+            if let (Some(a), Sample::Outside, Some(b)) = (start, current, boundary(t - dt, t, true))
+            {
+                let distance = if a > 0.0 { a } else if b < 0.0 { -b } else { 0.0 };
+                if best.is_none_or(|old| distance < old.0) {
+                    best = Some((distance, a, b));
+                }
+            }
+            start = None;
+        }
+        previous = current;
+    }
+    let (distance, a, b) = best.ok_or("no closed, unambiguous mask cross-section")?;
+    if distance > (step * 2.0).max(2.0) || b - a < step.max(2.0) {
+        return Err("mask cross-section misses the anatomical axis");
+    }
+    Ok(Section { c, ends: [at(a), at(b)], width: b - a })
+}
+
+pub(super) fn extent(m: &Materials<'_>, owner: ControlOwner) -> f32 {
+    owner.pose_index.map(|i| {
+        let b = m.a.context.poses[i].bbox;
+        (b[2] - b[0]).hypot(b[3] - b[1])
+    }).unwrap_or_else(|| len(m.dims))
+}
+
+pub(super) fn pose_for<'a>(
+    m: &'a Materials<'_>, owner: ControlOwner,
+) -> Result<&'a PoseInstance, &'static str> {
+    if !m.poses_valid {
+        return Err("invalid pose bbox, scores, points or face association");
+    }
+    owner.pose_index.and_then(|i| m.a.context.poses.get(i))
+        .ok_or("requires an associated reliable pose")
+}
+
+pub(super) fn torso_axis(m: &Materials<'_>, owner: ControlOwner) -> Result<(P, P, P), &'static str> {
+    let p = pose_for(m, owner)?;
+    let s = mix(
+        kp(p, KP_LEFT_SHOULDER).ok_or("missing reliable shoulders")?,
+        kp(p, KP_RIGHT_SHOULDER).ok_or("missing reliable shoulders")?,
+        0.5,
+    );
+    let h = mix(
+        kp(p, KP_LEFT_HIP).ok_or("missing reliable hips")?,
+        kp(p, KP_RIGHT_HIP).ok_or("missing reliable hips")?,
+        0.5,
+    );
+    let down = unit(sub(h, s)).ok_or("degenerate shoulder-to-hip axis")?;
+    Ok((s, h, down))
+}
+
+pub(super) fn torso_section(
+    m: &Materials<'_>, owner: ControlOwner, c: P, n: P, shoulder: bool, allow_thigh_junction: bool,
+) -> Result<Section, &'static str> {
+    if m.bank.is_none() {
+        return Err("requires valid scene WholePerson bank");
+    }
+    let local_mask_pose = owner.pose_index.filter(|&i| m.masks[i].is_some());
+    let sec = section(c, n, extent(m, owner), m.step, |p| {
+        match m.scene_sample(owner, p, SEMANTIC_WHOLE_PERSON) {
+            Sample::Inside => {
+                // Separate hanging/adjacent arms & hands (classes 1..=6) from the torso silhouette
+                // when a per-pose local limb mask is available; never subtract thighs (7..=10)
+                // which anatomically meet the pelvis at hip/bottom-rail slices.
+                if let Some(i) = local_mask_pose {
+                    if matches!(m.class(i, p), Some(LOCAL_CLASS_LIMB_MIN..=LOCAL_CLASS_UPPER_LIMB_MAX))
+                    {
+                        return Sample::Outside;
+                    }
+                }
+                Sample::Inside
+            }
+            other => other,
+        }
+    })?;
+    let pose = pose_for(m, owner)?;
+    let inset = owner.pose_index.and_then(|i| m.masks[i])
+        .map(|mask| mask.source_from_mask[0].max(mask.source_from_mask[1]))
+        .unwrap_or(m.step)
+        .max(m.step);
+    let max_limb_cls = if allow_thigh_junction { LOCAL_CLASS_UPPER_LIMB_MAX } else { LOCAL_CLASS_LIMB_MAX };
+    for end in sec.ends {
+        if m.hand(end) || m.protected_head(end) {
+            return Err("torso contour intersects a protected hand/head");
+        }
+        // A bisected boundary may round to the outside cell; inspect its interior.
+        let inside = add(end, mul(unit(sub(c, end)).unwrap_or(n), inset * 0.75));
+        let inside_class = owner.pose_index.and_then(|i| m.class(i, inside));
+        if inside_class.is_some_and(|cls| (LOCAL_CLASS_LIMB_MIN..=max_limb_cls).contains(&cls)) {
+            return Err("torso contour includes a limb protrusion");
+        }
+        for (ai, bi) in ARM_BONES {
+            if let (Some(a0), Some(b)) = (kp(pose, ai), kp(pose, bi)) {
+                let (a, clearance) = if local_mask_pose.is_some() {
+                    // Local arm mask already separated the arm from the torso seam; trim past the
+                    // shoulder joint (kp 5/6) and only reject direct bone-centerline collapse.
+                    let start = if ai == KP_LEFT_SHOULDER || ai == KP_RIGHT_SHOULDER {
+                        mix(a0, b, 0.28)
+                    } else { a0 };
+                    (start, m.step * 0.75)
+                } else if shoulder {
+                    (a0, m.step * 2.0)
+                } else {
+                    (a0, (m.step * 2.0).max(len(sub(a0, b)) * 0.12))
+                };
+                if distance_segment(end, a, b) < clearance {
+                    return Err("torso silhouette is too close to an arm");
+                }
+            }
+        }
+    }
+    Ok(sec)
+}
+
+pub(super) fn torso_rail_section(
+    m: &Materials<'_>, owner: ControlOwner, s: P, h: P, t: f32, n: P,
+) -> Result<Section, &'static str> {
+    let mut last_err = "torso rail unavailable";
+    for dt in [0.0_f32, 0.03, -0.03, 0.06, -0.06] {
+        let probe_t = (t + dt).clamp(0.0, 1.0);
+        match torso_section(m, owner, mix(s, h, probe_t), n, true, probe_t >= 0.75) {
+            Ok(sec) => return Ok(sec),
+            Err(e) => last_err = e,
+        }
+    }
+    Err(last_err)
+}
+
+pub(super) fn rails(points: &mut Vec<MeshPoint>, s: Section) {
+    points.extend([fixed(s.ends[0]), fixed(s.c), fixed(s.ends[1])]);
+}
+
+pub(super) fn width_points(points: &mut Vec<MeshPoint>, s: Section, expand: bool, fraction: f32) {
+    let sign = if expand { -1.0 } else { 1.0 };
+    for p in s.ends {
+        let direction = unit(sub(s.c, p)).unwrap_or([0.0, 0.0]);
+        points.push(variable(p, mul(direction, s.width * fraction * sign)));
+    }
+    points.push(fixed(s.c));
+}

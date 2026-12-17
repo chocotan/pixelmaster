@@ -206,7 +206,7 @@ impl NativePhotoAnalyzer {
                 let up = [digest_people(&people.faces, &people.poses)];
                 let (pixels, slots) = self.cached_node(
                     "bank",
-                    "body-parsing-v5-base+segnext22-protected+garment-roi-v3",
+                    "body-parsing-v5-base+segnext22-protected+garment-roi-v4-glasses",
                     &[AnalysisModelKind::BodyParser, AnalysisModelKind::FaceParser],
                     &up,
                     proxy_dims,
@@ -470,7 +470,19 @@ impl NativePhotoAnalyzer {
         let value = compute()?;
         if !guard.fell_back() {
             if let Some(key) = key {
-                cache.put(port, key, wrap(value.clone()), ctx);
+                let after_key = AnalysisNodeCache::compute_key(
+                    port,
+                    producer_version,
+                    models,
+                    upstream_digests,
+                    proxy_dims,
+                    catalog,
+                    &self.models_dir,
+                    ctx,
+                );
+                if after_key == Some(key) {
+                    cache.put(port, key, wrap(value.clone()), ctx);
+                }
             }
         }
         Ok(value)

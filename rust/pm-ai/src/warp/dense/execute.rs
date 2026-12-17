@@ -1,6 +1,6 @@
 use super::contour::CanonicalContourField;
 use super::cranial::CranialArchField;
-use super::jacobian::enforce_jacobian_safety;
+use super::jacobian::enforce_jacobian_safety_in_bbox;
 use super::organ::eval_mode_b_tables;
 use super::small_face::SmallFaceField;
 use super::symmetry::TpsSymmetryField;
@@ -11,16 +11,26 @@ use crate::warp::uv_mesh::UvMeshField;
 use crate::warp::{face, FaceFrame, LiquifyParams};
 
 // Existing Face algorithm and its border/cap/Jacobian policy remain face-only.
+#[cfg(test)]
 pub(super) fn build_face_only_dense(
     analysis: &PhotoAnalysis,
     liquify: &LiquifyParams,
     active_face: Option<usize>,
     max_edge: u32,
 ) -> DenseWarpField {
+    build_face_only_dense_with_bounds(analysis, liquify, active_face, max_edge).0
+}
+
+pub(super) fn build_face_only_dense_with_bounds(
+    analysis: &PhotoAnalysis,
+    liquify: &LiquifyParams,
+    active_face: Option<usize>,
+    max_edge: u32,
+) -> (DenseWarpField, [f32; 4]) {
     let sw = analysis.source_width;
     let sh = analysis.source_height;
     if sw == 0 || sh == 0 || !(liquify.contour_active() || liquify.organ_active()) {
-        return DenseWarpField::identity(sw, sh);
+        return (DenseWarpField::identity(sw, sh), [1.0, 1.0, 0.0, 0.0]);
     }
 
     let (field_w, field_h) = face_field_dims(sw, sh, max_edge);
@@ -152,8 +162,56 @@ pub(super) fn build_face_only_dense(
 
     trace_prepare(&mut trace, "face.fields");
     if face_entries.is_empty() {
-        return DenseWarpField::identity(sw, sh);
+        return (DenseWarpField::identity(sw, sh), [1.0, 1.0, 0.0, 0.0]);
     }
+
+    // Exact conservative union bounding box of all active face layers in source pixels.
+    // Outside this box no layer can displace `(gx, gy)`, so displacement is identically `(0.0, 0.0)`.
+    let mut ux0 = sw_f;
+    let mut uy0 = sh_f;
+    let mut ux1 = 0.0f32;
+    let mut uy1 = 0.0f32;
+    let mut extend_box = |b: [f32; 4]| {
+        if b[0] <= b[2] && b[1] <= b[3] {
+            ux0 = ux0.min(b[0]);
+            uy0 = uy0.min(b[1]);
+            ux1 = ux1.max(b[2]);
+            uy1 = uy1.max(b[3]);
+        }
+    };
+    for fe in &face_entries {
+        if fe.flow.is_some() {
+            extend_box(fe.flow_bounds);
+        }
+        if fe.smooth_flow.is_some() {
+            extend_box(fe.smooth_bounds);
+        }
+        if let Some(sf) = &fe.small_face {
+            extend_box(sf.bounds());
+        }
+        if let Some(cr) = &fe.cranial {
+            extend_box(cr.bounds());
+        }
+        if let Some(uvm) = &fe.uv_mesh {
+            extend_box(uvm.bounds());
+        }
+        if let Some(cf) = &fe.contour {
+            extend_box(cf.bounds());
+        }
+        if let Some(sym) = &fe.tps_sym {
+            extend_box(sym.bounds());
+        }
+        if !fe.organ_tables.is_empty() {
+            extend_box(fe.organ_bounds);
+        }
+    }
+    if ux0 > ux1 || uy0 > uy1 {
+        return (DenseWarpField::identity(sw, sh), [1.0, 1.0, 0.0, 0.0]);
+    }
+    let gx0 = (((ux0 + 0.5) * fscale_x - 0.5).floor() as isize - 1).clamp(0, fw as isize - 1) as usize;
+    let gy0 = (((uy0 + 0.5) * fscale_y - 0.5).floor() as isize - 1).clamp(0, fh as isize - 1) as usize;
+    let gx1 = (((ux1 + 0.5) * fscale_x - 0.5).ceil() as isize + 1).clamp(0, fw as isize - 1) as usize;
+    let gy1 = (((uy1 + 0.5) * fscale_y - 0.5).ceil() as isize + 1).clamp(0, fh as isize - 1) as usize;
 
     let min_ext = sw_f.min(sh_f);
     let border_band = (min_ext * 0.015).min(16.0).max(1.0);
@@ -163,180 +221,230 @@ pub(super) fn build_face_only_dense(
     let n_threads = std::thread::available_parallelism()
         .map(|n| n.get().clamp(1, 8))
         .unwrap_or(4);
-    let rows_per_chunk = fh.div_ceil(n_threads).max(1);
+    let active_rows = gy1 - gy0 + 1;
+    let rows_per_chunk = active_rows.div_ceil(n_threads).max(1);
 
-    std::thread::scope(|scope| {
-        for (chunk_idx, chunk) in xy.chunks_mut(rows_per_chunk * fw * 2).enumerate() {
-            let y_start = chunk_idx * rows_per_chunk;
-            let face_entries_ref = &face_entries;
-            let guard_ref = guard.as_deref();
-            scope.spawn(move || {
-                let chunk_rows = chunk.len() / (fw * 2);
-                for local_y in 0..chunk_rows {
-                    let y = y_start + local_y;
-                    let gy = (y as f32 + 0.5) * sh_f / fh as f32 - 0.5;
-                    let edge_y = gy.min(sh_f - 1.0 - gy);
-                    let row_off = local_y * fw * 2;
-                    for x in 0..fw {
-                        let gx = (x as f32 + 0.5) * sw_f / fw as f32 - 0.5;
-                        // Each layer samples at the previous layer's displaced coordinates.
-                        let mut px = gx;
-                        let mut py = gy;
-                        for fe in face_entries_ref {
-                            // Layer 1: Neural dense optical flow (`face_slim` + left/right split)
-                            if let Some(flow) = fe.flow {
-                                let b = fe.flow_bounds;
-                                if px >= b[0] && px <= b[2] && py >= b[1] && py <= b[3] {
-                                    // Combine tempered neural slimming with canonical `Grid_2005` (`AtlasSlot::FaceLift`)
-                                    // so lower-jaw and chin transitions remain smooth without mid-cheek hollowing.
-                                    let (mut ndx, mut ndy) = flow.sample_source_displacement(
-                                        px, py, slim_l_t * 0.35, slim_r_t * 0.35, 0.0,
-                                    );
-                                    if (ndx != 0.0 || ndy != 0.0) && guard_ref.is_some() {
-                                        let g = guard_ref.unwrap();
+    use rayon::prelude::*;
+    let face_entries_ref = &face_entries;
+    let guard_ref = guard.as_deref();
+    xy[gy0 * fw * 2..(gy1 + 1) * fw * 2]
+        .par_chunks_mut(rows_per_chunk * fw * 2)
+        .enumerate()
+        .for_each(|(chunk_idx, chunk)| {
+            let y_start = gy0 + chunk_idx * rows_per_chunk;
+            let chunk_rows = chunk.len() / (fw * 2);
+            for local_y in 0..chunk_rows {
+                let y = y_start + local_y;
+                let gy = (y as f32 + 0.5) * sh_f / fh as f32 - 0.5;
+                let edge_y = gy.min(sh_f - 1.0 - gy);
+                let row_off = local_y * fw * 2;
+                for x in gx0..=gx1 {
+                    let gx = (x as f32 + 0.5) * sw_f / fw as f32 - 0.5;
+                    // Each layer samples at the previous layer's displaced coordinates.
+                    let mut px = gx;
+                    let mut py = gy;
+                    for fe in face_entries_ref {
+                        // Layer 1: Neural dense optical flow (`face_slim` + left/right split)
+                        if let Some(flow) = fe.flow {
+                            let b = fe.flow_bounds;
+                            if px >= b[0] && px <= b[2] && py >= b[1] && py <= b[3] {
+                                // Combine tempered neural slimming with canonical `Grid_2005` (`AtlasSlot::FaceLift`)
+                                // so lower-jaw and chin transitions remain smooth without mid-cheek hollowing.
+                                let (mut ndx, mut ndy) = flow.sample_source_displacement(
+                                    px, py, slim_l_t * 0.35, slim_r_t * 0.35, 0.0,
+                                );
+                                if (ndx != 0.0 || ndy != 0.0) && guard_ref.is_some() {
+                                    let g = guard_ref.unwrap();
+                                    let g_fx = (px + 0.5) * fscale_x - 0.5;
+                                    let g_fy = (py + 0.5) * fscale_y - 0.5;
+                                    let keep_dst = g.contour_at(g_fx, g_fy)
+                                        * (1.0 - 0.85 * g.organ_lock_at(g_fx, g_fy))
+                                        * (1.0 - g.solid_occ_at(g_fx, g_fy));
+                                    let sfx = (px + ndx * keep_dst + 0.5) * fscale_x - 0.5;
+                                    let sfy = (py + ndy * keep_dst + 0.5) * fscale_y - 0.5;
+                                    let keep = keep_dst
+                                        * (1.0 - 0.85 * g.organ_lock_at(sfx, sfy))
+                                        * (1.0 - g.solid_occ_at(sfx, sfy));
+                                    ndx *= keep;
+                                    ndy *= keep;
+                                }
+                                px += ndx;
+                                py += ndy;
+                            }
+                        }
+                        // Layer 1b: Neural smooth flow (`face_fluency`) as a bounded, Gaussian-despiked
+                        // local detail residual modulated inside unobstructed confident cheek zones.
+                        if let Some(sflow) = &fe.smooth_flow {
+                            let b = fe.smooth_bounds;
+                            if px >= b[0] && px <= b[2] && py >= b[1] && py <= b[3] {
+                                let (mut sdx, mut sdy) =
+                                    sflow.sample_smooth_displacement(px, py, fluency_t);
+                                let smag = sdx.hypot(sdy);
+                                if smag > 1e-4 {
+                                    let max_res = (0.038 * fe.frame_bw).max(2.0);
+                                    if smag > 0.25 * max_res {
+                                        let bounded = max_res * (smag / max_res).tanh();
+                                        let s = bounded / smag;
+                                        sdx *= s;
+                                        sdy *= s;
+                                    }
+                                    if let Some(g) = guard_ref {
                                         let g_fx = (px + 0.5) * fscale_x - 0.5;
                                         let g_fy = (py + 0.5) * fscale_y - 0.5;
-                                        let keep_dst = g.contour_at(g_fx, g_fy)
-                                            * (1.0 - 0.85 * g.organ_lock_at(g_fx, g_fy))
-                                            * (1.0 - g.solid_occ_at(g_fx, g_fy));
-                                        let sfx = (px + ndx * keep_dst + 0.5) * fscale_x - 0.5;
-                                        let sfy = (py + ndy * keep_dst + 0.5) * fscale_y - 0.5;
-                                        let keep = keep_dst
-                                            * (1.0 - 0.85 * g.organ_lock_at(sfx, sfy))
-                                            * (1.0 - g.solid_occ_at(sfx, sfy));
-                                        ndx *= keep;
-                                        ndy *= keep;
+                                        let keep_dst = g.cheek_zone_at(g_fx, g_fy);
+                                        let sfx = (px + sdx * keep_dst + 0.5) * fscale_x - 0.5;
+                                        let sfy = (py + sdy * keep_dst + 0.5) * fscale_y - 0.5;
+                                        let keep_src = g.cheek_zone_at(sfx, sfy);
+                                        let keep = keep_dst * keep_src;
+                                        sdx *= keep;
+                                        sdy *= keep;
                                     }
-                                    px += ndx;
-                                    py += ndy;
                                 }
-                            }
-                            // Layer 1b: Neural smooth flow (`face_fluency`) as a bounded, Gaussian-despiked
-                            // local detail residual modulated inside unobstructed confident cheek zones.
-                            if let Some(sflow) = &fe.smooth_flow {
-                                let b = fe.smooth_bounds;
-                                if px >= b[0] && px <= b[2] && py >= b[1] && py <= b[3] {
-                                    let (mut sdx, mut sdy) =
-                                        sflow.sample_smooth_displacement(px, py, fluency_t);
-                                    let smag = sdx.hypot(sdy);
-                                    if smag > 1e-4 {
-                                        let max_res = (0.038 * fe.frame_bw).max(2.0);
-                                        if smag > 0.25 * max_res {
-                                            let bounded = max_res * (smag / max_res).tanh();
-                                            let s = bounded / smag;
-                                            sdx *= s;
-                                            sdy *= s;
-                                        }
-                                        if let Some(g) = guard_ref {
-                                            let g_fx = (px + 0.5) * fscale_x - 0.5;
-                                            let g_fy = (py + 0.5) * fscale_y - 0.5;
-                                            let keep_dst = g.cheek_zone_at(g_fx, g_fy);
-                                            let sfx = (px + sdx * keep_dst + 0.5) * fscale_x - 0.5;
-                                            let sfy = (py + sdy * keep_dst + 0.5) * fscale_y - 0.5;
-                                            let keep_src = g.cheek_zone_at(sfx, sfy);
-                                            let keep = keep_dst * keep_src;
-                                            sdx *= keep;
-                                            sdy *= keep;
-                                        }
-                                    }
-                                    px += sdx;
-                                    py += sdy;
-                                }
-                            }
-                            // Layer 2.5: 125-vertex Delaunay Mesh (`face_small`, split `face_width`, and `FaceWarp3D`)
-                            if let Some(sf) = &fe.small_face {
-                                let (sdx, sdy) = sf.eval(px, py, fscale_x, fscale_y);
                                 px += sdx;
                                 py += sdy;
                             }
-                            // Layer 2.7: Semantic 27-ray Cranial Arch & Dome (`hairline`, `hair_crown`)
-                            if let Some(cr) = &fe.cranial {
-                                let g_fx = (px + 0.5) * fscale_x - 0.5;
-                                let g_fy = (py + 0.5) * fscale_y - 0.5;
-                                let (crx, cry) =
-                                    cr.eval(px, py, guard_ref, g_fx, g_fy, fscale_x, fscale_y);
-                                px += crx;
-                                py += cry;
-                            }
-                            // Layer 2.9: Canonical 526-vertex UV-Atlas Mesh (`v_face`, `short_face`, `chin_tuck`, `philtrum`, `mid_face`, `lower_face`, `mouth_m`)
-                            if let Some(uvm) = &fe.uv_mesh {
-                                let (udx, udy) = uvm.eval(px, py, fscale_x, fscale_y);
-                                px += udx;
-                                py += udy;
-                            }
-                            // Layer 3: Canonical smooth contour basis (`face_slim`, `quangu`, `hegu`, `temple`, `chin_len`, `chin_sharp`, `dianxiaba`, `shouxiaba`)
-                            if let Some(cf) = &fe.contour {
-                                let g_fx = (px + 0.5) * fscale_x - 0.5;
-                                let g_fy = (py + 0.5) * fscale_y - 0.5;
-                                let (cdx, cdy) =
-                                    cf.eval(px, py, guard_ref, g_fx, g_fy, fscale_x, fscale_y);
-                                px += cdx;
-                                py += cdy;
-                            }
-                            // Layer 3.5: Regularized Thin-Plate Spline Facial Symmetry (`sym_liquify`)
-                            if let Some(sym) = &fe.tps_sym {
-                                let g_fx = (px + 0.5) * fscale_x - 0.5;
-                                let g_fy = (py + 0.5) * fscale_y - 0.5;
-                                let (sdx, sdy) = sym.eval(px, py, guard_ref, g_fx, g_fy);
-                                px += sdx;
-                                py += sdy;
-                            }
-                            // Layer 4a: Analytic organ fine controls with semantic guard
-                            if !fe.organ_tables.is_empty() {
-                                let b = fe.organ_bounds;
-                                if px >= b[0] && px <= b[2] && py >= b[1] && py <= b[3] {
-                                    let (odx, ody) = eval_mode_b_tables(
-                                        &fe.organ_tables,
-                                        px,
-                                        py,
-                                        sw_f,
-                                        sh_f,
-                                        guard_ref,
-                                        fscale_x,
-                                        fscale_y,
-                                    );
-                                    px += odx;
-                                    py += ody;
-                                }
+                        }
+                        // Layer 2.5: 125-vertex Delaunay Mesh (`face_small`, split `face_width`, and `FaceWarp3D`)
+                        if let Some(sf) = &fe.small_face {
+                            let (sdx, sdy) = sf.eval(px, py, fscale_x, fscale_y);
+                            px += sdx;
+                            py += sdy;
+                        }
+                        // Layer 2.7: Semantic 27-ray Cranial Arch & Dome (`hairline`, `hair_crown`)
+                        if let Some(cr) = &fe.cranial {
+                            let g_fx = (px + 0.5) * fscale_x - 0.5;
+                            let g_fy = (py + 0.5) * fscale_y - 0.5;
+                            let (crx, cry) =
+                                cr.eval(px, py, guard_ref, g_fx, g_fy, fscale_x, fscale_y);
+                            px += crx;
+                            py += cry;
+                        }
+                        // Layer 2.9: Canonical 526-vertex UV-Atlas Mesh (`v_face`, `short_face`, `chin_tuck`, `philtrum`, `mid_face`, `lower_face`, `mouth_m`)
+                        if let Some(uvm) = &fe.uv_mesh {
+                            let (udx, udy) = uvm.eval(px, py, fscale_x, fscale_y);
+                            px += udx;
+                            py += udy;
+                        }
+                        // Layer 3: Canonical smooth contour basis (`face_slim`, `quangu`, `hegu`, `temple`, `chin_len`, `chin_sharp`, `dianxiaba`, `shouxiaba`)
+                        if let Some(cf) = &fe.contour {
+                            let g_fx = (px + 0.5) * fscale_x - 0.5;
+                            let g_fy = (py + 0.5) * fscale_y - 0.5;
+                            let (cdx, cdy) =
+                                cf.eval(px, py, guard_ref, g_fx, g_fy, fscale_x, fscale_y);
+                            px += cdx;
+                            py += cdy;
+                        }
+                        // Layer 3.5: Regularized Thin-Plate Spline Facial Symmetry (`sym_liquify`)
+                        if let Some(sym) = &fe.tps_sym {
+                            let g_fx = (px + 0.5) * fscale_x - 0.5;
+                            let g_fy = (py + 0.5) * fscale_y - 0.5;
+                            let (sdx, sdy) = sym.eval(px, py, guard_ref, g_fx, g_fy);
+                            px += sdx;
+                            py += sdy;
+                        }
+                        // Layer 4a: Analytic organ fine controls with semantic guard
+                        if !fe.organ_tables.is_empty() {
+                            let b = fe.organ_bounds;
+                            if px >= b[0] && px <= b[2] && py >= b[1] && py <= b[3] {
+                                let (odx, ody) = eval_mode_b_tables(
+                                    &fe.organ_tables,
+                                    px,
+                                    py,
+                                    sw_f,
+                                    sh_f,
+                                    guard_ref,
+                                    fscale_x,
+                                    fscale_y,
+                                );
+                                px += odx;
+                                py += ody;
                             }
                         }
-
-                        let mut loc_dx = px - gx;
-                        let mut loc_dy = py - gy;
-
-                        // Layer 5a: Face-only border fade and displacement cap.
-                        let edge_x = gx.min(sw_f - 1.0 - gx);
-                        let bt = (edge_x.min(edge_y) / border_band).clamp(0.0, 1.0);
-                        let b_smooth = bt * bt * (3.0 - 2.0 * bt);
-                        loc_dx *= b_smooth;
-                        loc_dy *= b_smooth;
-                        let mag = loc_dx.hypot(loc_dy);
-                        if mag > max_move {
-                            let s = max_move / mag;
-                            loc_dx *= s;
-                            loc_dy *= s;
-                        }
-                        // Preserve the positive-zero sum for bit-exact vertical displacements.
-                        let total_dy = 0.0 + loc_dy;
-                        let dst = row_off + x * 2;
-                        chunk[dst] = if loc_dx.is_finite() { loc_dx } else { 0.0 };
-                        chunk[dst + 1] = if total_dy.is_finite() { total_dy } else { 0.0 };
                     }
+
+                    let mut loc_dx = px - gx;
+                    let mut loc_dy = py - gy;
+
+                    // Layer 5a: Face-only border fade and displacement cap.
+                    let edge_x = gx.min(sw_f - 1.0 - gx);
+                    let bt = (edge_x.min(edge_y) / border_band).clamp(0.0, 1.0);
+                    let b_smooth = bt * bt * (3.0 - 2.0 * bt);
+                    loc_dx *= b_smooth;
+                    loc_dy *= b_smooth;
+                    let mag = loc_dx.hypot(loc_dy);
+                    if mag > max_move {
+                        let s = max_move / mag;
+                        loc_dx *= s;
+                        loc_dy *= s;
+                    }
+                    // Preserve the positive-zero sum for bit-exact vertical displacements.
+                    let total_dy = 0.0 + loc_dy;
+                    let dst = row_off + x * 2;
+                    chunk[dst] = if loc_dx.is_finite() { loc_dx } else { 0.0 };
+                    chunk[dst + 1] = if total_dy.is_finite() { total_dy } else { 0.0 };
                 }
-            });
-        }
-    });
+            }
+        });
 
     trace_prepare(&mut trace, "face.compose");
-    // Layer 5b: Local Jacobian anti-fold relaxation (guarantees fold-free diffeomorphism det(J) >= 0.25).
-    enforce_jacobian_safety(&mut xy, fw, fh, sw_f / fw as f32, sh_f / fh as f32);
+    // Layer 5b: Local Jacobian anti-fold relaxation + bilinear cell-corner convergence guard.
+    let step_x = sw_f / fw as f32;
+    let step_y = sh_f / fh as f32;
+    enforce_jacobian_safety_in_bbox(&mut xy, fw, fh, step_x, step_y, [gx0, gy0, gx1, gy1]);
+    super::jacobian::enforce_corner_fold_and_convergence_guard(&mut xy, fw, fh, step_x, step_y);
     trace_prepare(&mut trace, "face.jacobian");
 
-    DenseWarpField {
-        width: field_w,
-        height: field_h,
-        source_width: sw,
-        source_height: sh,
-        xy,
-    }
+    // Exact non-zero support bounding box of the final relaxed field (including Jacobian diffusion),
+    // padded by 1 bilinear grid cell in source pixel space so boundary-clamped sampling is exact.
+    let (min_gx, max_gx, min_gy, max_gy) = xy
+        .par_chunks_exact(fw * 2)
+        .enumerate()
+        .fold(
+            || (fw, 0usize, fh, 0usize),
+            |mut acc, (y, row)| {
+                let mut row_min = fw;
+                let mut row_max = 0usize;
+                for x in 0..fw {
+                    let i = x * 2;
+                    if row[i] != 0.0 || row[i + 1] != 0.0 {
+                        if x < row_min { row_min = x; }
+                        if x > row_max { row_max = x; }
+                    }
+                }
+                if row_min <= row_max {
+                    if row_min < acc.0 { acc.0 = row_min; }
+                    if row_max > acc.1 { acc.1 = row_max; }
+                    if y < acc.2 { acc.2 = y; }
+                    if y > acc.3 { acc.3 = y; }
+                }
+                acc
+            },
+        )
+        .reduce(
+            || (fw, 0usize, fh, 0usize),
+            |a, b| (a.0.min(b.0), a.1.max(b.1), a.2.min(b.2), a.3.max(b.3)),
+        );
+    let active_src_bounds = if min_gx <= max_gx && min_gy <= max_gy {
+        let cell_x = sw_f / fw as f32;
+        let cell_y = sh_f / fh as f32;
+        [
+            ((min_gx as f32 - 1.5) * cell_x).max(0.0),
+            ((min_gy as f32 - 1.5) * cell_y).max(0.0),
+            ((max_gx as f32 + 2.5) * cell_x).min(sw_f),
+            ((max_gy as f32 + 2.5) * cell_y).min(sh_f),
+        ]
+    } else {
+        [1.0, 1.0, 0.0, 0.0]
+    };
+
+    (
+        DenseWarpField {
+            width: field_w,
+            height: field_h,
+            source_width: sw,
+            source_height: sh,
+            xy,
+        },
+        active_src_bounds,
+    )
 }

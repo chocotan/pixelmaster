@@ -44,6 +44,8 @@ impl<'a> RenderPlan<'a> {
                 session.retouch.last_model_digests[i] = Some(digest);
             }
         }
+        let model_generation = session.retouch.model_generation;
+        let model_stamps_sig = session.fast_retouch_models_sig(params, dir);
         // Zero-strength previews bypass retouch. Select Exact producers before looking up
         // any Approx material, without upgrading unrelated interactive stages or display.
         let mut exact_activation = [false; COUNT];
@@ -70,8 +72,8 @@ impl<'a> RenderPlan<'a> {
                         continue;
                     }
                     let Some(old) = &cache.stages[i] else { continue };
-                    let expected = feature_upstream_for_view_mode(
-                        strengths, SparseSubParams::from_params(params).wocan_keep, i, view, true,
+                    let expected = feature_upstream_for_view_mode_sub(
+                        strengths, SparseSubParams::from_params(params), i, view, true,
                     );
                     if old.upstream.len() != expected.len()
                         || old.upstream.iter().zip(&expected).any(|(a, b)| (*a == 0.0) != (*b == 0.0))
@@ -178,6 +180,8 @@ impl<'a> RenderPlan<'a> {
             geom_key,
             mask_key,
             non_face_l1_key,
+            model_generation,
+            model_stamps_sig,
         })
     }
 
@@ -187,9 +191,9 @@ impl<'a> RenderPlan<'a> {
 
     pub(super) fn stage_ready(&self, rt: &RetouchRuntime, cache: &Cache, i: usize) -> bool {
         let exact = self.exact_stage(i);
-        let expected = feature_upstream_for_view_mode(
+        let expected = feature_upstream_for_view_mode_sub(
             self.request.strengths,
-            self.sub.wocan_keep,
+            self.sub,
             i,
             self.request.view,
             exact,

@@ -332,6 +332,11 @@ impl TpsSymmetryField {
     }
 
     #[inline]
+    pub(super) fn bounds(&self) -> [f32; 4] {
+        self.bounds
+    }
+
+    #[inline]
     pub(super) fn eval(&self, sx: f32, sy: f32, guard: Option<&SemanticWarpGuard>, fx: f32, fy: f32) -> (f32, f32) {
         if sx < self.bounds[0] || sx > self.bounds[2] || sy < self.bounds[1] || sy > self.bounds[3] {
             return (0.0, 0.0);

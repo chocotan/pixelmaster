@@ -20,6 +20,7 @@ use crate::{
     scrfd::Scrfd,
 };
 
+#[repr(u8)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AnalysisModelKind {
     Scrfd,
@@ -100,35 +101,227 @@ pub trait AnalysisModelProvider: Send + Sync {
     ) -> Result<()>;
 }
 
+/// Default CUDA cuDNN convolution search policy for an analysis model when
+/// no global `PM_CUDA_CONV_ALGO` operator override is configured.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AnalysisCudaConvDefault {
+    /// Standard CUDA cuDNN convolution search (`ConvAlgorithmSearch::Default`).
+    Default,
+    /// Verified Linux CUDA heuristic search, honoring an optional QA env override.
+    LinuxHeuristic { qa_env_var: &'static str },
+}
+
+/// Declarative static specification for a trusted analysis model adapter.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AnalysisModelDescriptor {
+    pub kind: AnalysisModelKind,
+    pub id: &'static str,
+    pub scope: AnalysisScope,
+    pub filename: &'static str,
+    pub default_strict: bool,
+    pub strict_fp32: bool,
+    pub required_on_missing: bool,
+    pub accel_intra_threads: usize,
+    pub cuda_conv_default: AnalysisCudaConvDefault,
+    pub conv_max_workspace: bool,
+    pub retired_filenames: &'static [&'static str],
+}
+
+impl AnalysisModelDescriptor {
+    const fn new(
+        kind: AnalysisModelKind,
+        id: &'static str,
+        scope: AnalysisScope,
+        filename: &'static str,
+    ) -> Self {
+        Self {
+            kind,
+            id,
+            scope,
+            filename,
+            default_strict: false,
+            strict_fp32: false,
+            required_on_missing: false,
+            accel_intra_threads: 1,
+            cuda_conv_default: AnalysisCudaConvDefault::Default,
+            conv_max_workspace: false,
+            retired_filenames: &[],
+        }
+    }
+
+    const fn strict(mut self) -> Self {
+        self.default_strict = true;
+        self
+    }
+
+    const fn strict_fp32(mut self) -> Self {
+        self.strict_fp32 = true;
+        self
+    }
+
+    const fn required_on_missing(mut self) -> Self {
+        self.required_on_missing = true;
+        self
+    }
+
+    const fn linux_cuda_heuristic(mut self, qa_env_var: &'static str) -> Self {
+        self.cuda_conv_default = AnalysisCudaConvDefault::LinuxHeuristic { qa_env_var };
+        self
+    }
+
+    const fn with_retired_filenames(mut self, retired_filenames: &'static [&'static str]) -> Self {
+        self.retired_filenames = retired_filenames;
+        self
+    }
+}
+
+const ANALYSIS_MODEL_COUNT: usize = 13;
+
+const BODY_PARSER_RETIRED_FILENAMES: &[&str] = &[
+    "body_parsing_convnext29.onnx",
+    "body_parsing_convnext29_fp16.onnx",
+    "body_parsing_lite_v3.onnx",
+];
+
+const ADAPTER_TABLE: [(AnalysisModelKind, &'static str, AnalysisScope); ANALYSIS_MODEL_COUNT] = {
+    let mut out = [(AnalysisModelKind::Scrfd, "", AnalysisScope::Base); ANALYSIS_MODEL_COUNT];
+    let mut i = 0;
+    while i < ANALYSIS_MODEL_COUNT {
+        let desc = &AnalysisModelKind::DESCRIPTORS[i];
+        out[i] = (desc.kind, desc.id, desc.scope);
+        i += 1;
+    }
+    out
+};
+
+const _: () = {
+    let mut i = 0;
+    while i < AnalysisModelKind::DESCRIPTORS.len() {
+        let desc = &AnalysisModelKind::DESCRIPTORS[i];
+        assert!(
+            desc.kind as usize == i,
+            "AnalysisModelKind::DESCRIPTORS must be densely indexed by AnalysisModelKind discriminant"
+        );
+        assert!(!desc.id.is_empty(), "analysis model id must be non-empty");
+        assert!(
+            !desc.filename.is_empty(),
+            "analysis model filename must be non-empty"
+        );
+        i += 1;
+    }
+    assert!(
+        AnalysisModelKind::ADAPTERS.len() == AnalysisModelKind::DESCRIPTORS.len(),
+        "AnalysisModelKind::ADAPTERS must match DESCRIPTORS length"
+    );
+};
+
 impl AnalysisModelKind {
-    /// Trusted adapters, not the inventory of installed or enabled weights.
-    /// A path, a filename or a manifest ID cannot introduce a new adapter.
-    pub(crate) const ADAPTERS: &'static [(Self, &'static str, AnalysisScope)] = &[
-        (Self::Scrfd, "scrfd", AnalysisScope::Base),
-        (Self::Landmark, "landmark_2d106", AnalysisScope::Base),
-        (Self::Pose, "yolov8n_pose", AnalysisScope::Base),
-        (Self::BodyParser, "body_parsing_v5", AnalysisScope::Base),
-        (Self::FaceParser, "face_parsing_segnext22", AnalysisScope::Base),
-        (Self::FaceFlow, "face_slim_flow", AnalysisScope::Base),
-        (Self::FaceSmoothFlow, "face_smooth_flow", AnalysisScope::Base),
-        (Self::Landmark142, "pm_landmark_142", AnalysisScope::Base),
-        (Self::LandmarkExt52, "pm_landmark_ext52", AnalysisScope::Base),
-        (Self::BodySlimFlow, "body_slim_flow", AnalysisScope::Full),
-        (Self::BodyCondition, "body_condition_v1", AnalysisScope::Full),
-        (Self::BodyShaping, "body_shaping_v1", AnalysisScope::Full),
-        (Self::BodyShapingLocal, "body_shaping_local_v1", AnalysisScope::Full),
+    /// Authoritative static descriptor table indexed by `AnalysisModelKind as usize`.
+    pub const DESCRIPTORS: [AnalysisModelDescriptor; ANALYSIS_MODEL_COUNT] = [
+        AnalysisModelDescriptor::new(
+            Self::Scrfd,
+            "scrfd",
+            AnalysisScope::Base,
+            "scrfd_2.5g_bnkps.onnx",
+        )
+        .strict()
+        .required_on_missing(),
+        AnalysisModelDescriptor::new(
+            Self::Landmark,
+            "landmark_2d106",
+            AnalysisScope::Base,
+            "landmark_2d106.onnx",
+        ),
+        AnalysisModelDescriptor::new(
+            Self::Landmark142,
+            "pm_landmark_142",
+            AnalysisScope::Base,
+            "pm_landmark_142.onnx",
+        ),
+        AnalysisModelDescriptor::new(
+            Self::LandmarkExt52,
+            "pm_landmark_ext52",
+            AnalysisScope::Base,
+            "pm_landmark_ext52.onnx",
+        ),
+        AnalysisModelDescriptor::new(
+            Self::Pose,
+            "yolov8n_pose",
+            AnalysisScope::Base,
+            "yolov8n_pose.onnx",
+        ),
+        AnalysisModelDescriptor::new(
+            Self::BodyParser,
+            "body_parsing_v5",
+            AnalysisScope::Base,
+            crate::body_parser::MODEL_FILENAME,
+        )
+        .strict()
+        .strict_fp32()
+        .with_retired_filenames(BODY_PARSER_RETIRED_FILENAMES),
+        AnalysisModelDescriptor::new(
+            Self::FaceParser,
+            "face_parsing_segnext22",
+            AnalysisScope::Base,
+            "face_parsing_segnext22.onnx",
+        )
+        .linux_cuda_heuristic("PM_QA_FACE_CONV_ALGO"),
+        AnalysisModelDescriptor::new(
+            Self::FaceFlow,
+            "face_slim_flow",
+            AnalysisScope::Base,
+            "face_slim_flow.onnx",
+        ),
+        AnalysisModelDescriptor::new(
+            Self::FaceSmoothFlow,
+            "face_smooth_flow",
+            AnalysisScope::Base,
+            "face_smooth_flow.onnx",
+        ),
+        AnalysisModelDescriptor::new(
+            Self::BodySlimFlow,
+            "body_slim_flow",
+            AnalysisScope::Full,
+            "body_slim_flow.onnx",
+        ),
+        AnalysisModelDescriptor::new(
+            Self::BodyCondition,
+            "body_condition_v1",
+            AnalysisScope::Full,
+            crate::body_condition_v1::MODEL_FILENAME,
+        )
+        .strict(),
+        AnalysisModelDescriptor::new(
+            Self::BodyShaping,
+            "body_shaping_v1",
+            AnalysisScope::Full,
+            crate::body_shaping_v1::MODEL_FILENAME,
+        )
+        .strict(),
+        AnalysisModelDescriptor::new(
+            Self::BodyShapingLocal,
+            "body_shaping_local_v1",
+            AnalysisScope::Full,
+            crate::body_shaping_local_v1::MODEL_FILENAME,
+        )
+        .strict(),
     ];
 
-    fn adapter(self) -> &'static (Self, &'static str, AnalysisScope) {
-        Self::ADAPTERS.iter().find(|a| a.0 == self).expect("analysis adapter")
+    /// Trusted adapters, not the inventory of installed or enabled weights.
+    /// A path, a filename or a manifest ID cannot introduce a new adapter.
+    pub(crate) const ADAPTERS: &'static [(Self, &'static str, AnalysisScope)] = &ADAPTER_TABLE;
+
+    #[inline]
+    pub const fn descriptor(self) -> &'static AnalysisModelDescriptor {
+        &Self::DESCRIPTORS[self as usize]
     }
 
     pub fn id(self) -> &'static str {
-        self.adapter().1
+        self.descriptor().id
     }
 
     pub(crate) fn scope(self) -> AnalysisScope {
-        self.adapter().2
+        self.descriptor().scope
     }
 
     fn catalog(self) -> Result<ModelCatalogSnapshot> {
@@ -139,37 +332,17 @@ impl AnalysisModelKind {
 
     /// Legacy filename for diagnostics and adapter identification, not version selection.
     pub fn filename(self) -> &'static str {
-        match self {
-            Self::Scrfd => "scrfd_2.5g_bnkps.onnx",
-            Self::Landmark => "landmark_2d106.onnx",
-            Self::Landmark142 => "pm_landmark_142.onnx",
-            Self::LandmarkExt52 => "pm_landmark_ext52.onnx",
-            Self::Pose => "yolov8n_pose.onnx",
-            Self::BodyParser => crate::body_parser::MODEL_FILENAME,
-            Self::FaceParser => "face_parsing_segnext22.onnx",
-            Self::FaceFlow => "face_slim_flow.onnx",
-            Self::FaceSmoothFlow => "face_smooth_flow.onnx",
-            Self::BodySlimFlow => "body_slim_flow.onnx",
-            Self::BodyCondition => crate::body_condition_v1::MODEL_FILENAME,
-            Self::BodyShaping => crate::body_shaping_v1::MODEL_FILENAME,
-            Self::BodyShapingLocal => crate::body_shaping_local_v1::MODEL_FILENAME,
-        }
+        self.descriptor().filename
     }
 
     pub fn strict(self) -> bool {
         ModelCatalogSnapshot::entered()
-            .is_some_and(|s| s.binding(self).is_some_and(|b| b.entry.required)) || matches!(
-            self,
-            Self::Scrfd
-                | Self::BodyParser
-                | Self::BodyCondition
-                | Self::BodyShaping
-                | Self::BodyShapingLocal
-        )
+            .is_some_and(|s| s.binding(self).is_some_and(|b| b.entry.required))
+            || self.descriptor().default_strict
     }
 
     pub fn strict_fp32(self) -> bool {
-        self == Self::BodyParser
+        self.descriptor().strict_fp32
     }
 
     /// Only absent strict optional models are skipped; retired body graphs remain errors.
@@ -185,39 +358,39 @@ impl AnalysisModelKind {
     }
 
     fn resolve_selected(self, directory: &Path, explicit: bool) -> Result<Option<PathBuf>> {
+        let desc = self.descriptor();
         let snapshot = self.catalog()?;
         let Some(binding) = snapshot.binding(self).filter(|b| b.record.is_some()) else {
             trace::event("not_loaded", || {
-                serde_json::json!({"model": self.id(), "reason": "disabled_or_unregistered"})
+                serde_json::json!({"model": desc.id, "reason": "disabled_or_unregistered"})
             });
             return Ok(None);
         };
         let record = binding.record.as_ref().context("missing model record")?;
         let Some(path) = binding.installed_path(directory)? else {
-            if self == Self::BodyParser {
-                for retired in [
-                    "body_parsing_convnext29.onnx",
-                    "body_parsing_convnext29_fp16.onnx",
-                    "body_parsing_lite_v3.onnx",
-                ] {
-                    ensure!(
-                        ![directory.join("custom").join(retired), directory.join(retired)]
-                            .iter().any(|p| p.exists()),
-                        "人体模型 {retired} 已退休，请安装 {}；旧模型不能冒名加载",
-                        crate::body_parser::MODEL_FILENAME
-                    );
-                }
+            for retired in desc.retired_filenames {
+                ensure!(
+                    ![directory.join("custom").join(retired), directory.join(retired)]
+                        .iter()
+                        .any(|p| p.exists()),
+                    "人体模型 {retired} 已退休，请安装 {}；旧模型不能冒名加载",
+                    desc.filename
+                );
             }
-            ensure!(!explicit && self != Self::Scrfd && !binding.entry.required,
-                "所需模型缺失: {} ({})", self.id(), record.filename);
-            trace::event("not_loaded", || serde_json::json!({"model":self.id(), "reason":"missing"}));
+            ensure!(
+                !explicit && !desc.required_on_missing && !binding.entry.required,
+                "所需模型缺失: {} ({})",
+                desc.id,
+                record.filename
+            );
+            trace::event("not_loaded", || serde_json::json!({"model": desc.id, "reason": "missing"}));
             return Ok(None);
         };
         if let Err(error) = crate::model_manifest::verify_file(record, &path) {
             if explicit || self.strict() || binding.entry.required || ModelCatalogSnapshot::entered().is_some() {
                 return Err(error);
             }
-            trace::event("not_loaded", || serde_json::json!({"model":self.filename(), "reason":"manifest", "error":format!("{error:#}")}));
+            trace::event("not_loaded", || serde_json::json!({"model": desc.filename, "reason": "manifest", "error": format!("{error:#}")}));
             return Ok(None);
         }
         Ok(Some(path))
@@ -232,27 +405,34 @@ impl AnalysisModelKind {
     ///    with `BodyParser` keeping strict FP32 (`with_tf32(false)`).
     pub fn cuda_policy(self) -> crate::session::CudaExecutionPolicy {
         use ort::ep::cuda::ConvAlgorithmSearch;
+        let desc = self.descriptor();
         let conv_algo_search = if let Some(explicit) = crate::session::configured_conv_algo_override() {
             explicit
-        } else if self == Self::FaceParser && cfg!(target_os = "linux") {
-            match std::env::var("PM_QA_FACE_CONV_ALGO")
-                .ok()
-                .as_deref()
-                .map(|s| s.trim().to_ascii_lowercase())
-                .as_deref()
-            {
-                Some("default") => ConvAlgorithmSearch::Default,
-                Some("exhaustive") => ConvAlgorithmSearch::Exhaustive,
-                Some("heuristic") | Some("") | None => ConvAlgorithmSearch::Heuristic,
-                _ => ConvAlgorithmSearch::Heuristic,
-            }
         } else {
-            ConvAlgorithmSearch::Default
+            match desc.cuda_conv_default {
+                AnalysisCudaConvDefault::LinuxHeuristic { qa_env_var }
+                    if cfg!(target_os = "linux") =>
+                {
+                    match std::env::var(qa_env_var)
+                        .ok()
+                        .as_deref()
+                        .map(|s| s.trim().to_ascii_lowercase())
+                        .as_deref()
+                    {
+                        Some("default") => ConvAlgorithmSearch::Default,
+                        Some("exhaustive") => ConvAlgorithmSearch::Exhaustive,
+                        Some("heuristic") | Some("") | None => ConvAlgorithmSearch::Heuristic,
+                        _ => ConvAlgorithmSearch::Heuristic,
+                    }
+                }
+                AnalysisCudaConvDefault::Default
+                | AnalysisCudaConvDefault::LinuxHeuristic { .. } => ConvAlgorithmSearch::Default,
+            }
         };
         crate::session::CudaExecutionPolicy {
             conv_algo_search,
-            conv_max_workspace: false,
-            strict_fp32: self.strict_fp32(),
+            conv_max_workspace: desc.conv_max_workspace,
+            strict_fp32: desc.strict_fp32,
         }
     }
 
@@ -281,7 +461,7 @@ impl AnalysisModelKind {
         if ep == "cpu" {
             crate::session::cpu_intra_threads()
         } else {
-            1
+            self.descriptor().accel_intra_threads
         }
     }
 
@@ -344,11 +524,6 @@ impl AnalysisModelKind {
         }
         let (builder, trace) = SessionTrace::configure(builder, self);
         let loader = ModelLoader::new(source)?;
-        let identity = loader.identity();
-        ensure!(record.artifact.matches_sha(&identity.graph_sha256)
-            && identity.external_initializers.iter().all(|ext| {
-                record.artifact.external_data[&ext.name].matches_sha(&ext.sha256)
-            }), "{}: weights changed before load", self.id());
         let session = loader.load(builder)?;
         let trace = trace.map(|t| t.loaded(&session, ep));
         let shrink_dev = if arena.is_some() {
@@ -360,7 +535,12 @@ impl AnalysisModelKind {
             None
         };
         crate::session::record_session_cuda_shrink_device(&session, shrink_dev);
-        let model = match self {
+        let model = self.wrap_session(session)?;
+        Ok((model, trace))
+    }
+
+    fn wrap_session(self, session: Session) -> Result<AnalysisModel> {
+        Ok(match self {
             Self::Scrfd => AnalysisModel::Scrfd(Scrfd::from_session(session)),
             Self::Landmark => AnalysisModel::Landmark(Landmark106::from_session(session)),
             Self::Landmark142 => AnalysisModel::Landmark142(session),
@@ -380,8 +560,7 @@ impl AnalysisModelKind {
             Self::BodyShapingLocal => {
                 AnalysisModel::BodyShapingLocal(BodyShapingLocalV1::from_session(session)?)
             }
-        };
-        Ok((model, trace))
+        })
     }
 }
 

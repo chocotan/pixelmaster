@@ -902,9 +902,9 @@ fn cancelled_partial_features_are_retained_but_never_advertised_as_complete() {
 
         let mut stages: [Option<Stage>; COUNT] = std::array::from_fn(|_| None);
         stages[StageId::BlemishMultiHead.index()] = Some(Stage::new(
-            feature_upstream_for_view_mode(
+            feature_upstream_for_view_mode_sub(
                 &strengths,
-                sub.wocan_keep,
+                sub,
                 StageId::BlemishMultiHead.index(),
                 View::Preview,
                 true,
@@ -915,9 +915,9 @@ fn cancelled_partial_features_are_retained_but_never_advertised_as_complete() {
             }),
         ));
         stages[StageId::Flw.index()] = Some(Stage::new(
-            feature_upstream_for_view_mode(
+            feature_upstream_for_view_mode_sub(
                 &strengths,
-                sub.wocan_keep,
+                sub,
                 StageId::Flw.index(),
                 View::Preview,
                 true,
@@ -928,9 +928,9 @@ fn cancelled_partial_features_are_retained_but_never_advertised_as_complete() {
             }),
         ));
         stages[StageId::NeutralGray.index()] = Some(Stage::new(
-            feature_upstream_for_view_mode(
+            feature_upstream_for_view_mode_sub(
                 &strengths,
-                sub.wocan_keep,
+                sub,
                 StageId::NeutralGray.index(),
                 View::Preview,
                 true,
@@ -938,9 +938,9 @@ fn cancelled_partial_features_are_retained_but_never_advertised_as_complete() {
             StageData::Full(Pixels::Memory(ng_ep.into())),
         ));
         stages[StageId::Sxb.index()] = Some(Stage::new(
-            feature_upstream_for_view_mode(
+            feature_upstream_for_view_mode_sub(
                 &strengths,
-                sub.wocan_keep,
+                sub,
                 StageId::Sxb.index(),
                 View::Preview,
                 true,

@@ -601,6 +601,7 @@ fn build_session_with_provider(
     model_path: &str,
     ep: Option<ort::execution_providers::ExecutionProviderDispatch>,
     verified_bytes: Option<&[u8]>,
+    record_ep_assignments: bool,
 ) -> Result<Session> {
     let is_gpu = ep.is_some();
     let builder = apply_shared_session_options(
@@ -621,11 +622,13 @@ fn build_session_with_provider(
         .map_err(|e| anyhow::anyhow!("{e:?}"))?
         .with_intra_threads(if is_gpu { 1 } else { cpu_intra_threads() })
         .map_err(|e| anyhow::anyhow!("{e:?}"))?;
-    let session = match verified_bytes {
-        Some(bytes) => builder
+    if record_ep_assignments {
+        builder = builder
             .with_config_entry("session.record_ep_graph_assignment_info", "1")
-            .map_err(|e| anyhow::anyhow!("{e:?}"))?
-            .commit_from_memory(bytes),
+            .map_err(|e| anyhow::anyhow!("{e:?}"))?;
+    }
+    let session = match verified_bytes {
+        Some(bytes) => builder.commit_from_memory(bytes),
         None => builder.commit_from_file(model_path),
     }
     .map_err(|e| anyhow::anyhow!("load model {model_path}: {e:?}"))?;
@@ -646,12 +649,20 @@ pub(crate) fn pm_session_with_selection(
     verified_bytes: Option<&[u8]>,
     cpu: bool,
 ) -> Result<(Session, SessionSelection)> {
-    pm_session_with_precision(model_path, verified_bytes, cpu, false)
+    pm_session_with_precision(model_path, verified_bytes, cpu, false, verified_bytes.is_some(), true)
+}
+
+/// File-backed session loader with EP graph assignment recording enabled (used by RawNIND).
+pub(crate) fn pm_session_with_ep_assignments(
+    model_path: &str,
+    cpu: bool,
+) -> Result<(Session, SessionSelection)> {
+    pm_session_with_precision(model_path, None, cpu, false, true, false)
 }
 
 /// Model-scoped policy: CUDA TF32 is disabled and CPU fallback cannot inherit an EP.
 pub(crate) fn pm_session_strict_fp32(model_path: &str, cpu: bool) -> Result<Session> {
-    pm_session_with_precision(model_path, None, cpu, true).map(|(session, _)| session)
+    pm_session_with_precision(model_path, None, cpu, true, false, true).map(|(session, _)| session)
 }
 
 fn pm_session_with_precision(
@@ -659,6 +670,8 @@ fn pm_session_with_precision(
     verified_bytes: Option<&[u8]>,
     cpu: bool,
     strict_fp32: bool,
+    record_ep_assignments: bool,
+    require_registered: bool,
 ) -> Result<(Session, SessionSelection)> {
     let filename = Path::new(model_path)
         .file_name()
@@ -667,8 +680,11 @@ fn pm_session_with_precision(
     if let Some(bytes) = verified_bytes {
         let model = crate::model_manifest::find_by_filename(filename)?;
         anyhow::ensure!(!bytes.is_empty(), "模型 {} 不能为空", model.id);
-    } else {
+    } else if require_registered {
         crate::model_manifest::verify_model_path(filename, model_path)?;
+    } else {
+        crate::model_manifest::ensure_not_retired(filename)?;
+        crate::model_manifest::verify_regular_nonempty_file(Path::new(model_path))?;
     }
     ensure_ort_dylib()?;
     let mut selection = SessionSelection {
@@ -684,7 +700,12 @@ fn pm_session_with_precision(
     };
     if selection.acceleration_requested {
         for (kind, ep) in accelerated_providers(strict_fp32) {
-            match build_session_with_provider(model_path, Some(ep), verified_bytes) {
+            match build_session_with_provider(
+                model_path,
+                Some(ep),
+                verified_bytes,
+                record_ep_assignments,
+            ) {
                 Ok(session) => {
                     record_session_cuda_shrink_device(
                         &session,
@@ -714,6 +735,7 @@ fn pm_session_with_precision(
             model_path,
             (cpu || strict_fp32).then(|| ort::ep::CPU::default().build().error_on_failure()),
             verified_bytes,
+            record_ep_assignments,
         )
         .with_context(|| format!("load model {model_path}"))?,
         selection,

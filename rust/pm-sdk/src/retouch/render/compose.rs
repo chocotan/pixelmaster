@@ -1,12 +1,41 @@
 use super::*;
 
 impl Session {
+    #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     pub(super) fn compose_l2_and_transfer_l3_for_cache(
         &mut self,
         view: View,
         contain_region_idx: Option<usize>,
         live_l3: Option<Frame>,
+        strengths: &[f32; COUNT],
+        sub: SparseSubParams,
+        keep_texture: f32,
+        interactive: bool,
+        strict_upstream: bool,
+        crop_rect_when_no_l3: [u32; 4],
+        display_extent: Option<[u32; 2]>,
+    ) -> Result<Frame> {
+        self.compose_l2_and_transfer_l3_ref(
+            view,
+            contain_region_idx,
+            live_l3.as_ref(),
+            strengths,
+            sub,
+            keep_texture,
+            interactive,
+            strict_upstream,
+            crop_rect_when_no_l3,
+            display_extent,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn compose_l2_and_transfer_l3_ref(
+        &mut self,
+        view: View,
+        contain_region_idx: Option<usize>,
+        live_l3: Option<&Frame>,
         strengths: &[f32; COUNT],
         sub: SparseSubParams,
         keep_texture: f32,
@@ -51,7 +80,7 @@ impl Session {
                     &mut rt.makeup_protect_masks,
                     strengths,
                 );
-                let l2_offset = live_l3.as_ref().map_or([0, 0], |_| {
+                let l2_offset = live_l3.map_or([0, 0], |_| {
                     [crop_rect_when_no_l3[0], crop_rect_when_no_l3[1]]
                 });
                 gpu_compose::execute_gpu_composite(
@@ -64,7 +93,7 @@ impl Session {
                     keep_texture,
                     view,
                     strict_upstream,
-                    live_l3.as_ref(),
+                    live_l3,
                     l2_offset,
                     interactive,
                     crop_rect_when_no_l3,
@@ -125,7 +154,13 @@ impl Session {
                 base_h,
                 &l2_rgba,
                 l2_offset,
-                l3,
+                Frame {
+                    width: l3.width,
+                    height: l3.height,
+                    rgba: l3.rgba.clone(),
+                    gpu_ms: l3.gpu_ms,
+                    mip: l3.mip,
+                },
                 interactive,
             )?;
             let transfer_ms = transfer_started.elapsed().as_secs_f64() * 1000.0;

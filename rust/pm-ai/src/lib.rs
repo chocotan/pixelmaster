@@ -11,6 +11,7 @@ pub mod native_capi;
 pub mod analysis_cache;
 pub mod analyzer;
 pub mod analysis_models;
+pub mod anatomy;
 pub mod portrait_trace;
 pub mod body_condition_inputs;
 pub mod body_condition_v1;

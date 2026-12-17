@@ -4,50 +4,255 @@ use crate::retouch::features::mask_cache::{resized_source_for_stage, roi_mask_ca
 use crate::retouch::refiners::refine_stage_delta;
 use pm_ai::retouch_endpoint::RetouchPreset;
 
-/// Separable Gaussian high-pass (`orig - blur(orig, sigma=1.6)`) for pore texture preservation.
-fn compute_high_freq_rgb(rgb: &[f32], w: usize, h: usize) -> Vec<f32> {
-    // Normalized 1D Gaussian kernel for sigma = 1.6 (radius = 5)
-    const R: usize = 5;
-    const K: [f32; 2 * R + 1] = [
-        0.002975, 0.013306, 0.043937, 0.107206, 0.193361, 0.278430, 0.193361, 0.107206, 0.043937,
-        0.013306, 0.002975,
+/// Source-correlated erased micro-pore luminance recovery: restores only fine skin pores
+/// actually present in `rgb` and smoothed away by the blemish model (`-hp(delta)` aligned with
+/// `hp(rgb)`), while suppressing blemish/acne spikes and strictly capping anti-repair back-fill
+/// so shallow acne/spot removals are preserved.
+fn compute_high_freq_rgb(rgb: &[f32], delta: &[f32], w: usize, h: usize) -> Vec<f32> {
+    let n = w * h;
+    let mut d_lum = vec![0.0f32; n];
+    let mut s_lum = vec![0.0f32; n];
+    d_lum
+        .par_chunks_exact_mut(w)
+        .zip(s_lum.par_chunks_exact_mut(w))
+        .enumerate()
+        .for_each(|(y, (d_row, s_row))| {
+            let base = y * w * 3;
+            for x in 0..w {
+                let s = base + x * 3;
+                d_row[x] = 0.299 * delta[s] + 0.587 * delta[s + 1] + 0.114 * delta[s + 2];
+                s_row[x] = 0.299 * rgb[s] + 0.587 * rgb[s + 1] + 0.114 * rgb[s + 2];
+            }
+        });
+    // Separable Gaussian sigma = 1.6 (radius 4): separates low-freq blemish patch fill
+    // from high-freq 1-3px skin pore texture erased by the network.
+    const K_COARSE: [f32; 9] = [
+        0.0120, 0.0401, 0.1039, 0.2078, 0.2724, 0.2078, 0.1039, 0.0401, 0.0120,
     ];
-    let mut tmp = vec![0.0f32; w * h * 3];
+    let mut tmp_d = vec![0.0f32; n];
+    let mut tmp_s = vec![0.0f32; n];
+    tmp_d
+        .par_chunks_exact_mut(w)
+        .zip(tmp_s.par_chunks_exact_mut(w))
+        .enumerate()
+        .for_each(|(y, (td_row, ts_row))| {
+            let d_src = &d_lum[y * w..(y + 1) * w];
+            let s_src = &s_lum[y * w..(y + 1) * w];
+            for x in 0..w {
+                let mut ad = 0.0f32;
+                let mut asrc = 0.0f32;
+                for (ki, &kw) in K_COARSE.iter().enumerate() {
+                    let sx = (x as isize + ki as isize - 4).clamp(0, w as isize - 1) as usize;
+                    ad += d_src[sx] * kw;
+                    asrc += s_src[sx] * kw;
+                }
+                td_row[x] = ad;
+                ts_row[x] = asrc;
+            }
+        });
+    let mut hf = vec![0.0f32; n * 3];
+    hf.par_chunks_exact_mut(w * 3).enumerate().for_each(|(y, out_row)| {
+        let dl_row = &d_lum[y * w..(y + 1) * w];
+        let sl_row = &s_lum[y * w..(y + 1) * w];
+        let mut sy_rows = [0usize; 9];
+        for ki in 0..9 {
+            sy_rows[ki] = ((y as isize + ki as isize - 4).clamp(0, h as isize - 1) as usize) * w;
+        }
+        for x in 0..w {
+            let mut coarse_d = 0.0f32;
+            let mut coarse_s = 0.0f32;
+            for ki in 0..9 {
+                let idx = sy_rows[ki] + x;
+                coarse_d += tmp_d[idx] * K_COARSE[ki];
+                coarse_s += tmp_s[idx] * K_COARSE[ki];
+            }
+            let dl = dl_row[x];
+            let src_hp = sl_row[x] - coarse_s;
+            // High-frequency detail lost during repair: hp(orig) - hp(orig + delta) = -hp(delta).
+            let raw_pore = -(dl - coarse_d);
+            // Require sign correlation with real source micro-texture; reject model ringing/artifacts
+            // and never restore more amplitude than existed in source high-pass.
+            if raw_pore * src_hp <= 0.0 {
+                continue;
+            }
+            let mut pore = raw_pore.signum() * raw_pore.abs().min(src_hp.abs());
+            // Keep genuine dark/bright blemish removals suppressed.
+            if dl > 0.025 && pore < 0.0 {
+                pore *= (-(dl - 0.025) * 28.0).exp();
+            } else if dl < -0.025 && pore > 0.0 {
+                pore *= ((dl + 0.025) * 20.0).exp();
+            }
+            // Compensate composite 0.45 weight with smooth soft clamp (~12/255 effective micro-pore).
+            let scaled = pore * 2.42;
+            let mut clamped = scaled / (1.0 + (scaled.abs() / 0.107));
+            // Never cancel an isolated shallow acne/spot lift: when `clamped` opposes `dl`, cap
+            // effective post-composite amplitude (`0.45 * |clamped|`) to <= 0.25..0.35 * |dl|.
+            if dl * clamped < 0.0 {
+                let dl_abs = dl.abs();
+                let isolated = coarse_d.abs() < dl_abs * 0.45;
+                let max_cancel_frac = if isolated { 0.25 } else { 0.35 };
+                let max_clamped = (max_cancel_frac / 0.45) * dl_abs;
+                if clamped.abs() > max_clamped {
+                    clamped = clamped.signum() * max_clamped;
+                }
+            }
+            let p = x * 3;
+            out_row[p] = clamped;
+            out_row[p + 1] = clamped;
+            out_row[p + 2] = clamped;
+        }
+    });
+    hf
+}
+
+fn flip_rgb_h(src: &SourceRgb) -> Result<SourceRgb> {
+    let (w, h) = (src.width(), src.height());
+    let px = src.pixels();
+    let mut out = vec![0.0f32; px.len()];
+    for y in 0..h {
+        let row = y * w * 3;
+        for x in 0..w {
+            let s = row + (w - 1 - x) * 3;
+            let d = row + x * 3;
+            out[d] = px[s];
+            out[d + 1] = px[s + 1];
+            out[d + 2] = px[s + 2];
+        }
+    }
+    SourceRgb::new(w, h, out)
+}
+
+fn flip_mask_h(src: &pm_ai::retouch_endpoint::SourceMask) -> Result<pm_ai::retouch_endpoint::SourceMask> {
+    let (w, h) = (src.width(), src.height());
+    let px = src.pixels();
+    let mut out = vec![0.0f32; px.len()];
     for y in 0..h {
         let row = y * w;
         for x in 0..w {
-            let mut acc = [0.0f32; 3];
-            for (ki, &kw) in K.iter().enumerate() {
-                let sx = (x as isize + ki as isize - R as isize).clamp(0, w as isize - 1) as usize;
-                let s = (row + sx) * 3;
-                acc[0] += rgb[s] * kw;
-                acc[1] += rgb[s + 1] * kw;
-                acc[2] += rgb[s + 2] * kw;
-            }
-            let d = (row + x) * 3;
-            tmp[d] = acc[0];
-            tmp[d + 1] = acc[1];
-            tmp[d + 2] = acc[2];
+            out[row + x] = px[row + (w - 1 - x)];
         }
     }
-    let mut hf = vec![0.0f32; w * h * 3];
+    pm_ai::retouch_endpoint::SourceMask::new(w, h, out)
+}
+
+fn rotate_rgb_bilinear(src: &SourceRgb, cos_a: f32, sin_a: f32) -> Result<SourceRgb> {
+    let (w, h) = (src.width(), src.height());
+    let px = src.pixels();
+    let cx = (w as f32 - 1.0) * 0.5;
+    let cy = (h as f32 - 1.0) * 0.5;
+    let max_x = (w - 1) as f32;
+    let max_y = (h - 1) as f32;
+    let mut out = vec![0.0f32; px.len()];
     for y in 0..h {
+        let dy = y as f32 - cy;
+        let row = y * w * 3;
         for x in 0..w {
-            let mut acc = [0.0f32; 3];
-            for (ki, &kw) in K.iter().enumerate() {
-                let sy = (y as isize + ki as isize - R as isize).clamp(0, h as isize - 1) as usize;
-                let s = (sy * w + x) * 3;
-                acc[0] += tmp[s] * kw;
-                acc[1] += tmp[s + 1] * kw;
-                acc[2] += tmp[s + 2] * kw;
+            let dx = x as f32 - cx;
+            // Inverse rotate output -> input: R(+angle) when forward is R(-angle)
+            let sx = (cx + dx * cos_a - dy * sin_a).clamp(0.0, max_x);
+            let sy = (cy + dx * sin_a + dy * cos_a).clamp(0.0, max_y);
+            let x0 = sx.floor() as usize;
+            let y0 = sy.floor() as usize;
+            let x1 = (x0 + 1).min(w - 1);
+            let y1 = (y0 + 1).min(h - 1);
+            let tx = sx - x0 as f32;
+            let ty = sy - y0 as f32;
+            let i00 = (y0 * w + x0) * 3;
+            let i10 = (y0 * w + x1) * 3;
+            let i01 = (y1 * w + x0) * 3;
+            let i11 = (y1 * w + x1) * 3;
+            let d = row + x * 3;
+            for c in 0..3 {
+                let top = px[i00 + c] * (1.0 - tx) + px[i10 + c] * tx;
+                let bot = px[i01 + c] * (1.0 - tx) + px[i11 + c] * tx;
+                out[d + c] = top * (1.0 - ty) + bot * ty;
             }
-            let d = (y * w + x) * 3;
-            hf[d] = rgb[d] - acc[0];
-            hf[d + 1] = rgb[d + 1] - acc[1];
-            hf[d + 2] = rgb[d + 2] - acc[2];
         }
     }
-    hf
+    SourceRgb::new(w, h, out)
+}
+
+fn rotate_mask_bilinear(
+    src: &pm_ai::retouch_endpoint::SourceMask,
+    cos_a: f32,
+    sin_a: f32,
+) -> Result<pm_ai::retouch_endpoint::SourceMask> {
+    let (w, h) = (src.width(), src.height());
+    let px = src.pixels();
+    let cx = (w as f32 - 1.0) * 0.5;
+    let cy = (h as f32 - 1.0) * 0.5;
+    let mut out = vec![0.0f32; px.len()];
+    for y in 0..h {
+        let dy = y as f32 - cy;
+        let row = y * w;
+        for x in 0..w {
+            let dx = x as f32 - cx;
+            let sx = cx + dx * cos_a - dy * sin_a;
+            let sy = cy + dx * sin_a + dy * cos_a;
+            if sx < 0.0 || sy < 0.0 || sx > (w - 1) as f32 || sy > (h - 1) as f32 {
+                continue;
+            }
+            let x0 = sx.floor() as usize;
+            let y0 = sy.floor() as usize;
+            let x1 = (x0 + 1).min(w - 1);
+            let y1 = (y0 + 1).min(h - 1);
+            let tx = sx - x0 as f32;
+            let ty = sy - y0 as f32;
+            let top = px[y0 * w + x0] * (1.0 - tx) + px[y0 * w + x1] * tx;
+            let bot = px[y1 * w + x0] * (1.0 - tx) + px[y1 * w + x1] * tx;
+            out[row + x] = top * (1.0 - ty) + bot * ty;
+        }
+    }
+    pm_ai::retouch_endpoint::SourceMask::new(w, h, out)
+}
+
+fn rotate_delta_bilinear(src: &[f32], edge: usize, cos_a: f32, sin_a: f32) -> Vec<f32> {
+    let cx = (edge as f32 - 1.0) * 0.5;
+    let cy = cx;
+    let max_i = (edge - 1) as f32;
+    let mut out = vec![0.0f32; src.len()];
+    for y in 0..edge {
+        let dy = y as f32 - cy;
+        let row = y * edge * 3;
+        for x in 0..edge {
+            let dx = x as f32 - cx;
+            let sx = cx + dx * cos_a - dy * sin_a;
+            let sy = cy + dx * sin_a + dy * cos_a;
+            if sx < 0.0 || sy < 0.0 || sx > max_i || sy > max_i {
+                continue;
+            }
+            let x0 = sx.floor() as usize;
+            let y0 = sy.floor() as usize;
+            let x1 = (x0 + 1).min(edge - 1);
+            let y1 = (y0 + 1).min(edge - 1);
+            let tx = sx - x0 as f32;
+            let ty = sy - y0 as f32;
+            let i00 = (y0 * edge + x0) * 3;
+            let i10 = (y0 * edge + x1) * 3;
+            let i01 = (y1 * edge + x0) * 3;
+            let i11 = (y1 * edge + x1) * 3;
+            let d = row + x * 3;
+            for c in 0..3 {
+                let top = src[i00 + c] * (1.0 - tx) + src[i10 + c] * tx;
+                let bot = src[i01 + c] * (1.0 - tx) + src[i11 + c] * tx;
+                out[d + c] = top * (1.0 - ty) + bot * ty;
+            }
+        }
+    }
+    out
+}
+
+fn flip_delta_h_inplace(delta: &mut [f32], edge: usize) {
+    for y in 0..edge {
+        let row = y * edge * 3;
+        for x in 0..edge / 2 {
+            let a = row + x * 3;
+            let b = row + (edge - 1 - x) * 3;
+            for c in 0..3 {
+                delta.swap(a + c, b + c);
+            }
+        }
+    }
 }
 
 const MAX_ROI_INFER_BATCH: usize = 4;
@@ -187,9 +392,28 @@ fn flush_roi_batch_512(
             && services.model.preset_key == RetouchPreset::Qsf.key()
             && services.model.actual_model_sha256 != [0; 32]
     }) {
-        let actual_sha = m.actual_model_sha256()?;
-        anyhow::ensure!(actual_sha == services.model.actual_model_sha256,
-            "pinned retouch model changed before inference");
+        let current_stamp = pm_cache::FileStamp::from_path(m.model_path()).with_context(|| {
+            format!(
+                "pinned retouch model unavailable before inference: {}",
+                m.model_path().display()
+            )
+        })?;
+        let current_ext = crate::cache_hub::external_weights_candidate(m.model_path())
+            .as_deref()
+            .map(pm_cache::FileStamp::from_path)
+            .transpose()
+            .with_context(|| {
+                format!(
+                    "pinned retouch external weights unavailable before inference: {}",
+                    m.model_path().display()
+                )
+            })?
+            .map(|s| s.digest());
+        anyhow::ensure!(
+            current_stamp.digest() == services.model.actual_model_sha256
+                && current_ext == services.model.external_weights_sha256,
+            "pinned retouch model changed before inference"
+        );
         if m.execution_provider()
                 .is_none_or(|ep| ep.label().eq_ignore_ascii_case(services.model.ep))
         {
@@ -391,7 +615,7 @@ pub(super) fn collect_or_compute_rois_512(
                 .zip(input.pixels())
                 .map(|(e, s)| e - s)
                 .collect();
-            let hf = compute_high_freq_rgb(input.pixels(), edge, edge);
+            let hf = compute_high_freq_rgb(input.pixels(), &delta, edge, edge);
             out.push(finalize_roi_entry_512(
                 cache,
                 stage_id,
@@ -431,6 +655,72 @@ pub(super) fn collect_or_compute_rois_512(
                 completed,
             )?);
             continue;
+        }
+        if stage_id == StageId::EyelidGen {
+            let (flip, axis) = cache.features.as_ref().map_or((false, [1.0f32, 0.0]), |ctx| {
+                (ctx.is_viewer_right_eye(roi), ctx.eye_axis_in_output(roi.slot))
+            });
+            let need_rot = axis[1].abs() > 0.087 || axis[0] < 0.0;
+            if flip || need_rot {
+                flush_roi_batch_512(
+                    model.as_deref_mut(),
+                    outputs,
+                    cache,
+                    stage_id,
+                    edge,
+                    &mut batch,
+                    completed,
+                    &mut out,
+                    &mut raw_wrinkles,
+                    cancel,
+                )?;
+                let m = model
+                    .as_deref_mut()
+                    .context("retouch model missing for eyelid_gen aligned eye")?;
+                // Align rotated/upside-down eye crop into canonical upright horizontal eye-axis
+                // space so both RGB and crease mask match the upright training orientation.
+                let aligned_in = if need_rot {
+                    rotate_rgb_bilinear(&input, axis[0], axis[1])?
+                } else {
+                    input.as_ref().clone()
+                };
+                let aligned_msk = if need_rot {
+                    rotate_mask_bilinear(&cached_mask.mask_512, axis[0], axis[1])?
+                } else {
+                    cached_mask.mask_512.clone()
+                };
+                let (infer_in, infer_msk) = if flip {
+                    (flip_rgb_h(&aligned_in)?, flip_mask_h(&aligned_msk)?)
+                } else {
+                    (aligned_in, aligned_msk)
+                };
+                let mut delta = ordinary_batch_deltas(m, &[(&infer_in, &infer_msk, None)])?
+                    .into_iter()
+                    .next()
+                    .context("missing eyelid_gen delta")?
+                    .to_vec();
+                if flip {
+                    flip_delta_h_inplace(&mut delta, edge);
+                }
+                if need_rot {
+                    delta = rotate_delta_bilinear(&delta, edge, axis[0], -axis[1]);
+                }
+                out.push(finalize_roi_entry_512(
+                    cache,
+                    stage_id,
+                    roi_idx,
+                    roi,
+                    rect,
+                    edge,
+                    &input,
+                    cached_mask,
+                    delta,
+                    None,
+                    None,
+                    completed,
+                )?);
+                continue;
+            }
         }
         batch.push(PendingBatchRoi {
             roi_idx,

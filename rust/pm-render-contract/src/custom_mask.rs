@@ -1,4 +1,6 @@
-use crate::{ElementType,MappingDescriptor,MappingRole,ProtocolError,ProtocolResult,RenderExtent};
+use crate::protocol::{CUSTOM_MASK_SLOTS, LOCAL_ADJUSTMENT_MASKS, LOCAL_ADJUSTMENT_SEMANTICS};
+use crate::semantics::{CustomMaskKindCode, CustomMaskOpCode};
+use crate::{ElementType,MappingDescriptor,MappingRole,ProtocolError,ProtocolResult,RenderExtent,MAX_SOURCE_DIMENSION};
 use serde::{Deserialize,Serialize};
 pub const MAX_CUSTOM_MASK_COMPONENTS:usize=512;
 pub const MAX_CUSTOM_MASK_POINTS:usize=4096;
@@ -43,7 +45,7 @@ impl Default for CustomMaskSlot {
 /// Subtract=a*(1-b), Intersect=a*b; final visible/amount/invert controls coverage.
 #[derive(Clone,Debug,Deserialize,PartialEq,Serialize)]
 #[serde(deny_unknown_fields)]
-pub struct CustomMaskDocument { pub version:u32,pub slots:[CustomMaskSlot;8] }
+pub struct CustomMaskDocument { pub version:u32,pub slots:[CustomMaskSlot;CUSTOM_MASK_SLOTS] }
 impl Default for CustomMaskDocument {
     fn default()->Self { Self {version:1,slots:std::array::from_fn(|_|Default::default())} }
 }
@@ -68,7 +70,7 @@ impl CustomMaskDocument {
                         points+=ps.len();
                         if ps.is_empty() || points>MAX_CUSTOM_MASK_POINTS {return Err(invalid());}
                         for p in ps {point(*p)?;}
-                        range(*radius,1.0/16384.0,1.0)?;range(*feather,0.0,1.0)?;range(*density,0.0,1.0)?;
+                        range(*radius,1.0/MAX_SOURCE_DIMENSION as f32,1.0)?;range(*feather,0.0,1.0)?;range(*density,0.0,1.0)?;
                     }
                     CustomMaskGeometry::Linear {start,end,feather,density}=>{
                         point(*start)?;point(*end)?;if start==end {return Err(invalid());}
@@ -77,7 +79,7 @@ impl CustomMaskDocument {
                     CustomMaskGeometry::RotatedRadial {angle,..} if !angle.is_finite()=>return Err(invalid()),
                     CustomMaskGeometry::Radial {center,radii,feather,density}
                     | CustomMaskGeometry::RotatedRadial {center,radii,feather,density,..}=>{
-                        point(*center)?;for r in radii {range(*r,1.0/16384.0,1.0)?;}
+                        point(*center)?;for r in radii {range(*r,1.0/MAX_SOURCE_DIMENSION as f32,1.0)?;}
                         range(*feather,0.0,1.0)?;range(*density,0.0,1.0)?;
                     }
                     CustomMaskGeometry::LuminanceRange {lower,upper,feather,density}=>{
@@ -89,7 +91,7 @@ impl CustomMaskDocument {
                         range(*tolerance,0.0,65504.0)?;range(*feather,0.0,65504.0)?;range(*density,0.0,1.0)?;
                     }
                     CustomMaskGeometry::Semantic {mask,semantic}=>{
-                        if *mask>=6 || *semantic>=17 {return Err(invalid());}
+                        if usize::from(*mask)>=LOCAL_ADJUSTMENT_MASKS || usize::from(*semantic)>=LOCAL_ADJUSTMENT_SEMANTICS {return Err(invalid());}
                     }
                     CustomMaskGeometry::InvertPrevious=>{},
                 }
@@ -119,15 +121,20 @@ impl CustomMaskDocument {
     /// Packs bounded control metadata, without reading/rasterizing any pixels.
     pub fn pack_controls(&self)->ProtocolResult<CustomMaskControls> {
         self.validate()?;
-        let mut records=Vec::new();let mut slots=[[0.0;5];8];
+        let mut records=Vec::new();let mut slots=[[0.0;5];CUSTOM_MASK_SLOTS];
         for (i,slot) in self.slots.iter().enumerate() {
             let start=records.len();
             for component in &slot.components {
-                let mut r=[0.0;16];
-                r[1]=match component.operation {CustomMaskOperation::Add=>0.0,CustomMaskOperation::Subtract=>1.0,CustomMaskOperation::Intersect=>2.0};r[2]=1.0;
+                let mut r=[0.0;CUSTOM_MASK_CONTROL_FLOATS];
+                r[1]=match component.operation {
+                    CustomMaskOperation::Add=>CustomMaskOpCode::Add.as_f32(),
+                    CustomMaskOperation::Subtract=>CustomMaskOpCode::Subtract.as_f32(),
+                    CustomMaskOperation::Intersect=>CustomMaskOpCode::Intersect.as_f32(),
+                };
+                r[2]=1.0;
                 match &component.geometry {
                     CustomMaskGeometry::Brush {points,radius,feather,density}=>{
-                        r[0]=0.0;r[7]=*radius;r[8]=*feather;r[9]=*density;
+                        r[0]=CustomMaskKindCode::Brush.as_f32();r[7]=*radius;r[8]=*feather;r[9]=*density;
                         let count=points.len().saturating_sub(1).max(1);
                         for j in 0..count {
                             r[3..5].copy_from_slice(&points[j]);r[5..7].copy_from_slice(&points[(j+1).min(points.len()-1)]);
@@ -135,30 +142,30 @@ impl CustomMaskDocument {
                         }
                         continue;
                     }
-                    CustomMaskGeometry::Linear {start,end,feather,density}=>{r[0]=1.0;r[3..5].copy_from_slice(start);r[5..7].copy_from_slice(end);r[8]=*feather;r[9]=*density;}
+                    CustomMaskGeometry::Linear {start,end,feather,density}=>{r[0]=CustomMaskKindCode::Linear.as_f32();r[3..5].copy_from_slice(start);r[5..7].copy_from_slice(end);r[8]=*feather;r[9]=*density;}
                     CustomMaskGeometry::Radial {center,radii,feather,density}
                     | CustomMaskGeometry::RotatedRadial {center,radii,feather,density,..}=>{
-                        r[0]=2.0;r[3..5].copy_from_slice(center);r[5..7].copy_from_slice(radii);r[8]=*feather;r[9]=*density;
+                        r[0]=CustomMaskKindCode::Radial.as_f32();r[3..5].copy_from_slice(center);r[5..7].copy_from_slice(radii);r[8]=*feather;r[9]=*density;
                         if let CustomMaskGeometry::RotatedRadial {angle,..}=&component.geometry {
                             // Compute the local X axis once per ellipse, not once per pixel.
                             let (sin,cos)=angle.sin_cos();
-                            r[0]=7.0;r[10]=cos;r[11]=sin;
+                            r[0]=CustomMaskKindCode::RotatedRadial.as_f32();r[10]=cos;r[11]=sin;
                         }
                     }
-                    CustomMaskGeometry::LuminanceRange {lower,upper,feather,density}=>{r[0]=3.0;r[3]=*lower;r[4]=*upper;r[8]=*feather;r[9]=*density;}
-                    CustomMaskGeometry::ColorRange {rgb,tolerance,feather,density,..}=>{r[0]=4.0;r[3..6].copy_from_slice(rgb);r[7]=*tolerance;r[8]=*feather;r[9]=*density;}
-                    CustomMaskGeometry::Semantic {mask,semantic}=>{r[0]=5.0;r[3]=f32::from(*mask);r[4]=f32::from(*semantic);r[9]=1.0;}
-                    CustomMaskGeometry::InvertPrevious=>{r[0]=6.0;}
+                    CustomMaskGeometry::LuminanceRange {lower,upper,feather,density}=>{r[0]=CustomMaskKindCode::LuminanceRange.as_f32();r[3]=*lower;r[4]=*upper;r[8]=*feather;r[9]=*density;}
+                    CustomMaskGeometry::ColorRange {rgb,tolerance,feather,density,..}=>{r[0]=CustomMaskKindCode::ColorRange.as_f32();r[3..6].copy_from_slice(rgb);r[7]=*tolerance;r[8]=*feather;r[9]=*density;}
+                    CustomMaskGeometry::Semantic {mask,semantic}=>{r[0]=CustomMaskKindCode::Semantic.as_f32();r[3]=f32::from(*mask);r[4]=f32::from(*semantic);r[9]=1.0;}
+                    CustomMaskGeometry::InvertPrevious=>{r[0]=CustomMaskKindCode::InvertPrevious.as_f32();}
                 }
                 records.push(r);
             }
             slots[i]=[start as f32,(records.len()-start) as f32,if slot.visible {1.0} else {0.0},if slot.invert {1.0} else {0.0},slot.amount];
         }
-        if records.is_empty() {records.push([0.0;16]);}
+        if records.is_empty() {records.push([0.0;CUSTOM_MASK_CONTROL_FLOATS]);}
         Ok(CustomMaskControls {records,slots})
     }
 }
-pub struct CustomMaskControls {pub records:Vec<[f32;16]>,pub slots:[[f32;5];8]}
+pub struct CustomMaskControls {pub records:Vec<[f32;CUSTOM_MASK_CONTROL_FLOATS]>,pub slots:[[f32;5];CUSTOM_MASK_SLOTS]}
 #[derive(Clone,Debug,Deserialize,PartialEq,Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct CustomMaskRequest {
@@ -169,20 +176,20 @@ pub struct CustomMaskRequest {
 }
 impl CustomMaskRequest {
     pub fn validate(&self)->ProtocolResult<()> {
-        if self.source_id==0 || self.source_revision==0 || self.mask_revision==0 || self.diagnostic_slot.is_some_and(|s|s>=8) {return Err(invalid());}
+        if self.source_id==0 || self.source_revision==0 || self.mask_revision==0 || self.diagnostic_slot.is_some_and(|s|usize::from(s)>=CUSTOM_MASK_SLOTS) {return Err(invalid());}
         if let Some(transform)=&self.diagnostic_transform {
             transform.validate()?;
-            if self.diagnostic_slot.is_none() || transform.output_width>1024 || transform.output_height>1024 {return Err(invalid());}
+            if self.diagnostic_slot.is_none() || transform.output_width>CUSTOM_MASK_PROXY_EDGE || transform.output_height>CUSTOM_MASK_PROXY_EDGE {return Err(invalid());}
         }
         self.document.validate_source(self.source_width,self.source_height)
     }
     pub fn proxy_extent(&self)->RenderExtent {
         let long=self.source_width.max(self.source_height).max(1);
-        let scale=|v:u32| ((u64::from(v)*1024+u64::from(long)/2)/u64::from(long)).max(1) as u32;
-        if long<=1024 {RenderExtent::unchecked(self.source_width,self.source_height)} else {RenderExtent::unchecked(scale(self.source_width),scale(self.source_height))}
+        let scale=|v:u32| ((u64::from(v)*u64::from(CUSTOM_MASK_PROXY_EDGE)+u64::from(long)/2)/u64::from(long)).max(1) as u32;
+        if long<=CUSTOM_MASK_PROXY_EDGE {RenderExtent::unchecked(self.source_width,self.source_height)} else {RenderExtent::unchecked(scale(self.source_width),scale(self.source_height))}
     }
     pub fn bank_descriptor(&self)->ProtocolResult<MappingDescriptor> {
-        self.validate()?;let e=self.proxy_extent();MappingDescriptor::tight(MappingRole::Sidecar,ElementType::U8,e.width,e.height,8,self.source_id,self.mask_revision)
+        self.validate()?;let e=self.proxy_extent();MappingDescriptor::tight(MappingRole::Sidecar,ElementType::U8,e.width,e.height,CUSTOM_MASK_SLOTS as u16,self.source_id,self.mask_revision)
     }
     pub fn overlay_descriptor(&self)->ProtocolResult<Option<MappingDescriptor>> {
         self.validate()?;let e=self.proxy_extent();

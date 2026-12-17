@@ -7,12 +7,14 @@ use pm_render_contract::{
     LOCAL_ADJUSTMENT_VALUE_COUNT as CONTROLS,
 };
 use pm_sdk::{
-    AnalysisSummary, Backend, ModelCatalogSnapshot, PipelineCacheSlotKind, SdkConfig, Session,
+    all_stage_capabilities, AnalysisSummary, Backend, ModelCatalogSnapshot, PipelineCacheSlotKind,
+    RetouchStageCapability, SdkConfig, Session,
 };
 use std::{
-    collections::BTreeMap,
-    env,
+    collections::{BTreeMap, BTreeSet},
+    env, fs,
     path::{Path, PathBuf},
+    sync::OnceLock,
 };
 
 fn path(name: &str) -> Option<PathBuf> {
@@ -72,22 +74,72 @@ pub enum Availability {
 
 pub type BeautyAvailability = BTreeMap<&'static str, Availability>;
 
-fn verify(snapshot: &ModelCatalogSnapshot, dir: &Path, key: &str) -> Result<()> {
-    snapshot
-        .verified_retouch_binding(dir, key)
-        .map_err(anyhow::Error::msg)?;
+fn stage_capabilities() -> &'static BTreeMap<&'static str, RetouchStageCapability> {
+    static CAPABILITIES: OnceLock<BTreeMap<&'static str, RetouchStageCapability>> = OnceLock::new();
+    CAPABILITIES.get_or_init(|| {
+        let mut map = BTreeMap::new();
+        for cap in all_stage_capabilities() {
+            map.entry(cap.preset_key)
+                .and_modify(|existing: &mut RetouchStageCapability| {
+                    existing.allow_gpu_fallback |= cap.allow_gpu_fallback;
+                    existing.requires_face |= cap.requires_face;
+                })
+                .or_insert(cap);
+        }
+        map
+    })
+}
+
+fn allows_gpu_fallback(effect: beauty::Effect) -> bool {
+    stage_capabilities()
+        .get(effect.key)
+        .map_or(effect.fallback_gpu, |cap| cap.allow_gpu_fallback)
+}
+
+fn uses_gpu_fallback(snapshot: &ModelCatalogSnapshot, effect: beauty::Effect) -> bool {
+    allows_gpu_fallback(effect) && !snapshot.has_retouch_release(effect.key)
+}
+
+fn check_non_empty_file(path: &Path, rel: &str) -> Result<()> {
+    let meta = fs::metadata(path).with_context(|| format!("无法读取模型 {rel}"))?;
+    ensure!(
+        meta.is_file() && meta.len() > 0,
+        "模型文件为空或不是普通文件：{rel}"
+    );
     Ok(())
 }
 
-/// Hashing the initial release set belongs on a worker, never in the egui paint loop.
+fn verify_contained_retouch_file(dir: &Path, key: &str) -> Result<()> {
+    let rel = format!("retouch/{key}.onnx");
+    let root = dir
+        .canonicalize()
+        .with_context(|| format!("模型目录不可用 {}", dir.display()))?;
+    let candidate = root.join(&rel);
+    let actual = candidate
+        .canonicalize()
+        .with_context(|| format!("缺少模型 {rel}"))?;
+    ensure!(actual.starts_with(&root), "非法精修模型路径：{rel}");
+    check_non_empty_file(&actual, &rel)
+}
+
+fn verify(snapshot: &ModelCatalogSnapshot, dir: &Path, key: &str) -> Result<()> {
+    let rel = format!("retouch/{key}.onnx");
+    if let Ok(binding) = snapshot.verified_retouch_binding(dir, key) {
+        return check_non_empty_file(&binding.path, &rel);
+    }
+    verify_contained_retouch_file(dir, key)
+}
+
+/// Probing retouch model files belongs on a worker, never in the egui paint loop.
 pub fn beauty_availability(dir: Option<&Path>) -> BeautyAvailability {
     let catalog = ModelCatalogSnapshot::capture_runtime();
-    let mut seen = std::collections::BTreeSet::new();
+    let mut seen = BTreeSet::new();
     beauty::effects()
         .filter(|effect| seen.insert(effect.key))
         .map(|effect| {
             let key = effect.key;
             let state = match (&catalog, dir) {
+                (Ok(snapshot), _) if uses_gpu_fallback(snapshot, effect) => Availability::Available,
                 (_, None) => Availability::Missing,
                 (Err(error), _) => Availability::Unreviewed(format!("{error:#}")),
                 (Ok(snapshot), Some(dir)) => match verify(snapshot, dir, key) {
@@ -109,15 +161,15 @@ pub fn beauty_availability(dir: Option<&Path>) -> BeautyAvailability {
         .collect()
 }
 
-/// Validate the requested fields before SDK parameter routing, including warm cache hits.
+/// Validate active retouch models with fast file-presence checks before SDK parameter routing.
 pub fn verify_beauty(
     catalog: &ModelCatalogSnapshot,
     dir: Option<&Path>,
     effects: impl IntoIterator<Item = beauty::Effect>,
 ) -> Result<()> {
-    let mut seen = std::collections::BTreeSet::new();
+    let mut seen = BTreeSet::new();
     for effect in effects {
-        if !seen.insert(effect.key) {
+        if !seen.insert(effect.key) || uses_gpu_fallback(catalog, effect) {
             continue;
         }
         let dir = dir.with_context(|| {

@@ -457,10 +457,10 @@ impl<'a> StageCache<'a> {
     > {
         let request = &frame.request;
         let i = stage.index();
-        let key = feature_delta_key(
+        let key = feature_delta_key_sub(
             frame.geom_key,
             request.strengths,
-            frame.sub.wocan_keep,
+            frame.sub,
             i,
             StageQuality::Exact,
         );
@@ -593,10 +593,10 @@ impl<'a> StageCache<'a> {
                 || matches!(frame.request.view, View::Preview | View::Comparison)
             {
                 self.session.retouch.insert_feature_delta(
-                    feature_delta_key(
+                    feature_delta_key_sub(
                         frame.geom_key,
                         frame.request.strengths,
-                        frame.sub.wocan_keep,
+                        frame.sub,
                         stage.index(),
                         StageQuality::for_request(frame.request.interactive),
                     ),
@@ -641,10 +641,10 @@ impl<'a> StageCache<'a> {
         stage: &StageExchange,
         input: &input::StageInput<'_>,
     ) -> (FeatureDeltaKey, Vec<features::CachedFeatureDelta512>) {
-        let mut key = feature_delta_key(
+        let mut key = feature_delta_key_sub(
             frame.geom_key,
             frame.request.strengths,
-            frame.sub.wocan_keep,
+            frame.sub,
             stage.index(),
             StageQuality::for_request(frame.request.interactive),
         );

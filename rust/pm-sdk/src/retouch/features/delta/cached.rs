@@ -264,6 +264,45 @@ pub(in crate::retouch) fn sparse_deltas_from_cached(
                     }
                 });
         } else {
+            let clip_rect_pre = [cl - reg_x0, ct - reg_y0, cr - reg_x0, cb - reg_y0];
+            let target_gate_clip: Option<Vec<u8>> = if matches!(
+                roi.mode,
+                MaskMode::EyelidCrease | MaskMode::BodySkinFillInkHoles
+            ) {
+                let mut g = vec![1u8; cw * ch];
+                let ox = (clip_rect_pre[0] + origin[0]) as f64;
+                let oy = (clip_rect_pre[1] + origin[1]) as f64;
+                g.par_chunks_exact_mut(cw).enumerate().for_each(|(dy, row)| {
+                    let gy = oy + dy as f64;
+                    for (dx, dst) in row.iter_mut().enumerate() {
+                        let gx = ox + dx as f64;
+                        let pt = context.semantic_point(gx, gy);
+                        let allow = match roi.mode {
+                            MaskMode::EyelidCrease => {
+                                !(pt.mask(roi.slot, 15) > 0.18
+                                    || pt.mask(roi.slot, 16) > 0.12
+                                    || pt.mask(roi.slot, 6) > 0.45
+                                    || pt.mask(roi.slot, 3) < 0.15)
+                            }
+                            MaskMode::BodySkinFillInkHoles => {
+                                let hard_excl = pt
+                                    .mask(roi.slot, 1)
+                                    .max(pt.mask(roi.slot, 5))
+                                    .max(pt.mask(roi.slot, 12));
+                                let bg_excl = (1.0 - pt.mask(roi.slot, 0).max(pt.mask(roi.slot, 4)))
+                                    .clamp(0.0, 1.0);
+                                !(hard_excl >= 0.25
+                                    || (bg_excl >= 0.50 && pt.mask(roi.slot, 4) < 0.15))
+                            }
+                            _ => true,
+                        };
+                        *dst = u8::from(allow);
+                    }
+                });
+                Some(g)
+            } else {
+                None
+            };
             upsample_standard_patch(
                 &UpsampleStdParams {
                     stage_id,
@@ -280,7 +319,7 @@ pub(in crate::retouch) fn sparse_deltas_from_cached(
                     is_qsf_multi,
                     mask_px,
                     delta_512,
-                    gate_roi: None,
+                    gate_roi: target_gate_clip.as_deref(),
                     x0s: &x0s,
                     x1s: &x1s,
                     xts: &xts,
@@ -301,6 +340,15 @@ pub(in crate::retouch) fn sparse_deltas_from_cached(
                 &mut safety,
             );
             body_mask_clip = Some(safety);
+        } else if stage_id == StageId::Yjfg {
+            crate::retouch::refiners::face_eyes::apply_yjfg_target_pupil_gate(
+                context,
+                roi,
+                clip_rect,
+                &cache.base.rgba,
+                cache.base.width,
+                &mut delta_clip,
+            );
         }
         patch_meta.push(PatchOverlapMeta {
             rect: clip_rect,

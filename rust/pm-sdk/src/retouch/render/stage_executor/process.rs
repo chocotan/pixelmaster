@@ -231,11 +231,26 @@ fn process_once(
     };
     if let (Some(acquired), Some(model)) = (acquired.as_ref(), loaded.as_deref().and_then(Option::as_ref)) {
         if ort_ms > 0.0 {
-            // ORT is loaded lazily by the adapter. Revalidate the release after the
-            // first actual load as well as around construction of the pool slot.
-            let dir = frame.request.dir.context("retouch models directory unavailable")?;
-            pm_ai::model_paths::ModelCatalogSnapshot::capture_runtime()?
-                .verified_retouch_binding(dir, model.preset().key()).map_err(anyhow::Error::msg)?;
+            // ORT is loaded lazily by the adapter. Revalidate the FileStamp identity after
+            // inference without re-hashing whole model files from disk.
+            let post_digests = session
+                .cache_hub
+                .model_digests(model.model_path())
+                .with_context(|| {
+                    format!(
+                        "pinned retouch model '{}' unavailable after inference",
+                        model.preset().key()
+                    )
+                })?;
+            anyhow::ensure!(
+                post_digests
+                    == (
+                        acquired.key.actual_model_sha256,
+                        acquired.key.external_weights_sha256,
+                    ),
+                "pinned retouch model '{}' changed during inference",
+                model.preset().key()
+            );
             runtime.calibrate(generation, &acquired.key, model, arena_before);
         }
     }

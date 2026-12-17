@@ -54,7 +54,12 @@ struct PatchOverlapMeta {
 fn endpoint_alpha(stage: StageId, mask: f32) -> f32 {
     if matches!(
         stage,
-        StageId::Qhq | StageId::Qhz | StageId::TattooRemove | StageId::Hyq | StageId::Qyd
+        StageId::Qhq
+            | StageId::Qhz
+            | StageId::TattooRemove
+            | StageId::Hyq
+            | StageId::Qyd
+            | StageId::EyelidGen
     ) {
         if mask > 0.0 {
             1.0
@@ -210,13 +215,12 @@ pub(in crate::retouch) fn wrinkle_stage_prefix_hash(geom_key: &str, expected_up:
 
 #[inline]
 pub(in crate::retouch) fn wrinkle_roi_key(prefix: u64, roi_idx: usize) -> u64 {
-    let mut x = prefix
-        ^ ((roi_idx as u64)
-            .wrapping_add(1)
-            .wrapping_mul(0x9E37_79B9_7F4A_7C15));
-    x = (x ^ (x >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-    x = (x ^ (x >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
-    x ^ (x >> 31)
+    pm_render_contract::math::splitmix64(
+        prefix
+            ^ ((roi_idx as u64)
+                .wrapping_add(1)
+                .wrapping_mul(0x9E37_79B9_7F4A_7C15)),
+    )
 }
 
 /// True when a `RoiPatch` stage can skip CPU full-ROI upsampling and composite directly
@@ -229,7 +233,7 @@ pub(in crate::retouch) fn can_use_gpu512_for_stage(
     ch: u32,
     miss_in_region: bool,
 ) -> bool {
-    if StageId::from_index(stage).is_none() || is_tiled_stage(stage) {
+    if !StageId::from_index(stage).is_some_and(StageId::gpu512_eligible) {
         return false;
     }
     let rx0 = origin[0];

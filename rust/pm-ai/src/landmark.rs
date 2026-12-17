@@ -2,17 +2,23 @@
 //! Pipeline: 1.5x SCRFD bbox crop -> 192x192 raw RGB -> ONNX ->
 //! 106x2 in [-1,1] -> source pixels. The shipped graph normalizes RGB internally.
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use ndarray::Array4;
 use ort::session::Session;
 
+use crate::anatomy::{lm106, lm194};
+
 const SIZE: u32 = 192;
 const EXT52_SIZE: u32 = 128;
+const STAGE1_BBOX_SCALE: f32 = 1.48;
+const STAGE1_MIN_BASE_SIDE: f32 = 8.0;
+const LM106_BBOX_SCALE: f32 = 1.5;
+const POSE_EULER_CLAMP_DEG: f32 = 90.0;
 const IMAGENET_MEAN: [f32; 3] = [0.485, 0.456, 0.406];
 const IMAGENET_STD: [f32; 3] = [0.229, 0.224, 0.225];
 
 /// Exact 33-point jawline contour template in `128x128` normalized coordinates.
-const EXT_TARGET_33: [[f64; 2]; 33] = [
+const EXT_TARGET_33: [[f64; 2]; lm194::JAW_CONTOUR_COUNT] = [
     [34.023041, 65.647354],
     [34.208061, 69.642899],
     [34.305069, 73.635300],
@@ -48,10 +54,10 @@ const EXT_TARGET_33: [[f64; 2]; 33] = [
     [93.976898, 65.647331],
 ];
 
-// InsightFace2D106 topology, also documented by DeepFaceLive's 106-to-68 mapping.
-pub(crate) const LEFT_EYE: std::ops::Range<usize> = 33..43;
-pub(crate) const MOUTH: std::ops::Range<usize> = 52..72;
-pub(crate) const RIGHT_EYE: std::ops::Range<usize> = 87..97;
+// InsightFace2D106 topology, re-exported from `crate::anatomy::lm106`.
+pub(crate) const LEFT_EYE: std::ops::Range<usize> = lm106::LEFT_EYE;
+pub(crate) const MOUTH: std::ops::Range<usize> = lm106::MOUTH;
+pub(crate) const RIGHT_EYE: std::ops::Range<usize> = lm106::RIGHT_EYE;
 
 /// Similarity transform params: dst = w * src + t, w = a + bi (complex).
 pub(crate) struct Sim {
@@ -105,12 +111,12 @@ impl Landmark106 {
                     .try_extract_tensor::<f32>()
                     .map_err(|e| anyhow::anyhow!("{e:?}"))?;
                 anyhow::ensure!(
-                    data.len() == 212 && data.iter().all(|value| value.is_finite()),
+                    data.len() == lm106::FLAT_FLOATS && data.iter().all(|value| value.is_finite()),
                     "unexpected landmark output {}",
                     data.len()
                 );
-                let mut out = Vec::with_capacity(106);
-                for i in 0..106 {
+                let mut out = Vec::with_capacity(lm106::COUNT);
+                for i in 0..lm106::COUNT {
                     let lx = (data[i * 2] + 1.0) * (SIZE as f32 / 2.0);
                     let ly = (data[i * 2 + 1] + 1.0) * (SIZE as f32 / 2.0);
                     out.push(m.inv([lx, ly]));
@@ -162,21 +168,21 @@ impl Landmark194 {
             |out1| {
                 let coords142 = extract_f32_vec(out1, "landmarks_142", 0)?;
                 anyhow::ensure!(
-                    coords142.len() == 284 && coords142.iter().all(|v| v.is_finite()),
+                    coords142.len() == lm194::FLAT_142 && coords142.iter().all(|v| v.is_finite()),
                     "unexpected landmarks_142 len {}",
                     coords142.len()
                 );
 
                 let vis_raw = extract_f32_vec(out1, "visibility_142", 1)?;
                 anyhow::ensure!(
-                    vis_raw.len() == 142 && vis_raw.iter().all(|v| v.is_finite()),
+                    vis_raw.len() == lm194::BASE_142 && vis_raw.iter().all(|v| v.is_finite()),
                     "unexpected visibility_142 len {}",
                     vis_raw.len()
                 );
 
                 let pose_raw = extract_f32_vec(out1, "pose_euler", 2)?;
                 anyhow::ensure!(
-                    pose_raw.len() == 3 && pose_raw.iter().all(|v| v.is_finite()),
+                    pose_raw.len() == lm194::POSE_EULER_LEN && pose_raw.iter().all(|v| v.is_finite()),
                     "unexpected pose_euler len {}",
                     pose_raw.len()
                 );
@@ -184,20 +190,20 @@ impl Landmark194 {
             },
         )?;
 
-        let mut pts142 = Vec::with_capacity(142);
-        for i in 0..142 {
+        let mut pts142 = Vec::with_capacity(lm194::BASE_142);
+        for i in 0..lm194::BASE_142 {
             let lx = coords142[i * 2] * SIZE as f32;
             let ly = coords142[i * 2 + 1] * SIZE as f32;
             pts142.push(sim1.inv([lx, ly]));
         }
         let visibility_142: Vec<f32> = vis_raw.iter().map(|v| v.clamp(0.0, 1.0)).collect();
         let pose_euler = [
-            pose_raw[0].clamp(-90.0, 90.0),
-            pose_raw[1].clamp(-90.0, 90.0),
-            pose_raw[2].clamp(-90.0, 90.0),
+            pose_raw[0].clamp(-POSE_EULER_CLAMP_DEG, POSE_EULER_CLAMP_DEG),
+            pose_raw[1].clamp(-POSE_EULER_CLAMP_DEG, POSE_EULER_CLAMP_DEG),
+            pose_raw[2].clamp(-POSE_EULER_CLAMP_DEG, POSE_EULER_CLAMP_DEG),
         ];
 
-        let sim2 = fit_umeyama_33(&pts142[109..142])
+        let sim2 = fit_umeyama_33(&pts142[lm194::JAW])
             .context("degenerate 33-point contour for Umeyama ext52 stage")?;
         let x2 = sample_bilinear_rgb(img, EXT52_SIZE, |ox, oy| sim2.inv([ox, oy]), true);
         let val2 = ort::value::Value::from_array(x2).map_err(|e| anyhow::anyhow!("{e:?}"))?;
@@ -208,7 +214,7 @@ impl Landmark194 {
             |out2| {
                 let ext_raw = extract_f32_vec(out2, "landmarks_ext52", 0)?;
                 anyhow::ensure!(
-                    ext_raw.len() == 104 && ext_raw.iter().all(|v| v.is_finite()),
+                    ext_raw.len() == lm194::FLAT_52 && ext_raw.iter().all(|v| v.is_finite()),
                     "unexpected landmarks_ext52 len {}",
                     ext_raw.len()
                 );
@@ -216,9 +222,9 @@ impl Landmark194 {
             },
         )?;
 
-        let mut landmarks_194 = Vec::with_capacity(194);
+        let mut landmarks_194 = Vec::with_capacity(lm194::TOTAL);
         landmarks_194.extend_from_slice(&pts142);
-        for i in 0..52 {
+        for i in 0..lm194::EXTRA_52 {
             landmarks_194.push(sim2.inv([ext_raw[i * 2], ext_raw[i * 2 + 1]]));
         }
 
@@ -273,7 +279,7 @@ impl UmeyamaSim {
 }
 
 fn fit_umeyama_33(src33: &[[f32; 2]]) -> Option<UmeyamaSim> {
-    if src33.len() != 33 || src33.iter().flatten().any(|v| !v.is_finite()) {
+    if src33.len() != lm194::JAW_CONTOUR_COUNT || src33.iter().flatten().any(|v| !v.is_finite()) {
         return None;
     }
     let mut pmx = 0.0f64;
@@ -286,10 +292,11 @@ fn fit_umeyama_33(src33: &[[f32; 2]]) -> Option<UmeyamaSim> {
         qmx += q[0];
         qmy += q[1];
     }
-    pmx /= 33.0;
-    pmy /= 33.0;
-    qmx /= 33.0;
-    qmy /= 33.0;
+    let count = lm194::JAW_CONTOUR_COUNT as f64;
+    pmx /= count;
+    pmy /= count;
+    qmx /= count;
+    qmy /= count;
 
     let mut var = 0.0f64;
     let mut num_a = 0.0f64;
@@ -373,7 +380,7 @@ fn prepare_stage1_input(img: &image::RgbImage, bbox: &[f32; 4]) -> Result<(Array
     let bh = bbox[3] - bbox[1];
     let cx = (bbox[0] + bbox[2]) * 0.5;
     let cy = (bbox[1] + bbox[3]) * 0.5;
-    let base_side = (bw.max(bh) * 1.48).max(8.0);
+    let base_side = (bw.max(bh) * STAGE1_BBOX_SCALE).max(STAGE1_MIN_BASE_SIDE);
     let scale = SIZE as f32 / base_side;
     let m = Sim {
         a: scale,
@@ -390,7 +397,7 @@ mod executor;
 fn prepare_input(img: &image::RgbImage, bbox: &[f32; 4]) -> Result<(Array4<f32>, Sim)> {
     anyhow::ensure!(img.width() > 0 && img.height() > 0 && bbox.iter().all(|v| v.is_finite())
         && bbox[2] > bbox[0] && bbox[3] > bbox[1], "invalid landmark image or face box");
-    let scale = SIZE as f32 / ((bbox[2] - bbox[0]).max(bbox[3] - bbox[1]) * 1.5);
+    let scale = SIZE as f32 / ((bbox[2] - bbox[0]).max(bbox[3] - bbox[1]) * LM106_BBOX_SCALE);
     let m = Sim { a: scale, b: 0.0,
         tx: SIZE as f32 * 0.5 - (bbox[0] + bbox[2]) * 0.5 * scale,
         ty: SIZE as f32 * 0.5 - (bbox[1] + bbox[3]) * 0.5 * scale };
@@ -453,5 +460,3 @@ mod tests {
         }
     }
 }
-
-use anyhow::Context;
