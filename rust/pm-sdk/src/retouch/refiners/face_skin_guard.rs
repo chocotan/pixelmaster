@@ -321,8 +321,22 @@ fn compute_paint_guard_grid(
         pink_gate[i] = smoothstep(3.0, 8.0, ps)
             * smoothstep(42.0, 34.0, hue)
             * smoothstep(5.0, 11.0, hc);
-        vivid_cand[i] = smoothstep(20.0, 30.0, d_ab[i]);
-        vivid_gate[i] = smoothstep(10.0, 18.0, d_ab[i]);
+        let mut vc = smoothstep(20.0, 30.0, d_ab[i]);
+        let mut vg = smoothstep(10.0, 18.0, d_ab[i]);
+        if include_specular_dark {
+            // Directional warm golden/tungsten lighting raises both L* and C* on the lit
+            // cheek while staying inside the natural warm-skin hue band [24°, 62°].
+            // Suppress false vivid_seed firing on bright sunlit skin while preserving
+            // pink blush (`pink_seed`), alien hues (`nsh_seed`), crimson paint (<24°),
+            // and darker chromatic pigment (`dark_colored`).
+            let warm_skin_hue = smoothstep(22.0, 28.0, hue) * smoothstep(64.0, 58.0, hue);
+            let lit_skin = smoothstep(4.0, 12.0, l_arr[i] - l0);
+            let warm_lit_keep = 1.0 - warm_skin_hue * lit_skin;
+            vc *= warm_lit_keep;
+            vg *= 0.25 + 0.75 * warm_lit_keep;
+        }
+        vivid_cand[i] = vc;
+        vivid_gate[i] = vg;
     }
 
     // Morphological erosion (`r ≈ 0.85%` of ROI) destroys isolated pimples & dense acne dots

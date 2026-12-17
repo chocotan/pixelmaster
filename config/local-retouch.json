@@ -75,12 +75,12 @@
     },
     "flw": {
       "model": {
-        "bytes": 8820884,
-        "sha256": "5edf3fdffef4ec449470bc9d163d8ea4d0391652ea1d690176fa97f14d6616d4"
+        "bytes": 17531701,
+        "sha256": "ac7becf004cacd3d2bb8e1dea423245709b37467b1316edd09f1d8d06c7dab12"
       },
       "report": {
-        "bytes": 2295,
-        "sha256": "7a8da8ec441fc4958d055f29724e5896525e24709d2fda897e33296b9b13f925"
+        "bytes": 1225,
+        "sha256": "33a85926ce0a231cd079ec5786c7abf280e6d378df8dda50553c68a07fcc9ed4"
       }
     },
     "yzw": {

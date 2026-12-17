@@ -223,13 +223,13 @@
         "required": false,
         "source": {
           "project": "PixelMaster Retouch",
-          "revision": "v3-809683bf73cb27c9",
+          "revision": "v5b-d3d22ef76bf8299b",
           "url": "repo:ml/exports/retouch/qyg.onnx",
           "upstream": "repo:ml/models/qyg/README.md"
         },
         "artifact": {
-          "bytes": 8820884,
-          "sha256": "809683bf73cb27c91b4ca34cf43870ae7e3711323263055c65f796cd465134b1"
+          "bytes": 8843733,
+          "sha256": "d3d22ef76bf8299b5a2b00ef31ff76372b0c036a87e996c483abe5668be13cc4"
         },
         "compliance": {
           "codeLicense": "GPL-3.0-or-later (PixelMaster source)",
@@ -247,8 +247,8 @@
       },
       "reportFilename": "qyg.onnx.export.json",
       "report": {
-        "bytes": 1199,
-        "sha256": "95adb53284722dd088247ff4d4157db9e589df5a57b23b2111d861320407b4f6"
+        "bytes": 1194,
+        "sha256": "345a2ee286648096a960f13597a68a28de59a666eaa607fd4c5e3805678cd26b"
       }
     },
     "hyq": {
