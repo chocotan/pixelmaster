@@ -183,8 +183,9 @@ impl HeadRollBelt {
     }
 }
 
-/// Rasterize strict landmark-based exclusion zones for `quzhi` (nostrils, septum, radix,
-/// eyes + lashes, eyebrows, and mouth/lips) so dark anatomical features are never erased.
+/// Rasterize tight organ-core landmark exclusion zones for `quzhi` (nostrils, septum, radix,
+/// eye core + lashes, brow core, and lip interior) so dark anatomical features are never erased
+/// while genuine near-eye tear moles and lip-corner moles remain editable.
 pub(crate) fn rasterize_strict_mole_landmark_protection(lm: &[[f32; 2]], edge: usize) -> Vec<f32> {
     let mut prot = vec![0.0f32; edge * edge];
     if lm.len() != 106 {
@@ -194,7 +195,7 @@ pub(crate) fn rasterize_strict_mole_landmark_protection(lm: &[[f32; 2]], edge: u
     let nl = [(lm[78][0] + lm[79][0]) * 0.5, (lm[78][1] + lm[79][1]) * 0.5];
     let nr = [(lm[84][0] + lm[85][0]) * 0.5, (lm[84][1] + lm[85][1]) * 0.5];
     let ns = lm[80];
-    let n_rx = (nose_w * 0.30).max(5.0);
+    let n_rx = (nose_w * 0.28).max(5.0);
     let n_ry = (nose_w * 0.22).max(4.0);
     fill_smooth_ellipse(&mut prot, edge, nl[0], nl[1], n_rx, n_ry, 1.0);
     fill_smooth_ellipse(&mut prot, edge, nr[0], nr[1], n_rx, n_ry, 1.0);
@@ -204,22 +205,22 @@ pub(crate) fn rasterize_strict_mole_landmark_protection(lm: &[[f32; 2]], edge: u
         edge,
         lm[72][0],
         lm[72][1],
-        (nose_w * 0.22).max(4.0),
-        (nose_w * 0.22).max(4.0),
+        (nose_w * 0.20).max(4.0),
+        (nose_w * 0.20).max(4.0),
         1.0,
     );
 
     let groups: [(&[usize], f32, f32); 5] = [
-        (&[33, 34, 35, 36, 37, 38, 39, 40, 41, 42], 1.32, 1.55),
-        (&[87, 88, 89, 90, 91, 92, 93, 94, 95, 96], 1.32, 1.55),
-        (&[43, 44, 45, 46, 47, 48, 49, 50, 51], 1.24, 1.55),
-        (&[97, 98, 99, 100, 101, 102, 103, 104, 105], 1.24, 1.55),
+        (&[33, 34, 35, 36, 37, 38, 39, 40, 41, 42], 1.08, 1.25),
+        (&[87, 88, 89, 90, 91, 92, 93, 94, 95, 96], 1.08, 1.25),
+        (&[43, 44, 45, 46, 47, 48, 49, 50, 51], 1.05, 1.15),
+        (&[97, 98, 99, 100, 101, 102, 103, 104, 105], 1.05, 1.15),
         (
             &[
                 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62, 63, 64, 65, 66, 67, 68, 69, 70, 71,
             ],
-            1.18,
-            1.28,
+            1.04,
+            1.08,
         ),
     ];
     for (idxs, sx, sy) in groups {

@@ -39,13 +39,13 @@ pub(super) fn high_res_stage_detail<'a>(
     })
 }
 
-/// Extract all active super-resolved face ROI delta batches (`Blemish` 1024px, `Qyg` 512px) in `EXEC_ORDER`.
+/// Extract all active super-resolved face ROI delta batches (`Blemish` 1024px, `Quzhi` 768px, `Qyg` 512px) in `EXEC_ORDER`.
 pub(super) fn high_res_roi_details<'a>(
     cache: &'a Cache,
     strengths: &[f32; COUNT],
 ) -> Vec<HighResRoiDetail<'a>> {
     let mut details = Vec::new();
-    for stage_id in [StageId::Blemish, StageId::Qyg] {
+    for stage_id in [StageId::Blemish, StageId::Quzhi, StageId::Qyg] {
         if let Some(detail) = high_res_stage_detail(cache, stage_id, strengths) {
             details.push(detail);
         }

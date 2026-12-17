@@ -57,7 +57,7 @@ impl MaskMode {
     pub(in crate::retouch) const fn encode_parts(self) -> (u8, u64) {
         match self {
             Self::Standard => (0, 0),
-            Self::StrictMole => (1, 0),
+            Self::StrictMole => (1, 1),
             Self::IncludeLips => (2, 0),
             Self::TeethDilated => (3, 0),
             Self::HairDilated(r) => (4, r as u64),

@@ -142,12 +142,12 @@ pub(super) fn process_stage(
 fn supports_native_hd_roi(stage_id: StageId) -> bool {
     matches!(
         stage_id,
-        StageId::Blemish | StageId::BlemishMultiHead | StageId::Qyg
+        StageId::Blemish | StageId::BlemishMultiHead | StageId::Quzhi | StageId::Qyg
     )
 }
 
 /// Populate native full-resolution L1 RGB crops into `cache.native_hd_roi_inputs` for
-/// super-resolved face ROI stages (`Blemish` 1024px, `Qyg` 512px, `BlemishMultiHead` 512px)
+/// super-resolved face ROI stages (`Blemish` 1024px, `Quzhi` 768px, `Qyg` 512px, `BlemishMultiHead` 512px)
 /// when `cache.base` is a downscaled preview canvas (`PREVIEW_EDGE`).
 fn populate_native_hd_roi_inputs(
     session: &mut Session,

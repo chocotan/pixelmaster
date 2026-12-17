@@ -217,16 +217,19 @@ fn compose_hd_running_roi(
             }
         }
     });
-    if stage != StageId::Blemish.index() {
-        if let Some(blemish_hd) =
-            crate::retouch::gpu_compose::high_res_stage_detail(cache, StageId::Blemish, strengths)
+    for earlier_hd in [StageId::Blemish, StageId::Quzhi] {
+        if stage == earlier_hd.index() {
+            break;
+        }
+        if let Some(hd_detail) =
+            crate::retouch::gpu_compose::high_res_stage_detail(cache, earlier_hd, strengths)
         {
             crate::retouch::gpu_compose::add_hd_roi_hf_into_patch(
                 &mut pixels,
                 edge,
                 rect,
                 cache.origin,
-                blemish_hd,
+                hd_detail,
             );
         }
     }
@@ -463,12 +466,12 @@ pub(super) fn build_roi_mask_with_gate(
     let morphology_started = std::time::Instant::now();
     let mask_grid = match roi.mode {
         MaskMode::StrictMole => {
-            let prot_dil = dilate_blur_2d(&raw_prot, edge, 9, 4);
+            let prot_dil = dilate_blur_2d(&raw_prot, edge, 4, 2);
             let lm_prot = face_landmarks_in_roi(context, roi, rect, edge)
                 .map(|lm| rasterize_strict_mole_landmark_protection(&lm, edge));
             let mut out = Vec::with_capacity(edge * edge);
             for i in 0..edge * edge {
-                let p_seg = (prot_dil[i] * 2.0).clamp(0.0, 1.0);
+                let p_seg = (prot_dil[i] * 1.50).clamp(0.0, 1.0);
                 let p_lm = lm_prot.as_ref().map_or(0.0, |v| v[i]);
                 let p = p_seg.max(p_lm);
                 let v = (raw_skin[i] * (1.0 - p)).clamp(0.0, 1.0);

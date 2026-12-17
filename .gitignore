@@ -35,6 +35,7 @@ tests/visual-artifacts/
 !/ml/train/
 /ml/train/*
 !/ml/train/train_retouch_v2.py
+!/ml/train/train_quzhi_gated.py
 !/ml/train/train_retouch_candidate.py
 !/ml/train/retouch_objective.py
 !/ml/train/retouch_endpoint_metrics.py
