@@ -23,7 +23,7 @@
   <a href="#模型训练与架构">模型训练与架构</a>
 </p>
 
-> 原生桌面工作台现已晋升为仓库根目录主程序，采用 **Rust + egui + winit + wgpu** 在进程内直接调用图像处理与 AI 推理引擎。历史 Electron 工作区、N-API、命令行与旧版 SDK 绑定归档于 [electron-old](electron-old/README.md)，不参与原生构建。
+> BUG太多，仍然在修BUG中
 
 ---
 
