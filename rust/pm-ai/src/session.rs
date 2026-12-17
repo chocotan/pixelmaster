@@ -134,11 +134,19 @@ fn resolve_ort_dylib() -> PathBuf {
         .map(std::path::PathBuf::from)
         .or_else(|| {
             let exe = std::env::current_exe().ok()?;
-            let directory = exe.parent()?.join("onnxruntime-gpu/lib");
-            [LIBRARY, "libonnxruntime.so.1.29.0"]
-                .into_iter()
-                .map(|name| directory.join(name))
-                .find(|path| path.is_file())
+            let parent = exe.parent()?;
+            let dirs = [
+                parent.join("models/onnxruntime-gpu/lib"),
+                parent.join("onnxruntime-gpu/lib"),
+                parent.to_path_buf(),
+            ];
+            let names = [LIBRARY, "libonnxruntime.so.1.32.0", "libonnxruntime.so.1.29.0"];
+            dirs.into_iter().find_map(|directory| {
+                names
+                    .into_iter()
+                    .map(|name| directory.join(name))
+                    .find(|path| path.is_file())
+            })
         })
         .unwrap_or_else(|| LIBRARY.into());
     std::fs::canonicalize(&path).unwrap_or(path)

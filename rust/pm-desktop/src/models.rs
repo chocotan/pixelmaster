@@ -23,22 +23,47 @@ fn path(name: &str) -> Option<PathBuf> {
         .map(PathBuf::from)
 }
 
-fn retouch_dir(bundled: &Path) -> Option<PathBuf> {
+fn exe_dir() -> Option<PathBuf> {
+    env::current_exe()
+        .ok()
+        .and_then(|exe| exe.parent().map(Path::to_path_buf))
+}
+
+fn retouch_dir(exe: Option<&Path>, bundled: &Path) -> Option<PathBuf> {
     // PM_RETOUCH_MODELS points at the parent of retouch/. Never fall through a bad override.
-    let dir = path("PM_RETOUCH_MODELS").unwrap_or_else(|| {
-        if cfg!(feature = "local-retouch") {
-            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../ml/exports")
-        } else {
-            bundled.to_owned()
-        }
-    });
-    dir.join("retouch").is_dir().then_some(dir)
+    if let Some(dir) = path("PM_RETOUCH_MODELS") {
+        return dir.join("retouch").is_dir().then_some(dir);
+    }
+    let repo_exports = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../ml/exports");
+    let mut candidates: Vec<PathBuf> = Vec::with_capacity(4);
+    if let Some(exe) = exe {
+        candidates.push(exe.join("models"));
+        candidates.push(exe.join("ml/exports"));
+    }
+    candidates.push(bundled.to_owned());
+    candidates.push(repo_exports);
+    candidates
+        .into_iter()
+        .find(|dir| dir.join("retouch").is_dir())
+}
+
+fn bundled_ort_library(exe: Option<&Path>, bundled: &Path) -> Option<PathBuf> {
+    let lib_name = format!("{}onnxruntime{}", env::consts::DLL_PREFIX, env::consts::DLL_SUFFIX);
+    let mut candidates: Vec<PathBuf> = Vec::with_capacity(4);
+    if let Some(exe) = exe {
+        candidates.push(exe.join("models/onnxruntime-gpu/lib").join(&lib_name));
+        candidates.push(exe.join("onnxruntime-gpu/lib").join(&lib_name));
+        candidates.push(exe.join(&lib_name));
+    }
+    candidates.push(bundled.join("onnxruntime-gpu/lib").join(&lib_name));
+    candidates.into_iter().find(|p| p.is_file())
 }
 
 pub fn config(slot: PipelineCacheSlotKind) -> SdkConfig {
-    let bundled = env::current_exe()
-        .ok()
-        .and_then(|exe| Some(exe.parent()?.join("models")))
+    let exe = exe_dir();
+    let bundled = exe
+        .as_ref()
+        .map(|dir| dir.join("models"))
         .filter(|p| p.is_dir())
         .unwrap_or_else(|| Path::new(env!("CARGO_MANIFEST_DIR")).join("../../models"));
     let models = path("PM_MODELS").unwrap_or_else(|| bundled.clone());
@@ -47,17 +72,10 @@ pub fn config(slot: PipelineCacheSlotKind) -> SdkConfig {
             .or_else(|| path("HOME").map(|p| p.join(".cache")))
             .map(|p| p.join("pixelmaster-native/ai"))
     });
-    let ort = path("ORT_DYLIB_PATH").or_else(|| {
-        let lib = bundled.join("onnxruntime-gpu/lib").join(format!(
-            "{}onnxruntime{}",
-            env::consts::DLL_PREFIX,
-            env::consts::DLL_SUFFIX
-        ));
-        lib.is_file().then_some(lib)
-    });
+    let ort = path("ORT_DYLIB_PATH").or_else(|| bundled_ort_library(exe.as_deref(), &bundled));
     SdkConfig {
         models_dir: Some(models),
-        retouch_models_dir: retouch_dir(&bundled),
+        retouch_models_dir: retouch_dir(exe.as_deref(), &bundled),
         cache_dir: cache,
         ort_library: ort,
         backend: Backend::Auto,
@@ -96,8 +114,19 @@ fn allows_gpu_fallback(effect: beauty::Effect) -> bool {
         .map_or(effect.fallback_gpu, |cap| cap.allow_gpu_fallback)
 }
 
-fn uses_gpu_fallback(snapshot: &ModelCatalogSnapshot, effect: beauty::Effect) -> bool {
-    allows_gpu_fallback(effect) && !snapshot.has_retouch_release(effect.key)
+fn uses_gpu_fallback(
+    snapshot: &ModelCatalogSnapshot,
+    dir: Option<&Path>,
+    effect: beauty::Effect,
+) -> bool {
+    if !allows_gpu_fallback(effect) || snapshot.has_retouch_release(effect.key) {
+        return false;
+    }
+    !dir.is_some_and(|d| {
+        d.join("retouch")
+            .join(format!("{}.onnx", effect.key))
+            .is_file()
+    })
 }
 
 fn check_non_empty_file(path: &Path, rel: &str) -> Result<()> {
@@ -139,7 +168,9 @@ pub fn beauty_availability(dir: Option<&Path>) -> BeautyAvailability {
         .map(|effect| {
             let key = effect.key;
             let state = match (&catalog, dir) {
-                (Ok(snapshot), _) if uses_gpu_fallback(snapshot, effect) => Availability::Available,
+                (Ok(snapshot), _) if uses_gpu_fallback(snapshot, dir, effect) => {
+                    Availability::Available
+                }
                 (_, None) => Availability::Missing,
                 (Err(error), _) => Availability::Unreviewed(format!("{error:#}")),
                 (Ok(snapshot), Some(dir)) => match verify(snapshot, dir, key) {
@@ -169,7 +200,7 @@ pub fn verify_beauty(
 ) -> Result<()> {
     let mut seen = BTreeSet::new();
     for effect in effects {
-        if !seen.insert(effect.key) || uses_gpu_fallback(catalog, effect) {
+        if !seen.insert(effect.key) || uses_gpu_fallback(catalog, dir, effect) {
             continue;
         }
         let dir = dir.with_context(|| {

@@ -8,7 +8,7 @@
 <p align="center">
   <a href="LICENSE"><img alt="License: GPL-3.0" src="https://img.shields.io/badge/License-GPL--3.0-blue?style=flat-square"></a>
   <a href="https://huggingface.co/chocotan2026/pixelmaster"><img alt="Models on Hugging Face" src="https://img.shields.io/badge/HuggingFace-Models-ffd21e?style=flat-square&logo=huggingface&logoColor=black"></a>
-  <img alt="Platforms" src="https://img.shields.io/badge/Platform-Linux%20verified-2b2b34?style=flat-square">
+  <img alt="Platforms" src="https://img.shields.io/badge/Platform-Linux%20%7C%20macOS%20%7C%20Windows-2b2b34?style=flat-square">
   <img alt="Tech Stack" src="https://img.shields.io/badge/Stack-Rust%20%C2%B7%20egui%20%C2%B7%20wgpu%20%C2%B7%20ONNX%20Runtime-ee2b5b?style=flat-square">
 </p>
 
@@ -112,14 +112,15 @@
 
 ## 下载安装
 
-预编译 Linux x64 候选包见 **[GitHub Releases](../../releases)**。发布包不包含模型权重或 ONNX Runtime 动态库，需按下方指引单独获取；基础 RAW 调色、局部手绘蒙版与构图工具无需模型即可直接使用。
+前往 **[GitHub Releases](../../releases)** 下载对应平台的**开箱即用完整包**（已内置全部本地 AI 模型、ONNX Runtime 与 LibRaw 动态库，解压后直接运行 `pm-desktop` 即可，无需手动下载模型）：
 
-| 平台 | 当前状态 |
-|---|---|
-| **Linux (x64)** | Vulkan 渲染、原生 `pm-desktop` 桌面端、双卡 GPU 性能与实机 UI 回归已完整验证 |
-| **macOS / Windows** | GitHub Actions 持续构建验证通过，实机交付体验待进一步认证 |
+| 平台 | 发布包 | 渲染与 AI 加速 |
+|---|---|---|
+| **Linux (x64)** | `PixelMaster-<version>-linux-x64.tar.gz` | Vulkan 渲染 · CUDA / CPU 推理（实机与双卡性能已完整验证） |
+| **macOS (Apple Silicon)** | `PixelMaster-<version>-macos-arm64.tar.gz` | Metal 渲染 · CoreML / CPU 推理（Actions 自动构建打包） |
+| **Windows (x64)** | `PixelMaster-<version>-windows-x64.zip` | DirectX 12 / Vulkan 渲染 · CUDA / CPU 推理（Actions 自动构建打包） |
 
-> 桌面端 AI 推理默认 `Auto`：Linux/Windows 优先尝试与渲染显卡匹配的 CUDA（Windows 回退 DirectML），macOS 尝试 CoreML，加速后端不可用时自动回退 CPU；设置 `PM_AI_CPU=1` 可强制 CPU 推理而不改变 wgpu 图像渲染后端。Linux 运行需具备可用 Vulkan 驱动与图形会话（X11/Wayland），建议安装 `fontconfig` 及 Noto Sans CJK 中文字体。
+> 桌面端 AI 推理默认 `Auto`：Linux/Windows 优先尝试与渲染显卡匹配的 CUDA，macOS 尝试 CoreML，加速后端不可用时自动回退 CPU；设置 `PM_AI_CPU=1` 可强制 CPU 推理而不改变 wgpu 图像渲染后端。Linux 运行需具备可用 Vulkan 驱动与图形会话（X11/Wayland），建议安装 `fontconfig` 及 Noto Sans CJK 中文字体。
 
 ---
 
@@ -177,8 +178,11 @@ cargo run --release --locked --features local-retouch
 cargo run --release --locked -- /path/to/photos
 cargo run --release --locked -- '/path/to/项目.pmn'
 
-# 生成 Linux x64 候选发布包与 SHA256SUMS.txt
-python3 scripts/package-linux.py dev-local
+# 生成全量开箱即用包（含 ONNX Runtime 与 HF 完整模型）
+python3 scripts/package-desktop.py dev-local --bundle-models
+
+# 生成快速无模型开发包
+python3 scripts/package-desktop.py dev-local --no-bundle-models
 ```
 
 ### 4. 常用快捷键

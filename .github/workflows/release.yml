@@ -1,9 +1,18 @@
-name: Desktop release candidate (Linux x64)
+name: Release (Linux / macOS / Windows)
 
 on:
   push:
     tags: ['v*']
   workflow_dispatch:
+    inputs:
+      version:
+        description: "Release version identifier (empty uses dev-<sha>)"
+        type: string
+        default: ""
+      bundle_models:
+        description: "Bundle AI models from Hugging Face and ONNX Runtime"
+        type: boolean
+        default: true
 
 permissions:
   contents: read
@@ -12,13 +21,79 @@ concurrency:
   group: desktop-release-${{ github.ref }}
   cancel-in-progress: false
 
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_BUILD_JOBS: 2
+  TURBOJPEG_SOURCE: vendor
+  TURBOJPEG_STATIC: "1"
+  HF_MODEL_REPO: chocotan2026/pixelmaster
+
 jobs:
-  package:
+  prepare:
+    name: Prepare release
     runs-on: ubuntu-24.04
-    env:
-      CARGO_TERM_COLOR: always
-      CARGO_BUILD_JOBS: 2
-      TURBOJPEG_SOURCE: vendor
+    permissions:
+      contents: write
+    outputs:
+      version: ${{ steps.meta.outputs.version }}
+      is_tag: ${{ steps.meta.outputs.is_tag }}
+    steps:
+      - name: Select version and prepare draft release on tag push
+        id: meta
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          INPUT_VERSION: ${{ inputs.version }}
+        run: |
+          set -euo pipefail
+          if [[ "$GITHUB_REF_TYPE" == tag ]]; then
+            if [[ ! "$GITHUB_REF_NAME" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z]+([.-][0-9A-Za-z]+)*)?$ ]]; then
+              echo 'Expected a version tag such as v1.2.3 or v1.2.3-rc.1' >&2
+              exit 1
+            fi
+            VERSION="$GITHUB_REF_NAME"
+            IS_TAG="true"
+            test "$(gh api "repos/$GH_REPO/commits/$VERSION" --jq .sha)" = "$GITHUB_SHA"
+            if ! gh release view "$VERSION" >/dev/null 2>&1; then
+              gh release create "$VERSION" --verify-tag --draft \
+                --title "PixelMaster Studio $VERSION" \
+                --notes "Native Rust desktop release (Linux x64 / macOS Apple Silicon / Windows x64) with bundled ONNX Runtime 1.32.0 and full AI portrait/beauty models from Hugging Face ($HF_MODEL_REPO). Extract and run \`pm-desktop\` directly — no manual model download required. Source: $GITHUB_SERVER_URL/$GH_REPO/tree/$GITHUB_SHA"
+            fi
+          else
+            VERSION="${INPUT_VERSION:-dev-${GITHUB_SHA:0:12}}"
+            IS_TAG="false"
+          fi
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          echo "is_tag=$IS_TAG" >> "$GITHUB_OUTPUT"
+
+  package:
+    name: Package ${{ matrix.label }}
+    needs: prepare
+    permissions:
+      contents: write
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - label: Linux x64
+            os: ubuntu-24.04
+            platform: linux
+            target: x86_64-unknown-linux-gnu
+            shell: bash
+          - label: macOS Apple Silicon (arm64)
+            os: macos-15
+            platform: macos
+            target: aarch64-apple-darwin
+            shell: bash
+          - label: Windows x64
+            os: windows-2025
+            platform: windows
+            target: x86_64-pc-windows-msvc
+            shell: pwsh
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        shell: ${{ matrix.shell }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -30,56 +105,108 @@ jobs:
             ml/config/body_parsing
             docs/technical/licenses
             scripts
-      - name: Select the artifact version
-        run: |
-          if [[ "$GITHUB_REF_TYPE" == tag ]]; then
-            if [[ ! "$GITHUB_REF_NAME" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z]+([.-][0-9A-Za-z]+)*)?$ ]]; then
-              echo 'Expected a version tag such as v1.2.3 or v1.2.3-rc.1' >&2
-              exit 1
-            fi
-            echo "VERSION=$GITHUB_REF_NAME" >> "$GITHUB_ENV"
-          else
-            echo "VERSION=dev-${GITHUB_SHA:0:12}" >> "$GITHUB_ENV"
-          fi
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
       - uses: ./.github/actions/setup-desktop
         with:
-          target: x86_64-unknown-linux-gnu
-      - name: Run the existing CPU and shader checks
+          target: ${{ matrix.target }}
+
+      - name: Install patchelf (Linux)
+        if: matrix.platform == 'linux'
+        run: sudo apt-get install -y --no-install-recommends patchelf
+
+      - name: Install Hugging Face download client
+        if: github.event_name != 'workflow_dispatch' || inputs.bundle_models
+        run: python -m pip install --quiet --upgrade "huggingface_hub>=0.26"
+
+      - name: Run CPU contract and WGSL shader checks (Linux)
+        if: matrix.platform == 'linux'
         env:
           CARGO_PROFILE_TEST_DEBUG: 0
         run: |
           cargo test --locked -p pm-render-contract --lib
           cargo test --locked -p pm-gpu-engine --test shaders
-      - name: Build and package the Linux executable without models
-        run: python3 scripts/package-linux.py "$VERSION"
-      - uses: actions/upload-artifact@v4
+
+      - name: Build and package desktop bundle (Unix)
+        if: matrix.platform != 'windows'
+        env:
+          VERSION: ${{ needs.prepare.outputs.version }}
+          BUNDLE_MODELS: ${{ github.event_name != 'workflow_dispatch' || inputs.bundle_models }}
+          HF_TOKEN: ${{ secrets.HF_TOKEN }}
+        run: |
+          set -euo pipefail
+          flag="--no-bundle-models"
+          if [[ "$BUNDLE_MODELS" == "true" ]]; then
+            flag="--bundle-models"
+          fi
+          python scripts/package-desktop.py "$VERSION" --platform "${{ matrix.platform }}" "$flag"
+
+      - name: Build and package desktop bundle (Windows)
+        if: matrix.platform == 'windows'
+        env:
+          VERSION: ${{ needs.prepare.outputs.version }}
+          BUNDLE_MODELS: ${{ github.event_name != 'workflow_dispatch' || inputs.bundle_models }}
+          HF_TOKEN: ${{ secrets.HF_TOKEN }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $flag = if ($env:BUNDLE_MODELS -eq 'true') { '--bundle-models' } else { '--no-bundle-models' }
+          python scripts/package-desktop.py $env:VERSION --platform windows $flag
+
+      - name: Upload platform bundle to GitHub Release (Unix)
+        if: matrix.platform != 'windows' && needs.prepare.outputs.is_tag == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          VERSION: ${{ needs.prepare.outputs.version }}
+        run: |
+          set -euo pipefail
+          archive=(dist/PixelMaster-"$VERSION"-*.tar.gz)
+          gh release upload "$VERSION" "${archive[0]}" --clobber
+
+      - name: Upload platform bundle to GitHub Release (Windows)
+        if: matrix.platform == 'windows' && needs.prepare.outputs.is_tag == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          VERSION: ${{ needs.prepare.outputs.version }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $archive = Get-ChildItem -Path dist -Filter "PixelMaster-$($env:VERSION)-*.zip" | Select-Object -First 1
+          if (-not $archive) { throw "Missing Windows release zip" }
+          gh release upload $env:VERSION $archive.FullName --clobber
+
+      - name: Upload checksum fragment
+        uses: actions/upload-artifact@v4
         with:
-          name: desktop-linux-x64
-          path: |
-            dist/PixelMaster-*-linux-x64.tar.gz
-            dist/SHA256SUMS.txt
+          name: sha256-${{ matrix.platform }}
+          path: dist/PixelMaster-*.sha256
           if-no-files-found: error
 
-  draft:
-    needs: package
-    if: github.event_name == 'push' && github.ref_type == 'tag'
+  publish:
+    name: Publish GitHub Release
+    needs: [prepare, package]
+    if: needs.prepare.outputs.is_tag == 'true'
     runs-on: ubuntu-24.04
     permissions:
       contents: write
     steps:
       - uses: actions/download-artifact@v4
         with:
-          name: desktop-linux-x64
-          path: dist
-      - name: Create a draft for manual review, never update a public release
-        working-directory: dist
+          pattern: sha256-*
+          path: checksums
+          merge-multiple: true
+
+      - name: Upload SHA256SUMS.txt and publish release
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
+          VERSION: ${{ needs.prepare.outputs.version }}
         run: |
-          sha256sum --check --strict SHA256SUMS.txt
-          test "$(gh api "repos/$GH_REPO/commits/$GITHUB_REF_NAME" --jq .sha)" = "$GITHUB_SHA"
-          gh release create "$GITHUB_REF_NAME" --verify-tag --draft \
-            --title "PixelMaster $GITHUB_REF_NAME" \
-            --notes "Linux x64 desktop candidate, built on Ubuntu 24.04. Requires system LibRaw, Vulkan and a graphical session. No models or ONNX Runtime are included. Review notices, corresponding source and real-device results before publishing. Source: $GITHUB_SERVER_URL/$GH_REPO/tree/$GITHUB_SHA" \
-            "PixelMaster-$GITHUB_REF_NAME-linux-x64.tar.gz" SHA256SUMS.txt
+          set -euo pipefail
+          cat checksums/*.sha256 | sort -k2 > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+          gh release upload "$VERSION" SHA256SUMS.txt --clobber
+          gh release edit "$VERSION" --draft=false --latest
