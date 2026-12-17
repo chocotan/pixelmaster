@@ -4,7 +4,9 @@ use pm_ai::{analyzer::PhotoAnalysis, retouch_endpoint::SourceMask};
 use pm_engine::crop::{CropFrame, SourceSize};
 
 mod delta;
+mod flyaway;
 mod mask_cache;
+pub(super) use flyaway::refine_flyaways;
 pub(crate) mod preprocess;
 mod rois;
 #[cfg(test)]
@@ -23,7 +25,7 @@ pub(super) fn empty_preview_roi(cache: &mut Cache, roi: Roi, edge: usize) -> Res
 }
 
 pub(crate) fn features_enabled_with_dir(p: &AdjustParams, dir: Option<&Path>) -> bool {
-    degrees_with_dir(p, dir)
+    released_degrees(p, dir)
         .iter()
         .enumerate()
         .any(|(i, &d)| d != 0.0 && !is_tiled_stage(i))

@@ -1,0 +1,731 @@
+//! Request-local selection from the compiled analysis adapters and reviewed manifest.
+
+use super::{cached_default, ModelPathsConfig, RuntimeModelEntry};
+use crate::{
+    analysis_models::AnalysisModelKind,
+    analyzer::AnalysisScope,
+    model_manifest::{self, ModelRecord},
+};
+use anyhow::{ensure, Context, Result};
+use serde::de::{Error, MapAccess, Visitor};
+use sha2::{Digest, Sha256};
+use std::{
+    cell::RefCell,
+    collections::BTreeMap,
+    fmt,
+    marker::PhantomData,
+    path::{Component, Path, PathBuf},
+    rc::Rc,
+    sync::{Arc, Mutex, OnceLock},
+};
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct VerifiedRuntimeBinding {
+    pub path: PathBuf,
+    pub manifest_id: String,
+    pub revision: String,
+    pub artifact_digest: [u8; 32],
+}
+
+fn record_artifact_digest(record: &ModelRecord) -> [u8; 32] {
+    let mut hash = Sha256::new();
+    hash.update(b"pm-model-binding-v1\0");
+    hash.update(record.id.as_bytes());
+    hash.update([0]);
+    hash.update(record.filename.as_bytes());
+    hash.update([0]);
+    hash.update(record.source.revision.as_bytes());
+    hash.update([0]);
+    hash.update(record.artifact.sha256.as_bytes());
+    hash.update(record.artifact.bytes.to_le_bytes());
+    for (name, ext) in &record.artifact.external_data {
+        hash.update([1]);
+        hash.update(name.as_bytes());
+        hash.update([0]);
+        hash.update(ext.sha256.as_bytes());
+        hash.update(ext.bytes.to_le_bytes());
+    }
+    hash.finalize().into()
+}
+
+#[derive(Clone)]
+pub struct ModelCatalogSnapshot(Arc<Catalog>);
+
+struct Catalog {
+    config: ModelPathsConfig,
+    analysis: BTreeMap<&'static str, AnalysisBinding>,
+    analysis_errors: BTreeMap<&'static str, (AnalysisScope, String)>,
+    disabled_required: Vec<AnalysisModelKind>,
+    auxiliary: BTreeMap<&'static str, ModelRecord>,
+    retouch: BTreeMap<String, (model_manifest::RetouchRelease, OnceLock<()>)>,
+    #[cfg(feature = "local-retouch")]
+    local: BTreeMap<String, model_manifest::LocalPin>,
+    fingerprint: [u8; 32],
+    base: [u8; 32],
+    full: [u8; 32],
+}
+
+pub(crate) struct AnalysisBinding {
+    pub kind: AnalysisModelKind,
+    pub entry: RuntimeModelEntry,
+    pub record: Option<ModelRecord>,
+    scope: AnalysisScope,
+}
+
+impl AnalysisBinding {
+    /// Return absence only for an actually missing file, not an invalid link or directory.
+    pub(crate) fn installed_path(&self, directory: &Path) -> Result<Option<PathBuf>> {
+        self.entry.installed_path(directory, self.record.as_ref())
+    }
+}
+
+impl RuntimeModelEntry {
+    fn installed_path(
+        &self,
+        directory: &Path,
+        record: Option<&ModelRecord>,
+    ) -> Result<Option<PathBuf>> {
+        let path = super::configured_file(directory, self);
+        if matches!(path.symlink_metadata(), Err(e) if e.kind() == std::io::ErrorKind::NotFound) {
+            return Ok(None);
+        }
+        let root = directory.canonicalize()?;
+        let allowed = if path.starts_with(directory.join("../ml/exports/body_condition_v1")) {
+            root.parent()
+                .context("missing condition export root")?
+                .join("ml/exports/body_condition_v1")
+        } else {
+            root
+        };
+        let check = |file: &Path| -> Result<()> {
+            let actual = file
+                .canonicalize()
+                .with_context(|| format!("resolve {}", file.display()))?;
+            ensure!(
+                actual.starts_with(&allowed) && actual.is_file(),
+                "{}: invalid model file or link: {}",
+                self.filename,
+                file.display()
+            );
+            Ok(())
+        };
+        check(&path)?;
+        if let Some(record) = record {
+            model_manifest::check_companion(record, &path)?;
+            for name in record.artifact.external_data.keys() {
+                check(&path.with_file_name(name))?;
+            }
+        }
+        Ok(Some(path))
+    }
+}
+
+impl fmt::Debug for ModelCatalogSnapshot {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_tuple("ModelCatalogSnapshot")
+            .field(&self.catalog_fingerprint())
+            .finish()
+    }
+}
+
+thread_local! {
+    static ACTIVE: RefCell<Vec<Option<ModelCatalogSnapshot>>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Thread-bound. Enter a clone of the snapshot separately on each worker.
+#[must_use]
+pub struct ModelCatalogGuard {
+    index: usize,
+    _local: PhantomData<Rc<()>>,
+}
+
+impl Drop for ModelCatalogGuard {
+    fn drop(&mut self) {
+        ACTIVE.with_borrow_mut(|stack| {
+            stack[self.index] = None;
+            while matches!(stack.last(), Some(None)) {
+                stack.pop();
+            }
+        });
+    }
+}
+
+impl ModelCatalogSnapshot {
+    /// Inherit an entered request, otherwise select the current paths once. No weight I/O.
+    pub fn capture() -> Result<Self> {
+        let snapshot = Self::capture_runtime()?;
+        snapshot.validate_base()?;
+        Ok(snapshot)
+    }
+
+    /// Pin all bindings once; a tool must not require unrelated analysis adapters.
+    pub fn capture_runtime() -> Result<Self> {
+        if let Some(active) = Self::entered() {
+            return Ok(active);
+        }
+        Self::current_runtime()
+    }
+
+    /// Residency follows the live directory, not a worker's pinned export.
+    pub fn current_runtime() -> Result<Self> {
+        let Some(path) = std::env::var_os("PM_MODEL_PATHS_CONFIG").map(PathBuf::from) else {
+            static DEFAULT: OnceLock<ModelCatalogSnapshot> = OnceLock::new();
+            if let Some(snapshot) = DEFAULT.get() {
+                return Ok(snapshot.clone());
+            }
+            let snapshot = Self::from_config(cached_default()?.clone())?;
+            return Ok(DEFAULT.get_or_init(|| snapshot).clone());
+        };
+        // Compare the actual small config, not a path or an mtime (in-place rollback).
+        static LAST: Mutex<Option<(Vec<u8>, ModelCatalogSnapshot)>> = Mutex::new(None);
+        let bytes = std::fs::read(&path)
+            .with_context(|| format!("read PM_MODEL_PATHS_CONFIG {}", path.display()))?;
+        if let Some((previous, snapshot)) = &*LAST.lock().unwrap_or_else(|e| e.into_inner()) {
+            if previous == &bytes {
+                return Ok(snapshot.clone());
+            }
+        }
+        let config = serde_json::from_slice(&bytes)
+            .with_context(|| format!("parse PM_MODEL_PATHS_CONFIG {}", path.display()))?;
+        let snapshot = Self::resolve_config(config)?;
+        *LAST.lock().unwrap_or_else(|e| e.into_inner()) = Some((bytes, snapshot.clone()));
+        Ok(snapshot)
+    }
+
+    pub(crate) fn entered() -> Option<Self> {
+        ACTIVE.with_borrow(|stack| stack.last().cloned().flatten())
+    }
+
+    pub fn enter(&self) -> ModelCatalogGuard {
+        ACTIVE.with_borrow_mut(|stack| {
+            let index = stack.len();
+            stack.push(Some(self.clone()));
+            ModelCatalogGuard {
+                index,
+                _local: PhantomData,
+            }
+        })
+    }
+
+    /// A candidate may select versions, never supply its own trusted digests or adapters.
+    pub fn from_config(config: ModelPathsConfig) -> Result<Self> {
+        let snapshot = Self::resolve_config(config)?;
+        snapshot.validate_analysis(AnalysisScope::Full)?;
+        Ok(snapshot)
+    }
+
+    pub fn validate_base(&self) -> Result<()> {
+        self.validate_analysis(AnalysisScope::Base)
+    }
+
+    pub fn validate_analysis(&self, scope: AnalysisScope) -> Result<()> {
+        for (required, error) in self.0.analysis_errors.values() {
+            ensure!(!scope.satisfies(*required), "{error}");
+        }
+        for kind in &self.0.disabled_required {
+            ensure!(
+                !scope.satisfies(kind.scope()),
+                "required analysis model missing or disabled: {}",
+                kind.id()
+            );
+        }
+        Ok(())
+    }
+
+    fn resolve_config(config: ModelPathsConfig) -> Result<Self> {
+        ensure!(config.schema_version == 1, "unsupported model paths schema");
+        for id in config.pretrained.keys() {
+            ensure!(
+                !config.custom.contains_key(id),
+                "duplicate runtime model: {id}"
+            );
+        }
+        let defaults = cached_default()?;
+        let manifest = model_manifest::verification_manifest()?;
+        let mut analysis = BTreeMap::new();
+        let mut analysis_errors = BTreeMap::new();
+        let mut disabled_required = Vec::new();
+        let resolve =
+            |kind: AnalysisModelKind, id: &'static str, scope| -> Result<Option<AnalysisBinding>> {
+                let original = defaults
+                    .pretrained
+                    .get(id)
+                    .or_else(|| defaults.custom.get(id))
+                    .with_context(|| format!("missing original adapter: {id}"))?;
+                let entry = config.pretrained.get(id).or_else(|| config.custom.get(id));
+                let required = original.required
+                    || manifest
+                        .models
+                        .iter()
+                        .any(|m| m.filename == kind.filename() && m.required);
+                let Some(entry) = entry else {
+                    ensure!(
+                        !required,
+                        "required analysis model missing or disabled: {id}"
+                    );
+                    return Ok(None);
+                };
+                if !entry.enabled && !required {
+                    return Ok(None);
+                }
+                ensure!(
+                    !required || entry.required,
+                    "cannot downgrade required model: {id}"
+                );
+                ensure!(
+                    entry.category == original.category,
+                    "wrong model category: {id}"
+                );
+                validate_path(id, entry)?;
+                let record = if let Some(pin) = &entry.manifest_id {
+                    let baseline = manifest.models.iter().filter(|m| {
+                        m.filename == kind.filename() && original.manifest_id == entry.manifest_id
+                    });
+                    // A non-default release needs an explicit revision and an adapter-specific
+                    // review. Neither filename coincidence nor a path-supplied SHA is authority.
+                    let candidates = manifest
+                        .analysis_versions
+                        .get(id)
+                        .into_iter()
+                        .flatten()
+                        .filter(|_| entry.version.is_some());
+                    let record = baseline
+                        .chain(candidates)
+                        .find(|m| {
+                            m.id == *pin
+                                && entry
+                                    .version
+                                    .as_ref()
+                                    .is_none_or(|v| v == &m.source.revision)
+                        })
+                        .with_context(|| {
+                            format!(
+                                "{id}: unreviewed or incompatible model {pin} {:?}",
+                                entry.version
+                            )
+                        })?;
+                    ensure!(
+                        record.filename == entry.filename,
+                        "{id}: manifest filename mismatch"
+                    );
+                    ensure!(
+                        !entry.development_only
+                            && record.compliance.approval != "blocked"
+                            && record.artifact.bytes > 0,
+                        "{id}: unavailable model {pin}"
+                    );
+                    ensure!(
+                        !record.required || entry.required,
+                        "{id}: required manifest model"
+                    );
+                    if let Some(data) = &entry.data_path {
+                        ensure!(
+                            record.artifact.external_data.keys().any(|name| {
+                                Path::new(&entry.path).with_file_name(name) == Path::new(data)
+                            }),
+                            "{id}: external data path not pinned: {data}"
+                        );
+                    }
+                    Some(record.clone())
+                } else {
+                    ensure!(
+                        original.development_only
+                            && entry.development_only
+                            && !entry.required
+                            && entry.filename == kind.filename()
+                            && entry.data_path.is_none()
+                            && entry.version.is_none(),
+                        "{id}: missing manifestId"
+                    );
+                    None
+                };
+                Ok(Some(AnalysisBinding {
+                    kind,
+                    entry: entry.clone(),
+                    record,
+                    scope,
+                }))
+            };
+        for &(kind, id, scope) in AnalysisModelKind::ADAPTERS {
+            match resolve(kind, id, scope) {
+                // An explicit, reviewed deactivation stops new requests but is
+                // still authority to drain the old instance after its last lease.
+                Ok(Some(binding)) if !binding.entry.enabled => disabled_required.push(kind),
+                Ok(Some(binding)) => {
+                    analysis.insert(id, binding);
+                }
+                Ok(None) => {}
+                Err(error) => {
+                    analysis_errors.insert(id, (scope, format!("{error:#}")));
+                }
+            }
+        }
+        // Only the compiled adapter can select its approved file. Invalid optional
+        // bindings must not disable unrelated work or revive a flat install.
+        let mut auxiliary = BTreeMap::new();
+        for (id, original) in defaults.pretrained.iter().chain(&defaults.custom) {
+            if AnalysisModelKind::ADAPTERS
+                .iter()
+                .any(|(_, name, _)| name == id)
+            {
+                continue;
+            }
+            let Some(entry) = config.pretrained.get(id).or_else(|| config.custom.get(id)) else {
+                continue;
+            };
+            let Some(record) = manifest
+                .models
+                .iter()
+                .find(|m| m.filename == original.filename)
+            else {
+                continue;
+            };
+            if entry.enabled
+                && !entry.development_only
+                && entry.category == original.category
+                && entry.filename == original.filename
+                && entry.manifest_id == original.manifest_id
+                && entry.manifest_id.as_ref() == Some(&record.id)
+                && entry
+                    .version
+                    .as_ref()
+                    .is_none_or(|v| v == &record.source.revision)
+                && record.compliance.approval == "approved"
+                && entry.data_path.as_ref().is_none_or(|data| {
+                    record
+                        .artifact
+                        .external_data
+                        .keys()
+                        .any(|name| Path::new(&entry.path).with_file_name(name) == Path::new(data))
+                })
+                && validate_path(id, entry).is_ok()
+            {
+                auxiliary.insert(id.as_str(), record.clone());
+            }
+        }
+        let digest = |scope: AnalysisScope| -> Result<[u8; 32]> {
+            let mut hash = Sha256::new();
+            hash.update(b"pm-analysis-bindings-v1\0");
+            hash.update([u8::from(scope.includes_body_shaping())]);
+            for (id, binding) in &analysis {
+                if scope.satisfies(binding.scope) {
+                    let pin = binding
+                        .record
+                        .as_ref()
+                        .map(|m| (&m.source.revision, &m.artifact, &m.compliance.approval));
+                    hash.update(serde_json::to_vec(&(id, &binding.entry, pin))?);
+                }
+            }
+            Ok(hash.finalize().into())
+        };
+        let base = digest(AnalysisScope::Base)?;
+        let full = digest(AnalysisScope::Full)?;
+        let mut hash = Sha256::new();
+        hash.update(b"pm-model-catalog-v1\0");
+        hash.update(full);
+        hash.update(serde_json::to_vec(&config)?);
+        #[cfg(feature = "local-retouch")]
+        let local = {
+            let pins = model_manifest::LocalPin::inventory()?;
+            ensure!(pins.keys().all(|k| !manifest.retouch_releases.contains_key(k)
+                && defaults.retouch_models.contains_key(k)), "local retouch pin conflicts with release or adapter");
+            hash.update(include_bytes!("../../../../config/local-retouch.json"));
+            pins
+        };
+        Ok(Self(Arc::new(Catalog {
+            config,
+            analysis,
+            analysis_errors,
+            disabled_required,
+            auxiliary,
+            #[cfg(feature = "local-retouch")]
+            local,
+            retouch: manifest.retouch_releases.into_iter()
+                .map(|(key, release)| (key, (release, OnceLock::new())))
+                .collect(),
+            fingerprint: hash.finalize().into(),
+            base,
+            full,
+        })))
+    }
+
+    pub fn config(&self) -> &ModelPathsConfig {
+        &self.0.config
+    }
+
+    /// Exact reviewed release selected for this adapter, without opening any files.
+    pub fn analysis_record(&self, kind: AnalysisModelKind) -> Option<&ModelRecord> {
+        self.binding(kind)?.record.as_ref()
+    }
+
+    /// Enumerate only the reviewed versions selected by this catalog, keyed by adapter filename.
+    pub fn selected_analysis_records(&self) -> impl Iterator<Item = (&'static str, &ModelRecord)> {
+        self.0.analysis.values().filter_map(|binding| {
+            Some((binding.kind.filename(), binding.record.as_ref()?))
+        })
+    }
+
+    /// Invalid replacements are not authority to retire an accepted release.
+    pub fn retires_analysis(&self, kind: AnalysisModelKind, loaded: &Self) -> bool {
+        if Arc::ptr_eq(&self.0, &loaded.0)
+            || self
+                .0
+                .analysis_errors
+                .values()
+                .any(|(scope, _)| kind.scope().satisfies(*scope))
+        {
+            return false;
+        }
+        let Some(current) = self.analysis_record(kind) else {
+            let id = kind.id();
+            return self
+                .config()
+                .pretrained
+                .get(id)
+                .or_else(|| self.config().custom.get(id))
+                .is_none_or(|entry| !entry.enabled);
+        };
+        loaded.analysis_record(kind).is_some_and(|old| {
+            current.id != old.id
+                || current.filename != old.filename
+                || current.source.revision != old.source.revision
+                || current.artifact != old.artifact
+        })
+    }
+
+    /// For request routing and existence caches, not a pixel content key.
+    pub fn catalog_fingerprint(&self) -> [u8; 32] {
+        self.0.fingerprint
+    }
+
+    pub fn fingerprint(&self, scope: AnalysisScope) -> [u8; 32] {
+        match scope {
+            AnalysisScope::Base => self.0.base,
+            AnalysisScope::Full => self.0.full,
+        }
+    }
+
+    pub(crate) fn binding(&self, kind: AnalysisModelKind) -> Option<&AnalysisBinding> {
+        self.0.analysis.get(kind.id())
+    }
+
+    pub(super) fn runtime_entry(&self, key: &str) -> Option<(&RuntimeModelEntry, &ModelRecord)> {
+        for &(kind, id, _) in AnalysisModelKind::ADAPTERS {
+            let binding = self.binding(kind);
+            if key == id
+                || key == kind.filename()
+                || binding.is_some_and(|b| key == b.entry.filename || key == b.entry.path)
+            {
+                let selected = binding?;
+                return Some((&selected.entry, selected.record.as_ref()?));
+            }
+        }
+        let config = self.config();
+        self.0.auxiliary.iter().find_map(|(&id, record)| {
+            let entry = config
+                .pretrained
+                .get(id)
+                .or_else(|| config.custom.get(id))?;
+            (key == id || key == entry.filename || key == entry.path).then_some((entry, record))
+        })
+    }
+
+    fn installed_model(&self, directory: &Path, key: &str) -> Result<(PathBuf, &ModelRecord)> {
+        let (entry, record) = self
+            .runtime_entry(key)
+            .with_context(|| format!("{key}: missing, disabled or incompatible model binding"))?;
+        let path = entry
+            .installed_path(directory, Some(record))?
+            .with_context(|| format!("{key}: model file missing"))?;
+        Ok((path, record))
+    }
+
+    /// Pinned artifact identity (manifest ID + revision + weight/external-data digest) without I/O.
+    pub fn binding_digest(&self, key: &str) -> Option<[u8; 32]> {
+        let (_, record) = self.runtime_entry(key)?;
+        Some(record_artifact_digest(record))
+    }
+
+    pub(crate) fn analysis_binding_digest(&self, kind: AnalysisModelKind) -> Option<[u8; 32]> {
+        self.analysis_record(kind).map(record_artifact_digest)
+    }
+
+    /// Probe an installed binding without hashing every weight on photo open.
+    pub fn runtime_path(&self, directory: &Path, key: &str) -> Result<PathBuf> {
+        Ok(self.installed_model(directory, key)?.0)
+    }
+
+    /// Recheck the pinned digest and return its verified path + artifact binding identity.
+    pub fn verified_runtime_binding(
+        &self,
+        directory: &Path,
+        key: &str,
+    ) -> Result<VerifiedRuntimeBinding> {
+        let (path, record) = self.installed_model(directory, key)?;
+        model_manifest::verify_file(record, &path)?;
+        Ok(VerifiedRuntimeBinding {
+            path,
+            manifest_id: record.id.clone(),
+            revision: record.source.revision.clone(),
+            artifact_digest: record_artifact_digest(record),
+        })
+    }
+
+    /// Routing uses the compiled inventory. Missing files must fail validation.
+    pub fn has_retouch_release(&self, preset: &str) -> bool {
+        #[cfg(feature = "local-retouch")]
+        if self.0.local.contains_key(preset) { return true; }
+        self.0.retouch.contains_key(preset)
+    }
+
+    /// Verify both pinned artifacts under the configured root. The development
+    /// feature may add local pins, but cannot replace a release or its digest.
+    pub fn verified_retouch_binding(
+        &self,
+        directory: &Path,
+        preset: &str,
+    ) -> Result<VerifiedRuntimeBinding, String> {
+        self.retouch_binding(directory, preset)
+            .map_err(|e| format!("精修模型 {preset}: {e:#}"))
+    }
+
+    fn retouch_binding(&self, directory: &Path, preset: &str) -> Result<VerifiedRuntimeBinding> {
+        ensure!(self.has_retouch_release(preset), "未登记的精修预设 (retouchReleases)");
+        let entry = self.config().retouch_models.get(preset).context("精修模型路径未配置")?;
+        let root = directory.canonicalize().with_context(|| format!("模型目录不可用 {}", directory.display()))?;
+        let resolve = |rel: &str| -> Result<PathBuf> {
+            let file = root.join(rel);
+            let actual = file.canonicalize().with_context(|| format!("文件缺失或不可访问 {}", file.display()))?;
+            ensure!(actual.starts_with(&root) && actual.is_file(), "非法精修文件或链接: {rel}");
+            Ok(file)
+        };
+        #[cfg(feature = "local-retouch")]
+        if let Some(pin) = self.0.local.get(preset) {
+            ensure!(entry.model == format!("retouch/{preset}.onnx")
+                && entry.report == format!("retouch/{preset}.onnx.export.json"), "本地精修模型路径不符");
+            let path = resolve(&entry.model)?;
+            pin.verify(preset, &path, &resolve(&entry.report)?)?;
+            return Ok(VerifiedRuntimeBinding {
+                path,
+                manifest_id: preset.into(),
+                revision: format!("local-{}", &pin.model.sha256[..16]),
+                artifact_digest: Sha256::digest(serde_json::to_vec(&pin.model)?).into(),
+            });
+        }
+        let (release, checked) = self.0.retouch.get(preset).context("未登记的精修预设 (retouchReleases)")?;
+        release.validate(preset, entry)?;
+        let path = resolve(&entry.model)?;
+        let report = resolve(&entry.report)?;
+        let record = &release.model;
+        model_manifest::verify_file(record, &path)?;
+        // The pinned report's contents only need parsing once per snapshot. Its digest
+        // is rechecked on every lookup, including cache hits and delayed session loads.
+        if checked.get().is_some() {
+            release.verify_report_artifact(&report)?;
+        } else {
+            release.verify_report(&report)?;
+            let _ = checked.set(());
+        }
+        Ok(VerifiedRuntimeBinding {
+            path,
+            manifest_id: record.id.clone(),
+            revision: record.source.revision.clone(),
+            artifact_digest: record_artifact_digest(record),
+        })
+    }
+
+    /// Recheck the pinned digest even when the caller already owns a loaded session.
+    pub fn verified_runtime_path(&self, directory: &Path, key: &str) -> Result<PathBuf> {
+        Ok(self.verified_runtime_binding(directory, key)?.path)
+    }
+
+    pub(crate) fn bindings(&self, scope: AnalysisScope) -> impl Iterator<Item = &AnalysisBinding> {
+        self.0
+            .analysis
+            .values()
+            .filter(move |b| scope.satisfies(b.scope))
+    }
+
+    pub fn required_analysis_models(
+        &self,
+        scope: AnalysisScope,
+    ) -> impl Iterator<Item = AnalysisModelKind> + '_ {
+        self.bindings(scope)
+            .filter(|binding| binding.entry.required)
+            .map(|binding| binding.kind)
+    }
+
+    /// Speculation may yield mid-file. Only complete hashes enter the normal verification cache.
+    pub fn preflight_weight(
+        &self,
+        kind: AnalysisModelKind,
+        directory: &Path,
+        active: &dyn Fn() -> bool,
+    ) -> Result<()> {
+        ensure!(active(), "weight preflight interrupted");
+        let binding = self.binding(kind).context("missing analysis binding")?;
+        let record = binding.record.as_ref().context("missing model record")?;
+        let path = binding
+            .installed_path(directory)?
+            .context("missing weight")?;
+        model_manifest::verify_file_while(record, &path, active)
+    }
+
+    /// Probe only the requested scope. No ORT sessions or device allocations.
+    pub fn available_analysis_models(
+        &self,
+        directory: &Path,
+        scope: AnalysisScope,
+    ) -> Result<Vec<AnalysisModelKind>> {
+        self.validate_analysis(scope)?;
+        let _guard = self.enter();
+        let mut models = Vec::new();
+        for binding in self.bindings(scope) {
+            if binding.kind.resolve(directory)?.is_some() {
+                models.push(binding.kind);
+            }
+        }
+        Ok(models)
+    }
+}
+
+fn validate_path(id: &str, entry: &RuntimeModelEntry) -> Result<()> {
+    let path = Path::new(&entry.path);
+    let condition = id == AnalysisModelKind::BodyCondition.id()
+        && path.parent() == Some(Path::new("../ml/exports/body_condition_v1"));
+    ensure!(
+        (condition || path.components().all(|c| matches!(c, Component::Normal(_))))
+            && !entry.path.contains(['\\', ':', '\0'])
+            && path.file_name().and_then(|s| s.to_str()) == Some(entry.filename.as_str()),
+        "{}: invalid model path {}",
+        id,
+        entry.path
+    );
+    Ok(())
+}
+
+// Serde's default BTreeMap visitor silently replaces a duplicate binding.
+pub(super) fn unique_entries<'de, D: serde::Deserializer<'de>>(
+    de: D,
+) -> Result<BTreeMap<String, RuntimeModelEntry>, D::Error> {
+    struct Entries;
+    impl<'de> Visitor<'de> for Entries {
+        type Value = BTreeMap<String, RuntimeModelEntry>;
+
+        fn expecting(&self, fmt: &mut fmt::Formatter<'_>) -> fmt::Result {
+            fmt.write_str("unique model bindings")
+        }
+
+        fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+            let mut entries = BTreeMap::new();
+            while let Some((id, entry)) = map.next_entry::<String, RuntimeModelEntry>()? {
+                if entries.contains_key(&id) {
+                    return Err(A::Error::custom(format!("duplicate model binding: {id}")));
+                }
+                entries.insert(id, entry);
+            }
+            Ok(entries)
+        }
+    }
+    de.deserialize_map(Entries)
+}

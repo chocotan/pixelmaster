@@ -86,56 +86,7 @@ impl GpuContext {
                 },
                 None,
             )) {
-                Ok((device, queue)) => {
-                    let failure = Arc::new(Mutex::new(None));
-                    let uncaptured = failure.clone();
-                    device.on_uncaptured_error(Box::new(move |error| {
-                        if let Ok(mut failure) = uncaptured.lock() {
-                            *failure = Some(error.to_string());
-                        }
-                    }));
-                    let lost = failure.clone();
-                    device.set_device_lost_callback(move |reason, message| {
-                        if let Ok(mut failure) = lost.lock() {
-                            *failure = Some(format!("device lost: {reason:?}: {message}"));
-                        }
-                    });
-                    let pipeline_cache = if supports_pipeline_cache {
-                        Some(Arc::new(ManagedPipelineCache::load_or_create(
-                            &device,
-                            &info,
-                            slot,
-                            cache_dir.as_deref(),
-                        )))
-                    } else {
-                        None
-                    };
-                    return Ok(Self {
-                        device,
-                        queue,
-                        identity: GpuIdentity {
-                            backend: format!("wgpu-{:?}", info.backend).to_lowercase(),
-                            device_index: index as i32,
-                            name: info.name,
-                            uuid: crate::device_identity::adapter_uuid(&adapter).unwrap_or_default(),
-                            compute_capability_major: 0,
-                            compute_capability_minor: 0,
-                            cuda_driver_api_version: 0,
-                            nvidia_kernel_driver: String::new(),
-                            halide_target: String::new(),
-                            ptx_target: String::new(),
-                            platform_name: format!("{:?}", info.backend),
-                            platform_vendor: info.driver,
-                            device_vendor: format!("0x{:04x}", info.vendor),
-                            device_type: format!("{:?}", info.device_type),
-                        },
-                        context_id: CONTEXT_SEQ.fetch_add(1, Ordering::Relaxed),
-                        failure,
-                        cancellation: Mutex::new(None),
-                        validation_guard: Mutex::new(()),
-                        pipeline_cache,
-                    });
-                }
+                Ok((device,queue)) => return Ok(Self::from_device(&adapter, index, device, queue, slot, cache_dir)),
                 Err(error) => errors.push(format!("{}: {error}", info.name)),
             }
         }
@@ -143,6 +94,76 @@ impl GpuContext {
             "no usable Vulkan/DX12/Metal adapter (including software): {}",
             errors.join("; ")
         )
+    }
+
+    /// Wrap the actual presentation device. Cloning wgpu handles shares the queue and its ordering.
+    pub fn from_device(
+        adapter: &wgpu::Adapter, index: usize, device: wgpu::Device, queue: wgpu::Queue,
+        slot: PipelineCacheSlot, cache_dir: Option<PathBuf>,
+    ) -> Self {
+        let info = adapter.get_info();
+        let supports_pipeline_cache = device.features().contains(wgpu::Features::PIPELINE_CACHE);
+        let failure = Arc::new(Mutex::new(None));
+        let uncaptured = failure.clone();
+        device.on_uncaptured_error(Box::new(move |error| {
+            if let Ok(mut failure) = uncaptured.lock() {
+                *failure = Some(error.to_string());
+            }
+        }));
+        let lost = failure.clone();
+        let uuid = crate::device_identity::adapter_uuid(adapter).unwrap_or_default();
+        let budget_key = pm_render_contract::gpu_budget::PhysicalDeviceKey {
+            adapter_name: info.name.clone(),
+            backend: format!("wgpu-{:?}", info.backend).to_lowercase(),
+            uuid: Some(uuid.clone()),
+            device_index: Some(index as i32),
+            ..Default::default()
+        }.canonical_uuid_or_key();
+        device.set_device_lost_callback(move |reason, message| {
+            if matches!(reason, wgpu::DeviceLostReason::Unknown) {
+                if let Some(coordinator) = pm_render_contract::gpu_budget::lookup_gpu_budget(&budget_key) {
+                    coordinator.device_lost();
+                }
+            }
+            if let Ok(mut failure) = lost.lock() {
+                *failure = Some(format!("device lost: {reason:?}: {message}"));
+            }
+        });
+        let pipeline_cache = if supports_pipeline_cache {
+            Some(Arc::new(ManagedPipelineCache::load_or_create(
+                &device,
+                &info,
+                slot,
+                cache_dir.as_deref(),
+            )))
+        } else {
+            None
+        };
+        Self {
+            device,
+            queue,
+            identity: GpuIdentity {
+                backend: format!("wgpu-{:?}", info.backend).to_lowercase(),
+                device_index: index as i32,
+                name: info.name,
+                uuid,
+                compute_capability_major: 0,
+                compute_capability_minor: 0,
+                cuda_driver_api_version: 0,
+                nvidia_kernel_driver: String::new(),
+                halide_target: String::new(),
+                ptx_target: String::new(),
+                platform_name: format!("{:?}", info.backend),
+                platform_vendor: info.driver,
+                device_vendor: format!("0x{:04x}", info.vendor),
+                device_type: format!("{:?}", info.device_type),
+            },
+            context_id: CONTEXT_SEQ.fetch_add(1, Ordering::Relaxed),
+            failure,
+            cancellation: Mutex::new(None),
+            validation_guard: Mutex::new(()),
+            pipeline_cache,
+        }
     }
 
     pub fn pipeline_cache(&self) -> Option<&wgpu::PipelineCache> {

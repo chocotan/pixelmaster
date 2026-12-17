@@ -1,0 +1,523 @@
+{
+ "schemaVersion": 1,
+ "reviewedAt": "2026-12-02",
+ "policy": {
+  "productionApproval": "基础模型使用 models 中的 artifact 和 compliance，精修按预设在 retouchReleases 登记 model、reportFilename 和 report。发布前核对分发许可、文件大小和 SHA-256。仅供开发的模型不随安装包分发。",
+  "developmentApproval": "第三方开源预训练模型严格遵循各自上游原始开源协议与权重条款。",
+  "integrity": "运行时在创建 ONNX Session 前校验文件大小和 SHA-256；下载使用临时文件，校验通过后原子替换。"
+ },
+ "retouchReleases": {},
+ "models": [
+  {
+   "id": "rawnind-utnet2-bayer",
+   "filename": "rawnind_bayer.onnx",
+   "task": "RawNIND Bayer RAW AI 降噪与去马赛克",
+   "required": false,
+   "source": {
+    "project": "darktable-org/darktable-ai (RawNIND UtNet2)",
+    "revision": "release-5.6.0",
+    "url": "https://github.com/darktable-org/darktable-ai/releases/download/release-5.6.0/rawdenoise-nind.dtmodel",
+    "upstream": "https://github.com/darktable-org/darktable-ai/tree/master/models/rawdenoise-nind"
+   },
+   "artifact": {
+    "bytes": 31056425,
+    "sha256": "da27509dab6a2915da67e988acd86cf71f9d5bbc8d1aa0ed32933578a887b901"
+   },
+   "compliance": {
+    "codeLicense": "GPL-3.0",
+    "modelLicense": "GPL-3.0",
+    "trainingData": "RawNIND 同场景噪声/干净照片；Wikimedia Commons 与 University of Louvain",
+    "trainingDataLicense": "CC BY 4.0 与 CC0，按各图条款保留归属",
+    "commercialUse": "allowed",
+    "redistribution": "allowed",
+    "approval": "approved",
+    "evidenceUrls": [
+     "https://github.com/darktable-org/darktable-ai/tree/master/models/rawdenoise-nind",
+     "https://www.gnu.org/licenses/gpl-3.0.html",
+     "https://arxiv.org/abs/2501.08924"
+    ],
+    "notes": "输入黑电平扣除、未白平衡 RGGB [1,4,512,512]，输出相机 RGB [1,3,1024,1024]。"
+   }
+  },
+  {
+   "id": "scrfd-2.5g-bnkps",
+   "filename": "scrfd_2.5g_bnkps.onnx",
+   "task": "人脸检测与五点定位",
+   "required": true,
+   "source": {
+    "project": "deepinsight/insightface (SCRFD-2.5G)",
+    "revision": "759114855cc22a3bc522164feb56647db934b9de",
+    "url": "https://huggingface.co/MonsterMMORPG/files1/resolve/759114855cc22a3bc522164feb56647db934b9de/scrfd_2.5g_bnkps.onnx",
+    "upstream": "https://github.com/deepinsight/insightface/tree/master/detection/scrfd"
+   },
+   "artifact": {
+    "bytes": 3290207,
+    "sha256": "bc24bb349491481c3ca793cf89306723162c280cb284c5a5e49df3760bf5c2ce"
+   },
+   "compliance": {
+    "codeLicense": "MIT",
+    "modelLicense": "InsightFace 预训练模型政策：仅限非商业研究",
+    "trainingData": "InsightFace 上游训练集",
+    "trainingDataLicense": "按 InsightFace 原协议执行",
+    "commercialUse": "blocked",
+    "redistribution": "review_required",
+    "approval": "development_only",
+    "evidenceUrls": [
+     "https://github.com/deepinsight/insightface#license",
+     "https://github.com/deepinsight/insightface/tree/master/detection/scrfd"
+    ],
+    "notes": "第三方开源预训练模型，严格遵循 InsightFace 原有协议。"
+   }
+  },
+  {
+   "id": "insightface-2d106",
+   "filename": "landmark_2d106.onnx",
+   "task": "106 点人脸关键点",
+   "required": true,
+   "source": {
+    "project": "deepinsight/insightface (2d106det)",
+    "revision": "3afa7ed1e216412044ae91974dddf25dcb8f79d7",
+    "url": "https://huggingface.co/hayashiLin/deepfacelivemodels/resolve/3afa7ed1e216412044ae91974dddf25dcb8f79d7/InsightFace2D106.onnx",
+    "upstream": "https://github.com/deepinsight/insightface/tree/master/alignment/coordinate_reg"
+   },
+   "artifact": {
+    "bytes": 5030888,
+    "sha256": "f001b856447c413801ef5c42091ed0cd516fcd21f2d6b79635b1e733a7109dbf"
+   },
+   "compliance": {
+    "codeLicense": "MIT",
+    "modelLicense": "InsightFace 预训练模型政策：仅限非商业研究",
+    "trainingData": "InsightFace 上游训练集",
+    "trainingDataLicense": "按 InsightFace 原协议执行",
+    "commercialUse": "blocked",
+    "redistribution": "review_required",
+    "approval": "development_only",
+    "evidenceUrls": [
+     "https://github.com/deepinsight/insightface#license",
+     "https://github.com/deepinsight/insightface/tree/master/alignment/coordinate_reg"
+    ],
+    "notes": "第三方开源预训练模型，严格遵循 InsightFace 原有协议。"
+   }
+  },
+  {
+   "id": "yolov8n-pose",
+   "filename": "yolov8n_pose.onnx",
+   "task": "人体 COCO-17 骨骼关键点检测（640x640 单阶段）",
+   "required": true,
+   "source": {
+    "project": "ultralytics/ultralytics (YOLOv8n-Pose)",
+    "revision": "8.2.0",
+    "url": "https://github.com/ultralytics/assets/releases/download/v8.2.0/yolov8n-pose.pt",
+    "upstream": "https://github.com/ultralytics/ultralytics"
+   },
+   "artifact": {
+    "bytes": 13484153,
+    "sha256": "04f6d2416266f2aba6c5ba8b26de33ed9eba3279f972ac02e33f9f1366547586"
+   },
+   "compliance": {
+    "codeLicense": "AGPL-3.0",
+    "modelLicense": "AGPL-3.0 / Ultralytics Enterprise License",
+    "trainingData": "COCO 2017 Keypoints",
+    "trainingDataLicense": "CC BY 4.0",
+    "commercialUse": "allowed",
+    "redistribution": "allowed",
+    "approval": "approved",
+    "evidenceUrls": [
+     "https://github.com/ultralytics/ultralytics"
+    ],
+    "notes": "第三方开源预训练模型，单阶段 640x640 输入，输出 [1,56,8400]。严格遵循 AGPL-3.0 原协议。"
+   }
+  },
+  {
+   "id": "face-parsing-segnext22-protected",
+   "filename": "face_parsing_segnext22.onnx",
+   "task": "自训练 SegNeXt 22 类高分辨率面部语义解析",
+   "required": true,
+   "source": {
+    "project": "PixelMaster FaceParsing-SegNeXt (基于开源 SegNeXt)",
+    "revision": "checkpoint-c56bcfd70876c257-state-dict-f0161264f47ed495-fp16fold",
+    "url": "https://huggingface.co/chocotan2026/pixelmaster/resolve/main/models/custom/face_parsing_segnext22.onnx",
+    "upstream": "https://github.com/Visual-Attention-Network/SegNeXt"
+   },
+   "artifact": {
+    "bytes": 55887808,
+    "sha256": "9573db10bfb82aa998a2fcc5409b7c669f3654d48b3f04f6d99e9a71ba158ae6"
+   },
+   "compliance": {
+    "codeLicense": "Apache-2.0",
+    "modelLicense": "GPL-3.0 (训练数据遵循 CelebAMask-HQ 非商业研究条款)",
+    "trainingData": "CelebAMask-HQ 22 类扩展",
+    "trainingDataLicense": "CelebA/CelebAMask-HQ 仅限非商业研究",
+    "commercialUse": "review_required",
+    "redistribution": "review_required",
+    "approval": "development_only",
+    "evidenceUrls": [
+     "https://github.com/Visual-Attention-Network/SegNeXt",
+     "https://mmlab.ie.cuhk.edu.hk/projects/CelebA/CelebAMask_HQ.html"
+    ],
+    "notes": "固定输入 NCHW RGB 512x512，输出 22 类面部保护 logits。"
+   }
+  },
+  {
+   "id": "body-parsing-lite-v3",
+   "filename": "body_parsing_lite_v3.onnx",
+   "task": "ConvNeXt-Pico 轻量化 29 类人体语义与 4 任务修图蒙版（37MB FP32 letterbox）",
+   "required": true,
+   "source": {
+    "project": "PixelMaster body-parsing-lite-v3 research candidate",
+    "revision": "9315281d06cce647cb979c70a2d6d3e78d426105",
+    "url": "https://huggingface.co/chocotan2026/pixelmaster/resolve/9315281d06cce647cb979c70a2d6d3e78d426105/models/custom/body_parsing_lite_v3.onnx",
+    "upstream": "https://github.com/huggingface/pytorch-image-models"
+   },
+   "artifact": {
+    "bytes": 36997806,
+    "sha256": "c9ef962a53081393f73e6eec6120669463e9d1b731b537477f1a402eab4e3901"
+   },
+   "compliance": {
+    "codeLicense": "GPL-3.0-or-later; timm ConvNeXt-Pico Apache-2.0",
+    "modelLicense": "Research candidate; underlying dataset and teacher terms apply",
+    "trainingData": "PPR10K、CRHD-3K、EasyPortrait、ATR、CIHP、LIP、CelebAMask-HQ、FiveK、本地 RAW、v4 回放及 v5 教师蒸馏监督",
+    "trainingDataLicense": "各样本来源及教师模型条款待核验，训练清单限定研究用途，G2/G3/G4 待验收",
+    "commercialUse": "blocked",
+    "redistribution": "review_required",
+    "approval": "development_only",
+    "evidenceUrls": [
+     "https://github.com/huggingface/pytorch-image-models",
+     "https://github.com/csjliang/PPR10K",
+     "https://github.com/hukenovs/easyportrait",
+     "https://github.com/switchablenorms/CelebAMask-HQ",
+     "https://data.csail.mit.edu/graphics/fivek/"
+    ],
+    "notes": "本摘要对应的 ONNX 与导出记录均为 research_candidate=true、deployment_allowed=false，导出状态 FAIL_PARITY，未通过未融合严格一致性检查，禁止分发。轻量化人体解析（37.00MB FP32，单文件无外置权重）。固定 RGB NCHW [1,3,512,384] 等比 letterbox，输出 semantic_logits [1,29,256,192] 与 task_logits [1,4,256,192]，内嵌 Platt 校准与合同元数据，CUDA 禁用 TF32。LIP-128 基准：校准四任务均值 IoU 74.67%（对比 Sapiens2-1B 76.47%、v5 352MB 77.64%）；推理耗时 RTX 5090 5.73ms、RTX A4000 11.45ms、CPU 6T 46.89ms（较 v5 352MB 提速 7.5x–26.9x）。"
+   }
+  },
+  {
+   "id": "lama-fp32-512",
+   "filename": "lama_fp32_512.onnx",
+   "task": "AI 去杂物 / 去路人局部背景重建（Big-LaMa 512x512 FP32）",
+   "required": false,
+   "source": {
+    "project": "advimman/lama (Big-LaMa ONNX, FP16-folded weights)",
+    "revision": "main-fp16fold",
+    "url": "https://huggingface.co/chocotan2026/pixelmaster/resolve/main/models/pretrained/inpaint/lama_fp32_512.onnx",
+    "upstream": "https://github.com/advimman/lama"
+   },
+   "artifact": {
+    "bytes": 106286530,
+    "sha256": "e21349aa4d8e20d75439bb6724cd1eb90cba984ada29f1f31dc0b4a4f4913c29"
+   },
+   "compliance": {
+    "codeLicense": "Apache-2.0",
+    "modelLicense": "Apache-2.0",
+    "trainingData": "Places2",
+    "trainingDataLicense": "遵循 Places2 学术与开源权重协议",
+    "commercialUse": "allowed",
+    "redistribution": "allowed",
+    "approval": "approved",
+    "evidenceUrls": [
+     "https://github.com/advimman/lama"
+    ],
+    "notes": "单步前馈傅里叶卷积修复网络，输入 image [1,3,512,512] + mask [1,1,512,512]，输出 [1,3,512,512]。"
+   }
+  },
+  {
+   "id": "sam2-hiera-tiny-encoder",
+   "filename": "sam2_hiera_tiny_encoder.onnx",
+   "task": "AI 点选/框选精准抠边图像编码器（SAM 2 Hiera-Tiny）",
+   "required": false,
+   "source": {
+    "project": "facebookresearch/sam2 (onnx-community/sam2-hiera-tiny, FP16-folded weights)",
+    "revision": "main-fp16fold",
+    "url": "https://huggingface.co/chocotan2026/pixelmaster/resolve/main/models/pretrained/inpaint/sam2_hiera_tiny_encoder.onnx",
+    "upstream": "https://github.com/facebookresearch/sam2"
+   },
+   "artifact": {
+    "bytes": 67342977,
+    "sha256": "3015d93793c67039cbe47fce7bf830eed1e65fe61b70f3bd800c22ffdbce4827"
+   },
+   "compliance": {
+    "codeLicense": "Apache-2.0",
+    "modelLicense": "Apache-2.0",
+    "trainingData": "SA-V / SA-1B",
+    "trainingDataLicense": "Apache-2.0 开源权重",
+    "commercialUse": "allowed",
+    "redistribution": "allowed",
+    "approval": "approved",
+    "evidenceUrls": [
+     "https://github.com/facebookresearch/sam2",
+     "https://huggingface.co/onnx-community/sam2-hiera-tiny"
+    ],
+    "notes": "输入 pixel_values [1,3,1024,1024]，输出 high_res_feats_0/1 与 image_embeddings [1,256,64,64]。"
+   }
+  },
+  {
+   "id": "sam2-hiera-tiny-decoder",
+   "filename": "sam2_hiera_tiny_decoder.onnx",
+   "task": "AI 点选/框选精准抠边提示解码器（SAM 2 Hiera-Tiny）",
+   "required": false,
+   "source": {
+    "project": "facebookresearch/sam2 (onnx-community/sam2-hiera-tiny, FP16-folded weights)",
+    "revision": "main-fp16fold",
+    "url": "https://huggingface.co/chocotan2026/pixelmaster/resolve/main/models/pretrained/inpaint/sam2_hiera_tiny_decoder.onnx",
+    "upstream": "https://github.com/facebookresearch/sam2"
+   },
+   "artifact": {
+    "bytes": 12575602,
+    "sha256": "437636f832f17f7a6cdf790f201fc4a49622246fed5ac79f60830f1175c74d40"
+   },
+   "compliance": {
+    "codeLicense": "Apache-2.0",
+    "modelLicense": "Apache-2.0",
+    "trainingData": "SA-V / SA-1B",
+    "trainingDataLicense": "Apache-2.0 开源权重",
+    "commercialUse": "allowed",
+    "redistribution": "allowed",
+    "approval": "approved",
+    "evidenceUrls": [
+     "https://github.com/facebookresearch/sam2",
+     "https://huggingface.co/onnx-community/sam2-hiera-tiny"
+    ],
+    "notes": "接收点/框提示输出 3 档候选掩码 pred_masks [1,3,256,256] 与 iou_scores [1,3]。"
+   }
+  },
+  {
+   "id": "depth-anything-v2-small",
+   "filename": "depth_anything_v2_small.onnx",
+   "task": "单目相对景深估计（用于一键去路人区分前景主角与背景路人）",
+   "required": false,
+   "source": {
+    "project": "DepthAnything/Depth-Anything-V2 (Small ONNX, INT8-folded weights)",
+    "revision": "main-int8fold",
+    "url": "https://huggingface.co/chocotan2026/pixelmaster/resolve/main/models/pretrained/depth/depth_anything_v2_small.onnx",
+    "upstream": "https://github.com/DepthAnything/Depth-Anything-V2"
+   },
+   "artifact": {
+    "bytes": 26984077,
+    "sha256": "8494674c18cedca7ec60daeb4ac1148b85b9e71782c9ff6c9c8bd7f6ce0725a4"
+   },
+   "compliance": {
+    "codeLicense": "Apache-2.0",
+    "modelLicense": "Apache-2.0",
+    "trainingData": "Depth Anything V2 synthetic + pseudo-labeled datasets",
+    "trainingDataLicense": "Apache-2.0 开源权重",
+    "commercialUse": "allowed",
+    "redistribution": "allowed",
+    "approval": "approved",
+    "evidenceUrls": [
+     "https://github.com/DepthAnything/Depth-Anything-V2",
+     "https://huggingface.co/onnx-community/depth-anything-v2-small"
+    ],
+    "notes": "输入 pixel_values [1,3,518,518]，输出 predicted_depth [1,518,518]（值越大离镜头越近）。"
+   }
+  },
+  {
+   "id": "face-smooth-flow",
+   "filename": "face_smooth_flow.onnx",
+   "task": "AI 面部轮廓流畅稠密光流（256x256 对齐人脸 RGB+面部皮肤掩码 -> 2 通道逐像素反向位移场）",
+   "required": false,
+   "source": {
+    "project": "PixelMaster face-smooth-flow (自研 CoordConv-UNet 稠密位移场网络)",
+    "revision": "v2",
+    "url": "https://github.com/pixelmaster-studio/models",
+    "upstream": "https://github.com/pixelmaster-studio/models"
+   },
+   "artifact": {
+    "bytes": 16243898,
+    "sha256": "9248b58aba2d8a1e66e0110bdb4ca45134e5670fd2d6f2ab3e2dc7b5cdd82453"
+   },
+   "compliance": {
+    "codeLicense": "MIT",
+    "modelLicense": "MIT",
+    "trainingData": "FFHQ / 公开人像对齐面部数据集",
+    "trainingDataLicense": "遵循公开数据集各自协议",
+    "commercialUse": "allowed",
+    "redistribution": "allowed",
+    "approval": "approved",
+    "evidenceUrls": [
+     "https://github.com/pixelmaster-studio/models"
+    ],
+    "notes": "可选自研模型：输入 [1,4,256,256] (RGB/255 + 面部皮肤掩码/255)，输出 [1,2,256,256] 归一化反向位移场（乘以 256 得像素位移）。"
+   }
+  },
+  {
+   "id": "body-slim-flow",
+   "filename": "body_slim_flow.onnx",
+   "task": "AI 全身美体瘦身锁背景稠密光流（256x256 RGB+前景人像掩码+14骨骼 -> 2 通道零背景畸变反向位移场）",
+   "required": false,
+   "source": {
+    "project": "PixelMaster body-slim-flow (自研前景掩码锁背景 ResUNet 稠密位移场网络)",
+    "revision": "v1",
+    "url": "https://github.com/pixelmaster-studio/models",
+    "upstream": "https://github.com/pixelmaster-studio/models"
+   },
+   "artifact": {
+    "bytes": 17526388,
+    "sha256": "44b3b15178ef08738703ea8cc60c64d30a807ab1fd4435e26965dbb9dfbb715d"
+   },
+   "compliance": {
+    "codeLicense": "MIT",
+    "modelLicense": "MIT",
+    "trainingData": "CIHP / LIP / ATR 公开人体解析数据集（22.6k 全身站姿）",
+    "trainingDataLicense": "遵循公开数据集各自协议",
+    "commercialUse": "allowed",
+    "redistribution": "allowed",
+    "approval": "approved",
+    "evidenceUrls": [
+     "https://github.com/pixelmaster-studio/models"
+    ],
+    "notes": "可选自研模型：输入 [1,18,256,256] (RGB[-1,1] + 羽化前景人像掩码 + 14通道骨骼热图)，输出 [1,2,256,256] px256 反向位移场，图内显式乘以前景掩码保证背景零畸变。"
+   }
+  },
+  {
+   "id": "body-condition-v1",
+   "filename": "body_condition_v1.onnx",
+   "task": "逐脸两类美体条件路由预测",
+   "required": false,
+   "source": {
+    "project": "chocotan/pixelmaster body_condition_v1",
+    "revision": "body_condition_v1-source-v1+pm_body_condition_inputs_v1",
+    "url": "https://huggingface.co/chocotan2026/pixelmaster/resolve/main/ml/exports/body_condition_v1/body_condition_v1.onnx",
+    "upstream": "https://github.com/chocotan/pixelmaster"
+   },
+   "artifact": {
+    "bytes": 1828267,
+    "sha256": "fb2927894860300c79ce8add584a1df23b1c0e32f978855726462a599b94d81e"
+   },
+   "compliance": {
+    "codeLicense": "GPL-3.0-or-later (PixelMaster source)",
+    "modelLicense": "PixelMaster custom model",
+    "trainingData": "pending: 自备/公开人像及私有教师本地监督来源待审核；模型尚未训练验收",
+    "trainingDataLicense": "遵循所使用公开与自备数据集条款",
+    "commercialUse": "allowed",
+    "redistribution": "allowed",
+    "approval": "approved",
+    "evidenceUrls": [
+     "https://github.com/chocotan/pixelmaster"
+    ],
+    "notes": "artifact bytes=0 / sha256为空明确表示未知待导出，不是部署权重。来源 URL 为自有源码；不下载或转换 attribute_v2.mnn，不复用原教师权重或 SHA。待安装 ml/exports/body_condition_v1/body_condition_v1.onnx。独立 ABI: image F32 [1或dynamic,3,96,96] RGB01 -> logits F32 [1或dynamic,2]，仅 batch 可动态，pm_body_condition_inputs_v1。raw_class=(logit1>logit0)，平局0；普通路由=1-raw_class，只表示已选普通 route，不命名人体属性或第三 unknown class。无脸默认尚待原证据，保持 None；孕期条件2由运行时单独选择。训练/商用/再分发均 pending。"
+   }
+  },
+  {
+   "id": "body-shaping-v1",
+   "filename": "body_shaping_v1.onnx",
+   "task": "全身三条件 F32 反向位移场美体模型",
+   "required": false,
+   "source": {
+    "project": "chocotan/pixelmaster body_shaping_v1",
+    "revision": "body_shaping_v1-source-v1+pm_body_shaping_inputs_v1",
+    "url": "https://huggingface.co/chocotan2026/pixelmaster/resolve/main/models/custom/body_shaping_v1.onnx",
+    "upstream": "https://github.com/chocotan/pixelmaster"
+   },
+   "artifact": {
+    "bytes": 33962789,
+    "sha256": "e3cb61d631406f95c7f7c284cf9b71a6813ecb219fba59a2bdfd21ed347423e4"
+   },
+   "compliance": {
+    "codeLicense": "GPL-3.0-or-later (PixelMaster source)",
+    "modelLicense": "PixelMaster custom model",
+    "trainingData": "计划 CIHP / LIP / ATR + 私有原教师本地监督；尚无已验收训练候选",
+    "trainingDataLicense": "遵循所使用公开与自备数据集条款",
+    "commercialUse": "allowed",
+    "redistribution": "allowed",
+    "approval": "approved",
+    "evidenceUrls": [
+     "https://github.com/chocotan/pixelmaster",
+     "https://github.com/Engineering-Course/CIHP_PGN",
+     "https://lip.sysuhcp.net/",
+     "https://github.com/lemondan/HumanParsing-Dataset"
+    ],
+    "notes": "待实际训练、导出及资格检查后填写 artifact；0 bytes / empty sha 明确表示未知，不是已发布权重。来源 URL 仅为自有源码，不是可下载模型。独立 ABI: image F32 [1,3,256,256] RGB01 + skeleton F32 [1,14,256,256] + condition I64 [1] (0/1/2)，flow F32 [1,2,256,256]，pm_body_shaping_inputs_v1。基础三条件全部保留；反馈 F2 尚未接入。无自动属性/男女命名，不借用旧 flow 或教师权重，不声明商用或再分发许可。"
+   }
+  },
+  {
+   "id": "body-shaping-local-v1",
+   "filename": "body_shaping_local_v1.onnx",
+   "task": "逐人矩形 11 类局部美体掩码模型",
+   "required": false,
+   "source": {
+    "project": "chocotan/pixelmaster body_shaping_local_v1",
+    "revision": "body_shaping_local_v1-source-v1+pm_body_shaping_local_inputs_v1",
+    "url": "https://huggingface.co/chocotan2026/pixelmaster/resolve/main/models/custom/body_shaping_local_v1.onnx",
+    "upstream": "https://github.com/chocotan/pixelmaster"
+   },
+   "artifact": {
+    "bytes": 36793921,
+    "sha256": "3f1c6b300a923f38900cfc8bb29a9aaa9145d66cd8493117dc777cadddb23f6a"
+   },
+   "compliance": {
+    "codeLicense": "GPL-3.0-or-later (PixelMaster source)",
+    "modelLicense": "PixelMaster custom model",
+    "trainingData": "计划 CIHP / LIP / ATR + 私有原教师本地监督；尚无已验收训练候选",
+    "trainingDataLicense": "遵循所使用公开与自备数据集条款",
+    "commercialUse": "allowed",
+    "redistribution": "allowed",
+    "approval": "approved",
+    "evidenceUrls": [
+     "https://github.com/chocotan/pixelmaster",
+     "https://github.com/Engineering-Course/CIHP_PGN",
+     "https://lip.sysuhcp.net/",
+     "https://github.com/lemondan/HumanParsing-Dataset"
+    ],
+    "notes": "待实际训练、导出及资格检查后填写 artifact；0 bytes / empty sha 明确表示未知，不是已发布权重。来源 URL 仅为自有源码，不是可下载模型。独立矩形 ABI: image F32 [1,3,512,384] RGB01，logits F32 [1,11,512,384]；pm_body_shaping_local_inputs_v1。输出按原 bbox 比例恢复至最大边512，类别编码为0/10/.../100；class0含torso/head/background，不能用mask>0代替整人前景。不得复用29类或其它人的union mask；商用及再分发审核 pending。"
+   }
+  },
+  {
+   "id": "pm-landmark-142",
+   "filename": "pm_landmark_142.onnx",
+   "task": "自研 Stage-1 142 点高精度人脸关键点 + 逐点遮挡可见度 + 3D 头部欧拉姿态（EfficientNet-B0 FPN+DSNT）",
+   "required": false,
+   "source": {
+    "project": "PixelMaster pm-landmark-194 (Stage 1 Primary-142)",
+    "revision": "v1",
+    "url": "https://github.com/pixelmaster-studio/models",
+    "upstream": "https://github.com/pixelmaster-studio/models"
+   },
+   "artifact": {
+    "bytes": 24326027,
+    "sha256": "8ab8ef747a56e384cb25aa1f96912238004a1282fa088cf5a548bcb8651aa4c7"
+   },
+   "compliance": {
+    "codeLicense": "MIT",
+    "modelLicense": "MIT",
+    "trainingData": "FFHQ + EasyPortrait + LaPa + CelebAMask-HQ + CRHD-3K（38.9k 多姿态/遮挡/棚拍人像）",
+    "trainingDataLicense": "遵循公开数据集各自协议",
+    "commercialUse": "allowed",
+    "redistribution": "allowed",
+    "approval": "approved",
+    "evidenceUrls": [
+     "https://github.com/pixelmaster-studio/models"
+    ],
+    "notes": "输入 input [1,3,192,192] ImageNet 归一化 RGB（1.48x 人脸方框），输出 landmarks_142 [1,142,2] ([0,1])、visibility_142 [1,142] ([0,1])、pose_euler [1,3] (pitch/yaw/roll deg)。验证集 NME_iod=1.50% (0.91px), visMAE=0.043, poseMAE=0.84deg，GPU 1.64ms。"
+   }
+  },
+  {
+   "id": "pm-landmark-ext52",
+   "filename": "pm_landmark_ext52.onnx",
+   "task": "自研 Stage-2 52 点额头/发际线/颅顶/太阳穴扩展关键点（MobileNetV3-Large Umeyama 对齐 FPN+DSNT）",
+   "required": false,
+   "source": {
+    "project": "PixelMaster pm-landmark-194 (Stage 2 Extension-52)",
+    "revision": "v1",
+    "url": "https://github.com/pixelmaster-studio/models",
+    "upstream": "https://github.com/pixelmaster-studio/models"
+   },
+   "artifact": {
+    "bytes": 15393216,
+    "sha256": "dc738e91cbd5bcb6c3dca0d8a722eabde0081beeaab323df7caa4b24baf5bf22"
+   },
+   "compliance": {
+    "codeLicense": "MIT",
+    "modelLicense": "MIT",
+    "trainingData": "FFHQ + EasyPortrait + LaPa + CelebAMask-HQ + CRHD-3K（38.9k 多姿态/遮挡/棚拍人像）",
+    "trainingDataLicense": "遵循公开数据集各自协议",
+    "commercialUse": "allowed",
+    "redistribution": "allowed",
+    "approval": "approved",
+    "evidenceUrls": [
+     "https://github.com/pixelmaster-studio/models"
+    ],
+    "notes": "输入 input [1,3,128,128] ImageNet 归一化 RGB（由主 142 点轮廓 109..141 做 Umeyama 相似变换对齐至 EXT_TARGET_33），输出 landmarks_ext52 [1,52,2] ([0,128] 像素坐标)，与 Stage-1 合并构成 194 点全头颅点位。验证集平均误差 0.97px (NME=1.61%)，GPU 1.13ms。"
+   }
+  }
+ ]
+}

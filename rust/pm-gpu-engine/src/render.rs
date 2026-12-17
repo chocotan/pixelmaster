@@ -63,6 +63,43 @@ impl WgpuRenderEngine {
         portrait: &crate::uniforms::portrait::PortraitParams,
         region: Option<[u32; 4]>,
     ) -> Result<GpuFrame> {
+        self.render_adjusted(params, curves, records, local_color, portrait, region, None)?
+            .into_sdr()
+    }
+
+    /// Submit SDR grading directly into a caller-owned texture from this engine's device.
+    /// Use a single-layer, single-sample, single-mip D2 Rgba8Unorm texture with
+    /// STORAGE_BINDING | TEXTURE_BINDING, sized to the ROI (not the full canvas).
+    /// Region is [x, y, width, height]; its origin must match geometry.tile_origin.
+    /// None covers the remaining canvas from that origin. Portrait/tools and synchronous
+    /// local mask or color-binding rebuilds are unsupported. Sample on the same queue
+    /// after this call; success means submission, not GPU completion.
+    #[allow(clippy::too_many_arguments)]
+    pub fn render_adjusted_to_texture(
+        &self,
+        params: &crate::uniforms::RenderParams,
+        curves: &crate::uniforms::color::ColorSidecars,
+        records: &[crate::uniforms::local::LocalControlRecord],
+        local_color: &crate::uniforms::local_color::LocalColorSidecars,
+        portrait: &crate::uniforms::portrait::PortraitParams,
+        region: Option<[u32; 4]>,
+        target: &wgpu::Texture,
+    ) -> anyhow::Result<()> {
+        self.render_adjusted(params, curves, records, local_color, portrait, region, Some(target))?
+            .into_submitted()
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn render_adjusted(
+        &self,
+        params: &crate::uniforms::RenderParams,
+        curves: &crate::uniforms::color::ColorSidecars,
+        records: &[crate::uniforms::local::LocalControlRecord],
+        local_color: &crate::uniforms::local_color::LocalColorSidecars,
+        portrait: &crate::uniforms::portrait::PortraitParams,
+        region: Option<[u32; 4]>,
+        target: Option<&wgpu::Texture>,
+    ) -> Result<crate::core_pipeline::CoreOutput> {
         local_color.validate()?;
         portrait.validate()?;
         crate::uniforms::local::validate_records(records)?;
@@ -110,37 +147,11 @@ impl WgpuRenderEngine {
             canvas_width: params.geometry.canvas_size[0],
             canvas_height: params.geometry.canvas_size[1],
             mip: 0,
-        });
-        let frame_res = if let Some(roi) = roi {
-            core.as_mut().unwrap().render_with_local_roi(
-                &self.context,
-                pool,
-                graph,
-                staging,
-                source.as_ref().unwrap(),
-                params,
-                curves,
-                sidecars,
-                records,
-                local_color,
-                portrait,
-                roi,
-            )
-        } else {
-            core.as_mut().unwrap().render_with_local(
-                &self.context,
-                pool,
-                graph,
-                staging,
-                source.as_ref().unwrap(),
-                params,
-                curves,
-                sidecars,
-                records,
-                local_color,
-                portrait,
-            )
-        };
+        }).unwrap_or_else(|| crate::core_pipeline::CorePipeline::roi(params));
+        let frame_res = core.as_mut().unwrap().render_with_local_roi(
+            &self.context, pool, graph, staging, source.as_ref().unwrap(), params, curves,
+            sidecars, records, local_color, portrait, roi, target,
+        );
         {
             let _post_span = pm_render_contract::span_timing::SpanTimer::start("wgpu.postRender", "backend.wgpu");
             graph.cache.submitted();

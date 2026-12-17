@@ -9,6 +9,7 @@ crate-type = ["rlib", "cdylib"]
 [features]
 default = []
 portrait-qa = []
+local-retouch = []
 native-capi = []
 wgpu-backend = ["dep:pm-gpu-engine", "pm-engine/wgpu-backend"]
 

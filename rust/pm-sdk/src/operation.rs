@@ -103,6 +103,29 @@ impl CancellationToken {
         self.check_stamp_locked(stamp)?;
         publish()
     }
+    pub(crate) fn commit_with_interest<T>(
+        &self,
+        stamp: &OperationStamp,
+        interest: Option<&(Self, OperationStamp)>,
+        publish: impl FnOnce() -> Result<T>,
+    ) -> Result<T> {
+        let Some((other, other_stamp)) = interest else {
+            return self.with_current_operation_commit(stamp, publish);
+        };
+        // An SDK client can supply the same token twice or reverse their order.
+        match Arc::as_ptr(&self.2).cmp(&Arc::as_ptr(&other.2)) {
+            std::cmp::Ordering::Equal => self.with_current_operation_commit(stamp, || {
+                self.check_stamp_locked(other_stamp)?;
+                publish()
+            }),
+            std::cmp::Ordering::Less => self.with_current_operation_commit(stamp, || {
+                other.with_current_operation_commit(other_stamp, publish)
+            }),
+            std::cmp::Ordering::Greater => other.with_current_operation_commit(other_stamp, || {
+                self.with_current_operation_commit(stamp, publish)
+            }),
+        }
+    }
     fn check_stamp_locked(&self, stamp: &OperationStamp) -> Result<()> {
         ensure!(
             Arc::ptr_eq(&self.1, &stamp.owner),

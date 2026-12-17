@@ -2,7 +2,6 @@
 
 pub(crate) use super::features::preprocess::RetouchPreprocessCache;
 use super::*;
-use crate::cache_hub::SessionCacheHub;
 use crate::runtime::model_manager::{self, ManagedModel, ModelManager};
 use pm_render_contract::gpu_budget::{
     GpuAdmissionDecision, GpuConsumerKind, GpuPriority, GpuReservationLease, GpuReservationRequest,
@@ -15,18 +14,6 @@ pub(crate) type RetouchModelKey = model_manager::ModelKey;
 pub(crate) type AcquireSlotOutcome = model_manager::AcquireSlotOutcome<RetouchEndpointModel>;
 pub(crate) type PoolSlotLease = model_manager::PoolSlotLease<RetouchEndpointModel>;
 
-pub(super) fn preferred_provider(cpu: bool) -> &'static str {
-    if cpu {
-        "cpu"
-    } else if cfg!(windows) {
-        "auto"
-    } else if cfg!(target_os = "macos") {
-        "coreml"
-    } else {
-        "cuda"
-    }
-}
-
 impl ManagedModel for RetouchEndpointModel {
     const RECLAIM_HOOK_ID: &'static str = "retouch_model_pool";
 
@@ -36,6 +23,10 @@ impl ManagedModel for RetouchEndpointModel {
 
     fn is_cpu(&self) -> bool {
         self.execution_provider() == Some(pm_ai::retouch_endpoint::RetouchExecutionProvider::Cpu)
+    }
+
+    fn matches_provider(&self, ep: &str) -> bool {
+        self.execution_provider().is_some_and(|provider| provider.label().eq_ignore_ascii_case(ep))
     }
 
     fn unload(&mut self) {
@@ -66,6 +57,12 @@ impl Default for WarmupState {
     }
 }
 
+impl Drop for WarmupState {
+    fn drop(&mut self) {
+        self.generation.fetch_add(1, Ordering::AcqRel);
+    }
+}
+
 pub(crate) struct ForegroundLease {
     foreground: Arc<AtomicUsize>,
     gpu_coord: Option<Arc<crate::runtime::GlobalGpuBudgetCoordinator>>,
@@ -74,6 +71,7 @@ pub(crate) struct ForegroundLease {
 impl WarmupState {
     pub fn enter(&self) -> ForegroundLease {
         self.foreground.fetch_add(1, Ordering::AcqRel);
+        self.generation.fetch_add(1, Ordering::AcqRel);
         ForegroundLease {
             foreground: self.foreground.clone(),
             gpu_coord: None,
@@ -84,14 +82,10 @@ impl WarmupState {
         &self,
         gpu_coord: Arc<crate::runtime::GlobalGpuBudgetCoordinator>,
     ) -> ForegroundLease {
-        let count = self.foreground.fetch_add(1, Ordering::AcqRel) + 1;
-        if count == 1 {
-            gpu_coord.set_foreground_active(true);
-        }
-        ForegroundLease {
-            foreground: self.foreground.clone(),
-            gpu_coord: Some(gpu_coord),
-        }
+        let mut lease = self.enter();
+        gpu_coord.enter_foreground();
+        lease.gpu_coord = Some(gpu_coord);
+        lease
     }
 
     pub fn invalidate(&self) {
@@ -114,11 +108,9 @@ impl WarmupState {
 
 impl Drop for ForegroundLease {
     fn drop(&mut self) {
-        let prev = self.foreground.fetch_sub(1, Ordering::AcqRel);
-        if prev == 1 {
-            if let Some(gpu) = &self.gpu_coord {
-                gpu.set_foreground_active(false);
-            }
+        self.foreground.fetch_sub(1, Ordering::AcqRel);
+        if let Some(gpu) = &self.gpu_coord {
+            gpu.leave_foreground();
         }
     }
 }
@@ -133,73 +125,47 @@ pub(crate) fn estimate_model_resident_bytes(preset: pm_ai::retouch_endpoint::Ret
 }
 
 impl Session {
-    /// Speculative startup prewarm after `first_paint + idle` (`P0-1`, `P1-1`).
-    /// Never bypasses GPU tier caps (`conservative_unknown` => `startup_top_k == 0`), always
-    /// uses `canonical_prewarm_shape()` (`256/512/832px`), and yields on foreground work.
+    /// Only recent explicit model requests are candidates. Never discover or enable stages.
     pub fn prewarm_retouch_background(&mut self) {
-        if self.doc.analysis.is_none() {
+        let generation = self.warmup.generation.fetch_add(1, Ordering::AcqRel) + 1;
+        if self.doc.analysis.is_none() || self.retouch.model_lru.is_empty()
+            || self.warmup.foreground.load(Ordering::Acquire) != 0 {
             return;
         }
         let Some(directory) = self.config.retouch_models_dir.clone() else {
             return;
         };
-        if let Err(error) = self.configure_ai_runtime() {
-            eprintln!("[pm-sdk] prewarm runtime unavailable: {error:#}");
-            return;
-        }
-
         let gpu_coord = self.cache_hub.gpu_coordinator();
+        let epoch = gpu_coord.prewarm_epoch();
+        if gpu_coord.pressure_trim_requested() { gpu_coord.clear_pressure_flags_if_relaxed(); }
+        if !gpu_coord.can_prewarm(epoch) { return; }
         let (tier, _) = gpu_coord.resolved_tier();
         let cpu =
             self.config.backend == crate::Backend::Cpu || pm_ai::session::pm_ai_cpu_enabled();
 
         // In conservative unknown-VRAM mode, speculative GPU prewarm is explicitly forbidden.
-        if !cpu && (tier.conservative_mode || tier.startup_top_k == 0) {
+        if !cpu && (tier.conservative_mode || tier.startup_top_k == 0
+            || gpu_coord.device_key().physical_uuid().is_none()) {
             return;
         }
 
-        let mut jobs = Vec::new();
-        let max_warmup = if cpu {
-            self.retouch
-                .vram_strategy
-                .max_resident_cpu_retouch_sessions()
+        let limit = if cpu {
+            self.retouch.vram_strategy.max_resident_cpu_retouch_sessions()
         } else {
-            tier.startup_top_k
-                .min(self.retouch.vram_strategy.max_resident_retouch_sessions())
+            self.retouch.vram_strategy.max_resident_retouch_sessions()
         };
-        if max_warmup == 0 {
-            return;
-        }
-
-        for spec in super::registry::registered_model_warmup_stages() {
-            if jobs.len() >= max_warmup {
-                break;
-            }
-            let index = spec.id.index();
-            let key = spec.preset.key();
-            let paths = pm_ai::model_paths::resolve_retouch_paths(&directory, key);
-            if !paths.model.is_file() {
-                continue;
-            }
-            self.retouch.touch_model(index);
-            jobs.push((
-                STAGE_SPECS[index].preset,
-                self.retouch.models[index].clone(),
-                paths.model.clone(),
-                if spec.id.is_tiled() { "tiled" } else { "single_pass" },
-            ));
-        }
-
-        let generation = self.warmup.generation.fetch_add(1, Ordering::AcqRel) + 1;
+        let max_warmup = limit.min(if cpu { 1 } else { tier.startup_top_k });
+        let jobs: Vec<_> = self.retouch.model_lru.iter().rev().filter_map(|&i| {
+            let spec = STAGE_SPECS[i];
+            let digests = self.retouch.last_model_digests[i]?;
+            Some((spec.preset, digests, if spec.id.is_tiled() { "tiled" } else { "single_pass" }))
+        }).collect();
+        if max_warmup == 0 || jobs.is_empty() || self.configure_ai_runtime().is_err() { return; }
+        let Ok(catalog) = pm_ai::model_paths::ModelCatalogSnapshot::capture_runtime() else { return };
         let current = self.warmup.generation.clone();
         let foreground = self.warmup.foreground.clone();
         let cache_dir = self.config.cache_dir.clone();
         let cache_store = self.cache_hub.store().cloned();
-        let slots = self.retouch.models.clone();
-        let cpu_limit = self
-            .retouch
-            .vram_strategy
-            .max_resident_cpu_retouch_sessions();
         let device_uuid = gpu_coord.device_key().canonical_uuid_or_key();
         let cache_hub = Arc::clone(&self.cache_hub);
         let pool = Arc::clone(&self.retouch_pool);
@@ -208,151 +174,66 @@ impl Session {
         let result = std::thread::Builder::new()
             .name("pm-retouch-prewarm".into())
             .spawn(move || {
-                for (preset, slot, model_path, tiling) in jobs {
-                    while foreground.load(Ordering::Acquire) > 0 {
-                        if current.load(Ordering::Acquire) != generation {
-                            return;
-                        }
-                        std::thread::sleep(std::time::Duration::from_millis(20));
-                    }
-                    if current.load(Ordering::Acquire) != generation
-                        || gpu_coord.pressure_trim_requested()
-                    {
-                        return;
-                    }
-                    let cpu_residents = slots
-                        .iter()
-                        .filter_map(|s| s.try_lock().ok())
-                        .filter(|s| {
-                            s.as_ref().is_some_and(|m| {
-                                m.session_loaded()
-                                    && m.execution_provider()
-                                        == Some(
-                                            pm_ai::retouch_endpoint::RetouchExecutionProvider::Cpu,
-                                        )
-                            })
-                        })
-                        .count();
-                    if cpu_residents >= cpu_limit
-                        && slot
-                            .try_lock()
-                            .ok()
-                            .is_some_and(|m| m.as_ref().is_none_or(|m| !m.session_loaded()))
-                    {
-                        break;
-                    }
-
+                let idle = || current.load(Ordering::Acquire) == generation
+                    && foreground.load(Ordering::Acquire) == 0 && gpu_coord.can_prewarm(epoch)
+                    && Arc::ptr_eq(&cache_hub.gpu_coordinator(), &gpu_coord);
+                let mut warmed = 0;
+                for (preset, digests, tiling) in jobs {
+                    if warmed >= max_warmup || !idle() { return; }
                     let resident_bytes = estimate_model_resident_bytes(preset);
-                    let (model_sha, ext_sha) = cache_hub
-                        .model_digests(&model_path)
-                        .unwrap_or(([0; 32], None));
-                    let mut use_cpu = cpu;
-                    let mut pool_key = RetouchModelKey::build_with_contract(
-                        preset.key(),
-                        model_sha,
-                        ext_sha,
-                        preferred_provider(use_cpu),
-                        &device_uuid,
-                        tiling,
-                        true,
+                    let ep = if cpu { "cpu" } else { "cuda" };
+                    let key = RetouchModelKey::build_with_contract(
+                        preset.key(), digests.0, digests.1, ep, &device_uuid, tiling, true,
                     );
-                    let ticket = match pool.acquire_or_begin_load(
-                        &pool_key,
-                        Arc::clone(&slot),
-                        &gpu_coord,
-                    ) {
-                        AcquireSlotOutcome::Hit { .. } => {
-                            continue;
-                        }
-                        AcquireSlotOutcome::LoadOwner(t) => t,
+                    let Ok(binding) = catalog.verified_retouch_binding(&directory, preset.key()) else { continue };
+                    let paths = pm_ai::retouch_endpoint::RetouchPaths::from_model(&binding.path);
+                    if cache_hub.model_digests(&paths.model).ok() != Some(digests) { continue; }
+                    let candidate = if cpu {
+                        RetouchEndpointModel::new_research(preset, paths)
+                    } else {
+                        RetouchEndpointModel::new_accelerated(preset, paths)
                     };
-
-                    let mut _gpu_lease: Option<GpuReservationLease> = None;
-                    let active_ticket = if !use_cpu {
+                    let Ok(mut model) = candidate else { continue };
+                    model.set_cache_dir(cache_dir.clone());
+                    model.set_cache_store(cache_store.clone());
+                    let (h, w) = model.canonical_prewarm_shape();
+                    let shape = format!("1x{}x{h}x{w}", preset.input_channels());
+                    let peak = gpu_coord.verified_shape_peak(&key.slot_label(), &shape);
+                    if !cpu && peak.is_none() { continue; }
+                    if !idle() { return; }
+                    let Some(ticket) = pool.try_begin_prewarm(&key, &gpu_coord, limit) else { continue };
+                    let _workspace = if !cpu {
                         let req = GpuReservationRequest {
                             consumer: GpuConsumerKind::Warmup,
                             priority: GpuPriority::Speculative,
                             resident_bytes,
-                            verified_peak_workspace_bytes: Some(
-                                preset.model_bytes().max(48 * 1024 * 1024),
-                            ),
-                            fallback_workspace_bytes: 96 * 1024 * 1024,
+                            verified_peak_workspace_bytes: peak,
+                            fallback_workspace_bytes: 0,
                             adds_model_session: true,
                             allow_cpu_fallback: false,
                             label: format!("warmup:{}", preset.key()),
                         };
-                        match ticket.reserve_gpu_slot(&req) {
+                        let transfer = (h * w * (preset.input_channels() + preset.output_channels()) * 4) as u64;
+                        match ticket.reserve_gpu_slot_with_transfer(&req, transfer) {
                             GpuAdmissionDecision::Granted { reservation_id } => {
-                                _gpu_lease = Some(GpuReservationLease::new(
-                                    reservation_id,
-                                    gpu_coord.clone(),
-                                ));
-                                ticket
+                                Some(GpuReservationLease::new(reservation_id, gpu_coord.clone()))
                             }
-                            GpuAdmissionDecision::DegradeToCpu { .. } => {
-                                ticket.cancel();
-                                use_cpu = true;
-                                pool_key = RetouchModelKey::build_with_contract(
-                                    preset.key(),
-                                    model_sha,
-                                    ext_sha,
-                                    "cpu",
-                                    &device_uuid,
-                                    tiling,
-                                    true,
-                                );
-                                match pool.acquire_or_begin_load(
-                                    &pool_key,
-                                    Arc::clone(&slot),
-                                    &gpu_coord,
-                                ) {
-                                    AcquireSlotOutcome::Hit { .. } => continue,
-                                    AcquireSlotOutcome::LoadOwner(t) => t,
-                                }
-                            }
-                            GpuAdmissionDecision::Rejected { .. } => {
-                                ticket.cancel();
-                                return;
-                            }
+                            _ => return,
                         }
                     } else {
-                        ticket
+                        None
                     };
-
-                    let slot = Arc::clone(active_ticket.slot());
-                    let outcome = (|| -> Result<bool> {
-                        let mut guard = slot
-                            .lock()
-                            .map_err(|_| anyhow::anyhow!("model prewarm lock poisoned"))?;
-                        if guard.is_none() {
-                            let paths =
-                                pm_ai::model_paths::resolve_retouch_paths(&directory, preset.key());
-                            let mut model = if use_cpu {
-                                RetouchEndpointModel::new_research(preset, paths)?
-                            } else {
-                                RetouchEndpointModel::new_accelerated(preset, paths)?
-                            };
-                            model.set_cache_dir(cache_dir.clone());
-                            model.set_cache_store(cache_store.clone());
-                            *guard = Some(model);
-                        }
-                        let model = guard.as_mut().unwrap();
-                        let (pw, ph) = model.canonical_prewarm_shape();
-                        model.prewarm_shape(ph, pw)?;
-                        Ok(model.execution_provider()
-                            == Some(pm_ai::retouch_endpoint::RetouchExecutionProvider::Cpu))
-                    })();
-
-                    match outcome {
-                        Ok(actual_cpu) => {
-                            active_ticket.finish_ready(resident_bytes, use_cpu || actual_cpu);
-                        }
-                        Err(error) => {
-                            active_ticket.cancel();
-                            eprintln!("[pm-sdk] prewarm {}: {error:#}", preset.key());
-                        }
-                    }
-                    std::thread::yield_now();
+                    // Drop the candidate before returning the slot and workspace on any failure.
+                    let mut model = model;
+                    if !idle() || model.prewarm_shape(h, w).is_err() || !idle() { return; }
+                    if !model.matches_provider(ep) || !model.is_shape_warmed(h, w)
+                        || catalog.verified_retouch_binding(&directory, preset.key()).ok() != Some(binding)
+                        || cache_hub.model_digests(model.model_path()).ok() != Some(digests)
+                        || !idle() { return; }
+                    *ticket.slot().lock().unwrap_or_else(|p| p.into_inner()) = Some(model);
+                    if !idle() { return; }
+                    if ticket.finish_ready_checked(resident_bytes, cpu).is_err() { return; }
+                    warmed += 1;
                 }
             });
         if let Err(error) = result {
@@ -360,10 +241,6 @@ impl Session {
         }
     }
 }
-
-/// Keep `SessionCacheHub` type referenced from `model_pool.rs`.
-#[allow(dead_code)]
-fn _cache_hub_link(_hub: &SessionCacheHub) {}
 
 #[cfg(test)]
 mod tests {

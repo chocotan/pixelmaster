@@ -50,15 +50,21 @@ use l3_transfer::{
     transfer_l3_after_l2_slices,
 };
 pub(crate) use params::{
-    degrees, degrees_with_dir, enabled_with_dir, l1_params, native_params,
+    enabled_with_dir, l1_params, native_params, released_degrees,
     warp_delta_mask, without_retouch_model_params,
 };
 use params::{
-    geometry_cache_key, l1_cache_key, non_face_l1_params, recipe_has_l3_grading, SparseSubParams,
+    degrees_with_dir, geometry_cache_key, l1_cache_key, non_face_l1_params, recipe_has_l3_grading, SparseSubParams,
 };
+pub(crate) fn degrees(p: &AdjustParams) -> [f32; COUNT] {
+    degrees_with_dir(p, None)
+}
+
 pub(crate) use registry::stage_exec_pos;
+#[cfg(test)]
+pub(crate) use registry::consolidate_disjoint_domain_batches;
 pub(crate) use registry::{
-    consolidate_disjoint_domain_batches, has_active_earlier_dep,
+    has_active_earlier_dep,
     is_tiled_stage, stage_domains, stage_warp_footprint, DomainMask, ExecKind, SkinMaskSlot,
     StageId, WarpZoneMask, COUNT, EXEC_ORDER, STAGE_SPECS,
 };
@@ -153,7 +159,9 @@ pub(super) fn feature_upstream_for_view_mode(
             coarse_upstream_bucket(s)
         };
         up.push(val);
-        if earlier == StageId::Qyd.index() {
+        // Both under-eye stages blend with wocan protection. A downstream model
+        // consumes that blend, even when Hyq is the only active eye correction.
+        if earlier == StageId::Qyd.index() || (earlier == StageId::Hyq.index() && s > 0.0) {
             let wk = if s > 0.0 {
                 let w = wocan_keep.clamp(0.0, 1.0);
                 if exact {
@@ -345,7 +353,7 @@ pub(crate) struct RetouchRuntime {
     model_lru: Vec<usize>,
     caches: [Option<Cache>; 4],
     region_caches: Vec<Cache>,
-    feature_delta_cache: HashMap<FeatureDeltaKey, Vec<features::CachedFeatureDelta512>>,
+    feature_delta_cache: HashMap<FeatureDeltaKey, Arc<Vec<features::CachedFeatureDelta512>>>,
     partial_feature_deltas: HashMap<FeatureDeltaKey, Vec<features::CachedFeatureDelta512>>,
     feature_delta_order: std::collections::VecDeque<FeatureDeltaKey>,
     pub(super) raw_wrinkles_512: HashMap<u64, Vec<f32>>,
@@ -355,6 +363,8 @@ pub(crate) struct RetouchRuntime {
     pub(super) ram_tiled_stage_order: std::collections::VecDeque<RamTiledStageKey>,
     pub(super) ram_tiled_stage_bytes: usize,
     pub(super) draft_l1_l2_cache: Option<DraftL1L2Cache>,
+    // At most one exact canonical pair per active photo. Never an export or model input.
+    zoom_material: Option<Arc<render::ZoomMaterial>>,
     stage_coverages: HashMap<String, [Option<pm_render_contract::StageCoverage>; COUNT]>,
     l1_snapshots: HashMap<String, AdjustParams>,
     makeup_protect_masks: HashMap<String, (u64, Arc<Vec<f32>>)>,
@@ -390,6 +400,7 @@ impl RetouchRuntime {
             ram_tiled_stage_order: std::collections::VecDeque::new(),
             ram_tiled_stage_bytes: 0,
             draft_l1_l2_cache: None,
+            zoom_material: None,
             stage_coverages: HashMap::new(),
             l1_snapshots: HashMap::new(),
             makeup_protect_masks: HashMap::new(),
@@ -573,6 +584,7 @@ impl RetouchRuntime {
     /// Invalidate only the currently open photo's L2 caches (e.g. when its AI analysis or DCP
     /// changes), preserving stashed L2 entries for other photos and loaded model sessions (`P1-5`).
     pub(crate) fn invalidate_active_photo_preserving_l2(&mut self) {
+        self.zoom_material = None;
         self.partial_feature_deltas.clear();
         self.raw_wrinkles_512.clear();
         self.caches = std::array::from_fn(|_| None);
@@ -706,7 +718,7 @@ impl RetouchRuntime {
             self.feature_delta_order.remove(pos);
         }
         self.feature_delta_order.push_back(key.clone());
-        self.feature_delta_cache.insert(key, deltas);
+        self.feature_delta_cache.insert(key, Arc::new(deltas));
         while self.feature_delta_cache.len() > FEATURE_DELTA_CACHE_LIMIT {
             if let Some(evict) = self.feature_delta_order.pop_front() {
                 self.feature_delta_cache.remove(&evict);
@@ -733,7 +745,7 @@ impl RetouchRuntime {
             .iter()
             .rev()
             .find(|k| k.stage == stage && k.geom_key == geom_key)
-            .and_then(|k| self.feature_delta_cache.get(k).map(|deltas| (k.clone(), deltas.clone())))
+            .and_then(|k| self.feature_delta_cache.get(k).map(|deltas| (k.clone(), deltas.as_ref().clone())))
     }
 
     pub(super) fn insert_tiled_block(
@@ -883,6 +895,7 @@ struct Stage {
     quality: StageQuality,
     data: StageData,
     gpu_tag: u64,
+    flyaway_coverage: Option<Box<[u8]>>,
 }
 
 impl Stage {
@@ -897,6 +910,7 @@ impl Stage {
             quality,
             data,
             gpu_tag: next_gpu_tag(),
+            flyaway_coverage: None,
         }
     }
 }
@@ -1131,7 +1145,8 @@ fn pixels_resident_bytes(px: &Pixels) -> u64 {
 }
 
 fn stage_resident_bytes(st: &Stage) -> u64 {
-    match &st.data {
+    let coverage = st.flyaway_coverage.as_ref().map_or(0, |v| v.len() as u64);
+    coverage + match &st.data {
         StageData::Full(px) => pixels_resident_bytes(px),
         StageData::Sparse(patches) => patches
             .iter()

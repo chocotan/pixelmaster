@@ -209,10 +209,9 @@ fn local_at(point: vec2<i32>, layer: i32) -> vec4<f32> {
 fn local_sample(xy: vec2<i32>, layer: i32) -> vec4<f32> {
     if p.resources.w == 0u { return clean4(local_at(xy,layer)); }
     let uv = textureLoad(local_coordinates,xy,0).rg;
-    let position = uv*vec2<f32>(textureDimensions(local_image))-0.5;
-    // The mask-to-grid producer is bilinear; native control-field consumers are nearest.
-    let nearest = vec2<i32>(floor(position + 0.5));
-    return clean4(local_at(nearest,layer));
+    // This grid holds resolved controls, not continuous mask coverage.
+    let cell = vec2i(floor(uv * vec2f(textureDimensions(local_image))));
+    return clean4(local_at(cell,layer));
 }
 @compute @workgroup_size(8,8)
 fn main(@builtin(global_invocation_id) id: vec3<u32>) {

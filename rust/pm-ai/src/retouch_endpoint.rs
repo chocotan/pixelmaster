@@ -1,7 +1,7 @@
 //! CPU baseline and CUDA-first executor for strength-100 retouch models.
 //!
-//! Callers select a preset and model path. Recorded artifact identities are
-//! provenance only; compatible replacement ONNX files do not require export reports.
+//! Research callers select an explicit model path. Production SDK requests verify
+//! the selected release and export report before acquiring a pooled session.
 //!
 //! Input: interleaved RGB float32 in [0,1], padded on bottom/right by edge repeat
 //! to a multiple of 16, packed NCHW. RGBMask4 additionally packs an explicit mask
@@ -12,6 +12,7 @@
 //! Native RAW/color-domain, multi-person ROI, and full-resolution production
 //! qualification remain outside this module's contract.
 
+use crate::session::CudaArenaStats;
 use anyhow::{ensure, Context, Result};
 use ndarray::Array4;
 use ort::session::Session;
@@ -317,10 +318,9 @@ fn retouch_session_builder_with_ep(
 ) -> Result<ort::session::builder::SessionBuilder> {
     let is_gpu = ep.is_some();
     let provider = ep.unwrap_or_else(|| ort::ep::CPU::default().build().error_on_failure());
-    let builder = crate::session::apply_shared_session_options(
-        Session::builder().map_err(|e| anyhow::anyhow!("ORT builder: {e:?}"))?,
-        Some(&provider),
-    )?
+    // Keep the CUDA BFC arena private. Shared environment allocators would mix
+    // unrelated sessions' allocation counters and corrupt shape calibration.
+    let builder = Session::builder().map_err(|e| anyhow::anyhow!("ORT builder: {e:?}"))?
         .with_no_environment_execution_providers()
         .map_err(|e| anyhow::anyhow!("disable global GPU providers: {e:?}"))?
         .with_execution_providers([provider])
@@ -330,6 +330,21 @@ fn retouch_session_builder_with_ep(
         .with_intra_threads(if is_gpu { 1 } else { crate::session::cpu_intra_threads() })
         .map_err(|e| anyhow::anyhow!("ORT threads: {e:?}"))?;
     Ok(builder)
+}
+
+/// All observations belong to one loaded session and are discarded together.
+#[derive(Default)]
+struct WarmedShapes {
+    keys: HashSet<WarmedShapeKey>,
+    cuda_device_id: Option<i32>,
+    post_load_arena: Option<CudaArenaStats>,
+    last_inferred_shape: Option<(usize, usize, usize)>,
+}
+
+impl WarmedShapes {
+    fn insert(&mut self, key: WarmedShapeKey) {
+        self.keys.insert(key);
+    }
 }
 
 /// Explicit model-path loader with lazy ONNX Runtime session initialization.
@@ -344,19 +359,7 @@ pub struct RetouchEndpointModel {
     inference_ms: f64,
     cache_dir: Option<std::path::PathBuf>,
     cache_store: Option<Arc<pm_cache::CacheStore>>,
-    warmed_shapes: HashSet<WarmedShapeKey>,
-}
-
-pub fn retouch_cuda_policy(preset_key: &str) -> crate::session::CudaExecutionPolicy {
-    use ort::ep::cuda::ConvAlgorithmSearch;
-    crate::session::CudaExecutionPolicy {
-        conv_algo_search: crate::session::configured_conv_algo_override().unwrap_or_else(|| {
-            if preset_key == RetouchPreset::Qsf.key() { ConvAlgorithmSearch::Heuristic }
-            else { ConvAlgorithmSearch::Default }
-        }),
-        conv_max_workspace: false,
-        strict_fp32: true,
-    }
+    warmed_shapes: WarmedShapes,
 }
 
 impl RetouchEndpointModel {
@@ -374,7 +377,7 @@ impl RetouchEndpointModel {
             inference_ms: 0.0,
             cache_dir: None,
             cache_store: None,
-            warmed_shapes: HashSet::new(),
+            warmed_shapes: WarmedShapes::default(),
         })
     }
 
@@ -396,8 +399,8 @@ impl RetouchEndpointModel {
         Ok(sha256)
     }
 
-    /// Try the platform accelerators in order; Windows Auto can fall back to CPU at initialization.
-    /// Honors the shared PM_AI_CPU override. Uses the library
+    /// Prefer the selected CUDA device. Return accelerated session creation failures.
+    /// Honors the shared PM_AI_CPU override (any set value). Uses the library
     /// selected by configure_ort_library / ORT_DYLIB_PATH through ensure_ort_dylib.
     /// CUDA: FP32 (TF32 disabled), heuristic cuDNN, 32 MiB search workspace,
     /// arena extended only as requested. CUDA's own allocations
@@ -413,7 +416,7 @@ impl RetouchEndpointModel {
     pub fn unload_session(&mut self) {
         self.session = None;
         self.execution_provider = None;
-        self.warmed_shapes.clear();
+        self.warmed_shapes = WarmedShapes::default();
     }
 
     pub fn set_cache_store(&mut self, store: Option<Arc<pm_cache::CacheStore>>) {
@@ -423,7 +426,11 @@ impl RetouchEndpointModel {
     /// True stage input shape aligned to `StageSpec::RoiPatch.edge` or single-tile contract
     /// (never speculatively runs a 2048px dummy tensor at startup).
     pub fn canonical_prewarm_shape(&self) -> (usize, usize) {
-        match self.preset {
+        Self::canonical_shape(self.preset)
+    }
+
+    pub fn canonical_shape(preset: RetouchPreset) -> (usize, usize) {
+        match preset {
             RetouchPreset::EyeHxs
             | RetouchPreset::EyeWhiten
             | RetouchPreset::EyelidGen
@@ -444,7 +451,7 @@ impl RetouchEndpointModel {
         let channels = self.preset.input_channels();
         let input_name = if channels == 4 { "rgb_mask" } else { "input" };
         self.session.is_some()
-            && self.warmed_shapes.contains(&WarmedShapeKey {
+            && self.warmed_shapes.keys.contains(&WarmedShapeKey {
                 provider: ep.label(),
                 channels,
                 height,
@@ -454,7 +461,20 @@ impl RetouchEndpointModel {
     }
 
     pub fn warmed_shape_count(&self) -> usize {
-        self.warmed_shapes.len()
+        self.warmed_shapes.keys.len()
+    }
+
+    pub fn cuda_arena_stats(&self) -> Option<CudaArenaStats> {
+        crate::session::session_cuda_arena_stats(self.session.as_ref()?, self.warmed_shapes.cuda_device_id?).ok()
+    }
+
+    pub fn post_load_arena_stats(&self) -> Option<CudaArenaStats> {
+        self.warmed_shapes.post_load_arena
+    }
+
+    /// Actual successful input after padding, excluding speculative warmup and cache hits.
+    pub fn last_inferred_shape(&self) -> Option<(usize, usize, usize)> {
+        self.warmed_shapes.last_inferred_shape
     }
 
     /// Cumulative ORT run wall time, excluding loading, tensor packing and composition.
@@ -485,7 +505,7 @@ impl RetouchEndpointModel {
             width,
             input_name,
         };
-        if self.warmed_shapes.contains(&key) {
+        if self.warmed_shapes.keys.contains(&key) {
             return Ok(());
         }
         if matches!(
@@ -528,12 +548,7 @@ impl RetouchEndpointModel {
     pub fn preset(&self) -> RetouchPreset { self.preset }
     pub fn model_path(&self) -> &Path { &self.paths.model }
     pub fn session_loaded(&self) -> bool { self.session.is_some() }
-    /// Resolve Windows Auto before the model pool commits its GPU reservation.
-    #[cfg(windows)]
-    pub fn initialize_session(&mut self) -> Result<()> {
-        self.session().map(|_| ())
-    }
-    /// None until the session is initialized.
+    /// None until the first nonzero inference initializes a session.
     pub fn execution_provider(&self) -> Option<RetouchExecutionProvider> { self.execution_provider }
     /// True when CUDA acceleration is configured and CPU fallback has not been forced.
     pub fn prefers_cuda(&self) -> bool {
@@ -542,7 +557,7 @@ impl RetouchEndpointModel {
     /// Active CUDA device ordinal when GPU execution is active or preferred; None for CPU baselines.
     pub fn cuda_device_id(&self) -> Option<i32> {
         match self.execution_provider {
-            Some(RetouchExecutionProvider::Cuda) => crate::session::active_cuda_device_id(),
+            Some(RetouchExecutionProvider::Cuda) => self.warmed_shapes.cuda_device_id,
             Some(_) => None,
             None if self.prefer_cuda && !crate::session::pm_ai_cpu_enabled() => {
                 crate::session::active_cuda_device_id()
@@ -699,7 +714,13 @@ impl RetouchEndpointModel {
             self.optimized_cache_path_with_runtime(directory, provider, &runtime)
         }) {Ok(path)=>path,Err(error)=>{eprintln!("[pm-ai] optimized cache unavailable: {error:#}");return source.load(builder).context("load retouch model");}};
         if path.is_file() {
-            match builder.clone().commit_from_file(&path) {Ok(session)=>return Ok(session),Err(error)=>eprintln!("[pm-ai] discard incompatible optimized graph: {error:?}")}
+            match builder.clone().commit_from_file(&path) {
+                Ok(session) => return Ok(session),
+                Err(error) if crate::session::is_cuda_device_loss_message(&format!("{error:?}")) => {
+                    anyhow::bail!("CUDA device lost loading optimized retouch graph: {error:?}")
+                }
+                Err(error) => eprintln!("[pm-ai] discard incompatible optimized graph: {error:?}"),
+            }
             let _=std::fs::remove_file(&path);
         }
         static NEXT:std::sync::atomic::AtomicU64=std::sync::atomic::AtomicU64::new(0);
@@ -727,20 +748,30 @@ impl RetouchEndpointModel {
                 }
                 Ok(session)
             },
-            Err(error)=>{let _=std::fs::remove_file(&temporary);eprintln!("[pm-ai] optimized graph serialization failed: {error:?}");source.load(builder).context("load retouch model")}
+            Err(error) => {
+                let _ = std::fs::remove_file(&temporary);
+                if crate::session::is_cuda_device_loss_message(&format!("{error:#}")) {
+                    return Err(error);
+                }
+                eprintln!("[pm-ai] optimized graph serialization failed: {error:?}");
+                source.load(builder).context("load retouch model")
+            }
         }
     }
 
     fn session(&mut self) -> Result<&mut Session> {
         if self.session.is_none() {
-            self.actual_model_sha256()?;
+            // Never silently adopt replacement bytes between pool admission and lazy load.
+            ensure_digest_current(
+                &self.paths.model, self.verified_model.as_ref().context("missing retouch model digest")?,
+            )?;
             crate::session::ensure_ort_dylib()?;
             if self.prefer_cuda {
                 self.cuda_fallback_reason = None;
                 if crate::session::pm_ai_cpu_enabled() {
                     self.cuda_fallback_reason = Some("PM_AI_CPU is enabled".into());
                 } else {
-                    let providers = crate::session::accelerated_providers_for_policy(retouch_cuda_policy(self.preset.key()));
+                    let providers=crate::session::accelerated_providers(true);
                     let had_accelerated_provider = !providers.is_empty();
                     let mut last_err: Option<String> = (!had_accelerated_provider).then(||"CUDA disabled or unavailable on the selected render adapter".into());
                     for (kind, ep) in providers {
@@ -750,12 +781,13 @@ impl RetouchEndpointModel {
                             Ok(session) => {
                                 let shrink_dev = if kind == crate::session::AcceleratedProvider::Cuda {
                                     crate::session::active_cuda_device_id()
-                                        .filter(|&d| crate::session::ensure_shared_cuda_env_allocator(d))
                                 } else {
                                     None
                                 };
                                 crate::session::record_session_cuda_shrink_device(&session, shrink_dev);
+                                self.warmed_shapes.cuda_device_id = shrink_dev;
                                 self.session = Some(session);
+                                self.warmed_shapes.post_load_arena = self.cuda_arena_stats();
                                 self.execution_provider = Some(match kind {
                                     crate::session::AcceleratedProvider::Cuda => RetouchExecutionProvider::Cuda,
                                     crate::session::AcceleratedProvider::CoreMl => RetouchExecutionProvider::CoreMl,
@@ -765,13 +797,16 @@ impl RetouchEndpointModel {
                                 break;
                             }
                             Err(error) => {
-                                last_err = Some(format!("{}: {error:#}", kind.label()));
+                                if crate::session::is_cuda_device_loss_message(&format!("{error:#}")) {
+                                    return Err(error);
+                                }
+                                last_err = Some(format!("{error:#}"));
                             }
                         }
                     }
                     self.cuda_fallback_reason = last_err;
                     if let Some(reason) = &self.cuda_fallback_reason {
-                        if !cfg!(windows) && had_accelerated_provider && self.session.is_none() {
+                        if had_accelerated_provider && self.session.is_none() {
                             anyhow::bail!(
                                 "retouch {} GPU session init failed (CPU fallback disabled): {reason}",
                                 self.preset.key()
@@ -793,6 +828,9 @@ impl RetouchEndpointModel {
                 self.unload_session();
                 return Err(error);
             }
+            crate::portrait_trace::event("retouch_load", || serde_json::json!({
+                "preset": self.preset.key(), "provider": self.execution_provider.map(|ep| ep.label()),
+            }));
         }
         Ok(self.session.as_mut().expect("initialized above"))
     }

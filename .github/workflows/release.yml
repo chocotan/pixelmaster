@@ -1,375 +1,85 @@
-name: Release (Linux / macOS / Windows)
+name: Desktop release candidate (Linux x64)
 
 on:
   push:
-    tags:
-      - "v*"
+    tags: ['v*']
   workflow_dispatch:
-    inputs:
-      version:
-        description: "Release version tag override (e.g. v0.1.3); empty uses ref name"
-        type: string
-        default: ""
-      publish:
-        description: "Create or update a GitHub Release after building (manual dispatch only)"
-        type: boolean
-        default: false
-      draft:
-        description: "Publish as draft GitHub Release (manual dispatch only)"
-        type: boolean
-        default: false
-      bundle_models:
-        description: "Bundle reviewed, SHA-256 verified AI models into installers (requires release approvals)"
-        type: boolean
-        default: false
-      platforms:
-        description: "Target platforms to package (manual dispatch only)"
-        type: choice
-        default: all
-        options:
-          - all
-          - windows-macos
-          - windows
-          - macos
-          - linux
 
 permissions:
   contents: read
 
 concurrency:
-  group: release-${{ github.ref }}
+  group: desktop-release-${{ github.ref }}
   cancel-in-progress: false
 
-env:
-  CARGO_TERM_COLOR: always
-  HF_MODEL_REPO: chocotan2026/pixelmaster
-
 jobs:
-  plan:
-    name: Select Release Platforms
-    runs-on: ubuntu-latest
-    outputs:
-      matrix: ${{ steps.select.outputs.matrix }}
-    steps:
-      - id: select
-        env:
-          EVENT_NAME: ${{ github.event_name }}
-          PLATFORMS_INPUT: ${{ inputs.platforms || 'all' }}
-        run: |
-          python3 - <<'PY'
-          import json, os
-
-          targets = [
-              {
-                  "label": "Linux x64",
-                  "os": "ubuntu-latest",
-                  "platform": "linux",
-                  "arch": "x64",
-                  "rust_target": "x86_64-unknown-linux-gnu",
-                  "eb_flags": "--linux --x64",
-                  "shell": "bash",
-                  "turbojpeg_source": "vendor",
-              },
-              {
-                  "label": "macOS Apple Silicon (arm64)",
-                  "os": "macos-15",
-                  "platform": "macos",
-                  "arch": "arm64",
-                  "rust_target": "aarch64-apple-darwin",
-                  "eb_flags": "--mac --arm64",
-                  "shell": "bash",
-                  "turbojpeg_source": "pkg-config",
-              },
-              {
-                  "label": "Windows x64",
-                  "os": "windows-latest",
-                  "platform": "windows",
-                  "arch": "x64",
-                  "rust_target": "x86_64-pc-windows-msvc",
-                  "eb_flags": "--win --x64",
-                  "shell": "pwsh",
-                  "turbojpeg_source": "explicit",
-              },
-          ]
-
-          selection = "all" if os.environ["EVENT_NAME"] != "workflow_dispatch" else os.environ["PLATFORMS_INPUT"]
-          allowed = {
-              "all": {"linux", "macos", "windows"},
-              "windows-macos": {"macos", "windows"},
-              "windows": {"windows"},
-              "macos": {"macos"},
-              "linux": {"linux"},
-          }[selection]
-          matrix = {"include": [entry for entry in targets if entry["platform"] in allowed]}
-
-          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as fh:
-              fh.write(f"matrix={json.dumps(matrix, separators=(',', ':'))}\n")
-          PY
-
-  build:
-    name: Build ${{ matrix.label }}
-    needs: plan
-    strategy:
-      fail-fast: false
-      matrix: ${{ fromJson(needs.plan.outputs.matrix) }}
-    runs-on: ${{ matrix.os }}
-    defaults:
-      run:
-        shell: ${{ matrix.shell }}
+  package:
+    runs-on: ubuntu-24.04
     env:
-      TURBOJPEG_SOURCE: ${{ matrix.turbojpeg_source }}
+      CARGO_TERM_COLOR: always
+      CARGO_BUILD_JOBS: 2
+      TURBOJPEG_SOURCE: vendor
     steps:
       - uses: actions/checkout@v4
-
-      - name: Configure MSVC developer environment (Windows)
-        if: matrix.platform == 'windows'
-        uses: ilammy/msvc-dev-cmd@v1
         with:
-          arch: x64
-
-      - name: Cache vcpkg binary packages (Windows)
-        if: matrix.platform == 'windows'
-        uses: actions/cache@v4
-        with:
-          path: build/.vcpkg-bincache
-          key: vcpkg-bincache-win-x64-jpegturbo-v2
-
-      - name: Install native dependencies (Linux)
-        if: matrix.platform == 'linux'
+          persist-credentials: false
+          sparse-checkout: |
+            .github/actions/setup-desktop
+            rust
+            config
+            ml/config/body_parsing
+            docs/technical/licenses
+            scripts
+      - name: Select the artifact version
         run: |
-          sudo apt-get update -qq
-          sudo apt-get install -y -qq build-essential libjpeg-dev liblcms2-dev libclang-dev cmake nasm pkg-config zlib1g-dev rpm patchelf
-          python3 scripts/prepare-libraw.py
-
-      - name: Install native dependencies (macOS)
-        if: matrix.platform == 'macos'
-        run: |
-          brew install libraw jpeg-turbo llvm pkg-config
-          echo "LIBCLANG_PATH=$(brew --prefix llvm)/lib" >> "$GITHUB_ENV"
-          echo "LIBRAW_DIR=$(brew --prefix libraw)" >> "$GITHUB_ENV"
-          echo "PKG_CONFIG_PATH=$(brew --prefix jpeg-turbo)/lib/pkgconfig${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}" >> "$GITHUB_ENV"
-
-      - name: Install native dependencies (Windows)
-        if: matrix.platform == 'windows'
-        run: |
-          $PSNativeCommandUseErrorActionPreference = $true
-          if (-not (Get-Command cmake -ErrorAction SilentlyContinue)) {
-            choco install cmake --installargs 'ADD_CMAKE_TO_PATH=System' -y --no-progress
-            $env:PATH = "C:\Program Files\CMake\bin;$env:PATH"
-          }
-          if (-not (Get-Command nasm -ErrorAction SilentlyContinue)) {
-            choco install nasm -y --no-progress
-            $env:PATH = "C:\Program Files\NASM;$env:PATH"
-          }
-          Get-Command cmake, nasm | Format-Table Name, Source
-          $vcpkgRoot = if ($env:VCPKG_INSTALLATION_ROOT -and (Test-Path "$env:VCPKG_INSTALLATION_ROOT\vcpkg.exe")) { $env:VCPKG_INSTALLATION_ROOT } else { "C:\vcpkg" }
-          $binCache = Join-Path $env:GITHUB_WORKSPACE "build\.vcpkg-bincache"
-          New-Item -ItemType Directory -Force -Path $binCache | Out-Null
-          $env:VCPKG_DEFAULT_BINARY_CACHE = $binCache
-          & "$vcpkgRoot\vcpkg.exe" --vcpkg-root "$vcpkgRoot" install 'libjpeg-turbo[turbojpeg]:x64-windows'
-          if (-not (Test-Path "$vcpkgRoot\installed\x64-windows\lib\turbojpeg.lib")) { throw "TurboJPEG import library is missing" }
-          if (-not (Test-Path "$vcpkgRoot\installed\x64-windows\bin\turbojpeg.dll")) { throw "TurboJPEG runtime DLL is missing" }
-          "VCPKG_ROOT=$vcpkgRoot" | Out-File -FilePath $env:GITHUB_ENV -Append
-          "VCPKG_DEFAULT_TRIPLET=x64-windows" | Out-File -FilePath $env:GITHUB_ENV -Append
-          "TURBOJPEG_LIB_DIR=$vcpkgRoot\installed\x64-windows\lib" | Out-File -FilePath $env:GITHUB_ENV -Append
-          "TURBOJPEG_INCLUDE_DIR=$vcpkgRoot\installed\x64-windows\include" | Out-File -FilePath $env:GITHUB_ENV -Append
-          "TURBOJPEG_DYNAMIC=1" | Out-File -FilePath $env:GITHUB_ENV -Append
-          if (-not (Test-Path "C:\Program Files\LLVM\bin\libclang.dll")) {
-            throw "LLVM libclang.dll is required for LibRaw bindings"
-          }
-          "LIBCLANG_PATH=C:\Program Files\LLVM\bin" | Out-File -FilePath $env:GITHUB_ENV -Append
-          "$vcpkgRoot\installed\x64-windows\bin" | Out-File -FilePath $env:GITHUB_PATH -Append
-          $msvcLink = Join-Path $env:VCToolsInstallDir "bin\Hostx64\x64\link.exe"
-          if (-not (Test-Path $msvcLink)) { throw "MSVC linker not found: $msvcLink" }
-          "CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER=$msvcLink" | Out-File -FilePath $env:GITHUB_ENV -Append
-
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: ${{ matrix.rust_target }}
-      - uses: Swatinem/rust-cache@v2
-        with:
-          workspaces: rust
-          cache-on-failure: true
-          shared-key: release-app-${{ matrix.platform }}-${{ matrix.arch }}
-
-      - uses: pnpm/action-setup@v4
-        with:
-          version: 10
-      - uses: actions/setup-node@v4
-        with:
-          node-version: 22
-          cache: pnpm
-          cache-dependency-path: electron/pnpm-lock.yaml
-
-      - uses: actions/setup-python@v5
-        with:
-          python-version: "3.12"
-
-      - name: Install optional model download client
-        if: github.event_name != 'workflow_dispatch' || inputs.bundle_models
-        run: python -m pip install --quiet --upgrade "huggingface_hub>=0.26"
-
-      - name: Package Windows desktop & CLI release
-        if: matrix.platform == 'windows'
-        env:
-          RAW_TAG: ${{ inputs.version || github.ref_name }}
-          REQUIRE_VALID_VERSION: ${{ github.event_name == 'push' || inputs.publish || false }}
-          BUNDLE_MODELS: ${{ github.event_name != 'workflow_dispatch' || inputs.bundle_models }}
-          HF_TOKEN: ${{ secrets.HF_TOKEN }}
-        run: |
-          $pkgArgs = @{
-            RustTarget = '${{ matrix.rust_target }}'
-            Arch = '${{ matrix.arch }}'
-            KeepManifestEdits = $true
-          }
-          if ($env:RAW_TAG) { $pkgArgs.Version = $env:RAW_TAG }
-          if ($env:REQUIRE_VALID_VERSION -eq 'true') { $pkgArgs.RequireValidVersion = $true }
-          if ($env:BUNDLE_MODELS -eq 'true') { $pkgArgs.BundleModels = $true }
-          & .\scripts\package-windows.ps1 @pkgArgs
-
-      - name: Package macOS desktop & CLI release
-        if: matrix.platform == 'macos'
-        env:
-          RAW_TAG: ${{ inputs.version || github.ref_name }}
-          REQUIRE_VALID_VERSION: ${{ github.event_name == 'push' || inputs.publish || false }}
-          BUNDLE_MODELS: ${{ github.event_name != 'workflow_dispatch' || inputs.bundle_models }}
-          HF_TOKEN: ${{ secrets.HF_TOKEN }}
-          CSC_LINK: ${{ secrets.APPLE_CERTIFICATE }}
-          CSC_KEY_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
-        run: |
-          args=(
-            --arch "${{ matrix.arch }}"
-            --rust-target "${{ matrix.rust_target }}"
-            --keep-manifest-edits
-          )
-          if [ -n "${RAW_TAG:-}" ]; then
-            args+=(--version "$RAW_TAG")
+          if [[ "$GITHUB_REF_TYPE" == tag ]]; then
+            if [[ ! "$GITHUB_REF_NAME" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z]+([.-][0-9A-Za-z]+)*)?$ ]]; then
+              echo 'Expected a version tag such as v1.2.3 or v1.2.3-rc.1' >&2
+              exit 1
+            fi
+            echo "VERSION=$GITHUB_REF_NAME" >> "$GITHUB_ENV"
+          else
+            echo "VERSION=dev-${GITHUB_SHA:0:12}" >> "$GITHUB_ENV"
           fi
-          if [ "${REQUIRE_VALID_VERSION:-false}" = "true" ]; then
-            args+=(--require-valid-version)
-          fi
-          if [ "${BUNDLE_MODELS:-false}" = "true" ]; then
-            args+=(--bundle-models)
-          fi
-          bash scripts/package-macos.sh "${args[@]}"
-
-      - name: Sync version and check base resources (Linux)
-        if: matrix.platform == 'linux'
-        env:
-          RAW_TAG: ${{ inputs.version || github.ref_name }}
-          REQUIRE_VALID_VERSION: ${{ github.event_name == 'push' || inputs.publish || false }}
-        run: |
-          args=(--github-env "$GITHUB_ENV")
-          if [ -n "${RAW_TAG:-}" ]; then
-            args+=(--sync-version "$RAW_TAG")
-          fi
-          if [ "${REQUIRE_VALID_VERSION:-false}" = "true" ]; then
-            args+=(--require-valid-version)
-          fi
-          python scripts/prepare_release_bundle.py "${args[@]}"
-
-      - name: Build Rust N-API addon, headless CLI and C API (Linux)
-        if: matrix.platform == 'linux'
-        run: cargo build --locked --release --manifest-path rust/Cargo.toml --target ${{ matrix.rust_target }} -p pm-napi -p pm-sdk-cli -p pm-sdk-capi
-
-      - name: Copy native addon (Linux)
-        if: matrix.platform == 'linux'
-        env:
-          CARGO_BUILD_TARGET: ${{ matrix.rust_target }}
-        run: node electron/scripts/copy-napi.cjs
-
-      - name: Bundle ONNX Runtime alongside native addon (Linux)
-        if: matrix.platform == 'linux'
-        run: python scripts/fetch-ort-runtime.py --platform ${{ matrix.platform }} --out electron/native
-
-      - name: Bundle native shared libraries alongside native addon (Linux)
-        if: matrix.platform == 'linux'
-        run: |
-          python scripts/bundle-native-deps.py --platform linux --binary electron/native/pm_napi.node --out electron/native
-          for notice in COPYRIGHT LICENSE.LGPL LICENSE.CDDL; do
-            cp "build/libraw-0.22.3-linux/$notice" "electron/native/LibRaw-$notice.txt"
-          done
-
-      - name: Install Electron dependencies (Linux)
-        if: matrix.platform == 'linux'
-        run: pnpm --dir electron install --frozen-lockfile
-
-      - name: Typecheck Electron (Linux)
-        if: matrix.platform == 'linux'
-        run: pnpm --dir electron run typecheck
-
-      - name: Test Electron (Linux)
-        if: matrix.platform == 'linux'
-        run: pnpm --dir electron run test
-
-      - name: Build Electron UI (Linux)
-        if: matrix.platform == 'linux'
-        run: pnpm --dir electron run build
-
-      - name: Stage and verify approved model resources (Linux)
-        if: matrix.platform == 'linux' && (github.event_name != 'workflow_dispatch' || inputs.bundle_models)
-        env:
-          HF_TOKEN: ${{ secrets.HF_TOKEN }}
-        run: python scripts/prepare_release_bundle.py --bundle-models --model-repo "$HF_MODEL_REPO"
-
-      - name: Package Electron desktop installer (Linux x64)
-        if: matrix.platform == 'linux'
-        working-directory: electron
-        run: npx --yes electron-builder@25 ${{ matrix.eb_flags }} --publish never
-
-      - name: Package headless CLI archive (Linux)
-        if: matrix.platform == 'linux'
-        run: |
-          mkdir -p electron/release/cli
-          BIN_DIR="rust/target/${{ matrix.rust_target }}/release"
-          cp "$BIN_DIR/pixelmaster" electron/release/cli/
-          cp electron/native/*.so* electron/release/cli/
-          cp electron/native/LibRaw-*.txt electron/release/cli/
-          python scripts/bundle-native-deps.py \
-            --platform ${{ matrix.platform }} \
-            --binary electron/release/cli/pixelmaster \
-            --out electron/release/cli
-          tar -czf "electron/release/PixelMaster-CLI-${RELEASE_VERSION}-${{ matrix.platform }}-${{ matrix.arch }}.tar.gz" -C electron/release/cli .
-          rm -rf electron/release/cli
-
-      - name: Upload platform release artifacts
-        uses: actions/upload-artifact@v4
+      - uses: ./.github/actions/setup-desktop
         with:
-          name: dist-${{ matrix.platform }}-${{ matrix.arch }}
+          target: x86_64-unknown-linux-gnu
+      - name: Run the existing CPU and shader checks
+        env:
+          CARGO_PROFILE_TEST_DEBUG: 0
+        run: |
+          cargo test --locked -p pm-render-contract --lib
+          cargo test --locked -p pm-gpu-engine --test shaders
+      - name: Build and package the Linux executable without models
+        run: python3 scripts/package-linux.py "$VERSION"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: desktop-linux-x64
           path: |
-            electron/release/*.AppImage
-            electron/release/*.deb
-            electron/release/*.dmg
-            electron/release/*.exe
-            electron/release/*.zip
-            electron/release/*.tar.gz
+            dist/PixelMaster-*-linux-x64.tar.gz
+            dist/SHA256SUMS.txt
           if-no-files-found: error
 
-  publish:
-    name: Create GitHub Release & Upload Artifacts
-    needs: build
+  draft:
+    needs: package
+    if: github.event_name == 'push' && github.ref_type == 'tag'
+    runs-on: ubuntu-24.04
     permissions:
       contents: write
-    runs-on: ubuntu-latest
-    if: (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')) || (github.event_name == 'workflow_dispatch' && inputs.publish)
     steps:
       - uses: actions/download-artifact@v4
         with:
-          pattern: dist-*
-          path: release-artifacts
-          merge-multiple: true
-
-      - name: Generate SHA256SUMS.txt
-        working-directory: release-artifacts
+          name: desktop-linux-x64
+          path: dist
+      - name: Create a draft for manual review, never update a public release
+        working-directory: dist
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
         run: |
-          sha256sum * > SHA256SUMS.txt
-          cat SHA256SUMS.txt
-
-      - name: Create GitHub Release & upload all platform artifacts
-        uses: softprops/action-gh-release@v2
-        with:
-          tag_name: ${{ inputs.version || github.ref_name }}
-          name: PixelMaster Studio ${{ inputs.version || github.ref_name }}
-          draft: ${{ github.event_name == 'workflow_dispatch' && inputs.draft || false }}
-          generate_release_notes: true
-          files: release-artifacts/*
+          sha256sum --check --strict SHA256SUMS.txt
+          test "$(gh api "repos/$GH_REPO/commits/$GITHUB_REF_NAME" --jq .sha)" = "$GITHUB_SHA"
+          gh release create "$GITHUB_REF_NAME" --verify-tag --draft \
+            --title "PixelMaster $GITHUB_REF_NAME" \
+            --notes "Linux x64 desktop candidate, built on Ubuntu 24.04. Requires system LibRaw, Vulkan and a graphical session. No models or ONNX Runtime are included. Review notices, corresponding source and real-device results before publishing. Source: $GITHUB_SERVER_URL/$GH_REPO/tree/$GITHUB_SHA" \
+            "PixelMaster-$GITHUB_REF_NAME-linux-x64.tar.gz" SHA256SUMS.txt

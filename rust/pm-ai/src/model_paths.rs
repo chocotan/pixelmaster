@@ -11,19 +11,23 @@ use std::{
 };
 
 use anyhow::{Context, Result};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
+
+mod catalog;
+pub use catalog::{ModelCatalogGuard, ModelCatalogSnapshot, VerifiedRuntimeBinding};
 
 pub use crate::retouch_endpoint::RetouchPaths;
 
 const DEFAULT_MODEL_PATHS_JSON: &str = include_str!("../../../config/model-paths.json");
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ModelPathsConfig {
     pub schema_version: u32,
     pub models_dir: String,
+    #[serde(deserialize_with = "catalog::unique_entries")]
     pub pretrained: BTreeMap<String, RuntimeModelEntry>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "catalog::unique_entries")]
     pub custom: BTreeMap<String, RuntimeModelEntry>,
     pub retouch_models_dir: String,
     #[serde(default)]
@@ -31,7 +35,7 @@ pub struct ModelPathsConfig {
     pub retouch_models: BTreeMap<String, RetouchModelEntry>,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RuntimeModelEntry {
     pub category: String,
@@ -45,9 +49,16 @@ pub struct RuntimeModelEntry {
     pub manifest_id: Option<String>,
     #[serde(default)]
     pub development_only: bool,
+    #[serde(default = "enabled_by_default")]
+    pub enabled: bool,
+    /// Optional pin to the reviewed source revision, never a replacement for the digest.
+    #[serde(default)]
+    pub version: Option<String>,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+fn enabled_by_default() -> bool { true }
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RetouchModelEntry {
     pub model: String,
@@ -58,7 +69,7 @@ pub struct RetouchModelEntry {
     pub reference_manifest: Option<String>,
 }
 
-fn cached_default() -> Result<&'static ModelPathsConfig> {
+pub(crate) fn cached_default() -> Result<&'static ModelPathsConfig> {
     static CONFIG: OnceLock<Result<ModelPathsConfig, String>> = OnceLock::new();
     match CONFIG.get_or_init(|| {
         serde_json::from_str(DEFAULT_MODEL_PATHS_JSON).map_err(|e| format!("parse model-paths.json: {e}"))
@@ -70,6 +81,9 @@ fn cached_default() -> Result<&'static ModelPathsConfig> {
 
 /// Load `config/model-paths.json`, honoring `PM_MODEL_PATHS_CONFIG` when set.
 pub fn load_config() -> Result<ModelPathsConfig> {
+    if let Some(snapshot) = ModelCatalogSnapshot::entered() {
+        return Ok(snapshot.config().clone());
+    }
     if let Some(custom_path) = std::env::var_os("PM_MODEL_PATHS_CONFIG") {
         let path = PathBuf::from(custom_path);
         let text = std::fs::read_to_string(&path)
@@ -95,14 +109,27 @@ fn find_runtime_entry<'a>(
         })
 }
 
-/// Returns `true` for all configured models (runtime discovery is always enabled).
-pub fn runtime_discovery_allowed(_key_or_filename: &str) -> bool {
-    true
+/// Runtime discovery never revives a removed binding via a legacy flat filename.
+pub fn runtime_discovery_allowed(key_or_filename: &str) -> bool {
+    ModelCatalogSnapshot::capture_runtime().is_ok_and(|snapshot| snapshot.runtime_entry(key_or_filename).is_some())
 }
 
 /// Resolve a runtime model underneath `models_dir`.
 pub fn resolve_runtime_model_file(models_dir: &Path, key_or_filename: &str) -> Option<PathBuf> {
-    Some(resolve_model_file(models_dir, key_or_filename))
+    ModelCatalogSnapshot::capture_runtime().ok()?.runtime_path(models_dir, key_or_filename).ok()
+}
+
+fn configured_file(models_dir: &Path, entry: &RuntimeModelEntry) -> PathBuf {
+    let organized = models_dir.join(&entry.path);
+    // Preserve invalid entries too, so a flat copy never hides a broken installation.
+    let absent = |path: &Path| matches!(path.symlink_metadata(), Err(e) if e.kind() == std::io::ErrorKind::NotFound);
+    if absent(&organized) {
+        let flat = models_dir.join(&entry.filename);
+        if !absent(&flat) {
+            return flat;
+        }
+    }
+    organized
 }
 
 /// Resolve a runtime model (pretrained or custom) underneath `models_dir`.
@@ -113,16 +140,7 @@ pub fn resolve_runtime_model_file(models_dir: &Path, key_or_filename: &str) -> O
 pub fn resolve_model_file(models_dir: &Path, key_or_filename: &str) -> PathBuf {
     if let Ok(cfg) = load_config() {
         if let Some(entry) = find_runtime_entry(&cfg, key_or_filename) {
-            let organized = models_dir.join(&entry.path);
-            // Preserve existing invalid entries too, so strict loaders surface their errors.
-            if !matches!(organized.symlink_metadata(), Err(error) if error.kind() == std::io::ErrorKind::NotFound) {
-                return organized;
-            }
-            let flat = models_dir.join(&entry.filename);
-            if !matches!(flat.symlink_metadata(), Err(error) if error.kind() == std::io::ErrorKind::NotFound) {
-                return flat;
-            }
-            return organized;
+            return configured_file(models_dir, entry);
         }
     }
     models_dir.join(key_or_filename)
@@ -281,7 +299,7 @@ mod tests {
         assert_eq!(cfg.schema_version, 1);
         assert!(cfg.pretrained.contains_key("scrfd"));
         assert!(cfg.pretrained.contains_key("yolov8n_pose"));
-        assert!(cfg.custom.contains_key("body_parsing_lite_v3"));
+        assert!(cfg.custom.contains_key("body_parsing_v5"));
         assert!(cfg.custom.contains_key("face_parsing_segnext22"));
         assert!(cfg.custom.contains_key("pm_landmark_142"));
         assert!(cfg.custom.contains_key("pm_landmark_ext52"));

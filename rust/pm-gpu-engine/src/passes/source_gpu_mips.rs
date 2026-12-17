@@ -55,21 +55,25 @@ impl SourcePyramid {
                     f32::from_le_bytes([c[12], c[13], c[14], c[15]]),
                 ])
                 .collect();
+            let mut transfers = Vec::new();
             let result = (|| {
                 let first_f16: Vec<u8> = cur_px
                     .iter()
                     .flatten()
                     .flat_map(|v| f16::from_f32(v.min(65504.0)).to_le_bytes())
                     .collect();
+                let transfer = pool.reserve_transfer(first_f16.len() as u64)?;
                 let tex = pool.acquire(&ctx.device, TextureKey {
                     width: cur_w, height: cur_h, format: wgpu::TextureFormat::Rgba16Float,
                 })?;
                 write_f16(&ctx.queue, &tex.texture, cur_w, cur_h, &first_f16, 8);
+                transfers.push(transfer);
                 textures.push(tex);
                 cache.push(first);
                 while !(cur_w == 1 && cur_h == 1) {
                     (cur_px, cur_w, cur_h) = downsample(&cur_px, cur_w, cur_h);
                     cur_mip += 1;
+                    let transfer = pool.reserve_transfer(u64::from(cur_w) * u64::from(cur_h) * 8)?;
                     let tex = pool.acquire(&ctx.device, TextureKey {
                         width: cur_w, height: cur_h, format: wgpu::TextureFormat::Rgba16Float,
                     })?;
@@ -82,6 +86,7 @@ impl SourcePyramid {
                         }
                     }
                     write_f16(&ctx.queue, &tex.texture, cur_w, cur_h, &f16_bytes, 8);
+                    transfers.push(transfer);
                     textures.push(tex);
                     cache.push(SourceUpload {
                         bytes: f32_bytes.into(),
@@ -92,9 +97,31 @@ impl SourcePyramid {
                         format: wgpu::TextureFormat::Rgba32Float,
                     });
                 }
+                // Keep an exact, directly sampleable level 0 for zoom. The sanitized
+                // linear host bytes already have the shader's RGBA16F precision.
+                // This is optional: bounded pools and failed admissions still gather windows.
+                if pool.limit_bytes() == u64::MAX
+                    && ctx.identity.device_type == "DiscreteGpu"
+                    && self.encoding == SourceEncoding::LinearSrgb
+                    && self.width.max(self.height) <= ctx.device.limits().max_texture_dimension_2d
+                    && self.host.len() as u64 <= crate::texture_pool::DEFAULT_TEXTURE_BUDGET
+                {
+                    let key = TextureKey { width: self.width, height: self.height, format: wgpu::TextureFormat::Rgba16Float };
+                    if let Ok(transfer) = pool.reserve_transfer(self.host.len() as u64) {
+                        if let Ok(tex) = pool.acquire(&ctx.device, key) {
+                            write_f16(&ctx.queue, &tex.texture, self.width, self.height, &self.host, 8);
+                            transfers.push(transfer);
+                            textures.push(tex);
+                        }
+                    }
+                }
                 ctx.check()
             })();
-            ctx.queue.submit([]); ctx.device.poll(wgpu::Maintain::Wait);
+            if !textures.is_empty() {
+                ctx.queue.submit([]);
+                pool.confirm_upload(&mut textures, &mut transfers);
+                ctx.device.poll(wgpu::Maintain::Wait);
+            }
             if let Err(error) = result.and_then(|_| ctx.check()) {
                 for texture in textures { pool.discard(texture); }
                 return Err(error);
@@ -109,7 +136,7 @@ impl SourcePyramid {
             loop {
                 textures.push(pool.acquire(&ctx.device, TextureKey { width: mip.width, height: mip.height,
                     format: wgpu::TextureFormat::Rgba16Float })?);
-                reducer.upload_proxy(ctx, pool, &textures.last().unwrap().texture, &mip)?;
+                reducer.upload_proxy(ctx, pool, textures.last_mut().unwrap(), &mip)?;
                 cache.push(mip);
                 let previous = cache.last().unwrap();
                 if previous.width == 1 && previous.height == 1 { break; }
@@ -181,7 +208,7 @@ impl SourceGpuMips {
                         textures.push(pool.acquire(&ctx.device, TextureKey { width: window.extent.width.div_ceil(1 << level),
                             height: window.extent.height.div_ceil(1 << level), format: wgpu::TextureFormat::Rgba32Float })?);
                     }
-                    upload(ctx, pool, &textures[0].texture, [0, 0], window.extent, 16, |mapped, pitch| {
+                    upload(ctx, pool, &mut textures[0], [0, 0], window.extent, 16, |mapped, pitch| {
                         for (src, dst) in input.chunks_exact(window.extent.width as usize * 16).zip(mapped.chunks_exact_mut(pitch)) {
                             dst[..src.len()].copy_from_slice(src);
                         }
@@ -211,7 +238,7 @@ impl SourceGpuMips {
                     }
                     let target = &textures.last().unwrap().texture;
                     let mut staging = StagingRing::default();
-                    let _readback = pool.reserve_external(staging.projected_bytes_for_format(target.width(), target.height(), target.format())?)?;
+                    let _readback = pool.reserve_transfer(staging.projected_bytes_for_format(target.width(), target.height(), target.format())?)?;
                     ctx.check()?;
                     let pixels = staging.read_texture(&ctx.device, &ctx.queue, encoder, target, target.width(), target.height());
                     staging.trim();
@@ -237,7 +264,7 @@ impl SourceGpuMips {
         Ok(SourceUpload { bytes, width, height, mip: levels, encoding: SourceEncoding::LinearSrgb,
             format: if wide { wgpu::TextureFormat::Rgba32Float } else { wgpu::TextureFormat::Rgba16Float } })
     }
-    fn upload_proxy(&self, ctx: &GpuContext, pool: &mut TexturePool, texture: &wgpu::Texture, mip: &SourceUpload) -> Result<()> {
+    fn upload_proxy(&self, ctx: &GpuContext, pool: &mut TexturePool, texture: &mut PoolTexture, mip: &SourceUpload) -> Result<()> {
         for y in (0..mip.height).step_by(WINDOW_EDGE as usize) {
             for x in (0..mip.width).step_by(WINDOW_EDGE as usize) {
                 let extent = RenderExtent { width: (mip.width - x).min(WINDOW_EDGE), height: (mip.height - y).min(WINDOW_EDGE) };
@@ -265,12 +292,12 @@ pub(super) fn narrow_upload(cached: SourceUpload) -> SourceUpload {
     }
 }
 
-fn upload(ctx: &GpuContext, pool: &mut TexturePool, texture: &wgpu::Texture, origin: [u32; 2], extent: RenderExtent,
+fn upload(ctx: &GpuContext, pool: &mut TexturePool, texture: &mut PoolTexture, origin: [u32; 2], extent: RenderExtent,
     bpp: u32, fill: impl FnOnce(&mut [u8], usize)) -> Result<()> {
     ctx.check()?;
     let pitch = (extent.width * bpp).div_ceil(256) * 256;
     let size = u64::from(pitch) * u64::from(extent.height);
-    let _charge = pool.reserve_external(size)?;
+    let mut charge = pool.reserve_transfer(size)?;
     let staging = ctx.device.create_buffer(&wgpu::BufferDescriptor {
         label: Some("S0 bounded source upload"), size, usage: wgpu::BufferUsages::COPY_SRC, mapped_at_creation: true,
     });
@@ -280,8 +307,10 @@ fn upload(ctx: &GpuContext, pool: &mut TexturePool, texture: &wgpu::Texture, ori
     let mut encoder = ctx.device.create_command_encoder(&Default::default());
     encoder.copy_buffer_to_texture(wgpu::TexelCopyBufferInfo { buffer: &staging,
         layout: wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(pitch), rows_per_image: Some(extent.height) } },
-        wgpu::TexelCopyTextureInfo { texture, mip_level: 0, origin: wgpu::Origin3d { x: origin[0], y: origin[1], z: 0 }, aspect: wgpu::TextureAspect::All },
+        wgpu::TexelCopyTextureInfo { texture: &texture.texture, mip_level: 0, origin: wgpu::Origin3d { x: origin[0], y: origin[1], z: 0 }, aspect: wgpu::TextureAspect::All },
         wgpu::Extent3d { width: extent.width, height: extent.height, depth_or_array_layers: 1 });
-    ctx.queue.submit([encoder.finish()]); ctx.device.poll(wgpu::Maintain::Wait);
+    ctx.queue.submit([encoder.finish()]);
+    pool.confirm_upload(std::slice::from_mut(texture), std::slice::from_mut(&mut charge));
+    ctx.device.poll(wgpu::Maintain::Wait);
     staging.destroy(); ctx.check()
 }

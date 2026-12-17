@@ -17,6 +17,9 @@ pub enum CustomMaskGeometry {
     Brush { points:Vec<[f32;2]>,radius:f32,feather:f32,density:f32 },
     Linear { start:[f32;2],end:[f32;2],feather:f32,density:f32 },
     Radial { center:[f32;2],radii:[f32;2],feather:f32,density:f32 },
+    /// As for Radial, normalize the two radii by source width and height respectively.
+    /// Rotate the resulting pixel-space ellipse clockwise by `angle` radians (Y down).
+    RotatedRadial { center:[f32;2],radii:[f32;2],angle:f32,feather:f32,density:f32 },
     LuminanceRange { lower:f32,upper:f32,feather:f32,density:f32 },
     ColorRange { color_space:CustomMaskColorSpace,rgb:[f32;3],tolerance:f32,feather:f32,density:f32 },
     /// Live semantic coverage from the source's existing 68-channel AI bank.
@@ -71,7 +74,9 @@ impl CustomMaskDocument {
                         point(*start)?;point(*end)?;if start==end {return Err(invalid());}
                         range(*feather,0.0,1.0)?;range(*density,0.0,1.0)?;
                     }
-                    CustomMaskGeometry::Radial {center,radii,feather,density}=>{
+                    CustomMaskGeometry::RotatedRadial {angle,..} if !angle.is_finite()=>return Err(invalid()),
+                    CustomMaskGeometry::Radial {center,radii,feather,density}
+                    | CustomMaskGeometry::RotatedRadial {center,radii,feather,density,..}=>{
                         point(*center)?;for r in radii {range(*r,1.0/16384.0,1.0)?;}
                         range(*feather,0.0,1.0)?;range(*density,0.0,1.0)?;
                     }
@@ -98,7 +103,9 @@ impl CustomMaskDocument {
         for slot in &self.slots {for component in &slot.components {
             let sized=match &component.geometry {
                 CustomMaskGeometry::Brush {radius,..}=>*radius*width.min(height) as f32>=0.5,
-                CustomMaskGeometry::Radial {radii,..}=>radii[0]*width as f32>=0.5 && radii[1]*height as f32>=0.5,
+                CustomMaskGeometry::Radial {radii,..} | CustomMaskGeometry::RotatedRadial {radii,..}=>{
+                    radii[0]*width as f32>=0.5 && radii[1]*height as f32>=0.5
+                }
                 CustomMaskGeometry::Linear {start,end,..}=>{
                     let dx=(end[0]-start[0])*width as f32;let dy=(end[1]-start[1])*height as f32;
                     dx*dx+dy*dy>=0.25
@@ -129,7 +136,15 @@ impl CustomMaskDocument {
                         continue;
                     }
                     CustomMaskGeometry::Linear {start,end,feather,density}=>{r[0]=1.0;r[3..5].copy_from_slice(start);r[5..7].copy_from_slice(end);r[8]=*feather;r[9]=*density;}
-                    CustomMaskGeometry::Radial {center,radii,feather,density}=>{r[0]=2.0;r[3..5].copy_from_slice(center);r[5..7].copy_from_slice(radii);r[8]=*feather;r[9]=*density;}
+                    CustomMaskGeometry::Radial {center,radii,feather,density}
+                    | CustomMaskGeometry::RotatedRadial {center,radii,feather,density,..}=>{
+                        r[0]=2.0;r[3..5].copy_from_slice(center);r[5..7].copy_from_slice(radii);r[8]=*feather;r[9]=*density;
+                        if let CustomMaskGeometry::RotatedRadial {angle,..}=&component.geometry {
+                            // Compute the local X axis once per ellipse, not once per pixel.
+                            let (sin,cos)=angle.sin_cos();
+                            r[0]=7.0;r[10]=cos;r[11]=sin;
+                        }
+                    }
                     CustomMaskGeometry::LuminanceRange {lower,upper,feather,density}=>{r[0]=3.0;r[3]=*lower;r[4]=*upper;r[8]=*feather;r[9]=*density;}
                     CustomMaskGeometry::ColorRange {rgb,tolerance,feather,density,..}=>{r[0]=4.0;r[3..6].copy_from_slice(rgb);r[7]=*tolerance;r[8]=*feather;r[9]=*density;}
                     CustomMaskGeometry::Semantic {mask,semantic}=>{r[0]=5.0;r[3]=f32::from(*mask);r[4]=f32::from(*semantic);r[9]=1.0;}

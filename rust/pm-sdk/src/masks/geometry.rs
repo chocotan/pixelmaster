@@ -21,26 +21,57 @@ impl OutputToSourceMapper {
         Self::with_max_edge(analysis, params, 768)
     }
 
+    pub(crate) fn for_source(
+        analysis: Option<&PhotoAnalysis>,
+        params: &AdjustParams,
+        width: u32,
+        height: u32,
+    ) -> Result<Self> {
+        if let Some(analysis) = analysis {
+            anyhow::ensure!(
+                (analysis.source_width, analysis.source_height) == (width, height),
+                "mask analysis and source dimensions differ"
+            );
+            return Self::new(analysis, params);
+        }
+        // Pure hand-painted masks still pass through crop and lens geometry.
+        let field = pm_ai::warp::DenseWarpBuild {
+            field: pm_ai::warp::DenseWarpField::identity(width, height),
+            body_support: Default::default(),
+        };
+        Self::with_field(params, width, height, std::sync::Arc::new(field))
+    }
+
     fn with_max_edge(
         analysis: &PhotoAnalysis,
         params: &AdjustParams,
         max_edge: u32,
     ) -> Result<Self> {
+        Self::with_field(
+            params,
+            analysis.source_width,
+            analysis.source_height,
+            build_dense_warp_cached(analysis, params, max_edge)?,
+        )
+    }
+
+    fn with_field(
+        params: &AdjustParams,
+        width: u32,
+        height: u32,
+        field: std::sync::Arc<pm_ai::warp::DenseWarpBuild>,
+    ) -> Result<Self> {
         let crop = params
             .crop
-            .frame(pm_engine::crop::SourceSize {
-                width: analysis.source_width,
-                height: analysis.source_height,
-            })
+            .frame(pm_engine::crop::SourceSize { width, height })
             .map_err(anyhow::Error::msg)?;
         let lens = [params.distortion, params.keystone_v, params.keystone_h];
         anyhow::ensure!(
             lens.iter().all(|v| v.is_finite()),
             "non-finite lens geometry parameter"
         );
-        let field = build_dense_warp_cached(analysis, params, max_edge)?;
-        let sw = analysis.source_width as f32;
-        let sh = analysis.source_height as f32;
+        let sw = width as f32;
+        let sh = height as f32;
         let [a, b, c, d, e, f] = crop.affine;
         let crop_identity = (a - sw as f64).abs() < 1e-4
             && b.abs() < 1e-4
@@ -283,6 +314,21 @@ impl OutputToSourceMapper {
         }
         let p = self.output_to_source_boundary([u_out as f64, v_out as f64]);
         (p[0] as f32 / self.sw, p[1] as f32 / self.sh)
+    }
+
+    /// Only final-view consumers undo manual liquify; frame overlays precede it.
+    #[inline]
+    pub(crate) fn map_display_norm(
+        &self,
+        u: f32,
+        v: f32,
+        liquify: Option<&crate::liquify::LiquifyState>,
+    ) -> Option<(f32, f32)> {
+        let valid = |x, y| (0.0..=1.0).contains(&x) && (0.0..=1.0).contains(&y);
+        if !valid(u, v) { return None; }
+        let (u, v) = liquify.map_or((u, v), |field| field.map_output_norm(u, v));
+        let (su, sv) = self.map_output_norm(u, v);
+        valid(su, sv).then_some((su, sv))
     }
 }
 

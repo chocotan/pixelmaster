@@ -45,7 +45,7 @@ pub fn default_gpu_cache_dir() -> Option<PathBuf> {
         .map(PathBuf::from)
         .or_else(|| std::env::var_os("LOCALAPPDATA").map(PathBuf::from))
         .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".cache")))
-        .map(|d| d.join("pixelmaster").join("gpu"))
+        .map(|d| d.join("pixelmaster-native").join("gpu"))
 }
 
 pub fn compute_adapter_key_sha256(info: &wgpu::AdapterInfo) -> [u8; 32] {

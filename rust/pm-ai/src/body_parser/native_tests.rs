@@ -18,13 +18,13 @@ fn body_native_gpu_triangle_and_masks() -> Result<()> {
         vec![
             TensorValues {
                 slot: 0,
-                shape: vec![1, 29, 256, 192],
-                values: vec![0.0; 29 * 256 * 192],
+                shape: vec![1, 29, 512, 384],
+                values: vec![0.0; 29 * 512 * 384],
             },
             TensorValues {
                 slot: 1,
-                shape: vec![1, 4, 256, 192],
-                values: vec![0.0; 4 * 256 * 192],
+                shape: vec![1, 4, 512, 384],
+                values: vec![0.0; 4 * 512 * 384],
             },
         ],
     )?;
@@ -50,11 +50,11 @@ fn body_native_gpu_actual_owned_prepared_direct_and_parse_crop() -> Result<()> {
         "body v5 output must preserve both heads"
     );
     ensure!(
-        output.nchw(0)?.0 == [1, 29, 256, 192],
+        output.nchw(0)?.0 == [1, 29, 512, 384],
         "body v5 semantic output shape mismatch"
     );
     ensure!(
-        output.nchw(1)?.0 == [1, 4, 256, 192],
+        output.nchw(1)?.0 == [1, 4, 512, 384],
         "body v5 task output shape mismatch"
     );
     ensure!(

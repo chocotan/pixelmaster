@@ -5,7 +5,10 @@ mod warp;
 pub(crate) use geometry::{
     compute_relative_warp_grid, compute_relative_warp_grid_with_support, OutputToSourceMapper,
 };
-pub(crate) use overlay::{build_local_overlay_rgba, build_local_overlay_rgba_for_params};
+pub(crate) use overlay::{
+    build_local_overlay_rgba, build_local_overlay_rgba_with_liquify, project_overlay,
+    sample_bank_bilinear, sample_channel,
+};
 #[cfg(test)]
 pub(crate) use warp::{body_support_for_params, build_dense_warp_for_params};
 pub(crate) use warp::{
@@ -15,10 +18,25 @@ pub(crate) use warp::{
 
 use pm_ai::analyzer::PhotoAnalysis;
 
+pub(crate) fn build_local_overlay_rgba_for_params(
+    analysis: &PhotoAnalysis,
+    params: &pm_engine::AdjustParams,
+    mask: u8,
+    semantic: u8,
+) -> anyhow::Result<Option<(u32, u32, Vec<u8>)>> {
+    build_local_overlay_rgba_with_liquify(analysis, params, mask, semantic, None)
+}
+
 /// Person-major `local_tone_bank` layout: 4 person slots × 17 semantic channels = 68 bytes/pixel.
 const PERSON_SLOTS: usize = 4;
 const SEMANTICS_PER_SLOT: usize = 17;
 const BANK_STRIDE: usize = PERSON_SLOTS * SEMANTICS_PER_SLOT;
+
+pub(crate) fn semantic_bank(analysis: &PhotoAnalysis) -> Option<&[u8]> {
+    let bank = analysis.local_tone_bank.as_deref()?;
+    let pixels = (analysis.proxy_width as usize).checked_mul(analysis.proxy_height as usize)?;
+    (pixels > 0 && bank.len() == pixels.checked_mul(BANK_STRIDE)?).then_some(bank)
+}
 
 /// Named semantic channel indices inside each 17-channel slot of `PhotoAnalysis::local_tone_bank`.
 mod semantic {
@@ -55,12 +73,9 @@ pub(crate) fn build_portrait_mask_rgba(
             }
         }
     }
-    let bank = analysis.local_tone_bank.as_deref()?;
+    let bank = semantic_bank(analysis)?;
     let width = analysis.proxy_width as usize;
     let height = analysis.proxy_height as usize;
-    if bank.len() != width.checked_mul(height)?.checked_mul(BANK_STRIDE)? {
-        return None;
-    }
     let selected_slot = if active_face >= 0.0 {
         analysis
             .slot_faces
@@ -131,22 +146,20 @@ pub(crate) fn build_face_freeze_mask(analysis: &PhotoAnalysis) -> Option<(u32, u
     if w == 0 || h == 0 {
         return None;
     }
-    if let Some(bank) = analysis.local_tone_bank.as_deref() {
-        if bank.len() == w * h * BANK_STRIDE {
-            let mut mask = vec![0u8; w * h];
-            for (i, pixel) in bank.chunks_exact(BANK_STRIDE).enumerate() {
-                let mut v = 0u8;
-                for slot in 0..PERSON_SLOTS {
-                    let base = slot * SEMANTICS_PER_SLOT;
-                    for sem in semantic::FACE_FREEZE {
-                        v = v.max(pixel[base + sem]);
-                    }
+    if let Some(bank) = semantic_bank(analysis) {
+        let mut mask = vec![0u8; w * h];
+        for (i, pixel) in bank.chunks_exact(BANK_STRIDE).enumerate() {
+            let mut v = 0u8;
+            for slot in 0..PERSON_SLOTS {
+                let base = slot * SEMANTICS_PER_SLOT;
+                for sem in semantic::FACE_FREEZE {
+                    v = v.max(pixel[base + sem]);
                 }
-                mask[i] = v;
             }
-            if mask.iter().any(|&v| v > 8) {
-                return Some((analysis.proxy_width, analysis.proxy_height, mask));
-            }
+            mask[i] = v;
+        }
+        if mask.iter().any(|&v| v > 8) {
+            return Some((analysis.proxy_width, analysis.proxy_height, mask));
         }
     }
     if let Some(rgba) = analysis.face_mask_rgba.as_deref() {
@@ -165,12 +178,7 @@ pub(crate) fn build_face_freeze_mask(analysis: &PhotoAnalysis) -> Option<(u32, u
 pub(crate) fn build_background_freeze_mask(
     analysis: &PhotoAnalysis,
 ) -> Option<(u32, u32, Vec<u8>)> {
-    let bank = analysis.local_tone_bank.as_deref()?;
-    let w = analysis.proxy_width as usize;
-    let h = analysis.proxy_height as usize;
-    if w == 0 || h == 0 || bank.len() != w * h * BANK_STRIDE {
-        return None;
-    }
+    let bank = semantic_bank(analysis)?;
     let mask: Vec<u8> = bank
         .chunks_exact(BANK_STRIDE)
         .map(|p| p[semantic::BACKGROUND])
@@ -185,12 +193,9 @@ pub(crate) fn build_background_freeze_mask(
 /// Build single-channel `0..255` alpha mask covering facial organs (brows, eyes, lips, teeth)
 /// so users can freely sculpt cheeks/jawline without accidentally warping eyes or mouth.
 pub(crate) fn build_organs_freeze_mask(analysis: &PhotoAnalysis) -> Option<(u32, u32, Vec<u8>)> {
-    let bank = analysis.local_tone_bank.as_deref()?;
+    let bank = semantic_bank(analysis)?;
     let w = analysis.proxy_width as usize;
     let h = analysis.proxy_height as usize;
-    if w == 0 || h == 0 || bank.len() != w * h * BANK_STRIDE {
-        return None;
-    }
     let mut mask = vec![0u8; w * h];
     for (i, pixel) in bank.chunks_exact(BANK_STRIDE).enumerate() {
         let mut v = 0u8;
@@ -211,12 +216,9 @@ pub(crate) fn build_organs_freeze_mask(analysis: &PhotoAnalysis) -> Option<(u32,
 
 /// Build single-channel `0..255` alpha mask covering the whole person silhouette (`WholePerson`).
 pub(crate) fn build_person_freeze_mask(analysis: &PhotoAnalysis) -> Option<(u32, u32, Vec<u8>)> {
-    let bank = analysis.local_tone_bank.as_deref()?;
+    let bank = semantic_bank(analysis)?;
     let w = analysis.proxy_width as usize;
     let h = analysis.proxy_height as usize;
-    if w == 0 || h == 0 || bank.len() != w * h * BANK_STRIDE {
-        return None;
-    }
     let mut mask = vec![0u8; w * h];
     for (i, pixel) in bank.chunks_exact(BANK_STRIDE).enumerate() {
         let mut v = 0u8;

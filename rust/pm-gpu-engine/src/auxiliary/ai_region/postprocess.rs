@@ -43,8 +43,8 @@ impl PostprocessPlan {
         u.params[0] = u32::from(body_native);
         if body_native {
             ensure!(
-                output.nchw(0)?.0 == [1, 29, 256, 192],
-                "BodyParser logits must be [1,29,256,192]"
+                output.nchw(0)?.0 == [1, 29, 512, 384],
+                "BodyParser logits must be [1,29,512,384]"
             );
             ensure!(
                 output.values().iter().all(|v| v.is_finite()),

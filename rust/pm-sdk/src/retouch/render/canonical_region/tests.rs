@@ -128,7 +128,7 @@ fn half_strength_fit_zoom_pan_and_original_toggle_share_nonzero_canonical_layers
         recipe.params.exposure = exposure;
         recipe.params.face_hl_smooth = hlf;
         seed_test_endpoint_base(&mut session, &recipe, full, directory.path())?;
-        let strengths = degrees_with_dir(&recipe.params, session.config.retouch_models_dir.as_deref());
+        let strengths = released_degrees(&recipe.params, session.config.retouch_models_dir.as_deref());
         let sub = SparseSubParams::from_params(&recipe.params);
         let cache = session.retouch.caches[View::Preview.slot()].as_mut().unwrap();
         let cw = cache.base.width;
@@ -136,7 +136,7 @@ fn half_strength_fit_zoom_pan_and_original_toggle_share_nonzero_canonical_layers
         cache.features = Some(features::Context::new(
             session.doc.analysis.clone().unwrap(), &recipe.params, canonical_extent,
         )?);
-        for id in [StageId::Blemish, StageId::Textured, StageId::NeutralGray, StageId::Flw] {
+        for id in [StageId::BlemishMultiHead, StageId::Textured, StageId::NeutralGray, StageId::Flw] {
             let data = if id.is_tiled() {
                 let endpoint: Vec<f32> = cache.base.rgba.chunks_exact(4).enumerate().flat_map(|(i, px)| {
                     let amount = if (512..1536).contains(&(i as u32 % cw)) { 20.0 + id.index() as f32 * 5.0 } else { 0.0 };

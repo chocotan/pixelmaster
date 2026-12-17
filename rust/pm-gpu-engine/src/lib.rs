@@ -55,12 +55,10 @@ pub struct WgpuRenderEngine {
     context: GpuContext,
     sampler: BasicSampler,
     inner: Mutex<Inner>,
-    gpu_budget: Mutex<Option<Arc<dyn GpuBudgetCoordinator>>>,
 }
 
 struct Inner {
     source: Option<SourcePyramid>,
-    pool: TexturePool,
     staging: StagingRing,
     graph: graph::RenderGraph,
     core: Option<core_pipeline::CorePipeline>,
@@ -68,6 +66,8 @@ struct Inner {
     private_file_cache: Option<private_file_cache::SavedPrivateFileCache>,
     retouch_atlases: render::retouch::RetouchAtlasCache,
     retouch_runtime: Option<render::retouch::RetouchSequenceRuntime>,
+    // Drop after the graph has drained queue callbacks and released its node leases.
+    pool: TexturePool,
 }
 
 impl Inner {
@@ -109,13 +109,19 @@ impl WgpuRenderEngine {
         slot: PipelineCacheSlot,
         cache_dir: Option<PathBuf>,
     ) -> Result<Self> {
-        let context = GpuContext::new_with_cache_slot(slot, cache_dir)?;
+        Self::from_context(GpuContext::new_with_cache_slot(slot,cache_dir)?)
+    }
+
+    pub fn from_context(context:GpuContext) -> Result<Self> {
         let sampler = context.with_validation_scope("BasicSampler", |device, _| {
             Ok(BasicSampler::new_cached(device, context.pipeline_cache()))
         })?;
         context.mark_pipeline_cache_dirty();
         context.check()?;
         let mut pool = TexturePool::with_cache_budget(DEFAULT_TEXTURE_CACHE_BYTES);
+        pool.bind_device_budget(pm_render_contract::gpu_budget::PhysicalDeviceKey::from_renderer(
+            &context.identity,
+        ).canonical_uuid_or_key())?;
         let mut graph = graph::RenderGraph::default();
         graph.cache.bind_device(&context.device, &context.queue, &mut pool);
         Ok(Self {
@@ -132,7 +138,6 @@ impl WgpuRenderEngine {
                 retouch_atlases: render::retouch::RetouchAtlasCache::default(),
                 retouch_runtime: None,
             }),
-            gpu_budget: Mutex::new(None),
         })
     }
 
@@ -142,25 +147,15 @@ impl WgpuRenderEngine {
     }
 
     pub fn set_gpu_budget_coordinator(&self, budget: Option<Arc<dyn GpuBudgetCoordinator>>) {
-        *self.gpu_budget.lock().unwrap_or_else(|p| p.into_inner()) = budget;
-        self.sync_gpu_budget();
+        let inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        if let Err(error) = inner.pool.set_budget(budget) {
+            eprintln!("[pm-gpu-budget] refused pool binding: {error}");
+        }
     }
 
     pub(crate) fn sync_gpu_budget(&self) {
-        let coord = self
-            .gpu_budget
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .clone();
-        let Some(coord) = coord else {
-            return;
-        };
         if let Ok(inner) = self.inner.lock() {
-            coord.update_wgpu_footprint(
-                inner.pool.working_set_bytes(),
-                inner.pool.idle_cache_bytes(),
-                inner.pool.pipeline_asset_bytes(),
-            );
+            inner.pool.confirm_allocations();
         }
     }
 
@@ -266,27 +261,22 @@ impl WgpuRenderEngine {
         let mut inner = self.inner.lock().map_err(|_| anyhow!("GPU renderer state poisoned"))?;
         inner.staging.trim();
         inner.pool.reserve_staging(0)?;
-        source.upload_source_proxies(&self.context, &mut inner.pool)?;
-        if let Err(error) = self.context.check() {
-            source.release_mips(&mut inner.pool);
+        let Inner { graph, pool, core, sidecars, retouch_atlases, .. } = &mut *inner;
+        let result = source.upload_source_proxies(&self.context, pool)
+            .and_then(|_| self.context.check())
+            .and_then(|_| sidecars.reset(source.identity, pool));
+        if let Err(error) = result {
+            for texture in source.mips.drain(..) { pool.discard(texture); }
             return Err(error);
         }
-        let Inner { graph, pool, core, .. } = &mut *inner;
         graph.clear(pool);
         if let Some(core) = core {
             core.clear(pool);
         }
+        retouch_atlases.clear();
         if let Some(mut previous) = inner.source.take() {
             previous.release_mips(&mut inner.pool);
         }
-        let Inner {
-            sidecars,
-            pool,
-            retouch_atlases,
-            ..
-        } = &mut *inner;
-        retouch_atlases.clear();
-        sidecars.reset(source.identity, pool)?;
         inner.source = Some(source);
         Ok(())
     }
@@ -345,18 +335,7 @@ impl WgpuRenderEngine {
         }
         inner.pool.trim(aggressive);
         self.context.device.poll(wgpu::Maintain::Wait);
-        let working = inner.pool.working_set_bytes();
-        let idle = inner.pool.idle_cache_bytes();
-        let pipes = inner.pool.pipeline_asset_bytes();
-        drop(inner);
-        if let Some(coord) = self
-            .gpu_budget
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .clone()
-        {
-            coord.update_wgpu_footprint(working, idle, pipes);
-        }
+        inner.pool.confirm_allocations();
         self.context.check()
     }
 }

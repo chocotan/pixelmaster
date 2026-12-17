@@ -202,6 +202,10 @@ impl RenderBackend for WgpuBackend {
     fn export_hdr_f32(&self, params: &AdjustParams) -> Result<crate::hdr::HdrFrame> {
         self.export_native_hdr(params)
     }
+    fn render_display(&self, target: &wgpu::Texture, p: &AdjustParams,
+        tile: Option<([u32; 2], [u32; 4])>) -> Result<()> {
+        self.render_geometry_display(target, p, tile)
+    }
     fn render_preview_rgba(&self, w: u32, h: u32, p: &AdjustParams) -> Result<Frame> {
         self.render_geometry_region(None, w, h, p)
     }

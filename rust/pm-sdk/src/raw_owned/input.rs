@@ -23,8 +23,7 @@ pub(super) fn build_input(
                 .tempdir_in(root)?,
         ));
     }
-    let model_path =
-        pm_ai::model_paths::resolve_model_file(session.config.models()?, "rawnind_bayer.onnx");
+    let model_path = weights.path();
     let cached = session
         .sync
         .raw_owned

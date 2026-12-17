@@ -250,6 +250,14 @@ fn edit_label(paths: &[String]) -> String {
     if first.starts_with("/tool_state/") {
         return "工具编辑".into();
     }
+    if paths.iter().all(|p| {
+        matches!(
+            p.as_str(),
+            "/param_extras/dcpProfilePath" | "/params/profileId" | "/params/profileAmount"
+        )
+    }) {
+        return "相机配置文件".into();
+    }
     if paths.len() != 1 {
         return "综合调整".into();
     }

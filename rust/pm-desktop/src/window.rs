@@ -1,0 +1,600 @@
+use crate::{app::Desktop, style};
+use anyhow::{ensure, Context, Result};
+use egui::{ViewportCommand, ViewportId};
+use egui_wgpu::{RenderState, WgpuConfiguration, WgpuSetupExisting};
+use egui_winit::{accesskit_winit, winit};
+use std::{
+    num::NonZeroU32,
+    path::PathBuf,
+    sync::{mpsc, Arc},
+    thread,
+    time::{Duration, Instant},
+};
+use winit::{
+    application::ApplicationHandler,
+    event::WindowEvent,
+    event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy},
+    window::{Window, WindowId},
+};
+
+const ROOT: ViewportId = ViewportId::ROOT;
+
+pub fn run(paths: Vec<PathBuf>) -> Result<()> {
+    let event_loop = EventLoop::<Wake>::with_user_event().build()?;
+    let mut runner = Runner {
+        proxy: event_loop.create_proxy(),
+        paths,
+        studio: None,
+        result: Ok(()),
+    };
+    event_loop.run_app(&mut runner)?;
+    runner.result
+}
+
+enum Wake {
+    Repaint(Instant, u64),
+    AccessKit(accesskit_winit::Event),
+}
+
+impl From<accesskit_winit::Event> for Wake {
+    fn from(event: accesskit_winit::Event) -> Self {
+        Self::AccessKit(event)
+    }
+}
+
+struct Runner {
+    proxy: EventLoopProxy<Wake>,
+    paths: Vec<PathBuf>,
+    studio: Option<Studio>,
+    result: Result<()>,
+}
+
+struct Studio {
+    window: Arc<Window>,
+    input: egui_winit::State,
+    desktop: Desktop,
+    surface: wgpu::Surface<'static>,
+    gpu: RenderState,
+    config: wgpu::SurfaceConfiguration,
+    sequence: u64,
+    occluded: bool,
+    repaint_at: Option<Instant>,
+    wheel_at: Option<Instant>,
+    textures: egui::TexturesDelta,
+    trace: Option<Trace>,
+}
+
+async fn configure(
+    window: Arc<Window>,
+) -> Result<(
+    wgpu::Surface<'static>,
+    RenderState,
+    wgpu::SurfaceConfiguration,
+)> {
+    let size = window.inner_size();
+    let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor {
+        backends: wgpu::Backends::VULKAN | wgpu::Backends::DX12 | wgpu::Backends::METAL,
+        ..Default::default()
+    });
+    let surface = instance.create_surface(window)?;
+    let presentation_only = crate::display::separate_device();
+    let selector = if presentation_only {
+        "PM_DISPLAY_GPU_INDEX"
+    } else {
+        "PM_GPU_INDEX"
+    };
+    let adapter = if let Some(index) = std::env::var_os(selector) {
+        let index = index
+            .to_str()
+            .and_then(|s| s.parse::<usize>().ok())
+            .with_context(|| format!("{selector} must be a nonnegative integer"))?;
+        let adapter = instance
+            .enumerate_adapters(wgpu::Backends::all())
+            .into_iter()
+            .nth(index)
+            .with_context(|| format!("{selector}={index} is outside enumerate_adapters"))?;
+        ensure!(
+            adapter.is_surface_supported(&surface),
+            "{selector}={index} cannot present to this window"
+        );
+        adapter
+    } else {
+        instance
+            .request_adapter(&wgpu::RequestAdapterOptions {
+                power_preference: wgpu::PowerPreference::HighPerformance,
+                compatible_surface: Some(&surface),
+                force_fallback_adapter: false,
+            })
+            .await
+            .context("no GPU compatible with the window surface")?
+    };
+    let modes = surface.get_capabilities(&adapter).present_modes;
+    let present_mode = if std::env::var("PM_DESKTOP_VSYNC").as_deref() != Ok("1")
+        && modes.contains(&wgpu::PresentMode::Immediate)
+    {
+        wgpu::PresentMode::Immediate
+    } else if modes.contains(&wgpu::PresentMode::Mailbox) {
+        wgpu::PresentMode::Mailbox
+    } else {
+        wgpu::PresentMode::Fifo
+    };
+
+    let supported = adapter.limits();
+    let limits = if presentation_only {
+        // This device only draws egui and the RGBA frame from the compute device.
+        wgpu::Limits {
+            max_color_attachments: 1,
+            ..wgpu::Limits::downlevel_webgl2_defaults()
+                .using_resolution(supported.clone())
+                .using_alignment(supported)
+        }
+    } else {
+        let mut limits = wgpu::Limits::default().using_resolution(supported.clone());
+        limits.max_storage_buffer_binding_size = supported.max_storage_buffer_binding_size;
+        limits.max_buffer_size = supported.max_buffer_size;
+        limits
+    };
+    let (device, queue) = adapter
+        .request_device(
+            &wgpu::DeviceDescriptor {
+                label: Some("PixelMaster Studio"),
+                required_features: adapter.features() & wgpu::Features::PIPELINE_CACHE,
+                required_limits: limits,
+                memory_hints: wgpu::MemoryHints::Performance,
+            },
+            None,
+        )
+        .await?;
+    eprintln!(
+        "[desktop] display={:?} present_mode={present_mode:?}",
+        adapter.get_info()
+    );
+    let config = WgpuConfiguration {
+        wgpu_setup: WgpuSetupExisting {
+            instance: instance.clone(),
+            adapter,
+            device,
+            queue,
+        }
+        .into(),
+        ..Default::default()
+    };
+    let gpu = RenderState::create(&config, &instance, Some(&surface), None, 1, true).await?;
+    let mut desc = surface
+        .get_default_config(&gpu.adapter, size.width.max(1), size.height.max(1))
+        .context("窗口不支持当前 GPU")?;
+    desc.format = gpu.target_format;
+    desc.present_mode = present_mode;
+    desc.desired_maximum_frame_latency = 1;
+    surface.configure(&gpu.device, &desc);
+    Ok((surface, gpu, desc))
+}
+
+impl Studio {
+    async fn new(
+        events: &ActiveEventLoop,
+        proxy: EventLoopProxy<Wake>,
+        paths: Vec<PathBuf>,
+    ) -> Result<Self> {
+        let ctx = egui::Context::default();
+        let viewport = egui::ViewportBuilder::default()
+            .with_title("PixelMaster Studio")
+            .with_inner_size(crate::layout::WINDOW)
+            .with_min_inner_size(crate::layout::MIN_WINDOW)
+            .with_drag_and_drop(true)
+            .with_visible(false);
+        let window = Arc::new(egui_winit::create_window(&ctx, events, &viewport)?);
+        let (surface, gpu, config) = configure(window.clone()).await?;
+        let mut input = egui_winit::State::new(
+            ctx.clone(),
+            ROOT,
+            events,
+            Some(window.scale_factor() as f32),
+            window.theme(),
+            Some(gpu.device.limits().max_texture_dimension_2d as usize),
+        );
+        input.init_accesskit(&window, proxy.clone());
+        ctx.set_request_repaint_callback(move |info| {
+            if let Some(at) = Instant::now().checked_add(info.delay) {
+                let _ = proxy.send_event(Wake::Repaint(at, info.current_cumulative_pass_nr));
+            }
+        });
+        style::install(&ctx);
+        let trace = Trace::start(&gpu)?;
+        let desktop = Desktop::new(ctx.clone(), paths, gpu.clone())?;
+        egui_winit::update_viewport_info(
+            input.egui_input_mut().viewports.entry(ROOT).or_default(),
+            &ctx,
+            &window,
+            true,
+        );
+        window.set_visible(true);
+        window.request_redraw();
+        Ok(Self {
+            window,
+            input,
+            desktop,
+            surface,
+            gpu,
+            config,
+            sequence: 0,
+            occluded: false,
+            repaint_at: None,
+            wheel_at: None,
+            textures: Default::default(),
+            trace,
+        })
+    }
+
+    fn draw(&mut self, events: &ActiveEventLoop, mut closing: bool) -> Result<()> {
+        self.repaint_at = None;
+        let size = self.window.inner_size();
+        let drawable = NonZeroU32::new(size.width)
+            .zip(NonZeroU32::new(size.height))
+            .filter(|_| !self.occluded);
+        if drawable.is_none() && !closing {
+            return Ok(());
+        }
+
+        let ctx = self.input.egui_ctx().clone();
+        let mut raw = self.input.take_egui_input(&self.window);
+        if closing {
+            raw.viewports
+                .entry(ROOT)
+                .or_default()
+                .events
+                .push(egui::ViewportEvent::Close);
+        }
+        let output = ctx.run(raw, |ctx| self.desktop.update(ctx));
+        let present = self.desktop.take_present();
+        if self.trace.is_some() && self.sequence.is_multiple_of(240) {
+            eprintln!(
+                "[paint] seq={} causes={:?}",
+                self.sequence,
+                ctx.repaint_causes()
+            );
+        }
+        self.input
+            .handle_platform_output(&self.window, output.platform_output);
+        for command in &output.viewport_output[&ROOT].commands {
+            match command {
+                ViewportCommand::Close => closing = true,
+                ViewportCommand::CancelClose => closing = false,
+                _ => {}
+            }
+        }
+        if closing {
+            events.exit();
+            return Ok(());
+        }
+        self.textures.append(output.textures_delta);
+        let Some((width, height)) = drawable else {
+            return Ok(());
+        };
+        let device = &self.gpu.device;
+        let queue = &self.gpu.queue;
+        if (self.config.width, self.config.height) != (width.get(), height.get()) {
+            self.config.width = width.get();
+            self.config.height = height.get();
+            self.surface.configure(device, &self.config);
+        }
+        let primitives = ctx.tessellate(output.shapes, output.pixels_per_point);
+        let acquire = Instant::now();
+        let frame = match self.surface.get_current_texture() {
+            Ok(f) => f,
+            Err(wgpu::SurfaceError::OutOfMemory) => anyhow::bail!("窗口交换链显存不足"),
+            Err(err) => {
+                eprintln!("[surface] {err}");
+                if matches!(err, wgpu::SurfaceError::Lost | wgpu::SurfaceError::Outdated) {
+                    self.surface.configure(device, &self.config);
+                }
+                self.repaint_at = Some(Instant::now() + Duration::from_millis(16));
+                return Ok(());
+            }
+        };
+        let acquired = Instant::now();
+        let view = frame.texture.create_view(&Default::default());
+        let screen = egui_wgpu::ScreenDescriptor {
+            size_in_pixels: [width.get(), height.get()],
+            pixels_per_point: output.pixels_per_point,
+        };
+        let mut encoder = device.create_command_encoder(&Default::default());
+        let mut renderer = self.gpu.renderer.write();
+        for (id, delta) in self.textures.set.drain(..) {
+            renderer.update_texture(device, queue, id, &delta);
+        }
+        let draws = renderer.update_buffers(device, queue, &mut encoder, &primitives, &screen);
+        {
+            let pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("PixelMaster viewport and controls"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &view,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                ..Default::default()
+            });
+            renderer.render(&mut pass.forget_lifetime(), &primitives, &screen);
+        }
+        let commands = encoder.finish();
+        let submit = Instant::now();
+        queue.submit(draws.into_iter().chain([commands]));
+        let submitted = Instant::now();
+        for id in self.textures.free.drain(..) {
+            renderer.free_texture(&id);
+        }
+        drop(renderer);
+        self.sequence += 1;
+        if let (Some(trace), Some((_, _, start))) = (&self.trace, present) {
+            trace.watch(self.sequence, start);
+        }
+        self.window.pre_present_notify();
+        let displaying = Instant::now();
+        frame.present();
+        let returned = Instant::now();
+        if let Some(wheel) = self.wheel_at.take() {
+            eprintln!(
+                "[wheel] seq={} to_submit_ms={:.3} to_present_ms={:.3}",
+                self.sequence,
+                (submitted - wheel).as_secs_f64() * 1000.,
+                (returned - wheel).as_secs_f64() * 1000.,
+            );
+        }
+        if let (Some(_), Some((source, edit, start))) = (&self.trace, present) {
+            let ms = |span: Duration| span.as_secs_f64() * 1000.;
+            let start_ns = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+                .saturating_sub(start.elapsed().as_nanos());
+            eprintln!("[display] seq={} source={source} edit={edit} start_ns={start_ns} before_acquire_ms={:.3} acquire_ms={:.3} encode_ms={:.3} submit_ms={:.3} present_ms={:.3} present_return_ms={:.3}",self.sequence,ms(acquire-start),ms(acquired-acquire),ms(submit-acquired),ms(submitted-submit),ms(returned-displaying),ms(returned-start));
+        }
+        Ok(())
+    }
+}
+
+impl ApplicationHandler<Wake> for Runner {
+    fn resumed(&mut self, events: &ActiveEventLoop) {
+        if let Some(studio) = &self.studio {
+            studio.window.request_redraw();
+            return;
+        }
+        let paths = std::mem::take(&mut self.paths);
+        match pollster::block_on(Studio::new(events, self.proxy.clone(), paths)) {
+            Ok(studio) => self.studio = Some(studio),
+            Err(error) => {
+                self.result = Err(error);
+                events.exit();
+            }
+        }
+    }
+
+    fn window_event(&mut self, events: &ActiveEventLoop, id: WindowId, event: WindowEvent) {
+        let Some(studio) = &mut self.studio else {
+            return;
+        };
+        if studio.window.id() != id {
+            return;
+        }
+        // A system grab (for example a screenshot) can consume the matching
+        // key/button releases. PointerGone alone does not end an egui drag.
+        if matches!(
+            event,
+            WindowEvent::Focused(false) | WindowEvent::Occluded(true)
+        ) {
+            let ctx = studio.input.egui_ctx();
+            ctx.stop_dragging();
+            ctx.input_mut(|input| {
+                input.pointer = Default::default();
+                input.keys_down.clear();
+                input.modifiers = Default::default();
+            });
+            let raw = studio.input.egui_input_mut();
+            raw.modifiers = Default::default();
+            raw.events.retain(|ev| {
+                !matches!(
+                    ev,
+                    egui::Event::PointerButton { .. }
+                        | egui::Event::PointerMoved(_)
+                        | egui::Event::Key { .. }
+                        | egui::Event::MouseWheel { .. }
+                )
+            });
+            raw.events.push(egui::Event::PointerGone);
+            studio.desktop.interrupt_input();
+        }
+        // Some window managers do not balance Occluded(true) after dismissing
+        // a fullscreen overlay. A real return to this window can resume drawing.
+        if studio.occluded
+            && matches!(
+                event,
+                WindowEvent::Focused(true)
+                    | WindowEvent::CursorEntered { .. }
+                    | WindowEvent::MouseInput { .. }
+                    | WindowEvent::CursorMoved { .. }
+                    | WindowEvent::Resized(_)
+            )
+            && studio.window.is_minimized() != Some(true)
+        {
+            studio.occluded = false;
+            studio.window.request_redraw();
+        }
+        if studio.trace.is_some() && matches!(event, WindowEvent::MouseWheel { .. }) {
+            studio.wheel_at.get_or_insert_with(Instant::now);
+        }
+        let response = studio.input.on_window_event(&studio.window, &event);
+        if let WindowEvent::Focused(focused) = event {
+            if studio.trace.is_some() {
+                eprintln!("[input] focused={focused} occluded={}", studio.occluded);
+            }
+        }
+        match event {
+            WindowEvent::Destroyed => return events.exit(),
+            WindowEvent::RedrawRequested | WindowEvent::CloseRequested => {
+                if let Err(error) =
+                    studio.draw(events, matches!(event, WindowEvent::CloseRequested))
+                {
+                    self.result = Err(error);
+                    events.exit();
+                }
+                return;
+            }
+            WindowEvent::Occluded(hidden) => {
+                studio.occluded = hidden;
+                if !hidden {
+                    studio.window.request_redraw();
+                }
+            }
+            WindowEvent::Resized(_)
+            | WindowEvent::ScaleFactorChanged { .. }
+            | WindowEvent::Moved(_)
+            | WindowEvent::Focused(_) => {
+                let ctx = studio.input.egui_ctx().clone();
+                let info = studio
+                    .input
+                    .egui_input_mut()
+                    .viewports
+                    .entry(ROOT)
+                    .or_default();
+                egui_winit::update_viewport_info(info, &ctx, &studio.window, false);
+            }
+            _ => {}
+        }
+        if response.repaint && !studio.occluded {
+            studio.window.request_redraw();
+        }
+    }
+
+    fn user_event(&mut self, _: &ActiveEventLoop, event: Wake) {
+        let Some(studio) = &mut self.studio else {
+            return;
+        };
+        match event {
+            Wake::Repaint(at, pass) => {
+                if studio.occluded {
+                    return;
+                }
+                if studio.input.egui_ctx().cumulative_pass_nr() > pass + 1 {
+                    return;
+                }
+                if at > Instant::now() {
+                    studio.repaint_at = Some(studio.repaint_at.map_or(at, |prev| prev.min(at)));
+                    return;
+                }
+            }
+            Wake::AccessKit(event) => {
+                use accesskit_winit::WindowEvent::*;
+                if event.window_id != studio.window.id() {
+                    return;
+                }
+                match event.window_event {
+                    InitialTreeRequested => studio.input.egui_ctx().enable_accesskit(),
+                    ActionRequested(request) => studio.input.on_accesskit_action_request(request),
+                    AccessibilityDeactivated => return studio.input.egui_ctx().disable_accesskit(),
+                }
+            }
+        }
+        studio.window.request_redraw();
+    }
+
+    fn about_to_wait(&mut self, events: &ActiveEventLoop) {
+        let Some(studio) = &mut self.studio else {
+            return;
+        };
+        if studio.occluded {
+            // egui coalesces repaint requests until the next frame.
+            return events.set_control_flow(if studio.desktop.poll_background() {
+                ControlFlow::wait_duration(Duration::from_millis(100))
+            } else {
+                ControlFlow::Wait
+            });
+        }
+        if studio.repaint_at.is_some_and(|at| at <= Instant::now()) {
+            if let Err(error) = studio.draw(events, false) {
+                self.result = Err(error);
+                events.exit();
+            }
+        }
+        events.set_control_flow(
+            studio
+                .repaint_at
+                .map_or(ControlFlow::Wait, ControlFlow::WaitUntil),
+        );
+    }
+}
+
+struct Trace {
+    queue: wgpu::Queue,
+    tx: mpsc::Sender<Timing>,
+    worker: Option<thread::JoinHandle<()>>,
+}
+
+impl Drop for Trace {
+    fn drop(&mut self) {
+        let _ = self.tx.send(Timing::Shutdown);
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.join();
+        }
+    }
+}
+
+enum Timing {
+    Submitted,
+    Done(u64, f64),
+    Shutdown,
+}
+
+impl Trace {
+    fn start(gpu: &RenderState) -> Result<Option<Self>> {
+        if std::env::var("PM_DESKTOP_TRACE").as_deref() != Ok("1") {
+            return Ok(None);
+        }
+        let device = gpu.device.clone();
+        let (tx, rx) = mpsc::channel();
+        let worker = thread::Builder::new()
+            .name("pm-display-trace".into())
+            .spawn(move || Self::poll(device, rx))?;
+        Ok(Some(Self {
+            queue: gpu.queue.clone(),
+            tx,
+            worker: Some(worker),
+        }))
+    }
+
+    fn watch(&self, seq: u64, start: Instant) {
+        let _ = self.tx.send(Timing::Submitted);
+        let tx = self.tx.clone();
+        self.queue.on_submitted_work_done(move || {
+            let _ = tx.send(Timing::Done(seq, start.elapsed().as_secs_f64() * 1000.));
+        });
+    }
+
+    fn poll(device: wgpu::Device, rx: mpsc::Receiver<Timing>) {
+        let mut pending = 0usize;
+        loop {
+            let message = if pending == 0 {
+                rx.recv().ok()
+            } else {
+                device.poll(wgpu::Maintain::Poll);
+                match rx.recv_timeout(Duration::from_millis(1)) {
+                    Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                    result => result.ok(),
+                }
+            };
+            match message {
+                Some(Timing::Submitted) => pending += 1,
+                Some(Timing::Done(seq, ms)) => {
+                    pending -= 1;
+                    eprintln!("[gpu-done] seq={seq} gpu_done_ms={ms:.3}");
+                }
+                Some(Timing::Shutdown) | None => {
+                    device.poll(wgpu::Maintain::Wait);
+                    break;
+                }
+            }
+        }
+    }
+}

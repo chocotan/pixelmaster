@@ -1,7 +1,6 @@
 //! Persistent on-disk cache for `PhotoAnalysis`, shared by every frontend.
 //!
-//! File and store entries share one codec. Reads validate the photo path,
-//! metadata, content and model-set hashes, and the analysis revision.
+//! Both check length, content, model set and revision. Only loose files bind path and mtime.
 
 mod codec;
 mod identity;
@@ -9,7 +8,7 @@ mod identity;
 mod tests;
 
 use crate::analyzer::{PhotoAnalysis, MODEL_REVISION};
-use codec::{decode_from_reader, write_encoded};
+use codec::{decode_from_reader, write_encoded, Identity};
 use std::io::{BufReader, BufWriter, Write};
 use std::path::Path;
 
@@ -21,6 +20,20 @@ pub use identity::{
 
 const CACHE_MAGIC: &[u8; 8] = b"PMAIC11\0";
 const MAX_BLOB_BYTES: usize = 512 * 1024 * 1024;
+
+/// An empty bank can represent a successful no-person result, but cannot
+/// satisfy a consumer that requires non-empty local masks.
+pub fn has_usable_masks(analysis: &PhotoAnalysis) -> bool {
+    let pixels = (analysis.proxy_width as usize).checked_mul(analysis.proxy_height as usize);
+    let usable = |mask: Option<&[u8]>, channels: usize| {
+        mask.is_some_and(|bytes| {
+            pixels.and_then(|n| n.checked_mul(channels)) == Some(bytes.len())
+                && bytes.iter().any(|&value| value != 0)
+        })
+    };
+    usable(analysis.local_tone_bank.as_deref(), crate::body_parser::LOCAL_TONE_CHANNELS)
+        || usable(analysis.face_mask_rgba.as_deref(), 4)
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AnalysisComponent {
@@ -77,7 +90,7 @@ pub fn read_in(key: &AnalysisCacheKey, root: &Path) -> Option<PhotoAnalysis> {
 fn read_file(key: &AnalysisCacheKey, path: &Path) -> Option<PhotoAnalysis> {
     let file = std::fs::File::open(path).ok()?;
     let mut reader = BufReader::new(file);
-    decode_from_reader(key, &mut reader)
+    decode_from_reader(key, &mut reader, Identity::File)
 }
 
 /// Persist `analysis` under `key` atomically (temporary file + rename).
@@ -126,8 +139,26 @@ pub fn write_to_store(
     analysis: &PhotoAnalysis,
     pin: pm_cache::PinLevel,
 ) -> anyhow::Result<()> {
+    publish_to_store(store, key, analysis, pin, 0)
+}
+
+pub fn publish_to_store(
+    store: &pm_cache::CacheStore,
+    key: &AnalysisCacheKey,
+    analysis: &PhotoAnalysis,
+    pin: pm_cache::PinLevel,
+    generation: u64,
+) -> anyhow::Result<()> {
+    anyhow::ensure!(analysis.person_previews.iter().flatten().all(|preview| {
+        preview.is_empty() || codec::valid_preview(preview)
+    }), "invalid analysis preview");
     let mut encoded = Vec::new();
-    write_encoded(key, analysis, &mut encoded)?;
+    let content_key = AnalysisCacheKey {
+        path: Default::default(),
+        photo_meta: (0, key.photo_meta.1),
+        ..key.clone()
+    };
+    write_encoded(&content_key, analysis, &mut encoded)?;
     let manifest = serde_json::json!({
         "magic": "PMAIC11",
         "model_rev": MODEL_REVISION,
@@ -137,13 +168,22 @@ pub fn write_to_store(
         "proxy_h": analysis.proxy_height,
         "person_count": analysis.person_count,
     });
-    store.put_blob(pm_cache::PutBlobRequest {
+    let request = pm_cache::PutBlobRequest {
         blob_key: &store_blob_key(key),
         partition: pm_cache::CachePartition::BaseCache,
         manifest_bytes: &serde_json::to_vec(&manifest)?,
         payload: &encoded,
         pin_level: pin,
-        epoch: 1,
+        epoch: i64::try_from(generation)?.checked_add(1).ok_or_else(|| anyhow::anyhow!("analysis epoch exhausted"))?,
+    };
+    store.put_analysis_if_missing(request, &key.photo_sha256, generation, MAX_BLOB_BYTES as u64, |bytes| {
+        decode_from_reader(key, &mut std::io::Cursor::new(bytes), Identity::Content).is_some_and(|other| {
+            other.source_width == analysis.source_width && other.source_height == analysis.source_height
+                && other.proxy_width == analysis.proxy_width && other.proxy_height == analysis.proxy_height
+                && (analysis.local_tone_bank.is_none() || other.local_tone_bank.is_some())
+                && (analysis.face_mask_rgba.is_none() || other.face_mask_rgba.is_some())
+                && (!has_usable_masks(analysis) || has_usable_masks(&other))
+        })
     })?;
     Ok(())
 }
@@ -153,5 +193,5 @@ pub fn read_from_store(store: &pm_cache::CacheStore, key: &AnalysisCacheKey) -> 
         .get_blob(&store_blob_key(key), MAX_BLOB_BYTES as u64)
         .ok()??;
     let mut cursor = std::io::Cursor::new(&decoded.payload);
-    decode_from_reader(key, &mut cursor)
+    decode_from_reader(key, &mut cursor, Identity::Content)
 }

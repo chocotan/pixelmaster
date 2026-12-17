@@ -71,7 +71,7 @@ impl Session {
         pm_render_contract::span_timing::measure("prepare.curves", "backend.prepare", || {
             apply_curves_if_changed(self, &curves, &local)
         })?;
-        let params = if neutral {
+        let mut params = if neutral {
             AdjustParams {
                 crop: recipe.params.crop,
                 rotate: recipe.params.rotate,
@@ -81,6 +81,9 @@ impl Session {
         } else {
             recipe.params
         };
+        if !neutral && self.config.retouch_models_dir.is_some() {
+            self.prune_faceless_retouch(&mut params);
+        }
         self.doc.last_crop = Some(params.crop);
         let needs_geometry = !neutral && pipeline::geometry_sidecar_required(&params);
         self.cancel.check()?;

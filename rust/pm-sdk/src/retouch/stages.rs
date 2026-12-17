@@ -753,25 +753,23 @@ pub(super) fn tiled_endpoint(
         }
     };
 
-    // Single-pass fast path:
-    // - On CPU, stay within one standard tile (<= 832x832 = 0.69 MP) to bound host allocations.
-    // - On CUDA GPU, fit full screen-matched viewport portraits (e.g. 854x1280 / 939x1408, <= 1.35 MP)
-    //   in a single pass instead of overlapping 512x512 tiles, eliminating redundant halo sync overhead
-    //   while keeping peak /Concat_11 allocations (~120 MiB) safely bounded below VRAM pressure.
+    // Match the admitted BFC bound on both axes. A narrow, long crop is not
+    // equivalent to one tile with the same area. Use real neighbouring pixels
+    // for short edge windows, never an extra synthetic calibration run.
     let [nl, nt, nr, nb] = need_rect.unwrap_or([0, 0, width, height]);
-    let pad_l = nl.saturating_sub(HALO);
-    let pad_t = nt.saturating_sub(HALO);
-    let pad_r = (nr + HALO).min(width);
-    let pad_b = (nb + HALO).min(height);
-    let pad_w = pad_r.saturating_sub(pad_l);
-    let pad_h = pad_b.saturating_sub(pad_t);
-    let pad_area = u64::from(pad_w) * u64::from(pad_h);
-    let max_single_tile_edge = u64::from(CORE + 2 * HALO);
-    let fits_single_pass = if model.prefers_cuda() {
-        pad_w.max(pad_h) <= 2080 && pad_area <= 3_100_000
-    } else {
-        pad_area <= max_single_tile_edge * max_single_tile_edge
+    let gpu = model.prefers_cuda();
+    let expand = |start: u32, end: u32, extent: u32| {
+        let edge = (CORE + 2 * HALO).min(extent);
+        if gpu && end.saturating_sub(start) <= edge {
+            let left = start.min(extent - edge);
+            (left, left + edge)
+        } else {
+            (start, end)
+        }
     };
+    let (pad_l, pad_r) = expand(nl.saturating_sub(HALO), (nr + HALO).min(width), width);
+    let (pad_t, pad_b) = expand(nt.saturating_sub(HALO), (nb + HALO).min(height), height);
+    let fits_single_pass = (pad_r - pad_l).max(pad_b - pad_t) <= CORE + 2 * HALO;
     if nr > nl && nb > nt && fits_single_pass {
         cancel.check()?;
         let active = block_has_active_mask(
@@ -1017,8 +1015,10 @@ pub(super) fn tiled_endpoint(
                 }
                 continue;
             }
-            let rect @ [left, top, right, _] = tile_bounds(width, height, x, y);
-            let source = fetch_rect(cache, rect)?;
+            let [left, top, right, bottom] = tile_bounds(width, height, x, y);
+            let (left, right) = expand(left, right, width);
+            let (top, bottom) = expand(top, bottom, height);
+            let source = fetch_rect(cache, [left, top, right, bottom])?;
             let prepared = model.prepare(&source)?;
             let endpoint = prepared.endpoint().pixels();
             let tile_width = (right - left) as usize;

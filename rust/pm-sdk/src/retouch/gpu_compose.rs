@@ -3,6 +3,8 @@ use super::*;
 
 #[cfg(feature = "wgpu-backend")]
 mod trace;
+#[cfg(feature = "wgpu-backend")]
+pub(super) mod zoom;
 
 /// Reference to a high-resolution `StageData::Gpu512` ROI batch (e.g. 1024px `StageId::Blemish`)
 /// whose fine detail would otherwise be blurred when projected through a smaller canonical canvas.
@@ -11,6 +13,20 @@ pub(super) struct HighResRoiDetail<'a> {
     pub batch: &'a Gpu512Batch,
     pub degree: f32,
     pub mask_div_080: bool,
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct FlyawayGuide<'a> {
+    coverage: &'a [u8],
+    scale: f32,
+}
+
+pub(super) fn flyaway_guide<'a>(cache: &'a Cache, strengths: &[f32; COUNT]) -> Option<FlyawayGuide<'a>> {
+    let i = StageId::Qsf.index();
+    let scale = (strengths[i] / 100.).clamp(0., 1.) / 255.;
+    if scale == 0. { return None; }
+    let coverage = cache.stages[i].as_ref()?.flyaway_coverage.as_deref()?;
+    Some(FlyawayGuide { coverage, scale })
 }
 
 /// Extract a single active high-res `StageData::Gpu512` ROI batch if its model edge exceeds its canonical ROI size.
@@ -225,7 +241,7 @@ pub(super) fn project_display_residual(
     canonical: &Frame,
     source: Frame,
 ) -> Result<Frame> {
-    project_display_residual_with_hd_rois(reference_rgba, None, canonical, source, &[])
+    project_display_residual_with_hd_rois(reference_rgba, None, canonical, source, &[], None)
 }
 
 pub(super) fn project_display_residual_with_hd_rois(
@@ -234,6 +250,7 @@ pub(super) fn project_display_residual_with_hd_rois(
     canonical: &Frame,
     source: Frame,
     hd_details: &[HighResRoiDetail<'_>],
+    flyaway: Option<FlyawayGuide<'_>>,
 ) -> Result<Frame> {
     let full_extent = [source.width, source.height];
     project_region_residual_with_hd_rois(
@@ -244,6 +261,7 @@ pub(super) fn project_display_residual_with_hd_rois(
         full_extent,
         [0, 0],
         hd_details,
+        flyaway,
     )
 }
 
@@ -263,6 +281,7 @@ pub(super) fn project_region_residual(
         full_extent,
         origin,
         &[],
+        None,
     )
 }
 
@@ -275,6 +294,7 @@ pub(super) fn project_region_residual_with_hd_rois(
     full_extent: [u32; 2],
     origin: [u32; 2],
     hd_details: &[HighResRoiDetail<'_>],
+    flyaway: Option<FlyawayGuide<'_>>,
 ) -> Result<Frame> {
     let (cw, ch) = (canonical.width as usize, canonical.height as usize);
     let (dw, dh) = (source.width as usize, source.height as usize);
@@ -299,6 +319,8 @@ pub(super) fn project_region_residual_with_hd_rois(
     let scale_x = cw as f64 / full_extent[0] as f64;
     let scale_y = ch as f64 / full_extent[1] as f64;
     let shrink = scale_x > 1.0 || scale_y > 1.0;
+    let flyaway = flyaway.filter(|g| !shrink && (scale_x < 0.999 || scale_y < 0.999)
+        && g.coverage.len() == cw * ch);
     let hd_rois = if !shrink && (scale_x < 0.999 || scale_y < 0.999) {
         let vis_cx0 = (origin[0] as f64 * scale_x) - 1.0;
         let vis_cy0 = (origin[1] as f64 * scale_y) - 1.0;
@@ -308,6 +330,47 @@ pub(super) fn project_region_residual_with_hd_rois(
     } else {
         Vec::new()
     };
+
+    // Bound the canonical samples of each output tile. Area sampling uses the full
+    // footprint; bilinear sampling can reach one texel beyond either edge.
+    const TILE: usize = 32;
+    let footprint = |start: usize, end: usize, offset: u32, scale: f64, limit: usize| {
+        let lo = ((offset as f64 + start as f64) * scale).floor() as usize;
+        let hi = ((offset as f64 + end as f64) * scale).ceil() as usize;
+        let pad = usize::from(!shrink);
+        lo.saturating_sub(pad)..(hi + pad).min(limit)
+    };
+    let active_spans: Vec<_> = (0..dh.div_ceil(TILE))
+        .into_par_iter()
+        .map(|band| {
+            let y = band * TILE;
+            let ys = footprint(y, (y + TILE).min(dh), origin[1], scale_y, ch);
+            let mut spans: Vec<std::ops::Range<usize>> = Vec::new();
+            for x in (0..dw).step_by(TILE) {
+                let end = (x + TILE).min(dw);
+                let xs = footprint(x, end, origin[0], scale_x, cw);
+                // HD detail can survive even when the canonical bytes are identical.
+                let has_hd = hd_rois.iter().any(|roi| {
+                    let [l, t, r, b] = roi.rect;
+                    (l as usize) < xs.end && (r as usize) > xs.start
+                        && (t as usize) < ys.end && (b as usize) > ys.start
+                });
+                if !has_hd && ys.clone().all(|sy| {
+                    let bytes = (sy * cw + xs.start) * 4..(sy * cw + xs.end) * 4;
+                    canonical.rgba[bytes.clone()] == reference_rgba[bytes]
+                        && !flyaway.is_some_and(|g| g.coverage[sy*cw+xs.start..sy*cw+xs.end].iter().any(|a| *a != 0))
+                }) {
+                    continue;
+                }
+                if let Some(span) = spans.last_mut().filter(|span| span.end == x) {
+                    span.end = end;
+                } else {
+                    spans.push(x..end);
+                }
+            }
+            spans
+        })
+        .collect();
     let delta_at = |sx: usize, sy: usize, c: usize| {
         let i = (sy * cw + sx) * 4 + c;
         canonical.rgba[i] as f32 - reference_rgba[i] as f32
@@ -315,7 +378,8 @@ pub(super) fn project_region_residual_with_hd_rois(
     source.rgba.par_chunks_exact_mut(dw * 4).enumerate().for_each(|(y, row)| {
         let cy = (origin[1] as f64 + y as f64 + 0.5) * scale_y - 0.5;
         let (y0, y1) = ((origin[1] as f64 + y as f64) * scale_y, (origin[1] as f64 + y as f64 + 1.0) * scale_y);
-        for (x, pixel) in row.chunks_exact_mut(4).enumerate() {
+        for x in active_spans[y / TILE].iter().cloned().flatten() {
+            let pixel = &mut row[x * 4..x * 4 + 4];
             let cx = (origin[0] as f64 + x as f64 + 0.5) * scale_x - 0.5;
             if shrink {
                 let (x0, x1) = ((origin[0] as f64 + x as f64) * scale_x, (origin[0] as f64 + x as f64 + 1.0) * scale_x);
@@ -409,7 +473,17 @@ pub(super) fn project_region_residual_with_hd_rois(
                 } else {
                     0.0
                 };
-                let delta = dsp::bilinear(cx, cy, cw, ch, |sx, sy| delta_at(sx, sy, c)) + hf;
+                // Suppress only the source detail of a repaired strand. Weight the
+                // reference before interpolation so the flanks do not form halos.
+                let delta = dsp::bilinear(cx, cy, cw, ch, |sx, sy| {
+                    let i = sy * cw + sx;
+                    let mut correction = delta_at(sx, sy, c);
+                    if let Some(g) = flyaway {
+                        correction += (reference_rgba[i*4+c] as f32 - pixel[c] as f32)
+                            * (g.coverage[i] as f32 * g.scale);
+                    }
+                    correction
+                }) + hf;
                 pixel[c] = (pixel[c] as f32 + delta).round().clamp(0.0, 255.0) as u8;
             }
         }
@@ -618,6 +692,7 @@ pub(super) fn apply_stage_to_cpu_input(
                 upstream: stage.upstream.clone(),
                 quality: stage.quality,
                 gpu_tag: stage.gpu_tag,
+                flyaway_coverage: None,
                 data: StageData::Sparse(features::sparse_deltas_from_cached(
                     cache, stage_idx, &batch.deltas, cancel,
                 )?),

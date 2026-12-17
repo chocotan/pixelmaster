@@ -187,10 +187,13 @@ impl RetouchEndpointModel {
         err_prefix: &str,
         mut extract: impl FnMut(&ort::session::SessionOutputs<'_>) -> Result<R>,
     ) -> Result<R> {
-        let (_, channels, h, w) = tensor.dim();
+        let (batch, channels, h, w) = tensor.dim();
+        let preset = self.preset;
+        // A cached portrait can make this the first ORT call in the process.
+        // Load the configured runtime before Value::from_array invokes ort::api().
+        self.session()?;
         let value = ort::value::Value::from_array(tensor)
             .map_err(|e| anyhow::anyhow!("retouch tensor: {e:?}"))?;
-        self.session()?;
         let is_cuda = self.execution_provider == Some(RetouchExecutionProvider::Cuda);
         let ep_label = self.execution_provider.map(|ep| ep.label());
         let run_started = std::time::Instant::now();
@@ -200,6 +203,10 @@ impl RetouchEndpointModel {
             let run = crate::inference_cancellation::InferenceRun::new_with_cuda(shrink_dev)
                 .map_err(|e| anyhow::anyhow!("retouch run options: {e:?}"))?;
             let res = session.run_with_options(ort::inputs![input_name => value.view()], &run.options);
+            crate::portrait_trace::event("retouch_ort_run", || serde_json::json!({
+                "preset": preset.key(), "ok": res.is_ok(), "provider": ep_label,
+                "shape": [batch, channels, h, w],
+            }));
             match res {
                 Ok(outputs) => extract(&outputs).map_err(|e| format!("{e:#}")),
                 Err(e) => Err(format!("{e:?}")),
@@ -208,6 +215,7 @@ impl RetouchEndpointModel {
         self.inference_ms += run_started.elapsed().as_secs_f64() * 1000.0;
         let err_msg = match result {
             Ok(value) => {
+                self.warmed_shapes.last_inferred_shape = Some((channels, h, w));
                 if let Some(provider) = ep_label {
                     self.warmed_shapes.insert(WarmedShapeKey {
                         provider,
@@ -221,6 +229,10 @@ impl RetouchEndpointModel {
             }
             Err(error) => error,
         };
+        if is_cuda && crate::session::is_cuda_device_loss_message(&err_msg) {
+            self.unload_session();
+            anyhow::bail!("{err_prefix}: {err_msg}");
+        }
         if is_cuda && is_cuda_oom_message(&err_msg) {
             self.unload_session();
             self.cuda_fallback_reason = Some(format!("CUDA VRAM exhausted: {err_msg}"));

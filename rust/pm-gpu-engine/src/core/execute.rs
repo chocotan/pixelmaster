@@ -16,59 +16,10 @@ impl CorePipeline {
         portrait_params: &crate::uniforms::portrait::PortraitParams,
         roi: NodeRoi,
         native: Option<(OutputContract, &NativeHdrParams)>,
-    ) -> Result<CoreReadback> {
-        self.run_with_retouch(
-            ctx,
-            pool,
-            graph,
-            staging,
-            source,
-            params,
-            curves,
-            store,
-            records,
-            local_color_sidecars,
-            portrait_params,
-            roi,
-            native,
-            None,
-        )
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub(super) fn run_with_retouch(
-        &mut self,
-        ctx: &GpuContext,
-        pool: &mut TexturePool,
-        graph: &mut RenderGraph,
-        staging: &mut StagingRing,
-        source: &SourcePyramid,
-        params: &RenderParams,
-        curves: &ColorSidecars,
-        store: Option<&mut SidecarStore>,
-        records: &[LocalControlRecord],
-        local_color_sidecars: Option<&crate::uniforms::local_color::LocalColorSidecars>,
-        portrait_params: &crate::uniforms::portrait::PortraitParams,
-        roi: NodeRoi,
-        native: Option<(OutputContract, &NativeHdrParams)>,
-        retouch: Option<&crate::passes::retouch_composite::RetouchPipelineStage<'_>>,
-    ) -> Result<CoreReadback> {
+    ) -> Result<CoreOutput> {
         self.run_with_retouch_and_keep_texture(
-            ctx,
-            pool,
-            graph,
-            staging,
-            source,
-            params,
-            curves,
-            store,
-            records,
-            local_color_sidecars,
-            portrait_params,
-            roi,
-            native,
-            retouch,
-            None,
+            ctx, pool, graph, staging, source, params, curves, store, records,
+            local_color_sidecars, portrait_params, roi, native, None, None, None,
         )
     }
 
@@ -90,7 +41,9 @@ impl CorePipeline {
         native: Option<(OutputContract, &NativeHdrParams)>,
         retouch: Option<&crate::passes::retouch_composite::RetouchPipelineStage<'_>>,
         keep_texture: Option<&crate::passes::retouch_composite::RetouchKeepTextureStage<'_>>,
-    ) -> Result<CoreReadback> {
+        target: Option<&wgpu::Texture>,
+    ) -> Result<CoreOutput> {
+        let direct = target.is_some();
         let started = Instant::now();
         ctx.check_cancellation()?;
         let output_format = if native.is_some() { ExportFormat::HdrRgba32Float } else { ExportFormat::SdrRgba8 };
@@ -110,6 +63,20 @@ impl CorePipeline {
         params.geometry.validate([roi.width, roi.height])?;
         portrait_params.validate()?;
         let s3_active=crate::passes::portrait_beauty::composition::native_enabled(&portrait_params.beauty);
+        if let Some(target) = target {
+            output::validate_target(target, roi)?;
+            ensure!(native.is_none() && retouch.is_none() && keep_texture.is_none(),
+                "display texture supports SDR grading only, not HDR or retouch");
+            ensure!(portrait_params.is_identity() && !s3_active && params.geometry.portrait_blur == 0.
+                && params.geometry.long_legs == 0., "display texture does not support portrait stages");
+            if let Some(store) = store.as_deref() {
+                // A resident geometry field uses the same S1 path as RGBA output.
+                // Never rebuild a missing field or a repair on the display thread.
+                ensure!((!store.has_warp() || store.warp_texture().is_some())
+                    && store.repair_host().is_none_or(|b| b.header.patches.is_empty()),
+                    "display texture needs resident geometry and no repair tools");
+            }
+        }
         let requested_roi = roi;
         let full_params = if s3_active {
             if pm_render_contract::RenderExtent::preview(roi.canvas_width, roi.canvas_height).is_ok() {
@@ -174,6 +141,9 @@ impl CorePipeline {
         let local_color =
             if let (Some(store), Some(sidecars)) = (store.as_deref_mut(), local_color_sidecars) {
                 let _span = pm_render_contract::span_timing::SpanTimer::start("wgpu.localColor", "backend.wgpu");
+                if direct {
+                    local::validate_display_color(store, records, sidecars)?;
+                }
                 store.local_color(ctx, pool, source.identity, records, sidecars)?
             } else {
                 None
@@ -215,6 +185,7 @@ impl CorePipeline {
                 records,
                 (roi.canvas_width, roi.canvas_height),
                 native.is_some(),
+                direct,
             )?
         } else {
             None
@@ -252,19 +223,23 @@ impl CorePipeline {
         color.validate()?;
         let need_coordinates = color.controls[3] != 0. || local_color.is_some();
         let read_size = [requested_roi.width, requested_roi.height];
-        let projected = staging.projected_bytes_for_format(read_size[0], read_size[1], texture_format)?;
-        if pool.reserve_staging(projected).is_err() {
-            staging.trim();
-            pool.reserve_staging(0)?;
-            pool.reserve_staging(staging.projected_bytes_for_format(read_size[0], read_size[1], texture_format)?)?;
-        }
         let prepared: Result<_> = pm_render_contract::span_timing::measure("wgpu.sourceUpload", "backend.wgpu", || {
             let wide = native.is_some() || source.is_f32() || portrait.as_ref().is_some_and(|p| p.has_coverage) || repair.is_some() || self.resources.alpha_wide();
-            let (input, key, hit) = self.resources.source(ctx, pool, graph, source, roi, wide)?;
+            let (input, key, hit) = self.resources.source_for_output(ctx, pool, graph, source, roi, wide, direct)?;
+            // S0 upload and offscreen readback are sequential. Keep existing ring
+            // capacity charged, but reserve its growth only after the upload retires.
+            if !direct {
+                let projected = staging.projected_bytes_for_format(read_size[0], read_size[1], texture_format)?;
+                if pool.reserve_staging(projected).is_err() {
+                    staging.trim();
+                    pool.reserve_staging(0)?;
+                    pool.reserve_staging(staging.projected_bytes_for_format(read_size[0], read_size[1], texture_format)?)?;
+                }
+            }
             let guide = if s2_active || need_tone || color.controls[3] != 0. {
                 Some(
                     self.resources
-                        .guide(ctx, pool, graph, source, &self.denoise)?,
+                        .guide(ctx, pool, graph, source, &self.denoise, direct)?,
                 )
             } else {
                 None
@@ -274,7 +249,7 @@ impl CorePipeline {
         let (input, source_key, source_hit, guide) = match prepared {
             Ok(prepared) => prepared,
             Err(error) => {
-                pool.reserve_staging(staging.allocated_bytes())?;
+                if !direct { pool.reserve_staging(staging.allocated_bytes())?; }
                 return Err(error);
             }
         };
@@ -292,7 +267,7 @@ impl CorePipeline {
             || repair.is_some()
             || self.resources.alpha_wide();
         let need_guide = s2_active || need_tone || color.controls[3] != 0.;
-        let mut batch = Batch::with_buffer_budget(native.is_some());
+        let mut batch = Batch::with_buffer_budget(native.is_some() || direct);
         let mut pending = Vec::new();
         let mut stats = GraphStats::default();
         if source_hit {
@@ -338,8 +313,10 @@ impl CorePipeline {
                 person_tex,
                 repair.as_ref(),
                 repair_revision,
+                direct,
             ) {
                 Ok(frame) => frame,
+                Err(error) if direct => return Err(error),
                 Err(first_err) => {
                     ctx.check_cancellation()?;
                     let err_msg = first_err.to_string();
@@ -366,11 +343,11 @@ impl CorePipeline {
                     pool.reserve_staging(0)?;
                     store_ref.release_mask_banks(pool)?;
                     pool.trim(true);
+                    let (retry_input, retry_key, retry_hit) =
+                        self.resources.source(ctx, pool, graph, source, roi, wide)?;
                     let projected_retry =
                         staging.projected_bytes_for_format(read_size[0], read_size[1], texture_format)?;
                     pool.reserve_staging(projected_retry)?;
-                    let (retry_input, retry_key, retry_hit) =
-                        self.resources.source(ctx, pool, graph, source, roi, wide)?;
                     roi.mip = retry_key.roi.mip;
                     if retry_hit {
                         stats.hits += 1;
@@ -397,9 +374,10 @@ impl CorePipeline {
                         person_tex,
                         repair.as_ref(),
                         repair_revision,
+                        false,
                     )?;
                     let retry_guide = if need_guide {
-                        Some(self.resources.guide(ctx, pool, graph, source, &self.denoise)?)
+                        Some(self.resources.guide(ctx, pool, graph, source, &self.denoise, false)?)
                     } else {
                         None
                     };
@@ -518,6 +496,28 @@ impl CorePipeline {
                 local: local_color.as_ref(),
                 native: native.map(|(_, hdr)| (hdr, headroom.as_ref().unwrap(), headroom_key)),
             };
+            let mut encode_color = |batch: &mut Batch, pool: &mut TexturePool, output: &wgpu::Texture| -> Result<()> {
+                batch.reserve_buffers(pool, std::mem::size_of_val(&color) as u64
+                    + (1538 + curves.curves.len() as u64 * 4) * 4 + 48
+                    + if native.is_some() { std::mem::size_of::<NativeHdrParams>() as u64 } else { 0 })?;
+                pm_render_contract::span_timing::measure("wgpu.colorEncode", "backend.wgpu", || {
+                    color_node.encode(&ctx.device, encoder.as_mut().unwrap(), &toned, output)
+                })?;
+                stats.dispatches += 1;
+                stats.dirty.insert(color_node.id());
+                Ok(())
+            };
+            if let Some(target) = target {
+                ensure!(read_size == size && requested_roi.origin_x == roi.origin_x
+                    && requested_roi.origin_y == roi.origin_y, "display target cannot crop an expanded ROI");
+                // The caller owns S7. Only the upstream nodes are eligible for publication.
+                ctx.with_validation_scope("display texture", |_, _| encode_color(&mut batch, pool, target))?;
+                ctx.check_cancellation()?;
+                ctx.queue.submit([encoder.take().unwrap().finish()]);
+                batch.retain_buffers(&ctx.queue);
+                ctx.check()?;
+                return Ok(None);
+            }
             let color_key = node_key(&color_node, tone_key, roi);
             let output = if let Some(cached) = graph.cache.get(color_key) {
                 stats.hits += 1;
@@ -544,19 +544,12 @@ impl CorePipeline {
                         &protected,
                     )
                 })?;
-                batch.reserve_buffers(pool, std::mem::size_of_val(&color) as u64
-                    + (1538 + curves.curves.len() as u64 * 4) * 4 + 48
-                    + if native.is_some() { std::mem::size_of::<NativeHdrParams>() as u64 } else { 0 })?;
-                pm_render_contract::span_timing::measure("wgpu.colorEncode", "backend.wgpu", || {
-                    color_node.encode(&ctx.device, encoder.as_mut().unwrap(), &toned, &output)
-                })?;
+                encode_color(&mut batch, pool, &output)?;
                 pending.push(Pending {
                     key: color_key,
                     main: output.clone(),
                     auxiliary: vec![],
                 });
-                stats.dispatches += 1;
-                stats.dirty.insert(color_key.node);
                 output
             };
             let output = if read_size != size || requested_roi.origin_x != roi.origin_x || requested_roi.origin_y != roi.origin_y {
@@ -599,9 +592,9 @@ impl CorePipeline {
                 let pixels = crate::export::TilePixels::Rgba32Float(rgba.chunks_exact(4)
                     .map(|v| f32::from_ne_bytes(v.try_into().unwrap())).collect());
                 output.validate_pixels(&pixels, u64::from(read_size[0]) * u64::from(read_size[1]))?;
-                Ok(pixels)
+                Ok(Some(pixels))
             } else {
-                Ok(crate::export::TilePixels::Rgba8(rgba))
+                Ok(Some(crate::export::TilePixels::Rgba8(rgba)))
             }
         })();
         pm_render_contract::span_timing::measure("wgpu.cacheCommit", "backend.wgpu", || -> Result<()> {
@@ -614,16 +607,19 @@ impl CorePipeline {
                 }
                 graph.last_stats = stats;
             } else {
-                ctx.queue.submit([]);
-                ctx.device.poll(wgpu::Maintain::Wait);
+                if !direct {
+                    ctx.queue.submit([]);
+                    ctx.device.poll(wgpu::Maintain::Wait);
+                }
                 graph.last_stats = GraphStats::default();
             }
             batch.finish(pool, result.is_ok())?;
-            pool.reserve_staging(staging.allocated_bytes())?;
+            if !direct { pool.reserve_staging(staging.allocated_bytes())?; }
             Ok(())
         })?;
-        Ok(CoreReadback {
-            pixels: result?,
+        let Some(pixels) = result? else { return Ok(CoreOutput::Submitted) };
+        Ok(CoreOutput::Readback {
+            pixels,
             width: read_size[0],
             height: read_size[1],
             elapsed_ms: started.elapsed().as_secs_f64() * 1000.,

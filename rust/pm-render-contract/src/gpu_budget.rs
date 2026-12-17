@@ -4,7 +4,7 @@
 
 use serde::{Deserialize, Serialize};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 /// Canonical identifier for one physical GPU shared across wgpu and CUDA/ORT.
 #[derive(Clone, Debug, Default, Eq, Hash, PartialEq, Serialize, Deserialize)]
@@ -17,14 +17,27 @@ pub struct PhysicalDeviceKey {
 }
 
 impl PhysicalDeviceKey {
+    pub fn from_renderer(identity: &crate::GpuIdentity) -> Self {
+        Self {
+            adapter_name: identity.name.clone(),
+            backend: identity.backend.clone(),
+            pci_bus_id: None,
+            uuid: (!identity.uuid.is_empty()).then(|| identity.uuid.clone()),
+            device_index: (identity.device_index >= 0).then_some(identity.device_index),
+        }
+    }
+
+    pub fn physical_uuid(&self) -> Option<String> {
+        let uuid = self.uuid.as_deref()?.trim();
+        let raw = uuid.strip_prefix("GPU-").or_else(|| uuid.strip_prefix("gpu-")).unwrap_or(uuid);
+        let hex = raw.replace('-', "");
+        (hex.len() == 32 && hex.bytes().all(|c| c.is_ascii_hexdigit()) && hex.bytes().any(|c| c != b'0'))
+            .then(|| hex.to_ascii_lowercase())
+    }
+
     pub fn stable_lock_name(&self) -> String {
-        if let Some(uuid) = &self.uuid {
-            return format!(
-                "gpu-{}",
-                uuid.chars()
-                    .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
-                    .collect::<String>()
-            );
+        if let Some(uuid) = self.physical_uuid() {
+            return format!("gpu-{uuid}");
         }
         if let Some(pci) = &self.pci_bus_id {
             return format!(
@@ -45,18 +58,8 @@ impl PhysicalDeviceKey {
 
     /// Normalized physical GPU identifier used to merge wgpu, ORT, and CUDA ledgers on one GPU.
     pub fn canonical_uuid_or_key(&self) -> String {
-        if let Some(uuid) = &self.uuid {
-            let clean: String = uuid
-                .trim()
-                .trim_start_matches("GPU-")
-                .trim_start_matches("gpu-")
-                .chars()
-                .filter(|c| c.is_ascii_hexdigit())
-                .map(|c| c.to_ascii_lowercase())
-                .collect();
-            if !clean.is_empty() {
-                return format!("uuid:{clean}");
-            }
+        if let Some(uuid) = self.physical_uuid() {
+            return format!("uuid:{uuid}");
         }
         if let Some(pci) = &self.pci_bus_id {
             let clean: String = pci
@@ -69,7 +72,7 @@ impl PhysicalDeviceKey {
             }
         }
         if let Some(idx) = self.device_index {
-            return format!("idx:{idx}:{}", self.adapter_name.trim().to_ascii_lowercase());
+            return format!("idx:{}:{idx}:{}", self.backend.trim().to_ascii_lowercase(), self.adapter_name.trim().to_ascii_lowercase());
         }
         format!(
             "name:{}:{}",
@@ -205,7 +208,7 @@ impl GpuBudgetTierConfig {
 
 /// Standard peak reservation formula: `verified_peak * 1.25 + 256 MiB`.
 pub const fn peak_reservation_bytes(verified_peak_bytes: u64) -> u64 {
-    let quarter = verified_peak_bytes / 4;
+    let quarter = verified_peak_bytes.div_ceil(4);
     verified_peak_bytes
         .saturating_add(quarter)
         .saturating_add(256 * MIB)
@@ -215,7 +218,10 @@ pub const fn peak_reservation_bytes(verified_peak_bytes: u64) -> u64 {
 pub struct GpuReservationRequest {
     pub consumer: GpuConsumerKind,
     pub priority: GpuPriority,
+    /// New residency only. A reuse request sets this to zero. Legacy non-session
+    /// callers may specify transient buffer bytes here; never retained as ORT.
     pub resident_bytes: u64,
+    /// Exclusive workspace peak, excluding residency and separately charged transfers.
     pub verified_peak_workspace_bytes: Option<u64>,
     pub fallback_workspace_bytes: u64,
     pub adds_model_session: bool,
@@ -231,6 +237,15 @@ pub struct GpuBudgetSnapshot {
     pub wgpu_idle_pool_bytes: u64,
     pub ort_session_bytes: u64,
     pub active_workspace_bytes: u64,
+    /// Subset of active_workspace_bytes, not another charge.
+    #[serde(default)]
+    pub staging_bytes: u64,
+    #[serde(default)]
+    pub active_reservations: usize,
+    #[serde(default)]
+    pub pending_physical_bytes: u64,
+    #[serde(default)]
+    pub device_generation: u64,
     pub cuda_context_bytes: u64,
     pub pipeline_build_bytes: u64,
     pub reserved_sessions: usize,
@@ -348,6 +363,19 @@ pub struct GpuBudgetLedgerReport {
     pub staging_bytes: u64,
 }
 
+// The SDK installs its device lookup before creating renderers. Resolve lazily:
+// the actual adapter is only registered when the SDK accepts the renderer.
+pub type GpuBudgetLookup = fn(&str) -> Option<Arc<dyn GpuBudgetCoordinator>>;
+static GPU_BUDGET_LOOKUP: OnceLock<GpuBudgetLookup> = OnceLock::new();
+
+pub fn install_gpu_budget_lookup(lookup: GpuBudgetLookup) {
+    let _ = GPU_BUDGET_LOOKUP.set(lookup);
+}
+
+pub fn lookup_gpu_budget(canonical_key: &str) -> Option<Arc<dyn GpuBudgetCoordinator>> {
+    GPU_BUDGET_LOOKUP.get()?(canonical_key)
+}
+
 pub trait GpuBudgetCoordinator: Send + Sync {
     fn device_key(&self) -> &PhysicalDeviceKey;
     fn snapshot(&self) -> GpuBudgetSnapshot;
@@ -358,6 +386,30 @@ pub trait GpuBudgetCoordinator: Send + Sync {
     fn foreground_active(&self) -> bool;
     fn set_foreground_active(&self, active: bool);
     fn pressure_trim_requested(&self) -> bool;
+
+    fn device_generation(&self) -> u64 { 1 }
+    fn device_lost(&self) {}
+
+    /// Replace one pool's disjoint totals. Admit growth before allocation;
+    /// moving existing bytes between classes and releasing must always succeed.
+    fn try_update_wgpu_pool(&self, owner: &GpuOwnerFootprint) -> Result<(), String> {
+        self.update_wgpu_footprint_for_owner(
+            &owner.owner_id, owner.wgpu_working_set_bytes, owner.wgpu_idle_pool_bytes,
+            owner.pipeline_build_bytes,
+        );
+        self.update_owner_component_bytes(&owner.owner_id, GpuComponentKind::StagingBuffer, owner.staging_bytes);
+        Ok(())
+    }
+
+    /// Publish the outstanding subset of the footprint atomically with its totals.
+    /// None lets legacy callers account for growth and rollback by net byte delta.
+    fn try_update_wgpu_pool_with_pending(
+        &self, owner: &GpuOwnerFootprint, _pending_bytes: Option<u64>,
+    ) -> Result<(), String> {
+        self.try_update_wgpu_pool(owner)
+    }
+
+    fn confirm_wgpu_pool(&self, _owner_id: &str) {}
 
     /// Accumulate WGPU bytes under `(gpu_uuid, owner_id)` so concurrent sessions/engines never
     /// overwrite each other. Default delegates to `update_wgpu_footprint`.

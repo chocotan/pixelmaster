@@ -6,7 +6,7 @@
   <title>PixelMaster Studio — 开源本地 AI 人像精修与 RAW 调色工作台</title>
   <meta
     name="description"
-    content="PixelMaster Studio 是一款免费开源、100% 本地离线运行的 AI 人像精修与 RAW 调色工作台。支持 Linux、macOS 与 Windows，内置 47 个 ONNX 模型，提供桌面端、CLI 与多语言 SDK。"
+    content="PixelMaster 是开源的原生 RAW 调色与人像精修工作台。照片在本机处理，AI 模型与运行库单独配置。"
   />
   <meta property="og:title" content="PixelMaster Studio — Open-Source Local AI Portrait Retouching & RAW Studio" />
   <meta
@@ -33,7 +33,7 @@
       <a href="#top" class="brand" aria-label="PixelMaster Studio Home">
         <img src="favicon.svg" alt="" width="32" height="32" />
         <span>PixelMaster Studio</span>
-        <span class="brand-tag" id="nav-version-tag">v0.1.2</span>
+        <span class="brand-tag" id="nav-version-tag">Native</span>
       </a>
 
       <nav class="nav-links" aria-label="Primary Navigation">
@@ -77,7 +77,7 @@
       <div class="container hero-grid">
         <div>
           <div class="hero-eyebrow">
-            <span class="eyebrow-pill" id="hero-version-pill">v0.1.2</span>
+            <span class="eyebrow-pill" id="hero-version-pill">Native</span>
             <span data-i18n="heroEyebrow">GPL-3.0 开源 · 全本地离线运行</span>
           </div>
 
@@ -86,7 +86,7 @@
           </h1>
 
           <p class="hero-lead" data-i18n="heroLead">
-            零订阅、不上传云端。内置 47 个本地 ONNX 推理模型与 Halide GPU/CPU 渲染引擎，集 41 项部位级 AI 美颜、专业 RAW 解码、AI 语义蒙版、实时液化与泊松修复于一体，提供桌面端、CLI 与多语言 SDK。
+            直接在本机完成 RAW 调色、人像精修、局部蒙版和液化修复。原生桌面程序使用 Rust 与 wgpu，AI 模型单独配置。
           </p>
 
           <div class="hero-actions">
@@ -130,8 +130,8 @@
               <span class="stat-label" data-i18n="stat1Lbl">本地 AI 精修能力</span>
             </div>
             <div class="stat-item">
-              <span class="stat-value" data-i18n="stat2Val">47 个</span>
-              <span class="stat-label" data-i18n="stat2Lbl">内置 ONNX 模型</span>
+              <span class="stat-value" data-i18n="stat2Val">ONNX</span>
+              <span class="stat-label" data-i18n="stat2Lbl">本地模型推理</span>
             </div>
             <div class="stat-item">
               <span class="stat-value" data-i18n="stat3Val">100%</span>
@@ -265,7 +265,7 @@
           <div class="section-kicker" data-i18n="featuresKicker">Core Capabilities</div>
           <h2 data-i18n="featuresTitle">六大核心引擎，全链路本地闭环</h2>
           <p data-i18n="featuresDesc">
-            从相机 RAW 原始拜耳数据到商业级人像精修与批量交付，每一帧均由 Rust + Halide + ONNX Runtime 本地驱动。
+            RAW 解码、GPU 预览与人像精修均在本机运行。
           </p>
         </div>
 
@@ -365,7 +365,7 @@
       <div class="container">
         <div class="section-header reveal">
           <div class="section-kicker" data-i18n="sdkKicker">Architecture & Developer SDK</div>
-          <h2 data-i18n="sdkTitle">一套 Rust 内核，驱动桌面端、CLI 与多语言 SDK</h2>
+          <h2 data-i18n="sdkTitle">原生桌面端与 Rust 图像引擎</h2>
           <p data-i18n="sdkDesc">
             核心解码、色彩管理、AI 分析与精修完全沉底至独立 pm-sdk，无 GUI 依赖，可无缝嵌入服务端批处理或第三方宿主应用。
           </p>
@@ -384,13 +384,13 @@
           </div>
           <div class="arch-node">
             <div class="arch-step">03 · ACCEL</div>
-            <h4 data-i18n="arch3Title">Halide AOT + ONNX Runtime</h4>
-            <p data-i18n="arch3Desc">CUDA / OpenCL / CPU 自动降级并行渲染 + 47 个本地模型推理</p>
+            <h4 data-i18n="arch3Title">wgpu + ONNX Runtime</h4>
+            <p data-i18n="arch3Desc">GPU 渲染与本地模型推理</p>
           </div>
           <div class="arch-node">
             <div class="arch-step">04 · SURFACES</div>
-            <h4 data-i18n="arch4Title">多形态交付</h4>
-            <p data-i18n="arch4Desc">Electron 桌面端、独立 CLI、Node.js N-API 与 C ABI / Python 绑定</p>
+            <h4 data-i18n="arch4Title">原生桌面端</h4>
+            <p data-i18n="arch4Desc">egui 与 winit。下方旧版接口示例仅供查阅。</p>
           </div>
         </div>
 
@@ -420,9 +420,9 @@
       <div class="container">
         <div class="section-header centered reveal">
           <div class="section-kicker" data-i18n="dlKicker">Download PixelMaster Studio</div>
-          <h2 data-i18n="dlTitle">全平台开箱即用，免费开源</h2>
+          <h2 data-i18n="dlTitle">原生桌面版与构建状态</h2>
           <p data-i18n="dlDesc">
-            所有桌面安装包均已内置 47 个运行模型，无需配置 Python 或编译环境；纯 CPU 即可运行，配备 NVIDIA GPU 时自动启用 CUDA 加速。
+            Linux 原生包不含模型和 ONNX Runtime。macOS 与 Windows 当前只进行编译检查。
           </p>
         </div>
 
@@ -440,17 +440,9 @@
               </div>
               <span class="rec-badge" hidden data-i18n="recBadge">推荐你的系统</span>
             </div>
-            <p class="download-sub" data-i18n="linuxDesc">适用于 Ubuntu / Debian / Arch / Fedora 等主流发行版（x86_64）</p>
+            <p class="download-sub" data-i18n="linuxDesc">需要系统 LibRaw、Vulkan 驱动和图形会话。</p>
             <div class="download-links">
-              <a class="btn btn-primary" data-asset="linux-appimage" href="https://github.com/chocotan/pixelmaster/releases/download/v0.1.2/PixelMaster-0.1.2-linux-x86_64.AppImage">
-                AppImage (x86_64)
-              </a>
-              <a class="btn btn-secondary" data-asset="linux-deb" href="https://github.com/chocotan/pixelmaster/releases/download/v0.1.2/PixelMaster-0.1.2-linux-amd64.deb">
-                Debian / Ubuntu (.deb)
-              </a>
-              <a class="btn btn-ghost btn-sm" data-asset="linux-cli" href="https://github.com/chocotan/pixelmaster/releases/download/v0.1.2/PixelMaster-CLI-0.1.2-linux-x64.tar.gz">
-                CLI (linux-x64.tar.gz)
-              </a>
+              <a class="btn btn-primary" data-asset="linux-native" href="https://github.com/chocotan/pixelmaster/releases">GitHub Releases</a>
             </div>
           </div>
 
@@ -466,17 +458,9 @@
               </div>
               <span class="rec-badge" hidden data-i18n="recBadge">推荐你的系统</span>
             </div>
-            <p class="download-sub" data-i18n="macDesc">原生支持 Apple Silicon (M1–M4) 与 Intel Mac 桌面体验</p>
+            <p class="download-sub" data-i18n="macDesc">Apple Silicon · 编译检查</p>
             <div class="download-links">
-              <a class="btn btn-primary" data-asset="mac-arm64" href="https://github.com/chocotan/pixelmaster/releases/download/v0.1.2/PixelMaster-0.1.2-macos-arm64.dmg">
-                Apple Silicon (.dmg)
-              </a>
-              <a class="btn btn-secondary" data-asset="mac-x64" href="https://github.com/chocotan/pixelmaster/releases/download/v0.1.2/PixelMaster-0.1.2-macos-x64.dmg">
-                Intel x64 (.dmg)
-              </a>
-              <a class="btn btn-ghost btn-sm" data-asset="mac-cli" href="https://github.com/chocotan/pixelmaster/releases/download/v0.1.2/PixelMaster-CLI-0.1.2-macos-arm64.tar.gz">
-                CLI (macos-arm64.tar.gz)
-              </a>
+              <a class="btn btn-secondary" href="https://github.com/chocotan/pixelmaster/actions/workflows/ci.yml">GitHub Actions</a>
             </div>
           </div>
 
@@ -494,26 +478,18 @@
               </div>
               <span class="rec-badge" hidden data-i18n="recBadge">推荐你的系统</span>
             </div>
-            <p class="download-sub" data-i18n="winDesc">Windows 10 / 11 (x64)，提供安装向导与绿色免安装压缩包</p>
+            <p class="download-sub" data-i18n="winDesc">Windows x64 · 编译检查</p>
             <div class="download-links">
-              <a class="btn btn-primary" data-asset="win-exe" href="https://github.com/chocotan/pixelmaster/releases/download/v0.1.2/PixelMaster-0.1.2-windows-x64.exe">
-                Windows Installer (.exe)
-              </a>
-              <a class="btn btn-secondary" data-asset="win-zip" href="https://github.com/chocotan/pixelmaster/releases/download/v0.1.2/PixelMaster-0.1.2-windows-x64.zip">
-                Portable Archive (.zip)
-              </a>
-              <a class="btn btn-ghost btn-sm" data-asset="win-cli" href="https://github.com/chocotan/pixelmaster/releases/download/v0.1.2/PixelMaster-CLI-0.1.2-windows-x64.zip">
-                CLI (windows-x64.zip)
-              </a>
+              <a class="btn btn-secondary" href="https://github.com/chocotan/pixelmaster/actions/workflows/ci.yml">GitHub Actions</a>
             </div>
           </div>
         </div>
 
         <div class="download-note reveal">
-          <span data-i18n="devModelNote">开发者从源码构建时，可一键拉取 Hugging Face 全部 47 个模型（约 1.03 GB）：</span>
+          <span data-i18n="devModelNote">在仓库根目录构建并启动原生程序：</span>
           <div class="inline-cmd">
-            <code>hf download chocotan2026/pixelmaster --local-dir .</code>
-            <button type="button" class="copy-btn" id="copy-hf-btn" style="min-height:28px;padding:0 9px" data-i18n="copyBtn">复制代码</button>
+            <code>cargo run --release --locked</code>
+            <button type="button" class="copy-btn" id="copy-build-btn" style="min-height:28px;padding:0 9px" data-i18n="copyBtn">复制代码</button>
           </div>
         </div>
 
@@ -547,7 +523,7 @@
         <a href="https://github.com/chocotan/pixelmaster/releases" target="_blank" rel="noopener noreferrer" data-i18n="footerReleases">版本下载</a>
         <a href="https://huggingface.co/chocotan2026/pixelmaster" target="_blank" rel="noopener noreferrer" data-i18n="footerHf">Hugging Face 模型</a>
         <a href="https://github.com/chocotan/pixelmaster/blob/main/ml/README.md" target="_blank" rel="noopener noreferrer" data-i18n="footerTrain">模型训练手册</a>
-        <a href="https://github.com/chocotan/pixelmaster/blob/main/sdk/README.md" target="_blank" rel="noopener noreferrer" data-i18n="footerSdk">SDK 文档</a>
+        <a href="https://github.com/chocotan/pixelmaster/blob/main/electron-old/sdk/README.md" target="_blank" rel="noopener noreferrer" data-i18n="footerSdk">旧版 SDK 文档</a>
         <a href="https://github.com/chocotan/pixelmaster/blob/main/LICENSE" target="_blank" rel="noopener noreferrer" data-i18n="footerLicense">GPL-3.0 协议</a>
       </div>
     </div>

@@ -1,12 +1,35 @@
 //! The byte transport is private; public SDR and native Float frames remain distinct.
 use super::*;
 use crate::export::TilePixels;
-pub(super) struct CoreReadback {
-    pub pixels: TilePixels,
-    pub width: u32,
-    pub height: u32,
-    pub elapsed_ms: f64,
-    pub mip: u32,
+pub(crate) enum CoreOutput {
+    Submitted,
+    Readback {
+        pixels: TilePixels,
+        width: u32,
+        height: u32,
+        elapsed_ms: f64,
+        mip: u32,
+    },
+}
+
+pub(super) fn validate_target(target: &wgpu::Texture, roi: NodeRoi) -> Result<()> {
+    ensure!(
+        target.dimension() == wgpu::TextureDimension::D2
+            && target.depth_or_array_layers() == 1
+            && target.mip_level_count() == 1
+            && target.sample_count() == 1,
+        "display target must be a single-layer, single-mip, single-sample D2 texture"
+    );
+    ensure!(
+        target.format() == wgpu::TextureFormat::Rgba8Unorm
+            && target.usage().contains(wgpu::TextureUsages::STORAGE_BINDING | wgpu::TextureUsages::TEXTURE_BINDING),
+        "display target requires Rgba8Unorm with STORAGE_BINDING | TEXTURE_BINDING"
+    );
+    ensure!(
+        [target.width(), target.height()] == [roi.width, roi.height],
+        "display target must match the requested ROI ({}x{})", roi.width, roi.height
+    );
+    Ok(())
 }
 pub(super) fn validate_hdr(output: OutputContract, hdr: &NativeHdrParams) -> Result<()> {
     hdr.validate()?;
@@ -16,19 +39,21 @@ pub(super) fn validate_hdr(output: OutputContract, hdr: &NativeHdrParams) -> Res
         "HDR output metadata differs from native companion EV");
     Ok(())
 }
-impl CoreReadback {
+impl CoreOutput {
+    pub fn into_submitted(self) -> Result<()> {
+        ensure!(matches!(self, Self::Submitted), "expected a submitted display texture");
+        Ok(())
+    }
     pub fn into_sdr(self) -> Result<GpuFrame> {
-        let TilePixels::Rgba8(rgba) = self.pixels else {
+        let Self::Readback { pixels: TilePixels::Rgba8(rgba), width, height, elapsed_ms, mip } = self else {
             anyhow::bail!("Float readback cannot become an SDR frame");
         };
-        Ok(GpuFrame { rgba, width: self.width, height: self.height,
-            elapsed_ms: self.elapsed_ms, mip: self.mip })
+        Ok(GpuFrame { rgba, width, height, elapsed_ms, mip })
     }
     pub fn into_hdr(self, output: OutputContract) -> Result<GpuFloatFrame> {
-        let TilePixels::Rgba32Float(rgba) = self.pixels else {
+        let Self::Readback { pixels: TilePixels::Rgba32Float(rgba), width, height, elapsed_ms, mip } = self else {
             anyhow::bail!("native Float readback format mismatch");
         };
-        Ok(GpuFloatFrame { rgba, width: self.width, height: self.height,
-            elapsed_ms: self.elapsed_ms, mip: self.mip, color: output.hdr().unwrap() })
+        Ok(GpuFloatFrame { rgba, width, height, elapsed_ms, mip, color: output.hdr().unwrap() })
     }
 }

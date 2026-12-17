@@ -34,9 +34,11 @@ impl CorePipeline {
         person: Option<crate::passes::s1_geometry::GeometryTexture<'_>>,
         repair: Option<&RepairFrame>,
         repair_revision: u64,
+        direct: bool,
     ) -> Result<GeometryFrame> {
         let size = [roi.width, roi.height];
-        let windowed = source_key.roi.mip == 0 && size != [roi.canvas_width,roi.canvas_height];
+        let windowed = source_key.roi.mip == 0 && size != [roi.canvas_width,roi.canvas_height]
+            && [input.width(), input.height()] != [source_key.roi.width, source_key.roi.height];
         let expanded = size.map(|v| v + 2 * halo);
         let key = NodeKey {
             node: NodeId::GeomWarp,
@@ -78,6 +80,12 @@ impl CorePipeline {
                 });
             }
         }
+        // Only the worker may gather a large source window. A hit above needs no source reads.
+        if direct && windowed {
+            anyhow::ensure!(u64::from(source_key.roi.width) * u64::from(source_key.roi.height)
+                <= pm_render_contract::MAX_PREVIEW_PIXELS, "display ROI geometry is not resident");
+        }
+        let windowed = windowed && !direct;
         let format = if wide {
             wgpu::TextureFormat::Rgba32Float
         } else {
@@ -255,7 +263,16 @@ impl CorePipeline {
         } else {
             (scene, None)
         };
-        let core = crop(ctx, pool, graph, batch, encoder, &sampled, size, halo)?;
+        let core = if direct && halo != 0 {
+            // Preserve the full neighborhood for S2/S5, but emit the S1 core without a crop copy.
+            let core = batch.acquire(ctx, pool, graph, size, format, &protected)?;
+            batch.reserve_buffers(pool, 44 * 4)?;
+            pass.encode(&ctx.device, encoder, input, &core, &params.geometry, warp, person)?;
+            stats.dispatches += 1;
+            core
+        } else {
+            crop(ctx, pool, graph, batch, encoder, &sampled, size, halo)?
+        };
         let fields = if repair.is_some() || windowed {
             crop(ctx, pool, graph, batch, encoder, &fields_all, size, halo)?
         } else {

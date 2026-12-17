@@ -79,9 +79,15 @@ impl Session {
         let _span_scope = pm_render_contract::span_timing::SpanRequestScope::start();
         let neutral = context.neutral;
         let kind = context.kind;
+        let extent = [0, 0, context.requested_width, context.requested_height];
         let invocation = self.interceptors.begin(context.clone())?;
         let result = (|| {
             recipe.validate()?;
+            let _retouch_catalog = if neutral {
+                None
+            } else {
+                self.verify_retouch_request(&recipe.params)?
+            };
             let snapshot = Arc::new(recipe.clone());
             if !neutral && kind != RenderKind::Export {
                 self.latest_recipe = Some(snapshot.clone());
@@ -92,6 +98,12 @@ impl Session {
             let exchange = pm_render_contract::span_timing::measure("request.materials", "backend.total", || {
                 self.execute_material_stages(snapshot, context)
             })?;
+            // Never reserve while producing or joining Base. Only legacy whole-frame exports
+            // lack a finer dispatch boundary; WGPU yields inside the bounded producer.
+            let _whole = if kind == RenderKind::Export && !(cfg!(feature = "wgpu-backend") && uses_wgpu_backend(self)) {
+                runtime::work_admission::raster(&self.cache_hub.gpu_coordinator(), "whole_export", extent,
+                    runtime::work_admission::Priority::Export, || self.cancel.check())?
+            } else { None };
             let registry = self.materials.registry.clone();
             registry.execute_command(exchange, self, recipe, command)
         })();

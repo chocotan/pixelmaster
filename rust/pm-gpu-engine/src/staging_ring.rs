@@ -2,6 +2,7 @@ use anyhow::{anyhow, ensure, Context, Result};
 
 struct Slot {
     buffer: wgpu::Buffer,
+    device: wgpu::Device,
     capacity: u64,
 }
 
@@ -127,10 +128,11 @@ impl StagingRing {
         self.next = (self.next + 1) % 2;
         if self.slots[slot_index]
             .as_ref()
-            .is_none_or(|slot| slot.capacity < size)
+            .is_none_or(|slot| slot.device != *device || slot.capacity < size)
         {
             self.slots[slot_index] = None;
             self.slots[slot_index] = Some(Slot {
+                device: device.clone(),
                 buffer: device.create_buffer(&wgpu::BufferDescriptor {
                     label: Some("PixelMaster staging ring"),
                     size,

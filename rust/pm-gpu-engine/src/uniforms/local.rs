@@ -28,6 +28,16 @@ pub fn validate_records(records: &[LocalControlRecord]) -> Result<()> {
     Ok(())
 }
 
+// The product list also contains color-only records, which must not dilute tone controls.
+pub(crate) fn tone_records(records: &[LocalControlRecord]) -> Result<std::borrow::Cow<'_, [LocalControlRecord]>> {
+    validate_records(records)?;
+    let active = |r: &LocalControlRecord| r.values.iter().any(|v| v.abs() > f32::EPSILON);
+    if records.iter().all(active) {
+        return Ok(std::borrow::Cow::Borrowed(records));
+    }
+    Ok(std::borrow::Cow::Owned(records.iter().copied().filter(active).collect()))
+}
+
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub(crate) struct LocalControlParams {

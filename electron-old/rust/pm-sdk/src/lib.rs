@@ -1,0 +1,96 @@
+//! Headless PixelMaster SDK. All frontends share this processing session.
+//! One Session owns one current photo and renderer; use separate sessions for
+//! independent photos. No GUI toolkit, Electron runtime, or project store needed.
+#![allow(clippy::too_many_arguments)]
+mod ai_remove;
+mod custom_mask_overlay;
+#[cfg(test)]
+mod backend_tests;
+#[cfg(test)]
+mod body_routing_tests;
+#[cfg(feature = "wgpu-backend")]
+mod bounded_export;
+mod cache_hub;
+mod config;
+mod export_file;
+mod export_hdr;
+pub mod execution;
+pub mod liquify;
+mod masks;
+mod operation;
+#[cfg(test)]
+mod operation_tests;
+pub mod overlays;
+mod pipeline;
+pub mod repair;
+mod retouch;
+pub mod runtime;
+mod session;
+mod session_state;
+mod snapshot;
+mod structured_hash;
+mod tools;
+mod types;
+#[cfg(test)]
+mod viewport_rebuild_tests;
+use anyhow::{anyhow, bail, Context, Result};
+pub use cache_hub::BackgroundCacheHandle;
+pub use config::{Backend, PipelineCacheSlotKind, RenderBackendKind, SdkConfig};
+pub use export_file::{check_export_path, PendingExport};
+use pipeline::*;
+use pm_ai::{
+    analysis_cache::{self, AnalysisCacheKey},
+    analyzer::{NativePhotoAnalyzer, PhotoAnalysis},
+};
+use pm_engine::{
+    auto_geometry, crop::CropSettings, dcp, encode_jpeg_turbo,
+    point_color::PointColor, RenderBackend,
+};
+use pm_render_contract::gpu_budget::GpuBudgetCoordinator;
+pub use pm_render_contract::{
+    DetailedRenderTimings, ExecutionContract, GlobalHistogramResult, RenderFidelity, StageCoverage,
+    StageExecutionRecord, ViewportJob, ViewportRect, ViewportResult,
+};
+pub use retouch::effect_pyramid::CachedEffectLevel;
+pub use retouch::sync_prebake::{SyncExecutionPlan, SyncPlanKind};
+pub use retouch::GpuDeltaAtlasBridge;
+use runtime::{
+    CancelGuardInterceptor, DomainEvent, EventBus, InterceptorChain, RenderContext,
+    RenderInterceptor, RenderKind, RenderMetricsSnapshot, RenderOutcome,
+    SlowFrameMetricsInterceptor, VramBudgetStrategy,
+};
+use session_state::{DecodedLruCache, LoadedDocument, ManualToolsState, RendererSyncState};
+pub use snapshot::RevisionWitness;
+use std::{
+    collections::HashMap,
+    fs,
+    path::{Path, PathBuf},
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc,
+    },
+    time::Instant,
+};
+pub use types::*;
+
+pub use operation::{CancellationToken, OperationStamp, SdkCancellation};
+pub use pm_ai::warp::{BodyFeatureSupport, BodySupportReport, BodySupportStatus};
+
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Progress {
+    pub operation: String,
+    pub stage: String,
+    pub fraction: f32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cancellation_generation: Option<u64>,
+}
+pub type ProgressHandler = Arc<dyn Fn(Progress) + Send + Sync>;
+
+pub type PhotoAnalysisHandle = Arc<pm_ai::analyzer::PhotoAnalysis>;
+
+pub(crate) use session::source_stamp;
+pub use session::{
+    compute_warp_grid_for_analysis, compute_warp_grid_for_analysis_with_support,
+    PreparedAnalysisJob, PreparedAnalysisOutcome, Session,
+};

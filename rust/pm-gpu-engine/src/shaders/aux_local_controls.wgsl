@@ -38,25 +38,30 @@ fn sample_channel(pixel: vec2<u32>, channel: u32, custom: bool) -> f32 {
     let bottom = c * (1.0 - t.x) + d * t.x;
     return top * (1.0 - t.y) + bottom * t.y;
 }
+fn all_people(pixel: vec2<u32>, semantic: u32) -> f32 {
+    var coverage = 0.0;
+    for (var person = 0u; person < 4u; person++) {
+        coverage = max(coverage, sample_channel(pixel, person * p.ai.w + semantic, false));
+    }
+    return coverage;
+}
 @compute @workgroup_size(8, 8)
 fn main(@builtin(global_invocation_id) id: vec3<u32>) {
     if any(id.xy >= p.output.xy) { return; }
     var values: array<f32, 12>;
     var weight = 0.0;
-    var whole_union = 0.0;
-    for (var person = 0u; person < 4u; person++) {
-        whole_union = max(whole_union, sample_channel(id.xy, person * p.ai.w, false));
-    }
     for (var i = 0u; i < p.output.z; i++) {
         let record = records[i];
+        // Every supplied record contributes coverage, even when its values are zero.
         var coverage = 0.0;
         if record.mask == 1u {
-            for (var person = 0u; person < 4u; person++) {
-                coverage = max(coverage, sample_channel(id.xy, person * p.ai.w + record.semantic, false));
-            }
+            coverage = all_people(id.xy, record.semantic);
         } else if record.mask == 2u && record.semantic == 0u {
-            if p.ai.z >= 68u { coverage = sample_channel(id.xy, 11u, false); }
-            else { coverage = 1.0 - whole_union; }
+            if p.ai.z >= 68u {
+                coverage = sample_channel(id.xy, 11u, false);
+            } else {
+                coverage = 1.0 - all_people(id.xy, 0u);
+            }
         } else if record.mask >= 3u && record.mask <= 6u {
             coverage = sample_channel(id.xy, (record.mask - 3u) * p.ai.w + record.semantic, false);
         } else if record.mask >= 7u && record.mask <= 14u && record.semantic == 0u && p.custom.w != 0u {

@@ -264,9 +264,15 @@ impl Session {
                         &out,
                         source,
                         &hd_details,
+                        cache_ref.and_then(|c| gpu_compose::flyaway_guide(c, strengths)),
                     )
                 },
             )?;
+            if !interactive && matches!(view, View::Preview) && (out.width, out.height) == (base_w, base_h) {
+                let full = plan.request.full;
+                let reference = display_reference.to_vec();
+                self.remember_zoom_material(recipe, params, [full.0, full.1], out, reference)?;
+            }
             display.gpu_ms = self.diagnostics.timings.backend_wall_ms;
             Ok(display)
         } else {

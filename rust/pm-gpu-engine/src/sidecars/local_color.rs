@@ -4,7 +4,10 @@ use crate::{
     texture_pool::TexturePool,
     uniforms::{
         local::LocalControlRecord,
-        local_color::{identity_curves, validate_local_curves, LocalColorBindings, LocalColorSidecars},
+        local_color::{
+            identity_curves, validate_local_curves, LocalColorBindings, LocalColorSidecars,
+            LOCAL_COLOR_RECORDS, LOCAL_COLOR_SAMPLES, LOCAL_HSL_FLOATS,
+        },
     },
     GpuContext,
 };
@@ -18,6 +21,7 @@ pub(super) struct ColorStore {
     pub(super) revision: u64,
     pub(super) data_key: Option<u64>,
     explicit_curves: bool,
+    active_curves: u128,
 }
 impl ColorStore {
     pub(super) fn accepts_private_lut(&self, lut: &[[f32; 4]]) -> bool {
@@ -28,7 +32,13 @@ impl ColorStore {
         }))
     }
     pub(super) fn private_plan(&self) -> Self {
-        Self { host: self.host.clone(), revision: self.revision, explicit_curves: self.explicit_curves, ..Default::default() }
+        Self {
+            host: self.host.clone(),
+            revision: self.revision,
+            explicit_curves: self.explicit_curves,
+            active_curves: self.active_curves,
+            ..Default::default()
+        }
     }
     pub(super) fn retained_host_bytes(&self)->u64 {self.host.as_ref().map_or(0,|h|h.len()as u64)}
     pub fn bytes(&self) -> u64 {
@@ -55,12 +65,39 @@ impl SidecarStore {
             .ok_or_else(|| anyhow::anyhow!("local curve revision exhausted"))?;
         let host: Arc<[u8]> = Arc::from(bytemuck::cast_slice(lut));
         let buffer = buffers::upload(ctx, pool, self.gpu_bytes(), &host, "record-major local curve LUT")?;
+        // Activity is a property of the entire canonical curve, not of the current pixel.
+        const _: () = assert!(LOCAL_COLOR_RECORDS <= u128::BITS as usize);
+        let mut active_curves = 0u128;
+        for (slot, curve) in lut.chunks_exact(LOCAL_COLOR_SAMPLES).enumerate() {
+            if curve.iter().enumerate().any(|(i, row)| {
+                let identity = i as f32 / 255.;
+                row.iter().any(|v| (*v - identity).abs() > 4. * f32::EPSILON)
+            }) {
+                active_curves |= 1u128 << slot;
+            }
+        }
         self.color.host = Some(host);
         self.color.curves = Some(buffer);
+        self.color.active_curves = active_curves;
         self.color.revision = revision;
         self.color.explicit_curves = true;
         pool.reserve_sidecars(self.gpu_bytes())?;
         Ok(())
+    }
+    pub(crate) fn packed_local_color(
+        &self,
+        records: &[LocalControlRecord],
+        sidecars: &LocalColorSidecars,
+    ) -> Result<Vec<u8>> {
+        let mut bytes = sidecars.packed(records)?;
+        // Dense addresses are [mask, semantic, canonical slot, S7 active].
+        for address in bytes[LOCAL_HSL_FLOATS * 4..].chunks_exact_mut(16).take(records.len()) {
+            let slot = bytemuck::pod_read_unaligned::<u32>(&address[8..12]) as usize;
+            let active = self.color.active_curves & (1u128 << slot) != 0
+                || sidecars.hsl[slot].iter().any(|v| v.abs() > f32::EPSILON);
+            address[12..].copy_from_slice(&u32::from(active).to_ne_bytes());
+        }
+        Ok(bytes)
     }
     pub fn local_color(
         &mut self,
@@ -86,7 +123,7 @@ impl SidecarStore {
             self.color.curves = Some(curves);
             self.color.host = Some(host);
         }
-        let bytes = sidecars.packed(records)?;
+        let bytes = self.packed_local_color(records, sidecars)?;
         let key = fingerprint(&bytes);
         if self.color.data_key != Some(key) || self.color.data.is_none() {
             let buffer = buffers::upload(ctx, pool, self.gpu_bytes(), &bytes, "typed local HSL and color records")?;

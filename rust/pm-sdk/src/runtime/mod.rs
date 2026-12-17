@@ -8,6 +8,8 @@ pub mod gpu_budget;
 pub mod interceptor;
 pub mod model_manager;
 pub mod vram_policy;
+pub(crate) mod work_admission;
+pub use work_admission::display_intent;
 
 pub use events::{DomainEvent, EventBus};
 pub use gpu_budget::{

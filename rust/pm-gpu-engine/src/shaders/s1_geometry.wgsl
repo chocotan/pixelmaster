@@ -216,8 +216,7 @@ fn sample_geometry(coord: vec4<f32>) -> vec4<f32> {
 
 @compute @workgroup_size(8, 8)
 fn main(@builtin(global_invocation_id) invocation: vec3<u32>) {
-    // Naga 24 emits duplicate HLSL helpers when querying both RGBA16F and RGBA32F outputs.
-    let size = vec2<u32>(params.render_window.xy);
+    let size = textureDimensions(output);
     if any(invocation.xy >= size) { return; }
     let coord = coordinates(invocation.xy);
     let halo = u32(params.halo_fields.x);

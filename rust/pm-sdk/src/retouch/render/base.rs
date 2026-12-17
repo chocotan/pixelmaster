@@ -148,6 +148,23 @@ impl Session {
                             &expected_up,
                         );
                         let dom = stage_domains(i);
+                        // A jaw drag may display the previous flyaway pass, but that pass
+                        // must never seed the new geometry's exact RAM or disk entries.
+                        if i == StageId::Qsf.index()
+                            && strengths[i] > 0.0
+                            && matches!(view, View::Preview | View::Comparison)
+                            && !plan.exact_stage(i)
+                            && delta_mask == WarpZoneMask::LOWER_JAW_CHEEK
+                            && cov_ok
+                            && old.stages[i].as_ref().is_some_and(|s| s.upstream == expected_up)
+                        {
+                            let mut preview = old.stages[i].take().unwrap();
+                            preview.quality = StageQuality::InteractiveApprox;
+                            carried_stages[i] = Some(preview);
+                            carried_cov[i] = self.retouch.coverage_for(&old.key, i);
+                            dirty_domains = dirty_domains.union(dom);
+                            continue;
+                        }
                         let invariant = !footprint.intersects(delta_mask)
                             && !dom.intersects(dirty_domains)
                             && cov_ok
@@ -166,7 +183,7 @@ impl Session {
                                     StageQuality::Exact,
                                 );
                                 if let Some(d) =
-                                    self.retouch.feature_delta_cache.get(&old_dk).cloned()
+                                    self.retouch.feature_delta_cache.get(&old_dk).map(|d| d.as_ref().clone())
                                 {
                                     carried_delta_pairs.push((
                                         feature_delta_key(
@@ -243,6 +260,23 @@ impl Session {
             any_features,
             ..
         } = plan.request;
+        // A carried sparse flyaway correction already has its mask and feathering
+        // baked in. Defer scanning the new geometry until an actual producer needs it.
+        let qsf = StageId::Qsf.index();
+        if matches!(view, View::Preview | View::Comparison)
+            && !plan.exact_stage(qsf)
+            && strengths[qsf] > 0.0
+            && strengths.iter().enumerate().all(|(i, &s)| i == qsf || s == 0.0)
+            && self.retouch.caches[view.slot()].as_ref().is_some_and(|cache| {
+                matches!(cache.stages[qsf].as_ref(), Some(Stage {
+                    quality: StageQuality::InteractiveApprox,
+                    data: StageData::Sparse(_),
+                    ..
+                })) && plan.stage_ready(&self.retouch, cache, qsf)
+            })
+        {
+            return self.cancel.check();
+        }
         let (x, y) = (plan.rect.x, plan.rect.y);
         // Lazily initialize semantic feature context ONLY when this cache lacks one.
         let mask_roi_started = Instant::now();

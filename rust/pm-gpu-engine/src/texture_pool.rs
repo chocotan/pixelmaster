@@ -1,4 +1,6 @@
 use anyhow::{bail, ensure, Result};
+use pm_render_contract::gpu_budget::{lookup_gpu_budget, GpuBudgetCoordinator, GpuOwnerFootprint};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 
 pub const DEFAULT_TEXTURE_BUDGET: u64 = 384 * 1024 * 1024;
@@ -30,7 +32,9 @@ impl TextureKey {
 
 pub struct PoolBuffer {
     pub buffer: wgpu::Buffer,
+    device: wgpu::Device,
     bytes: u64,
+    pending: Pending,
 }
 
 pub struct PoolTexture {
@@ -38,11 +42,12 @@ pub struct PoolTexture {
     pub(crate) device: wgpu::Device,
     pub key: TextureKey,
     pub(crate) bytes: u64,
+    pending: Pending,
 }
 
 /// Counts live/idle textures, staging and independently owned external work.
 pub struct TexturePool {
-    budget: Arc<Mutex<Budget>>,
+    budget: Arc<Mutex<PoolAccount>>,
     staging_bytes: u64,
     assets_bytes: u64,
     pipeline_bytes: u64,
@@ -79,74 +84,304 @@ impl Budget {
     }
 }
 
+// A late fence must not settle bytes reserved after the last whole-pool submission.
+#[derive(Default)]
+struct Pending {
+    epoch: u64,
+    bytes: u64,
+}
+
+impl Pending {
+    fn take(&mut self, epoch: u64, limit: u64) -> u64 {
+        if self.epoch != epoch { return 0; }
+        let delta = self.bytes.min(limit);
+        self.bytes -= delta;
+        delta
+    }
+}
+
+// A fence or external artifact can outlive the renderer. Its charge must follow
+// this account, not the lifetime of WgpuRenderEngine or a snapshot in the SDK.
+struct PoolAccount {
+    local: Budget,
+    owner: GpuOwnerFootprint,
+    device_key: Option<String>,
+    auto_lookup: bool,
+    coordinator: Option<Arc<dyn GpuBudgetCoordinator>>,
+    epoch: u64,
+    // Total outstanding; aggregate and retained are subsets, never additional charges.
+    pending_bytes: u64,
+    aggregate_pending: u64,
+    retained_pending: u64,
+    retained: u64,
+    uploads: u64,
+}
+
+impl PoolAccount {
+    fn publish(&mut self) -> Result<()> {
+        self.owner.wgpu_working_set_bytes = self.local.allocated
+            - self.owner.wgpu_idle_pool_bytes - self.owner.pipeline_build_bytes - self.owner.staging_bytes;
+        debug_assert_eq!(self.owner.total_bytes(), self.local.allocated);
+        debug_assert!(self.retained_pending <= self.pending_bytes && self.pending_bytes <= self.local.allocated);
+        if let Some(coord) = &self.coordinator {
+            coord.try_update_wgpu_pool_with_pending(&self.owner, Some(self.pending_bytes))
+                .map_err(anyhow::Error::msg)?;
+        }
+        Ok(())
+    }
+
+    fn reserve(&mut self, bytes: u64) -> Result<()> {
+        if bytes == 0 { return Ok(()); }
+        let peak = self.local.peak;
+        self.local.reserve(bytes)?;
+        self.pending_bytes += bytes;
+        let binding = self.auto_lookup && self.coordinator.is_none();
+        if binding {
+            self.coordinator = self.device_key.as_deref().and_then(|key| {
+                lookup_gpu_budget(key).filter(|coord| coord.device_key().canonical_uuid_or_key() == key)
+            });
+        }
+        if let Err(error) = self.publish() {
+            self.local.release(bytes);
+            self.pending_bytes -= bytes;
+            self.local.peak = peak;
+            self.owner.wgpu_working_set_bytes -= bytes;
+            if binding { self.coordinator = None; }
+            return Err(error);
+        }
+        self.aggregate_pending += bytes;
+        Ok(())
+    }
+
+    fn release(&mut self, bytes: u64, pending: u64) {
+        self.local.release(bytes);
+        self.pending_bytes = (self.pending_bytes - pending).min(self.local.allocated);
+        self.publish().expect("GPU pool release cannot require admission");
+    }
+}
+
+impl Drop for PoolAccount {
+    fn drop(&mut self) {
+        if let Some(coord) = &self.coordinator {
+            coord.release_owner(&self.owner.owner_id);
+        }
+    }
+}
+
+impl Drop for TexturePool {
+    fn drop(&mut self) {
+        let mut account = self.budget.lock().unwrap_or_else(|p| p.into_inner());
+        account.owner.wgpu_idle_pool_bytes = 0;
+        account.owner.pipeline_build_bytes = 0;
+        account.owner.staging_bytes = account.uploads;
+        let owned = account.local.allocated - account.retained;
+        let pending = account.pending_bytes - account.retained_pending;
+        account.release(owned, pending);
+    }
+}
+
 /// A charge on the SAME pool. Dropping it releases only this reservation, even
 /// after concurrent source replacement, trimming or another reservation.
 pub struct ExternalReservation {
-    budget: Arc<Mutex<Budget>>,
+    budget: Arc<Mutex<PoolAccount>>,
     bytes: u64,
+    upload: bool,
+    pending: Pending,
 }
 impl Drop for ExternalReservation {
     fn drop(&mut self) {
-        self.budget.lock().unwrap_or_else(|p| p.into_inner()).release(self.bytes);
+        if self.bytes == 0 { return; }
+        let mut account = self.budget.lock().unwrap_or_else(|p| p.into_inner());
+        account.retained -= self.bytes;
+        if self.upload {
+            account.uploads -= self.bytes;
+            account.owner.staging_bytes -= self.bytes;
+        }
+        let pending = self.pending.take(account.epoch, self.bytes);
+        account.retained_pending -= pending;
+        account.release(self.bytes, pending);
     }
 }
 
 /// Read-only weak view of the original physical pool accounting; never another charge.
 #[derive(Clone)]
-pub struct AllocationLedger(Weak<Mutex<Budget>>);
+pub struct AllocationLedger(Weak<Mutex<PoolAccount>>);
 impl AllocationLedger {
     pub fn owner_id(&self) -> usize { self.0.as_ptr() as usize }
     pub fn resident_bytes(&self) -> Option<u64> {
         let budget = self.0.upgrade()?;
-        let bytes = budget.lock().unwrap_or_else(|p| p.into_inner()).allocated;
+        let bytes = budget.lock().unwrap_or_else(|p| p.into_inner()).local.allocated;
         Some(bytes)
     }
 }
 
 impl TexturePool {
+    pub(crate) fn bind_device_budget(&mut self, key: String) -> Result<()> {
+        let mut account = self.budget.lock().unwrap_or_else(|p| p.into_inner());
+        ensure!(account.device_key.as_ref().is_none_or(|old| old == &key),
+            "GPU pool belongs to another device");
+        account.device_key = Some(key);
+        Ok(())
+    }
+
+    pub(crate) fn set_budget(&self, coordinator: Option<Arc<dyn GpuBudgetCoordinator>>) -> Result<()> {
+        let mut account = self.budget.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(next) = &coordinator {
+            let key = next.device_key().canonical_uuid_or_key();
+            ensure!(account.device_key.as_ref().is_none_or(|old| old == &key),
+                "GPU budget belongs to another device");
+            if account.coordinator.as_ref().is_some_and(|old| Arc::ptr_eq(old, next)) { return Ok(()); }
+            next.try_update_wgpu_pool_with_pending(&account.owner, Some(account.pending_bytes))
+                .map_err(anyhow::Error::msg)?;
+            account.device_key = Some(key);
+        }
+        if let Some(previous) = account.coordinator.take() {
+            previous.release_owner(&account.owner.owner_id);
+        }
+        account.coordinator = coordinator;
+        account.auto_lookup = false;
+        Ok(())
+    }
+
+    pub(crate) fn confirm_allocations(&self) {
+        let mut account = self.budget.lock().unwrap_or_else(|p| p.into_inner());
+        account.epoch += 1;
+        account.pending_bytes = 0;
+        account.aggregate_pending = 0;
+        account.retained_pending = 0;
+        if let Some(coord) = &account.coordinator {
+            coord.confirm_wgpu_pool(&account.owner.owner_id);
+        }
+    }
+
+    pub(crate) fn confirm_upload(&self, textures: &mut [PoolTexture], transfers: &mut [ExternalReservation]) {
+        let mut account = self.budget.lock().unwrap_or_else(|p| p.into_inner());
+        let mut delta = 0;
+        for transfer in transfers {
+            debug_assert!(self.owns_allocation(transfer));
+            delta += transfer.pending.take(account.epoch, transfer.bytes);
+        }
+        account.retained_pending -= delta;
+        for texture in textures {
+            delta += texture.pending.take(account.epoch, texture.bytes);
+        }
+        if delta != 0 {
+            account.pending_bytes -= delta;
+            account.publish().expect("confirming GPU uploads cannot require admission");
+        }
+    }
+
     pub fn allocation_ledger(&self) -> AllocationLedger { AllocationLedger(Arc::downgrade(&self.budget)) }
     fn available_bytes(&self) -> u64 {
         let budget = self.budget.lock().unwrap_or_else(|p| p.into_inner());
-        budget.limit - budget.allocated
+        budget.local.limit - budget.local.allocated
     }
     fn reserve_bytes(&self, bytes: u64) -> Result<()> {
         self.budget.lock().unwrap_or_else(|p| p.into_inner()).reserve(bytes)
     }
     fn release_bytes(&self, bytes: u64) {
-        self.budget.lock().unwrap_or_else(|p| p.into_inner()).release(bytes);
+        let mut account = self.budget.lock().unwrap_or_else(|p| p.into_inner());
+        let pending = bytes.min(account.aggregate_pending);
+        account.aggregate_pending -= pending;
+        account.release(bytes, pending);
+    }
+    fn grow(&mut self, bytes: u64) -> Result<()> {
+        match self.reserve_bytes(bytes) {
+            Err(_) if !self.idle.is_empty() || !self.idle_buffers.is_empty() => {
+                self.trim(true);
+                self.reserve_bytes(bytes)
+            }
+            result => result,
+        }
+    }
+
+    fn grow_tracked(&mut self, bytes: u64) -> Result<Pending> {
+        self.grow(bytes)?;
+        let mut account = self.budget.lock().unwrap_or_else(|p| p.into_inner());
+        account.aggregate_pending -= bytes;
+        Ok(Pending { epoch: account.epoch, bytes })
+    }
+
+    fn classify(&self) {
+        let mut account = self.budget.lock().unwrap_or_else(|p| p.into_inner());
+        account.owner.wgpu_idle_pool_bytes = self.idle_cache_bytes();
+        account.owner.staging_bytes = self.staging_bytes + account.uploads;
+        account.owner.pipeline_build_bytes = self.pipeline_bytes;
+        account.publish().expect("reclassifying existing GPU bytes cannot require admission");
     }
     /// Move an already charged allocation to an immutable owner; no new bytes are reserved.
     pub(crate) fn retain_allocation(&self, bytes: u64) -> ExternalReservation {
-        ExternalReservation { budget: self.budget.clone(), bytes }
+        self.retain_charge(bytes, Pending::default())
+    }
+    fn retain_charge(&self, bytes: u64, pending: Pending) -> ExternalReservation {
+        let mut account = self.budget.lock().unwrap_or_else(|p| p.into_inner());
+        account.retained += bytes;
+        account.retained_pending += pending.bytes;
+        ExternalReservation { budget: self.budget.clone(), bytes, upload: false, pending }
     }
     pub(crate) fn owns_allocation(&self, reservation: &ExternalReservation) -> bool {
         Arc::ptr_eq(&self.budget, &reservation.budget)
     }
     pub(crate) fn return_allocation(&self, mut reservation: ExternalReservation) {
         assert!(Arc::ptr_eq(&self.budget, &reservation.budget), "foreign GPU allocation owner");
+        let mut account = self.budget.lock().unwrap_or_else(|p| p.into_inner());
+        account.retained -= reservation.bytes;
+        let pending = reservation.pending.take(account.epoch, reservation.bytes);
+        account.retained_pending -= pending;
         reservation.bytes = 0;
     }
     pub fn reserve_external(&mut self, bytes: u64) -> Result<ExternalReservation> {
-        if bytes > self.available_bytes() { self.trim(true); }
-        self.reserve_bytes(bytes)?;
-        Ok(ExternalReservation { budget: self.budget.clone(), bytes })
+        let pending = self.grow_tracked(bytes)?;
+        Ok(self.retain_charge(bytes, pending))
+    }
+    pub(crate) fn reserve_transfer(&mut self, bytes: u64) -> Result<ExternalReservation> {
+        let mut charge = self.reserve_external(bytes)?;
+        charge.upload = true;
+        self.budget.lock().unwrap_or_else(|p| p.into_inner()).uploads += bytes;
+        self.classify();
+        Ok(charge)
     }
     /// Resize one owner's charge without overwriting another registry's reservation.
     pub fn resize_external(&mut self,reservation:&mut ExternalReservation,bytes:u64)->Result<()> {
         ensure!(Arc::ptr_eq(&self.budget,&reservation.budget),"external reservation belongs to another pool");
-        if bytes>reservation.bytes {
-            let growth=bytes-reservation.bytes;
-            if growth>self.available_bytes(){self.trim(true);}
-            self.reserve_bytes(growth)?;
-        } else {self.release_bytes(reservation.bytes-bytes);}
-        reservation.bytes=bytes;Ok(())
+        ensure!(!reservation.upload, "in-flight upload cannot be resized");
+        if bytes == reservation.bytes { return Ok(()); }
+        let growth = bytes.saturating_sub(reservation.bytes);
+        if growth > 0 { self.grow(growth)?; }
+        let mut account = self.budget.lock().unwrap_or_else(|p| p.into_inner());
+        if growth > 0 {
+            account.aggregate_pending -= growth;
+            account.retained_pending += growth;
+            let pending = reservation.pending.take(account.epoch, reservation.bytes);
+            reservation.pending = Pending { epoch: account.epoch, bytes: pending + growth };
+        } else {
+            let shrink = reservation.bytes - bytes;
+            let pending = reservation.pending.take(account.epoch, shrink);
+            account.retained_pending -= pending;
+            account.release(shrink, pending);
+        }
+        account.retained = account.retained - reservation.bytes + bytes;
+        reservation.bytes = bytes;
+        Ok(())
     }
     pub fn new(budget_bytes: u64) -> Self {
+        static NEXT_POOL: AtomicU64 = AtomicU64::new(1);
         Self {
-            budget: Arc::new(Mutex::new(Budget {
-                limit: budget_bytes,
-                allocated: 0,
-                peak: 0,
+            budget: Arc::new(Mutex::new(PoolAccount {
+                local: Budget { limit: budget_bytes, allocated: 0, peak: 0 },
+                owner: GpuOwnerFootprint {
+                    owner_id: format!("wgpu:{}", NEXT_POOL.fetch_add(1, Ordering::Relaxed)),
+                    ..Default::default()
+                },
+                device_key: None,
+                auto_lookup: true,
+                coordinator: None,
+                epoch: 0,
+                pending_bytes: 0,
+                aggregate_pending: 0,
+                retained_pending: 0,
+                retained: 0,
+                uploads: 0,
             })),
             staging_bytes: 0,
             assets_bytes: 0,
@@ -162,7 +397,9 @@ impl TexturePool {
 
     /// Bound reusable idle storage without rejecting a frame's live working set.
     pub fn with_cache_budget(cache_bytes: u64) -> Self {
-        Self { cache_bytes, ..Self::new(u64::MAX) }
+        let mut pool = Self::new(u64::MAX);
+        pool.cache_bytes = cache_bytes;
+        pool
     }
 
     pub fn acquire(&mut self, device: &wgpu::Device, key: TextureKey) -> Result<PoolTexture> {
@@ -192,12 +429,11 @@ impl TexturePool {
             texture.device == *device && texture.key == key && texture.texture.depth_or_array_layers() == layers
         }) {
             self.reuses += 1;
-            return Ok(self.idle.swap_remove(index));
+            let texture = self.idle.swap_remove(index);
+            self.classify();
+            return Ok(texture);
         }
-        if bytes > self.available_bytes() {
-            self.trim(true);
-        }
-        self.reserve_bytes(bytes)?;
+        let pending = self.grow_tracked(bytes)?;
         let texture = device.create_texture(&wgpu::TextureDescriptor {
             label: Some("PixelMaster pooled texture"),
             size: wgpu::Extent3d {
@@ -221,20 +457,22 @@ impl TexturePool {
             device: device.clone(),
             key,
             bytes,
+            pending,
         })
     }
 
     /// Borrow a storage buffer from the same physical budget as textures and staging.
     pub fn acquire_buffer(&mut self, device: &wgpu::Device, bytes: u64) -> Result<PoolBuffer> {
         ensure!(bytes > 0 && bytes <= device.limits().max_buffer_size, "invalid pooled buffer size");
-        if let Some(index) = self.idle_buffers.iter().position(|b| b.bytes == bytes) {
+        if let Some(index) = self.idle_buffers.iter().position(|b| b.device == *device && b.bytes == bytes) {
             self.reuses += 1;
-            return Ok(self.idle_buffers.swap_remove(index));
+            let buffer = self.idle_buffers.swap_remove(index);
+            self.classify();
+            return Ok(buffer);
         }
-        if bytes > self.available_bytes() { self.trim(true); }
-        self.reserve_bytes(bytes)?;
+        let pending = self.grow_tracked(bytes)?;
         self.allocations += 1;
-        Ok(PoolBuffer { bytes, buffer: device.create_buffer(&wgpu::BufferDescriptor {
+        Ok(PoolBuffer { bytes, pending, device: device.clone(), buffer: device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("PixelMaster pooled storage"), size: bytes, usage: wgpu::BufferUsages::STORAGE, mapped_at_creation: false,
         }) })
     }
@@ -251,16 +489,31 @@ impl TexturePool {
         let mut idle_bytes:u64=self.idle.iter().map(|t|t.bytes).sum::<u64>()+self.idle_buffers.iter().map(|b|b.bytes).sum::<u64>();
         while idle_bytes>self.cache_bytes {
             if !self.idle.is_empty() {
-                let texture=self.idle.remove(0);idle_bytes-=texture.bytes;self.discard(texture);
+                let texture=self.idle.remove(0);idle_bytes-=texture.bytes;
+                self.classify();
+                self.discard(texture);
             } else {
                 let buffer=self.idle_buffers.remove(0);idle_bytes-=buffer.bytes;
-                self.release_bytes(buffer.bytes);buffer.buffer.destroy();
+                self.classify();
+                self.discard_buffer(buffer);
             }
         }
+        self.classify();
+    }
+
+    fn release_tracked(&self, bytes: u64, mut pending: Pending) {
+        let mut account = self.budget.lock().unwrap_or_else(|p| p.into_inner());
+        let delta = pending.take(account.epoch, bytes);
+        account.release(bytes, delta);
+    }
+
+    fn discard_buffer(&self, buffer: PoolBuffer) {
+        self.release_tracked(buffer.bytes, buffer.pending);
+        buffer.buffer.destroy();
     }
 
     pub fn discard(&mut self, texture: PoolTexture) {
-        self.release_bytes(texture.bytes);
+        self.release_tracked(texture.bytes, texture.pending);
         texture.texture.destroy();
     }
 
@@ -268,20 +521,24 @@ impl TexturePool {
         let keep_buffers = if aggressive { 0 } else { self.idle_buffers.len() / 2 };
         while self.idle_buffers.len() > keep_buffers {
             let old = self.idle_buffers.remove(0);
-            self.release_bytes(old.bytes);
-            old.buffer.destroy();
+            self.classify();
+            self.discard_buffer(old);
         }
         let keep = if aggressive { 0 } else { self.idle.len() / 2 };
         while self.idle.len() > keep {
             let texture = self.idle.remove(0);
+            self.classify();
             self.discard(texture);
         }
     }
 
     /// Reserve the ring's projected *total* capacity before creating any buffer.
     pub fn reserve_staging(&mut self, total: u64) -> Result<()> {
-        self.resize_reservation(self.staging_bytes, total)?;
+        let old = self.staging_bytes;
+        if total > old { self.grow(total - old)?; }
         self.staging_bytes = total;
+        self.classify();
+        if total < old { self.release_bytes(old - total); }
         Ok(())
     }
 
@@ -292,8 +549,11 @@ impl TexturePool {
     }
 
     pub fn reserve_pipeline_assets(&mut self, total: u64) -> Result<()> {
-        self.resize_reservation(self.pipeline_bytes, total)?;
+        let old = self.pipeline_bytes;
+        if total > old { self.grow(total - old)?; }
         self.pipeline_bytes = total;
+        self.classify();
+        if total < old { self.release_bytes(old - total); }
         Ok(())
     }
 
@@ -322,14 +582,18 @@ impl TexturePool {
     }
 
     pub fn working_set_bytes(&self) -> u64 {
-        self.allocated_bytes().saturating_sub(self.idle_cache_bytes())
+        self.budget.lock().unwrap_or_else(|p| p.into_inner()).owner.wgpu_working_set_bytes
     }
 
     /// Transfer an existing aggregate charge to its retained resource owner, without reserving twice.
     pub(crate) fn retain_sidecars(&mut self, bytes: u64) -> Result<ExternalReservation> {
         ensure!(bytes <= self.sidecar_bytes, "retained sidecar charge exceeds residency");
         self.sidecar_bytes -= bytes;
-        Ok(ExternalReservation { budget: self.budget.clone(), bytes })
+        let mut account = self.budget.lock().unwrap_or_else(|p| p.into_inner());
+        let pending = Pending { epoch: account.epoch, bytes: bytes.min(account.aggregate_pending) };
+        account.aggregate_pending -= pending.bytes;
+        drop(account);
+        Ok(self.retain_charge(bytes, pending))
     }
 
     /// Missing bytes after the idle textures that reservation already reclaims.
@@ -347,11 +611,7 @@ impl TexturePool {
 
     fn resize_reservation(&mut self, current: u64, total: u64) -> Result<()> {
         if total > current {
-            let growth = total - current;
-            if growth > self.available_bytes() {
-                self.trim(true);
-            }
-            self.reserve_bytes(growth)?;
+            self.grow(total - current)?;
         } else {
             self.release_bytes(current - total);
         }
@@ -359,14 +619,14 @@ impl TexturePool {
     }
 
     pub fn peak_allocated_bytes(&self) -> u64 {
-        self.budget.lock().unwrap_or_else(|p| p.into_inner()).peak
+        self.budget.lock().unwrap_or_else(|p| p.into_inner()).local.peak
     }
     pub fn allocated_bytes(&self) -> u64 {
-        self.budget.lock().unwrap_or_else(|p| p.into_inner()).allocated
+        self.budget.lock().unwrap_or_else(|p| p.into_inner()).local.allocated
     }
     /// Budget this pool was created with (`u64::MAX` for the interactive engine pool).
     pub fn limit_bytes(&self) -> u64 {
-        self.budget.lock().unwrap_or_else(|p| p.into_inner()).limit
+        self.budget.lock().unwrap_or_else(|p| p.into_inner()).local.limit
     }
     pub(crate) fn debug_stats(&self) -> String {
         let alloc = self.allocated_bytes();

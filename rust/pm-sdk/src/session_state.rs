@@ -16,6 +16,35 @@ pub(crate) struct SourceVersion {
     pub sha256: [u8; 32],
 }
 
+#[derive(Default)]
+pub(crate) struct AnalysisRevision {
+    pub current: std::sync::atomic::AtomicU64,
+    pub issued: std::sync::atomic::AtomicU64,
+    pub persisted: std::sync::Mutex<std::collections::HashSet<[u8; 32]>>,
+}
+
+pub struct AnalysisRevisions {
+    pub(crate) root: Option<PathBuf>,
+    pub(crate) active: HashMap<[u8; 32], u64>,
+}
+
+#[derive(Clone)]
+pub(crate) struct AnalysisVersion {
+    pub revision: Arc<AnalysisRevision>,
+    pub generation: u64,
+    pub pinned: bool,
+    pub refresh: bool,
+    pub runtime: [u8; 32],
+    pub device: String,
+    pub device_generation: u64,
+    pub catalog: [u8; 32],
+    pub models: PathBuf,
+    pub ort_library: Option<PathBuf>,
+    pub usable_masks: bool,
+    pub transient: bool,
+    pub legacy: bool,
+}
+
 /// Currently opened photograph, decoded pixel buffer, RAW metadata, and AI analysis.
 #[derive(Default)]
 pub(crate) struct LoadedDocument {
@@ -24,6 +53,7 @@ pub(crate) struct LoadedDocument {
     pub source_stamp: Option<(u64, std::time::SystemTime)>,
     pub source_sha256: Option<[u8; 32]>,
     pub custom_masks_digest: std::sync::Mutex<[u8; 32]>,
+    pub custom_masks_need_analysis: std::sync::atomic::AtomicBool,
     pub remove_ops_digest: [u8; 32],
     pub has_unkeyed_auxiliary_state: bool,
     pub dcp_content_sha256: Option<[u8; 32]>,
@@ -32,6 +62,10 @@ pub(crate) struct LoadedDocument {
     pub analysis_scope: Option<pm_ai::analyzer::AnalysisScope>,
     pub analysis_payload_key: Option<String>,
     pub analysis_contract: Option<crate::execution::InstalledAnalysisContract>,
+    pub analysis_version: Option<AnalysisVersion>,
+    pub analysis_install_id: u64,
+    pub analysis_from_cache: bool,
+    pub export_generation: Option<u64>,
     pub last_crop: Option<pm_engine::crop::CropSettings>,
 }
 
@@ -185,6 +219,7 @@ impl LoadedDocument {
         self.decoded = None;
         self.source_stamp = None;
         self.source_sha256 = None;
+        *self.custom_masks_need_analysis.get_mut() = false;
         *self
             .custom_masks_digest
             .lock()
@@ -197,6 +232,10 @@ impl LoadedDocument {
         self.analysis_scope = None;
         self.analysis_payload_key = None;
         self.analysis_contract = None;
+        self.analysis_version = None;
+        self.analysis_install_id = 0;
+        self.analysis_from_cache = false;
+        self.export_generation = None;
         self.last_crop = None;
     }
 
@@ -265,6 +304,7 @@ impl RendererSyncState {
         self.last_local_curves.clear();
         self.denoise_ready = None;
         self.base_preview_cache = None;
+        self.base_preview_artifact = None;
         self.last_params = None;
     }
 
@@ -322,36 +362,35 @@ impl ManualToolsState {
         let mut pad_r = 0;
         let mut pad_b = 0;
         if self.liquify.is_active() {
-            let (max_du, max_dv) = self.liquify.max_displacement_uv();
-            if max_du > 1e-6 || max_dv > 1e-6 {
-                let px = ((max_du * full_w as f32).ceil() as u32).saturating_add(4).min(192);
-                let py = ((max_dv * full_h as f32).ceil() as u32).saturating_add(4).min(192);
-                pad_l = px.min(ox);
-                pad_t = py.min(oy);
-                pad_r = px.min(full_w.saturating_sub(ox + w));
-                pad_b = py.min(full_h.saturating_sub(oy + h));
+            // A bilinear displacement is bounded by the texels supporting this tile.
+            let (gw, gh) = self.liquify.field_dimensions();
+            let (dx, dy) = self.liquify.displacement_planes();
+            let support = |start: u32, len: u32, full: u32, grid: u32| {
+                let scale = grid as f64 / full as f64;
+                let lo = (start as f64 * scale).floor() as usize;
+                let hi = ((start + len) as f64 * scale).ceil() as usize;
+                lo.saturating_sub(1)..(hi + 1).min(grid as usize)
+            };
+            let cols = support(ox, w, full_w, gw);
+            let (mut left, mut top, mut right, mut bottom) = (0f32, 0f32, 0f32, 0f32);
+            for y in support(oy, h, full_h, gh) {
+                for x in cols.clone() {
+                    let i = y * gw as usize + x;
+                    left = left.max(-dx[i]);
+                    top = top.max(-dy[i]);
+                    right = right.max(dx[i]);
+                    bottom = bottom.max(dy[i]);
+                }
             }
-        }
-        let max_extra_w = cap_w.saturating_sub(w);
-        if pad_l + pad_r > max_extra_w {
-            let scale = max_extra_w as f64 / (pad_l + pad_r).max(1) as f64;
-            pad_l = ((pad_l as f64) * scale).floor() as u32;
-            pad_r = max_extra_w.saturating_sub(pad_l).min(pad_r);
-        }
-        let max_extra_h = cap_h.saturating_sub(h);
-        if pad_t + pad_b > max_extra_h {
-            let scale = max_extra_h as f64 / (pad_t + pad_b).max(1) as f64;
-            pad_t = ((pad_t as f64) * scale).floor() as u32;
-            pad_b = max_extra_h.saturating_sub(pad_t).min(pad_b);
-        }
-        while u64::from(w + pad_l + pad_r) * u64::from(h + pad_t + pad_b)
-            > pm_render_contract::MAX_PREVIEW_PIXELS
-            && (pad_l > 0 || pad_r > 0 || pad_t > 0 || pad_b > 0)
-        {
-            pad_l /= 2;
-            pad_r /= 2;
-            pad_t /= 2;
-            pad_b /= 2;
+            if left.max(right).max(top).max(bottom) > 0.0 {
+                // Preserve Catmull-Rom taps on both axes. Never shrink a required read
+                // to fit the preview cap: the renderer must accept the window or fail.
+                let pad = |delta: f32, size: u32| ((delta * size as f32).ceil() as u32).saturating_add(3);
+                pad_l = pad(left, full_w).min(ox);
+                pad_t = pad(top, full_h).min(oy);
+                pad_r = pad(right, full_w).min(full_w.saturating_sub(ox + w));
+                pad_b = pad(bottom, full_h).min(full_h.saturating_sub(oy + h));
+            }
         }
         let local = [ox - pad_l, oy - pad_t, w + pad_l + pad_r, h + pad_t + pad_b];
         if !self.repair.is_active() { return (local, false); }

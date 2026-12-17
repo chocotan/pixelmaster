@@ -2,6 +2,21 @@
 use crate::*;
 use execution::{command_completed, command_identity, CommandStage, StageState, TypedRenderCommand};
 
+// Keep the canvas and origin rounding identical for direct display and RGBA reads.
+pub(super) fn scaled_tile(full: [u32; 2], rect: [u32; 4], output: [u32; 2]) -> ([u32; 2], [u32; 4]) {
+    let [x, y, w, h] = rect;
+    let [ow, oh] = output;
+    let axis = |length: u32, offset: u32, input: u32, out: u32| {
+        let scale = out as f64 / input.max(1) as f64;
+        let size = ((length as f64 * scale).round() as u32).clamp(out, length);
+        let origin = ((offset as f64 * scale).round() as u32).min(size - out);
+        (size, origin)
+    };
+    let (width, left) = axis(full[0], x, w, ow);
+    let (height, top) = axis(full[1], y, h, oh);
+    ([width, height], [left, top, ow, oh])
+}
+
 pub(super) struct RegionCommand {
     origin: [u32; 2],
     extent: [u32; 2],
@@ -167,6 +182,7 @@ impl TypedRenderCommand for RegionRaster {
         let [fx, fy, fw, fh] = self.fetch;
         match stage {
             CommandStage::Render => {
+                let _work = session.admit_raster("region", self.fetch, self.interactive)?;
                 self.frame = Some(if self.scaled && self.retouch {
                     session.render_retouch_scaled_region_with_mode(
                         recipe,
@@ -271,18 +287,14 @@ impl Session {
             && self.engine.as_ref().is_some_and(|e| e.supports_scaled_region())
             && pm_render_contract::RenderExtent::preview(out_w, out_h).is_ok();
         if can_scaled {
-            let sx = out_w as f64 / src_w.max(1) as f64;
-            let sy = out_h as f64 / src_h.max(1) as f64;
-            let scaled_fw = ((full_width as f64 * sx).round() as u32).clamp(out_w, full_width);
-            let scaled_fh = ((full_height as f64 * sy).round() as u32).clamp(out_h, full_height);
-            let scaled_ox = ((src_x as f64 * sx).round() as u32).min(scaled_fw - out_w);
-            let scaled_oy = ((src_y as f64 * sy).round() as u32).min(scaled_fh - out_h);
-            if scaled_fw < full_width || scaled_fh < full_height {
+            let full = [full_width, full_height];
+            let (scaled, tile) = scaled_tile(full, [src_x, src_y, src_w, src_h], [out_w, out_h]);
+            if scaled != full {
                 let command = RegionRaster::new_scaled(
                     self,
                     params.clone(),
-                    [scaled_fw, scaled_fh],
-                    [scaled_ox, scaled_oy, out_w, out_h],
+                    scaled,
+                    tile,
                     neutral,
                     interactive,
                     manual,

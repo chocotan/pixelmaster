@@ -133,6 +133,23 @@ pub struct RequestVersion {
     pub document_epoch: u64,
     pub revision: u64,
 }
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum RequestIntent {
+    Interactive,
+    Settled,
+    Export,
+    Background,
+}
+impl RequestIntent {
+    pub fn from_context(context: &RenderContext) -> Self {
+        match context.kind {
+            crate::runtime::RenderKind::Export => Self::Export,
+            _ if context.interactive => Self::Interactive,
+            _ => Self::Settled,
+        }
+    }
+}
 /// Immutable after construction; callers cannot replace recipe/source during execution.
 pub struct ImmutableRenderRequest {
     recipe: Arc<Recipe>,
@@ -141,6 +158,9 @@ pub struct ImmutableRenderRequest {
     version: RequestVersion,
     cancellation: RequestCancellation,
     analysis: Option<AnalysisRequest>,
+    intent: RequestIntent,
+    target_region: [u32; 4],
+    catalog: Option<pm_ai::model_paths::ModelCatalogSnapshot>,
 }
 impl ImmutableRenderRequest {
     pub fn new(
@@ -154,6 +174,8 @@ impl ImmutableRenderRequest {
         recipe.validate()?;
         source.request().contract.validate()?;
         cancellation.check()?;
+        let intent = RequestIntent::from_context(&context);
+        let target_region = [0, 0, source.extent[0], source.extent[1]];
         Ok(Self {
             recipe,
             context,
@@ -161,7 +183,22 @@ impl ImmutableRenderRequest {
             version,
             cancellation,
             analysis,
+            intent,
+            target_region,
+            catalog: None,
         })
+    }
+    pub fn with_intent(mut self, intent: RequestIntent) -> Self {
+        self.intent = intent;
+        self
+    }
+    pub fn with_target_region(mut self, target_region: [u32; 4]) -> Self {
+        self.target_region = target_region;
+        self
+    }
+    pub fn with_catalog(mut self, catalog: Option<pm_ai::model_paths::ModelCatalogSnapshot>) -> Self {
+        self.catalog = catalog;
+        self
     }
     pub fn recipe(&self) -> &Recipe {
         &self.recipe
@@ -180,6 +217,15 @@ impl ImmutableRenderRequest {
     }
     pub fn analysis(&self) -> Option<&AnalysisRequest> {
         self.analysis.as_ref()
+    }
+    pub fn intent(&self) -> RequestIntent {
+        self.intent
+    }
+    pub fn target_region(&self) -> [u32; 4] {
+        self.target_region
+    }
+    pub fn catalog(&self) -> Option<&pm_ai::model_paths::ModelCatalogSnapshot> {
+        self.catalog.as_ref()
     }
 }
 

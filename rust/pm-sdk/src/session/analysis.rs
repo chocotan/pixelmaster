@@ -1,10 +1,13 @@
 //! Immutable analysis jobs, inference, installation and analysis-backed warp evaluation.
 
-use crate::session_state::SourceVersion;
+use crate::session_state::{AnalysisRevision, AnalysisVersion, SourceVersion};
 use pm_ai::analysis_models::AnalysisModelKind;
 use pm_ai::analyzer::AnalysisScope;
 use pm_ai::portrait_trace as trace;
+use pm_render_contract::gpu_budget::GpuPriority;
 use crate::*;
+
+mod shared;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub(crate) struct BodyShapingDemand {
@@ -110,6 +113,12 @@ pub(crate) fn validate_explicit_body_shaping_demand(
 
 pub struct PreparedAnalysisJob {
     trace: Option<trace::Call>,
+    catalog: ModelCatalogSnapshot,
+    revision: (Arc<AnalysisRevision>, u64),
+    pinned: bool,
+    document_epoch: u64,
+    interest: Option<(CancellationToken, OperationStamp)>,
+    priority: GpuPriority,
     pub(crate) path: PathBuf,
     pub(crate) version: SourceVersion,
     pub(crate) models: PathBuf,
@@ -117,13 +126,12 @@ pub struct PreparedAnalysisJob {
     pub(crate) cache_store: Option<Arc<pm_cache::CacheStore>>,
     pub(crate) cache_hub: Arc<cache_hub::SessionCacheHub>,
     pub(crate) backend: Backend,
-    pub(crate) render_device: Option<pm_render_contract::GpuIdentity>,
     pub(crate) ort_library: Option<PathBuf>,
     pub(crate) decoded: Arc<pm_engine::DecodedImage>,
     pub(crate) force: bool,
     pub(crate) scope: AnalysisScope,
     pub(crate) body_demand: BodyShapingDemand,
-    pub(crate) base_analysis: Option<Arc<PhotoAnalysis>>,
+    base_analysis: Option<(Arc<PhotoAnalysis>, AnalysisVersion, [u8; 32])>,
     pub(crate) cancel: CancellationToken,
     pub(crate) stamp_token: OperationStamp,
 }
@@ -133,7 +141,7 @@ pub struct PreparedAnalysisOutcome {
     pub(crate) path: PathBuf,
     pub(crate) version: SourceVersion,
     pub(crate) stamp_token: OperationStamp,
-    pub(crate) key: Option<AnalysisCacheKey>,
+    pub(crate) key: Option<shared::Publication>,
     pub(crate) cache_dir: Option<PathBuf>,
     pub(crate) cache_store: Option<Arc<pm_cache::CacheStore>>,
     pub(crate) from_cache: bool,
@@ -147,22 +155,15 @@ pub struct PreparedAnalysisOutcome {
 impl PreparedAnalysisOutcome {
     /// Persist after publication, outside the Session mutex and the display critical path.
     pub fn persist(&self) {
-        if self.from_cache {
-            return;
-        }
-        if let Some(key) = &self.key {
-            if let Some(store) = &self.cache_store {
-                let _ = analysis_cache::write_to_store(
-                    store,
-                    key,
-                    &self.analysis,
-                    pm_cache::PinLevel::SoftProject,
-                );
-            }
-            if let Some(root) = &self.cache_dir {
-                analysis_cache::write_in(key, &self.analysis, root);
+        if let Some(publication) = &self.key {
+            if let Err(error) = publication.persist(self, false) {
+                eprintln!("[pm-sdk] analysis persistence: {error:#}");
             }
         }
+    }
+
+    pub(crate) fn persist_required(&self) -> Result<()> {
+        self.key.as_ref().context("项目缓存版本不可用")?.persist(self, true)
     }
 }
 
@@ -201,8 +202,54 @@ pub fn compute_warp_grid_for_analysis_with_support(
 }
 
 impl Session {
+    /// Geometry may consume analysis even when there is no local mask document.
+    pub fn geometry_analysis_scope(params: &AdjustParams) -> Option<AnalysisScope> {
+        pipeline::geometry_sidecar_required(params)
+            .then(|| BodyShapingDemand::from_params(params).required_scope())
+    }
+
+    /// Validate actual inputs under the export's entered catalog, not the live directory.
+    pub fn verify_export_analysis(&self, required: AnalysisScope, masks: bool) -> Result<()> {
+        let v = self.doc.analysis_version.as_ref().context("missing export analysis version")?;
+        let scope = self.doc.analysis_scope.context("missing export analysis scope")?;
+        let contract = self.doc.analysis_contract.as_ref().context("missing export analysis contract")?;
+        let path = self.doc.path.as_deref().context("missing export source")?;
+        anyhow::ensure!(
+            !v.transient && (!masks || v.usable_masks) && scope.satisfies(required)
+                && self.analysis_satisfies(scope)
+                && v.matches(path, self.config.backend, &self.cache_hub)
+                && self.cache_hub.modelset_digest_verified_for_scope(&v.models, scope)
+                    == Some(contract.request().model_id),
+            "分析模型或执行环境已变更，无法发布精确导出"
+        );
+        Ok(())
+    }
+
+    pub(crate) fn verify_export_inputs(&self, uses_analysis: bool) -> Result<()> {
+        if let Some(scope) = self.doc.analysis_scope.filter(|_| uses_analysis) {
+            if self.doc.analysis_version.is_some() {
+                self.verify_export_analysis(scope, false)?;
+            }
+        }
+        if let Some((path, _)) = &self.sync.active_dcp_key {
+            anyhow::ensure!(Some(self.cache_hub.dcp_sha256(Path::new(path))?) == self.doc.dcp_content_sha256,
+                "DCP profile changed before export publication");
+        }
+        Ok(())
+    }
+
     pub fn analysis_snapshot(&self) -> Option<PhotoAnalysisHandle> {
         self.doc.analysis.clone()
+    }
+
+    /// Document-local order, independent of the shared cache key and refresh generation.
+    pub fn installed_analysis_snapshot(&self) -> Option<(u64, AnalysisSummary, PhotoAnalysisHandle)> {
+        let analysis = self.doc.analysis.as_ref()?;
+        Some((
+            self.doc.analysis_install_id,
+            analysis_summary(analysis, self.doc.analysis_from_cache),
+            analysis.clone(),
+        ))
     }
 
     pub(crate) fn configure_ai_runtime(&self) -> Result<()> {
@@ -242,30 +289,15 @@ impl Session {
         }
         let body_demand = BodyShapingDemand::from_params(&recipe.params);
         let required_scope = body_demand.required_scope();
-        if let Some(installed) = self.doc.analysis.as_ref() {
-            let installed_scope = self.doc.analysis_scope.unwrap_or(AnalysisScope::Full);
-            if installed_scope.satisfies(required_scope) {
-                if body_demand.requires_explicit_models() {
-                    if let Some(models_dir) = self.config.models_dir.as_deref() {
-                        validate_explicit_body_shaping_demand(
-                            models_dir,
-                            body_demand,
-                            Some(installed),
-                        )?;
-                    }
+        if self.analysis_satisfies(required_scope) {
+            if body_demand.requires_explicit_models() {
+                if let Some(models_dir) = self.config.models_dir.as_deref() {
+                    validate_explicit_body_shaping_demand(models_dir, body_demand, self.doc.analysis.as_deref())?;
                 }
-                return Ok(None);
             }
+            return Ok(None);
         }
-        let base_analysis = (required_scope == AnalysisScope::Full)
-            .then(|| self.doc.analysis.clone())
-            .flatten();
-        let job = self.prepare_analysis_job_with_scope(
-            false,
-            required_scope,
-            body_demand,
-            base_analysis,
-        )?;
+        let job = self.prepare_analysis_job_with_scope(false, required_scope, body_demand)?;
         let _trace = trace::enter(job.trace);
         trace::event("render_analysis", || {
             serde_json::json!({
@@ -277,12 +309,16 @@ impl Session {
         Ok(Some(job))
     }
 
+    /// A local selection needs the segmentation bank, not body-shaping materials.
+    pub fn prepare_local_masks(&mut self, force: bool) -> Result<PreparedAnalysisJob> {
+        self.prepare_analysis_job_with_scope(force, AnalysisScope::Base, BodyShapingDemand::default())
+    }
+
     pub fn prepare_analysis_job(&mut self, force: bool) -> Result<PreparedAnalysisJob> {
         let job = self.prepare_analysis_job_with_scope(
             force,
             AnalysisScope::Full,
             BodyShapingDemand::default(),
-            None,
         )?;
         if self.config.pipeline_cache_slot == Some(crate::PipelineCacheSlotKind::Ui) {
             if let Some(engine) = &self.engine {
@@ -297,7 +333,6 @@ impl Session {
         force: bool,
         scope: AnalysisScope,
         body_demand: BodyShapingDemand,
-        base_analysis: Option<Arc<PhotoAnalysis>>,
     ) -> Result<PreparedAnalysisJob> {
         self.cancel.check()?;
         let path = self.doc.path.clone().context("no photo loaded")?;
@@ -318,8 +353,44 @@ impl Session {
         trace::event("prepare_analysis", || {
             serde_json::json!({"force": force, "scope": format!("{:?}", scope)})
         });
+        runtime::analysis_models::retire_idle_analysis_models(&self.cache_hub.gpu_coordinator());
+        let catalog = ModelCatalogSnapshot::capture()?;
+        catalog.validate_analysis(scope)?;
+        self.cache_hub.ensure_analysis_device(&self.config)?;
+        let pin = self.doc.export_generation;
+        anyhow::ensure!(!force || pin.is_none(), "cannot refresh a pinned export");
+        let mut revision = shared::revision(
+            &self.config.cache_dir,
+            self.cache_hub.store().map(Arc::as_ref),
+            version.sha256,
+            force,
+        )?;
+        if let Some(generation) = pin {
+            revision.1 = generation;
+        }
+        let base_analysis = if !force && scope == AnalysisScope::Full
+            && self.doc.analysis_scope == Some(AnalysisScope::Base)
+            && self.analysis_satisfies(AnalysisScope::Base)
+        {
+            self.doc.analysis_version.as_ref().filter(|v| !v.transient).and_then(|v| {
+                let model = self.doc.analysis_contract.as_ref()?.request().model_id;
+                Some((self.doc.analysis.clone()?, v.clone(), model))
+            })
+        } else {
+            None
+        };
         Ok(PreparedAnalysisJob {
             trace,
+            catalog,
+            revision,
+            pinned: pin.is_some(),
+            document_epoch: self.materials.document_epoch,
+            interest: None,
+            priority: if self.config.pipeline_cache_slot == Some(PipelineCacheSlotKind::Worker) {
+                GpuPriority::ExportActive
+            } else {
+                GpuPriority::Foreground
+            },
             path,
             version,
             models,
@@ -327,10 +398,6 @@ impl Session {
             cache_store: self.cache_hub.store().cloned(),
             cache_hub: self.cache_hub.clone(),
             backend: self.config.backend,
-            render_device: (self.config.backend != Backend::Cpu
-                && !pm_ai::session::pm_ai_cpu_enabled())
-                .then(|| self.engine.as_ref().map(|engine| engine.backend_identity().clone()))
-                .flatten(),
             ort_library: self.config.ort_library.clone(),
             decoded,
             force,
@@ -344,9 +411,12 @@ impl Session {
 
     /// A background or render producer may already have published while this job waited.
     pub fn installed_analysis_for(&self, job: &PreparedAnalysisJob) -> Result<Option<AnalysisSummary>> {
-        job.cancel.check_stamp(&job.stamp_token)?;
+        let _catalog = (!self.doc.analysis_version.as_ref().is_some_and(|v| v.legacy))
+            .then(|| job.catalog.enter());
+        job.check()?;
         anyhow::ensure!(
-            self.doc.decoded.as_ref().is_some_and(|d| Arc::ptr_eq(d, &job.decoded))
+            self.materials.document_epoch == job.document_epoch
+                && self.doc.decoded.as_ref().is_some_and(|d| Arc::ptr_eq(d, &job.decoded))
                 && self.doc.path.as_ref() == Some(&job.path)
                 && self.doc.source_version() == Some(job.version),
             "photo changed before analysis; discarding stale request"
@@ -356,9 +426,11 @@ impl Session {
         };
         let installed_scope = self.doc.analysis_scope.unwrap_or(AnalysisScope::Full);
         if job.force
-            || !installed_scope.satisfies(job.scope)
+            || !self.analysis_satisfies(job.scope)
+            || self.doc.analysis_version.as_ref().is_none_or(|v| v.transient
+                || !v.matches(&job.path, job.backend, &job.cache_hub)
+                || !Arc::ptr_eq(&v.revision, &job.revision.0) || v.generation != job.revision.1)
             || source_stamp(&job.path)? != job.version.stamp
-            || contract.bind(job.version.sha256, analysis.clone()).is_err()
             || job
                 .cache_hub
                 .modelset_digest_verified_for_scope(&job.models, installed_scope)
@@ -379,138 +451,69 @@ impl Session {
     pub fn run_prepared_analysis(job: PreparedAnalysisJob) -> Result<PreparedAnalysisOutcome> {
         let _trace = trace::enter(job.trace);
         let started = Instant::now();
-        job.cancel.check_stamp(&job.stamp_token)?;
+        job.check()?;
         if source_stamp(&job.path)? != job.version.stamp
             || job.cache_hub.source_sha256(&job.path)? != job.version.sha256
         {
             bail!("source changed before analysis; reopen and retry");
         }
+        if job.scope == AnalysisScope::Base {
+            let _catalog = job.catalog.enter();
+            crate::cache_hub::validate_base_models(&job.models)?;
+            if let Some(full) = job.cached_full_outcome()? {
+                return Ok(full);
+            }
+            return job.run_base();
+        }
+
+        let effective_scope = job.scope;
+        let publication = job.publication(effective_scope)?;
+        if !publication.version.legacy {
+            let _catalog = job.catalog.enter();
+            if job.body_demand.requires_explicit_models() {
+                validate_explicit_body_shaping_demand(&job.models, job.body_demand, None)?;
+            }
+            return job.run_full(publication, started);
+        }
+
+        // Legacy CPU inventory compatibility path (empty/unregistered standalone models dir).
         if job.body_demand.requires_explicit_models() {
             validate_explicit_body_shaping_demand(&job.models, job.body_demand, None)?;
         }
-
-        let read_cached = |k: &AnalysisCacheKey| -> Option<PhotoAnalysis> {
-            job.cache_store
-                .as_deref()
-                .and_then(|s| analysis_cache::read_from_store(s, k))
-                .or_else(|| {
-                    job.cache_dir
-                        .as_ref()
-                        .and_then(|root| analysis_cache::read_in(k, root))
-                })
-        };
-
-        // Base-scope requests may reuse a cached Full analysis if already present,
-        // whereas Full-scope requests NEVER accept a Base-only cache entry.
-        let mut effective_scope = job.scope;
-        let mut key = None;
-        let mut cached = None;
-        if !job.force && job.scope == AnalysisScope::Base {
-            if let Some(full_key) = job.cache_hub.analysis_cache_key_cached_for_scope(
-                &job.path,
-                job.version.sha256,
-                &job.models,
-                AnalysisScope::Full,
-            ) {
-                if let Some(hit) = read_cached(&full_key) {
-                    effective_scope = AnalysisScope::Full;
-                    key = Some(full_key);
-                    cached = Some(hit);
-                }
-            }
-        }
-        if key.is_none() {
-            key = job.cache_hub.analysis_cache_key_cached_for_scope(
-                &job.path,
-                job.version.sha256,
-                &job.models,
-                effective_scope,
-            );
-        }
-        let modelset_digest = key
-            .as_ref()
-            .map(AnalysisCacheKey::modelset_digest)
-            .or_else(|| job.cache_hub.modelset_digest_cached_for_scope(&job.models, effective_scope));
         let key_ms = started.elapsed().as_secs_f64() * 1000.0;
         let cache_started = Instant::now();
-        if cached.is_none() && !job.force {
-            cached = key.as_ref().and_then(&read_cached);
-        }
+        let cached = publication.read(&job);
         let from_cache = cached.is_some();
         let cache_ms = cache_started.elapsed().as_secs_f64() * 1000.0;
         trace::event("analysis_cache", || serde_json::json!({"from_cache":from_cache, "force":job.force,
             "scope": format!("{:?}", effective_scope),
-            "key_ms":key_ms, "cache_ms":cache_ms, "modelset_sha256":modelset_digest.map(trace::hex)}));
+            "key_ms":key_ms, "cache_ms":cache_ms, "modelset_sha256":trace::hex(publication.model_id)}));
+        let mut transient = false;
         let (analysis, analysis_ms, unload_ms) = if let Some(analysis) = cached {
             (analysis, 0.0, 0.0)
         } else {
-            job.cancel.check_stamp(&job.stamp_token)?;
-            if let Some(device) = &job.render_device {
-                pm_ai::session::configure_render_device(device)?;
-            }
-            if let Some(library) = &job.ort_library {
-                pm_ai::session::configure_ort_library(library)?;
-            }
+            job.check()?;
+            job.configure_inference()?;
             let provider = runtime::analysis_models::SharedAnalysisModels::new(
                 job.models.clone(), job.backend == Backend::Cpu, job.cache_hub.clone(),
-                pm_render_contract::gpu_budget::GpuPriority::Foreground,
+                job.priority,
                 Some((job.cancel.clone(), job.stamp_token.clone())),
             );
-            if !job.force && effective_scope == AnalysisScope::Full {
-                if let Some(base) = job.base_analysis.as_deref() {
-                    provider.complete_body_shaping(&job.decoded, base)?
-                } else {
-                    provider.analyze_with_scope(&job.decoded, effective_scope)?
-                }
-            } else {
-                provider.analyze_with_scope(&job.decoded, effective_scope)?
-            }
+            let result = provider.clone().analyze_with_scope(&job.decoded, effective_scope)?;
+            transient = provider.fell_back();
+            result
         };
-        job.cancel.check_stamp(&job.stamp_token)?;
+        job.check()?;
         if job.body_demand.requires_explicit_models() {
             validate_explicit_body_shaping_demand(&job.models, job.body_demand, Some(&analysis))?;
         }
-        if source_stamp(&job.path)? != job.version.stamp
-            || job.cache_hub.source_sha256(&job.path)? != job.version.sha256
-            || key
-                != job.cache_hub.analysis_cache_key_cached_for_scope(
-                    &job.path,
-                    job.version.sha256,
-                    &job.models,
-                    effective_scope,
-                )
-            || modelset_digest
-                != job
-                    .cache_hub
-                    .modelset_digest_cached_for_scope(&job.models, effective_scope)
-        {
-            bail!("source or models changed during analysis; reopen and retry");
-        }
-        let analysis = Arc::new(analysis);
-        job.cancel.check_stamp(&job.stamp_token)?;
-        job.cache_hub.analysis_component_digest_cached(&analysis);
-        pm_ai::warp::prewarm_semantic_guard(&analysis, None, 768);
-        let analysis_payload_key = crate::snapshot::analysis_payload_key_for_handle(&analysis);
-        job.cancel.check_stamp(&job.stamp_token)?;
+        let outcome = job.outcome(publication, Arc::new(analysis), from_cache, transient)?;
         let total_ms = started.elapsed().as_secs_f64() * 1000.0;
-        trace::event("analysis_ready", || serde_json::json!({"payload":analysis_payload_key, "from_cache":from_cache,
+        trace::event("analysis_ready", || serde_json::json!({"payload":outcome.analysis_payload_key, "from_cache":from_cache,
             "scope": format!("{:?}", effective_scope),
             "key_ms":key_ms,"cache_ms":cache_ms,"analysis_ms":analysis_ms,"unload_ms":unload_ms,"total_ms":total_ms}));
         eprintln!("[pm-sdk] analysis phases scope={effective_scope:?} key_ms={key_ms:.2} cache_ms={cache_ms:.2} analysis_ms={analysis_ms:.2} unload_ms={unload_ms:.2} total_ms={total_ms:.2} from_cache={from_cache}");
-        Ok(PreparedAnalysisOutcome {
-            path: job.path,
-            version: job.version,
-            stamp_token: job.stamp_token,
-            key,
-            cache_dir: job.cache_dir,
-            cache_store: job.cache_store,
-            from_cache,
-            analysis,
-            analysis_payload_key,
-            modelset_digest,
-            scope: effective_scope,
-            force: job.force,
-        })
+        Ok(outcome)
     }
 
     pub fn commit_prepared_analysis(
@@ -521,13 +524,35 @@ impl Session {
         self.cancel.check_stamp(&outcome.stamp_token)?;
         if self.doc.path.as_ref() != Some(&outcome.path)
             || self.doc.source_version() != Some(outcome.version)
+            || outcome.key.as_ref().is_some_and(|p| p.document_epoch != self.materials.document_epoch)
         {
             bail!("photo changed during analysis; discarding stale result");
         }
-        // Never downgrade an already-installed Full analysis to a Base-only outcome.
+        let publication = outcome.key.as_ref().context("missing analysis version")?;
+        publication.validate(&outcome)?;
+        let catalog = ModelCatalogSnapshot::capture()?;
+        catalog.validate_analysis(outcome.scope)?;
+        anyhow::ensure!(
+            self.config.models_dir.as_ref() == Some(&publication.version.models)
+                && self.config.ort_library == publication.version.ort_library
+                && publication.version.matches(&outcome.path, self.config.backend, &self.cache_hub)
+                && catalog.fingerprint(outcome.scope) == publication.version.catalog,
+            "analysis configuration changed before installation"
+        );
+        // Only protect a compatible Full from the same generation.
         if !outcome.force
             && outcome.scope == AnalysisScope::Base
             && self.doc.analysis_scope == Some(AnalysisScope::Full)
+            && self.analysis_satisfies(AnalysisScope::Base)
+            && self.doc.analysis_version.as_ref().is_some_and(|v| {
+                Arc::ptr_eq(&v.revision, &publication.version.revision)
+                    && v.generation == publication.version.generation
+                    && v.runtime == publication.version.runtime
+                    && self.doc.analysis_contract.as_ref().is_some_and(|contract| {
+                        self.cache_hub.modelset_digest_verified_for_scope(&v.models, AnalysisScope::Full)
+                            == Some(contract.request().model_id)
+                    })
+            })
         {
             if let Some(existing) = self.doc.analysis.as_ref() {
                 return Ok(analysis_summary(existing, true));
@@ -535,31 +560,52 @@ impl Session {
         }
         let started = Instant::now();
         self.notify("analyze", "upload", 0.9);
+        let v = &publication.version;
+        let contract = self.analysis_contract_for_scope(
+            &outcome.analysis,
+            outcome.modelset_digest.context("missing analysis model identity")?,
+            outcome.scope,
+        )?;
+        let mut gate = v.revision.persisted.lock().unwrap_or_else(|e| e.into_inner());
+        anyhow::ensure!(v.current(), "analysis superseded by re-identification");
+        anyhow::ensure!(v.pinned == self.doc.export_generation.is_some()
+            && self.doc.export_generation.is_none_or(|g| g == v.generation), "export revision mismatch");
+        anyhow::ensure!(!outcome.force || !v.transient, "refresh used a fallback provider; retry recognition");
         let first_install = self.doc.analysis.is_none();
         let summary = analysis_summary(&outcome.analysis, outcome.from_cache);
-        let installed = crate::pipeline::install_analysis_with_payload_key(
+        let cancel = self.cancel.clone();
+        crate::pipeline::install_analysis_with_payload_key(
             self,
             outcome.analysis.clone(),
             outcome.analysis_payload_key.clone(),
-        );
-        if self
-            .doc
-            .analysis
-            .as_ref()
-            .is_some_and(|analysis| Arc::ptr_eq(analysis, &outcome.analysis))
-        {
-            self.doc.analysis_scope = Some(outcome.scope);
-            if let Some(model) = outcome.modelset_digest {
-                self.remember_analysis_contract_for_scope(model, outcome.scope)?;
-            }
-        }
-        installed?;
+            || {
+                publication.validate(&outcome)?;
+                cancel.commit_with_interest(&outcome.stamp_token, publication.interest.as_ref(), || {
+                    anyhow::ensure!(v.current(), "analysis superseded by re-identification");
+                    if outcome.force {
+                        if let Some(store) = &outcome.cache_store {
+                            store.publish_analysis_revision(&outcome.version.sha256, v.generation)?;
+                        }
+                        v.revision.current.fetch_max(v.generation, Ordering::AcqRel);
+                        gate.clear();
+                    }
+                    Ok(())
+                })
+            },
+        )?;
+        self.doc.analysis_scope = Some(outcome.scope);
+        self.doc.analysis_version = Some(v.clone());
+        self.doc.analysis_install_id += 1;
+        self.doc.analysis_from_cache = outcome.from_cache;
+        self.doc.analysis_contract = Some(contract);
+        drop(gate);
         if first_install && outcome.from_cache {
             self.retouch.restore_stashed_photo(&outcome.path, outcome.version);
         }
         let install_ms = started.elapsed().as_secs_f64() * 1000.0;
         let _trace = trace::enter(trace::start(Some(outcome.version.sha256)));
         trace::event("analysis_install", || serde_json::json!({"payload":outcome.analysis_payload_key,
+            "generation":v.generation,"pinned":v.pinned,"force":outcome.force,
             "installed_payload":self.doc.analysis_payload_key, "scope": format!("{:?}", outcome.scope),
             "install_ms":install_ms,"from_cache":outcome.from_cache}));
         eprintln!("[pm-sdk] analysis publication scope={:?} install_ms={install_ms:.2} from_cache={}", outcome.scope, outcome.from_cache);
@@ -579,10 +625,7 @@ impl Session {
     ) -> Result<AnalysisSummary> {
         let _foreground = self.warmup.enter();
         let _lease = self.cancel.enter(None)?;
-        let base_analysis = (!force && scope == AnalysisScope::Full)
-            .then(|| self.doc.analysis.clone())
-            .flatten();
-        let job = self.prepare_analysis_job_with_scope(force, scope, body_demand, base_analysis)?;
+        let job = self.prepare_analysis_job_with_scope(force, scope, body_demand)?;
         if !job.force && job.cache_dir.is_some() {
             self.notify("analyze", "inference", 0.15);
         }
@@ -599,22 +642,14 @@ impl Session {
     ) -> Result<AnalysisSummary> {
         let body_demand = BodyShapingDemand::from_params(&recipe.params);
         let scope = body_demand.required_scope();
-        if !force {
-            if let Some(installed) = self.doc.analysis.as_ref() {
-                let installed_scope = self.doc.analysis_scope.unwrap_or(AnalysisScope::Full);
-                if installed_scope.satisfies(scope) {
-                    if body_demand.requires_explicit_models() {
-                        if let Some(models_dir) = self.config.models_dir.as_deref() {
-                            validate_explicit_body_shaping_demand(
-                                models_dir,
-                                body_demand,
-                                Some(installed),
-                            )?;
-                        }
-                    }
-                    return Ok(analysis_summary(installed, true));
+        if !force && self.analysis_satisfies(scope) {
+            let installed = self.doc.analysis.as_ref().context("no installed analysis")?;
+            if body_demand.requires_explicit_models() {
+                if let Some(models_dir) = self.config.models_dir.as_deref() {
+                    validate_explicit_body_shaping_demand(models_dir, body_demand, Some(installed))?;
                 }
             }
+            return Ok(analysis_summary(installed, true));
         }
         self.analyze_for_scope_and_demand(force, scope, body_demand)
     }

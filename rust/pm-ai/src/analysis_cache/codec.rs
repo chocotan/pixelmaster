@@ -20,7 +20,13 @@ const MAX_PREVIEW_BYTES: usize = 256 * 1024;
 const PREVIEW_SLOTS: usize = 4;
 const ANALYSIS_MAX_EDGE: u32 = 2048;
 
-pub(super) fn decode_from_reader(key: &AnalysisCacheKey, reader: &mut impl Read) -> Option<PhotoAnalysis> {
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Identity {
+    File,
+    Content,
+}
+
+pub(super) fn decode_from_reader(key: &AnalysisCacheKey, reader: &mut impl Read, identity: Identity) -> Option<PhotoAnalysis> {
     let mut magic = [0; 8];
     reader.read_exact(&mut magic).ok()?;
     if &magic != CACHE_MAGIC {
@@ -32,14 +38,23 @@ pub(super) fn decode_from_reader(key: &AnalysisCacheKey, reader: &mut impl Read)
     {
         return None;
     }
-    let path_len = read_u64(reader)? as usize;
-    let expected_path = key.path.to_string_lossy();
-    if path_len != expected_path.len()
-        || read_bytes(reader, path_len)? != expected_path.as_bytes()
-    {
-        return None;
+    let path_len = usize::try_from(read_u64(reader)?).ok()?;
+    match identity {
+        Identity::File => {
+            let expected_path = key.path.to_string_lossy();
+            if path_len != expected_path.len() || read_bytes(reader, path_len)? != expected_path.as_bytes() {
+                return None;
+            }
+        }
+        Identity::Content => {
+            // Earlier PMAIC11 store entries embedded the first writer's path.
+            if path_len > 64 * 1024 || std::io::copy(&mut reader.by_ref().take(path_len as u64), &mut std::io::sink()).ok()? != path_len as u64 {
+                return None;
+            }
+        }
     }
-    if read_u64(reader)? != key.photo_meta.0
+    let mtime = read_u64(reader)?;
+    if (identity == Identity::File && mtime != key.photo_meta.0)
         || read_u64(reader)? != key.photo_meta.1
         || read_bytes(reader, 32)? != key.photo_sha256
         || read_bytes(reader, 32)? != key.modelset
@@ -133,7 +148,7 @@ pub(super) fn decode_from_reader(key: &AnalysisCacheKey, reader: &mut impl Read)
         }
         if length != 0 {
             let preview = read_bytes(&mut tail, length)?;
-            if !preview.starts_with(&[0xFF, 0xD8]) {
+            if !preview.starts_with(&[0xFF, 0xD8]) || (identity == Identity::Content && !valid_preview(&preview)) {
                 return None;
             }
             *slot = Some(preview);
@@ -177,6 +192,18 @@ pub(super) fn decode_from_reader(key: &AnalysisCacheKey, reader: &mut impl Read)
         body_slim_flows,
         body_shaping_materials,
     })
+}
+
+pub(super) fn valid_preview(bytes: &[u8]) -> bool {
+    if bytes.len() > MAX_PREVIEW_BYTES || !bytes.ends_with(&[0xff, 0xd9]) {
+        return false;
+    }
+    let mut jpeg = image::ImageReader::with_format(std::io::Cursor::new(bytes), image::ImageFormat::Jpeg);
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(64);
+    limits.max_image_height = Some(64);
+    jpeg.limits(limits);
+    jpeg.decode().is_ok()
 }
 
 pub(super) fn write_encoded(key: &AnalysisCacheKey, analysis: &PhotoAnalysis, out: &mut impl Write) -> std::io::Result<()> {

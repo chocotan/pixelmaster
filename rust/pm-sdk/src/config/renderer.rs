@@ -43,6 +43,10 @@ impl SdkConfig {
         Ok(())
     }
     pub(crate) fn spawn(&self) -> Result<(Box<dyn RenderBackend>, String)> {
+        self.spawn_renderer(false)
+    }
+
+    pub(crate) fn spawn_renderer(&self, analysis_only: bool) -> Result<(Box<dyn RenderBackend>, String)> {
         self.validate_renderer()?;
         #[cfg(feature = "wgpu-backend")]
         {
@@ -55,7 +59,9 @@ impl SdkConfig {
                 .as_deref()
                 .map(|d| d.join("pm-cache").join("gpu"))
                 .or_else(pm_engine::default_gpu_cache_dir);
-            let backend = if self.pipeline_cache_slot == Some(super::PipelineCacheSlotKind::Ui) {
+            let backend = if analysis_only || self.pipeline_cache_slot == Some(super::PipelineCacheSlotKind::Ui)
+                || (self.models_dir.is_none() && self.retouch_models_dir.is_none())
+            {
                 pm_engine::WgpuBackend::new_on_demand(slot, gpu_cache_dir)?
             } else {
                 pm_engine::WgpuBackend::new_with_cache_slot(slot, gpu_cache_dir)?
@@ -63,7 +69,10 @@ impl SdkConfig {
             Ok((Box::new(backend), String::new()))
         }
         #[cfg(not(feature = "wgpu-backend"))]
-        bail!("wgpu rendering requires the SDK wgpu-backend Cargo feature")
+        {
+            let _ = analysis_only;
+            bail!("wgpu rendering requires the SDK wgpu-backend Cargo feature")
+        }
     }
 }
 

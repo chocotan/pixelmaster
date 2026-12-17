@@ -22,8 +22,16 @@ impl WgpuBackend {
         slot: pm_gpu_engine::PipelineCacheSlot,
         cache_dir: Option<std::path::PathBuf>,
     ) -> Result<Self> {
+        Self::from_engine(WgpuRenderEngine::new_with_cache_slot(slot, cache_dir)?)
+    }
+    pub fn for_display(adapter:&wgpu::Adapter,index:usize,device:wgpu::Device,queue:wgpu::Queue)->Result<Self>{
+        let context=pm_gpu_engine::GpuContext::from_device(adapter,index,device,queue,
+            pm_gpu_engine::PipelineCacheSlot::Ui,pm_gpu_engine::default_gpu_cache_dir());
+        Self::from_engine(WgpuRenderEngine::from_context(context)?)
+    }
+    fn from_engine(engine:WgpuRenderEngine)->Result<Self>{
         Ok(Self {
-            engine: Arc::new(WgpuRenderEngine::new_with_cache_slot(slot, cache_dir)?),
+            engine: Arc::new(engine),
             portrait_warmup: Once::new(),
             state: Mutex::new(BackendState::default()),
         })

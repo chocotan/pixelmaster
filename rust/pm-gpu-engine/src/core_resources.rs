@@ -41,6 +41,12 @@ impl Batch {
         }
         Ok(())
     }
+    pub fn retain_buffers(&mut self, queue: &wgpu::Queue) {
+        if !self.buffers.is_empty() {
+            let reservations = std::mem::take(&mut self.buffers);
+            queue.on_submitted_work_done(move || drop(reservations));
+        }
+    }
     pub fn acquire(
         &mut self,
         ctx: &GpuContext,
@@ -149,6 +155,12 @@ impl CoreResources {
         }
     }
     pub fn source(
+        &mut self, ctx: &GpuContext, pool: &mut TexturePool, graph: &mut RenderGraph,
+        source: &SourcePyramid, roi: NodeRoi, wide: bool,
+    ) -> Result<(wgpu::Texture, NodeKey, bool)> {
+        self.source_for_output(ctx, pool, graph, source, roi, wide, false)
+    }
+    pub fn source_for_output(
         &mut self,
         ctx: &GpuContext,
         pool: &mut TexturePool,
@@ -156,20 +168,11 @@ impl CoreResources {
         source: &SourcePyramid,
         roi: NodeRoi,
         wide: bool,
+        direct: bool,
     ) -> Result<(wgpu::Texture, NodeKey, bool)> {
         let wide = wide || source.is_f32();
         let mut key = Self::source_key(source, roi);
         if wide {key.parameters = fingerprint(&(key.parameters, "portrait-source-f32"));}
-        if key.roi.mip == 0 && [roi.width,roi.height] != [roi.canvas_width,roi.canvas_height] {
-            // S1 gathers only mapped taps, with the SAME F16/F32 input boundary as full-frame S0.
-            let format=if wide {wgpu::TextureFormat::Rgba32Float} else {wgpu::TextureFormat::Rgba16Float};
-            if let Some(placeholder)=source.mips.iter().rev().chain(self.window_sources.iter()).find(|t|t.key.format==format) {
-                return Ok((placeholder.texture.clone(),key,true));
-            }
-            let placeholder=pool.acquire(&ctx.device,TextureKey {width:1,height:1,format})?;
-            let texture=placeholder.texture.clone();self.window_sources.push(placeholder);
-            return Ok((texture,key,true));
-        }
         if wide {
             if let Some(pos) = self
                 .portrait_sources
@@ -196,6 +199,24 @@ impl CoreResources {
             return Ok((proxy.texture.clone(), key, true));
         }
         let format=if wide {wgpu::TextureFormat::Rgba32Float} else {wgpu::TextureFormat::Rgba16Float};
+        let large = u64::from(width) * u64::from(height) > pm_render_contract::MAX_PREVIEW_PIXELS;
+        if (!direct || large) && key.roi.mip == 0 && [roi.width,roi.height] != [roi.canvas_width,roi.canvas_height] {
+            // No resident whole mip of the required precision. S1 will gather mapped taps.
+            if let Some(placeholder)=source.mips.iter().chain(self.window_sources.iter()).find(|t|t.key.format==format) {
+                return Ok((placeholder.texture.clone(),key,true));
+            }
+            anyhow::ensure!(!direct, "display ROI requires a prepared source window");
+            let placeholder=pool.acquire(&ctx.device,TextureKey {width:1,height:1,format})?;
+            let texture=placeholder.texture.clone();self.window_sources.push(placeholder);
+            return Ok((texture,key,true));
+        }
+        if direct {
+            // A windowed S1 gather would read bounds back. Bind the exact whole mip instead.
+            anyhow::ensure!(width.max(height) <= ctx.device.limits().max_texture_dimension_2d,
+                "display ROI requires a whole source mip that exceeds device limits");
+            anyhow::ensure!(source.is_f32() || !source.host.is_empty(),
+                "display target cannot use GPU mip reduction with host readback");
+        }
         let mut batch = Batch::default();
         let result = (|| {
             let input = loop {
@@ -212,6 +233,7 @@ impl CoreResources {
                 }
             };
             let upload=source.working_source(ctx, pool, roi.canvas_width, roi.canvas_height, wide)?;
+            let mut transfer = pool.reserve_transfer(upload.bytes.len() as u64)?;
             write_f16(
                 &ctx.queue,
                 &input,
@@ -220,7 +242,14 @@ impl CoreResources {
                 &upload.bytes,
                 if wide { 16 } else { 8 },
             );
-            ctx.queue.submit([]);
+            let uploaded = ctx.queue.submit([]);
+            pool.confirm_upload(&mut batch.owned, std::slice::from_mut(&mut transfer));
+            if direct {
+                ctx.queue.on_submitted_work_done(move || drop(transfer));
+            } else {
+                ctx.device.poll(wgpu::Maintain::WaitForSubmissionIndex(uploaded));
+                drop(transfer);
+            }
             ctx.check()?;
             Ok(input)
         })();
@@ -239,8 +268,7 @@ impl CoreResources {
                 Ok((input, key, false))
             }
             Err(error) => {
-                ctx.queue.submit([]);
-                ctx.device.poll(wgpu::Maintain::Wait);
+                if !direct { ctx.device.poll(wgpu::Maintain::Wait); }
                 batch.finish(pool, false)?;
                 Err(error)
             }
@@ -253,6 +281,7 @@ impl CoreResources {
         graph: &mut RenderGraph,
         source: &SourcePyramid,
         pass: &DenoiseDehazePass,
+        direct: bool,
     ) -> Result<wgpu::Texture> {
         self.statistics(source, pool)?;
         if let Some(guide) = &self.guide {
@@ -260,7 +289,7 @@ impl CoreResources {
         }
         let upload = source.guide_source()?;
         let size = [upload.width, upload.height];
-        let _staging=pool.reserve_external(upload.bytes.len()as u64)?;
+        let mut staging = pool.reserve_transfer(upload.bytes.len() as u64)?;
         let mut batch = Batch::default();
         let mut encoder = ctx.device.create_command_encoder(&Default::default());
         let result = (|| {
@@ -280,7 +309,6 @@ impl CoreResources {
             let a = acquire([extents[0].0, extents[0].1])?;
             let b = acquire([extents[1].0, extents[1].1])?;
             let c = acquire([extents[2].0, extents[2].1])?;
-            write_f16(&ctx.queue, &input, size[0], size[1], &upload.bytes, 16);
             pass.encode_guide(
                 &ctx.device,
                 &mut encoder,
@@ -292,12 +320,19 @@ impl CoreResources {
                     horizontal_coefficients: &c,
                 },
             )?;
+            // Queue writes precede the encoded pass, even when recorded after encoding.
+            write_f16(&ctx.queue, &input, size[0], size[1], &upload.bytes, 16);
             Ok(output)
         })();
         match result {
             Ok(output) => {
                 ctx.queue.submit(Some(encoder.finish()));
-                ctx.device.poll(wgpu::Maintain::Wait);
+                pool.confirm_upload(&mut batch.owned, std::slice::from_mut(&mut staging));
+                if direct {
+                    ctx.queue.on_submitted_work_done(move || drop(staging));
+                } else {
+                    ctx.device.poll(wgpu::Maintain::Wait);
+                }
                 if let Err(error) = ctx.check() {
                     batch.finish(pool, false)?;
                     return Err(error);
@@ -308,8 +343,6 @@ impl CoreResources {
             }
             Err(error) => {
                 drop(encoder);
-                ctx.queue.submit([]);
-                ctx.device.poll(wgpu::Maintain::Wait);
                 batch.finish(pool, false)?;
                 Err(error)
             }

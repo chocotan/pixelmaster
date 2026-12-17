@@ -143,7 +143,7 @@ pub fn directory() -> PathBuf {
     let home = std::env::var_os("HOME")
         .or_else(|| std::env::var_os("USERPROFILE"))
         .unwrap_or_default();
-    PathBuf::from(home).join("PixelMaster/presets")
+    PathBuf::from(home).join("PixelMaster Native/presets")
 }
 
 pub fn list() -> Result<Vec<(PathBuf,EditPreset)>> {

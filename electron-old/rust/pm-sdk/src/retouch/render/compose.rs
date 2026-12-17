@@ -1,0 +1,154 @@
+use super::*;
+
+impl Session {
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn compose_l2_and_transfer_l3_for_cache(
+        &mut self,
+        view: View,
+        contain_region_idx: Option<usize>,
+        live_l3: Option<Frame>,
+        strengths: &[f32; COUNT],
+        sub: SparseSubParams,
+        keep_texture: f32,
+        interactive: bool,
+        strict_upstream: bool,
+        crop_rect_when_no_l3: [u32; 4],
+        display_extent: Option<[u32; 2]>,
+    ) -> Result<Frame> {
+        let can_gpu = !matches!(view, View::Full) && {
+            let cache_opt = match contain_region_idx {
+                Some(idx) => self.retouch.region_caches.get(idx),
+                None => match view {
+                    View::Region { .. } => self.retouch.region_caches.last(),
+                    _ => self.retouch.caches[view.slot()].as_ref(),
+                },
+            };
+            cache_opt.is_some_and(|c| {
+                gpu_compose::can_use_gpu_composite(
+                    self.engine.as_deref(),
+                    c,
+                    strengths,
+                    keep_texture,
+                )
+            })
+        };
+        if can_gpu {
+            let engine_box = self.engine.take().context("renderer unavailable")?;
+            let readback_before = engine_box.readback_ms_total();
+            engine_box.set_cancellation_flag(Some(self.cancel.operation_flag()));
+            let started = Instant::now();
+            let gpu_res = {
+                let rt = &mut self.retouch;
+                let cache = match contain_region_idx {
+                    Some(idx) => &mut rt.region_caches[idx],
+                    None => match view {
+                        View::Region { .. } => rt.region_caches.last_mut().unwrap(),
+                        _ => rt.caches[view.slot()].as_mut().unwrap(),
+                    },
+                };
+                let makeup_assets = gpu_compose::prepare_makeup_protect_assets(
+                    cache,
+                    &mut rt.makeup_protect_masks,
+                    strengths,
+                );
+                let l2_offset = live_l3.as_ref().map_or([0, 0], |_| {
+                    [crop_rect_when_no_l3[0], crop_rect_when_no_l3[1]]
+                });
+                gpu_compose::execute_gpu_composite(
+                    engine_box.as_ref(),
+                    cache,
+                    makeup_assets.as_ref(),
+                    strengths,
+                    sub,
+                    sub.wocan_keep,
+                    keep_texture,
+                    view,
+                    strict_upstream,
+                    live_l3.as_ref(),
+                    l2_offset,
+                    interactive,
+                    crop_rect_when_no_l3,
+                    display_extent,
+                )
+            };
+            engine_box.set_cancellation_flag(None);
+            let elapsed = started.elapsed().as_secs_f64() * 1000.0;
+            let readback = readback_before
+                .zip(engine_box.readback_ms_total())
+                .map(|(b, a)| (a - b).max(0.0));
+            self.engine = Some(engine_box);
+            crate::pipeline::record_backend_timings(self, elapsed, readback);
+            let mut out = gpu_res?;
+            self.cancel.check()?;
+            out.gpu_ms = self.diagnostics.timings.backend_wall_ms;
+            return Ok(out);
+        }
+
+        let compose_started = Instant::now();
+        let (base_w, base_h, base_rgba, l2_rgba) = {
+            let need_l1_clone = live_l3.is_some();
+            let cancel = self.cancel.clone();
+            let cache = match contain_region_idx {
+                Some(idx) => &mut self.retouch.region_caches[idx],
+                None => match view {
+                    View::Region { .. } => self.retouch.region_caches.last_mut().unwrap(),
+                    _ => self.retouch.caches[view.slot()].as_mut().unwrap(),
+                },
+            };
+            gpu_compose::materialize_gpu512_stages(cache, strengths, None, &cancel)?;
+            let l2 =
+                ensure_composed_l2(cache, *strengths, sub, keep_texture, view, strict_upstream)?;
+            (
+                cache.base.width,
+                cache.base.height,
+                if need_l1_clone {
+                    cache.base.rgba.clone()
+                } else {
+                    Vec::new()
+                },
+                l2,
+            )
+        };
+        let compose_ms = compose_started.elapsed().as_secs_f64() * 1000.0;
+        self.diagnostics.timings.cpu_compose_ms += compose_ms;
+        self.diagnostics.detailed.l2_compose_ms += compose_ms;
+
+        let out = if let Some(l3) = live_l3 {
+            let l2_offset = [crop_rect_when_no_l3[0], crop_rect_when_no_l3[1]];
+            let transfer_started = Instant::now();
+            let mut out = transfer_l3_after_l2_slices(
+                &base_rgba,
+                base_w,
+                base_h,
+                &l2_rgba,
+                l2_offset,
+                l3,
+                interactive,
+            )?;
+            let transfer_ms = transfer_started.elapsed().as_secs_f64() * 1000.0;
+            self.diagnostics.timings.l3_transfer_ms += transfer_ms;
+            self.diagnostics.detailed.l3_transfer_ms += transfer_ms;
+            out.gpu_ms = self.diagnostics.timings.backend_wall_ms;
+            out
+        } else {
+            let gpu_ms = self.diagnostics.timings.backend_wall_ms;
+            let [cx, cy, cw, ch] = crop_rect_when_no_l3;
+            let rgba = if cx == 0 && cy == 0 && cw == base_w && ch == base_h {
+                l2_rgba
+            } else {
+                crop_rgba_slice(&l2_rgba, base_w, crop_rect_when_no_l3)
+            };
+            Frame {
+                width: cw,
+                height: ch,
+                rgba,
+                gpu_ms,
+                mip: 0,
+            }
+        };
+        Ok(match display_extent {
+            Some([w, h]) => fit_frame_to(out, w, h),
+            None => out,
+        })
+    }
+}

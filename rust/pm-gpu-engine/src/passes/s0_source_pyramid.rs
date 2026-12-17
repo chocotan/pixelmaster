@@ -147,62 +147,51 @@ impl SourcePyramid {
         queue: &wgpu::Queue,
         pool: &mut TexturePool,
     ) -> Result<()> {
-        if self.is_f32() || !self.linear_mips.is_empty() {
-            let _staging=pool.reserve_external(self.linear_mips.iter().map(|m|m.bytes.len()as u64).sum())?;
-            let result = (|| {
+        ensure!(self.mips.is_empty(), "source proxies already uploaded");
+        let mut textures = Vec::new();
+        let mut transfers = Vec::new();
+        let mut write = |key: TextureKey, bytes: &[u8], bpp| -> Result<()> {
+            let transfer = pool.reserve_transfer(bytes.len() as u64)?;
+            let texture = pool.acquire(device, key)?;
+            write_f16(queue, &texture.texture, key.width, key.height, bytes, bpp);
+            transfers.push(transfer);
+            textures.push(texture);
+            Ok(())
+        };
+        let result = (|| -> Result<()> {
+            if self.is_f32() || !self.linear_mips.is_empty() {
                 for mip in &self.linear_mips {
                     let upload = if self.is_f32() { mip.clone() } else { gpu_mips::narrow_upload(mip.clone()) };
-                    let texture = pool.acquire(device, TextureKey { width:upload.width,height:upload.height,format:upload.format })?;
-                    write_f16(queue,&texture.texture,upload.width,upload.height,&upload.bytes,
-                        if self.is_f32() { 16 } else { 8 });
-                    self.mips.push(texture);
+                    let key = TextureKey { width: upload.width, height: upload.height, format: upload.format };
+                    write(key, &upload.bytes, if self.is_f32() { 16 } else { 8 })?;
                 }
-                Ok(())
-            })();
-            queue.submit([]); device.poll(wgpu::Maintain::Wait);
-            if result.is_err() { for texture in self.mips.drain(..) { pool.discard(texture); } }
-            return result;
-        }
-        ensure!(self.width.max(self.height) <= MAX_PROXY_DIMENSION,
-            "large source upload requires bounded GPU source proxies");
-        let (mut width, mut height, mut level) = (self.width, self.height, 0);
-        while width.max(height) > MAX_PROXY_DIMENSION {
-            width = width.div_ceil(2);
-            height = height.div_ceil(2);
-            level += 1;
-        }
-        let mut linear = self.linear_level(level);
-        loop {
-            let key = TextureKey {
-                width,
-                height,
-                format: wgpu::TextureFormat::Rgba16Float,
-            };
-            let texture = match pool.acquire(device, key) {
-                Ok(texture) => texture,
-                Err(error) => {
-                    queue.submit([]);
-                    device.poll(wgpu::Maintain::Wait);
-                    for texture in self.mips.drain(..) {
-                        pool.discard(texture);
-                    }
-                    return Err(error);
-                }
-            };
-            let bytes: Vec<u8> = linear
-                .iter()
-                .flatten()
-                .flat_map(|value| f16::from_f32(value.min(65504.0)).to_le_bytes())
-                .collect();
-            write_f16(queue, &texture.texture, width, height, &bytes, 8);
-            self.mips.push(texture);
-            if width == 1 && height == 1 {
-                break;
+                return Ok(());
             }
-            (linear, width, height) = downsample(&linear, width, height);
+            ensure!(self.width.max(self.height) <= MAX_PROXY_DIMENSION,
+                "large source upload requires bounded GPU source proxies");
+            let (mut width, mut height) = (self.width, self.height);
+            let mut linear = self.linear_level(0);
+            loop {
+                let key = TextureKey { width, height, format: wgpu::TextureFormat::Rgba16Float };
+                let bytes: Vec<u8> = linear.iter().flatten()
+                    .flat_map(|value| f16::from_f32(value.min(65504.0)).to_le_bytes())
+                    .collect();
+                write(key, &bytes, 8)?;
+                if width == 1 && height == 1 { break; }
+                (linear, width, height) = downsample(&linear, width, height);
+            }
+            Ok(())
+        })();
+        if !textures.is_empty() {
+            queue.submit([]);
+            pool.confirm_upload(&mut textures, &mut transfers);
+            device.poll(wgpu::Maintain::Wait);
         }
-        queue.submit([]);
-        device.poll(wgpu::Maintain::Wait);
+        if let Err(error) = result {
+            for texture in textures { pool.discard(texture); }
+            return Err(error);
+        }
+        self.mips = textures;
         Ok(())
     }
 

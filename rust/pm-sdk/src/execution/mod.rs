@@ -3,6 +3,7 @@ mod artifact;
 mod cache;
 mod exchange;
 mod model_output;
+mod plan;
 mod source;
 mod stage;
 
@@ -10,6 +11,7 @@ pub use artifact::*;
 pub use cache::*;
 pub use exchange::*;
 pub(crate) use model_output::*;
+pub use plan::*;
 pub use source::*;
 pub use stage::*;
 

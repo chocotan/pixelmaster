@@ -17,13 +17,32 @@ impl Session {
     }
 }
 
-// S3/S4/S6 primary controls consume portrait sidecars; passive defaults do not enable them.
 fn base_uses_analysis(recipe: &Recipe) -> bool {
     let p = &recipe.params;
-    pipeline::geometry_sidecar_required(p) || overlays::has_active_overlays(p)
+    portrait_uses_analysis(p)
         || !recipe.local_curves.is_empty() || p.lt_mask > 0.0
         || p.lt_adjustment_bank.iter().chain(p.lt_hsl_bank.iter()).any(|&v| v != 0.0)
         || p.lt_curve_active.iter().any(|&v| v != 0)
+}
+
+impl Session {
+    pub(crate) fn export_uses_analysis(&self, recipe: &Recipe) -> bool {
+        use pm_render_contract::{LOCAL_ADJUSTMENT_AI_RECORDS as AI, LOCAL_ADJUSTMENT_VALUE_COUNT as CONTROLS};
+        let p = &recipe.params;
+        self.doc.export_generation.is_some()
+            || self.doc.custom_masks_need_analysis.load(Ordering::Acquire)
+            || portrait_uses_analysis(p)
+            || retouch::enabled_with_dir(p, self.config.retouch_models_dir.as_deref())
+            || p.lt_adjustment_bank[..AI * CONTROLS].iter().any(|&v| v != 0.)
+            || p.lt_hsl_bank[..AI * pm_engine::PM_LOCAL_ADJUSTMENT_HSL_VALUES].iter().any(|&v| v != 0.)
+            || p.lt_curve_active[..AI].iter().any(|&v| v != 0)
+            || recipe.local_curves.keys().any(|&id| (id as usize) < AI)
+    }
+}
+
+// S3/S4/S6 primary controls consume portrait sidecars; passive defaults do not enable them.
+fn portrait_uses_analysis(p: &AdjustParams) -> bool {
+    pipeline::geometry_sidecar_required(p) || overlays::has_active_overlays(p)
         || (p.skin_tone_preset != 0.0 && p.skin_tone_preset_amount != 0.0)
         || (p.teeth_white > 0.0 && (p.teeth_desaturation > 0.0 || p.teeth_brightness > 0.0))
         || [p.skin_smooth, p.neutral_gray_stereoscopic, p.skin_glow, p.blemish,
@@ -125,6 +144,7 @@ impl TypedRenderCommand for PreviewCommand {
                     session.diagnostics.timings.cache_status = "base_hit".into();
                     (frame, id)
                 } else {
+                    let _work = session.admit_raster("preview", [0, 0, expected.0, expected.1], self.interactive)?;
                     let frame = session.render_base_preview_frame(recipe, self.params.as_ref().unwrap(), self.options,
                         self.full_extent.0, self.full_extent.1, self.full, self.interactive)?;
                     (frame, execution::next_artifact_id()?)

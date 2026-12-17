@@ -52,13 +52,6 @@ impl ModelKey {
         opts_buf.extend_from_slice(tiling_mode.as_bytes());
         opts_buf.push(u8::from(optimize_graph));
         opts_buf.extend_from_slice(device_uuid.as_bytes());
-        if ep.eq_ignore_ascii_case("cuda") {
-            let policy = pm_ai::retouch_endpoint::retouch_cuda_policy(preset_key);
-            if policy.conv_algo_label() != "Default" {
-                opts_buf.push(0);
-                opts_buf.extend_from_slice(policy.conv_algo_label().as_bytes());
-            }
-        }
         Self {
             preset_key,
             actual_model_sha256: model_sha256,
@@ -75,6 +68,27 @@ impl ModelKey {
     pub fn with_precision(mut self, precision: &'static str) -> Self {
         self.precision = precision;
         self
+    }
+
+    pub(super) fn for_device_generation(&self, generation: u64) -> Self {
+        let mut key = self.clone();
+        if !self.is_cpu() && generation != 1 {
+            let mut options = self.session_options_hash.to_vec();
+            options.extend_from_slice(&generation.to_le_bytes());
+            key.session_options_hash = sha256_bytes(&options);
+        }
+        key
+    }
+
+    // A lazy adapter's CPU fallback is distinct from both CUDA and an explicit
+    // CPU session (which may use different thread and optimization options).
+    pub(super) fn cpu_fallback(&self) -> Self {
+        let mut key = self.clone();
+        key.ep = "cpu";
+        let mut options = self.session_options_hash.to_vec();
+        options.extend_from_slice(b"actual-cpu-fallback");
+        key.session_options_hash = sha256_bytes(&options);
+        key
     }
 
     pub const fn is_cpu(&self) -> bool {

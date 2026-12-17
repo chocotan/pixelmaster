@@ -82,6 +82,29 @@ impl PhotoEntry {
         }
     }
 
+    // Parameter extras travel with both the current .pmn snapshot and each undo step.
+    pub fn dcp_profile_path(&self) -> Option<&str> {
+        let path = self.extras.get("dcpProfilePath")?.as_str()?;
+        (!path.trim().is_empty() && crate::source_decoder_route(&self.path) == "libraw")
+            .then_some(path)
+    }
+
+    pub fn set_dcp_profile_path(&mut self, path: Option<&str>) -> bool {
+        let path = path.map(str::trim).filter(|s| !s.is_empty());
+        if self.dcp_profile_path() == path {
+            return false;
+        }
+        if let Some(path) = path {
+            if crate::source_decoder_route(&self.path) != "libraw" {
+                return false;
+            }
+            self.extras.insert("dcpProfilePath".into(), path.into());
+        } else {
+            self.extras.remove("dcpProfilePath");
+        }
+        true
+    }
+
     pub fn set_editor_snapshot(
         &mut self,
         params: AdjustParams,
@@ -486,7 +509,7 @@ pub fn project_root() -> Result<PathBuf> {
     let root = std::env::var_os("HOME")
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from("."))
-        .join("PixelMaster");
+        .join("PixelMaster Native");
     fs::create_dir_all(&root)?;
     Ok(root)
 }
@@ -534,10 +557,10 @@ pub fn rename_project(path: &Path, new_name: &str) -> Result<PathBuf> {
         || file
             .extension()
             .and_then(|v| v.to_str())
-            .map(|v| v.eq_ignore_ascii_case("pmp"))
+            .map(|v| v.eq_ignore_ascii_case("pmn"))
             != Some(true)
     {
-        bail!("only .pmp files inside ~/PixelMaster may be renamed");
+        bail!("only .pmn files inside ~/PixelMaster Native may be renamed");
     }
     let safe = new_name
         .trim()
@@ -549,10 +572,10 @@ pub fn rename_project(path: &Path, new_name: &str) -> Result<PathBuf> {
     if safe == current_stem {
         return Ok(file);
     }
-    let mut target = root.join(format!("{safe}.pmp"));
+    let mut target = root.join(format!("{safe}.pmn"));
     let mut suffix = 2;
     while target.exists() && target.canonicalize().ok().as_ref() != Some(&file) {
-        target = root.join(format!("{safe}-{suffix}.pmp"));
+        target = root.join(format!("{safe}-{suffix}.pmn"));
         suffix += 1;
     }
     fs::rename(&file, &target)?;
@@ -566,10 +589,10 @@ pub fn remove_project(path: &Path) -> Result<()> {
         || file
             .extension()
             .and_then(|v| v.to_str())
-            .map(|v| v.eq_ignore_ascii_case("pmp"))
+            .map(|v| v.eq_ignore_ascii_case("pmn"))
             != Some(true)
     {
-        bail!("only .pmp files inside ~/PixelMaster may be deleted");
+        bail!("only .pmn files inside ~/PixelMaster Native may be deleted");
     }
     fs::remove_file(file)?;
     Ok(())

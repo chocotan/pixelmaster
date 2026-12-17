@@ -90,6 +90,11 @@ pub trait RenderBackend: RawDenoiseBackend {
     fn output_size(&self, params: &AdjustParams) -> Result<(u32, u32)>;
 
     /// Render at the exact requested dimensions, matching the existing product API.
+    #[cfg(feature = "wgpu-backend")]
+    fn render_display(&self, _target: &wgpu::Texture, _params: &AdjustParams,
+        _tile: Option<([u32; 2], [u32; 4])>) -> Result<()> {
+        unsupported("direct display texture")
+    }
     fn render_preview_rgba(&self, width: u32, height: u32, params: &AdjustParams) -> Result<Frame>;
 
     fn explicit_retry_renderer(&self) -> Result<()> {

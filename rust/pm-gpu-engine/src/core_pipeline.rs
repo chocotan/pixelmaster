@@ -31,7 +31,7 @@ mod portrait;
 mod tone;
 #[path = "core/output.rs"]
 mod output;
-use output::CoreReadback;
+pub(crate) use output::CoreOutput;
 
 pub(crate) struct CorePipeline {
     geometry: GeometryPass,
@@ -303,7 +303,7 @@ impl CorePipeline {
         self.local.clear(pool);
         self.portrait.clear(pool);
     }
-    fn roi(params: &RenderParams) -> NodeRoi {
+    pub(crate) fn roi(params: &RenderParams) -> NodeRoi {
         let g = &params.geometry;
         NodeRoi {
             origin_x: g.tile_origin[0],
@@ -337,35 +337,7 @@ impl CorePipeline {
             Self::roi(params),
         )
     }
-    pub fn render_with_local(
-        &mut self,
-        ctx: &GpuContext,
-        pool: &mut TexturePool,
-        graph: &mut RenderGraph,
-        staging: &mut StagingRing,
-        source: &SourcePyramid,
-        params: &RenderParams,
-        curves: &ColorSidecars,
-        store: &mut SidecarStore,
-        records: &[LocalControlRecord],
-        local_color: &crate::uniforms::local_color::LocalColorSidecars,
-        portrait: &crate::uniforms::portrait::PortraitParams,
-    ) -> Result<GpuFrame> {
-        self.render_with_local_roi(
-            ctx,
-            pool,
-            graph,
-            staging,
-            source,
-            params,
-            curves,
-            store,
-            records,
-            local_color,
-            portrait,
-            Self::roi(params),
-        )
-    }
+    #[allow(clippy::too_many_arguments)]
     pub fn render_with_local_roi(
         &mut self,
         ctx: &GpuContext,
@@ -380,47 +352,13 @@ impl CorePipeline {
         local_color: &crate::uniforms::local_color::LocalColorSidecars,
         portrait: &crate::uniforms::portrait::PortraitParams,
         roi: NodeRoi,
-    ) -> Result<GpuFrame> {
-        self.render_with_local_retouch_roi(
-            ctx, pool, graph, staging, source, params, curves, store, records, local_color,
-            portrait, roi, None,
+        target: Option<&wgpu::Texture>,
+    ) -> Result<CoreOutput> {
+        self.run_with_retouch_and_keep_texture(
+            ctx, pool, graph, staging, source, params, curves, Some(store), records,
+            Some(local_color), portrait, roi, None, None, None, target,
         )
     }
-    #[allow(clippy::too_many_arguments)]
-    pub fn render_with_local_retouch_roi(
-        &mut self,
-        ctx: &GpuContext,
-        pool: &mut TexturePool,
-        graph: &mut RenderGraph,
-        staging: &mut StagingRing,
-        source: &SourcePyramid,
-        params: &RenderParams,
-        curves: &ColorSidecars,
-        store: &mut SidecarStore,
-        records: &[LocalControlRecord],
-        local_color: &crate::uniforms::local_color::LocalColorSidecars,
-        portrait: &crate::uniforms::portrait::PortraitParams,
-        roi: NodeRoi,
-        retouch: Option<&crate::passes::retouch_composite::RetouchPipelineStage<'_>>,
-    ) -> Result<GpuFrame> {
-        self.render_with_local_retouch_roi_and_keep_texture(
-            ctx,
-            pool,
-            graph,
-            staging,
-            source,
-            params,
-            curves,
-            store,
-            records,
-            local_color,
-            portrait,
-            roi,
-            retouch,
-            None,
-        )
-    }
-
     #[allow(clippy::too_many_arguments)]
     pub fn render_with_local_retouch_roi_and_keep_texture(
         &mut self,
@@ -455,6 +393,7 @@ impl CorePipeline {
             None,
             retouch,
             keep_texture,
+            None,
         )?
         .into_sdr()
     }

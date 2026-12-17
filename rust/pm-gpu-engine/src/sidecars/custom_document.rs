@@ -152,10 +152,13 @@ impl SidecarStore {
             self.source == Some(source.identity),
             "custom document belongs to another source revision"
         );
-        let revision = self
-            .revision
-            .checked_add(1)
-            .ok_or_else(|| anyhow::anyhow!("sidecar revision exhausted"))?;
+        let diagnostic = diagnostic_slot.is_some();
+        let revision = if diagnostic {
+            self.revision.max(1) // Requests require a nonzero revision, even before first publication.
+        } else {
+            self.revision.checked_add(1)
+                .ok_or_else(|| anyhow::anyhow!("sidecar revision exhausted"))?
+        };
         let mut doc = Document {
             request: CustomMaskRequest {
                 source_id: source.identity.0,
@@ -175,25 +178,37 @@ impl SidecarStore {
         let prepared = doc.prepare(self.ai_revision)?;
         let needs_ai = doc.request.document.requires_semantics();
         prepared.resource_plan(needs_ai.then_some(self.ai.metadata))?;
-        // Residency is not publication: failed candidates keep the accepted producer/revision.
-        if needs_ai {
+        if needs_ai && !diagnostic {
             self.ensure_ai(ctx, pool)?;
         }
-        let semantics = needs_ai.then(|| self.ai.packed());
-        let (resident, overlay) = gpu::generate(
+        let old = self.gpu_bytes();
+        // A diagnostic after trim must not repopulate the semantic cache either.
+        let temporary_ai = if needs_ai && self.ai.gpu.is_none() {
+            Some(upload_candidates(ctx, pool, old, &[&self.ai])?.remove(0))
+        } else {
+            None
+        };
+        let semantics = needs_ai.then(|| {
+            temporary_ai.as_ref().map_or_else(|| self.ai.packed(), |ai| ai.as_mask())
+        });
+        let result = gpu::generate(
             ctx,
             pool,
-            self.gpu_bytes(),
+            old + temporary_ai.as_ref().map_or(0, |ai| ai.allocated_bytes()),
             &prepared,
             &doc.host,
             doc.encoding,
             doc.reader.as_ref(),
             semantics,
-        )?;
+        );
+        if diagnostic {
+            let overlay = result.map(|(_, overlay)| overlay);
+            drop(temporary_ai);
+            pool.reserve_sidecars(old)?;
+            return overlay;
+        }
+        let (resident, overlay) = result?;
         doc.resident = Some(resident);
-        // Diagnostics are ephemeral; trim rebuilds only the bank.
-        doc.request.diagnostic_slot = None;
-        doc.request.diagnostic_transform = None;
         self.custom = Some(CustomProducer::Document(doc));
         self.revision = revision;
         pool.reserve_sidecars(self.gpu_bytes())?;

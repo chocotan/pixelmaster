@@ -131,10 +131,17 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
     let denoised = max(finite(filtered_y + mix(chroma, reference_chroma, c_mix)), vec3<f32>(0.0));
     let fields = textureLoad(source_fields, vec2<i32>(id.xy), 0).rgb;
     var local = finite(vec3<f32>(fields.b)).x;
-    if params.padding.x != 0u {
-        let local_size = vec2<i32>(textureDimensions(local_grid));
-        let local_xy = clamp(vec2<i32>(floor(fields.rg * vec2<f32>(local_size))), vec2<i32>(0), local_size - 1);
-        local = finite(vec3<f32>(textureLoad(local_grid, local_xy, 2, 0).g)).x;
+    if any(fields.rg < vec2f(0.0)) || any(fields.rg > vec2f(1.0)) {
+        local = 0.0;
+    } else if params.padding.x != 0u {
+        let size = vec2i(textureDimensions(local_grid));
+        let pos = clamp(fields.rg * vec2f(size) - 0.5, vec2f(0.0), vec2f(size - 1));
+        let lo = vec2i(floor(pos));
+        let hi = min(lo + 1, size - 1);
+        let t = fract(pos);
+        let top = mix(textureLoad(local_grid, lo, 2, 0).g, textureLoad(local_grid, vec2i(hi.x, lo.y), 2, 0).g, t.x);
+        let bottom = mix(textureLoad(local_grid, vec2i(lo.x, hi.y), 2, 0).g, textureLoad(local_grid, hi, 2, 0).g, t.x);
+        local = finite(vec3f(mix(top, bottom, t.y))).x;
     }
     let amount = clamp(params.dehaze + local, -100.0, 100.0);
     let w = clamp(amount / 100.0, -1.0, 1.0);

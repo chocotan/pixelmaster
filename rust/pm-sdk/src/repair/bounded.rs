@@ -141,9 +141,8 @@ impl<'a> Prepared<'a> {
         Ok(prepared)
     }
     fn alpha(&self, stroke: &RepairStroke, x: u32, y: u32) -> f32 {
-        let d = dist_to_polyline(x as f32 + 0.5, y as f32 + 0.5, &self.points);
-        if d >= self.radius { 0. } else if stroke.feather <= 1e-4 { stroke.opacity }
-        else { (1. - smoothstep(self.radius * (1. - stroke.feather * 0.85), self.radius, d)) * stroke.opacity }
+        stroke_alpha([x as f32 + 0.5, y as f32 + 0.5], &self.points, self.radius,
+            stroke.feather, stroke.opacity)
     }
     fn source(&self, samples: &mut Samples<'_>, x: u32, y: u32) -> Result<[f32; 3]> {
         samples.rgb(x as f32 + 0.5 + self.offset[0], y as f32 + 0.5 + self.offset[1])

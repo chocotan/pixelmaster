@@ -2,16 +2,16 @@ use super::{CacheWorkTimer, PersistentStageCtx, RequestCachePhase};
 use crate::retouch::features::Roi;
 use crate::retouch::params::{l1_params_for_zones, non_face_l1_params};
 use crate::retouch::registry::{
-    is_non_face_feature_stage, stage_warp_footprint, ExecKind, StageId,
+    is_non_face_feature_stage, stage_warp_footprint, DomainMask, ExecKind, StageId,
 };
-use crate::retouch::{View, WarpZoneMask, CORE, HALO};
+use crate::retouch::{View, CORE, HALO};
 use crate::{AdjustParams, Session};
 use anyhow::Result;
 use pm_cache::{hash_canonical_f32_slice, sha256_bytes};
 use pm_render_contract::gpu_budget::GpuBudgetCoordinator;
 
 const REQUEST_CACHE_SCHEMA_VER: u32 = 2;
-pub(super) const REQUEST_CACHE_PRODUCER_REV: &str = "pm-retouch-req-v8-paint-guard";
+pub(super) const REQUEST_CACHE_PRODUCER_REV: &str = "pm-retouch-req-v9-bounded-tiles";
 pub(super) const REQUEST_BLOB_KEY_LEN: usize = "retouchreq-".len() + 64;
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq, serde::Serialize)]
@@ -272,14 +272,7 @@ impl Session {
         buf.push(footprint.0);
         let l1 = if is_non_face_feature_stage(stage) {
             buf.push(1);
-            let mut l1 = non_face_l1_params(params);
-            // The generic non-face key elides hair volume, but it changes hair pixels.
-            if footprint.intersects(WarpZoneMask::HAIR) {
-                l1.hair_volume = params.hair_volume;
-                l1.hair_volume_left = params.hair_volume_left;
-                l1.hair_volume_right = params.hair_volume_right;
-            }
-            l1
+            non_face_l1_params(params)
         } else {
             buf.push(0);
             l1_params_for_zones(params, footprint)
@@ -356,9 +349,29 @@ impl Session {
         };
         let gpu_coord = self.cache_hub.gpu_coordinator();
         let provider_id = gpu_coord.device_key().canonical_uuid_or_key();
-        let ep_id = crate::retouch::model_pool::preferred_provider(
-            self.config.backend == crate::config::Backend::Cpu || pm_ai::session::pm_ai_cpu_enabled(),
-        );
+        let ep_id = if self.config.backend == crate::config::Backend::Cpu
+            || std::env::var_os("PM_AI_CPU").is_some()
+        {
+            "cpu"
+        } else {
+            #[cfg(target_os = "macos")]
+            {
+                "coreml"
+            }
+            #[cfg(not(target_os = "macos"))]
+            {
+                "cuda"
+            }
+        };
+        // Old face and hair deltas may include a different model's crop or
+        // a proxy-only Qsf pass, including through ordered upstream pixels.
+        let producer = if stage_id.domains().intersects(DomainMask::HAIR) {
+            "pm-retouch-req-v12-flyaway-rim-hd"
+        } else if stage_id.domains().intersects(DomainMask::FACE_SKIN) {
+            "pm-retouch-req-v10-stage-hd-crops"
+        } else {
+            REQUEST_CACHE_PRODUCER_REV
+        };
         // The persisted delta is already zone-refined. Distinct stages may share
         // a preset and ROI, but only the raw inference result is interchangeable.
         let execution_contract = compute_execution_contract_digest(
@@ -374,7 +387,7 @@ impl Session {
             ep_id,
             &provider_id,
             tiling_mode,
-            REQUEST_CACHE_PRODUCER_REV,
+            producer,
         );
         let mut upstream_identity =
             PersistentRetouchKey::canonical_upstream_digest(expected_up).ok()?;

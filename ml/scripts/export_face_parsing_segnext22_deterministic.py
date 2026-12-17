@@ -3,7 +3,7 @@
 Run from the repository root with numpy and onnx installed, for example
 
     python ml/scripts/export_face_parsing_segnext22_deterministic.py \
-        --source pm-native/models/custom/face_parsing_segnext22.onnx \
+        --source models/custom/face_parsing_segnext22.onnx \
         --output ml/evaluations/face_parsing/det-v2/face_parsing_segnext22_det_v2.onnx
 
 Use a new output file. Validate on real samples before promoting the result.

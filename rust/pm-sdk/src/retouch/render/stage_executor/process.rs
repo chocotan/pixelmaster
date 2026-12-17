@@ -2,12 +2,124 @@ use super::*;
 use input::{RunningInput, StageInput};
 use model::ModelRuntime;
 
+/// Expand real post-detection ROIs for an ROI retouch stage and count how many intersect the
+/// current cache canvas. Returns `None` when `features::Context` is absent (preserving the
+/// existing missing-context error path).
+fn expanded_roi_count(
+    session: &Session,
+    frame: &FrameExchange<'_>,
+    stage: &StageExchange,
+) -> Option<usize> {
+    let cache = match frame.request.view {
+        View::Region { .. } => session.retouch.region_caches.last(),
+        view => session.retouch.caches[view.slot()].as_ref(),
+    }?;
+    let ctx = cache.features.as_ref()?;
+    let (w, h) = (cache.base.width, cache.base.height);
+    let origin = ctx.origin;
+    let count = ctx
+        .rois(stage.index())
+        .iter()
+        .filter(|roi| {
+            let l = roi.rect[0].saturating_sub(origin[0]);
+            let t = roi.rect[1].saturating_sub(origin[1]);
+            let r = roi.rect[2].saturating_sub(origin[0]).min(w);
+            let b = roi.rect[3].saturating_sub(origin[1]).min(h);
+            r > l && b > t
+        })
+        .count();
+    Some(count)
+}
+
 pub(super) fn process_stage(
     session: &mut Session,
     frame: &FrameExchange<'_>,
     stage: &StageExchange,
     running: &mut RunningInput,
     runtime: &ModelRuntime,
+) -> Result<ProcessedStage> {
+    // Expand real post-detection ROIs BEFORE acquiring ONNX sessions or GPU VRAM.
+    // When detection/semantics produced 0 ROIs intersecting this canvas, skip model load entirely.
+    if matches!(stage.spec.prepare(), PreparePolicy::RoiMask { .. })
+        && expanded_roi_count(session, frame, stage) == Some(0)
+    {
+        session.cancel.check()?;
+        StageCache::new(session).invalidate(frame, stage);
+        let gpu = StageCache::new(session).use_gpu512(
+            frame,
+            stage,
+            matches!(frame.request.view, View::Region { .. }),
+        );
+        pm_ai::portrait_trace::event("retouch_roi_pruned", || {
+            serde_json::json!({
+                "stage": stage.spec.id.component_id(),
+                "preset": stage.spec.preset.key(),
+                "wave": stage.wave,
+                "reason": "zero_expanded_rois",
+            })
+        });
+        let data = if gpu {
+            StageData::Gpu512(Gpu512Batch {
+                full_roi_rects: Vec::new(),
+                deltas: Vec::new(),
+            })
+        } else {
+            StageData::Sparse(Vec::new())
+        };
+        return Ok(ProcessedStage {
+            data,
+            feature_deltas: Some(Vec::new()),
+            provider: "Cached".into(),
+            fallback: false,
+            raw_hit: false,
+            _model: None,
+        });
+    }
+    use pm_render_contract::gpu_budget::GpuBudgetCoordinator;
+    let gpu = &runtime.gpu;
+    for attempt in 0..=1 {
+        let generation = gpu.device_generation();
+        let result = process_once(session, frame, stage, running, runtime, generation);
+        let lost = !runtime.cpu && (gpu.device_generation() != generation
+            || result.as_ref().is_err_and(|err| pm_ai::session::is_cuda_device_loss_message(&format!("{err:#}"))));
+        if !lost {
+            return result;
+        }
+        // Release the model mutex, slot lease and transfer/workspace before eviction.
+        let error = result.err();
+        if gpu.device_generation() == generation {
+            gpu.device_lost();
+        }
+        let evicted = session.retouch_pool.unload_stale_device_generation(gpu);
+        // Another worker can advance the generation while this request is cancelled.
+        // Drain stale slots but never report the cancellation as a terminal GPU fault.
+        let reason = match error {
+            Some(err) if err.is::<crate::SdkCancellation>() => return Err(err),
+            Some(err) => format!("{err:#}"),
+            None => "GPU generation changed during retouch".into(),
+        };
+        session.cancel.check()?;
+        let event = if attempt == 0 { "device_loss_recovery" } else { "device_loss_terminal" };
+        pm_ai::portrait_trace::event(event, || serde_json::json!({
+            "model": stage.spec.preset.key(), "phase": "retouch", "attempt": attempt + 1,
+            "old_generation": generation, "new_generation": gpu.device_generation(),
+            "evicted_stale_slots": evicted, "reason": reason,
+        }));
+        session.cancel.check()?;
+        if attempt == 1 {
+            bail!("device_loss_terminal: {}: {reason}", stage.spec.preset.key());
+        }
+    }
+    unreachable!()
+}
+
+fn process_once(
+    session: &mut Session,
+    frame: &FrameExchange<'_>,
+    stage: &StageExchange,
+    running: &mut RunningInput,
+    runtime: &ModelRuntime,
+    generation: u64,
 ) -> Result<ProcessedStage> {
     let raw = StageCache::new(session).raw_wrinkle_prefix(frame, stage);
     let raw_hit = raw.is_some_and(|(_, hit)| hit);
@@ -44,6 +156,8 @@ pub(super) fn process_stage(
     });
     let started = Instant::now();
     let cache_before = session.cache_hub.request_cache_timings();
+    let arena_before = loaded.as_deref().and_then(Option::as_ref)
+        .and_then(RetouchEndpointModel::cuda_arena_stats);
     let inference_before = loaded
         .as_ref()
         .and_then(|g| g.as_ref())
@@ -55,7 +169,18 @@ pub(super) fn process_stage(
                 "retouch.roiStage",
                 "backend.total",
                 || {
-                    process_roi(
+                    // Do not retain a head's worth of 512px flyaway tiles in the
+                    // face crop cache, including on error or cancellation.
+                    let view = frame.request.view;
+                    let saved_hd = if stage.spec.id == StageId::Qsf
+                        && matches!(view, View::Preview | View::Comparison)
+                    {
+                        session.retouch.cache_mut(view)
+                            .map(|cache| std::mem::take(&mut cache.native_hd_roi_inputs))
+                    } else {
+                        None
+                    };
+                    let result = process_roi(
                         session,
                         frame,
                         stage,
@@ -64,7 +189,13 @@ pub(super) fn process_stage(
                         output_services.as_ref(),
                         raw.map(|(prefix, _)| prefix),
                         runtime,
-                    )
+                    );
+                    if let Some(previous) = saved_hd {
+                        if let Some(cache) = session.retouch.cache_mut(view) {
+                            cache.native_hd_roi_inputs = previous;
+                        }
+                    }
+                    result
                 },
             )?;
             (data, Some(deltas))
@@ -98,6 +229,16 @@ pub(super) fn process_stage(
     } else {
         0.0
     };
+    if let (Some(acquired), Some(model)) = (acquired.as_ref(), loaded.as_deref().and_then(Option::as_ref)) {
+        if ort_ms > 0.0 {
+            // ORT is loaded lazily by the adapter. Revalidate the release after the
+            // first actual load as well as around construction of the pool slot.
+            let dir = frame.request.dir.context("retouch models directory unavailable")?;
+            pm_ai::model_paths::ModelCatalogSnapshot::capture_runtime()?
+                .verified_retouch_binding(dir, model.preset().key()).map_err(anyhow::Error::msg)?;
+            runtime.calibrate(generation, &acquired.key, model, arena_before);
+        }
+    }
     let cache_after = session.cache_hub.request_cache_timings();
     let cache_ms = (cache_after.key_build_ms - cache_before.key_build_ms)
         + (cache_after.restore_ms - cache_before.restore_ms)
@@ -136,25 +277,15 @@ pub(super) fn process_stage(
     })
 }
 
-/// Face ROI stages whose fine specular/pore fidelity benefits from native full-res L1 crops
-/// when `cache.base` is a downscaled preview canvas (`PREVIEW_EDGE`).
-#[inline]
-fn supports_native_hd_roi(stage_id: StageId) -> bool {
-    matches!(
-        stage_id,
-        StageId::Blemish | StageId::BlemishMultiHead | StageId::Quzhi | StageId::Qyg
-    )
-}
-
 /// Populate native full-resolution L1 RGB crops into `cache.native_hd_roi_inputs` for
-/// super-resolved face ROI stages (`Blemish` 1024px, `Quzhi` 768px, `Qyg` 512px, `BlemishMultiHead` 512px)
+/// face and hair patches smaller than their model input
 /// when `cache.base` is a downscaled preview canvas (`PREVIEW_EDGE`).
 fn populate_native_hd_roi_inputs(
     session: &mut Session,
     frame: &FrameExchange<'_>,
     stage: &StageExchange,
 ) -> Result<()> {
-    if !supports_native_hd_roi(stage.spec.id)
+    if !stage.spec.id.supports_native_hd_roi()
         || !matches!(frame.request.view, View::Preview | View::Comparison)
     {
         return Ok(());

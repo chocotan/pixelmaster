@@ -196,7 +196,7 @@
   }
 
   bindCopy(document.getElementById("copy-code-btn"), () => codeSnippets[currentCodeTab] || "");
-  bindCopy(document.getElementById("copy-hf-btn"), () => "hf download chocotan2026/pixelmaster --local-dir .");
+  bindCopy(document.getElementById("copy-build-btn"), () => "cargo run --release --locked");
 
   /* ── OS Detection & Live Latest GitHub Release Sync ───── */
   function detectPlatform() {
@@ -223,37 +223,21 @@
       });
       if (!res.ok) return;
       const data = await res.json();
+      const asset = data.assets?.find((a) => a.name === `PixelMaster-${data.tag_name}-linux-x64.tar.gz`);
+      if (!asset) return;
       const tag = data.tag_name || defaultVersion;
       const navTag = document.getElementById("nav-version-tag");
       const heroPill = document.getElementById("hero-version-pill");
       if (navTag) navTag.textContent = tag;
       if (heroPill) heroPill.textContent = tag;
 
-      const assets = Array.isArray(data.assets) ? data.assets : [];
-      const findUrl = (predicate) => {
-        const hit = assets.find((a) => predicate(a.name.toLowerCase()));
-        return hit ? hit.browser_download_url : null;
-      };
-
-      const map = {
-        "linux-appimage": findUrl((n) => n.endsWith(".appimage")),
-        "linux-deb": findUrl((n) => n.endsWith(".deb")),
-        "linux-cli": findUrl((n) => n.includes("cli") && n.includes("linux")),
-        "mac-arm64": findUrl((n) => n.includes("macos-arm64") && n.endsWith(".dmg")),
-        "mac-x64": findUrl((n) => n.includes("macos-x64") && n.endsWith(".dmg")),
-        "mac-cli": findUrl((n) => n.includes("cli") && n.includes("macos")),
-        "win-exe": findUrl((n) => n.includes("windows") && n.endsWith(".exe")),
-        "win-zip": findUrl((n) => !n.includes("cli") && n.includes("windows") && n.endsWith(".zip")),
-        "win-cli": findUrl((n) => n.includes("cli") && n.includes("windows")),
-      };
-
-      Object.entries(map).forEach(([key, url]) => {
-        if (!url) return;
-        const a = document.querySelector(`a[data-asset="${key}"]`);
-        if (a) a.href = url;
-      });
+      const link = document.querySelector('[data-asset="linux-native"]');
+      if (link) {
+        link.href = asset.browser_download_url;
+        link.textContent = `Linux x64 · ${tag} (.tar.gz)`;
+      }
     } catch {
-      // Offline or GitHub API rate-limited: fallback static v0.1.2 URLs already in HTML
+      // Keep the Releases link when GitHub is unavailable.
     }
   }
 

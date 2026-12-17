@@ -26,6 +26,37 @@ impl WgpuBackend {
         canvas_override: Option<[u32; 2]>,
         params: &AdjustParams,
     ) -> Result<Frame> {
+        self.geometry_inputs(region,requested_size,canvas_override,params,|state,packed,records,local_color,portrait| {
+        let frame = self.engine.render_adjusted_roi_rgba_with_portrait(
+            packed,
+            &state.sidecars,
+            records,
+            local_color,
+            portrait,
+            region,
+        )?;
+        Ok(Frame {
+            rgba: frame.rgba,
+            width: frame.width,
+            height: frame.height,
+            gpu_ms: frame.elapsed_ms,
+            mip: frame.mip,
+        })
+        })
+    }
+    pub(super) fn render_geometry_display(&self, target: &wgpu::Texture, params: &AdjustParams,
+        tile: Option<([u32; 2], [u32; 4])>) -> Result<()> {
+        let canvas = tile.map(|(size, _)| size);
+        let region = tile.map(|(_, rect)| rect);
+        self.geometry_inputs(region,Some([target.width(),target.height()]),canvas,params,|state,packed,records,local_color,portrait| {
+            self.engine.render_adjusted_to_texture(packed,&state.sidecars,records,local_color,portrait,region,target)
+        })
+    }
+    fn geometry_inputs<T>(&self, region: Option<[u32; 4]>, requested_size: Option<[u32; 2]>,
+        canvas_override: Option<[u32; 2]>, params: &AdjustParams,
+        draw:impl FnOnce(&BackendState,&pm_gpu_engine::uniforms::RenderParams,&[pm_gpu_engine::uniforms::local::LocalControlRecord],
+            &pm_gpu_engine::uniforms::local_color::LocalColorSidecars,&pm_gpu_engine::uniforms::portrait::PortraitParams)->Result<T>,
+    )->Result<T>{
         let state = self.state()?;
         let source = state.source.context("no wgpu source loaded")?;
         let source_params=state.source_params(params)?;
@@ -86,20 +117,6 @@ impl WgpuBackend {
         }
         self.engine.set_repair_strength(wgpu_params::repair_strength(params)?)?;
         let portrait = wgpu_params::portrait::pack(params)?;
-        let frame = self.engine.render_adjusted_roi_rgba_with_portrait(
-            &packed,
-            &state.sidecars,
-            &records,
-            &local_color,
-            &portrait,
-            region,
-        )?;
-        Ok(Frame {
-            rgba: frame.rgba,
-            width: frame.width,
-            height: frame.height,
-            gpu_ms: frame.elapsed_ms,
-            mip: frame.mip,
-        })
+        draw(&state,&packed,&records,&local_color,&portrait)
     }
 }

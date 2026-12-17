@@ -1,5 +1,9 @@
 node_modules/
 /build/
+/dist/
+/target/
+*.pmn
+*.pmp
 rust/target/
 rust/build/
 *.log

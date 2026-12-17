@@ -29,27 +29,7 @@ fn format_uuid(bytes: [u8; 16]) -> Option<String> {
 }
 
 pub(crate) fn adapter_uuid(adapter: &wgpu::Adapter) -> Option<String> {
-    #[cfg(windows)]
-    if adapter.get_info().backend == wgpu::Backend::Dx12 {
-        // DXGI and CUDA share an adapter LUID, not enumeration order. wgpu uses node 0.
-        let luid = unsafe {
-            adapter.as_hal::<wgpu::hal::api::Dx12, _, _>(|hal| {
-                let desc = hal?.raw_adapter().GetDesc2().ok()?;
-                (desc.VendorId == 0x10de).then_some(desc.AdapterLuid)
-            })
-        }?;
-        let luid = (luid.HighPart as u64) << 32 | u64::from(luid.LowPart);
-        if luid == 0
-            || std::env::var("PM_AI_CPU").as_deref() == Ok("1")
-            || std::env::var("CUDA_VISIBLE_DEVICES").is_ok_and(|v| matches!(v.trim(), "" | "-1"))
-        {
-            return None;
-        }
-        let mut matches = cuda_devices().ok()?.into_iter().filter(|d| d.luid == Some(luid));
-        let device = matches.next()?;
-        return matches.next().is_none().then_some(device.uuid);
-    }
-    #[cfg(any(target_os = "linux", windows))]
+    #[cfg(target_os = "linux")]
     // SAFETY: query only the selected adapter's physical device, inside its HAL borrow.
     unsafe {
         adapter.as_hal::<wgpu::hal::api::Vulkan, _, _>(|hal| {
@@ -76,7 +56,7 @@ pub(crate) fn adapter_uuid(adapter: &wgpu::Adapter) -> Option<String> {
             format_uuid(id.device_uuid)
         })
     }
-    #[cfg(not(any(target_os = "linux", windows)))]
+    #[cfg(not(target_os = "linux"))]
     {
         let _ = adapter;
         None
@@ -85,40 +65,42 @@ pub(crate) fn adapter_uuid(adapter: &wgpu::Adapter) -> Option<String> {
 
 /// CUDA's own visible device list already applies CVD and CUDA_DEVICE_ORDER.
 /// No NVML/nvidia-smi ordinal is substituted for a CUDA ordinal.
-#[cfg(any(target_os = "linux", windows))]
+#[cfg(target_os = "linux")]
 pub fn cuda_visible_uuids() -> Result<Vec<String>> {
-    Ok(cuda_devices()?.into_iter().map(|d| d.uuid).collect())
-}
-
-#[cfg(any(target_os = "linux", windows))]
-struct CudaDevice {
-    uuid: String,
-    #[cfg(windows)]
-    luid: Option<u64>,
-}
-
-#[cfg(any(target_os = "linux", windows))]
-fn cuda_devices() -> Result<Vec<CudaDevice>> {
-    use std::ffi::c_int;
-    // SAFETY: CUDAAPI uses the system ABI; all symbols are borrowed until enumeration ends.
+    use std::ffi::{c_int, c_void};
+    struct Library(*mut c_void);
+    impl Drop for Library {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                unsafe { libc::dlclose(self.0); }
+            }
+        }
+    }
     unsafe {
-        #[cfg(target_os = "linux")]
-        let library = {
-            use libloading::os::unix::{Library, RTLD_LOCAL, RTLD_NOW};
-            Library::open(Some("libcuda.so.1"), RTLD_NOW | RTLD_LOCAL)
-                .context("CUDA driver unavailable for physical UUID verification")?
+        let library = Library(libc::dlopen(
+            c"libcuda.so.1".as_ptr(),
+            libc::RTLD_NOW | libc::RTLD_LOCAL,
+        ));
+        ensure!(
+            !library.0.is_null(),
+            "CUDA driver unavailable for physical UUID verification"
+        );
+        let symbol = |name: &std::ffi::CStr| -> Result<*mut c_void> {
+            let value = libc::dlsym(library.0, name.as_ptr());
+            ensure!(
+                !value.is_null(),
+                "CUDA identity symbol unavailable: {}",
+                name.to_string_lossy()
+            );
+            Ok(value)
         };
-        #[cfg(windows)]
-        let library = {
-            use libloading::os::windows::{Library, LOAD_LIBRARY_SEARCH_SYSTEM32};
-            Library::load_with_flags("nvcuda.dll", LOAD_LIBRARY_SEARCH_SYSTEM32)?
-        };
-        let init = library.get::<unsafe extern "system" fn(u32) -> c_int>(b"cuInit")?;
-        let count = library.get::<unsafe extern "system" fn(*mut c_int) -> c_int>(b"cuDeviceGetCount")?;
-        let get = library.get::<unsafe extern "system" fn(*mut c_int, c_int) -> c_int>(b"cuDeviceGet")?;
-        let uuid = library.get::<unsafe extern "system" fn(*mut [u8; 16], c_int) -> c_int>(b"cuDeviceGetUuid_v2")?;
-        #[cfg(windows)]
-        let luid = library.get::<unsafe extern "system" fn(*mut u64, *mut u32, c_int) -> c_int>(b"cuDeviceGetLuid")?;
+        let init: unsafe extern "C" fn(u32) -> c_int = std::mem::transmute(symbol(c"cuInit")?);
+        let count: unsafe extern "C" fn(*mut c_int) -> c_int =
+            std::mem::transmute(symbol(c"cuDeviceGetCount")?);
+        let get: unsafe extern "C" fn(*mut c_int, c_int) -> c_int =
+            std::mem::transmute(symbol(c"cuDeviceGet")?);
+        let uuid: unsafe extern "C" fn(*mut [u8; 16], c_int) -> c_int =
+            std::mem::transmute(symbol(c"cuDeviceGetUuid_v2")?);
         ensure!(init(0) == 0, "CUDA identity initialization failed");
         let mut devices = 0;
         ensure!(
@@ -133,14 +115,7 @@ fn cuda_devices() -> Result<Vec<CudaDevice>> {
                     get(&mut device, ordinal) == 0 && uuid(&mut bytes, device) == 0,
                     "CUDA visible physical UUID unavailable"
                 );
-                Ok(CudaDevice {
-                    uuid: format_uuid(bytes).context("CUDA returned an invalid physical UUID")?,
-                    #[cfg(windows)]
-                    luid: {
-                        let (mut id, mut mask) = (0, 0);
-                        (luid(&mut id, &mut mask, device) == 0 && mask == 1).then_some(id)
-                    },
-                })
+                format_uuid(bytes).context("CUDA returned an invalid physical UUID")
             })
             .collect()
     }

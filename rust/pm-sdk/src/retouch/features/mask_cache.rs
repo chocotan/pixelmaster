@@ -92,12 +92,14 @@ pub(super) fn resized_source_for_stage(
     rect: [u32; 4],
     edge: usize,
 ) -> Result<Arc<SourceRgb>> {
+    // Hyq and Qyd share the 512px head rect with Qyg. A crop left by a
+    // previous render must not change which source these models sample.
+    let hd = StageId::from_index(stage)
+        .filter(|id| id.supports_native_hd_roi())
+        .and_then(|_| cache.native_hd_roi_inputs.get(&(rect, edge)));
     if let Some(full_rgb) = running_rgb {
         let full_w = cache.base.width as usize;
-        if let (Some(hd_base), Some(base_rgb)) = (
-            cache.native_hd_roi_inputs.get(&(rect, edge)),
-            cache.base_rgb_f32.as_deref(),
-        ) {
+        if let (Some(hd_base), Some(base_rgb)) = (hd, cache.base_rgb_f32.as_deref()) {
             return Ok(Arc::new(compose_hd_running_roi(
                 cache, stage, strengths, full_rgb, base_rgb, full_w, hd_base, rect, edge,
             )?));
@@ -106,7 +108,7 @@ pub(super) fn resized_source_for_stage(
     }
     let has_dep = has_active_earlier_dep(stage, strengths);
     if !has_dep {
-        if let Some(hd) = cache.native_hd_roi_inputs.get(&(rect, edge)) {
+        if let Some(hd) = hd {
             return Ok(hd.clone());
         }
         if let Some(cached) = cache.roi_inputs.get(&(rect, edge)) {

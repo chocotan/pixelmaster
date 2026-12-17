@@ -121,18 +121,23 @@ fn local_curve(value:f32,record:u32,channel:u32)->f32 {
 fn local_apply(base:vec3f,xy:vec2i)->vec3f {
     if lp.config.x==0u{return base;}
     let uv=textureLoad(guide_coordinates,xy,0).rg;var delta=vec3f(0.);var weight=0.;
+    if any(uv<vec2f(0.)) || any(uv>vec2f(1.)) {return base;}
     for(var dense=0u;dense<lp.config.x;dense++){
-        let offset=lp.config.z+dense*4u;let mask=local_data[offset];let semantic=local_data[offset+1u];let record=local_data[offset+2u];
+        let offset=lp.config.z+dense*4u;
+        if local_data[offset+3u]==0u {continue;}
+        let mask=local_data[offset];let semantic=local_data[offset+1u];let record=local_data[offset+2u];
         var coverage=0.;
         if mask==1u {for(var person=0u;person<4u;person++){coverage=max(coverage,local_mask(uv,person*17u+semantic,false));}}
         else if mask==2u && semantic==0u{coverage=local_mask(uv,11u,false);}
         else if mask>=3u && mask<=6u{coverage=local_mask(uv,(mask-3u)*17u+semantic,false);}
         else if mask>=7u && mask<=14u && semantic==0u{coverage=local_mask(uv,mask-7u,true);}
+        if coverage<=0. {continue;}
         let master=vec3f(local_curve(base.r,record,0u),local_curve(base.g,record,0u),local_curve(base.b,record,0u));
         let rgb=vec3f(local_curve(master.r,record,1u),local_curve(master.g,record,2u),local_curve(master.b,record,3u));
         let adjusted=display_hsl(rgb,record,true);
         weight+=coverage;delta+=coverage*(adjusted-base);
     }
+    if weight==0. {return base;}
     return clamp(base+delta/max(1.,weight),vec3f(0.),vec3f(1.));
 }
 fn native(v: vec3f) -> vec3f {

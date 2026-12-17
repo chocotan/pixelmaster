@@ -60,6 +60,33 @@ struct PendingBatchRoi {
     mask_ref: Arc<CachedRoiMask>,
 }
 
+/// Keep the solid halo used during training. Only attenuate the HD correction
+/// inside the main hair mass, before overlap normalization and caching.
+fn protect_hd_hair_core(
+    context: &Context,
+    roi: Roi,
+    [l, t, r, b]: [u32; 4],
+    edge: usize,
+    delta: &mut [f32],
+) {
+    let sx = (r - l) as f64 / edge as f64;
+    let sy = (b - t) as f64 / edge as f64;
+    delta.par_chunks_exact_mut(edge * 3).enumerate().for_each(|(y, row)| {
+        let py = (t + context.origin[1]) as f64 + (y as f64 + 0.5) * sy - 0.5;
+        for (x, rgb) in row.chunks_exact_mut(3).enumerate() {
+            if rgb.iter().all(|&d| d == 0.0) {
+                continue;
+            }
+            let px = (l + context.origin[0]) as f64 + (x as f64 + 0.5) * sx - 0.5;
+            let hair = context.mask(px, py, roi.slot, roi.semantic);
+            let keep = crate::retouch::dsp::smoothstep(0.80, 0.25, hair);
+            for channel in rgb {
+                *channel *= keep;
+            }
+        }
+    });
+}
+
 #[allow(clippy::too_many_arguments)]
 fn finalize_roi_entry_512(
     cache: &Cache,
@@ -93,6 +120,9 @@ fn finalize_roi_entry_512(
             cached_mask.mask_512.pixels(),
             &mut delta_512,
         );
+        if stage_id == StageId::Qsf && cache.native_hd_roi_inputs.contains_key(&(rect, edge)) {
+            protect_hd_hair_core(context, roi, rect, edge, &mut delta_512);
+        }
         context
             .check_projection()
             .with_context(|| format!("局部特征 {} 不适用于当前几何", stage_id.component_id()))?;
@@ -158,8 +188,9 @@ fn flush_roi_batch_512(
             && services.model.actual_model_sha256 != [0; 32]
     }) {
         let actual_sha = m.actual_model_sha256()?;
-        if actual_sha == services.model.actual_model_sha256
-            && m.execution_provider()
+        anyhow::ensure!(actual_sha == services.model.actual_model_sha256,
+            "pinned retouch model changed before inference");
+        if m.execution_provider()
                 .is_none_or(|ep| ep.label().eq_ignore_ascii_case(services.model.ep))
         {
             let context = cache
@@ -295,7 +326,14 @@ pub(super) fn collect_or_compute_rois_512(
     cancel: &CancellationToken,
 ) -> Result<Vec<ComputedRoi512>> {
     let mut out = Vec::with_capacity(rois.len());
-    let mut batch: Vec<PendingBatchRoi> = Vec::with_capacity(MAX_ROI_INFER_BATCH);
+    // The GPU coordinator reserves one ROI's transfer and workspace at a time.
+    // A larger batch cannot reuse that calibration or charge its bytes to one ROI.
+    let limit = if model.as_deref().is_some_and(RetouchEndpointModel::prefers_cuda) {
+        1
+    } else {
+        MAX_ROI_INFER_BATCH
+    };
+    let mut batch: Vec<PendingBatchRoi> = Vec::with_capacity(limit);
 
     for (roi_idx, roi) in rois.iter().copied().enumerate() {
         if completed.iter().any(|entry| entry.roi_idx == roi_idx) {
@@ -401,7 +439,7 @@ pub(super) fn collect_or_compute_rois_512(
             input,
             mask_ref: cached_mask,
         });
-        if batch.len() >= MAX_ROI_INFER_BATCH {
+        if batch.len() >= limit {
             let mut flush = || flush_roi_batch_512(
                 model.as_deref_mut(),
                 outputs,

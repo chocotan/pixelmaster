@@ -3,10 +3,14 @@
 //!   - #68d Eye Catchlight Overlay (12 procedural studio catchlights Screen-blended inside `LocalToneSemantic::Iris`)
 //!   - #37c Skin Tone Eyedropper Target Color & 64×64 ROI `>0.3` skin-mask color sampler
 
+use crate::masks::{sample_bank_bilinear, semantic_bank};
 use pm_ai::analyzer::PhotoAnalysis;
-use pm_ai::body_parser::{LocalToneSemantic, LOCAL_TONE_PERSON_SLOTS, LOCAL_TONE_SEMANTICS};
+use pm_ai::body_parser::LocalToneSemantic;
 use pm_engine::AdjustParams;
 
+#[cfg(test)]
+use pm_ai::body_parser::{LOCAL_TONE_PERSON_SLOTS, LOCAL_TONE_SEMANTICS};
+#[cfg(test)]
 const BANK_STRIDE: usize = LOCAL_TONE_PERSON_SLOTS * LOCAL_TONE_SEMANTICS;
 
 /// 13 calibrated hair color targets (linear-friendly sRGB triplets + luminance bias):
@@ -87,48 +91,6 @@ pub fn has_active_overlays(params: &AdjustParams) -> bool {
         || (params.makeup_blush_color.round() >= 1.0 && params.makeup_blush_amount > 0.1)
         || (params.makeup_contact_preset.round() >= 1.0 && params.makeup_contact_amount > 0.1)
         || (params.makeup_theme.round() >= 1.0 && params.makeup_theme_amount > 0.1)
-}
-
-#[inline]
-fn sample_bank_bilinear(
-    bank: &[u8],
-    pw: usize,
-    ph: usize,
-    u: f32,
-    v: f32,
-    sem: usize,
-    selected_slot: Option<usize>,
-) -> f32 {
-    let fx = (u * pw as f32 - 0.5).clamp(0.0, (pw - 1) as f32);
-    let fy = (v * ph as f32 - 0.5).clamp(0.0, (ph - 1) as f32);
-    let x0 = fx.floor() as usize;
-    let y0 = fy.floor() as usize;
-    let x1 = (x0 + 1).min(pw - 1);
-    let y1 = (y0 + 1).min(ph - 1);
-    let tx = fx - x0 as f32;
-    let ty = fy - y0 as f32;
-
-    let read = |x: usize, y: usize| -> f32 {
-        let base = (y * pw + x) * BANK_STRIDE;
-        let mut mv = 0u8;
-        match selected_slot {
-            Some(slot) => {
-                mv = bank[base + slot * LOCAL_TONE_SEMANTICS + sem];
-            }
-            None => {
-                for slot in 0..LOCAL_TONE_PERSON_SLOTS {
-                    mv = mv.max(bank[base + slot * LOCAL_TONE_SEMANTICS + sem]);
-                }
-            }
-        }
-        mv as f32 / 255.0
-    };
-
-    let c00 = read(x0, y0);
-    let c10 = read(x1, y0);
-    let c01 = read(x0, y1);
-    let c11 = read(x1, y1);
-    (c00 * (1.0 - tx) + c10 * tx) * (1.0 - ty) + (c01 * (1.0 - tx) + c11 * tx) * ty
 }
 
 #[inline]
@@ -246,24 +208,19 @@ pub fn apply_frame_overlays(
     let Some(analysis) = analysis else {
         return Ok(());
     };
-    let Some(bank) = analysis.local_tone_bank.as_deref() else {
+    let Some(bank) = semantic_bank(analysis) else {
         return Ok(());
     };
     let pw = analysis.proxy_width as usize;
     let ph = analysis.proxy_height as usize;
-    if pw == 0 || ph == 0 || bank.len() != pw * ph * BANK_STRIDE {
-        return Ok(());
-    }
     let fw = frame_w as usize;
     let fh = frame_h as usize;
     if fw == 0 || fh == 0 || rgba.len() < fw * fh * 4 {
         return Ok(());
     }
     let selected_slot = if params.active_face >= 0.0 {
-        analysis
-            .slot_faces
-            .iter()
-            .position(|face| *face == params.active_face as i32)
+        // Legacy frame overlays use the aggregate bank for an unmapped face index.
+        analysis.slot_faces.iter().position(|&face| face == params.active_face as i32)
     } else {
         None
     };
@@ -276,9 +233,8 @@ pub fn apply_frame_overlays(
     let oy_f = origin_y as f32;
     let mapper = crate::masks::OutputToSourceMapper::new(analysis, params)?;
     let active_mapper = (!mapper.is_identity()).then_some(&mapper);
-    let map_uv = |u: f32, v: f32| -> (f32, f32) {
-        active_mapper.map_or((u, v), |m| m.map_output_norm(u, v))
-    };
+    let pixel_u = |x: usize| (ox_f + (x as f32 + 0.5) * (reg_wf / fw as f32)) / full_wf;
+    let pixel_v = |y: usize| (oy_f + (y as f32 + 0.5) * (reg_hf / fh as f32)) / full_hf;
 
     // 1. #76b Hair Color Selection (13 curated shades, luminance-preserving Lab/RGB chroma shift)
     let hair_id = params.hair_color_preset.round() as i32;
@@ -293,13 +249,9 @@ pub fn apply_frame_overlays(
             .par_chunks_exact_mut(row_bytes)
             .enumerate()
             .for_each(|(y, row)| {
-                let v_out = (oy_f + (y as f32 + 0.5) * reg_hf / fh as f32) / full_hf;
+                let v_out = pixel_v(y);
                 for x in 0..fw {
-                    let u_out = (ox_f + (x as f32 + 0.5) * reg_wf / fw as f32) / full_wf;
-                    let (u, v) = map_uv(u_out, v_out);
-                    if !(0.0..=1.0).contains(&u) || !(0.0..=1.0).contains(&v) {
-                        continue;
-                    }
+                    let Some((u, v)) = mapper.map_display_norm(pixel_u(x), v_out, None) else { continue; };
                     let m = sample_bank_bilinear(bank, pw, ph, u, v, sem_hair, selected_slot);
                     if m <= 0.01 {
                         continue;
@@ -344,13 +296,9 @@ pub fn apply_frame_overlays(
             .par_chunks_exact_mut(row_bytes)
             .enumerate()
             .for_each(|(y, row)| {
-                let v_out = (oy_f + (y as f32 + 0.5) * reg_hf / fh as f32) / full_hf;
+                let v_out = pixel_v(y);
                 for x in 0..fw {
-                    let u_out = (ox_f + (x as f32 + 0.5) * reg_wf / fw as f32) / full_wf;
-                    let (u, v) = map_uv(u_out, v_out);
-                    if !(0.0..=1.0).contains(&u) || !(0.0..=1.0).contains(&v) {
-                        continue;
-                    }
+                    let Some((u, v)) = mapper.map_display_norm(pixel_u(x), v_out, None) else { continue; };
                     let m = sample_bank_bilinear(bank, pw, ph, u, v, sem_face, selected_slot)
                         .max(sample_bank_bilinear(bank, pw, ph, u, v, sem_body, selected_slot))
                         .max(sample_bank_bilinear(bank, pw, ph, u, v, sem_neck, selected_slot));
@@ -436,13 +384,9 @@ pub fn apply_frame_overlays(
                     continue;
                 }
                 for y in fy0..fy1 {
-                    let v_out = (oy_f + (y as f32 + 0.5) * reg_hf / fh as f32) / full_hf;
+                    let v_out = pixel_v(y);
                     for x in fx0..fx1 {
-                        let u_out = (ox_f + (x as f32 + 0.5) * reg_wf / fw as f32) / full_wf;
-                        let (u, v) = map_uv(u_out, v_out);
-                        if !(0.0..=1.0).contains(&u) || !(0.0..=1.0).contains(&v) {
-                            continue;
-                        }
+                        let Some((u, v)) = mapper.map_display_norm(pixel_u(x), v_out, None) else { continue; };
                         let iris_m = sample_bank_bilinear(bank, pw, ph, u, v, sem_iris, selected_slot);
                         if iris_m <= 0.02 {
                             continue;
@@ -561,16 +505,12 @@ pub fn apply_frame_overlays(
         let multi_box = mouth_boxes.len() > 1 && selected_any_face && all_have_mouth;
         for (bx0, bx1, by0, by1) in scan_boxes {
             for y in by0..by1 {
-                let v_out = (oy_f + (y as f32 + 0.5) * reg_hf / fh as f32) / full_hf;
+                let v_out = pixel_v(y);
                 for x in bx0..bx1 {
                     if multi_box && !mouth_boxes.iter().any(|&(fx0, fx1, fy0, fy1)| x >= fx0 && x < fx1 && y >= fy0 && y < fy1) {
                         continue;
                     }
-                    let u_out = (ox_f + (x as f32 + 0.5) * reg_wf / fw as f32) / full_wf;
-                    let (u, v) = map_uv(u_out, v_out);
-                    if !(0.0..=1.0).contains(&u) || !(0.0..=1.0).contains(&v) {
-                        continue;
-                    }
+                    let Some((u, v)) = mapper.map_display_norm(pixel_u(x), v_out, None) else { continue; };
                     let lm = sample_bank_bilinear(bank, pw, ph, u, v, sem_lips, selected_slot);
                     if lm <= 0.02 {
                         continue;
@@ -656,13 +596,9 @@ pub fn apply_frame_overlays(
                     .ceil()
                     .min(fh as f32) as usize;
                 for y in fy0..fy1 {
-                    let v_out = (oy_f + (y as f32 + 0.5) * reg_hf / fh as f32) / full_hf;
+                    let v_out = pixel_v(y);
                     for x in fx0..fx1 {
-                        let u_out = (ox_f + (x as f32 + 0.5) * reg_wf / fw as f32) / full_wf;
-                        let (u, v) = map_uv(u_out, v_out);
-                        if !(0.0..=1.0).contains(&u) || !(0.0..=1.0).contains(&v) {
-                            continue;
-                        }
+                        let Some((u, v)) = mapper.map_display_norm(pixel_u(x), v_out, None) else { continue; };
                         let ny = (v - c_uv[1]) / ry_v.max(1e-5);
                         let nx = (u - c_uv[0]) / rx_u.max(1e-5);
                         let d2 = nx * nx + ny * ny;
@@ -741,13 +677,9 @@ pub fn apply_frame_overlays(
                     .ceil()
                     .min(fh as f32) as usize;
                 for y in fy0..fy1 {
-                    let v_out = (oy_f + (y as f32 + 0.5) * reg_hf / fh as f32) / full_hf;
+                    let v_out = pixel_v(y);
                     for x in fx0..fx1 {
-                        let u_out = (ox_f + (x as f32 + 0.5) * reg_wf / fw as f32) / full_wf;
-                        let (u, v) = map_uv(u_out, v_out);
-                        if !(0.0..=1.0).contains(&u) || !(0.0..=1.0).contains(&v) {
-                            continue;
-                        }
+                        let Some((u, v)) = mapper.map_display_norm(pixel_u(x), v_out, None) else { continue; };
                         let im = sample_bank_bilinear(bank, pw, ph, u, v, sem_iris, selected_slot);
                         if im <= 0.02 {
                             continue;
@@ -836,12 +768,9 @@ pub fn sample_skin_color_64_roi(
     norm_y: f32,
     analysis: &PhotoAnalysis,
 ) -> Option<[u8; 3]> {
-    let bank = analysis.local_tone_bank.as_deref()?;
+    let bank = semantic_bank(analysis)?;
     let pw = analysis.proxy_width as usize;
     let ph = analysis.proxy_height as usize;
-    if pw == 0 || ph == 0 || bank.len() != pw * ph * BANK_STRIDE {
-        return None;
-    }
     let fw = frame_w as usize;
     let fh = frame_h as usize;
     if fw == 0 || fh == 0 || rgba.len() < fw * fh * 4 {

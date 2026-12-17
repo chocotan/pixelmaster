@@ -17,6 +17,14 @@ pub(super) struct StageCache<'a> {
     session: &'a mut Session,
 }
 
+// Native-size inputs already retain the strand frequencies the network sees.
+// Only reconstruct detail lost by reducing a large image to the working canvas.
+fn needs_flyaway_guide(frame: &FrameExchange<'_>, stage: &StageExchange) -> bool {
+    stage.spec.id == StageId::Qsf
+        && matches!(frame.request.view, View::Preview | View::Comparison)
+        && frame.request.full != frame.request.canvas
+}
+
 impl<'a> StageCache<'a> {
     pub(super) fn new(session: &'a mut Session) -> Self {
         Self { session }
@@ -164,7 +172,7 @@ impl<'a> StageCache<'a> {
                 self.invalidate(frame, stage);
             }
             self.publish(
-                view,
+                frame,
                 stage,
                 stage.upstream.clone(),
                 StageData::Sparse(Vec::new()),
@@ -245,11 +253,13 @@ impl<'a> StageCache<'a> {
                 width: frame.rect.width,
                 height: frame.rect.height,
             };
-            if let Some(buf) = self.session.retouch.get_ram_tiled_stage(&ram_key) {
+            let resident = self.session.retouch.get_ram_tiled_stage(&ram_key);
+            let shared = resident.is_none();
+            if let Some(buf) = resident.or_else(|| shared::tiled(self.session, frame, stage)) {
                 self.hit();
                 self.invalidate(frame, stage);
                 self.publish(
-                    request.view,
+                    frame,
                     stage,
                     stage.upstream.clone(),
                     StageData::Full(Pixels::Memory(buf)),
@@ -260,8 +270,8 @@ impl<'a> StageCache<'a> {
                 self.session.retouch.touch_model(i);
                 self.session.diagnostics.stages.push(stage.record(
                     "Cached",
-                    "ram_tiled_hit",
-                    "ram_stage_lru",
+                    if shared { "shared_tiled_hit" } else { "ram_tiled_hit" },
+                    if shared { "exact_canonical_endpoint" } else { "ram_stage_lru" },
                     Some(stage.coverage),
                     false,
                 ));
@@ -282,7 +292,7 @@ impl<'a> StageCache<'a> {
                 self.hit();
                 self.invalidate(frame, stage);
                 self.publish(
-                    request.view,
+                    frame,
                     stage,
                     stage.upstream.clone(),
                     StageData::Full(pixels),
@@ -352,7 +362,7 @@ impl<'a> StageCache<'a> {
         };
         self.session.cancel.check()?;
         self.publish(
-            frame.request.view,
+            frame,
             stage,
             stage.upstream.clone(),
             data,
@@ -424,7 +434,7 @@ impl<'a> StageCache<'a> {
         view: View,
         key: &FeatureDeltaKey,
     ) -> Result<Option<Vec<features::CachedFeatureDelta512>>> {
-        let mut hit = self.session.retouch.feature_delta_cache.get(key).cloned();
+        let mut hit = self.session.retouch.feature_delta_cache.get(key).map(|d| d.as_ref().clone());
         if let Some(entries) = &hit {
             if !self.feature_material_covers(view, key.stage, entries)? {
                 hit = None;
@@ -456,6 +466,13 @@ impl<'a> StageCache<'a> {
         );
         if let Some(hit) = self.cached_feature(request.view, &key)? {
             return Ok(Some((hit, StageQuality::Exact, "ram_delta_hit")));
+        }
+        if let Some(hit) = shared::roi(self.session, frame, stage) {
+            if self.feature_material_covers(request.view, i, &hit)? {
+                let deltas = hit.as_ref().clone();
+                self.session.retouch.insert_feature_delta(key.clone(), deltas.clone());
+                return Ok(Some((deltas, StageQuality::Exact, "shared_delta_hit")));
+            }
         }
         if request.interactive {
             if let Some((selected, hit)) = self.session.retouch.find_interactive_feature_delta(frame.geom_key, i) {
@@ -498,7 +515,8 @@ impl<'a> StageCache<'a> {
         stage: &StageExchange,
         miss_in_region: bool,
     ) -> bool {
-        !matches!(frame.request.view, View::Full)
+        // Flyaway reconstruction needs the joint, normalized canonical field.
+        !needs_flyaway_guide(frame, stage) && !matches!(frame.request.view, View::Full)
             && self
                 .session
                 .engine
@@ -526,7 +544,7 @@ impl<'a> StageCache<'a> {
 
     fn publish(
         &mut self,
-        view: View,
+        frame: &FrameExchange<'_>,
         stage: &StageExchange,
         upstream: Vec<f32>,
         data: StageData,
@@ -536,10 +554,17 @@ impl<'a> StageCache<'a> {
         let cache = self
             .session
             .retouch
-            .cache_mut(view)
+            .cache_mut(frame.request.view)
             .context("retouch cache missing during stage commit")?;
+        let mut material = Stage::with_quality(upstream, data, quality);
+        if needs_flyaway_guide(frame, stage) {
+            if let StageData::Sparse(patches) = &mut material.data {
+                material.flyaway_coverage =
+                    features::refine_flyaways(cache, patches, &self.session.cancel)?;
+            }
+        }
         stage.access.set(Some(CacheAccess::Produced));
-        cache.stages[stage.index()] = Some(Stage::with_quality(upstream, data, quality));
+        cache.stages[stage.index()] = Some(material);
         cache.composed_l2 = None;
         let key = cache.key.clone();
         self.session
@@ -580,7 +605,7 @@ impl<'a> StageCache<'a> {
             }
         }
         self.publish(
-            frame.request.view,
+            frame,
             stage,
             stage.upstream.clone(),
             output.data,

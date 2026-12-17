@@ -476,6 +476,8 @@ pub struct FaceSlimFlow {
 impl FaceSlimFlow {
     pub(crate) fn from_session(session: Session) -> Self { Self { session } }
 
+    pub(crate) fn session(&self) -> &Session { &self.session }
+
     pub fn new(model_path: &str) -> Result<Self> {
         let session = crate::session::pm_session(model_path)?;
         Ok(Self { session })
@@ -585,6 +587,8 @@ pub struct FaceSmoothFlow {
 
 impl FaceSmoothFlow {
     pub(crate) fn from_session(session: Session) -> Self { Self { session } }
+
+    pub(crate) fn session(&self) -> &Session { &self.session }
 
     pub fn new(model_path: &str) -> Result<Self> {
         let session = crate::session::pm_session(model_path)?;
@@ -710,6 +714,8 @@ pub struct BodySlimFlow {
 
 impl BodySlimFlow {
     pub(crate) fn from_session(session: Session) -> Self { Self { session } }
+
+    pub(crate) fn session(&self) -> &Session { &self.session }
 
     pub fn new(model_path: &str) -> Result<Self> {
         Ok(Self {

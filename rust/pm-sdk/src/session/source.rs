@@ -52,7 +52,16 @@ impl Session {
             engine.explicit_retry_renderer()?;
         }
         cancel.check()?;
-        let readiness = || Self::check_raw_source(&config, engine, raw_meta.is_some());
+        // Rayon workers do not inherit the export worker's thread-local catalog.
+        let catalog = raw_meta.is_some().then(ModelCatalogSnapshot::capture_runtime);
+        let readiness = || {
+            let _catalog = match &catalog {
+                Some(Ok(snapshot)) => Some(snapshot.enter()),
+                Some(Err(error)) => anyhow::bail!("{error:#}"),
+                None => None,
+            };
+            Self::check_raw_source(&config, engine, raw_meta.is_some())
+        };
         let ready = if raw_meta.is_some() && config.backend != Backend::Cpu {
             let (loaded, ready) = rayon::join(|| engine.load_source(&decoded), readiness);
             loaded?;
@@ -95,8 +104,10 @@ impl Session {
         let upload_ms = upload_started.elapsed().as_secs_f64() * 1000.0;
         let analysis_started = Instant::now();
         if restore_analysis {
-            info.ai_analysis = self.restore_cached_analysis(&path, version.sha256)?;
-            self.retouch.restore_stashed_photo(&path, version);
+            info.ai_analysis = self.restore_cached_analysis()?;
+            if info.ai_analysis.is_none() {
+                self.retouch.restore_stashed_photo(&path, version);
+            }
         }
         let analysis_restore_ms = analysis_started.elapsed().as_secs_f64() * 1000.0;
         eprintln!("[pm-sdk] open phases decode_ms={decode_ms:.2} upload_ms={upload_ms:.2} analysis_restore_ms={analysis_restore_ms:.2} total_ms={:.2} decoded_cache={from_decode_cache} analysis_cached={} analysis_deferred={}", started.elapsed().as_secs_f64() * 1000.0, info.ai_analysis.is_some(), !restore_analysis);
@@ -107,41 +118,41 @@ impl Session {
         Ok(info)
     }
 
-    fn restore_cached_analysis(&mut self, path: &Path, sha256: [u8; 32]) -> Result<Option<AnalysisSummary>> {
-        if let Some(models) = self.config.models_dir.clone() {
-            for scope in [
-                pm_ai::analyzer::AnalysisScope::Full,
-                pm_ai::analyzer::AnalysisScope::Base,
-            ] {
-                let Some(key) = self
-                    .cache_hub
-                    .analysis_cache_key_cached_for_scope(path, sha256, &models, scope)
-                else {
-                    continue;
-                };
-                let restored_analysis = self
-                    .cache_hub
-                    .store()
-                    .and_then(|s| analysis_cache::read_from_store(s, &key))
-                    .or_else(|| {
-                        self.config
-                            .cache_dir
-                            .as_ref()
-                            .and_then(|cache| analysis_cache::read_in(&key, cache))
-                    });
-                if let Some(analysis) = restored_analysis {
-                    let summary = analysis_summary(&analysis, true);
-                    match install_analysis(self, Arc::new(analysis)) {
-                        Ok(()) => {
-                            self.remember_analysis_contract_for_scope(key.modelset_digest(), scope)?;
-                            return Ok(Some(summary));
-                        }
-                        Err(error) => {
-                            self.doc.analysis = None;
-                            self.doc.analysis_scope = None;
-                            self.doc.analysis_payload_key = None;
-                            return Err(error.context("restore cached analysis sidecars"));
-                        }
+    fn restore_cached_analysis(&mut self) -> Result<Option<AnalysisSummary>> {
+        use pm_ai::analyzer::AnalysisScope;
+        if self.config.models_dir.is_none() || (self.cache_hub.store().is_none() && self.config.cache_dir.is_none()) {
+            return Ok(None);
+        }
+        // Opening a photo does not require analysis. Only probe compatible scopes;
+        // an explicit request still reports the original binding error.
+        self.cancel.check()?;
+        let Ok(catalog) = ModelCatalogSnapshot::capture() else {
+            crate::runtime::analysis_models::retire_idle_analysis_models(&self.cache_hub.gpu_coordinator());
+            return Ok(None);
+        };
+        let preferred = if catalog.validate_analysis(AnalysisScope::Full).is_ok() {
+            AnalysisScope::Full
+        } else {
+            AnalysisScope::Base
+        };
+        let job = {
+            let _guard = catalog.enter();
+            self.prepare_analysis_job_with_scope(false, preferred, Default::default())?
+        };
+        for scope in [AnalysisScope::Full, AnalysisScope::Base] {
+            if !preferred.satisfies(scope) {
+                continue;
+            }
+            if let Some(outcome) = job.cached_outcome(scope)? {
+                match self.commit_prepared_analysis(outcome) {
+                    Ok(summary) => return Ok(Some(summary)),
+                    Err(error) => {
+                        self.doc.analysis = None;
+                        self.doc.analysis_scope = None;
+                        self.doc.analysis_contract = None;
+                        self.doc.analysis_version = None;
+                        self.doc.analysis_payload_key = None;
+                        return Err(error.context("restore cached analysis sidecars"));
                     }
                 }
             }

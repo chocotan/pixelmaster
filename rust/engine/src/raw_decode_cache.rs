@@ -19,7 +19,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex};
 
 pub const PMRAW_MAGIC: [u8; 8] = *b"PMRAW01\0";
-pub const LIBRAW_COMPAT_REVISION: u32 = crate::raw::LIBRAW_VERSION;
+pub const LIBRAW_COMPAT_REVISION: u32 = 1;
 pub const FIXED_DECODE_PARAMS_REVISION: u32 = 1;
 pub const F16_LAYOUT_REVISION: u32 = 1;
 pub const ORIGINAL_PYRAMID_EDGES: [u32; 4] = [256, 512, 1024, 2048];
@@ -284,6 +284,7 @@ type PendingMap = Arc<Mutex<HashMap<RawDecodeKey, Arc<DecodedWithMeta>>>>;
 
 struct PendingPersist {
     map: PendingMap,
+    completed: Arc<Condvar>,
     key: RawDecodeKey,
     value: Arc<DecodedWithMeta>,
 }
@@ -293,6 +294,7 @@ impl Drop for PendingPersist {
         let mut map = self.map.lock().unwrap_or_else(|p| p.into_inner());
         if map.get(&self.key).is_some_and(|v| Arc::ptr_eq(v, &self.value)) {
             map.remove(&self.key);
+            self.completed.notify_all();
         }
     }
 }
@@ -306,6 +308,7 @@ pub struct RawDecodeCoordinator {
     source_digests: Mutex<HashMap<SourceFileStat, [u8; 32]>>,
     flights: SingleFlight<RawDecodeKey, (Arc<DecodedWithMeta>, bool)>,
     pending_persists: PendingMap,
+    persist_completed: Arc<Condvar>,
     bg_raw_gate: ConcurrencySlot,
     bg_sha_gate: ConcurrencySlot,
     compress_gate: Arc<ConcurrencySlot>,
@@ -323,6 +326,7 @@ impl RawDecodeCoordinator {
             source_digests: Mutex::new(HashMap::new()),
             flights: SingleFlight::new(),
             pending_persists: Arc::new(Mutex::new(HashMap::new())),
+            persist_completed: Arc::new(Condvar::new()),
             bg_raw_gate: ConcurrencySlot::new(1),
             bg_sha_gate: ConcurrencySlot::new(1),
             compress_gate: Arc::new(ConcurrencySlot::new(2)),
@@ -493,7 +497,29 @@ impl RawDecodeCoordinator {
                 return Ok(Some((*pending).clone()));
             }
         }
-        let Some(blob) = self.store.get_blob(&key.blob_key(), MAX_DECODED_RAW_BYTES)? else {
+        self.load_stored_raw(key, require_raw_color_meta, &|| Ok(()))
+    }
+
+    /// A foreground decode may have delivered pixels before its asynchronous
+    /// publication. Project preparation must not mistake those pixels for a disk hit.
+    pub fn verify_prepared_raw(&self, source: [u8; 32], check: &dyn Fn() -> Result<()>) -> Result<SourceFileStat> {
+        let key = RawDecodeKey::for_libraw(source);
+        loop {
+            check()?;
+            let pending = self.pending_persists.lock().unwrap_or_else(|p| p.into_inner());
+            if !pending.contains_key(&key) { break; }
+            drop(self.persist_completed.wait_timeout(pending, std::time::Duration::from_millis(50))
+                .unwrap_or_else(|p| p.into_inner()));
+        }
+        let path = self.store.root().join(CacheStore::rel_path_for(CachePartition::RawFixedDecode, &key.blob_key()));
+        let stamp = stat_file(&path)?;
+        ensure!(self.load_stored_raw(&key, true, check)?.is_some(), "no committed RAW decode");
+        ensure!(stat_file(&path)? == stamp, "RAW cache changed during verification");
+        Ok(stamp)
+    }
+
+    fn load_stored_raw(&self, key: &RawDecodeKey, require_raw_color_meta: bool, check: &dyn Fn() -> Result<()>) -> Result<Option<DecodedWithMeta>> {
+        let Some(blob) = self.store.get_blob_with_check(&key.blob_key(), MAX_DECODED_RAW_BYTES, check)? else {
             return Ok(None);
         };
         let manifest: RawDecodeManifest = match serde_json::from_slice(&blob.manifest_bytes) {
@@ -613,9 +639,17 @@ impl RawDecodeCoordinator {
                 memory::work_gate().acquire_urgent(bytes)
             };
             if route == "libraw" {
-                if let Some(hit) = self.try_load_cached_raw(&key, require_raw_color_meta)? {
-                    check_source()?;
-                    return Ok((Arc::new(hit), true));
+                match self.try_load_cached_raw(&key, require_raw_color_meta) {
+                    Ok(Some(hit)) => {
+                        check_source()?;
+                        return Ok((Arc::new(hit), true));
+                    }
+                    Ok(None) => {}
+                    Err(error) => {
+                        // Only the disposable cache read is recoverable. The source
+                        // snapshot and cancellation checks below remain mandatory.
+                        eprintln!("[pm-engine] RAW cache restore failed; decoding source: {error:#}");
+                    }
                 }
             }
             let token = match &identity.snapshot {
@@ -651,7 +685,8 @@ impl RawDecodeCoordinator {
                 self.pending_persists.lock().unwrap_or_else(|p| p.into_inner())
                     .insert(key.clone(), Arc::clone(&val));
                 Arc::new(PendingPersist {
-                    map: Arc::clone(&self.pending_persists), key: key.clone(), value: Arc::clone(&val),
+                    map: Arc::clone(&self.pending_persists), completed: Arc::clone(&self.persist_completed),
+                    key: key.clone(), value: Arc::clone(&val),
                 })
             });
         // Register pending before removing the flight: even a late opener can reuse these pixels.
@@ -754,7 +789,7 @@ impl RawDecodeCoordinator {
                 out.write_all(pixels)?;
             }
             Ok(())
-        }).is_ok();
+        }).inspect_err(|error| eprintln!("[pm-engine] RAW cache publication failed: {error:#}")).is_ok();
 
         // Also store `original_pyramid` display levels (256/512/1024/2048px, never upscaled).
         for edge in ORIGINAL_PYRAMID_EDGES {

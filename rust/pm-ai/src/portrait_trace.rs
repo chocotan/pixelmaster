@@ -48,6 +48,10 @@ pub fn start(source: Option<[u8; 32]>) -> Option<Call> {
         })
 }
 
+pub(crate) fn capture() -> Option<Call> {
+    CURRENT.get()
+}
+
 pub fn active() -> bool {
     CURRENT.get().is_some()
 }

@@ -12,12 +12,13 @@ use crate::{pose::PoseInstance, Face};
 
 mod contract;
 mod executor;
+mod garment;
 use contract::{bilinear, OUTPUT_HW, PAD_RGB};
 pub use contract::{Calibration, CropGeometry};
 
-pub const MODEL_FILENAME: &str = "body_parsing_lite_v3.onnx";
-const INPUT_W: u32 = 384;
-const INPUT_H: u32 = 512;
+pub const MODEL_FILENAME: &str = "body_parsing_v5_base.onnx";
+const INPUT_W: u32 = 768;
+const INPUT_H: u32 = 1024;
 const MEAN: [f32; 3] = [0.485, 0.456, 0.406];
 const STD: [f32; 3] = [0.229, 0.224, 0.225];
 const BACKGROUND_CHANNEL: usize = 11;
@@ -93,6 +94,8 @@ impl BodyParser {
         })
     }
 
+    pub(crate) fn session(&self) -> &Session { &self.session }
+
     /// Expand the person ROI by 8%, then letterbox without changing its aspect.
     pub fn parse_crop(&mut self, img: &RgbImage, bbox: [f32; 4]) -> Result<PersonCrop> {
         ensure!(
@@ -100,6 +103,10 @@ impl BodyParser {
             "body v5 image must be nonempty"
         );
         let rect = person_rect(bbox, img.width(), img.height())?;
+        self.parse_rect(img, rect)
+    }
+
+    fn parse_rect(&mut self, img: &RgbImage, rect: [u32; 4]) -> Result<PersonCrop> {
         let geometry = CropGeometry::new(rect[2] - rect[0], rect[3] - rect[1])?;
         let input = prepare_input(img, rect, geometry);
         let value = ort::value::Value::from_array(input)
@@ -288,10 +295,26 @@ impl BodyParser {
             for (slot, pose) in selected.into_iter().enumerate() {
                 parsed.slot_face_indices[slot] = pose.face_index.unwrap() as i32;
                 parsed.neck_owned[slot] = true;
-                parsed.crops[slot] = Some(
-                    self.parse_crop(img, pose.bbox)
-                        .with_context(|| format!("parse body v5 person slot {slot}"))?,
-                );
+                let crop = self.parse_crop(img, pose.bbox)
+                    .with_context(|| format!("parse body v5 person slot {slot}"))?;
+                let [left, top, right, bottom] = crop.rect;
+                // A seated pose can end at the knees. Reparse once if the garment continues.
+                if bottom < ih && crop.garment_crosses_bottom()? {
+                    let margin = (right - left) / 3;
+                    let wider = [
+                        left.saturating_sub(margin),
+                        top,
+                        right.saturating_add(margin).min(iw),
+                        bottom.saturating_add(bottom - top).min(ih),
+                    ];
+                    crate::portrait_trace::event("garment_roi", || serde_json::json!({
+                        "slot": slot, "pose": pose.bbox, "before": crop.rect, "after": wider,
+                    }));
+                    let extra = self.parse_rect(img, wider)
+                        .with_context(|| format!("extend garment for person slot {slot}"))?;
+                    parsed.garments.push((slot, extra));
+                }
+                parsed.crops[slot] = Some(crop);
             }
         }
         Ok(parsed)
@@ -311,6 +334,7 @@ pub(crate) struct ParsedPersons {
     width: u32,
     height: u32,
     crops: [Option<PersonCrop>; 4],
+    garments: Vec<(usize, PersonCrop)>,
     face_masks: [Option<crate::parser::FaceMask>; 4],
     neck_owned: [bool; 4],
     pub slot_face_indices: [i32; 4],
@@ -323,6 +347,7 @@ impl ParsedPersons {
             width,
             height,
             crops: std::array::from_fn(|_| None),
+            garments: Vec::new(),
             face_masks: std::array::from_fn(|_| None),
             neck_owned: [false; 4],
             slot_face_indices: [-1; 4],
@@ -456,6 +481,11 @@ impl ParsedPersons {
                         .min(1.0 - values[LocalToneSemantic::WholePerson as usize]);
                 }
             }
+        }
+        // All original person masks must be available before attributing extra clothing.
+        for (slot, extra) in self.garments {
+            let original = self.crops[slot].as_ref().context("missing garment owner")?;
+            extra.extend_garment(slot, original.rect, self.width, &mut bank, &mut background)?;
         }
         for (pixel, value) in background.into_iter().enumerate() {
             bank[pixel * LOCAL_TONE_CHANNELS + BACKGROUND_CHANNEL] = quantize(value);
@@ -801,8 +831,8 @@ mod tests {
         let rect = person_rect([400.0, 100.0, 500.0, 900.0], 1600, 1000).unwrap();
         assert_eq!(rect, [392, 36, 508, 964]);
         let geometry = CropGeometry::new(116, 928).unwrap();
-        assert_eq!(geometry.resized_hw, [512, 64]);
-        assert_eq!(geometry.pad_ltrb, [160, 0, 160, 0]);
+        assert_eq!(geometry.resized_hw, [1024, 128]);
+        assert_eq!(geometry.pad_ltrb, [320, 0, 320, 0]);
     }
 
     #[test]
@@ -814,28 +844,28 @@ mod tests {
         assert!(person_rect([f32::NAN, 0.0, 1.0, 1.0], 100, 100).is_err());
         assert!(person_rect([200.0, 0.0, 300.0, 100.0], 100, 100).is_err());
         let g = CropGeometry::new(5, 3).unwrap();
-        assert_eq!(g.resized_hw, [230, 384]);
-        assert_eq!(g.pad_ltrb, [0, 141, 0, 141]);
+        assert_eq!(g.resized_hw, [461, 768]);
+        assert_eq!(g.pad_ltrb, [0, 281, 0, 282]);
     }
 
     #[test]
     fn inverse_geometry_uses_pixel_centers_and_valid_taps() {
         // The v5 inverse clamps taps to valid centers, without a boundary shift.
         let g = CropGeometry {
-            resized_hw: [512, 384],
+            resized_hw: [1024, 768],
             pad_ltrb: [0; 4],
         };
-        assert_eq!(g.output_axis(0, 384, 192, false).unwrap(), (0, 1, 0.0));
-        assert_eq!(g.output_axis(1, 384, 192, false).unwrap(), (0, 1, 0.25));
+        assert_eq!(g.output_axis(0, 768, 384, false).unwrap(), (0, 1, 0.0));
+        assert_eq!(g.output_axis(1, 768, 384, false).unwrap(), (0, 1, 0.25));
         let odd = CropGeometry::new(5, 3).unwrap();
-        let (first, _, _) = odd.output_axis(0, 3, 256, true).unwrap();
-        assert!(first >= 70);
+        let (first, _, _) = odd.output_axis(0, 3, 512, true).unwrap();
+        assert!(first >= 140);
         assert!(CropGeometry::new(0, 1).is_err());
         let invalid = CropGeometry {
-            resized_hw: [0, 384],
-            pad_ltrb: [0, 256, 0, 256],
+            resized_hw: [0, 768],
+            pad_ltrb: [0, 512, 0, 512],
         };
-        assert!(invalid.output_axis(0, 1, 256, true).is_err());
+        assert!(invalid.output_axis(0, 1, 512, true).is_err());
         let image = RgbImage::from_pixel(5, 3, image::Rgb([20, 80, 140]));
         let input = prepare_input(&image, [0, 0, 5, 3], odd);
         for channel in 0..3 {
@@ -844,7 +874,7 @@ mod tests {
                 (PAD_RGB[channel] as f32 / 255.0 - MEAN[channel]) / STD[channel]
             );
             assert_eq!(
-                input[[0, channel, 141, 0]],
+                input[[0, channel, 281, 0]],
                 ([20.0, 80.0, 140.0][channel] / 255.0 - MEAN[channel]) / STD[channel]
             );
         }

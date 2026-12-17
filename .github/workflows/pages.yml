@@ -2,10 +2,10 @@ name: Deploy Official Website to GitHub Pages
 
 on:
   push:
-    branches: ["main"]
+    branches: [main]
     paths:
-      - "website/**"
-      - ".github/workflows/pages.yml"
+      - website/**
+      - .github/workflows/pages.yml
   workflow_dispatch:
 
 permissions:
@@ -14,7 +14,7 @@ permissions:
   id-token: write
 
 concurrency:
-  group: "pages"
+  group: pages
   cancel-in-progress: false
 
 jobs:
@@ -22,16 +22,15 @@ jobs:
     environment:
       name: github-pages
       url: ${{ steps.deployment.outputs.page_url }}
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     steps:
-      - name: Checkout
-        uses: actions/checkout@v4
-      - name: Setup Pages
-        uses: actions/configure-pages@v5
-      - name: Upload artifact
-        uses: actions/upload-pages-artifact@v3
+      - uses: actions/checkout@v4
         with:
-          path: "website"
-      - name: Deploy to GitHub Pages
-        id: deployment
+          persist-credentials: false
+          sparse-checkout: website
+      - uses: actions/configure-pages@v5
+      - uses: actions/upload-pages-artifact@v3
+        with:
+          path: website
+      - id: deployment
         uses: actions/deploy-pages@v4

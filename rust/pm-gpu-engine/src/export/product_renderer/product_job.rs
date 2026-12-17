@@ -66,7 +66,8 @@ pub fn with_product_renderer<C:JobSnapshotCurrent,R>(resources:ExportResourceBor
     let poses=semantics.as_ref().map(|s|measure_original_poses(s.metadata,&s.bytes,params.geometry.full_size,ledger.clone(),snapshot,current)).transpose()?;
     drop(mips);
     current.check(snapshot,ExportPoint::BeforeUpload)?;
-    let active_local=records.iter().any(|r|r.values.iter().any(|v|*v!=0.));
+    let tone=crate::uniforms::local::tone_records(records)?;
+    let active_local=!tone.is_empty();
     if active_local {
         sidecars.ensure_resident(ctx,pool,source.identity)?;
     }
@@ -77,6 +78,7 @@ pub fn with_product_renderer<C:JobSnapshotCurrent,R>(resources:ExportResourceBor
             u64::from(semantic_metadata.width)*u64::from(semantic_metadata.height)*4}else{0},..Default::default()})?;
     let person=if params.geometry.portrait_blur>0.1 {sidecars.person_mask(ctx,pool,source.identity)?.map(|t|(t.texture.clone(),t.revision))}else{None};
     let color=sidecars.local_color(ctx,pool,source.identity,records,local_color)?;
+    let records=tone.as_ref();
     let mut repair=sidecars.repair_frame(ctx,pool)?;
     if let Some(r)=repair.as_mut(){r.strength=portrait.beauty.repair[0].max(0.); }
     let accepted=repair.as_ref().map(|r|crate::aux::repair::AcceptedRepairs::new(r.epoch,

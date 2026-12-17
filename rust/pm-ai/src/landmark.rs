@@ -79,6 +79,8 @@ pub struct Landmark106 {
 impl Landmark106 {
     pub(crate) fn from_session(session: Session) -> Self { Self { session } }
 
+    pub(crate) fn session(&self) -> &Session { &self.session }
+
     pub fn new(model_path: &str) -> Result<Self> {
         let session = crate::session::pm_session(model_path)?;
         Ok(Self { session })

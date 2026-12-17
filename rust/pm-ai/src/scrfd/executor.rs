@@ -32,5 +32,5 @@ impl crate::owned_executor::OwnedModelExecutor for Scrfd {
 #[test]
 #[ignore = "real ORT toy fixture; run ml/tools/verify_owned_executor.sh"]
 fn owned_executor_toy() -> Result<()> {
-    crate::owned_executor::testing::compare(TensorModel::Scrfd, |session| Scrfd { session })
+    crate::owned_executor::testing::compare(TensorModel::Scrfd, Scrfd::from_session)
 }

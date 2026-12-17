@@ -10,7 +10,7 @@ mod reclaim;
 mod tests;
 
 pub use key::ModelKey;
-use pm_render_contract::gpu_budget::GpuModelSlotState;
+use pm_render_contract::gpu_budget::{GpuBudgetCoordinator as _, GpuModelSlotState};
 use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Condvar, Mutex};
 
@@ -21,6 +21,9 @@ pub trait ManagedModel: Send + 'static {
 
     fn is_loaded(&self) -> bool;
     fn is_cpu(&self) -> bool;
+    fn matches_provider(&self, ep: &str) -> bool {
+        self.is_cpu() == ep.eq_ignore_ascii_case("cpu")
+    }
     fn unload(&mut self);
 }
 
@@ -32,6 +35,8 @@ struct PooledModelEntry<M: ManagedModel> {
     generation: u64,
     leases: usize,
     cpu: bool,
+    speculative: bool,
+    device_generation: u64,
 }
 
 struct PoolInner<M: ManagedModel> {
@@ -89,6 +94,8 @@ pub struct LoadingTicket<M: ManagedModel> {
     generation: u64,
     gpu: Arc<GlobalGpuBudgetCoordinator>,
     completed: bool,
+    device_generation: u64,
+    reservation: std::sync::atomic::AtomicU64,
 }
 
 fn touch_lru_locked(lru: &mut VecDeque<ModelKey>, key: &ModelKey) {
@@ -110,6 +117,12 @@ impl<M: ManagedModel> ModelManager<M> {
         new_slot: Arc<Mutex<Option<M>>>,
         gpu: &Arc<GlobalGpuBudgetCoordinator>,
     ) -> AcquireSlotOutcome<M> {
+        // The legacy auto-provider API accepts its own fallback. Explicit EP
+        // clients use the checked API below and never look up a fallback key.
+        let fallback = key.for_device_generation(gpu.device_generation()).cpu_fallback();
+        let use_fallback = !key.is_cpu() && self.inner.lock().unwrap_or_else(|p| p.into_inner())
+            .entries.contains_key(&fallback);
+        let key = if use_fallback { &fallback } else { key };
         self.acquire_or_begin_load_checked(key, new_slot, gpu, &|| Ok(()))
             .expect("uncancellable model acquisition")
     }
@@ -122,8 +135,41 @@ impl<M: ManagedModel> ModelManager<M> {
         gpu: &Arc<GlobalGpuBudgetCoordinator>,
         check: &dyn Fn() -> anyhow::Result<()>,
     ) -> anyhow::Result<AcquireSlotOutcome<M>> {
+        self.acquire(key, new_slot, gpu, check, None)
+    }
+
+    /// Speculation must not wait behind, acquire a lease on, or promote a live entry.
+    pub(crate) fn try_begin_prewarm(
+        self: &Arc<Self>,
+        key: &ModelKey,
+        gpu: &Arc<GlobalGpuBudgetCoordinator>,
+        limit: usize,
+    ) -> Option<LoadingTicket<M>> {
+        match self.acquire(key, Arc::new(Mutex::new(None)), gpu, &|| Ok(()), Some(limit)) {
+            Ok(AcquireSlotOutcome::LoadOwner(ticket)) => Some(ticket),
+            _ => None,
+        }
+    }
+
+    fn acquire(
+        self: &Arc<Self>,
+        key: &ModelKey,
+        new_slot: Arc<Mutex<Option<M>>>,
+        gpu: &Arc<GlobalGpuBudgetCoordinator>,
+        check: &dyn Fn() -> anyhow::Result<()>,
+        prewarm_limit: Option<usize>,
+    ) -> anyhow::Result<AcquireSlotOutcome<M>> {
         check()?;
         self.ensure_reclaim_hook(gpu);
+        let device_generation = gpu.device_generation();
+        if !key.is_cpu()
+            && self.has_stale_device_generation(&gpu.device_key().canonical_uuid_or_key(), device_generation)
+        {
+            let _ = self.unload_stale_device_generation(gpu);
+        }
+        let key = &key.for_device_generation(device_generation);
+        anyhow::ensure!(key.is_cpu() || key.device_uuid == gpu.device_key().canonical_uuid_or_key(),
+            "model key and GPU coordinator refer to different devices");
         loop {
             enum Step<M: ManagedModel> {
                 HitCheck {
@@ -138,6 +184,11 @@ impl<M: ManagedModel> ModelManager<M> {
 
             let step = {
                 let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+                if let Some(limit) = prewarm_limit {
+                    anyhow::ensure!(!inner.entries.contains_key(key) && inner.entries.iter()
+                        .filter(|(k,e)| e.cpu == key.is_cpu() && (e.cpu || k.device_uuid == key.device_uuid))
+                        .count() < limit, "no idle prewarm slot");
+                }
                 loop {
                     match inner.entries.get(key).map(|e| e.state) {
                         Some(GpuModelSlotState::Loading) | Some(GpuModelSlotState::Evicting) => {
@@ -160,6 +211,7 @@ impl<M: ManagedModel> ModelManager<M> {
                         Some(GpuModelSlotState::Ready) | Some(GpuModelSlotState::Running) => {
                             let entry = inner.entries.get_mut(key).unwrap();
                             entry.leases += 1;
+                            entry.speculative = false;
                             entry.state = GpuModelSlotState::Running;
                             let gen = entry.generation;
                             let bytes = entry.resident_bytes;
@@ -199,6 +251,8 @@ impl<M: ManagedModel> ModelManager<M> {
                                     generation: gen,
                                     leases: 1,
                                     cpu: key.is_cpu(),
+                                    speculative: prewarm_limit.is_some(),
+                                    device_generation,
                                 },
                             );
                             break Step::Winner(LoadingTicket {
@@ -209,6 +263,8 @@ impl<M: ManagedModel> ModelManager<M> {
                                 generation: gen,
                                 gpu: Arc::clone(gpu),
                                 completed: false,
+                                device_generation,
+                                reservation: std::sync::atomic::AtomicU64::new(0),
                             });
                         }
                     }
@@ -218,6 +274,8 @@ impl<M: ManagedModel> ModelManager<M> {
             match step {
                 Step::Winner(ticket) => {
                     check()?;
+                    anyhow::ensure!(key.is_cpu() || gpu.device_generation() == device_generation,
+                        "device lost while waiting for model load");
                     return Ok(AcquireSlotOutcome::LoadOwner(ticket));
                 }
                 Step::HitCheck {
@@ -227,7 +285,7 @@ impl<M: ManagedModel> ModelManager<M> {
                     slot_label,
                     cpu,
                 } => {
-                    let mut lease = PoolSlotLease {
+                    let lease = PoolSlotLease {
                         pool: Arc::clone(self),
                         key: key.clone(),
                         generation,
@@ -239,7 +297,7 @@ impl<M: ManagedModel> ModelManager<M> {
                         match slot.try_lock() {
                             Ok(guard) => {
                                 break guard.as_ref().is_some_and(|model| {
-                                    model.is_loaded() && (cpu || !model.is_cpu())
+                                    model.is_loaded() && model.matches_provider(key.ep)
                                 })
                             }
                             Err(std::sync::TryLockError::Poisoned(_)) => break false,
@@ -249,20 +307,16 @@ impl<M: ManagedModel> ModelManager<M> {
                         }
                     };
 
-                    if verified_loaded {
-                        if !cpu {
-                            let _ = gpu.transition_slot_if_generation(
-                                &slot_label,
-                                generation,
-                                GpuModelSlotState::Running,
-                                resident_bytes,
-                            );
-                        }
+                    anyhow::ensure!(cpu || gpu.device_generation() == device_generation,
+                        "device lost while waiting for model lease");
+                    if verified_loaded && (cpu || gpu.transition_slot_if_generation(
+                        &slot_label, generation, GpuModelSlotState::Running, resident_bytes,
+                    )) {
+                        gpu.trace_model("hit", key, generation, Some(key.ep));
                         return Ok(AcquireSlotOutcome::Hit { slot, lease });
                     }
 
                     // Stale unloaded handle found under `entries`; purge cleanly & retry.
-                    lease.released = true;
                     {
                         let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
                         if let Some(entry) = inner
@@ -270,22 +324,11 @@ impl<M: ManagedModel> ModelManager<M> {
                             .get_mut(key)
                             .filter(|e| e.generation == generation)
                         {
-                            entry.leases = entry.leases.saturating_sub(1);
-                            if entry.leases == 0 {
-                                inner.entries.remove(key);
-                                inner.lru.retain(|k| k != key);
-                            }
+                            entry.state = GpuModelSlotState::Evicting;
                         }
                         self.cvar.notify_all();
                     }
-                    if !cpu {
-                        let _ = gpu.transition_slot_if_generation(
-                            &slot_label,
-                            generation,
-                            GpuModelSlotState::Unloaded,
-                            0,
-                        );
-                    }
+                    drop(lease);
                 }
             }
         }

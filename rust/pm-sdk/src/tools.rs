@@ -92,13 +92,22 @@ impl Session {
             bail!("local mask or semantic index out of range");
         }
         if let Some(expected) = source_path {
-            if self.doc.path.as_deref() != Some(expected) {
-                bail!("local overlay source no longer matches the request");
+            let loaded = self.doc.path.as_deref();
+            if loaded != Some(expected) {
+                let loaded_canon = loaded.and_then(|p| std::fs::canonicalize(p).ok());
+                let req_canon = std::fs::canonicalize(expected).ok();
+                if loaded_canon.is_none() || loaded_canon != req_canon {
+                    bail!("local overlay source no longer matches the request");
+                }
             }
         }
         let Some(analysis) = self.doc.analysis.as_ref() else { return Ok(None); };
-        let overlay = if let Some(params) = params {
-            masks::build_local_overlay_rgba_for_params(analysis, params, mask as u8, semantic as u8)?
+        let fallback = (params.is_none() && self.tools.liquify.is_active()).then(AdjustParams::default);
+        let overlay = if let Some(params) = params.or(fallback.as_ref()) {
+            masks::build_local_overlay_rgba_with_liquify(
+                analysis, params, mask as u8, semantic as u8,
+                Some(&self.tools.liquify),
+            )?
         } else {
             masks::build_local_overlay_rgba(analysis, mask as u8, semantic as u8)
         };
@@ -112,6 +121,7 @@ impl Session {
             .filter(|s| !s.trim().is_empty())
             .map(serde_json::from_str)
             .transpose()?;
+        let needs_analysis = doc.requires_semantics();
         let next_mask_digest = if doc
             .slots
             .iter()
@@ -126,6 +136,7 @@ impl Session {
             .as_ref()
             .context("no photo loaded")?
             .set_custom_mask_document_for_crop(doc, None, crop)?;
+        self.doc.custom_masks_need_analysis.store(needs_analysis, Ordering::Release);
         *self
             .doc
             .custom_masks_digest
@@ -340,6 +351,43 @@ impl Session {
         Ok(Some((rgba, pw, ph)))
     }
 
+    /// Render one edited viewport without the final manual warp. Never publish it as an edit.
+    pub fn render_liquify_comparison(
+        &mut self,
+        recipe: &Recipe,
+        job: ViewportJob,
+    ) -> Result<ViewportResult> {
+        // Move the field, including history, so even its revision survives a failed render.
+        let field = std::mem::take(&mut self.tools.liquify);
+        let result = self.render_viewport(recipe, job.with_neutral(false), None);
+        self.tools.liquify = field;
+        result
+    }
+
+    /// Restore both project layers together, including history steps with no manual edits.
+    pub fn restore_manual_tools(
+        &mut self,
+        crop: CropSettings,
+        liquify: Option<&str>,
+        repair: Option<&str>,
+    ) -> Result<()> {
+        let _lease = self.cancel.enter(None)?;
+        let (w, h) = self.cropped_source_dimensions(Some(crop))?;
+        // Keep the repair revision monotonic without copying the liquify undo grids.
+        let mut staged = self.tools.repair.clone();
+        staged
+            .import_state_json(repair)
+            .context("恢复图章和修复失败")?;
+        self.tools
+            .liquify
+            .import_state_json(w, h, liquify)
+            .context("恢复液化失败")?;
+        self.tools.repair = staged;
+        self.doc.last_crop = Some(crop);
+        self.invalidate_global_histogram();
+        Ok(())
+    }
+
     pub fn liquify_command(&mut self, json: &str) -> Result<String> {
         let _lease = self.cancel.enter(None)?;
         self.doc.source_dimensions()?;
@@ -404,30 +452,28 @@ impl Session {
                     self.doc.last_crop = Some(c);
                 }
                 let (cw, ch) = self.cropped_source_dimensions(crop)?;
-                for dab in &dabs {
-                    self.tools.liquify.apply_dab(cw, ch, dab);
-                }
+                self.tools.liquify.apply_dabs(cw, ch, &dabs);
             }
             Cmd::SetPinEdges { pin_edges } => self.tools.liquify.set_pin_edges(pin_edges),
             Cmd::SetCompare { held } => self.tools.liquify.set_compare(held),
             Cmd::FreezeFace { params, source_path } => {
                 if !self.freeze_liquify_analysis(&params, &source_path, masks::build_face_freeze_mask)? {
-                    warning = Some("未检测到人脸区域，请先运行 AI 分析或使用冻结画笔手动涂抹".into());
+                    warning = Some("当前画面未检测到人脸，可使用冻结画笔手动涂抹".into());
                 }
             }
             Cmd::FreezeOrgans { params, source_path } => {
                 if !self.freeze_liquify_analysis(&params, &source_path, masks::build_organs_freeze_mask)? {
-                    warning = Some("未检测到五官区域，请先运行 AI 分析或使用冻结画笔手动涂抹".into());
+                    warning = Some("当前画面未检测到五官，可使用冻结画笔手动涂抹".into());
                 }
             }
             Cmd::FreezeBackground { params, source_path } => {
                 if !self.freeze_liquify_analysis(&params, &source_path, masks::build_background_freeze_mask)? {
-                    warning = Some("未检测到背景分割区域，请先运行 AI 分析或使用冻结画笔手动涂抹".into());
+                    warning = Some("当前画面未检测到背景，可使用冻结画笔手动涂抹".into());
                 }
             }
             Cmd::FreezePerson { params, source_path } => {
                 if !self.freeze_liquify_analysis(&params, &source_path, masks::build_person_freeze_mask)? {
-                    warning = Some("未检测到人物主体区域，请先运行 AI 分析或使用冻结画笔手动涂抹".into());
+                    warning = Some("当前画面未检测到人物，可使用冻结画笔手动涂抹".into());
                 }
             }
             Cmd::InvertFreeze => {
@@ -447,12 +493,12 @@ impl Session {
                 exported_state = Some(self.tools.liquify.export_state_json());
             }
             Cmd::ImportState { state, crop } => {
-                if let Some(c) = crop {
-                    self.doc.last_crop = Some(c);
-                }
                 let (cw, ch) = self.cropped_source_dimensions(crop)?;
                 self.tools.liquify
                     .import_state_json(cw, ch, state.as_deref())?;
+                if let Some(c) = crop {
+                    self.doc.last_crop = Some(c);
+                }
             }
             Cmd::Status => {}
         }
@@ -485,21 +531,41 @@ impl Session {
     }
 
     fn freeze_liquify_analysis(
-        &mut self, params: &AdjustParams, source_path: &Path,
+        &mut self,
+        params: &AdjustParams,
+        source_path: &Path,
         build_mask: fn(&pm_ai::analyzer::PhotoAnalysis) -> Option<(u32, u32, Vec<u8>)>,
     ) -> Result<bool> {
         if self.doc.path.as_deref() != Some(source_path) {
             bail!("liquify freeze source no longer matches the request");
         }
         if self.doc.analysis.is_none() {
-            self.analyze(false)?;
+            let _foreground = self.warmup.enter();
+            let job = self
+                .prepare_local_masks(false)
+                .context("准备液化保护识别失败")?;
+            let outcome = Self::run_prepared_analysis(job).context("液化保护识别失败")?;
+            self.commit_prepared_analysis(outcome.clone())?;
+            outcome.persist();
         }
-        let Some(analysis) = self.doc.analysis.as_deref() else { return Ok(false); };
-        let Some((mw, mh, mask)) = build_mask(analysis) else { return Ok(false); };
-        self.doc.last_crop = Some(params.crop);
-        let (width, height, projected) = project_liquify_freeze_mask(analysis, params, &self.tools.liquify, &mask, mw, mh)?;
+        let Some(analysis) = self.doc.analysis.as_deref() else {
+            return Ok(false);
+        };
+        let Some((mw, mh, mask)) = build_mask(analysis) else {
+            return Ok(false);
+        };
+        let (width, height, projected) =
+            project_liquify_freeze_mask(analysis, params, &self.tools.liquify, &mask, mw, mh)?;
+        // A crop can exclude the entire detected subject. Do not push an empty freeze step.
+        if !projected.iter().any(|&alpha| alpha > 1) {
+            return Ok(false);
+        }
         let (cw, ch) = self.cropped_source_dimensions(Some(params.crop))?;
-        Ok(self.tools.liquify.freeze_from_mask(cw, ch, &projected, width, height, false))
+        self.doc.last_crop = Some(params.crop);
+        Ok(self
+            .tools
+            .liquify
+            .freeze_from_mask(cw, ch, &projected, width, height, false))
     }
 
     pub fn liquify_freeze_overlay(&self, source_path: &Path) -> Result<Option<OverlayFrame>> {
@@ -768,6 +834,9 @@ impl Session {
 
         let cmd: Cmd = serde_json::from_str(json).context("parse ai_remove command")?;
         let revision = self.tools.repair.revision();
+        if let Some(path) = self.doc.path.as_deref() {
+            self.tools.ai_remove.bind_photo(path, revision);
+        }
         let result = match cmd {
             Cmd::Status => Ok(ai_remove::AiRemoveRuntime::capabilities(
                 self.config.models_dir.as_deref(),

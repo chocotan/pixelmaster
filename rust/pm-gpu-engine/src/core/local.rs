@@ -5,6 +5,32 @@ use crate::{
 };
 use pm_render_contract::RenderPurpose;
 
+// Sidecar uploads and document rebuilds are synchronous. Do not trigger either on display.
+fn validate_display_masks(store: &SidecarStore) -> Result<()> {
+    let state = store.revision_witness();
+    ensure!(store.resident_ai().is_some(), "display requires a resident AI mask bank");
+    ensure!(state.mask_bank == state.ai_mask || state.custom_key.is_some_and(|key| {
+        key.semantic_revision == 0 || key.semantic_revision == state.ai_mask
+    }), "display requires resident custom mask controls or a current mask document");
+    Ok(())
+}
+
+pub(super) fn validate_display_color(
+    store: &SidecarStore,
+    records: &[LocalControlRecord],
+    color: &crate::uniforms::local_color::LocalColorSidecars,
+) -> Result<()> {
+    if !records.is_empty() {
+        let state = store.revision_witness();
+        if state.local_curve != 0 || color.hsl.iter().flatten().any(|v| *v != 0.) {
+            validate_display_masks(store)?;
+            ensure!(state.local_data_key == Some(fingerprint(&store.packed_local_color(records, color)?)),
+                "display requires resident local curves and HSL bindings for these records");
+        }
+    }
+    Ok(())
+}
+
 pub(super) struct LocalFrame {
     pub controls: wgpu::Texture,
     pub version: u64,
@@ -54,43 +80,52 @@ impl LocalStage {
         records: &[LocalControlRecord],
         target: (u32, u32),
         budget_buffers: bool,
+        direct: bool,
     ) -> Result<Option<LocalFrame>> {
-        crate::uniforms::local::validate_records(records)?;
-        if !records.iter().any(|record| record.values.iter().any(|v| *v != 0.0)) {
+        let tone = crate::uniforms::local::tone_records(records)?;
+        let records = tone.as_ref();
+        if records.is_empty() {
             self.clear(pool);
             return Ok(None);
         }
-        store.ensure_resident(ctx, pool, source.identity)?;
-        let (ai, custom) = store.masks();
-        let extent = control_extent(target, ai.metadata, custom.map(|m| m.metadata), RenderPurpose::Preview)?;
-        let version = fingerprint(&(
+        let revision = store.revision();
+        let version_for = |extent| fingerprint(&(
             source.content_identity(),
-            store.revision(),
+            revision,
             target,
             extent,
             bytemuck::cast_slice::<_, u8>(records),
         ));
-        let dehaze_active = records.iter().any(|r| r.values[9] != 0.0);
-        let dehaze_version = if dehaze_active {
-            let values: Vec<_> = records
-                .iter()
-                .map(|r| (r.mask, r.semantic, r.values[9].to_bits()))
-                .collect();
-            fingerprint(&(source.content_identity(), store.revision(), target, extent, values))
-        } else {
-            0
+        let frame = |controls: wgpu::Texture, version| {
+            let dehaze_active = records.iter().any(|r| r.values[9] != 0.0);
+            let dehaze_version = if dehaze_active {
+                let values: Vec<_> = records
+                    .iter()
+                    .map(|r| (r.mask, r.semantic, r.values[9].to_bits()))
+                    .collect();
+                let extent = (controls.width(), controls.height());
+                fingerprint(&(source.content_identity(), revision, target, extent, values))
+            } else {
+                0
+            };
+            LocalFrame { controls, version, dehaze_version, dehaze_active }
         };
+        if !direct {
+            store.ensure_resident(ctx, pool, source.identity)?;
+        }
         if let Some(cached) = &self.cache {
+            let version = version_for((cached.controls.key.width, cached.controls.key.height));
             if cached.key == version {
-                return Ok(Some(LocalFrame {
-                    controls: cached.controls.texture.clone(),
-                    version,
-                    dehaze_version,
-                    dehaze_active,
-                }));
+                return Ok(Some(frame(cached.controls.texture.clone(), version)));
             }
         }
-        let mut batch = Batch::with_buffer_budget(budget_buffers);
+        if direct {
+            validate_display_masks(store)?;
+        }
+        let (ai, custom) = store.masks();
+        let extent = control_extent(target, ai.metadata, custom.map(|m| m.metadata), RenderPurpose::Preview)?;
+        let version = version_for(extent);
+        let mut batch = Batch::with_buffer_budget(budget_buffers || direct);
         let mut encoder = ctx.device.create_command_encoder(&Default::default());
         let result = (|| {
             let controls = batch.acquire_array(
@@ -124,12 +159,17 @@ impl LocalStage {
                 &controls,
                 &weight,
             )?;
+            if direct { ctx.check_cancellation()?; }
             Ok((controls, weight))
         })();
         let (controls, weight) = match result {
             Ok(textures) => {
                 ctx.queue.submit([encoder.finish()]);
-                ctx.device.poll(wgpu::Maintain::Wait);
+                if direct {
+                    batch.retain_buffers(&ctx.queue);
+                } else {
+                    ctx.device.poll(wgpu::Maintain::Wait);
+                }
                 if let Err(error) = ctx.check() {
                     batch.finish(pool, false)?;
                     return Err(error);
@@ -151,11 +191,6 @@ impl LocalStage {
         self.cache = Some(cached);
         batch.finish(pool, true)?;
         // Weight is retained alongside the source field; controls are already normalized.
-        Ok(Some(LocalFrame {
-            controls,
-            version,
-            dehaze_version,
-            dehaze_active,
-        }))
+        Ok(Some(frame(controls, version)))
     }
 }

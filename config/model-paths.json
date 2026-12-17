@@ -62,17 +62,18 @@
   "custom": {
     "face_parsing_segnext22": {
       "category": "face_parsing",
-      "filename": "face_parsing_segnext22.onnx",
-      "path": "custom/face_parsing_segnext22.onnx",
+      "filename": "face_parsing_segnext22_det_v2.onnx",
+      "path": "custom/face_parsing_segnext22_det_v2.onnx",
       "required": true,
-      "manifestId": "face-parsing-segnext22-protected"
+      "manifestId": "face-parsing-segnext22-protected",
+      "version": "det-v2"
     },
-    "body_parsing_lite_v3": {
+    "body_parsing_v5": {
       "category": "body_parsing",
-      "filename": "body_parsing_lite_v3.onnx",
-      "path": "custom/body_parsing_lite_v3.onnx",
+      "filename": "body_parsing_v5_base.onnx",
+      "path": "custom/body_parsing_v5_base.onnx",
       "required": true,
-      "manifestId": "body-parsing-lite-v3"
+      "manifestId": "body-parsing-v5-base"
     },
     "face_slim_flow": {
       "category": "face_warp",
@@ -131,7 +132,7 @@
       "manifestId": "pm-landmark-ext52"
     }
   },
-  "retouchModelsDir": "ml/exports",
+  "retouchModelsDir": "models",
   "evaluationsDir": "ml/evaluations",
   "retouchModels": {
     "blemish": {

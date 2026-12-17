@@ -1,6 +1,44 @@
 //! Region is a display of canonical model material over source pixels, never a new NN canvas.
 use super::*;
 
+pub(in crate::retouch) struct ZoomMaterial {
+    key: crate::execution::ArtifactKey,
+    reference: Vec<u8>,
+    canonical: Frame,
+    #[cfg(feature = "wgpu-backend")]
+    gpu: std::sync::OnceLock<Option<(wgpu::Device, gpu_compose::zoom::ZoomProjector)>>,
+}
+
+impl Session {
+    pub(super) fn remember_zoom_material(
+        &mut self, recipe: &Recipe, params: &AdjustParams, full: [u32; 2],
+        canonical: Frame, reference: Vec<u8>,
+    ) -> Result<()> {
+        if let Some(key) = self.zoom_key(recipe, params, full)? {
+            self.retouch.zoom_material = Some(Arc::new(ZoomMaterial {
+                key, reference, canonical,
+                #[cfg(feature = "wgpu-backend")]
+                gpu: Default::default(),
+            }));
+        }
+        Ok(())
+    }
+
+    // A cached correction must match both the requested recipe and the *current*
+    // base/stage generations: HD face detail is borrowed from the latter below.
+    fn zoom_key(&self, recipe: &Recipe, params: &AdjustParams, full: [u32; 2])
+        -> Result<Option<crate::execution::ArtifactKey>>
+    {
+        let Some(cache) = &self.retouch.caches[View::Preview.slot()] else { return Ok(None) };
+        let scope = self.render_preview_material_identity(
+            params, self.config.retouch_models_dir.as_deref(), true,
+        )?;
+        let tags = cache.stages.iter().map(|s| s.as_ref().map_or(0, |s| s.gpu_tag)).collect::<Vec<_>>();
+        let identity = serde_json::to_vec(&(recipe, params, full, &cache.key, tags))?;
+        Ok(Some(crate::execution::ArtifactKey::new("retouch/zoom-material", 1, &[&scope.0, &identity])))
+    }
+}
+
 /// Native S3 owns full-canvas statistics; display windows consume its canonical correction.
 pub(super) fn display_source_params(mut params: AdjustParams) -> Option<AdjustParams> {
     let controls = [
@@ -54,19 +92,61 @@ impl Session {
             "retouch display region exceeds display canvas"
         );
         let canonical_extent = preview_extent(full_extent[0], full_extent[1]);
-        // The regular Preview path validates upstream/quality/coverage and reuses its GPU composer.
-        let canonical = self.render_retouch_models_for_target(
-            recipe, params, View::Preview, interactive, Some(canonical_extent),
-        )?;
+        let trace = std::env::var_os("PM_DESKTOP_TRACE").is_some();
+        let started = Instant::now();
+        let cached = if !interactive && self.retouch.zoom_material.is_some() {
+            let key = self.zoom_key(recipe, params, full_extent)?;
+            self.retouch.zoom_material.as_ref().filter(|m| Some(&m.key) == key.as_ref()).cloned()
+        } else { None };
+        let hit = cached.is_some();
+        let canonical = if hit { None } else {
+            Some(self.render_retouch_models_for_target(
+                recipe, params, View::Preview, interactive, Some(canonical_extent),
+            )?)
+        };
         apply_curves_if_changed(self, &recipe.curves, &recipe.local_curves)?;
         let source_params = display_source_params(native_params).unwrap_or(native_params);
         let hp = backend_params(self, &crate::masks::strip_halide_vertical_stretch_if_pose(
             self.doc.analysis.as_deref(), &source_params,
         ));
-        let reference = run_with_renderer_retry(self, &hp, |engine| {
-            engine.render_preview_rgba(canonical_extent.0, canonical_extent.1, &hp)
-        })?;
+        let material = if let Some(m) = cached { m } else {
+            let canonical = canonical.context("missing canonical retouch output")?;
+            let reference = run_with_renderer_retry(self, &hp, |engine| {
+                engine.render_preview_rgba(canonical_extent.0, canonical_extent.1, &hp)
+            })?;
+            anyhow::ensure!((reference.width, reference.height) == (canonical.width, canonical.height),
+                "retouch region reference extent mismatch");
+            let key = self.zoom_key(recipe, params, full_extent)?.context("missing retouch base")?;
+            let material = Arc::new(ZoomMaterial {
+                key, canonical, reference: reference.rgba,
+                #[cfg(feature = "wgpu-backend")]
+                gpu: Default::default(),
+            });
+            if !interactive { self.retouch.zoom_material = Some(material.clone()); }
+            material
+        };
+        let prepared = Instant::now();
         let source = run_with_renderer_retry(self, &hp, |engine| {
+            // A single viewport submission avoids serializing several small GPU readbacks.
+            // Keep the existing tiled fallback for large or budget-constrained rasters.
+            if (width > 2560 || height > 2560) && width as u64 * height as u64 <= 12 * 1024 * 1024
+                && pm_render_contract::RenderExtent::preview(width, height).is_ok()
+                && engine.supports_scaled_region()
+            {
+                let single = if display_canvas == full_extent {
+                    engine.render_region_rgba(x, y, width, height, &hp)
+                } else {
+                    engine.render_scaled_region_rgba(display_canvas[0], display_canvas[1], x, y, width, height, &hp)
+                };
+                match single {
+                    Ok(frame) => return Ok(frame),
+                    Err(err) if err.chain().any(|cause| {
+                        let text = cause.to_string();
+                        text.contains("budget") || text.contains("384 MiB")
+                    }) => (),
+                    Err(err) => return Err(err),
+                }
+            }
             if display_canvas == full_extent {
                 render_base_region(engine, x, y, width, height, &hp)
             } else {
@@ -84,29 +164,91 @@ impl Session {
         })?;
         self.cancel.check()?;
         anyhow::ensure!(
-            (reference.width, reference.height) == (canonical.width, canonical.height)
-                && (source.width, source.height) == (width, height),
+            (source.width, source.height) == (width, height),
             "retouch region source/reference extent mismatch"
         );
-        let strengths = degrees_with_dir(params, self.config.retouch_models_dir.as_deref());
+        let sampled = Instant::now();
+        let strengths = released_degrees(params, self.config.retouch_models_dir.as_deref());
         let preview_cache = self.retouch.caches[View::Preview.slot()].as_ref();
         let hd_details = preview_cache
             .map(|c| gpu_compose::high_res_roi_details(c, &strengths))
             .unwrap_or_default();
         let l1_base_rgba = preview_cache.map(|c| c.base.rgba.as_slice());
         let mut output = gpu_compose::project_region_residual_with_hd_rois(
-            &reference.rgba,
+            &material.reference,
             l1_base_rgba,
-            &canonical,
+            &material.canonical,
             source,
             display_canvas,
             [x, y],
             &hd_details,
+            preview_cache.and_then(|c| gpu_compose::flyaway_guide(c, &strengths)),
         )?;
+        if trace {
+            eprintln!("[zoom-stage] hit={hit} setup_ms={:.3} source_ms={:.3} project_ms={:.3}",
+                (prepared-started).as_secs_f64()*1000., (sampled-prepared).as_secs_f64()*1000.,
+                sampled.elapsed().as_secs_f64()*1000.);
+        }
         self.cancel.check()?;
         output.gpu_ms = self.diagnostics.timings.backend_wall_ms;
         self.diagnostics.timings.cache_status = "canonical_region_material".into();
         Ok(output)
+    }
+}
+
+#[cfg(feature = "wgpu-backend")]
+impl Session {
+    /// Stage the already-composited portrait for subsequent display-only zooms.
+    /// No inference, resolution changes or source raster generation are allowed here.
+    pub fn warm_zoom_display(&self, recipe: &Recipe, device: &wgpu::Device) {
+        if self.owns_renderer || self.tools.is_active() { return; }
+        let Some(material) = self.retouch.zoom_material.as_ref() else { return };
+        if material.gpu.get().is_some() { return; }
+        let Some(params) = self.sync.last_params.as_ref() else { return };
+        let Some(cache) = self.retouch.caches[View::Preview.slot()].as_ref() else { return };
+        let Ok(Some(full)) = self.engine.as_ref().map(|e| e.output_size(&backend_params(self, params))).transpose() else { return };
+        if self.zoom_key(recipe, params, [full.0, full.1]).ok().flatten().as_ref() != Some(&material.key) { return; }
+        material.gpu.get_or_init(|| {
+            let strengths = released_degrees(params, self.config.retouch_models_dir.as_deref());
+            let details = gpu_compose::high_res_roi_details(cache, &strengths);
+            let guide = gpu_compose::flyaway_guide(cache, &strengths);
+            gpu_compose::zoom::ZoomProjector::new(device, &material.reference, &cache.base.rgba, &material.canonical, &details, guide)
+                .map(|p| (device.clone(), p))
+        });
+    }
+
+    pub(crate) fn project_zoom_display(
+        &self, recipe: &Recipe, params: &AdjustParams, full: [u32; 2],
+        tile: ([u32; 2], [u32; 4]), target: &wgpu::Texture, device: &wgpu::Device, queue: &wgpu::Queue,
+    ) -> Result<bool> {
+        let native = native_params(params, self.config.retouch_models_dir.as_deref());
+        let source_params = display_source_params(native).unwrap_or(native);
+        let hp = backend_params(self, &crate::masks::strip_halide_vertical_stretch_if_pose(
+            self.doc.analysis.as_deref(), &source_params,
+        ));
+        let engine = self.engine.as_deref().context("display renderer unavailable")?;
+        if !enabled_with_dir(params, self.config.retouch_models_dir.as_deref()) {
+            // Native beauty still needs its full-canvas statistics.
+            if display_source_params(native).is_some() { return Ok(false); }
+            engine.render_display(target, &hp, Some(tile))?;
+            return Ok(true);
+        }
+        let Some(material) = &self.retouch.zoom_material else { return Ok(false) };
+        if tile.0[0] < material.canonical.width || tile.0[1] < material.canonical.height
+            || self.zoom_key(recipe, params, full)?.as_ref() != Some(&material.key)
+        { return Ok(false); }
+        let Some(Some((owner, gpu))) = material.gpu.get() else { return Ok(false) };
+        if owner != device { return Ok(false); }
+        let input = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("Zoom source before retouch"), size: target.size(),
+            mip_level_count: 1, sample_count: 1, dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            usage: wgpu::TextureUsages::STORAGE_BINDING | wgpu::TextureUsages::TEXTURE_BINDING,
+            view_formats: &[],
+        });
+        engine.render_display(&input, &hp, Some(tile))?;
+        gpu.submit(device, queue, &input, target, tile.0, [tile.1[0], tile.1[1]]);
+        Ok(true)
     }
 }
 

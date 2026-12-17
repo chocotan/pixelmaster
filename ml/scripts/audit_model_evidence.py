@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Inventory configured local artifacts and flag evidence that cannot qualify a model.
 
-Reads the checkout's default configuration, not an already-running process. Never
+Reads the archived Electron configuration and its matching Rust code, not a live process. Never
 loads a checkpoint, runs inference, edits a deployment or grants publication.
 """
 from __future__ import annotations
@@ -19,6 +19,7 @@ import onnx
 
 ROOT = Path(__file__).resolve().parents[2]
 ML = ROOT / 'ml'
+LEGACY = ROOT / 'electron-old'
 EXTERNAL = {'qyg', 'blemish', 'blemish_multihead'}
 
 
@@ -65,12 +66,12 @@ def inspect_model(path: Path) -> dict:
     return row
 
 
-SCHEMA = ROOT / 'electron/src/schema'
+SCHEMA = LEGACY / 'electron/src/schema'
 UI_FILES = [SCHEMA / 'controls.ts', SCHEMA / 'portraitSchema.ts', *sorted((SCHEMA / 'portrait').glob('*.ts'))]
 
 
 def stage_controls() -> list[list[dict]]:
-    params = (ROOT / 'rust/pm-sdk/src/retouch/params.rs').read_text()
+    params = (LEGACY / 'rust/pm-sdk/src/retouch/params.rs').read_text()
     block = params.split('fn degrees_with_dir(', 1)[1].split('let mut out = [', 1)[1].split('];', 1)[0]
     # Only top-level commas separate controls; clamp() has its own commas.
     expressions = []
@@ -97,8 +98,8 @@ def stage_controls() -> list[list[dict]]:
 
 def routes() -> dict[str, list[dict]]:
     """Resolve STAGE_SPECS via the preset keys; activation also depends on the recipe."""
-    registry = (ROOT / 'rust/pm-sdk/src/retouch/registry.rs').read_text()
-    presets = (ROOT / 'rust/pm-ai/src/retouch_endpoint/preset.rs').read_text()
+    registry = (LEGACY / 'rust/pm-sdk/src/retouch/registry.rs').read_text()
+    presets = (LEGACY / 'rust/pm-ai/src/retouch_endpoint/preset.rs').read_text()
     keys = dict(re.findall(r'Self::(\w+)\s*=>\s*"(\w+)"', presets))
     result = defaultdict(list)
     rows = re.findall(r'^\s*(roi_stage|tiled)\(S::(\w+),\s*P::(\w+),', registry, re.M)
@@ -194,15 +195,15 @@ def build() -> dict:
     overrides = [k for k in ('PM_MODEL_PATHS_CONFIG', 'PM_MODELS', 'PM_RETOUCH_MODELS') if os.getenv(k)]
     if overrides:
         raise RuntimeError(f'Non-default SDK paths: {overrides}. Audit overrides separately.')
-    config_file = ROOT / 'config/model-paths.json'
-    manifest_file = ROOT / 'config/model-manifest.json'
+    config_file = LEGACY / 'config/model-paths.json'
+    manifest_file = LEGACY / 'config/model-manifest.json'
     cfg = json.loads(config_file.read_text())
     catalog = {r['filename']: r for r in json.loads(manifest_file.read_text())['models']}
     bindings = routes()
     rows = {}
     for category in ('pretrained', 'custom'):
         for key, spec in cfg[category].items():
-            p = ROOT / cfg['modelsDir'] / spec['path']
+            p = LEGACY / cfg['modelsDir'] / spec['path']
             item = inspect_model(p)
             rec = catalog.get(spec['filename'], {})
             expected = rec.get('artifact', {})
@@ -238,9 +239,9 @@ def build() -> dict:
     return {'observed_at': datetime.now(timezone.utc).isoformat(), 'scope': 'default local paths, not process telemetry',
             'environment_overrides': overrides,
             'sources': [artifact(p) for p in (config_file, manifest_file, Path(__file__), *UI_FILES,
-                        ROOT / 'rust/pm-ai/src/model_paths.rs', ROOT / 'electron/electron-src/nativeBridge.ts',
-                        ROOT / 'rust/pm-sdk/src/retouch/registry.rs', ROOT / 'rust/pm-sdk/src/retouch/params.rs',
-                        ROOT / 'rust/pm-ai/src/retouch_endpoint/preset.rs')],
+                         LEGACY / 'rust/pm-ai/src/model_paths.rs', LEGACY / 'electron/electron-src/nativeBridge.ts',
+                         LEGACY / 'rust/pm-sdk/src/retouch/registry.rs', LEGACY / 'rust/pm-sdk/src/retouch/params.rs',
+                         LEGACY / 'rust/pm-ai/src/retouch_endpoint/preset.rs')],
             'summary': {'base': len(rows), 'retouch': len(retouch), 'issues_by_entry': dict(counts),
                         'excluded': sorted(EXTERNAL), 'distinct_audited_sha256': len({m['sha256'] for m in weights.values() if 'sha256' in m})},
             'foundation': rows, 'retouch': retouch}

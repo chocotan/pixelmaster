@@ -174,6 +174,11 @@ impl StageId {
         matches!(self.spec().exec, ExecKind::TiledFullFrame { .. })
     }
 
+    /// Only these models consume native L1 crops on a downscaled preview.
+    pub const fn supports_native_hd_roi(self) -> bool {
+        matches!(self, Self::Blemish | Self::BlemishMultiHead | Self::Quzhi | Self::Qyg | Self::Qsf)
+    }
+
     #[inline]
     pub const fn domains(self) -> DomainMask {
         self.spec().domains
@@ -371,14 +376,14 @@ pub(crate) const STAGE_SPECS: [StageSpec; COUNT] = [
     roi_stage(S::Lk, P::Lk, D::FACE_SKIN, 512, 1.00, false, false),
     roi_stage(S::Ycxc, P::Ycxc, D::TEETH, 512, 1.00, false, false),
     roi_stage(S::Ycby, P::Ycby, D::TEETH, 512, 1.00, false, false),
-    roi_stage(S::Qsf, P::Qsf, D::HAIR, 512, 1.00, false, true),
-    roi_stage(S::HairSmooth, P::HairSmooth, D::HAIR, 512, 1.00, false, true),
-    roi_stage(S::HairGloss, P::HairGloss, D::HAIR, 512, 1.00, false, true),
-    roi_stage(S::HairGray, P::HairGray, D::HAIR, 512, 1.00, false, true),
-    roi_stage(S::HairPart, P::HairPart, D::HAIR, 512, 1.00, false, true),
-    roi_stage(S::HairStrand, P::Qsf, D::HAIR, 512, 1.00, false, true),
-    roi_stage(S::HairColPos, P::HairColPos, D::HAIR, 512, 1.00, false, true),
-    roi_stage(S::HairColNeg, P::HairColNeg, D::HAIR, 512, 1.00, false, true),
+    roi_stage(S::Qsf, P::Qsf, D::HAIR, 512, 1.00, false, false),
+    roi_stage(S::HairSmooth, P::HairSmooth, D::HAIR, 512, 1.00, false, false),
+    roi_stage(S::HairGloss, P::HairGloss, D::HAIR, 512, 1.00, false, false),
+    roi_stage(S::HairGray, P::HairGray, D::HAIR, 512, 1.00, false, false),
+    roi_stage(S::HairPart, P::HairPart, D::HAIR, 512, 1.00, false, false),
+    roi_stage(S::HairStrand, P::Qsf, D::HAIR, 512, 1.00, false, false),
+    roi_stage(S::HairColPos, P::HairColPos, D::HAIR, 512, 1.00, false, false),
+    roi_stage(S::HairColNeg, P::HairColNeg, D::HAIR, 512, 1.00, false, false),
     roi_stage(S::ClothesDetail, P::ClothesDetail, D::CLOTHES, 512, 1.00, false, true),
     roi_stage(S::ClothesCoarse, P::ClothesCoarse, D::CLOTHES, 512, 1.00, false, true),
     roi_stage(S::Qyg, P::Qyg, D::FACE_SKIN, 512, 1.00, false, false),
@@ -528,12 +533,16 @@ pub(crate) fn stage_warp_footprint(stage: usize) -> WarpZoneMask {
     let Some(id) = StageId::from_index(stage) else {
         return WarpZoneMask::ALL;
     };
+    // Hair tiles include the cheek silhouette and neckline. Downstream hair
+    // stages also depend on Qsf's correction in this coordinate system.
+    if id.domains().intersects(DomainMask::HAIR) {
+        return WarpZoneMask::GLOBAL_FRAME
+            .union(WarpZoneMask::HAIR)
+            .union(WarpZoneMask::LOWER_JAW_CHEEK)
+            .union(WarpZoneMask::BODY);
+    }
     if id.spec().non_face_geom {
-        return if id.domains().intersects(DomainMask::HAIR) {
-            WarpZoneMask::GLOBAL_FRAME.union(WarpZoneMask::HAIR)
-        } else {
-            WarpZoneMask::GLOBAL_FRAME.union(WarpZoneMask::BODY)
-        };
+        return WarpZoneMask::GLOBAL_FRAME.union(WarpZoneMask::BODY);
     }
     match id {
         S::EyeHxs | S::EyeWhiten | S::EyelidGen => {
@@ -569,6 +578,7 @@ pub(crate) fn stage_warp_footprint(stage: usize) -> WarpZoneMask {
 /// `DomainMask`-disjoint and have no unresolved earlier dependency in `EXEC_ORDER`.
 /// Disjoint stages within each wave touch disjoint pixel domains and are safe for parallel or
 /// batched dispatch while preserving exact anatomical order on every shared domain.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn consolidate_disjoint_domain_batches(active: &[bool; COUNT]) -> Vec<Vec<usize>> {
     let mut batches: Vec<Vec<usize>> = Vec::new();
     let mut remaining: Vec<usize> = EXEC_ORDER

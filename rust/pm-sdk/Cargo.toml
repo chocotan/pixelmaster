@@ -6,9 +6,11 @@ description = "Headless PixelMaster photo processing SDK"
 
 [features]
 default = ["wgpu-backend"]
-wgpu-backend = ["pm-engine/wgpu-backend", "pm-ai/wgpu-backend"]
+local-retouch = ["pm-ai/local-retouch"]
+wgpu-backend = ["dep:wgpu", "pm-engine/wgpu-backend", "pm-ai/wgpu-backend"]
 
 [dependencies]
+wgpu = { version = "24", optional = true }
 anyhow = "1"
 tempfile = "3"
 serde = { version = "1", features = ["derive"] }

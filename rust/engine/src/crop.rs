@@ -401,8 +401,35 @@ pub fn drag_crop(
     let mut end = start;
     let r = start.rect;
     if handle == CropHandle::Move {
-        end.rect.x = (r.x + delta[0]).clamp(0.0, 1.0 - r.width);
-        end.rect.y = (r.y + delta[1]).clamp(0.0, 1.0 - r.height);
+        let max_x = (1.0 - r.width).max(0.0);
+        let max_y = (1.0 - r.height).max(0.0);
+        let mut rx = (r.x + delta[0]).clamp(0.0, max_x);
+        let mut ry = (r.y + delta[1]).clamp(0.0, max_y);
+        if start.straighten.abs() > EPS {
+            let w = source.width as f64;
+            let h = source.height as f64;
+            let (sin, cos) = (-start.straighten.to_radians()).sin_cos();
+            let hw = r.width * w * 0.5;
+            let hh = r.height * h * 0.5;
+            let ext_x = cos.abs() * hw + sin.abs() * hh;
+            let ext_y = sin.abs() * hw + cos.abs() * hh;
+            if ext_x <= w * 0.5 + EPS && ext_y <= h * 0.5 + EPS {
+                let sx = (rx + r.width * 0.5 - 0.5) * w;
+                let sy = (ry + r.height * 0.5 - 0.5) * h;
+                let px = (cos * sx - sin * sy + w * 0.5)
+                    .clamp(ext_x.min(w * 0.5), (w - ext_x).max(w * 0.5));
+                let py = (sin * sx + cos * sy + h * 0.5)
+                    .clamp(ext_y.min(h * 0.5), (h - ext_y).max(h * 0.5));
+                let dx_src = px - w * 0.5;
+                let dy_src = py - h * 0.5;
+                let sx2 = cos * dx_src + sin * dy_src;
+                let sy2 = -sin * dx_src + cos * dy_src;
+                rx = (sx2 / w + 0.5 - r.width * 0.5).clamp(0.0, max_x);
+                ry = (sy2 / h + 0.5 - r.height * 0.5).clamp(0.0, max_y);
+            }
+        }
+        end.rect.x = rx;
+        end.rect.y = ry;
     } else {
         let left = matches!(
             handle,
@@ -443,11 +470,6 @@ pub fn drag_crop(
                 ratio = 1.0 / ratio;
             }
             ratio *= source.height as f64 / source.width as f64;
-            let (width, height) = if left || right {
-                (x1 - x0, (x1 - x0) / ratio)
-            } else {
-                ((y1 - y0) * ratio, y1 - y0)
-            };
             let ax = if left {
                 r.x + r.width
             } else if right {
@@ -462,22 +484,60 @@ pub fn drag_crop(
             } else {
                 r.y + r.height * 0.5
             };
-            x0 = if left {
-                ax - width
-            } else if right {
-                ax
+            if (left || right) && (top || bottom) {
+                let max_w = if left { ax } else { 1.0 - ax };
+                let max_h = if top { ay } else { 1.0 - ay };
+                let w_x = x1 - x0;
+                let h_y = y1 - y0;
+                let rel_x = (w_x - r.width).abs() / r.width.max(EPS);
+                let rel_y = (h_y - r.height).abs() / r.height.max(EPS);
+                let (mut width, mut height) = if rel_x >= rel_y {
+                    (w_x, w_x / ratio)
+                } else {
+                    (h_y * ratio, h_y)
+                };
+                if width > max_w {
+                    width = max_w;
+                    height = width / ratio;
+                }
+                if height > max_h {
+                    height = max_h;
+                    width = height * ratio;
+                }
+                let min_w = minimum_x.max(minimum_y * ratio).min(max_w).min(max_h * ratio);
+                if width < min_w {
+                    width = min_w;
+                    height = width / ratio;
+                }
+                x0 = if left { ax - width } else { ax };
+                x1 = x0 + width;
+                y0 = if top { ay - height } else { ay };
+                y1 = y0 + height;
+            } else if left || right {
+                let max_w = if left { ax } else { 1.0 - ax };
+                let mut width = (x1 - x0).min(max_w);
+                let mut height = width / ratio;
+                if height > 1.0 {
+                    height = 1.0;
+                    width = height * ratio;
+                }
+                x0 = if left { ax - width } else { ax };
+                x1 = x0 + width;
+                y0 = (ay - height * 0.5).clamp(0.0, (1.0 - height).max(0.0));
+                y1 = y0 + height;
             } else {
-                ax - width * 0.5
-            };
-            x1 = x0 + width;
-            y0 = if top {
-                ay - height
-            } else if bottom {
-                ay
-            } else {
-                ay - height * 0.5
-            };
-            y1 = y0 + height;
+                let max_h = if top { ay } else { 1.0 - ay };
+                let mut height = (y1 - y0).min(max_h);
+                let mut width = height * ratio;
+                if width > 1.0 {
+                    width = 1.0;
+                    height = width / ratio;
+                }
+                x0 = (ax - width * 0.5).clamp(0.0, (1.0 - width).max(0.0));
+                x1 = x0 + width;
+                y0 = if top { ay - height } else { ay };
+                y1 = y0 + height;
+            }
         }
         end.rect = CropRect {
             x: x0,

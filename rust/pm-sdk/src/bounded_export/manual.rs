@@ -12,9 +12,12 @@ pub(super) fn finish(current: &Current<'_, '_>, raster: &mut dyn ExportRgbaRaste
     current.check()
 }
 pub(crate) fn apply(tools: &ManualToolsState, host: &RawHostBudget, raster: &mut dyn ExportRgbaRaster) -> Result<()> {
+    let count = tools.repair.count();
     let mut index = 0;
-    while index < tools.repair.count() {
+    while index < count {
         let batch = tools.repair.export_batch(index, &mut Samples::new(raster, host)?, host)?;
+        anyhow::ensure!(!batch.is_empty() && batch.len() <= count - index,
+            "incomplete manual repair replay at operation {index} of {count}");
         raster.transform(&mut |reader, origin, extent| {
             let mut source = Samples::new(reader, host)?;
             let mut frame = source.frame(origin, extent)?;

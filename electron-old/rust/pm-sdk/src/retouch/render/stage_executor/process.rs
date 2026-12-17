@@ -1,0 +1,540 @@
+use super::*;
+use input::{RunningInput, StageInput};
+use model::ModelRuntime;
+
+pub(super) fn process_stage(
+    session: &mut Session,
+    frame: &FrameExchange<'_>,
+    stage: &StageExchange,
+    running: &mut RunningInput,
+    runtime: &ModelRuntime,
+) -> Result<ProcessedStage> {
+    let raw = StageCache::new(session).raw_wrinkle_prefix(frame, stage);
+    let raw_hit = raw.is_some_and(|(_, hit)| hit);
+    let acquired = if raw_hit {
+        session.diagnostics.timings.stage_hits += 1;
+        session.diagnostics.detailed.stage_hits += 1;
+        session.retouch.touch_model(stage.index());
+        None
+    } else {
+        Some(pm_render_contract::span_timing::measure(
+            "retouch.modelAcquire",
+            "backend.total",
+            || runtime.acquire(session, frame, stage),
+        )?)
+    };
+    StageCache::new(session).invalidate(frame, stage);
+    let input = pm_render_contract::span_timing::measure(
+        "retouch.stageInput",
+        "backend.total",
+        || running.prepare(session, frame, stage),
+    )?;
+    let mut loaded = acquired
+        .as_ref()
+        .map(|m| {
+            m.slot
+                .lock()
+                .map_err(|_| anyhow::anyhow!("retouch model lock poisoned"))
+        })
+        .transpose()?;
+    let output_services = acquired.as_ref().map(|model| {
+        let mut services = crate::execution::ModelOutputServices::new(session.material_cache(), model.key.clone());
+        services.observation = Some(crate::execution::request_observation(session).clone());
+        services
+    });
+    let started = Instant::now();
+    let cache_before = session.cache_hub.request_cache_timings();
+    let inference_before = loaded
+        .as_ref()
+        .and_then(|g| g.as_ref())
+        .map_or(0.0, |m| m.inference_ms());
+    // These registered adapters keep numerical postprocessing forward, before publication/consumers.
+    let (data, feature_deltas) = match (stage.spec.prepare(), stage.spec.post()) {
+        (PreparePolicy::RoiMask { .. }, PostPolicy::RoiDelta { .. }) => {
+            let (data, deltas) = pm_render_contract::span_timing::measure(
+                "retouch.roiStage",
+                "backend.total",
+                || {
+                    process_roi(
+                        session,
+                        frame,
+                        stage,
+                        &input,
+                        loaded.as_deref_mut().and_then(|m| m.as_mut()),
+                        output_services.as_ref(),
+                        raw.map(|(prefix, _)| prefix),
+                        runtime,
+                    )
+                },
+            )?;
+            (data, Some(deltas))
+        }
+        (PreparePolicy::SkinMask(_), PostPolicy::TiledDelta) => {
+            let model = loaded
+                .as_deref_mut()
+                .and_then(|m| m.as_mut())
+                .context("retouch model missing after pool acquire")?;
+            (
+                pm_render_contract::span_timing::measure(
+                    "retouch.tiledStage",
+                    "backend.total",
+                    || process_tiled(session, frame, stage, &input, model, runtime),
+                )?,
+                None,
+            )
+        }
+        _ => bail!(
+            "incompatible retouch prepare/post contract for {}",
+            stage.spec.preset.key()
+        ),
+    };
+    let wall_ms = started.elapsed().as_secs_f64() * 1000.0;
+    let inference_after = loaded
+        .as_ref()
+        .and_then(|g| g.as_ref())
+        .map_or(0.0, |m| m.inference_ms());
+    let ort_ms = if acquired.is_some() {
+        (inference_after - inference_before).max(0.0)
+    } else {
+        0.0
+    };
+    let cache_after = session.cache_hub.request_cache_timings();
+    let cache_ms = (cache_after.key_build_ms - cache_before.key_build_ms)
+        + (cache_after.restore_ms - cache_before.restore_ms)
+        + (cache_after.persist_ms - cache_before.persist_ms);
+    session.diagnostics.timings.ort_ms += ort_ms;
+    session.diagnostics.detailed.ort_run_ms += ort_ms;
+    session.diagnostics.detailed.cpu_resample_ms += (wall_ms - ort_ms - cache_ms).max(0.0);
+    let provider = if ort_ms == 0.0 {
+        "Cached".into()
+    } else if let Some(model) = acquired.as_ref() {
+        loaded
+            .as_ref()
+            .and_then(|g| g.as_ref())
+            .and_then(|m| m.execution_provider())
+            .map(|p| format!("{p:?}"))
+            .unwrap_or_else(|| {
+                if model.cpu {
+                    "Cpu".into()
+                } else {
+                    "Cuda".into()
+                }
+            })
+    } else {
+        "Cached".into()
+    };
+    let fallback =
+        acquired.as_ref().is_some_and(|m| m.fallback) || (provider == "Cpu" && !runtime.cpu);
+    drop(loaded);
+    Ok(ProcessedStage {
+        data,
+        feature_deltas,
+        provider,
+        fallback,
+        raw_hit,
+        _model: acquired,
+    })
+}
+
+/// Face ROI stages whose fine specular/pore fidelity benefits from native full-res L1 crops
+/// when `cache.base` is a downscaled preview canvas (`PREVIEW_EDGE`).
+#[inline]
+fn supports_native_hd_roi(stage_id: StageId) -> bool {
+    matches!(
+        stage_id,
+        StageId::Blemish | StageId::BlemishMultiHead | StageId::Qyg
+    )
+}
+
+/// Populate native full-resolution L1 RGB crops into `cache.native_hd_roi_inputs` for
+/// super-resolved face ROI stages (`Blemish` 1024px, `Qyg` 512px, `BlemishMultiHead` 512px)
+/// when `cache.base` is a downscaled preview canvas (`PREVIEW_EDGE`).
+fn populate_native_hd_roi_inputs(
+    session: &mut Session,
+    frame: &FrameExchange<'_>,
+    stage: &StageExchange,
+) -> Result<()> {
+    if !supports_native_hd_roi(stage.spec.id)
+        || !matches!(frame.request.view, View::Preview | View::Comparison)
+    {
+        return Ok(());
+    }
+    let ExecKind::RoiPatch { edge, .. } = stage.spec.exec else {
+        return Ok(());
+    };
+    let (full_w, full_h) = frame.request.full;
+    let mut cpu_reused: Vec<([u32; 4], Arc<SourceRgb>)> = Vec::new();
+    let pending: Vec<([u32; 4], [u32; 4])> = {
+        let Some(cache) = session.retouch.caches[frame.request.view.slot()].as_ref() else {
+            return Ok(());
+        };
+        let (base_w, base_h) = (cache.base.width, cache.base.height);
+        if full_w <= base_w && full_h <= base_h {
+            return Ok(());
+        }
+        let Some(ctx) = cache.features.as_ref() else {
+            return Ok(());
+        };
+        let origin = ctx.origin;
+        ctx.rois(stage.index())
+            .iter()
+            .filter_map(|roi| {
+                let rect = [
+                    roi.rect[0].saturating_sub(origin[0]),
+                    roi.rect[1].saturating_sub(origin[1]),
+                    roi.rect[2].saturating_sub(origin[0]).min(base_w),
+                    roi.rect[3].saturating_sub(origin[1]).min(base_h),
+                ];
+                if rect[2] <= rect[0] || rect[3] <= rect[1] {
+                    return None;
+                }
+                if (rect[2] - rect[0]).max(rect[3] - rect[1]) >= edge as u32 {
+                    return None;
+                }
+                if cache.native_hd_roi_inputs.contains_key(&(rect, edge)) {
+                    return None;
+                }
+                // Reuse an already-fetched higher-resolution native HD crop for the same rect
+                // (e.g. 1024px Blemish -> 512px Qyg) via fast CPU area downsample, avoiding a
+                // redundant GPU region readback.
+                if let Some((_, higher)) = cache
+                    .native_hd_roi_inputs
+                    .iter()
+                    .find(|((r, e), _)| *r == rect && *e > edge)
+                {
+                    if let Ok(down) = downsample_source_rgb_area(higher, edge) {
+                        cpu_reused.push((rect, Arc::new(down)));
+                        return None;
+                    }
+                }
+                let sx0 = ((rect[0] as f64 * full_w as f64 / base_w as f64).floor() as u32)
+                    .min(full_w.saturating_sub(1));
+                let sy0 = ((rect[1] as f64 * full_h as f64 / base_h as f64).floor() as u32)
+                    .min(full_h.saturating_sub(1));
+                let sx1 = ((rect[2] as f64 * full_w as f64 / base_w as f64).ceil() as u32)
+                    .clamp(sx0 + 1, full_w);
+                let sy1 = ((rect[3] as f64 * full_h as f64 / base_h as f64).ceil() as u32)
+                    .clamp(sy0 + 1, full_h);
+                if (sx1 - sx0) <= (rect[2] - rect[0]) && (sy1 - sy0) <= (rect[3] - rect[1]) {
+                    return None;
+                }
+                Some((rect, [sx0, sy0, sx1 - sx0, sy1 - sy0]))
+            })
+            .collect()
+    };
+    if !cpu_reused.is_empty() {
+        if let Some(cache) = session.retouch.caches[frame.request.view.slot()].as_mut() {
+            for (rect, rgb) in cpu_reused {
+                cache.native_hd_roi_inputs.insert((rect, edge), rgb);
+            }
+        }
+    }
+    if pending.is_empty() {
+        return Ok(());
+    }
+    // Ensure neutral curves before rendering L1 native crops (matching `prepare_retouch_base`).
+    let neutral_curves = Recipe::default().curves;
+    let empty_local = HashMap::new();
+    apply_curves_if_changed(session, &neutral_curves, &empty_local)?;
+    let l1_p = l1_params(frame.request.params);
+    let l1_hp = backend_params(
+        session,
+        &crate::masks::strip_halide_vertical_stretch_if_pose(
+            session.doc.analysis.as_deref(),
+            &l1_p,
+        ),
+    );
+    let mut prepared = Vec::with_capacity(pending.len());
+    for (rect, [sx, sy, sw, sh]) in pending {
+        session.cancel.check()?;
+        let region = run_with_renderer_retry(session, &l1_hp, |engine| {
+            super::super::base::render_base_region(engine, sx, sy, sw, sh, &l1_hp)
+        })?;
+        let rgb = resample_rgba_to_source_rgb(
+            &region.rgba,
+            region.width as usize,
+            region.height as usize,
+            edge,
+        )?;
+        prepared.push((rect, Arc::new(rgb)));
+    }
+    if let Some(cache) = session.retouch.caches[frame.request.view.slot()].as_mut() {
+        for (rect, rgb) in prepared {
+            cache.native_hd_roi_inputs.insert((rect, edge), rgb);
+        }
+    }
+    Ok(())
+}
+
+/// Area-averaging downsample from a higher-resolution `SourceRgb` into `edge x edge`.
+fn downsample_source_rgb_area(src: &SourceRgb, edge: usize) -> Result<SourceRgb> {
+    let (sw, sh) = (src.width(), src.height());
+    anyhow::ensure!(sw > 0 && sh > 0 && edge > 0, "invalid SourceRgb downsample");
+    let px_in = src.pixels();
+    let mut pixels = vec![0.0f32; edge * edge * 3];
+    let sx_scale = sw as f64 / edge as f64;
+    let sy_scale = sh as f64 / edge as f64;
+    pixels.par_chunks_exact_mut(edge * 3).enumerate().for_each(|(y, row)| {
+        let y0 = y as f64 * sy_scale;
+        let y1 = (y as f64 + 1.0) * sy_scale;
+        let iy0 = y0.floor() as usize;
+        let iy1 = (y1.ceil() as usize).min(sh);
+        for x in 0..edge {
+            let x0 = x as f64 * sx_scale;
+            let x1 = (x as f64 + 1.0) * sx_scale;
+            let ix0 = x0.floor() as usize;
+            let ix1 = (x1.ceil() as usize).min(sw);
+            let mut sum = [0.0f64; 3];
+            let mut wsum = 0.0f64;
+            for py in iy0..iy1 {
+                let wy = (y1.min(py as f64 + 1.0) - y0.max(py as f64)).max(0.0);
+                let row_off = py * sw;
+                for px in ix0..ix1 {
+                    let w = wy * (x1.min(px as f64 + 1.0) - x0.max(px as f64)).max(0.0);
+                    let i = (row_off + px) * 3;
+                    sum[0] += w * px_in[i] as f64;
+                    sum[1] += w * px_in[i + 1] as f64;
+                    sum[2] += w * px_in[i + 2] as f64;
+                    wsum += w;
+                }
+            }
+            let inv = if wsum > 0.0 { (1.0 / wsum) as f32 } else { 0.0 };
+            row[x * 3] = (sum[0] as f32 * inv).clamp(0.0, 1.0);
+            row[x * 3 + 1] = (sum[1] as f32 * inv).clamp(0.0, 1.0);
+            row[x * 3 + 2] = (sum[2] as f32 * inv).clamp(0.0, 1.0);
+        }
+    });
+    SourceRgb::new(edge, edge, pixels)
+}
+
+/// Area-averaging downsample (or bilinear upsample) from an RGBA region into `edge x edge` `SourceRgb`.
+fn resample_rgba_to_source_rgb(rgba: &[u8], sw: usize, sh: usize, edge: usize) -> Result<SourceRgb> {
+    anyhow::ensure!(sw > 0 && sh > 0 && edge > 0 && rgba.len() == sw * sh * 4, "invalid native ROI frame");
+    let inv255 = 1.0f32 / 255.0;
+    let mut pixels = vec![0.0f32; edge * edge * 3];
+    let sx_scale = sw as f64 / edge as f64;
+    let sy_scale = sh as f64 / edge as f64;
+    let use_area = sx_scale > 1.0 || sy_scale > 1.0;
+    pixels.par_chunks_exact_mut(edge * 3).enumerate().for_each(|(y, row)| {
+        if use_area {
+            let y0 = y as f64 * sy_scale;
+            let y1 = (y as f64 + 1.0) * sy_scale;
+            let iy0 = y0.floor() as usize;
+            let iy1 = (y1.ceil() as usize).min(sh);
+            for x in 0..edge {
+                let x0 = x as f64 * sx_scale;
+                let x1 = (x as f64 + 1.0) * sx_scale;
+                let ix0 = x0.floor() as usize;
+                let ix1 = (x1.ceil() as usize).min(sw);
+                let mut sum = [0.0f64; 3];
+                let mut wsum = 0.0f64;
+                for py in iy0..iy1 {
+                    let wy = (y1.min(py as f64 + 1.0) - y0.max(py as f64)).max(0.0);
+                    let row_off = py * sw;
+                    for px in ix0..ix1 {
+                        let w = wy * (x1.min(px as f64 + 1.0) - x0.max(px as f64)).max(0.0);
+                        let i = (row_off + px) * 4;
+                        sum[0] += w * rgba[i] as f64;
+                        sum[1] += w * rgba[i + 1] as f64;
+                        sum[2] += w * rgba[i + 2] as f64;
+                        wsum += w;
+                    }
+                }
+                let inv = if wsum > 0.0 { (1.0 / (wsum * 255.0)) as f32 } else { 0.0 };
+                row[x * 3] = (sum[0] as f32 * inv).clamp(0.0, 1.0);
+                row[x * 3 + 1] = (sum[1] as f32 * inv).clamp(0.0, 1.0);
+                row[x * 3 + 2] = (sum[2] as f32 * inv).clamp(0.0, 1.0);
+            }
+        } else {
+            let fy = ((y as f64 + 0.5) * sy_scale - 0.5).clamp(0.0, (sh - 1) as f64);
+            let iy0 = fy.floor() as usize;
+            let iy1 = (iy0 + 1).min(sh - 1);
+            let ty = (fy - iy0 as f64) as f32;
+            for x in 0..edge {
+                let fx = ((x as f64 + 0.5) * sx_scale - 0.5).clamp(0.0, (sw - 1) as f64);
+                let ix0 = fx.floor() as usize;
+                let ix1 = (ix0 + 1).min(sw - 1);
+                let tx = (fx - ix0 as f64) as f32;
+                let i00 = (iy0 * sw + ix0) * 4;
+                let i10 = (iy0 * sw + ix1) * 4;
+                let i01 = (iy1 * sw + ix0) * 4;
+                let i11 = (iy1 * sw + ix1) * 4;
+                for c in 0..3 {
+                    let top = rgba[i00 + c] as f32 * (1.0 - tx) + rgba[i10 + c] as f32 * tx;
+                    let bot = rgba[i01 + c] as f32 * (1.0 - tx) + rgba[i11 + c] as f32 * tx;
+                    row[x * 3 + c] = (top * (1.0 - ty) + bot * ty) * inv255;
+                }
+            }
+        }
+    });
+    SourceRgb::new(edge, edge, pixels)
+}
+
+/// ROI adapter already returns protected/refined/normalized deltas. Resume entries are kept
+/// separately from complete feature caches on every inference/cancellation failure.
+fn process_roi(
+    session: &mut Session,
+    frame: &FrameExchange<'_>,
+    stage: &StageExchange,
+    input: &StageInput<'_>,
+    mut model: Option<&mut RetouchEndpointModel>,
+    outputs: Option<&crate::execution::ModelOutputServices>,
+    raw_prefix: Option<u64>,
+    runtime: &ModelRuntime,
+) -> Result<(StageData, Vec<features::CachedFeatureDelta512>)> {
+    populate_native_hd_roi_inputs(session, frame, stage)?;
+    let (partial_key, mut completed) = StageCache::new(session).take_partial(frame, stage, input);
+    let resumed = !completed.is_empty();
+    let gpu = StageCache::new(session).use_gpu512(
+        frame,
+        stage,
+        matches!(frame.request.view, View::Region { .. }),
+    );
+    let mut attempt = 0;
+    let result = loop {
+        let rt = &mut session.retouch;
+        let cache = match frame.request.view {
+            View::Region { .. } => rt.region_caches.last_mut().unwrap(),
+            view => rt.caches[view.slot()].as_mut().unwrap(),
+        };
+        let raw = raw_prefix.map(|prefix| (&mut rt.raw_wrinkles_512, prefix));
+        // Resumed hair patches need one joint projection below, including the already completed tiles.
+        let defer_projection = resumed && stage.spec.id == StageId::HairStrand;
+        let result = if gpu || defer_projection {
+            features::gpu512_deltas(
+                model.as_deref_mut(),
+                outputs,
+                cache,
+                stage.index(),
+                frame.request.strengths,
+                frame.sub,
+                input.rgb,
+                &mut completed,
+                raw,
+                &session.cancel,
+            )
+            .map(|(rects, deltas)| {
+                // Cached deltas contain Arc arrays; this duplicates handles, not their pixels.
+                let data = StageData::Gpu512(Gpu512Batch {
+                    full_roi_rects: rects,
+                    deltas: deltas.clone(),
+                });
+                (data, deltas)
+            })
+        } else {
+            features::sparse_deltas(
+                model.as_deref_mut(),
+                outputs,
+                cache,
+                stage.index(),
+                frame.request.strengths,
+                frame.sub,
+                input.rgb,
+                &mut completed,
+                raw,
+                &session.cancel,
+            )
+            .map(|(patches, deltas)| (StageData::Sparse(patches), deltas))
+        };
+        match result {
+            Err(ref error) if attempt == 0 && runtime.reclaim_for_oom(session, error) => {
+                attempt += 1;
+            }
+            result => break result,
+        }
+    };
+    let (data, deltas) = match result {
+        Ok(output) => output,
+        Err(error) => {
+            StageCache::new(session).retain_partial(partial_key, completed);
+            return Err(error);
+        }
+    };
+    if resumed && !gpu {
+        let cache = session.retouch.cache_mut(frame.request.view).unwrap();
+        let patches =
+            features::sparse_deltas_from_cached(cache, stage.index(), &deltas, &session.cancel)?;
+        Ok((StageData::Sparse(patches), deltas))
+    } else {
+        Ok((data, deltas))
+    }
+}
+
+fn process_tiled(
+    session: &mut Session,
+    frame: &FrameExchange<'_>,
+    stage: &StageExchange,
+    input: &StageInput<'_>,
+    model: &mut RetouchEndpointModel,
+    runtime: &ModelRuntime,
+) -> Result<StageData> {
+    let request = &frame.request;
+    let (need_rect, halo, feature_rects) = {
+        let cache = session.retouch.cache_mut(request.view).unwrap();
+        let (need_rect, halo) = compute_tiled_need_rect(
+            request.view,
+            stage.exec_pos,
+            stage.index(),
+            frame.rect.x,
+            frame.rect.y,
+            request.strengths,
+            cache,
+            request.any_features,
+        );
+        let rects = if request.any_features
+            && matches!(request.view, View::Full | View::Preview | View::Comparison)
+        {
+            cache
+                .features
+                .as_ref()
+                .map(|f| f.rects_for_strengths(request.strengths))
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        (need_rect, halo, rects)
+    };
+    let upstream_bits = (!request.interactive && matches!(request.view, View::Region { .. }))
+        .then(|| dependency_bits(&stage.upstream));
+    let mut attempt = 0;
+    let (pixels, blocks) = loop {
+        let (result, blocks) = {
+            let rt = &mut session.retouch;
+            let cache = match request.view {
+                View::Region { .. } => rt.region_caches.last_mut().unwrap(),
+                view => rt.caches[view.slot()].as_mut().unwrap(),
+            };
+            let mut blocks = upstream_bits.as_deref().map(|upstream_bits| TiledBlockCtx {
+                geom_key: frame.geom_key,
+                upstream_bits,
+                full_w: request.full.0,
+                full_h: request.full.1,
+                hits: &rt.tiled_block_cache,
+                new_blocks: Vec::new(),
+            });
+            let result = tiled_endpoint(
+                model,
+                cache,
+                stage.index(),
+                request.strengths,
+                frame.sub,
+                input.rgb,
+                need_rect,
+                halo,
+                &feature_rects,
+                blocks.as_mut(),
+                &session.cancel,
+            );
+            (result, blocks.map(|b| b.new_blocks).unwrap_or_default())
+        };
+        match result {
+            Ok(pixels) => break (pixels, blocks),
+            Err(ref error) if attempt == 0 && runtime.reclaim_for_oom(session, error) => {
+                attempt += 1;
+            }
+            Err(error) => return Err(error),
+        }
+    };
+    StageCache::new(session).commit_tiled(frame, stage, need_rect, &pixels, blocks)?;
+    Ok(StageData::Full(pixels))
+}

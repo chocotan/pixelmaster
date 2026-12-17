@@ -86,15 +86,12 @@ fn ensure_denoise_prepared_inner(
             .ok_or_else(|| anyhow!("renderer source size missing"))?;
         (id, revision, width, height)
     };
+    let model = ModelCatalogSnapshot::capture_runtime()?
+        .verified_runtime_path(guard.config.models()?, "rawnind_bayer")?;
     if guard.sync.denoise_ready == Some((id, revision)) {
         return Ok(());
     }
     guard.configure_ai_runtime()?;
-    let model =
-        pm_ai::model_paths::resolve_model_file(guard.config.models()?, "rawnind_bayer.onnx");
-    if !model.is_file() {
-        return Err(anyhow!("AI 降噪模型缺失: {}", model.display()));
-    }
     let (raw, crop) = pm_engine::decode::acquire_bayer_for_source(&path, width, height)?;
     let model_str = model
         .to_str()
@@ -121,22 +118,103 @@ fn ensure_denoise_prepared_inner(
     Ok(())
 }
 
+fn recover_headless_renderer_after_device_loss(
+    guard: &mut Session,
+    gen_before: u64,
+) -> anyhow::Result<()> {
+    let gpu = guard.cache_hub.gpu_coordinator();
+    if gpu.device_generation() == gen_before {
+        gpu.device_lost();
+    }
+    let evicted_analysis =
+        crate::runtime::analysis_models::unload_stale_device_generation_analysis_models(&gpu);
+    let evicted_retouch = guard.retouch_pool.unload_stale_device_generation(&gpu);
+    let new_gen = gpu.device_generation();
+
+    // Isolate the lost device completely before creating the replacement renderer.
+    guard.engine = None;
+    let (fresh, path) = guard.config.spawn()?;
+    guard
+        .cache_hub
+        .update_gpu_device_identity(fresh.backend_identity())?;
+    #[cfg(feature = "wgpu-backend")]
+    fresh.set_node_cache_coordinator(Some(guard.materials.cache.clone()))?;
+    guard
+        .retouch_pool
+        .ensure_reclaim_hook(&guard.cache_hub.gpu_coordinator());
+    guard.engine = Some(fresh);
+    guard.worker_path = path;
+
+    // Rehydrate verified host materials only (never borrow old-generation GPU state).
+    let saved_dcp = guard.sync.active_dcp_key.clone();
+    guard.sync.active_dcp_key = None;
+    guard.sync.active_dcp_stamp = None;
+    guard.sync.denoise_ready = None;
+    guard.sync.base_preview_cache = None;
+    guard.sync.last_active_face = -2.0;
+    guard.sync.last_geometry_sig.clear();
+    guard.sync.last_curves_sig.clear();
+    guard.sync.last_global_curves = None;
+    guard.sync.last_local_curves.clear();
+
+    if let Some((dcp_path, dcp_amt)) = saved_dcp {
+        let _ = apply_dcp_to_session(guard, Some(&dcp_path), dcp_amt as f32)?;
+    } else if let Some(decoded) = guard.doc.decoded.clone() {
+        let engine = guard
+            .engine
+            .as_ref()
+            .ok_or_else(|| anyhow!("renderer missing after recovery"))?;
+        engine.load_source(&decoded)?;
+        #[cfg(feature = "wgpu-backend")]
+        guard.sync.raw_owned.source_loaded(decoded);
+        if let Some(analysis) = guard.doc.analysis.clone() {
+            upload_analysis_to_engine(engine.as_ref(), &analysis, -1.0)?;
+        }
+    }
+    pm_ai::portrait_trace::event("renderer_device_loss_recovery", || {
+        serde_json::json!({
+            "old_generation": gen_before,
+            "new_generation": new_gen,
+            "evicted_analysis_slots": evicted_analysis,
+            "evicted_retouch_slots": evicted_retouch,
+            "rehydrated_source": guard.doc.decoded.is_some(),
+            "rehydrated_analysis": guard.doc.analysis.is_some(),
+        })
+    });
+    Ok(())
+}
+
 pub(crate) fn run_with_renderer_retry<T>(
     guard: &mut Session,
     params: &AdjustParams,
     op: impl Fn(&dyn RenderBackend) -> anyhow::Result<T>,
 ) -> anyhow::Result<T> {
     guard.cancel.check()?;
-    let was_unavailable = {
+    let gen_before = guard.cache_hub.gpu_coordinator().device_generation();
+    let unavailable_retry = {
         let engine = guard
             .engine
             .as_ref()
             .ok_or_else(|| anyhow!("renderer missing"))?;
         if engine.renderer_state().ok() == Some(pm_render_contract::RendererState::Unavailable) {
-            engine.explicit_retry_renderer()?;
-            true
+            Some(engine.explicit_retry_renderer())
         } else {
-            false
+            None
+        }
+    };
+    let was_unavailable = match unavailable_retry {
+        None => false,
+        Some(Ok(())) => true,
+        Some(Err(err)) => {
+            if guard.owns_renderer
+                && uses_wgpu_backend(guard)
+                && pm_ai::session::is_cuda_device_loss_message(&format!("{err:#}"))
+            {
+                recover_headless_renderer_after_device_loss(guard, gen_before)?;
+                true
+            } else {
+                return Err(err);
+            }
         }
     };
     if was_unavailable {
@@ -164,14 +242,23 @@ pub(crate) fn run_with_renderer_retry<T>(
         }
     };
     guard.cancel.check()?;
-    {
+    let retry_result = {
         let engine = guard
             .engine
             .as_ref()
             .ok_or_else(|| anyhow!("renderer missing"))?;
-        engine
-            .explicit_retry_renderer()
-            .map_err(|retry_err| anyhow!("{first_err}; retry failed: {retry_err}"))?;
+        engine.explicit_retry_renderer()
+    };
+    if let Err(retry_err) = retry_result {
+        let device_lost = pm_ai::session::is_cuda_device_loss_message(&format!("{first_err:#}"))
+            || pm_ai::session::is_cuda_device_loss_message(&format!("{retry_err:#}"))
+            || guard.cache_hub.gpu_coordinator().device_generation() != gen_before;
+        if guard.owns_renderer && uses_wgpu_backend(guard) && device_lost {
+            recover_headless_renderer_after_device_loss(guard, gen_before)
+                .map_err(|rec_err| anyhow!("{first_err}; retry failed: {rec_err}"))?;
+        } else {
+            return Err(anyhow!("{first_err}; retry failed: {retry_err}"));
+        }
     }
     guard.sync.denoise_ready = None;
     ensure_denoise_prepared(guard, params)?;
@@ -331,26 +418,38 @@ pub(crate) fn install_analysis(
 ) -> anyhow::Result<()> {
     guard.cancel.check()?;
     let analysis_payload_key = crate::snapshot::analysis_payload_key_for_handle(&analysis);
-    install_analysis_with_payload_key(guard, analysis, analysis_payload_key)
+    install_analysis_with_payload_key(guard, analysis, analysis_payload_key, || Ok(()))
 }
 
 pub(crate) fn install_analysis_with_payload_key(
     guard: &mut Session,
     analysis: Arc<PhotoAnalysis>,
     analysis_payload_key: String,
+    publish: impl FnOnce() -> Result<()>,
 ) -> anyhow::Result<()> {
     guard.cancel.check()?;
     if guard.doc.analysis.is_some() && guard.doc.analysis_payload_key.as_ref()==Some(&analysis_payload_key) {
+        publish()?;
         guard.events.emit(DomainEvent::AnalysisInstalled {
             faces:analysis.context.faces.len() as u32,poses:analysis.context.poses.len() as u32,from_cache:false,
         });
         guard.doc.analysis=Some(analysis);
-        schedule_installed_analysis_prepare(guard)?;
+        schedule_installed_analysis_prepare(guard);
         return Ok(());
     }
     if let Some(engine) = guard.engine.as_ref() {
-        upload_analysis_to_engine(engine.as_ref(), &analysis, -1.0)?;
+        let upload = upload_analysis_to_engine(engine.as_ref(), &analysis, -1.0);
+        if let Err(error) = upload.and_then(|()| publish()) {
+            if let Some(old) = guard.doc.analysis.as_ref() {
+                if let Err(restore) = upload_analysis_to_engine(engine.as_ref(), old, guard.sync.last_active_face) {
+                    eprintln!("[pm-sdk] restore previous analysis sidecars: {restore:#}");
+                }
+            }
+            return Err(error);
+        }
         guard.sync.last_active_face = -1.0;
+    } else {
+        publish()?;
     }
     guard.sync.last_geometry_sig.clear();
     guard.retouch.invalidate_active_photo_preserving_l2();
@@ -365,11 +464,11 @@ pub(crate) fn install_analysis_with_payload_key(
     guard.doc.analysis = Some(analysis);
     guard.doc.analysis_payload_key = Some(analysis_payload_key);
     guard.sync.base_preview_cache = None;
-    schedule_installed_analysis_prepare(guard)?;
+    schedule_installed_analysis_prepare(guard);
     Ok(())
 }
 
-fn schedule_installed_analysis_prepare(guard: &mut Session) -> anyhow::Result<()> {
+fn schedule_installed_analysis_prepare(guard: &mut Session) {
     guard.doc.analysis_contract = None;
     if let Some(source_id) = guard.doc.source_sha256 {
         guard.materials.cache.invalidate_analysis(source_id);
@@ -379,11 +478,11 @@ fn schedule_installed_analysis_prepare(guard: &mut Session) -> anyhow::Result<()
     }
     if let Some(recipe) = guard.latest_recipe.as_ref() {
         if let Err(error) = guard.schedule_retouch_preprocess_for_current_recipe(recipe) {
-            if error.is::<SdkCancellation>() { return Err(error); }
+            // The analysis is already published. Cancellation only stops speculative work.
+            if error.is::<SdkCancellation>() { return; }
             eprintln!("[pm-sdk] semantic preparation unavailable: {error:#}");
         }
     }
-    Ok(())
 }
 
 pub(crate) fn apply_dcp_to_session(
@@ -395,7 +494,9 @@ pub(crate) fn apply_dcp_to_session(
     let cleaned = dcp_path.map(str::trim).filter(|s| !s.is_empty());
     let target_key = cleaned.map(|p| (p.to_string(), amt_i));
     let target_stamp = cleaned.map(|p| source_stamp(Path::new(p))).transpose()?;
-    if guard.sync.active_dcp_key == target_key && guard.sync.active_dcp_stamp == target_stamp {
+    let digest = cleaned.map(|p| guard.cache_hub.dcp_sha256(Path::new(p))).transpose()?;
+    let same_profile = guard.doc.dcp_content_sha256 == digest && guard.sync.active_dcp_stamp == target_stamp;
+    if guard.sync.active_dcp_key == target_key && same_profile {
         return Ok(false);
     }
     let Some(base) = guard.doc.decoded.clone() else {
@@ -407,7 +508,7 @@ pub(crate) fn apply_dcp_to_session(
     let profiled = match target_key.as_ref() {
         None => None,
         Some((path, amt)) => {
-            let cached = (guard.sync.active_dcp_stamp == target_stamp
+            let cached = (same_profile
                 && guard
                     .sync
                     .active_dcp_key
@@ -419,12 +520,16 @@ pub(crate) fn apply_dcp_to_session(
                 Some(profile) => profile,
                 None => Arc::new(dcp::load_dcp(Path::new(path))?),
             };
-            guard.sync.dcp_cache.insert(path.clone(), loaded.clone());
-            Some(Arc::new(loaded.apply_to_decoded(
+            let image = Arc::new(loaded.apply_to_decoded(
                 &base,
                 guard.doc.raw_color_meta.as_ref(),
                 *amt as f32,
-            )))
+            ));
+            if Some(guard.cache_hub.dcp_sha256(Path::new(path))?) != digest {
+                bail!("DCP profile changed while developing the source; retry");
+            }
+            guard.sync.dcp_cache.insert(path.clone(), loaded);
+            Some(image)
         }
     };
 
@@ -446,9 +551,8 @@ pub(crate) fn apply_dcp_to_session(
 
     #[cfg(feature = "wgpu-backend")]
     guard.sync.raw_owned.source_loaded(profiled.unwrap_or(base));
-    guard.doc.dcp_content_sha256 = target_key
-        .as_ref()
-        .and_then(|(path, _)| guard.cache_hub.dcp_sha256(Path::new(path)).ok());
+    guard.doc.dcp_content_sha256 = digest;
+    guard.invalidate_global_histogram();
     guard.sync.active_dcp_key = target_key;
     guard.sync.active_dcp_stamp = target_stamp;
     guard.sync.denoise_ready = None;

@@ -1,5 +1,6 @@
 use super::CACHE_MAGIC;
 use crate::analyzer::{AnalysisScope, MODEL_REVISION};
+use crate::{model_manifest::ModelArtifact, model_paths::ModelCatalogSnapshot};
 use sha2::{Digest, Sha256};
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -7,26 +8,14 @@ use std::path::{Path, PathBuf};
 pub const MODELSET_SALT: &[u8] = &*b"pm-ai-modelset-cache-v2\0";
 const BASE_SCOPE_TAG: &[u8] = b"analysis-scope:base-v1\0";
 
-// Base person/face/clothes analysis models (excludes body-shaping models).
-pub(super) const BASE_ANALYSIS_MODEL_FILES: [&str; 9] = [
-    "scrfd_2.5g_bnkps.onnx",
-    "landmark_2d106.onnx",
-    "yolov8n_pose.onnx",
-    crate::body_parser::MODEL_FILENAME,
-    "face_parsing_segnext22.onnx",
-    "face_slim_flow.onnx",
-    "face_smooth_flow.onnx",
-    "pm_landmark_142.onnx",
-    "pm_landmark_ext52.onnx",
-];
-
-// Keep in sync with the files loaded by NativePhotoAnalyzer::analyze.
+// Legacy inventory fixtures. Runtime membership comes from the request catalog.
+#[cfg(test)]
 pub(super) const ANALYSIS_MODEL_FILES: [&str; 13] = [
     "scrfd_2.5g_bnkps.onnx",
     "landmark_2d106.onnx",
     "yolov8n_pose.onnx",
     crate::body_parser::MODEL_FILENAME,
-    "face_parsing_segnext22.onnx",
+    "face_parsing_segnext22_det_v2.onnx",
     "face_slim_flow.onnx",
     "face_smooth_flow.onnx",
     "body_slim_flow.onnx",
@@ -37,11 +26,51 @@ pub(super) const ANALYSIS_MODEL_FILES: [&str; 13] = [
     crate::body_shaping_local_v1::MODEL_FILENAME,
 ];
 
-fn model_files_for_scope(scope: AnalysisScope) -> &'static [&'static str] {
-    match scope {
-        AnalysisScope::Base => &BASE_ANALYSIS_MODEL_FILES,
-        AnalysisScope::Full => &ANALYSIS_MODEL_FILES,
+struct ModelFile<'a> {
+    id: &'static str,
+    revision: &'a str,
+    external: &'a str,
+    pin: Option<&'a ModelArtifact>,
+    path: Option<PathBuf>,
+}
+
+fn model_files_for_scope<'a>(
+    catalog: &'a ModelCatalogSnapshot,
+    directory: &Path,
+    scope: AnalysisScope,
+) -> Option<(Vec<ModelFile<'a>>, bool)> {
+    catalog.validate_analysis(scope).ok()?;
+    let mut files = Vec::new();
+    let mut incomplete = false;
+    for binding in catalog.bindings(scope) {
+        let Some(record) = &binding.record else { continue };
+        let path = binding.installed_path(directory).ok()?;
+        incomplete |= binding.entry.required && path.is_none();
+        let id = binding.kind.id();
+        let revision = record.source.revision.as_str();
+        let pin = &record.artifact;
+        files.push(ModelFile { id, revision, external: "", pin: Some(pin), path: path.clone() });
+        if let Some(path) = path {
+            for (external, data) in &pin.external_data {
+                files.push(ModelFile {
+                    id, revision, external, pin: Some(data), path: Some(path.with_file_name(external)),
+                });
+            }
+        }
     }
+    if incomplete {
+        if ModelCatalogSnapshot::entered().is_some() {
+            return None;
+        }
+        // Legacy, standalone inventory also tracks unregistered development candidates.
+        for binding in catalog.bindings(scope).filter(|b| b.record.is_none()) {
+            files.push(ModelFile {
+                id: binding.kind.id(), revision: "", external: "", pin: None,
+                path: binding.installed_path(directory).ok()?,
+            });
+        }
+    }
+    Some((files, incomplete))
 }
 
 /// Identity of one cacheable analysis.
@@ -156,27 +185,15 @@ pub fn modelset_file_stamps_for_scope(
     scope: AnalysisScope,
 ) -> Option<Vec<Option<pm_cache::SourceFileStat>>> {
     let directory = std::fs::canonicalize(models_dir).ok()?;
-    model_files_for_scope(scope).iter().map(|name| {
-        let Some(path) = crate::model_paths::resolve_runtime_model_file(&directory, name) else {
-            return Some(None);
-        };
-        match std::fs::metadata(&path) {
-            Ok(meta) if meta.is_file() => pm_cache::stat_file(&path).ok().map(Some),
-            Ok(_) => None,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                match path.symlink_metadata() {
-                    Err(missing) if missing.kind() == std::io::ErrorKind::NotFound => Some(None),
-                    _ => None,
-                }
-            }
-            Err(_) => None,
-        }
+    let catalog = ModelCatalogSnapshot::capture().ok()?;
+    let (files, _) = model_files_for_scope(&catalog, &directory, scope)?;
+    files.iter().map(|file| {
+        file.path.as_deref().map(pm_cache::stat_file).transpose().ok()
     }).collect()
 }
 
-/// Hash the canonical directory, input versions, metadata and contents of all present models
-/// in a single parallel pass, returning both the modelset digest and every verified file hash so
-/// downstream model loaders avoid redundant multi-hundred-MB SHA-256 passes.
+/// Hash graphs and declared initializers in stable adapter order. Return the file hashes
+/// from the same pass for the SDK's per-file digest cache.
 pub fn modelset_key_with_file_hashes(
     models_dir: &Path,
 ) -> Option<([u8; 32], Vec<(PathBuf, pm_cache::SourceFileStat, [u8; 32])>)> {
@@ -188,84 +205,25 @@ pub fn modelset_key_with_file_hashes_for_scope(
     scope: AnalysisScope,
 ) -> Option<([u8; 32], Vec<(PathBuf, pm_cache::SourceFileStat, [u8; 32])>)> {
     let directory = std::fs::canonicalize(models_dir).ok()?;
-    let directory_bytes = directory.as_os_str().as_encoded_bytes();
-    let model_files = model_files_for_scope(scope);
-
-    enum EntryState {
-        Present {
-            canonical: PathBuf,
-            len: u64,
-            mtime_nanos: u128,
-            stat: pm_cache::SourceFileStat,
-            sha: [u8; 32],
-        },
-        Missing,
-    }
-
-    // Resolve paths and hash present weights in parallel using the shared verified file cache.
-    let mut paths: Vec<(&str, Option<PathBuf>, Option<(u64, u128)>)> = Vec::with_capacity(model_files.len());
-    for &name in model_files {
-        let Some(path) = crate::model_paths::resolve_runtime_model_file(&directory, name) else {
-            paths.push((name, None, None));
-            continue;
-        };
-        match std::fs::metadata(&path) {
-            Ok(meta) if meta.is_file() => {
-                let mtime = meta
-                    .modified()
-                    .ok()?
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .ok()?
-                    .as_nanos();
-                paths.push((name, Some(path), Some((meta.len(), mtime))));
-            }
-            Ok(_) => return None,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                match path.symlink_metadata() {
-                    Err(missing) if missing.kind() == std::io::ErrorKind::NotFound => {
-                        paths.push((name, Some(path), None));
-                    }
-                    _ => return None,
+    let catalog = ModelCatalogSnapshot::capture().ok()?;
+    let (files, incomplete) = model_files_for_scope(&catalog, &directory, scope)?;
+    let entries = std::thread::scope(|threads| {
+        let handles: Vec<_> = files.iter().filter_map(|file| {
+            let path = file.path.as_deref()?;
+            Some(threads.spawn(move || {
+                let canonical = path.canonicalize().ok()?;
+                let (sha, stat) = crate::model_manifest::cached_or_compute_file_sha256(&canonical).ok()?;
+                if pm_cache::stat_file(path).ok()? != stat {
+                    return None;
                 }
-            }
-            Err(_) => return None,
-        }
-    }
-
-    let entries: Option<Vec<(&str, EntryState)>> = std::thread::scope(|scope_threads| {
-        let handles: Vec<_> = paths
-            .iter()
-            .map(|(name, path_opt, meta_opt)| {
-                let name = *name;
-                let meta_opt = *meta_opt;
-                scope_threads.spawn(move || -> Option<(&str, EntryState)> {
-                    let (Some(path), Some((len, mtime_nanos))) = (path_opt.as_ref(), meta_opt) else {
-                        return Some((name, EntryState::Missing));
-                    };
-                    let canonical = std::fs::canonicalize(path).ok()?;
-                    let (sha, stat) = crate::model_manifest::cached_or_compute_file_sha256(&canonical).ok()?;
-                    Some((
-                        name,
-                        EntryState::Present {
-                            canonical,
-                            len,
-                            mtime_nanos,
-                            stat,
-                            sha,
-                        },
-                    ))
-                })
-            })
-            .collect();
-        let mut out = Vec::with_capacity(handles.len());
-        for h in handles {
-            out.push(h.join().ok()??);
-        }
-        Some(out)
-    });
-    let entries = entries?;
+                Some((file, canonical, stat, sha))
+            }))
+        }).collect();
+        handles.into_iter().map(|h| h.join().ok()?).collect::<Option<Vec<_>>>()
+    })?;
 
     let mut hash = Sha256::new();
+    hash.update(b"pm-analysis-modelset-v3\0");
     if scope == AnalysisScope::Base {
         hash.update(BASE_SCOPE_TAG);
     } else {
@@ -274,34 +232,37 @@ pub fn modelset_key_with_file_hashes_for_scope(
         hash.update(crate::body_shaping_local_v1::INPUT_VERSION.as_bytes());
         hash.update(crate::body_shaping_scene::RGB_RECONSTRUCTION_VERSION.as_bytes());
     }
-    hash.update((directory_bytes.len() as u64).to_le_bytes());
-    hash.update(directory_bytes);
+    // Standalone inventory callers can compare incomplete/unverified installations.
+    // These keys must never be usable by an entered, manifest-verified request.
+    if incomplete {
+        hash.update(b"inventory\0");
+        hash.update(catalog.fingerprint(scope));
+        let directory_bytes = directory.as_os_str().as_encoded_bytes();
+        hash.update((directory_bytes.len() as u64).to_le_bytes());
+        hash.update(directory_bytes);
+    }
     let mut file_hashes = Vec::new();
-    for (name, state) in entries {
-        hash.update((name.len() as u64).to_le_bytes());
-        hash.update(name.as_bytes());
-        match state {
-            EntryState::Present {
-                canonical,
-                len,
-                mtime_nanos,
-                stat,
-                sha,
-            } => {
-                hash.update([1]);
-                hash.update(len.to_le_bytes());
-                hash.update(mtime_nanos.to_le_bytes());
-                hash.update(sha);
-                file_hashes.push((canonical, stat, sha));
+    for (file, canonical, stat, sha) in entries {
+        if !incomplete || !file.external.is_empty() {
+            let pin = file.pin?;
+            if pin.bytes != stat.byte_len || !pin.matches_sha(&sha) {
+                return None;
             }
-            EntryState::Missing => hash.update([0]),
+        } else {
+            hash.update(stat.mtime_ns.to_le_bytes());
         }
+        for field in [file.id, file.revision, file.external] {
+            hash.update((field.len() as u64).to_le_bytes());
+            hash.update(field.as_bytes());
+        }
+        hash.update(stat.byte_len.to_le_bytes());
+        hash.update(sha);
+        file_hashes.push((canonical, stat, sha));
     }
     Some((hash.finalize().into(), file_hashes))
 }
 
-/// Hash the canonical directory, input versions, metadata and contents of all present models.
-/// Missing models hash as absent so installing one invalidates a detector-only cache.
+/// For an entered request, only verified, active weights contribute to the content key.
 pub fn modelset_key(models_dir: &Path) -> Option<[u8; 32]> {
     modelset_key_for_scope(models_dir, AnalysisScope::Full)
 }

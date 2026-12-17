@@ -36,16 +36,6 @@ pub(crate) fn system_total_ram_bytes() -> u64 {
     8 * 1024 * 1024 * 1024
 }
 
-pub(crate) fn physical_device_key_from_identity(identity: &GpuIdentity) -> PhysicalDeviceKey {
-    PhysicalDeviceKey {
-        adapter_name: identity.name.clone(),
-        backend: identity.backend.clone(),
-        pci_bus_id: None,
-        uuid: (!identity.uuid.is_empty()).then(|| identity.uuid.clone()),
-        device_index: (identity.device_index >= 0).then_some(identity.device_index),
-    }
-}
-
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct RequestCacheTimings {
     pub key_build_ms: f64,
@@ -75,6 +65,25 @@ struct VerifiedDigestManifest {
     digests: Vec<Option<[u8; 32]>>,
 }
 
+pub(crate) fn validate_base_models(models: &Path) -> Result<()> {
+    let catalog = crate::ModelCatalogSnapshot::capture()?;
+    let _guard = catalog.enter();
+    for kind in catalog.required_analysis_models(pm_ai::analyzer::AnalysisScope::Base) {
+        kind.resolve_required_for_explicit_feature(models)
+            .with_context(|| format!("局部识别模型缺失或校验失败：{}", kind.filename()))?;
+    }
+    Ok(())
+}
+
+pub(crate) use pm_ai::analysis_cache::has_usable_masks;
+
+type Renderer = (Box<dyn pm_engine::RenderBackend>, String);
+
+struct GpuBinding {
+    identity: Option<GpuIdentity>,
+    coordinator: Arc<crate::runtime::GlobalGpuBudgetCoordinator>,
+}
+
 pub(crate) struct SessionCacheHub {
     cache_root: Option<PathBuf>,
     store: Option<Arc<CacheStore>>,
@@ -83,11 +92,12 @@ pub(crate) struct SessionCacheHub {
     raw_coordinator: Option<Arc<RawDecodeCoordinator>>,
     pub(crate) decoded_cache: Mutex<crate::DecodedLruCache>,
     ram_budgets: RamLruBudgets,
-    gpu_coordinator: Mutex<Arc<crate::runtime::GlobalGpuBudgetCoordinator>>,
+    gpu: Mutex<GpuBinding>,
+    pending_renderer: Mutex<Option<Renderer>>,
     model_digests: Mutex<HashMap<PathBuf, (SourceFileStat, Option<SourceFileStat>, [u8; 32], Option<[u8; 32]>)>>,
-    modelset_digests: Mutex<HashMap<(PathBuf, pm_ai::analyzer::AnalysisScope), (Vec<Option<SourceFileStat>>, [u8; 32])>>,
+    modelset_digests: Mutex<HashMap<(PathBuf, pm_ai::analyzer::AnalysisScope, [u8; 32]), (Vec<Option<SourceFileStat>>, [u8; 32])>>,
     dcp_digests: Mutex<HashMap<PathBuf, (SourceFileStat, [u8; 32])>>,
-    analysis_component_digests: Mutex<HashMap<(String, [u8; 32]), [u8; 32]>>,
+    analysis_component_digests: Mutex<HashMap<String, (SourceFileStat, [u8; 32])>>,
     live_analysis_digest: Mutex<Option<(Weak<pm_ai::analyzer::PhotoAnalysis>, [u8; 32])>>,
     request_cache_timings: Mutex<RequestCacheTimings>,
     retouch_preprocess: Arc<crate::retouch::model_pool::RetouchPreprocessCache>,
@@ -96,8 +106,6 @@ pub(crate) struct SessionCacheHub {
 impl SessionCacheHub {
     pub fn new(cache_dir: Option<&Path>) -> Self {
         let spool_budget = SpoolBudget::global();
-        let ram_budgets = RamLruBudgets::for_total_ram_bytes(system_total_ram_bytes());
-
         let (cache_root, store, spool_dir) = if let Some(dir) = cache_dir {
             let store_root = dir.join("pm-cache");
             let spool_dir = store_root.join("spools");
@@ -107,7 +115,7 @@ impl SessionCacheHub {
             }
             (Some(store_root), opened, spool_dir)
         } else {
-            (None, None, std::env::temp_dir().join("pixelmaster-spool"))
+            (None, None, std::env::temp_dir().join("pixelmaster-native-spool"))
         };
 
         let raw_coordinator = store.as_ref().map(|s| {
@@ -118,14 +126,24 @@ impl SessionCacheHub {
             ))
         });
 
-        let lock_dir = cache_root
-            .as_ref()
-            .map(|r| r.join(CachePartition::IndexAndControl.subdir()));
-        let gpu_coordinator = Mutex::new(crate::runtime::global_gpu_coordinator(
-            PhysicalDeviceKey::default(),
-            lock_dir,
-        ));
+        Self::with_storage(cache_root, store, raw_coordinator)
+    }
 
+    fn unbound_gpu(root: Option<&Path>) -> GpuBinding {
+        let lock_dir = root.map(|r| r.join(CachePartition::IndexAndControl.subdir()));
+        GpuBinding {
+            identity: None,
+            coordinator: crate::runtime::global_gpu_coordinator(PhysicalDeviceKey::default(), lock_dir),
+        }
+    }
+
+    fn with_storage(
+        cache_root: Option<PathBuf>,
+        store: Option<Arc<CacheStore>>,
+        raw_coordinator: Option<Arc<RawDecodeCoordinator>>,
+    ) -> Self {
+        let ram_budgets = RamLruBudgets::for_total_ram_bytes(system_total_ram_bytes());
+        let gpu = Mutex::new(Self::unbound_gpu(cache_root.as_deref()));
         let sparse_persistence = store.as_ref().and_then(|store| {
             crate::retouch::SparseDeltaPersistence::new(Arc::clone(store))
                 .map_err(|error| eprintln!("[pm-sdk] requestCache: {error:#}"))
@@ -135,11 +153,12 @@ impl SessionCacheHub {
             cache_root,
             store,
             sparse_persistence,
-            spool_budget,
+            spool_budget: SpoolBudget::global(),
             raw_coordinator,
             decoded_cache: Mutex::new(crate::DecodedLruCache::new(ram_budgets.decode_lru_bytes)),
             ram_budgets,
-            gpu_coordinator,
+            gpu,
+            pending_renderer: Mutex::new(None),
             model_digests: Mutex::new(HashMap::new()),
             modelset_digests: Mutex::new(HashMap::new()),
             dcp_digests: Mutex::new(HashMap::new()),
@@ -191,17 +210,65 @@ impl SessionCacheHub {
     }
 
     pub fn gpu_coordinator(&self) -> Arc<crate::runtime::GlobalGpuBudgetCoordinator> {
-        Arc::clone(&self.gpu_coordinator.lock().unwrap_or_else(|p| p.into_inner()))
+        self.gpu.lock().unwrap_or_else(|p| p.into_inner()).coordinator.clone()
     }
 
-    pub fn update_gpu_device_identity(&self, identity: &GpuIdentity) {
-        let key = physical_device_key_from_identity(identity);
+    pub fn update_gpu_device_identity(&self, identity: &GpuIdentity) -> Result<()> {
+        let key = PhysicalDeviceKey::from_renderer(identity);
         let lock_dir = self
             .cache_root
             .as_ref()
             .map(|r| r.join(CachePartition::IndexAndControl.subdir()));
-        let coord = crate::runtime::global_gpu_coordinator(key, lock_dir);
-        *self.gpu_coordinator.lock().unwrap_or_else(|p| p.into_inner()) = coord;
+        let coordinator = crate::runtime::global_gpu_coordinator(key, lock_dir);
+        let mut gpu = self.gpu.lock().unwrap_or_else(|p| p.into_inner());
+        anyhow::ensure!(gpu.identity.is_none() || Arc::ptr_eq(&gpu.coordinator, &coordinator),
+            "renderer device differs from the adapter pinned for background analysis");
+        *gpu = GpuBinding { identity: Some(identity.clone()), coordinator };
+        Ok(())
+    }
+
+    pub(crate) fn take_renderer(&self, config: &crate::SdkConfig) -> Result<Renderer> {
+        let mut pending = self.pending_renderer.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(renderer) = pending.take() {
+            return Ok(renderer);
+        }
+        let renderer = config.spawn()?;
+        self.update_gpu_device_identity(renderer.0.backend_identity())?;
+        Ok(renderer)
+    }
+
+    pub(crate) fn close_renderer(hub: &mut Arc<Self>) {
+        let pending = hub.pending_renderer.lock().unwrap_or_else(|p| p.into_inner()).take();
+        drop(pending);
+        if let Some(owned) = Arc::get_mut(hub) {
+            owned.gpu = Mutex::new(Self::unbound_gpu(owned.cache_root.as_deref()));
+        } else {
+            // Earlier jobs keep their device and ledger. Do not reopen or reconcile a live store.
+            *hub = Arc::new(Self::with_storage(
+                hub.cache_root.clone(), hub.store.clone(), hub.raw_coordinator.clone(),
+            ));
+        }
+    }
+
+    pub(crate) fn renderer_identity(&self) -> Option<GpuIdentity> {
+        self.gpu.lock().unwrap_or_else(|p| p.into_inner()).identity.clone()
+    }
+
+    pub(crate) fn ensure_analysis_device(&self, config: &crate::SdkConfig) -> Result<()> {
+        if config.backend == crate::Backend::Cpu || pm_ai::session::pm_ai_cpu_enabled() {
+            return Ok(());
+        }
+        #[cfg(all(target_os = "linux", feature = "wgpu-backend"))]
+        if self.renderer_identity().is_none() {
+            // request_device can skip the first adapter. Hand off the usable renderer to Session.
+            let mut pending = self.pending_renderer.lock().unwrap_or_else(|p| p.into_inner());
+            if self.renderer_identity().is_none() {
+                let renderer = config.spawn_renderer(true)?;
+                self.update_gpu_device_identity(renderer.0.backend_identity())?;
+                *pending = Some(renderer);
+            }
+        }
+        Ok(())
     }
 
     pub fn source_sha256(&self, path: &Path) -> Result<[u8; 32]> {
@@ -229,6 +296,7 @@ impl SessionCacheHub {
 
     pub fn dcp_sha256(&self, path: &Path) -> Result<[u8; 32]> {
         let stamp = stat_file(path)?;
+        anyhow::ensure!(stamp.byte_len <= pm_engine::dcp::MAX_DCP_BYTES, "DCP profile exceeds 64 MiB");
         let key_path = fs::canonicalize(path)?;
         if let Some((cached_stamp, digest)) = self
             .dcp_digests
@@ -241,7 +309,7 @@ impl SessionCacheHub {
                 return Ok(digest);
             }
         }
-        let digest = stream_file_sha256(&key_path)?;
+        let digest = pm_cache::sha256_bytes(&pm_engine::dcp::read_dcp_bytes(&key_path)?);
         anyhow::ensure!(stat_file(path)? == stamp, "DCP changed while hashing");
         let mut guard = self.dcp_digests.lock().unwrap_or_else(|p| p.into_inner());
         if guard.len() >= 256 {
@@ -335,11 +403,8 @@ impl SessionCacheHub {
         Some(pair)
     }
 
-    fn modelset_role(scope: pm_ai::analyzer::AnalysisScope) -> &'static str {
-        match scope {
-            pm_ai::analyzer::AnalysisScope::Full => "analysis-modelset",
-            pm_ai::analyzer::AnalysisScope::Base => "analysis-modelset-base",
-        }
+    fn modelset_role(binding: [u8; 32]) -> String {
+        format!("analysis-modelset-v3-{}", pm_ai::portrait_trace::hex(binding))
     }
 
     #[cfg(test)]
@@ -354,11 +419,12 @@ impl SessionCacheHub {
     ) -> Option<[u8; 32]> {
         let canonical = fs::canonicalize(path).ok()?;
         let stamps = pm_ai::analysis_cache::modelset_file_stamps_for_scope(&canonical, scope)?;
-        let cache_key = (canonical.clone(), scope);
+        let binding = crate::ModelCatalogSnapshot::capture().ok()?.fingerprint(scope);
+        let cache_key = (canonical.clone(), scope, binding);
         if let Some((saved, digest)) = self.modelset_digests.lock().unwrap_or_else(|p| p.into_inner()).get(&cache_key) {
             if saved == &stamps { return Some(*digest); }
         }
-        let digests = self.verified_digests(Self::modelset_role(scope), &canonical,
+        let digests = self.verified_digests(&Self::modelset_role(binding), &canonical,
             stamps.iter().cloned().map(|s| s.map(strong_stamp)).collect())?;
         if digests.len() != 1 { return None; }
         let digest = digests[0]?;
@@ -368,7 +434,7 @@ impl SessionCacheHub {
 
     pub(crate) fn active_retouch_model_digests(&self, params: &pm_engine::AdjustParams, dir: Option<&Path>, hash_missing: bool)
         -> Result<Option<std::collections::BTreeMap<&'static str, ([u8; 32], Option<[u8; 32]>)>>> {
-        let degrees = crate::retouch::degrees_with_dir(params, dir);
+        let degrees = crate::retouch::released_degrees(params, dir);
         let mut models = std::collections::BTreeMap::new();
         for (degree, spec) in degrees.iter().zip(crate::retouch::STAGE_SPECS.iter()) {
             if *degree == 0.0 || models.contains_key(spec.preset.key()) { continue; }
@@ -387,7 +453,7 @@ impl SessionCacheHub {
     /// without foreground SHA-256 hashing of multi-MB ONNX weights; invariant before/after verification.
     pub(crate) fn active_retouch_model_identity_fast(&self, params: &pm_engine::AdjustParams, dir: Option<&Path>)
         -> Result<Vec<(&'static str, (StrongStamp, Option<StrongStamp>))>> {
-        let degrees = crate::retouch::degrees_with_dir(params, dir);
+        let degrees = crate::retouch::released_degrees(params, dir);
         let mut out = Vec::new();
         let mut seen = std::collections::HashSet::new();
         for (degree, spec) in degrees.iter().zip(crate::retouch::STAGE_SPECS.iter()) {
@@ -424,7 +490,8 @@ impl SessionCacheHub {
     ) -> Option<[u8; 32]> {
         let key_path = fs::canonicalize(models_dir).unwrap_or_else(|_| models_dir.to_path_buf());
         let stamps = pm_ai::analysis_cache::modelset_file_stamps_for_scope(&key_path, scope)?;
-        let cache_key = (key_path.clone(), scope);
+        let binding = crate::ModelCatalogSnapshot::capture().ok()?.fingerprint(scope);
+        let cache_key = (key_path.clone(), scope, binding);
         if let Some((cached_stamps, digest)) = self
             .modelset_digests
             .lock()
@@ -437,6 +504,9 @@ impl SessionCacheHub {
         }
         if let Some(digest) = self.modelset_digest_verified_for_scope(&key_path, scope) {
             return Some(digest);
+        }
+        if scope == pm_ai::analyzer::AnalysisScope::Base {
+            validate_base_models(&key_path).ok()?;
         }
         let (digest, file_hashes) =
             pm_ai::analysis_cache::modelset_key_with_file_hashes_for_scope(&key_path, scope)?;
@@ -469,37 +539,10 @@ impl SessionCacheHub {
         if guard.len() >= 64 {
             guard.clear();
         }
-        self.persist_verified_digests(Self::modelset_role(scope), &key_path,
+        self.persist_verified_digests(&Self::modelset_role(binding), &key_path,
             stamps.iter().cloned().map(|s| s.map(strong_stamp)).collect(), vec![Some(digest)]);
         guard.insert(cache_key, (stamps, digest));
         Some(digest)
-    }
-
-    pub fn analysis_cache_key_cached(
-        &self,
-        path: &Path,
-        photo_sha: [u8; 32],
-        models_dir: &Path,
-    ) -> Option<pm_ai::analysis_cache::AnalysisCacheKey> {
-        self.analysis_cache_key_cached_for_scope(
-            path,
-            photo_sha,
-            models_dir,
-            pm_ai::analyzer::AnalysisScope::Full,
-        )
-    }
-
-    pub fn analysis_cache_key_cached_for_scope(
-        &self,
-        path: &Path,
-        photo_sha: [u8; 32],
-        models_dir: &Path,
-        scope: pm_ai::analyzer::AnalysisScope,
-    ) -> Option<pm_ai::analysis_cache::AnalysisCacheKey> {
-        let modelset = self.modelset_digest_cached_for_scope(models_dir, scope)?;
-        pm_ai::analysis_cache::AnalysisCacheKey::from_digests_with_scope(
-            path, photo_sha, modelset, scope,
-        )
     }
 
     /// Weak ownership keeps the version identity alive without retaining analysis buffers.
@@ -542,47 +585,30 @@ impl SessionCacheHub {
         std::mem::take(&mut *self.request_cache_timings.lock().unwrap_or_else(|p| p.into_inner()))
     }
 
-    pub fn cached_analysis_component_digest(
-        &self,
-        blob_key: &str,
-        source_sha256: [u8; 32],
-    ) -> Option<[u8; 32]> {
-        self.analysis_component_digests
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .get(&(blob_key.to_string(), source_sha256))
-            .copied()
-    }
-
-    pub fn cache_analysis_component_digest(
-        &self,
-        blob_key: String,
-        source_sha256: [u8; 32],
-        digest: [u8; 32],
-    ) {
-        let mut guard = self
-            .analysis_component_digests
-            .lock()
-            .unwrap_or_else(|p| p.into_inner());
+    // Repair can replace the bytes under the same logical analysis key.
+    fn stored_analysis_digest(&self, key: &pm_ai::analysis_cache::AnalysisCacheKey) -> Option<[u8; 32]> {
+        let store = self.store()?;
+        let blob_key = pm_ai::analysis_cache::store_blob_key(key);
+        let path = store.root().join(CacheStore::rel_path_for(CachePartition::BaseCache, &blob_key));
+        let stamp = stat_file(&path).ok()?;
+        if let Some((saved, digest)) = self.analysis_component_digests.lock()
+            .unwrap_or_else(|p| p.into_inner()).get(&blob_key)
+        {
+            if cfg!(unix) && saved == &stamp { return Some(*digest); }
+        }
+        let analysis = pm_ai::analysis_cache::read_from_store(store, key)?;
+        if (key.scope() == pm_ai::analyzer::AnalysisScope::Base && !has_usable_masks(&analysis))
+            || stat_file(&path).ok()? != stamp
+        {
+            return None;
+        }
+        let digest = compute_analysis_component_digest(&analysis);
+        let mut guard = self.analysis_component_digests.lock().unwrap_or_else(|p| p.into_inner());
         if guard.len() >= 1024 {
             guard.clear();
         }
-        guard.insert((blob_key, source_sha256), digest);
-    }
-
-    /// Record final-target preparation status in SQLite WAL manifest so `"准备整个项目"`
-    /// can resume cleanly after interruption or app restart.
-    pub fn record_prep_state(
-        &self,
-        project_epoch: i64,
-        photo_id: &str,
-        target_epoch: i64,
-        state_json: &str,
-    ) {
-        let Some(store) = &self.store else {
-            return;
-        };
-        let _ = store.upsert_prep_manifest(project_epoch, photo_id, target_epoch, state_json);
+        guard.insert(blob_key, (stamp, digest));
+        Some(digest)
     }
 
     pub fn load_prep_state(&self, project_epoch: i64, photo_id: &str) -> Option<(i64, String)> {
@@ -637,15 +663,17 @@ impl SessionCacheHub {
             "source changed during thumbnail generation"
         );
         anyhow::ensure!(valid_jpeg(&jpeg), "invalid thumbnail JPEG");
-        let stored = !stop()
-            && jpeg.len() as u64 <= MAX_BYTES
-            && store.put_blob(PutBlobRequest {
+        let stored = jpeg.len() as u64 <= MAX_BYTES
+            && store.put_blob_with_check(PutBlobRequest {
                 blob_key: &blob_key,
                 partition: CachePartition::OriginalPyramidAndThumbs,
                 manifest_bytes: &manifest,
                 payload: &jpeg,
                 pin_level: PinLevel::SoftProject,
                 epoch: 1,
+            }, &|| {
+                anyhow::ensure!(!stop(), "thumbnail cancelled");
+                Ok(())
             }).is_ok();
         Ok((jpeg, stored))
     }
@@ -664,6 +692,71 @@ pub struct BackgroundCacheHandle {
 }
 
 impl BackgroundCacheHandle {
+    /// Overlap a requested project's first decode with integrity checks, not inference.
+    #[cfg(unix)]
+    pub fn prewarm_base_weights(&self, cancel: &crate::CancellationToken) {
+        use pm_ai::{analyzer::AnalysisScope, portrait_trace as trace};
+        let (Ok(catalog), Some(models)) = (crate::ModelCatalogSnapshot::capture(), self.config.models_dir.clone()) else {
+            return;
+        };
+        let hub = Arc::downgrade(&self.hub);
+        let gpu = self.hub.gpu_coordinator();
+        if gpu.pressure_trim_requested() {
+            gpu.clear_pressure_flags_if_relaxed();
+        }
+        let epoch = gpu.prewarm_epoch();
+        let cancel = cancel.clone();
+        let stamp = cancel.capture();
+        let _ = std::thread::Builder::new().name("pm-weight-preflight".into()).spawn(move || {
+            let _trace = trace::enter(trace::start(None));
+            let idle = || cancel.check_stamp(&stamp).is_ok()
+                && hub.upgrade().is_some_and(|h| Arc::ptr_eq(&gpu, &h.gpu_coordinator()))
+                && gpu.can_prewarm(epoch);
+            let mut checked = 0;
+            for kind in catalog.required_analysis_models(AnalysisScope::Base) {
+                // The real subscriber rechecks file stamps and owns any error reporting.
+                if catalog.preflight_weight(kind, &models, &idle).is_err() {
+                    let status = if idle() { "unavailable" } else { "yield" };
+                    trace::event("weight_preflight", || serde_json::json!({"status":status, "model":kind.id(), "checked":checked}));
+                    return;
+                }
+                checked += 1;
+            }
+            trace::event("weight_preflight", || serde_json::json!({"status":"done", "checked":checked}));
+        });
+    }
+
+    /// Warm the same thumbnail and Base analysis used by desktop editing. A cache hit
+    /// must match the current source and model digests, not just a project progress row.
+    pub fn prepare_local_photo(&self, path: &Path, edge: u32, cancel: &crate::CancellationToken) -> Result<bool> {
+        let stamp = cancel.capture();
+        let _lease = cancel.enter(Some(stamp.clone()))?;
+        self.hub.store().context("项目缓存目录不可用")?;
+        crate::runtime::analysis_models::retire_idle_analysis_models(&self.hub.gpu_coordinator());
+        let catalog = crate::ModelCatalogSnapshot::capture()?;
+        let source_stat = stat_file(path)?;
+        let entry = self.hub.decode_source(path, DecodePriority::WindowNeighbor)?;
+        cancel.check_stamp(&stamp)?;
+        let sha = entry.source_sha256;
+        let thumbnail = self.hub.thumbnail_for_source(path, Some(sha), edge, || {
+            cancel.check_stamp(&stamp).is_err()
+        });
+        cancel.check_stamp(&stamp)?;
+        anyhow::ensure!(thumbnail?.1, "缩略图缓存写入失败");
+        anyhow::ensure!(stat_file(path)? == source_stat, "准备期间原片已变化，请重试");
+        let job = crate::PreparedAnalysisJob::background(
+            self, path, &entry, cancel, stamp.clone(), catalog, pm_ai::analyzer::AnalysisScope::Base,
+        )?;
+        let outcome = crate::Session::run_prepared_analysis(job)?;
+        cancel.check_stamp(&stamp)?;
+        outcome.persist_required()?;
+        cancel.check_stamp(&stamp)?;
+        self.prepared_raw_stamp(path, sha, &|| cancel.check_stamp(&stamp))?;
+        cancel.check_stamp(&stamp)?;
+        anyhow::ensure!(stat_file(path)? == source_stat, "准备期间原片已变化，请重试");
+        Ok(outcome.from_cache)
+    }
+
     pub fn read_thumbnail_cached(&self, path: &Path, max_edge: u32) -> Result<Vec<u8>> {
         self.hub
             .thumbnail_for_source(path, None, max_edge.max(64), || false)
@@ -680,63 +773,48 @@ impl BackgroundCacheHandle {
         has_auxiliary_state: bool,
     ) -> Result<Option<crate::retouch::effect_pyramid::CachedEffectLevel>> {
         use crate::retouch::effect_pyramid::{load_best_effect_pyramid_level, EffectPyramidIdentity};
+        use pm_ai::analyzer::AnalysisScope::{Base, Full};
 
         let Some(store) = self.hub.store() else { return Ok(None); };
         let body_active = crate::masks::liquify_params_from_adjust(&recipe.params).body_active();
-        let source = || {
-            let source_sha256 = self.hub.source_sha256(path)?;
-            let scopes: &[pm_ai::analyzer::AnalysisScope] = if body_active {
-                &[pm_ai::analyzer::AnalysisScope::Full]
-            } else {
-                &[
-                    pm_ai::analyzer::AnalysisScope::Full,
-                    pm_ai::analyzer::AnalysisScope::Base,
-                ]
-            };
-            let analysis = self.config.models_dir.as_ref().and_then(|models| {
-                for &scope in scopes {
-                    let Some(modelset) = self.hub.modelset_digest_verified_for_scope(models, scope)
-                    else {
-                        continue;
-                    };
-                    let Some(key) = pm_ai::analysis_cache::AnalysisCacheKey::from_digests_with_scope(
-                        path,
-                        source_sha256,
-                        modelset,
-                        scope,
-                    ) else {
-                        continue;
-                    };
-                    let blob_key = pm_ai::analysis_cache::store_blob_key(&key);
-                    if let Some(hit) = self
-                        .hub
-                        .cached_analysis_component_digest(&blob_key, source_sha256)
-                    {
-                        return Some(hit);
-                    }
-                    let Some(analysis) =
-                        pm_ai::analysis_cache::read_from_store(store, &key).or_else(|| {
-                            self.config
-                                .cache_dir
-                                .as_ref()
-                                .and_then(|d| pm_ai::analysis_cache::read_in(&key, d))
-                        })
-                    else {
-                        continue;
-                    };
-                    let digest = compute_analysis_component_digest(&analysis);
-                    self.hub
-                        .cache_analysis_component_digest(blob_key, source_sha256, digest);
-                    return Some(digest);
-                }
-                None
-            });
-            Ok((source_sha256, analysis))
+        // A Full analysis may exist without a corresponding settled effect level.
+        let candidates: &[_] = if self.config.models_dir.is_none() {
+            &[None]
+        } else if body_active {
+            &[Some(Full)]
+        } else {
+            &[Some(Full), Some(Base), None]
         };
-        let Some(id) = EffectPyramidIdentity::resolve(
-            &self.hub, &self.config, recipe, target_epoch, custom_mask_digest, has_auxiliary_state, source,
-        )? else { return Ok(None); };
-        load_best_effect_pyramid_level(store, &id, requested_edge)
+        for &scope in candidates {
+            let mut binding = None;
+            let source = || {
+                let sha = self.hub.source_sha256(path)?;
+                let digest = if let Some(scope) = scope {
+                    let active = store.analysis_revision(&sha, false)?.0;
+                    self.verified_analysis_key(path, sha, scope, active).and_then(|key| {
+                        let digest = self.hub.stored_analysis_digest(&key)?;
+                        binding = Some((active, scope, key));
+                        Some(digest)
+                    })
+                } else { None };
+                Ok((sha, digest))
+            };
+            let Some(id) = EffectPyramidIdentity::resolve(
+                &self.hub, &self.config, recipe, target_epoch, custom_mask_digest, has_auxiliary_state, source,
+            )? else { continue; };
+            if scope.is_some() && binding.is_none() { continue; }
+            let Some(level) = load_best_effect_pyramid_level(store, &id, requested_edge)? else { continue; };
+            if let Some((active, scope, key)) = binding {
+                if self.verified_analysis_key(path, id.source_sha256, scope, active).as_ref() != Some(&key)
+                    || self.hub.stored_analysis_digest(&key) != Some(id.analysis_component_digest)
+                    || store.analysis_revision(&id.source_sha256, false)?.0 != active
+                {
+                    return Ok(None);
+                }
+            }
+            return Ok((self.hub.source_sha256(path)? == id.source_sha256).then_some(level));
+        }
+        Ok(None)
     }
 
     pub fn schedule_raw_window(
@@ -792,6 +870,25 @@ impl BackgroundCacheHandle {
             });
     }
 
+    // Aliases share analysis bytes, not the project's path and target epoch.
+    fn prep_photo_id(path: &Path, source: &[u8; 32]) -> String {
+        let key = crate::execution::ArtifactKey::new(
+            "project/prep-photo", 1,
+            &[path.as_os_str().as_encoded_bytes(), source, pm_engine::decode::SOURCE_DECODER_REVISION.as_bytes()],
+        );
+        pm_ai::portrait_trace::hex(key.0)
+    }
+
+    fn prepared_raw_stamp(&self, path: &Path, source: [u8; 32], check: &dyn Fn() -> Result<()>) -> Result<Option<StrongStamp>> {
+        if pm_engine::decode::source_decoder_route(path) != "libraw" {
+            return Ok(None);
+        }
+        self.hub.raw_coordinator().context("RAW 缓存目录不可用")?
+            .verify_prepared_raw(source, check)
+            .map(|stamp| Some(strong_stamp(stamp)))
+            .context("RAW 缓存未完整写入，请检查磁盘空间和缓存目录后重试")
+    }
+
     pub fn prepare_single_photo(
         &self,
         path: &Path,
@@ -799,71 +896,72 @@ impl BackgroundCacheHandle {
         project_epoch: i64,
         target_epoch: i64,
     ) -> Result<()> {
+        let catalog = (include_analysis && self.config.models_dir.is_some()).then(|| {
+            crate::runtime::analysis_models::retire_idle_analysis_models(&self.hub.gpu_coordinator());
+            crate::ModelCatalogSnapshot::capture()
+        }).transpose()?;
+        let source_stat = stat_file(path)?;
         let entry = self.hub.decode_source(path, DecodePriority::WindowNeighbor)?;
         let source_sha = entry.source_sha256;
         let (_, thumb_ready) = self.hub.thumbnail_for_source(path, Some(source_sha), 256, || false)?;
-        let mut analysis_ready = false;
-        if include_analysis {
+        anyhow::ensure!(thumb_ready, "缩略图缓存写入失败");
+        if let Some(catalog) = &catalog {
             use pm_ai::portrait_trace as trace;
             let _trace = trace::enter(trace::start(Some(source_sha)));
             trace::event("background_prepare", || serde_json::json!({"project_epoch":project_epoch, "target_epoch":target_epoch}));
-            if let Some(models) = &self.config.models_dir {
-                if let Some(key) = self.hub.analysis_cache_key_cached(path, source_sha, models) {
-                    let cached = self
-                        .hub
-                        .store()
-                        .and_then(|s| pm_ai::analysis_cache::read_from_store(s, &key))
-                        .or_else(|| {
-                            self.config
-                                .cache_dir
-                                .as_ref()
-                                .and_then(|d| pm_ai::analysis_cache::read_in(&key, d))
-                        });
-                    trace::event("analysis_cache", || serde_json::json!({"from_cache":cached.is_some()}));
-                    if cached.is_some() {
-                        analysis_ready = true;
-                    } else {
-                        if let Some(library) = &self.config.ort_library {
-                            pm_ai::session::configure_ort_library(library)?;
-                        }
-                        let provider = crate::runtime::analysis_models::SharedAnalysisModels::new(
-                            models.clone(), self.config.backend == crate::Backend::Cpu,
-                            self.hub.clone(), pm_render_contract::gpu_budget::GpuPriority::BackgroundPrep, None,
-                        );
-                        let (fresh, _, _) = provider.analyze(&entry.image)?;
-                        if let Some(store) = self.hub.store() {
-                            let _ = pm_ai::analysis_cache::write_to_store(
-                                store,
-                                &key,
-                                &fresh,
-                                PinLevel::SoftProject,
-                            );
-                        }
-                        if let Some(dir) = &self.config.cache_dir {
-                            pm_ai::analysis_cache::write_in(&key, &fresh, dir);
-                        }
-                        analysis_ready = true;
-                    }
-                }
-            }
+            self.hub.store().context("项目缓存目录不可用")?;
+            let cancel = crate::CancellationToken::default();
+            let job = crate::PreparedAnalysisJob::background(
+                self, path, &entry, &cancel, cancel.capture(), catalog.clone(), pm_ai::analyzer::AnalysisScope::Full,
+            )?;
+            crate::Session::run_prepared_analysis(job)?.persist_required()?;
         }
-        let hex_id: String = source_sha.iter().map(|b| format!("{b:02x}")).collect();
+        anyhow::ensure!(stat_file(path)? == source_stat, "准备期间原片已变化，请重试");
+        let raw_stamp = self.prepared_raw_stamp(path, source_sha, &|| Ok(()))?;
+        anyhow::ensure!(stat_file(path)? == source_stat, "准备期间原片已变化，请重试");
         let state_json = serde_json::json!({
             "rawReady": true,
+            "rawStamp": raw_stamp,
             "thumbReady": thumb_ready,
-            "analysisReady": analysis_ready,
+            "analysisReady": catalog.is_some(),
             "path": path.display().to_string(),
         })
         .to_string();
-        self.hub
-            .record_prep_state(project_epoch, &hex_id, target_epoch, &state_json);
+        if let Some(store) = self.hub.store() {
+            store.upsert_prep_manifest(project_epoch, &Self::prep_photo_id(path, &source_sha), target_epoch, &state_json)?;
+        }
         Ok(())
     }
 
     pub fn load_project_prep_state(&self, project_epoch: i64, path: &Path) -> Option<(i64, String)> {
         let source_sha = self.hub.source_sha256(path).ok()?;
-        let hex_id: String = source_sha.iter().map(|b| format!("{b:02x}")).collect();
-        self.hub.load_prep_state(project_epoch, &hex_id)
+        let (epoch, json) = self.hub.load_prep_state(project_epoch, &Self::prep_photo_id(path, &source_sha))?;
+        let state: serde_json::Value = serde_json::from_str(&json).ok()?;
+        if state.get("path")?.as_str()? != path.to_string_lossy()
+            || !state.get("rawReady")?.as_bool()? || !state.get("thumbReady")?.as_bool()? {
+            return None;
+        }
+        if pm_engine::decode::source_decoder_route(path) == "libraw" {
+            let saved: StrongStamp = serde_json::from_value(state.get("rawStamp")?.clone()).ok()?;
+            let store = self.hub.store()?;
+            let key = pm_engine::raw_decode_cache::RawDecodeKey::for_libraw(source_sha).blob_key();
+            let _lease = store.acquire_read_lease(&key).ok()??;
+            let file = store.root().join(CacheStore::rel_path_for(CachePartition::RawFixedDecode, &key));
+            if strong_stamp(stat_file(&file).ok()?) != saved { return None; }
+        }
+        if state.get("analysisReady")?.as_bool()? {
+            let store = self.hub.store()?;
+            let active = store.analysis_revision(&source_sha, false).ok()?.0;
+            let scope = pm_ai::analyzer::AnalysisScope::Full;
+            let key = self.verified_analysis_key(path, source_sha, scope, active)?;
+            self.hub.stored_analysis_digest(&key)?;
+            if self.verified_analysis_key(path, source_sha, scope, active)? != key
+                || store.analysis_revision(&source_sha, false).ok()?.0 != active
+            {
+                return None;
+            }
+        }
+        (self.hub.source_sha256(path).ok()? == source_sha).then_some((epoch, json))
     }
 
     pub fn gpu_budget_snapshot(&self) -> pm_render_contract::gpu_budget::GpuBudgetSnapshot {

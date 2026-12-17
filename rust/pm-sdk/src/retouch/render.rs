@@ -1,5 +1,6 @@
 use super::*;
 use base::render_base_region;
+pub(super) use canonical_region::ZoomMaterial;
 pub(super) use coverage::compute_tiled_need_rect;
 use request_cache::PersistentStageCtx;
 
@@ -64,7 +65,7 @@ impl Session {
         } = view
         {
             if !interactive {
-                let strengths = degrees_with_dir(params, self.config.retouch_models_dir.as_deref());
+                let strengths = released_degrees(params, self.config.retouch_models_dir.as_deref());
                 let native_p = without_retouch_model_params(
                     *params,
                     strengths[StageId::Hyq.index()] > 0.0,
@@ -127,7 +128,7 @@ impl Session {
             bail!("source changed since open; reopen before retouch");
         }
         let dir = self.config.retouch_models_dir.clone();
-        let strengths = degrees_with_dir(params, dir.as_deref());
+        let strengths = released_degrees(params, dir.as_deref());
         let any_enabled = strengths.iter().any(|&d| d != 0.0);
         if any_enabled && dir.is_none() {
             bail!(
@@ -210,7 +211,7 @@ impl Session {
             bail!("source changed since open; reopen before retouch");
         }
         let dir = self.config.retouch_models_dir.clone();
-        let strengths = degrees_with_dir(params, dir.as_deref());
+        let strengths = released_degrees(params, dir.as_deref());
         let any_enabled = strengths.iter().any(|&d| d != 0.0);
         let any_features = strengths
             .iter()
@@ -335,7 +336,7 @@ fn seed_test_endpoint_base(
     dir: &Path,
 ) -> Result<Frame> {
     // Seed L1 in the enabled producer scope; synthetic endpoints below replace inference only.
-    for (degree, spec) in degrees_with_dir(&recipe.params, None)
+    for (degree, spec) in released_degrees(&recipe.params, Some(dir))
         .iter()
         .zip(&STAGE_SPECS)
     {

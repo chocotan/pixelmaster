@@ -224,6 +224,8 @@ pub struct BodyShapingLocalV1 {
 }
 
 impl BodyShapingLocalV1 {
+    pub(crate) fn session(&self) -> &Session { &self.session }
+
     pub fn new(model_path: &str) -> Result<Self> {
         check_filename(model_path)?;
         Self::from_session(pm_session(model_path)?)

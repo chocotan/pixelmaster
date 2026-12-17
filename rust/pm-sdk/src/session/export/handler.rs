@@ -19,9 +19,25 @@ impl ExportHandler {
         }
         let started = Instant::now();
         let (width, height) = session.doc.source_dimensions()?;
-        let context = RenderContext { kind: RenderKind::Export, requested_width: width, requested_height: height,
-            interactive: false, neutral: false,
-            retouch_active: retouch::enabled_with_dir(&recipe.params, session.config.retouch_models_dir.as_deref()) };
+        let retouch_active = retouch::enabled_with_dir(
+            &recipe.params,
+            session.config.retouch_models_dir.as_deref(),
+        );
+        let needs_catalog = session.export_uses_analysis(recipe)
+            || recipe.params.ai_denoise_amount > 0.
+            || retouch_active;
+        let _catalog = needs_catalog
+            .then(ModelCatalogSnapshot::capture_runtime)
+            .transpose()?
+            .map(|c| c.enter());
+        let context = RenderContext {
+            kind: RenderKind::Export,
+            requested_width: width,
+            requested_height: height,
+            interactive: false,
+            neutral: false,
+            retouch_active,
+        };
         session.execute_render_request(recipe, context, ExportCommand {
             options: Some(options), format, started, params: None, frame: None, result: None,
         })
@@ -95,6 +111,7 @@ impl TypedRenderCommand for ExportCommand {
                 session.cancel.check()?;
                 let operation = session.cancel.operation_stamp();
                 export_file::write(&options.path, &bytes, |temporary| {
+                    session.verify_export_inputs(session.export_uses_analysis(recipe))?;
                     session.cancel.with_current_operation_commit(&operation, || export_file::persist(&options.path, temporary))
                 })?;
                 session.notify("export", "ready", 1.0);

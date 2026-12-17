@@ -123,26 +123,26 @@ fn owned_executor_actual_body1024_native_contract() -> Result<()> {
     );
     drop(executor);
     let output = s::compare(
-        "actual-BodyParser-native-lite-v3",
+        "actual-BodyParser-native-v5",
         crate::body_parser::MODEL_FILENAME,
         input,
         crate::body_parser::BodyParser::new,
     )?;
     ensure!(
         output.descriptor().slots.len() == 2
-            && output.nchw(0)?.0 == [1, 29, 256, 192]
-            && output.nchw(1)?.0 == [1, 4, 256, 192],
-        "native body lite v3 semantic/task outputs differ"
+            && output.nchw(0)?.0 == [1, 29, 512, 384]
+            && output.nchw(1)?.0 == [1, 4, 512, 384],
+        "native body v5 semantic/task outputs differ"
     );
     s::write_json(
-        "body-old512-rejected-lite-v3",
+        "body-old512-rejected-v5",
         &json!({
             "model": "BodyParser", "filename": crate::body_parser::MODEL_FILENAME,
-            "manifest_model_identity": "body parsing lite v3",
-            "old_input_shape": [1,3,512,512], "native_input_shape": [1,3,512,384],
+            "manifest_model_identity": "body parsing v5 base",
+            "old_input_shape": [1,3,512,512], "native_input_shape": [1,3,1024,768],
             "native_outputs": [
-                {"slot": 0, "name": "semantic_logits", "shape": [1,29,256,192]},
-                {"slot": 1, "name": "task_logits", "shape": [1,4,256,192]}
+                {"slot": 0, "name": "semantic_logits", "shape": [1,29,512,384]},
+                {"slot": 1, "name": "task_logits", "shape": [1,4,512,384]}
             ],
             "error": format!("{rejection:#}"), "prepared_error": format!("{prepared_rejection:#}"),
             "inference_ran_for_old512": false,

@@ -1,3 +1,5 @@
 # Shader factories match literal fragments; keep checkout bytes identical on every OS.
 *.rs text eol=lf
 *.wgsl text eol=lf
+**/ml/config/body_parsing/*.json text eol=lf
+*.sh text eol=lf
