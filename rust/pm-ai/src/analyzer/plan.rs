@@ -34,7 +34,6 @@ struct Ports<'a> {
     faces: OnceLock<Vec<Face>>,
     face_flows: OnceLock<Vec<Option<FaceFlowField>>>,
     smooth_flows: OnceLock<Vec<Option<FaceFlowField>>>,
-    body_flows: OnceLock<Vec<Option<FaceFlowField>>>,
     materials: OnceLock<Vec<BodyShapingPersonMaterial>>,
     previews: OnceLock<[Option<Vec<u8>>; 4]>,
 }
@@ -136,7 +135,7 @@ impl NativePhotoAnalyzer {
             ]);
         }
         if scope.includes_body_shaping() {
-            targets.extend(["body_flows", "materials"]);
+            targets.push("materials");
         }
 
         // The same identifiers declare edges and bind the typed, immutable inputs.
@@ -286,23 +285,6 @@ impl NativePhotoAnalyzer {
                     || self.infer_face_smooth_flows(proxy, faces, bank.pixels.as_deref(), bank.slots),
                 )
             }),
-            node!(body_flows(proxy, people, bank) => {
-                let up = [
-                    digest_people(&people.faces, &people.poses),
-                    digest_bank(bank.pixels.as_deref(), bank.slots),
-                ];
-                self.cached_node(
-                    "body_flows",
-                    "body-slim-flow-v1",
-                    &[AnalysisModelKind::BodySlimFlow],
-                    &up,
-                    proxy_dims,
-                    &catalog,
-                    |p| match p { NodePayload::Flows(v) => Some(v), _ => None },
-                    NodePayload::Flows,
-                    || self.infer_body_slim_flows(proxy, &people.poses, bank.pixels.as_deref(), bank.slots),
-                )
-            }),
             node!(materials(proxy, people, conditions) => {
                 let up = [
                     digest_people(&people.faces, &people.poses),
@@ -325,23 +307,15 @@ impl NativePhotoAnalyzer {
         let parallel = scope == AnalysisScope::Base && self.provider.parallel_ready();
         schedule::execute(nodes, ready, &targets, parallel)?;
 
-        let (mut body_slim_flows, mut body_shaping_materials) = if scope.includes_body_shaping() {
-            (
-                ports
-                    .body_flows
-                    .into_inner()
-                    .context("missing body flows")?,
-                ports
-                    .materials
-                    .into_inner()
-                    .context("missing body materials")?,
-            )
+        let body_slim_flows = Vec::new();
+        let mut body_shaping_materials = if scope.includes_body_shaping() {
+            ports
+                .materials
+                .into_inner()
+                .context("missing body materials")?
         } else {
-            (Vec::new(), Vec::new())
+            Vec::new()
         };
-        for flow in body_slim_flows.iter_mut().flatten() {
-            flow.scale_to_source(transform.scale_x, transform.scale_y);
-        }
         let mut people = ports
             .people
             .into_inner()

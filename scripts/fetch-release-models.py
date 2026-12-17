@@ -22,7 +22,7 @@ def active_model_mappings(config_path: Path) -> list[tuple[str, str]]:
 
     for section in ("pretrained", "custom"):
         for entry in cfg.get(section, {}).values():
-            if entry.get("developmentOnly"):
+            if entry.get("developmentOnly") or entry.get("enabled") is False:
                 continue
             raw = entry["path"].replace("\\", "/")
             hf_rel = posixpath.normpath(posixpath.join("models", raw))
@@ -32,6 +32,8 @@ def active_model_mappings(config_path: Path) -> list[tuple[str, str]]:
             pairs[hf_rel] = hf_rel
 
     for entry in cfg.get("retouchModels", {}).values():
+        if entry.get("developmentOnly"):
+            continue
         for field in ("model", "report"):
             rel = entry[field].replace("\\", "/")
             if not rel.startswith("retouch/") or ".." in Path(rel).parts:

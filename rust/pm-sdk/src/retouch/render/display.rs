@@ -222,11 +222,17 @@ impl Session {
         } else {
             None
         };
-        // The display base is always sampled from source at the display size; only the correction field
-        // (canonical minus L1, exactly zero outside every ROI) is projected when enlarging beyond canonical.
+        // The display base is always sampled once from source at the display size; only the sparse
+        // canonical correction field (canonical minus reference, exactly zero outside every
+        // modified ROI) is projected onto it when enlarging beyond canonical or settling a shrunk
+        // preview, preventing whole-image double-resampling shifts relative to direct preview.
         let source_display = target_extent
             .filter(|_| matches!(view, View::Preview | View::Comparison))
-            .filter(|&(w, h)| w > base_w || h > base_h);
+            .filter(|&(w, h)| {
+                w > base_w
+                    || h > base_h
+                    || (!interactive && matches!(view, View::Preview) && (w != base_w || h != base_h))
+            });
         let display_params = if has_l3 { native_p } else { l1_p };
         let source_params =
             source_display.and_then(|_| canonical_region::display_source_params(display_params));
@@ -294,17 +300,48 @@ impl Session {
             let source = pm_render_contract::span_timing::measure(
                 "retouch.displaySourceRender",
                 "backend.total",
-                || {
-                    run_with_renderer_retry(self, &hp, |engine| {
+                || -> Result<Frame> {
+                    let source_key = (!interactive).then(|| {
+                        let hp_hash = crate::structured_hash::structured_hash(&hp).unwrap_or(0);
+                        format!(
+                            "{}:{:016x}:{}:{}x{}",
+                            plan.key, hp_hash, self.sync.last_curves_sig, w, h
+                        )
+                    });
+                    if let Some(ref key) = source_key {
+                        if let Some(cached) = self.retouch.cached_display_source.as_ref().filter(
+                            |c| &c.key == key && (c.frame.width, c.frame.height) == (w, h),
+                        ) {
+                            return Ok(Frame {
+                                width: cached.frame.width,
+                                height: cached.frame.height,
+                                rgba: cached.frame.rgba.clone(),
+                                gpu_ms: 0.0,
+                                mip: cached.frame.mip,
+                            });
+                        }
+                    }
+                    let rendered = run_with_renderer_retry(self, &hp, |engine| {
                         engine.render_preview_rgba(w, h, &hp)
-                    })
+                    })?;
+                    anyhow::ensure!(
+                        (rendered.width, rendered.height) == (w, h),
+                        "source display render extent mismatch"
+                    );
+                    if let Some(key) = source_key {
+                        let arc = std::sync::Arc::new(Frame {
+                            width: rendered.width,
+                            height: rendered.height,
+                            rgba: rendered.rgba.clone(),
+                            gpu_ms: rendered.gpu_ms,
+                            mip: rendered.mip,
+                        });
+                        self.retouch.cached_display_source = Some(CachedLiveL3 { key, frame: arc });
+                    }
+                    Ok(rendered)
                 },
             )?;
             self.cancel.check()?;
-            anyhow::ensure!(
-                (source.width, source.height) == (w, h),
-                "source display render extent mismatch"
-            );
             let cache_ref = self.retouch.caches[view.slot()].as_ref();
             let display_reference: &[u8] = if let Some(ref buf) = rendered_reference {
                 buf.as_slice()
@@ -336,49 +373,64 @@ impl Session {
                 let reference = display_reference.to_vec();
                 self.remember_zoom_material(recipe, params, [full.0, full.1], out, reference)?;
             }
+            self.cache_interactive_warp_base(plan, &display, sub_key, keep_tex_q);
             display.gpu_ms = self.diagnostics.timings.backend_wall_ms;
             Ok(display)
         } else {
-            if matches!(view, View::Preview)
-                && (!interactive
-                    || self
-                        .retouch
-                        .interactive_warp_base
-                        .as_ref()
-                        .is_none_or(|b| b.model_generation != self.retouch.model_generation))
-            {
-                let non_warp_l3_sig = crate::structured_hash::structured_hash(&(
-                    strip_liquify_params(params),
-                    recipe.dcp_profile_path.as_deref(),
-                    &self.sync.last_curves_sig,
-                ))
-                .unwrap_or(0);
-                let current_sig = self.fast_retouch_models_sig(params, plan.request.dir);
-                if let Some(model_stamps_sig) = plan
-                    .model_stamps_sig
-                    .filter(|&frozen| {
-                        plan.model_generation == self.retouch.model_generation
-                            && current_sig == Some(frozen)
-                    })
-                {
-                    self.retouch.interactive_warp_base = Some(InteractiveWarpBase {
-                        mask_key: plan.mask_key.clone(),
-                        non_warp_l3_sig,
-                        strengths: *strengths,
-                        sub_key,
-                        keep_tex_q,
-                        model_generation: plan.model_generation,
-                        model_stamps_sig,
-                        width: out.width,
-                        height: out.height,
-                        base_params: *params,
-                        rgba: std::sync::Arc::new(out.rgba.clone()),
-                    });
-                } else {
-                    self.retouch.interactive_warp_base = None;
-                }
-            }
+            self.cache_interactive_warp_base(plan, &out, sub_key, keep_tex_q);
             Ok(out)
+        }
+    }
+
+    fn cache_interactive_warp_base(
+        &mut self,
+        plan: &RenderPlan<'_>,
+        frame: &Frame,
+        sub_key: [u32; 16],
+        keep_tex_q: u32,
+    ) {
+        let PersistentStageCtx {
+            params,
+            strengths,
+            view,
+            interactive,
+            ..
+        } = plan.request;
+        if !(matches!(view, View::Preview)
+            && (!interactive
+                || self
+                    .retouch
+                    .interactive_warp_base
+                    .as_ref()
+                    .is_none_or(|b| b.model_generation != self.retouch.model_generation)))
+        {
+            return;
+        }
+        let non_warp_l3_sig = crate::structured_hash::structured_hash(&(
+            strip_liquify_params(params),
+            plan.recipe.dcp_profile_path.as_deref(),
+            &self.sync.last_curves_sig,
+        ))
+        .unwrap_or(0);
+        let current_sig = self.fast_retouch_models_sig(params, plan.request.dir);
+        if let Some(model_stamps_sig) = plan.model_stamps_sig.filter(|&frozen| {
+            plan.model_generation == self.retouch.model_generation && current_sig == Some(frozen)
+        }) {
+            self.retouch.interactive_warp_base = Some(InteractiveWarpBase {
+                mask_key: plan.mask_key.clone(),
+                non_warp_l3_sig,
+                strengths: *strengths,
+                sub_key,
+                keep_tex_q,
+                model_generation: plan.model_generation,
+                model_stamps_sig,
+                width: frame.width,
+                height: frame.height,
+                base_params: *params,
+                rgba: std::sync::Arc::new(frame.rgba.clone()),
+            });
+        } else {
+            self.retouch.interactive_warp_base = None;
         }
     }
 }

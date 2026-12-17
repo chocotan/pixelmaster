@@ -1440,7 +1440,7 @@ fn probe(id: &'static str, order: i32, requires: &'static [&'static str]) -> Box
 #[test]
 fn shared_model_presets_do_not_alias_registered_components() {
     use crate::retouch::StageId;
-    assert_eq!(StageId::Qsf.spec().preset.key(), StageId::HairStrand.spec().preset.key());
+    assert_ne!(StageId::Qsf.spec().preset.key(), StageId::HairStrand.spec().preset.key());
     assert_ne!(StageId::Qsf.component_id(), StageId::HairStrand.component_id());
     let registry = StageRegistry::foundation();
     let components: Vec<_> = registry.registered_components().collect();

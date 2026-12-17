@@ -106,6 +106,7 @@ impl RetouchRuntime {
         self.zoom_material = None;
         self.draft_l1_l2_cache = None;
         self.cached_live_l3 = None;
+        self.cached_display_source = None;
         self.last_interactive_l2_sig = None;
         self.interactive_warp_base = None;
     }
@@ -142,6 +143,7 @@ impl RetouchRuntime {
         self.ram_tiled_stage_bytes = 0;
         self.draft_l1_l2_cache = None;
         self.cached_live_l3 = None;
+        self.cached_display_source = None;
         self.last_interactive_l2_sig = None;
         self.interactive_warp_base = None;
         self.stage_coverages.clear();

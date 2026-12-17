@@ -253,6 +253,8 @@ impl NativePhotoAnalyzer {
         Ok((Some(instances.local_tone_bank), instances.slot_face_indices))
     }
 
+    /// Superseded by `body_shaping_v1` / `body_shaping_local_v1`; retained only for compatibility.
+    #[allow(dead_code)]
     fn infer_body_slim_flows(
         &self,
         proxy: &image::RgbImage,

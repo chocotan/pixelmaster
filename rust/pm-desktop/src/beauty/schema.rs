@@ -204,12 +204,13 @@ pub(crate) const SECTIONS_TOP: &[Section] = &[
 ];
 
 pub(crate) const SECTIONS_BOTTOM: &[Section] = &[
-    makeup_body::MAKEUP_SECTION,
-    makeup_body::EYES_SECTION,
     makeup_body::EXPRESSION_SECTION,
     makeup_body::TEETH_SECTION,
+    makeup_body::EYES_SECTION,
+    makeup_body::MAKEUP_SECTION,
     makeup_body::HAIR_SECTION,
     makeup_body::HANDS_SECTION,
+    makeup_body::FEET_SECTION,
     makeup_body::BODY_SECTION,
 ];
 

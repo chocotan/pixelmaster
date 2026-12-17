@@ -29,6 +29,25 @@ fn exe_dir() -> Option<PathBuf> {
         .and_then(|exe| exe.parent().map(Path::to_path_buf))
 }
 
+fn count_retouch_onnx(dir: &Path) -> Option<usize> {
+    let retouch = dir.join("retouch");
+    if !retouch.is_dir() {
+        return None;
+    }
+    let count = fs::read_dir(&retouch)
+        .ok()?
+        .flatten()
+        .filter(|entry| {
+            entry
+                .path()
+                .extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("onnx"))
+                && entry.metadata().is_ok_and(|meta| meta.is_file() && meta.len() > 0)
+        })
+        .count();
+    Some(count)
+}
+
 fn retouch_dir(exe: Option<&Path>, bundled: &Path) -> Option<PathBuf> {
     // PM_RETOUCH_MODELS points at the parent of retouch/. Never fall through a bad override.
     if let Some(dir) = path("PM_RETOUCH_MODELS") {
@@ -42,9 +61,18 @@ fn retouch_dir(exe: Option<&Path>, bundled: &Path) -> Option<PathBuf> {
     }
     candidates.push(bundled.to_owned());
     candidates.push(repo_exports);
-    candidates
-        .into_iter()
-        .find(|dir| dir.join("retouch").is_dir())
+    // Prefer the most complete retouch model directory, keeping candidate precedence on ties so
+    // packaged bundles win immediately while dev checkouts do not get trapped by partial models/retouch/.
+    let mut best: Option<(usize, PathBuf)> = None;
+    for dir in candidates {
+        let Some(count) = count_retouch_onnx(&dir) else {
+            continue;
+        };
+        if best.as_ref().is_none_or(|(best_count, _)| count > *best_count) {
+            best = Some((count, dir));
+        }
+    }
+    best.map(|(_, dir)| dir)
 }
 
 fn bundled_ort_library(exe: Option<&Path>, bundled: &Path) -> Option<PathBuf> {

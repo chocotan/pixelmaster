@@ -2,7 +2,6 @@ use super::*;
 use crate::execution::{ModelOutputRequest, ModelRgbInput, RequestCancellation};
 use crate::retouch::features::mask_cache::{resized_source_for_stage, roi_mask_cached_with_gate};
 use crate::retouch::refiners::refine_stage_delta;
-use pm_ai::retouch_endpoint::RetouchPreset;
 
 /// Source-correlated erased micro-pore luminance recovery: restores only fine skin pores
 /// actually present in `rgb` and smoothed away by the blemish model (`-hp(delta)` aligned with
@@ -389,7 +388,7 @@ fn flush_roi_batch_512(
     let ort_before = m.inference_ms();
     let raw_batch = if let Some(services) = outputs.filter(|services| {
         matches!(stage_id, StageId::Qsf | StageId::HairStrand)
-            && services.model.preset_key == RetouchPreset::Qsf.key()
+            && services.model.preset_key == stage_id.spec().preset.key()
             && services.model.actual_model_sha256 != [0; 32]
     }) {
         let current_stamp = pm_cache::FileStamp::from_path(m.model_path()).with_context(|| {

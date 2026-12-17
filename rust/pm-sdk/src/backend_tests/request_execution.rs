@@ -360,11 +360,13 @@ fn model_scope_uses_only_enabled_stages_and_deduplicates_shared_presets() -> Res
     fs::write(&active, b"active B")?;
     assert_ne!(sdk.base_cache_key(&recipe, 1, 1, PreviewOptions::default())?, key);
     assert_ne!(sdk.render_material_identity(&recipe.params, Some(&models))?, scope);
-    write_model(StageId::Qsf.spec().preset, b"shared producer")?;
+    write_model(StageId::Qsf.spec().preset, b"qsf producer")?;
+    write_model(StageId::HairStrand.spec().preset, b"hair strand producer")?;
     let shared = AdjustParams { retouch_qsf: 10.0, retouch_hair_strand: 20.0, ..AdjustParams::default() };
     let map = sdk.cache_hub.active_retouch_model_digests(&shared, Some(&models), true)?.unwrap();
-    assert_eq!(map.len(), 1, "both enabled components consume one shared preset");
+    assert_eq!(map.len(), 2, "each enabled hair flyaway stage tracks its own preset");
     assert!(map.contains_key(StageId::Qsf.spec().preset.key()));
+    assert!(map.contains_key(StageId::HairStrand.spec().preset.key()));
     Ok(())
 }
 

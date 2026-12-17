@@ -1,108 +1,11 @@
-//! Bottom beauty sections: makeup (4), eyes (5), expression (6), teeth (7), hair (8), hands (9), and body (10).
+//! Bottom beauty sections: expression (4), teeth (5), eyes (6), makeup (7), hair (8), hands (9), feet (10), and body (11).
 use super::{Kind, Requirement, Section};
 use crate::beauty::presets::{
     EYELIGHT_PRESETS, HAIR_COLOR_PRESETS, MAKEUP_BLUSH_PRESETS, MAKEUP_CONTACT_PRESETS,
     MAKEUP_LIP_PRESETS, MAKEUP_THEME_PRESETS,
 };
 
-// 4. 妆容调整
-pub(super) const MAKEUP_SECTION: Section = Section {
-    title: "妆容调整",
-    default_open: false,
-    extra_reset: &[],
-    groups: &[
-        (
-            "主题彩妆与素材库",
-            &[
-                control!(retouch_makeup_removal, "AI 妆容减淡", ["makeup_removal"]),
-                preset_grid!(makeup_theme, "主题妆容", MAKEUP_THEME_PRESETS, makeup_theme_amount, 55., 4, 7.),
-                control!(makeup_theme_amount, "主题妆容程度", [], modifier_only: true),
-                preset_grid!(makeup_lip_color, "口红色号", MAKEUP_LIP_PRESETS, makeup_lip_amount, 55., 4, 10.),
-                control!(makeup_lip_amount, "口红浓度", [], modifier_only: true),
-                preset_grid!(makeup_blush_color, "腮红色号", MAKEUP_BLUSH_PRESETS, makeup_blush_amount, 55., 4, 8.),
-                control!(makeup_blush_amount, "腮红浓度", [], modifier_only: true),
-                preset_grid!(makeup_contact_preset, "美瞳色号", MAKEUP_CONTACT_PRESETS, makeup_contact_amount, 55., 4, 8.),
-                control!(makeup_contact_amount, "美瞳浓度", [], modifier_only: true),
-            ],
-        ),
-        (
-            "立体修容",
-            &[
-                control!(retouch_plump, "AI 面部丰盈", ["plump"]),
-                control!(stereo_highlight, "高光立体", []),
-                control!(stereo_shadow, "阴影立体", []),
-                control!(silkworm, "卧蚕", []),
-            ],
-        ),
-        (
-            "眉眼妆容",
-            &[
-                control!(brow_enhance, "眉毛增强", []),
-                control!(eye_makeup_enhance, "眼妆增强", [], children: &[
-                    control!(eye_makeup_sat, "饱和度", [], min: -100.),
-                    control!(eye_makeup_luma, "明度", [], min: -100.),
-                    control!(eye_makeup_stereo, "立体", []),
-                ]),
-            ],
-        ),
-        (
-            "唇妆调整",
-            &[control!(lip_enhance, "唇妆增强", [], children: &[
-                control!(lip_sat, "饱和度", [], min: -100.),
-                control!(lip_luma, "明度", [], min: -100.),
-                control!(lip_stereo, "立体", []),
-            ])],
-        ),
-    ],
-};
-
-// 5. 眼睛增强
-pub(super) const EYES_SECTION: Section = Section {
-    title: "眼睛增强",
-    default_open: false,
-    extra_reset: &[control!(eye_sym_ref, "眼睛对称参考", [], modifier_only: true)],
-    groups: &[(
-        "",
-        &[
-            control!(eye_bright, "亮眼", [], children: &[
-                control!(eye_bright_white, "眼白提亮", [], default: 80., modifier_only: true),
-                control!(eye_bright_highlight, "眼神光", [], default: 80., modifier_only: true),
-                control!(eye_bright_pupil, "瞳孔增强", [], default: 100., modifier_only: true),
-            ]),
-            control!(eye_red, "眼白净化", ["eye_whiten"], fallback_gpu: true),
-            control!(retouch_eye_hxs, "祛红血丝", ["eye_hxs"]),
-            control!(
-                eyelight_preset,
-                "眼神光样式",
-                [],
-                kind: Kind::PresetGrid {
-                    presets: EYELIGHT_PRESETS,
-                    amount_field: |p| &mut p.eyelight_amount,
-                    default_amount: 65.,
-                    columns: 4,
-                    children_when_selected: true,
-                },
-                max: 12.,
-                children: &[
-                    control!(eyelight_amount, "眼神光强度", [], modifier_only: true),
-                    control!(eyelight_left, "左眼强度", [], default: 100., modifier_only: true),
-                    control!(eyelight_right, "右眼强度", [], default: 100., modifier_only: true),
-                    control!(eyelight_rotation, "旋转角度", [], min: -90., max: 90., modifier_only: true),
-                    control!(eyelight_offset_x, "水平位置", [], min: -50., max: 50., modifier_only: true),
-                    control!(eyelight_offset_y, "垂直位置", [], min: -50., max: 50., modifier_only: true),
-                    control!(eyelight_flip, "水平翻转", [], kind: Kind::Switch, modifier_only: true),
-                ]
-            ),
-            control!(eye_sym, "眼睛对称", [], requirement: Requirement::Face, children: &[
-                control!(eye_sym_hori, "水平对称", [], requirement: Requirement::Face, default: 100., modifier_only: true),
-                control!(eye_sym_size, "大小对称", [], requirement: Requirement::Face, default: 100., modifier_only: true),
-            ]),
-            control!(retouch_eyelid, "AI 双眼皮", ["eyelid_gen"]),
-        ],
-    )],
-};
-
-// 6. 表情管理
+// 4. 表情管理
 pub(super) const EXPRESSION_SECTION: Section = Section {
     title: "表情管理",
     default_open: false,
@@ -116,7 +19,7 @@ pub(super) const EXPRESSION_SECTION: Section = Section {
     )],
 };
 
-// 7. 牙齿美化
+// 5. 牙齿美化
 pub(super) const TEETH_SECTION: Section = Section {
     title: "牙齿美化",
     default_open: false,
@@ -124,7 +27,6 @@ pub(super) const TEETH_SECTION: Section = Section {
     groups: &[(
         "",
         &[
-            control!(retouch_tooth_repair, "AI 牙齿修复", ["tooth_repair"]),
             control!(retouch_ycxc, "牙齿祛瑕疵", ["ycxc"], children: &[
                 control!(
                     retouch_ycby,
@@ -138,8 +40,124 @@ pub(super) const TEETH_SECTION: Section = Section {
                 control!(teeth_brightness, "明度", [], default: 70., modifier_only: true),
                 control!(teeth_desaturation, "祛黄", [], default: 70., modifier_only: true),
             ]),
+            control!(
+                gum_reduce,
+                "露龈调整",
+                [],
+                requirement: Requirement::Face,
+                children: &[
+                    control!(gum_reduce_left, "露龈调整-左", [], requirement: Requirement::Face),
+                    control!(gum_reduce_right, "露龈调整-右", [], requirement: Requirement::Face),
+                ]
+            ),
+            control!(retouch_tooth_repair, "AI 牙齿修复", ["tooth_repair"]),
         ],
     )],
+};
+
+// 6. 眼睛增强
+pub(super) const EYES_SECTION: Section = Section {
+    title: "眼睛增强",
+    default_open: false,
+    extra_reset: &[control!(eye_sym_ref, "眼睛对称参考", [], modifier_only: true)],
+    groups: &[
+        (
+            "眼部调整",
+            &[
+                control!(eye_sym, "眼睛对称", [], requirement: Requirement::Face, children: &[
+                    control!(eye_sym_hori, "水平对称", [], requirement: Requirement::Face, default: 100., modifier_only: true),
+                    control!(eye_sym_size, "大小对称", [], requirement: Requirement::Face, default: 100., modifier_only: true),
+                ]),
+                control!(eye_bright, "亮眼", [], children: &[
+                    control!(eye_bright_white, "眼白提亮", [], default: 80., modifier_only: true),
+                    control!(eye_bright_highlight, "眼神光", [], default: 80., modifier_only: true),
+                    control!(eye_bright_pupil, "瞳孔增强", [], default: 100., modifier_only: true),
+                ]),
+                control!(retouch_eye_hxs, "祛红血丝", ["eye_hxs"]),
+                control!(eye_red, "眼白净化", ["eye_whiten"], fallback_gpu: true),
+                control!(retouch_sypt, "祛双眼皮贴", ["sypt"], children: &[
+                    control!(retouch_sypt_left, "祛双眼皮贴-左", ["sypt"]),
+                    control!(retouch_sypt_right, "祛双眼皮贴-右", ["sypt"]),
+                ]),
+                control!(retouch_yjfg, "眼镜祛反光", ["yjfg"]),
+                control!(retouch_eyelid, "AI 双眼皮", ["eyelid_gen"]),
+            ],
+        ),
+        (
+            "眼神光",
+            &[
+                control!(
+                    eyelight_preset,
+                    "眼神光样式",
+                    [],
+                    kind: Kind::PresetGrid {
+                        presets: EYELIGHT_PRESETS,
+                        amount_field: |p| &mut p.eyelight_amount,
+                        default_amount: 65.,
+                        columns: 4,
+                        children_when_selected: true,
+                    },
+                    max: 12.,
+                    children: &[
+                        control!(eyelight_amount, "眼神光强度", [], modifier_only: true),
+                        control!(eyelight_left, "左眼强度", [], default: 100., modifier_only: true),
+                        control!(eyelight_right, "右眼强度", [], default: 100., modifier_only: true),
+                        control!(eyelight_rotation, "旋转角度", [], min: -90., max: 90., modifier_only: true),
+                        control!(eyelight_offset_x, "水平位置", [], min: -50., max: 50., modifier_only: true),
+                        control!(eyelight_offset_y, "垂直位置", [], min: -50., max: 50., modifier_only: true),
+                        control!(eyelight_flip, "水平翻转", [], kind: Kind::Switch, modifier_only: true),
+                    ]
+                ),
+            ],
+        ),
+    ],
+};
+
+// 7. 妆容调整
+pub(super) const MAKEUP_SECTION: Section = Section {
+    title: "妆容调整",
+    default_open: false,
+    extra_reset: &[],
+    groups: &[
+        (
+            "妆容增强",
+            &[
+                control!(stereo_highlight, "高光立体", []),
+                control!(stereo_shadow, "阴影立体", []),
+                control!(brow_enhance, "眉毛增强", []),
+                control!(eye_makeup_enhance, "眼妆增强", [], children: &[
+                    control!(eye_makeup_sat, "饱和度", [], min: -100.),
+                    control!(eye_makeup_luma, "明度", [], min: -100.),
+                    control!(eye_makeup_stereo, "立体", []),
+                ]),
+                control!(lip_enhance, "唇妆增强", [], children: &[
+                    control!(lip_sat, "饱和度", [], min: -100.),
+                    control!(lip_luma, "明度", [], min: -100.),
+                    control!(lip_stereo, "立体", []),
+                ]),
+                control!(silkworm, "卧蚕", []),
+            ],
+        ),
+        (
+            "妆容减淡",
+            &[
+                control!(retouch_makeup_removal, "AI 妆容减淡", ["makeup_removal"]),
+            ],
+        ),
+        (
+            "妆容选择",
+            &[
+                preset_grid!(makeup_theme, "主题妆容", MAKEUP_THEME_PRESETS, makeup_theme_amount, 55., 4, 7.),
+                control!(makeup_theme_amount, "主题妆容程度", [], modifier_only: true),
+                preset_grid!(makeup_contact_preset, "美瞳色号", MAKEUP_CONTACT_PRESETS, makeup_contact_amount, 55., 4, 8.),
+                control!(makeup_contact_amount, "美瞳浓度", [], modifier_only: true),
+                preset_grid!(makeup_blush_color, "腮红色号", MAKEUP_BLUSH_PRESETS, makeup_blush_amount, 55., 4, 8.),
+                control!(makeup_blush_amount, "腮红浓度", [], modifier_only: true),
+                preset_grid!(makeup_lip_color, "口红色号", MAKEUP_LIP_PRESETS, makeup_lip_amount, 55., 4, 10.),
+                control!(makeup_lip_amount, "口红浓度", [], modifier_only: true),
+            ],
+        ),
+    ],
 };
 
 // 8. 头发调整
@@ -157,7 +175,7 @@ pub(super) const HAIR_SECTION: Section = Section {
                 control!(
                     retouch_hair_strand,
                     "祛碎发-人物区域",
-                    ["qsf"],
+                    ["hair_strand"],
                     hint: Some("祛除人物主体（面部、颈部及衣物前景）上的散落碎发")
                 ),
                 control!(
@@ -198,12 +216,24 @@ pub(super) const HANDS_SECTION: Section = Section {
         &[
             control!(retouch_hand_veins, "祛青筋", ["hand_veins"]),
             control!(retouch_hand_neutral, "手部中性灰", ["hand_neutral"]),
+        ],
+    )],
+};
+
+// 10. 脚部美化
+pub(super) const FEET_SECTION: Section = Section {
+    title: "脚部美化",
+    default_open: false,
+    extra_reset: &[],
+    groups: &[(
+        "",
+        &[
             control!(retouch_foot_veins, "脚部祛青筋", ["foot_veins"]),
         ],
     )],
 };
 
-// 10. 全身美型
+// 11. 全身美型
 pub(super) const BODY_SECTION: Section = Section {
     title: "全身美型",
     default_open: false,
@@ -238,7 +268,6 @@ pub(super) const BODY_SECTION: Section = Section {
                 control!(neck_len, "脖子长度", [], min: -100.),
                 control!(slim_neck, "瘦脖子", []),
                 control!(swan_neck, "天鹅颈", []),
-                control!(retouch_clavicle, "AI 锁骨增强", ["clavicle_enhance"]),
                 control!(right_shoulder, "直角肩", []),
                 control!(shoulder_width, "肩宽", [], min: -100.),
                 control!(slim_arm, "瘦手臂", [], min: -100.),

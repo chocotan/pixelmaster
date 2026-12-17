@@ -87,8 +87,12 @@ fn preview_work_domain_is_stable_across_fidelity_and_display_extent() -> Result<
     let settled_again = session.render_retouch_models_for_target(
         &recipe, &recipe.params, View::Preview, false, Some(display),
     )?;
-    assert_eq!(settled_again.rgba, draft.rgba);
-    assert_eq!(*calls.lock().unwrap(), [canonical]);
+    assert_eq!((settled_again.width, settled_again.height), display);
+    assert_eq!(*calls.lock().unwrap(), [canonical, display], "settled shrunk preview samples source once at display extent");
+    let cache = session.retouch.caches[0].as_ref().unwrap();
+    assert_eq!(cache.key, key);
+    assert_eq!(cache.geom_key, geom_key);
+    assert_eq!((cache.base.width, cache.base.height), canonical);
     Ok(())
 }
 

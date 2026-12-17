@@ -110,7 +110,7 @@ impl Panel {
                 }
             }
 
-            // 3. 面部重塑 (脸型预设 + 5 分区 Tab + 对称液化)
+            // 3. 面部重塑 (脸型预设 + 6 分区 Tab + 对称液化)
             let avail = AvailabilityContext {
                 checks: &self.checks,
                 ready: self.status.ready,
@@ -120,7 +120,7 @@ impl Panel {
                 changed = Some(label);
             }
 
-            // 4. 妆容调整 · 5. 眼睛增强 · 6. 表情管理 · 7. 牙齿美化 · 8. 头发调整 · 9. 手部美化 · 10. 全身美型
+            // 4. 表情管理 · 5. 牙齿美化 · 6. 眼睛增强 · 7. 妆容调整 · 8. 头发调整 · 9. 手部美化 · 10. 脚部美化 · 11. 全身美型
             for section in SECTIONS_BOTTOM {
                 if let Some(label) = self.render_section(ui, section, p, comparing) {
                     changed = Some(label);

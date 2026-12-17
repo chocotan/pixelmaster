@@ -105,16 +105,16 @@
 | `lk` | `f69be20283` | 轮廓光影 +Lk | Lk |
 | `ycxc` | `a6c6064b71` | 牙齿祛瑕疵 +Ycxc | Ycxc |
 | `ycby` | `17eacd75dd` | 牙齿边缘 +Ycby | Ycby |
-| `qsf` | `f143e750f2` | 背景碎发 +Qsf | Qsf 及 HairStrand 共用此 preset |
+| `qsf` | `f143e750f2` | 背景碎发 +Qsf | Qsf 专用 |
 | `hair_smooth` | `bdcb349173` | 柔顺 +HairSmooth | HairSmooth |
 | `hair_gloss` | `1460c4bce8` | 光泽 +HairGloss | HairGloss |
 | `hair_gray` | `0b27c0340c` | 白发 +HairGray | HairGray |
 | `hair_part` | `5b364b5ed9` | 发缝 +HairPart | HairPart |
-| `hair_strand` | `1309ae2c38` | 人物碎发 +HairStrand | HairStrand 实际取 **qsf**，本文件未被注册表使用 |
+| `hair_strand` | `1309ae2c38` | 人物碎发 +HairStrand | HairStrand 专用 |
 | `hair_col_pos` | `d1ac5341ca` | 发色统一 +HairColorUnify > 0 | HairColPos |
 | `hair_col_neg` | `bec53752be` | 同一滑杆 < 0 | HairColNeg；零值两者都不激活 |
-| `clothes_detail` | `c8c7b95cd7` | 衣物细褶 +ClothesDetail、Top/Bottom | ClothesDetail，整体及分区 |
-| `clothes_coarse` | `54a4ef8842` | 衣物粗褶 +ClothesCoarse、Top/Bottom | ClothesCoarse，六个滑杆合计两阶段 |
+| `clothes_detail` | `c8c7b95cd7` | 衣物细褶 +ClothesDetail、Top/Bottom | ClothesDetail，`developmentOnly`（当前未接入桌面 UI、发版不打包） |
+| `clothes_coarse` | `54a4ef8842` | 衣物粗褶 +ClothesCoarse、Top/Bottom | ClothesCoarse，`developmentOnly`（当前未接入桌面 UI、发版不打包） |
 | `qyg` | `5de53601f3` | 去油光 deoil | Qyg，按可用性选路 |
 | `hand_veins` | `8d9ca560d6` | 手部青筋 +HandVeins | HandVeins |
 | `hand_neutral` | `ca2fadf920` | 手部中性灰 +HandNeutral | HandNeutral |

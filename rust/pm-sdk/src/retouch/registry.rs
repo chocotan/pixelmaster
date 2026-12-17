@@ -526,7 +526,7 @@ const STAGE_SPEC_LIST: &[StageSpec] = &[
     roi_stage(S::HairGloss, P::HairGloss, D::HAIR, 512, 1.00, false, false),
     roi_stage(S::HairGray, P::HairGray, D::HAIR, 512, 1.00, false, false),
     roi_stage(S::HairPart, P::HairPart, D::HAIR, 512, 1.00, false, false),
-    roi_stage(S::HairStrand, P::Qsf, D::HAIR, 512, 1.00, false, false).with_prepare_priority(1),
+    roi_stage(S::HairStrand, P::HairStrand, D::HAIR, 512, 1.00, false, false).with_prepare_priority(1),
     roi_stage(S::HairColPos, P::HairColPos, D::HAIR, 512, 1.00, false, false),
     roi_stage(S::HairColNeg, P::HairColNeg, D::HAIR, 512, 1.00, false, false),
     roi_stage(S::ClothesDetail, P::ClothesDetail, D::CLOTHES, 512, 1.00, false, true),

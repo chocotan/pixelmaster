@@ -94,6 +94,7 @@
       "filename": "body_slim_flow.onnx",
       "path": "custom/body_slim_flow.onnx",
       "required": false,
+      "enabled": false,
       "manifestId": "body-slim-flow"
     },
     "body_condition_v1": {
@@ -309,11 +310,13 @@
     },
     "clothes_detail": {
       "model": "retouch/clothes_detail.onnx",
-      "report": "retouch/clothes_detail.onnx.export.json"
+      "report": "retouch/clothes_detail.onnx.export.json",
+      "developmentOnly": true
     },
     "clothes_coarse": {
       "model": "retouch/clothes_coarse.onnx",
-      "report": "retouch/clothes_coarse.onnx.export.json"
+      "report": "retouch/clothes_coarse.onnx.export.json",
+      "developmentOnly": true
     },
     "qyg": {
       "model": "retouch/qyg.onnx",

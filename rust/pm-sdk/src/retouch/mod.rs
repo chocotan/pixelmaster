@@ -188,6 +188,7 @@ pub(crate) struct RetouchRuntime {
     pub(super) ram_tiled_stage_bytes: usize,
     pub(super) draft_l1_l2_cache: Option<DraftL1L2Cache>,
     pub(super) cached_live_l3: Option<CachedLiveL3>,
+    pub(super) cached_display_source: Option<CachedLiveL3>,
     pub(super) last_interactive_l2_sig: Option<(String, [f32; COUNT], [u32; 16], u32)>,
     pub(super) interactive_warp_base: Option<InteractiveWarpBase>,
     // At most one exact canonical pair per active photo. Never an export or model input.
@@ -229,6 +230,7 @@ impl RetouchRuntime {
             ram_tiled_stage_bytes: 0,
             draft_l1_l2_cache: None,
             cached_live_l3: None,
+            cached_display_source: None,
             last_interactive_l2_sig: None,
             interactive_warp_base: None,
             zoom_material: None,

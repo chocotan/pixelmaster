@@ -67,6 +67,8 @@ pub struct RetouchModelEntry {
     pub legacy_model: Option<String>,
     #[serde(default)]
     pub reference_manifest: Option<String>,
+    #[serde(default)]
+    pub development_only: bool,
 }
 
 pub(crate) fn cached_default() -> Result<&'static ModelPathsConfig> {

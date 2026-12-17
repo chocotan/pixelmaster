@@ -165,41 +165,46 @@ impl FaceReshapeState {
     }
 
     fn render_sub_tabs(&mut self, ui: &mut Ui, palette: Palette, p: &AdjustParams) {
-        // 5 sub-tabs: 脸型 / 眼睛 / 鼻子 / 嘴巴 / 眉毛
-        let tab_count = FACE_RESHAPE_TABS.len();
+        // 6 sub-tabs arranged 4 per row: 脸型 / 3D塑颜 / 眉毛 / 眼睛, then 鼻子 / 嘴巴
+        let cols = 4;
         let gap = 4.;
-        let tab_w =
-            ((ui.available_width() - gap * (tab_count as f32 - 1.)) / tab_count as f32).max(20.);
-        ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing = vec2(gap, 0.);
-            for (idx, tab) in FACE_RESHAPE_TABS.iter().enumerate() {
-                let active = self.sub_tab == idx;
-                let tab_modified = tab.controls.iter().any(|c| {
-                    c.is_modified(p) || c.children.iter().any(|child| child.is_modified(p))
-                });
-                let rect = ui.allocate_space(vec2(tab_w, 24.)).1;
-                let resp = ui
-                    .interact(rect, ui.id().with(("reshape-tab", idx)), Sense::click())
-                    .on_hover_cursor(CursorIcon::PointingHand);
-                if resp.clicked() {
-                    self.sub_tab = idx;
-                }
-                let (fill, border, fg) =
-                    pill_visuals(palette, active, resp.hovered(), ui.is_enabled());
-                ui.painter()
-                    .rect(rect, 4, fill, Stroke::new(1_f32, border), StrokeKind::Inside);
-                ui.painter().text(
-                    rect.center(),
-                    Align2::CENTER_CENTER,
-                    tab.label,
-                    FontId::proportional(11.),
-                    fg,
-                );
-                if tab_modified {
-                    ui.painter()
-                        .circle_filled(rect.right_top() + vec2(-4., 4.), 2., ACCENT);
-                }
+        let tab_w = ((ui.available_width() - gap * (cols as f32 - 1.)) / cols as f32).max(20.);
+        for (row_idx, chunk) in FACE_RESHAPE_TABS.chunks(cols).enumerate() {
+            if row_idx > 0 {
+                ui.add_space(4.);
             }
-        });
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing = vec2(gap, 0.);
+                for (col_idx, tab) in chunk.iter().enumerate() {
+                    let idx = row_idx * cols + col_idx;
+                    let active = self.sub_tab == idx;
+                    let tab_modified = tab.controls.iter().any(|c| {
+                        c.is_modified(p) || c.children.iter().any(|child| child.is_modified(p))
+                    });
+                    let rect = ui.allocate_space(vec2(tab_w, 24.)).1;
+                    let resp = ui
+                        .interact(rect, ui.id().with(("reshape-tab", idx)), Sense::click())
+                        .on_hover_cursor(CursorIcon::PointingHand);
+                    if resp.clicked() {
+                        self.sub_tab = idx;
+                    }
+                    let (fill, border, fg) =
+                        pill_visuals(palette, active, resp.hovered(), ui.is_enabled());
+                    ui.painter()
+                        .rect(rect, 4, fill, Stroke::new(1_f32, border), StrokeKind::Inside);
+                    ui.painter().text(
+                        rect.center(),
+                        Align2::CENTER_CENTER,
+                        tab.label,
+                        FontId::proportional(11.),
+                        fg,
+                    );
+                    if tab_modified {
+                        ui.painter()
+                            .circle_filled(rect.right_top() + vec2(-4., 4.), 2., ACCENT);
+                    }
+                }
+            });
+        }
     }
 }
