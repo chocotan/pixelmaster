@@ -1,6 +1,7 @@
 use super::*;
+use crate::runtime::ExecutionTarget;
 use input::{RunningInput, StageInput};
-use model::ModelRuntime;
+use model::{GpuBudgetDegradeError, ModelRuntime};
 
 /// Expand real post-detection ROIs for an ROI retouch stage and count how many intersect the
 /// current cache canvas. Returns `None` when `features::Context` is absent (preserving the
@@ -76,41 +77,108 @@ pub(super) fn process_stage(
         });
     }
     use pm_render_contract::gpu_budget::GpuBudgetCoordinator;
-    let gpu = &runtime.gpu;
-    for attempt in 0..=1 {
-        let generation = gpu.device_generation();
-        let result = process_once(session, frame, stage, running, runtime, generation);
-        let lost = !runtime.cpu && (gpu.device_generation() != generation
-            || result.as_ref().is_err_and(|err| pm_ai::session::is_cuda_device_loss_message(&format!("{err:#}"))));
-        if !lost {
-            return result;
-        }
-        // Release the model mutex, slot lease and transfer/workspace before eviction.
-        let error = result.err();
-        if gpu.device_generation() == generation {
-            gpu.device_lost();
-        }
-        let evicted = session.retouch_pool.unload_stale_device_generation(gpu);
-        // Another worker can advance the generation while this request is cancelled.
-        // Drain stale slots but never report the cancellation as a terminal GPU fault.
-        let reason = match error {
-            Some(err) if err.is::<crate::SdkCancellation>() => return Err(err),
-            Some(err) => format!("{err:#}"),
-            None => "GPU generation changed during retouch".into(),
-        };
-        session.cancel.check()?;
-        let event = if attempt == 0 { "device_loss_recovery" } else { "device_loss_terminal" };
-        pm_ai::portrait_trace::event(event, || serde_json::json!({
-            "model": stage.spec.preset.key(), "phase": "retouch", "attempt": attempt + 1,
-            "old_generation": generation, "new_generation": gpu.device_generation(),
-            "evicted_stale_slots": evicted, "reason": reason,
-        }));
-        session.cancel.check()?;
-        if attempt == 1 {
-            bail!("device_loss_terminal: {}: {reason}", stage.spec.preset.key());
+    let raw = StageCache::new(session).raw_wrinkle_prefix(frame, stage);
+    if raw.is_some_and(|(_, hit)| hit) {
+        let target = runtime
+            .targets()
+            .first()
+            .context("no retouch execution target available")?;
+        let generation = target.gpu().device_generation();
+        return process_once(session, frame, stage, running, runtime, target, generation, raw);
+    }
+
+    runtime.begin_stage_miss(session, stage)?;
+    let targets = runtime.targets();
+    for (target_idx, target) in targets.iter().enumerate() {
+        let next_label = targets.get(target_idx + 1).map(ExecutionTarget::display_label);
+        let max_attempts = if target.is_gpu() { 1 } else { 0 };
+        let mut attempt = 0;
+        loop {
+            session.cancel.check()?;
+            let gpu = target.gpu();
+            let generation = gpu.device_generation();
+            let result = process_once(session, frame, stage, running, runtime, target, generation, raw);
+            let err = match result {
+                Ok(processed) => return Ok(processed),
+                Err(err) => err,
+            };
+            if err.is::<crate::SdkCancellation>() {
+                return Err(err);
+            }
+            if !target.is_gpu() {
+                return Err(err);
+            }
+            let err_msg = format!("{err:#}");
+            let lost = gpu.device_generation() != generation
+                || pm_ai::session::is_cuda_device_loss_message(&err_msg);
+            if lost {
+                if gpu.device_generation() == generation {
+                    gpu.device_lost();
+                }
+                let evicted = session.retouch_pool.unload_stale_device_generation(gpu);
+                session.cancel.check()?;
+                let can_retry_same = attempt < max_attempts;
+                let event = if can_retry_same {
+                    "device_loss_recovery"
+                } else if next_label.is_some() {
+                    "device_loss_fallback"
+                } else {
+                    "device_loss_terminal"
+                };
+                pm_ai::portrait_trace::event(event, || serde_json::json!({
+                    "model": stage.spec.preset.key(),
+                    "phase": "retouch",
+                    "device": target.display_label(),
+                    "attempt": attempt + 1,
+                    "old_generation": generation,
+                    "new_generation": gpu.device_generation(),
+                    "evicted_stale_slots": evicted,
+                    "next_target": next_label,
+                    "reason": err_msg,
+                }));
+                session.cancel.check()?;
+                if can_retry_same {
+                    attempt += 1;
+                    continue;
+                }
+                if let Some(next) = &next_label {
+                    eprintln!(
+                        "[pm-sdk] retouch '{}' {} device lost after retry, degrading to {next}: {err_msg}",
+                        stage.spec.preset.key(),
+                        target.display_label(),
+                    );
+                    break;
+                }
+                bail!("device_loss_terminal: {}: {err_msg}", stage.spec.preset.key());
+            }
+            let degradable = err.downcast_ref::<GpuBudgetDegradeError>().is_some()
+                || pm_ai::session::is_gpu_provider_failure_message(&err_msg);
+            if degradable {
+                let _ = session
+                    .retouch_pool
+                    .unload_idle_matching(gpu, |m| !m.session_loaded());
+                if let Some(next) = &next_label {
+                    eprintln!(
+                        "[pm-sdk] retouch '{}' {} unavailable, degrading to {next}: {err_msg}",
+                        stage.spec.preset.key(),
+                        target.display_label(),
+                    );
+                    pm_ai::portrait_trace::event("retouch_gpu_fallback", || serde_json::json!({
+                        "model": stage.spec.preset.key(),
+                        "from": target.display_label(),
+                        "to": next,
+                        "reason": err_msg,
+                    }));
+                    break;
+                }
+            }
+            return Err(err);
         }
     }
-    unreachable!()
+    bail!(
+        "all execution targets exhausted for retouch stage '{}'",
+        stage.spec.preset.key()
+    )
 }
 
 fn process_once(
@@ -119,9 +187,10 @@ fn process_once(
     stage: &StageExchange,
     running: &mut RunningInput,
     runtime: &ModelRuntime,
+    target: &ExecutionTarget,
     generation: u64,
+    raw: Option<(u64, bool)>,
 ) -> Result<ProcessedStage> {
-    let raw = StageCache::new(session).raw_wrinkle_prefix(frame, stage);
     let raw_hit = raw.is_some_and(|(_, hit)| hit);
     let acquired = if raw_hit {
         session.diagnostics.timings.stage_hits += 1;
@@ -132,7 +201,7 @@ fn process_once(
         Some(pm_render_contract::span_timing::measure(
             "retouch.modelAcquire",
             "backend.total",
-            || runtime.acquire(session, frame, stage),
+            || runtime.acquire_for_target(session, frame, stage, target),
         )?)
     };
     StageCache::new(session).invalidate(frame, stage);
@@ -163,9 +232,9 @@ fn process_once(
         .and_then(|g| g.as_ref())
         .map_or(0.0, |m| m.inference_ms());
     // These registered adapters keep numerical postprocessing forward, before publication/consumers.
-    let (data, feature_deltas) = match (stage.spec.prepare(), stage.spec.post()) {
+    let stage_result = match (stage.spec.prepare(), stage.spec.post()) {
         (PreparePolicy::RoiMask { .. }, PostPolicy::RoiDelta { .. }) => {
-            let (data, deltas) = pm_render_contract::span_timing::measure(
+            pm_render_contract::span_timing::measure(
                 "retouch.roiStage",
                 "backend.total",
                 || {
@@ -189,6 +258,7 @@ fn process_once(
                         output_services.as_ref(),
                         raw.map(|(prefix, _)| prefix),
                         runtime,
+                        target,
                     );
                     if let Some(previous) = saved_hd {
                         if let Some(cache) = session.retouch.cache_mut(view) {
@@ -197,27 +267,43 @@ fn process_once(
                     }
                     result
                 },
-            )?;
-            (data, Some(deltas))
+            )
+            .map(|(data, deltas)| (data, Some(deltas)))
         }
         (PreparePolicy::SkinMask(_), PostPolicy::TiledDelta) => {
-            let model = loaded
+            match loaded
                 .as_deref_mut()
                 .and_then(|m| m.as_mut())
-                .context("retouch model missing after pool acquire")?;
-            (
-                pm_render_contract::span_timing::measure(
+                .context("retouch model missing after pool acquire")
+            {
+                Ok(model) => pm_render_contract::span_timing::measure(
                     "retouch.tiledStage",
                     "backend.total",
-                    || process_tiled(session, frame, stage, &input, model, runtime),
-                )?,
-                None,
-            )
+                    || process_tiled(session, frame, stage, &input, model, runtime, target),
+                )
+                .map(|data| (data, None)),
+                Err(err) => Err(err),
+            }
         }
-        _ => bail!(
+        _ => Err(anyhow::anyhow!(
             "incompatible retouch prepare/post contract for {}",
             stage.spec.preset.key()
-        ),
+        )),
+    };
+    let (data, feature_deltas) = match stage_result {
+        Ok(res) => res,
+        Err(err) => {
+            // Never allow a failed GPU session to be published as Ready when AcquiredModel drops.
+            if target.is_gpu() && !err.is::<crate::SdkCancellation>() {
+                let msg = format!("{err:#}");
+                if pm_ai::session::is_gpu_provider_failure_message(&msg) {
+                    if let Some(model) = loaded.as_deref_mut().and_then(|m| m.as_mut()) {
+                        model.unload_session();
+                    }
+                }
+            }
+            return Err(err);
+        }
     };
     let wall_ms = started.elapsed().as_secs_f64() * 1000.0;
     let inference_after = loaded
@@ -251,7 +337,7 @@ fn process_once(
                 "pinned retouch model '{}' changed during inference",
                 model.preset().key()
             );
-            runtime.calibrate(generation, &acquired.key, model, arena_before);
+            runtime.calibrate(&acquired.target, generation, &acquired.key, model, arena_before);
         }
     }
     let cache_after = session.cache_hub.request_cache_timings();
@@ -590,6 +676,7 @@ fn process_roi(
     outputs: Option<&crate::execution::ModelOutputServices>,
     raw_prefix: Option<u64>,
     runtime: &ModelRuntime,
+    target: &ExecutionTarget,
 ) -> Result<(StageData, Vec<features::CachedFeatureDelta512>)> {
     populate_native_hd_roi_inputs(session, frame, stage)?;
     let (partial_key, mut completed) = StageCache::new(session).take_partial(frame, stage, input);
@@ -646,7 +733,7 @@ fn process_roi(
             .map(|(patches, deltas)| (StageData::Sparse(patches), deltas))
         };
         match result {
-            Err(ref error) if attempt == 0 && runtime.reclaim_for_oom(session, error) => {
+            Err(ref error) if attempt == 0 && runtime.reclaim_for_oom(target, session, error) => {
                 attempt += 1;
             }
             result => break result,
@@ -676,6 +763,7 @@ fn process_tiled(
     input: &StageInput<'_>,
     model: &mut RetouchEndpointModel,
     runtime: &ModelRuntime,
+    target: &ExecutionTarget,
 ) -> Result<StageData> {
     let request = &frame.request;
     let (need_rect, halo, feature_rects) = {
@@ -738,7 +826,7 @@ fn process_tiled(
         };
         match result {
             Ok(pixels) => break (pixels, blocks),
-            Err(ref error) if attempt == 0 && runtime.reclaim_for_oom(session, error) => {
+            Err(ref error) if attempt == 0 && runtime.reclaim_for_oom(target, session, error) => {
                 attempt += 1;
             }
             Err(error) => return Err(error),

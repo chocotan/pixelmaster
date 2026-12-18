@@ -145,9 +145,19 @@ fn history(ui: &mut Ui, r: Rect, photo: &PhotoEntry) -> Option<HistoryAction> {
 }
 
 fn summary(ui: &Ui, r: Rect, e: &mut PhotoSession, p: Palette) {
+    let liquify_live = e.activity.manual() == Some(Tool::Liquify)
+        && (e.tools.liquify_dragging() || e.liquify_commit_until_edit.is_some());
+    let show_processing = if liquify_live {
+        e.tool_pending_visual()
+    } else {
+        e.tool_pending_visual()
+            || (e.requested.is_some()
+                && e.requested_at
+                    .is_some_and(|at| at.elapsed() >= Duration::from_millis(250)))
+    };
     let timing = if e.failed.is_some() {
         "预览失败".into()
-    } else if e.tool_pending || e.requested.is_some() {
+    } else if show_processing {
         "处理中…".into()
     } else {
         format!("{:.1} ms", e.sdk_ms)
@@ -253,11 +263,12 @@ fn adjustments(ui: &mut Ui, r: Rect, e: &mut PhotoSession, photo: &mut PhotoEntr
             .auto_shrink([false, false])
             .show(&mut area, |ui| {
                 ui.set_width(INSPECTOR_CONTENT);
+                let tool_pending_visual = e.tool_pending_visual();
                 if let Some(panel) = &mut e.beauty {
-                    if e.tool_pending {
+                    if tool_pending_visual {
                         ui.disable();
                     }
-                    if let Some(label) = panel.controls(ui, photo, comparing) {
+                    if let Some(label) = panel.controls(ui, photo, comparing || e.tool_pending) {
                         e.beauty_edit = Some(label);
                         return PanelAction::Changed;
                     }

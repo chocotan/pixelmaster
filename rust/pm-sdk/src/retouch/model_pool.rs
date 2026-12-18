@@ -188,8 +188,10 @@ impl Session {
                     if cache_hub.model_digests(&paths.model).ok() != Some(digests) { continue; }
                     let candidate = if cpu {
                         RetouchEndpointModel::new_research(preset, paths)
+                    } else if let Some(dev) = pm_ai::session::active_cuda_device_id() {
+                        RetouchEndpointModel::new_cuda_on_device(preset, paths, dev)
                     } else {
-                        RetouchEndpointModel::new_accelerated(preset, paths)
+                        RetouchEndpointModel::new_accelerated_strict(preset, paths)
                     };
                     let Ok(mut model) = candidate else { continue };
                     model.set_cache_dir(cache_dir.clone());

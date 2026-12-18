@@ -151,6 +151,30 @@ impl Desktop {
                     self.editor.canvas.histogram.update(bins);
                 }
                 self.sync_overlay();
+                let mut liquify_key = None;
+                let mut live_liquify_bound = false;
+                let mut live_liquify_ready = false;
+                if manual == Some(Tool::Liquify) {
+                    liquify_key = self.sync_liquify_base();
+                    if let Some(key) = liquify_key {
+                        live_liquify_ready = self.display.has_any_liquify_base(&key);
+                        let want_live = (self.editor.tools.liquify_dragging()
+                            || self.editor.liquify_commit_until_edit.is_some())
+                            && !self.editor.tools.comparing
+                            && !self.editor.before
+                            && !self.editor.canvas.original
+                            && !self.editor.canvas.split;
+                        let live = want_live
+                            .then(|| self.display.prepare_live_liquify(&key))
+                            .flatten();
+                        live_liquify_bound = live.is_some();
+                        self.editor.canvas.set_live_liquify(live);
+                    } else {
+                        self.editor.canvas.set_live_liquify(None);
+                    }
+                } else {
+                    self.editor.canvas.set_live_liquify(None);
+                }
                 let active = self.editor.canvas.paint(ui, view);
                 if let Some(tools) = controls.tools {
                     open = super::properties::tool_switch(ui, tools, None);
@@ -205,7 +229,22 @@ impl Desktop {
                         if allow_pan || panning || e.canvas.split || e.failed.is_some() {
                             e.tools.cancel_stroke();
                         } else {
-                            action = e.tools.canvas(&response, &painter, rect, tool, busy);
+                            action = e.tools.canvas(
+                                &response,
+                                &painter,
+                                rect,
+                                tool,
+                                busy,
+                                live_liquify_ready,
+                            );
+                        }
+                        if tool == Tool::Liquify
+                            && (live_liquify_bound || e.tools.liquify_dragging())
+                        {
+                            if let Some(key) = liquify_key {
+                                self.display
+                                    .dispatch_live_liquify(&key, e.tools.liquify_state());
+                            }
                         }
                     } else if (!allow_pan || local_guides)
                         && !panning
@@ -248,6 +287,105 @@ impl Desktop {
         if presets {
             self.reload_presets();
         }
+    }
+
+    fn sync_liquify_base(&mut self) -> Option<crate::display::LiquifyBaseKey> {
+        let size = self.editor.canvas.size?;
+        self.editor.tools.set_size(size.width, size.height);
+        let target = self.editor.target();
+        let photo = self
+            .doc
+            .as_ref()
+            .and_then(|d| d.project.photos.get(self.editor.index))?
+            .clone();
+        let base_fingerprint = self.editor.liquify_base_fingerprint(&photo);
+        let key = crate::display::LiquifyBaseKey {
+            source: target.source,
+            base_fingerprint,
+            region: target.region,
+            size,
+        };
+        if self.display.has_liquify_base(&key) {
+            return Some(key);
+        }
+        let photo_unwarped = !self.editor.tools.liquify_dragging()
+            && self.editor.liquify_commit_until_edit.is_none()
+            && !self.editor.tools.liquify_has_active_warp();
+        // Fast Path A: when no manual liquify is active yet, the currently displayed frame IS the
+        // exact pre-liquify base image (0 ms copy/upload, zero worker roundtrip).
+        if photo_unwarped {
+            if key.region.is_some() {
+                let ov_key = crate::display::LiquifyBaseKey {
+                    region: None,
+                    ..key
+                };
+                if !self.display.has_liquify_base(&ov_key) {
+                    if self.editor.canvas.has_direct_for(target.source, self.editor.edit, None) {
+                        let _ = self.display.copy_direct_liquify_base(ov_key);
+                    } else if let Some(img) =
+                        self.editor.canvas.base_pixels_for(target.source, self.editor.edit, None)
+                    {
+                        self.display.upload_liquify_base(ov_key, &img);
+                    }
+                }
+            }
+            if self
+                .editor
+                .canvas
+                .has_direct_for(target.source, self.editor.edit, key.region)
+                && self.display.copy_direct_liquify_base(key)
+            {
+                return Some(key);
+            }
+            if let Some(img) = self.editor.canvas.base_pixels_for(
+                target.source,
+                self.editor.edit,
+                key.region,
+            ) {
+                self.display.upload_liquify_base(key, &img);
+                return Some(key);
+            }
+        }
+        // Fast Path B: direct GPU pre-warp render (< 1 ms) when the display pipeline can grade directly.
+        if !self.display.fallback_only
+            && key.region.is_none()
+            && self.editor.analysis_rev == 0
+            && !crate::beauty::is_active(&photo.params)
+            && !self.editor.tool_pending
+            && !self.editor.restore_tools
+            && self.editor.info.is_some()
+        {
+            if self
+                .display
+                .capture_direct_liquify_base(&self.worker, &photo, key, target.edge)
+                .unwrap_or(false)
+            {
+                return Some(key);
+            }
+        }
+        // Background Path C: fetch exact pre-liquify base via worker's cached comparison path.
+        if self.editor.liquify_base_requested != Some(key)
+            && !self.editor.tool_pending
+            && !self.editor.restore_tools
+            && self.editor.info.is_some()
+        {
+            let base_target = render::Target {
+                original: false,
+                liquify_compare: true,
+                split: false,
+                interactive: false,
+                ..target
+            };
+            let cmd = render::Command::LiquifyBase {
+                key,
+                target: base_target,
+                photo: Box::new(render::snapshot(&photo, false)),
+            };
+            if self.worker.submit(cmd).is_ok() {
+                self.editor.liquify_base_requested = Some(key);
+            }
+        }
+        Some(key)
     }
 }
 

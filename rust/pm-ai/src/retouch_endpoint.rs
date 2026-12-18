@@ -563,6 +563,8 @@ pub struct RetouchEndpointModel {
     paths: RetouchPaths,
     session: Option<Session>,
     prefer_cuda: bool,
+    cuda_device_override: Option<i32>,
+    strict_gpu: bool,
     execution_provider: Option<RetouchExecutionProvider>,
     cuda_fallback_reason: Option<String>,
     verified_model: Option<VerifiedRetouchModel>,
@@ -581,6 +583,8 @@ impl RetouchEndpointModel {
             paths,
             session: None,
             prefer_cuda: false,
+            cuda_device_override: None,
+            strict_gpu: false,
             execution_provider: None,
             cuda_fallback_reason: None,
             verified_model,
@@ -611,16 +615,36 @@ impl RetouchEndpointModel {
         Ok(digest)
     }
 
-    /// Prefer the selected CUDA device. Return accelerated session creation failures.
-    /// Honors the shared PM_AI_CPU override (any set value). Uses the library
-    /// selected by configure_ort_library / ORT_DYLIB_PATH through ensure_ort_dylib.
-    /// CUDA: FP32 (TF32 disabled), heuristic cuDNN, 32 MiB search workspace,
-    /// arena extended only as requested. CUDA's own allocations
-    /// are additional; callers should bound image/tile dimensions. Inference
-    /// errors are returned, never silently retried or reported as GPU success.
+    /// Prefer accelerated execution in strict degradation order (primary GPU -> secondary GPUs -> CPU).
+    /// Honors the shared PM_AI_CPU override. Uses the library selected by
+    /// configure_ort_library / ORT_DYLIB_PATH through ensure_ort_dylib.
     pub fn new_accelerated(preset: RetouchPreset, paths: RetouchPaths) -> Result<Self> {
         let mut model = Self::new_research(preset, paths)?;
         model.prefer_cuda = true;
+        Ok(model)
+    }
+
+    /// Pin accelerated execution strictly to one CUDA device ordinal without internal
+    /// cross-device or CPU fallback (callers managing per-device budget/pool keys own
+    /// the ordered fallback chain across GPUs and CPU).
+    pub fn new_cuda_on_device(
+        preset: RetouchPreset,
+        paths: RetouchPaths,
+        cuda_device_id: i32,
+    ) -> Result<Self> {
+        let mut model = Self::new_research(preset, paths)?;
+        model.prefer_cuda = true;
+        model.cuda_device_override = Some(cuda_device_id);
+        model.strict_gpu = true;
+        Ok(model)
+    }
+
+    /// Pin accelerated execution to the platform GPU provider without silent internal CPU
+    /// fallback (used for non-CUDA GPU targets such as CoreML/DirectML under pool ownership).
+    pub fn new_accelerated_strict(preset: RetouchPreset, paths: RetouchPaths) -> Result<Self> {
+        let mut model = Self::new_research(preset, paths)?;
+        model.prefer_cuda = true;
+        model.strict_gpu = true;
         Ok(model)
     }
 
@@ -761,7 +785,8 @@ impl RetouchEndpointModel {
             Some(RetouchExecutionProvider::Cuda) => self.warmed_shapes.cuda_device_id,
             Some(_) => None,
             None if self.prefer_cuda && !crate::session::pm_ai_cpu_enabled() => {
-                crate::session::active_cuda_device_id()
+                self.cuda_device_override
+                    .or_else(crate::session::active_cuda_device_id)
             }
             None => None,
         }
@@ -882,6 +907,7 @@ impl RetouchEndpointModel {
         &self,
         directory: &Path,
         provider: &str,
+        cuda_device: Option<i32>,
         runtime_path: &Path,
     ) -> Result<(std::path::PathBuf, pm_cache::FileStamp)> {
         let model = self
@@ -895,7 +921,7 @@ impl RetouchEndpointModel {
             &model.graph.stamp,
             model.external_data.as_ref().map(|(_, ext)| &ext.stamp),
             provider,
-            crate::session::cuda_device_id(),
+            cuda_device,
             &crate::session::render_device_cache_key(),
             &runtime.stamp,
         );
@@ -916,7 +942,10 @@ impl RetouchEndpointModel {
         provider: &str,
         runtime_path: &Path,
     ) -> Result<std::path::PathBuf> {
-        self.optimized_cache_target_with_runtime(directory, provider, runtime_path)
+        let cuda_dev = self
+            .cuda_device_override
+            .or_else(crate::session::cuda_device_id);
+        self.optimized_cache_target_with_runtime(directory, provider, cuda_dev, runtime_path)
             .map(|(path, _)| path)
     }
 
@@ -1010,6 +1039,7 @@ impl RetouchEndpointModel {
         &self,
         builder: ort::session::builder::SessionBuilder,
         provider: &str,
+        cuda_device: Option<i32>,
     ) -> Result<Session> {
         let verified_ref = self
             .verified_model
@@ -1027,7 +1057,9 @@ impl RetouchEndpointModel {
             return source.load(builder).context("load retouch model");
         };
         let (path, runtime_stamp) = match crate::session::ensure_ort_library_file()
-            .and_then(|runtime| self.optimized_cache_target_with_runtime(directory, provider, &runtime))
+            .and_then(|runtime| {
+                self.optimized_cache_target_with_runtime(directory, provider, cuda_device, &runtime)
+            })
         {
             Ok(target) => target,
             Err(error) => {
@@ -1219,16 +1251,26 @@ impl RetouchEndpointModel {
                 if crate::session::pm_ai_cpu_enabled() {
                     self.cuda_fallback_reason = Some("PM_AI_CPU is enabled".into());
                 } else {
-                    let providers=crate::session::accelerated_providers(true);
+                    let policy = crate::session::CudaExecutionPolicy {
+                        conv_algo_search: crate::session::configured_conv_algo_search(),
+                        conv_max_workspace: false,
+                        strict_fp32: true,
+                    };
+                    let providers = crate::session::accelerated_providers_for_device(
+                        policy,
+                        self.cuda_device_override,
+                        None,
+                    );
                     let had_accelerated_provider = !providers.is_empty();
-                    let mut last_err: Option<String> = (!had_accelerated_provider).then(||"CUDA disabled or unavailable on the selected render adapter".into());
-                    for (kind, ep) in providers {
+                    let mut last_err: Option<String> = (!had_accelerated_provider)
+                        .then(|| "CUDA disabled or unavailable on the selected render adapter".into());
+                    for (kind, cuda_dev, ep) in providers {
                         let attempt = retouch_session_builder_with_ep(Some(ep))
-                            .and_then(|builder|self.load_optimized(builder,kind.label()));
+                            .and_then(|builder| self.load_optimized(builder, kind.label(), cuda_dev));
                         match attempt {
                             Ok(session) => {
                                 let shrink_dev = if kind == crate::session::AcceleratedProvider::Cuda {
-                                    crate::session::active_cuda_device_id()
+                                    cuda_dev.or_else(crate::session::active_cuda_device_id)
                                 } else {
                                     None
                                 };
@@ -1245,27 +1287,49 @@ impl RetouchEndpointModel {
                                 break;
                             }
                             Err(error) => {
-                                if crate::session::is_cuda_device_loss_message(&format!("{error:#}")) {
+                                let msg = format!("{error:#}");
+                                if self.strict_gpu && crate::session::is_cuda_device_loss_message(&msg) {
                                     return Err(error);
                                 }
-                                last_err = Some(format!("{error:#}"));
+                                let dev_label = cuda_dev
+                                    .map(|d| format!("{}:{d}", kind.label()))
+                                    .unwrap_or_else(|| kind.label().to_string());
+                                if !self.strict_gpu {
+                                    eprintln!(
+                                        "[pm-ai] retouch {} {dev_label} session init failed, degrading to next provider: {msg}",
+                                        self.preset.key()
+                                    );
+                                }
+                                last_err = Some(msg);
                             }
                         }
                     }
                     self.cuda_fallback_reason = last_err;
                     if let Some(reason) = &self.cuda_fallback_reason {
-                        if had_accelerated_provider && self.session.is_none() {
+                        if self.strict_gpu && self.session.is_none() {
+                            if let Some(dev) = self.cuda_device_override {
+                                anyhow::bail!(
+                                    "retouch {} CUDA:{dev} session init failed: {reason}",
+                                    self.preset.key()
+                                );
+                            }
                             anyhow::bail!(
-                                "retouch {} GPU session init failed (CPU fallback disabled): {reason}",
+                                "retouch {} GPU session init failed: {reason}",
                                 self.preset.key()
                             );
                         }
-                        eprintln!("[pm-ai] retouch {} GPU unavailable, using CPU: {reason}", self.preset.key());
+                        if self.session.is_none() {
+                            eprintln!(
+                                "[pm-ai] retouch {} GPU unavailable, degrading to CPU: {reason}",
+                                self.preset.key()
+                            );
+                        }
                     }
                 }
             }
             if self.session.is_none() {
-                let cpu_session = self.load_optimized(retouch_session_builder_with_ep(None)?, "CPU")?;
+                let cpu_session =
+                    self.load_optimized(retouch_session_builder_with_ep(None)?, "CPU", None)?;
                 crate::session::record_session_cuda_shrink_device(&cpu_session, None);
                 self.session = Some(cpu_session);
                 self.execution_provider = Some(RetouchExecutionProvider::Cpu);

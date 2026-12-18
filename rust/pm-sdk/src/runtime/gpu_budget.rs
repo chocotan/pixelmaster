@@ -9,7 +9,8 @@ mod tests;
 
 pub use ledger::{ProgressReclaimHook, ReclaimHook};
 pub use lock::{
-    global_gpu_coordinator, global_gpu_coordinator_count_for_test, CrossProcessGpuLock,
+    all_global_gpu_coordinators, global_gpu_coordinator, global_gpu_coordinator_count_for_test,
+    CrossProcessGpuLock,
 };
 pub use nvml::{NvmlPhysicalVramProbe, PhysicalVramProbe, PhysicalVramSample};
 

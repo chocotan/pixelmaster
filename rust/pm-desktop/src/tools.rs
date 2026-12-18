@@ -122,9 +122,11 @@ pub struct Tools {
     pub repair_count: usize,
     editing_text: bool,
     photo: std::path::PathBuf,
+    canvas_size: (u32, u32),
     short_edge: u32,
     mask: Option<egui::TextureHandle>,
-    warp: Option<sdk::Warp>,
+    mask_dirty: bool,
+    liquify: pm_sdk::liquify::LiquifyState,
     show_mask: bool,
     show_mesh: bool,
     mode: Mode,
@@ -159,9 +161,11 @@ impl Default for Tools {
             repair_count: 0,
             editing_text: false,
             photo: Default::default(),
+            canvas_size: (0, 0),
             short_edge: 0,
             mask: None,
-            warp: None,
+            mask_dirty: false,
+            liquify: Default::default(),
             show_mask: true,
             show_mesh: false,
             mode: Mode::Push,
@@ -190,7 +194,20 @@ impl Default for Tools {
 impl Tools {
     /// The full edited image size, independent of the current preview or viewport.
     pub fn set_size(&mut self, width: u32, height: u32) {
+        self.canvas_size = (width, height);
         self.short_edge = width.min(height);
+    }
+
+    pub fn liquify_state(&self) -> &pm_sdk::liquify::LiquifyState {
+        &self.liquify
+    }
+
+    pub fn liquify_dragging(&self) -> bool {
+        self.drag.as_ref().is_some_and(canvas::Drag::is_liquify)
+    }
+
+    pub fn liquify_has_active_warp(&self) -> bool {
+        self.liquify.is_active()
     }
 
     // Keep brush size fixed in logical screen pixels regardless of viewport zoom.
@@ -212,7 +229,12 @@ impl Tools {
 
     /// Drop transient pointer state without losing the chosen source or alignment.
     pub fn cancel_stroke(&mut self) {
-        self.drag = None;
+        if let Some(drag) = self.drag.take() {
+            if let Some(prev) = drag.into_pre_stroke_liquify() {
+                self.liquify = prev;
+                self.mask_dirty = true;
+            }
+        }
         self.picking = false;
         self.comparing = false;
         self.editing_text = false;

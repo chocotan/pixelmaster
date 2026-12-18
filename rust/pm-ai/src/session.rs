@@ -90,6 +90,74 @@ pub fn active_cuda_device_id() -> Option<i32> {
     cuda_device_id()
 }
 
+/// One visible CUDA device candidate in strict degradation order.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CudaDeviceCandidate {
+    pub ordinal: i32,
+    pub uuid: Option<String>,
+}
+
+#[cfg(all(target_os = "linux", feature = "wgpu-backend"))]
+fn cached_cuda_visible_uuids() -> Result<Vec<String>> {
+    static CACHE: Mutex<Option<(Option<String>, Vec<String>)>> = Mutex::new(None);
+    let cvd = std::env::var("CUDA_VISIBLE_DEVICES").ok();
+    let mut guard = CACHE.lock().unwrap_or_else(|p| p.into_inner());
+    if let Some((cached_cvd, uuids)) = guard.as_ref() {
+        if cached_cvd == &cvd {
+            return Ok(uuids.clone());
+        }
+    }
+    let uuids = pm_gpu_engine::device_identity::cuda_visible_uuids()?;
+    *guard = Some((cvd, uuids.clone()));
+    Ok(uuids)
+}
+
+/// Return CUDA devices in strict degradation order (NOT sorted by free VRAM):
+/// 1. Primary/preferred CUDA device first (render adapter / `PM_CUDA_DEVICE_ID` / `PM_GPU_INDEX` / 0).
+/// 2. Remaining visible CUDA devices in ascending CUDA ordinal order.
+/// Returns empty when `PM_AI_CPU` is enabled, `CUDA_VISIBLE_DEVICES` disables CUDA, or a
+/// non-NVIDIA render adapter was configured.
+pub fn ordered_cuda_devices() -> Vec<CudaDeviceCandidate> {
+    if pm_ai_cpu_enabled() {
+        return Vec::new();
+    }
+    let Some(primary) = cuda_device_id() else {
+        return Vec::new();
+    };
+    #[cfg(all(target_os = "linux", feature = "wgpu-backend"))]
+    {
+        if let Ok(visible) = cached_cuda_visible_uuids() {
+            if !visible.is_empty() {
+                let mut ordered = Vec::with_capacity(visible.len());
+                if let Ok(idx) = usize::try_from(primary) {
+                    if let Some(uuid) = visible.get(idx) {
+                        ordered.push(CudaDeviceCandidate {
+                            ordinal: primary,
+                            uuid: Some(uuid.clone()),
+                        });
+                    }
+                }
+                for (idx, uuid) in visible.into_iter().enumerate() {
+                    let ord = idx as i32;
+                    if ordered.iter().all(|c| c.ordinal != ord) {
+                        ordered.push(CudaDeviceCandidate {
+                            ordinal: ord,
+                            uuid: Some(uuid),
+                        });
+                    }
+                }
+                if !ordered.is_empty() {
+                    return ordered;
+                }
+            }
+        }
+    }
+    vec![CudaDeviceCandidate {
+        ordinal: primary,
+        uuid: None,
+    }]
+}
+
 struct OrtState {
     selected: Option<PathBuf>,
     loaded: Option<std::result::Result<(), String>>,
@@ -307,13 +375,6 @@ fn fingerprint_library(canonical: PathBuf) -> String {
     }
 }
 
-fn configured_cuda_device_id() -> Option<i32> {
-    if pm_ai_cpu_enabled() {
-        return None;
-    }
-    cuda_device_id()
-}
-
 /// Parse explicit operator `PM_CUDA_CONV_ALGO` override.
 /// Explicit `DEFAULT` returns `Some(Default)` so rollback overrides model defaults instead of
 /// falling through as unset.
@@ -444,17 +505,15 @@ pub(crate) fn session_cuda_shrink_device(session: &Session) -> Option<i32> {
     guard.get(&(session.ptr() as usize)).copied()
 }
 
-pub(crate) fn apply_shared_session_options(
+pub(crate) fn apply_shared_session_options_for_device(
     builder: ort::session::builder::SessionBuilder,
-    use_cuda: bool,
+    cuda_device_id: Option<i32>,
 ) -> Result<ort::session::builder::SessionBuilder> {
-    if use_cuda {
-        if let Some(dev) = configured_cuda_device_id() {
-            if ensure_shared_cuda_env_allocator(dev) {
-                return builder
-                    .with_env_allocators()
-                    .map_err(|e| anyhow::anyhow!("ORT env allocators: {e:?}"));
-            }
+    if let Some(dev) = cuda_device_id {
+        if ensure_shared_cuda_env_allocator(dev) {
+            return builder
+                .with_env_allocators()
+                .map_err(|e| anyhow::anyhow!("ORT env allocators: {e:?}"));
         }
     }
     Ok(builder)
@@ -519,82 +578,110 @@ impl SessionRunExt for ort::session::Session {
     }
 }
 
-/// Platform-ordered list of GPU execution providers to attempt before CPU fallback.
-/// - macOS: CoreML
-/// - Windows: CUDA (NVIDIA) -> DirectML (AMD/Intel/NVIDIA universal)
-/// - Linux: CUDA
+#[cfg(test)]
 pub(crate) fn accelerated_providers(
     strict_fp32: bool,
 ) -> Vec<(
     AcceleratedProvider,
     ort::execution_providers::ExecutionProviderDispatch,
 )> {
-    accelerated_providers_for(strict_fp32, None)
+    accelerated_providers_for_policy(CudaExecutionPolicy {
+        conv_algo_search: configured_conv_algo_search(),
+        conv_max_workspace: false,
+        strict_fp32,
+    })
 }
 
-pub(crate) fn accelerated_providers_for(
-    strict_fp32: bool,
-    model: Option<crate::analysis_models::AnalysisModelKind>,
-) -> Vec<(AcceleratedProvider, ort::execution_providers::ExecutionProviderDispatch)> {
-    let policy = model.map_or_else(
-        || crate::session::CudaExecutionPolicy {
-            conv_algo_search: configured_conv_algo_search(),
-            conv_max_workspace: false,
-            strict_fp32,
-        },
-        |kind| {
-            let mut p = kind.cuda_policy();
-            p.strict_fp32 = strict_fp32;
-            p
-        },
-    );
-    accelerated_providers_for_policy(policy)
-}
-
+/// Platform-ordered list of GPU execution providers to attempt before CPU fallback.
+/// - macOS: CoreML
+/// - Windows: CUDA (NVIDIA) -> DirectML (AMD/Intel/NVIDIA universal)
+/// - Linux: CUDA (primary GPU -> secondary visible GPUs in ordinal order)
 pub(crate) fn accelerated_providers_for_policy(
-    policy: crate::session::CudaExecutionPolicy,
+    policy: CudaExecutionPolicy,
 ) -> Vec<(AcceleratedProvider, ort::execution_providers::ExecutionProviderDispatch)> {
     accelerated_providers_with_limit(policy, None)
 }
 
-pub(crate) fn accelerated_providers_with_limit(
-    policy: crate::session::CudaExecutionPolicy,
+#[cfg(not(target_os = "macos"))]
+pub(crate) fn cuda_provider_for_device(
+    policy: &CudaExecutionPolicy,
+    device_id: i32,
     cuda_arena_bytes: Option<usize>,
-) -> Vec<(AcceleratedProvider, ort::execution_providers::ExecutionProviderDispatch)> {
+) -> ort::execution_providers::ExecutionProviderDispatch {
+    let mut cuda = ort::ep::CUDA::default()
+        .with_device_id(device_id)
+        .with_arena_extend_strategy(ort::ep::ArenaExtendStrategy::SameAsRequested)
+        .with_conv_max_workspace(policy.conv_max_workspace)
+        .with_conv_algorithm_search(policy.conv_algo_search.clone());
+    if let Some(limit) = cuda_arena_bytes {
+        cuda = cuda.with_memory_limit(limit);
+    }
+    if policy.strict_fp32 {
+        cuda = cuda.with_tf32(false);
+    }
+    cuda.build().error_on_failure()
+}
+
+/// Build ordered accelerated provider candidates with explicit CUDA device ordinals.
+/// When `cuda_device_override` is `Some(dev)`, returns ONLY CUDA pinned to `dev`.
+/// When `None`, returns all visible CUDA GPUs in strict degradation order
+/// (primary GPU first, then remaining visible GPUs), plus platform fallbacks.
+pub(crate) fn accelerated_providers_for_device(
+    policy: CudaExecutionPolicy,
+    cuda_device_override: Option<i32>,
+    cuda_arena_bytes: Option<usize>,
+) -> Vec<(
+    AcceleratedProvider,
+    Option<i32>,
+    ort::execution_providers::ExecutionProviderDispatch,
+)> {
     let mut eps = Vec::new();
     #[cfg(target_os = "macos")]
     {
-        let _ = (policy, cuda_arena_bytes);
+        let _ = (policy, cuda_device_override, cuda_arena_bytes);
         eps.push((
             AcceleratedProvider::CoreMl,
+            None,
             ort::ep::CoreML::default().build().error_on_failure(),
         ));
     }
     #[cfg(not(target_os = "macos"))]
     {
-        if let Some(device_id) = configured_cuda_device_id() {
-            let mut cuda = ort::ep::CUDA::default()
-                .with_device_id(device_id)
-                .with_arena_extend_strategy(ort::ep::ArenaExtendStrategy::SameAsRequested)
-                .with_conv_max_workspace(policy.conv_max_workspace)
-                .with_conv_algorithm_search(policy.conv_algo_search);
-            if let Some(limit) = cuda_arena_bytes {
-                cuda = cuda.with_memory_limit(limit);
-            }
-            if policy.strict_fp32 {
-                cuda = cuda.with_tf32(false);
-            }
-            eps.push((AcceleratedProvider::Cuda, cuda.build().error_on_failure()));
+        if let Some(device_id) = cuda_device_override {
+            eps.push((
+                AcceleratedProvider::Cuda,
+                Some(device_id),
+                cuda_provider_for_device(&policy, device_id, cuda_arena_bytes),
+            ));
+            return eps;
+        }
+        for candidate in ordered_cuda_devices() {
+            eps.push((
+                AcceleratedProvider::Cuda,
+                Some(candidate.ordinal),
+                cuda_provider_for_device(&policy, candidate.ordinal, cuda_arena_bytes),
+            ));
         }
     }
     #[cfg(target_os = "windows")]
     {
         eps.push((
             AcceleratedProvider::DirectMl,
+            None,
             ort::ep::DirectML::default().build().error_on_failure(),
         ));
     }
     eps
+}
+
+pub(crate) fn accelerated_providers_with_limit(
+    policy: CudaExecutionPolicy,
+    cuda_arena_bytes: Option<usize>,
+) -> Vec<(AcceleratedProvider, ort::execution_providers::ExecutionProviderDispatch)> {
+    accelerated_providers_for_device(policy, None, cuda_arena_bytes)
+        .into_iter()
+        .map(|(kind, _, ep)| (kind, ep))
+        .collect()
 }
 
 pub(crate) fn cpu_intra_threads() -> usize {
@@ -608,13 +695,14 @@ pub(crate) fn cpu_intra_threads() -> usize {
 fn build_session_with_provider(
     model_path: &str,
     ep: Option<ort::execution_providers::ExecutionProviderDispatch>,
+    cuda_device_id: Option<i32>,
     verified_bytes: Option<&[u8]>,
     record_ep_assignments: bool,
 ) -> Result<Session> {
     let is_gpu = ep.is_some();
-    let builder = apply_shared_session_options(
+    let builder = apply_shared_session_options_for_device(
         Session::builder().map_err(|e| anyhow::anyhow!("{e:?}"))?,
-        is_gpu,
+        cuda_device_id,
     )?;
     let builder = if let Some(provider) = ep {
         builder
@@ -646,6 +734,7 @@ fn build_session_with_provider(
 
 pub(crate) struct SessionSelection {
     pub registered_accelerator: Option<AcceleratedProvider>,
+    pub selected_cuda_device_id: Option<i32>,
     pub accelerator_failures: Vec<String>,
     pub acceleration_requested: bool,
     pub runtime_library: PathBuf,
@@ -697,6 +786,7 @@ fn pm_session_with_precision(
     ensure_ort_dylib()?;
     let mut selection = SessionSelection {
         registered_accelerator: None,
+        selected_cuda_device_id: None,
         accelerator_failures: Vec::new(),
         acceleration_requested: !cpu && !pm_ai_cpu_enabled(),
         runtime_library: ORT_STATE
@@ -707,10 +797,16 @@ fn pm_session_with_precision(
             .context("ORT library not selected")?,
     };
     if selection.acceleration_requested {
-        for (kind, ep) in accelerated_providers(strict_fp32) {
+        let policy = CudaExecutionPolicy {
+            conv_algo_search: configured_conv_algo_search(),
+            conv_max_workspace: false,
+            strict_fp32,
+        };
+        for (kind, cuda_dev, ep) in accelerated_providers_for_device(policy, None, None) {
             match build_session_with_provider(
                 model_path,
                 Some(ep),
+                cuda_dev,
                 verified_bytes,
                 record_ep_assignments,
             ) {
@@ -718,22 +814,25 @@ fn pm_session_with_precision(
                     record_session_cuda_shrink_device(
                         &session,
                         if kind == AcceleratedProvider::Cuda {
-                            configured_cuda_device_id().filter(|&d| ensure_shared_cuda_env_allocator(d))
+                            cuda_dev.filter(|&d| ensure_shared_cuda_env_allocator(d))
                         } else {
                             None
                         },
                     );
                     selection.registered_accelerator = Some(kind);
+                    selection.selected_cuda_device_id = cuda_dev;
                     return Ok((session, selection));
                 }
                 Err(error) => {
+                    let dev_label = cuda_dev
+                        .map(|d| format!("{}:{d}", kind.label()))
+                        .unwrap_or_else(|| kind.label().to_string());
                     eprintln!(
-                        "[pm-ai] {} session failed for {filename}, trying next provider: {error:#}",
-                        kind.label()
+                        "[pm-ai] {dev_label} session failed for {filename}, degrading to next provider: {error:#}"
                     );
                     selection
                         .accelerator_failures
-                        .push(format!("{}: {error:#}", kind.label()));
+                        .push(format!("{dev_label}: {error:#}"));
                 }
             }
         }
@@ -742,6 +841,7 @@ fn pm_session_with_precision(
         build_session_with_provider(
             model_path,
             (cpu || strict_fp32).then(|| ort::ep::CPU::default().build().error_on_failure()),
+            None,
             verified_bytes,
             record_ep_assignments,
         )
@@ -875,6 +975,25 @@ pub fn session_cuda_arena_stats(session: &Session, cuda_device: i32) -> Result<C
     })
 }
 
+/// Detect CUDA/cuDNN/ORT GPU allocation failures (OOM, workspace alloc, BFC arena exhausted).
+pub fn is_cuda_oom_message(message: &str) -> bool {
+    let lower = message.to_ascii_lowercase();
+    [
+        "cuda vram exhausted",
+        "bfc_arena",
+        "bfcarena",
+        "allocaterawinternal",
+        "failed to allocate memory",
+        "out of memory",
+        "cudaerrormemoryallocation",
+        "cuda_error_out_of_memory",
+        "cudnn_status_alloc_failed",
+        "cudnn_status_not_initialized",
+    ]
+    .iter()
+    .any(|needle| lower.contains(needle))
+}
+
 /// Detect fatal CUDA/GPU device or context loss errors that require isolating the
 /// old device generation and permitting at most one clean recovery attempt.
 pub fn is_cuda_device_loss_message(message: &str) -> bool {
@@ -893,6 +1012,32 @@ pub fn is_cuda_device_loss_message(message: &str) -> bool {
         "cuda_error_context_is_destroyed",
         "cuda_error_ecc_uncorrectable",
         "vk_error_device_lost",
+    ]
+    .iter()
+    .any(|needle| lower.contains(needle))
+}
+
+/// Detect GPU execution-provider initialization or runtime errors indicating this GPU device
+/// cannot execute the model and the caller should degrade to the next GPU or CPU.
+pub fn is_gpu_provider_failure_message(message: &str) -> bool {
+    if is_cuda_oom_message(message) || is_cuda_device_loss_message(message) {
+        return true;
+    }
+    let lower = message.to_ascii_lowercase();
+    [
+        "gpu session init failed",
+        "cuda session init failed",
+        "cudaexecutionprovider",
+        "cuda failure",
+        "cudaerror",
+        "cuda_error_",
+        "cudnn_status_",
+        "cublas_status_",
+        "retouch provider registration",
+        "no cuda-capable device",
+        "insufficient driver",
+        "coreml",
+        "directml",
     ]
     .iter()
     .any(|needle| lower.contains(needle))

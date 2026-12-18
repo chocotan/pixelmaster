@@ -25,7 +25,7 @@ impl Desktop {
                     pos2(r.left(), r.bottom() - 0.5),
                     pos2(r.right(), r.bottom() - 0.5),
                 );
-                let enabled = self.file_op.is_none() && !self.editor.is_modal_busy();
+                let enabled = self.file_op.is_none() && !self.editor.is_visual_modal_busy();
                 if button(
                     ui,
                     at(r, 12., 8., 32., 32.),
@@ -76,8 +76,9 @@ impl Desktop {
             self.strip.cache = self.worker.cache_handle();
         }
         let busy = self.editor.is_modal_busy();
+        let visual_busy = self.editor.is_visual_modal_busy();
         let doc = self.doc.as_mut().unwrap();
-        if busy {
+        if visual_busy {
             ui.disable();
         }
         let action = if gallery {

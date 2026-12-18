@@ -153,7 +153,11 @@ impl Session {
 
     /// Release native resources promptly; the session can subsequently open a photo again.
     pub fn close(&mut self) {
+        crate::runtime::analysis_models::unload_idle_analysis_models_all();
         crate::runtime::analysis_models::unload_idle_analysis_models(&self.cache_hub.gpu_coordinator());
+        for gpu in crate::runtime::all_global_gpu_coordinators() {
+            let _ = self.retouch_pool.unload_idle_models(gpu.as_ref());
+        }
         self.tools.ai_remove.unload_heavy_models();
         self.retouch.trim_resident_sessions(4);
         self.warmup.invalidate();
@@ -179,7 +183,11 @@ impl Session {
     /// Reclaim idle retouch models and GPU staging/texture pools on 30s worker idle or VRAM pressure.
     pub fn trim_idle_resources(&self, aggressive: bool) -> Result<bool> {
         let gpu = self.cache_hub.gpu_coordinator();
+        crate::runtime::analysis_models::retire_idle_analysis_models_all();
         crate::runtime::analysis_models::retire_idle_analysis_models(&gpu);
+        for coord in crate::runtime::all_global_gpu_coordinators() {
+            let _ = self.retouch_pool.unload_idle_models(coord.as_ref());
+        }
         let _unloaded = self.retouch_pool.unload_idle_models(gpu.as_ref());
         if let Some(engine) = self.engine.as_ref() {
             engine.trim_vram(aggressive)?;

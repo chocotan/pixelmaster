@@ -1,13 +1,33 @@
-use super::{sdk::Warp, Mode};
+use super::Mode;
 use crate::style::ACCENT;
 use egui::{
-    self, epaint::Vertex, pos2, vec2, Color32, Mesh, Painter, Pos2, Rect, Shape, Stroke, Vec2,
+    self, epaint::Vertex, lerp, pos2, vec2, Color32, Mesh, Painter, Pos2, Rect, Shape, Stroke, Vec2,
 };
+use pm_sdk::liquify::LiquifyState;
 use std::f32::consts::TAU;
 
 pub(super) const SOURCE: Color32 = Color32::from_rgb(56, 217, 245);
 
-pub(super) fn mesh(painter: &Painter, rect: Rect, warp: Option<&Warp>) {
+fn sample_displacement(liquify: &LiquifyState, uv: Vec2) -> Vec2 {
+    if !liquify.is_active() {
+        return Vec2::ZERO;
+    }
+    let (w, h) = liquify.field_dimensions();
+    let (w, h) = (w as usize, h as usize);
+    let (dx, dy) = liquify.displacement_planes();
+    if w == 0 || h == 0 || dx.len() != w * h || dy.len() != w * h {
+        return Vec2::ZERO;
+    }
+    let size = vec2(w as f32, h as f32);
+    let xy = (uv * size - Vec2::splat(0.5)).clamp(Vec2::ZERO, size - Vec2::splat(1.0));
+    let (x, y) = (xy.x as usize, xy.y as usize);
+    let right = (x + 1).min(w - 1);
+    let read = |i: usize| vec2(dx[i], dy[i]);
+    let row = |j: usize| lerp(read(j * w + x)..=read(j * w + right), xy.x.fract());
+    lerp(row(y)..=row((y + 1).min(h - 1)), xy.y.fract())
+}
+
+pub(super) fn mesh(painter: &Painter, rect: Rect, liquify: &LiquifyState) {
     let cols = 28;
     let rows = (cols as f32 * rect.height() / rect.width())
         .round()
@@ -17,7 +37,7 @@ pub(super) fn mesh(painter: &Painter, rect: Rect, warp: Option<&Warp>) {
         let mut left = None;
         for (col, above) in prev.iter_mut().enumerate() {
             let uv = vec2(col as f32 / cols as f32, row as f32 / rows as f32);
-            let delta = warp.map_or(Vec2::ZERO, |w| w.displacement(uv));
+            let delta = sample_displacement(liquify, uv);
             let point = rect.lerp_inside(uv - delta);
             let length = delta.length();
             for (other, amount) in left.into_iter().chain((row > 0).then_some(*above)) {

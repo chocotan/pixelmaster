@@ -119,6 +119,7 @@ pub enum Command {
         reply: mpsc::Sender<Result<pm_engine::auto_geometry::AutoPerspective>>,
     },
     Render {
+        seq: u64,
         target: Target,
         photo: Box<PhotoEntry>,
         restore: bool,
@@ -126,6 +127,11 @@ pub enum Command {
     },
     Overlay {
         key: OverlayKey,
+        photo: Box<PhotoEntry>,
+    },
+    LiquifyBase {
+        key: crate::display::LiquifyBaseKey,
+        target: Target,
         photo: Box<PhotoEntry>,
     },
     Tool {
@@ -145,10 +151,23 @@ pub enum Command {
 
 pub enum Event {
     Analysis(u64, pm_sdk::CancellationToken, Result<InstalledAnalysis>),
-    Render(Target, Result<Box<Frame>>),
+    Render(u64, Target, Result<Box<Frame>>),
+    RenderCancelled(u64, Target),
     Overlay(OverlayKey, Result<Option<Arc<egui::ColorImage>>>),
+    LiquifyBase(crate::display::LiquifyBaseKey, Result<egui::ColorImage>),
     Tool(u64, Result<serde_json::Value>),
     AiRemove(u64, u64, Result<AiRemoveDelivery>),
+}
+
+/// Race-free cancellation state for in-flight `pm-preview` renders.
+/// Ensures cancelling a stale render cannot leak a cancelled token to subsequent
+/// `Overlay`/`Tool`/`Sample`/`Geometry` commands or cancel a newer render.
+#[derive(Default)]
+struct RenderGate {
+    next_seq: u64,
+    running_seq: Option<u64>,
+    cancelled_up_to: u64,
+    token: Option<pm_sdk::CancellationToken>,
 }
 
 // Detach only this photo's analysis, without waiting for the renderer or cancelling its session.
@@ -156,6 +175,7 @@ pub enum Event {
 struct Foreground {
     source: AtomicU64,
     interest: Mutex<pm_sdk::CancellationToken>,
+    render_gate: Mutex<RenderGate>,
 }
 
 impl Foreground {
@@ -167,6 +187,82 @@ impl Foreground {
         let token = self.interest.lock().unwrap_or_else(|e| e.into_inner());
         ensure!(self.current() == source, "照片已切换");
         Ok(token.clone())
+    }
+
+    fn next_render_seq(&self) -> u64 {
+        let mut gate = self.render_gate.lock().unwrap_or_else(|e| e.into_inner());
+        gate.next_seq = gate.next_seq.wrapping_add(1).max(1);
+        gate.next_seq
+    }
+
+    fn cancel_render(&self, seq: u64) {
+        let token = {
+            let mut gate = self.render_gate.lock().unwrap_or_else(|e| e.into_inner());
+            gate.cancelled_up_to = gate.cancelled_up_to.max(seq);
+            if gate.running_seq == Some(seq) {
+                gate.token.clone()
+            } else {
+                None
+            }
+        };
+        if let Some(token) = token {
+            token.cancel();
+        }
+    }
+
+    fn cancel_all_renders(&self) {
+        let token = {
+            let mut gate = self.render_gate.lock().unwrap_or_else(|e| e.into_inner());
+            gate.cancelled_up_to = gate.cancelled_up_to.max(gate.next_seq);
+            if gate.running_seq.is_some() {
+                gate.token.clone()
+            } else {
+                None
+            }
+        };
+        if let Some(token) = token {
+            token.cancel();
+        }
+    }
+
+    fn begin_render(&self, seq: u64) -> bool {
+        let mut gate = self.render_gate.lock().unwrap_or_else(|e| e.into_inner());
+        if seq <= gate.cancelled_up_to {
+            return false;
+        }
+        gate.running_seq = Some(seq);
+        if let Some(token) = &gate.token {
+            token.reset();
+        }
+        true
+    }
+
+    fn register_render_token(&self, seq: u64, token: pm_sdk::CancellationToken) {
+        let should_cancel = {
+            let mut gate = self.render_gate.lock().unwrap_or_else(|e| e.into_inner());
+            gate.token = Some(token.clone());
+            seq <= gate.cancelled_up_to
+        };
+        if should_cancel {
+            token.cancel();
+        }
+    }
+
+    fn finish_render(&self, seq: u64) -> bool {
+        let mut gate = self.render_gate.lock().unwrap_or_else(|e| e.into_inner());
+        if gate.running_seq == Some(seq) {
+            gate.running_seq = None;
+        }
+        if let Some(token) = &gate.token {
+            token.reset();
+        }
+        seq > gate.cancelled_up_to
+    }
+
+    fn clear_render_token(&self) {
+        let mut gate = self.render_gate.lock().unwrap_or_else(|e| e.into_inner());
+        gate.running_seq = None;
+        gate.token = None;
     }
 }
 
@@ -277,6 +373,7 @@ impl Worker {
                             Event::Overlay(key, renderer.render_overlay(key, &photo))
                         }
                         Command::Render {
+                            seq,
                             target,
                             photo,
                             restore,
@@ -285,19 +382,37 @@ impl Worker {
                             if latest.current() != target.source {
                                 continue;
                             }
-                            let result =
-                                renderer.render(target, &photo, restore, start, &gpu, &latest);
-                            if result.is_ok()
-                                && !target.interactive
-                                && !target.original
-                                && !target.liquify_compare
-                                && !target.split
-                                && !crate::display::separate_device()
-                                && beauty::is_active(&photo.params)
-                            {
-                                warm_zoom = Some(recipe(&photo));
+                            if !latest.begin_render(seq) {
+                                Event::RenderCancelled(seq, target)
+                            } else {
+                                let result = renderer
+                                    .render(seq, target, &photo, restore, start, &gpu, &latest);
+                                let still_current = latest.finish_render(seq);
+                                if result
+                                    .as_ref()
+                                    .err()
+                                    .is_some_and(|e| e.is::<pm_sdk::SdkCancellation>())
+                                {
+                                    Event::RenderCancelled(seq, target)
+                                } else {
+                                    if still_current
+                                        && result.is_ok()
+                                        && !target.interactive
+                                        && !target.original
+                                        && !target.liquify_compare
+                                        && !target.split
+                                        && !crate::display::separate_device()
+                                        && beauty::is_active(&photo.params)
+                                    {
+                                        warm_zoom = Some(recipe(&photo));
+                                    }
+                                    Event::Render(seq, target, result)
+                                }
                             }
-                            Event::Render(target, result)
+                        }
+                        Command::LiquifyBase { key, target, photo } => {
+                            let result = renderer.render_liquify_base(target, &photo);
+                            Event::LiquifyBase(key, result)
                         }
                         Command::Tool {
                             source,
@@ -344,6 +459,7 @@ impl Worker {
                         }
                         Command::Close => {
                             *renderer = Renderer::default();
+                            latest.clear_render_token();
                             continue;
                         }
                     };
@@ -387,6 +503,7 @@ impl Worker {
             let interest = std::mem::take(&mut *slot);
             drop(slot);
             interest.cancel();
+            self.foreground.cancel_all_renders();
             if let Some(tx) = &self.ai_remove {
                 let _ = tx.send(ai_remove::Msg::ResetPhoto);
             }
@@ -493,6 +610,28 @@ impl Worker {
         session.try_render_display(&recipe, texture, target.region, false)
     }
 
+    pub fn render_liquify_base_direct(
+        &self,
+        source: u64,
+        photo: &PhotoEntry,
+        region: Option<ViewportRect>,
+        texture: &wgpu::Texture,
+    ) -> Result<bool> {
+        let Ok(mut state) = self.shared.try_lock() else {
+            return Ok(false);
+        };
+        if state.source != source
+            || state.info.is_none()
+            || !state.opaque
+            || !Renderer::masks_match(&state.masks, &masks::document(photo)?, photo.params.crop)
+        {
+            return Ok(false);
+        }
+        let session = state.session.as_mut().context("照片未就绪")?;
+        let recipe = recipe(photo);
+        session.try_render_display(&recipe, texture, region, true)
+    }
+
     pub fn sample(&self, photo: &PhotoEntry, uv: egui::Vec2, raw: bool) -> Result<Sample> {
         let (reply, rx) = mpsc::channel();
         self.submit(Command::Sample {
@@ -519,6 +658,28 @@ impl Worker {
             .context("人物识别线程已退出")?
             .send((source, force, interest))
             .context("人物识别线程已退出")
+    }
+
+    pub fn submit_render(
+        &self,
+        target: Target,
+        photo: Box<PhotoEntry>,
+        restore: bool,
+        start: Instant,
+    ) -> Result<u64> {
+        let seq = self.foreground.next_render_seq();
+        self.submit(Command::Render {
+            seq,
+            target,
+            photo,
+            restore,
+            start,
+        })?;
+        Ok(seq)
+    }
+
+    pub fn cancel_render(&self, seq: u64) {
+        self.foreground.cancel_render(seq);
     }
 
     pub fn submit(&self, cmd: Command) -> Result<()> {
@@ -611,6 +772,7 @@ impl Renderer {
 
     fn render(
         &mut self,
+        seq: u64,
         target: Target,
         photo: &PhotoEntry,
         restore: bool,
@@ -626,7 +788,7 @@ impl Renderer {
                 .or_else(|| std::env::var("PM_GPU_INDEX").ok()?.parse().ok())
                 .unwrap_or(0);
             let config = models::config(pm_sdk::PipelineCacheSlotKind::Ui);
-            self.session = Some(if crate::display::separate_device() {
+            let session = if crate::display::separate_device() {
                 // A presentation-only adapter cannot share its texture handles with the engine.
                 let mut session = Session::new(config)?;
                 let backend = session.probe_backend()?;
@@ -640,7 +802,9 @@ impl Renderer {
                     gpu.device.clone(),
                     gpu.queue.clone(),
                 )?
-            });
+            };
+            foreground.register_render_token(seq, session.cancellation_token());
+            self.session = Some(session);
         }
         let session = self.session.as_mut().unwrap();
         // Pin the same catalog for preflight, Base restoration and SDK cache lookup.
@@ -774,6 +938,43 @@ impl Renderer {
             start,
             info: info.clone(),
         }))
+    }
+
+    fn render_liquify_base(
+        &mut self,
+        target: Target,
+        photo: &PhotoEntry,
+    ) -> Result<egui::ColorImage> {
+        ensure!(
+            self.source == target.source && self.info.is_some(),
+            "照片已切换"
+        );
+        let session = self.session.as_mut().context("照片未就绪")?;
+        let info = self.info.as_ref().context("照片未就绪")?;
+        let doc = masks::document(photo)?;
+        let mask_key = (doc, photo.params.crop);
+        if !Self::masks_match(&self.masks, &mask_key.0, mask_key.1) {
+            masks::apply(session, photo, &mask_key.0)?;
+            self.masks = Some(mask_key);
+        }
+        let crop = photo
+            .params
+            .crop
+            .frame(pm_engine::crop::SourceSize {
+                width: info.width,
+                height: info.height,
+            })
+            .map_err(anyhow::Error::msg)?;
+        let (w, h) = crop.native_size();
+        let canvas = RenderExtent::source(w, h)?;
+        let rect = target.rect(canvas);
+        let extent = target.extent(canvas)?;
+        let job = ViewportJob::for_region(canvas, rect, extent, 0, 0, RenderFidelity::ExactSettled)
+            .with_neutral(false);
+        let mut recipe = recipe(photo);
+        beauty::sanitize_active_face(&mut recipe.params, info.ai_analysis.as_ref());
+        let frame = session.render_liquify_comparison(&recipe, job)?;
+        image(extent.width, extent.height, &frame.pixels)
     }
 }
 

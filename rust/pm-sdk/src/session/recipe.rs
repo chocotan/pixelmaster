@@ -130,10 +130,17 @@ impl Session {
             apply_curves_if_changed(self, &curves, &local)
         })?;
         let mut params = if neutral {
+            // Optical lens correction sits at S1 as the geometric/optical baseline alongside
+            // crop/rotate/zoom so Before/After and split comparison stay pixel-aligned without jumping.
             AdjustParams {
                 crop: recipe.params.crop,
                 rotate: recipe.params.rotate,
                 zoom: recipe.params.zoom,
+                lens_profile_mode: recipe.params.lens_profile_mode,
+                lens_distortion_amount: recipe.params.lens_distortion_amount,
+                lens_tca_amount: recipe.params.lens_tca_amount,
+                lens_vignette_amount: recipe.params.lens_vignette_amount,
+                lens_auto_crop: recipe.params.lens_auto_crop,
                 ..AdjustParams::default()
             }
         } else {
@@ -151,15 +158,6 @@ impl Session {
             "backend.prepare",
             || -> Result<()> {
                 let engine = self.engine.as_deref().context("renderer unavailable")?;
-                if neutral {
-                    if self.sync.last_optical_lut_sig != Some(0) {
-                        engine.set_optical_lut(None)?;
-                        self.sync.last_optical_lut_sig = Some(0);
-                        self.sync.last_optical_request = None;
-                        self.sync.active_optical_lut = None;
-                    }
-                    return Ok(());
-                }
                 let req = pm_engine::optical::OpticalBakeRequest::from_adjust_params(
                     &params,
                     recipe.lens_profile_override.clone(),

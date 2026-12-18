@@ -8,6 +8,7 @@ pub(super) const BLEMISH_SECTION: Section = Section {
     default_open: true,
     extra_reset: &[
         control!(blemish, "祛瑕疵", []),
+        control!(retouch_blemish_legacy, "祛斑祛痘（旧）", ["blemish"]),
         control!(
             retouch_body_blemish_deep,
             "深度身体祛瑕疵",
@@ -28,12 +29,6 @@ pub(super) const BLEMISH_SECTION: Section = Section {
                         control!(retouch_spot, "祛斑", [], default: 100., modifier_only: true),
                         control!(retouch_blemish_texture, "质感保留", [], modifier_only: true),
                     ]
-                ),
-                control!(
-                    retouch_blemish_legacy,
-                    "祛斑祛痘（早期训练）",
-                    ["blemish"],
-                    hint: Some("用于沿用旧工程和预设的祛斑祛痘效果")
                 ),
                 control!(retouch_quzhi, "祛痣", ["quzhi"], kind: Kind::Switch),
                 control!(deoil, "祛油光（脸部）", ["qyg"]),

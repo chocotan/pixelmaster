@@ -98,7 +98,8 @@ impl RawNindIdentity {
         let runtime_library_verified = actual_library.is_some();
         let runtime_library = actual_library.unwrap_or(selection.runtime_library);
         let selected_cuda_device_id = (selection.registered_accelerator == Some(crate::session::AcceleratedProvider::Cuda))
-            .then(crate::session::active_cuda_device_id).flatten();
+            .then(|| selection.selected_cuda_device_id.or_else(crate::session::active_cuda_device_id))
+            .flatten();
         #[cfg(all(feature = "wgpu-backend", target_os = "linux"))]
         let gpu_uuid = selected_cuda_device_id.map(super::native_memory::cuda_uuid).transpose()?;
         #[cfg(not(all(feature = "wgpu-backend", target_os = "linux")))]

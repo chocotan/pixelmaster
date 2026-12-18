@@ -1,4 +1,6 @@
+mod live_liquify;
 mod warp;
+pub use live_liquify::LiquifyBaseKey;
 pub(crate) use warp::Warp;
 
 use crate::render::{Target, Worker};
@@ -6,6 +8,7 @@ use anyhow::Result;
 use egui_wgpu::RenderState;
 use pm_engine::project::PhotoEntry;
 use pm_render_contract::RenderExtent;
+use pm_sdk::{liquify::LiquifyState, ViewportRect};
 use std::{sync::mpsc, time::Instant};
 
 pub(crate) fn separate_device() -> bool {
@@ -18,6 +21,7 @@ pub struct Display {
     tile: Option<(wgpu::Texture, egui::TextureId)>,
     histogram: Option<Histogram>,
     warp: Option<Warp>,
+    live_liquify: live_liquify::LiveLiquify,
     pub trace: bool,
     pub fallback_only: bool,
 }
@@ -32,9 +36,87 @@ impl Display {
             tile: None,
             histogram,
             warp: None,
+            live_liquify: live_liquify::LiveLiquify::default(),
             trace: std::env::var_os("PM_DESKTOP_TRACE").is_some(),
             fallback_only,
         }
+    }
+
+    pub fn has_liquify_base(&self, key: &LiquifyBaseKey) -> bool {
+        self.live_liquify.has_exact(key)
+    }
+
+    pub fn has_any_liquify_base(&self, desired: &LiquifyBaseKey) -> bool {
+        self.live_liquify.has_any(desired)
+    }
+
+    pub fn upload_liquify_base(&mut self, key: LiquifyBaseKey, img: &egui::ColorImage) {
+        self.live_liquify.upload_rgba(&self.gpu, key, img);
+    }
+
+    pub fn copy_direct_liquify_base(&mut self, key: LiquifyBaseKey) -> bool {
+        let src = if key.region.is_some() {
+            self.tile.as_ref()
+        } else {
+            self.overview.as_ref()
+        };
+        let Some((texture, _)) = src else {
+            return false;
+        };
+        self.live_liquify.copy_from_texture(&self.gpu, key, texture);
+        true
+    }
+
+    pub fn capture_direct_liquify_base(
+        &mut self,
+        worker: &Worker,
+        photo: &PhotoEntry,
+        key: LiquifyBaseKey,
+        edge: u32,
+    ) -> Result<bool> {
+        if self.fallback_only {
+            return Ok(false);
+        }
+        let target = Target {
+            source: key.source,
+            edit: 0,
+            region: key.region,
+            edge,
+            original: false,
+            liquify_compare: true,
+            split: false,
+            interactive: false,
+        };
+        let extent = target.extent(key.size)?;
+        let texture =
+            self.live_liquify
+                .target_for_direct(&self.gpu, key, extent.width, extent.height);
+        let ok = worker.render_liquify_base_direct(key.source, photo, key.region, texture)?;
+        if !ok {
+            // Clear only the failed slot so we never treat unrendered memory as a valid base.
+            self.live_liquify.clear_slot(key.region.is_some());
+        }
+        Ok(ok)
+    }
+
+    pub fn prepare_live_liquify(
+        &mut self,
+        desired: &LiquifyBaseKey,
+    ) -> Option<(egui::TextureId, Option<ViewportRect>)> {
+        self.live_liquify.prepare_output(&self.gpu, desired)
+    }
+
+    pub fn dispatch_live_liquify(
+        &mut self,
+        desired: &LiquifyBaseKey,
+        field: &LiquifyState,
+    ) -> bool {
+        self.live_liquify
+            .dispatch(&self.gpu, &mut self.warp, desired, field)
+    }
+
+    pub fn clear_live_liquify(&mut self) {
+        self.live_liquify.clear();
     }
 
     pub fn grade(
@@ -114,7 +196,9 @@ fn texture_for_size(device: &wgpu::Device, width: u32, height: u32) -> wgpu::Tex
         sample_count: 1,
         dimension: wgpu::TextureDimension::D2,
         format: wgpu::TextureFormat::Rgba8Unorm,
-        usage: wgpu::TextureUsages::STORAGE_BINDING | wgpu::TextureUsages::TEXTURE_BINDING,
+        usage: wgpu::TextureUsages::STORAGE_BINDING
+            | wgpu::TextureUsages::TEXTURE_BINDING
+            | wgpu::TextureUsages::COPY_SRC,
         view_formats: &[wgpu::TextureFormat::Rgba8UnormSrgb],
     })
 }

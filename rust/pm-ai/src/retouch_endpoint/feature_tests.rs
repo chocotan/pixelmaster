@@ -68,7 +68,8 @@ fn feature_degree_zero_does_not_initialize_any_provider() -> Result<()> {
     for preset in FEATURES {
         let mut model = RetouchEndpointModel { preset,
             paths: RetouchPaths::from_model("/nonexistent/feature.onnx"), session: None,
-            prefer_cuda: true, execution_provider: None, cuda_fallback_reason: None,
+            prefer_cuda: true, cuda_device_override: None, strict_gpu: false,
+            execution_provider: None, cuda_fallback_reason: None,
             verified_model: None, inference_ms: 0.0,
             cache_dir: None, cache_store: None, warmed_shapes: Default::default() };
         assert_eq!(model.process(&src, 0.0)?, src);

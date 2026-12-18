@@ -71,7 +71,7 @@ impl Default for AdjustParams {
             chromatic_aberration: 0.0,
             keystone_v: 0.0,
             keystone_h: 0.0,
-            lens_profile_mode: 0.0,
+            lens_profile_mode: 1.0,
             lens_distortion_amount: 100.0,
             lens_tca_amount: 100.0,
             lens_vignette_amount: 100.0,

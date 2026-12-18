@@ -13,9 +13,17 @@ pub(super) struct Drag {
     last_tick: f64,
     preview: LiveStroke,
     feather: f32,
+    pre_stroke_liquify: Option<pm_sdk::liquify::LiquifyState>,
 }
 
 impl Drag {
+    pub(super) fn is_liquify(&self) -> bool {
+        self.pre_stroke_liquify.is_some()
+    }
+
+    pub(super) fn into_pre_stroke_liquify(self) -> Option<pm_sdk::liquify::LiquifyState> {
+        self.pre_stroke_liquify
+    }
     fn update(
         &mut self,
         point: Vec2,
@@ -132,6 +140,25 @@ impl Tools {
         })
     }
 
+    fn apply_live_liquify_dabs(&mut self, ctx: &egui::Context, dabs: &[LiquifyDab]) {
+        if dabs.is_empty() {
+            return;
+        }
+        let (cw, ch) = (self.canvas_size.0.max(1), self.canvas_size.1.max(1));
+        let mut mask_changed = false;
+        for dab in dabs {
+            if self.liquify.apply_dab(cw, ch, dab)
+                && matches!(dab.mode, Mode::Freeze | Mode::Thaw)
+            {
+                mask_changed = true;
+            }
+        }
+        if mask_changed {
+            self.refresh_freeze_texture(ctx);
+        }
+        ctx.request_repaint();
+    }
+
     pub fn canvas(
         &mut self,
         response: &egui::Response,
@@ -139,26 +166,21 @@ impl Tools {
         rect: Rect,
         tool: Tool,
         busy: bool,
+        live_liquify_ready: bool,
     ) -> Option<Action> {
         let visible = painter
             .clip_rect()
             .intersect(rect)
             .intersect(response.interact_rect);
         if self.comparing || !response.enabled() || !visible.is_positive() || !rect.is_finite() {
-            self.drag = None;
+            self.cancel_stroke();
             return None;
         }
         let painter = painter.with_clip_rect(visible);
-        if tool == Tool::Liquify && self.show_mask {
-            if let Some(mask) = &self.mask {
-                let uv = Rect::from_min_max(Pos2::ZERO, egui::pos2(1.0, 1.0));
-                painter.image(mask.id(), rect, uv, Color32::WHITE);
-            }
-        }
-        if tool == Tool::Liquify && self.show_mesh {
-            overlay::mesh(&painter, rect, self.warp.as_ref());
-        }
         let ctx = &response.ctx;
+        if self.mask_dirty {
+            self.refresh_freeze_texture(ctx);
+        }
         let (press, released, down, alt, time, cancel, pos, hover) = ctx.input(|i| {
             let p = &i.pointer;
             let press = i.events.iter().find_map(|event| match event {
@@ -187,8 +209,14 @@ impl Tools {
                 ctx.request_repaint();
             }
             self.cancel_stroke();
+            if self.mask_dirty {
+                self.refresh_freeze_texture(ctx);
+            }
         } else if busy {
-            self.drag = None;
+            self.cancel_stroke();
+            if self.mask_dirty {
+                self.refresh_freeze_texture(ctx);
+            }
         }
         let controls = CanvasControls::new(response.rect, false);
         let on_photo = |p: Pos2| visible.contains(p) && !controls.contains(p);
@@ -251,6 +279,14 @@ impl Tools {
                             self.opacity / 100.,
                         )
                     };
+                    let pre_stroke_liquify = if tool == Tool::Liquify {
+                        let (cw, ch) = (self.canvas_size.0.max(1), self.canvas_size.1.max(1));
+                        let prev = self.liquify.clone();
+                        self.liquify.begin_stroke(cw, ch);
+                        Some(prev)
+                    } else {
+                        None
+                    };
                     let mut drag = Drag {
                         points: Vec::new(),
                         offset,
@@ -267,9 +303,18 @@ impl Tools {
                             82. * opacity,
                         ),
                         feather,
+                        pre_stroke_liquify,
                     };
                     drag.update(start, rect, radius, dab.clone(), time, false);
+                    let initial_dabs = if tool == Tool::Liquify {
+                        drag.dabs.clone()
+                    } else {
+                        Vec::new()
+                    };
                     self.drag = Some(drag);
+                    if !initial_dabs.is_empty() {
+                        self.apply_live_liquify_dabs(ctx, &initial_dabs);
+                    }
                 }
             }
         }
@@ -290,6 +335,40 @@ impl Tools {
             .map(|(p, o)| uv(p) + o)
             .or_else(|| sample.and_then(|s| s.source));
         let valid = picking || source.is_none_or(inside);
+        let mut new_liquify_dabs = Vec::new();
+        if let Some(drag) = &mut self.drag {
+            if let Some(p) =
+                pos.filter(|p| on_photo(*p) && drag.offset.is_none_or(|o| inside(uv(*p) + o)))
+            {
+                if dab.as_ref().is_some_and(|d| {
+                    !matches!(
+                        d.mode,
+                        Mode::Push | Mode::PushLeft | Mode::Freeze | Mode::Thaw
+                    )
+                }) {
+                    ctx.request_repaint_after_secs(0.03);
+                }
+                let prev_len = drag.dabs.len();
+                drag.update(uv(p), rect, radius, dab, time, released);
+                if tool == Tool::Liquify && drag.dabs.len() > prev_len {
+                    new_liquify_dabs.extend_from_slice(&drag.dabs[prev_len..]);
+                }
+            }
+        }
+        if !new_liquify_dabs.is_empty() {
+            self.apply_live_liquify_dabs(ctx, &new_liquify_dabs);
+        }
+        // Paint freeze mask and warp mesh AFTER applying this frame's dabs so overlays
+        // stay 1:1 synchronized with the live GPU-warped pixels and brush cursor.
+        if tool == Tool::Liquify && self.show_mask {
+            if let Some(mask) = &self.mask {
+                let uv_rect = Rect::from_min_max(Pos2::ZERO, egui::pos2(1.0, 1.0));
+                painter.image(mask.id(), rect, uv_rect, Color32::WHITE);
+            }
+        }
+        if tool == Tool::Liquify && self.show_mesh {
+            overlay::mesh(&painter, rect, &self.liquify);
+        }
         if let (Some(p), Some(src)) = (cursor, source.filter(|s| !picking && inside(*s))) {
             let at = rect.lerp_inside(src);
             if self.preview && self.drag.is_none() {
@@ -307,20 +386,7 @@ impl Tools {
                 overlay::guide(&painter, at, p, outer);
             }
         }
-        if let Some(drag) = &mut self.drag {
-            if let Some(p) =
-                pos.filter(|p| on_photo(*p) && drag.offset.is_none_or(|o| inside(uv(*p) + o)))
-            {
-                if dab.as_ref().is_some_and(|d| {
-                    !matches!(
-                        d.mode,
-                        Mode::Push | Mode::PushLeft | Mode::Freeze | Mode::Thaw
-                    )
-                }) {
-                    ctx.request_repaint_after_secs(0.03);
-                }
-                drag.update(uv(p), rect, radius, dab, time, released);
-            }
+        if let Some(drag) = &self.drag {
             if self.guides {
                 if let Some(offset) = drag.offset {
                     let path: Vec<_> = drag
@@ -336,7 +402,11 @@ impl Tools {
                     ));
                 }
             }
-            drag.preview.paint(&painter);
+            let suppress_blob = tool == Tool::Liquify
+                && (live_liquify_ready || matches!(mode, Some(Mode::Freeze | Mode::Thaw)));
+            if !suppress_blob {
+                drag.preview.paint(&painter);
+            }
         }
         if let Some(p) = cursor {
             ctx.set_cursor_icon(if busy {

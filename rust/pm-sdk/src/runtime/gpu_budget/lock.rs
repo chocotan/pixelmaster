@@ -329,6 +329,19 @@ pub fn global_gpu_coordinator(
     }))
 }
 
+pub fn all_global_gpu_coordinators() -> Vec<Arc<GlobalGpuBudgetCoordinator>> {
+    GLOBAL_COORDINATORS
+        .get()
+        .map(|m| {
+            m.lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .values()
+                .cloned()
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
 pub fn global_gpu_coordinator_count_for_test() -> usize {
     GLOBAL_COORDINATORS
         .get()

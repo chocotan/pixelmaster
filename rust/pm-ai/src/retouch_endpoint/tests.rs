@@ -132,7 +132,8 @@ use super::*;
             for prefer_cuda in [false, true] {
                 let mut model = RetouchEndpointModel { preset,
                     paths: RetouchPaths::from_model("/nonexistent/not-a-model.onnx"), session: None,
-                    prefer_cuda, execution_provider: None, cuda_fallback_reason: None,
+                    prefer_cuda, cuda_device_override: None, strict_gpu: false,
+                    execution_provider: None, cuda_fallback_reason: None,
                     verified_model: None, inference_ms: 0.0,
                     cache_dir: None, cache_store: None, warmed_shapes: Default::default() };
                 let src = source();

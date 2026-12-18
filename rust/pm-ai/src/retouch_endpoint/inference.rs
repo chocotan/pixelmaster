@@ -237,7 +237,7 @@ impl RetouchEndpointModel {
             self.unload_session();
             self.cuda_fallback_reason = Some(format!("CUDA VRAM exhausted: {err_msg}"));
             return Err(anyhow::anyhow!(
-                "{err_prefix} CUDA VRAM exhausted (CPU fallback disabled): {err_msg}"
+                "{err_prefix} CUDA VRAM exhausted: {err_msg}"
             ));
         }
         Err(anyhow::anyhow!("{err_prefix}: {err_msg}"))
@@ -377,11 +377,5 @@ impl RetouchEndpointModel {
 }
 
 pub(super) fn is_cuda_oom_message(msg: &str) -> bool {
-    let lower = msg.to_ascii_lowercase();
-    lower.contains("bfc_arena")
-        || lower.contains("allocaterawinternal")
-        || lower.contains("failed to allocate memory")
-        || lower.contains("out of memory")
-        || lower.contains("cudaerrormemoryallocation")
-        || lower.contains("cudnn_status_alloc_failed")
+    crate::session::is_cuda_oom_message(msg)
 }

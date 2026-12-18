@@ -132,6 +132,15 @@ impl Desktop {
             Ok(Some(id)) => {
                 e.sdk_ms = submit.elapsed().as_secs_f64() * 1000.;
                 e.canvas.accept_direct(id, target);
+                if e.liquify_commit_until_edit.is_some_and(|expected| {
+                    target.edit >= expected
+                        && !target.interactive
+                        && !target.original
+                        && !target.liquify_compare
+                        && !target.split
+                }) {
+                    e.liquify_commit_until_edit = None;
+                }
                 e.changed_at = None;
                 self.presented = Some((target.source, target.edit, start));
                 if self.display.trace {
@@ -209,11 +218,40 @@ impl Desktop {
         let Some(photo) = self.photo() else {
             return;
         };
-        let e = &self.editor;
-        if e.tool_pending || e.requested.is_some() {
+        if self.editor.tool_pending {
             return;
         }
-        let target = e.target();
+        let target = self.editor.target();
+        if let Some(in_flight) = self.editor.requested {
+            let switched_photo = in_flight.source != target.source;
+            let stale_settled = !in_flight.interactive && target != in_flight;
+            let stale_interactive = in_flight.interactive
+                && target != in_flight
+                && (target.original != in_flight.original
+                    || target.split != in_flight.split
+                    || target.liquify_compare != in_flight.liquify_compare
+                    || self
+                        .editor
+                        .requested_at
+                        .is_some_and(|at| at.elapsed() >= Duration::from_millis(250)));
+            let can_cancel_same_photo =
+                self.editor.info.is_some() && !self.editor.tools.local_masks_pending;
+            if !self.editor.requested_cancelled
+                && (switched_photo || (can_cancel_same_photo && (stale_settled || stale_interactive)))
+            {
+                self.worker.cancel_render(self.editor.requested_seq);
+                self.editor.requested_cancelled = true;
+            } else if in_flight.interactive
+                && target != in_flight
+                && !self.editor.requested_cancelled
+                && can_cancel_same_photo
+            {
+                // Wake up once the 250ms budget expires if an interactive frame gets stuck.
+                ctx.request_repaint_after(Duration::from_millis(50));
+            }
+            return;
+        }
+        let e = &self.editor;
         if e.failed == Some(target) || (e.canvas.displayed == Some(target) && !e.restore_tools) {
             return;
         }
@@ -236,15 +274,17 @@ impl Desktop {
         if let Activity::Compose(draft) = &e.activity {
             snapshot.params = draft.preview();
         }
-        let cmd = render::Command::Render {
+        match self.worker.submit_render(
             target,
-            photo: Box::new(snapshot),
-            restore: e.restore_tools,
-            start: e.changed_at.unwrap_or_else(Instant::now),
-        };
-        match self.worker.submit(cmd) {
-            Ok(()) => {
+            Box::new(snapshot),
+            e.restore_tools,
+            e.changed_at.unwrap_or_else(Instant::now),
+        ) {
+            Ok(seq) => {
                 self.editor.requested = Some(target);
+                self.editor.requested_seq = seq;
+                self.editor.requested_at = Some(Instant::now());
+                self.editor.requested_cancelled = false;
                 ctx.request_repaint_after(Duration::from_millis(150));
             }
             Err(err) => {
@@ -295,12 +335,23 @@ impl Desktop {
                         }
                     }
                 }
-                Event::Render(target, result) => {
+                Event::RenderCancelled(seq, target) => {
                     let e = &mut self.editor;
-                    if e.requested != Some(target) {
+                    if e.requested == Some(target) && e.requested_seq == seq {
+                        e.requested = None;
+                        e.requested_at = None;
+                        e.requested_cancelled = false;
+                        ctx.request_repaint();
+                    }
+                }
+                Event::Render(seq, target, result) => {
+                    let e = &mut self.editor;
+                    if e.requested != Some(target) || e.requested_seq != seq {
                         continue;
                     }
                     e.requested = None;
+                    e.requested_at = None;
+                    e.requested_cancelled = false;
                     match result {
                         Ok(f) => {
                             if f.analysis.as_ref().map_or(0, |a| a.0) < e.analysis_rev {
@@ -355,7 +406,21 @@ impl Desktop {
                             if !self.workspace.gallery {
                                 self.presented = Some((target.source, target.edit, f.start));
                             }
-                            e.canvas.present(ctx, *f);
+                            let mut frame = *f;
+                            if e.activity.manual() == Some(Tool::Liquify) {
+                                // Pure spatial warping does not alter exposure/color; avoid histogram jitter per stroke.
+                                frame.histogram = None;
+                            }
+                            e.canvas.present(ctx, frame);
+                            if e.liquify_commit_until_edit.is_some_and(|expected| {
+                                target.edit >= expected
+                                    && !target.interactive
+                                    && !target.original
+                                    && !target.liquify_compare
+                                    && !target.split
+                            }) {
+                                e.liquify_commit_until_edit = None;
+                            }
                         }
                         Err(error) => {
                             if target != e.target() {
@@ -407,6 +472,24 @@ impl Desktop {
                         Err(err) => {
                             e.overlay_cache.insert(key.slot, None);
                             eprintln!("[overlay] {err:#}");
+                        }
+                    }
+                }
+                Event::LiquifyBase(key, result) => {
+                    if self.editor.liquify_base_requested == Some(key) {
+                        self.editor.liquify_base_requested = None;
+                    }
+                    if key.source == self.editor.source {
+                        match result {
+                            Ok(img) => {
+                                self.display.upload_liquify_base(key, &img);
+                                ctx.request_repaint();
+                            }
+                            Err(err) => {
+                                if self.display.trace {
+                                    eprintln!("[liquify-base] {err:#}");
+                                }
+                            }
                         }
                     }
                 }

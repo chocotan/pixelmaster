@@ -111,11 +111,18 @@ pub(super) struct PhotoSession {
     pub(super) color_sample: Option<(u64, render::Sample)>,
     pub(super) tools: Tools,
     pub(super) ai_remove: crate::ai_remove::AiRemove,
+    pub(super) liquify_base_requested: Option<crate::display::LiquifyBaseKey>,
+    pub(super) liquify_commit_until_edit: Option<u64>,
+    pub(super) liquify_fp_cache: Option<(u64, u64, u64)>,
     pub(super) requested: Option<Target>,
+    pub(super) requested_seq: u64,
+    pub(super) requested_at: Option<Instant>,
+    pub(super) requested_cancelled: bool,
     pub(super) failed: Option<Target>,
     pub(super) restore_tools: bool,
     pub(super) sync_tools: bool,
     pub(super) tool_pending: bool,
+    pub(super) tool_pending_since: Option<Instant>,
     pub(super) committed: Option<EditorSnapshot>,
     pub(super) gesture: bool,
     pub(super) sdk_ms: f64,
@@ -133,6 +140,23 @@ impl PhotoSession {
 
     pub(super) fn is_modal_busy(&self) -> bool {
         self.tool_pending
+            || self.ai_remove.is_busy()
+            || matches!(&self.activity, Activity::Compose(draft) if draft.busy())
+    }
+
+    /// True only when a tool commit has been running long enough (> 250 ms) to warrant
+    /// visually dimming chrome, avoiding strobe flicker on fast 20–50 ms brush strokes.
+    pub(super) fn tool_pending_visual(&self) -> bool {
+        self.tool_pending
+            && self
+                .tool_pending_since
+                .is_some_and(|at| at.elapsed() >= Duration::from_millis(250))
+    }
+
+    /// Visual-only modal busy state for chrome dimming (`ui.disable()` / `Look::Off`).
+    /// Click/mutation handlers still guard against `is_modal_busy()` directly.
+    pub(super) fn is_visual_modal_busy(&self) -> bool {
+        self.tool_pending_visual()
             || self.ai_remove.is_busy()
             || matches!(&self.activity, Activity::Compose(draft) if draft.busy())
     }
@@ -213,6 +237,39 @@ impl PhotoSession {
         self.overlay_fingerprint = Some(next);
     }
 
+    pub(super) fn liquify_base_fingerprint(&mut self, photo: &PhotoEntry) -> u64 {
+        if let Some((edit, analysis, fp)) = self.liquify_fp_cache {
+            if edit == self.edit && analysis == self.analysis_rev {
+                return fp;
+            }
+        }
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        self.analysis_rev.hash(&mut h);
+        if let Ok(bytes) = serde_json::to_vec(&photo.params) {
+            bytes.hash(&mut h);
+        }
+        if let Ok(bytes) = serde_json::to_vec(&photo.curves) {
+            bytes.hash(&mut h);
+        }
+        if let Ok(bytes) = serde_json::to_vec(&photo.local_curves) {
+            bytes.hash(&mut h);
+        }
+        if let Ok(bytes) = serde_json::to_vec(&photo.local_masks) {
+            bytes.hash(&mut h);
+        }
+        photo
+            .tool_state
+            .get(crate::tools::REPAIR_KEY)
+            .and_then(|v| v.as_str())
+            .hash(&mut h);
+        photo.dcp_profile_path().hash(&mut h);
+        photo.lens_profile_override().hash(&mut h);
+        let fp = h.finish();
+        self.liquify_fp_cache = Some((self.edit, self.analysis_rev, fp));
+        fp
+    }
+
     pub(super) fn target(&self) -> Target {
         self.canvas.target(
             self.source,
@@ -236,6 +293,7 @@ impl Desktop {
         let photo = doc.project.photos.get(index);
         doc.project.current = if photo.is_some() { index as i32 } else { -1 };
         self.editor.change_source(index, photo);
+        self.display.clear_live_liquify();
         self.worker.select_source(self.editor.source);
         self.presented = None;
         self.strip.reveal = true;

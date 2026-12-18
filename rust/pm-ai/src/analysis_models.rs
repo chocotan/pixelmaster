@@ -441,18 +441,19 @@ impl AnalysisModelKind {
     }
 
     pub fn providers(self, cpu: bool) -> Vec<&'static str> {
-        let mut providers: Vec<_> = if cpu || crate::session::pm_ai_cpu_enabled() {
-            Vec::new()
-        } else {
-            crate::session::accelerated_providers_for_policy(self.cuda_policy())
-                .into_iter()
-                .map(|(kind, _)| match kind {
+        let mut providers: Vec<&'static str> = Vec::new();
+        if !cpu && !crate::session::pm_ai_cpu_enabled() {
+            for (kind, _) in crate::session::accelerated_providers_for_policy(self.cuda_policy()) {
+                let label = match kind {
                     crate::session::AcceleratedProvider::Cuda => "cuda",
                     crate::session::AcceleratedProvider::CoreMl => "coreml",
                     crate::session::AcceleratedProvider::DirectMl => "directml",
-                })
-                .collect()
-        };
+                };
+                if !providers.contains(&label) {
+                    providers.push(label);
+                }
+            }
+        }
         providers.push("cpu");
         providers
     }
@@ -476,6 +477,17 @@ impl AnalysisModelKind {
 
     /// A session-specific CUDA cap must not inherit the unbounded environment allocator.
     pub fn load_with_arena_limit(self, path: &Path, ep: &str, arena: Option<usize>) -> Result<(AnalysisModel, Option<Arc<SessionTrace>>)> {
+        self.load_with_device_and_arena_limit(path, ep, None, arena)
+    }
+
+    /// Load one analysis model pinned to an explicit provider and optional CUDA device ordinal.
+    pub fn load_with_device_and_arena_limit(
+        self,
+        path: &Path,
+        ep: &str,
+        cuda_device_id: Option<i32>,
+        arena: Option<usize>,
+    ) -> Result<(AnalysisModel, Option<Arc<SessionTrace>>)> {
         ensure!(arena.is_none_or(|bytes| bytes > 0 && ep == "cuda"), "invalid analysis arena limit");
         let snapshot = self.catalog()?;
         let record = snapshot.analysis_record(self)
@@ -484,28 +496,41 @@ impl AnalysisModelKind {
             "{}: expected {}", self.id(), record.filename);
         crate::model_manifest::verify_file(record, path)?;
         crate::session::ensure_ort_dylib()?;
+        let resolved_cuda_dev = if ep.eq_ignore_ascii_case("cuda") {
+            cuda_device_id.or_else(crate::session::active_cuda_device_id)
+        } else {
+            None
+        };
         let provider = if ep == "cpu" {
             ort::ep::CPU::default().build().error_on_failure()
         } else {
             let policy = self.cuda_policy();
-            let selected = crate::session::accelerated_providers_with_limit(policy.clone(), arena)
+            let selected = crate::session::accelerated_providers_for_device(
+                policy.clone(),
+                resolved_cuda_dev,
+                arena,
+            )
                 .into_iter()
-                .find(|(kind, _)| kind.label().eq_ignore_ascii_case(ep))
+                .find(|(kind, _, _)| kind.label().eq_ignore_ascii_case(ep))
                 .context("analysis execution provider unavailable")?;
             if selected.0 == crate::session::AcceleratedProvider::Cuda {
                 trace::event("cuda_options", || serde_json::json!({
-                    "model":self.filename(), "cuda_ordinal":crate::session::active_cuda_device_id(),
+                    "model":self.filename(), "cuda_ordinal":resolved_cuda_dev,
                     "session_arena_limit":arena,
                     "conv_algo_search":policy.conv_algo_label(),
                     "conv_max_workspace":policy.conv_max_workspace, "tf32":policy.tf32_label(),
                     "precision":policy.precision_label(ep),
                 }));
             }
-            selected.1
+            selected.2
         };
-        let builder = crate::session::apply_shared_session_options(
+        let builder = crate::session::apply_shared_session_options_for_device(
             Session::builder()?,
-            ep != "cpu" && arena.is_none(),
+            if ep != "cpu" && arena.is_none() {
+                resolved_cuda_dev
+            } else {
+                None
+            },
         )?
             .with_no_environment_execution_providers()
             .map_err(|e| anyhow::anyhow!("{e:?}"))?
@@ -527,9 +552,9 @@ impl AnalysisModelKind {
         let session = loader.load(builder)?;
         let trace = trace.map(|t| t.loaded(&session, ep));
         let shrink_dev = if arena.is_some() {
-            crate::session::active_cuda_device_id()
+            resolved_cuda_dev
         } else if ep.eq_ignore_ascii_case("cuda") {
-            crate::session::active_cuda_device_id()
+            resolved_cuda_dev
                 .filter(|&d| crate::session::ensure_shared_cuda_env_allocator(d))
         } else {
             None
@@ -588,9 +613,45 @@ impl AnalysisModelProvider for DirectAnalysisModels {
         };
         let mut last_error = None;
         for ep in kind.providers(self.cpu) {
-            match kind.load(&path, ep) {
-                Ok(mut model) => return run(&mut model),
-                Err(error) => last_error = Some(error),
+            if ep == "cuda" {
+                for candidate in crate::session::ordered_cuda_devices() {
+                    match kind.load_with_device_and_arena_limit(
+                        &path,
+                        ep,
+                        Some(candidate.ordinal),
+                        None,
+                    ) {
+                        Ok((mut model, _)) => match run(&mut model) {
+                            Ok(()) => return Ok(()),
+                            Err(error)
+                                if crate::session::is_gpu_provider_failure_message(&format!(
+                                    "{error:#}"
+                                )) =>
+                            {
+                                eprintln!(
+                                    "[pm-ai] analysis {} CUDA:{} failed, degrading to next device: {error:#}",
+                                    kind.id(),
+                                    candidate.ordinal
+                                );
+                                last_error = Some(error);
+                            }
+                            Err(error) => return Err(error),
+                        },
+                        Err(error) => {
+                            eprintln!(
+                                "[pm-ai] analysis {} CUDA:{} load failed, degrading to next device: {error:#}",
+                                kind.id(),
+                                candidate.ordinal
+                            );
+                            last_error = Some(error);
+                        }
+                    }
+                }
+            } else {
+                match kind.load(&path, ep) {
+                    Ok(mut model) => return run(&mut model),
+                    Err(error) => last_error = Some(error),
+                }
             }
         }
         if kind.strict() {

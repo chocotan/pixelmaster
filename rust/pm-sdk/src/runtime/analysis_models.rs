@@ -66,6 +66,13 @@ pub(crate) fn unload_idle_analysis_models(gpu: &GlobalGpuBudgetCoordinator) -> u
     global_manager().unload_idle_models(gpu)
 }
 
+pub(crate) fn unload_idle_analysis_models_all() -> usize {
+    crate::runtime::all_global_gpu_coordinators()
+        .iter()
+        .map(|gpu| global_manager().unload_idle_models(gpu))
+        .sum()
+}
+
 pub(crate) fn unload_stale_device_generation_analysis_models(
     gpu: &GlobalGpuBudgetCoordinator,
 ) -> usize {
@@ -90,12 +97,20 @@ pub(crate) fn retire_idle_analysis_models(gpu: &GlobalGpuBudgetCoordinator) -> u
     retired
 }
 
+pub(crate) fn retire_idle_analysis_models_all() -> usize {
+    crate::runtime::all_global_gpu_coordinators()
+        .iter()
+        .map(|gpu| retire_idle_analysis_models(gpu))
+        .sum()
+}
+
 pub(crate) struct SharedAnalysisModels {
     directory: PathBuf,
     cpu: bool,
     fell_back: AtomicBool,
     manager: Arc<ModelManager<AnalysisSession>>,
     gpu: Arc<GlobalGpuBudgetCoordinator>,
+    lock_dir: Option<PathBuf>,
     priority: GpuPriority,
     cancellation: Option<(CancellationToken, OperationStamp)>,
     production: Option<crate::execution::ProductionContext>,
@@ -112,10 +127,13 @@ impl SharedAnalysisModels {
         priority: GpuPriority,
         cancellation: Option<(CancellationToken, OperationStamp)>,
     ) -> Arc<Self> {
+        let gpu = hub.gpu_coordinator();
+        let lock_dir = hub.gpu_lock_dir();
         Arc::new(Self {
             directory,
             cpu,
-            gpu: hub.gpu_coordinator(),
+            gpu,
+            lock_dir,
             fell_back: AtomicBool::new(false),
             manager: global_manager(),
             priority,
@@ -210,10 +228,10 @@ impl SharedAnalysisModels {
         // pressure still evicts idle analysis sessions automatically via `GlobalGpuBudgetCoordinator`'s
         // `analysis_model_pool` reclaim hook. `PM_UNLOAD_ANALYSIS_AFTER_RUN=1` restores immediate unload.
         let unloaded = if std::env::var("PM_UNLOAD_ANALYSIS_AFTER_RUN").as_deref() == Ok("1") {
-            unload_idle_analysis_models(&gpu)
+            unload_idle_analysis_models_all().max(unload_idle_analysis_models(&gpu))
         } else {
             // The directory may have changed while the last lease was running.
-            retire_idle_analysis_models(&gpu)
+            retire_idle_analysis_models_all().max(retire_idle_analysis_models(&gpu))
         };
         let unload_ms = started.elapsed().as_secs_f64() * 1000.0;
         trace::event("analysis_finish", || json!({"analysis_ms":analysis_ms, "unload_ms":unload_ms,
@@ -394,18 +412,27 @@ impl AnalysisModelProvider for SharedAnalysisModels {
         let host_estimate = model_bytes
             .saturating_add(model_bytes / 2)
             .saturating_add(160 * 1024 * 1024);
-        let providers = kind.providers(self.cpu);
-        trace::event("model", || json!({"model":model_name,"strict":strict, "providers":providers,
+        let targets = crate::runtime::ordered_execution_targets(
+            Arc::clone(&self.gpu),
+            self.lock_dir.clone(),
+            self.cpu,
+        );
+        let first_ep = targets.first().map(|t| t.ep()).unwrap_or("cpu");
+        let target_labels: Vec<String> = targets.iter().map(|t| t.display_label()).collect();
+        trace::event("model", || json!({"model":model_name,"strict":strict, "providers":target_labels,
             "manifest_id":manifest_id,"revision":revision,
             "sha256":trace::hex(sha), "external_sha256":external.map(trace::hex),
             "model_bytes":model_bytes, "resolve_ms":trace::ms(resolve)}));
         let mut last_error = None;
-        for (index, &ep) in providers.iter().enumerate() {
-            let next_ep = providers.get(index + 1);
+        for (index, target) in targets.iter().enumerate() {
+            let ep = target.ep();
+            let gpu = target.gpu();
+            let target_label = target.display_label();
+            let next_target = targets.get(index + 1).map(|t| t.display_label());
             let mut device_loss_retried = false;
             loop {
                 self.check()?;
-                let cpu = ep == "cpu";
+                let cpu = target.is_cpu();
                 let arena = (ep == "cuda").then(|| cuda_arena_limit(kind));
                 // Keep a separate allowance for driver/library allocations outside the ORT arena.
                 let resident_bytes = arena.map_or(host_estimate, |limit| limit as u64 + (128 << 20));
@@ -415,7 +442,7 @@ impl AnalysisModelProvider for SharedAnalysisModels {
                     sha,
                     external,
                     ep,
-                    &self.gpu.device_key().canonical_uuid_or_key(),
+                    target.device_uuid(),
                 );
                 key.session_options_hash = ArtifactKey::new(
                     "analysis/session",
@@ -429,23 +456,22 @@ impl AnalysisModelProvider for SharedAnalysisModels {
                 ).0;
                 let label = key.slot_label();
                 let shape_bound = workspace_shape_bound(kind);
-                let generation = self.gpu.device_generation();
+                let generation = gpu.device_generation();
                 let verified_peak_workspace_bytes = if cpu {
                     None
                 } else {
-                    self.gpu
-                        .verified_shape_peak_for_generation(generation, &label, shape_bound)
+                    gpu.verified_shape_peak_for_generation(generation, &label, shape_bound)
                 };
                 let fallback_workspace_bytes = if arena.is_some() { 256 << 20 } else { 0 };
                 if !cpu && verified_peak_workspace_bytes.is_none() && fallback_workspace_bytes == 0 {
                     trace::event("fallback", || json!({"model":model_name,"attempt_ep":ep,
-                        "next_ep":next_ep,"reason":"unbounded_workspace"}));
-                    last_error = Some(anyhow::anyhow!("{model_name}: no workspace bound for {ep}"));
+                        "device":target_label,"next_ep":next_target,"reason":"unbounded_workspace"}));
+                    last_error = Some(anyhow::anyhow!("{model_name}: no workspace bound for {target_label}"));
                     break;
                 }
                 // Wait before taking a pool ticket; contention is not an EP failure.
                 let work = crate::runtime::work_admission::admit_model(
-                    &self.gpu, model_name, cpu, verified_peak_workspace_bytes, fallback_workspace_bytes,
+                    gpu, model_name, cpu, verified_peak_workspace_bytes, fallback_workspace_bytes,
                     || self.production.as_ref().map_or((self.priority, None, None), |p| p.scheduling_interest()),
                     || self.check(),
                 )?;
@@ -453,30 +479,40 @@ impl AnalysisModelProvider for SharedAnalysisModels {
                 let acquisition = match self.manager.acquire_or_begin_load_checked(
                     &key,
                     Arc::new(Mutex::new(None)),
-                    &self.gpu,
+                    gpu,
                     &|| self.check(),
                 ) {
                     Ok(acq) => acq,
-                    Err(error) if !cpu && (self.gpu.device_generation() != generation
+                    Err(error) if !cpu && (gpu.device_generation() != generation
                         || pm_ai::session::is_cuda_device_loss_message(&format!("{error:#}"))) =>
                     {
                         drop(work);
-                        if self.gpu.device_generation() == generation {
-                            self.gpu.device_lost();
+                        if gpu.device_generation() == generation {
+                            gpu.device_lost();
                         }
-                        let evicted = self.manager.unload_stale_device_generation(&self.gpu);
+                        let evicted = self.manager.unload_stale_device_generation(gpu);
                         if !device_loss_retried {
                             device_loss_retried = true;
                             trace::event("device_loss_recovery", || json!({
-                                "model": model_name, "phase": "acquire", "attempt": 1,
-                                "old_generation": generation, "new_generation": self.gpu.device_generation(),
+                                "model": model_name, "phase": "acquire", "device": target_label, "attempt": 1,
+                                "old_generation": generation, "new_generation": gpu.device_generation(),
                                 "evicted_stale_slots": evicted, "reason": format!("{error:#}"),
                             }));
                             continue;
                         }
+                        if let Some(next) = &next_target {
+                            eprintln!("[pm-sdk] analysis '{model_name}' {target_label} device lost, degrading to {next}: {error:#}");
+                            trace::event("device_loss_fallback", || json!({
+                                "model": model_name, "phase": "acquire", "device": target_label, "next_target": next,
+                                "old_generation": generation, "new_generation": gpu.device_generation(),
+                                "error": format!("{error:#}"),
+                            }));
+                            last_error = Some(error);
+                            break;
+                        }
                         trace::event("device_loss_terminal", || json!({
-                            "model": model_name, "phase": "acquire",
-                            "old_generation": generation, "new_generation": self.gpu.device_generation(),
+                            "model": model_name, "phase": "acquire", "device": target_label,
+                            "old_generation": generation, "new_generation": gpu.device_generation(),
                             "error": format!("{error:#}"),
                         }));
                         return Err(error.context("analysis device lost during recovery retry"));
@@ -484,22 +520,31 @@ impl AnalysisModelProvider for SharedAnalysisModels {
                     Err(error) => return Err(error),
                 };
                 let pool_wait_ms = trace::ms(started);
-                if !cpu && self.gpu.device_generation() != generation {
+                if !cpu && gpu.device_generation() != generation {
                     drop(acquisition);
                     drop(work);
-                    let evicted = self.manager.unload_stale_device_generation(&self.gpu);
+                    let evicted = self.manager.unload_stale_device_generation(gpu);
                     if !device_loss_retried {
                         device_loss_retried = true;
                         trace::event("device_loss_recovery", || json!({
-                            "model": model_name, "phase": "post_acquire", "attempt": 1,
-                            "old_generation": generation, "new_generation": self.gpu.device_generation(),
+                            "model": model_name, "phase": "post_acquire", "device": target_label, "attempt": 1,
+                            "old_generation": generation, "new_generation": gpu.device_generation(),
                             "evicted_stale_slots": evicted,
                         }));
                         continue;
                     }
+                    if let Some(next) = &next_target {
+                        eprintln!("[pm-sdk] analysis '{model_name}' {target_label} device generation lost, degrading to {next}");
+                        trace::event("device_loss_fallback", || json!({
+                            "model": model_name, "phase": "post_acquire", "device": target_label, "next_target": next,
+                            "old_generation": generation, "new_generation": gpu.device_generation(),
+                        }));
+                        last_error = Some(anyhow::anyhow!("device lost during recovery retry for {model_name} on {target_label}"));
+                        break;
+                    }
                     trace::event("device_loss_terminal", || json!({
-                        "model": model_name, "phase": "post_acquire",
-                        "old_generation": generation, "new_generation": self.gpu.device_generation(),
+                        "model": model_name, "phase": "post_acquire", "device": target_label,
+                        "old_generation": generation, "new_generation": gpu.device_generation(),
                     }));
                     anyhow::bail!("device lost during recovery retry for {model_name}");
                 }
@@ -525,12 +570,12 @@ impl AnalysisModelProvider for SharedAnalysisModels {
                             ticket.reserve_gpu_slot_with_transfer(&request, transfer_bytes)
                         }
                         AcquireSlotOutcome::Hit { .. } => {
-                            self.gpu.try_acquire_with_transfer(&request, transfer_bytes)
+                            gpu.try_acquire_with_transfer(&request, transfer_bytes)
                         }
                     })
                 };
                 let budget_ms = trace::ms(started);
-                trace::event("admission", || json!({"model":model_name,"attempt_ep":ep,"pool_wait_ms":pool_wait_ms,
+                trace::event("admission", || json!({"model":model_name,"attempt_ep":ep,"device":target_label,"pool_wait_ms":pool_wait_ms,
                     "session_options_sha256":trace::hex(key.session_options_hash),
                     "slot":request.label,"shape_bound":shape_bound,"verified_peak_workspace_bytes":verified_peak_workspace_bytes,
                     "session_arena_limit":arena,"transfer_bytes":transfer_bytes,"device_generation":generation,
@@ -541,31 +586,36 @@ impl AnalysisModelProvider for SharedAnalysisModels {
                 let workspace = match admission {
                     None => None,
                     Some(GpuAdmissionDecision::Granted { reservation_id }) => {
-                        Some(GpuReservationLease::new(reservation_id, self.gpu.clone()))
+                        Some(GpuReservationLease::new(reservation_id, gpu.clone()))
                     }
                     Some(decision) => {
-                        if !cpu && self.gpu.device_generation() != generation && !device_loss_retried {
+                        if !cpu && gpu.device_generation() != generation && !device_loss_retried {
                             drop(acquisition);
                             drop(work);
-                            let evicted = self.manager.unload_stale_device_generation(&self.gpu);
+                            let evicted = self.manager.unload_stale_device_generation(gpu);
                             device_loss_retried = true;
                             trace::event("device_loss_recovery", || json!({
-                                "model": model_name, "phase": "admission", "attempt": 1,
-                                "old_generation": generation, "new_generation": self.gpu.device_generation(),
+                                "model": model_name, "phase": "admission", "device": target_label, "attempt": 1,
+                                "old_generation": generation, "new_generation": gpu.device_generation(),
                                 "evicted_stale_slots": evicted,
                             }));
                             continue;
                         }
-                        trace::event("fallback", || json!({"model":model_name,"attempt_ep":ep,"next_ep":next_ep,
+                        if let Some(next) = &next_target {
+                            eprintln!(
+                                "[pm-sdk] analysis '{model_name}' {target_label} budget rejected, degrading to {next}: {decision:?}"
+                            );
+                        }
+                        trace::event("fallback", || json!({"model":model_name,"attempt_ep":ep,"device":target_label,"next_ep":next_target,
                             "reason":"budget","decision":format!("{decision:?}")}));
-                        last_error = Some(anyhow::anyhow!("analysis budget admission: {decision:?}"));
+                        last_error = Some(anyhow::anyhow!("analysis budget admission on {target_label}: {decision:?}"));
                         drop(acquisition);
                         drop(work);
                         break;
                     }
                 };
                 let cuda_dev = if ep == "cuda" && arena.is_some() {
-                    pm_ai::session::active_cuda_device_id()
+                    target.cuda_device_id().or_else(pm_ai::session::active_cuda_device_id)
                 } else {
                     None
                 };
@@ -579,10 +629,15 @@ impl AnalysisModelProvider for SharedAnalysisModels {
                             );
                         }
                         let started = trace::timer();
-                        // load_for_pool binds exactly one EP or fails; retries get their own key.
-                        let loaded = kind.load_with_arena_limit(path, ep, arena);
+                        // load_with_device_and_arena_limit binds exactly one EP/device or fails.
+                        let loaded = kind.load_with_device_and_arena_limit(
+                            path,
+                            ep,
+                            target.cuda_device_id(),
+                            arena,
+                        );
                         let create_ms = trace::ms(started);
-                        trace::event("create", || json!({"model":model_name,"attempt_ep":ep,"create_ms":create_ms,
+                        trace::event("create", || json!({"model":model_name,"attempt_ep":ep,"device":target_label,"create_ms":create_ms,
                             "ok":loaded.is_ok(),"session_id":loaded.as_ref().ok().and_then(|(_,t)|t.as_ref().map(|t|t.id))}));
                         self.check()?;
                         match loaded {
@@ -617,22 +672,32 @@ impl AnalysisModelProvider for SharedAnalysisModels {
                                     });
                                 match ticket.finish_running_checked(resident_bytes, cpu) {
                                     Ok(lease) => (slot, lease),
-                                    Err(error) if !cpu && self.gpu.device_generation() != generation => {
+                                    Err(error) if !cpu && gpu.device_generation() != generation => {
                                         drop(workspace);
                                         drop(work);
-                                        let evicted = self.manager.unload_stale_device_generation(&self.gpu);
+                                        let evicted = self.manager.unload_stale_device_generation(gpu);
                                         if !device_loss_retried {
                                             device_loss_retried = true;
                                             trace::event("device_loss_recovery", || json!({
-                                                "model": model_name, "phase": "publish", "attempt": 1,
-                                                "old_generation": generation, "new_generation": self.gpu.device_generation(),
+                                                "model": model_name, "phase": "publish", "device": target_label, "attempt": 1,
+                                                "old_generation": generation, "new_generation": gpu.device_generation(),
                                                 "evicted_stale_slots": evicted, "reason": format!("{error:#}"),
                                             }));
                                             continue;
                                         }
+                                        if let Some(next) = &next_target {
+                                            eprintln!("[pm-sdk] analysis '{model_name}' {target_label} publish lost device, degrading to {next}: {error:#}");
+                                            trace::event("device_loss_fallback", || json!({
+                                                "model": model_name, "phase": "publish", "device": target_label, "next_target": next,
+                                                "old_generation": generation, "new_generation": gpu.device_generation(),
+                                                "error": format!("{error:#}"),
+                                            }));
+                                            last_error = Some(error);
+                                            break;
+                                        }
                                         trace::event("device_loss_terminal", || json!({
-                                            "model": model_name, "phase": "publish",
-                                            "old_generation": generation, "new_generation": self.gpu.device_generation(),
+                                            "model": model_name, "phase": "publish", "device": target_label,
+                                            "old_generation": generation, "new_generation": gpu.device_generation(),
                                             "error": format!("{error:#}"),
                                         }));
                                         return Err(error.context("analysis device lost during recovery retry"));
@@ -642,33 +707,48 @@ impl AnalysisModelProvider for SharedAnalysisModels {
                             }
                             Err(error) => {
                                 let is_dev_loss = !cpu
-                                    && (self.gpu.device_generation() != generation
+                                    && (gpu.device_generation() != generation
                                         || pm_ai::session::is_cuda_device_loss_message(&format!("{error:#}")));
                                 drop(ticket);
                                 drop(workspace);
                                 drop(work);
                                 if is_dev_loss {
-                                    if self.gpu.device_generation() == generation {
-                                        self.gpu.device_lost();
+                                    if gpu.device_generation() == generation {
+                                        gpu.device_lost();
                                     }
-                                    let evicted = self.manager.unload_stale_device_generation(&self.gpu);
+                                    let evicted = self.manager.unload_stale_device_generation(gpu);
                                     if !device_loss_retried {
                                         device_loss_retried = true;
                                         trace::event("device_loss_recovery", || json!({
-                                            "model": model_name, "phase": "load", "attempt": 1,
-                                            "old_generation": generation, "new_generation": self.gpu.device_generation(),
+                                            "model": model_name, "phase": "load", "device": target_label, "attempt": 1,
+                                            "old_generation": generation, "new_generation": gpu.device_generation(),
                                             "evicted_stale_slots": evicted, "reason": format!("{error:#}"),
                                         }));
                                         continue;
                                     }
+                                    if let Some(next) = &next_target {
+                                        eprintln!("[pm-sdk] analysis '{model_name}' {target_label} load lost device, degrading to {next}: {error:#}");
+                                        trace::event("device_loss_fallback", || json!({
+                                            "model": model_name, "phase": "load", "device": target_label, "next_target": next,
+                                            "old_generation": generation, "new_generation": gpu.device_generation(),
+                                            "error": format!("{error:#}"),
+                                        }));
+                                        last_error = Some(error);
+                                        break;
+                                    }
                                     trace::event("device_loss_terminal", || json!({
-                                        "model": model_name, "phase": "load",
-                                        "old_generation": generation, "new_generation": self.gpu.device_generation(),
+                                        "model": model_name, "phase": "load", "device": target_label,
+                                        "old_generation": generation, "new_generation": gpu.device_generation(),
                                         "error": format!("{error:#}"),
                                     }));
                                     return Err(error.context("analysis CUDA device lost during recovery retry"));
                                 }
-                                trace::event("fallback", || json!({"model":model_name, "attempt_ep":ep, "next_ep":next_ep,
+                                if let Some(next) = &next_target {
+                                    eprintln!(
+                                        "[pm-sdk] analysis '{model_name}' {target_label} load failed, degrading to {next}: {error:#}"
+                                    );
+                                }
+                                trace::event("fallback", || json!({"model":model_name, "attempt_ep":ep, "device":target_label, "next_ep":next_target,
                                     "reason":"load_failed", "error":format!("{error:#}")}));
                                 last_error = Some(error);
                                 break;
@@ -677,6 +757,7 @@ impl AnalysisModelProvider for SharedAnalysisModels {
                     }
                 };
                 let mut observed_device_loss = false;
+                let mut observed_gpu_degrade = false;
                 let result = (|| {
                     self.check()?;
                     let started = trace::timer();
@@ -695,7 +776,7 @@ impl AnalysisModelProvider for SharedAnalysisModels {
                     self.check()?;
                     let lock_wait_ms = trace::ms(started);
                     let session = guard.as_mut().context("leased analysis model was unloaded")?;
-                    let fallback = session.actual_ep != providers[0];
+                    let fallback = session.actual_ep != first_ep;
                     let post_load_arena = session.post_load_arena;
                     let session_ep = session.actual_ep;
                     let session_id = session.trace.as_ref().map(|t| t.id);
@@ -708,12 +789,25 @@ impl AnalysisModelProvider for SharedAnalysisModels {
                     let result = run(model);
                     let callback_ms = trace::ms(started);
                     if !cpu {
-                        let gen_changed = self.gpu.device_generation() != generation;
-                        let err_dev_loss = result.as_ref().err().is_some_and(|e| {
-                            pm_ai::session::is_cuda_device_loss_message(&format!("{e:#}"))
-                        });
+                        let gen_changed = gpu.device_generation() != generation;
+                        let err_msg = result.as_ref().err().map(|e| format!("{e:#}"));
+                        let err_dev_loss = err_msg.as_deref().is_some_and(
+                            pm_ai::session::is_cuda_device_loss_message,
+                        );
+                        let err_gpu_fail = !err_dev_loss
+                            && next_target.is_some()
+                            && result
+                                .as_ref()
+                                .err()
+                                .is_some_and(|e| !e.is::<crate::SdkCancellation>())
+                            && err_msg
+                                .as_deref()
+                                .is_some_and(pm_ai::session::is_gpu_provider_failure_message);
                         if gen_changed || err_dev_loss {
                             observed_device_loss = true;
+                        } else if err_gpu_fail {
+                            observed_gpu_degrade = true;
+                            session.model = None;
                         } else if result.is_ok() {
                             // Genuine ORT private CUDA BFC arena peak calibration:
                             // requires actual CUDA allocations during this run and full shape-bound coverage.
@@ -732,8 +826,7 @@ impl AnalysisModelProvider for SharedAnalysisModels {
                                             let observed_workspace =
                                                 workspace_delta.max(after.max_alloc_size_bytes);
                                             if observed_workspace > 0 {
-                                                let recorded = self
-                                                    .gpu
+                                                let recorded = gpu
                                                     .record_verified_shape_peak_for_generation(
                                                         generation,
                                                         &request.label,
@@ -746,6 +839,7 @@ impl AnalysisModelProvider for SharedAnalysisModels {
                                                     "slot": request.label,
                                                     "shape_bound": shape_bound,
                                                     "batch": 1,
+                                                    "device": target_label,
                                                     "device_generation": generation,
                                                     "cuda_device": dev,
                                                     "baseline_in_use": baseline_in_use,
@@ -764,14 +858,17 @@ impl AnalysisModelProvider for SharedAnalysisModels {
                             }
                         }
                     }
-                    if !observed_device_loss && (fallback || (!strict && result.is_err())) {
+                    if !observed_device_loss
+                        && !observed_gpu_degrade
+                        && (fallback || (!strict && result.is_err()))
+                    {
                         self.fell_back.store(true, Ordering::Release);
                         pm_ai::analyzer::mark_current_node_fallback();
                     }
                     trace::event("execute", || json!({"model":model_name, "session_ep":session_ep,
-                        "session_id":session_id, "hot_hit":!request.adds_model_session,
+                        "device":target_label, "session_id":session_id, "hot_hit":!request.adds_model_session,
                         "lock_wait_ms":lock_wait_ms,"callback_ms":callback_ms, "fallback":fallback,
-                        "device_loss":observed_device_loss,
+                        "device_loss":observed_device_loss, "gpu_degrade":observed_gpu_degrade,
                         "error":result.as_ref().err().map(|e|format!("{e:#}"))}));
                     self.check()?;
                     result
@@ -780,23 +877,42 @@ impl AnalysisModelProvider for SharedAnalysisModels {
                 drop(workspace);
                 drop(work);
                 if observed_device_loss {
-                    if self.gpu.device_generation() == generation {
-                        self.gpu.device_lost();
+                    if gpu.device_generation() == generation {
+                        gpu.device_lost();
                     }
-                    let evicted = self.manager.unload_stale_device_generation(&self.gpu);
+                    let evicted = self.manager.unload_stale_device_generation(gpu);
                     if !device_loss_retried {
                         device_loss_retried = true;
                         trace::event("device_loss_recovery", || json!({
-                            "model": model_name, "phase": "execute", "attempt": 1,
-                            "old_generation": generation, "new_generation": self.gpu.device_generation(),
+                            "model": model_name, "phase": "execute", "device": target_label, "attempt": 1,
+                            "old_generation": generation, "new_generation": gpu.device_generation(),
                             "evicted_stale_slots": evicted,
                             "reason": result.as_ref().err().map(|e| format!("{e:#}")),
                         }));
                         continue;
                     }
+                    if let Some(next) = &next_target {
+                        let reason = result
+                            .as_ref()
+                            .err()
+                            .map(|e| format!("{e:#}"))
+                            .unwrap_or_else(|| "device generation changed".into());
+                        eprintln!(
+                            "[pm-sdk] analysis '{model_name}' {target_label} execution lost device, degrading to {next}: {reason}"
+                        );
+                        trace::event("device_loss_fallback", || json!({
+                            "model": model_name, "phase": "execute", "device": target_label, "next_target": next,
+                            "old_generation": generation, "new_generation": gpu.device_generation(),
+                            "error": reason,
+                        }));
+                        last_error = Some(result.err().unwrap_or_else(|| {
+                            anyhow::anyhow!("analysis device generation lost on {target_label}")
+                        }));
+                        break;
+                    }
                     trace::event("device_loss_terminal", || json!({
-                        "model": model_name, "phase": "execute",
-                        "old_generation": generation, "new_generation": self.gpu.device_generation(),
+                        "model": model_name, "phase": "execute", "device": target_label,
+                        "old_generation": generation, "new_generation": gpu.device_generation(),
                         "error": result.as_ref().err().map(|e| format!("{e:#}")),
                     }));
                     return match result {
@@ -805,6 +921,22 @@ impl AnalysisModelProvider for SharedAnalysisModels {
                             "analysis device generation lost during recovery retry for {model_name}"
                         )),
                     };
+                }
+                if observed_gpu_degrade {
+                    let _ = self.manager.unload_idle_matching(gpu, |s| !s.is_loaded());
+                    if let Err(err) = result {
+                        if let Some(next) = &next_target {
+                            eprintln!(
+                                "[pm-sdk] analysis '{model_name}' {target_label} execution failed, degrading to {next}: {err:#}"
+                            );
+                        }
+                        trace::event("fallback", || json!({
+                            "model": model_name, "attempt_ep": ep, "device": target_label,
+                            "next_ep": next_target, "reason": "execute_failed", "error": format!("{err:#}"),
+                        }));
+                        last_error = Some(err);
+                        break;
+                    }
                 }
                 self.manager
                     .trim_idle_cpu_to_budget(CPU_RESIDENT_BUDGET, &self.gpu);

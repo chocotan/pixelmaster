@@ -242,10 +242,14 @@ impl Session {
                 OBJECT_TRIM_SESSIONS
             };
             let dir = self.prepare_ai_remove_runtime(keep)?;
-            // Reclaim idle analysis & retouch sessions before heavy SAM2/Depth/LaMa work.
+            // Reclaim idle analysis & retouch sessions across all GPUs before heavy SAM2/Depth/LaMa work.
+            crate::runtime::analysis_models::unload_idle_analysis_models_all();
             crate::runtime::analysis_models::unload_idle_analysis_models(
                 &self.cache_hub.gpu_coordinator(),
             );
+            for coord in crate::runtime::all_global_gpu_coordinators() {
+                let _ = self.retouch_pool.unload_idle_models(coord.as_ref());
+            }
             let _ = self
                 .retouch_pool
                 .unload_idle_models(self.cache_hub.gpu_coordinator().as_ref());

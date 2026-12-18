@@ -50,7 +50,7 @@ impl Tools {
         };
         caption(ui, label, MUTED, 14.67);
         ui.add_space(4.);
-        let active = self.warp.is_some();
+        let active = self.liquify.is_active();
         let frozen = self.mask.is_some();
         let [face, organs, person] = cells(ui, 24.67, 4.);
         ui.add_space(4.);

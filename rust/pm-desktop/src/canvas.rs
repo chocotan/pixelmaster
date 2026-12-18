@@ -44,6 +44,7 @@ pub struct Canvas {
     direct_tile: Option<egui::TextureId>,
     overview: Option<TextureHandle>,
     overview_meta: Option<OverviewMeta>,
+    overview_pixels: Option<(OverviewMeta, std::sync::Arc<egui::ColorImage>)>,
     settled_overview: Option<Target>,
     zoom_history: Vec<(Target, TextureHandle)>,
     // The current uncropped texture can show the confirmed crop immediately while
@@ -51,6 +52,8 @@ pub struct Canvas {
     crop_preview: Option<(pm_engine::crop::CropFrame, pm_engine::crop::SourceSize)>,
     tile: Option<TextureHandle>,
     tile_target: Option<Target>,
+    tile_pixels: Option<(Target, std::sync::Arc<egui::ColorImage>)>,
+    live_liquify: Option<(egui::TextureId, Option<ViewportRect>)>,
     overlay: Option<TextureHandle>,
     area: Vec2,
     dpi: f32,
@@ -71,6 +74,19 @@ fn upload(ctx: &egui::Context, texture: &mut Option<TextureHandle>, pixels: egui
         texture.set(pixels, TextureOptions::LINEAR);
     } else {
         *texture = Some(ctx.load_texture("photo", pixels, TextureOptions::LINEAR));
+    }
+}
+
+fn upload_shared(
+    ctx: &egui::Context,
+    texture: &mut Option<TextureHandle>,
+    pixels: &std::sync::Arc<egui::ColorImage>,
+) {
+    let data = egui::ImageData::Color(std::sync::Arc::clone(pixels));
+    if let Some(texture) = texture {
+        texture.set(data, TextureOptions::LINEAR);
+    } else {
+        *texture = Some(ctx.load_texture("photo", data, TextureOptions::LINEAR));
     }
 }
 
@@ -131,13 +147,16 @@ impl Canvas {
         self.invalidate_comparison();
         self.tile_target = None;
         self.tile = None;
+        self.tile_pixels = None;
         self.direct_tile = None;
         self.neutral = None;
         self.overlay = None;
+        self.live_liquify = None;
         self.crop_preview = full.then_some((frame, source));
         if !full {
             self.direct = None;
             self.overview = None;
+            self.overview_pixels = None;
         }
         self.overview_meta = None;
         full
@@ -259,6 +278,58 @@ impl Canvas {
         self.overlay = overlay;
     }
 
+    pub fn set_live_liquify(&mut self, live: Option<(egui::TextureId, Option<ViewportRect>)>) {
+        self.live_liquify = live;
+    }
+
+    pub fn base_pixels_for(
+        &self,
+        source: u64,
+        edit: u64,
+        region: Option<ViewportRect>,
+    ) -> Option<std::sync::Arc<egui::ColorImage>> {
+        if let Some(r) = region {
+            self.tile_pixels
+                .as_ref()
+                .filter(|(t, _)| {
+                    t.source == source
+                        && t.edit == edit
+                        && t.region == Some(r)
+                        && !t.original
+                        && !t.split
+                })
+                .map(|(_, img)| std::sync::Arc::clone(img))
+        } else {
+            self.overview_pixels
+                .as_ref()
+                .filter(|(m, _)| m.source == source && m.edit == edit && !m.original)
+                .map(|(_, img)| std::sync::Arc::clone(img))
+        }
+    }
+
+    pub fn has_direct_for(
+        &self,
+        source: u64,
+        edit: u64,
+        region: Option<ViewportRect>,
+    ) -> bool {
+        if let Some(r) = region {
+            self.direct_tile.is_some()
+                && self.tile_target.is_some_and(|t| {
+                    t.source == source
+                        && t.edit == edit
+                        && t.region == Some(r)
+                        && !t.original
+                        && !t.split
+                })
+        } else {
+            self.direct.is_some()
+                && self
+                    .overview_meta
+                    .is_some_and(|m| m.source == source && m.edit == edit && !m.original)
+        }
+    }
+
     pub fn view_moving(&self) -> bool {
         self.view_motion
             .is_some_and(|at| at.elapsed() < VIEW_SETTLE)
@@ -292,6 +363,7 @@ impl Canvas {
             self.direct = None;
             self.overview = None;
             self.overview_meta = None;
+            self.overview_pixels = None;
             self.settled_overview = None;
         }
     }
@@ -300,6 +372,7 @@ impl Canvas {
         if target.region.is_none() {
             self.direct = Some(id);
             self.overview = None;
+            self.overview_pixels = None;
             self.overview_meta = self.size.map(|size| OverviewMeta {
                 source: target.source,
                 edit: target.edit,
@@ -310,11 +383,13 @@ impl Canvas {
             self.direct_tile = None;
             self.tile = None;
             self.tile_target = None;
+            self.tile_pixels = None;
         } else {
             self.retain_compatible_overview(target, self.size);
             self.direct_tile = Some(id);
             self.tile = None;
             self.tile_target = Some(target);
+            self.tile_pixels = None;
         }
         self.crop_preview = None;
         self.edited(target);
@@ -345,21 +420,27 @@ impl Canvas {
             self.retain_compatible_overview(target, Some(frame.canvas));
             self.park_tile(target);
             self.direct_tile = None;
-            upload(ctx, &mut self.tile, frame.pixels);
+            let shared = std::sync::Arc::new(frame.pixels);
+            upload_shared(ctx, &mut self.tile, &shared);
             self.tile_target = Some(target);
+            self.tile_pixels = (!target.split).then_some((target, shared));
         } else {
             self.direct = None;
-            upload(ctx, &mut self.overview, frame.pixels);
-            self.overview_meta = Some(OverviewMeta {
+            let shared = std::sync::Arc::new(frame.pixels);
+            upload_shared(ctx, &mut self.overview, &shared);
+            let meta = OverviewMeta {
                 source: target.source,
                 edit: target.edit,
                 size: frame.canvas,
                 original: target.original,
                 liquify_compare: target.liquify_compare,
-            });
+            };
+            self.overview_meta = Some(meta);
+            self.overview_pixels = (!target.split).then_some((meta, shared));
             self.direct_tile = None;
             self.tile = None;
             self.tile_target = None;
+            self.tile_pixels = None;
         }
         self.crop_preview = None;
         self.edited(target);
@@ -714,32 +795,57 @@ impl Canvas {
             painter.image(texture.id(), original_rect, UV, Color32::WHITE);
             return None;
         }
-        if let Some(id) = self
-            .direct
-            .or_else(|| self.overview.as_ref().map(TextureHandle::id))
-        {
-            if let Some((frame, source)) = self.crop_preview {
-                let mut mesh = egui::Mesh::with_texture(id);
-                mesh.add_rect_with_uv(rect, UV, Color32::WHITE);
-                for vertex in &mut mesh.vertices {
-                    let [x, y] = frame.output_to_source([vertex.uv.x as f64, vertex.uv.y as f64]);
-                    vertex.uv = egui::pos2(
-                        (x / source.width as f64) as f32,
-                        (y / source.height as f64) as f32,
-                    );
+        if let Some((live_id, live_region)) = self.live_liquify {
+            match live_region {
+                None => {
+                    painter.image(live_id, rect, UV, Color32::WHITE);
                 }
-                painter.add(mesh);
-            } else {
-                painter.image(id, rect, UV, Color32::WHITE);
+                Some(region) => {
+                    if let Some(id) = self
+                        .direct
+                        .or_else(|| self.overview.as_ref().map(TextureHandle::id))
+                    {
+                        painter.image(id, rect, UV, Color32::WHITE);
+                    }
+                    let pos = rect.min
+                        + egui::vec2(region.x as f32, region.y as f32) / full * display;
+                    let scaled = egui::vec2(region.width as f32, region.height as f32)
+                        / full
+                        * display;
+                    painter.image(live_id, Rect::from_min_size(pos, scaled), UV, Color32::WHITE);
+                }
             }
-        }
-        let tile = self
-            .direct_tile
-            .or_else(|| self.tile.as_ref().map(TextureHandle::id));
-        if let (Some(tile), Some(region)) = (tile, self.tile_target.and_then(|t| t.region)) {
-            let pos = rect.min + egui::vec2(region.x as f32, region.y as f32) / full * display;
-            let scaled = egui::vec2(region.width as f32, region.height as f32) / full * display;
-            painter.image(tile, Rect::from_min_size(pos, scaled), UV, Color32::WHITE);
+        } else {
+            if let Some(id) = self
+                .direct
+                .or_else(|| self.overview.as_ref().map(TextureHandle::id))
+            {
+                if let Some((frame, source)) = self.crop_preview {
+                    let mut mesh = egui::Mesh::with_texture(id);
+                    mesh.add_rect_with_uv(rect, UV, Color32::WHITE);
+                    for vertex in &mut mesh.vertices {
+                        let [x, y] =
+                            frame.output_to_source([vertex.uv.x as f64, vertex.uv.y as f64]);
+                        vertex.uv = egui::pos2(
+                            (x / source.width as f64) as f32,
+                            (y / source.height as f64) as f32,
+                        );
+                    }
+                    painter.add(mesh);
+                } else {
+                    painter.image(id, rect, UV, Color32::WHITE);
+                }
+            }
+            let tile = self
+                .direct_tile
+                .or_else(|| self.tile.as_ref().map(TextureHandle::id));
+            if let (Some(tile), Some(region)) = (tile, self.tile_target.and_then(|t| t.region)) {
+                let pos =
+                    rect.min + egui::vec2(region.x as f32, region.y as f32) / full * display;
+                let scaled =
+                    egui::vec2(region.width as f32, region.height as f32) / full * display;
+                painter.image(tile, Rect::from_min_size(pos, scaled), UV, Color32::WHITE);
+            }
         }
         if let Some(o) = &self.overlay {
             painter.image(o.id(), rect, UV, Color32::WHITE);

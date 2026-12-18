@@ -242,6 +242,20 @@ impl SessionCacheHub {
         self.gpu.lock().unwrap_or_else(|p| p.into_inner()).coordinator.clone()
     }
 
+    pub fn gpu_lock_dir(&self) -> Option<PathBuf> {
+        self.cache_root
+            .as_ref()
+            .map(|r| r.join(CachePartition::IndexAndControl.subdir()))
+    }
+
+    pub(crate) fn execution_targets(&self, cpu_only: bool) -> Vec<crate::runtime::ExecutionTarget> {
+        crate::runtime::ordered_execution_targets(
+            self.gpu_coordinator(),
+            self.gpu_lock_dir(),
+            cpu_only,
+        )
+    }
+
     pub fn update_gpu_device_identity(&self, identity: &GpuIdentity) -> Result<()> {
         let key = PhysicalDeviceKey::from_renderer(identity);
         let lock_dir = self

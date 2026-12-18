@@ -129,25 +129,6 @@ impl Tool {
     }
 }
 
-#[derive(serde::Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub(super) struct Warp {
-    width: usize,
-    height: usize,
-    pin_edges: bool,
-    dx: Vec<f32>,
-    dy: Vec<f32>,
-    freeze: Vec<f32>,
-}
-
-impl Warp {
-    pub(super) fn displacement(&self, uv: Vec2) -> Vec2 {
-        interpolate(self.width, self.height, uv, |i| {
-            vec2(self.dx[i], self.dy[i])
-        })
-    }
-}
-
 fn interpolate(w: usize, h: usize, uv: Vec2, read: impl Fn(usize) -> Vec2) -> Vec2 {
     let size = vec2(w as f32, h as f32);
     let xy = (uv * size - Vec2::splat(0.5)).clamp(Vec2::ZERO, size - Vec2::splat(1.0));
@@ -158,6 +139,37 @@ fn interpolate(w: usize, h: usize, uv: Vec2, read: impl Fn(usize) -> Vec2) -> Ve
 }
 
 impl Tools {
+    /// Rebuild or update the ruby freeze-mask preview texture directly from `self.liquify`.
+    pub(super) fn refresh_freeze_texture(&mut self, ctx: &egui::Context) {
+        self.mask_dirty = false;
+        let Some((w, h, rgba)) = self.liquify.freeze_overlay_rgba() else {
+            self.mask = None;
+            return;
+        };
+        let mut image = egui::ColorImage::new([w as usize, h as usize], egui::Color32::TRANSPARENT);
+        for (px, chunk) in image.pixels.iter_mut().zip(rgba.chunks_exact(4)) {
+            let a = chunk[3];
+            if a > 0 {
+                let premul = |c: u8| ((u16::from(c) * u16::from(a) + 127) / 255) as u8;
+                *px = egui::Color32::from_rgba_premultiplied(
+                    premul(chunk[0]),
+                    premul(chunk[1]),
+                    premul(chunk[2]),
+                    a,
+                );
+            }
+        }
+        if let Some(existing) = &mut self.mask {
+            existing.set(image, egui::TextureOptions::LINEAR);
+        } else {
+            self.mask = Some(ctx.load_texture(
+                "liquify-freeze",
+                image,
+                egui::TextureOptions::LINEAR,
+            ));
+        }
+    }
+
     /// Call after a photo or accepted tool state changes, not every frame.
     pub fn sync_photo(&mut self, ctx: &egui::Context, photo: &PhotoEntry) -> Result<()> {
         if self.photo != photo.path {
@@ -173,46 +185,31 @@ impl Tools {
         self.repair_count = 0;
         self.pin_edges = false;
         self.mask = None;
-        self.warp = None;
+        self.mask_dirty = false;
         self.repair_count =
             repair_count(&photo.tool_state[REPAIR]).context("读取修复笔画数失败")?;
         let Some(raw) = unpack(&photo.tool_state[LIQUIFY])? else {
+            if self.canvas_size.0 > 0 && self.canvas_size.1 > 0 {
+                self.liquify
+                    .reset_for_source(self.canvas_size.0, self.canvas_size.1);
+            } else {
+                self.liquify = Default::default();
+            }
             return Ok(());
         };
-        let mut m: Warp = serde_json::from_str(&raw).context("读取液化网格失败")?;
-        ensure!(
-            (1..=512).contains(&m.width)
-                && (1..=512).contains(&m.height)
-                && m.width * m.height == m.freeze.len()
-                && m.dx.len() == m.freeze.len()
-                && m.dy.len() == m.freeze.len(),
-            "液化网格尺寸无效"
-        );
-        self.pin_edges = m.pin_edges;
-        let dimensions = [m.width, m.height];
-        let freeze = std::mem::take(&mut m.freeze);
-        if m.dx.iter().chain(&m.dy).any(|v| v.abs() > 1e-6) {
-            self.warp = Some(m);
-        }
-        if freeze.iter().any(|&v| v < 0.995) {
-            let mut image = egui::ColorImage::new(dimensions, egui::Color32::TRANSPARENT);
-            for (px, value) in image.pixels.iter_mut().zip(freeze) {
-                if value < 0.99 {
-                    let a = ((1.0 - value) * 128.0).round() as u8;
-                    if a > 0 {
-                        let premul = |c: u8| ((u16::from(c) * u16::from(a) + 127) / 255) as u8;
-                        *px = egui::Color32::from_rgba_premultiplied(
-                            premul(238),
-                            premul(43),
-                            premul(91),
-                            a,
-                        );
-                    }
-                }
-            }
-            self.mask =
-                Some(ctx.load_texture("liquify-freeze", image, egui::TextureOptions::LINEAR));
-        }
+        let (target_w, target_h) = if self.canvas_size.0 > 0 && self.canvas_size.1 > 0 {
+            self.canvas_size
+        } else {
+            let header: Value = serde_json::from_str(&raw).context("读取液化网格失败")?;
+            let w = header["width"].as_u64().unwrap_or(512).clamp(1, 512) as u32;
+            let h = header["height"].as_u64().unwrap_or(512).clamp(1, 512) as u32;
+            (w, h)
+        };
+        self.liquify
+            .import_state_json(target_w, target_h, Some(&raw))
+            .context("读取液化网格失败")?;
+        self.pin_edges = self.liquify.pin_edges();
+        self.refresh_freeze_texture(ctx);
         Ok(())
     }
 }

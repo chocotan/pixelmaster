@@ -32,6 +32,10 @@ impl Desktop {
             return;
         };
         self.editor.tools.reset_interaction();
+        self.editor.liquify_base_requested = None;
+        self.editor.liquify_commit_until_edit = None;
+        self.editor.canvas.set_live_liquify(None);
+        self.display.clear_live_liquify();
         if !accept {
             let photo = &mut self.doc.as_mut().unwrap().project.photos[self.editor.index];
             if tool.cancel(&mut photo.tool_state, before) {
@@ -50,19 +54,27 @@ impl Desktop {
         }
         self.commit(None);
         let Some(photo) = self.photo() else { return };
+        let committing_liquify_dabs = matches!(action, tools::Action::Dabs { .. });
         let cmd = render::Command::Tool {
             source: self.editor.source,
             photo: Box::new(render::snapshot(photo, true)),
             action,
         };
         match self.worker.submit(cmd) {
-            Ok(()) => self.editor.tool_pending = true,
+            Ok(()) => {
+                self.editor.tool_pending = true;
+                self.editor.tool_pending_since = Some(Instant::now());
+                if committing_liquify_dabs {
+                    self.editor.liquify_commit_until_edit = Some(self.editor.edit + 1);
+                }
+            }
             Err(e) => self.error = Some(e.to_string()),
         }
     }
 
     pub(super) fn finish_stroke(&mut self, result: Result<serde_json::Value>) {
         self.editor.tool_pending = false;
+        self.editor.tool_pending_since = None;
         let Some(tool) = self.editor.activity.manual() else {
             return;
         };
@@ -90,6 +102,7 @@ impl Desktop {
                 self.commit(Some(tool.label()));
             }
             Err(e) => {
+                self.editor.liquify_commit_until_edit = None;
                 self.editor.restore_tools = true;
                 self.editor.sync_tools = true;
                 self.error = Some(format!("{}未应用 · {e:#}", tool.label()));

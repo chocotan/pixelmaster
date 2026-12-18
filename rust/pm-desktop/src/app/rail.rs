@@ -35,6 +35,7 @@ impl Desktop {
         let composing = self.editor.activity.is_composing();
         let ai_removing = self.editor.activity.is_ai_removing();
         let busy = self.editor.is_modal_busy();
+        let visual_busy = self.editor.is_visual_modal_busy();
         let ws = &mut self.workspace;
         let mut clicked = None;
         egui::SidePanel::right("rail")
@@ -63,7 +64,7 @@ impl Desktop {
                         Page::AiRemove => ai_removing,
                         _ => !composing && !ai_removing && !ws.folded && ws.inspector == page.tab().unwrap(),
                     };
-                    let disabled = busy
+                    let disabled = visual_busy
                         || (matches!(page, Page::Composition | Page::AiRemove)
                             && self.editor.info.is_none());
                     let look = if active {
@@ -73,7 +74,9 @@ impl Desktop {
                     } else {
                         Look::Flat
                     };
-                    if button(ui, at(r, PAD, y, BUTTON, BUTTON), icon, "", label, look).clicked() {
+                    if button(ui, at(r, PAD, y, BUTTON, BUTTON), icon, "", label, look).clicked()
+                        && !busy
+                    {
                         clicked = Some(page);
                     }
                 }

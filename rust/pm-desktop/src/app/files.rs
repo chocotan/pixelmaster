@@ -227,6 +227,7 @@ impl Desktop {
         self.editor.ai_remove.cancel_active_silent();
         self.worker.unload_ai_remove_models();
         self.editor = PhotoSession::empty(self.editor.source + 1);
+        self.display.clear_live_liquify();
         if leave == Leave::Quit {
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
             return;

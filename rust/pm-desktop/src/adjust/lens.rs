@@ -620,8 +620,8 @@ pub(super) fn section_controls(
 pub(super) fn reset(photo: &mut PhotoEntry) -> bool {
     let mut changed = photo.set_lens_profile_override(None);
     let p = &mut photo.params;
-    if p.lens_profile_mode != 0.0 {
-        p.lens_profile_mode = 0.0;
+    if p.lens_profile_mode != 1.0 {
+        p.lens_profile_mode = 1.0;
         changed = true;
     }
     if p.lens_distortion_amount != 100.0 {
