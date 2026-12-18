@@ -107,6 +107,7 @@ pub(super) fn roi_mask_cached_with_gate(
 
 enum SampledMask {
     HairHalo(hair_halo::HairHaloChannels),
+    HairPersonHalo(hair_halo::HairPersonHaloChannels),
     EyelidCrease(Vec<f32>),
     TattooFill { skin: Vec<f32>, excl: Vec<f32> },
     MakeupRemoval(modes::MakeupRemovalChannels),
@@ -142,8 +143,12 @@ pub(super) fn build_roi_mask_with_gate(
             || roi.semantic == LocalToneSemantic::AllSkin as usize));
 
     let sample_started = std::time::Instant::now();
-    let sampled = if matches!(roi.mode, MaskMode::HairHalo | MaskMode::HairPersonHalo) {
+    let sampled = if roi.mode == MaskMode::HairHalo {
         SampledMask::HairHalo(hair_halo::sample_hair_halo_channels(
+            context, roi, rect, edge, checkpoint,
+        )?)
+    } else if roi.mode == MaskMode::HairPersonHalo {
+        SampledMask::HairPersonHalo(hair_halo::sample_hair_person_halo_channels(
             context, roi, rect, edge, checkpoint,
         )?)
     } else if roi.mode == MaskMode::EyelidCrease {
@@ -172,14 +177,11 @@ pub(super) fn build_roi_mask_with_gate(
     let morphology_started = std::time::Instant::now();
     let (mask_grid, preserved) = match sampled {
         SampledMask::HairHalo(channels) => (
-            hair_halo::build_hair_halo_mask(
-                context,
-                roi,
-                rect,
-                edge,
-                &channels,
-                roi.mode == MaskMode::HairPersonHalo,
-            ),
+            hair_halo::build_hair_halo_mask(context, roi, rect, edge, &channels, false),
+            Vec::new(),
+        ),
+        SampledMask::HairPersonHalo(channels) => (
+            hair_halo::build_hair_person_halo_mask_v2(context, roi, rect, edge, &channels),
             Vec::new(),
         ),
         SampledMask::EyelidCrease(mask) => (mask, Vec::new()),
@@ -193,7 +195,7 @@ pub(super) fn build_roi_mask_with_gate(
         ),
         SampledMask::Direct { mask, preserved } => {
             let grid = match roi.mode {
-                MaskMode::TeethDilated => dilate_blur_2d(&mask, edge, 5, 4),
+                MaskMode::TeethDilated(rad) => dilate_blur_2d(&mask, edge, rad, 4),
                 MaskMode::HairDilated(rad) => dilate_blur_2d(&mask, edge, rad, 4),
                 _ => mask,
             };
@@ -206,7 +208,7 @@ pub(super) fn build_roi_mask_with_gate(
     let use_grid_gate = need_prot_dilation
         || matches!(
             roi.mode,
-            MaskMode::TeethDilated
+            MaskMode::TeethDilated(_)
                 | MaskMode::HairDilated(_)
                 | MaskMode::HairHalo
                 | MaskMode::HairPersonHalo

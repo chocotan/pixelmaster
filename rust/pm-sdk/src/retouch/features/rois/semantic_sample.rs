@@ -146,7 +146,7 @@ impl Context {
                 m = m.max(lips);
                 m.clamp(0.0, 1.0)
             }
-            MaskMode::TeethDilated | MaskMode::HairDilated(_) => m.clamp(0.0, 1.0),
+            MaskMode::TeethDilated(_) | MaskMode::HairDilated(_) => m.clamp(0.0, 1.0),
             MaskMode::HairHalo => {
                 let face_excl = self.max_masks(x, y, roi.slot, &HAIR_HALO_GATE_EXCLUSION);
                 let clothes_excl = self.mask(x, y, roi.slot, LocalToneSemantic::Clothes as usize);

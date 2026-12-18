@@ -112,6 +112,8 @@ pub(in crate::retouch) fn high_res_roi_details<'a>(
         StageId::EyeWhiten,
         StageId::EyelidGen,
         StageId::ToothRepair,
+        StageId::Ycxc,
+        StageId::Ycby,
         StageId::HairStrand,
     ] {
         if let Some(detail) = high_res_stage_detail(cache, stage_id, strengths, sub) {

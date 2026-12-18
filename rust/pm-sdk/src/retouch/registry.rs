@@ -516,12 +516,14 @@ const STAGE_SPEC_LIST: &[StageSpec] = &[
         .with_warp_footprint(FOOTPRINT_JAW_BODY),
     roi_stage(S::Sxb, P::Sxb, D::FACE_SKIN.union(D::BODY_SKIN), 512, 1.00, false, false)
         .disable_gpu512(),
-    roi_stage(S::Furu, P::Furu, D::BODY_SKIN, 256, 1.00, true, true),
+    roi_stage(S::Furu, P::Furu, D::BODY_SKIN, 512, 1.00, true, true),
     roi_stage(S::Wg, P::Wg, D::FACE_SKIN, 512, 1.00, false, false),
     roi_stage(S::Lk, P::Lk, D::FACE_SKIN, 512, 1.00, false, false),
     roi_stage(S::Ycxc, P::Ycxc, D::TEETH, 512, 1.00, false, false)
+        .native_hd_roi()
         .with_warp_footprint(FOOTPRINT_MOUTH),
     roi_stage(S::Ycby, P::Ycby, D::TEETH, 512, 1.00, false, false)
+        .native_hd_roi()
         .with_warp_footprint(FOOTPRINT_MOUTH),
     roi_stage(S::Qsf, P::Qsf, D::HAIR, 512, 1.00, false, false)
         .native_hd_roi()

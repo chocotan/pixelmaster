@@ -128,7 +128,7 @@ fn parallel_grid_and_exact_pixel_gates_match_scalar_reference_in_regions() -> Re
     cache.features.as_mut().unwrap().origin = [11, 17];
     for (mode, semantic, iris) in [
         (MaskMode::HairHalo, 5, false), (MaskMode::HairPersonHalo, 5, false),
-        (MaskMode::HairDilated(3), 5, false), (MaskMode::TeethDilated, 9, false),
+        (MaskMode::HairDilated(3), 5, false), (MaskMode::TeethDilated(5), 9, false),
         (MaskMode::StrictMole, 3, false), (MaskMode::EyeSclera, 15, true),
         (MaskMode::UpperEyelidOnly, 3, false), (MaskMode::Standard, 4, false),
     ] {

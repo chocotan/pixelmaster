@@ -64,44 +64,6 @@ impl Context {
         })
     }
 
-    pub(super) fn clavicle_rois(&self) -> &[Roi] {
-        self.clavicles.get_or_init(|| {
-            let mut rois = Vec::new();
-            for slot in 0..LOCAL_TONE_PERSON_SLOTS {
-                let face_id = self.analysis.slot_faces.get(slot).copied().unwrap_or(-1);
-                if self.active_face.is_some_and(|id| id != face_id) {
-                    continue;
-                }
-                let [l, t, r, b] = self.raw_bounds[slot][1];
-                if r > l && b > t {
-                    let a = &self.analysis;
-                    let (pw, ph) = (a.proxy_width as f64, a.proxy_height as f64);
-                    let sl = l as f64 * a.source_width as f64 / pw;
-                    let st = t as f64 * a.source_height as f64 / ph;
-                    let sr = r as f64 * a.source_width as f64 / pw;
-                    let sb = b as f64 * a.source_height as f64 / ph;
-                    let fw = (sr - sl).max(1.0);
-                    let fh = (sb - st).max(1.0);
-                    let cx = (sl + sr) * 0.5;
-                    let side = fw.max(fh) * 2.2;
-                    let cy0 = (sb - fh * 0.15).max(0.0);
-                    if let Some(rect) =
-                        self.project([cx - side * 0.5, cy0, cx + side * 0.5, cy0 + side], 1.0)
-                    {
-                        rois.push(Roi {
-                            rect,
-                            slot,
-                            semantic: LocalToneSemantic::BodySkin as usize,
-                            iris: false,
-                            mode: MaskMode::Standard,
-                        });
-                    }
-                }
-            }
-            rois
-        })
-    }
-
     /// Dedicated non-overlapping square single-eye ROIs for `StageId::Hyq` (`384x384` native).
     /// Splits left/right eyes strictly along the nose-bridge midline (`left.r <= right.l` for
     /// upright/tilted faces, or `top.b <= bottom.t` for sideways faces) so each eye receives ~3x
@@ -499,7 +461,7 @@ impl Context {
                         slot,
                         semantic: LocalToneSemantic::Teeth as usize,
                         iris: false,
-                        mode: MaskMode::TeethDilated,
+                        mode: MaskMode::TeethDilated(5),
                     });
                 }
             }
@@ -507,7 +469,6 @@ impl Context {
         })
     }
 
-    #[allow(dead_code)]
     fn face_source_bounds(&self, slot: usize, face_id: i32) -> Option<[f64; 4]> {
         let a = &self.analysis;
         let (pw, ph) = (a.proxy_width as f64, a.proxy_height as f64);
@@ -663,7 +624,6 @@ impl Context {
     /// `cx = 0.5*(l.x+r.x)`, `cy = 0.5*(l.y+r.y) + 0.08*sh_d`, `side = max(sh_d*1.15, face_max*2.0)`,
     /// falling back to a FaceSkin-anchored square if shoulders are unavailable; skips the slot
     /// completely when exposed chest (`BodySkin > 100 && AllFace <= 100`) is `< 2%`.
-    #[allow(dead_code)]
     pub(super) fn clavicle_rois_v2(&self) -> &[Roi] {
         self.clavicles.get_or_init(|| {
             let mut rois = Vec::new();
@@ -748,7 +708,6 @@ impl Context {
     /// `side = max(nw*1.55, nh*1.75, face_span*0.80)`; otherwise falls back to
     /// `(0.5*(fx0+fx1), fy1 + 0.28*fh, face_span)` clamped via `clamp_square_to_source`.
     /// When neither neck nor face bounds exist, falls back to the slot's `full_heads` entry.
-    #[allow(dead_code)]
     pub(super) fn neck_rois(&self) -> &[Roi] {
         self.neck_heads.get_or_init(|| {
             let mut rois = Vec::new();

@@ -285,7 +285,6 @@ pub(super) fn build_hair_halo_mask(
 /// `ml/scripts/gen_hair_flyaway_hd10k.py::build_flyaway_masks` 1:1):
 /// preserves `FaceSkin`, `NeckSkin`, `BodySkin`, and `Clothes` inside `WholePerson` while
 /// strictly protecting facial organs (`FACE_PROTECTION`) and other person slots.
-#[allow(dead_code)]
 pub(super) struct HairPersonHaloChannels {
     pub(super) hair: Vec<f32>,
     pub(super) whole_person: Vec<f32>,
@@ -298,7 +297,6 @@ pub(super) struct HairPersonHaloChannels {
 /// returns `[hair, whole_person, organ_excl, other_person]` where
 /// `organ_excl = max(Brows, Eyes, Lips, Teeth, Mouth, OralCavity, EyeWhite, Iris)`
 /// (does NOT exclude `FaceSkin`, `NeckSkin`, `BodySkin`, or `Clothes`).
-#[allow(dead_code)]
 pub(super) fn hair_person_mask_channels(
     context: &Context,
     x: f64,
@@ -359,7 +357,6 @@ pub(super) fn hair_person_mask_channels(
 
 /// Parallel ROI-grid sampler for `HairPersonHalo` v2, matching
 /// `ml/scripts/gen_hair_flyaway_hd10k.py::build_flyaway_masks`.
-#[allow(dead_code)]
 pub(super) fn sample_hair_person_halo_channels(
     context: &Context,
     roi: Roi,
@@ -410,7 +407,6 @@ pub(super) fn sample_hair_person_halo_channels(
 /// `other_prot = dilate_blur_2d(other_person, edge, other_r, 2)`,
 /// `person_in = whole_person * (1 - org_prot) * keep_other`,
 /// `strand_mask = (hair_outer * person_in).clamp(0, 1)` (strictly zero outside `WholePerson`).
-#[allow(dead_code)]
 pub(super) fn build_hair_person_halo_mask_v2(
     context: &Context,
     roi: Roi,

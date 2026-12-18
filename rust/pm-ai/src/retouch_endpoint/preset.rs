@@ -76,7 +76,7 @@ define_retouch_presets! {
     Qhz              => { key: "qhz",               batch_v3: true,  in_ch: 4, out_ch: 3, shape: (512, 512),   bytes: 22_413_725 },
     Jw               => { key: "jw",                batch_v3: true,  in_ch: 4, out_ch: 3, shape: (512, 512),   bytes: 24_753_859 },
     Sxb              => { key: "sxb",               batch_v3: true,  in_ch: 4, out_ch: 3, shape: (512, 512),   bytes: 22_413_725 },
-    Furu             => { key: "furu",              batch_v3: true,  in_ch: 4, out_ch: 3, shape: (256, 256),   bytes: 22_413_725 },
+    Furu             => { key: "furu",              batch_v3: true,  in_ch: 4, out_ch: 3, shape: (512, 512),   bytes: 22_413_725 },
     Wg               => { key: "wg",                batch_v3: true,  in_ch: 4, out_ch: 3, shape: (512, 512),   bytes: 19_620_795 },
     Lk               => { key: "lk",                batch_v3: true,  in_ch: 4, out_ch: 3, shape: (512, 512),   bytes: 19_620_795 },
     Ycxc             => { key: "ycxc",              batch_v3: true,  in_ch: 4, out_ch: 3, shape: (512, 512),   bytes: 19_620_795 },

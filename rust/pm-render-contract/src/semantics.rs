@@ -158,18 +158,10 @@ pub const HAIR_HALO_GATE_EXCLUSION: [LocalToneSemantic; 4] = [
     LocalToneSemantic::Eyes,
 ];
 
-/// 8-channel face exclusion set used by `MaskMode::HairPersonHalo` scalar gating (`rois.rs`).
-/// Distinct from [`HAIR_HALO_SAMPLE_EXCLUSION`] and [`HAIR_HALO_GATE_EXCLUSION`]: do not merge.
-pub const HAIR_PERSON_HALO_GATE_EXCLUSION: [LocalToneSemantic; 8] = [
-    LocalToneSemantic::FaceSkin,
-    LocalToneSemantic::AllFace,
-    LocalToneSemantic::Brows,
-    LocalToneSemantic::Eyes,
-    LocalToneSemantic::Lips,
-    LocalToneSemantic::Teeth,
-    LocalToneSemantic::EyeWhite,
-    LocalToneSemantic::Iris,
-];
+/// 8-channel facial-organ exclusion set used by `MaskMode::HairPersonHalo` scalar gating (`rois.rs`):
+/// preserves `FaceSkin`, `NeckSkin`, `BodySkin`, and `Clothes` inside `WholePerson` while strictly
+/// protecting facial organs (aligned with [`FACE_PROTECTION`] and `build_hair_person_halo_mask_v2`).
+pub const HAIR_PERSON_HALO_GATE_EXCLUSION: [LocalToneSemantic; 8] = FACE_PROTECTION;
 
 /// Channel count of the 4-channel RGBA8 portrait face mask sidecar.
 pub const FACE_MASK_CHANNELS: usize = 4;

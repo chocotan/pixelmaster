@@ -83,20 +83,15 @@ impl Context {
                 MaskMode::StrictMole,
             ),
             Some(S::Cw) => self.mouth_rois(),
-            Some(S::ToothRepair) => self.mouth_teeth_rois(),
-            Some(S::Ycxc | S::Ycby) => Self::derive_from_slice(
+            Some(S::ToothRepair | S::Ycxc) => self.mouth_teeth_rois(),
+            Some(S::Ycby) => Self::derive_from_slice(
                 &self.teeth_heads,
-                &self.heads,
+                self.mouth_teeth_rois(),
                 Sem::Teeth as usize,
-                MaskMode::TeethDilated,
+                MaskMode::TeethDilated(10),
             ),
-            Some(S::Jw) => Self::derive_from_slice(
-                &self.neck_heads,
-                &self.full_heads,
-                Sem::NeckSkin as usize,
-                MaskMode::Standard,
-            ),
-            Some(S::ClavicleEnhance) => self.clavicle_rois(),
+            Some(S::Jw) => self.neck_rois(),
+            Some(S::ClavicleEnhance) => self.clavicle_rois_v2(),
             Some(S::Sxb | S::JawlineEnhance) => self.sxb_rois(),
             Some(S::BodyNeutralGray) => self.body_medium_tile_rois(),
             Some(

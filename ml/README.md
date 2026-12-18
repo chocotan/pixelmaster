@@ -87,7 +87,8 @@ ml/data/models/<model_id>/pairs/v1-custom/
 | `none` | 三通道 RGB，无额外掩码 |
 | `skin_face_seg` | 面部皮肤与鼻部；保护眼睛、眉毛、口唇、头发等区域 |
 | `face_seg` | 面部皮肤和任务需要的口唇区域 |
-| `teeth_seg_dil11` | 牙齿/口腔支持区，用 11×11 椭圆核扩展，半径 5 像素 |
+| `teeth_seg_dil11` | 牙齿/口腔支持区，用 11×11 核扩展，半径 5 像素（对应运行时 `TeethDilated(5)`） |
+| `teeth_seg_dil21` | 宽域牙齿/齿缘支持区，用 21×21 核扩展，半径 10 像素（对应运行时 `TeethDilated(10)`） |
 | `hair_seg` | 头发支持区 |
 | `hair_dil9` | 头发支持区，用 9×9 椭圆核扩展，半径 4 像素 |
 | `hair_dil11` | 头发支持区，用 11×11 椭圆核扩展，半径 5 像素（对应运行时 `HairDilated(5)`） |
@@ -190,6 +191,7 @@ CUDA_VISIBLE_DEVICES=0 python3 train/train_retouch_v2.py \
 | `hyq` | 去黑眼圈 | [说明](models/hyq/README.md) |
 | `qyd` | 去眼袋 | [说明](models/qyd/README.md) |
 | `qwc` | 去卧蚕 | [说明](models/qwc/README.md) |
+| `yjfg` | 眼镜祛反光 | [说明](models/yjfg/README.md) |
 | `cw` | 去唇纹 | [说明](models/cw/README.md) |
 | `mow` | 去木偶纹 | [说明](models/mow/README.md) |
 | `qhq` | 去嘴角黑气 | [说明](models/qhq/README.md) |
@@ -217,6 +219,8 @@ CUDA_VISIBLE_DEVICES=0 python3 train/train_retouch_v2.py \
 | `body_blemish` | 身体去瑕疵 | [说明](models/body_blemish/README.md) |
 | `body_blemish_deep` | 身体深度去瑕疵 | [说明](models/body_blemish_deep/README.md) |
 | `furu` | 去副乳 | [说明](models/furu/README.md) |
+| `clavicle_enhance` | 锁骨增强 | [说明](models/clavicle_enhance/README.md) |
+| `tattoo_remove` | AI 祛纹身 | [说明](models/tattoo_remove/README.md) |
 | `hand_veins` | 手部去青筋 | [说明](models/hand_veins/README.md) |
 | `hand_neutral` | 手部中性灰 | [说明](models/hand_neutral/README.md) |
 | `clothes_coarse` | 服装去大褶皱 | [说明](models/clothes_coarse/README.md) |
