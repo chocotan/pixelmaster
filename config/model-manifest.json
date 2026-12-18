@@ -295,13 +295,13 @@
         "required": false,
         "source": {
           "project": "PixelMaster Retouch",
-          "revision": "phase1-761ffe046f7aa351",
+          "revision": "phase1-6cac822a24f7a9c4",
           "url": "repo:ml/exports/retouch/qyd.onnx",
           "upstream": "repo:ml/models/qyd/README.md"
         },
         "artifact": {
-          "bytes": 5683160,
-          "sha256": "761ffe046f7aa351d074acd4b9f05749ea59b0b957f32d23e5381cbb7adf1a93"
+          "bytes": 8843331,
+          "sha256": "6cac822a24f7a9c4f9c031383f6df847bdb1468f3e44bf9e9f786b5d998cc85b"
         },
         "compliance": {
           "codeLicense": "GPL-3.0-or-later (PixelMaster source)",
@@ -319,8 +319,8 @@
       },
       "reportFilename": "qyd.onnx.export.json",
       "report": {
-        "bytes": 2371,
-        "sha256": "1ee87a735cf83d966ec1de4df6e24a1fa8124826244a269da561ee9322b15ed9"
+        "bytes": 2989,
+        "sha256": "ae2e59a3e1806f1bc14f1044be656f36c97e6ba71ff204c35359353d80a63b5e"
       }
     },
     "eye_hxs": {
@@ -367,13 +367,13 @@
         "required": false,
         "source": {
           "project": "PixelMaster Retouch",
-          "revision": "phase1-f143e750f2a6671c",
+          "revision": "phase1-ca2a567f447b681a",
           "url": "repo:ml/exports/retouch/qsf.onnx",
           "upstream": "repo:ml/models/qsf/README.md"
         },
         "artifact": {
-          "bytes": 6325470,
-          "sha256": "f143e750f2a6671c86d4186f877fd68e67548f2d45e2fbd75840886e9f3043a5"
+          "bytes": 8844616,
+          "sha256": "ca2a567f447b681adf8597557fc9231e8c7054386e40097514e304d4e37ce8fb"
         },
         "compliance": {
           "codeLicense": "GPL-3.0-or-later (PixelMaster source)",
@@ -391,8 +391,8 @@
       },
       "reportFilename": "qsf.onnx.export.json",
       "report": {
-        "bytes": 2733,
-        "sha256": "93d241d1ca16fa5a8ec462fe3819622e127118eddfe5004df53f8d575ce481f7"
+        "bytes": 2960,
+        "sha256": "ab774b1a9a80585dd472c0d1c66ec0df923f566a2924528a92f0f37b4e48949a"
       }
     }
   },

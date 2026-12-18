@@ -67,7 +67,7 @@ define_retouch_presets! {
     Ttw              => { key: "ttw",               batch_v3: true,  in_ch: 4, out_ch: 3, shape: (512, 512),   bytes: 19_620_795 },
     Yzw              => { key: "yzw",               batch_v3: true,  in_ch: 4, out_ch: 3, shape: (512, 512),   bytes: 19_620_795 },
     Hyq              => { key: "hyq",               batch_v3: true,  in_ch: 4, out_ch: 3, shape: (384, 384),   bytes: 34_880_817 },
-    Qyd              => { key: "qyd",               batch_v3: true,  in_ch: 4, out_ch: 3, shape: (512, 512),   bytes: 22_413_725 },
+    Qyd              => { key: "qyd",               batch_v3: true,  in_ch: 4, out_ch: 3, shape: (384, 384),   bytes: 22_413_725 },
     Qwc              => { key: "qwc",               batch_v3: true,  in_ch: 4, out_ch: 3, shape: (512, 512),   bytes: 19_620_795 },
     Cw               => { key: "cw",                batch_v3: true,  in_ch: 4, out_ch: 3, shape: (512, 512),   bytes: 22_413_725 },
     Mow              => { key: "mow",               batch_v3: true,  in_ch: 4, out_ch: 3, shape: (512, 512),   bytes: 19_620_795 },

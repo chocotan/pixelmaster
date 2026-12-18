@@ -539,7 +539,6 @@ impl Context {
     /// `regions.mouth`), sizes `side = (2.15 * mw).max(160.0)` (`* 1.08` when `warp_active`),
     /// clamps via `clamp_square_to_source`, and emits `MaskMode::IncludeLips`.
     /// When neither lips mask nor landmarks/regions exist, falls back to the slot's `&self.heads`.
-    #[allow(dead_code)]
     pub(super) fn mouth_rois(&self) -> &[Roi] {
         self.lip_heads.get_or_init(|| {
             let mut rois = Vec::new();

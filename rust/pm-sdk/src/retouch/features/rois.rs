@@ -32,10 +32,9 @@ impl Context {
                 Sem::FaceSkin as usize,
                 MaskMode::BlemishEyeSafe,
             ),
-            Some(S::Hyq) => self.undereye_rois(),
+            Some(S::Hyq | S::Qyd) => self.undereye_rois(),
             Some(
                 S::FaceSkinUnify
-                | S::Qyd
                 | S::Qwc
                 | S::Qhq
                 | S::Qhz
@@ -83,12 +82,7 @@ impl Context {
                 Sem::FaceSkin as usize,
                 MaskMode::StrictMole,
             ),
-            Some(S::Cw) => Self::derive_from_slice(
-                &self.lip_heads,
-                &self.heads,
-                Sem::FaceSkin as usize,
-                MaskMode::IncludeLips,
-            ),
+            Some(S::Cw) => self.mouth_rois(),
             Some(S::ToothRepair) => self.mouth_teeth_rois(),
             Some(S::Ycxc | S::Ycby) => Self::derive_from_slice(
                 &self.teeth_heads,

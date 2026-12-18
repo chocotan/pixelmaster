@@ -496,11 +496,13 @@ const STAGE_SPEC_LIST: &[StageSpec] = &[
         .native_hd_roi()
         .with_gpu_fallback()
         .with_warp_footprint(FOOTPRINT_EYE_CHEEK),
-    roi_stage(S::Qyd, P::Qyd, D::FACE_SKIN, 512, 1.00, false, false)
+    roi_stage(S::Qyd, P::Qyd, D::FACE_SKIN, 384, 1.00, false, false)
+        .native_hd_roi()
         .with_warp_footprint(FOOTPRINT_EYE_CHEEK),
     roi_stage(S::Qwc, P::Qwc, D::FACE_SKIN, 512, 1.00, false, false)
         .with_warp_footprint(FOOTPRINT_EYE_CHEEK),
-    roi_stage(S::Cw, P::Cw, D::FACE_SKIN, 512, 1.50, false, false)
+    roi_stage(S::Cw, P::Cw, D::FACE_SKIN, 512, 1.00, false, false)
+        .native_hd_roi()
         .with_warp_footprint(FOOTPRINT_MOUTH_CHEEK),
     roi_stage(S::Mow, P::Mow, D::FACE_SKIN, 512, 1.00, false, false)
         .with_warp_footprint(FOOTPRINT_MOUTH_CHEEK),

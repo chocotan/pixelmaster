@@ -80,6 +80,7 @@ pub(in crate::retouch) fn high_res_stage_detail<'a>(
             stage_id,
             StageId::BlemishMultiHead
                 | StageId::Hyq
+                | StageId::Qyd
                 | StageId::EyelidGen
                 | StageId::ToothRepair
                 | StageId::HairStrand
@@ -101,6 +102,8 @@ pub(in crate::retouch) fn high_res_roi_details<'a>(
         StageId::BlemishMultiHead,
         StageId::Quzhi,
         StageId::Hyq,
+        StageId::Qyd,
+        StageId::Cw,
         StageId::Qyg,
         StageId::BodyBlemish,
         StageId::HandVeins,
@@ -401,7 +404,7 @@ pub(super) fn prepare_hd_rois<'a>(
                             hd.mask_div_080,
                         )
                     }
-                } else if hd.stage_id == StageId::Hyq {
+                } else if matches!(hd.stage_id, StageId::Hyq | StageId::Qyd) {
                     let wk = hd.sub.wocan_keep.clamp(0.0, 1.0);
                     let w_src = (wk > 0.0).then_some(entry.wocan_512.as_deref()).flatten();
                     let eff_mask: Vec<f32> = entry

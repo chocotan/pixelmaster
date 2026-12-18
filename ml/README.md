@@ -184,6 +184,9 @@ CUDA_VISIBLE_DEVICES=0 python3 train/train_retouch_v2.py \
 | `ttw` | 去抬头纹 | [说明](models/ttw/README.md) |
 | `czw` | 去川字纹 | [说明](models/czw/README.md) |
 | `yzw` | 去眼皱纹 | [说明](models/yzw/README.md) |
+| `bbw` | 祛鼻背纹 | [说明](models/bbw/README.md) |
+| `ljw` | 祛脸颊纹 | [说明](models/ljw/README.md) |
+| `zzw` | 祛嘴周纹 | [说明](models/zzw/README.md) |
 | `hyq` | 去黑眼圈 | [说明](models/hyq/README.md) |
 | `qyd` | 去眼袋 | [说明](models/qyd/README.md) |
 | `qwc` | 去卧蚕 | [说明](models/qwc/README.md) |
@@ -193,6 +196,8 @@ CUDA_VISIBLE_DEVICES=0 python3 train/train_retouch_v2.py \
 | `qhz` | 去胡渣 | [说明](models/qhz/README.md) |
 | `wg` | 面部五官微修 | [说明](models/wg/README.md) |
 | `lk` | 面部轮廓柔化 | [说明](models/lk/README.md) |
+| `makeup_removal` | 妆容减淡 | [说明](models/makeup_removal/README.md) |
+| `plump` | 面部丰盈 | [说明](models/plump/README.md) |
 | `jw` | 去颈纹 | [说明](models/jw/README.md) |
 | `sxb` | 去双下巴 | [说明](models/sxb/README.md) |
 | `jawline_enhance` | 下颌线增强 | [说明](models/jawline_enhance/README.md) |
