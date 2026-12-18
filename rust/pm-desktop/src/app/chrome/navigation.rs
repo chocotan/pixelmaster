@@ -128,8 +128,8 @@ impl Desktop {
                 if active { Look::Active } else { Look::Flat },
             )
             .clicked()
-                && !self.editor.tool_pending
-                && self.finish_crop(true)
+                && !self.editor.is_modal_busy()
+                && self.finish_exclusive_activity(true)
             {
                 self.workspace.gallery = gallery;
                 self.strip.reveal = true;

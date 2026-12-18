@@ -51,6 +51,9 @@ impl PhotoHistory {
     pub fn steps(&self) -> &[HistoryStep] {
         &self.steps
     }
+    pub fn steps_mut(&mut self) -> &mut [HistoryStep] {
+        &mut self.steps
+    }
     pub fn cursor(&self) -> usize {
         self.cursor
     }

@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 import posixpath
@@ -13,6 +14,42 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_MODEL_REPO = "chocotan2026/pixelmaster"
+
+
+def _manifest_artifacts(manifest_path: Path) -> dict[str, tuple[int, str]]:
+    """Map model filename -> (expected_bytes, expected_sha256) from config/model-manifest.json."""
+    if not manifest_path.is_file():
+        return {}
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    out: dict[str, tuple[int, str]] = {}
+    for entry in manifest.get("models", []):
+        art = entry.get("artifact") or {}
+        if entry.get("filename") and art.get("bytes") and art.get("sha256"):
+            out[entry["filename"]] = (int(art["bytes"]), str(art["sha256"]).lower())
+    for variants in manifest.get("analysisVersions", {}).values():
+        for entry in variants:
+            art = entry.get("artifact") or {}
+            if entry.get("filename") and art.get("bytes") and art.get("sha256"):
+                out[entry["filename"]] = (int(art["bytes"]), str(art["sha256"]).lower())
+    return out
+
+
+def _verify_staged_file(path: Path, expected: dict[str, tuple[int, str]]) -> None:
+    spec = expected.get(path.name)
+    if spec is None:
+        return
+    exp_bytes, exp_sha = spec
+    actual_bytes = path.stat().st_size
+    if actual_bytes != exp_bytes:
+        raise ValueError(
+            f"Model size mismatch for {path.name}: got {actual_bytes} bytes, expected {exp_bytes}"
+        )
+    with path.open("rb") as fh:
+        actual_sha = hashlib.file_digest(fh, "sha256").hexdigest().lower()
+    if actual_sha != exp_sha:
+        raise ValueError(
+            f"Model SHA-256 mismatch for {path.name}: got {actual_sha}, expected {exp_sha}"
+        )
 
 
 def active_model_mappings(config_path: Path) -> list[tuple[str, str]]:
@@ -53,6 +90,7 @@ def stage_release_models(
     config_path: Path = ROOT / "config/model-paths.json",
 ) -> list[str]:
     mappings = active_model_mappings(config_path)
+    expected_artifacts = _manifest_artifacts(config_path.with_name("model-manifest.json"))
     out_dir = out_dir.resolve()
     out_dir.mkdir(parents=True, exist_ok=True)
     hf_files = [src for src, _ in mappings]
@@ -72,6 +110,7 @@ def stage_release_models(
                 shutil.move(str(src), str(dst))
             else:
                 shutil.copy2(src, dst, follow_symlinks=True)
+            _verify_staged_file(dst, expected_artifacts)
             total_bytes += dst.stat().st_size
             staged.append(bundle_rel)
         print(

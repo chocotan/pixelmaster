@@ -8,7 +8,8 @@ use serde::Serialize;
 use serde_json::Value;
 
 const LIQUIFY: &str = "manualLiquify";
-const REPAIR: &str = "manualRepair";
+pub const REPAIR_KEY: &str = "manualRepair";
+const REPAIR: &str = REPAIR_KEY;
 const EXPORT: &str = r#"{"action":"exportState"}"#;
 
 // Compress once when the worker finishes a stroke. History reuses the compact value.
@@ -24,21 +25,71 @@ fn unpack(value: &Value) -> Result<Option<String>> {
     Ok(Some(raw))
 }
 
-// Count restored operations without decoding patch images or allocating stroke paths.
-fn repair_count(value: &Value) -> Result<usize> {
+// Count restored operations (total ops, AI patch batches) without decoding patch images.
+pub fn repair_counts(value: &Value) -> Result<(usize, usize)> {
     use serde::de::IgnoredAny;
+    #[derive(serde::Deserialize)]
+    struct OpKind {
+        #[serde(default)]
+        kind: String,
+    }
     #[derive(serde::Deserialize)]
     struct Saved {
         #[serde(alias = "strokes")]
-        ops: Vec<IgnoredAny>,
+        ops: Vec<OpKind>,
     }
     let Some(raw) = unpack(value)? else {
-        return Ok(0);
+        return Ok((0, 0));
     };
-    if raw.trim_start().starts_with("[") {
-        return Ok(serde_json::from_str::<Vec<IgnoredAny>>(&raw)?.len());
+    if raw.trim_start().starts_with('[') {
+        return Ok((serde_json::from_str::<Vec<IgnoredAny>>(&raw)?.len(), 0));
     }
-    Ok(serde_json::from_str::<Saved>(&raw)?.ops.len())
+    let saved: Saved = serde_json::from_str(&raw)?;
+    let ai_count = saved.ops.iter().filter(|op| op.kind == "aiPatches").count();
+    Ok((saved.ops.len(), ai_count))
+}
+
+fn repair_count(value: &Value) -> Result<usize> {
+    Ok(repair_counts(value)?.0)
+}
+
+/// Pack an exported `manualRepair` JSON payload (or `None` when cleared) into an updated
+/// `PhotoEntry::tool_state` map using the exact zstd + Base64 envelope shared with manual tools.
+pub fn pack_repair_state(tools: &Value, state_json: Option<String>) -> Result<Value> {
+    ensure!(tools.is_object() || tools.is_null(), "照片工具状态格式无效");
+    let state = if let Some(text) = state_json {
+        ensure!(text.len() <= MAX_STATE, "工具快照过大，操作未应用");
+        Value::String(STANDARD.encode(zstd::bulk::compress(text.as_bytes(), 1)?))
+    } else {
+        Value::Null
+    };
+    let mut updated: serde_json::Map<_, _> = tools
+        .as_object()
+        .into_iter()
+        .flatten()
+        .filter(|(name, _)| *name != REPAIR)
+        .map(|(name, value)| (name.clone(), value.clone()))
+        .collect();
+    if !state.is_null() || tools.get(REPAIR).is_some() {
+        updated.insert(REPAIR.into(), state);
+    }
+    Ok(Value::Object(updated))
+}
+
+/// Restore the `manualRepair` field inside `state` back to the snapshot taken in `before`.
+pub fn cancel_repair_state(state: &mut Value, mut before: Value) -> bool {
+    if state.get(REPAIR) == before.get(REPAIR) || !(state.is_object() || state.is_null()) {
+        return false;
+    }
+    if let Some(saved) = before.get_mut(REPAIR) {
+        state[REPAIR] = saved.take();
+    } else if let Some(map) = state.as_object_mut() {
+        map.remove(REPAIR);
+        if map.is_empty() && before.is_null() {
+            *state = Value::Null;
+        }
+    }
+    true
 }
 
 /// Call after loading the source, including when a history step has no manual edits.

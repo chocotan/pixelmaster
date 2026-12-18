@@ -3,10 +3,6 @@ use crate::composition::{Action, Composition};
 use pm_engine::crop::SourceSize;
 
 impl Desktop {
-    pub(super) fn crop_busy(&self) -> bool {
-        matches!(&self.editor.activity, Activity::Compose(draft) if draft.busy())
-    }
-
     // Completion belongs to the session even while the inspector is folded.
     pub(super) fn poll_composition(&mut self) {
         let e = &mut self.editor;
@@ -26,7 +22,7 @@ impl Desktop {
             self.finish_crop(true);
             return;
         }
-        if self.editor.tool_pending || self.editor.restore_tools || self.workspace.gallery {
+        if self.editor.is_modal_busy() || self.editor.restore_tools || self.workspace.gallery {
             return;
         }
         let Some(info) = self.editor.info.as_ref() else {
@@ -36,8 +32,10 @@ impl Desktop {
             width: info.width,
             height: info.height,
         };
+        if !self.finish_exclusive_activity(true) {
+            return;
+        }
         self.commit(None);
-        self.close_tool(true);
         let Some(photo) = self.photo() else {
             return;
         };

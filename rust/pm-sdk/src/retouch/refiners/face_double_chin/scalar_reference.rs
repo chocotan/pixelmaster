@@ -140,44 +140,22 @@ pub(super) fn refine(ctx: &RefineCtx<'_>, delta_512: &mut [f32]) -> Option<Vec<f
     );
     let mut cur_rgb = vec![0.0f32; n * 3];
     for i in 0..n {
-        let p = i * 3;
-        let fs = fold_safety[i];
-        for c in 0..3 {
-            cur_rgb[p + c] = (input_px[p + c] + delta_512[p + c] * fs).clamp(0.0, 1.0);
-        }
-    }
-    let r_fine = (geom.jaw_w * 0.032).round().clamp(4.0, 12.0) as usize;
-    let r_wide = (geom.jaw_w * 0.16).round().clamp(18.0, 48.0) as usize;
-    let (fine_rgb, fine_den) = normalized_masked_blur_rgb(&cur_rgb, &skin_ref_w, edge, r_fine);
-    let (wide_rgb, wide_den) = normalized_masked_blur_rgb(&cur_rgb, &skin_ref_w, edge, r_wide);
-    for i in 0..n {
         let fs = fold_safety[i];
         let p = i * 3;
         if fs <= 1e-4 {
             delta_512[p] = 0.0;
             delta_512[p + 1] = 0.0;
             delta_512[p + 2] = 0.0;
+            cur_rgb[p] = input_px[p];
+            cur_rgb[p + 1] = input_px[p + 1];
+            cur_rgb[p + 2] = input_px[p + 2];
             continue;
         }
-        let mut r = cur_rgb[p];
-        let mut g = cur_rgb[p + 1];
-        let mut b = cur_rgb[p + 2];
-        if fine_den[i] > 1e-4 && wide_den[i] > 1e-4 {
-            let fine_y = luma(fine_rgb[p], fine_rgb[p + 1], fine_rgb[p + 2]).max(0.04);
-            let (wr, wg, wb) = (wide_rgb[p], wide_rgb[p + 1], wide_rgb[p + 2]);
-            let wide_y = luma(wr, wg, wb).max(0.04);
-            let deficit = (wide_y - fine_y).max(0.0);
-            if deficit > 1e-4 {
-                let cliff_keep = sunlit_cliff_keep(deficit, 0.28, 0.20);
-                let lift_y = (deficit * 0.72 * cliff_keep * fs).clamp(0.0, 0.22);
-                r = (r + lift_y * (wr / wide_y)).clamp(0.0, 1.0);
-                g = (g + lift_y * (wg / wide_y)).clamp(0.0, 1.0);
-                b = (b + lift_y * (wb / wide_y)).clamp(0.0, 1.0);
-            }
+        for c in 0..3 {
+            let d = delta_512[p + c] * fs;
+            delta_512[p + c] = d;
+            cur_rgb[p + c] = (input_px[p + c] + d).clamp(0.0, 1.0);
         }
-        delta_512[p] = (r - input_px[p]) * fs;
-        delta_512[p + 1] = (g - input_px[p + 1]) * fs;
-        delta_512[p + 2] = (b - input_px[p + 2]) * fs;
     }
     let mut neck_sum = 0.0f32;
     let mut neck_cnt = 0u32;

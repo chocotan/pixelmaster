@@ -10,7 +10,7 @@ use pm_sdk::{
     repair::{CloneBlendMode as Blend, RepairMode, RepairStroke},
 };
 
-pub use sdk::{execute, restore};
+pub use sdk::{cancel_repair_state, execute, pack_repair_state, repair_counts, restore, REPAIR_KEY};
 
 #[derive(Copy, Clone, PartialEq, Eq, Debug, Hash)]
 pub enum Tool {

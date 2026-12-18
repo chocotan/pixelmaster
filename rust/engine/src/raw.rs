@@ -635,7 +635,9 @@ unsafe fn extract_raw_optical_meta(
     ]);
     let cam_xyz = data.color.cam_xyz;
 
+    #[cfg_attr(not(libraw_has_rawopcodes), allow(unused_mut))]
     let mut opcode_slices: Vec<&[u8]> = Vec::with_capacity(3);
+    #[cfg(libraw_has_rawopcodes)]
     for op in &data.color.dng_levels.rawopcodes {
         if !op.data.is_null() && op.len > 0 && (op.len as usize) <= 16 * 1024 * 1024 {
             opcode_slices.push(std::slice::from_raw_parts(

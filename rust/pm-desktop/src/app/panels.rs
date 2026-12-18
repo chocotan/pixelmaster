@@ -16,6 +16,7 @@ impl Desktop {
         if tab != InspectorTab::Beauty
             || self.workspace.folded
             || self.editor.activity.is_composing()
+            || self.editor.activity.is_ai_removing()
         {
             self.editor.close_beauty(ctx);
         }
@@ -24,6 +25,10 @@ impl Desktop {
         }
         if self.editor.activity.is_composing() {
             self.composition_panel(ctx);
+            return;
+        }
+        if self.editor.activity.is_ai_removing() {
+            self.ai_remove_panel(ctx);
             return;
         }
         let p = Palette::get(ctx);

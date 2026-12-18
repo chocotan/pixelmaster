@@ -57,12 +57,25 @@ fn render_keys(request: &ExportFileRequest<'_>, device: &pm_render_contract::Gpu
     let source = serde_json::to_vec(source_content)?;
     let device = digest(serde_json::to_vec(device)?);
     let executable = {
-        use std::io::Read;
-        let mut file = std::fs::File::open(std::env::current_exe()?)?;
-        let mut hash = Sha256::new();
-        let mut bytes = [0; 65536];
-        loop { let n = file.read(&mut bytes)?; if n == 0 { break; } hash.update(&bytes[..n]); }
-        <[u8; 32]>::from(hash.finalize())
+        static EXE_DIGEST: std::sync::OnceLock<[u8; 32]> = std::sync::OnceLock::new();
+        if let Some(&cached) = EXE_DIGEST.get() {
+            cached
+        } else {
+            use std::io::Read;
+            let mut file = std::fs::File::open(std::env::current_exe()?)?;
+            let mut hash = Sha256::new();
+            let mut bytes = [0; 65536];
+            loop {
+                let n = file.read(&mut bytes)?;
+                if n == 0 {
+                    break;
+                }
+                hash.update(&bytes[..n]);
+            }
+            let digest = <[u8; 32]>::from(hash.finalize());
+            let _ = EXE_DIGEST.set(digest);
+            digest
+        }
     };
     let material = |domain: &str| digest([domain.as_bytes(), &backend, &params, request.sdk_material, &executable, &device].concat());
     let mut revisions = pm_render_contract::RevisionSnapshot {

@@ -25,7 +25,7 @@ impl Desktop {
                     pos2(r.left(), r.bottom() - 0.5),
                     pos2(r.right(), r.bottom() - 0.5),
                 );
-                let enabled = self.file_op.is_none() && !self.crop_busy();
+                let enabled = self.file_op.is_none() && !self.editor.is_modal_busy();
                 if button(
                     ui,
                     at(r, 12., 8., 32., 32.),
@@ -35,7 +35,7 @@ impl Desktop {
                     if enabled { Look::Flat } else { Look::Off },
                 )
                 .clicked()
-                    && !self.editor.tool_pending
+                    && !self.editor.is_modal_busy()
                 {
                     self.request_leave(ctx, Leave::Library);
                     return;
@@ -75,7 +75,7 @@ impl Desktop {
         if self.strip.cache.is_none() {
             self.strip.cache = self.worker.cache_handle();
         }
-        let busy = self.crop_busy();
+        let busy = self.editor.is_modal_busy();
         let doc = self.doc.as_mut().unwrap();
         if busy {
             ui.disable();
@@ -86,21 +86,27 @@ impl Desktop {
             self.strip
                 .show(ui, doc, self.editor.index, self.editor.canvas.size)
         };
-        if self.editor.tool_pending {
+        if busy {
             return;
         }
         match action {
             Some(Action::Open(i)) => {
-                self.workspace.gallery = false;
-                if self.editor.index != i {
-                    self.select(i);
+                if self.finish_exclusive_activity(true) {
+                    self.workspace.gallery = false;
+                    if self.editor.index != i {
+                        self.select(i);
+                    }
                 }
             }
             Some(Action::Select(i)) if self.editor.index != i => self.select(i),
             Some(Action::Import(paths)) => self.open_paths(ui.ctx(), paths),
             Some(Action::Changed) => self.modified += 1,
-            Some(Action::Sync) => self.workspace.sync = true,
-            Some(Action::Remove(i)) if self.finish_crop(true) => self.workspace.remove = Some(i),
+            Some(Action::Sync) if self.finish_exclusive_activity(true) => {
+                self.workspace.sync = true
+            }
+            Some(Action::Remove(i)) if self.finish_exclusive_activity(true) => {
+                self.workspace.remove = Some(i)
+            }
             _ => (),
         }
     }

@@ -143,6 +143,9 @@ impl Session {
             self.prune_faceless_retouch(&mut params);
         }
         self.doc.last_crop = Some(params.crop);
+        if let Ok((sw, sh)) = self.doc.source_dimensions() {
+            self.tools.repair.set_render_crop_context([sw, sh], params.crop);
+        }
         pm_render_contract::span_timing::measure(
             "prepare.opticalLut",
             "backend.prepare",

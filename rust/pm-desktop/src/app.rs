@@ -1,3 +1,4 @@
+mod ai_remove;
 mod chrome;
 mod dialogs;
 mod files;
@@ -111,6 +112,9 @@ impl Desktop {
         self.doc.as_ref()?.project.photos.get(self.editor.index)
     }
     fn dirty(&self) -> bool {
-        self.saved != self.modified || self.editor.gesture || self.editor.tool_pending
+        self.saved != self.modified
+            || self.editor.gesture
+            || self.editor.tool_pending
+            || self.editor.ai_remove.is_busy()
     }
 }

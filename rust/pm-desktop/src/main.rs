@@ -1,4 +1,5 @@
 mod adjust;
+mod ai_remove;
 mod app;
 mod beauty;
 mod canvas;

@@ -37,6 +37,11 @@ pub(crate) struct RegisteredComponent {
 
 pub(crate) trait TypedRenderCommand {
     type Output;
+    /// True once the command has irreversibly published its final result (for example,
+    /// after an atomic export file rename); remaining no-op stages must not cancel it.
+    fn is_completed(&self) -> bool {
+        false
+    }
     fn execute(&mut self, stage: CommandStage, session: &mut crate::Session,
         recipe: &crate::Recipe) -> anyhow::Result<StageState>;
     fn finish(self, session: &mut crate::Session) -> anyhow::Result<Self::Output>;
@@ -249,8 +254,12 @@ impl StageRegistry {
                     CommandStage::Publish => Some("stage.Publish"),
                 };
                 let _span = span_id.map(|id| pm_render_contract::span_timing::SpanTimer::start(id, "backend.total"));
-                let result = session.cancel.check()
-                    .and_then(|_| command.execute(stage, session, recipe));
+                let result = if command.is_completed() {
+                    Ok(command_identity())
+                } else {
+                    session.cancel.check()
+                        .and_then(|_| command.execute(stage, session, recipe))
+                };
                 drop(_span);
                 let state = result.as_ref().cloned().unwrap_or_else(|error| {
                     StageState::Failed(if error.is::<crate::SdkCancellation>() {

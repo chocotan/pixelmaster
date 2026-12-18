@@ -1566,9 +1566,9 @@ fn shared_semantic_stencil_matches_scalar_projection_and_protection_bit_for_bit(
         let input_256 = crate::retouch::dsp::resize_roi_from_rgb(&base_rgb, w as usize, roi.rect, edge)?;
         let cached_mask = super::mask_cache::roi_mask_cached(&mut cache, roi, roi.rect, edge)?;
         let mask_px = cached_mask.mask_512.pixels();
-        // Inject raw weak neural output globally inside mask (including right up to collar edge)
-        // so both refiner post-blur clamping and target-res clamping are stressed.
-        let mut delta_256 = vec![0.02f32; edge * edge * 3];
+        // Inject neural output globally inside mask (including right up to collar edge)
+        // so both refiner safety clamping and target-res clamping are stressed.
+        let mut delta_256 = vec![0.08f32; edge * edge * 3];
         let ref_ctx = cache.features.as_ref().unwrap();
         let wocan_256 = refine_stage_delta(
             StageId::Sxb,

@@ -12,6 +12,7 @@ enum Page {
     Adjust,
     Beauty,
     Composition,
+    AiRemove,
     History,
 }
 
@@ -21,7 +22,7 @@ impl Page {
             Self::Adjust => Some(InspectorTab::Adjust),
             Self::Beauty => Some(InspectorTab::Beauty),
             Self::History => Some(InspectorTab::History),
-            Self::Composition => None,
+            Self::Composition | Self::AiRemove => None,
         }
     }
 }
@@ -32,6 +33,8 @@ impl Desktop {
         const PAD: f32 = (RAIL - BUTTON) / 2.;
         let p = Palette::get(ctx);
         let composing = self.editor.activity.is_composing();
+        let ai_removing = self.editor.activity.is_ai_removing();
+        let busy = self.editor.is_modal_busy();
         let ws = &mut self.workspace;
         let mut clicked = None;
         egui::SidePanel::right("rail")
@@ -45,6 +48,7 @@ impl Desktop {
                     (0, Page::Adjust, "sliders-horizontal", "图像调整"),
                     (1, Page::Beauty, "smile", "人像美颜"),
                     (4, Page::Composition, "crop", "构图调整 (C)"),
+                    (5, Page::AiRemove, "sparkles", "AI 消除（去杂物 / 祛路人）"),
                     (6, Page::History, "clock", "历史记录"),
                 ] {
                     let y = 8.
@@ -54,13 +58,17 @@ impl Desktop {
                         } else {
                             0.
                         };
-                    let active = match page.tab() {
-                        Some(tab) => !composing && !ws.folded && ws.inspector == tab,
-                        None => composing,
+                    let active = match page {
+                        Page::Composition => composing,
+                        Page::AiRemove => ai_removing,
+                        _ => !composing && !ai_removing && !ws.folded && ws.inspector == page.tab().unwrap(),
                     };
+                    let disabled = busy
+                        || (matches!(page, Page::Composition | Page::AiRemove)
+                            && self.editor.info.is_none());
                     let look = if active {
                         Look::Active
-                    } else if matches!(page, Page::Composition) && self.editor.info.is_none() {
+                    } else if disabled {
                         Look::Off
                     } else {
                         Look::Flat
@@ -69,7 +77,7 @@ impl Desktop {
                         clicked = Some(page);
                     }
                 }
-                for (slot, icon) in [(2, "shirt"), (3, "image"), (5, "sparkles")] {
+                for (slot, icon) in [(2, "shirt"), (3, "image")] {
                     let rect = at(r, PAD, 8. + slot as f32 * RAIL, BUTTON, BUTTON);
                     icons::paint(ui.painter(), rect.shrink(10.), icon, p.subtle);
                     ui.interact(rect, ui.id().with(icon), egui::Sense::hover())
@@ -99,13 +107,17 @@ impl Desktop {
                 }
             });
         if let Some(page) = clicked {
-            if let Some(tab) = page.tab() {
-                if self.finish_crop(true) {
-                    self.workspace.inspector = tab;
-                    self.workspace.folded = false;
+            match page {
+                Page::Composition => self.toggle_crop(),
+                Page::AiRemove => self.toggle_ai_remove(),
+                _ => {
+                    if let Some(tab) = page.tab() {
+                        if self.finish_exclusive_activity(true) {
+                            self.workspace.inspector = tab;
+                            self.workspace.folded = false;
+                        }
+                    }
                 }
-            } else {
-                self.toggle_crop();
             }
         }
     }

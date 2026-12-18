@@ -19,11 +19,22 @@ pub(super) enum Activity {
         before: serde_json::Value,
     },
     Compose(Box<Composition>),
+    AiRemove {
+        before: serde_json::Value,
+    },
 }
 
 impl Activity {
+    pub(super) fn is_adjust(&self) -> bool {
+        matches!(self, Self::Adjust)
+    }
+
     pub(super) fn is_composing(&self) -> bool {
         matches!(self, Self::Compose(_))
+    }
+
+    pub(super) fn is_ai_removing(&self) -> bool {
+        matches!(self, Self::AiRemove { .. })
     }
 
     pub(super) fn manual(&self) -> Option<Tool> {
@@ -99,6 +110,7 @@ pub(super) struct PhotoSession {
     pub(super) picking_color: bool,
     pub(super) color_sample: Option<(u64, render::Sample)>,
     pub(super) tools: Tools,
+    pub(super) ai_remove: crate::ai_remove::AiRemove,
     pub(super) requested: Option<Target>,
     pub(super) failed: Option<Target>,
     pub(super) restore_tools: bool,
@@ -119,12 +131,21 @@ impl PhotoSession {
         }
     }
 
+    pub(super) fn is_modal_busy(&self) -> bool {
+        self.tool_pending
+            || self.ai_remove.is_busy()
+            || matches!(&self.activity, Activity::Compose(draft) if draft.busy())
+    }
+
     fn change_source(&mut self, index: usize, photo: Option<&PhotoEntry>) {
+        self.ai_remove.reset_photo();
+        let ai_remove = std::mem::take(&mut self.ai_remove);
         *self = Self {
             index,
             adjustment: self.adjustment,
             committed: photo.map(PhotoEntry::editor_snapshot),
             sync_tools: true,
+            ai_remove,
             ..Self::empty(self.source + 1)
         };
     }
@@ -205,7 +226,7 @@ impl PhotoSession {
 
 impl Desktop {
     pub(super) fn select(&mut self, index: usize) {
-        if self.editor.tool_pending || !self.finish_crop(true) {
+        if self.editor.is_modal_busy() || !self.finish_exclusive_activity(true) {
             return;
         }
         self.commit(None);
@@ -271,7 +292,7 @@ impl Desktop {
     }
 
     pub(super) fn history(&mut self, action: HistoryAction) {
-        if self.editor.tool_pending || self.editor.activity.is_composing() {
+        if self.editor.is_modal_busy() || self.editor.activity.is_composing() {
             return;
         }
         self.commit(None);
@@ -290,6 +311,13 @@ impl Desktop {
                 .is_some_and(|old| old.params.crop != snapshot.params.crop)
             {
                 self.editor.canvas.fit();
+            }
+            if self.editor.activity.is_ai_removing() {
+                self.editor.ai_remove.points.clear();
+                self.editor.ai_remove.box_norm = None;
+                self.editor.ai_remove.has_mask = false;
+                self.editor.ai_remove.overlay = None;
+                self.worker.reset_ai_remove_photo();
             }
             self.editor.committed = Some(snapshot);
             self.editor.edit += 1;

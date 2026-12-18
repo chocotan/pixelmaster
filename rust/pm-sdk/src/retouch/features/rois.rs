@@ -131,12 +131,7 @@ impl Context {
                 | S::HairColPos
                 | S::HairColNeg,
             ) => &self.hairs,
-            Some(S::HairPart) => Self::derive_from_slice(
-                &self.hair_parts,
-                &self.hairs,
-                Sem::Hair as usize,
-                MaskMode::HairDilated(4),
-            ),
+            Some(S::HairPart) => self.hair_part_rois(),
             Some(S::HairStrand) => &self.hair_halo_rois().0,
             Some(S::ClothesDetail | S::ClothesCoarse) => self.clothes_rois(),
             _ => &[],

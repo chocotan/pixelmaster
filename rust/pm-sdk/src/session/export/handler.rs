@@ -54,6 +54,9 @@ struct ExportCommand {
 }
 impl TypedRenderCommand for ExportCommand {
     type Output = ExportResult;
+    fn is_completed(&self) -> bool {
+        self.result.is_some()
+    }
     fn execute(&mut self, stage: CommandStage, session: &mut Session, recipe: &Recipe) -> Result<StageState> {
         if self.result.is_some() { return Ok(command_identity()); }
         match stage {

@@ -725,7 +725,6 @@ impl Context {
     /// head box), clamped via `clamp_square_to_source`, with `MaskMode::HairDilated(4)`.
     /// When no face is detected for `slot` (`faces.is_empty()` or missing face bounds), safely
     /// falls back to the slot's `&self.hairs` entry with `MaskMode::HairDilated(4)`.
-    #[allow(dead_code)]
     pub(super) fn hair_part_rois(&self) -> &[Roi] {
         self.hair_parts.get_or_init(|| {
             let mut rois = Vec::new();
@@ -784,13 +783,13 @@ impl Context {
                             slot,
                             semantic: hair_sem,
                             iris: false,
-                            mode: MaskMode::HairDilated(4),
+                            mode: MaskMode::HairDilated(5),
                         });
                     }
                 } else if let Some(hair) = self.hairs.iter().find(|r| r.slot == slot) {
                     rois.push(Roi {
                         semantic: hair_sem,
-                        mode: MaskMode::HairDilated(4),
+                        mode: MaskMode::HairDilated(5),
                         ..*hair
                     });
                 }

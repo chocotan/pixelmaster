@@ -1,4 +1,7 @@
+mod ai_remove;
 mod analysis;
+
+pub use ai_remove::AiRemoveDelivery;
 
 use crate::{
     beauty,
@@ -108,6 +111,7 @@ pub struct Frame {
 
 pub enum Command {
     CheckBeauty(mpsc::Sender<models::BeautyAvailability>),
+    CheckAiRemove(mpsc::Sender<models::AiRemoveAvailability>),
     Geometry {
         source: u64,
         recipe: Box<Recipe>,
@@ -144,6 +148,7 @@ pub enum Event {
     Render(Target, Result<Box<Frame>>),
     Overlay(OverlayKey, Result<Option<Arc<egui::ColorImage>>>),
     Tool(u64, Result<serde_json::Value>),
+    AiRemove(u64, u64, Result<AiRemoveDelivery>),
 }
 
 // Detach only this photo's analysis, without waiting for the renderer or cancelling its session.
@@ -167,6 +172,7 @@ impl Foreground {
 
 pub struct Worker {
     analysis: Option<mpsc::Sender<analysis::Request>>,
+    ai_remove: Option<mpsc::Sender<ai_remove::Msg>>,
     shared: Arc<Mutex<Renderer>>,
     send: Option<mpsc::Sender<Command>>,
     threads: Vec<thread::JoinHandle<()>>,
@@ -178,8 +184,9 @@ impl Drop for Worker {
     fn drop(&mut self) {
         self.select_source(0);
         self.analysis.take();
+        self.ai_remove.take();
         self.send.take();
-        // Keep the renderer alive here until both workers release their GPU references.
+        // Keep the renderer alive here until all workers release their GPU references.
         for handle in self.threads.drain(..) {
             let _ = handle.join();
         }
@@ -196,6 +203,8 @@ impl Worker {
         let latest = foreground.clone();
         let (analysis, analysis_thread) =
             analysis::start(ctx.clone(), shared.clone(), latest.clone(), emit.clone())?;
+        let (ai_remove_tx, ai_remove_thread) =
+            ai_remove::start(ctx.clone(), shared.clone(), latest.clone(), emit.clone())?;
         let preview_thread = thread::Builder::new()
             .name("pm-preview".into())
             .stack_size(8 << 20)
@@ -216,6 +225,22 @@ impl Worker {
                             drop(guard);
                             if reply
                                 .send(models::beauty_availability(dir.as_deref()))
+                                .is_ok()
+                            {
+                                ctx.request_repaint();
+                            }
+                            continue;
+                        }
+                        Command::CheckAiRemove(reply) => {
+                            let dir = match &renderer.session {
+                                Some(session) => session.config().models_dir.clone(),
+                                None => {
+                                    models::config(pm_sdk::PipelineCacheSlotKind::Ui).models_dir
+                                }
+                            };
+                            drop(guard);
+                            if reply
+                                .send(models::ai_remove_availability(dir.as_deref()))
                                 .is_ok()
                             {
                                 ctx.request_repaint();
@@ -342,9 +367,10 @@ impl Worker {
             })?;
         Ok(Self {
             analysis: Some(analysis),
+            ai_remove: Some(ai_remove_tx),
             shared,
             send: Some(send),
-            threads: vec![analysis_thread, preview_thread],
+            threads: vec![analysis_thread, ai_remove_thread, preview_thread],
             foreground,
             events,
         })
@@ -361,9 +387,47 @@ impl Worker {
             let interest = std::mem::take(&mut *slot);
             drop(slot);
             interest.cancel();
+            if let Some(tx) = &self.ai_remove {
+                let _ = tx.send(ai_remove::Msg::ResetPhoto);
+            }
             if std::env::var_os("PM_DESKTOP_TRACE").is_some() {
                 eprintln!("[preview] cancel analysis source={old} next={source}");
             }
+        }
+    }
+
+    pub fn submit_ai_remove(
+        &self,
+        source: u64,
+        seq: u64,
+        photo: Box<PhotoEntry>,
+        restore_tools: bool,
+        request: pm_sdk::AiRemoveRequest,
+        cancel: pm_sdk::CancellationToken,
+    ) -> Result<()> {
+        self.ai_remove
+            .as_ref()
+            .context("AI 消除线程已退出")?
+            .send(ai_remove::Msg::Run {
+                source,
+                seq,
+                photo,
+                restore_tools,
+                request,
+                cancel,
+            })
+            .context("AI 消除线程已退出")
+    }
+
+    pub fn reset_ai_remove_photo(&self) {
+        if let Some(tx) = &self.ai_remove {
+            let _ = tx.send(ai_remove::Msg::ResetPhoto);
+        }
+    }
+
+    pub fn unload_ai_remove_models(&self) {
+        if let Some(tx) = &self.ai_remove {
+            let _ = tx.send(ai_remove::Msg::UnloadHeavy);
         }
     }
 
@@ -460,6 +524,7 @@ impl Worker {
     pub fn submit(&self, cmd: Command) -> Result<()> {
         if matches!(cmd, Command::Close) {
             self.select_source(0);
+            self.unload_ai_remove_models();
         }
         self.send
             .as_ref()

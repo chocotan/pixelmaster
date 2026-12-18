@@ -64,11 +64,18 @@ impl TypedRaster {
         ensure!(match self.descriptor().element_type {ElementType::F32=>bytes.chunks_exact(4).all(|b|f32::from_le_bytes(b.try_into().unwrap()).is_finite()),ElementType::F16=>bytes.chunks_exact(2).all(|b|half::f16::from_le_bytes(b.try_into().unwrap()).is_finite()),_=>true},"nonfinite typed raster");
         let bpp=bytes_per_pixel(self.descriptor())?;let row=usize::try_from(u64::from(w.extent.width)*bpp)?;
         let mut lock=self.backing.storage.lock().map_err(|_|anyhow::anyhow!("raster lock poisoned"))?;let storage=lock.as_mut().context("closed raster")?;self.backing.check(storage)?;
-        for(y,b)in bytes.chunks_exact(row).enumerate(){let file=storage.file_mut();file.seek(SeekFrom::Start(((u64::from(w.origin[1])+y as u64)*u64::from(self.descriptor().extent.width)+u64::from(w.origin[0]))*bpp))?;file.write_all(b)?;}
+        let full_w=self.descriptor().extent.width;
+        let file=storage.file_mut();
+        if w.origin[0]==0 && w.extent.width==full_w {
+            file.seek(SeekFrom::Start(u64::from(w.origin[1])*u64::from(full_w)*bpp))?;
+            file.write_all(bytes)?;
+        } else {
+            for(y,b)in bytes.chunks_exact(row).enumerate(){file.seek(SeekFrom::Start(((u64::from(w.origin[1])+y as u64)*u64::from(full_w)+u64::from(w.origin[0]))*bpp))?;file.write_all(b)?;}
+        }
         self.backing.check(storage)?;self.next+=1;Ok(())
     }
     pub fn seal(&mut self)->Result<RasterReader>{ensure!(!self.failed&&self.next==self.plan.tile_count(),"typed raster incomplete/failed");
-        let lock=self.backing.storage.lock().map_err(|_|anyhow::anyhow!("raster lock poisoned"))?;let storage=lock.as_ref().context("closed raster")?;self.backing.check(storage)?;storage.file().sync_all()?;
+        let lock=self.backing.storage.lock().map_err(|_|anyhow::anyhow!("raster lock poisoned"))?;let storage=lock.as_ref().context("closed raster")?;self.backing.check(storage)?;
         #[cfg(unix)]{use std::os::unix::fs::MetadataExt;let m=storage.file().metadata()?;*self.backing.sealed_stamp.lock().map_err(|_|anyhow::anyhow!("raster stamp poisoned"))?=Some((m.mtime(),m.mtime_nsec(),m.ctime(),m.ctime_nsec()));}
         self.sealed=true;Ok(RasterReader {backing:self.backing.clone()})
     }
@@ -94,6 +101,14 @@ impl SourceReader for RasterReader{
     fn descriptor(&self)->SourceDescriptor{self.backing.descriptor}
     fn read_window(&mut self,w:SourceWindow,out:&mut[u8])->Result<()>{ensure!(out.len()==byte_len(w,self.descriptor())?,"typed read layout differs");let bpp=bytes_per_pixel(self.descriptor())?;let row=usize::try_from(u64::from(w.extent.width)*bpp)?;
         let mut lock=self.backing.storage.lock().map_err(|_|anyhow::anyhow!("raster lock poisoned"))?;let storage=lock.as_mut().context("closed raster")?;self.backing.check(storage)?;
-        for(y,b)in out.chunks_exact_mut(row).enumerate(){let file=storage.file_mut();file.seek(SeekFrom::Start(((u64::from(w.origin[1])+y as u64)*u64::from(self.descriptor().extent.width)+u64::from(w.origin[0]))*bpp))?;file.read_exact(b)?;}self.backing.check(storage)
+        let full_w=self.descriptor().extent.width;
+        let file=storage.file_mut();
+        if w.origin[0]==0 && w.extent.width==full_w {
+            file.seek(SeekFrom::Start(u64::from(w.origin[1])*u64::from(full_w)*bpp))?;
+            file.read_exact(out)?;
+        } else {
+            for(y,b)in out.chunks_exact_mut(row).enumerate(){file.seek(SeekFrom::Start(((u64::from(w.origin[1])+y as u64)*u64::from(full_w)+u64::from(w.origin[0]))*bpp))?;file.read_exact(b)?;}
+        }
+        self.backing.check(storage)
     }
 }

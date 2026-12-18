@@ -155,11 +155,29 @@ pub fn classify_passersby(
             .filter(|s| (s.subject_score - top_score).abs() < 1e-4)
             .map(|s| s.area_ratio)
             .fold(0.0f32, f32::max);
+        let top_depth = scored
+            .iter()
+            .filter(|s| (s.subject_score - top_score).abs() < 1e-4)
+            .map(|s| s.depth_score)
+            .fold(0.0f32, f32::max);
+        let top_sharp = scored
+            .iter()
+            .filter(|s| (s.subject_score - top_score).abs() < 1e-4)
+            .map(|s| s.sharpness_score)
+            .fold(0.0f32, f32::max);
+        let multi_group = scored.len() >= 3 && depth.is_some();
 
         for s in &mut scored {
-            // Keep main hero subject + co-subjects (e.g., couples/friends at similar depth & size)
-            let is_hero = s.subject_score >= top_score * 0.72 && s.area_ratio >= top_area * 0.35;
-            s.is_passerby = !is_hero;
+            // Keep main hero subject + co-subjects (e.g., couples/friends at similar depth & size).
+            // For group portraits (>= 3 people with depth), also protect peers standing on the
+            // same foreground depth plane and focus plane so side/back-row companions aren't flagged.
+            let is_primary =
+                s.subject_score >= top_score * 0.72 && s.area_ratio >= top_area * 0.35;
+            let is_same_plane_companion = multi_group
+                && s.depth_score >= top_depth * 0.84
+                && s.sharpness_score >= top_sharp * 0.72
+                && s.area_ratio >= top_area * 0.22;
+            s.is_passerby = !(is_primary || is_same_plane_companion);
         }
     }
 
@@ -181,7 +199,16 @@ pub fn combine_passerby_masks(
 ) -> GrayImage {
     let mut combined = GrayImage::new(width, height);
     for (m, bbox) in passerby_masks {
-        let (mw, mh) = m.dimensions();
+        let aligned: std::borrow::Cow<'_, GrayImage> = if m.dimensions() == (width, height) {
+            std::borrow::Cow::Borrowed(m)
+        } else {
+            std::borrow::Cow::Owned(image::imageops::resize(
+                m,
+                width,
+                height,
+                image::imageops::FilterType::Nearest,
+            ))
+        };
         let shadow_extra_y = (((bbox[3] - bbox[1]) * height as f32) * 0.06)
             .round()
             .clamp(4.0, 28.0) as u32;
@@ -189,9 +216,9 @@ pub fn combine_passerby_masks(
             .round()
             .clamp(3.0, 14.0) as u32;
         let foot_start = ((bbox[1] + (bbox[3] - bbox[1]) * 0.85) * height as f32) as u32;
-        for y in 0..height.min(mh) {
-            for x in 0..width.min(mw) {
-                if m.get_pixel(x, y)[0] > 127 {
+        for y in 0..height {
+            for x in 0..width {
+                if aligned.get_pixel(x, y)[0] > 127 {
                     combined.put_pixel(x, y, image::Luma([255]));
                     // Extend downward and slightly sideways along feet/ground contact for cast shadows
                     if y >= foot_start {
@@ -210,10 +237,19 @@ pub fn combine_passerby_masks(
     }
     // Strictly subtract protected main-subject masks (with a 2px safety margin)
     for pm in protected_masks {
-        let (pw, ph) = pm.dimensions();
-        for y in 0..height.min(ph) {
-            for x in 0..width.min(pw) {
-                if pm.get_pixel(x, y)[0] > 127 {
+        let aligned: std::borrow::Cow<'_, GrayImage> = if pm.dimensions() == (width, height) {
+            std::borrow::Cow::Borrowed(pm)
+        } else {
+            std::borrow::Cow::Owned(image::imageops::resize(
+                pm,
+                width,
+                height,
+                image::imageops::FilterType::Nearest,
+            ))
+        };
+        for y in 0..height {
+            for x in 0..width {
+                if aligned.get_pixel(x, y)[0] > 127 {
                     let y0 = y.saturating_sub(2);
                     let y1 = (y + 2).min(height - 1);
                     let x0 = x.saturating_sub(2);

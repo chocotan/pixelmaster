@@ -8,7 +8,33 @@ use pm_gpu_engine::export::{product_renderer::{execute_to_raster, ExportProductR
     portrait_checkpoint::CheckpointMemory, ExportFormat, ExportJob, ExportReport, OutputContract,
     SourceDescriptor, SourceReader, SourceWindow};
 use pm_render_contract::{ElementType, RenderExtent};
-use std::{cell::RefCell, io::{Seek, Write}, path::Path};
+use std::{cell::RefCell, io::{BufWriter, Seek, Write}, path::Path};
+
+const ENCODE_IO_BUF_BYTES: usize = 256 * 1024;
+const ENCODE_STRIP_BUDGET: usize = 256 * 1024;
+
+const CRC32_TABLE: [u32; 256] = {
+    let mut table = [0u32; 256];
+    let mut i = 0usize;
+    while i < 256 {
+        let mut crc = i as u32;
+        let mut j = 0;
+        while j < 8 {
+            crc = if (crc & 1) != 0 { (crc >> 1) ^ 0xedb8_8320 } else { crc >> 1 };
+            j += 1;
+        }
+        table[i] = crc;
+        i += 1;
+    }
+    table
+};
+
+fn crc32_update(mut crc: u32, bytes: &[u8]) -> u32 {
+    for &b in bytes {
+        crc = (crc >> 8) ^ CRC32_TABLE[((crc ^ u32::from(b)) & 0xff) as usize];
+    }
+    crc
+}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum BoundedFileFormat { OpenExr, Jpeg { quality: u8 }, Png, Tiff }
@@ -217,13 +243,15 @@ fn encode_exr(pixels: &mut RasterReader, output: OutputContract, file: &mut Priv
     header.own_attributes.other.insert(Text::from("pixelmasterPeakLinear"), AttributeValue::F32(color.peak_linear));
     header.own_attributes.other.insert(Text::from("pixelmasterTransfer"), AttributeValue::Text(Text::from("linear")));
     let row_bytes = d.extent.width as usize * 16;
+    let io_buf = ((d.extent.pixels() * 16 + 4096) as usize).min(ENCODE_IO_BUF_BYTES);
     // Input row + planar EXR block + the crate's lossless debug/check scratch + offset tables.
     let _host = Reservation::new(pixels.ledger().clone(), CheckpointMemory {
-        host_bytes: row_bytes as u64 * 5 + u64::from(d.extent.height)*32 + 65536, ..Default::default()
+        host_bytes: row_bytes as u64 * 5 + u64::from(d.extent.height)*32 + io_buf as u64 + 65536, ..Default::default()
     })?;
     let mut input = vec![0;row_bytes];
     let mut failure = None;
-    block::write(file, std::iter::once(header).collect(), true, |meta, writer| {
+    let mut buffered = BufWriter::with_capacity(io_buf, &mut *file);
+    block::write(&mut buffered, std::iter::once(header).collect(), true, |meta, writer| {
         for (index, at) in block::enumerate_ordered_header_block_indices(&meta.headers) {
             let result = (|| -> Result<_> {
                 guard()?; pixels.verify()?;
@@ -249,85 +277,215 @@ fn encode_exr(pixels: &mut RasterReader, output: OutputContract, file: &mut Priv
         }
         Ok(())
     }).map_err(|e| failure.take().unwrap_or_else(|| e.into()))?;
+    buffered.flush()?;
     Ok(())
 }
-struct JpegRows<'a> { pixels: RefCell<&'a mut RasterReader>, row: RefCell<Vec<u8>>,
-    error: RefCell<Option<anyhow::Error>>, guard: RefCell<&'a mut dyn FnMut() -> Result<()>>, width: u16, height: u16 }
+struct JpegRows<'a> {
+    pixels: RefCell<&'a mut RasterReader>,
+    strip: RefCell<Vec<u8>>,
+    strip_start: RefCell<u32>,
+    strip_len: RefCell<u32>,
+    strip_cap_rows: u32,
+    error: RefCell<Option<anyhow::Error>>,
+    guard: RefCell<&'a mut dyn FnMut() -> Result<()>>,
+    width: u16,
+    height: u16,
+}
 impl jpeg_encoder::ImageBuffer for &JpegRows<'_> {
     fn get_jpeg_color_type(&self) -> jpeg_encoder::JpegColorType { jpeg_encoder::JpegColorType::Ycbcr }
     fn width(&self) -> u16 { self.width }
     fn height(&self) -> u16 { self.height }
     fn fill_buffers(&self, y: u16, buffers: &mut [Vec<u8>;4]) {
-        let mut input = self.row.borrow_mut();
-        if self.error.borrow().is_none() {
-            let result = (|| { (self.guard.borrow_mut())()?; row(&mut self.pixels.borrow_mut(), u32::from(y), &mut input) })();
-            if let Err(e) = result { *self.error.borrow_mut() = Some(e); input.fill(0); }
+        let row_bytes = usize::from(self.width) * 4;
+        let y_u32 = u32::from(y);
+        let mut strip = self.strip.borrow_mut();
+        let mut start = self.strip_start.borrow_mut();
+        let mut len = self.strip_len.borrow_mut();
+        if self.error.borrow().is_none() && (y_u32 < *start || y_u32 >= *start + *len) {
+            let remaining = u32::from(self.height).saturating_sub(y_u32);
+            let rows = self.strip_cap_rows.min(remaining).max(1);
+            let needed = rows as usize * row_bytes;
+            strip.resize(needed, 0);
+            let result = (|| {
+                (self.guard.borrow_mut())()?;
+                self.pixels.borrow_mut().read_window(
+                    SourceWindow { origin: [0, y_u32], extent: RenderExtent { width: u32::from(self.width), height: rows } },
+                    &mut strip[..needed],
+                )
+            })();
+            match result {
+                Ok(()) => { *start = y_u32; *len = rows; }
+                Err(e) => { *self.error.borrow_mut() = Some(e); *start = y_u32; *len = rows; strip[..needed].fill(0); }
+            }
         }
-        for rgba in input.chunks_exact(4) {
-            let (y,cb,cr) = jpeg_encoder::rgb_to_ycbcr(rgba[0],rgba[1],rgba[2]);
-            buffers[0].push(y); buffers[1].push(cb); buffers[2].push(cr);
+        let local_row = y_u32.saturating_sub(*start) as usize;
+        let off = local_row * row_bytes;
+        let slice = strip.get(off..off + row_bytes).unwrap_or(&[]);
+        buffers[0].reserve(usize::from(self.width));
+        buffers[1].reserve(usize::from(self.width));
+        buffers[2].reserve(usize::from(self.width));
+        for rgba in slice.chunks_exact(4) {
+            let (yy, cb, cr) = jpeg_encoder::rgb_to_ycbcr(rgba[0], rgba[1], rgba[2]);
+            buffers[0].push(yy); buffers[1].push(cb); buffers[2].push(cr);
         }
     }
 }
 fn encode_jpeg(pixels: &mut RasterReader, file: &mut PrivateOutput, quality: u8,
     guard: &mut dyn FnMut() -> Result<()>) -> Result<()> {
     let d = pixels.descriptor();
+    let row_bytes = d.extent.width as usize * 4;
+    let strip_cap_rows = (ENCODE_STRIP_BUDGET / row_bytes.max(1)).clamp(1, 64) as u32;
     let _host = Reservation::new(pixels.ledger().clone(), CheckpointMemory {
         host_bytes: u64::from(d.extent.width)*128 + 1024*1024, ..Default::default()
     })?;
-    let image = JpegRows { pixels: RefCell::new(pixels), row: RefCell::new(vec![0;d.extent.width as usize*4]),
-        error: RefCell::new(None), guard: RefCell::new(guard), width: d.extent.width.try_into()?, height: d.extent.height.try_into()? };
-    let mut encoder = jpeg_encoder::Encoder::new(file,quality);
+    let image = JpegRows {
+        pixels: RefCell::new(pixels),
+        strip: RefCell::new(Vec::with_capacity(strip_cap_rows as usize * row_bytes)),
+        strip_start: RefCell::new(0),
+        strip_len: RefCell::new(0),
+        strip_cap_rows,
+        error: RefCell::new(None),
+        guard: RefCell::new(guard),
+        width: d.extent.width.try_into()?,
+        height: d.extent.height.try_into()?,
+    };
+    let mut buffered = BufWriter::with_capacity(ENCODE_IO_BUF_BYTES, &mut *file);
+    let mut encoder = jpeg_encoder::Encoder::new(&mut buffered, quality);
     // The installed crate's baseline interleaved path retains MCU rows; progressive/optimized paths retain a frame.
     encoder.set_optimized_huffman_tables(false); encoder.set_progressive(false);
     let result = encoder.encode_image(&image);
     if let Some(e) = image.error.borrow_mut().take() { return Err(e); }
-    result?; Ok(())
+    result?;
+    buffered.flush()?;
+    Ok(())
 }
 // The installed image PNG/TIFF facades accept only whole slices. These lossless baseline
-// serializations use seek/row blocks and std IO, avoiding a new dependency or an image-sized buffer.
-fn png_chunk(file: &mut PrivateOutput, tag: &[u8;4], bytes: &[u8]) -> Result<()> {
-    file.write_all(&(bytes.len() as u32).to_be_bytes())?; file.write_all(tag)?; file.write_all(bytes)?;
-    let mut crc = !0u32;
-    for &byte in tag.iter().chain(bytes) { crc ^= u32::from(byte); for _ in 0..8 { crc = (crc>>1) ^ (0xedb88320 & 0u32.wrapping_sub(crc&1)); } }
-    file.write_all(&(!crc).to_be_bytes())?; Ok(())
+// serializations use buffered strip IO and table-driven CRC32, avoiding a new dependency or image-sized buffer.
+fn png_chunk<W: Write>(out: &mut W, tag: &[u8;4], bytes: &[u8]) -> Result<()> {
+    out.write_all(&(bytes.len() as u32).to_be_bytes())?;
+    out.write_all(tag)?;
+    out.write_all(bytes)?;
+    let crc = !crc32_update(crc32_update(!0u32, tag), bytes);
+    out.write_all(&crc.to_be_bytes())?;
+    Ok(())
 }
 fn encode_png(pixels: &mut RasterReader, file: &mut PrivateOutput, guard: &mut dyn FnMut() -> Result<()>) -> Result<()> {
-    let d = pixels.descriptor(); let row_bytes = d.extent.width as usize*4;
-    let _host = Reservation::new(pixels.ledger().clone(), CheckpointMemory { host_bytes: row_bytes as u64*3+65536, ..Default::default() })?;
-    file.write_all(b"\x89PNG\r\n\x1a\n")?;
-    let mut ihdr = [0;13]; ihdr[..4].copy_from_slice(&d.extent.width.to_be_bytes()); ihdr[4..8].copy_from_slice(&d.extent.height.to_be_bytes());
-    ihdr[8] = 8; ihdr[9] = 6; png_chunk(file,b"IHDR",&ihdr)?; png_chunk(file,b"sRGB",&[0])?;
-    png_chunk(file,b"IDAT",&[0x78,0x01])?;
-    let mut input = vec![0;row_bytes+1]; let (mut a,mut b) = (1u32,0u32);
-    for y in 0..d.extent.height {
-        guard()?; row(pixels,y,&mut input[1..])?;
-        for &byte in &input { a = (a+u32::from(byte))%65521; b = (b+a)%65521; }
-        let count = input.len().div_ceil(65535);
-        for (index, part) in input.chunks(65535).enumerate() {
-            let last = y+1 == d.extent.height && index+1 == count;
-            let n = part.len() as u16; let mut block = Vec::with_capacity(part.len()+5);
-            block.push(u8::from(last)); block.extend_from_slice(&n.to_le_bytes()); block.extend_from_slice(&(!n).to_le_bytes()); block.extend_from_slice(part);
-            png_chunk(file,b"IDAT",&block)?;
+    let d = pixels.descriptor();
+    let row_bytes = d.extent.width as usize * 4;
+    let strip_rows = (ENCODE_STRIP_BUDGET / row_bytes.max(1)).clamp(1, 64).min(d.extent.height as usize).max(1) as u32;
+    let strip_bytes = strip_rows as usize * row_bytes;
+    let io_buf = ((d.extent.pixels() * 4 + 4096) as usize).min(ENCODE_IO_BUF_BYTES);
+    let _host = Reservation::new(pixels.ledger().clone(), CheckpointMemory {
+        host_bytes: strip_bytes as u64 + row_bytes as u64 + io_buf as u64 + 131_072,
+        ..Default::default()
+    })?;
+    let mut out = BufWriter::with_capacity(io_buf, &mut *file);
+    out.write_all(b"\x89PNG\r\n\x1a\n")?;
+    let mut ihdr = [0; 13];
+    ihdr[..4].copy_from_slice(&d.extent.width.to_be_bytes());
+    ihdr[4..8].copy_from_slice(&d.extent.height.to_be_bytes());
+    ihdr[8] = 8; ihdr[9] = 6;
+    png_chunk(&mut out, b"IHDR", &ihdr)?;
+    png_chunk(&mut out, b"sRGB", &[0])?;
+    png_chunk(&mut out, b"IDAT", &[0x78, 0x01])?;
+    let mut strip = vec![0u8; strip_bytes];
+    let mut pending = Vec::with_capacity(65535 + 5);
+    let (mut a, mut b) = (1u32, 0u32);
+    let mut flush_block = |data: &mut Vec<u8>, last: bool| -> Result<()> {
+        if data.is_empty() && !last {
+            return Ok(());
         }
+        let n = data.len() as u16;
+        let mut block = Vec::with_capacity(data.len() + 5);
+        block.push(u8::from(last));
+        block.extend_from_slice(&n.to_le_bytes());
+        block.extend_from_slice(&(!n).to_le_bytes());
+        block.extend_from_slice(data);
+        data.clear();
+        png_chunk(&mut out, b"IDAT", &block)
+    };
+    let mut y = 0u32;
+    while y < d.extent.height {
+        guard()?;
+        let rows = strip_rows.min(d.extent.height - y);
+        let len = rows as usize * row_bytes;
+        pixels.read_window(
+            SourceWindow { origin: [0, y], extent: RenderExtent { width: d.extent.width, height: rows } },
+            &mut strip[..len],
+        )?;
+        for r in 0..rows as usize {
+            let line = &strip[r * row_bytes..(r + 1) * row_bytes];
+            // Update Adler-32 in 5552-byte chunks to avoid per-byte modulo division.
+            // Leading filter byte is 0x00: a += 0, b += a.
+            b = (b + a) % 65521;
+            for chunk in line.chunks(5552) {
+                for &byte in chunk {
+                    a += u32::from(byte);
+                    b += a;
+                }
+                a %= 65521;
+                b %= 65521;
+            }
+            if pending.len() + 1 > 65535 {
+                flush_block(&mut pending, false)?;
+            }
+            pending.push(0u8);
+            let mut slice = line;
+            while !slice.is_empty() {
+                let space = 65535 - pending.len();
+                if space == 0 {
+                    flush_block(&mut pending, false)?;
+                    continue;
+                }
+                let take = space.min(slice.len());
+                pending.extend_from_slice(&slice[..take]);
+                slice = &slice[take..];
+            }
+        }
+        y += rows;
     }
-    png_chunk(file,b"IDAT",&((b<<16)|a).to_be_bytes())?; png_chunk(file,b"IEND",&[])?; Ok(())
+    flush_block(&mut pending, true)?;
+    png_chunk(&mut out, b"IDAT", &((b << 16) | a).to_be_bytes())?;
+    png_chunk(&mut out, b"IEND", &[])?;
+    out.flush()?;
+    Ok(())
 }
 fn encode_tiff(pixels: &mut RasterReader, file: &mut PrivateOutput, guard: &mut dyn FnMut() -> Result<()>) -> Result<()> {
-    let d = pixels.descriptor(); let row_bytes = d.extent.width as usize*4;
-    let _host = Reservation::new(pixels.ledger().clone(), CheckpointMemory { host_bytes: row_bytes as u64+65536, ..Default::default() })?;
-    // Baseline LE TIFF, a single uncompressed strip emitted row by row, straight RGBA8.
+    let d = pixels.descriptor();
+    let row_bytes = d.extent.width as usize * 4;
+    let strip_rows = (ENCODE_STRIP_BUDGET / row_bytes.max(1)).clamp(1, 64).min(d.extent.height as usize).max(1) as u32;
+    let strip_bytes = strip_rows as usize * row_bytes;
+    let io_buf = ((d.extent.pixels() * 4 + 4096) as usize).min(ENCODE_IO_BUF_BYTES);
+    let _host = Reservation::new(pixels.ledger().clone(), CheckpointMemory {
+        host_bytes: strip_bytes as u64 + io_buf as u64 + 65536,
+        ..Default::default()
+    })?;
+    // Baseline LE TIFF, a single uncompressed strip emitted in bounded strips, straight RGBA8.
     const TAGS: u16 = 12;
     let extra = 8+2+u32::from(TAGS)*12+4; let start = extra+8;
-    file.write_all(b"II\x2a\0")?; file.write_all(&8u32.to_le_bytes())?; file.write_all(&TAGS.to_le_bytes())?;
+    let mut out = BufWriter::with_capacity(io_buf, &mut *file);
+    out.write_all(b"II\x2a\0")?; out.write_all(&8u32.to_le_bytes())?; out.write_all(&TAGS.to_le_bytes())?;
     let tags = [(256,4,1,d.extent.width),(257,4,1,d.extent.height),(258,3,4,extra),(259,3,1,1),
         (262,3,1,2),(273,4,1,start),(274,3,1,1),(277,3,1,4),(278,4,1,d.extent.height),
         (279,4,1,(d.extent.pixels()*4).try_into()?),(284,3,1,1),(338,3,1,2)];
-    for (tag,kind,count,value) in tags { file.write_all(&(tag as u16).to_le_bytes())?; file.write_all(&(kind as u16).to_le_bytes())?;
-        file.write_all(&(count as u32).to_le_bytes())?; file.write_all(&value.to_le_bytes())?; }
-    file.write_all(&0u32.to_le_bytes())?; for _ in 0..4 { file.write_all(&8u16.to_le_bytes())?; }
-    ensure!(file.stream_position()? == u64::from(start), "TIFF header layout mismatch");
-    let mut input = vec![0;row_bytes];
-    for y in 0..d.extent.height { guard()?; row(pixels,y,&mut input)?; file.write_all(&input)?; }
+    for (tag,kind,count,value) in tags { out.write_all(&(tag as u16).to_le_bytes())?; out.write_all(&(kind as u16).to_le_bytes())?;
+        out.write_all(&(count as u32).to_le_bytes())?; out.write_all(&value.to_le_bytes())?; }
+    out.write_all(&0u32.to_le_bytes())?; for _ in 0..4 { out.write_all(&8u16.to_le_bytes())?; }
+    out.flush()?;
+    ensure!(out.get_mut().stream_position()? == u64::from(start), "TIFF header layout mismatch");
+    let mut strip = vec![0u8; strip_bytes];
+    let mut y = 0u32;
+    while y < d.extent.height {
+        guard()?;
+        let rows = strip_rows.min(d.extent.height - y);
+        let len = rows as usize * row_bytes;
+        pixels.read_window(
+            SourceWindow { origin: [0, y], extent: RenderExtent { width: d.extent.width, height: rows } },
+            &mut strip[..len],
+        )?;
+        out.write_all(&strip[..len])?;
+        y += rows;
+    }
+    out.flush()?;
     Ok(())
 }

@@ -74,7 +74,14 @@ pub use types::*;
 
 pub use operation::{CancellationToken, OperationStamp, SdkCancellation};
 pub use session_state::AnalysisRevisions;
+pub use ai_remove::{
+    AiRemoveEngine, AiRemoveOutcome, AiRemoveRequest, AiRemoveResult, AiRemoveRgbKey,
+    AiRemoveWorker, MaskTarget, MaskTarget as AiRemoveMaskTarget, PreparedAiRemove,
+    SubjectProtectMode, SubjectProtectMode as AiRemoveProtectMode,
+};
 pub use pm_ai::model_paths::ModelCatalogSnapshot;
+pub use pm_ai::passerby::ScoredPerson;
+pub use pm_ai::sam2::Sam2Point;
 pub use pm_ai::warp::{BodyFeatureSupport, BodySupportReport, BodySupportStatus};
 
 #[derive(Debug, Clone, serde::Serialize)]

@@ -2,7 +2,10 @@ use super::*;
 
 impl Desktop {
     pub(super) fn activate_tool(&mut self, tool: Tool) {
-        if self.editor.tool_pending || self.editor.activity.is_composing() {
+        if self.editor.is_modal_busy() || self.editor.activity.is_composing() {
+            return;
+        }
+        if !self.finish_ai_remove(true) {
             return;
         }
         self.commit(None);

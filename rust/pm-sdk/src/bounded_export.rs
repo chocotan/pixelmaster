@@ -143,9 +143,9 @@ impl Session {
             "exr" => native::ExportFileFormat::OpenExr,
             other => bail!("unsupported export format: {other}"),
         };
-        let compose = format != native::ExportFileFormat::OpenExr
-            && (retouch::enabled_with_dir(params, self.config.retouch_models_dir.as_deref())
-                || overlays::has_active_overlays(params) || self.tools.is_active());
+        // All SDR exports share the single-pass 512px GPU tile producer (`export_sdr_file`),
+        // avoiding multi-stage F32 disk spooling reserved for native Float OpenEXR HDR output.
+        let compose = format != native::ExportFileFormat::OpenExr;
         // Unload any idle RawNIND ORT session before bounded export so its real CUDA VRAM and
         // external reservation on the ONE 384 MiB pool are freed (export only reads sealed spools).
         self.sync.raw_owned.unload_idle_model_for_export();
@@ -215,7 +215,7 @@ impl Session {
                 let mut last_err = None;
                 let mut out = None;
                 let gpu = session.borrow().cache_hub.gpu_coordinator();
-                for tile_edge in [256u32, 128, 64] {
+                for tile_edge in [512u32, 256, 128, 64] {
                     current.check()?;
                     let slices = NativeSlices {
                         current: &current, gpu: &gpu, slice: RefCell::new(None),

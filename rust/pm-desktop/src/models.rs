@@ -77,13 +77,123 @@ pub fn config(slot: PipelineCacheSlotKind) -> SdkConfig {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Availability {
     Available,
     Missing,
     Unreviewed(String),
 }
 
+impl Availability {
+    pub fn is_available(&self) -> bool {
+        matches!(self, Self::Available)
+    }
+}
+
 pub type BeautyAvailability = BTreeMap<&'static str, Availability>;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AiRemoveAvailability {
+    pub lama: Availability,
+    pub sam2: Availability,
+    pub depth: Availability,
+    pub pose: Availability,
+}
+
+impl AiRemoveAvailability {
+    pub fn deep_ready(&self) -> bool {
+        self.lama.is_available()
+    }
+
+    pub fn sam2_ready(&self) -> bool {
+        self.sam2.is_available()
+    }
+
+    pub fn passerby_ready(&self) -> bool {
+        self.pose.is_available() && self.sam2.is_available() && self.lama.is_available()
+    }
+
+    pub fn depth_ready(&self) -> bool {
+        self.depth.is_available()
+    }
+
+    pub fn summary_warning(&self) -> Option<String> {
+        let mut missing = Vec::new();
+        let mut unreviewed = Vec::new();
+        for (name, state) in [
+            ("LaMa 深度消除", &self.lama),
+            ("SAM 2 智能选物", &self.sam2),
+            ("YOLOv8n-Pose 行人检测", &self.pose),
+            ("Depth Anything 景深评分", &self.depth),
+        ] {
+            match state {
+                Availability::Available => {}
+                Availability::Missing => missing.push(name),
+                Availability::Unreviewed(reason) => unreviewed.push(format!("{name}（{reason}）")),
+            }
+        }
+        if missing.is_empty() && unreviewed.is_empty() {
+            return None;
+        }
+        let mut parts = Vec::new();
+        if !missing.is_empty() {
+            parts.push(format!("缺少模型：{}", missing.join("、")));
+        }
+        if !unreviewed.is_empty() {
+            parts.push(format!("校验未通过：{}", unreviewed.join("；")));
+        }
+        if self.deep_ready() && self.sam2_ready() && self.pose.is_available() && !self.depth_ready()
+        {
+            parts.push("AI 祛路人将自动降级为位置与尺寸评分".into());
+        } else {
+            parts.push("请运行 scripts/fetch-release-models.py 或检查 PM_MODELS 目录；快速画笔消除仍可用".into());
+        }
+        Some(parts.join("。"))
+    }
+}
+
+fn probe_runtime_model(
+    catalog: &Result<ModelCatalogSnapshot>,
+    dir: Option<&Path>,
+    key: &str,
+) -> Availability {
+    match (catalog, dir) {
+        (_, None) => Availability::Missing,
+        (Err(error), _) => Availability::Unreviewed(format!("{error:#}")),
+        (Ok(snapshot), Some(dir)) => match snapshot.verified_runtime_path(dir, key) {
+            Ok(_) => Availability::Available,
+            Err(error) => {
+                if snapshot.runtime_path(dir, key).is_err() {
+                    Availability::Missing
+                } else {
+                    Availability::Unreviewed(format!("{error:#}"))
+                }
+            }
+        },
+    }
+}
+
+/// Probe AI Object & Passerby Removal pretrained models on a worker thread (never in egui paint).
+pub fn ai_remove_availability(dir: Option<&Path>) -> AiRemoveAvailability {
+    let catalog = ModelCatalogSnapshot::capture_runtime();
+    let lama = probe_runtime_model(&catalog, dir, "lama_inpaint");
+    let sam2_enc = probe_runtime_model(&catalog, dir, "sam2_encoder");
+    let sam2_dec = probe_runtime_model(&catalog, dir, "sam2_decoder");
+    let sam2 = match (sam2_enc, sam2_dec) {
+        (Availability::Available, Availability::Available) => Availability::Available,
+        (Availability::Missing, _) | (_, Availability::Missing) => Availability::Missing,
+        (Availability::Unreviewed(a), _) => Availability::Unreviewed(a),
+        (_, Availability::Unreviewed(b)) => Availability::Unreviewed(b),
+    };
+    let depth = probe_runtime_model(&catalog, dir, "depth_anything_v2");
+    let pose = probe_runtime_model(&catalog, dir, "yolov8n_pose");
+    AiRemoveAvailability {
+        lama,
+        sam2,
+        depth,
+        pose,
+    }
+}
 
 fn stage_capabilities() -> &'static BTreeMap<&'static str, RetouchStageCapability> {
     static CAPABILITIES: OnceLock<BTreeMap<&'static str, RetouchStageCapability>> = OnceLock::new();

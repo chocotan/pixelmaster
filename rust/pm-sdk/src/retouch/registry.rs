@@ -512,7 +512,7 @@ const STAGE_SPEC_LIST: &[StageSpec] = &[
         .with_warp_footprint(FOOTPRINT_MOUTH_CHEEK),
     roi_stage(S::Jw, P::Jw, D::BODY_SKIN, 512, 1.00, false, false)
         .with_warp_footprint(FOOTPRINT_JAW_BODY),
-    roi_stage(S::Sxb, P::Sxb, D::FACE_SKIN.union(D::BODY_SKIN), 512, 1.20, false, false)
+    roi_stage(S::Sxb, P::Sxb, D::FACE_SKIN.union(D::BODY_SKIN), 512, 1.00, false, false)
         .disable_gpu512(),
     roi_stage(S::Furu, P::Furu, D::BODY_SKIN, 256, 1.00, true, true),
     roi_stage(S::Wg, P::Wg, D::FACE_SKIN, 512, 1.00, false, false),

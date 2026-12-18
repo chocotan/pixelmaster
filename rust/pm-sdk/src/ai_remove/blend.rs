@@ -27,27 +27,27 @@ const PASSERBY_CORE_FILL_RGBA: [u8; 4] = [238, 43, 91, 135];
 const PASSERBY_CORE_BORDER_RGBA: [u8; 4] = [255, 105, 145, 240];
 
 impl AiRemoveRuntime {
-    pub(super) fn render_object_wysiwyg_overlay(
+    pub(super) fn render_object_wysiwyg_rgba(
         &self,
         w: u32,
         h: u32,
         dilate_px: u32,
         protect_mask: Option<&GrayImage>,
-    ) -> Result<Option<String>> {
+    ) -> Option<RgbaImage> {
         let Some(core) = self.last_object_mask.as_ref() else {
             if let Some(pm) = protect_mask {
                 if mask_has_active_pixels(pm) {
-                    return Ok(Some(mask_to_overlay_data_url(
+                    return Some(mask_to_overlay_rgba(
                         pm,
                         PROTECT_ONLY_FILL_RGBA,
                         PROTECT_ONLY_BORDER_RGBA,
-                    )?));
+                    ));
                 }
             }
-            return Ok(None);
+            return None;
         };
         if !mask_has_active_pixels(core) {
-            return Ok(None);
+            return None;
         }
 
         let (ow, oh, scale) = overlay_scaled_dimensions(w, h);
@@ -97,7 +97,46 @@ impl AiRemoveRuntime {
                 }
             }
         }
-        Ok(Some(encode_rgba_png_data_url(&rgba)?))
+        Some(rgba)
+    }
+
+    pub(super) fn render_object_wysiwyg_overlay(
+        &self,
+        w: u32,
+        h: u32,
+        dilate_px: u32,
+        protect_mask: Option<&GrayImage>,
+    ) -> Result<Option<String>> {
+        self.render_object_wysiwyg_rgba(w, h, dilate_px, protect_mask)
+            .map(|rgba| encode_rgba_png_data_url(&rgba))
+            .transpose()
+    }
+
+    /// Re-render passerby highlight overlay as raw RGBA (zero Base64/PNG overhead for native UI).
+    pub(super) fn render_passerby_overlay_rgba(
+        &self,
+        width: u32,
+        height: u32,
+        selected_ids: &[usize],
+        dilate_px: u32,
+    ) -> Option<RgbaImage> {
+        let has_add = self
+            .passerby_custom_add
+            .as_ref()
+            .map(mask_has_active_pixels)
+            .unwrap_or(false);
+        if self.last_passersby.is_empty() && !has_add {
+            return None;
+        }
+        Some(passersby_overlay_rgba(
+            width,
+            height,
+            &self.last_passersby,
+            Some(selected_ids),
+            self.passerby_custom_add.as_ref(),
+            self.passerby_custom_sub.as_ref(),
+            dilate_px,
+        ))
     }
 
     /// Re-render passerby highlight overlay (detected candidates + manual brush edits + WYSIWYG dilation).
@@ -108,23 +147,28 @@ impl AiRemoveRuntime {
         selected_ids: &[usize],
         dilate_px: u32,
     ) -> Result<Option<String>> {
-        let has_add = self
-            .passerby_custom_add
-            .as_ref()
-            .map(mask_has_active_pixels)
-            .unwrap_or(false);
-        if self.last_passersby.is_empty() && !has_add {
-            return Ok(None);
-        }
-        Ok(Some(passersby_overlay_data_url(
-            width,
-            height,
-            &self.last_passersby,
-            Some(selected_ids),
-            self.passerby_custom_add.as_ref(),
-            self.passerby_custom_sub.as_ref(),
-            dilate_px,
-        )?))
+        self.render_passerby_overlay_rgba(width, height, selected_ids, dilate_px)
+            .map(|rgba| encode_rgba_png_data_url(&rgba))
+            .transpose()
+    }
+}
+
+/// Apply optional active manual Liquify warp to an overlay image so it aligns pixel-for-pixel
+/// with the liquified display canvas.
+pub(crate) fn overlay_rgba_to_frame(
+    rgba: RgbaImage,
+    liquify: Option<&crate::liquify::LiquifyState>,
+) -> crate::OverlayFrame {
+    let (width, height) = rgba.dimensions();
+    let raw = rgba.into_raw();
+    let pixels = match liquify.filter(|l| l.is_active()) {
+        Some(l) => l.warp_rgba_full(&raw, width, height, false),
+        None => raw,
+    };
+    crate::OverlayFrame {
+        width,
+        height,
+        rgba: pixels,
     }
 }
 
@@ -140,9 +184,7 @@ fn is_mask_border(img: &GrayImage, x: u32, y: u32, w: u32, h: u32) -> bool {
         || img.get_pixel(x, y + 1)[0] <= MASK_BINARY_THRESHOLD
 }
 
-/// Convert a binary mask into a compact (max 768px) translucent RGBA overlay PNG data URL
-/// with a crisp 2px outline for snappy React canvas rendering.
-fn mask_to_overlay_data_url(mask: &GrayImage, fill: [u8; 4], border: [u8; 4]) -> Result<String> {
+fn mask_to_overlay_rgba(mask: &GrayImage, fill: [u8; 4], border: [u8; 4]) -> RgbaImage {
     let (mw, mh) = mask.dimensions();
     let (ow, oh, _) = overlay_scaled_dimensions(mw, mh);
     let small = resize_mask_nearest(mask, ow, oh);
@@ -156,10 +198,10 @@ fn mask_to_overlay_data_url(mask: &GrayImage, fill: [u8; 4], border: [u8; 4]) ->
             rgba.put_pixel(x, y, image::Rgba(if is_edge { border } else { fill }));
         }
     }
-    encode_rgba_png_data_url(&rgba)
+    rgba
 }
 
-pub(super) fn passersby_overlay_data_url(
+pub(super) fn passersby_overlay_rgba(
     w: u32,
     h: u32,
     items: &[(ScoredPerson, GrayImage)],
@@ -167,7 +209,7 @@ pub(super) fn passersby_overlay_data_url(
     custom_add: Option<&GrayImage>,
     custom_sub: Option<&GrayImage>,
     dilate_px: u32,
-) -> Result<String> {
+) -> RgbaImage {
     let (ow, oh, scale) = overlay_scaled_dimensions(w, h);
     let mut rgba = RgbaImage::new(ow, oh);
 
@@ -271,6 +313,27 @@ pub(super) fn passersby_overlay_data_url(
         }
     }
 
+    rgba
+}
+
+pub(super) fn passersby_overlay_data_url(
+    w: u32,
+    h: u32,
+    items: &[(ScoredPerson, GrayImage)],
+    override_selected: Option<&[usize]>,
+    custom_add: Option<&GrayImage>,
+    custom_sub: Option<&GrayImage>,
+    dilate_px: u32,
+) -> Result<String> {
+    let rgba = passersby_overlay_rgba(
+        w,
+        h,
+        items,
+        override_selected,
+        custom_add,
+        custom_sub,
+        dilate_px,
+    );
     encode_rgba_png_data_url(&rgba)
 }
 

@@ -10,6 +10,7 @@ use std::collections::HashMap;
 pub(crate) struct Prepared<'a> {
     op: &'a RepairOp,
     rect: ViewportRect,
+    crop_ctx: Option<([u32; 2], pm_engine::crop::CropSettings)>,
     radius: f32,
     offset: [f32; 2],
     points: Vec<[f32; 2]>,
@@ -45,12 +46,12 @@ impl RepairState {
         let reads = self.region_reads(local, full);
         let mut prior = PriorTiles { base, tiles: HashMap::new() };
         for (i, op) in self.ops.iter().enumerate() {
-            let rect = op.bounds(full);
+            let rect = op.bounds(full, self.render_crop_ctx);
             let later = reads[i + 1..].as_flattened();
             let remote = later.iter().fold(ViewportRect::default(), |area, read| area.union(rect.intersect(*read)));
             if remote.is_empty() && rect.intersect(local).is_empty() { continue; }
             let mut source = Samples::new(&mut prior, host)?;
-            let prepared = Prepared::new(op, rect, &mut source, host.reserve(Prepared::bytes(op, rect))?)?;
+            let prepared = Prepared::new(op, rect, self.render_crop_ctx, &mut source, host.reserve(Prepared::bytes(op, rect))?)?;
             prepared.apply(&mut source, origin, frame)?;
             if remote.is_empty() { continue; }
             // Keep this stroke's input immutable, including when its source overlaps its own output.
@@ -79,7 +80,7 @@ impl RepairState {
         let tile_bytes = u64::from(size.width.min(512)) * u64::from(size.height.min(512)) * 4;
         let _tile = host.reserve(tile_bytes)?;
         for op in &self.ops[start..] {
-            let rect = op.bounds(full);
+            let rect = op.bounds(full, self.render_crop_ctx);
             if let RepairOp::Stroke(stroke) = op {
                 let reads = stroke.reads(rect, full);
                 // Destination blending stays ordered inside each tile. Only a global read of
@@ -93,7 +94,7 @@ impl RepairState {
                 Err(_) if !batch.is_empty() => break,
                 Err(error) => return Err(error),
             };
-            batch.push(Prepared::new(op, rect, samples, reservation)?);
+            batch.push(Prepared::new(op, rect, self.render_crop_ctx, samples, reservation)?);
         }
         Ok(batch)
     }
@@ -114,8 +115,14 @@ impl<'a> Prepared<'a> {
         bytes
     }
 
-    fn new(op: &'a RepairOp, rect: ViewportRect, samples: &mut Samples<'_>, reservation: RawHostReservation) -> Result<Self> {
-        let mut prepared = Self { op, rect, radius: 0., offset: [0.; 2], points: Vec::new(), correction: None, _host: reservation };
+    fn new(
+        op: &'a RepairOp,
+        rect: ViewportRect,
+        crop_ctx: Option<([u32; 2], pm_engine::crop::CropSettings)>,
+        samples: &mut Samples<'_>,
+        reservation: RawHostReservation,
+    ) -> Result<Self> {
+        let mut prepared = Self { op, rect, crop_ctx, radius: 0., offset: [0.; 2], points: Vec::new(), correction: None, _host: reservation };
         let full = samples.extent();
         let RepairOp::Stroke(stroke) = op else { return Ok(prepared); };
         if rect.width < 2 || rect.height < 2 { prepared.rect = ViewportRect::default(); return Ok(prepared); }
@@ -153,8 +160,12 @@ impl<'a> Prepared<'a> {
         let stroke = match self.op {
             RepairOp::AiPatches(patches) => {
                 let full = samples.extent();
-                for patch in patches { apply_ai_patch_region(&mut frame.rgba, frame.width, frame.height,
-                    origin[0], origin[1], full.width, full.height, patch); }
+                for patch in patches {
+                    apply_ai_patch_region_with_crop(
+                        &mut frame.rgba, frame.width, frame.height,
+                        origin[0], origin[1], full.width, full.height, patch, self.crop_ctx,
+                    );
+                }
                 return Ok(());
             }
             RepairOp::Stroke(stroke) => stroke,

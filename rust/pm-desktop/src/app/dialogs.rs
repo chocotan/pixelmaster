@@ -13,7 +13,9 @@ impl Desktop {
         }
     }
     pub(super) fn apply_preset(&mut self, preset: &EditPreset, reset: bool) {
-        if self.editor.tool_pending || self.photo().is_none() || self.editor.activity.is_composing()
+        if self.editor.is_modal_busy()
+            || self.photo().is_none()
+            || self.editor.activity.is_composing()
         {
             return;
         }
@@ -148,8 +150,9 @@ impl Desktop {
                         self.workspace.remove = None;
                     }
                     if ui
-                        .add_enabled(!self.editor.tool_pending, egui::Button::new("移除"))
+                        .add_enabled(!self.editor.is_modal_busy(), egui::Button::new("移除"))
                         .clicked()
+                        && self.finish_exclusive_activity(true)
                     {
                         self.commit(None);
                         let doc = self.doc.as_mut().unwrap();
@@ -220,7 +223,9 @@ impl Desktop {
                     }
                     if ui
                         .add_enabled(
-                            !targets.is_empty() && (global || curves) && !self.editor.tool_pending,
+                            !targets.is_empty()
+                                && (global || curves)
+                                && !self.editor.is_modal_busy(),
                             egui::Button::new("开始同步"),
                         )
                         .clicked()

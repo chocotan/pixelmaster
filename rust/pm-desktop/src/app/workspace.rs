@@ -48,6 +48,7 @@ impl Desktop {
             if let Err(err) = self.editor.tools.sync_photo(ctx, photo) {
                 self.error = Some(format!("无法恢复工具状态 · {err:#}"));
             }
+            self.editor.ai_remove.sync_photo(photo);
         }
         if let Some(bins) = self
             .display
@@ -119,6 +120,7 @@ impl Desktop {
 
     fn draw_canvas(&mut self, ctx: &egui::Context) {
         let mut action = None;
+        let mut ai_event = None;
         let mut open = None;
         let mut presets = false;
         egui::CentralPanel::default()
@@ -126,11 +128,13 @@ impl Desktop {
             .show(ctx, |ui| {
                 let viewport = ui.max_rect();
                 let manual = self.editor.activity.manual();
-                let controls = CanvasControls::new(viewport, manual.is_none());
+                let ai_removing = self.editor.activity.is_ai_removing();
+                let controls = CanvasControls::new(viewport, self.editor.activity.is_adjust());
                 let space = !ctx.wants_keyboard_input() && ctx.input(|i| i.key_down(Key::Space));
                 let local_pan = self.editor.adjustment == Adjustment::Local
                     && !self.editor.masks.captures_canvas_drag();
                 let allow_pan = (manual.is_none()
+                    && !ai_removing
                     && !self.editor.picking_color
                     && (self.editor.adjustment == Adjustment::Global || local_pan))
                     || self.editor.before
@@ -151,17 +155,19 @@ impl Desktop {
                 if let Some(tools) = controls.tools {
                     open = super::properties::tool_switch(ui, tools, None);
                 }
-                if button(
-                    ui,
-                    controls.presets,
-                    "",
-                    "预设    ···    ‹",
-                    "展开预设面板",
-                    Look::Float,
-                )
-                .clicked()
-                {
-                    presets = true;
+                if let Some(presets_rect) = controls.presets {
+                    if button(
+                        ui,
+                        presets_rect,
+                        "",
+                        "预设    ···    ‹",
+                        "展开预设面板",
+                        Look::Float,
+                    )
+                    .clicked()
+                    {
+                        presets = true;
+                    }
                 }
                 self.editor
                     .canvas
@@ -173,12 +179,27 @@ impl Desktop {
                     let over_controls = pointer.is_some_and(|p| controls.contains(p));
                     let busy = e.tool_pending || e.restore_tools;
                     let local_guides = manual.is_none()
+                        && !ai_removing
                         && e.adjustment == Adjustment::Local
                         && e.masks.handles_canvas()
                         && !space
                         && !e.before
                         && !e.canvas.original;
-                    if let Some(tool) = manual {
+                    if ai_removing {
+                        let hide_overlay = e.before || e.canvas.original || e.canvas.split;
+                        let allow_interact = !allow_pan
+                            && !panning
+                            && !e.canvas.split
+                            && e.failed.is_none()
+                            && !busy;
+                        ai_event = e.ai_remove.canvas(
+                            &response,
+                            &painter,
+                            rect,
+                            hide_overlay,
+                            allow_interact,
+                        );
+                    } else if let Some(tool) = manual {
                         // A captured stroke still needs its release when the pointer crosses
                         // a floating control. Only a press inside the image can start one.
                         if allow_pan || panning || e.canvas.split || e.failed.is_some() {
@@ -202,12 +223,20 @@ impl Desktop {
                             &mut self.error,
                         );
                     }
-                } else if manual.is_some() {
-                    self.editor.tools.cancel_stroke();
+                } else {
+                    if manual.is_some() {
+                        self.editor.tools.cancel_stroke();
+                    }
+                    if ai_removing {
+                        self.editor.ai_remove.cancel_gesture();
+                    }
                 }
             });
         if self.editor.gesture && !ctx.input(|i| i.pointer.primary_down()) {
             self.commit(None);
+        }
+        if let Some(ev) = ai_event {
+            self.handle_ai_remove_event(ctx, ev);
         }
         if let Some(tool) = open {
             self.activate_tool(tool);

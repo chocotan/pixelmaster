@@ -1,31 +1,45 @@
-//! Lazy ONNX session loading (SAM 2, LaMa, YOLOv8n-Pose, Depth Anything V2)
-//! and object / passerby segmentation & inpaint execution.
+//! Lazy ONNX session loading (SAM 2, LaMa, Depth Anything V2 + pooled YOLOv8n-Pose)
+//! and object / passerby segmentation & inpaint execution with cancellation and HD local ROI support.
 
 use std::path::Path;
+use std::sync::Arc;
 
 use anyhow::{Context, Result};
 use image::{GrayImage, RgbImage};
 use pm_ai::{
     depth::DepthEstimator,
-    inpaint::{fast_inpaint_adaptive, AdaptivePatch, InpaintEngine, InpaintOptions, LamaInpaint},
+    inpaint::{
+        dilate_disk_mask, fast_inpaint_adaptive_with_cancel, normalize_dilate_px, AdaptivePatch,
+        InpaintEngine, InpaintOptions, LamaInpaint,
+    },
     model_paths::ModelCatalogSnapshot,
-    passerby::classify_passersby,
+    passerby::{classify_passersby, ScoredPerson},
     pose::PoseEstimator,
     sam2::{Sam2Point, Sam2Segmenter},
     AIContext,
 };
 
 use crate::repair::AiInpaintPatch;
+use crate::runtime::analysis_models::SharedAnalysisModels;
 
 use super::blend::passersby_overlay_data_url;
-use super::crop::build_person_detections;
-use super::mask::mask_has_active_pixels;
+use super::crop::{
+    build_person_detections_from_norm_faces, project_faces_with_mapper, resize_mask_nearest,
+};
+use super::mask::{mask_has_active_pixels, supplement_detections_from_semantic_mask};
 use super::{AiRemoveRuntime, MaskTarget};
 
-const DEFAULT_DILATE_PX: u32 = 14;
-const MAX_PASSERBY_DETECTIONS: usize = 24;
-const PASSERBY_POSE_CONF_THRESHOLD: f32 = 0.30;
+pub(crate) const DEFAULT_DILATE_PX: u32 = 14;
+pub(crate) const MAX_PASSERBY_DETECTIONS: usize = 24;
+pub(crate) const PASSERBY_POSE_CONF_THRESHOLD: f32 = 0.30;
 const PASSERBY_SAM2_PROMPT_Y_RATIO: f32 = 0.42;
+const MAX_HD_ROIS_PER_ERASE: usize = 8;
+
+/// Pre-rendered high-resolution local ROI crop for an adaptive inpaint component.
+pub struct PreRenderedHdRoi {
+    pub rect_norm: [f32; 4],
+    pub rgb: RgbImage,
+}
 
 impl AiRemoveRuntime {
     fn ensure_sam2(&mut self, models_dir: &Path) -> Result<&mut Sam2Segmenter> {
@@ -34,7 +48,6 @@ impl AiRemoveRuntime {
         let dec = catalog.verified_runtime_binding(models_dir, "sam2_decoder")?;
         let key = (enc.artifact_digest, dec.artifact_digest);
         if self.sam2.is_none() || self.sam2_binding != Some(key) {
-            // Drop stale embeddings whenever the encoder/decoder catalog binding changes.
             self.sam2 = None;
             self.sam2_binding = None;
             self.sam2_emb = None;
@@ -47,20 +60,34 @@ impl AiRemoveRuntime {
         self.sam2.as_mut().context("SAM2 segmenter unavailable")
     }
 
-    fn ensure_lama<'a>(
-        slot: &'a mut Option<LamaInpaint>,
-        binding: &mut Option<[u8; 32]>,
-        models_dir: &Path,
-    ) -> Result<&'a mut LamaInpaint> {
+    fn ensure_depth(&mut self, models_dir: &Path) -> Result<Option<(&mut DepthEstimator, String)>> {
+        let catalog = ModelCatalogSnapshot::capture_runtime()?;
+        let Ok(binding) = catalog.verified_runtime_binding(models_dir, "depth_anything_v2") else {
+            return Ok(None);
+        };
+        if self.depth.is_none() || self.depth_binding != Some(binding.artifact_digest) {
+            self.depth = None;
+            self.depth_binding = None;
+            self.depth = Some(DepthEstimator::new(&binding.path.to_string_lossy())?);
+            self.depth_binding = Some(binding.artifact_digest);
+        }
+        let manifest_id = binding.manifest_id;
+        Ok(self.depth.as_mut().map(|d| (d, manifest_id)))
+    }
+
+    fn ensure_lama(&mut self, models_dir: &Path) -> Result<&mut LamaInpaint> {
+        // Stage-wise VRAM mutual exclusion: release Depth before loading heavy Big-LaMa.
+        self.depth = None;
+        self.depth_binding = None;
         let verified = ModelCatalogSnapshot::capture_runtime()?
             .verified_runtime_binding(models_dir, "lama_inpaint")?;
-        if slot.is_none() || *binding != Some(verified.artifact_digest) {
-            *slot = None;
-            *binding = None;
-            *slot = Some(LamaInpaint::new(&verified.path.to_string_lossy())?);
-            *binding = Some(verified.artifact_digest);
+        if self.lama.is_none() || self.lama_binding != Some(verified.artifact_digest) {
+            self.lama = None;
+            self.lama_binding = None;
+            self.lama = Some(LamaInpaint::new(&verified.path.to_string_lossy())?);
+            self.lama_binding = Some(verified.artifact_digest);
         }
-        slot.as_mut().context("LaMa inpaint unavailable")
+        self.lama.as_mut().context("LaMa inpaint unavailable")
     }
 
     fn ensure_embeddings(
@@ -72,13 +99,115 @@ impl AiRemoveRuntime {
     ) -> Result<()> {
         self.bind_photo(photo_path, repair_rev);
         self.ensure_sam2(models_dir)?;
-        if self.sam2_emb.is_some() {
+        if self.sam2_emb.as_ref().is_some_and(|e| {
+            e.source_width == rgb.width() && e.source_height == rgb.height()
+        }) {
             return Ok(());
         }
         let sam2 = self.sam2.as_mut().context("SAM2 segmenter unavailable")?;
         let emb = sam2.encode(rgb)?;
         self.sam2_emb = Some(emb);
         Ok(())
+    }
+
+    /// Compute normalized 2.5x context ROI rectangles for the currently active mask so the
+    /// caller can pre-render 1:1 HD crops (capped at 1024px) during short-lock preparation.
+    pub(crate) fn plan_hd_roi_rects(
+        &self,
+        target: MaskTarget,
+        w: u32,
+        h: u32,
+        selected_ids: &[usize],
+        dilate_px: u32,
+        protect_mask: Option<&GrayImage>,
+    ) -> Vec<[f32; 4]> {
+        let raw_mask = match target {
+            MaskTarget::Object => match self.last_object_mask.as_ref() {
+                Some(m) => resize_mask_nearest(m, w, h),
+                None => return Vec::new(),
+            },
+            MaskTarget::Passerby => self.compose_passerby_raw_mask(w, h, selected_ids),
+        };
+        let from_sam2 = match target {
+            MaskTarget::Object => self.object_mask_from_sam2,
+            MaskTarget::Passerby => !self.last_passersby.is_empty(),
+        };
+        let eff_dil = normalize_dilate_px(dilate_px, w, h, from_sam2);
+        let mut work = if eff_dil > 0 {
+            dilate_disk_mask(&raw_mask, eff_dil)
+        } else {
+            raw_mask
+        };
+        if let Some(pm) = protect_mask {
+            let aligned = resize_mask_nearest(pm, w, h);
+            let safe = dilate_disk_mask(&aligned, 2);
+            for y in 0..h {
+                for x in 0..w {
+                    if safe.get_pixel(x, y)[0] > 127 {
+                        work.put_pixel(x, y, image::Luma([0]));
+                    }
+                }
+            }
+        }
+        let boxes = coarse_mask_boxes(&work, 8);
+        let mut rects = Vec::new();
+        for [bx0, by0, bx1, by1] in boxes.into_iter().take(MAX_HD_ROIS_PER_ERASE) {
+            let bw = (bx1 - bx0).max(1);
+            let bh = (by1 - by0).max(1);
+            let ctx_w = ((bw as f32 * 2.5).round() as u32).max(320).min(w);
+            let ctx_h = ((bh as f32 * 2.5).round() as u32).max(320).min(h);
+            let ctx_w = ctx_w.max((ctx_h as f32 / 2.2) as u32).min(w);
+            let ctx_h = ctx_h.max((ctx_w as f32 / 2.2) as u32).min(h);
+            // Only worth rendering HD when the base ROI is smaller than the 1024px HD ceiling.
+            if ctx_w.max(ctx_h) >= 960 {
+                continue;
+            }
+            let cx = (bx0 + bx1) / 2;
+            let cy = (by0 + by1) / 2;
+            let mut rx0 = cx.saturating_sub(ctx_w / 2);
+            let mut ry0 = cy.saturating_sub(ctx_h / 2);
+            if rx0 + ctx_w > w {
+                rx0 = w.saturating_sub(ctx_w);
+            }
+            if ry0 + ctx_h > h {
+                ry0 = h.saturating_sub(ctx_h);
+            }
+            let rw = ctx_w.min(w - rx0);
+            let rh = ctx_h.min(h - ry0);
+            rects.push([
+                rx0 as f32 / w as f32,
+                ry0 as f32 / h as f32,
+                (rx0 + rw) as f32 / w as f32,
+                (ry0 + rh) as f32 / h as f32,
+            ]);
+        }
+        rects
+    }
+
+    /// Raw (zero Base64) interactive SAM 2 segmentation.
+    pub(super) fn segment_object_raw(
+        &mut self,
+        models_dir: &Path,
+        photo_path: &Path,
+        repair_rev: u64,
+        rgb: &RgbImage,
+        points: &[Sam2Point],
+        box_norm: Option<[f32; 4]>,
+        dilate_px: u32,
+        protect_mask: Option<&GrayImage>,
+        check_cancel: &dyn Fn() -> Result<()>,
+    ) -> Result<(Option<image::RgbaImage>, [f32; 4], f32, f32)> {
+        check_cancel()?;
+        self.ensure_embeddings(models_dir, photo_path, repair_rev, rgb)?;
+        check_cancel()?;
+        let emb = self.sam2_emb.as_ref().context("missing SAM2 embeddings")?;
+        let sam2 = self.sam2.as_mut().context("SAM2 segmenter unavailable")?;
+        let res = sam2.segment(emb, points, box_norm, rgb.width(), rgb.height())?;
+        self.last_object_mask = Some(res.mask);
+        self.object_mask_from_sam2 = true;
+        let overlay =
+            self.render_object_wysiwyg_rgba(rgb.width(), rgb.height(), dilate_px, protect_mask);
+        Ok((overlay, res.bbox_norm, res.iou, res.coverage))
     }
 
     /// Interactive point/box SAM 2 segmentation -> returns WYSIWYG dilated + subject-protected overlay.
@@ -93,12 +222,17 @@ impl AiRemoveRuntime {
         dilate_px: u32,
         protect_mask: Option<&GrayImage>,
     ) -> Result<serde_json::Value> {
-        self.ensure_embeddings(models_dir, photo_path, repair_rev, rgb)?;
-        let emb = self.sam2_emb.as_ref().context("missing SAM2 embeddings")?;
-        let sam2 = self.sam2.as_mut().context("SAM2 segmenter unavailable")?;
-        let res = sam2.segment(emb, points, box_norm, rgb.width(), rgb.height())?;
-        self.last_object_mask = Some(res.mask);
-        self.object_mask_from_sam2 = true;
+        let (_, bbox, iou, coverage) = self.segment_object_raw(
+            models_dir,
+            photo_path,
+            repair_rev,
+            rgb,
+            points,
+            box_norm,
+            dilate_px,
+            protect_mask,
+            &|| Ok(()),
+        )?;
         let overlay = self.render_object_wysiwyg_overlay(
             rgb.width(),
             rgb.height(),
@@ -107,15 +241,15 @@ impl AiRemoveRuntime {
         )?;
         Ok(serde_json::json!({
             "overlayDataUrl": overlay,
-            "bbox": res.bbox_norm,
-            "iou": res.iou,
-            "coverage": res.coverage,
-            "hasMask": res.coverage > 0.0,
+            "bbox": bbox,
+            "iou": iou,
+            "coverage": coverage,
+            "hasMask": coverage > 0.0,
         }))
     }
 
     /// Erase the currently segmented/brushed object mask using Deep AI (LaMa-512) or Fast Harmonic engine.
-    pub fn erase_object(
+    pub fn erase_object_ex(
         &mut self,
         models_dir: &Path,
         rgb: &RgbImage,
@@ -123,11 +257,18 @@ impl AiRemoveRuntime {
         dilate_px: Option<u32>,
         feather_px: Option<u32>,
         engine: InpaintEngine,
+        source_crop: Option<pm_engine::crop::CropSettings>,
+        hd_rois: &[PreRenderedHdRoi],
+        check_cancel: &dyn Fn() -> Result<()>,
     ) -> Result<Vec<AiInpaintPatch>> {
-        let mask = self
+        check_cancel()?;
+        let raw_mask = self
             .last_object_mask
             .as_ref()
             .context("请先点选、框选或涂抹需要消除的杂物")?;
+        let (w, h) = rgb.dimensions();
+        let aligned_mask = resize_mask_nearest(raw_mask, w, h);
+        let aligned_prot = protect_mask.map(|pm| resize_mask_nearest(pm, w, h));
         let from_sam2 = self.object_mask_from_sam2;
         let opts = InpaintOptions {
             dilate_px: dilate_px.unwrap_or(DEFAULT_DILATE_PX),
@@ -136,54 +277,81 @@ impl AiRemoveRuntime {
             engine,
         };
         let adaptive = if engine == InpaintEngine::Fast {
-            fast_inpaint_adaptive(rgb, mask, protect_mask, opts)?
+            fast_inpaint_adaptive_with_cancel(
+                rgb,
+                &aligned_mask,
+                aligned_prot.as_ref(),
+                opts,
+                check_cancel,
+            )?
         } else {
-            Self::ensure_lama(&mut self.lama, &mut self.lama_binding, models_dir)?
-                .inpaint_adaptive_with_options(rgb, mask, protect_mask, opts)?
+            let lama = self.ensure_lama(models_dir)?;
+            if hd_rois.is_empty() {
+                lama.inpaint_adaptive_with_options_and_cancel(
+                    rgb,
+                    &aligned_mask,
+                    aligned_prot.as_ref(),
+                    opts,
+                    check_cancel,
+                )?
+            } else {
+                lama.inpaint_adaptive_hd_with_cancel(
+                    rgb,
+                    &aligned_mask,
+                    aligned_prot.as_ref(),
+                    opts,
+                    |rect_norm, _, _| Ok(match_pre_rendered_hd_roi(hd_rois, rect_norm)),
+                    check_cancel,
+                )?
+            }
         };
         self.last_object_mask = None;
         self.object_mask_from_sam2 = false;
         self.sam2_emb = None; // background changed; next click re-encodes fresh pixels
-        Ok(convert_adaptive_patches(adaptive))
+        Ok(convert_adaptive_patches(adaptive, source_crop))
     }
 
-    /// Detect all people (up to 24), separate foreground main subjects from background passersby
-    /// using Depth Anything V2 + sharpness + area + framing + face cues, and segment each person with SAM 2.
-    pub fn detect_passersby(
+    /// Raw (zero Base64) passerby detection using shared pooled Pose, cached Depth Anything V2,
+    /// semantic supplementation for missed distant/back-facing people, and SAM 2 mutual-inhibition
+    /// negative prompts so neighboring hero subjects aren't clipped.
+    pub(super) fn detect_passersby_raw(
         &mut self,
         models_dir: &Path,
         photo_path: &Path,
         repair_rev: u64,
         rgb: &RgbImage,
-        ai_ctx: Option<&AIContext>,
-        analysis_source_size: Option<(u32, u32)>,
-        crop_frame: Option<pm_engine::crop::CropFrame>,
-    ) -> Result<serde_json::Value> {
+        shared_models: Option<Arc<SharedAnalysisModels>>,
+        norm_faces: &[([f32; 4], f32)],
+        semantic_person_mask: Option<&GrayImage>,
+        dilate_px: u32,
+        check_cancel: &dyn Fn() -> Result<()>,
+    ) -> Result<(Vec<ScoredPerson>, Option<image::RgbaImage>, bool)> {
+        check_cancel()?;
         let catalog = ModelCatalogSnapshot::capture_runtime()?;
         let _catalog = catalog.enter();
-        let pose_binding = catalog.verified_runtime_binding(models_dir, "yolov8n_pose")?;
-        let poses = PoseEstimator::new(&pose_binding.path.to_string_lossy())?.detect_with_limit(
-            rgb,
-            MAX_PASSERBY_DETECTIONS,
-            PASSERBY_POSE_CONF_THRESHOLD,
-        )?;
-        let faces = ai_ctx.map(|c| c.faces.as_slice()).unwrap_or(&[]);
-        let detections = build_person_detections(
-            &poses,
-            faces,
-            (rgb.width(), rgb.height()),
-            analysis_source_size,
-            crop_frame,
-        );
+        let poses = if let Some(shared) = shared_models {
+            shared.detect_poses_shared(rgb, MAX_PASSERBY_DETECTIONS, PASSERBY_POSE_CONF_THRESHOLD)?
+        } else {
+            let pose_binding = catalog.verified_runtime_binding(models_dir, "yolov8n_pose")?;
+            PoseEstimator::new(&pose_binding.path.to_string_lossy())?.detect_with_limit(
+                rgb,
+                MAX_PASSERBY_DETECTIONS,
+                PASSERBY_POSE_CONF_THRESHOLD,
+            )?
+        };
+        check_cancel()?;
+        let mut detections =
+            build_person_detections_from_norm_faces(&poses, norm_faces, rgb.dimensions());
+        if let Some(sem) = semantic_person_mask {
+            supplement_detections_from_semantic_mask(&mut detections, sem, MAX_PASSERBY_DETECTIONS);
+        }
 
         let mut depth_manifest = None;
         let mut depth_error = None;
-        let depth_map = match catalog.verified_runtime_binding(models_dir, "depth_anything_v2") {
-            Ok(binding) => {
-                depth_manifest = Some(binding.manifest_id.clone());
-                match DepthEstimator::new(&binding.path.to_string_lossy())
-                    .and_then(|mut depth| depth.estimate(rgb))
-                {
+        let depth_map = match self.ensure_depth(models_dir) {
+            Ok(Some((estimator, mid))) => {
+                depth_manifest = Some(mid);
+                match estimator.estimate(rgb) {
                     Ok(map) => Some(map),
                     Err(error) => {
                         depth_error = Some(format!("{error:#}"));
@@ -191,16 +359,16 @@ impl AiRemoveRuntime {
                     }
                 }
             }
+            Ok(None) => None,
             Err(error) => {
                 depth_error = Some(format!("{error:#}"));
                 None
             }
         };
+        check_cancel()?;
         let depth_used = depth_map.is_some();
         pm_ai::portrait_trace::event("passerby_detect", || {
             serde_json::json!({
-                "pose_manifest": pose_binding.manifest_id,
-                "pose_revision": pose_binding.revision,
                 "detections": detections.len(),
                 "depth_used": depth_used,
                 "depth_manifest": depth_manifest,
@@ -212,59 +380,146 @@ impl AiRemoveRuntime {
         if scored.is_empty() {
             self.last_passersby.clear();
             self.clear_target_mask(MaskTarget::Passerby);
+            return Ok((Vec::new(), None, depth_used));
+        }
+
+        self.ensure_embeddings(models_dir, photo_path, repair_rev, rgb)?;
+        check_cancel()?;
+
+        let mut results = Vec::with_capacity(scored.len());
+        for (idx, person) in scored.iter().enumerate() {
+            check_cancel()?;
+            let b = person.bbox_norm;
+            let mut prompts = vec![Sam2Point {
+                x: 0.5 * (b[0] + b[2]),
+                y: b[1] + PASSERBY_SAM2_PROMPT_Y_RATIO * (b[3] - b[1]),
+                positive: true,
+            }];
+            // Mutual-inhibition negative prompts: suppress neighboring people (especially adjacent
+            // hero subjects) when boxes overlap or sit closely side-by-side.
+            let pad_x = (b[2] - b[0]).max(0.04) * 0.35;
+            let pad_y = (b[3] - b[1]).max(0.04) * 0.25;
+            let mut neg_added = 0usize;
+            for (other_idx, other) in scored.iter().enumerate() {
+                if other_idx == idx || neg_added >= 4 {
+                    continue;
+                }
+                let ob = other.bbox_norm;
+                let near_x = ob[0] <= b[2] + pad_x && ob[2] >= b[0] - pad_x;
+                let near_y = ob[1] <= b[3] + pad_y && ob[3] >= b[1] - pad_y;
+                if !near_x || !near_y {
+                    continue;
+                }
+                let ox = 0.5 * (ob[0] + ob[2]);
+                let oy = ob[1] + PASSERBY_SAM2_PROMPT_Y_RATIO * (ob[3] - ob[1]);
+                // Do not place a negative point directly on top of this person's own positive center
+                let dist2 = (ox - prompts[0].x).powi(2) + (oy - prompts[0].y).powi(2);
+                if dist2 > 0.0004 {
+                    prompts.push(Sam2Point {
+                        x: ox,
+                        y: oy,
+                        positive: false,
+                    });
+                    neg_added += 1;
+                }
+            }
+            let emb = self.sam2_emb.as_ref().context("missing SAM2 embeddings")?;
+            let sam2 = self.sam2.as_mut().context("SAM2 segmenter unavailable")?;
+            let seg = sam2.segment(emb, &prompts, Some(b), rgb.width(), rgb.height())?;
+            results.push((person.clone(), seg.mask));
+        }
+
+        self.clear_target_mask(MaskTarget::Passerby);
+        self.last_passersby = results;
+        let init_selected: Vec<usize> = self
+            .last_passersby
+            .iter()
+            .filter(|(p, _)| p.is_passerby)
+            .map(|(p, _)| p.id)
+            .collect();
+        let overlay = self.render_passerby_overlay_rgba(
+            rgb.width(),
+            rgb.height(),
+            &init_selected,
+            dilate_px,
+        );
+        let candidates: Vec<ScoredPerson> =
+            self.last_passersby.iter().map(|(p, _)| p.clone()).collect();
+        Ok((candidates, overlay, depth_used))
+    }
+
+    /// Detect all people (up to 24), separate foreground main subjects from background passersby
+    /// using Depth Anything V2 + sharpness + area + framing + face cues, and segment each person with SAM 2.
+    pub fn detect_passersby(
+        &mut self,
+        models_dir: &Path,
+        photo_path: &Path,
+        repair_rev: u64,
+        rgb: &RgbImage,
+        ai_ctx: Option<&AIContext>,
+        mapper: Option<&crate::masks::OutputToSourceMapper>,
+        analysis_source_size: Option<(u32, u32)>,
+        crop_frame: Option<pm_engine::crop::CropFrame>,
+        shared_models: Option<Arc<SharedAnalysisModels>>,
+        semantic_person_mask: Option<&GrayImage>,
+    ) -> Result<serde_json::Value> {
+        let faces = ai_ctx.map(|c| c.faces.as_slice()).unwrap_or(&[]);
+        let norm_faces = project_faces_with_mapper(
+            faces,
+            mapper,
+            rgb.dimensions(),
+            analysis_source_size,
+            crop_frame,
+        );
+        let (candidates, _, depth_used) = self.detect_passersby_raw(
+            models_dir,
+            photo_path,
+            repair_rev,
+            rgb,
+            shared_models,
+            &norm_faces,
+            semantic_person_mask,
+            DEFAULT_DILATE_PX,
+            &|| Ok(()),
+        )?;
+        if candidates.is_empty() {
             return Ok(serde_json::json!({
                 "candidates": [],
                 "overlayDataUrl": null,
                 "depthUsed": depth_used,
             }));
         }
-
-        self.ensure_embeddings(models_dir, photo_path, repair_rev, rgb)?;
-        let emb = self.sam2_emb.as_ref().context("missing SAM2 embeddings")?;
-        let sam2 = self.sam2.as_mut().context("SAM2 segmenter unavailable")?;
-
-        let mut results = Vec::with_capacity(scored.len());
-        for person in scored {
-            let b = person.bbox_norm;
-            let pt = Sam2Point {
-                x: 0.5 * (b[0] + b[2]),
-                y: b[1] + PASSERBY_SAM2_PROMPT_Y_RATIO * (b[3] - b[1]),
-                positive: true,
-            };
-            let seg = sam2.segment(emb, &[pt], Some(b), rgb.width(), rgb.height())?;
-            results.push((person, seg.mask));
-        }
-
         let overlay = passersby_overlay_data_url(
             rgb.width(),
             rgb.height(),
-            &results,
+            &self.last_passersby,
             None,
             None,
             None,
             DEFAULT_DILATE_PX,
         )?;
-        let candidates_json: Vec<_> = results.iter().map(|(p, _)| p).collect();
-        let payload = serde_json::json!({
-            "candidates": candidates_json,
+        Ok(serde_json::json!({
+            "candidates": candidates,
             "overlayDataUrl": overlay,
             "depthUsed": depth_used,
-        });
-        self.clear_target_mask(MaskTarget::Passerby);
-        self.last_passersby = results;
-        Ok(payload)
+        }))
     }
 
     /// Erase selected passerby candidates + custom brush edits with foot-shadow extension
     /// while strictly protecting all unselected (main-subject) person masks.
-    pub fn erase_passersby(
+    pub fn erase_passersby_ex(
         &mut self,
         models_dir: &Path,
         rgb: &RgbImage,
         selected_ids: &[usize],
         dilate_px: Option<u32>,
         feather_px: Option<u32>,
+        semantic_subject_mask: Option<&GrayImage>,
+        source_crop: Option<pm_engine::crop::CropSettings>,
+        hd_rois: &[PreRenderedHdRoi],
+        check_cancel: &dyn Fn() -> Result<()>,
     ) -> Result<Vec<AiInpaintPatch>> {
+        check_cancel()?;
         let (w, h) = rgb.dimensions();
         let combined_erase = self.compose_passerby_raw_mask(w, h, selected_ids);
         anyhow::ensure!(
@@ -272,29 +527,142 @@ impl AiRemoveRuntime {
             "请先点击「智能识别」或使用「编辑选区」涂抹需要祛除的路人"
         );
 
-        let combined_protect = self.build_passerby_protect_mask(w, h, selected_ids);
+        let combined_protect =
+            self.build_passerby_protect_mask(w, h, selected_ids, semantic_subject_mask);
         let opts = InpaintOptions {
             dilate_px: dilate_px.unwrap_or(DEFAULT_DILATE_PX),
             feather_px,
             from_sam2: !self.last_passersby.is_empty(),
             engine: InpaintEngine::Deep,
         };
-        let lama = Self::ensure_lama(&mut self.lama, &mut self.lama_binding, models_dir)?;
-        let adaptive = lama.inpaint_adaptive_with_options(
-            rgb,
-            &combined_erase,
-            combined_protect.as_ref(),
-            opts,
-        )?;
+        let lama = self.ensure_lama(models_dir)?;
+        let adaptive = if hd_rois.is_empty() {
+            lama.inpaint_adaptive_with_options_and_cancel(
+                rgb,
+                &combined_erase,
+                combined_protect.as_ref(),
+                opts,
+                check_cancel,
+            )?
+        } else {
+            lama.inpaint_adaptive_hd_with_cancel(
+                rgb,
+                &combined_erase,
+                combined_protect.as_ref(),
+                opts,
+                |rect_norm, _, _| Ok(match_pre_rendered_hd_roi(hd_rois, rect_norm)),
+                check_cancel,
+            )?
+        };
         self.sam2_emb = None;
         self.last_passersby.clear();
         self.passerby_custom_add = None;
         self.passerby_custom_sub = None;
-        Ok(convert_adaptive_patches(adaptive))
+        Ok(convert_adaptive_patches(adaptive, source_crop))
     }
 }
 
-fn convert_adaptive_patches(adaptive: Vec<AdaptivePatch>) -> Vec<AiInpaintPatch> {
+fn match_pre_rendered_hd_roi(
+    hd_rois: &[PreRenderedHdRoi],
+    rect_norm: [f32; 4],
+) -> Option<RgbImage> {
+    hd_rois
+        .iter()
+        .find(|r| {
+            (r.rect_norm[0] - rect_norm[0]).abs() < 0.015
+                && (r.rect_norm[1] - rect_norm[1]).abs() < 0.015
+                && (r.rect_norm[2] - rect_norm[2]).abs() < 0.015
+                && (r.rect_norm[3] - rect_norm[3]).abs() < 0.015
+        })
+        .map(|r| r.rgb.clone())
+}
+
+fn coarse_mask_boxes(mask: &GrayImage, min_pixels: u32) -> Vec<[u32; 4]> {
+    let (w, h) = mask.dimensions();
+    if w == 0 || h == 0 {
+        return Vec::new();
+    }
+    let stride = (w.max(h) / 256).clamp(1, 8);
+    let gw = (w + stride - 1) / stride;
+    let gh = (h + stride - 1) / stride;
+    let mut grid = vec![0u8; (gw * gh) as usize];
+    for y in 0..h {
+        let gy = y / stride;
+        for x in 0..w {
+            if mask.get_pixel(x, y)[0] > 127 {
+                grid[(gy * gw + x / stride) as usize] = 1;
+            }
+        }
+    }
+    let mut visited = vec![false; (gw * gh) as usize];
+    let mut boxes = Vec::new();
+    let mut queue = std::collections::VecDeque::new();
+    for sy in 0..gh {
+        for sx in 0..gw {
+            let si = (sy * gw + sx) as usize;
+            if grid[si] == 0 || visited[si] {
+                continue;
+            }
+            visited[si] = true;
+            queue.push_back((sx, sy));
+            let (mut x0, mut y0, mut x1, mut y1) = (sx, sy, sx, sy);
+            let mut cnt = 0u32;
+            while let Some((cx, cy)) = queue.pop_front() {
+                cnt += 1;
+                x0 = x0.min(cx);
+                y0 = y0.min(cy);
+                x1 = x1.max(cx);
+                y1 = y1.max(cy);
+                for (dx, dy) in [(-1i32, 0), (1, 0), (0, -1), (0, 1)] {
+                    let nx = cx as i32 + dx;
+                    let ny = cy as i32 + dy;
+                    if nx >= 0 && ny >= 0 && (nx as u32) < gw && (ny as u32) < gh {
+                        let ni = (ny as u32 * gw + nx as u32) as usize;
+                        if grid[ni] != 0 && !visited[ni] {
+                            visited[ni] = true;
+                            queue.push_back((nx as u32, ny as u32));
+                        }
+                    }
+                }
+            }
+            if cnt * stride * stride >= min_pixels {
+                boxes.push([
+                    x0 * stride,
+                    y0 * stride,
+                    ((x1 + 1) * stride).min(w),
+                    ((y1 + 1) * stride).min(h),
+                ]);
+            }
+        }
+    }
+    let gap = 24u32;
+    let mut merged = true;
+    while merged {
+        merged = false;
+        'outer: for i in 0..boxes.len() {
+            for j in (i + 1)..boxes.len() {
+                let a = boxes[i];
+                let b = boxes[j];
+                if a[0] <= b[2].saturating_add(gap)
+                    && b[0] <= a[2].saturating_add(gap)
+                    && a[1] <= b[3].saturating_add(gap)
+                    && b[1] <= a[3].saturating_add(gap)
+                {
+                    boxes[i] = [a[0].min(b[0]), a[1].min(b[1]), a[2].max(b[2]), a[3].max(b[3])];
+                    boxes.remove(j);
+                    merged = true;
+                    break 'outer;
+                }
+            }
+        }
+    }
+    boxes
+}
+
+fn convert_adaptive_patches(
+    adaptive: Vec<AdaptivePatch>,
+    source_crop: Option<pm_engine::crop::CropSettings>,
+) -> Vec<AiInpaintPatch> {
     adaptive
         .into_iter()
         .map(|p| AiInpaintPatch {
@@ -304,6 +672,8 @@ fn convert_adaptive_patches(adaptive: Vec<AdaptivePatch>) -> Vec<AiInpaintPatch>
             rgba: p.rgba.into_raw(),
             base_alpha: None,
             cached_png_b64: None,
+            cached_base_alpha_b64: None,
+            source_crop,
         })
         .collect()
 }

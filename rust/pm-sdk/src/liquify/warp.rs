@@ -98,6 +98,87 @@ impl LiquifyState {
         (max_du, max_dv)
     }
 
+    /// Project a single normalized display coordinate into pre-liquify repair space.
+    #[inline]
+    pub fn map_display_to_repair(&self, uv: [f32; 2]) -> [f32; 2] {
+        if !self.is_active() {
+            return [uv[0].clamp(0.0, 1.0), uv[1].clamp(0.0, 1.0)];
+        }
+        let u = uv[0].clamp(0.0, 1.0);
+        let v = uv[1].clamp(0.0, 1.0);
+        let (du, dv) = self.sample_field_bilinear(u, v);
+        [(u + du).clamp(0.0, 1.0), (v + dv).clamp(0.0, 1.0)]
+    }
+
+    /// Project a display-space normalized box `[x0, y0, x1, y1]` into a bounding box in pre-liquify
+    /// repair space by sampling all four edges (handles nonlinear liquify warp curvature).
+    pub fn map_display_box_to_repair(&self, rect: [f32; 4]) -> [f32; 4] {
+        let (lx, rx) = (rect[0].min(rect[2]).clamp(0.0, 1.0), rect[0].max(rect[2]).clamp(0.0, 1.0));
+        let (ty, by) = (rect[1].min(rect[3]).clamp(0.0, 1.0), rect[1].max(rect[3]).clamp(0.0, 1.0));
+        if !self.is_active() {
+            return [lx, ty, rx, by];
+        }
+        const STEPS: usize = 8;
+        let mut min_x = 1.0f32;
+        let mut min_y = 1.0f32;
+        let mut max_x = 0.0f32;
+        let mut max_y = 0.0f32;
+        let mut visit = |u: f32, v: f32| {
+            let [ru, rv] = self.map_display_to_repair([u, v]);
+            min_x = min_x.min(ru);
+            min_y = min_y.min(rv);
+            max_x = max_x.max(ru);
+            max_y = max_y.max(rv);
+        };
+        for i in 0..=STEPS {
+            let t = i as f32 / STEPS as f32;
+            let u = lx + (rx - lx) * t;
+            let v = ty + (by - ty) * t;
+            visit(u, ty);
+            visit(u, by);
+            visit(lx, v);
+            visit(rx, v);
+        }
+        [min_x, min_y, max_x.max(min_x), max_y.max(min_y)]
+    }
+
+    /// Project a pre-liquify repair-space box `[x0, y0, x1, y1]` into display space for UI overlays.
+    pub fn map_repair_box_to_display(&self, rect: [f32; 4]) -> [f32; 4] {
+        let (lx, rx) = (rect[0].min(rect[2]).clamp(0.0, 1.0), rect[0].max(rect[2]).clamp(0.0, 1.0));
+        let (ty, by) = (rect[1].min(rect[3]).clamp(0.0, 1.0), rect[1].max(rect[3]).clamp(0.0, 1.0));
+        if !self.is_active() {
+            return [lx, ty, rx, by];
+        }
+        let (max_du, max_dv) = self.max_displacement_uv();
+        let sx0 = (lx - max_du).clamp(0.0, 1.0);
+        let sy0 = (ty - max_dv).clamp(0.0, 1.0);
+        let sx1 = (rx + max_du).clamp(0.0, 1.0);
+        let sy1 = (by + max_dv).clamp(0.0, 1.0);
+        const GRID: usize = 32;
+        let mut min_x = f32::INFINITY;
+        let mut min_y = f32::INFINITY;
+        let mut max_x = f32::NEG_INFINITY;
+        let mut max_y = f32::NEG_INFINITY;
+        for gy in 0..=GRID {
+            let v = sy0 + (sy1 - sy0) * (gy as f32 / GRID as f32);
+            for gx in 0..=GRID {
+                let u = sx0 + (sx1 - sx0) * (gx as f32 / GRID as f32);
+                let [ru, rv] = self.map_display_to_repair([u, v]);
+                if ru >= lx && ru <= rx && rv >= ty && rv <= by {
+                    min_x = min_x.min(u);
+                    min_y = min_y.min(v);
+                    max_x = max_x.max(u);
+                    max_y = max_y.max(v);
+                }
+            }
+        }
+        if min_x.is_finite() {
+            [min_x, min_y, max_x.max(min_x), max_y.max(min_y)]
+        } else {
+            [lx, ty, rx, by]
+        }
+    }
+
     /// Warp an entire RGBA8 frame using the accumulated differential warp field.
     /// Uses Catmull-Rom 16-tap when `high_quality == true`, fast bilinear when interactive.
     #[cfg(feature = "wgpu-backend")]

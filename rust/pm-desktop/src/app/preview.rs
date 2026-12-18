@@ -192,6 +192,13 @@ impl Desktop {
     }
 
     pub(super) fn schedule(&mut self, ctx: &egui::Context) {
+        if self.editor.activity.is_ai_removing() {
+            if let Some(spec) = self.editor.ai_remove.take_debounced_preview() {
+                self.submit_ai_remove(ctx, spec);
+            } else if let Some(delay) = self.editor.ai_remove.next_repaint_delay() {
+                ctx.request_repaint_after(delay);
+            }
+        }
         if let Some((force, interest)) = self.editor.masks.take_analysis_request() {
             if let Err(err) = self.worker.analyze(self.editor.source, force, interest) {
                 self.editor.masks.set_analysis(Err(err.to_string()));
@@ -275,6 +282,10 @@ impl Desktop {
                                 eprintln!("[local-masks] source={source} install={id} {summary:?}");
                             }
                             e.accept_analysis(ctx, &installed);
+                            if e.activity.is_ai_removing() && e.ai_remove.protect_enabled {
+                                e.ai_remove.analysis_ready = true;
+                                e.ai_remove.schedule_preview_debounce();
+                            }
                             e.edit += 1;
                             e.failed = None;
                         }
@@ -401,6 +412,9 @@ impl Desktop {
                 }
                 Event::Tool(source, result) if source == self.editor.source => {
                     self.finish_stroke(result)
+                }
+                Event::AiRemove(source, seq, result) if source == self.editor.source => {
+                    self.finish_ai_remove_event(ctx, seq, result)
                 }
                 _ => (),
             }

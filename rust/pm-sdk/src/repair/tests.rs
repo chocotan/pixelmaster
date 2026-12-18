@@ -134,6 +134,8 @@ use super::*;
             rgba: patch_rgba.clone(),
             base_alpha: None,
             cached_png_b64: None,
+            cached_base_alpha_b64: None,
+            source_crop: None,
         }]);
         let exported = st.export_state_json().expect("v2 export");
         assert!(exported.contains("\"version\":2"));

@@ -7,6 +7,7 @@ impl Desktop {
         e.before = false;
         e.canvas.original = false;
         e.tools.cancel_stroke();
+        e.ai_remove.cancel_gesture();
         e.masks.cancel();
         // Preserve any edits already applied by a slider or a mask handle.
         self.commit(None);
@@ -26,6 +27,7 @@ impl Desktop {
         if ctx.input(|i| i.viewport().close_requested())
             && (self.dirty()
                 || self.editor.activity.is_composing()
+                || self.editor.activity.is_ai_removing()
                 || self.file_op.is_some()
                 || self.export.busy())
         {
@@ -146,7 +148,7 @@ impl Desktop {
                 &doc.project,
                 self.editor.index,
                 &self.strip.selected,
-                !self.editor.tool_pending
+                !self.editor.is_modal_busy()
                     && (self.workspace.gallery || self.editor.info.is_some())
                     && self.editor.failed.is_none(),
             );
@@ -242,8 +244,8 @@ impl Desktop {
                 .doc
                 .as_ref()
                 .is_some_and(|d| d.project.photos.len() > 1)
-                && !self.editor.tool_pending
-                && self.finish_crop(true)
+                && !self.editor.is_modal_busy()
+                && self.finish_exclusive_activity(true)
             {
                 self.workspace.sync = true;
             }
@@ -255,7 +257,11 @@ impl Desktop {
         } else if consume(cmd, Key::Z) {
             self.history(HistoryAction::Undo);
         }
-        if consume(cmd, Key::E) && self.photo().is_some() && self.finish_crop(true) {
+        if consume(cmd, Key::E)
+            && self.photo().is_some()
+            && !self.editor.is_modal_busy()
+            && self.finish_exclusive_activity(true)
+        {
             self.export.open = true;
         }
         if !self.workspace.gallery && !self.editor.activity.is_composing() {

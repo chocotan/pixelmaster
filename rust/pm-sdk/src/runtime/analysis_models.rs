@@ -152,6 +152,24 @@ impl SharedAnalysisModels {
         self.run_analysis_op(decoded, None, scope)
     }
 
+    /// Borrow the shared pooled `yolov8n_pose` session for passerby detection so we never
+    /// allocate a second duplicate Pose ONNX session on the GPU.
+    pub(crate) fn detect_poses_shared(
+        self: Arc<Self>,
+        rgb: &image::RgbImage,
+        max_persons: usize,
+        conf_threshold: f32,
+    ) -> Result<Vec<pm_ai::pose::PoseInstance>> {
+        let mut out = Vec::new();
+        self.with_model(AnalysisModelKind::Pose, &mut |model| {
+            if let AnalysisModel::Pose(pose) = model {
+                out = pose.detect_with_limit(rgb, max_persons, conf_threshold)?;
+            }
+            Ok(())
+        })?;
+        Ok(out)
+    }
+
     pub(crate) fn complete_body_shaping(
         self: Arc<Self>,
         decoded: &pm_engine::DecodedImage,

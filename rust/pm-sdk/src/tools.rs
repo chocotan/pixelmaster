@@ -287,6 +287,120 @@ impl Session {
         Ok(Some((rgba, pw, ph)))
     }
 
+    /// Render an exact-dimension sRGB reference frame for AI Object / Passerby Removal from an
+    /// explicit `Recipe`. Never reuses stale/mismatched `base_preview_cache` and always runs
+    /// the full retouch + overlay + prior-repair chain (without manual Liquify, which runs after repair).
+    pub(crate) fn render_ai_remove_reference_rgb(
+        &mut self,
+        recipe: &Recipe,
+        target_w: u32,
+        target_h: u32,
+    ) -> Result<image::RgbImage> {
+        let params = self.prepare_materialized_recipe(recipe, false)?;
+        let native_p = retouch::native_params(&params, self.config.retouch_models_dir.as_deref());
+        let hp = backend_params(
+            self,
+            &masks::strip_halide_vertical_stretch_if_pose(self.doc.analysis.as_deref(), &native_p),
+        );
+        let (out_w, out_h) = self
+            .engine
+            .as_ref()
+            .context("no photo loaded")?
+            .output_size(&hp)?;
+        let opts = PreviewOptions {
+            max_width: target_w,
+            max_height: target_h,
+            neutral_compare: false,
+        };
+        let mut frame =
+            self.render_base_preview_frame(recipe, &params, opts, out_w, out_h, false, false)?;
+        if frame.width != target_w || frame.height != target_h {
+            frame = retouch::fit_frame_to(frame, target_w, target_h);
+        }
+        crate::overlays::apply_frame_overlays_with_optical(
+            &mut frame.rgba,
+            frame.width,
+            frame.height,
+            0,
+            0,
+            out_w,
+            out_h,
+            out_w,
+            out_h,
+            self.doc.analysis.as_deref(),
+            &params,
+            self.sync.active_optical_lut.clone(),
+        )?;
+        if self.tools.repair.is_active() {
+            self.tools
+                .repair
+                .apply_full(&mut frame.rgba, frame.width, frame.height);
+        }
+        Ok(rgba_slice_to_rgb_image(&frame.rgba, frame.width, frame.height))
+    }
+
+    /// Render a single high-resolution local ROI crop (capped at `max_edge`, e.g. 1024px) directly
+    /// from the native cropped source so small clutter receives 1:1 sharp context into LaMa 512.
+    pub(crate) fn render_ai_remove_hd_roi(
+        &mut self,
+        recipe: &Recipe,
+        rect_norm: [f32; 4],
+        max_edge: u32,
+    ) -> Result<Option<image::RgbImage>> {
+        let params = self.prepare_materialized_recipe(recipe, false)?;
+        let native_p = retouch::native_params(&params, self.config.retouch_models_dir.as_deref());
+        let hp = backend_params(
+            self,
+            &masks::strip_halide_vertical_stretch_if_pose(self.doc.analysis.as_deref(), &native_p),
+        );
+        let (full_w, full_h) = self
+            .engine
+            .as_ref()
+            .context("no photo loaded")?
+            .output_size(&hp)?;
+        let x0 = ((rect_norm[0].clamp(0.0, 1.0) * full_w as f32).floor() as u32)
+            .min(full_w.saturating_sub(1));
+        let y0 = ((rect_norm[1].clamp(0.0, 1.0) * full_h as f32).floor() as u32)
+            .min(full_h.saturating_sub(1));
+        let x1 = ((rect_norm[2].clamp(0.0, 1.0) * full_w as f32).ceil() as u32)
+            .clamp(x0 + 1, full_w);
+        let y1 = ((rect_norm[3].clamp(0.0, 1.0) * full_h as f32).ceil() as u32)
+            .clamp(y0 + 1, full_h);
+        let sw = (x1 - x0).max(1);
+        let sh = (y1 - y0).max(1);
+        let scale = (max_edge as f64 / sw.max(sh).max(1) as f64).min(1.0);
+        let out_w = ((sw as f64 * scale).round() as u32).clamp(16, max_edge);
+        let out_h = ((sh as f64 * scale).round() as u32).clamp(16, max_edge);
+
+        let mut frame = self.render_viewport_source_slice(
+            recipe, &params, full_w, full_h, x0, y0, sw, sh, out_w, out_h, false, false, false,
+        )?;
+        if self.tools.repair.is_active() {
+            let eff_full_w = ((full_w as f64 * (frame.width as f64 / sw as f64)).round() as u32)
+                .max(frame.width);
+            let eff_full_h = ((full_h as f64 * (frame.height as f64 / sh as f64)).round() as u32)
+                .max(frame.height);
+            let eff_ox = ((x0 as f64 * (frame.width as f64 / sw as f64)).round() as u32)
+                .min(eff_full_w.saturating_sub(frame.width));
+            let eff_oy = ((y0 as f64 * (frame.height as f64 / sh as f64)).round() as u32)
+                .min(eff_full_h.saturating_sub(frame.height));
+            self.tools.repair.apply_region(
+                &mut frame.rgba,
+                frame.width,
+                frame.height,
+                eff_ox,
+                eff_oy,
+                eff_full_w,
+                eff_full_h,
+            );
+        }
+        Ok(Some(rgba_slice_to_rgb_image(
+            &frame.rgba,
+            frame.width,
+            frame.height,
+        )))
+    }
+
     pub fn auto_straighten(&mut self, recipe: &Recipe) -> Result<f64> {
         let _lease = self.cancel.enter(None)?;
         let f = self.render_preview(recipe, auto_tool_preview_options())?;
@@ -334,4 +448,15 @@ fn auto_tool_preview_options() -> PreviewOptions {
         max_height: AUTO_TOOL_PREVIEW_EDGE,
         neutral_compare: false,
     }
+}
+
+fn rgba_slice_to_rgb_image(rgba: &[u8], w: u32, h: u32) -> image::RgbImage {
+    let mut rgb = image::RgbImage::new(w, h);
+    for y in 0..h {
+        for x in 0..w {
+            let i = ((y * w + x) * 4) as usize;
+            rgb.put_pixel(x, y, image::Rgb([rgba[i], rgba[i + 1], rgba[i + 2]]));
+        }
+    }
+    rgb
 }

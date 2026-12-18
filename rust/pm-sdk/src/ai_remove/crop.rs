@@ -149,6 +149,7 @@ fn map_face_box_to_output(
     }
 }
 
+#[cfg(test)]
 pub(super) fn build_person_detections(
     poses: &[pm_ai::pose::PoseInstance],
     faces: &[pm_ai::Face],
@@ -165,6 +166,51 @@ pub(super) fn build_person_detections(
         .iter()
         .map(|f| (map_face_box_to_output(f.bbox, face_w, face_h, crop_frame), f.score))
         .collect();
+    build_person_detections_from_norm_faces(poses, &norm_faces, rgb_size)
+}
+
+/// Project faces using full `OutputToSourceMapper` (covers optical LUT, distortion, keystone,
+/// crop/rotate/flip, and dense portrait warp) before pairing with pose detections.
+pub(crate) fn project_faces_with_mapper(
+    faces: &[pm_ai::Face],
+    mapper: Option<&crate::masks::OutputToSourceMapper>,
+    rgb_size: (u32, u32),
+    analysis_source_size: Option<(u32, u32)>,
+    crop_frame: Option<pm_engine::crop::CropFrame>,
+) -> Vec<([f32; 4], f32)> {
+    let (w, h) = (rgb_size.0.max(1) as f32, rgb_size.1.max(1) as f32);
+    let (face_w, face_h) = match analysis_source_size {
+        Some((sw, sh)) if sw > 0 && sh > 0 => (sw as f32, sh as f32),
+        _ => (w, h),
+    };
+    faces
+        .iter()
+        .filter_map(|f| {
+            if let Some(m) = mapper {
+                let rect = [
+                    f.bbox[0] as f64,
+                    f.bbox[1] as f64,
+                    f.bbox[2] as f64,
+                    f.bbox[3] as f64,
+                ];
+                if let Ok(Some(proj)) = m.project_source_rect(rect) {
+                    return Some((
+                        [proj[0] as f32, proj[1] as f32, proj[2] as f32, proj[3] as f32],
+                        f.score,
+                    ));
+                }
+            }
+            Some((map_face_box_to_output(f.bbox, face_w, face_h, crop_frame), f.score))
+        })
+        .collect()
+}
+
+pub(super) fn build_person_detections_from_norm_faces(
+    poses: &[pm_ai::pose::PoseInstance],
+    norm_faces: &[([f32; 4], f32)],
+    rgb_size: (u32, u32),
+) -> Vec<PersonDetection> {
+    let (w, h) = (rgb_size.0.max(1) as f32, rgb_size.1.max(1) as f32);
     let mut detections: Vec<PersonDetection> = poses
         .iter()
         .filter_map(|p| {
@@ -198,7 +244,7 @@ pub(super) fn build_person_detections(
         })
         .collect();
 
-    for (fb, score) in norm_faces {
+    for &(fb, score) in norm_faces {
         let fcx = 0.5 * (fb[0] + fb[2]);
         let fcy = 0.5 * (fb[1] + fb[3]);
         if !(0.0..=1.0).contains(&fcx) || !(0.0..=1.0).contains(&fcy) {

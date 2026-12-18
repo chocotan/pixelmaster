@@ -156,7 +156,8 @@ pub(super) const fn strategy_for(stage_id: StageId) -> RoiBlendStrategy {
         StageId::TattooRemove
         | StageId::EyelidGen
         | StageId::HairGloss
-        | StageId::ToothRepair => RoiBlendStrategy::MaskSupportOnly,
+        | StageId::ToothRepair
+        | StageId::JawlineEnhance => RoiBlendStrategy::MaskSupportOnly,
         StageId::ClothesCoarse => RoiBlendStrategy::ClothesTopBottom(ClothesLayer::Coarse),
         StageId::ClothesDetail => RoiBlendStrategy::ClothesTopBottom(ClothesLayer::Detail),
         StageId::BodyNeutralGray => RoiBlendStrategy::BodyNeutralGraySat,

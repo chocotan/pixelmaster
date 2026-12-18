@@ -25,8 +25,8 @@ impl Desktop {
             },
         )
         .clicked()
-            && !self.editor.tool_pending
-            && self.finish_crop(true)
+            && !self.editor.is_modal_busy()
+            && self.finish_exclusive_activity(true)
         {
             self.export.open = true;
         }
@@ -56,7 +56,7 @@ impl Desktop {
                 },
             )
             .clicked()
-            && !self.editor.tool_pending
+            && !self.editor.is_modal_busy()
         {
             self.prepare_project(ui.ctx());
         }
@@ -74,7 +74,8 @@ impl Desktop {
             if can_sync { Look::Box } else { Look::Off },
         )
         .clicked()
-            && !self.editor.tool_pending
+            && !self.editor.is_modal_busy()
+            && self.finish_exclusive_activity(true)
         {
             self.workspace.sync = true;
         }
@@ -171,7 +172,7 @@ impl Desktop {
             self.history(HistoryAction::Redo);
         }
         ui.separator();
-        if history_menu_row(ui, true, "历史记录", None) && self.finish_crop(true) {
+        if history_menu_row(ui, true, "历史记录", None) && self.finish_exclusive_activity(true) {
             self.workspace.inspector = crate::app::workspace::InspectorTab::History;
             self.workspace.folded = false;
             self.workspace.gallery = false;

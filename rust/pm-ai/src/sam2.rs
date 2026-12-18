@@ -162,16 +162,20 @@ impl Sam2Segmenter {
         let masks_in = Array4::<f32>::zeros((1, 1, MASK_SIZE, MASK_SIZE));
         let has_mask = Array1::<f32>::from_vec(vec![0.0]);
 
-        let emb_v = ort::value::Value::from_array(emb.image_embeddings.clone())
+        let emb_v = ort::value::TensorRef::from_array_view(emb.image_embeddings.view())
             .map_err(|e| anyhow::anyhow!("{e:?}"))?;
-        let hr0_v = ort::value::Value::from_array(emb.high_res_feats_0.clone())
+        let hr0_v = ort::value::TensorRef::from_array_view(emb.high_res_feats_0.view())
             .map_err(|e| anyhow::anyhow!("{e:?}"))?;
-        let hr1_v = ort::value::Value::from_array(emb.high_res_feats_1.clone())
+        let hr1_v = ort::value::TensorRef::from_array_view(emb.high_res_feats_1.view())
             .map_err(|e| anyhow::anyhow!("{e:?}"))?;
-        let pts_v = ort::value::Value::from_array(pts_arr).map_err(|e| anyhow::anyhow!("{e:?}"))?;
-        let lbl_v = ort::value::Value::from_array(lbl_arr).map_err(|e| anyhow::anyhow!("{e:?}"))?;
-        let msk_v = ort::value::Value::from_array(masks_in).map_err(|e| anyhow::anyhow!("{e:?}"))?;
-        let has_v = ort::value::Value::from_array(has_mask).map_err(|e| anyhow::anyhow!("{e:?}"))?;
+        let pts_v = ort::value::TensorRef::from_array_view(pts_arr.view())
+            .map_err(|e| anyhow::anyhow!("{e:?}"))?;
+        let lbl_v = ort::value::TensorRef::from_array_view(lbl_arr.view())
+            .map_err(|e| anyhow::anyhow!("{e:?}"))?;
+        let msk_v = ort::value::TensorRef::from_array_view(masks_in.view())
+            .map_err(|e| anyhow::anyhow!("{e:?}"))?;
+        let has_v = ort::value::TensorRef::from_array_view(has_mask.view())
+            .map_err(|e| anyhow::anyhow!("{e:?}"))?;
 
         let (m_shape, m_data, i_shape, i_data) = crate::session::SessionRunExt::run_shrunk(
             &mut self.decoder,
@@ -253,7 +257,8 @@ impl Sam2Segmenter {
         }
 
         let offset = best_idx * plane;
-        // Build cleaned binary mask at 256x256: morphological close (1-cell) + fill small interior holes (<3%)
+        // Build interior hole-fill map at 256x256 (only enclosed holes / closed interior gaps,
+        // NOT the outer silhouette, so bilinear logit thresholding keeps crisp anti-staircase edges).
         let mut bin_small = vec![0u8; plane];
         for i in 0..plane {
             if m_data[offset + i] > LOGIT_THRESH {
@@ -261,8 +266,14 @@ impl Sam2Segmenter {
             }
         }
         let cleaned_small = clean_small_mask(&bin_small, mw, mh);
+        let mut filled_interior = vec![0u8; plane];
+        for i in 0..plane {
+            if cleaned_small[i] > 127 && bin_small[i] <= 127 {
+                filled_interior[i] = 255;
+            }
+        }
 
-        // Upsample logits smoothly via bilinear interpolation, unioned with cleaned interior fill
+        // Upsample logits smoothly via bilinear interpolation, unioned ONLY with filled interior holes
         let ow = out_width.max(1);
         let oh = out_height.max(1);
         let mut out = GrayImage::new(ow, oh);
@@ -293,7 +304,7 @@ impl Sam2Segmenter {
                 let bot = v01 * (1.0 - tx) + v11 * tx;
                 let logit = top * (1.0 - ty) + bot * ty;
                 let xn = fx.round() as usize;
-                if logit > LOGIT_THRESH || cleaned_small[yn * mw + xn] > 127 {
+                if logit > LOGIT_THRESH || filled_interior[yn * mw + xn] > 127 {
                     out.put_pixel(x, y, image::Luma([255]));
                     min_x = min_x.min(x);
                     min_y = min_y.min(y);

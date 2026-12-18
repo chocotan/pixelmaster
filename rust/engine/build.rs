@@ -94,9 +94,16 @@ fn main() {
     for dir in &include_dirs {
         builder = builder.clang_arg(format!("-I{}", dir.display()));
     }
+    let bindings_path = out.join("libraw_bindings.rs");
     builder
         .generate()
         .expect("bindgen failed for libraw — need libclang and libraw headers")
-        .write_to_file(out.join("libraw_bindings.rs"))
+        .write_to_file(&bindings_path)
         .expect("write bindings");
+    println!("cargo:rustc-check-cfg=cfg(libraw_has_rawopcodes)");
+    if let Ok(generated) = std::fs::read_to_string(&bindings_path) {
+        if generated.contains("pub rawopcodes:") {
+            println!("cargo:rustc-cfg=libraw_has_rawopcodes");
+        }
+    }
 }

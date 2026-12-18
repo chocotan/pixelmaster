@@ -106,6 +106,7 @@ pub(crate) fn box_blur_gray_2d(src: &[f32], edge: usize, r: usize) -> Vec<f32> {
 
 /// Normalized convolution RGB blur with per-pixel weights `weights` (zero-weight exterior pixels
 /// never bleed into masked skin boundaries). Returns `(blurred_rgb, weight_coverage)`.
+#[allow(dead_code)]
 pub(crate) fn normalized_masked_blur_rgb(
     rgb: &[f32],
     weights: &[f32],

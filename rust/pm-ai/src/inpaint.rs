@@ -101,8 +101,9 @@ impl LamaInpaint {
         )?;
         let _ = dimensions;
         let prediction_512 = output_to_rgb(&data);
-        let prediction =
+        let mut prediction =
             restore_prediction(&prediction_512, image.width(), image.height(), transform);
+        apply_adaptive_luma_grain(image, &mut prediction, mask, protect_mask);
         Ok(compose_patch_outward(
             image,
             &prediction,
@@ -141,12 +142,84 @@ impl LamaInpaint {
         protect_mask: Option<&GrayImage>,
         opts: InpaintOptions,
     ) -> Result<Vec<AdaptivePatch>> {
+        self.inpaint_adaptive_with_options_and_cancel(
+            full_image,
+            full_mask,
+            protect_mask,
+            opts,
+            || Ok(()),
+        )
+    }
+
+    /// Adaptive connected-component inpainting with cancellation checks between components.
+    pub fn inpaint_adaptive_with_options_and_cancel<C>(
+        &mut self,
+        full_image: &RgbImage,
+        full_mask: &GrayImage,
+        protect_mask: Option<&GrayImage>,
+        opts: InpaintOptions,
+        check_cancel: C,
+    ) -> Result<Vec<AdaptivePatch>>
+    where
+        C: Fn() -> Result<()>,
+    {
         if opts.engine == InpaintEngine::Fast {
-            return fast_inpaint_adaptive(full_image, full_mask, protect_mask, opts);
+            return fast_inpaint_adaptive_with_cancel(
+                full_image,
+                full_mask,
+                protect_mask,
+                opts,
+                check_cancel,
+            );
         }
-        inpaint_adaptive_driver(full_image, full_mask, protect_mask, opts, |roi_img, roi_mask, roi_prot, feather| {
-            self.infer_with_options(roi_img, roi_mask, roi_prot, feather)
-        })
+        inpaint_adaptive_driver(
+            full_image,
+            full_mask,
+            protect_mask,
+            opts,
+            check_cancel,
+            |roi_img, roi_mask, roi_prot, feather| {
+                self.infer_with_options(roi_img, roi_mask, roi_prot, feather)
+            },
+        )
+    }
+
+    /// High-resolution local-ROI adaptive inpainting: extracts each mask component's 2.5x context
+    /// directly from a caller-provided high-resolution source renderer (capped at `MAX_HD_ROI_EDGE`
+    /// per ROI so small clutter gets full 1:1 sharpness into LaMa 512 without inflating huge masks).
+    pub fn inpaint_adaptive_hd_with_cancel<R, C>(
+        &mut self,
+        base_image: &RgbImage,
+        full_mask: &GrayImage,
+        protect_mask: Option<&GrayImage>,
+        opts: InpaintOptions,
+        mut render_hd_roi: R,
+        check_cancel: C,
+    ) -> Result<Vec<AdaptivePatch>>
+    where
+        R: FnMut([f32; 4], u32, u32) -> Result<Option<RgbImage>>,
+        C: Fn() -> Result<()>,
+    {
+        if opts.engine == InpaintEngine::Fast {
+            return fast_inpaint_adaptive_with_cancel(
+                base_image,
+                full_mask,
+                protect_mask,
+                opts,
+                check_cancel,
+            );
+        }
+        inpaint_adaptive_driver_ex(
+            base_image,
+            full_mask,
+            protect_mask,
+            opts,
+            &mut render_hd_roi,
+            check_cancel,
+            |roi_img, roi_mask, roi_prot, feather| {
+                self.infer_with_options(roi_img, roi_mask, roi_prot, feather)
+            },
+        )
     }
 }
 
@@ -157,11 +230,26 @@ pub fn fast_inpaint_adaptive(
     protect_mask: Option<&GrayImage>,
     opts: InpaintOptions,
 ) -> Result<Vec<AdaptivePatch>> {
+    fast_inpaint_adaptive_with_cancel(full_image, full_mask, protect_mask, opts, || Ok(()))
+}
+
+/// Fast CPU multi-scale harmonic inpainting with cancellation checks between components.
+pub fn fast_inpaint_adaptive_with_cancel<C>(
+    full_image: &RgbImage,
+    full_mask: &GrayImage,
+    protect_mask: Option<&GrayImage>,
+    opts: InpaintOptions,
+    check_cancel: C,
+) -> Result<Vec<AdaptivePatch>>
+where
+    C: Fn() -> Result<()>,
+{
     inpaint_adaptive_driver(
         full_image,
         full_mask,
         protect_mask,
         opts,
+        check_cancel,
         |roi_img, roi_mask, roi_prot, feather| {
             let prediction = fast_inpaint_roi(roi_img, roi_mask);
             Ok(compose_patch_outward(
@@ -175,16 +263,46 @@ pub fn fast_inpaint_adaptive(
     )
 }
 
-fn inpaint_adaptive_driver<F>(
+const MAX_HD_ROI_EDGE: u32 = 1024;
+
+fn inpaint_adaptive_driver<F, C>(
     full_image: &RgbImage,
     full_mask: &GrayImage,
     protect_mask: Option<&GrayImage>,
     opts: InpaintOptions,
-    mut solve_roi: F,
+    check_cancel: C,
+    solve_roi: F,
 ) -> Result<Vec<AdaptivePatch>>
 where
     F: FnMut(&RgbImage, &GrayImage, Option<&GrayImage>, Option<u32>) -> Result<RgbaImage>,
+    C: Fn() -> Result<()>,
 {
+    inpaint_adaptive_driver_ex(
+        full_image,
+        full_mask,
+        protect_mask,
+        opts,
+        &mut |_, _, _| Ok(None),
+        check_cancel,
+        solve_roi,
+    )
+}
+
+fn inpaint_adaptive_driver_ex<R, F, C>(
+    full_image: &RgbImage,
+    full_mask: &GrayImage,
+    protect_mask: Option<&GrayImage>,
+    opts: InpaintOptions,
+    render_hd_roi: &mut R,
+    check_cancel: C,
+    mut solve_roi: F,
+) -> Result<Vec<AdaptivePatch>>
+where
+    R: FnMut([f32; 4], u32, u32) -> Result<Option<RgbImage>>,
+    F: FnMut(&RgbImage, &GrayImage, Option<&GrayImage>, Option<u32>) -> Result<RgbaImage>,
+    C: Fn() -> Result<()>,
+{
+    check_cancel()?;
     let (fw, fh) = full_image.dimensions();
     anyhow::ensure!(full_mask.dimensions() == (fw, fh), "mask size mismatch");
     if let Some(pm) = protect_mask {
@@ -210,14 +328,16 @@ where
         }
     }
 
-    let components = extract_mask_components(&work_mask, 8);
+    let (components, comp_grid) = extract_mask_components_with_labels(&work_mask, 8);
     if components.is_empty() {
         return Ok(Vec::new());
     }
 
     let mut working_rgb = full_image.clone();
     let mut patches = Vec::with_capacity(components.len());
-    for comp_box in components {
+    for (comp_idx, comp_box) in components.into_iter().enumerate() {
+        check_cancel()?;
+        let comp_id = (comp_idx + 1) as u32;
         let [bx0, by0, bx1, by1] = comp_box;
         let bw = (bx1 - bx0).max(1);
         let bh = (by1 - by0).max(1);
@@ -241,43 +361,123 @@ where
         let rw = ctx_w.min(fw - rx0);
         let rh = ctx_h.min(fh - ry0);
 
-        let roi_img = image::imageops::crop_imm(&working_rgb, rx0, ry0, rw, rh).to_image();
+        let roi_rect_norm = [
+            rx0 as f32 / fw as f32,
+            ry0 as f32 / fh as f32,
+            (rx0 + rw) as f32 / fw as f32,
+            (ry0 + rh) as f32 / fh as f32,
+        ];
+        let base_roi_img = image::imageops::crop_imm(&working_rgb, rx0, ry0, rw, rh).to_image();
+        let hd_candidate = render_hd_roi(roi_rect_norm, rw, rh)?;
+        // Cap HD ROI working edge at MAX_HD_ROI_EDGE so small clutter gets sharp 1:1 context
+        // while large objects never bloat EDT or patch memory without improving 512px LaMa detail.
+        let (work_roi_img, work_rw, work_rh, hd_active) = match hd_candidate {
+            Some(hd) if hd.width() > rw || hd.height() > rh => {
+                let scale = (MAX_HD_ROI_EDGE as f32 / hd.width().max(hd.height()).max(1) as f32)
+                    .min(1.0);
+                let tw = ((hd.width() as f32 * scale).round() as u32).max(rw);
+                let th = ((hd.height() as f32 * scale).round() as u32).max(rh);
+                let resized = if tw != hd.width() || th != hd.height() {
+                    image::imageops::resize(&hd, tw, th, image::imageops::FilterType::Triangle)
+                } else {
+                    hd
+                };
+                (resized, tw, th, true)
+            }
+            _ => (base_roi_img, rw, rh, false),
+        };
+
         // Mask ALL `work_mask` pixels inside the ROI window (not just `comp_box`) so adjacent
         // fragments inside the context crop can never be copied back by LaMa FFC!
-        let mut roi_mask = GrayImage::new(rw, rh);
+        let mut roi_mask_base = GrayImage::new(rw, rh);
+        let mut comp_only_base = GrayImage::new(rw, rh);
         let mut has_fg = false;
         for y in 0..rh {
             for x in 0..rw {
                 if work_mask.get_pixel(rx0 + x, ry0 + y)[0] > 127 {
-                    roi_mask.put_pixel(x, y, image::Luma([255]));
+                    roi_mask_base.put_pixel(x, y, image::Luma([255]));
                     has_fg = true;
+                    if comp_grid.label_at(rx0 + x, ry0 + y) == comp_id {
+                        comp_only_base.put_pixel(x, y, image::Luma([255]));
+                    }
                 }
             }
         }
         if !has_fg {
             continue;
         }
-        let roi_prot = safe_protect
+        let roi_prot_base = safe_protect
             .as_ref()
             .map(|pm| image::imageops::crop_imm(pm, rx0, ry0, rw, rh).to_image());
 
-        let feather_r = resolve_feather_px(rw, rh, opts.feather_px);
-        let patch_rgba = solve_roi(&roi_img, &roi_mask, roi_prot.as_ref(), Some(feather_r))?;
+        let (roi_mask, comp_only_mask, roi_prot) = if hd_active {
+            let m = image::imageops::resize(
+                &roi_mask_base,
+                work_rw,
+                work_rh,
+                image::imageops::FilterType::Nearest,
+            );
+            let c = image::imageops::resize(
+                &comp_only_base,
+                work_rw,
+                work_rh,
+                image::imageops::FilterType::Nearest,
+            );
+            let p = roi_prot_base.as_ref().map(|pm| {
+                image::imageops::resize(pm, work_rw, work_rh, image::imageops::FilterType::Nearest)
+            });
+            (m, c, p)
+        } else {
+            (roi_mask_base, comp_only_base, roi_prot_base)
+        };
 
-        // Restrict compositing to this component's outward-feathered footprint so distant
-        // un-processed components keep their own dedicated ROI passes
-        let pad = feather_r + 2;
-        let px0 = bx0.saturating_sub(pad).max(rx0) - rx0;
-        let py0 = by0.saturating_sub(pad).max(ry0) - ry0;
-        let px1 = (bx1.saturating_add(pad)).min(rx0 + rw) - rx0;
-        let py1 = (by1.saturating_add(pad)).min(ry0 + rh) - ry0;
-        let tw = (px1 - px0).max(1);
-        let th = (py1 - py0).max(1);
+        let feather_r = resolve_feather_px(work_rw, work_rh, fw, fh, opts.feather_px);
+        let mut patch_rgba = solve_roi(&work_roi_img, &roi_mask, roi_prot.as_ref(), Some(feather_r))?;
+        check_cancel()?;
+
+        // Isolate this component's outward footprint so overlapping component bounding boxes
+        // never duplicate or bleed another component's alpha into this patch.
+        let own_footprint = dilate_disk_mask(&comp_only_mask, feather_r + 2);
+        for y in 0..work_rh {
+            for x in 0..work_rw {
+                if own_footprint.get_pixel(x, y)[0] <= 127 {
+                    patch_rgba.get_pixel_mut(x, y).0[3] = 0;
+                }
+            }
+        }
+
+        // Compute tight footprint in working ROI space and base image space
+        let sx = work_rw as f32 / rw as f32;
+        let sy = work_rh as f32 / rh as f32;
+        let pad_base = ((feather_r as f32 / sx.min(sy)).ceil() as u32) + 2;
+        let b_px0 = bx0.saturating_sub(pad_base).max(rx0) - rx0;
+        let b_py0 = by0.saturating_sub(pad_base).max(ry0) - ry0;
+        let b_px1 = (bx1.saturating_add(pad_base)).min(rx0 + rw) - rx0;
+        let b_py1 = (by1.saturating_add(pad_base)).min(ry0 + rh) - ry0;
+        let b_tw = (b_px1 - b_px0).max(1);
+        let b_th = (b_py1 - b_py0).max(1);
+
+        let w_px0 = ((b_px0 as f32 * sx).floor() as u32).min(work_rw.saturating_sub(1));
+        let w_py0 = ((b_py0 as f32 * sy).floor() as u32).min(work_rh.saturating_sub(1));
+        let w_px1 = ((b_px1 as f32 * sx).ceil() as u32).clamp(w_px0 + 1, work_rw);
+        let w_py1 = ((b_py1 as f32 * sy).ceil() as u32).clamp(w_py0 + 1, work_rh);
+        let w_tw = (w_px1 - w_px0).max(1);
+        let w_th = (w_py1 - w_py0).max(1);
 
         // Blend into `working_rgb` so subsequent overlapping ROIs see already-erased background
-        for y in py0..(py0 + th) {
-            for x in px0..(px0 + tw) {
-                let p = patch_rgba.get_pixel(x, y).0;
+        let base_blend_rgba: std::borrow::Cow<'_, RgbaImage> = if hd_active {
+            std::borrow::Cow::Owned(image::imageops::resize(
+                &patch_rgba,
+                rw,
+                rh,
+                image::imageops::FilterType::Triangle,
+            ))
+        } else {
+            std::borrow::Cow::Borrowed(&patch_rgba)
+        };
+        for y in b_py0..(b_py0 + b_th) {
+            for x in b_px0..(b_px0 + b_tw) {
+                let p = base_blend_rgba.get_pixel(x, y).0;
                 if p[3] == 0 {
                     continue;
                 }
@@ -292,13 +492,17 @@ where
             }
         }
 
-        let tight = image::imageops::crop_imm(&patch_rgba, px0, py0, tw, th).to_image();
+        let tight = image::imageops::crop_imm(&patch_rgba, w_px0, w_py0, w_tw, w_th).to_image();
+        let norm_x0 = (rx0 as f32 + w_px0 as f32 / sx) / fw as f32;
+        let norm_y0 = (ry0 as f32 + w_py0 as f32 / sy) / fh as f32;
+        let norm_x1 = (rx0 as f32 + (w_px0 + w_tw) as f32 / sx) / fw as f32;
+        let norm_y1 = (ry0 as f32 + (w_py0 + w_th) as f32 / sy) / fh as f32;
         patches.push(AdaptivePatch {
             rect_norm: [
-                (rx0 + px0) as f32 / fw as f32,
-                (ry0 + py0) as f32 / fh as f32,
-                (rx0 + px0 + tw) as f32 / fw as f32,
-                (ry0 + py0 + th) as f32 / fh as f32,
+                norm_x0.clamp(0.0, 1.0),
+                norm_y0.clamp(0.0, 1.0),
+                norm_x1.clamp(0.0, 1.0),
+                norm_y1.clamp(0.0, 1.0),
             ],
             rgba: tight,
         });
@@ -328,7 +532,18 @@ pub fn normalize_dilate_px(dilate_px: u32, img_w: u32, img_h: u32, from_sam2: bo
     scaled.max(floor)
 }
 
-fn resolve_feather_px(w: u32, h: u32, explicit: Option<u32>) -> u32 {
+fn resolve_feather_px(roi_w: u32, roi_h: u32, img_w: u32, img_h: u32, explicit: Option<u32>) -> u32 {
+    if let Some(f) = explicit {
+        // Scale explicit feather from 1024px-normalized UI units consistently with `normalize_dilate_px`.
+        let scale = img_w.min(img_h).max(1) as f32 / 1024.0;
+        let scaled = ((f as f32) * scale).round() as u32;
+        return scaled.clamp(1, 48);
+    }
+    let shortest = roi_w.min(roi_h).max(1) as f32;
+    (shortest * 0.015).round().clamp(4.0, 16.0) as u32
+}
+
+fn resolve_feather_px_local(w: u32, h: u32, explicit: Option<u32>) -> u32 {
     if let Some(f) = explicit {
         return f.clamp(1, 48);
     }
@@ -440,12 +655,39 @@ pub fn dilate_mask(mask: &GrayImage, radius: u32) -> GrayImage {
     dilate_disk_mask(mask, radius)
 }
 
-/// Extract connected-component bounding boxes `[x0, y0, x1, y1]` (on a downscaled grid for speed)
-/// and merge boxes that are very close together (`merge_gap` px).
-fn extract_mask_components(mask: &GrayImage, min_pixels: u32) -> Vec<[u32; 4]> {
+struct ComponentLabelGrid {
+    stride: u32,
+    gw: u32,
+    gh: u32,
+    labels: Vec<u32>,
+}
+
+impl ComponentLabelGrid {
+    fn label_at(&self, x: u32, y: u32) -> u32 {
+        let gx = (x / self.stride).min(self.gw.saturating_sub(1));
+        let gy = (y / self.stride).min(self.gh.saturating_sub(1));
+        self.labels[(gy * self.gw + gx) as usize]
+    }
+}
+
+/// Extract connected-component bounding boxes `[x0, y0, x1, y1]` (on a downscaled grid for speed),
+/// merge nearby boxes (`merge_gap` px), and return the merged component label grid so overlapping
+/// component bounding boxes stay cleanly isolated.
+fn extract_mask_components_with_labels(
+    mask: &GrayImage,
+    min_pixels: u32,
+) -> (Vec<[u32; 4]>, ComponentLabelGrid) {
     let (w, h) = mask.dimensions();
     if w == 0 || h == 0 {
-        return Vec::new();
+        return (
+            Vec::new(),
+            ComponentLabelGrid {
+                stride: 1,
+                gw: 0,
+                gh: 0,
+                labels: Vec::new(),
+            },
+        );
     }
     let stride = (w.max(h) / 256).clamp(1, 8);
     let gw = (w + stride - 1) / stride;
@@ -459,21 +701,25 @@ fn extract_mask_components(mask: &GrayImage, min_pixels: u32) -> Vec<[u32; 4]> {
             }
         }
     }
-    let mut visited = vec![false; (gw * gh) as usize];
-    let mut boxes: Vec<[u32; 4]> = Vec::new();
+    let mut labels = vec![0u32; (gw * gh) as usize];
+    let mut raw_boxes: Vec<([u32; 4], u32)> = Vec::new();
+    let mut next_label = 1u32;
     let mut queue = std::collections::VecDeque::new();
+    let mut cells = Vec::new();
     for sy in 0..gh {
         for sx in 0..gw {
             let si = (sy * gw + sx) as usize;
-            if grid[si] == 0 || visited[si] {
+            if grid[si] == 0 || labels[si] != 0 {
                 continue;
             }
-            visited[si] = true;
+            let lbl = next_label;
+            next_label += 1;
+            labels[si] = lbl;
             queue.push_back((sx, sy));
+            cells.clear();
             let (mut x0, mut y0, mut x1, mut y1) = (sx, sy, sx, sy);
-            let mut cnt = 0u32;
             while let Some((cx, cy)) = queue.pop_front() {
-                cnt += 1;
+                cells.push((cy * gw + cx) as usize);
                 x0 = x0.min(cx);
                 y0 = y0.min(cy);
                 x1 = x1.max(cx);
@@ -483,44 +729,74 @@ fn extract_mask_components(mask: &GrayImage, min_pixels: u32) -> Vec<[u32; 4]> {
                     let ny = cy as i32 + dy;
                     if nx >= 0 && ny >= 0 && (nx as u32) < gw && (ny as u32) < gh {
                         let ni = (ny as u32 * gw + nx as u32) as usize;
-                        if grid[ni] != 0 && !visited[ni] {
-                            visited[ni] = true;
+                        if grid[ni] != 0 && labels[ni] == 0 {
+                            labels[ni] = lbl;
                             queue.push_back((nx as u32, ny as u32));
                         }
                     }
                 }
             }
-            if cnt * stride * stride >= min_pixels {
-                boxes.push([
-                    x0 * stride,
-                    y0 * stride,
-                    ((x1 + 1) * stride).min(w),
-                    ((y1 + 1) * stride).min(h),
-                ]);
+            if (cells.len() as u32) * stride * stride >= min_pixels {
+                raw_boxes.push((
+                    [
+                        x0 * stride,
+                        y0 * stride,
+                        ((x1 + 1) * stride).min(w),
+                        ((y1 + 1) * stride).min(h),
+                    ],
+                    lbl,
+                ));
+            } else {
+                for &idx in &cells {
+                    labels[idx] = 0;
+                }
             }
         }
     }
-    // Merge nearby boxes within 24px gap so fragmented mask pieces stay coherent
+    // Track label remapping when merging nearby boxes within 24px gap
+    let mut remap: Vec<u32> = (0..next_label).collect();
+    let mut boxes: Vec<([u32; 4], Vec<u32>)> =
+        raw_boxes.into_iter().map(|(b, l)| (b, vec![l])).collect();
     let gap = 24u32;
     let mut merged = true;
     while merged {
         merged = false;
         'outer: for i in 0..boxes.len() {
             for j in (i + 1)..boxes.len() {
-                let a = boxes[i];
-                let b = boxes[j];
+                let a = boxes[i].0;
+                let b = boxes[j].0;
                 let overlap_x = a[0] <= b[2].saturating_add(gap) && b[0] <= a[2].saturating_add(gap);
                 let overlap_y = a[1] <= b[3].saturating_add(gap) && b[1] <= a[3].saturating_add(gap);
                 if overlap_x && overlap_y {
-                    boxes[i] = [a[0].min(b[0]), a[1].min(b[1]), a[2].max(b[2]), a[3].max(b[3])];
-                    boxes.remove(j);
+                    boxes[i].0 = [a[0].min(b[0]), a[1].min(b[1]), a[2].max(b[2]), a[3].max(b[3])];
+                    let moved = boxes.remove(j).1;
+                    boxes[i].1.extend(moved);
                     merged = true;
                     break 'outer;
                 }
             }
         }
     }
-    boxes
+    let mut final_boxes = Vec::with_capacity(boxes.len());
+    for (idx, (b, members)) in boxes.into_iter().enumerate() {
+        let final_id = (idx + 1) as u32;
+        for m in members {
+            remap[m as usize] = final_id;
+        }
+        final_boxes.push(b);
+    }
+    for l in &mut labels {
+        *l = remap[*l as usize];
+    }
+    (
+        final_boxes,
+        ComponentLabelGrid {
+            stride,
+            gw,
+            gh,
+            labels,
+        },
+    )
 }
 
 mod executor;
@@ -683,6 +959,98 @@ fn output_to_rgb(data: &[f32]) -> RgbImage {
 /// - Outward feather ring (`0 < dist <= feather_r`, excluding `protect_mask`): smooth cosine `255 -> 0`.
 /// - 2px alpha=0 halo outside the feather ring stores predicted RGB so bilinear zoom/export never
 ///   pulls raw object colors from zero-alpha neighbors.
+/// Match surrounding ISO luma micro-grain on Deep LaMa predictions so upscaled 512px regions
+/// blend naturally into noisy/high-ISO photos without looking waxy. Skips smooth bokeh/flat zones.
+fn apply_adaptive_luma_grain(
+    original: &RgbImage,
+    prediction: &mut RgbImage,
+    core_mask: &GrayImage,
+    protect_mask: Option<&GrayImage>,
+) {
+    let (w, h) = original.dimensions();
+    if w < 8 || h < 8 {
+        return;
+    }
+    let dist_sq = edt_sq_2d(core_mask);
+    let wu = w as usize;
+    let ring_lo = 4.0f32; // 2px outside mask
+    let ring_hi = 196.0f32; // 14px outside mask
+    let luma = |img: &RgbImage, x: u32, y: u32| -> f32 {
+        let p = img.get_pixel(x, y).0;
+        0.299 * p[0] as f32 + 0.587 * p[1] as f32 + 0.114 * p[2] as f32
+    };
+    let mut src_var = 0.0f64;
+    let mut pred_var = 0.0f64;
+    let mut cnt = 0u64;
+    for y in 1..(h - 1) {
+        let row = y as usize * wu;
+        for x in 1..(w - 1) {
+            let d2 = dist_sq[row + x as usize];
+            if !(ring_lo..=ring_hi).contains(&d2) {
+                continue;
+            }
+            if protect_mask.is_some_and(|pm| pm.get_pixel(x, y)[0] > 127) {
+                continue;
+            }
+            let c = luma(original, x, y);
+            let avg = 0.25
+                * (luma(original, x - 1, y)
+                    + luma(original, x + 1, y)
+                    + luma(original, x, y - 1)
+                    + luma(original, x, y + 1));
+            let d = c - avg;
+            // Ignore strong structural edges (> 14 luma units) so only sensor noise is measured
+            if d.abs() > 14.0 {
+                continue;
+            }
+            src_var += (d * d) as f64;
+            let pc = luma(prediction, x, y);
+            let pavg = 0.25
+                * (luma(prediction, x - 1, y)
+                    + luma(prediction, x + 1, y)
+                    + luma(prediction, x, y - 1)
+                    + luma(prediction, x, y + 1));
+            let pd = pc - pavg;
+            pred_var += (pd * pd) as f64;
+            cnt += 1;
+        }
+    }
+    if cnt < 24 {
+        return;
+    }
+    let src_std = (src_var / cnt as f64).sqrt() as f32;
+    let pred_std = (pred_var / cnt as f64).sqrt() as f32;
+    let deficit = (src_std - pred_std).max(0.0);
+    // Do not inject synthetic grain into clean/smooth studio or bokeh backgrounds.
+    if deficit < 0.45 {
+        return;
+    }
+    let amp = (deficit * 0.85).min(4.2);
+    for y in 0..h {
+        let row = y as usize * wu;
+        for x in 0..w {
+            if dist_sq[row + x as usize] > 0.0 {
+                continue;
+            }
+            if protect_mask.is_some_and(|pm| pm.get_pixel(x, y)[0] > 127) {
+                continue;
+            }
+            // Deterministic triangular-PDF pseudo-grain (approximates Gaussian better than uniform)
+            let h1 = (x.wrapping_mul(374_761_393) ^ y.wrapping_mul(668_265_263))
+                .wrapping_mul(1_274_126_177);
+            let h2 = (x.wrapping_mul(2_246_822_519) ^ y.wrapping_mul(3_266_489_917))
+                .wrapping_mul(668_265_263);
+            let u1 = ((h1 ^ (h1 >> 16)) & 0xFFFF) as f32 / 65535.0;
+            let u2 = ((h2 ^ (h2 >> 16)) & 0xFFFF) as f32 / 65535.0;
+            let delta = (u1 - u2) * 1.6 * amp;
+            let p = prediction.get_pixel_mut(x, y);
+            p.0[0] = (p.0[0] as f32 + delta).round().clamp(0.0, 255.0) as u8;
+            p.0[1] = (p.0[1] as f32 + delta).round().clamp(0.0, 255.0) as u8;
+            p.0[2] = (p.0[2] as f32 + delta).round().clamp(0.0, 255.0) as u8;
+        }
+    }
+}
+
 pub fn compose_patch_outward(
     original: &RgbImage,
     prediction: &RgbImage,
@@ -693,7 +1061,7 @@ pub fn compose_patch_outward(
     assert_eq!(original.dimensions(), prediction.dimensions());
     assert_eq!(original.dimensions(), core_mask.dimensions());
     let (w, h) = original.dimensions();
-    let feather_r = resolve_feather_px(w, h, feather_px) as f32;
+    let feather_r = resolve_feather_px_local(w, h, feather_px) as f32;
     let dist_sq = edt_sq_2d(core_mask);
     let max_d = feather_r + 2.0;
     let max_d2 = max_d * max_d;

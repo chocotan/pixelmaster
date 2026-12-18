@@ -177,12 +177,12 @@ impl Desktop {
     }
 
     pub(super) fn save(&mut self, ctx: &egui::Context) {
-        if self.editor.tool_pending || self.file_op.is_some() {
+        if self.editor.is_modal_busy() || self.file_op.is_some() {
             self.error = Some("暂未保存，请等待当前操作完成后重试".into());
             return;
         }
-        if !self.finish_crop(true) {
-            self.error = Some("暂未保存，请先确认或取消构图调整".into());
+        if !self.finish_exclusive_activity(true) {
+            self.error = Some("暂未保存，请先确认或取消当前工具模式".into());
             return;
         }
         self.commit(None);
@@ -199,11 +199,11 @@ impl Desktop {
     }
 
     pub(super) fn request_leave(&mut self, ctx: &egui::Context, leave: Leave) {
-        if !self.finish_crop(true) {
+        if self.file_op.is_some() || self.editor.is_modal_busy() {
+            self.error = Some("请等待当前任务完成后再关闭或切换".into());
             return;
         }
-        if self.file_op.is_some() || self.editor.tool_pending {
-            self.error = Some("请等待当前写入完成后再关闭".into());
+        if !self.finish_exclusive_activity(true) {
             return;
         }
         if self.export.busy() {
@@ -224,6 +224,8 @@ impl Desktop {
         self.doc = None;
         self.modified = 0;
         self.saved = 0;
+        self.editor.ai_remove.cancel_active_silent();
+        self.worker.unload_ai_remove_models();
         self.editor = PhotoSession::empty(self.editor.source + 1);
         if leave == Leave::Quit {
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);

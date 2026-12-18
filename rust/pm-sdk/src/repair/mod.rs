@@ -114,6 +114,11 @@ pub struct AiInpaintPatch {
     pub base_alpha: Option<Vec<u8>>,
     /// Cached lossless PNG Base64 payload to avoid re-encoding unchanged patches on every `export_state_json`.
     pub cached_png_b64: Option<String>,
+    /// Cached lossless grayscale PNG Base64 for `base_alpha` to avoid re-encoding on every save.
+    pub cached_base_alpha_b64: Option<String>,
+    /// Crop settings active when this patch was synthesized, used to reproject cleanly if the user
+    /// later crops, rotates, or flips the photo.
+    pub source_crop: Option<pm_engine::crop::CropSettings>,
 }
 
 #[derive(Clone, Debug)]
@@ -124,11 +129,12 @@ enum RepairOp {
 
 #[cfg(feature = "wgpu-backend")]
 impl RepairOp {
-    fn bounds(&self, full: [u32; 2]) -> ViewportRect {
+    fn bounds(&self, full: [u32; 2], crop_ctx: Option<([u32; 2], pm_engine::crop::CropSettings)>) -> ViewportRect {
         match self {
             Self::Stroke(stroke) => stroke.bounds(full),
             Self::AiPatches(patches) => patches.iter().fold(ViewportRect::default(), |rect, patch| {
-                let [x0, y0, x1, y1] = patch.rect_norm;
+                let rect_norm = patch_display_bounds_norm(patch, crop_ctx);
+                let [x0, y0, x1, y1] = rect_norm;
                 let [w, h] = full.map(|size| size as f32);
                 rect.union(ViewportRect::from_bounds((x0 * w).floor() as u32, (y0 * h).floor() as u32,
                     (x1 * w).ceil() as u32, (y1 * h).ceil() as u32).clamp_to_canvas(full[0], full[1]))
@@ -142,6 +148,9 @@ pub struct RepairState {
     ops: Vec<RepairOp>,
     redo_ops: Vec<RepairOp>,
     revision: u64,
+    /// Transient render-time source dimensions + active crop used to reproject `AiInpaintPatch`
+    /// instances authored under an earlier crop/rotation/flip. Not serialized.
+    render_crop_ctx: Option<([u32; 2], pm_engine::crop::CropSettings)>,
 }
 
 impl RepairState {
@@ -192,6 +201,42 @@ impl RepairState {
             }
         }
         h.finalize().into()
+    }
+
+    pub fn set_render_crop_context(
+        &mut self,
+        source_size: [u32; 2],
+        crop: pm_engine::crop::CropSettings,
+    ) {
+        self.render_crop_ctx = Some((source_size, crop));
+    }
+
+    pub fn at_capacity(&self) -> bool {
+        self.ops.len() >= MAX_REPAIR_STROKES
+    }
+
+    pub fn max_operations() -> usize {
+        MAX_REPAIR_STROKES
+    }
+
+    pub fn ai_patch_op_count(&self) -> usize {
+        self.ops
+            .iter()
+            .filter(|op| matches!(op, RepairOp::AiPatches(p) if !p.is_empty()))
+            .count()
+    }
+
+    /// Clear only AI removal patch batches while preserving manual Spot/Patch/Stamp strokes.
+    pub fn clear_ai_patches(&mut self) -> bool {
+        let before = self.ops.len();
+        self.ops.retain(|op| !matches!(op, RepairOp::AiPatches(_)));
+        if self.ops.len() != before {
+            self.redo_ops.clear();
+            self.revision = self.revision.wrapping_add(1);
+            true
+        } else {
+            false
+        }
     }
 
     pub fn count(&self) -> usize {
@@ -251,9 +296,10 @@ impl RepairState {
             .any(|op| matches!(op, RepairOp::AiPatches(p) if !p.is_empty()))
     }
 
-    /// Post-apply mask erase-back brush on the most recent AI inpaint patch batch:
-    /// - `restore == false`: paint back original photo pixels (reduce patch alpha toward 0)
-    /// - `restore == true`: bring back the AI-erased pixels (restore patch alpha toward `base_alpha`)
+    /// Post-apply mask erase-back brush across ALL active AI inpaint patch batches
+    /// (most recent first) so users can restore original pixels from any earlier AI erasure.
+    /// Encoding of modified PNG payloads is deferred until `export_state_json()` so dragging
+    /// stays smooth and non-stuttering.
     pub fn erase_back_last_ai_patch(
         &mut self,
         points: &[[f32; 2]],
@@ -267,12 +313,6 @@ impl RepairState {
         if points.is_empty() || !radius.is_finite() {
             return false;
         }
-        let Some(patches) = self.ops.iter_mut().rev().find_map(|op| match op {
-            RepairOp::AiPatches(p) if !p.is_empty() => Some(p),
-            _ => None,
-        }) else {
-            return false;
-        };
         let cw = canvas_w.max(1) as f32;
         let ch = canvas_h.max(1) as f32;
         let r_norm = radius.clamp(0.002, 0.35);
@@ -281,76 +321,90 @@ impl RepairState {
         let r_norm_y = r_px / ch;
         let feather_c = feather.clamp(0.0, 1.0);
         let opacity_c = opacity.clamp(0.01, 1.0);
-        let pts_px: Vec<[f32; 2]> = points.iter().map(|p| [p[0] * cw, p[1] * ch]).collect();
+        let crop_ctx = self.render_crop_ctx;
         let mut modified = false;
 
-        for patch in patches.iter_mut() {
-            if patch.width == 0 || patch.height == 0 {
+        for op in self.ops.iter_mut().rev() {
+            let RepairOp::AiPatches(patches) = op else {
                 continue;
-            }
-            let [nx0, ny0, nx1, ny1] = patch.rect_norm;
-            let nw = (nx1 - nx0).max(1e-6);
-            let nh = (ny1 - ny0).max(1e-6);
-
-            // Quick bounding check against stroke polyline
-            let mut min_x = f32::INFINITY;
-            let mut min_y = f32::INFINITY;
-            let mut max_x = f32::NEG_INFINITY;
-            let mut max_y = f32::NEG_INFINITY;
-            for p in points {
-                min_x = min_x.min(p[0]);
-                min_y = min_y.min(p[1]);
-                max_x = max_x.max(p[0]);
-                max_y = max_y.max(p[1]);
-            }
-            if max_x + r_norm_x < nx0
-                || min_x - r_norm_x > nx1
-                || max_y + r_norm_y < ny0
-                || min_y - r_norm_y > ny1
-            {
-                continue;
-            }
-
-            if patch.base_alpha.is_none() {
-                let mut orig = Vec::with_capacity((patch.width * patch.height) as usize);
-                for chunk in patch.rgba.chunks_exact(4) {
-                    orig.push(chunk[3]);
-                }
-                patch.base_alpha = Some(orig);
-            }
-            let base_alpha = patch.base_alpha.as_ref().unwrap();
-            let pw = patch.width as usize;
-            let ph = patch.height as usize;
-            let mut patch_modified = false;
-
-            for py in 0..ph {
-                let ny = ny0 + ((py as f32 + 0.5) / ph as f32) * nh;
-                if ny + r_norm_y < min_y || ny - r_norm_y > max_y {
+            };
+            for patch in patches.iter_mut() {
+                if patch.width == 0 || patch.height == 0 {
                     continue;
                 }
-                let cy = ny * ch;
-                for px in 0..pw {
-                    let nx = nx0 + ((px as f32 + 0.5) / pw as f32) * nw;
-                    if nx + r_norm_x < min_x || nx - r_norm_x > max_x {
+                let mapped_points: Vec<[f32; 2]> = points
+                    .iter()
+                    .filter_map(|&p| map_current_to_patch_crop(p, patch.source_crop, crop_ctx))
+                    .collect();
+                if mapped_points.is_empty() {
+                    continue;
+                }
+                let [nx0, ny0, nx1, ny1] = patch.rect_norm;
+                let nw = (nx1 - nx0).max(1e-6);
+                let nh = (ny1 - ny0).max(1e-6);
+
+                let mut min_x = f32::INFINITY;
+                let mut min_y = f32::INFINITY;
+                let mut max_x = f32::NEG_INFINITY;
+                let mut max_y = f32::NEG_INFINITY;
+                for p in &mapped_points {
+                    min_x = min_x.min(p[0]);
+                    min_y = min_y.min(p[1]);
+                    max_x = max_x.max(p[0]);
+                    max_y = max_y.max(p[1]);
+                }
+                if max_x + r_norm_x < nx0
+                    || min_x - r_norm_x > nx1
+                    || max_y + r_norm_y < ny0
+                    || min_y - r_norm_y > ny1
+                {
+                    continue;
+                }
+
+                if patch.base_alpha.is_none() {
+                    let mut orig = Vec::with_capacity((patch.width * patch.height) as usize);
+                    for chunk in patch.rgba.chunks_exact(4) {
+                        orig.push(chunk[3]);
+                    }
+                    patch.base_alpha = Some(orig);
+                    patch.cached_base_alpha_b64 = None;
+                }
+                let base_alpha = patch.base_alpha.as_ref().unwrap();
+                let pts_px: Vec<[f32; 2]> = mapped_points.iter().map(|p| [p[0] * cw, p[1] * ch]).collect();
+                let pw = patch.width as usize;
+                let ph = patch.height as usize;
+                let mut patch_modified = false;
+
+                for py in 0..ph {
+                    let ny = ny0 + ((py as f32 + 0.5) / ph as f32) * nh;
+                    if ny + r_norm_y < min_y || ny - r_norm_y > max_y {
                         continue;
                     }
-                    let w = stroke_alpha([nx * cw, cy], &pts_px, r_px, feather_c, opacity_c);
-                    if w <= 1e-4 {
-                        continue;
-                    }
-                    let idx = py * pw + px;
-                    let cur = patch.rgba[idx * 4 + 3] as f32;
-                    let target = if restore { base_alpha[idx] as f32 } else { 0.0 };
-                    let next = (cur + (target - cur) * w).round().clamp(0.0, 255.0) as u8;
-                    if next != patch.rgba[idx * 4 + 3] {
-                        patch.rgba[idx * 4 + 3] = next;
-                        patch_modified = true;
-                        modified = true;
+                    let cy = ny * ch;
+                    for px in 0..pw {
+                        let nx = nx0 + ((px as f32 + 0.5) / pw as f32) * nw;
+                        if nx + r_norm_x < min_x || nx - r_norm_x > max_x {
+                            continue;
+                        }
+                        let w = stroke_alpha([nx * cw, cy], &pts_px, r_px, feather_c, opacity_c);
+                        if w <= 1e-4 {
+                            continue;
+                        }
+                        let idx = py * pw + px;
+                        let cur = patch.rgba[idx * 4 + 3] as f32;
+                        let target = if restore { base_alpha[idx] as f32 } else { 0.0 };
+                        let next = (cur + (target - cur) * w).round().clamp(0.0, 255.0) as u8;
+                        if next != patch.rgba[idx * 4 + 3] {
+                            patch.rgba[idx * 4 + 3] = next;
+                            patch_modified = true;
+                            modified = true;
+                        }
                     }
                 }
-            }
-            if patch_modified {
-                patch.cached_png_b64 = encode_rgba_png_b64(patch.width, patch.height, &patch.rgba);
+                if patch_modified {
+                    // Defer PNG re-encoding until serialization so interactive strokes stay snappy.
+                    patch.cached_png_b64 = None;
+                }
             }
         }
 
@@ -441,6 +495,8 @@ impl RepairState {
             png_b64: String,
             #[serde(skip_serializing_if = "Option::is_none")]
             base_alpha_b64: Option<String>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            source_crop: Option<pm_engine::crop::CropSettings>,
         }
         #[derive(Serialize)]
         #[serde(tag = "kind", rename_all = "camelCase")]
@@ -468,15 +524,20 @@ impl RepairState {
                             .or_else(|| encode_rgba_png_b64(p.width, p.height, &p.rgba));
                         if let Some(png_b64) = png_b64 {
                             let base_alpha_b64 = p
-                                .base_alpha
-                                .as_deref()
-                                .and_then(|ba| encode_gray_png_b64(p.width, p.height, ba));
+                                .cached_base_alpha_b64
+                                .clone()
+                                .or_else(|| {
+                                    p.base_alpha
+                                        .as_deref()
+                                        .and_then(|ba| encode_gray_png_b64(p.width, p.height, ba))
+                                });
                             saved.push(SavedAiPatch {
                                 rect_norm: p.rect_norm,
                                 width: p.width,
                                 height: p.height,
                                 png_b64,
                                 base_alpha_b64,
+                                source_crop: p.source_crop,
                             });
                         }
                     }
@@ -509,6 +570,8 @@ impl RepairState {
             png_b64: String,
             #[serde(default)]
             base_alpha_b64: Option<String>,
+            #[serde(default)]
+            source_crop: Option<pm_engine::crop::CropSettings>,
         }
         #[derive(Deserialize)]
         #[serde(tag = "kind", rename_all = "camelCase")]
@@ -569,6 +632,8 @@ impl RepairState {
                                     rgba,
                                     base_alpha,
                                     cached_png_b64: Some(p.png_b64),
+                                    cached_base_alpha_b64: p.base_alpha_b64,
+                                    source_crop: p.source_crop,
                                 });
                             }
                             staged.push_ai_patches(decoded);
@@ -660,6 +725,7 @@ impl RepairState {
     fn apply_ops(&mut self, rgba: &mut [u8], region: ViewportRect, [full_w, full_h]: [u32; 2], persist: bool) {
         let ViewportRect { x: origin_x, y: origin_y, width, height } = region;
         if region.is_empty() || full_w < 2 || full_h < 2 { return; }
+        let crop_ctx = self.render_crop_ctx;
         for op in &mut self.ops {
             match op {
                 RepairOp::Stroke(stroke) => {
@@ -676,9 +742,181 @@ impl RepairState {
                 }
                 RepairOp::AiPatches(patches) => {
                     for patch in patches.iter() {
-                        apply_ai_patch_region(rgba, width, height, origin_x, origin_y, full_w, full_h, patch);
+                        apply_ai_patch_region_with_crop(
+                            rgba, width, height, origin_x, origin_y, full_w, full_h, patch, crop_ctx,
+                        );
                     }
                 }
+            }
+        }
+    }
+}
+
+fn map_current_to_patch_crop(
+    uv: [f32; 2],
+    patch_crop: Option<pm_engine::crop::CropSettings>,
+    crop_ctx: Option<([u32; 2], pm_engine::crop::CropSettings)>,
+) -> Option<[f32; 2]> {
+    let (Some(old_crop), Some((src_size, cur_crop))) = (patch_crop, crop_ctx) else {
+        return Some(uv);
+    };
+    if old_crop == cur_crop {
+        return Some(uv);
+    }
+    let size = pm_engine::crop::SourceSize {
+        width: src_size[0].max(1),
+        height: src_size[1].max(1),
+    };
+    let cur_frame = cur_crop.frame(size).ok()?;
+    let old_frame = old_crop.frame(size).ok()?;
+    let src_pt = cur_frame.output_to_source([uv[0] as f64, uv[1] as f64]);
+    let old_uv = old_frame.source_to_output(src_pt);
+    Some([old_uv[0] as f32, old_uv[1] as f32])
+}
+
+fn patch_display_bounds_norm(
+    patch: &AiInpaintPatch,
+    crop_ctx: Option<([u32; 2], pm_engine::crop::CropSettings)>,
+) -> [f32; 4] {
+    let (Some(old_crop), Some((src_size, cur_crop))) = (patch.source_crop, crop_ctx) else {
+        return patch.rect_norm;
+    };
+    if old_crop == cur_crop {
+        return patch.rect_norm;
+    }
+    let size = pm_engine::crop::SourceSize {
+        width: src_size[0].max(1),
+        height: src_size[1].max(1),
+    };
+    let (Ok(old_frame), Ok(cur_frame)) = (old_crop.frame(size), cur_crop.frame(size)) else {
+        return patch.rect_norm;
+    };
+    let [nx0, ny0, nx1, ny1] = patch.rect_norm;
+    let corners = [
+        [nx0 as f64, ny0 as f64],
+        [nx1 as f64, ny0 as f64],
+        [nx0 as f64, ny1 as f64],
+        [nx1 as f64, ny1 as f64],
+    ];
+    let mut min_x = f32::INFINITY;
+    let mut min_y = f32::INFINITY;
+    let mut max_x = f32::NEG_INFINITY;
+    let mut max_y = f32::NEG_INFINITY;
+    for c in corners {
+        let src_pt = old_frame.output_to_source(c);
+        let cur_uv = cur_frame.source_to_output(src_pt);
+        min_x = min_x.min(cur_uv[0] as f32);
+        min_y = min_y.min(cur_uv[1] as f32);
+        max_x = max_x.max(cur_uv[0] as f32);
+        max_y = max_y.max(cur_uv[1] as f32);
+    }
+    [
+        min_x.clamp(0.0, 1.0),
+        min_y.clamp(0.0, 1.0),
+        max_x.clamp(0.0, 1.0),
+        max_y.clamp(0.0, 1.0),
+    ]
+}
+
+fn apply_ai_patch_region_with_crop(
+    rgba: &mut [u8],
+    width: u32,
+    height: u32,
+    origin_x: u32,
+    origin_y: u32,
+    full_w: u32,
+    full_h: u32,
+    patch: &AiInpaintPatch,
+    crop_ctx: Option<([u32; 2], pm_engine::crop::CropSettings)>,
+) {
+    let reproject = match (patch.source_crop, crop_ctx) {
+        (Some(old_crop), Some((src_size, cur_crop))) if old_crop != cur_crop => {
+            let size = pm_engine::crop::SourceSize {
+                width: src_size[0].max(1),
+                height: src_size[1].max(1),
+            };
+            match (cur_crop.frame(size), old_crop.frame(size)) {
+                (Ok(cf), Ok(of)) => Some((cf, of)),
+                _ => None,
+            }
+        }
+        _ => None,
+    };
+    let Some((cur_frame, old_frame)) = reproject else {
+        apply_ai_patch_region(rgba, width, height, origin_x, origin_y, full_w, full_h, patch);
+        return;
+    };
+    if patch.width == 0
+        || patch.height == 0
+        || patch.rgba.len() < (patch.width * patch.height * 4) as usize
+    {
+        return;
+    }
+    let [bx0, by0, bx1, by1] = patch_display_bounds_norm(patch, crop_ctx);
+    let dx0 = (bx0 * full_w as f32).floor() as i64;
+    let dy0 = (by0 * full_h as f32).floor() as i64;
+    let dx1 = (bx1 * full_w as f32).ceil() as i64;
+    let dy1 = (by1 * full_h as f32).ceil() as i64;
+    let rx0 = origin_x as i64;
+    let ry0 = origin_y as i64;
+    let ix0 = dx0.max(rx0);
+    let iy0 = dy0.max(ry0);
+    let ix1 = dx1.min(rx0 + width as i64);
+    let iy1 = dy1.min(ry0 + height as i64);
+    if ix0 >= ix1 || iy0 >= iy1 {
+        return;
+    }
+    let [nx0, ny0, nx1, ny1] = patch.rect_norm;
+    let nw = (nx1 - nx0).max(1e-6);
+    let nh = (ny1 - ny0).max(1e-6);
+    let pw = patch.width as usize;
+    let ph = patch.height as usize;
+    let pw_f = patch.width as f32;
+    let ph_f = patch.height as f32;
+    let inv_fw = 1.0 / full_w.max(1) as f64;
+    let inv_fh = 1.0 / full_h.max(1) as f64;
+    for gy in iy0..iy1 {
+        let ly = (gy - ry0) as usize;
+        let v = (gy as f64 + 0.5) * inv_fh;
+        for gx in ix0..ix1 {
+            let u = (gx as f64 + 0.5) * inv_fw;
+            let src_pt = cur_frame.output_to_source([u, v]);
+            let old_uv = old_frame.source_to_output(src_pt);
+            let ou = old_uv[0] as f32;
+            let ov = old_uv[1] as f32;
+            if ou < nx0 || ou > nx1 || ov < ny0 || ov > ny1 {
+                continue;
+            }
+            let fx = (((ou - nx0) / nw) * pw_f - 0.5).clamp(0.0, (pw - 1) as f32);
+            let fy = (((ov - ny0) / nh) * ph_f - 0.5).clamp(0.0, (ph - 1) as f32);
+            let px0 = fx.floor() as usize;
+            let py0 = fy.floor() as usize;
+            let px1 = (px0 + 1).min(pw - 1);
+            let py1 = (py0 + 1).min(ph - 1);
+            let tx = fx - px0 as f32;
+            let ty = fy - py0 as f32;
+            let itx = 1.0 - tx;
+            let ity = 1.0 - ty;
+            let i00 = (py0 * pw + px0) * 4;
+            let i10 = (py0 * pw + px1) * 4;
+            let i01 = (py1 * pw + px0) * 4;
+            let i11 = (py1 * pw + px1) * 4;
+            let alpha = ((patch.rgba[i00 + 3] as f32 * itx + patch.rgba[i10 + 3] as f32 * tx) * ity
+                + (patch.rgba[i01 + 3] as f32 * itx + patch.rgba[i11 + 3] as f32 * tx) * ty)
+                / 255.0;
+            if alpha <= 1e-4 {
+                continue;
+            }
+            let lx = (gx - rx0) as usize;
+            let di = (ly * width as usize + lx) * 4;
+            let inv = 1.0 - alpha;
+            for c in 0..3 {
+                let top = patch.rgba[i00 + c] as f32 * itx + patch.rgba[i10 + c] as f32 * tx;
+                let bot = patch.rgba[i01 + c] as f32 * itx + patch.rgba[i11 + c] as f32 * tx;
+                let pv = top * ity + bot * ty;
+                rgba[di + c] = (rgba[di + c] as f32 * inv + pv * alpha)
+                    .round()
+                    .clamp(0.0, 255.0) as u8;
             }
         }
     }

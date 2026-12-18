@@ -90,6 +90,7 @@ ml/data/models/<model_id>/pairs/v1-custom/
 | `teeth_seg_dil11` | 牙齿/口腔支持区，用 11×11 椭圆核扩展，半径 5 像素 |
 | `hair_seg` | 头发支持区 |
 | `hair_dil9` | 头发支持区，用 9×9 椭圆核扩展，半径 4 像素 |
+| `hair_dil11` | 头发支持区，用 11×11 椭圆核扩展，半径 5 像素（对应运行时 `HairDilated(5)`） |
 | `hair_dil15` | 头发支持区，用 15×15 椭圆核扩展，半径 7 像素 |
 | `hair_halo` | 头发边缘外扩的支持区，同时扣除面部保护区 |
 | `body_only_seg` | 身体皮肤，排除面部、头发、服装、饰物与背景 |
@@ -194,6 +195,7 @@ CUDA_VISIBLE_DEVICES=0 python3 train/train_retouch_v2.py \
 | `lk` | 面部轮廓柔化 | [说明](models/lk/README.md) |
 | `jw` | 去颈纹 | [说明](models/jw/README.md) |
 | `sxb` | 去双下巴 | [说明](models/sxb/README.md) |
+| `jawline_enhance` | 下颌线增强 | [说明](models/jawline_enhance/README.md) |
 | `tooth_repair` | AI 牙齿修复 | [说明](models/tooth_repair/README.md) |
 | `ycxc` | 牙齿祛瑕疵 | [说明](models/ycxc/README.md) |
 | `ycby` | 牙齿边缘补齐 | [说明](models/ycby/README.md) |

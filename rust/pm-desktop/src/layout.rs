@@ -17,7 +17,7 @@ pub const PANEL_FOOTER: f32 = 45.;
 /// Drawing and pointer exclusion must use the very same rectangles.
 pub struct CanvasControls {
     pub tools: Option<Rect>,
-    pub presets: Rect,
+    pub presets: Option<Rect>,
     pub zoom: Rect,
     pub split: Rect,
     pub original: Rect,
@@ -31,7 +31,8 @@ impl CanvasControls {
         };
         Self {
             tools: show_tools.then(|| Rect::from_min_size(area.min, vec2(216., 42.))),
-            presets: Rect::from_min_size(area.right_top() - vec2(98., 0.), vec2(98., 32.)),
+            presets: show_tools
+                .then(|| Rect::from_min_size(area.right_top() - vec2(98., 0.), vec2(98., 32.))),
             zoom: Rect::from_min_size(area.left_bottom() - vec2(0., 32.), vec2(119., 32.)),
             split: lower(184., 90.),
             original: lower(88., 88.),
@@ -41,7 +42,8 @@ impl CanvasControls {
     pub fn contains(&self, pos: egui::Pos2) -> bool {
         self.tools
             .into_iter()
-            .chain([self.presets, self.zoom, self.split, self.original])
+            .chain(self.presets)
+            .chain([self.zoom, self.split, self.original])
             .any(|r| r.expand(4.).contains(pos))
     }
 }

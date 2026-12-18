@@ -3,6 +3,7 @@ use crate::retouch::features::{Context, Roi};
 
 /// Gaussian edge-stop for steep sunlit-to-shadow luminance cliffs:
 /// returns 1.0 when `delta_y <= knee` and smoothly decays with width `sigma` above `knee`.
+#[allow(dead_code)]
 #[inline]
 pub(crate) fn sunlit_cliff_keep(delta_y: f32, knee: f32, sigma: f32) -> f32 {
     let excess = (delta_y - knee).max(0.0);
