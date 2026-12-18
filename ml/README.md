@@ -165,11 +165,18 @@ CUDA_VISIBLE_DEVICES=0 python3 train/train_retouch_v2.py \
 | `body_parsing_convnext29` | 29 类人体解析接口；独立公共训练入口未提供 | [说明](models/body_parsing_convnext29/README.md) |
 | `body_parsing_v5` | DINOv2-B/DPT 29 类语义与四任务软蒙版（已退休）；历史合同参考 | [说明](models/body_parsing_v5/README.md) |
 | `body_parsing_lite_v3` | ConvNeXt-Pico <40 MB 轻量化 29 类人体语义与四任务软蒙版；运行合同与下载要求 | [说明](models/body_parsing_lite_v3/README.md) |
+| `face_smooth_flow` | AI 面部轮廓流畅（4ch 256×256 神经位移场 + C¹ tanh 标定） | [说明](models/face_smooth_flow/README.md) |
+| `body_shaping_v1` | AI 全身塑形位移场（V6.1 `flow_v61_effnet_sasa_gnfilm` 静态 256×256 ABI） | [说明](models/body_shaping_v1/README.md) |
+| `body_condition_v1` | AI 塑形条件路由（V5 `condition_effnet_b0_spatial96_v5` 96×96 空间分类） | [说明](models/body_condition_v1/README.md) |
+| `body_shaping_local_v1` | 局部美体 11 类局部分割（512×384 固定接口） | [说明](models/body_shaping_local_v1/README.md) |
 | `blemish` | 面部祛痘祛斑 | [说明](models/blemish/README.md) |
 | `textured` | 质感磨皮 | [说明](models/textured/README.md) |
 | `neutral_gray` | 中性灰磨皮 | [说明](models/neutral_gray/README.md) |
 | `face_skin_unify` | 面部肤色统一 | [说明](models/face_skin_unify/README.md) |
+| `eye_whiten` | 眼白净化 | [说明](models/eye_whiten/README.md) |
 | `eye_hxs` | 眼部去红血丝 | [说明](models/eye_hxs/README.md) |
+| `eyelid_gen` | AI 双眼皮 | [说明](models/eyelid_gen/README.md) |
+| `sypt` | 祛双眼皮贴（含左/右） | [说明](models/sypt/README.md) |
 | `quzhi` | 去痣 | [说明](models/quzhi/README.md) |
 | `qyg` | 面部去油光 | [说明](models/qyg/README.md) |
 | `flw` | 去法令纹 | [说明](models/flw/README.md) |
@@ -187,14 +194,15 @@ CUDA_VISIBLE_DEVICES=0 python3 train/train_retouch_v2.py \
 | `lk` | 面部轮廓柔化 | [说明](models/lk/README.md) |
 | `jw` | 去颈纹 | [说明](models/jw/README.md) |
 | `sxb` | 去双下巴 | [说明](models/sxb/README.md) |
+| `tooth_repair` | AI 牙齿修复 | [说明](models/tooth_repair/README.md) |
 | `ycxc` | 牙齿祛瑕疵 | [说明](models/ycxc/README.md) |
 | `ycby` | 牙齿边缘补齐 | [说明](models/ycby/README.md) |
 | `hair_smooth` | 头发柔顺 | [说明](models/hair_smooth/README.md) |
 | `hair_gloss` | 头发光泽 | [说明](models/hair_gloss/README.md) |
 | `hair_gray` | 白发变黑 | [说明](models/hair_gray/README.md) |
 | `hair_part` | 填补发缝 | [说明](models/hair_part/README.md) |
-| `hair_strand` | 蓬松发丝 | [说明](models/hair_strand/README.md) |
-| `hair_col_pos` | 发色提亮 | [说明](models/hair_col_pos/README.md) |
+| `hair_strand` | 祛碎发-人物区域 | [说明](models/hair_strand/README.md) |
+| `hair_col_pos` | 发色统一(+) | [说明](models/hair_col_pos/README.md) |
 | `hair_col_neg` | 发色压暗 | [说明](models/hair_col_neg/README.md) |
 | `qsf` | 去碎发 | [说明](models/qsf/README.md) |
 | `body_hlsmooth` | 身体高低频磨皮 | [说明](models/body_hlsmooth/README.md) |

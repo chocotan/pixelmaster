@@ -26,7 +26,7 @@ pub fn source(root: &Path, kind: &str, out: &Path) -> Result<DecodedImage> {
     let mut decoded = if kind == "raw-derived" {
         DecodedImage { width: 257, height: 127, pixels_f16: fs::read(&asset)?,
             encoding: crate::SourceEncoding::LinearSrgb, as_shot_wb: None,
-            format: "existing real-camera RAW-derived F16".into(), exif: Default::default() }
+            format: "existing real-camera RAW-derived F16".into(), exif: Default::default(), optical: None }
     } else {
         crate::decode_file(&asset)?
     };

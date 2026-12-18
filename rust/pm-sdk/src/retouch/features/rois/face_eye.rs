@@ -410,7 +410,7 @@ impl Context {
                         if radius <= 0.0 {
                             continue;
                         }
-                        let r_hxs = radius as f64 * 2.6;
+                        let r_hxs = radius as f64 * 2.0;
                         if let Some(rect) = self.project(
                             [
                                 cx as f64 + 0.5 - r_hxs,
@@ -429,6 +429,411 @@ impl Context {
                             });
                         }
                     }
+                }
+            }
+            rois
+        })
+    }
+
+    /// Tight square mouth/teeth ROI matching `gen_tooth_repair_hd10k.py`:
+    /// scans `LocalToneSemantic::Teeth` inside each slot's face bbox with a closed-mouth guard
+    /// (`>= 12` proxy px, `bw >= 3, bh >= 2`), then projects `side = max(bw*2.4, bh*3.8, face_span*0.28)`
+    /// clamped strictly inside source bounds so teeth fill ~40% of the 512² input.
+    pub(super) fn mouth_teeth_rois(&self) -> &[Roi] {
+        self.mouth_teeth_rois.get_or_init(|| {
+            let mut rois = Vec::new();
+            let a = &self.analysis;
+            let Some(bank) = a.local_tone_bank.as_deref() else {
+                return rois;
+            };
+            let (pw, ph) = (a.proxy_width as usize, a.proxy_height as usize);
+            if pw == 0 || ph == 0 {
+                return rois;
+            }
+            let (sw, sh) = (a.source_width as f64, a.source_height as f64);
+            let sx = sw / pw as f64;
+            let sy = sh / ph as f64;
+            let warp_scale = if self.warp_active { 1.08 } else { 1.0 };
+            let stride = pm_ai::body_parser::LOCAL_TONE_CHANNELS;
+            let s_stride = pm_ai::body_parser::LOCAL_TONE_SEMANTICS;
+            let teeth_ch = LocalToneSemantic::Teeth as usize;
+
+            for slot in 0..LOCAL_TONE_PERSON_SLOTS {
+                let face_id = a.slot_faces.get(slot).copied().unwrap_or(-1);
+                if self.active_face.is_some_and(|id| id != face_id) {
+                    continue;
+                }
+                let [fl, ft, fr, fb] = self.raw_bounds[slot][1];
+                if fr <= fl || fb <= ft {
+                    continue;
+                }
+                let (x_lo, y_lo) = (fl.min(pw), ft.min(ph));
+                let (x_hi, y_hi) = (fr.min(pw), fb.min(ph));
+                let (mut tl, mut tt, mut tr, mut tb) = (pw, ph, 0usize, 0usize);
+                let mut count = 0usize;
+                for y in y_lo..y_hi {
+                    let row_off = y * pw * stride + slot * s_stride + teeth_ch;
+                    for x in x_lo..x_hi {
+                        if bank[row_off + x * stride] > 100 {
+                            count += 1;
+                            if x < tl { tl = x; }
+                            if y < tt { tt = y; }
+                            if x + 1 > tr { tr = x + 1; }
+                            if y + 1 > tb { tb = y + 1; }
+                        }
+                    }
+                }
+                if count < 12 || tr <= tl + 2 || tb <= tt + 1 {
+                    continue;
+                }
+                let bw = (tr - tl) as f64 * sx;
+                let bh = (tb - tt) as f64 * sy;
+                let cx = 0.5 * (tl + tr) as f64 * sx;
+                let cy = 0.5 * (tt + tb) as f64 * sy;
+                let face_span = ((fr - fl) as f64 * sx).max((fb - ft) as f64 * sy);
+                let side = (bw * 2.4).max(bh * 3.8).max(face_span * 0.28) * warp_scale;
+                let sq = super::projection::clamp_square_to_source(cx, cy, side, sw, sh);
+                if let Some(rect) = self.project(sq, 1.0) {
+                    rois.push(Roi {
+                        rect,
+                        slot,
+                        semantic: LocalToneSemantic::Teeth as usize,
+                        iris: false,
+                        mode: MaskMode::TeethDilated,
+                    });
+                }
+            }
+            rois
+        })
+    }
+
+    #[allow(dead_code)]
+    fn face_source_bounds(&self, slot: usize, face_id: i32) -> Option<[f64; 4]> {
+        let a = &self.analysis;
+        let (pw, ph) = (a.proxy_width as f64, a.proxy_height as f64);
+        let [fl, ft, fr, fb] = self.raw_bounds[slot][1];
+        if fr > fl && fb > ft && pw > 0.0 && ph > 0.0 {
+            let sx = a.source_width as f64 / pw;
+            let sy = a.source_height as f64 / ph;
+            return Some([
+                fl as f64 * sx,
+                ft as f64 * sy,
+                fr as f64 * sx,
+                fb as f64 * sy,
+            ]);
+        }
+        usize::try_from(face_id)
+            .ok()
+            .and_then(|id| a.context.faces.get(id))
+            .and_then(|f| {
+                let [x0, y0, x1, y1] = f.bbox;
+                (x1 > x0 && y1 > y0 && f.bbox.iter().all(|v| v.is_finite()))
+                    .then_some([x0 as f64, y0 as f64, x1 as f64, y1 as f64])
+            })
+    }
+
+    /// Tight square mouth/lips ROI for `StageId::Cw`, matching
+    /// `ml/scripts/gen_qhq_cw_hd10k.py::build_cw_sample` 1:1:
+    /// locates the lips bbox from `LocalToneSemantic::Lips` (channel 8, `> 115`) inside
+    /// `raw_bounds[slot][1]` (falling back to 106-landmark `lm106::MOUTH` `52..72` or
+    /// `regions.mouth`), sizes `side = (2.15 * mw).max(160.0)` (`* 1.08` when `warp_active`),
+    /// clamps via `clamp_square_to_source`, and emits `MaskMode::IncludeLips`.
+    /// When neither lips mask nor landmarks/regions exist, falls back to the slot's `&self.heads`.
+    #[allow(dead_code)]
+    pub(super) fn mouth_rois(&self) -> &[Roi] {
+        self.lip_heads.get_or_init(|| {
+            let mut rois = Vec::new();
+            let a = &self.analysis;
+            let bank = a.local_tone_bank.as_deref();
+            let (pw, ph) = (a.proxy_width as usize, a.proxy_height as usize);
+            let (sw, sh) = (a.source_width as f64, a.source_height as f64);
+            let sx = if pw > 0 { sw / pw as f64 } else { 0.0 };
+            let sy = if ph > 0 { sh / ph as f64 } else { 0.0 };
+            let warp_scale = if self.warp_active { 1.08 } else { 1.0 };
+            let stride = pm_ai::body_parser::LOCAL_TONE_CHANNELS;
+            let s_stride = pm_ai::body_parser::LOCAL_TONE_SEMANTICS;
+            let lips_ch = LocalToneSemantic::Lips as usize;
+
+            for slot in 0..LOCAL_TONE_PERSON_SLOTS {
+                let face_id = a.slot_faces.get(slot).copied().unwrap_or(-1);
+                if self.active_face.is_some_and(|id| id != face_id) {
+                    continue;
+                }
+
+                // Tier 1: scan `LocalToneSemantic::Lips` (> 115, matching `>= 0.45`) inside face bbox.
+                let mut mouth_center_w: Option<(f64, f64, f64)> = None;
+                if let Some(bank) = bank {
+                    let [fl, ft, fr, fb] = self.raw_bounds[slot][1];
+                    if fr > fl && fb > ft && pw > 0 && ph > 0 {
+                        let (x_lo, y_lo) = (fl.min(pw), ft.min(ph));
+                        let (x_hi, y_hi) = (fr.min(pw), fb.min(ph));
+                        let (mut ll, mut lt, mut lr, mut lb) = (pw, ph, 0usize, 0usize);
+                        let mut count = 0usize;
+                        for y in y_lo..y_hi {
+                            let row_off = y * pw * stride + slot * s_stride + lips_ch;
+                            for x in x_lo..x_hi {
+                                if bank[row_off + x * stride] > 115 {
+                                    count += 1;
+                                    if x < ll { ll = x; }
+                                    if y < lt { lt = y; }
+                                    if x + 1 > lr { lr = x + 1; }
+                                    if y + 1 > lb { lb = y + 1; }
+                                }
+                            }
+                        }
+                        if count >= 4 && lr > ll && lb > lt {
+                            let lx0 = ll as f64 * sx;
+                            let lx1 = lr as f64 * sx;
+                            let ly0 = lt as f64 * sy;
+                            let ly1 = lb as f64 * sy;
+                            let mw = lx1 - lx0;
+                            if mw >= 4.0 && (ly1 - ly0) >= 2.0 {
+                                mouth_center_w = Some((0.5 * (lx0 + lx1), 0.5 * (ly0 + ly1), mw));
+                            }
+                        }
+                    }
+                }
+
+                // Tier 2 / Tier 3: 106-landmark mouth indices (`52..72`), then `regions.mouth`.
+                if mouth_center_w.is_none() {
+                    if let Some(face) = usize::try_from(face_id)
+                        .ok()
+                        .and_then(|id| a.context.faces.get(id))
+                    {
+                        if face.landmarks.len() == pm_ai::anatomy::lm106::COUNT {
+                            let pts = &face.landmarks[pm_ai::anatomy::lm106::MOUTH];
+                            if pts.iter().all(|p| p[0].is_finite() && p[1].is_finite()) {
+                                let (mut x0, mut y0) = (f64::INFINITY, f64::INFINITY);
+                                let (mut x1, mut y1) = (f64::NEG_INFINITY, f64::NEG_INFINITY);
+                                for &[px, py] in pts {
+                                    x0 = x0.min(px as f64);
+                                    y0 = y0.min(py as f64);
+                                    x1 = x1.max(px as f64);
+                                    y1 = y1.max(py as f64);
+                                }
+                                let mw = x1 - x0;
+                                if mw >= 4.0 && (y1 - y0) >= 2.0 {
+                                    mouth_center_w = Some((0.5 * (x0 + x1), 0.5 * (y0 + y1), mw));
+                                }
+                            }
+                        }
+                        if mouth_center_w.is_none() {
+                            if let Some(regions) = face.regions {
+                                let [mcx, mcy, mrx, mry] = regions.mouth;
+                                if regions.mouth.iter().all(|v| v.is_finite())
+                                    && mrx > 0.0
+                                    && mry > 0.0
+                                {
+                                    // `derive_regions` sets `rx = mor * 1.25` -> full width `2 * mor = 1.6 * rx`.
+                                    mouth_center_w = Some((mcx as f64, mcy as f64, mrx as f64 * 1.6));
+                                }
+                            }
+                        }
+                    }
+                }
+
+                if let Some((cx, cy, mw)) = mouth_center_w {
+                    if sw > 0.0 && sh > 0.0 {
+                        let side = (2.15 * mw).max(160.0) * warp_scale;
+                        let sq = super::projection::clamp_square_to_source(cx, cy, side, sw, sh);
+                        if let Some(rect) = self.project(sq, 1.0) {
+                            rois.push(Roi {
+                                rect,
+                                slot,
+                                semantic: LocalToneSemantic::FaceSkin as usize,
+                                iris: false,
+                                mode: MaskMode::IncludeLips,
+                            });
+                        }
+                    }
+                } else if let Some(head) = self.heads.iter().find(|r| r.slot == slot) {
+                    rois.push(Roi {
+                        semantic: LocalToneSemantic::FaceSkin as usize,
+                        mode: MaskMode::IncludeLips,
+                        ..*head
+                    });
+                }
+            }
+            rois
+        })
+    }
+
+    /// Pose-shoulder-anchored, exposed-chest-gated square ROI for `StageId::ClavicleEnhance`,
+    /// matching `ml/scripts/gen_clavicle_hand_hd10k.py:248-259` 1:1:
+    /// prefers COCO shoulders `kps[5]` & `kps[6]` (`conf >= 0.30`, `sh_d >= 40.0`) with
+    /// `cx = 0.5*(l.x+r.x)`, `cy = 0.5*(l.y+r.y) + 0.08*sh_d`, `side = max(sh_d*1.15, face_max*2.0)`,
+    /// falling back to a FaceSkin-anchored square if shoulders are unavailable; skips the slot
+    /// completely when exposed chest (`BodySkin > 100 && AllFace <= 100`) is `< 2%`.
+    #[allow(dead_code)]
+    pub(super) fn clavicle_rois_v2(&self) -> &[Roi] {
+        self.clavicles.get_or_init(|| {
+            let mut rois = Vec::new();
+            let a = &self.analysis;
+            let (sw, sh) = (a.source_width as f64, a.source_height as f64);
+            if sw <= 0.0 || sh <= 0.0 {
+                return rois;
+            }
+            for slot in 0..LOCAL_TONE_PERSON_SLOTS {
+                let face_id = a.slot_faces.get(slot).copied().unwrap_or(-1);
+                if self.active_face.is_some_and(|id| id != face_id) {
+                    continue;
+                }
+                let face_src = self.face_source_bounds(slot, face_id);
+                let mut sq_opt: Option<[f64; 4]> = None;
+
+                if let Some(pose) = self.pose_for_slot(slot, face_id) {
+                    let (sh_l, sh_r) = (pose.keypoints[5], pose.keypoints[6]);
+                    if sh_l[2] >= 0.30
+                        && sh_r[2] >= 0.30
+                        && sh_l[0].is_finite()
+                        && sh_l[1].is_finite()
+                        && sh_r[0].is_finite()
+                        && sh_r[1].is_finite()
+                    {
+                        let sh_d = ((sh_r[0] - sh_l[0]) as f64).hypot((sh_r[1] - sh_l[1]) as f64);
+                        if sh_d >= 40.0 {
+                            let cx = 0.5 * (sh_l[0] as f64 + sh_r[0] as f64);
+                            let cy = 0.5 * (sh_l[1] as f64 + sh_r[1] as f64) + 0.08 * sh_d;
+                            let face_max = face_src.map_or(sh_d * 0.5, |[sl, st, sr, sb]| {
+                                (sr - sl).max(sb - st).max(1.0)
+                            });
+                            let side = (sh_d * 1.15).max(face_max * 2.0);
+                            sq_opt = Some(super::projection::clamp_square_to_source(
+                                cx, cy, side, sw, sh,
+                            ));
+                        }
+                    }
+                }
+
+                if sq_opt.is_none() {
+                    if let Some([sl, st, sr, sb]) = face_src {
+                        let fw = (sr - sl).max(1.0);
+                        let fh = (sb - st).max(1.0);
+                        let cx = 0.5 * (sl + sr);
+                        let side = fw.max(fh) * 2.2;
+                        let cy0 = (sb - fh * 0.15).max(0.0);
+                        sq_opt = Some(super::projection::clamp_square_to_source(
+                            cx,
+                            cy0 + side * 0.5,
+                            side,
+                            sw,
+                            sh,
+                        ));
+                    }
+                }
+
+                let Some(sq) = sq_opt else {
+                    continue;
+                };
+                if self.exposed_body_skin_fraction(slot, sq) < 0.02 {
+                    continue;
+                }
+                if let Some(rect) = self.project(sq, 1.0) {
+                    rois.push(Roi {
+                        rect,
+                        slot,
+                        semantic: LocalToneSemantic::BodySkin as usize,
+                        iris: false,
+                        mode: MaskMode::Standard,
+                    });
+                }
+            }
+            rois
+        })
+    }
+
+    /// Dedicated square neck-centered ROI for `StageId::Jw`, matching
+    /// `ml/scripts/gen_jw_hd10k.py::compute_neck_roi_rect` 1:1:
+    /// scans `LocalToneSemantic::NeckSkin` (`> 12`) in `local_tone_bank` for `slot`;
+    /// when valid (`nw >= 16` and `nh >= 16` in source px), centers on the neck bbox with
+    /// `side = max(nw*1.55, nh*1.75, face_span*0.80)`; otherwise falls back to
+    /// `(0.5*(fx0+fx1), fy1 + 0.28*fh, face_span)` clamped via `clamp_square_to_source`.
+    /// When neither neck nor face bounds exist, falls back to the slot's `full_heads` entry.
+    #[allow(dead_code)]
+    pub(super) fn neck_rois(&self) -> &[Roi] {
+        self.neck_heads.get_or_init(|| {
+            let mut rois = Vec::new();
+            let a = &self.analysis;
+            let bank = a.local_tone_bank.as_deref();
+            let (pw, ph) = (a.proxy_width as usize, a.proxy_height as usize);
+            let (sw, sh) = (a.source_width as f64, a.source_height as f64);
+            let sx = if pw > 0 { sw / pw as f64 } else { 0.0 };
+            let sy = if ph > 0 { sh / ph as f64 } else { 0.0 };
+            let stride = pm_ai::body_parser::LOCAL_TONE_CHANNELS;
+            let s_stride = pm_ai::body_parser::LOCAL_TONE_SEMANTICS;
+            let neck_ch = LocalToneSemantic::NeckSkin as usize;
+
+            for slot in 0..LOCAL_TONE_PERSON_SLOTS {
+                let face_id = a.slot_faces.get(slot).copied().unwrap_or(-1);
+                if self.active_face.is_some_and(|id| id != face_id) {
+                    continue;
+                }
+                let face_src = self.face_source_bounds(slot, face_id);
+                let face_span = face_src
+                    .map_or(0.0, |[fx0, fy0, fx1, fy1]| (fx1 - fx0).max(fy1 - fy0).max(1.0));
+
+                let mut neck_bbox: Option<[f64; 4]> = None;
+                if let Some(bank) = bank {
+                    if pw > 0 && ph > 0 {
+                        let (mut nl, mut nt, mut nr, mut nb) = (pw, ph, 0usize, 0usize);
+                        for y in 0..ph {
+                            let row_off = y * pw * stride + slot * s_stride + neck_ch;
+                            for x in 0..pw {
+                                if bank[row_off + x * stride] > 12 {
+                                    if x < nl { nl = x; }
+                                    if y < nt { nt = y; }
+                                    if x + 1 > nr { nr = x + 1; }
+                                    if y + 1 > nb { nb = y + 1; }
+                                }
+                            }
+                        }
+                        if nr > nl && nb > nt {
+                            let nx0 = nl as f64 * sx;
+                            let ny0 = nt as f64 * sy;
+                            let nx1 = nr as f64 * sx;
+                            let ny1 = nb as f64 * sy;
+                            if (nx1 - nx0) >= 16.0 && (ny1 - ny0) >= 16.0 {
+                                neck_bbox = Some([nx0, ny0, nx1, ny1]);
+                            }
+                        }
+                    }
+                }
+
+                let sq_opt = if let Some([nx0, ny0, nx1, ny1]) = neck_bbox {
+                    let nw = nx1 - nx0;
+                    let nh = ny1 - ny0;
+                    let cx = 0.5 * (nx0 + nx1);
+                    let cy = 0.5 * (ny0 + ny1);
+                    let side = (nw * 1.55).max(nh * 1.75).max(face_span * 0.80);
+                    (sw > 0.0 && sh > 0.0)
+                        .then(|| super::projection::clamp_square_to_source(cx, cy, side, sw, sh))
+                } else if let Some([fx0, fy0, fx1, fy1]) = face_src {
+                    let fh = (fy1 - fy0).max(1.0);
+                    let cx = 0.5 * (fx0 + fx1);
+                    let cy = fy1 + 0.28 * fh;
+                    let side = face_span;
+                    (sw > 0.0 && sh > 0.0)
+                        .then(|| super::projection::clamp_square_to_source(cx, cy, side, sw, sh))
+                } else {
+                    None
+                };
+
+                if let Some(sq) = sq_opt {
+                    if let Some(rect) = self.project(sq, 1.0) {
+                        rois.push(Roi {
+                            rect,
+                            slot,
+                            semantic: LocalToneSemantic::NeckSkin as usize,
+                            iris: false,
+                            mode: MaskMode::Standard,
+                        });
+                    }
+                } else if let Some(fh_roi) = self.full_heads.iter().find(|r| r.slot == slot) {
+                    rois.push(Roi {
+                        semantic: LocalToneSemantic::NeckSkin as usize,
+                        mode: MaskMode::Standard,
+                        ..*fh_roi
+                    });
                 }
             }
             rois

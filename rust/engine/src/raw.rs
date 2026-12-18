@@ -67,6 +67,10 @@ pub struct DevelopedRaw {
     pub as_shot_wb: Option<AsShotWb>,
     /// LibRaw 3×3 camera-to-linear-sRGB matrix (`color.rgb_cam`).
     pub rgb_cam: [[f32; 3]; 3],
+    /// LibRaw D65 `XYZ -> camera` matrix (`color.cam_xyz`), for WB preset conversion.
+    pub cam_xyz: [[f32; 3]; 4],
+    /// Camera/lens optical metadata and manufacturer-embedded correction tables.
+    pub optical: Option<crate::optical::RawOpticalMeta>,
 }
 
 /// Maximum bytes in either the full pitched sensor frame or the owned active frame.
@@ -471,6 +475,21 @@ fn camera_illuminant_xy(cam_mul: [f32; 4], cam_xyz: [[f32; 3]; 4]) -> Option<[f3
     xy_from_xyz(xyz_d65)
 }
 
+/// Convert camera WB channel multipliers `[r, g, b]` to D65 Kelvin/tint via `cam_xyz`.
+pub fn wb_multipliers_to_kelvin_tint(
+    channels: [f32; 3],
+    cam_xyz: [[f32; 3]; 4],
+) -> Option<AsShotWb> {
+    if channels
+        .iter()
+        .any(|value| !value.is_finite() || *value <= 1e-4)
+    {
+        return None;
+    }
+    camera_illuminant_xy([channels[0], channels[1], channels[2], channels[1]], cam_xyz)
+        .and_then(solve_kelvin_tint)
+}
+
 fn estimate_as_shot_wb(
     cam_mul: [f32; 4],
     pre_mul: [f32; 4],
@@ -562,6 +581,110 @@ fn c_str(bytes: &[std::ffi::c_char]) -> String {
     String::from_utf8_lossy(&v).trim().to_string()
 }
 
+fn first_positive_f32(values: &[f32]) -> f32 {
+    values
+        .iter()
+        .copied()
+        .find(|v| v.is_finite() && *v > 0.0)
+        .unwrap_or(0.0)
+}
+
+unsafe fn extract_raw_optical_meta(
+    data: &ffi::libraw_data_t,
+    path: &Path,
+) -> crate::optical::RawOpticalMeta {
+    let camera_make = c_str(&data.idata.make);
+    let camera_model = c_str(&data.idata.model);
+    let lens_make = c_str(&data.lens.LensMake);
+    let mut lens_model = c_str(&data.lens.Lens);
+    if lens_model.is_empty() {
+        lens_model = c_str(&data.lens.makernotes.Lens);
+    }
+    let lens_id = data.lens.makernotes.LensID;
+    let focal_mm = first_positive_f32(&[data.other.focal_len, data.lens.makernotes.CurFocal]);
+    let focal_35mm = first_positive_f32(&[
+        data.lens.FocalLengthIn35mmFormat as f32,
+        data.lens.makernotes.FocalLengthIn35mmFormat,
+    ]);
+    let aperture = first_positive_f32(&[data.other.aperture, data.lens.makernotes.CurAp]);
+    let focus_distance_m = {
+        let d = data.makernotes.olympus.FocusDistance;
+        if d.is_finite() && d > 0.0 && d < 1e6 {
+            d as f32
+        } else {
+            0.0
+        }
+    };
+    let iso = first_positive_f32(&[data.other.iso_speed]);
+    let min_focal_mm = first_positive_f32(&[
+        data.lens.MinFocal,
+        data.lens.makernotes.MinFocal,
+        data.lens.dng.MinFocal,
+    ]);
+    let max_focal_mm = first_positive_f32(&[
+        data.lens.MaxFocal,
+        data.lens.makernotes.MaxFocal,
+        data.lens.dng.MaxFocal,
+    ]);
+    let max_aperture = first_positive_f32(&[
+        data.lens.EXIF_MaxAp,
+        data.lens.MaxAp4MinFocal,
+        data.lens.makernotes.MaxAp4CurFocal,
+        data.lens.makernotes.MaxAp,
+        data.lens.dng.MaxAp4MinFocal,
+    ]);
+    let cam_xyz = data.color.cam_xyz;
+
+    let mut opcode_slices: Vec<&[u8]> = Vec::with_capacity(3);
+    for op in &data.color.dng_levels.rawopcodes {
+        if !op.data.is_null() && op.len > 0 && (op.len as usize) <= 16 * 1024 * 1024 {
+            opcode_slices.push(std::slice::from_raw_parts(
+                op.data as *const u8,
+                op.len as usize,
+            ));
+        }
+    }
+    let dng_embedded = crate::optical::parse_dng_opcodes(&opcode_slices).or_else(|| {
+        if data.idata.dng_version != 0 {
+            crate::optical::parse_dng_embedded_from_file(path)
+        } else {
+            None
+        }
+    });
+
+    let is_sony_or_arw = camera_make.to_ascii_lowercase().contains("sony")
+        || path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("arw"));
+    let sony_embedded = if is_sony_or_arw {
+        crate::optical::parse_sony_embedded_from_file(path)
+    } else {
+        None
+    };
+
+    crate::optical::RawOpticalMeta {
+        is_raw: true,
+        camera_make,
+        camera_model,
+        lens_make,
+        lens_model,
+        lens_id,
+        focal_mm,
+        focal_35mm,
+        aperture,
+        focus_distance_m,
+        iso,
+        min_focal_mm,
+        max_focal_mm,
+        max_aperture,
+        cam_xyz,
+        sensor_crop: crate::optical::SensorCropTransform::default(),
+        sony_embedded,
+        dng_embedded,
+    }
+}
+
 pub fn develop(path: &Path) -> Result<DevelopedRaw> {
     let cpath = CString::new(path.as_os_str().to_string_lossy().as_bytes())?;
     unsafe {
@@ -585,13 +708,15 @@ pub fn develop(path: &Path) -> Result<DevelopedRaw> {
                 bail!("libraw_open_file: {}", err_str(ret));
             }
             let color = &(*data).color;
+            let cam_xyz = color.cam_xyz;
             let as_shot_wb = estimate_as_shot_wb(
                 color.cam_mul,
                 color.pre_mul,
                 color.rgb_cam,
-                color.cam_xyz,
+                cam_xyz,
                 color.as_shot_wb_applied != 0,
             );
+            let mut optical = extract_raw_optical_meta(&*data, path);
 
             let ret = ffi::libraw_unpack(data);
             if ret != 0 {
@@ -628,6 +753,7 @@ pub fn develop(path: &Path) -> Result<DevelopedRaw> {
                 [rc[1][0], rc[1][1], rc[1][2]],
                 [rc[2][0], rc[2][1], rc[2][2]],
             ];
+            optical.sensor_crop = crate::optical::SensorCropTransform::identity(width, height);
             Ok(DevelopedRaw {
                 width,
                 height,
@@ -636,6 +762,8 @@ pub fn develop(path: &Path) -> Result<DevelopedRaw> {
                 model,
                 as_shot_wb,
                 rgb_cam,
+                cam_xyz,
+                optical: Some(optical),
             })
         })();
         ffi::libraw_close(data);

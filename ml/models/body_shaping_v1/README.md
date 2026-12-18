@@ -1,6 +1,6 @@
 # body_shaping_v1
 
-独立、从零初始化的两通道位移场模型，用预先准备的位移场做监督训练。默认保留轻量 conditional U-Net，也可选择 residual IN / SASA 架构；两者共用同一训练器、数据与损失合同，不加载其他模型权重。
+独立、从零初始化或采用离线预训练主干的两通道位移场模型，用预先准备的位移场做监督训练。除历史轻量 conditional U-Net 与 residual IN / SASA 候选外，现役部署版本采用 V6.1 `flow_v61_effnet_sasa_gnfilm` 架构；各版本共用同一外部 ONNX 接口与输入协议 `pm_body_shaping_inputs_v1`。
 
 ## 输入与输出
 
@@ -39,6 +39,22 @@ CUDA_VISIBLE_DEVICES= PYTHONDONTWRITEBYTECODE=1 \
 ```
 
 第二条命令显式启用自有随机模型的 CPU ONNX opset 17 检查，以标准 ONNX shape inference 确认固定空间 ABI，再检查条件 0/1/2、batch 1/2 的六组合成输入，最大绝对误差门槛固定为 `1e-4`；为实际覆盖注意力计算，仅在这项合成比较中将自有 gamma 置为 0.01。临时模型自动清理，本地报告留在 `ml/qa/body_shaping_v1/sasa_candidate_v1/`。这些检查只证明结构、梯度与随机模型导出一致性，不构成训练收敛、效果或性能验收。
+
+## V6 / V6.1 现役架构 `flow_v61_effnet_sasa_gnfilm`（已部署）
+
+在 V6 ResGN-FiLM 路线（[train_body_shaping_v6.py](../../train/train_body_shaping_v6.py)）的基础上，现役 V6.1（[body_shaping_v61.py](../../train/body_shaping_v61.py) 与 [train_body_shaping_v61.py](../../train/train_body_shaping_v61.py)）采用 `flow_v61_effnet_sasa_gnfilm` 作为已部署架构，在严格保持上表外部 ONNX ABI 不变的前提下解决了 CPU 推理延迟与分条件幅值均衡问题：
+
+- **静态空间 ABI**：输入仍为 `image [B, 3, 256, 256]`、`skeleton [B, 14, 256, 256]`、`condition [B]`（`int64`，0/1/2），输出严格静态形状 `flow [B, 2, 256, 256]`（仅 batch 维动态，由 `StaticSASA32` 固定 32×32 reshape 与标准 ONNX shape inference 保证）。
+- **编码器与瓶颈**：离线缓存 EfficientNet-B0 RGB 主干（图内 `ImageNetNorm`）与 17 通道早期融合几何金字塔（`RGB + 14ch skeleton`，宽度 48/96/160）逐级融合，经 32×32 中心化 Sigmoid 全局注意力 `StaticSASA32`（320 通道，64 维 Q/K 投影与零初始化标量 `gamma`）建立跨躯干长程形变关联。
+- **双线性 CPU 快速解码路径（Bilinear ResGN-FiLM）**：解码器 `BilinearResGNFiLMDecoder`（224→160→96→64→32→2）以平滑双线性上采样替代原 bicubic Resize，消除 CPU ONNX Runtime 推理瓶颈，配合 GroupNorm + SiLU + 零初始化三类 FiLM 条件调制保留各条件独立形变幅度。推理导出模块（`export_module()`）自动剥离训练期特征对齐投影头，无额外运行时开销。
+- **体积与效率**：约 8.19M 参数，INT8 导出候选体积约 **8.64 MB**，4 线程 CPU 典型推理延迟约 44 ms/条件。
+- **分条件均衡监督与跨域隔离**：训练按三个条件独立归一化计算活跃位移 EPE、方向余弦与幅值比惩罚（避免小幅值条件欠拟合），合并 ATR、CIHP、LIP、PPR10K 等已获权公共来源的自备监督数据，并按 `group_id` / `source_id` / 原图路径 / 感知哈希严格隔离训练与验证/测试划分。
+
+```bash
+CUDA_VISIBLE_DEVICES=0 python3 ml/train/train_body_shaping_v61.py \
+  --architecture flow_v61_effnet_sasa_gnfilm \
+  --run-dir ml/runs/body_shaping_v1/my_v61_run
+```
 
 ## 自备监督数据
 

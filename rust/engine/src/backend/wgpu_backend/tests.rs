@@ -12,6 +12,7 @@ fn source() -> DecodedImage {
         as_shot_wb: None,
         format: "test".into(),
         exif: ExifInfo::default(),
+        optical: None,
     }
 }
 #[test]

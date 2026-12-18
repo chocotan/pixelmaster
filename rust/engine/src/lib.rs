@@ -31,7 +31,9 @@ pub mod hdr;
 pub mod profiles;
 pub mod point_color;
 pub mod auto_geometry;
+pub mod optical;
 pub mod raw;
+pub mod wb_presets;
 pub mod visual_regression;
 
 

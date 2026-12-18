@@ -191,8 +191,13 @@ impl Session {
         let crop = self.active_crop(None);
         let mut params = self.latest_recipe.as_deref().map(|r| r.params.clone()).unwrap_or_default();
         params.crop = crop;
-        ai_remove::build_subject_protect_mask(
-            self.doc.analysis.as_deref(), Some(&params), w, h,
+        let lens_override = self
+            .latest_recipe
+            .as_deref()
+            .and_then(|r| r.lens_profile_override.as_deref());
+        let optical = self.resolve_optical_lut_for_recipe_params(&params, lens_override);
+        ai_remove::build_subject_protect_mask_with_optical(
+            self.doc.analysis.as_deref(), Some(&params), optical, w, h,
             SubjectProtectMode::parse(subject_protect), outer_edge_optimize.unwrap_or(true),
         )
     }

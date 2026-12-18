@@ -106,6 +106,7 @@ use super::*;
             as_shot_wb: Some(crate::raw::AsShotWb { kelvin: 6500.0, tint: 0.0 }),
             format: "RAW".into(),
             exif: ExifInfo::default(),
+            optical: None,
         };
         let meta = RawColorMeta {
             make: "SONY".into(),

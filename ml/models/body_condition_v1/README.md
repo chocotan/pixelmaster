@@ -2,7 +2,7 @@
 
 本模型从随机参数训练，仅模仿原属性教师的两路 **raw 数字 logits**，供 `body_shaping_v1` 选择普通条件 0/1。它不是原 MNN 的部署、格式转换或权重移植，也不将两类命名为男女，不声称识别真实 gender 或任何人口属性。
 
-当前交付是通用源码、便携输入协议和合成 CPU 自检，**没有真实数据训练完成的权重或质量结论**。Rust 父模块注册、模型 loader、manifest、gitignore 与应用上层接入由父任务处理，本目录不提供部署入口。
+现役部署模型已升级至 V5 空间路由架构 `condition_effnet_b0_spatial96_v5`（FP16 约 **8.35 MB**，保持相同 `[B, 3, 96, 96] → [B, 2]` ONNX ABI，完成离线验收并部署）。本仓库仅提供公开网络/训练源码、便携输入协议与方法说明，不附带训练数据、标签或模型权重；下方同时保留历史 v1 / v2 从零训练合同与 CPU 自检说明供复现参考。
 
 ## 模型接口与分支含义
 
@@ -30,6 +30,21 @@
 这些结构对应已审阅的原图拓扑；输入仍是本学生的 RGB01，权重仍随机初始化。BN 采用本次新训练设计的 PyTorch 默认 `eps=1e-5, momentum=0.1`；仅凭融合推理图无法恢复原训练 BN 的 epsilon/momentum，因此不宣称原训练或数值 bitexact，也不以参数量或感受野代替质量证据。
 
 `build_body_condition(architecture)` 只接受上述两个完整架构名，未知值（包括显式 null）报错。`condition_architecture(metadata)` 从 checkpoint/run 的 `contract.architecture` 或配置的 `architecture` 选择；旧 metadata **缺失**架构字段仅表示旧 v1，绝不改选 v2，顶层与 contract 冲突会报错。历史 v1 工具/归档继续直接构造旧类；其它 condition checkpoint 消费者应先解析 metadata、再构造并 strict load。v1 归档可用原源码加载，旧源码 SHA 不会被新实现覆盖。
+
+## V5 现役空间路由架构 `condition_effnet_b0_spatial96_v5`（已部署）
+
+现役部署版本定义于 [body_condition_v5.py](../../train/body_condition_v5.py) 与 [train_body_condition_v5_multiscale.py](../../train/train_body_condition_v5_multiscale.py)，在不改动任何外部接口与预处理协议 `pm_body_condition_inputs_v1` 的前提下，显著提升低分辨率全身小脸与高清特写人脸的跨尺度路由一致性：
+
+- **接口与体积**：严格保持 `image: float32 [B, 3, 96, 96]`（RGB01，图内执行 `ImageNetNorm`）→ `logits: float32 [B, 2]`（仅 batch 维动态）。主干采用离线缓存预训练 EfficientNet-B0，在原生 96×96 输入下 `/16` 特征天然对齐 `112×6×6`、`/32` 特征对齐 `320×3×3`；经深度可分离 6×6 空间融合头 + 128 维空间 MLP 与全局 GAP/GMP 残差分支联合输出 2 路 logits。参数量约 4.10M，FP16 导出体积约 **8.35 MB**，4 线程 CPU 典型耗时约 0.7 ms。
+- **边界聚焦软标签蒸馏（Boundary KD）**：对自备软 logits 监督在决策边界附近（小 `|logit_1 - logit_0|`）施加指数衰减边界权重 `1 + 1.2 * exp(-|margin|/5)`，联合截断 SmoothL1、Margin SmoothL1、硬标签 CE 与温度缩放 KL（`T = 2.5`），防止极端大 margin 样本主导梯度。
+- **域感知多尺度退化增强（Domain-Aware Degradation）**：联合高清人像与低分辨率全身小脸（`min_face_px >= 14`）多尺度数据集，严格按 `group_id` / `source_id` / 原图路径 / 感知哈希隔离训练与双验证集；对高清样本施加 14–64 px 随机降采回采、轻度高斯模糊（`σ ∈ [0.4, 1.4]`）与 JPEG 压缩（`q ∈ [45, 90]`），同时对本身低清的全身小脸域显著下调二次退化概率，避免小脸过度糊化。
+
+```bash
+CUDA_VISIBLE_DEVICES=0 python3 ml/train/train_body_condition_v5_multiscale.py \
+  --architecture condition_effnet_b0_spatial96_v5 \
+  --boundary-loss \
+  --run-dir ml/runs/body_condition_v1/my_v5_run
+```
 
 ## 自有便携输入 `pm_body_condition_inputs_v1`
 
@@ -140,7 +155,7 @@ CPU 仅示范可用入口，不是性能建议。GPU 的实际设备/资源须�
 
 `--export` 在训练后导出本 run 的 best；`--resume --export-only --device cpu` 不做优化，也不调用 CUDA，仅在 CPU 重新验证该 run 的 best。导出保留 checkpoint 中的原训练 device/precision，记录在 metadata 与 ready 事件中；其余训练 contract 仍须相同（DEBUG 运行仍传原 DEBUG 参数）。因此 bf16 CUDA 训练结果可在 CPU 导出，且导出失败也不重写原训练 last/RNG。导出名为 `image`/`logits`，batch 动态，空间固定96；在 CPU 上用随机图、渐变图、棋盘格分别 B=1/2 与训练框架比较，拒绝非有限输出，最大绝对误差门槛固定 **1e-4**。验证前只写 `.unverified.onnx`，通过才发布新候选，拒绝覆盖已有候选；验证报告含依赖版本、checkpoint SHA、脚本/data hash 和 DEBUG provenance。导出独立 RNG 保存/恢复，不推进后续训练 RNG。
 
-候选仅在 `ml/runs/body_condition_v1/<run_id>/exports/`。本实现不复制到应用、不注册运行时；真实质量评估与人工验收后，才由后续任务选择本地 `ml/exports/body_condition_v1/` 部署候选。冻结的 condition quality gate 保持 Agreement≥0.98、两类 recall 各≥0.97、strong-margin Agreement≥0.99；本次源码完成不等于这些门槛通过，也不等于任务93质量完成。真实训练完成时另按项目规范生成原图/学生/基准与像素变化两张长图；本次合成自检不伪造此类真实训练效果图。
+历史 v1/v2 候选仅写入对应运行目录 `ml/runs/body_condition_v1/<run_id>/exports/`，经过真实多域验证与人工验收后，V5 候选另行复制到本地 `ml/exports/body_condition_v1/` 作为部署候选。所有新训练完成时均按项目规范在原生像素上评估并生成对照长图；下方 CPU 单元自检仅验证跨语言输入协议与网络/导出结构正确性，不替代真实数据集验收。
 
 改动前的 model/trainer/config/test 原字节与 SHA 存于本地 `ml/qa/body_condition_v1/spatial_v2/source_snapshot_v1/`。该快照、合成检查日志及历史运行/指标均为私有材料，不进入发布清单。
 

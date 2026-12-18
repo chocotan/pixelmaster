@@ -23,44 +23,74 @@ impl<'a> SourceWindowFactory<'a> {
         Self { device, geometry, bounds }
     }
     pub fn bounds(&self) -> &SourceBoundsGpu<'a> { &self.bounds }
+    #[allow(clippy::too_many_arguments)]
     pub fn preflight(&self, ctx: &GpuContext, pool: &mut TexturePool, domain: GeometryWindowDomain,
         source: crate::export::SourceDescriptor, warp: Option<GeometryWindowTexture<'_>>, mask: Option<GeometryWindowTexture<'_>>,
         budget: SourceWindowBudget, cancelled: &AtomicBool) -> Result<SourceWindowBinding<'a>> {
-        self.bounds.preflight(ctx, pool, domain, source, warp, mask, budget, cancelled)
+        self.bounds.preflight_with_optical(ctx, pool, domain, source, warp, mask, None, budget, cancelled)
     }
-    pub(crate) fn preflight_pooled(&self, ctx: &GpuContext, pool: &mut TexturePool, domain: GeometryWindowDomain,
+    #[allow(clippy::too_many_arguments)]
+    pub fn preflight_with_optical(&self, ctx: &GpuContext, pool: &mut TexturePool, domain: GeometryWindowDomain,
         source: crate::export::SourceDescriptor, warp: Option<GeometryWindowTexture<'_>>, mask: Option<GeometryWindowTexture<'_>>,
+        optical_lut: Option<OpticalLutBinding<'_>>,
         budget: SourceWindowBudget, cancelled: &AtomicBool) -> Result<SourceWindowBinding<'a>> {
-        self.bounds.preflight_pooled(ctx, pool, domain, source, warp, mask, budget, cancelled)
+        self.bounds.preflight_with_optical(ctx, pool, domain, source, warp, mask, optical_lut, budget, cancelled)
+    }
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn preflight_pooled_with_optical(&self, ctx: &GpuContext, pool: &mut TexturePool, domain: GeometryWindowDomain,
+        source: crate::export::SourceDescriptor, warp: Option<GeometryWindowTexture<'_>>, mask: Option<GeometryWindowTexture<'_>>,
+        optical_lut: Option<OpticalLutBinding<'_>>,
+        budget: SourceWindowBudget, cancelled: &AtomicBool) -> Result<SourceWindowBinding<'a>> {
+        self.bounds.preflight_pooled_with_optical(ctx, pool, domain, source, warp, mask, optical_lut, budget, cancelled)
     }
     /// Reserves before CPU original-byte gather / upload / S1 dispatch. Submits and waits before
     /// releasing window+staging. Caller retains and budgets outputs in its original pool.
     /// Fields cover the signed render rectangle and remain normalized FULL-source F32 coordinates.
+    #[allow(clippy::too_many_arguments)]
     pub fn render(&self, ctx: &GpuContext, pool: &mut TexturePool, binding: &SourceWindowBinding,
         reader: &mut (impl SourceReader + ?Sized), output: GeometryWindowTexture<'_>, fields: Option<GeometryWindowTexture<'_>>,
         warp: Option<GeometryWindowTexture<'_>>, mask: Option<GeometryWindowTexture<'_>>,
         budget: SourceWindowBudget, cancelled: &AtomicBool) -> Result<()> {
-        self.render_inner(ctx, pool, binding, reader, output, fields, warp, mask, budget, cancelled, true)
+        self.render_inner(ctx, pool, binding, reader, output, fields, warp, mask, None, budget, cancelled, true)
+    }
+    #[allow(clippy::too_many_arguments)]
+    pub fn render_with_optical(&self, ctx: &GpuContext, pool: &mut TexturePool, binding: &SourceWindowBinding,
+        reader: &mut (impl SourceReader + ?Sized), output: GeometryWindowTexture<'_>, fields: Option<GeometryWindowTexture<'_>>,
+        warp: Option<GeometryWindowTexture<'_>>, mask: Option<GeometryWindowTexture<'_>>,
+        optical_lut: Option<OpticalLutBinding<'_>>,
+        budget: SourceWindowBudget, cancelled: &AtomicBool) -> Result<()> {
+        self.render_inner(ctx, pool, binding, reader, output, fields, warp, mask, optical_lut, budget, cancelled, true)
     }
     /// Variant for callers whose `output`/`fields` textures were already acquired from `pool` (`batch.acquire`).
+    #[allow(clippy::too_many_arguments)]
     pub fn render_pooled(&self, ctx: &GpuContext, pool: &mut TexturePool, binding: &SourceWindowBinding,
         reader: &mut (impl SourceReader + ?Sized), output: GeometryWindowTexture<'_>, fields: Option<GeometryWindowTexture<'_>>,
         warp: Option<GeometryWindowTexture<'_>>, mask: Option<GeometryWindowTexture<'_>>,
         budget: SourceWindowBudget, cancelled: &AtomicBool) -> Result<()> {
-        self.render_inner(ctx, pool, binding, reader, output, fields, warp, mask, budget, cancelled, false)
+        self.render_inner(ctx, pool, binding, reader, output, fields, warp, mask, None, budget, cancelled, false)
     }
+    #[allow(clippy::too_many_arguments)]
+    pub fn render_pooled_with_optical(&self, ctx: &GpuContext, pool: &mut TexturePool, binding: &SourceWindowBinding,
+        reader: &mut (impl SourceReader + ?Sized), output: GeometryWindowTexture<'_>, fields: Option<GeometryWindowTexture<'_>>,
+        warp: Option<GeometryWindowTexture<'_>>, mask: Option<GeometryWindowTexture<'_>>,
+        optical_lut: Option<OpticalLutBinding<'_>>,
+        budget: SourceWindowBudget, cancelled: &AtomicBool) -> Result<()> {
+        self.render_inner(ctx, pool, binding, reader, output, fields, warp, mask, optical_lut, budget, cancelled, false)
+    }
+    #[allow(clippy::too_many_arguments)]
     fn render_inner(&self, ctx: &GpuContext, pool: &mut TexturePool, binding: &SourceWindowBinding,
         reader: &mut (impl SourceReader + ?Sized), output: GeometryWindowTexture<'_>, fields: Option<GeometryWindowTexture<'_>>,
         warp: Option<GeometryWindowTexture<'_>>, mask: Option<GeometryWindowTexture<'_>>,
+        optical_lut: Option<OpticalLutBinding<'_>>,
         budget: SourceWindowBudget, cancelled: &AtomicBool, count_external_outputs: bool) -> Result<()> {
         ensure!(std::ptr::eq(&ctx.device, self.device), "S1 source-window factory belongs to a different device");
         output.validate_owner(self.device)?;
         if let Some(fields) = fields { fields.validate_owner(self.device)?; }
-        validate_owners(self.device, warp, mask)?;
+        validate_owners(self.device, warp, mask, optical_lut)?;
         let output = output.texture(); let fields = fields.map(|r| r.texture());
         let warp = warp.map(|r| r.legacy()); let mask = mask.map(|r| r.legacy());
         ctx.check()?; check_cancel(cancelled)?;
-        binding.validate_resources(&ctx.device, warp, mask)?;
+        binding.validate_resources(&ctx.device, warp, mask, optical_lut)?;
         ensure!(reader.descriptor() == binding.descriptor, "S1 stale source reader before gather");
         ensure!([output.width(), output.height()] == binding.domain.render_extent
             && output.format() == self.geometry.output_format && output.mip_level_count() == 1,
@@ -86,7 +116,7 @@ impl<'a> SourceWindowFactory<'a> {
         let (external_output, external_sidecars) = if count_external_outputs {
             (
                 texture_bytes(output)? + fields.map(texture_bytes).transpose()?.unwrap_or(0),
-                sidecar_bytes(warp, mask),
+                sidecar_bytes(warp, mask, optical_lut),
             )
         } else {
             (0, 0)
@@ -122,7 +152,7 @@ impl<'a> SourceWindowFactory<'a> {
             layout: wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(pitch as u32), rows_per_image: Some(input.height()) } },
             wgpu::TexelCopyTextureInfo { texture: &input, mip_level: 0, origin: wgpu::Origin3d::ZERO, aspect: wgpu::TextureAspect::All }, input.size());
         let encoded = self.geometry.encode_field_domain(&ctx.device, &mut encoder, &input, output,
-            &binding.domain.geometry, warp, mask, 0, fields, true, Some(binding));
+            &binding.domain.geometry, warp, mask, optical_lut, 0, fields, true, Some(binding));
         let validation = pollster::block_on(ctx.device.pop_error_scope());
         encoded?;
         if let Some(error) = validation { anyhow::bail!("S1 source-window resources/device: {error}"); }

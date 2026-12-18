@@ -15,7 +15,7 @@ impl GeometryPass {
         warp: Option<GeometryTexture<'_>>,
         person_mask: Option<GeometryTexture<'_>>,
     ) -> Result<()> {
-        self.encode_with_fields(
+        self.encode_with_fields_and_optical(
             device,
             encoder,
             input,
@@ -23,6 +23,33 @@ impl GeometryPass {
             params,
             warp,
             person_mask,
+            None,
+            0,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn encode_with_optical(
+        &self,
+        device: &wgpu::Device,
+        encoder: &mut wgpu::CommandEncoder,
+        input: &wgpu::Texture,
+        output: &wgpu::Texture,
+        params: &GeometryParams,
+        warp: Option<GeometryTexture<'_>>,
+        person_mask: Option<GeometryTexture<'_>>,
+        optical_lut: Option<OpticalLutBinding<'_>>,
+    ) -> Result<()> {
+        self.encode_with_fields_and_optical(
+            device,
+            encoder,
+            input,
+            output,
+            params,
+            warp,
+            person_mask,
+            optical_lut,
             0,
             None,
         )
@@ -32,6 +59,7 @@ impl GeometryPass {
     /// Halo samples the complete crop/lens/stretch/flow mapping outside the canvas, not its edge.
     /// Optional core-sized RGBA32F fields contain source center UV, zero local dehaze, lens bounds.
     /// Caller owns/budgets both full-size outputs; the disabled 1x1 fields binding costs 16 bytes.
+    #[allow(clippy::too_many_arguments)]
     pub fn encode_with_fields(
         &self,
         device: &wgpu::Device,
@@ -44,25 +72,110 @@ impl GeometryPass {
         halo: u32,
         source_fields: Option<&wgpu::Texture>,
     ) -> Result<()> {
-        self.encode_field_domain(device, encoder, input, output, params, warp, person_mask, halo, source_fields, false, None)
+        self.encode_field_domain(
+            device,
+            encoder,
+            input,
+            output,
+            params,
+            warp,
+            person_mask,
+            None,
+            halo,
+            source_fields,
+            false,
+            None,
+        )
     }
-    pub(crate) fn encode_with_halo_fields(
-        &self, device:&wgpu::Device, encoder:&mut wgpu::CommandEncoder,
-        input:&wgpu::Texture, output:&wgpu::Texture, params:&GeometryParams,
-        warp:Option<GeometryTexture<'_>>, person_mask:Option<GeometryTexture<'_>>,
-        halo:u32, fields:&wgpu::Texture,
-    )->Result<()> {
-        self.encode_field_domain(device, encoder, input, output, params, warp, person_mask, halo, Some(fields), true, None)
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn encode_with_fields_and_optical(
+        &self,
+        device: &wgpu::Device,
+        encoder: &mut wgpu::CommandEncoder,
+        input: &wgpu::Texture,
+        output: &wgpu::Texture,
+        params: &GeometryParams,
+        warp: Option<GeometryTexture<'_>>,
+        person_mask: Option<GeometryTexture<'_>>,
+        optical_lut: Option<OpticalLutBinding<'_>>,
+        halo: u32,
+        source_fields: Option<&wgpu::Texture>,
+    ) -> Result<()> {
+        self.encode_field_domain(
+            device,
+            encoder,
+            input,
+            output,
+            params,
+            warp,
+            person_mask,
+            optical_lut,
+            halo,
+            source_fields,
+            false,
+            None,
+        )
     }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn encode_with_halo_fields_and_optical(
+        &self,
+        device: &wgpu::Device,
+        encoder: &mut wgpu::CommandEncoder,
+        input: &wgpu::Texture,
+        output: &wgpu::Texture,
+        params: &GeometryParams,
+        warp: Option<GeometryTexture<'_>>,
+        person_mask: Option<GeometryTexture<'_>>,
+        optical_lut: Option<OpticalLutBinding<'_>>,
+        halo: u32,
+        fields: &wgpu::Texture,
+    ) -> Result<()> {
+        self.encode_field_domain(
+            device,
+            encoder,
+            input,
+            output,
+            params,
+            warp,
+            person_mask,
+            optical_lut,
+            halo,
+            Some(fields),
+            true,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn encode_field_domain(
-        &self, device:&wgpu::Device, encoder:&mut wgpu::CommandEncoder,
-        input:&wgpu::Texture, output:&wgpu::Texture, params:&GeometryParams,
-        warp:Option<GeometryTexture<'_>>, person_mask:Option<GeometryTexture<'_>>,
-        halo:u32, source_fields:Option<&wgpu::Texture>, full_fields:bool,
-        window:Option<&window::SourceWindowBinding>,
-    )->Result<()> {
+        &self,
+        device: &wgpu::Device,
+        encoder: &mut wgpu::CommandEncoder,
+        input: &wgpu::Texture,
+        output: &wgpu::Texture,
+        params: &GeometryParams,
+        warp: Option<GeometryTexture<'_>>,
+        person_mask: Option<GeometryTexture<'_>>,
+        optical_lut: Option<OpticalLutBinding<'_>>,
+        halo: u32,
+        source_fields: Option<&wgpu::Texture>,
+        full_fields: bool,
+        window: Option<&window::SourceWindowBinding>,
+    ) -> Result<()> {
+        if let Some(opt) = optical_lut {
+            opt.validate(device)?;
+        }
         let core = if let Some(binding) = window {
-            binding.validate_input(input, params, [output.width(), output.height()], warp, person_mask)?;
+            binding.validate_input(
+                input,
+                params,
+                [output.width(), output.height()],
+                warp,
+                person_mask,
+                optical_lut,
+            )?;
             [output.width(), output.height()]
         } else {
             params.validate_with_halo([output.width(), output.height()], halo)?
@@ -172,6 +285,7 @@ impl GeometryPass {
                 ..Default::default()
             })
         });
+        let optical_buffer = optical_lut.map_or(&self.identity_optical_lut, |o| o.buffer);
         let bindings = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("S1 complete geometry resources"),
             layout: &self.layout,
@@ -199,6 +313,10 @@ impl GeometryPass {
                 wgpu::BindGroupEntry {
                     binding: 5,
                     resource: wgpu::BindingResource::TextureView(&views[4]),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 7,
+                    resource: optical_buffer.as_entire_binding(),
                 },
             ],
         });

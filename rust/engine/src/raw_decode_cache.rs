@@ -86,6 +86,8 @@ pub struct RawDecodeManifest {
     pub exif: ExifInfo,
     pub as_shot_wb: Option<AsShotWb>,
     pub raw_color_meta: Option<RawColorMeta>,
+    #[serde(default)]
+    pub optical: Option<crate::optical::RawOpticalMeta>,
     pub format: String,
     pub alpha_stripped: bool,
 }
@@ -565,6 +567,7 @@ impl RawDecodeCoordinator {
                 as_shot_wb: manifest.as_shot_wb,
                 format: manifest.format,
                 exif: manifest.exif,
+                optical: manifest.optical,
             }),
             raw_meta: manifest.raw_color_meta,
             source_sha256: manifest.source_sha256,
@@ -757,6 +760,7 @@ impl RawDecodeCoordinator {
             exif: val.image.exif.clone(),
             as_shot_wb: val.image.as_shot_wb,
             raw_color_meta: val.raw_meta.clone(),
+            optical: val.image.optical.clone(),
             format: val.image.format.clone(),
             alpha_stripped,
         };
@@ -911,6 +915,7 @@ mod tests {
                             camera: "ILCE-7M4".into(),
                             ..Default::default()
                         },
+                        optical: None,
                     },
                     Some(expected_meta.clone()),
                 ))
@@ -950,6 +955,7 @@ mod tests {
             exif: ExifInfo::default(),
             as_shot_wb: None,
             raw_color_meta: None, // missing!
+            optical: None,
             format: "RAW".into(),
             alpha_stripped: false,
         };
@@ -974,6 +980,7 @@ mod tests {
             as_shot_wb: None,
             format: "RAW".into(),
             exif: ExifInfo::default(),
+            optical: None,
         };
         assert!(build_original_pyramid_level(&big, 256).is_some());
         assert!(build_original_pyramid_level(&big, 512).is_some());

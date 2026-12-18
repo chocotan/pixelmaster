@@ -27,7 +27,7 @@ impl BoundedExportGuard for FrozenCurrent {
 fn root()->Result<PathBuf>{Ok(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..").canonicalize()?)}
 fn source()->DecodedImage {
     let pixels=(0..64*32).flat_map(|i|{let x=(i%64)as f32;let y=(i/64)as f32;[0.03+x/71.,0.02+y/37.,0.04+(x+y)/113.,((i*23)%251)as f32/250.]}).flat_map(|v|half::f16::from_f32(v).to_le_bytes()).collect();
-    DecodedImage {width:64,height:32,pixels_f16:pixels,encoding:crate::SourceEncoding::LinearSrgb,as_shot_wb:None,format:"public-test-F16".into(),exif:Default::default()}
+    DecodedImage {width:64,height:32,pixels_f16:pixels,encoding:crate::SourceEncoding::LinearSrgb,as_shot_wb:None,format:"public-test-F16".into(),exif:Default::default(),optical:None}
 }
 fn snapshot(gpu:&WgpuBackend,p:&AdjustParams,source:&DecodedImage)->Result<(JobSnapshot,Vec<(PathBuf,[u8;32])>)> {
     snapshot_for_source(gpu,p,digest(&source.pixels_f16))

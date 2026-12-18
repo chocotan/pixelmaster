@@ -190,11 +190,111 @@ pub(super) fn tattoo_fill_ink_holes(mask: &[f32], tattoo_excl_roi: &[f32], edge:
     }).collect()
 }
 
+pub(super) struct MakeupRemovalChannels {
+    all_face: Vec<f32>,
+    strict_prot: Vec<f32>,
+    eyes_slit: Vec<f32>,
+    hair: Vec<f32>,
+    open_eye_px: usize,
+}
+
+/// Sample full-face makeup-removal channels matching `gen_plump_makeup_hd10k.py::build_masks_from_probs`:
+/// allows cheeks/brows/lids/lips/contour/blush while strictly protecting sclera, iris, teeth,
+/// oral cavity, closed-eye slits, and hair, with zero `makeup_protection()` suppression.
+pub(super) fn sample_makeup_removal(
+    context: &Context,
+    roi: Roi,
+    rect: [u32; 4],
+    edge: usize,
+    checkpoint: Checkpoint<'_>,
+) -> Result<MakeupRemovalChannels> {
+    let grid = RoiGrid::new(rect, context.origin, edge);
+    let n = edge * edge;
+    let mut all_face = vec![0.0f32; n];
+    let mut strict_prot = vec![0.0f32; n];
+    let mut eyes_slit = vec![0.0f32; n];
+    let mut hair = vec![0.0f32; n];
+    let open_eye_px = std::sync::atomic::AtomicUsize::new(0);
+    all_face
+        .par_chunks_exact_mut(edge)
+        .zip(strict_prot.par_chunks_exact_mut(edge))
+        .zip(eyes_slit.par_chunks_exact_mut(edge))
+        .zip(hair.par_chunks_exact_mut(edge))
+        .enumerate()
+        .try_for_each(|(y, (((af_r, sp_r), es_r), hr_r))| -> Result<()> {
+            checkpoint()?;
+            let py = grid.y(y);
+            let mut row_open = 0usize;
+            for x in 0..edge {
+                let pt = context.semantic_point(grid.x(x), py);
+                let ew = pt.mask(roi.slot, Sem::EyeWhite as usize);
+                let ir = pt.mask(roi.slot, Sem::Iris as usize);
+                if ew + ir >= 0.30 {
+                    row_open += 1;
+                }
+                af_r[x] = pt.mask(roi.slot, Sem::AllFace as usize);
+                sp_r[x] = ew
+                    .max(ir)
+                    .max(pt.mask(roi.slot, Sem::Teeth as usize))
+                    .max(pt.mask(roi.slot, Sem::OralCavity as usize));
+                es_r[x] = pt.mask(roi.slot, Sem::Eyes as usize);
+                hr_r[x] = pt.mask(roi.slot, Sem::Hair as usize);
+            }
+            if row_open > 0 {
+                open_eye_px.fetch_add(row_open, std::sync::atomic::Ordering::Relaxed);
+            }
+            Ok(())
+        })?;
+    Ok(MakeupRemovalChannels {
+        all_face,
+        strict_prot,
+        eyes_slit,
+        hair,
+        open_eye_px: open_eye_px.into_inner(),
+    })
+}
+
+pub(super) fn build_makeup_removal_mask(ch: &MakeupRemovalChannels, edge: usize) -> Vec<f32> {
+    let n = edge * edge;
+    let open_thr = ((160.0 * (edge as f64 / 512.0).powi(2)).round() as usize).max(16);
+    let closed_eyes = ch.open_eye_px < open_thr;
+    let ((strict_dil, hair_prot), eyes_dil) = rayon::join(
+        || {
+            rayon::join(
+                || dilate_blur_2d(&ch.strict_prot, edge, 2, 1),
+                || dilate_blur_2d(&ch.hair, edge, 1, 1),
+            )
+        },
+        || {
+            if closed_eyes {
+                Some(dilate_blur_2d(&ch.eyes_slit, edge, 4, 2))
+            } else {
+                None
+            }
+        },
+    );
+    (0..n)
+        .map(|i| {
+            let mut excl = (strict_dil[i] * 1.25).clamp(0.0, 1.0);
+            let eye_excl = match &eyes_dil {
+                Some(ed) => (ed[i] * 1.20).clamp(0.0, 1.0),
+                None => (ch.eyes_slit[i] * 0.90).clamp(0.0, 1.0),
+            };
+            excl = excl.max(eye_excl);
+            let v = (ch.all_face[i] * (1.0 - excl) * (1.0 - hair_prot[i].clamp(0.0, 1.0)))
+                .clamp(0.0, 1.0);
+            if v < (1.0 / 255.0) { 0.0 } else { v }
+        })
+        .collect()
+}
+
 pub(super) fn sample_prot_dilation(
     context: &Context, roi: Roi, rect: [u32; 4], edge: usize, checkpoint: Checkpoint<'_>,
 ) -> Result<(Vec<f32>, Vec<f32>)> {
+    let skip_makeup_protect = roi.mode == MaskMode::FaceSkinNoMakeupProtect;
     sample_pair_grid(context, rect, edge, checkpoint, |point| {
-        let skin = (point.mask(roi.slot, roi.semantic) * (1.0 - point.makeup_protection())).clamp(0.0, 1.0);
+        let mp = if skip_makeup_protect { 0.0 } else { point.makeup_protection() };
+        let skin = (point.mask(roi.slot, roi.semantic) * (1.0 - mp)).clamp(0.0, 1.0);
         (skin, point.protection(roi.slot))
     })
 }

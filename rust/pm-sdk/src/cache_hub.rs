@@ -495,7 +495,16 @@ impl SessionCacheHub {
             Some(path) => match self.dcp_sha256(path) { Ok(sha) => Some(sha), Err(_) => return Ok(None) },
             None => None,
         };
-        Ok(Some(pm_cache::sha256_bytes(&serde_json::to_vec(&(models, dcp))?)))
+        let lens_override = recipe
+            .lens_profile_override
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        Ok(Some(pm_cache::sha256_bytes(&serde_json::to_vec(&(
+            models,
+            dcp,
+            lens_override,
+        ))?)))
     }
 
     #[cfg(test)]

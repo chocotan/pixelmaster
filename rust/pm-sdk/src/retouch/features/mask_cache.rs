@@ -109,6 +109,7 @@ enum SampledMask {
     HairHalo(hair_halo::HairHaloChannels),
     EyelidCrease(Vec<f32>),
     TattooFill { skin: Vec<f32>, excl: Vec<f32> },
+    MakeupRemoval(modes::MakeupRemovalChannels),
     ProtDilation { raw_skin: Vec<f32>, raw_prot: Vec<f32> },
     Direct { mask: Vec<f32>, preserved: Vec<f32> },
 }
@@ -133,10 +134,12 @@ pub(super) fn build_roi_mask_with_gate(
         "ROI mask lies outside its canvas"
     );
 
-    let need_prot_dilation = matches!(roi.mode, MaskMode::StrictMole | MaskMode::BlemishEyeSafe)
-        || (roi.mode == MaskMode::Standard
-            && (roi.semantic == LocalToneSemantic::FaceSkin as usize
-                || roi.semantic == LocalToneSemantic::AllSkin as usize));
+    let need_prot_dilation = matches!(
+        roi.mode,
+        MaskMode::StrictMole | MaskMode::BlemishEyeSafe | MaskMode::FaceSkinNoMakeupProtect
+    ) || (roi.mode == MaskMode::Standard
+        && (roi.semantic == LocalToneSemantic::FaceSkin as usize
+            || roi.semantic == LocalToneSemantic::AllSkin as usize));
 
     let sample_started = std::time::Instant::now();
     let sampled = if matches!(roi.mode, MaskMode::HairHalo | MaskMode::HairPersonHalo) {
@@ -150,6 +153,10 @@ pub(super) fn build_roi_mask_with_gate(
     } else if roi.mode == MaskMode::BodySkinFillInkHoles {
         let (skin, excl) = modes::sample_tattoo_body_skin(context, roi, rect, edge, checkpoint)?;
         SampledMask::TattooFill { skin, excl }
+    } else if roi.mode == MaskMode::MakeupRemoval {
+        SampledMask::MakeupRemoval(modes::sample_makeup_removal(
+            context, roi, rect, edge, checkpoint,
+        )?)
     } else if need_prot_dilation {
         let (raw_skin, raw_prot) =
             modes::sample_prot_dilation(context, roi, rect, edge, checkpoint)?;
@@ -179,6 +186,7 @@ pub(super) fn build_roi_mask_with_gate(
         SampledMask::TattooFill { skin, excl } => {
             (modes::tattoo_fill_ink_holes(&skin, &excl, edge), Vec::new())
         }
+        SampledMask::MakeupRemoval(ch) => (modes::build_makeup_removal_mask(&ch, edge), Vec::new()),
         SampledMask::ProtDilation { raw_skin, raw_prot } => (
             modes::apply_prot_dilation(context, roi, rect, edge, &raw_skin, &raw_prot),
             Vec::new(),
@@ -206,6 +214,7 @@ pub(super) fn build_roi_mask_with_gate(
                 | MaskMode::EyeSclera
                 | MaskMode::EyelidCrease
                 | MaskMode::BodySkinFillInkHoles
+                | MaskMode::MakeupRemoval
         );
     cpu_phase_trace("mask_morphology", roi, edge, morphology_started);
 

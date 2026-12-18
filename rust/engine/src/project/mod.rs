@@ -105,6 +105,26 @@ impl PhotoEntry {
         true
     }
 
+    pub fn lens_profile_override(&self) -> Option<&str> {
+        let name = self.extras.get("lensProfileOverride")?.as_str()?;
+        let trimmed = name.trim();
+        (!trimmed.is_empty()).then_some(trimmed)
+    }
+
+    pub fn set_lens_profile_override(&mut self, lens: Option<&str>) -> bool {
+        let lens = lens.map(str::trim).filter(|s| !s.is_empty());
+        if self.lens_profile_override() == lens {
+            return false;
+        }
+        if let Some(lens) = lens {
+            self.extras
+                .insert("lensProfileOverride".into(), lens.into());
+        } else {
+            self.extras.remove("lensProfileOverride");
+        }
+        true
+    }
+
     pub fn set_editor_snapshot(
         &mut self,
         params: AdjustParams,

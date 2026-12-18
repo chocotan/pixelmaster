@@ -72,6 +72,7 @@ pub struct Recipe {
     pub curves: CurveBank,
     pub local_curves: HashMap<u8, CurveBank>,
     pub dcp_profile_path: Option<PathBuf>,
+    pub lens_profile_override: Option<String>,
 }
 impl Default for Recipe {
     fn default() -> Self {
@@ -81,6 +82,7 @@ impl Default for Recipe {
             curves: identity_curves(),
             local_curves: HashMap::new(),
             dcp_profile_path: None,
+            lens_profile_override: None,
         }
     }
 }
@@ -198,6 +200,27 @@ pub struct AnalysisSummary {
     pub slot_faces: [i32; 4],
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct LoadedOpticalInfo {
+    pub has_embedded: bool,
+    pub embedded_source: pm_engine::optical::OpticalProfileSource,
+    pub auto_summary: pm_engine::optical::OpticalProfileSummary,
+    pub lensfun_summary: Option<pm_engine::optical::OpticalProfileSummary>,
+    pub focal_mm: f32,
+    pub aperture: f32,
+    pub focus_distance_m: f32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct LoadedWbPreset {
+    pub name: String,
+    pub label: String,
+    pub kelvin: f32,
+    pub tint: f32,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct LoadedPhotoInfo {
@@ -223,6 +246,12 @@ pub struct LoadedPhotoInfo {
     #[serde(default)]
     pub source_sha256: Option<String>,
     pub ai_analysis: Option<AnalysisSummary>,
+    #[serde(default)]
+    pub optical: Option<LoadedOpticalInfo>,
+    #[serde(default)]
+    pub wb_presets: Vec<LoadedWbPreset>,
+    #[serde(default)]
+    pub default_dcp_path: Option<String>,
 }
 
 /// Owned, tightly packed RGBA8 sRGB display pixels. Alpha is straight, stride

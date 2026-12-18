@@ -669,7 +669,17 @@ impl Session {
         };
         let gw = grid_w.clamp(16, 256);
         let gh = grid_h.clamp(16, 256);
-        let data = masks::compute_relative_warp_grid(analysis, base_params, live_params, gw, gh)?;
+        let base_optical = self.resolve_optical_lut_for_params(base_params);
+        let live_optical = self.resolve_optical_lut_for_params(live_params);
+        let (data, _) = masks::compute_relative_warp_grid_with_support_and_optical(
+            analysis,
+            base_params,
+            live_params,
+            base_optical,
+            live_optical,
+            gw,
+            gh,
+        )?;
         Ok(Some((gw, gh, data)))
     }
 }

@@ -108,7 +108,10 @@ impl Context {
     pub(in crate::retouch::features) fn allowed(&self, x: f64, y: f64, roi: Roi) -> f32 {
         if matches!(
             roi.mode,
-            MaskMode::Standard | MaskMode::StrictMole | MaskMode::BlemishEyeSafe
+            MaskMode::Standard
+                | MaskMode::StrictMole
+                | MaskMode::BlemishEyeSafe
+                | MaskMode::FaceSkinNoMakeupProtect
         ) {
             let point = self.semantic_point(x, y);
             let m = point.mask(roi.slot, roi.semantic);
@@ -123,7 +126,12 @@ impl Context {
             {
                 let scale = if roi.mode == MaskMode::StrictMole { 2.0 } else { 1.35 };
                 let prot = (point.protection(roi.slot) * scale).clamp(0.0, 1.0);
-                (m * (1.0 - prot) * (1.0 - point.makeup_protection())).clamp(0.0, 1.0)
+                let mp = if roi.mode == MaskMode::FaceSkinNoMakeupProtect {
+                    0.0
+                } else {
+                    point.makeup_protection()
+                };
+                (m * (1.0 - prot) * (1.0 - mp)).clamp(0.0, 1.0)
             } else {
                 m
             };
@@ -206,7 +214,21 @@ impl Context {
                         .clamp(0.0, 1.0);
                 (m * (1.0 - face_excl)).clamp(0.0, 1.0)
             }
-            MaskMode::Standard | MaskMode::StrictMole | MaskMode::BlemishEyeSafe => unreachable!(),
+            MaskMode::MakeupRemoval => {
+                let strict_excl = self
+                    .mask(x, y, roi.slot, LocalToneSemantic::EyeWhite as usize)
+                    .max(self.mask(x, y, roi.slot, LocalToneSemantic::Iris as usize))
+                    .max(self.mask(x, y, roi.slot, LocalToneSemantic::Teeth as usize))
+                    .max(self.mask(x, y, roi.slot, LocalToneSemantic::OralCavity as usize));
+                let eyes = self.mask(x, y, roi.slot, LocalToneSemantic::Eyes as usize);
+                let excl = (strict_excl * 1.25).max(eyes * 0.90).clamp(0.0, 1.0);
+                let hair = self.mask(x, y, roi.slot, LocalToneSemantic::Hair as usize);
+                (m * (1.0 - excl) * (1.0 - hair)).clamp(0.0, 1.0)
+            }
+            MaskMode::Standard
+            | MaskMode::StrictMole
+            | MaskMode::BlemishEyeSafe
+            | MaskMode::FaceSkinNoMakeupProtect => unreachable!(),
         }
     }
 }

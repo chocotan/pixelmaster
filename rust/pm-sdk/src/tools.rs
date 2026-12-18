@@ -116,8 +116,9 @@ impl Session {
         let fallback =
             (params.is_none() && self.tools.liquify.is_active()).then(AdjustParams::default);
         let overlay = if let Some(params) = params.or(fallback.as_ref()) {
-            masks::build_local_overlay_rgba_with_liquify(
-                analysis, params, mask as u8, semantic as u8, Some(&self.tools.liquify),
+            let optical = self.resolve_optical_lut_for_params(params);
+            masks::build_local_overlay_rgba_with_liquify_and_optical(
+                analysis, params, mask as u8, semantic as u8, Some(&self.tools.liquify), optical,
             )?
         } else {
             masks::build_local_overlay_rgba(analysis, mask as u8, semantic as u8)

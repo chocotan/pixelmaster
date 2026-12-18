@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 use std::io::{BufRead, Seek};
 use std::path::Path;
 
-pub const SOURCE_DECODER_REVISION: &str = "pm-engine-source-decode-v5";
+pub const SOURCE_DECODER_REVISION: &str = "pm-engine-source-decode-v6";
 
 /// IEC 61966-2-1 sRGB encoding for a linear-light component.
 pub fn linear_to_srgb(value: f32) -> f32 {
@@ -59,6 +59,7 @@ pub struct DecodedImage {
     pub as_shot_wb: Option<crate::raw::AsShotWb>,
     pub format: String,
     pub exif: ExifInfo,
+    pub optical: Option<crate::optical::RawOpticalMeta>,
 }
 
 impl DecodedImage {
@@ -246,9 +247,10 @@ pub fn decode_file_with_meta_unlocked(
     path: &Path,
     route_hint: &Path,
 ) -> Result<(DecodedImage, Option<crate::dcp::RawColorMeta>)> {
-    let exif = read_exif(path);
+    let (exif, exif_focus_distance_m) = read_exif_with_distance(path);
     if source_decoder_route(route_hint) == "libraw" {
-        decode_raw_with_meta(path, exif).context("RAW decode failed for pinned input")
+        decode_raw_with_meta(path, exif, exif_focus_distance_m)
+            .context("RAW decode failed for pinned input")
     } else {
         Ok((decode_raster(path, exif)?, None))
     }
@@ -300,13 +302,84 @@ pub fn read_source_orientation<R: BufRead + Seek>(reader: &mut R) -> u16 {
         .unwrap_or(1)
 }
 
-fn read_exif(path: &Path) -> ExifInfo {
+fn extract_exif_ascii(exif: &exif::Exif, tag: exif::Tag) -> String {
+    let Some(field) = exif.get_field(tag, exif::In::PRIMARY) else {
+        return String::new();
+    };
+    match &field.value {
+        exif::Value::Ascii(vecs) => vecs
+            .iter()
+            .filter_map(|bytes| {
+                let s = String::from_utf8_lossy(bytes);
+                let trimmed = s.trim_matches(|c: char| c == '\0' || c.is_ascii_whitespace());
+                (!trimmed.is_empty()).then(|| trimmed.to_string())
+            })
+            .collect::<Vec<_>>()
+            .join(" "),
+        _ => field
+            .display_value()
+            .to_string()
+            .trim()
+            .trim_matches('"')
+            .to_string(),
+    }
+}
+
+fn extract_exif_positive_rational(exif: &exif::Exif, tag: exif::Tag) -> f32 {
+    let Some(field) = exif.get_field(tag, exif::In::PRIMARY) else {
+        return 0.0;
+    };
+    match &field.value {
+        exif::Value::Rational(values) => values
+            .first()
+            .filter(|r| r.denom != 0)
+            .map(|r| r.to_f64() as f32)
+            .filter(|v| v.is_finite() && *v > 0.0)
+            .unwrap_or(0.0),
+        exif::Value::SRational(values) => values
+            .first()
+            .filter(|r| r.denom != 0)
+            .map(|r| r.to_f64() as f32)
+            .filter(|v| v.is_finite() && *v > 0.0)
+            .unwrap_or(0.0),
+        _ => field
+            .value
+            .get_uint(0)
+            .map(|v| v as f32)
+            .filter(|v| *v > 0.0)
+            .unwrap_or(0.0),
+    }
+}
+
+fn extract_exif_subject_distance(exif: &exif::Exif) -> f32 {
+    let Some(field) = exif.get_field(exif::Tag::SubjectDistance, exif::In::PRIMARY) else {
+        return 0.0;
+    };
+    match &field.value {
+        exif::Value::Rational(values) => match values.first() {
+            Some(r) if r.denom == 0 || r.num == 0 => 0.0,
+            Some(r) if r.num == u32::MAX => 1000.0,
+            Some(r) => {
+                let d = r.to_f64() as f32;
+                if d.is_finite() && d > 0.0 && d < 1e6 {
+                    d
+                } else {
+                    0.0
+                }
+            }
+            None => 0.0,
+        },
+        _ => 0.0,
+    }
+}
+
+fn read_exif_with_distance(path: &Path) -> (ExifInfo, f32) {
     let Ok(file) = std::fs::File::open(path) else {
-        return ExifInfo::default();
+        return (ExifInfo::default(), 0.0);
     };
     let mut reader = std::io::BufReader::new(file);
     let Ok(exif) = exif::Reader::new().read_from_container(&mut reader) else {
-        return ExifInfo::default();
+        return (ExifInfo::default(), 0.0);
     };
     let get = |tag: exif::Tag| {
         exif.get_field(tag, exif::In::PRIMARY)
@@ -323,7 +396,8 @@ fn read_exif(path: &Path) -> ExifInfo {
             .unwrap_or(0.0),
         _ => 0.0,
     };
-    ExifInfo {
+    let focus_distance_m = extract_exif_subject_distance(&exif);
+    let info = ExifInfo {
         camera: get(exif::Tag::Model),
         lens: get(exif::Tag::LensModel),
         iso: get(exif::Tag::PhotographicSensitivity),
@@ -331,6 +405,109 @@ fn read_exif(path: &Path) -> ExifInfo {
         shutter: get(exif::Tag::ExposureTime),
         focal: get(exif::Tag::FocalLength),
         exposure_bias: bias,
+    };
+    (info, focus_distance_m)
+}
+
+fn read_raster_optical_meta(
+    bytes: &[u8],
+    width: u32,
+    height: u32,
+) -> Option<crate::optical::RawOpticalMeta> {
+    let exif = exif::Reader::new()
+        .read_from_container(&mut std::io::Cursor::new(bytes))
+        .ok()?;
+    let camera_make = extract_exif_ascii(&exif, exif::Tag::Make);
+    let camera_model = extract_exif_ascii(&exif, exif::Tag::Model);
+    let lens_make = extract_exif_ascii(&exif, exif::Tag::LensMake);
+    let lens_model = extract_exif_ascii(&exif, exif::Tag::LensModel);
+    let focal_mm = extract_exif_positive_rational(&exif, exif::Tag::FocalLength);
+    let focal_35mm = exif
+        .get_field(exif::Tag::FocalLengthIn35mmFilm, exif::In::PRIMARY)
+        .and_then(|f| f.value.get_uint(0))
+        .map(|v| v as f32)
+        .filter(|v| *v > 0.0)
+        .unwrap_or(0.0);
+    let aperture = extract_exif_positive_rational(&exif, exif::Tag::FNumber);
+    let focus_distance_m = extract_exif_subject_distance(&exif);
+    let iso = exif
+        .get_field(exif::Tag::PhotographicSensitivity, exif::In::PRIMARY)
+        .and_then(|f| f.value.get_uint(0))
+        .map(|v| v as f32)
+        .filter(|v| *v > 0.0)
+        .unwrap_or(0.0);
+
+    let (mut min_focal_mm, mut max_focal_mm, mut max_aperture) = (0.0_f32, 0.0_f32, 0.0_f32);
+    if let Some(field) = exif.get_field(exif::Tag::LensSpecification, exif::In::PRIMARY) {
+        if let exif::Value::Rational(vals) = &field.value {
+            let rat = |idx: usize| -> f32 {
+                vals.get(idx)
+                    .filter(|r| r.denom != 0)
+                    .map(|r| r.to_f64() as f32)
+                    .filter(|v| v.is_finite() && *v > 0.0)
+                    .unwrap_or(0.0)
+            };
+            min_focal_mm = rat(0);
+            max_focal_mm = rat(1);
+            max_aperture = rat(2);
+        }
+    }
+    if max_aperture <= 0.0 {
+        let apex = extract_exif_positive_rational(&exif, exif::Tag::MaxApertureValue);
+        if apex > 0.0 && apex < 20.0 {
+            max_aperture = 2.0_f32.powf(apex * 0.5);
+        }
+    }
+
+    let has_info = !camera_make.is_empty()
+        || !camera_model.is_empty()
+        || !lens_model.is_empty()
+        || focal_mm > 0.0;
+    if !has_info {
+        return None;
+    }
+
+    Some(crate::optical::RawOpticalMeta {
+        is_raw: false,
+        camera_make,
+        camera_model,
+        lens_make,
+        lens_model,
+        lens_id: 0,
+        focal_mm,
+        focal_35mm,
+        aperture,
+        focus_distance_m,
+        iso,
+        min_focal_mm,
+        max_focal_mm,
+        max_aperture,
+        cam_xyz: [[0.0; 3]; 4],
+        sensor_crop: crate::optical::SensorCropTransform::identity(width, height),
+        sony_embedded: None,
+        dng_embedded: None,
+    })
+}
+
+fn format_focal_mm(focal_mm: f32) -> String {
+    if !focal_mm.is_finite() || focal_mm <= 0.0 {
+        return String::new();
+    }
+    if (focal_mm - focal_mm.round()).abs() < 0.05 {
+        format!("{} mm", focal_mm.round() as u32)
+    } else {
+        format!("{focal_mm:.1} mm")
+    }
+}
+
+fn format_aperture(aperture: f32) -> String {
+    if !aperture.is_finite() || aperture <= 0.0 {
+        return String::new();
+    }
+    if (aperture - aperture.round()).abs() < 0.05 {
+        format!("f/{}", aperture.round() as u32)
+    } else {
+        format!("f/{aperture:.1}")
     }
 }
 
@@ -361,8 +538,9 @@ fn decode_worker_count() -> usize {
 fn decode_raw_with_meta(
     path: &Path,
     exif: ExifInfo,
+    exif_focus_distance_m: f32,
 ) -> Result<(DecodedImage, Option<crate::dcp::RawColorMeta>)> {
-    let raw = crate::raw::develop(path)?;
+    let mut raw = crate::raw::develop(path)?;
     let (w, h) = (raw.width as usize, raw.height as usize);
     // LibRaw 旋转输出可能包含传感器遮蔽区黑边（本样本左侧 8.4%）——自动裁剪：
     // 只裁整行/整列都低于近黑阈值的部分，暗光照片的真实暗部不受影响。
@@ -406,6 +584,61 @@ fn decode_raw_with_meta(
         model: raw.model.clone(),
         rgb_cam: raw.rgb_cam,
     };
+
+    if let Some(opt) = raw.optical.as_mut() {
+        opt.sensor_crop = crate::optical::SensorCropTransform {
+            libraw_oriented_size: [raw.width, raw.height],
+            crop_origin: [x0 as u32, y0 as u32],
+            decoded_size: [cw as u32, ch as u32],
+        };
+        if opt.lens_model.is_empty() && !exif.lens.trim().is_empty() {
+            opt.lens_model = exif.lens.trim().trim_matches('"').to_string();
+        }
+        if opt.focus_distance_m <= 0.0 && exif_focus_distance_m > 0.0 {
+            opt.focus_distance_m = exif_focus_distance_m;
+        }
+    }
+
+    let opt_ref = raw.optical.as_ref();
+    let filled_exif = ExifInfo {
+        camera: if exif.camera.is_empty() {
+            camera.clone()
+        } else {
+            exif.camera
+        },
+        lens: if exif.lens.is_empty() {
+            opt_ref
+                .map(|o| o.lens_model.clone())
+                .unwrap_or_default()
+        } else {
+            exif.lens
+        },
+        iso: if exif.iso.is_empty() {
+            opt_ref
+                .filter(|o| o.iso.is_finite() && o.iso > 0.0)
+                .map(|o| format!("{}", o.iso.round() as u32))
+                .unwrap_or_default()
+        } else {
+            exif.iso
+        },
+        aperture: if exif.aperture.is_empty() {
+            opt_ref
+                .map(|o| format_aperture(o.aperture))
+                .unwrap_or_default()
+        } else {
+            exif.aperture
+        },
+        shutter: exif.shutter,
+        focal: if exif.focal.is_empty() {
+            opt_ref
+                .map(|o| format_focal_mm(o.focal_mm))
+                .unwrap_or_default()
+        } else {
+            exif.focal
+        },
+        exposure_bias: exif.exposure_bias,
+    };
+
     let decoded = DecodedImage {
         width: cw as u32,
         height: ch as u32,
@@ -413,15 +646,8 @@ fn decode_raw_with_meta(
         encoding: SourceEncoding::LinearSrgb,
         as_shot_wb: raw.as_shot_wb,
         format: format!("RAW · {camera}"),
-        exif: ExifInfo {
-            camera: if exif.camera.is_empty() {
-                camera
-            } else {
-                exif.camera
-            },
-            exposure_bias: exif.exposure_bias,
-            ..exif
-        },
+        exif: filled_exif,
+        optical: raw.optical,
     };
     Ok((decoded, Some(meta)))
 }
@@ -504,11 +730,12 @@ fn parallel_encode_f16<S: Sync>(
 fn decode_raster(path: &Path, exif: ExifInfo) -> Result<DecodedImage> {
     let bytes = std::fs::read(path)?;
     let orientation = read_source_orientation(&mut std::io::Cursor::new(&bytes));
-    let decoded = image::ImageReader::new(std::io::Cursor::new(bytes))
+    let decoded = image::ImageReader::new(std::io::Cursor::new(&bytes))
         .with_guessed_format()?
         .decode()?;
     let img = apply_exif_orientation(decoded, orientation);
     let (w, h) = (img.width(), img.height());
+    let optical = read_raster_optical_meta(&bytes, w, h);
     let total_px = w as usize * h as usize;
     let mut out = vec![0u8; total_px * 8];
     match img {
@@ -558,6 +785,7 @@ fn decode_raster(path: &Path, exif: ExifInfo) -> Result<DecodedImage> {
         as_shot_wb: None,
         format: "Raster".into(),
         exif,
+        optical,
     })
 }
 

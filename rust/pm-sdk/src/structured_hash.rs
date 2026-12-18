@@ -24,10 +24,24 @@ pub(crate) fn structured_hash(value: &impl Serialize) -> Result<u64> {
     Ok(state.0.finish())
 }
 /// Recipe identity canonicalizes local-curve map order before hashing typed values.
-pub(crate) fn recipe_hash(recipe:&crate::Recipe)->Result<u64> {
-    let crate::Recipe {version,params,curves,local_curves,dcp_profile_path}=recipe;
-    let local:std::collections::BTreeMap<_,_>=local_curves.iter().collect();
-    structured_hash(&(version,params,curves,local,dcp_profile_path))
+pub(crate) fn recipe_hash(recipe: &crate::Recipe) -> Result<u64> {
+    let crate::Recipe {
+        version,
+        params,
+        curves,
+        local_curves,
+        dcp_profile_path,
+        lens_profile_override,
+    } = recipe;
+    let local: std::collections::BTreeMap<_, _> = local_curves.iter().collect();
+    structured_hash(&(
+        version,
+        params,
+        curves,
+        local,
+        dcp_profile_path,
+        lens_profile_override,
+    ))
 }
 
 macro_rules! number {

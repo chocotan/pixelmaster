@@ -52,7 +52,7 @@ fn original()->DecodedImage {
         values.extend([rgb[0],rgb[1],rgb[2],match i%3{0=>0.,1=>0.375,_=>1.}]);
     }
     DecodedImage{width:577,height:1,pixels_f16:values.iter().flat_map(|v|half::f16::from_f32(*v).to_le_bytes()).collect(),
-        encoding:crate::SourceEncoding::LinearSrgb,as_shot_wb:None,format:"DCP-oracle".into(),exif:Default::default()}
+        encoding:crate::SourceEncoding::LinearSrgb,as_shot_wb:None,format:"DCP-oracle".into(),exif:Default::default(),optical:None}
 }
 fn export_case(dir:&Path,name:&str,bytes:&[u8],mut base:DecodedImage,kelvin:f32,amount:f32,meta:Option<&RawColorMeta>)->Result<serde_json::Value> {
     base.as_shot_wb=Some(crate::raw::AsShotWb{kelvin,tint:0.});

@@ -79,6 +79,7 @@ pub(crate) fn build_local_overlay_rgba(
     Some((analysis.proxy_width, analysis.proxy_height, rgba))
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn build_local_overlay_rgba_with_liquify(
     analysis: &PhotoAnalysis,
     params: &AdjustParams,
@@ -86,13 +87,24 @@ pub(crate) fn build_local_overlay_rgba_with_liquify(
     semantic: u8,
     liquify: Option<&LiquifyState>,
 ) -> Result<Option<(u32, u32, Vec<u8>)>> {
+    build_local_overlay_rgba_with_liquify_and_optical(analysis, params, mask, semantic, liquify, None)
+}
+
+pub(crate) fn build_local_overlay_rgba_with_liquify_and_optical(
+    analysis: &PhotoAnalysis,
+    params: &AdjustParams,
+    mask: u8,
+    semantic: u8,
+    liquify: Option<&LiquifyState>,
+    optical: Option<std::sync::Arc<pm_render_contract::OpticalCorrectionLut>>,
+) -> Result<Option<(u32, u32, Vec<u8>)>> {
     let Some(bank) = semantic_bank(analysis) else {
         return Ok(None);
     };
     let Some((slot, channel)) = selection(mask, semantic) else {
         return Ok(None);
     };
-    let mapper = OutputToSourceMapper::new(analysis, params)?;
+    let mapper = OutputToSourceMapper::new(analysis, params)?.with_optical(optical);
     if mapper.is_identity() && !liquify.is_some_and(LiquifyState::is_active) {
         return Ok(build_local_overlay_rgba(analysis, mask, semantic));
     }

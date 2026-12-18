@@ -164,6 +164,12 @@ pub trait RenderBackend: RawDenoiseBackend {
     fn set_warp_field(&self, _width: u32, _height: u32, _warp_xy: &[f32]) -> Result<()> {
         unsupported("warp fields")
     }
+    fn set_optical_lut(
+        &self,
+        _lut: Option<&pm_render_contract::OpticalCorrectionLut>,
+    ) -> Result<()> {
+        Ok(())
+    }
     fn replace_automatic_inpaint_patches(&self, _patches: &[([u32; 4], &[u8])]) -> Result<()> {
         unsupported("automatic inpainting")
     }

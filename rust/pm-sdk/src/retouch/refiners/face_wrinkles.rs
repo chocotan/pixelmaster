@@ -406,6 +406,7 @@ impl DeltaRefiner for NoseBridgeZoneRefiner {
             v_bot_zero: nose_v + ie * 0.28,
         }
         .apply(&frame, ctx.edge, delta_512);
+        suppress_hair_overlap(ctx, delta_512);
         None
     }
 }

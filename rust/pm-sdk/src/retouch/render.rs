@@ -367,17 +367,21 @@ impl Session {
                     let cur_non_warp_sig = crate::structured_hash::structured_hash(&(
                         strip_liquify_params(params),
                         recipe.dcp_profile_path.as_deref(),
+                        recipe.lens_profile_override.as_deref(),
                         &self.sync.last_curves_sig,
                     ))
                     .unwrap_or(0);
                     if base.mask_key == cur_mask_key && base.non_warp_l3_sig == cur_non_warp_sig {
-                        if let Ok(rel_grid) = crate::masks::compute_relative_warp_grid_cached_768(
-                            analysis,
-                            &base.base_params,
-                            params,
-                            64,
-                            64,
-                        ) {
+                        if let Ok(rel_grid) =
+                            crate::masks::compute_relative_warp_grid_cached_768_with_optical(
+                                analysis,
+                                &base.base_params,
+                                params,
+                                self.sync.active_optical_lut.clone(),
+                                64,
+                                64,
+                            )
+                        {
                             let rgba = crate::masks::warp_rgba8_by_relative_grid(
                                 &base.rgba,
                                 base.width,

@@ -63,6 +63,18 @@ impl GeometryPass {
                     },
                     count: None,
                 },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 7,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Storage { read_only: true },
+                        has_dynamic_offset: false,
+                        min_binding_size: wgpu::BufferSize::new(
+                            pm_render_contract::OpticalCorrectionLut::BYTE_SIZE as u64,
+                        ),
+                    },
+                    count: None,
+                },
             ],
         });
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
@@ -117,6 +129,7 @@ impl GeometryPass {
                 wgpu::TextureFormat::Rgba32Float,
                 "S1 disabled source fields",
             ),
+            identity_optical_lut: create_identity_optical_lut(device, "S1 identity optical LUT"),
         }
     }
 

@@ -16,7 +16,7 @@ mod guide;
 mod statistics;
 mod pose;
 mod keys;
-pub use keys::source_fields_producer;
+pub use keys::{source_fields_producer, source_fields_producer_with_optical};
 pub use pose::measure_original_poses;
 pub use statistics::{measure_global_portrait_statistics, GlobalPortraitStatistics};
 mod checked_reader;

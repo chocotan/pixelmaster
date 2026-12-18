@@ -79,6 +79,12 @@ pub struct AdjustParams {
     pub chromatic_aberration: f32, // -100..100
     pub keystone_v: f32,           // -100..100
     pub keystone_h: f32,           // -100..100
+    // ---- 镜头配置光学矫正（Profile-based Optical Correction）----
+    pub lens_profile_mode: f32,      // 0=关闭, 1=自动, 2=RAW内嵌, 3=Lensfun, 4=自定义LCP
+    pub lens_distortion_amount: f32, // 0..200 (默认 100)
+    pub lens_tca_amount: f32,        // 0..200 (默认 100)
+    pub lens_vignette_amount: f32,   // 0..200 (默认 100)
+    pub lens_auto_crop: f32,         // 0=保留黑边, 1=自动裁切黑边 (默认 1)
     pub rotate: f32,               // degrees
     pub zoom: f32,                 // >= 0.05
     pub pan_x: f32,                // UV offset, source fraction (-0.5..0.5 useful)

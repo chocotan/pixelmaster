@@ -277,16 +277,23 @@ impl Session {
             return self.cancel.check();
         }
         let (x, y) = (plan.rect.x, plan.rect.y);
+        let optical = self.resolve_optical_lut_for_recipe_params(
+            params,
+            plan.recipe.lens_profile_override.as_deref(),
+        );
         // Lazily initialize semantic feature context ONLY when this cache lacks one.
         let mask_roi_started = Instant::now();
         if self.retouch.cache_mut(view).unwrap().features.is_none() {
             let feature_context = if any_features {
-                Some(self.retouch_feature_context(params, canvas)?)
+                Some(self.retouch_feature_context_with_optical(params, canvas, optical.clone())?)
             } else if strengths.iter().any(|&d| d != 0.0) {
                 self.doc
                     .analysis
                     .as_ref()
-                    .and_then(|_| self.retouch_feature_context(params, canvas).ok())
+                    .and_then(|_| {
+                        self.retouch_feature_context_with_optical(params, canvas, optical.clone())
+                            .ok()
+                    })
             } else {
                 None
             };
@@ -296,7 +303,7 @@ impl Session {
                 cache.features = Some(context);
             }
         }
-        self.bind_retouch_preprocess(view, params, canvas)?;
+        self.bind_retouch_preprocess_with_optical(view, params, canvas, optical)?;
         {
             let cache = self.retouch.cache_mut(view).unwrap();
             let need_all = (0..COUNT).any(|i| {

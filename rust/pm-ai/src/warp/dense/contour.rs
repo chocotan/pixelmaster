@@ -153,7 +153,7 @@ impl CanonicalContourField {
         // portraits avoid double-stacking along occluded cheek/jaw boundaries.
         let fluency_t = (p.face_fluency / 100.0).clamp(0.0, 1.0);
         let contour_fluency_t = if has_smooth_flow {
-            fluency_t * 0.35
+            fluency_t * 0.10
         } else {
             fluency_t
         };

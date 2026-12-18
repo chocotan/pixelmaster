@@ -54,6 +54,7 @@ pub(crate) struct CorePipeline {
     retouch_keep_texture_f32: Option<crate::passes::retouch_composite::RetouchKeepTexturePass>,
     transfer_l3: Option<crate::passes::retouch_composite::TransferL3Pass>,
     transfer_l3_f32: Option<crate::passes::retouch_composite::TransferL3Pass>,
+    active_optical_lut: Option<crate::sidecars::optical_lut::ActiveOpticalLut>,
 }
 pub(crate) struct DerivedCoreResources {
     resources: CoreResources,
@@ -71,8 +72,9 @@ struct Pending {
     auxiliary: Vec<wgpu::Texture>,
 }
 impl CorePipeline {
-    // S1 fallback textures (28B), S5 fallback textures (64B), ToneFields fallback (16B).
-    pub const IMMUTABLE_ASSET_BYTES: u64 = TonePass::IMMUTABLE_ASSET_BYTES + 28 + 64 + 16;
+    // S1 fallback textures + identity optical LUT, S5 fallback textures (64B), ToneFields fallback (16B).
+    pub const IMMUTABLE_ASSET_BYTES: u64 =
+        TonePass::IMMUTABLE_ASSET_BYTES + GeometryPass::IMMUTABLE_ASSET_BYTES + 64 + 16;
 
     pub fn new(device: &wgpu::Device) -> Result<Self> {
         Self::new_cached(device, None)
@@ -108,6 +110,7 @@ impl CorePipeline {
             retouch_keep_texture_f32: None,
             transfer_l3: None,
             transfer_l3_f32: None,
+            active_optical_lut: None,
         })
     }
 
@@ -121,7 +124,7 @@ impl CorePipeline {
         let f32_built = ctx.with_validation_scope("CorePipeline F32 portrait prewarm", |device, _| {
             let mut any = false;
             if self.geometry_f32.is_none() {
-                pool.reserve_pipeline_asset_delta(28)?;
+                pool.reserve_pipeline_asset_delta(GeometryPass::IMMUTABLE_ASSET_BYTES)?;
                 self.geometry_f32 = Some(GeometryPass::new_for_format_cached(
                     device,
                     wgpu::TextureFormat::Rgba32Float,
@@ -167,7 +170,7 @@ impl CorePipeline {
             let cache = ctx.pipeline_cache();
 
             if self.geometry_f32.is_none() {
-                pool.reserve_pipeline_asset_delta(28)?;
+                pool.reserve_pipeline_asset_delta(GeometryPass::IMMUTABLE_ASSET_BYTES)?;
                 self.geometry_f32 = Some(GeometryPass::new_for_format_cached(
                     device,
                     wgpu::TextureFormat::Rgba32Float,
@@ -301,6 +304,7 @@ impl CorePipeline {
         self.resources.clear(pool);
         self.local.clear(pool);
         self.portrait.clear(pool);
+        self.active_optical_lut = None;
     }
     pub(crate) fn roi(params: &RenderParams) -> NodeRoi {
         let g = &params.geometry;
@@ -353,10 +357,18 @@ impl CorePipeline {
         roi: NodeRoi,
         target: Option<&wgpu::Texture>,
     ) -> Result<CoreOutput> {
-        self.run_with_retouch_and_keep_texture(
+        if target.is_some() {
+            store.validate_display_optical_lut(source.identity)?;
+        } else {
+            store.ensure_optical_lut(ctx, pool, source.identity)?;
+        }
+        self.active_optical_lut = store.optical_lut_snapshot();
+        let result = self.run_with_retouch_and_keep_texture(
             ctx, pool, graph, staging, source, params, curves, Some(store), records,
             Some(local_color), portrait, roi, None, None, None, target,
-        )
+        );
+        self.active_optical_lut = None;
+        result
     }
     #[allow(clippy::too_many_arguments)]
     pub fn render_with_local_retouch_roi_and_keep_texture(
@@ -376,7 +388,9 @@ impl CorePipeline {
         retouch: Option<&crate::passes::retouch_composite::RetouchPipelineStage<'_>>,
         keep_texture: Option<&crate::passes::retouch_composite::RetouchKeepTextureStage<'_>>,
     ) -> Result<GpuFrame> {
-        self.run_with_retouch_and_keep_texture(
+        store.ensure_optical_lut(ctx, pool, source.identity)?;
+        self.active_optical_lut = store.optical_lut_snapshot();
+        let result = self.run_with_retouch_and_keep_texture(
             ctx,
             pool,
             graph,
@@ -393,8 +407,9 @@ impl CorePipeline {
             retouch,
             keep_texture,
             None,
-        )?
-        .into_sdr()
+        );
+        self.active_optical_lut = None;
+        result?.into_sdr()
     }
     pub fn render_hdr_with_local_roi(
         &mut self, ctx: &GpuContext, pool: &mut TexturePool, graph: &mut RenderGraph,
@@ -405,8 +420,12 @@ impl CorePipeline {
         output: OutputContract, hdr: &NativeHdrParams,
     ) -> Result<GpuFloatFrame> {
         output::validate_hdr(output, hdr)?;
-        self.run(ctx, pool, graph, staging, source, params, curves, Some(store), records,
-            Some(local_color), portrait, roi, Some((output, hdr)))?.into_hdr(output)
+        store.ensure_optical_lut(ctx, pool, source.identity)?;
+        self.active_optical_lut = store.optical_lut_snapshot();
+        let result = self.run(ctx, pool, graph, staging, source, params, curves, Some(store), records,
+            Some(local_color), portrait, roi, Some((output, hdr)));
+        self.active_optical_lut = None;
+        result?.into_hdr(output)
     }
     #[cfg(test)]
     pub fn render_roi(

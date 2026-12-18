@@ -2,7 +2,7 @@ use super::{GlobalDetailGuide, GlobalToneStatistics, JobSnapshot, JobSnapshotCur
     ProductWindows, RepairCanvas, Reservation};
 use crate::{export::{portrait_checkpoint::{CheckpointLedger, CheckpointMemory}},
     lut_registry::LutRegistry, passes::{beauty_makeup::{MakeupResources,MakeupTileFactory,MakeupTileInputs},
-    s1_geometry::{SourceWindowFactory,window::{GeometryWindowTexture,SourceWindowBinding}},
+    s1_geometry::{OpticalLutBinding,SourceWindowFactory,window::{GeometryWindowTexture,SourceWindowBinding}},
     s5_tone_local::{TonePass,hdr::NativeHdrParams}, s7_color_finish::ColorPass,
     skin_tone::{SkinToneInputs,SkinTonePass}, tone_fields::ToneFieldsPass},
     texture_pool::{ExternalReservation,TexturePool}, uniforms::{RenderParams,color::ColorSidecars,portrait::PortraitParams,
@@ -19,6 +19,7 @@ pub struct ProductResources<'a> {
     pub prepared_window_pixels: u64,
     pub warp: Option<GeometryWindowTexture<'a>>,
     pub person: Option<GeometryWindowTexture<'a>>,
+    pub optical_lut: Option<OpticalLutBinding<'a>>,
     pub guide: &'a GlobalDetailGuide,
     pub statistics: &'a GlobalToneStatistics,
     pub local_controls: Option<&'a wgpu::Texture>,
@@ -40,6 +41,7 @@ pub struct ExportProductRenderer<'a,'ctx,C> {
     pub(super) prepared_window_pixels:u64,
     pub(super) warp:Option<GeometryWindowTexture<'a>>,
     pub(super) person:Option<GeometryWindowTexture<'a>>,
+    pub(super) optical_lut:Option<OpticalLutBinding<'a>>,
     pub(super) guide:&'a GlobalDetailGuide,
     pub(super) statistics:&'a GlobalToneStatistics,
     pub(super) local_controls:Option<&'a wgpu::Texture>,
@@ -90,7 +92,8 @@ impl<'a,'ctx,C:JobSnapshotCurrent> ExportProductRenderer<'a,'ctx,C> {
         ensure!(hdr.as_ref().is_none_or(|h|h.is_hdr()),"Float product requires an actual native HDR companion");
         ensure!(hdr.is_some()==(windows.boundary==crate::passes::beauty_makeup::MakeupBoundary::NativeDisplaySrgbF32),"explicit HDR S5/S6 boundary differs");
         ensure!(portrait.skin.is_identity() || resources.skin.masks.is_some(),"active S4 has no real portrait masks");
-        ensure!(windows.producer.source_fields==super::source_fields_producer(snapshot,params.geometry,windows.mip)?,
+        if let Some(opt) = resources.optical_lut { opt.validate(&ctx.device)?; }
+        ensure!(windows.producer.source_fields==super::source_fields_producer_with_optical(snapshot,params.geometry,windows.mip,resources.optical_lut)?,
             "S6 SourceFields producer differs from original S1");
         ensure!(windows.has_coverage == resources.makeup.masks.has_coverage && windows.producer == resources.makeup.producer,
             "S6 actual coverage/producer differs from window plan");
@@ -99,9 +102,10 @@ impl<'a,'ctx,C:JobSnapshotCurrent> ExportProductRenderer<'a,'ctx,C> {
         resources.original_mip.validate()?;resources.prepared_scene.verify()?;
         ensure!(resources.prepared_window_pixels > 0, "prepared output reader has no actual window lease");
         ensure!(resources.original_mip.identity == (snapshot.revisions.source_id,snapshot.revisions.source_revision),"original source identity differs from snapshot");
-        let bytes=TonePass::IMMUTABLE_ASSET_BYTES+120;
+        let opt_assets = 2 * pm_render_contract::OpticalCorrectionLut::BYTE_SIZE as u64;
+        let bytes=TonePass::IMMUTABLE_ASSET_BYTES+opt_assets+120;
         let assets=resources.pool.reserve_external(bytes)?;
-        let charge=Reservation::new(ledger.clone(),CheckpointMemory {buffer_bytes:TonePass::IMMUTABLE_ASSET_BYTES,texture_bytes:120,..Default::default()})?;
+        let charge=Reservation::new(ledger.clone(),CheckpointMemory {buffer_bytes:TonePass::IMMUTABLE_ASSET_BYTES+opt_assets,texture_bytes:120,..Default::default()})?;
         let s1=Arc::new(SourceWindowFactory::new(&ctx.device,s1_format)?);
         let s4=SkinTonePass::new(ctx)?;
         let s5=if hdr.is_some(){TonePass::new_native_hdr(&ctx.device)}else{TonePass::new_for_format(&ctx.device,tone_format)};
@@ -110,7 +114,7 @@ impl<'a,'ctx,C:JobSnapshotCurrent> ExportProductRenderer<'a,'ctx,C> {
         let fields=ToneFieldsPass::new(&ctx.device);
         let repair_pass=crate::aux::repair::RepairCompositionPass::with_rgba_coverage(&ctx.device);ctx.check()?;
         Ok(Self {ctx,pool:std::rc::Rc::new(RefCell::new(resources.pool)),registry:resources.registry,original:resources.original_mip,prepared_scene:resources.prepared_scene,prepared_window_pixels:resources.prepared_window_pixels,
-            warp:resources.warp,person:resources.person,guide:resources.guide,statistics:resources.statistics,
+            warp:resources.warp,person:resources.person,optical_lut:resources.optical_lut,guide:resources.guide,statistics:resources.statistics,
             local_controls:resources.local_controls,local_color:resources.local_color,skin_inputs:resources.skin,
             makeup_inputs:resources.makeup,makeup_slot_mask:0,makeup_assets:resources.makeup_assets,repair:resources.repair,curves:resources.curves,
             params,s1_format,tone_format,portrait,hdr,windows,snapshot,current,ledger,s1,s4,s5,s6,s7,fields,repair_pass,binding:std::rc::Rc::new(RefCell::new(None)),_assets:assets,_ledger:charge})

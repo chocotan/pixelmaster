@@ -990,6 +990,7 @@ mod tests {
             as_shot_wb: None,
             format: "fixture".into(),
             exif: ExifInfo::default(),
+            optical: None,
         }
     }
 

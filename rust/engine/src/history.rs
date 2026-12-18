@@ -258,6 +258,19 @@ fn edit_label(paths: &[String]) -> String {
     }) {
         return "相机配置文件".into();
     }
+    if paths.iter().all(|p| {
+        matches!(
+            p.as_str(),
+            "/param_extras/lensProfileOverride"
+                | "/params/lensProfileMode"
+                | "/params/lensDistortionAmount"
+                | "/params/lensTcaAmount"
+                | "/params/lensVignetteAmount"
+                | "/params/lensAutoCrop"
+        )
+    }) {
+        return "镜头配置文件".into();
+    }
     if paths.len() != 1 {
         return "综合调整".into();
     }

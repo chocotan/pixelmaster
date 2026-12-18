@@ -642,18 +642,7 @@ impl RetouchEndpointModel {
     }
 
     pub fn canonical_shape(preset: RetouchPreset) -> (usize, usize) {
-        match preset {
-            RetouchPreset::EyeHxs
-            | RetouchPreset::EyeWhiten
-            | RetouchPreset::EyelidGen
-            | RetouchPreset::Furu => (256, 256),
-            RetouchPreset::Blemish => (1024, 1024),
-            RetouchPreset::Textured | RetouchPreset::NeutralGray => {
-                // Tiled real single-tile window contract: CORE (512) + 2*HALO (160) = 832.
-                (832, 832)
-            }
-            _ => (512, 512),
-        }
+        preset.canonical_shape()
     }
 
     pub fn is_shape_warmed(&self, height: usize, width: usize) -> bool {

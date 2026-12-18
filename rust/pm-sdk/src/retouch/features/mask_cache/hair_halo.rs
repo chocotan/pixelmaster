@@ -1,7 +1,8 @@
 use anyhow::Result;
 use pm_render_contract::math::bilinear_mix_f32;
 use pm_render_contract::semantics::{
-    LocalToneSemantic, BANK_STRIDE, HAIR_HALO_SAMPLE_EXCLUSION, PERSON_SLOTS, SEMANTICS_PER_SLOT,
+    LocalToneSemantic, BANK_STRIDE, FACE_PROTECTION, HAIR_HALO_SAMPLE_EXCLUSION, PERSON_SLOTS,
+    SEMANTICS_PER_SLOT,
 };
 use rayon::prelude::*;
 
@@ -166,6 +167,56 @@ fn protect_keep(raw: f32, prot: f32) -> f32 {
     }
 }
 
+/// 4x faster morphological dilation+feathering for wide radii (`dil_r >= 6`) on `>= 512` grids:
+/// 2x2 max-pool -> separable `dilate_blur_2d` at half resolution -> bilinear upsample.
+fn dilate_blur_2d_fast(src: &[f32], edge: usize, dil_r: usize, blur_r: usize) -> Vec<f32> {
+    if edge < 512 || !edge.is_multiple_of(2) || dil_r < 6 {
+        return dilate_blur_2d(src, edge, dil_r, blur_r);
+    }
+    let half = edge / 2;
+    let mut down = vec![0.0f32; half * half];
+    for hy in 0..half {
+        let r0 = (hy * 2) * edge;
+        let r1 = r0 + edge;
+        let dst = hy * half;
+        for hx in 0..half {
+            let x0 = hx * 2;
+            down[dst + hx] = src[r0 + x0]
+                .max(src[r0 + x0 + 1])
+                .max(src[r1 + x0])
+                .max(src[r1 + x0 + 1]);
+        }
+    }
+    let small = dilate_blur_2d(&down, half, dil_r.div_ceil(2), blur_r.div_ceil(2));
+    let mut out = vec![0.0f32; edge * edge];
+    let max_h = (half - 1) as f32;
+    for y in 0..edge {
+        let fy = ((y as f32 + 0.5) * 0.5 - 0.5).clamp(0.0, max_h);
+        let y0 = fy.floor() as usize;
+        let y1 = (y0 + 1).min(half - 1);
+        let ty = fy - y0 as f32;
+        let row0 = y0 * half;
+        let row1 = y1 * half;
+        let dst = y * edge;
+        for x in 0..edge {
+            let fx = ((x as f32 + 0.5) * 0.5 - 0.5).clamp(0.0, max_h);
+            let x0 = fx.floor() as usize;
+            let x1 = (x0 + 1).min(half - 1);
+            let tx = fx - x0 as f32;
+            let v = bilinear_mix_f32(
+                small[row0 + x0],
+                small[row0 + x1],
+                small[row1 + x0],
+                small[row1 + x1],
+                tx,
+                ty,
+            );
+            out[dst + x] = if v < (1.0 / 255.0) { 0.0 } else { v.clamp(0.0, 1.0) };
+        }
+    }
+    out
+}
+
 /// Shared morphology for `MaskMode::HairHalo` (`person_halo = false`, aligned with `qsf.onnx`)
 /// and `MaskMode::HairPersonHalo` (`person_halo = true`, person-surface `retouchHairStrand`).
 pub(super) fn build_hair_halo_mask(
@@ -201,13 +252,13 @@ pub(super) fn build_hair_halo_mask(
     let ((outer_halo, face_prot), (clothes_map, other_prot)) = rayon::join(
         || {
             rayon::join(
-                || dilate_blur_2d(&outer_seed, edge, halo_r, 4),
+                || dilate_blur_2d_fast(&outer_seed, edge, halo_r, 4),
                 || dilate_blur_2d(&channels.face_excl, edge, face_r, 2),
             )
         },
         || {
             rayon::join(
-                || dilate_blur_2d(&channels.clothes_excl, edge, clothes_r, clothes_blur),
+                || dilate_blur_2d_fast(&channels.clothes_excl, edge, clothes_r, clothes_blur),
                 || dilate_blur_2d(&channels.other_person, edge, other_r, 2),
             )
         },
@@ -228,4 +279,170 @@ pub(super) fn build_hair_halo_mask(
         halo.push(if v < (1.0 / 255.0) { 0.0 } else { v });
     }
     halo
+}
+
+/// Sampled channels for `HairPersonHalo` v2 (`StageId::HairStrand`, matching
+/// `ml/scripts/gen_hair_flyaway_hd10k.py::build_flyaway_masks` 1:1):
+/// preserves `FaceSkin`, `NeckSkin`, `BodySkin`, and `Clothes` inside `WholePerson` while
+/// strictly protecting facial organs (`FACE_PROTECTION`) and other person slots.
+#[allow(dead_code)]
+pub(super) struct HairPersonHaloChannels {
+    pub(super) hair: Vec<f32>,
+    pub(super) whole_person: Vec<f32>,
+    pub(super) organ_excl: Vec<f32>,
+    pub(super) other_person: Vec<f32>,
+}
+
+/// Single-projection bilinear semantic sampler for `HairPersonHalo` v2, matching
+/// `ml/scripts/gen_hair_flyaway_hd10k.py::build_flyaway_masks`:
+/// returns `[hair, whole_person, organ_excl, other_person]` where
+/// `organ_excl = max(Brows, Eyes, Lips, Teeth, Mouth, OralCavity, EyeWhite, Iris)`
+/// (does NOT exclude `FaceSkin`, `NeckSkin`, `BodySkin`, or `Clothes`).
+#[allow(dead_code)]
+pub(super) fn hair_person_mask_channels(
+    context: &Context,
+    x: f64,
+    y: f64,
+    slot: usize,
+) -> [f32; 4] {
+    let a = &context.analysis;
+    let xy = context.output_to_warped_source(x, y);
+    let w = a.proxy_width as usize;
+    let h = a.proxy_height as usize;
+    let mx =
+        (xy[0] * a.proxy_width as f64 / a.source_width as f64 - 0.5).clamp(0.0, (w - 1) as f64);
+    let my =
+        (xy[1] * a.proxy_height as f64 / a.source_height as f64 - 0.5).clamp(0.0, (h - 1) as f64);
+    let ix = mx.floor() as usize;
+    let iy = my.floor() as usize;
+    let tx = (mx - ix as f64) as f32;
+    let ty = (my - iy as f64) as f32;
+    let offsets = [
+        (iy * w + ix) * BANK_STRIDE,
+        (iy * w + (ix + 1).min(w - 1)) * BANK_STRIDE,
+        ((iy + 1).min(h - 1) * w + ix) * BANK_STRIDE,
+        ((iy + 1).min(h - 1) * w + (ix + 1).min(w - 1)) * BANK_STRIDE,
+    ];
+    let bank = a.local_tone_bank.as_deref().unwrap();
+    let sample = |channel: usize| {
+        bilinear_mix_f32(
+            bank[offsets[0] + channel] as f32 / 255.0,
+            bank[offsets[1] + channel] as f32 / 255.0,
+            bank[offsets[2] + channel] as f32 / 255.0,
+            bank[offsets[3] + channel] as f32 / 255.0,
+            tx,
+            ty,
+        )
+    };
+    let base = slot * SEMANTICS_PER_SLOT;
+    let organ_excl = FACE_PROTECTION
+        .into_iter()
+        .map(|sem| sample(base + sem.as_usize()))
+        .reduce(f32::max)
+        .unwrap();
+    let mut other = 0.0f32;
+    for s in 0..PERSON_SLOTS {
+        if s != slot {
+            other = other.max(sample(LocalToneSemantic::channel_index(
+                s,
+                LocalToneSemantic::WholePerson,
+            )));
+        }
+    }
+    [
+        sample(base + LocalToneSemantic::Hair.as_usize()),
+        sample(base + LocalToneSemantic::WholePerson.as_usize()),
+        organ_excl,
+        other,
+    ]
+}
+
+/// Parallel ROI-grid sampler for `HairPersonHalo` v2, matching
+/// `ml/scripts/gen_hair_flyaway_hd10k.py::build_flyaway_masks`.
+#[allow(dead_code)]
+pub(super) fn sample_hair_person_halo_channels(
+    context: &Context,
+    roi: Roi,
+    rect: [u32; 4],
+    edge: usize,
+    checkpoint: &(dyn Fn() -> Result<()> + Sync),
+) -> Result<HairPersonHaloChannels> {
+    let [l, t, r, b] = rect;
+    let rw = (r - l) as usize;
+    let rh = (b - t) as usize;
+    let origin = context.origin;
+    let n = edge * edge;
+    let mut hair = vec![0.0; n];
+    let mut whole_person = vec![0.0; n];
+    let mut organ_excl = vec![0.0; n];
+    let mut other_person = vec![0.0; n];
+    hair.par_chunks_exact_mut(edge)
+        .zip(whole_person.par_chunks_exact_mut(edge))
+        .zip(organ_excl.par_chunks_exact_mut(edge))
+        .zip(other_person.par_chunks_exact_mut(edge))
+        .enumerate()
+        .try_for_each(|(y, (((h_row, p_row), o_row), op_row))| -> Result<()> {
+            checkpoint()?;
+            let py = (t + origin[1]) as f64 + (y as f64 + 0.5) * rh as f64 / edge as f64 - 0.5;
+            for x in 0..edge {
+                let px =
+                    (l + origin[0]) as f64 + (x as f64 + 0.5) * rw as f64 / edge as f64 - 0.5;
+                let values = hair_person_mask_channels(context, px, py, roi.slot);
+                h_row[x] = values[0];
+                p_row[x] = values[1];
+                o_row[x] = values[2];
+                op_row[x] = values[3];
+            }
+            Ok(())
+        })?;
+    Ok(HairPersonHaloChannels {
+        hair,
+        whole_person,
+        organ_excl,
+        other_person,
+    })
+}
+
+/// Person-surface flyaway halo mask v2 for `StageId::HairStrand`, matching
+/// `ml/scripts/gen_hair_flyaway_hd10k.py::build_flyaway_masks` 1:1:
+/// `hair_outer = dilate_blur_2d_fast(outer_seed, edge, halo_r, 4)`,
+/// `org_prot = (dilate_blur_2d(organ_excl, edge, 4, 2) * 1.35).clamp(0, 1)`,
+/// `other_prot = dilate_blur_2d(other_person, edge, other_r, 2)`,
+/// `person_in = whole_person * (1 - org_prot) * keep_other`,
+/// `strand_mask = (hair_outer * person_in).clamp(0, 1)` (strictly zero outside `WholePerson`).
+#[allow(dead_code)]
+pub(super) fn build_hair_person_halo_mask_v2(
+    context: &Context,
+    roi: Roi,
+    rect: [u32; 4],
+    edge: usize,
+    channels: &HairPersonHaloChannels,
+) -> Vec<f32> {
+    let (outer_r, _erode_r) = hair_halo_radii(context, roi, rect, edge);
+    let halo_r = (outer_r * 2 / 3).clamp(12, 64);
+    let other_r = (halo_r / 8).clamp(1, 3);
+    let outer_seed: Vec<f32> = channels
+        .hair
+        .iter()
+        .map(|&h| if h >= 0.10 { (h / 0.40).clamp(0.0, 1.0) } else { 0.0 })
+        .collect();
+    let (hair_outer, (org_prot_raw, other_prot)) = rayon::join(
+        || dilate_blur_2d_fast(&outer_seed, edge, halo_r, 4),
+        || {
+            rayon::join(
+                || dilate_blur_2d(&channels.organ_excl, edge, 4, 2),
+                || dilate_blur_2d(&channels.other_person, edge, other_r, 2),
+            )
+        },
+    );
+
+    let mut strand_mask = Vec::with_capacity(edge * edge);
+    for i in 0..edge * edge {
+        let org_prot = (org_prot_raw[i] * 1.35).clamp(0.0, 1.0);
+        let keep_other = protect_keep(channels.other_person[i], other_prot[i]);
+        let person_in = (channels.whole_person[i] * (1.0 - org_prot) * keep_other).clamp(0.0, 1.0);
+        let v = (hair_outer[i] * person_in).clamp(0.0, 1.0);
+        strand_mask.push(if v < (1.0 / 255.0) { 0.0 } else { v });
+    }
+    strand_mask
 }

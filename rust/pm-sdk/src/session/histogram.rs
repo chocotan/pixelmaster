@@ -46,6 +46,7 @@ impl Session {
                 recipe.dcp_profile_path.as_deref()
                     .filter(|p| !p.as_os_str().is_empty())
                     .map(|p| self.cache_hub.dcp_sha256(p)).transpose()?,
+                recipe.lens_profile_override.as_deref(),
             ))?
         );
         Ok((source_digest, recipe_digest, geom_digest))

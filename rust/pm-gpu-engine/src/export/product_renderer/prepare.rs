@@ -2,7 +2,7 @@ use super::{checked_reader::CheckedReader, gpu, ExportPoint, GlobalDetailGuide,
     GlobalToneStatistics, JobSnapshot, JobSnapshotCurrent, RasterReader, Reservation, TypedRaster};
 use crate::{aux::repair::{AcceptedRepairs, CompositionResources, PreparedComposition,
     RepairCompositionPass, SourceGeometry}, export::{portrait_checkpoint::{CheckpointLedger, CheckpointMemory},
-    SourceDescriptor, SourceReader, SourceWindow, TilePlan}, passes::{s1_geometry::{SourceWindowFactory,
+    SourceDescriptor, SourceReader, SourceWindow, TilePlan}, passes::{s1_geometry::{OpticalLutBinding, SourceWindowFactory,
     window::{GeometryWindowDomain, GeometryWindowTexture, SourceWindowBudget, WholeSourceMip}},
     s2_denoise_dehaze::DenoiseDehazePass}, texture_pool::{TextureKey, TexturePool},
     uniforms::{denoise::DenoiseParams, geometry::GeometryParams}, GpuContext};
@@ -29,8 +29,9 @@ impl<'ctx> S1S2Factory<'ctx> {
         Self::for_precision(ctx,pool,ledger,wgpu::TextureFormat::Rgba32Float,wgpu::TextureFormat::Rgba32Float)
     }
     pub(super) fn for_precision(ctx:&'ctx GpuContext,pool:&mut TexturePool,ledger:Arc<dyn CheckpointLedger>,s1_format:wgpu::TextureFormat,s2_format:wgpu::TextureFormat)->Result<Self> {
-        let assets = pool.reserve_external(40)?;
-        let charge = Reservation::new(ledger, CheckpointMemory { texture_bytes:40,..Default::default() })?;
+        let opt_assets = 2 * pm_render_contract::OpticalCorrectionLut::BYTE_SIZE as u64;
+        let assets = pool.reserve_external(40 + opt_assets)?;
+        let charge = Reservation::new(ledger, CheckpointMemory { buffer_bytes: opt_assets, texture_bytes:40,..Default::default() })?;
         let s1 = SourceWindowFactory::new(&ctx.device, s1_format)?;
         let denoise = if s2_format==wgpu::TextureFormat::Rgba32Float {DenoiseDehazePass::new_f32(&ctx.device)}else{DenoiseDehazePass::new(&ctx.device)};
         let repair = RepairCompositionPass::with_rgba_coverage(&ctx.device);
@@ -39,8 +40,22 @@ impl<'ctx> S1S2Factory<'ctx> {
     #[allow(clippy::too_many_arguments)]
     pub fn prepare(&self, pool: &mut TexturePool, source: &mut dyn SourceReader,
         geometry: GeometryParams, mip: WholeSourceMip, plan: TilePlan, prepared_revision: u64,
+        guide: &GlobalDetailGuide, statistics: &GlobalToneStatistics, denoise: DenoiseParams,
+        warp: Option<GeometryWindowTexture<'_>>, person: Option<GeometryWindowTexture<'_>>,
+        local_controls: Option<&wgpu::Texture>, repair: Option<RepairCanvas<'_>>,
+        directory: &std::path::Path, ledger: Arc<dyn CheckpointLedger>,
+        snapshot: &JobSnapshot, current: &impl JobSnapshotCurrent) -> Result<PreparedS2Canvas> {
+        self.prepare_with_optical(
+            pool, source, geometry, mip, plan, prepared_revision, guide, statistics, denoise,
+            warp, person, None, local_controls, repair, directory, ledger, snapshot, current,
+        )
+    }
+    #[allow(clippy::too_many_arguments)]
+    pub fn prepare_with_optical(&self, pool: &mut TexturePool, source: &mut dyn SourceReader,
+        geometry: GeometryParams, mip: WholeSourceMip, plan: TilePlan, prepared_revision: u64,
         guide: &GlobalDetailGuide, statistics: &GlobalToneStatistics, mut denoise: DenoiseParams,
         warp: Option<GeometryWindowTexture<'_>>, person: Option<GeometryWindowTexture<'_>>,
+        optical_lut: Option<OpticalLutBinding<'_>>,
         local_controls: Option<&wgpu::Texture>, repair: Option<RepairCanvas<'_>>,
         directory: &std::path::Path, ledger: Arc<dyn CheckpointLedger>,
         snapshot: &JobSnapshot, current: &impl JobSnapshotCurrent) -> Result<PreparedS2Canvas> {
@@ -64,7 +79,7 @@ impl<'ctx> S1S2Factory<'ctx> {
         let output = SourceDescriptor { extent: plan.canvas(), identity: (descriptor.identity.0,prepared_revision),
             encoding: SourceEncoding::LinearSrgb, element_type: ElementType::F32 };
         let mut scene = TypedRaster::create(directory,output,plan,ledger.clone())?;
-        let fields_revision=super::source_fields_producer(snapshot,geometry,mip)?;
+        let fields_revision=super::source_fields_producer_with_optical(snapshot,geometry,mip,optical_lut)?;
         let mut fields = TypedRaster::create(directory, SourceDescriptor { identity: (descriptor.identity.0,fields_revision), ..output },plan,ledger.clone())?;
         denoise.tone_high_ev = statistics.ev[2]; denoise.input_origin = [4,4]; denoise.padding = [0;2]; denoise.validate()?;
         let active = denoise.luminance_amount != 0. || denoise.chroma_amount != 0. || denoise.dehaze != 0. || local_controls.is_some();
@@ -77,7 +92,7 @@ impl<'ctx> S1S2Factory<'ctx> {
             let stop = AtomicBool::new(false);
             let budget = SourceWindowBudget { resident_host_bytes:0,host_limit:u64::MAX };
             let _bounds_host = Reservation::new(ledger.clone(), CheckpointMemory { host_bytes:272,..Default::default() })?;
-            let binding = self.s1.preflight(ctx,pool,domain,descriptor,warp,person,budget,&stop)?;
+            let binding = self.s1.preflight_with_optical(ctx,pool,domain,descriptor,warp,person,optical_lut,budget,&stop)?;
             let n = binding.window().byte_len(descriptor)? as u64;
             let pitch = (u64::from(binding.window().extent.width)*16).div_ceil(256)*256;
             let _host = Reservation::new(ledger.clone(), CheckpointMemory { host_bytes:n+pitch*u64::from(binding.window().extent.height)+176,..Default::default() })?;
@@ -88,10 +103,10 @@ impl<'ctx> S1S2Factory<'ctx> {
             gpu::with_textures(ctx,pool,&keys,|pool,textures| {
                 current.check(snapshot,ExportPoint::BeforeUpload)?;
                 let mut checked = CheckedReader::new(source,current,snapshot,&stop);
-                let result = self.s1.render(ctx,pool,&binding,&mut checked,
+                let result = self.s1.render_with_optical(ctx,pool,&binding,&mut checked,
                     GeometryWindowTexture::new(&ctx.device,&textures[0].texture,prepared_revision),
                     Some(GeometryWindowTexture::new(&ctx.device,&textures[1].texture,fields_revision)),
-                    warp,person,budget,&stop);
+                    warp,person,optical_lut,budget,&stop);
                 checked.finish(result)?;
                 let mut encoder = ctx.device.create_command_encoder(&Default::default());
                 let _buffers = pool.reserve_external(48 + std::mem::size_of::<DenoiseParams>() as u64)?;

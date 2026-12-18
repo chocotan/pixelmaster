@@ -19,6 +19,7 @@ pub struct NativeSidecarWitness {
     pub portrait_mask: u64,
     pub active_face: i32,
     pub geometry: u64,
+    pub optical_lut: u64,
     pub local_curve: u64,
     pub repair: u64,
     pub repair_strength_bits: u32,

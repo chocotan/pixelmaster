@@ -36,6 +36,7 @@ impl CorePipeline {
         repair_revision: u64,
         direct: bool,
     ) -> Result<GeometryFrame> {
+        let optical_lut = self.active_optical_lut.as_ref().map(|lut| lut.binding(&ctx.device));
         let size = [roi.width, roi.height];
         let windowed = source_key.roi.mip == 0 && size != [roi.canvas_width,roi.canvas_height]
             && [input.width(), input.height()] != [source_key.roi.width, source_key.roi.height];
@@ -45,18 +46,23 @@ impl CorePipeline {
             upstream: source_key.fingerprint(),
             parameters: fingerprint(&(
                 wide,
-                GeometryPass::cache_key_with_fields(
+                GeometryPass::cache_key_with_fields_and_optical(
                     &params.geometry,
                     fingerprint(&source.identity),
                     [input.width(), input.height()],
                     expanded,
                     warp,
                     person,
+                    optical_lut,
                     halo,
                     true,
                 ),
             )),
-            sidecars: fingerprint(&(repair_revision, repair.map(|r| r.strength.to_bits()))),
+            sidecars: fingerprint(&(
+                repair_revision,
+                repair.map(|r| r.strength.to_bits()),
+                optical_lut.map(|o| (o.revision, o.content_hash)),
+            )),
             roi,
         };
         let cached = graph.cache.get(key);
@@ -93,12 +99,12 @@ impl CorePipeline {
         };
         let pass = if wide {
             if self.geometry_f32.is_none() {
-                pool.reserve_pipeline_asset_delta(28)?;
+                pool.reserve_pipeline_asset_delta(GeometryPass::IMMUTABLE_ASSET_BYTES)?;
                 let cache = ctx.pipeline_cache();
                 let candidate = GeometryPass::new_for_format_cached(&ctx.device, format, cache);
                 if let Err(e) = ctx.check() {
                     drop(candidate);
-                    pool.rollback_pipeline_asset_delta(28);
+                    pool.rollback_pipeline_asset_delta(GeometryPass::IMMUTABLE_ASSET_BYTES);
                     return Err(e);
                 }
                 ctx.mark_pipeline_cache_dirty();
@@ -145,7 +151,7 @@ impl CorePipeline {
             let stop=ctx.cancellation_flag();
             let mut trimmed = false;
             let binding=loop {
-                match factory.preflight_pooled(ctx,pool,domain,reader.descriptor(),warp,person,budget,&stop) {
+                match factory.preflight_pooled_with_optical(ctx,pool,domain,reader.descriptor(),warp,person,optical_lut,budget,&stop) {
                     Ok(binding)=>break binding,
                     Err(error)=> {
                         if !trimmed {
@@ -158,9 +164,9 @@ impl CorePipeline {
                 }
             };
             loop {
-                match factory.render_pooled(ctx,pool,&binding,reader,
+                match factory.render_pooled_with_optical(ctx,pool,&binding,reader,
                     GeometryWindowTexture::new(&ctx.device,&scene,1),Some(GeometryWindowTexture::new(&ctx.device,&fields_all,1)),
-                    warp,person,budget,&stop) {
+                    warp,person,optical_lut,budget,&stop) {
                     Ok(())=>break,
                     Err(error)=> {
                         if !trimmed {
@@ -173,7 +179,7 @@ impl CorePipeline {
                 }
             }
         } else if repair.is_some() {
-            pass.encode_with_halo_fields(
+            pass.encode_with_halo_fields_and_optical(
                 &ctx.device,
                 encoder,
                 input,
@@ -181,11 +187,12 @@ impl CorePipeline {
                 &params.geometry,
                 warp,
                 person,
+                optical_lut,
                 halo,
                 &fields_all,
             )?;
         } else {
-            pass.encode_with_fields(
+            pass.encode_with_fields_and_optical(
                 &ctx.device,
                 encoder,
                 input,
@@ -193,6 +200,7 @@ impl CorePipeline {
                 &params.geometry,
                 warp,
                 person,
+                optical_lut,
                 halo,
                 Some(&fields_all),
             )?;
@@ -267,7 +275,16 @@ impl CorePipeline {
             // Preserve the full neighborhood for S2/S5, but emit the S1 core without a crop copy.
             let core = batch.acquire(ctx, pool, graph, size, format, &protected)?;
             batch.reserve_buffers(pool, 44 * 4)?;
-            pass.encode(&ctx.device, encoder, input, &core, &params.geometry, warp, person)?;
+            pass.encode_with_optical(
+                &ctx.device,
+                encoder,
+                input,
+                &core,
+                &params.geometry,
+                warp,
+                person,
+                optical_lut,
+            )?;
             stats.dispatches += 1;
             core
         } else {

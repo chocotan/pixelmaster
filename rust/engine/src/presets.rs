@@ -17,6 +17,7 @@ fn edit_key(key: &str) -> bool {
         "brightness"|"texture"|"clarity"|"dehaze"|"calibRh"|"calibRs"|"calibGh"|"calibGs"|"calibBh"|"calibBs"|
         "sharpen"|"noiseReduction"|"sharpenRadius"|"sharpenDetail"|"colorNoise"|"grainAmount"|"grainSize"|
         "vignette"|"vignetteMid"|"distortion"|"chromaticAberration"|"applyCurve"|"hsl"|"bwEnabled"|"bwMix"|
+        "lensProfileMode"|"lensDistortionAmount"|"lensTcaAmount"|"lensVignetteAmount"|"lensAutoCrop"|
         "colorGrading"|"gradingBlending"|"gradingBalance"|"profileId"|"profileAmount"|"pointCount"|"pointColors"|
         "vignetteStyle"|"vignetteFeather"|"vignetteRoundness"|"vignetteHighlights"|"grainRoughness"|
         "fade"|"softGlow"|"portraitBlur"|"colorDispersion"|"radialBlur")
@@ -56,7 +57,9 @@ impl EditPreset {
                     "levelsGamma" => (0.2,5.0),
                     "sharpenRadius" => (0.5,3.0),
                     "grainSize" => (0.0,4.0),
-                    "profileAmount" => (0.0,200.0),
+                    "profileAmount"|"lensDistortionAmount"|"lensTcaAmount"|"lensVignetteAmount" => (0.0,200.0),
+                    "lensProfileMode" => (0.0,4.0),
+                    "lensAutoCrop" => (0.0,1.0),
                     "sharpen" => (0.0,150.0),
                     "profileId" => (0.0,(crate::profiles::PROFILES.len()-1) as f64),
                     "pointCount" => (0.0,8.0),
@@ -69,7 +72,7 @@ impl EditPreset {
                     _ => (-100.0,100.0),
                 };
                 anyhow::ensure!(number>=low && number<=high,"预设 {key} 超出范围");
-                if matches!(key.as_str(),"pointCount"|"profileId"|"vignetteStyle") {
+                if matches!(key.as_str(),"pointCount"|"profileId"|"vignetteStyle"|"lensProfileMode"|"lensAutoCrop") {
                     anyhow::ensure!(number.fract()==0.0,"预设 {key} 必须为整数");
                 }
             }
@@ -204,7 +207,7 @@ mod tests {
         let engine=crate::WgpuBackend::new().unwrap();
         let pixels=[0x3400u16,0x3600,0x3800,0x3c00].into_iter().flat_map(u16::to_le_bytes).collect::<Vec<_>>().repeat(64*48);
         engine.load_source(&crate::DecodedImage { width:64,height:48,pixels_f16:pixels,
-            encoding:crate::SourceEncoding::LinearSrgb,as_shot_wb:None,format:"test".into(),exif:Default::default() }).unwrap();
+            encoding:crate::SourceEncoding::LinearSrgb,as_shot_wb:None,format:"test".into(),exif:Default::default(),optical:None }).unwrap();
         let before=engine.render_preview_rgba(64,48,&Default::default()).unwrap().rgba;
         let mut curves=identity();
         curves[0]=vec![(0.0,0.0),(0.5,0.65),(1.0,1.0)];

@@ -19,8 +19,8 @@ impl SavedSidecarCache {
     pub(crate) fn matches_producers(&self, live: &SidecarStore) -> bool {
         let a = &self.producer;
         let b = live.revision_witness();
-        (a.source, a.mask_bank, a.ai_mask, a.portrait_mask, a.active_face, a.geometry, a.repair, a.repair_strength_bits)
-            == (b.source, b.mask_bank, b.ai_mask, b.portrait_mask, b.active_face, b.geometry, b.repair, b.repair_strength_bits)
+        (a.source, a.mask_bank, a.ai_mask, a.portrait_mask, a.active_face, a.geometry, a.optical_lut, a.repair, a.repair_strength_bits)
+            == (b.source, b.mask_bank, b.ai_mask, b.portrait_mask, b.active_face, b.geometry, b.optical_lut, b.repair, b.repair_strength_bits)
     }
     pub(crate) fn witness(&self, live: &SidecarStore) -> NativeSidecarWitness {
         let mut witness = live.revision_witness();

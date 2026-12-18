@@ -43,6 +43,7 @@ pm-gpu-engine = { path = "../pm-gpu-engine", optional = true }
 image = { version = "0.25", default-features = false, features = ["jpeg", "png", "tiff", "webp"] }
 exr = "1.74"
 kamadak-exif = "0.6"
+lensfun = "0.7"
 
 [features]
 default = ["wgpu-backend"]

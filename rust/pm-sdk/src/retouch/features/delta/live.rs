@@ -30,9 +30,9 @@ pub(in crate::retouch) fn sparse_deltas(
         ExecKind::TiledFullFrame { .. } => (512, false),
     };
     let rois_len = rois.len();
-    let is_qsf_multi = stage_id == StageId::Qsf && rois_len > 1;
+    let is_qsf_multi = matches!(stage_id, StageId::Qsf | StageId::HairStrand) && rois_len > 1;
     let do_feather = stage_id == StageId::Furu
-        || ((normalize_multi_roi || stage_id == StageId::Qsf) && rois_len > 1);
+        || ((normalize_multi_roi || matches!(stage_id, StageId::Qsf | StageId::HairStrand)) && rois_len > 1);
     let mut patches = Vec::with_capacity(rois_len);
     let mut patch_meta = Vec::with_capacity(rois_len);
     let mut qsf_weights: Vec<Vec<f32>> = if is_qsf_multi {

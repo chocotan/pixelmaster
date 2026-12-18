@@ -44,7 +44,7 @@ impl SourceReader for DevelopedOriginal {
     use super::*;
     #[test] fn profiled_original_arc_has_bounded_reads_and_owns_one_host_charge()->Result<()> {
         let bytes:Vec<u8>=[0.1234f32,70000.,-1.,0.375,2.,3.,4.,1.].into_iter().flat_map(|v|half::f16::from_f32(v).to_le_bytes()).collect();
-        let source=Arc::new(crate::DecodedImage{width:2,height:1,pixels_f16:bytes,encoding:SourceEncoding::LinearSrgb,as_shot_wb:None,format:"profiled".into(),exif:Default::default()});
+        let source=Arc::new(crate::DecodedImage{width:2,height:1,pixels_f16:bytes,encoding:SourceEncoding::LinearSrgb,as_shot_wb:None,format:"profiled".into(),exif:Default::default(),optical:None});
         let host=RawHostBudget::new(16);let reader=developed_original_reader(source.clone(),(71,9),&host)?;
         assert_eq!(Arc::strong_count(&source),2);assert_eq!(host.used_bytes(),16);
         let clone=reader.clone();let mut bytes=[0u8;16];reader.lock().unwrap().read_window(SourceWindow{origin:[1,0],extent:RenderExtent{width:1,height:1}},&mut bytes)?;

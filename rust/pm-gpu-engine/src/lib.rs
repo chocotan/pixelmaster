@@ -294,6 +294,39 @@ impl WgpuRenderEngine {
         self.inner.lock().ok()?.source.as_ref().map(|source| source.identity)
     }
 
+    /// Upload or clear the source-owned S1 radial optical correction LUT (`@binding(7)`).
+    pub fn set_optical_lut(
+        &self,
+        lut: Option<&pm_render_contract::OpticalCorrectionLut>,
+    ) -> Result<u64> {
+        self.context.check()?;
+        let mut inner = self
+            .inner
+            .lock()
+            .map_err(|_| anyhow!("GPU renderer state poisoned"))?;
+        let Inner { sidecars, pool, .. } = &mut *inner;
+        sidecars.set_optical_lut(&self.context, pool, lut)
+    }
+
+    /// Clear any active source-owned S1 optical correction LUT and release its GPU buffer.
+    pub fn clear_optical_lut(&self) -> Result<()> {
+        let mut inner = self
+            .inner
+            .lock()
+            .map_err(|_| anyhow!("GPU renderer state poisoned"))?;
+        let Inner { sidecars, pool, .. } = &mut *inner;
+        sidecars.clear_optical_lut(pool)
+    }
+
+    /// Return the monotonic revision counter of the active source-owned S1 optical LUT.
+    pub fn optical_lut_revision(&self) -> Result<u64> {
+        let inner = self
+            .inner
+            .lock()
+            .map_err(|_| anyhow!("GPU renderer state poisoned"))?;
+        Ok(inner.sidecars.optical_lut_revision())
+    }
+
     pub fn peak_gpu_bytes(&self) -> Result<u64> {
         Ok(self.inner.lock().map_err(|_|anyhow!("GPU renderer state poisoned"))?.pool.peak_allocated_bytes())
     }

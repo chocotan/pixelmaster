@@ -25,6 +25,7 @@ impl Desktop {
                 photo.curves = curves;
                 if reset {
                     photo.set_dcp_profile_path(None);
+                    photo.set_lens_profile_override(None);
                 } else if photo.dcp_profile_path().is_some() {
                     photo.params.profile_id = 0.;
                 }

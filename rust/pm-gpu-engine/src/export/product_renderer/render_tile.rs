@@ -12,7 +12,7 @@ use std::sync::atomic::AtomicBool;
 impl<'a,'ctx,C:JobSnapshotCurrent> ExportProductRenderer<'a,'ctx,C> {
     pub fn source_windows(&self)->ProductSourceWindows<'a,'ctx,C> {
         ProductSourceWindows {ctx:self.ctx,pool:self.pool.clone(),factory:self.s1.clone(),binding:self.binding.clone(),windows:self.windows.clone(),
-            original:self.original,geometry:self.params.geometry,warp:self.warp,person:self.person,ledger:self.ledger.clone(),snapshot:self.snapshot,current:self.current}
+            original:self.original,geometry:self.params.geometry,warp:self.warp,person:self.person,optical_lut:self.optical_lut,ledger:self.ledger.clone(),snapshot:self.snapshot,current:self.current}
     }
     fn texture_keys(&self,request:&TileRequest<'_>)->Result<Vec<TextureKey>> {
         let p=self.windows.plan(request.tile)?;let w=p.source_window.extent;let core=p.output_window.extent;let wide=[w[0]+8,w[1]+8];
@@ -59,8 +59,8 @@ impl<C:JobSnapshotCurrent> TileRenderer for ExportProductRenderer<'_,'_,C> {
         let result=gpu::with_textures(ctx,&mut pool,&keys,|pool,t| {
             let stop=AtomicBool::new(false);let mut original=GatheredOriginal {data:source};
             let mut checked=CheckedReader::new(&mut original,self.current,self.snapshot,&stop);
-            let result=self.s1.render(ctx,pool,&binding,&mut checked,GeometryWindowTexture::new(&ctx.device,&t[0].texture,self.snapshot.revisions.params_revision),
-                Some(GeometryWindowTexture::new(&ctx.device,&t[1].texture,self.windows.producer.source_fields)),self.warp,self.person,
+            let result=self.s1.render_with_optical(ctx,pool,&binding,&mut checked,GeometryWindowTexture::new(&ctx.device,&t[0].texture,self.snapshot.revisions.params_revision),
+                Some(GeometryWindowTexture::new(&ctx.device,&t[1].texture,self.windows.producer.source_fields)),self.warp,self.person,self.optical_lut,
                 SourceWindowBudget {resident_host_bytes:0,host_limit:u64::MAX},&stop);
             checked.finish(result)?;
             let mut encoder=ctx.device.create_command_encoder(&Default::default());

@@ -4,11 +4,12 @@ mod overlay;
 mod warp;
 
 pub(crate) use geometry::{
-    compute_relative_warp_grid, compute_relative_warp_grid_cached_768,
-    compute_relative_warp_grid_with_support, warp_rgba8_by_relative_grid, OutputToSourceMapper,
+    compute_relative_warp_grid_cached_768_with_optical, compute_relative_warp_grid_with_support,
+    compute_relative_warp_grid_with_support_and_optical, warp_rgba8_by_relative_grid,
+    OutputToSourceMapper,
 };
 pub(crate) use overlay::{
-    build_local_overlay_rgba, build_local_overlay_rgba_with_liquify, project_overlay,
+    build_local_overlay_rgba, build_local_overlay_rgba_with_liquify_and_optical, project_overlay,
     sample_bank_bilinear, sample_channel,
 };
 #[cfg(test)]
@@ -32,7 +33,7 @@ pub(crate) fn build_local_overlay_rgba_for_params(
     mask: u8,
     semantic: u8,
 ) -> anyhow::Result<Option<(u32, u32, Vec<u8>)>> {
-    build_local_overlay_rgba_with_liquify(analysis, params, mask, semantic, None)
+    overlay::build_local_overlay_rgba_with_liquify(analysis, params, mask, semantic, None)
 }
 
 pub(crate) fn semantic_bank(analysis: &PhotoAnalysis) -> Option<&[u8]> {

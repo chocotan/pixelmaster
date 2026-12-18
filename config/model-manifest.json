@@ -769,13 +769,13 @@
         "upstream": "https://github.com/chocotan/pixelmaster"
       },
       "artifact": {
-        "bytes": 1828267,
-        "sha256": "fb2927894860300c79ce8add584a1df23b1c0e32f978855726462a599b94d81e"
+        "bytes": 8351563,
+        "sha256": "5d30e8cd9c4e289d2a054392c4bb45427e580390e53f7f94d3693485b36dcbcf"
       },
       "compliance": {
         "codeLicense": "GPL-3.0-or-later (PixelMaster source)",
         "modelLicense": "PixelMaster custom model",
-        "trainingData": "pending: 自备/公开人像及私有教师本地监督来源待审核；模型尚未训练验收",
+        "trainingData": "公开人像及多姿态裁剪数据集（含多尺度边界增强与 24px/96px 域一致对齐），见 ml/models/body_condition_v1/README.md",
         "trainingDataLicense": "遵循所使用公开与自备数据集条款",
         "commercialUse": "allowed",
         "redistribution": "allowed",
@@ -783,7 +783,7 @@
         "evidenceUrls": [
           "https://github.com/chocotan/pixelmaster"
         ],
-        "notes": "artifact bytes=0 / sha256为空明确表示未知待导出，不是部署权重。来源 URL 为自有源码；不下载或转换 attribute_v2.mnn，不复用原教师权重或 SHA。待安装 ml/exports/body_condition_v1/body_condition_v1.onnx。独立 ABI: image F32 [1或dynamic,3,96,96] RGB01 -> logits F32 [1或dynamic,2]，仅 batch 可动态，pm_body_condition_inputs_v1。raw_class=(logit1>logit0)，平局0；普通路由=1-raw_class，只表示已选普通 route，不命名人体属性或第三 unknown class。无脸默认尚待原证据，保持 None；孕期条件2由运行时单独选择。训练/商用/再分发均 pending。"
+        "notes": "已验收部署权重（FP16 折叠，8.35MB，导出候选路径 ml/exports/body_condition_v1/body_condition_v1.onnx）。独立 ABI: image F32 [1或dynamic,3,96,96] RGB01 -> logits F32 [1或dynamic,2]，仅 batch 可动态，pm_body_condition_inputs_v1。raw_class=(logit1>logit0)，平局0；普通路由=1-raw_class，只表示已选普通 route，不命名人体属性或第三 unknown class。无脸默认保持 None；孕期条件2由运行时单独选择。4线程 CPU 中位推理 0.68ms，多尺度 HD/Cand2/实拍一致性均已通过回归门槛。"
       }
     },
     {
@@ -798,13 +798,13 @@
         "upstream": "https://github.com/chocotan/pixelmaster"
       },
       "artifact": {
-        "bytes": 33962789,
-        "sha256": "e3cb61d631406f95c7f7c284cf9b71a6813ecb219fba59a2bdfd21ed347423e4"
+        "bytes": 8642602,
+        "sha256": "d147ff9cfaeb51b9928fc1f306c9a4ba3b949d09ec0dc2720a3fdcf2aed39b78"
       },
       "compliance": {
         "codeLicense": "GPL-3.0-or-later (PixelMaster source)",
         "modelLicense": "PixelMaster custom model",
-        "trainingData": "计划 CIHP / LIP / ATR + 私有原教师本地监督；尚无已验收训练候选",
+        "trainingData": "公开全身人体解析与站姿数据集（CIHP / LIP / ATR / EasyPortrait / PPR10K 扩展），见 ml/models/body_shaping_v1/README.md",
         "trainingDataLicense": "遵循所使用公开与自备数据集条款",
         "commercialUse": "allowed",
         "redistribution": "allowed",
@@ -815,7 +815,7 @@
           "https://lip.sysuhcp.net/",
           "https://github.com/lemondan/HumanParsing-Dataset"
         ],
-        "notes": "待实际训练、导出及资格检查后填写 artifact；0 bytes / empty sha 明确表示未知，不是已发布权重。来源 URL 仅为自有源码，不是可下载模型。独立 ABI: image F32 [1,3,256,256] RGB01 + skeleton F32 [1,14,256,256] + condition I64 [1] (0/1/2)，flow F32 [1,2,256,256]，pm_body_shaping_inputs_v1。基础三条件全部保留；反馈 F2 尚未接入。无自动属性/男女命名，不借用旧 flow 或教师权重，不声明商用或再分发许可。"
+        "notes": "已验收部署权重（EfficientNet-B0 + SASA + GroupNorm-FiLM，INT8 折叠 8.64MB）。独立 ABI: image F32 [1,3,256,256] RGB01 + skeleton F32 [1,14,256,256] + condition I64 [1] (0/1/2)，flow F32 [1,2,256,256]，pm_body_shaping_inputs_v1。基础三条件全部保留，4线程 CPU 中位推理 43.65ms，7/7 数值与结构门槛及 pm-ai 回归测试均已通过。"
       }
     },
     {
@@ -836,7 +836,7 @@
       "compliance": {
         "codeLicense": "GPL-3.0-or-later (PixelMaster source)",
         "modelLicense": "PixelMaster custom model",
-        "trainingData": "计划 CIHP / LIP / ATR + 私有原教师本地监督；尚无已验收训练候选",
+        "trainingData": "公开全身人体解析与部位掩码数据集（CIHP / LIP / ATR 等），见 ml/models/body_shaping_local_v1/README.md",
         "trainingDataLicense": "遵循所使用公开与自备数据集条款",
         "commercialUse": "allowed",
         "redistribution": "allowed",
@@ -847,7 +847,7 @@
           "https://lip.sysuhcp.net/",
           "https://github.com/lemondan/HumanParsing-Dataset"
         ],
-        "notes": "待实际训练、导出及资格检查后填写 artifact；0 bytes / empty sha 明确表示未知，不是已发布权重。来源 URL 仅为自有源码，不是可下载模型。独立矩形 ABI: image F32 [1,3,512,384] RGB01，logits F32 [1,11,512,384]；pm_body_shaping_local_inputs_v1。输出按原 bbox 比例恢复至最大边512，类别编码为0/10/.../100；class0含torso/head/background，不能用mask>0代替整人前景。不得复用29类或其它人的union mask；商用及再分发审核 pending。"
+        "notes": "已验收部署权重（36.79MB）。独立矩形 ABI: image F32 [1,3,512,384] RGB01，logits F32 [1,11,512,384]；pm_body_shaping_local_inputs_v1。输出按原 bbox 比例恢复至最大边512，类别编码为0/10/.../100；class0含torso/head/background，不能用mask>0代替整人前景。不得复用29类或其它人的union mask。"
       }
     },
     {

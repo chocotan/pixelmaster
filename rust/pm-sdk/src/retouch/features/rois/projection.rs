@@ -13,6 +13,21 @@ const BOUND_SCAN_CLASSES: [LocalToneSemantic; 4] = [
     LocalToneSemantic::Hair,
 ];
 
+/// Clamp a desired square `(cx, cy, side)` strictly inside `[0, w] x [0, h]` without aspect distortion.
+#[inline]
+pub(in crate::retouch::features) fn clamp_square_to_source(
+    cx: f64,
+    cy: f64,
+    side: f64,
+    w: f64,
+    h: f64,
+) -> [f64; 4] {
+    let s = side.min(w.min(h)).max(1.0);
+    let x0 = (cx - s * 0.5).clamp(0.0, (w - s).max(0.0));
+    let y0 = (cy - s * 0.5).clamp(0.0, (h - s).max(0.0));
+    [x0, y0, (x0 + s).min(w), (y0 + s).min(h)]
+}
+
 impl Context {
     pub(in crate::retouch::features) fn project_raw_bound(
         &self,
@@ -99,6 +114,25 @@ impl Context {
             (cy - half).floor().clamp(0.0, self.canvas.1 as f64) as u32,
             (cx + half).ceil().clamp(0.0, self.canvas.0 as f64) as u32,
             (cy + half).ceil().clamp(0.0, self.canvas.1 as f64) as u32,
+        ];
+        (rect[2] > rect[0] && rect[3] > rect[1]).then_some(rect)
+    }
+
+    /// Project a rectangular source box directly to output canvas pixels without forcing a square.
+    pub(in crate::retouch::features) fn project_rect(&self, source: [f64; 4]) -> Option<[u32; 4]> {
+        let bounds = match self.geometry.project_source_rect(source) {
+            Ok(bounds) => bounds?,
+            Err(error) => {
+                *self.projection_error.lock().unwrap() = Some(error.to_string());
+                return None;
+            }
+        };
+        let [l, t, r, b] = bounds;
+        let rect = [
+            (l * self.canvas.0 as f64).floor().clamp(0.0, self.canvas.0 as f64) as u32,
+            (t * self.canvas.1 as f64).floor().clamp(0.0, self.canvas.1 as f64) as u32,
+            (r * self.canvas.0 as f64).ceil().clamp(0.0, self.canvas.0 as f64) as u32,
+            (b * self.canvas.1 as f64).ceil().clamp(0.0, self.canvas.1 as f64) as u32,
         ];
         (rect[2] > rect[0] && rect[3] > rect[1]).then_some(rect)
     }

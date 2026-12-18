@@ -45,6 +45,7 @@ pub(crate) fn apply_semantic_diff_gate(
         }
     }
     if inc_max <= 0.1 {
+        delta_512.fill(0.0);
         return;
     }
     let inc_soft = dilate_blur_2d(&inc_raw, edge, include_dilate_blur.0, include_dilate_blur.1);

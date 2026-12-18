@@ -255,6 +255,13 @@ impl Session {
             }
             None => buf.push(0),
         }
+        match self.sync.active_optical_lut.as_ref() {
+            Some(lut) => {
+                buf.push(1);
+                buf.extend_from_slice(&lut.content_hash().to_le_bytes());
+            }
+            None => buf.push(0),
+        }
         buf.extend_from_slice(&profile_amount.to_bits().to_le_bytes());
         sha256_bytes(&buf)
     }
@@ -284,6 +291,13 @@ impl Session {
             Some(d) => {
                 buf.push(1);
                 buf.extend_from_slice(&d);
+            }
+            None => buf.push(0),
+        }
+        match self.sync.active_optical_lut.as_ref() {
+            Some(lut) => {
+                buf.push(1);
+                buf.extend_from_slice(&lut.content_hash().to_le_bytes());
             }
             None => buf.push(0),
         }

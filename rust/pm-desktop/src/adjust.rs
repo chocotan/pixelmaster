@@ -1,10 +1,11 @@
-use egui::{self, vec2, Align2, FontId, Rect, Ui};
+use egui::{self, vec2, Align2, FontId, Rect, Ui, UiBuilder};
 use pm_engine::{project::PhotoEntry, AdjustParams};
-use pm_sdk::LoadedPhotoInfo;
+use pm_sdk::{LoadedPhotoInfo, LoadedWbPreset};
 
 mod color;
 mod curve;
 mod dcp;
+mod lens;
 mod slider;
 mod widgets;
 pub(crate) use color::hsl_channel;
@@ -43,6 +44,9 @@ pub fn panel(
         }
         let p = &mut photo.params;
         if section(ui, "颜色", |ui| {
+            if info.is_raw && !info.wb_presets.is_empty() {
+                changed |= wb_preset_picker(ui, p, info);
+            }
             if info.is_raw || info.as_shot_wb.is_some() || p.kelvin > 0. {
                 let shot = info.as_shot_wb.as_ref().and_then(|wb| wb.first()).copied()
                     .filter(|k| k.is_finite() && *k > 0.).unwrap_or(6500.) as f32;
@@ -100,7 +104,8 @@ pub fn panel(
                 changed = true;
             }
         }
-        changed |= effects(ui, p, info);
+        changed |= effects(ui, photo, info);
+        let p = &mut photo.params;
         if section(ui, "校准", |ui| changed |= color::calibration(ui, p)) {
             changed |= restore!(p, calib_rh: 0., calib_rs: 0., calib_gh: 0., calib_gs: 0., calib_bh: 0., calib_bs: 0.);
         }
@@ -185,9 +190,95 @@ fn profile(ui: &mut Ui, photo: &mut PhotoEntry, info: &LoadedPhotoInfo) -> bool 
     changed
 }
 
-fn effects(ui: &mut Ui, p: &mut AdjustParams, info: &LoadedPhotoInfo) -> bool {
+fn format_wb_preset(preset: &LoadedWbPreset) -> String {
+    let label = preset.label.trim();
+    if preset.kelvin.is_finite() && preset.kelvin > 0.0 {
+        let k = preset.kelvin.round() as i32;
+        if label.eq_ignore_ascii_case(&format!("{k}K")) {
+            label.to_owned()
+        } else {
+            format!("{label} ({k}K)")
+        }
+    } else {
+        label.to_owned()
+    }
+}
+
+fn wb_preset_matches(p: &AdjustParams, preset: &LoadedWbPreset) -> bool {
+    preset.kelvin.is_finite()
+        && preset.tint.is_finite()
+        && (p.kelvin - preset.kelvin).abs() < 1.0
+        && (p.tint - preset.tint).abs() < 0.5
+}
+
+fn wb_preset_picker(ui: &mut Ui, p: &mut AdjustParams, info: &LoadedPhotoInfo) -> bool {
+    let palette = Palette::get(ui.ctx());
+    let line = row(ui, 30.);
+    ui.painter().text(
+        line.left_center(),
+        Align2::LEFT_CENTER,
+        "白平衡预设",
+        FontId::proportional(11.),
+        palette.secondary,
+    );
+    let combo_w = (line.width() - 72.).max(110.);
+    let combo_rect = Rect::from_min_size(
+        egui::pos2(line.right() - combo_w, line.center().y - 12.),
+        vec2(combo_w, 24.),
+    );
+    let as_shot = p.kelvin <= 0.0 && p.tint.abs() <= 1e-4;
+    let matched = (!as_shot)
+        .then(|| info.wb_presets.iter().find(|preset| wb_preset_matches(p, preset)))
+        .flatten();
+    let selected = if as_shot {
+        "拍摄原样".to_owned()
+    } else if let Some(preset) = matched {
+        format_wb_preset(preset)
+    } else {
+        "自定义".to_owned()
+    };
+
+    let mut changed = false;
+    let mut child = ui.new_child(UiBuilder::new().max_rect(combo_rect));
+    child.spacing_mut().interact_size.y = 24.;
+    egui::ComboBox::from_id_salt("raw-wb-preset")
+        .width(combo_rect.width())
+        .selected_text(selected)
+        .truncate()
+        .show_ui(&mut child, |ui| {
+            ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Truncate);
+            if ui.selectable_label(as_shot, "拍摄原样").clicked()
+                && (p.kelvin != 0.0 || p.tint != 0.0)
+            {
+                p.kelvin = 0.0;
+                p.tint = 0.0;
+                changed = true;
+            }
+            ui.separator();
+            for preset in &info.wb_presets {
+                let text = format_wb_preset(preset);
+                let active = !as_shot && wb_preset_matches(p, preset);
+                if ui.selectable_label(active, text).clicked()
+                    && preset.kelvin.is_finite()
+                    && preset.tint.is_finite()
+                {
+                    let next_k = preset.kelvin.clamp(2000.0, 12500.0);
+                    let next_t = preset.tint.clamp(-100.0, 100.0);
+                    if p.kelvin != next_k || p.tint != next_t {
+                        p.kelvin = next_k;
+                        p.tint = next_t;
+                        changed = true;
+                    }
+                }
+            }
+        });
+    changed
+}
+
+fn effects(ui: &mut Ui, photo: &mut PhotoEntry, info: &LoadedPhotoInfo) -> bool {
     let mut changed = false;
     let raw_noise = if info.is_raw { 25. } else { 0. };
+    let p = &mut photo.params;
     if section(ui, "细节", |ui| {
         changed |= slider(ui, "锐化数量", &mut p.sharpen, 0.0..=150.0, 0., 0);
         changed |= slider(ui, "锐化半径", &mut p.sharpen_radius, 0.5..=3.0, 1., 1);
@@ -248,11 +339,15 @@ fn effects(ui: &mut Ui, p: &mut AdjustParams, info: &LoadedPhotoInfo) -> bool {
         changed |= restore!(p, fade: 0., soft_glow: 0., color_dispersion: 0., radial_blur: 0.);
     }
     if section(ui, "镜头几何", |ui| {
+        changed |= lens::section_controls(ui, photo, info);
+        let p = &mut photo.params;
         changed |= signed(ui, "镜头畸变", &mut p.distortion);
         changed |= signed(ui, "横向色差校正", &mut p.chromatic_aberration);
         changed |= signed(ui, "垂直透视", &mut p.keystone_v);
         changed |= signed(ui, "水平透视", &mut p.keystone_h);
     }) {
+        changed |= lens::reset(photo);
+        let p = &mut photo.params;
         changed |=
             restore!(p, distortion: 0., chromatic_aberration: 0., keystone_v: 0., keystone_h: 0.);
     }
@@ -284,7 +379,7 @@ fn amount(ui: &mut Ui, label: &str, value: &mut f32, default: f32) -> bool {
     slider(ui, label, value, 0.0..=100.0, default, 0)
 }
 
-fn toggle(ui: &mut Ui, label: &str, value: &mut f32) -> bool {
+pub(super) fn toggle(ui: &mut Ui, label: &str, value: &mut f32) -> bool {
     let mut checked = *value > 0.5;
     if switch(ui, label, &mut checked, None) {
         *value = if checked { 1. } else { 0. };

@@ -88,8 +88,9 @@ impl TypedRenderCommand for ExportCommand {
             }
             CommandStage::Overlays => {
                 let f = self.frame.as_mut().unwrap();
-                overlays::apply_frame_overlays(&mut f.rgba, f.width, f.height, 0, 0, f.width, f.height,
-                    f.width, f.height, session.doc.analysis.as_deref(), self.params.as_ref().unwrap())?;
+                overlays::apply_frame_overlays_with_optical(&mut f.rgba, f.width, f.height, 0, 0, f.width, f.height,
+                    f.width, f.height, session.doc.analysis.as_deref(), self.params.as_ref().unwrap(),
+                    session.sync.active_optical_lut.clone())?;
             }
             CommandStage::ManualTools => {
                 let f = self.frame.as_mut().unwrap();

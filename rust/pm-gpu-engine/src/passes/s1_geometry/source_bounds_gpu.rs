@@ -1,5 +1,5 @@
 //! GPU-only all-pixel/all-integer-tap bounds. CPU reads 32 bytes, never renders an image.
-use super::{window::*, GeometryTexture};
+use super::{create_identity_optical_lut, window::*, GeometryTexture, OpticalLutBinding};
 use crate::{export::{SourceDescriptor, SourceWindow}, texture_pool::TexturePool, GpuContext};
 use anyhow::{ensure, Context, Result};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -30,6 +30,7 @@ pub(crate) struct SourceBoundsPipeline {
     pipeline: wgpu::ComputePipeline,
     zero_warp: wgpu::Texture,
     zero_mask: wgpu::Texture,
+    identity_optical_lut: wgpu::Buffer,
 }
 impl SourceBoundsPipeline {
     pub(crate) fn new(device: &wgpu::Device) -> Result<Self> {
@@ -58,6 +59,7 @@ impl SourceBoundsPipeline {
             pipeline,
             zero_warp: zero(wgpu::TextureFormat::Rg32Float),
             zero_mask: zero(wgpu::TextureFormat::Rgba8Unorm),
+            identity_optical_lut: create_identity_optical_lut(device, "S1 bounds identity optical LUT"),
         })
     }
 }
@@ -67,6 +69,7 @@ pub struct SourceBoundsGpu<'a> {
     pipeline: wgpu::ComputePipeline,
     zero_warp: wgpu::Texture,
     zero_mask: wgpu::Texture,
+    identity_optical_lut: wgpu::Buffer,
 }
 impl<'a> SourceBoundsGpu<'a> {
     pub fn new(device: &'a wgpu::Device) -> Result<Self> {
@@ -78,26 +81,39 @@ impl<'a> SourceBoundsGpu<'a> {
             pipeline: cached.pipeline.clone(),
             zero_warp: cached.zero_warp.clone(),
             zero_mask: cached.zero_mask.clone(),
+            identity_optical_lut: cached.identity_optical_lut.clone(),
         }
     }
+    #[allow(clippy::too_many_arguments)]
     pub fn preflight(&self, ctx: &GpuContext, pool: &mut TexturePool, domain: GeometryWindowDomain,
         source: SourceDescriptor, warp: Option<GeometryWindowTexture<'_>>, mask: Option<GeometryWindowTexture<'_>>,
         budget: SourceWindowBudget, cancelled: &AtomicBool) -> Result<SourceWindowBinding<'a>> {
-        self.preflight_inner(ctx, pool, domain, source, warp, mask, budget, cancelled, true)
+        self.preflight_inner(ctx, pool, domain, source, warp, mask, None, budget, cancelled, true)
     }
-    /// Variant for callers whose `warp` and `mask` sidecars already reside inside `pool`.
-    pub(crate) fn preflight_pooled(&self, ctx: &GpuContext, pool: &mut TexturePool, domain: GeometryWindowDomain,
+    #[allow(clippy::too_many_arguments)]
+    pub fn preflight_with_optical(&self, ctx: &GpuContext, pool: &mut TexturePool, domain: GeometryWindowDomain,
         source: SourceDescriptor, warp: Option<GeometryWindowTexture<'_>>, mask: Option<GeometryWindowTexture<'_>>,
+        optical_lut: Option<OpticalLutBinding<'_>>,
         budget: SourceWindowBudget, cancelled: &AtomicBool) -> Result<SourceWindowBinding<'a>> {
-        self.preflight_inner(ctx, pool, domain, source, warp, mask, budget, cancelled, false)
+        self.preflight_inner(ctx, pool, domain, source, warp, mask, optical_lut, budget, cancelled, true)
     }
+    /// Variant for callers whose `warp`, `mask`, and `optical_lut` sidecars already reside inside `pool`.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn preflight_pooled_with_optical(&self, ctx: &GpuContext, pool: &mut TexturePool, domain: GeometryWindowDomain,
+        source: SourceDescriptor, warp: Option<GeometryWindowTexture<'_>>, mask: Option<GeometryWindowTexture<'_>>,
+        optical_lut: Option<OpticalLutBinding<'_>>,
+        budget: SourceWindowBudget, cancelled: &AtomicBool) -> Result<SourceWindowBinding<'a>> {
+        self.preflight_inner(ctx, pool, domain, source, warp, mask, optical_lut, budget, cancelled, false)
+    }
+    #[allow(clippy::too_many_arguments)]
     fn preflight_inner(&self, ctx: &GpuContext, pool: &mut TexturePool, domain: GeometryWindowDomain,
         source: SourceDescriptor, warp: Option<GeometryWindowTexture<'_>>, mask: Option<GeometryWindowTexture<'_>>,
+        optical_lut: Option<OpticalLutBinding<'_>>,
         budget: SourceWindowBudget, cancelled: &AtomicBool, count_external_sidecars: bool) -> Result<SourceWindowBinding<'a>> {
-        validate_owners(self.device, warp, mask)?;
+        validate_owners(self.device, warp, mask, optical_lut)?;
         let warp = warp.map(|r| r.legacy()); let mask = mask.map(|r| r.legacy());
         domain.validate_source(source)?;
-        let words = self.reduce(ctx, pool, &domain, full_window(domain.mip)?, warp, mask, budget, cancelled, count_external_sidecars)?;
+        let words = self.reduce(ctx, pool, &domain, full_window(domain.mip)?, warp, mask, optical_lut, budget, cancelled, count_external_sidecars)?;
         ensure!(words[4] > 0 && words[5] == 0, "S1 empty/invalid full-mip tap bounds");
         let lo = [words[0], words[1]];
         let hi = [words[2], words[3]];
@@ -106,30 +122,43 @@ impl<'a> SourceBoundsGpu<'a> {
         let window = SourceWindow { origin: lo,
             extent: pm_render_contract::RenderExtent::source(hi[0] - lo[0] + 1, hi[1] - lo[1] + 1)? };
         Ok(SourceWindowBinding { device: self.device, domain, descriptor: source, window,
-            geometry_key: domain.key(source, warp, mask), tap_count: words[4] })
+            geometry_key: domain.key(source, warp, mask, optical_lut), tap_count: words[4] })
     }
     /// Diagnostic proof uses the same real tap consumer, including zero-weight Catmull taps.
     /// A deliberately undersized rectangle must report escaping taps, never edge-clamp them.
+    #[allow(clippy::too_many_arguments)]
     pub fn escaping_taps(&self, ctx: &GpuContext, pool: &mut TexturePool, binding: &SourceWindowBinding,
         window: SourceWindow, warp: Option<GeometryWindowTexture<'_>>, mask: Option<GeometryWindowTexture<'_>>,
         budget: SourceWindowBudget, cancelled: &AtomicBool) -> Result<u32> {
-        validate_owners(self.device, warp, mask)?;
-        let warp = warp.map(|r| r.legacy()); let mask = mask.map(|r| r.legacy());
-        binding.validate_resources(&ctx.device, warp, mask)?;
-        window.validate(binding.descriptor.extent)?;
-        Ok(self.reduce(ctx, pool, &binding.domain, window, warp, mask, budget, cancelled, true)?[5])
+        self.escaping_taps_with_optical(ctx, pool, binding, window, warp, mask, None, budget, cancelled)
     }
+    #[allow(clippy::too_many_arguments)]
+    pub fn escaping_taps_with_optical(&self, ctx: &GpuContext, pool: &mut TexturePool, binding: &SourceWindowBinding,
+        window: SourceWindow, warp: Option<GeometryWindowTexture<'_>>, mask: Option<GeometryWindowTexture<'_>>,
+        optical_lut: Option<OpticalLutBinding<'_>>,
+        budget: SourceWindowBudget, cancelled: &AtomicBool) -> Result<u32> {
+        validate_owners(self.device, warp, mask, optical_lut)?;
+        let warp = warp.map(|r| r.legacy()); let mask = mask.map(|r| r.legacy());
+        binding.validate_resources(&ctx.device, warp, mask, optical_lut)?;
+        window.validate(binding.descriptor.extent)?;
+        Ok(self.reduce(ctx, pool, &binding.domain, window, warp, mask, optical_lut, budget, cancelled, true)?[5])
+    }
+    #[allow(clippy::too_many_arguments)]
     fn reduce(&self, ctx: &GpuContext, pool: &mut TexturePool, domain: &GeometryWindowDomain,
         window: SourceWindow, warp: Option<GeometryTexture<'_>>, mask: Option<GeometryTexture<'_>>,
+        optical_lut: Option<OpticalLutBinding<'_>>,
         budget: SourceWindowBudget, cancelled: &AtomicBool, count_external_sidecars: bool) -> Result<[u32; 8]> {
         ensure!(std::ptr::eq(&ctx.device, self.device), "S1 bounds factory belongs to a different device");
+        if let Some(opt) = optical_lut {
+            opt.validate(self.device)?;
+        }
         ctx.check()?; check_cancel(cancelled)?; domain.validate()?;
         let limit = ctx.device.limits().max_compute_workgroups_per_dimension;
         ensure!(domain.render_extent.into_iter().all(|v| v.div_ceil(8) <= limit), "S1 bounds dispatch exceeds device limit");
-        // Counts must not wrap even on all-FX Catmull paths (at most 116 source_at calls/pixel).
-        ensure!(u64::from(domain.render_extent[0]) * u64::from(domain.render_extent[1]) <= u64::from(u32::MAX) / 128,
+        // Counts must not wrap even on all-FX + optical TCA Catmull paths (at most 136 source_at calls/pixel).
+        ensure!(u64::from(domain.render_extent[0]) * u64::from(domain.render_extent[1]) <= u64::from(u32::MAX) / 256,
             "S1 bounds tap counter would overflow; shrink render core");
-        let external_sidecars = if count_external_sidecars { sidecar_bytes(warp, mask) } else { 0 };
+        let external_sidecars = if count_external_sidecars { sidecar_bytes(warp, mask, optical_lut) } else { 0 };
         let _reservation = Reservation::new(pool, BOUNDS_GPU_BYTES + external_sidecars, BOUNDS_HOST_BYTES, budget)?;
         let flow = warp.map_or(&self.zero_warp, |r| r.texture);
         let person = mask.map_or(&self.zero_mask, |r| r.texture);
@@ -151,6 +180,7 @@ impl<'a> SourceBoundsGpu<'a> {
             label: Some("S1 32-byte bounds readback"), size: 32,
             usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ, mapped_at_creation: false,
         });
+        let optical_buffer = optical_lut.map_or(&self.identity_optical_lut, |o| o.buffer);
         ctx.device.push_error_scope(wgpu::ErrorFilter::Validation);
         let views = [flow, person].map(|t| t.create_view(&Default::default()));
         let bindings = ctx.device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -160,6 +190,7 @@ impl<'a> SourceBoundsGpu<'a> {
                 wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::TextureView(&views[0]) },
                 wgpu::BindGroupEntry { binding: 4, resource: wgpu::BindingResource::TextureView(&views[1]) },
                 wgpu::BindGroupEntry { binding: 6, resource: scratch.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 7, resource: optical_buffer.as_entire_binding() },
             ],
         });
         let mut encoder = ctx.device.create_command_encoder(&Default::default());

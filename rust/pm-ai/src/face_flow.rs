@@ -295,9 +295,10 @@ impl FaceFlowField {
             }
         });
 
-        // 2. Parallel separable Gaussian smoothing (radius = 6, sigma = 3.5 in 256x256 flow space).
-        const R: usize = 6;
-        const SIGMA: f32 = 3.5;
+        // 2. Parallel separable Gaussian smoothing (radius = 2, sigma = 1.2 in 256x256 flow space)
+        // to preserve local cheekbone/jawline detail while damping residual 3x3-median quantization.
+        const R: usize = 2;
+        const SIGMA: f32 = 1.2;
         let mut kernel = [0.0f32; 2 * R + 1];
         let mut ksum = 0.0f32;
         for i in 0..=2 * R {

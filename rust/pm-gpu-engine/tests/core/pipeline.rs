@@ -88,14 +88,14 @@ fn ppm(frame: &[u8], width: u32, height: u32) -> Vec<u8> {
     }
     bytes
 }
-// Independent physical breakdown: S5 LUT, S1 fallbacks, S5 fallbacks, ToneFields fallback.
-const BASE_ASSET_BYTES: u64 = 2056 + 28 + 64 + 16;
-const F32_GEOMETRY_BYTES: u64 = 28;
+// Independent physical breakdown: S5 LUT, S1 fallbacks + identity optical LUT, S5 fallbacks, ToneFields fallback.
+const BASE_ASSET_BYTES: u64 = 2056 + (28 + pm_render_contract::OpticalCorrectionLut::BYTE_SIZE as u64) + 64 + 16;
+const F32_GEOMETRY_BYTES: u64 = 28 + pm_render_contract::OpticalCorrectionLut::BYTE_SIZE as u64;
 const F32_TONE_BYTES: u64 = 2056 + 64;
 fn budgeted_core(ctx: &GpuContext, budget: u64) -> (CorePipeline, TexturePool) {
     assert_eq!(TonePass::IMMUTABLE_ASSET_BYTES, 2056);
     assert_eq!(CorePipeline::IMMUTABLE_ASSET_BYTES, BASE_ASSET_BYTES);
-    assert_eq!(BASE_ASSET_BYTES, 2164);
+    assert_eq!(BASE_ASSET_BYTES, 6308);
     let mut pool = TexturePool::new(budget);
     pool.reserve_pipeline_assets(BASE_ASSET_BYTES).unwrap();
     let pipeline = CorePipeline::new(&ctx.device).unwrap();
@@ -293,10 +293,10 @@ fn gpu_core_exposure_cpu_frames_cache_roi_and_source_replacement() {
     staging.trim();
     pool.reserve_staging(0).unwrap();
     let retained = fixed_assets(&pipeline, &pool, true, true);
-    assert_eq!(retained, 2164 + 2148);
+    assert_eq!(retained, BASE_ASSET_BYTES + F32_GEOMETRY_BYTES + F32_TONE_BYTES);
     assert_eq!(
         pool.allocated_bytes(),
-        4312,
+        retained,
         "only live fixed passes survive clear/trim"
     );
     assert!(graph.cache.is_empty());

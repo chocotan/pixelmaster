@@ -41,10 +41,20 @@ impl Context {
                 | S::Qhz
                 | S::Wg
                 | S::Lk
-                | S::Qyg
-                | S::MakeupRemoval
-                | S::Plump,
+                | S::Qyg,
             ) => &self.heads,
+            Some(S::Plump) => Self::derive_from_slice(
+                &self.plump_heads,
+                &self.heads,
+                Sem::FaceSkin as usize,
+                MaskMode::FaceSkinNoMakeupProtect,
+            ),
+            Some(S::MakeupRemoval) => Self::derive_from_slice(
+                &self.makeup_removal_heads,
+                &self.heads,
+                Sem::AllFace as usize,
+                MaskMode::MakeupRemoval,
+            ),
             Some(
                 S::Flw
                 | S::Ttw
@@ -79,7 +89,8 @@ impl Context {
                 Sem::FaceSkin as usize,
                 MaskMode::IncludeLips,
             ),
-            Some(S::ToothRepair | S::Ycxc | S::Ycby) => Self::derive_from_slice(
+            Some(S::ToothRepair) => self.mouth_teeth_rois(),
+            Some(S::Ycxc | S::Ycby) => Self::derive_from_slice(
                 &self.teeth_heads,
                 &self.heads,
                 Sem::Teeth as usize,
@@ -93,9 +104,9 @@ impl Context {
             ),
             Some(S::ClavicleEnhance) => self.clavicle_rois(),
             Some(S::Sxb | S::JawlineEnhance) => self.sxb_rois(),
+            Some(S::BodyNeutralGray) => self.body_medium_tile_rois(),
             Some(
-                S::BodyNeutralGray
-                | S::BodySkinUnify
+                S::BodySkinUnify
                 | S::BodyBlemish
                 | S::BodyBlemishDeep
                 | S::FootVeins
@@ -103,7 +114,7 @@ impl Context {
             ) => self.body_blemish_rois(),
             Some(S::TattooRemove) => Self::derive_from_slice(
                 &self.tattoo_bodies,
-                self.body_blemish_rois(),
+                self.body_medium_tile_rois(),
                 Sem::BodySkin as usize,
                 MaskMode::BodySkinFillInkHoles,
             ),
@@ -113,9 +124,9 @@ impl Context {
             Some(S::EyeWhiten) => &self.eyes,
             Some(S::EyelidGen) => self.eyelid_gen_rois(),
             Some(S::Qsf) => &self.hair_halo_rois().1,
+            Some(S::HairGloss) => self.hair_gloss_rois(),
             Some(
                 S::HairSmooth
-                | S::HairGloss
                 | S::HairGray
                 | S::HairColPos
                 | S::HairColNeg,

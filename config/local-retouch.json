@@ -55,12 +55,12 @@
     },
     "sypt": {
       "model": {
-        "bytes": 6325470,
-        "sha256": "a2e86493cea78bc9d78c010ac45d620b3e2d95b6a0e4167f103ac29d3770bcf9"
+        "bytes": 8843733,
+        "sha256": "af22916bcbba1ef65c31071cf2d0a5343dd4bdd0db31fa821a590190acc4e151"
       },
       "report": {
-        "bytes": 2755,
-        "sha256": "075650721709e0a3917868d76de414fae2f754a0efec582614316d1e96889374"
+        "bytes": 2569,
+        "sha256": "2f3f744e3c8c919d1524ad43a2e86816f421124adab638c134bba4b9d44b982c"
       }
     },
     "furu": {
@@ -315,12 +315,12 @@
     },
     "hair_gloss": {
       "model": {
-        "bytes": 9640925,
-        "sha256": "1460c4bce891f7cecc1c2db324dcf7a7b39fc67a9d6824f5fec43c5d3a5774a8"
+        "bytes": 9089280,
+        "sha256": "88d1c138218d796393d3e3b0ba380eaebe18dc7b7b17d7d562c21c204e0e7afd"
       },
       "report": {
-        "bytes": 2702,
-        "sha256": "230ce1c6fb8b675b6d1fabd1b0114c43d52fd02e121db2138c404537cf72ab5d"
+        "bytes": 2407,
+        "sha256": "ca6a7e900b2b7c521b1af48d416399edf88669f20c0cd1ea0be6837ef4ff080b"
       }
     },
     "hair_gray": {
@@ -415,12 +415,12 @@
     },
     "tooth_repair": {
       "model": {
-        "bytes": 8820884,
-        "sha256": "4f7504050153dfffd1c8045fdec7d467123d72efd777ed6776a128046d0bd7a6"
+        "bytes": 8843733,
+        "sha256": "1009a3294148578b2b1ba641bf44425c1b0283d250c22344c60879c52ae033da"
       },
       "report": {
-        "bytes": 1227,
-        "sha256": "8e8e2980dfcfe069a1e9da1a6020df5db1ca2bf211058cc49c7e9c55b28e4f61"
+        "bytes": 2918,
+        "sha256": "de6171123b20dfd4350e11ed384a567e575dbb7d6e9ad0334b5f52eb5b5ee99f"
       }
     },
     "wg": {

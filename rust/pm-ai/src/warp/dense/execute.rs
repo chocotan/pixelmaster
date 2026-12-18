@@ -281,9 +281,11 @@ pub(super) fn build_face_only_dense_with_bounds(
                                     sflow.sample_smooth_displacement(px, py, fluency_t);
                                 let smag = sdx.hypot(sdy);
                                 if smag > 1e-4 {
-                                    let max_res = (0.038 * fe.frame_bw).max(2.0);
-                                    if smag > 0.25 * max_res {
-                                        let bounded = max_res * (smag / max_res).tanh();
+                                    let max_res = (0.060 * fe.frame_bw).max(2.5);
+                                    let half_res = 0.50 * max_res;
+                                    if smag > half_res {
+                                        let bounded = half_res
+                                            + half_res * ((smag - half_res) / half_res).tanh();
                                         let s = bounded / smag;
                                         sdx *= s;
                                         sdy *= s;
@@ -295,7 +297,7 @@ pub(super) fn build_face_only_dense_with_bounds(
                                         let sfx = (px + sdx * keep_dst + 0.5) * fscale_x - 0.5;
                                         let sfy = (py + sdy * keep_dst + 0.5) * fscale_y - 0.5;
                                         let keep_src = g.cheek_zone_at(sfx, sfy);
-                                        let keep = keep_dst * keep_src;
+                                        let keep = keep_dst.min(keep_src);
                                         sdx *= keep;
                                         sdy *= keep;
                                     }

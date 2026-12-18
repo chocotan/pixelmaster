@@ -12,6 +12,7 @@ impl SidecarStore {
                 ActiveFace::Index(i) => i as i32,
             },
             geometry: self.warp.slot.revision(),
+            optical_lut: self.optical.revision(),
             local_curve: self.color.revision,
             repair: self.repair.revision,
             repair_strength_bits: self.repair.strength.to_bits(),

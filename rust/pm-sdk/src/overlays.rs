@@ -53,6 +53,27 @@ pub fn apply_frame_overlays(
     analysis: Option<&PhotoAnalysis>,
     params: &AdjustParams,
 ) -> anyhow::Result<()> {
+    apply_frame_overlays_with_optical(
+        rgba, frame_w, frame_h, origin_x, origin_y, region_w, region_h, full_w, full_h, analysis,
+        params, None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn apply_frame_overlays_with_optical(
+    rgba: &mut [u8],
+    frame_w: u32,
+    frame_h: u32,
+    origin_x: u32,
+    origin_y: u32,
+    region_w: u32,
+    region_h: u32,
+    full_w: u32,
+    full_h: u32,
+    analysis: Option<&PhotoAnalysis>,
+    params: &AdjustParams,
+    optical: Option<std::sync::Arc<pm_render_contract::OpticalCorrectionLut>>,
+) -> anyhow::Result<()> {
     if !has_active_overlays(params) {
         return Ok(());
     }
@@ -80,7 +101,7 @@ pub fn apply_frame_overlays(
         return Ok(());
     }
 
-    let mapper = OutputToSourceMapper::new(analysis, params)?;
+    let mapper = OutputToSourceMapper::new(analysis, params)?.with_optical(optical);
     let viewport = FrameViewport::new(
         frame_w, frame_h, origin_x, origin_y, region_w, region_h, full_w, full_h, analysis, mapper,
     );

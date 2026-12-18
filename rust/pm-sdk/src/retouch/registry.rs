@@ -481,6 +481,7 @@ const STAGE_SPEC_LIST: &[StageSpec] = &[
     roi_stage(S::FaceSkinUnify, P::FaceSkinUnify, D::FACE_SKIN, 512, 1.00, false, false),
     roi_stage(S::BodyNeutralGray, P::BodyNeutralGray, D::BODY_SKIN, 512, 1.00, true, true),
     roi_stage(S::EyeHxs, P::EyeHxs, D::EYE, 256, 1.00, false, false)
+        .native_hd_roi()
         .with_warp_footprint(FOOTPRINT_EYE),
     roi_stage(S::BodyBlemish, P::BodyBlemish, D::BODY_SKIN, 512, 1.00, true, true)
         .native_hd_roi(),
@@ -504,7 +505,7 @@ const STAGE_SPEC_LIST: &[StageSpec] = &[
     roi_stage(S::Mow, P::Mow, D::FACE_SKIN, 512, 1.00, false, false)
         .with_warp_footprint(FOOTPRINT_MOUTH_CHEEK),
     roi_stage(S::Czw, P::Czw, D::FACE_SKIN, 512, 1.00, false, false)
-        .with_warp_footprint(FOOTPRINT_MOUTH_CHEEK),
+        .with_warp_footprint(FOOTPRINT_EYE_CHEEK.union(WarpZoneMask::NOSE)),
     roi_stage(S::Qhq, P::Qhq, D::FACE_SKIN, 512, 1.00, false, false)
         .with_warp_footprint(FOOTPRINT_MOUTH_CHEEK),
     roi_stage(S::Qhz, P::Qhz, D::FACE_SKIN, 512, 1.00, false, false)
@@ -528,7 +529,9 @@ const STAGE_SPEC_LIST: &[StageSpec] = &[
     roi_stage(S::HairGloss, P::HairGloss, D::HAIR, 512, 1.00, false, false),
     roi_stage(S::HairGray, P::HairGray, D::HAIR, 512, 1.00, false, false),
     roi_stage(S::HairPart, P::HairPart, D::HAIR, 512, 1.00, false, false),
-    roi_stage(S::HairStrand, P::HairStrand, D::HAIR, 512, 1.00, false, false).with_prepare_priority(1),
+    roi_stage(S::HairStrand, P::HairStrand, D::HAIR, 512, 1.00, false, false)
+        .native_hd_roi()
+        .with_prepare_priority(1),
     roi_stage(S::HairColPos, P::HairColPos, D::HAIR, 512, 1.00, false, false),
     roi_stage(S::HairColNeg, P::HairColNeg, D::HAIR, 512, 1.00, false, false),
     roi_stage(S::ClothesDetail, P::ClothesDetail, D::CLOTHES, 512, 1.00, false, true),
@@ -537,13 +540,14 @@ const STAGE_SPEC_LIST: &[StageSpec] = &[
         .native_hd_roi()
         .with_gpu_fallback()
         .with_model_priority(4),
-    roi_stage(S::HandVeins, P::HandVeins, D::BODY_SKIN, 512, 1.00, true, true),
-    roi_stage(S::HandNeutral, P::HandNeutral, D::BODY_SKIN, 512, 1.00, true, true),
-    roi_stage(S::Bbw, P::Bbw, D::FACE_SKIN, 512, 1.00, false, false),
+    roi_stage(S::HandVeins, P::HandVeins, D::BODY_SKIN, 512, 1.00, true, true).native_hd_roi(),
+    roi_stage(S::HandNeutral, P::HandNeutral, D::BODY_SKIN, 512, 1.00, true, true).native_hd_roi(),
+    roi_stage(S::Bbw, P::Bbw, D::FACE_SKIN, 512, 1.00, false, false)
+        .with_warp_footprint(FOOTPRINT_FACE_SKIN.union(WarpZoneMask::EYE)),
     roi_stage(S::Ljw, P::Ljw, D::FACE_SKIN, 512, 1.00, false, false)
         .with_warp_footprint(FOOTPRINT_EYE_CHEEK),
     roi_stage(S::Zzw, P::Zzw, D::FACE_SKIN, 512, 1.00, false, false)
-        .with_warp_footprint(FOOTPRINT_EYE_CHEEK),
+        .with_warp_footprint(FOOTPRINT_MOUTH_CHEEK),
     roi_stage(S::Yjfg, P::Yjfg, D::FACE_SKIN.union(D::EYE), 512, 1.00, false, false)
         .disable_gpu512()
         .with_warp_footprint(FOOTPRINT_EYE_CHEEK),
@@ -553,6 +557,7 @@ const STAGE_SPEC_LIST: &[StageSpec] = &[
         .native_hd_roi()
         .with_model_priority(1),
     roi_stage(S::EyeWhiten, P::EyeWhiten, D::EYE, 256, 1.00, false, false)
+        .native_hd_roi()
         .with_gpu_fallback()
         .with_warp_footprint(FOOTPRINT_EYE),
     roi_stage(S::BodySkinUnify, P::BodySkinUnify, D::BODY_SKIN, 512, 1.00, true, true)
@@ -560,11 +565,14 @@ const STAGE_SPEC_LIST: &[StageSpec] = &[
     roi_stage(S::FootVeins, P::FootVeins, D::BODY_SKIN, 512, 1.00, true, true),
     roi_stage(S::StretchMarks, P::StretchMarks, D::BODY_SKIN, 512, 1.00, true, true),
     roi_stage(S::ToothRepair, P::ToothRepair, D::TEETH, 512, 1.00, false, false)
+        .native_hd_roi()
         .with_warp_footprint(FOOTPRINT_MOUTH),
     roi_stage(S::EyelidGen, P::EyelidGen, D::EYE, 256, 1.00, false, false)
+        .native_hd_roi()
         .disable_gpu512()
         .with_warp_footprint(FOOTPRINT_EYE),
-    roi_stage(S::MakeupRemoval, P::MakeupRemoval, D::FACE_SKIN, 512, 1.00, false, false),
+    roi_stage(S::MakeupRemoval, P::MakeupRemoval, D::FACE_SKIN.union(D::EYE), 512, 1.00, false, false)
+        .with_warp_footprint(FOOTPRINT_FACE_SKIN.union(WarpZoneMask::EYE)),
     roi_stage(S::ClavicleEnhance, P::ClavicleEnhance, D::BODY_SKIN, 512, 1.00, false, false)
         .with_warp_footprint(FOOTPRINT_BODY),
     roi_stage(S::Plump, P::Plump, D::FACE_SKIN, 512, 1.00, false, false),
@@ -618,14 +626,15 @@ pub(crate) const EXEC_ORDER_IDS: [StageId; COUNT] = [
     S::Qyg,
     S::Yjfg,
     S::Sypt,
-    S::MakeupRemoval,
-    // 2. Facial skin smoothing (runs after spots, wrinkles, deoil & makeup attenuation)
+    // 2. Facial skin smoothing (runs after spots, wrinkles & deoil)
     S::Textured,
     S::NeutralGray,
-    // 3. Facial tone unification, 3D contour & facial volumizing
+    // 3. Facial tone unification, 3D contour, makeup attenuation & facial volumizing
+    //    (`MakeupRemoval` & `Plump` run after `Lk` so global `makeup_protect` never reverts them)
     S::FaceSkinUnify,
     S::Wg,
     S::Lk,
+    S::MakeupRemoval,
     S::Plump,
     // 4. Body, hands, feet, neck, clavicle & double chin
     S::BodyBlemish,

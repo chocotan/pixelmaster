@@ -1,6 +1,6 @@
 use super::{ExportPoint,JobSnapshot,JobSnapshotCurrent,ProductWindows,Reservation};
 use crate::{export::{portrait_checkpoint::{CheckpointLedger,CheckpointMemory},SourceDescriptor,SourceReader,
-    SourceWindow,SourceWindowData,SourceWindowPlanner,Tile}, passes::s1_geometry::{SourceWindowFactory,
+    SourceWindow,SourceWindowData,SourceWindowPlanner,Tile}, passes::s1_geometry::{OpticalLutBinding,SourceWindowFactory,
     window::{GeometryWindowDomain,GeometryWindowTexture,SourceWindowBinding,SourceWindowBudget}},
     texture_pool::TexturePool,GpuContext};
 use anyhow::{ensure,Result};
@@ -13,6 +13,7 @@ pub struct ProductSourceWindows<'a,'ctx,C> {
     pub(super) windows:ProductWindows,pub(super) original:SourceDescriptor,
     pub(super) geometry:crate::uniforms::geometry::GeometryParams,
     pub(super) warp:Option<GeometryWindowTexture<'a>>,pub(super) person:Option<GeometryWindowTexture<'a>>,
+    pub(super) optical_lut:Option<OpticalLutBinding<'a>>,
     pub(super) ledger:Arc<dyn CheckpointLedger>,pub(super) snapshot:&'a JobSnapshot,pub(super) current:&'a C,
 }
 impl<C:JobSnapshotCurrent> SourceWindowPlanner for ProductSourceWindows<'_,'_,C> {
@@ -23,7 +24,7 @@ impl<C:JobSnapshotCurrent> SourceWindowPlanner for ProductSourceWindows<'_,'_,C>
         let domain=GeometryWindowDomain {geometry:self.geometry,render_origin:[w.origin[0]as i32-4,w.origin[1]as i32-4],
             render_extent:[w.extent[0]+8,w.extent[1]+8],mip:self.windows.mip};
         let _host=Reservation::new(self.ledger.clone(),CheckpointMemory {host_bytes:272,..Default::default()})?;
-        let binding=self.factory.preflight(self.ctx,&mut self.pool.borrow_mut(),domain,source,self.warp,self.person,
+        let binding=self.factory.preflight_with_optical(self.ctx,&mut self.pool.borrow_mut(),domain,source,self.warp,self.person,self.optical_lut,
             SourceWindowBudget {resident_host_bytes:0,host_limit:u64::MAX},&AtomicBool::new(false))?;
         self.current.check(self.snapshot,ExportPoint::AfterGpu)?;
         let window=binding.window();*self.binding.borrow_mut()=Some(binding);Ok(window)

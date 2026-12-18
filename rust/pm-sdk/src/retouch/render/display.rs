@@ -415,6 +415,7 @@ impl Session {
         let non_warp_l3_sig = crate::structured_hash::structured_hash(&(
             strip_liquify_params(params),
             plan.recipe.dcp_profile_path.as_deref(),
+            plan.recipe.lens_profile_override.as_deref(),
             &self.sync.last_curves_sig,
         ))
         .unwrap_or(0);

@@ -28,7 +28,7 @@ fn session() -> Session {
     s.doc.decoded = Some(Arc::new(pm_engine::DecodedImage {
         width: 64, height: 96, pixels_f16: Vec::new(),
         encoding: pm_render_contract::SourceEncoding::GammaSrgb, format: "JPEG".into(),
-        exif: pm_engine::decode::ExifInfo::default(), as_shot_wb: None,
+        exif: pm_engine::decode::ExifInfo::default(), as_shot_wb: None, optical: None,
     }));
     s.doc.analysis = Some(Arc::new(analysis()));
     s.tools.liquify.begin_session(64, 96);

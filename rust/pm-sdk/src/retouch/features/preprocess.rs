@@ -20,6 +20,7 @@ struct PrepareScope {
 }
 
 impl PrepareScope {
+    #[cfg(test)]
     fn new(
         hub: &SessionCacheHub,
         source: [u8; 32],
@@ -27,11 +28,22 @@ impl PrepareScope {
         params: &AdjustParams,
         canvas: (u32, u32),
     ) -> Result<Self> {
+        Self::new_with_optical(hub, source, analysis, params, None, canvas)
+    }
+
+    fn new_with_optical(
+        hub: &SessionCacheHub,
+        source: [u8; 32],
+        analysis: &Arc<PhotoAnalysis>,
+        params: &AdjustParams,
+        optical: Option<&pm_render_contract::OpticalCorrectionLut>,
+        canvas: (u32, u32),
+    ) -> Result<Self> {
         anyhow::ensure!(
             canvas.0 > 0 && canvas.1 > 0 && canvas.0 <= PREVIEW_EDGE && canvas.1 <= PREVIEW_EDGE,
             "preparation requires the internal <=2048px preview canvas"
         );
-        let geometry = geometry_digest(analysis, params)?;
+        let geometry = geometry_digest_with_optical(analysis, params, optical)?;
         Ok(Self {
             source,
             analysis: hub.analysis_component_digest_cached(analysis),
@@ -53,7 +65,16 @@ fn internal_preview_canvas(analysis: &PhotoAnalysis, params: &AdjustParams) -> R
     Ok(preview_extent(width, height))
 }
 
+#[cfg(test)]
 pub(super) fn geometry_digest(analysis: &PhotoAnalysis, params: &AdjustParams) -> Result<[u8; 32]> {
+    geometry_digest_with_optical(analysis, params, None)
+}
+
+pub(super) fn geometry_digest_with_optical(
+    analysis: &PhotoAnalysis,
+    params: &AdjustParams,
+    optical: Option<&pm_render_contract::OpticalCorrectionLut>,
+) -> Result<[u8; 32]> {
     let crop = params
         .crop
         .frame(SourceSize {
@@ -68,15 +89,19 @@ pub(super) fn geometry_digest(analysis: &PhotoAnalysis, params: &AdjustParams) -
         "non-finite semantic warp parameter"
     );
     let active_face = (params.active_face >= 0.0).then_some(params.active_face as i32);
+    let optical_hash = optical
+        .filter(|lut| lut.has_geometry_warp())
+        .map(pm_render_contract::OpticalCorrectionLut::content_hash);
     Ok(pm_cache::sha256_bytes(&serde_json::to_vec(&(
         "semantic-roi-prepare-v3-s1-geometry",
         crop.affine.map(f64::to_bits),
         lens.map(f32::to_bits),
         warp.into_iter().map(f32::to_bits).collect::<Vec<_>>(),
-        shape_warp_active(params),
+        shape_warp_active(params) || optical_hash.is_some(),
         crate::masks::effective_leg_k_for_analysis(analysis, params).to_bits(),
         active_face,
         params.makeup_protect > 0.5,
+        optical_hash,
     ))?))
 }
 
@@ -280,6 +305,7 @@ struct PrepareJob {
     access: PrepareAccess,
     analysis: Arc<PhotoAnalysis>,
     params: AdjustParams,
+    optical: Option<Arc<pm_render_contract::OpticalCorrectionLut>>,
     foreground: Arc<AtomicUsize>,
 }
 
@@ -458,10 +484,11 @@ impl RetouchPreprocessCache {
             }
         };
         let context_started = std::time::Instant::now();
-        let context = Context::new(
+        let context = Context::new_with_optical(
             Arc::clone(&job.analysis),
             &job.params,
             job.access.scope.canvas,
+            job.optical.clone(),
         )?;
         if std::env::var_os("PM_RETOUCH_CPU_TIMINGS").is_some() {
             eprintln!("[retouch_prepare] phase=context background=true wall_ms={:.6}",
@@ -595,6 +622,7 @@ impl Session {
     fn retouch_prepare_access(
         &self,
         params: &AdjustParams,
+        optical: Option<&pm_render_contract::OpticalCorrectionLut>,
         canvas: (u32, u32),
     ) -> Result<Option<PrepareAccess>> {
         let Some(analysis) = self.doc.analysis.as_ref() else {
@@ -618,7 +646,14 @@ impl Session {
             Some(source) => source,
             None => self.cache_hub.source_sha256(path)?,
         };
-        let scope = PrepareScope::new(&self.cache_hub, source, analysis, params, canvas)?;
+        let scope = PrepareScope::new_with_optical(
+            &self.cache_hub,
+            source,
+            analysis,
+            params,
+            optical,
+            canvas,
+        )?;
         let (epoch, expected_epoch) = self.warmup.preprocess_epoch();
         Ok(Some(PrepareAccess {
             cache: Arc::clone(self.cache_hub.retouch_preprocess()),
@@ -639,9 +674,14 @@ impl Session {
         let Some(analysis) = self.doc.analysis.as_ref() else {
             return Ok(false);
         };
-        self.schedule_retouch_preprocess(
+        let optical = self.resolve_optical_lut_for_recipe_params(
+            &recipe.params,
+            recipe.lens_profile_override.as_deref(),
+        );
+        self.schedule_retouch_preprocess_with_optical(
             &recipe.params,
             internal_preview_canvas(analysis, &recipe.params)?,
+            optical,
         )
     }
 
@@ -652,7 +692,17 @@ impl Session {
         params: &AdjustParams,
         canvas: (u32, u32),
     ) -> Result<bool> {
-        let Some(access) = self.retouch_prepare_access(params, canvas)? else {
+        let optical = self.resolve_optical_lut_for_params(params);
+        self.schedule_retouch_preprocess_with_optical(params, canvas, optical)
+    }
+
+    fn schedule_retouch_preprocess_with_optical(
+        &self,
+        params: &AdjustParams,
+        canvas: (u32, u32),
+        optical: Option<Arc<pm_render_contract::OpticalCorrectionLut>>,
+    ) -> Result<bool> {
+        let Some(access) = self.retouch_prepare_access(params, optical.as_deref(), canvas)? else {
             return Ok(false);
         };
         let analysis = Arc::clone(
@@ -665,20 +715,32 @@ impl Session {
             access,
             analysis,
             params: *params,
+            optical,
             foreground: Arc::clone(&self.warmup.foreground),
         })?;
         Ok(true)
     }
 
     /// Consume the exact background Context, including its lazily prepared ROI families.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(in crate::retouch) fn retouch_feature_context(
         &self,
         params: &AdjustParams,
         canvas: (u32, u32),
     ) -> Result<Context> {
+        let optical = self.resolve_optical_lut_for_params(params);
+        self.retouch_feature_context_with_optical(params, canvas, optical)
+    }
+
+    pub(in crate::retouch) fn retouch_feature_context_with_optical(
+        &self,
+        params: &AdjustParams,
+        canvas: (u32, u32),
+        optical: Option<Arc<pm_render_contract::OpticalCorrectionLut>>,
+    ) -> Result<Context> {
         let started = std::time::Instant::now();
         let analysis = self.doc.analysis.as_ref().context("局部精修模型需要人像蒙版分析")?;
-        if let Some(access) = self.retouch_prepare_access(params, canvas)? {
+        if let Some(access) = self.retouch_prepare_access(params, optical.as_deref(), canvas)? {
             access.checkpoint()?;
             let context = access.cancel.with_current_operation_commit(&access.stamp, || {
                 let epoch = access.epoch.lock().unwrap_or_else(|p| p.into_inner());
@@ -699,7 +761,7 @@ impl Session {
                 return Ok(context);
             }
         }
-        let context = Context::new(Arc::clone(analysis), params, canvas)?;
+        let context = Context::new_with_optical(Arc::clone(analysis), params, canvas, optical)?;
         if std::env::var_os("PM_RETOUCH_CPU_TIMINGS").is_some() {
             eprintln!("[retouch_prepare] phase=context foreground_hit=false wall_ms={:.6}",
                 started.elapsed().as_secs_f64() * 1000.0);
@@ -709,14 +771,26 @@ impl Session {
 
     /// Refresh once per render after lazy Context creation, before feature execution. Region and
     /// different canvas sizes retain their existing path, including regions at origin (0, 0).
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(in crate::retouch) fn bind_retouch_preprocess(
         &mut self,
         view: View,
         params: &AdjustParams,
         canvas: (u32, u32),
     ) -> Result<()> {
+        let optical = self.resolve_optical_lut_for_params(params);
+        self.bind_retouch_preprocess_with_optical(view, params, canvas, optical)
+    }
+
+    pub(in crate::retouch) fn bind_retouch_preprocess_with_optical(
+        &mut self,
+        view: View,
+        params: &AdjustParams,
+        canvas: (u32, u32),
+        optical: Option<Arc<pm_render_contract::OpticalCorrectionLut>>,
+    ) -> Result<()> {
         let access = if matches!(view, View::Preview | View::Comparison) {
-            self.retouch_prepare_access(params, canvas)?
+            self.retouch_prepare_access(params, optical.as_deref(), canvas)?
         } else {
             None
         };
@@ -740,7 +814,7 @@ impl Session {
                     .cache_hub
                     .analysis_component_digest_cached(&context.analysis);
             if context.prepare_geometry != access.scope.geometry || !same_analysis {
-                *context = Context::new(
+                *context = Context::new_with_optical(
                     Arc::clone(
                         self.doc
                             .analysis
@@ -749,6 +823,7 @@ impl Session {
                     ),
                     params,
                     canvas,
+                    optical,
                 )?;
                 cache.roi_masks.clear();
                 cache.skin_masks = [None, None];
@@ -922,6 +997,7 @@ mod tests {
             access: prepared.clone(),
             analysis: Arc::clone(&a),
             params: p,
+            optical: None,
             foreground: Arc::new(AtomicUsize::new(0)),
         })?;
         wait_idle(&cache);
@@ -1133,6 +1209,7 @@ mod tests {
             access: old.clone(),
             analysis: Arc::clone(&a),
             params: p,
+            optical: None,
             foreground: Arc::clone(&foreground),
         })?;
         wait_for(&cache, |s| s.pending.is_none());
@@ -1144,6 +1221,7 @@ mod tests {
                 access: access(&cache, &a, &p, (96, 128), source)?,
                 analysis: Arc::clone(&a),
                 params: p,
+                optical: None,
                 foreground: Arc::clone(&foreground),
             })?;
             assert_eq!(cache.stats().pending_jobs, 1);
@@ -1153,6 +1231,7 @@ mod tests {
             access: newest.clone(),
             analysis: Arc::clone(&a),
             params: p,
+            optical: None,
             foreground: Arc::clone(&foreground),
         })?;
         newest.cancel.cancel();
@@ -1185,6 +1264,7 @@ mod tests {
             access: request.clone(),
             analysis: Arc::clone(&a),
             params: p,
+            optical: None,
             foreground: Arc::new(AtomicUsize::new(0)),
         })?;
         wait_idle(&cache);

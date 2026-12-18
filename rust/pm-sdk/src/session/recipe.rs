@@ -20,6 +20,55 @@ impl Session {
             .map(|(p, _)| PathBuf::from(p))
     }
 
+    /// Resolve the active optical correction LUT for an explicit `(params, lens_override)` pair,
+    /// reusing the cached `active_optical_lut` in O(1) whenever the bake request matches.
+    pub(crate) fn resolve_optical_lut_for_recipe_params(
+        &self,
+        params: &AdjustParams,
+        lens_override: Option<&str>,
+    ) -> Option<Arc<pm_render_contract::OpticalCorrectionLut>> {
+        let req = pm_engine::optical::OpticalBakeRequest::from_adjust_params(
+            params,
+            lens_override.map(str::to_owned),
+        );
+        if req.mode == 0 {
+            return None;
+        }
+        if self.sync.last_optical_lut_sig.is_some()
+            && self.sync.last_optical_request.as_ref() == Some(&req)
+        {
+            return self.sync.active_optical_lut.clone();
+        }
+        let decoded = self.doc.decoded.as_ref()?;
+        let resolved = pm_engine::optical::bake_optical_lut(
+            decoded.optical.as_ref(),
+            [decoded.width, decoded.height],
+            &req,
+        );
+        if resolved.lut.is_identity() {
+            None
+        } else {
+            Some(Arc::new(resolved.lut))
+        }
+    }
+
+    pub(crate) fn resolve_optical_lut_for_params(
+        &self,
+        params: &AdjustParams,
+    ) -> Option<Arc<pm_render_contract::OpticalCorrectionLut>> {
+        let lens_override = self
+            .latest_recipe
+            .as_deref()
+            .and_then(|r| r.lens_profile_override.as_deref())
+            .or_else(|| {
+                self.sync
+                    .last_optical_request
+                    .as_ref()
+                    .and_then(|r| r.lens_override.as_deref())
+            });
+        self.resolve_optical_lut_for_recipe_params(params, lens_override)
+    }
+
     pub(crate) fn prepare_recipe(
         &mut self,
         recipe: &Recipe,
@@ -94,6 +143,54 @@ impl Session {
             self.prune_faceless_retouch(&mut params);
         }
         self.doc.last_crop = Some(params.crop);
+        pm_render_contract::span_timing::measure(
+            "prepare.opticalLut",
+            "backend.prepare",
+            || -> Result<()> {
+                let engine = self.engine.as_deref().context("renderer unavailable")?;
+                if neutral {
+                    if self.sync.last_optical_lut_sig != Some(0) {
+                        engine.set_optical_lut(None)?;
+                        self.sync.last_optical_lut_sig = Some(0);
+                        self.sync.last_optical_request = None;
+                        self.sync.active_optical_lut = None;
+                    }
+                    return Ok(());
+                }
+                let req = pm_engine::optical::OpticalBakeRequest::from_adjust_params(
+                    &params,
+                    recipe.lens_profile_override.clone(),
+                );
+                let unchanged = self.sync.last_optical_lut_sig.is_some()
+                    && self.sync.last_optical_request.as_ref() == Some(&req);
+                if unchanged {
+                    return Ok(());
+                }
+                let decoded = self.doc.decoded.as_ref();
+                let decoded_size = decoded.map_or([1, 1], |d| [d.width, d.height]);
+                let resolved = pm_engine::optical::bake_optical_lut(
+                    decoded.and_then(|d| d.optical.as_ref()),
+                    decoded_size,
+                    &req,
+                );
+                if resolved.lut.is_identity() {
+                    if self.sync.last_optical_lut_sig != Some(0) {
+                        engine.set_optical_lut(None)?;
+                    }
+                    self.sync.last_optical_lut_sig = Some(0);
+                    self.sync.active_optical_lut = None;
+                } else {
+                    let sig = resolved.lut.content_hash();
+                    if self.sync.last_optical_lut_sig != Some(sig) {
+                        engine.set_optical_lut(Some(&resolved.lut))?;
+                    }
+                    self.sync.last_optical_lut_sig = Some(sig);
+                    self.sync.active_optical_lut = Some(Arc::new(resolved.lut));
+                }
+                self.sync.last_optical_request = Some(req);
+                Ok(())
+            },
+        )?;
         let needs_geometry = !neutral && pipeline::geometry_sidecar_required(&params);
         self.cancel.check()?;
         if let Some(analysis) = self.doc.analysis.clone() {

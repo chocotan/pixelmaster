@@ -169,6 +169,7 @@ fn verify_subcell_sampling(
 /// Compute a compact `grid_w x grid_h` relative UV displacement field (`[du, dv]` pairs)
 /// that warps an already-rendered `base_params` preview texture directly into `live_params`
 /// in WebGL2 at 120 FPS without re-running ONNX or transferring full RGBA frames.
+#[cfg(test)]
 pub(crate) fn compute_relative_warp_grid(
     analysis: &PhotoAnalysis,
     base_params: &AdjustParams,
@@ -196,12 +197,34 @@ pub(crate) fn compute_relative_warp_grid_with_support(
     grid_w: u32,
     grid_h: u32,
 ) -> Result<(Vec<f32>, pm_ai::warp::BodySupportReport)> {
+    compute_relative_warp_grid_with_support_and_optical(
+        analysis,
+        base_params,
+        live_params,
+        None,
+        None,
+        grid_w,
+        grid_h,
+    )
+}
+
+pub(crate) fn compute_relative_warp_grid_with_support_and_optical(
+    analysis: &PhotoAnalysis,
+    base_params: &AdjustParams,
+    live_params: &AdjustParams,
+    base_optical: Option<std::sync::Arc<pm_render_contract::OpticalCorrectionLut>>,
+    live_optical: Option<std::sync::Arc<pm_render_contract::OpticalCorrectionLut>>,
+    grid_w: u32,
+    grid_h: u32,
+) -> Result<(Vec<f32>, pm_ai::warp::BodySupportReport)> {
     let (gw, gh) = clamp_grid_dims(grid_w, grid_h);
     // Interactive WebGL2 drag grid only needs drag-field resolution (~9x faster than 768px) and
     // caches `base_field` so repeated slider drag ticks skip rebuilding base completely!
     let drag_edge = (gw.max(gh) as u32).clamp(DRAG_FIELD_EDGE_MIN, DRAG_FIELD_EDGE_MAX);
-    let base = OutputToSourceMapper::with_max_edge(analysis, base_params, drag_edge)?;
-    let live = OutputToSourceMapper::with_max_edge(analysis, live_params, drag_edge)?;
+    let base = OutputToSourceMapper::with_max_edge(analysis, base_params, drag_edge)?
+        .with_optical(base_optical);
+    let live = OutputToSourceMapper::with_max_edge(analysis, live_params, drag_edge)?
+        .with_optical(live_optical);
     let mut out = vec![0.0f32; gw * gh * 2];
     if base.same_transform_as(&live) {
         return Ok((out, live.body_support()));
@@ -220,6 +243,7 @@ pub(crate) fn compute_relative_warp_grid_with_support(
 
 /// Fast relative UV displacement grid reusing the already-cached 768px `DenseWarpBuild`
 /// for both `base_params` and `live_params` (zero redundant warp-field builds).
+#[allow(dead_code)]
 pub(crate) fn compute_relative_warp_grid_cached_768(
     analysis: &PhotoAnalysis,
     base_params: &AdjustParams,
@@ -227,9 +251,27 @@ pub(crate) fn compute_relative_warp_grid_cached_768(
     grid_w: u32,
     grid_h: u32,
 ) -> Result<Vec<f32>> {
+    compute_relative_warp_grid_cached_768_with_optical(
+        analysis,
+        base_params,
+        live_params,
+        None,
+        grid_w,
+        grid_h,
+    )
+}
+
+pub(crate) fn compute_relative_warp_grid_cached_768_with_optical(
+    analysis: &PhotoAnalysis,
+    base_params: &AdjustParams,
+    live_params: &AdjustParams,
+    optical: Option<std::sync::Arc<pm_render_contract::OpticalCorrectionLut>>,
+    grid_w: u32,
+    grid_h: u32,
+) -> Result<Vec<f32>> {
     let (gw, gh) = clamp_grid_dims(grid_w, grid_h);
-    let base = OutputToSourceMapper::new(analysis, base_params)?;
-    let live = OutputToSourceMapper::new(analysis, live_params)?;
+    let base = OutputToSourceMapper::new(analysis, base_params)?.with_optical(optical.clone());
+    let live = OutputToSourceMapper::new(analysis, live_params)?.with_optical(optical);
     let mut out = vec![0.0f32; gw * gh * 2];
     if base.same_transform_as(&live) {
         return Ok(out);

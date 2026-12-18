@@ -22,9 +22,9 @@ pub(in crate::retouch) fn sparse_deltas_from_cached(
         }
     );
     let rois = context.rois(stage);
-    let is_qsf_multi = stage_id == StageId::Qsf && rois.len() > 1;
+    let is_qsf_multi = matches!(stage_id, StageId::Qsf | StageId::HairStrand) && rois.len() > 1;
     let do_feather = stage_id == StageId::Furu
-        || ((normalize_multi_roi || stage_id == StageId::Qsf) && rois.len() > 1);
+        || ((normalize_multi_roi || matches!(stage_id, StageId::Qsf | StageId::HairStrand)) && rois.len() > 1);
     let origin = context.origin;
     let (w, h) = (cache.base.width, cache.base.height);
     let reg_x0 = origin[0];

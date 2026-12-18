@@ -202,7 +202,7 @@ fn eye_size_warp_decoupling_and_multihead_disjoint_batches() {
         StageId::Quzhi,
         StageId::Cw,
         StageId::Mow,
-        StageId::Czw,
+        StageId::Zzw,
         StageId::ToothRepair,
         StageId::HairSmooth,
         StageId::HandVeins,

@@ -42,7 +42,7 @@ fn decoded_original_remains_separately_charged_and_shared_through_close() -> Res
     let source = Arc::new(DecodedImage {
         width: 2, height: 1, pixels_f16: vec![0; 16],
         encoding: pm_render_contract::SourceEncoding::LinearSrgb,
-        as_shot_wb: None, format: "host-accounting".into(), exif: Default::default(),
+        as_shot_wb: None, format: "host-accounting".into(), exif: Default::default(), optical: None,
     });
     state.source_loaded(source.clone());
     let first = state.original_reader(source.clone(), (17, 1))?;

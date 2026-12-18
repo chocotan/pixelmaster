@@ -178,6 +178,7 @@ fn photo_reset_and_close_keep_the_same_host_and_disk_accounts() -> Result<()> {
         as_shot_wb: None,
         format: "shared-original".into(),
         exif: Default::default(),
+        optical: None,
     });
     let first = state.original_reader(source.clone(), (71, 1))?;
     let second = state.original_reader(source.clone(), (71, 2))?;
@@ -228,6 +229,7 @@ fn complete_parent_guard_rejects_each_transaction_and_raw_model_field() -> Resul
         as_shot_wb: None,
         format: "guard".into(),
         exif: Default::default(),
+        optical: None,
     });
     session.doc.path = Some(path);
     session.doc.source_stamp = Some(source.stamp());

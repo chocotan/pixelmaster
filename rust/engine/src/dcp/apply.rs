@@ -500,6 +500,7 @@ impl DcpProfile {
                 as_shot_wb: base.as_shot_wb,
                 format: base.format.clone(),
                 exif: base.exif.clone(),
+                optical: base.optical.clone(),
             };
         }
 
@@ -601,6 +602,7 @@ impl DcpProfile {
             as_shot_wb: base.as_shot_wb,
             format: base.format.clone(),
             exif: base.exif.clone(),
+            optical: base.optical.clone(),
         }
     }
 }

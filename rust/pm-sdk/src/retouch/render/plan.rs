@@ -97,12 +97,17 @@ impl<'a> RenderPlan<'a> {
         let revision = u64::from_le_bytes(provenance.0[..8].try_into().unwrap());
         let l1_p = l1_params(params);
         let mp_flag = u8::from(params.makeup_protect > 0.5);
-        let l1_key_str = l1_cache_key(&l1_p, recipe.dcp_profile_path.as_deref())?;
+        let l1_key_str = l1_cache_key(
+            &l1_p,
+            recipe.dcp_profile_path.as_deref(),
+            recipe.lens_profile_override.as_deref(),
+        )?;
         let non_face_l1_key = format!(
             "{material_scope}:{mp_flag}:{}",
             l1_cache_key(
                 &non_face_l1_params(params),
-                recipe.dcp_profile_path.as_deref()
+                recipe.dcp_profile_path.as_deref(),
+                recipe.lens_profile_override.as_deref(),
             )?
         );
         let halo_pad = HALO
@@ -139,7 +144,12 @@ impl<'a> RenderPlan<'a> {
         let key = format!("{material_scope}:{mp_flag}:{x}:{y}:{width}:{height}:{l1_key_str}");
         let geom_key = format!(
             "{material_scope}:{mp_flag}:{}:{}x{}",
-            geometry_cache_key(&l1_p, revision, recipe.dcp_profile_path.as_deref())?,
+            geometry_cache_key(
+                &l1_p,
+                revision,
+                recipe.dcp_profile_path.as_deref(),
+                recipe.lens_profile_override.as_deref(),
+            )?,
             canvas.0,
             canvas.1,
         );

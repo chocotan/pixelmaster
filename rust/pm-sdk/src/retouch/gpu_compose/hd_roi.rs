@@ -6,7 +6,7 @@ use rayon::prelude::*;
 
 use crate::retouch::dsp;
 use crate::retouch::params::SparseSubParams;
-use crate::retouch::registry::{StageId, COUNT};
+use crate::retouch::registry::{ExecKind, StageId, COUNT};
 use crate::retouch::{Cache, Gpu512Batch, StageData};
 
 /// Reference to a high-resolution ROI delta batch (from `StageData::Gpu512` or `Stage::hd_batch`)
@@ -63,19 +63,33 @@ pub(in crate::retouch) fn high_res_stage_detail<'a>(
         let rh = r[3].saturating_sub(r[1]);
         rw > 0 && rh > 0 && d.edge as u32 > rw.max(rh)
     });
-    let feather_overlap = stage_id == StageId::BodyBlemish && batch.deltas.len() > 1;
+    let normalize_multi_roi = matches!(
+        stage_id.spec().exec,
+        ExecKind::RoiPatch {
+            normalize_multi_roi: true,
+            ..
+        }
+    );
+    let feather_overlap = (normalize_multi_roi || matches!(stage_id, StageId::Qsf | StageId::HairStrand))
+        && batch.deltas.len() > 1;
     has_super_res.then_some(HighResRoiDetail {
         stage_id,
         batch,
         degree: deg,
-        mask_div_080: !matches!(stage_id, StageId::BlemishMultiHead | StageId::Hyq),
+        mask_div_080: !matches!(
+            stage_id,
+            StageId::BlemishMultiHead
+                | StageId::Hyq
+                | StageId::EyelidGen
+                | StageId::ToothRepair
+                | StageId::HairStrand
+        ),
         feather_overlap,
         sub,
     })
 }
 
-/// Extract all active super-resolved ROI delta batches (`Blemish`, `BlemishMultiHead`,
-/// `Quzhi`, `Hyq`, `Qyg`, `BodyBlemish`) in `EXEC_ORDER`.
+/// Extract all active super-resolved ROI delta batches in `EXEC_ORDER`.
 pub(in crate::retouch) fn high_res_roi_details<'a>(
     cache: &'a Cache,
     strengths: &[f32; COUNT],
@@ -89,6 +103,13 @@ pub(in crate::retouch) fn high_res_roi_details<'a>(
         StageId::Hyq,
         StageId::Qyg,
         StageId::BodyBlemish,
+        StageId::HandVeins,
+        StageId::HandNeutral,
+        StageId::EyeHxs,
+        StageId::EyeWhiten,
+        StageId::EyelidGen,
+        StageId::ToothRepair,
+        StageId::HairStrand,
     ] {
         if let Some(detail) = high_res_stage_detail(cache, stage_id, strengths, sub) {
             details.push(detail);
@@ -396,6 +417,18 @@ pub(super) fn prepare_hd_rois<'a>(
                                 1.0
                             }
                         })
+                        .collect();
+                    (
+                        Cow::Borrowed(entry.delta_512.as_ref()),
+                        Cow::Owned(eff_mask),
+                        hd.degree,
+                        false,
+                    )
+                } else if matches!(hd.stage_id, StageId::EyelidGen | StageId::ToothRepair) {
+                    let eff_mask: Vec<f32> = entry
+                        .mask_512
+                        .iter()
+                        .map(|&m| if m > 0.0 { 1.0 } else { 0.0 })
                         .collect();
                     (
                         Cow::Borrowed(entry.delta_512.as_ref()),

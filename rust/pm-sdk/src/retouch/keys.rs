@@ -109,7 +109,7 @@ pub(in crate::retouch) fn feature_upstream_for_view_mode_sub(
                     up.push(quant(sub.sypt_left));
                     up.push(quant(sub.sypt_right));
                 }
-                Some(StageId::Qhq) => {
+                Some(StageId::Qhq | StageId::Qhz) => {
                     up.push(quant(sub.huxu_protect));
                 }
                 Some(StageId::ClothesCoarse) => {

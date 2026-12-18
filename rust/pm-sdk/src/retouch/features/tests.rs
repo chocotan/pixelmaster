@@ -75,8 +75,8 @@ fn unrelated_roi_families_stay_unprepared_and_body_rois_keep_the_same_order() ->
     assert_eq!(actual, expected);
     assert!(c.body_blemish_rois.get().is_some());
     assert!(c.hair_halos.get().is_none());
-    let ptr = c.rois(StageId::BodyBlemish.index()).as_ptr();
-    assert_eq!(ptr, c.rois(StageId::BodyNeutralGray.index()).as_ptr());
+    let bng: Vec<_> = c.rois(StageId::BodyNeutralGray.index()).iter().map(|r| (r.slot, r.rect)).collect();
+    assert_eq!(actual, bng);
     Ok(())
 }
 
@@ -1225,12 +1225,9 @@ fn shared_semantic_stencil_matches_scalar_projection_and_protection_bit_for_bit(
         assert_eq!(hxs_rois[0].mode, MaskMode::EyeSclera);
         assert_eq!(whiten_rois[0].mode, MaskMode::Standard);
 
-        let hxs_w = (hxs_rois[0].rect[2] - hxs_rois[0].rect[0]) as f32;
-        let whiten_w = (whiten_rois[0].rect[2] - whiten_rois[0].rect[0]) as f32;
-        let ratio = hxs_w / whiten_w;
-        assert!(
-            (1.25..=1.35).contains(&ratio),
-            "EyeHxs ROI must match 2.6x eye_radius while EyeWhiten stays 2.0x (ratio={ratio:.3}, hxs={hxs_w}, whiten={whiten_w})"
+        assert_eq!(
+            hxs_rois[0].rect, whiten_rois[0].rect,
+            "EyeHxs ROI must match 2.0x eye_radius aligned with EyeWhiten and EyelidGen"
         );
 
         let roi = hxs_rois[0];

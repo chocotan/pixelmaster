@@ -147,9 +147,23 @@ pub struct SyncEpochGuard {
 impl SyncEpochGuard {
     pub fn recipe_digest(recipe: &Recipe) -> anyhow::Result<[u8; 32]> {
         // Independent render and restore requests deserialize separate, randomly ordered maps.
-        let Recipe { version, params, curves, local_curves, dcp_profile_path } = recipe;
+        let Recipe {
+            version,
+            params,
+            curves,
+            local_curves,
+            dcp_profile_path,
+            lens_profile_override,
+        } = recipe;
         let local: std::collections::BTreeMap<_, _> = local_curves.iter().collect();
-        let bytes = serde_json::to_vec(&(version, params, curves, local, dcp_profile_path))?;
+        let bytes = serde_json::to_vec(&(
+            version,
+            params,
+            curves,
+            local,
+            dcp_profile_path,
+            lens_profile_override,
+        ))?;
         Ok(sha256_bytes(&bytes))
     }
 

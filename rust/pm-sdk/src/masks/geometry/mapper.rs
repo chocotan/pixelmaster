@@ -22,10 +22,12 @@ pub(crate) struct OutputToSourceMapper {
     pub(super) field: Arc<pm_ai::warp::DenseWarpBuild>,
     disp_stats: Arc<CachedFieldDispStats>,
     pub(super) lens: [f32; 3],
+    pub(super) optical: Option<Arc<pm_render_contract::OpticalCorrectionLut>>,
     sw: f32,
     sh: f32,
     crop_identity: bool,
     lens_identity: bool,
+    optical_identity: bool,
     pub(super) dense_identity: bool,
     pub(super) geometry_identity: bool,
     max_disp_norm: [f32; 2],
@@ -108,10 +110,12 @@ impl OutputToSourceMapper {
             field,
             disp_stats,
             lens,
+            optical: None,
             sw,
             sh,
             crop_identity,
             lens_identity,
+            optical_identity: true,
             dense_identity,
             geometry_identity,
             max_disp_norm: [
@@ -119,6 +123,17 @@ impl OutputToSourceMapper {
                 (max_disp_px[1] + BLOCK_BOUND_SOURCE_PAD_PX) / sh.max(1.0),
             ],
         })
+    }
+
+    pub(crate) fn with_optical(
+        mut self,
+        optical: Option<Arc<pm_render_contract::OpticalCorrectionLut>>,
+    ) -> Self {
+        let optical = optical.filter(|lut| lut.has_geometry_warp());
+        self.optical_identity = optical.is_none();
+        self.optical = optical;
+        self.geometry_identity = self.dense_identity && self.lens_identity && self.optical_identity;
+        self
     }
 
     #[inline]
@@ -133,7 +148,7 @@ impl OutputToSourceMapper {
 
     #[inline]
     pub(super) fn is_dense_only(&self) -> bool {
-        self.crop_identity && self.lens_identity
+        self.crop_identity && self.lens_identity && self.optical_identity
     }
 
     #[inline]
@@ -146,9 +161,15 @@ impl OutputToSourceMapper {
     }
 
     pub(super) fn same_transform_as(&self, other: &Self) -> bool {
+        let same_optical = match (&self.optical, &other.optical) {
+            (None, None) => true,
+            (Some(a), Some(b)) => Arc::ptr_eq(a, b) || a.content_hash() == b.content_hash(),
+            _ => false,
+        };
         (self.is_identity() && other.is_identity())
             || (self.crop.affine == other.crop.affine
                 && self.lens == other.lens
+                && same_optical
                 && self.field.field.width == other.field.field.width
                 && self.field.field.height == other.field.field.height
                 && self.field.field.xy == other.field.field.xy)
@@ -173,13 +194,17 @@ impl OutputToSourceMapper {
             .unwrap_or((max_w.max(1), max_h.max(1)))
     }
 
-    /// S1 order: crop boundary -> lens -> pixel-center dense backmap -> source boundary.
+    /// S1 order: crop boundary -> lens -> optical LUT -> pixel-center dense backmap -> source boundary.
     pub(super) fn map_boundary(&self, p: [f32; 2]) -> [f32; 2] {
         let p = pm_render_contract::geometry::lens_backmap(
             p,
             [self.sw, self.sh],
             self.lens_coefficients(),
         );
+        let p = match self.optical.as_deref() {
+            Some(lut) => pm_render_contract::optical_backmap(p, lut),
+            None => p,
+        };
         let (x, y) = eval_dense_inverse_warp(&self.field.field, p[0], p[1]);
         [x, y]
     }
@@ -192,7 +217,7 @@ impl OutputToSourceMapper {
         self.map_boundary(p.map(|v| v as f32)).map(f64::from)
     }
 
-    /// Invert the dense field, then the monotone lens backmap, then crop.
+    /// Invert the dense field, then the monotone optical LUT, then lens backmap, then crop.
     pub(super) fn source_preimages(&self, sx: f32, sy: f32) -> Result<Vec<[f64; 2]>> {
         anyhow::ensure!(
             sx.is_finite() && sy.is_finite(),
@@ -203,8 +228,13 @@ impl OutputToSourceMapper {
         } else {
             invert_dense_warp(&self.field.field, [sx, sy])?
         };
+        let p = p.map(f64::from);
+        let p = match self.optical.as_deref() {
+            Some(lut) => pm_render_contract::optical_inverse_backmap(p, lut),
+            None => p,
+        };
         let p = pm_render_contract::geometry::lens_inverse_backmap(
-            p.map(f64::from),
+            p,
             [self.sw, self.sh],
             self.lens_coefficients(),
         );

@@ -1,5 +1,6 @@
 //! Explicit full-source/full-canvas/render/mip/window domains. No resolution inference.
 use super::{GeometryParams, GeometryTexture};
+pub use super::OpticalLutBinding;
 use crate::export::{SourceDescriptor, SourceWindow};
 use anyhow::{ensure, Result};
 use pm_render_contract::{RenderExtent, SourceEncoding};
@@ -25,8 +26,18 @@ impl<'a> GeometryWindowTexture<'a> {
     }
     pub(super) fn legacy(self) -> GeometryTexture<'a> { GeometryTexture { texture: self.texture, revision: self.revision } }
 }
-pub(super) fn validate_owners(device: &wgpu::Device, warp: Option<GeometryWindowTexture<'_>>, mask: Option<GeometryWindowTexture<'_>>) -> Result<()> {
-    for texture in [warp, mask].into_iter().flatten() { texture.validate_owner(device)?; }
+pub(super) fn validate_owners(
+    device: &wgpu::Device,
+    warp: Option<GeometryWindowTexture<'_>>,
+    mask: Option<GeometryWindowTexture<'_>>,
+    optical_lut: Option<OpticalLutBinding<'_>>,
+) -> Result<()> {
+    for texture in [warp, mask].into_iter().flatten() {
+        texture.validate_owner(device)?;
+    }
+    if let Some(opt) = optical_lut {
+        opt.validate(device)?;
+    }
     Ok(())
 }
 
@@ -78,10 +89,24 @@ impl GeometryWindowDomain {
             window.extent.width as f32, window.extent.height as f32]);
         words
     }
-    pub(super) fn key(&self, descriptor: SourceDescriptor, warp: Option<GeometryTexture<'_>>, mask: Option<GeometryTexture<'_>>) -> u64 {
+    pub(super) fn key(
+        &self,
+        descriptor: SourceDescriptor,
+        warp: Option<GeometryTexture<'_>>,
+        mask: Option<GeometryTexture<'_>>,
+        optical_lut: Option<OpticalLutBinding<'_>>,
+    ) -> u64 {
         let mut hash = std::collections::hash_map::DefaultHasher::new();
-        super::GeometryPass::cache_key(&self.geometry, descriptor.identity.1,
-            self.mip.extent, self.render_extent, warp, mask).hash(&mut hash);
+        super::GeometryPass::cache_key_with_optical(
+            &self.geometry,
+            descriptor.identity.1,
+            self.mip.extent,
+            self.render_extent,
+            warp,
+            mask,
+            optical_lut,
+        )
+        .hash(&mut hash);
         descriptor.identity.hash(&mut hash);
         descriptor.element_type.hash(&mut hash);
         self.render_origin.hash(&mut hash);
@@ -133,18 +158,36 @@ impl SourceWindowBinding<'_> {
         fields.hash(&mut hash);
         hash.finish()
     }
-    pub(super) fn validate_resources(&self, device: &wgpu::Device, warp: Option<GeometryTexture<'_>>, mask: Option<GeometryTexture<'_>>) -> Result<()> {
+    pub(super) fn validate_resources(
+        &self,
+        device: &wgpu::Device,
+        warp: Option<GeometryTexture<'_>>,
+        mask: Option<GeometryTexture<'_>>,
+        optical_lut: Option<OpticalLutBinding<'_>>,
+    ) -> Result<()> {
         ensure!(std::ptr::eq(device, self.device), "S1 source bounds belong to a different device");
-        ensure!(self.geometry_key == self.domain.key(self.descriptor, warp, mask),
-            "S1 stale source bounds: geometry/warp/person-mask revision changed");
+        ensure!(
+            self.geometry_key == self.domain.key(self.descriptor, warp, mask, optical_lut),
+            "S1 stale source bounds: geometry/warp/person-mask/optical-lut revision changed"
+        );
         Ok(())
     }
-    pub(super) fn validate_input(&self, input: &wgpu::Texture, params: &GeometryParams,
-        output: [u32; 2], warp: Option<GeometryTexture<'_>>, mask: Option<GeometryTexture<'_>>) -> Result<()> {
+    pub(super) fn validate_input(
+        &self,
+        input: &wgpu::Texture,
+        params: &GeometryParams,
+        output: [u32; 2],
+        warp: Option<GeometryTexture<'_>>,
+        mask: Option<GeometryTexture<'_>>,
+        optical_lut: Option<OpticalLutBinding<'_>>,
+    ) -> Result<()> {
         self.domain.validate_source(self.descriptor)?;
         ensure!(*params == self.domain.geometry && output == self.domain.render_extent,
             "S1 source-window geometry/render domain mismatch");
-        ensure!(self.geometry_key == self.domain.key(self.descriptor, warp, mask), "S1 stale source-window sidecars");
+        ensure!(
+            self.geometry_key == self.domain.key(self.descriptor, warp, mask, optical_lut),
+            "S1 stale source-window sidecars"
+        );
         let format = match self.descriptor.element_type {
             pm_render_contract::ElementType::F16 => wgpu::TextureFormat::Rgba16Float,
             _ => wgpu::TextureFormat::Rgba32Float,
@@ -201,7 +244,12 @@ impl Drop for Reservation<'_> {
     fn drop(&mut self) { self.pool.reserve_pipeline_assets(self.previous).expect("S1 release only shrinks its own reservation"); }
 }
 
-pub(super) fn sidecar_bytes(warp: Option<GeometryTexture<'_>>, mask: Option<GeometryTexture<'_>>) -> u64 {
+pub(super) fn sidecar_bytes(
+    warp: Option<GeometryTexture<'_>>,
+    mask: Option<GeometryTexture<'_>>,
+    optical_lut: Option<OpticalLutBinding<'_>>,
+) -> u64 {
     warp.map_or(0, |r| u64::from(r.texture.width()) * u64::from(r.texture.height()) * 8)
         + mask.map_or(0, |r| u64::from(r.texture.width()) * u64::from(r.texture.height()) * 4)
+        + optical_lut.map_or(0, |o| o.buffer.size())
 }

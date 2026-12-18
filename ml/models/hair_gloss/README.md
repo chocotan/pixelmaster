@@ -5,11 +5,11 @@
 | 模型标识 | `hair_gloss` |
 | 中文功能 | 头发光泽 |
 | 所属类别 | 头发精修 |
-| 通用训练架构 | `RetouchUNetV2`，4 级下采样；这是自备成对数据的训练配方 |
-| 输入张量 | `[N, 4, 512, 512]` `float32`，RGB + mask 范围 `[0,1]` |
-| 输出张量 | `[N, 3, 512, 512]` `float32` 原始 RGB 端点；展示前裁到 `[0,1]` |
-| ONNX 张量名 | `rgb_mask` → `rgb` |
-| 掩码语义 | `hair_seg`，定义见 [公共训练说明](../../README.md#成对数据与掩码约定) |
+| 通用训练架构 | `HairGlossUNetV3`，6 级下采样（512→8 全局感受野）单通道无色差残差网络；这是自备成对数据的训练配方 |
+| 输入张量 | `[N, 4, H, W]` `float32`，RGB + mask 范围 `[0,1]`；原生训练尺寸 `512×512`，动态尺寸须满足 `spatial_multiple = 64` |
+| 输出张量 | `[N, 3, H, W]` `float32` 原始 RGB 端点；输出端 `mask == 0` 严格直通，展示前裁到 `[0,1]` |
+| ONNX 张量名 | `rgb_mask` → `rgb`（INT8 部署候选约 `9.09 MB`） |
+| 掩码与合成语义 | 输入掩码 `hair_seg`，运行时混合策略 `MaskSupportOnly`，定义见 [公共训练说明](../../README.md#成对数据与掩码约定) |
 
 ## 1. 公共数据、官方获取方式与存放位置
 
@@ -31,10 +31,11 @@ python3 ml/scripts/download_datasets.py --list
 
 ## 2. 预处理：裁剪、背景与输入标签
 
-- **ROI 约定 `hair_head`**：完整头发与头部方形裁剪，参考头部框扩展 1.45 倍、中心上移框高的 5%。输入、目标与掩码必须使用同一个裁剪变换，再同步缩放到 `512×512`。
-- **背景策略**：保留自然 RGB 背景。四通道网络读取完整 RGB 上下文，只在输出端对掩码为 0 的像素硬直通；训练入口不负责检测、分割或生成目标。
-- **样本选择**：涵盖黑发、深棕、浅棕等多种发色以学习自然高光带分布。
-- **掩码约束**：必须提供同名、同尺寸掩码；目标在掩码等于 0 的像素必须与输入逐像素一致。
+- **ROI 约定（非正方形完整头发 `hair_gloss_rois()`）**：基于人物头发语义边界框四边外扩 `0.20 × bw`（形变激活时 `0.25 × bw`），若长宽比超过 `2.0` 则对称扩展短边将长宽比夹紧至 `<= 2.0`；每人保持单个完整头发 ROI，避免压缩长发或截断头顶高光环。训练与推理使用一致裁剪，缩放到全视野 `512×512`（`crop = 512`，不做局部随机裁切，以保留 6 级下采样所需的全局发冠上下文）；动态尺寸推理时宽高须为 `64` 的整数倍（`spatial_multiple = 64`）。
+- **网络与无色差残差**：现役部署架构为 6 级下采样（512→256→128→64→32→16→8 + `MultiScaleBottleneck`）的 `HairGlossUNetV3`（[train_hair_gloss_v3.py](../../train/train_hair_gloss_v3.py)）。主干内部将 RGB 与 mask 映射至 `[-1, 1]`，末端精修块拼接原始 `[rgb, mask]` 跳接并预测 **1 通道无色差（achromatic）亮度残差**，在保留单根发丝微纹理的同时杜绝色偏；输出端对 `mask == 0` 像素执行 `torch.where(mask > 0, pred, rgb)` 硬直通。
+- **合成策略 `MaskSupportOnly`**：运行时合成端仅把掩码当作支持域门控，不再将软掩码二次乘到预测残差上，防止高光带幅值衰减。
+- **样本选择**：涵盖黑发、深棕、浅棕、长发与短发等多种发色和发型，覆盖完整头顶高光环与垂发质感；保留少量零掩码/无变化负样本以约束保护区零泄漏。
+- **掩码约束**：必须提供同名、同尺寸 `hair_seg` 掩码；目标在掩码等于 0 的像素必须与输入逐像素一致。
 
 公开配方从已经对齐的用户自备 PNG 开始。人工检查 ROI、左右方向、色彩空间与边界后再训练；同一原图、同一人物或其派生裁剪应按来源分组划分，不能跨训练/验证集。
 
@@ -60,24 +61,23 @@ python3 ml/scripts/build_pair_manifest.py \
 
 ## 4. 训练目录、导出与验收
 
-从项目根目录切入 `ml/` 后训练；通用训练器要求支持 BF16 的 CUDA 环境：
+从项目根目录运行 `train_hair_gloss_v3.py`（要求支持 BF16 的 CUDA 环境）：
 
 ```bash
-cd ml
-CUDA_VISIBLE_DEVICES=0 python3 train/train_retouch_v2.py \
-  --feature hair_gloss --run-name hair_gloss-v1 \
-  --sources data/models/hair_gloss/pairs/v1-custom:1.0 \
-  --in-ch 4 --base 32 --stages 4 --native-size 512 --crop 384 --mask-kind hair_seg --epochs 28 --steps-per-epoch 200 --batch 16 --lr 3e-4 --act-thr-u8 2.5
+CUDA_VISIBLE_DEVICES=0 python3 ml/train/train_hair_gloss_v3.py \
+  --run-id hair_gloss-v3-custom \
+  --data ml/data/models/hair_gloss/pairs/v1-custom \
+  --base 32 --epochs 32 --steps-per-epoch 350 --batch 10 --lr 3.5e-4
 ```
 
-网络使用 SE 注意力、多尺度瓶颈和 EMA；损失包含活跃像素加权 L1、残差方向/幅度、梯度与未修改区域约束。预处理与超参数应针对自己的数据验证，本配方不声明可复现任何既有权重。
+`HairGlossUNetV3` 使用 6 级 `ResSEBlock`、8×8 `MultiScaleBottleneck`、单通道无色差残差精修头与 EMA；损失联合高光加权活跃 L1、每图活跃幅值匹配、方向余弦与多尺度（1×/2×/4×）梯度锐度损失（不使用会截断连续高光带的稀疏瑕疵门控）。预处理与超参数应针对自己的数据验证，本配方不声明可复现任何既有权重。
 
 本地输出：
 
-- `ml/runs/retouch_v2/hair_gloss-v1/ckpt/best.pt`：验证复合分数最优的 EMA 参数。
-- `ml/runs/retouch_v2/hair_gloss-v1/hair_gloss.onnx` 与 `.onnx.export.json`：导出及数值校验报告。
-- `ml/runs/retouch_v2/hair_gloss-v1/evaluation.json`、`eval_contact.jpg`：验证指标与五列对比图。
-- 需要本地复制时再加 `--publish`，输出到 `ml/exports/retouch/hair_gloss.onnx`；该开关不会上传文件，也不代表质量验收通过。
+- `ml/runs/hair_gloss/<run_id>/ckpt/best.pt`：验证复合分数最优的 EMA 参数。
+- `ml/runs/hair_gloss/<run_id>/hair_gloss.onnx` 与 `hair_gloss.onnx.export.json`：导出及数值校验报告（记录 `spatial_multiple = 64`、动态尺寸校验与零掩码直通检查）。
+- `ml/runs/hair_gloss/<run_id>/evaluation.json` 与两张对比长图（效果对照与注明放大倍数的像素差图）。
+- 检查通过后另行复制到 `ml/exports/retouch/hair_gloss.onnx`；训练脚本不会覆盖既有导出候选。
 
 每次训练使用新的 `--run-name`，避免覆盖本地实验。导出会检查 ONNX 结构、两组动态尺寸、有限数值以及与 PyTorch 的最大误差 `≤ 1e-4`；四通道还检查全零掩码的逐像素直通。验证报告包含方向余弦、残差幅度比、活跃像素 MAE、无需修改样本误差与掩码零区误差。
 

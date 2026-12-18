@@ -78,7 +78,9 @@ impl Session {
 
     pub fn mask_projection(&self, params: &AdjustParams) -> Result<MaskProjection> {
         let (w, h) = self.doc.source_dimensions()?;
-        let mapper = OutputToSourceMapper::for_source(self.doc.analysis.as_deref(), params, w, h)?;
+        let optical = self.resolve_optical_lut_for_params(params);
+        let mapper = OutputToSourceMapper::for_source(self.doc.analysis.as_deref(), params, w, h)?
+            .with_optical(optical);
         let liquify = &self.tools.liquify;
         let manual = liquify.is_active().then(|| {
             let (width, height) = liquify.field_dimensions();
@@ -132,7 +134,9 @@ impl Session {
         let analysis = self.doc.analysis.as_deref();
         ensure!(!doc.requires_semantics() || analysis.and_then(semantic_bank).is_some(),
             "semantic custom mask requires the current analysis bank");
-        let mapper = OutputToSourceMapper::for_source(analysis, params, decoded.width, decoded.height)?;
+        let optical = self.resolve_optical_lut_for_params(params);
+        let mapper = OutputToSourceMapper::for_source(analysis, params, decoded.width, decoded.height)?
+            .with_optical(optical);
         // A read-only diagnostic must still correspond to the currently applied document.
         let applied = *self.doc.custom_masks_digest.lock().unwrap_or_else(|p| p.into_inner());
         let digest = |crop: Option<&pm_engine::crop::CropSettings>| -> Result<_> {
@@ -182,9 +186,11 @@ impl Session {
         ensure!(sw > 0 && sh > 0 && sw.checked_mul(sh).and_then(|n| n.checked_mul(8)) == Some(decoded.pixels_f16.len()),
             "custom mask source pixels unavailable");
         ensure!((0.0..=1.0).contains(&nx) && (0.0..=1.0).contains(&ny), "sample outside image");
+        let optical = self.resolve_optical_lut_for_params(params);
         let mapper = OutputToSourceMapper::for_source(
             self.doc.analysis.as_deref(), params, decoded.width, decoded.height,
-        )?;
+        )?
+        .with_optical(optical);
         let (su, sv) = mapper.map_display_norm(nx as f32, ny as f32, Some(&self.tools.liquify))
             .context("sample outside valid source")?;
         let (pw, ph) = proxy_size(decoded.width, decoded.height);

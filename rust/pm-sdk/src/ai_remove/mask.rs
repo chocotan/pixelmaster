@@ -276,9 +276,22 @@ impl AiRemoveRuntime {
 
 /// Derive a subject protection mask from cached body-parsing semantics in
 /// `PhotoAnalysis::local_tone_bank`, projected into the current cropped/transformed output space.
+#[allow(dead_code)]
 pub(crate) fn build_subject_protect_mask(
     analysis: Option<&PhotoAnalysis>,
     params: Option<&pm_engine::AdjustParams>,
+    w: u32,
+    h: u32,
+    mode: SubjectProtectMode,
+    outer_edge_optimize: bool,
+) -> Option<GrayImage> {
+    build_subject_protect_mask_with_optical(analysis, params, None, w, h, mode, outer_edge_optimize)
+}
+
+pub(crate) fn build_subject_protect_mask_with_optical(
+    analysis: Option<&PhotoAnalysis>,
+    params: Option<&pm_engine::AdjustParams>,
+    optical: Option<std::sync::Arc<pm_render_contract::OpticalCorrectionLut>>,
     w: u32,
     h: u32,
     mode: SubjectProtectMode,
@@ -320,9 +333,11 @@ pub(crate) fn build_subject_protect_mask(
         return None;
     }
 
-    let mut mask = if let Some(mapper) =
-        params.and_then(|p| crate::masks::OutputToSourceMapper::new(analysis, p).ok())
-    {
+    let mut mask = if let Some(mapper) = params.and_then(|p| {
+        crate::masks::OutputToSourceMapper::new(analysis, p)
+            .ok()
+            .map(|m| m.with_optical(optical))
+    }) {
         let mut projected = GrayImage::new(w, h);
         let mut any_proj = false;
         let (pw_f, ph_f) = (pw as f32, ph as f32);

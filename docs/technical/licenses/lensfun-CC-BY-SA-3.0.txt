@@ -1,0 +1,19 @@
+Lensfun Camera & Lens Calibration Database License Notice
+=========================================================
+
+PixelMaster Studio uses the Lensfun open-source camera and lens calibration
+database (via the pure-Rust `lensfun` crate, LGPL-3.0-or-later, and optional
+external Lensfun XML directories).
+
+Database Upstream: https://github.com/lensfun/lensfun
+Database License:  Creative Commons Attribution-ShareAlike 3.0 Unported (CC-BY-SA 3.0)
+                   https://creativecommons.org/licenses/by-sa/3.0/
+
+Pure-Rust Port:    https://github.com/vdavid/lensfun-rs (LGPL-3.0-or-later)
+                   Copyright (C) 2007-2024 Andrew Zabolotny and Lensfun contributors
+                   Copyright (C) 2026 David Veszelovszki
+
+The Lensfun database is a collective work of the Lensfun community.
+PixelMaster Studio reads the unmodified calibration data without altering the
+database; any modifications to Lensfun XML database files must be shared under
+CC-BY-SA 3.0.

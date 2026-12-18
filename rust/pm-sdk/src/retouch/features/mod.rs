@@ -59,6 +59,8 @@ pub(in crate::retouch) enum MaskMode {
     EyeSclera,
     EyelidCrease,
     BodySkinFillInkHoles,
+    FaceSkinNoMakeupProtect,
+    MakeupRemoval,
 }
 
 impl MaskMode {
@@ -76,6 +78,8 @@ impl MaskMode {
             Self::EyeSclera => (7, 1),
             Self::EyelidCrease => (9, 1),
             Self::BodySkinFillInkHoles => (10, 1),
+            Self::FaceSkinNoMakeupProtect => (12, 0),
+            Self::MakeupRemoval => (13, 0),
         }
     }
 }
@@ -122,26 +126,35 @@ pub(crate) struct Context {
     warp_active: bool,
     heads: Vec<Roi>,
     blemish_heads: std::sync::OnceLock<Vec<Roi>>,
+    plump_heads: std::sync::OnceLock<Vec<Roi>>,
+    makeup_removal_heads: std::sync::OnceLock<Vec<Roi>>,
     wrinkle_heads: std::sync::OnceLock<Vec<Roi>>,
     eye_face_heads: std::sync::OnceLock<Vec<Roi>>,
     sypt_heads: std::sync::OnceLock<Vec<Roi>>,
     quzhi_heads: std::sync::OnceLock<Vec<Roi>>,
     lip_heads: std::sync::OnceLock<Vec<Roi>>,
     teeth_heads: std::sync::OnceLock<Vec<Roi>>,
+    mouth_teeth_rois: std::sync::OnceLock<Vec<Roi>>,
     full_heads: Vec<Roi>,
     neck_heads: std::sync::OnceLock<Vec<Roi>>,
     sxb_heads: std::sync::OnceLock<Vec<Roi>>,
     clavicles: std::sync::OnceLock<Vec<Roi>>,
     bodies: Vec<Roi>,
     body_blemish_rois: std::sync::OnceLock<Vec<Roi>>,
+    body_medium_tile_rois: std::sync::OnceLock<Vec<Roi>>,
     tattoo_bodies: std::sync::OnceLock<Vec<Roi>>,
     upper_bodies: std::sync::OnceLock<Vec<Roi>>,
     hands: std::sync::OnceLock<Vec<Roi>>,
+    #[allow(dead_code)]
+    foot_rois: std::sync::OnceLock<Vec<Roi>>,
+    #[allow(dead_code)]
+    stretch_mark_rois: std::sync::OnceLock<Vec<Roi>>,
     eyes: Vec<Roi>,
     undereye_rois: std::sync::OnceLock<Vec<Roi>>,
     eyelid_eyes: std::sync::OnceLock<Vec<Roi>>,
     eye_hxs_rois: std::sync::OnceLock<Vec<Roi>>,
     hairs: Vec<Roi>,
+    hair_gloss_rois: std::sync::OnceLock<Vec<Roi>>,
     hair_parts: std::sync::OnceLock<Vec<Roi>>,
     hair_halos: std::sync::OnceLock<(Vec<Roi>, Vec<Roi>)>,
     raw_bounds: [[[usize; 4]; 4]; 4],
@@ -158,10 +171,20 @@ pub(super) struct PrebuiltSkinMasks {
     masks: [Option<Pixels>; 2],
 }
 impl Context {
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(super) fn new(
         analysis: Arc<PhotoAnalysis>,
         p: &AdjustParams,
         canvas: (u32, u32),
+    ) -> Result<Self> {
+        Self::new_with_optical(analysis, p, canvas, None)
+    }
+
+    pub(super) fn new_with_optical(
+        analysis: Arc<PhotoAnalysis>,
+        p: &AdjustParams,
+        canvas: (u32, u32),
+        optical: Option<Arc<pm_render_contract::OpticalCorrectionLut>>,
     ) -> Result<Self> {
         validate_feature_geometry(p)?;
         let expected = analysis.proxy_width as usize * analysis.proxy_height as usize * 68;
@@ -186,9 +209,12 @@ impl Context {
         } else {
             Vec::new()
         };
-        let warp_active = shape_warp_active(p);
-        let geometry = crate::masks::OutputToSourceMapper::new(&analysis, p)?;
-        let prepare_geometry = preprocess::geometry_digest(&analysis, p)?;
+        let optical_warp_active = optical.as_ref().is_some_and(|l| l.has_geometry_warp());
+        let warp_active = shape_warp_active(p) || optical_warp_active;
+        let geometry =
+            crate::masks::OutputToSourceMapper::new(&analysis, p)?.with_optical(optical.clone());
+        let prepare_geometry =
+            preprocess::geometry_digest_with_optical(&analysis, p, optical.as_deref())?;
         let mut context = Self {
             analysis,
             crop,
@@ -203,26 +229,33 @@ impl Context {
             warp_active,
             heads: vec![],
             blemish_heads: std::sync::OnceLock::new(),
+            plump_heads: std::sync::OnceLock::new(),
+            makeup_removal_heads: std::sync::OnceLock::new(),
             wrinkle_heads: std::sync::OnceLock::new(),
             eye_face_heads: std::sync::OnceLock::new(),
             sypt_heads: std::sync::OnceLock::new(),
             quzhi_heads: std::sync::OnceLock::new(),
             lip_heads: std::sync::OnceLock::new(),
             teeth_heads: std::sync::OnceLock::new(),
+            mouth_teeth_rois: std::sync::OnceLock::new(),
             full_heads: vec![],
             neck_heads: std::sync::OnceLock::new(),
             sxb_heads: std::sync::OnceLock::new(),
             clavicles: std::sync::OnceLock::new(),
             bodies: vec![],
             body_blemish_rois: std::sync::OnceLock::new(),
+            body_medium_tile_rois: std::sync::OnceLock::new(),
             tattoo_bodies: std::sync::OnceLock::new(),
             upper_bodies: std::sync::OnceLock::new(),
             hands: std::sync::OnceLock::new(),
+            foot_rois: std::sync::OnceLock::new(),
+            stretch_mark_rois: std::sync::OnceLock::new(),
             eyes: vec![],
             undereye_rois: std::sync::OnceLock::new(),
             eyelid_eyes: std::sync::OnceLock::new(),
             eye_hxs_rois: std::sync::OnceLock::new(),
             hairs: vec![],
+            hair_gloss_rois: std::sync::OnceLock::new(),
             hair_parts: std::sync::OnceLock::new(),
             hair_halos: std::sync::OnceLock::new(),
             raw_bounds: [[[0; 4]; 4]; 4],

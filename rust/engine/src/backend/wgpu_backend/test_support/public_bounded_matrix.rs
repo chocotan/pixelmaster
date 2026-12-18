@@ -15,7 +15,7 @@ fn source_at(path:&Path)->Result<DecodedImage>{
     })};
     Ok(DecodedImage {width:m["extent"][0].as_u64().context("width")?as u32,height:m["extent"][1].as_u64().context("height")?as u32,
         pixels_f16:fs::read(path.join("source.f16"))?,encoding:serde_json::from_value(m["encoding"].clone())?,as_shot_wb:wb,
-        exif:crate::ExifInfo {exposure_bias:m["exposureBias"].as_f64().context("source exposure")?as f32,..Default::default()},format:m["format"].as_str().unwrap().into()})
+        exif:crate::ExifInfo {exposure_bias:m["exposureBias"].as_f64().context("source exposure")?as f32,..Default::default()},format:m["format"].as_str().unwrap().into(),optical:None})
 }
 fn setup(gpu:&WgpuBackend,name:&str)->Result<AdjustParams>{
     if let Some(name)=name.strip_prefix("native35-") {

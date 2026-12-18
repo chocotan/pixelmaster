@@ -157,6 +157,7 @@ mod tests {
             format: "JPEG".into(),
             exif: pm_engine::decode::ExifInfo::default(),
             as_shot_wb: None,
+            optical: None,
         })
     }
 
@@ -260,6 +261,9 @@ pub(crate) struct RendererSyncState {
     pub body_support_sig: Vec<f32>,
     pub gpu_warp_deferred: bool,
     pub geometry_body_support: Option<pm_ai::warp::BodySupportReport>,
+    pub last_optical_lut_sig: Option<u64>,
+    pub last_optical_request: Option<pm_engine::optical::OpticalBakeRequest>,
+    pub active_optical_lut: Option<Arc<pm_render_contract::OpticalCorrectionLut>>,
     pub last_curves_sig: String,
     pub last_global_curves: Option<crate::types::CurveBank>,
     pub last_local_curves: HashMap<u8, crate::types::CurveBank>,
@@ -282,6 +286,9 @@ impl Default for RendererSyncState {
             body_support_sig: Vec::new(),
             gpu_warp_deferred: false,
             geometry_body_support: None,
+            last_optical_lut_sig: None,
+            last_optical_request: None,
+            active_optical_lut: None,
             last_curves_sig: String::new(),
             last_global_curves: None,
             last_local_curves: HashMap::new(),
@@ -305,6 +312,9 @@ impl RendererSyncState {
         self.body_support_sig.clear();
         self.gpu_warp_deferred = false;
         self.geometry_body_support = None;
+        self.last_optical_lut_sig = None;
+        self.last_optical_request = None;
+        self.active_optical_lut = None;
         self.last_curves_sig.clear();
         self.last_global_curves = None;
         self.last_local_curves.clear();

@@ -167,9 +167,10 @@ impl TypedRenderCommand for PreviewCommand {
                 let started = Instant::now();
                 let f = self.frame.as_mut().unwrap();
                 if !self.base_hit && !self.options.neutral_compare {
-                    overlays::apply_frame_overlays(&mut f.rgba, f.width, f.height, 0, 0,
+                    overlays::apply_frame_overlays_with_optical(&mut f.rgba, f.width, f.height, 0, 0,
                         self.full_extent.0, self.full_extent.1, self.full_extent.0, self.full_extent.1,
-                        session.doc.analysis.as_deref(), self.params.as_ref().unwrap())?;
+                        session.doc.analysis.as_deref(), self.params.as_ref().unwrap(),
+                        session.sync.active_optical_lut.clone())?;
                 }
                 if !self.base_hit {
                     if let Some(key) = self.cache_key.take() {

@@ -4,13 +4,71 @@ use egui::{Id, Ui};
 use pm_engine::{dcp, project::PhotoEntry};
 use pm_sdk::LoadedPhotoInfo;
 use rfd::FileDialog;
-use std::{path::Path, sync::Arc};
+use std::{
+    collections::HashMap,
+    path::Path,
+    sync::{Arc, Mutex, OnceLock},
+};
 
 #[derive(Clone)]
 enum Scan {
     Running,
     Ready(Arc<[dcp::DcpProfileInfo]>),
     Error(String),
+}
+
+#[derive(Clone)]
+enum OpenSourceScan {
+    Running,
+    Ready(Arc<[dcp::DcpProfileInfo]>),
+}
+
+fn default_dcp_cache() -> &'static Mutex<HashMap<(String, String), OpenSourceScan>> {
+    static CACHE: OnceLock<Mutex<HashMap<(String, String), OpenSourceScan>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn poll_open_source_profiles(ui: &Ui, info: &LoadedPhotoInfo) -> Option<Arc<[dcp::DcpProfileInfo]>> {
+    let make = info.camera_make.trim();
+    let model = info.camera_model.trim();
+    if model.is_empty() {
+        return None;
+    }
+    let key = (make.to_owned(), model.to_owned());
+    let mut guard = default_dcp_cache()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    match guard.get(&key) {
+        Some(OpenSourceScan::Ready(profiles)) => return Some(Arc::clone(profiles)),
+        Some(OpenSourceScan::Running) => return None,
+        None => {
+            guard.insert(key.clone(), OpenSourceScan::Running);
+        }
+    }
+    drop(guard);
+
+    let ctx = ui.ctx().clone();
+    let make_owned = key.0.clone();
+    let model_owned = key.1.clone();
+    let worker = std::thread::Builder::new()
+        .name("pm-dcp-default".into())
+        .spawn(move || {
+            let mut profiles = dcp::scan_default_dcp_profiles(&make_owned, &model_owned);
+            profiles.retain(|p| p.matched);
+            let ready: Arc<[dcp::DcpProfileInfo]> = profiles.into();
+            default_dcp_cache()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert((make_owned, model_owned), OpenSourceScan::Ready(ready));
+            ctx.request_repaint();
+        });
+    if worker.is_err() {
+        default_dcp_cache()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(key, OpenSourceScan::Ready(Arc::from([])));
+    }
+    None
 }
 
 fn scan(ui: &Ui, id: Id, info: &LoadedPhotoInfo) {
@@ -75,12 +133,34 @@ pub(super) fn picker(
 ) -> bool {
     let scan_id = Id::new(("dcp-scan", &info.camera_make, &info.camera_model));
     let catalog = ui.data(|d| d.get_temp::<Scan>(scan_id));
+    let open_source = if catalog.is_none() {
+        poll_open_source_profiles(ui, info)
+    } else {
+        let key = (
+            info.camera_make.trim().to_owned(),
+            info.camera_model.trim().to_owned(),
+        );
+        default_dcp_cache()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&key)
+            .and_then(|state| match state {
+                OpenSourceScan::Ready(profiles) => Some(Arc::clone(profiles)),
+                OpenSourceScan::Running => None,
+            })
+    };
     let current = photo.dcp_profile_path();
     let error_id = ui.make_persistent_id(("dcp-error", current));
     let preset = photo.params.profile_id as usize;
     let selected = current
-        .and_then(|path| Path::new(path).file_name()?.to_str())
-        .unwrap_or_else(|| presets.get(preset).copied().unwrap_or_default());
+        .and_then(|path| {
+            open_source
+                .as_ref()
+                .and_then(|list| list.iter().find(|p| p.path == path))
+                .map(|p| format!("{} · 开源", p.name))
+                .or_else(|| Path::new(path).file_name()?.to_str().map(str::to_owned))
+        })
+        .unwrap_or_else(|| presets.get(preset).copied().unwrap_or_default().to_owned());
     let mut builtin = None;
     let mut file = None;
     let menu = egui::ComboBox::from_id_salt("raw-profile")
@@ -105,6 +185,30 @@ pub(super) fn picker(
                     } else {
                         format!("{} · 机型未确认", p.name)
                     };
+                    if ui
+                        .selectable_label(current == Some(p.path.as_str()), label)
+                        .on_hover_text(&p.path)
+                        .clicked()
+                    {
+                        file = Some(Path::new(&p.path).to_owned());
+                    }
+                }
+            }
+            if let Some(open_profiles) = &open_source {
+                let manual = match &catalog {
+                    Some(Scan::Ready(profiles)) => Some(profiles.as_ref()),
+                    _ => None,
+                };
+                let mut shown_sep = false;
+                for p in open_profiles.iter() {
+                    if manual.is_some_and(|list| list.iter().any(|m| m.path == p.path)) {
+                        continue;
+                    }
+                    if !shown_sep {
+                        ui.separator();
+                        shown_sep = true;
+                    }
+                    let label = format!("{} · 开源", p.name);
                     if ui
                         .selectable_label(current == Some(p.path.as_str()), label)
                         .on_hover_text(&p.path)
@@ -179,7 +283,12 @@ pub(super) fn picker(
         Some(Scan::Error(error)) => {
             ui.colored_label(ui.visuals().warn_fg_color, error);
         }
-        _ => (),
+        None => {
+            if let Some(open_profiles) = open_source.as_ref().filter(|p| !p.is_empty()) {
+                ui.weak(format!("推荐开源 DCP：{} 个", open_profiles.len()));
+            }
+        }
+        Some(Scan::Running) => (),
     }
     false
 }

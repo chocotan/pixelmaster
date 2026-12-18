@@ -150,6 +150,7 @@ fn synthetic(width: u32, height: u32, encoding: SourceEncoding) -> DecodedImage 
         as_shot_wb: None,
         format: "synthetic".into(),
         exif: ExifInfo::default(),
+        optical: None,
     }
 }
 

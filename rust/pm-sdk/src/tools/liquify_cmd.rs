@@ -42,6 +42,7 @@ enum LiquifyCmd {
     Status,
 }
 
+#[cfg(test)]
 pub(super) fn project_liquify_freeze_mask(
     analysis: &pm_ai::analyzer::PhotoAnalysis,
     params: &AdjustParams,
@@ -50,11 +51,23 @@ pub(super) fn project_liquify_freeze_mask(
     mw: u32,
     mh: u32,
 ) -> Result<(u32, u32, Vec<u8>)> {
+    project_liquify_freeze_mask_with_optical(analysis, params, liquify, mask, mw, mh, None)
+}
+
+pub(super) fn project_liquify_freeze_mask_with_optical(
+    analysis: &pm_ai::analyzer::PhotoAnalysis,
+    params: &AdjustParams,
+    liquify: &liquify::LiquifyState,
+    mask: &[u8],
+    mw: u32,
+    mh: u32,
+    optical: Option<std::sync::Arc<pm_render_contract::OpticalCorrectionLut>>,
+) -> Result<(u32, u32, Vec<u8>)> {
     anyhow::ensure!(
         mw > 0 && mh > 0 && mask.len() == mw as usize * mh as usize,
         "invalid liquify analysis mask"
     );
-    let mapper = masks::OutputToSourceMapper::new(analysis, params)?;
+    let mapper = masks::OutputToSourceMapper::new(analysis, params)?.with_optical(optical);
     let max_edge = analysis
         .source_width
         .max(analysis.source_height)
@@ -231,8 +244,16 @@ impl Session {
         let Some((mw, mh, mask)) = build_mask(analysis) else {
             return Ok(false);
         };
-        let (width, height, projected) =
-            project_liquify_freeze_mask(analysis, params, &self.tools.liquify, &mask, mw, mh)?;
+        let optical = self.resolve_optical_lut_for_params(params);
+        let (width, height, projected) = project_liquify_freeze_mask_with_optical(
+            analysis,
+            params,
+            &self.tools.liquify,
+            &mask,
+            mw,
+            mh,
+            optical,
+        )?;
         // A crop can exclude the entire detected subject. Do not push an empty freeze step.
         if !projected.iter().any(|&alpha| alpha > FREEZE_ALPHA_MIN_ACTIVE) {
             return Ok(false);

@@ -6,6 +6,7 @@ mod custom_document;
 mod engine;
 mod local_color;
 mod masks;
+pub(crate) mod optical_lut;
 mod person_mask;
 pub(crate) mod portrait;
 mod portrait_pose;
@@ -34,6 +35,7 @@ pub(crate) struct SidecarStore {
     custom: Option<CustomProducer>,
     color: local_color::ColorStore,
     warp: warp_runtime::WarpRuntime,
+    optical: optical_lut::OpticalLutSlot,
     repair: repair::RepairStore,
 }
 impl Default for SidecarStore {
@@ -48,6 +50,7 @@ impl Default for SidecarStore {
             custom: None,
             color: local_color::ColorStore::default(),
             warp: warp_runtime::WarpRuntime::default(),
+            optical: optical_lut::OpticalLutSlot::default(),
             repair: repair::RepairStore::default(),
         }
     }
@@ -61,11 +64,13 @@ impl SidecarStore {
             + self.portrait.bytes()
             + self.custom.as_ref().map_or(0, CustomProducer::bytes)
             + self.color.bytes()
+            + self.optical.bytes()
             + self.repair.bytes()
     }
     pub fn reset(&mut self, source: (u64, u64), pool: &mut TexturePool) -> Result<()> {
         self.trim(pool)?;
         self.warp.slot.reset(source.0, pool)?;
+        self.optical.reset();
         self.source = Some(source);
         self.revision = 0;
         self.ai = MaskSlot::fallback();
@@ -81,6 +86,7 @@ impl SidecarStore {
         self.person.trim(pool);
         self.portrait.trim();
         self.warp.slot.trim(pool);
+        self.optical.trim();
         self.color.trim();
         self.repair.gpu = None;
         self.ai.gpu = None;

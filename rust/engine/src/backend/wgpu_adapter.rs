@@ -152,6 +152,12 @@ impl RenderBackend for WgpuBackend {
     fn set_warp_field(&self, w: u32, h: u32, xy: &[f32]) -> Result<()> {
         self.publish_warp(w, h, xy)
     }
+    fn set_optical_lut(
+        &self,
+        lut: Option<&pm_render_contract::OpticalCorrectionLut>,
+    ) -> Result<()> {
+        WgpuBackend::set_optical_lut(self, lut)
+    }
     fn set_curve_points(&self, c: u8, points: &[(f32, f32)]) -> Result<()> {
         self.publish_curve(c, points)
     }

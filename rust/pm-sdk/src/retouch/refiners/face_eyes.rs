@@ -194,12 +194,9 @@ impl DeltaRefiner for EyelidCreaseRefiner {
                     delta_512[p + 2] = 0.0;
                     continue;
                 }
-                let in_lum = luma(ctx.input_px[p], ctx.input_px[p + 1], ctx.input_px[p + 2]);
-                let skin_gate = ((in_lum - 0.15) / 0.22).clamp(0.0, 1.0);
-                let keep = sem_keep * skin_gate;
-                delta_512[p] *= keep;
-                delta_512[p + 1] *= keep;
-                delta_512[p + 2] *= keep;
+                delta_512[p] *= sem_keep;
+                delta_512[p + 1] *= sem_keep;
+                delta_512[p + 2] *= sem_keep;
             }
         }
         None

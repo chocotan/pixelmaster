@@ -176,6 +176,9 @@ fn recover_headless_renderer_after_device_loss(
     guard.sync.last_geometry_sig.clear();
     guard.sync.body_support_sig.clear();
     guard.sync.gpu_warp_deferred = false;
+    guard.sync.last_optical_lut_sig = None;
+    guard.sync.last_optical_request = None;
+    guard.sync.active_optical_lut = None;
     guard.sync.last_curves_sig.clear();
     guard.sync.last_global_curves = None;
     guard.sync.last_local_curves.clear();
@@ -589,6 +592,9 @@ pub(crate) fn apply_dcp_to_session(
     guard.sync.last_geometry_sig.clear();
     guard.sync.body_support_sig.clear();
     guard.sync.gpu_warp_deferred = false;
+    guard.sync.last_optical_lut_sig = None;
+    guard.sync.last_optical_request = None;
+    guard.sync.active_optical_lut = None;
     guard.sync.last_curves_sig.clear();
     if let Some(analysis) = guard.doc.analysis.clone() {
         if let Some(engine) = guard.engine.as_ref() {

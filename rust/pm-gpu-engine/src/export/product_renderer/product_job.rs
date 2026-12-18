@@ -73,6 +73,8 @@ pub fn with_product_renderer<C:JobSnapshotCurrent,R>(resources:ExportResourceBor
     }
     sidecars.ensure_warp(ctx,pool,source.identity,params.geometry.full_size)?;
     let warp=sidecars.warp_texture().map(|t|(t.texture.clone(),t.revision));
+    sidecars.ensure_optical_lut(ctx,pool,source.identity)?;
+    let optical_lut=sidecars.optical_lut_snapshot();
     let _person_host=Reservation::new(ledger.clone(),crate::export::portrait_checkpoint::CheckpointMemory {
         host_bytes:if params.geometry.portrait_blur>0.1&&sidecars.export_person_host_bytes()==0&&semantic_metadata.channels==68 {
             u64::from(semantic_metadata.width)*u64::from(semantic_metadata.height)*4}else{0},..Default::default()})?;
@@ -86,6 +88,7 @@ pub fn with_product_renderer<C:JobSnapshotCurrent,R>(resources:ExportResourceBor
     let repair_canvas=||repair.as_ref().zip(accepted.as_ref()).map(|(r,a)|RepairCanvas {accepted:a,atlas:&r.atlas,metadata:&r.metadata,strength:r.strength,epoch:r.epoch});
     let warp_window=warp.as_ref().map(|(t,v)|GeometryWindowTexture::new(&ctx.device,t,*v));
     let person_window=person.as_ref().map(|(t,v)|GeometryWindowTexture::new(&ctx.device,t,*v));
+    let optical_window=optical_lut.as_ref().map(|o|o.binding(&ctx.device));
     let mut temporary:Vec<PoolTexture>=vec![];
     let result=(|| {
         let local=if active_local {
@@ -114,9 +117,10 @@ pub fn with_product_renderer<C:JobSnapshotCurrent,R>(resources:ExportResourceBor
         let s2_format=if hdr.is_some()||s3_active{wgpu::TextureFormat::Rgba32Float}else{wgpu::TextureFormat::Rgba16Float};
         let working_format=if has_skin&&!portrait.skin.is_identity()||s3_active&&has_coverage {wgpu::TextureFormat::Rgba32Float}
             else if s2_active{s2_format}else{s1_format};
-        let prepared_revision=fingerprint(&(format!("{snapshot:?}{params:?}"),"S2-global-prepared-f32")).max(1);
-        let prepared=S1S2Factory::for_precision(ctx,pool,ledger.clone(),s1_format,s2_format)?.prepare(pool,original.as_mut(),params.geometry,mip,job.plan(),prepared_revision,
-            &guide,&tone_statistics,params.denoise,warp_window,person_window,local.as_ref().filter(|_|local_dehaze),repair_canvas(),directory,ledger.clone(),snapshot,current)?;
+        let optical_key=optical_lut.as_ref().map(|o|(o.revision,o.content_hash));
+        let prepared_revision=fingerprint(&(format!("{snapshot:?}{params:?}"),optical_key,"S2-global-prepared-f32")).max(1);
+        let prepared=S1S2Factory::for_precision(ctx,pool,ledger.clone(),s1_format,s2_format)?.prepare_with_optical(pool,original.as_mut(),params.geometry,mip,job.plan(),prepared_revision,
+            &guide,&tone_statistics,params.denoise,warp_window,person_window,optical_window,local.as_ref().filter(|_|local_dehaze),repair_canvas(),directory,ledger.clone(),snapshot,current)?;
         let composition=CompositionPlan::new(params.geometry.canvas_size[0],params.geometry.canvas_size[1],&portrait.beauty,
             if has_coverage{MaskCoverage::Present}else{MaskCoverage::Empty})?;
         let requires_moisture=composition.operations().iter().any(|o|matches!(o,Operation::Moisture {..}));
@@ -159,8 +163,8 @@ pub fn with_product_renderer<C:JobSnapshotCurrent,R>(resources:ExportResourceBor
             let shared=sidecars.resident_ai().filter(|m|m.metadata==sem.metadata);
             sem.prepare_gpu(ctx,pool,need_masks_gpu,shared)?;
         }
-        let producer=MakeupTileProducerKey {source_id,source_epoch:snapshot.revisions.source_revision,source_fields:source_fields_producer(snapshot,params.geometry,mip)?,
-            semantics:semantic_revision,selected_face:face_revision,makeup_pose:fingerprint(&format!("{poses:?}")),input_domain:fingerprint(&format!("{snapshot:?}{params:?}{portrait:?}{hdr:?}"))};
+        let producer=MakeupTileProducerKey {source_id,source_epoch:snapshot.revisions.source_revision,source_fields:source_fields_producer_with_optical(snapshot,params.geometry,mip,optical_window)?,
+            semantics:semantic_revision,selected_face:face_revision,makeup_pose:fingerprint(&format!("{poses:?}")),input_domain:fingerprint(&(format!("{snapshot:?}{params:?}{portrait:?}{hdr:?}"),optical_key))};
         let boundary=if hdr.is_some(){MakeupBoundary::NativeDisplaySrgbF32}else if working_format==wgpu::TextureFormat::Rgba16Float {MakeupBoundary::LegacyLinearF16}else{MakeupBoundary::LegacyLinearF32};
         let windows=ProductWindows {full_source:params.geometry.full_size,full_canvas:params.geometry.canvas_size,mip,boundary,makeup:portrait.makeup,has_coverage,producer};
         let skin=SkinToneInputs {masks:has_face.then(||SkinMasks {face:face.packed(),semantics:semantics.as_ref().map(MaskBank::packed),active_face:portrait.skin.active_face,has_skin}),
@@ -178,7 +182,7 @@ pub fn with_product_renderer<C:JobSnapshotCurrent,R>(resources:ExportResourceBor
         let makeup=MakeupTileInputs {full_source:params.geometry.full_size,producer,mask_owner:&ctx.device,
             masks:MakeupMasks {face:face.packed(),semantics:semantics.as_ref().map(MaskBank::packed),active_face:portrait.makeup.active_face,has_coverage},poses};
         let mut renderer=ExportProductRenderer::for_precision(ctx,ProductResources {pool,registry,original_mip:original_descriptor,prepared_scene:&mut scene,prepared_window_pixels,
-            warp:warp_window,person:person_window,guide:&guide,statistics:&tone_statistics,local_controls:local.as_ref(),local_color:color.as_ref(),skin,makeup,makeup_assets,
+            warp:warp_window,person:person_window,optical_lut:optical_window,guide:&guide,statistics:&tone_statistics,local_controls:local.as_ref(),local_color:color.as_ref(),skin,makeup,makeup_assets,
             repair:repair_canvas(),curves},params,portrait,hdr,windows,ledger.clone(),snapshot,current,s1_format,working_format)?
             .with_makeup_slot_mask(makeup_slot_mask);
         consume(original.as_mut(),&mut renderer)

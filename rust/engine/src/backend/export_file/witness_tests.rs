@@ -13,7 +13,7 @@ fn backend(amount: Option<f32>) -> BackendRevisionSnapshot {
     BackendRevisionSnapshot::Wgpu {
         source_content: (11, 23, 0),
         sidecars: WgpuSidecarSnapshot { source: (11, 23), mask_bank: 3, ai_mask: 4,
-            portrait_mask: 5, active_face: -1, geometry: 6, local_curve: 7, repair: 8,
+            portrait_mask: 5, active_face: -1, geometry: 6, optical_lut: 13, local_curve: 7, repair: 8,
             repair_strength_bits: 0, analysis_key: Some(9), statistics_key: Some((11,23,0,4,5,-1,0)),
             custom_key: Some((11,23,4,5,10)), local_data_key: Some(12) },
         accepted_graph: vec![AcceptedGraphNode { node: 1, upstream: 23, parameters: 24,
@@ -79,7 +79,7 @@ fn raw_export_retry_binds_own_cache_cleanup_and_rejects_every_external_field() -
                     source_content: (11,23,0), graph_keys: Vec::new(),
                     sidecars: pm_gpu_engine::revision_snapshot::NativeSidecarWitness {
                         source:(11,23),mask_bank:3,ai_mask:4,portrait_mask:5,active_face:-1,
-                        geometry:6,local_curve:7,repair:8,repair_strength_bits:0,analysis_key:Some(9),
+                        geometry:6,optical_lut:13,local_curve:7,repair:8,repair_strength_bits:0,analysis_key:Some(9),
                         statistics_key:None,custom_key:None,local_data_key:None,
                     },
                 }), true, |_| work.clone());

@@ -283,16 +283,16 @@ fn cancelled_partial_features_are_retained_but_never_advertised_as_complete() {
         b.curves[0][1].1 = 0.7;
         b.local_curves.insert(0, b.curves.clone());
         assert_eq!(
-            l1_cache_key(&a.params, a.dcp_profile_path.as_deref()).unwrap(),
-            l1_cache_key(&b.params, b.dcp_profile_path.as_deref()).unwrap(),
+            l1_cache_key(&a.params, a.dcp_profile_path.as_deref(), a.lens_profile_override.as_deref()).unwrap(),
+            l1_cache_key(&b.params, b.dcp_profile_path.as_deref(), b.lens_profile_override.as_deref()).unwrap(),
         );
         assert!(recipe_has_l3_grading(&b, &b.params, false, false, false, false).unwrap());
         assert!(!recipe_has_l3_grading(&a, &a.params, false, false, false, false).unwrap());
 
         b.params.face_slim = 25.0;
         assert_ne!(
-            l1_cache_key(&a.params, a.dcp_profile_path.as_deref()).unwrap(),
-            l1_cache_key(&b.params, b.dcp_profile_path.as_deref()).unwrap(),
+            l1_cache_key(&a.params, a.dcp_profile_path.as_deref(), a.lens_profile_override.as_deref()).unwrap(),
+            l1_cache_key(&b.params, b.dcp_profile_path.as_deref(), b.lens_profile_override.as_deref()).unwrap(),
         );
     }
     #[test]

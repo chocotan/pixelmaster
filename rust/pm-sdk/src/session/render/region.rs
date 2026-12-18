@@ -209,8 +209,8 @@ impl TypedRenderCommand for RegionRaster {
             CommandStage::Overlays => {
                 if self.neutral { return Ok(command_identity()); }
                 let f = self.frame.as_mut().unwrap();
-                overlays::apply_frame_overlays(&mut f.rgba, f.width, f.height, fx, fy, fw, fh, self.full[0], self.full[1],
-                    session.doc.analysis.as_deref(), &self.params)?;
+                overlays::apply_frame_overlays_with_optical(&mut f.rgba, f.width, f.height, fx, fy, fw, fh, self.full[0], self.full[1],
+                    session.doc.analysis.as_deref(), &self.params, session.sync.active_optical_lut.clone())?;
             }
             CommandStage::ManualTools => {
                 if self.neutral || !self.manual { return Ok(command_identity()); }

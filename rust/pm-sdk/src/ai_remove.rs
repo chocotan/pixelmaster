@@ -23,7 +23,7 @@ use pm_ai::{
     sam2::{Sam2Embeddings, Sam2Segmenter},
 };
 
-pub(crate) use mask::build_subject_protect_mask;
+pub(crate) use mask::build_subject_protect_mask_with_optical;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum SubjectProtectMode {

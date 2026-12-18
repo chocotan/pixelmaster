@@ -11,6 +11,56 @@ pub struct GeometryTexture<'a> {
     pub revision: u64,
 }
 
+/// Device-owned read-only storage buffer binding for the unified S1 optical correction LUT.
+#[derive(Clone, Copy)]
+pub struct OpticalLutBinding<'a> {
+    pub owner: &'a wgpu::Device,
+    pub buffer: &'a wgpu::Buffer,
+    pub revision: u64,
+    pub content_hash: u64,
+}
+
+impl<'a> OpticalLutBinding<'a> {
+    pub fn new(
+        owner: &'a wgpu::Device,
+        buffer: &'a wgpu::Buffer,
+        revision: u64,
+        content_hash: u64,
+    ) -> Self {
+        Self {
+            owner,
+            buffer,
+            revision,
+            content_hash,
+        }
+    }
+
+    pub(crate) fn validate(self, device: &wgpu::Device) -> Result<()> {
+        ensure!(
+            std::ptr::eq(self.owner, device),
+            "S1 optical LUT buffer belongs to a different device"
+        );
+        ensure!(
+            self.buffer.size() >= pm_render_contract::OpticalCorrectionLut::BYTE_SIZE as u64,
+            "S1 optical LUT buffer smaller than OpticalCorrectionLut::BYTE_SIZE"
+        );
+        ensure!(
+            self.buffer.usage().contains(wgpu::BufferUsages::STORAGE),
+            "S1 optical LUT buffer is not a storage binding"
+        );
+        Ok(())
+    }
+}
+
+pub(super) fn create_identity_optical_lut(device: &wgpu::Device, label: &str) -> wgpu::Buffer {
+    let bytes = pm_render_contract::OpticalCorrectionLut::identity(1, 1).to_le_bytes();
+    device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+        label: Some(label),
+        contents: &bytes,
+        usage: wgpu::BufferUsages::STORAGE,
+    })
+}
+
 #[derive(Clone)]
 pub struct GeometryPass {
     pipeline: wgpu::ComputePipeline,
@@ -20,6 +70,7 @@ pub struct GeometryPass {
     zero_mask: wgpu::Texture,
     // Constant 1x1 RGBA32F storage binding (16 logical bytes); never written when disabled.
     zero_fields: wgpu::Texture,
+    identity_optical_lut: wgpu::Buffer,
 }
 
 mod pipeline;
@@ -30,6 +81,10 @@ mod factory;
 pub use factory::SourceWindowFactory;
 
 impl GeometryPass {
+    /// Fallback textures (8B warp + 4B mask + 16B fields) + identity optical LUT storage buffer.
+    pub const IMMUTABLE_ASSET_BYTES: u64 =
+        28 + pm_render_contract::OpticalCorrectionLut::BYTE_SIZE as u64;
+
     /// Exact render source used by the factory; F16 rounds only the image store, never fields.
     pub fn shader_source_for_format(format: wgpu::TextureFormat) -> Result<String> {
         Self::shader_source_from_components(include_str!("../shaders/s1_geometry.wgsl"), format)
@@ -54,6 +109,27 @@ impl GeometryPass {
         warp: Option<GeometryTexture<'_>>,
         person_mask: Option<GeometryTexture<'_>>,
     ) -> u64 {
+        Self::cache_key_with_optical(
+            params,
+            source_revision,
+            source_size,
+            output_size,
+            warp,
+            person_mask,
+            None,
+        )
+    }
+
+    /// Hash geometry, mip, warp/person-mask and optional optical LUT identity for a graph node key.
+    pub fn cache_key_with_optical(
+        params: &GeometryParams,
+        source_revision: u64,
+        source_size: [u32; 2],
+        output_size: [u32; 2],
+        warp: Option<GeometryTexture<'_>>,
+        person_mask: Option<GeometryTexture<'_>>,
+        optical_lut: Option<OpticalLutBinding<'_>>,
+    ) -> u64 {
         let mut hash = std::collections::hash_map::DefaultHasher::new();
         params.hash(&mut hash);
         source_revision.hash(&mut hash);
@@ -69,6 +145,11 @@ impl GeometryPass {
                 resource.texture.format().hash(&mut hash);
             }
         }
+        optical_lut.is_some().hash(&mut hash);
+        if let Some(lut) = optical_lut {
+            lut.revision.hash(&mut hash);
+            lut.content_hash.hash(&mut hash);
+        }
         hash.finish()
     }
 
@@ -83,19 +164,45 @@ impl GeometryPass {
         halo: u32,
         emit_fields: bool,
     ) -> u64 {
-        let mut hash = std::collections::hash_map::DefaultHasher::new();
-        Self::cache_key(
+        Self::cache_key_with_fields_and_optical(
             params,
             source_revision,
             source_size,
             output_size,
             warp,
             person_mask,
+            None,
+            halo,
+            emit_fields,
+        )
+    }
+
+    /// Extends `cache_key_with_optical` with halo and auxiliary-output presence.
+    #[allow(clippy::too_many_arguments)]
+    pub fn cache_key_with_fields_and_optical(
+        params: &GeometryParams,
+        source_revision: u64,
+        source_size: [u32; 2],
+        output_size: [u32; 2],
+        warp: Option<GeometryTexture<'_>>,
+        person_mask: Option<GeometryTexture<'_>>,
+        optical_lut: Option<OpticalLutBinding<'_>>,
+        halo: u32,
+        emit_fields: bool,
+    ) -> u64 {
+        let mut hash = std::collections::hash_map::DefaultHasher::new();
+        Self::cache_key_with_optical(
+            params,
+            source_revision,
+            source_size,
+            output_size,
+            warp,
+            person_mask,
+            optical_lut,
         )
         .hash(&mut hash);
         halo.hash(&mut hash);
         emit_fields.hash(&mut hash);
         hash.finish()
     }
-
 }

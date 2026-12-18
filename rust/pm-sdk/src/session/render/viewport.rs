@@ -137,8 +137,9 @@ impl TypedRenderCommand for FullCanvasCommand<'_> {
             CommandStage::Overlays => {
                 let f = self.frame.as_mut().unwrap();
                 if !self.hit && !self.job.neutral_compare {
-                    overlays::apply_frame_overlays(&mut f.rgba, f.width, f.height, 0, 0, self.full[0], self.full[1],
-                        self.full[0], self.full[1], session.doc.analysis.as_deref(), self.params)?;
+                    overlays::apply_frame_overlays_with_optical(&mut f.rgba, f.width, f.height, 0, 0, self.full[0], self.full[1],
+                        self.full[0], self.full[1], session.doc.analysis.as_deref(), self.params,
+                        session.sync.active_optical_lut.clone())?;
                 }
                 if !self.hit {
                     if let Some(key) = self.key.take() {

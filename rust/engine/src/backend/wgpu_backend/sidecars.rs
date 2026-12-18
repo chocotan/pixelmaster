@@ -73,4 +73,15 @@ impl WgpuBackend {
         state.source.context("warp requires source")?;
         self.engine.set_warp_field(w, h, xy)
     }
+    pub fn set_optical_lut(
+        &self,
+        lut: Option<&pm_render_contract::OpticalCorrectionLut>,
+    ) -> Result<()> {
+        let state = self.state()?;
+        if lut.is_some() {
+            state.source.context("optical LUT requires source")?;
+        }
+        self.engine.set_optical_lut(lut)?;
+        Ok(())
+    }
 }

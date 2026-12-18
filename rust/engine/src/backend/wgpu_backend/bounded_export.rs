@@ -84,7 +84,7 @@ impl super::WgpuBackend {
             let s=&n.sidecars;
             BackendRevisionSnapshot::Wgpu {source_content:n.source_content,sidecars:WgpuSidecarSnapshot {
                 source:s.source,mask_bank:s.mask_bank,ai_mask:s.ai_mask,portrait_mask:s.portrait_mask,active_face:s.active_face,
-                geometry:s.geometry,local_curve:s.local_curve,repair:s.repair,repair_strength_bits:s.repair_strength_bits,
+                geometry:s.geometry,optical_lut:s.optical_lut,local_curve:s.local_curve,repair:s.repair,repair_strength_bits:s.repair_strength_bits,
                 analysis_key:s.analysis_key,statistics_key:s.statistics_key.map(|k|(k.source_id,k.source_revision,k.source_analysis_revision,k.mask_revision,k.semantic_revision,k.active_face,k.denoise_bits)),
                 custom_key:s.custom_key.map(|k|(k.source_id,k.source_revision,k.mask_revision,k.semantic_revision,k.controls_hash)),local_data_key:s.local_data_key},
                 accepted_graph:n.graph_keys.iter().map(|k|AcceptedGraphNode {node:k.node as u8,upstream:k.upstream,parameters:k.parameters,sidecars:k.sidecars,

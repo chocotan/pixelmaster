@@ -344,6 +344,11 @@ pub(crate) fn l1_params(p: &AdjustParams) -> AdjustParams {
         chromatic_aberration: p.chromatic_aberration,
         keystone_v: p.keystone_v,
         keystone_h: p.keystone_h,
+        lens_profile_mode: p.lens_profile_mode,
+        lens_distortion_amount: p.lens_distortion_amount,
+        lens_tca_amount: p.lens_tca_amount,
+        lens_vignette_amount: p.lens_vignette_amount,
+        lens_auto_crop: p.lens_auto_crop,
         active_face: p.active_face,
         face_slim: p.face_slim,
         face_slim_left: p.face_slim_left,
@@ -601,6 +606,12 @@ pub(crate) fn l1_params_for_zones(p: &AdjustParams, zones: WarpZoneMask) -> Adju
         out.chromatic_aberration = 0.0;
         out.keystone_v = 0.0;
         out.keystone_h = 0.0;
+        let def = AdjustParams::default();
+        out.lens_profile_mode = def.lens_profile_mode;
+        out.lens_distortion_amount = def.lens_distortion_amount;
+        out.lens_tca_amount = def.lens_tca_amount;
+        out.lens_vignette_amount = def.lens_vignette_amount;
+        out.lens_auto_crop = def.lens_auto_crop;
         out.ai_denoise_amount = 0.0;
         out.profile_amount = 0.0;
     }
@@ -775,6 +786,11 @@ pub(crate) fn warp_delta_mask(a: &AdjustParams, b: &AdjustParams) -> WarpZoneMas
                 && a.chromatic_aberration.to_bits() == b.chromatic_aberration.to_bits()
                 && a.keystone_v.to_bits() == b.keystone_v.to_bits()
                 && a.keystone_h.to_bits() == b.keystone_h.to_bits()
+                && a.lens_profile_mode.to_bits() == b.lens_profile_mode.to_bits()
+                && a.lens_distortion_amount.to_bits() == b.lens_distortion_amount.to_bits()
+                && a.lens_tca_amount.to_bits() == b.lens_tca_amount.to_bits()
+                && a.lens_vignette_amount.to_bits() == b.lens_vignette_amount.to_bits()
+                && a.lens_auto_crop.to_bits() == b.lens_auto_crop.to_bits()
                 && a.ai_denoise_amount.to_bits() == b.ai_denoise_amount.to_bits()
                 && a.profile_amount.to_bits() == b.profile_amount.to_bits()
                 && a.body_height.to_bits() == b.body_height.to_bits()
@@ -993,22 +1009,45 @@ pub(super) fn same_non_liquify_frame_transform(a: &AdjustParams, b: &AdjustParam
         && a.chromatic_aberration.to_bits() == b.chromatic_aberration.to_bits()
         && a.keystone_v.to_bits() == b.keystone_v.to_bits()
         && a.keystone_h.to_bits() == b.keystone_h.to_bits()
+        && a.lens_profile_mode.to_bits() == b.lens_profile_mode.to_bits()
+        && a.lens_distortion_amount.to_bits() == b.lens_distortion_amount.to_bits()
+        && a.lens_tca_amount.to_bits() == b.lens_tca_amount.to_bits()
+        && a.lens_vignette_amount.to_bits() == b.lens_vignette_amount.to_bits()
+        && a.lens_auto_crop.to_bits() == b.lens_auto_crop.to_bits()
         && a.ai_denoise_amount.to_bits() == b.ai_denoise_amount.to_bits()
         && a.profile_amount.to_bits() == b.profile_amount.to_bits()
 }
 
-pub(super) fn l1_cache_key(params: &AdjustParams, dcp_profile_path: Option<&Path>) -> Result<String> {
-    Ok(format!("{:016x}",crate::structured_hash::structured_hash(&(l1_params(params),dcp_profile_path))?))
+pub(super) fn l1_cache_key(
+    params: &AdjustParams,
+    dcp_profile_path: Option<&Path>,
+    lens_profile_override: Option<&str>,
+) -> Result<String> {
+    Ok(format!(
+        "{:016x}",
+        crate::structured_hash::structured_hash(&(
+            l1_params(params),
+            dcp_profile_path,
+            lens_profile_override,
+        ))?
+    ))
 }
 
 pub(super) fn geometry_cache_key(
     params: &AdjustParams,
     revision: u64,
     dcp_profile_path: Option<&Path>,
+    lens_profile_override: Option<&str>,
 ) -> Result<String> {
-    Ok(format!("{:016x}",crate::structured_hash::structured_hash(&(
-        revision,l1_params(params),dcp_profile_path,
-    ))?))
+    Ok(format!(
+        "{:016x}",
+        crate::structured_hash::structured_hash(&(
+            revision,
+            l1_params(params),
+            dcp_profile_path,
+            lens_profile_override,
+        ))?
+    ))
 }
 
 pub(super) fn recipe_has_l3_grading(

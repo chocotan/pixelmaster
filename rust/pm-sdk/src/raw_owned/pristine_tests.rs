@@ -6,7 +6,7 @@ fn image() -> Arc<DecodedImage> {
             .into_iter().flat_map(u16::to_le_bytes).collect(),
         encoding: pm_render_contract::SourceEncoding::LinearSrgb,
         as_shot_wb: Some(pm_engine::raw::AsShotWb { kelvin: 6500., tint: 7. }),
-        format: "RAW".into(), exif: Default::default() })
+        format: "RAW".into(), exif: Default::default(), optical: None })
 }
 fn read(reader: &SharedSourceReader) -> Result<Vec<u8>> {
     let mut reader = reader.lock().unwrap();

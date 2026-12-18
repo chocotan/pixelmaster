@@ -23,6 +23,7 @@ pub fn snapshot(src: &PhotoEntry, include_tools: bool) -> PhotoEntry {
     let mut photo = PhotoEntry::new(src.path.clone());
     photo.params = src.params;
     photo.set_dcp_profile_path(src.dcp_profile_path());
+    photo.set_lens_profile_override(src.lens_profile_override());
     photo.curves = src.curves.clone();
     photo.local_curves = src.local_curves.clone();
     photo.local_masks = src.local_masks.clone();
@@ -38,6 +39,7 @@ pub fn recipe(photo: &PhotoEntry) -> Recipe {
     Recipe {
         params,
         dcp_profile_path: photo.dcp_profile_path().map(Into::into),
+        lens_profile_override: photo.lens_profile_override().map(str::to_owned),
         curves: photo.curves.clone(),
         local_curves: photo.local_curves.clone(),
         ..Recipe::default()

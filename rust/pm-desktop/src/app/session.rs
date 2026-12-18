@@ -41,6 +41,10 @@ pub(super) struct OverlayFingerprint {
     pub(super) distortion: f32,
     pub(super) keystone_h: f32,
     pub(super) keystone_v: f32,
+    pub(super) lens_profile_mode_bits: u32,
+    pub(super) lens_distortion_amount_bits: u32,
+    pub(super) lens_auto_crop_bits: u32,
+    pub(super) lens_profile_override: Option<String>,
     pub(super) dense: Vec<f32>,
     pub(super) local_masks: serde_json::Value,
     pub(super) liquify: serde_json::Value,
@@ -57,6 +61,10 @@ impl OverlayFingerprint {
             distortion: photo.params.distortion,
             keystone_h: photo.params.keystone_h,
             keystone_v: photo.params.keystone_v,
+            lens_profile_mode_bits: photo.params.lens_profile_mode.to_bits(),
+            lens_distortion_amount_bits: photo.params.lens_distortion_amount.to_bits(),
+            lens_auto_crop_bits: photo.params.lens_auto_crop.to_bits(),
+            lens_profile_override: photo.lens_profile_override().map(str::to_owned),
             dense: pm_sdk::Session::mask_warp_signature(&photo.params),
             local_masks: photo.local_masks.clone(),
             liquify: photo.tool_state["manualLiquify"].clone(),
@@ -146,6 +154,10 @@ impl PhotoSession {
                 || old.distortion != next.distortion
                 || old.keystone_h != next.keystone_h
                 || old.keystone_v != next.keystone_v
+                || old.lens_profile_mode_bits != next.lens_profile_mode_bits
+                || old.lens_distortion_amount_bits != next.lens_distortion_amount_bits
+                || old.lens_auto_crop_bits != next.lens_auto_crop_bits
+                || old.lens_profile_override != next.lens_profile_override
                 || old.liquify != next.liquify
         });
         if geometry_changed {

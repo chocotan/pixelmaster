@@ -488,13 +488,12 @@ impl SemanticWarpGuard {
             let solid_keep = 1.0 - smoothstep(0.02, 0.55, solid_dil[i].max(clothes_soft[i]));
             let hair_keep = 1.0 - smoothstep(0.20, 0.65, hair_smooth[i]);
             let organ_keep = 1.0 - smoothstep(0.18, 0.68, organ_lock[i]);
-            let bg_keep = 1.0 - smoothstep(0.42, 0.88, bg_smooth[i]);
+            // `contour_allow` already includes background damping; avoid multiplying `bg_keep` twice.
             cheek_zone_allow[i] =
-                (contour_allow[i] * bg_keep * solid_keep * hair_keep * organ_keep * (1.0 - solid_occ[i]))
+                (contour_allow[i] * solid_keep * hair_keep * organ_keep * (1.0 - solid_occ[i]))
                     .clamp(0.0, 1.0);
         }
-        let cz_blur_r = ((max_dim * 0.012).round() as usize).clamp(2, 9);
-        box_blur_f32(&mut cheek_zone_allow, field_w, field_h, cz_blur_r);
+        let cz_blur_r = ((max_dim * 0.006).round() as usize).clamp(2, 5);
         box_blur_f32(&mut cheek_zone_allow, field_w, field_h, cz_blur_r);
         // Re-clamp hard solid occlusion core (fingers/clothes) strictly to 0.0.
         for i in 0..n {

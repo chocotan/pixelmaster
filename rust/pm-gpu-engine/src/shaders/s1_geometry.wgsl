@@ -19,6 +19,22 @@ struct Params {
 // R = max(person channels 0,17,34,51)/255; G = background channel 11/255.
 @group(0) @binding(4) var person_mask: texture_2d<f32>;
 @group(0) @binding(5) var source_fields: texture_storage_2d<rgba32float, write>;
+struct OpticalLut {
+    flags: u32,
+    auto_crop_scale: f32,
+    optical_center_px: vec2<f32>,
+    inv_r_dist_px: f32,
+    r_max_dist: f32,
+    inv_r_vig_px: f32,
+    r_max_vig: f32,
+    tangential: vec2<f32>,
+    _pad: vec2<f32>,
+    distortion_scale: array<f32, 256>,
+    tca_r_scale: array<f32, 256>,
+    tca_b_scale: array<f32, 256>,
+    vignette_gain: array<f32, 256>,
+}
+@group(0) @binding(7) var<storage, read> optical_lut: OpticalLut;
 
 fn finite4(v: vec4<f32>) -> vec4<f32> {
     return select(vec4<f32>(0.0), v, abs(v) <= vec4<f32>(65504.0));
@@ -89,6 +105,38 @@ fn displacement(p: vec2<f32>) -> vec2<f32> {
                 mix(warp_at(i + vec2<i32>(0, 1)), warp_at(i + vec2<i32>(1, 1)), t.x), t.y);
     return finite4(vec4<f32>(v, 0.0, 0.0)).xy;
 }
+fn sample_optical_dist(r_norm: f32) -> f32 {
+    let u = clamp(r_norm / max(optical_lut.r_max_dist, 1e-20), 0.0, 1.0) * 255.0;
+    let i0 = min(u32(floor(u)), 255u);
+    let i1 = min(i0 + 1u, 255u);
+    let t = u - f32(i0);
+    let a = optical_lut.distortion_scale[i0];
+    return a + (optical_lut.distortion_scale[i1] - a) * t;
+}
+fn sample_optical_tca_r(r_norm: f32) -> f32 {
+    let u = clamp(r_norm / max(optical_lut.r_max_dist, 1e-20), 0.0, 1.0) * 255.0;
+    let i0 = min(u32(floor(u)), 255u);
+    let i1 = min(i0 + 1u, 255u);
+    let t = u - f32(i0);
+    let a = optical_lut.tca_r_scale[i0];
+    return a + (optical_lut.tca_r_scale[i1] - a) * t;
+}
+fn sample_optical_tca_b(r_norm: f32) -> f32 {
+    let u = clamp(r_norm / max(optical_lut.r_max_dist, 1e-20), 0.0, 1.0) * 255.0;
+    let i0 = min(u32(floor(u)), 255u);
+    let i1 = min(i0 + 1u, 255u);
+    let t = u - f32(i0);
+    let a = optical_lut.tca_b_scale[i0];
+    return a + (optical_lut.tca_b_scale[i1] - a) * t;
+}
+fn sample_optical_vig(r_norm: f32) -> f32 {
+    let u = clamp(r_norm / max(optical_lut.r_max_vig, 1e-20), 0.0, 1.0) * 255.0;
+    let i0 = min(u32(floor(u)), 255u);
+    let i1 = min(i0 + 1u, 255u);
+    let t = u - f32(i0);
+    let a = optical_lut.vignette_gain[i0];
+    return a + (optical_lut.vignette_gain[i1] - a) * t;
+}
 // xyz: full-source pixel indices + pre-stretch lens edge coverage.
 fn coordinates(pixel: vec2<u32>) -> vec4<f32> {
     let full = params.full_canvas.xy;
@@ -122,6 +170,25 @@ fn coordinates(pixel: vec2<u32>) -> vec4<f32> {
                * smooth_unit((1.0 + feather.x - warped.x) / feather.x)
                * smooth_unit((warped.y + feather.y) / feather.y)
                * smooth_unit((1.0 + feather.y - warped.y) / feather.y);
+    }
+    let opt_has_dist = (optical_lut.flags & 1u) != 0u;
+    let opt_has_geom = opt_has_dist || abs(optical_lut.auto_crop_scale - 1.0) > 1e-6;
+    if opt_has_geom {
+        let p = base + 0.5;
+        let dp = (p - optical_lut.optical_center_px) * optical_lut.auto_crop_scale;
+        var scale = 1.0;
+        if opt_has_dist {
+            let r_norm = length(dp) * optical_lut.inv_r_dist_px;
+            scale = sample_optical_dist(r_norm);
+        }
+        let warped_px = optical_lut.optical_center_px + dp * scale;
+        base = warped_px - 0.5;
+        let warped = warped_px / full;
+        let feather = 1.5 / full;
+        bounds *= smooth_unit((warped.x + feather.x) / feather.x)
+                * smooth_unit((1.0 + feather.x - warped.x) / feather.x)
+                * smooth_unit((warped.y + feather.y) / feather.y)
+                * smooth_unit((1.0 + feather.y - warped.y) / feather.y);
     }
     let leg = clamp(params.lens_leg.w / 100.0, -1.0, 1.0);
     if abs(leg) > 1e-4 {
@@ -159,15 +226,29 @@ fn coordinates(pixel: vec2<u32>) -> vec4<f32> {
 
 fn sample_geometry(coord: vec4<f32>) -> vec4<f32> {
     let sample_p = native_divide(fma(coord.xy+0.5,params.mip_window.xy,vec2<f32>(0.0)),params.full_canvas.xy) - 0.5;
-    var base = bilinear(sample_p);
-    // Only apply Catmull-Rom where the dense warp actually displaces pixels; untouched regions
-    // remain identical to the identity bilinear path with a smooth transition across the boundary.
-    if coord.w > 1e-4 {
-        base = mix(base, catmull(sample_p), smoothstep(1e-4, 0.25, coord.w));
+    let opt_has_dist = (optical_lut.flags & 1u) != 0u;
+    let opt_has_tca = (optical_lut.flags & 2u) != 0u;
+    let opt_has_vig = (optical_lut.flags & 4u) != 0u;
+    let opt_has_geom = opt_has_dist || abs(optical_lut.auto_crop_scale - 1.0) > 1e-6;
+    var base: vec4<f32>;
+    if opt_has_dist || coord.w >= 0.25 {
+        base = catmull(sample_p);
+    } else {
+        base = bilinear(sample_p);
+        // Only apply Catmull-Rom where the dense warp actually displaces pixels; untouched regions
+        // remain identical to the identity bilinear path with a smooth transition across the boundary.
+        if coord.w > 1e-4 {
+            base = mix(base, catmull(sample_p), smoothstep(1e-4, 0.25, coord.w));
+        }
     }
     base = finite4(base);
-    if all(params.effects == vec4<f32>(0.0)) {
-        return vec4<f32>(base.rgb * coord.z, base.a);
+    var vig_gain = 1.0;
+    if opt_has_vig {
+        let vig_r = length((coord.xy + 0.5) - optical_lut.optical_center_px) * optical_lut.inv_r_vig_px;
+        vig_gain = sample_optical_vig(vig_r);
+    }
+    if all(params.effects == vec4<f32>(0.0)) && !opt_has_tca {
+        return vec4<f32>(base.rgb * vig_gain * coord.z, base.a);
     }
     let src_size = params.mip_window.xy;
     let src_min = min(src_size.x, src_size.y);
@@ -184,18 +265,40 @@ fn sample_geometry(coord: vec4<f32>) -> vec4<f32> {
     if mask.r > 0.01 || mask.g > 0.01 { bg = 1.0 - clamp(mask.r, 0.0, 1.0); }
     let bokeh = pb * 0.014 * src_min * bg;
     let radial = d * (rb * 0.14 * max(length(d) - 0.08, 0.0) * src_min);
+    var opt_tca_r = vec2<f32>(0.0);
+    var opt_tca_b = vec2<f32>(0.0);
+    if opt_has_tca {
+        let sensor_dp = (coord.xy + 0.5) - optical_lut.optical_center_px;
+        let r_tca = length(sensor_dp) * optical_lut.inv_r_dist_px;
+        let mip_scale = params.mip_window.xy / params.full_canvas.xy;
+        opt_tca_r = sensor_dp * (sample_optical_tca_r(r_tca) - 1.0) * mip_scale;
+        opt_tca_b = sensor_dp * (sample_optical_tca_b(r_tca) - 1.0) * mip_scale;
+    }
     let lens_active = abs(clamp(params.lens_leg.x / 100.0, -1.0, 1.0)) > 1e-4
         || abs(clamp(params.lens_leg.y / 100.0, -1.0, 1.0) * 0.35) > 1e-4
-        || abs(clamp(params.lens_leg.z / 100.0, -1.0, 1.0) * 0.35) > 1e-4;
+        || abs(clamp(params.lens_leg.z / 100.0, -1.0, 1.0) * 0.35) > 1e-4
+        || opt_has_geom
+        || opt_has_vig;
     var result = base;
     for (var c = 0; c < 3; c++) {
         let shift = select(select(0.0, cd * 0.025 - ca * 0.008, c == 2), -cd * 0.025 + ca * 0.008, c == 0);
         let disp_active = abs(shift) > 1e-6;
+        let opt_tca_shift = select(select(vec2<f32>(0.0), opt_tca_b, c == 2), opt_tca_r, c == 0);
+        let opt_tca_channel = opt_has_tca && c != 1;
         var eff = sample_p;
         var disp = base[c];
-        if disp_active { eff += d * src_min * shift; disp = bilinear(eff)[c]; }
-        let radial_value = (disp + bilinear(eff - radial * 0.333333)[c]
-            + bilinear(eff - radial * 0.666667)[c] + bilinear(eff - radial)[c]) * 0.25;
+        if disp_active { eff += d * src_min * shift; }
+        if opt_tca_channel { eff += opt_tca_shift; }
+        if opt_tca_channel {
+            disp = catmull(eff)[c];
+        } else if disp_active {
+            disp = bilinear(eff)[c];
+        }
+        var radial_value = disp;
+        if rb > 0.001 {
+            radial_value = (disp + bilinear(eff - radial * 0.333333)[c]
+                + bilinear(eff - radial * 0.666667)[c] + bilinear(eff - radial)[c]) * 0.25;
+        }
         var portrait_value = disp;
         if bokeh > 0.25 {
             portrait_value = (disp + bilinear(eff + vec2<f32>(bokeh, 0.0))[c]
@@ -207,8 +310,8 @@ fn sample_geometry(coord: vec4<f32>) -> vec4<f32> {
         if rb > 0.001 && pb > 0.001 { blurred = (portrait_value * pb + radial_value * rb) / max(pb + rb, 1e-4); }
         else if rb > 0.001 { blurred = radial_value; }
         else if pb > 0.001 { blurred = portrait_value; }
-        if rb > 0.001 || pb > 0.001 || disp_active || lens_active {
-            result[c] = finite4(vec4<f32>(blurred))[0] * coord.z;
+        if rb > 0.001 || pb > 0.001 || disp_active || opt_tca_channel || lens_active {
+            result[c] = finite4(vec4<f32>(blurred))[0] * vig_gain * coord.z;
         }
     }
     return result;

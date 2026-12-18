@@ -173,6 +173,43 @@ pub(crate) fn pack_with_geometry(
     pack_with_geometry_for_output(params, source, out_width, out_height, has_geometry,
         pm_gpu_engine::export::ExportFormat::SdrRgba8)
 }
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct OpticalControls {
+    pub mode: u8,
+    pub distortion_amount: f32,
+    pub tca_amount: f32,
+    pub vignette_amount: f32,
+    pub auto_crop: bool,
+}
+
+pub(crate) fn optical_controls(params: &AdjustParams) -> Result<OpticalControls> {
+    let mode = params.lens_profile_mode;
+    ensure!(
+        mode.is_finite() && (0.0..=4.0).contains(&mode) && mode.fract() == 0.0,
+        "invalid lensProfileMode"
+    );
+    ensure!(
+        params.lens_auto_crop.is_finite()
+            && (0.0..=1.0).contains(&params.lens_auto_crop)
+            && params.lens_auto_crop.fract() == 0.0,
+        "invalid lensAutoCrop"
+    );
+    for (name, v) in [
+        ("lensDistortionAmount", params.lens_distortion_amount),
+        ("lensTcaAmount", params.lens_tca_amount),
+        ("lensVignetteAmount", params.lens_vignette_amount),
+    ] {
+        ensure!(v.is_finite() && (0.0..=200.0).contains(&v), "invalid {name}");
+    }
+    Ok(OpticalControls {
+        mode: mode as u8,
+        distortion_amount: params.lens_distortion_amount,
+        tca_amount: params.lens_tca_amount,
+        vignette_amount: params.lens_vignette_amount,
+        auto_crop: params.lens_auto_crop > 0.5,
+    })
+}
+
 pub(crate) fn pack_with_geometry_for_output(
     params: &AdjustParams, source: GpuSourceInfo, out_width: u32, out_height: u32,
     has_geometry: bool, output: pm_gpu_engine::export::ExportFormat,
@@ -209,6 +246,7 @@ pub(crate) fn pack_with_geometry_for_output(
         "invalid noise/sharpen detail controls"
     );
     let _ = local_records(params)?;
+    let _ = optical_controls(params)?;
     let mut effective = crate::profiles::effective(params);
     // Halide resolves the source default before temperature/tint matrix packing.
     let shot = source.as_shot_wb.or_else(|| {

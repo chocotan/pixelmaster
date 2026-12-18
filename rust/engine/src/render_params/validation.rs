@@ -26,6 +26,20 @@ pub(crate) fn validate_finite_params(params: &AdjustParams) -> Result<()> {
     {
         bail!("unsupported profile or profile amount");
     }
+    if !(0.0..=4.0).contains(&params.lens_profile_mode)
+        || params.lens_profile_mode.fract() != 0.0
+        || !(0.0..=1.0).contains(&params.lens_auto_crop)
+        || params.lens_auto_crop.fract() != 0.0
+        || ![
+            params.lens_distortion_amount,
+            params.lens_tca_amount,
+            params.lens_vignette_amount,
+        ]
+        .iter()
+        .all(|v| v.is_finite() && (0.0..=200.0).contains(v))
+    {
+        bail!("invalid lens profile optical correction settings");
+    }
     let mut value = serde_json::to_value(params).context("serialize typed Halide parameters")?;
     if let Some(object)=value.as_object_mut() {
         object.remove("hdrEnabled");

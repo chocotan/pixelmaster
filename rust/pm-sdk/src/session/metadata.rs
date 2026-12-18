@@ -108,11 +108,125 @@ pub(super) fn loaded_photo_info(
     decoded: &pm_engine::DecodedImage,
     raw_meta: Option<&pm_engine::dcp::RawColorMeta>,
 ) -> LoadedPhotoInfo {
-    let camera_make = raw_meta.map(|m| m.make.clone()).unwrap_or_default();
+    let camera_make = raw_meta
+        .map(|m| m.make.clone())
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            decoded
+                .optical
+                .as_ref()
+                .map(|m| m.camera_make.clone())
+                .filter(|s| !s.is_empty())
+        })
+        .unwrap_or_default();
     let camera_model = raw_meta
         .map(|m| m.model.clone())
         .filter(|s| !s.is_empty())
+        .or_else(|| {
+            decoded
+                .optical
+                .as_ref()
+                .map(|m| m.camera_model.clone())
+                .filter(|s| !s.is_empty())
+        })
         .unwrap_or_else(|| decoded.exif.camera.clone());
+    let is_raw = raw_meta.is_some();
+    let optical = decoded.optical.as_ref().map(|meta| {
+        use pm_engine::optical::{
+            bake_optical_lut, DngEmbeddedCorrection, OpticalBakeRequest, OpticalProfileSource,
+            SonyEmbeddedCorrection,
+        };
+        let embedded_source = if meta
+            .sony_embedded
+            .as_ref()
+            .is_some_and(SonyEmbeddedCorrection::has_any)
+        {
+            OpticalProfileSource::EmbeddedSony
+        } else if meta
+            .dng_embedded
+            .as_ref()
+            .is_some_and(DngEmbeddedCorrection::has_any)
+        {
+            OpticalProfileSource::EmbeddedDng
+        } else {
+            OpticalProfileSource::None
+        };
+        let has_embedded = embedded_source != OpticalProfileSource::None;
+        let decoded_size = [decoded.width, decoded.height];
+        let auto_summary = bake_optical_lut(
+            Some(meta),
+            decoded_size,
+            &OpticalBakeRequest {
+                mode: 1,
+                distortion_amount: 100.0,
+                tca_amount: 100.0,
+                vignette_amount: 100.0,
+                auto_crop: true,
+                lens_override: None,
+            },
+        )
+        .summary;
+        let lensfun_candidate = bake_optical_lut(
+            Some(meta),
+            decoded_size,
+            &OpticalBakeRequest {
+                mode: 3,
+                distortion_amount: 100.0,
+                tca_amount: 100.0,
+                vignette_amount: 100.0,
+                auto_crop: true,
+                lens_override: None,
+            },
+        )
+        .summary;
+        let lensfun_summary = (lensfun_candidate.source == OpticalProfileSource::Lensfun)
+            .then_some(lensfun_candidate);
+        LoadedOpticalInfo {
+            has_embedded,
+            embedded_source,
+            auto_summary,
+            lensfun_summary,
+            focal_mm: meta.focal_mm,
+            aperture: meta.aperture,
+            focus_distance_m: meta.focus_distance_m,
+        }
+    });
+    let wb_presets = if is_raw {
+        decoded
+            .optical
+            .as_ref()
+            .filter(|meta| {
+                meta.cam_xyz
+                    .iter()
+                    .flat_map(|row| row.iter())
+                    .any(|v| v.is_finite() && v.abs() > 1e-6)
+            })
+            .map(|meta| {
+                pm_engine::wb_presets::presets_for_camera(&camera_make, &camera_model)
+                    .into_iter()
+                    .filter_map(|entry| {
+                        let wb = pm_engine::raw::wb_multipliers_to_kelvin_tint(
+                            entry.channels,
+                            meta.cam_xyz,
+                        )?;
+                        Some(LoadedWbPreset {
+                            name: entry.name,
+                            label: entry.label,
+                            kelvin: wb.kelvin,
+                            tint: wb.tint,
+                        })
+                    })
+                    .collect()
+            })
+            .unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+    let default_dcp_path = if is_raw {
+        pm_engine::dcp::find_default_dcp_for_camera(&camera_make, &camera_model).map(|p| p.path)
+    } else {
+        None
+    };
     LoadedPhotoInfo {
         path: path.display().to_string(),
         width: decoded.width,
@@ -121,7 +235,7 @@ pub(super) fn loaded_photo_info(
         camera: decoded.exif.camera.clone(),
         camera_make,
         camera_model,
-        is_raw: raw_meta.is_some(),
+        is_raw,
         lens: decoded.exif.lens.clone(),
         iso: decoded.exif.iso.clone(),
         aperture: decoded.exif.aperture.clone(),
@@ -135,5 +249,8 @@ pub(super) fn loaded_photo_info(
         raw_denoise_unavailable_reason: Some("RAW runtime identity has not been verified".into()),
         source_sha256: None,
         ai_analysis: None,
+        optical,
+        wb_presets,
+        default_dcp_path,
     }
 }

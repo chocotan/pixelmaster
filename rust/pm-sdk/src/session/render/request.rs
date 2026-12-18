@@ -21,8 +21,9 @@ impl Session {
         let device = self.cache_hub.gpu_coordinator().device_key().canonical_uuid_or_key();
         let backend = self.engine.as_ref().map(|e| e.backend_identity().backend.as_str());
         let encoding = self.doc.decoded.as_ref().map(|d| (&d.format, d.as_shot_wb.as_ref()));
+        let optical = self.sync.active_optical_lut.as_ref().map(|l| l.content_hash());
         let fields = serde_json::to_vec(&(source, analysis, masks, self.doc.dcp_content_sha256,
-            &self.doc.raw_color_meta, encoding, self.doc.remove_ops_digest, device, backend))?;
+            &self.doc.raw_color_meta, encoding, optical, self.doc.remove_ops_digest, device, backend))?;
         Ok(execution::ArtifactKey::new("render/l1-material-scope", 1, &[&fields]))
     }
 
@@ -38,8 +39,9 @@ impl Session {
         let device = self.cache_hub.gpu_coordinator().device_key().canonical_uuid_or_key();
         let backend = self.engine.as_ref().map(|e| e.backend_identity().backend.as_str());
         let encoding = self.doc.decoded.as_ref().map(|d| (&d.format, d.as_shot_wb.as_ref()));
+        let optical = self.sync.active_optical_lut.as_ref().map(|l| l.content_hash());
         let fields = serde_json::to_vec(&(source, analysis, masks, self.doc.dcp_content_sha256,
-            &self.doc.raw_color_meta, encoding, self.doc.remove_ops_digest, models, device, backend,
+            &self.doc.raw_color_meta, encoding, optical, self.doc.remove_ops_digest, models, device, backend,
             self.tools.liquify.content_digest(), self.tools.repair.content_digest()))?;
         Ok(execution::ArtifactKey::new("render/material-scope", 1, &[&fields]))
     }
@@ -56,8 +58,9 @@ impl Session {
         let device = self.cache_hub.gpu_coordinator().device_key().canonical_uuid_or_key();
         let backend = self.engine.as_ref().map(|e| e.backend_identity().backend.as_str());
         let encoding = self.doc.decoded.as_ref().map(|d| (&d.format, d.as_shot_wb.as_ref()));
+        let optical = self.sync.active_optical_lut.as_ref().map(|l| l.content_hash());
         let fields = serde_json::to_vec(&(source, analysis, masks, self.doc.dcp_content_sha256,
-            &self.doc.raw_color_meta, encoding, self.doc.remove_ops_digest, models, device, backend))?;
+            &self.doc.raw_color_meta, encoding, optical, self.doc.remove_ops_digest, models, device, backend))?;
         Ok(execution::ArtifactKey::new("render/preview-material-scope", 1, &[&fields]))
     }
 

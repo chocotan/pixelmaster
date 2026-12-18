@@ -18,11 +18,12 @@ fn fingerprint(params: &AdjustParams) -> Result<u64> {
     let output = pm_gpu_engine::export::OutputContract::from_parameters(&snapshot.render_parameters())?;
     let mut hash = std::collections::hash_map::DefaultHasher::new();
     format!(
-        "{packed:?}{output:?}{:?}{:?}{:?}{:?}",
+        "{packed:?}{output:?}{:?}{:?}{:?}{:?}{:?}",
         repair_strength(params)?,
         local_records(params)?,
         local_color_sidecars(params)?.hsl,
         portrait::pack(params)?,
+        optical_controls(params)?,
     )
     .hash(&mut hash);
     Ok(hash.finish())
@@ -395,6 +396,7 @@ fn perturb(path: &str, old: &Value) -> Value {
             let v = n.as_f64().unwrap();
             json!(match path {
                 "/applyCurve" => 0.0,
+                "/lensAutoCrop" => 0.0,
                 "/bwEnabled" => 1.0,
                 "/ltMask" => 3.0,
                 "/pointCount" => 1.0,

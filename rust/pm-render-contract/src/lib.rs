@@ -6,6 +6,11 @@ mod handle;
 mod inpaint;
 pub mod inpaint_geometry;
 pub mod geometry;
+pub mod optical;
+pub use optical::{
+    optical_backmap, optical_inverse_backmap, solve_auto_crop_scale, OpticalCorrectionLut,
+    OPTICAL_LUT_TAPS,
+};
 mod lifecycle;
 mod mapping;
 mod protocol;
