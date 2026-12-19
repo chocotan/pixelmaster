@@ -1,6 +1,7 @@
 #[path = "auxiliary/mod.rs"]
 pub mod aux;
 mod context;
+mod gingiva;
 pub mod device_identity;
 mod core_nodes;
 mod core_pipeline;
@@ -59,6 +60,7 @@ pub struct WgpuRenderEngine {
 
 struct Inner {
     source: Option<SourcePyramid>,
+    before_gingiva: Option<SourcePyramid>,
     staging: StagingRing,
     graph: graph::RenderGraph,
     core: Option<core_pipeline::CorePipeline>,
@@ -129,6 +131,7 @@ impl WgpuRenderEngine {
             sampler,
             inner: Mutex::new(Inner {
                 source: None,
+                before_gingiva: None,
                 pool,
                 staging: StagingRing::default(),
                 graph,
@@ -277,6 +280,7 @@ impl WgpuRenderEngine {
         if let Some(mut previous) = inner.source.take() {
             previous.release_mips(&mut inner.pool);
         }
+        inner.before_gingiva = None;
         inner.source = Some(source);
         Ok(())
     }

@@ -34,7 +34,11 @@ fn cached_mapping(
     publish: Option<&dyn RenderBackend>,
 ) -> Result<std::sync::Arc<pm_ai::warp::DenseWarpBuild>> {
     use std::sync::{Arc, Mutex, OnceLock};
-    let liquify = liquify_params_from_adjust(params);
+    let mut liquify = liquify_params_from_adjust(params);
+    // 80036000 is already materialized on the source, never in the S1 field.
+    liquify.gum_reduce = 0.0;
+    liquify.gum_reduce_left = 0.0;
+    liquify.gum_reduce_right = 0.0;
     let surgery = params.face_small != 0.0;
     if surgery {
         anyhow::ensure!(params.active_face == -1.0 || (params.active_face >= 0.0

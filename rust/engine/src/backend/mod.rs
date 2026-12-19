@@ -192,6 +192,10 @@ pub trait RenderBackend: RawDenoiseBackend {
     fn set_geometry_anchors(&self, _faces: &[[[f32; 4]; 64]]) -> Result<()> {
         unsupported("geometry anchors")
     }
+    fn set_gingiva_plan(&self, plan: Option<&pm_render_contract::geometry::GingivaPlan>) -> anyhow::Result<()> {
+        anyhow::ensure!(plan.is_none(), "backend does not support RemoveGingiva");
+        Ok(())
+    }
     fn set_face_surgery_plan(
         &self,
         _plan: std::sync::Arc<pm_render_contract::geometry::FaceSurgeryPlan>,

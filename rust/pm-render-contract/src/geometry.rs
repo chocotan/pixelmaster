@@ -2,6 +2,8 @@
 
 mod face_surgery;
 pub use face_surgery::{FaceSurgeryMesh, FaceSurgeryPlan};
+mod gingiva;
+pub use gingiva::{GingivaFace, GingivaPlan, OralMask};
 
 /// Shared S1 lens distortion and keystone perspective constants.
 pub mod lens_constants {

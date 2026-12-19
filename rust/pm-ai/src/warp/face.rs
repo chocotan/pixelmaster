@@ -50,7 +50,6 @@ fn collect_native_ops(
     nose::collect_nose_shift_ops(&m, p, &mut ops);
     mouth::collect_mouth_shift_tilt_ops(&m, p, &mut ops);
     brow::collect_brow_extended_ops(&m, p, &mut ops);
-    mouth::collect_gum_reduce_ops(&m, p, &mut ops);
     eyes::collect_eye_symmetry_ops(&m, p, source_width, source_height, eye_sym_stats, &mut ops);
     brow::collect_forehead_ops(&m, p, &mut ops);
 

@@ -77,7 +77,7 @@ impl WgpuRenderEngine {
         sidecars.reset(source.identity,pool)?;
         graph.clear(pool);if let Some(core)=core {core.clear(pool);}
         if let Some(old)=previous.as_mut(){old.release_mips(pool);}
-        *previous=Some(source);Ok(owner)
+        *previous=Some(source);inner.before_gingiva=None;Ok(owner)
     }
     /// Borrows SAME inner pool/Core LUT registry/sidecars. The caller finishes NN work first.
     /// Guards inside `render` use their captured witness + external publication/cancel token;

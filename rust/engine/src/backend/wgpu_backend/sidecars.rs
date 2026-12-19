@@ -117,6 +117,11 @@ impl WgpuBackend {
         state.source.context("geometry requires source")?;
         self.engine.set_geometry_anchors(faces)
     }
+    pub(super) fn publish_gingiva(&self, plan: Option<&pm_render_contract::geometry::GingivaPlan>) -> Result<()> {
+        let state = self.state()?;
+        state.source.context("RemoveGingiva requires source")?;
+        self.engine.set_gingiva_plan(plan)
+    }
     pub(super) fn publish_face_surgery(
         &self,
         plan: std::sync::Arc<pm_render_contract::geometry::FaceSurgeryPlan>,

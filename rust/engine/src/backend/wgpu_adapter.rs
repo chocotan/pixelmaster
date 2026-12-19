@@ -180,6 +180,9 @@ impl RenderBackend for WgpuBackend {
     fn set_geometry_anchors(&self, faces: &[[[f32; 4]; 64]]) -> Result<()> {
         self.publish_anchors(faces)
     }
+    fn set_gingiva_plan(&self, plan: Option<&pm_render_contract::geometry::GingivaPlan>) -> anyhow::Result<()> {
+        self.publish_gingiva(plan)
+    }
     fn set_face_surgery_plan(
         &self,
         plan: std::sync::Arc<pm_render_contract::geometry::FaceSurgeryPlan>,

@@ -41,6 +41,7 @@ pub mod body_shaping_mesh;
 pub mod body_shaping_program;
 pub mod dense;
 mod face;
+pub mod gingiva;
 mod head_narrow;
 mod subdiv2d;
 pub(crate) mod neck_anchors;

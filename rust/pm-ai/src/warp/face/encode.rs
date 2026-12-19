@@ -29,12 +29,7 @@ pub(super) const LM_L_BROW_MID_BOT: usize = 49;
 
 pub(super) const LM_MOUTH_CORNER_L: usize = 52;
 pub(super) const LM_MOUTH_LOWER_CENTER: usize = 53;
-pub(super) const LM_MOUTH_UPPER_INNER_L: usize = 55;
-pub(super) const LM_MOUTH_UPPER_INNER_C: usize = 56;
-pub(super) const LM_MOUTH_UPPER_INNER_R: usize = 57;
-pub(super) const LM_MOUTH_INNER_BOT: usize = 60;
 pub(super) const LM_MOUTH_CORNER_R: usize = 61;
-pub(super) const LM_MOUTH_INNER_TOP: usize = 62;
 pub(super) const LM_MOUTH_UPPER_OUTER_L: usize = 63;
 pub(super) const LM_MOUTH_UPPER_OUTER_R: usize = 67;
 pub(super) const LM_MOUTH_UPPER_OUTER_C: usize = 71;

@@ -1,12 +1,11 @@
-//! Mouth, lips, smile, gum reduction, and 3D smile Mode B warp op builders.
+//! Mouth, lips, smile, and 3D smile Mode B warp op builders.
 
 use super::encode::{
-    lr_pos, op_push, op_rotate, op_scale, FaceMetrics, LM_MOUTH_CORNER_L, LM_MOUTH_CORNER_R,
-    LM_MOUTH_INNER_BOT, LM_MOUTH_INNER_TOP, LM_MOUTH_LOWER_CENTER, LM_MOUTH_UPPER_INNER_C,
-    LM_MOUTH_UPPER_INNER_L, LM_MOUTH_UPPER_INNER_R,
+    op_push, op_rotate, op_scale, FaceMetrics, LM_MOUTH_CORNER_L, LM_MOUTH_CORNER_R,
+    LM_MOUTH_LOWER_CENTER,
 };
 use crate::warp::{
-    add2, dot, mul, sub, LiquifyParams, WarpOp, PROTECT_EYES, PROTECT_MOUTH, PROTECT_NOSE,
+    add2, mul, LiquifyParams, WarpOp, PROTECT_EYES, PROTECT_MOUTH, PROTECT_NOSE,
     PROTECT_SEM_HEAD, PROTECT_SEM_TEETH,
 };
 
@@ -182,49 +181,6 @@ pub(super) fn collect_mouth_shift_tilt_ops(
             (2.40 * hh_m).max(0.95 * hw_m),
             mti_t * 0.11 * frame.yaw_mid,
             protect_m,
-        ));
-    }
-}
-
-/// Section 16: Gum-exposure reduction (`gum_reduce` + L/R), smoothly gated off when mouth is closed.
-pub(super) fn collect_gum_reduce_ops(
-    m: &FaceMetrics<'_>,
-    p: &LiquifyParams,
-    ops: &mut Vec<WarpOp>,
-) {
-    let (gr_l, gr_r) = lr_pos(p.gum_reduce, p.gum_reduce_left, p.gum_reduce_right);
-    if gr_l <= 1e-4 && gr_r <= 1e-4 {
-        return;
-    }
-    let lm = &m.face.landmarks;
-    let frame = m.frame;
-    let ey = frame.ey;
-    let iod = frame.iod;
-    let mouth_open = dot(sub(lm[LM_MOUTH_INNER_BOT], lm[LM_MOUTH_INNER_TOP]), ey).max(0.0);
-    let open_gate = ((mouth_open - 0.025 * iod) / (0.075 * iod)).clamp(0.0, 1.0);
-    let open_w = open_gate * open_gate * (3.0 - 2.0 * open_gate);
-    if open_w <= 1e-4 {
-        return;
-    }
-
-    let protect_gum = PROTECT_EYES | PROTECT_NOSE | PROTECT_SEM_TEETH | PROTECT_SEM_HEAD;
-    let mid_w = 0.5 * (gr_l + gr_r);
-    for (g_t, pt, yaw) in [
-        (gr_l, lm[LM_MOUTH_UPPER_INNER_L], frame.yaw_l),
-        (mid_w, lm[LM_MOUTH_UPPER_INNER_C], frame.yaw_mid),
-        (gr_r, lm[LM_MOUTH_UPPER_INNER_R], frame.yaw_r),
-    ] {
-        if g_t <= 1e-4 {
-            continue;
-        }
-        let drop = (g_t * open_w * 0.042 * iod * yaw).min(0.45 * mouth_open);
-        let c = sub(pt, mul(ey, 0.14 * frame.mouth_half_h));
-        ops.push(op_push(
-            c,
-            0.62 * frame.mouth_half_w,
-            (0.85 * frame.mouth_half_h).max(0.10 * iod),
-            mul(ey, drop),
-            protect_gum,
         ));
     }
 }

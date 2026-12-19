@@ -8,6 +8,7 @@ mod diagnostics;
 mod effect_pyramid;
 mod export;
 mod histogram;
+mod gingiva;
 mod lifecycle;
 mod materials;
 mod metadata;

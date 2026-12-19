@@ -192,6 +192,7 @@ impl Session {
                 Ok(())
             },
         )?;
+        self.prepare_gingiva(&params)?;
         let needs_geometry = !neutral && pipeline::geometry_sidecar_required(&params);
         self.cancel.check()?;
         if let Some(analysis) = self.doc.analysis.clone() {
