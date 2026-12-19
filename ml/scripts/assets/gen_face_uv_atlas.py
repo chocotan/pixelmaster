@@ -173,7 +173,12 @@ def fields():
     left, right = bump(-.116, .42, .135, .052), bump(.116, .42, .135, .052)
     yield vector(2*(right-left), 7*(left+right))  # 233, paired Cupid's bow peaks
     left, right = bump(-.86, .37, .57, .68), bump(.86, .37, .57, .68)
-    yield vector(14*(right-left), 5*(left+right))  # 8025/26, split by ROI midpoint
+    # Match contour.rs's 5.6% face-width peak after gain. Give the lower cheek
+    # (3/4 support) half that travel without multiplying the peak by six.
+    shoulder = .5*(1 + np.cos(.75*np.pi))
+    weight = left + right
+    scale = (.056*2*RADII[0]/GAINS[15]) / (shoulder + (1-shoulder)*weight)
+    yield vector(scale*(right-left), (5/14)*scale*weight)  # 8025/26, split by ROI midpoint
 
 
 def build():
