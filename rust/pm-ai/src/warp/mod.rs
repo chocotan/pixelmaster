@@ -256,6 +256,14 @@ pub struct LiquifyParams {
     pub smile_3d: f32,
 }
 
+#[inline]
+fn split_strength_pair(all: f32, left: f32, right: f32) -> (f32, f32) {
+    (
+        ((all + left) / 100.0).clamp(-1.0, 1.0),
+        ((all + right) / 100.0).clamp(-1.0, 1.0),
+    )
+}
+
 impl LiquifyParams {
     pub fn any_active(&self) -> bool {
         self.contour_active() || self.organ_active() || self.body_active()
@@ -300,7 +308,6 @@ impl LiquifyParams {
             self.philtrum,
             self.mid_face,
             self.lower_face,
-            self.forehead_width,
             self.hairline,
             self.hair_crown,
             self.hair_crown_top,
@@ -644,6 +651,49 @@ fn mul(a: [f32; 2], s: f32) -> [f32; 2] {
 
 fn len(v: [f32; 2]) -> f32 {
     v[0].hypot(v[1])
+}
+
+struct ChinPush {
+    center: [f32; 2],
+    radius: f32,
+    delta: [f32; 2],
+}
+
+fn chin_sharp_pushes(face: &Face, frame: &FaceFrame, p: &LiquifyParams) -> Vec<ChinPush> {
+    let (left, right) = split_strength_pair(p.chin_sharp, p.chin_sharp_left, p.chin_sharp_right);
+    if left == 0.0 && right == 0.0 {
+        return Vec::new();
+    }
+    let Some(pts) = uv_mesh::resolve_194_points(face, Some(frame)) else {
+        return Vec::new();
+    };
+    let jaw = &pts[crate::anatomy::lm194::JAW];
+    let mut pushes = Vec::with_capacity(8);
+    for (strength, indices) in [(left, [12, 13, 14, 15]), (right, [20, 19, 18, 17])] {
+        if strength == 0.0 {
+            continue;
+        }
+        // Type 1015 (ParamList, FactorList), ordered from the jaw toward the tip.
+        let (degree, weights) = if strength > 0.0 {
+            (0.85 * strength, [(0.06, 0.06), (0.11, 0.09), (0.08, 0.11), (0.04, 0.04)])
+        } else {
+            (-strength, [(0.0, 0.0), (0.10, -0.09), (0.08, -0.08), (0.08, -0.04)])
+        };
+        for (idx, (param, factor)) in indices.into_iter().zip(weights) {
+            let center = jaw[idx];
+            let toward_root = mul(sub(pts[54], center), 2.0 * param);
+            // End each kernel at the tip's midline so adjacent pushes cannot move jaw[16].
+            let radius = len(toward_root).min(dot(sub(center, jaw[16]), frame.ex).abs());
+            if radius > 1e-4 {
+                pushes.push(ChinPush {
+                    center,
+                    radius,
+                    delta: mul(toward_root, degree * degree * factor),
+                });
+            }
+        }
+    }
+    pushes
 }
 
 fn mean_pts(lm: &[[f32; 2]], indices: &[usize]) -> [f32; 2] {

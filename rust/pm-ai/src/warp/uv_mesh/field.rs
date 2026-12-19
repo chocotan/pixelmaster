@@ -10,7 +10,7 @@ use super::topology_526::{
     LM194_TEMPLE_R,
 };
 use crate::warp::dense::SemanticWarpGuard;
-use crate::warp::{FaceFrame, LiquifyParams};
+use crate::warp::{split_strength_pair, FaceFrame, LiquifyParams};
 use crate::Face;
 use rayon::prelude::{IndexedParallelIterator, ParallelIterator, ParallelSliceMut};
 
@@ -18,13 +18,11 @@ type SlotList = Vec<(AtlasSlot, f32, PartMode)>;
 
 #[derive(Clone, Copy)]
 enum GuardMode {
-    /// Contour-only (`v_face`, `chin_tuck`): lock organs + lock collar/earrings/bg.
-    Contour,
+    /// Slots 0..=13 use the atlas support directly, without semantic masks.
+    FaceShape,
     /// Face slimming: face and cheek-hugging hair deform together; only pure foreground-less
     /// background, real hands and organs are damped (no hair gate).
     FaceSlim,
-    /// Face proportions (`short_face`, `philtrum`, `mid_face`, `lower_face`): move face+organs together, lock bg/collar.
-    WholeFace,
     /// Mouth contour (`mouth_m`): keep within face + attenuate teeth distortion.
     Mouth,
 }
@@ -62,24 +60,19 @@ pub(crate) fn face_slim_strengths(p: &LiquifyParams) -> (f32, f32) {
 
 #[derive(Default)]
 struct ActiveSlots {
-    contour: SlotList,
+    shape: SlotList,
     face_slim: SlotList,
-    whole: SlotList,
     mouth: SlotList,
 }
 
 impl ActiveSlots {
     fn is_empty(&self) -> bool {
-        self.contour.is_empty()
-            && self.face_slim.is_empty()
-            && self.whole.is_empty()
-            && self.mouth.is_empty()
+        self.shape.is_empty() && self.face_slim.is_empty() && self.mouth.is_empty()
     }
 }
 
 fn collect_active_slots(p: &LiquifyParams) -> ActiveSlots {
-    let v_l = ((p.v_face + p.v_face_left) / 100.0).clamp(-1.0, 1.25);
-    let v_r = ((p.v_face + p.v_face_right) / 100.0).clamp(-1.0, 1.25);
+    let (v_l, v_r) = split_strength_pair(p.v_face, p.v_face_left, p.v_face_right);
     let (slim_l, slim_r) = face_slim_strengths(p);
     let ct = (p.chin_tuck / 100.0).clamp(-1.0, 1.0);
     let sf = (p.short_face / 100.0).clamp(-1.0, 1.0);
@@ -89,22 +82,21 @@ fn collect_active_slots(p: &LiquifyParams) -> ActiveSlots {
     let mm = (p.mouth_m / 100.0).clamp(0.0, 1.0);
 
     let mut slots = ActiveSlots::default();
-    push_signed_slot(&mut slots.contour, v_l, AtlasSlot::VFaceLeftPos, AtlasSlot::VFaceLeftNeg);
-    push_signed_slot(&mut slots.contour, v_r, AtlasSlot::VFaceRightPos, AtlasSlot::VFaceRightNeg);
+    push_signed_slot(&mut slots.shape, v_l, AtlasSlot::VFaceLeftPos, AtlasSlot::VFaceLeftNeg);
+    push_signed_slot(&mut slots.shape, v_r, AtlasSlot::VFaceRightPos, AtlasSlot::VFaceRightNeg);
+    // Sliders 234..=237 select the negative grid for positive input (downward motion).
+    push_signed_slot(&mut slots.shape, ph, AtlasSlot::PhiltrumNeg, AtlasSlot::PhiltrumPos);
+    push_signed_slot(&mut slots.shape, mf, AtlasSlot::MidFaceNeg, AtlasSlot::MidFacePos);
+    push_signed_slot(&mut slots.shape, lf, AtlasSlot::LowerFaceNeg, AtlasSlot::LowerFacePos);
+    push_signed_slot(&mut slots.shape, ct, AtlasSlot::ChinTuckNeg, AtlasSlot::ChinTuckPos);
+    push_signed_slot(&mut slots.shape, sf, AtlasSlot::ShortFacePos, AtlasSlot::ShortFaceNeg);
+
     if slim_l.abs() > 1e-4 {
         slots.face_slim.push((AtlasSlot::FaceLift, slim_l, PartMode::LeftHalf));
     }
     if slim_r.abs() > 1e-4 {
         slots.face_slim.push((AtlasSlot::FaceLift, slim_r, PartMode::RightHalf));
     }
-    push_signed_slot(&mut slots.contour, ct * 0.68, AtlasSlot::ChinTuckPos, AtlasSlot::ChinTuckNeg);
-
-    push_signed_slot(&mut slots.whole, sf * 0.62, AtlasSlot::ShortFacePos, AtlasSlot::ShortFaceNeg);
-    // Polarity verified against UI & legacy face.rs:
-    //   +philtrum shortens philtrum; +mid_face/+lower_face lengthen mid/lower thirds.
-    push_signed_slot(&mut slots.whole, ph, AtlasSlot::PhiltrumPos, AtlasSlot::PhiltrumNeg);
-    push_signed_slot(&mut slots.whole, mf * 0.78, AtlasSlot::MidFaceNeg, AtlasSlot::MidFacePos);
-    push_signed_slot(&mut slots.whole, lf * 0.68, AtlasSlot::LowerFaceNeg, AtlasSlot::LowerFacePos);
 
     // V16: composite_slots applies slot 14's 0.7 gain. F40 lives in face/mouth.rs.
     if mm > 0.0 {
@@ -271,9 +263,8 @@ impl UvMeshField {
             has_face_lift,
         };
         for (slots, mode, group_damp) in [
-            (&slots.contour[..], GuardMode::Contour, yaw_damp),
+            (&slots.shape[..], GuardMode::FaceShape, yaw_damp),
             (&slots.face_slim[..], GuardMode::FaceSlim, yaw_damp * slim_fg_gain),
-            (&slots.whole[..], GuardMode::WholeFace, yaw_damp),
             (&slots.mouth[..], GuardMode::Mouth, yaw_damp),
         ] {
             if group_damp <= 1e-4 {
@@ -281,7 +272,7 @@ impl UvMeshField {
             }
             field.raster_group(
                 atlas, &live_field, &v_scales, slots, mode,
-                guard, group_damp, (sin_t, cos_t), (fscale_x, fscale_y),
+                guard, group_damp, (sin_t, cos_t),
             );
         }
         Some(field)
@@ -298,7 +289,6 @@ impl UvMeshField {
         guard: Option<&SemanticWarpGuard>,
         yaw_damp: f32,
         (sin_t, cos_t): (f32, f32),
-        (fscale_x, fscale_y): (f32, f32),
     ) {
         if slots.is_empty() {
             return;
@@ -364,16 +354,8 @@ impl UvMeshField {
                             if let Some(g) = guard {
                                 let (fx, fy) = (px_i as f32, py_i as f32);
                                 let allow = match mode {
-                                    GuardMode::Contour => {
-                                        let k0 = g.contour_at(fx, fy)
-                                            * (1.0 - g.organ_lock_at(fx, fy))
-                                            * (1.0 - g.solid_occ_at(fx, fy));
-                                        let (sfx, sfy) = (fx + dx * k0 * fscale_x, fy + dy * k0 * fscale_y);
-                                        k0 * (1.0 - g.organ_lock_at(sfx, sfy))
-                                            * (1.0 - g.solid_occ_at(sfx, sfy))
-                                    }
+                                    GuardMode::FaceShape => 1.0,
                                     GuardMode::FaceSlim => g.face_slim_at(fx, fy),
-                                    GuardMode::WholeFace => g.small_face_at(fx, fy),
                                     GuardMode::Mouth => {
                                         g.small_face_at(fx, fy)
                                             * (1.0 - 0.65 * g.teeth_lock_at(fx, fy))

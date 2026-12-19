@@ -311,7 +311,7 @@ impl CranialArchField {
 
         let mut dr_back = 0.0f32;
 
-        // 1. Hairline arch (`hairline`, + lowers hairline toward brows, - raises hairline).
+        // 1. Hairline arch (`hairline`, + raises the hairline, - lowers it).
         if self.hl_t.abs() > 1e-4 && dist > rb {
             let hl_f = lerp_k(&HL_ARCH_FACTORS);
             let r_outer = rc.max(rh + 0.28 * self.fh);
@@ -324,8 +324,8 @@ impl CranialArchField {
                     let c = 0.5 * (1.0 + (std::f32::consts::PI * u).cos());
                     c * c
                 };
-                // Positive `hl_t` lowers hairline inward (-u), so backward lookup shifts outward (+u).
-                let mut shift = self.hl_t * (0.30 * rh) * hl_f * w_rad * upper_fade;
+                // Raising the arch moves it outward, so the backward lookup moves inward.
+                let mut shift = -self.hl_t * (0.30 * rh) * hl_f * w_rad * upper_fade;
                 if let Some(g) = guard {
                     let allow = g.head_allow_at(fx, fy) * (1.0 - g.organ_lock_at(fx, fy));
                     shift *= allow;

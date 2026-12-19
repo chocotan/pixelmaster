@@ -1,5 +1,5 @@
 use super::{smoothstep, SemanticWarpGuard};
-use crate::warp::{FaceFrame, LiquifyParams};
+use crate::warp::{split_strength_pair, FaceFrame, LiquifyParams};
 use crate::Face;
 use crate::anatomy::lm194;
 use crate::warp::uv_mesh::{resolve_194_points, FaceUvAtlas};
@@ -174,8 +174,7 @@ impl SmallFaceField {
         fh_grid: usize,
     ) -> Option<Self> {
         let small_t = (p.face_small / 100.0).clamp(-1.0, 1.0);
-        let fw_l_t = ((p.face_width + p.face_width_left) / 100.0).clamp(-1.0, 1.25);
-        let fw_r_t = ((p.face_width + p.face_width_right) / 100.0).clamp(-1.0, 1.25);
+        let (fw_l_t, fw_r_t) = split_strength_pair(p.face_width, p.face_width_left, p.face_width_right);
         let f3_pitch = (p.face3d_pitch / 100.0).clamp(-1.0, 1.0);
         let f3_yaw = (p.face3d_yaw / 100.0).clamp(-1.0, 1.0);
         let f3_roll = (p.face3d_roll / 100.0).clamp(-1.0, 1.0);
@@ -316,7 +315,7 @@ impl SmallFaceField {
                 let ry = p_v[1] - s_pt[1];
                 let lx = rx * ex[0] + ry * ex[1];
                 let s_lr = smoothstep(-0.08 * bw, 0.08 * bw, lx);
-                let fw_t = fw_l_t * (1.0 - s_lr) + fw_r_t * s_lr;
+                let fw_t = if lx < 0.0 { fw_l_t } else { fw_r_t };
                 let yaw_lr = yaw_l * (1.0 - s_lr) + yaw_r * s_lr;
                 let fw_amp = (fw_t * 0.036 * yaw_lr).clamp(-0.048, 0.052);
                 // Keep interior organs and central bangs rigid while narrowing outer cheek/jaw/temple

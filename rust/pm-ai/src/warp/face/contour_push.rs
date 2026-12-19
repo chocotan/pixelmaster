@@ -6,8 +6,8 @@ use super::encode::{
     LM_NOSE_BRIDGE_UPPER, LM_R_BROW_TAIL, LM_R_EYE_INNER,
 };
 use crate::warp::{
-    add2, dot, len, mean_pts, mul, sub, FaceFrame, LiquifyParams, WarpOp, PROTECT_EYES,
-    PROTECT_MOUTH, PROTECT_NOSE,
+    add2, chin_sharp_pushes, dot, len, mean_pts, mul, split_strength_pair, sub, FaceFrame,
+    LiquifyParams, WarpOp, PROTECT_EYES, PROTECT_MOUTH, PROTECT_NOSE,
 };
 use crate::Face;
 
@@ -26,7 +26,6 @@ struct Station {
     w_slim: f32,
     w_v: f32,
     w_small: f32,
-    w_cs: f32,
     w_qg: f32,
     w_hg: f32,
     w_fw: f32,
@@ -95,15 +94,12 @@ pub(super) fn collect_contour_push_ops(
 
     let slim_t = (p.face_slim / 100.0).clamp(-1.0, 1.0);
     let small_t = (p.face_small / 100.0).clamp(-1.0, 1.0);
-    let v_t = (p.v_face / 100.0).clamp(-1.0, 1.0);
+    let (v_l, v_r) = split_strength_pair(p.v_face, p.v_face_left, p.v_face_right);
     let cl_t = (p.chin_len / 100.0).clamp(-1.0, 1.0);
-    let cs_t = (p.chin_sharp / 100.0).clamp(-1.0, 1.0);
-    let qg_t = (p.quangu / 100.0).clamp(-1.0, 1.0);
-    let hg_t = (p.hegu / 100.0).clamp(-1.0, 1.0);
-    let fw_t = (p.face_width / 100.0).clamp(-1.0, 1.0);
-    let tp_t = (p.temple / 100.0).clamp(-1.0, 1.0);
-    let dxb_t = (p.dianxiaba / 100.0).clamp(-1.0, 1.0);
-    let sxb_t = (p.shouxiaba / 100.0).clamp(-1.0, 1.0);
+    let (qg_l, qg_r) = split_strength_pair(p.quangu, p.quangu_left, p.quangu_right);
+    let (hg_l, hg_r) = split_strength_pair(p.hegu, p.hegu_left, p.hegu_right);
+    let (fw_l, fw_r) = split_strength_pair(p.face_width, p.face_width_left, p.face_width_right);
+    let (tp_l, tp_r) = split_strength_pair(p.temple, p.temple_left, p.temple_right);
     let sym_t = (p.sym_liquify / 100.0).clamp(0.0, 1.0);
 
     // Calibrated amplitudes account for smooth constructive overlap across adjacent contour
@@ -111,15 +107,14 @@ pub(super) fn collect_contour_push_ops(
     // and preserving a smooth convex oval jawline even at full slider extent (100).
     let slim_amp = slim_t * 0.024 * bw;
     let small_in_amp = small_t * 0.017 * bw;
-    let v_amp = v_t * 0.025 * bw;
     let cl_amp = cl_t * 0.032 * fh;
-    let cs_amp = cs_t * 0.024 * bw;
-    let qg_amp = qg_t * 0.026 * bw;
-    let hg_amp = hg_t * 0.025 * bw;
-    let fw_amp = -fw_t * 0.028 * bw; // +face_width widens outward => negative inward
-    let tp_amp = -tp_t * 0.032 * bw; // +temple fills sunken temple outward => negative inward
-    let dxb_amp = dxb_t * 0.034 * fh; // +dianxiaba projects chin downward
-    let sxb_amp = sxb_t * 0.028 * bw; // +shouxiaba slims chin width inward
+    let mut chin_amp = cl_amp;
+    let mut side_chin_amp = cl_amp;
+    if p.dianxiaba != 0.0 {
+        let dxb_amp = (p.dianxiaba / 100.0).clamp(-1.0, 1.0) * 0.034 * fh;
+        chin_amp += dxb_amp;
+        side_chin_amp += dxb_amp * 0.90;
+    }
 
     let inner_mid = mul(add2(lm[LM_L_EYE_INNER], lm[LM_R_EYE_INNER]), 0.5);
     let midline = add2(mul(inner_mid, 0.6), mul(lm[LM_NOSE_BRIDGE_UPPER], 0.4));
@@ -147,49 +142,49 @@ pub(super) fn collect_contour_push_ops(
             sym_l: [1, 1], sym_r: [17, 17],
             l_prev: 1, l_next: 9, r_prev: 17, r_next: 25,
             rx_bw: 0.25, ry_fh: 0.19, normal_blend: 0.00,
-            w_slim: 0.00, w_v: 0.00, w_small: 0.40, w_cs: 0.00, w_qg: 0.05, w_hg: 0.00, w_fw: 0.35, w_tp: 1.00, w_sxb: 0.00, w_cl: 0.00,
+            w_slim: 0.00, w_v: 0.00, w_small: 0.40, w_qg: 0.05, w_hg: 0.00, w_fw: 0.35, w_tp: 1.00, w_sxb: 0.00, w_cl: 0.00,
         },
         Station {
             pt_l: mean_pts(lm, &[9, 10]), pt_r: mean_pts(lm, &[25, 26]),
             sym_l: [9, 10], sym_r: [25, 26],
             l_prev: 1, l_next: 11, r_prev: 17, r_next: 27,
             rx_bw: 0.25, ry_fh: 0.19, normal_blend: 0.00,
-            w_slim: 0.06, w_v: 0.00, w_small: 0.65, w_cs: 0.00, w_qg: 1.00, w_hg: 0.00, w_fw: 0.72, w_tp: 0.25, w_sxb: 0.00, w_cl: 0.00,
+            w_slim: 0.06, w_v: 0.00, w_small: 0.65, w_qg: 1.00, w_hg: 0.00, w_fw: 0.72, w_tp: 0.25, w_sxb: 0.00, w_cl: 0.00,
         },
         Station {
             pt_l: mean_pts(lm, &[11, 12]), pt_r: mean_pts(lm, &[27, 28]),
             sym_l: [11, 12], sym_r: [27, 28],
             l_prev: 10, l_next: 13, r_prev: 26, r_next: 29,
             rx_bw: 0.25, ry_fh: 0.20, normal_blend: 0.05,
-            w_slim: 0.26, w_v: 0.04, w_small: 0.85, w_cs: 0.00, w_qg: 0.62, w_hg: 0.05, w_fw: 0.90, w_tp: 0.00, w_sxb: 0.00, w_cl: 0.00,
+            w_slim: 0.26, w_v: 0.04, w_small: 0.85, w_qg: 0.62, w_hg: 0.05, w_fw: 0.90, w_tp: 0.00, w_sxb: 0.00, w_cl: 0.00,
         },
         Station {
             pt_l: mean_pts(lm, &[13, 14]), pt_r: mean_pts(lm, &[29, 30]),
             sym_l: [13, 14], sym_r: [29, 30],
             l_prev: 12, l_next: 15, r_prev: 28, r_next: 31,
             rx_bw: 0.26, ry_fh: 0.21, normal_blend: 0.12,
-            w_slim: 0.62, w_v: 0.22, w_small: 0.95, w_cs: 0.00, w_qg: 0.15, w_hg: 0.38, w_fw: 0.95, w_tp: 0.00, w_sxb: 0.00, w_cl: 0.00,
+            w_slim: 0.62, w_v: 0.22, w_small: 0.95, w_qg: 0.15, w_hg: 0.38, w_fw: 0.95, w_tp: 0.00, w_sxb: 0.00, w_cl: 0.00,
         },
         Station {
             pt_l: mean_pts(lm, &[15, 16]), pt_r: mean_pts(lm, &[31, 32]),
             sym_l: [15, 16], sym_r: [31, 32],
             l_prev: 14, l_next: 2, r_prev: 30, r_next: 18,
             rx_bw: 0.26, ry_fh: 0.22, normal_blend: 0.20,
-            w_slim: 0.96, w_v: 0.60, w_small: 1.00, w_cs: 0.00, w_qg: 0.00, w_hg: 1.00, w_fw: 0.80, w_tp: 0.00, w_sxb: 0.05, w_cl: 0.06,
+            w_slim: 0.96, w_v: 0.60, w_small: 1.00, w_qg: 0.00, w_hg: 1.00, w_fw: 0.80, w_tp: 0.00, w_sxb: 0.05, w_cl: 0.06,
         },
         Station {
             pt_l: mean_pts(lm, &[2, 3]), pt_r: mean_pts(lm, &[18, 19]),
             sym_l: [2, 3], sym_r: [18, 19],
             l_prev: 16, l_next: 4, r_prev: 32, r_next: 20,
             rx_bw: 0.26, ry_fh: 0.22, normal_blend: 0.24,
-            w_slim: 1.00, w_v: 0.95, w_small: 0.90, w_cs: 0.22, w_qg: 0.00, w_hg: 0.82, w_fw: 0.55, w_tp: 0.00, w_sxb: 0.35, w_cl: 0.22,
+            w_slim: 1.00, w_v: 0.95, w_small: 0.90, w_qg: 0.00, w_hg: 0.82, w_fw: 0.55, w_tp: 0.00, w_sxb: 0.35, w_cl: 0.22,
         },
         Station {
             pt_l: mean_pts(lm, &[4, 5, 6]), pt_r: mean_pts(lm, &[20, 21, 22]),
             sym_l: [4, 6], sym_r: [20, 22],
             l_prev: 3, l_next: 7, r_prev: 19, r_next: 23,
             rx_bw: 0.26, ry_fh: 0.20, normal_blend: 0.22,
-            w_slim: 0.56, w_v: 0.88, w_small: 0.68, w_cs: 0.92, w_qg: 0.00, w_hg: 0.24, w_fw: 0.25, w_tp: 0.00, w_sxb: 0.95, w_cl: 0.52,
+            w_slim: 0.56, w_v: 0.88, w_small: 0.68, w_qg: 0.00, w_hg: 0.24, w_fw: 0.25, w_tp: 0.00, w_sxb: 0.95, w_cl: 0.52,
         },
     ];
 
@@ -210,19 +205,21 @@ pub(super) fn collect_contour_push_ops(
             (0.0, 0.0)
         };
 
-        let base_in = slim_amp * st.w_slim
-            + v_amp * st.w_v
-            + small_in_amp * st.w_small
-            + cs_amp * st.w_cs
-            + qg_amp * st.w_qg
-            + hg_amp * st.w_hg
-            + fw_amp * st.w_fw
-            + tp_amp * st.w_tp
-            + sxb_amp * st.w_sxb;
-        let in_l = base_in * frame.left_scale + sym_in_l;
-        let in_r = base_in * frame.right_scale + sym_in_r;
+        let mut base_in = slim_amp * st.w_slim + small_in_amp * st.w_small;
+        if p.shouxiaba != 0.0 {
+            base_in += (p.shouxiaba / 100.0).clamp(-1.0, 1.0) * 0.028 * bw * st.w_sxb;
+        }
+        let inward = |v: f32, qg: f32, hg: f32, fw: f32, tp: f32| {
+            base_in + v * 0.025 * bw * st.w_v
+                - qg * 0.026 * bw * st.w_qg
+                - hg * 0.025 * bw * st.w_hg
+                - fw * 0.028 * bw * st.w_fw
+                - tp * 0.032 * bw * st.w_tp
+        };
+        let in_l = inward(v_l, qg_l, hg_l, fw_l, tp_l) * frame.left_scale + sym_in_l;
+        let in_r = inward(v_r, qg_r, hg_r, fw_r, tp_r) * frame.right_scale + sym_in_r;
 
-        let dy_chin = (cl_amp + dxb_amp * 0.90) * st.w_cl - small_t * 0.015 * fh * (st.w_cl * 1.4);
+        let dy_chin = side_chin_amp * st.w_cl - small_t * 0.015 * fh * (st.w_cl * 1.4);
         let dir_l = contour_normal(ex, ey, lm[st.l_prev], lm[st.l_next], true, st.normal_blend);
         let dir_r = contour_normal(ex, ey, lm[st.r_prev], lm[st.r_next], false, st.normal_blend);
 
@@ -237,11 +234,11 @@ pub(super) fn collect_contour_push_ops(
         }
     }
 
-    // Center chin tip (`lm[0]`): broad smooth arch for `chin_len`, `dianxiaba`, `face_small`,
-    // and gentle contour follow-up during `face_slim`/`v_face`/`chin_sharp`.
-    let chin_dy = cl_amp + dxb_amp - small_t * 0.022 * fh - slim_t * 0.008 * fh
-        + v_t * 0.004 * fh
-        + cs_t * 0.014 * fh;
+    for push in chin_sharp_pushes(face, frame, p) {
+        ops.push(op_push(push.center, push.radius, push.radius, push.delta, protect));
+    }
+
+    let chin_dy = chin_amp - small_t * 0.022 * fh - slim_t * 0.008 * fh;
     if chin_dy.abs() > 0.25 {
         ops.push(op_push(lm[LM_CHIN_TIP], 0.44 * bw, 0.30 * fh, mul(ey, chin_dy), protect));
     }

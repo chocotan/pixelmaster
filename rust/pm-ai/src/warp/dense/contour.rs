@@ -1,7 +1,7 @@
 mod fluency;
 
 use super::{smoothstep, SemanticWarpGuard};
-use crate::warp::{FaceFrame, LiquifyParams};
+use crate::warp::{chin_sharp_pushes, split_strength_pair, ChinPush, FaceFrame, LiquifyParams};
 use crate::Face;
 use fluency::{CheekFluencySide, FluencyGrid};
 
@@ -35,10 +35,8 @@ pub(super) struct CanonicalContourField {
     /// Signed inward push amplitude in pixels (`>0` slims inward) at each knot.
     inward_left: [f32; CONTOUR_KNOTS],
     inward_right: [f32; CONTOUR_KNOTS],
-    /// Vertical shift in face-Y (`>0` pulls chin downward) at each knot.
-    dy_left: [f32; CONTOUR_KNOTS],
-    dy_right: [f32; CONTOUR_KNOTS],
-    /// Chin-tip vertical projection (`chin_len`, `dianxiaba`, `face_small`, `chin_sharp`).
+    chin_pushes: Vec<ChinPush>,
+    /// Chin-tip vertical projection (`chin_len`, `dianxiaba`).
     chin_pt: [f32; 2],
     chin_dy: f32,
     /// Pre-sampled bilinear lookup for curvature-regularized cheek fluency (`face_fluency`).
@@ -201,72 +199,55 @@ impl CanonicalContourField {
         // double-stacks with jawline contour pushes or squashes the chin into the lips.
         let (slim_l_t, slim_r_t) = crate::warp::uv_mesh::face_slim_strengths(p);
         let cl_t = (p.chin_len / 100.0).clamp(-1.0, 1.0);
-        let cs_l_t = ((p.chin_sharp + p.chin_sharp_left) / 100.0).clamp(-1.0, 1.25);
-        let cs_r_t = ((p.chin_sharp + p.chin_sharp_right) / 100.0).clamp(-1.0, 1.25);
-        let cs_t = 0.5 * (cs_l_t + cs_r_t);
-        let qg_l_t = ((p.quangu + p.quangu_left) / 100.0).clamp(-1.0, 1.25);
-        let qg_r_t = ((p.quangu + p.quangu_right) / 100.0).clamp(-1.0, 1.25);
-        let hg_l_t = ((p.hegu + p.hegu_left) / 100.0).clamp(-1.0, 1.25);
-        let hg_r_t = ((p.hegu + p.hegu_right) / 100.0).clamp(-1.0, 1.25);
-        let tp_l_t = ((p.temple + p.temple_left) / 100.0).clamp(-1.0, 1.25);
-        let tp_r_t = ((p.temple + p.temple_right) / 100.0).clamp(-1.0, 1.25);
-        let dxb_t = (p.dianxiaba / 100.0).clamp(-1.0, 1.0);
-        let sxb_t = (p.shouxiaba / 100.0).clamp(-1.0, 1.0);
-        let fhw_t = (p.forehead_width / 100.0).clamp(-1.0, 1.0);
+        let chin_pushes = chin_sharp_pushes(face, frame, p);
+        let (qg_l_t, qg_r_t) = split_strength_pair(p.quangu, p.quangu_left, p.quangu_right);
+        let (hg_l_t, hg_r_t) = split_strength_pair(p.hegu, p.hegu_left, p.hegu_right);
+        let (tp_l_t, tp_r_t) = split_strength_pair(p.temple, p.temple_left, p.temple_right);
 
         // Calibrated smooth-basis amplitudes (C² linear summation along the jawline has zero blob scalloping).
         // Note: `face_small` & `face_width` are handled by `SmallFaceField`; `v_face`, `short_face`,
         // and `chin_tuck` are handled by the canonical 526-vertex `UvMeshField` (zero double-stacking).
         let slim_amp = if use_neural_slim { 0.0 } else { 0.056 * bw };
         let quad_curve = |t: f32| t * (0.28 + 0.72 * t.abs());
-        let qg_amp_l = quad_curve(qg_l_t) * 0.014 * bw;
-        let qg_amp_r = quad_curve(qg_r_t) * 0.014 * bw;
+        // Positive cheekbone, jaw and temple inputs expand outward (negative inward amplitude).
+        let qg_amp_l = -quad_curve(qg_l_t) * 0.014 * bw;
+        let qg_amp_r = -quad_curve(qg_r_t) * 0.014 * bw;
         let hg_scale = |t: f32| if t < 0.0 { 0.018 * bw } else { 0.030 * bw };
-        let hg_amp_l = quad_curve(hg_l_t) * hg_scale(hg_l_t);
-        let hg_amp_r = quad_curve(hg_r_t) * hg_scale(hg_r_t);
-        let tp_amp_l = -(quad_curve(tp_l_t) * 0.042 + fhw_t * 0.030) * bw; // +temple/+forehead_width fills outward
-        let tp_amp_r = -(quad_curve(tp_r_t) * 0.042 + fhw_t * 0.030) * bw;
-        let cs_amp_l = cs_l_t * 0.032 * bw;
-        let cs_amp_r = cs_r_t * 0.032 * bw;
-        let sxb_amp = sxb_t * 0.032 * bw;
-        let cl_amp = quad_curve(cl_t) * 0.034 * fh;
-        let dxb_amp = dxb_t * 0.032 * fh;
+        let hg_amp_l = -quad_curve(hg_l_t) * hg_scale(hg_l_t);
+        let hg_amp_r = -quad_curve(hg_r_t) * hg_scale(hg_r_t);
+        let tp_amp_l = -quad_curve(tp_l_t) * 0.042 * bw;
+        let tp_amp_r = -quad_curve(tp_r_t) * 0.042 * bw;
+        let sxb_amp = if p.shouxiaba != 0.0 {
+            (p.shouxiaba / 100.0).clamp(-1.0, 1.0) * 0.032 * bw
+        } else {
+            0.0
+        };
 
         let mut inward_left = [0.0f32; CONTOUR_KNOTS];
         let mut inward_right = [0.0f32; CONTOUR_KNOTS];
-        let dy_left = [0.0f32; CONTOUR_KNOTS];
-        let dy_right = [0.0f32; CONTOUR_KNOTS];
 
-        let mut any_nonzero = false;
+        let mut any_nonzero = !chin_pushes.is_empty();
         for k in 0..CONTOUR_KNOTS {
             let t = k as f32 / (CONTOUR_KNOTS - 1) as f32;
             // Smooth C² raised-cosine anatomical basis curves along normalized vertical jaw coordinate `t`:
             // t=0.00 temple, t=0.24 zygoma, t=0.48 masseter, t=0.64 jaw angle, t=0.80 mandible, t=1.00 chin.
-            // Focus `b_cs` on the lower chin tip sides so `chin_sharp` stays distinct from `v_face`.
             let b_tp = raised_cosine(t, 0.06, 0.14);
             let b_qg = raised_cosine(t, 0.28, 0.27);
             let b_slim = raised_cosine(t, 0.64, 0.42) * smoothstep(0.10, 0.30, t) * smoothstep(1.0, 0.86, t);
             let b_hg = raised_cosine(t, 0.62, 0.29);
-            let b_cs = raised_cosine(t, 0.87, 0.17) * smoothstep(1.0, 0.94, t);
-            let b_sxb = raised_cosine(t, 0.76, 0.30) * smoothstep(1.0, 0.86, t);
 
-            // V-face and symmetry live in UV and TPS. Keep the zero additions for signed-zero parity.
-            let side_in_l = 0.0 + qg_amp_l * b_qg
-                + hg_amp_l * b_hg
-                + tp_amp_l * b_tp
-                + cs_amp_l * b_cs
-                + sxb_amp * b_sxb;
-            let side_in_r = 0.0 + qg_amp_r * b_qg
-                + hg_amp_r * b_hg
-                + tp_amp_r * b_tp
-                + cs_amp_r * b_cs
-                + sxb_amp * b_sxb;
+            let mut side_in_l = qg_amp_l * b_qg + hg_amp_l * b_hg + tp_amp_l * b_tp;
+            let mut side_in_r = qg_amp_r * b_qg + hg_amp_r * b_hg + tp_amp_r * b_tp;
+            if sxb_amp != 0.0 {
+                let legacy = sxb_amp * (raised_cosine(t, 0.76, 0.30) * smoothstep(1.0, 0.86, t));
+                side_in_l += legacy;
+                side_in_r += legacy;
+            }
 
             let raw_in_l = (side_in_l + slim_amp * slim_l_t * b_slim) * yaw_l + 0.0;
             let raw_in_r = (side_in_r + slim_amp * slim_r_t * b_slim) * yaw_r + 0.0;
             // Per-knot geometric half-width safety cap: never narrow any cross-section of the chin
-            // or jaw by more than 22% of its actual half-width, mathematically preventing pointy
-            // pinched "beak" chins even when `chin_sharp + shouxiaba + v_face` are all at +100.
+            // or jaw by more than 22% of its actual half-width in this contour basis.
             let half_l = (-x_left[k]).max(0.06 * bw);
             let half_r = x_right[k].max(0.06 * bw);
             let max_in_l = (0.068 * bw).min(0.22 * half_l).max(1.0);
@@ -282,8 +263,10 @@ impl CanonicalContourField {
         }
 
         let mut any_nonzero = any_nonzero || fluency_left.active || fluency_right.active;
-        // Unified saturated chin-tip vertical projection (`chin_len`, `dianxiaba`, `chin_sharp`).
-        let raw_chin_dy = cl_amp + dxb_amp + cs_t * 0.014 * fh;
+        let mut raw_chin_dy = quad_curve(cl_t) * 0.034 * fh;
+        if p.dianxiaba != 0.0 {
+            raw_chin_dy += (p.dianxiaba / 100.0).clamp(-1.0, 1.0) * 0.032 * fh;
+        }
         let max_chin_dy = (0.044 * fh).max(1.0);
         let chin_dy = max_chin_dy * (raw_chin_dy / max_chin_dy).tanh();
         if chin_dy.abs() > 0.05 {
@@ -332,8 +315,7 @@ impl CanonicalContourField {
             x_right,
             inward_left,
             inward_right,
-            dy_left,
-            dy_right,
+            chin_pushes,
             chin_pt: lm[0],
             chin_dy,
             fluency_grid,
@@ -423,8 +405,6 @@ impl CanonicalContourField {
             let xr = lerp(&self.x_right);
             let in_l = lerp(&self.inward_left);
             let in_r = lerp(&self.inward_right);
-            let dy_l = lerp(&self.dy_left);
-            let dy_r = lerp(&self.dy_right);
             // Per-side anatomical span so a turned-away far side on a 3/4 profile never
             // shrinks the falloff radius of the visible near cheek.
             let span_l = (-xl).max(0.28 * self.bw);
@@ -434,9 +414,9 @@ impl CanonicalContourField {
             //   - inside cheek (`dist_in >= 0`): tighter decay (`0.34 -> 0.62`) near upper temples
             //     when filling outward so temple expansion never pulls the outer eye corners.
             //   - outside jaw (`dist_in < 0`): slightly wider decay when filling outward.
-            let eval_side = |x_edge: f32, side_sign: f32, side_span: f32, inward: f32, dy_s: f32| -> (f32, f32) {
-                if inward.abs() < 1e-4 && dy_s.abs() < 1e-4 {
-                    return (0.0, 0.0);
+            let eval_side = |x_edge: f32, side_sign: f32, side_span: f32, inward: f32| {
+                if inward.abs() < 1e-4 {
+                    return 0.0;
                 }
                 let dist_in = side_sign * (lx - x_edge);
                 let in_frac = if inward < 0.0 {
@@ -454,16 +434,13 @@ impl CanonicalContourField {
                     let c = 0.5 * (1.0 + (std::f32::consts::PI * u).cos());
                     c * c
                 } * v_env;
-                (-side_sign * inward * w, -dy_s * w)
+                -side_sign * inward * w
             };
 
-            let (dlx, dly) = eval_side(xl, 1.0, span_l, in_l, dy_l);
-            let (drx, dry) = eval_side(xr, -1.0, span_r, in_r, dy_r);
-            d_local_x += dlx + drx;
-            d_local_y += dly + dry;
+            d_local_x += eval_side(xl, 1.0, span_l, in_l) + eval_side(xr, -1.0, span_r, in_r);
         }
 
-        // Broad smooth chin-tip vertical arch (`chin_len`, `dianxiaba`, `chin_sharp`),
+        // Broad smooth chin-tip vertical arch (`chin_len`, `dianxiaba`),
         // tapered cleanly below the lower lip so the mouth stays untouched and the chin projects
         // gracefully without forming a narrow triangular nub.
         if self.chin_dy.abs() > 0.05 {
@@ -502,6 +479,16 @@ impl CanonicalContourField {
         d_local_x += f_local_x;
         d_local_y += f_local_y;
 
+        for push in &self.chin_pushes {
+            let rx = sx - push.center[0];
+            let ry = sy - push.center[1];
+            let r2 = rx * rx + ry * ry;
+            if r2 < push.radius * push.radius {
+                let w = raised_cosine(r2.sqrt(), 0.0, push.radius);
+                d_local_x -= crate::warp::dot(push.delta, self.ex) * w;
+                d_local_y -= crate::warp::dot(push.delta, self.ey) * w;
+            }
+        }
         if d_local_x.abs() < 1e-4 && d_local_y.abs() < 1e-4 {
             return (0.0, 0.0);
         }
