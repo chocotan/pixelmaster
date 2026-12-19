@@ -77,6 +77,17 @@ pub(super) fn build_local_control_templates(
     let allowed = valid_canvas && selection_valid;
     let mut templates = Vec::with_capacity(FeatureKey::ALL.len());
     for feature in FeatureKey::ALL {
+        if feature == FeatureKey::SlimNeck {
+            let (_, applicable, reason) =
+                crate::warp::neck_anchors::estimate_all_selected_necks(a, active_face);
+            templates.push(CachedFeatureTemplate {
+                feature_key: feature,
+                applicable,
+                reason,
+                zones: Vec::new(),
+            });
+            continue;
+        }
         let mut reason = if !valid_canvas {
             "invalid source dimensions"
         } else if !selection_valid {
@@ -89,8 +100,18 @@ pub(super) fn build_local_control_templates(
         let mut successes = 0;
         let mut failures = 0;
         let mut zones = Vec::new();
+        let is_neck_mesh = matches!(feature, FeatureKey::NeckLen | FeatureKey::SwanNeck);
+        let check_back = feature.supports_negative();
         if allowed {
             for &owner in &owners {
+                if is_neck_mesh
+                    && owner.face_index.is_some()
+                    && zones
+                        .iter()
+                        .any(|z: &CachedOwnerZone| z.owner.face_index == owner.face_index)
+                {
+                    continue;
+                }
                 let built = match feature {
                     FeatureKey::LittleHead
                     | FeatureKey::NeckLen
@@ -110,22 +131,27 @@ pub(super) fn build_local_control_templates(
                         let head = feature == FeatureKey::LittleHead;
                         points.retain(|pt| {
                             in_canvas(pt.position, m.dims)
-                                && (pt.point_kind == PointKind::Fixed
-                                    || [pt.position, pt.move_to, pt.move_back].into_iter().all(
-                                        |q| {
-                                            !m.hand(q)
-                                                && (head || !m.protected_head(q))
-                                                && !a.context.faces.iter().enumerate().any(
-                                                    |(i, f)| {
-                                                        Some(i) != owner.face_index
-                                                            && contains(f.bbox, q)
-                                                    },
-                                                )
-                                                && !m
+                                && (pt.point_kind == PointKind::Fixed || {
+                                    let probe_ok = |q| {
+                                        !m.hand(q)
+                                            && (head
+                                                || if is_neck_mesh {
+                                                    !m.protected_face_core(q)
+                                                } else {
+                                                    !m.protected_head(q)
+                                                })
+                                            && !a.context.faces.iter().enumerate().any(|(i, f)| {
+                                                Some(i) != owner.face_index && contains(f.bbox, q)
+                                            })
+                                            && (is_neck_mesh
+                                                || !m
                                                     .owner(q)
-                                                    .is_some_and(|i| Some(i) != owner.pose_index)
-                                        },
-                                    ))
+                                                    .is_some_and(|i| Some(i) != owner.pose_index))
+                                    };
+                                    probe_ok(pt.position)
+                                        && probe_ok(pt.move_to)
+                                        && (!check_back || probe_ok(pt.move_back))
+                                })
                         });
                         if !points.iter().any(|pt| pt.point_kind == PointKind::Variable) {
                             reason = "all variable guides intersect protected material";

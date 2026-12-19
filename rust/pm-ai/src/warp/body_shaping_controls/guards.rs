@@ -154,6 +154,11 @@ pub(super) fn protection(
             for &p in pts.iter().step_by(4) {
                 guards.push(fixed(center(p)));
             }
+            if matches!(feature, FeatureKey::NeckLen | FeatureKey::SwanNeck) && pts.len() == 194 {
+                for &p in pts[109..142].iter().step_by(2) {
+                    guards.push(fixed(center(p)));
+                }
+            }
         }
     }
     for (i, pose) in m.a.context.poses.iter().enumerate() {

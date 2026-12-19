@@ -38,6 +38,8 @@ pub mod body_shaping_mesh;
 pub mod body_shaping_program;
 pub mod dense;
 mod face;
+pub(crate) mod neck_anchors;
+pub(crate) mod neck_local_warp;
 mod uv_mesh;
 #[cfg(test)]
 mod tests;

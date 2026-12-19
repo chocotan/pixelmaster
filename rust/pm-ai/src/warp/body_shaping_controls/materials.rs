@@ -19,7 +19,6 @@ const MAX_PROXY_SIDE: u32 = 2048;
 pub(super) const SEMANTIC_WHOLE_PERSON: usize = 0;
 const SEMANTIC_HAIR: usize = 5;
 const SEMANTIC_ALL_FACE: usize = 12;
-pub(super) const SEMANTIC_NECK_SKIN: usize = 13;
 pub(super) const SEMANTIC_THRESHOLD: u8 = 128;
 
 const LOCAL_CLASS_LIMB_MIN: u8 = 1;
@@ -158,11 +157,16 @@ impl<'a> Materials<'a> {
         }
     }
 
+    pub(super) fn protected_face_core(&self, p: P) -> bool {
+        self.a.context.faces.iter().any(|f| contains(f.bbox, p))
+            || self
+                .semantic(p, SEMANTIC_ALL_FACE)
+                .is_some_and(|v| v >= SEMANTIC_THRESHOLD)
+    }
+
     pub(super) fn protected_head(&self, p: P) -> bool {
         let faces = &self.a.context.faces;
-        if faces.iter().any(|f| contains(f.bbox, p))
-            || self.semantic(p, SEMANTIC_ALL_FACE).is_some_and(|v| v >= SEMANTIC_THRESHOLD)
-        {
+        if self.protected_face_core(p) {
             return true;
         }
         if !self.semantic(p, SEMANTIC_HAIR).is_some_and(|v| v >= SEMANTIC_THRESHOLD) { return false; }

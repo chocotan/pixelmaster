@@ -7,11 +7,12 @@
 mod local_mesh;
 
 use super::{
-    body_shaping_controls::build_local_controls,
+    body_shaping_controls::{build_local_controls, FeatureKey},
     body_shaping_height_items::{
         prepare_height, HeightPrepareErrorKind, OrientedHeightStatus, PreparedOrientedHeight,
     },
     body_shaping_legs::{prepare_long_legs, LegDisposition, PreparedLegWarp},
+    neck_local_warp::PreparedNeckLocalWarp,
     LiquifyParams,
 };
 use crate::{
@@ -95,6 +96,7 @@ pub struct PreparedBodyProgram<'a> {
     stage1: RawBodyScene<'a>,
     stage2: RawBodyScene<'a>,
     locals: Vec<LocalMesh>,
+    neck_warp: Option<PreparedNeckLocalWarp>,
     legs: Option<PreparedLegWarp>,
     height: Option<PreparedOrientedHeight>,
     pub report: BodySupportReport,
@@ -295,10 +297,12 @@ impl<'a> PreparedBodyProgram<'a> {
             stage1: RawBodyScene::new(first)?,
             stage2: RawBodyScene::new(second)?,
             locals: Vec::new(),
+            neck_warp: None,
             legs: None,
             height: None,
             report: BodySupportReport::default(),
         };
+        let has_ai_stages = (base_available && p.body_slim != 0.0) || second_available;
         program.report.add(
             "bodySlim",
             p.body_slim,
@@ -314,7 +318,20 @@ impl<'a> PreparedBodyProgram<'a> {
             second_reason,
         );
         let controls = build_local_controls(a, p, active_face);
+        let mut slim_neck_report_idx: Option<(usize, f32)> = None;
         for support in controls.support {
+            if support.feature_key == FeatureKey::SlimNeck {
+                let idx = program.report.features.len();
+                program.report.add(
+                    support.feature_key.as_str(),
+                    support.requested_value,
+                    false,
+                    support.applicable,
+                    support.reason,
+                );
+                slim_neck_report_idx = Some((idx, support.requested_value));
+                continue;
+            }
             let mut applied = 0;
             let mut unavailable = 0;
             let mut any_capped = false;
@@ -397,6 +414,33 @@ impl<'a> PreparedBodyProgram<'a> {
                 support.applicable && (applied > 0 || unavailable == 0),
                 reason,
             );
+        }
+        if let Some((slot_idx, raw_slim_neck)) = slim_neck_report_idx {
+            let has_upstream = has_ai_stages || !program.locals.is_empty();
+            let outcome = PreparedNeckLocalWarp::prepare(
+                a,
+                raw_slim_neck,
+                active_face,
+                has_upstream,
+                |pt| {
+                    Ok(program
+                        .forward_before_legs([pt[0] + 0.5, pt[1] + 0.5])?
+                        .map(|q| [q[0] - 0.5, q[1] - 0.5]))
+                },
+            )?;
+            program.neck_warp = outcome.warp;
+            let entry = &mut program.report.features[slot_idx];
+            entry.applied = outcome.applied;
+            entry.status = if raw_slim_neck == 0.0 {
+                BodySupportStatus::Inactive
+            } else if outcome.applied {
+                BodySupportStatus::Applied
+            } else if outcome.available {
+                BodySupportStatus::Inactive
+            } else {
+                BodySupportStatus::NotApplicable
+            };
+            entry.reason = outcome.reason;
         }
         if p.long_legs != 0.0 || p.body_height != 0.0 {
             let mut poses = a.context.poses.clone();
@@ -546,6 +590,12 @@ impl<'a> PreparedBodyProgram<'a> {
         for mesh in &self.locals {
             p = mesh.map(p, false);
         }
+        if let Some(neck) = &self.neck_warp {
+            let Some(fwd) = neck.forward_pixel_center([p[0] - 0.5, p[1] - 0.5]) else {
+                return Ok(None);
+            };
+            p = [fwd[0] + 0.5, fwd[1] + 0.5];
+        }
         ensure!(
             p.iter().all(|v| v.is_finite()),
             "body forward geometry is not finite"
@@ -565,6 +615,10 @@ impl<'a> PreparedBodyProgram<'a> {
         }
         if let Some(legs) = &self.legs {
             p = legs.inverse_top_left(p).unwrap_or(p);
+        }
+        if let Some(neck) = &self.neck_warp {
+            let inv = neck.inverse_pixel_center([p[0] - 0.5, p[1] - 0.5]);
+            p = [inv[0] + 0.5, inv[1] + 0.5];
         }
         for mesh in self.locals.iter().rev() {
             p = mesh.map(p, true);

@@ -1,15 +1,14 @@
 //! Head and neck frame construction, crown/neck sectioning, and control-point builders.
 
 use super::geom::{
-    add, center, dot, face_points, fixed, kp, len, mix, mul, normal, sub, unit, variable,
-    BuildResult, KP_LEFT_SHOULDER, KP_RIGHT_SHOULDER, P,
+    add, center, dot, face_points, fixed, mix, mul, normal, sub, unit, variable, BuildResult, P,
 };
 use super::materials::{
-    extent, pose_for, section, width_points, Materials, Sample, Section, SEMANTIC_NECK_SKIN,
-    SEMANTIC_WHOLE_PERSON,
+    extent, section, width_points, Materials, Sample, Section, SEMANTIC_WHOLE_PERSON,
 };
 use super::{ControlOwner, FeatureKey};
 use crate::warp::body_shaping_mesh::PointKind;
+use crate::warp::neck_anchors::estimate_neck_anchors_for_face;
 
 struct HeadFrame {
     c: P,
@@ -137,82 +136,61 @@ pub(super) fn head_neck_points(
         }
         return Ok(points);
     }
-    let pose = pose_for(m, owner)?;
-    let shoulder = mix(
-        kp(pose, KP_LEFT_SHOULDER).ok_or("neck requires visible shoulders")?,
-        kp(pose, KP_RIGHT_SHOULDER).ok_or("neck requires visible shoulders")?,
-        0.5,
-    );
-    let chin = add(f.c, mul(f.down, f.chin));
-    let down = unit(sub(shoulder, chin)).ok_or("no reliable chin-to-shoulder neck axis")?;
-    if dot(down, f.down) < 0.5 {
-        return Err("chin and shoulders do not define a visible neck");
+    let face_index = owner.face_index.ok_or("requires Face106/194 material")?;
+    let anc = estimate_neck_anchors_for_face(m.a, face_index)?;
+    if anc.overlap_blocked {
+        return Err("neck blocked by neighboring face overlap guard");
     }
-    let n = normal(down);
-    if m.bank.is_none() {
-        return Err("requires visible NeckSkin semantics");
-    }
-    let mut sections: Vec<(f32, Section)> = Vec::new();
-    let mut last_neck_err = "no closed, unambiguous mask cross-section";
-    for t in [0.16_f32, 0.28, 0.40, 0.52, 0.64, 0.76] {
-        let c = mix(chin, shoulder, t);
-        match section(c, n, extent(m, owner), m.step, |p| {
-            m.scene_sample(owner, p, SEMANTIC_NECK_SKIN)
-        }) {
-            Ok(sec) => {
-                if sections.last().is_some_and(|(_, prev)| {
-                    (prev.width / sec.width).max(sec.width / prev.width) > 1.85
-                }) {
-                    last_neck_err = "neck contour changes too abruptly; possible occlusion";
-                    continue;
-                }
-                sections.push((t, sec));
-            }
-            Err(err) => {
-                last_neck_err = err;
-            }
-        }
-    }
-    let neck_span = sections
-        .last()
-        .zip(sections.first())
-        .map_or(0.0, |(hi, lo)| hi.0 - lo.0);
-    if sections.len() < 2 || neck_span < 0.20 {
-        return Err(last_neck_err);
-    }
+
+    let down = anc.u_neck;
+    let n = anc.u_lat;
+    let neck_top = center(anc.neck_top_c);
+    let neck_bot = center(anc.neck_bot_c);
     let mut points = Vec::new();
-    for &(t, sec) in &sections {
+    for t in [0.22_f32, 0.44, 0.66, 0.88] {
+        let c = mix(neck_top, neck_bot, t);
+        let hw = anc.half_w_top + (anc.half_w_bot - anc.half_w_top) * t;
+        let sec = Section {
+            c,
+            ends: [sub(c, mul(n, hw)), add(c, mul(n, hw))],
+            width: 2.0 * hw,
+        };
+        let axial_weight = 1.0 - (2.0 * t - 1.0).abs();
         if feature == FeatureKey::NeckLen {
+            let delta = mul(down, -anc.neck_len * 0.18 * axial_weight);
             for p in [sec.ends[0], sec.c, sec.ends[1]] {
-                points.push(variable(
-                    p,
-                    mul(
-                        down,
-                        -len(sub(shoulder, chin)) * 0.15 * (1.0 - (2.0 * t - 1.0).abs()),
-                    ),
-                ));
+                points.push(variable(p, delta));
             }
         } else {
             width_points(&mut points, sec, false, 0.15);
             if feature == FeatureKey::SwanNeck {
+                let delta = mul(down, -anc.neck_len * 0.12 * axial_weight);
                 for point in points
                     .iter_mut()
                     .rev()
                     .take(3)
                     .filter(|p| p.point_kind == PointKind::Variable)
                 {
-                    let delta = mul(
-                        down,
-                        -len(sub(shoulder, chin)) * 0.10 * (1.0 - (2.0 * t - 1.0).abs()),
-                    );
                     point.move_to = add(point.move_to, delta);
                     point.move_back = sub(point.move_back, delta);
                 }
             }
         }
     }
-    for c in [chin, shoulder] {
-        for offset in [-f.width * 0.6, 0.0, f.width * 0.6] {
+    if feature == FeatureKey::SwanNeck {
+        // Gentle trapezius / inner-shoulder depression when shoulders are visible.
+        if let (Some(sh_l), Some(sh_r)) = (anc.shoulder_left, anc.shoulder_right) {
+            let drop_delta = mul(down, anc.neck_len * 0.10);
+            for (neck_corner, sh) in [(center(anc.kp1), center(sh_l)), (center(anc.kp20), center(sh_r))]
+            {
+                let trap = mix(neck_corner, sh, 0.45);
+                points.push(variable(trap, drop_delta));
+            }
+        }
+    }
+    let bot_rail = add(neck_bot, mul(down, anc.neck_len * 0.22));
+    for c in [neck_top, bot_rail] {
+        for offset in [-anc.frontal_jaw_w * 0.6, 0.0, anc.frontal_jaw_w * 0.6] {
             points.push(fixed(add(c, mul(n, offset))));
         }
     }

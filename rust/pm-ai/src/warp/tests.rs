@@ -372,7 +372,7 @@ use super::face::*;
             for support in controls.support.iter().filter(|s| s.requested_value != 0.0) {
                 let rendered = build.body_support.features.iter().find(|s| s.feature_key == support.feature_key.as_str()).unwrap();
                 assert_eq!(rendered.raw_value, support.requested_value);
-                assert_eq!(rendered.applied, !controls.zones.is_empty());
+                assert_eq!(rendered.applied, support.applicable);
             }
         }
     }

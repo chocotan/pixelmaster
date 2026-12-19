@@ -129,17 +129,22 @@ impl FeatureKey {
         }
     }
 
-    fn intensity(self, raw: f32) -> f32 {
-        let min = match self {
+    pub(super) fn supports_negative(self) -> bool {
+        matches!(
+            self,
             Self::LittleHead
-            | Self::NeckLen
-            | Self::SlimArm
-            | Self::ChestEnlarge
-            | Self::ShoulderWidth
-            | Self::WaistLen
-            | Self::UpperBodyLen => -1.0,
-            _ => 0.0,
-        };
+                | Self::NeckLen
+                | Self::SlimNeck
+                | Self::SlimArm
+                | Self::ChestEnlarge
+                | Self::ShoulderWidth
+                | Self::WaistLen
+                | Self::UpperBodyLen
+        )
+    }
+
+    fn intensity(self, raw: f32) -> f32 {
+        let min = if self.supports_negative() { -1.0 } else { 0.0 };
         (raw / 100.0).clamp(min, 1.0)
     }
 }
