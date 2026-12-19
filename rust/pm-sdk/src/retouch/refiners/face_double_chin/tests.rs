@@ -117,6 +117,7 @@ fn fixture(name: &str) -> (Context, Roi) {
         proxy_height: proxy,
         person_count: 1,
         local_tone_bank: Some(bank),
+        hat_mask: None,
         face_mask_rgba: None,
         retouch_patches: vec![],
         slot_faces,

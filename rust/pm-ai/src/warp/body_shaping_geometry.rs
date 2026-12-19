@@ -245,6 +245,255 @@ impl LongLegMesh {
     }
 }
 
+/// Dominant anatomical leg axis orientation in image space.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LegOrientation {
+    /// Upright subject: head toward top (`y = 0`), feet toward bottom (`y = H`).
+    VerticalDown,
+    /// Inverted subject: head toward bottom (`y = H`), feet toward top (`y = 0`).
+    VerticalUp,
+    /// Reclining subject: head toward left (`x = 0`), feet toward right (`x = W`).
+    HorizontalRight,
+    /// Reclining subject: head toward right (`x = W`), feet toward left (`x = 0`).
+    HorizontalLeft,
+}
+
+impl LegOrientation {
+    /// Length of the canvas along the leg-extension axis (`H` for vertical, `W` for horizontal).
+    pub fn axis_len(self, canvas: [f32; 2]) -> f32 {
+        match self {
+            Self::VerticalDown | Self::VerticalUp => canvas[1],
+            Self::HorizontalRight | Self::HorizontalLeft => canvas[0],
+        }
+    }
+
+    /// Length of the canvas perpendicular to the leg-extension axis.
+    pub fn cross_len(self, canvas: [f32; 2]) -> f32 {
+        match self {
+            Self::VerticalDown | Self::VerticalUp => canvas[0],
+            Self::HorizontalRight | Self::HorizontalLeft => canvas[1],
+        }
+    }
+
+    /// Unit vector pointing from head toward feet in top-left image coordinates.
+    pub fn head_to_feet_unit(self) -> [f32; 2] {
+        match self {
+            Self::VerticalDown => [0.0, 1.0],
+            Self::VerticalUp => [0.0, -1.0],
+            Self::HorizontalRight => [1.0, 0.0],
+            Self::HorizontalLeft => [-1.0, 0.0],
+        }
+    }
+
+    pub fn is_horizontal(self) -> bool {
+        matches!(self, Self::HorizontalRight | Self::HorizontalLeft)
+    }
+
+    /// Convert a continuous top-left point `[x, y]` into `[cross, along]`, where
+    /// `along = 0` is the feet-side border and `along = axis_len` is the head-side border.
+    pub fn to_oriented(self, [x, y]: [f32; 2], [w, h]: [f32; 2]) -> [f32; 2] {
+        match self {
+            Self::VerticalDown => [x, h - y],
+            Self::VerticalUp => [x, y],
+            Self::HorizontalRight => [y, w - x],
+            Self::HorizontalLeft => [y, x],
+        }
+    }
+
+    /// Convert `[cross, along]` back into continuous top-left coordinates `[x, y]`.
+    pub fn from_oriented(self, [cross, along]: [f32; 2], [w, h]: [f32; 2]) -> [f32; 2] {
+        match self {
+            Self::VerticalDown => [cross, h - along],
+            Self::VerticalUp => [cross, along],
+            Self::HorizontalRight => [w - along, cross],
+            Self::HorizontalLeft => [along, cross],
+        }
+    }
+}
+
+/// Five-row, ten-vertex full-span triangle-strip mesh supporting all four orientations.
+///
+/// Rows are stored strictly descending along the oriented foot-to-head axis:
+/// `[far_edge (= axis_len), hip, knee, ankle, near_edge (= 0)]`.
+/// Strip 0 (`far_edge .. hip`) is exact identity; strips 1..3 deform thigh, calf, and
+/// translate or contract the foot/floor band continuously with zero folds.
+#[derive(Debug, Clone, PartialEq)]
+pub struct LongLegStripMesh {
+    canvas: [f32; 2],
+    orientation: LegOrientation,
+    rows: [HorizontalControlLine; 5],
+    budget: LongLegBudget,
+}
+
+impl LongLegStripMesh {
+    /// Construct and validate a 5-row (10-vertex) oriented triangle-strip mesh.
+    pub fn new(
+        canvas: [f32; 2],
+        orientation: LegOrientation,
+        rows: [HorizontalControlLine; 5],
+        budget: LongLegBudget,
+    ) -> Result<Self, GeometryError> {
+        validate_canvas(canvas[0], canvas[1])?;
+        let axis = orientation.axis_len(canvas);
+        if !rows
+            .iter()
+            .all(|r| r.source_y.is_finite() && r.target_y.is_finite())
+        {
+            return Err(GeometryError("long-leg strip rows must be finite"));
+        }
+        for pair in rows.windows(2) {
+            let src_span = pair[0].source_y - pair[1].source_y;
+            let dst_span = pair[0].target_y - pair[1].target_y;
+            let conv_src = (axis - pair[1].source_y) - (axis - pair[0].source_y);
+            let conv_dst = (axis - pair[1].target_y) - (axis - pair[0].target_y);
+            if !src_span.is_finite()
+                || !dst_span.is_finite()
+                || src_span <= 0.0
+                || dst_span <= 0.0
+                || !conv_src.is_finite()
+                || !conv_dst.is_finite()
+                || conv_src <= 0.0
+                || conv_dst <= 0.0
+            {
+                return Err(GeometryError(
+                    "long-leg lines cross or collapse in f32 canvas coordinates",
+                ));
+            }
+        }
+        Ok(Self {
+            canvas,
+            orientation,
+            rows,
+            budget,
+        })
+    }
+
+    pub fn orientation(&self) -> LegOrientation {
+        self.orientation
+    }
+
+    /// All five rows `[far_edge, hip, knee, ankle, near_edge]` in oriented axis coordinates.
+    pub fn rows(&self) -> &[HorizontalControlLine; 5] {
+        &self.rows
+    }
+
+    /// The four active control lines `[hip, knee, ankle, near_edge]` in oriented axis coordinates.
+    pub fn active_lines(&self) -> &[HorizontalControlLine] {
+        &self.rows[1..5]
+    }
+
+    pub fn budget(&self) -> LongLegBudget {
+        self.budget
+    }
+
+    /// Emit the exact 10-vertex 5-row triangle strip `(source_vertices, target_vertices)`
+    /// in continuous top-left image coordinates, ordered from near (feet) edge to far (head) edge.
+    pub fn strip_vertices(&self) -> ([[f32; 2]; 10], [[f32; 2]; 10]) {
+        let cross = self.orientation.cross_len(self.canvas);
+        let mut src = [[0.0_f32; 2]; 10];
+        let mut dst = [[0.0_f32; 2]; 10];
+        for (strip_idx, row) in self.rows.iter().rev().enumerate() {
+            src[strip_idx * 2] = self.orientation.from_oriented([0.0, row.source_y], self.canvas);
+            src[strip_idx * 2 + 1] = self
+                .orientation
+                .from_oriented([cross, row.source_y], self.canvas);
+            dst[strip_idx * 2] = self.orientation.from_oriented([0.0, row.target_y], self.canvas);
+            dst[strip_idx * 2 + 1] = self
+                .orientation
+                .from_oriented([cross, row.target_y], self.canvas);
+        }
+        (src, dst)
+    }
+
+    /// 1D forward evaluation along the oriented foot-to-head axis.
+    pub fn forward_axis(&self, source_along: f32) -> f32 {
+        if !source_along.is_finite() {
+            return source_along;
+        }
+        if source_along >= self.rows[1].source_y {
+            return source_along;
+        }
+        for pair in self.rows[1..5].windows(2) {
+            if source_along <= pair[0].source_y && source_along >= pair[1].source_y {
+                let span = pair[0].source_y - pair[1].source_y;
+                if span <= 0.0 {
+                    return pair[0].target_y;
+                }
+                let t = (pair[0].source_y - source_along) / span;
+                return pair[0].target_y + t * (pair[1].target_y - pair[0].target_y);
+            }
+        }
+        // Extend below near edge by rigid bottom translation.
+        source_along + (self.rows[4].target_y - self.rows[4].source_y)
+    }
+
+    /// Source-to-target map in continuous top-left coordinates.
+    pub fn forward_top_left(&self, point: [f32; 2]) -> Option<[f32; 2]> {
+        self.map_top_left(point, false)
+    }
+
+    /// Target-to-source map in continuous top-left coordinates.
+    pub fn inverse_top_left(&self, point: [f32; 2]) -> Option<[f32; 2]> {
+        self.map_top_left(point, true)
+    }
+
+    fn map_top_left(&self, [x, y]: [f32; 2], inverse: bool) -> Option<[f32; 2]> {
+        if !x.is_finite() || !y.is_finite() {
+            return None;
+        }
+        let cross_max = self.orientation.cross_len(self.canvas);
+        let axis_max = self.orientation.axis_len(self.canvas);
+        let [cross, along_query] = self.orientation.to_oriented([x, y], self.canvas);
+        if cross < 0.0 || cross > cross_max {
+            return None;
+        }
+        // Transform endpoints in top-left/native axis order to avoid f32 endpoint cancellation.
+        let invert_axis = matches!(
+            self.orientation,
+            LegOrientation::VerticalDown | LegOrientation::HorizontalRight
+        );
+        let native_coord = |along: f32| if invert_axis { axis_max - along } else { along };
+        let q = if invert_axis {
+            axis_max - along_query
+        } else {
+            along_query
+        };
+        for pair in self.rows.windows(2) {
+            let (from0, to0) = if inverse {
+                (native_coord(pair[0].target_y), native_coord(pair[0].source_y))
+            } else {
+                (native_coord(pair[0].source_y), native_coord(pair[0].target_y))
+            };
+            let (from1, to1) = if inverse {
+                (native_coord(pair[1].target_y), native_coord(pair[1].source_y))
+            } else {
+                (native_coord(pair[1].source_y), native_coord(pair[1].target_y))
+            };
+            let lo = from0.min(from1);
+            let hi = from0.max(from1);
+            if q < lo || q > hi {
+                continue;
+            }
+            let mapped = if q == from0 {
+                to0
+            } else if q == from1 {
+                to1
+            } else {
+                to0 + (q - from0) / (from1 - from0) * (to1 - to0)
+            };
+            if !mapped.is_finite() {
+                return None;
+            }
+            let out = match self.orientation {
+                LegOrientation::VerticalDown | LegOrientation::VerticalUp => [cross, mapped],
+                LegOrientation::HorizontalRight | LegOrientation::HorizontalLeft => [mapped, cross],
+            };
+            return Some(out);
+        }
+        None
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct PersonBounds {
     pub min_x: f32,

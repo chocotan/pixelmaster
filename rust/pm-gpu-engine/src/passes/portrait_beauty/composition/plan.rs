@@ -58,9 +58,8 @@ impl CompositionPlan {
         ensure!(p.face_hl[3]==0. && p.body_hl[3]==0. && p.unify[3]==0. && p.moisturize[2..]==[0.,0.],"S3 composition reserved control lanes must be zero");
         ensure!(width>0 && height>0 && canvas_width>0 && canvas_height>0,"S3 composition empty canvas");
         let amount=super::super::moisture::MoistureParams {face_amount:p.moisturize[0].max(0.),body_amount:p.moisturize[1].max(0.),reserved:[0.;2]};
-        let face_hlf_only=is_face_hlf_only_params(p);
-        let empty_face_hlf=face_hlf_only && matches!(&face_hlf,FaceHlfPlan::PerFaceRoi {regions,..} if regions.is_empty());
-        let active=coverage!=super::super::resource_plan::MaskCoverage::Empty && native_enabled(p) && !empty_face_hlf;
+        let empty_hlf=is_hlf_only_params(p) && !hlf_has_work(p,&face_hlf);
+        let active=coverage!=super::super::resource_plan::MaskCoverage::Empty && native_enabled(p) && !empty_hlf;
         let moisture=super::super::moisture::MoisturePlan::new(width,height,&amount,if active {coverage} else {super::super::resource_plan::MaskCoverage::Empty})?;
         let mut out=Self {size:[width,height],canvas:[canvas_width,canvas_height],stages:vec![],images:vec![],allocation_keys:vec![],moisture,operations:vec![],params:*p,face_hlf,refs:[0;8],final_byte:0,uniform_bytes:0,high_lut:false};
         if !active {return Ok(out);}
@@ -74,7 +73,7 @@ impl CompositionPlan {
     pub fn params(&self)->&BeautyParams {&self.params}
     pub fn halo(&self)->u32 {super::super::blur::hlf_halo_for_plan(self.canvas[0],self.canvas[1],&self.params,&self.face_hlf)}
     pub fn uses_hlf_mask(&self)->bool {self.operations.iter().any(|o|matches!(o,Operation::Compute(c) if c.textures.iter().any(|(_,r)|matches!(r,TextureRef::HlfMask))))}
-    pub fn is_face_hlf_only(&self)->bool {is_face_hlf_only_params(&self.params)}
+    pub fn is_hlf_only(&self)->bool {is_hlf_only_params(&self.params)}
     pub fn needs_hlf_lut(&self)->bool {self.operations.iter().any(|o|matches!(o,Operation::Compute(c) if c.table))}
     pub fn references(&self)->[usize;8] {self.refs}
     pub fn is_identity(&self)->bool {self.stages.is_empty()}

@@ -600,8 +600,9 @@ pub(crate) const STAGE_SPECS: [StageSpec; COUNT] = {
 /// Canonical anatomical execution order across all registered stages:
 ///   1. Facial blemishes/spots -> beard -> under-eye -> wrinkles -> deoil (BEFORE smoothing!)
 ///   2. Facial skin smoothing (Textured -> NeutralGray) on clean, spot/crease/oil-free skin
-///   3. Facial tone unification & 3D contour (FaceSkinUnify -> Wg -> Lk)
-///      (followed by Global Facial MakeupProtect restore pass when enabled)
+///      (followed by Global Facial MakeupProtect restore pass at `MAKEUP_PROTECT_ANCHOR`)
+///   3. Unprotected facial tone unification, 3D contour, makeup attenuation, volumizing,
+///      lip wrinkle repair & eyelid-tape removal (FaceSkinUnify -> Wg -> Lk -> MakeupRemoval -> Plump -> Cw -> Sypt)
 ///   4. Body, hands, neck & double chin
 ///   5. Eyes
 ///   6. Teeth
@@ -626,20 +627,20 @@ pub(crate) const EXEC_ORDER_IDS: [StageId; COUNT] = [
     S::Zzw,
     S::Flw,
     S::Mow,
-    S::Cw,
     S::Qyg,
     S::Yjfg,
-    S::Sypt,
-    // 2. Facial skin smoothing (runs after spots, wrinkles & deoil)
+    // 2. Facial skin smoothing (runs after spots, wrinkles & deoil; ends the makeup-protected window)
     S::Textured,
     S::NeutralGray,
-    // 3. Facial tone unification, 3D contour, makeup attenuation & facial volumizing
-    //    (`MakeupRemoval` & `Plump` run after `Lk` so global `makeup_protect` never reverts them)
+    // 3. Facial tone unification, 3D contour, makeup attenuation, volumizing, lip & eyelid-tape retouch
+    //    (all run after `MAKEUP_PROTECT_ANCHOR` so global `makeup_protect` never suppresses or reverts them)
     S::FaceSkinUnify,
     S::Wg,
     S::Lk,
     S::MakeupRemoval,
     S::Plump,
+    S::Cw,
+    S::Sypt,
     // 4. Body, hands, feet, neck, clavicle & double chin
     S::BodyBlemish,
     S::BodyBlemishDeep,
@@ -735,6 +736,19 @@ pub(crate) const fn stage_exec_pos(stage: usize) -> usize {
     } else {
         COUNT
     }
+}
+
+/// Last stage in `EXEC_ORDER_IDS` covered by the facial `makeup_protect` restore pass.
+/// Stages after this anchor (`FaceSkinUnify`, `Wg`, `Lk`, `MakeupRemoval`, `Plump`, `Cw`,
+/// `Sypt`, body, eye, teeth, hair, and clothes) are never reverted by `makeup_protect`.
+pub(crate) const MAKEUP_PROTECT_ANCHOR: StageId = StageId::NeutralGray;
+
+/// True when `stage` runs inside the facial makeup-protected window (`..= MAKEUP_PROTECT_ANCHOR`)
+/// and modifies facial skin (`DomainMask::FACE_SKIN`).
+#[inline]
+pub(crate) fn is_makeup_protected_stage(stage: usize) -> bool {
+    stage_exec_pos(stage) <= stage_exec_pos(MAKEUP_PROTECT_ANCHOR.index())
+        && stage_domains(stage).intersects(DomainMask::FACE_SKIN)
 }
 
 #[inline]

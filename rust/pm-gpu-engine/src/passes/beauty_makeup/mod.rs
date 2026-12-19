@@ -55,6 +55,8 @@ pub struct MakeupInputs<'a> {
     pub geometry: Option<&'a wgpu::Texture>,
     /// None explicitly requests the production semantic fallback for eyelids.
     pub poses: Option<[FacePose; PERSON_SLOTS]>,
+    /// Per-eye `200x200` catchlight masks (source-normalized ROIs); `None` disables catchlights.
+    pub eye_highlight: Option<&'a pm_render_contract::eye_highlight::EyeHighlightBank>,
     pub statistics: MakeupStats,
     /// Covers source, face/semantic masks, S1 geometry and SDK face selection revisions.
     pub revision_hash: u64,
@@ -186,6 +188,7 @@ impl MakeupPass {
                     0.,
                 ];
             }
+            eyes::pack_highlight(&mut packed, inputs.eye_highlight);
             let bindings = luts::prepare(context, pool, registry, params)?;
             packed.lut_offsets = bindings.offsets;
             Some(bindings)

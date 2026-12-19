@@ -143,20 +143,15 @@ impl MakeupTilePlan {
         let active = !params.is_identity() && has_coverage;
         let bright = active && params.eye_bright > 0.;
         let size = domain.full_canvas[0].min(domain.full_canvas[1]) as f32;
-        // WGSL round is ties-to-even, including the 1024/240 scale transitions.
-        let ms = (size / 720.).clamp(1., 6.).round_ties_even().clamp(1., 5.) as u32;
-        let feather_radius = if bright {
-            3 * (size / 1024.).round_ties_even().clamp(1., 3.) as u32
-        } else {
-            0
-        };
-        let detect_radius = if bright { 11 * ms } else { 0 };
+        // WGSL round is ties-to-even, including the 240 scale transitions.
+        // Catchlights are sampled from the per-eye sidecar bank: no detection/feather halo.
+        let (feather_radius, detect_radius) = (0, 0);
         let red = if active && params.eye_red > 0. {
             (size / 240.).round_ties_even().clamp(2., 12.) as u32
         } else {
             0
         };
-        let radius = (size / 720.).clamp(1., 6.);
+        let radius = (size / 360.).clamp(1.5, 8.);
         let main_negative = red.max(if bright { radius.ceil() as u32 } else { 0 });
         // pixel_bilinear unconditionally fetches b+1 even at integral centers.
         let main_positive = red.max(if bright { radius.floor() as u32 + 1 } else { 0 });
@@ -192,13 +187,7 @@ impl MakeupTilePlan {
             feather_radius,
             main_negative,
             main_positive,
-            dispatches: if !active {
-                0
-            } else if bright {
-                3
-            } else {
-                1
-            },
+            dispatches: u32::from(active),
             controls: bytemuck::bytes_of(&params.pack()).to_vec(),
             params: *params,
             covered: has_coverage,
@@ -243,19 +232,7 @@ impl MakeupTilePlan {
             origin: [0; 2],
             extent: [1; 2],
         };
-        [
-            if self.dispatches == 3 {
-                self.detect_window
-            } else {
-                dummy
-            },
-            if self.dispatches == 3 {
-                self.horizontal_window
-            } else {
-                dummy
-            },
-        ]
-        .map(|w| w.key(wgpu::TextureFormat::Rgba8Uint))
+        [dummy, dummy].map(|w| w.key(wgpu::TextureFormat::Rgba8Uint))
     }
     /// Input W + real sourceFields W + core output + two stage-specific scratch windows.
     /// Immutable curves/contour and existing bank stay owned/charged by their callers.
@@ -330,7 +307,14 @@ impl MakeupTilePlan {
         pool: &mut TexturePool,
         budget: MakeupTileBudget,
     ) -> Result<MakeupTileReservation> {
-        let buffers = if self.dispatches == 0 { 0 } else { 304 + 112 };
+        let buffers = if self.dispatches == 0 {
+            0
+        } else {
+            448 + 112
+                + (pm_render_contract::eye_highlight::EYE_HIGHLIGHT_MAX_EYES
+                    * pm_render_contract::eye_highlight::EYE_HIGHLIGHT_MASK_BYTES)
+                    as u64
+        };
         let external = budget
             .external_gpu_bytes
             .checked_add(budget.upload_bytes)

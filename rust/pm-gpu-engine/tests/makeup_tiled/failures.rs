@@ -66,6 +66,7 @@ pub fn failures() {
         mask_owner: &ctx.device,
         masks,
         poses: Some(poses()),
+        eye_highlight: None,
     };
     let wrap = |t, window| MakeupTileTexture::new(&ctx.device, t, window);
     let resources = MakeupResources {

@@ -104,7 +104,7 @@ fn returning_to_zero_geometry_discards_region_and_full_semantic_context() -> Res
             let analysis = Arc::new(PhotoAnalysis {
                 context: pm_ai::AIContext::default(),
                 source_width: 127, source_height: 191, proxy_width: 1, proxy_height: 1,
-                person_count: 0, face_mask_rgba: None, local_tone_bank: Some(vec![0; 68]),
+                person_count: 0, face_mask_rgba: None, local_tone_bank: Some(vec![0; 68]), hat_mask: None,
                 retouch_patches: vec![], slot_faces: [-1; 4],
                 person_previews: std::array::from_fn(|_| None),
                 face_flows: vec![], face_smooth_flows: vec![], body_slim_flows: vec![],

@@ -1,15 +1,36 @@
-//! Bright-eye assets and full-canvas catchlight lifetime; eye-red needs no LUT.
+//! Bright-eye assets and the per-eye catchlight bank (eye-red needs no LUT).
 use super::MakeupParams;
-use crate::lut_registry::LutId;
+use crate::{lut_registry::LutId, uniforms::makeup::MakeupUniform};
+use pm_render_contract::eye_highlight::{EyeHighlightBank, EYE_HIGHLIGHT_MASK_BYTES};
+use wgpu::util::DeviceExt;
 pub(super) fn saturation_lut(p: &MakeupParams) -> Option<LutId> {
     (p.eye_bright > 0.).then_some(LutId::EyePupilSat)
 }
-pub(super) fn scratch_extent(width: u32, height: u32, p: &MakeupParams, covered: bool) -> [u32; 2] {
-    if p.eye_bright > 0. && covered {
-        [width, height]
-    } else {
-        [1, 1]
+/// Catchlights come from the sidecar bank, so the former full-canvas scratch images are
+/// 1x1 placeholders in every configuration (kept only so resource contracts stay stable).
+pub(super) fn scratch_extent(_width: u32, _height: u32, _p: &MakeupParams, _covered: bool) -> [u32; 2] {
+    [1, 1]
+}
+/// Publish ROI count and source-normalized rectangles into the uniform block.
+pub(crate) fn pack_highlight(packed: &mut MakeupUniform, bank: Option<&EyeHighlightBank>) {
+    let Some(bank) = bank.filter(|_| packed.eyes[0] > 0.) else {
+        return;
+    };
+    packed.eye_hl[0] = bank.len() as u32;
+    for (slot, rect) in packed.eye_rects.iter_mut().zip(bank.rects()) {
+        *slot = *rect;
     }
+}
+/// Storage buffer holding the active `200x200` `RGBA8` planes (16 zero bytes when there is none).
+pub(crate) fn highlight_buffer(device: &wgpu::Device, bank: Option<&EyeHighlightBank>) -> wgpu::Buffer {
+    const EMPTY: [u8; 16] = [0; 16];
+    let bytes = bank.map_or(&EMPTY[..], |b| b.masks());
+    debug_assert!(bank.is_none_or(|b| bytes.len() == b.len() * EYE_HIGHLIGHT_MASK_BYTES));
+    device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+        label: Some("S6 eye catchlight bank"),
+        contents: bytes,
+        usage: wgpu::BufferUsages::STORAGE,
+    })
 }
 
 #[cfg(test)]
@@ -187,6 +208,7 @@ mod tests {
             }),
             geometry: Some(&geom),
             poses: None,
+            eye_highlight: None,
             statistics: MakeupStats,
             revision_hash: 1,
         };

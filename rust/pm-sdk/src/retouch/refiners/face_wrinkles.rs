@@ -5,6 +5,7 @@ use crate::retouch::guards::{
     apply_semantic_diff_gate, face_landmarks_in_roi, HeadFrame, HeadRollBelt,
 };
 use pm_ai::anatomy::lm106;
+use pm_ai::body_parser::LocalToneSemantic;
 
 /// Suppress hair strand overlap (`SEM_HAIR = 5`) inside facial wrinkle zones so
 /// bangs/wisps over forehead, temples, or cheeks are never blurred by facial wrinkle removal.
@@ -634,8 +635,46 @@ impl DeltaRefiner for PerioralZoneRefiner {
     }
 }
 
+/// Approximate source-image mouth region max side (`max(1.41 * mw, 1.41 * mh)` from landmarks,
+/// falling back to `regions.mouth`) used to attenuate lip smoothing on distant/small faces.
+fn mouth_source_max_side(context: &crate::retouch::features::Context, slot: usize) -> Option<f64> {
+    let face_id = context.analysis.slot_faces.get(slot).copied().unwrap_or(-1);
+    let fid = usize::try_from(face_id).ok()?;
+    let face = context.analysis.context.faces.get(fid)?;
+    if face.landmarks.len() == lm106::COUNT {
+        let pts = &face.landmarks[lm106::MOUTH];
+        if pts.iter().all(|p| p[0].is_finite() && p[1].is_finite()) {
+            let (mut x0, mut y0) = (f64::INFINITY, f64::INFINITY);
+            let (mut x1, mut y1) = (f64::NEG_INFINITY, f64::NEG_INFINITY);
+            for &[px, py] in pts {
+                x0 = x0.min(px as f64);
+                y0 = y0.min(py as f64);
+                x1 = x1.max(px as f64);
+                y1 = y1.max(py as f64);
+            }
+            let mw = x1 - x0;
+            let mh = y1 - y0;
+            if mw >= 4.0 && mh >= 2.0 {
+                return Some((1.41 * mw).max(1.41 * mh));
+            }
+        }
+    }
+    let regions = face.regions?;
+    let [_, _, mrx, mry] = regions.mouth;
+    if regions.mouth.iter().all(|v| v.is_finite()) && mrx > 0.0 && mry > 0.0 {
+        let mw = mrx as f64 * 1.6;
+        let mh = mry as f64 * 1.6;
+        return Some((1.41 * mw).max(1.41 * mh));
+    }
+    None
+}
+
+const SMALL_MOUTH_ATTENUATION_PX: f64 = 300.0;
+const SMALL_MOUTH_ATTENUATION_FACTOR: f32 = 0.75;
+
 /// Strict lip-only semantic guard for lip wrinkle smoothing (`Cw`):
-/// gates output to `Lips(8)` minus `Teeth(9)`, avoiding OralCavity erosion inside vermilion.
+/// gates output to `Lips` minus dilated `Teeth`, `OralCavity`, and `Hair`,
+/// and applies `0.75x` distance attenuation when the source-image mouth region is `< 300px`.
 pub(super) struct LipWrinkleRefiner;
 
 impl DeltaRefiner for LipWrinkleRefiner {
@@ -645,12 +684,23 @@ impl DeltaRefiner for LipWrinkleRefiner {
             ctx.roi,
             ctx.rect,
             ctx.edge,
-            8,
-            &[9],
+            LocalToneSemantic::Lips as usize,
+            &[
+                LocalToneSemantic::Teeth as usize,
+                LocalToneSemantic::OralCavity as usize,
+                LocalToneSemantic::Hair as usize,
+            ],
             (3, 2),
-            (0, 1),
+            (1, 1),
             delta_512,
         );
+        if mouth_source_max_side(ctx.context, ctx.roi.slot)
+            .is_some_and(|side| side < SMALL_MOUTH_ATTENUATION_PX)
+        {
+            for d in delta_512.iter_mut() {
+                *d *= SMALL_MOUTH_ATTENUATION_FACTOR;
+            }
+        }
         None
     }
 }

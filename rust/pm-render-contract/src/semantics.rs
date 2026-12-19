@@ -479,36 +479,55 @@ impl CustomMaskKindCode {
     }
 }
 
-/// Per-face High/Low Frequency (HLF) smoothing region metadata in normalized source coordinates.
+/// Which HLF pipeline instance a region belongs to.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+pub enum HlfRegionKind {
+    /// Per-face pure `FaceSkin` ROI.
+    #[default]
+    Face,
+    /// Per-person body-skin ROI (`FaceSkin`/`AllFace`, hair, and clothes excluded).
+    Body,
+}
+
+/// `face_area_pct` sentinel for Body regions without any detected face (`detailScale = 1.0`).
+pub const HLF_NO_FACE_AREA_PCT: f32 = -1.0;
+
+/// Per-person High/Low Frequency (HLF) smoothing region metadata in normalized source coordinates.
 #[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct FaceHlfRegion {
-    /// Per-face 1.125x-expanded ROI in normalized source coordinates `[x0, y0, x1, y1]` in `[0, 1]`.
+    /// Per-person 1.125x-expanded ROI in normalized source coordinates `[x0, y0, x1, y1]` in `[0, 1]`.
     pub roi_norm: [f32; 4],
     /// Full-resolution source ROI long side in pixels (`max(full_roi_w, full_roi_h)`).
     pub full_roi_side: u32,
     /// Single-face detection bounding-box area as a percentage of full source image area (`0..=100`).
+    /// Body regions without a face use [`HLF_NO_FACE_AREA_PCT`].
     pub face_area_pct: f32,
+    /// Face or Body pipeline instance.
+    #[serde(default)]
+    pub kind: HlfRegionKind,
 }
 
 impl FaceHlfRegion {
     /// Exact bit-key representation suitable for hashing and cache invalidation.
     #[inline]
-    pub fn key_bits(&self) -> ([u32; 4], u32, u32) {
+    pub fn key_bits(&self) -> ([u32; 4], u32, u32, HlfRegionKind) {
         (
             self.roi_norm.map(f32::to_bits),
             self.full_roi_side,
             self.face_area_pct.to_bits(),
+            self.kind,
         )
     }
 
     /// Returns `true` when ROI coordinates, full side, and area percentage are finite and in range.
     #[inline]
     pub fn is_valid(&self) -> bool {
+        let area_ok = (0.0..=100.0).contains(&self.face_area_pct)
+            || (self.kind == HlfRegionKind::Body && self.face_area_pct == HLF_NO_FACE_AREA_PCT);
         self.roi_norm.iter().all(|v| v.is_finite() && (0.0..=1.0).contains(v))
             && self.roi_norm[2] > self.roi_norm[0]
             && self.roi_norm[3] > self.roi_norm[1]
             && self.full_roi_side > 0
-            && self.face_area_pct.is_finite()
-            && (0.0..=100.0).contains(&self.face_area_pct)
+            && area_ok
     }
 }

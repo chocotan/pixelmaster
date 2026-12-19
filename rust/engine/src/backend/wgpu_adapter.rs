@@ -149,6 +149,22 @@ impl RenderBackend for WgpuBackend {
     ) -> Result<()> {
         WgpuBackend::set_face_hlf_data(self, w, h, rgba, regions)
     }
+    fn set_eye_highlight_bank(
+        &self,
+        bank: Option<&pm_render_contract::eye_highlight::EyeHighlightBank>,
+    ) -> Result<()> {
+        WgpuBackend::set_eye_highlight_bank(self, bank)
+    }
+    fn set_hlf_data(
+        &self,
+        w: u32,
+        h: u32,
+        rgba: &[u8],
+        regions: &[pm_render_contract::semantics::FaceHlfRegion],
+        body_planned: bool,
+    ) -> Result<()> {
+        WgpuBackend::set_hlf_data(self, w, h, rgba, regions, body_planned)
+    }
     fn set_local_mask_bank(&self, w: u32, h: u32, c: u16, b: &[u8]) -> Result<()> {
         self.publish_local_mask(w, h, c, b)
     }

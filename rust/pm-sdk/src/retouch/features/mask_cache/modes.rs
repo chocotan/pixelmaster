@@ -291,10 +291,8 @@ pub(super) fn build_makeup_removal_mask(ch: &MakeupRemovalChannels, edge: usize)
 pub(super) fn sample_prot_dilation(
     context: &Context, roi: Roi, rect: [u32; 4], edge: usize, checkpoint: Checkpoint<'_>,
 ) -> Result<(Vec<f32>, Vec<f32>)> {
-    let skip_makeup_protect = roi.mode == MaskMode::FaceSkinNoMakeupProtect;
     sample_pair_grid(context, rect, edge, checkpoint, |point| {
-        let mp = if skip_makeup_protect { 0.0 } else { point.makeup_protection() };
-        let skin = (point.mask(roi.slot, roi.semantic) * (1.0 - mp)).clamp(0.0, 1.0);
+        let skin = point.mask(roi.slot, roi.semantic).clamp(0.0, 1.0);
         (skin, point.protection(roi.slot))
     })
 }

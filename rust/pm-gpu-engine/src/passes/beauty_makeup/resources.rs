@@ -41,7 +41,6 @@ impl MakeupResourcePlan {
     ) -> Result<Self> {
         params.validate()?;
         let output = boundary.output_key([width, height])?;
-        let spatial = params.eye_bright > 0. && has_coverage;
         let scratch = super::eyes::scratch_extent(width, height, params, has_coverage);
         Ok(Self {
             boundary,
@@ -71,8 +70,6 @@ impl MakeupResourcePlan {
             layers: [1, 2, 1, 1],
             dispatches: if params.is_identity() || !has_coverage {
                 0
-            } else if spatial {
-                3
             } else {
                 1
             },

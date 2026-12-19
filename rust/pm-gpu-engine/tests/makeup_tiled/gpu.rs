@@ -222,7 +222,7 @@ impl<'a> Harness<'a> {
             0
         };
         let budget = MakeupTileBudget {
-            external_gpu_bytes: if whole && checkpoints { 3 * 304 - 416 } else { 0 },
+            external_gpu_bytes: if whole && checkpoints { 2 * 448 } else { 0 },
             additional_asset_bytes: 8 * 1024 * 1024 + extra,
             upload_bytes: staging,
             readback_bytes: staging,
@@ -365,6 +365,7 @@ impl<'a> Harness<'a> {
                 mask_owner: &ctx.device,
                 masks,
                 poses: Some(poses()),
+                eye_highlight: None,
             };
             let wrap = |t, window| MakeupTileTexture::new(&ctx.device, t, window);
             let images = MakeupTileImages {

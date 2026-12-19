@@ -139,6 +139,7 @@ pub(super) fn control(
         Kind::Slider => adjust::beauty_slider_colored(
             ui, c.label, (c.field)(p), eff_min..=eff_max, c.default, c.colors, comparing, details,
         ),
+        Kind::Choice(options) => choice_widget(ui, c, p, options, comparing),
         Kind::PresetGrid { .. } => preset_grid(ui, c, p, comparing),
         Kind::SkinPicker => skin_picker_widget(ui, c.label, p, comparing),
     });
@@ -210,6 +211,53 @@ pub(super) fn swatch_cell(
         painter.text(rect.center(), Align2::CENTER_CENTER, label, font, fg);
     }
     resp.clicked()
+}
+
+fn choice_widget(
+    ui: &mut Ui,
+    c: &Control,
+    p: &mut AdjustParams,
+    options: &[(u8, &'static str)],
+    comparing: bool,
+) -> bool {
+    let palette = Palette::get(ui.ctx());
+    let selected = (c.value)(p).round().max(0.) as u8;
+    let selected_name = options
+        .iter()
+        .find(|(id, _)| *id == selected)
+        .map_or("", |(_, label)| *label);
+    let header = ui.allocate_space(vec2(ui.available_width(), 20.)).1;
+    ui.painter().text(
+        header.left_center(),
+        Align2::LEFT_CENTER,
+        c.label,
+        FontId::proportional(11.),
+        palette.secondary,
+    );
+    ui.painter().text(
+        header.right_center(),
+        Align2::RIGHT_CENTER,
+        selected_name,
+        FontId::proportional(10.),
+        palette.muted,
+    );
+    ui.add_space(4.);
+    let gap = 4.;
+    let cols = options.len().max(1);
+    let cell_w = ((ui.available_width() - gap * (cols as f32 - 1.)) / cols as f32).max(20.);
+    let mut changed = false;
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing = vec2(gap, 0.);
+        for &(id, label) in options {
+            let rect = ui.allocate_space(vec2(cell_w, 22.)).1;
+            if swatch_cell(ui, rect, label, None, selected == id) && !comparing && selected != id {
+                *(c.field)(p) = id as f32;
+                changed = true;
+            }
+        }
+    });
+    ui.add_space(4.);
+    changed
 }
 
 fn preset_grid(ui: &mut Ui, c: &Control, p: &mut AdjustParams, comparing: bool) -> bool {

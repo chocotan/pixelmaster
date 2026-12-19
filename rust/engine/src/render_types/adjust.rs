@@ -161,11 +161,11 @@ pub struct AdjustParams {
     pub teeth_desaturation: f32, // 0..100 LUT祛黄，默认70
     pub eye_bright: f32,   // 0..100 亮眼
     pub eye_red: f32,      // 0..100 祛红血丝
-    pub face_slim: f32,    // -100..100 瘦脸
+    pub face_slim: f32,    // 0..100 瘦脸（原版 FaceLift 单极；旧配方负值仍按扩脸方向兼容）
     #[serde(default)]
-    pub face_slim_left: f32, // -100..100 左脸独立瘦脸偏移
+    pub face_slim_left: f32, // 0..100 左脸独立瘦脸（叠加于主滑块，合计封顶 100）
     #[serde(default)]
-    pub face_slim_right: f32, // -100..100 右脸独立瘦脸偏移
+    pub face_slim_right: f32, // 0..100 右脸独立瘦脸（叠加于主滑块，合计封顶 100）
     #[serde(default)]
     pub face_fluency: f32, // 0..100 面部流畅度
     pub face_small: f32,   // -100..100 小脸
@@ -204,7 +204,8 @@ pub struct AdjustParams {
     pub brow_tilt: f32,      // -100..100 眉倾斜
     pub brow_tail: f32,      // -100..100 提眉尾
     pub hairline: f32,       // -100..100 发际线
-    pub hair_crown: f32,     // 0..100 颅顶
+    pub hair_crown: f32,     // -100..100 颅顶调整（旧配方 0..100 兼容）
+    pub hair_crown_top: f32, // -100..100 颅顶调整（头顶）
     pub sym_liquify: f32,    // 0..100 对称液化
     pub smile: f32,          // 0..100 微笑嘴角
     // Extended pure-geometry body reshaping controls
@@ -278,9 +279,9 @@ pub struct AdjustParams {
     pub lip_sat: f32,                // -100..100 唇妆-饱和度
     pub lip_luma: f32,               // -100..100 唇妆-明度
     pub lip_stereo: f32,             // 0..100 唇妆-立体
-    pub eye_bright_white: f32,       // 0..100 亮眼-眼白提亮 (default 100)
-    pub eye_bright_highlight: f32,   // 0..100 亮眼-眼神光 (default 100)
-    pub eye_bright_pupil: f32,       // 0..100 亮眼-瞳孔增强 (default 100)
+    pub eye_bright_white: f32,       // 0..100 亮眼-眼白提亮 (default 80)
+    pub eye_bright_highlight: f32,   // 0..100 亮眼-眼神光 (default 40)
+    pub eye_bright_pupil: f32,       // 0..100 亮眼-瞳孔增强 (default 80)
     // ---- Track B: Face Reshape left/right splits & extended face/body warps ----
     pub v_face_left: f32,
     pub v_face_right: f32,

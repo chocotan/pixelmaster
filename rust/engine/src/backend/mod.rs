@@ -141,6 +141,24 @@ pub trait RenderBackend: RawDenoiseBackend {
     ) -> Result<()> {
         Ok(())
     }
+    /// Publish (or clear) the per-eye `200x200` catchlight masks consumed by `eye_bright`.
+    fn set_eye_highlight_bank(
+        &self,
+        _bank: Option<&pm_render_contract::eye_highlight::EyeHighlightBank>,
+    ) -> Result<()> {
+        Ok(())
+    }
+    /// Publish per-person HLF masks; with `body_planned` the RGBA is a Face (top) + Body (bottom) atlas.
+    fn set_hlf_data(
+        &self,
+        width: u32,
+        height: u32,
+        rgba: &[u8],
+        regions: &[pm_render_contract::semantics::FaceHlfRegion],
+        _body_planned: bool,
+    ) -> Result<()> {
+        self.set_face_hlf_data(width, height, rgba, regions)
+    }
     fn set_local_mask_bank(
         &self,
         _width: u32,

@@ -11,6 +11,7 @@ fn two_people() -> PhotoAnalysis {
         person_count: 2,
         face_mask_rgba: None,
         local_tone_bank: Some(vec![0; 256 * 256 * 68]),
+        hat_mask: None,
         retouch_patches: vec![],
         slot_faces: [0, 1, -1, -1],
         person_previews: std::array::from_fn(|_| None),

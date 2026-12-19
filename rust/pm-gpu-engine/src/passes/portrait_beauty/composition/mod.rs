@@ -150,9 +150,9 @@ pub fn native_enabled(p: &BeautyParams) -> bool {
     .iter()
     .any(|v| v.abs() > 0.00001)
 }
-/// True when `face_hl_smooth` is the only active native S3 effect.
-pub fn is_face_hlf_only_params(p: &BeautyParams) -> bool {
-    p.face_hl[0] > 0.00001
+/// True when `face_hl_smooth` and/or `body_hl_smooth` are the only active native S3 effects.
+pub fn is_hlf_only_params(p: &BeautyParams) -> bool {
+    (p.face_hl[0] > 0.00001 || p.body_hl[0] > 0.00001)
         && [
             p.smooth[0],
             p.smooth[2],
@@ -164,10 +164,19 @@ pub fn is_face_hlf_only_params(p: &BeautyParams) -> bool {
             p.unify[0],
             p.unify[1],
             p.unify[2],
-            p.body_hl[0],
             p.moisturize[0],
             p.moisturize[1],
         ]
         .iter()
         .all(|v| v.abs() <= 0.00001)
+}
+/// Whether the per-person ROI plan contains any region the active HLF controls will process.
+/// Legacy full-frame fallbacks (no ROI sidecar, or Body without a Face+Body atlas) always have work.
+pub fn hlf_has_work(p: &BeautyParams, plan: &super::hlf_math::FaceHlfPlan) -> bool {
+    use pm_render_contract::semantics::HlfRegionKind;
+    let super::hlf_math::FaceHlfPlan::PerFaceRoi { regions, body_planned, .. } = plan else { return true };
+    let face_work = p.face_hl[0] > 0. && regions.iter().any(|r| r.kind == HlfRegionKind::Face);
+    let body_work = p.body_hl[0] > 0.
+        && (!*body_planned || regions.iter().any(|r| r.kind == HlfRegionKind::Body));
+    face_work || body_work
 }

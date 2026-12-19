@@ -142,7 +142,14 @@ pub(super) const SKIN_SECTION: Section = Section {
                     control!(face_hl_low, "低频", [], default: 50., modifier_only: true),
                 ]),
                 control!(retouch_body_hlsmooth, "高低频磨皮（身体）", [], children: &[
-                    control!(body_hl_high, "高频", [], default: 55., modifier_only: true),
+                    control!(
+                        body_hl_high,
+                        "高频",
+                        [],
+                        default: 55.,
+                        modifier_only: true,
+                        hint: Some("50 为中性点（高频纹理不增不减）；低于 50 进一步抹平，高于 50 增强纹理。默认 55")
+                    ),
                     control!(body_hl_low, "低频", [], default: 50., modifier_only: true),
                 ]),
                 control!(face_moisturize, "水润磨皮（脸部）", []),

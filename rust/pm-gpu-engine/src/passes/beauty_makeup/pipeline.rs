@@ -39,8 +39,12 @@ pub fn production_shader_from_components(boundary: MakeupBoundary, components: &
         .replace("    let value=linear(clamp(clean(rgb),vec3f(0.),vec3f(1.)))+max(original-1.,vec3f(0.));\n    return max(clean(value),vec3f(0.));",
                  "    return clamp(clean(rgb),vec3f(0.),vec3f(1.));")
 }
+/// Entry-point order of `Pipelines::stages`.
+pub(super) const STAGE_MAIN: usize = 0;
+pub(super) const STAGE_BEFORE_RED: usize = 1;
+pub(super) const STAGE_AFTER_RED: usize = 2;
 pub struct Pipelines {
-    stages: [wgpu::ComputePipeline; 5],
+    stages: [wgpu::ComputePipeline; 3],
     domain: MakeupDomain,
 }
 impl Pipelines {
@@ -53,8 +57,6 @@ impl Pipelines {
             });
             let cache = context.pipeline_cache();
             Ok([
-                "detect",
-                "feather_h",
                 "main",
                 "probe_before_red",
                 "probe_after_red",
@@ -84,7 +86,7 @@ impl Pipelines {
         output: &wgpu::Texture,
         node: &MakeupNode<'_>,
     ) -> Result<()> {
-        self.encode_stage(device, encoder, input, output, node, 2)
+        self.encode_stage(device, encoder, input, output, node, STAGE_MAIN)
     }
     pub fn encode_checkpoint(
         &self,
@@ -102,8 +104,8 @@ impl Pipelines {
             output,
             node,
             match checkpoint {
-                super::MakeupCheckpoint::BeforeEyeRed => 3,
-                super::MakeupCheckpoint::AfterEyeRed => 4,
+                super::MakeupCheckpoint::BeforeEyeRed => STAGE_BEFORE_RED,
+                super::MakeupCheckpoint::AfterEyeRed => STAGE_AFTER_RED,
             },
         )
     }
@@ -137,7 +139,7 @@ impl Pipelines {
         validation::image(
             output,
             extent,
-            if finish == 2 && self.domain == MakeupDomain::LegacyLinear {
+            if finish == STAGE_MAIN && self.domain == MakeupDomain::LegacyLinear {
                 wgpu::TextureFormat::Rgba16Float
             } else {
                 wgpu::TextureFormat::Rgba32Float
@@ -152,18 +154,7 @@ impl Pipelines {
         );
         validation::image(geometry, extent, wgpu::TextureFormat::Rgba32Float, false)?;
         let r = node.resources.as_ref().unwrap();
-        let bright = node.packed.eyes[0] > 0.;
-        if bright {
-            for t in [r.catchlight_raw, r.catchlight_horizontal] {
-                validation::image(t, extent, wgpu::TextureFormat::Rgba8Uint, true)?;
-            }
-        }
-        for t in [
-            r.catchlight_raw,
-            r.catchlight_horizontal,
-            r.curves,
-            r.contour,
-        ] {
+        for t in [r.catchlight_raw, r.catchlight_horizontal, r.curves, r.contour] {
             ensure!(
                 t != input && t != output && t != geometry,
                 "S6 scratch/assets alias graph image"
@@ -176,83 +167,59 @@ impl Pipelines {
         });
         let masks = node.inputs.masks.unwrap();
         let luts = node.luts.as_ref().unwrap();
-        for stage in (if bright { 0..2 } else { 0..0 }).chain(std::iter::once(finish)) {
-            let sampled = match stage {
-                0 => vec![(0, input), (2, geometry), (20, r.catchlight_raw)],
-                1 => vec![
-                    (6, r.curves),
-                    (8, r.catchlight_raw),
-                    (20, r.catchlight_horizontal),
-                ],
-                3 | 4 => vec![
-                    (0, input),
-                    (2, geometry),
-                    (6, r.curves),
-                    (8, r.catchlight_horizontal),
-                    (21, output),
-                ],
-                _ => vec![
-                    (0, input),
-                    (1, output),
-                    (2, geometry),
-                    (6, r.curves),
-                    (7, r.contour),
-                    (8, r.catchlight_horizontal),
-                ],
-            };
-            let views: Vec<_> = sampled
-                .iter()
-                .map(|(slot, t)| (*slot, t.create_view(&Default::default())))
-                .collect();
-            let mut entries: Vec<_> = views
-                .iter()
-                .map(|(slot, view)| wgpu::BindGroupEntry {
-                    binding: *slot,
-                    resource: wgpu::BindingResource::TextureView(view),
-                })
-                .collect();
-            if stage != 1 {
-                entries.push(wgpu::BindGroupEntry {
-                    binding: 3,
-                    resource: uniform.as_entire_binding(),
-                });
-                entries.push(wgpu::BindGroupEntry {
-                    binding: 4,
-                    resource: binding(masks.face),
-                });
-                entries.push(wgpu::BindGroupEntry {
-                    binding: 5,
-                    resource: binding(masks.semantics.unwrap_or(masks.face)),
-                });
-            }
-            if stage >= 2 {
-                entries.push(wgpu::BindGroupEntry {
-                    binding: 10,
-                    resource: luts.buffer.as_entire_binding(),
-                });
-            }
-            let layout = self.stages[stage].get_bind_group_layout(0);
-            let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("S6 stage resources"),
-                layout: &layout,
-                entries: &entries,
-            });
-            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                label: Some(
-                    [
-                        "S6 catchlight detect",
-                        "S6 catchlight feather",
-                        "S6 ordered display beauty",
-                        "S6 pre-quantization checkpoint",
-                        "S6 post-quantization checkpoint",
-                    ][stage],
-                ),
-                timestamp_writes: None,
-            });
-            pass.set_pipeline(&self.stages[stage]);
-            pass.set_bind_group(0, &group, &[]);
-            pass.dispatch_workgroups(extent[0].div_ceil(8), extent[1].div_ceil(8), 1);
-        }
+        let highlights = super::eyes::highlight_buffer(device, node.inputs.eye_highlight);
+        let sampled = match finish {
+            STAGE_BEFORE_RED | STAGE_AFTER_RED => vec![
+                (0, input),
+                (2, geometry),
+                (6, r.curves),
+                (21, output),
+            ],
+            _ => vec![
+                (0, input),
+                (1, output),
+                (2, geometry),
+                (6, r.curves),
+                (7, r.contour),
+            ],
+        };
+        let views: Vec<_> = sampled
+            .iter()
+            .map(|(slot, t)| (*slot, t.create_view(&Default::default())))
+            .collect();
+        let mut entries: Vec<_> = views
+            .iter()
+            .map(|(slot, view)| wgpu::BindGroupEntry {
+                binding: *slot,
+                resource: wgpu::BindingResource::TextureView(view),
+            })
+            .collect();
+        entries.extend([
+            wgpu::BindGroupEntry { binding: 3, resource: uniform.as_entire_binding() },
+            wgpu::BindGroupEntry { binding: 4, resource: binding(masks.face) },
+            wgpu::BindGroupEntry { binding: 5, resource: binding(masks.semantics.unwrap_or(masks.face)) },
+            wgpu::BindGroupEntry { binding: 9, resource: highlights.as_entire_binding() },
+            wgpu::BindGroupEntry { binding: 10, resource: luts.buffer.as_entire_binding() },
+        ]);
+        let layout = self.stages[finish].get_bind_group_layout(0);
+        let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("S6 stage resources"),
+            layout: &layout,
+            entries: &entries,
+        });
+        let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+            label: Some(
+                [
+                    "S6 ordered display beauty",
+                    "S6 pre-quantization checkpoint",
+                    "S6 post-quantization checkpoint",
+                ][finish],
+            ),
+            timestamp_writes: None,
+        });
+        pass.set_pipeline(&self.stages[finish]);
+        pass.set_bind_group(0, &group, &[]);
+        pass.dispatch_workgroups(extent[0].div_ceil(8), extent[1].div_ceil(8), 1);
         Ok(())
     }
 }

@@ -35,6 +35,7 @@ pub fn with_product_renderer<C:JobSnapshotCurrent,R>(resources:ExportResourceBor
         &&native.repair==snapshot.revisions.sidecars.inpaint,"backend actual masks/repair differ from snapshot");
     let (face_material,(semantic_metadata,semantic_bytes))=resources.sidecars.export_mask_banks();
     let hlf_material=resources.sidecars.export_hlf_materials();
+    let eye_bank=resources.sidecars.export_eye_highlight();
     let has_face=face_material.is_some();
     let selected=match portrait.skin.active_face {crate::uniforms::skin::ActiveFace::All=>-1,crate::uniforms::skin::ActiveFace::Index(i)=>i as i32};
     ensure!(!has_face||native.active_face==selected,"packed active face differs from the actual published portrait bank");
@@ -44,7 +45,7 @@ pub fn with_product_renderer<C:JobSnapshotCurrent,R>(resources:ExportResourceBor
     let face_revision=if has_face{native.portrait_mask}else{missing_revision};
     let semantic_revision=if semantic_metadata.channels==68{native.ai_mask}else{0};
     let mut face=MaskBank::new_host(&resources,face_metadata,face_bytes,face_revision)?;
-    let hlf_bank=if let Some((meta,bytes,_,rev))=&hlf_material {
+    let hlf_bank=if let Some((meta,bytes,_,rev,_))=&hlf_material {
         Some(MaskBank::new_host(&resources,*meta,bytes.clone(),*rev)?)
     } else {None};
     let mut semantics=if semantic_metadata.channels==68{Some(MaskBank::new_host(&resources,semantic_metadata,semantic_bytes,semantic_revision)?)}else{None};
@@ -125,7 +126,7 @@ pub fn with_product_renderer<C:JobSnapshotCurrent,R>(resources:ExportResourceBor
         let prepared_revision=fingerprint(&(format!("{snapshot:?}{params:?}"),optical_key,"S2-global-prepared-f32")).max(1);
         let prepared=S1S2Factory::for_precision(ctx,pool,ledger.clone(),s1_format,s2_format)?.prepare_with_optical(pool,original.as_mut(),params.geometry,mip,job.plan(),prepared_revision,
             &guide,&tone_statistics,params.denoise,warp_window,person_window,optical_window,local.as_ref().filter(|_|local_dehaze),repair_canvas(),directory,ledger.clone(),snapshot,current)?;
-        let face_hlf_plan=if let Some((_,_,regions,rev))=&hlf_material {
+        let face_hlf_plan=if let Some((_,_,regions,rev,body_planned))=&hlf_material {
             crate::passes::portrait_beauty::hlf_math::project_face_hlf_regions(
                 regions,
                 params.geometry.full_size,
@@ -134,6 +135,7 @@ pub fn with_product_renderer<C:JobSnapshotCurrent,R>(resources:ExportResourceBor
                 params.geometry.canvas_size,
                 params.geometry.crop_affine,
                 *rev,
+                *body_planned,
             )
         } else {
             crate::passes::portrait_beauty::hlf_math::FaceHlfPlan::LegacyFullFrame
@@ -190,7 +192,7 @@ pub fn with_product_renderer<C:JobSnapshotCurrent,R>(resources:ExportResourceBor
             sem.prepare_gpu(ctx,pool,need_masks_gpu,shared)?;
         }
         let producer=MakeupTileProducerKey {source_id,source_epoch:snapshot.revisions.source_revision,source_fields:source_fields_producer_with_optical(snapshot,params.geometry,mip,optical_window)?,
-            semantics:semantic_revision,selected_face:face_revision,makeup_pose:fingerprint(&format!("{poses:?}")),input_domain:fingerprint(&(format!("{snapshot:?}{params:?}{portrait:?}{hdr:?}"),optical_key))};
+            semantics:semantic_revision,selected_face:face_revision,makeup_pose:fingerprint(&(format!("{poses:?}"),eye_bank.as_ref().map(|b|b.revision()))),input_domain:fingerprint(&(format!("{snapshot:?}{params:?}{portrait:?}{hdr:?}"),optical_key))};
         let boundary=if hdr.is_some(){MakeupBoundary::NativeDisplaySrgbF32}else if working_format==wgpu::TextureFormat::Rgba16Float {MakeupBoundary::LegacyLinearF16}else{MakeupBoundary::LegacyLinearF32};
         let windows=ProductWindows {full_source:params.geometry.full_size,full_canvas:params.geometry.canvas_size,mip,boundary,makeup:portrait.makeup,has_coverage,producer};
         let skin=SkinToneInputs {masks:has_face.then(||SkinMasks {face:face.packed(),semantics:semantics.as_ref().map(MaskBank::packed),active_face:portrait.skin.active_face,has_skin}),
@@ -206,7 +208,7 @@ pub fn with_product_renderer<C:JobSnapshotCurrent,R>(resources:ExportResourceBor
             )
         });
         let makeup=MakeupTileInputs {full_source:params.geometry.full_size,producer,mask_owner:&ctx.device,
-            masks:MakeupMasks {face:face.packed(),semantics:semantics.as_ref().map(MaskBank::packed),active_face:portrait.makeup.active_face,has_coverage},poses};
+            masks:MakeupMasks {face:face.packed(),semantics:semantics.as_ref().map(MaskBank::packed),active_face:portrait.makeup.active_face,has_coverage},poses,eye_highlight:eye_bank.as_deref()};
         let mut renderer=ExportProductRenderer::for_precision(ctx,ProductResources {pool,registry,original_mip:original_descriptor,prepared_scene:&mut scene,prepared_window_pixels,
             warp:warp_window,person:person_window,optical_lut:optical_window,guide:&guide,statistics:&tone_statistics,local_controls:local.as_ref(),local_color:color.as_ref(),skin,makeup,makeup_assets,
             repair:repair_canvas(),curves},params,portrait,hdr,windows,ledger.clone(),snapshot,current,s1_format,working_format)?

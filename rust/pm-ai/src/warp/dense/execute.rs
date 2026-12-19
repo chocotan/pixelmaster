@@ -1,5 +1,7 @@
 use super::contour::CanonicalContourField;
 use super::cranial::CranialArchField;
+use super::crown_mesh::CrownMeshField;
+use super::hair_volume_mesh::HairVolumeMeshField;
 use super::jacobian::enforce_jacobian_safety_in_bbox;
 use super::organ::eval_mode_b_tables;
 use super::small_face::SmallFaceField;
@@ -7,7 +9,7 @@ use super::symmetry::TpsSymmetryField;
 use super::{face_field_dims, trace_prepare, DenseWarpField, SemanticWarpGuard};
 use crate::analyzer::PhotoAnalysis;
 use crate::face_flow::FaceFlowField;
-use crate::warp::uv_mesh::UvMeshField;
+use crate::warp::uv_mesh::{face_slim_strengths, neighbor_face_points, UvMeshField};
 use crate::warp::{face, FaceFrame, LiquifyParams};
 
 // Existing Face algorithm and its border/cap/Jacobian policy remain face-only.
@@ -47,9 +49,9 @@ pub(super) fn build_face_only_dense_with_bounds(
     let guard = SemanticWarpGuard::from_analysis_cached(analysis, fw, fh, active_face);
     trace_prepare(&mut trace, "face.semantic_guard");
 
-    // Collect active faces, their optional neural flow fields, conformal small-face fields,
-    // cranial arch/dome fields, canonical UV-atlas fields, smooth contour fields, TPS symmetry
-    // fields, and local organ tables.
+    // Collect active faces, their optional fallback neural flow fields, neural smooth-flow fields,
+    // conformal small-face fields, cranial arch/dome fields, canonical UV-atlas fields, smooth
+    // contour fields, TPS symmetry fields, and local organ tables.
     struct ActiveFaceEntry<'a> {
         flow: Option<&'a FaceFlowField>,
         flow_bounds: [f32; 4],
@@ -58,30 +60,26 @@ pub(super) fn build_face_only_dense_with_bounds(
         frame_bw: f32,
         small_face: Option<SmallFaceField>,
         cranial: Option<CranialArchField>,
+        hair_volume: Option<HairVolumeMeshField>,
+        crown: Option<CrownMeshField>,
         uv_mesh: Option<UvMeshField>,
         contour: Option<CanonicalContourField>,
         tps_sym: Option<TpsSymmetryField>,
+        eye_sym_tables: Vec<[[f32; 4]; 64]>,
         organ_tables: Vec<[[f32; 4]; 64]>,
         organ_bounds: [f32; 4],
     }
 
-    let slim_l_t = ((liquify.face_slim + liquify.face_slim_left) / 100.0).clamp(-1.0, 1.35);
-    let slim_r_t = ((liquify.face_slim + liquify.face_slim_right) / 100.0).clamp(-1.0, 1.35);
+    let (slim_l_t, slim_r_t) = face_slim_strengths(liquify);
     let slim_active = slim_l_t.abs() > 1e-4 || slim_r_t.abs() > 1e-4;
     let fluency_t = (liquify.face_fluency / 100.0).clamp(0.0, 1.0);
     let fluency_active = fluency_t > 1e-4;
 
-    let mut face_entries: Vec<ActiveFaceEntry> = Vec::new();
+    let mut face_entries: Vec<ActiveFaceEntry<'_>> = Vec::new();
     for (idx, f) in analysis.context.faces.iter().enumerate() {
         if active_face.is_some_and(|sel| sel != idx) {
             continue;
         }
-        let flow = analysis
-            .face_flows
-            .get(idx)
-            .and_then(|opt| opt.as_ref())
-            .filter(|_| slim_active);
-        let flow_bounds = flow.map_or([0.0; 4], FaceFlowField::source_bounds);
         let smooth_flow = analysis
             .face_smooth_flows
             .get(idx)
@@ -99,10 +97,28 @@ pub(super) fn build_face_only_dense_with_bounds(
         let cranial = frame
             .as_ref()
             .and_then(|fr| CranialArchField::build(f, fr, liquify, guard.as_deref(), sw_f, sh_f));
+        let hair_volume = HairVolumeMeshField::build(
+            f,
+            liquify,
+            analysis,
+            active_face,
+            guard.is_some(),
+            sw_f,
+            sh_f,
+        );
+        let crown = CrownMeshField::build(f, liquify, guard.as_deref(), sw_f, sh_f);
+        let neighbors = neighbor_face_points(&analysis.context.faces, idx);
         let uv_mesh = frame.as_ref().and_then(|fr| {
-            UvMeshField::build(f, fr, liquify, guard.as_deref(), flow.is_some(), sw_f, sh_f, fw, fh)
+            UvMeshField::build(f, fr, liquify, guard.as_deref(), &neighbors, sw_f, sh_f, fw, fh)
         });
-        let slim_handled = flow.is_some() || uv_mesh.as_ref().is_some_and(|u| u.has_face_lift);
+        let uv_has_face_lift = uv_mesh.as_ref().is_some_and(|u| u.has_face_lift);
+        let flow = if !uv_has_face_lift && slim_active {
+            analysis.face_flows.get(idx).and_then(|opt| opt.as_ref())
+        } else {
+            None
+        };
+        let flow_bounds = flow.map_or([0.0; 4], FaceFlowField::source_bounds);
+        let slim_handled = uv_has_face_lift || flow.is_some();
         let contour = frame.as_ref().and_then(|fr| {
             CanonicalContourField::build(
                 f,
@@ -118,10 +134,38 @@ pub(super) fn build_face_only_dense_with_bounds(
         let tps_sym = frame
             .as_ref()
             .and_then(|fr| TpsSymmetryField::build(f, fr, liquify));
-        let organ_tables = if liquify.organ_active() {
-            face::build_organ_geometry_tables(f, liquify, sw, sh)
+        let eye_sym_stats = if liquify.eye_sym > 0.01 {
+            guard.as_deref().and_then(|g| g.eye_symmetry_stats(f, sw_f, sh_f))
         } else {
-            Vec::new()
+            None
+        };
+        // When `sym_liquify` and `eye_sym` are both active, pre-warp landmarks forward through
+        // `tps_sym` and run `eye_sym` in a dedicated post-symmetry stage (evaluated before TPS in
+        // backward order) so the two passes never double-correct or overshoot eye positions.
+        let (eye_sym_tables, organ_tables) = if let (Some(sym), true) = (tps_sym.as_ref(), liquify.eye_sym > 0.01) {
+            let warped_face = sym.forward_warp_face(f, guard.as_deref(), fscale_x, fscale_y);
+            let es_tables = face::build_eye_symmetry_geometry_tables(
+                &warped_face,
+                liquify,
+                sw,
+                sh,
+                eye_sym_stats,
+            );
+            let mut other_params = *liquify;
+            other_params.eye_sym = 0.0;
+            let org_tables = if other_params.organ_active() {
+                face::build_organ_geometry_tables_with_eye_sym(f, &other_params, sw, sh, None)
+            } else {
+                Vec::new()
+            };
+            (es_tables, org_tables)
+        } else if liquify.organ_active() {
+            (
+                Vec::new(),
+                face::build_organ_geometry_tables_with_eye_sym(f, liquify, sw, sh, eye_sym_stats),
+            )
+        } else {
+            (Vec::new(), Vec::new())
         };
         let organ_bounds = if let Some(fr) = &frame {
             let r = fr.bw.max(fr.fh) * 1.15;
@@ -138,9 +182,12 @@ pub(super) fn build_face_only_dense_with_bounds(
             || smooth_flow.is_some()
             || small_face.is_some()
             || cranial.is_some()
+            || hair_volume.is_some()
+            || crown.is_some()
             || uv_mesh.is_some()
             || contour.is_some()
             || tps_sym.is_some()
+            || !eye_sym_tables.is_empty()
             || !organ_tables.is_empty()
         {
             face_entries.push(ActiveFaceEntry {
@@ -151,9 +198,12 @@ pub(super) fn build_face_only_dense_with_bounds(
                 frame_bw,
                 small_face,
                 cranial,
+                hair_volume,
+                crown,
                 uv_mesh,
                 contour,
                 tps_sym,
+                eye_sym_tables,
                 organ_tables,
                 organ_bounds,
             });
@@ -192,6 +242,12 @@ pub(super) fn build_face_only_dense_with_bounds(
         if let Some(cr) = &fe.cranial {
             extend_box(cr.bounds());
         }
+        if let Some(hv) = &fe.hair_volume {
+            extend_box(hv.bounds());
+        }
+        if let Some(cm) = &fe.crown {
+            extend_box(cm.bounds());
+        }
         if let Some(uvm) = &fe.uv_mesh {
             extend_box(uvm.bounds());
         }
@@ -201,7 +257,7 @@ pub(super) fn build_face_only_dense_with_bounds(
         if let Some(sym) = &fe.tps_sym {
             extend_box(sym.bounds());
         }
-        if !fe.organ_tables.is_empty() {
+        if !fe.eye_sym_tables.is_empty() || !fe.organ_tables.is_empty() {
             extend_box(fe.organ_bounds);
         }
     }
@@ -244,29 +300,20 @@ pub(super) fn build_face_only_dense_with_bounds(
                     let mut px = gx;
                     let mut py = gy;
                     for fe in face_entries_ref {
-                        // Layer 1: Neural dense optical flow (`face_slim` + left/right split)
+                        // Layer 1: Optional neural face-slim flow fallback when dense 106/194 landmarks are absent.
                         if let Some(flow) = fe.flow {
                             let b = fe.flow_bounds;
                             if px >= b[0] && px <= b[2] && py >= b[1] && py <= b[3] {
-                                // Combine tempered neural slimming with canonical `Grid_2005` (`AtlasSlot::FaceLift`)
-                                // so lower-jaw and chin transitions remain smooth without mid-cheek hollowing.
                                 let (mut ndx, mut ndy) = flow.sample_source_displacement(
-                                    px, py, slim_l_t * 0.35, slim_r_t * 0.35, 0.0,
+                                    px, py, slim_l_t, slim_r_t, 0.0,
                                 );
                                 if (ndx != 0.0 || ndy != 0.0) && guard_ref.is_some() {
                                     let g = guard_ref.unwrap();
                                     let g_fx = (px + 0.5) * fscale_x - 0.5;
                                     let g_fy = (py + 0.5) * fscale_y - 0.5;
-                                    let keep_dst = g.contour_at(g_fx, g_fy)
-                                        * (1.0 - 0.85 * g.organ_lock_at(g_fx, g_fy))
-                                        * (1.0 - g.solid_occ_at(g_fx, g_fy));
-                                    let sfx = (px + ndx * keep_dst + 0.5) * fscale_x - 0.5;
-                                    let sfy = (py + ndy * keep_dst + 0.5) * fscale_y - 0.5;
-                                    let keep = keep_dst
-                                        * (1.0 - 0.85 * g.organ_lock_at(sfx, sfy))
-                                        * (1.0 - g.solid_occ_at(sfx, sfy));
-                                    ndx *= keep;
-                                    ndy *= keep;
+                                    let allow = g.face_slim_at(g_fx, g_fy);
+                                    ndx *= allow;
+                                    ndy *= allow;
                                 }
                                 px += ndx;
                                 py += ndy;
@@ -321,6 +368,26 @@ pub(super) fn build_face_only_dense_with_bounds(
                             px += crx;
                             py += cry;
                         }
+                        // Layer 2.75: Landmark-driven 5-ring dynamic Delaunay hair-volume mesh
+                        // (`hair_volume`, `hair_volume_left`, `hair_volume_right`); evaluated before
+                        // Layer 2.8 in backward order so forward composition is crown -> volume.
+                        if let Some(hv) = &fe.hair_volume {
+                            let b = hv.bounds();
+                            if px >= b[0] && px <= b[2] && py >= b[1] && py <= b[3] {
+                                let (hdx, hdy) = hv.eval(px, py, guard_ref, fscale_x, fscale_y);
+                                px += hdx;
+                                py += hdy;
+                            }
+                        }
+                        // Layer 2.8: Landmark-driven radial crown mesh (`hair_crown`, `hair_crown_top`)
+                        if let Some(cm) = &fe.crown {
+                            let b = cm.bounds();
+                            if px >= b[0] && px <= b[2] && py >= b[1] && py <= b[3] {
+                                let (cdx, cdy) = cm.eval(px, py, guard_ref, fscale_x, fscale_y);
+                                px += cdx;
+                                py += cdy;
+                            }
+                        }
                         // Layer 2.9: Canonical 526-vertex UV-Atlas Mesh (`v_face`, `short_face`, `chin_tuck`, `philtrum`, `mid_face`, `lower_face`, `mouth_m`)
                         if let Some(uvm) = &fe.uv_mesh {
                             let (udx, udy) = uvm.eval(px, py, fscale_x, fscale_y);
@@ -335,6 +402,25 @@ pub(super) fn build_face_only_dense_with_bounds(
                                 cf.eval(px, py, guard_ref, g_fx, g_fy, fscale_x, fscale_y);
                             px += cdx;
                             py += cdy;
+                        }
+                        // Layer 3.4: Post-symmetry eye harmonization (`eye_sym` computed on
+                        // `tps_sym`-warped landmarks; backward-before-TPS == forward-after-TPS).
+                        if !fe.eye_sym_tables.is_empty() {
+                            let b = fe.organ_bounds;
+                            if px >= b[0] && px <= b[2] && py >= b[1] && py <= b[3] {
+                                let (odx, ody) = eval_mode_b_tables(
+                                    &fe.eye_sym_tables,
+                                    px,
+                                    py,
+                                    sw_f,
+                                    sh_f,
+                                    guard_ref,
+                                    fscale_x,
+                                    fscale_y,
+                                );
+                                px += odx;
+                                py += ody;
+                            }
                         }
                         // Layer 3.5: Regularized Thin-Plate Spline Facial Symmetry (`sym_liquify`)
                         if let Some(sym) = &fe.tps_sym {

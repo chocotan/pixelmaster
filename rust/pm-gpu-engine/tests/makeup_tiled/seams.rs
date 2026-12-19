@@ -125,22 +125,6 @@ pub fn seams() {
                             pixel_bytes,
                             "main raw storage bits",
                         );
-                        compare_window(
-                            &whole.raw,
-                            &tile.raw,
-                            canvas,
-                            p.detect_window,
-                            4,
-                            "detect intermediate",
-                        );
-                        compare_window(
-                            &whole.horizontal,
-                            &tile.horizontal,
-                            canvas,
-                            p.horizontal_window,
-                            4,
-                            "feather_h intermediate",
-                        );
                         for (i, probe) in tile.probes.iter().enumerate() {
                             compare_window(
                                 &whole.probes[i],
@@ -170,11 +154,7 @@ pub fn seams() {
                 }
                 assert_eq!(stitched, whole.main);
             }
-            if canvas[0] > 1 && canvas[1] > 1 {
-                assert!(whole.raw.iter().step_by(4).any(|v| *v > 0));
-                assert!(whole.horizontal.iter().step_by(4).any(|v| *v > 0));
-            }
-            records.push(format!("{{\"boundary\":\"{boundary:?}\",\"canvas\":{canvas:?},\"geometry_variant\":{variant},\"tiles\":{count},\"raw_float_and_alpha_bitexact\":true,\"all_five_stage_outputs_bitexact\":true}}"));
+            records.push(format!("{{\"boundary\":\"{boundary:?}\",\"canvas\":{canvas:?},\"geometry_variant\":{variant},\"tiles\":{count},\"raw_float_and_alpha_bitexact\":true,\"all_three_stage_outputs_bitexact\":true}}"));
         }
     }
     assert!(h.registry.resident_bytes() <= 8 * 1024 * 1024);

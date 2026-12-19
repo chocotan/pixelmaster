@@ -8,9 +8,11 @@
 
 mod atlas;
 mod field;
+mod proximity;
 mod spline;
 mod topology_526;
 
 pub(crate) use atlas::FaceUvAtlas;
-pub(crate) use field::UvMeshField;
+pub(crate) use field::{face_slim_strengths, UvMeshField};
+pub(crate) use proximity::neighbor_face_points;
 pub(crate) use topology_526::resolve_194_points;

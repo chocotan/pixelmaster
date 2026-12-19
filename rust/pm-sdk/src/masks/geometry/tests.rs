@@ -53,6 +53,7 @@ fn dummy_analysis_with_face() -> PhotoAnalysis {
             ..AIContext::default()
         },
         local_tone_bank: None,
+        hat_mask: None,
         face_mask_rgba: None,
         slot_faces: [-1; 4],
         person_count: 1,

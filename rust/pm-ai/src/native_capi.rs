@@ -139,6 +139,7 @@ fn analysis_into_result(analysis: PhotoAnalysis, started: Instant) -> PmAnalysis
         person_count,
         face_mask_rgba,
         local_tone_bank,
+        hat_mask: _,
         retouch_patches,
         slot_faces,
         // Qt builds its own person thumbnails from the face boxes.
@@ -512,7 +513,7 @@ mod tests {
         analysis_cache::write(&key, &PhotoAnalysis {
             context: AIContext { model: crate::analyzer::MODEL_REVISION.into(), ..Default::default() },
             source_width: 2, source_height: 2, proxy_width: 2, proxy_height: 2,
-            person_count: 0, face_mask_rgba: None, local_tone_bank: None,
+            person_count: 0, face_mask_rgba: None, local_tone_bank: None, hat_mask: None,
             retouch_patches: Vec::new(), slot_faces: [-1; 4],
             person_previews: [None, None, None, None],
             face_flows: Vec::new(),

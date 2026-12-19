@@ -203,6 +203,9 @@ impl WarpProtectMask {
     pub const SEM_TEETH: Self = Self(1 << 4);
     pub const SEM_EYES: Self = Self(1 << 5);
     pub const SEM_HEAD: Self = Self(1 << 6);
+    pub const SEM_GLASSES: Self = Self(1 << 7);
+    pub const SEM_BROWS: Self = Self(1 << 8);
+    pub const SEM_BG: Self = Self(1 << 9);
 }
 
 /// Typed 4-person semantic slot mask encoded into `s6_common.wgsl`'s `p.flags.z`.
@@ -628,6 +631,9 @@ pub fn emit_wgsl_abi_header() -> String {
     push_u32(&mut out, "PM_WARP_PROTECT_SEM_TEETH", WarpProtectMask::SEM_TEETH.bits());
     push_u32(&mut out, "PM_WARP_PROTECT_SEM_EYES", WarpProtectMask::SEM_EYES.bits());
     push_u32(&mut out, "PM_WARP_PROTECT_SEM_HEAD", WarpProtectMask::SEM_HEAD.bits());
+    push_u32(&mut out, "PM_WARP_PROTECT_SEM_GLASSES", WarpProtectMask::SEM_GLASSES.bits());
+    push_u32(&mut out, "PM_WARP_PROTECT_SEM_BROWS", WarpProtectMask::SEM_BROWS.bits());
+    push_u32(&mut out, "PM_WARP_PROTECT_SEM_BG", WarpProtectMask::SEM_BG.bits());
 
     // 8. Lens backmap constants
     push_f32(&mut out, "PM_LENS_PERSPECTIVE_GAIN", lens_constants::PERSPECTIVE_GAIN);

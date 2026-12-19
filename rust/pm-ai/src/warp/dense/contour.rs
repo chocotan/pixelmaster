@@ -199,8 +199,7 @@ impl CanonicalContourField {
         // Slider strengths (-1..1 or 0..1)
         // Note: `face_small` is handled exclusively by `SmallFaceField` (Layer 2.5) so it never
         // double-stacks with jawline contour pushes or squashes the chin into the lips.
-        let slim_l_t = ((p.face_slim + p.face_slim_left) / 100.0).clamp(-1.0, 1.25);
-        let slim_r_t = ((p.face_slim + p.face_slim_right) / 100.0).clamp(-1.0, 1.25);
+        let (slim_l_t, slim_r_t) = crate::warp::uv_mesh::face_slim_strengths(p);
         let cl_t = (p.chin_len / 100.0).clamp(-1.0, 1.0);
         let cs_l_t = ((p.chin_sharp + p.chin_sharp_left) / 100.0).clamp(-1.0, 1.25);
         let cs_r_t = ((p.chin_sharp + p.chin_sharp_right) / 100.0).clamp(-1.0, 1.25);

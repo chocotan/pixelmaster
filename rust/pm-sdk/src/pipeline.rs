@@ -194,7 +194,7 @@ fn recover_headless_renderer_after_device_loss(
         #[cfg(feature = "wgpu-backend")]
         guard.sync.raw_owned.source_loaded(decoded);
         if let Some(analysis) = guard.doc.analysis.clone() {
-            upload_analysis_to_engine(engine.as_ref(), &analysis, -1.0)?;
+            upload_analysis_to_engine(engine.as_ref(), &analysis, -1.0, guard.doc.decoded.as_deref())?;
         }
     }
     pm_ai::portrait_trace::event("renderer_device_loss_recovery", || {
@@ -396,6 +396,7 @@ pub(crate) fn upload_analysis_to_engine(
     engine: &dyn RenderBackend,
     analysis: &PhotoAnalysis,
     active_face: f32,
+    decoded: Option<&pm_engine::DecodedImage>,
 ) -> anyhow::Result<()> {
     if let (Some(bank), w, h) = (
         analysis.local_tone_bank.as_deref(),
@@ -409,8 +410,13 @@ pub(crate) fn upload_analysis_to_engine(
     if let Some((w, h, rgba)) = masks::build_portrait_mask_rgba(analysis, active_face) {
         engine.set_selected_face_mask_rgba(w, h, &rgba, active_face)?;
     }
-    if let Some((w, h, hlf_rgba, regions)) = masks::build_face_hlf_data(analysis, active_face) {
-        engine.set_face_hlf_data(w, h, &hlf_rgba, &regions)?;
+    if let Some(atlas) = masks::build_hlf_atlas(analysis, active_face) {
+        engine.set_hlf_data(atlas.width, atlas.height, &atlas.rgba, &atlas.regions, true)?;
+    }
+    if let Some(decoded) = decoded {
+        // Catchlight ROIs are resolution independent: preview and tiled export share one bank.
+        let bank = masks::build_eye_highlight_bank(analysis, decoded);
+        engine.set_eye_highlight_bank(bank.as_ref())?;
     }
     if !analysis.retouch_patches.is_empty() {
         let patches: Vec<_> = analysis
@@ -470,10 +476,10 @@ pub(crate) fn install_analysis_with_payload_key(
         return Ok(());
     }
     if let Some(engine) = guard.engine.as_ref() {
-        let upload = upload_analysis_to_engine(engine.as_ref(), &analysis, -1.0);
+        let upload = upload_analysis_to_engine(engine.as_ref(), &analysis, -1.0, guard.doc.decoded.as_deref());
         if let Err(error) = upload.and_then(|()| publish()) {
             if let Some(old) = guard.doc.analysis.as_ref() {
-                if let Err(restore) = upload_analysis_to_engine(engine.as_ref(), old, guard.sync.last_active_face) {
+                if let Err(restore) = upload_analysis_to_engine(engine.as_ref(), old, guard.sync.last_active_face, guard.doc.decoded.as_deref()) {
                     eprintln!("[pm-sdk] restore previous analysis sidecars: {restore:#}");
                 }
             }
@@ -601,7 +607,7 @@ pub(crate) fn apply_dcp_to_session(
     guard.sync.last_curves_sig.clear();
     if let Some(analysis) = guard.doc.analysis.clone() {
         if let Some(engine) = guard.engine.as_ref() {
-            upload_analysis_to_engine(engine.as_ref(), &analysis, -1.0)?;
+            upload_analysis_to_engine(engine.as_ref(), &analysis, -1.0, guard.doc.decoded.as_deref())?;
         }
     }
     guard.events.emit(DomainEvent::RetouchInvalidated {

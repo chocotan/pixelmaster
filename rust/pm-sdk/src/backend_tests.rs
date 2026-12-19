@@ -282,6 +282,7 @@ fn analysis_with_bank(bank: Vec<u8>) -> Arc<PhotoAnalysis> {
         person_count: 2,
         face_mask_rgba: None,
         local_tone_bank: Some(bank),
+        hat_mask: None,
         retouch_patches: Vec::new(),
         slot_faces: [0, 1, -1, -1],
         person_previews: std::array::from_fn(|_| None),
@@ -300,7 +301,7 @@ fn analysis_upload_preserves_selected_mask_provenance() {
     let analysis = analysis_with_bank(bank);
     for (selected, coverage) in [(-1.0, 240), (1.0, 127)] {
         let (sdk, calls, _) = session(0, false);
-        upload_analysis_to_engine(sdk.engine.as_deref().unwrap(), &analysis, selected).unwrap();
+        upload_analysis_to_engine(sdk.engine.as_deref().unwrap(), &analysis, selected, None).unwrap();
         assert_eq!(
             *calls.lock().unwrap(),
             [

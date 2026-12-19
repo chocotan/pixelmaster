@@ -123,6 +123,22 @@ impl BodyShapingFlowField {
         Ok(())
     }
 
+    /// Smoothstep taper in `[0, 1]` that is 0 on the 256-grid crop boundary and 1 once the sample
+    /// is `band` grid cells inside it (0 outside). Used only by the protected scene lattice; the raw
+    /// sampler below keeps its hard-zero border contract.
+    pub fn crop_edge_weight(&self, x: f32, y: f32, band: f32) -> f32 {
+        let [a, b, tx, c, d, ty] = self.flow_from_source.map(f64::from);
+        let u = a * f64::from(x) + b * f64::from(y) + tx;
+        let v = c * f64::from(x) + d * f64::from(y) + ty;
+        let last = (SIZE - 1) as f64;
+        let inside = u.min(last - u).min(v.min(last - v));
+        if !inside.is_finite() || inside <= 0.0 {
+            return 0.0;
+        }
+        let t = (inside / f64::from(band.max(1e-3))).min(1.0);
+        (t * t * (3.0 - 2.0 * t)) as f32
+    }
+
     /// Source-pixel displacement for top-left-origin backward sampling `image(p+F)`.
     /// Both components retain their model signs. Strength is a signed multiplier.
     /// Grid centers in closed [0,255]^2 are bilinear (last taps repeat at 255);

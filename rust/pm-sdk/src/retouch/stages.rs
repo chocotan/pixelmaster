@@ -1080,12 +1080,9 @@ pub(super) fn compose_sized_with_view(
             );
         }
     }
-    let lk_idx = StageId::Lk.index();
-    let cw_idx = StageId::Cw.index();
+    let anchor_idx = MAKEUP_PROTECT_ANCHOR.index();
     let any_face_skin = EXEC_ORDER.iter().any(|&idx| {
-        strengths[idx] != 0.0
-            && idx != cw_idx
-            && stage_domains(idx).intersects(DomainMask::FACE_SKIN)
+        strengths[idx] != 0.0 && is_makeup_protected_stage(idx)
     });
     for y in 0..height {
         let row_start = y * width;
@@ -1128,7 +1125,7 @@ pub(super) fn compose_sized_with_view(
                     );
                 }
             }
-            if stage_idx == lk_idx && any_face_skin {
+            if stage_idx == anchor_idx && any_face_skin {
                 if let Some(ctx) = context.filter(|c| c.is_makeup_protect_enabled()) {
                     makeup_protect::apply_global_makeup_restore_row(
                         &mut rgb, chunk, y, width, ctx,

@@ -359,7 +359,7 @@ mod tests {
         bank[pm_ai::body_parser::LocalToneSemantic::Hair as usize] = 255;
         install_analysis(&mut sdk, Arc::new(PhotoAnalysis {
             context: Default::default(), source_width: 601, source_height: 533, proxy_width: 1, proxy_height: 1,
-            person_count: 1, face_mask_rgba: None, local_tone_bank: Some(bank), retouch_patches: Vec::new(),
+            person_count: 1, face_mask_rgba: None, local_tone_bank: Some(bank), hat_mask: None, retouch_patches: Vec::new(),
             slot_faces: [0, -1, -1, -1], person_previews: std::array::from_fn(|_| None),
             face_flows: Vec::new(), face_smooth_flows: Vec::new(), body_slim_flows: Vec::new(),
             body_shaping_materials: Vec::new(),

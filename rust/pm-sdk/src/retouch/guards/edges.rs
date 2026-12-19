@@ -45,7 +45,7 @@ pub(crate) fn apply_semantic_diff_gate(
             exc_raw[row + x] = exc;
         }
     }
-    if inc_max <= 0.1 {
+    if inc_max <= 0.02 {
         delta_512.fill(0.0);
         return;
     }

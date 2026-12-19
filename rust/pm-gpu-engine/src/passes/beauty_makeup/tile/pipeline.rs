@@ -1,9 +1,10 @@
+use super::super::pipeline::{STAGE_AFTER_RED, STAGE_BEFORE_RED};
 use super::super::MakeupBoundary;
 use super::{tile_shader_source, MakeupTileNode};
 use crate::{aux::local_controls::PackedMask, GpuContext};
 use anyhow::Result;
 pub(super) struct Pipelines {
-    stages: [wgpu::ComputePipeline; 5],
+    stages: [wgpu::ComputePipeline; 3],
 }
 impl Pipelines {
     pub(super) fn new(ctx: &GpuContext, boundary: MakeupBoundary) -> Result<Self> {
@@ -15,8 +16,6 @@ impl Pipelines {
             source: wgpu::ShaderSource::Wgsl(tile_shader_source(boundary).into()),
         });
         let stages = [
-            "detect",
-            "feather_h",
             "main",
             "probe_before_red",
             "probe_after_red",
@@ -51,100 +50,60 @@ impl Pipelines {
         let images = node.images;
         let r = images.resources;
         let uniforms = node.uniforms.as_ref().unwrap();
-        for stage in (if node.plan.dispatches == 3 {
-            0..2
-        } else {
-            0..0
-        })
-        .chain(std::iter::once(finish))
-        {
-            let sampled = match stage {
-                0 => vec![
-                    (0, images.source.texture()),
-                    (2, images.source_fields.texture()),
-                    (20, r.catchlight_raw),
-                ],
-                1 => vec![
-                    (6, r.curves),
-                    (8, r.catchlight_raw),
-                    (20, r.catchlight_horizontal),
-                ],
-                3 | 4 => vec![
-                    (0, images.source.texture()),
-                    (2, images.source_fields.texture()),
-                    (6, r.curves),
-                    (8, r.catchlight_horizontal),
-                    (21, output),
-                ],
-                _ => vec![
-                    (0, images.source.texture()),
-                    (1, output),
-                    (2, images.source_fields.texture()),
-                    (6, r.curves),
-                    (7, r.contour),
-                    (8, r.catchlight_horizontal),
-                ],
-            };
-            let views: Vec<_> = sampled
-                .iter()
-                .map(|(slot, t)| (*slot, t.create_view(&Default::default())))
-                .collect();
-            let mut entries: Vec<_> = views
-                .iter()
-                .map(|(slot, view)| wgpu::BindGroupEntry {
-                    binding: *slot,
-                    resource: wgpu::BindingResource::TextureView(view),
-                })
-                .collect();
-            entries.push(wgpu::BindGroupEntry {
-                binding: 22,
-                resource: uniforms[1].as_entire_binding(),
-            });
-            if stage != 1 {
-                entries.extend([
-                    wgpu::BindGroupEntry {
-                        binding: 3,
-                        resource: uniforms[0].as_entire_binding(),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 4,
-                        resource: binding(node.inputs.masks.face),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 5,
-                        resource: binding(
-                            node.inputs
-                                .masks
-                                .semantics
-                                .unwrap_or(node.inputs.masks.face),
-                        ),
-                    },
-                ]);
-            }
-            if stage >= 2 {
-                entries.push(wgpu::BindGroupEntry {
-                    binding: 10,
-                    resource: node.bindings.as_ref().unwrap().buffer.as_entire_binding(),
-                });
-            }
-            let group = ctx.device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("S6 actual stage windows"),
-                layout: &self.stages[stage].get_bind_group_layout(0),
-                entries: &entries,
-            });
-            let extent = match stage {
-                0 => node.plan.detect_window.extent,
-                1 => node.plan.horizontal_window.extent,
-                _ => node.plan.output_window.extent,
-            };
-            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                label: Some("S6 full-coordinate production stage"),
-                timestamp_writes: None,
-            });
-            pass.set_pipeline(&self.stages[stage]);
-            pass.set_bind_group(0, &group, &[]);
-            pass.dispatch_workgroups(extent[0].div_ceil(8), extent[1].div_ceil(8), 1);
-        }
+        let highlights = super::super::eyes::highlight_buffer(&ctx.device, node.inputs.eye_highlight);
+        let sampled = match finish {
+            STAGE_BEFORE_RED | STAGE_AFTER_RED => vec![
+                (0, images.source.texture()),
+                (2, images.source_fields.texture()),
+                (6, r.curves),
+                (21, output),
+            ],
+            _ => vec![
+                (0, images.source.texture()),
+                (1, output),
+                (2, images.source_fields.texture()),
+                (6, r.curves),
+                (7, r.contour),
+            ],
+        };
+        let views: Vec<_> = sampled
+            .iter()
+            .map(|(slot, t)| (*slot, t.create_view(&Default::default())))
+            .collect();
+        let mut entries: Vec<_> = views
+            .iter()
+            .map(|(slot, view)| wgpu::BindGroupEntry {
+                binding: *slot,
+                resource: wgpu::BindingResource::TextureView(view),
+            })
+            .collect();
+        entries.extend([
+            wgpu::BindGroupEntry { binding: 22, resource: uniforms[1].as_entire_binding() },
+            wgpu::BindGroupEntry { binding: 3, resource: uniforms[0].as_entire_binding() },
+            wgpu::BindGroupEntry { binding: 4, resource: binding(node.inputs.masks.face) },
+            wgpu::BindGroupEntry {
+                binding: 5,
+                resource: binding(node.inputs.masks.semantics.unwrap_or(node.inputs.masks.face)),
+            },
+            wgpu::BindGroupEntry { binding: 9, resource: highlights.as_entire_binding() },
+            wgpu::BindGroupEntry {
+                binding: 10,
+                resource: node.bindings.as_ref().unwrap().buffer.as_entire_binding(),
+            },
+        ]);
+        let group = ctx.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("S6 actual stage windows"),
+            layout: &self.stages[finish].get_bind_group_layout(0),
+            entries: &entries,
+        });
+        let extent = node.plan.output_window.extent;
+        let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+            label: Some("S6 full-coordinate production stage"),
+            timestamp_writes: None,
+        });
+        pass.set_pipeline(&self.stages[finish]);
+        pass.set_bind_group(0, &group, &[]);
+        pass.dispatch_workgroups(extent[0].div_ceil(8), extent[1].div_ceil(8), 1);
         Ok(())
     }
 }

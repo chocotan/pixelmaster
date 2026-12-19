@@ -155,23 +155,32 @@ fn combine_byte(@builtin(global_invocation_id) id:vec3u) {
     for(var c=0u;c<3u;c++) {out[c]=u32(add(mul(f32(src[c]),1.-permission),mul(f32(blended[c]),permission)));}
     textureStore(byte_out,xy,vec4u(out,0u));
 }
-fn sample_hlf_tap(pos:vec2i,dims:vec2i,face_id:u32)->vec2f {
-    let raw=textureLoad(hlf_mask,clamp(pos,vec2i(0),dims-1),0);
+// Mask planes: 0 = legacy single-plane face mask, 1 = face plane of a Face+Body atlas (top half),
+// 2 = body plane (bottom half). Atlas planes share one texture so no extra binding is needed.
+fn plane_extent(plane:u32)->vec2i {
+    let d=vec2i(textureDimensions(hlf_mask));
+    return select(d,vec2i(d.x,d.y/2),plane!=0u);
+}
+fn plane_origin_y(plane:u32)->i32 {return select(0,plane_extent(plane).y,plane==2u);}
+fn sample_hlf_tap(pos:vec2i,dims:vec2i,y0:i32,face_id:u32,plane:u32)->vec2f {
+    let raw=textureLoad(hlf_mask,clamp(pos,vec2i(0),dims-1)+vec2i(0,y0),0);
     let owner=u32(round(raw.b*255.));
     let keep=face_id==0u || owner==0u || owner==face_id;
-    return vec2f(select(0.,round(raw.r*255.),keep),select(255.,round(raw.g*255.),keep));
+    let fallback_g=select(255.,0.,plane==2u);
+    return vec2f(select(0.,round(raw.r*255.),keep),select(fallback_g,round(raw.g*255.),keep));
 }
-fn sample_hlf_mask(global_xy:vec2i,face_id:u32)->vec2u {
-    let dims=vec2i(textureDimensions(hlf_mask));
+fn sample_hlf_mask(global_xy:vec2i,face_id:u32,plane:u32)->vec2u {
+    let dims=plane_extent(plane);
+    let y0=plane_origin_y(plane);
     let uv=textureLoad(source_fields,global_xy,0).rg;
-    if uv.x<0. || uv.x>1. || uv.y<0. || uv.y>1. {return vec2u(0u,255u);}
+    if uv.x<0. || uv.x>1. || uv.y<0. || uv.y>1. {return vec2u(0u,select(255u,0u,plane==2u));}
     let pos=uv*vec2f(dims)-0.5;
     let base=vec2i(floor(pos));
     let t=pos-floor(pos);
-    let a=sample_hlf_tap(base,dims,face_id);
-    let b=sample_hlf_tap(base+vec2i(1,0),dims,face_id);
-    let c=sample_hlf_tap(base+vec2i(0,1),dims,face_id);
-    let d=sample_hlf_tap(base+vec2i(1,1),dims,face_id);
+    let a=sample_hlf_tap(base,dims,y0,face_id,plane);
+    let b=sample_hlf_tap(base+vec2i(1,0),dims,y0,face_id,plane);
+    let c=sample_hlf_tap(base+vec2i(0,1),dims,y0,face_id,plane);
+    let d=sample_hlf_tap(base+vec2i(1,1),dims,y0,face_id,plane);
     let m=mix(mix(a,b,t.x),mix(c,d,t.x),t.y);
     return vec2u(clamp(round(m),vec2f(0.),vec2f(255.)));
 }
@@ -181,7 +190,7 @@ fn extract_face_roi(@builtin(global_invocation_id) id:vec3u) {
     let xy=vec2i(id.xy);
     let global_xy=xy+vec2i(i32(p.region.y),i32(p.region.z));
     let rgba=textureLoad(source,global_xy,0);
-    let rm=sample_hlf_mask(global_xy,p.region.x);
+    let rm=sample_hlf_mask(global_xy,p.region.x,p.region.w);
     textureStore(byte_out,xy,rgba);
     textureStore(mask_out,xy,vec4u(rm.x,rm.y,0u,0u));
 }
@@ -214,7 +223,8 @@ fn surface_joint_rgb(@builtin(global_invocation_id) id:vec3u) {
     if den>0. {out=vec3u(clamp(round(num/den),vec3f(0.),vec3f(255.)));}
     textureStore(byte_out,xy,vec4u(out,0u));
 }
-// Per-face ROI reconstruction: neutral luminance restoration + state318 detail protection + float high residual.
+// Per-person ROI reconstruction (Face and Body share it): neutral luminance restoration + state318 low-frequency
+// permission (Face: nose/eyes; Body: eroded+blurred body mask) + unquantized float high residual.
 @compute @workgroup_size(8,8)
 fn reconstruct_face_roi(@builtin(global_invocation_id) id:vec3u) {
     if any(id.xy>=p.size.xy) {return;}
@@ -240,7 +250,8 @@ fn reconstruct_face_roi(@builtin(global_invocation_id) id:vec3u) {
     let state318_perm=f32(rm.g)*INV255;
     let restored_low=mix(low_f,surf_restored,state318_perm);
     let face_area_pct=bitcast<f32>(p.flags.z);
-    let scale=0.3+clamp((face_area_pct-1.)*0.25,0.,1.)*0.4;
+    // Body regions without a detected face (`face_area_pct < 0`) keep detailScale = 1.0.
+    let scale=select(0.3+clamp((face_area_pct-1.)*0.25,0.,1.)*0.4,1.,face_area_pct<0.);
     let gain=(2.*p.controls.y-1.)*scale+1.;
     let d=select(0.5+(amount-0.3)/0.7*0.5,amount/0.3*0.5,amount<=0.3);
     let rec=clamp((src_f-low_f)*gain+restored_low,vec3f(0.),vec3f(255.));
@@ -268,7 +279,7 @@ fn combine_face_and_body(@builtin(global_invocation_id) id:vec3u) {
     let base=textureLoad(source,xy,0).rgb;
     let body_raw=textureLoad(masks,xy,0).g;
     if body_raw==0u {textureStore(byte_out,xy,vec4u(base,0u));return;}
-    let pure_face=sample_hlf_mask(xy,0u).x;
+    let pure_face=sample_hlf_mask(xy,0u,0u).x;
     if pure_face>=250u {textureStore(byte_out,xy,vec4u(base,0u));return;}
     let body_m=(body_raw*(255u-pure_face)+127u)/255u;
     if body_m==0u {textureStore(byte_out,xy,vec4u(base,0u));return;}

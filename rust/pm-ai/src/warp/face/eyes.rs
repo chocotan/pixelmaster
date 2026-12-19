@@ -1,12 +1,16 @@
 //! Eye, pupil, and eye-symmetry Mode B warp op builders.
 
 use super::encode::{
-    lr_pos, lr_signed, op_aniso_scale, op_push, op_rotate, op_scale, FaceMetrics, LM_CHIN_TIP,
-    LM_L_EYE_BOT, LM_L_EYE_INNER, LM_L_EYE_OUTER, LM_L_EYE_PUPIL, LM_L_EYE_TOP, LM_NOSE_ROOT,
-    LM_NOSE_TIP, LM_R_EYE_BOT, LM_R_EYE_INNER, LM_R_EYE_OUTER, LM_R_EYE_PUPIL, LM_R_EYE_TOP,
+    lr_pos, lr_signed, op_aniso_scale, op_push, op_rotate, op_scale, FaceMetrics,
+    LM_CONTOUR_L_TEMPLE, LM_CONTOUR_R_TEMPLE, LM_L_BROW_HEAD, LM_L_BROW_PEAK, LM_L_EYE_BOT,
+    LM_L_EYE_INNER, LM_L_EYE_OUTER, LM_L_EYE_PUPIL, LM_L_EYE_TOP, LM_MOUTH_CORNER_L,
+    LM_MOUTH_CORNER_R, LM_NOSE_ALAR_L, LM_NOSE_ALAR_R, LM_NOSE_TIP, LM_R_BROW_HEAD,
+    LM_R_BROW_PEAK, LM_R_EYE_BOT, LM_R_EYE_INNER, LM_R_EYE_OUTER, LM_R_EYE_PUPIL, LM_R_EYE_TOP,
 };
+use crate::warp::dense::EyeSymSemanticStats;
 use crate::warp::{
-    add2, dot, len, mul, sub, LiquifyParams, WarpOp, PROTECT_MOUTH, PROTECT_NOSE, PROTECT_SEM_HEAD,
+    add2, dot, len, mul, sub, FaceFrame, LiquifyParams, WarpOp, PROTECT_MOUTH, PROTECT_NOSE,
+    PROTECT_SEM_BG, PROTECT_SEM_BROWS, PROTECT_SEM_GLASSES, PROTECT_SEM_HEAD,
 };
 
 /// Sections 8–10: `eye_dist`, `eye_size`, `eye_width`, `eye_height`, `eye_tilt`,
@@ -252,10 +256,82 @@ pub(super) fn collect_eye_position_ops(
     }
 }
 
-/// Section 17a: Eye Symmetry (`eye_sym`, horizontal level + aperture size harmonization with yaw guard).
+#[inline]
+fn smoothstep01(t: f32) -> f32 {
+    let c = t.clamp(0.0, 1.0);
+    c * c * (3.0 - 2.0 * c)
+}
+
+/// Yaw-invariant facial horizontal & vertical axes from coplanar bilateral horizontal chords.
+///
+/// Under 3D yaw, vertical nose-root/chin vectors shear by `atan((dz/dy)*sin(yaw))` (up to 12 deg),
+/// whereas symmetric horizontal pairs (alar wings, mouth corners, brows, temples) have `dz == 0`
+/// and stay parallel to the true anatomical horizontal axis across frontal and 3/4 poses.
+fn compute_yaw_invariant_chord_axes(
+    lm: &[[f32; 2]],
+    lm194: Option<&[[f32; 2]]>,
+    frame: &FaceFrame,
+) -> ([f32; 2], [f32; 2]) {
+    let (chords, eye_dir) = if let Some(p194) = lm194 {
+        let brow_l = mul(add2(p194[2], p194[4]), 0.5);
+        let brow_r = mul(add2(p194[11], p194[13]), 0.5);
+        (
+            [
+                (sub(p194[70], p194[63]), 1.5f32),    // alar wings
+                (sub(p194[83], p194[73]), 1.0),       // mouth corners
+                (sub(brow_r, brow_l), 1.2),           // inner/peak brows
+                (sub(p194[141], p194[109]), 0.8),     // temples
+            ],
+            sub(p194[44], p194[26]),
+        )
+    } else {
+        let brow_l = mul(add2(lm[LM_L_BROW_HEAD], lm[LM_L_BROW_PEAK]), 0.5);
+        let brow_r = mul(add2(lm[LM_R_BROW_HEAD], lm[LM_R_BROW_PEAK]), 0.5);
+        (
+            [
+                (sub(lm[LM_NOSE_ALAR_R], lm[LM_NOSE_ALAR_L]), 1.5f32),
+                (sub(lm[LM_MOUTH_CORNER_R], lm[LM_MOUTH_CORNER_L]), 1.0),
+                (sub(brow_r, brow_l), 1.2),
+                (sub(lm[LM_CONTOUR_R_TEMPLE], lm[LM_CONTOUR_L_TEMPLE]), 0.8),
+            ],
+            sub(lm[LM_R_EYE_PUPIL], lm[LM_L_EYE_PUPIL]),
+        )
+    };
+
+    let mut vx = [0.0f64; 2];
+    for (chord, weight) in chords {
+        let nrm = (chord[0] as f64).hypot(chord[1] as f64);
+        if nrm > 1e-3 {
+            vx[0] += (chord[0] as f64 / nrm) * weight as f64;
+            vx[1] += (chord[1] as f64 / nrm) * weight as f64;
+        }
+    }
+    let nrm_v = vx[0].hypot(vx[1]);
+    let mut ex = if nrm_v > 1e-6 {
+        [(vx[0] / nrm_v) as f32, (vx[1] / nrm_v) as f32]
+    } else {
+        let ed_len = len(eye_dir);
+        if ed_len > 1e-4 {
+            [eye_dir[0] / ed_len, eye_dir[1] / ed_len]
+        } else {
+            frame.ex
+        }
+    };
+    if dot(ex, eye_dir) < 0.0 {
+        ex = [-ex[0], -ex[1]];
+    }
+    let ey = [-ex[1], ex[0]];
+    (ex, ey)
+}
+
+/// Section 17a: Eye Symmetry (`eye_sym`) — 3D yaw, border-margin, wink/occlusion, and eyewear
+/// gated horizontal level + eye-tilt + anisotropic vertical-aperture harmonization.
 pub(super) fn collect_eye_symmetry_ops(
     m: &FaceMetrics<'_>,
     p: &LiquifyParams,
+    source_width: u32,
+    source_height: u32,
+    sem_stats: Option<EyeSymSemanticStats>,
     ops: &mut Vec<WarpOp>,
 ) {
     let esym_t = (p.eye_sym / 100.0).clamp(0.0, 1.0);
@@ -264,75 +340,212 @@ pub(super) fn collect_eye_symmetry_ops(
     }
     let lm = &m.face.landmarks;
     let frame = m.frame;
-    let iod = frame.iod;
-    let nose_off = dot(sub(lm[LM_NOSE_TIP], m.eye_mid), frame.ex).abs() / (0.5 * iod).max(1.0);
-    let yaw_guard = (1.0 - ((nose_off - 0.14) / 0.24).clamp(0.0, 1.0)).clamp(0.0, 1.0);
-    let sym_w = esym_t * yaw_guard;
+
+    // 1. 3D head-pose yaw guard (`<= 25 deg -> 1.0`, smooth fade `25..34 deg -> 0.0`),
+    //    with relaxed 2D nose-offset fallback when 3D pose_euler is absent.
+    let yaw_guard = if let Some(euler) = m.face.pose_euler {
+        if euler[1].is_finite() {
+            1.0 - smoothstep01((euler[1].abs() - 25.0) / (34.0 - 25.0))
+        } else {
+            0.0
+        }
+    } else {
+        let nose_off =
+            dot(sub(lm[LM_NOSE_TIP], m.eye_mid), frame.ex).abs() / (0.5 * frame.iod).max(1.0);
+        1.0 - smoothstep01((nose_off - 0.32) / (0.56 - 0.32))
+    };
+    if yaw_guard <= 1e-4 {
+        return;
+    }
+
+    let lm194 = m
+        .face
+        .landmarks_194
+        .as_deref()
+        .filter(|pts| pts.len() == 194 && pts.iter().flatten().all(|v| v.is_finite()));
+
+    // 2. Image border margin guard: outer eye corners must clear edges by >= 0.2 * max_eye_w.
+    let (p_outer_l, p_outer_r, ew_l_raw, ew_r_raw) = if let Some(p194) = lm194 {
+        (
+            p194[18],
+            p194[36],
+            len(sub(p194[18], p194[22])),
+            len(sub(p194[36], p194[40])),
+        )
+    } else {
+        (
+            lm[LM_L_EYE_OUTER],
+            lm[LM_R_EYE_OUTER],
+            len(sub(lm[LM_L_EYE_INNER], lm[LM_L_EYE_OUTER])),
+            len(sub(lm[LM_R_EYE_OUTER], lm[LM_R_EYE_INNER])),
+        )
+    };
+    if source_width > 0 && source_height > 0 {
+        let sw = source_width as f32;
+        let sh = source_height as f32;
+        let margin = 0.2 * ew_l_raw.max(ew_r_raw);
+        let in_bounds = |pt: [f32; 2]| {
+            pt[0] >= margin && pt[0] <= sw - margin && pt[1] >= margin && pt[1] <= sh - margin
+        };
+        if !in_bounds(p_outer_l) || !in_bounds(p_outer_r) {
+            return;
+        }
+    }
+
+    // 3. Yaw-invariant coplanar bilateral horizontal-chord frame + high-sensitivity 194-pt eye geometry.
+    let (ex_ch, ey_ch) = compute_yaw_invariant_chord_axes(lm, lm194, frame);
+    let (le, re, eh_l_raw, eh_r_raw, vl, vr) = if let Some(p194) = lm194 {
+        let le_c = add2(
+            mul(p194[26], 0.5),
+            mul(
+                add2(mul(add2(p194[18], p194[22]), 0.5), mul(add2(p194[20], p194[24]), 0.5)),
+                0.25,
+            ),
+        );
+        let re_c = add2(
+            mul(p194[44], 0.5),
+            mul(
+                add2(mul(add2(p194[36], p194[40]), 0.5), mul(add2(p194[38], p194[42]), 0.5)),
+                0.25,
+            ),
+        );
+        (
+            le_c,
+            re_c,
+            len(sub(p194[20], p194[24])),
+            len(sub(p194[38], p194[42])),
+            sub(p194[22], p194[18]),
+            sub(p194[40], p194[36]),
+        )
+    } else {
+        (
+            frame.le,
+            frame.re,
+            dot(sub(lm[LM_L_EYE_BOT], lm[LM_L_EYE_TOP]), ey_ch).abs(),
+            dot(sub(lm[LM_R_EYE_BOT], lm[LM_R_EYE_TOP]), ey_ch).abs(),
+            sub(lm[LM_L_EYE_INNER], lm[LM_L_EYE_OUTER]),
+            sub(lm[LM_R_EYE_INNER], lm[LM_R_EYE_OUTER]),
+        )
+    };
+
+    // 4. Wink, closed-eye, single-eye occlusion, and false-detection guard combining eyelid
+    //    aperture ratio (`>= 0.42`) and canonical 768x768 eye-mask area (`>= 10000`, ratio `<= 5.0`).
+    let h_ratio_raw = eh_l_raw.min(eh_r_raw) / eh_l_raw.max(eh_r_raw).max(1e-3);
+    let wink_h_keep = smoothstep01((h_ratio_raw - 0.42) / (0.60 - 0.42));
+    let (wink_m_keep, wink_a_keep, has_glass_overlap) = if let Some(st) = sem_stats {
+        let min_mask = st.sum_l_768.min(st.sum_r_768);
+        let max_mask = st.sum_l_768.max(st.sum_r_768);
+        let mask_ratio = max_mask / min_mask.max(1.0);
+        let m_keep = 1.0 - smoothstep01((mask_ratio - 3.2) / (5.0 - 3.2));
+        let a_keep = smoothstep01((min_mask - 10000.0) / (18000.0 - 10000.0));
+        (m_keep, a_keep, st.glass_overlap)
+    } else {
+        (1.0, 1.0, false)
+    };
+    let wink_guard = wink_h_keep * wink_m_keep * wink_a_keep;
+
+    let sym_w = esym_t * yaw_guard * wink_guard;
     if sym_w <= 1e-4 {
         return;
     }
 
+    let iod = len(sub(re, le)).max(2.0);
     let ref_mode = p.eye_sym_ref.round() as i32; // 0=auto, 1=left, 2=right
-    let protect_eye = PROTECT_NOSE | PROTECT_MOUTH | PROTECT_SEM_HEAD;
+    // Drop `PROTECT_SEM_HEAD` (avoids hair-gate cliffs across bangs near eyelids); protect nose,
+    // mouth, eyebrows, pure background, and overlapping eyewear rims/lenses.
+    let mut protect_eye = PROTECT_NOSE | PROTECT_MOUTH | PROTECT_SEM_BROWS | PROTECT_SEM_BG;
+    if has_glass_overlap {
+        protect_eye |= PROTECT_SEM_GLASSES;
+    }
 
-    // 17a. Horizontal eye-level alignment along face vertical nose-chin axis.
+    // 17a. Horizontal eye-level & eye-tilt alignment along the yaw-invariant chord frame.
     let hori_w = sym_w * (p.eye_sym_hori / 100.0).clamp(0.0, 1.0);
     if hori_w > 1e-4 {
-        let axis_raw = sub(lm[LM_CHIN_TIP], lm[LM_NOSE_ROOT]);
-        let axis_len = len(axis_raw).max(1.0);
-        let v_axis = mul(axis_raw, 1.0 / axis_len);
-        // Positive dy_lr means right eye sits lower along v_axis than left eye.
-        let dy_lr = dot(sub(frame.re, frame.le), v_axis).clamp(-0.08 * iod, 0.08 * iod);
-        if dy_lr.abs() > 0.3 {
+        // Positive dy_lr means viewer-right eye sits lower along ey_ch than viewer-left eye.
+        let dy_lr = dot(sub(re, le), ey_ch).clamp(-0.08 * iod, 0.08 * iod);
+        if dy_lr.abs() > 0.25 {
             let (dl_v, dr_v) = match ref_mode {
                 1 => (0.0, -dy_lr * hori_w),                         // match right eye to left
                 2 => (dy_lr * hori_w, 0.0),                          // match left eye to right
                 _ => (0.5 * dy_lr * hori_w, -0.5 * dy_lr * hori_w), // meet at average
             };
-            for (dv, center, bgap, yaw) in [
-                (dl_v, frame.le, m.l_eye_brow_gap, frame.yaw_l),
-                (dr_v, frame.re, m.r_eye_brow_gap, frame.yaw_r),
+            for (dv, center, bgap) in [
+                (dl_v, le, m.l_eye_brow_gap),
+                (dr_v, re, m.r_eye_brow_gap),
             ] {
                 if dv.abs() <= 0.15 {
                     continue;
                 }
                 ops.push(op_push(
                     center,
-                    0.42 * iod,
-                    (0.32 * iod).min(0.95 * bgap),
-                    mul(v_axis, dv * yaw),
+                    0.40 * iod,
+                    (0.26 * iod).min(0.72 * bgap),
+                    mul(ey_ch, dv),
+                    protect_eye,
+                ));
+            }
+        }
+
+        // Eye corner-axis tilt harmonization via rigid local rotation (`OP_ROTATE`).
+        let ang_l = dot(vl, ey_ch).atan2(dot(vl, ex_ch).max(1e-4));
+        let ang_r = dot(vr, ey_ch).atan2(dot(vr, mul(ex_ch, -1.0)).max(1e-4));
+        let diff_ang = ang_l - ang_r;
+        if diff_ang.to_degrees().abs() > 1.2 {
+            let (tl, tr) = match ref_mode {
+                1 => (0.0, (-diff_ang * hori_w).clamp(-0.12, 0.12)),
+                2 => ((-diff_ang * hori_w).clamp(-0.12, 0.12), 0.0),
+                _ => (
+                    (-0.5 * diff_ang * hori_w).clamp(-0.10, 0.10),
+                    (-0.5 * diff_ang * hori_w).clamp(-0.10, 0.10),
+                ),
+            };
+            for (theta, center, hw, bgap) in [
+                (tl, le, 0.5 * ew_l_raw, m.l_eye_brow_gap),
+                (tr, re, 0.5 * ew_r_raw, m.r_eye_brow_gap),
+            ] {
+                if theta.abs() <= 0.01 {
+                    continue;
+                }
+                ops.push(op_rotate(
+                    center,
+                    (1.42 * hw).clamp(0.22 * iod, 0.40 * iod),
+                    (1.00 * hw).min(0.74 * bgap).clamp(0.15 * iod, 0.28 * iod),
+                    theta,
                     protect_eye,
                 ));
             }
         }
     }
 
-    // 17b. Eye aperture size symmetry (auto enlarges smaller eye toward larger eye).
+    // 17b. Anisotropic eye aperture harmonization (`OP_ANISO_SCALE`) driven by eyelid openness.
+    //      Decouples vertical lid opening (`±0.24`) from gentle horizontal width (`±0.08`) so the
+    //      circular iris remains natural and vertical support stops strictly below the eyebrow arch.
     let size_w = sym_w * (p.eye_sym_size / 100.0).clamp(0.0, 1.0);
     if size_w > 1e-4 {
-        let area_l = (m.l_hw * m.l_eh).max(1.0);
-        let area_r = (m.r_hw * m.r_eh).max(1.0);
-        let target = match ref_mode {
-            1 => area_l,
-            2 => area_r,
-            _ => area_l.max(area_r),
+        let eh_l = eh_l_raw.max(0.06 * iod);
+        let eh_r = eh_r_raw.max(0.06 * iod);
+        let ew_l = ew_l_raw.max(0.24 * iod);
+        let ew_r = ew_r_raw.max(0.24 * iod);
+        let (tgt_h, tgt_w) = match ref_mode {
+            1 => (eh_l, ew_l),
+            2 => (eh_r, ew_r),
+            _ => (eh_l.max(eh_r), ew_l.max(ew_r)),
         };
-        let sl = (((target / area_l).sqrt() - 1.0) * size_w).clamp(-0.14, 0.14);
-        let sr = (((target / area_r).sqrt() - 1.0) * size_w).clamp(-0.14, 0.14);
-        for (sc, center, hw, bgap, yaw) in [
-            (sl, frame.le, m.l_hw, m.l_eye_brow_gap, frame.yaw_l),
-            (sr, frame.re, m.r_hw, m.r_eye_brow_gap, frame.yaw_r),
+        let sy_l = (((tgt_h / eh_l) - 1.0) * 1.05 * size_w).clamp(-0.24, 0.24);
+        let sy_r = (((tgt_h / eh_r) - 1.0) * 1.05 * size_w).clamp(-0.24, 0.24);
+        let sx_l = (((tgt_w / ew_l) - 1.0) * 0.50 * size_w).clamp(-0.08, 0.08);
+        let sx_r = (((tgt_w / ew_r) - 1.0) * 0.50 * size_w).clamp(-0.08, 0.08);
+
+        for (sx, sy, center, hw, bgap) in [
+            (sx_l, sy_l, le, 0.5 * ew_l, m.l_eye_brow_gap),
+            (sx_r, sy_r, re, 0.5 * ew_r, m.r_eye_brow_gap),
         ] {
-            if sc.abs() <= 1e-3 {
+            if sx.abs() <= 1e-3 && sy.abs() <= 1e-3 {
                 continue;
             }
-            ops.push(op_scale(
-                center,
-                (1.50 * hw).clamp(0.24 * iod, 0.44 * iod),
-                (1.18 * hw).min(1.02 * bgap).clamp(0.18 * iod, 0.36 * iod),
-                sc * yaw,
-                protect_eye,
-            ));
+            let rx = (1.40 * hw).clamp(0.22 * iod, 0.38 * iod);
+            let ry = (0.98 * hw).min(0.72 * bgap).clamp(0.14 * iod, 0.27 * iod);
+            ops.push(op_aniso_scale(center, rx, ry, sx, sy, protect_eye));
         }
     }
 }

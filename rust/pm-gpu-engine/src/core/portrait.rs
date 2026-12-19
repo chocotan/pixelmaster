@@ -285,7 +285,11 @@ impl PortraitStage {
             node: NodeId::BeautyMakeup,
             upstream: upstream.fingerprint(),
             parameters: fingerprint(&(params.values().map(f32::to_bits), boundary)),
-            sidecars: fingerprint(&(portrait.version, geometry_key.fingerprint())),
+            sidecars: fingerprint(&(
+                portrait.version,
+                geometry_key.fingerprint(),
+                portrait.eye_highlight.as_ref().map(|bank| bank.revision()),
+            )),
             roi,
         };
         if let Some(cached) = graph.cache.get(key) {
@@ -344,6 +348,7 @@ impl PortraitStage {
                 }),
                 geometry: Some(coordinates),
                 poses: portrait.poses,
+                eye_highlight: portrait.eye_highlight.as_deref(),
                 statistics: Default::default(),
                 revision_hash: key.sidecars,
             },

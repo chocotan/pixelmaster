@@ -84,3 +84,20 @@ Naga validates the production shaders for both output boundaries and arithmetic
 profiles. GPU numerical agreement, full-photo original ROI/mask parity and
 runtime performance require separate selected-device testing; no such result is
 implied by CPU/source validation.
+
+## Per-person ROI path (Face and Body)
+
+With a Face+Body atlas sidecar (`set_hlf_data(.., body_planned = true)`), both presets run per person through
+`extract_face_roi` -> decomposition -> `surface_joint_rgb` -> `reconstruct_face_roi` -> `composite_face_roi`
+(`composition/hlf.rs::append_hlf_roi`). The mask texture is vertically stacked: top plane Face, bottom plane
+Body (`R` mask, `G` `state+0x318` low-frequency permission, `B` 1-based owner per kind, `A` reserved); the plane is
+selected by `FrequencyUniform.region.w` (`hlf_math::mask_plane`). Chain order is every Face ROI, then every Body
+ROI, each reading the previous result, so Face+Body can never overwrite one another. Body-specific data
+(`pm-sdk/src/masks/body_hlf.rs`): skin minus FaceSkin/AllFace/Hair/Clothes, `>= 11` gate, `tri_blur(5)` feather
+(inward-only clip), `state318 = tri_blur(11)(erode_9x9(feather))`, COCO-shoulder collar arc attenuating the mask by
+`0.7`, ROI = skin `>= 4` bbox `+-25px` then `1.125x`, `detailScale` from the person's face area (`1.0` when the photo
+has no face, encoded as `HLF_NO_FACE_AREA_PCT`). Body tables: decomposition 3/8, low radius 8/24 at 768/2048,
+range 10, divisors 1/2/2/3 at 768/769/2047/2048, `resolve_for_roi(Preset::Body, ..)`. Preview/export scale is the
+continuous `canvas_scale` anchored to the full-resolution ROI side (no preview-sync upsampling of the high band).
+Luma restoration is neutral (`clamp(Yb-Ya, -6, 6)` shift, no per-channel `+2` spline) and the high residual is float.
+Sidecars without Body planes (`body_planned = false`) keep the legacy full-frame Body path described above.

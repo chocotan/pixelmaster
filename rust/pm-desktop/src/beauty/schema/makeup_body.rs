@@ -63,7 +63,7 @@ pub(super) const TEETH_SECTION: Section = Section {
 pub(super) const EYES_SECTION: Section = Section {
     title: "眼睛增强",
     default_open: false,
-    extra_reset: &[control!(eye_sym_ref, "眼睛对称参考", [], modifier_only: true)],
+    extra_reset: &[],
     groups: &[
         (
             "眼部调整",
@@ -71,11 +71,20 @@ pub(super) const EYES_SECTION: Section = Section {
                 control!(eye_sym, "眼睛对称", [], requirement: Requirement::Face, children: &[
                     control!(eye_sym_hori, "水平对称", [], requirement: Requirement::Face, default: 100., modifier_only: true),
                     control!(eye_sym_size, "大小对称", [], requirement: Requirement::Face, default: 100., modifier_only: true),
+                    control!(
+                        eye_sym_ref,
+                        "参考眼",
+                        [],
+                        kind: Kind::Choice(&[(0, "自动识别"), (1, "参考左眼"), (2, "参考右眼")]),
+                        requirement: Requirement::Face,
+                        max: 2.,
+                        modifier_only: true,
+                    ),
                 ]),
                 control!(eye_bright, "亮眼", [], children: &[
                     control!(eye_bright_white, "眼白提亮", [], default: 80., modifier_only: true),
-                    control!(eye_bright_highlight, "眼神光", [], default: 80., modifier_only: true),
-                    control!(eye_bright_pupil, "瞳孔增强", [], default: 100., modifier_only: true),
+                    control!(eye_bright_highlight, "眼神光", [], default: 40., modifier_only: true),
+                    control!(eye_bright_pupil, "瞳孔增强", [], default: 80., modifier_only: true),
                 ]),
                 control!(retouch_eye_hxs, "祛红血丝", ["eye_hxs"]),
                 control!(eye_red, "眼白净化", ["eye_whiten"], fallback_gpu: true),
@@ -174,7 +183,8 @@ pub(super) const HAIR_SECTION: Section = Section {
             "发缝与碎发",
             &[
                 control!(retouch_hair_part, "发缝填充", ["hair_part"]),
-                control!(hair_crown, "颅顶调整", [], requirement: Requirement::Face),
+                face_slider!(hair_crown, "颅顶调整"),
+                face_slider!(hair_crown_top, "颅顶调整（头顶）"),
                 face_split!(hair_volume, "发量调整", hair_volume_left, "发量-左", hair_volume_right, "发量-右"),
                 control!(
                     retouch_hair_strand,

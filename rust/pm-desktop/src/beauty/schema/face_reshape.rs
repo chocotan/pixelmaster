@@ -6,7 +6,7 @@ pub(crate) const FACE_RESHAPE_TABS: &[FaceReshapeTab] = &[
     FaceReshapeTab {
         label: "脸型",
         controls: &[
-            face_split!(face_slim, "瘦脸", face_slim_left, "瘦脸-左", face_slim_right, "瘦脸-右"),
+            face_split_unipolar!(face_slim, "瘦脸", face_slim_left, "瘦脸-左", face_slim_right, "瘦脸-右"),
             face_split!(temple, "太阳穴", temple_left, "太阳穴-左", temple_right, "太阳穴-右"),
             face_split!(quangu, "颧骨", quangu_left, "颧骨-左", quangu_right, "颧骨-右"),
             face_split!(hegu, "下颌", hegu_left, "下颌-左", hegu_right, "下颌-右"),

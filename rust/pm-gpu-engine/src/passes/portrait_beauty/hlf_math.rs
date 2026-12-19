@@ -1,7 +1,7 @@
 //! Prepared RGB8 HLF mathematics. UI percentages use the project's /100 mapping;
 //! native UI normalization, photo ROI and mask production are not certified here.
 use anyhow::{ensure, Result};
-use pm_render_contract::semantics::FaceHlfRegion;
+use pm_render_contract::semantics::{FaceHlfRegion, HlfRegionKind};
 
 pub const INV255: f32 = f32::from_bits(0x3b808081);
 pub const LUT_BYTES: u64 = 256 * 256 * 256;
@@ -24,8 +24,21 @@ pub struct PlannedFaceHlfRegion {
     pub full_roi_side: u32,
     /// Single-face detection bbox area percentage of full source image (`0..=100`).
     pub face_area_pct: f32,
-    /// 1-based face owner ID (`1..=PERSON_SLOTS`) matching `hlf_mask.b`.
+    /// 1-based owner ID (`1..=PERSON_SLOTS`, counted per `kind`) matching `hlf_mask.b`.
     pub face_id: u32,
+    /// Face or Body pipeline instance (selects tables, plane and `detailScale` rule).
+    pub kind: HlfRegionKind,
+}
+impl PlannedFaceHlfRegion {
+    /// Preset (resolution tables) for this region's pipeline instance.
+    pub fn preset(&self) -> Preset {
+        match self.kind { HlfRegionKind::Face => Preset::Face, HlfRegionKind::Body => Preset::Body }
+    }
+}
+/// Which plane of the HLF mask texture holds a region's data.
+/// `0` = legacy single-plane face mask, `1` = face plane of a Face+Body atlas, `2` = body plane.
+pub fn mask_plane(kind: HlfRegionKind, body_planned: bool) -> u32 {
+    match (kind, body_planned) { (HlfRegionKind::Face, false) => 0, (HlfRegionKind::Face, true) => 1, (HlfRegionKind::Body, _) => 2 }
 }
 /// Face HLF execution strategy selected by `CompositionPlan`.
 #[derive(Clone, Debug, PartialEq)]
@@ -39,6 +52,9 @@ pub enum FaceHlfPlan {
         canvas_scale: f32,
         /// Revision of the backing `hlf_mask` texture for cache invalidation.
         revision: u64,
+        /// `true` when the mask texture is a Face+Body atlas (top half face, bottom half body) and
+        /// Body HLF runs through per-person ROIs; `false` keeps the legacy full-frame Body path.
+        body_planned: bool,
     },
 }
 fn interpolate(side: u32, knots: &[(u32, u32)]) -> f32 {
@@ -71,30 +87,35 @@ pub fn resolve(size: [u32; 2], canvas: [u32; 2], preset: Preset, low: f32) -> Re
         range: ((range as f32 * d + range as f32) as u32).min(255),
     }
 }
-/// Resolve face HLF parameters anchored to the full-resolution single-face `1.125x` ROI
-/// long side and scaled continuously by `canvas_scale = render_long / full_long`, unifying
-/// 1200px previews and full-resolution exports to the same physical filter scales.
-pub fn resolve_for_face_roi(
+/// Resolve HLF parameters anchored to the full-resolution single-person `1.125x` ROI long
+/// side and scaled continuously by `canvas_scale = render_long / full_long`, unifying 1200px
+/// previews and full-resolution exports to the same physical filter scales.
+pub fn resolve_for_roi(
+    preset: Preset,
     roi_size: [u32; 2],
     full_roi_side: u32,
     canvas_scale: f32,
     low: f32,
 ) -> Resolved {
+    let (dec_knots, rad_knots, range_base, div_knots): (&[(u32, u32)], &[(u32, u32)], f32, &[(u32, u32)]) = match preset {
+        Preset::Face => (&[(384, 3), (768, 5), (2048, 13)], &[(384, 5), (768, 20), (2048, 40)], 15.0, &[(768, 1), (769, 2)]),
+        Preset::Body => (&[(768, 3), (2048, 8)], &[(768, 8), (2048, 24)], 10.0, &[(768, 1), (769, 2), (2047, 2), (2048, 3)]),
+    };
     let anchor = full_roi_side.max(1);
     let hi_scale = if anchor > 2048 {
         (anchor as f32 / 2048.0).min(2.0)
     } else {
         1.0
     };
-    let dec_full = (interpolate(anchor, &[(384, 3), (768, 5), (2048, 13)]) * hi_scale + 0.5) as u32;
-    let rad_full = (interpolate(anchor, &[(384, 5), (768, 20), (2048, 40)]) * hi_scale) as u32;
+    let dec_full = (interpolate(anchor, dec_knots) * hi_scale + 0.5) as u32;
+    let rad_full = (interpolate(anchor, rad_knots) * hi_scale) as u32;
     let d = low.clamp(0., 1.) - 0.5;
-    let range = ((15.0 * d + 15.0) as u32).min(255);
+    let range = ((range_base * d + range_base) as u32).min(255);
     let scale = canvas_scale.clamp(1e-4, 1.0);
     if scale < 0.999 {
         let dec = ((dec_full as f32 * scale).round() as u32).max(1);
         let roi_long = roi_size[0].max(roi_size[1]);
-        let divisor = interpolate(roi_long, &[(768, 1), (769, 2)]) as u32;
+        let divisor = interpolate(roi_long, div_knots) as u32;
         let processing = roi_size.map(|v| (v / divisor).max(1));
         let radius = if rad_full == 0 {
             0
@@ -108,7 +129,7 @@ pub fn resolve_for_face_roi(
             range,
         }
     } else {
-        let divisor = interpolate(anchor, &[(768, 1), (769, 2)]) as u32;
+        let divisor = interpolate(anchor, div_knots) as u32;
         let processing = roi_size.map(|v| (v / divisor).max(1));
         let radius = ((rad_full as f32 * d + rad_full as f32) as u32) / divisor;
         Resolved {
@@ -118,6 +139,14 @@ pub fn resolve_for_face_roi(
             range,
         }
     }
+}
+/// Face-preset convenience wrapper for [`resolve_for_roi`].
+pub fn resolve_for_face_roi(roi_size: [u32; 2], full_roi_side: u32, canvas_scale: f32, low: f32) -> Resolved {
+    resolve_for_roi(Preset::Face, roi_size, full_roi_side, canvas_scale, low)
+}
+/// Body-preset convenience wrapper for [`resolve_for_roi`] (`state+0x318`-protected per-person ROI).
+pub fn resolve_for_body_roi(roi_size: [u32; 2], full_roi_side: u32, canvas_scale: f32, low: f32) -> Resolved {
+    resolve_for_roi(Preset::Body, roi_size, full_roi_side, canvas_scale, low)
 }
 /// Project one normalized source-space `FaceHlfRegion` into full output canvas pixel bounds `[x0, y0, x1, y1]`.
 pub fn face_hlf_canvas_rect(
@@ -178,6 +207,7 @@ pub fn project_face_hlf_regions(
     roi_size: [u32; 2],
     crop_affine: Option<[f32; 6]>,
     revision: u64,
+    body_planned: bool,
 ) -> FaceHlfPlan {
     let canvas_scale = if let Some([a, b, _, d, e, _]) = crop_affine {
         let sx = a.hypot(d) / canvas_size[0].max(1) as f32;
@@ -196,7 +226,12 @@ pub fn project_face_hlf_regions(
     let win_x1 = roi_origin[0].saturating_add(roi_size[0]);
     let win_y1 = roi_origin[1].saturating_add(roi_size[1]);
     let mut planned = Vec::with_capacity(regions.len());
-    for (idx, region) in regions.iter().enumerate() {
+    let mut owners = [0u32; 2];
+    for region in regions {
+        // Owner IDs are counted per kind in list order so skipped (off-window) regions keep their IDs.
+        let slot = usize::from(region.kind == HlfRegionKind::Body);
+        owners[slot] += 1;
+        let owner = owners[slot];
         let Some([fx0, fy0, fx1, fy1]) =
             face_hlf_canvas_rect(region, full_size, canvas_size, crop_affine)
         else {
@@ -215,13 +250,15 @@ pub fn project_face_hlf_regions(
             rect: [ix0 - roi_origin[0], iy0 - roi_origin[1], rw, rh],
             full_roi_side: region.full_roi_side,
             face_area_pct: region.face_area_pct,
-            face_id: (idx + 1) as u32,
+            face_id: owner,
+            kind: region.kind,
         });
     }
     FaceHlfPlan::PerFaceRoi {
         regions: planned,
         canvas_scale,
         revision,
+        body_planned,
     }
 }
 pub fn work_size(size: [u32; 2]) -> [u32; 2] {

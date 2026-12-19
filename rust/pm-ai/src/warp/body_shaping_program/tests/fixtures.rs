@@ -71,6 +71,7 @@ pub(super) fn fixture(count: usize) -> (PhotoAnalysis, image::RgbImage) {
             person_count: 0,
             face_mask_rgba: None,
             local_tone_bank: None,
+            hat_mask: None,
             retouch_patches: vec![],
             slot_faces: [-1; 4],
             person_previews: std::array::from_fn(|_| None),

@@ -91,6 +91,9 @@ pub(super) fn decode_from_reader(key: &AnalysisCacheKey, reader: &mut impl Read,
         .checked_mul(crate::body_parser::LOCAL_TONE_CHANNELS)?;
     let local_tone_bank = read_typed_chunk(reader, Some(expected_bank_len))?;
 
+    let expected_hat_len = (proxy_width as usize).checked_mul(proxy_height as usize)?;
+    let hat_mask = read_typed_chunk(reader, Some(expected_hat_len))?;
+
     let retouch_count = read_u32(reader)? as usize;
     if retouch_count > PREVIEW_SLOTS {
         return None;
@@ -184,6 +187,7 @@ pub(super) fn decode_from_reader(key: &AnalysisCacheKey, reader: &mut impl Read,
         person_count,
         face_mask_rgba,
         local_tone_bank,
+        hat_mask,
         retouch_patches,
         slot_faces,
         person_previews,
@@ -243,6 +247,7 @@ pub(super) fn write_encoded(key: &AnalysisCacheKey, analysis: &PhotoAnalysis, ou
     }
     write_typed_chunk(out, analysis.face_mask_rgba.as_deref())?;
     write_typed_chunk(out, analysis.local_tone_bank.as_deref())?;
+    write_typed_chunk(out, analysis.hat_mask.as_deref())?;
     out.write_all(&(analysis.retouch_patches.len() as u32).to_le_bytes())?;
     for patch in &analysis.retouch_patches {
         for value in patch.source_rect {

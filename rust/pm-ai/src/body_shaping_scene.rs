@@ -3,6 +3,9 @@
 //! Raw singleton source vectors are added at the same point, in pose order, with
 //! float32 `value * .01` gains and no person/ROI denominator or extra protection.
 //! The field sampler retains its existing bilinear centers and zero border.
+//! A scene may instead carry a [`SceneDisplacementLattice`]: the same fields after
+//! the original reshape post-processing (head/hand protection, overlap `remap`
+//! composition, frame feather, Jacobian guard), built by `warp::dense::body_field`.
 //! `bilinear-rgb8-v1` below is our own image reconstruction, NOT the original
 //! shader's 13-fetch reconstruction or a whole-photo bitexact implementation.
 
@@ -75,10 +78,48 @@ impl SceneKey {
     }
 }
 
+/// Dense backward displacement (source pixels) of one AI stage on a coarse lattice that spans the
+/// whole source canvas. Cell centers sit at `(i + .5) * source / lattice - .5`.
+#[derive(Debug, Clone)]
+pub struct SceneDisplacementLattice {
+    pub width: usize,
+    pub height: usize,
+    pub source_width: u32,
+    pub source_height: u32,
+    /// Interleaved `(dx, dy)`, exactly `width * height * 2` finite values.
+    pub xy: Vec<f32>,
+}
+
+impl SceneDisplacementLattice {
+    pub fn validate(&self) -> Result<()> {
+        ensure!(self.width >= 2 && self.height >= 2 && self.source_width > 0 && self.source_height > 0
+            && self.xy.len() == self.width * self.height * 2 && self.xy.iter().all(|v| v.is_finite()),
+            "invalid body scene displacement lattice");
+        Ok(())
+    }
+
+    /// Bilinear sample at a source pixel-center coordinate; the lattice border is clamped.
+    pub fn sample(&self, x: f32, y: f32) -> (f32, f32) {
+        let fx = ((x + 0.5) * self.width as f32 / self.source_width as f32 - 0.5).clamp(0.0, (self.width - 1) as f32);
+        let fy = ((y + 0.5) * self.height as f32 / self.source_height as f32 - 0.5).clamp(0.0, (self.height - 1) as f32);
+        let (x0, y0) = (fx.floor() as usize, fy.floor() as usize);
+        let (x1, y1) = ((x0 + 1).min(self.width - 1), (y0 + 1).min(self.height - 1));
+        let (tx, ty) = (fx - x0 as f32, fy - y0 as f32);
+        let at = |xx: usize, yy: usize, axis: usize| self.xy[2 * (yy * self.width + xx) + axis];
+        let lerp = |axis: usize| {
+            let top = at(x0, y0, axis) + (at(x1, y0, axis) - at(x0, y0, axis)) * tx;
+            let bottom = at(x0, y1, axis) + (at(x1, y1, axis) - at(x0, y1, axis)) * tx;
+            top + (bottom - top) * ty
+        };
+        (lerp(0), lerp(1))
+    }
+}
+
 /// Validated once before a pixel loop. Each value is the UI percentage, not a
 /// category; each field is sampled in original source coordinates, never p+F_i.
 pub struct RawBodyScene<'a> {
     fields: Vec<(&'a BodyShapingFlowField, f32)>,
+    lattice: Option<SceneDisplacementLattice>,
 }
 
 impl<'a> RawBodyScene<'a> {
@@ -92,7 +133,14 @@ impl<'a> RawBodyScene<'a> {
             ensure!(gain.is_finite(), "body scene gain overflow");
             weighted.push((field, gain));
         }
-        Ok(Self { fields: weighted })
+        Ok(Self { fields: weighted, lattice: None })
+    }
+
+    /// Replace the raw same-point sum by the post-processed per-stage lattice.
+    pub fn with_lattice(mut self, lattice: SceneDisplacementLattice) -> Result<Self> {
+        lattice.validate()?;
+        self.lattice = Some(lattice);
+        Ok(self)
     }
 
     pub fn base(materials: &'a [BodyShapingPersonMaterial], key: &SceneKey) -> Result<Self> {
@@ -110,6 +158,9 @@ impl<'a> RawBodyScene<'a> {
 
     pub fn sample_raw_sum(&self, x: f32, y: f32) -> Result<(f32, f32)> {
         ensure!(x.is_finite() && y.is_finite(), "body scene point must be finite");
+        if let Some(lattice) = &self.lattice {
+            return Ok(lattice.sample(x, y));
+        }
         let (mut dx, mut dy) = (0.0_f32, 0.0_f32);
         for &(field, gain) in &self.fields {
             let (fx, fy) = field.sample_source_displacement(x, y, 1.0)?;
@@ -119,6 +170,52 @@ impl<'a> RawBodyScene<'a> {
         }
         ensure!(dx.is_finite() && dy.is_finite(), "body scene sum is not finite F32");
         Ok((dx, dy))
+    }
+
+    /// Output point whose backward sample `p + F(p)` lands on `source` (Newton with checked
+    /// backtracking). `None` when the map is locally non-invertible or does not converge.
+    pub fn forward(&self, source: [f32; 2]) -> Result<Option<[f32; 2]>> {
+        let evaluate = |p: [f32; 2]| -> Result<[f32; 2]> {
+            let (dx, dy) = self.sample_raw_sum(p[0], p[1])?;
+            let residual = [p[0] + dx - source[0], p[1] + dy - source[1]];
+            ensure!(residual.iter().all(|v| v.is_finite()), "body forward residual overflows F32");
+            Ok(residual)
+        };
+        let norm = |p: [f32; 2]| p[0].abs().max(p[1].abs());
+        let mut p = source;
+        for _ in 0..40 {
+            let r = evaluate(p)?;
+            if norm(r) <= 0.002 {
+                return Ok(Some(p));
+            }
+            let h = 0.125_f32;
+            let rx = evaluate([p[0] + h, p[1]])?;
+            let lx = evaluate([p[0] - h, p[1]])?;
+            let ry = evaluate([p[0], p[1] + h])?;
+            let ly = evaluate([p[0], p[1] - h])?;
+            let [a, c] = [(rx[0] - lx[0]) / (2.0 * h), (rx[1] - lx[1]) / (2.0 * h)];
+            let [b, d] = [(ry[0] - ly[0]) / (2.0 * h), (ry[1] - ly[1]) / (2.0 * h)];
+            let det = a * d - b * c;
+            ensure!(det.is_finite(), "body forward Jacobian overflows F32");
+            if det <= 1e-6 {
+                return Ok(None);
+            }
+            let step = [(d * r[0] - b * r[1]) / det, (a * r[1] - c * r[0]) / det];
+            ensure!(step.iter().all(|v| v.is_finite()), "body forward step overflows F32");
+            let mut accepted = None;
+            let mut gain = 1.0;
+            for _ in 0..12 {
+                let next = [p[0] - step[0] * gain, p[1] - step[1] * gain];
+                if next.iter().all(|v| v.is_finite()) && norm(evaluate(next)?) < norm(r) {
+                    accepted = Some(next);
+                    break;
+                }
+                gain *= 0.5;
+            }
+            let Some(next) = accepted else { return Ok(None) };
+            p = next;
+        }
+        Ok(None)
     }
 
     pub fn source_address(&self, x: f32, y: f32, width: u32, height: u32) -> Result<(f32, f32)> {
@@ -180,9 +277,27 @@ pub fn reachable_scene_keys(poses: &[PoseInstance], materials: &[BodyShapingPers
     Ok(keys.into_iter().collect())
 }
 
+/// Original skeleton carried into O1: every confident keypoint moves to where stage 1 draws it
+/// (`scene.forward`); an unreliable inverse keeps the original joint. The bbox, and therefore
+/// the model crop and flow geometry, stay exactly the original pose's.
+fn pose_in_stage_space(scene: &RawBodyScene<'_>, pose: &PoseInstance) -> Result<PoseInstance> {
+    let mut mapped = pose.clone();
+    for keypoint in &mut mapped.keypoints {
+        if keypoint[2] <= 0.0 {
+            continue;
+        }
+        if let Some([x, y]) = scene.forward([keypoint[0], keypoint[1]])? {
+            keypoint[0] = x;
+            keypoint[1] = y;
+        }
+    }
+    Ok(mapped)
+}
+
 /// Build O1 once per scope from the same proxy, then call the actual predictor
-/// for every selected original pose. The closure keeps this CPU-testable without
-/// loading an ONNX runtime. Existing scopes are replaced only on complete success.
+/// for every selected original pose (its skeleton forwarded into O1 space). The closure keeps
+/// this CPU-testable without loading an ONNX runtime. Existing scopes are replaced only on
+/// complete success.
 pub fn infer_feedback_scopes(
     proxy: &image::RgbImage,
     poses: &[PoseInstance],
@@ -197,7 +312,8 @@ pub fn infer_feedback_scopes(
         warp_rgb_bilinear_v1_into(proxy.as_raw(), proxy.width(), proxy.height(), &scene, stage.as_mut())?;
         let stage_rgb_sha256 = rgb_sha256(&stage);
         for (&index, &code) in key.pose_indices.iter().zip(&key.condition_codes) {
-            let field = infer(&stage, &poses[index], i64::from(code))
+            let stage_pose = pose_in_stage_space(&scene, &poses[index])?;
+            let field = infer(&stage, &stage_pose, i64::from(code))
                 .with_context(|| format!("body feedback pose {index} condition {code}"))?;
             field.validate()?;
             let base = &materials[index].base_fields.as_ref().context("body feedback missing base")?[code as usize];
@@ -324,19 +440,21 @@ mod tests {
         assert_eq!(keys.len(), 6);
         let mut expected = Vec::new();
         for key in &keys {
+            let scene = RawBodyScene::base(&materials, key).unwrap();
             let mut stage = image::RgbImage::new(12, 9);
-            warp_rgb_bilinear_v1_into(proxy.as_raw(), 12, 9, &RawBodyScene::base(&materials, key).unwrap(), stage.as_mut()).unwrap();
+            warp_rgb_bilinear_v1_into(proxy.as_raw(), 12, 9, &scene, stage.as_mut()).unwrap();
             for (&index, &condition) in key.pose_indices.iter().zip(&key.condition_codes) {
-                expected.push((key.clone(), index, condition, stage.clone()));
+                let stage_pose = pose_in_stage_space(&scene, &poses[index]).unwrap();
+                expected.push((key.clone(), index, condition, stage.clone(), stage_pose));
             }
         }
         let mut call = 0;
         let mut shared_pointers = BTreeMap::<SceneKey, usize>::new();
         infer_feedback_scopes(&proxy, &poses, &mut materials, |stage, pose, condition| {
-            let (key, index, code, expected_stage) = &expected[call];
+            let (key, index, code, expected_stage, expected_pose) = &expected[call];
             assert_eq!(stage, expected_stage);
             assert_eq!(pose.bbox, poses[*index].bbox);
-            assert_eq!(pose.keypoints, poses[*index].keypoints);
+            assert_eq!(pose.keypoints, expected_pose.keypoints);
             assert_eq!(condition, i64::from(*code));
             if let Some(pointer) = shared_pointers.get(key) { assert_eq!(*pointer, stage.as_raw().as_ptr() as usize); }
             else { shared_pointers.insert(key.clone(), stage.as_raw().as_ptr() as usize); }

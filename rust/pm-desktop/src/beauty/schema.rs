@@ -12,6 +12,7 @@ pub(crate) enum Requirement {
 pub(crate) enum Kind {
     Slider,
     Switch,
+    Choice(&'static [(u8, &'static str)]),
     PresetGrid {
         presets: &'static [SwatchPreset],
         amount_field: fn(&mut AdjustParams) -> &mut f32,
@@ -83,7 +84,7 @@ impl Control {
                 }
             }
             Kind::Switch => (self.value)(p) > 0.5,
-            Kind::Slider => ((self.value)(p) - self.default).abs() > 0.01,
+            Kind::Choice(_) | Kind::Slider => ((self.value)(p) - self.default).abs() > 0.01,
         }
     }
 
@@ -170,6 +171,24 @@ macro_rules! face_split {
             children: &[
                 face_slider!($left, $left_label),
                 face_slider!($right, $right_label),
+            ]
+            $(, $attr: $value)*
+        )
+    };
+}
+
+/// Unipolar `0..100` split slider (main drives both sides, left/right add per side), matching the
+/// original `LeftFaceLift 8025` / `RightFaceLift 8026` contract.
+macro_rules! face_split_unipolar {
+    ($field:ident, $label:literal, $left:ident, $left_label:literal, $right:ident, $right_label:literal $(, $attr:ident: $value:expr)* $(,)?) => {
+        control!(
+            $field,
+            $label,
+            [],
+            requirement: crate::beauty::schema::Requirement::Face,
+            children: &[
+                control!($left, $left_label, [], requirement: crate::beauty::schema::Requirement::Face),
+                control!($right, $right_label, [], requirement: crate::beauty::schema::Requirement::Face),
             ]
             $(, $attr: $value)*
         )

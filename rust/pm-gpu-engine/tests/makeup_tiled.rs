@@ -30,7 +30,7 @@ fn actual_window_sources_and_disk_hooks_validate() {
         )
         .validate(&module)
         .unwrap();
-        assert_eq!(module.entry_points.len(), 5);
+        assert_eq!(module.entry_points.len(), 3);
         for (_, ty) in module.types.iter() {
             if let naga::TypeInner::Struct { span, .. } = ty.inner {
                 assert!(span <= 512, "uniform reflection {span}");
@@ -50,11 +50,11 @@ fn actual_window_sources_and_disk_hooks_validate() {
 fn plans_use_full_canvas_taps_and_do_not_visit_100mp() {
     let params = makeup_tiled::params();
     for (canvas, detect, feather, negative, positive) in [
-        ([1, 1], 11, 3, 2, 2),
-        ([1080, 1080], 22, 3, 4, 4),
-        ([1536, 1536], 22, 6, 6, 6),
-        ([3072, 3072], 44, 9, 12, 12),
-        ([10001, 10001], 55, 9, 12, 12),
+        ([1, 1], 0, 0, 2, 2),
+        ([1080, 1080], 0, 0, 4, 4),
+        ([1536, 1536], 0, 0, 6, 6),
+        ([3072, 3072], 0, 0, 12, 12),
+        ([10001, 10001], 0, 0, 12, 12),
     ] {
         let plan = makeup_tiled::plan(
             canvas,
@@ -82,9 +82,9 @@ fn plans_use_full_canvas_taps_and_do_not_visit_100mp() {
         MakeupBoundary::NativeDisplaySrgbF32,
         &params,
     );
-    assert_eq!(p.horizontal_window.origin, [4999, 4992]);
-    assert_eq!(p.detect_window.origin, [4990, 4992]);
-    assert_eq!(p.source_window.origin, [4935, 4937]);
+    assert_eq!(p.horizontal_window.origin, [4999, 5001]);
+    assert_eq!(p.detect_window.origin, [4999, 5001]);
+    assert_eq!(p.source_window.origin, [4987, 4989]);
     assert!(p.required_texture_bytes().unwrap() < 32 * 1024 * 1024);
     let mut bad = p.domain;
     bad.mip_extent[0] += 1;
@@ -113,11 +113,12 @@ fn exact_peak_preflight_preserves_old_reservations() {
         transient_host_bytes: 12345,
         host_limit: 16384,
     };
-    let total = 1232 + 4096 + 8192 + 416 + 7864320 + p.required_texture_bytes().unwrap();
+    let buffers = 448 + 112 + 8 * 160_000;
+    let total = 1232 + 4096 + 8192 + buffers + 7864320 + p.required_texture_bytes().unwrap();
     let mut pool = TexturePool::new(total + 9000);
     let old = pool.reserve_external(9000).unwrap();
     let reservation = p.preflight(&mut pool, budget).unwrap();
-    assert_eq!(pool.allocated_bytes(), 9000 + 1232 + 4096 + 8192 + 416);
+    assert_eq!(pool.allocated_bytes(), 9000 + 1232 + 4096 + 8192 + buffers);
     drop(reservation);
     assert_eq!(pool.allocated_bytes(), 9000);
     drop(old);

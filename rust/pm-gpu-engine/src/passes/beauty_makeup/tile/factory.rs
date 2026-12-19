@@ -2,6 +2,7 @@ use super::super::{
     luts, validation, FacePose, MakeupBoundary, MakeupDomain, MakeupInputs, MakeupMasks,
     MakeupParams, MakeupResources,
 };
+use super::super::pipeline::{STAGE_AFTER_RED, STAGE_BEFORE_RED, STAGE_MAIN};
 use super::{
     pipeline, MakeupTilePlan, MakeupTileProducerKey, MakeupTileReservation, MakeupTileWindow,
 };
@@ -11,6 +12,7 @@ use crate::{
     GpuContext,
 };
 use anyhow::{ensure, Result};
+use pm_render_contract::eye_highlight::EyeHighlightBank;
 use pm_render_contract::gpu_abi::MakeupSlotMask;
 use pm_render_contract::semantics::{FaceMaskChannel, LocalToneSemantic, PERSON_SLOTS};
 use wgpu::util::DeviceExt;
@@ -65,6 +67,8 @@ pub struct MakeupTileInputs<'a> {
     /// Full original-source masks; their extent is never a tile extent.
     pub masks: MakeupMasks<'a>,
     pub poses: Option<[FacePose; PERSON_SLOTS]>,
+    /// Per-eye catchlight bank shared by every tile (source-normalized ROIs).
+    pub eye_highlight: Option<&'a EyeHighlightBank>,
 }
 #[derive(Clone, Copy)]
 pub struct MakeupTileImages<'a> {
@@ -187,6 +191,7 @@ impl<'ctx> MakeupTileFactory<'ctx> {
                 masks: Some(inputs.masks),
                 geometry: Some(images.source_fields.texture),
                 poses: inputs.poses,
+                eye_highlight: inputs.eye_highlight,
                 ..Default::default()
             };
             validation::inputs(&ctx.device, params, ordinary)?;
@@ -241,6 +246,7 @@ impl<'ctx> MakeupTileFactory<'ctx> {
                     0.,
                 ];
             }
+            super::super::eyes::pack_highlight(&mut packed, inputs.eye_highlight);
             let bindings = luts::prepare(ctx, pool, registry, params)?;
             packed.lut_offsets = bindings.offsets;
             Some(bindings)
@@ -325,7 +331,7 @@ impl<'a> MakeupTileNode<'a, '_> {
         if !self.is_identity() {
             self.factory
                 .pipelines
-                .encode(encoder, self, self.images.output.texture, 2)?;
+                .encode(encoder, self, self.images.output.texture, STAGE_MAIN)?;
         }
         self.check(current)?;
         guard(current)
@@ -361,8 +367,8 @@ impl<'a> MakeupTileNode<'a, '_> {
             self,
             output.texture,
             match checkpoint {
-                super::super::MakeupCheckpoint::BeforeEyeRed => 3,
-                super::super::MakeupCheckpoint::AfterEyeRed => 4,
+                super::super::MakeupCheckpoint::BeforeEyeRed => STAGE_BEFORE_RED,
+                super::super::MakeupCheckpoint::AfterEyeRed => STAGE_AFTER_RED,
             },
         )
     }

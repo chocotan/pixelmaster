@@ -1,7 +1,8 @@
 use super::SemanticWarpGuard;
 use crate::warp::{
     NATIVE_HEADER_ROWS, NATIVE_MAX_OPS, NATIVE_OP_ANISO_SCALE, NATIVE_OP_ROTATE, NATIVE_OP_SCALE,
-    PROTECT_SEM_EYES, PROTECT_SEM_HEAD, PROTECT_SEM_TEETH,
+    PROTECT_SEM_BG, PROTECT_SEM_BROWS, PROTECT_SEM_EYES, PROTECT_SEM_GLASSES, PROTECT_SEM_HEAD,
+    PROTECT_SEM_TEETH,
 };
 
 /// Evaluate analytic Mode B ops (organ or body tables) for one point `(gx, gy)`.
@@ -60,7 +61,13 @@ pub(super) fn eval_mode_b_tables(
             let prot_str = if (mask_bits & 8) != 0 { 0.65 } else { 1.0 };
             let mut keep = 1.0 - prot_str * (1.0 - raw);
             if let Some(g) = guard {
-                if (mask_bits & (PROTECT_SEM_TEETH | PROTECT_SEM_EYES | PROTECT_SEM_HEAD)) != 0 {
+                const SEM_MASK: u32 = PROTECT_SEM_TEETH
+                    | PROTECT_SEM_EYES
+                    | PROTECT_SEM_HEAD
+                    | PROTECT_SEM_GLASSES
+                    | PROTECT_SEM_BROWS
+                    | PROTECT_SEM_BG;
+                if (mask_bits & SEM_MASK) != 0 {
                     let fx = (qx + 0.5) * fscale_x - 0.5;
                     let fy = (qy + 0.5) * fscale_y - 0.5;
                     if (mask_bits & PROTECT_SEM_TEETH) != 0 {
@@ -71,6 +78,15 @@ pub(super) fn eval_mode_b_tables(
                     }
                     if (mask_bits & PROTECT_SEM_HEAD) != 0 {
                         keep *= g.small_face_at(fx, fy);
+                    }
+                    if (mask_bits & PROTECT_SEM_GLASSES) != 0 {
+                        keep *= (1.0 - g.glasses_lock_at(fx, fy)).clamp(0.0, 1.0);
+                    }
+                    if (mask_bits & PROTECT_SEM_BROWS) != 0 {
+                        keep *= (1.0 - 0.78 * g.brow_lock_at(fx, fy)).clamp(0.0, 1.0);
+                    }
+                    if (mask_bits & PROTECT_SEM_BG) != 0 {
+                        keep *= (1.0 - g.bg_lock_at(fx, fy)).clamp(0.0, 1.0);
                     }
                 }
             }

@@ -19,6 +19,7 @@ struct People {
 
 struct Bank<'a> {
     pixels: Option<Cow<'a, [u8]>>,
+    hat_mask: Option<Cow<'a, [u8]>>,
     slots: [i32; 4],
 }
 
@@ -92,6 +93,15 @@ impl NativePhotoAnalyzer {
                 upgrade_skip_reason = Some("bank_length_mismatch");
                 return None;
             }
+            let expected_hat = (width as usize).checked_mul(height as usize);
+            if base
+                .hat_mask
+                .as_ref()
+                .is_some_and(|hat| Some(hat.len()) != expected_hat)
+            {
+                upgrade_skip_reason = Some("hat_mask_length_mismatch");
+                return None;
+            }
             let Some(poses) = base
                 .context
                 .poses
@@ -111,6 +121,7 @@ impl NativePhotoAnalyzer {
             ports.people = OnceLock::from(People { faces, poses });
             ports.bank = OnceLock::from(Bank {
                 pixels: base.local_tone_bank.as_deref().map(Cow::Borrowed),
+                hat_mask: base.hat_mask.as_deref().map(Cow::Borrowed),
                 slots: base.slot_faces,
             });
             ready.extend(["people", "bank"]);
@@ -245,18 +256,22 @@ impl NativePhotoAnalyzer {
             }),
             node!(bank(proxy, people, primary_subjects) => {
                 let up = [digest_people(&people.faces, &people.poses), digest_person_boxes(&primary_subjects.bodies), digest_person_boxes(&primary_subjects.garments)];
-                let (pixels, slots) = self.cached_node(
+                let (pixels, hat_mask, slots) = self.cached_node(
                     "bank",
-                    "body-parsing-v5-base+segnext22-protected+garment-roi-v6+topdown-rescue-v3",
+                    "body-parsing-v5-base+segnext22-protected+garment-roi-v6+topdown-rescue-v3+hat-mask-v1",
                     &[AnalysisModelKind::BodyParser, AnalysisModelKind::FaceParser],
                     &up,
                     proxy_dims,
                     &catalog,
-                    |p| match p { NodePayload::Bank { pixels, slots } => Some((pixels, slots)), _ => None },
-                    |(pixels, slots)| NodePayload::Bank { pixels, slots },
+                    |p| match p { NodePayload::Bank { pixels, hat_mask, slots } => Some((pixels, hat_mask, slots)), _ => None },
+                    |(pixels, hat_mask, slots)| NodePayload::Bank { pixels, hat_mask, slots },
                     || self.parse_bank(proxy, &people.faces, &people.poses, primary_subjects, frame.lock().unwrap().take()),
                 )?;
-                Ok(Bank { pixels: pixels.map(Cow::Owned), slots })
+                Ok(Bank {
+                    pixels: pixels.map(Cow::Owned),
+                    hat_mask: hat_mask.map(Cow::Owned),
+                    slots,
+                })
             }),
             node!(landmarks(proxy, people) => {
                 let detected = &people.faces;
@@ -406,6 +421,7 @@ impl NativePhotoAnalyzer {
                 person_count: base.person_count,
                 face_mask_rgba: base.face_mask_rgba.clone(),
                 local_tone_bank: base.local_tone_bank.clone(),
+                hat_mask: base.hat_mask.clone(),
                 retouch_patches: base.retouch_patches.clone(),
                 slot_faces: base.slot_faces,
                 person_previews: base.person_previews.clone(),
@@ -451,6 +467,7 @@ impl NativePhotoAnalyzer {
             person_count: bank.slots.iter().filter(|&&index| index >= 0).count() as u32,
             face_mask_rgba: None,
             local_tone_bank: bank.pixels.map(Cow::into_owned),
+            hat_mask: bank.hat_mask.map(Cow::into_owned),
             retouch_patches: Vec::new(),
             slot_faces: bank.slots,
             person_previews: ports.previews.into_inner().context("missing previews")?,

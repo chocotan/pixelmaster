@@ -2,7 +2,7 @@ use crate::retouch::features::Context;
 use pm_ai::analyzer::PhotoAnalysis;
 use rayon::prelude::*;
 
-/// Build a proxy-resolution `[0..0.95]` makeup protection field covering:
+/// Build a proxy-resolution `[0..1.0]` makeup protection field covering:
 /// 1. 3px-dilated semantic eyeliner, mascara, eyebrows, eyes, lips, and lip-liner (`6..=10, 14..=16`).
 /// 2. Upper-eyelid eyeshadow halos directly above both eyes.
 /// 3. Cheekbone blush ovals directly below outer eyes.
@@ -50,7 +50,7 @@ pub(crate) fn build_makeup_protect_proxy(analysis: &PhotoAnalysis, active_face: 
                     m = m.max(hard[ny * pw + nx]);
                 }
             }
-            out[y * pw + x] = (m * 0.95).clamp(0.0, 0.95);
+            out[y * pw + x] = m.clamp(0.0, 1.0);
         }
     }
 
@@ -104,7 +104,8 @@ pub(crate) fn build_makeup_protect_proxy(analysis: &PhotoAnalysis, active_face: 
             let mut ey = [-ex[1], ex[0]];
             if regions.mouth[2] > 0.0 && regions.mouth[3] > 0.0 {
                 let mid = [0.5 * (el[0] + er[0]), 0.5 * (el[1] + er[1])];
-                let mouth = [0.5 * (regions.mouth[0] + regions.mouth[2]), 0.5 * (regions.mouth[1] + regions.mouth[3])];
+                // `FaceRegions::mouth` is `[cx, cy, rx, ry]` (center + half-extents).
+                let mouth = [regions.mouth[0], regions.mouth[1]];
                 if (mouth[0] - mid[0]) * ey[0] + (mouth[1] - mid[1]) * ey[1] < 0.0 {
                     ey = [-ey[0], -ey[1]];
                 }
@@ -143,7 +144,7 @@ pub(crate) fn apply_global_makeup_restore_row(
         if mp <= 1e-4 {
             continue;
         }
-        let w = mp.clamp(0.0, 0.95);
+        let w = mp.clamp(0.0, 1.0);
         let inv = 1.0 - w;
         let p = x * 3;
         let b = x * 4;
@@ -153,9 +154,9 @@ pub(crate) fn apply_global_makeup_restore_row(
     }
 }
 
-/// Global facial makeup-protection restore pass executed after the `DOM_FACE_SKIN` chain
-/// completes (double-anchor snapshot/restore): smoothly blends original eyeshadow, blush,
-/// eyeliner, brows, and lipstick pixels back over smoothed/deoiled/unified skin.
+/// Global facial makeup-protection restore pass executed once after the makeup-protected facial
+/// stage window (`..= MAKEUP_PROTECT_ANCHOR`) completes: linearly blends original makeup pixels
+/// back over blemishes, wrinkles, deoil, and facial skin smoothing without double attenuation.
 pub(crate) fn apply_global_makeup_restore(
     rgb: &mut [f32],
     base_rgba: &[u8],

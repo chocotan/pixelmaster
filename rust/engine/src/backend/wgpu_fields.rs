@@ -199,6 +199,7 @@ pub(crate) const FIELDS: &[(&str, Disposition)] = &[
     ("browTail", Disposition::DeferredPhase2or3),
     ("hairline", Disposition::DeferredPhase2or3),
     ("hairCrown", Disposition::DeferredPhase2or3),
+    ("hairCrownTop", Disposition::DeferredPhase2or3),
     ("symLiquify", Disposition::DeferredPhase2or3),
     ("smile", Disposition::DeferredPhase2or3),
     ("bodySlimInc", Disposition::DeferredPhase2or3),

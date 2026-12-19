@@ -133,7 +133,7 @@ impl MakeupParams {
         p
     }
 }
-/// GPU uniform buffer matching `Params` in `s6_common.wgsl` (`304` bytes, 16-byte aligned rows).
+/// GPU uniform buffer matching `Params` in `s6_common.wgsl` (`448` bytes, 16-byte aligned rows).
 ///
 /// Exact `flags` (`vec4u`) ABI layout:
 /// - `flags[0]` (`x`): `eye_stereo.to_bits()` (`f32` bitcast read in `s6_cosmetics.wgsl`).
@@ -141,6 +141,9 @@ impl MakeupParams {
 /// - `flags[2]` (`z`): encoded [`MakeupSlotMask`] (`0` = all 4 slots, `0x10` = no slots,
 ///   `1..=15` = explicit 4-bit person slot selection; decoded by `active_slot_mask()`).
 /// - `flags[3]` (`w`): reserved (`0`).
+///
+/// `eye_hl[0]` is the number of valid per-eye catchlight ROIs; `eye_rects[i]` is the
+/// source-normalized `[x0, y0, x1, y1]` of ROI `i` (`eye_bright` catchlight bank).
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
 pub struct MakeupUniform {
@@ -154,5 +157,7 @@ pub struct MakeupUniform {
     pub flags: [u32; 4],
     pub pose: [[f32; 4]; LocalToneSemantic::PERSON_SLOTS * 2],
     pub lut_offsets: [[u32; 4]; 3],
+    pub eye_hl: [u32; 4],
+    pub eye_rects: [[f32; 4]; pm_render_contract::eye_highlight::EYE_HIGHLIGHT_MAX_EYES],
 }
-const _: () = assert!(std::mem::size_of::<MakeupUniform>() == 304);
+const _: () = assert!(std::mem::size_of::<MakeupUniform>() == 448);

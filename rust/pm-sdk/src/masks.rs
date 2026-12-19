@@ -1,10 +1,13 @@
 pub(crate) mod constants;
+mod body_hlf;
 mod geometry;
+mod eye_highlight;
 mod hlf;
 mod overlay;
 mod warp;
 
-pub(crate) use hlf::build_face_hlf_data;
+pub(crate) use eye_highlight::build_eye_highlight_bank;
+pub(crate) use body_hlf::build_hlf_atlas;
 
 pub(crate) use geometry::{
     compute_relative_warp_grid_cached_768_with_optical, compute_relative_warp_grid_with_support,
@@ -55,6 +58,51 @@ fn under_eye_alpha(x: f32, y: f32, eye: [f32; 3], horizontal: [f32; 2]) -> u8 {
     ((1.0 - ((dx * dx + dy * dy).sqrt() - 0.7) / 0.3).clamp(0.0, 1.0) * 255.0).round() as u8
 }
 
+const BODY_FACE_EXCLUSION_WEIGHT: f32 = 1.2;
+const BODY_HAIR_SUPPRESSION: f32 = 0.85;
+/// Separable 3x3 Gaussian weights for sigma = 1.0 (`exp(-0.5)` and `1.0`, normalized).
+const FEATHER_3X3_SIDE: f32 = 0.274_068_62;
+const FEATHER_3X3_CENTER: f32 = 0.451_862_76;
+
+#[inline]
+fn refine_body_mask_pixel(body: u8, face_exclusion: u8, hair: u8) -> u8 {
+    let excluded = (f32::from(body) - BODY_FACE_EXCLUSION_WEIGHT * f32::from(face_exclusion))
+        .clamp(0.0, 255.0);
+    let hair_keep = 1.0 - BODY_HAIR_SUPPRESSION * (f32::from(hair) * (1.0 / 255.0));
+    (excluded * hair_keep).round().clamp(0.0, 255.0) as u8
+}
+
+/// Apply edge-clamped separable 3x3 (sigma = 1.0) Gaussian feathering to the `BodySkin`
+/// channel of an RGBA8 portrait mask so chin/jawline and hairline transitions stay smooth.
+fn feather_body_channel_3x3(rgba: &mut [u8], width: usize, height: usize) {
+    if width <= 1 && height <= 1 {
+        return;
+    }
+    let ch = FaceMaskChannel::BodySkin.as_usize();
+    let mut horiz = vec![0.0f32; width * height];
+    for y in 0..height {
+        let row = y * width;
+        for x in 0..width {
+            let xl = x.saturating_sub(1);
+            let xr = (x + 1).min(width - 1);
+            let left = f32::from(rgba[(row + xl) * FACE_MASK_CHANNELS + ch]);
+            let center = f32::from(rgba[(row + x) * FACE_MASK_CHANNELS + ch]);
+            let right = f32::from(rgba[(row + xr) * FACE_MASK_CHANNELS + ch]);
+            horiz[row + x] = FEATHER_3X3_SIDE * (left + right) + FEATHER_3X3_CENTER * center;
+        }
+    }
+    for y in 0..height {
+        let yt = y.saturating_sub(1) * width;
+        let yc = y * width;
+        let yb = (y + 1).min(height - 1) * width;
+        for x in 0..width {
+            let blurred = FEATHER_3X3_SIDE * (horiz[yt + x] + horiz[yb + x])
+                + FEATHER_3X3_CENTER * horiz[yc + x];
+            rgba[(yc + x) * FACE_MASK_CHANNELS + ch] = blurred.round().clamp(0.0, 255.0) as u8;
+        }
+    }
+}
+
 /// Build RGBA8 portrait mask bank (`[skin, protection, body, under_eye_pouch]`).
 pub(crate) fn build_portrait_mask_rgba(
     analysis: &PhotoAnalysis,
@@ -99,26 +147,41 @@ pub(crate) fn build_portrait_mask_rgba(
             ]
         })
         .collect();
+    // Single-face selection (`active_face >= 0`) must match the raw semantic slot bytes
+    // verbatim for `resolve_selected_slot_mask`; apply body exclusion and 3x3 feathering
+    // on the all-people mask (`active_face < 0`).
+    let refine_body = active_face < 0.0;
+    let mut any_body = false;
     let mut rgba = vec![0u8; width * height * FACE_MASK_CHANNELS];
     for y in 0..height {
         for x in 0..width {
             let base = (y * width + x) * BANK_STRIDE;
             let mut coverage = 0u8;
+            let mut face_skin = 0u8;
             let mut body = 0u8;
+            let mut hair = 0u8;
             let mut protection = 0u8;
             for slot in 0..PERSON_SLOTS {
                 if active_face >= 0.0 && selected_slot != Some(slot) {
                     continue;
                 }
                 let slot_base = base + slot * SEMANTICS_PER_SLOT;
-                coverage = coverage.max(face_selection_coverage(
-                    bank[slot_base + LocalToneSemantic::FaceSkin.as_usize()],
-                    bank[slot_base + LocalToneSemantic::NeckSkin.as_usize()],
-                ));
+                let slot_face = bank[slot_base + LocalToneSemantic::FaceSkin.as_usize()];
+                let slot_neck = bank[slot_base + LocalToneSemantic::NeckSkin.as_usize()];
+                coverage = coverage.max(face_selection_coverage(slot_face, slot_neck));
+                face_skin = face_skin.max(slot_face);
                 body = body.max(bank[slot_base + LocalToneSemantic::BodySkin.as_usize()]);
+                if refine_body {
+                    body = body.max(slot_neck);
+                    hair = hair.max(bank[slot_base + LocalToneSemantic::Hair.as_usize()]);
+                }
                 for sem in FACE_PROTECTION {
                     protection = protection.max(bank[slot_base + sem.as_usize()]);
                 }
+            }
+            if refine_body {
+                body = refine_body_mask_pixel(body, face_skin.max(protection), hair);
+                any_body |= body != 0;
             }
             let out = (y * width + x) * FACE_MASK_CHANNELS;
             let under_eye = if coverage == 0 {
@@ -134,6 +197,9 @@ pub(crate) fn build_portrait_mask_rgba(
             rgba[out..out + FACE_MASK_CHANNELS]
                 .copy_from_slice(&[coverage, protection, body, under_eye]);
         }
+    }
+    if refine_body && any_body {
+        feather_body_channel_3x3(&mut rgba, width, height);
     }
     Some((analysis.proxy_width, analysis.proxy_height, rgba))
 }

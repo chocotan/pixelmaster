@@ -43,6 +43,7 @@ fn analysis() -> Arc<pm_ai::analyzer::PhotoAnalysis> {
         person_count: 0,
         face_mask_rgba: Some(vec![3; 16]),
         local_tone_bank: Some(vec![7; 4 * 68]),
+        hat_mask: None,
         retouch_patches: vec![],
         slot_faces: [-1; 4],
         person_previews: std::array::from_fn(|_| None),

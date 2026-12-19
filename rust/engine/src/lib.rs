@@ -11,7 +11,7 @@ pub mod crop_capi;
 // Fixed 64-bit native ABI; Qt headers assert these layouts independently.
 pub const PM_FRAME_SIZE: usize = 32;
 pub const PM_BYTES_SIZE: usize = 16;
-pub const PM_ADJUSTMENTS_SIZE: usize = 16548;
+pub const PM_ADJUSTMENTS_SIZE: usize = 16572;
 pub const PM_ADJUSTMENTS_LT_ADJUSTMENT_BANK_OFFSET: usize = 220;
 pub const PM_ADJUSTMENTS_LT_HSL_BANK_OFFSET: usize = 5500;
 pub const PM_ADJUSTMENTS_LT_CURVE_ACTIVE_OFFSET: usize = 16060;

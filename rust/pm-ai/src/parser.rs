@@ -1,5 +1,5 @@
 //! Self-trained FaceParsing-SegNeXt, 22 classes on CelebAMask-HQ extensions.
-//! Per-face high-resolution square crop -> 512x512 -> ten soft semantic planes.
+//! Per-face high-resolution square crop -> 512x512 -> twelve soft semantic planes.
 
 use anyhow::{Context, Result};
 use ndarray::Array4;
@@ -18,7 +18,9 @@ pub const SOFT_TEETH: usize = 7;
 pub const SOFT_EYE_WHITE: usize = 8;
 pub const SOFT_IRIS: usize = 9;
 pub const SOFT_HAIR: usize = 10;
-pub const SOFT_PARTS: usize = 11;
+/// Hard head-wear (`FaceParseClass::Hat`); folded into the clothes channel so warps never drag it.
+pub const SOFT_HAT: usize = 11;
+pub const SOFT_PARTS: usize = 12;
 
 const SIZE: u32 = 512;
 const FACE_CROP_SCALE: f32 = 1.6;
@@ -142,6 +144,7 @@ impl FaceParser {
             values[SOFT_EYE_WHITE] = sum(face_parse22::EYE_WHITE_CLASSES);
             values[SOFT_IRIS] = sum(face_parse22::IRIS_CLASSES);
             values[SOFT_HAIR] = sum(&[FaceParseClass::Hair]);
+            values[SOFT_HAT] = sum(&[FaceParseClass::Hat]);
             for (part, value) in values.into_iter().enumerate() {
                 soft_parts[pixel][part] = (value * 255.0).round() as u8;
             }

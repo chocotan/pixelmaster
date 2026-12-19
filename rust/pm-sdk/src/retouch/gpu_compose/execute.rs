@@ -22,7 +22,9 @@ use super::trace;
 use crate::retouch::features;
 use crate::retouch::params::SparseSubParams;
 #[cfg(feature = "wgpu-backend")]
-use crate::retouch::registry::{stage_domains, DomainMask, ExecKind, StageId};
+use crate::retouch::registry::{
+    is_makeup_protected_stage, ExecKind, StageId, MAKEUP_PROTECT_ANCHOR,
+};
 use crate::retouch::registry::{COUNT, EXEC_ORDER};
 use crate::retouch::stages::apply_single_stage_mem;
 #[cfg(feature = "wgpu-backend")]
@@ -97,9 +99,8 @@ pub(in crate::retouch) fn prepare_makeup_protect_assets(
     makeup_masks: &mut HashMap<String, (u64, Arc<Vec<f32>>)>,
     strengths: &[f32; COUNT],
 ) -> Option<(u64, Arc<Vec<f32>>)> {
-    let cw_idx = StageId::Cw.index();
     let face_skin_modified = EXEC_ORDER.iter().any(|&s| {
-        strengths[s] != 0.0 && s != cw_idx && stage_domains(s).intersects(DomainMask::FACE_SKIN)
+        strengths[s] != 0.0 && is_makeup_protected_stage(s)
     });
     if !face_skin_modified
         || !cache.features.as_ref().is_some_and(|ctx| ctx.is_makeup_protect_enabled())
@@ -118,7 +119,7 @@ pub(in crate::retouch) fn prepare_makeup_protect_assets(
         let py = oy + y as f64;
         for (x, dst) in row.iter_mut().enumerate() {
             let mp = ctx.makeup_protection(ox + x as f64, py);
-            *dst = if mp > 1e-4 { mp.clamp(0.0, 0.95) } else { 0.0 };
+            *dst = if mp > 1e-4 { mp.clamp(0.0, 1.0) } else { 0.0 };
         }
     });
     let tag = next_gpu_tag();
@@ -244,7 +245,7 @@ fn build_gpu_ops<'a>(
 ) -> Result<BuiltGpuOps<'a>> {
     let extent = [cache.base.width, cache.base.height];
     let mut planned: Vec<PlannedGpuOp<'a>> = Vec::with_capacity(24);
-    let (ng_idx, lk_idx, cw_idx) = (StageId::NeutralGray.index(), StageId::Lk.index(), StageId::Cw.index());
+    let (ng_idx, anchor_idx) = (StageId::NeutralGray.index(), MAKEUP_PROTECT_ANCHOR.index());
     let mut ng_op_info: Option<(usize, f32)> = None;
     let (mut face_skin_modified, mut makeup_restored) = (false, false);
 
@@ -283,11 +284,11 @@ fn build_gpu_ops<'a>(
                     plan_sparse_stage(stage_id, st.gpu_tag, degree, patches, controls, &mut planned);
                 }
             }
-            if stage_domains(stage_idx).intersects(DomainMask::FACE_SKIN) && stage_idx != cw_idx {
+            if is_makeup_protected_stage(stage_idx) {
                 face_skin_modified = true;
             }
         }
-        if stage_idx == lk_idx && face_skin_modified && !makeup_restored {
+        if stage_idx == anchor_idx && face_skin_modified && !makeup_restored {
             if let (Some((mp_tag, mp_mask)), Some(base_rgb)) = (makeup_assets, cache.base_rgb_f32.as_deref()) {
                 let key = splitmix_atlas_key(*mp_tag, 4, extent[0], extent[1], 0);
                 planned.push(lerp_endpoint_op(key, extent, 1.0, base_rgb, Some(mp_mask.as_slice())));

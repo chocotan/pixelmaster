@@ -191,6 +191,7 @@ pub(crate) fn liquify_params_from_adjust(params: &AdjustParams) -> LiquifyParams
         brow_tail: params.brow_tail,
         hairline: params.hairline,
         hair_crown: params.hair_crown,
+        hair_crown_top: params.hair_crown_top,
         hair_volume: params.hair_volume,
         hair_volume_left: params.hair_volume_left,
         hair_volume_right: params.hair_volume_right,

@@ -14,6 +14,7 @@ pub(crate) struct BeautyFrame {
     pub hlf_mask: Option<wgpu::Texture>,
     pub hlf_regions: Option<std::sync::Arc<[FaceHlfRegion]>>,
     pub hlf_revision: u64,
+    pub hlf_body_planned: bool,
     pub occupancy: wgpu::Texture,
     pub repair_revision: u64,
 }
@@ -165,6 +166,7 @@ impl SidecarStore {
         }
         let hlf_regions = self.portrait.hlf.as_ref().map(|h| h.regions.clone());
         let hlf_revision = self.portrait.hlf.as_ref().map_or(0, |h| h.revision);
+        let hlf_body_planned = self.portrait.hlf.as_ref().is_some_and(|h| h.body_planned);
         let hlf_mask = if hlf_needed {
             self.portrait.beauty.hlf_mask.as_ref().map(|(_, t)| t.clone())
         } else {
@@ -175,6 +177,7 @@ impl SidecarStore {
             hlf_mask,
             hlf_regions,
             hlf_revision,
+            hlf_body_planned,
             occupancy: self.portrait.beauty.lookup.as_ref().unwrap().1.clone(),
             repair_revision: epoch.inpaint_revision,
         })

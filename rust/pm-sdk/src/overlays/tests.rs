@@ -32,6 +32,7 @@ fn apply_frame_overlays_aligns_hair_tint_under_rotation() {
         proxy_height: 10,
         context: pm_ai::AIContext::default(),
         local_tone_bank: Some(bank),
+        hat_mask: None,
         face_mask_rgba: None,
         slot_faces: [-1; 4],
         person_count: 0,
@@ -122,6 +123,7 @@ fn apply_frame_overlays_lipstick_bounded_matches_unbounded_and_respects_teeth() 
             ..Default::default()
         },
         local_tone_bank: Some(bank.clone()),
+        hat_mask: None,
         face_mask_rgba: None,
         slot_faces: [0, -1, -1, -1],
         person_count: 1,

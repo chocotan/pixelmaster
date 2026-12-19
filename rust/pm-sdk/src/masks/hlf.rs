@@ -11,7 +11,7 @@
 
 use pm_ai::analyzer::PhotoAnalysis;
 use pm_render_contract::semantics::{
-    FaceHlfRegion, LocalToneSemantic, BANK_STRIDE, FACE_MASK_CHANNELS, FACE_PROTECTION,
+    FaceHlfRegion, HlfRegionKind, LocalToneSemantic, BANK_STRIDE, FACE_MASK_CHANNELS, FACE_PROTECTION,
     PERSON_SLOTS, SEMANTICS_PER_SLOT,
 };
 
@@ -183,6 +183,7 @@ pub(crate) fn build_face_hlf_data(
             roi_norm,
             full_roi_side,
             face_area_pct,
+            kind: HlfRegionKind::Face,
         };
         if !region.is_valid() {
             continue;

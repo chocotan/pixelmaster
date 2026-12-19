@@ -99,6 +99,7 @@ pub(crate) enum NodePayload {
     Poses(Vec<PoseInstance>),
     Bank {
         pixels: Option<Vec<u8>>,
+        hat_mask: Option<Vec<u8>>,
         slots: [i32; 4],
     },
     Conditions(Vec<Option<BodyConditionPrediction>>),
@@ -114,7 +115,13 @@ impl NodePayload {
             Self::Faces(faces) => (faces.len() * 2048).max(256) as u64,
             Self::PersonBoxes(boxes) => std::mem::size_of_val(boxes.as_slice()).max(64) as u64,
             Self::Poses(poses) => (poses.len() * 512).max(256) as u64,
-            Self::Bank { pixels, .. } => pixels.as_ref().map_or(64, |p| p.len() as u64 + 64),
+            Self::Bank {
+                pixels, hat_mask, ..
+            } => {
+                pixels.as_ref().map_or(0, |p| p.len() as u64)
+                    + hat_mask.as_ref().map_or(0, |h| h.len() as u64)
+                    + 64
+            }
             Self::Conditions(conds) => (conds.len() * 16).max(64) as u64,
             Self::Flows(flows) => flows
                 .iter()
@@ -786,8 +793,12 @@ fn encode_node_blob(port: &'static str, payload: &NodePayload) -> Option<Vec<u8>
             raw.push(2u8);
             encode_poses(&mut raw, poses);
         }
-        NodePayload::Bank { pixels, slots } => {
-            raw.push(3u8);
+        NodePayload::Bank {
+            pixels,
+            hat_mask,
+            slots,
+        } => {
+            raw.push(8u8);
             for s in slots {
                 write_i32(&mut raw, *s);
             }
@@ -797,6 +808,14 @@ fn encode_node_blob(port: &'static str, payload: &NodePayload) -> Option<Vec<u8>
                     raw.push(1);
                     write_u64(&mut raw, px.len() as u64);
                     raw.extend_from_slice(px);
+                }
+            }
+            match hat_mask {
+                None => raw.push(0),
+                Some(hm) => {
+                    raw.push(1);
+                    write_u64(&mut raw, hm.len() as u64);
+                    raw.extend_from_slice(hm);
                 }
             }
         }
@@ -889,7 +908,7 @@ fn decode_node_blob(
         1 => NodePayload::Faces(decode_faces(&mut cur)?),
         2 => NodePayload::Poses(decode_poses(&mut cur)?),
         5 => NodePayload::PersonBoxes(decode_person_boxes(&mut cur, proxy_dims)?),
-        3 => {
+        8 => {
             let slots = [
                 read_i32(&mut cur)?,
                 read_i32(&mut cur)?,
@@ -914,7 +933,27 @@ fn decode_node_blob(
                 }
                 _ => return None,
             };
-            NodePayload::Bank { pixels, slots }
+            let hat_mask = match read_u8(&mut cur)? {
+                0 => None,
+                1 => {
+                    let expected = (proxy_dims.0 as usize).checked_mul(proxy_dims.1 as usize)?;
+                    let len = read_u64(&mut cur)? as usize;
+                    if len != expected {
+                        return None;
+                    }
+                    let mut buf = Vec::new();
+                    buf.try_reserve_exact(len).ok()?;
+                    buf.resize(len, 0);
+                    cur.read_exact(&mut buf).ok()?;
+                    Some(buf)
+                }
+                _ => return None,
+            };
+            NodePayload::Bank {
+                pixels,
+                hat_mask,
+                slots,
+            }
         }
         4 => {
             let count = read_u32(&mut cur)? as usize;

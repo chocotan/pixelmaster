@@ -390,6 +390,7 @@ pub(crate) fn l1_params(p: &AdjustParams) -> AdjustParams {
         brow_tail: p.brow_tail,
         hairline: p.hairline,
         hair_crown: p.hair_crown,
+        hair_crown_top: p.hair_crown_top,
         hair_volume: p.hair_volume,
         hair_volume_left: p.hair_volume_left,
         hair_volume_right: p.hair_volume_right,
@@ -761,6 +762,7 @@ pub(crate) fn l1_params_for_zones(p: &AdjustParams, zones: WarpZoneMask) -> Adju
     if !zones.intersects(WarpZoneMask::HAIR) {
         out.hairline = 0.0;
         out.hair_crown = 0.0;
+        out.hair_crown_top = 0.0;
         out.hair_volume = 0.0;
         out.hair_volume_left = 0.0;
         out.hair_volume_right = 0.0;
@@ -992,6 +994,7 @@ pub(super) fn strip_liquify_params(p: &AdjustParams) -> AdjustParams {
     // Hair liquify
     out.hairline = 0.0;
     out.hair_crown = 0.0;
+    out.hair_crown_top = 0.0;
     out.hair_volume = 0.0;
     out.hair_volume_left = 0.0;
     out.hair_volume_right = 0.0;

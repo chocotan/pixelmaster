@@ -1,6 +1,6 @@
 use pm_ai::body_parser::{LocalToneSemantic, LOCAL_TONE_PERSON_SLOTS};
 
-use crate::retouch::dsp::smoothstep;
+use crate::retouch::dsp::{bilinear, smoothstep};
 use crate::retouch::features::{Context, MaskMode, Roi};
 
 impl Context {
@@ -519,6 +519,27 @@ impl Context {
                 if self.active_face.is_some_and(|id| id != face_id) {
                     continue;
                 }
+                if let (Some(bank), Some(face)) = (
+                    bank,
+                    usize::try_from(face_id)
+                        .ok()
+                        .and_then(|id| a.context.faces.get(id)),
+                ) {
+                    if face.landmarks.len() == pm_ai::anatomy::lm106::COUNT
+                        && mouth_lips_hull_coverage(
+                            bank,
+                            pw,
+                            ph,
+                            sw,
+                            sh,
+                            slot,
+                            &face.landmarks[pm_ai::anatomy::lm106::MOUTH],
+                        )
+                        .is_some_and(|cov| cov < MOUTH_OCCLUSION_MIN_LIPS_COVERAGE)
+                    {
+                        continue;
+                    }
+                }
 
                 // Tier 1: scan `LocalToneSemantic::Lips` (> 115, matching `>= 0.45`) inside face bbox.
                 let mut mouth_center_w: Option<(f64, f64, f64)> = None;
@@ -816,4 +837,114 @@ pub(in crate::retouch::features) fn eye_sclera_and_iris_core(
     let raw_gate = (sclera_boost * non_lid_keep * (1.0 - iris_core)).clamp(0.0, 1.0);
     let sclera_gate = if raw_gate < (1.0 / 255.0) { 0.0 } else { raw_gate };
     (sclera_gate, iris_core)
+}
+
+const MOUTH_OCCLUSION_MIN_LIPS_COVERAGE: f32 = 0.10;
+
+#[inline]
+fn cross_2d(o: [f64; 2], a: [f64; 2], b: [f64; 2]) -> f64 {
+    (a[0] - o[0]) * (b[1] - o[1]) - (a[1] - o[1]) * (b[0] - o[0])
+}
+
+fn convex_hull_2d(pts: &[[f32; 2]]) -> Option<Vec<[f64; 2]>> {
+    if pts.len() < 3 || !pts.iter().all(|p| p[0].is_finite() && p[1].is_finite()) {
+        return None;
+    }
+    let mut sorted: Vec<[f64; 2]> = pts.iter().map(|&[x, y]| [x as f64, y as f64]).collect();
+    sorted.sort_by(|a, b| a[0].total_cmp(&b[0]).then_with(|| a[1].total_cmp(&b[1])));
+    sorted.dedup_by(|a, b| (a[0] - b[0]).abs() < 1e-6 && (a[1] - b[1]).abs() < 1e-6);
+    if sorted.len() < 3 {
+        return None;
+    }
+    let mut lower: Vec<[f64; 2]> = Vec::with_capacity(sorted.len());
+    for &p in &sorted {
+        while lower.len() >= 2 && cross_2d(lower[lower.len() - 2], lower[lower.len() - 1], p) <= 0.0 {
+            lower.pop();
+        }
+        lower.push(p);
+    }
+    let mut upper: Vec<[f64; 2]> = Vec::with_capacity(sorted.len());
+    for &p in sorted.iter().rev() {
+        while upper.len() >= 2 && cross_2d(upper[upper.len() - 2], upper[upper.len() - 1], p) <= 0.0 {
+            upper.pop();
+        }
+        upper.push(p);
+    }
+    lower.pop();
+    upper.pop();
+    lower.extend(upper);
+    (lower.len() >= 3).then_some(lower)
+}
+
+#[inline]
+fn point_in_convex_polygon(pt: [f64; 2], hull: &[[f64; 2]]) -> bool {
+    let n = hull.len();
+    for i in 0..n {
+        let a = hull[i];
+        let b = hull[(i + 1) % n];
+        if cross_2d(a, b, pt) < -1e-6 {
+            return false;
+        }
+    }
+    true
+}
+
+/// Lightweight mouth occlusion gate: computes mean `Lips` semantic coverage inside the
+/// `lm106::MOUTH` convex hull in source coordinates. Returns `None` if geometry is degenerate.
+fn mouth_lips_hull_coverage(
+    bank: &[u8],
+    pw: usize,
+    ph: usize,
+    sw: f64,
+    sh: f64,
+    slot: usize,
+    mouth_pts: &[[f32; 2]],
+) -> Option<f32> {
+    let stride = pm_ai::body_parser::LOCAL_TONE_CHANNELS;
+    let s_stride = pm_ai::body_parser::LOCAL_TONE_SEMANTICS;
+    if pw == 0 || ph == 0 || sw <= 0.0 || sh <= 0.0 || bank.len() < pw * ph * stride {
+        return None;
+    }
+    let hull = convex_hull_2d(mouth_pts)?;
+    let (mut x0, mut y0) = (f64::INFINITY, f64::INFINITY);
+    let (mut x1, mut y1) = (f64::NEG_INFINITY, f64::NEG_INFINITY);
+    for &[x, y] in &hull {
+        x0 = x0.min(x);
+        y0 = y0.min(y);
+        x1 = x1.max(x);
+        y1 = y1.max(y);
+    }
+    let x0 = x0.clamp(0.0, sw);
+    let y0 = y0.clamp(0.0, sh);
+    let x1 = x1.clamp(0.0, sw);
+    let y1 = y1.clamp(0.0, sh);
+    let bw = x1 - x0;
+    let bh = y1 - y0;
+    if bw < 2.0 || bh < 1.0 {
+        return None;
+    }
+    let gx = (bw.ceil() as usize).clamp(16, 48);
+    let gy = (bh.ceil() as usize).clamp(16, 48);
+    let slot_off = slot * s_stride + LocalToneSemantic::Lips as usize;
+    let pw_over_sw = pw as f64 / sw;
+    let ph_over_sh = ph as f64 / sh;
+    let mut inside = 0usize;
+    let mut lips_sum = 0.0f64;
+    for iy in 0..gy {
+        let cy = y0 + (iy as f64 + 0.5) * bh / gy as f64;
+        let my = cy * ph_over_sh - 0.5;
+        for ix in 0..gx {
+            let cx = x0 + (ix as f64 + 0.5) * bw / gx as f64;
+            if !point_in_convex_polygon([cx, cy], &hull) {
+                continue;
+            }
+            inside += 1;
+            let mx = cx * pw_over_sw - 0.5;
+            let v = bilinear(mx, my, pw, ph, |px, py| {
+                bank[(py * pw + px) * stride + slot_off] as f32 / 255.0
+            });
+            lips_sum += v as f64;
+        }
+    }
+    (inside > 0).then(|| (lips_sum / inside as f64) as f32)
 }

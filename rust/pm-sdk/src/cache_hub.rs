@@ -1030,6 +1030,7 @@ pub(crate) fn compute_analysis_component_digest(
 
     feed_opt_bytes(&mut hasher, analysis.face_mask_rgba.as_deref());
     feed_opt_bytes(&mut hasher, analysis.local_tone_bank.as_deref());
+    feed_opt_bytes(&mut hasher, analysis.hat_mask.as_deref());
 
     hasher.update((analysis.retouch_patches.len() as u32).to_le_bytes());
     for patch in &analysis.retouch_patches {
@@ -1123,6 +1124,7 @@ mod tests {
             person_count: 0,
             face_mask_rgba: None,
             local_tone_bank: Some(vec![7; 32 * 24 * 68]),
+            hat_mask: None,
             retouch_patches: Vec::new(),
             slot_faces: [-1; 4],
             person_previews: std::array::from_fn(|_| None),

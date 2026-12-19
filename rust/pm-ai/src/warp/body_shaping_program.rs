@@ -11,14 +11,17 @@ use super::{
     body_shaping_height_items::{
         prepare_height, HeightPrepareErrorKind, OrientedHeightStatus, PreparedOrientedHeight,
     },
-    body_shaping_legs::{prepare_long_legs, LegDisposition, PreparedLegWarp},
+    body_shaping_legs::{
+        measure_pose_sole_point, prepare_long_legs_with_soles, LegDisposition, PreparedLegWarp,
+    },
+    dense,
     neck_local_warp::PreparedNeckLocalWarp,
     LiquifyParams,
 };
 use crate::{
     analyzer::PhotoAnalysis,
     body_shaping_materials::validate_materials,
-    body_shaping_scene::{RawBodyScene, SceneKey, RGB_RECONSTRUCTION_VERSION},
+    body_shaping_scene::{RawBodyScene, SceneDisplacementLattice, SceneKey, RGB_RECONSTRUCTION_VERSION},
     body_shaping_v1::BodyShapingFlowField,
     pose::PoseInstance,
     Face,
@@ -128,56 +131,17 @@ fn validate_scene_bound(fields: &[(&BodyShapingFlowField, f32)]) -> Result<()> {
 }
 
 fn scene_forward(scene: &RawBodyScene<'_>, source: Point) -> Result<Option<Point>> {
-    // Newton with deterministic backtracking; accept only a checked residual.
-    let evaluate = |p: Point| -> Result<Point> {
-        let (dx, dy) = scene.sample_raw_sum(p[0], p[1])?;
-        let residual = [p[0] + dx - source[0], p[1] + dy - source[1]];
-        ensure!(
-            residual.iter().all(|v| v.is_finite()),
-            "body forward residual overflows F32"
-        );
-        Ok(residual)
-    };
-    let norm = |p: Point| p[0].abs().max(p[1].abs());
-    let mut p = source;
-    for _ in 0..40 {
-        let r = evaluate(p)?;
-        if norm(r) <= 0.002 {
-            return Ok(Some(p));
-        }
-        let h = 0.125_f32;
-        let rx = evaluate([p[0] + h, p[1]])?;
-        let lx = evaluate([p[0] - h, p[1]])?;
-        let ry = evaluate([p[0], p[1] + h])?;
-        let ly = evaluate([p[0], p[1] - h])?;
-        let [a, c] = [(rx[0] - lx[0]) / (2.0 * h), (rx[1] - lx[1]) / (2.0 * h)];
-        let [b, d] = [(ry[0] - ly[0]) / (2.0 * h), (ry[1] - ly[1]) / (2.0 * h)];
-        let det = a * d - b * c;
-        ensure!(det.is_finite(), "body forward Jacobian overflows F32");
-        if det <= 1e-6 {
-            return Ok(None);
-        }
-        let step = [(d * r[0] - b * r[1]) / det, (a * r[1] - c * r[0]) / det];
-        ensure!(
-            step.iter().all(|v| v.is_finite()),
-            "body forward step overflows F32"
-        );
-        let mut accepted = None;
-        let mut gain = 1.0;
-        for _ in 0..12 {
-            let next = [p[0] - step[0] * gain, p[1] - step[1] * gain];
-            if next.iter().all(|v| v.is_finite()) && norm(evaluate(next)?) < norm(r) {
-                accepted = Some(next);
-                break;
-            }
-            gain *= 0.5;
-        }
-        let Some(next) = accepted else {
-            return Ok(None);
-        };
-        p = next;
+    scene.forward(source)
+}
+
+fn with_stage_lattice<'a>(
+    scene: RawBodyScene<'a>,
+    lattice: Option<SceneDisplacementLattice>,
+) -> Result<RawBodyScene<'a>> {
+    match lattice {
+        Some(lattice) => scene.with_lattice(lattice),
+        None => Ok(scene),
     }
-    Ok(None)
 }
 
 impl<'a> PreparedBodyProgram<'a> {
@@ -241,7 +205,7 @@ impl<'a> PreparedBodyProgram<'a> {
                     m.normal_condition
                 };
                 match (code, &m.base_fields) {
-                    (Some(code), Some(fields)) => first.push((&fields[code as usize], p.body_slim)),
+                    (Some(code), Some(fields)) => first.push((i, &fields[code as usize], p.body_slim)),
                     _ => {
                         base_available = false;
                         base_reason = "selected pose has no ordinary route or new-model base field";
@@ -281,7 +245,7 @@ impl<'a> PreparedBodyProgram<'a> {
                         "body feedback selected people do not share one O1 RGB hash"
                     );
                     common_o1 = Some(&fb.stage_rgb_sha256);
-                    second.push((&fb.field, p.body_slim_inc));
+                    second.push((i, &fb.field, p.body_slim_inc));
                 }
                 if second_available {
                     second_reason = RGB_RECONSTRUCTION_VERSION;
@@ -291,11 +255,37 @@ impl<'a> PreparedBodyProgram<'a> {
         if !second_available {
             second.clear();
         }
-        validate_scene_bound(&first)?;
-        validate_scene_bound(&second)?;
+        let first_raw: Vec<_> = first.iter().map(|&(_, f, v)| (f, v)).collect();
+        let second_raw: Vec<_> = second.iter().map(|&(_, f, v)| (f, v)).collect();
+        validate_scene_bound(&first_raw)?;
+        validate_scene_bound(&second_raw)?;
+        // Per-stage AI body-reshape post-processing (head/hand protection, neighbor isolation,
+        // overlap remap, frame feather, displacement cap, and Jacobian guard) on one canonical lattice.
+        let has_active_ai = first.iter().any(|&(_, _, v)| v != 0.0)
+            || second.iter().any(|&(_, _, v)| v != 0.0);
+        let (stage1_lattice, stage2_lattice) = if has_active_ai {
+            let field_context = dense::BodyFieldContext::new(a);
+            let s1 = dense::build_stage_lattice(&first, &field_context, dense::BodyStage::First)?;
+            let s2 = dense::build_stage_lattice(
+                &second,
+                &field_context,
+                dense::BodyStage::Second(s1.as_ref()),
+            )?;
+            // When Stage 2 is active, `s2` is already the jointly fold-guarded composition
+            // `d(p) = d2(p) + s1(p + d2(p))`, so store it as the single canonical AI stage.
+            match (s1, s2) {
+                (Some(_), Some(composed)) => (Some(composed), None),
+                (s1, s2) => (s1, s2),
+            }
+        } else {
+            (None, None)
+        };
         let mut program = Self {
-            stage1: RawBodyScene::new(first)?,
-            stage2: RawBodyScene::new(second)?,
+            stage1: with_stage_lattice(RawBodyScene::new(first_raw)?, stage1_lattice)?,
+            stage2: with_stage_lattice(
+                RawBodyScene::new(if stage2_lattice.is_some() { second_raw } else { Vec::new() })?,
+                stage2_lattice,
+            )?,
             locals: Vec::new(),
             neck_warp: None,
             legs: None,
@@ -444,7 +434,21 @@ impl<'a> PreparedBodyProgram<'a> {
         }
         if p.long_legs != 0.0 || p.body_height != 0.0 {
             let mut poses = a.context.poses.clone();
-            for pose in &mut poses {
+            let mut sole_points: Vec<Option<[f32; 2]>> = Vec::with_capacity(poses.len());
+            for (pose_idx, pose) in poses.iter_mut().enumerate() {
+                let raw_sole = a.local_tone_bank.as_deref().and_then(|bank| {
+                    measure_pose_sole_point(
+                        &a.context.poses[pose_idx],
+                        bank,
+                        [a.proxy_width, a.proxy_height],
+                        [a.source_width, a.source_height],
+                    )
+                });
+                let forwarded_sole = match raw_sole {
+                    Some(sp) => program.forward_before_legs(sp)?,
+                    None => None,
+                };
+                sole_points.push(forwarded_sole);
                 for k in &mut pose.keypoints {
                     match program.forward_before_legs([k[0] + 0.5, k[1] + 0.5])? {
                         Some(q) => {
@@ -458,6 +462,33 @@ impl<'a> PreparedBodyProgram<'a> {
                         }
                     }
                 }
+                let [bx0, by0, bx1, by1] = pose.bbox;
+                let full_box = bx0 <= 0.5
+                    && by0 <= 0.5
+                    && bx1 >= a.source_width as f32 - 0.5
+                    && by1 >= a.source_height as f32 - 0.5;
+                if !full_box
+                    && pose.bbox.iter().all(|v| v.is_finite())
+                    && bx0 <= bx1
+                    && by0 <= by1
+                {
+                    let mut corners = Vec::with_capacity(4);
+                    for corner in [[bx0, by0], [bx1, by0], [bx0, by1], [bx1, by1]] {
+                        if let Some(q) =
+                            program.forward_before_legs([corner[0] + 0.5, corner[1] + 0.5])?
+                        {
+                            corners.push(q);
+                        }
+                    }
+                    if corners.len() == 4 {
+                        pose.bbox = [
+                            corners.iter().map(|c| c[0]).fold(f32::INFINITY, f32::min),
+                            corners.iter().map(|c| c[1]).fold(f32::INFINITY, f32::min),
+                            corners.iter().map(|c| c[0]).fold(f32::NEG_INFINITY, f32::max),
+                            corners.iter().map(|c| c[1]).fold(f32::NEG_INFINITY, f32::max),
+                        ];
+                    }
+                }
             }
             let mut faces = a.context.faces.clone();
             let mut faces_reliable = true;
@@ -465,12 +496,13 @@ impl<'a> PreparedBodyProgram<'a> {
                 faces_reliable &= forward_face(face, |q| program.forward_before_legs(q))?;
             }
             if faces_reliable {
-                let legs = prepare_long_legs(
+                let legs = prepare_long_legs_with_soles(
                     &poses,
                     &faces,
                     p,
                     active_face,
                     [a.source_width as f32, a.source_height as f32],
+                    &sole_points,
                 )?;
                 let applied = matches!(legs.disposition, LegDisposition::Applicable(_));
                 program.report.add(

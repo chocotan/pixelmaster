@@ -138,6 +138,15 @@ pub struct PmAdjustments {
     pub portrait_blur: f32,
     pub color_dispersion: f32,
     pub radial_blur: f32,
+    /// Per-side face slimming (left/right), read when `extended_flags & 1`.
+    pub face_slim_left: f32,
+    pub face_slim_right: f32,
+    /// Eye symmetry master, horizontal/size weights, and reference eye (`0=auto, 1=left, 2=right`),
+    /// read when `extended_flags & 1`.
+    pub eye_sym: f32,
+    pub eye_sym_hori: f32,
+    pub eye_sym_size: f32,
+    pub eye_sym_ref: f32,
 }
 
 // Compile-time ABI layout guard: any field added/resized on PmAdjustments must
@@ -155,6 +164,12 @@ const _: () = {
     assert!(std::mem::offset_of!(PmAdjustments, skin_tint) == 16292);
     assert!(std::mem::offset_of!(PmAdjustments, extended_flags) == 16296);
     assert!(std::mem::offset_of!(PmAdjustments, radial_blur) == 16544);
+    assert!(std::mem::offset_of!(PmAdjustments, face_slim_left) == 16548);
+    assert!(std::mem::offset_of!(PmAdjustments, face_slim_right) == 16552);
+    assert!(std::mem::offset_of!(PmAdjustments, eye_sym) == 16556);
+    assert!(std::mem::offset_of!(PmAdjustments, eye_sym_hori) == 16560);
+    assert!(std::mem::offset_of!(PmAdjustments, eye_sym_size) == 16564);
+    assert!(std::mem::offset_of!(PmAdjustments, eye_sym_ref) == 16568);
     assert!(std::mem::size_of::<PmFrame>() == crate::PM_FRAME_SIZE);
     assert!(std::mem::size_of::<PmBytes>() == crate::PM_BYTES_SIZE);
 };
@@ -178,5 +193,9 @@ pub extern "C" fn pm_adjustments_default() -> PmAdjustments {
     adj.grain_size = d.grain_size;
     adj.grain_roughness = d.grain_roughness;
     adj.grading_blending = d.grading_blending;
+    adj.eye_sym = d.eye_sym;
+    adj.eye_sym_hori = d.eye_sym_hori;
+    adj.eye_sym_size = d.eye_sym_size;
+    adj.eye_sym_ref = d.eye_sym_ref;
     adj
 }

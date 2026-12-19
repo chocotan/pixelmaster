@@ -1,6 +1,7 @@
 struct Params {
     teeth:vec4f,eyes:vec4f,face:vec4f,eye:vec4f,lip:vec4f,
     face_mask:vec4u,semantic_mask:vec4u,flags:vec4u,pose:array<vec4f,8>,lut_offsets:array<vec4u,3>,
+    eye_hl:vec4u,eye_rects:array<vec4f,8>,
 }
 @group(0) @binding(0) var source:texture_2d<f32>;
 @group(0) @binding(1) var output:texture_storage_2d<rgba16float,write>;
@@ -10,12 +11,11 @@ struct Params {
 @group(0) @binding(5) var<storage,read> semantic_bytes:array<u32>;
 @group(0) @binding(6) var curves:texture_2d<f32>;
 @group(0) @binding(7) var contour:texture_2d_array<f32>;
-@group(0) @binding(8) var catchlight:texture_2d<u32>;
+@group(0) @binding(9) var<storage,read> eye_hl_bytes:array<u32>;
 @group(0) @binding(10) var<storage,read> lut_bytes:array<u32>;
 const teeth_white=0u;const teeth_bright=1u;const pupil_sat=2u;const brow=3u;
 const eye_enhance=4u;const eye_sat=5u;const eye_luma=6u;
 const lip_enhance=7u;const lip_sat=8u;const lip_luma=9u;
-@group(0) @binding(20) var scratch_out:texture_storage_2d<rgba8uint,write>;
 fn clean(v:vec3f)->vec3f {return select(vec3f(0.),v,abs(v)<=vec3f(65504.));}
 fn gamma(v0:vec3f)->vec3f {
     let v=max(clean(v0),vec3f(0.));

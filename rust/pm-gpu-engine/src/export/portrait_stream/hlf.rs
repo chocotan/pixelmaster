@@ -72,8 +72,12 @@ pub(super) fn resize_window(op: &Compute, core: SourceWindow) -> Result<SourceWi
     }
     Ok(SourceWindow {origin,extent:extent([end[0]-origin[0],end[1]-origin[1]])})
 }
-pub(super) fn hlf_mask_window(fields_bytes: &[u8], hlf_extent: RenderExtent) -> Result<SourceWindow> {
-    let [mw, mh] = [hlf_extent.width, hlf_extent.height];
+/// Texel window of the HLF mask texture touched by bilinear taps of `fields_bytes`.
+/// `plane`: `0` single-plane mask, `1` face plane / `2` body plane of a vertically stacked atlas.
+pub(super) fn hlf_mask_window(fields_bytes: &[u8], hlf_extent: RenderExtent, plane: u32) -> Result<SourceWindow> {
+    let mw = hlf_extent.width;
+    let mh = if plane == 0 { hlf_extent.height } else { hlf_extent.height / 2 };
+    let plane_y = if plane == 2 { mh } else { 0 };
     ensure!(mw > 0 && mh > 0 && fields_bytes.len() % 16 == 0, "invalid HLF fields/mask domain");
     let mut min_x = mw - 1;
     let mut min_y = mh - 1;
@@ -98,10 +102,10 @@ pub(super) fn hlf_mask_window(fields_bytes: &[u8], hlf_extent: RenderExtent) -> 
         any = true;
     }
     if !any || max_x < min_x || max_y < min_y {
-        return Ok(SourceWindow { origin: [0, 0], extent: extent([1, 1]) });
+        return Ok(SourceWindow { origin: [0, plane_y], extent: extent([1, 1]) });
     }
     Ok(SourceWindow {
-        origin: [min_x, min_y],
+        origin: [min_x, min_y + plane_y],
         extent: extent([max_x - min_x + 1, max_y - min_y + 1]),
     })
 }

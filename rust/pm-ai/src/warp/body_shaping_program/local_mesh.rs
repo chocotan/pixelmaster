@@ -80,6 +80,7 @@ impl TriangleBins {
     }
 }
 impl LocalMesh {
+    #[cfg(test)]
     pub(super) fn new(points: &[MeshPoint], intensity: f32, canvas: Point) -> Result<Self> {
         let mesh = PreparedBodyMesh::new(points, canvas)?;
         // Our topology retains vertex identity; only exact duplicate positions share the last guide.

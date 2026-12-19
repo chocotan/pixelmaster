@@ -84,9 +84,9 @@ pub(crate) use registry::stage_exec_pos;
 #[cfg(test)]
 pub(crate) use registry::consolidate_disjoint_domain_batches;
 pub(crate) use registry::{
-    has_active_earlier_dep,
-    is_tiled_stage, stage_domains, stage_warp_footprint, DomainMask, ExecKind, SkinMaskSlot,
-    StageId, WarpZoneMask, COUNT, EXEC_ORDER, STAGE_SPECS,
+    has_active_earlier_dep, is_makeup_protected_stage, is_tiled_stage, stage_domains,
+    stage_warp_footprint, DomainMask, ExecKind, SkinMaskSlot, StageId, WarpZoneMask, COUNT,
+    EXEC_ORDER, MAKEUP_PROTECT_ANCHOR, STAGE_SPECS,
 };
 #[cfg(test)]
 pub(crate) use render::crop_frame;

@@ -1,6 +1,7 @@
 mod fixtures;
 
 use super::super::{
+    body_shaping_legs::prepare_long_legs,
     body_shaping_mesh::{MeshPoint, PointKind, DEFAULT_MIN_AREA_RATIO},
     build_dense_warp_with_report,
 };
@@ -296,14 +297,14 @@ fn benchmark_indexed_multizone_cpu() {
 
 #[test]
 fn constant_and_ramp_f1_f2_are_strict_composition_with_raw_gains() {
-    for ramp in [0.0, 0.1] {
+    for ramp in [0.0, 0.05] {
         let (mut a, proxy) = fixture(1);
         set_field(
             &mut a.body_shaping_materials[0].base_fields.as_mut().unwrap()[0],
             2.0,
             ramp,
         );
-        feedback(&mut a, &proxy, 4.0, 0.2);
+        feedback(&mut a, &proxy, 2.0, 0.04);
         let p = LiquifyParams {
             body_slim: 100.0,
             body_slim_inc: 50.0,
@@ -311,7 +312,7 @@ fn constant_and_ramp_f1_f2_are_strict_composition_with_raw_gains() {
         };
         let program = PreparedBodyProgram::prepare(&a, &p, None).unwrap();
         let point = [100.0, 100.0];
-        let after2 = [112.0, 100.0];
+        let after2 = [103.0, 100.0];
         close(
             program.inverse_pixel_center(point).unwrap(),
             [after2[0] + 2.0 + ramp * after2[0], 100.0],
@@ -338,21 +339,22 @@ fn people_overlap_add_at_one_point_and_disjoint_people_do_not_dilute() {
     set_field(
         &mut a.body_shaping_materials[0].base_fields.as_mut().unwrap()[0],
         2.0,
-        0.1,
+        0.04,
     );
     set_field(
         &mut a.body_shaping_materials[1].base_fields.as_mut().unwrap()[0],
-        5.0,
-        0.2,
+        2.0,
+        0.06,
     );
     let p = LiquifyParams {
         body_slim: 50.0,
         ..Default::default()
     };
     let program = PreparedBodyProgram::prepare(&a, &p, None).unwrap();
+    // Overlapping people compose via backward remap: f1(100) + f0(100 + f1(100)) = 4.0 + (1.0 + 0.02 * 104.0) = 7.08.
     close(
         program.inverse_pixel_center([100.0, 90.0]).unwrap(),
-        [118.5, 90.0],
+        [107.08, 90.0],
     );
     drop(program);
     // Keep true crop provenance while translating one person's real bbox out of this ROI.
@@ -380,7 +382,7 @@ fn people_overlap_add_at_one_point_and_disjoint_people_do_not_dilute() {
     let program = PreparedBodyProgram::prepare(&a, &p, None).unwrap();
     close(
         program.inverse_pixel_center([30.0, 180.0]).unwrap(),
-        [32.5, 180.0],
+        [31.6, 180.0],
     );
 }
 
@@ -504,7 +506,7 @@ fn zero_ai_is_exact_identity_at_canvas_guards_and_material_forward_is_unclamped(
     let program = PreparedBodyProgram::prepare(&a, &p, None).unwrap();
     for boundary in [[0.0, 128.0], [-8.0, 128.0], [264.0, 128.0]] {
         let forward = program.forward_before_legs(boundary).unwrap().unwrap();
-        close(forward, [boundary[0] - 6.0, boundary[1]]);
+        close(forward, boundary);
         close(
             program
                 .inverse_pixel_center([forward[0] - 0.5, forward[1] - 0.5])
@@ -512,9 +514,19 @@ fn zero_ai_is_exact_identity_at_canvas_guards_and_material_forward_is_unclamped(
             [boundary[0] - 0.5, boundary[1] - 0.5],
         );
     }
+    for interior in [[128.0, 128.0], [100.0, 160.0]] {
+        let forward = program.forward_before_legs(interior).unwrap().unwrap();
+        close(forward, [interior[0] - 6.0, interior[1]]);
+        close(
+            program
+                .inverse_pixel_center([forward[0] - 0.5, forward[1] - 0.5])
+                .unwrap(),
+            [interior[0] - 0.5, interior[1] - 0.5],
+        );
+    }
     close(
         program.inverse_pixel_center([-6.5, 127.5]).unwrap(),
-        [-0.5, 127.5],
+        [-6.5, 127.5],
     );
     assert_eq!(
         program
@@ -584,6 +596,7 @@ fn signed_body_is_not_clipped_faded_or_smoothed_and_max_edges_agree() {
         80.0,
         0.0,
     );
+    let mut signed_interior = [0.0f32; 2];
     for value in [-100.0, 0.0, 100.0] {
         let p = LiquifyParams {
             body_slim: value,
@@ -592,11 +605,20 @@ fn signed_body_is_not_clipped_faded_or_smoothed_and_max_edges_agree() {
         let live = build_dense_warp_with_report(&a, &p, None, 64).unwrap();
         let settled = build_dense_warp_with_report(&a, &p, None, 768).unwrap();
         assert_eq!(live.field.xy, settled.field.xy);
-        for x in [1.0, 100.0, 230.0] {
-            let (dx, dy) = live.field.sample_at_source(x, 100.0);
-            close([dx, dy], [80.0 * value * 0.01, 0.0]);
+        let (edge_dx, edge_dy) = live.field.sample_at_source(1.0, 100.0);
+        let (mid_dx, mid_dy) = live.field.sample_at_source(100.0, 100.0);
+        assert!(edge_dy.abs() < 1e-3 && mid_dy.abs() < 1e-3);
+        if value == 0.0 {
+            close([edge_dx, edge_dy], [0.0, 0.0]);
+            close([mid_dx, mid_dy], [0.0, 0.0]);
+        } else {
+            let sign = value.signum();
+            assert!(mid_dx * sign > 10.0 && mid_dx.abs() <= 0.045 * 256.0 + 1e-3, "mid_dx={mid_dx}");
+            assert!(edge_dx.abs() < 0.5 && edge_dx.abs() < mid_dx.abs() * 0.1, "edge_dx={edge_dx}");
+            signed_interior[usize::from(value > 0.0)] = mid_dx;
         }
     }
+    assert!((signed_interior[0] + signed_interior[1]).abs() < 1e-3);
 }
 
 #[test]
@@ -725,13 +747,28 @@ fn all_local_targets_and_fixed_guards_forward_before_mesh_then_legs() {
     for (i, point) in zone.points.iter().chain(&zone.guards).enumerate() {
         let canvas_anchor =
             i >= zone.points.len() && zone.canvas_anchors.contains(&point.position);
-        let shift = if canvas_anchor { 0.0 } else { 6.0 };
-        close(
-            mesh.source[i],
-            [point.position[0] - shift, point.position[1]],
-        );
+        let forward_stage1 = |pt: Point| {
+            let c = program.stage1.forward([pt[0] - 0.5, pt[1] - 0.5]).unwrap().unwrap();
+            [c[0] + 0.5, c[1] + 0.5]
+        };
+        let expected_src = if canvas_anchor {
+            point.position
+        } else {
+            forward_stage1(point.position)
+        };
+        close(mesh.source[i], expected_src);
+        if i < zone.points.len() && point.position[1] >= 75.0 {
+            close(mesh.source[i], [point.position[0] - 6.0, point.position[1]]);
+        } else if !canvas_anchor && point.position[0] == 0.0 {
+            assert!((mesh.source[i][0] - point.position[0]).abs() < 0.25, "edge guard shifted: {:?}", mesh.source[i]);
+        }
         let expected = point.expected_position(zone.intensity).unwrap();
-        close(mesh.target[i], [expected[0] - shift, expected[1]]);
+        let expected_dst = if canvas_anchor {
+            expected
+        } else {
+            forward_stage1(expected)
+        };
+        close(mesh.target[i], expected_dst);
         if point.point_kind == PointKind::Fixed {
             close(mesh.target[i], mesh.source[i]);
         }

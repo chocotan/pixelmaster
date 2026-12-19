@@ -26,6 +26,9 @@ pub const PROTECT_SOFT_65: u32 = 1 << 3;
 pub const PROTECT_SEM_TEETH: u32 = 1 << 4;
 pub const PROTECT_SEM_EYES: u32 = 1 << 5;
 pub const PROTECT_SEM_HEAD: u32 = 1 << 6;
+pub const PROTECT_SEM_GLASSES: u32 = 1 << 7;
+pub const PROTECT_SEM_BROWS: u32 = 1 << 8;
+pub const PROTECT_SEM_BG: u32 = 1 << 9;
 
 /// Fixed-layout metadata passed to the worker. `anchor_count` remains the actual
 /// number of rows; the native bridge pads this table to Halide's 4x512 input.
@@ -136,6 +139,7 @@ pub struct LiquifyParams {
     // Hairline, crown & lateral volume
     pub hairline: f32,
     pub hair_crown: f32,
+    pub hair_crown_top: f32,
     pub hair_volume: f32,
     pub hair_volume_left: f32,
     pub hair_volume_right: f32,
@@ -289,6 +293,7 @@ impl LiquifyParams {
             self.forehead_width,
             self.hairline,
             self.hair_crown,
+            self.hair_crown_top,
             self.hair_volume,
             self.hair_volume_left,
             self.hair_volume_right,
@@ -529,6 +534,7 @@ impl LiquifyParams {
             self.brow_shape,
             self.hairline,
             self.hair_crown,
+            self.hair_crown_top,
             self.hair_volume,
             self.hair_volume_left,
             self.hair_volume_right,

@@ -70,7 +70,7 @@ impl MaskMode {
             Self::Standard => (0, 0),
             Self::StrictMole => (1, 1),
             Self::BlemishEyeSafe => (11, 1),
-            Self::IncludeLips => (2, 0),
+            Self::IncludeLips => (2, 1),
             Self::TeethDilated(r) => (3, r as u64),
             Self::HairDilated(r) => (4, r as u64),
             Self::HairHalo => (5, 2),

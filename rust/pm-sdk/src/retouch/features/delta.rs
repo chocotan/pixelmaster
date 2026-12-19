@@ -70,6 +70,7 @@ fn endpoint_alpha(stage: StageId, mask: f32) -> f32 {
             | StageId::Sypt
             | StageId::JawlineEnhance
             | StageId::Qyg
+            | StageId::Cw
     ) {
         if mask > 0.0 {
             1.0

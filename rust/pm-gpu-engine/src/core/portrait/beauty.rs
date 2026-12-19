@@ -53,8 +53,8 @@ impl BeautyStage {
             stats.bypasses += 1;
             return Ok((input.clone(), upstream));
         };
-        let face_hlf = match sidecars.and_then(|s| s.hlf_regions.as_deref().map(|r| (r, s.hlf_revision, s.hlf_mask.is_some()))) {
-            Some((regions, revision, has_mask)) if regions.is_empty() || has_mask => project_face_hlf_regions(
+        let face_hlf = match sidecars.and_then(|s| s.hlf_regions.as_deref().map(|r| (r, s.hlf_revision, s.hlf_mask.is_some(), s.hlf_body_planned))) {
+            Some((regions, revision, has_mask, body_planned)) if regions.is_empty() || has_mask => project_face_hlf_regions(
                 regions,
                 full_size,
                 [roi.canvas_width, roi.canvas_height],
@@ -62,6 +62,7 @@ impl BeautyStage {
                 [roi.width, roi.height],
                 crop_affine,
                 revision,
+                body_planned,
             ),
             _ => FaceHlfPlan::LegacyFullFrame,
         };

@@ -134,6 +134,12 @@ pub(super) unsafe fn params_from_adjustments(adjustments: *const PmAdjustments, 
         params.portrait_blur = adj.portrait_blur;
         params.color_dispersion = adj.color_dispersion;
         params.radial_blur = adj.radial_blur;
+        params.face_slim_left = adj.face_slim_left;
+        params.face_slim_right = adj.face_slim_right;
+        params.eye_sym = adj.eye_sym;
+        params.eye_sym_hori = adj.eye_sym_hori;
+        params.eye_sym_size = adj.eye_sym_size;
+        params.eye_sym_ref = adj.eye_sym_ref;
     }
     params
 }

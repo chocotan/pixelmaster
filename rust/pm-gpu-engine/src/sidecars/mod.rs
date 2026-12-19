@@ -32,6 +32,7 @@ pub(crate) struct SidecarStore {
     ai_revision: u64,
     person: person_mask::PersonMask,
     portrait: portrait::PortraitStore,
+    eye_highlight: Option<std::sync::Arc<pm_render_contract::eye_highlight::EyeHighlightBank>>,
     custom: Option<CustomProducer>,
     color: local_color::ColorStore,
     warp: warp_runtime::WarpRuntime,
@@ -47,6 +48,7 @@ impl Default for SidecarStore {
             ai_revision: 0,
             person: person_mask::PersonMask::default(),
             portrait: portrait::PortraitStore::default(),
+            eye_highlight: None,
             custom: None,
             color: local_color::ColorStore::default(),
             warp: warp_runtime::WarpRuntime::default(),
@@ -77,6 +79,7 @@ impl SidecarStore {
         self.ai_revision = 0;
         self.person = person_mask::PersonMask::default();
         self.portrait = portrait::PortraitStore::default();
+        self.eye_highlight = None;
         self.custom = None;
         self.color = local_color::ColorStore::default();
         self.repair = repair::RepairStore::default();

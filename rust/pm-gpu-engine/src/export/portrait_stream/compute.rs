@@ -370,7 +370,9 @@ impl PortraitStreamPlan {
                             .hlf_mask
                             .as_deref_mut()
                             .context("stream missing face HLF mask reader")?;
-                        let w = super::hlf::hlf_mask_window(fields_bytes, hlf_desc.extent)?;
+                        // `region.w` (byte 28 of the frequency uniform) selects the mask plane.
+                        let plane = super::hlf::word(&op.uniform, 28)?;
+                        let w = super::hlf::hlf_mask_window(fields_bytes, hlf_desc.extent, plane)?;
                         (
                             input::gather(hlf_reader, w, 4)?,
                             [w.extent.width, w.extent.height],

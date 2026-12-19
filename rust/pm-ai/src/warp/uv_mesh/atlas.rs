@@ -233,13 +233,13 @@ impl FaceUvAtlas {
             scales[d1] = v;
         }
 
+        // Outer rings 1..=5 attenuate lateral `scales.x` by `max(0, 1 - 0.800001 * ring)`
+        // (0.20, 0, 0, 0, 0), keeping `scales.y` so displacement angles stay coherent across tilts.
         for ring in 1..=5 {
-            let t = ring as f32 / 5.0;
-            let w = 0.5 * (1.0 + (std::f32::consts::PI * t).cos());
+            let w = (1.0 - 0.800001 * ring as f32).max(0.0);
             let start = 246 + (ring - 1) * 56;
             for v in start..(start + 56) {
                 scales[v][0] *= w;
-                scales[v][1] *= w;
             }
         }
         scales

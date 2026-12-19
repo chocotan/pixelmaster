@@ -14,9 +14,9 @@ pub fn sidecar_hash_with_hlf(key:CorrectionKey,statistics_key:StatisticsKey,prec
     let base = sidecar_hash_with_canvas(key,statistics_key,precision,arithmetic,canvas);
     match face_hlf {
         super::super::hlf_math::FaceHlfPlan::LegacyFullFrame => base,
-        super::super::hlf_math::FaceHlfPlan::PerFaceRoi { regions, canvas_scale, revision } => {
-            let hlf_key: Vec<_> = regions.iter().map(|r| (r.rect, r.full_roi_side, r.face_area_pct.to_bits(), r.face_id)).collect();
-            fingerprint(&(base, *revision, canvas_scale.to_bits(), hlf_key))
+        super::super::hlf_math::FaceHlfPlan::PerFaceRoi { regions, canvas_scale, revision, body_planned } => {
+            let hlf_key: Vec<_> = regions.iter().map(|r| (r.rect, r.full_roi_side, r.face_area_pct.to_bits(), r.face_id, r.kind)).collect();
+            fingerprint(&(base, *revision, canvas_scale.to_bits(), *body_planned, hlf_key))
         }
     }
 }

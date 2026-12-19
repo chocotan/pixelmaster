@@ -332,6 +332,9 @@ impl BodyParser {
 pub struct BodyInstances {
     pub rgba: Vec<u8>,
     pub local_tone_bank: Vec<u8>,
+    /// Proxy-sized single-channel (`width * height`) head-wear mask derived solely from
+    /// `FaceParser` `SOFT_HAT` (decoupled from body clothing).
+    pub hat_mask: Option<Vec<u8>>,
     pub slot_face_indices: [i32; LOCAL_TONE_PERSON_SLOTS],
     pub legacy: bool,
 }
@@ -406,6 +409,12 @@ impl ParsedPersons {
         ];
         let mut rgba = vec![0; pixels * LOCAL_TONE_PERSON_SLOTS];
         let mut background = vec![1.0f32; pixels];
+        let has_face_masks = self.face_masks.iter().any(Option::is_some);
+        let mut hat_mask = if has_face_masks {
+            vec![0u8; pixels]
+        } else {
+            Vec::new()
+        };
         for slot in 0..LOCAL_TONE_PERSON_SLOTS {
             let crop = self.crops[slot].as_ref();
             let face = self.face_masks[slot].as_ref();
@@ -457,6 +466,7 @@ impl ParsedPersons {
                             )?;
                         }
                     }
+                    let pixel = (y * self.width + x) as usize;
                     if let Some(f) = face {
                         if x >= f.rect[0]
                             && x < f.rect[0] + f.rect[2]
@@ -464,21 +474,26 @@ impl ParsedPersons {
                             && y < f.rect[1] + f.rect[2]
                         {
                             let parts = sample_face(f, x - f.rect[0], y - f.rect[1]);
+                            let hat_q = quantize(parts[crate::parser::SOFT_HAT]);
+                            if hat_q > hat_mask[pixel] {
+                                hat_mask[pixel] = hat_q;
+                            }
                             if crop.is_none() {
                                 values[LocalToneSemantic::WholePerson as usize] = parts
                                     [crate::parser::SOFT_ALL_FACE]
                                     .max(parts[crate::parser::SOFT_NECK])
-                                    .max(parts[crate::parser::SOFT_HAIR]);
+                                    .max(parts[crate::parser::SOFT_HAIR])
+                                    .max(parts[crate::parser::SOFT_HAT]);
                             } else {
                                 values[LocalToneSemantic::WholePerson as usize] =
                                     values[LocalToneSemantic::WholePerson as usize]
-                                        .max(parts[crate::parser::SOFT_HAIR]);
+                                        .max(parts[crate::parser::SOFT_HAIR])
+                                        .max(parts[crate::parser::SOFT_HAT]);
                             }
                             merge_face(&mut values, parts, self.neck_owned[slot]);
                         }
                     }
                     finalize_pixel(&mut values)?;
-                    let pixel = (y * self.width + x) as usize;
                     let base = pixel * LOCAL_TONE_CHANNELS + slot * LOCAL_TONE_SEMANTICS;
                     for (semantic, value) in values.into_iter().enumerate() {
                         bank[base + semantic] = quantize(value);
@@ -501,6 +516,7 @@ impl ParsedPersons {
         Ok(BodyInstances {
             rgba,
             local_tone_bank: bank,
+            hat_mask: has_face_masks.then_some(hat_mask),
             slot_face_indices: self.slot_face_indices,
             legacy: self.legacy,
         })
@@ -635,10 +651,9 @@ fn merge_face(
         (LocalToneSemantic::FaceSkin, parts[SOFT_FACE_SKIN]),
         (LocalToneSemantic::NeckSkin, neck),
         (LocalToneSemantic::Brows, parts[SOFT_BROWS]),
-        (
-            LocalToneSemantic::Eyes,
-            parts[SOFT_EYE_WHITE].max(parts[SOFT_IRIS]),
-        ),
+        // Sclera + iris partition the eye aperture: keep the parser's additive SOFT_EYES so the
+        // limbal ring stays at full weight instead of dipping to max(0.5, 0.5).
+        (LocalToneSemantic::Eyes, parts[SOFT_EYES]),
         (LocalToneSemantic::EyeWhite, parts[SOFT_EYE_WHITE]),
         (LocalToneSemantic::Iris, parts[SOFT_IRIS]),
         (LocalToneSemantic::Lips, parts[SOFT_LIPS]),
@@ -656,6 +671,9 @@ fn merge_face(
     }
     values[LocalToneSemantic::Hair as usize] =
         values[LocalToneSemantic::Hair as usize].max(parts[SOFT_HAIR]);
+    // Hats/hard head-wear belong to the clothes semantic so geometry guards can hold them rigid.
+    values[LocalToneSemantic::Clothes as usize] =
+        values[LocalToneSemantic::Clothes as usize].max(parts[SOFT_HAT]);
 }
 
 fn finalize_pixel(values: &mut [f32; LOCAL_TONE_SEMANTICS]) -> Result<()> {
@@ -937,7 +955,7 @@ mod tests {
                 0,
                 crate::parser::FaceMask {
                     rect: [0, 0, 1],
-                    soft_parts: vec![[200, 180, 160, 140, 200, 220, 230, 240, 100, 80, 0]],
+                    soft_parts: vec![[200, 180, 160, 140, 200, 220, 230, 240, 100, 80, 0, 0]],
                     width: 1,
                     height: 1,
                 },
@@ -1023,7 +1041,7 @@ mod tests {
                 0,
                 crate::parser::FaceMask {
                     rect: [0, 0, 1],
-                    soft_parts: vec![[0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 220]],
+                    soft_parts: vec![[0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 220, 0]],
                     width: 1,
                     height: 1,
                 },

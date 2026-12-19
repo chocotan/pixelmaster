@@ -199,6 +199,12 @@ pub(crate) fn compute_full_warp_analysis_identity(analysis: &PhotoAnalysis) -> [
     } else {
         h.mix(0);
     }
+    if let Some(hat) = &analysis.hat_mask {
+        h.mix(1);
+        h.mix_bytes(hat);
+    } else {
+        h.mix(0);
+    }
     [h.h0, h.h1]
 }
 

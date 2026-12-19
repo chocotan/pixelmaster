@@ -376,4 +376,51 @@ impl TpsSymmetryField {
         }
         (dx, dy)
     }
+
+    /// Invert the backward TPS displacement field via fixed-point iteration to locate where
+    /// source landmark `src` lands after `sym_liquify` has been applied (`dst + disp(dst) = src`).
+    pub(super) fn forward_warp_point(
+        &self,
+        src: [f32; 2],
+        guard: Option<&SemanticWarpGuard>,
+        fscale_x: f32,
+        fscale_y: f32,
+    ) -> [f32; 2] {
+        let mut dst = src;
+        for _ in 0..10 {
+            let fx = (dst[0] + 0.5) * fscale_x - 0.5;
+            let fy = (dst[1] + 0.5) * fscale_y - 0.5;
+            let (dx, dy) = self.eval(dst[0], dst[1], guard, fx, fy);
+            let next = [src[0] - dx, src[1] - dy];
+            if !next[0].is_finite() || !next[1].is_finite() {
+                return src;
+            }
+            if (next[0] - dst[0]).hypot(next[1] - dst[1]) < 1e-3 {
+                return next;
+            }
+            dst = next;
+        }
+        dst
+    }
+
+    /// Return a copy of `face` with 106-pt and optional 194-pt landmarks forward-warped through
+    /// this TPS symmetry field so downstream `eye_sym` measures only residual eye asymmetry.
+    pub(super) fn forward_warp_face(
+        &self,
+        face: &Face,
+        guard: Option<&SemanticWarpGuard>,
+        fscale_x: f32,
+        fscale_y: f32,
+    ) -> Face {
+        let mut out = face.clone();
+        for pt in &mut out.landmarks {
+            *pt = self.forward_warp_point(*pt, guard, fscale_x, fscale_y);
+        }
+        if let Some(pts194) = out.landmarks_194.as_mut() {
+            for pt in pts194 {
+                *pt = self.forward_warp_point(*pt, guard, fscale_x, fscale_y);
+            }
+        }
+        out
+    }
 }

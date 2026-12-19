@@ -1,63 +1,57 @@
-fn compare_swap(values:ptr<function,array<i32,8>>,a:u32,b:u32) {
-    let va=(*values)[a];let vb=(*values)[b];(*values)[a]=min(va,vb);(*values)[b]=max(va,vb);
+// `eye_bright` (亮眼): per-eye sclera/iris curve enhancement with unsharp mask and 3D saturation LUT.
+// Per-eye 200x200 RGBA8 ROI masks (R=catchlight, G=aperture feather, B=radial pupil disc, A=gate)
+// are sampled through source-normalized ROI rectangles so preview and tiled export match.
+fn eye_roi_texel(layer:u32,xy:vec2i)->vec4f {
+    let c=vec2u(clamp(xy,vec2i(0),vec2i(199)));
+    return unpack4x8unorm(eye_hl_bytes[layer*40000u+c.y*200u+c.x]);
 }
-fn grayscale(xy:vec2i)->u32 {let v=vec3u(byte_color(pixel(xy)));return (v.r*9798u+v.g*19235u+v.b*3735u+16384u)>>15u;}
-fn catchlight_raw(xy:vec2i)->f32 {
-    let uv=textureLoad(geometry,xy,0).xy;
-    if p.eyes.x<=0. || semantic(uv,PM_SEM_IRIS)*mask(uv,PM_FACE_MASK_PROTECTION,false)<=0.05 {return 0.;}
-    let g=i32(grayscale(xy));let size=textureDimensions(source);
-    let ms=i32(clamp(round(clamp(f32(min(size.x,size.y))/720.,1.,6.)),1.,5.));
-    let offsets=array<vec2i,8>(vec2i(1,0),vec2i(-1,0),vec2i(0,1),vec2i(0,-1),vec2i(1,1),vec2i(-1,1),vec2i(1,-1),vec2i(-1,-1));
-    let cardinal=array<i32,4>(2,4,7,11);let diagonal=array<i32,4>(1,3,5,8);var rays:array<i32,8>;
-    for(var d=0u;d<8u;d++) {var value=g;for(var r=0u;r<4u;r++) {value=min(value,i32(grayscale(xy+offsets[d]*select(diagonal[r],cardinal[r],d<4u)*ms)));}rays[d]=value;}
-    // Same compare/swap network and index 5 as the actual production helper.
-    compare_swap(&rays,0u,1u);compare_swap(&rays,2u,3u);compare_swap(&rays,4u,5u);compare_swap(&rays,6u,7u);
-    compare_swap(&rays,0u,2u);compare_swap(&rays,1u,3u);compare_swap(&rays,4u,6u);compare_swap(&rays,5u,7u);
-    compare_swap(&rays,1u,2u);compare_swap(&rays,5u,6u);
-    compare_swap(&rays,0u,4u);compare_swap(&rays,1u,5u);compare_swap(&rays,2u,6u);compare_swap(&rays,3u,7u);
-    compare_swap(&rays,2u,4u);compare_swap(&rays,3u,5u);
-    compare_swap(&rays,1u,2u);compare_swap(&rays,3u,4u);compare_swap(&rays,5u,6u);
-    return clamp((f32(g-rays[5])-18.)/28.,0.,1.)*smooth_unit((dot(pixel(xy),PM_REC601_LUMA)-0.32)/0.18);
+fn eye_roi(uv:vec2f)->vec4f {
+    var best=vec4f(0.);
+    for(var i=0u;i<min(p.eye_hl.x,8u);i++) {
+        let r=p.eye_rects[i];
+        if uv.x<r.x || uv.y<r.y || uv.x>=r.z || uv.y>=r.w {continue;}
+        let pos=(uv-r.xy)/(r.zw-r.xy)*200.-0.5;
+        let b=vec2i(floor(pos));let f=pos-floor(pos);
+        let top=mix(eye_roi_texel(i,b),eye_roi_texel(i,b+vec2i(1,0)),f.x);
+        let bottom=mix(eye_roi_texel(i,b+vec2i(0,1)),eye_roi_texel(i,b+vec2i(1,1)),f.x);
+        best=max(best,mix(top,bottom,f.y));
+    }
+    return best;
 }
-@compute @workgroup_size(8,8)
-fn detect(@builtin(global_invocation_id) id:vec3u) {
-    if any(id.xy>=textureDimensions(scratch_out)) {return;}
-    textureStore(scratch_out,vec2i(id.xy),vec4u(u32(round(clamp(catchlight_raw(vec2i(id.xy)),0.,1.)*255.)),0u,0u,0u));
-}
-@compute @workgroup_size(8,8)
-fn feather_h(@builtin(global_invocation_id) id:vec3u) {
-    let size=textureDimensions(scratch_out);if any(id.xy>=size) {return;}
-    let step=i32(clamp(round(f32(min(size.x,size.y))/1024.),1.,3.));
-    var total=0.;
-    for(var d=-3;d<=3;d++) {let value=textureLoad(catchlight,clamp(vec2i(id.xy)+vec2i(d*step,0),vec2i(0),vec2i(size)-1),0).r;total+=textureLoad(curves,vec2i(i32(value),1),0)[u32(3-abs(d))];}
-    textureStore(scratch_out,vec2i(id.xy),vec4u(u32(round(clamp(total,0.,255.))),0u,0u,0u));
-}
-fn high_mask(xy:vec2i)->f32 {
-    let size=textureDimensions(source);let step=i32(clamp(round(f32(min(size.x,size.y))/1024.),1.,3.));
-    var total=0.;
-    for(var d=-3;d<=3;d++) {let value=textureLoad(catchlight,clamp(xy+vec2i(0,d*step),vec2i(0),vec2i(size)-1),0).r;total+=textureLoad(curves,vec2i(i32(value),1),0)[u32(3-abs(d))];}
-    return clamp(total/255.,0.,1.);
-}
+fn geometry_uv(xy:vec2i)->vec2f {return textureLoad(geometry,clamp(xy,vec2i(0),vec2i(textureDimensions(source))-1),0).xy;}
 fn brighten(rgb:vec3f,xy:vec2i,uv:vec2f)->vec3f {
     if p.eyes.x<=0. {return rgb;}
-    let selected=mask(uv,PM_FACE_MASK_PROTECTION,false);let pupil=clamp(semantic(uv,PM_SEM_IRIS)*selected,0.,1.);
-    let eye=clamp(max(semantic(uv,PM_SEM_EYES),max(semantic(uv,PM_SEM_EYE_WHITE),semantic(uv,PM_SEM_IRIS)))*selected,0.,1.);
-    if eye<=0.05 {return rgb;}
+    // Sclera and iris partition the eye aperture: their sum avoids a limbal-ring dip,
+    // while the per-eye ROI supplies smooth aperture feathering, pupil disc, and catchlight.
+    let sclera=semantic(uv,PM_SEM_EYE_WHITE);let iris=semantic(uv,PM_SEM_IRIS);
+    let sem_eye=clamp(max(semantic(uv,PM_SEM_EYES),sclera+iris),0.,1.);
+    var eye=sem_eye;var pupil=clamp(iris/max(sem_eye,1e-4),0.,1.);var hi_raw=0.;
+    if p.eye_hl.x>0u {
+        let roi=eye_roi(uv);
+        if roi.a<=0.05 || sem_eye<=0. {return rgb;}
+        eye=sem_eye*roi.g;
+        pupil=min(roi.b,clamp(iris*1.35,0.,1.));
+        hi_raw=roi.r;
+    } else if eye<=0.05 {return rgb;}
     let white=curve(rgb,0u);let other=curve(rgb,1u);let highlight=curve(rgb,2u);
-    let radius=clamp(f32(min(textureDimensions(source).x,textureDimensions(source).y))/720.,1.,6.);
+    let dims=vec2i(textureDimensions(source));
+    let du=length(geometry_uv(xy+select(vec2i(1,0),vec2i(-1,0),xy.x+1>=dims.x))-uv);
+    let dv=length(geometry_uv(xy+select(vec2i(0,1),vec2i(0,-1),xy.y+1>=dims.y))-uv);
+    let canvas_min=select(f32(min(dims.x,dims.y)),min(1./du,1./dv),du>1e-6 && dv>1e-6);
+    let radius=clamp(canvas_min/360.,1.5,8.);
     let offsets=array<vec2f,8>(vec2f(-1,0),vec2f(1,0),vec2f(0,-1),vec2f(0,1),vec2f(1,1),vec2f(-1,-1),vec2f(-1,1),vec2f(1,-1));
     var blur=0.25*rgb;
     for(var i=0u;i<8u;i++) {blur+=select(0.0625,0.125,i<4u)*pixel_bilinear(vec2f(xy)+offsets[i]*radius);}
     let d=rgb-blur;let sharp=clamp(other+2.11*(max(d-13./255.,vec3f(0.))-max(-d-13./255.,vec3f(0.))),vec3f(0.),vec3f(1.));
-    var other_color=other;if p.eyes.w>0. {other_color=mix_rgb(other,sharp,0.66*p.eyes.w);other_color=mix_rgb(rgb,other_color,0.85*p.eyes.w);}else {other_color=rgb;}
-    let hi=select(0.,high_mask(xy),pupil>=0.5);var high_color=rgb;
+    var other_color=rgb;
+    if p.eyes.w>0. {other_color=mix_rgb(rgb,mix_rgb(other,sharp,0.66*p.eyes.w),p.eyes.w);}
+    let hi=select(0.,hi_raw,pupil>=0.5 && p.eyes.z>0.);var high_color=rgb;
     if hi>0. && p.eyes.z>0. {high_color=clamp(mix_rgb(rgb,highlight,1.79*p.eyes.z),vec3f(0.),vec3f(1.));}
     let before=mix_rgb(other_color,high_color,hi);let sat=sample_lut(before,pupil_sat);
-    let sat_alpha=0.51*max(p.eyes.w,select(0.,0.5,p.eyes.z>0.));var pupil_color=mix_rgb(before,sat,sat_alpha);
+    var pupil_color=mix_rgb(before,sat,0.51);
     if pupil<=0. || (p.eyes.w<=0. && p.eyes.z<=0.) {pupil_color=rgb;}
     return mix_rgb(rgb,mix_rgb(mix_rgb(rgb,white,p.eyes.y),pupil_color,pupil),p.eyes.x*eye);
 }
-fn geometry_uv(xy:vec2i)->vec2f {return textureLoad(geometry,clamp(xy,vec2i(0),vec2i(textureDimensions(source))-1),0).xy;}
 fn sclera_prob(uv:vec2f)->f32 {
     let iris=semantic(uv,PM_SEM_IRIS);
     if iris>=0.35 {return 0.;}

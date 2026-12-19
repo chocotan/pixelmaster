@@ -137,12 +137,7 @@ impl Context {
                     prot = prot.max(bank[sbase + semantic as usize]);
                 }
             }
-            let mp = if self.makeup_protect && i < self.makeup_proxy.len() {
-                self.makeup_proxy[i]
-            } else {
-                0.0
-            };
-            let keep = (1.0 - (prot as f32 / 255.0)) * (1.0 - mp);
+            let keep = 1.0 - (prot as f32 / 255.0);
             if need_all_skin {
                 proxy_all[i] = (all_skin as f32 / 255.0) * keep;
             }

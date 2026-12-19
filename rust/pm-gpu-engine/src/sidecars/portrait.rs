@@ -12,7 +12,8 @@ use crate::{
     GpuContext, Inner, WgpuRenderEngine,
 };
 use anyhow::{anyhow, ensure, Result};
-use pm_render_contract::semantics::{FaceHlfRegion, PERSON_SLOTS};
+use pm_render_contract::eye_highlight::EyeHighlightBank;
+use pm_render_contract::semantics::{FaceHlfRegion, HlfRegionKind, PERSON_SLOTS};
 mod analysis;
 mod beauty;
 pub(crate) use beauty::BeautyFrame;
@@ -25,6 +26,8 @@ pub(super) struct HlfSidecar {
     pub host: std::sync::Arc<[u8]>,
     pub regions: std::sync::Arc<[FaceHlfRegion]>,
     pub revision: u64,
+    /// Mask is a vertically stacked Face (top) + Body (bottom) atlas and Body HLF is ROI-planned.
+    pub body_planned: bool,
 }
 #[derive(Default)]
 pub(super) struct PortraitStore {
@@ -50,6 +53,7 @@ pub(crate) struct PortraitFrame {
     pub beauty_statistics: Option<std::sync::Arc<crate::passes::portrait_beauty::statistics::PortraitStatistics>>,
     pub mask_revision: u64,
     pub poses: Option<[FacePose; 4]>,
+    pub eye_highlight: Option<std::sync::Arc<EyeHighlightBank>>,
     pub selected_slot_mask: u32,
     pub version: u64,
     pub has_skin: bool,
@@ -112,11 +116,18 @@ impl SidecarStore {
     }
     pub(crate) fn export_hlf_materials(
         &self,
-    ) -> Option<(MaskMetadata, std::sync::Arc<[u8]>, std::sync::Arc<[FaceHlfRegion]>, u64)> {
+    ) -> Option<(MaskMetadata, std::sync::Arc<[u8]>, std::sync::Arc<[FaceHlfRegion]>, u64, bool)> {
         self.portrait
             .hlf
             .as_ref()
-            .map(|h| (h.metadata, h.host.clone(), h.regions.clone(), h.revision))
+            .map(|h| (h.metadata, h.host.clone(), h.regions.clone(), h.revision, h.body_planned))
+    }
+    /// `true` when the published HLF sidecar carries per-person Body ROI planes.
+    pub(crate) fn hlf_body_planned(&self) -> bool {
+        self.portrait.hlf.as_ref().is_some_and(|h| h.body_planned)
+    }
+    pub(crate) fn export_eye_highlight(&self) -> Option<std::sync::Arc<EyeHighlightBank>> {
+        self.eye_highlight.clone()
     }
     pub(crate) fn face_hlf_regions(&self) -> Option<&[FaceHlfRegion]> {
         self.portrait.hlf.as_ref().map(|h| h.regions.as_ref())
@@ -208,6 +219,7 @@ impl SidecarStore {
         metadata: MaskMetadata,
         rgba: &[u8],
         regions: &[FaceHlfRegion],
+        body_planned: bool,
     ) -> Result<()> {
         ensure!(
             self.source.is_some(),
@@ -218,8 +230,16 @@ impl SidecarStore {
             "face HLF mask requires RGBA8 pure_face/state318/owner bytes"
         );
         ensure!(
-            regions.len() <= PERSON_SLOTS && regions.iter().all(FaceHlfRegion::is_valid),
-            "face HLF regions exceed slot limit or contain invalid coordinates"
+            !body_planned || metadata.height % 2 == 0,
+            "Face+Body HLF atlas requires an even height (top face plane, bottom body plane)"
+        );
+        let per_kind = |kind| regions.iter().filter(|r| r.kind == kind).count();
+        ensure!(
+            per_kind(HlfRegionKind::Face) <= PERSON_SLOTS
+                && per_kind(HlfRegionKind::Body) <= PERSON_SLOTS
+                && regions.iter().all(FaceHlfRegion::is_valid)
+                && (body_planned || per_kind(HlfRegionKind::Body) == 0),
+            "HLF regions exceed slot limit, contain invalid coordinates, or Body regions lack a body plane"
         );
         let revision = self
             .portrait
@@ -233,6 +253,7 @@ impl SidecarStore {
             host: std::sync::Arc::from(rgba),
             regions: std::sync::Arc::from(regions),
             revision,
+            body_planned,
         });
         pool.reserve_sidecars(self.gpu_bytes())?;
         Ok(())
@@ -286,6 +307,7 @@ impl SidecarStore {
             beauty_statistics: analysis.beauty_statistics,
             mask_revision: self.portrait.revision,
             poses: analysis.poses,
+            eye_highlight: self.eye_highlight.clone(),
             selected_slot_mask: analysis.selected_slot_mask,
             version: analysis.key,
             has_skin,
@@ -334,12 +356,36 @@ impl WgpuRenderEngine {
         }
         Ok(())
     }
+    /// Legacy single-plane face HLF mask (Body HLF stays on the full-frame path).
+    /// Source-owned per-eye catchlight masks; `None` clears them (eye_bright then skips catchlights).
+    pub fn set_eye_highlight_bank(&self, bank: Option<&EyeHighlightBank>) -> Result<()> {
+        self.context.check()?;
+        let mut inner = self
+            .inner
+            .lock()
+            .map_err(|_| anyhow!("GPU renderer state poisoned"))?;
+        ensure!(inner.sidecars.source.is_some(), "eye highlight masks require a loaded source");
+        inner.sidecars.eye_highlight = bank.filter(|b| !b.is_empty()).map(|b| std::sync::Arc::new(b.clone()));
+        Ok(())
+    }
     pub fn set_face_hlf_data(
         &self,
         width: u32,
         height: u32,
         rgba: &[u8],
         regions: &[FaceHlfRegion],
+    ) -> Result<()> {
+        self.set_hlf_data(width, height, rgba, regions, false)
+    }
+    /// Publish per-person HLF masks. With `body_planned`, `rgba` is a vertically stacked atlas of
+    /// `height = 2 * plane_height`: top plane Face (`R` pure face, `G` state318, `B` owner), bottom plane Body.
+    pub fn set_hlf_data(
+        &self,
+        width: u32,
+        height: u32,
+        rgba: &[u8],
+        regions: &[FaceHlfRegion],
+        body_planned: bool,
     ) -> Result<()> {
         self.context.check()?;
         let mut inner = self
@@ -356,6 +402,7 @@ impl WgpuRenderEngine {
             },
             rgba,
             regions,
+            body_planned,
         )
     }
 }

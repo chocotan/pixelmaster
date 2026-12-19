@@ -458,7 +458,7 @@ fn tiled_session(store: Arc<CacheStore>, view: View, width: u32, height: u32) ->
     session.doc.analysis = Some(Arc::new(crate::PhotoAnalysis {
         context: Default::default(), source_width: width, source_height: height,
         proxy_width: width, proxy_height: height, person_count: 0,
-        face_mask_rgba: None, local_tone_bank: None, retouch_patches: Vec::new(),
+        face_mask_rgba: None, local_tone_bank: None, hat_mask: None, retouch_patches: Vec::new(),
         slot_faces: [-1; 4], person_previews: std::array::from_fn(|_| None),
         face_flows: Vec::new(), face_smooth_flows: Vec::new(), body_slim_flows: Vec::new(),
         body_shaping_materials: Vec::new(),
@@ -847,6 +847,7 @@ fn settled_feature_deltas_hit_across_separate_sessions_without_loading_models() 
             person_count: 1,
             face_mask_rgba: None,
             local_tone_bank: Some(bank),
+            hat_mask: None,
             retouch_patches: Vec::new(),
             slot_faces: [0, -1, -1, -1],
             person_previews: std::array::from_fn(|_| None),

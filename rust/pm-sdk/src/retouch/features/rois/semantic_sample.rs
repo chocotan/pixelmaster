@@ -126,12 +126,7 @@ impl Context {
             {
                 let scale = if roi.mode == MaskMode::StrictMole { 2.0 } else { 1.35 };
                 let prot = (point.protection(roi.slot) * scale).clamp(0.0, 1.0);
-                let mp = if roi.mode == MaskMode::FaceSkinNoMakeupProtect {
-                    0.0
-                } else {
-                    point.makeup_protection()
-                };
-                (m * (1.0 - prot) * (1.0 - mp)).clamp(0.0, 1.0)
+                (m * (1.0 - prot)).clamp(0.0, 1.0)
             } else {
                 m
             };
@@ -139,11 +134,12 @@ impl Context {
         let mut m = self.mask(x, y, roi.slot, roi.semantic);
         match roi.mode {
             MaskMode::IncludeLips => {
-                // Lip wrinkle model (cw) uses face_seg mask that includes lips while excluding background.
+                // Lip wrinkle model (cw) uses face_seg mask that includes lips while excluding hair and background.
                 let lips = self
                     .mask(x, y, roi.slot, LocalToneSemantic::Lips as usize)
                     .max(self.mask(x, y, roi.slot, LocalToneSemantic::Teeth as usize));
-                m = m.max(lips);
+                let hair = self.mask(x, y, roi.slot, LocalToneSemantic::Hair as usize);
+                m = m.max(lips) * (1.0 - hair);
                 m.clamp(0.0, 1.0)
             }
             MaskMode::TeethDilated(_) | MaskMode::HairDilated(_) => m.clamp(0.0, 1.0),
@@ -266,6 +262,7 @@ impl SemanticPoint<'_> {
         })
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(in crate::retouch::features) fn makeup_protection(&self) -> f32 {
         if self.context.is_makeup_protect_enabled() {
             self.interpolate(|p| self.context.makeup_proxy[p])

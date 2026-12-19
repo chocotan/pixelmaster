@@ -11,11 +11,17 @@
 //! gets border fade, displacement cap and Jacobian relaxation. Body composition
 //! samples the face field at the body program's inverse pixel center.
 
+mod body_field;
+mod body_protect;
 mod cache;
 mod contour;
 mod cranial;
+mod cranial_mesh_common;
+mod crown_mesh;
+mod crown_topology;
 mod execute;
 mod filters;
+mod hair_volume_mesh;
 mod identity;
 mod jacobian;
 mod organ;
@@ -30,9 +36,10 @@ use anyhow::{ensure, Result};
 use cache::{build_body_grid_cached, build_face_only_dense_cached};
 #[cfg(test)]
 use execute::build_face_only_dense;
+pub(super) use body_field::{build_stage_lattice, BodyFieldContext, BodyStage};
 pub use identity::register_analysis_warp_identity;
 pub(crate) use identity::warp_analysis_identity;
-pub(super) use semantic::SemanticWarpGuard;
+pub(super) use semantic::{EyeSymSemanticStats, SemanticWarpGuard};
 
 const MAX_FIELD_EDGE: u32 = 768;
 

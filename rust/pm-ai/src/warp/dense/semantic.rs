@@ -5,6 +5,7 @@ use crate::analyzer::PhotoAnalysis;
 use crate::body_parser::{
     LocalToneSemantic, LOCAL_TONE_CHANNELS, LOCAL_TONE_PERSON_SLOTS, LOCAL_TONE_SEMANTICS,
 };
+use crate::Face;
 use pm_cache::SmallLru;
 use std::sync::{Arc, Mutex, OnceLock};
 
@@ -21,6 +22,7 @@ pub(super) const SEM_LIPS: usize = LocalToneSemantic::Lips as usize;
 const SEM_TEETH: usize = LocalToneSemantic::Teeth as usize;
 const SEM_MOUTH: usize = LocalToneSemantic::Mouth as usize;
 pub(super) const SEM_BACKGROUND: usize = LocalToneSemantic::Background as usize;
+const SEM_ALL_FACE: usize = LocalToneSemantic::AllFace as usize;
 const SEM_NECK_SKIN: usize = LocalToneSemantic::NeckSkin as usize;
 const SEM_ORAL_CAVITY: usize = LocalToneSemantic::OralCavity as usize;
 const SEM_EYE_WHITE: usize = LocalToneSemantic::EyeWhite as usize;
@@ -36,12 +38,35 @@ const SEM_FACE_FEATURES: [usize; 8] = [
     SEM_IRIS,
 ];
 
+/// Per-face semantic eye-area and eyewear-overlap statistics for eye-symmetry gating.
+#[derive(Clone, Copy, Debug)]
+pub(in crate::warp) struct EyeSymSemanticStats {
+    /// Left-eye semantic coverage integral normalized to canonical 768x768 uint8 sum units.
+    pub sum_l_768: f32,
+    /// Right-eye semantic coverage integral normalized to canonical 768x768 uint8 sum units.
+    pub sum_r_768: f32,
+    /// True when detected eyeglasses overlap either eye ROI above the suppression threshold.
+    pub glass_overlap: bool,
+}
+
+/// Half-face 15-vertex eye-mask split polygons on 194-point facial landmarks.
+const HALF_FACE_POLY_L: [usize; 15] = [163, 1, 2, 3, 4, 190, 54, 55, 56, 57, 58, 64, 115, 165, 166];
+const HALF_FACE_POLY_R: [usize; 15] = [143, 10, 11, 12, 13, 190, 54, 55, 56, 57, 58, 71, 135, 189, 188];
+const GLASSES_BIN_THRESH: f32 = 20.0 / 255.0;
+const GLASSES_OVERLAP_THRESH: f32 = 0.001;
+
 /// Precomputed pixel-accurate semantic protection maps at dense warp field resolution.
 pub(in crate::warp) struct SemanticWarpGuard {
     pub(super) w: usize,
     pub(super) h: usize,
     /// `1.0` on face/neck skin + narrow jaw silhouette feather; smoothly damped on clothes/hands/bg.
     contour_allow: Vec<f32>,
+    /// Face-slimming allow map: keeps face, neck and cheek-hugging hair deforming together while
+    /// damping pure background outside the silhouette, real hand occluders and inner facial organs.
+    face_slim_allow: Vec<f32>,
+    /// Unblurred foreground person/face coverage (`max(whole_person, face_skin)`) for face-level
+    /// foreground filtering of non-subject background detections.
+    person_fg: Vec<f32>,
     /// `1.0` across the entire face (skin + eyes/brows/lips/teeth) for conformal `SmallFaceField`;
     /// gently feathers into near hairline/neck while locking background, clothes, and fingers/hands.
     small_face_allow: Vec<f32>,
@@ -57,12 +82,27 @@ pub(in crate::warp) struct SemanticWarpGuard {
     teeth_lock: Vec<f32>,
     /// Crisp `1.0` on eyes/eyelids (`SEM_EYES`) for nasal-radix & brow protection.
     eye_lock: Vec<f32>,
+    /// Unblurred area-preserving additive eye coverage (`sclera + iris`) for wink/occlusion gating.
+    eyes_raw: Vec<f32>,
+    /// True iff any field pixel carries eyewear coverage above `GLASSES_BIN_THRESH`.
+    has_glasses: bool,
+    /// Binary eyewear coverage (`> 20/255`) for per-eye ROI overlap testing.
+    glasses_bin: Vec<f32>,
+    /// Smooth feathered eyewear lock (`[0, 1]`) protecting frames and lenses from bending.
+    glasses_lock: Vec<f32>,
+    /// Lightly dilated & feathered eyebrow lock (`[0, 1]`) keeping brow arches stationary under eye ops.
+    brow_lock: Vec<f32>,
+    /// Gentle pure-background damping (`[0, 0.85]`) without hair-gate cliffs near bangs.
+    bg_lock: Vec<f32>,
     /// Pure smooth face-skin probability `[0, 1]` (`SEM_FACE_SKIN`) for cheek contour visibility tracing.
     face_skin_map: Vec<f32>,
     /// Dilated hand/finger occlusion guard; clothes are gated separately.
     solid_occ: Vec<f32>,
     /// Smooth, eroded unobstructed confident cheek zone mask for modulating `face_smooth_flow` residual.
     cheek_zone_allow: Vec<f32>,
+    /// Dedicated head-wear semantic from `PhotoAnalysis::hat_mask` (`SOFT_HAT`, decoupled from
+    /// body clothing) with scale-invariant feathering; holds hats rigid in cranial meshes.
+    headwear: Vec<f32>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -146,11 +186,21 @@ impl SemanticWarpGuard {
         let mut p_clothes = vec![0.0f32; pn];
         let mut p_organs = vec![0.0f32; pn];
         let mut p_eyes = vec![0.0f32; pn];
+        let mut p_eyes_area = vec![0.0f32; pn];
+        let mut p_brows = vec![0.0f32; pn];
+        let mut p_glasses = vec![0.0f32; pn];
         let mut p_teeth = vec![0.0f32; pn];
         let mut p_feat = vec![0.0f32; pn];
+        let mut p_all_face = vec![0.0f32; pn];
+        let mut p_face_core = vec![0.0f32; pn];
         let mut p_person = vec![0.0f32; pn];
         let mut p_bg = vec![0.0f32; pn];
         let inv255 = 1.0 / 255.0;
+        let p_hat: Option<Vec<f32>> = analysis
+            .hat_mask
+            .as_deref()
+            .filter(|m| m.len() == pn)
+            .map(|m| m.iter().map(|&v| v as f32 * inv255).collect());
 
         for idx in 0..pn {
             let base = idx * BANK_STRIDE;
@@ -161,32 +211,52 @@ impl SemanticWarpGuard {
             let mut clothes = 0u8;
             let mut organs = 0u8;
             let mut eyes_only = 0u8;
+            let mut eyes_area = 0u8;
+            let mut brows_only = 0u8;
+            let mut glasses_only = 0u8;
             let mut teeth_only = 0u8;
             let mut face_feat = 0u8;
+            let mut all_face = 0u8;
             let mut person = 0u8;
             let mut bg_min = 255u8;
             for &slot in &slots {
                 let s = base + slot * LOCAL_TONE_SEMANTICS;
-                face_skin = face_skin.max(bank[s + SEM_FACE_SKIN]);
+                let s_face_skin = bank[s + SEM_FACE_SKIN];
+                let s_brows = bank[s + SEM_BROWS];
+                let s_eyes = bank[s + SEM_EYES];
+                let s_eye_white = bank[s + SEM_EYE_WHITE];
+                let s_iris = bank[s + SEM_IRIS];
+                let s_lips = bank[s + SEM_LIPS];
+                let s_oral = bank[s + SEM_ORAL_CAVITY];
+                let s_teeth = bank[s + SEM_TEETH];
+                let s_all_face = bank[s + SEM_ALL_FACE];
+
+                face_skin = face_skin.max(s_face_skin);
                 neck_skin = neck_skin.max(bank[s + SEM_NECK_SKIN]);
                 body_skin = body_skin.max(bank[s + SEM_BODY_SKIN]);
                 hair = hair.max(bank[s + SEM_HAIR]);
                 clothes = clothes.max(bank[s + SEM_CLOTHES]);
-                eyes_only = eyes_only
-                    .max(bank[s + SEM_EYES])
-                    .max(bank[s + SEM_EYE_WHITE])
-                    .max(bank[s + SEM_IRIS]);
-                teeth_only = teeth_only
-                    .max(bank[s + SEM_TEETH])
-                    .max(bank[s + SEM_ORAL_CAVITY]);
-                organs = organs
-                    .max(bank[s + SEM_BROWS])
-                    .max(bank[s + SEM_EYES])
-                    .max(bank[s + SEM_LIPS])
-                    .max(bank[s + SEM_TEETH]);
+                eyes_only = eyes_only.max(s_eyes).max(s_eye_white).max(s_iris);
+                let slot_eye_sum = (s_eyes as u16).max(s_eye_white as u16 + s_iris as u16);
+                eyes_area = eyes_area.max(slot_eye_sum.min(255) as u8);
+                brows_only = brows_only.max(s_brows);
+                // `AllFace` partitions exactly into FaceSkin + Brows + Eyes + Lips + OralCavity
+                // + Teeth + EyeGlasses; subtracting the 6 non-eyewear planes per slot recovers
+                // exact eyewear coverage without breaking the 4x17 bank ABI or cached analyses.
+                let non_glass = s_face_skin as u16
+                    + s_brows as u16
+                    + slot_eye_sum
+                    + s_lips as u16
+                    + s_oral as u16
+                    + s_teeth as u16;
+                let slot_glasses = (s_all_face as u16).saturating_sub(non_glass).min(255) as u8;
+                glasses_only = glasses_only.max(slot_glasses);
+                teeth_only = teeth_only.max(s_teeth).max(s_oral);
+                organs = organs.max(s_brows).max(s_eyes).max(s_lips).max(s_teeth);
                 for &ch in &SEM_FACE_FEATURES {
                     face_feat = face_feat.max(bank[s + ch]);
                 }
+                all_face = all_face.max(s_all_face);
                 person = person.max(bank[s + SEM_WHOLE_PERSON]);
                 bg_min = bg_min.min(bank[s + SEM_BACKGROUND]);
             }
@@ -197,16 +267,27 @@ impl SemanticWarpGuard {
             p_clothes[idx] = clothes as f32 * inv255;
             p_organs[idx] = organs as f32 * inv255;
             p_eyes[idx] = eyes_only as f32 * inv255;
+            p_eyes_area[idx] = eyes_area as f32 * inv255;
+            p_brows[idx] = brows_only as f32 * inv255;
+            p_glasses[idx] = glasses_only as f32 * inv255;
             p_teeth[idx] = teeth_only as f32 * inv255;
             p_feat[idx] = face_feat as f32 * inv255;
+            p_all_face[idx] = all_face as f32 * inv255;
+            p_face_core[idx] = p_face[idx].max(p_feat[idx]).max(p_all_face[idx]);
             p_person[idx] = person as f32 * inv255;
             p_bg[idx] = bg_min as f32 * inv255;
         }
 
         let n = field_w * field_h;
         let mut skin_map = vec![0.0f32; n];
-        let mut face_core_map = vec![0.0f32; n];
-        let mut hair_map = vec![0.0f32; n];
+        let face_core_map = resample_area_or_bilerp(&p_face_core, pw, ph, field_w, field_h);
+        let hair_map = resample_area_or_bilerp(&p_hair, pw, ph, field_w, field_h);
+        let eyes_raw = resample_area_or_bilerp(&p_eyes_area, pw, ph, field_w, field_h);
+        let brows_map = resample_area_or_bilerp(&p_brows, pw, ph, field_w, field_h);
+        let glasses_map = resample_area_or_bilerp(&p_glasses, pw, ph, field_w, field_h);
+        let hat_map = p_hat
+            .as_deref()
+            .map_or_else(|| vec![0.0f32; n], |m| resample_area_or_bilerp(m, pw, ph, field_w, field_h));
         let mut solid_guard_map = vec![0.0f32; n];
         let mut clothes_map = vec![0.0f32; n];
         let mut bg_map = vec![0.0f32; n];
@@ -214,6 +295,7 @@ impl SemanticWarpGuard {
         let mut eye_lock = vec![0.0f32; n];
         let mut teeth_lock = vec![0.0f32; n];
         let mut person_allow = vec![0.0f32; n];
+        let mut person_fg = vec![0.0f32; n];
 
         let sx_scale = pw as f32 / field_w as f32;
         let sy_scale = ph as f32 / field_h as f32;
@@ -240,9 +322,7 @@ impl SemanticWarpGuard {
                 let face_f = bilerp(&p_face);
                 let neck_f = bilerp(&p_neck);
                 let body_f = bilerp(&p_body);
-                let hair_f = bilerp(&p_hair);
                 let clothes_f = bilerp(&p_clothes);
-                let feat_f = bilerp(&p_feat);
                 let bg_f = bilerp(&p_bg);
                 let idx = fy * field_w + fx;
                 // `FaceParser` writes neck coverage into `SEM_NECK_SKIN`, whereas `body_parsing_v5`
@@ -255,8 +335,6 @@ impl SemanticWarpGuard {
                 skin_map[idx] = face_f.max(neck_f * 0.90).clamp(0.0, 1.0);
                 face_skin_map[idx] = face_f;
                 neck_map[idx] = neck_f;
-                face_core_map[idx] = face_f.max(feat_f);
-                hair_map[idx] = hair_f;
                 solid_guard_map[idx] = non_neck_body_f * 0.95;
                 clothes_map[idx] = clothes_f;
                 bg_map[idx] = bg_f.max(clothes_f * 0.90).max(non_neck_body_f * 0.85);
@@ -264,7 +342,9 @@ impl SemanticWarpGuard {
                 organ_lock[idx] = bilerp(&p_organs);
                 eye_lock[idx] = bilerp(&p_eyes);
                 teeth_lock[idx] = bilerp(&p_teeth);
-                person_allow[idx] = bilerp(&p_person).max(face_f).max(neck_f);
+                let person_f = bilerp(&p_person);
+                person_fg[idx] = person_f.max(face_f);
+                person_allow[idx] = person_fg[idx].max(neck_f);
             }
         }
 
@@ -279,6 +359,7 @@ impl SemanticWarpGuard {
         let src_w_safe = (analysis.source_width as f32).max(1.0);
         let fscale_from_src = field_w as f32 / src_w_safe;
         let mut face_bw_sum = 0.0f32;
+        let mut face_bw_min = f32::INFINITY;
         let mut face_bw_cnt = 0usize;
         for (idx, f) in analysis.context.faces.iter().enumerate() {
             if active_face.is_some_and(|sel| sel != idx) {
@@ -287,6 +368,7 @@ impl SemanticWarpGuard {
             let w_f = (f.bbox[2] - f.bbox[0]).max(0.0) * fscale_from_src;
             if w_f > 4.0 {
                 face_bw_sum += w_f;
+                face_bw_min = face_bw_min.min(w_f);
                 face_bw_cnt += 1;
             }
         }
@@ -294,6 +376,11 @@ impl SemanticWarpGuard {
             (face_bw_sum / face_bw_cnt as f32).clamp(max_dim * 0.14, max_dim * 0.85)
         } else {
             max_dim * 0.45
+        };
+        let slim_ref_px = if face_bw_cnt > 0 {
+            face_bw_min
+        } else {
+            max_dim * 0.25
         };
 
         let skin_r = ((face_ref_px * 0.045)
@@ -325,11 +412,13 @@ impl SemanticWarpGuard {
         box_blur_f32(&mut clothes_soft, field_w, field_h, clothes_r);
 
         let mut hair_smooth = hair_map.clone();
-        let hair_r = ((max_dim * 0.005).round() as usize).clamp(1, 4);
-        box_blur_f32(&mut hair_smooth, field_w, field_h, hair_r);
+        gaussian_blur_f32(&mut hair_smooth, field_w, field_h, max_dim * 0.006);
 
         let bg_r = ((max_dim * 0.007).round() as usize).clamp(1, 5);
         box_blur_f32(&mut bg_smooth, field_w, field_h, bg_r);
+
+        let mut headwear = hat_map;
+        gaussian_blur_f32(&mut headwear, field_w, field_h, max_dim * 0.006);
 
         let mut contour_allow = vec![0.0f32; n];
         for i in 0..n {
@@ -409,6 +498,14 @@ impl SemanticWarpGuard {
             }
         }
 
+        // Crisp 1px-feathered organ lock for face slimming so small/medium faces never lose jaw
+        // amplitude while eyes, brows, lips and teeth remain pinned.
+        let mut organ_slim = organ_lock.clone();
+        box_blur_f32(&mut organ_slim, field_w, field_h, 1);
+        for i in 0..n {
+            organ_slim[i] = organ_lock[i].max(organ_slim[i]).clamp(0.0, 1.0);
+        }
+
         // Soft feather on organ lock so eyes/brows/lips/teeth stay 100% locked with zero hard crease.
         let org_r = ((max_dim * 0.008).round() as usize).clamp(2, 7);
         let mut org_blur = organ_lock.clone();
@@ -418,13 +515,62 @@ impl SemanticWarpGuard {
             organ_lock[i] = organ_lock[i].max(org_blur[i] * 1.35).clamp(0.0, 1.0);
         }
 
-        // Compute forehead/face-core lock and head-only (face + hair) allow map
-        // for semantically guarded hairline arch & cranial crown dome sculpting.
-        let fcore_r = ((max_dim * 0.007).round() as usize).clamp(1, 5);
-        let mut face_core_lock = face_core_map.clone();
-        box_blur_f32(&mut face_core_lock, field_w, field_h, fcore_r);
+        // Face-slimming allow: cheek-hugging hair and neck follow the jaw smoothly while pure
+        // background outside the foreground silhouette, real hand occluders and inner organs are
+        // damped without hard cliffs or small-face jaw shrinkage.
+        let mut hand_keep = vec![1.0f32; n];
+        let mut fg_bin = vec![0.0f32; n];
         for i in 0..n {
-            face_core_lock[i] = face_core_map[i].max(face_core_lock[i] * 1.15).clamp(0.0, 1.0);
+            hand_keep[i] =
+                (1.0 - 0.96 * smoothstep(0.14, 0.68, solid_blur[i]) * (1.0 - face_core_map[i]))
+                    .clamp(0.0, 1.0);
+            let fg_any = person_fg[i].max(face_core_map[i]).max(neck_map[i]).max(hair_map[i]);
+            fg_bin[i] = smoothstep(0.15, 0.55, fg_any);
+        }
+        let hand_r = ((max_dim * 0.004).round() as usize).clamp(1, 4);
+        box_blur_f32(&mut hand_keep, field_w, field_h, hand_r);
+        box_blur_f32(&mut hand_keep, field_w, field_h, hand_r);
+
+        // Scale the silhouette halo proportionally to the smallest face width (without the large
+        // `face_ref_px` floor) so small faces keep razor-straight nearby background while large
+        // bare-jaw close-ups transition smoothly to 0 in pure background without folding.
+        let bg_dil_r = if slim_ref_px >= 90.0 {
+            2
+        } else if slim_ref_px >= 40.0 {
+            1
+        } else {
+            0
+        };
+        let bg_blur_r = if slim_ref_px >= 90.0 {
+            3
+        } else if slim_ref_px >= 75.0 {
+            2
+        } else {
+            1
+        };
+        let mut face_slim_bg_keep = dilate_max_f32(&fg_bin, field_w, field_h, bg_dil_r);
+        box_blur_f32(&mut face_slim_bg_keep, field_w, field_h, bg_blur_r);
+        box_blur_f32(&mut face_slim_bg_keep, field_w, field_h, bg_blur_r);
+
+        let mut face_slim_allow = vec![0.0f32; n];
+        for i in 0..n {
+            face_slim_allow[i] =
+                (hand_keep[i] * (1.0 - organ_slim[i]) * face_slim_bg_keep[i]).clamp(0.0, 1.0);
+        }
+
+        // Compute C1-smooth forehead/face-core lock (including ears and eyeglasses via `AllFace`)
+        // with continuous resolution-proportional Gaussian blur so preview drag grids (192px) and
+        // full-quality dense fields (768px) stay tightly aligned with zero ear-edge shear cliffs.
+        let fcore_ref_px = if face_bw_cnt > 0 {
+            face_bw_sum / face_bw_cnt as f32
+        } else {
+            max_dim * 0.25
+        };
+        let fcore_sigma = (fcore_ref_px * 0.056).clamp(max_dim * 0.003, max_dim * 0.028);
+        let mut face_core_lock = face_core_map.clone();
+        gaussian_blur_f32(&mut face_core_lock, field_w, field_h, fcore_sigma);
+        for v in &mut face_core_lock {
+            *v = ((*v - 0.01) / 0.28).clamp(0.0, 1.0);
         }
 
         let mut head_allow = vec![0.0f32; n];
@@ -456,6 +602,39 @@ impl SemanticWarpGuard {
         for i in 0..n {
             eye_lock[i] = eye_lock[i].max(eye_blur[i] * 1.55).clamp(0.0, 1.0);
         }
+
+        // Resolution-proportional feathered eyewear lock (`> 20/255` core + smooth Gaussian halo)
+        // so eyeglasses rims and lenses stay rigid across both interactive drag and full-res fields.
+        let mut has_glasses = false;
+        let mut glasses_bin = vec![0.0f32; n];
+        for i in 0..n {
+            if glasses_map[i] > GLASSES_BIN_THRESH {
+                glasses_bin[i] = 1.0;
+                has_glasses = true;
+            }
+        }
+        let glasses_lock = if has_glasses {
+            let mut glass_blur = glasses_bin.clone();
+            gaussian_blur_f32(&mut glass_blur, field_w, field_h, max_dim * 0.0075);
+            let mut lock = vec![0.0f32; n];
+            for i in 0..n {
+                lock[i] = (glasses_bin[i] * 0.98).max(glass_blur[i] * 1.20).clamp(0.0, 1.0);
+            }
+            lock
+        } else {
+            Vec::new()
+        };
+
+        // Lightly dilated and feathered eyebrow lock so eye-symmetry ops never drag brow arches.
+        let brow_dil_r = ((max_dim * 0.0026).round() as usize).clamp(1, 3);
+        let mut brow_lock = dilate_max_f32(&brows_map, field_w, field_h, brow_dil_r);
+        let brow_blur_r = ((max_dim * 0.0026).round() as usize).clamp(1, 3);
+        box_blur_f32(&mut brow_lock, field_w, field_h, brow_blur_r);
+
+        let bg_lock: Vec<f32> = bg_smooth
+            .iter()
+            .map(|&v| 0.85 * smoothstep(0.35, 0.85, v))
+            .collect();
 
         // Strict dilated occlusion map for hands/fingers (`solid_occ`) and smooth
         // unobstructed cheek-zone confidence mask (`cheek_zone_allow`) for neural detail residual.
@@ -506,6 +685,8 @@ impl SemanticWarpGuard {
             w: field_w,
             h: field_h,
             contour_allow,
+            face_slim_allow,
+            person_fg,
             small_face_allow,
             organ_lock,
             hair_map: hair_smooth,
@@ -513,9 +694,16 @@ impl SemanticWarpGuard {
             head_allow,
             teeth_lock,
             eye_lock,
+            eyes_raw,
+            has_glasses,
+            glasses_bin,
+            glasses_lock,
+            brow_lock,
+            bg_lock,
             face_skin_map,
             solid_occ,
             cheek_zone_allow,
+            headwear,
         })
     }
 
@@ -540,6 +728,16 @@ impl SemanticWarpGuard {
     }
 
     #[inline]
+    pub(in crate::warp) fn face_slim_at(&self, fx: f32, fy: f32) -> f32 {
+        Self::sample_chan(&self.face_slim_allow, self.w, self.h, fx, fy)
+    }
+
+    #[inline]
+    pub(in crate::warp) fn face_fg_at(&self, fx: f32, fy: f32) -> f32 {
+        Self::sample_chan(&self.person_fg, self.w, self.h, fx, fy)
+    }
+
+    #[inline]
     pub(in crate::warp) fn small_face_at(&self, fx: f32, fy: f32) -> f32 {
         Self::sample_chan(&self.small_face_allow, self.w, self.h, fx, fy)
     }
@@ -557,6 +755,204 @@ impl SemanticWarpGuard {
     #[inline]
     pub(super) fn eye_lock_at(&self, fx: f32, fy: f32) -> f32 {
         Self::sample_chan(&self.eye_lock, self.w, self.h, fx, fy)
+    }
+
+    #[inline]
+    pub(super) fn glasses_lock_at(&self, fx: f32, fy: f32) -> f32 {
+        if !self.has_glasses {
+            return 0.0;
+        }
+        Self::sample_chan(&self.glasses_lock, self.w, self.h, fx, fy)
+    }
+
+    #[inline]
+    pub(super) fn brow_lock_at(&self, fx: f32, fy: f32) -> f32 {
+        Self::sample_chan(&self.brow_lock, self.w, self.h, fx, fy)
+    }
+
+    #[inline]
+    pub(super) fn bg_lock_at(&self, fx: f32, fy: f32) -> f32 {
+        Self::sample_chan(&self.bg_lock, self.w, self.h, fx, fy)
+    }
+
+    /// Compute canonical 768x768 left/right eye semantic coverage sums (for wink/occlusion/FP gating)
+    /// and per-eye eyewear ROI overlap for one face.
+    pub(in crate::warp) fn eye_symmetry_stats(
+        &self,
+        face: &Face,
+        sw: f32,
+        sh: f32,
+    ) -> Option<EyeSymSemanticStats> {
+        if sw < 2.0 || sh < 2.0 || self.w == 0 || self.h == 0 {
+            return None;
+        }
+        let fscale_x = self.w as f32 / sw;
+        let fscale_y = self.h as f32 / sh;
+        let cell_src_area = (sw / self.w as f32) * (sh / self.h as f32);
+
+        let lm194 = face
+            .landmarks_194
+            .as_deref()
+            .filter(|pts| pts.len() == 194 && pts.iter().flatten().all(|v| v.is_finite()));
+
+        let (s768, sum_l_raw, sum_r_raw, eye_l_c, eye_r_c) = if let Some(p194) = lm194 {
+            let d = (p194[125][0] - p194[54][0]).hypot(p194[125][1] - p194[54][1]);
+            if !d.is_finite() || d < 1.0 {
+                return None;
+            }
+            let s768 = (12.0 / 19.0) * (768.0 / d);
+            let poly_l: [[f32; 2]; 15] = std::array::from_fn(|i| {
+                let p = p194[HALF_FACE_POLY_L[i]];
+                [(p[0] + 0.5) * fscale_x - 0.5, (p[1] + 0.5) * fscale_y - 0.5]
+            });
+            let poly_r: [[f32; 2]; 15] = std::array::from_fn(|i| {
+                let p = p194[HALF_FACE_POLY_R[i]];
+                [(p[0] + 0.5) * fscale_x - 0.5, (p[1] + 0.5) * fscale_y - 0.5]
+            });
+            let sum_l = self.integrate_poly(&self.eyes_raw, &poly_l);
+            let sum_r = self.integrate_poly(&self.eyes_raw, &poly_r);
+            (s768, sum_l, sum_r, p194[26], p194[44])
+        } else {
+            if face.landmarks.len() != 106 {
+                return None;
+            }
+            let lm = &face.landmarks;
+            let d = (lm[0][0] - lm[72][0]).hypot(lm[0][1] - lm[72][1]);
+            if !d.is_finite() || d < 1.0 {
+                return None;
+            }
+            let s768 = (12.0 / 19.0) * (768.0 / d);
+            let le = lm[38];
+            let re = lm[88];
+            let iod = (re[0] - le[0]).hypot(re[1] - le[1]).max(2.0);
+            let ex = [(re[0] - le[0]) / iod, (re[1] - le[1]) / iod];
+            let mid = [0.5 * (le[0] + re[0]), 0.5 * (le[1] + re[1])];
+            let rad = 0.48 * iod;
+            let sum_l = self.integrate_eye_disk(&self.eyes_raw, le, rad, mid, ex, -1.0, sw, sh);
+            let sum_r = self.integrate_eye_disk(&self.eyes_raw, re, rad, mid, ex, 1.0, sw, sh);
+            (s768, sum_l, sum_r, le, re)
+        };
+
+        let scale_to_768 = 255.0 * cell_src_area * s768 * s768;
+        let sum_l_768 = sum_l_raw * scale_to_768;
+        let sum_r_768 = sum_r_raw * scale_to_768;
+
+        let glass_overlap = if self.has_glasses {
+            let half_roi_src = 175.0 / s768;
+            let cov_l = self.roi_glasses_fraction(eye_l_c, half_roi_src, fscale_x, fscale_y);
+            let cov_r = self.roi_glasses_fraction(eye_r_c, half_roi_src, fscale_x, fscale_y);
+            cov_l.max(cov_r) > GLASSES_OVERLAP_THRESH
+        } else {
+            false
+        };
+
+        Some(EyeSymSemanticStats {
+            sum_l_768,
+            sum_r_768,
+            glass_overlap,
+        })
+    }
+
+    fn integrate_poly(&self, buf: &[f32], poly: &[[f32; 2]]) -> f32 {
+        let (mut min_x, mut max_x) = (f32::INFINITY, f32::NEG_INFINITY);
+        let (mut min_y, mut max_y) = (f32::INFINITY, f32::NEG_INFINITY);
+        for &[px, py] in poly {
+            min_x = min_x.min(px);
+            max_x = max_x.max(px);
+            min_y = min_y.min(py);
+            max_y = max_y.max(py);
+        }
+        let x0 = (min_x.floor() as isize).clamp(0, self.w as isize - 1) as usize;
+        let x1 = (max_x.ceil() as isize).clamp(0, self.w as isize - 1) as usize;
+        let y0 = (min_y.floor() as isize).clamp(0, self.h as isize - 1) as usize;
+        let y1 = (max_y.ceil() as isize).clamp(0, self.h as isize - 1) as usize;
+        let mut acc = 0.0f64;
+        for y in y0..=y1 {
+            let fy = y as f32;
+            let row = y * self.w;
+            for x in x0..=x1 {
+                if point_in_poly(x as f32, fy, poly) {
+                    acc += buf[row + x] as f64;
+                }
+            }
+        }
+        acc as f32
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn integrate_eye_disk(
+        &self,
+        buf: &[f32],
+        center: [f32; 2],
+        rad_src: f32,
+        mid: [f32; 2],
+        ex: [f32; 2],
+        side_sign: f32,
+        sw: f32,
+        sh: f32,
+    ) -> f32 {
+        let fscale_x = self.w as f32 / sw;
+        let fscale_y = self.h as f32 / sh;
+        let x0 = (((center[0] - rad_src) * fscale_x).floor() as isize).clamp(0, self.w as isize - 1)
+            as usize;
+        let x1 = (((center[0] + rad_src) * fscale_x).ceil() as isize).clamp(0, self.w as isize - 1)
+            as usize;
+        let y0 = (((center[1] - rad_src) * fscale_y).floor() as isize).clamp(0, self.h as isize - 1)
+            as usize;
+        let y1 = (((center[1] + rad_src) * fscale_y).ceil() as isize).clamp(0, self.h as isize - 1)
+            as usize;
+        let r2 = rad_src * rad_src;
+        let step_x = sw / self.w as f32;
+        let step_y = sh / self.h as f32;
+        let mut acc = 0.0f64;
+        for y in y0..=y1 {
+            let sy = (y as f32 + 0.5) * step_y - 0.5;
+            let dy = sy - center[1];
+            let row = y * self.w;
+            for x in x0..=x1 {
+                let sx = (x as f32 + 0.5) * step_x - 0.5;
+                let dx = sx - center[0];
+                if dx * dx + dy * dy <= r2 {
+                    let proj = (sx - mid[0]) * ex[0] + (sy - mid[1]) * ex[1];
+                    if proj * side_sign >= 0.0 {
+                        acc += buf[row + x] as f64;
+                    }
+                }
+            }
+        }
+        acc as f32
+    }
+
+    fn roi_glasses_fraction(
+        &self,
+        center_src: [f32; 2],
+        half_roi_src: f32,
+        fscale_x: f32,
+        fscale_y: f32,
+    ) -> f32 {
+        let x0 = (((center_src[0] - half_roi_src) * fscale_x).floor() as isize)
+            .clamp(0, self.w as isize - 1) as usize;
+        let x1 = (((center_src[0] + half_roi_src) * fscale_x).ceil() as isize)
+            .clamp(0, self.w as isize - 1) as usize;
+        let y0 = (((center_src[1] - half_roi_src) * fscale_y).floor() as isize)
+            .clamp(0, self.h as isize - 1) as usize;
+        let y1 = (((center_src[1] + half_roi_src) * fscale_y).ceil() as isize)
+            .clamp(0, self.h as isize - 1) as usize;
+        if x1 < x0 || y1 < y0 {
+            return 0.0;
+        }
+        let mut hits = 0usize;
+        let mut total = 0usize;
+        for y in y0..=y1 {
+            let row = y * self.w;
+            for x in x0..=x1 {
+                total += 1;
+                if self.glasses_bin[row + x] > 0.5 {
+                    hits += 1;
+                }
+            }
+        }
+        hits as f32 / total.max(1) as f32
     }
 
     #[inline]
@@ -585,7 +981,160 @@ impl SemanticWarpGuard {
     }
 
     #[inline]
+    pub(super) fn headwear_at(&self, fx: f32, fy: f32) -> f32 {
+        Self::sample_chan(&self.headwear, self.w, self.h, fx, fy)
+    }
+
+    #[inline]
     pub(super) fn cheek_zone_at(&self, fx: f32, fy: f32) -> f32 {
         Self::sample_chan(&self.cheek_zone_allow, self.w, self.h, fx, fy)
     }
+}
+
+/// Anti-aliased box-area resampling when downsampling (`sw > dw` or `sh > dh`) via a 2D
+/// summed-area table, falling back to bilinear interpolation when upsampling.
+/// Eliminates Nyquist aliasing on thin hats, eyeglasses, and narrow hair strands across
+/// interactive drag (192px) and full-quality (768px) dense warp lattices.
+fn resample_area_or_bilerp(src: &[f32], sw: usize, sh: usize, dw: usize, dh: usize) -> Vec<f32> {
+    let mut out = vec![0.0f32; dw * dh];
+    if sw == 0 || sh == 0 || dw == 0 || dh == 0 {
+        return out;
+    }
+    if sw > dw || sh > dh {
+        let sat_w = sw + 1;
+        let mut sat = vec![0.0f64; sat_w * (sh + 1)];
+        for y in 0..sh {
+            let mut row_acc = 0.0f64;
+            let src_row = &src[y * sw..(y + 1) * sw];
+            let prev_off = y * sat_w;
+            let cur_off = (y + 1) * sat_w;
+            for x in 0..sw {
+                row_acc += src_row[x] as f64;
+                sat[cur_off + x + 1] = sat[prev_off + x + 1] + row_acc;
+            }
+        }
+        let sx = sw as f64 / dw as f64;
+        let sy = sh as f64 / dh as f64;
+        for fy in 0..dh {
+            let y0 = ((fy as f64 * sy).floor() as usize).min(sh - 1);
+            let y1 = (((fy + 1) as f64 * sy).ceil() as usize).clamp(y0 + 1, sh);
+            let r0 = y0 * sat_w;
+            let r1 = y1 * sat_w;
+            let out_row = &mut out[fy * dw..(fy + 1) * dw];
+            for fx in 0..dw {
+                let x0 = ((fx as f64 * sx).floor() as usize).min(sw - 1);
+                let x1 = (((fx + 1) as f64 * sx).ceil() as usize).clamp(x0 + 1, sw);
+                let area = ((x1 - x0) * (y1 - y0)) as f64;
+                let sum = sat[r1 + x1] - sat[r0 + x1] - sat[r1 + x0] + sat[r0 + x0];
+                out_row[fx] = (sum / area) as f32;
+            }
+        }
+        return out;
+    }
+    let sx = sw as f32 / dw as f32;
+    let sy = sh as f32 / dh as f32;
+    for fy in 0..dh {
+        let py_f = ((fy as f32 + 0.5) * sy - 0.5).clamp(0.0, (sh - 1) as f32);
+        let y0 = py_f.floor() as usize;
+        let y1 = (y0 + 1).min(sh - 1);
+        let ty = py_f - y0 as f32;
+        let row0 = y0 * sw;
+        let row1 = y1 * sw;
+        let out_row = &mut out[fy * dw..(fy + 1) * dw];
+        for fx in 0..dw {
+            let px_f = ((fx as f32 + 0.5) * sx - 0.5).clamp(0.0, (sw - 1) as f32);
+            let x0 = px_f.floor() as usize;
+            let x1 = (x0 + 1).min(sw - 1);
+            let tx = px_f - x0 as f32;
+            let top = src[row0 + x0] + (src[row0 + x1] - src[row0 + x0]) * tx;
+            let bot = src[row1 + x0] + (src[row1 + x1] - src[row1 + x0]) * tx;
+            out_row[fx] = top + (bot - top) * ty;
+        }
+    }
+    out
+}
+
+/// Separable continuous-sigma Gaussian blur with clamped edge replication.
+/// Unlike integer-radius box blurs, continuous `sigma` scales proportionally across
+/// interactive drag-preview (192px) and full-quality (768px) dense warp lattices.
+fn gaussian_blur_f32(buf: &mut [f32], w: usize, h: usize, sigma: f32) {
+    if sigma <= 0.1 || w < 2 || h < 2 {
+        return;
+    }
+    let radius = ((2.5 * sigma).ceil() as usize).max(1);
+    let inv_2s2 = 0.5 / (sigma * sigma);
+    let mut half_k = Vec::with_capacity(radius + 1);
+    let mut weight_sum = 1.0f32;
+    half_k.push(1.0f32);
+    for i in 1..=radius {
+        let w_i = (-(i as f32 * i as f32) * inv_2s2).exp();
+        half_k.push(w_i);
+        weight_sum += 2.0 * w_i;
+    }
+    let inv_sum = 1.0 / weight_sum;
+    for k in &mut half_k {
+        *k *= inv_sum;
+    }
+
+    use rayon::prelude::*;
+    let mut tmp = vec![0.0f32; w * h];
+    let src_ref: &[f32] = buf;
+    let k_ref: &[f32] = &half_k;
+    let w_max = w - 1;
+    let h_max = h - 1;
+
+    // Horizontal pass
+    tmp.par_chunks_exact_mut(w).enumerate().for_each(|(y, out_row)| {
+        let row = &src_ref[y * w..(y + 1) * w];
+        let k0 = k_ref[0];
+        for x in 0..w {
+            let mut acc = row[x] * k0;
+            for d in 1..=radius {
+                let xl = x.saturating_sub(d);
+                let xr = (x + d).min(w_max);
+                acc += (row[xl] + row[xr]) * k_ref[d];
+            }
+            out_row[x] = acc;
+        }
+    });
+
+    // Vertical pass (cache-friendly row-major accumulation)
+    let tmp_ref: &[f32] = &tmp;
+    buf.par_chunks_exact_mut(w).enumerate().for_each(|(y, out_row)| {
+        let k0 = k_ref[0];
+        let center = &tmp_ref[y * w..(y + 1) * w];
+        for x in 0..w {
+            out_row[x] = center[x] * k0;
+        }
+        for d in 1..=radius {
+            let kd = k_ref[d];
+            let yt = y.saturating_sub(d);
+            let yb = (y + d).min(h_max);
+            let top = &tmp_ref[yt * w..(yt + 1) * w];
+            let bot = &tmp_ref[yb * w..(yb + 1) * w];
+            for x in 0..w {
+                out_row[x] += (top[x] + bot[x]) * kd;
+            }
+        }
+    });
+}
+
+#[inline]
+fn point_in_poly(px: f32, py: f32, poly: &[[f32; 2]]) -> bool {
+    let n = poly.len();
+    let mut inside = false;
+    let mut j = n - 1;
+    for i in 0..n {
+        let [xi, yi] = poly[i];
+        let [xj, yj] = poly[j];
+        let crosses = (yi > py) != (yj > py);
+        if crosses {
+            let denom = yj - yi;
+            if denom.abs() > 1e-8 && px < (xj - xi) * (py - yi) / denom + xi {
+                inside = !inside;
+            }
+        }
+        j = i;
+    }
+    inside
 }

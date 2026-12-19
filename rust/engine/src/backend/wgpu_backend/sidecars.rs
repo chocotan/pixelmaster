@@ -32,6 +32,30 @@ impl WgpuBackend {
             .context("face HLF masks require active source")?;
         self.engine.set_face_hlf_data(w, h, rgba, regions)
     }
+    pub fn set_eye_highlight_bank(
+        &self,
+        bank: Option<&pm_render_contract::eye_highlight::EyeHighlightBank>,
+    ) -> Result<()> {
+        let state = self.state()?;
+        state
+            .source
+            .context("eye highlight masks require active source")?;
+        self.engine.set_eye_highlight_bank(bank)
+    }
+    pub fn set_hlf_data(
+        &self,
+        w: u32,
+        h: u32,
+        rgba: &[u8],
+        regions: &[pm_render_contract::semantics::FaceHlfRegion],
+        body_planned: bool,
+    ) -> Result<()> {
+        let state = self.state()?;
+        state
+            .source
+            .context("HLF masks require active source")?;
+        self.engine.set_hlf_data(w, h, rgba, regions, body_planned)
+    }
     pub(super) fn publish_local_mask(
         &self,
         w: u32,

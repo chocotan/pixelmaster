@@ -1,10 +1,11 @@
-//! Shared byte DAG for HLF: per-face local ROI Joint-RGB path for Face, full-frame path for Body/legacy.
+//! Shared byte DAG for HLF: per-person local ROI Joint-RGB path for Face and Body, full-frame path for legacy sidecars.
 use super::{CompositionPlan, TextureRef};
 use super::super::{
     blur::FrequencyUniform,
     hlf_math::{self, FaceHlfPlan, PlannedFaceHlfRegion, Preset},
 };
 use anyhow::{ensure, Result};
+use pm_render_contract::semantics::HlfRegionKind;
 
 pub const ENTRIES: &[&str] = &[
     "resize_byte",
@@ -39,12 +40,14 @@ fn resize(plan: &mut CompositionPlan, source: usize, size: [u32; 2], mut u: Freq
     stage(plan, "resize_byte", vec![(0, Image(source)), (8, Write(output))], u, false, size.map(|v| v.div_ceil(8)), bytemuck::cast_slice(&axes).to_vec());
     output
 }
-fn append_face_roi(
+/// One per-person HLF ROI (`kind` selects Face or Body tables, mask plane and `detailScale` rule).
+fn append_hlf_roi(
     plan: &mut CompositionPlan,
     source: usize,
     control: [f32; 4],
     region: PlannedFaceHlfRegion,
     canvas_scale: f32,
+    body_planned: bool,
 ) -> Result<usize> {
     use TextureRef::*;
     let size = plan.size;
@@ -52,7 +55,7 @@ fn append_face_roi(
     let roi_size = [rw, rh];
     let roi_groups = roi_size.map(|v| v.div_ceil(8));
     let full_groups = size.map(|v| v.div_ceil(8));
-    let r = hlf_math::resolve_for_face_roi(roi_size, region.full_roi_side, canvas_scale, control[2] / 100.);
+    let r = hlf_math::resolve_for_roi(region.preset(), roi_size, region.full_roi_side, canvas_scale, control[2] / 100.);
     ensure!(r.processing.iter().all(|v| *v > 0), "HLF face ROI resolved processing dimensions are empty");
     let work_size = hlf_math::work_size(roi_size);
     let dec_r = hlf_math::clipped_radius(r.decomposition_radius, work_size);
@@ -62,7 +65,7 @@ fn append_face_roi(
     let roi_mask = plan.image("HLF face ROI mask and state318", wgpu::TextureFormat::Rgba8Uint, roi_size);
     let extract_u = FrequencyUniform {
         size: [rw, rh, size[0], size[1]],
-        region: [region.face_id, rx, ry, 0],
+        region: [region.face_id, rx, ry, hlf_math::mask_plane(region.kind, body_planned)],
         controls: [0.; 4],
         flags: [0; 4],
     };
@@ -202,18 +205,22 @@ pub(super) fn append(plan: &mut CompositionPlan, source: usize, masks: usize) ->
     let face_active = face_control[0] > 0.;
     let body_active = body_control[0] > 0.;
 
-    if let FaceHlfPlan::PerFaceRoi { regions, canvas_scale, .. } = plan.face_hlf.clone() {
+    if let FaceHlfPlan::PerFaceRoi { regions, canvas_scale, body_planned, .. } = plan.face_hlf.clone() {
         let mut current = source;
-        let face_ran = face_active && !regions.is_empty();
-        if face_ran {
-            for region in regions {
-                current = append_face_roi(plan, current, face_control, region, canvas_scale)?;
+        let mut face_ran = false;
+        // Sequential in-place ROI chain (Face then Body on the evolving image):
+        // each ROI reads the previous result, never the pristine `source`, so Face+Body never overwrite.
+        for (kind, active, control) in [(HlfRegionKind::Face, face_active, face_control), (HlfRegionKind::Body, body_active && body_planned, body_control)] {
+            if !active { continue; }
+            for region in regions.iter().filter(|r| r.kind == kind) {
+                current = append_hlf_roi(plan, current, control, *region, canvas_scale, body_planned)?;
+                face_ran |= kind == HlfRegionKind::Face;
             }
         }
-        if !body_active {
+        if !body_active || body_planned {
             return Ok(current);
         }
-        // Feed Face-ROI output (`current`) into Body HLF so Face+Body tandem never reverts to pre-face `source`.
+        // Legacy Body (no Face+Body atlas): full-frame Body on the face-ROI output, combined once.
         let body_out = append_full_frame_preset(plan, current, masks, 1, Preset::Body, body_control)?;
         let output = plan.byte("HLF face-ROI and body combined byte");
         let u = FrequencyUniform {

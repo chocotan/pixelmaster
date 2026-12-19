@@ -82,8 +82,9 @@ pub(super) fn build(plan:&mut CompositionPlan,force_references:bool)->Result<()>
     }
     super::late::build(plan,&mut current)?;
     plan.final_byte=current;
-    let strict_alpha_exit=plan.is_face_hlf_only()
-        && matches!(&plan.face_hlf,super::super::hlf_math::FaceHlfPlan::PerFaceRoi {..});
+    // ROI composites tag every touched pixel with alpha 255; legacy Body (no atlas) never does.
+    let strict_alpha_exit=plan.is_hlf_only()
+        && matches!(&plan.face_hlf,super::super::hlf_math::FaceHlfPlan::PerFaceRoi {body_planned,..} if *body_planned || p.body_hl[0]<=0.);
     plan.compute("exit","finish",vec![(0,Original),(1,Mask),(2,Fields),(3,Image(current)),(4,Output)],5,uniform(size,[p.repair[1].max(0.),if strict_alpha_exit {1.} else {0.},0.,0.],&[]),false,groups);
     Ok(())
 }

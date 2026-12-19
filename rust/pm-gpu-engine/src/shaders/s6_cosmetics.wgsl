@@ -75,9 +75,15 @@ fn lips(rgb:vec3f,uv:vec2f)->vec3f {
 fn before_eye_red(xy:vec2i,uv:vec2f)->vec3f {
     var rgb=input_display(textureLoad(source,xy,0).rgb);
     if p.teeth.x>0.001 && (p.teeth.y>0.001 || p.teeth.z>0.001) {
-        let tooth=semantic(uv,PM_SEM_TEETH)*mask(uv,PM_FACE_MASK_PROTECTION,false);
-        rgb=apply_lut(rgb,teeth_white,tooth*p.teeth.y,p.teeth.x);
-        rgb=apply_lut(rgb,teeth_bright,tooth*p.teeth.z,p.teeth.x);
+        let raw_tooth = semantic(uv, PM_SEM_TEETH);
+        let oral_excl = semantic(uv, PM_SEM_ORAL_CAVITY);
+        let lip_excl  = semantic(uv, PM_SEM_LIPS);
+        let luma = dot(rgb, PM_REC601_LUMA);
+        let dark_oral_guard = smooth_unit((luma - 0.12) / (0.24 - 0.12));
+        let tooth = clamp(raw_tooth * (1.0 - 0.65 * lip_excl) * (1.0 - 0.80 * oral_excl * (1.0 - dark_oral_guard)), 0.0, 1.0);
+        let hl_guard = 1.0 - 0.45 * smooth_unit((luma - 0.90) / (0.99 - 0.90));
+        rgb = apply_lut(rgb, teeth_white, tooth * p.teeth.y, p.teeth.x);
+        rgb = apply_lut(rgb, teeth_bright, tooth * p.teeth.z * hl_guard, p.teeth.x);
     }
     return brighten(rgb,xy,uv);
 }

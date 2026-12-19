@@ -358,7 +358,6 @@ fn cancelled_partial_features_are_retained_but_never_advertised_as_complete() {
             StageId::Czw,
             StageId::Flw,
             StageId::Mow,
-            StageId::Cw,
             StageId::Qyg,
         ] {
             assert!(
@@ -590,7 +589,7 @@ fn cancelled_partial_features_are_retained_but_never_advertised_as_complete() {
     fn identical_analysis_install_retains_completed_content() -> Result<()> {
         let analysis=Arc::new(pm_ai::analyzer::PhotoAnalysis {
             context:Default::default(),source_width:1,source_height:1,proxy_width:1,proxy_height:1,person_count:0,
-            face_mask_rgba:None,local_tone_bank:None,retouch_patches:Vec::new(),slot_faces:[-1;4],
+            face_mask_rgba:None,local_tone_bank:None,hat_mask:None,retouch_patches:Vec::new(),slot_faces:[-1;4],
             person_previews:std::array::from_fn(|_|None),face_flows:Vec::new(),face_smooth_flows:Vec::new(),body_slim_flows:Vec::new(),
             body_shaping_materials: Vec::new(),
         });
@@ -642,6 +641,7 @@ fn cancelled_partial_features_are_retained_but_never_advertised_as_complete() {
             proxy_height: h,
             person_count: 1,
             local_tone_bank: Some(bank),
+            hat_mask: None,
             face_mask_rgba: None,
             retouch_patches: Vec::new(),
             slot_faces: [0, -1, -1, -1],
@@ -807,6 +807,7 @@ fn cancelled_partial_features_are_retained_but_never_advertised_as_complete() {
             person_count: 1,
             face_mask_rgba: None,
             local_tone_bank: Some(bank),
+            hat_mask: None,
             retouch_patches: Vec::new(),
             slot_faces: [0, -1, -1, -1],
             person_previews: std::array::from_fn(|_| None),

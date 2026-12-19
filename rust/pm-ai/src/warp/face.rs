@@ -7,6 +7,7 @@ mod eyes;
 mod mouth;
 mod nose;
 
+use crate::warp::dense::EyeSymSemanticStats;
 use crate::warp::{
     add2, dot, mul, sub, FaceFrame, LiquifyParams, WarpOp, NATIVE_MAX_OPS, NATIVE_OP_ANISO_SCALE,
     NATIVE_OP_ROTATE, NATIVE_OP_SCALE, PROTECT_EYES, PROTECT_MOUTH, PROTECT_NOSE, PROTECT_SOFT_65,
@@ -21,7 +22,14 @@ use encode::FaceMetrics;
 ///
 /// Sub-collectors are invoked in the exact canonical emission order so chunking at
 /// `NATIVE_MAX_OPS` and sequential op composition remain bit-for-bit identical.
-fn collect_native_ops(face: &Face, frame: &FaceFrame, p: &LiquifyParams) -> Vec<WarpOp> {
+fn collect_native_ops(
+    face: &Face,
+    frame: &FaceFrame,
+    p: &LiquifyParams,
+    source_width: u32,
+    source_height: u32,
+    eye_sym_stats: Option<EyeSymSemanticStats>,
+) -> Vec<WarpOp> {
     let m = FaceMetrics::new(face, frame);
     let mut ops = Vec::with_capacity(24);
 
@@ -43,7 +51,7 @@ fn collect_native_ops(face: &Face, frame: &FaceFrame, p: &LiquifyParams) -> Vec<
     mouth::collect_mouth_shift_tilt_ops(&m, p, &mut ops);
     brow::collect_brow_extended_ops(&m, p, &mut ops);
     mouth::collect_gum_reduce_ops(&m, p, &mut ops);
-    eyes::collect_eye_symmetry_ops(&m, p, &mut ops);
+    eyes::collect_eye_symmetry_ops(&m, p, source_width, source_height, eye_sym_stats, &mut ops);
     brow::collect_forehead_ops(&m, p, &mut ops);
 
     // 18. #58c 3D Face Reshape (Pitch / Yaw / Roll): handled by true 3D perspective Euler
@@ -55,26 +63,16 @@ fn collect_native_ops(face: &Face, frame: &FaceFrame, p: &LiquifyParams) -> Vec<
     ops
 }
 
-/// Build 64-row geometry sidecar blocks for inner organ / hair ops only (excluding contour pushes).
-/// Used by `warp::dense` so contour reshaping runs on the smooth canonical/neural field without
-/// double-applying legacy push circles.
-pub(crate) fn build_organ_geometry_tables(
-    face: &Face,
-    p: &LiquifyParams,
+fn encode_ops_chunks(
+    ops: &[WarpOp],
+    frame: &FaceFrame,
     source_width: u32,
     source_height: u32,
 ) -> Vec<[[f32; 4]; 64]> {
-    if !p.organ_active() || source_width == 0 || source_height == 0 {
-        return Vec::new();
-    }
-    let Some(frame) = FaceFrame::from_face(face) else {
-        return Vec::new();
-    };
-    let ops = collect_native_ops(face, &frame, p);
     if ops.is_empty() {
         return Vec::new();
     }
-    let mut tables = Vec::with_capacity((ops.len() + NATIVE_MAX_OPS - 1) / NATIVE_MAX_OPS);
+    let mut tables = Vec::with_capacity(ops.len().div_ceil(NATIVE_MAX_OPS));
     for chunk in ops.chunks(NATIVE_MAX_OPS) {
         tables.push(encode_native_ops_table(
             chunk,
@@ -85,6 +83,59 @@ pub(crate) fn build_organ_geometry_tables(
         ));
     }
     tables
+}
+
+/// Build 64-row geometry sidecar blocks for inner organ / hair ops only (excluding contour pushes),
+/// forwarding semantic eye-symmetry statistics for wink, occlusion, and eyewear gating.
+pub(crate) fn build_organ_geometry_tables_with_eye_sym(
+    face: &Face,
+    p: &LiquifyParams,
+    source_width: u32,
+    source_height: u32,
+    eye_sym_stats: Option<EyeSymSemanticStats>,
+) -> Vec<[[f32; 4]; 64]> {
+    if !p.organ_active() || source_width == 0 || source_height == 0 {
+        return Vec::new();
+    }
+    let Some(frame) = FaceFrame::from_face(face) else {
+        return Vec::new();
+    };
+    let ops = collect_native_ops(face, &frame, p, source_width, source_height, eye_sym_stats);
+    encode_ops_chunks(&ops, &frame, source_width, source_height)
+}
+
+/// Build standalone 64-row geometry sidecar blocks for `eye_sym` only (used on forward-warped
+/// post-`sym_liquify` landmarks so `sym_liquify` + `eye_sym` never double-correct).
+pub(crate) fn build_eye_symmetry_geometry_tables(
+    face: &Face,
+    p: &LiquifyParams,
+    source_width: u32,
+    source_height: u32,
+    eye_sym_stats: Option<EyeSymSemanticStats>,
+) -> Vec<[[f32; 4]; 64]> {
+    if p.eye_sym <= 0.01 || source_width == 0 || source_height == 0 {
+        return Vec::new();
+    }
+    let Some(frame) = FaceFrame::from_face(face) else {
+        return Vec::new();
+    };
+    let m = FaceMetrics::new(face, &frame);
+    let mut ops = Vec::with_capacity(6);
+    eyes::collect_eye_symmetry_ops(&m, p, source_width, source_height, eye_sym_stats, &mut ops);
+    encode_ops_chunks(&ops, &frame, source_width, source_height)
+}
+
+/// Build 64-row geometry sidecar blocks for inner organ / hair ops only (excluding contour pushes).
+/// Used by `warp::dense` so contour reshaping runs on the smooth canonical/neural field without
+/// double-applying legacy push circles.
+#[allow(dead_code)]
+pub(crate) fn build_organ_geometry_tables(
+    face: &Face,
+    p: &LiquifyParams,
+    source_width: u32,
+    source_height: u32,
+) -> Vec<[[f32; 4]; 64]> {
+    build_organ_geometry_tables_with_eye_sym(face, p, source_width, source_height, None)
 }
 
 /// Build all 64-row Halide geometry sidecar blocks for one face using Mode B
@@ -102,21 +153,8 @@ pub fn build_geometry_tables(
         return Vec::new();
     };
     let mut ops = contour_push::collect_contour_push_ops(face, &frame, p);
-    ops.extend(collect_native_ops(face, &frame, p));
-    if ops.is_empty() {
-        return Vec::new();
-    }
-    let mut tables = Vec::with_capacity((ops.len() + NATIVE_MAX_OPS - 1) / NATIVE_MAX_OPS);
-    for chunk in ops.chunks(NATIVE_MAX_OPS) {
-        tables.push(encode_native_ops_table(
-            chunk,
-            frame.ex,
-            [frame.prot_eyes, frame.prot_nose, frame.prot_mouth],
-            source_width,
-            source_height,
-        ));
-    }
-    tables
+    ops.extend(collect_native_ops(face, &frame, p, source_width, source_height, None));
+    encode_ops_chunks(&ops, &frame, source_width, source_height)
 }
 
 /// Build the primary 64-row Halide geometry sidecar block (`[f32; 4] x 64`) for one face.
@@ -140,7 +178,7 @@ pub fn build_anchors(face: &Face, p: &LiquifyParams) -> Vec<([f32; 2], [f32; 2])
         return Vec::new();
     };
     let mut ops = contour_push::collect_contour_push_ops(face, &frame, p);
-    ops.extend(collect_native_ops(face, &frame, p));
+    ops.extend(collect_native_ops(face, &frame, p, 0, 0, None));
     if ops.is_empty() {
         return Vec::new();
     }

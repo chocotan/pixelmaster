@@ -1,3 +1,6 @@
+use super::cranial_mesh_common::clamp_edge_factor;
+use super::crown_mesh::CrownMeshField;
+use super::hair_volume_mesh::HairVolumeMeshField;
 use super::{smoothstep, SemanticWarpGuard};
 use crate::warp::{FaceFrame, LiquifyParams};
 use crate::Face;
@@ -23,6 +26,8 @@ pub(super) struct CranialArchField {
     hc_t: f32,
     hv_l: f32,
     hv_r: f32,
+    frame_w: f32,
+    frame_h: f32,
     r_brow: [f32; CRANIAL_RAYS],
     r_hl: [f32; CRANIAL_RAYS],
     r_cr: [f32; CRANIAL_RAYS],
@@ -43,12 +48,12 @@ const CROWN_DOME_FACTORS: [f32; CRANIAL_RAYS] = [
     0.000,
 ];
 
-/// Lateral hair-volume profile matching Type=2006: peaks along left/right side hair and tapers to
-/// zero across the top crown center (`k=11..15`) so hair volume broadens/tightens sides cleanly.
+/// Legacy 106-point lateral hair-volume profile used only when `landmarks_194` is unavailable:
+/// peaks smoothly along temple/side hair and tapers to zero across the central crown (`k=11..15`).
 const HAIR_VOLUME_FACTORS: [f32; CRANIAL_RAYS] = [
-    0.920, 0.980, 1.000, 0.960, 0.860, 0.720, 0.560, 0.400, 0.240, 0.120, 0.040, 0.000, 0.000,
-    0.000, 0.000, 0.000, 0.040, 0.120, 0.240, 0.400, 0.560, 0.720, 0.860, 0.960, 1.000, 0.980,
-    0.920,
+    0.000, 0.120, 0.200, 0.240, 0.280, 0.300, 0.260, 0.200, 0.140, 0.080, 0.030, 0.000, 0.000,
+    0.000, 0.000, 0.000, 0.030, 0.080, 0.140, 0.200, 0.260, 0.300, 0.280, 0.240, 0.200, 0.120,
+    0.000,
 ];
 
 impl CranialArchField {
@@ -61,9 +66,23 @@ impl CranialArchField {
         sh: f32,
     ) -> Option<Self> {
         let hl_t = (p.hairline / 100.0).clamp(-1.0, 1.0);
-        let hc_t = (p.hair_crown / 100.0).clamp(-1.0, 1.0);
-        let hv_l = ((p.hair_volume + p.hair_volume_left) / 100.0).clamp(-1.0, 1.0);
-        let hv_r = ((p.hair_volume + p.hair_volume_right) / 100.0).clamp(-1.0, 1.0);
+        // Landmark-anchored crowns are owned by `CrownMeshField`; this ray-cast crown is only the
+        // legacy fallback for analyses without usable `landmarks_194` (it also folds in `hair_crown_top`).
+        let hc_t = if CrownMeshField::supports(face) {
+            0.0
+        } else {
+            ((p.hair_crown + 1.3 * p.hair_crown_top) / 100.0).clamp(-1.0, 1.0)
+        };
+        // Landmark-anchored hair volume is owned by `HairVolumeMeshField`; this ray-cast path
+        // is only the legacy fallback for analyses without usable `landmarks_194`.
+        let (hv_l, hv_r) = if HairVolumeMeshField::supports(face) {
+            (0.0, 0.0)
+        } else {
+            (
+                ((p.hair_volume + p.hair_volume_left) / 100.0).clamp(-1.0, 1.0),
+                ((p.hair_volume + p.hair_volume_right) / 100.0).clamp(-1.0, 1.0),
+            )
+        };
         if hl_t.abs() <= 1e-4 && hc_t.abs() <= 1e-4 && hv_l.abs() <= 1e-4 && hv_r.abs() <= 1e-4 {
             return None;
         }
@@ -124,7 +143,7 @@ impl CranialArchField {
                     }
                     let fx = (sx + 0.5) * fscale_x - 0.5;
                     let fy = (sy + 0.5) * fscale_y - 0.5;
-                    let fcore = g.face_core_lock_at(fx, fy);
+                    let fcore = g.face_skin_at(fx, fy);
                     let hair = g.hair_at(fx, fy);
                     if fcore > 0.35 && r < 0.95 * fh {
                         r_skin_end = r;
@@ -180,7 +199,7 @@ impl CranialArchField {
             center[0] - max_r,
             center[1] - max_r,
             center[0] + max_r,
-            center[1] + if has_vol { max_r * 1.15 } else { max_r * 0.45 },
+            center[1] + if has_vol { max_r * 0.65 } else { max_r * 0.45 },
         ];
         Some(Self {
             center,
@@ -192,6 +211,8 @@ impl CranialArchField {
             hc_t,
             hv_l,
             hv_r,
+            frame_w: sw,
+            frame_h: sh,
             r_brow,
             r_hl,
             r_cr,
@@ -224,22 +245,22 @@ impl CranialArchField {
         let mut out_dx = 0.0f32;
         let mut out_dy = 0.0f32;
 
-        // 3. Lateral hair volume (`hair_volume` / L / R): smooth outward/inward expansion along
-        //    the side-hair silhouette beside cheeks & temples while locking face skin at 0.0 px.
+        // 3. Legacy 106-only lower-temple hair volume (`ly > 0.0`, disjoint from Block 2b to avoid
+        //    double-stacking, bounded above the cheek/collar zone, with edge fade and hat lock).
         let hv_side = if lx < 0.0 { self.hv_l } else { self.hv_r };
-        if hv_side.abs() > 1e-4 && ly >= -0.35 * self.fh && ly <= 1.05 * self.fh {
+        if hv_side.abs() > 1e-4 && ly > 0.0 && ly <= 0.45 * self.fh {
             let side_sign = if lx < 0.0 { -1.0f32 } else { 1.0f32 };
             let abs_lx = lx.abs();
             let r_face = 0.48 * self.bw;
             let r_hair = if lx < 0.0 { self.r_cr[0] } else { self.r_cr[CRANIAL_RAYS - 1] }
                 .max(r_face + 0.16 * self.bw);
-            let w_v = smoothstep(-0.35 * self.fh, 0.05 * self.fh, ly)
-                * (1.0 - smoothstep(0.68 * self.fh, 1.05 * self.fh, ly));
-            let amp = hv_side * (0.145 * r_hair) * w_v;
+            let w_v = smoothstep(0.0, 0.14 * self.fh, ly)
+                * (1.0 - smoothstep(0.24 * self.fh, 0.45 * self.fh, ly));
+            let amp = hv_side * (0.055 * r_hair) * w_v;
             let abs_amp = amp.abs();
             if abs_amp > 1e-4 && abs_lx > r_face {
-                let r_peak = r_hair + 0.28 * amp.max(0.0);
-                let r_zero = r_hair + (0.28 * self.bw).max(abs_amp * 2.4);
+                let r_peak = r_hair;
+                let r_zero = r_hair + (0.28 * self.bw).max(abs_amp * 2.5);
                 if abs_lx < r_zero {
                     let w_rad = if abs_lx <= r_peak {
                         let u = ((abs_lx - r_face) / (r_peak - r_face).max(6.0)).clamp(0.0, 1.0);
@@ -249,14 +270,17 @@ impl CranialArchField {
                         1.0 - u * u * u * (u * (u * 6.0 - 15.0) + 10.0)
                     };
                     // Positive `hv_side` expands hair outward (`+side_sign * ex`), so backward shifts inward (`-side_sign`).
-                    let mut shift_x = -side_sign * amp * w_rad;
+                    let mut shift_x =
+                        -side_sign * amp * w_rad * clamp_edge_factor(sx, sy, self.frame_w, self.frame_h);
                     if let Some(g) = guard {
-                        let fcore_dst = g.face_core_lock_at(fx, fy);
-                        let keep_dst = 1.0 - fcore_dst;
+                        let lock = |x: f32, y: f32| {
+                            (1.0 - g.face_core_lock_at(x, y)) * (1.0 - g.headwear_at(x, y))
+                        };
+                        let keep_dst = lock(fx, fy);
                         let sfx = fx + self.ex[0] * shift_x * keep_dst * fscale_x;
                         let sfy = fy + self.ex[1] * shift_x * keep_dst * fscale_y;
-                        let fcore_src = g.face_core_lock_at(sfx, sfy);
-                        shift_x *= keep_dst * (1.0 - fcore_src);
+                        let keep_src = lock(sfx, sfy);
+                        shift_x *= keep_dst.min(keep_src);
                     }
                     out_dx += self.ex[0] * shift_x;
                     out_dy += self.ex[1] * shift_x;
@@ -320,7 +344,8 @@ impl CranialArchField {
                 let amp = self.hc_t * (0.148 * rc) * cr_f * w_ang * upper_fade;
                 let abs_amp = amp.abs();
                 if abs_amp > 1e-4 {
-                    let r_peak = rc + 0.30 * amp.max(0.0);
+                    // Peak sits on the detected crown contour, never outside it in the background.
+                    let r_peak = rc;
                     let r_zero = rc + (0.28 * self.fh).max(abs_amp * 2.5);
                     if dist < r_zero {
                         let w_rad = if dist <= r_peak {
@@ -331,7 +356,8 @@ impl CranialArchField {
                             1.0 - u * u * u * (u * (u * 6.0 - 15.0) + 10.0)
                         };
                         // Positive `hc_t` expands crown outward (+u), so backward lookup pulls inward (-u).
-                        let mut shift_c = -amp * w_rad;
+                        // Legacy crown keeps the frame-edge fade so close-up crowns do not clip at borders.
+                        let mut shift_c = -amp * w_rad * clamp_edge_factor(sx, sy, self.frame_w, self.frame_h);
                         if let Some(g) = guard {
                             let fcore_dst = g.face_core_lock_at(fx, fy);
                             let keep_dst = 1.0 - fcore_dst;
@@ -347,16 +373,17 @@ impl CranialArchField {
             }
         }
 
-        // 2b. Upper-lateral hair volume dome (`hair_volume` L/R on temple-shoulder arc, 0 at crown center).
+        // 2b. Legacy 106-only upper-lateral hair volume dome (zero at crown center, bounded amplitude).
         if hv_side.abs() > 1e-4 {
             let r_in = rh.max(rb + 0.08 * self.fh);
             if dist > r_in {
                 let hv_f = lerp_k(&HAIR_VOLUME_FACTORS);
-                let amp = hv_side * (0.135 * rc) * hv_f * upper_fade;
+                let amp = hv_side * (0.20 * rc) * hv_f * upper_fade;
                 let abs_amp = amp.abs();
                 if abs_amp > 1e-4 {
-                    let r_peak = rc + 0.28 * amp.max(0.0);
-                    let r_zero = rc + (0.28 * self.fh).max(abs_amp * 2.4);
+                    // Peak stays on the detected contour (never pushed into background).
+                    let r_peak = rc;
+                    let r_zero = rc + (0.28 * self.fh).max(abs_amp * 2.5);
                     if dist < r_zero {
                         let w_rad = if dist <= r_peak {
                             let u = ((dist - r_in) / (r_peak - r_in).max(6.0)).clamp(0.0, 1.0);
@@ -365,14 +392,17 @@ impl CranialArchField {
                             let u = ((dist - r_peak) / (r_zero - r_peak).max(6.0)).clamp(0.0, 1.0);
                             1.0 - u * u * u * (u * (u * 6.0 - 15.0) + 10.0)
                         };
-                        let mut shift_v = -amp * w_rad;
+                        let mut shift_v =
+                            -amp * w_rad * clamp_edge_factor(sx, sy, self.frame_w, self.frame_h);
                         if let Some(g) = guard {
-                            let fcore_dst = g.face_core_lock_at(fx, fy);
-                            let keep_dst = 1.0 - fcore_dst;
+                            let lock = |x: f32, y: f32| {
+                                (1.0 - g.face_core_lock_at(x, y)) * (1.0 - g.headwear_at(x, y))
+                            };
+                            let keep_dst = lock(fx, fy);
                             let sfx = fx + ux * shift_v * keep_dst * fscale_x;
                             let sfy = fy + uy * shift_v * keep_dst * fscale_y;
-                            let fcore_src = g.face_core_lock_at(sfx, sfy);
-                            shift_v *= keep_dst * (1.0 - fcore_src);
+                            let keep_src = lock(sfx, sfy);
+                            shift_v *= keep_dst.min(keep_src);
                         }
                         dr_back += shift_v;
                     }

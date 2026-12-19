@@ -275,8 +275,12 @@ pub mod lm194 {
     /// Combined 56-point outer facial & forehead contour (`109..165`).
     pub const OUTER_CONTOUR: Range<usize> = 109..165;
 
-    /// 3-point forehead midline anchors (`191..194`, glabella -> forehead top).
-    pub const MIDLINE: Range<usize> = 191..194;
+    /// 25-point crown arch (`165..190`, left -> right) outlining the top of the skull.
+    pub const CROWN_ARCH: Range<usize> = 165..190;
+    /// Glabella / forehead-midline start (`190`): radial pole of the crown mesh.
+    pub const GLABELLA_CENTER: usize = 190;
+    /// 4-point forehead midline anchors (`190..194`, glabella -> forehead top).
+    pub const MIDLINE: Range<usize> = 190..194;
     pub const EXTRA_REGION: Range<usize> = 142..194;
 }
 

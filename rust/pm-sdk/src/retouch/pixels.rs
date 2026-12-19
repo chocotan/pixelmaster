@@ -12,7 +12,8 @@ use super::l3_transfer::apply_neutral_gray_keep_texture_with_source;
 use super::makeup_protect;
 use super::params::SparseSubParams;
 use super::registry::{
-    has_active_earlier_dep, stage_domains, DomainMask, SkinMaskSlot, StageId, COUNT, EXEC_ORDER,
+    has_active_earlier_dep, is_makeup_protected_stage, SkinMaskSlot, StageId, COUNT, EXEC_ORDER,
+    MAKEUP_PROTECT_ANCHOR,
 };
 use super::stages::{apply_single_stage_mem, compose_sized_with_view};
 use super::{next_gpu_tag, Cache, View, DELTA_MEMORY_BYTES, L2_COMPOSED_CACHE_MAX_BYTES};
@@ -238,8 +239,7 @@ pub(super) fn ensure_composed_l2(
         let cw = cache.base.width as usize;
         let ch = cache.base.height as usize;
         let ng_idx = StageId::NeutralGray.index();
-        let lk_idx = StageId::Lk.index();
-        let cw_idx = StageId::Cw.index();
+        let anchor_idx = MAKEUP_PROTECT_ANCHOR.index();
         let mut face_skin_modified = false;
         let mut makeup_restored = false;
 
@@ -265,9 +265,7 @@ pub(super) fn ensure_composed_l2(
                     view,
                     strict_upstream,
                 )?;
-                if stage_domains(stage_idx).intersects(DomainMask::FACE_SKIN)
-                    && stage_idx != cw_idx
-                {
+                if is_makeup_protected_stage(stage_idx) {
                     face_skin_modified = true;
                 }
                 if stage_idx == ng_idx && (keep_texture - 0.5).abs() > 1e-3 {
@@ -287,7 +285,7 @@ pub(super) fn ensure_composed_l2(
                     );
                 }
             }
-            if stage_idx == lk_idx && face_skin_modified && !makeup_restored {
+            if stage_idx == anchor_idx && face_skin_modified && !makeup_restored {
                 if let Some(ctx) = cache.features.as_ref() {
                     makeup_protect::apply_global_makeup_restore(
                         &mut rgb,

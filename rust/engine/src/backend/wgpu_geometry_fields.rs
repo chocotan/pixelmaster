@@ -48,6 +48,7 @@ pub(super) const FIELDS:&[&str]=&[
     "browTail",
     "hairline",
     "hairCrown",
+    "hairCrownTop",
     "hairVolume",
     "hairVolumeLeft",
     "hairVolumeRight",
