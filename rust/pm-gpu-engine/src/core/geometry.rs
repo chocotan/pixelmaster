@@ -4,6 +4,7 @@ use crate::{
         AcceptedRepairs, CompositionResources, PreparedComposition, RepairCompositionPass,
         SourceGeometry,
     },
+    passes::s1_geometry::WarpKernel,
     sidecars::repair::RepairFrame,
 };
 pub(super) struct GeometryFrame {
@@ -37,6 +38,7 @@ impl CorePipeline {
         direct: bool,
     ) -> Result<GeometryFrame> {
         let optical_lut = self.active_optical_lut.as_ref().map(|lut| lut.binding(&ctx.device));
+        let kernel = WarpKernel::validate(warp, params.geometry.full_size)?;
         let size = [roi.width, roi.height];
         let windowed = source_key.roi.mip == 0 && size != [roi.canvas_width,roi.canvas_height]
             && [input.width(), input.height()] != [source_key.roi.width, source_key.roi.height];
@@ -271,7 +273,8 @@ impl CorePipeline {
         } else {
             (scene, None)
         };
-        let core = if direct && halo != 0 {
+        // 222 must crop the already sampled halo rather than sample the group source twice.
+        let core = if direct && halo != 0 && kernel == WarpKernel::Dense {
             // Preserve the full neighborhood for S2/S5, but emit the S1 core without a crop copy.
             let core = batch.acquire(ctx, pool, graph, size, format, &protected)?;
             batch.reserve_buffers(pool, 44 * 4)?;

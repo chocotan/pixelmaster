@@ -192,6 +192,12 @@ pub trait RenderBackend: RawDenoiseBackend {
     fn set_geometry_anchors(&self, _faces: &[[[f32; 4]; 64]]) -> Result<()> {
         unsupported("geometry anchors")
     }
+    fn set_face_surgery_plan(
+        &self,
+        _plan: std::sync::Arc<pm_render_contract::geometry::FaceSurgeryPlan>,
+    ) -> Result<std::sync::Arc<[f32]>> {
+        anyhow::bail!("backend does not support FaceSurgery RGBA32F")
+    }
     fn set_warp_field(&self, _width: u32, _height: u32, _warp_xy: &[f32]) -> Result<()> {
         unsupported("warp fields")
     }

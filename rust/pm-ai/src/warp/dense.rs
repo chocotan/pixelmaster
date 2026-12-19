@@ -27,6 +27,8 @@ mod jacobian;
 mod organ;
 mod semantic;
 mod small_face;
+mod surgery;
+pub use surgery::prepare_face_surgery;
 mod symmetry;
 
 use super::body_shaping_program::BodySupportReport;
@@ -124,7 +126,7 @@ fn smoothstep(edge0: f32, edge1: f32, x: f32) -> f32 {
 }
 
 /// Build the unified dense backward displacement field for one photo and parameter state
-/// at full production quality (`max_edge = 768`).
+/// at full production quality (native HeadNarrow uses floor(source / 4)).
 pub fn build_dense_warp_field(
     analysis: &PhotoAnalysis,
     liquify: &LiquifyParams,
@@ -160,6 +162,9 @@ pub fn build_dense_warp_with_report(
         liquify.as_sig_vec().iter().all(|v| v.is_finite()),
         "non-finite reshape parameter"
     );
+    if let Some((plan, report)) = prepare_face_surgery(analysis, liquify, active_face)? {
+        return surgery::replay(plan, report);
+    }
     // Body uses one canonical sampling lattice across live/settled/export.
     let max_edge = if liquify.body_active() { MAX_FIELD_EDGE } else { max_edge };
     let analysis_id = warp_analysis_identity(analysis);

@@ -180,7 +180,7 @@ impl SmallFaceField {
         let f3_yaw = (p.face3d_yaw / 100.0).clamp(-1.0, 1.0);
         let f3_roll = (p.face3d_roll / 100.0).clamp(-1.0, 1.0);
         let f3_active = f3_pitch.abs() > 1e-4 || f3_yaw.abs() > 1e-4 || f3_roll.abs() > 1e-4;
-        if small_t.abs() <= 1e-4
+        if small_t == 0.0
             && fw_l_t.abs() <= 1e-4
             && fw_r_t.abs() <= 1e-4
             && !f3_active
@@ -279,7 +279,8 @@ impl SmallFaceField {
 
         // 3. Deform inner vertices 0..101 (`face_small`, split `face_width`, and `FaceWarp3D`).
         let mut dst = src;
-        let small_strength = small_t * 0.064 * (0.50 * (s_pt[1] / sh_safe) + 0.80).clamp(0.0, 1.0);
+        // Only legacy 106-point sessions reach this branch with nonzero small_t.
+        let small_strength = (0.50 * (s_pt[1] / sh_safe) + 0.80).clamp(0.0, 1.0) * 0.10 * small_t;
         let half_bw = (0.5 * bw).max(1.0);
         let max_l = (77..=85)
             .map(|k| -((src[k][0] - s_pt[0]) * ex[0] + (src[k][1] - s_pt[1]) * ex[1]))
@@ -306,7 +307,7 @@ impl SmallFaceField {
 
         for i in 0..101 {
             let mut p_v = src[i];
-            if small_strength.abs() > 1e-5 {
+            if small_strength != 0.0 {
                 p_v[0] -= (p_v[0] - s_pt[0]) * small_strength;
                 p_v[1] -= (p_v[1] - s_pt[1]) * small_strength;
             }

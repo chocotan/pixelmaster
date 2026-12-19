@@ -24,14 +24,40 @@ pub(super) fn build_dense_warp_cached(
     params: &AdjustParams,
     max_edge: u32,
 ) -> Result<std::sync::Arc<pm_ai::warp::DenseWarpBuild>> {
+    cached_mapping(analysis, params, max_edge, None)
+}
+
+fn cached_mapping(
+    analysis: &PhotoAnalysis,
+    params: &AdjustParams,
+    max_edge: u32,
+    publish: Option<&dyn RenderBackend>,
+) -> Result<std::sync::Arc<pm_ai::warp::DenseWarpBuild>> {
     use std::sync::{Arc, Mutex, OnceLock};
     let liquify = liquify_params_from_adjust(params);
+    let surgery = params.face_small != 0.0;
+    if surgery {
+        anyhow::ensure!(params.active_face == -1.0 || (params.active_face >= 0.0
+            && params.active_face.fract() == 0.0
+            && (params.active_face as usize) < analysis.context.faces.len()),
+            "HeadNarrow: invalid selected face {}", params.active_face);
+    }
+    let max_edge = if surgery { 768 } else { max_edge };
     let active_face = if params.active_face >= 0.0 {
         Some(params.active_face as usize)
     } else {
         None
     };
-    let sig_bits: Vec<u32> = liquify.as_sig_vec().into_iter().map(f32::to_bits).collect();
+    let mut sig_bits: Vec<u32> = liquify.as_sig_vec().into_iter().map(f32::to_bits).collect();
+    if surgery {
+        for face in &analysis.context.faces {
+            sig_bits.extend(face.bbox.map(f32::to_bits));
+            sig_bits.extend(face.pose_euler.unwrap_or([f32::NAN; 3]).map(f32::to_bits));
+            let points = face.landmarks_194.as_deref().unwrap_or(&face.landmarks);
+            sig_bits.push(points.len() as u32);
+            sig_bits.extend(points.iter().flatten().map(|v| v.to_bits()));
+        }
+    }
     let key = WarpFieldCacheKey {
         analysis_key: crate::snapshot::analysis_payload_key(analysis),
         source_w: analysis.source_width,
@@ -44,11 +70,31 @@ pub(super) fn build_dense_warp_cached(
     static CACHE: OnceLock<Mutex<SmallLru<WarpFieldCacheKey, Arc<pm_ai::warp::DenseWarpBuild>>>> =
         OnceLock::new();
     let cache = CACHE.get_or_init(|| Mutex::new(SmallLru::new(WARP_CACHE_LIMIT)));
+    if let Some(engine) = publish.filter(|_| surgery) {
+        if let Some((plan, body_support)) = pm_ai::warp::dense::prepare_face_surgery(
+            analysis, &liquify, active_face,
+        )? {
+            let [width, height] = plan.field_size();
+            let xy = engine.set_face_surgery_plan(Arc::new(plan))?;
+            anyhow::ensure!(xy.len() == width as usize * height as usize * 2,
+                "HeadNarrow: invalid GPU readback size");
+            let built = Arc::new(pm_ai::warp::DenseWarpBuild {
+                field: pm_ai::warp::DenseWarpField {
+                    width, height, source_width: analysis.source_width,
+                    source_height: analysis.source_height, xy: xy.to_vec(),
+                },
+                body_support,
+            });
+            cache.lock().unwrap_or_else(|p| p.into_inner()).insert(key, built.clone());
+            return Ok(built);
+        }
+    }
     let hit = {
         let mut guard = cache.lock().unwrap_or_else(|poison| poison.into_inner());
         guard.get(&key).cloned()
     };
     if let Some(hit) = hit {
+        if let Some(engine) = publish { publish_legacy(engine, &hit.field)?; }
         return Ok(hit);
     }
     #[cfg(test)]
@@ -70,6 +116,7 @@ pub(super) fn build_dense_warp_cached(
     };
     drop(evicted);
     drop(unused_built);
+    if let Some(engine) = publish { publish_legacy(engine, &result.field)?; }
     Ok(result)
 }
 
@@ -113,17 +160,19 @@ pub(crate) fn upload_geometry_anchors(
     let built = pm_render_contract::span_timing::measure(
         "prepare.denseWarpBuild",
         "prepare.geometry",
-        || build_dense_warp_cached(analysis, params, 768),
+        || cached_mapping(analysis, params, 768, Some(engine)),
     )?;
-    let field = &built.field;
+    Ok(built.body_support.clone())
+}
+
+fn publish_legacy(engine: &dyn RenderBackend, field: &pm_ai::warp::DenseWarpField) -> Result<()> {
     pm_render_contract::span_timing::measure("prepare.warpUpload", "prepare.geometry", || {
         if field.is_identity() {
             engine.set_warp_field(1, 1, &[0.0, 0.0])
         } else {
             engine.set_warp_field(field.width, field.height, &field.xy)
         }
-    })?;
-    Ok(built.body_support.clone())
+    })
 }
 
 /// Backend uniforms must never reapply a fixed-band body fallback, even without analysis.

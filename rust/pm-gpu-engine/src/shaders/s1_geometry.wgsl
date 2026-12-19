@@ -3,7 +3,7 @@ struct Params {
     full_canvas: vec4<f32>,
     tile_scale: vec4<f32>,
     crop_x: vec4<f32>,
-    crop_y: vec4<f32>,
+    crop_y: vec4<f32>, // w: normalized 222 field + Catmull9
     lens_leg: vec4<f32>,
     effects: vec4<f32>,
     resources: vec4<f32>,
@@ -51,6 +51,12 @@ fn source_at(p: vec2<i32>) -> vec4<f32> {
     let whole = clamp(p, vec2<i32>(0), vec2<i32>(params.mip_window.xy) - 1);
     return textureLoad(source, whole - vec2<i32>(params.mip_window.zw), 0);
 }
+@group(0) @binding(8) var source_linear: sampler;
+fn filtered_tap(p: vec2<f32>) -> vec4<f32> {
+    let whole = clamp(p, vec2<f32>(0.0), params.mip_window.xy - 1.0);
+    let local = whole - params.mip_window.zw + 0.5;
+    return textureSampleLevel(source, source_linear, local / params.render_window.zw, 0.0);
+}
 fn bilinear(p: vec2<f32>) -> vec4<f32> {
     let i = vec2<i32>(floor(p));
     let t = p - floor(p);
@@ -94,6 +100,25 @@ fn catmull(p: vec2<f32>) -> vec4<f32> {
         alpha += alpha_product(ar, ay[row]);
     }
     return max(vec4<f32>(result.rgb, alpha), vec4<f32>(0.0));
+}
+// p is already in whole-mip texel indices (uv * N - 0.5).
+fn catmull9(p: vec2<f32>) -> vec4<f32> {
+    let i = floor(p);
+    let wx = weights(p.x - i.x);
+    let wy = weights(p.y - i.y);
+    let xw = vec3<f32>(wx.x, wx.y + wx.z, wx.w);
+    let yw = vec3<f32>(wy.x, wy.y + wy.z, wy.w);
+    let xs = vec3<f32>(i.x - 1.0, i.x + wx.z / xw.y, i.x + 2.0);
+    let ys = vec3<f32>(i.y - 1.0, i.y + wy.z / yw.y, i.y + 2.0);
+    var result = vec4<f32>(0.0);
+    for (var y = 0; y < 3; y++) {
+        for (var x = 0; x < 3; x++) {
+            let tap = vec2<f32>(xs[x], ys[y]);
+            // The filterable pipeline specializes this call. Bounds always visit all four texels.
+            result += bilinear(tap) * (xw[x] * yw[y]);
+        }
+    }
+    return max(result, vec4<f32>(0.0));
 }
 fn warp_at(p: vec2<i32>) -> vec2<f32> {
     return textureLoad(warp, clamp(p, vec2<i32>(0), vec2<i32>(textureDimensions(warp)) - 1), 0).xy;
@@ -220,7 +245,8 @@ fn coordinates(pixel: vec2<u32>) -> vec4<f32> {
         base.y += (clamp(mapped, 0.0, 1.0) - v) * full.y;
     }
     let warp_p = native_divide(fma(base+0.5,vec2<f32>(textureDimensions(warp)),vec2<f32>(0.0)),full) - 0.5;
-    let disp = displacement(warp_p);
+    var disp = displacement(warp_p);
+    if params.crop_y.w > 0.5 { disp *= full; }
     return vec4<f32>(base + disp, bounds, length(disp));
 }
 
@@ -231,7 +257,9 @@ fn sample_geometry(coord: vec4<f32>) -> vec4<f32> {
     let opt_has_vig = (optical_lut.flags & 4u) != 0u;
     let opt_has_geom = opt_has_dist || abs(optical_lut.auto_crop_scale - 1.0) > 1e-6;
     var base: vec4<f32>;
-    if opt_has_dist || coord.w >= 0.25 {
+    if params.crop_y.w > 0.5 {
+        base = catmull9(sample_p);
+    } else if opt_has_dist || coord.w >= 0.25 {
         base = catmull(sample_p);
     } else {
         base = bilinear(sample_p);

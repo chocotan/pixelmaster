@@ -1,4 +1,5 @@
 pub mod beauty_makeup;
+pub(crate) mod face_surgery;
 pub mod precision;
 pub mod retouch_composite;
 pub(crate) mod s0_source_pyramid;

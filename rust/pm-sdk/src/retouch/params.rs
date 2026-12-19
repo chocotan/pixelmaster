@@ -695,12 +695,20 @@ pub(crate) fn l1_params_for_zones(p: &AdjustParams, zones: WarpZoneMask) -> Adju
         out.gum_reduce_left = 0.0;
         out.gum_reduce_right = 0.0;
     }
+    if ![
+        WarpZoneMask::LOWER_JAW_CHEEK,
+        WarpZoneMask::EYE,
+        WarpZoneMask::NOSE,
+        WarpZoneMask::MOUTH,
+        WarpZoneMask::HAIR,
+    ].into_iter().any(|zone| zones.intersects(zone)) {
+        out.face_small = 0.0;
+    }
     if !zones.intersects(WarpZoneMask::LOWER_JAW_CHEEK) {
         out.face_slim = 0.0;
         out.face_slim_left = 0.0;
         out.face_slim_right = 0.0;
         out.face_fluency = 0.0;
-        out.face_small = 0.0;
         out.v_face = 0.0;
         out.chin_len = 0.0;
         out.chin_sharp = 0.0;

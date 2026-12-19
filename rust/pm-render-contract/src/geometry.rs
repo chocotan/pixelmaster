@@ -1,5 +1,8 @@
 //! S1 lens coordinates are full-source pixel boundaries, before the dense backmap.
 
+mod face_surgery;
+pub use face_surgery::{FaceSurgeryMesh, FaceSurgeryPlan};
+
 /// Shared S1 lens distortion and keystone perspective constants.
 pub mod lens_constants {
     pub const PERSPECTIVE_GAIN: f32 = 0.35;

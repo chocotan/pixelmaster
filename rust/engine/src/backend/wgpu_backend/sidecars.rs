@@ -117,6 +117,14 @@ impl WgpuBackend {
         state.source.context("geometry requires source")?;
         self.engine.set_geometry_anchors(faces)
     }
+    pub(super) fn publish_face_surgery(
+        &self,
+        plan: std::sync::Arc<pm_render_contract::geometry::FaceSurgeryPlan>,
+    ) -> Result<std::sync::Arc<[f32]>> {
+        let state = self.state()?;
+        state.source.context("face surgery requires source")?;
+        self.engine.set_face_surgery_plan(plan)
+    }
     pub(super) fn publish_warp(&self, w: u32, h: u32, xy: &[f32]) -> Result<()> {
         let state = self.state()?;
         state.source.context("warp requires source")?;

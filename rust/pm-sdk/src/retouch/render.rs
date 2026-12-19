@@ -260,6 +260,7 @@ impl Session {
         base.strengths == strengths
             && base.sub_key == sub_key
             && base.keep_tex_q == keep_tex_q
+            && base.base_params.face_small == 0.0 && params.face_small == 0.0
             && crate::pipeline::geometry_sig(&base.base_params)
                 != crate::pipeline::geometry_sig(params)
             && same_non_liquify_frame_transform(&base.base_params, params)
@@ -357,6 +358,7 @@ impl Session {
                     && base.strengths == strengths
                     && base.sub_key == sub_key
                     && base.keep_tex_q == keep_tex_q
+                    && base.base_params.face_small == 0.0 && params.face_small == 0.0
                     && crate::pipeline::geometry_sig(&base.base_params)
                         != crate::pipeline::geometry_sig(params)
                     && same_non_liquify_frame_transform(&base.base_params, params)

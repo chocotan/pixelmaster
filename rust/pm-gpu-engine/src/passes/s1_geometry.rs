@@ -11,6 +11,41 @@ pub struct GeometryTexture<'a> {
     pub revision: u64,
 }
 
+// Binding 3: RG32F stores source pixels; only HeadNarrow 222 publishes normalized RGBA32F.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) enum WarpKernel {
+    Dense,
+    NormalizedCatmull9,
+}
+
+impl WarpKernel {
+    fn for_warp(warp: Option<GeometryTexture<'_>>) -> Self {
+        if warp.is_some_and(|r| r.texture.format() == wgpu::TextureFormat::Rgba32Float) {
+            Self::NormalizedCatmull9
+        } else {
+            Self::Dense
+        }
+    }
+
+    pub(crate) fn validate(warp: Option<GeometryTexture<'_>>, full: [u32; 2]) -> Result<Self> {
+        let kernel = Self::for_warp(warp);
+        if let Some(GeometryTexture { texture, .. }) = warp {
+            match kernel {
+                Self::Dense => ensure!(
+                    texture.format() == wgpu::TextureFormat::Rg32Float,
+                    "S1 warp must be pixel RG32F or normalized RGBA32F"
+                ),
+                Self::NormalizedCatmull9 => ensure!(
+                    [texture.width(), texture.height()] == full.map(|n| n / 4)
+                        && texture.mip_level_count() == 1,
+                    "S1 normalized 222 warp must be a single full-source quarter-resolution field"
+                ),
+            }
+        }
+        Ok(kernel)
+    }
+}
+
 /// Device-owned read-only storage buffer binding for the unified S1 optical correction LUT.
 #[derive(Clone, Copy)]
 pub struct OpticalLutBinding<'a> {
@@ -65,6 +100,8 @@ pub(super) fn create_identity_optical_lut(device: &wgpu::Device, label: &str) ->
 pub struct GeometryPass {
     pipeline: wgpu::ComputePipeline,
     layout: wgpu::BindGroupLayout,
+    catmull9_linear: wgpu::ComputePipeline,
+    linear_sampler: wgpu::Sampler,
     output_format: wgpu::TextureFormat,
     zero_warp: wgpu::Texture,
     zero_mask: wgpu::Texture,
@@ -135,6 +172,7 @@ impl GeometryPass {
         source_revision.hash(&mut hash);
         source_size.hash(&mut hash);
         output_size.hash(&mut hash);
+        WarpKernel::for_warp(warp).hash(&mut hash);
         for resource in [warp, person_mask] {
             resource.is_some().hash(&mut hash);
             if let Some(resource) = resource {

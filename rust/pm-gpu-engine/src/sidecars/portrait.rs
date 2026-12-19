@@ -150,6 +150,16 @@ impl SidecarStore {
             self.portrait.source_mip.as_ref().map_or(0,|m|m.retained_host_bytes())};
         let warp=self.warp.slot.content().map_or(0,|w|match w {
             crate::passes::warp_build::WarpContent::Dense(w)=>w.required_bytes(),
+            crate::passes::warp_build::WarpContent::FaceSurgery { plan, xy } => {
+                let layers = plan.before.iter().chain(&plan.after).map(|v| v.capacity() as u64 * 4).sum::<u64>();
+                let meshes = plan.meshes.iter().map(|m| {
+                    (m.source.capacity() + m.destination.capacity()) as u64 * 8
+                        + m.indices.capacity() as u64 * 2
+                }).sum::<u64>();
+                std::mem::size_of_val(plan.as_ref()) as u64
+                    + plan.meshes.capacity() as u64 * std::mem::size_of::<pm_render_contract::geometry::FaceSurgeryMesh>() as u64
+                    + layers + meshes + xy.len() as u64 * 4
+            }
             crate::passes::warp_build::WarpContent::Anchors(a)=>a.rows().len()as u64*16});
         analysis+warp+self.person.retained_host_bytes()+self.color.retained_host_bytes()
             +self.optical.retained_host_bytes()

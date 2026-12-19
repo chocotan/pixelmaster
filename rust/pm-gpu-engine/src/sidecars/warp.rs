@@ -1,7 +1,8 @@
 //! Source-bound geometry sidecars. All image allocations go through TexturePool.
 use crate::{texture_pool::{PoolTexture, TextureKey, TexturePool}, GpuContext};
 use anyhow::{ensure, Result};
-use pm_render_contract::semantics::PERSON_SLOTS;
+use crate::passes::face_surgery::{encode_face_surgery, Field};
+use pm_render_contract::{geometry::FaceSurgeryPlan, semantics::PERSON_SLOTS};
 use std::{hash::{Hash, Hasher}, sync::Arc};
 
 #[derive(Clone, Debug)]
@@ -96,21 +97,65 @@ impl GeometryAnchors {
 fn finite(v: f32) -> f32 { if v.is_finite() && v.abs() <= 65504. { v } else { 0. } }
 
 #[derive(Clone, Debug)]
-pub enum WarpContent { Dense(DenseWarp), Anchors(GeometryAnchors) }
+pub enum WarpContent {
+    Dense(DenseWarp),
+    Anchors(GeometryAnchors),
+    FaceSurgery { plan: Arc<FaceSurgeryPlan>, xy: Arc<[f32]> },
+}
+
+enum ResidentWarp {
+    Pooled(PoolTexture),
+    FaceSurgery(Field),
+}
 
 #[derive(Default)]
 pub struct WarpSlot {
     source_id: Option<u64>,
     revision: u64,
     content: Option<WarpContent>,
-    texture: Option<PoolTexture>,
+    texture: Option<ResidentWarp>,
 }
 
 impl WarpSlot {
     pub fn source_id(&self) -> Option<u64> { self.source_id }
     pub fn revision(&self) -> u64 { self.revision }
     pub fn content(&self) -> Option<&WarpContent> { self.content.as_ref() }
-    pub fn texture(&self) -> Option<&wgpu::Texture> { self.texture.as_ref().map(|t| &t.texture) }
+    pub fn texture(&self) -> Option<&wgpu::Texture> {
+        self.texture.as_ref().map(|t| match t {
+            ResidentWarp::Pooled(t) => &t.texture,
+            ResidentWarp::FaceSurgery(t) => &t.texture,
+        })
+    }
+
+    pub(crate) fn set_face_surgery(
+        &mut self,
+        ctx: &GpuContext,
+        pool: &mut TexturePool,
+        source_id: u64,
+        plan: Arc<FaceSurgeryPlan>,
+    ) -> Result<Arc<[f32]>> {
+        ensure!(self.source_id == Some(source_id), "face surgery source identity mismatch");
+        ctx.check_cancellation()?;
+        // A revision alone cannot identify a different plan with a reused key.
+        if let Some(WarpContent::FaceSurgery { plan: published, xy }) = &self.content {
+            if Arc::ptr_eq(published, &plan) {
+                if self.texture.is_none() {
+                    let (field, rebuilt) = encode_face_surgery(ctx, pool, &plan)?;
+                    ensure!(rebuilt == *xy, "face surgery revision {} changed after trim", plan.revision);
+                    self.texture = Some(ResidentWarp::FaceSurgery(field));
+                }
+                return Ok(xy.clone());
+            }
+        }
+        let revision = self.revision.checked_add(1).ok_or_else(|| anyhow::anyhow!("warp revision overflow"))?;
+        let (field, xy) = encode_face_surgery(ctx, pool, &plan)?;
+        ctx.check_cancellation()?;
+        self.trim(pool);
+        self.texture = Some(ResidentWarp::FaceSurgery(field));
+        self.content = Some(WarpContent::FaceSurgery { plan, xy: xy.clone() });
+        self.revision = revision;
+        Ok(xy)
+    }
 
     pub fn reset(&mut self, source_id: u64, pool: &mut TexturePool) -> Result<()> {
         let revision = self.revision.checked_add(1).ok_or_else(|| anyhow::anyhow!("warp revision overflow"))?;
@@ -128,7 +173,7 @@ impl WarpSlot {
         // Keep old and candidate charged concurrently; failed allocation leaves old usable.
         let candidate = host.upload(ctx, pool)?;
         self.trim(pool);
-        self.texture = Some(candidate);
+        self.texture = Some(ResidentWarp::Pooled(candidate));
         self.content = Some(WarpContent::Dense(host));
         self.revision = revision;
         Ok(())
@@ -146,7 +191,9 @@ impl WarpSlot {
     pub fn ensure_dense(&mut self, ctx: &GpuContext, pool: &mut TexturePool, source_id: u64) -> Result<()> {
         ensure!(self.source_id == Some(source_id), "warp source identity mismatch");
         if self.texture.is_none() {
-            if let Some(WarpContent::Dense(host)) = &self.content { self.texture = Some(host.upload(ctx, pool)?); }
+            if let Some(WarpContent::Dense(host)) = &self.content {
+                self.texture = Some(ResidentWarp::Pooled(host.upload(ctx, pool)?));
+            }
         }
         Ok(())
     }
@@ -157,7 +204,9 @@ impl WarpSlot {
     }
     pub fn commit_build(&mut self, candidate: PoolTexture, pool: &mut TexturePool) {
         self.trim(pool);
-        self.texture = Some(candidate);
+        self.texture = Some(ResidentWarp::Pooled(candidate));
     }
-    pub fn trim(&mut self, pool: &mut TexturePool) { if let Some(texture) = self.texture.take() { pool.discard(texture); } }
+    pub fn trim(&mut self, pool: &mut TexturePool) {
+        if let Some(ResidentWarp::Pooled(texture)) = self.texture.take() { pool.discard(texture); }
+    }
 }

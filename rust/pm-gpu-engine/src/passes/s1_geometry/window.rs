@@ -249,7 +249,10 @@ pub(super) fn sidecar_bytes(
     mask: Option<GeometryTexture<'_>>,
     optical_lut: Option<OpticalLutBinding<'_>>,
 ) -> u64 {
-    warp.map_or(0, |r| u64::from(r.texture.width()) * u64::from(r.texture.height()) * 8)
+    warp.map_or(0, |r| {
+        let bpp = if r.texture.format() == wgpu::TextureFormat::Rgba32Float { 16 } else { 8 };
+        u64::from(r.texture.width()) * u64::from(r.texture.height()) * bpp
+    })
         + mask.map_or(0, |r| u64::from(r.texture.width()) * u64::from(r.texture.height()) * 4)
         + optical_lut.map_or(0, |o| o.buffer.size())
 }

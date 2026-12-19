@@ -41,6 +41,8 @@ pub mod body_shaping_mesh;
 pub mod body_shaping_program;
 pub mod dense;
 mod face;
+mod head_narrow;
+mod subdiv2d;
 pub(crate) mod neck_anchors;
 pub(crate) mod neck_local_warp;
 mod uv_mesh;
@@ -251,12 +253,11 @@ impl LiquifyParams {
 
     /// True when any jawline/contour deformation is active.
     pub fn contour_active(&self) -> bool {
-        [
+        self.face_small != 0.0 || [
             self.face_slim,
             self.face_slim_left,
             self.face_slim_right,
             self.face_fluency,
-            self.face_small,
             self.v_face,
             self.v_face_left,
             self.v_face_right,

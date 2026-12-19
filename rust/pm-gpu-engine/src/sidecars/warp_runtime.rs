@@ -9,7 +9,22 @@ use crate::{
     uniforms::warp::WarpBuildParams,
     GpuContext,
 };
-use anyhow::{ensure, Result};
+use anyhow::{ensure, Context, Result};
+use pm_render_contract::geometry::FaceSurgeryPlan;
+use std::sync::Arc;
+
+impl crate::WgpuRenderEngine {
+    /// Publish normalized RGBA32F and return quarter-grid inverse dx,dy in full-source pixels.
+    pub fn set_face_surgery_plan(&self, plan: Arc<FaceSurgeryPlan>) -> Result<Arc<[f32]>> {
+        self.context.check()?;
+        let mut inner = self.inner.lock().map_err(|_| anyhow::anyhow!("GPU renderer state poisoned"))?;
+        let crate::Inner { source, sidecars, pool, .. } = &mut *inner;
+        let source = source.as_ref().context("face surgery requires a loaded source")?;
+        ensure!(sidecars.source == Some(source.identity), "face surgery source revision mismatch");
+        ensure!(plan.source_size == [source.width, source.height], "face surgery source extent mismatch");
+        sidecars.warp.slot.set_face_surgery(&self.context, pool, source.identity.0, plan)
+    }
+}
 
 #[derive(Default)]
 pub(super) struct WarpRuntime {
@@ -157,6 +172,12 @@ impl SidecarStore {
             self.source == Some(source),
             "warp belongs to another source revision"
         );
+        if let Some(WarpContent::FaceSurgery { plan, .. }) = self.warp.slot.content() {
+            ensure!(plan.source_size == size, "face surgery source extent mismatch");
+            let plan = plan.clone();
+            self.warp.slot.set_face_surgery(ctx, pool, source.0, plan)?;
+            return Ok(());
+        }
         self.warp.slot.ensure_dense(ctx, pool, source.0)?;
         if self.warp.slot.texture().is_none() {
             if let Some(WarpContent::Anchors(anchors)) = self.warp.slot.content() {

@@ -180,6 +180,12 @@ impl RenderBackend for WgpuBackend {
     fn set_geometry_anchors(&self, faces: &[[[f32; 4]; 64]]) -> Result<()> {
         self.publish_anchors(faces)
     }
+    fn set_face_surgery_plan(
+        &self,
+        plan: std::sync::Arc<pm_render_contract::geometry::FaceSurgeryPlan>,
+    ) -> Result<std::sync::Arc<[f32]>> {
+        self.publish_face_surgery(plan)
+    }
     fn set_warp_field(&self, w: u32, h: u32, xy: &[f32]) -> Result<()> {
         self.publish_warp(w, h, xy)
     }

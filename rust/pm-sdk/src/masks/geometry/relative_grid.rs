@@ -166,6 +166,42 @@ fn verify_subcell_sampling(
         })
 }
 
+// A relative grid operates on an already rendered base. Check the composed
+// source coordinates, including nonzero cells and the clamped half-cell bands.
+fn verify_surgery_grid(
+    out: &[f32], gw: usize, gh: usize,
+    base: &OutputToSourceMapper, live: &OutputToSourceMapper,
+) -> Result<()> {
+    let (sw, sh) = live.source_size();
+    let axis = |p: f64, n: usize| {
+        let t = (p * n as f64 - 0.5).clamp(0.0, (n - 1) as f64);
+        (t as usize, (t as usize + 1).min(n - 1), t.fract())
+    };
+    let mix = |a: f64, b: f64, t: f64| a + (b - a) * t;
+    (0..sh as usize).into_par_iter().try_for_each(|y| -> Result<()> {
+        let v = (y as f64 + 0.5) / sh as f64;
+        let (top, bottom, ty) = axis(v, gh);
+        for x in 0..sw as usize {
+            let u = (x as f64 + 0.5) / sw as f64;
+            let (left, right, tx) = axis(u, gw);
+            let delta = [0, 1].map(|c| {
+                let row = |j: usize| mix(out[2 * (j * gw + left) + c] as f64,
+                    out[2 * (j * gw + right) + c] as f64, tx);
+                mix(row(top), row(bottom), ty)
+            });
+            let uv = [u + delta[0], v + delta[1]];
+            anyhow::ensure!(uv.iter().all(|s| (0.0..=1.0).contains(s)),
+                "HeadNarrow grid leaves base at ({x},{y}); exact render required");
+            let a = base.output_to_source_boundary(uv);
+            let b = live.output_to_source_boundary([u, v]);
+            let error = (a[0] - b[0]).hypot(a[1] - b[1]);
+            anyhow::ensure!(error < 1.0,
+                "HeadNarrow grid error {error}px at ({x},{y}); exact render required");
+        }
+        Ok(())
+    })
+}
+
 /// Compute a compact `grid_w x grid_h` relative UV displacement field (`[du, dv]` pairs)
 /// that warps an already-rendered `base_params` preview texture directly into `live_params`
 /// in WebGL2 at 120 FPS without re-running ONNX or transferring full RGBA frames.
@@ -220,7 +256,10 @@ pub(crate) fn compute_relative_warp_grid_with_support_and_optical(
     let (gw, gh) = clamp_grid_dims(grid_w, grid_h);
     // Interactive WebGL2 drag grid only needs drag-field resolution (~9x faster than 768px) and
     // caches `base_field` so repeated slider drag ticks skip rebuilding base completely!
-    let drag_edge = (gw.max(gh) as u32).clamp(DRAG_FIELD_EDGE_MIN, DRAG_FIELD_EDGE_MAX);
+    let surgery = base_params.face_small != 0.0 || live_params.face_small != 0.0;
+    let drag_edge = if surgery { 768 } else {
+        (gw.max(gh) as u32).clamp(DRAG_FIELD_EDGE_MIN, DRAG_FIELD_EDGE_MAX)
+    };
     let base = OutputToSourceMapper::with_max_edge(analysis, base_params, drag_edge)?
         .with_optical(base_optical);
     let live = OutputToSourceMapper::with_max_edge(analysis, live_params, drag_edge)?
@@ -238,6 +277,9 @@ pub(crate) fn compute_relative_warp_grid_with_support_and_optical(
         "relative preview requires source pixels outside the base geometry; exact render required",
         "relative preview cannot select a unique base pixel; exact render required",
     )?;
+    if surgery {
+        verify_surgery_grid(&out, gw, gh, &base, &live)?;
+    }
     Ok((out, live.body_support()))
 }
 
@@ -269,6 +311,9 @@ pub(crate) fn compute_relative_warp_grid_cached_768_with_optical(
     grid_w: u32,
     grid_h: u32,
 ) -> Result<Vec<f32>> {
+    if base_params.face_small != 0.0 || live_params.face_small != 0.0 {
+        anyhow::bail!("HeadNarrow cannot reuse a warped RGBA8 base; exact render required");
+    }
     let (gw, gh) = clamp_grid_dims(grid_w, grid_h);
     let base = OutputToSourceMapper::new(analysis, base_params)?.with_optical(optical.clone());
     let live = OutputToSourceMapper::new(analysis, live_params)?.with_optical(optical);

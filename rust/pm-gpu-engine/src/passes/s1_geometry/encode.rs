@@ -1,7 +1,7 @@
 use super::*;
 
 impl GeometryPass {
-    /// Warp: optional RG32F full-resolution pixel displacements (not normalized UV).
+    /// Warp: RG32F full-source pixel displacements or normalized RGBA32F (222, RG only).
     /// Person mask: optional RGBA8Unorm packed R=union(persons), G=background hint.
     /// The adapter must union channels 0/17/34/51 and copy channel 11 from local_masks.
     /// None selects Halide's radial background fallback; it never implies a full-person mask.
@@ -225,12 +225,9 @@ impl GeometryPass {
                 .contains(wgpu::TextureUsages::STORAGE_BINDING),
             "geometry output is not writable"
         );
+        let normalized = WarpKernel::validate(warp, params.full_size)? == WarpKernel::NormalizedCatmull9;
         let warp = warp.map_or(&self.zero_warp, |resource| resource.texture);
         let mask = person_mask.map_or(&self.zero_mask, |resource| resource.texture);
-        ensure!(
-            warp.format() == wgpu::TextureFormat::Rg32Float,
-            "geometry warp must be RG32F"
-        );
         ensure!(
             mask.format() == wgpu::TextureFormat::Rgba8Unorm,
             "geometry person mask must be RGBA8Unorm"
@@ -255,6 +252,7 @@ impl GeometryPass {
             words[4..6].copy_from_slice(&binding.domain().render_origin.map(|v| v as f32));
             words[38..40].copy_from_slice(&binding.window().origin.map(|v| v as f32));
         }
+        words[15] = u8::from(normalized) as f32;
         words[32] = halo as f32;
         words[33] = u8::from(source_fields.is_some()) as f32;
         words[34] = u8::from(full_fields) as f32;
@@ -286,10 +284,9 @@ impl GeometryPass {
             })
         });
         let optical_buffer = optical_lut.map_or(&self.identity_optical_lut, |o| o.buffer);
-        let bindings = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("S1 complete geometry resources"),
-            layout: &self.layout,
-            entries: &[
+        let linear = normalized && (input.format() == wgpu::TextureFormat::Rgba16Float
+            || device.features().contains(wgpu::Features::FLOAT32_FILTERABLE));
+        let mut entries = vec![
                 wgpu::BindGroupEntry {
                     binding: 0,
                     resource: wgpu::BindingResource::TextureView(&views[0]),
@@ -318,13 +315,27 @@ impl GeometryPass {
                     binding: 7,
                     resource: optical_buffer.as_entire_binding(),
                 },
-            ],
+        ];
+        let (pipeline, layout, label) = if linear {
+            entries.push(wgpu::BindGroupEntry {
+                binding: 8,
+                resource: wgpu::BindingResource::Sampler(&self.linear_sampler),
+            });
+            (&self.catmull9_linear, self.catmull9_linear.get_bind_group_layout(0), "S1 222 Catmull9 linear")
+        } else {
+            let label = if normalized { "S1 222 Catmull9 manual" } else { "S1 complete geometry" };
+            (&self.pipeline, self.layout.clone(), label)
+        };
+        let bindings = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some(label),
+            layout: &layout,
+            entries: &entries,
         });
         let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-            label: Some("S1 complete geometry"),
+            label: Some(label),
             timestamp_writes: None,
         });
-        pass.set_pipeline(&self.pipeline);
+        pass.set_pipeline(pipeline);
         pass.set_bind_group(0, &bindings, &[]);
         pass.dispatch_workgroups(output.width().div_ceil(8), output.height().div_ceil(8), 1);
         Ok(())

@@ -77,13 +77,11 @@ impl GeometryPass {
                 },
             ],
         });
+        let source = Self::shader_source_for_format(output_format)
+            .expect("S1 pipeline requires a validated linear output format");
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("S1 complete geometry"),
-            source: wgpu::ShaderSource::Wgsl(
-                Self::shader_source_for_format(output_format)
-                    .expect("S1 pipeline requires a validated linear output format")
-                    .into(),
-            ),
+            source: wgpu::ShaderSource::Wgsl(source.as_str().into()),
         });
         let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("S1 complete geometry pipeline layout"),
@@ -97,6 +95,29 @@ impl GeometryPass {
             entry_point: Some("main"),
             compilation_options: Default::default(),
             cache,
+        });
+        // Infer filtering only for the source/sampler pair used by textureSampleLevel.
+        let label = Some("S1 222 Catmull9 linear clamp");
+        assert_eq!(source.matches("bilinear(tap)").count(), 1);
+        let linear_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label,
+            source: wgpu::ShaderSource::Wgsl(source.replace("bilinear(tap)", "filtered_tap(tap)").into()),
+        });
+        let catmull9_linear = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label,
+            layout: None,
+            module: &linear_shader,
+            entry_point: Some("main"),
+            compilation_options: Default::default(),
+            cache,
+        });
+        let linear_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label,
+            address_mode_u: wgpu::AddressMode::ClampToEdge,
+            address_mode_v: wgpu::AddressMode::ClampToEdge,
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            ..Default::default()
         });
         // WebGPU initializes unfilled resources to zero before their first read.
         let zero = |format, label| {
@@ -122,6 +143,8 @@ impl GeometryPass {
         Self {
             pipeline,
             layout,
+            catmull9_linear,
+            linear_sampler,
             output_format,
             zero_warp: zero(wgpu::TextureFormat::Rg32Float, "S1 zero flow"),
             zero_mask: zero(wgpu::TextureFormat::Rgba8Unorm, "S1 empty person coverage"),

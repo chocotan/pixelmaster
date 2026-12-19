@@ -1,5 +1,5 @@
 //! GPU-only all-pixel/all-integer-tap bounds. CPU reads 32 bytes, never renders an image.
-use super::{create_identity_optical_lut, window::*, GeometryTexture, OpticalLutBinding};
+use super::{create_identity_optical_lut, window::*, GeometryTexture, OpticalLutBinding, WarpKernel};
 use crate::{export::{SourceDescriptor, SourceWindow}, texture_pool::TexturePool, GpuContext};
 use anyhow::{ensure, Context, Result};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -16,6 +16,7 @@ pub fn shader_source() -> String {
 }
 pub fn shader_from_components(base: &str, bounds: &str) -> String {
     let start = base.find("fn source_at(").expect("S1 integer consumer");
+    // Strip the filtering sampler too. Each Catmull9 bilinear(tap) now visits four source_at calls.
     let end = start + base[start..].find("fn bilinear(").expect("S1 bilinear caller");
     let entry = bounds.find("@compute").expect("S1 bounds entry");
     let render = base.find("@compute").expect("S1 render entry");
@@ -155,20 +156,24 @@ impl<'a> SourceBoundsGpu<'a> {
         ctx.check()?; check_cancel(cancelled)?; domain.validate()?;
         let limit = ctx.device.limits().max_compute_workgroups_per_dimension;
         ensure!(domain.render_extent.into_iter().all(|v| v.div_ceil(8) <= limit), "S1 bounds dispatch exceeds device limit");
-        // Counts must not wrap even on all-FX + optical TCA Catmull paths (at most 136 source_at calls/pixel).
+        let normalized = WarpKernel::validate(warp, domain.geometry.full_size)? == WarpKernel::NormalizedCatmull9;
+        // At most 36 base + 32 TCA + 84 blur taps per pixel, including zero-weight neighbors.
         ensure!(u64::from(domain.render_extent[0]) * u64::from(domain.render_extent[1]) <= u64::from(u32::MAX) / 256,
             "S1 bounds tap counter would overflow; shrink render core");
         let external_sidecars = if count_external_sidecars { sidecar_bytes(warp, mask, optical_lut) } else { 0 };
         let _reservation = Reservation::new(pool, BOUNDS_GPU_BYTES + external_sidecars, BOUNDS_HOST_BYTES, budget)?;
         let flow = warp.map_or(&self.zero_warp, |r| r.texture);
         let person = mask.map_or(&self.zero_mask, |r| r.texture);
-        for (texture, format) in [(flow, wgpu::TextureFormat::Rg32Float), (person, wgpu::TextureFormat::Rgba8Unorm)] {
-            ensure!(texture.format() == format && texture.dimension() == wgpu::TextureDimension::D2
+        ensure!(person.format() == wgpu::TextureFormat::Rgba8Unorm, "S1 bounds person mask must be RGBA8Unorm");
+        for texture in [flow, person] {
+            ensure!(texture.dimension() == wgpu::TextureDimension::D2
                 && texture.depth_or_array_layers() == 1 && texture.sample_count() == 1 && texture.mip_level_count() == 1
                 && texture.usage().contains(wgpu::TextureUsages::TEXTURE_BINDING), "S1 bounds sidecar format/shape/usage mismatch");
         }
+        let mut words = domain.words(window, flow, person);
+        words[15] = u8::from(normalized) as f32;
         let uniform = ctx.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("S1 full geometry bounds uniform"), contents: bytemuck::cast_slice(&domain.words(window, flow, person)),
+            label: Some("S1 full geometry bounds uniform"), contents: bytemuck::cast_slice(&words),
             usage: wgpu::BufferUsages::UNIFORM,
         });
         let initial: [i32; 8] = [i32::MAX, i32::MAX, -1, -1, 0, 0, 0, 0];
