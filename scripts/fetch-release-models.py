@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Download and stage all active PixelMaster AI models from Hugging Face into a release bundle."""
+"""Stage and verify the reviewed PixelMaster model inventory for a release bundle."""
 
 from __future__ import annotations
 
@@ -7,8 +7,8 @@ import argparse
 import hashlib
 import json
 import os
-import posixpath
 import shutil
+import subprocess
 import tempfile
 from pathlib import Path
 
@@ -16,82 +16,134 @@ ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_MODEL_REPO = "chocotan2026/pixelmaster"
 
 
-def _manifest_artifacts(manifest_path: Path) -> dict[str, tuple[int, str]]:
-    """Map model filename -> (expected_bytes, expected_sha256) from config/model-manifest.json."""
-    if not manifest_path.is_file():
-        return {}
-    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-    out: dict[str, tuple[int, str]] = {}
-    for entry in manifest.get("models", []):
-        art = entry.get("artifact") or {}
-        if entry.get("filename") and art.get("bytes") and art.get("sha256"):
-            out[entry["filename"]] = (int(art["bytes"]), str(art["sha256"]).lower())
+def _unique_object(pairs: list[tuple]) -> dict:
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError(f"Duplicate release JSON key: {key}")
+        result[key] = value
+    return result
+
+
+def _read_json(path: Path) -> dict:
+    def invalid_number(token):
+        raise ValueError(f"Invalid release JSON number: {token}")
+
+    return json.loads(path.read_text(encoding="utf-8"), object_pairs_hook=_unique_object,
+                      parse_constant=invalid_number)
+
+
+def _manifest_artifacts(manifest_path: Path) -> dict[str, set[tuple[int, str]]]:
+    """Collect approved pins; modelctl selects the exact active analysis revision."""
+    manifest = _read_json(manifest_path)
+    paths = _read_json(manifest_path.with_name("model-paths.json"))
+    out: dict[str, set[tuple[int, str]]] = {}
+
+    def pin(name: str, artifact: dict) -> None:
+        out.setdefault(name, set()).add((artifact["bytes"], artifact["sha256"].lower()))
+
+    def approved(model: dict) -> bool:
+        policy = model["compliance"]
+        return (policy["approval"] == "approved" and policy["commercialUse"] == "allowed"
+                and policy["redistribution"] == "allowed")
+
+    models = list(manifest["models"])
     for variants in manifest.get("analysisVersions", {}).values():
-        for entry in variants:
-            art = entry.get("artifact") or {}
-            if entry.get("filename") and art.get("bytes") and art.get("sha256"):
-                out[entry["filename"]] = (int(art["bytes"]), str(art["sha256"]).lower())
+        models.extend(variants)
+    for preset, release in manifest["retouchReleases"].items():
+        entry = paths["retouchModels"][preset]
+        model = release["model"]
+        if (not approved(model) or entry.get("developmentOnly") or entry.get("enabled") is False
+                or model["id"] != preset or model["filename"] != f"{preset}.onnx"
+                or release["reportFilename"] != f"{preset}.onnx.export.json"
+                or entry["model"] != f"retouch/{preset}.onnx"
+                or entry["report"] != f"retouch/{preset}.onnx.export.json"):
+            raise ValueError(f"Invalid release retouch mapping: {preset}")
+        models.append(model)
+        pin(release["reportFilename"], release["report"])
+    for model in models:
+        if not approved(model):
+            continue
+        pin(model["filename"], model["artifact"])
+        for name, artifact in model["artifact"].get("externalData", {}).items():
+            pin(name, artifact)
     return out
 
 
-def _verify_staged_file(path: Path, expected: dict[str, tuple[int, str]]) -> None:
-    spec = expected.get(path.name)
-    if spec is None:
-        return
-    exp_bytes, exp_sha = spec
+def _verify_staged_file(path: Path, expected: dict[str, set[tuple[int, str]]]) -> None:
+    pins = expected.get(path.name)
+    if not pins:
+        raise ValueError(f"Unknown or unapproved release file: {path.name}")
     actual_bytes = path.stat().st_size
-    if actual_bytes != exp_bytes:
-        raise ValueError(
-            f"Model size mismatch for {path.name}: got {actual_bytes} bytes, expected {exp_bytes}"
-        )
+    if not any(size == actual_bytes for size, _ in pins):
+        raise ValueError(f"Model size mismatch for {path.name}: got {actual_bytes} bytes")
     with path.open("rb") as fh:
         actual_sha = hashlib.file_digest(fh, "sha256").hexdigest().lower()
-    if actual_sha != exp_sha:
-        raise ValueError(
-            f"Model SHA-256 mismatch for {path.name}: got {actual_sha}, expected {exp_sha}"
-        )
+    if (actual_bytes, actual_sha) not in pins:
+        raise ValueError(f"Model SHA-256 mismatch for {path.name}: got {actual_sha}")
 
 
-def active_model_mappings(config_path: Path) -> list[tuple[str, str]]:
-    """Return sorted (hf_repo_path, bundle_relative_path) pairs from config/model-paths.json."""
-    cfg = json.loads(config_path.read_text(encoding="utf-8"))
-    pairs: dict[str, str] = {}
+def check_local_reports(source: Path) -> None:
+    """Diagnose all non-passing reports before an offline build or large copy."""
+    _check_reports(source / "ml/exports/retouch")
 
-    for section in ("pretrained", "custom"):
-        for entry in cfg.get(section, {}).values():
-            if entry.get("developmentOnly") or entry.get("enabled") is False:
-                continue
-            raw = entry["path"].replace("\\", "/")
-            hf_rel = posixpath.normpath(posixpath.join("models", raw))
-            if hf_rel.startswith(".."):
-                raise ValueError(f"Escaping model path in config/model-paths.json: {raw}")
-            # Keep models/... under models/... and ml/exports/body_condition_v1/... at its exact sibling path.
-            pairs[hf_rel] = hf_rel
 
-    for entry in cfg.get("retouchModels", {}).values():
-        if entry.get("developmentOnly"):
-            continue
-        for field in ("model", "report"):
-            rel = entry[field].replace("\\", "/")
-            if not rel.startswith("retouch/") or ".." in Path(rel).parts:
-                raise ValueError(f"Unexpected retouch path in config/model-paths.json: {rel}")
-            hf_rel = f"ml/exports/{rel}"
-            # Stage retouch models neatly under models/retouch/ inside the bundled release.
-            bundle_rel = f"models/{rel}"
-            pairs[hf_rel] = bundle_rel
+def _check_reports(directory: Path) -> None:
+    releases = _read_json(ROOT / "config/model-manifest.json")["retouchReleases"]
+    failures = []
+    for preset, release in releases.items():
+        name = release["reportFilename"]
+        if Path(name).name != name or name != f"{preset}.onnx.export.json":
+            raise ValueError(f"Invalid release report filename: {name}")
+        path = directory / name
+        if path.is_symlink() or not path.is_file():
+            raise ValueError(f"Missing or linked release report: {path}")
+        report = _read_json(path)
+        if report.get("eval_passed") is not True or report.get("status") != "passed":
+            verdict = json.dumps(report["eval_passed"]) if "eval_passed" in report else "missing"
+            failures.append(f"{preset}: eval_passed={verdict}, status={report.get('status')}")
+    if failures:
+        raise SystemExit("Release reports rejected:\n" + "\n".join(failures))
 
-    return sorted(pairs.items())
+
+def _release_files(out_dir: Path, command: str) -> set[str]:
+    # Build from this checkout: modelctl embeds the manifest and default path catalog.
+    result = subprocess.check_output(
+        ["cargo", "run", "--quiet", "--locked", "-p", "pm-ai", "--bin", "modelctl", "--",
+         command, "--dir", str(out_dir / "models"), "--print-files"],
+        cwd=ROOT, encoding="utf-8",
+    )
+    files = set()
+    for path in json.loads(result):
+        # The body-condition model is a declared sibling of models/ in the bundle.
+        rel = Path(os.path.normpath(path)).relative_to(out_dir)
+        if rel.parts[0] != "models" and rel.parent != Path("ml/exports/body_condition_v1"):
+            raise ValueError(f"Unexpected release path: {path}")
+        files.add(rel.as_posix())
+    if not files:
+        raise ValueError("Empty modelctl release inventory")
+    return files
 
 
 def stage_release_models(
     out_dir: Path,
     repo_id: str = DEFAULT_MODEL_REPO,
     local_source: Path | None = None,
-    config_path: Path = ROOT / "config/model-paths.json",
 ) -> list[str]:
-    mappings = active_model_mappings(config_path)
-    expected_artifacts = _manifest_artifacts(config_path.with_name("model-manifest.json"))
     out_dir = out_dir.resolve()
+    for directory in (out_dir / "models", out_dir / "ml"):
+        if os.path.lexists(directory):
+            raise ValueError(f"Release staging requires a fresh directory: {directory}")
+    if local_source is not None:
+        check_local_reports(local_source)
+    expected_artifacts = _manifest_artifacts(ROOT / "config/model-manifest.json")
+    files = _release_files(out_dir, "release-policy")
+    mappings = []
+    for rel in sorted(files):
+        if Path(rel).name not in expected_artifacts:
+            raise ValueError(f"Unknown or unapproved release path: {rel}")
+        src = rel.replace("models/retouch/", "ml/exports/retouch/", 1) if rel.startswith("models/retouch/") else rel
+        mappings.append((src, rel))
     out_dir.mkdir(parents=True, exist_ok=True)
     hf_files = [src for src, _ in mappings]
 
@@ -100,7 +152,7 @@ def stage_release_models(
         total_bytes = 0
         for hf_rel, bundle_rel in mappings:
             src = source_root / hf_rel
-            if not src.is_file() or src.stat().st_size == 0:
+            if src.is_symlink() or not src.is_file() or src.stat().st_size == 0:
                 raise FileNotFoundError(
                     f"Missing or empty required model file {hf_rel} (searched under {source_root})"
                 )
@@ -113,6 +165,18 @@ def stage_release_models(
             _verify_staged_file(dst, expected_artifacts)
             total_bytes += dst.stat().st_size
             staged.append(bundle_rel)
+        actual = set()
+        for tree in (out_dir / 'models', out_dir / 'ml'):
+            for path in tree.rglob('*'):
+                if path.is_symlink():
+                    raise ValueError(f'Linked release artifact: {path}')
+                if not path.is_dir():
+                    actual.add(path.relative_to(out_dir).as_posix())
+        if actual != files:
+            raise ValueError(f'Unexpected staging inventory: {sorted(actual ^ files)}')
+        _check_reports(out_dir / 'models/retouch')
+        if _release_files(out_dir, "release-check") != files:
+            raise ValueError("Release inventory changed during staging")
         print(
             f"[models] Staged {len(staged)} files ({total_bytes / 1048576:.1f} MiB) into {out_dir}",
             flush=True,

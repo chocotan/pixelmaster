@@ -227,6 +227,10 @@ def main() -> int:
     if py_platform.system() != spec.host_system:
         parser.error(f"platform {plat_key} requires a {spec.host_system} host")
 
+    models_mod = _load_helper("fetch-release-models.py")
+    if args.bundle_models and args.model_source is not None:
+        models_mod.check_local_reports(args.model_source)
+
     env = os.environ.copy()
     env.update(TURBOJPEG_SOURCE="vendor", TURBOJPEG_STATIC="1", LC_ALL="C")
 
@@ -259,8 +263,7 @@ def main() -> int:
         "pm-desktop",
         "--bin",
         "pm-desktop",
-        "--features",
-        "local-retouch",
+        "--no-default-features",
     ]
     print(f"[build] {' '.join(build_cmd)}", flush=True)
     subprocess.run(build_cmd, cwd=ROOT, env=env, check=True)
@@ -276,7 +279,6 @@ def main() -> int:
 
     deps_mod = _load_helper("bundle-native-deps.py")
     ort_mod = _load_helper("fetch-ort-runtime.py")
-    models_mod = _load_helper("fetch-release-models.py")
 
     with tempfile.TemporaryDirectory(
         dir=dist, prefix=f"stage-{spec.name}-", ignore_cleanup_errors=True
@@ -299,13 +301,13 @@ def main() -> int:
             bundled_deps = deps_mod.bundle_windows(staging, notices_dir=notices_dir)
 
         if args.bundle_models:
-            ort_dir = staging / "models" / "onnxruntime-gpu" / "lib"
-            ort_mod.fetch_ort(spec.name, ort_dir, version=args.ort_version)
             models_mod.stage_release_models(
                 staging,
                 repo_id=args.model_repo,
                 local_source=args.model_source,
             )
+            ort_dir = staging / "models" / "onnxruntime-gpu" / "lib"
+            ort_mod.fetch_ort(spec.name, ort_dir, version=args.ort_version)
 
         write_readme(
             staging,
