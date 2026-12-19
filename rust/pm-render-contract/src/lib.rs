@@ -1,5 +1,6 @@
 mod error;
 pub mod eye_highlight;
+pub mod eye_material;
 mod denoise;
 pub use denoise::BayerMetadata;
 mod custom_mask;

@@ -140,7 +140,8 @@ impl MakeupTilePlan {
             origin: domain.output_origin,
             extent: domain.output_extent,
         };
-        let active = !params.is_identity() && has_coverage;
+        let light = params.eyelight.active();
+        let active = !params.is_identity() && (has_coverage || light);
         let bright = active && params.eye_bright > 0.;
         let size = domain.full_canvas[0].min(domain.full_canvas[1]) as f32;
         // WGSL round is ties-to-even, including the 240 scale transitions.
@@ -154,7 +155,7 @@ impl MakeupTilePlan {
         let radius = (size / 360.).clamp(1.5, 8.);
         let main_negative = red.max(if bright { radius.ceil() as u32 } else { 0 });
         // pixel_bilinear unconditionally fetches b+1 even at integral centers.
-        let main_positive = red.max(if bright { radius.floor() as u32 + 1 } else { 0 });
+        let main_positive = red.max(if bright { radius.floor() as u32 + 1 } else { u32::from(light) });
         let horizontal_window =
             output_window.expand([0, feather_radius], [0, feather_radius], domain.full_canvas);
         let detect_window =
@@ -188,7 +189,7 @@ impl MakeupTilePlan {
             main_negative,
             main_positive,
             dispatches: u32::from(active),
-            controls: bytemuck::bytes_of(&params.pack()).to_vec(),
+            controls: params.control_bytes(),
             params: *params,
             covered: has_coverage,
         })

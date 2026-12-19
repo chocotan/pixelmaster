@@ -83,8 +83,7 @@ impl Control {
                     return false;
                 }
                 if children_when_selected {
-                    // Eyelight preset grid: active only when master & at least one eye are > 0.1
-                    p.eyelight_amount > 0.1 && (p.eyelight_left > 0.1 || p.eyelight_right > 0.1)
+                    p.eyelight_params().is_ok_and(|params| params.active())
                 } else {
                     // Preset + paired degree slider (skin tone, makeup theme/lip/blush/contact, hair color)
                     let mut tmp = *p;

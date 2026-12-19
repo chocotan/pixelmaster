@@ -55,6 +55,7 @@ pub(crate) fn pack(p: &AdjustParams) -> Result<PortraitParams> {
             eye_bright: p.eye_bright,
             eye_white: p.eye_bright_white,
             eye_highlight: p.eye_bright_highlight,
+            eyelight: p.eyelight_params()?,
             eye_pupil: p.eye_bright_pupil,
             eye_red: p.eye_red,
             silkworm: p.silkworm,

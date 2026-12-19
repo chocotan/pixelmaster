@@ -12,6 +12,7 @@ use crate::{
     GpuContext, Inner, WgpuRenderEngine,
 };
 use anyhow::{anyhow, ensure, Result};
+use pm_render_contract::eye_material::EyelightBank;
 use pm_render_contract::eye_highlight::EyeHighlightBank;
 use pm_render_contract::SkinTextureBank;
 use pm_render_contract::semantics::{FaceHlfRegion, HlfRegionKind, PERSON_SLOTS};
@@ -55,6 +56,7 @@ pub(crate) struct PortraitFrame {
     pub beauty_statistics: Option<std::sync::Arc<crate::passes::portrait_beauty::statistics::PortraitStatistics>>,
     pub mask_revision: u64,
     pub poses: Option<[FacePose; PERSON_SLOTS]>,
+    pub eyelight: Option<std::sync::Arc<EyelightBank>>,
     pub eye_highlight: Option<std::sync::Arc<EyeHighlightBank>>,
     pub skin_texture: Option<std::sync::Arc<SkinTextureBank>>,
     pub selected_slot_mask: u64,
@@ -138,6 +140,9 @@ impl SidecarStore {
     }
     pub(crate) fn export_skin_texture(&self) -> Option<std::sync::Arc<SkinTextureBank>> {
         self.portrait.skin_texture.clone()
+    }
+    pub(crate) fn export_eyelight(&self) -> Option<std::sync::Arc<EyelightBank>> {
+        self.eyelight.clone()
     }
     pub(crate) fn export_eye_highlight(&self) -> Option<std::sync::Arc<EyeHighlightBank>> {
         self.eye_highlight.clone()
@@ -333,6 +338,7 @@ impl SidecarStore {
             beauty_statistics: analysis.beauty_statistics,
             mask_revision: self.portrait.revision,
             poses: analysis.poses,
+            eyelight: self.eyelight.clone(),
             eye_highlight: self.eye_highlight.clone(),
             skin_texture: self.export_skin_texture(),
             selected_slot_mask: analysis.selected_slot_mask,
@@ -397,6 +403,13 @@ impl WgpuRenderEngine {
             ensure!(inner.sidecars.portrait.face.is_some(), "publish face analysis before skin texture");
         }
         inner.sidecars.portrait.skin_texture = candidate;
+        Ok(())
+    }
+    pub fn set_eyelight_bank(&self, bank: Option<&EyelightBank>) -> Result<()> {
+        self.context.check()?;
+        let mut inner = self.inner.lock().map_err(|_| anyhow!("GPU renderer state poisoned"))?;
+        ensure!(inner.sidecars.source.is_some(), "eyelight requires a loaded source");
+        inner.sidecars.eyelight = bank.filter(|b| !b.is_empty()).cloned().map(std::sync::Arc::new);
         Ok(())
     }
     /// Source-owned per-eye catchlight masks; `None` clears them (eye_bright then skips catchlights).

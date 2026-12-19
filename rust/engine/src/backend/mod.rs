@@ -148,6 +148,13 @@ pub trait RenderBackend: RawDenoiseBackend {
     ) -> Result<()> {
         Ok(())
     }
+    /// Source-owned native iris meshes; a new analysis may clear the bank.
+    fn set_eyelight_bank(
+        &self,
+        _bank: Option<&pm_render_contract::eye_material::EyelightBank>,
+    ) -> Result<()> {
+        Ok(())
+    }
     fn set_skin_texture_bank(&self, bank: Option<&pm_render_contract::SkinTextureBank>) -> Result<()> {
         anyhow::ensure!(bank.is_none(), "backend does not support skin texture banks");
         Ok(())

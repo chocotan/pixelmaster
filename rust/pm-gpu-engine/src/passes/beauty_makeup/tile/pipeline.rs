@@ -91,6 +91,9 @@ impl Pipelines {
                 resource: node.bindings.as_ref().unwrap().buffer.as_entire_binding(),
             },
         ]);
+        if finish == super::super::pipeline::STAGE_MAIN {
+            entries.extend(node.eyelight.as_ref().unwrap().entries());
+        }
         let group = ctx.device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("S6 actual stage windows"),
             layout: &self.stages[finish].get_bind_group_layout(0),

@@ -68,7 +68,7 @@ impl MakeupResourcePlan {
                 },
             ],
             layers: [1, 2, 1, 1],
-            dispatches: if params.is_identity() || !has_coverage {
+            dispatches: if params.is_identity() || (!has_coverage && !params.eyelight.active()) {
                 0
             } else {
                 1

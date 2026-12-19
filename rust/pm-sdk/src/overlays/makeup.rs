@@ -1,10 +1,9 @@
-//! Localized portrait makeup and eye-catchlight overlays:
-//!   - `#68d` Eye Catchlight (12 procedural patterns, Screen-blended inside `LocalToneSemantic::Iris`)
+//! Localized portrait makeup overlays:
 //!   - `#42a` Cosmetic Makeup Suite (Theme + Lipstick + Cheek Blush + Contact Lenses)
 
 use super::palettes::{
-    eval_catchlight_pattern, rgb_to_luma_rec601, smoothstep, MakeupThemePreset, BLUSH_SHADES,
-    BLUSH_SHADE_MAX, CONTACT_SHADES, CONTACT_SHADE_MAX, EYELIGHT_PRESET_MAX, LIPSTICK_SHADES,
+    rgb_to_luma_rec601, smoothstep, MakeupThemePreset, BLUSH_SHADES, BLUSH_SHADE_MAX,
+    CONTACT_SHADES, CONTACT_SHADE_MAX, LIPSTICK_SHADES,
     LIP_SHADE_MAX, MAKEUP_THEMES, MAKEUP_THEME_MAX,
 };
 use super::semantic_cache::{
@@ -88,111 +87,6 @@ fn resolve_shade_layers(
         .filter(|&(id, amt)| (1..=palette.len()).contains(&id) && amt > 1e-3)
         .map(|(id, amt)| (amt, palette[id - 1]))
         .collect()
-}
-
-/// `#68d` Eye Catchlight Overlay (12 patterns, Screen blend strictly clipped to `LocalToneSemantic::Iris`).
-pub(super) fn apply_eye_catchlight_overlay(
-    rgba: &mut [u8],
-    bank: Bank<'_>,
-    analysis: &PhotoAnalysis,
-    table: &CachedSemanticBounds,
-    viewport: &FrameViewport,
-    selection: SlotSelection,
-    params: &AdjustParams,
-) {
-    let el_id = params.eyelight_preset.round() as i32;
-    let el_master = (params.eyelight_amount / 100.0).clamp(0.0, 1.0);
-    let deg_l = el_master * (params.eyelight_left / 100.0).clamp(0.0, 1.0);
-    let deg_r = el_master * (params.eyelight_right / 100.0).clamp(0.0, 1.0);
-    if !((1..=EYELIGHT_PRESET_MAX as i32).contains(&el_id)
-        && el_master > 1e-3
-        && (deg_l > 1e-3 || deg_r > 1e-3))
-    {
-        return;
-    }
-
-    let rot_rad = params.eyelight_rotation.clamp(-90.0, 90.0).to_radians();
-    let (sin_r, cos_r) = rot_rad.sin_cos();
-    let off_x = (params.eyelight_offset_x / 100.0).clamp(-0.5, 0.5);
-    let off_y = (params.eyelight_offset_y / 100.0).clamp(-0.5, 0.5);
-    let flip = params.eyelight_flip > 50.0;
-    let sem_iris = LocalToneSemantic::Iris as usize;
-    let (iris_slots, _) = table.slots_and_bounds(&[sem_iris], selection);
-    if iris_slots == 0 {
-        return;
-    }
-
-    let row_bytes = viewport.row_bytes();
-    for (face_idx, face) in analysis.context.faces.iter().enumerate() {
-        if params.active_face >= 0.0 && params.active_face.round() as usize != face_idx {
-            continue;
-        }
-        let f_slots = face_slot_mask(analysis, face_idx, iris_slots);
-        if f_slots == 0 {
-            continue;
-        }
-        let iris_planes = table.collect_planes(bank, sem_iris, f_slots);
-        let Some(reg) = face.regions else {
-            continue;
-        };
-        let eyes = [(reg.eye_l, deg_l), (reg.eye_r, deg_r)];
-        for (eye, deg) in eyes {
-            if deg <= 1e-3 || eye[2] <= 1.0 {
-                continue;
-            }
-            let cx_u = (eye[0] + 0.5) / viewport.src_wf;
-            let cy_v = (eye[1] + 0.5) / viewport.src_hf;
-            let iris_r_u = (eye[2] * 0.48) / viewport.src_wf;
-            let iris_r_v = (eye[2] * 0.48) / viewport.src_hf;
-            let pad_u = iris_r_u * (1.6 + off_x.abs() * 2.0);
-            let pad_v = iris_r_v * (1.6 + off_y.abs() * 2.0);
-            let bounds = viewport.project_source_box_to_frame(
-                cx_u - pad_u,
-                cy_v - pad_v,
-                cx_u + pad_u,
-                cy_v + pad_v,
-            );
-            let (fx0, fx1, fy0, fy1) = bounds;
-            if fx0 >= fx1 || fy0 >= fy1 {
-                continue;
-            }
-            dispatch_overlay_rows(rgba, row_bytes, bounds, |y, row| {
-                let v_out = viewport.pixel_v(y);
-                let row_map = viewport.mapper.row_mapper(v_out);
-                for x in fx0..fx1 {
-                    let Some((u, v)) = row_map.map_u(viewport.pixel_u(x)) else {
-                        continue;
-                    };
-                    let (i00, i10, i01, i11, tx, ty) =
-                        plane_bilinear_coords(viewport.pw, viewport.ph, u, v);
-                    let iris_m = sample_planes_at(&iris_planes, i00, i10, i01, i11, tx, ty);
-                    if iris_m <= 0.02 {
-                        continue;
-                    }
-                    let mut lx = (u - cx_u) / iris_r_u.max(1e-5) - off_x * 2.0;
-                    let ly = (v - cy_v) / iris_r_v.max(1e-5) - off_y * 2.0;
-                    if flip {
-                        lx = -lx;
-                    }
-                    let rx = lx * cos_r + ly * sin_r;
-                    let ry = -lx * sin_r + ly * cos_r;
-                    let light = eval_catchlight_pattern(el_id as usize, rx, ry);
-                    if light <= 1e-4 {
-                        continue;
-                    }
-                    let alpha = (light * deg * iris_m * 0.92).clamp(0.0, 1.0);
-                    let idx = x * 4;
-                    for c in 0..3 {
-                        let base = row[idx + c] as f32 / 255.0;
-                        // Screen blend keeps dark pupil rich while adding luminous specular catchlight
-                        let screened = base + 1.0 - base * 1.0; // light color is pure white (1.0)
-                        let out = base * (1.0 - alpha) + screened * alpha;
-                        row[idx + c] = (out * 255.0 + 0.5).clamp(0.0, 255.0) as u8;
-                    }
-                }
-            });
-        }
-    }
 }
 
 /// `#42a` Cosmetic Makeup Suite (Theme + Lipstick + Blush + Contact Lenses, zero teeth/sclera bleed).

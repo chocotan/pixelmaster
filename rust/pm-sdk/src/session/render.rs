@@ -37,6 +37,7 @@ impl Session {
         let manual = self.tools.is_active() && !(pre_warp && region.is_none() && self.display_warp().is_some());
         if manual || recipe.params.hdr_enabled || recipe.params.ai_denoise_amount>0.
             || self.doc.analysis.is_some() || overlays::has_active_overlays(&recipe.params)
+            || recipe.params.eyelight_params()?.active()
             || retouch::enabled_with_dir(&recipe.params,self.config.retouch_models_dir.as_deref()) {
             return Ok(false);
         }
@@ -81,6 +82,7 @@ impl Session {
         retouch::validate_feature_geometry(p)?;
         if self.owns_renderer || self.tools.is_active() || p.hdr_enabled || p.ai_denoise_amount > 0.
             || overlays::has_active_overlays(p) || self.sync.raw_owned.has_source()
+            || (self.doc.analysis.is_none() && p.eyelight_params()?.active())
         { return Ok(false); }
         let (w, h) = (target.width(), target.height());
         pm_render_contract::RenderExtent::preview(w, h)?;

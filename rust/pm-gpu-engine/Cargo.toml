@@ -9,6 +9,7 @@ bytemuck = { version = "1", features = ["derive", "min_const_generics"] }
 half = "2"
 pm-cache = { path = "../pm-cache" }
 pm-render-contract = { path = "../pm-render-contract" }
+png = "0.18"
 pollster = "0.4"
 sha2 = "0.10"
 wgpu = "24"

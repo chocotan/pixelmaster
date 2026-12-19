@@ -1,10 +1,8 @@
-//! Curated color palettes, makeup theme presets, Rec.601 luma, smoothstep, and procedural
-//! studio eye-catchlight patterns shared across portrait semantic overlays.
+//! Curated color palettes, makeup theme presets, Rec.601 luma and smoothstep.
 
 use pm_render_contract::gpu_abi::color_constants::REC601_LUMA;
 
 pub(super) const HAIR_PRESET_MAX: usize = 13;
-pub(super) const EYELIGHT_PRESET_MAX: usize = 12;
 pub(super) const LIP_SHADE_MAX: usize = 10;
 pub(super) const BLUSH_SHADE_MAX: usize = 8;
 pub(super) const CONTACT_SHADE_MAX: usize = 8;
@@ -104,6 +102,7 @@ pub(super) fn smoothstep(edge0: f32, edge1: f32, x: f32) -> f32 {
     t * t * (3.0 - 2.0 * t)
 }
 
+#[cfg(test)]
 /// Evaluate one of 12 original procedural studio catchlight patterns in normalized iris coordinates
 /// `(nx, ny) in [-1, 1]`, returning intensity in `[0, 1]`.
 #[inline]

@@ -83,6 +83,7 @@ pub struct MakeupTileImages<'a> {
     pub resource_owner: &'a wgpu::Device,
 }
 pub struct MakeupTileFactory<'ctx> {
+    eyelight_cache: super::super::eyelight_assets::Cache,
     pub(super) context: &'ctx GpuContext,
     pub(super) boundary: MakeupBoundary,
     pub(super) pipelines: pipeline::Pipelines,
@@ -91,6 +92,7 @@ impl<'ctx> MakeupTileFactory<'ctx> {
     pub fn new(context: &'ctx GpuContext, boundary: MakeupBoundary) -> Result<Self> {
         context.check()?;
         Ok(Self {
+            eyelight_cache: Default::default(),
             context,
             boundary,
             pipelines: pipeline::Pipelines::new(context, boundary)?,
@@ -127,6 +129,7 @@ impl<'ctx> MakeupTileFactory<'ctx> {
             images,
             reservation,
             MakeupSlotMask::UNIFORM_ALL,
+            None,
         )
     }
     #[allow(clippy::too_many_arguments)]
@@ -140,6 +143,7 @@ impl<'ctx> MakeupTileFactory<'ctx> {
         images: MakeupTileImages<'a>,
         reservation: &'a MakeupTileReservation,
         selected_slot_mask: u64,
+        bank: Option<&pm_render_contract::eye_material::EyelightBank>,
     ) -> Result<MakeupTileNode<'a, 'ctx>> {
         let ctx = self.context;
         ctx.check()?;
@@ -235,6 +239,9 @@ impl<'ctx> MakeupTileFactory<'ctx> {
         } else {
             None
         };
+        let eyelight = if active {
+            Some(super::super::eye_mesh::Bindings::prepare(ctx, pool, &self.eyelight_cache, params.eyelight, &mut packed, bank, params.active_face)?)
+        } else { None };
         let uniforms = if active {
             ctx.device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
             ctx.device.push_error_scope(wgpu::ErrorFilter::Validation);
@@ -269,6 +276,7 @@ impl<'ctx> MakeupTileFactory<'ctx> {
             inputs,
             images,
             bindings,
+            eyelight,
             uniforms,
             _reservation: reservation,
         })
@@ -280,6 +288,7 @@ pub struct MakeupTileNode<'a, 'ctx> {
     pub(super) inputs: MakeupTileInputs<'a>,
     pub(super) images: MakeupTileImages<'a>,
     pub(super) bindings: Option<luts::Bindings<'a>>,
+    pub(super) eyelight: Option<super::super::eye_mesh::Bindings>,
     pub(super) uniforms: Option<[wgpu::Buffer; 2]>,
     _reservation: &'a MakeupTileReservation,
 }

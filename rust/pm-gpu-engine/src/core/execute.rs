@@ -422,7 +422,7 @@ impl CorePipeline {
         };
         roi.mip = source_key.roi.mip;
         let mut prepared_state = Some((input, source_key, source_hit, guide));
-        let portrait_has_coverage = portrait.as_ref().is_some_and(|p| p.has_beauty_coverage());
+        let portrait_has_coverage = portrait.as_ref().is_some_and(|p| p.has_beauty_coverage() || portrait_params.makeup.eyelight.active());
         let wide = native.is_some() || source.is_f32() || portrait_has_coverage
             || repair.is_some() || self.resources.alpha_wide();
         let s1_wide = native.is_some() || source.is_f32()

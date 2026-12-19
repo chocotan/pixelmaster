@@ -201,10 +201,7 @@ impl Session {
             let engine = self.engine.as_deref().context("renderer unavailable")?;
             if face_changed {
                 pm_render_contract::span_timing::measure("prepare.faceMask", "backend.prepare", || -> Result<()> {
-                    if let Some((w, h, mask)) =
-                        masks::build_portrait_mask_rgba(&analysis, params.active_face)
-                    {
-                        engine.set_selected_face_mask_rgba(w, h, &mask, params.active_face)?;
+                    if pipeline::upload_selected_portrait(engine, &analysis, params.active_face)? {
                         // Replacing the portrait resource also clears the GPU skin bank.
                         self.sync.skin_texture = None;
                     }

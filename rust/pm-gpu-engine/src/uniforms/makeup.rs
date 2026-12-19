@@ -7,6 +7,7 @@ use pm_render_contract::semantics::LocalToneSemantic;
 
 #[derive(Clone, Copy, Debug, Default)]
 pub struct MakeupParams {
+    pub eyelight: pm_render_contract::eye_material::EyeMaterialParams,
     pub teeth_white: f32,
     pub teeth_desaturation: f32,
     pub teeth_brightness: f32,
@@ -55,6 +56,7 @@ impl MakeupParams {
         ]
     }
     pub fn validate(&self) -> Result<()> {
+        self.eyelight.validate().map_err(anyhow::Error::msg)?;
         ensure!(
             !matches!(self.active_face, ActiveFace::Index(i) if i >= LocalToneSemantic::PERSON_SLOTS as u32),
             "S6 activeFace index outside person slot range"
@@ -74,7 +76,7 @@ impl MakeupParams {
     }
     pub fn is_identity(&self) -> bool {
         let v = self.values();
-        !(self.teeth_white > 0. && (self.teeth_desaturation > 0. || self.teeth_brightness > 0.)
+        !(self.eyelight.active() || self.teeth_white > 0. && (self.teeth_desaturation > 0. || self.teeth_brightness > 0.)
             || self.eye_bright > 0.
             || self.eye_red > 0.
             || v[8..].iter().any(|x| x.abs() > 0.))
@@ -90,6 +92,15 @@ impl MakeupParams {
             || self.eye_enhance > 0.1
             || self.eye_saturation.abs() > 0.1
             || self.eye_luma.abs() > 0.1
+    }
+    // Include the per-mesh controls in the graph and tile key, independent of the uniform ABI.
+    pub(crate) fn control_bytes(&self) -> Vec<u8> {
+        let mut bytes = bytemuck::bytes_of(&self.pack()).to_vec();
+        let e = self.eyelight;
+        if e.active() {
+            bytes.extend_from_slice(bytemuck::cast_slice(&[e.amount, e.gains[0], e.gains[1], e.rotation, e.offset[0], e.offset[1]]));
+        }
+        bytes
     }
     pub(crate) fn pack(&self) -> MakeupUniform {
         let mut p = MakeupUniform::zeroed();
@@ -128,6 +139,10 @@ impl MakeupParams {
             self.lip_stereo,
         ]
         .map(|v| v / 100.);
+        if self.eyelight.active() {
+            p.eye_hl[2] = self.eyelight.preset;
+            p.eye_hl[3] = u32::from(self.eyelight.mirror);
+        }
         p.flags[0] = self.eye_stereo.to_bits();
         p
     }
@@ -154,6 +169,7 @@ pub struct MakeupUniform {
     pub flags: [u32; 4],
     pub pose: [[f32; 4]; LocalToneSemantic::PERSON_SLOTS * 2],
     pub lut_offsets: [[u32; 4]; 3],
+    /// Highlight ROI count, active iris count, preset, mirror.
     pub eye_hl: [u32; 4],
     pub eye_rects: [[f32; 4]; EYE_HIGHLIGHT_MAX_EYES],
     pub eye_owners: [[u32; 4]; EYE_HIGHLIGHT_MAX_EYES.div_ceil(4)],

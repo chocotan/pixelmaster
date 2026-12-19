@@ -2,6 +2,7 @@ use super::fixtures::{base, Case, FH, FW, H, SH, SW, W};
 use pm_gpu_engine::passes::beauty_makeup::*;
 fn active() -> MakeupParams {
     MakeupParams {
+        eyelight: Default::default(),
         teeth_white: 87.,
         teeth_desaturation: 90.,
         teeth_brightness: 75.,

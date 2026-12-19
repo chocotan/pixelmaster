@@ -106,7 +106,7 @@ pub(super) const EYES_SECTION: Section = Section {
                     kind: Kind::PresetGrid {
                         presets: EYELIGHT_PRESETS,
                         amount_field: |p| &mut p.eyelight_amount,
-                        default_amount: 65.,
+                        default_amount: 70.,
                         columns: 4,
                         children_when_selected: true,
                     },
@@ -115,9 +115,9 @@ pub(super) const EYES_SECTION: Section = Section {
                         control!(eyelight_amount, "眼神光强度", [], modifier_only: true),
                         control!(eyelight_left, "左眼强度", [], default: 100., modifier_only: true),
                         control!(eyelight_right, "右眼强度", [], default: 100., modifier_only: true),
-                        control!(eyelight_rotation, "旋转角度", [], min: -90., max: 90., modifier_only: true),
-                        control!(eyelight_offset_x, "水平位置", [], min: -50., max: 50., modifier_only: true),
-                        control!(eyelight_offset_y, "垂直位置", [], min: -50., max: 50., modifier_only: true),
+                        control!(eyelight_rotation, "旋转角度", [], min: -180., max: 180., modifier_only: true),
+                        control!(eyelight_offset_x, "水平位置", [], min: -100., max: 100., modifier_only: true),
+                        control!(eyelight_offset_y, "垂直位置", [], min: -100., max: 100., modifier_only: true),
                         control!(eyelight_flip, "水平翻转", [], kind: Kind::Switch, modifier_only: true),
                     ]
                 ),

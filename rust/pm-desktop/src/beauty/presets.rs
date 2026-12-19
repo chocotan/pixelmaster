@@ -57,17 +57,17 @@ pub(crate) const HAIR_COLOR_PRESETS: &[SwatchPreset] = &[
 pub(crate) const EYELIGHT_PRESETS: &[SwatchPreset] = &[
     swatch!(0, "无"),
     swatch!(1, "柔光圆"),
-    swatch!(2, "椭圆窗"),
-    swatch!(3, "双灯条"),
-    swatch!(4, "四格窗"),
-    swatch!(5, "环形灯"),
-    swatch!(6, "月牙光"),
-    swatch!(7, "星芒点"),
-    swatch!(8, "蝴蝶光"),
-    swatch!(9, "柔方灯"),
-    swatch!(10, "自然天光"),
-    swatch!(11, "八角伞"),
-    swatch!(12, "双珍珠"),
+    swatch!(2, "碎光源"),
+    swatch!(3, "椭圆反光"),
+    swatch!(4, "自然窗光"),
+    swatch!(5, "双方灯"),
+    swatch!(6, "蓝红光点"),
+    swatch!(7, "双点反光"),
+    swatch!(8, "弧形反光"),
+    swatch!(9, "八角灯"),
+    swatch!(10, "环形灯"),
+    swatch!(11, "长条窗"),
+    swatch!(12, "双八角灯"),
 ];
 
 pub(crate) const MAKEUP_THEME_PRESETS: &[SwatchPreset] = &[

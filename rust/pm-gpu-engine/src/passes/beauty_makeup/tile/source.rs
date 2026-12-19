@@ -50,5 +50,21 @@ pub fn tile_shader_from_components(boundary: MakeupBoundary, components: &str) -
         @group(0) @binding(22) var<uniform> tile:TileWindow;\n\
         fn tile_global_xy(xy:vec2i)->vec2i {return clamp(xy,vec2i(0),tile.canvas.xy-1);}\n\
         fn tile_source_xy(xy:vec2i)->vec2i {return tile_global_xy(xy)-tile.source.xy;}\n");
-    production_shader_from_components(boundary, &source)
+    // Fit the generated window variant in the S6 source budget. Keep function
+    // boundaries visible in driver diagnostics and leave the component files readable.
+    let shader = production_shader_from_components(boundary, &source);
+    let mut compact = String::with_capacity(shader.len());
+    let mut width = 0;
+    for line in shader.lines() {
+        let code = line.split("//").next().unwrap().trim();
+        if code.is_empty() { continue; }
+        if width > 0 && (width + code.len() > 160 || code.starts_with("fn ")) {
+            compact.push('\n');
+            width = 0;
+        }
+        compact.push_str(code);
+        compact.push(' ');
+        width += code.len() + 1;
+    }
+    compact
 }

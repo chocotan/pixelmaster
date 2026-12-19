@@ -24,6 +24,7 @@ pub fn producer() -> MakeupTileProducerKey {
 }
 pub fn params() -> MakeupParams {
     MakeupParams {
+        eyelight: Default::default(),
         teeth_white: 87.,
         teeth_desaturation: 82.,
         teeth_brightness: 76.,

@@ -42,7 +42,8 @@ impl Session {
 
 // S3/S4/S6 primary controls consume portrait sidecars; passive defaults do not enable them.
 pub(crate) fn portrait_uses_analysis(p: &AdjustParams) -> bool {
-    masks::skin_texture::requested(p) || pipeline::geometry_sidecar_required(p) || overlays::has_active_overlays(p)
+    p.eyelight_params().is_ok_and(|params| params.active())
+        || masks::skin_texture::requested(p) || pipeline::geometry_sidecar_required(p) || overlays::has_active_overlays(p)
         || (p.skin_tone_preset != 0.0 && p.skin_tone_preset_amount != 0.0)
         || (p.teeth_white > 0.0 && (p.teeth_desaturation > 0.0 || p.teeth_brightness > 0.0))
         || [p.skin_smooth, p.neutral_gray_stereoscopic, p.blemish,

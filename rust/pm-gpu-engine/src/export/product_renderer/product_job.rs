@@ -36,6 +36,8 @@ pub fn with_product_renderer<C:JobSnapshotCurrent,R>(resources:ExportResourceBor
     let (face_material,(semantic_metadata,semantic_bytes))=resources.sidecars.export_mask_banks();
     let hlf_material=resources.sidecars.export_hlf_materials();
     let eye_bank=resources.sidecars.export_eye_highlight();
+    let eyelight=resources.sidecars.export_eyelight();
+    let light_active=portrait.makeup.eyelight.active();
     let skin_bank=resources.sidecars.export_skin_texture();
     if let Some(bank)=&skin_bank {
         ensure!(bank.full_extent==params.geometry.full_size,"skin texture bank and export source differ");
@@ -151,7 +153,7 @@ pub fn with_product_renderer<C:JobSnapshotCurrent,R>(resources:ExportResourceBor
         let local_dehaze=records.iter().any(|r|r.values[9]!=0.);
         let s2_active=params.denoise.luminance_amount!=0.||params.denoise.chroma_amount!=0.||params.denoise.dehaze!=0.||local_dehaze;
         let portrait_active=!portrait.skin.is_identity()||!portrait.makeup.is_identity();
-        let s1_wide=hdr.is_some()||source.is_f32()||s3_active||(has_coverage&&portrait_active&&!s2_active)||repair.is_some()||source.alpha_is_wide();
+        let s1_wide=hdr.is_some()||source.is_f32()||s3_active||((has_coverage||light_active)&&portrait_active&&!s2_active)||repair.is_some()||source.alpha_is_wide();
         let s1_format=if s1_wide{wgpu::TextureFormat::Rgba32Float}else{wgpu::TextureFormat::Rgba16Float};
         let s2_format=if hdr.is_some()||s3_active{wgpu::TextureFormat::Rgba32Float}else{wgpu::TextureFormat::Rgba16Float};
         let working_format=if has_skin&&!portrait.skin.is_identity()||s3_active {wgpu::TextureFormat::Rgba32Float}
@@ -196,14 +198,14 @@ pub fn with_product_renderer<C:JobSnapshotCurrent,R>(resources:ExportResourceBor
         temporary.push(pool.acquire(&ctx.device,assets_plan.keys[3])?);let horizontal=temporary.last().unwrap().texture.clone();
         let makeup_assets=MakeupResources {curves:&assets[0],contour:&assets[1],catchlight_raw:&raw,catchlight_horizontal:&horizontal};
         let _upload=pool.reserve_external(139264)?;makeup_assets.upload_assets(&ctx.queue)?;ctx.queue.submit([]);ctx.device.poll(wgpu::Maintain::Wait);ctx.check()?;drop(_upload);
-        let need_masks_gpu=has_face&&((!portrait.skin.is_identity()&&has_skin)||(!portrait.makeup.is_identity()&&has_coverage));
+        let need_masks_gpu=has_face&&((!portrait.skin.is_identity()&&has_skin)||(!portrait.makeup.is_identity()&&(has_coverage||light_active)));
         face.prepare_gpu(ctx,pool,need_masks_gpu,None)?;
         if let Some(sem)=semantics.as_mut() {
             let shared=sidecars.resident_ai().filter(|m|m.metadata==sem.metadata);
             sem.prepare_gpu(ctx,pool,need_masks_gpu,shared)?;
         }
         let producer=MakeupTileProducerKey {source_id,source_epoch:snapshot.revisions.source_revision,source_fields:source_fields_producer_with_optical(snapshot,params.geometry,mip,optical_window)?,
-            semantics:semantic_revision,selected_face:face_revision,makeup_pose:fingerprint(&(format!("{poses:?}"),eye_bank.as_ref().map(|b|b.revision()))),input_domain:fingerprint(&(format!("{snapshot:?}{params:?}{portrait:?}{hdr:?}"),optical_key))};
+            semantics:semantic_revision,selected_face:face_revision,makeup_pose:fingerprint(&(format!("{poses:?}"),eye_bank.as_ref().map(|b|b.revision()),eyelight.as_ref().map(|b|b.revision()))),input_domain:fingerprint(&(format!("{snapshot:?}{params:?}{portrait:?}{hdr:?}"),optical_key))};
         let boundary=if hdr.is_some(){MakeupBoundary::NativeDisplaySrgbF32}else if working_format==wgpu::TextureFormat::Rgba16Float {MakeupBoundary::LegacyLinearF16}else{MakeupBoundary::LegacyLinearF32};
         let windows=ProductWindows {full_source:params.geometry.full_size,full_canvas:params.geometry.canvas_size,mip,boundary,makeup:portrait.makeup,has_coverage,producer};
         let skin=SkinToneInputs {masks:has_face.then(||SkinMasks {face:face.packed(),semantics:semantics.as_ref().map(MaskBank::packed),active_face:portrait.skin.active_face,has_skin}),
@@ -223,7 +225,7 @@ pub fn with_product_renderer<C:JobSnapshotCurrent,R>(resources:ExportResourceBor
         let mut renderer=ExportProductRenderer::for_precision(ctx,ProductResources {pool,registry,original_mip:original_descriptor,prepared_scene:&mut scene,prepared_window_pixels,
             warp:warp_window,person:person_window,optical_lut:optical_window,guide:&guide,statistics:&tone_statistics,local_controls:local.as_ref(),local_color:color.as_ref(),skin,makeup,makeup_assets,
             repair:repair_canvas(),curves},params,portrait,hdr,windows,ledger.clone(),snapshot,current,s1_format,working_format)?
-            .with_makeup_slot_mask(makeup_slot_mask);
+            .with_makeup_slot_mask(makeup_slot_mask,eyelight.as_deref());
         consume(original.as_mut(),&mut renderer)
     })();
     if result.is_err() {ctx.queue.submit([]);ctx.device.poll(wgpu::Maintain::Wait);}

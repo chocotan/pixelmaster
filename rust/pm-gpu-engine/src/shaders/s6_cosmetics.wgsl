@@ -101,7 +101,9 @@ fn probe_after_red(@builtin(global_invocation_id) id:vec3u) {
 fn main(@builtin(global_invocation_id) id:vec3u) {
     if any(id.xy>=textureDimensions(output)) {return;}let xy=vec2i(id.xy);
     let original=textureLoad(source,xy,0);let uv=textureLoad(geometry,xy,0).xy;
-    var rgb=clamp(clean(remove_red(before_eye_red(xy,uv),xy,uv)),vec3f(0.),vec3f(1.));
+    var lit = before_eye_red(xy,uv);
+    if p.eye_hl.y>0u { lit = eyelight(vec4f(lit,original.a),xy,uv).rgb; }
+    var rgb=clamp(clean(remove_red(lit,xy,uv)),vec3f(0.),vec3f(1.));
     if p.face.y>0.001 {
         let pouch=clamp(mask(uv,PM_FACE_MASK_UNDER_EYE_POUCH,false)*mask(uv,PM_FACE_MASK_SKIN_AND_NECK,false),0.,1.);
         if pouch>0. {
@@ -114,6 +116,6 @@ fn main(@builtin(global_invocation_id) id:vec3u) {
     }
     rgb=lips(eyelids(face_contour(rgb,uv),uv),uv);
     // Avoid a display round trip only when eye bright and all other makeup left the pixel unchanged.
-    if p.eyes.x>0. && all(rgb==input_display(original.rgb)) {textureStore(output,xy,original);return;}
+    if (p.eyes.x>0. || p.eye_hl.z>0u) && all(rgb==input_display(original.rgb)) {textureStore(output,xy,original);return;}
     textureStore(output,xy,vec4f(output_rgb(rgb,original.rgb),original.a));
 }

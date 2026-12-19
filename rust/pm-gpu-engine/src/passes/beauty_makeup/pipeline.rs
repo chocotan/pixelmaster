@@ -5,7 +5,7 @@ use std::borrow::Cow;
 use wgpu::util::DeviceExt;
 /// Build-time WGSL ABI header emitted from `pm_render_contract::gpu_abi`.
 pub const SHARED_ABI_WGSL: &str = include_str!(concat!(env!("OUT_DIR"), "/shared_abi.wgsl"));
-pub const SHADER_COMPONENTS: [&str; 3] = ["s6_common.wgsl", "s6_eyes.wgsl", "s6_cosmetics.wgsl"];
+pub const SHADER_COMPONENTS: [&str; 4] = ["s6_common.wgsl", "s6_eyes.wgsl", "s6_eyelight.wgsl", "s6_cosmetics.wgsl"];
 pub fn shader_source() -> &'static str {
     concat!(
         include_str!(concat!(env!("OUT_DIR"), "/shared_abi.wgsl")),
@@ -13,6 +13,8 @@ pub fn shader_source() -> &'static str {
         include_str!("../../shaders/s6_common.wgsl"),
         "\n",
         include_str!("../../shaders/s6_eyes.wgsl"),
+        "\n",
+        include_str!("../../shaders/s6_eyelight.wgsl"),
         "\n",
         include_str!("../../shaders/s6_cosmetics.wgsl")
     )
@@ -201,6 +203,9 @@ impl Pipelines {
             wgpu::BindGroupEntry { binding: 9, resource: highlights.as_entire_binding() },
             wgpu::BindGroupEntry { binding: 10, resource: luts.buffer.as_entire_binding() },
         ]);
+        if finish == STAGE_MAIN {
+            entries.extend(node.eyelight.as_ref().unwrap().entries());
+        }
         let layout = self.stages[finish].get_bind_group_layout(0);
         let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("S6 stage resources"),

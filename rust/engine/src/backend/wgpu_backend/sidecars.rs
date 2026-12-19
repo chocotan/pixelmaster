@@ -42,6 +42,14 @@ impl WgpuBackend {
             .context("eye highlight masks require active source")?;
         self.engine.set_eye_highlight_bank(bank)
     }
+    pub fn set_eyelight_bank(
+        &self,
+        bank: Option<&pm_render_contract::eye_material::EyelightBank>,
+    ) -> Result<()> {
+        let state = self.state()?;
+        state.source.context("eyelight meshes require active source")?;
+        self.engine.set_eyelight_bank(bank)
+    }
     pub fn set_skin_texture_bank(
         &self,
         bank: Option<&pm_render_contract::SkinTextureBank>,

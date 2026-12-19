@@ -1,6 +1,5 @@
 //! Pure-Rust portrait semantic overlays (<1.5ms/frame across Preview, Region, and Full Export):
 //!   - #76b Hair Color Selection (13 curated shades masked strictly by `LocalToneSemantic::Hair`)
-//!   - #68d Eye Catchlight Overlay (12 procedural studio catchlights Screen-blended inside `LocalToneSemantic::Iris`)
 //!   - #37c Skin Tone Eyedropper Target Color & 64×64 ROI `>0.3` skin-mask color sampler
 //!   - #42a Cosmetic Makeup Suite (Theme + Lipstick + Cheek Blush + Contact Lenses)
 
@@ -27,9 +26,6 @@ use pm_render_contract::semantics::BANK_STRIDE;
 #[inline]
 pub fn has_active_overlays(params: &AdjustParams) -> bool {
     (params.hair_color_preset.round() >= 1.0 && params.hair_color_amount > 0.1)
-        || (params.eyelight_preset.round() >= 1.0
-            && params.eyelight_amount > 0.1
-            && (params.eyelight_left > 0.1 || params.eyelight_right > 0.1))
         || params.skin_picker_amount > 0.1
         || (params.makeup_lip_color.round() >= 1.0 && params.makeup_lip_amount > 0.1)
         || (params.makeup_blush_color.round() >= 1.0 && params.makeup_blush_amount > 0.1)
@@ -37,7 +33,7 @@ pub fn has_active_overlays(params: &AdjustParams) -> bool {
         || (params.makeup_theme.round() >= 1.0 && params.makeup_theme_amount > 0.1)
 }
 
-/// Apply `#76b` 13-color hair tint, `#68d` 12-pattern Screen catchlight, `#37c` skin-picker tone match,
+/// Apply `#76b` 13-color hair tint, `#37c` skin-picker tone match,
 /// and `#42a` cosmetic makeup in-place on an RGBA8 frame (`frame_w × frame_h`) covering source/output
 /// rect `[origin_x, origin_y, region_w, region_h]` within full output dimensions `(full_w, full_h)`.
 pub fn apply_frame_overlays(
@@ -108,9 +104,6 @@ pub(crate) fn apply_frame_overlays_with_optical(
     let table = cached_semantic_bounds_for_analysis(analysis, bank, viewport.pw, viewport.ph);
 
     hair_skin::apply_hair_and_skin_overlays(rgba, bank, &table, &viewport, selection, params);
-    makeup::apply_eye_catchlight_overlay(
-        rgba, bank, analysis, &table, &viewport, selection, params,
-    );
     makeup::apply_cosmetic_makeup_overlays(
         rgba, bank, analysis, &table, &viewport, selection, params,
     );

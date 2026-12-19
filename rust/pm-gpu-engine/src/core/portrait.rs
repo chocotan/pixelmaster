@@ -116,7 +116,7 @@ impl PortraitStage {
                 "portrait input selection differs from frame controls"
             );
             ensure!(!crate::passes::portrait_beauty::composition::native_enabled(&params.beauty) || params.beauty.unify[1] <= 0. || inputs.masks().1.is_some(), "active S3 body unification requires the real four-person x17 semantic bank");
-            if !params.makeup.is_identity() && inputs.has_coverage {
+            if !params.makeup.is_identity() && (inputs.has_coverage || params.makeup.eyelight.active()) {
                 let (_, semantics) = inputs.masks();
                 ensure!(
                     !params.makeup.needs_semantics() || semantics.is_some(),
@@ -274,7 +274,7 @@ impl PortraitStage {
         roi: NodeRoi,
         boundary: MakeupBoundary,
     ) -> Result<(wgpu::Texture, NodeKey)> {
-        let Some(portrait) = portrait.filter(|p| p.has_coverage && !params.is_identity()) else {
+        let Some(portrait) = portrait.filter(|p| (p.has_coverage || params.eyelight.active()) && !params.is_identity()) else {
             stats.bypasses += 1;
             return Ok((input.clone(), upstream));
         };
@@ -284,11 +284,12 @@ impl PortraitStage {
         let key = NodeKey {
             node: NodeId::BeautyMakeup,
             upstream: upstream.fingerprint(),
-            parameters: fingerprint(&(params.values().map(f32::to_bits), boundary)),
+            parameters: fingerprint(&(params.control_bytes(), boundary)),
             sidecars: fingerprint(&(
                 portrait.version,
                 geometry_key.fingerprint(),
                 portrait.eye_highlight.as_ref().map(|bank| bank.revision()),
+                portrait.eyelight.as_ref().map(|bank| bank.revision()),
             )),
             roi,
         };
@@ -354,6 +355,7 @@ impl PortraitStage {
             },
             Some(resources),
             portrait.selected_slot_mask,
+            portrait.eyelight.as_deref(),
         )?;
         batch.reserve_buffers(pool, node.buffer_bytes())?;
         node.encode(&ctx.device, encoder.as_mut().unwrap(), input, &output)?;

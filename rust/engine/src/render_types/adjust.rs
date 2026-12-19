@@ -4,6 +4,30 @@ use crate::{crop, point_color};
 use super::serde_banks::{serde_local_adjustment_bank, serde_local_hsl_bank, serde_point_colors, serde_local_curve_active};
 
 impl AdjustParams {
+    /// Keep the eight numeric recipe controls copyable; only S6 consumes normalized gains.
+    pub fn eyelight_params(&self) -> anyhow::Result<pm_render_contract::eye_material::EyeMaterialParams> {
+        use pm_render_contract::eye_material::EyeMaterialParams;
+        anyhow::ensure!(
+            self.eyelight_preset.fract() == 0. && (0.0..=12.0).contains(&self.eyelight_preset),
+            "eyelightPreset must be an integer 0..12"
+        );
+        anyhow::ensure!(
+            (0.0..=100.0).contains(&self.eyelight_flip),
+            "eyelightFlip must be in 0..100"
+        );
+        let params = EyeMaterialParams {
+            preset: self.eyelight_preset as u32,
+            amount: self.eyelight_amount / 100.,
+            gains: [self.eyelight_left / 100., self.eyelight_right / 100.],
+            rotation: self.eyelight_rotation,
+            offset: [self.eyelight_offset_x, self.eyelight_offset_y],
+            mirror: self.eyelight_flip == 1. || self.eyelight_flip > 50.,
+            ..Default::default()
+        };
+        params.validate().map_err(anyhow::Error::msg)?;
+        Ok(params)
+    }
+
     pub fn skin_texture_values(&self) -> SkinTextureValues {
         SkinTextureValues {
             gloss: self.skin_glow,
@@ -468,10 +492,10 @@ pub struct AdjustParams {
     pub eyelight_amount: f32,        // 0..100 眼神光总强度
     pub eyelight_left: f32,          // 0..100 左眼眼神光强度 (default 100)
     pub eyelight_right: f32,         // 0..100 右眼眼神光强度 (default 100)
-    pub eyelight_rotation: f32,      // -90..90 旋转角度
-    pub eyelight_offset_x: f32,      // -50..50 水平偏移
-    pub eyelight_offset_y: f32,      // -50..50 垂直偏移
-    pub eyelight_flip: f32,          // 0/100 水平翻转
+    pub eyelight_rotation: f32,      // -180..180 旋转角度
+    pub eyelight_offset_x: f32,      // -100..100 水平偏移
+    pub eyelight_offset_y: f32,      // -100..100 垂直偏移
+    pub eyelight_flip: f32,          // 0/1 or legacy 0/100 水平翻转
     pub skin_picker_amount: f32,     // 0..100 肤色吸管目标统一强度
     pub skin_picker_r: f32,          // 0..255 目标肤色 R
     pub skin_picker_g: f32,          // 0..255 目标肤色 G

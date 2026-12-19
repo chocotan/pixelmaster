@@ -16,10 +16,6 @@ pub(crate) fn backend_params(session: &Session, params: &AdjustParams) -> Adjust
     let params = retouch::without_retouch_model_params(*params, false, false, false, false);
     AdjustParams {
         hair_color_preset: d.hair_color_preset, hair_color_amount: d.hair_color_amount,
-        eyelight_preset: d.eyelight_preset, eyelight_amount: d.eyelight_amount,
-        eyelight_left: d.eyelight_left, eyelight_right: d.eyelight_right,
-        eyelight_rotation: d.eyelight_rotation, eyelight_offset_x: d.eyelight_offset_x,
-        eyelight_offset_y: d.eyelight_offset_y, eyelight_flip: d.eyelight_flip,
         skin_picker_amount: d.skin_picker_amount, skin_picker_r: d.skin_picker_r,
         skin_picker_g: d.skin_picker_g, skin_picker_b: d.skin_picker_b,
         makeup_lip_color: d.makeup_lip_color, makeup_lip_amount: d.makeup_lip_amount,
@@ -402,6 +398,24 @@ fn restore_skin_texture(guard: &Session) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Return whether the portrait resource was replaced. S6 still needs a face
+/// binding for landmark-only analysis, but that must not invent skin coverage.
+pub(crate) fn upload_selected_portrait(
+    engine: &dyn RenderBackend,
+    analysis: &PhotoAnalysis,
+    active_face: f32,
+) -> anyhow::Result<bool> {
+    let eyes = masks::build_eyelight_bank(analysis);
+    let mask = masks::build_portrait_mask_rgba(analysis, active_face);
+    if let Some((w, h, rgba)) = &mask {
+        engine.set_selected_face_mask_rgba(*w, *h, rgba, active_face)?;
+    } else if eyes.is_some() {
+        engine.set_selected_face_mask_rgba(1, 1, &[0; 4], active_face)?;
+    }
+    engine.set_eyelight_bank(eyes.as_ref())?;
+    Ok(mask.is_some() || eyes.is_some())
+}
+
 pub(crate) fn upload_analysis_to_engine(
     engine: &dyn RenderBackend,
     analysis: &PhotoAnalysis,
@@ -418,9 +432,7 @@ pub(crate) fn upload_analysis_to_engine(
             engine.set_local_mask_bank(w, h, layout as u16, bank)?;
         }
     }
-    if let Some((w, h, rgba)) = masks::build_portrait_mask_rgba(analysis, active_face) {
-        engine.set_selected_face_mask_rgba(w, h, &rgba, active_face)?;
-    }
+    upload_selected_portrait(engine, analysis, active_face)?;
     if let Some(atlas) = masks::build_hlf_atlas(analysis, active_face) {
         engine.set_hlf_data(atlas.width, atlas.height, &atlas.rgba, &atlas.regions, true)?;
     }

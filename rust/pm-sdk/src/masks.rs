@@ -2,12 +2,14 @@ pub(crate) mod constants;
 mod body_hlf;
 mod geometry;
 mod eye_highlight;
+mod eye_mesh;
 pub(crate) mod skin_texture;
 mod hlf;
 mod overlay;
 mod warp;
 
 pub(crate) use eye_highlight::build_eye_highlight_bank;
+pub(crate) use eye_mesh::build_eyelight_bank;
 pub(crate) use body_hlf::build_hlf_atlas;
 
 pub(crate) use geometry::{

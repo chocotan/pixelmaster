@@ -48,6 +48,7 @@ pub struct ExportProductRenderer<'a,'ctx,C> {
     pub(super) local_color:Option<&'a LocalColorBindings>,
     pub(super) skin_inputs:SkinToneInputs<'a>,
     pub(super) makeup_inputs:MakeupTileInputs<'a>,
+    pub(super) eyelight:Option<&'a pm_render_contract::eye_material::EyelightBank>,
     pub(super) makeup_slot_mask:u64,
     pub(super) makeup_assets:MakeupResources<'a>,
     pub(super) repair:Option<RepairCanvas<'a>>,
@@ -86,7 +87,7 @@ impl<'a,'ctx,C:JobSnapshotCurrent> ExportProductRenderer<'a,'ctx,C> {
         snapshot.validate()?;resources.guide.snapshot.require(snapshot)?;resources.statistics.snapshot.require(snapshot)?;
         portrait.validate()?;resources.curves.validate()?;
         ensure!(params.geometry.full_size==windows.full_source && params.geometry.canvas_size==windows.full_canvas
-            && windows.makeup.values()==portrait.makeup.values(),"product window controls/geometry differ");
+            && windows.makeup.eyelight==portrait.makeup.eyelight && windows.makeup.values()==portrait.makeup.values(),"product window controls/geometry differ");
         // Revisions also track empty clears and inactive banks; they do not imply active inputs.
         ensure!(snapshot.revisions.sidecars.local_hsl==0 || resources.local_color.is_some(),"active local color bindings are missing");
         ensure!(hdr.as_ref().is_none_or(|h|h.is_hdr()),"Float product requires an actual native HDR companion");
@@ -116,10 +117,11 @@ impl<'a,'ctx,C:JobSnapshotCurrent> ExportProductRenderer<'a,'ctx,C> {
         Ok(Self {ctx,pool:std::rc::Rc::new(RefCell::new(resources.pool)),registry:resources.registry,original:resources.original_mip,prepared_scene:resources.prepared_scene,prepared_window_pixels:resources.prepared_window_pixels,
             warp:resources.warp,person:resources.person,optical_lut:resources.optical_lut,guide:resources.guide,statistics:resources.statistics,
             local_controls:resources.local_controls,local_color:resources.local_color,skin_inputs:resources.skin,
-            makeup_inputs:resources.makeup,makeup_slot_mask:0,makeup_assets:resources.makeup_assets,repair:resources.repair,curves:resources.curves,
+            makeup_inputs:resources.makeup,eyelight:None,makeup_slot_mask:0,makeup_assets:resources.makeup_assets,repair:resources.repair,curves:resources.curves,
             params,s1_format,tone_format,portrait,hdr,windows,snapshot,current,ledger,s1,s4,s5,s6,s7,fields,repair_pass,binding:std::rc::Rc::new(RefCell::new(None)),_assets:assets,_ledger:charge})
     }
-    pub(super) fn with_makeup_slot_mask(mut self, mask: u64) -> Self {
+    pub(super) fn with_makeup_slot_mask(mut self, mask: u64, eyelight: Option<&'a pm_render_contract::eye_material::EyelightBank>) -> Self {
+        self.eyelight = eyelight;
         self.makeup_slot_mask = mask;
         self
     }

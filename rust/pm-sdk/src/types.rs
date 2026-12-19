@@ -120,6 +120,7 @@ impl Recipe {
             version => bail!("unsupported recipe version {version}; supported: 1, {RECIPE_VERSION}"),
         }
         self.params.validate_skin_texture()?;
+        self.params.eyelight_params()?;
         crate::retouch::validate_strengths(&self.params)?;
         for degree in crate::retouch::degrees(&self.params) {
             if !degree.is_finite() || !(0.0..=100.0).contains(&degree) {

@@ -3,6 +3,8 @@ mod contour;
 mod cosmetics;
 mod domain;
 mod eyes;
+mod eye_mesh;
+mod eyelight_assets;
 mod luts;
 mod pipeline;
 mod resources;
@@ -85,11 +87,13 @@ fn pack_inputs(
 }
 
 pub struct MakeupPass {
+    eyelight_cache: eyelight_assets::Cache,
     pipelines: pipeline::Pipelines,
     domain: MakeupDomain,
     device_address: Option<usize>,
 }
 pub struct MakeupNode<'a> {
+    eyelight: Option<eye_mesh::Bindings>,
     pass: &'a MakeupPass,
     packed: crate::uniforms::makeup::MakeupUniform,
     inputs: MakeupInputs<'a>,
@@ -113,6 +117,7 @@ impl MakeupPass {
     }
     fn with_boundary(context: &GpuContext, boundary: MakeupBoundary) -> Result<Self> {
         Ok(Self {
+            eyelight_cache: Default::default(),
             pipelines: pipeline::Pipelines::new(context, boundary)?,
             domain: boundary.domain(),
             device_address: (boundary.domain() == MakeupDomain::NativeDisplaySrgb)
@@ -152,6 +157,7 @@ impl MakeupPass {
             },
             resources,
             MakeupSlotMask::UNIFORM_ALL,
+            None,
         )
     }
     pub(crate) fn prepare_with_slot_mask<'a>(
@@ -163,6 +169,7 @@ impl MakeupPass {
         inputs: MakeupInputs<'a>,
         resources: Option<MakeupResources<'a>>,
         selected_slot_mask: u64,
+        bank: Option<&pm_render_contract::eye_material::EyelightBank>,
     ) -> Result<MakeupNode<'a>> {
         let mut inputs = inputs;
         if params.eye_bright <= 0. {
@@ -180,7 +187,7 @@ impl MakeupPass {
                 "S6 activeFace differs from mask producer"
             );
         }
-        let identity = params.is_identity() || inputs.masks.is_some_and(|m| !m.has_coverage);
+        let identity = params.is_identity() || (!params.eyelight.active() && inputs.masks.is_some_and(|m| !m.has_coverage));
         let mut packed = params.pack();
         // The graph parameter key must distinguish equal controls in different domains.
         packed.flags[1] = u32::from(self.domain == MakeupDomain::NativeDisplaySrgb);
@@ -197,7 +204,11 @@ impl MakeupPass {
             packed.lut_offsets = bindings.offsets;
             Some(bindings)
         };
+        let eyelight = if identity { None } else {
+            Some(eye_mesh::Bindings::prepare(context, pool, &self.eyelight_cache, params.eyelight, &mut packed, bank, params.active_face)?)
+        };
         Ok(MakeupNode {
+            eyelight,
             pass: self,
             packed,
             inputs,
