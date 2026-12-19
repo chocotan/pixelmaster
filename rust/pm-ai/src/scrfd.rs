@@ -10,6 +10,7 @@ use pm_render_contract::{AiArtifactKind, TensorDirection, TensorModel};
 
 use crate::{
     anatomy::{Face5Keypoint, FACE5_FLAT_FLOATS, FACE5_KEYPOINT_COUNT},
+    subject_ranking::rank_faces,
     tensor_boundary::ModelTensorBundle,
     Face,
 };
@@ -177,6 +178,31 @@ impl Scrfd {
                 faces = nms(faces, NMS_THRESH);
             }
         }
+        rank_faces(&mut faces);
+        Ok(faces)
+    }
+
+    /// One crop, one inference. Do not enter the full-frame multiscale fallback again.
+    pub(crate) fn detect_head(
+        &mut self,
+        img: &image::RgbImage,
+        [l, t, r, b]: [f32; 4],
+    ) -> Result<Vec<Face>> {
+        let (x, y) = (l.floor() as u32, t.floor() as u32);
+        let w = (r.ceil() as u32).min(img.width()) - x;
+        let h = ((t + 0.35 * (b - t)).ceil() as u32).min(img.height()) - y;
+        let crop = image::imageops::crop_imm(img, x, y, w, h).to_image();
+        let mut faces = self.detect_at_scale(&crop, 1.0, SCORE_THRESH)?;
+        for f in &mut faces {
+            for point in f
+                .bbox
+                .chunks_exact_mut(2)
+                .chain(f.kps.iter_mut().map(|k| k.as_mut_slice()))
+            {
+                point[0] += x as f32;
+                point[1] += y as f32;
+            }
+        }
         Ok(faces)
     }
 
@@ -191,7 +217,9 @@ impl Scrfd {
         let ratio = (max_side / w).min(max_side / h).min(1.0);
         let nw = ((w * ratio) as u32).max(1);
         let nh = ((h * ratio) as u32).max(1);
-        let resized = image::imageops::resize(img, nw, nh, image::imageops::FilterType::Triangle);
+        let resized = crate::area_resize::resize_rgb8(img.dimensions(), (nw, nh), |x, y| {
+            img.get_pixel(x as u32, y as u32).0.map(f32::from)
+        });
         let (pw, ph, ox, oy) = if scale_factor < 0.999 {
             (
                 SCRFD_INPUT_EDGE,
@@ -307,7 +335,9 @@ fn decode_scrfd_outputs(
     tensors: &[ScrfdTensor],
     geometry: ScrfdDecodeGeometry,
 ) -> Result<Vec<Face>> {
-    decode_scrfd_outputs_with_thresh(tensors, geometry, SCORE_THRESH)
+    let mut faces = decode_scrfd_outputs_with_thresh(tensors, geometry, SCORE_THRESH)?;
+    rank_faces(&mut faces);
+    Ok(faces)
 }
 
 fn decode_scrfd_outputs_with_thresh(
@@ -439,30 +469,66 @@ mod tests {
 
     #[test]
     fn detector_grid_origins_and_keypoints_map_to_the_same_source_pixels() {
-        for (rank, expected) in [(0, [160.0, 240.0]), (1, [320.0, 480.0]), (2, [640.0, 960.0])] {
+        for (rank, expected) in [
+            (0, [160.0, 240.0]),
+            (1, [320.0, 480.0]),
+            (2, [640.0, 960.0]),
+        ] {
             let mut tensors = Vec::new();
             for (level, stride) in [8usize, 16, 32].into_iter().enumerate() {
                 let side = 128 / stride;
                 let count = side * side * 2;
                 let index = (3 * side + 2) * 2 + 1;
                 let mut scores = vec![0.0; count];
-                if level == rank { scores[index] = 0.9; }
+                if level == rank {
+                    scores[index] = 0.9;
+                }
                 let mut boxes = vec![0.0; count * 4];
                 boxes[index * 4..index * 4 + 4].copy_from_slice(&[1.0, 1.0, 1.0, 1.0]);
                 let mut points = vec![0.0; count * 10];
-                points[index * 10..index * 10 + 10].copy_from_slice(&[0.0, 0.0, 1.0, 0.0, 0.0, 1.0, -1.0, 0.0, 0.0, -1.0]);
-                tensors.push(ScrfdTensor { shape: vec![1, count, 1], values: scores });
-                tensors.push(ScrfdTensor { shape: vec![1, count, 4], values: boxes });
-                tensors.push(ScrfdTensor { shape: vec![1, count, 10], values: points });
+                points[index * 10..index * 10 + 10]
+                    .copy_from_slice(&[0.0, 0.0, 1.0, 0.0, 0.0, 1.0, -1.0, 0.0, 0.0, -1.0]);
+                tensors.push(ScrfdTensor {
+                    shape: vec![1, count, 1],
+                    values: scores,
+                });
+                tensors.push(ScrfdTensor {
+                    shape: vec![1, count, 4],
+                    values: boxes,
+                });
+                tensors.push(ScrfdTensor {
+                    shape: vec![1, count, 10],
+                    values: points,
+                });
             }
-            let faces = decode_scrfd_outputs(&tensors, ScrfdDecodeGeometry {
-                prepared_width: 128, prepared_height: 128, source_width: 1280, source_height: 1280,
-                source_from_prepared: [10.0, 0.0, 0.0, 0.0, 10.0, 0.0],
-            }).unwrap();
+            let faces = decode_scrfd_outputs(
+                &tensors,
+                ScrfdDecodeGeometry {
+                    prepared_width: 128,
+                    prepared_height: 128,
+                    source_width: 1280,
+                    source_height: 1280,
+                    source_from_prepared: [10.0, 0.0, 0.0, 0.0, 10.0, 0.0],
+                },
+            )
+            .unwrap();
             assert_eq!(faces.len(), 1);
-            assert_eq!(faces[0].kps[0], expected, "stride {} grid starts at zero", [8, 16, 32][rank]);
+            assert_eq!(
+                faces[0].kps[0],
+                expected,
+                "stride {} grid starts at zero",
+                [8, 16, 32][rank]
+            );
             let step = [80.0, 160.0, 320.0][rank];
-            assert_eq!(faces[0].bbox, [expected[0] - step, expected[1] - step, expected[0] + step, expected[1] + step]);
+            assert_eq!(
+                faces[0].bbox,
+                [
+                    expected[0] - step,
+                    expected[1] - step,
+                    expected[0] + step,
+                    expected[1] + step
+                ]
+            );
             assert_eq!(faces[0].kps[1], [expected[0] + step, expected[1]]);
             assert_eq!(faces[0].kps[2], [expected[0], expected[1] + step]);
         }
@@ -483,7 +549,7 @@ fn nms(mut faces: Vec<Face>, thresh: f32) -> Vec<Face> {
     keep
 }
 
-fn iou(a: &[f32; 4], b: &[f32; 4]) -> f32 {
+pub(crate) fn iou(a: &[f32; 4], b: &[f32; 4]) -> f32 {
     let x1 = a[0].max(b[0]);
     let y1 = a[1].max(b[1]);
     let x2 = a[2].min(b[2]);

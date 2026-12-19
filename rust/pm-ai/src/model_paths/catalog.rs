@@ -237,6 +237,12 @@ impl ModelCatalogSnapshot {
 
     fn resolve_config(config: ModelPathsConfig) -> Result<Self> {
         ensure!(config.schema_version == 1, "unsupported model paths schema");
+        for (id, entry) in config.pretrained.iter().chain(&config.custom) {
+            if entry.enabled {
+                model_manifest::ensure_not_retired(&entry.filename)?;
+                ensure!(id != "yolov8n_pose", "旧姿态配置 {id} 已退休，请更新模型包");
+            }
+        }
         for id in config.pretrained.keys() {
             ensure!(
                 !config.custom.contains_key(id),

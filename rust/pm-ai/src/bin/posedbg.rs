@@ -1,13 +1,42 @@
 use anyhow::Result;
-use pm_ai::pose::PoseEstimator;
+use pm_ai::{
+    analysis_models::{AnalysisModel, AnalysisModelKind},
+    analyzer::{analysis_proxy, primary_subjects},
+    pose::associate_faces,
+};
+use std::path::Path;
 
 fn main() -> Result<()> {
     let arguments: Vec<String> = std::env::args().collect();
-    anyhow::ensure!(arguments.len() == 3, "用法: posedbg <model.onnx> <image>");
-    let mut image = image::open(&arguments[2])?.to_rgb8();
-    let mut estimator = PoseEstimator::new(&arguments[1])?;
+    anyhow::ensure!(arguments.len() == 3, "用法: posedbg <models dir> <image>");
+    let models = Path::new(&arguments[1]);
+    let path = Path::new(&arguments[2]);
+    let mut image = analysis_proxy(&pm_engine::decode_file(path)?)?;
+    let ep = AnalysisModelKind::PersonDetector.providers(false)[0];
+    let load = |kind: AnalysisModelKind| {
+        kind.load(&kind.resolve_required_for_explicit_feature(models)?, ep)
+    };
+    let AnalysisModel::PersonDetector(mut detector) = load(AnalysisModelKind::PersonDetector)?
+    else {
+        unreachable!()
+    };
+    let AnalysisModel::Scrfd(mut scrfd) = load(AnalysisModelKind::Scrfd)? else {
+        unreachable!()
+    };
+    let AnalysisModel::Pose(mut estimator) = load(AnalysisModelKind::Pose)? else {
+        unreachable!()
+    };
     let started = std::time::Instant::now();
-    let poses = estimator.detect(&image)?;
+    let boxes = detector.detect(&image)?;
+    let mut faces = scrfd.detect(&image)?;
+    let subjects = primary_subjects(&image, &faces, &boxes);
+    let mut poses = estimator.estimate_for_boxes(&image, &subjects)?;
+    associate_faces(&mut faces, &mut poses);
+    println!(
+        "{}",
+        serde_json::json!({"ep":ep, "proxy":image.dimensions(), "boxes":boxes,
+        "faces":faces, "subjects":subjects, "poses":poses})
+    );
     eprintln!(
         "[pose] {} person(s), {}ms",
         poses.len(),

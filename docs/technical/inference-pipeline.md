@@ -113,8 +113,8 @@
 | `hair_strand` | `1309ae2c38` | 人物碎发 +HairStrand | HairStrand 专用 |
 | `hair_col_pos` | `d1ac5341ca` | 发色统一 +HairColorUnify > 0 | HairColPos |
 | `hair_col_neg` | `bec53752be` | 同一滑杆 < 0 | HairColNeg；零值两者都不激活 |
-| `clothes_detail` | `c8c7b95cd7` | 衣物细褶 +ClothesDetail、Top/Bottom | ClothesDetail，`developmentOnly`（当前未接入桌面 UI、发版不打包） |
-| `clothes_coarse` | `54a4ef8842` | 衣物粗褶 +ClothesCoarse、Top/Bottom | ClothesCoarse，`developmentOnly`（当前未接入桌面 UI、发版不打包） |
+| `clothes_detail` | `c8c7b95cd7` | 衣物细褶 +ClothesDetail、Top/Bottom | ClothesDetail，12.服装调整 → 去细褶皱 |
+| `clothes_coarse` | `54a4ef8842` | 衣物粗褶 +ClothesCoarse、Top/Bottom | ClothesCoarse，12.服装调整 → 去粗褶皱 |
 | `qyg` | `5de53601f3` | 去油光 deoil | Qyg，按可用性选路 |
 | `hand_veins` | `8d9ca560d6` | 手部青筋 +HandVeins | HandVeins |
 | `hand_neutral` | `ca2fadf920` | 手部中性灰 +HandNeutral | HandNeutral |

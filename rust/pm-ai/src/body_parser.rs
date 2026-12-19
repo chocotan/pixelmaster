@@ -1,7 +1,7 @@
 //! Body parsing v5: named semantic29/task4 logits, calibrated soft masks and
 //! exact letterbox inverse projection. The persisted 4 x 17 bank ABI is stable.
 
-use std::{collections::VecDeque, path::Path};
+use std::path::Path;
 
 use anyhow::{ensure, Context, Result};
 use image::RgbImage;
@@ -13,6 +13,7 @@ use crate::{anatomy::goliath29, pose::PoseInstance, Face};
 mod contract;
 mod executor;
 mod garment;
+pub mod foreground;
 use contract::{bilinear, OUTPUT_HW, PAD_RGB};
 pub use contract::{Calibration, CropGeometry};
 
@@ -23,8 +24,6 @@ const MEAN: [f32; 3] = [0.485, 0.456, 0.406];
 const STD: [f32; 3] = [0.229, 0.224, 0.225];
 const BACKGROUND_CHANNEL: usize = LocalToneSemantic::Background as usize;
 const PERSON_BOX_PROB_THRESHOLD: f32 = 0.5;
-const PERSON_BOX_MIN_AREA_DIVISOR: usize = 500;
-const PERSON_BOX_MIN_AREA_PIXELS: usize = 64;
 const PERSON_ROI_MARGIN_RATIO: f64 = 0.08;
 const MASK_BINARY_THRESHOLD: u8 = 128;
 const CHAMFER_ORTHO_COST: u16 = 3;
@@ -72,7 +71,6 @@ pub struct PersonCrop {
 pub struct BodyParser {
     session: Session,
     calibration: Calibration,
-    cached_frame: Option<PersonCrop>,
 }
 
 impl BodyParser {
@@ -97,7 +95,6 @@ impl BodyParser {
         Ok(Self {
             session,
             calibration,
-            cached_frame: None,
         })
     }
 
@@ -172,84 +169,7 @@ impl BodyParser {
 
     /// Foreground components are derived from calibrated Person, never argmax29.
     pub fn person_boxes(&mut self, img: &RgbImage) -> Result<Vec<[f32; 4]>> {
-        let crop = self.parse_frame(img)?;
-        let (ow, oh) = (crop.out_width as usize, crop.out_height as usize);
-        let plane = ow * oh;
-        let mut foreground = vec![false; plane];
-        for y in 0..oh {
-            for x in 0..ow {
-                let ix = (x as f32 + 0.5) * INPUT_W as f32 / ow as f32;
-                let iy = (y as f32 + 0.5) * INPUT_H as f32 / oh as f32;
-                let [pl, pt, _, _] = crop.geometry.pad_ltrb;
-                let [rh, rw] = crop.geometry.resized_hw;
-                foreground[y * ow + x] = ix >= pl as f32
-                    && ix < (pl + rw) as f32
-                    && iy >= pt as f32
-                    && iy < (pt + rh) as f32
-                    && crop.calibration.probability(
-                        goliath29::TASK_PERSON,
-                        crop.task_logits[goliath29::TASK_PERSON * plane + y * ow + x],
-                    )? >= PERSON_BOX_PROB_THRESHOLD;
-            }
-        }
-        let min_area = (plane / PERSON_BOX_MIN_AREA_DIVISOR).max(PERSON_BOX_MIN_AREA_PIXELS);
-        let mut seen = vec![false; plane];
-        let mut boxes = Vec::new();
-        for start in 0..plane {
-            if seen[start] || !foreground[start] {
-                continue;
-            }
-            seen[start] = true;
-            let mut queue = VecDeque::from([start]);
-            let (mut min_x, mut min_y, mut max_x, mut max_y, mut area) =
-                (start % ow, start / ow, start % ow, start / ow, 0);
-            while let Some(index) = queue.pop_front() {
-                area += 1;
-                let (x, y) = (index % ow, index / ow);
-                min_x = min_x.min(x);
-                min_y = min_y.min(y);
-                max_x = max_x.max(x);
-                max_y = max_y.max(y);
-                for (nx, ny) in [
-                    (x.wrapping_sub(1), y),
-                    (x + 1, y),
-                    (x, y.wrapping_sub(1)),
-                    (x, y + 1),
-                ] {
-                    if nx >= ow || ny >= oh {
-                        continue;
-                    }
-                    let next = ny * ow + nx;
-                    if !seen[next] && foreground[next] {
-                        seen[next] = true;
-                        queue.push_back(next);
-                    }
-                }
-            }
-            if area < min_area {
-                continue;
-            }
-            let [pl, pt, _, _] = crop.geometry.pad_ltrb;
-            let [rh, rw] = crop.geometry.resized_hw;
-            let sx = img.width() as f32 / rw as f32;
-            let sy = img.height() as f32 / rh as f32;
-            boxes.push([
-                ((min_x as f32 * INPUT_W as f32 / ow as f32 - pl as f32) * sx)
-                    .clamp(0.0, img.width() as f32),
-                ((min_y as f32 * INPUT_H as f32 / oh as f32 - pt as f32) * sy)
-                    .clamp(0.0, img.height() as f32),
-                (((max_x + 1) as f32 * INPUT_W as f32 / ow as f32 - pl as f32) * sx)
-                    .clamp(0.0, img.width() as f32),
-                (((max_y + 1) as f32 * INPUT_H as f32 / oh as f32 - pt as f32) * sy)
-                    .clamp(0.0, img.height() as f32),
-            ]);
-        }
-        boxes.sort_by(|a, b| {
-            ((b[2] - b[0]) * (b[3] - b[1])).total_cmp(&((a[2] - a[0]) * (a[3] - a[1])))
-        });
-        boxes.truncate(LOCAL_TONE_PERSON_SLOTS);
-        self.cached_frame = Some(crop);
-        Ok(boxes)
+        self.parse_frame(img)?.component_boxes()
     }
 
     pub fn parse_frame(&mut self, img: &RgbImage) -> Result<PersonCrop> {
@@ -263,7 +183,7 @@ impl BodyParser {
         poses: &[PoseInstance],
         faces: &[Face],
     ) -> Result<BodyInstances> {
-        self.parse_persons_soft(img, poses, faces)?.finish()
+        self.parse_persons_soft(img, poses, faces, None, &[])?.finish()
     }
 
     pub(crate) fn parse_persons_soft(
@@ -271,6 +191,8 @@ impl BodyParser {
         img: &RgbImage,
         poses: &[PoseInstance],
         faces: &[Face],
+        frame: Option<PersonCrop>,
+        garments: &[([f32; 4], [f32; 4])],
     ) -> Result<ParsedPersons> {
         let (iw, ih) = img.dimensions();
         let mut parsed = ParsedPersons::empty(iw, ih);
@@ -283,12 +205,15 @@ impl BodyParser {
             .collect();
         selected.sort_by_key(|pose| pose.person_id);
         selected.dedup_by_key(|pose| pose.person_id);
+        selected.sort_by_key(|pose| pose.face_index);
         selected.truncate(LOCAL_TONE_PERSON_SLOTS);
         parsed.legacy = selected.is_empty();
-        if selected.len() <= 1 {
+        // Single-person photos can parse the full frame once with zero cropping loss.
+        // When multiple faces exist, never assign a full-frame crop to a single matched pose
+        // (which could belong to a small background passerby and steal the main subject's body).
+        if selected.len() <= 1 && faces.len() <= 1 {
             parsed.crops[0] = Some(
-                self.cached_frame
-                    .take()
+                frame
                     .filter(|c| c.rect == [0, 0, iw, ih])
                     .map(Ok)
                     .unwrap_or_else(|| self.parse_frame(img))?,
@@ -301,33 +226,105 @@ impl BodyParser {
                 parsed.neck_owned[0] = true;
             }
         } else {
-            self.cached_frame.take();
-            for (slot, pose) in selected.into_iter().enumerate() {
+            let mut next_slot = 0usize;
+            for pose in selected {
+                let slot = next_slot;
+                next_slot += 1;
                 parsed.slot_face_indices[slot] = pose.face_index.unwrap() as i32;
                 parsed.neck_owned[slot] = true;
-                let crop = self.parse_crop(img, pose.bbox)
-                    .with_context(|| format!("parse body v5 person slot {slot}"))?;
-                let [left, top, right, bottom] = crop.rect;
-                // A seated pose can end at the knees. Reparse once if the garment continues.
-                if bottom < ih && crop.garment_crosses_bottom()? {
-                    let margin = (right - left) / 3;
-                    let wider = [
-                        left.saturating_sub(margin),
-                        top,
-                        right.saturating_add(margin).min(iw),
-                        bottom.saturating_add(bottom - top).min(ih),
-                    ];
-                    crate::portrait_trace::event("garment_roi", || serde_json::json!({
-                        "slot": slot, "pose": pose.bbox, "before": crop.rect, "after": wider,
-                    }));
-                    let extra = self.parse_rect(img, wider)
-                        .with_context(|| format!("extend garment for person slot {slot}"))?;
-                    parsed.garments.push((slot, extra));
-                }
-                parsed.crops[slot] = Some(crop);
+                let garment_bbox = garments.iter().find(|(body, _)| *body == pose.bbox)
+                    .map_or(pose.bbox, |(_, garment)| *garment);
+                self.parse_slot_crop(img, pose.bbox, garment_bbox, slot, &mut parsed)?;
+            }
+            // Defense-in-depth: if any detected faces lacked a pose match, claim distinct
+            // foreground components from body parsing rather than leaving those slots body-less.
+            if next_slot < LOCAL_TONE_PERSON_SLOTS {
+                let unmatched: Vec<usize> = (0..faces.len())
+                    .filter(|&fi| !parsed.slot_face_indices.contains(&(fi as i32)))
+                    .collect();
+                if !unmatched.is_empty() {
+                    let boxes = match &frame {
+                        Some(crop) => crop.component_boxes()?,
+                        None => self.person_boxes(img)?,
+                    };
+                    let mut claimed_boxes = vec![false; boxes.len()];
+                    for face_idx in unmatched {
+                        if next_slot >= LOCAL_TONE_PERSON_SLOTS {
+                            break;
+                        }
+                        let face = &faces[face_idx];
+                        let fcx = 0.5 * (face.bbox[0] + face.bbox[2]);
+                        let fcy = 0.5 * (face.bbox[1] + face.bbox[3]);
+                        let matched_box = boxes.iter().enumerate().find(|(bi, bx)| {
+                            if claimed_boxes[*bi] {
+                                return false;
+                            }
+                            if !(fcx >= bx[0] && fcx <= bx[2] && fcy >= bx[1] && fcy <= bx[3]) {
+                                return false;
+                            }
+                            // Do not claim a component that also encloses an already-assigned face.
+                            !parsed.slot_face_indices.iter().any(|&assigned| {
+                                usize::try_from(assigned).ok().and_then(|ai| faces.get(ai)).is_some_and(|af| {
+                                    let acx = 0.5 * (af.bbox[0] + af.bbox[2]);
+                                    let acy = 0.5 * (af.bbox[1] + af.bbox[3]);
+                                    acx >= bx[0] && acx <= bx[2] && acy >= bx[1] && acy <= bx[3]
+                                })
+                            })
+                        });
+                        if let Some((bi, &bx)) = matched_box {
+                            claimed_boxes[bi] = true;
+                            let slot = next_slot;
+                            next_slot += 1;
+                            parsed.slot_face_indices[slot] = face_idx as i32;
+                            parsed.neck_owned[slot] = true;
+                            self.parse_slot_crop(img, bx, bx, slot, &mut parsed)?;
+                        }
+                    }
+                        }
             }
         }
         Ok(parsed)
+    }
+
+    fn parse_slot_crop(
+        &mut self,
+        img: &RgbImage,
+        bbox: [f32; 4],
+        garment_bbox: [f32; 4],
+        slot: usize,
+        parsed: &mut ParsedPersons,
+    ) -> Result<()> {
+        let (iw, ih) = img.dimensions();
+        let crop = self
+            .parse_crop(img, bbox)
+            .with_context(|| format!("parse body v5 person slot {slot}"))?;
+        // A seated pose or wide dress/ballgown can extend past the pose bbox. Reparse once
+        // on the expanded region when clothing or outstretched limbs cross a crop boundary.
+        let bounds = person_rect(garment_bbox, iw, ih)?;
+        let mut crossed = crop.clipped_edges(iw, ih)?;
+        crossed.include(crop.rect, bounds);
+        if crossed.any() {
+            let wider = if bbox == garment_bbox {
+                garment::expanded_rect(crop.rect, crossed, iw, ih)
+            } else { bounds };
+            if wider != crop.rect {
+                crate::portrait_trace::event("garment_roi", || {
+                    serde_json::json!({
+                        "slot": slot,
+                        "pose": bbox,
+                        "before": crop.rect,
+                        "after": wider,
+                        "edges": { "left": crossed.left, "right": crossed.right, "bottom": crossed.bottom },
+                    })
+                });
+                let extra = self
+                    .parse_rect(img, wider)
+                    .with_context(|| format!("extend garment for person slot {slot}"))?;
+                parsed.garments.push((slot, crossed, extra));
+            }
+        }
+        parsed.crops[slot] = Some(crop);
+        Ok(())
     }
 }
 
@@ -344,7 +341,7 @@ pub(crate) struct ParsedPersons {
     width: u32,
     height: u32,
     crops: [Option<PersonCrop>; LOCAL_TONE_PERSON_SLOTS],
-    garments: Vec<(usize, PersonCrop)>,
+    garments: Vec<(usize, garment::ClippedEdges, PersonCrop)>,
     face_masks: [Option<crate::parser::FaceMask>; LOCAL_TONE_PERSON_SLOTS],
     neck_owned: [bool; LOCAL_TONE_PERSON_SLOTS],
     pub slot_face_indices: [i32; LOCAL_TONE_PERSON_SLOTS],
@@ -494,9 +491,9 @@ impl ParsedPersons {
             }
         }
         // All original person masks must be available before attributing extra clothing.
-        for (slot, extra) in self.garments {
+        for (slot, crossed, extra) in self.garments {
             let original = self.crops[slot].as_ref().context("missing garment owner")?;
-            extra.extend_garment(slot, original.rect, self.width, &mut bank, &mut background)?;
+            extra.extend_garment(slot, original.rect, crossed, self.width, &mut bank, &mut background)?;
         }
         for (pixel, value) in background.into_iter().enumerate() {
             bank[pixel * LOCAL_TONE_CHANNELS + BACKGROUND_CHANNEL] = quantize(value);

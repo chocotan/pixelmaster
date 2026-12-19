@@ -228,8 +228,8 @@
           "upstream": "repo:ml/models/qyg/README.md"
         },
         "artifact": {
-          "bytes": 8843733,
-          "sha256": "d3d22ef76bf8299b5a2b00ef31ff76372b0c036a87e996c483abe5668be13cc4"
+          "bytes": 8843331,
+          "sha256": "eafafb53f340605a5605da2976cda10df6f8d2f0c12a08ab4753a7cce632f178"
         },
         "compliance": {
           "codeLicense": "GPL-3.0-or-later (PixelMaster source)",
@@ -247,8 +247,8 @@
       },
       "reportFilename": "qyg.onnx.export.json",
       "report": {
-        "bytes": 1194,
-        "sha256": "345a2ee286648096a960f13597a68a28de59a666eaa607fd4c5e3805678cd26b"
+        "bytes": 2400,
+        "sha256": "20d32b225134038cdab77a0d19cc6ddb198e1e60275c4a1ffa50e4eb32500df1"
       }
     },
     "hyq": {
@@ -489,32 +489,66 @@
       }
     },
     {
-      "id": "yolov8n-pose",
-      "filename": "yolov8n_pose.onnx",
-      "task": "人体 COCO-17 骨骼关键点检测（640x640 单阶段）",
+      "id": "person-detector-dfine-s",
+      "filename": "person_detector_dfine_s_obj2coco_fp16_folded.onnx",
+      "task": "人物检测 D-FINE-S 640×640 RGB，300 个 person queries",
       "required": true,
       "source": {
-        "project": "ultralytics/ultralytics (YOLOv8n-Pose)",
-        "revision": "8.2.0",
-        "url": "https://github.com/ultralytics/assets/releases/download/v8.2.0/yolov8n-pose.pt",
-        "upstream": "https://github.com/ultralytics/ultralytics"
+        "project": "ustc-community/dfine-small-obj2coco",
+        "revision": "2b548d12a7623d674bb2aa2bf24022ce090b7736",
+        "url": "https://huggingface.co/ustc-community/dfine-small-obj2coco/tree/2b548d12a7623d674bb2aa2bf24022ce090b7736",
+        "upstream": "https://github.com/Peterande/D-FINE"
       },
       "artifact": {
-        "bytes": 13484153,
-        "sha256": "04f6d2416266f2aba6c5ba8b26de33ed9eba3279f972ac02e33f9f1366547586"
+        "bytes": 21223478,
+        "sha256": "b0fde72b70827f15d7b5841b82f64e4da50da6d0f54fe04974cb8d93e0cebba1"
       },
       "compliance": {
-        "codeLicense": "AGPL-3.0",
-        "modelLicense": "AGPL-3.0 / Ultralytics Enterprise License",
-        "trainingData": "COCO 2017 Keypoints",
-        "trainingDataLicense": "CC BY 4.0",
-        "commercialUse": "allowed",
-        "redistribution": "allowed",
-        "approval": "approved",
+        "codeLicense": "Apache-2.0",
+        "modelLicense": "Apache-2.0 (model card), derived weight clearance pending",
+        "trainingData": "Objects365 → COCO",
+        "trainingDataLicense": "Objects365 限学术用途，标注 CC BY 4.0。COCO 标注 CC BY 4.0。图像权利各归原权利人。",
+        "commercialUse": "pending",
+        "redistribution": "pending",
+        "approval": "development_only",
         "evidenceUrls": [
-          "https://github.com/ultralytics/ultralytics"
+          "https://huggingface.co/ustc-community/dfine-small-obj2coco/tree/2b548d12a7623d674bb2aa2bf24022ce090b7736",
+          "https://www.objects365.org/download.html",
+          "https://cocodataset.org/dataset/termsofuse.htm",
+          "https://github.com/Peterande/D-FINE/blob/c09540b2475cc6eff45b1e1322bbb28eea19bb26/README.md#L136-L137"
         ],
-        "notes": "第三方开源预训练模型，单阶段 640x640 输入，输出 [1,56,8400]。严格遵循 AGPL-3.0 原协议。"
+        "notes": "仅供开发评估。person-only FP16-folded 导出，Objects365 衍生权重的商用和再分发权限待核实。"
+      }
+    },
+    {
+      "id": "pose-rtmpose-m-topdown",
+      "filename": "pose_rtmpose_m_body7_256x192_min4_fp16_folded.onnx",
+      "task": "Top-Down RTMPose-m SimCC COCO-17 256×192，动态批次 1–4",
+      "required": true,
+      "source": {
+        "project": "open-mmlab/mmpose (RTMPose-m Body7)",
+        "revision": "e48f03d0_20230504",
+        "url": "https://download.openmmlab.com/mmpose/v1/projects/rtmposev1/onnx_sdk/rtmpose-m_simcc-body7_pt-body7_420e-256x192-e48f03d0_20230504.zip",
+        "upstream": "https://github.com/open-mmlab/mmpose/tree/759b39c13fea6ba094afc1fa932f51dc1b11cbf9/projects/rtmpose"
+      },
+      "artifact": {
+        "bytes": 27204930,
+        "sha256": "464a1e53a45a4107165b0f208d5c3c067658cb5e8dff8258049c81441b62dbf2"
+      },
+      "compliance": {
+        "codeLicense": "Apache-2.0",
+        "modelLicense": "Upstream SDK weight redistribution unconfirmed",
+        "trainingData": "Body7 (AI Challenger, COCO, CrowdPose, MPII, sub-JHMDB, Halpe, PoseTrack18)",
+        "trainingDataLicense": "各数据集条款分别适用，MPII 限非商业研究，训练数据与衍生权重尚未完成商业授权审核。",
+        "commercialUse": "pending",
+        "redistribution": "pending",
+        "approval": "development_only",
+        "evidenceUrls": [
+          "https://github.com/open-mmlab/mmpose/blob/759b39c13fea6ba094afc1fa932f51dc1b11cbf9/projects/rtmpose/README.md",
+          "https://human-pose.mpi-inf.mpg.de/",
+          "https://github.com/open-mmlab/mmpose/blob/759b39c13fea6ba094afc1fa932f51dc1b11cbf9/LICENSE"
+        ],
+        "notes": "仅供开发评估。revision 为官方 SDK 存档版本，无可核验的权重 commit。upstream 指向代码审查版本。动态批次、图内补齐与 FP16-folded 导出未获商用及再分发确认。"
       }
     },
     {

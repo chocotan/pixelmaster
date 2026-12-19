@@ -1,9 +1,10 @@
 //! Request-local, single-writer proxy outputs. Only the final join edits source geometry.
 
 use super::node_cache::{
-    digest_bank, digest_conditions, digest_faces, digest_people, NodeFallbackGuard, NodePayload,
+    digest_bank, digest_conditions, digest_faces, digest_people, digest_person_boxes, NodeFallbackGuard, NodePayload,
 };
 use super::*;
+use crate::person_detector::PersonBox;
 use anyhow::ensure;
 use std::{borrow::Cow, sync::OnceLock};
 
@@ -26,6 +27,8 @@ struct Ports<'a> {
     proxy: OnceLock<image::RgbImage>,
     detected: OnceLock<Vec<Face>>,
     conditions: OnceLock<Vec<Option<BodyConditionPrediction>>>,
+    person_boxes: OnceLock<Vec<PersonBox>>,
+    primary_subjects: OnceLock<subjects::Subjects>,
     raw_poses: OnceLock<Vec<PoseInstance>>,
     people: OnceLock<People>,
     bank: OnceLock<Bank<'a>>,
@@ -105,13 +108,12 @@ impl NativePhotoAnalyzer {
                 .iter()
                 .map(|face| transform.face_to_proxy(face))
                 .collect();
-            ports.detected = OnceLock::from(faces.clone());
             ports.people = OnceLock::from(People { faces, poses });
             ports.bank = OnceLock::from(Bank {
                 pixels: base.local_tone_bank.as_deref().map(Cow::Borrowed),
                 slots: base.slot_faces,
             });
-            ready.extend(["detected", "people", "bank"]);
+            ready.extend(["people", "bank"]);
             Some(base)
         });
         if base.is_some() {
@@ -156,10 +158,12 @@ impl NativePhotoAnalyzer {
         }
 
         // Declaration order breaks ties for serial execution and concurrent failures.
+        // Keep logits request-local. The bank consumes them only on a cache miss.
+        let frame = std::sync::Mutex::new(None);
         let nodes = vec![
             node!(detected(proxy) => self.cached_node(
                 "detected",
-                "scrfd-grid0-v1",
+                "scrfd-grid0-shared-ranking-v4",
                 &[AnalysisModelKind::Scrfd],
                 &[],
                 proxy_dims,
@@ -169,7 +173,8 @@ impl NativePhotoAnalyzer {
                 || with_model!(self, Scrfd, |model| model.detect(proxy))?
                     .context("required SCRFD model unavailable"),
             )),
-            node!(conditions(proxy, detected) => {
+            node!(conditions(proxy, people) => {
+                let detected = &people.faces;
                 let up = [digest_faces(detected)];
                 self.cached_node(
                     "conditions",
@@ -183,40 +188,78 @@ impl NativePhotoAnalyzer {
                     || self.infer_body_conditions(proxy, detected),
                 )
             }),
-            node!(raw_poses(proxy) => self.cached_node(
-                "raw_poses",
-                "yolov8n-pose17-v1",
-                &[AnalysisModelKind::Pose],
+            node!(person_boxes(proxy) => self.cached_node(
+                "person_boxes",
+                "dfine-s-obj2coco-rgb-linear-v1",
+                &[AnalysisModelKind::PersonDetector],
                 &[],
+                proxy_dims,
+                &catalog,
+                |p| match p { NodePayload::PersonBoxes(v) => Some(v), _ => None },
+                NodePayload::PersonBoxes,
+                || with_model!(self, PersonDetector, |model| model.detect(proxy))?
+                    .context("required person detector unavailable"),
+            )),
+            node!(primary_subjects(proxy, detected, person_boxes) => self.cached_node(
+                "primary_subjects", "ranking-v5+person4-connected+head35-once-v2",
+                &[AnalysisModelKind::BodyParser, AnalysisModelKind::Scrfd],
+                &[digest_faces(detected), digest_person_boxes(person_boxes)], proxy_dims, &catalog,
+                |p| match p { NodePayload::Subjects(v) => Some(v), _ => None }, NodePayload::Subjects,
+                || {
+                    let crop = with_model!(self, BodyParser, |model| model.parse_frame(proxy))?;
+                    let selected = subjects::prepare(proxy, detected, person_boxes, crop.as_ref(), |bbox| {
+                        with_model!(self, Scrfd, |model| model.detect_head(proxy, bbox))?
+                            .context("required SCRFD unavailable during head rescue")
+                    })?;
+                    *frame.lock().unwrap() = crop;
+                    Ok(selected)
+                }
+            )),
+            node!(raw_poses(proxy, primary_subjects) => self.cached_node(
+                "raw_poses",
+                "rtmpose-m-body7-simcc-min4-v1",
+                &[AnalysisModelKind::Pose],
+                &[digest_person_boxes(&primary_subjects.bodies)],
                 proxy_dims,
                 &catalog,
                 |p| match p { NodePayload::Poses(v) => Some(v), _ => None },
                 NodePayload::Poses,
-                || Ok(with_model!(self, Pose, |model| {
-                    Ok(model_output(AnalysisModelKind::Pose, None, model.detect(proxy))?.unwrap_or_default())
-                })?.unwrap_or_default()),
+                || {
+                    if primary_subjects.bodies.is_empty() { return Ok(Vec::new()); }
+                    with_model!(self, Pose, |model| model.estimate_for_boxes(proxy, &primary_subjects.bodies))?
+                        .context("required top-down pose model unavailable")
+                },
             )),
-            node!(people(detected, raw_poses) => {
-                let (mut faces, mut poses) = (detected.clone(), raw_poses.clone());
-                pose::associate_faces(&mut faces, &mut poses);
+            node!(people(proxy, primary_subjects, raw_poses) => {
+                let up = [digest_people(&primary_subjects.faces, raw_poses), digest_person_boxes(&primary_subjects.bodies), [u8::from(primary_subjects.group); 32]];
+                let (faces, poses) = self.cached_node("people", "linked-prominence-v6", &[], &up, proxy_dims, &catalog,
+                    |p| match p { NodePayload::People(f, p) => Some((f, p)), _ => None },
+                    |(f, p)| NodePayload::People(f, p), || {
+                        let (mut faces, mut poses) = (primary_subjects.faces.clone(), raw_poses.clone());
+                        pose::associate_faces(&mut faces, &mut poses);
+                        pose::retain_primary_poses(&mut faces, &mut poses, pose::MAX_PERSONS);
+                        subjects::order_faces_with_image(proxy, &mut faces, &mut poses, primary_subjects);
+                        Ok((faces, poses))
+                    })?;
                 Ok(People { faces, poses })
             }),
-            node!(bank(proxy, people) => {
-                let up = [digest_people(&people.faces, &people.poses)];
+            node!(bank(proxy, people, primary_subjects) => {
+                let up = [digest_people(&people.faces, &people.poses), digest_person_boxes(&primary_subjects.bodies), digest_person_boxes(&primary_subjects.garments)];
                 let (pixels, slots) = self.cached_node(
                     "bank",
-                    "body-parsing-v5-base+segnext22-protected+garment-roi-v4-glasses",
+                    "body-parsing-v5-base+segnext22-protected+garment-roi-v6+topdown-rescue-v3",
                     &[AnalysisModelKind::BodyParser, AnalysisModelKind::FaceParser],
                     &up,
                     proxy_dims,
                     &catalog,
                     |p| match p { NodePayload::Bank { pixels, slots } => Some((pixels, slots)), _ => None },
                     |(pixels, slots)| NodePayload::Bank { pixels, slots },
-                    || self.parse_bank(proxy, &people.faces, &people.poses),
+                    || self.parse_bank(proxy, &people.faces, &people.poses, primary_subjects, frame.lock().unwrap().take()),
                 )?;
                 Ok(Bank { pixels: pixels.map(Cow::Owned), slots })
             }),
-            node!(landmarks(proxy, detected) => {
+            node!(landmarks(proxy, people) => {
+                let detected = &people.faces;
                 let up = [digest_faces(detected)];
                 self.cached_node(
                     "landmarks",
@@ -230,7 +273,8 @@ impl NativePhotoAnalyzer {
                     || self.infer_landmarks(proxy, detected),
                 )
             }),
-            node!(cranial(proxy, detected) => {
+            node!(cranial(proxy, people) => {
+                let detected = &people.faces;
                 let up = [digest_faces(detected)];
                 self.cached_node(
                     "cranial",
@@ -245,7 +289,7 @@ impl NativePhotoAnalyzer {
                 )
             }),
             node!(faces(people, landmarks, cranial) => {
-                // Merge by SCRFD index before alignment, keeping the association's person_id.
+                // Merge by ranked face index before alignment, keeping the association's person_id.
                 ensure!(people.faces.len() == landmarks.len() && landmarks.len() == cranial.len(),
                     "analysis face index mismatch");
                 let mut faces = people.faces.clone();
@@ -320,6 +364,15 @@ impl NativePhotoAnalyzer {
             .people
             .into_inner()
             .context("missing associated people")?;
+        if let (Some(direct), Some(selected)) = (ports.person_boxes.get(), ports.primary_subjects.get()) {
+            trace::event("subject_boxes", || {
+                let source = |[l,t,r,b]: [f32;4]| [transform.source_x(l),transform.source_y(t),transform.source_x(r),transform.source_y(b)];
+                let garments: Vec<_> = people.poses.iter().map(|p| selected.bodies.iter().position(|q| q.bbox == p.bbox)
+                    .map(|i| source(selected.garments[i].bbox))).collect();
+                json!({"direct_boxes":direct.iter().map(|p| source(p.bbox)).collect::<Vec<_>>(),
+                    "garment_boxes":garments,"horizontal_group":selected.group,"primary_subjects":selected.bodies})
+            });
+        }
         let source_poses = if let Some(base) = upgrade {
             &base.context.poses
         } else {

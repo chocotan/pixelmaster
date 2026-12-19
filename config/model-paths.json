@@ -16,12 +16,19 @@
       "required": true,
       "manifestId": "insightface-2d106"
     },
-    "yolov8n_pose": {
-      "category": "face",
-      "filename": "yolov8n_pose.onnx",
-      "path": "pretrained/face/yolov8n_pose.onnx",
+    "person_detector": {
+      "category": "person",
+      "filename": "person_detector_dfine_s_obj2coco_fp16_folded.onnx",
+      "path": "pretrained/person/person_detector_dfine_s_obj2coco_fp16_folded.onnx",
       "required": true,
-      "manifestId": "yolov8n-pose"
+      "manifestId": "person-detector-dfine-s"
+    },
+    "pose_topdown": {
+      "category": "person",
+      "filename": "pose_rtmpose_m_body7_256x192_min4_fp16_folded.onnx",
+      "path": "pretrained/person/pose_rtmpose_m_body7_256x192_min4_fp16_folded.onnx",
+      "required": true,
+      "manifestId": "pose-rtmpose-m-topdown"
     },
     "rawnind_bayer": {
       "category": "raw",
@@ -311,13 +318,11 @@
     },
     "clothes_detail": {
       "model": "retouch/clothes_detail.onnx",
-      "report": "retouch/clothes_detail.onnx.export.json",
-      "developmentOnly": true
+      "report": "retouch/clothes_detail.onnx.export.json"
     },
     "clothes_coarse": {
       "model": "retouch/clothes_coarse.onnx",
-      "report": "retouch/clothes_coarse.onnx.export.json",
-      "developmentOnly": true
+      "report": "retouch/clothes_coarse.onnx.export.json"
     },
     "qyg": {
       "model": "retouch/qyg.onnx",

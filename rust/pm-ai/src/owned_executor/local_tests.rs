@@ -37,7 +37,7 @@ fn owned_executor_local_light_models() -> Result<()> {
         crate::landmark::Landmark106::new,
     )?;
     local(
-        "yolov8n_pose.onnx",
+        crate::pose::MODEL_FILENAME,
         TensorModel::Pose,
         crate::pose::PoseEstimator::new,
     )

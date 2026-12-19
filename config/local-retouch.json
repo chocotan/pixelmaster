@@ -75,12 +75,12 @@
     },
     "flw": {
       "model": {
-        "bytes": 17531701,
-        "sha256": "ac7becf004cacd3d2bb8e1dea423245709b37467b1316edd09f1d8d06c7dab12"
+        "bytes": 8843331,
+        "sha256": "b9e56763e1aa1495ab9f649121a90d2755a706d2891802d78163c4c9651377a5"
       },
       "report": {
-        "bytes": 1225,
-        "sha256": "33a85926ce0a231cd079ec5786c7abf280e6d378df8dda50553c68a07fcc9ed4"
+        "bytes": 2372,
+        "sha256": "1cfd6ab91328ef4da671c98ff9ea7596791a9e0b8d668af0119a708752154ad7"
       }
     },
     "yzw": {
@@ -205,12 +205,12 @@
     },
     "sxb": {
       "model": {
-        "bytes": 8843733,
-        "sha256": "b7b1ad84e2c8aa5c77d27d05e04abefb0e1824ae9097bccb3b31f6cae25a05d3"
+        "bytes": 8843331,
+        "sha256": "f5622667447a278ba9a2340953db83c94d9a460cadf3b03958e811b95f459f22"
       },
       "report": {
-        "bytes": 3040,
-        "sha256": "fc3a7f141a68a6e8f3633ffb7bb7070480f1dbfb553964dfa21b7d42b7a207a0"
+        "bytes": 4413,
+        "sha256": "42aa57f2f451751998c14b84d1545c45e977c8c43230fb067de4ef97b4200eea"
       }
     },
     "qhq": {
@@ -235,22 +235,22 @@
     },
     "body_neutral_gray": {
       "model": {
-        "bytes": 5683160,
-        "sha256": "321a54045cacef15b817f6b716fecfac7e9d2ec4e6a83cf87ad1ec35e37d8697"
+        "bytes": 8843733,
+        "sha256": "741aa945ffd3219ada43c6066e0a278442f0992589a962d7e4fec2657c9459e1"
       },
       "report": {
-        "bytes": 2368,
-        "sha256": "c09118526c4274d87da307eb0cbdb8d804311bb6c60647f0a028dd61037cc8ea"
+        "bytes": 3029,
+        "sha256": "a80f83a65f3549b193df28f335fb612eb384aad08d32b3765e7a0872ee203f56"
       }
     },
     "body_skin_unify": {
       "model": {
-        "bytes": 6325470,
-        "sha256": "01bb095fef4bdb82c7892bcee9d11b23f23794d7ac0c7de12c3b77321e40d661"
+        "bytes": 8843331,
+        "sha256": "88d6a7e026b75da737875dda1865e007ee4d2c3c20c82fc3e1a1dcc73422959f"
       },
       "report": {
-        "bytes": 722,
-        "sha256": "72037b15485258a0d3bfa959dcf2aabcdcfd78539996427e6fef376217a774ea"
+        "bytes": 3041,
+        "sha256": "43be4ec7fc135c0c0e27f1c44f797cd19e2779f82e1f0a4a649764951251e227"
       }
     },
     "clavicle_enhance": {
@@ -275,12 +275,12 @@
     },
     "eyelid_gen": {
       "model": {
-        "bytes": 6325470,
-        "sha256": "a8434d5fd367e5b4ca9c245a98bb4e1f14b766b8ecb1030512efd4f56b0d8454"
+        "bytes": 5705607,
+        "sha256": "6df7d67d21e403fb65f7fa248b31190c6dfd23f3d74c811fa857e2073c1a4dd5"
       },
       "report": {
-        "bytes": 714,
-        "sha256": "bd82b0ce378b1f3655a1dbe2919cd22298877c26f6b30985fffac161a94683ba"
+        "bytes": 3100,
+        "sha256": "4fc2767d3514377462654ebaedd3614636ae193bfd64539e3b7fa3439283241e"
       }
     },
     "foot_veins": {
@@ -451,6 +451,26 @@
       "report": {
         "bytes": 2965,
         "sha256": "3734795894463889b36f05684d333cd88b15643f02eba3046add31bb485c2b31"
+      }
+    },
+    "clothes_coarse": {
+      "model": {
+        "bytes": 7544873,
+        "sha256": "54a4ef88427c2eae05c558d3c4730ef0e744129436f2cbfe3cfa6f972309c3d7"
+      },
+      "report": {
+        "bytes": 2941,
+        "sha256": "7abcf0a54b438b98733388d64cb4acca5197b93a9092e7876300bd03b30b6201"
+      }
+    },
+    "clothes_detail": {
+      "model": {
+        "bytes": 7544873,
+        "sha256": "c8c7b95cd784272dcbed96b504f0f2e5a68cdb877010105341dcfedc736801a5"
+      },
+      "report": {
+        "bytes": 2937,
+        "sha256": "9d4f990229d40735c07a6bc2f5933d2e89c0d8ce93b9d52bf045083b4dbaa818"
       }
     }
   }

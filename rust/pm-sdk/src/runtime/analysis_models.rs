@@ -170,22 +170,20 @@ impl SharedAnalysisModels {
         self.run_analysis_op(decoded, None, scope)
     }
 
-    /// Borrow the shared pooled `yolov8n_pose` session for passerby detection so we never
-    /// allocate a second duplicate Pose ONNX session on the GPU.
-    pub(crate) fn detect_poses_shared(
-        self: Arc<Self>,
+    /// Passerby detection borrows only the person detector, even when pose is absent.
+    pub(crate) fn detect_persons_shared(
+        &self,
         rgb: &image::RgbImage,
-        max_persons: usize,
-        conf_threshold: f32,
-    ) -> Result<Vec<pm_ai::pose::PoseInstance>> {
-        let mut out = Vec::new();
-        self.with_model(AnalysisModelKind::Pose, &mut |model| {
-            if let AnalysisModel::Pose(pose) = model {
-                out = pose.detect_with_limit(rgb, max_persons, conf_threshold)?;
-            }
+    ) -> Result<Vec<pm_ai::person_detector::PersonBox>> {
+        let mut out = None;
+        self.with_model(AnalysisModelKind::PersonDetector, &mut |model| {
+            let AnalysisModel::PersonDetector(detector) = model else {
+                anyhow::bail!("expected person detector");
+            };
+            out = Some(detector.detect_for_removal(rgb)?);
             Ok(())
         })?;
-        Ok(out)
+        out.context("required person detector unavailable")
     }
 
     pub(crate) fn complete_body_shaping(
@@ -311,7 +309,8 @@ fn workspace_shape_bound(kind: AnalysisModelKind) -> &'static str {
         Scrfd => "analysis-v1:1x3x[32:32:640]x[32:32:640]",
         Landmark | Landmark142 => "analysis-v1:1x3x192x192",
         LandmarkExt52 => "analysis-v1:1x3x128x128",
-        Pose => "analysis-v1:1x3x640x640",
+        PersonDetector => "analysis-v1:1x3x640x640",
+        Pose => "analysis-v1:[1:4]x3x256x192",
         BodyParser => "analysis-v1:1x3x1024x768",
         BodyShapingLocal => "analysis-v1:1x3x512x384",
         FaceParser => "analysis-v1:1x3x512x512",
@@ -328,7 +327,8 @@ fn estimated_transfer_bytes(kind: AnalysisModelKind) -> u64 {
     use AnalysisModelKind::*;
     const MIB: u64 = 1024 * 1024;
     match kind {
-        Scrfd | Pose => 6 * MIB,
+        Scrfd | PersonDetector => 6 * MIB,
+        Pose => 4 * MIB,
         Landmark | Landmark142 | LandmarkExt52 | BodyCondition => MIB,
         BodyParser => 48 * MIB,
         FaceParser => 24 * MIB,

@@ -17,6 +17,7 @@ use crate::{
     face_flow::FaceFlowField,
     model_paths::ModelCatalogSnapshot,
     portrait_trace as trace,
+    person_detector::{DetectionSource, PersonBox, MAX_DETECTIONS},
     pose::PoseInstance,
     Face, FaceRegions,
 };
@@ -30,7 +31,7 @@ use std::{
     sync::{Arc, Mutex},
 };
 
-const NODE_KEY_MAGIC: &[u8] = b"pm-analysis-node-key-v2\0";
+const NODE_KEY_MAGIC: &[u8] = b"pm-analysis-node-key-v3-area-rgb8\0";
 const NODE_BLOB_MAGIC: &[u8] = b"PMANOD01";
 const MAX_NODE_BLOB_BYTES: usize = 256 * 1024 * 1024;
 const MAX_FACES: usize = 256;
@@ -92,6 +93,9 @@ pub struct AnalysisNodeCacheContext {
 #[derive(Clone)]
 pub(crate) enum NodePayload {
     Faces(Vec<Face>),
+    PersonBoxes(Vec<PersonBox>),
+    Subjects(super::subjects::Subjects),
+    People(Vec<Face>, Vec<PoseInstance>),
     Poses(Vec<PoseInstance>),
     Bank {
         pixels: Option<Vec<u8>>,
@@ -105,7 +109,10 @@ pub(crate) enum NodePayload {
 impl NodePayload {
     fn resident_bytes(&self) -> u64 {
         match self {
+            Self::Subjects(v) => (v.faces.len() * 2048 + v.bodies.len() * 64 + 128) as u64,
+            Self::People(f, p) => (f.len() * 2048 + p.len() * 512 + 64) as u64,
             Self::Faces(faces) => (faces.len() * 2048).max(256) as u64,
+            Self::PersonBoxes(boxes) => std::mem::size_of_val(boxes.as_slice()).max(64) as u64,
             Self::Poses(poses) => (poses.len() * 512).max(256) as u64,
             Self::Bank { pixels, .. } => pixels.as_ref().map_or(64, |p| p.len() as u64 + 64),
             Self::Conditions(conds) => (conds.len() * 16).max(64) as u64,
@@ -655,6 +662,44 @@ fn decode_faces(r: &mut impl Read) -> Option<Vec<Face>> {
     Some(faces)
 }
 
+fn encode_person_boxes(out: &mut Vec<u8>, boxes: &[PersonBox]) {
+    write_u32(out, boxes.len() as u32);
+    for p in boxes {
+        out.push(p.source as u8);
+        for v in p.bbox { write_f32(out, v); }
+        write_f32(out, p.score);
+    }
+}
+
+pub(crate) fn digest_person_boxes(boxes: &[PersonBox]) -> [u8; 32] {
+    let mut bytes = Vec::new();
+    encode_person_boxes(&mut bytes, boxes);
+    Sha256::digest(bytes).into()
+}
+
+fn decode_person_boxes(r: &mut impl Read, dims: (u32, u32)) -> Option<Vec<PersonBox>> {
+    let count = read_u32(r)? as usize;
+    if count > MAX_DETECTIONS { return None; }
+    let mut boxes = Vec::with_capacity(count);
+    for _ in 0..count {
+        let source = match read_u8(r)? {
+            0 => DetectionSource::Detector,
+            1 => DetectionSource::FaceSynthesis,
+            2 => DetectionSource::SemanticRescue,
+            _ => return None,
+        };
+        let bbox = [read_f32(r)?, read_f32(r)?, read_f32(r)?, read_f32(r)?];
+        let score = read_f32(r)?;
+        let [l, t, x, y] = bbox;
+        if l < 0.0 || t < 0.0 || x > dims.0 as f32 || y > dims.1 as f32
+            || x - l < 2.0 || y - t < 2.0 || !(0.0..=1.0).contains(&score) {
+            return None;
+        }
+        boxes.push(PersonBox { bbox, score, source });
+    }
+    Some(boxes)
+}
+
 fn encode_poses(out: &mut Vec<u8>, poses: &[PoseInstance]) {
     write_u32(out, poses.len() as u32);
     for p in poses {
@@ -717,9 +762,25 @@ fn decode_poses(r: &mut impl Read) -> Option<Vec<PoseInstance>> {
 fn encode_node_blob(port: &'static str, payload: &NodePayload) -> Option<Vec<u8>> {
     let mut raw = Vec::new();
     match payload {
+        NodePayload::Subjects(v) => {
+            raw.push(6);
+            raw.push(u8::from(v.group));
+            encode_faces(&mut raw, &v.faces);
+            encode_person_boxes(&mut raw, &v.bodies);
+            encode_person_boxes(&mut raw, &v.garments);
+        }
+        NodePayload::People(f, p) => {
+            raw.push(7);
+            encode_faces(&mut raw, f);
+            encode_poses(&mut raw, p);
+        }
         NodePayload::Faces(faces) => {
             raw.push(1u8);
             encode_faces(&mut raw, faces);
+        }
+        NodePayload::PersonBoxes(boxes) => {
+            raw.push(5u8);
+            encode_person_boxes(&mut raw, boxes);
         }
         NodePayload::Poses(poses) => {
             raw.push(2u8);
@@ -816,8 +877,18 @@ fn decode_node_blob(
     let mut cur = Cursor::new(&raw);
     let tag = read_u8(&mut cur)?;
     let payload = match tag {
+        6 => {
+            let group = match read_u8(&mut cur)? { 0 => false, 1 => true, _ => return None };
+            let faces = decode_faces(&mut cur)?;
+            let bodies = decode_person_boxes(&mut cur, proxy_dims)?;
+            let garments = decode_person_boxes(&mut cur, proxy_dims)?;
+            if bodies.len() != garments.len() || bodies.len() > crate::pose::MAX_PERSONS { return None; }
+            NodePayload::Subjects(super::subjects::Subjects {group, faces, bodies, garments})
+        }
+        7 => NodePayload::People(decode_faces(&mut cur)?, decode_poses(&mut cur)?),
         1 => NodePayload::Faces(decode_faces(&mut cur)?),
         2 => NodePayload::Poses(decode_poses(&mut cur)?),
+        5 => NodePayload::PersonBoxes(decode_person_boxes(&mut cur, proxy_dims)?),
         3 => {
             let slots = [
                 read_i32(&mut cur)?,

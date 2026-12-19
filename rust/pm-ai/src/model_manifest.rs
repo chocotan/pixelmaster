@@ -215,6 +215,7 @@ impl ModelRecord {
         self.compliance.approval == "approved"
             && self.compliance.commercial_use == "allowed"
             && self.compliance.redistribution == "allowed"
+            && ensure_not_retired(&self.filename).is_ok()
     }
 }
 
@@ -306,9 +307,16 @@ impl LocalPin {
 }
 
 pub(crate) fn ensure_not_retired(filename: &str) -> Result<()> {
+    use crate::analysis_models::AnalysisModelKind;
     anyhow::ensure!(
-        !matches!(filename, "body_parsing_convnext29.onnx" | "body_parsing_convnext29_fp16.onnx" | "body_parsing_lite_v3.onnx"),
-        "旧人体模型已退休，请安装 {}；不支持静默重定向",
+        !AnalysisModelKind::Pose.descriptor().retired_filenames.contains(&filename),
+        "旧姿态模型 {filename} 已退休，请更新模型包并安装 {} 和 {}；不支持静默重定向",
+        AnalysisModelKind::PersonDetector.filename(),
+        AnalysisModelKind::Pose.filename()
+    );
+    anyhow::ensure!(
+        !AnalysisModelKind::BodyParser.descriptor().retired_filenames.contains(&filename),
+        "旧人体模型 {filename} 已退休，请安装 {}；不支持静默重定向",
         crate::body_parser::MODEL_FILENAME
     );
     Ok(())
@@ -363,6 +371,7 @@ fn artifact_dependency_digest_from_manifest(
         .collect::<std::collections::BTreeSet<_>>();
     let mut models = Vec::with_capacity(filenames.len());
     for filename in filenames {
+        ensure_not_retired(filename)?;
         models.push(
             manifest
                 .models
@@ -454,6 +463,7 @@ pub fn cached_or_compute_file_sha256(path: &Path) -> Result<([u8; 32], pm_cache:
 /// release packaging commands (never invoked on the runtime inference hot path).
 pub fn verify_file_integrity(model: &ModelRecord, path: impl AsRef<Path>) -> Result<()> {
     let path = path.as_ref();
+    ensure_not_retired(&model.filename)?;
     model.artifact.validate(&model.filename)?;
     verify_artifact_integrity(&model.artifact, path)?;
     for (name, data) in &model.artifact.external_data {
@@ -517,7 +527,7 @@ mod tests {
     #[test]
     fn embedded_manifest_is_valid_and_complete() {
         let manifest = manifest().unwrap();
-        assert_eq!(manifest.models.len(), 17);
+        assert_eq!(manifest.models.len(), 18);
         for filename in ["body_condition_v1.onnx", "body_shaping_v1.onnx", "body_shaping_local_v1.onnx"] {
             let model = manifest.models.iter().find(|model| model.filename == filename).unwrap();
             assert!(!model.required);
@@ -537,7 +547,7 @@ mod tests {
                 .iter()
                 .filter(|model| model.required)
                 .count(),
-            5
+            6
         );
         assert!(manifest
             .models
@@ -550,7 +560,7 @@ mod tests {
         assert!(manifest
             .models
             .iter()
-            .any(|model| model.id == "yolov8n-pose" && model.required));
+            .any(|model| model.id == "pose-rtmpose-m-topdown" && model.required));
         assert!(manifest
             .models
             .iter()

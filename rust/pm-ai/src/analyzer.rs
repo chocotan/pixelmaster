@@ -36,7 +36,7 @@ use crate::{
 
 const ANALYSIS_MAX_EDGE: u32 = 2048;
 pub const MODEL_REVISION: &str =
-    "scrfd_2.5g+lm106+lm194-ext52-v1+yolov8n-pose17+body-parsing-v5-base-retouch-mask-v1+segnext22-protected+eye-white-iris-v1+face-slim-flow-v1+face-smooth-flow-v1+body-slim-flow-v1+body-shaping-v1-three-conditions+scoped-feedback-bilinear-rgb8-v1+body-shaping-local-v1+body-condition-v1+no-face-sdk-profile0+scrfd-grid0+lm106-bbox-rgb+lm106-topology+face-slot-fallback+garment-roi-v4-glasses+pipeline-v52";
+    "scrfd_2.5g+lm106+lm194-ext52-v1+dfine-s-obj2coco+rtmpose-m-body7-simcc+body-parsing-v5-base-retouch-mask-v1+segnext22-protected+eye-white-iris-v1+face-slim-flow-v1+face-smooth-flow-v1+body-slim-flow-v1+body-shaping-v1-three-conditions+scoped-feedback-bilinear-rgb8-v1+body-shaping-local-v1+body-condition-v1+no-face-sdk-profile0+scrfd-grid0-area-prominence+lm106-bbox-rgb+lm106-topology+face-slot-fallback+garment-roi-v6+foreground-rescue+pipeline-v55";
 
 /// Analysis material scope: base person/face/clothes parsing vs full body-shaping materials.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Default)]
@@ -112,6 +112,8 @@ macro_rules! with_model {
 
 mod node_cache;
 mod plan;
+mod subjects;
+pub use subjects::primary_subjects;
 pub use node_cache::{
     mark_current_node_fallback, AnalysisNodeBlobStore, AnalysisNodeCache, AnalysisNodeCacheContext,
 };
@@ -241,8 +243,12 @@ impl NativePhotoAnalyzer {
         proxy: &image::RgbImage,
         faces: &[Face],
         poses: &[PoseInstance],
+        subjects: &subjects::Subjects,
+        mut frame: Option<body_parser::PersonCrop>,
     ) -> Result<(Option<Vec<u8>>, [i32; 4])> {
-        let instances = with_model!(self, BodyParser, |model| model.parse_persons_soft(proxy, poses, faces))?;
+        let garments: Vec<_> = subjects.bodies.iter().zip(&subjects.garments)
+            .map(|(body, garment)| (body.bbox, garment.bbox)).collect();
+        let instances = with_model!(self, BodyParser, |model| model.parse_persons_soft(proxy, poses, faces, frame.take(), &garments))?;
         let mut instances = match instances {
             Some(instances) => instances,
             None if faces.is_empty() => return Ok((None, [-1; 4])),
@@ -538,12 +544,12 @@ fn native_retouch_patch(
 static F16_SRGB_LUT: std::sync::LazyLock<[f32; 65536]> = std::sync::LazyLock::new(|| {
     std::array::from_fn(|bits| {
         let v = half::f16::from_bits(bits as u16).to_f32().clamp(0.0, 1.0);
-        pm_engine::linear_to_srgb(v)
+        (pm_engine::linear_to_srgb(v) * 255.0).round()
     })
 });
 
 static F16_DIRECT_LUT: std::sync::LazyLock<[f32; 65536]> = std::sync::LazyLock::new(|| {
-    std::array::from_fn(|bits| half::f16::from_bits(bits as u16).to_f32().clamp(0.0, 1.0))
+    std::array::from_fn(|bits| (half::f16::from_bits(bits as u16).to_f32().clamp(0.0, 1.0) * 255.0).round())
 });
 
 fn proxy_dimensions(source_width: u32, source_height: u32) -> Result<(u32, u32)> {
@@ -608,7 +614,8 @@ fn face_preview_jpeg(proxy: &image::RgbImage, bbox: [f32; 4]) -> Option<Vec<u8>>
     Some(out.into_inner())
 }
 
-fn analysis_proxy(decoded: &pm_engine::DecodedImage) -> Result<image::RgbImage> {
+/// Shared RGB8 proxy for the native analyzer and pose diagnostics.
+pub fn analysis_proxy(decoded: &pm_engine::DecodedImage) -> Result<image::RgbImage> {
     let (source_width, source_height) = (decoded.width, decoded.height);
     let (width, height) = proxy_dimensions(source_width, source_height)?;
     let expected_bytes = (source_width as usize)
@@ -619,64 +626,14 @@ fn analysis_proxy(decoded: &pm_engine::DecodedImage) -> Result<image::RgbImage> 
         decoded.pixels_f16.len() >= expected_bytes,
         "decoded pixel buffer is truncated"
     );
-    let source_coordinate = |destination: u32, destination_len: u32, source_len: u32| {
-        if destination_len <= 1 {
-            source_len.saturating_sub(1) as f32 * 0.5
-        } else {
-            destination as f32 * source_len.saturating_sub(1) as f32
-                / destination_len.saturating_sub(1) as f32
-        }
-    };
-    let lut: &[f32; 65536] = if decoded.is_linear() {
-        &*F16_SRGB_LUT
-    } else {
-        &*F16_DIRECT_LUT
-    };
-    let src_bytes = &decoded.pixels_f16;
-    let src_w = source_width as usize;
-    let dst_w = width as usize;
-    let mut x0s = Vec::with_capacity(dst_w);
-    let mut x1s = Vec::with_capacity(dst_w);
-    let mut txs = Vec::with_capacity(dst_w);
-    for x in 0..width {
-        let sx = source_coordinate(x, width, source_width);
-        let x0 = sx.floor() as usize;
-        let x1 = (x0 + 1).min(src_w - 1);
-        x0s.push(x0 * 8);
-        x1s.push(x1 * 8);
-        txs.push(sx - x0 as f32);
-    }
-    let mut raw = vec![0u8; dst_w * height as usize * 3];
-    for y in 0..height {
-        let sy = source_coordinate(y, height, source_height);
-        let y0 = sy.floor() as usize;
-        let y1 = (y0 + 1).min(source_height as usize - 1);
-        let ty = sy - y0 as f32;
-        let ity = 1.0 - ty;
-        let row0 = y0 * src_w * 8;
-        let row1 = y1 * src_w * 8;
-        let dst_row = y as usize * dst_w * 3;
-        for x in 0..dst_w {
-            let tx = txs[x];
-            let itx = 1.0 - tx;
-            let p00 = row0 + x0s[x];
-            let p10 = row0 + x1s[x];
-            let p01 = row1 + x0s[x];
-            let p11 = row1 + x1s[x];
-            let d = dst_row + x * 3;
-            for c in 0..3 {
-                let off = c * 2;
-                let v00 = lut[u16::from_le_bytes([src_bytes[p00 + off], src_bytes[p00 + off + 1]]) as usize];
-                let v10 = lut[u16::from_le_bytes([src_bytes[p10 + off], src_bytes[p10 + off + 1]]) as usize];
-                let v01 = lut[u16::from_le_bytes([src_bytes[p01 + off], src_bytes[p01 + off + 1]]) as usize];
-                let v11 = lut[u16::from_le_bytes([src_bytes[p11 + off], src_bytes[p11 + off + 1]]) as usize];
-                let top = v00 * itx + v10 * tx;
-                let bot = v01 * itx + v11 * tx;
-                raw[d + c] = ((top * ity + bot * ty) * 255.0).round() as u8;
-            }
-        }
-    }
-    image::RgbImage::from_raw(width, height, raw).context("analysis proxy extent mismatch")
+    let lut = if decoded.is_linear() { &*F16_SRGB_LUT } else { &*F16_DIRECT_LUT };
+    Ok(crate::area_resize::resize_rgb8(
+        (source_width, source_height), (width, height), |x, y| {
+            let offset = (y * source_width as usize + x) * 8;
+            let p = &decoded.pixels_f16[offset..offset + 6];
+            std::array::from_fn(|c| lut[u16::from_le_bytes([p[c * 2], p[c * 2 + 1]]) as usize])
+        },
+    ))
 }
 
 #[derive(Debug, Clone, Copy)]

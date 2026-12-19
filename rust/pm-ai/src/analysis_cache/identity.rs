@@ -13,7 +13,7 @@ const BASE_SCOPE_TAG: &[u8] = b"analysis-scope:base-v1\0";
 pub(super) const ANALYSIS_MODEL_FILES: [&str; 12] = [
     "scrfd_2.5g_bnkps.onnx",
     "landmark_2d106.onnx",
-    "yolov8n_pose.onnx",
+    crate::pose::MODEL_FILENAME,
     crate::body_parser::MODEL_FILENAME,
     "face_parsing_segnext22_det_v2.onnx",
     "face_slim_flow.onnx",

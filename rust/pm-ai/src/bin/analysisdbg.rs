@@ -1,24 +1,107 @@
 use anyhow::Result;
 use pm_ai::analyzer::NativePhotoAnalyzer;
 
+use pm_ai::analysis_models::{AnalysisModel, AnalysisModelKind, AnalysisModelProvider};
+use std::sync::{Arc, Mutex};
+
+// A batch uses one fixed model directory and one explicitly selected EP per model.
+struct BatchModels {
+    root: std::path::PathBuf,
+    sessions: Mutex<std::collections::BTreeMap<u8, Arc<Mutex<AnalysisModel>>>>,
+}
+impl AnalysisModelProvider for BatchModels {
+    fn with_model(
+        &self,
+        kind: AnalysisModelKind,
+        run: &mut dyn FnMut(&mut AnalysisModel) -> Result<()>,
+    ) -> Result<()> {
+        let mut sessions = self.sessions.lock().unwrap();
+        let model = match sessions.entry(kind as u8) {
+            std::collections::btree_map::Entry::Occupied(e) => e.get().clone(),
+            std::collections::btree_map::Entry::Vacant(e) => {
+                let Some(path) = kind.resolve(&self.root)? else {
+                    return Ok(());
+                };
+                let ep = kind.providers(false)[0];
+                eprintln!("[batch] {} {ep}", kind.id());
+                e.insert(Arc::new(Mutex::new(kind.load(&path, ep)?)))
+                    .clone()
+            }
+        };
+        drop(sessions);
+        let mut session = model.lock().unwrap();
+        run(&mut session)
+    }
+}
+
 fn main() -> Result<()> {
     let models = std::env::args().nth(1).expect("models dir");
-    let image = std::env::args().nth(2).expect("image path");
-    let decoded = pm_engine::decode_file(std::path::Path::new(&image))?;
-    let mut analyzer = NativePhotoAnalyzer::new(models);
+    let images: Vec<_> = std::env::args().skip(2).collect();
+    anyhow::ensure!(!images.is_empty(), "image path required");
+    let mut analyzer = if images.len() > 1 {
+        NativePhotoAnalyzer::with_provider(
+            &models,
+            Arc::new(BatchModels {
+                root: models.clone().into(),
+                sessions: Mutex::default(),
+            }),
+        )
+    } else {
+        NativePhotoAnalyzer::new(models)
+    };
+    for image in &images {
+        let path = std::path::Path::new(image);
+        let mut output = std::env::var_os("PM_AI_DEBUG_OUTPUT_DIR").map(std::path::PathBuf::from);
+        if let Some(dir) = &mut output {
+            if images.len() > 1 {
+                dir.push(path.file_stem().unwrap());
+            }
+        }
+        let _trace = pm_ai::portrait_trace::enter(pm_ai::portrait_trace::start(None));
+        pm_ai::portrait_trace::event("analysis_input", || serde_json::json!({"path":image}));
+        analyze(&mut analyzer, path, output)?;
+    }
+    Ok(())
+}
+
+fn analyze(
+    analyzer: &mut NativePhotoAnalyzer,
+    path: &std::path::Path,
+    output: Option<std::path::PathBuf>,
+) -> Result<()> {
+    let decoded = pm_engine::decode_file(path)?;
     let started = std::time::Instant::now();
-    let result = analyzer.analyze(&decoded)?;
-    if let (Some(bank), Some(output)) = (
-        result.local_tone_bank.as_ref(),
-        std::env::var_os("PM_AI_DEBUG_OUTPUT_DIR"),
-    ) {
-        let output = std::path::PathBuf::from(output);
+    let result = if std::env::var_os("PM_AI_DEBUG_BASE").is_some() {
+        analyzer.analyze_with_scope(&decoded, pm_ai::analyzer::AnalysisScope::Base)?
+    } else {
+        analyzer.analyze(&decoded)?
+    };
+    if let (Some(bank), Some(output)) = (result.local_tone_bank.as_ref(), output) {
+        let materials = &result.body_shaping_materials;
         std::fs::create_dir_all(&output)?;
-        std::fs::write(output.join("coordinates.json"), serde_json::to_vec_pretty(&serde_json::json!({
-            "source_width": result.source_width, "source_height": result.source_height,
-            "proxy_width": result.proxy_width, "proxy_height": result.proxy_height,
-            "slot_faces": result.slot_faces, "context": result.context,
-        }))?)?;
+        std::fs::write(
+            output.join("coordinates.json"),
+            serde_json::to_vec_pretty(&serde_json::json!({
+                "source_width": result.source_width, "source_height": result.source_height,
+                "proxy_width": result.proxy_width, "proxy_height": result.proxy_height,
+                "slot_faces": result.slot_faces, "context": result.context,
+                "body_shaping": {"materials":materials.len(),
+                    "base_fields":materials.iter().filter(|m|m.base_fields.is_some()).count(),
+                    "local_masks":materials.iter().filter(|m|m.local_mask.is_some()).count(),
+                    "feedback_scopes":materials.iter().map(|m|m.feedback_scopes.len()).sum::<usize>()},
+            }))?,
+        )?;
+        let slot0: Vec<_> = bank
+            .chunks_exact(pm_ai::body_parser::LOCAL_TONE_CHANNELS)
+            .map(|p| p[0])
+            .collect();
+        image::save_buffer(
+            output.join("slot0-person.png"),
+            &slot0,
+            result.proxy_width,
+            result.proxy_height,
+            image::ExtendedColorType::L8,
+        )?;
         let names = [
             "person",
             "clothes",
@@ -39,6 +122,9 @@ fn main() -> Result<()> {
             "iris",
         ];
         for (semantic, name) in names.into_iter().enumerate() {
+            if semantic >= 2 && std::env::var_os("PM_AI_DEBUG_PERSON_ONLY").is_some() {
+                break;
+            }
             let plane = bank
                 .chunks_exact(pm_ai::body_parser::LOCAL_TONE_CHANNELS)
                 .map(|pixel| {

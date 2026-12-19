@@ -16,7 +16,8 @@ impl TensorModel {
     /// Registered model extent in width, height order (tensor order remains NCHW).
     pub const fn input_extent(self) -> (u32, u32) {
         match self {
-            Self::Scrfd | Self::Pose => (640, 640),
+            Self::Scrfd => (640, 640),
+            Self::Pose => (192, 256),
             Self::Landmark => (192, 192),
             Self::BodyParser => (768, 1024),
             Self::FaceParser | Self::Lama | Self::RawNindBayer => (512, 512),
@@ -49,7 +50,7 @@ mod tests {
         for (model, extent) in [
             (Scrfd, (640, 640)),
             (Landmark, (192, 192)),
-            (Pose, (640, 640)),
+            (Pose, (192, 256)),
             (FaceParser, (512, 512)),
             (Lama, (512, 512)),
             (RawNindBayer, (512, 512)),

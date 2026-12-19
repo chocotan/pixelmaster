@@ -11,7 +11,12 @@
 use image::{GrayImage, RgbImage};
 use serde::{Deserialize, Serialize};
 
-use crate::depth::DepthMap;
+pub use crate::subject_ranking::box_sharpness;
+use crate::{
+    depth::DepthMap,
+    person_detector::MAX_DETECTIONS,
+    subject_ranking::{rank, Candidate, FaceLink, PasserbyRankingPolicy},
+};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -36,153 +41,60 @@ pub struct ScoredPerson {
     pub has_face: bool,
 }
 
-/// Compute local focus sharpness (normalized Laplacian energy) inside a normalized bbox.
-fn box_sharpness(rgb: &RgbImage, bbox_norm: [f32; 4]) -> f32 {
-    let w = rgb.width();
-    let h = rgb.height();
-    if w < 4 || h < 4 {
-        return 0.0;
-    }
-    let x0 = ((bbox_norm[0].clamp(0.0, 1.0) * w as f32) as u32).clamp(1, w - 2);
-    let y0 = ((bbox_norm[1].clamp(0.0, 1.0) * h as f32) as u32).clamp(1, h - 2);
-    let x1 = ((bbox_norm[2].clamp(0.0, 1.0) * w as f32) as u32).clamp(x0 + 1, w - 1);
-    let y1 = ((bbox_norm[3].clamp(0.0, 1.0) * h as f32) as u32).clamp(y0 + 1, h - 1);
-
-    let step_x = ((x1 - x0) / 36).max(1);
-    let step_y = ((y1 - y0) / 36).max(1);
-    let luma = |x: u32, y: u32| -> f32 {
-        let p = rgb.get_pixel(x, y).0;
-        0.299 * p[0] as f32 + 0.587 * p[1] as f32 + 0.114 * p[2] as f32
-    };
-    let mut sum_sq = 0.0f64;
-    let mut cnt = 0u64;
-    let mut y = y0;
-    while y < y1 {
-        let mut x = x0;
-        while x < x1 {
-            let c = luma(x, y);
-            let lap = luma(x - 1, y) + luma(x + 1, y) + luma(x, y - 1) + luma(x, y + 1) - 4.0 * c;
-            sum_sq += (lap * lap) as f64;
-            cnt += 1;
-            x += step_x;
-        }
-        y += step_y;
-    }
-    if cnt == 0 {
-        0.0
-    } else {
-        (sum_sq / cnt as f64).sqrt() as f32
-    }
-}
-
-/// Score all detected people and classify main subjects (`is_passerby = false`) vs. passersby (`true`).
+/// Classify detections when only a yes/no face match is available.
 pub fn classify_passersby(
     rgb: &RgbImage,
     persons: &[PersonDetection],
     depth: Option<&DepthMap>,
 ) -> Vec<ScoredPerson> {
-    if persons.is_empty() {
+    classify_passersby_with_faces(rgb, persons, depth, &[])
+}
+
+/// Rank with the same normalized xyxy face boxes and confidences used to build detections.
+pub fn classify_passersby_with_faces(
+    rgb: &RgbImage,
+    persons: &[PersonDetection],
+    depth: Option<&DepthMap>,
+    norm_faces: &[([f32; 4], f32)],
+) -> Vec<ScoredPerson> {
+    let candidates: Vec<_> = persons
+        .iter()
+        .map(|p| Candidate {
+            bbox: p.bbox_norm,
+            confidence: p.confidence,
+            link: if norm_faces.is_empty() {
+                FaceLink::Presence(p.has_face)
+            } else {
+                FaceLink::ByCenter
+            },
+        })
+        .collect();
+    let policy = PasserbyRankingPolicy(depth);
+    let (mut ranked, _) = rank(rgb, &candidates, norm_faces, &policy, None);
+    ranked.truncate(MAX_DETECTIONS);
+    let Some(best) = ranked.first() else {
         return Vec::new();
+    };
+    let mut scored = Vec::with_capacity(ranked.len());
+    for p in &ranked {
+        scored.push(ScoredPerson {
+            id: p.index,
+            bbox_norm: persons[p.index].bbox_norm,
+            subject_score: p.score,
+            is_passerby: !policy.protect(p, best, ranked.len()),
+            depth_score: p.depth,
+            sharpness_score: p.sharpness,
+            area_ratio: p.area_ratio,
+            center_score: p.center,
+            has_face: p.face > 0.0,
+        });
     }
-
-    let areas: Vec<f32> = persons
-        .iter()
-        .map(|p| {
-            ((p.bbox_norm[2] - p.bbox_norm[0]).max(0.0)
-                * (p.bbox_norm[3] - p.bbox_norm[1]).max(0.0))
-            .max(1e-6)
-        })
-        .collect();
-    let max_area = areas.iter().copied().fold(1e-6f32, f32::max);
-
-    let raw_sharp: Vec<f32> = persons
-        .iter()
-        .map(|p| box_sharpness(rgb, p.bbox_norm))
-        .collect();
-    let max_sharp = raw_sharp.iter().copied().fold(1e-3f32, f32::max);
-
-    let raw_depth: Vec<f32> = persons
-        .iter()
-        .map(|p| depth.map_or(0.5, |d| d.median_in_box(p.bbox_norm)))
-        .collect();
-    let max_depth = raw_depth.iter().copied().fold(1e-3f32, f32::max);
-
-    let mut scored: Vec<ScoredPerson> = persons
-        .iter()
-        .enumerate()
-        .map(|(idx, p)| {
-            let area_ratio = areas[idx];
-            let area_s = (area_ratio / max_area).sqrt().clamp(0.0, 1.0);
-            let depth_s = if depth.is_some() {
-                (raw_depth[idx] / max_depth).clamp(0.0, 1.0)
-            } else {
-                area_s
-            };
-            let sharp_s = (raw_sharp[idx] / max_sharp).clamp(0.0, 1.0);
-            let cx = 0.5 * (p.bbox_norm[0] + p.bbox_norm[2]);
-            let cy = 0.5 * (p.bbox_norm[1] + p.bbox_norm[3]);
-            let edge_dist = ((cx - 0.5).abs() * 1.35 + (cy - 0.52).abs() * 0.55).clamp(0.0, 1.0);
-            let center_s = (1.0 - edge_dist).clamp(0.0, 1.0);
-            let face_s = if p.has_face { 1.0 } else { 0.0 };
-
-            let subject_score = if depth.is_some() {
-                0.34 * area_s + 0.28 * depth_s + 0.18 * sharp_s + 0.12 * center_s + 0.08 * face_s
-            } else {
-                0.44 * area_s + 0.24 * sharp_s + 0.20 * center_s + 0.12 * face_s
-            };
-
-            ScoredPerson {
-                id: idx,
-                bbox_norm: p.bbox_norm,
-                subject_score,
-                is_passerby: false,
-                depth_score: depth_s,
-                sharpness_score: sharp_s,
-                area_ratio,
-                center_score: center_s,
-                has_face: p.has_face,
-            }
-        })
-        .collect();
-
-    if scored.len() >= 2 {
-        let top_score = scored
-            .iter()
-            .map(|s| s.subject_score)
-            .fold(0.0f32, f32::max);
-        let top_area = scored
-            .iter()
-            .filter(|s| (s.subject_score - top_score).abs() < 1e-4)
-            .map(|s| s.area_ratio)
-            .fold(0.0f32, f32::max);
-        let top_depth = scored
-            .iter()
-            .filter(|s| (s.subject_score - top_score).abs() < 1e-4)
-            .map(|s| s.depth_score)
-            .fold(0.0f32, f32::max);
-        let top_sharp = scored
-            .iter()
-            .filter(|s| (s.subject_score - top_score).abs() < 1e-4)
-            .map(|s| s.sharpness_score)
-            .fold(0.0f32, f32::max);
-        let multi_group = scored.len() >= 3 && depth.is_some();
-
-        for s in &mut scored {
-            // Keep main hero subject + co-subjects (e.g., couples/friends at similar depth & size).
-            // For group portraits (>= 3 people with depth), also protect peers standing on the
-            // same foreground depth plane and focus plane so side/back-row companions aren't flagged.
-            let is_primary =
-                s.subject_score >= top_score * 0.72 && s.area_ratio >= top_area * 0.35;
-            let is_same_plane_companion = multi_group
-                && s.depth_score >= top_depth * 0.84
-                && s.sharpness_score >= top_sharp * 0.72
-                && s.area_ratio >= top_area * 0.22;
-            s.is_passerby = !(is_primary || is_same_plane_companion);
-        }
-    }
-
-    // Sort: passersby first (descending area) or keep deterministic visual left-to-right order
-    scored.sort_by(|a, b| a.bbox_norm[0].total_cmp(&b.bbox_norm[0]));
+    // Keep stable visual IDs independent of prominence.
+    scored.sort_by(|a, b| {
+        a.bbox_norm[0]
+            .total_cmp(&b.bbox_norm[0])
+            .then(a.id.cmp(&b.id))
+    });
     for (i, s) in scored.iter_mut().enumerate() {
         s.id = i;
     }
@@ -275,7 +187,11 @@ mod tests {
         let img = RgbImage::from_fn(200, 200, |x, y| {
             // Crisp checkerboard on hero (center), smooth blur on edges (passersby)
             if (60..140).contains(&x) && (30..190).contains(&y) {
-                let v = if ((x / 2) + (y / 2)) % 2 == 0 { 220 } else { 40 };
+                let v = if ((x / 2) + (y / 2)) % 2 == 0 {
+                    220
+                } else {
+                    40
+                };
                 image::Rgb([v, v, v])
             } else {
                 image::Rgb([120, 120, 120])
@@ -287,11 +203,27 @@ mod tests {
                 dvals[y * 100 + x] = 0.92;
             }
         }
-        let depth = DepthMap { width: 100, height: 100, values: dvals };
+        let depth = DepthMap {
+            width: 100,
+            height: 100,
+            values: dvals,
+        };
         let dets = vec![
-            PersonDetection { bbox_norm: [0.30, 0.15, 0.70, 0.95], confidence: 0.95, has_face: true },
-            PersonDetection { bbox_norm: [0.02, 0.35, 0.14, 0.75], confidence: 0.78, has_face: false },
-            PersonDetection { bbox_norm: [0.82, 0.40, 0.94, 0.78], confidence: 0.75, has_face: false },
+            PersonDetection {
+                bbox_norm: [0.30, 0.15, 0.70, 0.95],
+                confidence: 0.95,
+                has_face: true,
+            },
+            PersonDetection {
+                bbox_norm: [0.02, 0.35, 0.14, 0.75],
+                confidence: 0.78,
+                has_face: false,
+            },
+            PersonDetection {
+                bbox_norm: [0.82, 0.40, 0.94, 0.78],
+                confidence: 0.75,
+                has_face: false,
+            },
         ];
         let out = classify_passersby(&img, &dets, Some(&depth));
         assert_eq!(out.len(), 3);

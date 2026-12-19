@@ -16,6 +16,7 @@ use crate::{
     model_paths::ModelCatalogSnapshot,
     model_source::{ExternalInitializer, ModelData, ModelLoader, ModelSource},
     parser::FaceParser,
+    person_detector::PersonDetector,
     pose::PoseEstimator,
     scrfd::Scrfd,
 };
@@ -27,6 +28,7 @@ pub enum AnalysisModelKind {
     Landmark,
     Landmark142,
     LandmarkExt52,
+    PersonDetector,
     Pose,
     BodyParser,
     FaceParser,
@@ -43,6 +45,7 @@ pub enum AnalysisModel {
     Landmark(Landmark106),
     Landmark142(Session),
     LandmarkExt52(Session),
+    PersonDetector(PersonDetector),
     Pose(PoseEstimator),
     BodyParser(BodyParser),
     FaceParser(FaceParser),
@@ -60,6 +63,7 @@ impl AnalysisModel {
             Self::Scrfd(m) => m.session(),
             Self::Landmark(m) => m.session(),
             Self::Landmark142(s) | Self::LandmarkExt52(s) => s,
+            Self::PersonDetector(m) => m.session(),
             Self::Pose(m) => m.session(),
             Self::BodyParser(m) => m.session(),
             Self::FaceParser(m) => m.session(),
@@ -175,7 +179,10 @@ impl AnalysisModelDescriptor {
     }
 }
 
-const ANALYSIS_MODEL_COUNT: usize = 13;
+const ANALYSIS_MODEL_COUNT: usize = 14;
+
+// The old joint model can be encountered before either top-down stage is loaded.
+const RETIRED_POSE_FILENAMES: &[&str] = &["yolov8n_pose.onnx"];
 
 const BODY_PARSER_RETIRED_FILENAMES: &[&str] = &[
     "body_parsing_convnext29.onnx",
@@ -245,11 +252,27 @@ impl AnalysisModelKind {
             "pm_landmark_ext52.onnx",
         ),
         AnalysisModelDescriptor::new(
-            Self::Pose,
-            "yolov8n_pose",
+            Self::PersonDetector,
+            "person_detector",
             AnalysisScope::Base,
-            "yolov8n_pose.onnx",
-        ),
+            crate::person_detector::MODEL_FILENAME,
+        )
+        .strict()
+        .required_on_missing()
+        .strict_fp32()
+        .linux_cuda_heuristic("PM_QA_PERSON_CONV_ALGO")
+        .with_retired_filenames(RETIRED_POSE_FILENAMES),
+        AnalysisModelDescriptor::new(
+            Self::Pose,
+            "pose_topdown",
+            AnalysisScope::Base,
+            crate::pose::MODEL_FILENAME,
+        )
+        .strict()
+        .required_on_missing()
+        .strict_fp32()
+        .linux_cuda_heuristic("PM_QA_PERSON_CONV_ALGO")
+        .with_retired_filenames(RETIRED_POSE_FILENAMES),
         AnalysisModelDescriptor::new(
             Self::BodyParser,
             "body_parsing_v5",
@@ -345,7 +368,7 @@ impl AnalysisModelKind {
         self.descriptor().strict_fp32
     }
 
-    /// Only absent strict optional models are skipped; retired body graphs remain errors.
+    /// Only absent strict optional models are skipped; retired graphs remain errors.
     /// Development-only placeholder models are excluded from automatic official discovery.
     pub fn resolve(self, directory: &Path) -> Result<Option<PathBuf>> {
         self.resolve_selected(directory, false)
@@ -369,13 +392,12 @@ impl AnalysisModelKind {
         let record = binding.record.as_ref().context("missing model record")?;
         let Some(path) = binding.installed_path(directory)? else {
             for retired in desc.retired_filenames {
-                ensure!(
-                    ![directory.join("custom").join(retired), directory.join(retired)]
-                        .iter()
-                        .any(|p| p.exists()),
-                    "人体模型 {retired} 已退休，请安装 {}；旧模型不能冒名加载",
-                    desc.filename
-                );
+                if ["", "custom", "pretrained/face", "pretrained/person"]
+                    .iter()
+                    .any(|subdir| directory.join(subdir).join(retired).exists())
+                {
+                    crate::model_manifest::ensure_not_retired(retired)?;
+                }
             }
             ensure!(
                 !explicit && !desc.required_on_missing && !binding.entry.required,
@@ -401,8 +423,8 @@ impl AnalysisModelKind {
     /// 1. Explicit `PM_CUDA_CONV_ALGO` operator override (including explicit `DEFAULT` rollback).
     /// 2. Verified Linux CUDA `AnalysisModelKind::FaceParser` defaults to `Heuristic`
     ///    (honoring explicit `PM_QA_FACE_CONV_ALGO=DEFAULT|HEURISTIC|EXHAUSTIVE` for A/B).
-    /// 3. All other models (`BodyParser`, `Scrfd`, `Pose`, `Landmark`, ...) remain `Default`,
-    ///    with `BodyParser` keeping strict FP32 (`with_tf32(false)`).
+    /// 3. D-FINE and RTMPose use heuristic search on Linux with TF32 disabled.
+    ///    Other models retain their descriptor defaults.
     pub fn cuda_policy(self) -> crate::session::CudaExecutionPolicy {
         use ort::ep::cuda::ConvAlgorithmSearch;
         let desc = self.descriptor();
@@ -492,8 +514,12 @@ impl AnalysisModelKind {
         let snapshot = self.catalog()?;
         let record = snapshot.analysis_record(self)
             .with_context(|| format!("{}: disabled or unregistered", self.id()))?;
-        ensure!(path.file_name().and_then(|s| s.to_str()) == Some(record.filename.as_str()),
-            "{}: expected {}", self.id(), record.filename);
+        let filename = path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .context("invalid model filename")?;
+        crate::model_manifest::ensure_not_retired(filename)?;
+        ensure!(filename == record.filename, "{}: expected {}", self.id(), record.filename);
         crate::model_manifest::verify_file(record, path)?;
         crate::session::ensure_ort_dylib()?;
         let resolved_cuda_dev = if ep.eq_ignore_ascii_case("cuda") {
@@ -570,6 +596,7 @@ impl AnalysisModelKind {
             Self::Landmark => AnalysisModel::Landmark(Landmark106::from_session(session)),
             Self::Landmark142 => AnalysisModel::Landmark142(session),
             Self::LandmarkExt52 => AnalysisModel::LandmarkExt52(session),
+            Self::PersonDetector => AnalysisModel::PersonDetector(PersonDetector::from_session(session)),
             Self::Pose => AnalysisModel::Pose(PoseEstimator::from_session(session)),
             Self::BodyParser => AnalysisModel::BodyParser(BodyParser::from_session(session)?),
             Self::FaceParser => AnalysisModel::FaceParser(FaceParser::from_session(session)),
