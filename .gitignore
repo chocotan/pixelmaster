@@ -72,6 +72,7 @@ tests/visual-artifacts/
 !/ml/scripts/assets/
 /ml/scripts/assets/*
 !/ml/scripts/assets/gen_makeup_enhance_luts.py
+!/ml/scripts/assets/gen_face_uv_atlas.py
 !/ml/scripts/download_datasets.py
 !/ml/scripts/build_pair_manifest.py
 !/ml/scripts/audit_model_evidence.py
