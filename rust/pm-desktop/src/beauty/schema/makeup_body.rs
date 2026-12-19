@@ -1,9 +1,13 @@
-//! Bottom beauty sections: expression (4), teeth (5), eyes (6), makeup (7), hair (8), hands (9), feet (10), and body (11).
+//! Bottom beauty sections: expression (4), teeth (5), eyes (6), makeup (7), hair (8), hands (9), feet (10), body (11), and clothes (12).
 use super::{Kind, Requirement, Section};
-use crate::beauty::presets::{
-    EYELIGHT_PRESETS, HAIR_COLOR_PRESETS, MAKEUP_BLUSH_PRESETS, MAKEUP_CONTACT_PRESETS,
-    MAKEUP_LIP_PRESETS, MAKEUP_THEME_PRESETS,
+use crate::beauty::{
+    availability::Checks,
+    presets::{
+        EYELIGHT_PRESETS, HAIR_COLOR_PRESETS, MAKEUP_BLUSH_PRESETS, MAKEUP_CONTACT_PRESETS,
+        MAKEUP_LIP_PRESETS, MAKEUP_THEME_PRESETS,
+    },
 };
+use pm_engine::AdjustParams;
 
 // 4. 表情管理
 pub(super) const EXPRESSION_SECTION: Section = Section {
@@ -233,6 +237,22 @@ pub(super) const FEET_SECTION: Section = Section {
     )],
 };
 
+fn body_slim_inc_unavailable(_checks: &Checks, p: &AdjustParams) -> Option<String> {
+    if (p.body_slim - 100.0).abs() <= 0.01 {
+        None
+    } else {
+        Some("需先将 AI 塑形调至 100".into())
+    }
+}
+
+fn long_legs_part_unavailable(_checks: &Checks, p: &AdjustParams) -> Option<String> {
+    if p.long_legs.abs() > 0.01 {
+        None
+    } else {
+        Some("请先调整长腿主滑块".into())
+    }
+}
+
 // 11. 全身美型
 pub(super) const BODY_SECTION: Section = Section {
     title: "全身美型",
@@ -243,14 +263,34 @@ pub(super) const BODY_SECTION: Section = Section {
             "全身比例",
             &[
                 control!(body_slim, "AI 塑形", [], min: -100.),
-                control!(body_slim_inc, "程度增强", []),
+                control!(
+                    body_slim_inc,
+                    "程度增强",
+                    [],
+                    modifier_only: true,
+                    param_unavailable: Some(body_slim_inc_unavailable)
+                ),
                 control!(body_fluency, "体态流畅", []),
                 control!(body_height, "增高", []),
                 control!(upper_body_len, "上半身长", [], min: -100.),
                 control!(waist_len, "腰长", [], min: -100.),
                 control!(long_legs, "长腿", [], min: -100., children: &[
-                    control!(long_legs_thigh, "拉大腿", [], min: -100.),
-                    control!(long_legs_calf, "拉小腿", [], min: -100.),
+                    control!(
+                        long_legs_thigh,
+                        "拉大腿",
+                        [],
+                        min: -100.,
+                        modifier_only: true,
+                        param_unavailable: Some(long_legs_part_unavailable)
+                    ),
+                    control!(
+                        long_legs_calf,
+                        "拉小腿",
+                        [],
+                        min: -100.,
+                        modifier_only: true,
+                        param_unavailable: Some(long_legs_part_unavailable)
+                    ),
                 ]),
             ],
         ),
@@ -278,4 +318,36 @@ pub(super) const BODY_SECTION: Section = Section {
             ],
         ),
     ],
+};
+
+// 12. 服装调整
+pub(super) const CLOTHES_SECTION: Section = Section {
+    title: "服装调整",
+    default_open: false,
+    extra_reset: &[],
+    groups: &[(
+        "衣服去褶皱",
+        &[
+            control!(
+                retouch_clothes_coarse,
+                "去粗褶皱",
+                ["clothes_coarse"],
+                hint: Some("抚平衣物上的明显大折痕，展开可按上装与下装独立调整"),
+                children: &[
+                    control!(retouch_clothes_top_coarse, "上装-粗褶皱", ["clothes_coarse"]),
+                    control!(retouch_clothes_bottom_coarse, "下装-粗褶皱", ["clothes_coarse"]),
+                ]
+            ),
+            control!(
+                retouch_clothes_detail,
+                "去细褶皱",
+                ["clothes_detail"],
+                hint: Some("淡化衣物面料上的细小褶纹，展开可按上装与下装独立调整"),
+                children: &[
+                    control!(retouch_clothes_top_detail, "上装-细褶皱", ["clothes_detail"]),
+                    control!(retouch_clothes_bottom_detail, "下装-细褶皱", ["clothes_detail"]),
+                ]
+            ),
+        ],
+    )],
 };

@@ -43,7 +43,7 @@ fn render_children(
 ) -> Option<&'static str> {
     let mut changed = None;
     for child in parent.children {
-        let block = avail.child_unavailable(parent, child, p, parent_reason);
+        let block = avail.child_unavailable(child, p, parent_reason);
         if control(ui, avail, child, p, block.as_deref(), comparing, None) {
             changed = Some(child.label);
         }
@@ -61,7 +61,7 @@ pub(super) fn control_with_children(
 ) -> Option<&'static str> {
     let mut changed = None;
     ui.push_id(c.label, |ui| {
-        let reason = avail.unavailable(c);
+        let reason = avail.unavailable(c, p);
 
         // Preset grids with conditional children (e.g., eyelightPreset)
         if matches!(c.kind, Kind::PresetGrid { children_when_selected: true, .. }) {

@@ -120,7 +120,7 @@ impl Panel {
                 changed = Some(label);
             }
 
-            // 4. 表情管理 · 5. 牙齿美化 · 6. 眼睛增强 · 7. 妆容调整 · 8. 头发调整 · 9. 手部美化 · 10. 脚部美化 · 11. 全身美型
+            // 4. 表情管理 · 5. 牙齿美化 · 6. 眼睛增强 · 7. 妆容调整 · 8. 头发调整 · 9. 手部美化 · 10. 脚部美化 · 11. 全身美型 · 12. 服装调整
             for section in SECTIONS_BOTTOM {
                 if let Some(label) = self.render_section(ui, section, p, comparing) {
                     changed = Some(label);

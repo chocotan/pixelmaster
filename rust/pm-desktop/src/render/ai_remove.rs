@@ -1,6 +1,6 @@
 //! Dedicated lock-free `pm-ai-remove` background worker thread.
 //!
-//! Runs SAM 2, Depth Anything V2, YOLOv8n-Pose, and Big-LaMa completely outside
+//! Runs SAM 2, Depth Anything V2, D-FINE-S, and Big-LaMa completely outside
 //! the shared `Renderer` mutex using a 3-phase protocol:
 //!   1. Prepare (short `Renderer` lock): render reference RGB + protect mask + HD ROIs
 //!   2. Run (lock-free): `pm_sdk::AiRemoveWorker::execute` honoring `CancellationToken`

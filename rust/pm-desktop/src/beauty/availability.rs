@@ -94,18 +94,17 @@ impl AvailabilityContext<'_> {
         (self.ready || c.requirement == Requirement::Face) && reason.is_none()
     }
 
-    pub(super) fn unavailable(&self, c: &Control) -> Option<String> {
-        unavailable(self.checks, self.faces_count, c)
+    pub(super) fn unavailable(&self, c: &Control, p: &AdjustParams) -> Option<String> {
+        unavailable(self.checks, self.faces_count, c, p)
     }
 
     pub(super) fn child_unavailable(
         &self,
-        parent: &Control,
         child: &Control,
         p: &AdjustParams,
         parent_reason: &Option<String>,
     ) -> Option<String> {
-        child_unavailable(self.checks, self.faces_count, parent, child, p, parent_reason)
+        child_unavailable(self.checks, self.faces_count, child, p, parent_reason)
     }
 
     pub(super) fn directional_bounds(&self, c: &Control) -> (f32, f32, Option<String>) {
@@ -182,9 +181,19 @@ pub(super) fn directional_bounds(checks: &Checks, c: &Control) -> (f32, f32, Opt
     }
 }
 
-pub(super) fn unavailable(checks: &Checks, faces_count: u32, c: &Control) -> Option<String> {
+pub(super) fn unavailable(
+    checks: &Checks,
+    faces_count: u32,
+    c: &Control,
+    p: &AdjustParams,
+) -> Option<String> {
     if c.requirement == Requirement::Face && faces_count == 0 {
         return Some("未检测到人脸".into());
+    }
+    if let Some(check) = c.param_unavailable {
+        if let Some(reason) = check(checks, p) {
+            return Some(reason);
+        }
     }
     if !c.models.is_empty() && !c.neg_models.is_empty() {
         // Bidirectional slider: only fully disable when BOTH directions are unavailable.
@@ -203,26 +212,14 @@ pub(super) fn unavailable(checks: &Checks, faces_count: u32, c: &Control) -> Opt
 pub(super) fn child_unavailable(
     checks: &Checks,
     faces_count: u32,
-    parent: &Control,
     child: &Control,
     p: &AdjustParams,
     parent_reason: &Option<String>,
 ) -> Option<String> {
-    if child.models.is_empty() && child.neg_models.is_empty() && parent.models == ["qyd"] {
-        if p.retouch_qyd > 0. {
-            checks.disabled_reason("qyd")
-        } else if p.dark_circle > 0. {
-            checks.disabled_reason("hyq")
-        } else {
-            Some("先调整祛黑眼圈或祛眼袋".into())
+    if child.models.is_empty() && child.neg_models.is_empty() && child.inherit_parent_models {
+        if let Some(reason) = parent_reason {
+            return Some(reason.clone());
         }
-    } else if child.models.is_empty() && child.neg_models.is_empty() {
-        if child.inherit_parent_models {
-            parent_reason.clone()
-        } else {
-            unavailable(checks, faces_count, child)
-        }
-    } else {
-        unavailable(checks, faces_count, child)
     }
+    unavailable(checks, faces_count, child, p)
 }

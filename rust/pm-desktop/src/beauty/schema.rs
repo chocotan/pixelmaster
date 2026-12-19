@@ -39,6 +39,7 @@ pub(crate) struct Control {
     pub max: f32,
     pub colors: &'static [u32],
     pub hint: Option<&'static str>,
+    pub param_unavailable: Option<fn(&super::availability::Checks, &AdjustParams) -> Option<String>>,
 }
 
 impl Control {
@@ -139,6 +140,7 @@ macro_rules! control {
                 max: 100.,
                 colors: &[],
                 hint: None,
+                param_unavailable: None,
             }
         }
     };
@@ -212,6 +214,7 @@ pub(crate) const SECTIONS_BOTTOM: &[Section] = &[
     makeup_body::HANDS_SECTION,
     makeup_body::FEET_SECTION,
     makeup_body::BODY_SECTION,
+    makeup_body::CLOTHES_SECTION,
 ];
 
 pub(crate) fn face_reshape_fields() -> impl Iterator<Item = &'static Control> {

@@ -97,7 +97,7 @@ pub struct AiRemoveAvailability {
     pub lama: Availability,
     pub sam2: Availability,
     pub depth: Availability,
-    pub pose: Availability,
+    pub person_detector: Availability,
 }
 
 impl AiRemoveAvailability {
@@ -110,7 +110,7 @@ impl AiRemoveAvailability {
     }
 
     pub fn passerby_ready(&self) -> bool {
-        self.pose.is_available() && self.sam2.is_available() && self.lama.is_available()
+        self.person_detector.is_available() && self.sam2.is_available() && self.lama.is_available()
     }
 
     pub fn depth_ready(&self) -> bool {
@@ -123,7 +123,7 @@ impl AiRemoveAvailability {
         for (name, state) in [
             ("LaMa 深度消除", &self.lama),
             ("SAM 2 智能选物", &self.sam2),
-            ("YOLOv8n-Pose 行人检测", &self.pose),
+            ("D-FINE-S 行人检测", &self.person_detector),
             ("Depth Anything 景深评分", &self.depth),
         ] {
             match state {
@@ -142,7 +142,7 @@ impl AiRemoveAvailability {
         if !unreviewed.is_empty() {
             parts.push(format!("校验未通过：{}", unreviewed.join("；")));
         }
-        if self.deep_ready() && self.sam2_ready() && self.pose.is_available() && !self.depth_ready()
+        if self.deep_ready() && self.sam2_ready() && self.person_detector.is_available() && !self.depth_ready()
         {
             parts.push("AI 祛路人将自动降级为位置与尺寸评分".into());
         } else {
@@ -186,12 +186,12 @@ pub fn ai_remove_availability(dir: Option<&Path>) -> AiRemoveAvailability {
         (_, Availability::Unreviewed(b)) => Availability::Unreviewed(b),
     };
     let depth = probe_runtime_model(&catalog, dir, "depth_anything_v2");
-    let pose = probe_runtime_model(&catalog, dir, "yolov8n_pose");
+    let person_detector = probe_runtime_model(&catalog, dir, "person_detector");
     AiRemoveAvailability {
         lama,
         sam2,
         depth,
-        pose,
+        person_detector,
     }
 }
 
