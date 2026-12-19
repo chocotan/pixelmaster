@@ -42,9 +42,13 @@ pub fn shader_sources_from_components(
                 "production shader entry drift: {name}/{entry}"
             );
         }
+        // SkinWindow already addresses both checkpoint inputs independently.
+        if *name == "skin_texture" {
+            out.push((*name, base.to_owned()));
+            continue;
+        }
         let sidecar = match *name {
             "prepare" | "exit" => Some("sample_mask"),
-            "runtime_clarity" => Some("mask_at"),
             "unification" | "surface" => Some("semantic"),
             _ => None,
         };
@@ -54,7 +58,6 @@ pub fn shader_sources_from_components(
                 match *name {
                     "prepare" => "prepare_gather",
                     "exit" => "exit_gather",
-                    "runtime_clarity" => "runtime_clarity_gather",
                     "surface" => "surface_semantic_gather",
                     _ => "semantic_gather",
                 },
@@ -99,9 +102,7 @@ pub const MODULES: &[(&str, &[&str])] = &[
         &["prepare", "hessian", "blemish", "pouch_box", "pouch"],
     ),
     ("surface", &["finish_byte"]),
-    ("glow", &["luma_horizontal", "water_byte"]),
     ("unification", &["unify", "unify_face"]),
-    ("texture", &["horizontal", "finish_byte"]),
     (
         "frequency",
         &[
@@ -119,8 +120,10 @@ pub const MODULES: &[(&str, &[&str])] = &[
             "combine_face_and_body",
         ],
     ),
-    ("clarity", &["finish_byte"]),
-    ("runtime_clarity", &["finish"]),
+    ("skin_texture", &[
+        "gather_area", "simple_gauss", "skin_sharp", "gray_curve", "project_overlay",
+        "gather_face", "surface_axis", "gauss9_axis", "normal_face",
+    ]),
     ("exit", &["finish"]),
 ];
 

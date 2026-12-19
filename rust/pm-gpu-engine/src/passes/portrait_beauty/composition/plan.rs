@@ -21,6 +21,8 @@ pub struct InternalStage {
 pub struct CompositionPlan {
     pub size: [u32;2],
     pub canvas: [u32;2],
+    pub skin_planes: Vec<pm_render_contract::SkinPlane>,
+    pub skin_revision: u64,
     pub stages: Vec<InternalStage>,
     pub images: Vec<ImageLifetime>,
     pub allocation_keys: Vec<TextureKey>,
@@ -54,17 +56,29 @@ impl CompositionPlan {
         Self::build(width,height,canvas_width,canvas_height,p,coverage,true,face_hlf)
     }
     fn build(width:u32,height:u32,canvas_width:u32,canvas_height:u32,p:&BeautyParams,coverage:super::super::resource_plan::MaskCoverage,force_references:bool,face_hlf:FaceHlfPlan)->Result<Self> {
+        Self::with_skin_texture(width,height,canvas_width,canvas_height,p,coverage,force_references,face_hlf,[0;2],None,&[None;pm_render_contract::semantics::PERSON_SLOTS],None)
+    }
+    #[allow(clippy::too_many_arguments)]
+    pub fn with_skin_texture(
+        width:u32,height:u32,canvas_width:u32,canvas_height:u32,p:&BeautyParams,
+        coverage:super::super::resource_plan::MaskCoverage,force_references:bool,face_hlf:FaceHlfPlan,
+        origin:[u32;2],bank:Option<&pm_render_contract::SkinTextureBank>,
+        overrides:&pm_render_contract::SkinTextureOverrides,crop_affine:Option<[f32;6]>,
+    )->Result<Self> {
         p.validate()?;
         ensure!(p.face_hl[3]==0. && p.body_hl[3]==0. && p.unify[3]==0. && p.moisturize[2..]==[0.,0.],"S3 composition reserved control lanes must be zero");
         ensure!(width>0 && height>0 && canvas_width>0 && canvas_height>0,"S3 composition empty canvas");
         let amount=super::super::moisture::MoistureParams {face_amount:p.moisturize[0].max(0.),body_amount:p.moisturize[1].max(0.),reserved:[0.;2]};
-        let empty_hlf=is_hlf_only_params(p) && !hlf_has_work(p,&face_hlf);
-        let active=coverage!=super::super::resource_plan::MaskCoverage::Empty && native_enabled(p) && !empty_hlf;
+        let domain=skin_texture::SkinTextureDomain {canvas:[canvas_width,canvas_height],origin,extent:[width,height],crop_affine};
+        let skin=skin_texture::resolve(domain,p,bank,overrides)?;
+        let other=skin_texture::without_skin(*p);
+        let empty_hlf=is_hlf_only_params(&other) && !hlf_has_work(&other,&face_hlf);
+        let active=!skin.is_empty() || (coverage!=super::super::resource_plan::MaskCoverage::Empty && native_enabled(&other) && !empty_hlf);
         let moisture=super::super::moisture::MoisturePlan::new(width,height,&amount,if active {coverage} else {super::super::resource_plan::MaskCoverage::Empty})?;
-        let mut out=Self {size:[width,height],canvas:[canvas_width,canvas_height],stages:vec![],images:vec![],allocation_keys:vec![],moisture,operations:vec![],params:*p,face_hlf,refs:[0;8],final_byte:0,uniform_bytes:0,high_lut:false};
+        let mut out=Self {size:[width,height],canvas:[canvas_width,canvas_height],stages:vec![],images:vec![],allocation_keys:vec![],moisture,operations:vec![],params:*p,face_hlf,refs:[0;8],final_byte:0,uniform_bytes:0,high_lut:false,skin_planes:vec![],skin_revision:0};
         if !active {return Ok(out);}
         ensure!(width.max(height)<=16384 && u64::from(width)*u64::from(height)<=100_000_000,"S3 composition exceeds full-source envelope");
-        super::stages::build(&mut out,force_references)?;
+        super::stages::build(&mut out,force_references,&skin)?;
         out.alias();
         Ok(out)
     }
@@ -73,7 +87,7 @@ impl CompositionPlan {
     pub fn params(&self)->&BeautyParams {&self.params}
     pub fn halo(&self)->u32 {super::super::blur::hlf_halo_for_plan(self.canvas[0],self.canvas[1],&self.params,&self.face_hlf)}
     pub fn uses_hlf_mask(&self)->bool {self.operations.iter().any(|o|matches!(o,Operation::Compute(c) if c.textures.iter().any(|(_,r)|matches!(r,TextureRef::HlfMask))))}
-    pub fn is_hlf_only(&self)->bool {is_hlf_only_params(&self.params)}
+    pub fn is_hlf_only(&self)->bool {self.skin_planes.is_empty() && is_hlf_only_params(&skin_texture::without_skin(self.params))}
     pub fn needs_hlf_lut(&self)->bool {self.operations.iter().any(|o|matches!(o,Operation::Compute(c) if c.table))}
     pub fn references(&self)->[usize;8] {self.refs}
     pub fn is_identity(&self)->bool {self.stages.is_empty()}
@@ -90,7 +104,7 @@ impl CompositionPlan {
         }).sum::<u64>()+self.moisture.temporary_bytes()
     }
     pub fn uniform_bytes(&self)->u64 {self.uniform_bytes}
-    pub fn asset_bytes(&self)->u64 {if self.is_identity() {return 0;} (if self.high_lut {65536} else {0})+self.moisture.asset_bytes()+if self.needs_hlf_lut() {super::super::hlf_math::LUT_BYTES} else {0}}
+    pub fn asset_bytes(&self)->u64 {if self.is_identity() {return 0;} self.skin_planes.iter().map(skin_texture::upload_bytes).sum::<u64>()+(if self.high_lut {65536} else {0})+self.moisture.asset_bytes()+if self.needs_hlf_lut() {super::super::hlf_math::LUT_BYTES} else {0}}
     pub fn reserved_bytes(&self)->u64 {self.temporary_bytes()+self.uniform_bytes()+self.asset_bytes()}
     pub fn final_byte_image(&self)->Option<usize> {(!self.is_identity()).then_some(self.final_byte)}
     pub fn dispatch_count(&self)->usize {self.stages.len()}

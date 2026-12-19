@@ -1,5 +1,45 @@
 use super::*;
 
+/// Set global skin texture controls. Pass NULL for legacy adjustments when rendering this document.
+///
+/// # Safety
+/// `handle` must be live and exclusively accessed. `input` must point to at least a
+/// readable u32 size and the indicated number of bytes, aligned for PmSkinTextureV1.
+#[no_mangle]
+pub unsafe extern "C" fn pm_engine_set_skin_texture_v1(
+    handle: *mut PmEngine,
+    input: *const PmSkinTextureV1,
+) -> i32 {
+    if handle.is_null() {
+        return -1;
+    }
+    let boxed = engine_mut!(handle);
+    let result = (|| -> anyhow::Result<()> {
+        anyhow::ensure!(!input.is_null(), "missing PmSkinTextureV1");
+        anyhow::ensure!((*input).size as usize == std::mem::size_of::<PmSkinTextureV1>(),
+            "invalid PmSkinTextureV1 size");
+        let input = &*input;
+        anyhow::ensure!(input.version == 1, "invalid PmSkinTextureV1 version");
+        let mut params = typed_params(&boxed.parameters)?;
+        params.skin_glow = input.gloss;
+        params.skin_texture = input.texture;
+        params.skin_clarity = input.clarity;
+        params.validate_skin_texture()?;
+        merge_json(&mut boxed.parameters, serde_json::to_value(params)?);
+        Ok(())
+    })();
+    match result {
+        Ok(()) => {
+            boxed.last_error = None;
+            0
+        }
+        Err(error) => {
+            store_error(boxed, error);
+            -1
+        }
+    }
+}
+
 pub(super) unsafe fn effective_params(
     document: &mut serde_json::Value,
     adjustments: *const PmAdjustments,
@@ -63,6 +103,7 @@ pub(super) unsafe fn params_from_adjustments(adjustments: *const PmAdjustments, 
     params.deoil = adj.deoil;
     params.skin_texture = adj.skin_texture;
     params.skin_glow = adj.skin_glow;
+    params.skin_clarity = 0.;
     params.skin_whiten = adj.skin_whiten;
     params.skin_ruddy = adj.skin_ruddy;
     params.face_bright = adj.face_bright;

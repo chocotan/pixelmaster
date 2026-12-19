@@ -39,7 +39,7 @@ impl RenderPassNode for CompositionNode<'_> {
     fn id(&self)->NodeId {NodeId::PortraitBeauty}
     fn parameters(&self)->&[u8] {bytemuck::bytes_of(&self.plan.params)}
     fn sidecar_hash(&self)->u64 {
-        sidecar_hash_with_hlf(self.inputs.key,self.inputs.statistics_key,self.inputs.source_precision,self.pass.arithmetic(),self.plan.canvas,&self.plan.face_hlf)
+        sidecar_hash_with_hlf(self.inputs.key,self.inputs.statistics_key,self.inputs.source_precision,self.pass.arithmetic(),self.plan.canvas,&self.plan.face_hlf) ^ self.plan.skin_revision
     }
     fn is_identity(&self)->bool {self.plan.is_identity()}
     fn output_format(&self)->wgpu::TextureFormat {self.pass.output_format()}

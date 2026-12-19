@@ -70,7 +70,7 @@ fn real_core_roi_trace_matches_actual_product_bytes() {
     engine.set_face_mask_rgba(64,48,&fs::read(roi.join("face.u8")).unwrap()).unwrap();
     engine.set_local_mask_bank(64,48,68,&fs::read(roi.join("semantic.u8")).unwrap()).unwrap();
     let p=RenderParams {geometry:GeometryParams {full_size:[191,143],canvas_size:[191,143],..Default::default()},tone:pod::<ToneParams>(&out.join("tone.bin")),color:pod::<ColorParams>(&out.join("color.bin")),denoise:pod::<DenoiseParams>(&out.join("denoise.bin"))};
-    let portrait=PortraitParams {beauty:pod::<BeautyParams>(&out.join("beauty.bin")),skin:SkinToneParams {whiten:31.,..Default::default()},makeup:MakeupParams {teeth_white:41.,teeth_desaturation:70.,teeth_brightness:70.,eye_white:80.,eye_highlight:80.,eye_pupil:100.,..Default::default()}};
+    let portrait=PortraitParams {skin_texture_overrides:[None;pm_render_contract::semantics::PERSON_SLOTS],beauty:pod::<BeautyParams>(&out.join("beauty.bin")),skin:SkinToneParams {whiten:31.,..Default::default()},makeup:MakeupParams {teeth_white:41.,teeth_desaturation:70.,teeth_brightness:70.,eye_white:80.,eye_highlight:80.,eye_pupil:100.,..Default::default()}};
     let records=[LocalControlRecord {mask:3,semantic:3,values:[0.17,0.,0.,0.,0.,0.,0.,0.,0.,0.,0.,0.]}];
     let actual=engine.render_adjusted_roi_rgba_with_portrait(&p,&ColorSidecars::default(),&records,&Default::default(),&portrait,None).unwrap();
     let product=fs::read(roi.join("all/wgpu.rgba8")).unwrap();

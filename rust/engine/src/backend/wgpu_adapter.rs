@@ -155,6 +155,12 @@ impl RenderBackend for WgpuBackend {
     ) -> Result<()> {
         WgpuBackend::set_eye_highlight_bank(self, bank)
     }
+    fn set_skin_texture_bank(
+        &self,
+        bank: Option<&pm_render_contract::SkinTextureBank>,
+    ) -> Result<()> {
+        WgpuBackend::set_skin_texture_bank(self, bank)
+    }
     fn set_hlf_data(
         &self,
         w: u32,

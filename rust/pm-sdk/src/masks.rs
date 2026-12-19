@@ -2,6 +2,7 @@ pub(crate) mod constants;
 mod body_hlf;
 mod geometry;
 mod eye_highlight;
+pub(crate) mod skin_texture;
 mod hlf;
 mod overlay;
 mod warp;

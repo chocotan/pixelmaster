@@ -148,6 +148,10 @@ pub trait RenderBackend: RawDenoiseBackend {
     ) -> Result<()> {
         Ok(())
     }
+    fn set_skin_texture_bank(&self, bank: Option<&pm_render_contract::SkinTextureBank>) -> Result<()> {
+        anyhow::ensure!(bank.is_none(), "backend does not support skin texture banks");
+        Ok(())
+    }
     /// Publish per-person HLF masks; with `body_planned` the RGBA is a Face (top) + Body (bottom) atlas.
     fn set_hlf_data(
         &self,

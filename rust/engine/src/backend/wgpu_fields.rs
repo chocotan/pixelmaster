@@ -99,6 +99,7 @@ pub(crate) const FIELDS: &[(&str, Disposition)] = &[
     ("neutralGrayStereoscopic", Disposition::Supported),
     ("deoil", Disposition::Supported),
     ("skinTexture", Disposition::Supported),
+    ("skinTextureOverrides", Disposition::Supported),
     ("skinGlow", Disposition::Supported),
     ("retouchTextured", Disposition::DeferredPhase2or3),
     ("retouchNeutralGray", Disposition::DeferredPhase2or3),

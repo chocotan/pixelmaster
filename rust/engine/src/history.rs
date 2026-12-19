@@ -82,6 +82,7 @@ impl PhotoHistory {
         after: EditorSnapshot,
         label: Option<&str>,
     ) -> Result<bool> {
+        after.params.validate_skin_texture()?;
         let before_json = serde_json::to_value(&before)?;
         let after_json = serde_json::to_value(&after)?;
         if before_json == after_json {
@@ -183,6 +184,10 @@ impl PhotoHistory {
 
     /// Validate persisted cursor/state before accepting a project from disk.
     pub fn validate(&mut self, current: &EditorSnapshot) -> Result<()> {
+        current.params.validate_skin_texture()?;
+        for step in &self.steps {
+            step.snapshot.params.validate_skin_texture()?;
+        }
         if self.steps.is_empty() {
             if self.cursor != 0 {
                 bail!("empty history has an invalid cursor");
@@ -295,7 +300,10 @@ fn edit_label(paths: &[String]) -> String {
         "dehaze" => "祛雾",
         "sharpness" => "锐化",
         "skinSmooth" => "磨皮",
-        "skinGlow" => "水润",
+        "skinGlow" => "光泽度",
+        "skinTexture" => "纹理度",
+        "skinClarity" => "皮肤清晰度",
+        _ if name.starts_with("skinTextureOverrides") => "皮肤质感",
         "skinWhiten" => "美白",
         _ if name.starts_with("hsl/") => "HSL 调整",
         _ if name.starts_with("lt") => "局部调整",

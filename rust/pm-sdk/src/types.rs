@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 use std::{collections::HashMap, path::PathBuf};
 
 pub const SDK_ABI_VERSION: u32 = 1;
-pub const RECIPE_VERSION: u32 = 1;
+pub const RECIPE_VERSION: u32 = 2;
 /// Backend-atomic accepted state plus fields actually owned by this exclusive Session.
 /// Payload keys are process-local content identities, not cross-domain revision numbers.
 #[derive(Clone, Debug, PartialEq, Serialize)]
@@ -89,7 +89,13 @@ impl Default for Recipe {
 impl Recipe {
     pub fn from_file(path: impl AsRef<std::path::Path>) -> Result<Self> {
         let path = std::fs::canonicalize(path.as_ref())?;
-        let mut recipe: Self = serde_json::from_slice(&std::fs::read(&path)?)?;
+        let mut document: serde_json::Value = serde_json::from_slice(&std::fs::read(&path)?)?;
+        if let Some(params) = document.get_mut("params").and_then(|p| p.as_object_mut()) {
+            if let Some(legacy) = params.remove("waterySmooth") {
+                params.entry("skinGlow").or_insert(legacy);
+            }
+        }
+        let mut recipe: Self = serde_json::from_value(document)?;
         if let Some(profile) = &mut recipe.dcp_profile_path {
             if profile.is_relative() {
                 *profile = path
@@ -99,16 +105,21 @@ impl Recipe {
             }
         }
         recipe.validate()?;
+        if recipe.version == 1 {
+            recipe.params.migrate_legacy_skin_texture()?;
+            recipe.version = RECIPE_VERSION;
+        }
         Ok(recipe)
     }
     pub fn validate(&self) -> Result<()> {
-        if self.version != RECIPE_VERSION {
-            bail!(
-                "unsupported recipe version {}; supported: {}",
-                self.version,
-                RECIPE_VERSION
-            );
+        match self.version {
+            1 if self.params.skin_texture_overrides.iter().any(Option::is_some) => {
+                bail!("skinTextureOverrides requires recipe version 2");
+            }
+            1 | RECIPE_VERSION => {}
+            version => bail!("unsupported recipe version {version}; supported: 1, {RECIPE_VERSION}"),
         }
+        self.params.validate_skin_texture()?;
         crate::retouch::validate_strengths(&self.params)?;
         for degree in crate::retouch::degrees(&self.params) {
             if !degree.is_finite() || !(0.0..=100.0).contains(&degree) {

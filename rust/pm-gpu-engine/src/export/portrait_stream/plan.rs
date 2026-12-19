@@ -31,6 +31,12 @@ impl PortraitStreamPlan {
                 && StreamEpoch::parameter_bits(native.params()) == epoch.params_bits,
             "stream production plan/epoch controls mismatch"
         );
+        if !native.skin_planes.is_empty() {
+            let revision = crate::graph::node::fingerprint(&(
+                epoch.prepared.prepared_revision, native.skin_revision, "S3-complete-output-f32",
+            )).max(1);
+            ensure!(epoch.output_revision == revision, "stale skin texture stream revision");
+        }
         let has_moisture = native
             .operations()
             .iter()
@@ -269,6 +275,9 @@ impl PortraitStreamPlan {
         core: SourceWindow,
     ) -> Result<SourceWindow> {
         ensure!(module!="frequency","HLF windows require the typed input domain and exact resize coefficients");
+        if module == "skin_texture" {
+            return self.skin_window(entry, uniform, core, false);
+        }
         core.validate(self.epoch.source.extent)?;
         let halo = self.halo_values(module, entry, uniform)?;
         let origin = std::array::from_fn(|i| core.origin[i].saturating_sub(halo[i]));
@@ -283,6 +292,61 @@ impl PortraitStreamPlan {
                 height: end[1] - origin[1],
             },
         })
+    }
+    // The stream spools each intermediate in its native domain. Only gather and
+    // reproject cross domains; the two blur axes never read canvas neighbours.
+    pub(super) fn skin_window(
+        &self, entry: &str, u: &[u8], core: SourceWindow, second: bool,
+    ) -> Result<SourceWindow> {
+        let word = |offset| super::hlf::word(u, offset);
+        ensure!([word(0)?,word(4)?] == self.native.size && [word(8)?,word(12)?] == [0,0],
+            "skin stream requires the complete logical canvas");
+        let work = [word(24)?,word(28)?];
+        let gather = matches!(entry, "gather_area" | "gather_face");
+        if !gather && !second {
+            let size = match entry {
+                "simple_gauss" | "surface_axis" | "gauss9_axis" => work,
+                _ => self.native.size,
+            };
+            return super::hlf::expand(core, size, self.halo_values("skin_texture",entry,u)?);
+        }
+        let (src, dst) = if gather { (self.native.size, work) } else { (work, self.native.size) };
+        core.validate_bounds(RenderExtent {width:dst[0],height:dst[1]})?;
+        ensure!(!src.contains(&0), "empty skin input domain");
+        let mut origin = [0;2];
+        let mut span = [0;2];
+        for (i, len) in [core.extent.width,core.extent.height].into_iter().enumerate() {
+            let (offset, scale) = if matches!(entry,"gather_face" | "normal_face") {
+                (f32::from_bits(word(32+i*4)?), f32::from_bits(word(40+i*4)?))
+            } else { (0.,1.) };
+            ensure!(offset.is_finite() && scale.is_finite() && scale > 0., "invalid skin ROI");
+            let sample = |q: u32| {
+                let uv = (q as f32 + 0.5) / dst[i] as f32;
+                let mapped = if gather { offset + uv * scale } else { (uv - offset) / scale };
+                (mapped * src[i] as f32 - 0.5).floor().clamp(0., (src[i]-1) as f32) as u32
+            };
+            // Include both linear taps and a guard texel for contracted GPU arithmetic.
+            origin[i] = sample(core.origin[i]).saturating_sub(1);
+            let end = (sample(core.origin[i]+len-1)+3).min(src[i]);
+            span[i] = end-origin[i];
+        }
+        Ok(SourceWindow {origin,extent:RenderExtent {width:span[0],height:span[1]}})
+    }
+    pub(super) fn skin_edge(&self, op: &Compute) -> Result<u32> {
+        if !matches!(op.entry, "gather_area" | "gather_face") { return Ok(self.edge); }
+        // Limit downsampled gathers too: a single 512² face tile may otherwise
+        // cover most of a very large source. The work resolution stays fixed.
+        let mut edge = self.edge;
+        for i in 0..2 {
+            let work = super::hlf::word(&op.uniform,24+4*i)?;
+            let scale = if op.entry == "gather_face" {
+                f32::from_bits(super::hlf::word(&op.uniform,40+4*i)?)
+            } else { 1. };
+            ensure!(scale.is_finite() && scale > 0. && work > 0, "invalid skin gather scale");
+            let ratio = self.native.size[i] as f64 * f64::from(scale) / f64::from(work);
+            edge = edge.min((f64::from(self.edge) / ratio).floor() as u32);
+        }
+        Ok(edge.max(1))
     }
     fn halo(&self, c: &Compute) -> Result<[u32; 2]> {
         self.halo_values(c.module, c.entry, &c.uniform)
@@ -303,22 +367,13 @@ impl PortraitStreamPlan {
             ("prepare", "pouch_box") => {
                 [(2. * (min / 1366.).clamp(1., 4.)).ceil().clamp(2., 8.) as u32; 2]
             }
-            ("glow", "luma_horizontal" | "water_byte") => axis(
-                (4. * ((self.native.size[0] as f32 * self.native.size[1] as f32).sqrt()
-                    * (1.85 / 1024.))
-                    .clamp(1.1, 3.6))
-                .ceil() as u32,
-                entry == "water_byte",
-            ),
-            ("texture", "horizontal" | "finish_byte") => axis(
-                ((if float(16)? < 0. { 4. } else { 6. }) * float(20)?).ceil() as u32 + 1,
-                entry == "finish_byte",
-            ),
+            ("skin_texture", "surface_axis") => axis(20, float(52)? != 0.),
+            ("skin_texture", "gauss9_axis") => axis(6, float(52)? != 0.),
+            ("skin_texture", "simple_gauss" | "gather_area" | "gather_face") => [1;2],
+            // Only the second input is resampled. The first must match the fields tile.
+            ("skin_texture", "skin_sharp" | "normal_face" | "gray_curve" | "project_overlay") => [0;2],
             ("frequency", "triangular") => axis(integer(20)?,integer(48)?!=0),
             ("frequency", "surface" | "surface_joint_rgb") => [integer(24)?;2],
-            ("clarity", "finish_byte") | ("runtime_clarity", "finish") => {
-                [float(20)?.abs().ceil() as u32 + 1; 2]
-            }
             ("surface", "triangular" | "skin_reference" | "skin_wide") => [0; 2], // Task89 owns these exact per-kernel footprints.
             ("prepare", "prepare" | "blemish" | "pouch")
             | ("surface", "finish_byte")
@@ -359,10 +414,32 @@ impl PortraitStreamPlan {
         // queue staging, uniforms and LUTs all enter the caller's single ledger.
         let (hlf_texture,hlf_buffer,hlf_host)=super::hlf::working_memory(&self.native,self.edge)?;
         let lut=if self.has_hlf() {crate::passes::portrait_beauty::hlf_math::LUT_BYTES} else {0};
+        // Each dispatch owns its R8 copies only until readback. Account for padded
+        // staging and a whole reprojected face even when the canvas tile is tiny.
+        let mut skin_peak = 0;
+        for operation in self.native.operations() {
+            let Operation::Compute(op) = operation else { continue };
+            if op.module != "skin_texture" { continue; }
+            let mut bytes = 0u64;
+            for (_, reference) in &op.textures {
+                let TextureRef::Skin(id) = reference else { continue };
+                let plane = self.native.skin_planes.get(*id)
+                    .ok_or_else(|| anyhow::anyhow!("missing skin stream plane"))?;
+                let [width, height] = plane.size.map(u64::from);
+                ensure!(width > 0 && height > 0 && width * height == plane.data.len() as u64,
+                    "invalid skin stream plane");
+                bytes = bytes.checked_add(width.next_multiple_of(256) * height)
+                    .ok_or_else(|| anyhow::anyhow!("skin stream plane size overflow"))?;
+            }
+            // A gather uses at most edge + 4 per axis, filters use edge + 40.
+            let tile = u64::from(self.edge + 40).pow(2);
+            let scratch = if op.entry == "normal_face" { 1000 * 1000 * 4 } else { 0 };
+            skin_peak = skin_peak.max(bytes + tile * 40 + scratch + 131072);
+        }
         Ok(CheckpointMemory {
-            texture_bytes: (window * 8 * 16 + core * 32).max(hlf_texture),
-            buffer_bytes: (window * 8 * 16 + core * (taps + 80 + 32) + 131072).max(hlf_buffer)+lut,
-            host_bytes: (window * 8 * 16 + core * (taps + 80 + 128) + 131072).max(hlf_host)+lut,
+            texture_bytes: (window * 8 * 16 + core * 32).max(hlf_texture).max(skin_peak),
+            buffer_bytes: (window * 8 * 16 + core * (taps + 80 + 32) + 131072).max(hlf_buffer).max(skin_peak)+lut,
+            host_bytes: (window * 8 * 16 + core * (taps + 80 + 128) + 131072).max(hlf_host).max(skin_peak)+lut,
             spool_bytes: 0,
         })
     }

@@ -36,10 +36,14 @@ pub fn with_product_renderer<C:JobSnapshotCurrent,R>(resources:ExportResourceBor
     let (face_material,(semantic_metadata,semantic_bytes))=resources.sidecars.export_mask_banks();
     let hlf_material=resources.sidecars.export_hlf_materials();
     let eye_bank=resources.sidecars.export_eye_highlight();
+    let skin_bank=resources.sidecars.export_skin_texture();
+    if let Some(bank)=&skin_bank {
+        ensure!(bank.full_extent==params.geometry.full_size,"skin texture bank and export source differ");
+    }
     let has_face=face_material.is_some();
     let selected=match portrait.skin.active_face {crate::uniforms::skin::ActiveFace::All=>-1,crate::uniforms::skin::ActiveFace::Index(i)=>i as i32};
     ensure!(!has_face||native.active_face==selected,"packed active face differs from the actual published portrait bank");
-    ensure!(has_face||portrait.beauty.is_identity()&&portrait.skin.is_identity()&&portrait.makeup.is_identity(),"active portrait controls require the actual published face bank");
+    ensure!(has_face||portrait.is_identity(),"active portrait controls require the actual published face bank");
     let missing_revision=fingerprint(&(snapshot.pins.ai_aux,"source-owned absent face bank")).max(1);
     let (face_metadata,face_bytes)=face_material.unwrap_or((crate::aux::local_controls::MaskMetadata {width:1,height:1,channels:4},std::sync::Arc::from([0u8;4])));
     let face_revision=if has_face{native.portrait_mask}else{missing_revision};
@@ -50,6 +54,7 @@ pub fn with_product_renderer<C:JobSnapshotCurrent,R>(resources:ExportResourceBor
     } else {None};
     let mut semantics=if semantic_metadata.is_semantic(){Some(MaskBank::new_host(&resources,semantic_metadata,semantic_bytes,semantic_revision)?)}else{None};
     let has_coverage=has_face&&face.bytes.iter().any(|v|*v>0);
+    let beauty_coverage=has_coverage||(portrait.skin_texture_active()&&skin_bank.as_ref().is_some_and(|b|!b.faces.is_empty()||b.global_grid.is_some()));
     let has_skin=has_face&&face.bytes.chunks_exact(4).any(|p|p[0].max(p[2])>0&&p[1]<255);
     let source_id=snapshot.revisions.source_id;
     let original_descriptor=resources.source_input_descriptor(&portrait,hdr.is_some());
@@ -113,19 +118,6 @@ pub fn with_product_renderer<C:JobSnapshotCurrent,R>(resources:ExportResourceBor
             Some(controls)
         }else{None};
         let mip=WholeSourceMip {extent:params.geometry.full_size,level:0};
-        let s3_active=crate::passes::portrait_beauty::composition::native_enabled(&portrait.beauty);
-        let local_dehaze=records.iter().any(|r|r.values[9]!=0.);
-        let s2_active=params.denoise.luminance_amount!=0.||params.denoise.chroma_amount!=0.||params.denoise.dehaze!=0.||local_dehaze;
-        let portrait_active=s3_active||!portrait.skin.is_identity()||!portrait.makeup.is_identity();
-        let s1_wide=hdr.is_some()||source.is_f32()||(has_coverage&&portrait_active&&(!s2_active||s3_active))||repair.is_some()||source.alpha_is_wide();
-        let s1_format=if s1_wide{wgpu::TextureFormat::Rgba32Float}else{wgpu::TextureFormat::Rgba16Float};
-        let s2_format=if hdr.is_some()||s3_active{wgpu::TextureFormat::Rgba32Float}else{wgpu::TextureFormat::Rgba16Float};
-        let working_format=if has_skin&&!portrait.skin.is_identity()||s3_active&&has_coverage {wgpu::TextureFormat::Rgba32Float}
-            else if s2_active{s2_format}else{s1_format};
-        let optical_key=optical_lut.as_ref().map(|o|(o.revision,o.content_hash));
-        let prepared_revision=fingerprint(&(format!("{snapshot:?}{params:?}"),optical_key,"S2-global-prepared-f32")).max(1);
-        let prepared=S1S2Factory::for_precision(ctx,pool,ledger.clone(),s1_format,s2_format)?.prepare_with_optical(pool,original.as_mut(),params.geometry,mip,job.plan(),prepared_revision,
-            &guide,&tone_statistics,params.denoise,warp_window,person_window,optical_window,local.as_ref().filter(|_|local_dehaze),repair_canvas(),directory,ledger.clone(),snapshot,current)?;
         let face_hlf_plan=if let Some((_,_,regions,rev,body_planned))=&hlf_material {
             crate::passes::portrait_beauty::hlf_math::project_face_hlf_regions(
                 regions,
@@ -140,15 +132,34 @@ pub fn with_product_renderer<C:JobSnapshotCurrent,R>(resources:ExportResourceBor
         } else {
             crate::passes::portrait_beauty::hlf_math::FaceHlfPlan::LegacyFullFrame
         };
-        let composition=CompositionPlan::new_for_canvas_with_hlf(
+        let composition=CompositionPlan::with_skin_texture(
             params.geometry.canvas_size[0],
             params.geometry.canvas_size[1],
             params.geometry.canvas_size[0],
             params.geometry.canvas_size[1],
             &portrait.beauty,
-            if has_coverage{MaskCoverage::Present}else{MaskCoverage::Empty},
+            if beauty_coverage{MaskCoverage::Present}else{MaskCoverage::Empty},
+            false,
             face_hlf_plan,
+            [0,0],
+            skin_bank.as_deref(),
+            &portrait.skin_texture_overrides,
+            params.geometry.crop_affine,
         )?;
+        // A zero override or missing material must not change upstream precision.
+        let s3_active=!composition.is_identity();
+        let local_dehaze=records.iter().any(|r|r.values[9]!=0.);
+        let s2_active=params.denoise.luminance_amount!=0.||params.denoise.chroma_amount!=0.||params.denoise.dehaze!=0.||local_dehaze;
+        let portrait_active=!portrait.skin.is_identity()||!portrait.makeup.is_identity();
+        let s1_wide=hdr.is_some()||source.is_f32()||s3_active||(has_coverage&&portrait_active&&!s2_active)||repair.is_some()||source.alpha_is_wide();
+        let s1_format=if s1_wide{wgpu::TextureFormat::Rgba32Float}else{wgpu::TextureFormat::Rgba16Float};
+        let s2_format=if hdr.is_some()||s3_active{wgpu::TextureFormat::Rgba32Float}else{wgpu::TextureFormat::Rgba16Float};
+        let working_format=if has_skin&&!portrait.skin.is_identity()||s3_active {wgpu::TextureFormat::Rgba32Float}
+            else if s2_active{s2_format}else{s1_format};
+        let optical_key=optical_lut.as_ref().map(|o|(o.revision,o.content_hash));
+        let prepared_revision=fingerprint(&(format!("{snapshot:?}{params:?}"),optical_key,"S2-global-prepared-f32")).max(1);
+        let prepared=S1S2Factory::for_precision(ctx,pool,ledger.clone(),s1_format,s2_format)?.prepare_with_optical(pool,original.as_mut(),params.geometry,mip,job.plan(),prepared_revision,
+            &guide,&tone_statistics,params.denoise,warp_window,person_window,optical_window,local.as_ref().filter(|_|local_dehaze),repair_canvas(),directory,ledger.clone(),snapshot,current)?;
         let requires_moisture=composition.operations().iter().any(|o|matches!(o,Operation::Moisture {..}));
         let mut face_reader=face.reader(source_id);
         let mut hlf_reader=if composition.uses_hlf_mask() {hlf_bank.as_ref().map(|b|b.reader(source_id))} else {None};
@@ -170,7 +181,7 @@ pub fn with_product_renderer<C:JobSnapshotCurrent,R>(resources:ExportResourceBor
             provider_hash:pins.provider,model_hash:pins.model,shader_hash:pins.shader});
         let epoch=StreamEpoch {prepared:prepared_epoch,source:prepared.scene.descriptor(),face_body:SourceReader::descriptor(&face_reader),hlf_mask:hlf_reader.as_ref().map(SourceReader::descriptor),fields:prepared.source_fields.descriptor(),
             occupancy:occupancy.descriptor,semantics:semantic_reader.as_ref().map(SemanticReader::descriptor),statistics:statistics_key,pins,params_bits:StreamEpoch::parameter_bits(&portrait.beauty),
-            output_revision:fingerprint(&(prepared_revision,"S3-complete-output-f32")).max(1),moisture};
+            output_revision:fingerprint(&(prepared_revision,composition.skin_revision,"S3-complete-output-f32")).max(1),moisture};
         let edge=job.plan().tiles().next().unwrap().region.extent.width.min(512);
         let plan=PortraitStreamPlan::new(composition,epoch,edge)?;
         let mut candidate=prepared.run_portrait(ctx,pool,&plan,&mut face_reader,hlf_reader.as_mut().map(|r|r as &mut dyn crate::export::moisture_consumer::VerifiedReader),&mut occupancy,

@@ -25,7 +25,7 @@ impl CompositionPass {
         let sources=super::shader_sources_with_arithmetic(format,arithmetic)?;let correction=CorrectionPass::with_arithmetic_cached(device,arithmetic,cache)?;let unification=UnificationPass::with_output_format_and_arithmetic_cached(device,wgpu::TextureFormat::Rgba32Float,arithmetic,cache)?;let moisture=MoisturePass::new_cached(device,cache)?;
         device.push_error_scope(wgpu::ErrorFilter::Validation);let mut pipelines=HashMap::new();
         for (name,source) in sources {
-            let names:&[&str]=match name {"prepare"=>&["prepare"],"surface"=>&["triangular","skin_reference","skin_wide","finish_byte"],"glow"=>&["dominant_rows","dominant_finish","luma_horizontal","water_byte"],"texture"=>&["horizontal","finish_byte"],"frequency"=>super::hlf::ENTRIES,"clarity"=>&["finish_byte"],_=>&["finish"]};
+            let names:&[&str]=match name {"prepare"=>&["prepare"],"surface"=>&["triangular","skin_reference","skin_wide","finish_byte"],"glow"=>&["dominant_rows","dominant_finish"],"skin_texture"=>super::skin_texture::ENTRIES,"frequency"=>super::hlf::ENTRIES,_=>&["finish"]};
             let module=device.create_shader_module(wgpu::ShaderModuleDescriptor {label:Some(name),source:wgpu::ShaderSource::Wgsl(source.into())});
             for &entry in names {let pipeline=device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {label:Some(entry),layout:None,module:&module,entry_point:Some(entry),compilation_options:Default::default(),cache});pipelines.insert((name,entry),pipeline);}
         }
@@ -49,8 +49,12 @@ impl CompositionPass {
         let reference_ids=[src,masks,fine,coarse,regional,wide];
         let get=|id|references.and_then(|textures|reference_ids.iter().position(|i|*i==id).map(|index|&textures[index])).unwrap_or_else(||a.image(plan,id));
         // Views represent the same live allocation; they are not a content cache.
+        let planes=plan.skin_planes.iter().map(|plane|super::skin_texture::upload(device,encoder,plane)).collect::<Result<Vec<_>>>()?;
+        let skin_window=(!planes.is_empty()).then(||device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label:Some("S3 full skin window"),contents:&[0;32],usage:wgpu::BufferUsages::UNIFORM,
+        }));
         let mut texture_views:Vec<(&wgpu::Texture,wgpu::TextureView)>=Vec::new();
-        for texture in a.textures.iter().chain([input,output,inputs.beauty.face_mask.unwrap(),inputs.beauty.source_fields.unwrap(),inputs.inpaint.unwrap().occupancy]).chain(inputs.hlf_mask).chain(references.into_iter().flatten()) {
+        for texture in a.textures.iter().chain(&planes).chain([input,output,inputs.beauty.face_mask.unwrap(),inputs.beauty.source_fields.unwrap(),inputs.inpaint.unwrap().occupancy]).chain(inputs.hlf_mask).chain(references.into_iter().flatten()) {
             if !texture_views.iter().any(|(existing,_)|*existing==texture) {texture_views.push((texture,texture.create_view(&Default::default())));}
         }
         let mut skipped=0;
@@ -69,9 +73,12 @@ impl CompositionPass {
             match operation {
                 Operation::Compute(op)=> {
                     let pipeline=&self.pipelines[&(op.module,op.entry)];
-                    let textures:Vec<_>=op.textures.iter().map(|(binding,r)|(*binding,match r {TextureRef::Original=>input,TextureRef::Output=>output,TextureRef::Mask=>inputs.beauty.face_mask.unwrap(),TextureRef::HlfMask=>inputs.hlf_mask.unwrap(),TextureRef::Fields=>inputs.beauty.source_fields.unwrap(),TextureRef::Occupancy=>inputs.inpaint.unwrap().occupancy,TextureRef::Image(i)|TextureRef::Write(i)=>get(*i)})).collect();
+                    let textures:Vec<_>=op.textures.iter().map(|(binding,r)|(*binding,match r {TextureRef::Skin(i)=>&planes[*i],TextureRef::Original=>input,TextureRef::Output=>output,TextureRef::Mask=>inputs.beauty.face_mask.unwrap(),TextureRef::HlfMask=>inputs.hlf_mask.unwrap(),TextureRef::Fields=>inputs.beauty.source_fields.unwrap(),TextureRef::Occupancy=>inputs.inpaint.unwrap().occupancy,TextureRef::Image(i)|TextureRef::Write(i)=>get(*i)})).collect();
                     let views:Vec<_>=textures.iter().map(|(b,t)|(*b,&texture_views.iter().find(|(existing,_)|*existing==*t).unwrap().1)).collect();
                     let mut entries:Vec<_>=views.iter().map(|(b,v)|wgpu::BindGroupEntry {binding:*b,resource:wgpu::BindingResource::TextureView(v)}).collect();
+                    if op.module=="skin_texture" {
+                        entries.push(wgpu::BindGroupEntry {binding:12,resource:skin_window.as_ref().unwrap().as_entire_binding()});
+                    }
                     let is_surface_finish=op.module=="surface" && op.entry=="finish_byte";
                     let mut uniform_bytes;
                     let uniform_slice=if is_surface_finish {

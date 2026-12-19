@@ -7,9 +7,9 @@ use anyhow::{ensure, Result};
 pub struct BeautyParams {
     pub face_hl: [f32; 4], // amount, high, low, reserved
     pub body_hl: [f32; 4],
-    pub smooth: [f32; 4], // skin smooth, keep texture, neutral gray, water glow
+    pub smooth: [f32; 4], // skin smooth, keep texture, neutral gray, signed gloss
     pub repair: [f32; 4], // blemish, dark circle, deoil, signed skin texture
-    pub unify: [f32; 4],  // face unify, body unify, signed skin clarity, reserved
+    pub unify: [f32; 4],  // face unify, body unify, skin clarity, reserved
     pub moisturize: [f32; 4], // face, body, reserved, reserved
 }
 unsafe impl bytemuck::Zeroable for BeautyParams {}
@@ -28,6 +28,7 @@ impl Default for BeautyParams {
 }
 impl BeautyParams {
     pub fn validate(&self) -> Result<()> {
+        ensure!(self.unify[2] >= 0., "skinClarity must be nonnegative");
         let floats: &[f32] = bytemuck::cast_slice(std::slice::from_ref(self));
         ensure!(
             floats

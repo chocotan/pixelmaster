@@ -58,12 +58,26 @@ pub(crate) fn beauty_slider_colored(
     .show(ui, label, value, range, default, 0)
 }
 
+pub(crate) fn skin_texture_slider(
+    ui: &mut Ui, label: &str, value: &mut f32, range: RangeInclusive<f32>,
+    read_only: bool, modified: bool, reset: &mut bool,
+) -> bool {
+    ResetSlider {
+        read_only,
+        page_step: Some(10.),
+        reset_state: Some((modified, reset)),
+        ..Default::default()
+    }.show(ui, label, value, range, 0., 0)
+}
+
 #[derive(Default)]
 pub(super) struct ResetSlider<'a> {
     pub colors: &'a [u32],
     pub unit: &'a str,
     pub as_shot: Option<f32>,
     pub step: Option<f32>,
+    pub page_step: Option<f32>,
+    pub reset_state: Option<(bool, &'a mut bool)>,
     pub read_only: bool,
     pub details_rect: Option<&'a mut Rect>,
 }
@@ -90,7 +104,9 @@ impl ResetSlider<'_> {
             }
         };
         let pos = |v: f32| ((v - min) / (max - min).max(1e-6)).clamp(0., 1.);
-        let modified = (*value - default).abs() > (0.25 / scale).max(1e-4);
+        let modified = self.reset_state.as_ref().map_or_else(
+            || (*value - default).abs() > (0.25 / scale).max(1e-4), |state| state.0,
+        );
         // Keep the reset slot and the track fixed across edits, including zero crossings.
         let (id, rect) = ui.allocate_space(vec2(ui.available_width(), 42.));
         let editor = id.with("input");
@@ -160,7 +176,7 @@ impl ResetSlider<'_> {
                 )
             });
             ui.input_mut(|i| {
-                let page = ((max - min) * 0.1).max(step);
+                let page = self.page_step.unwrap_or((max - min) * 0.1).max(step);
                 // One frame can contain several steps, including a direction change.
                 i.events.retain(|event| {
                     let egui::Event::Key {
@@ -294,7 +310,13 @@ impl ResetSlider<'_> {
             }
         }
         if reset && !self.read_only {
-            next = default;
+            if let Some((modified, requested)) = self.reset_state {
+                *requested = modified && ui.is_enabled();
+                // The caller clears this channel's override, even when the displayed value is zero.
+                next = *value;
+            } else {
+                next = default;
+            }
             ui.memory_mut(|m| m.surrender_focus(editor));
         }
         if ui.is_rect_visible(rect) {

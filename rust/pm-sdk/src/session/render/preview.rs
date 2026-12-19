@@ -42,12 +42,12 @@ impl Session {
 
 // S3/S4/S6 primary controls consume portrait sidecars; passive defaults do not enable them.
 pub(crate) fn portrait_uses_analysis(p: &AdjustParams) -> bool {
-    pipeline::geometry_sidecar_required(p) || overlays::has_active_overlays(p)
+    masks::skin_texture::requested(p) || pipeline::geometry_sidecar_required(p) || overlays::has_active_overlays(p)
         || (p.skin_tone_preset != 0.0 && p.skin_tone_preset_amount != 0.0)
         || (p.teeth_white > 0.0 && (p.teeth_desaturation > 0.0 || p.teeth_brightness > 0.0))
-        || [p.skin_smooth, p.neutral_gray_stereoscopic, p.skin_glow, p.blemish,
-            p.dark_circle, p.deoil, p.skin_texture, p.face_skin_uniform, p.body_skin_uniform,
-            p.skin_clarity, p.face_hl_smooth, p.retouch_body_hlsmooth, p.face_moisturize,
+        || [p.skin_smooth, p.neutral_gray_stereoscopic, p.blemish,
+            p.dark_circle, p.deoil, p.face_skin_uniform, p.body_skin_uniform,
+            p.face_hl_smooth, p.retouch_body_hlsmooth, p.face_moisturize,
             p.body_moisturize, p.skin_whiten, p.skin_ruddy, p.skin_temperature, p.skin_tint,
             p.face_bright, p.skin_translucency, p.eye_bright, p.eye_red, p.silkworm,
             p.stereo_highlight, p.stereo_shadow, p.brow_enhance, p.eye_makeup_enhance,

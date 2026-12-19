@@ -1,6 +1,7 @@
 use super::*;
 
 pub(crate) fn validate_finite_params(params: &AdjustParams) -> Result<()> {
+    params.validate_skin_texture()?;
     anyhow::ensure!([params.skin_temperature, params.skin_tint, params.body_slim, params.long_legs,
         params.distortion, params.chromatic_aberration, params.keystone_v, params.keystone_h]
         .iter().all(|value| value.is_finite() && (-100.0..=100.0).contains(value)),

@@ -151,8 +151,12 @@ impl WindowGpu {
         if module=="frequency" && matches!(entry,"mean_finish"|"reconstruct_byte"|"reconstruct_face_roi") {
             ensure!(address.windows[4][..2]==[0,0],"HLF global statistics table must retain origin zero");
         }
+        let mut views = Vec::with_capacity(uploads.len() + outputs.len());
+        let mut sampled_charges = Vec::new();
         for u in uploads {
-            let bpp = if matches!(u.format, wgpu::TextureFormat::Rgba32Float | wgpu::TextureFormat::Rgba32Uint) {
+            let bpp = if u.format == wgpu::TextureFormat::R8Unorm {
+                1
+            } else if matches!(u.format, wgpu::TextureFormat::Rgba32Float | wgpu::TextureFormat::Rgba32Uint) {
                 16
             } else if u.format == wgpu::TextureFormat::Rgba16Float {
                 8
@@ -163,15 +167,28 @@ impl WindowGpu {
                 u.bytes.len() == u.extent[0] as usize * u.extent[1] as usize * bpp,
                 "stream upload byte count"
             );
-            textures.push(pool.acquire(
-                &ctx.device,
-                TextureKey {
-                    width: u.extent[0],
-                    height: u.extent[1],
+            let sampled;
+            let t = if u.format == wgpu::TextureFormat::R8Unorm {
+                // R8 is sampled only; pooled textures also require storage support.
+                sampled_charges.push(pool.reserve_external(u.bytes.len() as u64)?);
+                sampled = ctx.device.create_texture(&wgpu::TextureDescriptor {
+                    label: Some("S3 skin plane"),
+                    size: wgpu::Extent3d { width: u.extent[0], height: u.extent[1], depth_or_array_layers: 1 },
+                    mip_level_count: 1,
+                    sample_count: 1,
+                    dimension: wgpu::TextureDimension::D2,
                     format: u.format,
-                },
-            )?);
-            let t = &textures.last().unwrap().texture;
+                    usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+                    view_formats: &[],
+                });
+                &sampled
+            } else {
+                textures.push(pool.acquire(&ctx.device, TextureKey {
+                    width: u.extent[0], height: u.extent[1], format: u.format,
+                })?);
+                &textures.last().unwrap().texture
+            };
+            views.push(t.create_view(&Default::default()));
             ctx.queue.write_texture(
                 t.as_image_copy(),
                 &u.bytes,
@@ -184,6 +201,7 @@ impl WindowGpu {
             );
             check()?;
         }
+        let first_output = textures.len();
         for (_, format) in outputs {
             textures.push(pool.acquire(
                 &ctx.device,
@@ -194,10 +212,7 @@ impl WindowGpu {
                 },
             )?);
         }
-        let views: Vec<_> = textures
-            .iter()
-            .map(|t| t.texture.create_view(&Default::default()))
-            .collect();
+        views.extend(textures[first_output..].iter().map(|t| t.texture.create_view(&Default::default())));
         let mut entries: Vec<_> = uploads
             .iter()
             .map(|u| u.binding)
@@ -215,11 +230,17 @@ impl WindowGpu {
                 contents: uniform,
                 usage: wgpu::BufferUsages::UNIFORM,
             });
+        let skin_window = [
+            address.tile[0], address.tile[1],
+            address.windows[0][0] as u32, address.windows[0][1] as u32,
+            address.windows[1][0] as u32, address.windows[1][1] as u32, 0, 0,
+        ];
+        let skin = module == "skin_texture";
         let address_buffer = ctx
             .device
             .create_buffer_init(&wgpu::util::BufferInitDescriptor {
                 label: Some("full coordinates and independent input windows"),
-                contents: bytemuck::bytes_of(address),
+                contents: if skin { bytemuck::bytes_of(&skin_window) } else { bytemuck::bytes_of(address) },
                 usage: wgpu::BufferUsages::UNIFORM,
             });
         if !matches!(module, "prepare_gather" | "exit_gather") {
@@ -229,7 +250,7 @@ impl WindowGpu {
             });
         }
         entries.push(wgpu::BindGroupEntry {
-            binding: 16,
+            binding: if skin { 12 } else { 16 },
             resource: address_buffer.as_entire_binding(),
         });
         let buffers: Vec<_> = aux
@@ -322,7 +343,7 @@ impl WindowGpu {
             encoder.copy_buffer_to_buffer(b, 0, &readbacks[0], 0, b.size());
         } else {
             for (i, b) in readbacks.iter().enumerate() {
-                let texture = &textures[uploads.len() + i].texture;
+                let texture = &textures[first_output + i].texture;
                 encoder.copy_texture_to_buffer(
                     texture.as_image_copy(),
                     wgpu::TexelCopyBufferInfo {

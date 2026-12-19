@@ -23,6 +23,7 @@ pub(crate) fn pack(p: &AdjustParams) -> Result<PortraitParams> {
     );
     let active_face = active_face(p.active_face)?;
     let params = PortraitParams {
+        skin_texture_overrides: p.skin_texture_overrides,
         beauty: BeautyParams {
             face_hl: [p.face_hl_smooth, p.face_hl_high, p.face_hl_low, 0.],
             body_hl: [p.retouch_body_hlsmooth, p.body_hl_high, p.body_hl_low, 0.],

@@ -204,6 +204,8 @@ impl Session {
                         masks::build_portrait_mask_rgba(&analysis, params.active_face)
                     {
                         engine.set_selected_face_mask_rgba(w, h, &mask, params.active_face)?;
+                        // Replacing the portrait resource also clears the GPU skin bank.
+                        self.sync.skin_texture = None;
                     }
                     if let Some(atlas) = masks::build_hlf_atlas(&analysis, params.active_face) {
                         engine.set_hlf_data(atlas.width, atlas.height, &atlas.rgba, &atlas.regions, true)?;
@@ -252,6 +254,7 @@ impl Session {
         pm_render_contract::span_timing::measure("prepare.rawDenoise", "backend.prepare", || {
             ensure_denoise_prepared(self, &params)
         })?;
+        self.sync_skin_texture(&params)?;
         self.sync.last_params = Some(params);
         Ok(params)
     }

@@ -89,6 +89,7 @@ impl Default for AdjustParams {
             deoil: 0.0,
             skin_texture: 0.0,
             skin_glow: 0.0,
+            skin_texture_overrides: [None; pm_render_contract::semantics::PERSON_SLOTS],
             retouch_textured: 0.0,
             retouch_neutral_gray: 0.0,
             retouch_blemish: 0.0,

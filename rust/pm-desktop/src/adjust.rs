@@ -10,7 +10,7 @@ mod slider;
 mod widgets;
 pub(crate) use color::hsl_channel;
 pub use curve::curves;
-pub(crate) use slider::{beauty_slider, beauty_slider_colored};
+pub(crate) use slider::{beauty_slider, beauty_slider_colored, skin_texture_slider};
 pub use slider::slider;
 use slider::ResetSlider;
 pub(crate) use widgets::{section_with_count, switch as beauty_switch};

@@ -25,6 +25,7 @@ pub(crate) enum Kind {
 
 pub(crate) struct Control {
     pub label: &'static str,
+    pub texture_channel: Option<u8>,
     pub value: fn(&AdjustParams) -> f32,
     pub field: fn(&mut AdjustParams) -> &mut f32,
     pub kind: Kind,
@@ -45,6 +46,12 @@ pub(crate) struct Control {
 
 impl Control {
     pub(crate) fn is_modified(&self, p: &AdjustParams) -> bool {
+        if let Some(bit) = self.texture_channel {
+            if p.active_face >= 0. {
+                return p.skin_texture_edit().is_some_and(|e| e.mask & bit != 0);
+            }
+            return (self.value)(p) != self.default;
+        }
         if ((self.value)(p) - self.default).abs() > 0.01 {
             return true;
         }
@@ -58,6 +65,11 @@ impl Control {
 
     /// True iff this control actually affects output pixels and requires portrait analysis.
     pub(crate) fn is_effectively_active(&self, p: &AdjustParams) -> bool {
+        if self.texture_channel.is_some() {
+            let global = p.skin_texture_values();
+            return global != Default::default() || p.skin_texture_overrides.iter().flatten()
+                .any(|edit| edit.resolve(global) != Default::default());
+        }
         if self.modifier_only {
             return false;
         }
@@ -89,6 +101,10 @@ impl Control {
     }
 
     pub(crate) fn reset(&self, p: &mut AdjustParams) {
+        if let Some(bit) = self.texture_channel {
+            p.set_skin_texture_channels(bit, None);
+            return;
+        }
         *(self.field)(p) = self.default;
         if matches!(self.kind, Kind::SkinPicker) {
             p.skin_picker_r = 226.;
@@ -126,6 +142,7 @@ macro_rules! control {
             $($attr: $value,)*
             ..crate::beauty::schema::Control {
                 label: $label,
+                texture_channel: None,
                 value: |p| p.$field,
                 field: |p| &mut p.$field,
                 kind: crate::beauty::schema::Kind::Slider,

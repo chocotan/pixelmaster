@@ -6,6 +6,7 @@ use super::{
 use crate::{adjust, icons, library::widgets::Palette, style::ACCENT};
 use egui::{vec2, Align2, Color32, CursorIcon, FontId, Rect, Sense, Stroke, StrokeKind, Ui};
 use pm_engine::AdjustParams;
+use pm_render_contract::{FaceEdit, SkinTexturePreset};
 
 pub(super) fn pill_visuals(
     palette: Palette,
@@ -136,6 +137,27 @@ pub(super) fn control(
             }
             false
         }
+        Kind::Slider if c.texture_channel.is_some() => {
+            let bit = c.texture_channel.unwrap();
+            let mut values = p.selected_skin_texture();
+            let value = match bit {
+                FaceEdit::GLOSS => &mut values.gloss,
+                FaceEdit::TEXTURE => &mut values.texture,
+                _ => &mut values.clarity,
+            };
+            let mut reset = false;
+            let modified = c.is_modified(p);
+            let changed = ui.push_id(p.active_face.to_bits(), |ui| {
+                adjust::skin_texture_slider(ui, c.label, value, eff_min..=eff_max,
+                    comparing, modified, &mut reset)
+            }).inner;
+            if reset {
+                c.reset(p);
+            } else if changed {
+                p.set_skin_texture_channels(bit, Some(values));
+            }
+            reset || changed
+        }
         Kind::Slider => adjust::beauty_slider_colored(
             ui, c.label, (c.field)(p), eff_min..=eff_max, c.default, c.colors, comparing, details,
         ),
@@ -257,6 +279,48 @@ fn choice_widget(
         }
     });
     ui.add_space(4.);
+    changed
+}
+
+pub(super) fn skin_texture_presets(
+    ui: &mut Ui, avail: AvailabilityContext<'_>, controls: &[Control],
+    p: &mut AdjustParams, comparing: bool,
+) -> Option<&'static str> {
+    if controls.first()?.texture_channel != Some(FaceEdit::GLOSS) {
+        return None;
+    }
+    let selected = p.selected_skin_texture().preset();
+    let enabled = !comparing && controls.iter().all(|c| {
+        avail.is_enabled(c, avail.unavailable(c, p).as_deref())
+    });
+    let mut changed = None;
+    ui.push_id("skin-texture-presets", |ui| {
+        if selected.is_none() {
+            ui.small("自定义");
+        }
+        ui.add_enabled_ui(enabled, |ui| {
+            let width = ((ui.available_width() - 12.) / 4.).max(20.);
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing = vec2(4., 0.);
+                for (preset, name, tint, history) in [
+                    (SkinTexturePreset::Off, "无", None, "皮肤质感 · 无"),
+                    (SkinTexturePreset::Matte, "哑光", Some(0xb49180), "皮肤质感 · 哑光"),
+                    (SkinTexturePreset::Satin, "缎面", Some(0xe0b497), "皮肤质感 · 缎面"),
+                    (SkinTexturePreset::Dewy, "水光", Some(0xffe0ce), "皮肤质感 · 水光"),
+                ] {
+                    let rect = ui.allocate_space(vec2(width, 24.)).1;
+                    if swatch_cell(ui, rect, name, tint, selected == Some(preset)) && enabled
+                        && (selected != Some(preset) || (p.active_face >= 0.
+                            && !p.skin_texture_edit().is_some_and(|e| e.mask == FaceEdit::ALL)))
+                    {
+                        p.apply_skin_texture_preset(preset);
+                        changed = Some(history);
+                    }
+                }
+            });
+        });
+        ui.add_space(4.);
+    });
     changed
 }
 

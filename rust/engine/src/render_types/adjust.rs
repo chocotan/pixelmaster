@@ -1,6 +1,86 @@
 use super::*;
+use pm_render_contract::{FaceEdit, SkinTextureOverrides, SkinTextureValues, SkinTexturePreset};
 use crate::{crop, point_color};
 use super::serde_banks::{serde_local_adjustment_bank, serde_local_hsl_bank, serde_point_colors, serde_local_curve_active};
+
+impl AdjustParams {
+    pub fn skin_texture_values(&self) -> SkinTextureValues {
+        SkinTextureValues {
+            gloss: self.skin_glow,
+            texture: self.skin_texture,
+            clarity: self.skin_clarity,
+        }
+    }
+
+    pub fn validate_skin_texture(&self) -> anyhow::Result<()> {
+        self.skin_texture_values().validate().map_err(anyhow::Error::msg)?;
+        // Legacy Qt projects also store non-person selection codes outside 2.12.
+        if self.skin_texture_values() != SkinTextureValues::default()
+            || self.skin_texture_overrides.iter().any(Option::is_some)
+        {
+            anyhow::ensure!(self.active_face.fract() == 0. &&
+                (-1.0..pm_render_contract::semantics::PERSON_SLOTS as f32).contains(&self.active_face),
+                "activeFace must be -1 or a valid face index");
+        }
+        pm_render_contract::validate_skin_texture_overrides(&self.skin_texture_overrides)
+            .map_err(anyhow::Error::msg)
+    }
+
+    /// Old documents scoped the three global fields to the selected person.
+    pub fn migrate_legacy_skin_texture(&mut self) -> anyhow::Result<()> {
+        self.validate_skin_texture()?;
+        let values = self.skin_texture_values();
+        if self.active_face >= 0. && values != SkinTextureValues::default()
+            && self.skin_texture_overrides.iter().all(Option::is_none)
+        {
+            self.set_skin_texture_channels(FaceEdit::ALL, Some(values));
+            self.skin_glow = 0.;
+            self.skin_texture = 0.;
+            self.skin_clarity = 0.;
+        }
+        Ok(())
+    }
+
+    pub fn skin_texture_edit(&self) -> Option<FaceEdit> {
+        (self.active_face >= 0.).then(|| self.skin_texture_overrides.iter().flatten()
+            .find(|e| e.face_id == self.active_face as u64).copied()).flatten()
+    }
+
+    pub fn selected_skin_texture(&self) -> SkinTextureValues {
+        let global = self.skin_texture_values();
+        self.skin_texture_edit().map_or(global, |edit| edit.resolve(global))
+    }
+
+    pub fn apply_skin_texture_preset(&mut self, preset: SkinTexturePreset) {
+        self.set_skin_texture_channels(FaceEdit::ALL, Some(preset.values()));
+    }
+
+    /// None restores inheritance for a face; on the global target it resets to zero.
+    pub fn set_skin_texture_channels(&mut self, channels: u8, values: Option<SkinTextureValues>) {
+        let face_id = self.active_face as u64;
+        let update = FaceEdit { face_id, mask: channels, values: values.unwrap_or_default() };
+        if self.active_face == -1. {
+            let next = update.resolve(self.skin_texture_values());
+            self.skin_glow = next.gloss;
+            self.skin_texture = next.texture;
+            self.skin_clarity = next.clarity;
+            return;
+        }
+        let edits = &mut self.skin_texture_overrides;
+        let index = edits.iter().position(|e| e.is_some_and(|v| v.face_id == face_id))
+            .or_else(|| edits.iter().position(Option::is_none));
+        // A valid target must either be present or have space in the validated bank.
+        let Some(index) = index else { return };
+        let mut edit = edits[index].unwrap_or(FaceEdit { face_id, ..Default::default() });
+        edit.values = update.resolve(edit.values);
+        if values.is_some() {
+            edit.mask |= channels;
+        } else {
+            edit.mask &= !channels;
+        }
+        edits[index] = (edit.mask != 0).then_some(edit);
+    }
+}
 
 #[derive(Debug, Clone, Copy, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase", default)]
@@ -96,8 +176,10 @@ pub struct AdjustParams {
     pub keep_texture: f32, // 0..100 旧工程质感保留参数
     pub neutral_gray_stereoscopic: f32, // 0..100 中性灰立体
     pub deoil: f32,        // 0..100 祛油光（正向高频+高光收敛）
-    pub skin_texture: f32, // -100..100 纹理度（高频增益）
-    pub skin_glow: f32,    // 0..100 光泽度
+    pub skin_texture: f32, // -100..100 纹理度
+    pub skin_glow: f32,    // -100..100 光泽度
+    #[serde(with = "pm_render_contract::serde_skin_texture_overrides")]
+    pub skin_texture_overrides: SkinTextureOverrides,
     // SDK AI retouch endpoints; independent from the legacy Halide beauty controls.
     pub retouch_textured: f32,
     pub retouch_neutral_gray: f32,
@@ -259,7 +341,7 @@ pub struct AdjustParams {
     pub color_dispersion: f32,
     pub radial_blur: f32,
     // ---- Track A: Skin, Eye & Makeup Halide extensions ----
-    pub skin_clarity: f32,           // -100..100 皮肤质感-清晰度
+    pub skin_clarity: f32,           // 0..100 皮肤质感-清晰度
     pub skin_translucency: f32,      // 0..100 肤色透亮
     pub skin_tone_preset: f32,       // 0..8 肤色选择 (0=无, 1..8=粉白皮..冷棕古铜)
     pub skin_tone_preset_amount: f32, // 0..100 肤色选择程度

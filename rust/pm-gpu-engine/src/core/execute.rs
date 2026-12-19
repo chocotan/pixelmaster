@@ -54,8 +54,34 @@ fn validate_direct_target(
     Ok(())
 }
 
+// Every face reads the previous result. Accumulate support across potentially overlapping
+// faces, in logical pixels, including both bilinear resampling footprints. The 1000²
+// percentile masks are immutable source sidecars and never use this viewport halo.
+fn skin_texture_halo(roi: NodeRoi, params: &PortraitParams, bank: Option<&pm_render_contract::SkinTextureBank>) -> u32 {
+    let Some(bank) = bank else { return 0 };
+    let global = pm_render_contract::SkinTextureValues {
+        gloss: params.beauty.smooth[3], texture: params.beauty.repair[3], clarity: params.beauty.unify[2],
+    };
+    let long = roi.canvas_width.max(roi.canvas_height);
+    let area_scale = ((roi.canvas_width as f64 * roi.canvas_height as f64).sqrt() / 2000.).max(1.);
+    let mut support = 0;
+    for face in &bank.faces {
+        let values = params.skin_texture_overrides.iter().flatten().find(|e| e.face_id == face.face_id)
+            .map_or(global, |edit| edit.resolve(global));
+        let degrees = values.degrees().0;
+        if degrees[0] > 0. { support += (3. * area_scale).ceil() as u32 + 2; }
+        if degrees[5] > 0.01 {
+            // 20 surface + 6 Gaussian + bilinear gather/reprojection in face texels.
+            support += (28 * long).div_ceil(1000) + 2;
+        }
+        if degrees[1..5].iter().any(|&d| d > 0.) { support = support.max(1); }
+    }
+    support
+}
+
 fn resolve_s3_roi_window(
     params: &RenderParams, portrait_params: &PortraitParams, roi: NodeRoi, s3_active: bool,
+    skin_halo: u32,
     face_hlf_regions: Option<&[pm_render_contract::semantics::FaceHlfRegion]>,
 ) -> Result<(Option<RenderParams>, NodeRoi)> {
     if !s3_active { return Ok((None, roi)); }
@@ -95,7 +121,7 @@ fn resolve_s3_roi_window(
             pm_render_contract::semantics::HlfRegionKind::Body => portrait_params.beauty.body_hl[0] > 0.,
         };
         let hlf_only =
-            crate::passes::portrait_beauty::composition::is_hlf_only_params(&portrait_params.beauty)
+            skin_halo == 0 && crate::passes::portrait_beauty::composition::is_hlf_only_params(&portrait_params.beauty)
                 && face_hlf_regions.is_some();
         if hlf_only {
             let regions = face_hlf_regions.unwrap();
@@ -174,7 +200,7 @@ fn resolve_s3_roi_window(
         let align_down = |v: u32| v & !(PYRAMID_PHASE_ALIGN - 1);
         let req_x1 = roi.origin_x.saturating_add(roi.width).min(roi.canvas_width);
         let req_y1 = roi.origin_y.saturating_add(roi.height).min(roi.canvas_height);
-        let mut halo = S3_ROI_HALO.max(hlf_halo);
+        let mut halo = S3_ROI_HALO.max(hlf_halo) + skin_halo;
         let (mut lx, mut ly, mut x1, mut y1) = loop {
             let x0 = align_down(roi.origin_x.saturating_sub(halo));
             let y0 = align_down(roi.origin_y.saturating_sub(halo));
@@ -184,10 +210,12 @@ fn resolve_s3_roi_window(
             if fits(w, h) {
                 break (x0, y0, x1, y1);
             }
+            ensure!(halo >= skin_halo, "S3 viewport exceeds the skin texture filter support budget");
             if halo == 0 {
                 break (roi.origin_x, roi.origin_y, req_x1, req_y1);
             }
-            halo /= 2;
+            ensure!(halo > skin_halo, "S3 viewport cannot retain full skin texture filter support");
+            halo = (halo / 2).max(skin_halo);
         };
         if per_face_hlf_only {
             if let Some(regions) = face_hlf_regions {
@@ -281,7 +309,10 @@ impl CorePipeline {
         );
         params.geometry.validate([roi.width, roi.height])?;
         portrait_params.validate()?;
-        let s3_active = crate::passes::portrait_beauty::composition::native_enabled(&portrait_params.beauty);
+        let skin_bank = store.as_deref().and_then(SidecarStore::export_skin_texture);
+        let skin_halo = skin_texture_halo(roi, portrait_params, skin_bank.as_deref());
+        let s3_active = crate::passes::portrait_beauty::composition::native_enabled(&portrait_params.beauty)
+            || skin_halo != 0;
         if let Some(target) = target {
             validate_direct_target(
                 target, roi, native, retouch, keep_texture, portrait_params, s3_active, params, store.as_deref(),
@@ -294,7 +325,7 @@ impl CorePipeline {
                 .filter(|_| portrait_params.beauty.body_hl[0] <= 0. || s.hlf_body_planned())
         });
         let (full_params, mut roi) =
-            resolve_s3_roi_window(params, portrait_params, roi, s3_active, face_hlf_regions)?;
+            resolve_s3_roi_window(params, portrait_params, roi, s3_active, skin_halo, face_hlf_regions)?;
         let params = full_params.as_ref().unwrap_or(params);
         curves.validate()?;
         let need_portrait = s3_active || !portrait_params.skin.is_identity() || !portrait_params.makeup.is_identity();
@@ -322,7 +353,7 @@ impl CorePipeline {
             store.as_deref_mut().map(|s| s.person_mask(ctx, pool, source.identity)).transpose()?.flatten()
                 .map(|view| (view.texture.clone(), view.revision))
         } else { None };
-        let beauty_sidecars = if s3_active && portrait.as_ref().is_some_and(|p| p.has_coverage) {
+        let beauty_sidecars = if s3_active && portrait.as_ref().is_some_and(|p| p.has_beauty_coverage()) {
             let _span = pm_render_contract::span_timing::SpanTimer::start("wgpu.beautySidecars", "backend.wgpu");
             let need_hlf = portrait_params.beauty.face_hl[0] > 0. || portrait_params.beauty.body_hl[0] > 0.;
             store.as_deref_mut().map(|s| s.beauty_frame_with_hlf(ctx, pool, source, need_hlf)).transpose()?
@@ -360,7 +391,7 @@ impl CorePipeline {
         let prepared: Result<_> = pm_render_contract::span_timing::measure(
             "wgpu.sourceUpload", "backend.wgpu", || {
                 let wide = native.is_some() || source.is_f32()
-                    || portrait.as_ref().is_some_and(|p| p.has_coverage)
+                    || portrait.as_ref().is_some_and(|p| p.has_beauty_coverage())
                     || repair.is_some() || self.resources.alpha_wide();
                 let (input, key, hit) =
                     self.resources.source_for_output(ctx, pool, graph, source, roi, wide, direct)?;
@@ -391,7 +422,7 @@ impl CorePipeline {
         };
         roi.mip = source_key.roi.mip;
         let mut prepared_state = Some((input, source_key, source_hit, guide));
-        let portrait_has_coverage = portrait.as_ref().is_some_and(|p| p.has_coverage);
+        let portrait_has_coverage = portrait.as_ref().is_some_and(|p| p.has_beauty_coverage());
         let wide = native.is_some() || source.is_f32() || portrait_has_coverage
             || repair.is_some() || self.resources.alpha_wide();
         let s1_wide = native.is_some() || source.is_f32()
@@ -484,7 +515,8 @@ impl CorePipeline {
             let (working, working_key) = pm_render_contract::span_timing::measure(
                 "wgpu.beautyFrame", "backend.wgpu", || self.portrait.beauty.frame(
                     ctx, pool, graph, &mut batch, &mut encoder, &mut pending, &mut stats,
-                    &portrait_params.beauty, portrait.as_ref(), beauty_sidecars.as_ref(),
+                    &portrait_params.beauty, &portrait_params.skin_texture_overrides,
+                    portrait.as_ref(), beauty_sidecars.as_ref(),
                     &frame.fields, frame.key, &working, working_key, roi,
                     params.geometry.full_size, params.geometry.crop_affine,
                 ),

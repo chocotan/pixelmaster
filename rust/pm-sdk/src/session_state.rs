@@ -259,6 +259,7 @@ pub(crate) struct RendererSyncState {
     pub raw_owned: crate::pipeline::raw_owned::State,
     pub dcp_cache: HashMap<String, Arc<DcpProfile>>,
     pub last_active_face: f32,
+    pub skin_texture: Option<crate::masks::skin_texture::Published>,
     pub last_geometry_sig: Vec<f32>,
     pub body_support_sig: Vec<f32>,
     pub gpu_warp_deferred: bool,
@@ -284,6 +285,7 @@ impl Default for RendererSyncState {
             raw_owned: crate::pipeline::raw_owned::State::default(),
             dcp_cache: HashMap::new(),
             last_active_face: -2.0,
+            skin_texture: None,
             last_geometry_sig: Vec::new(),
             body_support_sig: Vec::new(),
             gpu_warp_deferred: false,
@@ -310,6 +312,7 @@ impl RendererSyncState {
         #[cfg(feature = "wgpu-backend")]
         self.raw_owned.reset_for_photo();
         self.last_active_face = -2.0;
+        self.skin_texture = None;
         self.last_geometry_sig.clear();
         self.body_support_sig.clear();
         self.gpu_warp_deferred = false;

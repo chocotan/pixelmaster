@@ -28,6 +28,7 @@ impl Session {
     }
 
     pub(crate) fn render_material_identity_with_analysis(&self, params: &AdjustParams, retouch_dir: Option<&Path>, uses_analysis: bool) -> Result<execution::ArtifactKey> {
+        let uses_analysis = uses_analysis || masks::skin_texture::requested(params);
         let source = self.doc.source_sha256.zip(self.doc.path.as_deref())
             .map(|(source, path)| execution::ArtifactKey::new("source/decode", 1,
                 &[&source, &super::super::materials::decoder_identity(path)]).0);
@@ -48,6 +49,7 @@ impl Session {
 
     /// Ephemeral preview cache identity that avoids synchronous multi-MB ONNX SHA-256 on first activation.
     pub(crate) fn render_preview_material_identity(&self, params: &AdjustParams, retouch_dir: Option<&Path>, uses_analysis: bool) -> Result<execution::ArtifactKey> {
+        let uses_analysis = uses_analysis || masks::skin_texture::requested(params);
         let source = self.doc.source_sha256.zip(self.doc.path.as_deref())
             .map(|(source, path)| execution::ArtifactKey::new("source/decode", 1,
                 &[&source, &super::super::materials::decoder_identity(path)]).0);

@@ -242,6 +242,7 @@ impl Session {
     /// texture when `render_retouch_target_inner` will satisfy an interactive liquify drag via
     /// `interactive_warp_base` without invoking the GPU L1/L3 renderer.
     pub(crate) fn can_use_interactive_warp_base(&self, recipe: &Recipe) -> bool {
+        if crate::masks::skin_texture::requested(&recipe.params) { return false; }
         let Some(base) = self.retouch.interactive_warp_base.as_ref() else {
             return false;
         };
@@ -306,6 +307,14 @@ impl Session {
             .as_ref()
             .context("renderer unavailable")?
             .output_size(&backend_params(self, &native_p))?;
+        // Keep preview and region model deltas independent of the skin texture canvas.
+        if any_enabled && matches!(view, View::Preview) && crate::masks::skin_texture::requested(params) {
+            self.ensure_gpu_warp_synced(params)?;
+            let (w, h) = target_extent.unwrap_or_else(|| preview_extent(full_w, full_h));
+            return self.render_canonical_retouch_region_on_canvas(
+                recipe, params, native_p, interactive, [full_w, full_h], [w, h], [0, 0, w, h],
+            );
+        }
         if any_enabled {
             if let View::Region {
                 x,

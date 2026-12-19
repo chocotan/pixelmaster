@@ -55,6 +55,7 @@ macro_rules! engine_mut {
 }
 
 mod params;
+pub use params::pm_engine_set_skin_texture_v1;
 use params::effective_params;
 #[cfg(test)]
 use params::params_from_adjustments;

@@ -14,7 +14,7 @@ pub(super) fn setup() -> (WgpuRenderEngine, RenderParams, PortraitParams) {
     for (i,p) in bank.chunks_exact_mut(68).enumerate() {p[if i%64<32 {3} else {4}]=255;}
     engine.set_local_mask_bank(64,48,68,&bank).unwrap();
     let p=RenderParams {geometry:GeometryParams {full_size:[127,97],canvas_size:[127,97],..Default::default()},denoise:DenoiseParams {luminance_amount:13.,chroma_amount:11.,luminance_detail:50.,luminance_contrast:0.,color_detail:50.,color_smoothness:50.,dehaze:3.,tone_high_ev:0.,input_origin:[0;2],padding:[0;2]},tone:Default::default(),color:Default::default()};
-    let portrait=PortraitParams {beauty:BeautyParams {smooth:[37.,50.,23.,41.],repair:[43.,31.,37.,-29.],unify:[31.,47.,-23.,0.],moisturize:[51.,37.,0.,0.],..Default::default()},..Default::default()};
+    let portrait=PortraitParams {beauty:BeautyParams {smooth:[37.,50.,23.,41.],repair:[43.,31.,37.,-29.],unify:[31.,47.,23.,0.],moisturize:[51.,37.,0.,0.],..Default::default()},..Default::default()};
     (engine,p,portrait)
 }
 fn render(e:&WgpuRenderEngine,p:&RenderParams,b:&PortraitParams,roi:Option<[u32;4]>)->Result<crate::GpuFrame> {

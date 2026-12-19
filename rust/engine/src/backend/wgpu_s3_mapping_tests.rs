@@ -174,8 +174,8 @@ fn modifiers_are_preserved_but_never_enable_s3_without_main_controls() {
 #[test]
 fn signed_values_and_native_outer_threshold_are_not_normalized_or_clamped() {
     for &(_, _, lane, field) in CONTROLS {
-        // Native HLF controls are nonnegative; other S3 inputs retain signed values.
-        if lane < 8 {
+        // Native HLF and skin clarity are nonnegative.
+        if lane < 8 || lane == 18 {
             continue;
         }
         let mut p = AdjustParams::default();
@@ -189,7 +189,7 @@ fn signed_values_and_native_outer_threshold_are_not_normalized_or_clamped() {
             continue;
         }
         for value in [-0.00002f32, -0.00001, 0., 0.00001, 0.00002] {
-            if lane < 8 && value < 0. {
+            if (lane < 8 || lane == 18) && value < 0. {
                 continue;
             }
             let mut p = AdjustParams::default();
@@ -201,7 +201,7 @@ fn signed_values_and_native_outer_threshold_are_not_normalized_or_clamped() {
                 CompositionPlan::new(127, 67, &beauty, MaskCoverage::Present)
                     .unwrap()
                     .is_identity(),
-                value.abs() <= 0.00001
+                matches!(lane, 11 | 15 | 18) || value.abs() <= 0.00001
             );
         }
     }

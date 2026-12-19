@@ -13,6 +13,7 @@ use crate::{
 };
 use anyhow::{anyhow, ensure, Result};
 use pm_render_contract::eye_highlight::EyeHighlightBank;
+use pm_render_contract::SkinTextureBank;
 use pm_render_contract::semantics::{FaceHlfRegion, HlfRegionKind, PERSON_SLOTS};
 mod analysis;
 mod beauty;
@@ -32,6 +33,7 @@ pub(super) struct HlfSidecar {
 #[derive(Default)]
 pub(super) struct PortraitStore {
     face: Option<MaskSlot>,
+    skin_texture: Option<std::sync::Arc<SkinTextureBank>>,
     has_skin: bool,
     has_coverage: bool,
     pub(super) active_face: ActiveFace,
@@ -54,12 +56,18 @@ pub(crate) struct PortraitFrame {
     pub mask_revision: u64,
     pub poses: Option<[FacePose; PERSON_SLOTS]>,
     pub eye_highlight: Option<std::sync::Arc<EyeHighlightBank>>,
+    pub skin_texture: Option<std::sync::Arc<SkinTextureBank>>,
     pub selected_slot_mask: u64,
     pub version: u64,
     pub has_skin: bool,
     pub has_coverage: bool,
 }
 impl PortraitFrame {
+    pub(crate) fn has_beauty_coverage(&self) -> bool {
+        self.has_coverage || self.skin_texture.as_ref().is_some_and(|bank| {
+            !bank.faces.is_empty() || bank.global_grid.is_some()
+        })
+    }
     pub fn masks(&self) -> (PackedMask<'_>, Option<PackedMask<'_>>) {
         let packed = |buffer, metadata: MaskMetadata| PackedMask {
             buffer,
@@ -128,6 +136,9 @@ impl SidecarStore {
     pub(crate) fn hlf_body_planned(&self) -> bool {
         self.portrait.hlf.as_ref().is_some_and(|h| h.body_planned)
     }
+    pub(crate) fn export_skin_texture(&self) -> Option<std::sync::Arc<SkinTextureBank>> {
+        self.portrait.skin_texture.clone()
+    }
     pub(crate) fn export_eye_highlight(&self) -> Option<std::sync::Arc<EyeHighlightBank>> {
         self.eye_highlight.clone()
     }
@@ -142,13 +153,14 @@ impl SidecarStore {
             crate::passes::warp_build::WarpContent::Anchors(a)=>a.rows().len()as u64*16});
         analysis+warp+self.person.retained_host_bytes()+self.color.retained_host_bytes()
             +self.optical.retained_host_bytes()
+            +self.portrait.skin_texture.as_ref().map_or(0, |bank| bank.bytes())
             +self.portrait.hlf.as_ref().map_or(0,|h|h.host.len() as u64)
             +self.custom.as_ref().map_or(0,|c|c.retained_host_bytes(&source.host))
             +self.repair.automatic.iter().map(|(_,p,_)|p.len()as u64).sum::<u64>()
     }
     pub(crate) fn export_person_host_bytes(&self)->u64 {self.person.retained_host_bytes()}
     pub(crate) fn raw_publication_revision(&self)->u64 {
-        fingerprint(&(self.revision(),self.portrait.revision,self.warp.slot.revision(),
+        fingerprint(&(self.revision(),self.portrait.revision,self.portrait.skin_texture.as_ref().map(|b| b.revision),self.warp.slot.revision(),
             self.optical.revision(),self.repair.revision,self.repair.strength.to_bits()))
     }
     pub(crate) fn prepare_raw_analysis(&mut self, _source:&SourcePyramid)->Result<PreparedRawAnalysis> {
@@ -201,6 +213,7 @@ impl SidecarStore {
         let hlf_revision = self.portrait.hlf_revision;
         self.portrait = PortraitStore {
             face: Some(face),
+            skin_texture: None,
             has_skin,
             has_coverage,
             active_face,
@@ -311,6 +324,7 @@ impl SidecarStore {
             mask_revision: self.portrait.revision,
             poses: analysis.poses,
             eye_highlight: self.eye_highlight.clone(),
+            skin_texture: self.export_skin_texture(),
             selected_slot_mask: analysis.selected_slot_mask,
             version: analysis.key,
             has_skin,
@@ -359,7 +373,22 @@ impl WgpuRenderEngine {
         }
         Ok(())
     }
-    /// Legacy single-plane face HLF mask (Body HLF stays on the full-frame path).
+    /// Publish only complete source-domain snapshots. A new face analysis clears the previous bank.
+    pub fn set_skin_texture_bank(&self, bank: Option<&SkinTextureBank>) -> Result<()> {
+        self.context.check()?;
+        if let Some(bank) = bank {
+            bank.validate().map_err(anyhow::Error::msg)?;
+        }
+        let candidate = bank.cloned().map(std::sync::Arc::new);
+        let mut inner = self.inner.lock().map_err(|_| anyhow!("GPU renderer state poisoned"))?;
+        if let Some(bank) = &candidate {
+            let source = inner.source.as_ref().ok_or_else(|| anyhow!("skin texture requires a loaded source"))?;
+            ensure!(bank.full_extent == [source.width, source.height], "skin texture source extent mismatch");
+            ensure!(inner.sidecars.portrait.face.is_some(), "publish face analysis before skin texture");
+        }
+        inner.sidecars.portrait.skin_texture = candidate;
+        Ok(())
+    }
     /// Source-owned per-eye catchlight masks; `None` clears them (eye_bright then skips catchlights).
     pub fn set_eye_highlight_bank(&self, bank: Option<&EyeHighlightBank>) -> Result<()> {
         self.context.check()?;

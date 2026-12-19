@@ -30,21 +30,32 @@ impl Session {
         -> Result<Option<crate::execution::ArtifactKey>>
     {
         let Some(cache) = &self.retouch.caches[View::Preview.slot()] else { return Ok(None) };
+        let mut recipe = recipe.clone();
+        recipe.params = without_skin_texture(recipe.params);
+        let params = without_skin_texture(*params);
         let scope = self.render_preview_material_identity(
-            params, self.config.retouch_models_dir.as_deref(), true,
+            &params, self.config.retouch_models_dir.as_deref(), true,
         )?;
         let tags = cache.stages.iter().map(|s| s.as_ref().map_or(0, |s| s.gpu_tag)).collect::<Vec<_>>();
         let identity = serde_json::to_vec(&(recipe, params, full, &cache.key, tags))?;
-        Ok(Some(crate::execution::ArtifactKey::new("retouch/zoom-material", 1, &[&scope.0, &identity])))
+        Ok(Some(crate::execution::ArtifactKey::new("retouch/zoom-material", 2, &[&scope.0, &identity])))
     }
 }
 
-/// Native S3 owns full-canvas statistics; display windows consume its canonical correction.
+fn without_skin_texture(mut p: AdjustParams) -> AdjustParams {
+    p.skin_glow = 0.;
+    p.skin_texture = 0.;
+    p.skin_clarity = 0.;
+    p.skin_texture_overrides.fill(None);
+    p
+}
+
+/// Keep skin texture native on the display canvas; other S3 stages still use canonical statistics.
 pub(super) fn display_source_params(mut params: AdjustParams) -> Option<AdjustParams> {
     let controls = [
-        &mut params.skin_smooth, &mut params.neutral_gray_stereoscopic, &mut params.skin_glow,
-        &mut params.blemish, &mut params.dark_circle, &mut params.deoil, &mut params.skin_texture,
-        &mut params.face_skin_uniform, &mut params.body_skin_uniform, &mut params.skin_clarity,
+        &mut params.skin_smooth, &mut params.neutral_gray_stereoscopic,
+        &mut params.blemish, &mut params.dark_circle, &mut params.deoil,
+        &mut params.face_skin_uniform, &mut params.body_skin_uniform,
         &mut params.face_hl_smooth, &mut params.retouch_body_hlsmooth,
         &mut params.face_moisturize, &mut params.body_moisturize,
     ];
@@ -100,8 +111,10 @@ impl Session {
         } else { None };
         let hit = cached.is_some();
         let canonical = if hit { None } else {
+            let mut model_recipe = recipe.clone();
+            model_recipe.params = without_skin_texture(model_recipe.params);
             Some(self.render_retouch_models_for_target(
-                recipe, params, View::Preview, interactive, Some(canonical_extent),
+                &model_recipe, &without_skin_texture(*params), View::Preview, interactive, Some(canonical_extent),
             )?)
         };
         apply_curves_if_changed(self, &recipe.curves, &recipe.local_curves)?;
@@ -111,8 +124,9 @@ impl Session {
         ));
         let material = if let Some(m) = cached { m } else {
             let canonical = canonical.context("missing canonical retouch output")?;
-            let reference = run_with_renderer_retry(self, &hp, |engine| {
-                engine.render_preview_rgba(canonical_extent.0, canonical_extent.1, &hp)
+            let reference_params = without_skin_texture(hp);
+            let reference = run_with_renderer_retry(self, &reference_params, |engine| {
+                engine.render_preview_rgba(canonical_extent.0, canonical_extent.1, &reference_params)
             })?;
             anyhow::ensure!((reference.width, reference.height) == (canonical.width, canonical.height),
                 "retouch region reference extent mismatch");

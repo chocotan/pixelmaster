@@ -25,7 +25,6 @@ pub(super) fn sidecars(
     let gather_module = match op.module {
         "prepare" if op.entry == "prepare" => "prepare_gather",
         "exit" => "exit_gather",
-        "runtime_clarity" => "runtime_clarity_gather",
         "unification" if op.entry == "unify" => "semantic_gather",
         "surface" if op.entry == "finish_byte" && epoch.semantics.is_some() => {
             "surface_semantic_gather"
@@ -33,17 +32,12 @@ pub(super) fn sidecars(
         _ => return Ok(None),
     };
     let field_binding = if op.module == "unification" { 7 } else { 2 };
-    let has_fields = op.module != "runtime_clarity";
-    let field_upload = if has_fields {
-        address.input(field_binding, core.origin, epoch.prepared.key.canvas);
-        Some(Upload {
-            binding: field_binding,
-            extent: [core.extent.width, core.extent.height],
-            format: wgpu::TextureFormat::Rgba32Float,
-            bytes: gather(inputs.fields, core, 16)?,
-        })
-    } else {
-        None
+    address.input(field_binding, core.origin, epoch.prepared.key.canvas);
+    let field_upload = Upload {
+        binding: field_binding,
+        extent: [core.extent.width, core.extent.height],
+        format: wgpu::TextureFormat::Rgba32Float,
+        bytes: gather(inputs.fields, core, 16)?,
     };
     address.input(
         1,
@@ -57,10 +51,6 @@ pub(super) fn sidecars(
             [epoch.occupancy.extent.width, epoch.occupancy.extent.height],
         );
     }
-    let field_slice = field_upload
-        .as_ref()
-        .map(std::slice::from_ref)
-        .unwrap_or(&[]);
     let requests = gpu
         .render(
             ctx,
@@ -70,15 +60,13 @@ pub(super) fn sidecars(
             op.uniform_binding,
             &op.uniform,
             address,
-            field_slice,
+            std::slice::from_ref(&field_upload),
             &[],
             &[],
             check,
         )?
         .remove(0);
-    if let Some(u) = field_upload {
-        uploads.push(u);
-    }
+    uploads.push(field_upload);
     check()?;
     if matches!(op.module, "unification" | "surface") {
         let descriptor = epoch

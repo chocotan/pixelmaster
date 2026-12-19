@@ -244,6 +244,7 @@ pub(crate) fn run_with_renderer_retry<T>(
         }
     };
     if was_unavailable {
+        restore_skin_texture(guard)?;
         guard.sync.denoise_ready = None;
     }
     ensure_denoise_prepared(guard, params)?;
@@ -286,6 +287,7 @@ pub(crate) fn run_with_renderer_retry<T>(
             return Err(anyhow!("{first_err}; retry failed: {retry_err}"));
         }
     }
+    restore_skin_texture(guard)?;
     guard.sync.denoise_ready = None;
     ensure_denoise_prepared(guard, params)?;
     let engine = guard
@@ -392,6 +394,14 @@ pub(crate) fn apply_curves_if_changed(
     Ok(())
 }
 
+fn restore_skin_texture(guard: &Session) -> anyhow::Result<()> {
+    if let Some(published) = &guard.sync.skin_texture {
+        guard.engine.as_ref().context("renderer unavailable")?
+            .set_skin_texture_bank(Some(&published.bank))?;
+    }
+    Ok(())
+}
+
 pub(crate) fn upload_analysis_to_engine(
     engine: &dyn RenderBackend,
     analysis: &PhotoAnalysis,
@@ -478,11 +488,16 @@ pub(crate) fn install_analysis_with_payload_key(
     }
     if let Some(engine) = guard.engine.as_ref() {
         let upload = upload_analysis_to_engine(engine.as_ref(), &analysis, -1.0, guard.doc.decoded.as_deref());
+        let upload = upload.and_then(|()| engine.set_skin_texture_bank(None));
         if let Err(error) = upload.and_then(|()| publish()) {
             if let Some(old) = guard.doc.analysis.as_ref() {
                 if let Err(restore) = upload_analysis_to_engine(engine.as_ref(), old, guard.sync.last_active_face, guard.doc.decoded.as_deref()) {
                     eprintln!("[pm-sdk] restore previous analysis sidecars: {restore:#}");
                 }
+            }
+            if let Err(restore) = restore_skin_texture(guard) {
+                guard.sync.skin_texture = None;
+                return Err(anyhow!("{error}; skin texture rollback failed: {restore}"));
             }
             return Err(error);
         }
@@ -502,6 +517,7 @@ pub(crate) fn install_analysis_with_payload_key(
         poses: analysis.context.poses.len() as u32,
         from_cache: false,
     });
+    guard.sync.skin_texture = None;
     guard.doc.analysis = Some(analysis);
     guard.doc.analysis_payload_key = Some(analysis_payload_key);
     guard.sync.base_preview_cache = None;
@@ -610,6 +626,10 @@ pub(crate) fn apply_dcp_to_session(
         if let Some(engine) = guard.engine.as_ref() {
             upload_analysis_to_engine(engine.as_ref(), &analysis, -1.0, guard.doc.decoded.as_deref())?;
         }
+    }
+    if guard.sync.skin_texture.is_some() {
+        guard.engine.as_ref().context("renderer unavailable")?.set_skin_texture_bank(None)?;
+        guard.sync.skin_texture = None;
     }
     guard.events.emit(DomainEvent::RetouchInvalidated {
         reason: "dcp_profile_changed",

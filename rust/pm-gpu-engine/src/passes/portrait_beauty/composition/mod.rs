@@ -7,6 +7,7 @@ mod plan;
 mod resources;
 mod shaders;
 mod stages;
+mod skin_texture;
 use super::{
     correction::{CorrectionKey, InpaintProtection},
     moisture::SourcePrecision,

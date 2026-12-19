@@ -193,7 +193,10 @@ impl Serialize for PhotoEntry {
             "neutralGraySmooth".into(),
             Value::from(self.params.skin_smooth),
         );
+        self.params.validate_skin_texture().map_err(S::Error::custom)?;
         params.insert("waterySmooth".into(), Value::from(self.params.skin_glow));
+        params.insert("skinTexturePreset".into(),
+            serde_json::to_value(self.params.selected_skin_texture().preset()).map_err(S::Error::custom)?);
 
         let mut photo = Map::new();
         for (key, value) in &self.photo_extras {
@@ -236,7 +239,7 @@ impl<'de> Deserialize<'de> for PhotoEntry {
         let tool_state = photo
             .remove("toolState")
             .unwrap_or_else(|| Value::Object(Map::new()));
-        let history = photo
+        let mut history = photo
             .remove("history")
             .map(serde_json::from_value::<PhotoHistory>)
             .transpose()
@@ -264,12 +267,25 @@ impl<'de> Deserialize<'de> for PhotoEntry {
             .or(top_local_masks)
             .unwrap_or_else(|| Value::Object(Map::new()));
         normalize_legacy_params(&mut params);
+        let legacy_texture = !params.contains_key("skinTextureOverrides");
+        // Selector is descriptive. The exact triple always wins, even for SkinTexture/00.
+        params.remove("skinTexturePreset");
         // Qt 会给未触碰过的参数写显式 null；serde 的 default 只对缺失键生效，
         // null 会导致整个 params 解析失败（存量工程在画廊被静默跳过）。
         // 解析前剥掉 null 值键，让 AdjustParams::default() 兜底。
         params.retain(|_, value| !value.is_null());
+        // Older Qt projects stored the all-person selection as an unsigned byte.
+        if legacy_texture && params.get("activeFace").and_then(Value::as_f64) == Some(255.) {
+            params.insert("activeFace".into(), Value::from(-1));
+        }
         let mut adjusted = crate::parameter_document::typed_params(&Value::Object(params.clone()))
             .map_err(|error| D::Error::custom(format!("invalid photo params: {error}")))?;
+        if legacy_texture {
+            adjusted.migrate_legacy_skin_texture().map_err(D::Error::custom)?;
+            for step in history.steps_mut() {
+                step.snapshot.params.migrate_legacy_skin_texture().map_err(D::Error::custom)?;
+            }
+        }
         apply_local_masks(&mut adjusted, &local_masks);
         let local_curves = parse_local_curves(&local_masks);
 

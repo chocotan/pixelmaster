@@ -159,6 +159,9 @@ impl FilterState {
                 FontId::proportional(11.),
                 palette.subtle,
             );
+            if let Some(label) = super::widgets::skin_texture_presets(ui, avail, controls, p, comparing) {
+                changed = Some(label);
+            }
             for c in controls {
                 if !self.matches_control(c, group_matches, p, term) {
                     continue;

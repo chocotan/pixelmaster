@@ -2,6 +2,7 @@
 use super::{Kind, Section};
 use crate::beauty::{availability::Checks, presets::SKIN_TONE_PRESETS};
 use pm_engine::AdjustParams;
+use pm_render_contract::FaceEdit;
 
 fn wocan_keep_unavailable(checks: &Checks, p: &AdjustParams) -> Option<String> {
     match (p.retouch_qyd > 0.01, p.dark_circle > 0.01) {
@@ -166,9 +167,9 @@ pub(super) const SKIN_SECTION: Section = Section {
         (
             "皮肤质感",
             &[
-                control!(skin_glow, "光泽度", []),
-                control!(skin_texture, "纹理度", [], min: -100.),
-                control!(skin_clarity, "清晰度", [], min: -100.),
+                control!(skin_glow, "光泽度", [], min: -100., texture_channel: Some(FaceEdit::GLOSS)),
+                control!(skin_texture, "纹理度", [], min: -100., texture_channel: Some(FaceEdit::TEXTURE)),
+                control!(skin_clarity, "清晰度", [], texture_channel: Some(FaceEdit::CLARITY)),
             ],
         ),
         (

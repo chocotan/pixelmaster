@@ -149,6 +149,17 @@ pub struct PmAdjustments {
     pub eye_sym_ref: f32,
 }
 
+/// Independent extension; PmAdjustments retains its original layout.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct PmSkinTextureV1 {
+    pub size: u32,
+    pub version: u32,
+    pub gloss: f32,
+    pub texture: f32,
+    pub clarity: f32,
+}
+
 // Compile-time ABI layout guard: any field added/resized on PmAdjustments must
 // update the exported PM_* constants in lib.rs, or the crate stops compiling.
 const _: () = {

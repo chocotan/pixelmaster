@@ -66,6 +66,7 @@ fn shared_lut_budget_failure_after_s4_submission_rolls_back_graph() {
         inner.graph.cache.len()
     };
     let active = PortraitParams {
+        skin_texture_overrides: [None; pm_render_contract::semantics::PERSON_SLOTS],
         beauty: Default::default(),
         skin: SkinToneParams {
             whiten: 30.,

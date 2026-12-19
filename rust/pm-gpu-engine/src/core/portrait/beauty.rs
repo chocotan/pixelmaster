@@ -45,11 +45,12 @@ impl BeautyStage {
         &mut self, ctx: &GpuContext, pool: &mut TexturePool, graph: &mut RenderGraph,
         batch: &mut Batch, encoder: &mut Option<wgpu::CommandEncoder>,
         pending: &mut Vec<Pending>, stats: &mut GraphStats, params: &BeautyParams,
+        overrides: &pm_render_contract::SkinTextureOverrides,
         portrait: Option<&PortraitFrame>, sidecars: Option<&BeautyFrame>,
         coordinates: &wgpu::Texture, geometry_key: NodeKey, input: &wgpu::Texture,
         upstream: NodeKey, roi: NodeRoi, full_size: [u32; 2], crop_affine: Option<[f32; 6]>,
     ) -> Result<(wgpu::Texture, NodeKey)> {
-        let Some(portrait) = portrait.filter(|p| p.has_coverage && !params.is_identity()) else {
+        let Some(portrait) = portrait.filter(|p| p.has_beauty_coverage() && (!params.is_identity() || overrides.iter().any(Option::is_some))) else {
             stats.bypasses += 1;
             return Ok((input.clone(), upstream));
         };
@@ -66,14 +67,19 @@ impl BeautyStage {
             ),
             _ => FaceHlfPlan::LegacyFullFrame,
         };
-        let plan = CompositionPlan::with_cached_references_for_canvas_hlf(
+        let plan = CompositionPlan::with_skin_texture(
             roi.width,
             roi.height,
             roi.canvas_width,
             roi.canvas_height,
             params,
             MaskCoverage::Present,
+            true,
             face_hlf.clone(),
+            [roi.origin_x, roi.origin_y],
+            portrait.skin_texture.as_deref(),
+            overrides,
+            crop_affine,
         )?;
         if plan.is_identity() { stats.bypasses += 1; return Ok((input.clone(), upstream)); }
         ensure!(
@@ -111,7 +117,7 @@ impl BeautyStage {
         let key = NodeKey {
             node: NodeId::PortraitBeauty, upstream: upstream.fingerprint(),
             parameters: fingerprint(&bytemuck::bytes_of(params)),
-            sidecars: sidecar_hash_with_hlf(correction, sk, precision, NativeArithmetic::CanonicalSse41, [roi.canvas_width, roi.canvas_height], &face_hlf), roi,
+            sidecars: sidecar_hash_with_hlf(correction, sk, precision, NativeArithmetic::CanonicalSse41, [roi.canvas_width, roi.canvas_height], &face_hlf) ^ plan.skin_revision, roi,
         };
         if let Some(cached) = graph.cache.get(key) { stats.hits += 1; return Ok((cached, key)); }
         let output = batch.acquire(ctx, pool, graph, [roi.width, roi.height], wgpu::TextureFormat::Rgba32Float, PROTECTED)?;

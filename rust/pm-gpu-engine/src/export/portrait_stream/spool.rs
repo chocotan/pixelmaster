@@ -16,6 +16,8 @@ pub enum PlaneKind {
     OriginalBytes,
     PreparedMasks,
     RgbBytes,
+    /// Color plus the change marker, or real alpha in the surface scratch domain.
+    SkinRgba,
     FloatRgba16,
     LinearRgba32,
     IntegerRgba32,
@@ -98,7 +100,7 @@ impl Spool {
         );
         if !matches!(
             self.descriptor.kind,
-            PlaneKind::PreparedMasks | PlaneKind::FloatRgba16 | PlaneKind::LinearRgba32 | PlaneKind::IntegerRgba32
+            PlaneKind::PreparedMasks | PlaneKind::SkinRgba | PlaneKind::FloatRgba16 | PlaneKind::LinearRgba32 | PlaneKind::IntegerRgba32
         ) {
             ensure!(
                 bytes.chunks_exact(4).all(|p| p[3] == 0),

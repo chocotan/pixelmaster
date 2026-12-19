@@ -148,7 +148,8 @@ impl Session {
                 &recipe.params,
                 self.config.retouch_models_dir.as_deref(),
             );
-        let required = needs_features || (needs_geometry && self.config.models_dir.is_some());
+        let required = needs_features || (needs_geometry && self.config.models_dir.is_some())
+            || (!context.neutral && crate::masks::skin_texture::requested(&recipe.params));
         if needs_features {
             retouch::validate_feature_geometry(&recipe.params)?;
         }

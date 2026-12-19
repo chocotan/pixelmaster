@@ -260,7 +260,11 @@ impl PortraitStreamPlan {
             })
             .collect();
         let output_extent=self.operation_extent(op)?;
-        let stage_edge=if op.module=="frequency" && op.entry=="mean_finish" {self.edge.max(3)} else {self.edge};
+        let stage_edge = match (op.module, op.entry) {
+            ("frequency", "mean_finish") => self.edge.max(3),
+            ("skin_texture", _) => self.skin_edge(op)?,
+            _ => self.edge,
+        };
         let mut spools = Vec::new();
         for (_, id, format) in &outputs {
             let refs = self.native.references();
@@ -270,6 +274,8 @@ impl PortraitStreamPlan {
                 PlaneKind::IntegerRgba32
             } else if *format == wgpu::TextureFormat::Rgba16Float {
                 PlaneKind::FloatRgba16
+            } else if op.module == "skin_texture" {
+                PlaneKind::SkinRgba
             } else if *id == refs[0] {
                 PlaneKind::OriginalBytes
             } else if *id == refs[1] {
@@ -324,17 +330,23 @@ impl PortraitStreamPlan {
                     continue;
                 }
                 let (bytes, extent, format, origin, full) = match reference {
+                    TextureRef::Skin(id) => {
+                        let plane = self.native.skin_planes.get(*id).context("missing skin material")?;
+                        (plane.data.to_vec(), plane.size, wgpu::TextureFormat::R8Unorm, [0;2], plane.size)
+                    }
                     TextureRef::Original => {
+                        // The surface gather reads alpha from the same canvas taps as RGB.
+                        let source = if op.module == "skin_texture" { window } else { core };
                         let f32 = self.epoch.source.element_type == ElementType::F32;
                         (
-                            input::gather(inputs.source, core, if f32 { 16 } else { 8 })?,
-                            [core.extent.width, core.extent.height],
+                            input::gather(inputs.source, source, if f32 { 16 } else { 8 })?,
+                            [source.extent.width, source.extent.height],
                             if f32 {
                                 wgpu::TextureFormat::Rgba32Float
                             } else {
                                 wgpu::TextureFormat::Rgba16Float
                             },
-                            core.origin,
+                            source.origin,
                             self.native.size,
                         )
                     }
@@ -383,7 +395,11 @@ impl PortraitStreamPlan {
                         )
                     }
                     TextureRef::Image(id) => {
-                        let window=if op.module=="frequency" {self.hlf_window(op,*binding,*id,core)?} else {window};
+                        let window = match (op.module, *binding) {
+                            ("frequency", _) => self.hlf_window(op, *binding, *id, core)?,
+                            ("skin_texture", 1 | 2) => self.skin_window(op.entry, &op.uniform, core, true)?,
+                            _ => window,
+                        };
                         if self.native.images[*id].name == "global dominant" {
                             (
                                 state

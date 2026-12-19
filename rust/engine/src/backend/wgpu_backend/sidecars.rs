@@ -42,6 +42,18 @@ impl WgpuBackend {
             .context("eye highlight masks require active source")?;
         self.engine.set_eye_highlight_bank(bank)
     }
+    pub fn set_skin_texture_bank(
+        &self,
+        bank: Option<&pm_render_contract::SkinTextureBank>,
+    ) -> Result<()> {
+        let state = self.state()?;
+        let source = state.source.context("skin texture requires active source")?;
+        if let Some(bank) = bank {
+            bank.validate().map_err(anyhow::Error::msg)?;
+            anyhow::ensure!(bank.full_extent == [source.width, source.height], "skin texture source extent mismatch");
+        }
+        self.engine.set_skin_texture_bank(bank)
+    }
     pub fn set_hlf_data(
         &self,
         w: u32,

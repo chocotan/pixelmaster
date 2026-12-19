@@ -160,6 +160,9 @@ impl Panel {
                         Palette::get(ui.ctx()).subtle,
                     );
                 }
+                if let Some(label) = super::widgets::skin_texture_presets(ui, avail, controls, p, comparing) {
+                    changed = Some(label);
+                }
                 for c in controls {
                     if let Some(label) = control_with_children(ui, avail, c, p, comparing, false) {
                         changed = Some(label);

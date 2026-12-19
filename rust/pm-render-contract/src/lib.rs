@@ -409,6 +409,10 @@ pub mod hdr;
 pub mod math;
 pub mod memory;
 pub mod semantics;
+pub mod skin_texture;
+pub use skin_texture::*;
+pub mod skin_texture_bank;
+pub use skin_texture_bank::*;
 pub mod viewport;
 
 pub use viewport::*;
