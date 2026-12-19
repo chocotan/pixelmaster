@@ -145,7 +145,10 @@ impl Session {
             }
             if let Some(outcome) = job.cached_outcome(scope)? {
                 match self.commit_prepared_analysis(outcome) {
-                    Ok(summary) => return Ok(Some(summary)),
+                    Ok(summary) => {
+                        self.doc.open_analysis_install_id = Some(self.doc.analysis_install_id);
+                        return Ok(Some(summary));
+                    }
                     Err(error) => {
                         self.doc.analysis = None;
                         self.doc.analysis_scope = None;

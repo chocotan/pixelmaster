@@ -11,9 +11,21 @@ use pm_ai::analyzer::{AnalysisScope, PhotoAnalysis};
 use std::path::Path;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
+use std::time::Instant;
+
+#[derive(Clone, Copy, Default)]
+pub(in crate::session::analysis) struct PhaseTimings {
+    pub base_ms: f64,
+    pub base_unload_ms: f64,
+    pub base_acquire_ms: f64,
+    pub digest_ms: f64,
+    pub prewarm_ms: f64,
+    pub payload_key_ms: f64,
+}
 
 #[derive(Clone)]
 pub(crate) struct Publication {
+    pub(in crate::session::analysis) timings: PhaseTimings,
     pub(in crate::session::analysis) document_epoch: u64,
     pub(in crate::session::analysis) version: AnalysisVersion,
     pub(in crate::session::analysis) model_id: [u8; 32],
@@ -232,6 +244,7 @@ impl PreparedAnalysisJob {
         )
         .context("source metadata unavailable for analysis cache")?;
         Ok(Publication {
+            timings: PhaseTimings::default(),
             key,
             needs_masks: self.scope == AnalysisScope::Base || scope == AnalysisScope::Base,
             model_id,
@@ -285,9 +298,18 @@ impl PreparedAnalysisJob {
         self.check()?;
         publication.version.transient = transient;
         publication.version.usable_masks = cache_hub::has_usable_masks(&analysis);
-        self.cache_hub.analysis_component_digest_cached(&analysis);
+        let started = Instant::now();
+        let (_, fold) = self.cache_hub.analysis_digests_cached(&analysis, None);
+        publication.timings.digest_ms += started.elapsed().as_secs_f64() * 1000.0;
+        let started = Instant::now();
         pm_ai::warp::prewarm_semantic_guard(&analysis, None, 768);
-        let analysis_payload_key = crate::snapshot::analysis_payload_key_for_handle(&analysis);
+        publication.timings.prewarm_ms = started.elapsed().as_secs_f64() * 1000.0;
+        let started = Instant::now();
+        let analysis_payload_key = match fold {
+            Some(_) => crate::snapshot::analysis_payload_key_with_bank_fold(&analysis, fold),
+            None => crate::snapshot::analysis_payload_key_for_handle(&analysis),
+        };
+        publication.timings.payload_key_ms = started.elapsed().as_secs_f64() * 1000.0;
         self.check()?;
         let result = PreparedAnalysisOutcome {
             path: self.path.clone(),

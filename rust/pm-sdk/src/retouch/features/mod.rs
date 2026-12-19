@@ -42,7 +42,11 @@ pub(super) fn shape_warp_active(p: &AdjustParams) -> bool {
         || p.keystone_v != 0.0
         || p.keystone_h != 0.0
 }
-pub(crate) fn validate_feature_geometry(_p: &AdjustParams) -> Result<()> {
+pub(crate) fn validate_feature_geometry(p: &AdjustParams) -> Result<()> {
+    anyhow::ensure!(
+        p.retouch_foot_veins == 0.0,
+        "foot_veins is unavailable: the dedicated foot and leg pipeline is not installed"
+    );
     Ok(())
 }
 
@@ -147,8 +151,6 @@ pub(crate) struct Context {
     upper_bodies: std::sync::OnceLock<Vec<Roi>>,
     hands: std::sync::OnceLock<Vec<Roi>>,
     #[allow(dead_code)]
-    foot_rois: std::sync::OnceLock<Vec<Roi>>,
-    #[allow(dead_code)]
     stretch_mark_rois: std::sync::OnceLock<Vec<Roi>>,
     eyes: Vec<Roi>,
     undereye_rois: std::sync::OnceLock<Vec<Roi>>,
@@ -249,7 +251,6 @@ impl Context {
             tattoo_bodies: std::sync::OnceLock::new(),
             upper_bodies: std::sync::OnceLock::new(),
             hands: std::sync::OnceLock::new(),
-            foot_rois: std::sync::OnceLock::new(),
             stretch_mark_rois: std::sync::OnceLock::new(),
             eyes: vec![],
             undereye_rois: std::sync::OnceLock::new(),

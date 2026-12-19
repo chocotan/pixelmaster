@@ -144,6 +144,7 @@ impl BodyShapingFlowField {
     /// Grid centers in closed [0,255]^2 are bilinear (last taps repeat at 255);
     /// any position outside that rectangle returns zero, without an edge taper.
     /// Call validate() after constructing or mutating public fields, before sampling.
+    #[inline]
     pub fn sample_source_displacement(&self, x: f32, y: f32, strength: f32) -> Result<(f32, f32)> {
         ensure!(
             x.is_finite() && y.is_finite() && strength.is_finite(),
@@ -155,16 +156,25 @@ impl BodyShapingFlowField {
                 && self.interleaved_xy.len() == 2 * AREA,
             "body_shaping_v1 sample requires a complete 256x256 field"
         );
+        self.sample::<false>(x, y, strength)
+    }
+
+    /// RawBodyScene validates geometry and buffer size on construction and checks the point.
+    #[inline]
+    pub(crate) fn sample_validated(&self, x: f32, y: f32, strength: f32) -> Result<(f32, f32)> {
+        self.sample::<true>(x, y, strength)
+    }
+
+    #[inline]
+    fn sample<const VALIDATED: bool>(&self, x: f32, y: f32, strength: f32) -> Result<(f32, f32)> {
         if strength == 0.0 {
             return Ok((0.0, 0.0));
         }
         let [a, b, tx, c, d, ty] = self.flow_from_source.map(f64::from);
         let u = a * f64::from(x) + b * f64::from(y) + tx;
         let v = c * f64::from(x) + d * f64::from(y) + ty;
-        ensure!(
-            u.is_finite() && v.is_finite(),
-            "body_shaping_v1 invalid sample affine"
-        );
+        // Products of finite f32 coefficients and coordinates cannot overflow f64.
+        ensure!(VALIDATED || (u.is_finite() && v.is_finite()), "body_shaping_v1 invalid sample affine");
         let last = (SIZE - 1) as f64;
         if u < 0.0 || v < 0.0 || u > last || v > last {
             return Ok((0.0, 0.0));
@@ -172,11 +182,15 @@ impl BodyShapingFlowField {
         let (x0, y0) = (u.floor() as usize, v.floor() as usize);
         let (x1, y1) = ((x0 + 1).min(SIZE - 1), (y0 + 1).min(SIZE - 1));
         let (fx, fy) = (u - x0 as f64, v - y0 as f64);
+        let tap = |xx: usize, yy: usize| {
+            let i = 2 * (yy * SIZE + xx);
+            &self.interleaved_xy[i..i + 2]
+        };
+        let (p00, p10) = (tap(x0, y0), tap(x1, y0));
+        let (p01, p11) = (tap(x0, y1), tap(x1, y1));
         let component = |axis: usize| {
-            let at =
-                |xx: usize, yy: usize| f64::from(self.interleaved_xy[2 * (yy * SIZE + xx) + axis]);
-            let top = at(x0, y0) * (1.0 - fx) + at(x1, y0) * fx;
-            let bottom = at(x0, y1) * (1.0 - fx) + at(x1, y1) * fx;
+            let top = f64::from(p00[axis]) * (1.0 - fx) + f64::from(p10[axis]) * fx;
+            let bottom = f64::from(p01[axis]) * (1.0 - fx) + f64::from(p11[axis]) * fx;
             (top * (1.0 - fy) + bottom * fy) * f64::from(strength)
         };
         let (du, dv) = (component(0), component(1));

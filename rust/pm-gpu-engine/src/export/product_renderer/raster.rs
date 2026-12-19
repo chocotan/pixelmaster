@@ -41,7 +41,10 @@ impl Drop for Backing {
         // Close the complete anonymous backing (FD AND exclusive guard lease) before quota.
         drop(storage);if !released{if let Some(r)=self.reservation.as_mut(){r.cleanup_failed();}}drop(self.reservation.take());}
 }
-pub struct TypedRaster {backing:Arc<Backing>,plan:TilePlan,next:u64,sealed:bool,failed:bool}
+pub struct TypedRaster {
+    backing: Arc<Backing>, plan: TilePlan, next: u64, sealed: bool, failed: bool,
+    strip: Option<(Vec<u8>, Reservation)>,
+}
 impl TypedRaster {
     pub fn create(directory:&Path,descriptor:SourceDescriptor,plan:TilePlan,ledger:Arc<dyn CheckpointLedger>)->Result<Self>{
         RenderExtent::source(descriptor.extent.width,descriptor.extent.height)?;
@@ -52,7 +55,7 @@ impl TypedRaster {
         let reservation=Reservation::new(ledger,CheckpointMemory {spool_bytes:bytes,..Default::default()})?;let path=private_path(directory,"raster");
         let storage=Storage::Private(crate::private_spool::Backing::create(&path)?);
         let backing=Arc::new(Backing {storage:Mutex::new(Some(storage)),path,descriptor,reservation:Some(reservation),sealed_stamp:Mutex::new(None)});
-        let result=Self{backing,plan,next:0,sealed:false,failed:false};
+        let result=Self{backing,plan,next:0,sealed:false,failed:false,strip:None};
         {let lock=result.backing.storage.lock().map_err(|_|anyhow::anyhow!("raster lock poisoned"))?;let storage=lock.as_ref().context("closed raster")?;storage.file().set_len(bytes)?;result.backing.check(storage)?;}Ok(result)
     }
     pub fn descriptor(&self)->SourceDescriptor{self.backing.descriptor}
@@ -70,11 +73,41 @@ impl TypedRaster {
             file.seek(SeekFrom::Start(u64::from(w.origin[1])*u64::from(full_w)*bpp))?;
             file.write_all(bytes)?;
         } else {
-            for(y,b)in bytes.chunks_exact(row).enumerate(){file.seek(SeekFrom::Start(((u64::from(w.origin[1])+y as u64)*u64::from(full_w)+u64::from(w.origin[0]))*bpp))?;file.write_all(b)?;}
+            // TilePlan visits a whole horizontal band left to right. Never buffer a partial
+            // band unless its entire allocation fits the caller's existing host budget.
+            let stride = usize::try_from(u64::from(full_w) * bpp)?;
+            let len = stride.checked_mul(w.extent.height as usize).context("raster strip overflow")?;
+            if w.origin[0] == 0 && self.descriptor().element_type == ElementType::U8 && len <= 16 << 20 {
+                if let Ok(lease) = Reservation::new(self.ledger().clone(), CheckpointMemory {
+                    host_bytes: len as u64, ..Default::default()
+                }) {
+                    let mut buf = Vec::new();
+                    if buf.try_reserve_exact(len).is_ok() {
+                        buf.resize(len, 0);
+                        self.strip = Some((buf, lease));
+                    }
+                }
+            }
+            if let Some((strip, _)) = &mut self.strip {
+                let x = usize::try_from(u64::from(w.origin[0]) * bpp)?;
+                for (dst, src) in strip.chunks_exact_mut(stride).zip(bytes.chunks_exact(row)) {
+                    dst[x..x + row].copy_from_slice(src);
+                }
+                if x + row == stride {
+                    file.seek(SeekFrom::Start(u64::from(w.origin[1]) * stride as u64))?;
+                    file.write_all(strip)?;
+                    self.strip = None;
+                }
+            } else {
+                for (y, b) in bytes.chunks_exact(row).enumerate() {
+                    file.seek(SeekFrom::Start(((u64::from(w.origin[1]) + y as u64) * u64::from(full_w) + u64::from(w.origin[0])) * bpp))?;
+                    file.write_all(b)?;
+                }
+            }
         }
         self.backing.check(storage)?;self.next+=1;Ok(())
     }
-    pub fn seal(&mut self)->Result<RasterReader>{ensure!(!self.failed&&self.next==self.plan.tile_count(),"typed raster incomplete/failed");
+    pub fn seal(&mut self)->Result<RasterReader>{ensure!(!self.failed&&self.strip.is_none()&&self.next==self.plan.tile_count(),"typed raster incomplete/failed");
         let lock=self.backing.storage.lock().map_err(|_|anyhow::anyhow!("raster lock poisoned"))?;let storage=lock.as_ref().context("closed raster")?;self.backing.check(storage)?;
         #[cfg(unix)]{use std::os::unix::fs::MetadataExt;let m=storage.file().metadata()?;*self.backing.sealed_stamp.lock().map_err(|_|anyhow::anyhow!("raster stamp poisoned"))?=Some((m.mtime(),m.mtime_nsec(),m.ctime(),m.ctime_nsec()));}
         self.sealed=true;Ok(RasterReader {backing:self.backing.clone()})

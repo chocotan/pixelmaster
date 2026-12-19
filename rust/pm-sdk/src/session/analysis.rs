@@ -512,7 +512,11 @@ impl Session {
         trace::event("analysis_ready", || serde_json::json!({"payload":outcome.analysis_payload_key, "from_cache":from_cache,
             "scope": format!("{:?}", effective_scope),
             "key_ms":key_ms,"cache_ms":cache_ms,"analysis_ms":analysis_ms,"unload_ms":unload_ms,"total_ms":total_ms}));
-        eprintln!("[pm-sdk] analysis phases scope={effective_scope:?} key_ms={key_ms:.2} cache_ms={cache_ms:.2} analysis_ms={analysis_ms:.2} unload_ms={unload_ms:.2} total_ms={total_ms:.2} from_cache={from_cache}");
+        let phases = outcome.key.as_ref().unwrap().timings;
+        eprintln!(
+            "[pm-sdk] analysis phases scope={effective_scope:?} key_ms={key_ms:.2} cache_ms={cache_ms:.2} analysis_ms={analysis_ms:.2} unload_ms={unload_ms:.2} total_ms={total_ms:.2} from_cache={from_cache} base_ms=0.00 full_ms={analysis_ms:.2} digest_ms={:.2} prewarm_ms={:.2} payload_key_ms={:.2}",
+            phases.digest_ms, phases.prewarm_ms, phases.payload_key_ms
+        );
         Ok(outcome)
     }
 
@@ -628,6 +632,27 @@ impl Session {
         let job = self.prepare_analysis_job_with_scope(force, scope, body_demand)?;
         if !job.force && job.cache_dir.is_some() {
             self.notify("analyze", "inference", 0.15);
+        }
+        // A later cache hit is a different installation, even for the same photo.
+        if !job.force && !job.pinned && job.scope == AnalysisScope::Full
+            && job.body_demand == BodyShapingDemand::default()
+            && self.doc.open_analysis_install_id == Some(self.doc.analysis_install_id)
+            && self.doc.analysis_from_cache && self.doc.analysis_scope == Some(job.scope)
+            && self.doc.analysis_version.as_ref().is_some_and(|v| !v.pinned && !v.refresh)
+        {
+            if let Some(summary) = self.installed_analysis_for(&job)? {
+                // The installed probe checks the stamp, but a replacement can preserve it.
+                if job.cache_hub.source_sha256(&job.path)? != job.version.sha256 {
+                    bail!("source changed before analysis; reopen and retry");
+                }
+                let v = self.doc.analysis_version.as_ref().context("missing analysis version")?;
+                let gate = v.revision.persisted.lock().unwrap_or_else(|e| e.into_inner());
+                v.observe_committed(job.cache_store.as_deref(), job.version.sha256)?;
+                job.check()?;
+                drop(gate);
+                self.notify("analyze", "ready", 1.0);
+                return Ok(summary);
+            }
         }
         let outcome = Self::run_prepared_analysis(job)?;
         let summary = self.commit_prepared_analysis(outcome.clone())?;

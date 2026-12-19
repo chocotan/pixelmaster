@@ -97,6 +97,22 @@ pub struct PhotoAnalysis {
     pub body_shaping_materials: Vec<BodyShapingPersonMaterial>,
 }
 
+/// The borrowed source cannot change between Base and Full, even if their providers differ.
+pub struct AnalysisInput<'a> {
+    decoded: &'a pm_engine::DecodedImage,
+    proxy: Option<image::RgbImage>,
+}
+
+impl<'a> AnalysisInput<'a> {
+    pub fn new(decoded: &'a pm_engine::DecodedImage) -> Self {
+        Self { decoded, proxy: None }
+    }
+
+    pub fn decoded(&self) -> &pm_engine::DecodedImage {
+        self.decoded
+    }
+}
+
 /// Analysis owns photo outputs; the injected provider owns model sessions.
 pub struct NativePhotoAnalyzer {
     models_dir: PathBuf,
@@ -169,7 +185,7 @@ impl NativePhotoAnalyzer {
         decoded: &pm_engine::DecodedImage,
         scope: AnalysisScope,
     ) -> Result<PhotoAnalysis> {
-        self.run_plan(decoded, scope, None)
+        self.run_plan(&mut AnalysisInput::new(decoded), scope, None).map(|(a, _)| a)
     }
 
     /// Upgrade a base analysis only when the source pose boxes round-trip exactly.
@@ -178,7 +194,8 @@ impl NativePhotoAnalyzer {
         decoded: &pm_engine::DecodedImage,
         base: &PhotoAnalysis,
     ) -> Result<PhotoAnalysis> {
-        self.run_plan(decoded, AnalysisScope::Full, Some(base))
+        self.run_plan(&mut AnalysisInput::new(decoded), AnalysisScope::Full, Some(base))
+            .map(|(a, _)| a)
     }
 
     fn infer_landmarks(&self, proxy: &image::RgbImage, detected: &[Face]) -> Result<Vec<Face>> {

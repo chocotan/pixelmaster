@@ -236,7 +236,8 @@ impl RetouchRelease {
     }
 
     pub(crate) fn verify_report_artifact(&self, path: &Path) -> Result<()> {
-        verify_regular_nonempty_file(path)
+        verify_regular_nonempty_file(path)?;
+        verify_retouch_report_integrity(&self.model.id, &self.model.artifact, path)
     }
 
     pub fn verify_report(&self, path: &Path) -> Result<()> {
@@ -252,6 +253,11 @@ impl RetouchRelease {
 
 fn verify_retouch_report_integrity(preset: &str, artifact: &ModelArtifact, path: &Path) -> Result<()> {
     let report: serde_json::Value = serde_json::from_reader(File::open(path)?)?;
+    anyhow::ensure!(
+        report["eval_passed"].as_bool() == Some(true),
+        "{preset} 精修报告必须满足 eval_passed=true: {}",
+        path.display()
+    );
     anyhow::ensure!(
         report["feature"].as_str() == Some(preset)
             && report["status"] == "passed"

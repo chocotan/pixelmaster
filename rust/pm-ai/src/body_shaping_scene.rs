@@ -163,7 +163,7 @@ impl<'a> RawBodyScene<'a> {
         }
         let (mut dx, mut dy) = (0.0_f32, 0.0_f32);
         for &(field, gain) in &self.fields {
-            let (fx, fy) = field.sample_source_displacement(x, y, 1.0)?;
+            let (fx, fy) = field.sample_validated(x, y, 1.0)?;
             // Original canvas addition dispatch is CV32F; retain singleton order.
             dx += fx * gain;
             dy += fy * gain;
@@ -240,17 +240,26 @@ pub fn warp_rgb_bilinear_v1_into(source: &[u8], width: u32, height: u32, scene: 
     ensure!(width > 0 && height > 0 && length == Some(source.len()) && source.len() == output.len(),
         "body feedback RGB buffer dimensions mismatch");
     let stride = width as usize;
-    for y in 0..height {
-        for x in 0..width {
+    for (y, row) in output.chunks_exact_mut(3 * stride).enumerate() {
+        for (x, pixel) in row.chunks_exact_mut(3).enumerate() {
             let (u, v) = scene.source_address(x as f32, y as f32, width, height)?;
             let (x0, y0) = (u.floor() as usize, v.floor() as usize);
             let (x1, y1) = ((x0 + 1).min(stride - 1), (y0 + 1).min(height as usize - 1));
             let (fx, fy) = (f64::from(u) - x0 as f64, f64::from(v) - y0 as f64);
+            let tap = |xx: usize, yy: usize| {
+                let i = 3 * (yy * stride + xx);
+                &source[i..i + 3]
+            };
+            if fx == 0.0 && fy == 0.0 {
+                pixel.copy_from_slice(tap(x0, y0));
+                continue;
+            }
+            let (p00, p10) = (tap(x0, y0), tap(x1, y0));
+            let (p01, p11) = (tap(x0, y1), tap(x1, y1));
             for channel in 0..3 {
-                let at = |xx, yy| f64::from(source[3 * (yy * stride + xx) + channel]);
-                let top = at(x0, y0) * (1.0 - fx) + at(x1, y0) * fx;
-                let bottom = at(x0, y1) * (1.0 - fx) + at(x1, y1) * fx;
-                output[3 * (y as usize * stride + x as usize) + channel] = (top * (1.0 - fy) + bottom * fy).round() as u8;
+                let top = f64::from(p00[channel]) * (1.0 - fx) + f64::from(p10[channel]) * fx;
+                let bottom = f64::from(p01[channel]) * (1.0 - fx) + f64::from(p11[channel]) * fx;
+                pixel[channel] = (top * (1.0 - fy) + bottom * fy).round() as u8;
             }
         }
     }
@@ -304,13 +313,19 @@ pub fn infer_feedback_scopes(
     materials: &mut [BodyShapingPersonMaterial],
     mut infer: impl FnMut(&image::RgbImage, &PoseInstance, i64) -> Result<BodyShapingFlowField>,
 ) -> Result<()> {
-    let keys = reachable_scene_keys(poses, materials, &rgb_sha256(proxy))?;
+    let source_hash = if poses.is_empty() { String::new() } else { rgb_sha256(proxy) };
+    let keys = reachable_scene_keys(poses, materials, &source_hash)?;
     let mut feedback = vec![Vec::new(); materials.len()];
+    if keys.is_empty() { return Ok(()); }
+    let mut stage = image::RgbImage::new(proxy.width(), proxy.height());
     for key in keys {
         let scene = RawBodyScene::base(materials, &key)?;
-        let mut stage = image::RgbImage::new(proxy.width(), proxy.height());
         warp_rgb_bilinear_v1_into(proxy.as_raw(), proxy.width(), proxy.height(), &scene, stage.as_mut())?;
-        let stage_rgb_sha256 = rgb_sha256(&stage);
+        let stage_rgb_sha256 = if stage.as_raw() == proxy.as_raw() {
+            source_hash.clone()
+        } else {
+            rgb_sha256(&stage)
+        };
         for (&index, &code) in key.pose_indices.iter().zip(&key.condition_codes) {
             let stage_pose = pose_in_stage_space(&scene, &poses[index])?;
             let field = infer(&stage, &stage_pose, i64::from(code))

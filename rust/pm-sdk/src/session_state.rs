@@ -64,6 +64,7 @@ pub(crate) struct LoadedDocument {
     pub analysis_contract: Option<crate::execution::InstalledAnalysisContract>,
     pub analysis_version: Option<AnalysisVersion>,
     pub analysis_install_id: u64,
+    pub open_analysis_install_id: Option<u64>,
     pub analysis_from_cache: bool,
     pub export_generation: Option<u64>,
     pub last_crop: Option<pm_engine::crop::CropSettings>,
@@ -235,6 +236,7 @@ impl LoadedDocument {
         self.analysis_contract = None;
         self.analysis_version = None;
         self.analysis_install_id = 0;
+        self.open_analysis_install_id = None;
         self.analysis_from_cache = false;
         self.export_generation = None;
         self.last_crop = None;

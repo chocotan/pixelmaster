@@ -14,6 +14,7 @@ use pm_ai::analyzer::{AnalysisScope, PhotoAnalysis};
 use pm_ai::portrait_trace as trace;
 use std::path::Path;
 use std::sync::{Arc, OnceLock};
+use std::time::Instant;
 
 pub(super) fn shared_materials(hub: &cache_hub::SessionCacheHub) -> &'static CacheManager {
     static MATERIALS: OnceLock<CacheManager> = OnceLock::new();
@@ -259,7 +260,8 @@ impl PreparedAnalysisJob {
     fn produce_base(
         &self,
         production: &ProductionContext,
-        publication: &Publication,
+        publication: &mut Publication,
+        input: &mut pm_ai::analyzer::AnalysisInput<'_>,
     ) -> Result<(PhotoAnalysis, bool)> {
         let model_id = publication.model_id;
         // A caller's thread-local ORT cancellation must not kill another subscriber's work.
@@ -273,9 +275,11 @@ impl PreparedAnalysisJob {
             production,
             self.node_cache_binding(publication),
         );
-        let (analysis, _, _) = provider
+        let (analysis, _, ms, unload_ms) = provider
             .clone()
-            .analyze_with_scope(&self.decoded, AnalysisScope::Base)?;
+            .run_analysis_op(input, None, AnalysisScope::Base)?;
+        publication.timings.base_ms = ms;
+        publication.timings.base_unload_ms = unload_ms;
         ensure!(
             self.cache_hub
                 .modelset_digest_verified_for_scope(&self.models, AnalysisScope::Base)
@@ -290,9 +294,11 @@ impl PreparedAnalysisJob {
     /// `CacheManager`. Delivery checks (such as usable masks for local Base) belong to the caller.
     pub(super) fn acquire_base_material(
         &self,
-        publication: Publication,
+        mut publication: Publication,
         subscriber: &RequestCancellation,
+        input: &mut pm_ai::analyzer::AnalysisInput<'_>,
     ) -> Result<AcquiredBase, MaterialError> {
+        let started = Instant::now();
         let model_id = publication.model_id;
         let source_id = self.version.sha256;
         let generation = publication.version.generation;
@@ -321,14 +327,16 @@ impl PreparedAnalysisJob {
                 trace::event("base_produce", || {
                     serde_json::json!({"key": trace::hex(request.key.0), "generation": generation})
                 });
-                self.produce_base(production, &publication)
+                self.produce_base(production, &mut publication, input)
                     .map_err(|e| production_error(e, production))?
             };
             let analysis = Arc::new(analysis);
             if fallback || !publication.version.current() {
                 production.prevent_reuse();
             }
+            let digest_started = Instant::now();
             let content_digest = self.cache_hub.analysis_component_digest_cached(&analysis);
+            publication.timings.digest_ms = digest_started.elapsed().as_secs_f64() * 1000.0;
             Ok(ProducedMaterial {
                 value: AnalysisMaterial {
                     source_id,
@@ -353,6 +361,7 @@ impl PreparedAnalysisJob {
         let access = acquired.access;
         let analysis = acquired.lease.material().analysis.clone();
         drop(acquired.lease);
+        publication.timings.base_acquire_ms = started.elapsed().as_secs_f64() * 1000.0;
         Ok(AcquiredBase {
             publication,
             request_key: request.key,

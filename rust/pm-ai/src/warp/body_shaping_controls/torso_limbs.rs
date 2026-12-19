@@ -340,7 +340,7 @@ pub(super) fn torso_points(
             _ => width_points(
                 &mut points,
                 sec,
-                feature == FeatureKey::ChestEnlarge,
+                matches!(feature, FeatureKey::ChestEnlarge | FeatureKey::Hips),
                 0.15,
             ),
         }

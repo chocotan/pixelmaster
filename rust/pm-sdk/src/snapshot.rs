@@ -30,26 +30,33 @@ impl std::fmt::Write for HashWriter<'_> {
     }
 }
 
+pub(crate) const DIRECT_BYTES: usize = 4096;
+
 fn mix_bytes(hasher: &mut DefaultHasher, bytes: &[u8]) {
     hasher.write_usize(bytes.len());
-    if bytes.len() <= 4096 {
+    if bytes.len() <= DIRECT_BYTES {
         hasher.write(bytes);
-        return;
+    } else {
+        hasher.write_u64(fold_bytes(bytes, |_| {}));
     }
-    // Fold large pixel/mask banks in 64-bit words so multi-hundred-MB analyses hash in ~10ms
-    // instead of multi-second SipHash/Debug formatting.
+}
+
+pub(crate) fn fold_bytes(bytes: &[u8], mut visit: impl FnMut(&[u8])) -> u64 {
     const K: u64 = 0x517cc1b727220a95;
     let mut acc = bytes.len() as u64;
-    let mut chunks = bytes.chunks_exact(8);
-    for chunk in &mut chunks {
-        let word = u64::from_le_bytes(chunk.try_into().expect("8-byte chunk"));
-        acc = (acc.rotate_left(5) ^ word).wrapping_mul(K);
-    }
     let mut tail = [0u8; 8];
-    let rem = chunks.remainder();
-    tail[..rem.len()].copy_from_slice(rem);
-    acc = (acc.rotate_left(5) ^ u64::from_le_bytes(tail)).wrapping_mul(K);
-    hasher.write_u64(acc);
+    // Whole-word blocks: only the last can have a remainder. Always fold one padded tail.
+    for block in bytes.chunks(16 * 1024) {
+        visit(block);
+        let mut words = block.chunks_exact(8);
+        for word in &mut words {
+            let word = u64::from_le_bytes(word.try_into().expect("8-byte chunk"));
+            acc = (acc.rotate_left(5) ^ word).wrapping_mul(K);
+        }
+        let rem = words.remainder();
+        tail[..rem.len()].copy_from_slice(rem);
+    }
+    (acc.rotate_left(5) ^ u64::from_le_bytes(tail)).wrapping_mul(K)
 }
 
 fn hash_opt_bytes(hasher: &mut DefaultHasher, bytes: Option<&[u8]>) {
@@ -190,12 +197,19 @@ fn cached_analysis_payload_key(analysis: &PhotoAnalysis) -> Option<String> {
 
 /// Weak ownership prevents in-place Arc mutation and address reuse without retaining pixel banks.
 pub(crate) fn analysis_payload_key_for_handle(analysis: &Arc<PhotoAnalysis>) -> String {
+    analysis_payload_key_with_bank_fold(analysis, None)
+}
+
+pub(crate) fn analysis_payload_key_with_bank_fold(
+    analysis: &Arc<PhotoAnalysis>,
+    bank_fold: Option<u64>,
+) -> String {
     pm_ai::warp::register_analysis_warp_identity(analysis);
     crate::overlays::register_analysis_handle(analysis);
     if let Some(key) = cached_analysis_payload_key(analysis) {
         return key;
     }
-    let key = compute_analysis_payload_key(analysis);
+    let key = payload_key(analysis, bank_fold);
     let owner_key = WeakAnalysisKey::from_arc(analysis);
     let (result, pruned, evicted) = {
         let mut keys = analysis_payload_key_cache()
@@ -219,6 +233,10 @@ pub(crate) fn analysis_payload_key(analysis: &PhotoAnalysis) -> String {
 }
 
 fn compute_analysis_payload_key(analysis: &PhotoAnalysis) -> String {
+    payload_key(analysis, None)
+}
+
+fn payload_key(analysis: &PhotoAnalysis, bank_fold: Option<u64>) -> String {
     #[cfg(test)]
     ANALYSIS_PAYLOAD_WALKS.with(|count| count.set(count.get() + 1));
     let mut hasher = DefaultHasher::new();
@@ -233,7 +251,13 @@ fn compute_analysis_payload_key(analysis: &PhotoAnalysis) -> String {
         hasher.write_i32(slot);
     }
     hash_opt_bytes(&mut hasher, analysis.face_mask_rgba.as_deref());
-    hash_opt_bytes(&mut hasher, analysis.local_tone_bank.as_deref());
+    if let (Some(bank), Some(fold)) = (&analysis.local_tone_bank, bank_fold) {
+        hasher.write_u8(1);
+        hasher.write_usize(bank.len());
+        hasher.write_u64(fold);
+    } else {
+        hash_opt_bytes(&mut hasher, analysis.local_tone_bank.as_deref());
+    }
     hash_opt_bytes(&mut hasher, analysis.hat_mask.as_deref());
     hasher.write_usize(analysis.retouch_patches.len());
     for patch in &analysis.retouch_patches {

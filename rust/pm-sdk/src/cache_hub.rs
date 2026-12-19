@@ -113,6 +113,13 @@ struct GpuBinding {
     coordinator: Arc<crate::runtime::GlobalGpuBudgetCoordinator>,
 }
 
+struct LiveAnalysisDigest {
+    owner: Weak<pm_ai::analyzer::PhotoAnalysis>,
+    digest: [u8; 32],
+    through_bank: sha2::Sha256,
+    bank_fold: Option<u64>,
+}
+
 pub(crate) struct SessionCacheHub {
     cache_root: Option<PathBuf>,
     store: Option<Arc<CacheStore>>,
@@ -127,7 +134,7 @@ pub(crate) struct SessionCacheHub {
     modelset_digests: Mutex<HashMap<(PathBuf, pm_ai::analyzer::AnalysisScope, [u8; 32]), (Vec<Option<FileStamp>>, [u8; 32])>>,
     dcp_digests: Mutex<HashMap<PathBuf, (SourceFileStat, [u8; 32])>>,
     analysis_component_digests: Mutex<HashMap<String, (SourceFileStat, [u8; 32])>>,
-    live_analysis_digest: Mutex<Option<(Weak<pm_ai::analyzer::PhotoAnalysis>, [u8; 32])>>,
+    live_analysis_digest: Mutex<Option<LiveAnalysisDigest>>,
     request_cache_timings: Mutex<RequestCacheTimings>,
     retouch_preprocess: Arc<crate::retouch::model_pool::RetouchPreprocessCache>,
 }
@@ -539,21 +546,32 @@ impl SessionCacheHub {
         &self,
         analysis: &Arc<pm_ai::analyzer::PhotoAnalysis>,
     ) -> [u8; 32] {
-        let version = Arc::downgrade(analysis);
-        if let Some((cached_version, digest)) = self
-            .live_analysis_digest
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .as_ref()
-        {
-            if Weak::ptr_eq(cached_version, &version) {
-                return *digest;
+        self.analysis_digests_cached(analysis, None).0
+    }
+
+    /// `cloned_from` is only supplied for the analyzer's exact Base clone, never a rebuilt plan.
+    pub(crate) fn analysis_digests_cached(
+        &self,
+        analysis: &Arc<pm_ai::analyzer::PhotoAnalysis>,
+        cloned_from: Option<&Arc<pm_ai::analyzer::PhotoAnalysis>>,
+    ) -> ([u8; 32], Option<u64>) {
+        let owner = Arc::downgrade(analysis);
+        let prefix = {
+            let live = self.live_analysis_digest.lock().unwrap_or_else(|p| p.into_inner());
+            if let Some(entry) = live.as_ref() {
+                if entry.owner.ptr_eq(&owner) {
+                    return (entry.digest, entry.bank_fold);
+                }
             }
-        }
-        let digest = compute_analysis_component_digest(analysis);
+            live.as_ref()
+                .filter(|entry| cloned_from.is_some_and(|base| entry.owner.ptr_eq(&Arc::downgrade(base))))
+                .map(|entry| (entry.through_bank.clone(), entry.bank_fold))
+        };
+        let (through_bank, bank_fold) = prefix.unwrap_or_else(|| analysis_prefix(analysis, true));
+        let digest = finish_analysis_digest(analysis, through_bank.clone());
         *self.live_analysis_digest.lock().unwrap_or_else(|p| p.into_inner()) =
-            Some((version, digest));
-        digest
+            Some(LiveAnalysisDigest { owner, digest, through_bank, bank_fold });
+        (digest, bank_fold)
     }
 
     pub(crate) fn record_request_cache_timing(&self, phase: RequestCachePhase, elapsed_ms: f64) {
@@ -1008,6 +1026,13 @@ fn feed_body_field(hasher: &mut sha2::Sha256, field: &pm_ai::body_shaping_v1::Bo
 pub(crate) fn compute_analysis_component_digest(
     analysis: &pm_ai::analyzer::PhotoAnalysis,
 ) -> [u8; 32] {
+    finish_analysis_digest(analysis, analysis_prefix(analysis, false).0)
+}
+
+fn analysis_prefix(
+    analysis: &pm_ai::analyzer::PhotoAnalysis,
+    fold_payload: bool,
+) -> (sha2::Sha256, Option<u64>) {
     use sha2::Digest;
     let mut hasher = sha2::Sha256::new();
     hasher.update(pm_ai::analyzer::MODEL_REVISION.as_bytes());
@@ -1029,7 +1054,24 @@ pub(crate) fn compute_analysis_component_digest(
     }
 
     feed_opt_bytes(&mut hasher, analysis.face_mask_rgba.as_deref());
-    feed_opt_bytes(&mut hasher, analysis.local_tone_bank.as_deref());
+    let bank = analysis.local_tone_bank.as_deref();
+    let fold = if let Some(bytes) = bank.filter(|b| fold_payload && b.len() > crate::snapshot::DIRECT_BYTES) {
+        // Same tag and length as feed_opt_bytes; feed both algorithms while each chunk is hot.
+        hasher.update([1]);
+        hasher.update((bytes.len() as u64).to_le_bytes());
+        Some(crate::snapshot::fold_bytes(bytes, |chunk| hasher.update(chunk)))
+    } else {
+        feed_opt_bytes(&mut hasher, bank);
+        None
+    };
+    (hasher, fold)
+}
+
+fn finish_analysis_digest(
+    analysis: &pm_ai::analyzer::PhotoAnalysis,
+    mut hasher: sha2::Sha256,
+) -> [u8; 32] {
+    use sha2::Digest;
     feed_opt_bytes(&mut hasher, analysis.hat_mask.as_deref());
 
     hasher.update((analysis.retouch_patches.len() as u32).to_le_bytes());

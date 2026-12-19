@@ -167,7 +167,9 @@ impl SharedAnalysisModels {
         decoded: &pm_engine::DecodedImage,
         scope: pm_ai::analyzer::AnalysisScope,
     ) -> Result<(pm_ai::analyzer::PhotoAnalysis, f64, f64)> {
-        self.run_analysis_op(decoded, None, scope)
+        let mut input = pm_ai::analyzer::AnalysisInput::new(decoded);
+        let (analysis, _, ms, unload_ms) = self.run_analysis_op(&mut input, None, scope)?;
+        Ok((analysis, ms, unload_ms))
     }
 
     /// Passerby detection borrows only the person detector, even when pose is absent.
@@ -186,20 +188,13 @@ impl SharedAnalysisModels {
         out.context("required person detector unavailable")
     }
 
-    pub(crate) fn complete_body_shaping(
+    pub(crate) fn run_analysis_op(
         self: Arc<Self>,
-        decoded: &pm_engine::DecodedImage,
-        base: &pm_ai::analyzer::PhotoAnalysis,
-    ) -> Result<(pm_ai::analyzer::PhotoAnalysis, f64, f64)> {
-        self.run_analysis_op(decoded, Some(base), pm_ai::analyzer::AnalysisScope::Full)
-    }
-
-    fn run_analysis_op(
-        self: Arc<Self>,
-        decoded: &pm_engine::DecodedImage,
+        input: &mut pm_ai::analyzer::AnalysisInput<'_>,
         base: Option<&pm_ai::analyzer::PhotoAnalysis>,
         scope: pm_ai::analyzer::AnalysisScope,
-    ) -> Result<(pm_ai::analyzer::PhotoAnalysis, f64, f64)> {
+    ) -> Result<(pm_ai::analyzer::PhotoAnalysis, bool, f64, f64)> {
+        let decoded = input.decoded();
         let _catalog = ModelCatalogSnapshot::capture()?.enter();
         let gpu = self.gpu.clone();
         let mut analyzer = crate::NativePhotoAnalyzer::with_provider(&self.directory, self.clone());
@@ -215,10 +210,7 @@ impl SharedAnalysisModels {
             "budget_device":gpu.device_key().canonical_uuid_or_key(), "width":decoded.width, "height":decoded.height,
         }));
         let started = std::time::Instant::now();
-        let result = match base {
-            Some(base_analysis) => analyzer.complete_body_shaping(decoded, base_analysis),
-            None => analyzer.analyze_with_scope(decoded, scope),
-        };
+        let result = analyzer.run_plan(input, scope, base);
         let analysis_ms = started.elapsed().as_secs_f64() * 1000.0;
         let started = std::time::Instant::now();
         // Keep warmed analysis sessions resident inside `ModelManager` so subsequent photos and
@@ -235,11 +227,11 @@ impl SharedAnalysisModels {
         trace::event("analysis_finish", || json!({"analysis_ms":analysis_ms, "unload_ms":unload_ms,
             "scope":format!("{:?}", scope), "upgrade_from_base": base.is_some(),
             "unloaded":unloaded,"fell_back":self.fell_back(),"error":result.as_ref().err().map(|e|format!("{e:#}")),
-            "face_count":result.as_ref().ok().map(|a|a.context.faces.len()),
-            "slot_faces":result.as_ref().ok().map(|a|a.slot_faces)}));
-        let analysis = result?;
+            "face_count":result.as_ref().ok().map(|(a, _)|a.context.faces.len()),
+            "slot_faces":result.as_ref().ok().map(|(a, _)|a.slot_faces)}));
+        let (analysis, reused_base) = result?;
         self.check()?;
-        Ok((analysis, analysis_ms, unload_ms))
+        Ok((analysis, reused_base, analysis_ms, unload_ms))
     }
 
     fn check(&self) -> Result<()> {

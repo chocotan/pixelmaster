@@ -25,7 +25,7 @@ struct Bank<'a> {
 
 #[derive(Default)]
 struct Ports<'a> {
-    proxy: OnceLock<image::RgbImage>,
+    proxy: OnceLock<&'a image::RgbImage>,
     detected: OnceLock<Vec<Face>>,
     conditions: OnceLock<Vec<Option<BodyConditionPrediction>>>,
     person_boxes: OnceLock<Vec<PersonBox>>,
@@ -43,16 +43,22 @@ struct Ports<'a> {
 }
 
 impl NativePhotoAnalyzer {
-    pub(super) fn run_plan(
+    /// The flag is true only when all fields preceding the body flows are exact Base clones.
+    pub fn run_plan(
         &self,
-        decoded: &pm_engine::DecodedImage,
+        input: &mut AnalysisInput<'_>,
         scope: AnalysisScope,
         base: Option<&PhotoAnalysis>,
-    ) -> Result<PhotoAnalysis> {
+    ) -> Result<(PhotoAnalysis, bool)> {
+        ensure!(base.is_none() || scope == AnalysisScope::Full, "unexpected Base seed");
         let catalog = crate::model_paths::ModelCatalogSnapshot::capture()?;
         catalog.validate_analysis(scope)?;
         let _catalog = catalog.enter();
-        let proxy = analysis_proxy(decoded)?;
+        let decoded = input.decoded;
+        if input.proxy.is_none() {
+            input.proxy = Some(analysis_proxy(decoded)?);
+        }
+        let proxy = input.proxy.as_ref().unwrap();
         let (width, height) = proxy.dimensions();
         let proxy_dims = (width, height);
         let transform = ProxyTransform::new(decoded.width, decoded.height, width, height);
@@ -412,7 +418,7 @@ impl NativePhotoAnalyzer {
             height,
         )?;
         if let Some(base) = upgrade {
-            return Ok(PhotoAnalysis {
+            return Ok((PhotoAnalysis {
                 context: base.context.clone(),
                 source_width: base.source_width,
                 source_height: base.source_height,
@@ -429,7 +435,7 @@ impl NativePhotoAnalyzer {
                 face_smooth_flows: base.face_smooth_flows.clone(),
                 body_slim_flows,
                 body_shaping_materials,
-            });
+            }, true));
         }
 
         let mut faces = ports.faces.into_inner().context("missing merged faces")?;
@@ -452,7 +458,7 @@ impl NativePhotoAnalyzer {
             flow.scale_to_source(transform.scale_x, transform.scale_y);
         }
         let bank = ports.bank.into_inner().context("missing semantic bank")?;
-        Ok(PhotoAnalysis {
+        Ok((PhotoAnalysis {
             context: AIContext {
                 faces,
                 poses: people.poses,
@@ -475,7 +481,7 @@ impl NativePhotoAnalyzer {
             face_smooth_flows,
             body_slim_flows,
             body_shaping_materials,
-        })
+        }, false))
     }
 
     fn cached_node<T: Clone>(

@@ -1,5 +1,5 @@
 use super::blob_adapter::{production_error, shared_materials};
-use super::publication::Publication;
+use super::publication::{PhaseTimings, Publication};
 use super::revision::revision;
 use crate::cache_hub;
 use crate::execution::{
@@ -17,7 +17,7 @@ use crate::{
     Backend, BackgroundCacheHandle, CancellationToken, ModelCatalogSnapshot, OperationStamp,
 };
 use anyhow::{ensure, Result};
-use pm_ai::analyzer::AnalysisScope;
+use pm_ai::analyzer::{AnalysisInput, AnalysisScope};
 use pm_ai::portrait_trace as trace;
 use pm_render_contract::gpu_budget::GpuPriority;
 use std::path::Path;
@@ -107,7 +107,7 @@ impl PreparedAnalysisJob {
         let request_key = self.shared_request(AnalysisScope::Base, &publication).key;
         let subscriber = RequestCancellation::new(self.cancel.clone(), self.stamp_token.clone())
             .subscriber(self.interest.clone(), self.priority);
-        let acquired = self.acquire_base_material(publication, &subscriber);
+        let acquired = self.acquire_base_material(publication, &subscriber, &mut AnalysisInput::new(&self.decoded));
         if let Err(error) = self.check() {
             trace::event("base_cancel", || {
                 serde_json::json!({
@@ -130,8 +130,15 @@ impl PreparedAnalysisJob {
         let from_cache =
             base.disk || matches!(base.access, CacheAccess::Hit | CacheAccess::Shared);
         let result = self.outcome(base.publication, base.analysis, from_cache, base.transient)?;
+        let phases = result.key.as_ref().unwrap().timings;
         trace::event("analysis_ready", || {
             serde_json::json!({
+                "base_ms": phases.base_ms,
+                "base_unload_ms": phases.base_unload_ms,
+                "base_acquire_ms": phases.base_acquire_ms,
+                "digest_ms": phases.digest_ms,
+                "prewarm_ms": phases.prewarm_ms,
+                "payload_key_ms": phases.payload_key_ms,
                 "key": trace::hex(base.request_key.0),
                 "scope": "Base",
                 "access": format!("{:?}", base.access),
@@ -147,7 +154,7 @@ impl PreparedAnalysisJob {
 
     pub(in crate::session::analysis) fn run_full(
         self,
-        publication: Publication,
+        mut publication: Publication,
         started: Instant,
     ) -> Result<PreparedAnalysisOutcome> {
         let key_ms = started.elapsed().as_secs_f64() * 1000.0;
@@ -191,11 +198,13 @@ impl PreparedAnalysisJob {
                     "modelset_sha256": trace::hex(model_id),
                 })
             });
+            let mut cloned_from = None;
             let (analysis, fallback) = if let Some(saved) = cached {
                 base_source = "full_disk";
                 (saved, false)
             } else {
                 production.check_cancelled()?;
+                let mut input = AnalysisInput::new(&self.decoded);
                 let (base_analysis, base_transient) =
                     if let Some(installed) = self.compatible_installed_base(&publication) {
                         base_source = "installed";
@@ -224,7 +233,8 @@ impl PreparedAnalysisJob {
                         // Waiting on Base holds no GPU model lease; shared interest & priority propagate.
                         let base_subscriber =
                             RequestCancellation::from_production(production.clone());
-                        let base = self.acquire_base_material(base_pub, &base_subscriber)?;
+                        let base = self.acquire_base_material(base_pub, &base_subscriber, &mut input)?;
+                        publication.timings = base.publication.timings;
                         if base.transient && !base.produced_here {
                             return Err(MaterialError::ProducerFailed(
                                 "shared analysis used a fallback provider; retry locally".into(),
@@ -274,12 +284,11 @@ impl PreparedAnalysisJob {
                     production,
                     self.node_cache_binding(&publication),
                 );
-                let (upgraded, ms, ums) = provider
+                let (upgraded, reused_base, ms, ums) = provider
                     .clone()
-                    .complete_body_shaping(&self.decoded, &base_analysis)
+                    .run_analysis_op(&mut input, Some(&base_analysis), AnalysisScope::Full)
                     .map_err(|e| production_error(e, production))?;
-                // Drop Base reference before cache retention runs `make_room`.
-                drop(base_analysis);
+                cloned_from = reused_base.then_some(base_analysis);
                 if self
                     .cache_hub
                     .modelset_digest_verified_for_scope(&self.models, AnalysisScope::Full)
@@ -298,7 +307,11 @@ impl PreparedAnalysisJob {
             if fallback || !publication.version.current() {
                 production.prevent_reuse();
             }
-            let content_digest = self.cache_hub.analysis_component_digest_cached(&analysis);
+            let digest_started = Instant::now();
+            let (content_digest, _) = self.cache_hub.analysis_digests_cached(&analysis, cloned_from.as_ref());
+            publication.timings.digest_ms += digest_started.elapsed().as_secs_f64() * 1000.0;
+            // Release Base before cache retention runs make_room.
+            drop(cloned_from);
             Ok(ProducedMaterial {
                 value: AnalysisMaterial {
                     source_id,
@@ -348,6 +361,8 @@ impl PreparedAnalysisJob {
         }
         let from_cache = disk || matches!(access, CacheAccess::Hit | CacheAccess::Shared);
         let outcome = self.outcome(publication, analysis, from_cache, transient)?;
+        let PhaseTimings { base_ms, base_unload_ms, base_acquire_ms, digest_ms, prewarm_ms, payload_key_ms } =
+            outcome.key.as_ref().unwrap().timings;
         let total_ms = started.elapsed().as_secs_f64() * 1000.0;
         trace::event("analysis_ready", || {
             serde_json::json!({
@@ -362,12 +377,19 @@ impl PreparedAnalysisJob {
                 "key_ms": key_ms,
                 "cache_ms": cache_ms,
                 "analysis_ms": analysis_ms,
+                "full_ms": analysis_ms,
+                "base_ms": base_ms,
+                "base_acquire_ms": base_acquire_ms,
+                "base_unload_ms": base_unload_ms,
+                "digest_ms": digest_ms,
+                "prewarm_ms": prewarm_ms,
+                "payload_key_ms": payload_key_ms,
                 "unload_ms": unload_ms,
                 "total_ms": total_ms,
             })
         });
         eprintln!(
-            "[pm-sdk] analysis phases scope=Full key_ms={key_ms:.2} cache_ms={cache_ms:.2} analysis_ms={analysis_ms:.2} unload_ms={unload_ms:.2} total_ms={total_ms:.2} from_cache={from_cache} base_source={base_source}"
+            "[pm-sdk] analysis phases scope=Full key_ms={key_ms:.2} cache_ms={cache_ms:.2} analysis_ms={analysis_ms:.2} unload_ms={unload_ms:.2} total_ms={total_ms:.2} from_cache={from_cache} base_source={base_source} base_ms={base_ms:.2} base_unload_ms={base_unload_ms:.2} base_acquire_ms={base_acquire_ms:.2} full_ms={analysis_ms:.2} digest_ms={digest_ms:.2} prewarm_ms={prewarm_ms:.2} payload_key_ms={payload_key_ms:.2}"
         );
         Ok(outcome)
     }
