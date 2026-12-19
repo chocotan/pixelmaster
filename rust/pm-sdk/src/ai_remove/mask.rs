@@ -8,8 +8,9 @@ use pm_ai::{
     body_parser::{
         LocalToneSemantic, LOCAL_TONE_CHANNELS, LOCAL_TONE_PERSON_SLOTS, LOCAL_TONE_SEMANTICS,
     },
+    depth::DepthMap,
     inpaint::dilate_disk_mask,
-    passerby::combine_passerby_masks,
+    passerby::{combine_passerby_masks, PersonDetection, ScoredPerson},
 };
 
 use super::crop::{paint_polyline_mask, resize_mask_nearest};
@@ -134,7 +135,11 @@ impl AiRemoveRuntime {
             MaskTarget::Object => {
                 if let Some(mask) = &mut self.last_object_mask {
                     for p in mask.pixels_mut() {
-                        p[0] = if p[0] > MASK_BINARY_THRESHOLD { MASK_OFF } else { MASK_ON };
+                        p[0] = if p[0] > MASK_BINARY_THRESHOLD {
+                            MASK_OFF
+                        } else {
+                            MASK_ON
+                        };
                     }
                     self.object_mask_from_sam2 = false;
                 }
@@ -271,8 +276,10 @@ impl AiRemoveRuntime {
                     }
                 }
                 MaskTarget::Passerby => {
-                    let add_mask = ensure_aligned_mask(&mut self.passerby_custom_add, width, height);
-                    let sub_mask = ensure_aligned_mask(&mut self.passerby_custom_sub, width, height);
+                    let add_mask =
+                        ensure_aligned_mask(&mut self.passerby_custom_add, width, height);
+                    let sub_mask =
+                        ensure_aligned_mask(&mut self.passerby_custom_sub, width, height);
                     if add {
                         paint_polyline_mask(add_mask, points, radius_norm, MASK_ON);
                         paint_polyline_mask(sub_mask, points, radius_norm, MASK_OFF);
@@ -283,7 +290,14 @@ impl AiRemoveRuntime {
                 }
             }
         }
-        self.preview_mask_raw(target, width, height, selected_passerby_ids, dilate_px, protect_mask)
+        self.preview_mask_raw(
+            target,
+            width,
+            height,
+            selected_passerby_ids,
+            dilate_px,
+            protect_mask,
+        )
     }
 
     pub(super) fn invert_mask_raw(
@@ -299,7 +313,11 @@ impl AiRemoveRuntime {
             MaskTarget::Object => {
                 if let Some(mask) = &mut self.last_object_mask {
                     for p in mask.pixels_mut() {
-                        p[0] = if p[0] > MASK_BINARY_THRESHOLD { MASK_OFF } else { MASK_ON };
+                        p[0] = if p[0] > MASK_BINARY_THRESHOLD {
+                            MASK_OFF
+                        } else {
+                            MASK_ON
+                        };
                     }
                     self.object_mask_from_sam2 = false;
                 }
@@ -321,7 +339,14 @@ impl AiRemoveRuntime {
                 self.passerby_custom_sub = Some(inv_sub);
             }
         }
-        self.preview_mask_raw(target, width, height, selected_passerby_ids, dilate_px, protect_mask)
+        self.preview_mask_raw(
+            target,
+            width,
+            height,
+            selected_passerby_ids,
+            dilate_px,
+            protect_mask,
+        )
     }
 
     pub(super) fn preview_mask_raw(
@@ -363,6 +388,7 @@ impl AiRemoveRuntime {
         h: u32,
         selected_ids: &[usize],
         semantic_subject_mask: Option<&GrayImage>,
+        erase: &GrayImage,
     ) -> Option<GrayImage> {
         let mut combined_protect = GrayImage::new(w, h);
         let mut has_protect = false;
@@ -393,25 +419,16 @@ impl AiRemoveRuntime {
                 }
             }
         }
-        // Fuse fine hair/shoulder semantic boundaries from `local_tone_bank` strictly inside
-        // protected hero bounding boxes (expanded slightly for flyaway hair), never protecting
-        // selected passersby or explicitly brushed erase zones.
+        // Do not reinstate selected passersby inside a wide subject box.
         if let Some(sem) = semantic_subject_mask {
             if !protected_boxes.is_empty() {
                 let aligned_sem = resize_mask_nearest(sem, w, h);
                 for b in protected_boxes {
-                    let pad_x = ((b[2] - b[0]) * 0.08).clamp(0.01, 0.05);
-                    let pad_y = ((b[3] - b[1]) * 0.08).clamp(0.01, 0.05);
-                    let x0 = (((b[0] - pad_x).clamp(0.0, 1.0)) * w as f32).floor() as u32;
-                    let y0 = (((b[1] - pad_y).clamp(0.0, 1.0)) * h as f32).floor() as u32;
-                    let x1 = (((b[2] + pad_x).clamp(0.0, 1.0)) * w as f32).ceil().min(w as f32) as u32;
-                    let y1 = (((b[3] + pad_y).clamp(0.0, 1.0)) * h as f32).ceil().min(h as f32) as u32;
+                    let [x0, y0, x1, y1] = padded_subject_rect(b, w, h);
                     for y in y0..y1 {
                         for x in x0..x1 {
                             if aligned_sem.get_pixel(x, y)[0] > MASK_BINARY_THRESHOLD
-                                && !aligned_add
-                                    .as_ref()
-                                    .is_some_and(|a| a.get_pixel(x, y)[0] > MASK_BINARY_THRESHOLD)
+                                && erase.get_pixel(x, y)[0] <= MASK_BINARY_THRESHOLD
                             {
                                 combined_protect.put_pixel(x, y, image::Luma([MASK_ON]));
                                 has_protect = true;
@@ -448,6 +465,28 @@ pub(crate) fn build_subject_protect_mask_with_optical(
     mode: SubjectProtectMode,
     outer_edge_optimize: bool,
 ) -> Option<GrayImage> {
+    project_subject_mask(
+        analysis,
+        params,
+        optical,
+        w,
+        h,
+        mode,
+        outer_edge_optimize,
+        false,
+    )
+}
+
+pub(crate) fn project_subject_mask(
+    analysis: Option<&PhotoAnalysis>,
+    params: Option<&pm_engine::AdjustParams>,
+    optical: Option<std::sync::Arc<pm_render_contract::OpticalCorrectionLut>>,
+    w: u32,
+    h: u32,
+    mode: SubjectProtectMode,
+    outer_edge_optimize: bool,
+    mark_primary: bool,
+) -> Option<GrayImage> {
     if mode == SubjectProtectMode::None {
         return None;
     }
@@ -475,7 +514,13 @@ pub(crate) fn build_subject_protect_mask_with_optical(
                 }
             }
             if max_v > SUBJECT_SEMANTIC_THRESHOLD {
-                small.put_pixel(x, y, image::Luma([MASK_ON]));
+                // Keep the primary silhouette separable when neighboring slots touch it.
+                let value = if mark_primary && bank[base + whole_ch] <= SUBJECT_SEMANTIC_THRESHOLD {
+                    128
+                } else {
+                    MASK_ON
+                };
+                small.put_pixel(x, y, image::Luma([value]));
                 any = true;
             }
         }
@@ -503,7 +548,7 @@ pub(crate) fn build_subject_protect_mask_with_optical(
                 let sx = ((su * pw_f).floor() as u32).min(pw - 1);
                 let sy = ((sv * ph_f).floor() as u32).min(ph - 1);
                 if small.get_pixel(sx, sy)[0] > MASK_BINARY_THRESHOLD {
-                    projected.put_pixel(x, y, image::Luma([MASK_ON]));
+                    projected.put_pixel(x, y, *small.get_pixel(sx, sy));
                     any_proj = true;
                 }
             }
@@ -520,7 +565,8 @@ pub(crate) fn build_subject_protect_mask_with_optical(
         // Expand silhouette gently to protect held/adjacent props connected to the main subject
         let related_r = ((w.min(h) as f32) * SUBJECT_RELATED_DILATE_FRAC)
             .round()
-            .clamp(SUBJECT_RELATED_DILATE_MIN, SUBJECT_RELATED_DILATE_MAX) as u32;
+            .clamp(SUBJECT_RELATED_DILATE_MIN, SUBJECT_RELATED_DILATE_MAX)
+            as u32;
         mask = dilate_disk_mask(&mask, related_r);
     } else if outer_edge_optimize {
         // Guard hair & shoulder edges against erase dilation bleed
@@ -532,76 +578,305 @@ pub(crate) fn build_subject_protect_mask_with_optical(
     Some(mask)
 }
 
-/// Supplement pose/face detections with missed distant or back-facing people discovered from
-/// disconnected `WholePerson` semantic components in `local_tone_bank` (model-agnostic).
-pub(crate) fn supplement_detections_from_semantic_mask(
-    detections: &mut Vec<pm_ai::passerby::PersonDetection>,
-    semantic_mask: &GrayImage,
-    max_total: usize,
+fn padded_subject_rect([l, t, r, b]: [f32; 4], w: u32, h: u32) -> [u32; 4] {
+    let dx = ((r - l) * 0.08).clamp(0.01, 0.05);
+    let dy = ((b - t) * 0.08).clamp(0.01, 0.05);
+    [
+        ((l - dx).max(0.0) * w as f32).floor() as u32,
+        ((t - dy).max(0.0) * h as f32).floor() as u32,
+        ((r + dx).min(1.0) * w as f32).ceil() as u32,
+        ((b + dy).min(1.0) * h as f32).ceil() as u32,
+    ]
+}
+
+/// Add near, calibrated foreground missed by SAM, excluding same-plane neighbors.
+pub(super) fn fuse_subject_semantics(
+    mask: &mut GrayImage,
+    semantic: &GrayImage,
+    subject: &ScoredPerson,
+    depth: Option<&DepthMap>,
+    people: &[ScoredPerson],
+    primary: bool,
 ) {
-    if detections.len() >= max_total {
+    let (w, h) = mask.dimensions();
+    if semantic.width() == 0 || semantic.height() == 0 {
         return;
     }
+    let [x0, y0, x1, y1] = padded_subject_rect(subject.bbox_norm, w, h);
+    // Guard the actual primary slot, including thin sleeves and ears, before depth sampling.
+    // At a silhouette edge the depth predictor often samples the distant background.
+    if primary {
+        let mut slot = resize_mask_nearest(semantic, w, h);
+        for px in slot.as_mut() {
+            *px = if *px == MASK_ON { MASK_ON } else { MASK_OFF };
+        }
+        let radius = ((w.min(h) as f32 * OUTER_EDGE_DILATE_FRAC).round() as u32).clamp(3, 8);
+        let guard = dilate_disk_mask(&slot, radius);
+        for y in y0..y1 {
+            for x in x0..x1 {
+                if guard.get_pixel(x, y)[0] > MASK_BINARY_THRESHOLD {
+                    mask.put_pixel(x, y, image::Luma([MASK_ON]));
+                }
+            }
+        }
+    }
+    let near = depth.map_or(0.0, |map| map.median_in_box(subject.bbox_norm));
+    let conflicts: Vec<_> = people
+        .iter()
+        .filter(|p| {
+            p.is_passerby && (depth.is_none() || p.depth_score >= 0.8 * subject.depth_score)
+        })
+        .map(|p| p.bbox_norm)
+        .collect();
+    for y in y0..y1 {
+        let v = (y as f32 + 0.5) / h as f32;
+        let sy = (v * semantic.height() as f32) as u32;
+        for x in x0..x1 {
+            if mask.get_pixel(x, y)[0] > MASK_BINARY_THRESHOLD {
+                continue;
+            }
+            let u = (x as f32 + 0.5) / w as f32;
+            let sx = (u * semantic.width() as f32) as u32;
+            if semantic.get_pixel(sx, sy)[0] <= MASK_BINARY_THRESHOLD
+                || conflicts
+                    .iter()
+                    .any(|&[l, t, r, b]| u >= l && u <= r && v >= t && v <= b)
+            {
+                continue;
+            }
+            if let Some(map) = depth {
+                let dx = (u * map.width as f32) as usize;
+                let dy = (v * map.height as f32) as usize;
+                if map.values[dy * map.width as usize + dx] < 0.65 * near {
+                    continue;
+                }
+            }
+            mask.put_pixel(x, y, image::Luma([MASK_ON]));
+        }
+    }
+}
+
+pub(super) fn covers_face([l, t, r, b]: [f32; 4], [x, y, u, v]: [f32; 4]) -> bool {
+    (l..=r).contains(&((x + u) * 0.5)) && (t..=b).contains(&((y + v) * 0.5))
+}
+
+fn box_area([l, t, r, b]: [f32; 4]) -> f32 {
+    (r - l).max(0.0) * (b - t).max(0.0)
+}
+
+/// Occlusion can put the skirt's depth in a distant person's torso crop. Require
+/// the same unique face, head alignment and matching head depth before using a consensus.
+fn consolidate_head_queries(
+    detections: &mut Vec<PersonDetection>,
+    faces: &[([f32; 4], f32)],
+    depth: &DepthMap,
+) {
+    for &(face, _) in faces {
+        let height = face[3] - face[1];
+        let mut group: Vec<_> = detections
+            .iter()
+            .enumerate()
+            .filter_map(|(i, p)| {
+                let b = p.bbox_norm;
+                (covers_face(b, face)
+                    && faces.iter().filter(|f| covers_face(b, f.0)).count() == 1
+                    && (b[1] - face[1]).abs() < height
+                    && b[2] - b[0] < 4.0 * (face[2] - face[0]))
+                    .then_some(i)
+            })
+            .collect();
+        if group.len() < 3 {
+            continue;
+        }
+        group.sort_by(|&a, &b| {
+            box_area(detections[a].bbox_norm).total_cmp(&box_area(detections[b].bbox_norm))
+        });
+        // Ordinary same-depth queries keep the strongest detection, including partial people.
+        let front = depth.median_in_box(detections[group[0]].bbox_norm);
+        let back = depth.median_in_box(detections[*group.last().unwrap()].bbox_norm);
+        if (front - back).abs() < 0.18 {
+            continue;
+        }
+        let winner = group[group.len() / 2];
+        let mid = detections[winner].bbox_norm;
+        let head_depth =
+            |[l, t, r, b]: [f32; 4]| depth.median_in_box([l, t, r, b.min(face[3] + height)]);
+        let near = head_depth(mid);
+        group.retain(|&i| {
+            let b = detections[i].bbox_norm;
+            i != winner
+                && box_containment(b, mid).max(box_containment(mid, b)) >= 0.82
+                && (head_depth(b) - near).abs() < 0.18
+                && ((b[0] + b[2]) - (mid[0] + mid[2])).abs() < 0.4 * (mid[2] - mid[0])
+        });
+        if group.len() >= 2 {
+            group.sort_unstable();
+            for &index in group.iter().rev() {
+                detections.remove(index);
+            }
+        }
+    }
+}
+
+/// Resolve duplicate queries before they can become negative prompts on their owner.
+pub(super) fn remove_nested_detections(
+    detections: &mut Vec<PersonDetection>,
+    faces: &[([f32; 4], f32)],
+    depth: Option<&DepthMap>,
+) {
+    if let Some(map) = depth {
+        consolidate_head_queries(detections, faces, map);
+    }
+    detections.sort_by(|a, b| b.confidence.total_cmp(&a.confidence));
+    // A weaker full-body query can identify limb fragments outside the winning torso.
+    let mut evidence = Vec::with_capacity(detections.len());
+    detections.retain(|candidate| {
+        let bbox = candidate.bbox_norm;
+        let near = depth.map(|map| map.median_in_box(bbox));
+        evidence.push((bbox, near));
+        for &(other, other_depth) in &evidence[..evidence.len() - 1] {
+            let (inner, outer) = if box_area(bbox) <= box_area(other) {
+                (bbox, other)
+            } else {
+                (other, bbox)
+            };
+            if box_containment(inner, outer) < 0.82 {
+                continue;
+            }
+            let ratio = box_area(inner) / box_area(outer);
+            if let (Some(a), Some(b)) = (other_depth, near) {
+                if (a - b).abs() >= 0.18 {
+                    continue;
+                }
+            } else if ratio < 0.18 && box_iou(inner, outer) < 0.48 {
+                continue;
+            }
+            let mut links = faces.iter().filter(|f| covers_face(inner, f.0));
+            let shared_face = links.next().is_some_and(|f| covers_face(outer, f.0))
+                && faces.iter().filter(|f| covers_face(outer, f.0)).count() == 1;
+            // Two confident, offset queries can describe different people behind one another.
+            let offset = ((inner[0] + inner[2]) - (outer[0] + outer[2])).abs() * 0.5;
+            if candidate.confidence >= 0.5
+                && (ratio < 0.48 || (!shared_face && offset > 0.15 * (outer[2] - outer[0])))
+            {
+                continue;
+            }
+            if shared_face && bbox == outer && offset > 0.25 * (outer[2] - outer[0]) {
+                continue;
+            }
+            if !shared_face {
+                if faces.iter().any(|f| covers_face(inner, f.0)) {
+                    continue;
+                }
+                if bbox == outer && (ratio < 0.35 || faces.iter().any(|f| covers_face(outer, f.0)))
+                {
+                    continue;
+                }
+                if let (Some(a), Some(b)) = (other_depth, near) {
+                    if ratio < 0.18 && a.min(b) < 0.55 * a.max(b) && b < a {
+                        continue;
+                    }
+                }
+            }
+            return false;
+        }
+        true
+    });
+}
+
+/// Apply the same connected-component ownership and split-sleeve rules as analysis.
+pub(crate) fn supplement_detections_from_semantic_mask(
+    detections: &mut Vec<PersonDetection>,
+    semantic_mask: &GrayImage,
+    faces: &[([f32; 4], f32)],
+    max_total: usize,
+) {
+    use pm_ai::{
+        body_parser::foreground,
+        person_detector::{DetectionSource, PersonBox},
+    };
     let (w, h) = semantic_mask.dimensions();
     if w < 16 || h < 16 {
         return;
     }
-    let scale = (256.0 / w.max(h) as f32).min(1.0);
-    let gw = ((w as f32 * scale).round() as usize).max(1);
-    let gh = ((h as f32 * scale).round() as usize).max(1);
-    let small = resize_mask_nearest(semantic_mask, gw as u32, gh as u32);
-    let mut visited = vec![false; gw * gh];
-    let mut queue = std::collections::VecDeque::new();
-    let total_px = (gw * gh) as f32;
-    for sy in 0..gh {
-        for sx in 0..gw {
-            let si = sy * gw + sx;
-            if visited[si] || small.get_pixel(sx as u32, sy as u32)[0] <= MASK_BINARY_THRESHOLD {
-                continue;
-            }
-            visited[si] = true;
-            queue.push_back((sx, sy));
-            let (mut x0, mut y0, mut x1, mut y1) = (sx, sy, sx, sy);
-            let mut area = 0usize;
-            while let Some((cx, cy)) = queue.pop_front() {
-                area += 1;
-                x0 = x0.min(cx);
-                y0 = y0.min(cy);
-                x1 = x1.max(cx);
-                y1 = y1.max(cy);
-                for (dx, dy) in [(-1isize, 0), (1, 0), (0, -1), (0, 1)] {
-                    let nx = cx as isize + dx;
-                    let ny = cy as isize + dy;
-                    if nx >= 0 && ny >= 0 && (nx as usize) < gw && (ny as usize) < gh {
-                        let ni = ny as usize * gw + nx as usize;
-                        if !visited[ni]
-                            && small.get_pixel(nx as u32, ny as u32)[0] > MASK_BINARY_THRESHOLD
-                        {
-                            visited[ni] = true;
-                            queue.push_back((nx as usize, ny as usize));
-                        }
-                    }
-                }
-            }
-            let frac = area as f32 / total_px;
-            if !(0.0012..=0.45).contains(&frac) {
-                continue;
-            }
-            let cand = [
-                x0 as f32 / gw as f32,
-                y0 as f32 / gh as f32,
-                (x1 + 1) as f32 / gw as f32,
-                (y1 + 1) as f32 / gh as f32,
-            ];
-            let overlaps_existing = detections.iter().any(|d| box_iou(d.bbox_norm, cand) >= 0.15);
-            if !overlaps_existing && detections.len() < max_total {
-                detections.push(pm_ai::passerby::PersonDetection {
-                    bbox_norm: cand,
-                    confidence: 0.50,
-                    has_face: false,
-                });
+    let scale = (512.0 / w.max(h) as f32).min(1.0);
+    let small = resize_mask_nearest(
+        semantic_mask,
+        (w as f32 * scale).round().max(1.0) as u32,
+        (h as f32 * scale).round().max(1.0) as u32,
+    );
+    // Low-confidence horizontal foreground strips (tables, screens) without Person support.
+    detections.retain(|p| {
+        let [l, t, r, b] = p.bbox_norm;
+        if p.has_face || p.confidence >= 0.3 || (r - l) * (w as f32) < 2.5 * (b - t) * h as f32 {
+            return true;
+        }
+        let hits = (0..12)
+            .filter(|i| {
+                let x = ((l + (r - l) * (*i as f32 + 0.5) / 12.0) * small.width() as f32) as u32;
+                let y = ((t + b) * 0.5 * small.height() as f32) as u32;
+                small.get_pixel(x.min(small.width() - 1), y.min(small.height() - 1))[0]
+                    > MASK_BINARY_THRESHOLD
+            })
+            .count();
+        hits >= 3
+    });
+    let bodies: Vec<_> = detections
+        .iter()
+        .map(|d| PersonBox {
+            bbox: d.bbox_norm,
+            score: d.confidence,
+            source: DetectionSource::Detector,
+        })
+        .collect();
+    let face_boxes: Vec<_> = faces.iter().map(|f| f.0).collect();
+    if small.as_raw().contains(&128) {
+        let mut primary = small.clone();
+        for px in primary.as_mut() {
+            if *px != MASK_ON {
+                *px = 0;
             }
         }
+        for region in foreground::regions(&primary, 1.0, 1.0) {
+            let owners = region.owners(&bodies);
+            if let Some(garment) = region.garment_bbox(&bodies, &owners, &face_boxes) {
+                detections[owners[0]].bbox_norm = garment;
+            }
+        }
+    }
+    for region in foreground::regions(&small, 1.0, 1.0) {
+        let owners = region.owners(&bodies);
+        if let Some(&i) = owners.first() {
+            if let Some(garment) = region.garment_bbox(&bodies, &owners, &face_boxes) {
+                detections[i].bbox_norm = garment;
+            }
+        } else if region.fraction <= 0.45
+            && detections.len() < max_total
+            && detections.iter().all(|d| {
+                box_iou(d.bbox_norm, region.bbox) < 0.15
+                    && box_containment(region.bbox, d.bbox_norm) < 0.82
+            })
+        {
+            detections.push(PersonDetection {
+                bbox_norm: region.bbox,
+                confidence: 0.50,
+                has_face: false,
+            });
+        }
+    }
+}
+
+fn box_containment(inner: [f32; 4], outer: [f32; 4]) -> f32 {
+    let ix0 = inner[0].max(outer[0]);
+    let iy0 = inner[1].max(outer[1]);
+    let ix1 = inner[2].min(outer[2]);
+    let iy1 = inner[3].min(outer[3]);
+    let inter = (ix1 - ix0).max(0.0) * (iy1 - iy0).max(0.0);
+    let inner_area = box_area(inner);
+    if inner_area <= 1e-6 {
+        0.0
+    } else {
+        inter / inner_area
     }
 }
 
@@ -614,7 +889,5 @@ fn box_iou(a: [f32; 4], b: [f32; 4]) -> f32 {
     if inter <= 0.0 {
         return 0.0;
     }
-    let area_a = (a[2] - a[0]).max(0.0) * (a[3] - a[1]).max(0.0);
-    let area_b = (b[2] - b[0]).max(0.0) * (b[3] - b[1]).max(0.0);
-    inter / (area_a + area_b - inter).max(1e-6)
+    inter / (box_area(a) + box_area(b) - inter).max(1e-6)
 }

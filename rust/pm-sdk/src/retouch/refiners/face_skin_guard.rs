@@ -315,26 +315,31 @@ fn compute_paint_guard_grid(
         let hue = hue_arr[i];
         let hc = (hue0 - hue).max(0.0);
         let ps = pink_shift[i];
-        pink_cand[i] = smoothstep(11.0, 17.5, ps)
+        let mut pc = smoothstep(11.0, 17.5, ps)
             * smoothstep(33.5, 25.5, hue)
             * smoothstep(7.0, 14.0, hc);
-        pink_gate[i] = smoothstep(3.0, 8.0, ps)
+        let mut pg = smoothstep(3.0, 8.0, ps)
             * smoothstep(42.0, 34.0, hue)
             * smoothstep(5.0, 11.0, hc);
         let mut vc = smoothstep(20.0, 30.0, d_ab[i]);
         let mut vg = smoothstep(10.0, 18.0, d_ab[i]);
         if include_specular_dark {
-            // Directional warm golden/tungsten lighting raises both L* and C* on the lit
-            // cheek while staying inside the natural warm-skin hue band [24°, 62°].
-            // Suppress false vivid_seed firing on bright sunlit skin while preserving
-            // pink blush (`pink_seed`), alien hues (`nsh_seed`), crimson paint (<24°),
-            // and darker chromatic pigment (`dark_colored`).
-            let warm_skin_hue = smoothstep(22.0, 28.0, hue) * smoothstep(64.0, 58.0, hue);
-            let lit_skin = smoothstep(4.0, 12.0, l_arr[i] - l0);
-            let warm_lit_keep = 1.0 - warm_skin_hue * lit_skin;
+            // Directional warm golden/tungsten lighting or bright specular shine on sunlit/blushed
+            // cheeks raises L* well above base skin (`L > L0 + 3.0`). Softly attenuate both
+            // `pink_cand` and warm-skin `vivid_cand` on bright specular skin so genuine white
+            // specular glare can be gently removed, while keeping non-specular heavy pink blush
+            // (`L <= L0 + 3.0`), alien hues (`nsh_seed`), crimson/gold paint, and darker chromatic
+            // pigment (`dark_colored`) 100% protected.
+            let spec_lit = smoothstep(3.0, 11.0, l_arr[i] - l0);
+            pc *= 1.0 - spec_lit;
+            pg *= 1.0 - 0.75 * spec_lit;
+            let warm_skin_hue = smoothstep(20.0, 26.0, hue) * smoothstep(66.0, 58.0, hue);
+            let warm_lit_keep = 1.0 - warm_skin_hue * spec_lit;
             vc *= warm_lit_keep;
-            vg *= 0.25 + 0.75 * warm_lit_keep;
+            vg *= 0.20 + 0.80 * warm_lit_keep;
         }
+        pink_cand[i] = pc;
+        pink_gate[i] = pg;
         vivid_cand[i] = vc;
         vivid_gate[i] = vg;
     }
@@ -416,9 +421,15 @@ fn compute_paint_guard_grid(
         return None;
     }
     // Gentle 1px boundary halo + soft feather so crisp paint fringes stay seamlessly intact.
+    // For de-oil (`include_specular_dark`), use a wider soft feather radius to eliminate sharp
+    // cutout cliffs across warm-lit skin transitions while leaving blemish/paint guards untouched.
     let halo_r = (0.005 * min_g).round().max(1.0) as usize;
     let dilated = morph_sep_2d(&raw, gw, gh, halo_r, false);
-    let soft_r = (0.005 * min_g).round().max(1.0) as usize;
+    let soft_r = if include_specular_dark {
+        (0.025 * min_g).round().max(4.0) as usize
+    } else {
+        (0.005 * min_g).round().max(1.0) as usize
+    };
     let mut guard = smooth_blur_2d(&dilated, gw, gh, soft_r);
     for i in 0..n {
         guard[i] = (guard[i] * w_skin[i]).clamp(0.0, 1.0);

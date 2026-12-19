@@ -163,7 +163,7 @@ pub(super) fn refine(ctx: &RefineCtx<'_>, delta_512: &mut [f32]) -> Option<Vec<f
         if skin_ref_w[i] > 0.5 && yy_safety[i] > 0.25 {
             let p = i * 3;
             let y = luma(cur_rgb[p], cur_rgb[p + 1], cur_rgb[p + 2]);
-            if y > 0.14 && y < 0.88 {
+            if y > 0.04 && y < 0.88 {
                 neck_sum += y;
                 neck_cnt += 1;
             }
@@ -178,9 +178,8 @@ pub(super) fn refine(ctx: &RefineCtx<'_>, delta_512: &mut [f32]) -> Option<Vec<f
     for i in 0..n {
         let p = i * 3;
         let px_y = luma(cur_rgb[p], cur_rgb[p + 1], cur_rgb[p + 2]);
-        let headroom = smoothstep(0.14, 0.46, px_y)
-            * (0.55 + 0.45 * smoothstep(neck_ref_y * 0.70, neck_ref_y * 1.05, px_y));
-        let v = (blurred[i] * yy_safety[i] * headroom).clamp(0.0, 1.0);
+        let rel_balance = 0.65 + 0.35 * smoothstep(neck_ref_y * 0.60, neck_ref_y * 1.00, px_y);
+        let v = (blurred[i] * yy_safety[i] * rel_balance).clamp(0.0, 1.0);
         blurred[i] = if v < 1e-4 { 0.0 } else { v };
     }
     Some(blurred)

@@ -564,7 +564,7 @@ const STAGE_SPEC_LIST: &[StageSpec] = &[
         .native_hd_roi()
         .with_gpu_fallback()
         .with_warp_footprint(FOOTPRINT_EYE),
-    roi_stage(S::BodySkinUnify, P::BodySkinUnify, D::BODY_SKIN, 512, 1.00, true, true)
+    roi_stage(S::BodySkinUnify, P::BodySkinUnify, D::BODY_SKIN, 512, 1.00, false, true)
         .with_gpu_fallback(),
     roi_stage(S::FootVeins, P::FootVeins, D::BODY_SKIN, 512, 1.00, true, true),
     roi_stage(S::StretchMarks, P::StretchMarks, D::BODY_SKIN, 512, 1.00, true, true),

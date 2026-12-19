@@ -132,6 +132,15 @@ pub trait RenderBackend: RawDenoiseBackend {
     ) -> Result<()> {
         unsupported("selected face masks")
     }
+    fn set_face_hlf_data(
+        &self,
+        _width: u32,
+        _height: u32,
+        _rgba: &[u8],
+        _regions: &[pm_render_contract::semantics::FaceHlfRegion],
+    ) -> Result<()> {
+        Ok(())
+    }
     fn set_local_mask_bank(
         &self,
         _width: u32,

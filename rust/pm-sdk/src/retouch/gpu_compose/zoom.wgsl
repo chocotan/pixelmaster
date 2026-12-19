@@ -60,8 +60,10 @@ fn sample_rgb(start: u32, i: vec4u, t: vec2f) -> vec3f {
                     float_rgb(start, i.z), float_rgb(start, i.w), t);
 }
 
-fn detail(pos: Position, plane: u32) -> vec3f {
+fn detail(pos: Position, plane: u32) -> vec4f {
     var hf = vec3f(0.0);
+    var glint_gain = 0.0;
+    let disp_scale = vec2f(view.canvas) / vec2f(view.size);
     for (var n = 0u; n < view.roi_count; n++) {
         let h = 3u * plane + n * 8u;
         let corner = vec2u(data[h], data[h + 1u]);
@@ -71,7 +73,15 @@ fn detail(pos: Position, plane: u32) -> vec3f {
         if any(center < vec2f(0.0)) || any(center > vec2f(extent)) {
             continue;
         }
-        let edge = data[h + 4u];
+        let edge_flags = data[h + 4u];
+        let edge = edge_flags & 0xffffu;
+        let has_super_res = (edge_flags & 0x10000u) != 0u;
+        let is_qyg_glint = (edge_flags & 0x20000u) != 0u;
+        let disp_extent = vec2f(extent) * disp_scale;
+        let need_glint = is_qyg_glint && max(disp_extent.x, disp_extent.y) > f32(edge);
+        if !has_super_res && !need_glint {
+            continue;
+        }
         let degree = bitcast<f32>(data[h + 5u]);
         let divisor = bitcast<f32>(data[h + 6u]);
         let start = data[h + 7u];
@@ -85,12 +95,22 @@ fn detail(pos: Position, plane: u32) -> vec3f {
         let mask = bitcast<vec4f>(vec4u(data[m.x], data[m.y], data[m.z], data[m.w]));
         let rows = mask.xz * (1.0 - t.x) + mask.yw * t.x;
         let alpha = clamp((rows.x * (1.0 - t.y) + rows.y * t.y) / divisor, 0.0, 1.0);
-        let fine = sample_rgb(start, i, t) * (alpha * degree * 255.0);
-        // The zero-padded masked patch has the same fractional coordinates as the canonical image.
-        let padded = taps(local + vec2i(1), extent + vec2u(2u));
-        hf += fine - sample_rgb(padded_start, padded, pos.weight);
+        let fine_unscaled = sample_rgb(start, i, t) * (alpha * 255.0);
+        if has_super_res {
+            // The zero-padded masked patch has the same fractional coordinates as the canonical image.
+            let padded = taps(local + vec2i(1), extent + vec2u(2u));
+            hf += fine_unscaled * degree - sample_rgb(padded_start, padded, pos.weight);
+        }
+        if need_glint {
+            let delta_y = dot(fine_unscaled, vec3f(0.299, 0.587, 0.114));
+            if delta_y < -2.0 {
+                let s = clamp((-delta_y - 2.0) / 16.0, 0.0, 1.0);
+                let act = s * s * (3.0 - 2.0 * s);
+                glint_gain = max(glint_gain, 0.45 * act * degree);
+            }
+        }
     }
-    return hf;
+    return vec4f(hf, glint_gain);
 }
 
 @compute @workgroup_size(8, 8)
@@ -107,15 +127,24 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
     let d = rgb(i.w);
     var delta = bilinear(rgb(i.x + plane) - a, rgb(i.y + plane) - b,
                          rgb(i.z + plane) - c, rgb(i.w + plane) - d, pos.weight);
-    let hf = detail(pos, plane);
-    if any(hf != vec3f(0.0)) {
+    let det = detail(pos, plane);
+    let hf = det.xyz;
+    let glint_gain = det.w;
+    let has_hf = any(hf != vec3f(0.0));
+    var reference = vec3f(0.0);
+    if has_hf || glint_gain > 0.0 {
+        reference = bilinear(a, b, c, d, pos.weight);
+    }
+    if has_hf {
         let j = i + vec4u(2u * plane);
-        let reference = bilinear(a, b, c, d, pos.weight);
         let base = bilinear(rgb(j.x), rgb(j.y), rgb(j.z), rgb(j.w), pos.weight);
         delta += hf * clamp((reference + 12.0) / (base + 12.0), vec3f(0.5), vec3f(2.5));
     }
     let source = textureLoad(src, vec2i(id.xy), 0);
     let original = round(source.rgb * 255.0);
+    if glint_gain > 0.0 {
+        delta -= max(original - reference, vec3f(0.0)) * glint_gain;
+    }
     if view.flyaway_scale > 0.0 {
         let weights = vec4f(vec4u(data[i.x], data[i.y], data[i.z], data[i.w]) >> vec4u(24u)) * view.flyaway_scale;
         delta += bilinear((a - original) * weights.x, (b - original) * weights.y,

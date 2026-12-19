@@ -1,5 +1,6 @@
 //! Resident correction for source-rendered zoom crops. Shrinking stays on the area sampler.
 use super::{prepare_hd_rois, FlyawayGuide, Frame, HighResRoiDetail};
+use crate::retouch::registry::StageId;
 use wgpu::util::DeviceExt;
 
 const PARAM_BYTES: usize = 48;
@@ -58,10 +59,12 @@ impl ZoomProjector {
         let mut count = 0;
         for detail in hd {
             let batch = detail.batch;
+            let is_qyg = detail.stage_id == StageId::Qyg;
             for (entry, &[l, t, r, b]) in batch.deltas.iter().zip(&batch.full_roi_rects) {
                 let w = r.saturating_sub(l) as usize;
                 let h = b.saturating_sub(t) as usize;
-                if w == 0 || h == 0 || entry.edge <= w.max(h) {
+                let has_super_res = entry.edge > w.max(h);
+                if w == 0 || h == 0 || (!has_super_res && !is_qyg) {
                     continue;
                 }
                 if entry.edge > 1024 || r > size[0] || b > size[1] {
@@ -74,7 +77,8 @@ impl ZoomProjector {
                 if count == 0 {
                     bytes = bytes.checked_add(plane)?; // L1 gain is only needed with HD.
                 }
-                bytes = bytes.checked_add(ROI_BYTES + pixels * 16 + (w + 2) * (h + 2) * 12)?;
+                let padded_bytes = if has_super_res { (w + 2) * (h + 2) * 12 } else { 0 };
+                bytes = bytes.checked_add(ROI_BYTES + pixels * 16 + padded_bytes)?;
                 if bytes > budget {
                     return None;
                 }
@@ -112,12 +116,15 @@ impl ZoomProjector {
         for (i, roi) in rois.into_iter().enumerate() {
             let [l, t, r, b] = roi.rect;
             let divisor = if roi.mask_div_080 { 0.8f32 } else { 1.0 };
+            let edge_flags = (roi.edge as u32)
+                | (u32::from(roi.has_super_res) << 16)
+                | (u32::from(roi.is_qyg_glint) << 17);
             let words = [
                 l,
                 t,
                 r,
                 b,
-                roi.edge as u32,
+                edge_flags,
                 roi.degree.to_bits(),
                 divisor.to_bits(),
                 (packed.len() / 4) as u32,

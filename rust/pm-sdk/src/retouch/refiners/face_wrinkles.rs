@@ -4,6 +4,7 @@ use crate::retouch::guards::anatomy::BOTH_BROW_LANDMARKS;
 use crate::retouch::guards::{
     apply_semantic_diff_gate, face_landmarks_in_roi, HeadFrame, HeadRollBelt,
 };
+use pm_ai::anatomy::lm106;
 
 /// Suppress hair strand overlap (`SEM_HAIR = 5`) inside facial wrinkle zones so
 /// bangs/wisps over forehead, temples, or cheeks are never blurred by facial wrinkle removal.
@@ -52,9 +53,232 @@ fn build_head_side_mask(frame: &HeadFrame, edge: usize) -> Vec<f32> {
     side
 }
 
+/// Smooth curved anatomical protection shield for the nose bridge (`lm[72, 74]`),
+/// nose tip (`lm[86]`), columella/subnasale (`lm[80]`), bilateral nostril openings
+/// (`lm[78, 79]` / `lm[84, 85]`), and central philtrum (`lm[80]` -> `lm[71]`).
+///
+/// Stays strictly inward of the outer alar wings (`lm[77]` / `lm[83]`) with a wide
+/// `>= 0.14 * inter_eye` cubic feather so the upper nasolabial crease origin directly
+/// outside the alar groove is preserved at `>= 0.85..1.0` without sharp vertical walls.
+struct NasolabialNoseShield {
+    ie: f32,
+    u_rad: f32,
+    v_rad: f32,
+    u_lo: f32,
+    v_lo: f32,
+    u_tip: f32,
+    v_tip: f32,
+    u_sub: f32,
+    v_sub: f32,
+    v_sub_bot: f32,
+    u_wl: f32,
+    u_wr: f32,
+    nl: NostrilShield,
+    nr: NostrilShield,
+    u_ul: f32,
+    v_ph_bot: f32,
+    u_ml: f32,
+    u_mr: f32,
+}
+
+struct NostrilShield {
+    uc: f32,
+    vc: f32,
+    out_rx: f32,
+    in_rx: f32,
+    ry: f32,
+    is_left: bool,
+}
+
+impl NostrilShield {
+    #[inline]
+    fn new(
+        u_outer: f32,
+        v_outer: f32,
+        u_inner: f32,
+        v_inner: f32,
+        u_wing: f32,
+        ie: f32,
+        is_left: bool,
+    ) -> Self {
+        let uc = 0.35 * u_outer + 0.65 * u_inner;
+        let vc = 0.45 * v_outer + 0.55 * v_inner;
+        let dist_wing = if is_left { uc - u_wing } else { u_wing - uc };
+        Self {
+            uc,
+            vc,
+            out_rx: (dist_wing * 0.98).max(ie * 0.14).max(1.0),
+            in_rx: (ie * 0.16).max(1.0),
+            ry: (ie * 0.165).max(1.0),
+            is_left,
+        }
+    }
+
+    #[inline]
+    fn protection_at(&self, u: f32, v: f32, ie: f32) -> f32 {
+        let du = u - self.uc;
+        let dv = v - self.vc;
+        let is_outward = if self.is_left { du < 0.0 } else { du > 0.0 };
+        let rx = if is_outward { self.out_rx } else { self.in_rx };
+        let r = (du / rx).hypot(dv / self.ry);
+        if r >= 1.0 {
+            return 0.0;
+        }
+        let inner = (1.0 - (ie * 0.14) / rx).clamp(0.04, 0.14);
+        1.0 - smoothstep(inner, 1.0, r)
+    }
+}
+
+impl NasolabialNoseShield {
+    fn from_landmarks(frame: &HeadFrame, lm: &[[f32; 2]], mouth_v: f32, edge: usize) -> Option<Self> {
+        let ie = frame.inter_eye;
+        let u_rad = frame.proj_u(lm[lm106::NOSE_BRIDGE_TOP]);
+        let v_rad = frame.proj_v(lm[lm106::NOSE_BRIDGE_TOP]);
+        let u_lo = frame.proj_u(lm[lm106::NOSE_BRIDGE_LOWER]);
+        let v_lo = frame.proj_v(lm[lm106::NOSE_BRIDGE_LOWER]);
+        let u_tip = frame.proj_u(lm[lm106::NOSE_TIP]);
+        let v_tip = frame.proj_v(lm[lm106::NOSE_TIP]);
+        let u_sub = frame.proj_u(lm[lm106::NOSE_SUBNASALE]);
+        let v_sub = frame.proj_v(lm[lm106::NOSE_SUBNASALE]);
+        let u_wl = frame.proj_u(lm[lm106::NOSE_LEFT_WING]);
+        let u_wr = frame.proj_u(lm[lm106::NOSE_RIGHT_WING]);
+
+        // Extreme-profile guard: on strict side profiles (collapsed inter-eye distance or
+        // nose projected far off-axis), bypass the bilateral central nose cut so the visible
+        // upper cheek / nasolabial fold is never sheared into a narrow strip.
+        let wing_mid_u = 0.5 * (u_wl + u_wr);
+        let wing_span = u_wr - u_wl;
+        let min_ie = 36.0 * (edge as f32 / 512.0);
+        if ie < min_ie
+            || u_sub.abs() > ie * 0.85
+            || u_tip.abs() > ie * 0.85
+            || (u_tip - wing_mid_u).abs() > ie * 0.35
+            || (u_sub - wing_mid_u).abs() > ie * 0.35
+            || wing_span < ie * 0.18
+        {
+            return None;
+        }
+
+        // InsightFace 2D-106 nostril inner sills sit directly adjacent to outer nostril sills
+        // (`79` for viewer-left, `85` for viewer-right).
+        let nl = NostrilShield::new(
+            frame.proj_u(lm[lm106::NOSE_LEFT_NOSTRIL]),
+            frame.proj_v(lm[lm106::NOSE_LEFT_NOSTRIL]),
+            frame.proj_u(lm[lm106::NOSE_LEFT_NOSTRIL + 1]),
+            frame.proj_v(lm[lm106::NOSE_LEFT_NOSTRIL + 1]),
+            u_wl,
+            ie,
+            true,
+        );
+        let nr = NostrilShield::new(
+            frame.proj_u(lm[lm106::NOSE_RIGHT_NOSTRIL]),
+            frame.proj_v(lm[lm106::NOSE_RIGHT_NOSTRIL]),
+            frame.proj_u(lm[lm106::NOSE_RIGHT_NOSTRIL + 1]),
+            frame.proj_v(lm[lm106::NOSE_RIGHT_NOSTRIL + 1]),
+            u_wr,
+            ie,
+            false,
+        );
+        let u_ml = frame.proj_u(lm[lm106::MOUTH_LEFT_CORNER]);
+        let u_mr = frame.proj_u(lm[lm106::MOUTH_RIGHT_CORNER]);
+        let u_ul = frame.proj_u(lm[lm106::MOUTH_UPPER_CENTER]);
+        let v_ul = frame.proj_v(lm[lm106::MOUTH_UPPER_CENTER]);
+
+        Some(Self {
+            ie,
+            u_rad,
+            v_rad,
+            u_lo,
+            v_lo,
+            u_tip,
+            v_tip,
+            u_sub,
+            v_sub,
+            v_sub_bot: v_sub.max(v_tip + ie * 0.05),
+            u_wl,
+            u_wr,
+            nl,
+            nr,
+            u_ul,
+            v_ph_bot: v_ul.min(mouth_v).max(v_sub),
+            u_ml,
+            u_mr,
+        })
+    }
+
+    #[inline]
+    fn spine_protection(&self, u: f32, v: f32) -> f32 {
+        let ie = self.ie;
+        let v_c = v.clamp(self.v_rad, self.v_sub_bot);
+        let u_c = if v_c <= self.v_lo {
+            let t = ((v_c - self.v_rad) / (self.v_lo - self.v_rad).max(1.0)).clamp(0.0, 1.0);
+            self.u_rad + (self.u_lo - self.u_rad) * t
+        } else if v_c <= self.v_tip {
+            let t = ((v_c - self.v_lo) / (self.v_tip - self.v_lo).max(1.0)).clamp(0.0, 1.0);
+            self.u_lo + (self.u_tip - self.u_lo) * t
+        } else {
+            let t = ((v_c - self.v_tip) / (self.v_sub_bot - self.v_tip).max(1.0)).clamp(0.0, 1.0);
+            self.u_tip + (self.u_sub - self.u_tip) * t
+        };
+
+        let du = u - u_c;
+        let dv = v - v_c;
+        let t_down = ((v_c - self.v_rad) / (self.v_tip - self.v_rad).max(1.0)).clamp(0.0, 1.0);
+        let side_span = if du < 0.0 {
+            (u_c - self.u_wl).max(ie * 0.16)
+        } else {
+            (self.u_wr - u_c).max(ie * 0.16)
+        };
+        let top_rx = (ie * 0.19).min(side_span * 0.92);
+        let bot_rx = side_span * 0.94;
+        let rx = (top_rx + (bot_rx - top_rx) * t_down).max(ie * 0.16).max(1.0);
+        let ry = (ie * 0.20).max(1.0);
+        let r = (du / rx).hypot(dv / ry);
+        if r >= 1.0 {
+            return 0.0;
+        }
+        let inner = (1.0 - (ie * 0.16) / rx).clamp(0.12, 0.28);
+        1.0 - smoothstep(inner, 1.0, r)
+    }
+
+    #[inline]
+    fn philtrum_protection(&self, u: f32, v: f32) -> f32 {
+        let ie = self.ie;
+        let v_c = v.clamp(self.v_sub, self.v_ph_bot);
+        let t = ((v_c - self.v_sub) / (self.v_ph_bot - self.v_sub).max(1.0)).clamp(0.0, 1.0);
+        let u_c = self.u_sub + (self.u_ul - self.u_sub) * t;
+        let du = u - u_c;
+        let dv = v - v_c;
+        let margin = if du < 0.0 {
+            (u_c - self.u_ml) * 0.65
+        } else {
+            (self.u_mr - u_c) * 0.65
+        };
+        let rx = margin.clamp(ie * 0.17, ie * 0.24).max(1.0);
+        let ry = (ie * 0.18).max(1.0);
+        let r = (du / rx).hypot(dv / ry);
+        if r >= 1.0 {
+            return 0.0;
+        }
+        let inner = (1.0 - (ie * 0.15) / rx).clamp(0.12, 0.22);
+        1.0 - smoothstep(inner, 1.0, r)
+    }
+
+    #[inline]
+    fn keep_at(&self, u: f32, v: f32) -> f32 {
+        let prot = self
+            .spine_protection(u, v)
+            .max(self.nl.protection_at(u, v, self.ie))
+            .max(self.nr.protection_at(u, v, self.ie))
+            .max(self.philtrum_protection(u, v))
+            .clamp(0.0, 1.0);
+        1.0 - prot
+    }
+}
+
 /// Smooth anatomical zone gate for nasolabial folds (`Flw`):
 /// focuses strictly on the nose-alar to mouth-corner fold corridor while preventing
-/// cross-zone bleed onto nose dorsum/tip/nostril rims, philtrum, forehead, or chin.
+/// cross-zone bleed onto nose dorsum/tip/nostril openings, central philtrum, forehead, or chin.
 /// Returns a smooth L/R side mask (`0.0 = viewer-left`, `1.0 = viewer-right`) for independent left/right control.
 pub(super) struct NasolabialZoneRefiner;
 
@@ -62,11 +286,11 @@ impl DeltaRefiner for NasolabialZoneRefiner {
     fn refine(&self, ctx: &RefineCtx<'_>, delta_512: &mut [f32]) -> Option<Vec<f32>> {
         let lm = face_landmarks_in_roi(ctx.context, ctx.roi, ctx.rect, ctx.edge)?;
         let eye_mid = HeadFrame::eye_mid(&lm);
-        let frame = HeadFrame::from_landmarks(&lm, eye_mid, lm[80])?;
+        let frame = HeadFrame::from_landmarks(&lm, eye_mid, lm[lm106::NOSE_SUBNASALE])?;
         let ie = frame.inter_eye;
         let mouth_v = frame.proj_v([
-            (lm[52][0] + lm[61][0]) * 0.5,
-            (lm[52][1] + lm[61][1]) * 0.5,
+            (lm[lm106::MOUTH_LEFT_CORNER][0] + lm[lm106::MOUTH_RIGHT_CORNER][0]) * 0.5,
+            (lm[lm106::MOUTH_LEFT_CORNER][1] + lm[lm106::MOUTH_RIGHT_CORNER][1]) * 0.5,
         ]);
         HeadRollBelt::KeepBox {
             u_full: ie * 0.96,
@@ -78,89 +302,23 @@ impl DeltaRefiner for NasolabialZoneRefiner {
         }
         .apply(&frame, ctx.edge, delta_512);
 
-        // Explicit anatomical protection over nose bridge (`lm[72]`), nose tip (`lm[80]`),
-        // nostril rims (`lm[78, 84]`), alar wings (`lm[77, 83]`), and central philtrum (`lm[52, 61]`)
-        // so smoothing/lifting nasolabial creases never fades or washes out nose contour lines.
-        let u_rad = frame.proj_u(lm[72]);
-        let v_rad = frame.proj_v(lm[72]);
-        let u_tip = frame.proj_u(lm[80]);
-        let v_tip = frame.proj_v(lm[80]);
-        let u_wl = frame.proj_u(lm[77]);
-        let v_wl = frame.proj_v(lm[77]);
-        let u_bl = frame.proj_u(lm[78]);
-        let u_wr = frame.proj_u(lm[83]);
-        let v_wr = frame.proj_v(lm[83]);
-        let u_br = frame.proj_u(lm[84]);
-        let u_ml = frame.proj_u(lm[52]);
-        let u_mr = frame.proj_u(lm[61]);
-        let u_mouth_mid = 0.5 * (u_ml + u_mr);
-
-        // Nose inner-protect and outer-full margins (all in HeadFrame `u`, left < 0, right > 0).
-        let top_in_l = u_rad - ie * 0.14;
-        let top_out_l = u_rad - ie * 0.24;
-        let top_in_r = u_rad + ie * 0.14;
-        let top_out_r = u_rad + ie * 0.24;
-
-        let wing_in_l = u_bl.min(u_tip - ie * 0.11);
-        let wing_out_l = (u_wl - ie * 0.01).min(wing_in_l - ie * 0.07);
-        let wing_in_r = u_br.max(u_tip + ie * 0.11);
-        let wing_out_r = (u_wr + ie * 0.01).max(wing_in_r + ie * 0.07);
-
-        let phil_in_l = (u_mouth_mid - ie * 0.16).max(u_ml + ie * 0.08);
-        let phil_out_l = (0.55 * u_ml + 0.45 * u_mouth_mid).min(phil_in_l - ie * 0.06);
-        let phil_in_r = (u_mouth_mid + ie * 0.16).min(u_mr - ie * 0.08);
-        let phil_out_r = (0.55 * u_mr + 0.45 * u_mouth_mid).max(phil_in_r + ie * 0.06);
-
-        let wall_bounds = |v: f32,
-                           v_wing: f32,
-                           top_in: f32,
-                           top_out: f32,
-                           wing_in: f32,
-                           wing_out: f32,
-                           phil_in: f32,
-                           phil_out: f32|
-         -> (f32, f32) {
-            if v <= v_wing {
-                let t = ((v - v_rad) / (v_wing - v_rad).max(1.0)).clamp(0.0, 1.0);
-                (top_in + (wing_in - top_in) * t, top_out + (wing_out - top_out) * t)
-            } else {
-                let t = ((v - v_wing) / (mouth_v - v_wing).max(1.0)).clamp(0.0, 1.0);
-                (wing_in + (phil_in - wing_in) * t, wing_out + (phil_out - wing_out) * t)
-            }
-        };
-
-        let edge = ctx.edge;
-        for y in 0..edge {
-            let py = y as f32 + 0.5;
-            let row = y * edge;
-            for x in 0..edge {
-                let pt = [x as f32 + 0.5, py];
-                let u = frame.proj_u(pt);
-                let v = frame.proj_v(pt);
-
-                let (in_l, out_l) =
-                    wall_bounds(v, v_wl, top_in_l, top_out_l, wing_in_l, wing_out_l, phil_in_l, phil_out_l);
-                let (in_r, out_r) =
-                    wall_bounds(v, v_wr, top_in_r, top_out_r, wing_in_r, wing_out_r, phil_in_r, phil_out_r);
-
-                // Below nose tip / nostril sills (`v <= v_tip + 0.12*ie`) suppress any central bridge bleed.
-                let tip_floor = smoothstep(v_tip + ie * 0.04, v_tip + ie * 0.15, v);
-                let keep_l = 1.0 - smoothstep(out_l, in_l, u);
-                let keep_r = smoothstep(in_r, out_r, u);
-                let side_keep = if u < u_tip { keep_l } else { keep_r };
-                // Near nose midline inside tip height, clamp strictly using both `side_keep` and `tip_floor`.
-                let center_protect = if u > in_l && u < in_r && v < v_tip + ie * 0.15 {
-                    let du_norm = ((u - u_tip).abs() / (ie * 0.10).max(1.0)).clamp(0.0, 1.0);
-                    tip_floor.min(du_norm * tip_floor)
-                } else {
-                    1.0
-                };
-                let keep = (side_keep * center_protect).clamp(0.0, 1.0);
-                if keep < 1.0 {
+        if let Some(shield) = NasolabialNoseShield::from_landmarks(&frame, &lm, mouth_v, ctx.edge) {
+            let edge = ctx.edge;
+            for y in 0..edge {
+                let py = y as f32 + 0.5;
+                let row = y * edge;
+                for x in 0..edge {
                     let p = (row + x) * 3;
-                    delta_512[p] *= keep;
-                    delta_512[p + 1] *= keep;
-                    delta_512[p + 2] *= keep;
+                    if delta_512[p] == 0.0 && delta_512[p + 1] == 0.0 && delta_512[p + 2] == 0.0 {
+                        continue;
+                    }
+                    let pt = [x as f32 + 0.5, py];
+                    let keep = shield.keep_at(frame.proj_u(pt), frame.proj_v(pt));
+                    if keep < 1.0 {
+                        delta_512[p] *= keep;
+                        delta_512[p + 1] *= keep;
+                        delta_512[p + 2] *= keep;
+                    }
                 }
             }
         }

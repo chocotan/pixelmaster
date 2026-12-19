@@ -9,10 +9,6 @@ const BRUSH_RADIUS_NORM_MIN: f32 = 0.003;
 const BRUSH_RADIUS_NORM_MAX: f32 = 0.35;
 const BRUSH_RADIUS_PX_MIN: f32 = 2.0;
 const POLYLINE_SEG_LEN_EPSILON: f32 = 1e-6;
-const KEYPOINT_VISIBLE_CONFIDENCE: f32 = 0.30;
-const MIN_POSE_SCORE_WITHOUT_FACE: f32 = 0.45;
-const MIN_VISIBLE_KEYPOINTS: usize = 3;
-const MIN_POSE_RELIABILITY: f32 = 0.18;
 const FALLBACK_FACE_PAD_X: f32 = 0.7;
 const FALLBACK_FACE_PAD_TOP: f32 = 0.4;
 const FALLBACK_FACE_PAD_BOTTOM: f32 = 3.0;
@@ -151,7 +147,7 @@ fn map_face_box_to_output(
 
 #[cfg(test)]
 pub(super) fn build_person_detections(
-    poses: &[pm_ai::pose::PoseInstance],
+    boxes: &[pm_ai::person_detector::PersonBox],
     faces: &[pm_ai::Face],
     rgb_size: (u32, u32),
     analysis_source_size: Option<(u32, u32)>,
@@ -166,11 +162,11 @@ pub(super) fn build_person_detections(
         .iter()
         .map(|f| (map_face_box_to_output(f.bbox, face_w, face_h, crop_frame), f.score))
         .collect();
-    build_person_detections_from_norm_faces(poses, &norm_faces, rgb_size)
+    build_person_detections_from_norm_faces(boxes, &norm_faces, rgb_size)
 }
 
 /// Project faces using full `OutputToSourceMapper` (covers optical LUT, distortion, keystone,
-/// crop/rotate/flip, and dense portrait warp) before pairing with pose detections.
+/// crop/rotate/flip, and dense portrait warp) before pairing with person detections.
 pub(crate) fn project_faces_with_mapper(
     faces: &[pm_ai::Face],
     mapper: Option<&crate::masks::OutputToSourceMapper>,
@@ -206,12 +202,12 @@ pub(crate) fn project_faces_with_mapper(
 }
 
 pub(super) fn build_person_detections_from_norm_faces(
-    poses: &[pm_ai::pose::PoseInstance],
+    boxes: &[pm_ai::person_detector::PersonBox],
     norm_faces: &[([f32; 4], f32)],
     rgb_size: (u32, u32),
 ) -> Vec<PersonDetection> {
     let (w, h) = (rgb_size.0.max(1) as f32, rgb_size.1.max(1) as f32);
-    let mut detections: Vec<PersonDetection> = poses
+    let mut detections: Vec<PersonDetection> = boxes
         .iter()
         .filter_map(|p| {
             let bx = [
@@ -225,15 +221,7 @@ pub(super) fn build_person_detections_from_norm_faces(
                 let fcy = 0.5 * (fb[1] + fb[3]);
                 fcx >= bx[0] && fcx <= bx[2] && fcy >= bx[1] && fcy <= bx[3]
             });
-            let visible_kps = p
-                .keypoints
-                .iter()
-                .filter(|kp| kp[2] >= KEYPOINT_VISIBLE_CONFIDENCE)
-                .count();
-            if !has_face
-                && p.score < MIN_POSE_SCORE_WITHOUT_FACE
-                && (visible_kps < MIN_VISIBLE_KEYPOINTS || p.reliability < MIN_POSE_RELIABILITY)
-            {
+            if !has_face && p.score < pm_ai::person_detector::REMOVAL_THRESHOLD {
                 return None;
             }
             Some(PersonDetection {

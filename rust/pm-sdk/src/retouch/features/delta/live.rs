@@ -318,6 +318,37 @@ pub(in crate::retouch) fn sparse_deltas(
                     &mut delta_roi,
                     &mut qsf_weights,
                 );
+                if stage_id == StageId::Qyg && rw.max(rh) > edge {
+                    let src = if let Some(full_rgb) = running_rgb {
+                        qyg_hd_glint::HdSourceCanvas::RgbF32 {
+                            rgb: full_rgb,
+                            canvas_w: w as usize,
+                        }
+                    } else if let Some(base_rgb) = cache.base_rgb_f32.as_deref() {
+                        qyg_hd_glint::HdSourceCanvas::RgbF32 {
+                            rgb: base_rgb,
+                            canvas_w: w as usize,
+                        }
+                    } else {
+                        qyg_hd_glint::HdSourceCanvas::RgbaU8 {
+                            rgba: &cache.base.rgba,
+                            canvas_w: w as usize,
+                        }
+                    };
+                    qyg_hd_glint::apply_qyg_hd_glint_to_patch(
+                        &mut delta_roi,
+                        src,
+                        rect,
+                        0,
+                        0,
+                        rw,
+                        rh,
+                        edge,
+                        &x0s,
+                        &x1s,
+                        &xts,
+                    );
+                }
             }
         }
         if stage_id == StageId::Sxb {

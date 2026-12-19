@@ -305,12 +305,12 @@ impl Session {
             AiRemoveRequest::DetectPassersby { .. } | AiRemoveRequest::ErasePassersby { .. }
         );
         let semantic_person_mask = if needs_semantic_person {
-            self.ai_remove_protect_mask_for_recipe(
-                recipe,
-                mw,
-                mh,
-                SubjectProtectMode::Subject,
-                false,
+            let optical = self.resolve_optical_lut_for_recipe_params(
+                &recipe.params, recipe.lens_profile_override.as_deref(),
+            );
+            ai_remove::project_subject_mask(
+                self.doc.analysis.as_deref(), Some(&recipe.params), optical, mw, mh,
+                SubjectProtectMode::Subject, false, true,
             )
         } else {
             None
@@ -438,7 +438,7 @@ impl Session {
     // ── Legacy JSON command facade (retained for compatibility) ────────────
 
     /// Execute AI Object Removal (SAM 2 + Adaptive LaMa / Fast Harmonic) and One-Click Passerby Removal
-    /// (YOLOv8n-Pose + Depth Anything V2 + SAM 2 + Adaptive LaMa) commands.
+    /// (D-FINE-S + Depth Anything V2 + SAM 2 + Adaptive LaMa) commands.
     pub fn ai_remove_command(&mut self, json: &str) -> Result<String> {
         let _lease = self.cancel.enter(None)?;
         let cmd: AiRemoveCmd = serde_json::from_str(json).context("parse ai_remove command")?;

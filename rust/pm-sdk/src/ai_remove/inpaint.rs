@@ -1,4 +1,4 @@
-//! Lazy ONNX session loading (SAM 2, LaMa, Depth Anything V2 + pooled YOLOv8n-Pose)
+//! Lazy ONNX session loading (SAM 2, LaMa, Depth Anything V2 + pooled D-FINE-S)
 //! and object / passerby segmentation & inpaint execution with cancellation and HD local ROI support.
 
 use std::path::Path;
@@ -13,8 +13,8 @@ use pm_ai::{
         InpaintEngine, InpaintOptions, LamaInpaint,
     },
     model_paths::ModelCatalogSnapshot,
-    passerby::{classify_passersby, ScoredPerson},
-    pose::PoseEstimator,
+    passerby::{classify_passersby_with_faces, ScoredPerson},
+    person_detector::{PersonDetector, MAX_DETECTIONS},
     sam2::{Sam2Point, Sam2Segmenter},
     AIContext,
 };
@@ -26,12 +26,13 @@ use super::blend::passersby_overlay_data_url;
 use super::crop::{
     build_person_detections_from_norm_faces, project_faces_with_mapper, resize_mask_nearest,
 };
-use super::mask::{mask_has_active_pixels, supplement_detections_from_semantic_mask};
+use super::mask::{
+    fuse_subject_semantics, mask_has_active_pixels, remove_nested_detections,
+    supplement_detections_from_semantic_mask,
+};
 use super::{AiRemoveRuntime, MaskTarget};
 
 pub(crate) const DEFAULT_DILATE_PX: u32 = 14;
-pub(crate) const MAX_PASSERBY_DETECTIONS: usize = 24;
-pub(crate) const PASSERBY_POSE_CONF_THRESHOLD: f32 = 0.30;
 const PASSERBY_SAM2_PROMPT_Y_RATIO: f32 = 0.42;
 const MAX_HD_ROIS_PER_ERASE: usize = 8;
 
@@ -99,9 +100,11 @@ impl AiRemoveRuntime {
     ) -> Result<()> {
         self.bind_photo(photo_path, repair_rev);
         self.ensure_sam2(models_dir)?;
-        if self.sam2_emb.as_ref().is_some_and(|e| {
-            e.source_width == rgb.width() && e.source_height == rgb.height()
-        }) {
+        if self
+            .sam2_emb
+            .as_ref()
+            .is_some_and(|e| e.source_width == rgb.width() && e.source_height == rgb.height())
+        {
             return Ok(());
         }
         let sam2 = self.sam2.as_mut().context("SAM2 segmenter unavailable")?;
@@ -233,12 +236,8 @@ impl AiRemoveRuntime {
             protect_mask,
             &|| Ok(()),
         )?;
-        let overlay = self.render_object_wysiwyg_overlay(
-            rgb.width(),
-            rgb.height(),
-            dilate_px,
-            protect_mask,
-        )?;
+        let overlay =
+            self.render_object_wysiwyg_overlay(rgb.width(), rgb.height(), dilate_px, protect_mask)?;
         Ok(serde_json::json!({
             "overlayDataUrl": overlay,
             "bbox": bbox,
@@ -311,7 +310,7 @@ impl AiRemoveRuntime {
         Ok(convert_adaptive_patches(adaptive, source_crop))
     }
 
-    /// Raw (zero Base64) passerby detection using shared pooled Pose, cached Depth Anything V2,
+    /// Raw (zero Base64) passerby detection using shared pooled D-FINE-S, cached Depth Anything V2,
     /// semantic supplementation for missed distant/back-facing people, and SAM 2 mutual-inhibition
     /// negative prompts so neighboring hero subjects aren't clipped.
     pub(super) fn detect_passersby_raw(
@@ -329,21 +328,22 @@ impl AiRemoveRuntime {
         check_cancel()?;
         let catalog = ModelCatalogSnapshot::capture_runtime()?;
         let _catalog = catalog.enter();
-        let poses = if let Some(shared) = shared_models {
-            shared.detect_poses_shared(rgb, MAX_PASSERBY_DETECTIONS, PASSERBY_POSE_CONF_THRESHOLD)?
+        let boxes = if let Some(shared) = shared_models {
+            shared.detect_persons_shared(rgb)?
         } else {
-            let pose_binding = catalog.verified_runtime_binding(models_dir, "yolov8n_pose")?;
-            PoseEstimator::new(&pose_binding.path.to_string_lossy())?.detect_with_limit(
-                rgb,
-                MAX_PASSERBY_DETECTIONS,
-                PASSERBY_POSE_CONF_THRESHOLD,
-            )?
+            let binding = catalog.verified_runtime_binding(models_dir, "person_detector")?;
+            PersonDetector::new(&binding.path.to_string_lossy())?.detect_for_removal(rgb)?
         };
         check_cancel()?;
         let mut detections =
-            build_person_detections_from_norm_faces(&poses, norm_faces, rgb.dimensions());
+            build_person_detections_from_norm_faces(&boxes, norm_faces, rgb.dimensions());
         if let Some(sem) = semantic_person_mask {
-            supplement_detections_from_semantic_mask(&mut detections, sem, MAX_PASSERBY_DETECTIONS);
+            supplement_detections_from_semantic_mask(
+                &mut detections,
+                sem,
+                norm_faces,
+                MAX_DETECTIONS,
+            );
         }
 
         let mut depth_manifest = None;
@@ -366,6 +366,8 @@ impl AiRemoveRuntime {
             }
         };
         check_cancel()?;
+        // A second box on the same subject would become a negative prompt on its own clothes.
+        remove_nested_detections(&mut detections, norm_faces, depth_map.as_ref());
         let depth_used = depth_map.is_some();
         pm_ai::portrait_trace::event("passerby_detect", || {
             serde_json::json!({
@@ -375,7 +377,8 @@ impl AiRemoveRuntime {
                 "depth_error": depth_error,
             })
         });
-        let scored = classify_passersby(rgb, &detections, depth_map.as_ref());
+        let scored =
+            classify_passersby_with_faces(rgb, &detections, depth_map.as_ref(), norm_faces);
 
         if scored.is_empty() {
             self.last_passersby.clear();
@@ -386,8 +389,17 @@ impl AiRemoveRuntime {
         self.ensure_embeddings(models_dir, photo_path, repair_rev, rgb)?;
         check_cancel()?;
 
+        let primary = norm_faces
+            .first()
+            .and_then(|f| {
+                scored
+                    .iter()
+                    .filter(|p| !p.is_passerby && super::mask::covers_face(p.bbox_norm, f.0))
+                    .max_by(|a, b| a.subject_score.total_cmp(&b.subject_score))
+            })
+            .map(|p| p.id);
         let mut results = Vec::with_capacity(scored.len());
-        for (idx, person) in scored.iter().enumerate() {
+        for person in &scored {
             check_cancel()?;
             let b = person.bbox_norm;
             let mut prompts = vec![Sam2Point {
@@ -400,8 +412,20 @@ impl AiRemoveRuntime {
             let pad_x = (b[2] - b[0]).max(0.04) * 0.35;
             let pad_y = (b[3] - b[1]).max(0.04) * 0.25;
             let mut neg_added = 0usize;
-            for (other_idx, other) in scored.iter().enumerate() {
-                if other_idx == idx || neg_added >= 4 {
+            // Spend the four prompts on the erase/protect boundary before other neighbors.
+            let neighbors = scored
+                .iter()
+                .filter(|p| p.is_passerby != person.is_passerby)
+                .chain(
+                    scored
+                        .iter()
+                        .filter(|p| p.is_passerby == person.is_passerby),
+                );
+            for other in neighbors {
+                if neg_added >= 4 {
+                    break;
+                }
+                if other.id == person.id {
                     continue;
                 }
                 let ob = other.bbox_norm;
@@ -425,7 +449,17 @@ impl AiRemoveRuntime {
             }
             let emb = self.sam2_emb.as_ref().context("missing SAM2 embeddings")?;
             let sam2 = self.sam2.as_mut().context("SAM2 segmenter unavailable")?;
-            let seg = sam2.segment(emb, &prompts, Some(b), rgb.width(), rgb.height())?;
+            let mut seg = sam2.segment(emb, &prompts, Some(b), rgb.width(), rgb.height())?;
+            if let Some(semantic) = semantic_person_mask.filter(|_| !person.is_passerby) {
+                fuse_subject_semantics(
+                    &mut seg.mask,
+                    semantic,
+                    person,
+                    depth_map.as_ref(),
+                    &scored,
+                    primary == Some(person.id),
+                );
+            }
             results.push((person.clone(), seg.mask));
         }
 
@@ -437,12 +471,8 @@ impl AiRemoveRuntime {
             .filter(|(p, _)| p.is_passerby)
             .map(|(p, _)| p.id)
             .collect();
-        let overlay = self.render_passerby_overlay_rgba(
-            rgb.width(),
-            rgb.height(),
-            &init_selected,
-            dilate_px,
-        );
+        let overlay =
+            self.render_passerby_overlay_rgba(rgb.width(), rgb.height(), &init_selected, dilate_px);
         let candidates: Vec<ScoredPerson> =
             self.last_passersby.iter().map(|(p, _)| p.clone()).collect();
         Ok((candidates, overlay, depth_used))
@@ -527,8 +557,13 @@ impl AiRemoveRuntime {
             "请先点击「智能识别」或使用「编辑选区」涂抹需要祛除的路人"
         );
 
-        let combined_protect =
-            self.build_passerby_protect_mask(w, h, selected_ids, semantic_subject_mask);
+        let combined_protect = self.build_passerby_protect_mask(
+            w,
+            h,
+            selected_ids,
+            semantic_subject_mask,
+            &combined_erase,
+        );
         let opts = InpaintOptions {
             dilate_px: dilate_px.unwrap_or(DEFAULT_DILATE_PX),
             feather_px,
@@ -648,7 +683,12 @@ fn coarse_mask_boxes(mask: &GrayImage, min_pixels: u32) -> Vec<[u32; 4]> {
                     && a[1] <= b[3].saturating_add(gap)
                     && b[1] <= a[3].saturating_add(gap)
                 {
-                    boxes[i] = [a[0].min(b[0]), a[1].min(b[1]), a[2].max(b[2]), a[3].max(b[3])];
+                    boxes[i] = [
+                        a[0].min(b[0]),
+                        a[1].min(b[1]),
+                        a[2].max(b[2]),
+                        a[3].max(b[3]),
+                    ];
                     boxes.remove(j);
                     merged = true;
                     break 'outer;

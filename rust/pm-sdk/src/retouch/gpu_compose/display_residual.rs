@@ -5,6 +5,7 @@ use rayon::prelude::*;
 
 use super::hd_roi::{prepare_hd_rois, sample_hd_roi_masked, FlyawayGuide, HighResRoiDetail};
 use crate::retouch::dsp;
+use crate::retouch::features::{QYG_GLINT_ACT_HI, QYG_GLINT_ACT_LO, QYG_GLINT_ATTENUATION};
 use crate::Frame;
 
 /// Project the canonical retouch correction, never the canonical image, onto a source-rendered base.
@@ -229,6 +230,7 @@ pub(in crate::retouch) fn project_region_residual_with_hd_rois(
                     continue;
                 }
                 let mut hd_hf = [0.0f32; 3];
+                let mut qyg_glint_gain = 0.0f32;
                 for roi in &hd_rois {
                     let [rl, rt, rr, rb] = roi.rect;
                     let rw = (rr - rl) as f64;
@@ -236,41 +238,77 @@ pub(in crate::retouch) fn project_region_residual_with_hd_rois(
                     let u = (cx + 0.5 - rl as f64) / rw;
                     let v = (cy + 0.5 - rt as f64) / rh;
                     if (0.0..=1.0).contains(&u) && (0.0..=1.0).contains(&v) {
-                        let target = sample_hd_roi_masked(
+                        let need_glint = roi.is_qyg_glint
+                            && (rw / scale_x).max(rh / scale_y) > roi.edge as f64;
+                        if !roi.has_super_res && !need_glint {
+                            continue;
+                        }
+                        let target_unscaled = sample_hd_roi_masked(
                             &roi.delta,
                             &roi.mask,
                             roi.edge,
                             u,
                             v,
-                            roi.degree,
+                            1.0,
                             roi.mask_div_080,
                         );
-                        let lx = cx - rl as f64 + 1.0;
-                        let ly = cy - rt as f64 + 1.0;
-                        for c in 0..3 {
-                            let canon_d = dsp::bilinear(
-                                lx,
-                                ly,
-                                roi.canon_pad_w,
-                                roi.canon_pad_h,
-                                |sx, sy| roi.canon_padded[(sy * roi.canon_pad_w + sx) * 3 + c],
+                        if roi.has_super_res {
+                            let lx = cx - rl as f64 + 1.0;
+                            let ly = cy - rt as f64 + 1.0;
+                            for c in 0..3 {
+                                let canon_d = dsp::bilinear(
+                                    lx,
+                                    ly,
+                                    roi.canon_pad_w,
+                                    roi.canon_pad_h,
+                                    |sx, sy| roi.canon_padded[(sy * roi.canon_pad_w + sx) * 3 + c],
+                                );
+                                hd_hf[c] += target_unscaled[c] * roi.degree - canon_d;
+                            }
+                        }
+                        if need_glint {
+                            let delta_y = dsp::luma(
+                                target_unscaled[0],
+                                target_unscaled[1],
+                                target_unscaled[2],
                             );
-                            hd_hf[c] += target[c] - canon_d;
+                            let act_lo = QYG_GLINT_ACT_LO * 255.0;
+                            let act_hi = QYG_GLINT_ACT_HI * 255.0;
+                            if delta_y < -act_lo {
+                                let act = dsp::smoothstep(act_lo, act_hi, -delta_y);
+                                qyg_glint_gain =
+                                    qyg_glint_gain.max(QYG_GLINT_ATTENUATION * act * roi.degree);
+                            }
                         }
                     }
                 }
                 for c in 0..3 {
+                    let need_ref = (hd_hf[c] != 0.0 && l1_base.is_some()) || qyg_glint_gain > 0.0;
+                    let ref_c = if need_ref {
+                        dsp::bilinear(cx, cy, cw, ch, |sx, sy| {
+                            reference_rgba[(sy * cw + sx) * 4 + c] as f32
+                        })
+                    } else {
+                        0.0
+                    };
                     let hf = if hd_hf[c] != 0.0 {
                         if let Some(base_rgba) = l1_base {
-                            let ref_c = dsp::bilinear(cx, cy, cw, ch, |sx, sy| {
-                                reference_rgba[(sy * cw + sx) * 4 + c] as f32
-                            });
                             let base_c = dsp::bilinear(cx, cy, cw, ch, |sx, sy| {
                                 base_rgba[(sy * cw + sx) * 4 + c] as f32
                             });
                             hd_hf[c] * ((ref_c + 12.0) / (base_c + 12.0)).clamp(0.5, 2.5)
                         } else {
                             hd_hf[c]
+                        }
+                    } else {
+                        0.0
+                    };
+                    let glint_suppress = if qyg_glint_gain > 0.0 {
+                        let hf_disp = pixel[c] as f32 - ref_c;
+                        if hf_disp > 0.0 {
+                            -qyg_glint_gain * hf_disp
+                        } else {
+                            0.0
                         }
                     } else {
                         0.0
@@ -285,7 +323,8 @@ pub(in crate::retouch) fn project_region_residual_with_hd_rois(
                                 * (g.coverage[i] as f32 * g.scale);
                         }
                         correction
-                    }) + hf;
+                    }) + hf
+                        + glint_suppress;
                     pixel[c] = (pixel[c] as f32 + delta).round().clamp(0.0, 255.0) as u8;
                 }
             }

@@ -9,6 +9,8 @@ mod request;
 mod timings;
 mod viewport;
 
+pub(crate) use preview::portrait_uses_analysis;
+
 impl Session {
     // Raster fragments inherit their request's intent, including NativeExport and SDR tiles.
     fn admit_raster(&self, unit: &str, rect: [u32; 4], interactive: bool) -> Result<Option<work_admission::Permit>> {

@@ -205,6 +205,11 @@ impl Session {
                     {
                         engine.set_selected_face_mask_rgba(w, h, &mask, params.active_face)?;
                     }
+                    if let Some((w, h, hlf_rgba, regions)) =
+                        masks::build_face_hlf_data(&analysis, params.active_face)
+                    {
+                        engine.set_face_hlf_data(w, h, &hlf_rgba, &regions)?;
+                    }
                     Ok(())
                 })?;
             }

@@ -15,7 +15,8 @@ mod tests;
 
 pub(super) use delta::{
     can_use_gpu512_for_stage, gpu512_deltas, sparse_deltas, sparse_deltas_from_cached,
-    wrinkle_roi_key, wrinkle_stage_prefix_hash, CachedFeatureDelta512,
+    wrinkle_roi_key, wrinkle_stage_prefix_hash, CachedFeatureDelta512, QYG_GLINT_ACT_HI,
+    QYG_GLINT_ACT_LO, QYG_GLINT_ATTENUATION,
 };
 #[allow(unused_imports)]
 pub(super) use source_crop::{compose_hd_running_roi, resize_base_roi, resized_source_for_stage};

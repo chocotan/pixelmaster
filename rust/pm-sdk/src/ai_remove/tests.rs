@@ -3,23 +3,15 @@ use super::{AiRemoveRuntime, MaskTarget};
 
 #[test]
 fn passerby_face_box_normalization_prevents_phantom_corner_and_filters_weak_hallucinations() {
-    let hero_pose = pm_ai::pose::PoseInstance {
-        person_id: 0,
-        instance_id: None,
+    let hero = pm_ai::person_detector::PersonBox {
         bbox: [150.0, 280.0, 820.0, 1450.0],
         score: 0.92,
-        keypoints: [[500.0, 500.0, 0.9]; 17],
-        face_index: Some(0),
-        reliability: 0.95,
+        source: pm_ai::person_detector::DetectionSource::Detector,
     };
-    let phantom_bg_pillar = pm_ai::pose::PoseInstance {
-        person_id: 1,
-        instance_id: None,
+    let phantom_bg_pillar = pm_ai::person_detector::PersonBox {
         bbox: [830.0, 950.0, 995.0, 1495.0],
-        score: 0.34,
-        keypoints: [[0.0, 0.0, 0.05]; 17],
-        face_index: None,
-        reliability: 0.08,
+        score: 0.19,
+        source: pm_ai::person_detector::DetectionSource::Detector,
     };
     let hero_face = pm_ai::Face {
         bbox: [1800.0, 1800.0, 2400.0, 2600.0],
@@ -34,7 +26,7 @@ fn passerby_face_box_normalization_prevents_phantom_corner_and_filters_weak_hall
         instance_id: None,
     };
     let dets = build_person_detections(
-        &[hero_pose, phantom_bg_pillar],
+        &[hero, phantom_bg_pillar],
         &[hero_face],
         (1000, 1500),
         Some((4688, 7028)),

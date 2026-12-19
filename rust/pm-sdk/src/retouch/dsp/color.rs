@@ -30,6 +30,40 @@ pub(crate) fn hsv_sat(r: f32, g: f32, b: f32) -> f32 {
     (mx - mn) / mx.max(0.05)
 }
 
+#[inline]
+fn srgb_to_linear(v: f32) -> f32 {
+    let c = v.clamp(0.0, 1.0);
+    if c <= 0.04045 {
+        c / 12.92
+    } else {
+        ((c + 0.055) / 1.055).powf(2.4)
+    }
+}
+
+#[inline]
+fn lab_f(t: f32) -> f32 {
+    if t > 0.008856452 {
+        t.cbrt()
+    } else {
+        7.787037 * t + (16.0 / 116.0)
+    }
+}
+
+/// Convert sRGB `[0, 1]` to D65 CIELAB `(L* in [0, 100], a*, b*)`.
+#[inline]
+pub(crate) fn srgb_to_lab(r: f32, g: f32, b: f32) -> (f32, f32, f32) {
+    let lr = srgb_to_linear(r);
+    let lg = srgb_to_linear(g);
+    let lb = srgb_to_linear(b);
+    let x = (0.4124564 * lr + 0.3575761 * lg + 0.1804375 * lb) / 0.95047;
+    let y = 0.2126729 * lr + 0.7151522 * lg + 0.0721750 * lb;
+    let z = (0.0193339 * lr + 0.1191920 * lg + 0.9503041 * lb) / 1.08883;
+    let fx = lab_f(x);
+    let fy = lab_f(y);
+    let fz = lab_f(z);
+    (116.0 * fy - 16.0, 500.0 * (fx - fy), 200.0 * (fy - fz))
+}
+
 /// Rasterize a smooth-edged ellipse onto a single-channel `edge x edge` grid using max-blend.
 pub(crate) fn fill_smooth_ellipse(
     grid: &mut [f32],

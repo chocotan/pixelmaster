@@ -58,10 +58,10 @@ pub(in crate::retouch) fn high_res_stage_detail<'a>(
         StageData::Sparse(_) => stage.hd_batch.as_ref()?,
         StageData::Full(_) => return None,
     };
-    let has_super_res = batch.deltas.iter().zip(&batch.full_roi_rects).any(|(d, r)| {
+    let has_relevant = batch.deltas.iter().zip(&batch.full_roi_rects).any(|(d, r)| {
         let rw = r[2].saturating_sub(r[0]);
         let rh = r[3].saturating_sub(r[1]);
-        rw > 0 && rh > 0 && d.edge as u32 > rw.max(rh)
+        rw > 0 && rh > 0 && (d.edge as u32 > rw.max(rh) || stage_id == StageId::Qyg)
     });
     let normalize_multi_roi = matches!(
         stage_id.spec().exec,
@@ -72,18 +72,20 @@ pub(in crate::retouch) fn high_res_stage_detail<'a>(
     );
     let feather_overlap = (normalize_multi_roi || matches!(stage_id, StageId::Qsf | StageId::HairStrand))
         && batch.deltas.len() > 1;
-    has_super_res.then_some(HighResRoiDetail {
+    has_relevant.then_some(HighResRoiDetail {
         stage_id,
         batch,
         degree: deg,
         mask_div_080: !matches!(
             stage_id,
             StageId::BlemishMultiHead
+                | StageId::Flw
                 | StageId::Hyq
                 | StageId::Qyd
                 | StageId::EyelidGen
                 | StageId::ToothRepair
                 | StageId::HairStrand
+                | StageId::Qyg
         ),
         feather_overlap,
         sub,
@@ -155,6 +157,9 @@ pub(in crate::retouch) fn add_hd_roi_hf_into_patch(
             for x in 0..edge {
                 let cx = (origin[0] + l) as f64 + (x as f64 + 0.5) * rw / edge as f64 - 0.5;
                 for roi in &hd_rois {
+                    if !roi.has_super_res {
+                        continue;
+                    }
                     let [rl, rt, rr, rb] = roi.rect;
                     let u = (cx + 0.5 - rl as f64) / (rr - rl) as f64;
                     let v = (cy + 0.5 - rt as f64) / (rb - rt) as f64;
@@ -193,7 +198,13 @@ pub(super) struct PreparedHdRoi<'a> {
     pub(super) mask: Cow<'a, [f32]>,
     pub(super) degree: f32,
     pub(super) mask_div_080: bool,
-    /// Canonical-resolution masked delta padded with a 1px zero border (`(rw + 2) x (rh + 2) x 3`).
+    /// True when the model grid (`edge`) exceeds canonical ROI size and restores `(D_hd - D_canon)`.
+    pub(super) has_super_res: bool,
+    /// True for `StageId::Qyg`: applies asymmetric HD `+HF` micro-glint attenuation on display/export
+    /// pixels when display ROI extent exceeds `edge`.
+    pub(super) is_qyg_glint: bool,
+    /// Canonical-resolution masked delta padded with a 1px zero border (`(rw + 2) x (rh + 2) x 3`),
+    /// empty when `!has_super_res`.
     pub(super) canon_pad_w: usize,
     pub(super) canon_pad_h: usize,
     pub(super) canon_padded: Vec<f32>,
@@ -370,7 +381,9 @@ pub(super) fn prepare_hd_rois<'a>(
             let [rl, rt, rr, rb] = rect;
             let rw = rr.saturating_sub(rl) as usize;
             let rh = rb.saturating_sub(rt) as usize;
-            if rw == 0 || rh == 0 || entry.edge <= rw.max(rh) {
+            let is_qyg_glint = hd.stage_id == StageId::Qyg;
+            let has_super_res = entry.edge > rw.max(rh);
+            if rw == 0 || rh == 0 || (!has_super_res && !is_qyg_glint) {
                 continue;
             }
             if (rr as f64) < vis_cx0
@@ -429,7 +442,10 @@ pub(super) fn prepare_hd_rois<'a>(
                         hd.degree,
                         false,
                     )
-                } else if matches!(hd.stage_id, StageId::EyelidGen | StageId::ToothRepair) {
+                } else if matches!(
+                    hd.stage_id,
+                    StageId::EyelidGen | StageId::ToothRepair | StageId::Qyg
+                ) {
                     let eff_mask: Vec<f32> = entry
                         .mask_512
                         .iter()
@@ -458,27 +474,34 @@ pub(super) fn prepare_hd_rois<'a>(
                     )
                 };
 
-            let pw = rw + 2;
-            let ph = rh + 2;
-            let mut canon_padded = vec![0.0f32; pw * ph * 3];
-            let delta_ref = delta.as_ref();
-            let mask_ref = mask.as_ref();
-            canon_padded
-                .par_chunks_exact_mut(pw * 3)
-                .enumerate()
-                .skip(1)
-                .take(rh)
-                .for_each(|(py, row)| {
-                    let v = ((py - 1) as f64 + 0.5) / rh as f64;
-                    for px in 0..rw {
-                        let u = (px as f64 + 0.5) / rw as f64;
-                        let d = sample_hd_roi_masked(delta_ref, mask_ref, edge, u, v, degree, div080);
-                        let dst = (px + 1) * 3;
-                        row[dst] = d[0];
-                        row[dst + 1] = d[1];
-                        row[dst + 2] = d[2];
-                    }
-                });
+            let (pw, ph, canon_padded) = if has_super_res {
+                let pw = rw + 2;
+                let ph = rh + 2;
+                let mut padded = vec![0.0f32; pw * ph * 3];
+                let delta_ref = delta.as_ref();
+                let mask_ref = mask.as_ref();
+                padded
+                    .par_chunks_exact_mut(pw * 3)
+                    .enumerate()
+                    .skip(1)
+                    .take(rh)
+                    .for_each(|(py, row)| {
+                        let v = ((py - 1) as f64 + 0.5) / rh as f64;
+                        for px in 0..rw {
+                            let u = (px as f64 + 0.5) / rw as f64;
+                            let d = sample_hd_roi_masked(
+                                delta_ref, mask_ref, edge, u, v, degree, div080,
+                            );
+                            let dst = (px + 1) * 3;
+                            row[dst] = d[0];
+                            row[dst + 1] = d[1];
+                            row[dst + 2] = d[2];
+                        }
+                    });
+                (pw, ph, padded)
+            } else {
+                (0, 0, Vec::new())
+            };
             out.push(PreparedHdRoi {
                 rect,
                 edge,
@@ -486,6 +509,8 @@ pub(super) fn prepare_hd_rois<'a>(
                 mask,
                 degree,
                 mask_div_080: div080,
+                has_super_res,
+                is_qyg_glint,
                 canon_pad_w: pw,
                 canon_pad_h: ph,
                 canon_padded,

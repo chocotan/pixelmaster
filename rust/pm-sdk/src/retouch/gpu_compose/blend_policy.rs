@@ -157,7 +157,8 @@ pub(super) const fn strategy_for(stage_id: StageId) -> RoiBlendStrategy {
         | StageId::EyelidGen
         | StageId::HairGloss
         | StageId::ToothRepair
-        | StageId::JawlineEnhance => RoiBlendStrategy::MaskSupportOnly,
+        | StageId::JawlineEnhance
+        | StageId::Qyg => RoiBlendStrategy::MaskSupportOnly,
         StageId::ClothesCoarse => RoiBlendStrategy::ClothesTopBottom(ClothesLayer::Coarse),
         StageId::ClothesDetail => RoiBlendStrategy::ClothesTopBottom(ClothesLayer::Detail),
         StageId::BodyNeutralGray => RoiBlendStrategy::BodyNeutralGraySat,
@@ -283,19 +284,16 @@ fn resolve_left_right_split(
         LeftRightChannel::Flw => (ctx.sub.flw_left, ctx.sub.flw_right),
         LeftRightChannel::Sypt => (ctx.sub.sypt_left, ctx.sub.sypt_right),
     };
-    let sypt_no_div = matches!(channel, LeftRightChannel::Sypt);
     if !ctx.has_body_mask && (left > 0.0 || right > 0.0) {
         ResolvedRoiBlend {
             mode: RetouchBlendMode::FlwLeftRight,
             wocan_keep: right,
             sub_params: [left, 0.0, 0.0, 0.0],
-            mask_div_080: if sypt_no_div { false } else { base.mask_div_080 },
+            mask_div_080: false,
             ..base
         }
-    } else if sypt_no_div {
-        resolve_mask_support_only(base)
     } else {
-        resolve_standard_linear(ctx, base)
+        resolve_mask_support_only(base)
     }
 }
 

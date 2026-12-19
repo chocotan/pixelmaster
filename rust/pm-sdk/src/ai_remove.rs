@@ -4,7 +4,7 @@
 //! - SAM 2 Hiera-Tiny (`sam2_hiera_tiny_encoder.onnx` + `sam2_hiera_tiny_decoder.onnx`)
 //! - Depth Anything V2 Small (`depth_anything_v2_small.onnx`)
 //! - Big-LaMa 512 (`lama_fp32_512.onnx`)
-//! - Shared pooled YOLOv8n-Pose (`yolov8n_pose.onnx`) for multi-person detection (up to 24 people)
+//! - Shared pooled D-FINE-S (`person_detector`) for multi-person detection (up to 24 people)
 
 mod blend;
 mod crop;
@@ -36,7 +36,7 @@ use crate::OverlayFrame;
 pub(crate) use blend::overlay_rgba_to_frame;
 pub(crate) use crop::project_faces_with_mapper;
 pub(crate) use inpaint::PreRenderedHdRoi;
-pub(crate) use mask::build_subject_protect_mask_with_optical;
+pub(crate) use mask::{build_subject_protect_mask_with_optical, project_subject_mask};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum SubjectProtectMode {
@@ -715,13 +715,13 @@ impl AiRemoveRuntime {
         let lama = has("lama_inpaint");
         let sam2 = has("sam2_encoder") && has("sam2_decoder");
         let depth = has("depth_anything_v2");
-        let pose = has("yolov8n_pose");
+        let person_detector = has("person_detector");
         serde_json::json!({
             "ready": lama && sam2,
             "lama": lama,
             "sam2": sam2,
             "depth": depth,
-            "passerbyReady": lama && sam2 && pose,
+            "passerbyReady": lama && sam2 && person_detector,
         })
     }
 }

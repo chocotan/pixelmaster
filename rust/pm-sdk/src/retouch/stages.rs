@@ -242,16 +242,16 @@ fn apply_sparse_patch_row(
     if stage_idx == StageId::Sxb.index() {
         // Double-chin (`sxb`):
         // - Master `deg == 0.0` strictly blocks any edit or shadow leak.
-        // - `sxb_master` + `sxb_cd` (`祛除程度`): smoothly boosts crease/bulge removal up to 1.55x
-        //   even when master `retouch_sxb == 100`, or drives removal standalone when master == 0.
+        // - `sxb_master` + `sxb_cd` (`祛除程度`): screen-combined removal strength capped at 1.0
+        //   (eliminates previous 1.55x over-amplification while remaining standalone-compatible).
         // - `sxb_yy` (`阴影程度`): sculpts a warm skin-preserving submental jawline shadow along
-        //   the cached mandible contour (`patch.wocan_mask`), working both standalone and with removal.
+        //   the cached mandible contour (`patch.wocan_mask`) with single low-luma floor protection.
         // - Final safety gate (`patch.body_mask` = `(1 - clothes) * submental_skin_band * (1 - mouth_hand)`)
         //   enforces exact `max_abs == 0` on white shirt collars, clothes, mouth, hands, and upper jawline.
         if deg <= 0.0 {
             return;
         }
-        let rem = (sub.sxb_master + sub.sxb_cd * (1.0 - 0.45 * sub.sxb_master)).clamp(0.0, 1.55);
+        let rem = (sub.sxb_master + sub.sxb_cd * (1.0 - sub.sxb_master)).clamp(0.0, 1.0);
         let yy = sub.sxb_yy.clamp(0.0, 1.0);
         let jmask = if yy > 0.0 {
             patch.wocan_mask.as_deref()
@@ -286,7 +286,7 @@ fn apply_sparse_patch_row(
                 let sw = (yy * jm[m_row + lx] * gate).clamp(0.0, 1.0);
                 if sw > 1e-4 {
                     let lum = 0.299 * rr + 0.587 * gg + 0.114 * bb;
-                    let ht = ((lum - 0.12) / 0.38).clamp(0.0, 1.0);
+                    let ht = ((lum - 0.04) / 0.18).clamp(0.0, 1.0);
                     let head = ht * ht * (3.0 - 2.0 * ht);
                     let eff = sw * head;
                     rr = (rr * (1.0 - eff * 0.125)).clamp(0.0, 1.0);

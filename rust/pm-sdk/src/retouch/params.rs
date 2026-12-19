@@ -55,8 +55,8 @@ impl SparseSubParams {
             blemish_acne: (p.retouch_acne / 100.0).clamp(0.0, 1.0),
             blemish_spot: (p.retouch_spot / 100.0).clamp(0.0, 1.0),
             blemish_texture: (p.retouch_blemish_texture / 100.0).clamp(0.0, 1.0),
-            flw_left: ((p.retouch_flw + p.retouch_flw_left) / 100.0).clamp(0.0, 1.0),
-            flw_right: ((p.retouch_flw + p.retouch_flw_right) / 100.0).clamp(0.0, 1.0),
+            flw_left: (p.retouch_flw.max(p.retouch_flw_left) / 100.0).clamp(0.0, 1.0),
+            flw_right: (p.retouch_flw.max(p.retouch_flw_right) / 100.0).clamp(0.0, 1.0),
             sypt_left: ((p.retouch_sypt + p.retouch_sypt_left) / 100.0).clamp(0.0, 1.0),
             sypt_right: ((p.retouch_sypt + p.retouch_sypt_right) / 100.0).clamp(0.0, 1.0),
             huxu_protect: (p.retouch_huxu_protect / 100.0).clamp(0.0, 1.0),
@@ -1079,6 +1079,7 @@ pub(super) fn recipe_has_l3_grading(
         || params.skin_smooth != 0.0
         || params.skin_whiten != 0.0
         || params.skin_ruddy != 0.0
+        || params.face_bright != 0.0
         || params.lt_exposure != 0.0
     {
         return Ok(true);

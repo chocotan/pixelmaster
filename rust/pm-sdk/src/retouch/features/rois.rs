@@ -94,9 +94,9 @@ impl Context {
             Some(S::ClavicleEnhance) => self.clavicle_rois_v2(),
             Some(S::Sxb | S::JawlineEnhance) => self.sxb_rois(),
             Some(S::BodyNeutralGray) => self.body_medium_tile_rois(),
+            Some(S::BodySkinUnify) => &self.bodies,
             Some(
-                S::BodySkinUnify
-                | S::BodyBlemish
+                S::BodyBlemish
                 | S::BodyBlemishDeep
                 | S::FootVeins
                 | S::StretchMarks,

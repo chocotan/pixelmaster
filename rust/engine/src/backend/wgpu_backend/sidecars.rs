@@ -19,6 +19,19 @@ impl WgpuBackend {
             wgpu_params::portrait::active_face(active_face)?,
         )
     }
+    pub fn set_face_hlf_data(
+        &self,
+        w: u32,
+        h: u32,
+        rgba: &[u8],
+        regions: &[pm_render_contract::semantics::FaceHlfRegion],
+    ) -> Result<()> {
+        let state = self.state()?;
+        state
+            .source
+            .context("face HLF masks require active source")?;
+        self.engine.set_face_hlf_data(w, h, rgba, regions)
+    }
     pub(super) fn publish_local_mask(
         &self,
         w: u32,

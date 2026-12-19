@@ -409,6 +409,9 @@ pub(crate) fn upload_analysis_to_engine(
     if let Some((w, h, rgba)) = masks::build_portrait_mask_rgba(analysis, active_face) {
         engine.set_selected_face_mask_rgba(w, h, &rgba, active_face)?;
     }
+    if let Some((w, h, hlf_rgba, regions)) = masks::build_face_hlf_data(analysis, active_face) {
+        engine.set_face_hlf_data(w, h, &hlf_rgba, &regions)?;
+    }
     if !analysis.retouch_patches.is_empty() {
         let patches: Vec<_> = analysis
             .retouch_patches

@@ -253,7 +253,7 @@ fn legacy_atlas_rejects_invalid_signed_blemish_before_any_clamp_or_profile() {
 
 #[test]
 fn face_bright_is_only_s4_and_never_changes_s3_payload_or_outer_gate() {
-    for value in [0., 1., 52., 100.] {
+    for value in [-100., -52., 0., 1., 52., 100.] {
         let p = AdjustParams {
             face_bright: value,
             ..Default::default()
@@ -322,7 +322,7 @@ fn every_raw_s3_input_is_validated_before_profiles_or_abs_gates_can_hide_errors(
             assert!(pack(&p).is_err(), "unsigned HLF {name}");
         }
     }
-    for invalid in [-1., 100.01, f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+    for invalid in [-100.01, 100.01, f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
         let p = AdjustParams {
             face_bright: invalid,
             ..Default::default()

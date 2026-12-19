@@ -6,11 +6,15 @@ mod cached;
 mod inference;
 mod live;
 mod overlap;
+pub(in crate::retouch) mod qyg_hd_glint;
 
 pub(in crate::retouch) use cached::sparse_deltas_from_cached;
 use inference::collect_or_compute_rois_512;
 pub(in crate::retouch) use live::sparse_deltas;
 use overlap::{normalize_overlapping_patches, normalize_qsf_patches};
+pub(in crate::retouch) use qyg_hd_glint::{
+    QYG_GLINT_ACT_HI, QYG_GLINT_ACT_LO, QYG_GLINT_ATTENUATION,
+};
 
 fn trace_cpu_phase(stage: StageId, phase: &str, started: Instant, ort_ms: f64) {
     if std::env::var_os("PM_RETOUCH_CPU_TIMINGS").is_some() {
@@ -54,7 +58,8 @@ struct PatchOverlapMeta {
 fn endpoint_alpha(stage: StageId, mask: f32) -> f32 {
     if matches!(
         stage,
-        StageId::Qhq
+        StageId::Flw
+            | StageId::Qhq
             | StageId::Qhz
             | StageId::TattooRemove
             | StageId::Hyq
@@ -64,6 +69,7 @@ fn endpoint_alpha(stage: StageId, mask: f32) -> f32 {
             | StageId::ToothRepair
             | StageId::Sypt
             | StageId::JawlineEnhance
+            | StageId::Qyg
     ) {
         if mask > 0.0 {
             1.0
@@ -237,9 +243,14 @@ pub(in crate::retouch) fn can_use_gpu512_for_stage(
     ch: u32,
     miss_in_region: bool,
 ) -> bool {
-    if !StageId::from_index(stage).is_some_and(StageId::gpu512_eligible) {
+    let stage_id = StageId::from_index(stage);
+    if !stage_id.is_some_and(StageId::gpu512_eligible) {
         return false;
     }
+    let qyg_edge = (stage_id == Some(StageId::Qyg)).then_some(match StageId::Qyg.spec().exec {
+        ExecKind::RoiPatch { edge, .. } => edge as u32,
+        ExecKind::TiledFullFrame { .. } => 512,
+    });
     let rx0 = origin[0];
     let ry0 = origin[1];
     let rx1 = rx0.saturating_add(cw);
@@ -256,6 +267,13 @@ pub(in crate::retouch) fn can_use_gpu512_for_stage(
         let cb = rb.min(ry1);
         if cr <= cl || cb <= ct {
             continue;
+        }
+        // Native ROI exceeding 512px needs per-pixel HD `+HF` micro-glint attenuation on the
+        // pre-upsampled sparse patch (still GPU-composited via `plan_sparse_stage`).
+        if let Some(edge) = qyg_edge {
+            if (rr - rl).max(rb - rt) > edge {
+                return false;
+            }
         }
         if miss_in_region && (rl < rx0 || rt < ry0 || rr > rx1 || rb > ry1) {
             return false;
