@@ -120,7 +120,7 @@ impl PortraitStage {
                 let (_, semantics) = inputs.masks();
                 ensure!(
                     !params.makeup.needs_semantics() || semantics.is_some(),
-                    "active S6 requires four-person x17 semantic bank"
+                    "active S6 requires a source semantic bank"
                 );
                 if params.makeup.stereo_highlight > 0.1
                     || params.makeup.stereo_shadow > 0.1
@@ -355,7 +355,7 @@ impl PortraitStage {
             Some(resources),
             portrait.selected_slot_mask,
         )?;
-        batch.reserve_buffers(pool, std::mem::size_of::<crate::uniforms::makeup::MakeupUniform>() as u64)?;
+        batch.reserve_buffers(pool, node.buffer_bytes())?;
         node.encode(&ctx.device, encoder.as_mut().unwrap(), input, &output)?;
         // The next frame starts after final readback, so this registry cannot change mid-submit.
         drop(node);

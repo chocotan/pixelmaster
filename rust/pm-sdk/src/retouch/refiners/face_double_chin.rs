@@ -69,7 +69,7 @@ impl JawSubmentalGeom {
     }
 
     fn from_canvas(context: &Context, roi: Roi) -> Option<Self> {
-        let face_id = context.analysis.slot_faces.get(roi.slot).copied().unwrap_or(-1);
+        let face_id = context.slot_faces[roi.slot];
         let fid = usize::try_from(face_id).ok()?;
         let face = context.analysis.context.faces.get(fid)?;
         if face.landmarks.len() != 106 {
@@ -153,7 +153,7 @@ fn hand_capsules(
     to_coord: impl Fn([f64; 2]) -> Option<[f32; 2]>,
     ref_scale: f32,
 ) -> Vec<HandCapsule> {
-    let face_id = context.analysis.slot_faces.get(roi.slot).copied().unwrap_or(-1);
+    let face_id = context.slot_faces[roi.slot];
     let Some(pose) = context.pose_for_slot(roi.slot, face_id) else {
         return Vec::new();
     };
@@ -225,7 +225,7 @@ fn eval_semantic_keep(context: &Context, gx: f64, gy: f64, slot: usize) -> (f32,
     }
     let hair = context.mask(gx, gy, slot, 5);
     let mut other = 0.0f32;
-    for s in 0..4 {
+    for s in 0..context.slot_count() {
         if s != slot {
             other = other.max(context.mask(gx, gy, s, 0));
         }

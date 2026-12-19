@@ -12,7 +12,7 @@ use super::{
         prepare_height, HeightPrepareErrorKind, OrientedHeightStatus, PreparedOrientedHeight,
     },
     body_shaping_legs::{
-        measure_pose_sole_point, prepare_long_legs_with_soles, LegDisposition, PreparedLegWarp,
+        measure_sole, prepare_long_legs_with_soles, LegDisposition, PreparedLegWarp,
     },
     dense,
     neck_local_warp::PreparedNeckLocalWarp,
@@ -435,11 +435,13 @@ impl<'a> PreparedBodyProgram<'a> {
         if p.long_legs != 0.0 || p.body_height != 0.0 {
             let mut poses = a.context.poses.clone();
             let mut sole_points: Vec<Option<[f32; 2]>> = Vec::with_capacity(poses.len());
+            let bank = a.bank();
             for (pose_idx, pose) in poses.iter_mut().enumerate() {
-                let raw_sole = a.local_tone_bank.as_deref().and_then(|bank| {
-                    measure_pose_sole_point(
-                        &a.context.poses[pose_idx],
+                let raw_sole = bank.and_then(|bank| {
+                    measure_sole(
+                        pose,
                         bank,
+                        Some(a.owner_for_pose(pose_idx)?),
                         [a.proxy_width, a.proxy_height],
                         [a.source_width, a.source_height],
                     )

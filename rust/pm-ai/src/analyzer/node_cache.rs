@@ -31,8 +31,8 @@ use std::{
     sync::{Arc, Mutex},
 };
 
-const NODE_KEY_MAGIC: &[u8] = b"pm-analysis-node-key-v3-area-rgb8\0";
-const NODE_BLOB_MAGIC: &[u8] = b"PMANOD01";
+const NODE_KEY_MAGIC: &[u8] = b"pm-analysis-node-key-v4-owners50\0";
+const NODE_BLOB_MAGIC: &[u8] = b"PMANOD02";
 const MAX_NODE_BLOB_BYTES: usize = 256 * 1024 * 1024;
 const MAX_FACES: usize = 256;
 const MAX_POSES: usize = 256;
@@ -101,7 +101,7 @@ pub(crate) enum NodePayload {
         pixels: Option<Vec<u8>>,
         hat_mask: Option<Vec<u8>>,
         fine_masks: body_parser::FineMaskSlots,
-        slots: [i32; 4],
+        slots: super::Slots,
     },
     Conditions(Vec<Option<BodyConditionPrediction>>),
     Flows(Vec<Option<FaceFlowField>>),
@@ -474,7 +474,7 @@ pub(crate) fn digest_people(faces: &[Face], poses: &[PoseInstance]) -> [u8; 32] 
     h.finalize().into()
 }
 
-pub(crate) fn digest_bank(pixels: Option<&[u8]>, slots: [i32; 4]) -> [u8; 32] {
+pub(crate) fn digest_bank(pixels: Option<&[u8]>, slots: super::Slots) -> [u8; 32] {
     let mut h = Sha256::new();
     h.update(b"port:bank\0");
     for s in slots {
@@ -836,7 +836,7 @@ fn encode_node_blob(port: &'static str, payload: &NodePayload, proxy_dims: (u32,
             fine_masks,
             slots,
         } => {
-            raw.push(9u8); // bank v9 includes fine ROI masks
+            raw.push(10u8); // owner directory and fine ROIs
             for s in slots {
                 write_i32(&mut raw, *s);
             }
@@ -950,28 +950,21 @@ fn decode_node_blob(
         1 => NodePayload::Faces(decode_faces(&mut cur)?),
         2 => NodePayload::Poses(decode_poses(&mut cur)?),
         5 => NodePayload::PersonBoxes(decode_person_boxes(&mut cur, proxy_dims)?),
-        9 => {
-            let slots = [
-                read_i32(&mut cur)?,
-                read_i32(&mut cur)?,
-                read_i32(&mut cur)?,
-                read_i32(&mut cur)?,
-            ];
+        10 => {
+            let mut slots = [-1; super::PERSON_SLOTS];
+            for (i, slot) in slots.iter_mut().enumerate() {
+                *slot = read_i32(&mut cur)?;
+                if *slot != -1 && *slot != i as i32 { return None; }
+            }
             let pixels = match read_u8(&mut cur)? {
                 0 => None,
                 1 => {
-                    let expected = (proxy_dims.0 as usize)
-                        .checked_mul(proxy_dims.1 as usize)?
-                        .checked_mul(body_parser::LOCAL_TONE_CHANNELS)?;
-                    let len = read_u64(&mut cur)? as usize;
-                    if len != expected {
-                        return None;
-                    }
-                    let mut buf = Vec::new();
-                    buf.try_reserve_exact(len).ok()?;
-                    buf.resize(len, 0);
-                    cur.read_exact(&mut buf).ok()?;
-                    Some(buf)
+                    let len = usize::try_from(read_u64(&mut cur)?).ok()?;
+                    let bytes = raw.get(cur.position() as usize..)?.get(..len)?;
+                    let bank = super::SemanticBank::new(bytes, proxy_dims.0 as usize, proxy_dims.1 as usize)?;
+                    if slots[bank.slots()..].iter().any(|&f| f >= 0) { return None; }
+                    cur.set_position(cur.position() + len as u64);
+                    Some(bytes.to_vec())
                 }
                 _ => return None,
             };

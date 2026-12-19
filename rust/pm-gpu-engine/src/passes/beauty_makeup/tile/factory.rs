@@ -14,7 +14,7 @@ use crate::{
 use anyhow::{ensure, Result};
 use pm_render_contract::eye_highlight::EyeHighlightBank;
 use pm_render_contract::gpu_abi::MakeupSlotMask;
-use pm_render_contract::semantics::{FaceMaskChannel, LocalToneSemantic, PERSON_SLOTS};
+use pm_render_contract::semantics::PERSON_SLOTS;
 use wgpu::util::DeviceExt;
 
 /// Ownership witness stamped by the producer at creation; retain the canonical
@@ -59,14 +59,14 @@ impl<'a> MakeupTileTexture<'a> {
     }
 }
 #[derive(Clone, Copy)]
-pub struct MakeupTileInputs<'a> {
+pub struct MakeupTileInputs<'a, const N: usize = PERSON_SLOTS> {
     pub full_source: [u32; 2],
     pub producer: MakeupTileProducerKey,
     /// Canonical device used by the selected-face/semantic buffer producer.
     pub mask_owner: &'a wgpu::Device,
     /// Full original-source masks; their extent is never a tile extent.
     pub masks: MakeupMasks<'a>,
-    pub poses: Option<[FacePose; PERSON_SLOTS]>,
+    pub poses: Option<[FacePose; N]>,
     /// Per-eye catchlight bank shared by every tile (source-normalized ROIs).
     pub eye_highlight: Option<&'a EyeHighlightBank>,
 }
@@ -107,7 +107,7 @@ impl<'ctx> MakeupTileFactory<'ctx> {
         registry: &'a mut LutRegistry,
         plan: &'a MakeupTilePlan,
         params: &MakeupParams,
-        inputs: MakeupTileInputs<'a>,
+        inputs: MakeupTileInputs<'a, { pm_render_contract::semantics::DENSE_SLOTS }>,
         images: MakeupTileImages<'a>,
         reservation: &'a MakeupTileReservation,
     ) -> Result<MakeupTileNode<'a, 'ctx>> {
@@ -116,10 +116,17 @@ impl<'ctx> MakeupTileFactory<'ctx> {
             registry,
             plan,
             params,
-            inputs,
+            MakeupTileInputs {
+                poses: inputs.poses.map(|page| std::array::from_fn(|i| page.get(i).copied().unwrap_or_default())),
+                full_source: inputs.full_source,
+                producer: inputs.producer,
+                mask_owner: inputs.mask_owner,
+                masks: inputs.masks,
+                eye_highlight: inputs.eye_highlight,
+            },
             images,
             reservation,
-            MakeupSlotMask::All.to_uniform_u32(),
+            MakeupSlotMask::UNIFORM_ALL,
         )
     }
     #[allow(clippy::too_many_arguments)]
@@ -132,7 +139,7 @@ impl<'ctx> MakeupTileFactory<'ctx> {
         inputs: MakeupTileInputs<'a>,
         images: MakeupTileImages<'a>,
         reservation: &'a MakeupTileReservation,
-        selected_slot_mask: u32,
+        selected_slot_mask: u64,
     ) -> Result<MakeupTileNode<'a, 'ctx>> {
         let ctx = self.context;
         ctx.check()?;
@@ -173,7 +180,10 @@ impl<'ctx> MakeupTileFactory<'ctx> {
         let active = plan.dispatches > 0;
         let mut packed = params.pack();
         packed.flags[1] = u32::from(self.boundary.domain() == MakeupDomain::NativeDisplaySrgb);
-        packed.flags[2] = MakeupSlotMask::from_uniform_u32(selected_slot_mask).to_uniform_u32();
+        let mut inputs = inputs;
+        if params.eye_bright <= 0. {
+            inputs.eye_highlight = None;
+        }
         let bindings = if active {
             images
                 .source
@@ -218,35 +228,7 @@ impl<'ctx> MakeupTileFactory<'ctx> {
                     "S6 tile image/fields/scratch/assets alias"
                 );
             }
-            packed.face_mask = [
-                inputs.masks.face.metadata.width,
-                inputs.masks.face.metadata.height,
-                FaceMaskChannel::COUNT as u32,
-                1,
-            ];
-            if let Some(s) = inputs.masks.semantics {
-                packed.semantic_mask = [
-                    s.metadata.width,
-                    s.metadata.height,
-                    LocalToneSemantic::BANK_STRIDE as u32,
-                    1,
-                ];
-            }
-            for (i, pose) in inputs.poses.unwrap_or_default().iter().enumerate() {
-                packed.pose[2 * i] = [
-                    pose.source_to_template[0][0],
-                    pose.source_to_template[0][1],
-                    pose.source_to_template[0][2],
-                    f32::from(pose.valid),
-                ];
-                packed.pose[2 * i + 1] = [
-                    pose.source_to_template[1][0],
-                    pose.source_to_template[1][1],
-                    pose.source_to_template[1][2],
-                    0.,
-                ];
-            }
-            super::super::eyes::pack_highlight(&mut packed, inputs.eye_highlight);
+            super::super::pack_inputs(&mut packed, ordinary, selected_slot_mask);
             let bindings = luts::prepare(ctx, pool, registry, params)?;
             packed.lut_offsets = bindings.offsets;
             Some(bindings)

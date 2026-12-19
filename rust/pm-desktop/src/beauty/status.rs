@@ -16,11 +16,10 @@ pub(super) struct PortraitStatus {
     pub(super) selectable_faces: Vec<u32>,
 }
 
-pub(super) fn derive_selectable_faces(faces: u32, slot_faces: [i32; 4], out: &mut Vec<u32>) {
+pub(super) fn derive_selectable_faces(faces: u32, slot_faces: impl AsRef<[i32]>, out: &mut Vec<u32>) {
     out.clear();
-    for &face_id in &slot_faces {
-        // Backend accepts integer face indices in 0..=3 with an active semantic slot.
-        if (0..=3).contains(&face_id) {
+    for &face_id in slot_faces.as_ref() {
+        if (0..pm_render_contract::semantics::PERSON_SLOTS as i32).contains(&face_id) {
             let idx = face_id as u32;
             if idx < faces && !out.contains(&idx) {
                 out.push(idx);
@@ -50,9 +49,9 @@ pub(super) fn render_status(
         None
     };
     let unavailable = checks.unavailable_count();
-    let (faces, poses, slot_faces) = match portrait {
-        Some(Ok((f, p, sf))) => (f, p, sf),
-        _ => (0, 0, [-1; 4]),
+    let (faces, poses, slot_faces) = match &portrait {
+        Some(Ok((f, p, sf))) => (*f, *p, sf.as_slice()),
+        _ => (0, 0, &[][..]),
     };
     status.faces_count = faces;
     derive_selectable_faces(faces, slot_faces, &mut status.selectable_faces);

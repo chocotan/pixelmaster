@@ -17,6 +17,8 @@ fn falloff(distance: f32, feather: f32) -> f32 {
 }
 fn byte_at(x: i32, y: i32, channel: u32) -> f32 {
     let q = clamp(vec2<i32>(x, y), vec2<i32>(0), vec2<i32>(p.semantics.xy) - vec2<i32>(1));
+    if p.semantics.z==69u {return sparse_byte(vec2u(q),channel);}
+    if channel>=68u {return 0.;}
     let i = (u32(q.y) * p.semantics.x + u32(q.x)) * 68u + channel;
     return f32((semantic_bank[i / 4u] >> ((i % 4u) * 8u)) & 255u);
 }
@@ -33,10 +35,12 @@ fn semantic(q: vec2<f32>, mask: u32, channel: u32) -> f32 {
         return 0.0;
     }
     if mask == 0u {
-        return max(sample_semantic(q, channel), max(sample_semantic(q, 17u+channel),
-            max(sample_semantic(q, 34u+channel), sample_semantic(q, 51u+channel))));
+        var count=4u;if p.semantics.z==69u {count=semantic_bank[1u];}
+        var value=0.;
+        for(var i=0u;i<count;i++) {value=max(value,sample_semantic(q,i*17u+channel));}
+        return value;
     }
-    return sample_semantic(q, min(mask-2u, 3u)*17u+channel);
+    return sample_semantic(q, (mask-2u)*17u+channel);
 }
 fn primitive(r: Record, s: vec2<f32>, rgb: vec3<f32>, ai: vec2<f32>) -> f32 {
     let kind = u32(r.v[0].x);
@@ -109,4 +113,20 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
         packed[slot/4u] = packed[slot/4u] | (result << ((slot%4u)*8u));
     }
     bank[id.y*p.source_proxy.z+id.x] = packed;
+}
+
+// ROI1: header (magic, owner count, extent), five words per owner, background, ROI bytes.
+fn sparse_byte(at:vec2u,ch:u32)->f32 {
+    let owner=ch/17u;
+    let count=semantic_bank[1u];
+    if owner>=count {return 0.;}
+    var index=16u+count*20u+at.y*semantic_bank[2u]+at.x;
+    if ch!=11u {
+        let d=4u+owner*5u;
+        let lo=vec2u(semantic_bank[d],semantic_bank[d+1u]);
+        let hi=vec2u(semantic_bank[d+2u],semantic_bank[d+3u]);
+        if any(at<lo) || any(at>=hi) {return 0.;}
+        index=semantic_bank[d+4u]+((at.y-lo.y)*(hi.x-lo.x)+at.x-lo.x)*17u+ch%17u;
+    }
+    return f32((semantic_bank[index/4u]>>((index%4u)*8u))&255u);
 }

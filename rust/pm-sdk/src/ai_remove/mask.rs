@@ -5,9 +5,7 @@ use anyhow::Result;
 use image::GrayImage;
 use pm_ai::{
     analyzer::PhotoAnalysis,
-    body_parser::{
-        LocalToneSemantic, LOCAL_TONE_CHANNELS, LOCAL_TONE_PERSON_SLOTS, LOCAL_TONE_SEMANTICS,
-    },
+    body_parser::LocalToneSemantic,
     depth::DepthMap,
     inpaint::dilate_disk_mask,
     passerby::{combine_passerby_masks, PersonDetection, ScoredPerson},
@@ -491,40 +489,26 @@ pub(crate) fn project_subject_mask(
         return None;
     }
     let analysis = analysis?;
-    let bank = analysis.local_tone_bank.as_ref()?;
+    let bank = analysis.bank()?;
     let (pw, ph) = (analysis.proxy_width, analysis.proxy_height);
-    if pw == 0 || ph == 0 || bank.len() < (pw * ph) as usize * LOCAL_TONE_CHANNELS {
-        return None;
-    }
-
-    let mut small = GrayImage::new(pw, ph);
+    let channels = [LocalToneSemantic::WholePerson, LocalToneSemantic::Clothes];
+    let count = if mode == SubjectProtectMode::SubjectRelated { 2 } else { 1 };
+    let mut coverage = crate::masks::union_mask(bank, pw as usize, ph as usize, &channels[..count]);
     let mut any = false;
-    let whole_ch = LocalToneSemantic::WholePerson as usize;
-    let clothes_ch = LocalToneSemantic::Clothes as usize;
-
-    for y in 0..ph {
-        for x in 0..pw {
-            let base = (y as usize * pw as usize + x as usize) * LOCAL_TONE_CHANNELS;
-            let mut max_v = 0u8;
-            for slot in 0..LOCAL_TONE_PERSON_SLOTS {
-                let s_off = base + slot * LOCAL_TONE_SEMANTICS;
-                max_v = max_v.max(bank[s_off + whole_ch]);
-                if mode == SubjectProtectMode::SubjectRelated {
-                    max_v = max_v.max(bank[s_off + clothes_ch]);
-                }
+    for (i, v) in coverage.iter_mut().enumerate() {
+        *v = if *v <= SUBJECT_SEMANTIC_THRESHOLD {
+            0
+        } else {
+            any = true;
+            // Keep the primary silhouette separable when neighboring slots touch it.
+            if mark_primary && bank.slot(i, 0)[LocalToneSemantic::WholePerson as usize] <= SUBJECT_SEMANTIC_THRESHOLD {
+                128
+            } else {
+                MASK_ON
             }
-            if max_v > SUBJECT_SEMANTIC_THRESHOLD {
-                // Keep the primary silhouette separable when neighboring slots touch it.
-                let value = if mark_primary && bank[base + whole_ch] <= SUBJECT_SEMANTIC_THRESHOLD {
-                    128
-                } else {
-                    MASK_ON
-                };
-                small.put_pixel(x, y, image::Luma([value]));
-                any = true;
-            }
-        }
+        };
     }
+    let small = GrayImage::from_raw(pw, ph, coverage)?;
     if !any {
         return None;
     }

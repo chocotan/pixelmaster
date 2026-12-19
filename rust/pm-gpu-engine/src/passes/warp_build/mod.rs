@@ -33,13 +33,13 @@ pub struct WarpResourcePlan {
 impl WarpBuild {
     pub fn resource_plan(params: &WarpBuildParams, anchor_count: u32) -> Result<WarpResourcePlan> {
         params.validate()?;
-        ensure!(anchor_count <= 512, "geometry anchor count exceeds 512");
+        ensure!(anchor_count as usize <= GeometryAnchors::MAX_ROWS, "geometry anchor count exceeds {}", GeometryAnchors::MAX_ROWS);
         let row_bytes = (params.field_size[0]*8).div_ceil(256)*256;
         let output_buffer_bytes = u64::from(row_bytes)*u64::from(params.field_size[1]);
         Ok(WarpResourcePlan {
             output: TextureKey { width: params.field_size[0], height: params.field_size[1], format: wgpu::TextureFormat::Rg32Float },
             row_bytes,
-            required_buffer_bytes: output_buffer_bytes + u64::from(anchor_count.max(1))*16 + 8*32 + 48,
+            required_buffer_bytes: output_buffer_bytes + GeometryAnchors::buffer_bytes(anchor_count as usize) + 48,
             output_buffer_bytes,
             output_texture_bytes: u64::from(params.field_size[0])*u64::from(params.field_size[1])*8,
         })

@@ -12,6 +12,20 @@ pub struct MaskMetadata {
     pub channels: u32,
 }
 impl MaskMetadata {
+    pub fn is_semantic(self) -> bool { matches!(self.channels, 68 | 69) }
+    pub fn validate_bytes(self, bytes: &[u8]) -> Result<()> {
+        if self.is_semantic() {
+            let bank = pm_render_contract::semantics::Bank::new(bytes, self.width as usize, self.height as usize);
+            ensure!(bank.is_some_and(|b| b.channels() == self.channels), "invalid semantic bank layout");
+        } else {
+            ensure!(self.byte_len()? == bytes.len() as u64, "mask payload length mismatch");
+        }
+        Ok(())
+    }
+    pub fn valid_length(self, len:u64) -> bool {
+        if self.channels == 69 { len % 2 == 1 && len <= 512 << 20 && len >= u64::from(self.width)*u64::from(self.height) + 116 }
+        else { self.byte_len().ok() == Some(len) }
+    }
     pub fn byte_len(self) -> Result<u64> {
         ensure!(
             self.width > 0 && self.height > 0 && (1..=68).contains(&self.channels),
@@ -68,8 +82,9 @@ pub fn upload_mask(
     bytes: &[u8],
     available_bytes: u64,
 ) -> Result<UploadedMask> {
-    let byte_len = metadata.byte_len()?;
-    let packed = metadata.packed_byte_len()?;
+    metadata.validate_bytes(bytes)?;
+    let byte_len = bytes.len() as u64;
+    let packed = byte_len.div_ceil(4)*4;
     ensure!(
         bytes.len() as u64 == byte_len,
         "mask byte length does not match metadata"
@@ -100,7 +115,7 @@ pub fn control_extent(
     custom: Option<MaskMetadata>,
     purpose: RenderPurpose,
 ) -> Result<(u32, u32)> {
-    ai.byte_len()?;
+    if ai.channels != 69 { ai.byte_len()?; }
     if let Some(custom) = custom {
         custom.byte_len()?;
         ensure!(custom.channels <= 8, "custom mask supports at most 8 channels");
@@ -309,15 +324,14 @@ fn binding(mask: PackedMask<'_>) -> wgpu::BindingResource<'_> {
     wgpu::BindingResource::Buffer(wgpu::BufferBinding {
         buffer: mask.buffer,
         offset: 0,
-        size: wgpu::BufferSize::new(mask.metadata.packed_byte_len().expect("validated metadata")),
+        size: wgpu::BufferSize::new(mask.byte_len.div_ceil(4)*4),
     })
 }
 
 fn validate_mask(device: &wgpu::Device, mask: PackedMask<'_>) -> Result<()> {
-    let expected = mask.metadata.byte_len()?;
-    let packed = mask.metadata.packed_byte_len()?;
+    let packed = mask.byte_len.div_ceil(4)*4;
     ensure!(
-        mask.byte_len == expected
+        mask.metadata.valid_length(mask.byte_len)
             && mask.buffer.size() >= packed
             && mask.buffer.usage().contains(wgpu::BufferUsages::STORAGE)
             && packed <= u64::from(device.limits().max_storage_buffer_binding_size),

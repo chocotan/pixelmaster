@@ -1,4 +1,4 @@
-use pm_ai::body_parser::{LocalToneSemantic, LOCAL_TONE_PERSON_SLOTS};
+use pm_ai::body_parser::LocalToneSemantic;
 
 use crate::retouch::dsp::{bilinear, smoothstep};
 use crate::retouch::features::{Context, MaskMode, Roi};
@@ -11,8 +11,8 @@ impl Context {
         self.wrinkle_heads.get_or_init(|| {
             let exp = if self.warp_active { 1.30 } else { 1.26 };
             let mut rois = Vec::new();
-            for slot in 0..LOCAL_TONE_PERSON_SLOTS {
-                let face_id = self.analysis.slot_faces.get(slot).copied().unwrap_or(-1);
+            for slot in 0..self.slot_count() {
+                let face_id = self.slot_faces[slot];
                 if self.active_face.is_some_and(|id| id != face_id) {
                     continue;
                 }
@@ -34,8 +34,8 @@ impl Context {
         self.sxb_heads.get_or_init(|| {
             let mut rois = Vec::new();
             let sxb_exp = if self.warp_active { 1.52 } else { 1.42 };
-            for slot in 0..LOCAL_TONE_PERSON_SLOTS {
-                let face_id = self.analysis.slot_faces.get(slot).copied().unwrap_or(-1);
+            for slot in 0..self.slot_count() {
+                let face_id = self.slot_faces[slot];
                 if self.active_face.is_some_and(|id| id != face_id) {
                     continue;
                 }
@@ -78,8 +78,8 @@ impl Context {
             let h_i = self.canvas.1 as i64;
             let head_exp = if self.warp_active { 1.55 } else { 1.4 };
 
-            for slot in 0..LOCAL_TONE_PERSON_SLOTS {
-                let face_id = self.analysis.slot_faces.get(slot).copied().unwrap_or(-1);
+            for slot in 0..self.slot_count() {
+                let face_id = self.slot_faces[slot];
                 if self.active_face.is_some_and(|id| id != face_id) {
                     continue;
                 }
@@ -237,7 +237,7 @@ impl Context {
     /// True when a single-eye ROI corresponds to viewer-right eye (needs canonical horizontal flip
     /// into left-eye orientation for `eyelid_gen.onnx`, then unflip of predicted delta).
     pub(crate) fn is_viewer_right_eye(&self, roi: Roi) -> bool {
-        let face_id = self.analysis.slot_faces.get(roi.slot).copied().unwrap_or(-1);
+        let face_id = self.slot_faces[roi.slot];
         let Some(regions) = usize::try_from(face_id)
             .ok()
             .and_then(|id| self.analysis.context.faces.get(id))
@@ -272,7 +272,7 @@ impl Context {
     /// `ey = (-sin, cos)` always points anatomically downward (eyes -> nose/mouth/chin),
     /// even for 180-degree rotated or mirrored faces.
     pub(crate) fn eye_axis_in_output(&self, slot: usize) -> [f32; 2] {
-        let face_id = self.analysis.slot_faces.get(slot).copied().unwrap_or(-1);
+        let face_id = self.slot_faces[slot];
         let Some(face) = usize::try_from(face_id)
             .ok()
             .and_then(|id| self.analysis.context.faces.get(id))
@@ -332,7 +332,7 @@ impl Context {
     /// Projected `[cx, cy, radius]` eye centers in output canvas pixel coordinates for `slot`,
     /// used to locate dark pupil/iris cores even when iris semantic probability is low.
     pub(crate) fn eye_centers_in_output(&self, slot: usize) -> Vec<[f64; 3]> {
-        let face_id = self.analysis.slot_faces.get(slot).copied().unwrap_or(-1);
+        let face_id = self.slot_faces[slot];
         let Some(regions) = usize::try_from(face_id)
             .ok()
             .and_then(|id| self.analysis.context.faces.get(id))
@@ -358,8 +358,8 @@ impl Context {
     pub(super) fn eye_hxs_rois(&self) -> &[Roi] {
         self.eye_hxs_rois.get_or_init(|| {
             let mut rois = Vec::new();
-            for slot in 0..LOCAL_TONE_PERSON_SLOTS {
-                let face_id = self.analysis.slot_faces.get(slot).copied().unwrap_or(-1);
+            for slot in 0..self.slot_count() {
+                let face_id = self.slot_faces[slot];
                 if self.active_face.is_some_and(|id| id != face_id) {
                     continue;
                 }
@@ -405,9 +405,6 @@ impl Context {
         self.mouth_teeth_rois.get_or_init(|| {
             let mut rois = Vec::new();
             let a = &self.analysis;
-            let Some(bank) = a.local_tone_bank.as_deref() else {
-                return rois;
-            };
             let (pw, ph) = (a.proxy_width as usize, a.proxy_height as usize);
             if pw == 0 || ph == 0 {
                 return rois;
@@ -416,12 +413,10 @@ impl Context {
             let sx = sw / pw as f64;
             let sy = sh / ph as f64;
             let warp_scale = if self.warp_active { 1.08 } else { 1.0 };
-            let stride = pm_ai::body_parser::LOCAL_TONE_CHANNELS;
-            let s_stride = pm_ai::body_parser::LOCAL_TONE_SEMANTICS;
             let teeth_ch = LocalToneSemantic::Teeth as usize;
 
-            for slot in 0..LOCAL_TONE_PERSON_SLOTS {
-                let face_id = a.slot_faces.get(slot).copied().unwrap_or(-1);
+            for slot in 0..self.slot_count() {
+                let face_id = self.slot_faces[slot];
                 if self.active_face.is_some_and(|id| id != face_id) {
                     continue;
                 }
@@ -434,9 +429,8 @@ impl Context {
                 let (mut tl, mut tt, mut tr, mut tb) = (pw, ph, 0usize, 0usize);
                 let mut count = 0usize;
                 for y in y_lo..y_hi {
-                    let row_off = y * pw * stride + slot * s_stride + teeth_ch;
                     for x in x_lo..x_hi {
-                        if bank[row_off + x * stride] > 100 {
+                        if self.slot_pixel(y * pw + x, slot)[teeth_ch] > 100 {
                             count += 1;
                             if x < tl { tl = x; }
                             if y < tt { tt = y; }
@@ -504,30 +498,22 @@ impl Context {
         self.lip_heads.get_or_init(|| {
             let mut rois = Vec::new();
             let a = &self.analysis;
-            let bank = a.local_tone_bank.as_deref();
             let (pw, ph) = (a.proxy_width as usize, a.proxy_height as usize);
             let (sw, sh) = (a.source_width as f64, a.source_height as f64);
             let sx = if pw > 0 { sw / pw as f64 } else { 0.0 };
             let sy = if ph > 0 { sh / ph as f64 } else { 0.0 };
             let warp_scale = if self.warp_active { 1.08 } else { 1.0 };
-            let stride = pm_ai::body_parser::LOCAL_TONE_CHANNELS;
-            let s_stride = pm_ai::body_parser::LOCAL_TONE_SEMANTICS;
             let lips_ch = LocalToneSemantic::Lips as usize;
 
-            for slot in 0..LOCAL_TONE_PERSON_SLOTS {
-                let face_id = a.slot_faces.get(slot).copied().unwrap_or(-1);
+            for slot in 0..self.slot_count() {
+                let face_id = self.slot_faces[slot];
                 if self.active_face.is_some_and(|id| id != face_id) {
                     continue;
                 }
-                if let (Some(bank), Some(face)) = (
-                    bank,
-                    usize::try_from(face_id)
-                        .ok()
-                        .and_then(|id| a.context.faces.get(id)),
-                ) {
+                if let Some(face) = usize::try_from(face_id).ok().and_then(|id| a.context.faces.get(id)) {
                     if face.landmarks.len() == pm_ai::anatomy::lm106::COUNT
                         && mouth_lips_hull_coverage(
-                            bank,
+                            self,
                             pw,
                             ph,
                             sw,
@@ -543,7 +529,7 @@ impl Context {
 
                 // Tier 1: scan `LocalToneSemantic::Lips` (> 115, matching `>= 0.45`) inside face bbox.
                 let mut mouth_center_w: Option<(f64, f64, f64)> = None;
-                if let Some(bank) = bank {
+                {
                     let [fl, ft, fr, fb] = self.raw_bounds[slot][1];
                     if fr > fl && fb > ft && pw > 0 && ph > 0 {
                         let (x_lo, y_lo) = (fl.min(pw), ft.min(ph));
@@ -551,9 +537,8 @@ impl Context {
                         let (mut ll, mut lt, mut lr, mut lb) = (pw, ph, 0usize, 0usize);
                         let mut count = 0usize;
                         for y in y_lo..y_hi {
-                            let row_off = y * pw * stride + slot * s_stride + lips_ch;
                             for x in x_lo..x_hi {
-                                if bank[row_off + x * stride] > 115 {
+                                if self.slot_pixel(y * pw + x, slot)[lips_ch] > 115 {
                                     count += 1;
                                     if x < ll { ll = x; }
                                     if y < lt { lt = y; }
@@ -653,8 +638,8 @@ impl Context {
             if sw <= 0.0 || sh <= 0.0 {
                 return rois;
             }
-            for slot in 0..LOCAL_TONE_PERSON_SLOTS {
-                let face_id = a.slot_faces.get(slot).copied().unwrap_or(-1);
+            for slot in 0..self.slot_count() {
+                let face_id = self.slot_faces[slot];
                 if self.active_face.is_some_and(|id| id != face_id) {
                     continue;
                 }
@@ -733,17 +718,14 @@ impl Context {
         self.neck_heads.get_or_init(|| {
             let mut rois = Vec::new();
             let a = &self.analysis;
-            let bank = a.local_tone_bank.as_deref();
             let (pw, ph) = (a.proxy_width as usize, a.proxy_height as usize);
             let (sw, sh) = (a.source_width as f64, a.source_height as f64);
             let sx = if pw > 0 { sw / pw as f64 } else { 0.0 };
             let sy = if ph > 0 { sh / ph as f64 } else { 0.0 };
-            let stride = pm_ai::body_parser::LOCAL_TONE_CHANNELS;
-            let s_stride = pm_ai::body_parser::LOCAL_TONE_SEMANTICS;
             let neck_ch = LocalToneSemantic::NeckSkin as usize;
 
-            for slot in 0..LOCAL_TONE_PERSON_SLOTS {
-                let face_id = a.slot_faces.get(slot).copied().unwrap_or(-1);
+            for slot in 0..self.slot_count() {
+                let face_id = self.slot_faces[slot];
                 if self.active_face.is_some_and(|id| id != face_id) {
                     continue;
                 }
@@ -752,13 +734,13 @@ impl Context {
                     .map_or(0.0, |[fx0, fy0, fx1, fy1]| (fx1 - fx0).max(fy1 - fy0).max(1.0));
 
                 let mut neck_bbox: Option<[f64; 4]> = None;
-                if let Some(bank) = bank {
-                    if pw > 0 && ph > 0 {
+                {
+                    let [l, t, r, b] = self.slots[slot].rect;
+                    if r > l && b > t {
                         let (mut nl, mut nt, mut nr, mut nb) = (pw, ph, 0usize, 0usize);
-                        for y in 0..ph {
-                            let row_off = y * pw * stride + slot * s_stride + neck_ch;
-                            for x in 0..pw {
-                                if bank[row_off + x * stride] > 12 {
+                        for y in t..b {
+                            for x in l..r {
+                                if self.slot_pixel(y * pw + x, slot)[neck_ch] > 12 {
                                     if x < nl { nl = x; }
                                     if y < nt { nt = y; }
                                     if x + 1 > nr { nr = x + 1; }
@@ -892,7 +874,7 @@ fn point_in_convex_polygon(pt: [f64; 2], hull: &[[f64; 2]]) -> bool {
 /// Lightweight mouth occlusion gate: computes mean `Lips` semantic coverage inside the
 /// `lm106::MOUTH` convex hull in source coordinates. Returns `None` if geometry is degenerate.
 fn mouth_lips_hull_coverage(
-    bank: &[u8],
+    context: &Context,
     pw: usize,
     ph: usize,
     sw: f64,
@@ -900,9 +882,7 @@ fn mouth_lips_hull_coverage(
     slot: usize,
     mouth_pts: &[[f32; 2]],
 ) -> Option<f32> {
-    let stride = pm_ai::body_parser::LOCAL_TONE_CHANNELS;
-    let s_stride = pm_ai::body_parser::LOCAL_TONE_SEMANTICS;
-    if pw == 0 || ph == 0 || sw <= 0.0 || sh <= 0.0 || bank.len() < pw * ph * stride {
+    if pw == 0 || ph == 0 || sw <= 0.0 || sh <= 0.0 {
         return None;
     }
     let hull = convex_hull_2d(mouth_pts)?;
@@ -925,7 +905,6 @@ fn mouth_lips_hull_coverage(
     }
     let gx = (bw.ceil() as usize).clamp(16, 48);
     let gy = (bh.ceil() as usize).clamp(16, 48);
-    let slot_off = slot * s_stride + LocalToneSemantic::Lips as usize;
     let pw_over_sw = pw as f64 / sw;
     let ph_over_sh = ph as f64 / sh;
     let mut inside = 0usize;
@@ -941,7 +920,7 @@ fn mouth_lips_hull_coverage(
             inside += 1;
             let mx = cx * pw_over_sw - 0.5;
             let v = bilinear(mx, my, pw, ph, |px, py| {
-                bank[(py * pw + px) * stride + slot_off] as f32 / 255.0
+                context.slot_pixel(py * pw + px, slot)[LocalToneSemantic::Lips as usize] as f32 / 255.0
             });
             lips_sum += v as f64;
         }

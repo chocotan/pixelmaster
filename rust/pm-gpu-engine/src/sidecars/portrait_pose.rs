@@ -1,7 +1,7 @@
-//! Native portrait_host_stats.h pose producer, from the unchanged 4x17 source bank.
+//! Native portrait_host_stats.h pose producer, from the original dense or sparse semantic bank.
 use crate::{aux::local_controls::MaskMetadata, passes::beauty_makeup::FacePose};
 use anyhow::{ensure, Result};
-use pm_render_contract::semantics::{LocalToneSemantic, BANK_STRIDE, PERSON_SLOTS};
+use pm_render_contract::semantics::{Bank, LocalToneSemantic, PERSON_SLOTS};
 #[derive(Clone, Copy)]
 struct Point {
     x: f32,
@@ -26,22 +26,28 @@ pub(super) fn measure(
     bank: &[u8],
     full: [u32; 2],
 ) -> Result<[FacePose; PERSON_SLOTS]> {
-    ensure!(
-        metadata.channels == BANK_STRIDE as u32 && metadata.byte_len()? == bank.len() as u64,
-        "portrait pose requires native 68-channel source bank"
-    );
+    ensure!(metadata.is_semantic(), "portrait pose requires original semantics");
+    metadata.validate_bytes(bank)?;
+    let width = metadata.width as usize;
+    let bank = Bank::new(bank, width, metadata.height as usize)
+        .ok_or_else(|| anyhow::anyhow!("invalid portrait semantic bank"))?;
     let step = (metadata.width.max(metadata.height) / 512).max(1) as usize;
     Ok(std::array::from_fn(|pid| {
+        if pid >= bank.slots() {
+            return FacePose::default();
+        }
+        let [x0, y0, x1, y1] = bank.rect(pid);
         let mut eyes = Vec::new();
         let mut fallback = Vec::new();
         let mut mouth = Vec::new();
         let mut mouth_fallback = Vec::new();
-        for y in (0..metadata.height).step_by(step) {
+        // Keep the original full-image sample lattice when cropping sparse slots.
+        for y in (y0.div_ceil(step) * step..y1).step_by(step) {
             let py = (y as f32 + 0.5) / metadata.height as f32 * full[1] as f32;
-            for x in (0..metadata.width).step_by(step) {
+            for x in (x0.div_ceil(step) * step..x1).step_by(step) {
                 let px = (x as f32 + 0.5) / metadata.width as f32 * full[0] as f32;
-                let px_slice = &bank[(y * metadata.width + x) as usize * BANK_STRIDE..];
-                let ch = |sem| px_slice[LocalToneSemantic::channel_index(pid, sem)];
+                let px_slice = bank.slot(y * width + x, pid);
+                let ch = |sem: LocalToneSemantic| px_slice[sem.as_usize()];
                 let point = |w| Point {
                     x: px,
                     y: py,

@@ -100,7 +100,7 @@ impl RemoveOperation {
     }
 }
 
-pub const RENDER_SCHEMA_REVISION: u64 = 19;
+pub const RENDER_SCHEMA_REVISION: u64 = 20;
 
 /// Read-only Remove diagnostics. Dust returns candidate metadata; visualization
 /// consumes a sealed, encoded preview after tone/color and returns display RGBA.
@@ -200,7 +200,7 @@ mod remove_tests {
         assert!(Message::RemoveDiagnosticsReady { operation:RemoveDiagnostic { source_id:2,..operation },descriptor }.validate().is_err());
     }
 }
-pub const AOT_PIPELINE_REVISION: u64 = 34;
+pub const AOT_PIPELINE_REVISION: u64 = 35;
 pub const RENDER_PARAMETER_FLOATS: usize = 1920;
 
 pub const LOCAL_ADJUSTMENT_RECORDS: usize = 110;

@@ -66,8 +66,8 @@ impl WgpuBackend {
         let state = self.state()?;
         state.source.context("local masks require source")?;
         ensure!(
-            matches!(channels, 1 | 20 | 48 | 68),
-            "local mask bank layout must have 1, 20, 48 or 68 channels"
+            matches!(channels, 1 | 20 | 48 | 68 | 69),
+            "local mask bank layout must have 1, 20, 48, 68 or ROI1 layout"
         );
         self.engine
             .set_local_mask_bank(w, h, u32::from(channels), bytes)

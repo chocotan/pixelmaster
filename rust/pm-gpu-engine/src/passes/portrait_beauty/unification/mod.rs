@@ -5,6 +5,7 @@ mod pass;
 mod plan;
 use crate::uniforms::beauty::BeautyParams;
 use anyhow::{ensure, Result};
+pub(crate) use pass::UNIFORM_BYTES;
 pub use inputs::{SemanticPackedMask, UnificationByteState, UnificationInputs};
 pub use pass::{shader_source, shader_source_from_components, shader_source_with_arithmetic, shader_source_from_components_with_arithmetic, UnificationPass};
 pub use plan::{UnificationPlan, UnificationResources};

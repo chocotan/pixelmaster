@@ -177,7 +177,7 @@ impl SidecarStore {
         };
         let prepared = doc.prepare(self.ai_revision)?;
         let needs_ai = doc.request.document.requires_semantics();
-        prepared.resource_plan(needs_ai.then_some(self.ai.metadata))?;
+        prepared.resource_plan_with_length(needs_ai.then_some(self.ai.metadata), Some(self.ai.host.len() as u64))?;
         if needs_ai && !diagnostic {
             self.ensure_ai(ctx, pool)?;
         }

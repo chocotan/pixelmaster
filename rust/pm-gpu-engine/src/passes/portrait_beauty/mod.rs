@@ -76,7 +76,8 @@ impl BeautyInputs<'_> {
     }
 }
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum BeautyDispatch {
+/// Compositions can encode more than 255 dispatches across the face and body ROIs.
+pub enum BeautyDispatch<Count = u8> {
     Bypassed,
-    Encoded { dispatches: u8 },
+    Encoded { dispatches: Count },
 }

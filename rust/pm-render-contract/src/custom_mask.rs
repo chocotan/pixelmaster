@@ -1,4 +1,4 @@
-use crate::protocol::{CUSTOM_MASK_SLOTS, LOCAL_ADJUSTMENT_MASKS, LOCAL_ADJUSTMENT_SEMANTICS};
+use crate::protocol::{CUSTOM_MASK_SLOTS, LOCAL_ADJUSTMENT_SEMANTICS};
 use crate::semantics::{CustomMaskKindCode, CustomMaskOpCode};
 use crate::{ElementType,MappingDescriptor,MappingRole,ProtocolError,ProtocolResult,RenderExtent,MAX_SOURCE_DIMENSION};
 use serde::{Deserialize,Serialize};
@@ -91,7 +91,7 @@ impl CustomMaskDocument {
                         range(*tolerance,0.0,65504.0)?;range(*feather,0.0,65504.0)?;range(*density,0.0,1.0)?;
                     }
                     CustomMaskGeometry::Semantic {mask,semantic}=>{
-                        if usize::from(*mask)>=LOCAL_ADJUSTMENT_MASKS || usize::from(*semantic)>=LOCAL_ADJUSTMENT_SEMANTICS {return Err(invalid());}
+                        if usize::from(*mask)>=crate::semantics::PERSON_SLOTS + 2 || usize::from(*semantic)>=LOCAL_ADJUSTMENT_SEMANTICS {return Err(invalid());}
                     }
                     CustomMaskGeometry::InvertPrevious=>{},
                 }
@@ -212,7 +212,7 @@ mod tests {
         assert!(document.requires_semantics());
         let controls=document.pack_controls().unwrap();
         assert_eq!([controls.records[0][0],controls.records[0][3],controls.records[0][4]],[5.0,2.0,3.0]);
-        document.slots[0].components[0].geometry=CustomMaskGeometry::Semantic {mask:6,semantic:3};
+        document.slots[0].components[0].geometry=CustomMaskGeometry::Semantic {mask:52,semantic:3};
         assert!(document.validate().is_err());
         document.slots[0].components[0].geometry=CustomMaskGeometry::Semantic {mask:1,semantic:17};
         assert!(document.validate().is_err());

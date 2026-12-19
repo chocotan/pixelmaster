@@ -43,12 +43,12 @@ pub fn with_product_renderer<C:JobSnapshotCurrent,R>(resources:ExportResourceBor
     let missing_revision=fingerprint(&(snapshot.pins.ai_aux,"source-owned absent face bank")).max(1);
     let (face_metadata,face_bytes)=face_material.unwrap_or((crate::aux::local_controls::MaskMetadata {width:1,height:1,channels:4},std::sync::Arc::from([0u8;4])));
     let face_revision=if has_face{native.portrait_mask}else{missing_revision};
-    let semantic_revision=if semantic_metadata.channels==68{native.ai_mask}else{0};
+    let semantic_revision=if semantic_metadata.is_semantic(){native.ai_mask}else{0};
     let mut face=MaskBank::new_host(&resources,face_metadata,face_bytes,face_revision)?;
     let hlf_bank=if let Some((meta,bytes,_,rev,_))=&hlf_material {
         Some(MaskBank::new_host(&resources,*meta,bytes.clone(),*rev)?)
     } else {None};
-    let mut semantics=if semantic_metadata.channels==68{Some(MaskBank::new_host(&resources,semantic_metadata,semantic_bytes,semantic_revision)?)}else{None};
+    let mut semantics=if semantic_metadata.is_semantic(){Some(MaskBank::new_host(&resources,semantic_metadata,semantic_bytes,semantic_revision)?)}else{None};
     let has_coverage=has_face&&face.bytes.iter().any(|v|*v>0);
     let has_skin=has_face&&face.bytes.chunks_exact(4).any(|p|p[0].max(p[2])>0&&p[1]<255);
     let source_id=snapshot.revisions.source_id;
@@ -81,7 +81,7 @@ pub fn with_product_renderer<C:JobSnapshotCurrent,R>(resources:ExportResourceBor
     sidecars.ensure_optical_lut(ctx,pool,source.identity)?;
     let optical_lut=sidecars.optical_lut_snapshot();
     let _person_host=Reservation::new(ledger.clone(),crate::export::portrait_checkpoint::CheckpointMemory {
-        host_bytes:if params.geometry.portrait_blur>0.1&&sidecars.export_person_host_bytes()==0&&semantic_metadata.channels==68 {
+        host_bytes:if params.geometry.portrait_blur>0.1&&sidecars.export_person_host_bytes()==0&&semantic_metadata.is_semantic() {
             u64::from(semantic_metadata.width)*u64::from(semantic_metadata.height)*4}else{0},..Default::default()})?;
     let person=if params.geometry.portrait_blur>0.1 {sidecars.person_mask(ctx,pool,source.identity)?.map(|t|(t.texture.clone(),t.revision))}else{None};
     let color=sidecars.local_color(ctx,pool,source.identity,records,local_color)?;
@@ -197,7 +197,7 @@ pub fn with_product_renderer<C:JobSnapshotCurrent,R>(resources:ExportResourceBor
         let windows=ProductWindows {full_source:params.geometry.full_size,full_canvas:params.geometry.canvas_size,mip,boundary,makeup:portrait.makeup,has_coverage,producer};
         let skin=SkinToneInputs {masks:has_face.then(||SkinMasks {face:face.packed(),semantics:semantics.as_ref().map(MaskBank::packed),active_face:portrait.skin.active_face,has_skin}),
             geometry:None,statistics:statistics.statistics.as_ref().map(|s|s.mean()),revision_hash:producer.input_domain};
-        let makeup_slot_mask = semantics.as_ref().map_or(0xFu32, |s| {
+        let makeup_slot_mask = semantics.as_ref().map_or(0u64, |s| {
             crate::sidecars::portrait::resolve_selected_slot_mask(
                 portrait.makeup.active_face,
                 [face.metadata.width, face.metadata.height],

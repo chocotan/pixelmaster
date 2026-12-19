@@ -345,7 +345,7 @@ impl AnalysisMaterial {
             || c.quality != self.quality
             || a.proxy_width == 0
             || a.proxy_height == 0
-            || a.person_count > 4
+            || a.person_count as usize > pm_render_contract::semantics::PERSON_SLOTS
         {
             return Err(MaterialError::ContractMismatch(
                 "combined analysis layout/identity",
@@ -357,7 +357,7 @@ impl AnalysisMaterial {
             .is_some_and(|v| packed_len(proxy, 4).ok() != Some(v.len()))
             || a.local_tone_bank
                 .as_ref()
-                .is_some_and(|v| packed_len(proxy, 68).ok() != Some(v.len()))
+                .is_some_and(|_| a.bank().is_none())
             || self.resident_bytes < self.minimum_allocation_bytes()
         {
             return Err(MaterialError::ContractMismatch(

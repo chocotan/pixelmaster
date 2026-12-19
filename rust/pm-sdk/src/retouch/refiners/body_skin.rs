@@ -23,18 +23,7 @@ impl DeltaRefiner for ClothesSplitRefiner {
         let oy = (t + ctx.context.origin[1]) as f64;
         let edge_f = edge as f64;
         let slot = ctx.roi.slot;
-        let face_id = ctx.context.analysis.slot_faces.get(slot).copied().unwrap_or(-1);
-        let pose = ctx
-            .context
-            .analysis
-            .context
-            .poses
-            .iter()
-            .find(|p| {
-                (face_id >= 0 && p.face_index == Some(face_id as usize))
-                    || p.person_id as usize == slot
-            })
-            .or_else(|| ctx.context.analysis.context.poses.first());
+        let pose = ctx.context.pose_for_slot(slot, ctx.context.slot_faces[slot]);
 
         let mut split_y = edge as f32 * 0.52;
         let mut half = (edge as f32 * 0.08).max(6.0);

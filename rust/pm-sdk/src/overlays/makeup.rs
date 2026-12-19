@@ -11,6 +11,7 @@ use super::semantic_cache::{
     face_slot_mask, plane_bilinear_coords, sample_planes_at, CachedSemanticBounds, FrameViewport,
     SlotSelection,
 };
+use pm_render_contract::semantics::Bank;
 use pm_ai::analyzer::PhotoAnalysis;
 use pm_ai::body_parser::LocalToneSemantic;
 use pm_engine::AdjustParams;
@@ -20,7 +21,7 @@ const RAYON_PIXEL_THRESHOLD: usize = 8_192;
 
 #[derive(Clone, Copy)]
 struct CheekTask {
-    f_slots: u8,
+    f_slots: u64,
     center_uv: [f32; 2],
     rx_u: f32,
     ry_v: f32,
@@ -29,7 +30,7 @@ struct CheekTask {
 
 #[derive(Clone, Copy)]
 struct EyeContactTask {
-    f_slots: u8,
+    f_slots: u64,
     cx_u: f32,
     cy_v: f32,
     ir_u: f32,
@@ -92,7 +93,7 @@ fn resolve_shade_layers(
 /// `#68d` Eye Catchlight Overlay (12 patterns, Screen blend strictly clipped to `LocalToneSemantic::Iris`).
 pub(super) fn apply_eye_catchlight_overlay(
     rgba: &mut [u8],
-    bank: &[u8],
+    bank: Bank<'_>,
     analysis: &PhotoAnalysis,
     table: &CachedSemanticBounds,
     viewport: &FrameViewport,
@@ -197,7 +198,7 @@ pub(super) fn apply_eye_catchlight_overlay(
 /// `#42a` Cosmetic Makeup Suite (Theme + Lipstick + Blush + Contact Lenses, zero teeth/sclera bleed).
 pub(super) fn apply_cosmetic_makeup_overlays(
     rgba: &mut [u8],
-    bank: &[u8],
+    bank: Bank<'_>,
     analysis: &PhotoAnalysis,
     table: &CachedSemanticBounds,
     viewport: &FrameViewport,
@@ -224,7 +225,7 @@ pub(super) fn apply_cosmetic_makeup_overlays(
 
 fn apply_lipstick_overlay(
     rgba: &mut [u8],
-    bank: &[u8],
+    bank: Bank<'_>,
     table: &CachedSemanticBounds,
     viewport: &FrameViewport,
     selection: SlotSelection,
@@ -299,7 +300,7 @@ fn apply_lipstick_overlay(
 
 fn apply_cheek_blush_overlay(
     rgba: &mut [u8],
-    bank: &[u8],
+    bank: Bank<'_>,
     analysis: &PhotoAnalysis,
     table: &CachedSemanticBounds,
     viewport: &FrameViewport,
@@ -431,7 +432,7 @@ fn apply_cheek_blush_overlay(
 
 fn apply_contact_lens_overlay(
     rgba: &mut [u8],
-    bank: &[u8],
+    bank: Bank<'_>,
     analysis: &PhotoAnalysis,
     table: &CachedSemanticBounds,
     viewport: &FrameViewport,

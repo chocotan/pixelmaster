@@ -404,8 +404,8 @@ pub unsafe extern "C" fn pm_analyzer_build_geometry(
     }
     let reshape = &*reshape;
     if *source_width == 0 || *source_height == 0 || active_face < -1
-        || (active_face >= 0 && active_face as usize >= context.faces.len().min(8))
-        || context.faces.iter().take(8).any(|face| face.bbox.iter()
+        || (active_face >= 0 && active_face as usize >= context.faces.len().min(crate::pose::MAX_PERSONS))
+        || context.faces.iter().take(crate::pose::MAX_PERSONS).any(|face| face.bbox.iter()
             .chain(face.kps.iter().flatten()).chain(face.landmarks.iter().flatten())
             .any(|value| !value.is_finite()))
         || ![reshape.face_slim, reshape.face_small, reshape.v_face, reshape.chin_len,
@@ -439,7 +439,7 @@ pub unsafe extern "C" fn pm_analyzer_build_geometry(
         }));
     }
     let mut slot_tables: Vec<[[f32; 4]; 64]> = Vec::new();
-    let faces = context.faces.len().min(8);
+    let faces = context.faces.len().min(crate::pose::MAX_PERSONS);
     for (face_index, face) in context.faces.iter().take(faces).enumerate() {
         if active_face >= 0 && active_face as usize != face_index {
             continue;
@@ -450,7 +450,7 @@ pub unsafe extern "C" fn pm_analyzer_build_geometry(
             *source_width,
             *source_height,
         ) {
-            if slot_tables.len() >= 8 {
+            if slot_tables.len() >= crate::pose::MAX_PERSONS {
                 break;
             }
             slot_tables.push(table);

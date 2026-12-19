@@ -10,10 +10,7 @@ pub(super) struct MaskSlot {
 }
 impl MaskSlot {
     pub fn candidate(metadata: MaskMetadata, bytes: &[u8], custom: bool) -> Result<Self> {
-        ensure!(
-            metadata.byte_len()? == bytes.len() as u64,
-            "mask bank byte length mismatch"
-        );
+        metadata.validate_bytes(bytes)?;
         ensure!(!custom || metadata.channels <= 8, "custom bank requires 1..8 channels");
         Ok(Self {
             metadata,
@@ -39,7 +36,7 @@ impl MaskSlot {
         if self.gpu.is_none() { (self.host.len() as u64).div_ceil(4) * 4 } else { 0 }
     }
     pub fn upload_bytes(&self, ctx: &GpuContext) -> Result<u64> {
-        let bytes = self.metadata.packed_byte_len()?;
+        let bytes = (self.host.len() as u64).div_ceil(4)*4;
         ensure!(
             bytes <= u64::from(ctx.device.limits().max_storage_buffer_binding_size)
                 && bytes <= ctx.device.limits().max_buffer_size,
@@ -51,7 +48,7 @@ impl MaskSlot {
         self.gpu.as_ref().expect("resident sidecar").as_mask()
     }
     pub fn upload(&self, ctx: &GpuContext) -> Result<UploadedMask> {
-        upload_mask(&ctx.device, self.metadata, &self.host, self.metadata.packed_byte_len()?)
+        upload_mask(&ctx.device, self.metadata, &self.host, (self.host.len() as u64).div_ceil(4)*4)
     }
 }
 

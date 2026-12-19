@@ -33,7 +33,7 @@ fn actual_window_sources_and_disk_hooks_validate() {
         assert_eq!(module.entry_points.len(), 3);
         for (_, ty) in module.types.iter() {
             if let naga::TypeInner::Struct { span, .. } = ty.inner {
-                assert!(span <= 512, "uniform reflection {span}");
+                assert!(span <= 3792, "uniform reflection {span}");
             }
         }
         let dir = makeup_tiled::directory();
@@ -113,7 +113,7 @@ fn exact_peak_preflight_preserves_old_reservations() {
         transient_host_bytes: 12345,
         host_limit: 16384,
     };
-    let buffers = 448 + 112 + 8 * 160_000;
+    let buffers = 3792 + 112 + 100 * 160_000;
     let total = 1232 + 4096 + 8192 + buffers + 7864320 + p.required_texture_bytes().unwrap();
     let mut pool = TexturePool::new(total + 9000);
     let old = pool.reserve_external(9000).unwrap();

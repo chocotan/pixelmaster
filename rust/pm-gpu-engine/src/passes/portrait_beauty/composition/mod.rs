@@ -79,18 +79,7 @@ impl CompositionInputs<'_> {
         }
         if p.smooth[0] > 0. || p.smooth[2] > 0. {
             if let Some(bank) = self.semantics {
-                let [w, h] = bank.extent;
-                let bytes = u64::from(w) * u64::from(h) * pm_render_contract::semantics::BANK_STRIDE as u64;
-                ensure!(
-                    w > 0
-                        && h > 0
-                        && w.max(h) <= pm_render_contract::MAX_SOURCE_DIMENSION
-                        && bank.buffer.size() == bytes
-                        && bytes <= u64::from(device.limits().max_storage_buffer_binding_size)
-                        && bytes <= device.limits().max_buffer_size
-                        && bank.buffer.usage().contains(wgpu::BufferUsages::STORAGE),
-                    "S3 surface semantic bank extent/byte count/usage/device bounds mismatch"
-                );
+                bank.validate(device, self.statistics)?;
             }
         }
         if [p.unify[0], p.unify[1], p.repair[2]]

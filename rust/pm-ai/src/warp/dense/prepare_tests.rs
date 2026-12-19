@@ -71,7 +71,7 @@ fn cached_prepare_profile_and_float_digest() {
         file.read_exact(&mut bytes).unwrap();
         bytes
     };
-    assert_eq!(read(&mut file, 8), b"PMAIC11\0");
+    assert_eq!(read(&mut file, 8), b"PMAIC12\0");
     let n = u32::from_le_bytes(read(&mut file, 4).try_into().unwrap()) as usize;
     read(&mut file, n);
     let n = u64::from_le_bytes(read(&mut file, 8).try_into().unwrap()) as usize;

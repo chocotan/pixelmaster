@@ -869,7 +869,7 @@ fn source_rgb_statistics_contract_is_bounded_finite_and_identity_qualified() {
 fn skin_color_slots_preserve_wire_layout_signed_values_and_identity() {
     use pm_render_contract::{render_parameter_index as index, RenderParameterBlock,
         RENDER_PARAMETER_FLOATS, RENDER_SCHEMA_REVISION, AOT_PIPELINE_REVISION};
-    assert_eq!((RENDER_SCHEMA_REVISION, AOT_PIPELINE_REVISION), (19, 34));
+    assert_eq!((RENDER_SCHEMA_REVISION, AOT_PIPELINE_REVISION), (20, 35));
     assert_eq!((index::SKIN_TEMPERATURE, index::SKIN_TINT), (1745, 1746));
     assert_eq!(
         (

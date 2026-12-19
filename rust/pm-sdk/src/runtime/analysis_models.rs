@@ -228,7 +228,7 @@ impl SharedAnalysisModels {
             "scope":format!("{:?}", scope), "upgrade_from_base": base.is_some(),
             "unloaded":unloaded,"fell_back":self.fell_back(),"error":result.as_ref().err().map(|e|format!("{e:#}")),
             "face_count":result.as_ref().ok().map(|(a, _)|a.context.faces.len()),
-            "slot_faces":result.as_ref().ok().map(|(a, _)|a.slot_faces)}));
+            "slot_faces":result.as_ref().ok().map(|(a, _)|a.slot_faces().to_vec())}));
         let (analysis, reused_base) = result?;
         self.check()?;
         Ok((analysis, reused_base, analysis_ms, unload_ms))
@@ -302,7 +302,11 @@ fn workspace_shape_bound(kind: AnalysisModelKind) -> &'static str {
         Landmark | Landmark142 => "analysis-v1:1x3x192x192",
         LandmarkExt52 => "analysis-v1:1x3x128x128",
         PersonDetector => "analysis-v1:1x3x640x640",
-        Pose => "analysis-v1:[1:4]x3x256x192",
+        // ONNX profile tracks the inference microbatch, never the logical owner count.
+        Pose => {
+            const _: () = assert!(pm_ai::pose::POSE_MICROBATCH == 4);
+            "analysis-v1:[1:4]x3x256x192"
+        },
         BodyParser => "analysis-v1:1x3x1024x768",
         BodyShapingLocal => "analysis-v1:1x3x512x384",
         FaceParser => "analysis-v1:1x3x512x512",

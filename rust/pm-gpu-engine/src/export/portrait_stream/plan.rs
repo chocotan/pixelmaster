@@ -24,6 +24,8 @@ impl PortraitStreamPlan {
     pub fn new(native: CompositionPlan, epoch: StreamEpoch, edge: u32) -> Result<Self> {
         epoch.validate()?;
         ensure!((1..=512).contains(&edge), "stream edge must be 1..512");
+        // Four 150-byte taps at edge 384 fit a 128 MiB storage binding.
+        let edge = if epoch.semantics.is_some() {edge.min(384)} else {edge};
         ensure!(
             native.size == epoch.prepared.key.canvas
                 && StreamEpoch::parameter_bits(native.params()) == epoch.params_bits,
@@ -236,7 +238,7 @@ impl PortraitStreamPlan {
                             0.,
                             p.repair[2].max(0.) * 0.01,
                         ],
-                        &[0; 96],
+                        &[0; crate::passes::portrait_beauty::unification::UNIFORM_BYTES - 32],
                     ),
                 )
             }
@@ -352,14 +354,15 @@ impl PortraitStreamPlan {
         let window = u64::from((self.edge + 2 * max_halo).min(w))
             * u64::from((self.edge + 2 * max_halo).min(h));
         let core = u64::from(self.edge.min(w)) * u64::from(self.edge.min(h));
-        // Real inputs, sparse 4x68B semantics, coordinate requests, padded readbacks,
+        let taps = if self.epoch.semantics.is_some() {4 * super::input::TAP_BYTES as u64} else {0};
+        // Real inputs, compact semantic taps, coordinate requests, padded readbacks,
         // queue staging, uniforms and LUTs all enter the caller's single ledger.
         let (hlf_texture,hlf_buffer,hlf_host)=super::hlf::working_memory(&self.native,self.edge)?;
         let lut=if self.has_hlf() {crate::passes::portrait_beauty::hlf_math::LUT_BYTES} else {0};
         Ok(CheckpointMemory {
             texture_bytes: (window * 8 * 16 + core * 32).max(hlf_texture),
-            buffer_bytes: (window * 8 * 16 + core * (272 + 80 + 32) + 131072).max(hlf_buffer)+lut,
-            host_bytes: (window * 8 * 16 + core * (272 + 80 + 128) + 131072).max(hlf_host)+lut,
+            buffer_bytes: (window * 8 * 16 + core * (taps + 80 + 32) + 131072).max(hlf_buffer)+lut,
+            host_bytes: (window * 8 * 16 + core * (taps + 80 + 128) + 131072).max(hlf_host)+lut,
             spool_bytes: 0,
         })
     }

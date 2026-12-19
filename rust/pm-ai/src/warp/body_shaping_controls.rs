@@ -15,9 +15,9 @@
 //! then consumes local -> long-leg -> height. Do not multiply intensity into
 //! points: inner strength is 1, and normalized intensity is supplied once per zone.
 //!
-//! WholePerson is max(slot[0..4]), including bank0 when no faces exist. It is a
-//! SCENE union, never a selected person's instance mask. Bboxes and distances to
-//! all reliable skeletons resolve ownership; ambiguous/cropped silhouettes are
+//! WholePerson follows the selected face or pose owner, including headless poses.
+//! Bboxes and distances to all reliable skeletons additionally guard ownership;
+//! ambiguous/cropped silhouettes are
 //! unavailable. Local class 0 is never treated as background/person. Limb pairs
 //! 1/3, 2/4, 7/9, 8/10 are selected by bone proximity, never by guessed side IDs.
 //! Length recipes redistribute length between local fixed rails; they neither

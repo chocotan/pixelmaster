@@ -7,7 +7,7 @@ use pm_ai::body_parser::{LocalToneSemantic, LOCAL_TONE_PERSON_SLOTS, LOCAL_TONE_
 use pm_cache::{ByteBudgetLru, SmallLru};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 
-pub(super) const BANK_STRIDE: usize = LOCAL_TONE_PERSON_SLOTS * LOCAL_TONE_SEMANTICS;
+use pm_render_contract::semantics::Bank;
 
 const OVL_TILE: usize = 16;
 const SKIN_UNION_CACHE_LIMIT: usize = 4;
@@ -86,17 +86,17 @@ impl CroppedPlane {
 /// verification so repeated frames pay ~0.001ms with zero ABA or in-place mutation risk.
 pub(super) struct CachedSemanticBounds {
     /// `slot_mask[sem]` has bit `slot` set iff channel `(slot, sem)` has any non-zero byte.
-    pub(super) slot_mask: [u8; LOCAL_TONE_SEMANTICS],
+    pub(super) slot_mask: [u64; LOCAL_TONE_SEMANTICS],
     /// `bounds[slot][sem]` is `[min_x, min_y, max_x, max_y]` in proxy pixels (`min_x > max_x` if empty).
     bounds: [[[u32; 4]; LOCAL_TONE_SEMANTICS]; LOCAL_TONE_PERSON_SLOTS],
     /// Soft byte-budgeted LRU (12 MiB soft budget; retains an oversized single entry rather than
     /// rejecting/dropping it) of extracted contiguous 1-byte-per-pixel semantic planes.
     planes: Mutex<ByteBudgetLru<PlaneKey, Arc<CroppedPlane>>>,
-    /// Lazily cached coarse 16×16 proxy tile occupancy (`tw * th` bytes) for Hair per slot nibble.
-    hair_tiles: [OnceLock<Vec<u8>>; 16],
+    /// One occupancy map per single owner plus one for the all-hair union.
+    hair_tiles: [OnceLock<Vec<u8>>; LOCAL_TONE_PERSON_SLOTS + 1],
     /// Memory-bounded LRU (max 4 slot masks) of per-pixel `(FaceSkin | BodySkin | NeckSkin)`
     /// plane bitmasks (`u16`) + coarse 16×16 tile occupancy.
-    skin_union: Mutex<SmallLru<u8, Arc<(Vec<u16>, Vec<u8>)>>>,
+    skin_union: Mutex<SmallLru<u64, Arc<(Vec<u16>, Vec<u8>)>>>,
     pw: usize,
     ph: usize,
     tw: usize,
@@ -104,8 +104,12 @@ pub(super) struct CachedSemanticBounds {
 }
 
 impl CachedSemanticBounds {
-    pub(super) fn hair_tile_map(&self, bank: &[u8], hair_slots: u8) -> &[u8] {
-        let idx = (hair_slots & 0x0F) as usize;
+    pub(super) fn hair_tile_map(&self, bank: Bank<'_>, hair_slots: u64) -> &[u8] {
+        let idx = if hair_slots.is_power_of_two() {
+            hair_slots.trailing_zeros() as usize
+        } else {
+            LOCAL_TONE_PERSON_SLOTS
+        };
         self.hair_tiles[idx].get_or_init(|| {
             let mut tiles = vec![0u8; self.tw * self.th];
             let sem = LocalToneSemantic::Hair as usize;
@@ -131,10 +135,10 @@ impl CachedSemanticBounds {
 
     pub(super) fn skin_union_and_tiles(
         &self,
-        bank: &[u8],
-        skin_slots: u8,
+        bank: Bank<'_>,
+        skin_slots: u64,
     ) -> Arc<(Vec<u16>, Vec<u8>)> {
-        let key = skin_slots & 0x0F;
+        let key = skin_slots;
         let hit = {
             let mut guard = self
                 .skin_union
@@ -240,13 +244,13 @@ impl CachedSemanticBounds {
         &self,
         sems: &[usize],
         selection: SlotSelection,
-    ) -> (u8, Option<[f32; 4]>) {
-        let allowed_mask: u8 = match selection {
-            SlotSelection::Selected(s) if s < LOCAL_TONE_PERSON_SLOTS => 1u8 << s,
+    ) -> (u64, Option<[f32; 4]>) {
+        let allowed_mask = match selection {
+            SlotSelection::Selected(s) if s < LOCAL_TONE_PERSON_SLOTS => 1u64 << s,
             SlotSelection::Selected(_) | SlotSelection::Unmapped => return (0, None),
-            SlotSelection::All => (1u8 << LOCAL_TONE_PERSON_SLOTS) - 1,
+            SlotSelection::All => u64::MAX,
         };
-        let mut active_slots = 0u8;
+        let mut active_slots = 0u64;
         let mut min_x = u32::MAX;
         let mut min_y = u32::MAX;
         let mut max_x = 0u32;
@@ -279,7 +283,7 @@ impl CachedSemanticBounds {
         (active_slots, Some([u0, v0, u1, v1]))
     }
 
-    fn plane(&self, bank: &[u8], slot: usize, sem: usize) -> Arc<CroppedPlane> {
+    fn plane(&self, bank: Bank<'_>, slot: usize, sem: usize) -> Arc<CroppedPlane> {
         let b = self.bounds[slot][sem];
         if b[0] > b[2] || b[1] > b[3] {
             return Arc::new(CroppedPlane {
@@ -300,9 +304,9 @@ impl CachedSemanticBounds {
             let mut data = Vec::with_capacity(n);
             let ch = slot * LOCAL_TONE_SEMANTICS + sem;
             for y in y0..y0 + h {
-                let row_base = (y * self.pw + x0) * BANK_STRIDE + ch;
+                let row_base = y * self.pw + x0;
                 for x in 0..w {
-                    data.push(bank[row_base + x * BANK_STRIDE]);
+                    data.push(bank.byte(row_base + x, ch));
                 }
             }
             (Arc::new(CroppedPlane { x0, y0, w, h, data }), n)
@@ -311,11 +315,11 @@ impl CachedSemanticBounds {
 
     pub(super) fn collect_planes(
         &self,
-        bank: &[u8],
+        bank: Bank<'_>,
         sem: usize,
-        active_slots: u8,
+        active_slots: u64,
     ) -> Vec<Arc<CroppedPlane>> {
-        let mut out = Vec::with_capacity(LOCAL_TONE_PERSON_SLOTS);
+        let mut out = Vec::with_capacity(active_slots.count_ones() as usize);
         let mut bits = active_slots;
         while bits != 0 {
             let slot = bits.trailing_zeros() as usize;
@@ -394,22 +398,21 @@ pub(crate) fn register_analysis_handle(analysis: &Arc<PhotoAnalysis>) {
     drop(evicted);
 }
 
-fn build_semantic_bounds(bank: &[u8], pw: usize, ph: usize) -> Arc<CachedSemanticBounds> {
-    let mut slot_mask = [0u8; LOCAL_TONE_SEMANTICS];
+fn build_semantic_bounds(bank: Bank<'_>, pw: usize, ph: usize) -> Arc<CachedSemanticBounds> {
+    let mut slot_mask = [0u64; LOCAL_TONE_SEMANTICS];
     let mut bounds =
         [[[u32::MAX, u32::MAX, 0, 0]; LOCAL_TONE_SEMANTICS]; LOCAL_TONE_PERSON_SLOTS];
-    for y in 0..ph {
-        let yu = y as u32;
-        let row_base = y * pw * BANK_STRIDE;
-        for x in 0..pw {
-            let xu = x as u32;
-            let px_base = row_base + x * BANK_STRIDE;
-            for slot in 0..LOCAL_TONE_PERSON_SLOTS {
-                let s_base = px_base + slot * LOCAL_TONE_SEMANTICS;
-                let sb = &mut bounds[slot];
-                let bit = 1u8 << slot;
+    for slot in 0..bank.slots() {
+        let [l, t, r, b] = bank.rect(slot);
+        let sb = &mut bounds[slot];
+        let bit = 1u64 << slot;
+        for y in t..b {
+            let yu = y as u32;
+            for x in l..r {
+                let xu = x as u32;
+                let pixel = bank.slot(y * pw + x, slot);
                 for sem in 0..LOCAL_TONE_SEMANTICS {
-                    if bank[s_base + sem] != 0 {
+                    if pixel[sem] != 0 {
                         slot_mask[sem] |= bit;
                         let b = &mut sb[sem];
                         if xu < b[0] {
@@ -430,7 +433,7 @@ fn build_semantic_bounds(bank: &[u8], pw: usize, ph: usize) -> Arc<CachedSemanti
         }
     }
     let planes = Mutex::new(ByteBudgetLru::new(SEMANTIC_PLANE_CACHE_MAX_BYTES));
-    let hair_tiles: [OnceLock<Vec<u8>>; 16] = std::array::from_fn(|_| OnceLock::new());
+    let hair_tiles = std::array::from_fn(|_| OnceLock::new());
     let tw = pw.div_ceil(OVL_TILE);
     let th = ph.div_ceil(OVL_TILE);
     Arc::new(CachedSemanticBounds {
@@ -448,7 +451,7 @@ fn build_semantic_bounds(bank: &[u8], pw: usize, ph: usize) -> Arc<CachedSemanti
 
 pub(super) fn cached_semantic_bounds_for_analysis(
     analysis: &PhotoAnalysis,
-    bank: &[u8],
+    bank: Bank<'_>,
     pw: usize,
     ph: usize,
 ) -> Arc<CachedSemanticBounds> {
@@ -461,9 +464,7 @@ pub(super) fn cached_semantic_bounds_for_analysis(
                 if std::ptr::eq(live.as_ref(), analysis)
                     && live.proxy_width as usize == pw
                     && live.proxy_height as usize == ph
-                    && live.local_tone_bank.as_deref().is_some_and(|b| {
-                        std::ptr::eq(b.as_ptr(), bank.as_ptr()) && b.len() == bank.len()
-                    })
+                    && live.local_tone_bank.as_deref().is_some_and(|b| std::ptr::eq(b, bank.bytes()))
                 {
                     Some(owner.clone())
                 } else {
@@ -489,11 +490,12 @@ pub(super) fn cached_semantic_bounds_for_analysis(
 pub(super) fn face_slot_mask(
     analysis: &PhotoAnalysis,
     face_idx: usize,
-    allowed_slots: u8,
-) -> u8 {
-    if let Some(slot) = analysis.slot_faces.iter().position(|&f| f == face_idx as i32) {
-        (1u8 << slot) & allowed_slots
-    } else if analysis.slot_faces.iter().all(|&f| f < 0) && analysis.context.faces.len() <= 1 {
+    allowed_slots: u64,
+) -> u64 {
+    let faces = analysis.slot_faces();
+    if let Some(slot) = faces.iter().position(|&f| f == face_idx as i32) {
+        (1u64 << slot) & allowed_slots
+    } else if faces.iter().all(|&f| f < 0) && analysis.context.faces.len() <= 1 && allowed_slots.is_power_of_two() {
         allowed_slots
     } else {
         0

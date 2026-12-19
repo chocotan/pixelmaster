@@ -23,7 +23,7 @@ pub(super) fn generate(
     semantics: Option<PackedMask<'_>>,
 ) -> Result<(Resident, Option<Vec<u8>>)> {
     ctx.check()?;
-    let plan = prepared.resource_plan(semantics.map(|m| m.metadata))?;
+    let plan = prepared.resource_plan_with_length(semantics.map(|m| m.metadata), semantics.map(|m|m.byte_len))?;
     let descriptor = prepared.request().overlay_descriptor()?;
     let readback = descriptor.map_or(Ok(0), |d| {
         padded_bytes_per_row(d.width).map(|row| u64::from(row) * u64::from(d.height))

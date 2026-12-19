@@ -22,7 +22,7 @@ use palettes::eval_catchlight_pattern;
 #[cfg(test)]
 use pm_ai::body_parser::{LocalToneSemantic, LOCAL_TONE_SEMANTICS};
 #[cfg(test)]
-use semantic_cache::BANK_STRIDE;
+use pm_render_contract::semantics::BANK_STRIDE;
 
 #[inline]
 pub fn has_active_overlays(params: &AdjustParams) -> bool {
@@ -90,7 +90,7 @@ pub(crate) fn apply_frame_overlays_with_optical(
     }
     let selection = if params.active_face >= 0.0 {
         let face_id = params.active_face.round() as i32;
-        match analysis.slot_faces.iter().position(|&face| face == face_id) {
+        match analysis.slot_faces().iter().position(|&face| face == face_id) {
             Some(slot) => SlotSelection::Selected(slot),
             None => SlotSelection::Unmapped,
         }

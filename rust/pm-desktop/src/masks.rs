@@ -271,11 +271,11 @@ impl Masks {
         self.hovering_handle = false;
     }
 
-    pub fn portrait_counts(&mut self) -> Option<Result<(u32, u32, [i32; 4]), &str>> {
+    pub fn portrait_counts(&mut self) -> Option<Result<(u32, u32, Vec<i32>), &str>> {
         self.analysis.request();
         match &self.analysis {
             Analysis::Ready(summary, _) => {
-                Some(Ok((summary.faces_count, summary.poses_count, summary.slot_faces)))
+                Some(Ok((summary.faces_count, summary.poses_count, summary.slot_faces.clone())))
             }
             Analysis::Failed(message) => Some(Err(message)),
             _ => None,

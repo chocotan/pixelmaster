@@ -27,11 +27,12 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
     if any(id.xy >= p.size) { return; }
     let g = div2((vec2<f32>(id.xy + p.origin) + vec2<f32>(0.5)) * vec2<f32>(p.source), vec2<f32>(p.grid));
     var displacement = vec2<f32>(0.0);
-    for (var f = 0u; f < 8u; f++) {
+    let table_count = (p.count + 63u) / 64u;
+    for (var f = 0u; f < table_count; f++) {
         if faces[f].count >= 3u { displacement += mode_a(f, g); }
     }
     var state = g;
-    for (var f = 0u; f < (p.count + 63u)/64u; f++) { state = mode_b(f, state); }
+    for (var f = 0u; f < table_count; f++) { state = mode_b(f, state); }
     let sw = vec2<f32>(p.source);
     let minimum = min(sw.x, sw.y);
     let border = min(min(g.x, sw.x-1.0-g.x), min(g.y, sw.y-1.0-g.y));

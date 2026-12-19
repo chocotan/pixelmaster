@@ -77,7 +77,7 @@ pub(super) fn build(plan:&mut CompositionPlan,force_references:bool)->Result<()>
         plan.compute("glow","water_byte",vec![(0,Image(current)),(1,Image(masks)),(2,Image(regional)),(3,Image(wide)),(4,Image(horizontal)),(6,Image(dominant)),(14,Write(water))],12,u,false,groups);current=water;
     }
     if [p.unify[0],p.unify[1],p.repair[2]].iter().any(|v|*v>0.) {
-        let out=plan.byte("deoil unification u8");plan.record("deoil_unification",&[current,masks,fine,coarse,regional,wide,dominant],&[out]);plan.uniform_bytes+=128;
+        let out=plan.byte("deoil unification u8");plan.record("deoil_unification",&[current,masks,fine,coarse,regional,wide,dominant],&[out]);plan.uniform_bytes+=super::super::unification::UNIFORM_BYTES as u64;
         plan.operations.push(Operation::Unification {current,output:out,dominant});current=out;
     }
     super::late::build(plan,&mut current)?;

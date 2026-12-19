@@ -51,7 +51,8 @@ pub(crate) fn build_eye_highlight_bank(
     }
     let mut rects = Vec::new();
     let mut masks = Vec::new();
-    'slots: for (slot, &face_index) in analysis.slot_faces.iter().enumerate() {
+    let mut owners = Vec::new();
+    'slots: for (slot, face_index) in analysis.slot_faces().into_iter().enumerate() {
         let Some(face) = usize::try_from(face_index).ok().and_then(|i| analysis.context.faces.get(i))
         else {
             continue;
@@ -79,6 +80,7 @@ pub(crate) fn build_eye_highlight_bank(
                 height,
             );
             masks.extend(packed);
+            owners.push(slot as u8);
             rects.push([
                 eye.x0 as f32 / width as f32,
                 eye.y0 as f32 / height as f32,
@@ -91,7 +93,7 @@ pub(crate) fn build_eye_highlight_bank(
         return None;
     }
     debug_assert_eq!(masks.len(), rects.len() * EYE_HIGHLIGHT_MASK_BYTES);
-    EyeHighlightBank::new(rects, masks).ok()
+    EyeHighlightBank::with_owners(rects, owners, masks).ok()
 }
 
 fn eye_box(landmarks: &[[f32; 2]], contour: &[usize; 8], width: usize, height: usize) -> Option<EyeBox> {
@@ -296,15 +298,13 @@ fn iris_disc_params(
 ) -> (f32, f32, f32) {
     let pupil_lm = landmarks[if side == 0 { 38 } else { 88 }];
     let fallback = (pupil_lm[0], pupil_lm[1], eye_len * 0.23);
-    let Some(bank) = analysis.local_tone_bank.as_deref() else {
+    let Some(bank) = super::semantic_bank(analysis) else {
         return fallback;
     };
     let (pw, ph) = (analysis.proxy_width as usize, analysis.proxy_height as usize);
-    let stride = LocalToneSemantic::BANK_STRIDE;
-    if pw == 0 || ph == 0 || bank.len() != pw * ph * stride || slot >= LocalToneSemantic::PERSON_SLOTS {
+    if slot >= bank.slots() {
         return fallback;
     }
-    let ch = slot * LocalToneSemantic::SEMANTICS_PER_SLOT + LocalToneSemantic::Iris as usize;
     let sx = width as f32 / pw as f32;
     let sy = height as f32 / ph as f32;
     let px0 = ((eye.x0 as f32 / sx).floor().max(0.0) as usize).min(pw - 1);
@@ -318,7 +318,7 @@ fn iris_disc_params(
     for py in py0..py1 {
         let row = py * pw;
         for px in px0..px1 {
-            if bank[(row + px) * stride + ch] > 115 {
+            if bank.slot(row + px, slot)[LocalToneSemantic::Iris.as_usize()] > 115 {
                 sum_x += px as f64;
                 sum_y += py as f64;
                 count += 1;

@@ -217,7 +217,7 @@ impl MakeupTilePlan {
         self.detect_window.hash(&mut hash);
         self.horizontal_window.hash(&mut hash);
         match self.params.active_face {
-            super::super::ActiveFace::All => 4u32,
+            super::super::ActiveFace::All => u32::MAX,
             super::super::ActiveFace::Index(i) => i,
         }
         .hash(&mut hash);
@@ -310,7 +310,8 @@ impl MakeupTilePlan {
         let buffers = if self.dispatches == 0 {
             0
         } else {
-            448 + 112
+            std::mem::size_of::<crate::uniforms::makeup::MakeupUniform>() as u64
+                + std::mem::size_of_val(&self.words()) as u64
                 + (pm_render_contract::eye_highlight::EYE_HIGHLIGHT_MAX_EYES
                     * pm_render_contract::eye_highlight::EYE_HIGHLIGHT_MASK_BYTES)
                     as u64

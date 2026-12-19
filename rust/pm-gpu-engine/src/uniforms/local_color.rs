@@ -104,7 +104,7 @@ impl LocalColorBindings {
             }
             .byte_len()
         };
-        let ai_bytes = mask_bytes(self.ai_metadata)?;
+        let ai_bytes = if self.ai_metadata[2] == 69 { self.ai.size() } else { mask_bytes(self.ai_metadata)? };
         let custom_bytes = mask_bytes(self.custom_metadata)?;
         let lengths = [
             (self.curves.size(), (110 * 256 * 16) as u64),
@@ -129,7 +129,7 @@ impl LocalColorBindings {
             );
         }
         ensure!(
-            self.ai_metadata[2] <= 68 && self.custom_metadata[2] <= 8,
+            self.ai_metadata[2] <= 69 && self.custom_metadata[2] <= 8,
             "local color mask channels invalid"
         );
         Ok(())

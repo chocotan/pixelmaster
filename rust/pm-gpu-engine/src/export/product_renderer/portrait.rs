@@ -6,6 +6,7 @@ use anyhow::{ensure,Result};
 use std::sync::Arc;
 struct SemanticBorrow<'a>(&'a mut dyn SemanticReader);
 impl SemanticReader for SemanticBorrow<'_> {
+    fn read_taps(&mut self,w:crate::export::SourceWindow,d:&mut[u8])->Result<()> {self.0.read_taps(w,d)}
     fn descriptor(&self)->crate::export::portrait_stream::SemanticDescriptor {self.0.descriptor()}
     fn verify(&self)->Result<()> {self.0.verify()}
     fn read_window(&mut self,w:crate::export::SourceWindow,d:&mut[u8])->Result<()> {self.0.read_window(w,d)}

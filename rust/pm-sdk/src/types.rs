@@ -179,8 +179,8 @@ pub struct BackendInfo {
     pub ptx_target: String,
 }
 
-fn default_slot_faces() -> [i32; 4] {
-    [-1; 4]
+fn default_slot_faces() -> Vec<i32> {
+    vec![-1; pm_render_contract::semantics::PERSON_SLOTS]
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -197,7 +197,7 @@ pub struct AnalysisSummary {
     pub has_retouch_patches: bool,
     pub warnings: Vec<String>,
     #[serde(default = "default_slot_faces")]
-    pub slot_faces: [i32; 4],
+    pub slot_faces: Vec<i32>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]

@@ -56,7 +56,7 @@ impl CustomMaskPass {
         overlay: Option<&wgpu::Texture>,
         allowance: u64,
     ) -> Result<()> {
-        let plan = prepared.resource_plan(semantics.map(|m| m.metadata))?;
+        let plan = prepared.resource_plan_with_length(semantics.map(|m| m.metadata), semantics.map(|m|m.byte_len))?;
         ensure!(
             plan.total_bytes <= allowance,
             "custom mask live resources exceed reserved allowance"
@@ -100,7 +100,7 @@ impl CustomMaskPass {
                     output.metadata.height,
                 ],
                 semantics: semantics.map_or([1, 1, 0, 0], |m| {
-                    [m.metadata.width, m.metadata.height, 68, 0]
+                    [m.metadata.width, m.metadata.height, m.metadata.channels, 0]
                 }),
             }),
         });
@@ -176,9 +176,9 @@ pub(super) fn mask_entry(
     }
 }
 fn validate_mask(device: &wgpu::Device, mask: PackedMask<'_>) -> Result<()> {
-    let packed = mask.metadata.packed_byte_len()?;
+    let packed = mask.byte_len.div_ceil(4)*4;
     ensure!(
-        mask.byte_len == mask.metadata.byte_len()?
+        mask.metadata.valid_length(mask.byte_len)
             && mask.buffer.size() >= packed
             && mask.buffer.usage().contains(wgpu::BufferUsages::STORAGE)
             && packed <= u64::from(device.limits().max_storage_buffer_binding_size),

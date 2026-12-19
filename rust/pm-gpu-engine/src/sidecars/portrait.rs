@@ -46,15 +46,15 @@ pub(super) struct PortraitStore {
 pub(crate) struct PortraitFrame {
     face: wgpu::Buffer,
     face_metadata: MaskMetadata,
-    semantics: Option<(wgpu::Buffer, MaskMetadata)>,
+    semantics: Option<(wgpu::Buffer, MaskMetadata, u64)>,
     pub active_face: ActiveFace,
     pub statistics: Option<SkinToneStats>,
     pub statistics_key: crate::passes::portrait_beauty::statistics::StatisticsKey,
     pub beauty_statistics: Option<std::sync::Arc<crate::passes::portrait_beauty::statistics::PortraitStatistics>>,
     pub mask_revision: u64,
-    pub poses: Option<[FacePose; 4]>,
+    pub poses: Option<[FacePose; PERSON_SLOTS]>,
     pub eye_highlight: Option<std::sync::Arc<EyeHighlightBank>>,
-    pub selected_slot_mask: u32,
+    pub selected_slot_mask: u64,
     pub version: u64,
     pub has_skin: bool,
     pub has_coverage: bool,
@@ -68,7 +68,9 @@ impl PortraitFrame {
         };
         (
             packed(&self.face, self.face_metadata),
-            self.semantics.as_ref().map(|(b, m)| packed(b, *m)),
+            self.semantics.as_ref().map(|(buffer, metadata, byte_len)| PackedMask {
+                buffer, metadata: *metadata, byte_len: *byte_len,
+            }),
         )
     }
 }
@@ -176,8 +178,8 @@ impl SidecarStore {
             "portrait mask requires RGBA skin/protection/body/underEye"
         );
         ensure!(
-            !matches!(active_face, ActiveFace::Index(i) if i >= 4),
-            "activeFace index must be below four"
+            !matches!(active_face, ActiveFace::Index(i) if i >= PERSON_SLOTS as u32),
+            "activeFace index outside person slot range"
         );
         let revision = self
             .portrait
@@ -277,7 +279,7 @@ impl SidecarStore {
             .portrait
             .analyze(source, &self.ai, self.ai_revision, active_face)?;
         let need_face = self.portrait.face.as_ref().unwrap().gpu.is_none();
-        let need_ai = self.ai.metadata.channels == 68 && self.ai.gpu.is_none();
+        let need_ai = self.ai.metadata.is_semantic() && self.ai.gpu.is_none();
         let slots: Vec<_> = need_face
             .then(|| self.portrait.face.as_ref().unwrap())
             .into_iter()
@@ -299,8 +301,9 @@ impl SidecarStore {
         Ok(Some(PortraitFrame {
             face: face.packed().buffer.clone(),
             face_metadata: face.metadata,
-            semantics: (self.ai.metadata.channels == 68)
-                .then(|| (self.ai.packed().buffer.clone(), self.ai.metadata)),
+            semantics: self.ai.metadata.is_semantic().then(|| {
+                (self.ai.packed().buffer.clone(), self.ai.metadata, self.ai.host.len() as u64)
+            }),
             active_face,
             statistics: analysis.statistics,
             statistics_key: analysis.statistics_key,

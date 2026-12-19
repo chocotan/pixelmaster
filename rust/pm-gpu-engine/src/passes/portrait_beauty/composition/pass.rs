@@ -38,11 +38,11 @@ impl CompositionPass {
     pub fn arithmetic(&self)->NativeArithmetic {self.arithmetic}
     pub fn output_format(&self)->wgpu::TextureFormat {self.format}
     /// Single graph boundary; every inner operation stays in native byte space.
-    pub fn encode(&self,device:&wgpu::Device,encoder:&mut wgpu::CommandEncoder,input:&wgpu::Texture,output:&wgpu::Texture,plan:&CompositionPlan,inputs:&CompositionInputs<'_>,allocation:Option<&CompositionAllocation>)->Result<BeautyDispatch> {
+    pub fn encode(&self,device:&wgpu::Device,encoder:&mut wgpu::CommandEncoder,input:&wgpu::Texture,output:&wgpu::Texture,plan:&CompositionPlan,inputs:&CompositionInputs<'_>,allocation:Option<&CompositionAllocation>)->Result<BeautyDispatch<u32>> {
         self.encode_cached(device,encoder,input,output,plan,inputs,allocation,None,false)
     }
     /// Reference images are graph-owned and independent of beauty/makeup controls.
-    pub fn encode_cached(&self,device:&wgpu::Device,encoder:&mut wgpu::CommandEncoder,input:&wgpu::Texture,output:&wgpu::Texture,plan:&CompositionPlan,inputs:&CompositionInputs<'_>,allocation:Option<&CompositionAllocation>,references:Option<&[wgpu::Texture;8]>,references_ready:bool)->Result<BeautyDispatch> {
+    pub fn encode_cached(&self,device:&wgpu::Device,encoder:&mut wgpu::CommandEncoder,input:&wgpu::Texture,output:&wgpu::Texture,plan:&CompositionPlan,inputs:&CompositionInputs<'_>,allocation:Option<&CompositionAllocation>,references:Option<&[wgpu::Texture;8]>,references_ready:bool)->Result<BeautyDispatch<u32>> {
         if plan.is_identity() {return Ok(BeautyDispatch::Bypassed);}
         self.validate(device,input,output,plan,inputs,allocation)?;
         let a=allocation.unwrap();let [src,masks,_,_,fine,coarse,regional,wide]=plan.refs;
@@ -77,7 +77,7 @@ impl CompositionPass {
                     let uniform_slice=if is_surface_finish {
                         uniform_bytes=op.uniform.clone();
                         if let Some(sem)=inputs.semantics {
-                            uniform_bytes[48..64].copy_from_slice(bytemuck::cast_slice(&[sem.extent[0],sem.extent[1],1u32,0u32]));
+                            uniform_bytes[48..64].copy_from_slice(bytemuck::cast_slice(&[sem.extent[0],sem.extent[1],1u32,inputs.statistics.map_or(0,|s|s.semantic_slots())]));
                         }
                         uniform_bytes.as_slice()
                     } else {

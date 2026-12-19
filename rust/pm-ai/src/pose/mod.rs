@@ -12,7 +12,8 @@ use ort::session::Session;
 use serde::{Deserialize, Serialize};
 
 pub const MODEL_FILENAME: &str = "pose_rtmpose_m_body7_256x192_min4_fp16_folded.onnx";
-pub const MAX_PERSONS: usize = 4;
+pub const POSE_MICROBATCH: usize = 4;
+pub const MAX_PERSONS: usize = pm_render_contract::semantics::PERSON_SLOTS;
 const KEYPOINT_THRESHOLD: f32 = pose_confidence::STRICT;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -37,17 +38,6 @@ pub struct PoseInstance {
 
 pub struct PoseEstimator {
     session: Session,
-}
-
-fn bbox_area(bbox: [f32; 4]) -> f32 {
-    (bbox[2] - bbox[0]).max(0.0) * (bbox[3] - bbox[1]).max(0.0)
-}
-
-fn pose_prominence(pose: &PoseInstance, max_area: f32) -> f32 {
-    let area_rel = (bbox_area(pose.bbox) / max_area.max(1.0))
-        .sqrt()
-        .clamp(0.0, 1.0);
-    pose.score * 0.45 + area_rel * 0.55
 }
 
 pub fn compute_reliability(keypoints: &[[f32; 3]; COCO_KEYPOINT_COUNT]) -> f32 {
@@ -136,57 +126,26 @@ pub fn associate_faces(faces: &mut [Face], poses: &mut [PoseInstance]) {
     }
 }
 
-/// Retain at most `max_persons` poses after face association, strictly prioritizing
-/// face-matched foreground subjects over un-faced background pedestrians, then reassign
-/// stable left-to-right `person_id`s and keep `faces[i].person_id` synchronized.
-pub fn retain_primary_poses(faces: &mut [Face], poses: &mut Vec<PoseInstance>, max_persons: usize) {
-    let limit = max_persons.max(1);
-    if poses.len() <= limit {
-        return;
-    }
-    let max_pose_area = poses
-        .iter()
-        .map(|p| bbox_area(p.bbox))
-        .fold(1.0f32, f32::max);
-    let max_face_area = faces
-        .iter()
-        .map(|f| bbox_area(f.bbox))
-        .fold(1.0f32, f32::max);
-    let priority = |pose: &PoseInstance| -> (bool, f32) {
-        if let Some(face) = pose.face_index.and_then(|i| faces.get(i)) {
-            let face_rel = (bbox_area(face.bbox) / max_face_area)
-                .sqrt()
-                .clamp(0.0, 1.0);
-            let pose_rel = (bbox_area(pose.bbox) / max_pose_area)
-                .sqrt()
-                .clamp(0.0, 1.0);
-            (
-                true,
-                face_rel * 0.45 + pose_rel * 0.35 + (face.score * 0.5 + pose.score * 0.5) * 0.20,
-            )
-        } else {
-            (false, pose_prominence(pose, max_pose_area))
-        }
-    };
-    poses.sort_by(|left, right| {
-        let (lf, ls) = priority(left);
-        let (rf, rs) = priority(right);
-        rf.cmp(&lf)
-            .then_with(|| rs.total_cmp(&ls))
-            .then_with(|| right.score.total_cmp(&left.score))
+/// Faces arrive in matched-first rank order. A matched pose shares its face's slot.
+pub fn retain_primary_poses(faces: &mut Vec<Face>, poses: &mut Vec<PoseInstance>, max_persons: usize) {
+    let limit = max_persons.min(MAX_PERSONS);
+    faces.truncate(limit);
+    let mut headless_slots = faces.len()..limit;
+    let original_len = poses.len();
+    poses.retain(|pose| match pose.face_index {
+        Some(i) => i < faces.len(),
+        None => headless_slots.next().is_some(),
     });
-    poses.truncate(limit);
-    assign_stable_person_ids(poses);
-    for face in faces.iter_mut() {
-        face.person_id = None;
-    }
-    for pose in poses.iter() {
-        if let Some(face_index) = pose.face_index {
-            if let Some(face) = faces.get_mut(face_index) {
-                face.person_id = Some(pose.person_id);
+    if poses.len() != original_len {
+        assign_stable_person_ids(poses);
+        for pose in poses.iter() {
+            if let Some(i) = pose.face_index {
+                faces[i].person_id = Some(pose.person_id);
             }
         }
     }
+    poses.sort_by_key(|pose| pose.face_index.unwrap_or(usize::MAX));
+    debug_assert!(faces.len() + poses.iter().filter(|p| p.face_index.is_none()).count() <= limit);
 }
 
 fn estimated_head(pose: &PoseInstance) -> [f32; 2] {

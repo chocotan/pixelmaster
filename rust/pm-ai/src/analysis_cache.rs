@@ -19,7 +19,7 @@ pub use identity::{
     modelset_key_with_file_hashes_for_scope, store_blob_key, AnalysisCacheKey, MODELSET_SALT,
 };
 
-const CACHE_MAGIC: &[u8; 8] = b"PMAIC11\0";
+const CACHE_MAGIC: &[u8; 8] = b"PMAIC12\0";
 const MAX_BLOB_BYTES: usize = 512 * 1024 * 1024;
 
 /// An empty bank can represent a successful no-person result, but cannot
@@ -32,7 +32,7 @@ pub fn has_usable_masks(analysis: &PhotoAnalysis) -> bool {
                 && bytes.iter().any(|&value| value != 0)
         })
     };
-    usable(analysis.local_tone_bank.as_deref(), crate::body_parser::LOCAL_TONE_CHANNELS)
+    analysis.bank().is_some_and(|b| b.has_coverage())
         || usable(analysis.face_mask_rgba.as_deref(), 4)
 }
 
@@ -133,7 +133,7 @@ fn write_file(key: &AnalysisCacheKey, analysis: &PhotoAnalysis, file: &Path) {
     }
 }
 
-/// Store `PhotoAnalysis` (`PMAIC11\0`) inside unified `pm_cache::CacheStore` under the 6 GiB `BaseCache` partition.
+/// Store `PhotoAnalysis` (`PMAIC12\0`) inside unified `pm_cache::CacheStore` under the 6 GiB `BaseCache` partition.
 pub fn write_to_store(
     store: &pm_cache::CacheStore,
     key: &AnalysisCacheKey,
@@ -150,7 +150,7 @@ pub fn publish_to_store(
     pin: pm_cache::PinLevel,
     generation: u64,
 ) -> anyhow::Result<()> {
-    anyhow::ensure!(analysis.person_previews.iter().flatten().all(|preview| {
+    anyhow::ensure!(analysis.previews().flatten().all(|preview| {
         preview.is_empty() || codec::valid_preview(preview)
     }), "invalid analysis preview");
     let mut encoded = Vec::new();
@@ -161,7 +161,9 @@ pub fn publish_to_store(
     };
     write_encoded(&content_key, analysis, &mut encoded)?;
     let manifest = serde_json::json!({
-        "magic": "PMAIC11",
+        "magic": "PMAIC12",
+        "owner_capacity": pm_render_contract::semantics::PERSON_SLOTS,
+        "bank_layout": analysis.bank().map(|b| b.channels()),
         "model_rev": MODEL_REVISION,
         "source_w": analysis.source_width,
         "source_h": analysis.source_height,
@@ -183,7 +185,7 @@ pub fn publish_to_store(
                 && other.proxy_width == analysis.proxy_width && other.proxy_height == analysis.proxy_height
                 && (analysis.local_tone_bank.is_none() || other.local_tone_bank.is_some())
                 && (analysis.face_mask_rgba.is_none() || other.face_mask_rgba.is_some())
-                && analysis.fine_masks.iter().zip(&other.fine_masks).all(|(a, b)| a.is_none() || b.is_some())
+                && analysis.fine_masks.iter().zip(other.fine_masks.iter()).all(|(a, b)| a.is_none() || b.is_some())
                 && (!has_usable_masks(analysis) || has_usable_masks(&other))
         })
     })?;

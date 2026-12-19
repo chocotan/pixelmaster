@@ -65,8 +65,9 @@ The pass calls the existing `PortraitStatistics::require_key`: source ID/revisio
 source-analysis revision, mask revision, semantic revision, selected face and
 original/denoise-blended identity must all agree. Byte state additionally carries
 geometry revision. No statistics are inferred from S3 output or replaced with
-fabricated zero values. The semantic bank is original-source interleaved
-**four persons ×17 U8 channels**, little-endian packed in u32 storage. Body person
+fabricated zero values. The original-source semantic bank uses four interleaved lanes for small groups
+and ROI1 owner rectangles for larger groups, with 17 U8 channels per lane.
+The 864-byte uniform holds 50 owner deltas and a global fallback at index 50. Body person
 weights are native `max(channel 4, channel 13)` after bilinear sampling in full
 source coordinates. Confidence resolves person-weighted measured deltas first,
 then measured global deltas, then native GPU dominant CIELAB deltas.

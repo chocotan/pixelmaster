@@ -1,6 +1,6 @@
 use super::{
     assign_stable_person_ids, compute_reliability, PoseEstimator, PoseInstance,
-    COCO_KEYPOINT_COUNT, MAX_PERSONS,
+    COCO_KEYPOINT_COUNT,
 };
 use crate::{
     person_detector::PersonBox,
@@ -13,6 +13,7 @@ use ort::{
     value::TensorRef,
 };
 
+use super::POSE_MICROBATCH;
 const WIDTH: usize = 192;
 const HEIGHT: usize = 256;
 const PLANE: usize = WIDTH * HEIGHT;
@@ -58,7 +59,7 @@ impl PoseEstimator {
             "too many pose slots"
         );
         let mut poses = Vec::with_capacity(boxes.len());
-        for batch in boxes.chunks(MAX_PERSONS) {
+        for batch in boxes.chunks(POSE_MICROBATCH) {
             self.estimate_batch(img, batch, &mut poses)?;
         }
         assign_stable_person_ids(&mut poses);

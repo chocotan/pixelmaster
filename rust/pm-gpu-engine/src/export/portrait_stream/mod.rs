@@ -21,6 +21,7 @@ use crate::{
     GpuContext,
 };
 use anyhow::{ensure, Result};
+pub(crate) use input::pack_taps;
 pub use input::{SemanticDescriptor, SemanticReader, StreamEpoch, StreamInputs, StreamPins};
 pub use plan::{PipelineReadout, PortraitStreamPlan};
 pub use shader::{actual_shader_sources, shader_sources_from_components};

@@ -27,10 +27,11 @@ pub(crate) use warp::{
 
 use pm_ai::analyzer::PhotoAnalysis;
 use pm_render_contract::gpu_abi::color_constants::{BT709_FIXED_SHIFT, BT709_FIXED_WEIGHTS};
+#[cfg(test)]
 pub(crate) use pm_render_contract::semantics::BANK_STRIDE;
 use pm_render_contract::semantics::{
     face_selection_coverage, FaceMaskChannel, LocalToneSemantic, FACE_FREEZE, FACE_MASK_CHANNELS,
-    FACE_PROTECTION, PERSON_SLOTS, SEMANTICS_PER_SLOT,
+    Bank, FACE_PROTECTION,
 };
 
 pub(crate) fn build_local_overlay_rgba_for_params(
@@ -42,10 +43,28 @@ pub(crate) fn build_local_overlay_rgba_for_params(
     overlay::build_local_overlay_rgba_with_liquify(analysis, params, mask, semantic, None)
 }
 
-pub(crate) fn semantic_bank(analysis: &PhotoAnalysis) -> Option<&[u8]> {
-    let bank = analysis.local_tone_bank.as_deref()?;
-    let pixels = (analysis.proxy_width as usize).checked_mul(analysis.proxy_height as usize)?;
-    (pixels > 0 && bank.len() == pixels.checked_mul(BANK_STRIDE)?).then_some(bank)
+pub(crate) fn semantic_bank(analysis: &PhotoAnalysis) -> Option<Bank<'_>> {
+    analysis.bank()
+}
+
+pub(crate) fn slot_pixels(bank: Bank<'_>, width: usize, slot: usize) -> impl Iterator<Item = usize> {
+    let [x0, y0, x1, y1] = bank.rect(slot);
+    (y0..y1).flat_map(move |y| y * width + x0..y * width + x1)
+}
+
+pub(crate) fn union_mask(
+    bank: Bank<'_>, width: usize, height: usize, channels: &[LocalToneSemantic],
+) -> Vec<u8> {
+    let mut mask = vec![0u8; width * height];
+    for slot in 0..bank.slots() {
+        for i in slot_pixels(bank, width, slot) {
+            let pixel = bank.slot(i, slot);
+            for sem in channels {
+                mask[i] = mask[i].max(pixel[sem.as_usize()]);
+            }
+        }
+    }
+    mask
 }
 
 fn under_eye_alpha(x: f32, y: f32, eye: [f32; 3], horizontal: [f32; 2]) -> u8 {
@@ -122,14 +141,7 @@ pub(crate) fn build_portrait_mask_rgba(
     let bank = semantic_bank(analysis)?;
     let width = analysis.proxy_width as usize;
     let height = analysis.proxy_height as usize;
-    let selected_slot = if active_face >= 0.0 {
-        analysis
-            .slot_faces
-            .iter()
-            .position(|face| *face == active_face as i32)
-    } else {
-        None
-    };
+    let slot_faces = analysis.slot_faces();
     let eyes: Vec<_> = analysis
         .context
         .faces
@@ -153,49 +165,41 @@ pub(crate) fn build_portrait_mask_rgba(
     let refine_body = active_face < 0.0;
     let mut any_body = false;
     let mut rgba = vec![0u8; width * height * FACE_MASK_CHANNELS];
-    for y in 0..height {
-        for x in 0..width {
-            let base = (y * width + x) * BANK_STRIDE;
-            let mut coverage = 0u8;
-            let mut face_skin = 0u8;
-            let mut body = 0u8;
-            let mut hair = 0u8;
-            let mut protection = 0u8;
-            for slot in 0..PERSON_SLOTS {
-                if active_face >= 0.0 && selected_slot != Some(slot) {
-                    continue;
-                }
-                let slot_base = base + slot * SEMANTICS_PER_SLOT;
-                let slot_face = bank[slot_base + LocalToneSemantic::FaceSkin.as_usize()];
-                let slot_neck = bank[slot_base + LocalToneSemantic::NeckSkin.as_usize()];
-                coverage = coverage.max(face_selection_coverage(slot_face, slot_neck));
-                face_skin = face_skin.max(slot_face);
-                body = body.max(bank[slot_base + LocalToneSemantic::BodySkin.as_usize()]);
-                if refine_body {
-                    body = body.max(slot_neck);
-                    hair = hair.max(bank[slot_base + LocalToneSemantic::Hair.as_usize()]);
-                }
-                for sem in FACE_PROTECTION {
-                    protection = protection.max(bank[slot_base + sem.as_usize()]);
-                }
+    let mut skin_hair = if refine_body { vec![[0u8; 2]; width * height] } else { Vec::new() };
+    for slot in 0..bank.slots() {
+        if active_face >= 0.0 && slot_faces[slot] != active_face as i32 {
+            continue;
+        }
+        for i in slot_pixels(bank, width, slot) {
+            let pixel = bank.slot(i, slot);
+            let face = pixel[LocalToneSemantic::FaceSkin.as_usize()];
+            let neck = pixel[LocalToneSemantic::NeckSkin.as_usize()];
+            let dst = &mut rgba[i * FACE_MASK_CHANNELS..][..FACE_MASK_CHANNELS];
+            dst[0] = dst[0].max(face_selection_coverage(face, neck));
+            for sem in FACE_PROTECTION {
+                dst[1] = dst[1].max(pixel[sem.as_usize()]);
             }
+            dst[2] = dst[2].max(pixel[LocalToneSemantic::BodySkin.as_usize()]);
             if refine_body {
-                body = refine_body_mask_pixel(body, face_skin.max(protection), hair);
-                any_body |= body != 0;
+                dst[2] = dst[2].max(neck);
+                skin_hair[i][0] = skin_hair[i][0].max(face);
+                skin_hair[i][1] = skin_hair[i][1].max(pixel[LocalToneSemantic::Hair.as_usize()]);
             }
-            let out = (y * width + x) * FACE_MASK_CHANNELS;
-            let under_eye = if coverage == 0 {
-                0
-            } else {
-                let sx = (x as f32 + 0.5) * analysis.source_width as f32 / width as f32 - 0.5;
-                let sy = (y as f32 + 0.5) * analysis.source_height as f32 / height as f32 - 0.5;
-                eyes.iter()
-                    .map(|(eye, horizontal)| under_eye_alpha(sx, sy, *eye, *horizontal))
-                    .max()
-                    .unwrap_or(0)
-            };
-            rgba[out..out + FACE_MASK_CHANNELS]
-                .copy_from_slice(&[coverage, protection, body, under_eye]);
+        }
+    }
+    for (i, dst) in rgba.chunks_exact_mut(FACE_MASK_CHANNELS).enumerate() {
+        if refine_body {
+            let [skin, hair] = skin_hair[i];
+            dst[2] = refine_body_mask_pixel(dst[2], skin.max(dst[1]), hair);
+            any_body |= dst[2] != 0;
+        }
+        if dst[0] != 0 {
+            let sx = ((i % width) as f32 + 0.5) * analysis.source_width as f32 / width as f32 - 0.5;
+            let sy = ((i / width) as f32 + 0.5) * analysis.source_height as f32 / height as f32 - 0.5;
+            dst[3] = eyes.iter()
+                .map(|(eye, horizontal)| under_eye_alpha(sx, sy, *eye, *horizontal))
+                .max()
+                .unwrap_or(0);
         }
     }
     if refine_body && any_body {
@@ -213,17 +217,7 @@ pub(crate) fn build_face_freeze_mask(analysis: &PhotoAnalysis) -> Option<(u32, u
         return None;
     }
     if let Some(bank) = semantic_bank(analysis) {
-        let mut mask = vec![0u8; w * h];
-        for (i, pixel) in bank.chunks_exact(BANK_STRIDE).enumerate() {
-            let mut v = 0u8;
-            for slot in 0..PERSON_SLOTS {
-                let base = slot * SEMANTICS_PER_SLOT;
-                for sem in FACE_FREEZE {
-                    v = v.max(pixel[base + sem.as_usize()]);
-                }
-            }
-            mask[i] = v;
-        }
+        let mask = union_mask(bank, w, h, &FACE_FREEZE);
         if mask.iter().any(|&v| v > 8) {
             return Some((analysis.proxy_width, analysis.proxy_height, mask));
         }
@@ -251,9 +245,8 @@ pub(crate) fn build_background_freeze_mask(
     analysis: &PhotoAnalysis,
 ) -> Option<(u32, u32, Vec<u8>)> {
     let bank = semantic_bank(analysis)?;
-    let mask: Vec<u8> = bank
-        .chunks_exact(BANK_STRIDE)
-        .map(|p| p[LocalToneSemantic::Background.as_usize()])
+    let mask: Vec<u8> = (0..analysis.proxy_width as usize * analysis.proxy_height as usize)
+        .map(|i| bank.background(i))
         .collect();
     if mask.iter().any(|&v| v > 8) {
         Some((analysis.proxy_width, analysis.proxy_height, mask))
@@ -268,17 +261,7 @@ pub(crate) fn build_organs_freeze_mask(analysis: &PhotoAnalysis) -> Option<(u32,
     let bank = semantic_bank(analysis)?;
     let w = analysis.proxy_width as usize;
     let h = analysis.proxy_height as usize;
-    let mut mask = vec![0u8; w * h];
-    for (i, pixel) in bank.chunks_exact(BANK_STRIDE).enumerate() {
-        let mut v = 0u8;
-        for slot in 0..PERSON_SLOTS {
-            let base = slot * SEMANTICS_PER_SLOT;
-            for sem in FACE_PROTECTION {
-                v = v.max(pixel[base + sem.as_usize()]);
-            }
-        }
-        mask[i] = v;
-    }
+    let mask = union_mask(bank, w, h, &FACE_PROTECTION);
     if mask.iter().any(|&v| v > 8) {
         Some((analysis.proxy_width, analysis.proxy_height, mask))
     } else {
@@ -291,17 +274,7 @@ pub(crate) fn build_person_freeze_mask(analysis: &PhotoAnalysis) -> Option<(u32,
     let bank = semantic_bank(analysis)?;
     let w = analysis.proxy_width as usize;
     let h = analysis.proxy_height as usize;
-    let mut mask = vec![0u8; w * h];
-    for (i, pixel) in bank.chunks_exact(BANK_STRIDE).enumerate() {
-        let mut v = 0u8;
-        for slot in 0..PERSON_SLOTS {
-            v = v.max(pixel[LocalToneSemantic::channel_index(
-                slot,
-                LocalToneSemantic::WholePerson,
-            )]);
-        }
-        mask[i] = v;
-    }
+    let mask = union_mask(bank, w, h, &[LocalToneSemantic::WholePerson]);
     if mask.iter().any(|&v| v > 8) {
         Some((analysis.proxy_width, analysis.proxy_height, mask))
     } else {

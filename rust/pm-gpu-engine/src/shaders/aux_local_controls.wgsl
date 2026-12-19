@@ -22,25 +22,30 @@ fn position(pixel: vec2<u32>, size: vec2<u32>) -> vec2<f32> {
     let quotient = q + fma(-q, divisor, numerator) / divisor;
     return clamp(quotient - 0.5, vec2<f32>(0.0), vec2<f32>(size) - 1.0);
 }
+fn owner_sample(q:vec2u,size:vec3u,channel:u32,custom:bool)->f32 {
+    if !custom && size.z==69u {return sparse_byte(q,channel)/255.;}
+    return byte_at((q.y*size.x+q.x)*size.z+channel,custom);
+}
 fn sample_channel(pixel: vec2<u32>, channel: u32, custom: bool) -> f32 {
     var size = p.ai.xyz;
     if custom { size = p.custom.xyz; }
-    if channel >= size.z { return 0.0; }
+    if size.z!=69u && channel >= size.z { return 0.0; }
     let xy = position(pixel, size.xy);
     let lo = vec2<u32>(floor(xy));
     let hi = min(lo + vec2<u32>(1u), size.xy - vec2<u32>(1u));
     let t = xy - floor(xy);
-    let a = byte_at((lo.y * size.x + lo.x) * size.z + channel, custom);
-    let b = byte_at((lo.y * size.x + hi.x) * size.z + channel, custom);
-    let c = byte_at((hi.y * size.x + lo.x) * size.z + channel, custom);
-    let d = byte_at((hi.y * size.x + hi.x) * size.z + channel, custom);
+    let a = owner_sample(vec2u(lo.x,lo.y),size,channel,custom);
+    let b = owner_sample(vec2u(hi.x,lo.y),size,channel,custom);
+    let c = owner_sample(vec2u(lo.x,hi.y),size,channel,custom);
+    let d = owner_sample(vec2u(hi.x,hi.y),size,channel,custom);
     let top = a * (1.0 - t.x) + b * t.x;
     let bottom = c * (1.0 - t.x) + d * t.x;
     return top * (1.0 - t.y) + bottom * t.y;
 }
 fn all_people(pixel: vec2<u32>, semantic: u32) -> f32 {
     var coverage = 0.0;
-    for (var person = 0u; person < 4u; person++) {
+    var count=4u;if p.ai.z==69u {count=ai_bytes[1u];}
+    for (var person = 0u; person < count; person++) {
         coverage = max(coverage, sample_channel(pixel, person * p.ai.w + semantic, false));
     }
     return coverage;
@@ -78,4 +83,20 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
             vec4<f32>(values[c], values[c+1u], values[c+2u], values[c+3u]) / denominator);
     }
     textureStore(weight_image, vec2<i32>(id.xy), vec4<f32>(min(weight, 1.0), 0.0, 0.0, 0.0));
+}
+
+// ROI1: header (magic, owner count, extent), five words per owner, background, ROI bytes.
+fn sparse_byte(at:vec2u,ch:u32)->f32 {
+    let owner=ch/17u;
+    let count=ai_bytes[1u];
+    if owner>=count {return 0.;}
+    var index=16u+count*20u+at.y*ai_bytes[2u]+at.x;
+    if ch!=11u {
+        let d=4u+owner*5u;
+        let lo=vec2u(ai_bytes[d],ai_bytes[d+1u]);
+        let hi=vec2u(ai_bytes[d+2u],ai_bytes[d+3u]);
+        if any(at<lo) || any(at>=hi) {return 0.;}
+        index=ai_bytes[d+4u]+((at.y-lo.y)*(hi.x-lo.x)+at.x-lo.x)*17u+ch%17u;
+    }
+    return f32((ai_bytes[index/4u]>>((index%4u)*8u))&255u);
 }

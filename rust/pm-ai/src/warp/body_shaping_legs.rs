@@ -28,11 +28,8 @@ use super::body_shaping_geometry::{
     LongLegGeometry, LongLegStripMesh,
 };
 use super::LiquifyParams;
-use crate::{
-    body_parser::{LocalToneSemantic, LOCAL_TONE_CHANNELS, LOCAL_TONE_PERSON_SLOTS, LOCAL_TONE_SEMANTICS},
-    pose::PoseInstance,
-    Face,
-};
+use crate::{body_parser::LocalToneSemantic, pose::PoseInstance, Face};
+use pm_render_contract::semantics::Bank;
 use std::fmt;
 
 const KP_CONFIDENCE: f32 = 0.3_f32;
@@ -284,12 +281,20 @@ pub fn measure_pose_sole_point(
     proxy_dims: [u32; 2],
     source_dims: [u32; 2],
 ) -> Option<[f32; 2]> {
+    let bank = Bank::new(bank, proxy_dims[0] as usize, proxy_dims[1] as usize)?;
+    measure_sole(pose, bank, None, proxy_dims, source_dims)
+}
+
+pub(super) fn measure_sole(
+    pose: &PoseInstance,
+    bank: Bank<'_>,
+    owner: Option<usize>,
+    proxy_dims: [u32; 2],
+    source_dims: [u32; 2],
+) -> Option<[f32; 2]> {
     let (pw, ph) = (proxy_dims[0] as usize, proxy_dims[1] as usize);
     let (sw, sh) = (source_dims[0] as f32, source_dims[1] as f32);
     if pw == 0 || ph == 0 || sw <= 0.0 || sh <= 0.0 {
-        return None;
-    }
-    if bank.len() != pw.checked_mul(ph)?.checked_mul(LOCAL_TONE_CHANNELS)? {
         return None;
     }
     if [5, 6, 11, 12, 13, 14, 15, 16]
@@ -323,9 +328,11 @@ pub fn measure_pose_sole_point(
     }
     let whole_person = LocalToneSemantic::WholePerson as usize;
     let is_person = |px: usize, py: usize| -> bool {
-        let base = (py * pw + px) * LOCAL_TONE_CHANNELS;
-        (0..LOCAL_TONE_PERSON_SLOTS)
-            .any(|slot| bank[base + slot * LOCAL_TONE_SEMANTICS + whole_person] >= 128)
+        let pixel = py * pw + px;
+        match owner {
+            Some(slot) => bank.slot(pixel, slot)[whole_person] >= 128,
+            None => (0..bank.slots()).any(|slot| bank.slot(pixel, slot)[whole_person] >= 128),
+        }
     };
     let mut best_along = f32::INFINITY;
     let mut best_cross = 0.5 * (la_o[0] + ra_o[0]);

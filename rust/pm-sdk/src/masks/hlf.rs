@@ -11,11 +11,9 @@
 
 use pm_ai::analyzer::PhotoAnalysis;
 use pm_render_contract::semantics::{
-    FaceHlfRegion, HlfRegionKind, LocalToneSemantic, BANK_STRIDE, FACE_MASK_CHANNELS, FACE_PROTECTION,
-    PERSON_SLOTS, SEMANTICS_PER_SLOT,
+    Bank, FaceHlfRegion, HlfRegionKind, LocalToneSemantic, FACE_MASK_CHANNELS, FACE_PROTECTION,
+    PERSON_SLOTS,
 };
-
-use super::semantic_bank;
 
 const CANONICAL_MASK_SIZE: usize = 384;
 const STATE318_SIZE: usize = 512;
@@ -33,9 +31,9 @@ const EYE_RADIAL_SCALES: [f32; 8] = [1.5, 2.5, 2.5, 2.5, 2.0, 2.0, 2.0, 2.0];
 /// with a 1x1 zero mask so non-face photos perform zero HLF modification.
 pub(crate) fn build_face_hlf_data(
     analysis: &PhotoAnalysis,
+    bank: Bank<'_>,
     active_face: f32,
 ) -> Option<(u32, u32, Vec<u8>, Vec<FaceHlfRegion>)> {
-    let bank = semantic_bank(analysis)?;
     let pw = analysis.proxy_width as usize;
     let ph = analysis.proxy_height as usize;
     let sw = analysis.source_width as f32;
@@ -44,28 +42,13 @@ pub(crate) fn build_face_hlf_data(
         return None;
     }
 
-    let selected_slots: Vec<(usize, usize)> = if active_face >= 0.0 {
-        let target = active_face as i32;
-        analysis
-            .slot_faces
-            .iter()
-            .enumerate()
-            .filter_map(|(slot, &fi)| {
-                (fi == target && (fi as usize) < analysis.context.faces.len())
-                    .then_some((slot, fi as usize))
-            })
-            .collect()
-    } else {
-        analysis
-            .slot_faces
-            .iter()
-            .enumerate()
-            .filter_map(|(slot, &fi)| {
-                (fi >= 0 && (fi as usize) < analysis.context.faces.len())
-                    .then_some((slot, fi as usize))
-            })
-            .collect()
-    };
+    let selected_slots: Vec<_> = analysis.slot_faces().into_iter()
+        .take(bank.slots())
+        .enumerate()
+        .filter(|&(_, fi)| (fi as usize) < analysis.context.faces.len()
+            && (active_face < 0.0 || fi == active_face as i32))
+        .map(|(slot, fi)| (slot, fi as usize))
+        .collect();
 
     if selected_slots.is_empty() {
         return Some((1, 1, vec![0, 255, 0, 0], Vec::new()));
@@ -101,22 +84,25 @@ pub(crate) fn build_face_hlf_data(
             .clamp(0.0, (ph - crop_side) as f32) as usize;
 
         // Extract pure FaceSkin * (1 - Protection) * (1 - Hair) strictly excluding NeckSkin & BodySkin.
+        let [left, top, right, bottom] = bank.rect(slot);
+        if left >= right || top >= bottom {
+            continue;
+        }
         let mut raw_crop = vec![0.0f32; crop_side * crop_side];
         let mut any_raw = false;
-        for ly in 0..crop_side {
-            let py = crop_y0 + ly;
-            let row_base = py * pw;
-            for lx in 0..crop_side {
-                let px = crop_x0 + lx;
-                let slot_base = (row_base + px) * BANK_STRIDE + slot * SEMANTICS_PER_SLOT;
-                let face_skin = bank[slot_base + LocalToneSemantic::FaceSkin.as_usize()];
+        for py in crop_y0.max(top)..bottom.min(crop_y0 + crop_side) {
+            let ly = py - crop_y0;
+            for px in crop_x0.max(left)..right.min(crop_x0 + crop_side) {
+                let lx = px - crop_x0;
+                let pixel = bank.slot(py * pw + px, slot);
+                let face_skin = pixel[LocalToneSemantic::FaceSkin.as_usize()];
                 if face_skin == 0 {
                     continue;
                 }
-                let hair = bank[slot_base + LocalToneSemantic::Hair.as_usize()];
+                let hair = pixel[LocalToneSemantic::Hair.as_usize()];
                 let mut prot = 0u8;
                 for &sem in &FACE_PROTECTION {
-                    prot = prot.max(bank[slot_base + sem.as_usize()]);
+                    prot = prot.max(pixel[sem.as_usize()]);
                 }
                 let pure = (face_skin as f32 * (1.0 / 255.0))
                     * (1.0 - prot as f32 * (1.0 / 255.0))

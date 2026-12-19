@@ -10,9 +10,10 @@ use wgpu::util::DeviceExt;
 struct Uniform {
     size: [u32; 4],
     controls: [f32; 4],
-    deltas: [[f32; 4]; 5],
+    deltas: [[f32; 4]; pm_render_contract::semantics::PERSON_SLOTS + 1],
     bank: [u32; 4],
 }
+pub(crate) const UNIFORM_BYTES: usize = std::mem::size_of::<Uniform>();
 unsafe impl bytemuck::Zeroable for Uniform {}
 unsafe impl bytemuck::Pod for Uniform {}
 /// Full WGSL composition for Naga and driver validation; no excluded fragments.
@@ -460,7 +461,7 @@ fn uniform(
         size: [size[0], size[1], 0, 0],
         controls: p.controls(),
         deltas: *inputs.statistics.unwrap().body_deltas(),
-        bank: [extent[0], extent[1], 0, 0],
+        bank: [extent[0], extent[1], 0, inputs.statistics.unwrap().semantic_slots()],
     };
     device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
         label: Some("native S3 unification controls and measured statistics"),
@@ -472,6 +473,6 @@ fn uniform(
 mod tests {
     #[test]
     fn uniform_within_contract() {
-        assert_eq!(std::mem::size_of::<super::Uniform>(), 128);
+        assert_eq!(std::mem::size_of::<super::Uniform>(), 864);
     }
 }

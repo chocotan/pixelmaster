@@ -13,7 +13,7 @@ pub(crate) fn face_landmarks_in_roi(
     rect: [u32; 4],
     edge: usize,
 ) -> Option<Vec<[f32; 2]>> {
-    let face_id = context.analysis.slot_faces.get(roi.slot).copied().unwrap_or(-1);
+    let face_id = context.slot_faces[roi.slot];
     let fid = usize::try_from(face_id).ok()?;
     let face = context.analysis.context.faces.get(fid)?;
     if face.landmarks.len() != 106 {

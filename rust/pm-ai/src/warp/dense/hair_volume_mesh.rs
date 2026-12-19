@@ -23,9 +23,7 @@ use super::cranial_mesh_common::{
 use super::{smoothstep, SemanticWarpGuard};
 use crate::analyzer::PhotoAnalysis;
 use crate::anatomy::lm194;
-use crate::body_parser::{
-    LocalToneSemantic, LOCAL_TONE_CHANNELS, LOCAL_TONE_PERSON_SLOTS, LOCAL_TONE_SEMANTICS,
-};
+use crate::body_parser::LocalToneSemantic;
 use crate::warp::LiquifyParams;
 use crate::Face;
 
@@ -236,30 +234,19 @@ impl VolumeSlotGuards {
         sw: f32,
         sh: f32,
     ) -> Self {
-        let Some(bank) = analysis.local_tone_bank.as_deref() else {
+        let Some(bank) = analysis.bank() else {
             return Self::neutral();
         };
         let pw = analysis.proxy_width as usize;
         let ph = analysis.proxy_height as usize;
-        let pn = pw.saturating_mul(ph);
-        if pw == 0 || ph == 0 || bank.len() != pn.saturating_mul(LOCAL_TONE_CHANNELS) {
-            return Self::neutral();
-        }
+        let pn = pw * ph;
         let hat_buf = analysis.hat_mask.as_deref().filter(|m| m.len() == pn);
-
-        let mut person_slots = Vec::with_capacity(LOCAL_TONE_PERSON_SLOTS);
-        for (slot, &face_idx) in analysis
-            .slot_faces
-            .iter()
-            .take(LOCAL_TONE_PERSON_SLOTS)
-            .enumerate()
-        {
-            if face_idx >= 0 && (active_face.is_none() || active_face == Some(face_idx as usize)) {
-                person_slots.push(slot);
-            }
-        }
+        let faces = analysis.slot_faces();
+        let person_slots: Vec<_> = (0..bank.slots())
+            .filter(|&s| active_face.is_none_or(|fi| usize::try_from(faces[s]) == Ok(fi)))
+            .collect();
         if person_slots.is_empty() {
-            person_slots.push(0);
+            return Self::neutral();
         }
 
         let inv255 = 1.0 / 255.0;
@@ -293,22 +280,13 @@ impl VolumeSlotGuards {
 
         let read_hat = |idx: usize| -> u8 { hat_buf.map_or(0, |m| m[idx]) };
         let read_hair = |idx: usize| -> u8 {
-            let base = idx * LOCAL_TONE_CHANNELS;
-            let mut v = 0u8;
-            for &slot in &person_slots {
-                v = v.max(bank[base + slot * LOCAL_TONE_SEMANTICS + sem_hair]);
-            }
-            v
+            person_slots.iter().map(|&s| bank.slot(idx, s)[sem_hair]).max().unwrap_or(0)
         };
         let read_head = |idx: usize| -> u8 {
-            let base = idx * LOCAL_TONE_CHANNELS;
             let mut v = read_hat(idx);
             for &slot in &person_slots {
-                let s = base + slot * LOCAL_TONE_SEMANTICS;
-                v = v
-                    .max(bank[s + sem_hair])
-                    .max(bank[s + sem_face])
-                    .max(bank[s + sem_all_face]);
+                let s = bank.slot(idx, slot);
+                v = v.max(s[sem_hair]).max(s[sem_face]).max(s[sem_all_face]);
             }
             v
         };

@@ -5,7 +5,7 @@ use pm_ai::analyzer::PhotoAnalysis;
 use pm_engine::AdjustParams;
 use pm_render_contract::math::bilinear_mix_f32;
 use pm_render_contract::semantics::{
-    LocalMaskTarget, BANK_STRIDE, PERSON_SLOTS, SEMANTICS_PER_SLOT,
+    Bank, LocalMaskTarget, LocalToneSemantic, SEMANTICS_PER_SLOT,
 };
 use rayon::prelude::*;
 
@@ -13,14 +13,19 @@ use rayon::prelude::*;
 pub(crate) fn sample_channel(
     bank: &[u8], pw: usize, ph: usize, u: f32, v: f32, stride: usize, channel: usize,
 ) -> f32 {
+    sample_with(pw, ph, u, v, |i| bank[i * stride + channel])
+}
+
+#[inline]
+fn sample_with(pw: usize, ph: usize, u: f32, v: f32, read: impl Fn(usize) -> u8) -> f32 {
     let fx = (u * pw as f32 - 0.5).clamp(0.0, (pw - 1) as f32);
     let fy = (v * ph as f32 - 0.5).clamp(0.0, (ph - 1) as f32);
     let (x0, y0) = (fx.floor() as usize, fy.floor() as usize);
     let (x1, y1) = ((x0 + 1).min(pw - 1), (y0 + 1).min(ph - 1));
-    let b00 = bank[(y0 * pw + x0) * stride + channel];
-    let b10 = bank[(y0 * pw + x1) * stride + channel];
-    let b01 = bank[(y1 * pw + x0) * stride + channel];
-    let b11 = bank[(y1 * pw + x1) * stride + channel];
+    let b00 = read(y0 * pw + x0);
+    let b10 = read(y0 * pw + x1);
+    let b01 = read(y1 * pw + x0);
+    let b11 = read(y1 * pw + x1);
     if (b00 | b10 | b01 | b11) == 0 {
         return 0.0;
     }
@@ -37,18 +42,26 @@ pub(crate) fn sample_channel(
 
 #[inline]
 pub(crate) fn sample_bank_bilinear(
-    bank: &[u8], pw: usize, ph: usize, u: f32, v: f32, sem: usize, selected_slot: Option<usize>,
+    bank: Bank<'_>, pw: usize, ph: usize, u: f32, v: f32, sem: usize, selected_slot: Option<usize>,
 ) -> f32 {
     // S7 takes the maximum of interpolated channels, not of their four corners.
-    let sample = |slot| sample_channel(bank, pw, ph, u, v, BANK_STRIDE, slot * SEMANTICS_PER_SLOT + sem);
+    let sample = |slot| sample_with(pw, ph, u, v, |i| bank.byte(i, slot * SEMANTICS_PER_SLOT + sem));
     match selected_slot {
         Some(slot) => sample(slot),
-        None => (0..PERSON_SLOTS).map(sample).fold(0.0, f32::max),
+        None => (0..bank.slots()).map(sample).fold(0.0, f32::max),
     }
 }
 
 fn selection(mask: u8, channel: u8) -> Option<(Option<usize>, usize)> {
-    let (target, sem) = LocalMaskTarget::from_overlay_pair(mask, channel)?;
+    let target = if mask >= 2 {
+        LocalMaskTarget::PersonSlot(mask - 2)
+    } else {
+        LocalMaskTarget::from_overlay_id(mask)?
+    };
+    let sem = target.validate_overlay_semantic(channel)?;
+    if sem == LocalToneSemantic::Background {
+        return Some((Some(0), sem.as_usize()));
+    }
     let slot = match target {
         LocalMaskTarget::AllPeople => None,
         LocalMaskTarget::Background => Some(0),
@@ -66,17 +79,24 @@ pub(crate) fn build_local_overlay_rgba(
 ) -> Option<(u32, u32, Vec<u8>)> {
     let bank = semantic_bank(analysis)?;
     let (slot, channel) = selection(mask, semantic)?;
-    let mut rgba = Vec::with_capacity(bank.len() / SEMANTICS_PER_SLOT);
-    for pixel in bank.chunks_exact(BANK_STRIDE) {
-        let read = |i| pixel[i * SEMANTICS_PER_SLOT + channel];
-        let coverage = match slot {
-            Some(i) => read(i),
-            None => (0..PERSON_SLOTS).map(read).max().unwrap_or(0),
+    Some(local_overlay(analysis, bank, slot, channel))
+}
+
+fn local_overlay(
+    analysis: &PhotoAnalysis, bank: Bank<'_>, slot: Option<usize>, channel: usize,
+) -> (u32, u32, Vec<u8>) {
+    let (w, h) = (analysis.proxy_width as usize, analysis.proxy_height as usize);
+    let mut rgba = Vec::with_capacity(w * h * 4);
+    let union = slot.is_none().then(|| super::union_mask(bank, w, h, &[LocalToneSemantic::ALL[channel]]));
+    for i in 0..w * h {
+        let coverage = match &union {
+            Some(mask) => mask[i],
+            None => bank.byte(i, slot.unwrap() * SEMANTICS_PER_SLOT + channel),
         };
         let alpha = ((coverage as u16 * 140 + 127) / 255) as u8;
         rgba.extend_from_slice(&[255, 64, 96, alpha]);
     }
-    Some((analysis.proxy_width, analysis.proxy_height, rgba))
+    (analysis.proxy_width, analysis.proxy_height, rgba)
 }
 
 #[cfg_attr(not(test), allow(dead_code))]
@@ -106,7 +126,7 @@ pub(crate) fn build_local_overlay_rgba_with_liquify_and_optical(
     };
     let mapper = OutputToSourceMapper::new(analysis, params)?.with_optical(optical);
     if mapper.is_identity() && !liquify.is_some_and(LiquifyState::is_active) {
-        return Ok(build_local_overlay_rgba(analysis, mask, semantic));
+        return Ok(Some(local_overlay(analysis, bank, slot, channel)));
     }
     let pw = analysis.proxy_width as usize;
     let ph = analysis.proxy_height as usize;

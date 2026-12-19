@@ -137,7 +137,7 @@ impl SidecarStore {
             ai.metadata.width,
             ai.metadata.height,
             ai.metadata.channels,
-            u32::from(ai.metadata.channels == 68),
+            u32::from(ai.metadata.is_semantic()),
         ];
         let custom_metadata = custom
             .map(|m| [m.metadata.width, m.metadata.height, m.metadata.channels, 1])

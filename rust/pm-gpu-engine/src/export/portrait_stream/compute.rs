@@ -168,13 +168,14 @@ impl PortraitStreamPlan {
                                     .statistics
                                     .context("missing original statistics")?
                                     .body_deltas();
-                                op.uniform[32..112].copy_from_slice(bytemuck::cast_slice(deltas));
+                                let bank_offset = 32 + std::mem::size_of_val(deltas);
+                                op.uniform[32..bank_offset].copy_from_slice(bytemuck::cast_slice(deltas));
                                 if let Some(s) = &self.epoch.semantics {
-                                    op.uniform[112..128].copy_from_slice(bytemuck::cast_slice(&[
+                                    op.uniform[bank_offset..].copy_from_slice(bytemuck::cast_slice(&[
                                         s.extent.width,
                                         s.extent.height,
                                         0,
-                                        0,
+                                        inputs.statistics.unwrap().semantic_slots(),
                                     ]));
                                 }
                             } else if op.module == "surface" && op.entry == "finish_byte" {
@@ -183,7 +184,7 @@ impl PortraitStreamPlan {
                                         s.extent.width,
                                         s.extent.height,
                                         1u32,
-                                        0u32,
+                                        inputs.statistics.map_or(pm_render_contract::semantics::PERSON_SLOTS as u32, |stats|stats.semantic_slots()),
                                     ]));
                                 }
                             }

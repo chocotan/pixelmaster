@@ -127,10 +127,10 @@ impl SidecarStore {
     ) -> Result<()> {
         ensure!(self.source.is_some(), "mask bank requires a loaded source");
         ensure!(
-            custom || matches!(metadata.channels, 1 | 20 | 48 | 68),
-            "local mask bank layout requires 1, 20, 48 or 68 channels"
+            custom || matches!(metadata.channels, 1 | 20 | 48 | 68 | 69),
+            "local mask bank layout requires 1, 20, 48, 68 or ROI1 layout"
         );
-        let required = metadata.packed_byte_len()?;
+        let required = (bytes.len() as u64).div_ceil(4)*4;
         ensure!(
             required <= u64::from(ctx.device.limits().max_storage_buffer_binding_size)
                 && required <= ctx.device.limits().max_buffer_size,

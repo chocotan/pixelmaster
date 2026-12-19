@@ -1,8 +1,7 @@
 use anyhow::Result;
 use pm_render_contract::math::bilinear_mix_f32;
 use pm_render_contract::semantics::{
-    LocalToneSemantic, BANK_STRIDE, FACE_PROTECTION, HAIR_HALO_SAMPLE_EXCLUSION, PERSON_SLOTS,
-    SEMANTICS_PER_SLOT,
+    LocalToneSemantic, FACE_PROTECTION, HAIR_HALO_SAMPLE_EXCLUSION,
 };
 use rayon::prelude::*;
 
@@ -19,55 +18,13 @@ pub(super) struct HairHaloChannels {
 /// Hair masks share one source projection and bilinear stencil per pixel; semantic arithmetic
 /// stays identical to `Context::mask`, including byte-to-f32 conversion before interpolation.
 pub(super) fn hair_mask_channels(context: &Context, x: f64, y: f64, slot: usize) -> [f32; 4] {
-    let a = &context.analysis;
-    let xy = context.output_to_warped_source(x, y);
-    let w = a.proxy_width as usize;
-    let h = a.proxy_height as usize;
-    let mx =
-        (xy[0] * a.proxy_width as f64 / a.source_width as f64 - 0.5).clamp(0.0, (w - 1) as f64);
-    let my =
-        (xy[1] * a.proxy_height as f64 / a.source_height as f64 - 0.5).clamp(0.0, (h - 1) as f64);
-    let ix = mx.floor() as usize;
-    let iy = my.floor() as usize;
-    let tx = (mx - ix as f64) as f32;
-    let ty = (my - iy as f64) as f32;
-    let offsets = [
-        (iy * w + ix) * BANK_STRIDE,
-        (iy * w + (ix + 1).min(w - 1)) * BANK_STRIDE,
-        ((iy + 1).min(h - 1) * w + ix) * BANK_STRIDE,
-        ((iy + 1).min(h - 1) * w + (ix + 1).min(w - 1)) * BANK_STRIDE,
-    ];
-    let bank = a.local_tone_bank.as_deref().unwrap();
-    let sample = |channel: usize| {
-        bilinear_mix_f32(
-            bank[offsets[0] + channel] as f32 / 255.0,
-            bank[offsets[1] + channel] as f32 / 255.0,
-            bank[offsets[2] + channel] as f32 / 255.0,
-            bank[offsets[3] + channel] as f32 / 255.0,
-            tx,
-            ty,
-        )
-    };
-    let base = slot * SEMANTICS_PER_SLOT;
-    let face = HAIR_HALO_SAMPLE_EXCLUSION
-        .into_iter()
-        .map(|sem| sample(base + sem.as_usize()))
-        .reduce(f32::max)
-        .unwrap();
-    let mut other = 0.0f32;
-    for s in 0..PERSON_SLOTS {
-        if s != slot {
-            other = other.max(sample(LocalToneSemantic::channel_index(
-                s,
-                LocalToneSemantic::WholePerson,
-            )));
-        }
-    }
+    let point = context.semantic_point(x, y);
+    let sample = |sem: LocalToneSemantic| point.mask(slot, sem.as_usize());
     [
-        sample(base + LocalToneSemantic::Hair.as_usize()),
-        face,
-        sample(base + LocalToneSemantic::Clothes.as_usize()),
-        other,
+        sample(LocalToneSemantic::Hair),
+        HAIR_HALO_SAMPLE_EXCLUSION.into_iter().map(sample).fold(0.0, f32::max),
+        sample(LocalToneSemantic::Clothes),
+        point.others(slot),
     ]
 }
 
@@ -87,12 +44,7 @@ fn hair_halo_radii(context: &Context, roi: Roi, rect: [u32; 4], edge: usize) -> 
         .output_to_source_boundary([gr / cw_f, gb / ch_f]);
     let roi_src_edge = (p1[0] - p0[0]).abs().max((p1[1] - p0[1]).abs()).max(1.0);
 
-    let face_id = context
-        .analysis
-        .slot_faces
-        .get(roi.slot)
-        .copied()
-        .unwrap_or(-1);
+    let face_id = context.slot_faces[roi.slot];
     let face_size_src = usize::try_from(face_id)
         .ok()
         .and_then(|id| context.analysis.context.faces.get(id))
@@ -303,55 +255,13 @@ pub(super) fn hair_person_mask_channels(
     y: f64,
     slot: usize,
 ) -> [f32; 4] {
-    let a = &context.analysis;
-    let xy = context.output_to_warped_source(x, y);
-    let w = a.proxy_width as usize;
-    let h = a.proxy_height as usize;
-    let mx =
-        (xy[0] * a.proxy_width as f64 / a.source_width as f64 - 0.5).clamp(0.0, (w - 1) as f64);
-    let my =
-        (xy[1] * a.proxy_height as f64 / a.source_height as f64 - 0.5).clamp(0.0, (h - 1) as f64);
-    let ix = mx.floor() as usize;
-    let iy = my.floor() as usize;
-    let tx = (mx - ix as f64) as f32;
-    let ty = (my - iy as f64) as f32;
-    let offsets = [
-        (iy * w + ix) * BANK_STRIDE,
-        (iy * w + (ix + 1).min(w - 1)) * BANK_STRIDE,
-        ((iy + 1).min(h - 1) * w + ix) * BANK_STRIDE,
-        ((iy + 1).min(h - 1) * w + (ix + 1).min(w - 1)) * BANK_STRIDE,
-    ];
-    let bank = a.local_tone_bank.as_deref().unwrap();
-    let sample = |channel: usize| {
-        bilinear_mix_f32(
-            bank[offsets[0] + channel] as f32 / 255.0,
-            bank[offsets[1] + channel] as f32 / 255.0,
-            bank[offsets[2] + channel] as f32 / 255.0,
-            bank[offsets[3] + channel] as f32 / 255.0,
-            tx,
-            ty,
-        )
-    };
-    let base = slot * SEMANTICS_PER_SLOT;
-    let organ_excl = FACE_PROTECTION
-        .into_iter()
-        .map(|sem| sample(base + sem.as_usize()))
-        .reduce(f32::max)
-        .unwrap();
-    let mut other = 0.0f32;
-    for s in 0..PERSON_SLOTS {
-        if s != slot {
-            other = other.max(sample(LocalToneSemantic::channel_index(
-                s,
-                LocalToneSemantic::WholePerson,
-            )));
-        }
-    }
+    let point = context.semantic_point(x, y);
+    let sample = |sem: LocalToneSemantic| point.mask(slot, sem.as_usize());
     [
-        sample(base + LocalToneSemantic::Hair.as_usize()),
-        sample(base + LocalToneSemantic::WholePerson.as_usize()),
-        organ_excl,
-        other,
+        sample(LocalToneSemantic::Hair),
+        sample(LocalToneSemantic::WholePerson),
+        FACE_PROTECTION.into_iter().map(sample).fold(0.0, f32::max),
+        point.others(slot),
     ]
 }
 

@@ -1,5 +1,5 @@
 // Native portrait.h references, robust-median transfer, and shared deoil/unify store.
-struct U {size:vec4u, controls:vec4f, deltas:array<vec4f,5>, bank:vec4u}
+struct U {size:vec4u, controls:vec4f, deltas:array<vec4f,51>, bank:vec4u}
 @group(0) @binding(0) var current_rgb:texture_2d<u32>;
 @group(0) @binding(1) var masks:texture_2d<u32>;
 @group(0) @binding(2) var fine:texture_2d<u32>;
@@ -89,7 +89,17 @@ fn dominant_finish(@builtin(global_invocation_id) id:vec3u) {
     textureStore(dominant_out,vec2i(x,0),vec4f(divide3(sum.rgb,max(sum.a,1e-4)),clamp(sum.a,0.,2.)*0.5));
 }
 fn bank_byte(q0:vec2i,channel:u32)->f32 {
-    let q=vec2u(clamp(q0,vec2i(0),vec2i(p.bank.xy)-1));let index=(q.y*p.bank.x+q.x)*68u+channel;
+    let q=vec2u(clamp(q0,vec2i(0),vec2i(p.bank.xy)-1));
+    var index=(q.y*p.bank.x+q.x)*68u+channel;
+    if p.bank.w>4u {
+        // ROI1: four header words, then [x0,y0,x1,y1,byte_offset] per owner.
+        let d=4u+5u*(channel/17u);
+        let lo=vec2u(semantic_bank[d],semantic_bank[d+1u]);
+        let hi=vec2u(semantic_bank[d+2u],semantic_bank[d+3u]);
+        if any(q<lo) || any(q>=hi) {return 0.;}
+        let local=q-lo;
+        index=semantic_bank[d+4u]+(local.y*(hi.x-lo.x)+local.x)*17u+channel%17u;
+    }
     return f32((semantic_bank[index/4u]>>((index%4u)*8u))&255u);
 }
 fn semantic(xy:vec2i,channel:u32)->f32 {
@@ -100,12 +110,12 @@ fn semantic(xy:vec2i,channel:u32)->f32 {
 }
 fn body_delta(xy:vec2i)->vec3f {
     var sum=vec3f(0.);var norm=0.;
-    for(var person=0u;person<4u;person++) {
+    for(var person=0u;person<max(4u,p.bank.w);person++) {
         let w=max(semantic(xy,person*17u+4u),semantic(xy,person*17u+13u))*p.deltas[person].w;
         norm=norm+w;sum=sum+w*p.deltas[person].xyz;
     }
     if norm>1e-4 {return sum*(1./max(norm,1e-4));}
-    if p.deltas[4].w>0.5 {return p.deltas[4].xyz;}
+    if p.deltas[50].w>0.5 {return p.deltas[50].xyz;}
     let face_dom=textureLoad(dominant,vec2i(0,0),0);let body_dom=textureLoad(dominant,vec2i(1,0),0);
     let delta=lab(face_dom.rgb)-lab(body_dom.rgb);let conf=face_dom.a*body_dom.a;
     return clamp(delta*vec3f(0.72,0.85,0.85),vec3f(-14.12,-18.,-22.),vec3f(14.12,18.,22.))*conf;

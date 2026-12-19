@@ -208,85 +208,50 @@ impl WarpProtectMask {
     pub const SEM_BG: Self = Self(1 << 9);
 }
 
-/// Typed 4-person semantic slot mask encoded into `s6_common.wgsl`'s `p.flags.z`.
-///
-/// Uniform encoding contract (`s6_common.wgsl:52-55`):
-/// - `0u32` => `All` (shader expands `0u` to `0xFu`, enabling all 4 slots).
-/// - `0x10u32` => `None` (non-zero sentinel with low 4 bits cleared; never masks to `0u`).
-/// - `1..=15` => `Selected(bits)` (explicit non-empty 4-bit person slot mask).
+/// S6 selection in flags.zw (low word first). Zero means all; the first bit outside
+/// the slot range disables all owners, including slot 4 which used to be the sentinel.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum MakeupSlotMask {
     #[default]
     All,
     None,
-    /// Non-empty 4-bit slot selection (`1..=15`).
-    Selected(u8),
+    Selected(u64),
 }
 
 impl MakeupSlotMask {
-    /// Uniform value selecting all 4 person slots (`s6_common.wgsl` treats `0u` as `0xFu`).
-    pub const UNIFORM_ALL: u32 = 0u32;
-    /// Explicit 4-bit all-slots bitmask (`0xFu`).
-    pub const ALL_SLOTS_BITS: u32 = 0x0Fu32;
-    /// Uniform sentinel disabling all 4 person slots without colliding with `0u` (`All`).
-    pub const UNIFORM_NONE: u32 = 0x10u32;
+    pub const UNIFORM_ALL: u64 = 0;
+    pub const UNIFORM_NONE: u64 = 1u64 << PERSON_SLOTS;
+    pub const ALL_SLOTS_BITS: u64 = Self::UNIFORM_NONE - 1;
 
-    /// Construct from a 4-bit person slot bitmask (`0` or sentinel `0x10` maps to `None`;
-    /// non-zero low nibble maps to `Selected(bits & 0xF)`).
-    #[inline]
-    pub const fn from_slot_bits(bits: u8) -> Self {
-        let low = bits & 0x0F;
-        if low == 0 {
-            Self::None
-        } else {
-            Self::Selected(low)
+    pub const fn from_slot_bits(bits: u64) -> Self {
+        match bits & Self::ALL_SLOTS_BITS {
+            0 => Self::None,
+            valid => Self::Selected(valid),
         }
     }
 
-    /// Decode a raw uniform `p.flags.z` value without ever collapsing `0x10` into `All`.
-    #[inline]
-    pub const fn from_uniform_u32(raw: u32) -> Self {
-        if raw == Self::UNIFORM_ALL {
-            Self::All
-        } else {
-            let low = (raw & Self::ALL_SLOTS_BITS) as u8;
-            if low == 0 {
-                Self::None
-            } else {
-                Self::Selected(low)
-            }
-        }
+    pub const fn from_uniform_u64(raw: u64) -> Self {
+        if raw == Self::UNIFORM_ALL { Self::All } else { Self::from_slot_bits(raw) }
     }
 
-    /// Encode to the exact uniform `u32` consumed by `s6_common.wgsl` (`0`, `0x10`, or `1..=15`).
-    /// Never masks `0x10 & 0xF` into `0` (`All`).
-    #[inline]
-    pub const fn to_uniform_u32(self) -> u32 {
+    pub const fn to_uniform_u64(self) -> u64 {
         match self {
             Self::All => Self::UNIFORM_ALL,
             Self::None => Self::UNIFORM_NONE,
-            Self::Selected(bits) => {
-                let low = bits & 0x0F;
-                if low == 0 {
-                    Self::UNIFORM_NONE
-                } else {
-                    low as u32
-                }
-            }
+            Self::Selected(bits) => match bits & Self::ALL_SLOTS_BITS {
+                0 => Self::UNIFORM_NONE,
+                valid => valid,
+            },
         }
     }
 
-    /// Whether person `slot` (`0..PERSON_SLOTS`) is enabled under this mask.
-    #[inline]
+    pub const fn uniform_words(self) -> [u32; 2] {
+        let bits = self.to_uniform_u64();
+        [bits as u32, (bits >> 32) as u32]
+    }
+
     pub const fn slot_enabled(self, slot: usize) -> bool {
-        if slot >= PERSON_SLOTS {
-            return false;
-        }
-        match self {
-            Self::All => true,
-            Self::None => false,
-            Self::Selected(bits) => (bits & (1u8 << slot)) != 0,
-        }
+        slot < PERSON_SLOTS && (matches!(self, Self::All) || self.to_uniform_u64() & (1u64 << slot) != 0)
     }
 }
 
@@ -426,18 +391,15 @@ pub fn emit_wgsl_abi_header() -> String {
         FaceMaskChannel::UnderEyePouch as u32,
     );
 
-    // 3. Makeup slot mask sentinels
-    push_u32(&mut out, "PM_MAKEUP_SLOT_MASK_ALL", MakeupSlotMask::UNIFORM_ALL);
-    push_u32(
-        &mut out,
-        "PM_MAKEUP_SLOT_MASK_ALL_BITS",
-        MakeupSlotMask::ALL_SLOTS_BITS,
-    );
-    push_u32(
-        &mut out,
-        "PM_MAKEUP_SLOT_MASK_NONE",
-        MakeupSlotMask::UNIFORM_NONE,
-    );
+    // 3. Makeup slot mask sentinels, low word first as in Params.flags.zw.
+    for (name, mask) in [
+        ("PM_MAKEUP_SLOT_MASK_ALL", MakeupSlotMask::All),
+        ("PM_MAKEUP_SLOT_MASK_ALL_BITS", MakeupSlotMask::Selected(MakeupSlotMask::ALL_SLOTS_BITS)),
+        ("PM_MAKEUP_SLOT_MASK_NONE", MakeupSlotMask::None),
+    ] {
+        let [lo, hi] = mask.uniform_words();
+        let _ = writeln!(out, "const {name}: vec2<u32> = vec2<u32>({lo}u, {hi}u);");
+    }
 
     // 4. Retouch composite flags, modes, and scalar constants
     push_u32(&mut out, "PM_RETOUCH_FLAG_HAS_MASK", RetouchCompositeFlags::HAS_MASK.bits());

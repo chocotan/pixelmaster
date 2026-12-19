@@ -1,5 +1,5 @@
 use super::{
-    bilinear, quantize, LocalToneSemantic, PersonCrop, LOCAL_TONE_CHANNELS, LOCAL_TONE_SEMANTICS,
+    bilinear, quantize, LocalToneSemantic, PersonCrop, BankWriter,
 };
 use anyhow::Result;
 use std::collections::VecDeque;
@@ -179,7 +179,7 @@ impl PersonCrop {
         original: [u32; 4],
         crossed: ClippedEdges,
         stride: u32,
-        bank: &mut [u8],
+        bank: &mut BankWriter,
         background: &mut [f32],
     ) -> Result<()> {
         let [left, top, right, bottom] = self.rect;
@@ -192,7 +192,11 @@ impl PersonCrop {
         };
         let w = (right - left) as usize;
         let h = (bottom - start) as usize;
-        let owner = slot * LOCAL_TONE_SEMANTICS;
+        let competing = |bank: &BankWriter, pixel| {
+            let view = bank.view();
+            (0..view.slots()).filter(|&s| s != slot)
+                .map(|s| view.slot(pixel, s)[PERSON]).max().unwrap_or(0)
+        };
         let mut pending = VecDeque::new();
         let mut candidate = vec![0u8; w * h];
         let xs = (0..right - left)
@@ -206,15 +210,8 @@ impl PersonCrop {
             for (col, &x) in xs.iter().enumerate() {
                 let px = left + col as u32;
                 let pixel = (row * stride + px) as usize;
-                let base = pixel * LOCAL_TONE_CHANNELS;
-                let masks = &bank[base..base + LOCAL_TONE_CHANNELS];
-                let other = masks
-                    .chunks_exact(LOCAL_TONE_SEMANTICS)
-                    .enumerate()
-                    .filter(|(i, _)| *i != slot)
-                    .map(|(_, p)| p[PERSON])
-                    .max()
-                    .unwrap_or(0);
+                let masks = bank.view().slot(pixel, slot);
+                let other = competing(bank, pixel);
                 if other >= 128 {
                     continue;
                 }
@@ -233,17 +230,17 @@ impl PersonCrop {
                     && row + 1 == edge
                     && px >= x0
                     && px < x1
-                    && masks[owner + CLOTHES] >= 128;
+                    && masks[CLOTHES] >= 128;
                 let on_left = crossed.left
                     && px == x0
                     && row >= y0
                     && row < edge
-                    && masks[owner + PERSON] >= 128;
+                    && masks[PERSON] >= 128;
                 let on_right = crossed.right
                     && px + 1 == x1
                     && row >= y0
                     && row < edge
-                    && masks[owner + PERSON] >= 128;
+                    && masks[PERSON] >= 128;
                 if on_bottom || on_left || on_right {
                     pending.push_back(i);
                 }
@@ -262,17 +259,11 @@ impl PersonCrop {
             let (col, r_idx) = (i % w, i / w);
             let (x, y) = (left + col as u32, start + r_idx as u32);
             let pixel = (y * stride + x) as usize;
-            let row_base = pixel * LOCAL_TONE_CHANNELS;
-            let base = row_base + owner;
+            let other = competing(bank, pixel);
+            let bank = bank.slot_mut(pixel, slot);
+            let base = 0;
             let inside_original = x >= x0 && x < x1 && y >= y0 && y < edge;
             if inside_original {
-                let other = bank[row_base..row_base + LOCAL_TONE_CHANNELS]
-                    .chunks_exact(LOCAL_TONE_SEMANTICS)
-                    .enumerate()
-                    .filter(|(s, _)| *s != slot)
-                    .map(|(_, p)| p[PERSON])
-                    .max()
-                    .unwrap_or(0);
                 let garment_alpha =
                     quantize(self.garment_coverage(xs[col], ys[r_idx])?).saturating_sub(other);
                 if garment_alpha > 0 {
@@ -314,13 +305,6 @@ impl PersonCrop {
                     }
                 }
             } else {
-                let other = bank[row_base..row_base + LOCAL_TONE_CHANNELS]
-                    .chunks_exact(LOCAL_TONE_SEMANTICS)
-                    .enumerate()
-                    .filter(|(s, _)| *s != slot)
-                    .map(|(_, p)| p[PERSON])
-                    .max()
-                    .unwrap_or(0);
                 let top_fade = if has_side_clip {
                     1.0
                 } else {

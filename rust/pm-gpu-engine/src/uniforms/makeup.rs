@@ -2,7 +2,7 @@
 pub use super::skin::ActiveFace;
 use anyhow::{ensure, Result};
 use bytemuck::{Pod, Zeroable};
-use pm_render_contract::gpu_abi::MakeupSlotMask;
+use pm_render_contract::eye_highlight::EYE_HIGHLIGHT_MAX_EYES;
 use pm_render_contract::semantics::LocalToneSemantic;
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -57,7 +57,7 @@ impl MakeupParams {
     pub fn validate(&self) -> Result<()> {
         ensure!(
             !matches!(self.active_face, ActiveFace::Index(i) if i >= LocalToneSemantic::PERSON_SLOTS as u32),
-            "S6 activeFace index must be below four"
+            "S6 activeFace index outside person slot range"
         );
         for (i, v) in self.values().into_iter().enumerate() {
             let min = if [13, 14, 17, 18].contains(&i) {
@@ -129,18 +129,15 @@ impl MakeupParams {
         ]
         .map(|v| v / 100.);
         p.flags[0] = self.eye_stereo.to_bits();
-        p.flags[2] = MakeupSlotMask::All.to_uniform_u32();
         p
     }
 }
-/// GPU uniform buffer matching `Params` in `s6_common.wgsl` (`448` bytes, 16-byte aligned rows).
+/// GPU uniform buffer matching `Params` in `s6_common.wgsl` (16-byte aligned rows).
 ///
 /// Exact `flags` (`vec4u`) ABI layout:
 /// - `flags[0]` (`x`): `eye_stereo.to_bits()` (`f32` bitcast read in `s6_cosmetics.wgsl`).
 /// - `flags[1]` (`y`): output domain (`0` = `LegacyLinear`, `1` = `NativeDisplaySrgb`).
-/// - `flags[2]` (`z`): encoded [`MakeupSlotMask`] (`0` = all 4 slots, `0x10` = no slots,
-///   `1..=15` = explicit 4-bit person slot selection; decoded by `active_slot_mask()`).
-/// - `flags[3]` (`w`): reserved (`0`).
+/// - `flags[2..4]` (`zw`): low/high words of `MakeupSlotMask`; zero enables all slots.
 ///
 /// `eye_hl[0]` is the number of valid per-eye catchlight ROIs; `eye_rects[i]` is the
 /// source-normalized `[x0, y0, x1, y1]` of ROI `i` (`eye_bright` catchlight bank).
@@ -158,6 +155,7 @@ pub struct MakeupUniform {
     pub pose: [[f32; 4]; LocalToneSemantic::PERSON_SLOTS * 2],
     pub lut_offsets: [[u32; 4]; 3],
     pub eye_hl: [u32; 4],
-    pub eye_rects: [[f32; 4]; pm_render_contract::eye_highlight::EYE_HIGHLIGHT_MAX_EYES],
+    pub eye_rects: [[f32; 4]; EYE_HIGHLIGHT_MAX_EYES],
+    pub eye_owners: [[u32; 4]; EYE_HIGHLIGHT_MAX_EYES.div_ceil(4)],
 }
-const _: () = assert!(std::mem::size_of::<MakeupUniform>() == 448);
+const _: () = assert!(std::mem::size_of::<MakeupUniform>() == 3792);

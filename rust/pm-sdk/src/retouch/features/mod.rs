@@ -2,6 +2,7 @@ use super::*;
 use anyhow::Context as _;
 use pm_ai::{analyzer::PhotoAnalysis, retouch_endpoint::SourceMask};
 use pm_engine::crop::{CropFrame, SourceSize};
+use pm_render_contract::semantics::{BANK_STRIDE, DENSE_SLOTS, PERSON_SLOTS, SEMANTICS_PER_SLOT};
 
 mod delta;
 mod flyaway;
@@ -118,8 +119,17 @@ pub(crate) struct Roi {
     pub(crate) iris: bool,
     pub(in crate::retouch) mode: MaskMode,
 }
+// Context owns the analysis Arc, so retain validated offsets rather than a self-borrowing Bank.
+struct SlotLayout {
+    rect: [usize; 4],
+    start: usize,
+}
+
 pub(crate) struct Context {
     pub(crate) analysis: Arc<PhotoAnalysis>,
+    pub(in crate::retouch) slot_faces: [i32; PERSON_SLOTS],
+    slots: Vec<SlotLayout>,
+    background: Vec<u8>,
     pub(crate) crop: CropFrame,
     pub(crate) canvas: (u32, u32),
     pub(crate) origin: [u32; 2],
@@ -161,7 +171,7 @@ pub(crate) struct Context {
     hair_gloss_rois: std::sync::OnceLock<Vec<Roi>>,
     hair_parts: std::sync::OnceLock<Vec<Roi>>,
     hair_halos: std::sync::OnceLock<(Vec<Roi>, Vec<Roi>)>,
-    raw_bounds: [[[usize; 4]; 4]; 4],
+    raw_bounds: [[[usize; 4]; 4]; PERSON_SLOTS],
     active_face: Option<i32>,
     clothes: std::sync::OnceLock<Vec<Roi>>,
     /// Background-built preview skin masks; consumed once by the matching foreground request.
@@ -175,6 +185,27 @@ pub(super) struct PrebuiltSkinMasks {
     masks: [Option<Pixels>; 2],
 }
 impl Context {
+    pub(in crate::retouch) fn slot_count(&self) -> usize {
+        self.slots.len()
+    }
+
+    #[inline]
+    fn slot_pixel(&self, i: usize, slot: usize) -> &[u8] {
+        let Some(layout) = self.slots.get(slot) else { return &[0; SEMANTICS_PER_SLOT] };
+        let offset = if self.slots.len() == DENSE_SLOTS {
+            i * BANK_STRIDE + slot * SEMANTICS_PER_SLOT
+        } else {
+            let [l, t, r, b] = layout.rect;
+            let w = self.analysis.proxy_width as usize;
+            let (x, y) = (i % w, i / w);
+            if x < l || y < t || x >= r || y >= b {
+                return &[0; SEMANTICS_PER_SLOT];
+            }
+            layout.start + ((y - t) * (r - l) + x - l) * SEMANTICS_PER_SLOT
+        };
+        &self.analysis.local_tone_bank.as_deref().unwrap()[offset..][..SEMANTICS_PER_SLOT]
+    }
+
     #[cfg_attr(not(test), allow(dead_code))]
     pub(super) fn new(
         analysis: Arc<PhotoAnalysis>,
@@ -191,15 +222,19 @@ impl Context {
         optical: Option<Arc<pm_render_contract::OpticalCorrectionLut>>,
     ) -> Result<Self> {
         validate_feature_geometry(p)?;
-        let expected = analysis.proxy_width as usize * analysis.proxy_height as usize * 68;
-        anyhow::ensure!(
-            expected > 0
-                && analysis
-                    .local_tone_bank
-                    .as_ref()
-                    .is_some_and(|b| b.len() == expected),
-            "当前局部精修模型需要有效的人像语义蒙版，请重新执行AI分析"
-        );
+        let bank = analysis.bank().context("当前局部精修模型需要有效的人像语义蒙版，请重新执行AI分析")?;
+        let w = analysis.proxy_width as usize;
+        let slots = (0..bank.slots()).map(|slot| {
+            let rect = bank.rect(slot);
+            let start = bank.offset(rect[1] * w + rect[0], slot).unwrap_or_default();
+            SlotLayout { rect, start }
+        }).collect();
+        let background = if bank.slots() > DENSE_SLOTS {
+            (0..w * analysis.proxy_height as usize).map(|i| bank.background(i)).collect()
+        } else {
+            Vec::new()
+        };
+        let raw_bounds = Self::scan_semantic_bounds(bank, w, analysis.proxy_height as usize);
         let crop = p
             .crop
             .frame(SourceSize {
@@ -220,6 +255,9 @@ impl Context {
         let prepare_geometry =
             preprocess::geometry_digest_with_optical(&analysis, p, optical.as_deref())?;
         let mut context = Self {
+            slot_faces: analysis.slot_faces(),
+            slots,
+            background,
             analysis,
             crop,
             canvas,
@@ -261,7 +299,7 @@ impl Context {
             hair_gloss_rois: std::sync::OnceLock::new(),
             hair_parts: std::sync::OnceLock::new(),
             hair_halos: std::sync::OnceLock::new(),
-            raw_bounds: [[[0; 4]; 4]; 4],
+            raw_bounds,
             active_face: (p.active_face >= 0.0).then_some(p.active_face as i32),
             clothes: std::sync::OnceLock::new(),
             prebuilt_skin: std::sync::Mutex::new(None),
@@ -270,12 +308,8 @@ impl Context {
         let full_head_exp = if warp_active { 1.95 } else { 1.8 };
         let hair_exp = if warp_active { 1.45 } else { 1.35 };
         let body_exp = if warp_active { 1.2 } else { 1.1 };
-        // Single-pass scan over the semantic bank for all 4 slots and 4 needed classes (1,3,4,5),
-        // replacing up to 28 redundant full-bank scans (~2.5 GB -> ~100 MB memory traffic).
-        let raw_bounds = context.scan_semantic_bounds();
-        context.raw_bounds = raw_bounds;
-        for slot in 0..4 {
-            let face_id = context.analysis.slot_faces.get(slot).copied().unwrap_or(-1);
+        for slot in 0..context.slot_count() {
+            let face_id = context.slot_faces[slot];
             if p.active_face >= 0.0 && face_id != p.active_face as i32 {
                 continue;
             }

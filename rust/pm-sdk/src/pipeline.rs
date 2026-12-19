@@ -404,7 +404,8 @@ pub(crate) fn upload_analysis_to_engine(
         analysis.proxy_height,
     ) {
         if w > 0 && h > 0 {
-            engine.set_local_mask_bank(w, h, 68, bank)?;
+            let layout = analysis.bank().context("invalid semantic bank")?.channels();
+            engine.set_local_mask_bank(w, h, layout as u16, bank)?;
         }
     }
     if let Some((w, h, rgba)) = masks::build_portrait_mask_rgba(analysis, active_face) {
@@ -441,7 +442,7 @@ pub(crate) fn analysis_summary(analysis: &PhotoAnalysis, from_cache: bool) -> An
         from_cache,
         has_retouch_patches: !analysis.retouch_patches.is_empty(),
         warnings: Vec::new(),
-        slot_faces: analysis.slot_faces,
+        slot_faces: analysis.slot_faces().to_vec(),
     }
 }
 

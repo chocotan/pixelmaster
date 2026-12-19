@@ -10,10 +10,8 @@ use crate::warp::body_shaping_mesh::MeshPoint;
 use crate::{
     analyzer::PhotoAnalysis, body_shaping_local_v1::LocalBodyShapingMask, pose::PoseInstance,
 };
+use pm_render_contract::semantics::Bank;
 
-const BANK_PERSON_SLOTS: usize = 4;
-const BANK_SEMANTICS_PER_SLOT: usize = 17;
-const BANK_STRIDE: usize = BANK_PERSON_SLOTS * BANK_SEMANTICS_PER_SLOT;
 const MAX_PROXY_SIDE: u32 = 2048;
 
 pub(super) const SEMANTIC_WHOLE_PERSON: usize = 0;
@@ -30,7 +28,9 @@ const LOCAL_CLASS_LIMB_MAX: u8 = 10;
 pub(super) struct Materials<'a> {
     pub(super) a: &'a PhotoAnalysis,
     pub(super) dims: P,
-    pub(super) bank: Option<&'a [u8]>,
+    pub(super) bank: Option<Bank<'a>>,
+    pose_slots: Vec<Option<usize>>,
+    face_slots: Vec<Option<usize>>,
     pub(super) poses_valid: bool,
     pub(super) masks: Vec<Option<&'a LocalBodyShapingMask>>,
     pub(super) step: f32,
@@ -40,14 +40,15 @@ impl<'a> Materials<'a> {
     pub(super) fn new(a: &'a PhotoAnalysis) -> Self {
         let dims = [a.source_width as f32, a.source_height as f32];
         let (pw, ph) = (a.proxy_width, a.proxy_height);
-        let bank_len = (pw as usize)
-            .checked_mul(ph as usize)
-            .and_then(|n| n.checked_mul(BANK_STRIDE));
-        let bank = a.local_tone_bank.as_deref().filter(|b| {
+        let bank = a.bank().filter(|_| {
             pw > 1 && ph > 1 && pw <= MAX_PROXY_SIDE && ph <= MAX_PROXY_SIDE
-                && Some(b.len()) == bank_len
         });
         let poses = &a.context.poses;
+        let pose_slots = (0..poses.len()).map(|i| a.owner_for_pose(i)).collect();
+        let faces = a.slot_faces();
+        let face_slots = (0..a.context.faces.len())
+            .map(|i| faces.iter().position(|&fi| fi >= 0 && fi as usize == i))
+            .collect();
         let masks = poses.iter().enumerate().map(|(i, p)| {
             let mut matches = a.body_shaping_materials.iter().filter(|m| m.pose_index == i);
             let m = matches.next()?;
@@ -75,11 +76,10 @@ impl<'a> Materials<'a> {
         let face_count = a.context.faces.len();
         let poses_valid =
             poses.len() <= MAX_OWNERS && poses.iter().all(|p| valid_pose(p, dims, face_count));
-        Self { a, dims, bank, poses_valid, masks, step }
+        Self { a, dims, bank, pose_slots, face_slots, poses_valid, masks, step }
     }
 
-    pub(super) fn semantic(&self, p: P, semantic: usize) -> Option<u8> {
-        let bank = self.bank?;
+    fn pixel(&self, p: P) -> Option<usize> {
         if !in_canvas(p, self.dims) || p[0] == self.dims[0] || p[1] == self.dims[1] {
             return None;
         }
@@ -88,10 +88,13 @@ impl<'a> Materials<'a> {
             .clamp(0, i64::from(pw) - 1) as usize;
         let y = (((p[1] - 0.5) * (ph - 1) as f32 / (self.dims[1] - 1.0) + 0.5).floor() as i64)
             .clamp(0, i64::from(ph) - 1) as usize;
-        let base = (y * pw as usize + x) * BANK_STRIDE;
-        let max_val = (0..BANK_PERSON_SLOTS)
-            .map(|s| bank[base + s * BANK_SEMANTICS_PER_SLOT + semantic]).max().unwrap_or(0);
-        Some(max_val)
+        Some(y * pw as usize + x)
+    }
+
+    fn semantic(&self, p: P, semantic: usize) -> Option<u8> {
+        let bank = self.bank?;
+        let pixel = self.pixel(p)?;
+        (0..bank.slots()).map(|s| bank.slot(pixel, s)[semantic]).max()
     }
 
     pub(super) fn class(&self, i: usize, p: P) -> Option<u8> {
@@ -147,14 +150,17 @@ impl<'a> Materials<'a> {
     }
 
     pub(super) fn scene_sample(&self, owner: ControlOwner, p: P, semantic: usize) -> Sample {
-        let Some(person) = self.semantic(p, SEMANTIC_WHOLE_PERSON) else { return Sample::Unknown };
-        if person < SEMANTIC_THRESHOLD { return Sample::Outside; }
+        let slot = match owner.pose_index {
+            Some(i) => self.pose_slots[i],
+            None => owner.face_index.and_then(|fi| self.face_slots[fi]),
+        };
+        let (Some(bank), Some(slot), Some(pixel)) = (self.bank, slot, self.pixel(p)) else {
+            return Sample::Unknown;
+        };
+        let values = bank.slot(pixel, slot);
+        if values[SEMANTIC_WHOLE_PERSON] < SEMANTIC_THRESHOLD { return Sample::Outside; }
         if !self.belongs(owner, p) { return Sample::Unknown; }
-        match self.semantic(p, semantic) {
-            Some(v) if v >= SEMANTIC_THRESHOLD => Sample::Inside,
-            Some(_) => Sample::Outside,
-            None => Sample::Unknown,
-        }
+        if values[semantic] >= SEMANTIC_THRESHOLD { Sample::Inside } else { Sample::Outside }
     }
 
     pub(super) fn protected_face_core(&self, p: P) -> bool {

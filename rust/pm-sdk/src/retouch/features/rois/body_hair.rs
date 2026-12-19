@@ -1,6 +1,4 @@
-use pm_ai::body_parser::{
-    LocalToneSemantic as Sem, LOCAL_TONE_CHANNELS, LOCAL_TONE_PERSON_SLOTS, LOCAL_TONE_SEMANTICS,
-};
+use pm_ai::body_parser::{LocalToneSemantic as Sem, LOCAL_TONE_PERSON_SLOTS};
 
 use crate::retouch::features::{Context, MaskMode, Roi};
 
@@ -24,7 +22,9 @@ fn standard_roi(rect: [u32; 4], slot: usize, semantic: Sem) -> Roi {
 
 impl Context {
     fn active_slot_face(&self, slot: usize) -> Option<i32> {
-        let face_id = self.analysis.slot_faces.get(slot).copied().unwrap_or(-1);
+        let [l, t, r, b] = self.slots.get(slot)?.rect;
+        if l == r || t == b { return None; }
+        let face_id = self.slot_faces[slot];
         (!self.active_face.is_some_and(|id| id != face_id)).then_some(face_id)
     }
 
@@ -145,9 +145,7 @@ impl Context {
     ) -> Vec<[u32; 4]> {
         let [hl, ht, hr, hb] = slot_bounds[3];
         let a = &self.analysis;
-        let (Some(bank), pw, ph) = (a.local_tone_bank.as_deref(), a.proxy_width as usize, a.proxy_height as usize) else {
-            return Vec::new();
-        };
+        let (pw, ph) = (a.proxy_width as usize, a.proxy_height as usize);
         if hr <= hl || hb <= ht || pw == 0 || ph == 0 { return Vec::new(); }
         let (src_w, src_h) = (a.source_width as f64, a.source_height as f64);
         let (sx, sy) = (src_w / pw as f64, src_h / ph as f64);
@@ -218,18 +216,17 @@ impl Context {
             CORE_NEIGHBOR_DIRS.iter().all(|&(dx, dy)| {
                 let nx = (px as isize + dx * halo_px_x).clamp(0, pw as isize - 1) as usize;
                 let ny = (py as isize + dy * halo_px_y).clamp(0, ph as isize - 1) as usize;
-                let nbase = (ny * pw + nx) * LOCAL_TONE_CHANNELS + slot * LOCAL_TONE_SEMANTICS;
-                bank[nbase + hair_ch] > 180 && bank[nbase + face_ch] < 40
+                let pixel = self.slot_pixel(ny * pw + nx, slot);
+                pixel[hair_ch] > 180 && pixel[face_ch] < 40
             })
         };
 
         for py in ht..hb {
             let y_src = (py as f64 + 0.5) * sy;
-            let row = py * pw * LOCAL_TONE_CHANNELS;
             for px in hl..hr {
-                let sbase = row + px * LOCAL_TONE_CHANNELS + slot * LOCAL_TONE_SEMANTICS;
-                let hair = bank[sbase + hair_ch];
-                if hair <= 12 || bank[sbase + face_ch] >= 180 || (hair > 200 && is_solid_core(px, py)) {
+                let pixel = self.slot_pixel(py * pw + px, slot);
+                let hair = pixel[hair_ch];
+                if hair <= 12 || pixel[face_ch] >= 180 || (hair > 200 && is_solid_core(px, py)) {
                     continue;
                 }
                 let x_src = (px as f64 + 0.5) * sx;
@@ -277,24 +274,25 @@ impl Context {
     ) -> Vec<[u32; 4]> {
         const MAX_SLOT_TILES: usize = 10;
         let a = &self.analysis;
-        let (Some(bank), pw, ph) = (a.local_tone_bank.as_deref(), a.proxy_width as usize, a.proxy_height as usize) else {
-            return Vec::new();
-        };
-        if pw == 0 || ph == 0 {
+        let (pw, ph) = (a.proxy_width as usize, a.proxy_height as usize);
+        let [left, top, right, bottom] = self.raw_bounds[slot][2];
+        if left >= right || top >= bottom {
             return Vec::new();
         }
         let (body_ch, face_ch) = (Sem::BodySkin as usize, Sem::AllFace as usize);
-        let active: Vec<bool> = (0..pw * ph)
-            .map(|i| {
-                let sbase = i * LOCAL_TONE_CHANNELS + slot * LOCAL_TONE_SEMANTICS;
-                bank[sbase + body_ch] > 24 && bank[sbase + face_ch] <= 24
-            })
-            .collect();
+        let index = |x, y| (y - top) * (right - left) + (x - left);
+        let mut active = Vec::with_capacity((right - left) * (bottom - top));
+        for y in top..bottom {
+            for x in left..right {
+                let pixel = self.slot_pixel(y * pw + x, slot);
+                active.push(pixel[body_ch] > 24 && pixel[face_ch] <= 24);
+            }
+        }
         let min_area = ((pw * ph) / 1500).max(20);
-        let (mut visited, mut queue, mut comps) = (vec![false; pw * ph], Vec::with_capacity(256), Vec::new());
-        for sy in 0..ph {
-            for sx in 0..pw {
-                let start = sy * pw + sx;
+        let (mut visited, mut queue, mut comps) = (vec![false; active.len()], Vec::with_capacity(256), Vec::new());
+        for sy in top..bottom {
+            for sx in left..right {
+                let start = index(sx, sy);
                 if !active[start] || visited[start] {
                     continue;
                 }
@@ -309,9 +307,9 @@ impl Context {
                     y0 = y0.min(cy);
                     x1 = x1.max(cx + 1);
                     y1 = y1.max(cy + 1);
-                    for ny in cy.saturating_sub(1)..=(cy + 1).min(ph - 1) {
-                        for nx in cx.saturating_sub(1)..=(cx + 1).min(pw - 1) {
-                            let ni = ny * pw + nx;
+                    for ny in cy.saturating_sub(1).max(top)..=(cy + 1).min(bottom - 1) {
+                        for nx in cx.saturating_sub(1).max(left)..=(cx + 1).min(right - 1) {
+                            let ni = index(nx, ny);
                             if active[ni] && !visited[ni] {
                                 visited[ni] = true;
                                 queue.push((nx, ny));
@@ -339,10 +337,9 @@ impl Context {
             let py1 = ((by1 / sy_scale).ceil() as isize).clamp(0, ph as isize) as usize;
             let cell_px = (px1.saturating_sub(px0) * py1.saturating_sub(py0)).max(1);
             let (mut cnt, mut sx_sum, mut sy_sum) = (0usize, 0.0f64, 0.0f64);
-            for py in py0..py1 {
-                let row = py * pw;
-                for px in px0..px1 {
-                    if active[row + px] {
+            for py in py0.max(top)..py1.min(bottom) {
+                for px in px0.max(left)..px1.min(right) {
+                    if active[index(px, py)] {
                         cnt += 1;
                         sx_sum += (px as f64 + 0.5) * sx_scale;
                         sy_sum += (py as f64 + 0.5) * sy_scale;
@@ -588,8 +585,7 @@ impl Context {
             let warp_pad = if self.warp_active { 0.25 } else { 0.20 };
             let mut rois = Vec::new();
             for slot in 0..LOCAL_TONE_PERSON_SLOTS {
-                let face_id = a.slot_faces.get(slot).copied().unwrap_or(-1);
-                if self.active_face.is_some_and(|id| id != face_id) {
+                if self.active_slot_face(slot).is_none() {
                     continue;
                 }
                 // raw_bounds[slot][3] is LocalToneSemantic::Hair
@@ -637,9 +633,6 @@ impl Context {
     #[allow(dead_code)]
     pub(super) fn exposed_body_skin_fraction(&self, slot: usize, src_rect: [f64; 4]) -> f64 {
         let a = &self.analysis;
-        let Some(bank) = a.local_tone_bank.as_deref() else {
-            return 0.0;
-        };
         let (pw, ph) = (a.proxy_width as usize, a.proxy_height as usize);
         if pw == 0 || ph == 0 || a.source_width == 0 || a.source_height == 0 {
             return 0.0;
@@ -656,11 +649,11 @@ impl Context {
         let total = (x1 - x0) * (y1 - y0);
         let (body_ch, face_ch) = (Sem::BodySkin as usize, Sem::AllFace as usize);
         let mut exposed = 0usize;
-        for y in y0..y1 {
-            let row = y * pw * LOCAL_TONE_CHANNELS + slot * LOCAL_TONE_SEMANTICS;
-            for x in x0..x1 {
-                let base = row + x * LOCAL_TONE_CHANNELS;
-                if bank[base + body_ch] > 100 && bank[base + face_ch] <= 100 {
+        let [l, t, r, b] = self.slots[slot].rect;
+        for y in y0.max(t)..y1.min(b) {
+            for x in x0.max(l)..x1.min(r) {
+                let pixel = self.slot_pixel(y * pw + x, slot);
+                if pixel[body_ch] > 100 && pixel[face_ch] <= 100 {
                     exposed += 1;
                 }
             }

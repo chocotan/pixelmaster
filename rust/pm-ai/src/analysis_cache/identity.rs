@@ -5,7 +5,7 @@ use sha2::{Digest, Sha256};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 
-pub const MODELSET_SALT: &[u8] = &*b"pm-ai-modelset-cache-v2\0";
+pub const MODELSET_SALT: &[u8] = &*b"pm-ai-modelset-cache-v3\0";
 const BASE_SCOPE_TAG: &[u8] = b"analysis-scope:base-v1\0";
 
 // Legacy inventory fixtures. Runtime membership comes from the request catalog.
@@ -219,7 +219,7 @@ pub fn modelset_key_with_file_hashes_for_scope(
     }
 
     let mut hash = Sha256::new();
-    hash.update(b"pm-analysis-modelset-v4\0");
+    hash.update(b"pm-analysis-modelset-v5\0");
     if scope == AnalysisScope::Base {
         hash.update(BASE_SCOPE_TAG);
     } else {

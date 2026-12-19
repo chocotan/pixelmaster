@@ -1,6 +1,7 @@
 //! Source-bound geometry sidecars. All image allocations go through TexturePool.
 use crate::{texture_pool::{PoolTexture, TextureKey, TexturePool}, GpuContext};
 use anyhow::{ensure, Result};
+use pm_render_contract::semantics::PERSON_SLOTS;
 use std::{hash::{Hash, Hasher}, sync::Arc};
 
 #[derive(Clone, Debug)]
@@ -45,23 +46,29 @@ impl DenseWarp {
 #[derive(Clone, Debug)]
 pub struct GeometryAnchors {
     rows: Arc<[[f32; 4]]>,
-    stats: [[f32; 8]; 8],
+    stats: Arc<[[f32; 8]]>,
     signature: u64,
 }
 
 impl GeometryAnchors {
+    pub(super) const MAX_ROWS: usize = PERSON_SLOTS * 64;
+
+    pub(super) fn buffer_bytes(rows: usize) -> u64 {
+        (rows.max(1) * 16 + rows.div_ceil(64).max(1) * 32) as u64
+    }
+
     pub fn new(faces: &[[[f32; 4]; 64]]) -> Self {
-        let rows: Vec<_> = faces.iter().take(8).flat_map(|face| face.iter().copied()).collect();
+        let rows: Vec<_> = faces.iter().take(PERSON_SLOTS).flat_map(|face| face.iter().copied()).collect();
         Self::from_rows(&rows).expect("bounded face table")
     }
 
-    /// Supports partial tables for C API/reference probes, maximum 8*64 rows.
+    /// Supports partial tables for C API/reference probes.
     pub fn from_rows(rows: &[[f32; 4]]) -> Result<Self> {
-        ensure!(rows.len() <= 512, "geometry anchor count exceeds 512");
+        ensure!(rows.len() <= Self::MAX_ROWS, "geometry anchor count exceeds {}", Self::MAX_ROWS);
         let mut hash = std::collections::hash_map::DefaultHasher::new();
         rows.len().hash(&mut hash);
         for value in rows.iter().flatten() { value.to_bits().hash(&mut hash); }
-        let mut stats = [[0.; 8]; 8];
+        let mut stats = vec![[0.; 8]; rows.len().div_ceil(64).max(1)];
         for (face, chunk) in rows.chunks(64).enumerate() {
             let mut bbox = [1e20_f32, 1e20, -1e20, -1e20];
             let mut count = 0_u32;
@@ -77,13 +84,13 @@ impl GeometryAnchors {
             stats[face][..4].copy_from_slice(&bbox);
             stats[face][4] = f32::from_bits(count);
         }
-        Ok(Self { rows: rows.into(), stats, signature: hash.finish() })
+        Ok(Self { rows: rows.into(), stats: stats.into(), signature: hash.finish() })
     }
     pub fn rows(&self) -> &[[f32; 4]] { &self.rows }
-    pub fn stats(&self) -> &[[f32; 8]; 8] { &self.stats }
+    pub fn stats(&self) -> &[[f32; 8]] { &self.stats }
     pub fn signature(&self) -> u64 { self.signature }
     pub fn count(&self) -> u32 { self.rows.len() as u32 }
-    pub fn required_bytes(&self) -> u64 { (self.rows.len().max(1) * 16 + 8 * 32) as u64 }
+    pub fn required_bytes(&self) -> u64 { Self::buffer_bytes(self.rows.len()) }
 }
 
 fn finite(v: f32) -> f32 { if v.is_finite() && v.abs() <= 65504. { v } else { 0. } }

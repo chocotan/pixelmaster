@@ -3,16 +3,21 @@
 //! All numeric discriminants and channel groupings in this module are part of the persisted
 //! and cross-process ABI shared across `pm-ai`, `pm-gpu-engine`, `pm-sdk`, and WGSL shaders.
 
-use crate::protocol::{CUSTOM_MASK_SLOTS, LOCAL_ADJUSTMENT_MASKS, LOCAL_ADJUSTMENT_SEMANTICS};
+use crate::protocol::{CUSTOM_MASK_SLOTS, LOCAL_ADJUSTMENT_SEMANTICS};
 
-/// Number of person slots packed into each pixel of the 68-channel `local_tone_bank`.
-pub const PERSON_SLOTS: usize = 4;
+mod bank;
+pub use bank::{Bank, BankWriter, SPARSE_CHANNELS};
+
+/// Logical owners, including face-only and unassociated body slots.
+pub const PERSON_SLOTS: usize = 50;
+/// Width of the original interleaved page, independent of logical capacity.
+pub const DENSE_SLOTS: usize = 4;
 
 /// Number of semantic channels per person slot.
 pub const SEMANTICS_PER_SLOT: usize = LOCAL_ADJUSTMENT_SEMANTICS;
 
 /// Interleaved bytes per pixel in the canonical 4 × 17 semantic mask bank.
-pub const BANK_STRIDE: usize = PERSON_SLOTS * SEMANTICS_PER_SLOT;
+pub const BANK_STRIDE: usize = DENSE_SLOTS * SEMANTICS_PER_SLOT;
 
 /// Accepted channel counts for `SidecarKind::LocalTone` (legacy banks plus canonical 68-channel).
 pub const LEGACY_BANK_CHANNELS: [u16; 5] = [1, 20, 48, 60, 68];
@@ -98,7 +103,7 @@ impl LocalToneSemantic {
         Self::Iris,
     ];
 
-    /// Interleaved channel index inside a 68-channel pixel for `(slot, sem)`.
+    /// Logical channel. Use `Bank::byte` to translate it to a physical offset.
     #[inline]
     pub const fn channel_index(slot: usize, sem: Self) -> usize {
         slot * SEMANTICS_PER_SLOT + sem as usize
@@ -252,12 +257,12 @@ pub fn body_unification_coverage(body_skin: u8, neck_skin: u8) -> u8 {
 
 /// Logical local-adjustment / overlay mask target bridging the two distinct wire numberings:
 /// - Local adjustment wire IDs (`1..=14`): `1=AllPeople, 2=Background, 3..=6=PersonSlot(0..=3), 7..=14=Custom(0..=7)`.
-/// - Overlay / custom-mask semantic IDs (`0..=5`): `0=AllPeople, 1=Background, 2..=5=PersonSlot(0..=3)`.
+/// - Overlay / custom-mask semantic IDs (`0..=51`): `0=AllPeople, 1=Background, 2..=51=PersonSlot(0..=49)`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum LocalMaskTarget {
     AllPeople,
     Background,
-    /// Person slot index in `0..PERSON_SLOTS` (`0..=3`).
+    /// Logical owner index in `0..PERSON_SLOTS`.
     PersonSlot(u8),
     /// Custom mask slot index in `0..CUSTOM_MASK_SLOTS` (`0..=7`).
     Custom(u8),
@@ -282,27 +287,26 @@ impl LocalMaskTarget {
         match self {
             Self::AllPeople => Some(1),
             Self::Background => Some(2),
-            Self::PersonSlot(slot) if (slot as usize) < PERSON_SLOTS => Some(3 + slot),
+            Self::PersonSlot(slot) if (slot as usize) < DENSE_SLOTS => Some(3 + slot),
             Self::Custom(slot) if (slot as usize) < CUSTOM_MASK_SLOTS => Some(7 + slot),
             Self::PersonSlot(_) | Self::Custom(_) => None,
         }
     }
 
-    /// Decode an overlay / semantic-geometry mask ID (`0..=5`, bounded by `LOCAL_ADJUSTMENT_MASKS`).
+    /// Decode an overlay / semantic-geometry mask ID (`0..=51`, bounded by `PERSON_SLOTS + 2`).
     #[inline]
     pub const fn from_overlay_id(id: u8) -> Option<Self> {
-        if (id as usize) >= LOCAL_ADJUSTMENT_MASKS {
+        if (id as usize) >= PERSON_SLOTS + 2 {
             return None;
         }
         match id {
             0 => Some(Self::AllPeople),
             1 => Some(Self::Background),
-            2..=5 => Some(Self::PersonSlot(id - 2)),
-            _ => None,
+            _ => Some(Self::PersonSlot(id - 2)),
         }
     }
 
-    /// Encode to a checked overlay / semantic-geometry mask ID (`0..=5`).
+    /// Encode to a checked overlay / semantic-geometry mask ID (`0..=51`).
     /// Returns `None` for `Custom` targets and out-of-range person slots.
     #[inline]
     pub const fn to_overlay_id(self) -> Option<u8> {

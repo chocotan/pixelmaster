@@ -27,8 +27,8 @@ fn anchors_preserve_bits_and_bounds_follow_reference_presence_and_sentinel() {
     assert_eq!(b.stats()[0][4].to_bits(),0);
     let a = GeometryAnchors::from_rows(&[[-5.,0.,0.,0.],[1.;4],[2.;4]]).unwrap();
     assert_eq!(a.stats()[0][4].to_bits(),3);
-    assert!(GeometryAnchors::from_rows(&[[0.;4];513]).is_err());
-    assert_eq!(GeometryAnchors::new(&[[[0.;4];64];9]).count(),512);
+    assert!(GeometryAnchors::from_rows(&[[0.;4];3201]).is_err());
+    assert_eq!(GeometryAnchors::new(&[[[0.;4];64];51]).count(),3200);
 }
 
 #[test]
@@ -38,9 +38,9 @@ fn plan_is_rg32_and_accounts_for_aligned_scratch_and_all_small_buffers() {
     assert_eq!(p.output.format,wgpu::TextureFormat::Rg32Float);
     assert_eq!(p.row_bytes,512);
     assert_eq!(p.output_texture_bytes,33*7*8);
-    assert_eq!(p.required_buffer_bytes,512*7+64*16+256+48);
-    assert_eq!(WarpBuild::resource_plan(&params,0).unwrap().required_buffer_bytes,512*7+16+256+48);
-    assert!(WarpBuild::resource_plan(&params,513).is_err());
+    assert_eq!(p.required_buffer_bytes,512*7+64*16+32+48);
+    assert_eq!(WarpBuild::resource_plan(&params,0).unwrap().required_buffer_bytes,512*7+16+32+48);
+    assert!(WarpBuild::resource_plan(&params,3201).is_err());
     for bad in [WarpBuildParams::new([0,3000],[33,7]),WarpBuildParams::new([1,1],[4097,1]),WarpBuildParams { grid_origin: [33,0],..params }] { assert!(bad.validate().is_err()); }
 }
 

@@ -240,6 +240,7 @@ fn payload_key(analysis: &PhotoAnalysis, bank_fold: Option<u64>) -> String {
     #[cfg(test)]
     ANALYSIS_PAYLOAD_WALKS.with(|count| count.set(count.get() + 1));
     let mut hasher = DefaultHasher::new();
+    hasher.write(b"payload-owners50-v1\0");
     write!(&mut HashWriter(&mut hasher), "{:?}", analysis.context)
         .expect("hash writer cannot fail");
     hasher.write_u32(analysis.source_width);
@@ -247,7 +248,7 @@ fn payload_key(analysis: &PhotoAnalysis, bank_fold: Option<u64>) -> String {
     hasher.write_u32(analysis.proxy_width);
     hasher.write_u32(analysis.proxy_height);
     hasher.write_u32(analysis.person_count);
-    for slot in analysis.slot_faces {
+    for slot in analysis.slot_faces() {
         hasher.write_i32(slot);
     }
     hash_opt_bytes(&mut hasher, analysis.face_mask_rgba.as_deref());
@@ -259,7 +260,7 @@ fn payload_key(analysis: &PhotoAnalysis, bank_fold: Option<u64>) -> String {
         hash_opt_bytes(&mut hasher, analysis.local_tone_bank.as_deref());
     }
     hash_opt_bytes(&mut hasher, analysis.hat_mask.as_deref());
-    for slot in &analysis.fine_masks {
+    for slot in analysis.fine_masks.iter() {
         for coord in slot.as_ref().map_or([0; 4], |m| m.rect) {
             hasher.write_u32(coord);
         }
@@ -272,7 +273,7 @@ fn payload_key(analysis: &PhotoAnalysis, bank_fold: Option<u64>) -> String {
         }
         mix_bytes(&mut hasher, &patch.rgba);
     }
-    for preview in &analysis.person_previews {
+    for preview in analysis.previews() {
         hash_opt_bytes(&mut hasher, preview.as_deref());
     }
     hash_flow_vec(&mut hasher, &analysis.face_flows);

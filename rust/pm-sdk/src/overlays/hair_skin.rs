@@ -19,7 +19,7 @@ const SKIN_PICKER_MIN_PIXELS: usize = 16;
 
 #[derive(Clone, Copy)]
 struct HairPassConfig {
-    slots: u8,
+    slots: u64,
     bounds: (usize, usize, usize, usize),
     target_rgb: [f32; 3],
     luma_bias: f32,
@@ -28,7 +28,7 @@ struct HairPassConfig {
 
 #[derive(Clone, Copy)]
 struct SkinPassConfig {
-    slots: u8,
+    slots: u64,
     bounds: (usize, usize, usize, usize),
     target_luma: f32,
     target_cb: f32,
@@ -40,7 +40,7 @@ struct SkinPassConfig {
 /// while preserving exact sequential Hair -> Skin blend order.
 pub(super) fn apply_hair_and_skin_overlays(
     rgba: &mut [u8],
-    bank: &[u8],
+    bank: pm_render_contract::semantics::Bank<'_>,
     table: &CachedSemanticBounds,
     viewport: &FrameViewport,
     selection: SlotSelection,
@@ -107,10 +107,6 @@ pub(super) fn apply_hair_and_skin_overlays(
         Vec::new()
     };
     let hair_tiles: Option<&[u8]> = hair_cfg.map(|cfg| table.hair_tile_map(bank, cfg.slots));
-    let skin_pair: Option<Arc<(Vec<u16>, Vec<u8>)>> =
-        skin_cfg.map(|cfg| table.skin_union_and_tiles(bank, cfg.slots));
-    let skin_masks: Option<&[u16]> = skin_pair.as_deref().map(|p| p.0.as_slice());
-    let skin_tiles: Option<&[u8]> = skin_pair.as_deref().map(|p| p.1.as_slice());
     let skin_planes: Vec<Arc<CroppedPlane>> = if let Some(cfg) = skin_cfg {
         let mut v = Vec::with_capacity(12);
         for &sem in &[
@@ -128,6 +124,11 @@ pub(super) fn apply_hair_and_skin_overlays(
         Vec::new()
     };
 
+    // Large groups can have up to 150 planes. Sample their cropped planes directly.
+    let skin_pair = skin_cfg.filter(|_| skin_planes.len() <= u16::BITS as usize)
+        .map(|cfg| table.skin_union_and_tiles(bank, cfg.slots));
+    let skin_masks = skin_pair.as_deref().map(|p| p.0.as_slice());
+    let skin_tiles = skin_pair.as_deref().map(|p| p.1.as_slice());
     let (uy0, uy1) = match (hair_cfg, skin_cfg) {
         (Some(h), Some(s)) => (h.bounds.2.min(s.bounds.2), h.bounds.3.max(s.bounds.3)),
         (Some(h), None) => (h.bounds.2, h.bounds.3),

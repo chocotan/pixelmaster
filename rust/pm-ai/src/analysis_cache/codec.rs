@@ -1,4 +1,4 @@
-//! Little-endian PMAIC11 entries: identity, dimensions, typed masks and patches,
+//! Little-endian PMAIC12 entries: identity, dimensions, typed masks and patches,
 //! then one compressed tail with context, previews, quantized flows and F32 body materials.
 
 pub(super) mod body;
@@ -18,7 +18,7 @@ use std::io::{Read, Write};
 const MAX_CONTEXT_BYTES: usize = 16 * 1024 * 1024;
 /// 64px JPEG face crops; far below this even with pathological EXIF.
 const MAX_PREVIEW_BYTES: usize = 256 * 1024;
-const PREVIEW_SLOTS: usize = 4;
+use pm_render_contract::semantics::{Bank, PERSON_SLOTS, DENSE_SLOTS};
 const ANALYSIS_MAX_EDGE: u32 = 2048;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -79,7 +79,7 @@ pub(super) fn decode_from_reader(key: &AnalysisCacheKey, reader: &mut impl Read,
     if person_count as usize > crate::body_parser::LOCAL_TONE_PERSON_SLOTS {
         return None;
     }
-    let mut slot_faces = [-1; 4];
+    let mut slot_faces = [-1; PERSON_SLOTS];
     for slot in &mut slot_faces {
         *slot = read_i32(reader)?;
     }
@@ -87,17 +87,19 @@ pub(super) fn decode_from_reader(key: &AnalysisCacheKey, reader: &mut impl Read,
     let expected_face_len = (proxy_width as usize).checked_mul(proxy_height as usize)?.checked_mul(4)?;
     let face_mask_rgba = read_typed_chunk(reader, Some(expected_face_len))?;
 
-    let expected_bank_len = (proxy_width as usize)
-        .checked_mul(proxy_height as usize)?
-        .checked_mul(crate::body_parser::LOCAL_TONE_CHANNELS)?;
-    let local_tone_bank = read_typed_chunk(reader, Some(expected_bank_len))?;
+    let local_tone_bank = read_typed_chunk(reader, None)?;
+    if let Some(bytes) = &local_tone_bank {
+        let bank = Bank::new(bytes, proxy_width as usize, proxy_height as usize)?;
+        if bank.slots() < person_count as usize || slot_faces[bank.slots()..].iter().any(|&i| i >= 0) { return None; }
+    }
 
     let expected_hat_len = (proxy_width as usize).checked_mul(proxy_height as usize)?;
     let hat_mask = read_typed_chunk(reader, Some(expected_hat_len))?;
-    let fine_masks = read_fine_masks(reader, (proxy_width, proxy_height))?;
+    let mut fine_masks = read_fine_masks(reader, (proxy_width, proxy_height))?;
+    fine_masks.extra_faces.copy_from_slice(&slot_faces[DENSE_SLOTS..]);
 
     let retouch_count = read_u32(reader)? as usize;
-    if retouch_count > PREVIEW_SLOTS {
+    if retouch_count > PERSON_SLOTS {
         return None;
     }
     let mut retouch_patches = Vec::with_capacity(retouch_count);
@@ -138,6 +140,9 @@ pub(super) fn decode_from_reader(key: &AnalysisCacheKey, reader: &mut impl Read,
     }
     let context: AIContext = serde_json::from_slice(&read_bytes(&mut tail, context_len)?).ok()?;
     if context.model != MODEL_REVISION
+        || context.faces.len() + context.poses.iter().filter(|p| p.face_index.is_none()).count() > PERSON_SLOTS
+        || context.poses.len() > PERSON_SLOTS
+        || slot_faces.iter().enumerate().any(|(i,&f)| f >= 0 && slot_faces[..i].contains(&f))
         || context.faces.iter().any(|face| !face.valid_visibility_142())
         || slot_faces
             .iter()
@@ -146,8 +151,8 @@ pub(super) fn decode_from_reader(key: &AnalysisCacheKey, reader: &mut impl Read,
         return None;
     }
 
-    let mut person_previews = [None, None, None, None];
-    for slot in person_previews.iter_mut() {
+    let mut person_previews = std::array::from_fn(|_| None);
+    for slot in person_previews.iter_mut().chain(&mut fine_masks.extra_previews) {
         let length = read_u64(&mut tail)? as usize;
         if length > MAX_PREVIEW_BYTES {
             return None;
@@ -193,7 +198,7 @@ pub(super) fn decode_from_reader(key: &AnalysisCacheKey, reader: &mut impl Read,
         hat_mask,
         fine_masks,
         retouch_patches,
-        slot_faces,
+        slot_faces: std::array::from_fn(|i| slot_faces[i]),
         person_previews,
         face_flows,
         face_smooth_flows,
@@ -249,7 +254,7 @@ pub(super) fn write_encoded(key: &AnalysisCacheKey, analysis: &PhotoAnalysis, ou
     ] {
         out.write_all(&value.to_le_bytes())?;
     }
-    for slot in analysis.slot_faces {
+    for slot in analysis.slot_faces() {
         out.write_all(&slot.to_le_bytes())?;
     }
     write_typed_chunk(out, analysis.face_mask_rgba.as_deref())?;
@@ -267,7 +272,7 @@ pub(super) fn write_encoded(key: &AnalysisCacheKey, analysis: &PhotoAnalysis, ou
     let mut tail = Vec::new();
     tail.write_all(&(context_json.len() as u64).to_le_bytes())?;
     tail.write_all(&context_json)?;
-    for preview in &analysis.person_previews {
+    for preview in analysis.previews() {
         let bytes = preview.as_deref().unwrap_or(&[]);
         tail.write_all(&(bytes.len() as u64).to_le_bytes())?;
         tail.write_all(bytes)?;
@@ -280,7 +285,7 @@ pub(super) fn write_encoded(key: &AnalysisCacheKey, analysis: &PhotoAnalysis, ou
     out.flush()
 }
 
-// Pipeline v58: one checked ROI per bank slot, independent of face association.
+// Pipeline v59: one checked ROI per bank slot, independent of face association.
 fn fine_len([x0, y0, x1, y1]: [u32; 4], (w, h): (u32, u32)) -> Option<usize> {
     if x0 >= x1 || y0 >= y1 || x1 > w || y1 > h || w > ANALYSIS_MAX_EDGE || h > ANALYSIS_MAX_EDGE {
         return None;
@@ -290,10 +295,13 @@ fn fine_len([x0, y0, x1, y1]: [u32; 4], (w, h): (u32, u32)) -> Option<usize> {
 
 pub(crate) fn read_fine_masks(reader: &mut impl Read, dims: (u32, u32)) -> Option<FineMaskSlots> {
     let mut slots = FineMaskSlots::default();
-    for slot in &mut slots {
+    let mut remaining = MAX_BLOB_BYTES;
+    for slot in &mut slots.masks {
         let rect = [read_u32(reader)?, read_u32(reader)?, read_u32(reader)?, read_u32(reader)?];
         if rect != [0; 4] {
-            let data = read_typed_chunk(reader, Some(fine_len(rect, dims)?))??;
+            let len = fine_len(rect, dims)?;
+            remaining = remaining.checked_sub(len)?;
+            let data = read_typed_chunk(reader, Some(len))??;
             *slot = Some(FineMasks { rect, data }.into());
         }
     }
@@ -301,7 +309,7 @@ pub(crate) fn read_fine_masks(reader: &mut impl Read, dims: (u32, u32)) -> Optio
 }
 
 pub(crate) fn write_fine_masks(out: &mut impl Write, slots: &FineMaskSlots, dims: (u32, u32)) -> std::io::Result<()> {
-    for slot in slots {
+    for slot in &slots.masks {
         let Some(mask) = slot else {
             out.write_all(&[0; 16])?;
             continue;

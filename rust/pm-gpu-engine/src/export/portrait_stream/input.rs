@@ -16,11 +16,36 @@ pub struct SemanticDescriptor {
     pub source_id: u64,
     pub revision: u64,
 }
-/// Actual packed 4-person x 17-channel source-domain bank, not an RGBA SourceDescriptor.
+pub(crate) const TAP_BYTES: usize = pm_render_contract::semantics::PERSON_SLOTS * 3;
+
+/// Compact S3 gather: face, body and neck per owner. Dense readers can use the adapter below.
 pub trait SemanticReader {
     fn descriptor(&self) -> SemanticDescriptor;
     fn verify(&self) -> Result<()>;
     fn read_window(&mut self, window: SourceWindow, destination: &mut [u8]) -> Result<()>;
+    fn read_taps(&mut self, window: SourceWindow, destination: &mut [u8]) -> Result<()> {
+        use pm_render_contract::semantics::{Bank, BANK_STRIDE};
+        let mut dense = vec![0; window.extent.pixels() as usize * BANK_STRIDE];
+        self.read_window(window, &mut dense)?;
+        let bank = Bank::new(&dense, window.extent.width as usize, window.extent.height as usize)
+            .ok_or_else(||anyhow::anyhow!("invalid dense semantic window"))?;
+        pack_taps(bank, window.extent.width, SourceWindow { origin:[0,0], extent:window.extent }, destination)
+    }
+}
+
+pub(crate) fn pack_taps(bank: pm_render_contract::semantics::Bank<'_>, width: u32, window: SourceWindow, out: &mut [u8]) -> Result<()> {
+    ensure!(out.len()==window.extent.pixels() as usize*TAP_BYTES,"invalid S3 tap destination");
+    out.fill(0);
+    for (y,row) in out.chunks_exact_mut(window.extent.width as usize*TAP_BYTES).enumerate() {
+        let start=(window.origin[1] as usize+y)*width as usize+window.origin[0] as usize;
+        for (x,tap) in row.chunks_exact_mut(TAP_BYTES).enumerate() {
+            for (owner,channels) in tap.chunks_exact_mut(3).take(bank.slots()).enumerate() {
+                let slot=bank.slot(start+x,owner);
+                channels.copy_from_slice(&[slot[3],slot[4],slot[13]]);
+            }
+        }
+    }
+    Ok(())
 }
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct StreamPins {

@@ -210,7 +210,17 @@ fn deoil(cur:vec3f,coarse:vec3f,wide:vec3f,mask:f32)->vec3f {
     return quant(weighted(cur,matte,mask));
 }
 fn bank_byte(q0:vec2i,channel:u32)->f32 {
-    let q=vec2u(clamp(q0,vec2i(0),vec2i(p.bank.xy)-1));let index=(q.y*p.bank.x+q.x)*68u+channel;
+    let q=vec2u(clamp(q0,vec2i(0),vec2i(p.bank.xy)-1));
+    var index=(q.y*p.bank.x+q.x)*68u+channel;
+    if p.bank.w>4u {
+        // ROI1: four header words, then [x0,y0,x1,y1,byte_offset] per owner.
+        let d=4u+5u*(channel/17u);
+        let lo=vec2u(semantic_bank[d],semantic_bank[d+1u]);
+        let hi=vec2u(semantic_bank[d+2u],semantic_bank[d+3u]);
+        if any(q<lo) || any(q>=hi) {return 0.;}
+        let local=q-lo;
+        index=semantic_bank[d+4u]+(local.y*(hi.x-lo.x)+local.x)*17u+channel%17u;
+    }
     return f32((semantic_bank[index/4u]>>((index%4u)*8u))&255u);
 }
 fn semantic(xy:vec2i,channel:u32)->f32 {
@@ -222,7 +232,7 @@ fn semantic(xy:vec2i,channel:u32)->f32 {
 fn pure_face_skin_mask(xy:vec2i,face_and_neck_prot:f32)->f32 {
     if p.bank.z==0u || face_and_neck_prot<=0. {return face_and_neck_prot;}
     var face_only=0.;
-    for(var slot=0u;slot<4u;slot++) {
+    for(var slot=0u;slot<max(4u,p.bank.w);slot++) {
         // LocalToneSemantic::FaceSkin == 3, strictly excludes NeckSkin (13).
         face_only=max(face_only,semantic(xy,slot*17u+3u));
     }

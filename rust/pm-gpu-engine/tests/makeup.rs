@@ -25,7 +25,7 @@ fn typed_controls_resource_plan_and_full_shader() {
     assert!(MakeupParams::default().is_identity());
     assert_eq!(
         std::mem::size_of::<pm_gpu_engine::uniforms::makeup::MakeupUniform>(),
-        304
+        3792
     );
     assert!(MakeupParams {
         eye_red: f32::NAN,

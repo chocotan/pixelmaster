@@ -3,11 +3,10 @@ use crate::aux::local_controls::PackedMask;
 use anyhow::{ensure, Result};
 
 pub fn mask(device: &wgpu::Device, value: PackedMask<'_>, channels: u32) -> Result<()> {
-    let expected = value.metadata.byte_len()?;
-    let padded = value.metadata.packed_byte_len()?;
+    let padded = value.byte_len.div_ceil(4)*4;
     ensure!(
-        value.metadata.channels == channels
-            && value.byte_len == expected
+        (value.metadata.channels == channels || (channels == 68 && value.metadata.is_semantic()))
+            && value.metadata.valid_length(value.byte_len)
             && value.buffer.size() >= padded
             && value.buffer.usage().contains(wgpu::BufferUsages::STORAGE)
             && padded <= u64::from(device.limits().max_storage_buffer_binding_size),

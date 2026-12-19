@@ -381,7 +381,7 @@ pub unsafe extern "C" fn pm_engine_set_geometry_anchors(
     data: *const f32,
     len: usize,
 ) -> i32 {
-    if handle.is_null() || faces > 8 {
+    if handle.is_null() || faces as usize > pm_render_contract::semantics::PERSON_SLOTS {
         return -1;
     }
     let expected = faces as usize * 64 * 4;

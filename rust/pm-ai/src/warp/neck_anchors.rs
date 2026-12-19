@@ -14,9 +14,8 @@
 
 use crate::anatomy::lm194;
 use crate::analyzer::PhotoAnalysis;
-use crate::body_parser::{
-    LocalToneSemantic, LOCAL_TONE_CHANNELS, LOCAL_TONE_PERSON_SLOTS, LOCAL_TONE_SEMANTICS,
-};
+use crate::body_parser::LocalToneSemantic;
+use pm_render_contract::semantics::Bank;
 use crate::pose::PoseInstance;
 use crate::warp::uv_mesh::resolve_194_points;
 use crate::warp::FaceFrame;
@@ -231,7 +230,8 @@ fn ray_polyline_max_exit(origin: [f32; 2], dir: [f32; 2], poly: &[[f32; 2]]) -> 
 }
 
 struct SemanticBankView<'a> {
-    bank: &'a [u8],
+    bank: Bank<'a>,
+    slot: usize,
     pw: usize,
     ph: usize,
     sw: f32,
@@ -240,16 +240,12 @@ struct SemanticBankView<'a> {
 }
 
 impl<'a> SemanticBankView<'a> {
-    fn from_analysis(a: &'a PhotoAnalysis) -> Option<Self> {
-        let bank = a.local_tone_bank.as_deref()?;
+    fn from_analysis(a: &'a PhotoAnalysis, face_index: usize) -> Option<Self> {
+        let bank = a.bank()?;
+        let slot = a.slot_faces().iter().take(bank.slots())
+            .position(|&fi| fi >= 0 && fi as usize == face_index)?;
         let (pw, ph) = (a.proxy_width, a.proxy_height);
         if pw <= 1 || ph <= 1 || pw > MAX_PROXY_SIDE || ph > MAX_PROXY_SIDE {
-            return None;
-        }
-        let expected = (pw as usize)
-            .checked_mul(ph as usize)
-            .and_then(|n| n.checked_mul(LOCAL_TONE_CHANNELS))?;
-        if bank.len() != expected {
             return None;
         }
         let sw = a.source_width as f32;
@@ -259,6 +255,7 @@ impl<'a> SemanticBankView<'a> {
             .max(1.0);
         Some(Self {
             bank,
+            slot,
             pw: pw as usize,
             ph: ph as usize,
             sw,
@@ -276,12 +273,13 @@ impl<'a> SemanticBankView<'a> {
             .clamp(0, self.pw as isize - 1) as usize;
         let py = (((pt[1] - 0.5) * (self.ph - 1) as f32 / (self.sh - 1.0) + 0.5).floor() as isize)
             .clamp(0, self.ph as isize - 1) as usize;
-        let base = (py * self.pw + px) * LOCAL_TONE_CHANNELS;
-        let mut best = 0u8;
-        for slot in 0..LOCAL_TONE_PERSON_SLOTS {
-            best = best.max(self.bank[base + slot * LOCAL_TONE_SEMANTICS + semantic]);
+        let pixel = py * self.pw + px;
+        match semantic {
+            SEM_NECK_SKIN => self.bank.slot(pixel, self.slot)[semantic],
+            SEM_BACKGROUND => self.bank.background(pixel),
+            _ => (0..self.bank.slots())
+                .map(|s| self.bank.slot(pixel, s)[semantic]).max().unwrap_or(0),
         }
-        best
     }
 
     /// Probe outward from `origin` along `dir` for a clean, UNOCCLUDED `NeckSkin -> Background` edge.
@@ -451,7 +449,7 @@ pub(crate) fn estimate_neck_anchors_for_face(
 
     // Optional soft refinement from strictly unobstructed `NeckSkin -> Background` edges.
     // Hair, clothes, and outer body-skin boundaries are explicitly ignored; never rejects.
-    if let Some(bank) = SemanticBankView::from_analysis(analysis) {
+    if let Some(bank) = SemanticBankView::from_analysis(analysis, face_index) {
         let d_max = 0.55 * frontal_jaw_w;
         let inner_limit = 0.35 * frontal_jaw_w;
         let mut l_hits = Vec::with_capacity(4);

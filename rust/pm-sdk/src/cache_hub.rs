@@ -1021,9 +1021,9 @@ fn feed_body_field(hasher: &mut sha2::Sha256, field: &pm_ai::body_shaping_v1::Bo
 }
 
 /// Canonical persistence-invariant digest of `PhotoAnalysis`:
-/// matches identically before AND after `PMAIC11` (`analysis_cache`) disk serialization,
+/// matches identically before AND after `PMAIC12` (`analysis_cache`) disk serialization,
 /// including i16 flow quantization and empty preview canonicalization, eliminating false misses
-/// across Session 1 (analyze in RAM) and Session 2 (restored from `PMAIC11` after restart).
+/// across Session 1 (analyze in RAM) and Session 2 (restored from `PMAIC12` after restart).
 pub(crate) fn compute_analysis_component_digest(
     analysis: &pm_ai::analyzer::PhotoAnalysis,
 ) -> [u8; 32] {
@@ -1036,6 +1036,7 @@ fn analysis_prefix(
 ) -> (sha2::Sha256, Option<u64>) {
     use sha2::Digest;
     let mut hasher = sha2::Sha256::new();
+    hasher.update(b"render-owners50-v1\0");
     hasher.update(pm_ai::analyzer::MODEL_REVISION.as_bytes());
     hasher.update([0u8]);
     hasher.update(pm_ai::analysis_cache::MODELSET_SALT);
@@ -1050,7 +1051,7 @@ fn analysis_prefix(
     hasher.update(analysis.proxy_width.to_le_bytes());
     hasher.update(analysis.proxy_height.to_le_bytes());
     hasher.update(analysis.person_count.to_le_bytes());
-    for s in analysis.slot_faces {
+    for s in analysis.slot_faces() {
         hasher.update(s.to_le_bytes());
     }
 
@@ -1074,7 +1075,7 @@ fn finish_analysis_digest(
 ) -> [u8; 32] {
     use sha2::Digest;
     feed_opt_bytes(&mut hasher, analysis.hat_mask.as_deref());
-    for slot in &analysis.fine_masks {
+    for slot in analysis.fine_masks.iter() {
         for coord in slot.as_ref().map_or([0; 4], |m| m.rect) {
             hasher.update(coord.to_le_bytes());
         }
@@ -1090,7 +1091,7 @@ fn finish_analysis_digest(
         hasher.update(&patch.rgba);
     }
 
-    for preview in &analysis.person_previews {
+    for preview in analysis.previews() {
         let bytes = preview.as_deref().unwrap_or(&[]);
         hasher.update((bytes.len() as u64).to_le_bytes());
         hasher.update(bytes);

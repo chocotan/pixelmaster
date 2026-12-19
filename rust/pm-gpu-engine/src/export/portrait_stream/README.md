@@ -26,7 +26,7 @@ candidate.accept(ctx, &current_epoch, &verified_inputs, current_guard,
 
 `StreamInputs` requires actual verified S2 linear source, source-domain face/body
 RGBA8 mask, actual canvas RGBA32F SourceFields, real original occupancy (including
-its real 1x1 empty state), original packed 68-channel semantics for body unification,
+its real 1x1 empty state), dense or ROI1 source semantics (four 150-byte taps per pixel at most) for body unification,
 and existing `PortraitStatistics`. `SemanticReader` is a distinct typed bank;
 local RGB/masks/F32 output planes use `PlaneDescriptor`, never fake source descriptors.
 All source readers verify immutable open-file/path identity, length and revisions.

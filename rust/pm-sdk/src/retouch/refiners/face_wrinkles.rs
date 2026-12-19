@@ -638,7 +638,7 @@ impl DeltaRefiner for PerioralZoneRefiner {
 /// Approximate source-image mouth region max side (`max(1.41 * mw, 1.41 * mh)` from landmarks,
 /// falling back to `regions.mouth`) used to attenuate lip smoothing on distant/small faces.
 fn mouth_source_max_side(context: &crate::retouch::features::Context, slot: usize) -> Option<f64> {
-    let face_id = context.analysis.slot_faces.get(slot).copied().unwrap_or(-1);
+    let face_id = context.slot_faces[slot];
     let fid = usize::try_from(face_id).ok()?;
     let face = context.analysis.context.faces.get(fid)?;
     if face.landmarks.len() == lm106::COUNT {

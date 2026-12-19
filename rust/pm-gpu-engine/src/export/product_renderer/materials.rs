@@ -21,26 +21,28 @@ pub(super) struct MaskBank {
 }
 impl MaskBank {
     pub fn new_host(r: &ExportResourceBorrow<'_>, metadata: MaskMetadata, bytes: Arc<[u8]>, revision: u64) -> Result<Self> {
-        ensure!(metadata.byte_len()? == bytes.len() as u64 && revision > 0, "invalid actual export mask material");
-        let host = Reservation::new(r.ledger.clone(), CheckpointMemory {buffer_bytes:metadata.packed_byte_len()?, ..Default::default()})?;
+        metadata.validate_bytes(&bytes)?;
+        ensure!(revision > 0, "invalid actual export mask material");
+        let host = Reservation::new(r.ledger.clone(), CheckpointMemory {buffer_bytes:bytes.len().div_ceil(4) as u64*4, ..Default::default()})?;
         Ok(Self {metadata,bytes,revision,gpu:None,_host:host})
     }
     pub fn prepare_gpu(&mut self, ctx: &GpuContext, pool: &mut TexturePool, real_gpu: bool, shared: Option<PackedMask<'_>>) -> Result<()> {
         if self.gpu.is_some() { return Ok(()); }
         if real_gpu {
-            let expected = self.metadata.byte_len()?;
+            let expected = self.bytes.len() as u64;
             if let Some(s) = shared.filter(|s| s.metadata == self.metadata && s.byte_len == expected) {
                 self.gpu = Some(MaskGpu::Shared(s.buffer.clone(), s.metadata, s.byte_len));
                 return Ok(());
             }
-            let packed = self.metadata.packed_byte_len()?;
+            let packed = expected.div_ceil(4)*4;
             let charge = pool.reserve_external(packed)?;
             let gpu = upload_mask(&ctx.device, self.metadata, &self.bytes, packed)?;
             ctx.queue.submit([]); ctx.device.poll(wgpu::Maintain::Wait); ctx.check()?;
             self.gpu = Some(MaskGpu::Uploaded { mask: gpu, _charge: charge });
             return Ok(());
         }
-        let ph_meta = MaskMetadata { width: 1, height: 1, channels: self.metadata.channels };
+        let channels = if self.metadata.is_semantic() {pm_render_contract::semantics::BANK_STRIDE as u32} else {self.metadata.channels};
+        let ph_meta = MaskMetadata { width: 1, height: 1, channels };
         let ph_len = ph_meta.byte_len()? as usize;
         let ph_packed = ph_meta.packed_byte_len()?;
         let charge = pool.reserve_external(ph_packed)?;
@@ -80,8 +82,22 @@ impl SourceReader for BankReader {
 impl VerifiedReader for BankReader {fn verify(&self)->Result<()> {ensure!(self.metadata.byte_len()?==self.bytes.len()as u64,"mask bytes differ");Ok(())}}
 impl SemanticReader for BankReader {
     fn descriptor(&self)->SemanticDescriptor {SemanticDescriptor {extent:RenderExtent {width:self.metadata.width,height:self.metadata.height},source_id:self.source_id,revision:self.revision}}
-    fn verify(&self)->Result<()> {ensure!(self.metadata.channels==68&&self.metadata.byte_len()?==self.bytes.len()as u64,"actual semantic bank requires 4x17 channels");Ok(())}
-    fn read_window(&mut self,w:SourceWindow,out:&mut[u8])->Result<()> {self.read(w,out)}
+    fn verify(&self)->Result<()> {
+        ensure!(self.metadata.is_semantic(),"actual semantic bank required");
+        self.metadata.validate_bytes(&self.bytes)?;
+        Ok(())
+    }
+    fn read_window(&mut self,w:SourceWindow,out:&mut[u8])->Result<()> {
+        ensure!(self.metadata.channels==pm_render_contract::semantics::BANK_STRIDE as u32,"ROI1 requires compact tap reads");
+        self.read(w,out)
+    }
+    fn read_taps(&mut self,w:SourceWindow,out:&mut[u8])->Result<()> {
+        let width=self.metadata.width;
+        w.validate(RenderExtent {width,height:self.metadata.height})?;
+        let bank=pm_render_contract::semantics::Bank::new(&self.bytes,width as usize,self.metadata.height as usize)
+            .ok_or_else(||anyhow::anyhow!("invalid semantic bank"))?;
+        crate::export::portrait_stream::pack_taps(bank,width,w,out)
+    }
 }
 /// Address-only source occupancy view of the accepted repair rectangles. No canvas allocation.
 pub(super) struct OccupancyReader {pub descriptor:SourceDescriptor,pub rectangles:Vec<[u32;4]>}

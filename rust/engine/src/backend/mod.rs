@@ -320,8 +320,8 @@ pub use pm_gpu_engine::{
 
 fn validate_face_selection(value: f32) -> Result<()> {
     ensure!(
-        value.is_finite() && value.fract() == 0. && (-1.0..=3.0).contains(&value),
-        "activeFace must be -1 or an integer index 0..3"
+        value.is_finite() && value.fract() == 0. && (-1.0..pm_render_contract::semantics::PERSON_SLOTS as f32).contains(&value),
+        "activeFace must be -1 or an integer index 0..49"
     );
     Ok(())
 }

@@ -2,7 +2,7 @@
 //!
 //! Modes:
 //!   1. `--batch-cache FACES_JSON MASKS_RAW_DIR OUT_DIR`
-//!      Builds real `PhotoAnalysis` payloads (including the 4x17 `local_tone_bank` with `AllFace`
+//!      Builds real `PhotoAnalysis` payloads (including the owner `local_tone_bank` with `AllFace`
 //!      eyewear encoding) from cached multi-face landmarks and face-parsing planes, runs production
 //!      `pm_ai::warp::build_dense_warp_field` for `eye_sym=100`, and dumps binary `(w, h, xy)`
 //!      displacement fields for full-dataset regression.
@@ -15,9 +15,8 @@ use anyhow::{bail, Context, Result};
 use pm_ai::analysis_cache::{self, AnalysisCacheKey};
 use pm_ai::analysis_models::{AnalysisModel, AnalysisModelKind, AnalysisModelProvider};
 use pm_ai::analyzer::{AnalysisScope, NativePhotoAnalyzer, PhotoAnalysis};
-use pm_ai::body_parser::{
-    LocalToneSemantic, LOCAL_TONE_CHANNELS, LOCAL_TONE_PERSON_SLOTS, LOCAL_TONE_SEMANTICS,
-};
+use pm_ai::body_parser::LocalToneSemantic;
+use pm_render_contract::semantics::{BankWriter, PERSON_SLOTS};
 use pm_ai::warp::{build_dense_warp_field, register_analysis_warp_identity, DenseWarpField, LiquifyParams};
 use pm_ai::{AIContext, Face};
 use pm_engine::AdjustParams;
@@ -113,18 +112,25 @@ fn build_analysis_from_cache(irec: &CacheImage, masks_raw_dir: &Path) -> Result<
     let (sw, sh) = (irec.width, irec.height);
     let (pw, ph) = proxy_dims_768(sw, sh);
     let pixels = (pw as usize) * (ph as usize);
-    let mut bank = vec![0u8; pixels * LOCAL_TONE_CHANNELS];
-    let bg_ch = LocalToneSemantic::Background as usize;
-    for px in 0..pixels {
-        for slot in 0..LOCAL_TONE_PERSON_SLOTS {
-            bank[px * LOCAL_TONE_CHANNELS + slot * LOCAL_TONE_SEMANTICS + bg_ch] = 255;
-        }
-    }
-
-    let mut slot_faces = [-1i32; 4];
     let mut faces = Vec::with_capacity(irec.faces.len());
     let sx = pw as f32 / sw.max(1) as f32;
     let sy = ph as f32 / sh.max(1) as f32;
+
+    anyhow::ensure!(irec.faces.len() <= PERSON_SLOTS, "too many faces in {}", irec.stem);
+    let rects: Vec<_> = irec.faces.iter().map(|cf| {
+        let [x, y, side] = cf.parse_rect;
+        [
+            ((x as f32 * sx).floor() as u32).min(pw),
+            ((y as f32 * sy).floor() as u32).min(ph),
+            ((x.saturating_add(side) as f32 * sx).ceil() as u32).min(pw),
+            ((y.saturating_add(side) as f32 * sy).ceil() as u32).min(ph),
+        ]
+    }).collect();
+    let mut bank = BankWriter::new(pw as usize, ph as usize, &rects)
+        .context("invalid eye semantic bank dimensions or owner rectangles")?;
+    for pixel in 0..pixels {
+        bank.set_background(pixel, 255);
+    }
 
     for (fi, cf) in irec.faces.iter().enumerate() {
         let kps = if cf.lm106.len() == 106 {
@@ -138,16 +144,13 @@ fn build_analysis_from_cache(irec: &CacheImage, masks_raw_dir: &Path) -> Result<
             kps,
             landmarks: cf.lm106.clone(),
             landmarks_194: cf.lm194.clone(),
+            visibility_142: None,
             pose_euler: Some(cf.pose_euler),
             skin_tone: [0.55, 0.50, 0.45],
             regions: None,
-            person_id: None,
+            person_id: Some(fi as u8),
             instance_id: None,
         });
-        let slot = fi.min(LOCAL_TONE_PERSON_SLOTS - 1);
-        if fi < LOCAL_TONE_PERSON_SLOTS {
-            slot_faces[slot] = fi as i32;
-        }
 
         let raw_path = masks_raw_dir.join(format!("{}_f{}.u8", irec.stem, cf.face_idx));
         let raw = std::fs::read(&raw_path)
@@ -163,10 +166,7 @@ fn build_analysis_from_cache(irec: &CacheImage, masks_raw_dir: &Path) -> Result<
         if rside == 0 {
             continue;
         }
-        let px0 = ((rx0 as f32 * sx).floor() as isize).clamp(0, pw as isize - 1) as usize;
-        let py0 = ((ry0 as f32 * sy).floor() as isize).clamp(0, ph as isize - 1) as usize;
-        let px1 = (((rx0 + rside) as f32 * sx).ceil() as isize).clamp(0, pw as isize) as usize;
-        let py1 = (((ry0 + rside) as f32 * sy).ceil() as isize).clamp(0, ph as isize) as usize;
+        let [px0, py0, px1, py1] = rects[fi].map(|v| v as usize);
         let inv_side = MASK_GRID as f32 / rside as f32;
 
         for py in py0..py1 {
@@ -219,10 +219,12 @@ fn build_analysis_from_cache(irec: &CacheImage, masks_raw_dir: &Path) -> Result<
                     .max(hair)
                     .max(clothes);
 
-                let base = (py * pw as usize + px) * LOCAL_TONE_CHANNELS + slot * LOCAL_TONE_SEMANTICS;
+                let pixel = py * pw as usize + px;
+                let scene_bg = bank.view().background(pixel).min(bg);
+                bank.set_background(pixel, scene_bg);
+                let values = bank.slot_mut(pixel, fi);
                 let mut set_max = |sem: LocalToneSemantic, v: u8| {
-                    let idx = base + sem as usize;
-                    bank[idx] = bank[idx].max(v);
+                    values[sem as usize] = v;
                 };
                 set_max(LocalToneSemantic::WholePerson, person);
                 set_max(LocalToneSemantic::Clothes, clothes);
@@ -237,13 +239,11 @@ fn build_analysis_from_cache(irec: &CacheImage, masks_raw_dir: &Path) -> Result<
                 set_max(LocalToneSemantic::Lips, lips_all);
                 set_max(LocalToneSemantic::Mouth, lips_all);
                 set_max(LocalToneSemantic::AllFace, all_face);
-                let bg_idx = base + bg_ch;
-                bank[bg_idx] = bank[bg_idx].min(bg);
             }
         }
     }
 
-    Ok(PhotoAnalysis {
+    let mut analysis = PhotoAnalysis {
         context: AIContext {
             faces,
             poses: Vec::new(),
@@ -253,19 +253,21 @@ fn build_analysis_from_cache(irec: &CacheImage, masks_raw_dir: &Path) -> Result<
         source_height: sh,
         proxy_width: pw,
         proxy_height: ph,
-        person_count: irec.faces.len().min(LOCAL_TONE_PERSON_SLOTS) as u32,
+        person_count: irec.faces.len() as u32,
         face_mask_rgba: None,
-        local_tone_bank: Some(bank),
+        local_tone_bank: Some(bank.finish()),
         hat_mask: None,
         fine_masks: Default::default(),
         retouch_patches: Vec::new(),
-        slot_faces,
+        slot_faces: [-1; 4],
         person_previews: [None, None, None, None],
         face_flows: Vec::new(),
         face_smooth_flows: Vec::new(),
         body_slim_flows: Vec::new(),
         body_shaping_materials: Vec::new(),
-    })
+    };
+    analysis.assign_face_slots()?;
+    Ok(analysis)
 }
 
 fn run_batch_cache(faces_json: &Path, masks_raw_dir: &Path, out_dir: &Path) -> Result<()> {
@@ -483,7 +485,7 @@ fn run_live_e2e(models_dir: &Path, out_dir: &Path, images: &[String]) -> Result<
             "source_height": analysis.source_height,
             "proxy_width": analysis.proxy_width,
             "proxy_height": analysis.proxy_height,
-            "slot_faces": analysis.slot_faces,
+            "slot_faces": analysis.slot_faces().as_slice(),
             "analysis_ms": analysis_ms,
             "faces": faces_json,
             "variants": var_map,

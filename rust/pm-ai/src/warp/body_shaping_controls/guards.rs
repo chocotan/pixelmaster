@@ -5,7 +5,7 @@ use super::geom::{
     KP_LEFT_HIP, P,
 };
 use super::materials::{
-    rails, torso_axis, torso_section, Materials, SEMANTIC_THRESHOLD, SEMANTIC_WHOLE_PERSON,
+    rails, torso_axis, torso_section, Materials, Sample, SEMANTIC_WHOLE_PERSON,
 };
 use super::{ControlOwner, FeatureKey};
 use crate::body_shaping_local_v1::LocalBodyShapingMask;
@@ -171,15 +171,13 @@ pub(super) fn protection(
             }
         }
         if unselected && m.poses_valid {
+            let other = ControlOwner { pose_index: Some(i), face_index: pose.face_index };
             let b = pose.bbox;
             for j in 1..8 {
                 let y = b[1] + 0.5 + (b[3] - b[1]) * j as f32 / 8.0;
                 for k in 1..8 {
                     let p = [b[0] + 0.5 + (b[2] - b[0]) * k as f32 / 8.0, y];
-                    if m.owner(p) == Some(i)
-                        && m.semantic(p, SEMANTIC_WHOLE_PERSON)
-                            .is_some_and(|v| v >= SEMANTIC_THRESHOLD)
-                    {
+                    if m.scene_sample(other, p, SEMANTIC_WHOLE_PERSON) == Sample::Inside {
                         guards.push(fixed(p));
                     }
                 }

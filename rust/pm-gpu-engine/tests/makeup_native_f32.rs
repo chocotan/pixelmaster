@@ -97,7 +97,7 @@ fn actual_production_variants_validate_and_have_explicit_domains() {
     assert!(MakeupBoundary::NativeDisplaySrgbF32
         .output_key([0, 1])
         .is_err());
-    assert!(std::mem::size_of::<pm_gpu_engine::uniforms::makeup::MakeupUniform>() <= 512);
+    assert!(std::mem::size_of::<pm_gpu_engine::uniforms::makeup::MakeupUniform>() <= 3792);
 }
 #[test]
 #[ignore = "original production S6 StrictFloat JIT + Vulkan"]

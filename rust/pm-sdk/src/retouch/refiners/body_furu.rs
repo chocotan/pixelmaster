@@ -10,13 +10,7 @@ pub(super) struct FuruRefiner;
 impl DeltaRefiner for FuruRefiner {
     fn refine(&self, ctx: &RefineCtx<'_>, delta_512: &mut [f32]) -> Option<Vec<f32>> {
         let edge = ctx.edge;
-        let face_id = ctx
-            .context
-            .analysis
-            .slot_faces
-            .get(ctx.roi.slot)
-            .copied()
-            .unwrap_or(-1);
+        let face_id = ctx.context.slot_faces[ctx.roi.slot];
         let pose = ctx.context.pose_for_slot(ctx.roi.slot, face_id)?;
         let [l, t, r, b] = ctx.rect;
         let rw = (r.saturating_sub(l)).max(1) as f64;

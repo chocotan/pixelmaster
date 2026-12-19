@@ -3,15 +3,13 @@ use super::identity::warp_analysis_identity;
 use super::smoothstep;
 use crate::anatomy::lm194;
 use crate::analyzer::PhotoAnalysis;
-use crate::body_parser::{
-    LocalToneSemantic, LOCAL_TONE_CHANNELS, LOCAL_TONE_PERSON_SLOTS, LOCAL_TONE_SEMANTICS,
-};
+use crate::body_parser::LocalToneSemantic;
 use crate::Face;
 use pm_cache::SmallLru;
 use std::sync::{Arc, Mutex, OnceLock};
 
-/// Person-major `local_tone_bank` channel indices (4 slots × 17 semantics = 68 bytes/px).
-pub(super) const BANK_STRIDE: usize = LOCAL_TONE_CHANNELS;
+#[cfg(test)]
+pub(super) use pm_render_contract::semantics::BANK_STRIDE;
 pub(super) const SEM_WHOLE_PERSON: usize = LocalToneSemantic::WholePerson as usize;
 pub(super) const SEM_CLOTHES: usize = LocalToneSemantic::Clothes as usize;
 pub(super) const SEM_FACE_SKIN: usize = LocalToneSemantic::FaceSkin as usize;
@@ -22,6 +20,7 @@ pub(super) const SEM_EYES: usize = LocalToneSemantic::Eyes as usize;
 pub(super) const SEM_LIPS: usize = LocalToneSemantic::Lips as usize;
 const SEM_TEETH: usize = LocalToneSemantic::Teeth as usize;
 const SEM_MOUTH: usize = LocalToneSemantic::Mouth as usize;
+#[cfg(test)]
 pub(super) const SEM_BACKGROUND: usize = LocalToneSemantic::Background as usize;
 const SEM_ALL_FACE: usize = LocalToneSemantic::AllFace as usize;
 const SEM_NECK_SKIN: usize = LocalToneSemantic::NeckSkin as usize;
@@ -123,13 +122,7 @@ impl SemanticWarpGuard {
         field_h: usize,
         active_face: Option<usize>,
     ) -> Option<Arc<Self>> {
-        let bank = analysis.local_tone_bank.as_deref()?;
-        let expected_len = (analysis.proxy_width as usize)
-            .checked_mul(analysis.proxy_height as usize)
-            .and_then(|pixels| pixels.checked_mul(BANK_STRIDE))?;
-        if analysis.proxy_width == 0 || analysis.proxy_height == 0 || bank.len() != expected_len {
-            return None;
-        }
+        let bank = analysis.bank()?;
         let key = GuardCacheKey {
             analysis_id: warp_analysis_identity(analysis),
             proxy_width: analysis.proxy_width,
@@ -143,38 +136,27 @@ impl SemanticWarpGuard {
             OnceLock::new();
         let cache = CACHE.get_or_init(|| Mutex::new(SmallLru::new(GUARD_CACHE_CAPACITY)));
         SmallLru::get_or_insert_with(cache, key, || {
-            Self::from_analysis(analysis, field_w, field_h, active_face).map(Arc::new)
+            Self::from_analysis(analysis, bank, field_w, field_h, active_face).map(Arc::new)
         })
     }
 
     fn from_analysis(
         analysis: &PhotoAnalysis,
+        bank: pm_render_contract::semantics::Bank<'_>,
         field_w: usize,
         field_h: usize,
         active_face: Option<usize>,
     ) -> Option<Self> {
-        let bank = analysis.local_tone_bank.as_deref()?;
         let pw = analysis.proxy_width as usize;
         let ph = analysis.proxy_height as usize;
-        if pw == 0 || ph == 0 || bank.len() != pw * ph * BANK_STRIDE {
-            return None;
-        }
-        // Determine which person slot(s) to read from the 4-slot semantic bank.
-        let mut slots = Vec::with_capacity(LOCAL_TONE_PERSON_SLOTS);
-        for (slot, &face_idx) in analysis
-            .slot_faces
-            .iter()
-            .take(LOCAL_TONE_PERSON_SLOTS)
-            .enumerate()
-        {
-            if face_idx >= 0 {
-                if active_face.is_none() || active_face == Some(face_idx as usize) {
-                    slots.push(slot);
-                }
-            }
-        }
+        // A scene guard includes headless owners. A selected face must never borrow slot zero.
+        let faces = analysis.slot_faces();
+        let slots: Vec<_> = (0..bank.slots())
+            .filter(|&s| active_face.is_none_or(|fi| usize::try_from(faces[s]) == Ok(fi)))
+            .map(|s| (s, bank.rect(s)))
+            .collect();
         if slots.is_empty() {
-            slots.push(0);
+            return None;
         }
 
         // Pre-aggregate per-proxy-pixel semantic floats once, then bilinearly upsample to
@@ -204,7 +186,7 @@ impl SemanticWarpGuard {
             .map(|m| m.iter().map(|&v| v as f32 * inv255).collect());
 
         for idx in 0..pn {
-            let base = idx * BANK_STRIDE;
+            let (x, y) = (idx % pw, idx / pw);
             let mut face_skin = 0u8;
             let mut neck_skin = 0u8;
             let mut body_skin = 0u8;
@@ -219,31 +201,33 @@ impl SemanticWarpGuard {
             let mut face_feat = 0u8;
             let mut all_face = 0u8;
             let mut person = 0u8;
-            let mut bg_min = 255u8;
-            for &slot in &slots {
-                let s = base + slot * LOCAL_TONE_SEMANTICS;
-                let s_face_skin = bank[s + SEM_FACE_SKIN];
-                let s_brows = bank[s + SEM_BROWS];
-                let s_eyes = bank[s + SEM_EYES];
-                let s_eye_white = bank[s + SEM_EYE_WHITE];
-                let s_iris = bank[s + SEM_IRIS];
-                let s_lips = bank[s + SEM_LIPS];
-                let s_oral = bank[s + SEM_ORAL_CAVITY];
-                let s_teeth = bank[s + SEM_TEETH];
-                let s_all_face = bank[s + SEM_ALL_FACE];
+            for &(slot, [x0, y0, x1, y1]) in &slots {
+                if x < x0 || x >= x1 || y < y0 || y >= y1 {
+                    continue;
+                }
+                let s = bank.slot(idx, slot);
+                let s_face_skin = s[SEM_FACE_SKIN];
+                let s_brows = s[SEM_BROWS];
+                let s_eyes = s[SEM_EYES];
+                let s_eye_white = s[SEM_EYE_WHITE];
+                let s_iris = s[SEM_IRIS];
+                let s_lips = s[SEM_LIPS];
+                let s_oral = s[SEM_ORAL_CAVITY];
+                let s_teeth = s[SEM_TEETH];
+                let s_all_face = s[SEM_ALL_FACE];
 
                 face_skin = face_skin.max(s_face_skin);
-                neck_skin = neck_skin.max(bank[s + SEM_NECK_SKIN]);
-                body_skin = body_skin.max(bank[s + SEM_BODY_SKIN]);
-                hair = hair.max(bank[s + SEM_HAIR]);
-                clothes = clothes.max(bank[s + SEM_CLOTHES]);
+                neck_skin = neck_skin.max(s[SEM_NECK_SKIN]);
+                body_skin = body_skin.max(s[SEM_BODY_SKIN]);
+                hair = hair.max(s[SEM_HAIR]);
+                clothes = clothes.max(s[SEM_CLOTHES]);
                 eyes_only = eyes_only.max(s_eyes).max(s_eye_white).max(s_iris);
                 let slot_eye_sum = (s_eyes as u16).max(s_eye_white as u16 + s_iris as u16);
                 eyes_area = eyes_area.max(slot_eye_sum.min(255) as u8);
                 brows_only = brows_only.max(s_brows);
                 // `AllFace` partitions exactly into FaceSkin + Brows + Eyes + Lips + OralCavity
                 // + Teeth + EyeGlasses; subtracting the 6 non-eyewear planes per slot recovers
-                // exact eyewear coverage without breaking the 4x17 bank ABI or cached analyses.
+                // exact eyewear coverage without a separate channel.
                 let non_glass = s_face_skin as u16
                     + s_brows as u16
                     + slot_eye_sum
@@ -255,11 +239,10 @@ impl SemanticWarpGuard {
                 teeth_only = teeth_only.max(s_teeth).max(s_oral);
                 organs = organs.max(s_brows).max(s_eyes).max(s_lips).max(s_teeth);
                 for &ch in &SEM_FACE_FEATURES {
-                    face_feat = face_feat.max(bank[s + ch]);
+                    face_feat = face_feat.max(s[ch]);
                 }
                 all_face = all_face.max(s_all_face);
-                person = person.max(bank[s + SEM_WHOLE_PERSON]);
-                bg_min = bg_min.min(bank[s + SEM_BACKGROUND]);
+                person = person.max(s[SEM_WHOLE_PERSON]);
             }
             p_face[idx] = face_skin as f32 * inv255;
             p_neck[idx] = neck_skin as f32 * inv255;
@@ -276,7 +259,7 @@ impl SemanticWarpGuard {
             p_all_face[idx] = all_face as f32 * inv255;
             p_face_core[idx] = p_face[idx].max(p_feat[idx]).max(p_all_face[idx]);
             p_person[idx] = person as f32 * inv255;
-            p_bg[idx] = bg_min as f32 * inv255;
+            p_bg[idx] = bank.background(idx) as f32 * inv255;
         }
 
         let n = field_w * field_h;

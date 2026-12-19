@@ -13,7 +13,7 @@
 
 use super::body_field::gaussian_blur;
 use crate::analyzer::PhotoAnalysis;
-use crate::body_parser::{LocalToneSemantic, LOCAL_TONE_CHANNELS, LOCAL_TONE_PERSON_SLOTS, LOCAL_TONE_SEMANTICS};
+use crate::body_parser::LocalToneSemantic;
 use crate::pose::PoseInstance;
 
 const KEYPOINT_CONFIDENCE: f32 = 0.3;
@@ -104,16 +104,13 @@ pub(super) fn build_protection(analysis: &PhotoAnalysis, lw: usize, lh: usize) -
     let heads: Vec<Option<HeadFrame>> = poses.iter().map(|pose| HeadFrame::from_pose(pose, long_edge)).collect();
     let to_source = |i: usize, j: usize| ((i as f32 + 0.5) * sw / lw as f32 - 0.5, (j as f32 + 0.5) * sh / lh as f32 - 0.5);
 
-    let bank = analysis
-        .local_tone_bank
-        .as_deref()
-        .filter(|b| b.len() == analysis.proxy_width as usize * analysis.proxy_height as usize * LOCAL_TONE_CHANNELS);
-    let tone = |bank: &[u8], i: usize, j: usize, semantic: LocalToneSemantic| -> bool {
-        let px = (((i as f32 + 0.5) * analysis.proxy_width as f32 / lw as f32) as usize).min(analysis.proxy_width as usize - 1);
-        let py = (((j as f32 + 0.5) * analysis.proxy_height as f32 / lh as f32) as usize).min(analysis.proxy_height as usize - 1);
-        let base = (py * analysis.proxy_width as usize + px) * LOCAL_TONE_CHANNELS;
-        (0..LOCAL_TONE_PERSON_SLOTS).any(|slot| bank[base + slot * LOCAL_TONE_SEMANTICS + semantic as usize] >= 128)
-    };
+    let bank = analysis.bank();
+    let mut head_by_slot = vec![None; bank.map_or(0, |b| b.slots())];
+    for (i, head) in heads.iter().enumerate() {
+        if let Some(entry) = analysis.owner_for_pose(i).and_then(|s| head_by_slot.get_mut(s)) {
+            *entry = head.as_ref();
+        }
+    }
 
     let mut raw = vec![false; lw * lh];
     for j in 0..lh {
@@ -122,9 +119,16 @@ pub(super) fn build_protection(analysis: &PhotoAnalysis, lw: usize, lh: usize) -
             let protected = if let Some(bank) = bank {
                 // When semantic parsing is present, protect exact face and above-shoulder hair
                 // rather than stamping a coarse keypoint circle across upper torso/chest pixels.
-                tone(bank, i, j, LocalToneSemantic::AllFace)
-                    || (tone(bank, i, j, LocalToneSemantic::Hair)
-                        && heads.iter().flatten().any(|head| head.hair_window(x, y)))
+                let pw = analysis.proxy_width as usize;
+                let ph = analysis.proxy_height as usize;
+                let px = (((i as f32 + 0.5) * pw as f32 / lw as f32) as usize).min(pw - 1);
+                let py = (((j as f32 + 0.5) * ph as f32 / lh as f32) as usize).min(ph - 1);
+                head_by_slot.iter().enumerate().any(|(slot, head)| {
+                    let values = bank.slot(py * pw + px, slot);
+                    values[LocalToneSemantic::AllFace as usize] >= 128
+                        || (values[LocalToneSemantic::Hair as usize] >= 128
+                            && head.is_some_and(|h| h.hair_window(x, y)))
+                })
             } else {
                 heads
                     .iter()

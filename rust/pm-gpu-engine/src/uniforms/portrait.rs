@@ -3,7 +3,7 @@ use super::{beauty::BeautyParams, makeup::MakeupParams, skin::SkinToneParams};
 use anyhow::{ensure, Result};
 const _: () = assert!(std::mem::size_of::<BeautyParams>() <= 512);
 const _: () = assert!(std::mem::size_of::<super::skin::SkinToneUniform>() <= 512);
-const _: () = assert!(std::mem::size_of::<super::makeup::MakeupUniform>() <= 512);
+const _: () = assert!(std::mem::size_of::<super::makeup::MakeupUniform>() <= 16 * 1024);
 #[derive(Clone, Copy, Debug, Default)]
 pub struct PortraitParams {
     pub beauty: BeautyParams,

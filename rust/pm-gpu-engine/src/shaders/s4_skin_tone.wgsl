@@ -27,8 +27,9 @@ fn decode(v0: vec3f) -> vec3f {
 }
 fn byte_at(xy: vec2i, channel: u32, local: bool) -> f32 {
     let info=select(p.face_mask,p.local_mask,local);
-    if channel>=info.z { return 0.; }
     let at=vec2u(clamp(xy,vec2i(0),vec2i(info.xy)-1));
+    if local && info.z==69u {return sparse_byte(at,channel);}
+    if channel>=info.z {return 0.;}
     let index=(at.y*info.x+at.x)*info.z+channel;
     var word=0u;
     if local { word=local_bytes[index/4u]; } else { word=face_bytes[index/4u]; }
@@ -252,7 +253,9 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
     rgb=translucency(rgb,coverage);
     let pid=u32(p.finishing.w); var preset_mask=coverage;
     if pid>=1u && pid<=4u {
-        let teeth=max(max(mask(uv,9u,true),mask(uv,26u,true)),max(mask(uv,43u,true),mask(uv,60u,true)));
+        var teeth=0.;var count=4u;
+        if p.local_mask.z==69u {count=local_bytes[1u];}
+        for(var i=0u;i<count;i++) {teeth=max(teeth,mask(uv,i*17u+9u,true));}
         preset_mask=clamp(coverage*(1.-clamp(teeth*protection,0.,1.)),0.,1.);
     }
     if p.finishing.z>0.001 {
@@ -285,4 +288,20 @@ fn curves_only(@builtin(global_invocation_id) id: vec3u) {
     if (p.curve_rows.w & 4u)!=0u { rgb=skin_grey_l(src_srgb,rgb); }
     let linear=decode(rgb)+max(original.rgb-1.,vec3f(0.));
     textureStore(output,xy,vec4f(max(clean(linear),vec3f(0.)),original.a));
+}
+
+// ROI1: header (magic, owner count, extent), five words per owner, background, ROI bytes.
+fn sparse_byte(at:vec2u,ch:u32)->f32 {
+    let owner=ch/17u;
+    let count=local_bytes[1u];
+    if owner>=count {return 0.;}
+    var index=16u+count*20u+at.y*local_bytes[2u]+at.x;
+    if ch!=11u {
+        let d=4u+owner*5u;
+        let lo=vec2u(local_bytes[d],local_bytes[d+1u]);
+        let hi=vec2u(local_bytes[d+2u],local_bytes[d+3u]);
+        if any(at<lo) || any(at>=hi) {return 0.;}
+        index=local_bytes[d+4u]+((at.y-lo.y)*(hi.x-lo.x)+at.x-lo.x)*17u+ch%17u;
+    }
+    return f32((local_bytes[index/4u]>>((index%4u)*8u))&255u);
 }

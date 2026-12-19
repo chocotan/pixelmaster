@@ -10,32 +10,21 @@ pub(crate) fn build_makeup_protect_proxy(analysis: &PhotoAnalysis, active_face: 
     let pw = analysis.proxy_width as usize;
     let ph = analysis.proxy_height as usize;
     let mut out = vec![0.0f32; pw * ph];
-    let Some(bank) = analysis.local_tone_bank.as_deref() else {
+    let Some(bank) = analysis.bank() else {
         return out;
     };
-    let selected_slot = if active_face >= 0.0 {
-        analysis
-            .slot_faces
-            .iter()
-            .position(|face| *face == active_face as i32)
-    } else {
-        None
-    };
-
+    let faces = analysis.slot_faces();
     let mut hard = vec![0.0f32; pw * ph];
-    for i in 0..pw * ph {
-        let base = i * 68;
-        let mut p = 0u8;
-        for slot in 0..4 {
-            if active_face >= 0.0 && selected_slot != Some(slot) {
-                continue;
-            }
-            let sbase = base + slot * 17;
-            for semantic in [6, 7, 8, 9, 10, 14, 15, 16] {
-                p = p.max(bank[sbase + semantic]);
-            }
+    for slot in 0..bank.slots() {
+        if active_face >= 0.0 && faces[slot] != active_face as i32 {
+            continue;
         }
-        hard[i] = p as f32 / 255.0;
+        for i in crate::masks::slot_pixels(bank, pw, slot) {
+            let pixel = bank.slot(i, slot);
+            let p = pm_render_contract::semantics::FACE_PROTECTION.into_iter()
+                .map(|sem| pixel[sem.as_usize()]).max().unwrap_or(0);
+            hard[i] = hard[i].max(p as f32 / 255.0);
+        }
     }
     let rad = 3isize;
     for y in 0..ph {

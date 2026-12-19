@@ -203,6 +203,6 @@ fn binding(value: crate::aux::local_controls::PackedMask<'_>) -> wgpu::BindingRe
     wgpu::BindingResource::Buffer(wgpu::BufferBinding {
         buffer: value.buffer,
         offset: 0,
-        size: wgpu::BufferSize::new(value.metadata.packed_byte_len().expect("validated mask")),
+        size: wgpu::BufferSize::new(value.byte_len.div_ceil(4)*4),
     })
 }

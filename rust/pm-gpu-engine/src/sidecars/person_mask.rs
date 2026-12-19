@@ -1,4 +1,4 @@
-//! Cached S1 person coverage: only native 68-channel AI banks participate.
+//! Cached S1 person coverage: derived from all semantic owners.
 use super::{masks::MaskSlot, SidecarStore};
 use crate::{
     passes::s1_geometry::GeometryTexture,
@@ -6,7 +6,7 @@ use crate::{
     GpuContext,
 };
 use anyhow::{ensure, Result};
-use pm_render_contract::semantics::{LocalToneSemantic, BANK_STRIDE, PERSON_SLOTS};
+use pm_render_contract::semantics::Bank;
 use std::sync::Arc;
 
 #[derive(Clone)]
@@ -17,33 +17,19 @@ struct PersonHost {
 }
 impl PersonHost {
     fn derive(source: (u64, u64), revision: u64, mask: &MaskSlot) -> Result<Self> {
-        ensure!(
-            mask.metadata.channels == BANK_STRIDE as u32,
-            "S1 person coverage requires native 68-channel bank"
-        );
-        ensure!(
-            mask.metadata.byte_len()? == mask.host.len() as u64,
-            "person mask bank length mismatch"
-        );
-        let rgba = mask
-            .host
-            .chunks_exact(BANK_STRIDE)
-            .flat_map(|pixel| {
-                let mut person = 0u8;
-                for slot in 0..PERSON_SLOTS {
-                    person = person.max(pixel[LocalToneSemantic::channel_index(
-                        slot,
-                        LocalToneSemantic::WholePerson,
-                    )]);
-                }
-                [
-                    person,
-                    pixel[LocalToneSemantic::channel_index(0, LocalToneSemantic::Background)],
-                    0,
-                    255,
-                ]
-            })
-            .collect();
+        mask.metadata.validate_bytes(&mask.host)?;
+        let width = mask.metadata.width as usize;
+        let height = mask.metadata.height as usize;
+        let bank = Bank::new(&mask.host, width, height).ok_or_else(|| anyhow::anyhow!("invalid person mask"))?;
+        let mut rgba: Vec<u8> = (0..width*height).flat_map(|i| [0,bank.background(i),0,255]).collect();
+        for slot in 0..bank.slots() {
+            let [l,t,r,b] = bank.rect(slot);
+            for y in t..b { for x in l..r {
+                let i = y*width+x;
+                rgba[i*4] = rgba[i*4].max(bank.slot(i,slot)[0]);
+            }}
+        }
+        let rgba = rgba.into();
         Ok(Self {
             key: (source, revision),
             size: [mask.metadata.width, mask.metadata.height],
@@ -101,7 +87,7 @@ pub(super) struct PersonMask {
 }
 impl PersonMask {
     pub(super) fn replacement_bytes(&self, ctx: &GpuContext, metadata: super::MaskMetadata) -> Result<u64> {
-        if metadata.channels != BANK_STRIDE as u32 || self.gpu.is_none() { return Ok(0); }
+        if !metadata.is_semantic() || self.gpu.is_none() { return Ok(0); }
         ensure!(
             metadata.width <= ctx.device.limits().max_texture_dimension_2d
                 && metadata.height <= ctx.device.limits().max_texture_dimension_2d,
@@ -119,7 +105,7 @@ impl PersonMask {
         revision: u64,
         mask: &MaskSlot,
     ) -> Result<Self> {
-        if mask.metadata.channels != BANK_STRIDE as u32 || self.host.is_none() {
+        if !mask.metadata.is_semantic() || self.host.is_none() {
             return Ok(Self::default());
         }
         let host = PersonHost::derive(source, revision, mask)?;
@@ -151,7 +137,7 @@ impl PersonMask {
         mask: &MaskSlot,
     ) -> Result<Option<GeometryTexture<'_>>> {
         // 1/20/48-channel banks do not enable source_bridge.cpp's local_masks slot.
-        if mask.metadata.channels != BANK_STRIDE as u32 {
+        if !mask.metadata.is_semantic() {
             return Ok(None);
         }
         if self

@@ -48,7 +48,7 @@ pub struct ExportProductRenderer<'a,'ctx,C> {
     pub(super) local_color:Option<&'a LocalColorBindings>,
     pub(super) skin_inputs:SkinToneInputs<'a>,
     pub(super) makeup_inputs:MakeupTileInputs<'a>,
-    pub(super) makeup_slot_mask:u32,
+    pub(super) makeup_slot_mask:u64,
     pub(super) makeup_assets:MakeupResources<'a>,
     pub(super) repair:Option<RepairCanvas<'a>>,
     pub(super) curves:&'a ColorSidecars,
@@ -119,7 +119,7 @@ impl<'a,'ctx,C:JobSnapshotCurrent> ExportProductRenderer<'a,'ctx,C> {
             makeup_inputs:resources.makeup,makeup_slot_mask:0,makeup_assets:resources.makeup_assets,repair:resources.repair,curves:resources.curves,
             params,s1_format,tone_format,portrait,hdr,windows,snapshot,current,ledger,s1,s4,s5,s6,s7,fields,repair_pass,binding:std::rc::Rc::new(RefCell::new(None)),_assets:assets,_ledger:charge})
     }
-    pub(super) fn with_makeup_slot_mask(mut self, mask: u32) -> Self {
+    pub(super) fn with_makeup_slot_mask(mut self, mask: u64) -> Self {
         self.makeup_slot_mask = mask;
         self
     }

@@ -76,7 +76,7 @@ fn analyze(
     } else {
         analyzer.analyze(&decoded)?
     };
-    if let (Some(bank), Some(output)) = (result.local_tone_bank.as_ref(), output) {
+    if let (Some(bank), Some(output)) = (result.bank(), output) {
         let materials = &result.body_shaping_materials;
         std::fs::create_dir_all(&output)?;
         std::fs::write(
@@ -84,17 +84,17 @@ fn analyze(
             serde_json::to_vec_pretty(&serde_json::json!({
                 "source_width": result.source_width, "source_height": result.source_height,
                 "proxy_width": result.proxy_width, "proxy_height": result.proxy_height,
-                "slot_faces": result.slot_faces, "context": result.context,
+                "slot_faces": result.slot_faces().as_slice(), "context": result.context,
+                "pose_slots": (0..result.context.poses.len()).map(|i| result.owner_for_pose(i)).collect::<Vec<_>>(),
                 "body_shaping": {"materials":materials.len(),
                     "base_fields":materials.iter().filter(|m|m.base_fields.is_some()).count(),
                     "local_masks":materials.iter().filter(|m|m.local_mask.is_some()).count(),
                     "feedback_scopes":materials.iter().map(|m|m.feedback_scopes.len()).sum::<usize>()},
             }))?,
         )?;
-        let slot0: Vec<_> = bank
-            .chunks_exact(pm_ai::body_parser::LOCAL_TONE_CHANNELS)
-            .map(|p| p[0])
-            .collect();
+        let width = result.proxy_width as usize;
+        let pixels = width * result.proxy_height as usize;
+        let slot0: Vec<_> = (0..pixels).map(|p| bank.byte(p, 0)).collect();
         image::save_buffer(
             output.join("slot0-person.png"),
             &slot0,
@@ -125,17 +125,21 @@ fn analyze(
             if semantic >= 2 && std::env::var_os("PM_AI_DEBUG_PERSON_ONLY").is_some() {
                 break;
             }
-            let plane = bank
-                .chunks_exact(pm_ai::body_parser::LOCAL_TONE_CHANNELS)
-                .map(|pixel| {
-                    (0..pm_ai::body_parser::LOCAL_TONE_PERSON_SLOTS)
-                        .map(|person| {
-                            pixel[person * pm_ai::body_parser::LOCAL_TONE_SEMANTICS + semantic]
-                        })
-                        .max()
-                        .unwrap_or(0)
-                })
-                .collect::<Vec<_>>();
+            let mut plane = vec![0u8; pixels];
+            if semantic == pm_ai::body_parser::LocalToneSemantic::Background as usize {
+                for (pixel, dst) in plane.iter_mut().enumerate() {
+                    *dst = bank.background(pixel);
+                }
+            } else {
+                for slot in 0..bank.slots() {
+                    let [x0, y0, x1, y1] = bank.rect(slot);
+                    for y in y0..y1 {
+                        for pixel in y * width + x0..y * width + x1 {
+                            plane[pixel] = plane[pixel].max(bank.slot(pixel, slot)[semantic]);
+                        }
+                    }
+                }
+            }
             image::save_buffer(
                 output.join(format!("{semantic:02}-{name}.png")),
                 &plane,

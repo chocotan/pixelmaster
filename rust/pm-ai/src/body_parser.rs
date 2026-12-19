@@ -1,5 +1,5 @@
 //! Body parsing v5: named semantic29/task4 logits, calibrated soft masks and
-//! exact letterbox inverse projection. The persisted 4 x 17 bank ABI is stable.
+//! exact letterbox inverse projection into owner ROIs.
 
 use std::path::Path;
 
@@ -8,7 +8,9 @@ use image::RgbImage;
 use ndarray::Array4;
 use ort::session::Session;
 
-pub use pm_render_contract::semantics::FineSemantic;
+pub use pm_render_contract::semantics::{FineSemantic, PERSON_SLOTS as LOCAL_TONE_PERSON_SLOTS,
+    SEMANTICS_PER_SLOT as LOCAL_TONE_SEMANTICS, BANK_STRIDE as LOCAL_TONE_CHANNELS};
+use pm_render_contract::semantics::{BankWriter, DENSE_SLOTS};
 
 use crate::{anatomy::goliath29, pose::PoseInstance, Face};
 
@@ -30,32 +32,8 @@ const PERSON_ROI_MARGIN_RATIO: f64 = 0.08;
 const MASK_BINARY_THRESHOLD: u8 = 128;
 const CHAMFER_ORTHO_COST: u16 = 3;
 const CHAMFER_DIAG_COST: u16 = 4;
-pub const LOCAL_TONE_PERSON_SLOTS: usize = 4;
-pub const LOCAL_TONE_SEMANTICS: usize = 17;
-pub const LOCAL_TONE_CHANNELS: usize = LOCAL_TONE_PERSON_SLOTS * LOCAL_TONE_SEMANTICS;
 
-/// Stable ABI order. New semantics append so persisted indices keep meaning.
-#[derive(Debug, Clone, Copy, Eq, PartialEq)]
-#[repr(usize)]
-pub enum LocalToneSemantic {
-    WholePerson = 0,
-    Clothes = 1,
-    AllSkin = 2,
-    FaceSkin = 3,
-    BodySkin = 4,
-    Hair = 5,
-    Brows = 6,
-    Eyes = 7,
-    Lips = 8,
-    Teeth = 9,
-    Mouth = 10,
-    Background = 11,
-    AllFace = 12,
-    NeckSkin = 13,
-    OralCavity = 14,
-    EyeWhite = 15,
-    Iris = 16,
-}
+pub use pm_render_contract::semantics::LocalToneSemantic;
 
 #[derive(Debug)]
 pub struct PersonCrop {
@@ -208,12 +186,13 @@ impl BodyParser {
         selected.sort_by_key(|pose| pose.person_id);
         selected.dedup_by_key(|pose| pose.person_id);
         selected.sort_by_key(|pose| pose.face_index);
-        selected.truncate(LOCAL_TONE_PERSON_SLOTS);
+        let headless: Vec<_> = poses.iter().filter(|p| p.face_index.is_none()).collect();
+        ensure!(faces.len() + headless.len() <= LOCAL_TONE_PERSON_SLOTS, "too many logical owners");
         parsed.legacy = selected.is_empty();
         // Single-person photos can parse the full frame once with zero cropping loss.
         // When multiple faces exist, never assign a full-frame crop to a single matched pose
         // (which could belong to a small background passerby and steal the main subject's body).
-        if selected.len() <= 1 && faces.len() <= 1 {
+        if faces.len() + headless.len() <= 1 {
             parsed.crops[0] = Some(
                 frame
                     .filter(|c| c.rect == [0, 0, iw, ih])
@@ -228,10 +207,8 @@ impl BodyParser {
                 parsed.neck_owned[0] = true;
             }
         } else {
-            let mut next_slot = 0usize;
             for pose in selected {
-                let slot = next_slot;
-                next_slot += 1;
+                let slot = pose.face_index.unwrap();
                 parsed.slot_face_indices[slot] = pose.face_index.unwrap() as i32;
                 parsed.neck_owned[slot] = true;
                 let garment_bbox = garments.iter().find(|(body, _)| *body == pose.bbox)
@@ -240,7 +217,12 @@ impl BodyParser {
             }
             // Defense-in-depth: if any detected faces lacked a pose match, claim distinct
             // foreground components from body parsing rather than leaving those slots body-less.
-            if next_slot < LOCAL_TONE_PERSON_SLOTS {
+            for (index, pose) in headless.iter().enumerate() {
+                let garment = garments.iter().find(|(body, _)| *body == pose.bbox)
+                    .map_or(pose.bbox, |(_, garment)| *garment);
+                self.parse_slot_crop(img, pose.bbox, garment, faces.len() + index, &mut parsed)?;
+            }
+            if !faces.is_empty() {
                 let unmatched: Vec<usize> = (0..faces.len())
                     .filter(|&fi| !parsed.slot_face_indices.contains(&(fi as i32)))
                     .collect();
@@ -251,9 +233,6 @@ impl BodyParser {
                     };
                     let mut claimed_boxes = vec![false; boxes.len()];
                     for face_idx in unmatched {
-                        if next_slot >= LOCAL_TONE_PERSON_SLOTS {
-                            break;
-                        }
                         let face = &faces[face_idx];
                         let fcx = 0.5 * (face.bbox[0] + face.bbox[2]);
                         let fcy = 0.5 * (face.bbox[1] + face.bbox[3]);
@@ -275,8 +254,7 @@ impl BodyParser {
                         });
                         if let Some((bi, &bx)) = matched_box {
                             claimed_boxes[bi] = true;
-                            let slot = next_slot;
-                            next_slot += 1;
+                            let slot = face_idx;
                             parsed.slot_face_indices[slot] = face_idx as i32;
                             parsed.neck_owned[slot] = true;
                             self.parse_slot_crop(img, bx, bx, slot, &mut parsed)?;
@@ -330,7 +308,23 @@ impl BodyParser {
     }
 }
 
-pub type FineMaskSlots = [Option<std::sync::Arc<FineMasks>>; LOCAL_TONE_PERSON_SLOTS];
+/// Sparse per-owner metadata. The first page of face IDs/previews lives in
+/// PhotoAnalysis for source compatibility with existing SDK clients.
+#[derive(Debug, Clone)]
+pub struct FineMaskSlots {
+    pub masks: [Option<std::sync::Arc<FineMasks>>; LOCAL_TONE_PERSON_SLOTS],
+    pub(crate) extra_faces: [i32; LOCAL_TONE_PERSON_SLOTS - DENSE_SLOTS],
+    pub(crate) extra_previews: [Option<Vec<u8>>; LOCAL_TONE_PERSON_SLOTS - DENSE_SLOTS],
+}
+impl Default for FineMaskSlots {
+    fn default() -> Self {
+        Self { masks: std::array::from_fn(|_| None), extra_faces: [-1; LOCAL_TONE_PERSON_SLOTS - DENSE_SLOTS], extra_previews: std::array::from_fn(|_| None) }
+    }
+}
+impl std::ops::Deref for FineMaskSlots {
+    type Target = [Option<std::sync::Arc<FineMasks>>; LOCAL_TONE_PERSON_SLOTS];
+    fn deref(&self) -> &Self::Target { &self.masks }
+}
 
 #[derive(Debug, Clone)]
 pub struct FineMasks {
@@ -429,13 +423,26 @@ impl ParsedPersons {
         let pixels = (self.width as usize)
             .checked_mul(self.height as usize)
             .context("body v5 bank size overflow")?;
-        let mut bank = vec![
-            0;
-            pixels
-                .checked_mul(LOCAL_TONE_CHANNELS)
-                .context("body v5 bank size overflow")?
-        ];
-        let mut rgba = vec![0; pixels * LOCAL_TONE_PERSON_SLOTS];
+        let mut rects = [[0; 4]; LOCAL_TONE_PERSON_SLOTS];
+        let mut owners = 0;
+        for (slot, rect) in rects.iter_mut().enumerate() {
+            let mut include = |r: [u32;4]| {
+                if rect[2] == 0 { *rect = r; } else {
+                    *rect = [rect[0].min(r[0]), rect[1].min(r[1]), rect[2].max(r[2]), rect[3].max(r[3])];
+                }
+            };
+            if let Some(c) = &self.crops[slot] { include(c.rect); }
+            if let Some(f) = &self.face_masks[slot] {
+                let [x,y,w] = f.rect;
+                include([x,y,x+w,y+w]);
+            }
+            if let Some((_,_,c)) = self.garments.iter().find(|(s,_,_)| *s == slot) { include(c.rect); }
+            if rect[2] != 0 || self.slot_face_indices[slot] >= 0 { owners = slot + 1; }
+        }
+        let mut bank = BankWriter::new(self.width as usize, self.height as usize, &rects[..owners])
+            .context("body semantic ROI budget exceeded")?;
+        // Compatibility RGBA is the first page only; every owner has AllSkin in the bank.
+        let mut rgba = vec![0; pixels * DENSE_SLOTS];
         let mut background = vec![1.0f32; pixels];
         let has_face_masks = self.face_masks.iter().any(Option::is_some);
         let mut hat_mask = if has_face_masks {
@@ -443,8 +450,9 @@ impl ParsedPersons {
         } else {
             Vec::new()
         };
-        let mut fine_masks = std::array::from_fn(|_| None);
-        for (slot, fine_mask) in fine_masks.iter_mut().enumerate() {
+        let mut fine_masks = FineMaskSlots::default();
+        let mut remaining = 512usize << 20;
+        for (slot, fine_mask) in fine_masks.masks.iter_mut().enumerate() {
             let crop = self.crops[slot].as_ref();
             let face = self.face_masks[slot].as_ref();
             let mut rect = crop.map(|c| c.rect).or_else(|| {
@@ -470,6 +478,7 @@ impl ParsedPersons {
                 .checked_mul((y1 - y0) as usize)
                 .and_then(|pixels| pixels.checked_mul(FineSemantic::COUNT))
                 .context("body v5 fine mask size overflow")?;
+            remaining = remaining.checked_sub(len).context("fine mask ROI budget exceeded")?;
             let mut data = Vec::with_capacity(len);
             let axes = crop
                 .map(|c| -> Result<_> {
@@ -533,12 +542,11 @@ impl ParsedPersons {
                     }
                     finalize_pixel(&mut values)?;
                     data.extend_from_slice(&fine.map(quantize));
-                    let base = pixel * LOCAL_TONE_CHANNELS + slot * LOCAL_TONE_SEMANTICS;
-                    for (semantic, value) in values.into_iter().enumerate() {
-                        bank[base + semantic] = quantize(value);
+                    let owner = bank.slot_mut(pixel, slot);
+                    owner.copy_from_slice(&values.map(quantize));
+                    if slot < DENSE_SLOTS {
+                        rgba[pixel * DENSE_SLOTS + slot] = owner[LocalToneSemantic::AllSkin as usize];
                     }
-                    rgba[pixel * LOCAL_TONE_PERSON_SLOTS + slot] =
-                        bank[base + LocalToneSemantic::AllSkin as usize];
                     background[pixel] = background[pixel]
                         .min(1.0 - values[LocalToneSemantic::WholePerson as usize]);
                 }
@@ -551,11 +559,11 @@ impl ParsedPersons {
             extra.extend_garment(slot, original.rect, crossed, self.width, &mut bank, &mut background)?;
         }
         for (pixel, value) in background.into_iter().enumerate() {
-            bank[pixel * LOCAL_TONE_CHANNELS + BACKGROUND_CHANNEL] = quantize(value);
+            bank.set_background(pixel, quantize(value));
         }
         Ok(BodyInstances {
             rgba,
-            local_tone_bank: bank,
+            local_tone_bank: bank.finish(),
             fine_masks,
             hat_mask: has_face_masks.then_some(hat_mask),
             slot_face_indices: self.slot_face_indices,
@@ -752,15 +760,15 @@ pub fn compose_face_details(
         || face.width == 0
         || face.height == 0
         || face.rect[2] == 0
-        || bank.len() != image_width as usize * image_height as usize * LOCAL_TONE_CHANNELS
+        || pm_render_contract::semantics::Bank::new(bank, image_width as usize, image_height as usize).is_none()
         || face.soft_parts.len() != face.width as usize * face.height as usize
     {
         return;
     }
     for y in face.rect[1]..face.rect[1].saturating_add(face.rect[2]).min(image_height) {
         for x in face.rect[0]..face.rect[0].saturating_add(face.rect[2]).min(image_width) {
-            let base =
-                (y * image_width + x) as usize * LOCAL_TONE_CHANNELS + slot * LOCAL_TONE_SEMANTICS;
+            let Some(base) = pm_render_contract::semantics::Bank::new(bank, image_width as usize, image_height as usize)
+                .and_then(|view| view.offset((y * image_width + x) as usize, slot)) else { continue };
             let mut values = std::array::from_fn(|s| bank[base + s] as f32 / 255.0);
             merge_face(
                 &mut values,

@@ -1,7 +1,6 @@
 use anyhow::Result;
-use pm_ai::body_parser::{
-    LocalToneSemantic, LOCAL_TONE_CHANNELS, LOCAL_TONE_PERSON_SLOTS, LOCAL_TONE_SEMANTICS,
-};
+use pm_ai::body_parser::LocalToneSemantic;
+use pm_render_contract::semantics::{Bank, PERSON_SLOTS};
 use pm_ai::pose::PoseInstance;
 
 use crate::retouch::features::Context;
@@ -52,23 +51,17 @@ impl Context {
         )
     }
 
-    /// Scan `local_tone_bank` once for all 4 slots and the 4 semantic classes
-    /// (`Clothes`, `FaceSkin`, `BodySkin`, `Hair`) so `Context::new` avoids 24+ full-bank passes.
-    pub(in crate::retouch::features) fn scan_semantic_bounds(&self) -> [[[usize; 4]; 4]; 4] {
-        let a = &self.analysis;
-        let (w, h) = (a.proxy_width as usize, a.proxy_height as usize);
-        let mut bounds = [[[w, h, 0, 0]; 4]; 4];
-        let Some(bank) = a.local_tone_bank.as_deref() else {
-            return bounds;
-        };
-        for y in 0..h {
-            let row = y * w * LOCAL_TONE_CHANNELS;
-            for x in 0..w {
-                let px = row + x * LOCAL_TONE_CHANNELS;
-                for slot in 0..LOCAL_TONE_PERSON_SLOTS {
-                    let sbase = px + slot * LOCAL_TONE_SEMANTICS;
+    pub(in crate::retouch::features) fn scan_semantic_bounds(
+        bank: Bank<'_>, w: usize, h: usize,
+    ) -> [[[usize; 4]; 4]; PERSON_SLOTS] {
+        let mut bounds = [[[w, h, 0, 0]; 4]; PERSON_SLOTS];
+        for slot in 0..bank.slots() {
+            let [l, t, r, b] = bank.rect(slot);
+            for y in t..b {
+                for x in l..r {
+                    let pixel = bank.slot(y * w + x, slot);
                     for (ci, &sem) in BOUND_SCAN_CLASSES.iter().enumerate() {
-                        if bank[sbase + sem as usize] > 12 {
+                        if pixel[sem as usize] > 12 {
                             let b = &mut bounds[slot][ci];
                             if x < b[0] {
                                 b[0] = x;
@@ -165,22 +158,9 @@ impl Context {
         ])
     }
 
-    pub(crate) fn pose_for_slot(&self, slot: usize, face_id: i32) -> Option<&PoseInstance> {
-        let faces = &self.analysis.context.faces;
-        let poses = &self.analysis.context.poses;
-        if poses.is_empty() {
-            return None;
-        }
-        let face_idx = usize::try_from(face_id).ok();
-        let face_opt = face_idx.and_then(|id| faces.get(id));
-        face_idx
-            .and_then(|fid| poses.iter().find(|p| p.face_index == Some(fid)))
-            .or_else(|| {
-                face_opt
-                    .and_then(|f| f.person_id)
-                    .and_then(|pid| poses.iter().find(|p| p.person_id == pid))
-            })
-            .or_else(|| poses.iter().find(|p| p.person_id as usize == slot))
-            .or_else(|| (poses.len() == 1 && slot == 0).then(|| &poses[0]))
+    pub(crate) fn pose_for_slot(&self, slot: usize, _face_id: i32) -> Option<&PoseInstance> {
+        self.analysis.context.poses.iter().enumerate().find_map(|(i, pose)| {
+            (self.analysis.owner_for_pose(i) == Some(slot)).then_some(pose)
+        })
     }
 }

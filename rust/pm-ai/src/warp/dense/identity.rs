@@ -82,7 +82,7 @@ pub(crate) fn compute_full_warp_analysis_identity(analysis: &PhotoAnalysis) -> [
     h.mix(analysis.source_height as u64);
     h.mix(analysis.proxy_width as u64);
     h.mix(analysis.proxy_height as u64);
-    for &s in &analysis.slot_faces {
+    for s in analysis.slot_faces() {
         h.mix(s as i64 as u64);
     }
     h.mix(analysis.context.faces.len() as u64);
@@ -134,7 +134,8 @@ pub(crate) fn compute_full_warp_analysis_identity(analysis: &PhotoAnalysis) -> [
     h.mix_flow_slots(&analysis.face_flows);
     h.mix_flow_slots(&analysis.face_smooth_flows);
     h.mix(analysis.context.poses.len() as u64);
-    for p in &analysis.context.poses {
+    for (i, p) in analysis.context.poses.iter().enumerate() {
+        h.mix(analysis.owner_for_pose(i).map_or(u64::MAX, |s| s as u64));
         h.mix(p.score.to_bits() as u64);
         h.mix(p.reliability.to_bits() as u64);
         h.mix(p.face_index.map_or(u64::MAX, |i| i as u64));

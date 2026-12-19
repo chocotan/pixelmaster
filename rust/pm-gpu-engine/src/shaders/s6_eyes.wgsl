@@ -7,7 +7,8 @@ fn eye_roi_texel(layer:u32,xy:vec2i)->vec4f {
 }
 fn eye_roi(uv:vec2f)->vec4f {
     var best=vec4f(0.);
-    for(var i=0u;i<min(p.eye_hl.x,8u);i++) {
+    for(var i=0u;i<min(p.eye_hl.x,PM_PERSON_SLOTS*2u);i++) {
+        if !slot_enabled(p.eye_owners[i/4u][i%4u]) {continue;}
         let r=p.eye_rects[i];
         if uv.x<r.x || uv.y<r.y || uv.x>=r.z || uv.y>=r.w {continue;}
         let pos=(uv-r.xy)/(r.zw-r.xy)*200.-0.5;
@@ -27,8 +28,9 @@ fn brighten(rgb:vec3f,xy:vec2i,uv:vec2f)->vec3f {
     let sem_eye=clamp(max(semantic(uv,PM_SEM_EYES),sclera+iris),0.,1.);
     var eye=sem_eye;var pupil=clamp(iris/max(sem_eye,1e-4),0.,1.);var hi_raw=0.;
     if p.eye_hl.x>0u {
+        if sem_eye<=0. {return rgb;}
         let roi=eye_roi(uv);
-        if roi.a<=0.05 || sem_eye<=0. {return rgb;}
+        if roi.a<=0.05 {return rgb;}
         eye=sem_eye*roi.g;
         pupil=min(roi.b,clamp(iris*1.35,0.,1.));
         hi_raw=roi.r;

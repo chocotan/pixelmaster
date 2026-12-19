@@ -1,7 +1,7 @@
 struct Params {
     teeth:vec4f,eyes:vec4f,face:vec4f,eye:vec4f,lip:vec4f,
-    face_mask:vec4u,semantic_mask:vec4u,flags:vec4u,pose:array<vec4f,8>,lut_offsets:array<vec4u,3>,
-    eye_hl:vec4u,eye_rects:array<vec4f,8>,
+    face_mask:vec4u,semantic_mask:vec4u,flags:vec4u,pose:array<vec4f,PM_PERSON_SLOTS*2u>,lut_offsets:array<vec4u,3>,
+    eye_hl:vec4u,eye_rects:array<vec4f,PM_PERSON_SLOTS*2u>,eye_owners:array<vec4u,(PM_PERSON_SLOTS*2u+3u)/4u>,
 }
 @group(0) @binding(0) var source:texture_2d<f32>;
 @group(0) @binding(1) var output:texture_storage_2d<rgba16float,write>;
@@ -36,8 +36,11 @@ fn pixel_bilinear(xy:vec2f)->vec3f {
     return lerp_rgb(lerp_rgb(pixel(b),pixel(b+vec2i(1,0)),f.x),lerp_rgb(pixel(b+vec2i(0,1)),pixel(b+1),f.x),f.y);
 }
 fn byte_at(xy:vec2i,ch:u32,semantic:bool)->f32 {
-    let info=select(p.face_mask,p.semantic_mask,semantic);if ch>=info.z {return 0.;}
-    let at=vec2u(clamp(xy,vec2i(0),vec2i(info.xy)-1));let index=(at.y*info.x+at.x)*info.z+ch;
+    let info=select(p.face_mask,p.semantic_mask,semantic);
+    let at=vec2u(clamp(xy,vec2i(0),vec2i(info.xy)-1));
+    if semantic && info.z==69u {return sparse_byte(at,ch);}
+    if ch>=info.z {return 0.;}
+    let index=(at.y*info.x+at.x)*info.z+ch;
     var word=0u;if semantic {word=semantic_bytes[index/4u];} else {word=face_bytes[index/4u];}
     return f32((word>>((index%4u)*8u))&255u);
 }
@@ -49,17 +52,20 @@ fn mask(uv:vec2f,ch:u32,semantic:bool)->f32 {
     let bottom=c+(byte_at(b+1,ch,semantic)-c)*f.x;
     return clamp((top+(bottom-top)*f.y)/255.,0.,1.);
 }
-fn active_slot_mask()->u32 {
-    return select(select(p.flags.z&PM_MAKEUP_SLOT_MASK_ALL_BITS,0u,p.flags.z==PM_MAKEUP_SLOT_MASK_NONE),PM_MAKEUP_SLOT_MASK_ALL_BITS,p.flags.z==PM_MAKEUP_SLOT_MASK_ALL);
+fn slot_count()->u32 {
+    if p.semantic_mask.z==69u {return semantic_bytes[1u];}
+    return p.semantic_mask.z/PM_SEMANTICS_PER_SLOT;
 }
-fn slot_enabled(slot:u32)->bool {return (active_slot_mask()&(1u<<slot))!=0u;}
+fn slot_enabled(slot:u32)->bool {
+    if slot>=slot_count() {return false;}
+    let word=select(p.flags.z,p.flags.w,slot>=32u);
+    return all(p.flags.zw==vec2u(0u)) || (word&(1u<<(slot%32u)))!=0u;
+}
 fn semantic(uv:vec2f,ch:u32)->f32 {
-    let m=active_slot_mask();
     var out=0.;
-    if (m&1u)!=0u {out=max(out,mask(uv,ch,true));}
-    if (m&2u)!=0u {out=max(out,mask(uv,ch+PM_SEMANTICS_PER_SLOT,true));}
-    if (m&4u)!=0u {out=max(out,mask(uv,ch+2u*PM_SEMANTICS_PER_SLOT,true));}
-    if (m&8u)!=0u {out=max(out,mask(uv,ch+3u*PM_SEMANTICS_PER_SLOT,true));}
+    for(var i=0u;i<slot_count();i++) {
+        if slot_enabled(i) {out=max(out,mask(uv,i*PM_SEMANTICS_PER_SLOT+ch,true));}
+    }
     return out;
 }
 fn lut_texel(table:u32,xy:vec2i)->vec3f {
@@ -89,3 +95,19 @@ fn softlight(base:vec3f,s:f32)->vec3f {
     return clamp(select(sqrt(b)*(2.*blend-1.)+2.*b*(1.-blend),2.*b*blend+b*b*(1.-2.*blend),blend<0.5),vec3f(0.),vec3f(1.));
 }
 fn byte_color(v:vec3f)->vec3f {return round(clamp(v,vec3f(0.),vec3f(1.))*255.);}
+
+// ROI1: header (magic, owner count, extent), five words per owner, background, ROI bytes.
+fn sparse_byte(at:vec2u,ch:u32)->f32 {
+    let owner=ch/17u;
+    let count=semantic_bytes[1u];
+    if owner>=count {return 0.;}
+    var index=16u+count*20u+at.y*semantic_bytes[2u]+at.x;
+    if ch!=11u {
+        let d=4u+owner*5u;
+        let lo=vec2u(semantic_bytes[d],semantic_bytes[d+1u]);
+        let hi=vec2u(semantic_bytes[d+2u],semantic_bytes[d+3u]);
+        if any(at<lo) || any(at>=hi) {return 0.;}
+        index=semantic_bytes[d+4u]+((at.y-lo.y)*(hi.x-lo.x)+at.x-lo.x)*17u+ch%17u;
+    }
+    return f32((semantic_bytes[index/4u]>>((index%4u)*8u))&255u);
+}

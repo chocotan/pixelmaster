@@ -7,13 +7,29 @@ use super::UnificationParams;
 use anyhow::{ensure, Result};
 use pm_render_contract::semantics::BANK_STRIDE;
 use pm_render_contract::MAX_SOURCE_DIMENSION;
-/// Original-source interleaved 4 x 17 semantic bytes, packed little-endian in u32.
+/// Original-source dense or ROI1 semantic data, packed little-endian in u32.
 #[derive(Clone, Copy)]
 pub struct SemanticPackedMask<'a> {
     pub buffer: &'a wgpu::Buffer,
     pub extent: [u32; 2],
     /// Full consumer epoch, including source, analysis, selection and denoise.
     pub key: StatisticsKey,
+}
+impl SemanticPackedMask<'_> {
+    pub(crate) fn validate(&self, device: &wgpu::Device, stats: Option<&PortraitStatistics>) -> Result<()> {
+        let [w,h] = self.extent;
+        ensure!(w>0 && h>0 && w.max(h)<=MAX_SOURCE_DIMENSION,"S3 semantic extent out of range");
+        let bytes = if let Some((stats,(extent,bytes,_))) = stats.and_then(|s|s.semantic_layout.map(|layout|(s,layout))) {
+            ensure!(extent == self.extent && stats.key()==self.key,"S3 stale measured semantic layout");
+            bytes
+        } else {
+            u64::from(w)*u64::from(h)*BANK_STRIDE as u64
+        };
+        ensure!(self.buffer.size()==bytes && bytes<=u64::from(device.limits().max_storage_buffer_binding_size)
+            && bytes<=device.limits().max_buffer_size && self.buffer.usage().contains(wgpu::BufferUsages::STORAGE),
+            "S3 semantic bank extent/byte count/usage/device bounds mismatch");
+        Ok(())
+    }
 }
 #[derive(Clone, Copy)]
 pub struct UnificationInputs<'a> {
@@ -44,23 +60,11 @@ impl UnificationInputs<'_> {
                 bank.key == self.expected_key && bank.key.semantic_revision > 0 && stats.has_semantics,
                 "S3 unification stale semantic/source/analysis/selection/denoise epoch"
             );
-            let [w, h] = bank.extent;
-            ensure!(
-                w > 0 && h > 0 && w.max(h) <= MAX_SOURCE_DIMENSION,
-                "S3 unification semantic extent out of range"
-            );
-            let bytes = u64::from(w) * u64::from(h) * BANK_STRIDE as u64;
-            ensure!(
-                bank.buffer.size() == bytes
-                    && bytes <= u64::from(device.limits().max_storage_buffer_binding_size)
-                    && bytes <= device.limits().max_buffer_size
-                    && bank.buffer.usage().contains(wgpu::BufferUsages::STORAGE),
-                "S3 unification semantic bank extent/byte count/usage/device bounds mismatch"
-            );
+            bank.validate(device, Some(stats))?;
         } else {
             ensure!(
                 p.body <= 0.,
-                "S3 body unification requires the real revisioned 4x17 semantic bank"
+                "S3 body unification requires the real revisioned semantic bank"
             );
         }
         Ok(())

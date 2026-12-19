@@ -11,19 +11,21 @@ pub(super) fn saturation_lut(p: &MakeupParams) -> Option<LutId> {
 pub(super) fn scratch_extent(_width: u32, _height: u32, _p: &MakeupParams, _covered: bool) -> [u32; 2] {
     [1, 1]
 }
-/// Publish ROI count and source-normalized rectangles into the uniform block.
+/// Preserve layer indices when an eye is missing or a face is not selected.
 pub(crate) fn pack_highlight(packed: &mut MakeupUniform, bank: Option<&EyeHighlightBank>) {
     let Some(bank) = bank.filter(|_| packed.eyes[0] > 0.) else {
         return;
     };
     packed.eye_hl[0] = bank.len() as u32;
-    for (slot, rect) in packed.eye_rects.iter_mut().zip(bank.rects()) {
-        *slot = *rect;
+    packed.eye_rects[..bank.len()].copy_from_slice(bank.rects());
+    for (i, &slot) in bank.owners().iter().enumerate() {
+        packed.eye_owners[i / 4][i % 4] = u32::from(slot);
     }
 }
 /// Storage buffer holding the active `200x200` `RGBA8` planes (16 zero bytes when there is none).
 pub(crate) fn highlight_buffer(device: &wgpu::Device, bank: Option<&EyeHighlightBank>) -> wgpu::Buffer {
     const EMPTY: [u8; 16] = [0; 16];
+    let bank = bank.filter(|b| !b.is_empty());
     let bytes = bank.map_or(&EMPTY[..], |b| b.masks());
     debug_assert!(bank.is_none_or(|b| bytes.len() == b.len() * EYE_HIGHLIGHT_MASK_BYTES));
     device.create_buffer_init(&wgpu::util::BufferInitDescriptor {

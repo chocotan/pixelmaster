@@ -111,6 +111,6 @@ fn binding(mask: PackedMask<'_>) -> wgpu::BindingResource<'_> {
     wgpu::BindingResource::Buffer(wgpu::BufferBinding {
         buffer: mask.buffer,
         offset: 0,
-        size: wgpu::BufferSize::new(mask.metadata.packed_byte_len().unwrap()),
+        size: wgpu::BufferSize::new(mask.byte_len.div_ceil(4) * 4),
     })
 }

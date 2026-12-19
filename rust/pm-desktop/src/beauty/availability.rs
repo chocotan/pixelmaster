@@ -113,14 +113,14 @@ impl AvailabilityContext<'_> {
 }
 
 fn is_valid_face_index(v: f32) -> bool {
-    v.is_finite() && v.fract() == 0.0 && (0.0..=3.0).contains(&v)
+    v.is_finite() && v.fract() == 0.0 && (0.0..pm_render_contract::semantics::PERSON_SLOTS as f32).contains(&v)
 }
 
 /// Sanitize `active_face` before rendering or exporting so recipes loaded from history/disk
 /// (even while the beauty panel is closed) can never submit out-of-range (`< -1`, `> 3`, NaN,
 /// fractional) face selections to the GPU backend.
 ///
-/// Valid non-negative integer indices (`0..=3`) are preserved even when absent from
+/// Valid non-negative integer indices (`0..=49`) are preserved even when absent from
 /// `summary.slot_faces`, so the SDK keeps `SlotSelection::Unmapped` isolation (no-op) instead
 /// of widening per-person edits onto all faces.
 pub fn sanitize_active_face(
@@ -136,7 +136,7 @@ pub fn sanitize_active_face(
 }
 
 /// Sanitize malformed `active_face` values in the beauty panel without silently widening
-/// a valid unmapped face index (`0..=3`) back to All (`-1.0`). Switching an unmapped
+/// a valid unmapped face index (`0..=49`) back to All (`-1.0`). Switching an unmapped
 /// selection back to All or another detected person requires explicit user action.
 pub(super) fn sanitize_panel_active_face(
     params: &mut AdjustParams,

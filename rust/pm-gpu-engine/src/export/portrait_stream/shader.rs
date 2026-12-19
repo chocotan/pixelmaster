@@ -245,7 +245,15 @@ fn sparse(base: &str, name: &str, gather: bool, occupancy: bool) -> Result<Strin
         };
         source.push_str(&format!("\n@compute @workgroup_size(8,8) fn gather(@builtin(global_invocation_id) id:vec3u) {{let xy=vec2i(id.xy);let ignored={name}({parameter});{occ}}}\n"));
     } else if name == "semantic" {
-        source.push_str("\nfn stream_bank(channel:u32,xy:vec2i,tap:u32)->f32 {let q=vec2u(xy)-stream.tile.xy;let index=((q.y*stream.tile.z+q.x)*4u+tap)*68u+channel;return f32((semantic_bank[index/4u]>>((index%4u)*8u))&255u);}\n");
+        source.push_str(r#"
+fn stream_bank(channel:u32,xy:vec2i,tap:u32)->f32 {
+    let q=vec2u(xy)-stream.tile.xy;
+    let sem=channel%17u;
+    let lane=(channel/17u)*3u+select(sem-3u,2u,sem==13u);
+    let index=((q.y*stream.tile.z+q.x)*4u+tap)*150u+lane;
+    return f32((semantic_bank[index/4u]>>((index%4u)*8u))&255u);
+}
+"#);
     }
     if occupancy && !gather {
         let range = function_range(&source, "prepare")?;

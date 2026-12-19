@@ -97,16 +97,19 @@ impl PreparedMask {
         }
     }
     pub fn resource_plan(&self, semantics: Option<MaskMetadata>) -> Result<ResourcePlan> {
+        self.resource_plan_with_length(semantics, None)
+    }
+    pub(crate) fn resource_plan_with_length(&self, semantics: Option<MaskMetadata>, actual: Option<u64>) -> Result<ResourcePlan> {
         ensure!(
             !self.request.document.requires_semantics() || semantics.is_some(),
             "semantic custom mask requires AI analysis; load the analysis mask bank first"
         );
         let semantic_bytes = if let Some(m) = semantics {
             ensure!(
-                m.channels == 68,
-                "semantic masks require exactly 68 channels"
+                m.is_semantic(),
+                "semantic masks require an owner bank"
             );
-            m.packed_byte_len()?
+            if m.channels == 69 { actual.ok_or_else(|| anyhow::anyhow!("missing sparse payload length"))?.div_ceil(4)*4 } else { m.packed_byte_len()? }
         } else {
             4
         };

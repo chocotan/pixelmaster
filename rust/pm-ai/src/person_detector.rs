@@ -6,7 +6,7 @@ use ort::{session::Session, value::TensorRef};
 use serde::Serialize;
 
 pub const MODEL_FILENAME: &str = "person_detector_dfine_s_obj2coco_fp16_folded.onnx";
-pub const MAX_DETECTIONS: usize = 24;
+pub const MAX_DETECTIONS: usize = pm_render_contract::semantics::PERSON_SLOTS;
 pub const REMOVAL_THRESHOLD: f32 = 0.20;
 const SIZE: usize = 640;
 const QUERIES: usize = 300;

@@ -331,7 +331,7 @@ pub fn analysis_resident_bytes(a: &pm_ai::analyzer::PhotoAnalysis) -> u64 {
     for patch in &a.retouch_patches {
         bytes += patch.rgba.capacity();
     }
-    for preview in a.person_previews.iter().flatten() {
+    for preview in a.previews().flatten() {
         bytes += preview.capacity();
     }
     for flows in [&a.face_flows, &a.face_smooth_flows, &a.body_slim_flows] {

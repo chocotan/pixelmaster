@@ -153,17 +153,24 @@ fn dump_one(
     };
     let analysis_ms = started.elapsed().as_millis();
     std::fs::create_dir_all(out)?;
-    if let Some(bank) = analysis.local_tone_bank.as_ref() {
+    if let Some(bank) = analysis.bank() {
+        let width = analysis.proxy_width as usize;
         for (semantic, name) in PLANES {
-            let plane: Vec<u8> = bank
-                .chunks_exact(pm_ai::body_parser::LOCAL_TONE_CHANNELS)
-                .map(|pixel| {
-                    (0..pm_ai::body_parser::LOCAL_TONE_PERSON_SLOTS)
-                        .map(|slot| pixel[slot * pm_ai::body_parser::LOCAL_TONE_SEMANTICS + semantic])
-                        .max()
-                        .unwrap_or(0)
-                })
-                .collect();
+            let mut plane = vec![0u8; width * analysis.proxy_height as usize];
+            if semantic == pm_ai::body_parser::LocalToneSemantic::Background as usize {
+                for (pixel, dst) in plane.iter_mut().enumerate() {
+                    *dst = bank.background(pixel);
+                }
+            } else {
+                for slot in 0..bank.slots() {
+                    let [x0, y0, x1, y1] = bank.rect(slot);
+                    for y in y0..y1 {
+                        for pixel in y * width + x0..y * width + x1 {
+                            plane[pixel] = plane[pixel].max(bank.slot(pixel, slot)[semantic]);
+                        }
+                    }
+                }
+            }
             image::save_buffer(
                 out.join(format!("{name}.png")),
                 &plane,
@@ -239,7 +246,7 @@ fn dump_one(
         serde_json::to_vec_pretty(&serde_json::json!({
             "source_width": analysis.source_width, "source_height": analysis.source_height,
             "proxy_width": analysis.proxy_width, "proxy_height": analysis.proxy_height,
-            "slot_faces": analysis.slot_faces, "faces": faces, "fields": fields,
+            "slot_faces": analysis.slot_faces().as_slice(), "faces": faces, "fields": fields,
             "analysis_ms": analysis_ms,
         }))?,
     )?;

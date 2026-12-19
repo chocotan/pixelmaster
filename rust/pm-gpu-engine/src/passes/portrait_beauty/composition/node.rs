@@ -8,7 +8,7 @@ pub fn sidecar_hash(key:CorrectionKey,statistics_key:StatisticsKey,precision:Sou
     sidecar_hash_with_canvas(key,statistics_key,precision,arithmetic,key.canvas)
 }
 pub fn sidecar_hash_with_canvas(key:CorrectionKey,statistics_key:StatisticsKey,precision:SourcePrecision,arithmetic:NativeArithmetic,canvas:[u32;2])->u64 {
-    fingerprint(&(key.source_id,key.source_revision,key.mask_revision,key.geometry_revision,key.repair_revision,key.canvas,statistics_key,precision,arithmetic,canvas,b"s3-hlf-prepared-rgb8-v5"))
+    fingerprint(&(key.source_id,key.source_revision,key.mask_revision,key.geometry_revision,key.repair_revision,key.canvas,statistics_key,precision,arithmetic,canvas,b"s3-hlf-prepared-rgb8-v6"))
 }
 pub fn sidecar_hash_with_hlf(key:CorrectionKey,statistics_key:StatisticsKey,precision:SourcePrecision,arithmetic:NativeArithmetic,canvas:[u32;2],face_hlf:&super::super::hlf_math::FaceHlfPlan)->u64 {
     let base = sidecar_hash_with_canvas(key,statistics_key,precision,arithmetic,canvas);
@@ -30,7 +30,7 @@ impl<'a> CompositionNode<'a> {
         Ok(Self {pass,plan,inputs,allocation})
     }
     /// Encode against graph-owned reference attachments without transferring their ownership.
-    pub fn encode_cached(&self,device:&wgpu::Device,encoder:&mut wgpu::CommandEncoder,input:&wgpu::Texture,output:&wgpu::Texture,references:&[wgpu::Texture;8],ready:bool)->Result<super::super::BeautyDispatch> {
+    pub fn encode_cached(&self,device:&wgpu::Device,encoder:&mut wgpu::CommandEncoder,input:&wgpu::Texture,output:&wgpu::Texture,references:&[wgpu::Texture;8],ready:bool)->Result<super::super::BeautyDispatch<u32>> {
         self.pass.encode_cached(device,encoder,input,output,self.plan,&self.inputs,self.allocation,Some(references),ready)
     }
     pub fn plan(&self)->&CompositionPlan {self.plan}

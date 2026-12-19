@@ -16,8 +16,8 @@
 
 use pm_ai::analyzer::PhotoAnalysis;
 use pm_render_contract::semantics::{
-    FaceHlfRegion, HlfRegionKind, LocalToneSemantic, BANK_STRIDE, FACE_MASK_CHANNELS,
-    HLF_NO_FACE_AREA_PCT, PERSON_SLOTS, SEMANTICS_PER_SLOT,
+    Bank, FaceHlfRegion, HlfRegionKind, LocalToneSemantic, FACE_MASK_CHANNELS,
+    HLF_NO_FACE_AREA_PCT,
 };
 
 use super::{hlf::build_face_hlf_data, semantic_bank};
@@ -48,7 +48,8 @@ pub(crate) struct HlfAtlas {
 
 /// Build the Face+Body atlas. `None` only when the analysis has no semantic bank (legacy fallback).
 pub(crate) fn build_hlf_atlas(analysis: &PhotoAnalysis, active_face: f32) -> Option<HlfAtlas> {
-    let (fw, fh, face_rgba, mut regions) = build_face_hlf_data(analysis, active_face)?;
+    let bank = semantic_bank(analysis)?;
+    let (fw, fh, face_rgba, mut regions) = build_face_hlf_data(analysis, bank, active_face)?;
     let (pw, ph) = (analysis.proxy_width as usize, analysis.proxy_height as usize);
     let plane_bytes = pw * ph * FACE_MASK_CHANNELS;
     let mut rgba = Vec::with_capacity(plane_bytes * 2);
@@ -57,7 +58,7 @@ pub(crate) fn build_hlf_atlas(analysis: &PhotoAnalysis, active_face: f32) -> Opt
     } else {
         rgba.extend(std::iter::repeat([0u8, 255, 0, 0]).take(pw * ph).flatten());
     }
-    let (body_plane, body_regions) = build_body_plane(analysis, active_face)?;
+    let (body_plane, body_regions) = build_body_plane(analysis, bank, active_face)?;
     rgba.extend_from_slice(&body_plane);
     regions.extend(body_regions);
     Some(HlfAtlas {
@@ -73,33 +74,12 @@ struct Person {
     face: Option<usize>,
 }
 
-fn selected_people(analysis: &PhotoAnalysis, active_face: f32) -> Vec<Person> {
-    let faces = analysis.context.faces.len();
-    let mut people: Vec<Person> = analysis
-        .slot_faces
-        .iter()
-        .enumerate()
-        .filter(|&(_, &fi)| {
-            fi >= 0
-                && (fi as usize) < faces
-                && (active_face < 0.0 || fi == active_face as i32)
-        })
-        .map(|(slot, &fi)| Person { slot, face: Some(fi as usize) })
-        .collect();
-    people.truncate(PERSON_SLOTS);
-    // No face anywhere (headless body close-up): one merged person, `detailScale = 1.0`.
-    if people.is_empty() && faces == 0 && active_face < 0.0 {
-        people.push(Person { slot: usize::MAX, face: None });
-    }
-    people
-}
-
 /// Returns the proxy-sized Body plane (`R` mask, `G` state318, `B` owner) and its regions.
 fn build_body_plane(
     analysis: &PhotoAnalysis,
+    bank: Bank<'_>,
     active_face: f32,
 ) -> Option<(Vec<u8>, Vec<FaceHlfRegion>)> {
-    let bank = semantic_bank(analysis)?;
     let (pw, ph) = (analysis.proxy_width as usize, analysis.proxy_height as usize);
     let (sw, sh) = (analysis.source_width as f32, analysis.source_height as f32);
     if pw == 0 || ph == 0 || sw <= 0.0 || sh <= 0.0 {
@@ -108,25 +88,28 @@ fn build_body_plane(
     // Body `state318` defaults to 0 outside segmented body skin so low-frequency smoothing retreats at edges.
     let mut plane = vec![0u8; pw * ph * FACE_MASK_CHANNELS];
     let mut regions = Vec::new();
-    let people = selected_people(analysis, active_face);
-    if people.is_empty() {
-        return Some((plane, regions));
-    }
+    let slot_faces = analysis.slot_faces();
     let kernel = Kernel::for_proxy(pw, ph);
-    let face_exclusion = union_face_exclusion(bank, pw * ph);
+    let face_exclusion = super::union_mask(bank, pw, ph, &[LocalToneSemantic::FaceSkin, LocalToneSemantic::AllFace]);
     let min_active = 32usize.min((pw * ph / 64).max(1));
-
-    for person in &people {
-        if regions.len() >= PERSON_SLOTS {
-            break;
+    for slot in 0..bank.slots() {
+        let face = usize::try_from(slot_faces[slot]).ok().filter(|&i| i < analysis.context.faces.len());
+        if active_face >= 0.0 && face != Some(active_face as usize) {
+            continue;
         }
-        let raw = person_raw_mask(bank, &face_exclusion, person.slot, pw * ph);
-        let Some(bounds) = gate_bounds(&raw, pw, ph, ROI_GATE) else {
+        let person = Person { slot, face };
+        let source = Crop::new(bank.rect(slot));
+        if source.w == 0 || source.h == 0 {
+            continue;
+        }
+        let raw = person_raw_mask(bank, &face_exclusion, slot, pw);
+        let Some([l, t, r, b]) = gate_bounds(&raw, source.w, source.h, ROI_GATE) else {
             continue;
         };
+        let bounds = [l + source.x0, t + source.y0, r + source.x0, b + source.y0];
         let roi = expand_roi(bounds, kernel.margin, pw, ph);
         let crop = Crop::new(roi);
-        let skin: Vec<u8> = crop.gather(&raw, pw);
+        let skin = crop.gather(&raw, &source);
         let clean: Vec<u8> = skin.iter().map(|&v| if v >= NOISE_GATE { v } else { 0 }).collect();
         if clean.iter().filter(|&&v| v > 0).count() < min_active {
             continue;
@@ -140,7 +123,7 @@ fn build_body_plane(
         );
         // Feather inward only: the soft mask never reaches past the segmented skin (zero leak).
         let mut mask: Vec<u8> = feathered.iter().zip(&clean).map(|(&f, &c)| f.min(c)).collect();
-        let collar = collar_band(analysis, person, &crop, pw, ph);
+        let collar = collar_band(analysis, &person, &crop, pw, ph);
         for (m, &cb) in mask.iter_mut().zip(&collar) {
             if cb > 0 {
                 *m = (f32::from(*m) * (1.0 - f32::from(cb) * COLLAR_WEIGHT / 255.0)) as u8;
@@ -200,42 +183,18 @@ impl Kernel {
     }
 }
 
-/// Union over all persons of `max(FaceSkin, AllFace)`: no person's body mask may enter any face.
-fn union_face_exclusion(bank: &[u8], pixels: usize) -> Vec<u8> {
-    let mut out = vec![0u8; pixels];
-    for (px, pixel) in out.iter_mut().zip(bank.chunks_exact(BANK_STRIDE)) {
-        for slot in 0..PERSON_SLOTS {
-            let base = slot * SEMANTICS_PER_SLOT;
-            *px = (*px)
-                .max(pixel[base + LocalToneSemantic::FaceSkin.as_usize()])
-                .max(pixel[base + LocalToneSemantic::AllFace.as_usize()]);
-        }
-    }
-    out
-}
-
-/// `max(Body, Neck) * (1 - face) * (1 - Hair) * (1 - Clothes)`; `slot == usize::MAX` merges all slots.
-fn person_raw_mask(bank: &[u8], face_exclusion: &[u8], slot: usize, pixels: usize) -> Vec<u8> {
-    let slots: Vec<usize> = if slot == usize::MAX { (0..PERSON_SLOTS).collect() } else { vec![slot] };
+/// `max(Body, Neck) * (1 - face) * (1 - Hair) * (1 - Clothes)` within this owner ROI.
+fn person_raw_mask(bank: Bank<'_>, face_exclusion: &[u8], slot: usize, w: usize) -> Vec<u8> {
     let inv = 1.0 / 255.0;
-    let mut out = vec![0u8; pixels];
-    for ((px, pixel), &excl) in out.iter_mut().zip(bank.chunks_exact(BANK_STRIDE)).zip(face_exclusion) {
-        let mut best = 0.0f32;
-        for &s in &slots {
-            let base = s * SEMANTICS_PER_SLOT;
-            let skin = pixel[base + LocalToneSemantic::BodySkin.as_usize()]
-                .max(pixel[base + LocalToneSemantic::NeckSkin.as_usize()]);
-            if skin == 0 {
-                continue;
-            }
-            let keep = (1.0 - f32::from(excl) * inv)
-                * (1.0 - f32::from(pixel[base + LocalToneSemantic::Hair.as_usize()]) * inv)
-                * (1.0 - f32::from(pixel[base + LocalToneSemantic::Clothes.as_usize()]) * inv);
-            best = best.max(f32::from(skin) * keep);
-        }
-        *px = best.round().clamp(0.0, 255.0) as u8;
-    }
-    out
+    super::slot_pixels(bank, w, slot).map(|i| {
+        let pixel = bank.slot(i, slot);
+        let skin = pixel[LocalToneSemantic::BodySkin.as_usize()]
+            .max(pixel[LocalToneSemantic::NeckSkin.as_usize()]);
+        let keep = (1.0 - f32::from(face_exclusion[i]) * inv)
+            * (1.0 - f32::from(pixel[LocalToneSemantic::Hair.as_usize()]) * inv)
+            * (1.0 - f32::from(pixel[LocalToneSemantic::Clothes.as_usize()]) * inv);
+        (f32::from(skin) * keep).round().clamp(0.0, 255.0) as u8
+    }).collect()
 }
 
 fn gate_bounds(mask: &[u8], w: usize, h: usize, gate: u8) -> Option<[usize; 4]> {
@@ -279,11 +238,14 @@ impl Crop {
     fn new(roi: [usize; 4]) -> Self {
         Self { x0: roi[0], y0: roi[1], w: roi[2] - roi[0], h: roi[3] - roi[1] }
     }
-    fn gather(&self, full: &[u8], stride: usize) -> Vec<u8> {
-        let mut out = Vec::with_capacity(self.w * self.h);
-        for y in 0..self.h {
-            let row = (self.y0 + y) * stride + self.x0;
-            out.extend_from_slice(&full[row..row + self.w]);
+    fn gather(&self, raw: &[u8], source: &Crop) -> Vec<u8> {
+        let mut out = vec![0; self.w * self.h];
+        let left = self.x0.max(source.x0);
+        let width = (self.x0 + self.w).min(source.x0 + source.w).saturating_sub(left);
+        for y in self.y0.max(source.y0)..(self.y0 + self.h).min(source.y0 + source.h) {
+            let src = (y - source.y0) * source.w + (left - source.x0);
+            let dst = (y - self.y0) * self.w + (left - self.x0);
+            out[dst..dst + width].copy_from_slice(&raw[src..src + width]);
         }
         out
     }
@@ -353,14 +315,8 @@ fn collar_arc(analysis: &PhotoAnalysis, person: &Person, pw: usize, ph: usize) -
     };
     let face = person.face.map(|fi| &analysis.context.faces[fi]);
     let poses = &analysis.context.poses;
-    let pose = person.face.and_then(|fi| {
-        poses
-            .iter()
-            .find(|p| p.face_index == Some(fi))
-            .or_else(|| {
-                face.and_then(|f| f.person_id)
-                    .and_then(|pid| poses.iter().find(|p| p.person_id == pid))
-            })
+    let pose = poses.iter().enumerate().find_map(|(i, pose)| {
+        (analysis.owner_for_pose(i) == Some(person.slot)).then_some(pose)
     });
     let mut shoulders = pose.and_then(|p| {
         let [l, r] = SHOULDERS.map(|i| p.keypoints[i]);

@@ -1,9 +1,7 @@
 use std::sync::Arc;
 
 use anyhow::{Context as _, Result};
-use pm_ai::body_parser::{
-    LocalToneSemantic, LOCAL_TONE_CHANNELS, LOCAL_TONE_PERSON_SLOTS, LOCAL_TONE_SEMANTICS,
-};
+use pm_ai::body_parser::LocalToneSemantic;
 use rayon::prelude::*;
 
 use super::semantic_sample::FACIAL_FEATURE_PROTECTION;
@@ -102,47 +100,38 @@ impl Context {
             return Ok([None, None]);
         }
         let a = &self.analysis;
-        let bank = a.local_tone_bank.as_deref().context("missing semantic bank")?;
         let pw = a.proxy_width as usize;
         let ph = a.proxy_height as usize;
-        let selected_slot = if active_face >= 0.0 {
-            a.slot_faces
-                .iter()
-                .position(|face| *face == active_face as i32)
-        } else {
-            None
-        };
         let mut proxy_all = if need_all_skin { vec![0.0f32; pw * ph] } else { Vec::new() };
         let mut proxy_face = if need_face_skin { vec![0.0f32; pw * ph] } else { Vec::new() };
-        for i in 0..pw * ph {
-            let base = i * LOCAL_TONE_CHANNELS;
-            let mut all_skin = 0u8;
-            let mut face_skin = 0u8;
-            let mut prot = 0u8;
-            for slot in 0..LOCAL_TONE_PERSON_SLOTS {
-                if active_face >= 0.0 && selected_slot != Some(slot) {
-                    continue;
-                }
-                let sbase = base + slot * LOCAL_TONE_SEMANTICS;
-                let fs = bank[sbase + LocalToneSemantic::FaceSkin as usize]
-                    .max(bank[sbase + LocalToneSemantic::NeckSkin as usize]);
-                face_skin = face_skin.max(fs);
-                if need_all_skin {
-                    all_skin = all_skin
-                        .max(fs)
-                        .max(bank[sbase + LocalToneSemantic::AllSkin as usize])
-                        .max(bank[sbase + LocalToneSemantic::BodySkin as usize]);
-                }
-                for semantic in FACIAL_FEATURE_PROTECTION {
-                    prot = prot.max(bank[sbase + semantic as usize]);
+        let mut protection = vec![0u8; pw * ph];
+        for slot in 0..self.slot_count() {
+            if active_face >= 0.0 && self.slot_faces[slot] != active_face as i32 {
+                continue;
+            }
+            let [l, t, r, b] = self.slots[slot].rect;
+            for y in t..b {
+                for i in y * pw + l..y * pw + r {
+                    let pixel = self.slot_pixel(i, slot);
+                    let fs = pixel[LocalToneSemantic::FaceSkin as usize]
+                        .max(pixel[LocalToneSemantic::NeckSkin as usize]);
+                    if need_face_skin {
+                        proxy_face[i] = proxy_face[i].max(fs as f32);
+                    }
+                    if need_all_skin {
+                        let all = fs.max(pixel[LocalToneSemantic::AllSkin as usize])
+                            .max(pixel[LocalToneSemantic::BodySkin as usize]);
+                        proxy_all[i] = proxy_all[i].max(all as f32);
+                    }
+                    for semantic in FACIAL_FEATURE_PROTECTION {
+                        protection[i] = protection[i].max(pixel[semantic as usize]);
+                    }
                 }
             }
-            let keep = 1.0 - (prot as f32 / 255.0);
-            if need_all_skin {
-                proxy_all[i] = (all_skin as f32 / 255.0) * keep;
-            }
-            if need_face_skin {
-                proxy_face[i] = (face_skin as f32 / 255.0) * keep;
+        }
+        for proxy in [&mut proxy_all, &mut proxy_face] {
+            for (value, &prot) in proxy.iter_mut().zip(&protection) {
+                *value = (*value / 255.0) * (1.0 - prot as f32 / 255.0);
             }
         }
         let n = w as usize * h as usize;

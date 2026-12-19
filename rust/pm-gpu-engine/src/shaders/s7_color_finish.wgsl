@@ -100,8 +100,10 @@ fn display_hsl(v: vec3f, record:u32, local:bool) -> vec3f {
 fn global_hsl(v:vec3f)->vec3f {return display_hsl(v,0u,false);}
 fn local_mask_value(point:vec2i,channel:u32,custom:bool)->f32 {
     var bank=lp.ai;if custom{bank=lp.custom;}
-    if bank.w==0u || channel>=bank.z{return 0.;}
+    if bank.w==0u{return 0.;}
     let xy=vec2u(clamp(point,vec2i(0),vec2i(bank.xy)-1));
+    if !custom && bank.z==69u {return sparse_byte(xy,channel)/255.;}
+    if channel>=bank.z {return 0.;}
     let index=(xy.y*bank.x+xy.x)*bank.z+channel;
     var word=0u;if custom{word=local_custom[index/4u];}else{word=local_ai[index/4u];}
     return f32((word>>((index%4u)*8u))&255u)/255.;
@@ -127,7 +129,7 @@ fn local_apply(base:vec3f,xy:vec2i)->vec3f {
         if local_data[offset+3u]==0u {continue;}
         let mask=local_data[offset];let semantic=local_data[offset+1u];let record=local_data[offset+2u];
         var coverage=0.;
-        if mask==1u {for(var person=0u;person<4u;person++){coverage=max(coverage,local_mask(uv,person*17u+semantic,false));}}
+        if mask==1u {var count=4u;if lp.ai.z==69u {count=local_ai[1u];}for(var person=0u;person<count;person++){coverage=max(coverage,local_mask(uv,person*17u+semantic,false));}}
         else if mask==2u && semantic==0u{coverage=local_mask(uv,11u,false);}
         else if mask>=3u && mask<=6u{coverage=local_mask(uv,(mask-3u)*17u+semantic,false);}
         else if mask>=7u && mask<=14u && semantic==0u{coverage=local_mask(uv,mask-7u,true);}
@@ -345,4 +347,20 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
     let noise=grain(vec2f(id.xy)+p.canvas.zw+0.5,dot(color,vec3f(0.2126,0.7152,0.0722)));
     color=clamp(clean(color+noise),vec3f(0.),vec3f(1.));
     write_finish(xy,color);
+}
+
+// ROI1: header (magic, owner count, extent), five words per owner, background, ROI bytes.
+fn sparse_byte(at:vec2u,ch:u32)->f32 {
+    let owner=ch/17u;
+    let count=local_ai[1u];
+    if owner>=count {return 0.;}
+    var index=16u+count*20u+at.y*local_ai[2u]+at.x;
+    if ch!=11u {
+        let d=4u+owner*5u;
+        let lo=vec2u(local_ai[d],local_ai[d+1u]);
+        let hi=vec2u(local_ai[d+2u],local_ai[d+3u]);
+        if any(at<lo) || any(at>=hi) {return 0.;}
+        index=local_ai[d+4u]+((at.y-lo.y)*(hi.x-lo.x)+at.x-lo.x)*17u+ch%17u;
+    }
+    return f32((local_ai[index/4u]>>((index%4u)*8u))&255u);
 }

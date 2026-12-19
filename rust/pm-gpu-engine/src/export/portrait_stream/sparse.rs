@@ -95,7 +95,7 @@ pub(super) fn sidecars(
                 reader.descriptor() == *descriptor,
                 "semantic identity changed"
             );
-            reader.read_window(w, d)?;
+            reader.read_taps(w, d)?;
             reader.verify()?;
             ensure!(
                 reader.descriptor() == *descriptor,
@@ -108,7 +108,7 @@ pub(super) fn sidecars(
             descriptor.extent,
             4,
             0,
-            68,
+            super::input::TAP_BYTES,
             edge,
             &mut read,
             check,

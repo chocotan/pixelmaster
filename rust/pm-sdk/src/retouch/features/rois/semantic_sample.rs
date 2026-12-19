@@ -1,7 +1,6 @@
 use pm_render_contract::math::bilinear_mix_f32;
 use pm_render_contract::semantics::{
-    LocalToneSemantic, BANK_STRIDE, HAIR_HALO_GATE_EXCLUSION, HAIR_PERSON_HALO_GATE_EXCLUSION,
-    PERSON_SLOTS, SEMANTICS_PER_SLOT,
+    LocalToneSemantic, HAIR_HALO_GATE_EXCLUSION, HAIR_PERSON_HALO_GATE_EXCLUSION,
 };
 pub(super) use pm_render_contract::semantics::FACE_PROTECTION as FACIAL_FEATURE_PROTECTION;
 
@@ -50,32 +49,11 @@ impl Context {
 
     // x/y are output pixel indices in the full canvas, including region origin.
     pub(crate) fn mask(&self, x: f64, y: f64, slot: usize, semantic: usize) -> f32 {
-        let a = &self.analysis;
-        let xy = self.output_to_warped_source(x, y);
-        let mx = xy[0] * a.proxy_width as f64 / a.source_width as f64 - 0.5;
-        let my = xy[1] * a.proxy_height as f64 / a.source_height as f64 - 0.5;
-        let bank = a.local_tone_bank.as_deref().unwrap();
-        let w = a.proxy_width as usize;
-        bilinear(mx, my, w, a.proxy_height as usize, |px, py| {
-            bank[(py * w + px) * BANK_STRIDE + slot * SEMANTICS_PER_SLOT + semantic] as f32 / 255.0
-        })
+        self.semantic_point(x, y).mask(slot, semantic)
     }
 
     pub(in crate::retouch::features) fn protection(&self, x: f64, y: f64, slot: usize) -> f32 {
-        let a = &self.analysis;
-        let xy = self.output_to_warped_source(x, y);
-        let mx = xy[0] * a.proxy_width as f64 / a.source_width as f64 - 0.5;
-        let my = xy[1] * a.proxy_height as f64 / a.source_height as f64 - 0.5;
-        let bank = a.local_tone_bank.as_deref().unwrap();
-        let w = a.proxy_width as usize;
-        bilinear(mx, my, w, a.proxy_height as usize, |px, py| {
-            let base = (py * w + px) * BANK_STRIDE + slot * SEMANTICS_PER_SLOT;
-            let mut p = 0u8;
-            for semantic in FACIAL_FEATURE_PROTECTION {
-                p = p.max(bank[base + semantic.as_usize()]);
-            }
-            p as f32 / 255.0
-        })
+        self.semantic_point(x, y).protection(slot)
     }
 
     pub(crate) fn makeup_protection(&self, x: f64, y: f64) -> f32 {
@@ -98,11 +76,7 @@ impl Context {
     }
 
     fn other_person_mask(&self, x: f64, y: f64, exclude_slot: usize) -> f32 {
-        (0..PERSON_SLOTS)
-            .filter(|&s| s != exclude_slot)
-            .fold(0.0f32, |acc, s| {
-                acc.max(self.mask(x, y, s, LocalToneSemantic::WholePerson.as_usize()))
-            })
+        self.semantic_point(x, y).others(exclude_slot)
     }
 
     pub(in crate::retouch::features) fn allowed(&self, x: f64, y: f64, roi: Roi) -> f32 {
@@ -165,7 +139,7 @@ impl Context {
                 // Strictly gate eyelid-tape removal (`Sypt`) to the bilateral upper-eyelid arc
                 // above `regions.eye_l` / `regions.eye_r`, excluding sclera/iris/eyes/brows so
                 // mouth, beard, nose, and cheeks are guaranteed 0.0000 leakage.
-                let face_id = self.analysis.slot_faces.get(roi.slot).copied().unwrap_or(-1);
+                let face_id = self.slot_faces[roi.slot];
                 let Some(regions) = usize::try_from(face_id)
                     .ok()
                     .and_then(|id| self.analysis.context.faces.get(id))
@@ -243,19 +217,24 @@ impl SemanticPoint<'_> {
     }
 
     pub(in crate::retouch::features) fn mask(&self, slot: usize, semantic: usize) -> f32 {
-        let bank = self.context.analysis.local_tone_bank.as_deref().unwrap();
-        self.interpolate(|p| {
-            bank[p * BANK_STRIDE + slot * SEMANTICS_PER_SLOT + semantic] as f32 / 255.0
-        })
+        if semantic == LocalToneSemantic::Background.as_usize() && !self.context.background.is_empty() {
+            return self.interpolate(|p| self.context.background[p] as f32 / 255.0);
+        }
+        self.interpolate(|p| self.context.slot_pixel(p, slot)[semantic] as f32 / 255.0)
+    }
+
+    pub(in crate::retouch::features) fn others(&self, exclude_slot: usize) -> f32 {
+        (0..self.context.slot_count()).filter(|&s| s != exclude_slot)
+            .map(|s| self.mask(s, LocalToneSemantic::WholePerson.as_usize()))
+            .fold(0.0, f32::max)
     }
 
     pub(in crate::retouch::features) fn protection(&self, slot: usize) -> f32 {
-        let bank = self.context.analysis.local_tone_bank.as_deref().unwrap();
         self.interpolate(|p| {
-            let base = p * BANK_STRIDE + slot * SEMANTICS_PER_SLOT;
+            let pixel = self.context.slot_pixel(p, slot);
             FACIAL_FEATURE_PROTECTION
                 .into_iter()
-                .map(|semantic| bank[base + semantic.as_usize()])
+                .map(|semantic| pixel[semantic.as_usize()])
                 .max()
                 .unwrap() as f32
                 / 255.0

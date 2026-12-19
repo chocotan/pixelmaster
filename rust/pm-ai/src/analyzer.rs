@@ -34,9 +34,12 @@ use crate::{
     AIContext, Face,
 };
 
+use pm_render_contract::semantics::{Bank as SemanticBank, PERSON_SLOTS, DENSE_SLOTS};
+type Slots = [i32; PERSON_SLOTS];
+type Previews = [Option<Vec<u8>>; PERSON_SLOTS];
 const ANALYSIS_MAX_EDGE: u32 = 2048;
 pub const MODEL_REVISION: &str =
-    "scrfd_2.5g+lm106+lm194-ext52-v1+dfine-s-obj2coco+rtmpose-m-body7-simcc+body-parsing-v5-base-retouch-mask-v1+segnext22-protected+eye-white-iris-v1+face-slim-flow-v1+face-smooth-flow-v1+body-slim-flow-v1+body-shaping-v1-three-conditions+scoped-feedback-bilinear-rgb8-v1+body-shaping-local-v1+body-condition-v1+no-face-sdk-profile0+scrfd-grid0-area-prominence+lm106-bbox-rgb+lm106-topology+face-slot-fallback+garment-roi-v6+foreground-rescue+fine-roi-v1+pipeline-v58";
+    "scrfd_2.5g+lm106+lm194-ext52-v1+dfine-s-obj2coco+rtmpose-m-body7-simcc+body-parsing-v5-base-retouch-mask-v1+segnext22-protected+eye-white-iris-v1+face-slim-flow-v1+face-smooth-flow-v1+body-slim-flow-v1+body-shaping-v1-three-conditions+scoped-feedback-bilinear-rgb8-v1+body-shaping-local-v1+body-condition-v1+no-face-sdk-profile0+scrfd-grid0-area-prominence+lm106-bbox-rgb+lm106-topology+face-slot-fallback+garment-roi-v6+foreground-rescue+fine-roi-v1+owners50-roi1+pipeline-v59";
 
 /// Analysis material scope: base person/face/clothes parsing vs full body-shaping materials.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Default)]
@@ -76,7 +79,7 @@ pub struct PhotoAnalysis {
     pub person_count: u32,
     /// Proxy-sized interleaved RGBA face semantics.
     pub face_mask_rgba: Option<Vec<u8>>,
-    /// Proxy-sized interleaved person-major bank: 4 people x 17 semantics.
+    /// Validated through `bank()`: dense page or per-owner ROI directory.
     pub local_tone_bank: Option<Vec<u8>>,
     /// Proxy-space fine masks indexed by the same owner slots as `local_tone_bank`.
     pub fine_masks: body_parser::FineMaskSlots,
@@ -85,10 +88,9 @@ pub struct PhotoAnalysis {
     pub hat_mask: Option<Vec<u8>>,
     /// Cached source-relative ModelScope repair patches.
     pub retouch_patches: Vec<RetouchPatch>,
-    /// Person slot -> face index, -1 when the slot is unused.
-    pub slot_faces: [i32; 4],
-    /// 64px JPEG face crops for person slots 0..3.
-    pub person_previews: [Option<Vec<u8>>; 4],
+    /// Compatibility first page. Use slot_faces() and previews() for all owners.
+    pub slot_faces: [i32; DENSE_SLOTS],
+    pub person_previews: [Option<Vec<u8>>; DENSE_SLOTS],
     /// Cached per-face neural dense optical flow fields (`len() == context.faces.len()` or empty).
     pub face_flows: Vec<Option<FaceFlowField>>,
     /// Cached per-face neural contour smoothing optical flow fields (`len() == context.faces.len()` or empty).
@@ -97,6 +99,36 @@ pub struct PhotoAnalysis {
     pub body_slim_flows: Vec<Option<FaceFlowField>>,
     /// Owned per-pose 0/1/2 raw fields, optional ordinary route and independent local masks.
     pub body_shaping_materials: Vec<BodyShapingPersonMaterial>,
+}
+
+impl PhotoAnalysis {
+    pub fn bank(&self) -> Option<SemanticBank<'_>> {
+        SemanticBank::new(self.local_tone_bank.as_deref()?, self.proxy_width as usize, self.proxy_height as usize)
+    }
+    pub fn slot_faces(&self) -> Slots {
+        let mut out = [-1; PERSON_SLOTS];
+        out[..DENSE_SLOTS].copy_from_slice(&self.slot_faces);
+        out[DENSE_SLOTS..].copy_from_slice(&self.fine_masks.extra_faces);
+        out
+    }
+    pub fn assign_face_slots(&mut self) -> Result<()> {
+        anyhow::ensure!(self.context.faces.len() <= PERSON_SLOTS, "too many face owners");
+        for (i, slot) in self.slot_faces.iter_mut().chain(&mut self.fine_masks.extra_faces).enumerate() {
+            *slot = if i < self.context.faces.len() { i as i32 } else { -1 };
+        }
+        Ok(())
+    }
+    pub fn previews(&self) -> impl Iterator<Item=&Option<Vec<u8>>> {
+        self.person_previews.iter().chain(&self.fine_masks.extra_previews)
+    }
+    pub fn owner_for_pose(&self, index: usize) -> Option<usize> {
+        let pose = self.context.poses.get(index)?;
+        if let Some(face) = pose.face_index {
+            return self.slot_faces().iter().position(|&id| id == face as i32);
+        }
+        let slot = self.context.faces.len() + self.context.poses[..index].iter().filter(|p| p.face_index.is_none()).count();
+        (slot < PERSON_SLOTS).then_some(slot)
+    }
 }
 
 /// The borrowed source cannot change between Base and Full, even if their providers differ.
@@ -249,12 +281,16 @@ impl NativePhotoAnalyzer {
         proxy: &image::RgbImage,
         faces: &[Face],
         local_tone_bank: Option<&[u8]>,
-        slot_faces: [i32; 4],
+        slot_faces: Slots,
     ) -> Result<Vec<Option<FaceFlowField>>> {
-        let pixels = proxy.width() as usize * proxy.height() as usize;
+        let bank = local_tone_bank.and_then(|b| SemanticBank::new(b, proxy.width() as usize, proxy.height() as usize));
         Ok(with_model!(self, FaceSmoothFlow, |model| {
             faces.iter().enumerate().map(|(i, face)| {
-                let mask = local_tone_bank.map(|bank| extract_face_skin_plane(bank, pixels, slot_faces, i));
+                let mask = bank.and_then(|b| {
+                    let slot = slot_faces.iter().position(|&id| id == i as i32)?;
+                    let pixels = proxy.width() as usize * proxy.height() as usize;
+                    Some((0..pixels).map(|p| b.slot(p, slot)[body_parser::LocalToneSemantic::FaceSkin as usize]).collect::<Vec<_>>())
+                });
                 model_output(AnalysisModelKind::FaceSmoothFlow, Some(i), model.infer(proxy, face, mask.as_deref()))
             }).collect::<Result<Vec<_>>>()
         })?.unwrap_or_default())
@@ -268,48 +304,18 @@ impl NativePhotoAnalyzer {
         poses: &[PoseInstance],
         subjects: &subjects::Subjects,
         mut frame: Option<body_parser::PersonCrop>,
-    ) -> Result<(Option<Vec<u8>>, Option<Vec<u8>>, body_parser::FineMaskSlots, [i32; 4])> {
+    ) -> Result<(Option<Vec<u8>>, Option<Vec<u8>>, body_parser::FineMaskSlots, Slots)> {
         let garments: Vec<_> = subjects.bodies.iter().zip(&subjects.garments)
             .map(|(body, garment)| (body.bbox, garment.bbox)).collect();
         let instances = with_model!(self, BodyParser, |model| model.parse_persons_soft(proxy, poses, faces, frame.take(), &garments))?;
         let mut instances = match instances {
             Some(instances) => instances,
-            None if faces.is_empty() => return Ok((None, None, Default::default(), [-1; 4])),
+            None if faces.is_empty() => return Ok((None, None, Default::default(), [-1; PERSON_SLOTS])),
             None => body_parser::ParsedPersons::empty(proxy.width(), proxy.height()),
         };
         self.apply_face_details(proxy, faces, &mut instances)?;
         let instances = instances.finish()?;
         Ok((Some(instances.local_tone_bank), instances.hat_mask, instances.fine_masks, instances.slot_face_indices))
-    }
-
-    /// Superseded by `body_shaping_v1` / `body_shaping_local_v1`; retained only for compatibility.
-    #[allow(dead_code)]
-    fn infer_body_slim_flows(
-        &self,
-        proxy: &image::RgbImage,
-        poses: &[PoseInstance],
-        local_tone_bank: Option<&[u8]>,
-        slot_faces: [i32; 4],
-    ) -> Result<Vec<Option<FaceFlowField>>> {
-        let (proxy_width, proxy_height) = proxy.dimensions();
-        Ok(with_model!(self, BodySlimFlow, |body_model| {
-            let pixels = (proxy_width as usize) * (proxy_height as usize);
-            poses
-                .iter()
-                .enumerate()
-                .map(|(pose_idx, pose)| {
-                    let mask = local_tone_bank.map(|bank| {
-                        extract_person_plane(bank, pixels, slot_faces, pose.face_index)
-                    });
-                    model_output(
-                        AnalysisModelKind::BodySlimFlow,
-                        Some(pose_idx),
-                        body_model.infer(proxy, pose, mask.as_deref()),
-                    )
-                })
-                .collect::<Result<Vec<_>>>()
-        })?
-        .unwrap_or_default())
     }
 
     fn with_model<T>(&self, kind: AnalysisModelKind, mut run: impl FnMut(&mut AnalysisModel) -> Result<T>) -> Result<Option<T>> {
@@ -395,9 +401,9 @@ impl NativePhotoAnalyzer {
         faces: &[Face],
         instances: &mut body_parser::ParsedPersons,
     ) -> Result<()> {
+        let body_slots = instances.slot_face_indices;
+        fill_face_slots(&mut instances.slot_face_indices[..faces.len()], faces.len());
         let parsed = with_model!(self, FaceParser, |parser| {
-            let body_slots = instances.slot_face_indices;
-            fill_face_slots(&mut instances.slot_face_indices, faces.len());
             if trace::active() {
                 for i in 0..faces.len() {
                     if !instances.slot_face_indices.contains(&(i as i32)) {
@@ -415,7 +421,7 @@ impl NativePhotoAnalyzer {
                 let mask = match parser.parse(image, &face.bbox) {
                     Ok(mask) => mask,
                     Err(error) => {
-                        instances.slot_face_indices[slot] = -1;
+                        node_cache::mark_current_node_fallback();
                         face_slot(Some(slot), index, "parse_failed", start, Some(&error));
                         if AnalysisModelKind::FaceParser.strict() {
                             return Err(error).with_context(|| format!("face_parsing_segnext22 failed at slot {slot}, face {face_index}"));
@@ -456,7 +462,7 @@ fn face_slot(slot: Option<usize>, face: Option<usize>, status: &str, start: Opti
     }));
 }
 
-fn fill_face_slots(slots: &mut [i32; 4], face_count: usize) {
+fn fill_face_slots(slots: &mut [i32], face_count: usize) {
     // Pose matching uses the full face list. Only empty slots need fallback faces.
     for i in 0..slots.len() {
         let face = slots[i];
@@ -464,81 +470,11 @@ fn fill_face_slots(slots: &mut [i32; 4], face_count: usize) {
             slots[i] = -1;
         }
     }
-    for face in 0..face_count.min(8) {
+    for face in 0..face_count.min(PERSON_SLOTS) {
         if slots.contains(&(face as i32)) { continue; }
         let Some(slot) = slots.iter_mut().find(|slot| **slot < 0) else { break; };
         *slot = face as i32;
     }
-}
-
-/// Extract a proxy-sized single-channel `FaceSkin` mask for `face_idx` from the
-/// interleaved `local_tone_bank` (4 person slots × 17 semantics).
-fn extract_face_skin_plane(
-    bank: &[u8],
-    pixels: usize,
-    slot_faces: [i32; 4],
-    face_idx: usize,
-) -> Vec<u8> {
-    const CHANNELS: usize = body_parser::LOCAL_TONE_CHANNELS;
-    const SEMANTICS: usize = body_parser::LOCAL_TONE_SEMANTICS;
-    const FACE_SKIN: usize = body_parser::LocalToneSemantic::FaceSkin as usize;
-    let mut out = vec![0u8; pixels];
-    if bank.len() < pixels * CHANNELS {
-        return out;
-    }
-    let matched_slot = slot_faces
-        .iter()
-        .position(|&fi| fi >= 0 && fi as usize == face_idx);
-    if let Some(slot) = matched_slot {
-        let ch = slot * SEMANTICS + FACE_SKIN;
-        for (dst, chunk) in out.iter_mut().zip(bank.chunks_exact(CHANNELS)) {
-            *dst = chunk[ch];
-        }
-    } else {
-        for (dst, chunk) in out.iter_mut().zip(bank.chunks_exact(CHANNELS)) {
-            let mut v = 0u8;
-            for slot in 0..4 {
-                v = v.max(chunk[slot * SEMANTICS + FACE_SKIN]);
-            }
-            *dst = v;
-        }
-    }
-    out
-}
-
-fn extract_person_plane(
-    bank: &[u8],
-    pixels: usize,
-    slot_faces: [i32; 4],
-    face_index: Option<usize>,
-) -> Vec<u8> {
-    const CHANNELS: usize = body_parser::LOCAL_TONE_CHANNELS;
-    const SEMANTICS: usize = body_parser::LOCAL_TONE_SEMANTICS;
-    const PERSON: usize = body_parser::LocalToneSemantic::WholePerson as usize;
-    let mut out = vec![0u8; pixels];
-    if bank.len() < pixels * CHANNELS {
-        return out;
-    }
-    let matched_slot = face_index.and_then(|fi| {
-        slot_faces
-            .iter()
-            .position(|&sf| sf >= 0 && sf as usize == fi)
-    });
-    if let Some(slot) = matched_slot {
-        let ch = slot * SEMANTICS + PERSON;
-        for (dst, chunk) in out.iter_mut().zip(bank.chunks_exact(CHANNELS)) {
-            *dst = chunk[ch];
-        }
-    } else {
-        for (dst, chunk) in out.iter_mut().zip(bank.chunks_exact(CHANNELS)) {
-            let mut v = 0u8;
-            for slot in 0..4 {
-                v = v.max(chunk[slot * SEMANTICS + PERSON]);
-            }
-            *dst = v;
-        }
-    }
-    out
 }
 
 #[cfg(test)]
@@ -597,9 +533,9 @@ fn proxy_dimensions(source_width: u32, source_height: u32) -> Result<(u32, u32)>
 fn slot_previews(
     proxy: &image::RgbImage,
     faces: &[Face],
-    slot_faces: [i32; 4],
-) -> [Option<Vec<u8>>; 4] {
-    let mut previews = [None, None, None, None];
+    slot_faces: Slots,
+) -> Previews {
+    let mut previews = std::array::from_fn(|_| None);
     for (slot, face_index) in slot_faces.into_iter().enumerate() {
         let Ok(index) = usize::try_from(face_index) else {
             continue;
