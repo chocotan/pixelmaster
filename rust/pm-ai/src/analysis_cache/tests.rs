@@ -51,6 +51,7 @@ fn sample_analysis(previews: bool) -> PhotoAnalysis {
                 ],
                 landmarks: vec![[1.5, 2.5], [3.5, 4.5]],
                 landmarks_194: None,
+                visibility_142: None,
                 pose_euler: None,
                 skin_tone: [0.8, 0.6, 0.5],
                 regions: Some(crate::FaceRegions {

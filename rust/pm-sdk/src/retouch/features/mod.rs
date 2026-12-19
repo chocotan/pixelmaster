@@ -42,10 +42,11 @@ pub(super) fn shape_warp_active(p: &AdjustParams) -> bool {
         || p.keystone_v != 0.0
         || p.keystone_h != 0.0
 }
-pub(crate) fn validate_feature_geometry(p: &AdjustParams) -> Result<()> {
+/// Check unsupported controls before model lookup or cache reuse on non-neutral renders.
+pub fn validate_feature_geometry(p: &AdjustParams) -> Result<()> {
     anyhow::ensure!(
         p.retouch_foot_veins == 0.0,
-        "foot_veins is unavailable: the dedicated foot and leg pipeline is not installed"
+        "foot_veins is unavailable: the dedicated foot and leg pipeline is not installed. Set retouchFootVeins to 0 (脚部美化 → 脚部祛青筋 → 归零复位)."
     );
     Ok(())
 }

@@ -199,6 +199,11 @@ impl GpuBudgetTierConfig {
     pub fn for_total_vram_bytes(total_vram_bytes: Option<u64>) -> Self {
         match total_vram_bytes {
             Some(total) if total >= 23 * GIB => Self::tier_24gb(total),
+            Some(total) if total >= 19 * GIB => Self {
+                tier_name: "20gb",
+                session_resident_cap_bytes: 10 * GIB,
+                ..Self::tier_16gb(total)
+            },
             Some(total) if total >= 15 * GIB => Self::tier_16gb(total),
             Some(total) if total > 0 => Self::tier_12gb(total),
             _ => Self::conservative_unknown(),

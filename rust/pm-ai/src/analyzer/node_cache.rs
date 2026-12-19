@@ -109,10 +109,14 @@ pub(crate) enum NodePayload {
 
 impl NodePayload {
     fn resident_bytes(&self) -> u64 {
+        let face_bytes = |faces: &[Face]| {
+            faces.len() * 2048 + faces.iter().filter_map(|f| f.visibility_142.as_ref())
+                .map(|v| v.capacity() * std::mem::size_of::<f32>()).sum::<usize>()
+        };
         match self {
-            Self::Subjects(v) => (v.faces.len() * 2048 + v.bodies.len() * 64 + 128) as u64,
-            Self::People(f, p) => (f.len() * 2048 + p.len() * 512 + 64) as u64,
-            Self::Faces(faces) => (faces.len() * 2048).max(256) as u64,
+            Self::Subjects(v) => (face_bytes(&v.faces) + v.bodies.len() * 64 + 128) as u64,
+            Self::People(f, p) => (face_bytes(f) + p.len() * 512 + 64) as u64,
+            Self::Faces(faces) => face_bytes(faces).max(256) as u64,
             Self::PersonBoxes(boxes) => std::mem::size_of_val(boxes.as_slice()).max(64) as u64,
             Self::Poses(poses) => (poses.len() * 512).max(256) as u64,
             Self::Bank {
@@ -382,6 +386,13 @@ fn hash_face(h: &mut Sha256, face: &Face) {
             }
         }
     }
+    h.update([u8::from(face.visibility_142.is_some())]);
+    if let Some(scores) = &face.visibility_142 {
+        h.update((scores.len() as u32).to_le_bytes());
+        for &score in scores {
+            hash_f32(h, score);
+        }
+    }
     match face.pose_euler {
         None => h.update([0u8]),
         Some(e) => {
@@ -532,9 +543,12 @@ fn read_f32(r: &mut impl Read) -> Option<f32> {
     v.is_finite().then_some(v)
 }
 
-fn encode_faces(out: &mut Vec<u8>, faces: &[Face]) {
+fn encode_faces(out: &mut Vec<u8>, faces: &[Face]) -> Option<()> {
     write_u32(out, faces.len() as u32);
     for f in faces {
+        if !f.valid_visibility_142() {
+            return None;
+        }
         for v in f.bbox {
             write_f32(out, v);
         }
@@ -551,12 +565,18 @@ fn encode_faces(out: &mut Vec<u8>, faces: &[Face]) {
         match &f.landmarks_194 {
             None => out.push(0),
             Some(pts) => {
-                out.push(1);
+                // Legacy tags 0/1 have no visibility payload. Tag 2 appends 142 scores.
+                out.push(if f.visibility_142.is_some() { 2 } else { 1 });
                 write_u32(out, pts.len() as u32);
                 for pt in pts {
                     write_f32(out, pt[0]);
                     write_f32(out, pt[1]);
                 }
+            }
+        }
+        if let Some(scores) = &f.visibility_142 {
+            for &score in scores {
+                write_f32(out, score);
             }
         }
         match f.pose_euler {
@@ -594,6 +614,7 @@ fn encode_faces(out: &mut Vec<u8>, faces: &[Face]) {
             }
         }
     }
+    Some(())
 }
 
 fn decode_faces(r: &mut impl Read) -> Option<Vec<Face>> {
@@ -618,9 +639,10 @@ fn decode_faces(r: &mut impl Read) -> Option<Vec<Face>> {
         for _ in 0..lm_len {
             landmarks.push([read_f32(r)?, read_f32(r)?]);
         }
-        let landmarks_194 = match read_u8(r)? {
+        let cranial_tag = read_u8(r)?;
+        let landmarks_194 = match cranial_tag {
             0 => None,
-            1 => {
+            1 | 2 => {
                 let len = read_u32(r)? as usize;
                 if len > 512 {
                     return None;
@@ -632,6 +654,13 @@ fn decode_faces(r: &mut impl Read) -> Option<Vec<Face>> {
                 Some(pts)
             }
             _ => return None,
+        };
+        let visibility_142 = if cranial_tag == 2 {
+            Some((0..crate::anatomy::lm194::BASE_142)
+                .map(|_| read_f32(r))
+                .collect::<Option<Vec<_>>>()?)
+        } else {
+            None
         };
         let pose_euler = match read_u8(r)? {
             0 => None,
@@ -653,18 +682,23 @@ fn decode_faces(r: &mut impl Read) -> Option<Vec<Face>> {
             1 => Some(read_u8(r)?),
             _ => return None,
         };
-        faces.push(Face {
+        let face = Face {
             bbox,
             score,
             kps,
             landmarks,
             landmarks_194,
+            visibility_142,
             pose_euler,
             skin_tone,
             regions,
             person_id,
             instance_id: None,
-        });
+        };
+        if !face.valid_visibility_142() {
+            return None;
+        }
+        faces.push(face);
     }
     Some(faces)
 }
@@ -772,18 +806,18 @@ fn encode_node_blob(port: &'static str, payload: &NodePayload) -> Option<Vec<u8>
         NodePayload::Subjects(v) => {
             raw.push(6);
             raw.push(u8::from(v.group));
-            encode_faces(&mut raw, &v.faces);
+            encode_faces(&mut raw, &v.faces)?;
             encode_person_boxes(&mut raw, &v.bodies);
             encode_person_boxes(&mut raw, &v.garments);
         }
         NodePayload::People(f, p) => {
             raw.push(7);
-            encode_faces(&mut raw, f);
+            encode_faces(&mut raw, f)?;
             encode_poses(&mut raw, p);
         }
         NodePayload::Faces(faces) => {
             raw.push(1u8);
-            encode_faces(&mut raw, faces);
+            encode_faces(&mut raw, faces)?;
         }
         NodePayload::PersonBoxes(boxes) => {
             raw.push(5u8);

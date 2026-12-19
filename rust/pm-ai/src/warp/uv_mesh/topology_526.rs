@@ -6,6 +6,7 @@ use super::spline::{
     spline_piecewise_seg_t_interior, spline_sample_custom_t_interior,
     spline_sample_uniform_interior, spline_subdivide_uniform, sub2,
 };
+use crate::anatomy::lm194;
 use crate::warp::FaceFrame;
 use crate::Face;
 use std::ops::Range;
@@ -14,10 +15,6 @@ use std::ops::Range;
 pub(super) const LM194_COUNT: usize = 194;
 const LM194_L_BROW_RANGE: Range<usize> = 0..9;
 const LM194_R_BROW_RANGE: Range<usize> = 9..18;
-const LM194_L_EYE_START: usize = 18;
-const LM194_L_EYE_PUPIL: usize = 26;
-const LM194_R_EYE_START: usize = 36;
-const LM194_R_EYE_PUPIL: usize = 44;
 pub(super) const LM194_NOSE_ROOT: usize = 54;
 const LM194_NOSE_TIP: usize = 57;
 const LM194_NOSE_RANGE: Range<usize> = 54..73;
@@ -78,7 +75,7 @@ fn synthesize_194_from_106(face: &Face, frame: &FaceFrame) -> [[f32; 2]; LM194_C
     p[LM194_L_BROW_RANGE].copy_from_slice(&build_brow(lm[43], lm[44], lm[45], lm[46]));
     p[LM194_R_BROW_RANGE].copy_from_slice(&build_brow(lm[101], lm[99], lm[98], lm[97]));
 
-    // 2. Left eye (18..25 rim outer->top->inner->bot, 26 pupil) & Right eye (36..43, 44 pupil)
+    // 2. Synthetic eyes: the existing fills also place lm106 38/88 at lm194 35/53.
     let build_eye = |out_c: [f32; 2], top_c: [f32; 2], in_c: [f32; 2], bot_c: [f32; 2], pupil: [f32; 2]| -> [[f32; 2]; 9] {
         let top5 = resample_polyline(&[out_c, top_c, in_c], 5);
         let bot5 = resample_polyline(&[in_c, bot_c, out_c], 5);
@@ -282,8 +279,8 @@ pub(super) fn expand_194_to_526(
     // Block 2 & 3: Left & Right eyes [20..36] and [37..53] (17 + 17 verts)
     let mut tmp = Vec::with_capacity(16);
     for &(start, pupil) in &[
-        (LM194_L_EYE_START, LM194_L_EYE_PUPIL),
-        (LM194_R_EYE_START, LM194_R_EYE_PUPIL),
+        (lm194::LEFT_EYE.start, lm194::LEFT_PUPIL),
+        (lm194::RIGHT_EYE.start, lm194::RIGHT_PUPIL),
     ] {
         tmp.clear();
         spline_subdivide_uniform(&pts[start..start + 5], 1, &mut tmp);

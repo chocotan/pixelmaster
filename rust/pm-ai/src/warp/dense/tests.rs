@@ -56,6 +56,7 @@ fn make_synthetic_analysis(yaw_right_scale: f32, bumpy_zygoma: bool) -> PhotoAna
         kps: [[435.0, 470.0], [565.0, 470.0], [500.0, 565.0], [455.0, 645.0], [545.0, 645.0]],
         landmarks: lm,
         landmarks_194: None,
+        visibility_142: None,
         pose_euler: None,
         skin_tone: [0.6, 0.5, 0.45],
         regions: None,

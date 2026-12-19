@@ -40,6 +40,7 @@
                 .map(|index| [x + 5.0 + index as f32 * 0.2, 25.0])
                 .collect(),
             landmarks_194: None,
+            visibility_142: None,
             pose_euler: None,
             skin_tone: [0.5; 3],
             regions: None,

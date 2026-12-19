@@ -7,6 +7,7 @@ use super::encode::{
     LM_MOUTH_CORNER_R, LM_NOSE_ALAR_L, LM_NOSE_ALAR_R, LM_NOSE_TIP, LM_R_BROW_HEAD,
     LM_R_BROW_PEAK, LM_R_EYE_BOT, LM_R_EYE_INNER, LM_R_EYE_OUTER, LM_R_EYE_PUPIL, LM_R_EYE_TOP,
 };
+use crate::anatomy::lm194;
 use crate::warp::dense::EyeSymSemanticStats;
 use crate::warp::{
     add2, dot, len, mul, sub, FaceFrame, LiquifyParams, WarpOp, PROTECT_MOUTH, PROTECT_NOSE,
@@ -282,7 +283,7 @@ fn compute_yaw_invariant_chord_axes(
                 (sub(brow_r, brow_l), 1.2),           // inner/peak brows
                 (sub(p194[141], p194[109]), 0.8),     // temples
             ],
-            sub(p194[44], p194[26]),
+            sub(p194[lm194::RIGHT_PUPIL], p194[lm194::LEFT_PUPIL]),
         )
     } else {
         let brow_l = mul(add2(lm[LM_L_BROW_HEAD], lm[LM_L_BROW_PEAK]), 0.5);
@@ -362,7 +363,7 @@ pub(super) fn collect_eye_symmetry_ops(
         .face
         .landmarks_194
         .as_deref()
-        .filter(|pts| pts.len() == 194 && pts.iter().flatten().all(|v| v.is_finite()));
+        .filter(|pts| pts.len() == lm194::TOTAL && pts.iter().flatten().all(|v| v.is_finite()));
 
     // 2. Image border margin guard: outer eye corners must clear edges by >= 0.2 * max_eye_w.
     let (p_outer_l, p_outer_r, ew_l_raw, ew_r_raw) = if let Some(p194) = lm194 {
@@ -396,14 +397,14 @@ pub(super) fn collect_eye_symmetry_ops(
     let (ex_ch, ey_ch) = compute_yaw_invariant_chord_axes(lm, lm194, frame);
     let (le, re, eh_l_raw, eh_r_raw, vl, vr) = if let Some(p194) = lm194 {
         let le_c = add2(
-            mul(p194[26], 0.5),
+            mul(p194[lm194::LEFT_PUPIL], 0.5),
             mul(
                 add2(mul(add2(p194[18], p194[22]), 0.5), mul(add2(p194[20], p194[24]), 0.5)),
                 0.25,
             ),
         );
         let re_c = add2(
-            mul(p194[44], 0.5),
+            mul(p194[lm194::RIGHT_PUPIL], 0.5),
             mul(
                 add2(mul(add2(p194[36], p194[40]), 0.5), mul(add2(p194[38], p194[42]), 0.5)),
                 0.25,

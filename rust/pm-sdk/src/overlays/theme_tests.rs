@@ -39,6 +39,7 @@ pub(super) fn analysis() -> PhotoAnalysis {
             kps: [[0.; 2]; 5],
             landmarks: Vec::new(),
             landmarks_194: None,
+            visibility_142: None,
             pose_euler: None,
             skin_tone: [0.7, 0.58, 0.54],
             regions: Some(pm_ai::FaceRegions {

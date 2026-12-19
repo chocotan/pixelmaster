@@ -136,6 +136,7 @@ pub(super) fn decode_from_reader(key: &AnalysisCacheKey, reader: &mut impl Read,
     }
     let context: AIContext = serde_json::from_slice(&read_bytes(&mut tail, context_len)?).ok()?;
     if context.model != MODEL_REVISION
+        || context.faces.iter().any(|face| !face.valid_visibility_142())
         || slot_faces
             .iter()
             .any(|index| *index < -1 || (*index >= 0 && *index as usize >= context.faces.len()))
@@ -220,6 +221,9 @@ pub(super) fn write_encoded(key: &AnalysisCacheKey, analysis: &PhotoAnalysis, ou
         analysis.proxy_height,
     )
     .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, format!("{e:#}")))?;
+    if analysis.context.faces.iter().any(|face| !face.valid_visibility_142()) {
+        return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "invalid lm194 visibility"));
+    }
     let context_json = serde_json::to_vec(&analysis.context)
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
 

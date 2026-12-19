@@ -753,6 +753,7 @@ impl BackgroundCacheHandle {
         use crate::retouch::effect_pyramid::{load_best_effect_pyramid_level, EffectPyramidIdentity};
         use pm_ai::analyzer::AnalysisScope::{Base, Full};
 
+        crate::retouch::validate_feature_geometry(&recipe.params)?;
         let Some(store) = self.hub.store() else { return Ok(None); };
         let body_active = crate::masks::liquify_params_from_adjust(&recipe.params).body_active();
         // A Full analysis may exist without a corresponding settled effect level.

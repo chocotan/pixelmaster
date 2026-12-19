@@ -155,6 +155,7 @@ fn shared_semantic_stencil_matches_scalar_projection_and_protection_bit_for_bit(
             kps: [[0.0; 2]; 5],
             landmarks: vec![],
             landmarks_194: None,
+            visibility_142: None,
             pose_euler: None,
             skin_tone: [0.5; 3],
             person_id: None,

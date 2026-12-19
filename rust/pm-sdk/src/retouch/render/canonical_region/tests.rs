@@ -57,7 +57,7 @@ fn semantic_analysis() -> Arc<crate::PhotoAnalysis> {
     Arc::new(crate::PhotoAnalysis {
         context: pm_ai::AIContext { faces: vec![pm_ai::Face {
             bbox: [24.0, 16.0, 72.0, 64.0], score: 1.0, kps: [[0.0; 2]; 5],
-            landmarks: vec![], landmarks_194: None, pose_euler: None, skin_tone: [0.5; 3],
+            landmarks: vec![], landmarks_194: None, visibility_142: None, pose_euler: None, skin_tone: [0.5; 3],
             person_id: None, instance_id: None, regions: None,
         }], ..Default::default() },
         source_width: w, source_height: h, proxy_width: w, proxy_height: h,

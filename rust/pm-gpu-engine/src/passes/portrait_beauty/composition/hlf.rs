@@ -113,11 +113,12 @@ fn append_hlf_roi(
     );
     let surface = if r.processing == roi_size { surface } else { resize(plan, surface, roi_size, u) };
 
-    // 4) Single-face integer RGB mean reduction over pure_face_mask >= 200.
+    // 4) Reduce low vs surface over R >= 200; only Body ROIs use fractional luma.
     u.size = [rw, rh, rw, rh];
     let rows = plan.image("HLF face ROI mean rows", wgpu::TextureFormat::Rgba32Uint, [3, rh]);
     let mean = plan.image("HLF face ROI mean stats", wgpu::TextureFormat::Rgba32Uint, [3, 1]);
     stage(plan, "mean_rows", vec![(0, Image(low)), (1, Image(roi_mask)), (2, Image(surface)), (9, Write(rows))], u, false, [rh.div_ceil(8), 1], vec![]);
+    u.flags[3] = u32::from(region.kind == HlfRegionKind::Body);
     stage(plan, "mean_finish", vec![(4, Image(rows)), (9, Write(mean))], u, false, [1, 1], vec![]);
 
     // 5) Neutral-luma restoration + state318 detail protection + unquantized float high residual.

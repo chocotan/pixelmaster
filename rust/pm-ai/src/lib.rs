@@ -61,9 +61,12 @@ pub struct Face {
     /// 106 dense landmarks (2d106det), same pixel space as bbox
     #[serde(default)]
     pub landmarks: Vec<[f32; 2]>,
-    /// Optional 194 dense cranial landmarks (142 primary + 52 forehead/temple extension).
+    /// Native 142 + 52 points only. Geometry synthesized from 106 stays local to the warp.
     #[serde(default)]
     pub landmarks_194: Option<Vec<[f32; 2]>>,
+    /// Stage-one scores in original point order. No scores exist for the 52 extension points.
+    #[serde(default)]
+    pub visibility_142: Option<Vec<f32>>,
     /// Optional 3D head pose Euler angles `(pitch, yaw, roll)` in degrees from Stage-1 142 landmarks.
     #[serde(default)]
     pub pose_euler: Option<[f32; 3]>,
@@ -105,6 +108,15 @@ pub struct AIContext {
     /// Geometry-independent observations retained even when model artifacts become stale.
     #[serde(default)]
     pub identity_ledger: Vec<reconcile::IdentityRecord>,
+}
+
+impl Face {
+    pub(crate) fn valid_visibility_142(&self) -> bool {
+        let Some(scores) = &self.visibility_142 else { return true };
+        self.landmarks_194.as_ref().is_some_and(|pts| pts.len() == anatomy::lm194::TOTAL)
+            && scores.len() == anatomy::lm194::BASE_142
+            && scores.iter().all(|v| (0.0..=1.0).contains(v))
+    }
 }
 
 /// Derived facial regions (uv-normalized at upload time by caller):

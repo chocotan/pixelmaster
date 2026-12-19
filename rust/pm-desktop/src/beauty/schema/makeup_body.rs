@@ -242,7 +242,9 @@ pub(super) const FEET_SECTION: Section = Section {
     groups: &[(
         "",
         &[
-            control!(retouch_foot_veins, "脚部祛青筋", ["foot_veins"]),
+            control!(retouch_foot_veins, "脚部祛青筋", [],
+                param_unavailable: Some(|_, _| Some("脚部祛青筋暂不可用，旧配方请归零复位后再渲染。".into()))
+            ),
         ],
     )],
 };

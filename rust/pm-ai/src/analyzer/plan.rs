@@ -299,7 +299,7 @@ impl NativePhotoAnalyzer {
                 let up = [digest_faces(detected)];
                 self.cached_node(
                     "cranial",
-                    "lm194-ext52-v1",
+                    "lm194-ext52-vis142-v2",
                     &[AnalysisModelKind::Landmark142, AnalysisModelKind::LandmarkExt52],
                     &up,
                     proxy_dims,
@@ -318,6 +318,7 @@ impl NativePhotoAnalyzer {
                     face.landmarks.clone_from(&lm.landmarks);
                     face.regions.clone_from(&lm.regions);
                     face.landmarks_194.clone_from(&head.landmarks_194);
+                    face.visibility_142.clone_from(&head.visibility_142);
                     face.pose_euler.clone_from(&head.pose_euler);
                 }
                 Ok(faces)

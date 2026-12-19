@@ -1,6 +1,7 @@
 use super::filters::{box_blur_f32, dilate_max_f32};
 use super::identity::warp_analysis_identity;
 use super::smoothstep;
+use crate::anatomy::lm194;
 use crate::analyzer::PhotoAnalysis;
 use crate::body_parser::{
     LocalToneSemantic, LOCAL_TONE_CHANNELS, LOCAL_TONE_PERSON_SLOTS, LOCAL_TONE_SEMANTICS,
@@ -793,7 +794,7 @@ impl SemanticWarpGuard {
         let lm194 = face
             .landmarks_194
             .as_deref()
-            .filter(|pts| pts.len() == 194 && pts.iter().flatten().all(|v| v.is_finite()));
+            .filter(|pts| pts.len() == lm194::TOTAL && pts.iter().flatten().all(|v| v.is_finite()));
 
         let (s768, sum_l_raw, sum_r_raw, eye_l_c, eye_r_c) = if let Some(p194) = lm194 {
             let d = (p194[125][0] - p194[54][0]).hypot(p194[125][1] - p194[54][1]);
@@ -811,7 +812,7 @@ impl SemanticWarpGuard {
             });
             let sum_l = self.integrate_poly(&self.eyes_raw, &poly_l);
             let sum_r = self.integrate_poly(&self.eyes_raw, &poly_r);
-            (s768, sum_l, sum_r, p194[26], p194[44])
+            (s768, sum_l, sum_r, p194[lm194::LEFT_PUPIL], p194[lm194::RIGHT_PUPIL])
         } else {
             if face.landmarks.len() != 106 {
                 return None;

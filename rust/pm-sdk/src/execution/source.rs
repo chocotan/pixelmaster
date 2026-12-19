@@ -320,6 +320,7 @@ pub fn analysis_resident_bytes(a: &pm_ai::analyzer::PhotoAnalysis) -> u64 {
         + vec_bytes(&a.body_shaping_materials);
     for face in &a.context.faces {
         bytes += vec_bytes(&face.landmarks) + face.landmarks_194.as_ref().map_or(0, vec_bytes);
+        bytes += face.visibility_142.as_ref().map_or(0, vec_bytes);
     }
     for record in &a.context.identity_ledger {
         if let Some(face) = &record.observation.face {

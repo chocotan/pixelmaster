@@ -141,8 +141,12 @@ impl Desktop {
                     || self.editor.canvas.original
                     || space;
                 let view = self.editor.canvas.interact(ui, allow_pan);
-                self.restore_comparison();
-                self.direct_preview();
+                // Let the worker report obsolete edits instead of restoring a cached texture.
+                let can_reuse_edit = self.photo().is_some_and(|p| p.params.retouch_foot_veins == 0.0);
+                if can_reuse_edit || self.editor.target().original {
+                    self.restore_comparison();
+                    self.direct_preview();
+                }
                 if let Some(bins) = self.display.histogram(
                     ctx,
                     self.editor.canvas.displayed,
@@ -154,7 +158,7 @@ impl Desktop {
                 let mut liquify_key = None;
                 let mut live_liquify_bound = false;
                 let mut live_liquify_ready = false;
-                if manual == Some(Tool::Liquify) {
+                if manual == Some(Tool::Liquify) && can_reuse_edit {
                     liquify_key = self.sync_liquify_base();
                     if let Some(key) = liquify_key {
                         live_liquify_ready = self.display.has_any_liquify_base(&key);

@@ -243,15 +243,19 @@ pub mod lm194 {
     pub const RIGHT_BROW: Range<usize> = 9..18;
     pub const BROWS: Range<usize> = 0..18;
 
-    /// Left eye rim (`18..26`) + pupil (`26`); full 18-point eye slot spans `18..36`.
-    pub const LEFT_EYE: Range<usize> = 18..27;
+    /// Left eye in native model order: lid, auxiliary anchor, iris ring, center.
+    pub const LEFT_EYE: Range<usize> = 18..26;
     pub const LEFT_EYE_BLOCK: Range<usize> = 18..36;
-    pub const LEFT_PUPIL: usize = 26;
+    pub const LEFT_EYE_ANCHOR: usize = 26;
+    pub const LEFT_IRIS_RING: Range<usize> = 27..35;
+    pub const LEFT_PUPIL: usize = 35;
 
-    /// Right eye rim (`36..44`) + pupil (`44`); full 18-point eye slot spans `36..54`.
-    pub const RIGHT_EYE: Range<usize> = 36..45;
+    /// Right eye in native model order: lid, auxiliary anchor, iris ring, center.
+    pub const RIGHT_EYE: Range<usize> = 36..44;
     pub const RIGHT_EYE_BLOCK: Range<usize> = 36..54;
-    pub const RIGHT_PUPIL: usize = 44;
+    pub const RIGHT_EYE_ANCHOR: usize = 44;
+    pub const RIGHT_IRIS_RING: Range<usize> = 45..53;
+    pub const RIGHT_PUPIL: usize = 53;
 
     pub const NOSE: Range<usize> = 54..73;
     pub const NOSE_TIP: usize = 57;

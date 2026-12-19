@@ -52,6 +52,7 @@ pub use pm_render_contract::{
 pub use retouch::effect_pyramid::CachedEffectLevel;
 pub use retouch::registry::{all_stage_capabilities, RetouchStageCapability};
 pub use retouch::sync_prebake::{SyncExecutionPlan, SyncPlanKind};
+pub use retouch::validate_feature_geometry as validate_retouch_availability;
 pub use retouch::GpuDeltaAtlasBridge;
 use runtime::{
     CancelGuardInterceptor, DomainEvent, EventBus, InterceptorChain, RenderContext,

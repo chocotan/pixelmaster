@@ -1,6 +1,7 @@
 use super::{smoothstep, SemanticWarpGuard};
 use crate::warp::{FaceFrame, LiquifyParams};
 use crate::Face;
+use crate::anatomy::lm194;
 use crate::warp::uv_mesh::{resolve_194_points, FaceUvAtlas};
 
 #[inline]
@@ -197,8 +198,10 @@ impl SmallFaceField {
         // 1. Assemble 125 vertices (`HeadNarrow` topology): 0..101 inner face + 7 real forehead + 24 outer anchors.
         let mut src = [[0.0f32; 2]; 125];
         src[0..18].copy_from_slice(&pts[0..18]);   // eyebrows (18)
-        src[18..27].copy_from_slice(&pts[18..27]); // L eye + pupil (9)
-        src[27..36].copy_from_slice(&pts[36..45]); // R eye + pupil (9)
+        src[18..26].copy_from_slice(&pts[lm194::LEFT_EYE]);
+        src[26] = pts[lm194::LEFT_PUPIL];
+        src[27..35].copy_from_slice(&pts[lm194::RIGHT_EYE]);
+        src[35] = pts[lm194::RIGHT_PUPIL];
         src[36..55].copy_from_slice(&pts[54..73]); // nose (19)
         src[55..77].copy_from_slice(&pts[73..95]); // mouth (22)
         for k in 0..17 {

@@ -33,7 +33,7 @@ mod display_residual_tests {
         let analysis = Arc::new(crate::PhotoAnalysis {
             context: pm_ai::AIContext { faces: vec![pm_ai::Face {
                 bbox: [24.0, 16.0, 72.0, 64.0], score: 1.0, kps: [[0.0; 2]; 5],
-                landmarks: vec![], landmarks_194: None, pose_euler: None, skin_tone: [0.5; 3],
+                landmarks: vec![], landmarks_194: None, visibility_142: None, pose_euler: None, skin_tone: [0.5; 3],
                 person_id: None, instance_id: None,
                 regions: Some(pm_ai::FaceRegions { eye_l: [36.0, 42.0, 4.0],
                     eye_r: [60.0, 42.0, 4.0], mouth: [0.0; 4] }),

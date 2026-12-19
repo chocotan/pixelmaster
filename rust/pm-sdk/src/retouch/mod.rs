@@ -45,7 +45,8 @@ pub(crate) use validation::validate_strengths;
 mod tests;
 
 pub(crate) use dsp::fit_frame_to;
-pub(crate) use features::{features_enabled_with_dir, validate_feature_geometry};
+pub(crate) use features::features_enabled_with_dir;
+pub use features::validate_feature_geometry;
 #[cfg(test)]
 pub(in crate::retouch) use keys::{feature_delta_key, feature_upstream_for_view, stage_upstream};
 #[cfg(test)]

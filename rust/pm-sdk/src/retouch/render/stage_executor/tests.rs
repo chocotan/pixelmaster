@@ -14,6 +14,7 @@ fn analysis() -> Arc<crate::PhotoAnalysis> {
                 kps: [[0.0; 2]; 5],
                 landmarks: vec![],
                 landmarks_194: None,
+                visibility_142: None,
                 pose_euler: None,
                 skin_tone: [0.5; 3],
                 person_id: None,

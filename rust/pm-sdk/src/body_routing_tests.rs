@@ -33,6 +33,7 @@ fn two_people() -> PhotoAnalysis {
             ],
             landmarks: vec![[x, 30.0]; 106],
             landmarks_194: None,
+            visibility_142: None,
             pose_euler: None,
             skin_tone: [0.5; 3],
             regions: None,

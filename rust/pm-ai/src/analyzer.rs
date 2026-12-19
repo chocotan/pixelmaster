@@ -223,6 +223,7 @@ impl NativePhotoAnalyzer {
                     };
                     if let Some(out) = model_output(kind, Some(index), result.context("Landmark142+LandmarkExt52"))? {
                         face.landmarks_194 = Some(out.landmarks_194);
+                        face.visibility_142 = Some(out.visibility_142);
                         face.pose_euler = Some(out.pose_euler);
                     }
                 }
@@ -898,7 +899,7 @@ mod tests {
         let proxy = image::RgbImage::new(10, 8);
         let face = Face {
             bbox: [1.0, 1.0, 8.0, 7.0], score: 1.0, kps: [[0.0; 2]; 5],
-            landmarks: Vec::new(), landmarks_194: None, pose_euler: None,
+            landmarks: Vec::new(), landmarks_194: None, visibility_142: None, pose_euler: None,
             skin_tone: [0.0; 3], regions: None, person_id: None, instance_id: None,
         };
         assert_eq!(analyzer.infer_body_conditions(&proxy, &[face.clone(), face]).unwrap(), vec![None, None]);
@@ -1002,6 +1003,7 @@ mod tests {
             kps: [[250.0, 125.0]; 5],
             landmarks: vec![[750.0, 375.0]],
             landmarks_194: None,
+            visibility_142: None,
             pose_euler: None,
             skin_tone: [0.0; 3],
             regions: Some(FaceRegions {

@@ -27,7 +27,7 @@ fn owned_analysis() -> Arc<PhotoAnalysis> {
     analysis.context.faces.push(pm_ai::Face {
         bbox: [28.0, 20.0, 68.0, 78.0], score: 0.99,
         kps: [[38.0, 42.0], [58.0, 42.0], [48.0, 52.0], [40.0, 62.0], [56.0, 62.0]],
-        landmarks, landmarks_194: None, pose_euler: None, skin_tone: [0.5; 3],
+        landmarks, landmarks_194: None, visibility_142: None, pose_euler: None, skin_tone: [0.5; 3],
         regions: None, person_id: None, instance_id: None,
     });
     let mut keypoints = [[0.0; 3]; 17];

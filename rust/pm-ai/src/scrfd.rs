@@ -448,6 +448,7 @@ fn decode_scrfd_outputs_with_thresh(
                         kps,
                         landmarks: Vec::new(),
                         landmarks_194: None,
+                        visibility_142: None,
                         pose_euler: None,
                         skin_tone: [0.0; 3],
                         regions: None,

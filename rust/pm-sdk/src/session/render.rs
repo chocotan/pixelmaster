@@ -33,6 +33,7 @@ impl Session {
     #[cfg(feature = "wgpu-backend")]
     pub fn try_render_display(&mut self, recipe: &Recipe, target: &wgpu::Texture,
         region: Option<ViewportRect>, pre_warp: bool) -> Result<bool> {
+        retouch::validate_feature_geometry(&recipe.params)?;
         let manual = self.tools.is_active() && !(pre_warp && region.is_none() && self.display_warp().is_some());
         if manual || recipe.params.hdr_enabled || recipe.params.ai_denoise_amount>0.
             || self.doc.analysis.is_some() || overlays::has_active_overlays(&recipe.params)
@@ -77,6 +78,7 @@ impl Session {
     pub fn try_render_zoom_display(&mut self, recipe: &Recipe, region: ViewportRect,
         target: &wgpu::Texture, device: &wgpu::Device, queue: &wgpu::Queue) -> Result<bool> {
         let p = &recipe.params;
+        retouch::validate_feature_geometry(p)?;
         if self.owns_renderer || self.tools.is_active() || p.hdr_enabled || p.ai_denoise_amount > 0.
             || overlays::has_active_overlays(p) || self.sync.raw_owned.has_source()
         { return Ok(false); }

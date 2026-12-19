@@ -36,6 +36,7 @@ fn dummy_analysis_with_face() -> PhotoAnalysis {
         kps: [[435.0, 470.0], [565.0, 470.0], [500.0, 565.0], [455.0, 645.0], [545.0, 645.0]],
         landmarks,
         landmarks_194: None,
+        visibility_142: None,
         pose_euler: None,
         skin_tone: [0.55, 0.50, 0.45],
         regions: None,

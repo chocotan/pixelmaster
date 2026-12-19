@@ -552,6 +552,7 @@ mod tests {
             }).collect(),
             skin_tone: [0.5; 3],
             landmarks_194: None,
+            visibility_142: None,
             pose_euler: None,
             regions: None, person_id: None, instance_id: None,
         };

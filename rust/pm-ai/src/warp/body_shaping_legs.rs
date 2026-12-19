@@ -1160,6 +1160,7 @@ mod tests {
             kps: [[0.0; 2]; 5],
             landmarks: Vec::new(),
             landmarks_194: None,
+            visibility_142: None,
             pose_euler: None,
             skin_tone: [0.0; 3],
             regions: None,

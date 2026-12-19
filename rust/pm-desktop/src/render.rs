@@ -780,6 +780,9 @@ impl Renderer {
         gpu: &egui_wgpu::RenderState,
         foreground: &Foreground,
     ) -> Result<Box<Frame>> {
+        if !target.original {
+            pm_sdk::validate_retouch_availability(&photo.params)?;
+        }
         if self.session.is_none() {
             let index = gpu
                 .available_adapters

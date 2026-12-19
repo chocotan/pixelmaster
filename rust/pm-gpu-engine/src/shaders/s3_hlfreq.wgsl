@@ -89,14 +89,14 @@ fn mean_rows(@builtin(global_invocation_id) id:vec3u) {
     }
     textureStore(integer_out,vec2i(0,y),before);textureStore(integer_out,vec2i(1,y),after);textureStore(integer_out,vec2i(2,y),bounds);
 }
-fn mean64(lo:u32,hi:u32,count:u32)->u32 {
-    if count==0u {return 0u;}var remainder=0u;var quotient=0u;
+fn mean64(lo:u32,hi:u32,count:u32)->vec2u {
+    if count==0u {return vec2u(0u);}var remainder=0u;var quotient=0u;
     for(var i=63;i>=0;i--) {
         let word=select(lo,hi,i>=32);let bit=(word>>u32(i&31))&1u;
         remainder=remainder*2u+bit;quotient=quotient<<1u;
         if remainder>=count {remainder-=count;quotient|=1u;}
     }
-    return quotient;
+    return vec2u(quotient,remainder);
 }
 @compute @workgroup_size(1,1)
 fn mean_finish(@builtin(global_invocation_id) id:vec3u) {
@@ -109,14 +109,23 @@ fn mean_finish(@builtin(global_invocation_id) id:vec3u) {
         if box.y>box.x {bounds=vec4u(min(bounds.x,box.x),max(bounds.y,box.y),min(bounds.z,box.z),max(bounds.w,box.w));}
     }
     var before=vec3u(0u);var after=vec3u(0u);
-    for(var c=0u;c<3u;c++) {before[c]=mean64(lo0[c],hi0[c],count);after[c]=mean64(lo1[c],hi1[c],count);}
+    var delta=vec3f(0.);
+    for(var c=0u;c<3u;c++) {
+        let a=mean64(lo0[c],hi0[c],count);let b=mean64(lo1[c],hi1[c],count);
+        before[c]=a.x;after[c]=b.x;
+        // Body: retain the fractional low-minus-surface difference without rounding large sums to f32.
+        if p.flags.w!=0u && count>0u {
+            delta[c]=(f32(a.x)-f32(b.x))+(f32(a.y)-f32(b.y))/f32(count);
+        }
+    }
+    let body_dy=dot(delta,vec3f(0.299,0.587,0.114));
     var scale=1.;
     if bounds.y>bounds.x && bounds.w>bounds.z {
         let percent=mul(f32((bounds.y-bounds.x)*(bounds.w-bounds.z)),100.)/f32(p.size.x*p.size.y);
         scale=add(0.3,mul(clamp((percent-1.)/4.,0.,1.),0.4));
     }
     textureStore(integer_out,vec2i(0,0),vec4u(before,count));textureStore(integer_out,vec2i(1,0),vec4u(after,u32(any(before!=after))));
-    textureStore(integer_out,vec2i(2,0),vec4u(bitcast<u32>(scale),0u,0u,0u));
+    textureStore(integer_out,vec2i(2,0),vec4u(bitcast<u32>(scale),bitcast<u32>(body_dy),0u,0u));
 }
 fn lut(mean:u32,old:u32,index:u32)->u32 {
     let address=(mean*256u+old)*256u+index;return (brightness[address/4u]>>((address%4u)*8u))&255u;
@@ -238,12 +247,18 @@ fn reconstruct_face_roi(@builtin(global_invocation_id) id:vec3u) {
     let low_f=vec3f(textureLoad(low_image,xy,0).rgb);
     let surf_f=vec3f(textureLoad(surface_image,xy,0).rgb);
     let before_stat=textureLoad(statistics,vec2i(0,0),0);
-    let after_stat=textureLoad(statistics,vec2i(1,0),0);
     var dy_mean=0.;
     if before_stat.a>0u && p.region.z>0u {
-        let yb=0.299*f32(before_stat.r)+0.587*f32(before_stat.g)+0.114*f32(before_stat.b);
-        let ya=0.299*f32(after_stat.r)+0.587*f32(after_stat.g)+0.114*f32(after_stat.b);
-        let raw_dy=clamp(yb-ya,-6.,6.);
+        var dy=0.;
+        if p.flags.w!=0u {
+            dy=bitcast<f32>(textureLoad(statistics,vec2i(2,0),0).g);
+        } else {
+            let after_stat=textureLoad(statistics,vec2i(1,0),0);
+            let yb=0.299*f32(before_stat.r)+0.587*f32(before_stat.g)+0.114*f32(before_stat.b);
+            let ya=0.299*f32(after_stat.r)+0.587*f32(after_stat.g)+0.114*f32(after_stat.b);
+            dy=yb-ya;
+        }
+        let raw_dy=clamp(dy,-6.,6.);
         if abs(raw_dy)>=0.25 {dy_mean=raw_dy;}
     }
     let surf_restored=clamp(surf_f+vec3f(dy_mean),vec3f(0.),vec3f(255.));

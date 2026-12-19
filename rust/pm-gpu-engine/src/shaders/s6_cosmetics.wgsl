@@ -113,5 +113,7 @@ fn main(@builtin(global_invocation_id) id:vec3u) {
         }
     }
     rgb=lips(eyelids(face_contour(rgb,uv),uv),uv);
+    // Avoid a display round trip only when eye bright and all other makeup left the pixel unchanged.
+    if p.eyes.x>0. && all(rgb==input_display(original.rgb)) {textureStore(output,xy,original);return;}
     textureStore(output,xy,vec4f(output_rgb(rgb,original.rgb),original.a));
 }

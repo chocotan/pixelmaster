@@ -111,6 +111,7 @@ use super::face::*;
             ],
             landmarks,
             landmarks_194: None,
+            visibility_142: None,
             pose_euler: None,
             skin_tone: [0.55, 0.50, 0.45],
             regions: None,

@@ -19,6 +19,7 @@ fn passerby_face_box_normalization_prevents_phantom_corner_and_filters_weak_hall
         kps: [[2000.0, 2100.0]; 5],
         landmarks: Vec::new(),
         landmarks_194: None,
+        visibility_142: None,
         pose_euler: None,
         skin_tone: [0.6, 0.5, 0.45],
         regions: None,

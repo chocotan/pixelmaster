@@ -34,6 +34,7 @@ impl Inputs {
         photo: &PhotoEntry,
         batch: &mut Option<Result<ModelCatalogSnapshot>>,
     ) -> Result<Self> {
+        pm_sdk::validate_retouch_availability(&photo.params)?;
         let source = source_stamp(&photo.path)?;
         let document = masks::document(photo)?;
         // Pin once per submission. A broken catalog must not reject unrelated photos.

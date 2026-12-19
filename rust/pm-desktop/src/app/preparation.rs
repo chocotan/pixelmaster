@@ -16,7 +16,7 @@ pub(super) struct Preparation {
 
 struct Photo {
     path: PathBuf,
-    effects: Vec<beauty::Effect>,
+    effects: anyhow::Result<Vec<beauty::Effect>>,
 }
 
 struct Run {
@@ -55,7 +55,8 @@ impl Desktop {
             .iter()
             .map(|photo| Photo {
                 path: photo.path.clone(),
-                effects: beauty::active_models(&photo.params).collect(),
+                effects: pm_sdk::validate_retouch_availability(&photo.params)
+                    .map(|()| beauty::active_models(&photo.params).collect()),
             })
             .collect();
         let cache = self
@@ -119,6 +120,7 @@ impl Preparation {
                     let prepare = || {
                         // Join the existing Base job. Preflight the photo's releases without
                         // launching a second renderer or speculatively running retouch stages.
+                        let effects = effects?;
                         let catalog = pm_sdk::ModelCatalogSnapshot::capture()?;
                         let _guard = catalog.enter();
                         models::verify_beauty(&catalog, retouch_dir.as_deref(), effects)?;

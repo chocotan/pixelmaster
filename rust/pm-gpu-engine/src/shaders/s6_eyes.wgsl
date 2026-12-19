@@ -33,6 +33,10 @@ fn brighten(rgb:vec3f,xy:vec2i,uv:vec2f)->vec3f {
         pupil=min(roi.b,clamp(iris*1.35,0.,1.));
         hi_raw=roi.r;
     } else if eye<=0.05 {return rgb;}
+    let strength=p.eyes.x*eye;
+    let hi=select(0.,hi_raw,pupil>=0.5 && p.eyes.z>0.);
+    let has_pupil=pupil>0. && (p.eyes.w>0. || hi>0.);
+    if strength<=0. || (!has_pupil && (p.eyes.y<=0. || pupil>=1.)) {return rgb;}
     let white=curve(rgb,0u);let other=curve(rgb,1u);let highlight=curve(rgb,2u);
     let dims=vec2i(textureDimensions(source));
     let du=length(geometry_uv(xy+select(vec2i(1,0),vec2i(-1,0),xy.x+1>=dims.x))-uv);
@@ -45,12 +49,14 @@ fn brighten(rgb:vec3f,xy:vec2i,uv:vec2f)->vec3f {
     let d=rgb-blur;let sharp=clamp(other+2.11*(max(d-13./255.,vec3f(0.))-max(-d-13./255.,vec3f(0.))),vec3f(0.),vec3f(1.));
     var other_color=rgb;
     if p.eyes.w>0. {other_color=mix_rgb(rgb,mix_rgb(other,sharp,0.66*p.eyes.w),p.eyes.w);}
-    let hi=select(0.,hi_raw,pupil>=0.5 && p.eyes.z>0.);var high_color=rgb;
-    if hi>0. && p.eyes.z>0. {high_color=clamp(mix_rgb(rgb,highlight,1.79*p.eyes.z),vec3f(0.),vec3f(1.));}
-    let before=mix_rgb(other_color,high_color,hi);let sat=sample_lut(before,pupil_sat);
-    var pupil_color=mix_rgb(before,sat,0.51);
-    if pupil<=0. || (p.eyes.w<=0. && p.eyes.z<=0.) {pupil_color=rgb;}
-    return mix_rgb(rgb,mix_rgb(mix_rgb(rgb,white,p.eyes.y),pupil_color,pupil),p.eyes.x*eye);
+    var pupil_color=rgb;
+    if has_pupil {
+        var high_color=rgb;
+        if hi>0. {high_color=clamp(mix_rgb(rgb,highlight,1.79*p.eyes.z),vec3f(0.),vec3f(1.));}
+        let before=mix_rgb(other_color,high_color,hi);let sat=sample_lut(before,pupil_sat);
+        pupil_color=mix_rgb(before,sat,0.51);
+    }
+    return mix_rgb(rgb,mix_rgb(mix_rgb(rgb,white,p.eyes.y),pupil_color,pupil),strength);
 }
 fn sclera_prob(uv:vec2f)->f32 {
     let iris=semantic(uv,PM_SEM_IRIS);

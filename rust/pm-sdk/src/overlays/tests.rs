@@ -103,6 +103,7 @@ fn apply_frame_overlays_lipstick_bounded_matches_unbounded_and_respects_teeth() 
         kps: [[0.0; 2]; 5],
         landmarks: Vec::new(),
         landmarks_194: None,
+        visibility_142: None,
         pose_euler: None,
         skin_tone: [0.7, 0.58, 0.54],
         regions: Some(pm_ai::FaceRegions {

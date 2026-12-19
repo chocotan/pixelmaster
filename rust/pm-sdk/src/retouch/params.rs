@@ -108,6 +108,7 @@ impl Session {
         &self,
         params: &AdjustParams,
     ) -> Result<Option<pm_ai::model_paths::ModelCatalogGuard>> {
+        validate_feature_geometry(params)?;
         let dir = self.config.retouch_models_dir.as_deref();
         if !enabled_with_dir(params, dir) {
             return Ok(None);
@@ -330,7 +331,8 @@ fn map_degrees(p: &AdjustParams, mut selected: impl FnMut(RetouchPreset) -> bool
 }
 
 pub(crate) fn enabled_with_dir(p: &AdjustParams, dir: Option<&Path>) -> bool {
-    released_degrees(p, dir).iter().any(|&d| d != 0.0)
+    // Keep an unsupported request active without probing other models before validation.
+    p.retouch_foot_veins != 0.0 || released_degrees(p, dir).iter().any(|&d| d != 0.0)
 }
 
 pub(crate) fn l1_params(p: &AdjustParams) -> AdjustParams {
