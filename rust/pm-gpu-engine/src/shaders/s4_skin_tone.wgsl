@@ -13,7 +13,6 @@ struct Params {
 @group(0) @binding(8) var ruddy: texture_3d<f32>;
 @group(0) @binding(9) var temperature: texture_3d<f32>;
 @group(0) @binding(10) var tint: texture_3d<f32>;
-@group(0) @binding(11) var lightness: texture_3d<f32>;
 @group(0) @binding(12) var preset: texture_3d<f32>;
 @group(0) @binding(13) var<storage,read> curves: array<f32>;
 
@@ -126,23 +125,130 @@ fn translucency(rgb: vec3f, coverage: f32) -> vec3f {
     let outer=rgb*(1.-coverage)+inner*coverage;
     return prophoto(outer,coverage,false);
 }
+fn cbrt_pos(x: f32) -> f32 {
+    return select(0., pow(max(x, 1e-12), 1. / 3.), x > 1e-12);
+}
+fn linear_to_oklab(c: vec3f) -> vec3f {
+    let l=cbrt_pos(0.4122214708*c.r+0.5363325363*c.g+0.0514459929*c.b);
+    let m=cbrt_pos(0.2119034982*c.r+0.6806995451*c.g+0.1073969566*c.b);
+    let s=cbrt_pos(0.0883024619*c.r+0.2817188376*c.g+0.6299787005*c.b);
+    return vec3f(
+        0.2104542553*l+0.7936177850*m-0.0040720468*s,
+        1.9779984951*l-2.4285922050*m+0.4505937099*s,
+        0.0259040371*l+0.7827717662*m-0.8086757660*s,
+    );
+}
+fn oklab_to_linear(lab: vec3f) -> vec3f {
+    let l_=lab.x+0.3963377774*lab.y+0.2158037573*lab.z;
+    let m_=lab.x-0.1055613458*lab.y-0.0638541728*lab.z;
+    let s_=lab.x-0.0894841775*lab.y-1.2914855480*lab.z;
+    let l=l_*l_*l_; let m=m_*m_*m_; let s=s_*s_*s_;
+    return vec3f(
+         4.0767416621*l-3.3077115913*m+0.2309699292*s,
+        -1.2684380046*l+2.6097574011*m-0.3413193965*s,
+        -0.0041960863*l-0.7034186147*m+1.7076147010*s,
+    );
+}
+// Analytic bidirectional Oklab skin lightness with soft highlight ceiling (<=251.7/255),
+// black/white exact endpoint anchoring, and equal-hue chroma-protected gamut rolloff.
+fn apply_skin_lightness(rgb: vec3f, coverage: f32, amount: f32) -> vec3f {
+    if abs(amount)<=0.001 || coverage<=0.001 { return rgb; }
+    let sr=clamp(rgb,vec3f(0.),vec3f(1.));
+    let srgb_max=max(sr.r,max(sr.g,sr.b));
+    let lin=decode(sr);
+    let max_lin=max(lin.r,max(lin.g,lin.b));
+    let ok=linear_to_oklab(lin);
+    let l0=ok.x; let a0=ok.y; let b0=ok.z;
+    var cand=lin;
+    if amount>0. {
+        let u=clamp(amount,0.,1.);
+        let sh=smoothstep(0.,0.12,l0);
+        let hl_end=1.-smoothstep(0.985,1.,srgb_max);
+        let hl=max(1.-l0,0.);
+        let lift=0.108*u*sh*hl_end*(hl/(hl+0.06));
+        if lift<=1e-6 { return sr; }
+        let lt=min(l0+lift,1.);
+        let cap_v=vec3f(max(max_lin,decode(vec3f(0.987)).r));
+        cand=oklab_to_linear(vec3f(lt,a0,b0));
+        if any(cand<vec3f(0.)) || any(cand>cap_v) {
+            let s_floor=0.85;
+            let cand_fl=oklab_to_linear(vec3f(lt,a0*s_floor,b0*s_floor));
+            if all(cand_fl>=vec3f(0.)) && all(cand_fl<=cap_v) {
+                var lo_s=s_floor; var hi_s=1.;
+                for(var i=0u;i<6u;i++) {
+                    let mid=0.5*(lo_s+hi_s);
+                    let cm=oklab_to_linear(vec3f(lt,a0*mid,b0*mid));
+                    if all(cm>=vec3f(0.)) && all(cm<=cap_v) { lo_s=mid; } else { hi_s=mid; }
+                }
+                cand=clamp(oklab_to_linear(vec3f(lt,a0*lo_s,b0*lo_s)),vec3f(0.),cap_v);
+            } else {
+                var lo_t=0.; var hi_t=1.;
+                for(var i=0u;i<7u;i++) {
+                    let mid=0.5*(lo_t+hi_t);
+                    let lm=mix(l0,lt,mid); let sm=mix(1.,s_floor,mid);
+                    let cm=oklab_to_linear(vec3f(lm,a0*sm,b0*sm));
+                    if all(cm>=vec3f(0.)) && all(cm<=cap_v) { lo_t=mid; } else { hi_t=mid; }
+                }
+                let lm=mix(l0,lt,lo_t); let sm=mix(1.,s_floor,lo_t);
+                cand=clamp(oklab_to_linear(vec3f(lm,a0*sm,b0*sm)),vec3f(0.),cap_v);
+            }
+        }
+    } else {
+        let u=clamp(-amount,0.,1.);
+        let hl_anchor=1.-smoothstep(0.96,1.,srgb_max);
+        let sh_toe=smoothstep(0.,0.14,l0);
+        let drop_l=0.092*u*sh_toe*hl_anchor*(l0/(l0+0.14));
+        if drop_l<=1e-6 { return sr; }
+        let lt=clamp(l0-drop_l,0.,1.);
+        cand=oklab_to_linear(vec3f(lt,a0,b0));
+        if any(cand<vec3f(0.)) || any(cand>vec3f(1.)) {
+            var lo_s=0.; var hi_s=1.;
+            for(var i=0u;i<7u;i++) {
+                let mid=0.5*(lo_s+hi_s);
+                let cm=oklab_to_linear(vec3f(lt,a0*mid,b0*mid));
+                if all(cm>=vec3f(0.)) && all(cm<=vec3f(1.)) { lo_s=mid; } else { hi_s=mid; }
+            }
+            cand=clamp(oklab_to_linear(vec3f(lt,a0*lo_s,b0*lo_s)),vec3f(0.),vec3f(1.));
+        }
+    }
+    let out_srgb=clamp(encode(clamp(cand,vec3f(0.),vec3f(1.))),vec3f(0.),vec3f(1.));
+    return mix(sr,out_srgb,clamp(coverage,0.,1.));
+}
+// Reference SKIN_GREY monochrome protection: keep source HSL (H, S), replace only L.
+fn skin_grey_l(src: vec3f, dst: vec3f) -> vec3f {
+    let s_hi=max(src.r,max(src.g,src.b)); let s_lo=min(src.r,min(src.g,src.b));
+    let d_hi=max(dst.r,max(dst.g,dst.b)); let d_lo=min(dst.r,min(dst.g,dst.b));
+    let l_dst=0.5*(d_hi+d_lo);
+    let span=s_hi-s_lo;
+    if span<=1e-6 { return vec3f(l_dst); }
+    var hn=0.;
+    if s_hi==src.r { hn=(src.g-src.b)/span; }
+    else if s_hi==src.g { hn=2.+(src.b-src.r)/span; }
+    else { hn=4.+(src.r-src.g)/span; }
+    let h=hn/6.-floor(hn/6.);
+    let l_src=0.5*(s_hi+s_lo);
+    let sat=span/max(1.-abs(2.*l_src-1.),1e-4);
+    let f=h*6.;
+    let m=clamp(vec3f(abs(f-3.)-1.,2.-abs(f-2.),2.-abs(f-4.)),vec3f(0.),vec3f(1.));
+    let scale=(1.-abs(2.*l_dst-1.))*sat;
+    return clamp((m-0.5)*scale+l_dst,vec3f(0.),vec3f(1.));
+}
 @compute @workgroup_size(8,8)
 fn main(@builtin(global_invocation_id) id: vec3u) {
     let size=textureDimensions(output); if any(id.xy>=size) {return;}
     let xy=vec2i(id.xy); let original=textureLoad(source,xy,0);
     let uv=textureLoad(geometry,xy,0).xy;
     let protection=mask(uv,1u,false);
-    let coverage=max(mask(uv,0u,false)*(1.-protection),mask(uv,2u,false));
-    let tr_amount=p.finishing.y*0.01;
-    let enabled=any(coverage*p.amounts>vec4f(0.001)) || coverage*p.finishing.x>0.001 ||
-        coverage*tr_amount>0.001 || coverage*p.finishing.z>0.001;
+    let coverage=max(mask(uv,0u,false),mask(uv,2u,false))*(1.-protection);
+    let enabled=any(coverage*p.amounts>vec4f(0.001)) || coverage*abs(p.finishing.x)>0.001 ||
+        (p.finishing.y>0.05 && coverage>0.001) || coverage*p.finishing.z>0.001;
     if !enabled {textureStore(output,xy,vec4f(max(clean(original.rgb),vec3f(0.)),original.a));return;}
     var rgb=clamp(encode(original.rgb),vec3f(0.),vec3f(1.));
+    let src_srgb=rgb;
     rgb=apply_lut(rgb,whiten,coverage,p.amounts.x);
     rgb=apply_lut(rgb,ruddy,coverage,p.amounts.y);
     rgb=apply_lut(rgb,temperature,coverage,p.amounts.z);
     rgb=apply_lut(rgb,tint,coverage,p.amounts.w);
-    rgb=apply_lut(rgb,lightness,coverage,p.finishing.x);
     rgb=translucency(rgb,coverage);
     let pid=u32(p.finishing.w); var preset_mask=coverage;
     if pid>=1u && pid<=4u {
@@ -153,6 +259,8 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
         rgb=apply_lut(rgb,preset,preset_mask,p.finishing.z);
         if preset_mask>0.001 {rgb=prophoto(rgb,preset_mask,true);}
     }
+    rgb=apply_skin_lightness(rgb,coverage,p.finishing.x);
+    if (p.curve_rows.w & 4u)!=0u { rgb=skin_grey_l(src_srgb,rgb); }
     let linear=decode(rgb)+max(original.rgb-1.,vec3f(0.));
     textureStore(output,xy,vec4f(max(clean(linear),vec3f(0.)),original.a));
 }
@@ -163,11 +271,18 @@ fn curves_only(@builtin(global_invocation_id) id: vec3u) {
     let size=textureDimensions(output); if any(id.xy>=size) {return;}
     let xy=vec2i(id.xy); let original=textureLoad(source,xy,0);
     let uv=textureLoad(geometry,xy,0).xy;
-    let coverage=max(mask(uv,0u,false)*(1.-mask(uv,1u,false)),mask(uv,2u,false));
-    if coverage*(p.finishing.y*0.01)<=0.001 {
+    let protection=mask(uv,1u,false);
+    let coverage=max(mask(uv,0u,false),mask(uv,2u,false))*(1.-protection);
+    let has_tr=p.finishing.y>0.05 && coverage>0.001;
+    let has_light=coverage*abs(p.finishing.x)>0.001;
+    if !(has_tr || has_light) {
         textureStore(output,xy,vec4f(max(clean(original.rgb),vec3f(0.)),original.a));return;
     }
-    let rgb=translucency(clamp(encode(original.rgb),vec3f(0.),vec3f(1.)),coverage);
+    var rgb=clamp(encode(original.rgb),vec3f(0.),vec3f(1.));
+    let src_srgb=rgb;
+    rgb=translucency(rgb,coverage);
+    rgb=apply_skin_lightness(rgb,coverage,p.finishing.x);
+    if (p.curve_rows.w & 4u)!=0u { rgb=skin_grey_l(src_srgb,rgb); }
     let linear=decode(rgb)+max(original.rgb-1.,vec3f(0.));
     textureStore(output,xy,vec4f(max(clean(linear),vec3f(0.)),original.a));
 }

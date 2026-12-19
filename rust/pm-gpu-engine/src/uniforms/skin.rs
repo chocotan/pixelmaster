@@ -42,24 +42,35 @@ impl TryFrom<u8> for SkinPreset {
 
 /// Produced from the original <=512 source mip (denoise-blended when applicable),
 /// BEFORE S1/S3. Nearest source-mask samples select max(face*(1-protection),
-/// body*(1-protection)) > .5; Rec601 gamma sRGB byte-luma, F64 sum, F32 result.
+/// body*(1-protection)) > .5; HSV Value `max(R, G, B)` in gamma sRGB bytes
+/// (matching the reference pipeline), F64 sum, F32 result.
+/// Also records whole-image 32x32 monochrome detection (`max - min <= 10`,
+/// matching the reference pipeline) for S4 `SKIN_GREY` protection.
 /// The legacy producer explicitly reports 160 when fewer than 16 samples exist.
 #[derive(Clone, Copy, Debug)]
 pub struct SkinToneStats {
     mean_luma_srgb_byte: f32,
+    is_grey: bool,
 }
 impl SkinToneStats {
     pub fn new(mean_luma_srgb_byte: f32) -> Result<Self> {
+        Self::with_grey(mean_luma_srgb_byte, false)
+    }
+    pub fn with_grey(mean_luma_srgb_byte: f32, is_grey: bool) -> Result<Self> {
         ensure!(
             mean_luma_srgb_byte.is_finite() && (0.0..=255.0).contains(&mean_luma_srgb_byte),
-            "skin mean luma must be finite gamma sRGB byte-luma in 0..255"
+            "skin mean value must be finite gamma sRGB byte-value in 0..255"
         );
         Ok(Self {
             mean_luma_srgb_byte,
+            is_grey,
         })
     }
     pub fn mean_luma(self) -> f32 {
         self.mean_luma_srgb_byte
+    }
+    pub fn is_grey(self) -> bool {
+        self.is_grey
     }
 }
 
@@ -69,7 +80,7 @@ pub struct SkinToneParams {
     pub ruddy: f32,
     pub temperature: f32,
     pub tint: f32,
-    /// S4's late lightness LUT. S3 independently consumes this same product field.
+    /// S4's signed (-100..=100) perceptual Oklab skin lightness adjustment (not consumed by S3).
     pub face_bright: f32,
     pub translucency: f32,
     pub preset: SkinPreset,
@@ -81,7 +92,6 @@ impl SkinToneParams {
         for (name, value) in [
             ("whiten", self.whiten),
             ("ruddy", self.ruddy),
-            ("face_bright", self.face_bright),
             ("translucency", self.translucency),
             ("preset_amount", self.preset_amount),
         ] {
@@ -90,7 +100,11 @@ impl SkinToneParams {
                 "{name} must be finite in 0..100"
             );
         }
-        for (name, value) in [("temperature", self.temperature), ("tint", self.tint)] {
+        for (name, value) in [
+            ("temperature", self.temperature),
+            ("tint", self.tint),
+            ("face_bright", self.face_bright),
+        ] {
             ensure!(
                 value.is_finite() && (-100.0..=100.0).contains(&value),
                 "{name} must be finite in -100..100"
@@ -111,7 +125,7 @@ impl SkinToneParams {
             self.ruddy / 100.0,
             self.temperature.abs() / 100.0,
             self.tint.abs() / 100.0,
-            self.face_bright / 100.0,
+            self.face_bright.abs() / 100.0,
             self.translucency / 100.0,
             self.preset_strength(),
         ]
@@ -149,12 +163,15 @@ impl SkinToneParams {
             local_mask: [0; 4],
             translucency_hsl: [tr.2[0], tr.2[1], tr.2[2], 0.0],
             preset_hsl: [[0.0; 4]; 8],
-            // Strength is unsigned; retain LUT direction in both core and standalone node keys.
+            // Retain LUT direction bits, monochrome SKIN_GREY flag, and signed face_bright direction.
             curve_rows: [
                 tr.0 as u32,
                 tr.1 as u32,
                 0,
-                u32::from(self.temperature < 0.0) | (u32::from(self.tint < 0.0) << 1),
+                u32::from(self.temperature < 0.0)
+                    | (u32::from(self.tint < 0.0) << 1)
+                    | (u32::from(stats.is_some_and(SkinToneStats::is_grey)) << 2)
+                    | (u32::from(self.face_bright < 0.0) << 3),
             ],
         };
         const PRESETS: [[[f32; 3]; 3]; 8] = [
@@ -182,68 +199,74 @@ impl SkinToneParams {
     }
 }
 
-/// Halide 21 SSE41 folds lerps into six affine pieces BEFORE the final floor.
-/// Keep each native F32 multiply/add separate; see ml/tools/explain_skin_tone_lowering.py.
+/// Adaptive skin translucency parameter table aligned to the reference pipeline
+/// (degree table and HSV-V multiplier interpolation).
+/// - `deg <= 90`: `C` uses trunc-toward-zero `cvttsd2si(val + 0.5)`; `S` is `0.0`.
+/// - `deg > 90`: direct fast-path `B=2, C=-30, H=2, S=-5, L=55` bypassing the S clamp.
+/// - `L_eff`: rounded with `+ 0.5` after HSV-V multiplier interpolation.
 pub fn translucency(degree: f32, source_mean: f32) -> (usize, usize, [f32; 3]) {
-    let d10 = degree * 0.1;
-    let b = if degree > 90.0 {
+    if degree <= 0.0 {
+        return (0, 18, [0.0, 0.0, 0.0]);
+    }
+    let deg = f64::from(degree.clamp(0.0, 100.0));
+    let d10 = deg * 0.1;
+    let b = if deg > 90.0 {
         2
     } else {
         ((d10.clamp(5.0, 6.0) - 6.5) + d10.clamp(2.0, 3.0)).floor() as usize
     };
-    let c = if degree > 90.0 {
+    let c = if deg > 90.0 {
         -30
     } else {
-        (-0.3 * degree).round_ties_even() as i32
+        ((-0.3 * deg) + 0.5) as i32
     };
-    let h = if degree > 90.0 {
+    let h = if deg > 90.0 {
         2.0
     } else {
-        ((d10.clamp(6.0, 7.0) - 5.5) + d10.clamp(0.0, 1.0)).floor()
+        ((d10.clamp(6.0, 7.0) - 5.5) + d10.clamp(0.0, 1.0)).floor() as f32
     };
-    let s = if degree > 90.0 {
-        -5.0
+    let s = if deg > 90.0 { -5.0 } else { 0.0 };
+    let l = if deg > 90.0 {
+        55.0f64
     } else {
-        (-0.1 * degree).max(-5.0).round_ties_even()
-    };
-    let l = if degree > 90.0 {
-        55.0
-    } else {
-        let value = if degree > 50.0 {
-            degree * 0.6 + f32::from_bits(0xc0a0_0004)
+        let value = if deg > 50.0 {
+            deg * 0.6 - 5.0
         } else {
-            degree * 0.5
+            deg * 0.5
         };
         (value + 0.5).floor()
     };
     let avg = if source_mean > 1.0 {
-        source_mean.clamp(0.0, 255.0)
+        f64::from(source_mean.clamp(0.0, 255.0))
     } else {
         160.0
     };
-    let mul = if avg <= 130.0 {
-        f32::from_bits(0x3f93_3333) - avg * f32::from_bits(0x39c9_a620)
-    } else if avg <= 140.0 {
-        f32::from_bits(0x3fe0_0008) - avg * f32::from_bits(0x3ba3_d720)
-    } else if avg <= 160.0 {
-        f32::from_bits(0x3fb3_3330) - avg * f32::from_bits(0x3b23_d700)
-    } else if avg <= 180.0 {
-        f32::from_bits(0x3fe6_6668) - avg * f32::from_bits(0x3ba3_d710)
-    } else if avg <= 200.0 {
-        avg * f32::from_bits(0x3b23_d710) + f32::from_bits(0x3ee6_6660)
-    } else {
-        f32::from_bits(0x3fbf_6b0e) - avg * f32::from_bits(0x3b32_bc04)
-    };
+    const KNOTS: [(f64, f64); 7] = [
+        (0.0, 1.15),
+        (130.0, 1.10),
+        (140.0, 1.05),
+        (160.0, 1.00),
+        (180.0, 0.90),
+        (200.0, 0.95),
+        (255.0, 0.80),
+    ];
+    let mut mul = KNOTS[6].1;
+    for win in KNOTS.windows(2) {
+        let (x0, y0) = win[0];
+        let (x1, y1) = win[1];
+        if avg <= x1 {
+            let t = (avg - x0) / (x1 - x0);
+            mul = y0 + t * (y1 - y0);
+            break;
+        }
+    }
     let arg = if c < 0 {
         ((c as f32 * 0.5 - 0.5) as i32).clamp(-15, 0)
     } else {
         0
     };
-    (
-        b.min(2),
-        (18 + arg).clamp(3, 18) as usize,
-        [h, s, (l * mul).floor().clamp(0.0, 100.0)],
-    )
+    let l_eff = ((l * mul + 0.5).floor() as f32).clamp(0.0, 100.0);
+    (b.min(2), (18 + arg).clamp(3, 18) as usize, [h, s, l_eff])
 }
 
 #[repr(C)]
@@ -255,7 +278,7 @@ pub struct SkinToneUniform {
     pub local_mask: [u32; 4],
     pub translucency_hsl: [f32; 4],
     pub preset_hsl: [[f32; 4]; 8],
-    /// Brightness row, contrast row, output precision (0=F16,1=F32), LUT direction bits (cold/green).
+    /// Brightness row, contrast row, output precision (0=F16,1=F32), flags (bit0=cold, bit1=green, bit2=is_grey, bit3=face_bright<0).
     pub curve_rows: [u32; 4],
 }
 unsafe impl bytemuck::Zeroable for SkinToneUniform {}

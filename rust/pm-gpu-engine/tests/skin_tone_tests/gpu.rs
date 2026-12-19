@@ -454,7 +454,7 @@ fn missing_inputs_identity_and_complete_lut_set_budget_fail_safely() {
     drop(node);
     assert_eq!(
         registry.resident_bytes(),
-        5 * 1024 * 1024 + 33 * 33 * 33 * 4 + CURVE_ASSET_BYTES
+        4 * 1024 * 1024 + 33 * 33 * 33 * 4 + CURVE_ASSET_BYTES
     );
     assert_eq!(pool.allocated_bytes(), registry.resident_bytes());
     assert_eq!(

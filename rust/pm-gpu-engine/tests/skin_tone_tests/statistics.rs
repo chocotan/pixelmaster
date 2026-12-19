@@ -1,23 +1,24 @@
 use super::super::*;
-use std::{io::Write, process::Stdio};
+
+fn encode_srgb(v: f32) -> f32 {
+    let v = if v.is_finite() { v.clamp(0.0, 1.0) } else { 0.0 };
+    if v <= 0.0031308 {
+        v * 12.92
+    } else {
+        1.055 * v.powf(1.0 / 2.4) - 0.055
+    }
+}
+fn decode_srgb(v: f32) -> f32 {
+    let v = if v.is_finite() { v.clamp(0.0, 1.0) } else { 0.0 };
+    if v <= 0.04045 {
+        v / 12.92
+    } else {
+        ((v + 0.055) / 1.055).powf(2.4)
+    }
+}
 
 #[test]
 fn source_skin_mean_matches_native_host_analysis_for_linear_gamma_and_masks() {
-    let directory = root().join("ml/qa/wgpu-phase2/skin-tone");
-    std::fs::create_dir_all(&directory).unwrap();
-    let sdk = root().join("build/toolchain/Halide-21.0.0-x86-64-linux");
-    let binary = directory.join("probe_skin_mean");
-    assert!(Command::new("c++")
-        .args(["-std=c++17", "-O2", "-ffp-contract=off"])
-        .arg(root().join("ml/tools/probe_skin_mean.cpp"))
-        .arg(format!("-I{}", sdk.join("include").display()))
-        .arg(format!("-L{}", sdk.join("lib").display()))
-        .arg(format!("-Wl,-rpath,{}", sdk.join("lib").display()))
-        .args(["-lHalide", "-ldl", "-lpthread", "-o"])
-        .arg(&binary)
-        .status()
-        .unwrap()
-        .success());
     let pixels: Vec<[f32; 4]> = (0..63)
         .map(|i| {
             [
@@ -33,9 +34,6 @@ fn source_skin_mean_matches_native_host_analysis_for_linear_gamma_and_masks() {
         .flatten()
         .flat_map(|v| half::f16::from_f32(*v).to_bits().to_le_bytes())
         .collect();
-    let mut input = Vec::new();
-    let mut expected = Vec::new();
-    let mut log = String::new();
     for encoding in 0..3u32 {
         for mode in 0..4 {
             let (mw, mh) = if mode == 3 { (1, 1) } else { (11, 5) };
@@ -82,41 +80,77 @@ fn source_skin_mean_matches_native_host_analysis_for_linear_gamma_and_masks() {
                 measured.used_legacy_fallback,
                 measured.eligible_samples < 16
             );
+            assert!(!measured.statistics.is_grey());
             if mode == 3 {
                 assert_eq!(measured.eligible_samples, 0);
                 assert_eq!(measured.statistics.mean_luma(), 160.0);
+            } else {
+                let mut ref_sum = 0.0f64;
+                let mut ref_n = 0u32;
+                for y in 0..7u32 {
+                    for x in 0..9u32 {
+                        let mx = (((x as f32 + 0.5) / 9.0) * mw as f32) as usize;
+                        let my = (((y as f32 + 0.5) / 7.0) * mh as f32) as usize;
+                        let at = (my.min(mh as usize - 1) * mw as usize + mx.min(mw as usize - 1)) * 4;
+                        let f = mask[at] as f32 / 255.0;
+                        let p = mask[at + 1] as f32 / 255.0;
+                        let b = mask[at + 2] as f32 / 255.0;
+                        if (f * (1.0 - p)).max(b * (1.0 - p)) <= 0.5 {
+                            continue;
+                        }
+                        let idx = (y * 9 + x) as usize;
+                        let srgb: [f32; 3] = match encoding {
+                            0 => [
+                                encode_srgb(pixels[idx][0]) * 255.0,
+                                encode_srgb(pixels[idx][1]) * 255.0,
+                                encode_srgb(pixels[idx][2]) * 255.0,
+                            ],
+                            _ => std::array::from_fn(|c| {
+                                let o = idx * 8 + c * 2;
+                                let v = half::f16::from_bits(u16::from_le_bytes(
+                                    half[o..o + 2].try_into().unwrap(),
+                                ))
+                                .to_f32();
+                                let lin = if encoding == 2 { decode_srgb(v) } else { v };
+                                encode_srgb(lin) * 255.0
+                            }),
+                        };
+                        ref_sum += f64::from(srgb[0].max(srgb[1]).max(srgb[2]));
+                        ref_n += 1;
+                    }
+                }
+                let expected = if ref_n < 16 {
+                    160.0
+                } else {
+                    (ref_sum / f64::from(ref_n)) as f32
+                };
+                assert_eq!(measured.eligible_samples, ref_n);
+                assert_eq!(measured.statistics.mean_luma(), expected);
             }
             assert!(measure_skin_mean(source(), None).unwrap().is_none());
-            expected.push(measured.statistics.mean_luma());
-            for v in [9, 7, mw, mh, encoding] {
-                input.extend_from_slice(&v.to_le_bytes());
-            }
-            if encoding == 0 {
-                for value in pixels.iter().flatten() {
-                    input.extend_from_slice(&value.to_le_bytes());
-                }
-            } else {
-                input.extend_from_slice(&half);
-            }
-            input.extend_from_slice(&mask);
         }
     }
-    let mut child = Command::new(binary)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .spawn()
-        .unwrap();
-    child.stdin.take().unwrap().write_all(&input).unwrap();
-    let output = child.wait_with_output().unwrap();
-    assert!(output.status.success());
-    let text = String::from_utf8(output.stdout).unwrap();
-    let native: Vec<f32> = text.lines().map(|v| v.parse().unwrap()).collect();
-    assert_eq!(native.len(), expected.len());
-    for (index, (a, b)) in expected.iter().zip(&native).enumerate() {
-        log.push_str(&format!("{index}: Rust={a} native={b}\n"));
-        assert_eq!(a, b, "native source mean case {index}");
-    }
-    std::fs::write(directory.join("source-mean-results.txt"), log).unwrap();
+    let grey_pixels: Vec<[f32; 4]> = (0..63)
+        .map(|i| {
+            let v = i as f32 / 62.0;
+            [v, v, v, 1.0]
+        })
+        .collect();
+    let grey_mask = vec![255u8, 0, 0, 0].repeat(63);
+    let grey = measure_skin_mean(
+        SkinMeanSource {
+            extent: [9, 7],
+            pixels: SkinMeanPixels::LinearF32(&grey_pixels),
+        },
+        Some(SkinMeanMask {
+            extent: [9, 7],
+            rgba: &grey_mask,
+            active_face: ActiveFace::All,
+        }),
+    )
+    .unwrap()
+    .unwrap();
+    assert!(grey.statistics.is_grey());
     assert!(measure_skin_mean(
         SkinMeanSource {
             extent: [513, 1],

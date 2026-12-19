@@ -73,8 +73,10 @@ fn typed_controls_identity_thresholds_and_required_statistics() {
 #[test]
 fn translucency_bins_follow_degree_table_and_scene_mean_knots() {
     assert_eq!(skin::translucency(0., 160.), (0, 18, [0., 0., 0.]));
+    assert_eq!(skin::translucency(50., 160.), (1, 11, [1., 0., 25.]));
+    assert_eq!(skin::translucency(90., 160.), (2, 5, [2., 0., 49.]));
     assert_eq!(skin::translucency(100., 160.), (2, 3, [2., -5., 55.]));
-    assert_eq!(skin::translucency(100., 180.), (2, 3, [2., -5., 49.]));
+    assert_eq!(skin::translucency(100., 180.), (2, 3, [2., -5., 50.]));
     assert_eq!(skin::translucency(100., 255.), (2, 3, [2., -5., 44.]));
     assert_eq!(skin::translucency(100., 0.), skin::translucency(100., 160.));
     for degree in 0..=100 {
@@ -87,9 +89,9 @@ fn translucency_bins_follow_degree_table_and_scene_mean_knots() {
 #[test]
 fn native_f32_reassociation_precedes_integer_translucency_floor() {
     for (degree, mean, expected) in [
-        (75.0, 140.0, 41.0),
-        (57.5, 160.0, 29.0),
-        (19.0, 180.0, 8.0),
+        (75.0, 140.0, 42.0),
+        (57.5, 160.0, 30.0),
+        (19.0, 180.0, 9.0),
         (49.0, 188.0, 23.0),
     ] {
         assert_eq!(skin::translucency(degree, mean).2[2], expected);

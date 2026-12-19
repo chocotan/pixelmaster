@@ -34,10 +34,12 @@ Inputs may independently be linear `Rgba16Float` or `Rgba32Float`. Outputs must 
 
 The node implements the actual `tone_color.cpp` chain in order:
 
-1. `skinWhiten`, `skinRuddy`, signed `skinTemperature` (cold/warm), signed `skinTint` (green/magenta), then the late `faceBright` lightness LUT.
-2. Adaptive `skinTranslucency`: native degree/mean bins, measured brightness/contrast curves and uniform ProPhoto eight-sector HSL.
+1. `skinWhiten`, `skinRuddy`, signed `skinTemperature` (cold/warm), signed `skinTint` (green/magenta).
+2. Adaptive `skinTranslucency`: reference-aligned degree/HSV-V mean bins (`S=0` for `deg<=90`, `C` trunc-toward-zero, `L*mL` `+0.5` rounding), measured brightness/contrast curves and uniform ProPhoto eight-sector HSL.
 3. `skinTonePreset` 1..8 and `skinTonePresetAmount`: the reference's quantized 33³ LUT, then its Red/Orange/Yellow ProPhoto HSL adjustments. Presets 1..4 retain semantic teeth exclusion.
-4. Convert back to scene-linear once, restore `max(original-1,0)` once, keep original alpha and the reference's finite/nonnegative cleanup.
+4. Signed `faceBright` (`-100..+100`): analytic Oklab perceptual skin lightness with soft highlight ceiling (`<=251.7/255`), exact black/white endpoint anchoring, and equal-hue chroma-protected gamut rolloff (no 3D LUT required).
+5. `SKIN_GREY` monochrome protection: when the `<=512` source mip passes the 32×32 `max-min <= 10` grey detector, preserve source HSL `(H, S)` and replace only `L`.
+6. Convert back to scene-linear once, restore `max(original-1,0)` once, keep original alpha and the reference's finite/nonnegative cleanup.
 
 Color cubes operate in normalized **gamma sRGB**, using non-sRGB `Rgba8Unorm` hardware trilinear sampling at `(rgb*(N-1)+.5)/N`. ProPhoto uses the S4 matrix coefficients and the checked-in ei/ek tables; it is not the different S7 matrix. No generic filter approximation is used.
 
@@ -49,14 +51,14 @@ S3 owns spatial/AI skin processing, body/face uniformity, deoil, dark circles, t
 
 `SkinToneInputs.geometry` is a core-sized RGBA32Float field produced by **S1**. RG equals `(frame_warp.full_xy+.5)/full_source_size` **after crop, lens, long-legs and flow geometry**. Native `sampled_warp` is an IR-split copy of the same warp. These values are not output UVs. S4 samples source masks bilinearly at `uv*mask_size-.5`, repeating edge texels. Tests include affine/shear/exterior coordinates, a nonlinear mirrored/displaced field, texel centers/boundaries and an explicit output-UV counterexample.
 
-Render coverage is `max(skin*(1-protection), body)`. `has_skin=false` must come from a producer-verified empty bank; missing masks and verified empty coverage are identities. Source/mask/selection/geometry/statistics generations must all participate in `revision_hash`.
+Render coverage is `max(skin, body) * (1 - protection)`, symmetric with source statistics so `BodySkin` never penetrates `FACE_PROTECTION` (eyes/lips/brows/teeth). `has_skin=false` must come from a producer-verified empty bank; missing masks and verified empty coverage are identities. Source/mask/selection/geometry/statistics generations must all participate in `revision_hash`.
 
-`SkinToneStats` is mandatory for active translucency. Its mean is **gamma sRGB byte-luma**, not scene-linear luma and not a crop average. `measure_skin_mean(SkinMeanSource, Option<SkinMeanMask>)` now produces it independently:
+`SkinToneStats` is mandatory for active translucency and also provides monochrome `is_grey` detection for all S4 passes. Its mean is **gamma sRGB HSV Value `max(R, G, B)`** in byte units. `measure_skin_mean(SkinMeanSource, Option<SkinMeanMask>)` produces it independently:
 
 - Supply the original/denoise-blended **source-domain mip**, the first with both extents ≤512, before S1 or S3. The API accepts authoritative scene-linear F32 pixels or tagged little-endian RGBA f16. Gamma f16 is decoded before statistics; gamma-averaged substitute mips are invalid inputs to this contract.
 - Supply the already active-face-selected portrait mask. Mask sampling is **nearest** at source-mip pixel centers, independent of S1 output geometry.
-- Select `max(skin*(1-protection), body*(1-protection)) > .5`. Unlike render coverage, source statistics also protect body pixels.
-- Convert clipped linear RGB to gamma, compute F32 `0.299*R+0.587*G+0.114*B` in byte units, accumulate in F64 and return an F32 mean.
+- Select `max(skin*(1-protection), body*(1-protection)) > .5`.
+- Convert clipped linear RGB to gamma, compute F32 `max(R, G, B)` in byte units, accumulate in F64 and return an F32 mean; also box-average the source mip onto a `<=32x32` grid to set `is_grey` iff all cells have `max - min <= 10.0`.
 - Fewer than16 eligible pixels explicitly reports the native fallback160, with `used_legacy_fallback=true`. A singleton mask is not a native statistical mask. A missing mask returns `None`, leaving the caller's no-mask identity intact; it never invents a zero mean.
 
 The producer returns `SkinMeanMeasurement` with typed statistics, selected face, sample count and fallback status. No Core/SidecarStore plumbing is performed here.

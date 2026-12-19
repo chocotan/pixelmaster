@@ -11,6 +11,7 @@ pub use crate::uniforms::skin::{ActiveFace, SkinPreset, SkinToneParams, SkinTone
 pub use bindings::SkinLutBindings;
 pub use curve_asset::CURVE_ASSET_BYTES;
 pub use gpu::SkinTonePass;
+pub(crate) use statistics::is_grey_source_mip;
 pub use statistics::{
     measure_skin_mean, SkinMeanMask, SkinMeanMeasurement, SkinMeanPixels, SkinMeanSource,
 };

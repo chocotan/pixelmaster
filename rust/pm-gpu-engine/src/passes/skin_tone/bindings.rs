@@ -43,7 +43,8 @@ pub fn selected_luts(p: &SkinToneParams) -> [Option<LutId>; 6] {
                 LutId::SkinTintMagenta
             },
         ),
-        enabled(p.face_bright, LutId::SkinLightness),
+        // face_bright now uses analytic Oklab lightness in s4_skin_tone.wgsl (no 3D LUT needed).
+        None,
         preset,
     ]
 }
