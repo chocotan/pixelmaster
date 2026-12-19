@@ -15,32 +15,16 @@ fn replace(source: &mut String, canonical: &str, host: &str) -> Result<()> {
     Ok(())
 }
 
-/// Raw complete surface component, before an output-format boundary is applied.
-pub fn surface_shader_from_components(base: &str, arithmetic: NativeArithmetic) -> Result<String> {
-    let mut source = base.to_owned();
-    if arithmetic == NativeArithmetic::HostFma {
-        replace(&mut source,
-            "return quant(fma(vec3f(1.),fma(cons,vec3f(0.30),vec3f(0.)),fma(applied_byte,vec3f(0x1.67ce36p-9f),vec3f(0.))));",
-            "return quant(fma(cons,vec3f(0.30),fma(applied_byte,vec3f(0x1.67ce36p-9f),vec3f(0.))));")?;
-    } else {
-        // The pinned SSE4.1 AOT rounds each mulps/addps separately (Native84 causal traces).
-        for (original, canonical) in SURFACE_SSE41_ROUNDING {
-            replace(&mut source, original, canonical)?;
-        }
-    }
-    Ok(source)
+/// Band-pass neutral-gray surface shader uses one unified WGSL contract across both profiles.
+pub fn surface_shader_from_components(base: &str, _arithmetic: NativeArithmetic) -> Result<String> {
+    ensure!(
+        base.matches("fn skin_smooth(").count() == 1
+            && base.matches("fn pure_face_skin_mask(").count() == 1
+            && base.matches("fn finish_byte(").count() == 1,
+        "surface shader source drift"
+    );
+    Ok(base.to_owned())
 }
-
-const SURFACE_SSE41_ROUNDING: [(&str, &str); 4] = [
-    ("let coarse_coefficient=fma(-wf,0x1.1ab45p-9f,1./255.);",
-     "let coarse_coefficient=fma(1.,fma(-wf,0x1.1ab45p-9f,0.),1./255.);"),
-    ("let environment=fma(round(wide*255.),vec3f(0x1.9b34dp-10f),round(regional*255.)*0x1.34679cp-9f);",
-     "let environment=fma(vec3f(1.),fma(round(wide*255.),vec3f(0x1.9b34dp-10f),vec3f(0.)),fma(round(regional*255.),vec3f(0x1.34679cp-9f),vec3f(0.)));"),
-    ("let wide_color=fma(round(coarse*255.),vec3f(coarse_coefficient),environment*(wf*0.55));",
-     "let wide_color=fma(vec3f(1.),fma(round(coarse*255.),vec3f(coarse_coefficient),vec3f(0.)),fma(environment,vec3f(fma(wf,0.55,0.)),vec3f(0.)));"),
-    ("let low=round(clamp(fma(vec3f(wf),wide_color-fine,fine),vec3f(0.),vec3f(1.))*255.);",
-     "let low=round(clamp(fma(vec3f(1.),fma(vec3f(wf),wide_color-fine,vec3f(0.)),fine),vec3f(0.),vec3f(1.))*255.);"),
-];
 
 const GLOW_SSE41_DOMINANT: [(&str, &str); 5] = [
     ("let light=fma(rgb.b,0.114f*(1.f/255.f),fma(rgb.g,0.587f*(1.f/255.f),fma(rgb.r,0.299f*(1.f/255.f),-0.54)));",
@@ -159,29 +143,17 @@ mod tests {
     fn arithmetic_changes_only_qualified_expressions() {
         let surface = include_str!("../../shaders/s3_surface.wgsl");
         let correction = include_str!("../../shaders/s3_correction.wgsl");
-        let canonical = surface_shader_from_components(surface, NativeArithmetic::CanonicalSse41).unwrap();
-        let mut restored = canonical;
-        for (original, canonical) in SURFACE_SSE41_ROUNDING {
-            assert_eq!(surface.matches(original).count(), 1);
-            assert_eq!(restored.matches(canonical).count(), 1);
-            restored = restored.replace(canonical, original);
-            assert!(surface_shader_from_components(&surface.replace(original, ""), NativeArithmetic::CanonicalSse41).is_err());
-            assert!(surface_shader_from_components(&format!("{surface}{original}"), NativeArithmetic::CanonicalSse41).is_err());
+        for profile in [NativeArithmetic::HostFma, NativeArithmetic::CanonicalSse41] {
+            assert_eq!(surface_shader_from_components(surface, profile).unwrap(), surface);
+            assert!(surface_shader_from_components("", profile).is_err());
         }
-        assert_eq!(restored, surface);
         assert_eq!(correction_shader_from_components(correction, NativeArithmetic::CanonicalSse41).unwrap(), correction);
-        let host = surface_shader_from_components(surface, NativeArithmetic::HostFma).unwrap();
-        assert_eq!(host, surface.replace(
-            "return quant(fma(vec3f(1.),fma(cons,vec3f(0.30),vec3f(0.)),fma(applied_byte,vec3f(0x1.67ce36p-9f),vec3f(0.))));",
-            "return quant(fma(cons,vec3f(0.30),fma(applied_byte,vec3f(0x1.67ce36p-9f),vec3f(0.))));"));
         let host = correction_shader_from_components(correction, NativeArithmetic::HostFma).unwrap();
         assert_eq!(host, correction.replace(
             "let range=s3_source_add(s3_source_mul(hi,1./1020.),-min(s3_source_mul(lo,1./1020.),1.));",
             "let range=fma(hi,1./1020.,-min(fma(lo,1./1020.,0.),1.));").replace(
             "let left=fma(a,vec3f(1.-t),vec3f(0.));let right=fma(b,vec3f(t),vec3f(0.));\n    return fma(vec3f(1.),left,right);",
             "return weighted(a,b,t);"));
-        assert!(surface_shader_from_components("", NativeArithmetic::HostFma).is_err());
-        assert!(surface_shader_from_components("", NativeArithmetic::CanonicalSse41).is_err());
         assert!(correction_shader_from_components("", NativeArithmetic::HostFma).is_err());
     }
 }

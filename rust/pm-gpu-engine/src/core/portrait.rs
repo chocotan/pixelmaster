@@ -166,7 +166,7 @@ impl PortraitStage {
             sidecars: fingerprint(&(
                 portrait.version,
                 geometry_key.fingerprint(),
-                portrait.statistics.map(|s| s.mean_luma().to_bits()),
+                portrait.statistics.map(|s| (s.mean_luma().to_bits(), s.is_grey())),
             )),
             roi,
         };

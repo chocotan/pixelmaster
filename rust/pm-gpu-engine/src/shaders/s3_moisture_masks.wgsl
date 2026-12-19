@@ -16,11 +16,11 @@ fn c_lut(bin:i32)->i32 {let index=u.size.z*11u+u32(clamp(bin,0,10));return table
 @compute @workgroup_size(8,8)
 fn init(@builtin(global_invocation_id) id:vec3u) {
     if any(id.xy>=u.size.xy) {return;}let xy=vec2i(id.xy);let lv=i32(u.size.z);let deepest=lv==4;
-    let guide=cb(select(vec2i(xy.x&~1,xy.y>>1),xy,deepest));let bin=(guide.x&65535)>>11;
+    let guide=cb(select(vec2i(xy.x>>1,xy.y>>1),xy,deepest));let bin=(guide.x&65535)>>11;
     var ty=y_lut(bin);if !deepest&&bin<=9 {let f=guide.x&0x7ff;ty=(f*y_lut(bin+1)+(2048-f)*y_lut(bin))>>11;}
     if lv==1&&guide.x<0x800 {ty=ty>>4;}
-    var tc=c_lut(bin);if lv>1&&guide.z>0 {let texture=max(0,guide.z-abs(guide.y));let scale=select(64,16*lv,lv<4);tc-=((abs(bin-5)+6)*scale*texture)>>(u.size.z+7u);}
-    let center=ca(xy);let thresholds=vec3i(ty,tc,tc);var result=vec3i(0);
+    let tc1=c_lut(bin);var tc2=tc1;if lv>1&&guide.z>0 {let texture=max(0,guide.z-abs(guide.y));let scale=select(64,16*lv,lv<4);tc2-=((abs(bin-5)+6)*scale*texture)>>(u.size.z+7u);}
+    let center=ca(xy);let thresholds=vec3i(ty,tc1,tc2);var result=vec3i(0);
     let offsets=array<vec2i,8>(vec2i(-2,-2),vec2i(2,2),vec2i(-2,2),vec2i(2,-2),vec2i(0,3),vec2i(0,-3),vec2i(3,0),vec2i(-3,0));
     for(var k=0u;k<8u;k++) {let q=xy+offsets[k];if inside(q) {
         let z=thresholds-abs(center-ca(q));let value=select(select(vec3i(0),vec3i(4),z<(thresholds>>vec3u(2u,8u,8u))),vec3i(3),z<(thresholds>>vec3u(3u,10u,10u)));

@@ -47,6 +47,10 @@ impl PortraitStreamPlan {
                 "stream moisture controls differ from original DAG"
             );
         }
+        ensure!(
+            !native.uses_hlf_mask() || epoch.hlf_mask.is_some(),
+            "stream per-face ROI HLF requires an uploaded face HLF mask"
+        );
         let plan = Self {
             native,
             epoch,
@@ -309,7 +313,7 @@ impl PortraitStreamPlan {
                 entry == "finish_byte",
             ),
             ("frequency", "triangular") => axis(integer(20)?,integer(48)?!=0),
-            ("frequency", "surface") => [integer(24)?;2],
+            ("frequency", "surface" | "surface_joint_rgb") => [integer(24)?;2],
             ("clarity", "finish_byte") | ("runtime_clarity", "finish") => {
                 [float(20)?.abs().ceil() as u32 + 1; 2]
             }
@@ -318,14 +322,24 @@ impl PortraitStreamPlan {
             | ("surface", "finish_byte")
             | ("glow", "dominant_rows" | "dominant_finish")
             | ("unification", "unify" | "unify_face")
-            | ("frequency", "resize_byte" | "mean_rows" | "mean_finish" | "reconstruct_byte" | "combine_byte")
+            | (
+                "frequency",
+                "resize_byte"
+                    | "mean_rows"
+                    | "mean_finish"
+                    | "reconstruct_byte"
+                    | "reconstruct_face_roi"
+                    | "combine_byte"
+                    | "extract_face_roi"
+                    | "composite_face_roi",
+            )
             | ("exit", "finish")
             | ("copy", "copy") => [0; 2],
             _ => anyhow::bail!("unclassified production stream kernel footprint: {module}/{entry}"),
         })
     }
     pub(super) fn has_hlf(&self)->bool {
-        self.native.operations().iter().any(|o|matches!(o,Operation::Compute(c) if c.module=="frequency"))
+        self.native.needs_hlf_lut()
     }
     pub fn memory_plan(&self) -> Result<CheckpointMemory> {
         let max_halo = self

@@ -1,6 +1,6 @@
-// Early production portrait.h chain: original-byte references -> skin_smooth
-// -> neutral-gray soft light -> linear-light deoil. No generic blur substitute.
-struct Params { size:vec4u, effects:vec4f, blur:vec4u, mixing:vec4f }
+// S3 surface chain: original-byte references -> band-pass neutral-gray Dodge & Burn
+// skin_smooth (pure FaceSkin) -> neutral-gray soft light -> linear-light deoil.
+struct Params { size:vec4u, effects:vec4f, blur:vec4u, bank:vec4u }
 @group(0) @binding(0) var original:texture_2d<f32>;
 @group(0) @binding(1) var face_mask:texture_2d<f32>;
 @group(0) @binding(2) var source_fields:texture_2d<f32>;
@@ -15,10 +15,10 @@ struct Params { size:vec4u, effects:vec4f, blur:vec4u, mixing:vec4f }
 @group(0) @binding(11) var mask_out:texture_storage_2d<rgba8uint,write>;
 @group(0) @binding(12) var linear_out:texture_storage_2d<rgba16float,write>;
 @group(0) @binding(13) var<uniform> p:Params;
-@group(0) @binding(14) var<storage,read> high_code:array<u32>;
-fn encoded_high(index:u32)->f32 {return f32((high_code[index/4u]>>((index%4u)*8u))&255u);}
+@group(0) @binding(14) var<storage,read> semantic_bank:array<u32>;
 fn edge(v:vec2i)->vec2i {return clamp(v,vec2i(0),vec2i(p.size.xy)-1);}
 fn smooth_unit(x:f32)->f32 {let t=clamp(x,0.,1.);return t*t*(3.-2.*t);}
+fn smoothstep_unit(e0:f32,e1:f32,x:f32)->f32 {let t=clamp((x-e0)/(e1-e0),0.,1.);return t*t*(3.-2.*t);}
 fn encode(v0:vec3f)->vec3f {let v=max(v0,vec3f(0.));return select(1.055*pow(v,vec3f(1./2.4))-0.055,v*12.92,v<=vec3f(0.0031308));}
 // Original SSE4.1 AOT rounds each mul/add separately, including encode then *255.
 fn s3_source_mul(a:f32,b:f32)->f32 {return fma(a,b,0.);}
@@ -156,35 +156,39 @@ fn skin_wide(@builtin(global_invocation_id) id:vec3u) {
     let numerator=fma(sum,vec3f(1./255.),vec3f(0.));let quotient=numerator/norm;
     textureStore(byte_out,xy,vec4u(vec3u(round(clamp(quotient+fma(-quotient,vec3f(norm),numerator)/norm,vec3f(0.),vec3f(1.))*255.)),0u));
 }
-fn skin_smooth(cur:vec3f,fine:vec3f,coarse:vec3f,regional:vec3f,wide:vec3f,mask:f32)->vec3f {
-    let amount=p.effects.x;let keep=p.effects.y;if amount<=0. || mask<=0. {return cur;}
-    let byte_difference=round(cur*255.)-round(fine*255.);
-    let variance=min((byte_difference*byte_difference)*0x1.93058ep-11f,vec3f(1.));let total=(variance.r+variance.g)+variance.b;
-    let wf_den=fma(total,1./3.,0.1);let wf_num=fma(-total,0.3,0.);let wf_quotient=wf_num/wf_den;
-    let wf=clamp(1.+(wf_quotient+fma(-wf_quotient,wf_den,wf_num)/wf_den),0.,1.);
-    let coarse_coefficient=fma(-wf,0x1.1ab45p-9f,1./255.);
-    // production.s: round regional/product, fuse wide; round environment/product, fuse coarse.
-    let environment=fma(round(wide*255.),vec3f(0x1.9b34dp-10f),round(regional*255.)*0x1.34679cp-9f);
-    let wide_color=fma(round(coarse*255.),vec3f(coarse_coefficient),environment*(wf*0.55));
-    let ret_degree=amount*0.55;let protect=clamp((min(cur.r,wide_color.r-0.1)-0.2)*4.,0.,1.);
-    let ret_high=((ret_degree*(2.*keep-0.5))*wf)*(clamp(min(cur.r,wide_color.r-0.1)*4.,0.8,1.8)-0.8);
-    // The strict consumer recomputes variance with division, rather than *1/3.
-    let consumer_difference=(cur-fine)*7.07;let consumer_variance=min(consumer_difference*consumer_difference,vec3f(1.));
-    let cm=((consumer_variance.r+consumer_variance.g)+consumer_variance.b)/3.;let consumer_wf=(1.-0.9)+(1.-cm/(cm+0.1))*0.9;
-    let t_cons=(consumer_wf*protect)*ret_degree;
-    let retouched=weighted(cur,wide_color,t_cons)+fma(cur-fine,vec3f(ret_high),vec3f(0.));
-    let clipped=clamp(retouched-cur,vec3f(-0.35),vec3f(0.35));let cons=clamp(weighted(cur,cur+clipped,mask),vec3f(0.),vec3f(1.));
-    let low=round(clamp(fma(vec3f(wf),wide_color-fine,fine),vec3f(0.),vec3f(1.))*255.);
-    let high_index=vec3u(round(cur*255.))*256u+vec3u(round(fine*255.));
-    let high=vec3f(encoded_high(high_index.r),encoded_high(high_index.g),encoded_high(high_index.b));
-    let gain=p.mixing.y;
-    let gained=fma(2.*(high-128.),vec3f(gain),vec3f(0.));
-    let reconstructed=vec3f(vec3i(clamp(low+gained,vec3f(0.),vec3f(255.))));
-    let a=p.mixing.x;
-    let orig=round(cur*255.);let mixed=vec3f(vec3i(weighted(orig,reconstructed,a)));
-    let applied_byte=vec3f(vec3u(weighted(orig,mixed,mask)));
-    // SSE4.1 rounds both products before adding; (1/255)*(1-0.30) is folded.
-    return quant(fma(vec3f(1.),fma(cons,vec3f(0.30),vec3f(0.)),fma(applied_byte,vec3f(0x1.67ce36p-9f),vec3f(0.))));
+fn skin_smooth(cur:vec3f,fine:vec3f,coarse:vec3f,regional:vec3f,_wide:vec3f,mask:f32)->vec3f {
+    let s=clamp(p.effects.x,0.,1.);
+    if s<=0. || mask<=0. {return cur;}
+    // 1. Smooth perceptual curve: 30 -> 0.226, 60 -> 0.516, 100 -> 1.000
+    let w_slider=0.65*s+0.35*s*s;
+    let fy=luma(fine);
+    let cy=luma(coarse);
+    let ry=luma(regional);
+    // 2. Triple edge/blush protection gate (lids, nostrils, lips, hair, blush)
+    let edge_micro=luma(abs(cur-fine));
+    let edge_meso=abs(cy-fy);
+    let d_cf=coarse-fine;
+    let chroma_jump=max(max(abs(d_cf.r-(cy-fy)),abs(d_cf.g-(cy-fy))),abs(d_cf.b-(cy-fy)));
+    let wf=(1./(1.+(edge_micro/0.040)*(edge_micro/0.040)))
+        *(1./(1.+(edge_meso/0.100)*(edge_meso/0.100)))
+        *(1./(1.+(chroma_jump/0.035)*(chroma_jump/0.035)));
+    // 3. Dodge-primary band-pass local unevenness target (preserves macro 3D light)
+    let dy_meso=cy-fy;
+    let dy_env_lift=clamp(ry-cy,0.,0.055);
+    let border_safe=clamp((mask-0.15)/0.70,0.,1.);
+    let raw_dy=(max(dy_meso,0.)*0.72+dy_env_lift*0.32+min(dy_meso,0.)*0.18)
+        *(0.35+0.65*border_safe);
+    // 4. Asymmetric rational soft-cap (reference-aligned ceiling after downstream tone curve)
+    let cap=select(0.015,0.034,raw_dy>=0.);
+    let dy_capped=(cap*raw_dy)/sqrt(cap*cap+raw_dy*raw_dy+1e-8);
+    // 5. Tone protection (shadow anchor + bright-skin highlight roll-off)
+    let shadow_guard=smoothstep_unit(0.08,0.22,fy);
+    let hi_guard=select(smoothstep_unit(0.98,0.82,fy),smoothstep_unit(0.92,0.68,fy),dy_capped>=0.);
+    let dy=dy_capped*wf*shadow_guard*hi_guard*w_slider;
+    // 6. Pure additive luminance-proportional neutral-gray residual (clamped channel ratio protects blush)
+    let ratio=min(cur/max(fy,0.08),vec3f(1.25));
+    let delta=ratio*(dy*0.85)+vec3f(dy*0.15);
+    return quant(clamp(cur+delta*mask,vec3f(0.),vec3f(1.)));
 }
 fn neutral_gray(cur:vec3f,fine:vec3f,coarse:vec3f,regional:vec3f,wide:vec3f,mask:f32)->vec3f {
     let stereo=p.effects.z;if stereo<=0.||mask<=0. {return cur;}
@@ -205,12 +209,32 @@ fn deoil(cur:vec3f,coarse:vec3f,wide:vec3f,mask:f32)->vec3f {
     let matte=clamp(encode(max(linear-oil,vec3f(0.))),vec3f(0.),vec3f(1.));
     return quant(weighted(cur,matte,mask));
 }
+fn bank_byte(q0:vec2i,channel:u32)->f32 {
+    let q=vec2u(clamp(q0,vec2i(0),vec2i(p.bank.xy)-1));let index=(q.y*p.bank.x+q.x)*68u+channel;
+    return f32((semantic_bank[index/4u]>>((index%4u)*8u))&255u);
+}
+fn semantic(xy:vec2i,channel:u32)->f32 {
+    let pos=textureLoad(source_fields,xy,0).rg*vec2f(p.bank.xy)-0.5;let q=vec2i(floor(pos));let t=fract(pos);
+    let top=mix(bank_byte(q,channel),bank_byte(q+vec2i(1,0),channel),t.x);
+    let bottom=mix(bank_byte(q+vec2i(0,1),channel),bank_byte(q+vec2i(1,1),channel),t.x);
+    return clamp(mix(top,bottom,t.y)*(1./255.),0.,1.);
+}
+fn pure_face_skin_mask(xy:vec2i,face_and_neck_prot:f32)->f32 {
+    if p.bank.z==0u || face_and_neck_prot<=0. {return face_and_neck_prot;}
+    var face_only=0.;
+    for(var slot=0u;slot<4u;slot++) {
+        // LocalToneSemantic::FaceSkin == 3, strictly excludes NeckSkin (13).
+        face_only=max(face_only,semantic(xy,slot*17u+3u));
+    }
+    return min(face_and_neck_prot,face_only);
+}
 fn surface_colour(xy:vec2i)->vec3f {
     let m=textureLoad(masks,xy,0).rg;
     let fine=vec3f(textureLoad(fine_image,xy,0).rgb)*(1./255.);let coarse=vec3f(textureLoad(coarse_image,xy,0).rgb)*(1./255.);
     let regional=vec3f(textureLoad(reference_image,xy,0).rgb)*(1./255.);let wide=vec3f(textureLoad(wide_image,xy,0).rgb)*(1./255.);
     var cur=vec3f(textureLoad(source_byte,xy,0).rgb)*(1./255.);let face=f32(m.x)*(1./255.);
-    cur=skin_smooth(cur,fine,coarse,regional,wide,face);cur=neutral_gray(cur,fine,coarse,regional,wide,face);cur=deoil(cur,coarse,wide,face);
+    let face_only=pure_face_skin_mask(xy,face);
+    cur=skin_smooth(cur,fine,coarse,regional,wide,face_only);cur=neutral_gray(cur,fine,coarse,regional,wide,face_only);cur=deoil(cur,coarse,wide,face);
     return cur;
 }
 @compute @workgroup_size(8,8)

@@ -27,6 +27,9 @@ pub(super) fn sidecars(
         "exit" => "exit_gather",
         "runtime_clarity" => "runtime_clarity_gather",
         "unification" if op.entry == "unify" => "semantic_gather",
+        "surface" if op.entry == "finish_byte" && epoch.semantics.is_some() => {
+            "surface_semantic_gather"
+        }
         _ => return Ok(None),
     };
     let field_binding = if op.module == "unification" { 7 } else { 2 };
@@ -77,7 +80,7 @@ pub(super) fn sidecars(
         uploads.push(u);
     }
     check()?;
-    if op.module == "unification" {
+    if matches!(op.module, "unification" | "surface") {
         let descriptor = epoch
             .semantics
             .as_ref()

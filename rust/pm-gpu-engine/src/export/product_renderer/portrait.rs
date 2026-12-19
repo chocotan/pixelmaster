@@ -10,13 +10,21 @@ impl SemanticReader for SemanticBorrow<'_> {
     fn verify(&self)->Result<()> {self.0.verify()}
     fn read_window(&mut self,w:crate::export::SourceWindow,d:&mut[u8])->Result<()> {self.0.read_window(w,d)}
 }
+struct VerifiedBorrow<'a>(&'a mut dyn VerifiedReader);
+impl crate::export::SourceReader for VerifiedBorrow<'_> {
+    fn descriptor(&self)->crate::export::SourceDescriptor {self.0.descriptor()}
+    fn read_window(&mut self,w:crate::export::SourceWindow,d:&mut[u8])->Result<()> {self.0.read_window(w,d)}
+}
+impl VerifiedReader for VerifiedBorrow<'_> {
+    fn verify(&self)->Result<()> {self.0.verify()}
+}
 
 impl PreparedS2Canvas {
     /// Consumes S2's private scene/fields after S3's final use. Global checkpoints,
     /// dominant, Moisture OriginalCanvas and all 60 stages stay in the existing DAG.
     #[allow(clippy::too_many_arguments)]
     pub fn run_portrait<'ctx>(mut self,ctx:&'ctx GpuContext,pool:&mut TexturePool,plan:&PortraitStreamPlan,
-        face_body:&mut dyn VerifiedReader,occupancy:&mut dyn VerifiedReader,semantics:Option<&mut dyn SemanticReader>,
+        face_body:&mut dyn VerifiedReader,hlf_mask:Option<&mut dyn VerifiedReader>,occupancy:&mut dyn VerifiedReader,semantics:Option<&mut dyn SemanticReader>,
         statistics:Option<&PortraitStatistics>,directory:&std::path::Path,ledger:Arc<dyn CheckpointLedger>,
         current:&impl JobSnapshotCurrent)->Result<StreamCandidate<'ctx>> {
         let epoch=plan.epoch();epoch.validate()?;
@@ -30,8 +38,10 @@ impl PreparedS2Canvas {
             && epoch.pins.ai_aux==pins.ai_aux&&epoch.pins.tensor==pins.tensor,
             "S3 stream pins differ from the immutable product SourceSnapshot");
         current.check(&self.snapshot,ExportPoint::BeforeTile)?;
+        let mut hlf = hlf_mask.map(VerifiedBorrow);
         let mut semantic = semantics.map(SemanticBorrow);
-        let mut inputs=StreamInputs {source:&mut self.scene,fields:&mut self.source_fields,face_body,occupancy,
+        let mut inputs=StreamInputs {source:&mut self.scene,fields:&mut self.source_fields,face_body,
+            hlf_mask:hlf.as_mut().map(|r|r as &mut dyn VerifiedReader),occupancy,
             semantics:semantic.as_mut().map(|r|r as &mut dyn SemanticReader),statistics};
         let result=plan.run(ctx,pool,&mut inputs,directory,ledger,|_,event|current.check(&self.snapshot,match event.point {
             StreamPoint::BeforeStage=>ExportPoint::BeforeTile,StreamPoint::BeforeGather=>ExportPoint::BeforeGather,

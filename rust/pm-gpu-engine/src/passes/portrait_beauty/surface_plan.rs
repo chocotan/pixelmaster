@@ -73,39 +73,49 @@ impl SurfacePlan {
             output: Some(Source),
             blur: [0; 4],
         });
-        let stride = (width.min(height) as f32 / 1366.)
-            .clamp(1., 4.)
-            .round_ties_even() as u32;
-        let mut lowpass = |source, final_image, radius, extra_stride| {
+        let scale = (width.min(height) as f32 / 1366.).clamp(1., 4.);
+        let stride = scale.round_ties_even() as u32;
+        let (fine_r1, fine_r2, fine_s2) = if stride == 1 {
+            (dense_triangular_radius(triangular_sigma(3, 1) * scale, 3, 6), 0, 0)
+        } else {
+            dilated_triangular_schedule(triangular_sigma(3, 1) * scale, 3..=6, 1..=4, 4, 15)
+        };
+        let (coarse_r1, coarse_r2, coarse_s2) = if stride == 1 {
+            (dense_triangular_radius(triangular_sigma(9, 1) * scale, 9, 15), 0, 0)
+        } else {
+            dilated_triangular_schedule(triangular_sigma(9, 1) * scale, 8..=14, 2..=4, 12, 36)
+        };
+        let mut lowpass = |source, final_image, r1, r2, s2| {
             plan.stages.push(SurfaceStage {
                 entry: "triangular",
                 source: Some(source),
                 output: Some(TemporaryA),
-                blur: [radius, 1, 0, 0],
+                blur: [r1, 1, 0, 0],
             });
             plan.stages.push(SurfaceStage {
                 entry: "triangular",
                 source: Some(TemporaryA),
                 output: Some(if stride > 1 { TemporaryB } else { final_image }),
-                blur: [radius, 1, 0, 1],
+                blur: [r1, 1, 0, 1],
             });
             if stride > 1 {
+                let offset = ((r2 + 1) * (r2 + 1)) / 2;
                 plan.stages.push(SurfaceStage {
                     entry: "triangular",
                     source: Some(TemporaryB),
                     output: Some(TemporaryA),
-                    blur: [3, extra_stride, 8, 0],
+                    blur: [r2, s2, offset, 0],
                 });
                 plan.stages.push(SurfaceStage {
                     entry: "triangular",
                     source: Some(TemporaryA),
                     output: Some(final_image),
-                    blur: [3, extra_stride, 8, 1],
+                    blur: [r2, s2, offset, 1],
                 });
             }
         };
-        lowpass(Source, Fine, 3, stride);
-        lowpass(Fine, Coarse, 9, stride * 3);
+        lowpass(Source, Fine, fine_r1, fine_r2, fine_s2);
+        lowpass(Fine, Coarse, coarse_r1, coarse_r2, coarse_s2);
         plan.stages.push(SurfaceStage {
             entry: "skin_reference",
             source: None,
@@ -126,8 +136,8 @@ impl SurfacePlan {
         });
         let last = plan.stages.len() as u8 - 1;
         let coarse = if stride > 1 { 8 } else { 4 };
-        let halo_fine = 3 + if stride > 1 { 3 * stride } else { 0 };
-        let halo_coarse = halo_fine + 9 + if stride > 1 { 9 * stride } else { 0 };
+        let halo_fine = fine_r1 + fine_r2 * fine_s2;
+        let halo_coarse = halo_fine + coarse_r1 + coarse_r2 * coarse_s2;
         let regional_halo = halo_coarse + 2 * (width.min(height) / 320).clamp(4, 16);
         let wide_halo = regional_halo + 2 * (width.min(height) / 96).clamp(4, 48);
         let key = TextureKey {
@@ -237,4 +247,45 @@ fn validate_images(images:&[&wgpu::Texture;8],plan:&SurfacePlan)->Result<()> {
             }
         }
         Ok(())
+}
+
+/// Standard deviation of a 1D triangular kernel `w[k] = r + 1 - |k|` with tap stride `s`.
+fn triangular_sigma(radius: u32, stride: u32) -> f32 {
+    let r = radius as f32;
+    (stride as f32) * (r * (r + 2.) / 6.).sqrt()
+}
+
+/// Dense single-pass radius matching `target_sigma`, preserving exact legacy `(3, 9)` at `scale == 1.0`.
+fn dense_triangular_radius(target_sigma: f32, r_min: u32, r_max: u32) -> u32 {
+    let r = ((1. + 6. * target_sigma * target_sigma).sqrt() - 1.).round_ties_even() as u32;
+    r.clamp(r_min, r_max)
+}
+
+/// Anti-aliased (`s2 <= r1 + 1`) 2-pass triangular schedule with bounded single-stage halo `r2 * s2 <= max_halo`.
+fn dilated_triangular_schedule(
+    target_sigma: f32,
+    r1_range: std::ops::RangeInclusive<u32>,
+    r2_range: std::ops::RangeInclusive<u32>,
+    s2_max: u32,
+    max_halo: u32,
+) -> (u32, u32, u32) {
+    let mut best: Option<((u32, u32, u32), (u32, u32, u32))> = None;
+    for r1 in r1_range {
+        let var1 = triangular_sigma(r1, 1).powi(2);
+        let s_hi = s2_max.min(r1 + 1);
+        for r2 in r2_range.clone() {
+            for s2 in 2..=s_hi {
+                if r2 * s2 > max_halo {
+                    continue;
+                }
+                let sigma = (var1 + triangular_sigma(r2, s2).powi(2)).sqrt();
+                let err_key = ((sigma - target_sigma).abs() * 10_000.).round() as u32;
+                let key = (err_key, r1 + r2, s2);
+                if best.is_none_or(|(best_key, _)| key < best_key) {
+                    best = Some((key, (r1, r2, s2)));
+                }
+            }
+        }
+    }
+    best.expect("valid dilated triangular schedule").1
 }

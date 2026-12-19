@@ -1,9 +1,25 @@
-//! Shared full-frame byte DAG used by composition and the standalone frequency leaf.
+//! Shared byte DAG for HLF: per-face local ROI Joint-RGB path for Face, full-frame path for Body/legacy.
 use super::{CompositionPlan, TextureRef};
-use super::super::{blur::FrequencyUniform, hlf_math::{self, Preset}};
+use super::super::{
+    blur::FrequencyUniform,
+    hlf_math::{self, FaceHlfPlan, PlannedFaceHlfRegion, Preset},
+};
 use anyhow::{ensure, Result};
 
-pub const ENTRIES: &[&str] = &["resize_byte", "triangular", "surface", "mean_rows", "mean_finish", "reconstruct_byte", "combine_byte"];
+pub const ENTRIES: &[&str] = &[
+    "resize_byte",
+    "triangular",
+    "surface",
+    "mean_rows",
+    "mean_finish",
+    "reconstruct_byte",
+    "combine_byte",
+    "extract_face_roi",
+    "surface_joint_rgb",
+    "reconstruct_face_roi",
+    "composite_face_roi",
+    "combine_face_and_body",
+];
 
 fn stage(plan: &mut CompositionPlan, entry: &'static str, textures: Vec<(u32, TextureRef)>, u: FrequencyUniform, table: bool, groups: [u32; 2], data: Vec<u8>) {
     debug_assert_eq!(u.controls[3].to_bits(),0,"HLF runtime-zero rounding barrier must remain positive zero");
@@ -23,47 +39,211 @@ fn resize(plan: &mut CompositionPlan, source: usize, size: [u32; 2], mut u: Freq
     stage(plan, "resize_byte", vec![(0, Image(source)), (8, Write(output))], u, false, size.map(|v| v.div_ceil(8)), bytemuck::cast_slice(&axes).to_vec());
     output
 }
+fn append_face_roi(
+    plan: &mut CompositionPlan,
+    source: usize,
+    control: [f32; 4],
+    region: PlannedFaceHlfRegion,
+    canvas_scale: f32,
+) -> Result<usize> {
+    use TextureRef::*;
+    let size = plan.size;
+    let [rx, ry, rw, rh] = region.rect;
+    let roi_size = [rw, rh];
+    let roi_groups = roi_size.map(|v| v.div_ceil(8));
+    let full_groups = size.map(|v| v.div_ceil(8));
+    let r = hlf_math::resolve_for_face_roi(roi_size, region.full_roi_side, canvas_scale, control[2] / 100.);
+    ensure!(r.processing.iter().all(|v| *v > 0), "HLF face ROI resolved processing dimensions are empty");
+    let work_size = hlf_math::work_size(roi_size);
+    let dec_r = hlf_math::clipped_radius(r.decomposition_radius, work_size);
+
+    // 1) Extract compact local ROI source RGB8 + warped pure face mask & state318 permission.
+    let roi_src = plan.image("HLF face ROI RGB8", wgpu::TextureFormat::Rgba8Uint, roi_size);
+    let roi_mask = plan.image("HLF face ROI mask and state318", wgpu::TextureFormat::Rgba8Uint, roi_size);
+    let extract_u = FrequencyUniform {
+        size: [rw, rh, size[0], size[1]],
+        region: [region.face_id, rx, ry, 0],
+        controls: [0.; 4],
+        flags: [0; 4],
+    };
+    stage(
+        plan,
+        "extract_face_roi",
+        vec![(0, Image(source)), (6, Fields), (5, HlfMask), (8, Write(roi_src)), (10, Write(roi_mask))],
+        extract_u,
+        false,
+        roi_groups,
+        vec![],
+    );
+
+    // 2) Frequency decomposition inside local ROI.
+    let mut u = FrequencyUniform {
+        size: [rw, rh, rw, rh],
+        region: [0, dec_r, r.radius, r.range],
+        controls: [control[0] / 100., control[1] / 100., control[2] / 100., 0.],
+        flags: [0; 4],
+    };
+    let work = resize(plan, roi_src, work_size, u);
+    u.size = [work_size[0], work_size[1], work_size[0], work_size[1]];
+    let mut current = work;
+    for axis in 0..2 {
+        u.flags[0] = axis;
+        let output = plan.image("HLF face ROI triangular axis", wgpu::TextureFormat::Rgba8Uint, work_size);
+        stage(plan, "triangular", vec![(0, Image(current)), (8, Write(output))], u, false, work_size.map(|v| v.div_ceil(8)), vec![]);
+        current = output;
+    }
+    u.flags[0] = 0;
+    let low = resize(plan, current, roi_size, u);
+
+    // 3) Chroma-safe Joint-RGB L-inf surface filter on local ROI processing extent.
+    let small = if r.processing == roi_size { low } else { resize(plan, low, r.processing, u) };
+    u.size = [r.processing[0], r.processing[1], r.processing[0], r.processing[1]];
+    let surface = plan.image("HLF face ROI joint-RGB surface low", wgpu::TextureFormat::Rgba8Uint, r.processing);
+    stage(
+        plan,
+        "surface_joint_rgb",
+        vec![(0, Image(small)), (8, Write(surface))],
+        u,
+        false,
+        r.processing.map(|v| v.div_ceil(8)),
+        vec![],
+    );
+    let surface = if r.processing == roi_size { surface } else { resize(plan, surface, roi_size, u) };
+
+    // 4) Single-face integer RGB mean reduction over pure_face_mask >= 200.
+    u.size = [rw, rh, rw, rh];
+    let rows = plan.image("HLF face ROI mean rows", wgpu::TextureFormat::Rgba32Uint, [3, rh]);
+    let mean = plan.image("HLF face ROI mean stats", wgpu::TextureFormat::Rgba32Uint, [3, 1]);
+    stage(plan, "mean_rows", vec![(0, Image(low)), (1, Image(roi_mask)), (2, Image(surface)), (9, Write(rows))], u, false, [rh.div_ceil(8), 1], vec![]);
+    stage(plan, "mean_finish", vec![(4, Image(rows)), (9, Write(mean))], u, false, [1, 1], vec![]);
+
+    // 5) Neutral-luma restoration + state318 detail protection + unquantized float high residual.
+    u.flags[2] = region.face_area_pct.to_bits();
+    let roi_out = plan.image("HLF face ROI reconstructed", wgpu::TextureFormat::Rgba8Uint, roi_size);
+    stage(
+        plan,
+        "reconstruct_face_roi",
+        vec![(0, Image(roi_src)), (1, Image(roi_mask)), (2, Image(low)), (3, Image(surface)), (4, Image(mean)), (8, Write(roi_out))],
+        u,
+        false,
+        roi_groups,
+        vec![],
+    );
+
+    // 6) Composite reconstructed face ROI back onto the full frame.
+    let composited = plan.byte("HLF face ROI composited");
+    let comp_u = FrequencyUniform {
+        size: [size[0], size[1], rw, rh],
+        region: [rx, ry, rx + rw, ry + rh],
+        controls: [0.; 4],
+        flags: [0; 4],
+    };
+    stage(
+        plan,
+        "composite_face_roi",
+        vec![(0, Image(source)), (2, Image(roi_out)), (8, Write(composited))],
+        comp_u,
+        false,
+        full_groups,
+        vec![],
+    );
+    Ok(composited)
+}
+fn append_full_frame_preset(
+    plan: &mut CompositionPlan,
+    source: usize,
+    masks: usize,
+    index: usize,
+    preset: Preset,
+    control: [f32; 4],
+) -> Result<usize> {
+    use TextureRef::*;
+    let size = plan.size;
+    let groups = size.map(|v| v.div_ceil(8));
+    let r = hlf_math::resolve(size, plan.canvas, preset, control[2] / 100.);
+    ensure!(r.processing.iter().all(|v| *v > 0), "HLF resolved processing dimensions are empty");
+    let work_size = hlf_math::work_size(size);
+    let mut u = FrequencyUniform {
+        size: [size[0], size[1], size[0], size[1]],
+        region: [index as u32, hlf_math::clipped_radius(r.decomposition_radius, work_size), r.radius, r.range],
+        controls: [control[0] / 100., control[1] / 100., control[2] / 100., 0.],
+        flags: [0; 4],
+    };
+    let work = resize(plan, source, work_size, u);
+    u.size = [work_size[0], work_size[1], work_size[0], work_size[1]];
+    let mut current = work;
+    for axis in 0..2 {
+        u.flags[0] = axis;
+        let output = plan.image("HLF integer triangular axis", wgpu::TextureFormat::Rgba8Uint, work_size);
+        stage(plan, "triangular", vec![(0, Image(current)), (8, Write(output))], u, false, work_size.map(|v| v.div_ceil(8)), vec![]);
+        current = output;
+    }
+    let low = resize(plan, current, size, u);
+    let small = if r.processing == size { low } else { resize(plan, low, r.processing, u) };
+    u.size = [r.processing[0], r.processing[1], r.processing[0], r.processing[1]];
+    let surface = plan.image("HLF channel histogram low", wgpu::TextureFormat::Rgba8Uint, r.processing);
+    stage(plan, "surface", vec![(0, Image(small)), (8, Write(surface))], u, false, [(r.processing[0].div_ceil(32)*r.processing[1]).div_ceil(32), 1], vec![]);
+    let surface = if r.processing == size { surface } else { resize(plan, surface, size, u) };
+    u.size = [size[0], size[1], size[0], size[1]];
+    let rows = plan.image("HLF exact mean and project face extent rows", wgpu::TextureFormat::Rgba32Uint, [3, size[1]]);
+    let mean = plan.image("HLF global integer means and area gain", wgpu::TextureFormat::Rgba32Uint, [3, 1]);
+    stage(plan, "mean_rows", vec![(0, Image(low)), (1, Image(masks)), (2, Image(surface)), (9, Write(rows))], u, false, [size[1].div_ceil(8), 1], vec![]);
+    stage(plan, "mean_finish", vec![(4, Image(rows)), (9, Write(mean))], u, false, [1, 1], vec![]);
+    let output = plan.byte("HLF per-region amount byte");
+    stage(plan, "reconstruct_byte", vec![(0, Image(source)), (2, Image(low)), (3, Image(surface)), (4, Image(mean)), (8, Write(output))], u, true, groups, vec![]);
+    Ok(output)
+}
 pub(super) fn append(plan: &mut CompositionPlan, source: usize, masks: usize) -> Result<usize> {
     use TextureRef::*;
     let size = plan.size;
     let groups = size.map(|v| v.div_ceil(8));
-    let controls = [plan.params.face_hl, plan.params.body_hl];
+    let face_control = plan.params.face_hl;
+    let body_control = plan.params.body_hl;
+    let face_active = face_control[0] > 0.;
+    let body_active = body_control[0] > 0.;
+
+    if let FaceHlfPlan::PerFaceRoi { regions, canvas_scale, .. } = plan.face_hlf.clone() {
+        let mut current = source;
+        let face_ran = face_active && !regions.is_empty();
+        if face_ran {
+            for region in regions {
+                current = append_face_roi(plan, current, face_control, region, canvas_scale)?;
+            }
+        }
+        if !body_active {
+            return Ok(current);
+        }
+        // Feed Face-ROI output (`current`) into Body HLF so Face+Body tandem never reverts to pre-face `source`.
+        let body_out = append_full_frame_preset(plan, current, masks, 1, Preset::Body, body_control)?;
+        let output = plan.byte("HLF face-ROI and body combined byte");
+        let u = FrequencyUniform {
+            size: [size[0], size[1], size[0], size[1]],
+            region: [0; 4],
+            controls: [0.; 4],
+            flags: [0, 1, u32::from(face_ran), 0],
+        };
+        if face_ran {
+            stage(
+                plan,
+                "combine_face_and_body",
+                vec![(0, Image(current)), (1, Image(masks)), (3, Image(body_out)), (6, Fields), (5, HlfMask), (8, Write(output))],
+                u,
+                false,
+                groups,
+                vec![],
+            );
+        } else {
+            stage(plan, "combine_byte", vec![(0, Image(current)), (1, Image(masks)), (2, Image(current)), (3, Image(body_out)), (8, Write(output))], u, false, groups, vec![]);
+        }
+        return Ok(output);
+    }
+
+    let controls = [face_control, body_control];
     let mut results = [source; 2];
     for (index, preset) in [Preset::Face, Preset::Body].into_iter().enumerate() {
         let control = controls[index];
         if control[0] <= 0. { continue; }
-        let r = hlf_math::resolve(size, plan.canvas, preset, control[2] / 100.);
-        ensure!(r.processing.iter().all(|v| *v > 0), "HLF resolved processing dimensions are empty");
-        let work_size = hlf_math::work_size(size);
-        let mut u = FrequencyUniform {
-            size: [size[0], size[1], size[0], size[1]],
-            region: [index as u32, hlf_math::clipped_radius(r.decomposition_radius, work_size), r.radius, r.range],
-            controls: [control[0] / 100., control[1] / 100., control[2] / 100., 0.],
-            flags: [0; 4],
-        };
-        let work = resize(plan, source, work_size, u);
-        u.size = [work_size[0], work_size[1], work_size[0], work_size[1]];
-        let mut current = work;
-        for axis in 0..2 {
-            u.flags[0] = axis;
-            let output = plan.image("HLF integer triangular axis", wgpu::TextureFormat::Rgba8Uint, work_size);
-            stage(plan, "triangular", vec![(0, Image(current)), (8, Write(output))], u, false, work_size.map(|v| v.div_ceil(8)), vec![]);
-            current = output;
-        }
-        let low = resize(plan, current, size, u);
-        let small = if r.processing == size { low } else { resize(plan, low, r.processing, u) };
-        u.size = [r.processing[0], r.processing[1], r.processing[0], r.processing[1]];
-        let surface = plan.image("HLF channel histogram low", wgpu::TextureFormat::Rgba8Uint, r.processing);
-        stage(plan, "surface", vec![(0, Image(small)), (8, Write(surface))], u, false, [(r.processing[0].div_ceil(32)*r.processing[1]).div_ceil(32), 1], vec![]);
-        let surface = if r.processing == size { surface } else { resize(plan, surface, size, u) };
-        u.size = [size[0], size[1], size[0], size[1]];
-        let rows = plan.image("HLF exact mean and project face extent rows", wgpu::TextureFormat::Rgba32Uint, [3, size[1]]);
-        let mean = plan.image("HLF global integer means and area gain", wgpu::TextureFormat::Rgba32Uint, [3, 1]);
-        stage(plan, "mean_rows", vec![(0, Image(low)), (1, Image(masks)), (2, Image(surface)), (9, Write(rows))], u, false, [size[1].div_ceil(8), 1], vec![]);
-        stage(plan, "mean_finish", vec![(4, Image(rows)), (9, Write(mean))], u, false, [1, 1], vec![]);
-        let output = plan.byte("HLF per-region amount byte");
-        stage(plan, "reconstruct_byte", vec![(0, Image(source)), (2, Image(low)), (3, Image(surface)), (4, Image(mean)), (8, Write(output))], u, true, groups, vec![]);
-        results[index] = output;
+        results[index] = append_full_frame_preset(plan, source, masks, index, preset, control)?;
     }
     let output = plan.byte("HLF once-masked output byte");
     let u = FrequencyUniform {

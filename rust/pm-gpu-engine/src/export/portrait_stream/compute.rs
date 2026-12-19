@@ -9,10 +9,7 @@ use crate::{
         portrait_checkpoint::CheckpointCandidate, portrait_dominant::DominantCandidate,
         SourceReader,
     },
-    passes::portrait_beauty::{
-        composition::{Compute, Operation, TextureRef},
-        surface_lut::high_frequency_codes,
-    },
+    passes::portrait_beauty::composition::{Compute, Operation, TextureRef},
 };
 use anyhow::{Context, Result};
 use pm_render_contract::ElementType;
@@ -180,6 +177,15 @@ impl PortraitStreamPlan {
                                         0,
                                     ]));
                                 }
+                            } else if op.module == "surface" && op.entry == "finish_byte" {
+                                if let Some(s) = &self.epoch.semantics {
+                                    op.uniform[48..64].copy_from_slice(bytemuck::cast_slice(&[
+                                        s.extent.width,
+                                        s.extent.height,
+                                        1u32,
+                                        0u32,
+                                    ]));
+                                }
                             }
                             self.local(
                                 ctx,
@@ -331,13 +337,48 @@ impl PortraitStreamPlan {
                             self.native.size,
                         )
                     }
-                    TextureRef::Fields => (
-                        input::gather(inputs.fields, core, 16)?,
-                        [core.extent.width, core.extent.height],
-                        wgpu::TextureFormat::Rgba32Float,
-                        core.origin,
-                        self.native.size,
-                    ),
+                    TextureRef::Fields => {
+                        let fw = if op.module == "frequency" && op.entry == "extract_face_roi" {
+                            let rx = super::hlf::word(&op.uniform, 20)?;
+                            let ry = super::hlf::word(&op.uniform, 24)?;
+                            SourceWindow {
+                                origin: [rx + core.origin[0], ry + core.origin[1]],
+                                extent: core.extent,
+                            }
+                        } else {
+                            core
+                        };
+                        (
+                            input::gather(inputs.fields, fw, 16)?,
+                            [fw.extent.width, fw.extent.height],
+                            wgpu::TextureFormat::Rgba32Float,
+                            fw.origin,
+                            self.native.size,
+                        )
+                    }
+                    TextureRef::HlfMask => {
+                        let fields_bytes = uploads
+                            .iter()
+                            .find(|u| u.binding == 6)
+                            .map(|u| u.bytes.as_slice())
+                            .context("HLF extract_face_roi requires fields before hlf_mask")?;
+                        let hlf_desc = self
+                            .epoch
+                            .hlf_mask
+                            .context("stream missing face HLF mask descriptor")?;
+                        let hlf_reader = inputs
+                            .hlf_mask
+                            .as_deref_mut()
+                            .context("stream missing face HLF mask reader")?;
+                        let w = super::hlf::hlf_mask_window(fields_bytes, hlf_desc.extent)?;
+                        (
+                            input::gather(hlf_reader, w, 4)?,
+                            [w.extent.width, w.extent.height],
+                            wgpu::TextureFormat::Rgba8Unorm,
+                            w.origin,
+                            [hlf_desc.extent.width, hlf_desc.extent.height],
+                        )
+                    }
                     TextureRef::Image(id) => {
                         let window=if op.module=="frequency" {self.hlf_window(op,*binding,*id,core)?} else {window};
                         if self.native.images[*id].name == "global dominant" {
@@ -397,12 +438,13 @@ impl PortraitStreamPlan {
             drop(check);
             inputs.verify(&self.epoch)?;
             let mut aux = Vec::new();
-            if op.table && op.module!="frequency" {
-                aux.push((14, high_frequency_codes()));
-            }
+            let empty_semantic = [0u8; 4];
             if !op.data.is_empty() {aux.push((13,op.data.as_slice()));}
             if let Some(s) = &semantic {
-                aux.push((8, s.as_slice()));
+                let binding = if op.module == "surface" { 14 } else { 8 };
+                aux.push((binding, s.as_slice()));
+            } else if op.module == "surface" && op.entry == "finish_byte" {
+                aux.push((14, empty_semantic.as_slice()));
             }
             let formats: Vec<_> = outputs.iter().map(|(b, _, f)| (*b, *f)).collect();
             let results = gpu.render(

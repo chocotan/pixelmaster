@@ -12,6 +12,7 @@ use crate::{
     GpuContext, Inner, WgpuRenderEngine,
 };
 use anyhow::{anyhow, ensure, Result};
+use pm_render_contract::semantics::{FaceHlfRegion, PERSON_SLOTS};
 mod analysis;
 mod beauty;
 pub(crate) use beauty::BeautyFrame;
@@ -19,6 +20,12 @@ pub(crate) use analysis::resolve_selected_slot_mask;
 use analysis::{Analysis, SourceMip};
 #[cfg(test)]
 mod tests;
+pub(super) struct HlfSidecar {
+    pub metadata: MaskMetadata,
+    pub host: std::sync::Arc<[u8]>,
+    pub regions: std::sync::Arc<[FaceHlfRegion]>,
+    pub revision: u64,
+}
 #[derive(Default)]
 pub(super) struct PortraitStore {
     face: Option<MaskSlot>,
@@ -26,6 +33,8 @@ pub(super) struct PortraitStore {
     has_coverage: bool,
     pub(super) active_face: ActiveFace,
     pub(super) revision: u64,
+    pub(super) hlf: Option<HlfSidecar>,
+    pub(super) hlf_revision: u64,
     pub(super) analysis: Option<Analysis>,
     source_mip: Option<SourceMip>,
     beauty: beauty::BeautyStore,
@@ -101,6 +110,17 @@ impl SidecarStore {
         (self.portrait.face.as_ref().map(|m| (m.metadata, m.host.clone())),
             (self.ai.metadata, self.ai.host.clone()))
     }
+    pub(crate) fn export_hlf_materials(
+        &self,
+    ) -> Option<(MaskMetadata, std::sync::Arc<[u8]>, std::sync::Arc<[FaceHlfRegion]>, u64)> {
+        self.portrait
+            .hlf
+            .as_ref()
+            .map(|h| (h.metadata, h.host.clone(), h.regions.clone(), h.revision))
+    }
+    pub(crate) fn face_hlf_regions(&self) -> Option<&[FaceHlfRegion]> {
+        self.portrait.hlf.as_ref().map(|h| h.regions.as_ref())
+    }
     pub(crate) fn export_extra_host_bytes(&self,source:&SourcePyramid)->u64 {
         let analysis=if source.is_f32()&&source.retained_host_bytes()>0 {0}else{
             self.portrait.source_mip.as_ref().map_or(0,|m|m.retained_host_bytes())};
@@ -109,6 +129,7 @@ impl SidecarStore {
             crate::passes::warp_build::WarpContent::Anchors(a)=>a.rows().len()as u64*16});
         analysis+warp+self.person.retained_host_bytes()+self.color.retained_host_bytes()
             +self.optical.retained_host_bytes()
+            +self.portrait.hlf.as_ref().map_or(0,|h|h.host.len() as u64)
             +self.custom.as_ref().map_or(0,|c|c.retained_host_bytes(&source.host))
             +self.repair.automatic.iter().map(|(_,p,_)|p.len()as u64).sum::<u64>()
     }
@@ -164,18 +185,56 @@ impl SidecarStore {
         }
         let has_skin = face.host.chunks_exact(4).any(|p| p[0].max(p[2]) > 0 && p[1] < 255);
         let has_coverage = face.host.iter().any(|v| *v > 0);
+        let hlf_revision = self.portrait.hlf_revision;
         self.portrait = PortraitStore {
             face: Some(face),
             has_skin,
             has_coverage,
             active_face,
             revision,
+            hlf: None,
+            hlf_revision,
             analysis: None,
             source_mip: self.portrait.source_mip.take(),
             beauty: Default::default(),
         };
         pool.reserve_sidecars(self.gpu_bytes())?;
         reclaim_committed(Some(cache), pool, reclaim);
+        Ok(())
+    }
+    pub fn replace_hlf(
+        &mut self,
+        pool: &mut TexturePool,
+        metadata: MaskMetadata,
+        rgba: &[u8],
+        regions: &[FaceHlfRegion],
+    ) -> Result<()> {
+        ensure!(
+            self.source.is_some(),
+            "face HLF masks require a loaded source"
+        );
+        ensure!(
+            metadata.channels == 4 && metadata.byte_len()? == rgba.len() as u64,
+            "face HLF mask requires RGBA8 pure_face/state318/owner bytes"
+        );
+        ensure!(
+            regions.len() <= PERSON_SLOTS && regions.iter().all(FaceHlfRegion::is_valid),
+            "face HLF regions exceed slot limit or contain invalid coordinates"
+        );
+        let revision = self
+            .portrait
+            .hlf_revision
+            .checked_add(1)
+            .ok_or_else(|| anyhow!("face HLF revision exhausted"))?;
+        self.portrait.hlf_revision = revision;
+        self.portrait.beauty.hlf_mask = None;
+        self.portrait.hlf = Some(HlfSidecar {
+            metadata,
+            host: std::sync::Arc::from(rgba),
+            regions: std::sync::Arc::from(regions),
+            revision,
+        });
+        pool.reserve_sidecars(self.gpu_bytes())?;
         Ok(())
     }
     pub fn portrait(
@@ -274,5 +333,29 @@ impl WgpuRenderEngine {
             }
         }
         Ok(())
+    }
+    pub fn set_face_hlf_data(
+        &self,
+        width: u32,
+        height: u32,
+        rgba: &[u8],
+        regions: &[FaceHlfRegion],
+    ) -> Result<()> {
+        self.context.check()?;
+        let mut inner = self
+            .inner
+            .lock()
+            .map_err(|_| anyhow!("GPU renderer state poisoned"))?;
+        let Inner { sidecars, pool, .. } = &mut *inner;
+        sidecars.replace_hlf(
+            pool,
+            MaskMetadata {
+                width,
+                height,
+                channels: 4,
+            },
+            rgba,
+            regions,
+        )
     }
 }

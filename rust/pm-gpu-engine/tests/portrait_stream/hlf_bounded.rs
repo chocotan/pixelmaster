@@ -18,6 +18,7 @@ fn epoch(size:[u32;2],p:&BeautyParams)->StreamEpoch {
         source:descriptor(extent,3,ElementType::F32,SourceEncoding::LinearSrgb),
         fields:descriptor(extent,9,ElementType::F32,SourceEncoding::LinearSrgb),
         face_body:descriptor(extent,7,ElementType::U8,SourceEncoding::GammaSrgb),
+        hlf_mask:None,
         occupancy:descriptor(RenderExtent {width:1,height:1},1,ElementType::U8,SourceEncoding::GammaSrgb),
         semantics:None,statistics:StatisticsKey::new([101,3],13,7,1,ActiveFace::All,StatisticsOrigin::Original).unwrap(),
         pins:StreamPins {source:[1;32],provider:[2;32],model:[3;32],executable:[4;32],assets:[5;32],shader:[6;32],ai_aux:[7;32],tensor:[8;32],upstream_params:[9;32],rules8_current:[10;32],device_revision:1},
@@ -180,7 +181,7 @@ fn hlf_bounded_gpu_full_vs_stream_every_stage_zero_error() {
     // Preserve every logical output for raw intermediate comparison, rather than
     // reading an aliased texture after its last use.
     full.allocation_keys.clear();for image in &mut full.images {image.physical_slot=full.allocation_keys.len();full.allocation_keys.push(image.key);}
-    let inputs=CompositionInputs {beauty:BeautyInputs {face_mask:Some(&masks),source_fields:Some(&coordinates),coverage:MaskCoverage::Present,mask_revision:7,geometry_revision:9,canvas:size,tile_origin:[0,0]},source_precision:SourcePrecision::LinearRgba32,key:epoch.prepared.key,inpaint:Some(InpaintProtection {occupancy:&occupancy,key:epoch.prepared.key}),statistics:None,statistics_key:epoch.statistics,semantics:None};
+    let inputs=CompositionInputs {beauty:BeautyInputs {face_mask:Some(&masks),source_fields:Some(&coordinates),coverage:MaskCoverage::Present,mask_revision:7,geometry_revision:9,canvas:size,tile_origin:[0,0]},source_precision:SourcePrecision::LinearRgba32,key:epoch.prepared.key,inpaint:Some(InpaintProtection {occupancy:&occupancy,key:epoch.prepared.key}),statistics:None,statistics_key:epoch.statistics,semantics:None,hlf_mask:None};
     let mut pool=TexturePool::new(crate::texture_pool::DEFAULT_TEXTURE_BUDGET);
     let expected={let pass=CompositionPass::with_output_format_and_arithmetic(&ctx.device,wgpu::TextureFormat::Rgba32Float,NativeArithmetic::CanonicalSse41).unwrap();let caller=CallerReservation::for_inputs(&input,&output,&inputs,0).unwrap();let allocation=full.allocate(&ctx.device,&mut pool,epoch.prepared.key,caller).unwrap();let mut encoder=ctx.device.create_command_encoder(&Default::default());pass.encode(&ctx.device,&mut encoder,&input,&output,&full,&inputs,Some(&allocation)).unwrap();ctx.queue.submit([encoder.finish()]);ctx.device.poll(wgpu::Maintain::Wait);
         let mut expected=std::collections::HashMap::new();for (id,image) in full.images.iter().enumerate() {if image.first_dispatch!=usize::MAX {expected.insert(id,read(&ctx,allocation.image(&full,id)));}}expected.insert(full.images.len(),read(&ctx,&output));allocation.release(&mut pool).unwrap();assert_eq!(pool.working_set_bytes(),0,"full reference has a live resource lease after its fence");assert_eq!(pool.allocated_bytes(),pool.idle_cache_bytes(),"full reference retained a non-cache charge");pool.trim(true);expected};
@@ -191,7 +192,7 @@ fn hlf_bounded_gpu_full_vs_stream_every_stage_zero_error() {
     for edge in [13,29] {
         let plan=plan(size,edge);let counts=Arc::new(Ledger::default());let ledger:Arc<dyn CheckpointLedger>=counts.clone();let directory=qa.join(format!("edge-{edge}-{}",std::process::id()));std::fs::create_dir_all(&directory).unwrap();
         let mut source=Reader {descriptor:epoch.source,bytes:bytemuck::cast_slice(&pixels).to_vec(),bpp:16,max_pixels:0};let mut face_body=Reader {descriptor:epoch.face_body,bytes:mask.clone(),bpp:4,max_pixels:0};let mut fields=Reader {descriptor:epoch.fields,bytes:bytemuck::cast_slice(&fields).to_vec(),bpp:16,max_pixels:0};let mut occupancy=Reader {descriptor:epoch.occupancy,bytes:vec![0;4],bpp:4,max_pixels:0};
-        let mut inputs=StreamInputs {source:&mut source,face_body:&mut face_body,fields:&mut fields,occupancy:&mut occupancy,semantics:None,statistics:None};let final_id=full.images.len();let mut comparisons=0;
+        let mut inputs=StreamInputs {source:&mut source,face_body:&mut face_body,hlf_mask:None,fields:&mut fields,occupancy:&mut occupancy,semantics:None,statistics:None};let final_id=full.images.len();let mut comparisons=0;
         let mut candidate=plan.run(&ctx,&mut pool,&mut inputs,&directory,ledger,|_,event| {
             if event.point==StreamPoint::AfterGpu {let id=event.image.unwrap();let (width,pixel_bytes)=if id==final_id {(size[0],16)} else {let k=full.images[id].key;(k.width,bpp(k.format) as usize)};
                 compare(&expected[&id],event.bytes.unwrap(),event.window.unwrap(),width,pixel_bytes,event.entry);comparisons+=1;}

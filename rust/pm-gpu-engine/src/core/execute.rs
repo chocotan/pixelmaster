@@ -56,6 +56,7 @@ fn validate_direct_target(
 
 fn resolve_s3_roi_window(
     params: &RenderParams, portrait_params: &PortraitParams, roi: NodeRoi, s3_active: bool,
+    face_hlf_regions: Option<&[pm_render_contract::semantics::FaceHlfRegion]>,
 ) -> Result<(Option<RenderParams>, NodeRoi)> {
     if !s3_active { return Ok((None, roi)); }
     if pm_render_contract::RenderExtent::preview(roi.canvas_width, roi.canvas_height).is_ok() {
@@ -71,26 +72,126 @@ fn resolve_s3_roi_window(
     {
         // Bounded local S3 window for zoomed tiles on >25MP photos: pad ROI by up to 192px
         // while staying strictly inside `RenderExtent::preview` and `384 MiB` texture budget.
+        // When per-face HLF regions are available (and Body HLF is off), avoid full-canvas halo
+        // and expand only to encompass any face ROI intersecting the requested tile so per-face
+        // mean restoration and surface radii remain tile-seam-free.
         const S3_ROI_HALO: u32 = 192;
-        let hlf_halo = crate::passes::portrait_beauty::blur::hlf_halo(
-            roi.canvas_width, roi.canvas_height, &portrait_params.beauty,
-        );
+        const SNAP_TILE: u32 = crate::export::DEFAULT_CORE_EDGE;
+        const SNAP_CACHE_MAX_PIXELS: u64 = 12_000_000;
         let max_area = pm_render_contract::MAX_PREVIEW_PIXELS;
         let (max_w, max_h) = (
             pm_render_contract::MAX_PREVIEW_WIDTH.min(roi.canvas_width),
             pm_render_contract::MAX_PREVIEW_HEIGHT.min(roi.canvas_height),
         );
+        let face_hlf_only =
+            crate::passes::portrait_beauty::composition::is_face_hlf_only_params(&portrait_params.beauty)
+                && face_hlf_regions.is_some();
+        if face_hlf_only {
+            let regions = face_hlf_regions.unwrap();
+            let req_x1 = roi.origin_x.saturating_add(roi.width);
+            let req_y1 = roi.origin_y.saturating_add(roi.height);
+            let mut union: Option<[u32; 4]> = None;
+            for region in regions {
+                let Some([fx0, fy0, fx1, fy1]) =
+                    crate::passes::portrait_beauty::hlf_math::face_hlf_canvas_rect(
+                        region,
+                        params.geometry.full_size,
+                        [roi.canvas_width, roi.canvas_height],
+                        params.geometry.crop_affine,
+                    )
+                else {
+                    continue;
+                };
+                if fx1 > roi.origin_x && fx0 < req_x1 && fy1 > roi.origin_y && fy0 < req_y1 {
+                    union = Some(match union {
+                        Some([ux0, uy0, ux1, uy1]) => [ux0.min(fx0), uy0.min(fy0), ux1.max(fx1), uy1.max(fy1)],
+                        None => [fx0, fy0, fx1, fy1],
+                    });
+                }
+            }
+            let Some([ux0, uy0, ux1, uy1]) = union else {
+                // Tile does not overlap any face ROI: bypass S3 completely without halo overhead.
+                return Ok((None, roi));
+            };
+            // Snap intersecting face ROI union to 512px export-tile boundaries so every tile
+            // touching the face computes one canonical `NodeRoi` and hits `graph.cache` 100%.
+            let sx0 = ((ux0 / SNAP_TILE) * SNAP_TILE).min(roi.origin_x);
+            let sy0 = ((uy0 / SNAP_TILE) * SNAP_TILE).min(roi.origin_y);
+            let sx1 = (ux1.div_ceil(SNAP_TILE) * SNAP_TILE).min(roi.canvas_width).max(req_x1);
+            let sy1 = (uy1.div_ceil(SNAP_TILE) * SNAP_TILE).min(roi.canvas_height).max(req_y1);
+            let (sw, sh) = (sx1 - sx0, sy1 - sy0);
+            let (lx, ly, lw, lh) = if sw <= max_w && sh <= max_h && u64::from(sw) * u64::from(sh) <= SNAP_CACHE_MAX_PIXELS {
+                (sx0, sy0, sw, sh)
+            } else {
+                let cx0 = ux0.min(roi.origin_x);
+                let cy0 = uy0.min(roi.origin_y);
+                let cx1 = ux1.max(req_x1);
+                let cy1 = uy1.max(req_y1);
+                let (cw, ch) = (cx1 - cx0, cy1 - cy0);
+                if cw <= max_w && ch <= max_h && u64::from(cw) * u64::from(ch) <= max_area {
+                    (cx0, cy0, cw, ch)
+                } else {
+                    (roi.origin_x, roi.origin_y, roi.width, roi.height)
+                }
+            };
+            pm_render_contract::RenderExtent::preview(lw, lh)?;
+            let mut local = params.clone();
+            local.geometry.tile_origin = [lx, ly];
+            return Ok((Some(local), NodeRoi { origin_x: lx, origin_y: ly, width: lw, height: lh, ..roi }));
+        }
+        let per_face_hlf_only = portrait_params.beauty.face_hl[0] > 0.
+            && portrait_params.beauty.body_hl[0] <= 0.
+            && face_hlf_regions.is_some();
+        let hlf_halo = if per_face_hlf_only {
+            0
+        } else {
+            crate::passes::portrait_beauty::blur::hlf_halo(
+                roi.canvas_width, roi.canvas_height, &portrait_params.beauty,
+            )
+        };
         let mut halo = S3_ROI_HALO.max(hlf_halo);
-        let (lx, ly, lw, lh) = loop {
+        let (mut lx, mut ly, mut x1, mut y1) = loop {
             let (x0, y0) = (roi.origin_x.saturating_sub(halo), roi.origin_y.saturating_sub(halo));
             let x1 = (roi.origin_x + roi.width + halo).min(roi.canvas_width);
             let y1 = (roi.origin_y + roi.height + halo).min(roi.canvas_height);
             let (w, h) = (x1 - x0, y1 - y0);
             if (w <= max_w && h <= max_h && u64::from(w) * u64::from(h) <= max_area) || halo == 0 {
-                break (x0, y0, w.min(max_w), h.min(max_h));
+                break (x0, y0, x0 + w.min(max_w), y0 + h.min(max_h));
             }
             halo /= 2;
         };
+        if per_face_hlf_only {
+            if let Some(regions) = face_hlf_regions {
+                let req_x1 = roi.origin_x.saturating_add(roi.width);
+                let req_y1 = roi.origin_y.saturating_add(roi.height);
+                for region in regions {
+                    let Some([fx0, fy0, fx1, fy1]) =
+                        crate::passes::portrait_beauty::hlf_math::face_hlf_canvas_rect(
+                            region,
+                            params.geometry.full_size,
+                            [roi.canvas_width, roi.canvas_height],
+                            params.geometry.crop_affine,
+                        )
+                    else {
+                        continue;
+                    };
+                    if fx1 > roi.origin_x && fx0 < req_x1 && fy1 > roi.origin_y && fy0 < req_y1 {
+                        let nx0 = lx.min(fx0);
+                        let ny0 = ly.min(fy0);
+                        let nx1 = x1.max(fx1);
+                        let ny1 = y1.max(fy1);
+                        let (nw, nh) = (nx1 - nx0, ny1 - ny0);
+                        if nw <= max_w && nh <= max_h && u64::from(nw) * u64::from(nh) <= max_area {
+                            lx = nx0;
+                            ly = ny0;
+                            x1 = nx1;
+                            y1 = ny1;
+                        }
+                    }
+                }
+            }
+        }
+        let (lw, lh) = (x1 - lx, y1 - ly);
         pm_render_contract::RenderExtent::preview(lw, lh)?;
         let mut local = params.clone();
         local.geometry.tile_origin = [lx, ly];
@@ -152,7 +253,9 @@ impl CorePipeline {
             )?;
         }
         let requested_roi = roi;
-        let (full_params, mut roi) = resolve_s3_roi_window(params, portrait_params, roi, s3_active)?;
+        let face_hlf_regions = store.as_deref().and_then(|s| s.face_hlf_regions());
+        let (full_params, mut roi) =
+            resolve_s3_roi_window(params, portrait_params, roi, s3_active, face_hlf_regions)?;
         let params = full_params.as_ref().unwrap_or(params);
         curves.validate()?;
         let need_portrait = s3_active || !portrait_params.skin.is_identity() || !portrait_params.makeup.is_identity();
@@ -182,7 +285,8 @@ impl CorePipeline {
         } else { None };
         let beauty_sidecars = if s3_active && portrait.as_ref().is_some_and(|p| p.has_coverage) {
             let _span = pm_render_contract::span_timing::SpanTimer::start("wgpu.beautySidecars", "backend.wgpu");
-            store.as_deref_mut().map(|s| s.beauty_frame(ctx, pool, source)).transpose()?
+            let need_hlf = portrait_params.beauty.face_hl[0] > 0.;
+            store.as_deref_mut().map(|s| s.beauty_frame_with_hlf(ctx, pool, source, need_hlf)).transpose()?
         } else { None };
         let repair_revision = store.as_deref().map(|s| s.repair_epoch().map(|e| e.inpaint_revision)).transpose()?.unwrap_or(0);
         let repair = store.as_deref_mut().map(|s| s.repair_frame(ctx, pool)).transpose()?.flatten();
@@ -343,6 +447,7 @@ impl CorePipeline {
                     ctx, pool, graph, &mut batch, &mut encoder, &mut pending, &mut stats,
                     &portrait_params.beauty, portrait.as_ref(), beauty_sidecars.as_ref(),
                     &frame.fields, frame.key, &working, working_key, roi,
+                    params.geometry.full_size, params.geometry.crop_affine,
                 ),
             )?;
             let (toned, tone_key, headroom, headroom_key) = self.encode_s4_to_s6_stages(

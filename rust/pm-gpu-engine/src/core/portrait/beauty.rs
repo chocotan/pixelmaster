@@ -1,8 +1,8 @@
 //! One cached full-canvas boundary around the approved native byte DAG.
 use super::*;
 use crate::passes::portrait_beauty::{
-    composition::{sidecar_hash_with_canvas, CallerReservation, CompositionInputs, CompositionNode, CompositionPass, CompositionPlan},
-    correction::{CorrectionKey, InpaintProtection}, moisture::SourcePrecision,
+    composition::{sidecar_hash_with_canvas, sidecar_hash_with_hlf, CallerReservation, CompositionInputs, CompositionNode, CompositionPass, CompositionPlan},
+    correction::{CorrectionKey, InpaintProtection}, hlf_math::{project_face_hlf_regions, FaceHlfPlan}, moisture::SourcePrecision,
     resource_plan::MaskCoverage, unification::SemanticPackedMask, BeautyInputs, NativeArithmetic,
 };
 use crate::sidecars::portrait::BeautyFrame;
@@ -40,25 +40,39 @@ impl BeautyStage {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn frame(
         &mut self, ctx: &GpuContext, pool: &mut TexturePool, graph: &mut RenderGraph,
         batch: &mut Batch, encoder: &mut Option<wgpu::CommandEncoder>,
         pending: &mut Vec<Pending>, stats: &mut GraphStats, params: &BeautyParams,
         portrait: Option<&PortraitFrame>, sidecars: Option<&BeautyFrame>,
         coordinates: &wgpu::Texture, geometry_key: NodeKey, input: &wgpu::Texture,
-        upstream: NodeKey, roi: NodeRoi,
+        upstream: NodeKey, roi: NodeRoi, full_size: [u32; 2], crop_affine: Option<[f32; 6]>,
     ) -> Result<(wgpu::Texture, NodeKey)> {
         let Some(portrait) = portrait.filter(|p| p.has_coverage && !params.is_identity()) else {
             stats.bypasses += 1;
             return Ok((input.clone(), upstream));
         };
-        let plan = CompositionPlan::with_cached_references_for_canvas(
+        let face_hlf = match sidecars.and_then(|s| s.hlf_regions.as_deref().map(|r| (r, s.hlf_revision, s.hlf_mask.is_some()))) {
+            Some((regions, revision, has_mask)) if regions.is_empty() || has_mask => project_face_hlf_regions(
+                regions,
+                full_size,
+                [roi.canvas_width, roi.canvas_height],
+                [roi.origin_x, roi.origin_y],
+                [roi.width, roi.height],
+                crop_affine,
+                revision,
+            ),
+            _ => FaceHlfPlan::LegacyFullFrame,
+        };
+        let plan = CompositionPlan::with_cached_references_for_canvas_hlf(
             roi.width,
             roi.height,
             roi.canvas_width,
             roi.canvas_height,
             params,
             MaskCoverage::Present,
+            face_hlf.clone(),
         )?;
         if plan.is_identity() { stats.bypasses += 1; return Ok((input.clone(), upstream)); }
         ensure!(
@@ -91,11 +105,12 @@ impl BeautyStage {
             semantics: portrait.masks().1.map(|s| SemanticPackedMask {
                 buffer: s.buffer, extent: [s.metadata.width, s.metadata.height], key: sk,
             }),
+            hlf_mask: plan.uses_hlf_mask().then(|| sidecars.hlf_mask.as_ref()).flatten(),
         };
         let key = NodeKey {
             node: NodeId::PortraitBeauty, upstream: upstream.fingerprint(),
             parameters: fingerprint(&bytemuck::bytes_of(params)),
-            sidecars: sidecar_hash_with_canvas(correction, sk, precision, NativeArithmetic::CanonicalSse41, [roi.canvas_width, roi.canvas_height]), roi,
+            sidecars: sidecar_hash_with_hlf(correction, sk, precision, NativeArithmetic::CanonicalSse41, [roi.canvas_width, roi.canvas_height], &face_hlf), roi,
         };
         if let Some(cached) = graph.cache.get(key) { stats.hits += 1; return Ok((cached, key)); }
         let output = batch.acquire(ctx, pool, graph, [roi.width, roi.height], wgpu::TextureFormat::Rgba32Float, PROTECTED)?;

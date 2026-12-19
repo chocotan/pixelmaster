@@ -61,7 +61,7 @@ impl Uniform {
                 f32::from_bits(epoch.amount_bits[0]) / 100.,
                 f32::from_bits(epoch.amount_bits[1]) / 100.,
                 if epoch.projection == MaskProjection::OriginalCanvas {
-                    1.
+                    2.
                 } else {
                     0.
                 },

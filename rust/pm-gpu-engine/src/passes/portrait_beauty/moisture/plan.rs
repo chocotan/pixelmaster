@@ -319,8 +319,8 @@ impl MoisturePlan {
             self.images[id].slot = slot;
         }
     }
-    /// Only the local convolution/filter support. Native half_guide samples the
-    /// ORIGINAL next-level x&~1 (not x>>1): this is NOT a complete source halo.
+    /// Local convolution/filter support radius (<= 191 px at level 0) with local x>>1
+    /// next-level guide indexing across the 64-aligned 5-level pyramid.
     pub fn local_filter_radius(&self) -> u32 {
         if self.is_identity() {
             0

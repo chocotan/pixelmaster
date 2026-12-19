@@ -34,8 +34,8 @@ impl ConsumerStage {
         }
     }
 }
-/// At most two disjoint rectangles. finish's x&~1 guide can be arbitrarily far
-/// from its x>>1 interpolation support; it is NOT a finite source halo.
+/// Bounded plane footprint for a stage tile. With local x>>1 guide indexing,
+/// finish's guide lookup is strictly contained in its half() interpolation window.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct PlaneFootprint {
     pub primary: SourceWindow,
@@ -158,7 +158,7 @@ impl ConsumerPlan {
             ("top", 0) | ("directed", 0) => 5,
             _ => 0,
         };
-        let guide = || mapped(core, full, |x, y| [x & !1, y >> 1], 0);
+        let guide = || mapped(core, full, |x, y| [x >> 1, y >> 1], 0);
         let half = || mapped(core, full, |x, y| [x >> 1, y >> 1], 1);
         let primary = match (stage.entry, binding) {
             ("init", 1) if stage.level != 4 => guide(),
@@ -168,11 +168,7 @@ impl ConsumerPlan {
         };
         Ok(PlaneFootprint {
             primary,
-            guide: if stage.entry == "finish" && binding == 1 {
-                Some(guide())
-            } else {
-                None
-            },
+            guide: None,
         })
     }
     pub fn memory_plan(&self) -> Result<CheckpointMemory> {

@@ -64,9 +64,9 @@ pub fn shader_from_components(base: &str) -> Result<String> {
         "textureStore(byte_out,xy-vec2i(p.tile.xy),",
         3,
     )?;
-    let params = "struct Params { size:vec4u, effects:vec4f, blur:vec4u, mixing:vec4f }";
+    let params = "struct Params { size:vec4u, effects:vec4f, blur:vec4u, bank:vec4u }";
     ensure!(base.matches(params).count() == 1, "surface params changed");
-    let mut header = params.replace("mixing:vec4f }", "mixing:vec4f, window:vec4u, tile:vec4u }");
+    let mut header = params.replace("bank:vec4u }", "bank:vec4u, window:vec4u, tile:vec4u }");
     for binding in [3, 5, 7, 8, 10, 13] {
         let marker = format!("@group(0) @binding({binding}) ");
         let line = base

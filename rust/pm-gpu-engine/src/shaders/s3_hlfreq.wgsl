@@ -6,8 +6,11 @@ struct Params { size:vec4u, region:vec4u, controls:vec4f, flags:vec4u }
 @group(0) @binding(2) var low_image:texture_2d<u32>;
 @group(0) @binding(3) var surface_image:texture_2d<u32>;
 @group(0) @binding(4) var statistics:texture_2d<u32>;
+@group(0) @binding(5) var hlf_mask:texture_2d<f32>;
+@group(0) @binding(6) var source_fields:texture_2d<f32>;
 @group(0) @binding(8) var byte_out:texture_storage_2d<rgba8uint,write>;
 @group(0) @binding(9) var integer_out:texture_storage_2d<rgba32uint,write>;
+@group(0) @binding(10) var mask_out:texture_storage_2d<rgba8uint,write>;
 @group(0) @binding(11) var<uniform> p:Params;
 @group(0) @binding(13) var<storage,read> resize_axes:array<vec4i>;
 @group(0) @binding(14) var<storage,read> brightness:array<u32>;
@@ -150,5 +153,128 @@ fn combine_byte(@builtin(global_invocation_id) id:vec3u) {
     }
     let permission=mul(f32(max(m.x,m.y)),INV255);var out=vec3u(0u);
     for(var c=0u;c<3u;c++) {out[c]=u32(add(mul(f32(src[c]),1.-permission),mul(f32(blended[c]),permission)));}
+    textureStore(byte_out,xy,vec4u(out,0u));
+}
+fn sample_hlf_tap(pos:vec2i,dims:vec2i,face_id:u32)->vec2f {
+    let raw=textureLoad(hlf_mask,clamp(pos,vec2i(0),dims-1),0);
+    let owner=u32(round(raw.b*255.));
+    let keep=face_id==0u || owner==0u || owner==face_id;
+    return vec2f(select(0.,round(raw.r*255.),keep),select(255.,round(raw.g*255.),keep));
+}
+fn sample_hlf_mask(global_xy:vec2i,face_id:u32)->vec2u {
+    let dims=vec2i(textureDimensions(hlf_mask));
+    let uv=textureLoad(source_fields,global_xy,0).rg;
+    if uv.x<0. || uv.x>1. || uv.y<0. || uv.y>1. {return vec2u(0u,255u);}
+    let pos=uv*vec2f(dims)-0.5;
+    let base=vec2i(floor(pos));
+    let t=pos-floor(pos);
+    let a=sample_hlf_tap(base,dims,face_id);
+    let b=sample_hlf_tap(base+vec2i(1,0),dims,face_id);
+    let c=sample_hlf_tap(base+vec2i(0,1),dims,face_id);
+    let d=sample_hlf_tap(base+vec2i(1,1),dims,face_id);
+    let m=mix(mix(a,b,t.x),mix(c,d,t.x),t.y);
+    return vec2u(clamp(round(m),vec2f(0.),vec2f(255.)));
+}
+@compute @workgroup_size(8,8)
+fn extract_face_roi(@builtin(global_invocation_id) id:vec3u) {
+    if any(id.xy>=p.size.xy) {return;}
+    let xy=vec2i(id.xy);
+    let global_xy=xy+vec2i(i32(p.region.y),i32(p.region.z));
+    let rgba=textureLoad(source,global_xy,0);
+    let rm=sample_hlf_mask(global_xy,p.region.x);
+    textureStore(byte_out,xy,rgba);
+    textureStore(mask_out,xy,vec4u(rm.x,rm.y,0u,0u));
+}
+// Joint-RGB L-inf edge-preserving surface filter: shared scalar weight across R/G/B eliminates color fringing.
+@compute @workgroup_size(8,8)
+fn surface_joint_rgb(@builtin(global_invocation_id) id:vec3u) {
+    if any(id.xy>=p.size.xy) {return;}
+    let xy=vec2i(id.xy);
+    let c_u=load(xy);
+    let r=i32(p.region.z);
+    let rng=f32(p.region.w);
+    if r<=0 || rng<=0. {textureStore(byte_out,xy,vec4u(c_u,0u));return;}
+    let span=rng*2.5;
+    let inv_span=1./span;
+    var num=vec3f(0.);
+    var den=0.;
+    for(var dy=-r;dy<=r;dy++) {
+        for(var dx=-r;dx<=r;dx++) {
+            let q_u=load(xy+vec2i(dx,dy));
+            let diff=abs(vec3i(q_u)-vec3i(c_u));
+            let dm=max(diff.r,max(diff.g,diff.b));
+            let w=max(0.,1.-f32(dm)*inv_span);
+            if w>0. {
+                num+=vec3f(q_u)*w;
+                den+=w;
+            }
+        }
+    }
+    var out=c_u;
+    if den>0. {out=vec3u(clamp(round(num/den),vec3f(0.),vec3f(255.)));}
+    textureStore(byte_out,xy,vec4u(out,0u));
+}
+// Per-face ROI reconstruction: neutral luminance restoration + state318 detail protection + float high residual.
+@compute @workgroup_size(8,8)
+fn reconstruct_face_roi(@builtin(global_invocation_id) id:vec3u) {
+    if any(id.xy>=p.size.xy) {return;}
+    let xy=vec2i(id.xy);
+    let src_rgba=textureLoad(source,xy,0);
+    let src_u=src_rgba.rgb;
+    let rm=textureLoad(masks,xy,0).rg;
+    let amount=p.controls.x;
+    if rm.r==0u || amount<=0. {textureStore(byte_out,xy,src_rgba);return;}
+    let src_f=vec3f(src_u);
+    let low_f=vec3f(textureLoad(low_image,xy,0).rgb);
+    let surf_f=vec3f(textureLoad(surface_image,xy,0).rgb);
+    let before_stat=textureLoad(statistics,vec2i(0,0),0);
+    let after_stat=textureLoad(statistics,vec2i(1,0),0);
+    var dy_mean=0.;
+    if before_stat.a>0u && p.region.z>0u {
+        let yb=0.299*f32(before_stat.r)+0.587*f32(before_stat.g)+0.114*f32(before_stat.b);
+        let ya=0.299*f32(after_stat.r)+0.587*f32(after_stat.g)+0.114*f32(after_stat.b);
+        let raw_dy=clamp(yb-ya,-6.,6.);
+        if abs(raw_dy)>=0.25 {dy_mean=raw_dy;}
+    }
+    let surf_restored=clamp(surf_f+vec3f(dy_mean),vec3f(0.),vec3f(255.));
+    let state318_perm=f32(rm.g)*INV255;
+    let restored_low=mix(low_f,surf_restored,state318_perm);
+    let face_area_pct=bitcast<f32>(p.flags.z);
+    let scale=0.3+clamp((face_area_pct-1.)*0.25,0.,1.)*0.4;
+    let gain=(2.*p.controls.y-1.)*scale+1.;
+    let d=select(0.5+(amount-0.3)/0.7*0.5,amount/0.3*0.5,amount<=0.3);
+    let rec=clamp((src_f-low_f)*gain+restored_low,vec3f(0.),vec3f(255.));
+    let blend=mix(src_f,rec,d);
+    let pure_mask=f32(rm.r)*INV255;
+    let out=mix(src_f,blend,pure_mask);
+    textureStore(byte_out,xy,vec4u(vec3u(clamp(round(out),vec3f(0.),vec3f(255.))),255u));
+}
+@compute @workgroup_size(8,8)
+fn composite_face_roi(@builtin(global_invocation_id) id:vec3u) {
+    if any(id.xy>=p.size.xy) {return;}
+    let xy=vec2i(id.xy);
+    if id.x>=p.region.x && id.x<p.region.z && id.y>=p.region.y && id.y<p.region.w {
+        let local=xy-vec2i(i32(p.region.x),i32(p.region.y));
+        textureStore(byte_out,xy,textureLoad(low_image,local,0));
+    } else {
+        textureStore(byte_out,xy,textureLoad(source,xy,0));
+    }
+}
+// Compose Body HLF onto Face-ROI output while shielding pure face skin from body-mask overlap.
+@compute @workgroup_size(8,8)
+fn combine_face_and_body(@builtin(global_invocation_id) id:vec3u) {
+    if any(id.xy>=p.size.xy) {return;}
+    let xy=vec2i(id.xy);
+    let base=textureLoad(source,xy,0).rgb;
+    let body_raw=textureLoad(masks,xy,0).g;
+    if body_raw==0u {textureStore(byte_out,xy,vec4u(base,0u));return;}
+    let pure_face=sample_hlf_mask(xy,0u).x;
+    if pure_face>=250u {textureStore(byte_out,xy,vec4u(base,0u));return;}
+    let body_m=(body_raw*(255u-pure_face)+127u)/255u;
+    if body_m==0u {textureStore(byte_out,xy,vec4u(base,0u));return;}
+    let body=textureLoad(surface_image,xy,0).rgb;
+    let permission=mul(f32(body_m),INV255);
+    var out=vec3u(0u);
+    for(var c=0u;c<3u;c++) {out[c]=u32(add(mul(f32(base[c]),1.-permission),mul(f32(body[c]),permission)));}
     textureStore(byte_out,xy,vec4u(out,0u));
 }

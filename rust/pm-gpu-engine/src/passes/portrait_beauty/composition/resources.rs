@@ -8,7 +8,7 @@ pub struct CallerReservation {pub external_bytes:u64,pub staging_bytes:u64}
 impl CallerReservation {
     pub fn for_inputs(original:&wgpu::Texture,output:&wgpu::Texture,inputs:&CompositionInputs<'_>,staging_bytes:u64)->Result<Self> {
         let mut textures=vec![original,output];
-        textures.extend(inputs.beauty.face_mask);textures.extend(inputs.beauty.source_fields);textures.extend(inputs.inpaint.map(|p|p.occupancy));
+        textures.extend(inputs.beauty.face_mask);textures.extend(inputs.hlf_mask);textures.extend(inputs.beauty.source_fields);textures.extend(inputs.inpaint.map(|p|p.occupancy));
         let mut unique=Vec::new();let mut external_bytes=0;
         for t in textures {if !unique.contains(&t) {external_bytes+=texture_bytes(t)?;unique.push(t);}}
         external_bytes+=inputs.semantics.map_or(0,|s|s.buffer.size());

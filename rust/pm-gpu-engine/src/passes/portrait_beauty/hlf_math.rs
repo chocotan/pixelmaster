@@ -1,6 +1,7 @@
 //! Prepared RGB8 HLF mathematics. UI percentages use the project's /100 mapping;
 //! native UI normalization, photo ROI and mask production are not certified here.
 use anyhow::{ensure, Result};
+use pm_render_contract::semantics::FaceHlfRegion;
 
 pub const INV255: f32 = f32::from_bits(0x3b808081);
 pub const LUT_BYTES: u64 = 256 * 256 * 256;
@@ -13,6 +14,32 @@ pub struct Resolved {
     pub processing: [u32; 2],
     pub radius: u32,
     pub range: u32,
+}
+/// One face HLF ROI projected into the active render window (`[rx, ry, rw, rh]`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PlannedFaceHlfRegion {
+    /// Local ROI rectangle `[rx, ry, rw, rh]` inside `CompositionPlan::size`.
+    pub rect: [u32; 4],
+    /// Full-resolution source ROI long side in pixels (`max(full_roi_w, full_roi_h)`).
+    pub full_roi_side: u32,
+    /// Single-face detection bbox area percentage of full source image (`0..=100`).
+    pub face_area_pct: f32,
+    /// 1-based face owner ID (`1..=PERSON_SLOTS`) matching `hlf_mask.b`.
+    pub face_id: u32,
+}
+/// Face HLF execution strategy selected by `CompositionPlan`.
+#[derive(Clone, Debug, PartialEq)]
+pub enum FaceHlfPlan {
+    /// Legacy full-frame prepared path (used only when no per-face HLF regions are supplied).
+    LegacyFullFrame,
+    /// Production per-face local ROI path anchored to full-resolution single-face dimensions.
+    PerFaceRoi {
+        regions: Vec<PlannedFaceHlfRegion>,
+        /// Ratio of rendered canvas pixels to full-resolution source pixels (`(0, 1]`).
+        canvas_scale: f32,
+        /// Revision of the backing `hlf_mask` texture for cache invalidation.
+        revision: u64,
+    },
 }
 fn interpolate(side: u32, knots: &[(u32, u32)]) -> f32 {
     if side <= knots[0].0 { return knots[0].1 as f32; }
@@ -30,18 +57,171 @@ pub fn resolve(size: [u32; 2], canvas: [u32; 2], preset: Preset, low: f32) -> Re
         Preset::Face => (
             interpolate(side, &[(384, 3), (768, 5), (2048, 13)]),
             interpolate(side, &[(384, 5), (768, 20), (2048, 40)]) as u32,
-            15u32, interpolate(side, &[(768, 1), (769, 2), (2047, 2), (2048, 3)]) as u32),
+            15u32, interpolate(side, &[(768, 1), (769, 2)]) as u32),
         Preset::Body => (
             interpolate(side, &[(768, 3), (2048, 8)]),
             interpolate(side, &[(768, 8), (2048, 24)]) as u32,
-            10u32, interpolate(side, &[(768, 1), (769, 2)]) as u32),
+            10u32, interpolate(side, &[(768, 1), (769, 2), (2047, 2), (2048, 3)]) as u32),
     };
     let d = low.clamp(0., 1.) - 0.5;
     Resolved {
         decomposition_radius: (dec + 0.5) as u32,
-        processing: size.map(|v| v / divisor),
+        processing: size.map(|v| (v / divisor).max(1)),
         radius: ((radius as f32 * d + radius as f32) as u32) / divisor,
         range: ((range as f32 * d + range as f32) as u32).min(255),
+    }
+}
+/// Resolve face HLF parameters anchored to the full-resolution single-face `1.125x` ROI
+/// long side and scaled continuously by `canvas_scale = render_long / full_long`, unifying
+/// 1200px previews and full-resolution exports to the same physical filter scales.
+pub fn resolve_for_face_roi(
+    roi_size: [u32; 2],
+    full_roi_side: u32,
+    canvas_scale: f32,
+    low: f32,
+) -> Resolved {
+    let anchor = full_roi_side.max(1);
+    let hi_scale = if anchor > 2048 {
+        (anchor as f32 / 2048.0).min(2.0)
+    } else {
+        1.0
+    };
+    let dec_full = (interpolate(anchor, &[(384, 3), (768, 5), (2048, 13)]) * hi_scale + 0.5) as u32;
+    let rad_full = (interpolate(anchor, &[(384, 5), (768, 20), (2048, 40)]) * hi_scale) as u32;
+    let d = low.clamp(0., 1.) - 0.5;
+    let range = ((15.0 * d + 15.0) as u32).min(255);
+    let scale = canvas_scale.clamp(1e-4, 1.0);
+    if scale < 0.999 {
+        let dec = ((dec_full as f32 * scale).round() as u32).max(1);
+        let roi_long = roi_size[0].max(roi_size[1]);
+        let divisor = interpolate(roi_long, &[(768, 1), (769, 2)]) as u32;
+        let processing = roi_size.map(|v| (v / divisor).max(1));
+        let radius = if rad_full == 0 {
+            0
+        } else {
+            (((rad_full as f32 * (1.0 + d)) * scale / divisor as f32).round() as u32).max(1)
+        };
+        Resolved {
+            decomposition_radius: dec,
+            processing,
+            radius,
+            range,
+        }
+    } else {
+        let divisor = interpolate(anchor, &[(768, 1), (769, 2)]) as u32;
+        let processing = roi_size.map(|v| (v / divisor).max(1));
+        let radius = ((rad_full as f32 * d + rad_full as f32) as u32) / divisor;
+        Resolved {
+            decomposition_radius: dec_full,
+            processing,
+            radius,
+            range,
+        }
+    }
+}
+/// Project one normalized source-space `FaceHlfRegion` into full output canvas pixel bounds `[x0, y0, x1, y1]`.
+pub fn face_hlf_canvas_rect(
+    region: &FaceHlfRegion,
+    full_size: [u32; 2],
+    canvas_size: [u32; 2],
+    crop_affine: Option<[f32; 6]>,
+) -> Option<[u32; 4]> {
+    if !region.is_valid() || full_size[0] == 0 || full_size[1] == 0 || canvas_size[0] == 0 || canvas_size[1] == 0 {
+        return None;
+    }
+    let [u0, v0, u1, v1] = region.roi_norm;
+    let [cw, ch] = [canvas_size[0] as f32, canvas_size[1] as f32];
+    let (min_x, min_y, max_x, max_y) = if let Some([a, b, c, d, e, f]) = crop_affine {
+        let det = f64::from(a) * f64::from(e) - f64::from(b) * f64::from(d);
+        if !det.is_finite() || det.abs() < 1e-9 {
+            return None;
+        }
+        let [sw, sh] = [full_size[0] as f32, full_size[1] as f32];
+        let corners = [
+            (u0 * sw, v0 * sh),
+            (u1 * sw, v0 * sh),
+            (u0 * sw, v1 * sh),
+            (u1 * sw, v1 * sh),
+        ];
+        let mut lo_x = f32::INFINITY;
+        let mut lo_y = f32::INFINITY;
+        let mut hi_x = f32::NEG_INFINITY;
+        let mut hi_y = f32::NEG_INFINITY;
+        for (sx, sy) in corners {
+            let dx = f64::from(sx - c);
+            let dy = f64::from(sy - f);
+            let cu = ((f64::from(e) * dx - f64::from(b) * dy) / det) as f32;
+            let cv = ((-f64::from(d) * dx + f64::from(a) * dy) / det) as f32;
+            let cx = cu * cw;
+            let cy = cv * ch;
+            lo_x = lo_x.min(cx);
+            lo_y = lo_y.min(cy);
+            hi_x = hi_x.max(cx);
+            hi_y = hi_y.max(cy);
+        }
+        (lo_x, lo_y, hi_x, hi_y)
+    } else {
+        (u0 * cw, v0 * ch, u1 * cw, v1 * ch)
+    };
+    let x0 = min_x.floor().clamp(0.0, cw) as u32;
+    let y0 = min_y.floor().clamp(0.0, ch) as u32;
+    let x1 = max_x.ceil().clamp(0.0, cw) as u32;
+    let y1 = max_y.ceil().clamp(0.0, ch) as u32;
+    (x1 > x0 && y1 > y0).then_some([x0, y0, x1, y1])
+}
+/// Project source-space `FaceHlfRegion`s into the active S3 render window and resolve `canvas_scale`.
+pub fn project_face_hlf_regions(
+    regions: &[FaceHlfRegion],
+    full_size: [u32; 2],
+    canvas_size: [u32; 2],
+    roi_origin: [u32; 2],
+    roi_size: [u32; 2],
+    crop_affine: Option<[f32; 6]>,
+    revision: u64,
+) -> FaceHlfPlan {
+    let canvas_scale = if let Some([a, b, _, d, e, _]) = crop_affine {
+        let sx = a.hypot(d) / canvas_size[0].max(1) as f32;
+        let sy = b.hypot(e) / canvas_size[1].max(1) as f32;
+        let src_per_canvas = 0.5 * (sx + sy);
+        if src_per_canvas.is_finite() && src_per_canvas > 1e-6 {
+            (1.0 / src_per_canvas).clamp(1e-4, 1.0)
+        } else {
+            1.0
+        }
+    } else {
+        let full_long = full_size[0].max(full_size[1]).max(1) as f32;
+        let canvas_long = canvas_size[0].max(canvas_size[1]).max(1) as f32;
+        (canvas_long / full_long).clamp(1e-4, 1.0)
+    };
+    let win_x1 = roi_origin[0].saturating_add(roi_size[0]);
+    let win_y1 = roi_origin[1].saturating_add(roi_size[1]);
+    let mut planned = Vec::with_capacity(regions.len());
+    for (idx, region) in regions.iter().enumerate() {
+        let Some([fx0, fy0, fx1, fy1]) =
+            face_hlf_canvas_rect(region, full_size, canvas_size, crop_affine)
+        else {
+            continue;
+        };
+        let ix0 = fx0.max(roi_origin[0]);
+        let iy0 = fy0.max(roi_origin[1]);
+        let ix1 = fx1.min(win_x1);
+        let iy1 = fy1.min(win_y1);
+        let rw = ix1.saturating_sub(ix0);
+        let rh = iy1.saturating_sub(iy0);
+        if rw < 2 || rh < 2 {
+            continue;
+        }
+        planned.push(PlannedFaceHlfRegion {
+            rect: [ix0 - roi_origin[0], iy0 - roi_origin[1], rw, rh],
+            full_roi_side: region.full_roi_side,
+            face_area_pct: region.face_area_pct,
+            face_id: (idx + 1) as u32,
+        });
+    }
+    FaceHlfPlan::PerFaceRoi {
+        regions: planned,
+        canvas_scale,
+        revision,
     }
 }
 pub fn work_size(size: [u32; 2]) -> [u32; 2] {
@@ -242,8 +422,8 @@ mod tests {
     fn resolver_presets_and_integer_order() {
         assert_eq!(resolve([768, 600], [768, 600], Preset::Face, 0.5), Resolved { decomposition_radius: 5, processing: [768, 600], radius: 20, range: 15 });
         assert_eq!(resolve([769, 600], [769, 600], Preset::Face, 0.5), Resolved { decomposition_radius: 5, processing: [384, 300], radius: 10, range: 15 });
-        assert_eq!(resolve([2048, 1024], [2048, 1024], Preset::Face, 1.), Resolved { decomposition_radius: 13, processing: [682, 341], radius: 20, range: 22 });
-        assert_eq!(resolve([2048, 1024], [2048, 1024], Preset::Body, 1.), Resolved { decomposition_radius: 8, processing: [1024, 512], radius: 18, range: 15 });
+        assert_eq!(resolve([2048, 1024], [2048, 1024], Preset::Face, 1.), Resolved { decomposition_radius: 13, processing: [1024, 512], radius: 30, range: 22 });
+        assert_eq!(resolve([2048, 1024], [2048, 1024], Preset::Body, 1.), Resolved { decomposition_radius: 8, processing: [682, 341], radius: 12, range: 15 });
         assert_eq!(work_size([4000, 3000]), [3466, 2600]);
         assert_eq!(work_size([3, 2]), [4, 4]);
         assert_eq!([degree(0.), degree(0.3), degree(1.)], [0., 0.5, 1.]);

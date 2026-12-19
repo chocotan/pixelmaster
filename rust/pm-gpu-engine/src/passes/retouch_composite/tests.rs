@@ -187,7 +187,12 @@ fn cpu_apply_patch(w: usize, h: usize, rgba: &mut [f32], p: &CpuPatch<'_>) {
                 1.0
             };
 
-            let base_alpha = if matches!(p.desc.mode, RetouchBlendMode::QhqProtect | RetouchBlendMode::MaskSupportOnly) {
+            let base_alpha = if matches!(
+                p.desc.mode,
+                RetouchBlendMode::QhqProtect
+                    | RetouchBlendMode::MaskSupportOnly
+                    | RetouchBlendMode::FlwLeftRight
+            ) {
                 feather
             } else if p.mask.is_some() && p.desc.mask_alpha_div_080 {
                 (mask_val / 0.80).clamp(0.0, 1.0) * feather
@@ -262,7 +267,7 @@ fn cpu_apply_patch(w: usize, h: usize, rgba: &mut [f32], p: &CpuPatch<'_>) {
                             let sxb_master = p.desc.sub_params[0];
                             let sxb_cd = p.desc.sub_params[1];
                             let sxb_yy = p.desc.sub_params[2].clamp(0.0, 1.0);
-                            let rem = (sxb_master + sxb_cd * (1.0 - 0.45 * sxb_master)).clamp(0.0, 1.55);
+                            let rem = (sxb_master + sxb_cd * (1.0 - sxb_master)).clamp(0.0, 1.0);
                             let mut rgb = [rgba[idx], rgba[idx + 1], rgba[idx + 2]];
                             if rem > 0.0 && d_raw != [0.0; 3] {
                                 let rg = if has_body {
@@ -285,7 +290,7 @@ fn cpu_apply_patch(w: usize, h: usize, rgba: &mut [f32], p: &CpuPatch<'_>) {
                                     let sw = (sxb_yy * jv * yy_mask).clamp(0.0, 1.0);
                                     if sw > 1e-4 {
                                         let lum = 0.299 * rgb[0] + 0.587 * rgb[1] + 0.114 * rgb[2];
-                                        let ht = ((lum - 0.12) / 0.38).clamp(0.0, 1.0);
+                                        let ht = ((lum - 0.04) / 0.18).clamp(0.0, 1.0);
                                         let head = ht * ht * (3.0 - 2.0 * ht);
                                         let eff = sw * head;
                                         let k = [0.125f32, 0.148, 0.162];

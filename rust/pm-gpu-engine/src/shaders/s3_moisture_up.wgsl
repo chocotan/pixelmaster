@@ -47,10 +47,10 @@ fn final_blend(bin:u32)->i32 {if bin==0u {return 64;}if bin==1u {return 80;}if b
 fn round17(v:i32)->i32 {return (v>>17)+((v>>16)&1);}
 fn native_divide(n:vec2f,d:vec2f)->vec2f {let q=n/d;return q+fma(-q,d,n)/d;}
 fn mask_at(xy:vec2i)->vec2f {
-    var position=textureLoad(source_fields,xy,0).rg*vec2f(textureDimensions(face_mask))-0.5;
+    var position=fma(textureLoad(source_fields,xy,0).rg,vec2f(textureDimensions(face_mask)),vec2f(0.))-0.5;
     let size=vec2i(textureDimensions(face_mask));
-    // source_bridge passes the original sidecar directly; only standalone IO uses fields.
-    if u.controls.z>0. {position=native_divide(fma(vec2f(xy)+0.5,vec2f(size),vec2f(0.)),vec2f(u.canvas.xy))-0.5;}
+    // Only explicit OriginalCanvas projection (controls.z > 1.5) overrides source_fields.
+    if u.controls.z>1.5 {position=native_divide(fma(vec2f(xy)+0.5,vec2f(size),vec2f(0.)),vec2f(u.canvas.xy))-0.5;}
     let base=clamp(vec2i(floor(position)),vec2i(0),size-1);let next=min(base+1,size-1);let f=clamp(fract(position),vec2f(0.),vec2f(1.));
     let p00=round(textureLoad(face_mask,base,0)*255.);let p10=round(textureLoad(face_mask,vec2i(next.x,base.y),0)*255.);let p01=round(textureLoad(face_mask,vec2i(base.x,next.y),0)*255.);let p11=round(textureLoad(face_mask,next,0)*255.);
     let m=((p00*(1.-f.x)+p10*f.x)*(1.-f.y)+(p01*(1.-f.x)+p11*f.x)*f.y)*(1./255.);return vec2f(m.r,m.b)*(1.-m.g);
@@ -60,15 +60,16 @@ fn finish(@builtin(global_invocation_id) id:vec3u) {
     if any(id.xy>=u.size.xy) {return;}let xy=vec2i(id.xy);let source=textureLoad(original,xy,0);let coverage=mask_at(xy);let degrees=u.controls.xy;
     let effective_mask=clamp(max(select(0.,coverage.x,degrees.x>0.),select(0.,coverage.y,degrees.y>0.)),0.,1.);
     var degree=0.;if effective_mask>1e-4 {let numerator=max(coverage.x*degrees.x,coverage.y*degrees.y);degree=clamp(native_divide(vec2f(numerator),vec2f(effective_mask)).x,0.,1.);}
-    if degree<=0.0001||effective_mask<=0.0001 {textureStore(linear_out,xy,source);return;}
+    let mask_byte=i32(floor(effective_mask*255.+0.5));
+    if degree<=0.0001||mask_byte<=0 {textureStore(linear_out,xy,source);return;}
     let original_ycc=at(0u,xy);let processed=reconstruct(original_ycc,original_ycc,interpolate(1u,xy),interpolate(2u,xy),vec3i(0),0u);
-    let guide=at(1u,vec2i(xy.x&~1,xy.y>>1)).x;let bin=u32(clamp((guide&65535)>>11,0,10));
+    let guide=at(1u,vec2i(xy.x>>1,xy.y>>1)).x;let bin=u32(clamp((guide&65535)>>11,0,10));
     let blend=final_blend(bin);var value=processed;
     if blend!=128 {value=original_ycc+(((processed-original_ycc)*blend)>>vec3u(7));}
     let t=0x5f6*value.x;let rgb=clamp(vec3i(round17(t+0x82c*value.y),round17(t-0x42a*value.y-0x204*value.z),round17(t+0xa54*value.z)),vec3i(0),vec3i(255));
     let original_byte=vec3i(round(clamp(encode(source.rgb),vec3f(0.),vec3f(1.))*255.));
     // Native finish emits mulss, mulss, addss, cvttss2si; contraction crosses integer boundaries.
-    let inter=vec3i(fma(vec3f(original_byte),vec3f(1.-degree),vec3f(0.))+fma(vec3f(rgb),vec3f(degree),vec3f(0.)));let mask_byte=i32(floor(effective_mask*255.+0.5));
-    let mixed=((inter*mask_byte+original_byte*(255-mask_byte))>>vec3u(8))&vec3i(255);
+    let inter=vec3i(fma(vec3f(original_byte),vec3f(1.-degree),vec3f(0.))+fma(vec3f(rgb),vec3f(degree),vec3f(0.)));
+    let mixed=((inter*mask_byte+original_byte*(255-mask_byte)+vec3i(127))/vec3i(255))&vec3i(255);
     textureStore(linear_out,xy,vec4f(decode(vec3f(mixed)*(1./255.))+max(source.rgb-1.,vec3f(0.)),source.a));
 }

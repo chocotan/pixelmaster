@@ -52,6 +52,7 @@ impl FrequencyPass {
             let textures: Vec<_> = op.textures.iter().map(|(binding, r)| (*binding, match r {
                 TextureRef::Original => input, TextureRef::Output => output,
                 TextureRef::Mask => inputs.face_mask.unwrap(), TextureRef::Fields => inputs.source_fields.unwrap(),
+                TextureRef::HlfMask => unreachable!("standalone HLF leaf uses LegacyFullFrame"),
                 TextureRef::Occupancy => images.get(&plan, plan.dag.images.len()),
                 TextureRef::Image(id) | TextureRef::Write(id) => images.get(&plan, *id),
             })).collect();

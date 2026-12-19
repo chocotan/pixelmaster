@@ -1,6 +1,5 @@
 use super::*;
-use crate::{passes::skin_tone::SkinMeanPixels, SourceEncoding};
-use pm_render_contract::gpu_abi::color_constants::REC601_LUMA;
+use crate::{passes::skin_tone::{is_grey_source_mip, SkinMeanPixels}, SourceEncoding};
 use pm_render_contract::semantics::{
     body_unification_coverage, FaceMaskChannel, LocalToneSemantic, BANK_STRIDE,
     FACE_MASK_CHANNELS, FACE_PROTECTION, PERSON_SLOTS, SEMANTICS_PER_SLOT,
@@ -37,7 +36,7 @@ pub fn measure_portrait_statistics(source:StatisticsSource<'_>,face:Option<Stati
             let protection=mask.bytes[i+FaceMaskChannel::Protection.as_usize()] as f32*(1.0f32/255.);
             let b=mask.bytes[i+FaceMaskChannel::BodySkin.as_usize()] as f32*(1.0f32/255.);
             let fw=f*(1.-protection);let bw=b*(1.-protection);
-            if fw.max(bw)>0.5 {let [r,g,b]=rgb.map(|v|colour::encode(v)*255.);mean_sum+=f64::from(REC601_LUMA[0]*r+REC601_LUMA[1]*g+REC601_LUMA[2]*b);eligible+=1;}
+            if fw.max(bw)>0.5 {let [r,g,b]=rgb.map(|v|colour::encode(v)*255.);mean_sum+=f64::from(r.max(g).max(b));eligible+=1;}
             if fw>0.5||bw>0.5 {let lab=colour::lab(rgb);pixel_lab=Some(lab);add(&mut groups[PERSON_SLOTS],fw>0.5,lab);}
         }
         if let Some(mask)=semantics {
@@ -61,5 +60,6 @@ pub fn measure_portrait_statistics(source:StatisticsSource<'_>,face:Option<Stati
     for i in 0..PERSON_SLOTS+1 {if counts[i][0]>=16 {face_medians[i]=Some(std::array::from_fn(|c|median(&mut groups[i].face[c])));}if counts[i][1]>=16 {body_medians[i]=Some(std::array::from_fn(|c|median(&mut groups[i].body[c])));}}
     let mut deltas=[[0.;4];PERSON_SLOTS+1];for i in 0..PERSON_SLOTS+1 {if let (Some(f),Some(b))=(face_medians[i].or(face_medians[PERSON_SLOTS]),body_medians[i]) {deltas[i]=[((f[0]-b[0])*0.72).clamp(-14.12,14.12),((f[1]-b[1])*0.85).clamp(-18.,18.),((f[2]-b[2])*0.85).clamp(-22.,22.),1.];}}
     let mean=if eligible>=16 {(mean_sum/f64::from(eligible)) as f32} else {160.};
-    Ok(Some(PortraitStatistics {key,mean:SkinToneStats::new(mean.clamp(0.,255.))?,deltas,counts,eligible_skin_samples:eligible,has_semantics:semantics.is_some()}))
+    let is_grey=is_grey_source_mip(&source.pixels);
+    Ok(Some(PortraitStatistics {key,mean:SkinToneStats::with_grey(mean.clamp(0.,255.),is_grey)?,deltas,counts,eligible_skin_samples:eligible,has_semantics:semantics.is_some()}))
 }

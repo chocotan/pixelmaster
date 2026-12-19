@@ -12,7 +12,7 @@ fn prepared_hlf_shader_validates_for_both_boundaries_and_profiles() {
                 let module = naga::front::wgsl::parse_str(&source).unwrap_or_else(|e| panic!("{name}: {}", e.emit_to_string(&source)));
                 naga::valid::Validator::new(naga::valid::ValidationFlags::all(), naga::valid::Capabilities::all()).validate(&module).unwrap_or_else(|e| panic!("{name}: {e:?}"));
                 if name == "frequency" {
-                    assert_eq!(module.entry_points.len(), 7);
+                    assert_eq!(module.entry_points.len(), 12);
                     assert!(!source.contains("rgba16float"));
                     assert!(!source.contains("exp("));
                     assert!(source.contains("fn mean64("));

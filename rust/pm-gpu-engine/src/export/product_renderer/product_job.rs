@@ -34,6 +34,7 @@ pub fn with_product_renderer<C:JobSnapshotCurrent,R>(resources:ExportResourceBor
     ensure!(native.portrait_mask==snapshot.revisions.sidecars.face_mask&&native.ai_mask==snapshot.revisions.sidecars.ai_mask
         &&native.repair==snapshot.revisions.sidecars.inpaint,"backend actual masks/repair differ from snapshot");
     let (face_material,(semantic_metadata,semantic_bytes))=resources.sidecars.export_mask_banks();
+    let hlf_material=resources.sidecars.export_hlf_materials();
     let has_face=face_material.is_some();
     let selected=match portrait.skin.active_face {crate::uniforms::skin::ActiveFace::All=>-1,crate::uniforms::skin::ActiveFace::Index(i)=>i as i32};
     ensure!(!has_face||native.active_face==selected,"packed active face differs from the actual published portrait bank");
@@ -43,6 +44,9 @@ pub fn with_product_renderer<C:JobSnapshotCurrent,R>(resources:ExportResourceBor
     let face_revision=if has_face{native.portrait_mask}else{missing_revision};
     let semantic_revision=if semantic_metadata.channels==68{native.ai_mask}else{0};
     let mut face=MaskBank::new_host(&resources,face_metadata,face_bytes,face_revision)?;
+    let hlf_bank=if let Some((meta,bytes,_,rev))=&hlf_material {
+        Some(MaskBank::new_host(&resources,*meta,bytes.clone(),*rev)?)
+    } else {None};
     let mut semantics=if semantic_metadata.channels==68{Some(MaskBank::new_host(&resources,semantic_metadata,semantic_bytes,semantic_revision)?)}else{None};
     let has_coverage=has_face&&face.bytes.iter().any(|v|*v>0);
     let has_skin=has_face&&face.bytes.chunks_exact(4).any(|p|p[0].max(p[2])>0&&p[1]<255);
@@ -121,10 +125,32 @@ pub fn with_product_renderer<C:JobSnapshotCurrent,R>(resources:ExportResourceBor
         let prepared_revision=fingerprint(&(format!("{snapshot:?}{params:?}"),optical_key,"S2-global-prepared-f32")).max(1);
         let prepared=S1S2Factory::for_precision(ctx,pool,ledger.clone(),s1_format,s2_format)?.prepare_with_optical(pool,original.as_mut(),params.geometry,mip,job.plan(),prepared_revision,
             &guide,&tone_statistics,params.denoise,warp_window,person_window,optical_window,local.as_ref().filter(|_|local_dehaze),repair_canvas(),directory,ledger.clone(),snapshot,current)?;
-        let composition=CompositionPlan::new(params.geometry.canvas_size[0],params.geometry.canvas_size[1],&portrait.beauty,
-            if has_coverage{MaskCoverage::Present}else{MaskCoverage::Empty})?;
+        let face_hlf_plan=if let Some((_,_,regions,rev))=&hlf_material {
+            crate::passes::portrait_beauty::hlf_math::project_face_hlf_regions(
+                regions,
+                params.geometry.full_size,
+                params.geometry.canvas_size,
+                [0,0],
+                params.geometry.canvas_size,
+                params.geometry.crop_affine,
+                *rev,
+            )
+        } else {
+            crate::passes::portrait_beauty::hlf_math::FaceHlfPlan::LegacyFullFrame
+        };
+        let composition=CompositionPlan::new_for_canvas_with_hlf(
+            params.geometry.canvas_size[0],
+            params.geometry.canvas_size[1],
+            params.geometry.canvas_size[0],
+            params.geometry.canvas_size[1],
+            &portrait.beauty,
+            if has_coverage{MaskCoverage::Present}else{MaskCoverage::Empty},
+            face_hlf_plan,
+        )?;
         let requires_moisture=composition.operations().iter().any(|o|matches!(o,Operation::Moisture {..}));
-        let mut face_reader=face.reader(source_id);let mut semantic_reader=semantics.as_ref().map(|s|s.reader(source_id));
+        let mut face_reader=face.reader(source_id);
+        let mut hlf_reader=if composition.uses_hlf_mask() {hlf_bank.as_ref().map(|b|b.reader(source_id))} else {None};
+        let mut semantic_reader=semantics.as_ref().map(|s|s.reader(source_id));
         let rectangles=repair.as_ref().map(|r|r.bundle.header.patches.iter().map(|p|p.source_rect).collect::<Vec<_>>()).unwrap_or_default();
         let occupancy_extent=if rectangles.is_empty(){RenderExtent {width:1,height:1}}else{original_descriptor.extent};
         let mut occupancy=OccupancyReader {descriptor:SourceDescriptor {extent:occupancy_extent,identity:(source_id,snapshot.revisions.sidecars.inpaint.max(1)),
@@ -137,15 +163,15 @@ pub fn with_product_renderer<C:JobSnapshotCurrent,R>(resources:ExportResourceBor
             rules8_current:compiled_rules_pin(),device_revision:fingerprint(&snapshot.pins.device).max(1)};
         let moisture=requires_moisture.then(||ConsumerEpoch {pyramid:PyramidEpoch {prepared:prepared_epoch.clone(),working_revision:fingerprint(&(prepared_revision,"S3-moisture-working")).max(1),
             upstream_params:pins.upstream_params,upstream_arithmetic:snapshot.pins.shaders},mask:SourceReader::descriptor(&face_reader),fields:Some(prepared.source_fields.descriptor()),
-            projection:MaskProjection::OriginalCanvas,amount_bits:[portrait.beauty.moisturize[0].max(0.).to_bits(),portrait.beauty.moisturize[1].max(0.).to_bits()],
+            projection:MaskProjection::SourceFields,amount_bits:[portrait.beauty.moisturize[0].max(0.).to_bits(),portrait.beauty.moisturize[1].max(0.).to_bits()],
             output_revision:fingerprint(&(prepared_revision,"S3-moisture-output")).max(1),device_revision:pins.device_revision,source_hash:pins.source,rules8_current:pins.rules8_current,
             provider_hash:pins.provider,model_hash:pins.model,shader_hash:pins.shader});
-        let epoch=StreamEpoch {prepared:prepared_epoch,source:prepared.scene.descriptor(),face_body:SourceReader::descriptor(&face_reader),fields:prepared.source_fields.descriptor(),
+        let epoch=StreamEpoch {prepared:prepared_epoch,source:prepared.scene.descriptor(),face_body:SourceReader::descriptor(&face_reader),hlf_mask:hlf_reader.as_ref().map(SourceReader::descriptor),fields:prepared.source_fields.descriptor(),
             occupancy:occupancy.descriptor,semantics:semantic_reader.as_ref().map(SemanticReader::descriptor),statistics:statistics_key,pins,params_bits:StreamEpoch::parameter_bits(&portrait.beauty),
             output_revision:fingerprint(&(prepared_revision,"S3-complete-output-f32")).max(1),moisture};
         let edge=job.plan().tiles().next().unwrap().region.extent.width.min(512);
         let plan=PortraitStreamPlan::new(composition,epoch,edge)?;
-        let mut candidate=prepared.run_portrait(ctx,pool,&plan,&mut face_reader,&mut occupancy,
+        let mut candidate=prepared.run_portrait(ctx,pool,&plan,&mut face_reader,hlf_reader.as_mut().map(|r|r as &mut dyn crate::export::moisture_consumer::VerifiedReader),&mut occupancy,
             semantic_reader.as_mut().map(|r|r as &mut dyn SemanticReader),statistics.statistics.as_ref(),directory,ledger.clone(),current)?;
         let mut scene=candidate.output()?;let prepared_window_pixels=scene.max_window_pixels();
         let assets_plan=MakeupResourcePlan::new(1,1,&Default::default(),false)?;

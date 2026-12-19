@@ -110,7 +110,7 @@ impl MoisturePass {
             plan.slots.iter().all(
                 |slot| slot.bytes <= u64::from(device.limits().max_storage_buffer_binding_size)
             ),
-            "S3 moisture storage binding limit; native nonlocal pyramid guide requires full canvas or a future global-checkpoint/window scheduler"
+            "S3 moisture storage binding limit; full-canvas packed buffers exceed device binding bound (use bounded moisture_consumer for large exports)"
         );
         for stage in &plan.stages {
             self.stage(
@@ -119,8 +119,8 @@ impl MoisturePass {
         }
         Ok(())
     }
-    /// Native byte input/output with source_bridge's original sidecar/canvas sampling.
-    /// Standalone linear IO retains source_fields projection; HDR/alpha restore belongs to the factory.
+    /// Native byte input/output with source_fields mask projection (aligned with zoomed ROI tiles,
+    /// crop/rotate, liquify, and other S3 passes); HDR/alpha restore belongs to the factory.
     pub fn encode_byte(&self, device:&wgpu::Device, encoder:&mut wgpu::CommandEncoder, input:&wgpu::Texture, output:&wgpu::Texture, p:&MoistureParams, inputs:&MoistureInputs<'_>, resources:&MoistureResources<'_>)->Result<()> {
         let plan=MoisturePlan::new(input.width(),input.height(),p,inputs.beauty.coverage)?;
         if plan.is_identity() {return Ok(());}
@@ -170,7 +170,7 @@ impl MoisturePass {
                 dimensions[3][1],
             ],
             canvas: [plan.width, plan.height, plan.padded[0], plan.padded[1]],
-            controls: [p.face_amount / 100., p.body_amount / 100., if byte {1.} else {0.}, 0.],
+            controls: [p.face_amount / 100., p.body_amount / 100., 0., 0.],
         };
         let uniform = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("S3 fixed-point stage parameters"),

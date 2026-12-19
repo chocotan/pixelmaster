@@ -181,7 +181,7 @@ fn composite_patch(@builtin(global_invocation_id) id: vec3u) {
     let deg = p.weights0.x;
     let mask_080 = (flags & FLAG_MASK_DIV_080) != 0u;
     // Conditioned RGB endpoints retain zero support, without a second soft-mask blend.
-    let support_only = mode == MODE_QHQ_PROTECT || mode == MODE_MASK_SUPPORT_ONLY;
+    let support_only = mode == MODE_QHQ_PROTECT || mode == MODE_MASK_SUPPORT_ONLY || mode == MODE_FLW_LEFT_RIGHT;
     let base_alpha = select(
         select(mask_val, clamp(mask_val / 0.80, 0., 1.), (flags & FLAG_HAS_MASK) != 0u && mask_080) * feather,
         feather, support_only);
@@ -237,7 +237,7 @@ fn composite_patch(@builtin(global_invocation_id) id: vec3u) {
                 let sxb_master = p.weights0.z;
                 let sxb_cd = p.weights0.w;
                 let sxb_yy = clamp(p.weights1.x, 0., 1.);
-                let rem = clamp(sxb_master + sxb_cd * (1.0 - 0.45 * sxb_master), 0., 1.55);
+                let rem = clamp(sxb_master + sxb_cd * (1.0 - sxb_master), 0., 1.0);
                 var rgb = canon;
                 if rem > 0. && any(delta_raw != vec3f(0.)) {
                     let rg = select(rem * gate, rem * gate * base_alpha, has_body);
@@ -249,7 +249,7 @@ fn composite_patch(@builtin(global_invocation_id) id: vec3u) {
                     let sw = clamp(sxb_yy * jm * yy_mask, 0., 1.);
                     if sw > 1e-4 {
                         let lum = dot(rgb, vec3f(0.299, 0.587, 0.114));
-                        let ht = clamp((lum - 0.12) / 0.38, 0., 1.);
+                        let ht = clamp((lum - 0.04) / 0.18, 0., 1.);
                         let head = ht * ht * (3. - 2. * ht);
                         let eff = sw * head;
                         rgb = clamp(rgb * (1. - vec3f(0.125, 0.148, 0.162) * eff), vec3f(0.), vec3f(1.));

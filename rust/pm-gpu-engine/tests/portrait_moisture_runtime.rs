@@ -229,6 +229,7 @@ fn native_source_bridge_moisture_runtime_boundaries() {
                     extent: ms,
                     key: sk,
                 }),
+                hlf_mask: None,
             };
             let native = fs::read(out.join(reference_fixture::name(&format!("reference{suffix}.rgb8")))).unwrap();
             for pass in &passes {

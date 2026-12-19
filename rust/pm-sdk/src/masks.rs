@@ -1,7 +1,10 @@
 pub(crate) mod constants;
 mod geometry;
+mod hlf;
 mod overlay;
 mod warp;
+
+pub(crate) use hlf::build_face_hlf_data;
 
 pub(crate) use geometry::{
     compute_relative_warp_grid_cached_768_with_optical, compute_relative_warp_grid_with_support,

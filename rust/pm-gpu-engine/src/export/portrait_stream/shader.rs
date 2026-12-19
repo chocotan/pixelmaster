@@ -45,7 +45,7 @@ pub fn shader_sources_from_components(
         let sidecar = match *name {
             "prepare" | "exit" => Some("sample_mask"),
             "runtime_clarity" => Some("mask_at"),
-            "unification" => Some("semantic"),
+            "unification" | "surface" => Some("semantic"),
             _ => None,
         };
         if let Some(function) = sidecar {
@@ -55,6 +55,7 @@ pub fn shader_sources_from_components(
                     "prepare" => "prepare_gather",
                     "exit" => "exit_gather",
                     "runtime_clarity" => "runtime_clarity_gather",
+                    "surface" => "surface_semantic_gather",
                     _ => "semantic_gather",
                 },
                 address(&gather)?,
@@ -103,7 +104,20 @@ pub const MODULES: &[(&str, &[&str])] = &[
     ("texture", &["horizontal", "finish_byte"]),
     (
         "frequency",
-        &["resize_byte", "triangular", "surface", "mean_rows", "mean_finish", "reconstruct_byte", "combine_byte"],
+        &[
+            "resize_byte",
+            "triangular",
+            "surface",
+            "mean_rows",
+            "mean_finish",
+            "reconstruct_byte",
+            "combine_byte",
+            "extract_face_roi",
+            "surface_joint_rgb",
+            "reconstruct_face_roi",
+            "composite_face_roi",
+            "combine_face_and_body",
+        ],
     ),
     ("clarity", &["finish_byte"]),
     ("runtime_clarity", &["finish"]),

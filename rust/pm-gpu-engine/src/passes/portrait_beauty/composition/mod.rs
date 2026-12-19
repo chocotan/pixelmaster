@@ -16,7 +16,7 @@ use super::{
 };
 use crate::uniforms::beauty::BeautyParams;
 use anyhow::{ensure, Result};
-pub use node::{sidecar_hash, sidecar_hash_with_canvas, CompositionNode};
+pub use node::{sidecar_hash, sidecar_hash_with_canvas, sidecar_hash_with_hlf, CompositionNode};
 pub use pass::CompositionPass;
 pub use plan::{CompositionPlan, ImageLifetime, InternalStage};
 pub use resources::{CallerReservation, CompositionAllocation};
@@ -35,6 +35,7 @@ pub struct CompositionInputs<'a> {
     pub statistics: Option<&'a PortraitStatistics>,
     pub statistics_key: StatisticsKey,
     pub semantics: Option<SemanticPackedMask<'a>>,
+    pub hlf_mask: Option<&'a wgpu::Texture>,
 }
 impl CompositionInputs<'_> {
     pub(super) fn validate(
@@ -67,6 +68,30 @@ impl CompositionInputs<'_> {
             self.beauty.source_fields.unwrap(),
         ] {
             resources::texture(device, t)?;
+        }
+        if let Some(hlf) = self.hlf_mask {
+            resources::texture(device, hlf)?;
+            ensure!(
+                hlf.format() == wgpu::TextureFormat::Rgba8Unorm
+                    && hlf.usage().contains(wgpu::TextureUsages::TEXTURE_BINDING),
+                "S3 face HLF mask must be sampleable RGBA8Unorm"
+            );
+        }
+        if p.smooth[0] > 0. || p.smooth[2] > 0. {
+            if let Some(bank) = self.semantics {
+                let [w, h] = bank.extent;
+                let bytes = u64::from(w) * u64::from(h) * pm_render_contract::semantics::BANK_STRIDE as u64;
+                ensure!(
+                    w > 0
+                        && h > 0
+                        && w.max(h) <= pm_render_contract::MAX_SOURCE_DIMENSION
+                        && bank.buffer.size() == bytes
+                        && bytes <= u64::from(device.limits().max_storage_buffer_binding_size)
+                        && bytes <= device.limits().max_buffer_size
+                        && bank.buffer.usage().contains(wgpu::BufferUsages::STORAGE),
+                    "S3 surface semantic bank extent/byte count/usage/device bounds mismatch"
+                );
+            }
         }
         if [p.unify[0], p.unify[1], p.repair[2]]
             .iter()
@@ -124,4 +149,25 @@ pub fn native_enabled(p: &BeautyParams) -> bool {
     ]
     .iter()
     .any(|v| v.abs() > 0.00001)
+}
+/// True when `face_hl_smooth` is the only active native S3 effect.
+pub fn is_face_hlf_only_params(p: &BeautyParams) -> bool {
+    p.face_hl[0] > 0.00001
+        && [
+            p.smooth[0],
+            p.smooth[2],
+            p.smooth[3],
+            p.repair[0],
+            p.repair[1],
+            p.repair[2],
+            p.repair[3],
+            p.unify[0],
+            p.unify[1],
+            p.unify[2],
+            p.body_hl[0],
+            p.moisturize[0],
+            p.moisturize[1],
+        ]
+        .iter()
+        .all(|v| v.abs() <= 0.00001)
 }

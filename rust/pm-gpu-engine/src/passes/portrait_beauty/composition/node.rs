@@ -8,7 +8,17 @@ pub fn sidecar_hash(key:CorrectionKey,statistics_key:StatisticsKey,precision:Sou
     sidecar_hash_with_canvas(key,statistics_key,precision,arithmetic,key.canvas)
 }
 pub fn sidecar_hash_with_canvas(key:CorrectionKey,statistics_key:StatisticsKey,precision:SourcePrecision,arithmetic:NativeArithmetic,canvas:[u32;2])->u64 {
-    fingerprint(&(key.source_id,key.source_revision,key.mask_revision,key.geometry_revision,key.repair_revision,key.canvas,statistics_key,precision,arithmetic,canvas,b"s3-hlf-prepared-rgb8-v3"))
+    fingerprint(&(key.source_id,key.source_revision,key.mask_revision,key.geometry_revision,key.repair_revision,key.canvas,statistics_key,precision,arithmetic,canvas,b"s3-hlf-prepared-rgb8-v5"))
+}
+pub fn sidecar_hash_with_hlf(key:CorrectionKey,statistics_key:StatisticsKey,precision:SourcePrecision,arithmetic:NativeArithmetic,canvas:[u32;2],face_hlf:&super::super::hlf_math::FaceHlfPlan)->u64 {
+    let base = sidecar_hash_with_canvas(key,statistics_key,precision,arithmetic,canvas);
+    match face_hlf {
+        super::super::hlf_math::FaceHlfPlan::LegacyFullFrame => base,
+        super::super::hlf_math::FaceHlfPlan::PerFaceRoi { regions, canvas_scale, revision } => {
+            let hlf_key: Vec<_> = regions.iter().map(|r| (r.rect, r.full_roi_side, r.face_area_pct.to_bits(), r.face_id)).collect();
+            fingerprint(&(base, *revision, canvas_scale.to_bits(), hlf_key))
+        }
+    }
 }
 /// Exactly one PortraitBeauty cache node; its plan exposes the ordered inner DAG.
 pub struct CompositionNode<'a> {
@@ -29,7 +39,7 @@ impl RenderPassNode for CompositionNode<'_> {
     fn id(&self)->NodeId {NodeId::PortraitBeauty}
     fn parameters(&self)->&[u8] {bytemuck::bytes_of(&self.plan.params)}
     fn sidecar_hash(&self)->u64 {
-        sidecar_hash_with_canvas(self.inputs.key,self.inputs.statistics_key,self.inputs.source_precision,self.pass.arithmetic(),self.plan.canvas)
+        sidecar_hash_with_hlf(self.inputs.key,self.inputs.statistics_key,self.inputs.source_precision,self.pass.arithmetic(),self.plan.canvas,&self.plan.face_hlf)
     }
     fn is_identity(&self)->bool {self.plan.is_identity()}
     fn output_format(&self)->wgpu::TextureFormat {self.pass.output_format()}

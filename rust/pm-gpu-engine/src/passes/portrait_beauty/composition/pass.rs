@@ -7,13 +7,13 @@ pub struct CompositionPass {
     pipelines:HashMap<(&'static str,&'static str),wgpu::ComputePipeline>,
     correction:CorrectionPass,unification:UnificationPass,moisture:MoisturePass,
     format:wgpu::TextureFormat,
-    high_lut:wgpu::Buffer,
+    empty_semantic_bank:wgpu::Buffer,
     hlf_lut:wgpu::Buffer,
     moisture_table:wgpu::Buffer,
     arithmetic:NativeArithmetic,
 }
 impl CompositionPass {
-    pub fn immutable_asset_bytes()->u64 {65536+super::super::moisture::table_bytes().len() as u64+super::super::hlf_math::LUT_BYTES}
+    pub fn immutable_asset_bytes()->u64 {4+super::super::moisture::table_bytes().len() as u64+super::super::hlf_math::LUT_BYTES}
     pub fn new(device:&wgpu::Device)->Result<Self> {Self::with_output_format(device,wgpu::TextureFormat::Rgba32Float)}
     pub fn with_output_format(device:&wgpu::Device,format:wgpu::TextureFormat)->Result<Self> {
         Self::with_output_format_and_arithmetic(device,format,NativeArithmetic::HostFma)
@@ -30,10 +30,10 @@ impl CompositionPass {
             for &entry in names {let pipeline=device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {label:Some(entry),layout:None,module:&module,entry_point:Some(entry),compilation_options:Default::default(),cache});pipelines.insert((name,entry),pipeline);}
         }
         if let Some(error)=pollster::block_on(device.pop_error_scope()) {anyhow::bail!("S3 composition pipeline validation: {error}");}
-        let high_lut=device.create_buffer_init(&wgpu::util::BufferInitDescriptor {label:Some("S3 resident high-frequency LUT"),contents:super::super::surface_lut::high_frequency_codes(),usage:wgpu::BufferUsages::STORAGE});
+        let empty_semantic_bank=device.create_buffer_init(&wgpu::util::BufferInitDescriptor {label:Some("S3 fallback empty semantic bank"),contents:&[0u8;4],usage:wgpu::BufferUsages::STORAGE});
         let moisture_table=device.create_buffer_init(&wgpu::util::BufferInitDescriptor {label:Some("S3 resident moisture tables"),contents:&super::super::moisture::table_bytes(),usage:wgpu::BufferUsages::STORAGE});
         let hlf_lut=device.create_buffer_init(&wgpu::util::BufferInitDescriptor {label:Some("S3 exact HLF natural cubic LOW8 LUT"),contents:bytemuck::cast_slice(super::super::hlf_math::packed_brightness_lut()),usage:wgpu::BufferUsages::STORAGE});
-        Ok(Self {pipelines,correction,unification,moisture,format,arithmetic,high_lut,hlf_lut,moisture_table})
+        Ok(Self {pipelines,correction,unification,moisture,format,arithmetic,empty_semantic_bank,hlf_lut,moisture_table})
     }
     pub fn arithmetic(&self)->NativeArithmetic {self.arithmetic}
     pub fn output_format(&self)->wgpu::TextureFormat {self.format}
@@ -50,7 +50,7 @@ impl CompositionPass {
         let get=|id|references.and_then(|textures|reference_ids.iter().position(|i|*i==id).map(|index|&textures[index])).unwrap_or_else(||a.image(plan,id));
         // Views represent the same live allocation; they are not a content cache.
         let mut texture_views:Vec<(&wgpu::Texture,wgpu::TextureView)>=Vec::new();
-        for texture in a.textures.iter().chain([input,output,inputs.beauty.face_mask.unwrap(),inputs.beauty.source_fields.unwrap(),inputs.inpaint.unwrap().occupancy]).chain(references.into_iter().flatten()) {
+        for texture in a.textures.iter().chain([input,output,inputs.beauty.face_mask.unwrap(),inputs.beauty.source_fields.unwrap(),inputs.inpaint.unwrap().occupancy]).chain(inputs.hlf_mask).chain(references.into_iter().flatten()) {
             if !texture_views.iter().any(|(existing,_)|*existing==texture) {texture_views.push((texture,texture.create_view(&Default::default())));}
         }
         let mut skipped=0;
@@ -69,14 +69,30 @@ impl CompositionPass {
             match operation {
                 Operation::Compute(op)=> {
                     let pipeline=&self.pipelines[&(op.module,op.entry)];
-                    let textures:Vec<_>=op.textures.iter().map(|(binding,r)|(*binding,match r {TextureRef::Original=>input,TextureRef::Output=>output,TextureRef::Mask=>inputs.beauty.face_mask.unwrap(),TextureRef::Fields=>inputs.beauty.source_fields.unwrap(),TextureRef::Occupancy=>inputs.inpaint.unwrap().occupancy,TextureRef::Image(i)|TextureRef::Write(i)=>get(*i)})).collect();
+                    let textures:Vec<_>=op.textures.iter().map(|(binding,r)|(*binding,match r {TextureRef::Original=>input,TextureRef::Output=>output,TextureRef::Mask=>inputs.beauty.face_mask.unwrap(),TextureRef::HlfMask=>inputs.hlf_mask.unwrap(),TextureRef::Fields=>inputs.beauty.source_fields.unwrap(),TextureRef::Occupancy=>inputs.inpaint.unwrap().occupancy,TextureRef::Image(i)|TextureRef::Write(i)=>get(*i)})).collect();
                     let views:Vec<_>=textures.iter().map(|(b,t)|(*b,&texture_views.iter().find(|(existing,_)|*existing==*t).unwrap().1)).collect();
                     let mut entries:Vec<_>=views.iter().map(|(b,v)|wgpu::BindGroupEntry {binding:*b,resource:wgpu::BindingResource::TextureView(v)}).collect();
-                    let uniform=(!op.uniform.is_empty()).then(||device.create_buffer_init(&wgpu::util::BufferInitDescriptor {label:Some(op.entry),contents:&op.uniform,usage:wgpu::BufferUsages::UNIFORM}));
+                    let is_surface_finish=op.module=="surface" && op.entry=="finish_byte";
+                    let mut uniform_bytes;
+                    let uniform_slice=if is_surface_finish {
+                        uniform_bytes=op.uniform.clone();
+                        if let Some(sem)=inputs.semantics {
+                            uniform_bytes[48..64].copy_from_slice(bytemuck::cast_slice(&[sem.extent[0],sem.extent[1],1u32,0u32]));
+                        }
+                        uniform_bytes.as_slice()
+                    } else {
+                        op.uniform.as_slice()
+                    };
+                    let uniform=(!uniform_slice.is_empty()).then(||device.create_buffer_init(&wgpu::util::BufferInitDescriptor {label:Some(op.entry),contents:uniform_slice,usage:wgpu::BufferUsages::UNIFORM}));
                     if let Some(u)=&uniform {entries.push(wgpu::BindGroupEntry {binding:op.uniform_binding,resource:u.as_entire_binding()});}
                     let data=(!op.data.is_empty()).then(||device.create_buffer_init(&wgpu::util::BufferInitDescriptor {label:Some("HLF exact resize axes"),contents:&op.data,usage:wgpu::BufferUsages::STORAGE}));
                     if let Some(data)=&data {entries.push(wgpu::BindGroupEntry {binding:13,resource:data.as_entire_binding()});}
-                    if op.table {entries.push(wgpu::BindGroupEntry {binding:14,resource:if op.module=="frequency" {self.hlf_lut.as_entire_binding()} else {self.high_lut.as_entire_binding()}});}
+                    if is_surface_finish {
+                        let bank=inputs.semantics.map_or(&self.empty_semantic_bank,|s|s.buffer);
+                        entries.push(wgpu::BindGroupEntry {binding:14,resource:bank.as_entire_binding()});
+                    } else if op.table {
+                        entries.push(wgpu::BindGroupEntry {binding:14,resource:self.hlf_lut.as_entire_binding()});
+                    }
                     let bind=device.create_bind_group(&wgpu::BindGroupDescriptor {label:Some(op.entry),layout:&pipeline.get_bind_group_layout(0),entries:&entries});
                     let mut pass=encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {label:Some(op.entry),timestamp_writes:None});pass.set_pipeline(pipeline);pass.set_bind_group(0,&bind,&[]);pass.dispatch_workgroups(op.workgroups[0],op.workgroups[1],1);
                 }
@@ -103,13 +119,15 @@ impl CompositionPass {
     pub fn validate(&self,device:&wgpu::Device,input:&wgpu::Texture,output:&wgpu::Texture,plan:&CompositionPlan,inputs:&CompositionInputs<'_>,allocation:Option<&CompositionAllocation>)->Result<()> {
         if plan.is_identity() {return Ok(());}
         inputs.validate(device,plan.size,&plan.params)?;
+        ensure!(!plan.uses_hlf_mask() || inputs.hlf_mask.is_some(),"S3 per-face ROI HLF requires an uploaded face HLF mask");
         for t in [input,output] {super::resources::texture(device,t)?;}
         ensure!(input!=output && [input.width(),input.height()]==plan.size && [output.width(),output.height()]==plan.size && input.format()==inputs.source_precision.format() && output.format()==self.format && input.usage().contains(wgpu::TextureUsages::TEXTURE_BINDING) && output.usage().contains(wgpu::TextureUsages::STORAGE_BINDING),"S3 composition typed boundary/alias/usage mismatch");
         let a=allocation.ok_or_else(||anyhow::anyhow!("S3 composition missing complete caller reservation"))?;a.key.require_key(inputs.key)?;
         ensure!(bytemuck::bytes_of(&a.params)==bytemuck::bytes_of(&plan.params) && a.textures.len()==plan.allocation_keys.len() && a.buffers.len()==plan.moisture.slots.len(),"S3 stale composition allocation plan");
         let required=super::CallerReservation::for_inputs(input,output,inputs,a.caller.staging_bytes)?;
         ensure!(a.caller.external_bytes>=required.external_bytes && a.covered_bytes()>=plan.reserved_bytes()+required.external_bytes+required.staging_bytes,"S3 caller external/staging reservation shortfall");
-        let external=[input,output,inputs.beauty.face_mask.unwrap(),inputs.beauty.source_fields.unwrap(),inputs.inpaint.unwrap().occupancy];
+        let mut external=vec![input,output,inputs.beauty.face_mask.unwrap(),inputs.beauty.source_fields.unwrap(),inputs.inpaint.unwrap().occupancy];
+        if let Some(hlf)=inputs.hlf_mask {external.push(hlf);}
         for (i,t) in a.textures.iter().enumerate() {super::resources::texture(device,t)?;let k=plan.allocation_keys[i];ensure!([t.width(),t.height()]==[k.width,k.height] && t.format()==k.format && !external.contains(&t) && !a.textures[..i].contains(t),"S3 physical texture allocation/alias mismatch");}
         Ok(())
     }

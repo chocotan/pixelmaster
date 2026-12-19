@@ -10,7 +10,7 @@ fn finite(v:f32)->f32 {
  if ((bitcast<u32>(v)&0x7fffffffu)>0x477fe000u) {return 0.0;} return v;
 }
 fn at(x:i32,y:i32,c:u32)->f32 {
- if (u.params.x==1u && (x<0 || y<0 || x>=i32(u.source.x) || y>=i32(u.source.y))) {return 0.0;}
+ if ((u.params.x==1u || u.params.x==2u) && (x<0 || y<0 || x>=i32(u.source.x) || y>=i32(u.source.y))) {return 0.0;}
  let xx=u32(clamp(x,0,i32(u.source.x)-1)); let yy=u32(clamp(y,0,i32(u.source.y)-1));
  return f32((rgba[yy*u.source.x+xx]>>(c*8u))&255u);
 }
@@ -42,7 +42,7 @@ fn main(@builtin(global_invocation_id) id:vec3<u32>) {
    let ix=i32(floor(ax)); let iy=i32(floor(ay)); let fx=ax-floor(ax); let fy=ay-floor(ay);
    raw=linear(linear(at(ix,iy,c),at(ix+1,iy,c),fx),linear(at(ix,iy+1,c),at(ix+1,iy+1,c),fx),fy);
   } else if(!inside && model!=4u && model!=5u) {
-   raw=select(0.0,114.0,model==2u);
+   raw=0.0;
   }
   var v=raw/255.0;
   let mean=vec3<f32>(0.485,0.456,0.406); let stddev=vec3<f32>(0.229,0.224,0.225);
@@ -50,6 +50,7 @@ fn main(@builtin(global_invocation_id) id:vec3<u32>) {
    v=(raw-127.5)/128.0;
    if(u.params.y==0u && !inside) {v=0.0;}
   } else if(model==1u) {v=raw;}
+  else if(model==2u) {v=(round(raw)-vec3f(123.675,116.28,103.53)[c])/vec3f(58.395,57.12,57.375)[c];}
   else if(model==3u) {v=(v-mean[c])/stddev[c];}
   else if(model==4u) {v=(v-mean[2u-c])/stddev[2u-c];}
   tensor[c*plane+y*u.output.x+x]=finite(v);

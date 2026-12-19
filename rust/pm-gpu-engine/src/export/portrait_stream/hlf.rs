@@ -24,16 +24,19 @@ pub(super) fn working_memory(plan: &crate::passes::portrait_beauty::composition:
                 let span:[u32;2]=std::array::from_fn(|i|((u64::from(core[i])*u64::from(source[i])).div_ceil(u64::from(output[i]))+2).min(u64::from(source[i])) as u32);
                 (u64::from(span[0])*u64::from(span[1])+pixels)*4
             },
-            "triangular"|"surface"=>{
+            "triangular"|"surface"|"surface_joint_rgb"=>{
                 let radius=word(&op.uniform,if op.entry=="triangular" {20} else {24})?;
-                let halo=if op.entry=="surface" {[radius;2]} else if word(&op.uniform,48)?==0 {[radius,0]} else {[0,radius]};
+                let halo=if op.entry!="triangular" {[radius;2]} else if word(&op.uniform,48)?==0 {[radius,0]} else {[0,radius]};
                 let input:[u32;2]=std::array::from_fn(|i|(core[i]+halo[i]*2).min(output[i]));
                 (u64::from(input[0])*u64::from(input[1])+pixels)*4
             },
+            "extract_face_roi"=>pixels*32,
             "mean_rows"=>{row_host=row_host.max(pixels*12+u64::from(core[1])*96);0},
             "mean_finish"=>u64::from(output[1])*3*16+3*16,
             "reconstruct_byte"=>pixels*16+3*16,
-            "combine_byte"=>pixels*20,
+            "reconstruct_face_roi"=>pixels*20+3*16,
+            "combine_byte"|"combine_face_and_body"=>pixels*20,
+            "composite_face_roi"=>pixels*12,
             _=>anyhow::bail!("HLF stream memory entry unknown: {}",op.entry),
         };
         textures=textures.max(bytes);
@@ -69,6 +72,39 @@ pub(super) fn resize_window(op: &Compute, core: SourceWindow) -> Result<SourceWi
     }
     Ok(SourceWindow {origin,extent:extent([end[0]-origin[0],end[1]-origin[1]])})
 }
+pub(super) fn hlf_mask_window(fields_bytes: &[u8], hlf_extent: RenderExtent) -> Result<SourceWindow> {
+    let [mw, mh] = [hlf_extent.width, hlf_extent.height];
+    ensure!(mw > 0 && mh > 0 && fields_bytes.len() % 16 == 0, "invalid HLF fields/mask domain");
+    let mut min_x = mw - 1;
+    let mut min_y = mh - 1;
+    let mut max_x = 0u32;
+    let mut max_y = 0u32;
+    let mut any = false;
+    let lim_x = mw as i32 - 1;
+    let lim_y = mh as i32 - 1;
+    for px in fields_bytes.chunks_exact(16) {
+        let u = f32::from_le_bytes(px[0..4].try_into().unwrap());
+        let v = f32::from_le_bytes(px[4..8].try_into().unwrap());
+        let bx = (u * mw as f32 - 0.5).floor() as i32;
+        let by = (v * mh as f32 - 0.5).floor() as i32;
+        let x0 = bx.clamp(0, lim_x) as u32;
+        let x1 = (bx + 1).clamp(0, lim_x) as u32;
+        let y0 = by.clamp(0, lim_y) as u32;
+        let y1 = (by + 1).clamp(0, lim_y) as u32;
+        min_x = min_x.min(x0);
+        max_x = max_x.max(x1);
+        min_y = min_y.min(y0);
+        max_y = max_y.max(y1);
+        any = true;
+    }
+    if !any || max_x < min_x || max_y < min_y {
+        return Ok(SourceWindow { origin: [0, 0], extent: extent([1, 1]) });
+    }
+    Ok(SourceWindow {
+        origin: [min_x, min_y],
+        extent: extent([max_x - min_x + 1, max_y - min_y + 1]),
+    })
+}
 impl PortraitStreamPlan {
     pub(super) fn operation_extent(&self, op: &Compute) -> Result<RenderExtent> {
         let mut output=None;
@@ -83,9 +119,24 @@ impl PortraitStreamPlan {
         let window=match (op.entry,binding) {
             ("resize_byte",0)=>resize_window(op,core)?,
             ("triangular",0)=>{let r=word(&op.uniform,20)?;expand(core,size,if word(&op.uniform,48)?==0 {[r,0]} else {[0,r]})?},
-            ("surface",0)=>expand(core,size,[word(&op.uniform,24)?;2])?,
-            ("mean_finish",4)|("reconstruct_byte",4)=>whole(size),
-            ("reconstruct_byte"|"combine_byte",_)=>core,
+            ("surface"|"surface_joint_rgb",0)=>expand(core,size,[word(&op.uniform,24)?;2])?,
+            ("extract_face_roi",0)=>{
+                let rx=word(&op.uniform,20)?;let ry=word(&op.uniform,24)?;
+                SourceWindow {origin:[rx+core.origin[0],ry+core.origin[1]],extent:core.extent}
+            },
+            ("composite_face_roi",0)=>core,
+            ("composite_face_roi",2)=>{
+                let [rx0,ry0,rx1,ry1]=[word(&op.uniform,16)?,word(&op.uniform,20)?,word(&op.uniform,24)?,word(&op.uniform,28)?];
+                let ix0=core.origin[0].max(rx0);let iy0=core.origin[1].max(ry0);
+                let ix1=(core.origin[0]+core.extent.width).min(rx1);let iy1=(core.origin[1]+core.extent.height).min(ry1);
+                if ix1>ix0 && iy1>iy0 {
+                    SourceWindow {origin:[ix0-rx0,iy0-ry0],extent:extent([ix1-ix0,iy1-iy0])}
+                } else {
+                    SourceWindow {origin:[0,0],extent:extent([1,1])}
+                }
+            },
+            ("mean_finish",4)|("reconstruct_byte",4)|("reconstruct_face_roi",4)=>whole(size),
+            ("reconstruct_byte"|"reconstruct_face_roi"|"combine_byte"|"combine_face_and_body",_)=>core,
             _=>anyhow::bail!("unknown HLF input domain {}/{binding}",op.entry),
         };
         window.validate_bounds(extent(size))?;Ok(window)
@@ -98,8 +149,8 @@ impl PortraitStreamPlan {
         let before=image(0)?;let masks=image(1)?;let after=image(2)?;
         let output=op.textures.iter().find_map(|(_,r)|if let TextureRef::Write(id)=r {Some(*id)} else {None}).context("HLF mean row output missing")?;
         let region=word(&op.uniform,16)? as usize;ensure!(region<2,"HLF invalid mean region");
-        let [w,h]=self.native.size;
-        for id in [before,masks,after] {let k=self.native.images[id].key;ensure!([k.width,k.height]==[w,h],"HLF means require original-domain inputs");}
+        let [w,h]=[word(&op.uniform,0)?,word(&op.uniform,4)?];
+        for id in [before,masks,after] {let k=self.native.images[id].key;ensure!([k.width,k.height]==[w,h],"HLF means require matching domain inputs");}
         let mut spool=Spool::create(&directory.join(format!("s3-{ordinal:03}-{output:03}-hlf-rows")),PlaneDescriptor {image:output,extent:extent([3,h]),kind:PlaneKind::IntegerRgba32},self.edge,ledger)?;
         for y in (0..h).step_by(self.edge as usize) {
             let height=self.edge.min(h-y);let mut rows=vec![[[0u32;4];3];height as usize];

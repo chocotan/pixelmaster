@@ -65,7 +65,7 @@ fn majority(@builtin(global_invocation_id) id:vec3u) {
 @compute @workgroup_size(8,8)
 fn directed(@builtin(global_invocation_id) id:vec3u) {
     if any(id.xy>=u.size.xy) {return;}let xy=vec2i(id.xy);let center=ca(xy);let fallback=cc(xy);let m=mask_at(xy);let raw=i32(directions[id.y*u.size.x+id.x]);
-    var guide=center.x;if u.size.w!=0u {guide=cb(vec2i(xy.x&~1,xy.y>>1)).x;}
+    var guide=center.x;if u.size.w!=0u {guide=cb(vec2i(xy.x>>1,xy.y>>1)).x;}
     let q=lookup((guide&65535)>>11,false);let w0=q>>6;let cutoff=select(q>>8,q>>9,u.size.z==0u);let mode=tables.levels[u.size.z].y;
     let base=select(select(5,2+i32(u.size.z==0u),mode==1),2-i32(u.size.z==0u),mode==2);
     let count=min(10,select(base+5,base+3,(m.x&15)==3));var sum=center.x*w0;var weight=w0;var enabled=(m.x&15)!=0;

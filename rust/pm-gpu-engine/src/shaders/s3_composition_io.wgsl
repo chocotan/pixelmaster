@@ -19,7 +19,8 @@ fn decode(b:vec3u)->vec3f {
 @compute @workgroup_size(8,8)
 fn finish(@builtin(global_invocation_id) id:vec3u) {
     if any(id.xy>=u.size.xy) {return;}let xy=vec2i(id.xy);let src=textureLoad(original,xy,0);let m=sample_mask(xy);
-    let covered=max(m.r,m.b)*(1.-m.g)>0. || (u.controls.x>0. && m.r*m.a>0.);
-    let result=decode(textureLoad(current,xy,0).rgb)+max(src.rgb-1.,vec3f(0.));
+    let cur=textureLoad(current,xy,0);
+    let covered=select(max(m.r,m.b)*(1.-m.g)>0. || (u.controls.x>0. && m.r*m.a>0.),cur.a>0u,u.controls.y>0.);
+    let result=decode(cur.rgb)+max(src.rgb-1.,vec3f(0.));
     textureStore(output_image,xy,vec4f(select(src.rgb,result,covered),src.a));
 }

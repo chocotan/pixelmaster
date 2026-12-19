@@ -42,6 +42,7 @@ pub struct StreamEpoch {
     /// Real already-S2 linear straight-alpha canvas. Never a byte descriptor relabelled F32.
     pub source: SourceDescriptor,
     pub face_body: SourceDescriptor,
+    pub hlf_mask: Option<SourceDescriptor>,
     pub fields: SourceDescriptor,
     pub occupancy: SourceDescriptor,
     pub semantics: Option<SemanticDescriptor>,
@@ -75,7 +76,7 @@ impl StreamEpoch {
                 && self.fields.identity.1 == self.prepared.key.geometry_revision,
             "stream real global SourceFields mismatch"
         );
-        for d in [self.face_body, self.occupancy] {
+        for d in [self.face_body, self.occupancy].into_iter().chain(self.hlf_mask) {
             RenderExtent::source(d.extent.width, d.extent.height)?;
             ensure!(
                 d.element_type == ElementType::U8
@@ -139,8 +140,8 @@ impl StreamEpoch {
         if let Some(m) = &self.moisture {
             m.validate()?;
             ensure!(
-                m.projection == crate::export::moisture_consumer::MaskProjection::OriginalCanvas,
-                "production byte Moisture uses original source_bridge canvas projection"
+                m.projection == crate::export::moisture_consumer::MaskProjection::SourceFields,
+                "production byte Moisture uses SourceFields mask projection"
             );
             self.prepared.require(&m.pyramid.prepared)?;
             ensure!(
@@ -178,6 +179,7 @@ impl StreamEpoch {
 pub struct StreamInputs<'a> {
     pub source: &'a mut dyn VerifiedReader,
     pub face_body: &'a mut dyn VerifiedReader,
+    pub hlf_mask: Option<&'a mut dyn VerifiedReader>,
     pub fields: &'a mut dyn VerifiedReader,
     pub occupancy: &'a mut dyn VerifiedReader,
     pub semantics: Option<&'a mut dyn SemanticReader>,
@@ -197,6 +199,13 @@ impl StreamInputs<'_> {
                 "stream reader identity changed"
             );
             reader.verify()?;
+        }
+        ensure!(
+            self.hlf_mask.as_ref().map(|r| r.descriptor()) == epoch.hlf_mask,
+            "stream face HLF mask reader changed"
+        );
+        if let Some(h) = &self.hlf_mask {
+            h.verify()?;
         }
         ensure!(
             self.semantics.as_ref().map(|r| r.descriptor()) == epoch.semantics,

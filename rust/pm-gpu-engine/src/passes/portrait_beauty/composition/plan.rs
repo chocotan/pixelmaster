@@ -1,4 +1,5 @@
 use super::*;
+use super::super::hlf_math::FaceHlfPlan;
 use super::stages::{Operation, TextureRef};
 use crate::texture_pool::TextureKey;
 use anyhow::{ensure,Result};
@@ -26,6 +27,7 @@ pub struct CompositionPlan {
     pub moisture: super::super::moisture::MoisturePlan,
     pub(super) operations: Vec<Operation>,
     pub(super) params: BeautyParams,
+    pub(super) face_hlf: FaceHlfPlan,
     pub(super) refs: [usize;8],
     pub(super) final_byte: usize,
     pub(super) uniform_bytes: u64,
@@ -33,26 +35,34 @@ pub struct CompositionPlan {
 }
 impl CompositionPlan {
     pub fn new(width:u32,height:u32,p:&BeautyParams,coverage:super::super::resource_plan::MaskCoverage)->Result<Self> {
-        Self::build(width,height,width,height,p,coverage,false)
+        Self::build(width,height,width,height,p,coverage,false,FaceHlfPlan::LegacyFullFrame)
     }
     pub fn new_for_canvas(width:u32,height:u32,canvas_width:u32,canvas_height:u32,p:&BeautyParams,coverage:super::super::resource_plan::MaskCoverage)->Result<Self> {
-        Self::build(width,height,canvas_width,canvas_height,p,coverage,false)
+        Self::build(width,height,canvas_width,canvas_height,p,coverage,false,FaceHlfPlan::LegacyFullFrame)
+    }
+    pub fn new_for_canvas_with_hlf(width:u32,height:u32,canvas_width:u32,canvas_height:u32,p:&BeautyParams,coverage:super::super::resource_plan::MaskCoverage,face_hlf:FaceHlfPlan)->Result<Self> {
+        Self::build(width,height,canvas_width,canvas_height,p,coverage,false,face_hlf)
     }
     /// Core retains all reference levels so later slider branches never rebuild the pyramid.
     pub fn with_cached_references(width:u32,height:u32,p:&BeautyParams,coverage:super::super::resource_plan::MaskCoverage)->Result<Self> {
-        Self::build(width,height,width,height,p,coverage,true)
+        Self::build(width,height,width,height,p,coverage,true,FaceHlfPlan::LegacyFullFrame)
     }
     pub fn with_cached_references_for_canvas(width:u32,height:u32,canvas_width:u32,canvas_height:u32,p:&BeautyParams,coverage:super::super::resource_plan::MaskCoverage)->Result<Self> {
-        Self::build(width,height,canvas_width,canvas_height,p,coverage,true)
+        Self::build(width,height,canvas_width,canvas_height,p,coverage,true,FaceHlfPlan::LegacyFullFrame)
     }
-    fn build(width:u32,height:u32,canvas_width:u32,canvas_height:u32,p:&BeautyParams,coverage:super::super::resource_plan::MaskCoverage,force_references:bool)->Result<Self> {
+    pub fn with_cached_references_for_canvas_hlf(width:u32,height:u32,canvas_width:u32,canvas_height:u32,p:&BeautyParams,coverage:super::super::resource_plan::MaskCoverage,face_hlf:FaceHlfPlan)->Result<Self> {
+        Self::build(width,height,canvas_width,canvas_height,p,coverage,true,face_hlf)
+    }
+    fn build(width:u32,height:u32,canvas_width:u32,canvas_height:u32,p:&BeautyParams,coverage:super::super::resource_plan::MaskCoverage,force_references:bool,face_hlf:FaceHlfPlan)->Result<Self> {
         p.validate()?;
         ensure!(p.face_hl[3]==0. && p.body_hl[3]==0. && p.unify[3]==0. && p.moisturize[2..]==[0.,0.],"S3 composition reserved control lanes must be zero");
         ensure!(width>0 && height>0 && canvas_width>0 && canvas_height>0,"S3 composition empty canvas");
         let amount=super::super::moisture::MoistureParams {face_amount:p.moisturize[0].max(0.),body_amount:p.moisturize[1].max(0.),reserved:[0.;2]};
-        let active=coverage!=super::super::resource_plan::MaskCoverage::Empty && native_enabled(p);
+        let face_hlf_only=is_face_hlf_only_params(p);
+        let empty_face_hlf=face_hlf_only && matches!(&face_hlf,FaceHlfPlan::PerFaceRoi {regions,..} if regions.is_empty());
+        let active=coverage!=super::super::resource_plan::MaskCoverage::Empty && native_enabled(p) && !empty_face_hlf;
         let moisture=super::super::moisture::MoisturePlan::new(width,height,&amount,if active {coverage} else {super::super::resource_plan::MaskCoverage::Empty})?;
-        let mut out=Self {size:[width,height],canvas:[canvas_width,canvas_height],stages:vec![],images:vec![],allocation_keys:vec![],moisture,operations:vec![],params:*p,refs:[0;8],final_byte:0,uniform_bytes:0,high_lut:false};
+        let mut out=Self {size:[width,height],canvas:[canvas_width,canvas_height],stages:vec![],images:vec![],allocation_keys:vec![],moisture,operations:vec![],params:*p,face_hlf,refs:[0;8],final_byte:0,uniform_bytes:0,high_lut:false};
         if !active {return Ok(out);}
         ensure!(width.max(height)<=16384 && u64::from(width)*u64::from(height)<=100_000_000,"S3 composition exceeds full-source envelope");
         super::stages::build(&mut out,force_references)?;
@@ -62,7 +72,10 @@ impl CompositionPlan {
     /// Immutable production DAG metadata; bounded executors must consume this topology.
     pub fn operations(&self)->&[Operation] {&self.operations}
     pub fn params(&self)->&BeautyParams {&self.params}
-    pub fn halo(&self)->u32 {super::super::blur::hlf_halo(self.canvas[0],self.canvas[1],&self.params)}
+    pub fn halo(&self)->u32 {super::super::blur::hlf_halo_for_plan(self.canvas[0],self.canvas[1],&self.params,&self.face_hlf)}
+    pub fn uses_hlf_mask(&self)->bool {self.operations.iter().any(|o|matches!(o,Operation::Compute(c) if c.textures.iter().any(|(_,r)|matches!(r,TextureRef::HlfMask))))}
+    pub fn is_face_hlf_only(&self)->bool {is_face_hlf_only_params(&self.params)}
+    pub fn needs_hlf_lut(&self)->bool {self.operations.iter().any(|o|matches!(o,Operation::Compute(c) if c.table))}
     pub fn references(&self)->[usize;8] {self.refs}
     pub fn is_identity(&self)->bool {self.stages.is_empty()}
     pub fn requires_full_canvas(&self)->bool {!self.is_identity()}
@@ -78,7 +91,7 @@ impl CompositionPlan {
         }).sum::<u64>()+self.moisture.temporary_bytes()
     }
     pub fn uniform_bytes(&self)->u64 {self.uniform_bytes}
-    pub fn asset_bytes(&self)->u64 {if self.is_identity() {return 0;} (if self.high_lut {65536} else {0})+self.moisture.asset_bytes()+if self.params.face_hl[0]>0. || self.params.body_hl[0]>0. {super::super::hlf_math::LUT_BYTES} else {0}}
+    pub fn asset_bytes(&self)->u64 {if self.is_identity() {return 0;} (if self.high_lut {65536} else {0})+self.moisture.asset_bytes()+if self.needs_hlf_lut() {super::super::hlf_math::LUT_BYTES} else {0}}
     pub fn reserved_bytes(&self)->u64 {self.temporary_bytes()+self.uniform_bytes()+self.asset_bytes()}
     pub fn final_byte_image(&self)->Option<usize> {(!self.is_identity()).then_some(self.final_byte)}
     pub fn dispatch_count(&self)->usize {self.stages.len()}

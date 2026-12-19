@@ -82,6 +82,7 @@ pub fn whole(ctx: &GpuContext, pool: &mut TexturePool, c: &Case) -> HashMap<usiz
             extent: [c.mask.d.extent.width, c.mask.d.extent.height],
             key: c.epoch.statistics,
         }),
+        hlf_mask: None,
     };
     let output = io::texture(
         &ctx.device,

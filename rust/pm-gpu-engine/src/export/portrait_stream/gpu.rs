@@ -148,7 +148,7 @@ impl WindowGpu {
         textures: &mut Vec<PoolTexture>,
     ) -> Result<Vec<Vec<u8>>> {
         check()?;
-        if module=="frequency" && matches!(entry,"mean_finish"|"reconstruct_byte") {
+        if module=="frequency" && matches!(entry,"mean_finish"|"reconstruct_byte"|"reconstruct_face_roi") {
             ensure!(address.windows[4][..2]==[0,0],"HLF global statistics table must retain origin zero");
         }
         for u in uploads {

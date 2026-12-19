@@ -2,7 +2,7 @@ use super::CompositionPlan;
 use super::super::{surface_plan::SurfacePlan,correction::{CorrectionPlan,CorrectionImage}};
 use anyhow::Result;
 #[derive(Clone,Copy,Debug,Eq,PartialEq)]
-pub enum TextureRef {Original,Mask,Fields,Occupancy,Output,Image(usize),Write(usize)}
+pub enum TextureRef {Original,Mask,HlfMask,Fields,Occupancy,Output,Image(usize),Write(usize)}
 #[derive(Clone,Debug)]
 pub struct Compute {
     pub module:&'static str,pub entry:&'static str,pub textures:Vec<(u32,TextureRef)>,
@@ -60,10 +60,10 @@ pub(super) fn build(plan:&mut CompositionPlan,force_references:bool)->Result<()>
     }
     if p.smooth[0]>0. || p.smooth[2]>0. {
         let out=plan.byte("surface neutral bytes");let effects=[p.smooth[0].max(0.)/100.,p.smooth[1].max(0.)/100.,p.smooth[2].max(0.)/100.,0.];
-        let amount=effects[0];let a=if amount<=0.3 {amount/0.3*0.5} else {0.5+(amount-0.3)/(1.0f32-0.3)*0.5};let gain=1.+(2.*effects[1]-1.)*0.65;
-        let mut extra=vec![0;16];extra.extend_from_slice(bytemuck::cast_slice(&[a,gain,0.,0.]));
-        plan.compute("surface","finish_byte",vec![(4,Image(current)),(5,Image(masks)),(6,Image(fine)),(7,Image(coarse)),(8,Image(regional)),(9,Image(wide)),(10,Write(out))],13,uniform(size,effects,&extra),true,groups);
-        plan.high_lut=true;current=out;
+        // blur=[0;4], bank=[0;4] (populated at dispatch time from CompositionInputs / StreamEpoch semantics).
+        let extra=[0u8;32];
+        plan.compute("surface","finish_byte",vec![(2,Fields),(4,Image(current)),(5,Image(masks)),(6,Image(fine)),(7,Image(coarse)),(8,Image(regional)),(9,Image(wide)),(10,Write(out))],13,uniform(size,effects,&extra),false,groups);
+        current=out;
     }
     let needs_dom=p.smooth[3]>0. || [p.unify[0],p.unify[1],p.repair[2]].iter().any(|v|*v>0.);
     let dominant=if needs_dom {
@@ -82,7 +82,9 @@ pub(super) fn build(plan:&mut CompositionPlan,force_references:bool)->Result<()>
     }
     super::late::build(plan,&mut current)?;
     plan.final_byte=current;
-    plan.compute("exit","finish",vec![(0,Original),(1,Mask),(2,Fields),(3,Image(current)),(4,Output)],5,uniform(size,[p.repair[1].max(0.),0.,0.,0.],&[]),false,groups);
+    let strict_alpha_exit=plan.is_face_hlf_only()
+        && matches!(&plan.face_hlf,super::super::hlf_math::FaceHlfPlan::PerFaceRoi {..});
+    plan.compute("exit","finish",vec![(0,Original),(1,Mask),(2,Fields),(3,Image(current)),(4,Output)],5,uniform(size,[p.repair[1].max(0.),if strict_alpha_exit {1.} else {0.},0.,0.],&[]),false,groups);
     Ok(())
 }
 

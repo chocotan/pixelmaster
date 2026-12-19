@@ -5,39 +5,71 @@ use wgpu::util::DeviceExt;
 #[derive(Default)]
 pub(super) struct BeautyStore {
     face: Option<(u64, wgpu::Texture)>,
+    pub(super) hlf_mask: Option<(u64, wgpu::Texture)>,
     lookup: Option<(u64, wgpu::Texture)>,
     lookup_pass: Option<wgpu::ComputePipeline>,
 }
 pub(crate) struct BeautyFrame {
     pub mask: wgpu::Texture,
+    pub hlf_mask: Option<wgpu::Texture>,
+    pub hlf_regions: Option<std::sync::Arc<[FaceHlfRegion]>>,
+    pub hlf_revision: u64,
     pub occupancy: wgpu::Texture,
     pub repair_revision: u64,
 }
 impl BeautyStore {
     pub(super) fn take_cache(&mut self) -> Self {
-        Self { face: self.face.take(), lookup: self.lookup.take(), lookup_pass: None }
+        Self {
+            face: self.face.take(),
+            hlf_mask: self.hlf_mask.take(),
+            lookup: self.lookup.take(),
+            lookup_pass: None,
+        }
     }
     pub(super) fn restore_cache(&mut self, saved: Self) {
         self.face = saved.face;
+        self.hlf_mask = saved.hlf_mask;
         self.lookup = saved.lookup;
     }
     pub fn bytes(&self) -> u64 {
-        [&self.face, &self.lookup].into_iter().flatten()
+        [&self.face, &self.hlf_mask, &self.lookup].into_iter().flatten()
             .map(|(_, t)| u64::from(t.width()) * u64::from(t.height()) * 4).sum()
     }
     pub fn trim(&mut self) {
         self.face = None;
+        self.hlf_mask = None;
         self.lookup = None;
     }
 }
 impl SidecarStore {
     pub(crate) fn beauty_frame(&mut self, ctx: &GpuContext, pool: &mut TexturePool, source: &SourcePyramid) -> Result<BeautyFrame> {
+        self.beauty_frame_with_hlf(ctx, pool, source, false)
+    }
+    pub(crate) fn beauty_frame_with_hlf(
+        &mut self,
+        ctx: &GpuContext,
+        pool: &mut TexturePool,
+        source: &SourcePyramid,
+        need_hlf_mask: bool,
+    ) -> Result<BeautyFrame> {
         ensure!(self.source == Some(source.identity), "S3 sidecars belong to another source revision");
         let face = self.portrait.face.as_ref().ok_or_else(|| anyhow!("S3 requires a selected source face mask"))?;
         let epoch = self.repair_epoch()?;
         let need_face = self.portrait.beauty.face.as_ref().is_none_or(|(r, _)| *r != self.portrait.revision);
+        let hlf_needed = need_hlf_mask
+            && self
+                .portrait
+                .hlf
+                .as_ref()
+                .is_some_and(|h| !h.regions.is_empty());
+        let need_hlf = hlf_needed
+            && self
+                .portrait
+                .hlf
+                .as_ref()
+                .is_some_and(|h| self.portrait.beauty.hlf_mask.as_ref().is_none_or(|(r, _)| *r != h.revision));
         let need_lookup = self.portrait.beauty.lookup.as_ref().is_none_or(|(r, _)| *r != epoch.inpaint_revision);
-        if need_face || need_lookup {
+        if need_face || need_hlf || need_lookup {
             if need_lookup && self.portrait.beauty.lookup_pass.is_none() {
                 self.portrait.beauty.lookup_pass = Some(ctx.with_validation_scope("S3 repair lookup", |device, _| {
                     let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
@@ -58,12 +90,19 @@ impl SidecarStore {
             let patches = self.repair.host.as_ref().map(|b| b.header.patches.as_slice()).unwrap_or(&[]);
             let lookup_size = if patches.is_empty() { [1, 1] } else { [source.width, source.height] };
             let face_size = [face.metadata.width, face.metadata.height];
-            for size in [face_size, lookup_size] {
+            let hlf_size = self
+                .portrait
+                .hlf
+                .as_ref()
+                .map(|h| [h.metadata.width, h.metadata.height]);
+            for size in [face_size, lookup_size].into_iter().chain(hlf_size.filter(|_| need_hlf)) {
                 ensure!(size.iter().all(|v| *v > 0 && *v <= ctx.device.limits().max_texture_dimension_2d), "S3 source mask/occupancy exceeds adapter extent");
             }
             let bytes = |s: [u32; 2]| u64::from(s[0]) * u64::from(s[1]) * 4;
             let old = self.gpu_bytes();
-            let growth = if need_face { bytes(face_size) } else { 0 } + if need_lookup { bytes(lookup_size) + 272 } else { 0 };
+            let growth = if need_face { bytes(face_size) } else { 0 }
+                + if need_hlf { hlf_size.map_or(0, bytes) } else { 0 }
+                + if need_lookup { bytes(lookup_size) + 272 } else { 0 };
             pool.reserve_sidecars(old.checked_add(growth).ok_or_else(|| anyhow!("S3 sidecar budget overflow"))?)?;
             ctx.device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
             ctx.device.push_error_scope(wgpu::ErrorFilter::Validation);
@@ -78,6 +117,13 @@ impl SidecarStore {
                 let t = create(face_size, wgpu::TextureFormat::Rgba8Unorm);
                 write_f16(&ctx.queue, &t, face_size[0], face_size[1], &face.host, 4);
                 t
+            });
+            let hlf_tex = need_hlf.then(|| {
+                let hlf = self.portrait.hlf.as_ref().unwrap();
+                let sz = [hlf.metadata.width, hlf.metadata.height];
+                let t = create(sz, wgpu::TextureFormat::Rgba8Unorm);
+                write_f16(&ctx.queue, &t, sz[0], sz[1], &hlf.host, 4);
+                (hlf.revision, t)
             });
             let lookup = need_lookup.then(|| {
                 let t = create(lookup_size, wgpu::TextureFormat::Rgba8Uint);
@@ -108,16 +154,27 @@ impl SidecarStore {
                 ensure!(validation.is_none() && memory.is_none(), "S3 sidecar upload failed: {validation:?} {memory:?}"); Ok(())
             });
             if let Err(error) = result {
-                drop(mask); drop(lookup);
+                drop(mask); drop(hlf_tex); drop(lookup);
                 pool.reserve_sidecars(old)?;
                 return Err(error);
             }
             if let Some(mask) = mask { self.portrait.beauty.face = Some((self.portrait.revision, mask)); }
+            if let Some((rev, tex)) = hlf_tex { self.portrait.beauty.hlf_mask = Some((rev, tex)); }
             if let Some(lookup) = lookup { self.portrait.beauty.lookup = Some((epoch.inpaint_revision, lookup)); }
             pool.reserve_sidecars(self.gpu_bytes())?;
         }
+        let hlf_regions = self.portrait.hlf.as_ref().map(|h| h.regions.clone());
+        let hlf_revision = self.portrait.hlf.as_ref().map_or(0, |h| h.revision);
+        let hlf_mask = if hlf_needed {
+            self.portrait.beauty.hlf_mask.as_ref().map(|(_, t)| t.clone())
+        } else {
+            None
+        };
         Ok(BeautyFrame {
             mask: self.portrait.beauty.face.as_ref().unwrap().1.clone(),
+            hlf_mask,
+            hlf_regions,
+            hlf_revision,
             occupancy: self.portrait.beauty.lookup.as_ref().unwrap().1.clone(),
             repair_revision: epoch.inpaint_revision,
         })

@@ -336,7 +336,7 @@ impl Case {
                 },
                 mask: mask.d,
                 fields: Some(fields.d),
-                projection: MaskProjection::OriginalCanvas,
+                projection: MaskProjection::SourceFields,
                 amount_bits: [
                     p.moisturize[0].max(0.).to_bits(),
                     p.moisturize[1].max(0.).to_bits(),
@@ -353,6 +353,7 @@ impl Case {
             prepared,
             source: source.d,
             face_body: mask.d,
+            hlf_mask: None,
             fields: fields.d,
             occupancy: occupancy.d,
             semantics: Some(sd),
@@ -379,6 +380,7 @@ impl Case {
         StreamInputs {
             source: &mut self.source,
             face_body: &mut self.mask,
+            hlf_mask: None,
             fields: &mut self.fields,
             occupancy: &mut self.occupancy,
             semantics: Some(&mut self.semantics),
