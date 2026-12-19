@@ -316,6 +316,7 @@ pub fn analysis_resident_bytes(a: &pm_ai::analyzer::PhotoAnalysis) -> u64 {
         + a.face_mask_rgba.as_ref().map_or(0, Vec::capacity)
         + a.local_tone_bank.as_ref().map_or(0, Vec::capacity)
         + a.hat_mask.as_ref().map_or(0, Vec::capacity)
+        + a.fine_masks.iter().flatten().map(|m| m.data.capacity()).sum::<usize>()
         + vec_bytes(&a.retouch_patches)
         + vec_bytes(&a.body_shaping_materials);
     for face in &a.context.faces {

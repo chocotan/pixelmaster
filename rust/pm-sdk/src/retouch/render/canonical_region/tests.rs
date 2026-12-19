@@ -61,7 +61,7 @@ fn semantic_analysis() -> Arc<crate::PhotoAnalysis> {
             person_id: None, instance_id: None, regions: None,
         }], ..Default::default() },
         source_width: w, source_height: h, proxy_width: w, proxy_height: h,
-        person_count: 1, face_mask_rgba: None, local_tone_bank: Some(bank), hat_mask: None,
+        person_count: 1, face_mask_rgba: None, local_tone_bank: Some(bank), hat_mask: None, fine_masks: Default::default(),
         retouch_patches: vec![], slot_faces: [0, -1, -1, -1],
         person_previews: std::array::from_fn(|_| None), face_flows: vec![],
         face_smooth_flows: vec![], body_slim_flows: vec![], body_shaping_materials: vec![],

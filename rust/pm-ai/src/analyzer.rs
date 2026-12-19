@@ -36,7 +36,7 @@ use crate::{
 
 const ANALYSIS_MAX_EDGE: u32 = 2048;
 pub const MODEL_REVISION: &str =
-    "scrfd_2.5g+lm106+lm194-ext52-v1+dfine-s-obj2coco+rtmpose-m-body7-simcc+body-parsing-v5-base-retouch-mask-v1+segnext22-protected+eye-white-iris-v1+face-slim-flow-v1+face-smooth-flow-v1+body-slim-flow-v1+body-shaping-v1-three-conditions+scoped-feedback-bilinear-rgb8-v1+body-shaping-local-v1+body-condition-v1+no-face-sdk-profile0+scrfd-grid0-area-prominence+lm106-bbox-rgb+lm106-topology+face-slot-fallback+garment-roi-v6+foreground-rescue+pipeline-v57";
+    "scrfd_2.5g+lm106+lm194-ext52-v1+dfine-s-obj2coco+rtmpose-m-body7-simcc+body-parsing-v5-base-retouch-mask-v1+segnext22-protected+eye-white-iris-v1+face-slim-flow-v1+face-smooth-flow-v1+body-slim-flow-v1+body-shaping-v1-three-conditions+scoped-feedback-bilinear-rgb8-v1+body-shaping-local-v1+body-condition-v1+no-face-sdk-profile0+scrfd-grid0-area-prominence+lm106-bbox-rgb+lm106-topology+face-slot-fallback+garment-roi-v6+foreground-rescue+fine-roi-v1+pipeline-v58";
 
 /// Analysis material scope: base person/face/clothes parsing vs full body-shaping materials.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Default)]
@@ -78,6 +78,8 @@ pub struct PhotoAnalysis {
     pub face_mask_rgba: Option<Vec<u8>>,
     /// Proxy-sized interleaved person-major bank: 4 people x 17 semantics.
     pub local_tone_bank: Option<Vec<u8>>,
+    /// Proxy-space fine masks indexed by the same owner slots as `local_tone_bank`.
+    pub fine_masks: body_parser::FineMaskSlots,
     /// Proxy-sized single-channel (`proxy_width * proxy_height`) head-wear mask derived solely
     /// from `FaceParser` `SOFT_HAT` (decoupled from body clothing).
     pub hat_mask: Option<Vec<u8>>,
@@ -266,18 +268,18 @@ impl NativePhotoAnalyzer {
         poses: &[PoseInstance],
         subjects: &subjects::Subjects,
         mut frame: Option<body_parser::PersonCrop>,
-    ) -> Result<(Option<Vec<u8>>, Option<Vec<u8>>, [i32; 4])> {
+    ) -> Result<(Option<Vec<u8>>, Option<Vec<u8>>, body_parser::FineMaskSlots, [i32; 4])> {
         let garments: Vec<_> = subjects.bodies.iter().zip(&subjects.garments)
             .map(|(body, garment)| (body.bbox, garment.bbox)).collect();
         let instances = with_model!(self, BodyParser, |model| model.parse_persons_soft(proxy, poses, faces, frame.take(), &garments))?;
         let mut instances = match instances {
             Some(instances) => instances,
-            None if faces.is_empty() => return Ok((None, None, [-1; 4])),
+            None if faces.is_empty() => return Ok((None, None, Default::default(), [-1; 4])),
             None => body_parser::ParsedPersons::empty(proxy.width(), proxy.height()),
         };
         self.apply_face_details(proxy, faces, &mut instances)?;
         let instances = instances.finish()?;
-        Ok((Some(instances.local_tone_bank), instances.hat_mask, instances.slot_face_indices))
+        Ok((Some(instances.local_tone_bank), instances.hat_mask, instances.fine_masks, instances.slot_face_indices))
     }
 
     /// Superseded by `body_shaping_v1` / `body_shaping_local_v1`; retained only for compatibility.

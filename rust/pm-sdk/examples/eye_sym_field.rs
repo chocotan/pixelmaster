@@ -257,6 +257,7 @@ fn build_analysis_from_cache(irec: &CacheImage, masks_raw_dir: &Path) -> Result<
         face_mask_rgba: None,
         local_tone_bank: Some(bank),
         hat_mask: None,
+        fine_masks: Default::default(),
         retouch_patches: Vec::new(),
         slot_faces,
         person_previews: [None, None, None, None],

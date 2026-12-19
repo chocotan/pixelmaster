@@ -597,28 +597,42 @@ pub(crate) const STAGE_SPECS: [StageSpec; COUNT] = {
     out
 };
 
-/// Canonical anatomical execution order across all registered stages:
-///   1. Facial blemishes/spots -> beard -> under-eye -> wrinkles -> deoil (BEFORE smoothing!)
-///   2. Facial skin smoothing (Textured -> NeutralGray) on clean, spot/crease/oil-free skin
-///      (followed by Global Facial MakeupProtect restore pass at `MAKEUP_PROTECT_ANCHOR`)
-///   3. Unprotected facial tone unification, 3D contour, makeup attenuation, volumizing,
-///      lip wrinkle repair & eyelid-tape removal (FaceSkinUnify -> Wg -> Lk -> MakeupRemoval -> Plump -> Cw -> Sypt)
-///   4. Body, hands, neck & double chin
-///   5. Eyes
-///   6. Teeth
-///   7. Hair
-///   8. Clothes
-/// Both ONNX inference and L2 composition follow this exact order.
+/// Ascending reference order keys for registered stages only. Shared keys retain SDK
+/// tie-breaks; execution rank is independent of the persisted StageId discriminants.
 pub(crate) const EXEC_ORDER_IDS: [StageId; COUNT] = [
-    // 1. Facial blemishes, spots, beard, under-eye, wrinkles & deoil
+    // Full picture: clothes 20001100, RepairBreast 20002000, double chin 20003000
+    // with jaw child, then hair 20003500..20005100.
+    S::ClothesCoarse,
+    S::ClothesDetail,
+    S::Furu,
+    S::Sxb,
+    S::JawlineEnhance,
+    S::HairColPos,
+    S::HairColNeg,
+    S::HairGray,
+    S::Qsf,
+    S::HairStrand,
+    S::HairSmooth,
+    S::HairGloss,
+    // BodyFace: unify once, seam, neck, stretch, acne direct, tattoo (32104300).
+    S::FaceSkinUnify,
+    S::BodySkinUnify,
+    S::HairPart,
+    S::Jw,
+    S::StretchMarks,
     S::Blemish,
     S::BlemishMultiHead,
     S::Quzhi,
-    S::Qhz,
-    S::Qhq,
-    S::Hyq,
-    S::Qyd,
-    S::Qwc,
+    S::TattooRemove,
+    // Body: hand 32110900/32111000 precedes body blemish 32112000,
+    // then body gray 32113200 and foot 32113300.
+    S::HandVeins,
+    S::HandNeutral,
+    S::BodyBlemish,
+    S::BodyBlemishDeep,
+    S::BodyNeutralGray,
+    S::FootVeins,
+    // FaceGroup (32120000..32129000): wrinkles, under-eye, tape, lips, beard, lids.
     S::Yzw,
     S::Ttw,
     S::Czw,
@@ -627,55 +641,31 @@ pub(crate) const EXEC_ORDER_IDS: [StageId; COUNT] = [
     S::Zzw,
     S::Flw,
     S::Mow,
-    S::Qyg,
-    S::Yjfg,
-    // 2. Facial skin smoothing (runs after spots, wrinkles & deoil; ends the makeup-protected window)
+    S::Hyq,
+    S::Qyd,
+    S::Qwc,
+    S::Sypt,
+    S::Cw,
+    S::Qhz,
+    S::Qhq,
+    S::EyelidGen,
+    // Texture 32124100, DB 32124200, plump 32124400, deoil 32125000,
+    // eye cleanup 32127200 (both controls), makeup removal 32127300.
     S::Textured,
     S::NeutralGray,
-    // 3. Facial tone unification, 3D contour, makeup attenuation, volumizing, lip & eyelid-tape retouch
-    //    (all run after `MAKEUP_PROTECT_ANCHOR` so global `makeup_protect` never suppresses or reverts them)
-    S::FaceSkinUnify,
     S::Wg,
     S::Lk,
-    S::MakeupRemoval,
     S::Plump,
-    S::Cw,
-    S::Sypt,
-    // 4. Body, hands, feet, neck, clavicle & double chin
-    S::BodyBlemish,
-    S::BodyBlemishDeep,
-    S::StretchMarks,
-    S::TattooRemove,
-    S::Furu,
-    S::HandVeins,
-    S::FootVeins,
-    S::BodyNeutralGray,
-    S::BodySkinUnify,
-    S::HandNeutral,
-    S::Jw,
-    S::ClavicleEnhance,
-    S::Sxb,
-    S::JawlineEnhance,
-    // 5. Eyes
+    S::Qyg,
     S::EyeHxs,
     S::EyeWhiten,
-    S::EyelidGen,
-    // 6. Teeth
+    S::MakeupRemoval,
+    // Teeth 33001100..33001210, glasses glare 60000400, clavicle 60003000.
     S::ToothRepair,
     S::Ycxc,
     S::Ycby,
-    // 7. Hair
-    S::Qsf,
-    S::HairPart,
-    S::HairStrand,
-    S::HairGray,
-    S::HairSmooth,
-    S::HairGloss,
-    S::HairColPos,
-    S::HairColNeg,
-    // 8. Clothes
-    S::ClothesCoarse,
-    S::ClothesDetail,
+    S::Yjfg,
+    S::ClavicleEnhance,
 ];
 
 /// Convenience index view of `EXEC_ORDER_IDS`.
@@ -738,17 +728,17 @@ pub(crate) const fn stage_exec_pos(stage: usize) -> usize {
     }
 }
 
-/// Last stage in `EXEC_ORDER_IDS` covered by the facial `makeup_protect` restore pass.
-/// Stages after this anchor (`FaceSkinUnify`, `Wg`, `Lk`, `MakeupRemoval`, `Plump`, `Cw`,
-/// `Sypt`, body, eye, teeth, hair, and clothes) are never reverted by `makeup_protect`.
-pub(crate) const MAKEUP_PROTECT_ANCHOR: StageId = StageId::NeutralGray;
+/// Last registered FaceGroup member, even when the stage itself is inactive.
+pub(crate) const MAKEUP_PROTECT_ANCHOR: StageId = StageId::MakeupRemoval;
 
-/// True when `stage` runs inside the facial makeup-protected window (`..= MAKEUP_PROTECT_ANCHOR`)
-/// and modifies facial skin (`DomainMask::FACE_SKIN`).
+/// Only acne and FaceGroup skin edits trigger the legacy single restore. Eye-only
+/// edits must not activate the synthetic eyelid proxy before real makeup segmentation.
 #[inline]
 pub(crate) fn is_makeup_protected_stage(stage: usize) -> bool {
-    stage_exec_pos(stage) <= stage_exec_pos(MAKEUP_PROTECT_ANCHOR.index())
-        && stage_domains(stage).intersects(DomainMask::FACE_SKIN)
+    let rank = stage_exec_pos(stage);
+    (stage_exec_pos(S::Blemish.index())..=stage_exec_pos(S::Quzhi.index())).contains(&rank)
+        || ((stage_exec_pos(S::Yzw.index())..=stage_exec_pos(MAKEUP_PROTECT_ANCHOR.index())).contains(&rank)
+            && stage_domains(stage).intersects(DomainMask::FACE_SKIN))
 }
 
 #[inline]

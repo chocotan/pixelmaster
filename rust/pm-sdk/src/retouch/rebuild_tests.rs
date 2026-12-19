@@ -123,7 +123,7 @@ fn hand_veins_and_downstream_proven_noop_move_into_viewport_never_crash_strict_u
     strengths[StageId::BodyBlemish.index()] = 60.0;
     rt.invalidate_stage_and_downstream(view, StageId::BodyBlemish.index());
     let cache_after_inv = rt.region_caches.last().unwrap();
-    assert!(cache_after_inv.stages[StageId::HandVeins.index()].is_none());
+    assert!(cache_after_inv.stages[StageId::HandVeins.index()].is_some());
     assert!(cache_after_inv.stages[StageId::BodyNeutralGray.index()].is_none());
     assert!(cache_after_inv.composed_l2.is_none());
 

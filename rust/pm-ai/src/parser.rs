@@ -1,5 +1,5 @@
 //! Self-trained FaceParsing-SegNeXt, 22 classes on CelebAMask-HQ extensions.
-//! Per-face high-resolution square crop -> 512x512 -> twelve soft semantic planes.
+//! Per-face high-resolution square crop -> 512x512 -> thirteen soft semantic planes.
 
 use anyhow::{Context, Result};
 use ndarray::Array4;
@@ -12,7 +12,9 @@ pub const SOFT_NECK: usize = 1;
 pub const SOFT_BROWS: usize = 2;
 pub const SOFT_EYES: usize = 3;
 pub const SOFT_LIPS: usize = 4;
-pub const SOFT_MOUTH: usize = 5;
+/// Face-22 class 10 is the inner mouth, not the aggregate local-tone Mouth.
+pub const SOFT_ORAL_CAVITY: usize = 5;
+pub const SOFT_MOUTH: usize = SOFT_ORAL_CAVITY;
 pub const SOFT_ALL_FACE: usize = 6;
 pub const SOFT_TEETH: usize = 7;
 pub const SOFT_EYE_WHITE: usize = 8;
@@ -20,7 +22,8 @@ pub const SOFT_IRIS: usize = 9;
 pub const SOFT_HAIR: usize = 10;
 /// Hard head-wear (`FaceParseClass::Hat`); folded into the clothes channel so warps never drag it.
 pub const SOFT_HAT: usize = 11;
-pub const SOFT_PARTS: usize = 12;
+pub const SOFT_EYE_GLASSES: usize = 12;
+pub const SOFT_PARTS: usize = 13;
 
 const SIZE: u32 = 512;
 const FACE_CROP_SCALE: f32 = 1.6;
@@ -138,7 +141,8 @@ impl FaceParser {
             values[SOFT_BROWS] = sum(face_parse22::BROWS_CLASSES);
             values[SOFT_EYES] = sum(face_parse22::EYES_CLASSES);
             values[SOFT_LIPS] = sum(face_parse22::LIPS_CLASSES);
-            values[SOFT_MOUTH] = sum(&[FaceParseClass::Mouth]);
+            values[SOFT_ORAL_CAVITY] = sum(&[FaceParseClass::Mouth]);
+            values[SOFT_EYE_GLASSES] = sum(&[FaceParseClass::EyeGlasses]);
             values[SOFT_ALL_FACE] = sum(face_parse22::ALL_FACE_CLASSES);
             values[SOFT_TEETH] = sum(&[FaceParseClass::Teeth]);
             values[SOFT_EYE_WHITE] = sum(face_parse22::EYE_WHITE_CLASSES);

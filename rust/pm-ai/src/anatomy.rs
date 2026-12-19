@@ -432,6 +432,28 @@ pub mod goliath29 {
     pub const UPPER_TEETH: usize = 27;
     pub const TONGUE: usize = 28;
 
+    /// Semantic head indices in dense `FineSemantic` order, with glasses last.
+    pub(crate) const FINE_CLASSES: [usize; pm_render_contract::semantics::FineSemantic::COUNT] = [
+        LEFT_FOOT,
+        LEFT_HAND,
+        LEFT_LOW_ARM,
+        LEFT_LOW_LEG,
+        LEFT_SHOE,
+        LEFT_SOCK,
+        LEFT_UP_ARM,
+        LEFT_UP_LEG,
+        RIGHT_FOOT,
+        RIGHT_HAND,
+        RIGHT_LOW_ARM,
+        RIGHT_LOW_LEG,
+        RIGHT_SHOE,
+        RIGHT_SOCK,
+        RIGHT_UP_ARM,
+        RIGHT_UP_LEG,
+        TORSO,
+        EYEGLASS,
+    ];
+
     /// Auxiliary facial-mouth ranges consumed by `body_parser`.
     pub const LIPS: Range<usize> = LOWER_LIP..LOWER_TEETH;
     pub const TEETH: Range<usize> = LOWER_TEETH..TONGUE;

@@ -8,6 +8,8 @@ use image::RgbImage;
 use ndarray::Array4;
 use ort::session::Session;
 
+pub use pm_render_contract::semantics::FineSemantic;
+
 use crate::{anatomy::goliath29, pose::PoseInstance, Face};
 
 mod contract;
@@ -328,10 +330,36 @@ impl BodyParser {
     }
 }
 
+pub type FineMaskSlots = [Option<std::sync::Arc<FineMasks>>; LOCAL_TONE_PERSON_SLOTS];
+
+#[derive(Debug, Clone)]
+pub struct FineMasks {
+    /// Half-open image coordinates [x0, y0, x1, y1].
+    pub rect: [u32; 4],
+    /// Row-major ROI pixels, each interleaved in `FineSemantic` order.
+    pub data: Vec<u8>,
+}
+
+impl FineMasks {
+    /// Sample image coordinates, returning zero outside the ROI.
+    pub fn sample(&self, x: u32, y: u32, semantic: FineSemantic) -> u8 {
+        let [x0, y0, x1, y1] = self.rect;
+        if x < x0 || x >= x1 || y < y0 || y >= y1 {
+            return 0;
+        }
+        let pixel = (y - y0) as u64 * (x1 - x0) as u64 + (x - x0) as u64;
+        if pixel >= (self.data.len() / FineSemantic::COUNT) as u64 {
+            return 0;
+        }
+        self.data[pixel as usize * FineSemantic::COUNT + semantic as usize]
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct BodyInstances {
     pub rgba: Vec<u8>,
     pub local_tone_bank: Vec<u8>,
+    pub fine_masks: FineMaskSlots,
     /// Proxy-sized single-channel (`width * height`) head-wear mask derived solely from
     /// `FaceParser` `SOFT_HAT` (decoupled from body clothing).
     pub hat_mask: Option<Vec<u8>>,
@@ -415,7 +443,8 @@ impl ParsedPersons {
         } else {
             Vec::new()
         };
-        for slot in 0..LOCAL_TONE_PERSON_SLOTS {
+        let mut fine_masks = std::array::from_fn(|_| None);
+        for (slot, fine_mask) in fine_masks.iter_mut().enumerate() {
             let crop = self.crops[slot].as_ref();
             let face = self.face_masks[slot].as_ref();
             let mut rect = crop.map(|c| c.rect).or_else(|| {
@@ -434,9 +463,14 @@ impl ParsedPersons {
                 r[2] = r[2].max(f.rect[0] + f.rect[2]);
                 r[3] = r[3].max(f.rect[1] + f.rect[2]);
             }
-            let Some([x0, y0, x1, y1]) = rect else {
+            let Some(rect @ [x0, y0, x1, y1]) = rect else {
                 continue;
             };
+            let len = ((x1 - x0) as usize)
+                .checked_mul((y1 - y0) as usize)
+                .and_then(|pixels| pixels.checked_mul(FineSemantic::COUNT))
+                .context("body v5 fine mask size overflow")?;
+            let mut data = Vec::with_capacity(len);
             let axes = crop
                 .map(|c| -> Result<_> {
                     let xs = (0..c.rect[2] - c.rect[0])
@@ -457,12 +491,14 @@ impl ParsedPersons {
             for y in y0..y1 {
                 for x in x0..x1 {
                     let mut values = [0.0; LOCAL_TONE_SEMANTICS];
+                    let mut fine = [0.0; FineSemantic::COUNT];
                     if let (Some(c), Some((xs, ys))) = (crop, axes.as_ref()) {
                         if x >= c.rect[0] && x < c.rect[2] && y >= c.rect[1] && y < c.rect[3] {
                             values = sample_crop(
                                 c,
                                 xs[(x - c.rect[0]) as usize],
                                 ys[(y - c.rect[1]) as usize],
+                                &mut fine,
                             )?;
                         }
                     }
@@ -490,10 +526,13 @@ impl ParsedPersons {
                                         .max(parts[crate::parser::SOFT_HAIR])
                                         .max(parts[crate::parser::SOFT_HAT]);
                             }
+                            fine[FineSemantic::EyeGlasses as usize] = parts[crate::parser::SOFT_EYE_GLASSES]
+                                .min(values[LocalToneSemantic::WholePerson as usize]);
                             merge_face(&mut values, parts, self.neck_owned[slot]);
                         }
                     }
                     finalize_pixel(&mut values)?;
+                    data.extend_from_slice(&fine.map(quantize));
                     let base = pixel * LOCAL_TONE_CHANNELS + slot * LOCAL_TONE_SEMANTICS;
                     for (semantic, value) in values.into_iter().enumerate() {
                         bank[base + semantic] = quantize(value);
@@ -504,6 +543,7 @@ impl ParsedPersons {
                         .min(1.0 - values[LocalToneSemantic::WholePerson as usize]);
                 }
             }
+            *fine_mask = Some(FineMasks { rect, data }.into());
         }
         // All original person masks must be available before attributing extra clothing.
         for (slot, crossed, extra) in self.garments {
@@ -516,6 +556,7 @@ impl ParsedPersons {
         Ok(BodyInstances {
             rgba,
             local_tone_bank: bank,
+            fine_masks,
             hat_mask: has_face_masks.then_some(hat_mask),
             slot_face_indices: self.slot_face_indices,
             legacy: self.legacy,
@@ -590,6 +631,7 @@ fn sample_crop(
     crop: &PersonCrop,
     x: (usize, usize, f32),
     y: (usize, usize, f32),
+    fine: &mut [f32; FineSemantic::COUNT],
 ) -> Result<[f32; LOCAL_TONE_SEMANTICS]> {
     let plane = crop.out_width as usize * crop.out_height as usize;
     ensure!(
@@ -617,6 +659,8 @@ fn sample_crop(
     let maximum = logits.iter().copied().fold(f32::NEG_INFINITY, f32::max);
     let probs = logits.map(|v| (v - maximum).exp());
     let total: f32 = probs.iter().sum();
+    let person = result[LocalToneSemantic::WholePerson as usize];
+    *fine = goliath29::FINE_CLASSES.map(|class| (probs[class] / total).min(person));
     // Class 3 (goliath29::FACE_NECK) mixes face and neck; only the owned face parser may split it.
     result[LocalToneSemantic::Lips as usize] =
         (probs[goliath29::LOWER_LIP] + probs[goliath29::UPPER_LIP]) / total;
@@ -665,7 +709,7 @@ fn merge_face(
                 .max(parts[SOFT_TEETH]),
         ),
         (LocalToneSemantic::AllFace, parts[SOFT_ALL_FACE]),
-        (LocalToneSemantic::OralCavity, parts[SOFT_MOUTH]),
+        (LocalToneSemantic::OralCavity, parts[SOFT_ORAL_CAVITY]),
     ] {
         values[semantic as usize] = value;
     }
@@ -955,7 +999,7 @@ mod tests {
                 0,
                 crate::parser::FaceMask {
                     rect: [0, 0, 1],
-                    soft_parts: vec![[200, 180, 160, 140, 200, 220, 230, 240, 100, 80, 0, 0]],
+                    soft_parts: vec![[200, 180, 160, 140, 200, 220, 230, 240, 100, 80, 0, 0, 0]],
                     width: 1,
                     height: 1,
                 },
@@ -1041,7 +1085,7 @@ mod tests {
                 0,
                 crate::parser::FaceMask {
                     rect: [0, 0, 1],
-                    soft_parts: vec![[0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 220, 0]],
+                    soft_parts: vec![[0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 220, 0, 0]],
                     width: 1,
                     height: 1,
                 },

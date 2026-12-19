@@ -62,6 +62,7 @@ pub(super) fn analysis() -> PhotoAnalysis {
         },
         local_tone_bank: Some(bank),
         hat_mask: None,
+        fine_masks: Default::default(),
         face_mask_rgba: None,
         slot_faces: [0, 1, -1, -1],
         person_count: 2,

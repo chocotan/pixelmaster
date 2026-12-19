@@ -9,6 +9,7 @@ mod tests;
 
 use crate::analyzer::{PhotoAnalysis, MODEL_REVISION};
 use codec::{decode_from_reader, write_encoded, Identity};
+pub(crate) use codec::{read_fine_masks, write_fine_masks};
 use std::io::{BufReader, BufWriter, Write};
 use std::path::Path;
 
@@ -182,6 +183,7 @@ pub fn publish_to_store(
                 && other.proxy_width == analysis.proxy_width && other.proxy_height == analysis.proxy_height
                 && (analysis.local_tone_bank.is_none() || other.local_tone_bank.is_some())
                 && (analysis.face_mask_rgba.is_none() || other.face_mask_rgba.is_some())
+                && analysis.fine_masks.iter().zip(&other.fine_masks).all(|(a, b)| a.is_none() || b.is_some())
                 && (!has_usable_masks(analysis) || has_usable_masks(&other))
         })
     })?;

@@ -343,9 +343,7 @@ fn cancelled_partial_features_are_retained_but_never_advertised_as_complete() {
         }
         assert!(seen.iter().all(|&s| s), "all {COUNT} stages must appear in EXEC_ORDER");
 
-        // Option A canonical order: Blemish runs first; facial spots/beard/under-eye/wrinkles/deoil
-        // run BEFORE Textured/NeutralGray smoothing, followed by FaceSkinUnify -> Wg -> Lk.
-        assert_eq!(EXEC_ORDER[0], StageId::Blemish.index(), "Blemish must run first");
+        assert_eq!(EXEC_ORDER[0], StageId::ClothesCoarse.index(), "ClothesCoarse must run first");
         for pre_smooth in [
             StageId::Blemish,
             StageId::Quzhi,
@@ -358,36 +356,36 @@ fn cancelled_partial_features_are_retained_but_never_advertised_as_complete() {
             StageId::Czw,
             StageId::Flw,
             StageId::Mow,
-            StageId::Qyg,
+            StageId::FaceSkinUnify,
         ] {
             assert!(
                 stage_exec_pos(pre_smooth.index()) < stage_exec_pos(StageId::Textured.index()),
-                "expected {pre_smooth:?} before Textured smoothing in Option A EXEC_ORDER"
+                "expected {pre_smooth:?} before Textured smoothing in EXEC_ORDER"
             );
         }
         assert!(stage_exec_pos(StageId::Textured.index()) < stage_exec_pos(StageId::NeutralGray.index()));
-        assert!(stage_exec_pos(StageId::NeutralGray.index()) < stage_exec_pos(StageId::FaceSkinUnify.index()));
+        assert!(stage_exec_pos(StageId::NeutralGray.index()) < stage_exec_pos(StageId::Qyg.index()));
 
         // Overlapping same-domain pairs MUST cascade in strict anatomical order
         let overlapping_pairs = [
             (StageId::Blemish.index(), StageId::Flw.index()),
             (StageId::Flw.index(), StageId::Qyg.index()),
-            (StageId::Qyg.index(), StageId::Textured.index()),
+            (StageId::Textured.index(), StageId::Qyg.index()),
             (StageId::Textured.index(), StageId::NeutralGray.index()),
-            (StageId::NeutralGray.index(), StageId::FaceSkinUnify.index()),
+            (StageId::FaceSkinUnify.index(), StageId::NeutralGray.index()),
             (StageId::FaceSkinUnify.index(), StageId::Wg.index()),
             (StageId::Wg.index(), StageId::Lk.index()),
             (StageId::BodyBlemish.index(), StageId::BodyBlemishDeep.index()),
             (StageId::BodyBlemish.index(), StageId::BodyNeutralGray.index()),
             (StageId::HandVeins.index(), StageId::HandNeutral.index()),
-            (StageId::BodyBlemish.index(), StageId::HandVeins.index()),
+            (StageId::HandVeins.index(), StageId::BodyBlemish.index()),
             (StageId::Qhz.index(), StageId::Qhq.index()),
             (StageId::Hyq.index(), StageId::Qyd.index()),
             (StageId::Qyd.index(), StageId::Qwc.index()),
             (StageId::Ycxc.index(), StageId::Ycby.index()),
             (StageId::ClothesCoarse.index(), StageId::ClothesDetail.index()),
             (StageId::HairSmooth.index(), StageId::HairGloss.index()),
-            (StageId::Jw.index(), StageId::Sxb.index()),
+            (StageId::Sxb.index(), StageId::Jw.index()),
         ];
         for (up, down) in overlapping_pairs {
             assert!(
@@ -441,10 +439,8 @@ fn cancelled_partial_features_are_retained_but_never_advertised_as_complete() {
     }
 
     #[test]
-    fn option_a_compose_runs_sparse_deoil_before_tiled_smoothing() -> Result<()> {
-        // 2x1 frame: pixel 0 has oily glare (0.90), pixel 1 untouched (0.50).
-        // Sparse Qyg lowers pixel 0 by -0.20 (0.90 -> 0.70); then Tiled Textured blends 50%
-        // toward endpoint 0.50 (0.70 -> 0.60). If Textured ran BEFORE Qyg, result would be 0.50!
+    fn compose_runs_sparse_deoil_after_tiled_smoothing() -> Result<()> {
+        // Tiled Textured blends pixel 0 toward 0.50 before sparse Qyg lowers it by 0.20.
         let mut cache = Cache {
             key: "k".into(),
             geom_key: "g".into(),
@@ -498,11 +494,10 @@ fn cancelled_partial_features_are_retained_but_never_advertised_as_complete() {
             View::Full,
             true,
         )?;
-        // Expected: ((230/255 - 0.20) * 0.5 + 0.5 * 0.5) * 255 ≈ 153
-        // Wrong old order would give: ((230/255)*0.5 + 0.5*0.5 - 0.20)*255 ≈ 128
+        // Expected: ((230/255)*0.5 + 0.5*0.5 - 0.20)*255 ≈ 128
         assert!(
-            (out[0] as i32 - 153).abs() <= 2,
-            "Textured must run AFTER Qyg in Option A order (expected ~153, got {})",
+            (out[0] as i32 - 128).abs() <= 2,
+            "Textured must run BEFORE Qyg (expected ~128, got {})",
             out[0]
         );
         Ok(())
@@ -589,7 +584,7 @@ fn cancelled_partial_features_are_retained_but_never_advertised_as_complete() {
     fn identical_analysis_install_retains_completed_content() -> Result<()> {
         let analysis=Arc::new(pm_ai::analyzer::PhotoAnalysis {
             context:Default::default(),source_width:1,source_height:1,proxy_width:1,proxy_height:1,person_count:0,
-            face_mask_rgba:None,local_tone_bank:None,hat_mask:None,retouch_patches:Vec::new(),slot_faces:[-1;4],
+            face_mask_rgba:None,local_tone_bank:None,hat_mask:None,fine_masks:Default::default(),retouch_patches:Vec::new(),slot_faces:[-1;4],
             person_previews:std::array::from_fn(|_|None),face_flows:Vec::new(),face_smooth_flows:Vec::new(),body_slim_flows:Vec::new(),
             body_shaping_materials: Vec::new(),
         });
@@ -643,6 +638,7 @@ fn cancelled_partial_features_are_retained_but_never_advertised_as_complete() {
             person_count: 1,
             local_tone_bank: Some(bank),
             hat_mask: None,
+            fine_masks: Default::default(),
             face_mask_rgba: None,
             retouch_patches: Vec::new(),
             slot_faces: [0, -1, -1, -1],
@@ -810,6 +806,7 @@ fn cancelled_partial_features_are_retained_but_never_advertised_as_complete() {
             face_mask_rgba: None,
             local_tone_bank: Some(bank),
             hat_mask: None,
+            fine_masks: Default::default(),
             retouch_patches: Vec::new(),
             slot_faces: [0, -1, -1, -1],
             person_previews: std::array::from_fn(|_| None),

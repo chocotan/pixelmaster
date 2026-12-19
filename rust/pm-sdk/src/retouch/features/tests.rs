@@ -178,6 +178,7 @@ fn shared_semantic_stencil_matches_scalar_projection_and_protection_bit_for_bit(
             person_count: 1,
             local_tone_bank: Some(bank),
             hat_mask: None,
+            fine_masks: Default::default(),
             face_mask_rgba: None,
             retouch_patches: vec![],
             slot_faces: [0, -1, -1, -1],

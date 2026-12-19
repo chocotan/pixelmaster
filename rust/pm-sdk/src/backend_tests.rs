@@ -283,6 +283,7 @@ fn analysis_with_bank(bank: Vec<u8>) -> Arc<PhotoAnalysis> {
         face_mask_rgba: None,
         local_tone_bank: Some(bank),
         hat_mask: None,
+        fine_masks: Default::default(),
         retouch_patches: Vec::new(),
         slot_faces: [0, 1, -1, -1],
         person_previews: std::array::from_fn(|_| None),

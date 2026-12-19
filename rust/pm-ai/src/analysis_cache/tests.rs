@@ -75,6 +75,7 @@ fn sample_analysis(previews: bool) -> PhotoAnalysis {
         face_mask_rgba: Some(vec![42; pixels * 4]),
         local_tone_bank: Some(bank),
         hat_mask: None,
+        fine_masks: Default::default(),
         retouch_patches: vec![RetouchPatch {
             source_rect: [1, 2, 3, 4],
             rgba: vec![7; 3 * 4 * 4],
@@ -751,6 +752,7 @@ fn no_face_background_channel_preserved_and_large_buffers_compress() {
         face_mask_rgba: Some(vec![0u8; px * 4]), // truly all-zero -> uses zero marker
         local_tone_bank: Some(bank.clone()),     // non-zero background despite slot_faces=[-1;4]
         hat_mask: None,
+        fine_masks: Default::default(),
         retouch_patches: Vec::new(),
         slot_faces: [-1; 4],
         person_previews: [None, None, None, None],

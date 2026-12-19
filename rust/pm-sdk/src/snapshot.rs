@@ -259,6 +259,12 @@ fn payload_key(analysis: &PhotoAnalysis, bank_fold: Option<u64>) -> String {
         hash_opt_bytes(&mut hasher, analysis.local_tone_bank.as_deref());
     }
     hash_opt_bytes(&mut hasher, analysis.hat_mask.as_deref());
+    for slot in &analysis.fine_masks {
+        for coord in slot.as_ref().map_or([0; 4], |m| m.rect) {
+            hasher.write_u32(coord);
+        }
+        hash_opt_bytes(&mut hasher, slot.as_ref().map(|m| m.data.as_slice()));
+    }
     hasher.write_usize(analysis.retouch_patches.len());
     for patch in &analysis.retouch_patches {
         for coord in patch.source_rect {
@@ -399,7 +405,7 @@ mod tests {
         PhotoAnalysis {
             context: Default::default(), source_width: 640, source_height: 480,
             proxy_width: 320, proxy_height: 240, person_count: 0,
-            face_mask_rgba: None, local_tone_bank: None, hat_mask: None, retouch_patches: Vec::new(),
+            face_mask_rgba: None, local_tone_bank: None, hat_mask: None, fine_masks: Default::default(), retouch_patches: Vec::new(),
             slot_faces: [-1; 4], person_previews: std::array::from_fn(|_| None),
             face_flows: Vec::new(), face_smooth_flows: Vec::new(), body_slim_flows: Vec::new(),
             body_shaping_materials: vec![BodyShapingPersonMaterial {

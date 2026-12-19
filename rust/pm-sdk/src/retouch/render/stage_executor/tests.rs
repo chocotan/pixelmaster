@@ -35,6 +35,7 @@ fn analysis() -> Arc<crate::PhotoAnalysis> {
         face_mask_rgba: None,
         local_tone_bank: Some(bank),
         hat_mask: None,
+        fine_masks: Default::default(),
         retouch_patches: vec![],
         slot_faces: [0, -1, -1, -1],
         person_previews: std::array::from_fn(|_| None),

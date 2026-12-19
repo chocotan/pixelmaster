@@ -6,6 +6,7 @@ mod flow;
 
 use super::{AnalysisCacheKey, CACHE_MAGIC, MAX_BLOB_BYTES};
 use crate::analyzer::{PhotoAnalysis, MODEL_REVISION};
+use crate::body_parser::{FineMaskSlots, FineMasks, FineSemantic};
 use crate::body_shaping_materials::validate_materials;
 use crate::retouch::RetouchPatch;
 use crate::AIContext;
@@ -93,6 +94,7 @@ pub(super) fn decode_from_reader(key: &AnalysisCacheKey, reader: &mut impl Read,
 
     let expected_hat_len = (proxy_width as usize).checked_mul(proxy_height as usize)?;
     let hat_mask = read_typed_chunk(reader, Some(expected_hat_len))?;
+    let fine_masks = read_fine_masks(reader, (proxy_width, proxy_height))?;
 
     let retouch_count = read_u32(reader)? as usize;
     if retouch_count > PREVIEW_SLOTS {
@@ -189,6 +191,7 @@ pub(super) fn decode_from_reader(key: &AnalysisCacheKey, reader: &mut impl Read,
         face_mask_rgba,
         local_tone_bank,
         hat_mask,
+        fine_masks,
         retouch_patches,
         slot_faces,
         person_previews,
@@ -252,6 +255,7 @@ pub(super) fn write_encoded(key: &AnalysisCacheKey, analysis: &PhotoAnalysis, ou
     write_typed_chunk(out, analysis.face_mask_rgba.as_deref())?;
     write_typed_chunk(out, analysis.local_tone_bank.as_deref())?;
     write_typed_chunk(out, analysis.hat_mask.as_deref())?;
+    write_fine_masks(out, &analysis.fine_masks, (analysis.proxy_width, analysis.proxy_height))?;
     out.write_all(&(analysis.retouch_patches.len() as u32).to_le_bytes())?;
     for patch in &analysis.retouch_patches {
         for value in patch.source_rect {
@@ -274,6 +278,43 @@ pub(super) fn write_encoded(key: &AnalysisCacheKey, analysis: &PhotoAnalysis, ou
     write_body_materials(&mut tail, &analysis.body_shaping_materials)?;
     write_typed_chunk(out, Some(&tail))?;
     out.flush()
+}
+
+// Pipeline v58: one checked ROI per bank slot, independent of face association.
+fn fine_len([x0, y0, x1, y1]: [u32; 4], (w, h): (u32, u32)) -> Option<usize> {
+    if x0 >= x1 || y0 >= y1 || x1 > w || y1 > h || w > ANALYSIS_MAX_EDGE || h > ANALYSIS_MAX_EDGE {
+        return None;
+    }
+    Some((x1 - x0) as usize * (y1 - y0) as usize * FineSemantic::COUNT)
+}
+
+pub(crate) fn read_fine_masks(reader: &mut impl Read, dims: (u32, u32)) -> Option<FineMaskSlots> {
+    let mut slots = FineMaskSlots::default();
+    for slot in &mut slots {
+        let rect = [read_u32(reader)?, read_u32(reader)?, read_u32(reader)?, read_u32(reader)?];
+        if rect != [0; 4] {
+            let data = read_typed_chunk(reader, Some(fine_len(rect, dims)?))??;
+            *slot = Some(FineMasks { rect, data }.into());
+        }
+    }
+    Some(slots)
+}
+
+pub(crate) fn write_fine_masks(out: &mut impl Write, slots: &FineMaskSlots, dims: (u32, u32)) -> std::io::Result<()> {
+    for slot in slots {
+        let Some(mask) = slot else {
+            out.write_all(&[0; 16])?;
+            continue;
+        };
+        if fine_len(mask.rect, dims) != Some(mask.data.len()) {
+            return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "invalid fine mask ROI"));
+        }
+        for coord in mask.rect {
+            out.write_all(&coord.to_le_bytes())?;
+        }
+        write_typed_chunk(out, Some(&mask.data))?;
+    }
+    Ok(())
 }
 
 /// Read an optional typed chunk (`0` = None, `1` = verified-zero buffer, `2` = Zstd level-1 + SHA256).

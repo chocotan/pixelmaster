@@ -1074,6 +1074,12 @@ fn finish_analysis_digest(
 ) -> [u8; 32] {
     use sha2::Digest;
     feed_opt_bytes(&mut hasher, analysis.hat_mask.as_deref());
+    for slot in &analysis.fine_masks {
+        for coord in slot.as_ref().map_or([0; 4], |m| m.rect) {
+            hasher.update(coord.to_le_bytes());
+        }
+        feed_opt_bytes(&mut hasher, slot.as_ref().map(|m| m.data.as_slice()));
+    }
 
     hasher.update((analysis.retouch_patches.len() as u32).to_le_bytes());
     for patch in &analysis.retouch_patches {
@@ -1168,6 +1174,7 @@ mod tests {
             face_mask_rgba: None,
             local_tone_bank: Some(vec![7; 32 * 24 * 68]),
             hat_mask: None,
+            fine_masks: Default::default(),
             retouch_patches: Vec::new(),
             slot_faces: [-1; 4],
             person_previews: std::array::from_fn(|_| None),

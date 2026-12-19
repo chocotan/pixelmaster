@@ -77,6 +77,7 @@ fn make_synthetic_analysis(yaw_right_scale: f32, bumpy_zygoma: bool) -> PhotoAna
         face_mask_rgba: None,
         local_tone_bank: None,
         hat_mask: None,
+        fine_masks: Default::default(),
         retouch_patches: Vec::new(),
         slot_faces: [0, -1, -1, -1],
         person_previews: [None, None, None, None],

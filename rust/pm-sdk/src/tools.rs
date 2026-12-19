@@ -48,7 +48,7 @@ mod overlay_request_tests {
         }
         let analysis = pm_ai::analyzer::PhotoAnalysis {
             source_width: 64, source_height: 96, proxy_width: 8, proxy_height: 12,
-            context: pm_ai::AIContext::default(), local_tone_bank: Some(bank), hat_mask: None,
+            context: pm_ai::AIContext::default(), local_tone_bank: Some(bank), hat_mask: None, fine_masks: Default::default(),
             face_mask_rgba: None, slot_faces: [-1; 4], person_count: 1,
             person_previews: [None, None, None, None], retouch_patches: Vec::new(),
             face_flows: Vec::new(), face_smooth_flows: Vec::new(), body_slim_flows: Vec::new(),

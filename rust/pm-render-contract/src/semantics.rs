@@ -17,6 +17,35 @@ pub const BANK_STRIDE: usize = PERSON_SLOTS * SEMANTICS_PER_SLOT;
 /// Accepted channel counts for `SidecarKind::LocalTone` (legacy banks plus canonical 68-channel).
 pub const LEGACY_BANK_CHANNELS: [u16; 5] = [1, 20, 48, 60, 68];
 
+/// Per-owner analysis ROI channels, NOT wire IDs or offsets into the 4 × 17 bank.
+/// Left/right are anatomical sides. The analysis cache persists this exact order.
+#[repr(usize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum FineSemantic {
+    LeftFoot = 0,
+    LeftHand,
+    LeftLowArm,
+    LeftLowLeg,
+    LeftShoe,
+    LeftSock,
+    LeftUpArm,
+    LeftUpLeg,
+    RightFoot,
+    RightHand,
+    RightLowArm,
+    RightLowLeg,
+    RightShoe,
+    RightSock,
+    RightUpArm,
+    RightUpLeg,
+    Torso,
+    EyeGlasses,
+}
+
+impl FineSemantic {
+    pub const COUNT: usize = Self::EyeGlasses as usize + 1;
+}
+
 /// Stable ABI order inside each 17-channel slot of the 68-channel semantic bank.
 /// New semantics must append so persisted indices preserve meaning.
 #[repr(u8)]
@@ -32,10 +61,12 @@ pub enum LocalToneSemantic {
     Eyes = 7,
     Lips = 8,
     Teeth = 9,
+    /// Aggregate mouth coverage, including lips and teeth.
     Mouth = 10,
     Background = 11,
     AllFace = 12,
     NeckSkin = 13,
+    /// Inner mouth only, excluding lips and teeth.
     OralCavity = 14,
     EyeWhite = 15,
     Iris = 16,

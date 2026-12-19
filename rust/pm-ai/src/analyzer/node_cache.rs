@@ -100,6 +100,7 @@ pub(crate) enum NodePayload {
     Bank {
         pixels: Option<Vec<u8>>,
         hat_mask: Option<Vec<u8>>,
+        fine_masks: body_parser::FineMaskSlots,
         slots: [i32; 4],
     },
     Conditions(Vec<Option<BodyConditionPrediction>>),
@@ -120,10 +121,11 @@ impl NodePayload {
             Self::PersonBoxes(boxes) => std::mem::size_of_val(boxes.as_slice()).max(64) as u64,
             Self::Poses(poses) => (poses.len() * 512).max(256) as u64,
             Self::Bank {
-                pixels, hat_mask, ..
+                pixels, hat_mask, fine_masks, ..
             } => {
                 pixels.as_ref().map_or(0, |p| p.len() as u64)
                     + hat_mask.as_ref().map_or(0, |h| h.len() as u64)
+                    + fine_masks.iter().flatten().map(|m| m.data.len() as u64).sum::<u64>()
                     + 64
             }
             Self::Conditions(conds) => (conds.len() * 16).max(64) as u64,
@@ -334,13 +336,14 @@ impl AnalysisNodeCache {
         port: &'static str,
         key: [u8; 32],
         payload: NodePayload,
+        proxy_dims: (u32, u32),
         ctx: &AnalysisNodeCacheContext,
     ) {
         if !ctx.allow_write {
             return;
         }
         if let Some(store) = &ctx.blob_store {
-            if let Some(encoded) = encode_node_blob(port, &payload) {
+            if let Some(encoded) = encode_node_blob(port, &payload, proxy_dims) {
                 let blob_key = format!("pmanode1-{}", trace::hex(key));
                 store.write_blob(&blob_key, &encoded);
             }
@@ -800,7 +803,7 @@ fn decode_poses(r: &mut impl Read) -> Option<Vec<PoseInstance>> {
     Some(poses)
 }
 
-fn encode_node_blob(port: &'static str, payload: &NodePayload) -> Option<Vec<u8>> {
+fn encode_node_blob(port: &'static str, payload: &NodePayload, proxy_dims: (u32, u32)) -> Option<Vec<u8>> {
     let mut raw = Vec::new();
     match payload {
         NodePayload::Subjects(v) => {
@@ -830,9 +833,10 @@ fn encode_node_blob(port: &'static str, payload: &NodePayload) -> Option<Vec<u8>
         NodePayload::Bank {
             pixels,
             hat_mask,
+            fine_masks,
             slots,
         } => {
-            raw.push(8u8);
+            raw.push(9u8); // bank v9 includes fine ROI masks
             for s in slots {
                 write_i32(&mut raw, *s);
             }
@@ -852,6 +856,7 @@ fn encode_node_blob(port: &'static str, payload: &NodePayload) -> Option<Vec<u8>
                     raw.extend_from_slice(hm);
                 }
             }
+            crate::analysis_cache::write_fine_masks(&mut raw, fine_masks, proxy_dims).ok()?;
         }
         NodePayload::Conditions(conds) => {
             raw.push(4u8);
@@ -868,6 +873,9 @@ fn encode_node_blob(port: &'static str, payload: &NodePayload) -> Option<Vec<u8>
         }
         // Flows and Materials are cached losslessly in process-wide RAM LRU.
         NodePayload::Flows(_) | NodePayload::Materials(_) => return None,
+    }
+    if raw.len() > MAX_NODE_BLOB_BYTES {
+        return None;
     }
     let compressed = zstd::bulk::compress(&raw, 1).ok()?;
     let sha: [u8; 32] = Sha256::digest(&raw).into();
@@ -942,7 +950,7 @@ fn decode_node_blob(
         1 => NodePayload::Faces(decode_faces(&mut cur)?),
         2 => NodePayload::Poses(decode_poses(&mut cur)?),
         5 => NodePayload::PersonBoxes(decode_person_boxes(&mut cur, proxy_dims)?),
-        8 => {
+        9 => {
             let slots = [
                 read_i32(&mut cur)?,
                 read_i32(&mut cur)?,
@@ -986,6 +994,7 @@ fn decode_node_blob(
             NodePayload::Bank {
                 pixels,
                 hat_mask,
+                fine_masks: crate::analysis_cache::read_fine_masks(&mut cur, proxy_dims)?,
                 slots,
             }
         }

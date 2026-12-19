@@ -55,6 +55,7 @@ fn dummy_analysis_with_face() -> PhotoAnalysis {
         },
         local_tone_bank: None,
         hat_mask: None,
+        fine_masks: Default::default(),
         face_mask_rgba: None,
         slot_faces: [-1; 4],
         person_count: 1,

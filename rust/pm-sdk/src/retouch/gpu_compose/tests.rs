@@ -39,7 +39,7 @@ mod display_residual_tests {
                     eye_r: [60.0, 42.0, 4.0], mouth: [0.0; 4] }),
             }], ..Default::default() },
             source_width: 96, source_height: 128, proxy_width: 96, proxy_height: 128,
-            person_count: 1, face_mask_rgba: None, local_tone_bank: Some(bank), hat_mask: None,
+            person_count: 1, face_mask_rgba: None, local_tone_bank: Some(bank), hat_mask: None, fine_masks: Default::default(),
             retouch_patches: vec![], slot_faces: [0, -1, -1, -1],
             person_previews: std::array::from_fn(|_| None), face_flows: vec![],
             face_smooth_flows: vec![], body_slim_flows: vec![], body_shaping_materials: vec![],

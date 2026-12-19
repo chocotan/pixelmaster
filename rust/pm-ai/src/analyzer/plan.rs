@@ -20,6 +20,7 @@ struct People {
 struct Bank<'a> {
     pixels: Option<Cow<'a, [u8]>>,
     hat_mask: Option<Cow<'a, [u8]>>,
+    fine_masks: body_parser::FineMaskSlots,
     slots: [i32; 4],
 }
 
@@ -128,6 +129,7 @@ impl NativePhotoAnalyzer {
             ports.bank = OnceLock::from(Bank {
                 pixels: base.local_tone_bank.as_deref().map(Cow::Borrowed),
                 hat_mask: base.hat_mask.as_deref().map(Cow::Borrowed),
+                fine_masks: base.fine_masks.clone(),
                 slots: base.slot_faces,
             });
             ready.extend(["people", "bank"]);
@@ -262,20 +264,24 @@ impl NativePhotoAnalyzer {
             }),
             node!(bank(proxy, people, primary_subjects) => {
                 let up = [digest_people(&people.faces, &people.poses), digest_person_boxes(&primary_subjects.bodies), digest_person_boxes(&primary_subjects.garments)];
-                let (pixels, hat_mask, slots) = self.cached_node(
+                let (pixels, hat_mask, fine_masks, slots) = self.cached_node(
                     "bank",
-                    "body-parsing-v5-base+segnext22-protected+garment-roi-v6+topdown-rescue-v3+hat-mask-v1",
+                    "body-parsing-v5-base+segnext22-protected+garment-roi-v6+topdown-rescue-v3+hat-mask-v1+fine-roi-v1",
                     &[AnalysisModelKind::BodyParser, AnalysisModelKind::FaceParser],
                     &up,
                     proxy_dims,
                     &catalog,
-                    |p| match p { NodePayload::Bank { pixels, hat_mask, slots } => Some((pixels, hat_mask, slots)), _ => None },
-                    |(pixels, hat_mask, slots)| NodePayload::Bank { pixels, hat_mask, slots },
+                    |p| match p {
+                        NodePayload::Bank { pixels, hat_mask, fine_masks, slots } => Some((pixels, hat_mask, fine_masks, slots)),
+                        _ => None,
+                    },
+                    |(pixels, hat_mask, fine_masks, slots)| NodePayload::Bank { pixels, hat_mask, fine_masks, slots },
                     || self.parse_bank(proxy, &people.faces, &people.poses, primary_subjects, frame.lock().unwrap().take()),
                 )?;
                 Ok(Bank {
                     pixels: pixels.map(Cow::Owned),
                     hat_mask: hat_mask.map(Cow::Owned),
+                    fine_masks,
                     slots,
                 })
             }),
@@ -429,6 +435,7 @@ impl NativePhotoAnalyzer {
                 face_mask_rgba: base.face_mask_rgba.clone(),
                 local_tone_bank: base.local_tone_bank.clone(),
                 hat_mask: base.hat_mask.clone(),
+                fine_masks: base.fine_masks.clone(),
                 retouch_patches: base.retouch_patches.clone(),
                 slot_faces: base.slot_faces,
                 person_previews: base.person_previews.clone(),
@@ -475,6 +482,7 @@ impl NativePhotoAnalyzer {
             face_mask_rgba: None,
             local_tone_bank: bank.pixels.map(Cow::into_owned),
             hat_mask: bank.hat_mask.map(Cow::into_owned),
+            fine_masks: bank.fine_masks,
             retouch_patches: Vec::new(),
             slot_faces: bank.slots,
             person_previews: ports.previews.into_inner().context("missing previews")?,
@@ -532,7 +540,7 @@ impl NativePhotoAnalyzer {
                     ctx,
                 );
                 if after_key == Some(key) {
-                    cache.put(port, key, wrap(value.clone()), ctx);
+                    cache.put(port, key, wrap(value.clone()), proxy_dims, ctx);
                 }
             }
         }
