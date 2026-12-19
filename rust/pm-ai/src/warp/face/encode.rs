@@ -150,13 +150,10 @@ pub(super) fn lr_signed(master: f32, left: f32, right: f32) -> (f32, f32) {
     )
 }
 
-/// Bilateral left/right independent positive control (`(master + side) / 100` clamped to `[0, 1]`).
+/// §1.1 gains are ordered negative, positive and applied before spatial weights.
 #[inline]
-pub(super) fn lr_pos(master: f32, left: f32, right: f32) -> (f32, f32) {
-    (
-        ((master + left) / 100.0).clamp(0.0, 1.0),
-        ((master + right) / 100.0).clamp(0.0, 1.0),
-    )
+pub(super) fn signed_gain(x: f32, negative: f32, positive: f32) -> f32 {
+    x * if x < 0.0 { negative } else { positive }
 }
 
 #[inline]
@@ -195,6 +192,14 @@ pub(super) fn op_scale(
         dy: 0.0,
         protect_mask,
     }
+}
+
+/// §1.3 uses (x cos + y sin, -x sin + y cos), opposite Mode B's forward angle.
+#[inline]
+pub(super) fn feature_rotate(
+    center: [f32; 2], rx: f32, ry: f32, angle: f32, protect_mask: u32,
+) -> WarpOp {
+    op_rotate(center, rx, ry, -angle, protect_mask)
 }
 
 #[inline]
@@ -282,8 +287,7 @@ pub(in crate::warp) fn encode_native_ops_table(
                 op.dy / min_ext,
             ];
         } else {
-            // `OP_SCALE` (strength, 0), `OP_ROTATE` (theta_rad, 0), and
-            // `OP_ANISO_SCALE` (sx, sy) carry dimensionless parameters.
+            // Scale strengths, rotation angles and signed eye factors are dimensionless.
             table[row + 1] = [
                 op.rx / min_ext,
                 op.ry / min_ext,

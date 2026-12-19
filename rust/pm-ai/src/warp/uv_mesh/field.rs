@@ -86,7 +86,7 @@ fn collect_active_slots(p: &LiquifyParams) -> ActiveSlots {
     let ph = (p.philtrum / 100.0).clamp(-1.0, 1.0);
     let mf = (p.mid_face / 100.0).clamp(-1.0, 1.0);
     let lf = (p.lower_face / 100.0).clamp(-1.0, 1.0);
-    let mm = (p.mouth_m / 100.0).clamp(-1.0, 1.0);
+    let mm = (p.mouth_m / 100.0).clamp(0.0, 1.0);
 
     let mut slots = ActiveSlots::default();
     push_signed_slot(&mut slots.contour, v_l, AtlasSlot::VFaceLeftPos, AtlasSlot::VFaceLeftNeg);
@@ -106,7 +106,8 @@ fn collect_active_slots(p: &LiquifyParams) -> ActiveSlots {
     push_signed_slot(&mut slots.whole, mf * 0.78, AtlasSlot::MidFaceNeg, AtlasSlot::MidFacePos);
     push_signed_slot(&mut slots.whole, lf * 0.68, AtlasSlot::LowerFaceNeg, AtlasSlot::LowerFacePos);
 
-    if mm.abs() > 1e-4 {
+    // V16: composite_slots applies slot 14's 0.7 gain. F40 lives in face/mouth.rs.
+    if mm > 0.0 {
         slots.mouth.push((AtlasSlot::MouthMPos, mm, PartMode::Full));
     }
     slots

@@ -10,7 +10,8 @@ mod nose;
 use crate::warp::dense::EyeSymSemanticStats;
 use crate::warp::{
     add2, dot, mul, sub, FaceFrame, LiquifyParams, WarpOp, NATIVE_MAX_OPS, NATIVE_OP_ANISO_SCALE,
-    NATIVE_OP_ROTATE, NATIVE_OP_SCALE, PROTECT_EYES, PROTECT_MOUTH, PROTECT_NOSE, PROTECT_SOFT_65,
+    eye_scale_delta, NATIVE_OP_EYE, NATIVE_OP_ROTATE, NATIVE_OP_SCALE, PROTECT_EYES, PROTECT_MOUTH,
+    PROTECT_NOSE, PROTECT_SOFT_65,
 };
 use crate::Face;
 pub(super) use encode::encode_native_ops_table;
@@ -46,7 +47,14 @@ fn collect_native_ops(
     // in `dense.rs` with 27-ray semantic hair/forehead/background protection.
     let _ = (p.hairline, p.hair_crown);
 
-    eyes::collect_eye_position_ops(&m, p, &mut ops);
+    mouth::collect_negative_m_ops(&m, p, &mut ops);
+    // Dimensionless anchor previews have no image extent; assume a square frame.
+    let extent_ratio = if source_width == 0 || source_height == 0 {
+        std::f32::consts::FRAC_1_SQRT_2
+    } else {
+        source_width.min(source_height) as f32 / (source_width as f32).hypot(source_height as f32)
+    };
+    eyes::collect_eye_position_ops(&m, p, &mut ops, extent_ratio);
     nose::collect_nose_shift_ops(&m, p, &mut ops);
     mouth::collect_mouth_shift_tilt_ops(&m, p, &mut ops);
     brow::collect_brow_extended_ops(&m, p, &mut ops);
@@ -233,10 +241,15 @@ pub fn build_anchors(face: &Face, p: &LiquifyParams) -> Vec<([f32; 2], [f32; 2])
                 let rlx = lx * ca - ly * sa - lx;
                 let rly = lx * sa + ly * ca - ly;
                 shifted = add2(shifted, add2(mul(frame.ex, rlx), mul(frame.ey, rly)));
+            } else if op.kind == NATIVE_OP_EYE {
+                let r = r2.sqrt();
+                let dx = -lx * eye_scale_delta(r, op.dx_or_strength) * keep;
+                let dy = -ly * eye_scale_delta(r, op.dy) * keep;
+                shifted = add2(shifted, add2(mul(frame.ex, dx), mul(frame.ey, dy)));
             } else if (op.kind - NATIVE_OP_ANISO_SCALE).abs() < 0.5 {
                 let w = edge * edge * keep;
                 let dlx = lx * op.dx_or_strength.clamp(-0.32, 0.32) * w;
-                let dly = ly * op.dy.clamp(-0.32, 0.32) * w;
+                let dly = ly * op.dy.clamp(-0.400000989, 0.400000989) * w;
                 shifted = add2(shifted, add2(mul(frame.ex, dlx), mul(frame.ey, dly)));
             } else {
                 let d_local = [

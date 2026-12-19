@@ -1,6 +1,7 @@
 use super::SemanticWarpGuard;
 use crate::warp::{
-    NATIVE_HEADER_ROWS, NATIVE_MAX_OPS, NATIVE_OP_ANISO_SCALE, NATIVE_OP_ROTATE, NATIVE_OP_SCALE,
+    eye_scale_delta, NATIVE_HEADER_ROWS, NATIVE_MAX_OPS, NATIVE_OP_ANISO_SCALE, NATIVE_OP_EYE,
+    NATIVE_OP_ROTATE, NATIVE_OP_SCALE,
     PROTECT_SEM_BG, PROTECT_SEM_BROWS, PROTECT_SEM_EYES, PROTECT_SEM_GLASSES, PROTECT_SEM_HEAD,
     PROTECT_SEM_TEETH,
 };
@@ -102,8 +103,9 @@ pub(super) fn eval_mode_b_tables(
             let ocx = r0[1] * sw;
             let ocy = r0[2] * sh;
             let mask_bits = r0[3].round().max(0.0) as u32;
-            let orx = (r1[0] * min_ext).max(1.0);
-            let ory = (r1[1] * min_ext).max(1.0);
+            let min_radius = if kind == NATIVE_OP_EYE { 1e-6 } else { 1.0 };
+            let orx = (r1[0] * min_ext).max(min_radius);
+            let ory = (r1[1] * min_ext).max(min_radius);
             let dxp = px - ocx;
             let dyp = py - ocy;
             let lx = dxp * c_dir + dyp * s_dir;
@@ -116,7 +118,7 @@ pub(super) fn eval_mode_b_tables(
             }
             let edge = (1.0 - r2).max(0.0);
             let (rdx, rdy) = if (kind - NATIVE_OP_SCALE).abs() < 0.5 {
-                let s = r1[2].clamp(-0.25, 0.25);
+                let s = r1[2].clamp(-0.300000995, 0.325);
                 let scale_delta = -s * edge * edge;
                 (dxp * scale_delta, dyp * scale_delta)
             } else if (kind - NATIVE_OP_ROTATE).abs() < 0.5 {
@@ -126,9 +128,14 @@ pub(super) fn eval_mode_b_tables(
                 let rlx = lx * ca - ly * sa - lx;
                 let rly = lx * sa + ly * ca - ly;
                 (rlx * c_dir - rly * s_dir, rlx * s_dir + rly * c_dir)
+            } else if kind == NATIVE_OP_EYE {
+                let r = r2.sqrt();
+                let dlx = lx * eye_scale_delta(r, r1[2]);
+                let dly = ly * eye_scale_delta(r, r1[3]);
+                (dlx * c_dir - dly * s_dir, dlx * s_dir + dly * c_dir)
             } else if (kind - NATIVE_OP_ANISO_SCALE).abs() < 0.5 {
                 let sx = r1[2].clamp(-0.32, 0.32);
-                let sy = r1[3].clamp(-0.32, 0.32);
+                let sy = r1[3].clamp(-0.400000989, 0.400000989);
                 let dlx = -lx * sx * edge * edge;
                 let dly = -ly * sy * edge * edge;
                 (dlx * c_dir - dly * s_dir, dlx * s_dir + dly * c_dir)

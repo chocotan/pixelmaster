@@ -1,7 +1,7 @@
 //! Eye, pupil, and eye-symmetry Mode B warp op builders.
 
 use super::encode::{
-    lr_pos, lr_signed, op_aniso_scale, op_push, op_rotate, op_scale, FaceMetrics,
+    feature_rotate, lr_signed, op_aniso_scale, op_push, op_rotate, op_scale, signed_gain, FaceMetrics,
     LM_CONTOUR_L_TEMPLE, LM_CONTOUR_R_TEMPLE, LM_L_BROW_HEAD, LM_L_BROW_PEAK, LM_L_EYE_BOT,
     LM_L_EYE_INNER, LM_L_EYE_OUTER, LM_L_EYE_PUPIL, LM_L_EYE_TOP, LM_MOUTH_CORNER_L,
     LM_MOUTH_CORNER_R, LM_NOSE_ALAR_L, LM_NOSE_ALAR_R, LM_NOSE_TIP, LM_R_BROW_HEAD,
@@ -10,7 +10,7 @@ use super::encode::{
 use crate::anatomy::lm194;
 use crate::warp::dense::EyeSymSemanticStats;
 use crate::warp::{
-    add2, dot, len, mul, sub, FaceFrame, LiquifyParams, WarpOp, PROTECT_MOUTH, PROTECT_NOSE,
+    add2, dot, len, mul, sub, FaceFrame, LiquifyParams, WarpOp, NATIVE_OP_EYE, PROTECT_MOUTH, PROTECT_NOSE,
     PROTECT_SEM_BG, PROTECT_SEM_BROWS, PROTECT_SEM_GLASSES, PROTECT_SEM_HEAD,
 };
 
@@ -26,19 +26,12 @@ pub(super) fn collect_eye_core_ops(m: &FaceMetrics<'_>, p: &LiquifyParams, ops: 
     let yaw_r = frame.yaw_r;
     let protect_eye = PROTECT_NOSE | PROTECT_MOUTH | PROTECT_SEM_HEAD;
 
-    // 8. Eye distance (`eye_dist`): calibrated brow & nasal-radix cleared horizontal shift with yaw taper.
+    // Use the available lid clearance as the local arc gap for distance and position.
     let ed_t = (p.eye_dist / 100.0).clamp(-1.0, 1.0);
     if ed_t.abs() > 1e-4 {
-        let dl_amp = if ed_t < 0.0 {
-            (-ed_t * 0.038 * iod * yaw_l).min(0.65 * m.gap_radix_l)
-        } else {
-            -ed_t * 0.038 * iod * yaw_l
-        };
-        let dr_amp = if ed_t < 0.0 {
-            -((-ed_t * 0.038 * iod * yaw_r).min(0.65 * m.gap_radix_r))
-        } else {
-            ed_t * 0.038 * iod * yaw_r
-        };
+        let d = ed_t * 0.400000989;
+        let dl_amp = (-d * m.l_eh * yaw_l).min(0.65 * m.gap_radix_l);
+        let dr_amp = (d * m.r_eh * yaw_r).max(-0.65 * m.gap_radix_r);
         ops.push(op_push(
             frame.le,
             0.44 * iod,
@@ -62,7 +55,7 @@ pub(super) fn collect_eye_core_ops(m: &FaceMetrics<'_>, p: &LiquifyParams, ops: 
             frame.le,
             (1.50 * m.l_hw).clamp(0.24 * iod, 0.44 * iod),
             (1.18 * m.l_hw).min(1.02 * m.l_eye_brow_gap).clamp(0.18 * iod, 0.36 * iod),
-            es_l * 0.16 * yaw_l,
+            signed_gain(es_l, 1.0, 1.3) * 0.25 * yaw_l,
             protect_eye,
         ));
     }
@@ -71,72 +64,21 @@ pub(super) fn collect_eye_core_ops(m: &FaceMetrics<'_>, p: &LiquifyParams, ops: 
             frame.re,
             (1.50 * m.r_hw).clamp(0.24 * iod, 0.44 * iod),
             (1.18 * m.r_hw).min(1.02 * m.r_eye_brow_gap).clamp(0.18 * iod, 0.36 * iod),
-            es_r * 0.16 * yaw_r,
+            signed_gain(es_r, 1.0, 1.3) * 0.25 * yaw_r,
             protect_eye,
         ));
     }
 
-    // 10. Extended Eye Geometry: width, height (iris-preserving), rigid tilt, corners, lower lid (with L/R splits).
-    let (ew_l, ew_r) = lr_signed(p.eye_width, p.eye_width_left, p.eye_width_right);
-    if ew_l.abs() > 1e-4 || ew_r.abs() > 1e-4 {
-        let sh_l_out = ew_l * 0.14 * m.l_hw * yaw_l;
-        let sh_l_in = (ew_l * 0.077 * m.l_hw * yaw_l).clamp(-0.45 * m.gap_radix_l, 0.45 * m.gap_radix_l);
-        let sh_r_in = (ew_r * 0.077 * m.r_hw * yaw_r).clamp(-0.45 * m.gap_radix_r, 0.45 * m.gap_radix_r);
-        let sh_r_out = ew_r * 0.14 * m.r_hw * yaw_r;
-        for (active, pt, dir, hw) in [
-            (ew_l.abs() > 1e-4, lm[LM_L_EYE_OUTER], mul(ex, -sh_l_out), m.l_hw),
-            (ew_l.abs() > 1e-4, lm[LM_L_EYE_INNER], mul(ex, sh_l_in), m.l_hw),
-            (ew_r.abs() > 1e-4, lm[LM_R_EYE_INNER], mul(ex, -sh_r_in), m.r_hw),
-            (ew_r.abs() > 1e-4, lm[LM_R_EYE_OUTER], mul(ex, sh_r_out), m.r_hw),
-        ] {
-            if !active {
-                continue;
-            }
-            ops.push(op_push(pt, 0.90 * hw, 0.80 * hw, dir, protect_eye));
-        }
-    }
-
-    let (eh_l, eh_r) = lr_signed(p.eye_height, p.eye_height_left, p.eye_height_right);
-    if eh_l.abs() > 1e-4 || eh_r.abs() > 1e-4 {
-        for (eh_t, up_pt, dn_pt, pupil, hw, eh, bgap, yaw) in [
-            (eh_l, lm[LM_L_EYE_TOP], lm[LM_L_EYE_BOT], lm[LM_L_EYE_PUPIL], m.l_hw, m.l_eh, m.l_brow_gap, yaw_l),
-            (eh_r, lm[LM_R_EYE_TOP], lm[LM_R_EYE_BOT], lm[LM_R_EYE_PUPIL], m.r_hw, m.r_eh, m.r_brow_gap, yaw_r),
-        ] {
-            if eh_t.abs() <= 1e-4 {
-                continue;
-            }
-            let sh = eh_t * (0.38 * eh).min(0.032 * iod) * yaw;
-            let ry_up = (0.55 * bgap).clamp(0.07 * iod, 0.14 * iod);
-            let ry_dn = (0.95 * eh).clamp(0.08 * iod, 0.13 * iod);
-            let c_up = sub(up_pt, mul(ey, 0.35 * eh));
-            let c_dn = add2(dn_pt, mul(ey, 0.35 * eh));
-            ops.push(op_push(c_up, 0.92 * hw, ry_up, mul(ey, -sh), protect_eye));
-            ops.push(op_push(c_dn, 0.92 * hw, ry_dn, mul(ey, sh), protect_eye));
-            // Iris aspect-ratio counter-damping keeps the circular iris round while opening lids.
-            let iris_r = (0.34 * hw).clamp(0.07 * iod, 0.14 * iod);
-            ops.push(op_aniso_scale(
-                pupil,
-                iris_r,
-                iris_r,
-                0.0,
-                -0.35 * eh_t * 0.16 * yaw,
-                PROTECT_NOSE | PROTECT_MOUTH,
-            ));
-        }
-    }
-
     let (et_l, et_r) = lr_signed(p.eye_tilt, p.eye_tilt_left, p.eye_tilt_right);
     if et_l.abs() > 1e-4 || et_r.abs() > 1e-4 {
-        // Rigid local rotation (`OP_ROTATE`): +theta lifts left side (-ex) and drops right (+ex).
-        // Viewer-left outer corner is -ex -> +theta lifts outer corner; viewer-right outer is +ex -> -theta.
         for (et_t, center, hw, bgap, theta) in [
-            (et_l, frame.le, m.l_hw, m.l_eye_brow_gap, et_l * 0.068 * yaw_l),
-            (et_r, frame.re, m.r_hw, m.r_eye_brow_gap, -et_r * 0.068 * yaw_r),
+            (et_l, frame.le, m.l_hw, m.l_eye_brow_gap, -et_l * 0.06 * yaw_l),
+            (et_r, frame.re, m.r_hw, m.r_eye_brow_gap, et_r * 0.06 * yaw_r),
         ] {
             if et_t.abs() <= 1e-4 {
                 continue;
             }
-            ops.push(op_rotate(
+            ops.push(feature_rotate(
                 center,
                 (1.55 * hw).clamp(0.26 * iod, 0.44 * iod),
                 (1.15 * hw).min(0.95 * bgap).clamp(0.20 * iod, 0.34 * iod),
@@ -148,15 +90,16 @@ pub(super) fn collect_eye_core_ops(m: &FaceMetrics<'_>, p: &LiquifyParams, ops: 
 
     let (eci_l, eci_r) = lr_signed(p.eye_corner_in, p.eye_corner_in_left, p.eye_corner_in_right);
     if eci_l.abs() > 1e-4 || eci_r.abs() > 1e-4 {
-        for (eci_t, pt, sx, gap, yaw) in [
-            (eci_l, lm[LM_L_EYE_INNER], 1.0f32, m.gap_radix_l, yaw_l),
-            (eci_r, lm[LM_R_EYE_INNER], -1.0f32, m.gap_radix_r, yaw_r),
+        for (eci_t, pt, outer, gap, yaw) in [
+            (eci_l, lm[LM_L_EYE_INNER], lm[LM_L_EYE_OUTER], m.gap_radix_l, yaw_l),
+            (eci_r, lm[LM_R_EYE_INNER], lm[LM_R_EYE_OUTER], m.gap_radix_r, yaw_r),
         ] {
             if eci_t.abs() <= 1e-4 {
                 continue;
             }
-            let sh = eci_t.signum() * (eci_t.abs() * 0.028 * iod * yaw).min(0.35 * gap);
-            let d = add2(mul(ex, sx * sh), mul(ey, 0.18 * sh));
+            let axis = mul(sub(pt, outer), 0.5);
+            let limit = 0.35 * gap / len(axis).max(0.001);
+            let d = mul(axis, (eci_t * 0.120000102 * yaw).clamp(-limit, limit));
             ops.push(op_push(
                 pt,
                 (0.15 * iod).min(0.85 * gap),
@@ -169,15 +112,15 @@ pub(super) fn collect_eye_core_ops(m: &FaceMetrics<'_>, p: &LiquifyParams, ops: 
 
     let (eco_l, eco_r) = lr_signed(p.eye_corner_out, p.eye_corner_out_left, p.eye_corner_out_right);
     if eco_l.abs() > 1e-4 || eco_r.abs() > 1e-4 {
-        for (eco_t, pt, sx, yaw) in [
-            (eco_l, lm[LM_L_EYE_OUTER], -1.0f32, yaw_l),
-            (eco_r, lm[LM_R_EYE_OUTER], 1.0f32, yaw_r),
+        for (eco_t, pt, inner, yaw) in [
+            (eco_l, lm[LM_L_EYE_OUTER], lm[LM_L_EYE_INNER], yaw_l),
+            (eco_r, lm[LM_R_EYE_OUTER], lm[LM_R_EYE_INNER], yaw_r),
         ] {
             if eco_t.abs() <= 1e-4 {
                 continue;
             }
-            let sh = eco_t * 0.034 * iod * yaw;
-            ops.push(op_push(pt, 0.20 * iod, 0.16 * iod, mul(ex, sx * sh), protect_eye));
+            let d = mul(sub(pt, inner), 0.5 * eco_t * 0.120000102 * yaw);
+            ops.push(op_push(pt, 0.20 * iod, 0.16 * iod, d, protect_eye));
         }
     }
 
@@ -191,7 +134,7 @@ pub(super) fn collect_eye_core_ops(m: &FaceMetrics<'_>, p: &LiquifyParams, ops: 
             mul(add2(lm[LM_R_EYE_BOT], lm[LM_R_EYE_OUTER]), 0.5),
             mul(ey, 0.25 * m.r_eh),
         );
-        for (eld_t, pt, yaw) in [(eld_l, l_out_lid, yaw_l), (eld_r, r_out_lid, yaw_r)] {
+        for (eld_t, pt, gap, yaw) in [(eld_l, l_out_lid, m.l_eh, yaw_l), (eld_r, r_out_lid, m.r_eh, yaw_r)] {
             if eld_t.abs() <= 1e-4 {
                 continue;
             }
@@ -199,49 +142,38 @@ pub(super) fn collect_eye_core_ops(m: &FaceMetrics<'_>, p: &LiquifyParams, ops: 
                 pt,
                 0.20 * iod,
                 0.12 * iod,
-                mul(ey, eld_t * 0.032 * iod * yaw),
+                mul(ey, eld_t * 0.600000024 * gap * yaw),
                 protect_eye,
             ));
         }
     }
 }
 
-/// Section 15a: `pupil_size` and `eye_pos` (with L/R splits).
+fn pupil_degree(s: f32) -> f32 {
+    let t = (s.clamp(-100.0, 100.0) + 100.0) / 200.0;
+    if t <= 0.5 {
+        2.0 * t - 1.0
+    } else if t <= 0.501 {
+        (t - 0.5) / (0.501 - 0.5) * 0.15
+    } else {
+        0.15 + (t - 0.501) / (1.0 - 0.501) * (1.3 - 0.15)
+    }
+}
+
+/// EYE position and CPU radial/Y/X passes using the available 106-point eye spans.
 pub(super) fn collect_eye_position_ops(
-    m: &FaceMetrics<'_>,
-    p: &LiquifyParams,
-    ops: &mut Vec<WarpOp>,
+    m: &FaceMetrics<'_>, p: &LiquifyParams, ops: &mut Vec<WarpOp>, extent_ratio: f32,
 ) {
     let lm = &m.face.landmarks;
     let frame = m.frame;
     let ey = frame.ey;
     let iod = frame.iod;
 
-    let (ps_l, ps_r) = lr_pos(p.pupil_size, p.pupil_size_left, p.pupil_size_right);
-    if ps_l > 1e-4 || ps_r > 1e-4 {
-        for (ps_t, pupil, hw, yaw) in [
-            (ps_l, lm[LM_L_EYE_PUPIL], m.l_hw, frame.yaw_l),
-            (ps_r, lm[LM_R_EYE_PUPIL], m.r_hw, frame.yaw_r),
-        ] {
-            if ps_t <= 1e-4 {
-                continue;
-            }
-            let pr = (0.45 * hw).clamp(0.11 * iod, 0.16 * iod);
-            ops.push(op_scale(
-                pupil,
-                pr,
-                pr,
-                ps_t * 0.20 * yaw,
-                PROTECT_NOSE | PROTECT_MOUTH,
-            ));
-        }
-    }
-
     let (ep_l, ep_r) = lr_signed(p.eye_pos, p.eye_pos_left, p.eye_pos_right);
     if ep_l.abs() > 1e-4 || ep_r.abs() > 1e-4 {
-        for (ep_t, center, bgap, yaw) in [
-            (ep_l, frame.le, m.l_eye_brow_gap, frame.yaw_l),
-            (ep_r, frame.re, m.r_eye_brow_gap, frame.yaw_r),
+        for (ep_t, center, bgap, gap, yaw) in [
+            (ep_l, frame.le, m.l_eye_brow_gap, m.l_eh, frame.yaw_l),
+            (ep_r, frame.re, m.r_eye_brow_gap, m.r_eh, frame.yaw_r),
         ] {
             if ep_t.abs() <= 1e-4 {
                 continue;
@@ -250,9 +182,37 @@ pub(super) fn collect_eye_position_ops(
                 center,
                 0.42 * iod,
                 (0.32 * iod).min(0.95 * bgap),
-                mul(ey, -ep_t * 0.038 * iod * yaw),
+                mul(ey, -ep_t * 0.450000107 * gap * yaw),
                 PROTECT_NOSE | PROTECT_MOUTH | PROTECT_SEM_HEAD,
             ));
+        }
+    }
+
+    let (h_l, h_r) = lr_signed(p.eye_height, p.eye_height_left, p.eye_height_right);
+    let (w_l, w_r) = lr_signed(p.eye_width, p.eye_width_left, p.eye_width_right);
+    for (side, pupil, center, hw, yaw, height, width) in [
+        (p.pupil_size_left, lm[LM_L_EYE_PUPIL], frame.le, m.l_hw, frame.yaw_l, h_l, w_l),
+        (p.pupil_size_right, lm[LM_R_EYE_PUPIL], frame.re, m.r_hw, frame.yaw_r, h_r, w_r),
+    ] {
+        // Keep master + side in UI units through the narrow .5..=.501 interval.
+        let zoom = pupil_degree(p.pupil_size + side);
+        for (d, center, fx, fy) in [
+            (zoom, pupil, 0.5, 0.5),
+            (height, center, 0.0, 0.6),
+            (width, center, 0.6, 0.0),
+        ] {
+            let radius = 1.5 * d.abs() * yaw * (2.0 * hw * extent_ratio);
+            if radius > 0.0 {
+                ops.push(WarpOp {
+                    kind: NATIVE_OP_EYE,
+                    center,
+                    rx: radius,
+                    ry: radius,
+                    dx_or_strength: fx * d.signum(),
+                    dy: fy * d.signum(),
+                    protect_mask: PROTECT_NOSE | PROTECT_MOUTH | PROTECT_SEM_HEAD,
+                });
+            }
         }
     }
 }

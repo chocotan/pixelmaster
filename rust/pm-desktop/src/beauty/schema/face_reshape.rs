@@ -59,16 +59,7 @@ pub(crate) const FACE_RESHAPE_TABS: &[FaceReshapeTab] = &[
         label: "眼睛",
         controls: &[
             face_split!(eye_size, "整体大小", eye_size_left, "整体大小-左", eye_size_right, "整体大小-右"),
-            control!(
-                pupil_size,
-                "放大瞳孔",
-                [],
-                requirement: Requirement::Face,
-                children: &[
-                    control!(pupil_size_left, "放大瞳孔-左", [], requirement: Requirement::Face),
-                    control!(pupil_size_right, "放大瞳孔-右", [], requirement: Requirement::Face),
-                ]
-            ),
+            face_split!(pupil_size, "眼瞳大小", pupil_size_left, "眼瞳大小-左", pupil_size_right, "眼瞳大小-右"),
             face_split!(eye_height, "眼高", eye_height_left, "眼高-左", eye_height_right, "眼高-右"),
             face_split!(eye_width, "眼宽", eye_width_left, "眼宽-左", eye_width_right, "眼宽-右"),
             face_slider!(eye_dist, "眼距"),

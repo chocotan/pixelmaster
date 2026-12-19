@@ -1,7 +1,7 @@
 //! Nose sculpting Mode B warp op builders.
 
 use super::encode::{
-    op_push, op_scale, FaceMetrics, LM_NOSE_ALAR_L, LM_NOSE_ALAR_R, LM_NOSE_BRIDGE_LOWER,
+    op_push, op_scale, signed_gain, FaceMetrics, LM_NOSE_ALAR_L, LM_NOSE_ALAR_R, LM_NOSE_BRIDGE_LOWER,
     LM_NOSE_BRIDGE_UPPER, LM_NOSE_ROOT, LM_NOSE_TIP,
 };
 use crate::warp::{
@@ -24,23 +24,25 @@ pub(super) fn collect_nose_size_ops(
     let ex = frame.ex;
     let protect = PROTECT_EYES | PROTECT_MOUTH | PROTECT_SEM_TEETH;
 
+    // 1001 degrees multiply inward projection vectors; Mode B scale is outward.
+    let z = -nose_t * 0.109999999;
     ops.push(op_scale(
         frame.nose_center,
         0.92 * frame.nose_w,
         (0.62 * frame.nose_h).min(1.15 * m.nose_lip_gap),
-        nose_t * 0.11 * frame.yaw_mid,
+        -z * frame.yaw_mid,
         protect,
     ));
     ops.push(op_scale(
         lm[LM_NOSE_BRIDGE_LOWER],
         0.65 * frame.nose_w,
         0.50 * frame.nose_h,
-        nose_t * 0.045 * frame.yaw_mid,
+        -z * 0.800001025 * frame.yaw_mid,
         PROTECT_EYES | PROTECT_MOUTH | PROTECT_SEM_EYES,
     ));
 
-    let alar_shift_l = -nose_t * 0.075 * frame.nose_w * frame.yaw_l;
-    let alar_shift_r = -nose_t * 0.075 * frame.nose_w * frame.yaw_r;
+    let alar_shift_l = z * 0.5 * frame.nose_w * frame.yaw_l;
+    let alar_shift_r = z * 0.5 * frame.nose_w * frame.yaw_r;
     ops.push(op_push(
         lm[LM_NOSE_ALAR_L],
         0.65 * frame.nose_w,
@@ -75,18 +77,19 @@ pub(super) fn collect_nose_extended_ops(
             lm[LM_NOSE_TIP],
             0.80 * frame.nose_w,
             (0.72 * frame.nose_h).min(0.78 * m.nose_lip_gap),
-            mul(ey, nl_t * 0.055 * frame.nose_h * frame.yaw_mid),
+            mul(ey, -signed_gain(nl_t, 0.059999999, 0.079999998) * frame.nose_h * frame.yaw_mid),
             protect,
         ));
     }
 
     let nt_t = (p.nose_tip / 100.0).clamp(-1.0, 1.0);
     if nt_t.abs() > 1e-4 {
+        let tip = -nt_t * 0.300000995;
         ops.push(op_scale(
             lm[LM_NOSE_TIP],
             0.60 * frame.nose_w,
             (0.52 * frame.nose_w).min(0.85 * m.nose_lip_gap),
-            nt_t * 0.16 * frame.yaw_mid,
+            -tip * frame.yaw_mid,
             protect,
         ));
     }
@@ -97,12 +100,13 @@ pub(super) fn collect_nose_extended_ops(
             (lm[LM_NOSE_ALAR_L], -1.0f32, frame.yaw_l),
             (lm[LM_NOSE_ALAR_R], 1.0f32, frame.yaw_r),
         ] {
-            let sh = nw_t * 0.078 * frame.nose_w * yaw;
+            let wing = -nw_t * 0.079999998 * 0.800001025;
+            let sh = wing * (0.5 * frame.nose_w) * yaw;
             ops.push(op_push(
                 pt,
                 0.60 * frame.nose_w,
                 0.48 * frame.nose_w,
-                mul(ex, sx * sh),
+                mul(ex, -sx * sh),
                 protect,
             ));
         }
@@ -114,12 +118,12 @@ pub(super) fn collect_nose_extended_ops(
         let half_b = 0.28 * frame.nose_w;
         for (sx, yaw) in [(-1.0f32, frame.yaw_l), (1.0f32, frame.yaw_r)] {
             let pt = add2(bridge_mid, mul(ex, sx * half_b));
-            let sh = nb_t * 0.080 * frame.nose_w * yaw;
+            let sh = -nb_t * 0.100000098 * half_b * yaw;
             ops.push(op_push(
                 pt,
                 0.44 * frame.nose_w,
                 0.52 * frame.nose_h,
-                mul(ex, sx * sh),
+                mul(ex, -sx * sh),
                 PROTECT_EYES | PROTECT_MOUTH | PROTECT_SEM_EYES,
             ));
         }
@@ -160,7 +164,7 @@ pub(super) fn collect_nose_shift_ops(
     let lm = &m.face.landmarks;
     let frame = m.frame;
     // 3-station nasal column translates radix-to-tip cohesively without bending or lip leak.
-    let base_dx = nsh_t * 0.048 * frame.iod * frame.yaw_mid;
+    let base_dx = nsh_t * 0.180000007 * frame.nose_w * frame.yaw_mid;
     let bridge_rx =
         (0.62 * m.gap_radix_l.min(m.gap_radix_r)).clamp(0.28 * frame.nose_w, 0.50 * frame.nose_w);
     let stations = [

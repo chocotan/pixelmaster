@@ -17,6 +17,15 @@ pub const NATIVE_OP_SCALE: f32 = 1.0;
 pub const NATIVE_OP_PUSH: f32 = 2.0;
 pub const NATIVE_OP_ROTATE: f32 = 3.0;
 pub const NATIVE_OP_ANISO_SCALE: f32 = 4.0;
+/// CPU eye falloff: radius encodes |degree|, each axis carries its signed factor.
+const NATIVE_OP_EYE: f32 = 5.0;
+
+#[inline]
+fn eye_scale_delta(r: f32, factor: f32) -> f32 {
+    let k = 1.0 - (1.0 - r) * factor.signum() * (0.5 * factor).powi(2);
+    k * k - 1.0
+}
+
 
 pub const PROTECT_NONE: u32 = 0;
 pub const PROTECT_EYES: u32 = 1 << 0;
@@ -254,7 +263,7 @@ impl LiquifyParams {
 
     /// True when any jawline/contour deformation is active.
     pub fn contour_active(&self) -> bool {
-        self.face_small != 0.0 || [
+        self.face_small != 0.0 || self.mouth_m > 0.0 || [
             self.face_slim,
             self.face_slim_left,
             self.face_slim_right,
@@ -291,7 +300,6 @@ impl LiquifyParams {
             self.philtrum,
             self.mid_face,
             self.lower_face,
-            self.mouth_m,
             self.forehead_width,
             self.hairline,
             self.hair_crown,
@@ -306,6 +314,12 @@ impl LiquifyParams {
 
     /// True when any radial or local inner-feature warp uses Mode B analytic ops.
     pub fn organ_active(&self) -> bool {
+        // Negative M is a local upper-lip push. Preserve fractional pupil inputs near neutral.
+        if self.mouth_m < 0.0 || self.pupil_size != 0.0
+            || self.pupil_size_left != 0.0 || self.pupil_size_right != 0.0
+        {
+            return true;
+        }
         [
             self.eye_size,
             self.eye_dist,
@@ -315,7 +329,6 @@ impl LiquifyParams {
             self.eye_corner_in,
             self.eye_corner_out,
             self.eye_lid_down,
-            self.pupil_size,
             self.eye_pos,
             self.nose_size,
             self.nose_len,
@@ -343,8 +356,6 @@ impl LiquifyParams {
             self.forehead_height,
             self.eye_size_left,
             self.eye_size_right,
-            self.pupil_size_left,
-            self.pupil_size_right,
             self.eye_height_left,
             self.eye_height_right,
             self.eye_width_left,

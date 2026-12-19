@@ -1,7 +1,7 @@
 //! Mouth, lips, smile, and 3D smile Mode B warp op builders.
 
 use super::encode::{
-    op_push, op_rotate, op_scale, FaceMetrics, LM_MOUTH_CORNER_L, LM_MOUTH_CORNER_R,
+    feature_rotate, op_push, op_scale, signed_gain, FaceMetrics, LM_MOUTH_CORNER_L, LM_MOUTH_CORNER_R,
     LM_MOUTH_LOWER_CENTER,
 };
 use crate::warp::{
@@ -27,7 +27,7 @@ pub(super) fn collect_mouth_basic_ops(
             frame.mouth_center,
             1.85 * hw_m,
             (2.60 * hh_m).max(0.95 * hw_m),
-            m_size_t * 0.19 * frame.yaw_mid,
+            signed_gain(m_size_t, 1.0, 0.600000978) * 0.09 * frame.yaw_mid,
             protect_m,
         ));
     }
@@ -35,8 +35,10 @@ pub(super) fn collect_mouth_basic_ops(
     let m_width_t = (p.mouth_width / 100.0).clamp(-1.0, 1.0);
     if m_width_t.abs() > 1e-4 {
         let ex = frame.ex;
-        let shift_l = m_width_t * 0.17 * hw_m * frame.yaw_l;
-        let shift_r = m_width_t * 0.17 * hw_m * frame.yaw_r;
+        // The corner push uses the lip pair weight; support rings require 1003.
+        let d = m_width_t * 0.400000989;
+        let shift_l = d * 0.5 * hw_m * frame.yaw_l;
+        let shift_r = d * 0.5 * hw_m * frame.yaw_r;
         let rx_m = 0.85 * hw_m;
         let ry_m = (1.60 * hh_m).max(0.62 * hw_m);
         ops.push(op_push(
@@ -71,12 +73,12 @@ pub(super) fn collect_mouth_extended_ops(
 
     let mp_t = (p.mouth_pos / 100.0).clamp(-1.0, 1.0);
     if mp_t.abs() > 1e-4 {
-        // 3-station horizontal chain translates lips + teeth cohesively without frown bowing.
-        let base_dy = -mp_t * 0.032 * frame.fh * frame.yaw_mid;
+        // The nose-to-upper-lip clearance approximates |a₀|; a₀ points up.
+        let base_dy = -mp_t * 0.150000095 * m.nose_lip_gap * frame.yaw_mid;
         for (pt, w) in [
-            (lm[LM_MOUTH_CORNER_L], 0.85 * frame.yaw_l),
-            (frame.mouth_center, 1.0),
-            (lm[LM_MOUTH_CORNER_R], 0.85 * frame.yaw_r),
+            (lm[LM_MOUTH_CORNER_L], 0.5 * frame.yaw_l),
+            (frame.mouth_center, 0.8),
+            (lm[LM_MOUTH_CORNER_R], 0.5 * frame.yaw_r),
         ] {
             ops.push(op_push(
                 pt,
@@ -94,7 +96,7 @@ pub(super) fn collect_mouth_extended_ops(
             m.upper_lip_center,
             1.05 * hw_m,
             (1.55 * hh_m).max(0.45 * hw_m),
-            mul(ey, -ul_t * 0.34 * hh_m * frame.yaw_mid),
+            mul(ey, -signed_gain(ul_t, 0.28, 0.12) * hh_m * frame.yaw_mid),
             PROTECT_EYES | PROTECT_NOSE | PROTECT_SEM_TEETH,
         ));
     }
@@ -105,7 +107,7 @@ pub(super) fn collect_mouth_extended_ops(
             lm[LM_MOUTH_LOWER_CENTER],
             1.05 * hw_m,
             (2.10 * hh_m).max(0.55 * hw_m),
-            mul(ey, ll_t * 0.38 * hh_m * frame.yaw_mid),
+            mul(ey, signed_gain(ll_t, 0.26, 0.18) * hh_m * frame.yaw_mid),
             PROTECT_EYES | PROTECT_NOSE | PROTECT_SEM_TEETH | PROTECT_SEM_HEAD,
         ));
     }
@@ -142,8 +144,29 @@ pub(super) fn collect_mouth_extended_ops(
     }
 }
 
+/// F40: approximate (Q99 − Q79)/6 with the local upper-lip thickness.
+/// The center and two shoulders move oppositely, independent of the positive UV field.
+pub(super) fn collect_negative_m_ops(m: &FaceMetrics<'_>, p: &LiquifyParams, ops: &mut Vec<WarpOp>) {
+    let weight = (-p.mouth_m / 100.0).clamp(0.0, 1.0) * 1.5;
+    if weight == 0.0 {
+        return;
+    }
+    let frame = m.frame;
+    let hw = frame.mouth_half_w;
+    let hh = frame.mouth_half_h;
+    let delta = mul(frame.ey, weight * hh / 6.0);
+    for (offset, gain) in [(0.0, -frame.yaw_mid), (-0.36, frame.yaw_l), (0.36, frame.yaw_r)] {
+        ops.push(op_push(
+            add2(m.upper_lip_center, mul(frame.ex, offset * hw)),
+            0.36 * hw,
+            hh,
+            mul(delta, gain),
+            PROTECT_EYES | PROTECT_NOSE | PROTECT_SEM_TEETH | PROTECT_SEM_HEAD,
+        ));
+    }
+}
+
 /// Section 15c: Horizontal `mouth_shift` and rotational `mouth_tilt`.
-/// (`mouth_m`, `philtrum`, `mid_face`, `lower_face`, `short_face` run via `uv_mesh.rs`.)
 pub(super) fn collect_mouth_shift_tilt_ops(
     m: &FaceMetrics<'_>,
     p: &LiquifyParams,
@@ -157,11 +180,11 @@ pub(super) fn collect_mouth_shift_tilt_ops(
 
     let msh_t = (p.mouth_shift / 100.0).clamp(-1.0, 1.0);
     if msh_t.abs() > 1e-4 {
-        let base_dx = msh_t * 0.052 * frame.iod * frame.yaw_mid;
+        let base_dx = msh_t * 0.150000095 * m.nose_lip_gap * frame.yaw_mid;
         for (pt, w) in [
-            (lm[LM_MOUTH_CORNER_L], 0.85 * frame.yaw_l),
-            (frame.mouth_center, 1.0),
-            (lm[LM_MOUTH_CORNER_R], 0.85 * frame.yaw_r),
+            (lm[LM_MOUTH_CORNER_L], 1.2 * frame.yaw_l),
+            (frame.mouth_center, 1.2),
+            (lm[LM_MOUTH_CORNER_R], 1.2 * frame.yaw_r),
         ] {
             ops.push(op_push(
                 pt,
@@ -175,11 +198,11 @@ pub(super) fn collect_mouth_shift_tilt_ops(
 
     let mti_t = (p.mouth_tilt / 100.0).clamp(-1.0, 1.0);
     if mti_t.abs() > 1e-4 {
-        ops.push(op_rotate(
+        ops.push(feature_rotate(
             frame.mouth_center,
             1.80 * hw_m,
             (2.40 * hh_m).max(0.95 * hw_m),
-            mti_t * 0.11 * frame.yaw_mid,
+            -mti_t * 0.192499995 * frame.yaw_mid,
             protect_m,
         ));
     }

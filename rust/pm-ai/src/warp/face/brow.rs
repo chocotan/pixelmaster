@@ -1,7 +1,7 @@
 //! Eyebrow and upper-face (forehead) Mode B warp op builders.
 
 use super::encode::{
-    lr_signed, op_aniso_scale, op_push, op_rotate, FaceMetrics, LM194_FOREHEAD_LEFT,
+    feature_rotate, lr_signed, op_aniso_scale, op_push, signed_gain, FaceMetrics, LM194_FOREHEAD_LEFT,
     LM194_FOREHEAD_RIGHT, LM194_FOREHEAD_TOP, LM_CONTOUR_L_TEMPLE, LM_CONTOUR_R_TEMPLE,
     LM_L_BROW_HEAD, LM_L_BROW_PEAK, LM_L_BROW_TAIL, LM_R_BROW_HEAD, LM_R_BROW_PEAK, LM_R_BROW_TAIL,
 };
@@ -28,16 +28,16 @@ pub(super) fn collect_brow_core_ops(
 
     let (bh_l, bh_r) = lr_signed(p.brow_height, p.brow_height_left, p.brow_height_right);
     if bh_l.abs() > 1e-4 || bh_r.abs() > 1e-4 {
-        for (bh_t, stations, yaw) in [
+        for (bh_t, stations, gap, yaw) in [
             (
                 bh_l,
                 [(lm[LM_L_BROW_HEAD], 0.85f32), (m.l_brow_mid, 1.0), (lm[LM_L_BROW_TAIL], 0.90)],
-                yaw_l,
+                m.l_brow_gap, yaw_l,
             ),
             (
                 bh_r,
                 [(lm[LM_R_BROW_HEAD], 0.85f32), (m.r_brow_mid, 1.0), (lm[LM_R_BROW_TAIL], 0.90)],
-                yaw_r,
+                m.r_brow_gap, yaw_r,
             ),
         ] {
             if bh_t.abs() <= 1e-4 {
@@ -48,7 +48,7 @@ pub(super) fn collect_brow_core_ops(
                     pt,
                     0.28 * iod,
                     0.32 * iod,
-                    mul(ey, -bh_t * 0.052 * iod * yaw * w),
+                    mul(ey, -bh_t * 0.5 * gap * yaw * w),
                     PROTECT_BROW,
                 ));
             }
@@ -75,7 +75,7 @@ pub(super) fn collect_brow_core_ops(
                 0.30 * iod,
                 0.19 * iod,
                 0.0,
-                bth_t * 0.42 * yaw,
+                bth_t * 0.400000989 * yaw,
                 PROTECT_BROW,
             ));
         }
@@ -92,7 +92,8 @@ pub(super) fn collect_brow_core_ops(
             if bl_t.abs() <= 1e-4 {
                 continue;
             }
-            let sh = (bl_t * 0.045 * iod * yaw).clamp(-0.38 * glab_half, 0.38 * glab_half);
+            let d = signed_gain(bl_t, 1.0, 1.100000024);
+            let sh = (d * 0.045 * iod * yaw).clamp(-0.38 * glab_half, 0.38 * glab_half);
             ops.push(op_push(pt, 0.24 * iod, 0.14 * iod, mul(ex, sx * sh), PROTECT_BROW));
         }
     }
@@ -102,13 +103,13 @@ pub(super) fn collect_brow_core_ops(
         let l_pivot = add2(mul(lm[LM_L_BROW_HEAD], 0.65), mul(m.l_brow_mid, 0.35));
         let r_pivot = add2(mul(lm[LM_R_BROW_HEAD], 0.65), mul(m.r_brow_mid, 0.35));
         for (bti_t, pivot, theta) in [
-            (bti_l, l_pivot, bti_l * 0.11 * yaw_l),
-            (bti_r, r_pivot, -bti_r * 0.11 * yaw_r),
+            (bti_l, l_pivot, -bti_l * 0.080000103 * yaw_l),
+            (bti_r, r_pivot, bti_r * 0.080000103 * yaw_r),
         ] {
             if bti_t.abs() <= 1e-4 {
                 continue;
             }
-            ops.push(op_rotate(pivot, 0.46 * iod, 0.24 * iod, theta, PROTECT_BROW));
+            ops.push(feature_rotate(pivot, 0.46 * iod, 0.24 * iod, theta, PROTECT_BROW));
         }
     }
 
@@ -122,9 +123,9 @@ pub(super) fn collect_brow_core_ops(
         let r_margin = dot(sub(lm[LM_CONTOUR_R_TEMPLE], lm[LM_R_BROW_TAIL]), ex)
             .abs()
             .max(0.06 * iod);
-        for (bta_t, tail, prev, margin, fallback_sx, yaw) in [
-            (bta_l, lm[LM_L_BROW_TAIL], lm[LM_L_BROW_PEAK], l_margin, -1.0f32, yaw_l),
-            (bta_r, lm[LM_R_BROW_TAIL], lm[LM_R_BROW_PEAK], r_margin, 1.0f32, yaw_r),
+        for (bta_t, head, tail, prev, margin, fallback_sx, yaw) in [
+            (bta_l, lm[LM_L_BROW_HEAD], lm[LM_L_BROW_TAIL], lm[LM_L_BROW_PEAK], l_margin, -1.0f32, yaw_l),
+            (bta_r, lm[LM_R_BROW_HEAD], lm[LM_R_BROW_TAIL], lm[LM_R_BROW_PEAK], r_margin, 1.0f32, yaw_r),
         ] {
             if bta_t.abs() <= 1e-4 {
                 continue;
@@ -136,8 +137,11 @@ pub(super) fn collect_brow_core_ops(
             } else {
                 mul(ex, fallback_sx)
             };
-            let max_step = (0.55 * margin).min(0.042 * iod);
-            let sh = (bta_t * 0.042 * iod * yaw).clamp(-max_step, max_step);
+            // Approximate the 1018 clearance with the available 106-point temple margin.
+            let length = len(sub(tail, head));
+            let gate = if length > 0.001 { ((margin / length - 0.15) / 0.35).clamp(0.0, 1.0) } else { 1.0 };
+            let max_step = 0.55 * margin;
+            let sh = (signed_gain(bta_t, 1.6, 1.8) * gate * 0.042 * iod * yaw).clamp(-max_step, max_step);
             ops.push(op_push(tail, 0.22 * iod, 0.16 * iod, mul(tdir, sh), PROTECT_BROW));
         }
     }
@@ -155,6 +159,7 @@ pub(super) fn collect_brow_extended_ops(
 
     let bd_t = (p.brow_dist / 100.0).clamp(-1.0, 1.0);
     if bd_t.abs() > 1e-4 {
+        let gap = m.gap_radix_l.min(m.gap_radix_r);
         for (stations, sx, yaw) in [
             (
                 [(lm[LM_L_BROW_HEAD], 1.0f32), (m.l_brow_mid, 0.92), (lm[LM_L_BROW_TAIL], 0.78)],
@@ -172,7 +177,7 @@ pub(super) fn collect_brow_extended_ops(
                     pt,
                     0.26 * iod,
                     0.18 * iod,
-                    mul(frame.ex, sx * bd_t * 0.052 * iod * yaw * w),
+                    mul(frame.ex, bd_t * 0.350000113 * sx * gap * yaw * w),
                     PROTECT_BROW,
                 ));
             }
@@ -192,7 +197,7 @@ pub(super) fn collect_brow_extended_ops(
                 pt,
                 0.38 * iod,
                 0.22 * iod,
-                mul(frame.ey, -bsh_t * 0.045 * iod * yaw),
+                mul(frame.ey, -signed_gain(bsh_t, 0.650009990, 1.100000978) * 0.045 * iod * yaw),
                 PROTECT_BROW,
             ));
         }
