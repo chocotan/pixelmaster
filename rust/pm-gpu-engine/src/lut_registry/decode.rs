@@ -1,9 +1,8 @@
-//! Legacy atlas decoding. No color transfer or new byte quantization is introduced.
+//! RGB atlas decoding. No color transfer or new byte quantization is introduced.
 use super::{CurveId, LutId};
 use anyhow::{bail, ensure, Result};
 
-/// Validate against the embedded migration snapshot, not just the asset's length.
-/// SHA-256 identities of these snapshots are independently checked by the migration script.
+/// Validate against the embedded catalog entry, not just the asset's length.
 pub fn validate_source(expected: &[u8], bytes: &[u8]) -> Result<()> {
     ensure!(
         bytes.len() == expected.len(),
@@ -11,7 +10,7 @@ pub fn validate_source(expected: &[u8], bytes: &[u8]) -> Result<()> {
     );
     ensure!(
         bytes == expected,
-        "LUT asset differs from pinned migration snapshot"
+        "LUT asset differs from embedded catalog entry"
     );
     Ok(())
 }
@@ -101,7 +100,10 @@ pub enum ContourChannel {
     RightEyeStereoAlpha = 7,
 }
 
-pub const CONTOUR_SOURCE: &[u8] = include_bytes!("../../assets/luts/portrait-contour-maps.bin");
+pub const CONTOUR_SOURCE: &[u8] = {
+    let masks: &[u8; 128 * 128 * 8] = include_bytes!("../../assets/luts/portrait-contour-maps.bin");
+    masks
+};
 
 pub struct ContourAtlas {
     bytes: Vec<u8>,

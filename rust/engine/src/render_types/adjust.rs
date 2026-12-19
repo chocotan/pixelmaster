@@ -376,12 +376,12 @@ pub struct AdjustParams {
     pub body_moisturize: f32,        // 0..100 水润磨皮（身体）
     pub stereo_highlight: f32,       // 0..100 高光立体
     pub stereo_shadow: f32,          // 0..100 阴影立体
-    pub brow_enhance: f32,           // 0..100 眉毛增强
-    pub eye_makeup_enhance: f32,     // 0..100 眼妆增强
+    pub brow_enhance: f32,           // -100..100 眉毛增强
+    pub eye_makeup_enhance: f32,     // -100..100 眼妆增强
     pub eye_makeup_sat: f32,         // -100..100 眼妆-饱和度
     pub eye_makeup_luma: f32,        // -100..100 眼妆-明度
     pub eye_makeup_stereo: f32,      // 0..100 眼妆-立体
-    pub lip_enhance: f32,            // 0..100 唇妆增强
+    pub lip_enhance: f32,            // -100..100 唇妆增强
     pub lip_sat: f32,                // -100..100 唇妆-饱和度
     pub lip_luma: f32,               // -100..100 唇妆-明度
     pub lip_stereo: f32,             // 0..100 唇妆-立体

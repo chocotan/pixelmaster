@@ -137,13 +137,13 @@ pub(super) const MAKEUP_SECTION: Section = Section {
             &[
                 control!(stereo_highlight, "高光立体", []),
                 control!(stereo_shadow, "阴影立体", []),
-                control!(brow_enhance, "眉毛增强", []),
-                control!(eye_makeup_enhance, "眼妆增强", [], children: &[
+                control!(brow_enhance, "眉毛增强", [], min: -100.),
+                control!(eye_makeup_enhance, "眼妆增强", [], min: -100., children: &[
                     control!(eye_makeup_sat, "饱和度", [], min: -100.),
                     control!(eye_makeup_luma, "明度", [], min: -100.),
                     control!(eye_makeup_stereo, "立体", []),
                 ]),
-                control!(lip_enhance, "唇妆增强", [], children: &[
+                control!(lip_enhance, "唇妆增强", [], min: -100., children: &[
                     control!(lip_sat, "饱和度", [], min: -100.),
                     control!(lip_luma, "明度", [], min: -100.),
                     control!(lip_stereo, "立体", []),

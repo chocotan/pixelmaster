@@ -79,10 +79,16 @@ fn lut_plane(rgb:vec3f,table:u32,slice:i32)->vec3f {
     return lerp_rgb(lerp_rgb(lut_texel(table,b),lut_texel(table,b+vec2i(1,0)),f.x),lerp_rgb(lut_texel(table,b+vec2i(0,1)),lut_texel(table,b+1),f.x),f.y);
 }
 fn sample_lut(rgb:vec3f,table:u32)->vec3f {
-    // Native silkworm can exceed 1 before cosmetics. Preserve its atlas tile
-    // crossing and global clamp; clamping RGB to a cube changes those colors.
+    // Manual bilinear texel coordinates already account for the half-texel center.
     let z=rgb.b*63.;return lerp_rgb(lut_plane(rgb,table,i32(floor(z))),lut_plane(rgb,table,i32(ceil(z))),z-floor(z));
 }
+fn makeup_lut(b:vec3f,table:u32,degree:f32,mask1:f32,mask2:f32)->vec3f {
+    let coverage=mask1*mask2;
+    if coverage==0. || degree==0. {return b;}
+    let d=sample_lut(b,table);
+    return mix(b,clamp(b+(d-b)*degree,vec3f(0.),vec3f(1.)),coverage);
+}
+// Retain the independent teeth pass threshold.
 fn apply_lut(rgb:vec3f,table:u32,coverage:f32,degree:f32)->vec3f {
     let alpha=coverage*degree;if alpha<=0.001 {return rgb;}return lerp_rgb(rgb,sample_lut(rgb,table),alpha);
 }
@@ -90,9 +96,12 @@ fn curve(v:vec3f,ch:u32)->vec3f {
     let pos=clamp(v*256.-0.5,vec3f(0.),vec3f(255.));let b=vec3i(floor(pos));var out=vec3f(0.);
     for(var i=0u;i<3u;i++) {let a=textureLoad(curves,vec2i(b[i],0),0)[ch];let c=textureLoad(curves,vec2i(min(b[i]+1,255),0),0)[ch];out[i]=a+(c-a)*(pos[i]-floor(pos[i]));}return out;
 }
-fn softlight(base:vec3f,s:f32)->vec3f {
-    let b=clamp(base,vec3f(0.),vec3f(1.));let blend=clamp(s,0.,1.);
-    return clamp(select(sqrt(b)*(2.*blend-1.)+2.*b*(1.-blend),2.*b*blend+b*b*(1.-2.*blend),blend<0.5),vec3f(0.),vec3f(1.));
+fn softlight(b:vec3f,s:vec3f,m:f32)->vec3f {
+    if m<=0.01 || all(s==vec3f(0.5)) {return b;}
+    let low=2.*b*s+b*b*(1.-2.*s);
+    let high=sqrt(b)*(2.*s-1.)+2.*b*(1.-s);
+    let blended=select(high,low,s<vec3f(0.5));
+    return select(mix(b,blended,m),b,s==vec3f(0.5));
 }
 fn byte_color(v:vec3f)->vec3f {return round(clamp(v,vec3f(0.),vec3f(1.))*255.);}
 

@@ -7,69 +7,76 @@ fn atlas(uv:vec2f,ch:u32,exterior:f32)->f32 {
 }
 fn pose_at(uv:vec2f,id:u32)->vec2f {return vec2f(dot(p.pose[id*2u].xyz,vec3f(uv,1.)),dot(p.pose[id*2u+1u].xyz,vec3f(uv,1.)));}
 fn face_contour(rgb:vec3f,uv:vec2f)->vec3f {
-    if p.face.z<=0.001 && p.face.w<=0.001 {return rgb;}
+    if p.face.z==0. && p.face.w==0. {return rgb;}
     let sel_skin=min(semantic(uv,PM_SEM_FACE_SKIN),mask(uv,PM_FACE_MASK_SKIN_AND_NECK,false));
     let skin=clamp(sel_skin*(1.-mask(uv,PM_FACE_MASK_PROTECTION,false)),0.,1.);
-    if skin<=0.001 {return rgb;}
+    if skin==0. {return rgb;}
     var hl=0.;var sd=0.;var weights=0.;
     for(var i=0u;i<PM_PERSON_SLOTS;i++) {
         if !slot_enabled(i) || p.pose[2u*i].w<=0.5 {continue;}
         let xy=pose_at(uv,i);let coord=(xy-vec2f(95.,40.))/vec2f(901.,1081.);
         let w=max(mask(uv,i*PM_SEMANTICS_PER_SLOT+PM_SEM_FACE_SKIN,true),mask(uv,i*PM_SEMANTICS_PER_SLOT+PM_SEM_ALL_FACE,true));
-        hl+=w*atlas(coord,0u,0.5);sd+=w*atlas(coord,1u,0.5);weights+=w;
+        hl+=w*atlas(coord,0u,0.);sd+=w*atlas(coord,1u,0.);weights+=w;
     }
-    let highlight=clamp(select(0.5,hl/max(weights,1e-4),weights>1e-4)-(128./255.-0.5),0.,1.);
-    let shadow=clamp(select(0.5,sd/max(weights,1e-4),weights>1e-4)-(128./255.-0.5),0.,1.);
-    var result=rgb;let a=skin*p.face.z;let b=skin*p.face.w;
-    if p.face.z>0.001 && a>0.001 {result=lerp_rgb(result,softlight(result,highlight),a);}
-    if p.face.w>0.001 && b>0.001 {result=lerp_rgb(result,softlight(result,shadow),b);}return result;
+    if weights==0. {return rgb;}
+    let shaded=softlight(rgb,vec3f(0.),(sd/weights)*p.face.w*skin);
+    return softlight(shaded,vec3f(1.),(hl/weights)*p.face.z*skin);
 }
-fn eyelids(rgb:vec3f,uv:vec2f)->vec3f {
-    var result=rgb;
-    if p.eye.x>0.001 {
-        let selected=mask(uv,PM_FACE_MASK_PROTECTION,false);
-        result=apply_lut(rgb,brow,semantic(uv,PM_SEM_BROWS)*selected,p.eye.x);
-    }
-    let stereo=bitcast<f32>(p.flags.x)/100.;let enabled=p.eye.y>0.001 || abs(p.eye.z)>0.001 || abs(p.eye.w)>0.001 || stereo>0.001;
-    if !enabled {return result;}
+fn enhance(rgb:vec3f,uv:vec2f)->vec3f {
+    let stereo=bitcast<f32>(p.flags.x)/100.;
+    let eye_active=any(p.eye.yzw!=vec3f(0.)) || stereo>0.;
+    let lip_active=any(p.lip!=vec4f(0.));
+    if !eye_active && !lip_active && p.eye.x==0. {return rgb;}
     let selected=mask(uv,PM_FACE_MASK_PROTECTION,false);
-    let selected_person=clamp(mask(uv,PM_FACE_MASK_SKIN_AND_NECK,false)+selected,0.,1.);
-    if selected_person<=0.001 {return result;}
-    var any_pose=false;var warped=0.;var best_a=0.;var best_v=0.5;
-    for(var i=0u;i<PM_PERSON_SLOTS;i++) {
-        if !slot_enabled(i) || p.pose[2u*i].w<=0.5 {continue;}any_pose=true;
-        let xy=pose_at(uv,i);let left=(xy-vec2f(200.,400.))/300.;let right=(xy-vec2f(500.,400.))/300.;
-        warped=max(warped,max(atlas(left,2u,0.),atlas(right,3u,0.)));
-        if stereo>0.001 {let al=atlas(left,5u,0.);let ar=atlas(right,7u,0.);let a=max(al,ar);
-            if a>best_a {best_v=select(atlas(right,6u,0.5),atlas(left,4u,0.5),al>=ar);}best_a=max(best_a,a);}
+    var lid=0.;var eye_mask=0.;var best_a=0.;var best_v=0.5;
+    if eye_active {
+        let person=clamp(mask(uv,PM_FACE_MASK_SKIN_AND_NECK,false)+selected,0.,1.);
+        let silhouette=min(semantic(uv,PM_SEM_FACE_SKIN)+semantic(uv,PM_SEM_BROWS)+semantic(uv,PM_SEM_EYES),person);
+        let visible=1.-max(semantic(uv,PM_SEM_EYE_WHITE),semantic(uv,PM_SEM_IRIS));
+        eye_mask=silhouette*visible;
+        var has_pose=false;
+        for(var i=0u;i<PM_PERSON_SLOTS;i++) {
+            if !slot_enabled(i) || p.pose[2u*i].w<=0.5 {continue;}
+            has_pose=true;
+            let xy=pose_at(uv,i);
+            let left=(xy-vec2f(200.,400.))/300.;let right=(xy-vec2f(500.,400.))/300.;
+            lid=max(lid,max(atlas(left,2u,0.),atlas(right,3u,0.)));
+            if stereo>0. {
+                let al=atlas(left,5u,0.);let ar=atlas(right,7u,0.);
+                if max(al,ar)>best_a {
+                    best_a=max(al,ar);
+                    best_v=select(atlas(right,6u,0.5),atlas(left,4u,0.5),al>=ar);
+                }
+            }
+        }
+        if !has_pose {
+            let delta=1./vec2f(p.semantic_mask.xy);
+            let sides=max(semantic(uv+vec2f(-3.5,-2.5)*delta,PM_SEM_EYES),semantic(uv+vec2f(3.5,-2.5)*delta,PM_SEM_EYES));
+            let vertical=max(semantic(uv+vec2f(0.,-5.)*delta,PM_SEM_EYES),semantic(uv+vec2f(0.,3.)*delta,PM_SEM_EYES));
+            lid=max(semantic(uv,PM_SEM_EYES)*selected,min(max(sides,vertical)*0.85,person));
+            eye_mask=visible;
+        }
     }
-    let size=vec2f(p.semantic_mask.xy);let delta=vec2f(1.)/size;
-    let dil=max(max(semantic(uv+vec2f(-3.5,-2.5)*delta,PM_SEM_EYES),semantic(uv+vec2f(3.5,-2.5)*delta,PM_SEM_EYES)),max(semantic(uv+vec2f(0.,-5.)*delta,PM_SEM_EYES),semantic(uv+vec2f(0.,3.)*delta,PM_SEM_EYES)));
-    let silhouette=clamp(min(semantic(uv,PM_SEM_FACE_SKIN)+semantic(uv,PM_SEM_BROWS)+semantic(uv,PM_SEM_EYES),selected_person),0.,1.);
-    let eyeball=clamp(max(semantic(uv,PM_SEM_EYE_WHITE),semantic(uv,PM_SEM_IRIS)),0.,1.);
-    let raw=select(max(semantic(uv,PM_SEM_EYES)*selected,min(dil*0.85,selected_person)),warped*silhouette,any_pose);
-    let coverage=clamp(raw*(1.-eyeball),0.,1.);
-    result=apply_lut(result,eye_enhance,coverage,p.eye.y);
-    result=apply_lut(result,eye_sat,coverage,abs(p.eye.z));
-    result=apply_lut(result,eye_luma,coverage,abs(p.eye.w)*0.70);
-    let alpha=clamp(best_a*silhouette*(1.-eyeball)*stereo,0.,1.);
-    if stereo>0.001 && alpha>0.001 {result=lerp_rgb(result,softlight(result,best_v),alpha);}return clamp(clean(result),vec3f(0.),vec3f(1.));
-}
-fn lips(rgb:vec3f,uv:vec2f)->vec3f {
-    if p.lip.x<=0.001 && abs(p.lip.y)<=0.001 && abs(p.lip.z)<=0.001 && p.lip.w<=0.001 {return rgb;}
-    let delta=vec2f(1.2)/vec2f(p.semantic_mask.xy);
-    let dil=max(max(semantic(uv+vec2f(-delta.x,0.),PM_SEM_LIPS),semantic(uv+vec2f(delta.x,0.),PM_SEM_LIPS)),max(semantic(uv+vec2f(0.,-delta.y),PM_SEM_LIPS),semantic(uv+vec2f(0.,delta.y),PM_SEM_LIPS)));
-    let inner=clamp(max(semantic(uv,PM_SEM_TEETH),semantic(uv,PM_SEM_ORAL_CAVITY)),0.,1.);
-    let coverage=clamp(max(semantic(uv,PM_SEM_LIPS),dil*0.65)*(1.-inner)*mask(uv,PM_FACE_MASK_PROTECTION,false),0.,1.);
-    var result=apply_lut(rgb,lip_enhance,coverage,p.lip.x*0.65);
-    result=apply_lut(result,lip_sat,coverage,abs(p.lip.y)*0.80);
-    result=apply_lut(result,lip_luma,coverage,abs(p.lip.z)*0.80);
-    let y=dot(result,PM_REC601_LUMA);let stereo=clamp(p.lip.w+p.lip.x*0.30,0.,1.)*coverage;
-    if stereo>0.001 {
-        let h=clamp((y-0.42)/0.38,0.,1.);let gloss=h*h*(3.-2.*h)*stereo*0.14;
-        let depth=1.-clamp((0.40-y)/0.30,0.,1.)*stereo*0.18;
-        result=clamp(result*depth+vec3f(gloss,gloss*0.88,gloss*0.85),vec3f(0.),vec3f(1.));
-    }return result;
+    var lip=0.;var mouth=0.;
+    if lip_active {
+        // Use the semantic lip boundary until the warped 108v MouthMask is available.
+        lip=semantic(uv,PM_SEM_LIPS);
+        mouth=selected*(1.-max(semantic(uv,PM_SEM_TEETH),semantic(uv,PM_SEM_ORAL_CAVITY)));
+    }
+    // E0..19. Rust chose the signed atlas and gated lip LUT cells before binding.
+    var result=makeup_lut(rgb,eye_enhance,abs(p.eye.y)*0.70,lid,eye_mask);
+    result=makeup_lut(result,lip_enhance,abs(p.lip.x)*0.80,lip,mouth);
+    result=makeup_lut(result,eye_sat,abs(p.eye.z)*0.70,lid,eye_mask);
+    result=makeup_lut(result,eye_luma,abs(p.eye.w)*0.70,lid,eye_mask);
+    result=softlight(result,vec3f(best_v),best_a*stereo*eye_mask);
+    result=makeup_lut(result,lip_sat,abs(p.lip.y)*0.80,lip,mouth);
+    result=makeup_lut(result,lip_luma,abs(p.lip.z)*0.80,lip,mouth);
+    result=softlight(result,vec3f(0.),lip*(p.lip.w*0.80)*mouth);
+    if p.eye.x!=0. {
+        let opacity=select(1.,0.85,p.eye.x>0.);
+        result=makeup_lut(result,brow,abs(p.eye.x)*opacity,semantic(uv,PM_SEM_BROWS),selected);
+    }
+    return result;
 }
 @group(0) @binding(21) var checkpoint:texture_storage_2d<rgba32float,write>;
 fn before_eye_red(xy:vec2i,uv:vec2f)->vec3f {
@@ -104,6 +111,7 @@ fn main(@builtin(global_invocation_id) id:vec3u) {
     var lit = before_eye_red(xy,uv);
     if p.eye_hl.y>0u { lit = eyelight(vec4f(lit,original.a),xy,uv).rgb; }
     var rgb=clamp(clean(remove_red(lit,xy,uv)),vec3f(0.),vec3f(1.));
+    rgb=enhance(rgb,uv);
     if p.face.y>0.001 {
         let pouch=clamp(mask(uv,PM_FACE_MASK_UNDER_EYE_POUCH,false)*mask(uv,PM_FACE_MASK_SKIN_AND_NECK,false),0.,1.);
         if pouch>0. {
@@ -114,8 +122,8 @@ fn main(@builtin(global_invocation_id) id:vec3u) {
             rgb=normal;
         }
     }
-    rgb=lips(eyelids(face_contour(rgb,uv),uv),uv);
-    // Avoid a display round trip only when eye bright and all other makeup left the pixel unchanged.
-    if (p.eyes.x>0. || p.eye_hl.z>0u) && all(rgb==input_display(original.rgb)) {textureStore(output,xy,original);return;}
+    rgb=face_contour(rgb,uv);
+    // Preserve the original pixel exactly when no cell contributed.
+    if all(rgb==input_display(original.rgb)) {textureStore(output,xy,original);return;}
     textureStore(output,xy,vec4f(output_rgb(rgb,original.rgb),original.a));
 }

@@ -1,31 +1,21 @@
-//! Signed eye/lip LUT directions are chosen before borrowing any registry asset.
+//! Each shared signed control selects at most one atlas for the current bank.
 use super::MakeupParams;
 use crate::lut_registry::LutId;
+
+fn signed(value: f32, positive: LutId, negative: LutId) -> Option<LutId> {
+    (value != 0.).then_some(if value < 0. { negative } else { positive })
+}
+
 pub(super) fn luts(p: &MakeupParams) -> [Option<LutId>; 7] {
     use LutId::*;
+    let [master, saturation, luma] = p.lip_degrees();
     [
-        (p.brow_enhance > 0.1).then_some(EyebrowLut),
-        (p.eye_enhance > 0.1).then_some(EyeshadowLut),
-        (p.eye_saturation.abs() > 0.1).then_some(if p.eye_saturation < 0. {
-            EyeSatNeg
-        } else {
-            EyeSatPos
-        }),
-        (p.eye_luma.abs() > 0.1).then_some(if p.eye_luma < 0. {
-            EyeLumaNeg
-        } else {
-            EyeLumaPos
-        }),
-        (p.lip_enhance > 0.1).then_some(LipSatPos),
-        (p.lip_saturation.abs() > 0.1).then_some(if p.lip_saturation < 0. {
-            LipSatNeg
-        } else {
-            LipSatPos
-        }),
-        (p.lip_luma.abs() > 0.1).then_some(if p.lip_luma < 0. {
-            LipLumaNeg
-        } else {
-            LipLumaPos
-        }),
+        signed(p.brow_enhance, EyebrowLut, EyebrowDodge),
+        signed(p.eye_enhance, EyeshadowLut, EyeshadowDodge),
+        signed(p.eye_saturation, EyeSatPos, EyeSatNeg),
+        signed(p.eye_luma, EyeLumaPos, EyeLumaNeg),
+        signed(master, LipMaster, LipDodge),
+        signed(saturation, LipSatPos, LipSatNeg),
+        signed(luma, LipLumaPos, LipLumaNeg),
     ]
 }

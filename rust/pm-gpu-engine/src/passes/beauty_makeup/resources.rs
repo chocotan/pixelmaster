@@ -9,7 +9,7 @@ use anyhow::{ensure, Result};
 #[derive(Clone, Copy)]
 pub struct MakeupResources<'a> {
     pub curves: &'a wgpu::Texture,
-    /// 128x128 RGBA8Unorm, two layers = original eight interleaved atlas channels.
+    /// Two RGBA8Unorm layers: face alpha + eyelids, then eye stereo luma/alpha.
     pub contour: &'a wgpu::Texture,
     pub catchlight_raw: &'a wgpu::Texture,
     pub catchlight_horizontal: &'a wgpu::Texture,
@@ -194,15 +194,10 @@ impl MakeupResources<'_> {
             },
             self.curves.size(),
         );
-        ensure!(
-            CONTOUR_SOURCE.len() == 128 * 128 * 8,
-            "S6 contour source length"
-        );
-        let mut atlas = vec![0u8; CONTOUR_SOURCE.len()];
-        for layer in 0..2 {
-            for i in 0..128 * 128 {
-                atlas[(layer * 128 * 128 + i) * 4..(layer * 128 * 128 + i + 1) * 4]
-                    .copy_from_slice(&CONTOUR_SOURCE[i * 8 + layer * 4..i * 8 + layer * 4 + 4]);
+        let mut atlas = Vec::with_capacity(CONTOUR_SOURCE.len());
+        for offset in [0, 4] {
+            for pixel in CONTOUR_SOURCE.chunks_exact(8) {
+                atlas.extend_from_slice(&pixel[offset..offset + 4]);
             }
         }
         queue.write_texture(

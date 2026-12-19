@@ -62,7 +62,7 @@ impl MakeupParams {
             "S6 activeFace index outside person slot range"
         );
         for (i, v) in self.values().into_iter().enumerate() {
-            let min = if [13, 14, 17, 18].contains(&i) {
+            let min = if matches!(i, 11..=14 | 16..=18) {
                 -100.
             } else {
                 0.
@@ -89,9 +89,16 @@ impl MakeupParams {
         self.stereo_highlight > 0.1
             || self.stereo_shadow > 0.1
             || self.eye_stereo > 0.1
-            || self.eye_enhance > 0.1
-            || self.eye_saturation.abs() > 0.1
-            || self.eye_luma.abs() > 0.1
+            || self.eye_enhance != 0.
+            || self.eye_saturation != 0.
+            || self.eye_luma != 0.
+    }
+    // The lip LUT cell gate is on normalized degree, before opacity and masks.
+    pub(crate) fn lip_degrees(&self) -> [f32; 3] {
+        [self.lip_enhance, self.lip_saturation, self.lip_luma].map(|v| {
+            let degree = v / 100.;
+            if degree.abs() < 0.01 { 0. } else { degree }
+        })
     }
     // Include the per-mesh controls in the graph and tile key, independent of the uniform ABI.
     pub(crate) fn control_bytes(&self) -> Vec<u8> {
@@ -132,13 +139,8 @@ impl MakeupParams {
             self.eye_luma,
         ]
         .map(|v| v / 100.);
-        p.lip = [
-            self.lip_enhance,
-            self.lip_saturation,
-            self.lip_luma,
-            self.lip_stereo,
-        ]
-        .map(|v| v / 100.);
+        let [master, saturation, luma] = self.lip_degrees();
+        p.lip = [master, saturation, luma, self.lip_stereo / 100.];
         if self.eyelight.active() {
             p.eye_hl[2] = self.eyelight.preset;
             p.eye_hl[3] = u32::from(self.eyelight.mirror);
