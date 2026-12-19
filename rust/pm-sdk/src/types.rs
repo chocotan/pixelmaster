@@ -119,6 +119,9 @@ impl Recipe {
             1 | RECIPE_VERSION => {}
             version => bail!("unsupported recipe version {version}; supported: 1, {RECIPE_VERSION}"),
         }
+        if !crate::overlays::valid_hair_color(&self.params) {
+            bail!("hairColorCatalog must be 1 or 2, hairColorPreset an integer in 0..=13 and hairColorAmount in [0,100]");
+        }
         self.params.validate_skin_texture()?;
         self.params.eyelight_params()?;
         crate::retouch::validate_strengths(&self.params)?;

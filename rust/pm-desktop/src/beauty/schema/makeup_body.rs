@@ -3,7 +3,7 @@ use super::{Kind, Requirement, Section};
 use crate::beauty::{
     availability::Checks,
     presets::{
-        EYELIGHT_PRESETS, HAIR_COLOR_PRESETS, MAKEUP_BLUSH_PRESETS, MAKEUP_CONTACT_PRESETS,
+        EYELIGHT_PRESETS, MAKEUP_BLUSH_PRESETS, MAKEUP_CONTACT_PRESETS,
         MAKEUP_LIP_PRESETS, MAKEUP_THEME_PRESETS,
     },
 };
@@ -213,8 +213,10 @@ pub(super) const HAIR_SECTION: Section = Section {
                     neg_models: &["hair_col_neg"],
                     min: -100.
                 ),
-                preset_grid!(hair_color_preset, "发色选择", HAIR_COLOR_PRESETS, hair_color_amount, 60., 4, 13.),
-                control!(hair_color_amount, "发色浓度", [], modifier_only: true),
+                control!(hair_color_preset, "发色选择", [], kind: Kind::HairColor, max: 13.),
+                control!(hair_color_amount, "发色程度", [], modifier_only: true,
+                    param_unavailable: Some(|_, p| (p.hair_color_preset == 0.).then(|| "请先选择发色".into()))
+                ),
             ],
         ),
     ],

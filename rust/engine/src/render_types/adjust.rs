@@ -486,6 +486,8 @@ pub struct AdjustParams {
     pub eye_sym_size: f32,           // 0..100 大小对称 (default 100)
     pub eye_sym_ref: f32,            // 0=自动 / 1=参考左眼 / 2=参考右眼
     // ---- Track H (#76b/#68d/#37c): Hair Color 13 presets, Catchlight 12 overlays, Skin Picker ----
+    /// Missing in legacy documents: 1 = original PM targets, 2 = 8.10 catalog keys.
+    pub hair_color_catalog: u8,
     pub hair_color_preset: f32,      // 0=原色, 1..13 13套发色
     pub hair_color_amount: f32,      // 0..100 发色浓度
     pub eyelight_preset: f32,        // 0=无, 1..12 12套眼神光

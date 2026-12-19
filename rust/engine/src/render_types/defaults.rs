@@ -342,6 +342,7 @@ impl Default for AdjustParams {
             eye_sym_hori: 100.0,
             eye_sym_size: 100.0,
             eye_sym_ref: 0.0,
+            hair_color_catalog: 1,
             hair_color_preset: 0.0,
             hair_color_amount: 0.0,
             eyelight_preset: 0.0,

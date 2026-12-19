@@ -1,7 +1,7 @@
-//! Fused `#76b` Hair Color Selection + `#37c` Skin Tone Eyedropper overlay pass
-//! and the `#37c` 64×64 ROI `>0.3` skin-mask color sampler.
+//! Hair color preparation and dye, followed by the skin tone eyedropper pass.
 
-use super::palettes::{rgb_to_luma_rec601, smoothstep, HAIR_COLOR_TARGETS, HAIR_PRESET_MAX};
+use super::hair_color_mask::{self, Rect};
+use super::palettes::{rgb_to_luma_rec601, HAIR_COLOR_TARGETS};
 use super::semantic_cache::{
     plane_bilinear_coords, sample_planes_at, sample_planes_masked_at, CachedSemanticBounds,
     CroppedPlane, FrameViewport, SlotSelection,
@@ -17,13 +17,154 @@ const SKIN_PICKER_ROI_HALF: isize = 32;
 const SKIN_PICKER_MIN_MASK: f32 = 0.30;
 const SKIN_PICKER_MIN_PIXELS: usize = 16;
 
-#[derive(Clone, Copy)]
-struct HairPassConfig {
-    slots: u64,
-    bounds: (usize, usize, usize, usize),
-    target_rgb: [f32; 3],
-    luma_bias: f32,
-    target_luma: f32,
+use pm_render_contract::semantics::Bank;
+
+// Rank on the complete proxy, so a viewport cannot switch the winning person.
+fn no_face_mask(bank: Bank<'_>, slots: u64, people: u64, size: usize) -> Option<Vec<u8>> {
+    let owners = || (0..bank.slots()).filter(|&s| slots & (1 << s) != 0);
+    let hair = LocalToneSemantic::Hair as usize;
+    let person = LocalToneSemantic::WholePerson as usize;
+    let mut coverage = vec![0u8; size];
+    for slot in owners() {
+        for (i, v) in coverage.iter_mut().enumerate() {
+            *v = (*v).max(bank.slot(i, slot)[hair]);
+        }
+    }
+    let candidates = owners().map(|slot| {
+        // Older hair-only banks have owner-local coverage but no instance plane.
+        let channel = if people & (1 << slot) != 0 {
+            person
+        } else {
+            hair
+        };
+        (
+            slot,
+            (0..size).map(|i| bank.slot(i, slot)[channel]).collect(),
+        )
+    });
+    let (slot, mut selected) = hair_color_mask::select_no_face(&coverage, candidates)?;
+    if people & (1 << slot) != 0 {
+        for (v, h) in selected.iter_mut().zip(coverage) {
+            *v = (*v as f32 * (h as f32 / 255.0)) as u8;
+        }
+    }
+    Some(selected)
+}
+
+pub(super) fn apply_hair_color(
+    rgba: &mut [u8],
+    bank: Bank<'_>,
+    analysis: &PhotoAnalysis,
+    table: &CachedSemanticBounds,
+    viewport: &FrameViewport,
+    selection: SlotSelection,
+    params: &AdjustParams,
+) {
+    let hair = LocalToneSemantic::Hair as usize;
+    let (mut slots, bounds) = table.slots_and_bounds(&[hair], selection);
+    let Some([u0, v0, u1, v1]) = bounds else {
+        return;
+    };
+    let (x, right, y, bottom) = viewport.project_source_box_to_frame(u0, v0, u1, v1);
+    if x >= right || y >= bottom {
+        return;
+    }
+    let stride = viewport.row_bytes() / 4;
+    let frame = Rect {
+        x,
+        y,
+        w: right - x,
+        h: bottom - y,
+    }
+    .pad(31, stride, rgba.len() / viewport.row_bytes());
+    let faces = !analysis.context.faces.is_empty();
+    let (pw, ph) = (viewport.pw, viewport.ph);
+    let mut layers = Vec::new();
+    let owners = analysis.slot_faces();
+    while slots != 0 {
+        let slot = slots.trailing_zeros() as usize;
+        let (planes, selected, tiles) = if faces {
+            slots &= slots - 1;
+            if owners[slot] < 0 || owners[slot] as usize >= analysis.context.faces.len() {
+                continue;
+            }
+            let bit = 1 << slot;
+            (
+                table.collect_planes(bank, hair, bit),
+                None,
+                Some(table.hair_tile_map(bank, bit)),
+            )
+        } else {
+            let people = table.slot_mask[LocalToneSemantic::WholePerson as usize];
+            let Some(mask) = no_face_mask(bank, slots, people, pw * ph) else {
+                return;
+            };
+            slots = 0;
+            (Vec::new(), Some(mask), None)
+        };
+        let mut mask = vec![0u8; frame.w * frame.h];
+        mask.par_chunks_mut(frame.w)
+            .enumerate()
+            .for_each(|(j, row)| {
+                let map = viewport.mapper.row_mapper(viewport.pixel_v(frame.y + j));
+                for (i, m) in row.iter_mut().enumerate() {
+                    let Some((u, v)) = map.map_u(viewport.pixel_u(frame.x + i)) else {
+                        continue;
+                    };
+                    let (x0, y0, x1, y1, tx, ty) = plane_bilinear_coords(pw, ph, u, v);
+                    if let Some(src) = &selected {
+                        let at = |y: usize| {
+                            src[y * pw + x0] as f32 * (1. - tx) + src[y * pw + x1] as f32 * tx
+                        };
+                        *m = (at(y0) * (1. - ty) + at(y1) * ty).round_ties_even() as u8;
+                    } else if tiles.is_some_and(|t| table.tile_any_nonzero(t, u, v, u, v)) {
+                        *m = (sample_planes_at(&planes, x0, y0, x1, y1, tx, ty) * 255.)
+                            .round_ties_even() as u8;
+                    }
+                }
+            });
+        // PhotoAnalysis has no background-mistake plane; ordinary background is unrelated.
+        if let Some(layer) = hair_color_mask::prepare(rgba, stride, frame, mask, faces, None) {
+            layers.push(layer);
+        }
+    }
+    // Temporary PM RGB targets indexed by new key. Legacy IDs keep their original target.
+    const TARGETS: [usize; 13] = [13, 8, 6, 1, 4, 7, 2, 12, 11, 3, 5, 10, 9];
+    let id = params.hair_color_preset as usize;
+    let target_id = if params.hair_color_catalog == 2 {
+        TARGETS[id - 1]
+    } else {
+        id
+    };
+    let target = HAIR_COLOR_TARGETS[target_id - 1];
+    let [r, g, b] = target.rgb;
+    let target_luma = rgb_to_luma_rec601(r, g, b).max(0.06);
+    let degree = f64::from(params.hair_color_amount / 100.);
+    for layer in layers {
+        let rect = layer.rect;
+        for (j, row) in layer.bytes.chunks_exact(rect.w).enumerate() {
+            let start = 4 * ((rect.y + j) * stride + rect.x);
+            for (px, &soft) in rgba[start..start + 4 * rect.w].chunks_exact_mut(4).zip(row) {
+                if soft == 0 {
+                    continue;
+                }
+                let amount = (f64::from(soft) * degree).round_ties_even() as u8;
+                let weight = amount as f32 / 255.;
+                let src = [px[0], px[1], px[2]].map(|v| v as f32 / 255.);
+                let luma = rgb_to_luma_rec601(src[0], src[1], src[2]);
+                let desired = (luma * (1. + (target.luma_bias - 1.) * 0.45)).clamp(0.02, 0.88);
+                let ratio = (desired / target_luma).clamp(0.18, 1.55);
+                for c in 0..3 {
+                    let dye = (target.rgb[c] * ratio).clamp(0., 1.);
+                    px[c] = ((src[c] * (1. - weight) + dye * weight) * 255. + 0.5) as u8;
+                }
+                if layer.mono {
+                    let gray = hair_color_mask::gray([px[0], px[1], px[2]]);
+                    px[..3].fill(gray);
+                }
+            }
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -35,10 +176,7 @@ struct SkinPassConfig {
     target_cr: f32,
 }
 
-/// Apply `#76b` Hair Color Selection and `#37c` Skin Tone Eyedropper in a single fused Rayon pass.
-/// When both are active, `row_map.map_u` and `plane_bilinear_coords` are computed once per pixel
-/// while preserving exact sequential Hair -> Skin blend order.
-pub(super) fn apply_hair_and_skin_overlays(
+pub(super) fn apply_skin_overlay(
     rgba: &mut [u8],
     bank: pm_render_contract::semantics::Bank<'_>,
     table: &CachedSemanticBounds,
@@ -46,30 +184,6 @@ pub(super) fn apply_hair_and_skin_overlays(
     selection: SlotSelection,
     params: &AdjustParams,
 ) {
-    let hair_id = params.hair_color_preset.round() as i32;
-    let hair_amt = (params.hair_color_amount / 100.0).clamp(0.0, 1.0);
-    let hair_cfg = if (1..=HAIR_PRESET_MAX as i32).contains(&hair_id) && hair_amt > 1e-3 {
-        let sem_hair = LocalToneSemantic::Hair as usize;
-        let (hair_slots, hair_bounds) = table.slots_and_bounds(&[sem_hair], selection);
-        hair_bounds.and_then(|[u0, v0, u1, v1]| {
-            let bounds = viewport.project_source_box_to_frame(u0, v0, u1, v1);
-            (bounds.0 < bounds.1 && bounds.2 < bounds.3).then(|| {
-                let target = HAIR_COLOR_TARGETS[(hair_id - 1) as usize];
-                let target_luma =
-                    rgb_to_luma_rec601(target.rgb[0], target.rgb[1], target.rgb[2]).max(0.06);
-                HairPassConfig {
-                    slots: hair_slots,
-                    bounds,
-                    target_rgb: target.rgb,
-                    luma_bias: target.luma_bias,
-                    target_luma,
-                }
-            })
-        })
-    } else {
-        None
-    };
-
     let picker_amt = (params.skin_picker_amount / 100.0).clamp(0.0, 1.0);
     let skin_cfg = if picker_amt > 1e-3 {
         let sem_face = LocalToneSemantic::FaceSkin as usize;
@@ -97,17 +211,8 @@ pub(super) fn apply_hair_and_skin_overlays(
         None
     };
 
-    if hair_cfg.is_none() && skin_cfg.is_none() {
-        return;
-    }
-
-    let hair_planes: Vec<Arc<CroppedPlane>> = if let Some(cfg) = hair_cfg {
-        table.collect_planes(bank, LocalToneSemantic::Hair as usize, cfg.slots)
-    } else {
-        Vec::new()
-    };
-    let hair_tiles: Option<&[u8]> = hair_cfg.map(|cfg| table.hair_tile_map(bank, cfg.slots));
-    let skin_planes: Vec<Arc<CroppedPlane>> = if let Some(cfg) = skin_cfg {
+    let Some(cfg) = skin_cfg else { return };
+    let skin_planes: Vec<Arc<CroppedPlane>> = {
         let mut v = Vec::with_capacity(12);
         for &sem in &[
             LocalToneSemantic::FaceSkin as usize,
@@ -120,21 +225,15 @@ pub(super) fn apply_hair_and_skin_overlays(
             }
         }
         v
-    } else {
-        Vec::new()
     };
 
     // Large groups can have up to 150 planes. Sample their cropped planes directly.
-    let skin_pair = skin_cfg.filter(|_| skin_planes.len() <= u16::BITS as usize)
+    let skin_pair = skin_cfg
+        .filter(|_| skin_planes.len() <= u16::BITS as usize)
         .map(|cfg| table.skin_union_and_tiles(bank, cfg.slots));
     let skin_masks = skin_pair.as_deref().map(|p| p.0.as_slice());
     let skin_tiles = skin_pair.as_deref().map(|p| p.1.as_slice());
-    let (uy0, uy1) = match (hair_cfg, skin_cfg) {
-        (Some(h), Some(s)) => (h.bounds.2.min(s.bounds.2), h.bounds.3.max(s.bounds.3)),
-        (Some(h), None) => (h.bounds.2, h.bounds.3),
-        (None, Some(s)) => (s.bounds.2, s.bounds.3),
-        (None, None) => return,
-    };
+    let (rx0, rx1, uy0, uy1) = cfg.bounds;
 
     let row_bytes = viewport.row_bytes();
     let pw = viewport.pw;
@@ -153,17 +252,6 @@ pub(super) fn apply_hair_and_skin_overlays(
             let strip_y0 = uy0 + strip_idx * STRIP_ROWS;
             for (dy, row) in strip.chunks_exact_mut(row_bytes).enumerate() {
                 let y = strip_y0 + dy;
-                let h_y = hair_cfg.filter(|h| y >= h.bounds.2 && y < h.bounds.3);
-                let s_y = skin_cfg.filter(|s| y >= s.bounds.2 && y < s.bounds.3);
-                if h_y.is_none() && s_y.is_none() {
-                    continue;
-                }
-                let (rx0, rx1) = match (h_y, s_y) {
-                    (Some(h), Some(s)) => (h.bounds.0.min(s.bounds.0), h.bounds.1.max(s.bounds.1)),
-                    (Some(h), None) => (h.bounds.0, h.bounds.1),
-                    (None, Some(s)) => (s.bounds.0, s.bounds.1),
-                    (None, None) => continue,
-                };
                 let v_out = viewport.pixel_v(y);
                 let row_map = viewport.mapper.row_mapper(v_out);
                 let zero_v_coords = row_map.zero_disp_v().map(|sv| {
@@ -172,46 +260,6 @@ pub(super) fn apply_hair_and_skin_overlays(
                     let y1 = (y0 + 1).min(ph - 1);
                     (y0, y1, fy - y0 as f32)
                 });
-                let apply_hair = |row: &mut [u8],
-                                  x: usize,
-                                  px0: usize,
-                                  py0: usize,
-                                  px1: usize,
-                                  py1: usize,
-                                  tx: f32,
-                                  ty: f32| {
-                    if let Some(h) = h_y {
-                        if x >= h.bounds.0 && x < h.bounds.1 {
-                            let m = sample_planes_at(&hair_planes, px0, py0, px1, py1, tx, ty);
-                            if m > 0.01 {
-                                let idx = x * 4;
-                                let sr = row[idx] as f32 / 255.0;
-                                let sg = row[idx + 1] as f32 / 255.0;
-                                let sb = row[idx + 2] as f32 / 255.0;
-                                let src_luma = rgb_to_luma_rec601(sr, sg, sb);
-                                let sheen_keep = 1.0 - 0.55 * smoothstep(0.45, 0.85, src_luma);
-                                let edge_m = m * m;
-                                let w = (edge_m * hair_amt * sheen_keep).clamp(0.0, 1.0);
-                                let desired_luma =
-                                    (src_luma * (1.0 + (h.luma_bias - 1.0) * 0.45))
-                                        .clamp(0.02, 0.88);
-                                let ratio = (desired_luma / h.target_luma).clamp(0.18, 1.55);
-                                let nr = (h.target_rgb[0] * ratio).clamp(0.0, 1.0);
-                                let ng = (h.target_rgb[1] * ratio).clamp(0.0, 1.0);
-                                let nb = (h.target_rgb[2] * ratio).clamp(0.0, 1.0);
-                                row[idx] =
-                                    ((sr * (1.0 - w) + nr * w) * 255.0 + 0.5).clamp(0.0, 255.0)
-                                        as u8;
-                                row[idx + 1] =
-                                    ((sg * (1.0 - w) + ng * w) * 255.0 + 0.5).clamp(0.0, 255.0)
-                                        as u8;
-                                row[idx + 2] =
-                                    ((sb * (1.0 - w) + nb * w) * 255.0 + 0.5).clamp(0.0, 255.0)
-                                        as u8;
-                            }
-                        }
-                    }
-                };
                 let apply_skin = |row: &mut [u8],
                                   x: usize,
                                   px0: usize,
@@ -220,58 +268,45 @@ pub(super) fn apply_hair_and_skin_overlays(
                                   py1: usize,
                                   tx: f32,
                                   ty: f32| {
-                    if let Some(s) = s_y {
-                        if x >= s.bounds.0 && x < s.bounds.1 {
-                            let m = if let Some(u_mask) = skin_masks {
-                                let r0 = py0 * pw;
-                                let r1 = py1 * pw;
-                                let bits = u_mask[r0 + px0]
-                                    | u_mask[r0 + px1]
-                                    | u_mask[r1 + px0]
-                                    | u_mask[r1 + px1];
-                                if bits == 0 {
-                                    return;
-                                }
-                                sample_planes_masked_at(
-                                    &skin_planes,
-                                    bits,
-                                    px0,
-                                    py0,
-                                    px1,
-                                    py1,
-                                    tx,
-                                    ty,
-                                )
-                            } else {
-                                sample_planes_at(&skin_planes, px0, py0, px1, py1, tx, ty)
-                            };
-                            if m > 0.01 {
-                                let idx = x * 4;
-                                let sr = row[idx] as f32 / 255.0;
-                                let sg = row[idx + 1] as f32 / 255.0;
-                                let sb = row[idx + 2] as f32 / 255.0;
-                                let sl = rgb_to_luma_rec601(sr, sg, sb);
-                                let w = (m * picker_amt * 0.72).clamp(0.0, 0.85);
-                                let out_l = sl + (s.target_luma - sl) * (w * 0.35);
-                                let cur_cr = sr - sl;
-                                let cur_cb = sb - sl;
-                                let new_cr = cur_cr + (s.target_cr - cur_cr) * w;
-                                let new_cb = cur_cb + (s.target_cb - cur_cb) * w;
-                                let nr = (out_l + new_cr).clamp(0.0, 1.0);
-                                let nb = (out_l + new_cb).clamp(0.0, 1.0);
-                                let ng =
-                                    ((out_l - 0.299 * nr - 0.114 * nb) / 0.587).clamp(0.0, 1.0);
-                                row[idx] = (nr * 255.0 + 0.5).clamp(0.0, 255.0) as u8;
-                                row[idx + 1] = (ng * 255.0 + 0.5).clamp(0.0, 255.0) as u8;
-                                row[idx + 2] = (nb * 255.0 + 0.5).clamp(0.0, 255.0) as u8;
-                            }
+                    let s = cfg;
+                    let m = if let Some(u_mask) = skin_masks {
+                        let r0 = py0 * pw;
+                        let r1 = py1 * pw;
+                        let bits = u_mask[r0 + px0]
+                            | u_mask[r0 + px1]
+                            | u_mask[r1 + px0]
+                            | u_mask[r1 + px1];
+                        if bits == 0 {
+                            return;
                         }
+                        sample_planes_masked_at(&skin_planes, bits, px0, py0, px1, py1, tx, ty)
+                    } else {
+                        sample_planes_at(&skin_planes, px0, py0, px1, py1, tx, ty)
+                    };
+                    if m > 0.01 {
+                        let idx = x * 4;
+                        let sr = row[idx] as f32 / 255.0;
+                        let sg = row[idx + 1] as f32 / 255.0;
+                        let sb = row[idx + 2] as f32 / 255.0;
+                        let sl = rgb_to_luma_rec601(sr, sg, sb);
+                        let w = (m * picker_amt * 0.72).clamp(0.0, 0.85);
+                        let out_l = sl + (s.target_luma - sl) * (w * 0.35);
+                        let cur_cr = sr - sl;
+                        let cur_cb = sb - sl;
+                        let new_cr = cur_cr + (s.target_cr - cur_cr) * w;
+                        let new_cb = cur_cb + (s.target_cb - cur_cb) * w;
+                        let nr = (out_l + new_cr).clamp(0.0, 1.0);
+                        let nb = (out_l + new_cb).clamp(0.0, 1.0);
+                        let ng = ((out_l - 0.299 * nr - 0.114 * nb) / 0.587).clamp(0.0, 1.0);
+                        row[idx] = (nr * 255.0 + 0.5).clamp(0.0, 255.0) as u8;
+                        row[idx + 1] = (ng * 255.0 + 0.5).clamp(0.0, 255.0) as u8;
+                        row[idx + 2] = (nb * 255.0 + 0.5).clamp(0.0, 255.0) as u8;
                     }
                 };
                 let mut x0 = rx0;
                 while x0 < rx1 {
                     let x1 = (x0 + SPAN_W).min(rx1);
-                    let (do_hair, do_skin, zero_disp) = match row_map
+                    let (do_skin, zero_disp) = match row_map
                         .span_source_bounds(viewport.pixel_u(x0), viewport.pixel_u(x1 - 1))
                     {
                         Some(None) => {
@@ -279,23 +314,14 @@ pub(super) fn apply_hair_and_skin_overlays(
                             continue;
                         }
                         Some(Some(([u_min, v_min, u_max, v_max], zd))) => {
-                            let dh = h_y.is_some_and(|h| x0 < h.bounds.1 && x1 > h.bounds.0)
-                                && hair_tiles.is_none_or(|t| {
-                                    table.tile_any_nonzero(t, u_min, v_min, u_max, v_max)
-                                });
-                            let ds = s_y.is_some_and(|s| x0 < s.bounds.1 && x1 > s.bounds.0)
-                                && skin_tiles.is_none_or(|t| {
-                                    table.tile_any_nonzero(t, u_min, v_min, u_max, v_max)
-                                });
-                            (dh, ds, zd)
+                            let ds = skin_tiles.is_none_or(|t| {
+                                table.tile_any_nonzero(t, u_min, v_min, u_max, v_max)
+                            });
+                            (ds, zd)
                         }
-                        None => (
-                            h_y.is_some_and(|h| x0 < h.bounds.1 && x1 > h.bounds.0),
-                            s_y.is_some_and(|s| x0 < s.bounds.1 && x1 > s.bounds.0),
-                            false,
-                        ),
+                        None => (true, false),
                     };
-                    if !do_hair && !do_skin {
+                    if !do_skin {
                         x0 = x1;
                         continue;
                     }
@@ -309,12 +335,7 @@ pub(super) fn apply_hair_and_skin_overlays(
                                 let px0 = fx.floor() as usize;
                                 let px1 = (px0 + 1).min(pw - 1);
                                 let tx = fx - px0 as f32;
-                                if do_hair {
-                                    apply_hair(row, x, px0, py0, px1, py1, tx, ty);
-                                }
-                                if do_skin {
-                                    apply_skin(row, x, px0, py0, px1, py1, tx, ty);
-                                }
+                                apply_skin(row, x, px0, py0, px1, py1, tx, ty);
                             }
                         }
                     } else {
@@ -323,12 +344,7 @@ pub(super) fn apply_hair_and_skin_overlays(
                                 continue;
                             };
                             let (px0, py0, px1, py1, tx, ty) = plane_bilinear_coords(pw, ph, u, v);
-                            if do_hair {
-                                apply_hair(row, x, px0, py0, px1, py1, tx, ty);
-                            }
-                            if do_skin {
-                                apply_skin(row, x, px0, py0, px1, py1, tx, ty);
-                            }
+                            apply_skin(row, x, px0, py0, px1, py1, tx, ty);
                         }
                     }
                     x0 = x1;

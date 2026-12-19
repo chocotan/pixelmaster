@@ -37,7 +37,7 @@ pub(crate) const SKIN_TONE_PRESETS: &[SwatchPreset] = &[
     swatch!(8, "冷棕古铜", 0x9E7B6A),
 ];
 
-pub(crate) const HAIR_COLOR_PRESETS: &[SwatchPreset] = &[
+pub(super) const LEGACY_HAIR_COLOR_PRESETS: &[SwatchPreset] = &[
     swatch!(0, "原色"),
     swatch!(1, "乌黑", 0x1D1B18),
     swatch!(2, "蓝黑", 0x262C44),
@@ -53,6 +53,47 @@ pub(crate) const HAIR_COLOR_PRESETS: &[SwatchPreset] = &[
     swatch!(12, "红棕", 0x582828),
     swatch!(13, "茶棕", 0x6C4228),
 ];
+
+// Only the PM swatch is reused. Legacy selections keep their original identity.
+const fn hair_color(id: u8, label: &'static str, legacy_swatch: usize) -> SwatchPreset {
+    SwatchPreset { id, label, swatch: LEGACY_HAIR_COLOR_PRESETS[legacy_swatch].swatch }
+}
+
+pub(crate) const HAIR_COLOR_PRESETS: &[SwatchPreset] = &[
+    swatch!(0, "无"),
+    hair_color(1, "蜜茶棕", 13),
+    hair_color(8, "栗棕", 12),
+    hair_color(2, "落日橘", 8),
+    hair_color(11, "冷茶棕", 5),
+    hair_color(5, "苦亚麻", 4),
+    hair_color(4, "自然黑", 1),
+    hair_color(3, "玫瑰紫", 6),
+    hair_color(7, "蓝黑", 2),
+    hair_color(10, "鸢尾蓝紫", 3),
+    hair_color(13, "树莓粉棕", 9),
+    hair_color(9, "枫叶红", 11),
+    hair_color(6, "苔绿", 7),
+    hair_color(12, "薄藤粉", 10),
+];
+
+pub(super) fn apply_hair_color_preset(p: &mut AdjustParams, id: u8) -> bool {
+    let catalog = if id == 0 { 1 } else { 2 };
+    if p.hair_color_catalog == catalog && p.hair_color_preset == f32::from(id)
+        && (id != 0 || p.hair_color_amount == 0.)
+    {
+        return false;
+    }
+    p.hair_color_amount = match id {
+        0 => 0.,
+        1 | 2 | 8 | 12 => 60.,
+        11 => 80.,
+        3..=7 | 9 | 10 | 13 => 70.,
+        _ => return false,
+    };
+    p.hair_color_catalog = catalog;
+    p.hair_color_preset = f32::from(id);
+    true
+}
 
 pub(crate) const EYELIGHT_PRESETS: &[SwatchPreset] = &[
     swatch!(0, "无"),

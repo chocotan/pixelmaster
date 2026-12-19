@@ -1,6 +1,7 @@
 //! Reusable beauty panel widgets: pills, chips, swatches, preset grids, skin picker, and controls.
 use super::{
     availability::AvailabilityContext,
+    presets::{apply_hair_color_preset, HAIR_COLOR_PRESETS, LEGACY_HAIR_COLOR_PRESETS},
     schema::{Control, Kind},
 };
 use crate::{adjust, icons, library::widgets::Palette, style::ACCENT};
@@ -162,7 +163,7 @@ pub(super) fn control(
             ui, c.label, (c.field)(p), eff_min..=eff_max, c.default, c.colors, comparing, details,
         ),
         Kind::Choice(options) => choice_widget(ui, c, p, options, comparing),
-        Kind::PresetGrid { .. } => preset_grid(ui, c, p, comparing),
+        Kind::PresetGrid { .. } | Kind::HairColor => preset_grid(ui, c, p, comparing),
         Kind::SkinPicker => skin_picker_widget(ui, c.label, p, comparing),
     });
     if let Some(reason) = reason {
@@ -325,15 +326,20 @@ pub(super) fn skin_texture_presets(
 }
 
 fn preset_grid(ui: &mut Ui, c: &Control, p: &mut AdjustParams, comparing: bool) -> bool {
-    let Kind::PresetGrid { presets, amount_field, default_amount, columns, .. } = c.kind else {
-        return false;
+    let (presets, columns, selected_id) = match c.kind {
+        Kind::HairColor => (HAIR_COLOR_PRESETS, 4, p.hair_color_preset),
+        Kind::PresetGrid { presets, columns, .. } => (presets, columns, (c.value)(p).round().max(0.)),
+        _ => return false,
     };
     let palette = Palette::get(ui.ctx());
-    let selected_id = (c.value)(p).round().max(0.) as u8;
-    let selected_name = presets
+    let legacy = matches!(c.kind, Kind::HairColor) && p.hair_color_catalog == 1 && selected_id != 0.;
+    let labels = if legacy { LEGACY_HAIR_COLOR_PRESETS } else { presets };
+    let selected_name = labels
         .iter()
-        .find(|preset| preset.id == selected_id)
+        .find(|preset| f32::from(preset.id) == selected_id)
         .map_or("无", |preset| preset.label);
+    let legacy_name = legacy.then(|| format!("旧版 · {selected_name}"));
+    let selected_name = legacy_name.as_deref().unwrap_or(selected_name);
     let header = ui.allocate_space(vec2(ui.available_width(), 20.)).1;
     ui.painter().text(
         header.left_center(), Align2::LEFT_CENTER, c.label, FontId::proportional(11.), palette.secondary,
@@ -351,9 +357,11 @@ fn preset_grid(ui: &mut Ui, c: &Control, p: &mut AdjustParams, comparing: bool) 
             ui.spacing_mut().item_spacing = vec2(gap, 0.);
             for preset in row {
                 let rect = ui.allocate_space(vec2(cell_w, 22.)).1;
-                if swatch_cell(ui, rect, preset.label, preset.swatch, selected_id == preset.id)
-                    && !comparing
-                {
+                let active = !legacy && selected_id == f32::from(preset.id);
+                if !swatch_cell(ui, rect, preset.label, preset.swatch, active) || comparing {
+                    continue;
+                }
+                if let Kind::PresetGrid { amount_field, default_amount, .. } = c.kind {
                     *(c.field)(p) = preset.id as f32;
                     let amount = amount_field(p);
                     if preset.id == 0 {
@@ -362,6 +370,8 @@ fn preset_grid(ui: &mut Ui, c: &Control, p: &mut AdjustParams, comparing: bool) 
                         *amount = default_amount;
                     }
                     changed = true;
+                } else {
+                    changed |= apply_hair_color_preset(p, preset.id);
                 }
             }
         });

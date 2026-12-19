@@ -361,6 +361,7 @@ pub(crate) const FIELDS: &[(&str, Disposition)] = &[
     ("eyeSymHori", Disposition::DeferredPhase2or3),
     ("eyeSymSize", Disposition::DeferredPhase2or3),
     ("eyeSymRef", Disposition::DeferredPhase2or3),
+    ("hairColorCatalog", Disposition::DeferredPhase2or3),
     ("hairColorPreset", Disposition::DeferredPhase2or3),
     ("hairColorAmount", Disposition::DeferredPhase2or3),
     ("eyelightPreset", Disposition::Supported),

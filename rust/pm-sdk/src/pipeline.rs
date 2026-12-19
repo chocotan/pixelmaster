@@ -15,6 +15,7 @@ pub(crate) fn backend_params(session: &Session, params: &AdjustParams) -> Adjust
     let d = AdjustParams::default();
     let params = retouch::without_retouch_model_params(*params, false, false, false, false);
     AdjustParams {
+        hair_color_catalog: d.hair_color_catalog,
         hair_color_preset: d.hair_color_preset, hair_color_amount: d.hair_color_amount,
         skin_picker_amount: d.skin_picker_amount, skin_picker_r: d.skin_picker_r,
         skin_picker_g: d.skin_picker_g, skin_picker_b: d.skin_picker_b,

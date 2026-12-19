@@ -1,5 +1,5 @@
 //! Declarative portrait schema matching Electron's top-to-bottom beauty sections.
-use super::presets::SwatchPreset;
+use super::presets::{apply_hair_color_preset, SwatchPreset};
 use pm_engine::AdjustParams;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -20,6 +20,7 @@ pub(crate) enum Kind {
         columns: usize,
         children_when_selected: bool,
     },
+    HairColor,
     SkinPicker,
 }
 
@@ -52,6 +53,9 @@ impl Control {
             }
             return (self.value)(p) != self.default;
         }
+        if matches!(self.kind, Kind::HairColor) {
+            return p.hair_color_catalog != 1 || p.hair_color_preset != 0.;
+        }
         if ((self.value)(p) - self.default).abs() > 0.01 {
             return true;
         }
@@ -74,6 +78,7 @@ impl Control {
             return false;
         }
         match self.kind {
+            Kind::HairColor => p.hair_color_preset > 0. && p.hair_color_amount > 0.,
             Kind::SkinPicker => (self.value)(p) > 0.1,
             Kind::PresetGrid {
                 children_when_selected,
@@ -85,7 +90,7 @@ impl Control {
                 if children_when_selected {
                     p.eyelight_params().is_ok_and(|params| params.active())
                 } else {
-                    // Preset + paired degree slider (skin tone, makeup theme/lip/blush/contact, hair color)
+                    // Preset + paired degree slider (skin tone, makeup theme/lip/blush/contact)
                     let mut tmp = *p;
                     let amount = match self.kind {
                         Kind::PresetGrid { amount_field, .. } => *amount_field(&mut tmp),
@@ -102,6 +107,10 @@ impl Control {
     pub(crate) fn reset(&self, p: &mut AdjustParams) {
         if let Some(bit) = self.texture_channel {
             p.set_skin_texture_channels(bit, None);
+            return;
+        }
+        if matches!(self.kind, Kind::HairColor) {
+            apply_hair_color_preset(p, 0);
             return;
         }
         *(self.field)(p) = self.default;
