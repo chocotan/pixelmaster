@@ -41,10 +41,7 @@ fn active_hair_color(params: &AdjustParams) -> bool {
 pub fn has_active_overlays(params: &AdjustParams) -> bool {
     active_hair_color(params)
         || params.skin_picker_amount > 0.1
-        || (params.makeup_lip_color.round() >= 1.0 && params.makeup_lip_amount > 0.1)
-        || (params.makeup_blush_color.round() >= 1.0 && params.makeup_blush_amount > 0.1)
-        || (params.makeup_contact_preset.round() >= 1.0 && params.makeup_contact_amount > 0.1)
-        || (params.makeup_theme.round() >= 1.0 && params.makeup_theme_amount > 0.1)
+        || makeup::ResolvedMakeup::new(params).is_active()
 }
 
 /// Apply `#76b` 13-color hair tint, `#37c` skin-picker tone match,
@@ -84,7 +81,8 @@ pub(crate) fn apply_frame_overlays_with_optical(
     params: &AdjustParams,
     optical: Option<std::sync::Arc<pm_render_contract::OpticalCorrectionLut>>,
 ) -> anyhow::Result<()> {
-    if !has_active_overlays(params) {
+    let makeup = makeup::ResolvedMakeup::new(params);
+    if !active_hair_color(params) && params.skin_picker_amount <= 0.1 && !makeup.is_active() {
         return Ok(());
     }
     let Some(analysis) = analysis else {
@@ -121,9 +119,7 @@ pub(crate) fn apply_frame_overlays_with_optical(
         hair_skin::apply_hair_color(rgba, bank, analysis, &table, &viewport, selection, params);
     }
     hair_skin::apply_skin_overlay(rgba, bank, &table, &viewport, selection, params);
-    makeup::apply_cosmetic_makeup_overlays(
-        rgba, bank, analysis, &table, &viewport, selection, params,
-    );
+    makeup.apply(rgba, bank, analysis, &table, &viewport, selection);
     Ok(())
 }
 

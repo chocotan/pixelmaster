@@ -407,6 +407,7 @@ impl std::error::Error for ContractError {}
 pub mod gpu_abi;
 pub mod gpu_budget;
 pub mod hdr;
+pub mod makeup_presets;
 pub mod math;
 pub mod memory;
 pub mod semantics;

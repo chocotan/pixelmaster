@@ -1,40 +1,106 @@
-//! Localized portrait makeup overlays:
-//!   - `#42a` Cosmetic Makeup Suite (Theme + Lipstick + Cheek Blush + Contact Lenses)
+//! Display-domain CPU makeup for the v1 swatch palettes.
 
 use super::palettes::{
-    rgb_to_luma_rec601, smoothstep, MakeupThemePreset, BLUSH_SHADES, BLUSH_SHADE_MAX,
-    CONTACT_SHADES, CONTACT_SHADE_MAX, LIPSTICK_SHADES,
-    LIP_SHADE_MAX, MAKEUP_THEMES, MAKEUP_THEME_MAX,
+    rgb_to_luma_rec601, smoothstep, BLUSH_SHADES, CONTACT_SHADES, LIPSTICK_SHADES, MAKEUP_THEMES,
 };
 use super::semantic_cache::{
     face_slot_mask, plane_bilinear_coords, sample_planes_at, CachedSemanticBounds, FrameViewport,
     SlotSelection,
 };
-use pm_render_contract::semantics::Bank;
 use pm_ai::analyzer::PhotoAnalysis;
 use pm_ai::body_parser::LocalToneSemantic;
 use pm_engine::AdjustParams;
+use pm_render_contract::makeup_presets::{FilterType, OverrideState};
+use pm_render_contract::semantics::Bank;
 use rayon::prelude::*;
 
 const RAYON_PIXEL_THRESHOLD: usize = 8_192;
+const MASK_CUTOFF: f32 = 0.01;
 
 #[derive(Clone, Copy)]
-struct CheekTask {
-    f_slots: u64,
-    center_uv: [f32; 2],
-    rx_u: f32,
-    ry_v: f32,
-    bounds: (usize, usize, usize, usize),
+struct Layer {
+    shade: [f32; 3],
+    degree: f32,
+    filter: FilterType,
 }
 
-#[derive(Clone, Copy)]
-struct EyeContactTask {
-    f_slots: u64,
-    cx_u: f32,
-    cy_v: f32,
-    ir_u: f32,
-    ir_v: f32,
-    bounds: (usize, usize, usize, usize),
+pub(super) struct ResolvedMakeup {
+    blush: Option<Layer>,
+    contact: Option<Layer>,
+    lip: Option<Layer>,
+}
+
+impl ResolvedMakeup {
+    pub(super) fn new(p: &AdjustParams) -> Self {
+        let theme = (p.makeup_theme.round() as usize)
+            .checked_sub(1)
+            .and_then(|i| MAKEUP_THEMES.get(i));
+        let theme_degree = (p.makeup_theme_amount / 100.0).clamp(0.0, 1.0);
+        let resolve =
+            |palette: &[[f32; 3]], filter, child: Option<(usize, f32)>, id: f32, amount: f32| {
+                // v1: an empty selector inherits even with a cached degree; a selected
+                // swatch at zero degree explicitly disables this child.
+                let state = match id.round() as usize {
+                    0 => OverrideState::Unset,
+                    _ if amount <= 0.0 => OverrideState::None,
+                    id => OverrideState::Preset((id, (amount / 100.0).clamp(0.0, 1.0))),
+                };
+                let (id, degree) = state.resolve(child.map(|(id, w)| (id, theme_degree * w)))?;
+                let shade = *palette.get(id.checked_sub(1)?)?;
+                (degree > MASK_CUTOFF).then_some(Layer {
+                    shade,
+                    degree,
+                    filter,
+                })
+            };
+        Self {
+            blush: resolve(
+                &BLUSH_SHADES,
+                FilterType::Multiply,
+                theme.map(|t| (t.blush_id, t.blush_weight)),
+                p.makeup_blush_color,
+                p.makeup_blush_amount,
+            ),
+            contact: resolve(
+                &CONTACT_SHADES,
+                FilterType::Normal,
+                theme.map(|t| (t.contact_id, t.contact_weight)),
+                p.makeup_contact_preset,
+                p.makeup_contact_amount,
+            ),
+            lip: resolve(
+                &LIPSTICK_SHADES,
+                FilterType::SoftLight,
+                theme.map(|t| (t.lip_id, t.lip_weight)),
+                p.makeup_lip_color,
+                p.makeup_lip_amount,
+            ),
+        }
+    }
+
+    pub(super) fn is_active(&self) -> bool {
+        self.blush.is_some() || self.contact.is_some() || self.lip.is_some()
+    }
+
+    pub(super) fn apply(
+        self,
+        rgba: &mut [u8],
+        bank: Bank<'_>,
+        analysis: &PhotoAnalysis,
+        table: &CachedSemanticBounds,
+        viewport: &FrameViewport,
+        selection: SlotSelection,
+    ) {
+        if let Some(layer) = self.blush {
+            apply_cheek_blush_overlay(rgba, bank, analysis, table, viewport, selection, layer);
+        }
+        if let Some(layer) = self.contact {
+            apply_contact_lens_overlay(rgba, bank, analysis, table, viewport, selection, layer);
+        }
+        if let Some(layer) = self.lip {
+            apply_lipstick_overlay(rgba, bank, table, viewport, selection, layer);
+        }
+    }
 }
 
 #[inline]
@@ -47,6 +113,9 @@ fn dispatch_overlay_rows<F>(
     F: Fn(usize, &mut [u8]) + Sync,
 {
     let (fx0, fx1, fy0, fy1) = bounds;
+    if fx0 >= fx1 || fy0 >= fy1 {
+        return;
+    }
     if (fx1 - fx0) * (fy1 - fy0) >= RAYON_PIXEL_THRESHOLD {
         rgba[fy0 * row_bytes..fy1 * row_bytes]
             .par_chunks_exact_mut(row_bytes)
@@ -59,135 +128,51 @@ fn dispatch_overlay_rows<F>(
     }
 }
 
-#[inline]
-fn boxes_overlap(
-    a: (usize, usize, usize, usize),
-    b: (usize, usize, usize, usize),
-) -> bool {
-    a.0 < b.1 && b.0 < a.1 && a.2 < b.3 && b.2 < a.3
-}
-
-fn any_boxes_overlap<T>(
-    items: &[T],
-    bounds_of: impl Fn(&T) -> (usize, usize, usize, usize),
-) -> bool {
-    (0..items.len()).any(|i| {
-        let a = bounds_of(&items[i]);
-        (i + 1..items.len()).any(|j| boxes_overlap(a, bounds_of(&items[j])))
-    })
-}
-
-fn resolve_shade_layers(
-    palette: &[[f32; 3]],
-    theme_layer: (usize, f32),
-    individual_layer: (usize, f32),
-) -> Vec<(f32, [f32; 3])> {
-    [theme_layer, individual_layer]
-        .into_iter()
-        .filter(|&(id, amt)| (1..=palette.len()).contains(&id) && amt > 1e-3)
-        .map(|(id, amt)| (amt, palette[id - 1]))
-        .collect()
-}
-
-/// `#42a` Cosmetic Makeup Suite (Theme + Lipstick + Blush + Contact Lenses, zero teeth/sclera bleed).
-pub(super) fn apply_cosmetic_makeup_overlays(
-    rgba: &mut [u8],
-    bank: Bank<'_>,
-    analysis: &PhotoAnalysis,
-    table: &CachedSemanticBounds,
-    viewport: &FrameViewport,
-    selection: SlotSelection,
-    params: &AdjustParams,
-) {
-    let theme_id = params.makeup_theme.round() as i32;
-    let theme_amt = (params.makeup_theme_amount / 100.0).clamp(0.0, 1.0);
-    let theme_cfg = if (1..=MAKEUP_THEME_MAX as i32).contains(&theme_id) && theme_amt > 1e-3 {
-        Some(MAKEUP_THEMES[(theme_id - 1) as usize])
-    } else {
-        None
-    };
-
-    // Theme is a base layer; individual colors customize it instead of suppressing it.
-    apply_lipstick_overlay(rgba, bank, table, viewport, selection, params, theme_cfg, theme_amt);
-    apply_cheek_blush_overlay(
-        rgba, bank, analysis, table, viewport, selection, params, theme_cfg, theme_amt,
-    );
-    apply_contact_lens_overlay(
-        rgba, bank, analysis, table, viewport, selection, params, theme_cfg, theme_amt,
-    );
-}
-
 fn apply_lipstick_overlay(
     rgba: &mut [u8],
     bank: Bank<'_>,
     table: &CachedSemanticBounds,
     viewport: &FrameViewport,
     selection: SlotSelection,
-    params: &AdjustParams,
-    theme_cfg: Option<MakeupThemePreset>,
-    theme_amt: f32,
+    layer: Layer,
 ) {
-    let (lip_id, lip_amt) =
-        if params.makeup_lip_color.round() >= 1.0 && params.makeup_lip_amount > 0.1 {
-            (
-                params
-                    .makeup_lip_color
-                    .round()
-                    .clamp(1.0, LIP_SHADE_MAX as f32) as usize,
-                (params.makeup_lip_amount / 100.0).clamp(0.0, 1.0),
-            )
-        } else {
-            (0, 0.0)
-        };
-    let theme_lip = theme_cfg.map_or((0, 0.0), |t| {
-        (t.lip_id, (theme_amt * t.lip_weight).clamp(0.0, 1.0))
-    });
-    let active_lip_layers = resolve_shade_layers(&LIPSTICK_SHADES, theme_lip, (lip_id, lip_amt));
-    if active_lip_layers.is_empty() {
-        return;
-    }
-
     let sem_lips = LocalToneSemantic::Lips as usize;
-    let sem_teeth = LocalToneSemantic::Teeth as usize;
-    let (lip_slots, lip_sem_bounds) = table.slots_and_bounds(&[sem_lips], selection);
-    let Some([lu0, lv0, lu1, lv1]) = lip_sem_bounds else {
+    let (slots, lip_bounds) = table.slots_and_bounds(&[sem_lips], selection);
+    let Some([u0, v0, u1, v1]) = lip_bounds else {
         return;
     };
-    let (teeth_slots, _) = table.slots_and_bounds(&[sem_teeth], selection);
-    let lip_planes = table.collect_planes(bank, sem_lips, lip_slots);
-    let teeth_planes = table.collect_planes(bank, sem_teeth, teeth_slots);
-    let bounds = viewport.project_source_box_to_frame(lu0, lv0, lu1, lv1);
-    let (bx0, bx1, by0, by1) = bounds;
-    if bx0 >= bx1 || by0 >= by1 {
-        return;
-    }
-
-    let row_bytes = viewport.row_bytes();
-    dispatch_overlay_rows(rgba, row_bytes, bounds, |y, row| {
-        let v_out = viewport.pixel_v(y);
-        let row_map = viewport.mapper.row_mapper(v_out);
-        for x in bx0..bx1 {
+    // Collect with identical slot bits: absent protection planes stay empty in place.
+    let lips = table.collect_planes(bank, sem_lips, slots);
+    let teeth = table.collect_planes(bank, LocalToneSemantic::Teeth as usize, slots);
+    let oral = table.collect_planes(bank, LocalToneSemantic::OralCavity as usize, slots);
+    let bounds = viewport.project_source_box_to_frame(u0, v0, u1, v1);
+    dispatch_overlay_rows(rgba, viewport.row_bytes(), bounds, |y, row| {
+        let row_map = viewport.mapper.row_mapper(viewport.pixel_v(y));
+        for x in bounds.0..bounds.1 {
             let Some((u, v)) = row_map.map_u(viewport.pixel_u(x)) else {
                 continue;
             };
-            let (i00, i10, i01, i11, tx, ty) =
-                plane_bilinear_coords(viewport.pw, viewport.ph, u, v);
-            let lm = sample_planes_at(&lip_planes, i00, i10, i01, i11, tx, ty);
-            if lm <= 0.02 {
-                continue;
+            let (x0, y0, x1, y1, tx, ty) = plane_bilinear_coords(viewport.pw, viewport.ph, u, v);
+            let sample =
+                |plane| sample_planes_at(std::slice::from_ref(plane), x0, y0, x1, y1, tx, ty);
+            // Choose the strongest raw lip owner before protection; never let a
+            // weaker overlapping face paint through that owner's open mouth.
+            let mut coverage = 0.0;
+            let mut protection = 0.0;
+            for (i, lip) in lips.iter().enumerate() {
+                let lm = sample(lip);
+                if lm <= MASK_CUTOFF || lm < coverage {
+                    continue;
+                }
+                let guard = sample(&teeth[i]).max(sample(&oral[i]));
+                protection = if lm == coverage {
+                    guard.max(protection)
+                } else {
+                    guard
+                };
+                coverage = lm;
             }
-            let tm = if teeth_planes.is_empty() {
-                0.0
-            } else {
-                sample_planes_at(&teeth_planes, i00, i10, i01, i11, tx, ty)
-            };
-            let eff = (lm * (1.0 - tm)).clamp(0.0, 1.0);
-            if eff <= 0.02 {
-                continue;
-            }
-            for &(amt, shade) in &active_lip_layers {
-                blend_lip(row, x * 4, eff, amt, shade);
-            }
+            layer.blend(&mut row[x * 4..], &[protection], &[coverage], true);
         }
     });
 }
@@ -199,50 +184,17 @@ fn apply_cheek_blush_overlay(
     table: &CachedSemanticBounds,
     viewport: &FrameViewport,
     selection: SlotSelection,
-    params: &AdjustParams,
-    theme_cfg: Option<MakeupThemePreset>,
-    theme_amt: f32,
+    layer: Layer,
 ) {
-    let (blush_id, blush_amt) =
-        if params.makeup_blush_color.round() >= 1.0 && params.makeup_blush_amount > 0.1 {
-            (
-                params
-                    .makeup_blush_color
-                    .round()
-                    .clamp(1.0, BLUSH_SHADE_MAX as f32) as usize,
-                (params.makeup_blush_amount / 100.0).clamp(0.0, 1.0),
-            )
-        } else {
-            (0, 0.0)
-        };
-    let theme_blush = theme_cfg.map_or((0, 0.0), |t| {
-        (t.blush_id, (theme_amt * t.blush_weight).clamp(0.0, 1.0))
-    });
-    let active_blush_layers =
-        resolve_shade_layers(&BLUSH_SHADES, theme_blush, (blush_id, blush_amt));
-    if active_blush_layers.is_empty() {
-        return;
-    }
-
     let sem_face = LocalToneSemantic::FaceSkin as usize;
     let (face_slots, _) = table.slots_and_bounds(&[sem_face], selection);
-    if face_slots == 0 {
-        return;
-    }
-
-    let row_bytes = viewport.row_bytes();
-    let mut cheek_tasks = Vec::new();
     for (face_idx, face) in analysis.context.faces.iter().enumerate() {
-        if params.active_face >= 0.0 && params.active_face.round() as usize != face_idx {
-            continue;
-        }
         let f_slots = face_slot_mask(analysis, face_idx, face_slots);
         if f_slots == 0 {
             continue;
         }
-        let Some(reg) = face.regions else {
-            continue;
-        };
+        let Some(reg) = face.regions else { continue };
+        let face_planes = table.collect_planes(bank, sem_face, f_slots);
         let dx = reg.eye_r[0] - reg.eye_l[0];
         let dy = reg.eye_r[1] - reg.eye_l[1];
         let iod = dx.hypot(dy).max(8.0);
@@ -267,59 +219,25 @@ fn apply_cheek_blush_overlay(
                 center_uv[0] + rx_u * 2.2,
                 center_uv[1] + ry_v * 2.2,
             );
-            if bounds.0 < bounds.1 && bounds.2 < bounds.3 {
-                cheek_tasks.push(CheekTask {
-                    f_slots,
-                    center_uv,
-                    rx_u,
-                    ry_v,
-                    bounds,
-                });
-            }
-        }
-    }
-
-    let any_overlap =
-        active_blush_layers.len() > 1 && any_boxes_overlap(&cheek_tasks, |t| t.bounds);
-    let apply_cheek = |rgba: &mut [u8], task: CheekTask, layers: &[(f32, [f32; 3])]| {
-        let face_planes = table.collect_planes(bank, sem_face, task.f_slots);
-        let (fx0, fx1, _, _) = task.bounds;
-        dispatch_overlay_rows(rgba, row_bytes, task.bounds, |y, row| {
-            let v_out = viewport.pixel_v(y);
-            let row_map = viewport.mapper.row_mapper(v_out);
-            for x in fx0..fx1 {
-                let Some((u, v)) = row_map.map_u(viewport.pixel_u(x)) else {
-                    continue;
-                };
-                let ny = (v - task.center_uv[1]) / task.ry_v.max(1e-5);
-                let nx = (u - task.center_uv[0]) / task.rx_u.max(1e-5);
-                let d2 = nx * nx + ny * ny;
-                if d2 > 4.5 {
-                    continue;
+            dispatch_overlay_rows(rgba, viewport.row_bytes(), bounds, |y, row| {
+                let row_map = viewport.mapper.row_mapper(viewport.pixel_v(y));
+                for x in bounds.0..bounds.1 {
+                    let Some((u, v)) = row_map.map_u(viewport.pixel_u(x)) else {
+                        continue;
+                    };
+                    let ny = (v - center_uv[1]) / ry_v.max(1e-5);
+                    let nx = (u - center_uv[0]) / rx_u.max(1e-5);
+                    let d2 = nx * nx + ny * ny;
+                    if d2 > 4.5 {
+                        continue;
+                    }
+                    let (x0, y0, x1, y1, tx, ty) =
+                        plane_bilinear_coords(viewport.pw, viewport.ph, u, v);
+                    let fm = sample_planes_at(&face_planes, x0, y0, x1, y1, tx, ty);
+                    let g = (-0.55 * d2).exp();
+                    layer.blend(&mut row[x * 4..], &[fm], &[g], false);
                 }
-                let (i00, i10, i01, i11, tx, ty) =
-                    plane_bilinear_coords(viewport.pw, viewport.ph, u, v);
-                let fm = sample_planes_at(&face_planes, i00, i10, i01, i11, tx, ty);
-                if fm <= 0.02 {
-                    continue;
-                }
-                let g = (-0.55 * d2).exp();
-                for &(amt, shade) in layers {
-                    blend_blush(row, x * 4, fm, g, amt, shade);
-                }
-            }
-        });
-    };
-
-    if any_overlap {
-        for layer in &active_blush_layers {
-            for &task in &cheek_tasks {
-                apply_cheek(rgba, task, std::slice::from_ref(layer));
-            }
-        }
-    } else {
-        for &task in &cheek_tasks {
-            apply_cheek(rgba, task, &active_blush_layers);
+            });
         }
     }
 }
@@ -331,50 +249,17 @@ fn apply_contact_lens_overlay(
     table: &CachedSemanticBounds,
     viewport: &FrameViewport,
     selection: SlotSelection,
-    params: &AdjustParams,
-    theme_cfg: Option<MakeupThemePreset>,
-    theme_amt: f32,
+    layer: Layer,
 ) {
-    let (con_id, con_amt) =
-        if params.makeup_contact_preset.round() >= 1.0 && params.makeup_contact_amount > 0.1 {
-            (
-                params
-                    .makeup_contact_preset
-                    .round()
-                    .clamp(1.0, CONTACT_SHADE_MAX as f32) as usize,
-                (params.makeup_contact_amount / 100.0).clamp(0.0, 1.0),
-            )
-        } else {
-            (0, 0.0)
-        };
-    let theme_contact = theme_cfg.map_or((0, 0.0), |t| {
-        (t.contact_id, (theme_amt * t.contact_weight).clamp(0.0, 1.0))
-    });
-    let active_contact_layers =
-        resolve_shade_layers(&CONTACT_SHADES, theme_contact, (con_id, con_amt));
-    if active_contact_layers.is_empty() {
-        return;
-    }
-
     let sem_iris = LocalToneSemantic::Iris as usize;
     let (iris_slots, _) = table.slots_and_bounds(&[sem_iris], selection);
-    if iris_slots == 0 {
-        return;
-    }
-
-    let row_bytes = viewport.row_bytes();
-    let mut eye_tasks = Vec::new();
     for (face_idx, face) in analysis.context.faces.iter().enumerate() {
-        if params.active_face >= 0.0 && params.active_face.round() as usize != face_idx {
-            continue;
-        }
         let f_slots = face_slot_mask(analysis, face_idx, iris_slots);
         if f_slots == 0 {
             continue;
         }
-        let Some(reg) = face.regions else {
-            continue;
-        };
+        let Some(reg) = face.regions else { continue };
+        let iris_planes = table.collect_planes(bank, sem_iris, f_slots);
         for eye in [reg.eye_l, reg.eye_r] {
             if eye[2] <= 1.0 {
                 continue;
@@ -389,111 +274,107 @@ fn apply_contact_lens_overlay(
                 cx_u + ir_u * 1.5,
                 cy_v + ir_v * 1.5,
             );
-            if bounds.0 < bounds.1 && bounds.2 < bounds.3 {
-                eye_tasks.push(EyeContactTask {
-                    f_slots,
-                    cx_u,
-                    cy_v,
-                    ir_u,
-                    ir_v,
-                    bounds,
-                });
-            }
-        }
-    }
-
-    let any_overlap =
-        active_contact_layers.len() > 1 && any_boxes_overlap(&eye_tasks, |t| t.bounds);
-    let apply_eye = |rgba: &mut [u8], task: EyeContactTask, layers: &[(f32, [f32; 3])]| {
-        let iris_planes = table.collect_planes(bank, sem_iris, task.f_slots);
-        let (fx0, fx1, _, _) = task.bounds;
-        dispatch_overlay_rows(rgba, row_bytes, task.bounds, |y, row| {
-            let v_out = viewport.pixel_v(y);
-            let row_map = viewport.mapper.row_mapper(v_out);
-            for x in fx0..fx1 {
-                let Some((u, v)) = row_map.map_u(viewport.pixel_u(x)) else {
-                    continue;
-                };
-                let (i00, i10, i01, i11, tx, ty) =
-                    plane_bilinear_coords(viewport.pw, viewport.ph, u, v);
-                let im = sample_planes_at(&iris_planes, i00, i10, i01, i11, tx, ty);
-                if im <= 0.02 {
-                    continue;
+            dispatch_overlay_rows(rgba, viewport.row_bytes(), bounds, |y, row| {
+                let row_map = viewport.mapper.row_mapper(viewport.pixel_v(y));
+                for x in bounds.0..bounds.1 {
+                    let Some((u, v)) = row_map.map_u(viewport.pixel_u(x)) else {
+                        continue;
+                    };
+                    let r = ((u - cx_u) / ir_u.max(1e-5)).hypot((v - cy_v) / ir_v.max(1e-5));
+                    let ring = smoothstep(0.26, 0.44, r) * (1.0 - smoothstep(0.80, 0.98, r));
+                    if ring <= MASK_CUTOFF {
+                        continue;
+                    }
+                    let (x0, y0, x1, y1, tx, ty) =
+                        plane_bilinear_coords(viewport.pw, viewport.ph, u, v);
+                    let im = sample_planes_at(&iris_planes, x0, y0, x1, y1, tx, ty);
+                    let pixel = &mut row[x * 4..];
+                    let luma =
+                        rgb_to_luma_rec601(pixel[0] as f32, pixel[1] as f32, pixel[2] as f32)
+                            / 255.0;
+                    let keep = 1.0 - smoothstep(0.68, 0.90, luma);
+                    layer.blend(pixel, &[im], &[ring * keep], false);
                 }
-                let r = ((u - task.cx_u) / task.ir_u.max(1e-5))
-                    .hypot((v - task.cy_v) / task.ir_v.max(1e-5));
-                // Keep central pupil dark & natural; tint annular iris band (0.34..0.92)
-                let ring = smoothstep(0.26, 0.44, r) * (1.0 - smoothstep(0.80, 0.98, r));
-                if ring <= 0.01 {
-                    continue;
-                }
-                for &(amt, shade) in layers {
-                    blend_contact(row, x * 4, im, ring, amt, shade);
-                }
-            }
-        });
-    };
-
-    if any_overlap {
-        for layer in &active_contact_layers {
-            for &task in &eye_tasks {
-                apply_eye(rgba, task, std::slice::from_ref(layer));
-            }
-        }
-    } else {
-        for &task in &eye_tasks {
-            apply_eye(rgba, task, &active_contact_layers);
+            });
         }
     }
 }
 
-#[inline]
-fn blend_lip(rgba: &mut [u8], idx: usize, eff: f32, lip_amt: f32, shade: [f32; 3]) {
-    let sr = rgba[idx] as f32 / 255.0;
-    let sg = rgba[idx + 1] as f32 / 255.0;
-    let sb = rgba[idx + 2] as f32 / 255.0;
-    let sl = rgb_to_luma_rec601(sr, sg, sb);
-    // Preserve natural lip gloss highlights while tinting rich velvet pigment
-    let gloss_keep = 1.0 - 0.42 * smoothstep(0.62, 0.92, sl);
-    let w = (eff * lip_amt * 0.78 * gloss_keep).clamp(0.0, 0.85);
-    // SoftLight + Multiply blend preserves lip texture & creases
-    let blend = |s: f32, c: f32| -> f32 {
-        let mul_v = s * (0.45 + 0.72 * c);
-        let soft = (1.0 - 2.0 * c) * s * s + 2.0 * c * s;
-        (0.55 * soft + 0.45 * mul_v).clamp(0.0, 1.0)
-    };
-    rgba[idx] = ((sr * (1.0 - w) + blend(sr, shade[0]) * w) * 255.0 + 0.5).clamp(0.0, 255.0) as u8;
-    rgba[idx + 1] =
-        ((sg * (1.0 - w) + blend(sg, shade[1]) * w) * 255.0 + 0.5).clamp(0.0, 255.0) as u8;
-    rgba[idx + 2] =
-        ((sb * (1.0 - w) + blend(sb, shade[2]) * w) * 255.0 + 0.5).clamp(0.0, 255.0) as u8;
-}
-
-#[inline]
-fn blend_blush(rgba: &mut [u8], idx: usize, fm: f32, g: f32, blush_amt: f32, shade: [f32; 3]) {
-    let w = (fm * g * blush_amt * 0.42).clamp(0.0, 0.50);
-    for c in 0..3 {
-        let s = rgba[idx + c] as f32 / 255.0;
-        let mul_v = s * (0.65 + 0.55 * shade[c]);
-        let out = (s * (1.0 - w) + mul_v * w).clamp(0.0, 1.0);
-        rgba[idx + c] = (out * 255.0 + 0.5).clamp(0.0, 255.0) as u8;
+impl Layer {
+    /// Inputs contain only selected mask channels. FILPMASK flips the clamped primary only.
+    #[inline]
+    fn blend(self, dst: &mut [u8], primary: &[f32], extra: &[f32], filpmask: bool) {
+        let mask = |channels: &[f32]| channels.iter().sum::<f32>().clamp(0.0, 1.0);
+        let primary = mask(primary);
+        let primary = if filpmask { 1.0 - primary } else { primary };
+        let m = self.degree * primary * mask(extra);
+        if m <= MASK_CUTOFF {
+            return;
+        }
+        let base = std::array::from_fn(|i| f32::from(dst[i]) / 255.0);
+        let out = filter_rgb(self.filter, base, self.shade);
+        for i in 0..3 {
+            dst[i] = ((base[i] * (1.0 - m) + out[i] * m) * 255.0).round() as u8;
+        }
     }
 }
 
-#[inline]
-fn blend_contact(rgba: &mut [u8], idx: usize, im: f32, ring: f32, con_amt: f32, shade: [f32; 3]) {
-    let sr = rgba[idx] as f32 / 255.0;
-    let sg = rgba[idx + 1] as f32 / 255.0;
-    let sb = rgba[idx + 2] as f32 / 255.0;
-    let sl = rgb_to_luma_rec601(sr, sg, sb);
-    // Protect bright specular catchlights inside iris
-    let spec_keep = 1.0 - smoothstep(0.68, 0.90, sl);
-    let w = (im * ring * con_amt * 0.72 * spec_keep).clamp(0.0, 0.78);
-    let boost = (0.35 + 1.45 * sl).clamp(0.25, 1.35);
-    rgba[idx] = ((sr * (1.0 - w) + (shade[0] * boost).min(1.0) * w) * 255.0 + 0.5)
-        .clamp(0.0, 255.0) as u8;
-    rgba[idx + 1] = ((sg * (1.0 - w) + (shade[1] * boost).min(1.0) * w) * 255.0 + 0.5)
-        .clamp(0.0, 255.0) as u8;
-    rgba[idx + 2] = ((sb * (1.0 - w) + (shade[2] * boost).min(1.0) * w) * 255.0 + 0.5)
-        .clamp(0.0, 255.0) as u8;
+fn filter_rgb(filter: FilterType, base: [f32; 3], source: [f32; 3]) -> [f32; 3] {
+    use FilterType::*;
+    fn overlay(x: f32, y: f32) -> f32 {
+        if x < 0.5 {
+            2.0 * x * y
+        } else {
+            1.0 - 2.0 * (1.0 - x) * (1.0 - y)
+        }
+    }
+    fn burn(x: f32, y: f32) -> f32 {
+        if y == 0.0 {
+            0.0
+        } else {
+            (1.0 - (1.0 - x) / y).max(0.0)
+        }
+    }
+    fn dodge(x: f32, y: f32) -> f32 {
+        if y == 1.0 {
+            1.0
+        } else {
+            (x / (1.0 - y)).min(1.0)
+        }
+    }
+    fn lightness([r, g, b]: [f32; 3]) -> f32 {
+        (r.max(g).max(b) + r.min(g).min(b)) * 0.5
+    }
+    if filter == Color {
+        // At fixed H,S the RGB offsets from L scale with min(L, 1-L).
+        let l = lightness(base);
+        let s = lightness(source);
+        let scale = l.min(1.0 - l) / s.min(1.0 - s).max(1e-7);
+        return source.map(|v| l + (v - s) * scale);
+    }
+    std::array::from_fn(|i| {
+        let (x, y) = (base[i], source[i]);
+        match filter {
+            Normal => y,
+            Multiply => x * y,
+            // Same branches as s6_common.wgsl::softlight.
+            SoftLight if y < 0.5 => 2.0 * x * y + x * x * (1.0 - 2.0 * y),
+            SoftLight => x.sqrt() * (2.0 * y - 1.0) + 2.0 * x * (1.0 - y),
+            Lighten => x.max(y),
+            Screen => 1.0 - (1.0 - x) * (1.0 - y),
+            Overlay => overlay(x, y),
+            ColorBurn => burn(x, y),
+            VividLight if y < 0.5 => burn(x, 2.0 * y),
+            VividLight => dodge(x, 2.0 * (y - 0.5)),
+            Darken => x.min(y),
+            HardLight => overlay(y, x),
+            ColorDodge => dodge(x, y),
+            Color => unreachable!(),
+            LinearLight if y < 0.5 => (x + 2.0 * y - 1.0).max(0.0),
+            LinearLight => (x + 2.0 * (y - 0.5)).min(1.0),
+            Add => (x + y).min(1.0),
+            PinLight if y < 0.5 => x.min(2.0 * y),
+            PinLight => x.max(2.0 * (y - 0.5)),
+        }
+    })
 }
