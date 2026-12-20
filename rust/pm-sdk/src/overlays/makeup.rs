@@ -1,4 +1,4 @@
-//! Display-domain CPU makeup for the v1 swatch palettes.
+//! Display-domain makeup. Legacy swatches and typed catalog choices share mask ownership.
 
 use super::palettes::{
     rgb_to_luma_rec601, smoothstep, BLUSH_SHADES, CONTACT_SHADES, LIPSTICK_SHADES, MAKEUP_THEMES,
@@ -7,10 +7,13 @@ use super::semantic_cache::{
     face_slot_mask, plane_bilinear_coords, sample_planes_at, CachedSemanticBounds, FrameViewport,
     SlotSelection,
 };
+use crate::{
+    FilterId, FilterType, LayerChoice, LipChoice, LipFinish, MakeupPresetsV2, OverrideState,
+};
+use anyhow::{ensure, Context, Result};
 use pm_ai::analyzer::PhotoAnalysis;
 use pm_ai::body_parser::LocalToneSemantic;
 use pm_engine::AdjustParams;
-use pm_render_contract::makeup_presets::{FilterType, OverrideState};
 use pm_render_contract::semantics::Bank;
 use rayon::prelude::*;
 
@@ -24,14 +27,192 @@ struct Layer {
     filter: FilterType,
 }
 
-pub(super) struct ResolvedMakeup {
+#[derive(Clone, Copy, Default)]
+pub(crate) struct ResolvedMakeup {
+    pending_lip: Option<LipChoice>,
     blush: Option<Layer>,
     contact: Option<Layer>,
     lip: Option<Layer>,
 }
 
+// Catalog keys in PM swatch order. Blush 10 is MUBL000000010; key 5 uses
+// the blush swatch, never the legacy contour hint.
+const THEME_IDS: [u8; 7] = [1, 2, 4, 13, 6, 12, 24];
+const BLUSH_IDS: [u8; 7] = [10, 8, 5, 6, 3, 7, 9];
+const CONTACT_IDS: [u8; 8] = [1, 3, 2, 5, 6, 7, 8, 4];
+const LIP_IDS: [u8; 10] = [9, 5, 12, 10, 6, 8, 11, 13, 1, 2];
+
+fn degree(value: f32) -> Result<f32> {
+    ensure!(
+        (0.0..=100.0).contains(&value),
+        "makeup degree must be in [0,100]"
+    );
+    Ok(value / 100.0)
+}
+
+fn layer(
+    choice: LayerChoice<u8>,
+    ids: &[u8],
+    palette: &[[f32; 3]],
+    default: FilterType,
+) -> Result<Layer> {
+    let index = ids
+        .iter()
+        .position(|&id| id == choice.id)
+        .with_context(|| format!("unknown makeup layer ID {}", choice.id))?;
+    Ok(Layer {
+        shade: palette[index],
+        degree: degree(choice.degree)?,
+        filter: choice.filter_type.map_or(default, FilterId::family),
+    })
+}
+
+pub(crate) fn resolve_makeup(p: &AdjustParams) -> Result<ResolvedMakeup> {
+    let Some(presets) = p.makeup_presets else {
+        return Ok(ResolvedMakeup::legacy(p));
+    };
+    ensure!(
+        [
+            p.makeup_theme,
+            p.makeup_theme_amount,
+            p.makeup_lip_color,
+            p.makeup_lip_amount,
+            p.makeup_contact_preset,
+            p.makeup_contact_amount,
+            p.makeup_blush_color,
+            p.makeup_blush_amount
+        ]
+        .iter()
+        .all(|&v| v == 0.0),
+        "makeupPresets conflicts with legacy makeup controls"
+    );
+    ResolvedMakeup::default().with_overrides(presets)
+}
+
+pub(crate) fn face_layers(
+    session: &crate::Session,
+    recipe: &crate::Recipe,
+) -> Result<Vec<(usize, ResolvedMakeup)>> {
+    if recipe.makeup_face_overrides.is_empty() {
+        return Ok(Vec::new());
+    }
+    let snapshot = session.gingiva_snapshot()?;
+    let analysis = session
+        .doc
+        .analysis
+        .as_ref()
+        .context("missing makeup analysis")?;
+    let base = resolve_makeup(&recipe.params)?;
+    let slots = analysis.slot_faces();
+    let mut layers = vec![base; slots.len()];
+    for entry in &recipe.makeup_face_overrides {
+        let index = snapshot
+            .face_ids()
+            .iter()
+            .position(|&id| id == entry.face_id)
+            .with_context(|| format!("unknown makeup face {}", entry.face_id))?;
+        let slot = slots
+            .iter()
+            .position(|&face| face == index as i32)
+            .with_context(|| format!("unmapped makeup face {}", entry.face_id))?;
+        layers[slot] = base.with_overrides(entry.makeup_presets)?;
+    }
+    let active = recipe.params.active_face;
+    let mut selected = Vec::new();
+    for (slot, &face) in slots.iter().enumerate() {
+        if face >= 0 && (active < 0.0 || active.round() as i32 == face) {
+            layers[slot].require_materials()?;
+            selected.push((slot, layers[slot]));
+        }
+    }
+    Ok(selected)
+}
+
 impl ResolvedMakeup {
-    pub(super) fn new(p: &AdjustParams) -> Self {
+    fn with_overrides(mut self, presets: MakeupPresetsV2) -> Result<Self> {
+        ensure!(
+            presets.catalog_version == 2,
+            "unsupported makeup catalog version"
+        );
+        match presets.theme {
+            OverrideState::Unset => (),
+            OverrideState::None => self = Self::default(),
+            OverrideState::Preset(theme) => {
+                let i = THEME_IDS
+                    .iter()
+                    .position(|&id| id == theme.id)
+                    .context("unknown makeup theme")?;
+                degree(theme.degree)?;
+                let t = &MAKEUP_THEMES[i];
+                self = Self::default().with_overrides(MakeupPresetsV2 {
+                    blush: OverrideState::Preset(LayerChoice {
+                        id: if t.blush_id == 8 {
+                            5
+                        } else {
+                            BLUSH_IDS[t.blush_id - 1]
+                        },
+                        degree: theme.degree * t.blush_weight,
+                        filter_type: None,
+                    }),
+                    contact: OverrideState::Preset(LayerChoice {
+                        id: CONTACT_IDS[t.contact_id - 1],
+                        degree: theme.degree * t.contact_weight,
+                        filter_type: None,
+                    }),
+                    lip: OverrideState::Preset(LipChoice {
+                        shade: LIP_IDS[t.lip_id - 1].try_into().expect("PM theme shade"),
+                        finish: LipFinish::Satin,
+                        degree: theme.degree * t.lip_weight,
+                        filter_type: None,
+                    }),
+                    ..Default::default()
+                })?;
+            }
+        }
+        self.blush = match presets.blush {
+            OverrideState::Unset => self.blush,
+            OverrideState::None => None,
+            OverrideState::Preset(c) => {
+                Some(layer(c, &BLUSH_IDS, &BLUSH_SHADES, FilterType::Multiply)?)
+            }
+        }
+        .filter(|l| l.degree > MASK_CUTOFF);
+        self.contact = match presets.contact {
+            OverrideState::Unset => self.contact,
+            OverrideState::None => None,
+            OverrideState::Preset(c) => {
+                Some(layer(c, &CONTACT_IDS, &CONTACT_SHADES, FilterType::Normal)?)
+            }
+        }
+        .filter(|l| l.degree > MASK_CUTOFF);
+        if !presets.lip.is_unset() {
+            self.pending_lip = presets.lip.resolve(None);
+            if let Some(c) = &mut self.pending_lip {
+                degree(c.degree)?;
+                c.degree = c
+                    .finish
+                    .clamp_degree(usize::from(c.shade.get()), c.degree)
+                    .context("invalid lipstick shade or degree")?;
+                if c.degree <= MASK_CUTOFF * 100.0 {
+                    self.pending_lip = None;
+                }
+            }
+        }
+        Ok(self)
+    }
+
+    pub(crate) fn require_materials(&self) -> Result<()> {
+        if let Some(c) = self.pending_lip {
+            anyhow::bail!(
+                "lip shade {} {:?} requires an unavailable v2 finish material",
+                c.shade.get(),
+                c.finish
+            );
+        }
+        Ok(())
+    }
+
+    fn legacy(p: &AdjustParams) -> Self {
         let theme = (p.makeup_theme.round() as usize)
             .checked_sub(1)
             .and_then(|i| MAKEUP_THEMES.get(i));
@@ -54,6 +235,7 @@ impl ResolvedMakeup {
                 })
             };
         Self {
+            pending_lip: None,
             blush: resolve(
                 &BLUSH_SHADES,
                 FilterType::Multiply,
@@ -79,7 +261,10 @@ impl ResolvedMakeup {
     }
 
     pub(super) fn is_active(&self) -> bool {
-        self.blush.is_some() || self.contact.is_some() || self.lip.is_some()
+        self.blush.is_some()
+            || self.contact.is_some()
+            || self.lip.is_some()
+            || self.pending_lip.is_some()
     }
 
     pub(super) fn apply(

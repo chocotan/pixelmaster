@@ -27,11 +27,9 @@ pub(super) fn collect_eye_core_ops(m: &FaceMetrics<'_>, p: &LiquifyParams, ops: 
     let protect_eye = PROTECT_NOSE | PROTECT_MOUTH | PROTECT_SEM_HEAD;
 
     // Use the available lid clearance as the local arc gap for distance and position.
-    let ed_t = (p.eye_dist / 100.0).clamp(-1.0, 1.0);
-    if ed_t.abs() > 1e-4 {
-        let d = ed_t * 0.400000989;
-        let dl_amp = (-d * m.l_eh * yaw_l).min(0.65 * m.gap_radix_l);
-        let dr_amp = (d * m.r_eh * yaw_r).max(-0.65 * m.gap_radix_r);
+    let [left, right] = crate::warp::absolute_pair(p.eye_dist, p.eye_dist_left, p.eye_dist_right);
+    if left.abs() > 1e-4 {
+        let dl_amp = (-left * 0.400000989 * m.l_eh * yaw_l).min(0.65 * m.gap_radix_l);
         ops.push(op_push(
             frame.le,
             0.44 * iod,
@@ -39,6 +37,9 @@ pub(super) fn collect_eye_core_ops(m: &FaceMetrics<'_>, p: &LiquifyParams, ops: 
             mul(ex, dl_amp),
             protect_eye,
         ));
+    }
+    if right.abs() > 1e-4 {
+        let dr_amp = (right * 0.400000989 * m.r_eh * yaw_r).max(-0.65 * m.gap_radix_r);
         ops.push(op_push(
             frame.re,
             0.44 * iod,

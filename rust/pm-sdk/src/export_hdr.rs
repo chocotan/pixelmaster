@@ -12,7 +12,7 @@ impl Session {
             "HDR export does not yet support active AI retouch composition"
         );
         anyhow::ensure!(
-            !overlays::has_active_overlays(&recipe.params),
+            recipe.makeup_face_overrides.is_empty() && !overlays::has_active_overlays(&recipe.params),
             "HDR export does not yet support active overlays"
         );
         anyhow::ensure!(

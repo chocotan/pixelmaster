@@ -34,7 +34,9 @@ fn cached_mapping(
     publish: Option<&dyn RenderBackend>,
 ) -> Result<std::sync::Arc<pm_ai::warp::DenseWarpBuild>> {
     use std::sync::{Arc, Mutex, OnceLock};
-    let mut liquify = liquify_params_from_adjust(params);
+    let mut resolved = *params;
+    resolved.canonicalize_reshape_sides()?;
+    let mut liquify = liquify_params_from_adjust(&resolved);
     // 80036000 is already materialized on the source, never in the S1 field.
     liquify.gum_reduce = 0.0;
     liquify.gum_reduce_left = 0.0;
@@ -211,6 +213,8 @@ pub(crate) fn liquify_params_from_adjust(params: &AdjustParams) -> LiquifyParams
         chin_sharp: params.chin_sharp,
         eye_size: params.eye_size,
         eye_dist: params.eye_dist,
+        eye_dist_left: params.eye_dist_left,
+        eye_dist_right: params.eye_dist_right,
         nose_size: params.nose_size,
         mouth_size: params.mouth_size,
         mouth_width: params.mouth_width,
@@ -283,7 +287,11 @@ pub(crate) fn liquify_params_from_adjust(params: &AdjustParams) -> LiquifyParams
         mid_face: params.mid_face,
         lower_face: params.lower_face,
         forehead_width: params.forehead_width,
+        forehead_width_left: params.forehead_width_left,
+        forehead_width_right: params.forehead_width_right,
         forehead_height: params.forehead_height,
+        forehead_height_left: params.forehead_height_left,
+        forehead_height_right: params.forehead_height_right,
         pupil_size: params.pupil_size,
         eye_pos: params.eye_pos,
         nose_shift: params.nose_shift,
@@ -291,6 +299,8 @@ pub(crate) fn liquify_params_from_adjust(params: &AdjustParams) -> LiquifyParams
         mouth_m: params.mouth_m,
         mouth_tilt: params.mouth_tilt,
         brow_dist: params.brow_dist,
+        brow_dist_left: params.brow_dist_left,
+        brow_dist_right: params.brow_dist_right,
         brow_shape: params.brow_shape,
         body_fluency: params.body_fluency,
         chest_enlarge: params.chest_enlarge,

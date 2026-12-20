@@ -49,7 +49,7 @@ impl Rect {
         }
     }
 
-    fn indices(self, stride: usize) -> impl Iterator<Item = usize> {
+    pub(super) fn indices(self, stride: usize) -> impl Iterator<Item = usize> {
         (self.y..self.y + self.h).flat_map(move |y| {
             let start = y * stride + self.x;
             start..start + self.w
@@ -60,7 +60,6 @@ impl Rect {
 pub(super) struct SoftMask {
     pub rect: Rect,
     pub bytes: Vec<u8>,
-    pub mono: bool,
 }
 
 pub(super) fn select_no_face(
@@ -86,7 +85,11 @@ pub(super) fn select_no_face(
     best
 }
 
-fn skip_background(mask: &[u8], (w, h): (usize, usize), bg: (&[u8], usize, usize)) -> bool {
+pub(super) fn skip_background(
+    mask: &[u8],
+    (w, h): (usize, usize),
+    bg: (&[u8], usize, usize),
+) -> bool {
     let (bytes, bw, bh) = bg;
     if (w, h) != (bw, bh) || bytes.len() != mask.len() {
         return false;
@@ -205,7 +208,7 @@ fn resize<const C: usize>(src: &[[u8; C]], sw: usize, w: usize, h: usize) -> Vec
     out
 }
 
-fn monochrome(rgb: &[[u8; 3]], w: usize) -> bool {
+pub(super) fn monochrome(rgb: &[[u8; 3]], w: usize) -> bool {
     let mut values = Vec::with_capacity(4096);
     for pixel in resize(rgb, w, 64, 64) {
         let [r, g, b] = pixel.map(|v| v as f32 / 255.);
@@ -342,7 +345,7 @@ fn guided_tile(guide: &[[u8; 3]], signal: &[u8], out: &mut [u8], w: usize, tile:
     }
 }
 
-fn refine(mut mask: Vec<u8>, rgb: &[[u8; 3]], frame: Rect, mono: bool) -> Option<SoftMask> {
+fn refine(mut mask: Vec<u8>, rgb: &[[u8; 3]], frame: Rect) -> Option<SoftMask> {
     for m in &mut mask {
         *m = highlight(*m);
     }
@@ -398,34 +401,22 @@ fn refine(mut mask: Vec<u8>, rgb: &[[u8; 3]], frame: Rect, mono: bool) -> Option
     Some(SoftMask {
         rect: roi.offset(frame),
         bytes,
-        mono,
     })
 }
 
+pub(super) fn outer(hp: &[u8], w: usize) -> Option<Rect> {
+    let eroded = morph(hp, w, &[0, 2, 2, 2, 0], u8::min);
+    Some(bbox(&eroded, w)?.pad(31, w, hp.len() / w))
+}
+
 pub(super) fn prepare(
-    rgba: &[u8],
-    stride: usize,
-    frame: Rect,
+    rgb: &[[u8; 3]],
+    crop: Rect,
     mut mask: Vec<u8>,
     faces: bool,
-    bg_mistake_mask: Option<(&[u8], usize, usize)>,
 ) -> Option<SoftMask> {
-    let mut crop = frame;
     if faces {
-        if bg_mistake_mask.is_some_and(|bg| skip_background(&mask, (frame.w, frame.h), bg)) {
-            return None;
-        }
-        let outer = bbox(&morph(&mask, frame.w, &[0, 2, 2, 2, 0], u8::min), frame.w)?
-            .pad(31, frame.w, frame.h);
-        mask = outer.indices(frame.w).map(|i| mask[i]).collect();
-        crop = outer.offset(frame);
+        protect_hair_seam(&mut mask, rgb, crop.w);
     }
-    let rgb: Vec<_> = crop
-        .indices(stride)
-        .map(|i| [rgba[4 * i], rgba[4 * i + 1], rgba[4 * i + 2]])
-        .collect();
-    if faces {
-        protect_hair_seam(&mut mask, &rgb, crop.w);
-    }
-    refine(mask, &rgb, crop, faces && monochrome(&rgb, crop.w))
+    refine(mask, rgb, crop)
 }

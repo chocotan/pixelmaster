@@ -1,12 +1,12 @@
-//! Eyebrow and upper-face (forehead) Mode B warp op builders.
+//! Eyebrow and brow-distance Mode B warp op builders.
 
 use super::encode::{
-    feature_rotate, lr_signed, op_aniso_scale, op_push, signed_gain, FaceMetrics, LM194_FOREHEAD_LEFT,
-    LM194_FOREHEAD_RIGHT, LM194_FOREHEAD_TOP, LM_CONTOUR_L_TEMPLE, LM_CONTOUR_R_TEMPLE,
+    feature_rotate, lr_signed, op_aniso_scale, op_push, signed_gain, FaceMetrics,
+    LM_CONTOUR_L_TEMPLE, LM_CONTOUR_R_TEMPLE,
     LM_L_BROW_HEAD, LM_L_BROW_PEAK, LM_L_BROW_TAIL, LM_R_BROW_HEAD, LM_R_BROW_PEAK, LM_R_BROW_TAIL,
 };
 use crate::warp::{
-    add2, dot, len, mul, sub, LiquifyParams, WarpOp, PROTECT_EYES, PROTECT_MOUTH, PROTECT_NOSE,
+    add2, dot, len, mul, sub, LiquifyParams, WarpOp, PROTECT_MOUTH, PROTECT_NOSE,
     PROTECT_SEM_EYES, PROTECT_SEM_HEAD,
 };
 
@@ -157,21 +157,25 @@ pub(super) fn collect_brow_extended_ops(
     let frame = m.frame;
     let iod = frame.iod;
 
-    let bd_t = (p.brow_dist / 100.0).clamp(-1.0, 1.0);
-    if bd_t.abs() > 1e-4 {
-        let gap = m.gap_radix_l.min(m.gap_radix_r);
-        for (stations, sx, yaw) in [
+    let [left, right] = crate::warp::absolute_pair(p.brow_dist, p.brow_dist_left, p.brow_dist_right);
+    if left.abs() > 1e-4 || right.abs() > 1e-4 {
+        for (bd_t, gap, stations, sx, yaw) in [
             (
+                left, m.gap_radix_l,
                 [(lm[LM_L_BROW_HEAD], 1.0f32), (m.l_brow_mid, 0.92), (lm[LM_L_BROW_TAIL], 0.78)],
                 -1.0f32,
                 frame.yaw_l,
             ),
             (
+                right, m.gap_radix_r,
                 [(lm[LM_R_BROW_HEAD], 1.0f32), (m.r_brow_mid, 0.92), (lm[LM_R_BROW_TAIL], 0.78)],
                 1.0f32,
                 frame.yaw_r,
             ),
         ] {
+            if bd_t.abs() <= 1e-4 {
+                continue;
+            }
             for (pt, w) in stations {
                 ops.push(op_push(
                     pt,
@@ -199,56 +203,6 @@ pub(super) fn collect_brow_extended_ops(
                 0.22 * iod,
                 mul(frame.ey, -signed_gain(bsh_t, 0.650009990, 1.100000978) * 0.045 * iod * yaw),
                 PROTECT_BROW,
-            ));
-        }
-    }
-}
-
-/// Section 17b: Forehead height (`forehead_height`) and width (`forehead_width`).
-pub(super) fn collect_forehead_ops(m: &FaceMetrics<'_>, p: &LiquifyParams, ops: &mut Vec<WarpOp>) {
-    let frame = m.frame;
-    let ex = frame.ex;
-    let ey = frame.ey;
-    let bw = frame.bw;
-    let fh = frame.fh;
-    let protect_fh = PROTECT_EYES | PROTECT_NOSE | PROTECT_MOUTH | PROTECT_SEM_HEAD;
-
-    let lm194 = m
-        .face
-        .landmarks_194
-        .as_deref()
-        .filter(|pts| pts.len() == 194 && pts.iter().flatten().all(|v| v.is_finite()));
-
-    let fhh_t = (p.forehead_height / 100.0).clamp(-1.0, 1.0);
-    if fhh_t.abs() > 1e-4 {
-        let fh_center = lm194
-            .map(|pts| pts[LM194_FOREHEAD_TOP])
-            .unwrap_or_else(|| add2(m.eye_mid, mul(ey, -0.58 * fh)));
-        ops.push(op_push(
-            fh_center,
-            0.65 * bw,
-            0.36 * fh,
-            mul(ey, -fhh_t * 0.085 * fh),
-            protect_fh,
-        ));
-    }
-
-    let fhw_t = (p.forehead_width / 100.0).clamp(-1.0, 1.0);
-    if fhw_t.abs() > 1e-4 {
-        let fh_l = lm194
-            .map(|pts| pts[LM194_FOREHEAD_LEFT])
-            .unwrap_or_else(|| add2(add2(m.eye_mid, mul(ey, -0.45 * fh)), mul(ex, -0.46 * bw)));
-        let fh_r = lm194
-            .map(|pts| pts[LM194_FOREHEAD_RIGHT])
-            .unwrap_or_else(|| add2(add2(m.eye_mid, mul(ey, -0.45 * fh)), mul(ex, 0.46 * bw)));
-        for (pt, sx, yaw) in [(fh_l, -1.0f32, frame.yaw_l), (fh_r, 1.0f32, frame.yaw_r)] {
-            let sh = fhw_t * 0.048 * bw * yaw;
-            ops.push(op_push(
-                pt,
-                0.34 * bw,
-                0.28 * fh,
-                mul(ex, sx * sh),
-                protect_fh,
             ));
         }
     }

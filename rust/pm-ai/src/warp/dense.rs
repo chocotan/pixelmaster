@@ -17,6 +17,7 @@ mod cache;
 mod contour;
 mod cranial;
 mod cranial_mesh_common;
+mod forehead;
 mod crown_mesh;
 mod crown_topology;
 mod execute;

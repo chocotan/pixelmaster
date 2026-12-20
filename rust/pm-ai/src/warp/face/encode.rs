@@ -55,9 +55,6 @@ pub(super) const LM_R_BROW_TAIL: usize = 101;
 pub(super) const LM_R_BROW_MID_BOT: usize = 104;
 
 // Dense 194-point forehead arch anchors.
-pub(super) const LM194_FOREHEAD_RIGHT: usize = 148;
-pub(super) const LM194_FOREHEAD_TOP: usize = 153;
-pub(super) const LM194_FOREHEAD_LEFT: usize = 158;
 
 /// Precomputed anatomical clearances and midpoints shared across organ op builders.
 pub(super) struct FaceMetrics<'a> {

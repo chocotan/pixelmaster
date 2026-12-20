@@ -154,6 +154,7 @@ impl SyncEpochGuard {
         let Recipe {
             version,
             params,
+            makeup_face_overrides,
             curves,
             local_curves,
             dcp_profile_path,
@@ -163,6 +164,7 @@ impl SyncEpochGuard {
         let bytes = serde_json::to_vec(&(
             version,
             params,
+            makeup_face_overrides,
             curves,
             local,
             dcp_profile_path,

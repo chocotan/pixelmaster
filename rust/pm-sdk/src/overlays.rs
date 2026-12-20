@@ -3,9 +3,13 @@
 //!   - #37c Skin Tone Eyedropper Target Color & 64×64 ROI `>0.3` skin-mask color sampler
 //!   - #42a Cosmetic Makeup Suite (Theme + Lipstick + Cheek Blush + Contact Lenses)
 
+mod hair_bg;
+pub use hair_bg::{align_bg_to_hp, BgModify, ModifyPlane};
+pub(crate) use hair_bg::HairState;
 mod hair_color_mask;
 mod hair_skin;
 mod makeup;
+pub(crate) use makeup::{face_layers, resolve_makeup};
 mod palettes;
 mod semantic_cache;
 
@@ -41,7 +45,7 @@ fn active_hair_color(params: &AdjustParams) -> bool {
 pub fn has_active_overlays(params: &AdjustParams) -> bool {
     active_hair_color(params)
         || params.skin_picker_amount > 0.1
-        || makeup::ResolvedMakeup::new(params).is_active()
+        || resolve_makeup(params).map_or(true, |m| m.is_active())
 }
 
 /// Apply `#76b` 13-color hair tint, `#37c` skin-picker tone match,
@@ -62,7 +66,7 @@ pub fn apply_frame_overlays(
 ) -> anyhow::Result<()> {
     apply_frame_overlays_with_optical(
         rgba, frame_w, frame_h, origin_x, origin_y, region_w, region_h, full_w, full_h, analysis,
-        params, None,
+        params, None, None,
     )
 }
 
@@ -80,14 +84,30 @@ pub(crate) fn apply_frame_overlays_with_optical(
     analysis: Option<&PhotoAnalysis>,
     params: &AdjustParams,
     optical: Option<std::sync::Arc<pm_render_contract::OpticalCorrectionLut>>,
+    context: Option<(&crate::Session, &crate::Recipe)>,
 ) -> anyhow::Result<()> {
-    let makeup = makeup::ResolvedMakeup::new(params);
-    if !active_hair_color(params) && params.skin_picker_amount <= 0.1 && !makeup.is_active() {
+    let makeup = resolve_makeup(params)?;
+    let hair_session = context.map(|(session, _)| session);
+    let per_face = match context {
+        Some((session, recipe)) if !recipe.makeup_face_overrides.is_empty() => {
+            Some(face_layers(session, recipe)?)
+        }
+        _ => {
+            makeup.require_materials()?;
+            None
+        }
+    };
+    if !active_hair_color(params) && params.skin_picker_amount <= 0.1 && !makeup.is_active() && per_face.is_none() {
         return Ok(());
     }
     let Some(analysis) = analysis else {
         return Ok(());
     };
+    if active_hair_color(params) && !analysis.context.faces.is_empty() {
+        if let Some(session) = hair_session.filter(|s| s.doc.hair.enabled()) {
+            session.doc.hair.background(session.gingiva_snapshot()?.install())?;
+        }
+    }
     let Some(bank) = semantic_bank(analysis) else {
         return Ok(());
     };
@@ -116,10 +136,18 @@ pub(crate) fn apply_frame_overlays_with_optical(
     let table = cached_semantic_bounds_for_analysis(analysis, bank, viewport.pw, viewport.ph);
 
     if active_hair_color(params) {
-        hair_skin::apply_hair_color(rgba, bank, analysis, &table, &viewport, selection, params);
+        hair_skin::apply_hair_color(
+            rgba, bank, analysis, &table, &viewport, selection, params, hair_session,
+        )?;
     }
     hair_skin::apply_skin_overlay(rgba, bank, &table, &viewport, selection, params);
-    makeup.apply(rgba, bank, analysis, &table, &viewport, selection);
+    if let Some(layers) = per_face {
+        for (slot, layer) in layers {
+            layer.apply(rgba, bank, analysis, &table, &viewport, SlotSelection::Selected(slot));
+        }
+    } else {
+        makeup.apply(rgba, bank, analysis, &table, &viewport, selection);
+    }
     Ok(())
 }
 

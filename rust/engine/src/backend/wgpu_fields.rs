@@ -170,6 +170,9 @@ pub(crate) const FIELDS: &[(&str, Disposition)] = &[
     ("chinSharp", Disposition::DeferredPhase2or3),
     ("eyeSize", Disposition::DeferredPhase2or3),
     ("eyeDist", Disposition::DeferredPhase2or3),
+    ("eyeDistLeft", Disposition::DeferredPhase2or3),
+    ("eyeDistRight", Disposition::DeferredPhase2or3),
+    ("reshapeSidesVersion", Disposition::Supported),
     ("noseSize", Disposition::DeferredPhase2or3),
     ("mouthSize", Disposition::DeferredPhase2or3),
     ("mouthWidth", Disposition::DeferredPhase2or3),
@@ -288,7 +291,11 @@ pub(crate) const FIELDS: &[(&str, Disposition)] = &[
     ("midFace", Disposition::DeferredPhase2or3),
     ("lowerFace", Disposition::DeferredPhase2or3),
     ("foreheadWidth", Disposition::DeferredPhase2or3),
+    ("foreheadWidthLeft", Disposition::DeferredPhase2or3),
+    ("foreheadWidthRight", Disposition::DeferredPhase2or3),
     ("foreheadHeight", Disposition::DeferredPhase2or3),
+    ("foreheadHeightLeft", Disposition::DeferredPhase2or3),
+    ("foreheadHeightRight", Disposition::DeferredPhase2or3),
     ("pupilSize", Disposition::DeferredPhase2or3),
     ("eyePos", Disposition::DeferredPhase2or3),
     ("noseShift", Disposition::DeferredPhase2or3),
@@ -296,6 +303,8 @@ pub(crate) const FIELDS: &[(&str, Disposition)] = &[
     ("mouthM", Disposition::DeferredPhase2or3),
     ("mouthTilt", Disposition::DeferredPhase2or3),
     ("browDist", Disposition::DeferredPhase2or3),
+    ("browDistLeft", Disposition::DeferredPhase2or3),
+    ("browDistRight", Disposition::DeferredPhase2or3),
     ("browShape", Disposition::DeferredPhase2or3),
     ("bodyFluency", Disposition::DeferredPhase2or3),
     ("chestEnlarge", Disposition::DeferredPhase2or3),
@@ -380,6 +389,7 @@ pub(crate) const FIELDS: &[(&str, Disposition)] = &[
     ("face3dYaw", Disposition::DeferredPhase2or3),
     ("face3dRoll", Disposition::DeferredPhase2or3),
     ("smile3d", Disposition::DeferredPhase2or3),
+    ("makeupPresets", Disposition::DeferredPhase2or3),
     ("makeupLipColor", Disposition::DeferredPhase2or3),
     ("makeupLipAmount", Disposition::DeferredPhase2or3),
     ("makeupBlushColor", Disposition::DeferredPhase2or3),
@@ -424,7 +434,10 @@ pub(crate) fn validate_supported(params: &AdjustParams, has_geometry: bool) -> R
     super::portrait::pack(params)?;
     static DEFAULT: std::sync::OnceLock<serde_json::Value> = std::sync::OnceLock::new();
     let default = DEFAULT.get_or_init(|| serde_json::to_value(AdjustParams::default()).unwrap());
-    let value = serde_json::to_value(params)?;
+    let mut effective = *params;
+    effective.canonicalize_reshape_sides()?;
+    effective.normalize_reshape_key();
+    let value = serde_json::to_value(effective)?;
     for (name, value) in value
         .as_object()
         .expect("AdjustParams serializes to object")

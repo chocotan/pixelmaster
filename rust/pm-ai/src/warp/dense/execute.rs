@@ -1,5 +1,6 @@
 use super::contour::CanonicalContourField;
 use super::cranial::CranialArchField;
+use super::forehead::ForeheadField;
 use super::crown_mesh::CrownMeshField;
 use super::hair_volume_mesh::HairVolumeMeshField;
 use super::jacobian::enforce_jacobian_safety_in_bbox;
@@ -64,6 +65,7 @@ pub(super) fn build_face_only_dense_with_bounds(
         crown: Option<CrownMeshField>,
         uv_mesh: Option<UvMeshField>,
         contour: Option<CanonicalContourField>,
+        forehead: Option<ForeheadField>,
         tps_sym: Option<TpsSymmetryField>,
         eye_sym_tables: Vec<[[f32; 4]; 64]>,
         organ_tables: Vec<[[f32; 4]; 64]>,
@@ -119,6 +121,7 @@ pub(super) fn build_face_only_dense_with_bounds(
         };
         let flow_bounds = flow.map_or([0.0; 4], FaceFlowField::source_bounds);
         let slim_handled = uv_has_face_lift || flow.is_some();
+        let forehead = frame.as_ref().and_then(|fr| ForeheadField::build(f, fr, liquify));
         let contour = frame.as_ref().and_then(|fr| {
             CanonicalContourField::build(
                 f,
@@ -186,6 +189,7 @@ pub(super) fn build_face_only_dense_with_bounds(
             || crown.is_some()
             || uv_mesh.is_some()
             || contour.is_some()
+            || forehead.is_some()
             || tps_sym.is_some()
             || !eye_sym_tables.is_empty()
             || !organ_tables.is_empty()
@@ -202,6 +206,7 @@ pub(super) fn build_face_only_dense_with_bounds(
                 crown,
                 uv_mesh,
                 contour,
+                forehead,
                 tps_sym,
                 eye_sym_tables,
                 organ_tables,
@@ -253,6 +258,9 @@ pub(super) fn build_face_only_dense_with_bounds(
         }
         if let Some(cf) = &fe.contour {
             extend_box(cf.bounds());
+        }
+        if let Some(fh) = &fe.forehead {
+            extend_box(fh.bounds());
         }
         if let Some(sym) = &fe.tps_sym {
             extend_box(sym.bounds());
@@ -402,6 +410,10 @@ pub(super) fn build_face_only_dense_with_bounds(
                                 cf.eval(px, py, guard_ref, g_fx, g_fy, fscale_x, fscale_y);
                             px += cdx;
                             py += cdy;
+                        }
+                        // F35–38 share one inverse lookup so width and height move the same vertices.
+                        if let Some(fh) = &fe.forehead {
+                            [px, py] = fh.source(px, py);
                         }
                         // Layer 3.4: Post-symmetry eye harmonization (`eye_sym` computed on
                         // `tps_sym`-warped landmarks; backward-before-TPS == forward-after-TPS).

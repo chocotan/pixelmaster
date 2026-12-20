@@ -59,7 +59,7 @@ pub(crate) struct LoadedDocument {
     pub dcp_content_sha256: Option<[u8; 32]>,
     pub raw_color_meta: Option<RawColorMeta>,
     pub analysis: Option<Arc<PhotoAnalysis>>,
-    pub gingiva: Option<(u64, Vec<Option<pm_ai::warp::gingiva::Landmarks>>)>,
+    pub gingiva: crate::session::gingiva::GingivaState,
     pub analysis_scope: Option<pm_ai::analyzer::AnalysisScope>,
     pub analysis_payload_key: Option<String>,
     pub analysis_contract: Option<crate::execution::InstalledAnalysisContract>,
@@ -67,6 +67,7 @@ pub(crate) struct LoadedDocument {
     pub analysis_install_id: u64,
     pub open_analysis_install_id: Option<u64>,
     pub analysis_from_cache: bool,
+    pub hair: crate::overlays::HairState,
     pub export_generation: Option<u64>,
     pub last_crop: Option<pm_engine::crop::CropSettings>,
 }
@@ -232,7 +233,7 @@ impl LoadedDocument {
         self.dcp_content_sha256 = None;
         self.raw_color_meta = None;
         self.analysis = None;
-        self.gingiva = None;
+        self.gingiva = Default::default();
         self.analysis_scope = None;
         self.analysis_payload_key = None;
         self.analysis_contract = None;
@@ -240,6 +241,7 @@ impl LoadedDocument {
         self.analysis_install_id = 0;
         self.open_analysis_install_id = None;
         self.analysis_from_cache = false;
+        self.hair = Default::default();
         self.export_generation = None;
         self.last_crop = None;
     }
@@ -263,7 +265,7 @@ pub(crate) struct RendererSyncState {
     pub last_active_face: f32,
     pub skin_texture: Option<crate::masks::skin_texture::Published>,
     pub last_geometry_sig: Vec<f32>,
-    pub gingiva_active: bool,
+    pub gingiva_key: Option<(u64, u32, [u32; 2])>,
     pub body_support_sig: Vec<f32>,
     pub gpu_warp_deferred: bool,
     pub geometry_body_support: Option<pm_ai::warp::BodySupportReport>,
@@ -290,7 +292,7 @@ impl Default for RendererSyncState {
             last_active_face: -2.0,
             skin_texture: None,
             last_geometry_sig: Vec::new(),
-            gingiva_active: false,
+            gingiva_key: None,
             body_support_sig: Vec::new(),
             gpu_warp_deferred: false,
             geometry_body_support: None,

@@ -11,7 +11,7 @@ impl Session {
             || self.doc.analysis.as_ref().is_some_and(|a| !a.retouch_patches.is_empty());
         let provenance = self.render_preview_material_identity(&recipe.params, dir, uses_analysis)?;
         let encoded = serde_json::to_vec(&(recipe, out_w, out_h, options.max_width, options.max_height,
-            options.neutral_compare))?;
+            options.neutral_compare, self.doc.gingiva.revision(), self.doc.hair.cache_key()))?;
         let key = execution::ArtifactKey::new("render/base-preview", 2, &[&provenance.0, &encoded]);
         Ok(key.0.iter().map(|v| format!("{v:02x}")).collect())
     }
@@ -19,7 +19,7 @@ impl Session {
 
 fn base_uses_analysis(recipe: &Recipe) -> bool {
     let p = &recipe.params;
-    portrait_uses_analysis(p)
+    !recipe.makeup_face_overrides.is_empty() || portrait_uses_analysis(p)
         || !recipe.local_curves.is_empty() || p.lt_mask > 0.0
         || p.lt_adjustment_bank.iter().chain(p.lt_hsl_bank.iter()).any(|&v| v != 0.0)
         || p.lt_curve_active.iter().any(|&v| v != 0)
@@ -31,6 +31,7 @@ impl Session {
         let p = &recipe.params;
         self.doc.export_generation.is_some()
             || self.doc.custom_masks_need_analysis.load(Ordering::Acquire)
+            || !recipe.makeup_face_overrides.is_empty()
             || portrait_uses_analysis(p)
             || retouch::enabled_with_dir(p, self.config.retouch_models_dir.as_deref())
             || p.lt_adjustment_bank[..AI * CONTROLS].iter().any(|&v| v != 0.)
@@ -171,7 +172,7 @@ impl TypedRenderCommand for PreviewCommand {
                     overlays::apply_frame_overlays_with_optical(&mut f.rgba, f.width, f.height, 0, 0,
                         self.full_extent.0, self.full_extent.1, self.full_extent.0, self.full_extent.1,
                         session.doc.analysis.as_deref(), self.params.as_ref().unwrap(),
-                        session.sync.active_optical_lut.clone())?;
+                        session.sync.active_optical_lut.clone(), Some((session, recipe)))?;
                 }
                 if !self.base_hit {
                     if let Some(key) = self.cache_key.take() {

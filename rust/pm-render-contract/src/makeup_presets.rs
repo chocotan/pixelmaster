@@ -1,5 +1,7 @@
 //! 7.3 display-domain makeup presets. Reference order keys are immutable.
 
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum FilterType {
     Normal,
@@ -80,15 +82,40 @@ pub const PM_SEQUENCE: [u32; 15] = [
     REFERENCE_NORDER_FACE_STEREO,
 ];
 
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum OverrideState<T> {
-    #[default]
     Unset,
     None,
     Preset(T),
 }
 
+impl<T> Default for OverrideState<T> {
+    fn default() -> Self {
+        Self::Unset
+    }
+}
+
+impl<T: Serialize> Serialize for OverrideState<T> {
+    fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        match self {
+            Self::Preset(value) => value.serialize(s),
+            Self::None => s.serialize_none(),
+            Self::Unset => Err(serde::ser::Error::custom("omit unset overrides")),
+        }
+    }
+}
+
+impl<'de, T: Deserialize<'de>> Deserialize<'de> for OverrideState<T> {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        Ok(Option::<T>::deserialize(d)?.map_or(Self::None, Self::Preset))
+    }
+}
+
 impl<T> OverrideState<T> {
+    pub fn is_unset(&self) -> bool {
+        matches!(self, Self::Unset)
+    }
+
     /// Only an untouched selector inherits the theme child, even at zero degree.
     pub fn resolve(self, theme_child: Option<T>) -> Option<T> {
         match self {
@@ -99,7 +126,8 @@ impl<T> OverrideState<T> {
     }
 }
 
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(try_from = "u8", into = "u8")]
 #[repr(u8)]
 pub enum LipFinish {
     Matte = 0,
@@ -111,6 +139,149 @@ pub enum LipFinish {
 }
 
 pub const MATTE_SHADE_CAPS: [u8; 13] = [65, 80, 100, 100, 85, 75, 75, 75, 90, 78, 65, 90, 85];
+
+impl TryFrom<u8> for LipFinish {
+    type Error = &'static str;
+    fn try_from(value: u8) -> Result<Self, Self::Error> {
+        match value {
+            0 => Ok(Self::Matte),
+            1 => Ok(Self::Satin),
+            2 => Ok(Self::Creamy),
+            3 => Ok(Self::Glossy),
+            4 => Ok(Self::Shimmer),
+            _ => Err("lip finish must be 0..=4"),
+        }
+    }
+}
+
+impl From<LipFinish> for u8 {
+    fn from(value: LipFinish) -> Self {
+        value as u8
+    }
+}
+
+/// Keep the original wire alias, even when two IDs dispatch to the same family.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "i32")]
+pub struct FilterId(u8);
+
+impl TryFrom<i32> for FilterId {
+    type Error = String;
+    fn try_from(id: i32) -> Result<Self, Self::Error> {
+        FilterType::try_from(id)?;
+        Ok(Self(id as u8))
+    }
+}
+
+impl FilterId {
+    pub fn get(self) -> u8 {
+        self.0
+    }
+
+    pub fn family(self) -> FilterType {
+        FilterType::try_from(i32::from(self.0)).expect("validated FilterId")
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "u8")]
+pub struct LipShade(u8);
+
+impl TryFrom<u8> for LipShade {
+    type Error = &'static str;
+    fn try_from(id: u8) -> Result<Self, Self::Error> {
+        match id {
+            1..=13 => Ok(Self(id)),
+            _ => Err("lip shade must be 1..=13"),
+        }
+    }
+}
+
+impl LipShade {
+    pub fn get(self) -> u8 {
+        self.0
+    }
+
+    pub fn index(self) -> usize {
+        usize::from(self.0 - 1)
+    }
+}
+
+fn degree<'de, D: Deserializer<'de>>(d: D) -> Result<f32, D::Error> {
+    let value = f32::deserialize(d)?;
+    if !(0.0..=100.0).contains(&value) {
+        return Err(serde::de::Error::custom("makeup degree must be in [0,100]"));
+    }
+    Ok(value)
+}
+
+fn filter<'de, D: Deserializer<'de>>(d: D) -> Result<Option<FilterId>, D::Error> {
+    FilterId::deserialize(d).map(Some)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct LayerChoice<T> {
+    pub id: T,
+    #[serde(deserialize_with = "degree")]
+    pub degree: f32,
+    #[serde(
+        default,
+        deserialize_with = "filter",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub filter_type: Option<FilterId>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct LipChoice {
+    pub shade: LipShade,
+    #[serde(default)]
+    pub finish: LipFinish,
+    #[serde(deserialize_with = "degree")]
+    pub degree: f32,
+    #[serde(
+        default,
+        deserialize_with = "filter",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub filter_type: Option<FilterId>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ThemeChoice {
+    pub id: u8,
+    #[serde(deserialize_with = "degree")]
+    pub degree: f32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct MakeupPresetsV2 {
+    pub catalog_version: u8,
+    #[serde(default, skip_serializing_if = "OverrideState::is_unset")]
+    pub theme: OverrideState<ThemeChoice>,
+    #[serde(default, skip_serializing_if = "OverrideState::is_unset")]
+    pub blush: OverrideState<LayerChoice<u8>>,
+    #[serde(default, skip_serializing_if = "OverrideState::is_unset")]
+    pub contact: OverrideState<LayerChoice<u8>>,
+    #[serde(default, skip_serializing_if = "OverrideState::is_unset")]
+    pub lip: OverrideState<LipChoice>,
+}
+
+impl Default for MakeupPresetsV2 {
+    fn default() -> Self {
+        Self {
+            catalog_version: 2,
+            theme: OverrideState::Unset,
+            blush: OverrideState::Unset,
+            contact: OverrideState::Unset,
+            lip: OverrideState::Unset,
+        }
+    }
+}
 
 impl LipFinish {
     /// One-based catalogue shade (not the legacy swatch index); degree is in percent.

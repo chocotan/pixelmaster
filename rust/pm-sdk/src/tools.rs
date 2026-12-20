@@ -329,7 +329,7 @@ impl Session {
             out_h,
             self.doc.analysis.as_deref(),
             &params,
-            self.sync.active_optical_lut.clone(),
+            self.sync.active_optical_lut.clone(), Some((self, recipe)),
         )?;
         if self.tools.repair.is_active() {
             self.tools

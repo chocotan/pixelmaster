@@ -1,6 +1,10 @@
 use anyhow::{bail, Result};
 pub use pm_engine::project::CurveBank;
 pub use pm_engine::{AdjustParams, Frame};
+pub use pm_render_contract::makeup_presets::{
+    FilterId, FilterType, LayerChoice, LipChoice, LipFinish, LipShade, MakeupPresetsV2,
+    OverrideState, ThemeChoice,
+};
 use serde::{Deserialize, Serialize};
 use std::{collections::HashMap, path::PathBuf};
 
@@ -64,11 +68,38 @@ fn identity_curves() -> CurveBank {
     std::array::from_fn(|_| vec![(0.0, 0.0), (1.0, 1.0)])
 }
 
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct MakeupFaceOverride {
+    pub face_id: u64,
+    pub makeup_presets: MakeupPresetsV2,
+}
+
+fn serialize_params<S: serde::Serializer>(p: &AdjustParams, s: S) -> Result<S::Ok, S::Error> {
+    use serde::ser::Error;
+    let mut canonical = *p;
+    canonical.canonicalize_reshape_sides().map_err(S::Error::custom)?;
+    if canonical.makeup_presets.is_none() {
+        return canonical.serialize(s);
+    }
+    crate::overlays::resolve_makeup(p).map_err(S::Error::custom)?;
+    let mut json = serde_json::to_value(canonical).map_err(S::Error::custom)?;
+    let fields = json.as_object_mut().expect("AdjustParams serializes as an object");
+    for key in ["makeupTheme", "makeupThemeAmount", "makeupLipColor", "makeupLipAmount",
+        "makeupBlushColor", "makeupBlushAmount", "makeupContactPreset", "makeupContactAmount"] {
+        fields.remove(key);
+    }
+    json.serialize(s)
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase", deny_unknown_fields)]
 pub struct Recipe {
     pub version: u32,
+    #[serde(serialize_with = "serialize_params")]
     pub params: AdjustParams,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub makeup_face_overrides: Vec<MakeupFaceOverride>,
     pub curves: CurveBank,
     pub local_curves: HashMap<u8, CurveBank>,
     pub dcp_profile_path: Option<PathBuf>,
@@ -79,6 +110,7 @@ impl Default for Recipe {
         Self {
             version: RECIPE_VERSION,
             params: AdjustParams::default(),
+            makeup_face_overrides: Vec::new(),
             curves: identity_curves(),
             local_curves: HashMap::new(),
             dcp_profile_path: None,
@@ -116,11 +148,26 @@ impl Recipe {
             1 if self.params.skin_texture_overrides.iter().any(Option::is_some) => {
                 bail!("skinTextureOverrides requires recipe version 2");
             }
+            1 if self.params.has_reshape_sides() || self.params.makeup_presets.is_some()
+                || !self.makeup_face_overrides.is_empty() => {
+                bail!("reshape sides and typed makeup require recipe version 2");
+            }
             1 | RECIPE_VERSION => {}
             version => bail!("unsupported recipe version {version}; supported: 1, {RECIPE_VERSION}"),
         }
         if !crate::overlays::valid_hair_color(&self.params) {
             bail!("hairColorCatalog must be 1 or 2, hairColorPreset an integer in 0..=13 and hairColorAmount in [0,100]");
+        }
+        let mut params = self.params;
+        params.canonicalize_reshape_sides()?;
+        crate::overlays::resolve_makeup(&params)?;
+        let mut ids = std::collections::HashSet::new();
+        for entry in &self.makeup_face_overrides {
+            if entry.face_id == 0 || !ids.insert(entry.face_id) {
+                bail!("invalid or duplicate makeup face ID {}", entry.face_id);
+            }
+            params.makeup_presets = Some(entry.makeup_presets);
+            crate::overlays::resolve_makeup(&params)?;
         }
         self.params.validate_skin_texture()?;
         self.params.eyelight_params()?;

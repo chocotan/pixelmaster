@@ -336,7 +336,7 @@ pub(crate) fn enabled_with_dir(p: &AdjustParams, dir: Option<&Path>) -> bool {
 }
 
 pub(crate) fn l1_params(p: &AdjustParams) -> AdjustParams {
-    AdjustParams {
+    let mut out = AdjustParams {
         crop: p.crop,
         rotate: p.rotate,
         zoom: p.zoom,
@@ -362,6 +362,9 @@ pub(crate) fn l1_params(p: &AdjustParams) -> AdjustParams {
         chin_sharp: p.chin_sharp,
         eye_size: p.eye_size,
         eye_dist: p.eye_dist,
+        reshape_sides_version: p.reshape_sides_version,
+        eye_dist_left: p.eye_dist_left,
+        eye_dist_right: p.eye_dist_right,
         nose_size: p.nose_size,
         mouth_size: p.mouth_size,
         mouth_width: p.mouth_width,
@@ -431,7 +434,11 @@ pub(crate) fn l1_params(p: &AdjustParams) -> AdjustParams {
         mid_face: p.mid_face,
         lower_face: p.lower_face,
         forehead_width: p.forehead_width,
+        forehead_width_left: p.forehead_width_left,
+        forehead_width_right: p.forehead_width_right,
         forehead_height: p.forehead_height,
+        forehead_height_left: p.forehead_height_left,
+        forehead_height_right: p.forehead_height_right,
         pupil_size: p.pupil_size,
         eye_pos: p.eye_pos,
         nose_shift: p.nose_shift,
@@ -439,6 +446,8 @@ pub(crate) fn l1_params(p: &AdjustParams) -> AdjustParams {
         mouth_m: p.mouth_m,
         mouth_tilt: p.mouth_tilt,
         brow_dist: p.brow_dist,
+        brow_dist_left: p.brow_dist_left,
+        brow_dist_right: p.brow_dist_right,
         brow_shape: p.brow_shape,
         body_fluency: p.body_fluency,
         chest_enlarge: p.chest_enlarge,
@@ -492,7 +501,9 @@ pub(crate) fn l1_params(p: &AdjustParams) -> AdjustParams {
         ai_denoise_amount: p.ai_denoise_amount,
         profile_amount: p.profile_amount,
         ..AdjustParams::default()
-    }
+    };
+    out.normalize_reshape_key();
+    out
 }
 
 // Native queries/renders must not receive controls consumed by the SDK's ONNX stages.
@@ -621,6 +632,8 @@ pub(crate) fn l1_params_for_zones(p: &AdjustParams, zones: WarpZoneMask) -> Adju
     if !zones.intersects(WarpZoneMask::EYE) {
         out.eye_size = 0.0;
         out.eye_dist = 0.0;
+        out.eye_dist_left = None;
+        out.eye_dist_right = None;
         out.eye_width = 0.0;
         out.eye_height = 0.0;
         out.eye_tilt = 0.0;
@@ -635,6 +648,8 @@ pub(crate) fn l1_params_for_zones(p: &AdjustParams, zones: WarpZoneMask) -> Adju
         out.brow_tilt = 0.0;
         out.brow_tail = 0.0;
         out.brow_dist = 0.0;
+        out.brow_dist_left = None;
+        out.brow_dist_right = None;
         out.brow_shape = 0.0;
         out.eye_size_left = 0.0;
         out.eye_size_right = 0.0;
@@ -736,7 +751,11 @@ pub(crate) fn l1_params_for_zones(p: &AdjustParams, zones: WarpZoneMask) -> Adju
         out.mid_face = 0.0;
         out.lower_face = 0.0;
         out.forehead_width = 0.0;
+        out.forehead_width_left = None;
+        out.forehead_width_right = None;
         out.forehead_height = 0.0;
+        out.forehead_height_left = None;
+        out.forehead_height_right = None;
         out.retouch_sxb = 0.0;
         out.retouch_sxb_cd = 0.0;
         out.face3d_pitch = 0.0;
@@ -777,6 +796,7 @@ pub(crate) fn l1_params_for_zones(p: &AdjustParams, zones: WarpZoneMask) -> Adju
         out.hair_volume_left = 0.0;
         out.hair_volume_right = 0.0;
     }
+    out.normalize_reshape_key();
     out
 }
 
@@ -868,6 +888,9 @@ pub(super) fn strip_liquify_params(p: &AdjustParams) -> AdjustParams {
     // Eye & brow liquify
     out.eye_size = 0.0;
     out.eye_dist = 0.0;
+    out.eye_dist_left = None;
+    out.eye_dist_right = None;
+    out.reshape_sides_version = None;
     out.eye_width = 0.0;
     out.eye_height = 0.0;
     out.eye_tilt = 0.0;
@@ -882,6 +905,8 @@ pub(super) fn strip_liquify_params(p: &AdjustParams) -> AdjustParams {
     out.brow_tilt = 0.0;
     out.brow_tail = 0.0;
     out.brow_dist = 0.0;
+    out.brow_dist_left = None;
+    out.brow_dist_right = None;
     out.brow_shape = 0.0;
     out.eye_size_left = 0.0;
     out.eye_size_right = 0.0;
@@ -972,7 +997,11 @@ pub(super) fn strip_liquify_params(p: &AdjustParams) -> AdjustParams {
     out.mid_face = 0.0;
     out.lower_face = 0.0;
     out.forehead_width = 0.0;
+    out.forehead_width_left = None;
+    out.forehead_width_right = None;
     out.forehead_height = 0.0;
+    out.forehead_height_left = None;
+    out.forehead_height_right = None;
     out.face3d_pitch = 0.0;
     out.face3d_yaw = 0.0;
     out.face3d_roll = 0.0;

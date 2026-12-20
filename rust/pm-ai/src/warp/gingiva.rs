@@ -33,34 +33,58 @@ pub fn degrees(master: f32, left: f32, right: f32) -> Result<[f32; 2]> {
     Ok([left, right].map(|side| (master + side).clamp(0.0, 100.0) / 100.0))
 }
 
-fn gates(f: &Landmarks) -> Result<([f32; 3], [f32; 2])> {
-    ensure!(f.confidence >= 20, "signed confidence below 20");
+pub fn validate_size([w, h]: [u32; 2]) -> Result<()> {
+    ensure!(
+        w != 0
+            && h != 0
+            && w.checked_mul(16).is_some()
+            && (u64::from(w) * u64::from(h))
+                .checked_mul(16)
+                .is_some_and(|n| n <= isize::MAX as u64),
+        "invalid RemoveGingiva RGBA32F dimensions"
+    );
+    Ok(())
+}
+
+/// Validate even unused slots and optional masks before accepting a provider batch.
+/// Mask presence is conditional on the actual gated strength.
+pub fn validate_input(f: &Landmarks) -> Result<()> {
+    ensure!(
+        f.q.iter().chain(&f.p).flatten().all(|v| v.is_finite()),
+        "non-finite Q/P"
+    );
     ensure!(
         f.visibility.iter().all(|v| v.is_finite()),
         "non-finite visibility"
     );
-    ensure!(
-        f.visibility.iter().filter(|&&v| v < 0.85).count() <= 10,
-        "more than 10 low visibility points"
-    );
+    ensure!(f.yaw_radians.to_degrees().is_finite(), "non-finite yaw");
+    if let Some(mask) = &f.oral {
+        let [w, h] = mask.size;
+        ensure!(
+            w != 0
+                && h != 0
+                && w.checked_mul(4).is_some()
+                && (u64::from(w) * u64::from(h)).checked_mul(4) == Some(mask.rgba.len() as u64),
+            "invalid oral ROI dimensions or RGBA length"
+        );
+        let [a, b] = mask.uv_rows;
+        let det = a[0] * b[1] - a[1] * b[0];
+        ensure!(
+            mask.uv_rows.iter().flatten().all(|v| v.is_finite()) && det.is_finite() && det != 0.0,
+            "non-finite or singular oral ROI transform"
+        );
+    }
+    Ok(())
+}
+
+pub enum FaceOutcome {
+    Gated(&'static str),
+    Drawable(GingivaFace),
+}
+
+fn pose(f: &Landmarks) -> Result<([f32; 3], [f32; 2])> {
     let q = &f.q;
     let p = &f.p;
-    ensure!(
-        q.iter().chain(p).flatten().all(|v| v.is_finite()),
-        "non-finite Q/P"
-    );
-    let d = |i: usize, j: usize| len(sub(q[i], q[j]));
-    let denom = 0.5 * (d(99, 79) + d(90, 105));
-    ensure!(
-        denom.is_finite() && denom > 0.0,
-        "invalid mouth opening denominator"
-    );
-    let opening = d(105, 99) / denom;
-    ensure!(
-        opening.is_finite() && f64::from(opening) >= 0.2,
-        "closed or invalid mouth opening"
-    );
-
     let ratios = source::side_ratios(q).map_err(anyhow::Error::msg)?;
     let m = ratios[0].max(ratios[1]);
     let l = len(sub(p[119], p[58]));
@@ -126,20 +150,47 @@ pub fn build_face(
     [d240, d241]: [f32; 2],
     size: [u32; 2],
 ) -> Result<Option<GingivaFace>> {
-    if d240 == 0.0 && d241 == 0.0 {
-        return Ok(None);
-    }
+    Ok(match prepare_face(f, [d240, d241], size)? {
+        FaceOutcome::Gated(_) => None,
+        FaceOutcome::Drawable(face) => Some(face),
+    })
+}
+
+pub fn prepare_face(f: &Landmarks, [d240, d241]: [f32; 2], size: [u32; 2]) -> Result<FaceOutcome> {
+    validate_size(size)?;
+    validate_input(f)?;
     ensure!(
-        !size.contains(&0) && (0.0..=1.0).contains(&d240) && (0.0..=1.0).contains(&d241),
-        "invalid RemoveGingiva dimensions or degree"
+        (0.0..=1.0).contains(&d240) && (0.0..=1.0).contains(&d241),
+        "invalid RemoveGingiva degree"
     );
-    let ([g0, g1, h], ratios) = gates(f)?;
+    if d240 == 0.0 && d241 == 0.0 {
+        return Ok(FaceOutcome::Gated("zero degree"));
+    }
+    if f.confidence < 20 {
+        return Ok(FaceOutcome::Gated("signed confidence below 20"));
+    }
+    if f.visibility.iter().filter(|&&v| v < 0.85).count() > 10 {
+        return Ok(FaceOutcome::Gated("more than 10 low visibility points"));
+    }
+    let d = |i: usize, j: usize| len(sub(f.q[i], f.q[j]));
+    let denom = 0.5 * (d(99, 79) + d(90, 105));
+    ensure!(
+        denom.is_finite() && denom > 0.0,
+        "invalid mouth opening denominator"
+    );
+    let opening = d(105, 99) / denom;
+    ensure!(opening.is_finite(), "invalid mouth opening");
+    if f64::from(opening) < 0.2 {
+        return Ok(FaceOutcome::Gated("closed mouth"));
+    }
+    let ([g0, g1, h], ratios) = pose(f)?;
     let a = ((1.5 * d240) * g0) * g1 * h;
     let b = ((1.5 * d241) * g1) * g0 * h;
     let strength = a.abs().max(b.abs());
     if strength == 0.0 {
-        return Ok(None);
+        return Ok(FaceOutcome::Gated("pose attenuated to zero"));
     }
+    ensure!(f.oral.is_some(), "missing selector-1 oral green ROI");
     let v = mul(sub(f.p[105], f.p[99]), 0.05999999865889549_f32);
     ensure!(v != [0.0; 2], "degenerate P opening");
     let src = source::build(&f.p, &f.q, ratios).map_err(anyhow::Error::msg)?;
@@ -157,6 +208,10 @@ pub fn build_face(
     let uv = |[x, y]: [f32; 2]| [x / size[0] as f32, y / size[1] as f32];
     let source = src.map(uv);
     let destination = dst.map(uv);
+    ensure!(
+        destination.iter().flatten().all(|v| v.is_finite()),
+        "non-finite destination mesh"
+    );
     let mesh = subdiv2d::triangulate_source_px(&source, size).context("1009 source subdivision")?;
     for (i, j) in mesh.duplicates {
         ensure!(
@@ -173,7 +228,7 @@ pub fn build_face(
             "collapsed or flipped triangle {tri:?}"
         );
     }
-    Ok(Some(GingivaFace {
+    Ok(FaceOutcome::Drawable(GingivaFace {
         source,
         destination,
         indices: mesh.indices,

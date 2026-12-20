@@ -112,6 +112,8 @@ pub struct LiquifyParams {
     pub chin_sharp: f32,
     pub eye_size: f32,
     pub eye_dist: f32,
+    pub eye_dist_left: Option<f32>,
+    pub eye_dist_right: Option<f32>,
     pub nose_size: f32,
     pub mouth_size: f32,
     pub mouth_width: f32,
@@ -192,7 +194,11 @@ pub struct LiquifyParams {
     pub mid_face: f32,
     pub lower_face: f32,
     pub forehead_width: f32,
+    pub forehead_width_left: Option<f32>,
+    pub forehead_width_right: Option<f32>,
     pub forehead_height: f32,
+    pub forehead_height_left: Option<f32>,
+    pub forehead_height_right: Option<f32>,
     pub pupil_size: f32,
     pub eye_pos: f32,
     pub nose_shift: f32,
@@ -200,6 +206,8 @@ pub struct LiquifyParams {
     pub mouth_m: f32,
     pub mouth_tilt: f32,
     pub brow_dist: f32,
+    pub brow_dist_left: Option<f32>,
+    pub brow_dist_right: Option<f32>,
     pub brow_shape: f32,
     // Extended body sculpting
     pub body_fluency: f32,
@@ -257,6 +265,11 @@ pub struct LiquifyParams {
 }
 
 #[inline]
+fn absolute_pair(master: f32, left: Option<f32>, right: Option<f32>) -> [f32; 2] {
+    [left, right].map(|v| (v.unwrap_or(master) / 100.0).clamp(-1.0, 1.0))
+}
+
+#[inline]
 fn split_strength_pair(all: f32, left: f32, right: f32) -> (f32, f32) {
     (
         ((all + left) / 100.0).clamp(-1.0, 1.0),
@@ -272,6 +285,10 @@ impl LiquifyParams {
     /// True when any jawline/contour deformation is active.
     pub fn contour_active(&self) -> bool {
         self.face_small != 0.0 || self.mouth_m > 0.0 || [
+            self.forehead_width_left.unwrap_or(self.forehead_width),
+            self.forehead_width_right.unwrap_or(self.forehead_width),
+            self.forehead_height_left.unwrap_or(self.forehead_height),
+            self.forehead_height_right.unwrap_or(self.forehead_height),
             self.face_slim,
             self.face_slim_left,
             self.face_slim_right,
@@ -329,7 +346,8 @@ impl LiquifyParams {
         }
         [
             self.eye_size,
-            self.eye_dist,
+            self.eye_dist_left.unwrap_or(self.eye_dist),
+            self.eye_dist_right.unwrap_or(self.eye_dist),
             self.eye_width,
             self.eye_height,
             self.eye_tilt,
@@ -357,10 +375,9 @@ impl LiquifyParams {
             self.brow_len,
             self.brow_tilt,
             self.brow_tail,
-            self.brow_dist,
+            self.brow_dist_left.unwrap_or(self.brow_dist),
+            self.brow_dist_right.unwrap_or(self.brow_dist),
             self.brow_shape,
-            self.forehead_width,
-            self.forehead_height,
             self.eye_size_left,
             self.eye_size_right,
             self.eye_height_left,
@@ -504,7 +521,8 @@ impl LiquifyParams {
             self.chin_sharp_left,
             self.chin_sharp_right,
             self.eye_size,
-            self.eye_dist,
+            self.eye_dist_left.unwrap_or(self.eye_dist),
+            self.eye_dist_right.unwrap_or(self.eye_dist),
             self.nose_size,
             self.mouth_size,
             self.mouth_width,
@@ -550,7 +568,8 @@ impl LiquifyParams {
             self.brow_len,
             self.brow_tilt,
             self.brow_tail,
-            self.brow_dist,
+            self.brow_dist_left.unwrap_or(self.brow_dist),
+            self.brow_dist_right.unwrap_or(self.brow_dist),
             self.brow_shape,
             self.hairline,
             self.hair_crown,
@@ -563,8 +582,10 @@ impl LiquifyParams {
             self.philtrum,
             self.mid_face,
             self.lower_face,
-            self.forehead_width,
-            self.forehead_height,
+            self.forehead_width_left.unwrap_or(self.forehead_width),
+            self.forehead_width_right.unwrap_or(self.forehead_width),
+            self.forehead_height_left.unwrap_or(self.forehead_height),
+            self.forehead_height_right.unwrap_or(self.forehead_height),
             self.body_slim_inc,
             self.body_height,
             self.long_legs,

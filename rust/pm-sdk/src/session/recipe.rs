@@ -193,6 +193,19 @@ impl Session {
             },
         )?;
         self.prepare_gingiva(&params)?;
+        if !neutral {
+            if !recipe.makeup_face_overrides.is_empty() {
+                overlays::face_layers(self, recipe)?;
+            } else if params.makeup_presets.is_some() {
+                overlays::resolve_makeup(&params)?.require_materials()?;
+            }
+            if params.hair_color_preset > 0.0 && params.hair_color_amount > 0.0
+                && self.doc.hair.enabled()
+                && self.doc.analysis.as_ref().is_some_and(|a| !a.context.faces.is_empty())
+            {
+                self.doc.hair.background(self.gingiva_snapshot()?.install())?;
+            }
+        }
         let needs_geometry = !neutral && pipeline::geometry_sidecar_required(&params);
         self.cancel.check()?;
         if let Some(analysis) = self.doc.analysis.clone() {

@@ -72,6 +72,8 @@ use std::{
     time::Instant,
 };
 pub use types::*;
+pub use overlays::{align_bg_to_hp, BgModify, ModifyPlane};
+pub use session::{GingivaInput, GingivaSnapshot};
 
 pub use operation::{CancellationToken, OperationStamp, SdkCancellation};
 pub use session_state::AnalysisRevisions;

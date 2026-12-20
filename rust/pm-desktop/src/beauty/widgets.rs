@@ -65,6 +65,55 @@ pub(super) fn control_with_children(
     ui.push_id(c.label, |ui| {
         let reason = avail.unavailable(c, p);
 
+        if let Some(pair) = c.absolute {
+            let mut values = (pair.values)(p);
+            let id = ui.id().with("unlink");
+            let mut split = values[0] != values[1] || ui.data(|d| d.get_temp::<bool>(id)).unwrap_or(false);
+            let enabled = avail.is_enabled(c, reason.as_deref()) && !comparing;
+            let row = ui.add_enabled_ui(enabled, |ui| {
+                let mut reset = false;
+                ui.horizontal(|ui| {
+                    ui.label(c.label);
+                    if ui.selectable_label(!split, "联动").clicked() && split {
+                        split = false;
+                        if values[0] != values[1] {
+                            values[1] = values[0];
+                            changed = Some(c.label);
+                        }
+                    }
+                    if ui.selectable_label(split, "分侧").clicked() {
+                        split = true;
+                    }
+                    if c.is_modified(p) && ui.small_button("重置").clicked() {
+                        reset = true;
+                    }
+                });
+                if reset {
+                    c.reset(p);
+                    changed = Some(c.label);
+                    return;
+                }
+                ui.data_mut(|d| d.insert_temp(id, split));
+                if split {
+                    for (label, value) in ["左", "右"].into_iter().zip(&mut values) {
+                        if adjust::beauty_slider(ui, label, value, c.min..=c.max, c.default, comparing, None) {
+                            changed = Some(c.label);
+                        }
+                    }
+                } else if adjust::beauty_slider(ui, c.label, &mut values[0], c.min..=c.max, c.default, comparing, None) {
+                    values[1] = values[0];
+                    changed = Some(c.label);
+                }
+                if changed.is_some() {
+                    (pair.write)(p, Some(values));
+                }
+            });
+            if let Some(reason) = reason {
+                row.response.on_hover_text(reason);
+            }
+            return;
+        }
+
         // Preset grids with conditional children (e.g., eyelightPreset)
         if matches!(c.kind, Kind::PresetGrid { children_when_selected: true, .. }) {
             if control(ui, avail, c, p, reason.as_deref(), comparing, None) {

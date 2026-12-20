@@ -3,7 +3,92 @@ use pm_render_contract::{FaceEdit, SkinTextureOverrides, SkinTextureValues, Skin
 use crate::{crop, point_color};
 use super::serde_banks::{serde_local_adjustment_bank, serde_local_hsl_bank, serde_point_colors, serde_local_curve_active};
 
+fn deserialize_reshape_side<'de, D: serde::Deserializer<'de>>(d: D) -> std::result::Result<Option<f32>, D::Error> {
+    let value = <f32 as serde::Deserialize>::deserialize(d)?;
+    if !(-100.0..=100.0).contains(&value) {
+        return Err(serde::de::Error::custom("reshape side must be finite and in -100..=100"));
+    }
+    Ok(Some(value))
+}
+
+fn deserialize_reshape_version<'de, D: serde::Deserializer<'de>>(d: D) -> std::result::Result<Option<u8>, D::Error> {
+    match <u8 as serde::Deserialize>::deserialize(d)? {
+        1 => Ok(Some(1)),
+        _ => Err(serde::de::Error::custom("unsupported reshapeSidesVersion")),
+    }
+}
+
+fn resolve_pair(master: f32, left: Option<f32>, right: Option<f32>) -> anyhow::Result<[f32; 2]> {
+    let pair = [left.unwrap_or(master), right.unwrap_or(master)];
+    anyhow::ensure!(
+        [master, pair[0], pair[1]].iter().all(|v| (-100.0..=100.0).contains(v)),
+        "reshape values must be finite and in -100..=100"
+    );
+    Ok(pair)
+}
+
 impl AdjustParams {
+    /// Includes the revision itself so v1 readers can reject even a marker-only request.
+    pub fn has_reshape_sides(&self) -> bool {
+        self.reshape_sides_version.is_some() || self.has_reshape_overrides()
+    }
+
+    fn has_reshape_overrides(&self) -> bool {
+        self.eye_dist_left.is_some() || self.eye_dist_right.is_some()
+            || self.brow_dist_left.is_some() || self.brow_dist_right.is_some()
+            || self.forehead_width_left.is_some() || self.forehead_width_right.is_some()
+            || self.forehead_height_left.is_some() || self.forehead_height_right.is_some()
+    }
+
+    /// Render keys compare effective UI values, never the editor's override presence.
+    pub fn normalize_reshape_key(&mut self) {
+        for (master, left, right) in [
+            (&mut self.eye_dist, &mut self.eye_dist_left, &mut self.eye_dist_right),
+            (&mut self.brow_dist, &mut self.brow_dist_left, &mut self.brow_dist_right),
+            (&mut self.forehead_width, &mut self.forehead_width_left, &mut self.forehead_width_right),
+            (&mut self.forehead_height, &mut self.forehead_height_left, &mut self.forehead_height_right),
+        ] {
+            let l = left.unwrap_or(*master);
+            let r = right.unwrap_or(*master);
+            if l == r {
+                *master = l;
+                *left = None;
+                *right = None;
+            } else {
+                *master = 0.;
+                *left = Some(l);
+                *right = Some(r);
+            }
+        }
+        self.reshape_sides_version = self.has_reshape_overrides().then_some(1);
+    }
+
+    /// Keep master-only controls in their legacy representation. Validate before committing.
+    pub fn canonicalize_reshape_sides(&mut self) -> anyhow::Result<()> {
+        let overrides = self.has_reshape_overrides();
+        anyhow::ensure!(
+            self.reshape_sides_version == Some(1) || (!overrides && self.reshape_sides_version.is_none()),
+            "absolute reshape sides require reshapeSidesVersion: 1"
+        );
+        let mut next = *self;
+        for (master, left, right) in [
+            (&mut next.eye_dist, &mut next.eye_dist_left, &mut next.eye_dist_right),
+            (&mut next.brow_dist, &mut next.brow_dist_left, &mut next.brow_dist_right),
+            (&mut next.forehead_width, &mut next.forehead_width_left, &mut next.forehead_width_right),
+            (&mut next.forehead_height, &mut next.forehead_height_left, &mut next.forehead_height_right),
+        ] {
+            let [l, r] = resolve_pair(*master, *left, *right)?;
+            if left.is_some() || right.is_some() {
+                *master = 0.0;
+                *left = Some(l);
+                *right = Some(r);
+            }
+        }
+        next.reshape_sides_version = overrides.then_some(1);
+        *self = next;
+        Ok(())
+    }
+
     /// Keep the eight numeric recipe controls copyable; only S6 consumes normalized gains.
     pub fn eyelight_params(&self) -> anyhow::Result<pm_render_contract::eye_material::EyeMaterialParams> {
         use pm_render_contract::eye_material::EyeMaterialParams;
@@ -104,6 +189,10 @@ impl AdjustParams {
         }
         edits[index] = (edit.mask != 0).then_some(edit);
     }
+}
+
+fn makeup_presets<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<pm_render_contract::makeup_presets::MakeupPresetsV2>, D::Error> {
+    serde::Deserialize::deserialize(d).map(Some)
 }
 
 #[derive(Debug, Clone, Copy, serde::Serialize, serde::Deserialize)]
@@ -280,6 +369,12 @@ pub struct AdjustParams {
     pub chin_sharp: f32,   // -100..100 尖下巴
     pub eye_size: f32,     // -100..100 大眼
     pub eye_dist: f32,     // -100..100 眼距
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "deserialize_reshape_version")]
+    pub reshape_sides_version: Option<u8>,
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "deserialize_reshape_side")]
+    pub eye_dist_left: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "deserialize_reshape_side")]
+    pub eye_dist_right: Option<f32>,
     pub nose_size: f32,    // -100..100 鼻子大小
     pub mouth_size: f32,   // -100..100 嘴巴大小
     pub mouth_width: f32,  // -100..100 嘴宽
@@ -407,7 +502,15 @@ pub struct AdjustParams {
     pub mid_face: f32,               // -100..100 中庭
     pub lower_face: f32,             // -100..100 下庭
     pub forehead_width: f32,         // -100..100 额宽
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "deserialize_reshape_side")]
+    pub forehead_width_left: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "deserialize_reshape_side")]
+    pub forehead_width_right: Option<f32>,
     pub forehead_height: f32,        // -100..100 额高
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "deserialize_reshape_side")]
+    pub forehead_height_left: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "deserialize_reshape_side")]
+    pub forehead_height_right: Option<f32>,
     pub pupil_size: f32,             // 0..100 放大瞳孔
     pub eye_pos: f32,                // -100..100 眼高低
     pub nose_shift: f32,             // -100..100 鼻子偏移
@@ -415,6 +518,10 @@ pub struct AdjustParams {
     pub mouth_m: f32,                // 0..100 M唇
     pub mouth_tilt: f32,             // -100..100 嘴部倾斜
     pub brow_dist: f32,              // -100..100 眉间距
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "deserialize_reshape_side")]
+    pub brow_dist_left: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "deserialize_reshape_side")]
+    pub brow_dist_right: Option<f32>,
     pub brow_shape: f32,             // -100..100 眉型
     pub body_fluency: f32,           // 0..100 体态流畅
     pub chest_enlarge: f32,          // -100..100 丰胸
@@ -507,6 +614,8 @@ pub struct AdjustParams {
     pub face3d_yaw: f32,             // -100..100 3D塑颜-左右转向
     pub face3d_roll: f32,            // -100..100 3D塑颜-倾斜
     pub smile_3d: f32,               // 0..100 3D微笑嘴角
+    #[serde(default, deserialize_with = "makeup_presets", skip_serializing_if = "Option::is_none")]
+    pub makeup_presets: Option<pm_render_contract::makeup_presets::MakeupPresetsV2>,
     pub makeup_lip_color: f32,       // 0=原色, 1..10 口红色号
     pub makeup_lip_amount: f32,      // 0..100 口红浓度
     pub makeup_blush_color: f32,     // 0=无, 1..8 腮红色号

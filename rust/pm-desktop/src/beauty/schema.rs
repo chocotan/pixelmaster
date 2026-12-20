@@ -27,6 +27,7 @@ pub(crate) enum Kind {
 pub(crate) struct Control {
     pub label: &'static str,
     pub texture_channel: Option<u8>,
+    pub absolute: Option<AbsolutePair>,
     pub value: fn(&AdjustParams) -> f32,
     pub field: fn(&mut AdjustParams) -> &mut f32,
     pub kind: Kind,
@@ -45,8 +46,18 @@ pub(crate) struct Control {
     pub param_unavailable: Option<fn(&super::availability::Checks, &AdjustParams) -> Option<String>>,
 }
 
+#[derive(Clone, Copy)]
+pub(crate) struct AbsolutePair {
+    pub values: fn(&AdjustParams) -> [f32; 2],
+    pub write: fn(&mut AdjustParams, Option<[f32; 2]>),
+    pub present: fn(&AdjustParams) -> bool,
+}
+
 impl Control {
     pub(crate) fn is_modified(&self, p: &AdjustParams) -> bool {
+        if let Some(pair) = self.absolute {
+            return (pair.present)(p) || (self.value)(p) != 0.;
+        }
         if let Some(bit) = self.texture_channel {
             if p.active_face >= 0. {
                 return p.skin_texture_edit().is_some_and(|e| e.mask & bit != 0);
@@ -69,6 +80,9 @@ impl Control {
 
     /// True iff this control actually affects output pixels and requires portrait analysis.
     pub(crate) fn is_effectively_active(&self, p: &AdjustParams) -> bool {
+        if let Some(pair) = self.absolute {
+            return (pair.values)(p).iter().any(|v| v.abs() > 0.01);
+        }
         if self.texture_channel.is_some() {
             let global = p.skin_texture_values();
             return global != Default::default() || p.skin_texture_overrides.iter().flatten()
@@ -105,6 +119,10 @@ impl Control {
     }
 
     pub(crate) fn reset(&self, p: &mut AdjustParams) {
+        if let Some(pair) = self.absolute {
+            (pair.write)(p, None);
+            return;
+        }
         if let Some(bit) = self.texture_channel {
             p.set_skin_texture_channels(bit, None);
             return;
@@ -151,6 +169,7 @@ macro_rules! control {
             ..crate::beauty::schema::Control {
                 label: $label,
                 texture_channel: None,
+                absolute: None,
                 value: |p| p.$field,
                 field: |p| &mut p.$field,
                 kind: crate::beauty::schema::Kind::Slider,
@@ -182,6 +201,22 @@ macro_rules! face_slider {
             min: -100.
             $(, $attr: $value)*
         )
+    };
+}
+
+macro_rules! face_absolute {
+    ($field:ident, $label:literal, $left:ident, $right:ident) => {
+        face_slider!($field, $label, absolute: Some(crate::beauty::schema::AbsolutePair {
+            values: |p| [p.$left.unwrap_or(p.$field), p.$right.unwrap_or(p.$field)],
+            present: |p| p.$left.is_some() || p.$right.is_some(),
+            write: |p, pair| {
+                p.$field = 0.;
+                p.$left = pair.map(|v| v[0]);
+                p.$right = pair.map(|v| v[1]);
+                p.reshape_sides_version = None;
+                p.reshape_sides_version = p.has_reshape_sides().then_some(1);
+            },
+        }))
     };
 }
 

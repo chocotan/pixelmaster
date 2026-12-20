@@ -92,8 +92,6 @@ pub(super) struct CachedSemanticBounds {
     /// Soft byte-budgeted LRU (12 MiB soft budget; retains an oversized single entry rather than
     /// rejecting/dropping it) of extracted contiguous 1-byte-per-pixel semantic planes.
     planes: Mutex<ByteBudgetLru<PlaneKey, Arc<CroppedPlane>>>,
-    /// One occupancy map per single owner plus one for the all-hair union.
-    hair_tiles: [OnceLock<Vec<u8>>; LOCAL_TONE_PERSON_SLOTS + 1],
     /// Memory-bounded LRU (max 4 slot masks) of per-pixel `(FaceSkin | BodySkin | NeckSkin)`
     /// plane bitmasks (`u16`) + coarse 16×16 tile occupancy.
     skin_union: Mutex<SmallLru<u64, Arc<(Vec<u16>, Vec<u8>)>>>,
@@ -104,35 +102,6 @@ pub(super) struct CachedSemanticBounds {
 }
 
 impl CachedSemanticBounds {
-    pub(super) fn hair_tile_map(&self, bank: Bank<'_>, hair_slots: u64) -> &[u8] {
-        let idx = if hair_slots.is_power_of_two() {
-            hair_slots.trailing_zeros() as usize
-        } else {
-            LOCAL_TONE_PERSON_SLOTS
-        };
-        self.hair_tiles[idx].get_or_init(|| {
-            let mut tiles = vec![0u8; self.tw * self.th];
-            let sem = LocalToneSemantic::Hair as usize;
-            let mut bits = self.slot_mask[sem] & hair_slots;
-            while bits != 0 {
-                let slot = bits.trailing_zeros() as usize;
-                bits &= bits - 1;
-                let plane = self.plane(bank, slot, sem);
-                for ly in 0..plane.h {
-                    let y = plane.y0 + ly;
-                    let trow = (y / OVL_TILE) * self.tw;
-                    let prow = ly * plane.w;
-                    for lx in 0..plane.w {
-                        if plane.data[prow + lx] != 0 {
-                            tiles[trow + ((plane.x0 + lx) / OVL_TILE)] = 1;
-                        }
-                    }
-                }
-            }
-            tiles
-        })
-    }
-
     pub(super) fn skin_union_and_tiles(
         &self,
         bank: Bank<'_>,
@@ -433,14 +402,12 @@ fn build_semantic_bounds(bank: Bank<'_>, pw: usize, ph: usize) -> Arc<CachedSema
         }
     }
     let planes = Mutex::new(ByteBudgetLru::new(SEMANTIC_PLANE_CACHE_MAX_BYTES));
-    let hair_tiles = std::array::from_fn(|_| OnceLock::new());
     let tw = pw.div_ceil(OVL_TILE);
     let th = ph.div_ceil(OVL_TILE);
     Arc::new(CachedSemanticBounds {
         slot_mask,
         bounds,
         planes,
-        hair_tiles,
         skin_union: Mutex::new(SmallLru::new(SKIN_UNION_CACHE_LIMIT)),
         pw,
         ph,

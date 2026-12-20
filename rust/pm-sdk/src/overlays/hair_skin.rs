@@ -19,36 +19,165 @@ const SKIN_PICKER_MIN_PIXELS: usize = 16;
 
 use pm_render_contract::semantics::Bank;
 
-// Rank on the complete proxy, so a viewport cannot switch the winning person.
-fn no_face_mask(bank: Bank<'_>, slots: u64, people: u64, size: usize) -> Option<Vec<u8>> {
-    let owners = || (0..bank.slots()).filter(|&s| slots & (1 << s) != 0);
+use super::hair_color_mask::SoftMask;
+use anyhow::{ensure, Context, Result};
+
+#[derive(Default)]
+pub(super) struct HairPlan {
+    layers: Vec<(usize, SoftMask)>,
+    mono: bool,
+}
+
+fn combine(instance: u8, hp: u8) -> u8 {
+    (f64::from(instance) * f64::from(hp) * f64::from(1.0f32 / 255.)).round_ties_even() as u8
+}
+
+// Keep the full owner grid until the background comparison has completed. The
+// parser clamps Hair to WholePerson, but does not multiply the probabilities.
+fn build_plan(
+    bank: Bank<'_>,
+    analysis: &PhotoAnalysis,
+    table: &CachedSemanticBounds,
+    bg: Option<&super::ModifyPlane>,
+    rgb: &[[u8; 3]],
+) -> Result<HairPlan> {
+    let (w, h) = (
+        analysis.proxy_width as usize,
+        analysis.proxy_height as usize,
+    );
+    let n = w.checked_mul(h).context("hair grid overflow")?;
+    ensure!(n > 0 && rgb.len() == n, "stale hair source grid");
+    let faces = !analysis.context.faces.is_empty();
     let hair = LocalToneSemantic::Hair as usize;
     let person = LocalToneSemantic::WholePerson as usize;
-    let mut coverage = vec![0u8; size];
-    for slot in owners() {
-        for (i, v) in coverage.iter_mut().enumerate() {
-            *v = (*v).max(bank.slot(i, slot)[hair]);
+    let people = table.slot_mask[person];
+    let slots = table.slot_mask[hair];
+    let owners = analysis.slot_faces();
+    let mut hp = vec![0u8; n];
+    for slot in 0..bank.slots() {
+        if slots & (1u64 << slot) != 0 {
+            for i in crate::masks::slot_pixels(bank, w, slot) {
+                hp[i] = hp[i].max(bank.slot(i, slot)[hair]);
+            }
         }
     }
-    let candidates = owners().map(|slot| {
-        // Older hair-only banks have owner-local coverage but no instance plane.
-        let channel = if people & (1 << slot) != 0 {
-            person
-        } else {
-            hair
-        };
-        (
-            slot,
-            (0..size).map(|i| bank.slot(i, slot)[channel]).collect(),
-        )
-    });
-    let (slot, mut selected) = hair_color_mask::select_no_face(&coverage, candidates)?;
-    if people & (1 << slot) != 0 {
-        for (v, h) in selected.iter_mut().zip(coverage) {
-            *v = (*v as f32 * (h as f32 / 255.0)) as u8;
+    let plane = |slot: usize, channel: usize| {
+        let mut bytes = vec![0; n];
+        for i in crate::masks::slot_pixels(bank, w, slot) {
+            bytes[i] = bank.slot(i, slot)[channel];
+        }
+        bytes
+    };
+    let mut plan = HairPlan::default();
+    if !faces {
+        let candidates = (0..bank.slots())
+            .filter(|&s| (people | slots) & (1u64 << s) != 0)
+            .map(|s| {
+                let channel = if people & (1u64 << s) != 0 {
+                    person
+                } else {
+                    hair
+                };
+                (s, plane(s, channel))
+            });
+        if let Some((slot, mut selected)) = hair_color_mask::select_no_face(&hp, candidates) {
+            if people & (1u64 << slot) != 0 {
+                for (m, v) in selected.iter_mut().zip(hp) {
+                    *m = combine(*m, v);
+                }
+            }
+            let frame = Rect { x: 0, y: 0, w, h };
+            if let Some(layer) = hair_color_mask::prepare(rgb, frame, selected, false) {
+                plan.layers.push((slot, layer));
+            }
+        }
+        return Ok(plan);
+    }
+    let aligned = bg.map(|p| super::align_bg_to_hp(p, [w, h])).transpose()?;
+    ensure!(
+        aligned.as_ref().is_none_or(|b| b.len() == n),
+        "hair background grid mismatch"
+    );
+    let Some(crop) = hair_color_mask::outer(&hp, w) else {
+        return Ok(plan);
+    };
+    let guide: Vec<_> = crop.indices(w).map(|i| rgb[i]).collect();
+    for slot in 0..bank.slots() {
+        let bit = 1u64 << slot;
+        if slots & bit == 0
+            || owners[slot] < 0
+            || owners[slot] as usize >= analysis.context.faces.len()
+        {
+            continue;
+        }
+        // Legacy hair-only slots are already owner masks. No separate allNoFace
+        // plane is published by this bank; never substitute unrelated semantics.
+        let mut candidate = plane(slot, hair);
+        if people & bit != 0 {
+            for i in crate::masks::slot_pixels(bank, w, slot) {
+                candidate[i] = combine(bank.slot(i, slot)[person], candidate[i]);
+            }
+        }
+        if aligned
+            .as_deref()
+            .is_some_and(|b| hair_color_mask::skip_background(&candidate, (w, h), (b, w, h)))
+        {
+            continue;
+        }
+        let mask = crop.indices(w).map(|i| candidate[i]).collect();
+        if let Some(layer) = hair_color_mask::prepare(&guide, crop, mask, true) {
+            plan.layers.push((slot, layer));
         }
     }
-    Some(selected)
+    plan.mono = !plan.layers.is_empty() && hair_color_mask::monochrome(&guide, crop.w);
+    Ok(plan)
+}
+
+fn session_plan(
+    session: &crate::Session,
+    bank: Bank<'_>,
+    analysis: &PhotoAnalysis,
+    table: &CachedSemanticBounds,
+) -> Result<Arc<HairPlan>> {
+    // Editor publication replaces this cache. Each immutable analysis install
+    // binds source, owner order and masks. Mapping and selection happen at draw.
+    let state = &session.doc.hair;
+    let install = session.doc.analysis_install_id;
+    let mut cache = state.plan.lock().unwrap_or_else(|p| p.into_inner());
+    if let Some((id, plan)) = cache.as_ref() {
+        if *id == install {
+            return Ok(plan.clone());
+        }
+    }
+    let bg = if !analysis.context.faces.is_empty() && state.enabled() {
+        state.background(session.gingiva_snapshot()?.install())?
+    } else {
+        None
+    };
+    let decoded = session
+        .doc
+        .decoded
+        .as_deref()
+        .context("hair requires installed source")?;
+    ensure!(
+        (decoded.width, decoded.height) == (analysis.source_width, analysis.source_height),
+        "stale hair analysis size"
+    );
+    // The decoded source is common to partial renders; a tile cannot supply a full guide.
+    let proxy = pm_ai::analyzer::analysis_proxy(decoded)?;
+    ensure!(
+        proxy.dimensions() == (analysis.proxy_width, analysis.proxy_height),
+        "stale hair proxy dimensions"
+    );
+    let plan = Arc::new(build_plan(
+        bank,
+        analysis,
+        table,
+        bg,
+        proxy.as_raw().as_chunks::<3>().0,
+    )?);
+    *cache = Some((install, plan.clone()));
+    Ok(plan)
 }
 
 pub(super) fn apply_hair_color(
@@ -59,74 +188,37 @@ pub(super) fn apply_hair_color(
     viewport: &FrameViewport,
     selection: SlotSelection,
     params: &AdjustParams,
-) {
-    let hair = LocalToneSemantic::Hair as usize;
-    let (mut slots, bounds) = table.slots_and_bounds(&[hair], selection);
-    let Some([u0, v0, u1, v1]) = bounds else {
-        return;
-    };
-    let (x, right, y, bottom) = viewport.project_source_box_to_frame(u0, v0, u1, v1);
-    if x >= right || y >= bottom {
-        return;
-    }
-    let stride = viewport.row_bytes() / 4;
-    let frame = Rect {
-        x,
-        y,
-        w: right - x,
-        h: bottom - y,
-    }
-    .pad(31, stride, rgba.len() / viewport.row_bytes());
-    let faces = !analysis.context.faces.is_empty();
+    session: Option<&crate::Session>,
+) -> Result<()> {
     let (pw, ph) = (viewport.pw, viewport.ph);
-    let mut layers = Vec::new();
-    let owners = analysis.slot_faces();
-    while slots != 0 {
-        let slot = slots.trailing_zeros() as usize;
-        let (planes, selected, tiles) = if faces {
-            slots &= slots - 1;
-            if owners[slot] < 0 || owners[slot] as usize >= analysis.context.faces.len() {
-                continue;
-            }
-            let bit = 1 << slot;
-            (
-                table.collect_planes(bank, hair, bit),
-                None,
-                Some(table.hair_tile_map(bank, bit)),
-            )
-        } else {
-            let people = table.slot_mask[LocalToneSemantic::WholePerson as usize];
-            let Some(mask) = no_face_mask(bank, slots, people, pw * ph) else {
-                return;
-            };
-            slots = 0;
-            (Vec::new(), Some(mask), None)
-        };
-        let mut mask = vec![0u8; frame.w * frame.h];
-        mask.par_chunks_mut(frame.w)
-            .enumerate()
-            .for_each(|(j, row)| {
-                let map = viewport.mapper.row_mapper(viewport.pixel_v(frame.y + j));
-                for (i, m) in row.iter_mut().enumerate() {
-                    let Some((u, v)) = map.map_u(viewport.pixel_u(frame.x + i)) else {
-                        continue;
-                    };
-                    let (x0, y0, x1, y1, tx, ty) = plane_bilinear_coords(pw, ph, u, v);
-                    if let Some(src) = &selected {
-                        let at = |y: usize| {
-                            src[y * pw + x0] as f32 * (1. - tx) + src[y * pw + x1] as f32 * tx
-                        };
-                        *m = (at(y0) * (1. - ty) + at(y1) * ty).round_ties_even() as u8;
-                    } else if tiles.is_some_and(|t| table.tile_any_nonzero(t, u, v, u, v)) {
-                        *m = (sample_planes_at(&planes, x0, y0, x1, y1, tx, ty) * 255.)
-                            .round_ties_even() as u8;
-                    }
+    let stride = viewport.row_bytes() / 4;
+    let plan = if let Some(session) = session {
+        session_plan(session, bank, analysis, table)?
+    } else {
+        // Stateless compatibility entry point has only the caller's pre-dye pixels.
+        let mut guide = vec![[0u8; 3]; pw * ph];
+        for (y, row) in rgba.chunks_exact(viewport.row_bytes()).enumerate() {
+            let map = viewport.mapper.row_mapper(viewport.pixel_v(y));
+            for (x, px) in row.chunks_exact(4).enumerate() {
+                if let Some((u, v)) = map.map_u(viewport.pixel_u(x)) {
+                    let i = ((v * ph as f32) as usize).min(ph - 1) * pw
+                        + ((u * pw as f32) as usize).min(pw - 1);
+                    guide[i].copy_from_slice(&px[..3]);
                 }
-            });
-        // PhotoAnalysis has no background-mistake plane; ordinary background is unrelated.
-        if let Some(layer) = hair_color_mask::prepare(rgba, stride, frame, mask, faces, None) {
-            layers.push(layer);
+            }
         }
+        Arc::new(build_plan(bank, analysis, table, None, &guide)?)
+    };
+    let layers: Vec<_> = plan
+        .layers
+        .iter()
+        .filter_map(|(slot, layer)| {
+            (selection == SlotSelection::All || selection == SlotSelection::Selected(*slot))
+                .then_some(layer)
+        })
+        .collect();
+    if layers.is_empty() {
+        return Ok(());
     }
     // Temporary PM RGB targets indexed by new key. Legacy IDs keep their original target.
     const TARGETS: [usize; 13] = [13, 8, 6, 1, 4, 7, 2, 12, 11, 3, 5, 10, 9];
@@ -140,31 +232,57 @@ pub(super) fn apply_hair_color(
     let [r, g, b] = target.rgb;
     let target_luma = rgb_to_luma_rec601(r, g, b).max(0.06);
     let degree = f64::from(params.hair_color_amount / 100.);
-    for layer in layers {
-        let rect = layer.rect;
-        for (j, row) in layer.bytes.chunks_exact(rect.w).enumerate() {
-            let start = 4 * ((rect.y + j) * stride + rect.x);
-            for (px, &soft) in rgba[start..start + 4 * rect.w].chunks_exact_mut(4).zip(row) {
-                if soft == 0 {
+    let faces = !analysis.context.faces.is_empty();
+    rgba.par_chunks_exact_mut(stride * 4)
+        .enumerate()
+        .for_each(|(y, row)| {
+            let map = viewport.mapper.row_mapper(viewport.pixel_v(y));
+            for (x, dst) in row.chunks_exact_mut(4).enumerate() {
+                let Some((u, v)) = map.map_u(viewport.pixel_u(x)) else {
+                    continue;
+                };
+                let (x0, y0, x1, y1, tx, ty) = plane_bilinear_coords(pw, ph, u, v);
+                let mut support = 0u8;
+                let mut px = [dst[0], dst[1], dst[2]];
+                for layer in &layers {
+                    let rect = layer.rect;
+                    let sample = |x: usize, y: usize| {
+                        let (i, j) = (x.wrapping_sub(rect.x), y.wrapping_sub(rect.y));
+                        if i < rect.w && j < rect.h {
+                            f32::from(layer.bytes[j * rect.w + i])
+                        } else {
+                            0.
+                        }
+                    };
+                    let at = |j| sample(x0, j) * (1. - tx) + sample(x1, j) * tx;
+                    let soft = (at(y0) * (1. - ty) + at(y1) * ty).round_ties_even() as u8;
+                    if soft == 0 {
+                        continue;
+                    }
+                    if faces {
+                        support = support.saturating_add(soft);
+                    }
+                    let amount = (f64::from(soft) * degree).round_ties_even() as u8;
+                    let weight = amount as f32 / 255.;
+                    let src = [px[0], px[1], px[2]].map(|v| v as f32 / 255.);
+                    let luma = rgb_to_luma_rec601(src[0], src[1], src[2]);
+                    let desired = (luma * (1. + (target.luma_bias - 1.) * 0.45)).clamp(0.02, 0.88);
+                    let ratio = (desired / target_luma).clamp(0.18, 1.55);
+                    for c in 0..3 {
+                        let dye = (target.rgb[c] * ratio).clamp(0., 1.);
+                        px[c] = ((src[c] * (1. - weight) + dye * weight) * 255. + 0.5) as u8;
+                    }
+                }
+                if faces && support == 0 {
                     continue;
                 }
-                let amount = (f64::from(soft) * degree).round_ties_even() as u8;
-                let weight = amount as f32 / 255.;
-                let src = [px[0], px[1], px[2]].map(|v| v as f32 / 255.);
-                let luma = rgb_to_luma_rec601(src[0], src[1], src[2]);
-                let desired = (luma * (1. + (target.luma_bias - 1.) * 0.45)).clamp(0.02, 0.88);
-                let ratio = (desired / target_luma).clamp(0.18, 1.55);
-                for c in 0..3 {
-                    let dye = (target.rgb[c] * ratio).clamp(0., 1.);
-                    px[c] = ((src[c] * (1. - weight) + dye * weight) * 255. + 0.5) as u8;
+                if plan.mono {
+                    px = [hair_color_mask::gray(px); 3];
                 }
-                if layer.mono {
-                    let gray = hair_color_mask::gray([px[0], px[1], px[2]]);
-                    px[..3].fill(gray);
-                }
+                dst[..3].copy_from_slice(&px);
             }
-        }
-    }
+        });
+    Ok(())
 }
 
 #[derive(Clone, Copy)]

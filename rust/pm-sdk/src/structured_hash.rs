@@ -28,6 +28,7 @@ pub(crate) fn recipe_hash(recipe: &crate::Recipe) -> Result<u64> {
     let crate::Recipe {
         version,
         params,
+        makeup_face_overrides,
         curves,
         local_curves,
         dcp_profile_path,
@@ -37,6 +38,7 @@ pub(crate) fn recipe_hash(recipe: &crate::Recipe) -> Result<u64> {
     structured_hash(&(
         version,
         params,
+        makeup_face_overrides,
         curves,
         local,
         dcp_profile_path,

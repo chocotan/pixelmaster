@@ -18,7 +18,7 @@ pub(super) use encode::encode_native_ops_table;
 use encode::FaceMetrics;
 
 /// Collect Mode B (`EyeRefine_Liquid` / `Local_Warp`) analytic ops for inner organs
-/// (`nose`, `mouth`, `eye`, `brow`, `forehead`). Contour reshaping (`face_slim`, `v_face`,
+/// (`nose`, `mouth`, `eye`, `brow`). Contour reshaping (`face_slim`, `v_face`,
 /// `chin_len`, `chin_sharp`) runs via `contour_push::collect_contour_push_ops` or `dense.rs`.
 ///
 /// Sub-collectors are invoked in the exact canonical emission order so chunking at
@@ -59,7 +59,6 @@ fn collect_native_ops(
     mouth::collect_mouth_shift_tilt_ops(&m, p, &mut ops);
     brow::collect_brow_extended_ops(&m, p, &mut ops);
     eyes::collect_eye_symmetry_ops(&m, p, source_width, source_height, eye_sym_stats, &mut ops);
-    brow::collect_forehead_ops(&m, p, &mut ops);
 
     // 18. #58c 3D Face Reshape (Pitch / Yaw / Roll): handled by true 3D perspective Euler
     // projection on the 125-vertex Delaunay mesh (`SmallFaceField` in `dense.rs`).

@@ -434,6 +434,8 @@ const FACIAL_PRESET_KEYS: &[(fn(&AdjustParams) -> f32, fn(&mut AdjustParams) -> 
     (|p| p.mid_face, |p| &mut p.mid_face),
     (|p| p.lower_face, |p| &mut p.lower_face),
     (|p| p.hairline, |p| &mut p.hairline),
+    (|p| p.forehead_width, |p| &mut p.forehead_width),
+    (|p| p.forehead_height, |p| &mut p.forehead_height),
     (|p| p.eye_size, |p| &mut p.eye_size),
     (|p| p.eye_size_left, |p| &mut p.eye_size_left),
     (|p| p.eye_size_right, |p| &mut p.eye_size_right),
@@ -498,6 +500,9 @@ pub(crate) fn apply_facial_preset(p: &mut AdjustParams, preset_id: usize, streng
     let Some(preset) = FACIAL_PRESETS.iter().find(|item| item.id == preset_id) else {
         return;
     };
+    for control in super::schema::face_reshape_fields().filter(|c| c.absolute.is_some()) {
+        control.reset(p);
+    }
     for &(_, field_mut) in FACIAL_PRESET_KEYS {
         *field_mut(p) = 0.;
     }
@@ -527,6 +532,12 @@ pub(crate) fn matches_facial_preset(p: &AdjustParams, preset_id: usize, strength
     }
     let mut expected = AdjustParams::default();
     apply_facial_preset(&mut expected, preset_id, strength);
+    let mut effective = *p;
+    effective.normalize_reshape_key();
+    if effective.has_reshape_sides() {
+        return false;
+    }
+    let p = &effective;
     FACIAL_PRESET_KEYS
         .iter()
         .all(|&(get, _)| (get(p) - get(&expected)).abs() <= 0.01)

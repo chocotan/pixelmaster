@@ -19,6 +19,7 @@ pub(crate) fn backend_params(session: &Session, params: &AdjustParams) -> Adjust
         hair_color_preset: d.hair_color_preset, hair_color_amount: d.hair_color_amount,
         skin_picker_amount: d.skin_picker_amount, skin_picker_r: d.skin_picker_r,
         skin_picker_g: d.skin_picker_g, skin_picker_b: d.skin_picker_b,
+        makeup_presets: None,
         makeup_lip_color: d.makeup_lip_color, makeup_lip_amount: d.makeup_lip_amount,
         makeup_blush_color: d.makeup_blush_color, makeup_blush_amount: d.makeup_blush_amount,
         makeup_contact_preset: d.makeup_contact_preset, makeup_contact_amount: d.makeup_contact_amount,
@@ -151,6 +152,7 @@ fn recover_headless_renderer_after_device_loss(
 
     // Isolate the lost device completely before creating the replacement renderer.
     guard.engine = None;
+    guard.sync.gingiva_key = None;
     let (fresh, path) = guard.config.spawn()?;
     guard
         .cache_hub
@@ -490,11 +492,16 @@ pub(crate) fn install_analysis_with_payload_key(
     guard.cancel.check()?;
     pm_ai::warp::register_analysis_warp_identity(&analysis);
     crate::overlays::register_analysis_handle(&analysis);
+    let gingiva = guard.new_gingiva_install(analysis.context.faces.len())?;
     if guard.doc.analysis.is_some() && guard.doc.analysis_payload_key.as_ref()==Some(&analysis_payload_key) {
         publish()?;
         guard.events.emit(DomainEvent::AnalysisInstalled {
             faces:analysis.context.faces.len() as u32,poses:analysis.context.poses.len() as u32,from_cache:false,
         });
+        guard.doc.gingiva = gingiva;
+        guard.doc.hair.reinstalled();
+        guard.sync.base_preview_cache = None;
+        guard.sync.base_preview_artifact = None;
         guard.doc.analysis=Some(analysis);
         schedule_installed_analysis_prepare(guard);
         return Ok(());
@@ -531,6 +538,8 @@ pub(crate) fn install_analysis_with_payload_key(
         from_cache: false,
     });
     guard.sync.skin_texture = None;
+    guard.doc.gingiva = gingiva;
+    guard.doc.hair.reinstalled();
     guard.doc.analysis = Some(analysis);
     guard.doc.analysis_payload_key = Some(analysis_payload_key);
     guard.sync.base_preview_cache = None;
@@ -619,6 +628,7 @@ pub(crate) fn apply_dcp_to_session(
         }
     }
 
+    guard.sync.gingiva_key = None;
     #[cfg(feature = "wgpu-backend")]
     guard.sync.raw_owned.source_loaded(profiled.unwrap_or(base));
     guard.doc.dcp_content_sha256 = digest;
