@@ -197,7 +197,7 @@ impl Session {
             if !recipe.makeup_face_overrides.is_empty() {
                 overlays::face_layers(self, recipe)?;
             } else if params.makeup_presets.is_some() {
-                overlays::resolve_makeup(&params)?.require_materials()?;
+                overlays::resolve_makeup(&params)?;
             }
             if params.hair_color_preset > 0.0 && params.hair_color_amount > 0.0
                 && self.doc.hair.enabled()

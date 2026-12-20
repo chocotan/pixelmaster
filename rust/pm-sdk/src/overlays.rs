@@ -6,6 +6,8 @@
 mod hair_bg;
 pub use hair_bg::{align_bg_to_hp, BgModify, ModifyPlane};
 pub(crate) use hair_bg::HairState;
+mod hair_color;
+mod hair_color_catalog;
 mod hair_color_mask;
 mod hair_skin;
 mod makeup;
@@ -31,7 +33,7 @@ use pm_render_contract::semantics::BANK_STRIDE;
 #[inline]
 pub(crate) fn valid_hair_color(params: &AdjustParams) -> bool {
     let id = params.hair_color_preset;
-    matches!(params.hair_color_catalog, 1 | 2)
+    matches!(params.hair_color_catalog, 1..=3)
         && (0.0..=palettes::HAIR_PRESET_MAX as f32).contains(&id)
         && id.fract() == 0.0
         && (0.0..=100.0).contains(&params.hair_color_amount)
@@ -86,16 +88,14 @@ pub(crate) fn apply_frame_overlays_with_optical(
     optical: Option<std::sync::Arc<pm_render_contract::OpticalCorrectionLut>>,
     context: Option<(&crate::Session, &crate::Recipe)>,
 ) -> anyhow::Result<()> {
+    anyhow::ensure!(valid_hair_color(params), "invalid hair color catalog, key or amount");
     let makeup = resolve_makeup(params)?;
     let hair_session = context.map(|(session, _)| session);
     let per_face = match context {
         Some((session, recipe)) if !recipe.makeup_face_overrides.is_empty() => {
             Some(face_layers(session, recipe)?)
         }
-        _ => {
-            makeup.require_materials()?;
-            None
-        }
+        _ => None,
     };
     if !active_hair_color(params) && params.skin_picker_amount <= 0.1 && !makeup.is_active() && per_face.is_none() {
         return Ok(());

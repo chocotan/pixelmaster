@@ -156,7 +156,7 @@ impl Recipe {
             version => bail!("unsupported recipe version {version}; supported: 1, {RECIPE_VERSION}"),
         }
         if !crate::overlays::valid_hair_color(&self.params) {
-            bail!("hairColorCatalog must be 1 or 2, hairColorPreset an integer in 0..=13 and hairColorAmount in [0,100]");
+            bail!("hairColorCatalog must be 1, 2 or 3, hairColorPreset an integer in 0..=13 and hairColorAmount in [0,100]");
         }
         let mut params = self.params;
         params.canonicalize_reshape_sides()?;

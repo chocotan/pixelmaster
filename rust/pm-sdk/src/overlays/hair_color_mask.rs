@@ -240,6 +240,16 @@ pub(super) fn gray([r, g, b]: [u8; 3]) -> u8 {
     ((3735 * u32::from(b) + 19235 * u32::from(g) + 9798 * u32::from(r) + 16384) >> 15) as u8
 }
 
+// Compute once on the complete pre-dye proxy, so adjacent tiles share detail.
+pub(super) fn clarity_guide(rgb: &[[u8; 3]], w: usize) -> Vec<f32> {
+    let mut mean: Vec<_> = rgb.iter().map(|&px| [f64::from(gray(px))]).collect();
+    box_mean(&mut mean, w, 4);
+    rgb.iter()
+        .zip(mean)
+        .map(|(&px, [blur])| (f32::from(gray(px)) - blur as f32) / 255.)
+        .collect()
+}
+
 // Separable sliding box sums with reflected endpoints (BORDER_REFLECT).
 fn box_mean<const N: usize>(data: &mut [[f64; N]], w: usize, r: usize) {
     let h = data.len() / w;

@@ -29,10 +29,9 @@ struct Layer {
 
 #[derive(Clone, Copy, Default)]
 pub(crate) struct ResolvedMakeup {
-    pending_lip: Option<LipChoice>,
     blush: Option<Layer>,
     contact: Option<Layer>,
-    lip: Option<Layer>,
+    lip: Option<(Layer, Option<LipFinish>)>,
 }
 
 // Catalog keys in PM swatch order. Blush 10 is MUBL000000010; key 5 uses
@@ -40,7 +39,34 @@ pub(crate) struct ResolvedMakeup {
 const THEME_IDS: [u8; 7] = [1, 2, 4, 13, 6, 12, 24];
 const BLUSH_IDS: [u8; 7] = [10, 8, 5, 6, 3, 7, 9];
 const CONTACT_IDS: [u8; 8] = [1, 3, 2, 5, 6, 7, 8, 4];
+// The ten PM swatches retain their theme IDs. Fill the other three keys with
+// original mulberry, apricot and cranberry pigments in display sRGB.
 const LIP_IDS: [u8; 10] = [9, 5, 12, 10, 6, 8, 11, 13, 1, 2];
+
+fn lip_layer(c: LipChoice) -> Result<Layer> {
+    let id = c.shade.get();
+    ensure!((0.0..=100.0).contains(&c.degree), "invalid lipstick degree");
+    let percent = c
+        .finish
+        .clamp_degree(usize::from(id), c.degree)
+        .context("invalid lipstick shade or degree")?;
+    let shade = match id {
+        3 => [0.49, 0.13, 0.29],
+        4 => [0.90, 0.43, 0.32],
+        7 => [0.69, 0.075, 0.22],
+        _ => {
+            LIPSTICK_SHADES[LIP_IDS
+                .iter()
+                .position(|&key| key == id)
+                .context("missing lipstick pigment")?]
+        }
+    };
+    Ok(Layer {
+        shade,
+        degree: percent / 100.0,
+        filter: c.filter_type.map_or(FilterType::Color, FilterId::family),
+    })
+}
 
 fn degree(value: f32) -> Result<f32> {
     ensure!(
@@ -121,7 +147,6 @@ pub(crate) fn face_layers(
     let mut selected = Vec::new();
     for (slot, &face) in slots.iter().enumerate() {
         if face >= 0 && (active < 0.0 || active.round() as i32 == face) {
-            layers[slot].require_materials()?;
             selected.push((slot, layers[slot]));
         }
     }
@@ -185,31 +210,13 @@ impl ResolvedMakeup {
             }
         }
         .filter(|l| l.degree > MASK_CUTOFF);
-        if !presets.lip.is_unset() {
-            self.pending_lip = presets.lip.resolve(None);
-            if let Some(c) = &mut self.pending_lip {
-                degree(c.degree)?;
-                c.degree = c
-                    .finish
-                    .clamp_degree(usize::from(c.shade.get()), c.degree)
-                    .context("invalid lipstick shade or degree")?;
-                if c.degree <= MASK_CUTOFF * 100.0 {
-                    self.pending_lip = None;
-                }
-            }
+        self.lip = match presets.lip {
+            OverrideState::Unset => self.lip,
+            OverrideState::None => None,
+            OverrideState::Preset(c) => Some((lip_layer(c)?, Some(c.finish))),
         }
+        .filter(|(layer, _)| layer.degree > MASK_CUTOFF);
         Ok(self)
-    }
-
-    pub(crate) fn require_materials(&self) -> Result<()> {
-        if let Some(c) = self.pending_lip {
-            anyhow::bail!(
-                "lip shade {} {:?} requires an unavailable v2 finish material",
-                c.shade.get(),
-                c.finish
-            );
-        }
-        Ok(())
     }
 
     fn legacy(p: &AdjustParams) -> Self {
@@ -235,7 +242,6 @@ impl ResolvedMakeup {
                 })
             };
         Self {
-            pending_lip: None,
             blush: resolve(
                 &BLUSH_SHADES,
                 FilterType::Multiply,
@@ -256,15 +262,13 @@ impl ResolvedMakeup {
                 theme.map(|t| (t.lip_id, t.lip_weight)),
                 p.makeup_lip_color,
                 p.makeup_lip_amount,
-            ),
+            )
+            .map(|layer| (layer, None)),
         }
     }
 
     pub(super) fn is_active(&self) -> bool {
-        self.blush.is_some()
-            || self.contact.is_some()
-            || self.lip.is_some()
-            || self.pending_lip.is_some()
+        self.blush.is_some() || self.contact.is_some() || self.lip.is_some()
     }
 
     pub(super) fn apply(
@@ -319,7 +323,7 @@ fn apply_lipstick_overlay(
     table: &CachedSemanticBounds,
     viewport: &FrameViewport,
     selection: SlotSelection,
-    layer: Layer,
+    (layer, finish): (Layer, Option<LipFinish>),
 ) {
     let sem_lips = LocalToneSemantic::Lips as usize;
     let (slots, lip_bounds) = table.slots_and_bounds(&[sem_lips], selection);
@@ -357,7 +361,9 @@ fn apply_lipstick_overlay(
                 };
                 coverage = lm;
             }
-            layer.blend(&mut row[x * 4..], &[protection], &[coverage], true);
+            let m = layer.degree * (1.0 - protection.clamp(0.0, 1.0)) * coverage.clamp(0.0, 1.0);
+            let position = [u * viewport.src_wf, v * viewport.src_hf];
+            layer.blend(&mut row[x * 4..], m, finish.map(|f| (f, position)));
         }
     });
 }
@@ -420,7 +426,7 @@ fn apply_cheek_blush_overlay(
                         plane_bilinear_coords(viewport.pw, viewport.ph, u, v);
                     let fm = sample_planes_at(&face_planes, x0, y0, x1, y1, tx, ty);
                     let g = (-0.55 * d2).exp();
-                    layer.blend(&mut row[x * 4..], &[fm], &[g], false);
+                    layer.blend(&mut row[x * 4..], layer.degree * fm.clamp(0., 1.) * g, None);
                 }
             });
         }
@@ -478,26 +484,60 @@ fn apply_contact_lens_overlay(
                         rgb_to_luma_rec601(pixel[0] as f32, pixel[1] as f32, pixel[2] as f32)
                             / 255.0;
                     let keep = 1.0 - smoothstep(0.68, 0.90, luma);
-                    layer.blend(pixel, &[im], &[ring * keep], false);
+                    layer.blend(pixel, layer.degree * im.clamp(0., 1.) * (ring * keep), None);
                 }
             });
         }
     }
 }
 
+// Preserve the source's diffuse relief; the selected filter colors the stain
+// only. Broad reflections saturate gently, a polished surface has a narrow knee.
+fn lip_material(
+    finish: LipFinish,
+    base: [f32; 3],
+    pigment: [f32; 3],
+    [x, y]: [f32; 2],
+) -> [f32; 3] {
+    let luma = rgb_to_luma_rec601(base[0], base[1], base[2]);
+    let broad = smoothstep(0.26, 0.86, luma);
+    let (density, reflection) = match finish {
+        LipFinish::Matte => {
+            let neutral = rgb_to_luma_rec601(pigment[0], pigment[1], pigment[2]);
+            return pigment
+                .map(|p| ((p + 0.14 * (p - neutral)) * (1.0 - 0.22 * broad)).clamp(0., 1.));
+        }
+        LipFinish::Satin => (0.72, 0.085 * broad),
+        LipFinish::Creamy => (0.88, 0.24 * broad / (0.65 + broad)),
+        LipFinish::Glossy => (0.81, 0.64 * smoothstep(0.56, 0.81, luma).powi(2)),
+        LipFinish::Shimmer => {
+            // Smooth intersecting waves anchored to the source, never the tile.
+            let glint = ((0.91 * x + 0.38 * y).sin()
+                + (0.27 * x - 1.13 * y).sin()
+                + (0.63 * x + 0.79 * y).cos())
+                / 3.0;
+            let sparkle = smoothstep(0.38, 0.94, glint) * smoothstep(0.43, 0.76, luma);
+            (0.78, 0.10 * broad + 0.32 * sparkle)
+        }
+    };
+    std::array::from_fn(|i| {
+        let stain = base[i] + density * (pigment[i] - base[i]);
+        stain + reflection * (1.0 - stain)
+    })
+}
+
 impl Layer {
-    /// Inputs contain only selected mask channels. FILPMASK flips the clamped primary only.
     #[inline]
-    fn blend(self, dst: &mut [u8], primary: &[f32], extra: &[f32], filpmask: bool) {
-        let mask = |channels: &[f32]| channels.iter().sum::<f32>().clamp(0.0, 1.0);
-        let primary = mask(primary);
-        let primary = if filpmask { 1.0 - primary } else { primary };
-        let m = self.degree * primary * mask(extra);
+    fn blend(self, dst: &mut [u8], m: f32, material: Option<(LipFinish, [f32; 2])>) {
         if m <= MASK_CUTOFF {
             return;
         }
         let base = std::array::from_fn(|i| f32::from(dst[i]) / 255.0);
-        let out = filter_rgb(self.filter, base, self.shade);
+        let pigment = filter_rgb(self.filter, base, self.shade);
+        let out = match material {
+            Some((finish, position)) => lip_material(finish, base, pigment, position),
+            None => pigment,
+        };
         for i in 0..3 {
             dst[i] = ((base[i] * (1.0 - m) + out[i] * m) * 255.0).round() as u8;
         }

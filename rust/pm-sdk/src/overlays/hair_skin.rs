@@ -1,5 +1,6 @@
 //! Hair color preparation and dye, followed by the skin tone eyedropper pass.
 
+use super::{hair_color, hair_color_catalog::HAIR_V3};
 use super::hair_color_mask::{self, Rect};
 use super::palettes::{rgb_to_luma_rec601, HAIR_COLOR_TARGETS};
 use super::semantic_cache::{
@@ -26,6 +27,7 @@ use anyhow::{ensure, Context, Result};
 pub(super) struct HairPlan {
     layers: Vec<(usize, SoftMask)>,
     mono: bool,
+    detail: Vec<f32>,
 }
 
 fn combine(instance: u8, hp: u8) -> u8 {
@@ -68,7 +70,10 @@ fn build_plan(
         }
         bytes
     };
-    let mut plan = HairPlan::default();
+    let mut plan = HairPlan {
+        detail: hair_color_mask::clarity_guide(rgb, w),
+        ..Default::default()
+    };
     if !faces {
         let candidates = (0..bank.slots())
             .filter(|&s| (people | slots) & (1u64 << s) != 0)
@@ -220,17 +225,18 @@ pub(super) fn apply_hair_color(
     if layers.is_empty() {
         return Ok(());
     }
-    // Temporary PM RGB targets indexed by new key. Legacy IDs keep their original target.
+    // Revisions 1 and 2 retain their original tint targets and key order.
     const TARGETS: [usize; 13] = [13, 8, 6, 1, 4, 7, 2, 12, 11, 3, 5, 10, 9];
     let id = params.hair_color_preset as usize;
-    let target_id = if params.hair_color_catalog == 2 {
-        TARGETS[id - 1]
-    } else {
-        id
-    };
-    let target = HAIR_COLOR_TARGETS[target_id - 1];
-    let [r, g, b] = target.rgb;
-    let target_luma = rgb_to_luma_rec601(r, g, b).max(0.06);
+    let look = (params.hair_color_catalog == 3)
+        .then(|| hair_color::compile(&HAIR_V3[id - 1]))
+        .transpose()?;
+    let legacy = look.is_none().then(|| {
+        let target_id = if params.hair_color_catalog == 2 { TARGETS[id - 1] } else { id };
+        let target = HAIR_COLOR_TARGETS[target_id - 1];
+        let [r, g, b] = target.rgb;
+        (target, rgb_to_luma_rec601(r, g, b).max(0.06))
+    });
     let degree = f64::from(params.hair_color_amount / 100.);
     let faces = !analysis.context.faces.is_empty();
     rgba.par_chunks_exact_mut(stride * 4)
@@ -244,6 +250,7 @@ pub(super) fn apply_hair_color(
                 let (x0, y0, x1, y1, tx, ty) = plane_bilinear_coords(pw, ph, u, v);
                 let mut support = 0u8;
                 let mut px = [dst[0], dst[1], dst[2]];
+                let mut painted = false;
                 for layer in &layers {
                     let rect = layer.rect;
                     let sample = |x: usize, y: usize| {
@@ -263,8 +270,23 @@ pub(super) fn apply_hair_color(
                         support = support.saturating_add(soft);
                     }
                     let amount = (f64::from(soft) * degree).round_ties_even() as u8;
+                    if amount == 0 {
+                        continue;
+                    }
+                    painted = true;
+                    let src = px.map(|v| v as f32 / 255.);
+                    if let Some(look) = &look {
+                        let row_detail = |y: usize| {
+                            plan.detail[y * pw + x0] * (1. - tx) + plan.detail[y * pw + x1] * tx
+                        };
+                        let detail = row_detail(y0) * (1. - ty) + row_detail(y1) * ty;
+                        let basic = hair_color::prepare_basic(look, src, detail);
+                        px = hair_color::apply_local(look, src, basic, amount)
+                            .map(|v| (v * 255.).round() as u8);
+                        continue;
+                    }
+                    let (target, target_luma) = legacy.expect("legacy tint");
                     let weight = amount as f32 / 255.;
-                    let src = [px[0], px[1], px[2]].map(|v| v as f32 / 255.);
                     let luma = rgb_to_luma_rec601(src[0], src[1], src[2]);
                     let desired = (luma * (1. + (target.luma_bias - 1.) * 0.45)).clamp(0.02, 0.88);
                     let ratio = (desired / target_luma).clamp(0.18, 1.55);
@@ -273,7 +295,7 @@ pub(super) fn apply_hair_color(
                         px[c] = ((src[c] * (1. - weight) + dye * weight) * 255. + 0.5) as u8;
                     }
                 }
-                if faces && support == 0 {
+                if (faces && support == 0) || (look.is_some() && !painted) {
                     continue;
                 }
                 if plan.mono {
