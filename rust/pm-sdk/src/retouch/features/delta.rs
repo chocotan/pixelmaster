@@ -248,10 +248,8 @@ pub(in crate::retouch) fn can_use_gpu512_for_stage(
     if !stage_id.is_some_and(StageId::gpu512_eligible) {
         return false;
     }
-    let qyg_edge = (stage_id == Some(StageId::Qyg)).then_some(match StageId::Qyg.spec().exec {
-        ExecKind::RoiPatch { edge, .. } => edge as u32,
-        ExecKind::TiledFullFrame { .. } => 512,
-    });
+    let qyg_edge = stage_id.filter(|id| *id == StageId::Qyg)
+        .and_then(|id| id.spec().square_edge()).map(|edge| edge as u32);
     let rx0 = origin[0];
     let ry0 = origin[1];
     let rx1 = rx0.saturating_add(cw);
@@ -313,10 +311,7 @@ pub(in crate::retouch) fn gpu512_deltas(
         (context.rois(stage).to_vec(), context.origin)
     };
     let stage_id = StageId::from_index(stage).context("invalid retouch stage id")?;
-    let edge = match stage_id.spec().exec {
-        ExecKind::RoiPatch { edge, .. } => edge,
-        ExecKind::TiledFullFrame { .. } => 512,
-    };
+    let edge = stage_id.spec().square_edge().context("GPU512 requires a square ROI")?;
     collect_or_compute_rois_512(
         model,
         outputs,

@@ -23,7 +23,7 @@ fn channels(ui: &mut Ui, global: bool) -> (usize, bool) {
     let mut channel = ui.data(|d| d.get_temp::<usize>(id)).unwrap_or(0);
     let rect = row(ui, 25.);
     let group = rect.with_max_x(rect.left() + if global { 158. } else { 104. });
-    box_fill(ui, group, palette.stage, palette.line);
+    box_fill(ui, group, palette.raised, palette.line);
     let mut x = group.left() + 3.;
     for (i, name, width) in [
         (4, "参数曲线", 52.),
@@ -85,7 +85,7 @@ fn channels(ui: &mut Ui, global: bool) -> (usize, bool) {
         name,
         FontId::proportional(10.),
         if reset.hovered() || reset.has_focus() {
-            ACCENT
+            palette.accent
         } else if palette.light {
             palette.subtle
         } else {

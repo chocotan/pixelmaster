@@ -10,10 +10,9 @@ use pm_sdk::{LoadedOpticalInfo, LoadedPhotoInfo};
 use super::{
     slider::ResetSlider,
     toggle,
-    widgets::{box_fill, button, divider, row, select, Palette, ACCENT},
+    widgets::{box_fill, disclosure, divider, row, select, Palette},
 };
 use crate::{
-    icons::paint,
     library::widgets::truncate,
     widgets::{at, button as action_button, Look},
 };
@@ -241,7 +240,10 @@ fn format_optics_exif(optical: Option<&LoadedOpticalInfo>, info: &LoadedPhotoInf
             format_focal(opt.focal_mm, &info.focal),
             format_aperture(opt.aperture, &info.aperture),
         ),
-        None => (info.focal.trim().to_owned(), info.aperture.trim().to_owned()),
+        None => (
+            info.focal.trim().to_owned(),
+            info.aperture.trim().to_owned(),
+        ),
     };
     match (focal.is_empty(), aperture.is_empty()) {
         (false, false) => format!("{focal} · {aperture}"),
@@ -275,9 +277,9 @@ fn status_card(ui: &mut Ui, display: &ResolvedDisplay, exif_optics: &str, palett
             let top = row(ui, 18.);
             let (badge_fill, badge_border, badge_color) = if display.active {
                 (
-                    ui.visuals().selection.bg_fill,
-                    ACCENT.gamma_multiply(0.65),
-                    ACCENT,
+                    palette.selected,
+                    palette.accent.gamma_multiply(0.65),
+                    palette.accent,
                 )
             } else if display.matched {
                 (palette.raised, palette.strong, palette.secondary)
@@ -285,11 +287,9 @@ fn status_card(ui: &mut Ui, display: &ResolvedDisplay, exif_optics: &str, palett
                 (palette.raised, palette.line, palette.subtle)
             };
             let badge_font = FontId::proportional(10.);
-            let badge_galley = ui.painter().layout_no_wrap(
-                display.badge.to_owned(),
-                badge_font,
-                badge_color,
-            );
+            let badge_galley =
+                ui.painter()
+                    .layout_no_wrap(display.badge.to_owned(), badge_font, badge_color);
             let badge_w = (badge_galley.size().x + 12.).min(top.width());
             let badge_rect = Rect::from_min_size(top.min, vec2(badge_w, 18.));
             box_fill(ui, badge_rect, badge_fill, badge_border);
@@ -363,41 +363,6 @@ fn status_card(ui: &mut Ui, display: &ResolvedDisplay, exif_optics: &str, palett
         });
 }
 
-fn disclosure_with_default(ui: &mut Ui, id_salt: &str, label: &str, default_open: bool) -> bool {
-    let id = ui.make_persistent_id(id_salt);
-    let rect = row(ui, 24.);
-    let palette = Palette::get(ui.ctx());
-    let mut open = ui.data(|d| d.get_temp::<bool>(id)).unwrap_or(default_open);
-    let r = button(ui, rect, id, label);
-    if r.clicked() {
-        open = !open;
-        ui.data_mut(|d| d.insert_temp(id, open));
-    }
-    let color = if r.hovered() || r.has_focus() {
-        palette.text
-    } else {
-        palette.secondary
-    };
-    paint(
-        ui.painter(),
-        Rect::from_center_size(rect.left_center() + vec2(6., 0.), vec2(12., 12.)),
-        if open {
-            "chevron-down"
-        } else {
-            "chevron-right"
-        },
-        color,
-    );
-    ui.painter().text(
-        rect.left_center() + vec2(16., 0.),
-        Align2::LEFT_CENTER,
-        label,
-        FontId::proportional(11.),
-        color,
-    );
-    open
-}
-
 fn cached_lens_search(ui: &Ui, id: Id, query: &str, info: &LoadedPhotoInfo) -> Arc<[String]> {
     if let Some(cache) = ui.data(|d| d.get_temp::<LensSearchCache>(id)) {
         if cache.query == query
@@ -437,8 +402,7 @@ fn override_picker(
 ) -> bool {
     let mut changed = false;
     let current = photo.lens_profile_override().map(str::to_owned);
-    if !disclosure_with_default(ui, "lensfun-override-disclosure", "手动选择 Lensfun 镜头", default_open)
-    {
+    if !disclosure(ui, "手动选择 Lensfun 镜头", default_open) {
         return false;
     }
 
@@ -449,7 +413,13 @@ fn override_picker(
 
     let search_row = row(ui, 26.);
     let clear_w = 72.;
-    let input_rect = at(search_row, 0., 0., (search_row.width() - clear_w - 6.).max(60.), 26.);
+    let input_rect = at(
+        search_row,
+        0.,
+        0.,
+        (search_row.width() - clear_w - 6.).max(60.),
+        26.,
+    );
     let clear_rect = at(search_row, input_rect.width() + 6., 0., clear_w, 26.);
 
     palette.input(
@@ -483,9 +453,7 @@ fn override_picker(
     let cache_id = ui.make_persistent_id(("lensfun-search-cache", &info.path));
     let results = cached_lens_search(ui, cache_id, &query, info);
 
-    let selected_text = current
-        .as_deref()
-        .unwrap_or("自动匹配（未覆写）");
+    let selected_text = current.as_deref().unwrap_or("自动匹配（未覆写）");
     let mut next_override: Option<Option<String>> = None;
     let combo = egui::ComboBox::from_id_salt(("lensfun-override-combo", &info.path))
         .width(ui.available_width())

@@ -71,6 +71,16 @@ impl SdkConfig {
         #[cfg(not(feature = "wgpu-backend"))]
         {
             let _ = analysis_only;
+            // The engine still provides the base raster when SDK bounded export is compiled out.
+            #[cfg(debug_assertions)]
+            if option_env!("PM_TEXTURED_FULL_DIAGNOSTIC") == Some("1") {
+                let dir = self.cache_dir.as_ref().context("isolated cache required for Full diagnostic")?;
+                let engine = pm_engine::WgpuBackend::new_on_demand(
+                    pm_engine::PipelineCacheSlot::Worker, Some(dir.join("gpu-full")),
+                )?;
+                eprintln!("[pm-sdk] Textured diagnostic SDK Full, engine WGPU raster");
+                return Ok((Box::new(engine), String::new()));
+            }
             bail!("wgpu rendering requires the SDK wgpu-backend Cargo feature")
         }
     }

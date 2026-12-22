@@ -108,6 +108,10 @@ fn main() -> Result<()> {
             let cfg = model_paths::load_config()?;
             for model in selected {
                 check_mapping(&cfg, model)?;
+                // Optional local exports have no download URL. Explicit requests still check installation.
+                if ids.is_empty() && !model.required && model.source.url.starts_with("repo:") {
+                    continue;
+                }
                 fetch_model(model, &model_dir)?;
             }
         }

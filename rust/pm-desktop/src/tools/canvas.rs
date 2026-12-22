@@ -2,7 +2,7 @@ use super::{
     overlay::{self, SOURCE},
     Action, Blend, LiquifyDab, Mode, RepairMode, RepairStroke, Sample, Tool, Tools,
 };
-use crate::{layout::CanvasControls, stroke_preview::LiveStroke, style::ACCENT};
+use crate::{stroke_preview::LiveStroke, style::ACCENT};
 use egui::{self, Color32, Painter, Pos2, Rect, Vec2};
 
 pub(super) struct Drag {
@@ -147,8 +147,7 @@ impl Tools {
         let (cw, ch) = (self.canvas_size.0.max(1), self.canvas_size.1.max(1));
         let mut mask_changed = false;
         for dab in dabs {
-            if self.liquify.apply_dab(cw, ch, dab)
-                && matches!(dab.mode, Mode::Freeze | Mode::Thaw)
+            if self.liquify.apply_dab(cw, ch, dab) && matches!(dab.mode, Mode::Freeze | Mode::Thaw)
             {
                 mask_changed = true;
             }
@@ -218,8 +217,7 @@ impl Tools {
                 self.refresh_freeze_texture(ctx);
             }
         }
-        let controls = CanvasControls::new(response.rect, false);
-        let on_photo = |p: Pos2| visible.contains(p) && !controls.contains(p);
+        let on_photo = |p: Pos2| visible.contains(p);
         let uv = |p: Pos2| (p - rect.min) / rect.size();
         let alt = press.map_or(alt, |(_, key)| key);
         let radius = self.screen_radius(tool);

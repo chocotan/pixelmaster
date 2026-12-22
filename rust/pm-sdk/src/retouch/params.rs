@@ -119,6 +119,14 @@ impl Session {
         let mut checked = std::collections::HashSet::new();
         for (strength, spec) in released_degrees(params, Some(dir)).iter().zip(&STAGE_SPECS) {
             if *strength > 0.0 && checked.insert(spec.preset.key()) {
+                if spec.id == StageId::HairSmooth {
+                    catalog.hair_smooth_paths(dir)?;
+                    continue;
+                }
+                if spec.id == StageId::JawlineEnhance {
+                    catalog.jawline_paths(dir)?;
+                    continue;
+                }
                 let paths = pm_ai::model_paths::resolve_retouch_paths(dir, spec.preset.key());
                 let meta = fs::metadata(&paths.model).with_context(|| {
                     format!(
@@ -223,7 +231,7 @@ pub(crate) fn released_degrees(p: &AdjustParams, dir: Option<&Path>) -> [f32; CO
 }
 
 fn map_degrees(p: &AdjustParams, mut selected: impl FnMut(RetouchPreset) -> bool) -> [f32; COUNT] {
-    let qyd = p.retouch_qyd;
+    let qyd = if p.retouch_qyd / 100.0 > 0.001 { p.retouch_qyd } else { 0.0 };
     let sxb = if p.retouch_sxb > 0.0 || p.retouch_sxb_cd > 0.0 || p.retouch_sxb_yy > 0.0 {
         p.retouch_sxb
             .max(p.retouch_sxb_cd)
@@ -234,7 +242,7 @@ fn map_degrees(p: &AdjustParams, mut selected: impl FnMut(RetouchPreset) -> bool
     };
     let qhq = screen_combine(p.retouch_huxu, p.retouch_qhq);
     let qhz = screen_combine(p.retouch_huxu, p.retouch_qhz);
-    let hyq = if p.dark_circle != 0.0 && selected(RetouchPreset::Hyq) {
+    let hyq = if p.dark_circle / 100.0 > 0.001 && selected(RetouchPreset::Hyq) {
         p.dark_circle
     } else {
         0.0
@@ -251,7 +259,7 @@ fn map_degrees(p: &AdjustParams, mut selected: impl FnMut(RetouchPreset) -> bool
     };
     [
         p.retouch_blemish_legacy,
-        p.retouch_textured,
+        if p.retouch_textured / 100.0 > 0.01 { p.retouch_textured } else { 0.0 },
         p.retouch_neutral_gray,
         p.retouch_flw
             .max(p.retouch_flw_left)
@@ -545,7 +553,7 @@ pub(crate) fn without_retouch_model_params(
     p.retouch_ttw = 0.0;
     p.retouch_yzw = 0.0;
     p.retouch_qyd = 0.0;
-    p.retouch_wocan_keep = 0.0;
+    p.retouch_wocan_keep = 100.0;
     p.retouch_cw = 0.0;
     p.retouch_jw = 0.0;
     p.retouch_sxb = 0.0;
@@ -596,7 +604,7 @@ pub(crate) fn without_retouch_model_params(
     if body_skin_unify_active {
         p.body_skin_uniform = 0.0;
     }
-    if hyq_active {
+    if hyq_active || p.dark_circle / 100.0 <= 0.001 {
         p.dark_circle = 0.0;
     }
     if qyg_active {

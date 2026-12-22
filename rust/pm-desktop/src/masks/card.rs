@@ -5,7 +5,6 @@ use super::{
     widgets::*,
     CustomMaskSlot, Geometry, Masks, Operation,
 };
-use crate::style::ACCENT;
 use egui::{self, vec2, FontId, Key, Rect, StrokeKind, Ui, UiBuilder, Vec2};
 use pm_engine::project::PhotoEntry;
 
@@ -49,7 +48,7 @@ impl Masks {
             *edit = Some(Edit::Remove(custom_record(i)));
         }
         ui.add_space(8.);
-        if invert(ui, &mut layer.invert) {
+        if crate::adjust::switch(ui, "反相蒙版", &mut layer.invert, None) {
             *edit = Some(Edit::Save(i));
         }
         ui.add_space(8.);
@@ -114,7 +113,7 @@ impl Masks {
                 } else {
                     palette.stage
                 },
-                (1., ACCENT),
+                (1., palette.accent),
                 StrokeKind::Inside,
             );
             let mut child = ui.new_child(UiBuilder::new().max_rect(rect));
@@ -154,7 +153,7 @@ impl Masks {
                 title,
                 11.,
                 if resp.hovered() || resp.has_focus() {
-                    accent_text(palette)
+                    palette.accent
                 } else {
                     palette.text
                 },
@@ -214,7 +213,7 @@ impl Masks {
                     let label_rect = inner.with_max_x(inner.right() - actions_width);
                     let row_resp = hit(ui, r.with_max_x(label_rect.right()));
                     let fill = if is_active {
-                        ui.visuals().selection.bg_fill
+                        palette.selected
                     } else if row_resp.hovered() || row_resp.has_focus() {
                         palette.hover
                     } else {
@@ -224,7 +223,14 @@ impl Masks {
                         r,
                         4,
                         fill,
-                        (1., if is_active { ACCENT } else { palette.line }),
+                        (
+                            1.,
+                            if is_active {
+                                palette.accent
+                            } else {
+                                palette.line
+                            },
+                        ),
                         StrokeKind::Inside,
                     );
                     let op = match component.operation {
@@ -282,7 +288,7 @@ impl Masks {
                         &title,
                         10.,
                         if is_active {
-                            accent_text(palette)
+                            palette.accent
                         } else {
                             palette.text
                         },

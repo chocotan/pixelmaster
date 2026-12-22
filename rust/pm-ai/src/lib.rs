@@ -25,6 +25,8 @@ pub mod body_shaping_v1;
 pub mod body_shaping_v1_inputs;
 pub mod depth;
 pub mod face_flow;
+pub mod hair_smooth;
+pub mod jawline;
 pub mod inference_cancellation;
 pub mod inpaint;
 pub mod denoise;

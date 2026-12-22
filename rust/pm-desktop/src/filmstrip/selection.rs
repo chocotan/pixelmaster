@@ -5,25 +5,27 @@ impl Filmstrip {
     pub fn removed(&mut self, index: usize, active: usize, len: usize) {
         self.removing = Some(index);
         self.sync_selection(active, len);
-        self.invalidate_views(|_, _| true);
+        self.invalidate_view(|_, _| true);
         self.photo_count = len;
     }
 
-    pub fn adjacent(
-        &mut self,
-        doc: &super::Document,
-        active: usize,
-        grid: bool,
-        next: bool,
-    ) -> Option<usize> {
-        let view = if grid {
-            &mut self.grid
-        } else {
-            &mut self.strip
-        };
-        view.refresh(doc);
-        let order = &view.visible;
-        match order.iter().position(|&i| i == active) {
+    pub fn edit_target(&mut self, doc: &super::Document, active: usize) -> Option<usize> {
+        self.view.refresh(doc);
+        let order = &self.view.visible;
+        if self.view.position(active).is_some() {
+            return Some(active);
+        }
+        order
+            .iter()
+            .copied()
+            .find(|i| self.selected.binary_search(i).is_ok())
+            .or_else(|| order.first().copied())
+    }
+
+    pub fn adjacent(&mut self, doc: &super::Document, active: usize, next: bool) -> Option<usize> {
+        self.view.refresh(doc);
+        let order = &self.view.visible;
+        match self.view.position(active) {
             Some(pos) if next => order.get(pos + 1),
             Some(pos) => order.get(pos.checked_sub(1)?),
             None if next => order.first(),
@@ -36,6 +38,7 @@ impl Filmstrip {
         let was_multiple = self.selected.len() > 1;
         // Only reindex after the owner actually removes the requested photo.
         if len != self.photo_count {
+            self.view.hidden_selected = None;
             if let Some(removed) = self.removing.take() {
                 if len + 1 == self.photo_count {
                     let start = self.selected.partition_point(|&i| i < removed);
@@ -49,11 +52,13 @@ impl Filmstrip {
             }
         }
         if self.selected.last().is_some_and(|&i| i >= len) {
+            self.view.hidden_selected = None;
             self.selected
                 .truncate(self.selected.partition_point(|&i| i < len));
         }
         if active < len {
             if let Err(pos) = self.selected.binary_search(&active) {
+                self.view.hidden_selected = None;
                 if was_multiple {
                     self.selected.insert(pos, active);
                 } else {
@@ -86,14 +91,10 @@ impl Filmstrip {
         ui: &Ui,
         active: usize,
         pos: usize,
-        grid: bool,
         open: bool,
     ) -> Option<Action> {
-        let order = if grid {
-            &self.grid.visible
-        } else {
-            &self.strip.visible
-        };
+        let order = &self.view.visible;
+        self.view.hidden_selected = None;
         let index = order[pos];
         let mods = ui.input(|i| i.modifiers);
         ui.ctx().request_repaint();
@@ -110,18 +111,18 @@ impl Filmstrip {
                 return None;
             }
             if mods.shift {
-                if let Some(anchor) = order.iter().position(|&i| i == active) {
+                if let Some(anchor) = self.view.position(active) {
                     let mut range = order[anchor.min(pos)..=anchor.max(pos)].to_vec();
                     range.sort_unstable();
                     self.add_range(range.into_iter());
-                } else {
-                    self.add_range(active.min(index)..=active.max(index));
+                    return None;
                 }
-                return None;
+                // A hidden anchor cannot define a range in the filtered list.
             }
         }
         self.selected.clear();
         self.selected.push(index);
+        self.reveal = true;
         Some(if open {
             Action::Open(index)
         } else {

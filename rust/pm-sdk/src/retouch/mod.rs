@@ -93,7 +93,7 @@ pub(crate) use registry::{
 pub(crate) use render::crop_frame;
 #[cfg(test)]
 pub(crate) use render::fit_frame;
-pub(crate) use render::{full_preview, preview_dimensions};
+pub(crate) use render::{full_preview, preview_dimensions, render_full_base};
 use stages::*;
 
 const CORE: u32 = 512;

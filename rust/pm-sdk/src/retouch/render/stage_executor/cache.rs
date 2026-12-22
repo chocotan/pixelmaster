@@ -46,6 +46,11 @@ impl<'a> StageCache<'a> {
         let material = cache.stages[index].as_ref()?;
         let format = match &material.data {
             StageData::Full(_) => "fullRgbF32",
+            StageData::Textured(_) => "nativeAligned142",
+            StageData::Hyq(_) => "nativeHyq194",
+            StageData::Qyd(_) => "nativeQyd194DualHeadWocan",
+            StageData::HairSmooth(_) => "nativeHairSmooth",
+            StageData::Jawline(_) => "nativeJawline",
             StageData::Sparse(_) => "sparseRgbF32Delta",
             StageData::Gpu512(_) => "roiRgbF32Delta512",
         };
@@ -210,7 +215,11 @@ impl<'a> StageCache<'a> {
                 frame.rect,
                 frame.halo,
                 &stage.upstream,
-            ) && (exact || (request.interactive && cache.stages[i].is_some()))
+            ) && (exact
+                || (!matches!(stage.spec.id, StageId::Textured | StageId::HairSmooth | StageId::JawlineEnhance | StageId::Qyd)
+                    && !(stage.spec.id == StageId::Hyq && request.native_hyq())
+                    && request.interactive
+                    && cache.stages[i].is_some()))
         });
         self.observe("retouch/stages", self.stage_lookup_key(frame, stage), hit,
             hit.then(|| self.output(frame, stage)).flatten());
@@ -237,7 +246,10 @@ impl<'a> StageCache<'a> {
             ));
             return Ok(true);
         }
-        if matches!(request.view, View::Full) {
+        if matches!(stage.spec.id, StageId::Textured | StageId::HairSmooth | StageId::JawlineEnhance | StageId::Qyd)
+            || (stage.spec.id == StageId::Hyq && request.native_hyq())
+            || matches!(request.view, View::Full)
+        {
             return Ok(false);
         }
         if !stage.spec.id.is_tiled() {
@@ -412,7 +424,7 @@ impl<'a> StageCache<'a> {
         let Some(context) = cache.features.as_ref() else { return Ok(false); };
         let rois = context.rois(stage);
         let spec = &STAGE_SPECS[stage];
-        let ExecKind::RoiPatch { edge, .. } = spec.exec else { return Ok(false); };
+        let Some(edge) = spec.square_edge() else { return Ok(false); };
         let activation = matches!(view, View::Preview | View::Comparison)
             && FIRST_ACTIVATION_STAGES.contains(&spec.id);
         let multihead = spec.id == StageId::BlemishMultiHead;

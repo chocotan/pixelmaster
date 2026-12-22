@@ -157,6 +157,7 @@ impl Session {
         let max_warmup = limit.min(if cpu { 1 } else { tier.startup_top_k });
         let jobs: Vec<_> = self.retouch.model_lru.iter().rev().filter_map(|&i| {
             let spec = STAGE_SPECS[i];
+            if matches!(spec.id, StageId::HairSmooth | StageId::JawlineEnhance) { return None; }
             let digests = self.retouch.last_model_digests[i]?;
             Some((spec.preset, digests, if spec.id.is_tiled() { "tiled" } else { "single_pass" }))
         }).collect();

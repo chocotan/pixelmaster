@@ -7,6 +7,38 @@
     "integrity": "运行时在创建 ONNX Session 前校验文件大小和 SHA-256；下载使用临时文件，校验通过后原子替换。"
   },
   "analysisVersions": {
+    "body_parsing_v5": [
+      {
+        "id": "body-parser-v5-1-clean-hd",
+        "filename": "body_parser_v5_1_clean_hd.onnx",
+        "task": "BodyParser v5.1 Clean HD 30 类逐人语义解析与归属概率",
+        "required": true,
+        "source": {
+          "project": "PixelMaster BodyParser Clean HD",
+          "revision": "w05_clean_hd_local_gpu1_v5_1",
+          "url": "repo:ml/exports/body_parser_clean/body_parser_v5_1_clean_hd.onnx",
+          "upstream": "repo:ml/train/train_body_parser_v5_clean_hd_v5_1.py"
+        },
+        "artifact": {
+          "bytes": 21686305,
+          "sha256": "ed3f7a7aeaa86068fa587eea63e4651b0dd67282546ca98313d84520a83251f7"
+        },
+        "compliance": {
+          "codeLicense": "GPL-3.0-or-later",
+          "modelLicense": "Local EMA export subject to backbone, dataset and teacher terms",
+          "trainingData": "W05 Clean HD v1 (CIHP, PPR10K, SHHQ-1.0, ATR)",
+          "trainingDataLicense": "各发布方条款，商用与再分发须另行审核",
+          "commercialUse": "blocked",
+          "redistribution": "review_required",
+          "approval": "development_only",
+          "evidenceUrls": [
+            "repo:ml/train/train_body_parser_v5_clean_hd_v5_1.py",
+            "repo:ml/runs/body_parser_clean/w05_clean_hd_local_gpu1_v5_1/config.json"
+          ],
+          "notes": "本地 FP32 opset 17，输入 rgb_prior [N,4,512,384]，输出 semantic_logits [N,30,512,384] 和 owner [N,1,512,384]。"
+        }
+      }
+    ],
     "face_parsing_segnext22": [
       {
         "id": "face-parsing-segnext22-protected",
@@ -67,6 +99,36 @@
           ],
           "notes": "固定输入 NCHW RGB 512x512，输出 22 类面部保护 logits。本地从 SHA-256 9573db10bfb82aa998a2fcc5409b7c669f3654d48b3f04f6d99e9a71ba158ae6 重导出。以 ml/scripts/export_face_parsing_segnext22_deterministic.py 固定 FP32 Hamburger 初始基，PCG64 种子 20261215，保留原 L2 归一化。输入 input [1,3,512,512]，输出 output [1,22,512,512]，均为 float32。"
         }
+      },
+      {
+        "id": "face-parsing-lite-26-r3",
+        "filename": "face_parsing_lite_26_r3.onnx",
+        "task": "自训练 MobileNetV3-Large 22+4 分头轻量面部语义解析（FP32 无 Erf/BN）",
+        "required": true,
+        "source": {
+          "project": "PixelMaster FaceParsing-Lite-26",
+          "revision": "w05-local5090-v1-r3",
+          "url": "repo:ml/exports/face_parsing_lite_26/face_parsing_lite_26_r3.onnx",
+          "upstream": "repo:ml/train/train_face_parsing_lite_26.py"
+        },
+        "artifact": {
+          "bytes": 12945092,
+          "sha256": "8b5f48d5c5e10894222b1cd51c165cb2b9735edc82b7ead3038f5fa5d66af70c"
+        },
+        "compliance": {
+          "codeLicense": "Apache-2.0",
+          "modelLicense": "PixelMaster 自训权重，仅限开发，授权待复核",
+          "trainingData": "MVUD W05 本地人像训练集（PPR10K、CelebAMask-HQ、LaPa、FFHQ、EasyPortrait），PM22 与 FP17 双教师蒸馏",
+          "trainingDataLicense": "各数据集和教师的原始许可分别适用，商用和再分发须单独复核",
+          "commercialUse": "review_required",
+          "redistribution": "review_required",
+          "approval": "development_only",
+          "evidenceUrls": [
+            "repo:ml/train/train_face_parsing_lite_26.py",
+            "repo:ml/exports/face_parsing_lite_26/cpu_export_verification.json"
+          ],
+          "notes": "固定 RGB NCHW 输入 input [1,3,512,512] float32，输出 output [1,26,512,512] float32。仅对 0..22 做 softmax，22..26 独立 sigmoid，依次为 eyelash、nostril、beard、other_skin。Erf=0，BN=0，GN=0，IN=0。"
+        }
       }
     ]
   },
@@ -115,13 +177,13 @@
         "required": false,
         "source": {
           "project": "PixelMaster Retouch",
-          "revision": "phase1-7c733510531cabed",
+          "revision": "f10-tiera20k-3080-v31-polish",
           "url": "repo:ml/exports/retouch/textured.onnx",
           "upstream": "repo:ml/models/textured/README.md"
         },
         "artifact": {
-          "bytes": 4944347,
-          "sha256": "7c733510531cabed1a449d02618cb62b8de10a15426a17c23bdb226703a05ff8"
+          "bytes": 13421706,
+          "sha256": "ac1857979c8d724594b7a98991552b41830931e528484ad5e011db19675a9cbc"
         },
         "compliance": {
           "codeLicense": "GPL-3.0-or-later (PixelMaster source)",
@@ -134,13 +196,13 @@
           "evidenceUrls": [
             "repo:ml/models/textured/README.md"
           ],
-          "notes": "本地自研权重，按 Phase 1 方案登记。此记录不授权分发训练数据或第三方分析模型。"
+          "notes": "质感磨皮 v3.1 候选模型，导出检查和 191 图实拍评估未通过，禁止按成品发布。"
         }
       },
       "reportFilename": "textured.onnx.export.json",
       "report": {
-        "bytes": 210643,
-        "sha256": "7ab1ddb6fc0f1a7ce10f0148481150083fdcffe1cef90c86cacd56194026f72e"
+        "bytes": 4395,
+        "sha256": "182d37382c3d09a86333e67332767deea72cf2b6461a7fc35d51ddfad393b8ff"
       }
     },
     "neutral_gray": {
@@ -259,13 +321,13 @@
         "required": false,
         "source": {
           "project": "PixelMaster Retouch",
-          "revision": "phase1-8f32e27b7a9ad082",
+          "revision": "f04-tiera20k-3080-v4-mbv3",
           "url": "repo:ml/exports/retouch/hyq.onnx",
           "upstream": "repo:ml/models/hyq/README.md"
         },
         "artifact": {
-          "bytes": 8843331,
-          "sha256": "8f32e27b7a9ad08293e2657c15af85381e1169afad92a723f80223f384522812"
+          "bytes": 13608682,
+          "sha256": "ef5fda06cbcae96b974a5a94374de87253c7e88a62dc05b7673a337388fe9401"
         },
         "compliance": {
           "codeLicense": "GPL-3.0-or-later (PixelMaster source)",
@@ -278,49 +340,13 @@
           "evidenceUrls": [
             "repo:ml/models/hyq/README.md"
           ],
-          "notes": "本地自研权重，按 Phase 1 方案登记。此记录不授权分发训练数据或第三方分析模型。"
+          "notes": "祛黑眼圈 v4 Lite 候选模型，训练验收和 191 图离线评估未通过，禁止按成品发布。"
         }
       },
       "reportFilename": "hyq.onnx.export.json",
       "report": {
-        "bytes": 2472,
-        "sha256": "ac3fb9a673457974c805a245b1f4dfae0c96c47462c08fb1db8c97b9cadf74e9"
-      }
-    },
-    "qyd": {
-      "model": {
-        "id": "qyd",
-        "filename": "qyd.onnx",
-        "task": "祛眼袋",
-        "required": false,
-        "source": {
-          "project": "PixelMaster Retouch",
-          "revision": "phase1-6cac822a24f7a9c4",
-          "url": "repo:ml/exports/retouch/qyd.onnx",
-          "upstream": "repo:ml/models/qyd/README.md"
-        },
-        "artifact": {
-          "bytes": 8843331,
-          "sha256": "6cac822a24f7a9c4f9c031383f6df847bdb1468f3e44bf9e9f786b5d998cc85b"
-        },
-        "compliance": {
-          "codeLicense": "GPL-3.0-or-later (PixelMaster source)",
-          "modelLicense": "PixelMaster custom model",
-          "trainingData": "本地人像精修配对数据，见 ml/models/qyd/README.md",
-          "trainingDataLicense": "按各原始数据和配对目标的授权使用，不随模型分发",
-          "commercialUse": "allowed",
-          "redistribution": "allowed",
-          "approval": "approved",
-          "evidenceUrls": [
-            "repo:ml/models/qyd/README.md"
-          ],
-          "notes": "本地自研权重，按 Phase 1 方案登记。此记录不授权分发训练数据或第三方分析模型。"
-        }
-      },
-      "reportFilename": "qyd.onnx.export.json",
-      "report": {
-        "bytes": 2977,
-        "sha256": "ca0f76d9f84424b8bc974ae66d5ff938b10d1c871b2595a697170ed3196de699"
+        "bytes": 12588,
+        "sha256": "c8d802b88fb13bd22c7c305e25d8e3132cdec3c536a3e49e32b16334e4e524bf"
       }
     },
     "eye_hxs": {
@@ -397,6 +423,156 @@
     }
   },
   "models": [
+    {
+      "id": "jawline_front_155",
+      "filename": "jawline_front_155.onnx",
+      "task": "下颌线增强 v4.1 正面 front_155",
+      "required": false,
+      "source": {
+        "project": "PixelMaster Jawline",
+        "revision": "promote-jawline-v41",
+        "url": "repo:ml/exports/jawline_enhance/jawline_front_155.onnx",
+        "upstream": "repo:ml/train/train_jawline_1to1.py"
+      },
+      "artifact": {
+        "bytes": 10433420,
+        "sha256": "fb9d6f1b508eefcb26510e9d3102812f143c4c46a7d549f12ca48fab8fc7732a"
+      },
+      "compliance": {
+        "codeLicense": "GPL-3.0-or-later",
+        "modelLicense": "Local export subject to dataset and teacher terms",
+        "trainingData": "Local jawline training artifacts; per-artifact data provenance requires review",
+        "trainingDataLicense": "各发布方条款，商用与再分发须另行审核",
+        "commercialUse": "pending",
+        "redistribution": "pending",
+        "approval": "development_only",
+        "evidenceUrls": [
+          "repo:ml/train/jawline_1to1_arch.py",
+          "repo:openspec/changes/promote-jawline-v41/design.md"
+        ],
+        "notes": "FP32 t264 [1,3,512,768] → t380 [1,1,512,768] mask + t206 [1,3,512,768] unclamped RGB8 units. Byte-pinned local candidate; existing failing or unexecuted quality gates are not certified PASS."
+      }
+    },
+    {
+      "id": "jawline_side_318",
+      "filename": "jawline_side_318.onnx",
+      "task": "下颌线增强 v4.1 侧面前级 side_318",
+      "required": false,
+      "source": {
+        "project": "PixelMaster Jawline",
+        "revision": "promote-jawline-v41",
+        "url": "repo:ml/exports/jawline_enhance/jawline_side_318.onnx",
+        "upstream": "repo:ml/train/train_jawline_1to1.py"
+      },
+      "artifact": {
+        "bytes": 10432995,
+        "sha256": "f515fc91c541f0f61d6cf788fa7bb6b561e70e5322f6dc50a2813c60541b4a71"
+      },
+      "compliance": {
+        "codeLicense": "GPL-3.0-or-later",
+        "modelLicense": "Local export subject to dataset and teacher terms",
+        "trainingData": "Local jawline training artifacts; per-artifact data provenance requires review",
+        "trainingDataLicense": "各发布方条款，商用与再分发须另行审核",
+        "commercialUse": "pending",
+        "redistribution": "pending",
+        "approval": "development_only",
+        "evidenceUrls": [
+          "repo:ml/train/jawline_1to1_arch.py",
+          "repo:openspec/changes/promote-jawline-v41/design.md"
+        ],
+        "notes": "Selected artifact uses FP32 input [batch,3,256,256] → mask [batch,1,256,256] + rgb [batch,3,256,256] in unclamped RGB8 units. SDK resamples at this explicit boundary; graph bytes are preserved. Existing architecture source describes a different side_318 spatial/port contract, so the selected artifact contract takes precedence. Quality gates are not certified PASS."
+      }
+    },
+    {
+      "id": "jawline_side_377",
+      "filename": "jawline_side_377.onnx",
+      "task": "下颌线增强 v4.1 侧面后级 side_377",
+      "required": false,
+      "source": {
+        "project": "PixelMaster Jawline",
+        "revision": "promote-jawline-v41",
+        "url": "repo:ml/exports/jawline_enhance/jawline_side_377.onnx",
+        "upstream": "repo:ml/train/train_jawline_1to1.py"
+      },
+      "artifact": {
+        "bytes": 10433420,
+        "sha256": "502b2b4a8ec42410841b0ee02e83bbb72dbacc2e0bb334fd9befac881718bd6f"
+      },
+      "compliance": {
+        "codeLicense": "GPL-3.0-or-later",
+        "modelLicense": "Local export subject to dataset and teacher terms",
+        "trainingData": "Local jawline training artifacts; per-artifact data provenance requires review",
+        "trainingDataLicense": "各发布方条款，商用与再分发须另行审核",
+        "commercialUse": "pending",
+        "redistribution": "pending",
+        "approval": "development_only",
+        "evidenceUrls": [
+          "repo:ml/train/jawline_1to1_arch.py",
+          "repo:openspec/changes/promote-jawline-v41/design.md"
+        ],
+        "notes": "FP32 t264 [1,3,768,512] → t380 [1,1,768,512] mask + t206 [1,3,768,512] unclamped RGB8 units. Byte-pinned local candidate; existing failing or unexecuted quality gates are not certified PASS."
+      }
+    },
+    {
+      "id": "hair_smooth_m0",
+      "filename": "hair_smooth_m0.onnx",
+      "task": "头发柔顺 v4.1 M0 颜色与透明度",
+      "required": false,
+      "source": {
+        "project": "PixelMaster Hair Smooth",
+        "revision": "f15_w04_3080_v41_1to1",
+        "url": "repo:ml/exports/hair_smooth/hair_smooth_m0.onnx",
+        "upstream": "repo:ml/train/train_hair_smooth_v4_1to1.py"
+      },
+      "artifact": {
+        "bytes": 2137548,
+        "sha256": "4bad6f694ae6dced468ff69f3c0bf4963f56dec2d721c61462657164a93a292d"
+      },
+      "compliance": {
+        "codeLicense": "GPL-3.0-or-later",
+        "modelLicense": "Local export subject to dataset and teacher terms",
+        "trainingData": "hair_smooth/w04_5090_v1 (PPR10K, FFHQ, EasyPortrait, CelebAMask-HQ, LaPa)",
+        "trainingDataLicense": "各发布方条款，商用与再分发须另行审核",
+        "commercialUse": "pending",
+        "redistribution": "pending",
+        "approval": "development_only",
+        "evidenceUrls": [
+          "repo:ml/train/hair_smooth_1to1_arch.py",
+          "repo:ml/runs/hair_smooth_1to1/f15_w04_3080_v41_1to1/m0/config.json"
+        ],
+        "notes": "FP32 t30 [1,4,H0,W0] RGBG → t12 [1,4,H0,W0] RGB+alpha，使用 448×448。"
+      }
+    },
+    {
+      "id": "hair_smooth_m1",
+      "filename": "hair_smooth_m1.onnx",
+      "task": "头发柔顺 v4.1 M1 细节与辅助通道",
+      "required": false,
+      "source": {
+        "project": "PixelMaster Hair Smooth",
+        "revision": "f15_w04_3080_v41_1to1",
+        "url": "repo:ml/exports/hair_smooth/hair_smooth_m1.onnx",
+        "upstream": "repo:ml/train/train_hair_smooth_v4_1to1.py"
+      },
+      "artifact": {
+        "bytes": 2137470,
+        "sha256": "cb4df122d699b2d0a6c11fa27aa8d99c504650801dc68f2e1cbbd43ccac3c0ef"
+      },
+      "compliance": {
+        "codeLicense": "GPL-3.0-or-later",
+        "modelLicense": "Local export subject to dataset and teacher terms",
+        "trainingData": "hair_smooth/w04_5090_v1 (PPR10K, FFHQ, EasyPortrait, CelebAMask-HQ, LaPa)",
+        "trainingDataLicense": "各发布方条款，商用与再分发须另行审核",
+        "commercialUse": "pending",
+        "redistribution": "pending",
+        "approval": "development_only",
+        "evidenceUrls": [
+          "repo:ml/train/hair_smooth_1to1_arch.py",
+          "repo:ml/runs/hair_smooth_1to1/f15_w04_3080_v41_1to1/m1/config.json"
+        ],
+        "notes": "FP32 t30 [1,4,N,N] RGBG → t12 [1,2,N,N] D+aux，使用 384×384。"
+      }
+    },
     {
       "id": "rawnind-utnet2-bayer",
       "filename": "rawnind_bayer.onnx",
@@ -940,6 +1116,66 @@
           "https://github.com/pixelmaster-studio/models"
         ],
         "notes": "输入 input [1,3,128,128] ImageNet 归一化 RGB（由主 142 点轮廓 109..141 做 Umeyama 相似变换对齐至 EXT_TARGET_33），输出 landmarks_ext52 [1,52,2] ([0,128] 像素坐标)，与 Stage-1 合并构成 194 点全头颅点位。验证集平均误差 0.97px (NME=1.61%)，GPU 1.13ms。"
+      }
+    },
+    {
+      "id": "qyd",
+      "filename": "qyd.onnx",
+      "task": "Qyd paired eye-bag restoration",
+      "required": false,
+      "source": {
+        "project": "PixelMaster Qyd",
+        "revision": "promote-qyd-v41",
+        "url": "repo:ml/exports/qyd/qyd.onnx",
+        "upstream": "repo:ml/runs/qyd/f05_w05_local5090_v41_1to1/main/ep17_ema.onnx"
+      },
+      "artifact": {
+        "bytes": 10515134,
+        "sha256": "ee2ef0efc7ac1e1cac121b1d60b37d63b1b603181aa0c80a92f6e11befb83e55"
+      },
+      "compliance": {
+        "codeLicense": "repository license; see project license",
+        "modelLicense": "local self-trained candidate; release review pending",
+        "trainingData": "Qyd W05 hard-negative main and frozen W04 Wocan; per-run provenance retained locally",
+        "trainingDataLicense": "per-dataset terms; public redistribution review pending",
+        "commercialUse": "pending",
+        "redistribution": "pending",
+        "approval": "development_only",
+        "evidenceUrls": [
+          "repo:ml/models/qyd/README.md",
+          "repo:openspec/changes/promote-qyd-v41/design.md"
+        ],
+        "notes": "User-requested local desktop integration. Historical full191 FAIL; no full quality or public release approval."
+      }
+    },
+    {
+      "id": "wocan_seg",
+      "filename": "wocan_seg.onnx",
+      "task": "Qyd Wocan preservation",
+      "required": false,
+      "source": {
+        "project": "PixelMaster Qyd",
+        "revision": "promote-qyd-v41",
+        "url": "repo:ml/exports/qyd/wocan_seg.onnx",
+        "upstream": "repo:ml/runs/qyd/f05_w04_local5090_v4_1to1/wocan/wocan_seg.onnx"
+      },
+      "artifact": {
+        "bytes": 21769581,
+        "sha256": "7db63e9e62923b2675190839ea58984a9d1332835423d903b494e0d841720d6d"
+      },
+      "compliance": {
+        "codeLicense": "repository license; see project license",
+        "modelLicense": "local self-trained candidate; release review pending",
+        "trainingData": "Qyd W05 hard-negative main and frozen W04 Wocan; per-run provenance retained locally",
+        "trainingDataLicense": "per-dataset terms; public redistribution review pending",
+        "commercialUse": "pending",
+        "redistribution": "pending",
+        "approval": "development_only",
+        "evidenceUrls": [
+          "repo:ml/models/qyd/README.md",
+          "repo:openspec/changes/promote-qyd-v41/design.md"
+        ],
+        "notes": "User-requested local desktop integration. Historical full191 FAIL; no full quality or public release approval."
       }
     }
   ]

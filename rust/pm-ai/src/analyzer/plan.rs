@@ -203,7 +203,7 @@ impl NativePhotoAnalyzer {
             }),
             node!(person_boxes(proxy) => self.cached_node(
                 "person_boxes",
-                "dfine-s-obj2coco-rgb-linear-v1",
+                "dfine-s-obj2coco-rgb-linear-040-v2",
                 &[AnalysisModelKind::PersonDetector],
                 &[],
                 proxy_dims,
@@ -219,7 +219,10 @@ impl NativePhotoAnalyzer {
                 &[digest_faces(detected), digest_person_boxes(person_boxes)], proxy_dims, &catalog,
                 |p| match p { NodePayload::Subjects(v) => Some(v), _ => None }, NodePayload::Subjects,
                 || {
-                    let crop = with_model!(self, BodyParser, |model| model.parse_frame(proxy))?;
+                    // Clean ownership requires an individual box prior, not a frame-wide prior.
+                    let crop = with_model!(self, BodyParser, |model| {
+                        if model.is_clean() { Ok(None) } else { model.parse_frame(proxy).map(Some) }
+                    })?.flatten();
                     let selected = subjects::prepare(proxy, detected, person_boxes, crop.as_ref(), |bbox| {
                         with_model!(self, Scrfd, |model| model.detect_head(proxy, bbox))?
                             .context("required SCRFD unavailable during head rescue")

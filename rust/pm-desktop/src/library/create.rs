@@ -40,7 +40,7 @@ impl Library {
             .modal(ui.id().with("create-project"))
             .show(ui.ctx(), |ui| {
                 let o = ui.min_rect().min + vec2(20., 20.);
-                text(ui, o + vec2(0., 12.), "新建项目", 14., p.text);
+                text(ui, o + vec2(0., 12.), "新建项目", 16., p.text);
                 close = p
                     .icon_button(ui, rect(o, 318., 0., 24., 24.), "x", "关闭新建项目")
                     .clicked();
@@ -59,12 +59,11 @@ impl Library {
                 let error = (!name.trim().is_empty())
                     .then(|| validate_name(&name).err())
                     .flatten();
-                let y = if let Some(e) = &error {
-                    text(ui, o + vec2(0., 90.), &e.to_string(), 11., p.warning);
-                    112.
-                } else {
-                    92.
-                };
+                let y = 112.;
+                if let Some(e) = &error {
+                    text(ui, o + vec2(0., 90.), &e.to_string(), 12., p.danger);
+                }
+                // Reserve validation space so the action buttons never move under the pointer.
                 ui.set_min_size(vec2(382., y + 72.));
                 close |= p
                     .button(ui, rect(o, 226., y, 52., 32.), "取消", false, 8, true)

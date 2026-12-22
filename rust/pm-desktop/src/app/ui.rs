@@ -1,7 +1,70 @@
 use super::*;
 use egui::{Button, Key};
 
+fn pressed_once(ctx: &egui::Context, key: Key) -> bool {
+    ctx.input_mut(|input| {
+        let pressed = input.events.iter().any(|e| {
+            matches!(e,
+            egui::Event::Key { key: k, pressed: true, repeat: false, modifiers, .. }
+                if *k == key && modifiers.is_none())
+        });
+        pressed && input.consume_key(egui::Modifiers::NONE, key)
+    })
+}
+
 impl Desktop {
+    pub(crate) fn focus_shortcut(&mut self, ctx: &egui::Context, repeat: bool) -> bool {
+        if self.workspace.gallery
+            || self.photo().is_none()
+            || self.workspace.tool_exit
+            || (!self.workspace.focus_mode && self.editor.info.is_none())
+            || self.dialog_open()
+            || self.workspace.progress
+            || self.workspace.details
+            || ctx.memory(|m| {
+                m.focused().is_some() || m.any_popup_open() || m.top_modal_layer().is_some()
+            })
+            || ctx.input(|i| !i.focused)
+        {
+            return false;
+        }
+        // Do not move the viewport or start keyboard traversal in the middle of a stroke.
+        if !repeat
+            && !ctx.input(|i| i.pointer.any_down())
+            && !self.editor.tools.stroke_active()
+            && !self.editor.ai_remove.gesture_active()
+            && !self.editor.masks.dragging()
+        {
+            self.workspace.focus_mode = !self.workspace.focus_mode;
+        }
+        true
+    }
+
+    fn focus_bar(&mut self, ctx: &egui::Context) {
+        egui::TopBottomPanel::top("focus-bar")
+            .exact_height(38.)
+            .show(ctx, |ui| {
+                self.tool_shortcuts(ui);
+                ui.horizontal_centered(|ui| {
+                    let exit = ui.button("退出专注  Tab");
+                    if exit.clicked() {
+                        exit.surrender_focus();
+                        self.workspace.focus_mode = false;
+                        ctx.request_repaint();
+                    }
+                    if ui.button("进度").clicked() {
+                        self.workspace.progress = !self.workspace.progress;
+                    }
+                    if self.show_feedback(ui, ui.available_rect_before_wrap()) {
+                        return;
+                    }
+                    if let Some(name) = self.photo().and_then(|p| p.path.file_name()) {
+                        ui.add(egui::Label::new(name.to_string_lossy()).truncate());
+                    }
+                });
+            });
+    }
+
     pub(crate) fn interrupt_input(&mut self) {
         let e = &mut self.editor;
         e.before = false;
@@ -14,20 +77,26 @@ impl Desktop {
     }
 
     pub(crate) fn poll_background(&mut self) -> bool {
+        if let Some(message) = self.workspace.preparation.poll() {
+            self.notify(message);
+        }
+        let exporting = self.export.busy();
         self.export.poll();
-        self.workspace.preparation.poll();
+        if exporting && !self.export.busy() {
+            self.notify_export();
+        }
         self.export.busy() || self.workspace.preparation.running()
     }
 
     pub fn update(&mut self, ctx: &egui::Context) {
         self.poll_files();
         self.poll_worker(ctx);
-        self.poll_composition();
+        self.poll_ai_remove(ctx);
+        self.poll_composition(ctx);
         self.poll_background();
         if ctx.input(|i| i.viewport().close_requested())
             && (self.dirty()
-                || self.editor.activity.is_composing()
-                || self.editor.activity.is_ai_removing()
+                || !self.editor.activity.is_adjust()
                 || self.file_op.is_some()
                 || self.export.busy())
         {
@@ -41,7 +110,7 @@ impl Desktop {
         }
         self.editor.before = false;
         let mut shortcuts_after_canvas = false;
-        if self.leave.is_none() && !self.export.open {
+        if !self.dialog_open() {
             let paths: Vec<_> = ctx.input(|i| {
                 i.raw
                     .dropped_files
@@ -52,12 +121,7 @@ impl Desktop {
             if !paths.is_empty() {
                 self.open_paths(ctx, paths);
             }
-            if self.doc.is_some()
-                && self.workspace.preset_name.is_none()
-                && self.workspace.delete_preset.is_none()
-                && !self.workspace.sync
-                && self.workspace.remove.is_none()
-            {
+            if self.doc.is_some() && !self.dialog_open() {
                 if self.editor.masks.dragging() {
                     shortcuts_after_canvas = !ctx.input(|i| i.pointer.primary_down());
                 } else {
@@ -79,6 +143,7 @@ impl Desktop {
                     if self.editor.failed.is_some()
                         && self.photo().is_some_and(|p| p.dcp_profile_path().is_some())
                         && ui.button("清除 DCP").clicked()
+                        && self.finish_exclusive_activity(true)
                     {
                         self.commit(None);
                         let photo =
@@ -111,16 +176,24 @@ impl Desktop {
             }
             return;
         }
-        self.top_bar(ctx);
+        if self.workspace.tool_exit {
+            self.workspace.folded = false;
+        }
+        if self.workspace.gallery || self.photo().is_none() || self.workspace.tool_exit {
+            self.workspace.focus_mode = false;
+        }
+        if self.workspace.focus_mode {
+            self.focus_bar(ctx);
+        } else {
+            self.top_bar(ctx);
+        }
         if self.doc.is_none() {
             return;
         }
         if self.workspace.gallery {
             self.editor.close_beauty(ctx);
-            self.bottom(ctx);
             self.gallery(ctx);
         } else if self.photo().is_some() {
-            self.bottom(ctx);
             self.workspace(ctx);
             if shortcuts_after_canvas && !self.editor.masks.dragging() {
                 self.shortcuts(ctx);
@@ -145,16 +218,17 @@ impl Desktop {
         if let Some(doc) = &self.doc {
             self.export.show(
                 ctx,
-                &doc.project,
+                &mut self.strip,
+                doc,
                 self.editor.index,
-                &self.strip.selected,
                 !self.editor.is_modal_busy()
                     && (self.workspace.gallery || self.editor.info.is_some())
                     && self.editor.failed.is_none(),
             );
         }
         if let Some(leave) = self.leave.clone() {
-            egui::Modal::new(egui::Id::new("leave")).show(ctx, |ui| {
+            let p = library::widgets::Palette::get(ctx);
+            p.dialog(egui::Id::new("leave")).show(ctx, |ui| {
                 ui.heading("保存项目更改？");
                 ui.label("原片始终保留。不保存将放弃上次保存后的所有编辑。");
                 if self.file_op.is_some() {
@@ -182,16 +256,16 @@ impl Desktop {
         let editing_text = ctx
             .memory(|m| m.focused())
             .is_some_and(|id| egui::TextEdit::load_state(ctx, id).is_some());
-        self.editor.before = !editing_text
-            && !self.editor.activity.is_composing()
-            && ctx.input(|i| i.focused && i.key_down(Key::Backslash));
-        if editing_text {
+        if editing_text || ctx.memory(|m| m.any_popup_open() || m.top_modal_layer().is_some()) {
             return;
         }
+        self.editor.before = !self.editor.activity.is_composing()
+            && ctx.input(|i| i.focused && i.key_down(Key::Backslash));
         let cmd = egui::Modifiers::COMMAND;
         let consume = |modifiers, key| ctx.input_mut(|i| i.consume_key(modifiers, key));
         if !self.workspace.gallery
             && !self.workspace.folded
+            && !self.workspace.focus_mode
             && self.workspace.inspector == super::workspace::InspectorTab::Adjust
             && self.editor.adjustment == Adjustment::Local
             && matches!(self.editor.activity, Activity::Adjust)
@@ -225,17 +299,17 @@ impl Desktop {
             }
             return;
         }
-        if !self.workspace.gallery && consume(egui::Modifiers::NONE, Key::C) {
+        if !self.workspace.gallery && pressed_once(ctx, Key::C) {
             self.toggle_crop();
             return;
         }
         if self.editor.activity.is_composing() {
-            if consume(egui::Modifiers::NONE, Key::Escape) {
-                self.finish_crop(false);
+            if pressed_once(ctx, Key::Escape) {
+                self.cancel_crop_or_gesture();
                 return;
             }
-            if consume(egui::Modifiers::NONE, Key::Enter) {
-                self.finish_crop(true);
+            if !ctx.wants_keyboard_input() && pressed_once(ctx, Key::Enter) {
+                self.apply_tool(ctx);
                 return;
             }
         }
@@ -247,7 +321,7 @@ impl Desktop {
                 && !self.editor.is_modal_busy()
                 && self.finish_exclusive_activity(true)
             {
-                self.workspace.sync = true;
+                self.workspace.open_sync();
             }
         } else if consume(cmd, Key::S) {
             self.save(ctx);
@@ -283,10 +357,11 @@ impl Desktop {
         }
         let next = consume(egui::Modifiers::NONE, Key::ArrowRight);
         if next || consume(egui::Modifiers::NONE, Key::ArrowLeft) {
-            if let Some(index) = self.doc.as_ref().and_then(|doc| {
-                self.strip
-                    .adjacent(doc, self.editor.index, self.workspace.gallery, next)
-            }) {
+            if let Some(index) = self
+                .doc
+                .as_ref()
+                .and_then(|doc| self.strip.adjacent(doc, self.editor.index, next))
+            {
                 self.select(index);
             }
         }

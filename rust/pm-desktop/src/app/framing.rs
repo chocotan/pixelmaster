@@ -1,25 +1,64 @@
-use super::{Activity, Desktop};
+use super::{Activity, Desktop, HistoryAction};
 use crate::composition::{Action, Composition};
 use pm_engine::crop::SourceSize;
 
 impl Desktop {
     // Completion belongs to the session even while the inspector is folded.
-    pub(super) fn poll_composition(&mut self) {
+    pub(super) fn poll_composition(&mut self, ctx: &egui::Context) {
         let e = &mut self.editor;
         let Activity::Compose(draft) = &mut e.activity else {
             return;
         };
         let previous = draft.lens();
         draft.poll();
+        draft.track_draft(ctx);
         if previous != draft.lens() {
             e.edit += 1;
             e.failed = None;
         }
     }
 
+    pub(super) fn crop_history(&mut self, action: HistoryAction) {
+        if !matches!(action, HistoryAction::Undo | HistoryAction::Redo) {
+            return;
+        }
+        self.edit_crop_history(
+            matches!(action, HistoryAction::Undo),
+            matches!(action, HistoryAction::Redo),
+        );
+    }
+
+    pub(super) fn edit_crop_history(&mut self, undo: bool, redo: bool) {
+        let Activity::Compose(draft) = &mut self.editor.activity else {
+            return;
+        };
+        let previous = draft.lens();
+        draft.edit_history(undo, redo);
+        if previous != draft.lens() {
+            self.editor.edit += 1;
+            self.editor.failed = None;
+        }
+        self.dismiss_tool_exit();
+    }
+
+    pub(super) fn cancel_crop_or_gesture(&mut self) {
+        let Activity::Compose(draft) = &mut self.editor.activity else {
+            return;
+        };
+        let previous = draft.lens();
+        if draft.cancel_transient() {
+            if previous != draft.lens() {
+                self.editor.edit += 1;
+                self.editor.failed = None;
+            }
+        } else {
+            self.request_tool_exit();
+        }
+    }
+
     pub(super) fn toggle_crop(&mut self) {
         if self.editor.activity.is_composing() {
-            self.finish_crop(true);
+            self.finish_exclusive_activity(true);
             return;
         }
         if self.editor.is_modal_busy() || self.editor.restore_tools || self.workspace.gallery {
@@ -40,8 +79,7 @@ impl Desktop {
             return;
         };
         let params = photo.params;
-        self.workspace.inspector = super::workspace::InspectorTab::Adjust;
-        self.workspace.folded = false;
+        self.workspace.open_tool_panel();
         let e = &mut self.editor;
         e.picking_color = false;
         e.color_sample = None;
@@ -75,6 +113,9 @@ impl Desktop {
             return false;
         }
         e.activity = Activity::Adjust;
+        self.workspace.tool_exit = false;
+        self.workspace.tool_discard = false;
+        self.workspace.folded = self.workspace.folded_before_tool;
         e.canvas.fit();
         e.edit += 1;
         // An empty tool stack needs no snapshot replay. The direct renderer uses
@@ -107,18 +148,13 @@ impl Desktop {
         true
     }
 
-    pub(super) fn composition_panel(&mut self, ctx: &egui::Context) {
+    pub(super) fn composition_panel(&mut self, ui: &mut egui::Ui) {
         let e = &mut self.editor;
         let Activity::Compose(draft) = &mut e.activity else {
             return;
         };
         let previous = draft.lens();
-        let choice = egui::SidePanel::right("inspector")
-            .frame(egui::Frame::NONE.fill(ctx.style().visuals.panel_fill))
-            .exact_width(crate::layout::INSPECTOR)
-            .resizable(false)
-            .show(ctx, |ui| draft.panel(ui))
-            .inner;
+        let choice = draft.panel(ui, Self::TOOL_FOOTER);
         if previous != draft.lens() {
             e.edit += 1;
             e.failed = None;
@@ -128,10 +164,11 @@ impl Desktop {
                 let photo = &self.doc.as_ref().unwrap().project.photos[e.index];
                 draft.estimate(mode, &self.worker, e.source, photo);
             }
-            Some(action) => {
-                self.finish_crop(action == Action::Confirm);
-            }
+            Some(Action::Cancel) => self.request_tool_exit(),
             None => (),
+        }
+        if self.editor.activity.is_composing() {
+            self.tool_footer(ui);
         }
     }
 }

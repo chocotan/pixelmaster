@@ -186,6 +186,21 @@ fn validate_provenance(model: &ModelRecord) -> Result<()> {
     let local = match model.source.project.as_str() {
         "PixelMaster Retouch" => model.source.url == format!("repo:ml/exports/retouch/{}", model.filename),
         "PixelMaster FaceParsing-SegNeXt" => model.source.url == format!("repo:ml/exports/custom/{}", model.filename),
+        "PixelMaster Hair Smooth" => {
+            model.source.url == format!("repo:ml/exports/hair_smooth/{}", model.filename)
+        }
+        "PixelMaster Jawline" => {
+            model.source.url == format!("repo:ml/exports/jawline_enhance/{}", model.filename)
+        }
+        "PixelMaster Qyd" => {
+            model.source.url == format!("repo:ml/exports/qyd/{}", model.filename)
+        }
+        "PixelMaster BodyParser Clean HD" => {
+            model.source.url == format!("repo:ml/exports/body_parser_clean/{}", model.filename)
+        }
+        "PixelMaster FaceParsing-Lite-26" => {
+            model.source.url == format!("repo:ml/exports/face_parsing_lite_26/{}", model.filename)
+        }
         _ => false,
     };
     anyhow::ensure!(
@@ -330,9 +345,9 @@ pub(crate) fn ensure_not_retired(filename: &str) -> Result<()> {
 
 pub fn find_by_filename(filename: &str) -> Result<ModelRecord> {
     ensure_not_retired(filename)?;
-    manifest()?
-        .models
-        .into_iter()
+    let manifest = manifest()?;
+    manifest.models.into_iter()
+        .chain(manifest.analysis_versions.into_values().flatten())
         .find(|model| model.filename == filename)
         .with_context(|| format!("模型文件未登记: {filename}"))
 }
@@ -533,7 +548,7 @@ mod tests {
     #[test]
     fn embedded_manifest_is_valid_and_complete() {
         let manifest = manifest().unwrap();
-        assert_eq!(manifest.models.len(), 18);
+        assert_eq!(manifest.models.len(), 25);
         for filename in ["body_condition_v1.onnx", "body_shaping_v1.onnx", "body_shaping_local_v1.onnx"] {
             let model = manifest.models.iter().find(|model| model.filename == filename).unwrap();
             assert!(!model.required);

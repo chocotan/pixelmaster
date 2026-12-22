@@ -1,3 +1,4 @@
+mod batch;
 mod controls;
 mod gallery;
 mod index;
@@ -11,12 +12,18 @@ use crate::{
     },
     widgets::at,
 };
+pub use batch::{BatchScope, BatchView};
 use egui::{vec2, ScrollArea, Ui, UiBuilder};
 use index::{Filter, Flag, Sort, View};
 use pm_render_contract::RenderExtent;
 use std::path::PathBuf;
 
 pub const THUMB_EDGE: u32 = 384;
+
+const TOOLBAR_HEIGHT: f32 = crate::layout::STRIP_COLLAPSED;
+const TILE_WIDTH: f32 = 106.;
+const TILE_HEIGHT: f32 = 72.;
+const TILE_STEP: f32 = TILE_WIDTH + 8.;
 
 pub enum Action {
     Select(usize),
@@ -31,11 +38,10 @@ pub enum Action {
 pub struct Filmstrip {
     pub cache: Option<pm_sdk::BackgroundCacheHandle>,
     pub reveal: bool,
-    // Sorted, unique project indices shared by both views and export.
+    // Sorted, unique project indices shared by gallery, filmstrip and export.
     pub selected: Vec<usize>,
     pub collapsed: bool,
-    strip: View,
-    grid: View,
+    view: View,
     thumbs: tiles::Thumbnails,
     photo_count: usize,
     removing: Option<usize>,
@@ -45,9 +51,8 @@ impl Filmstrip {
     fn prepare(&mut self, ui: &Ui, doc: &Document, active: usize) -> Palette {
         self.thumbs.poll(ui.ctx());
         let len = doc.project.photos.len();
-        // The owner resets Filmstrip on project changes. Invalidate even the hidden view on resize.
         if self.photo_count != len {
-            self.invalidate_views(|_, _| true);
+            self.invalidate_view(|_, _| true);
         }
         self.sync_selection(active, len);
         self.photo_count = len;
@@ -68,17 +73,18 @@ impl Filmstrip {
         bar.set_clip_rect(bar.clip_rect().intersect(area));
         let w = area.width();
         bar.painter().rect_filled(area, 0, p.panel);
-        for y in [0., 36.] {
+        for y in [0., TOOLBAR_HEIGHT - 1.] {
             bar.painter().rect_filled(at(area, 0., y, w, 1.), 0, p.line);
         }
-        let mut action = self.toolbar(&mut bar, area, p, doc, active, size);
-        if self.collapsed || area.height() <= 37. {
+        let toolbar = at(area, 0., 0., w, TOOLBAR_HEIGHT.min(area.height()));
+        let mut action = self.toolbar(&mut bar, toolbar, p, doc, active, size);
+        if self.collapsed || area.height() <= TOOLBAR_HEIGHT {
             return action;
         }
 
-        self.strip.refresh(doc);
-        let viewport = at(area, 0., 37., w, 82.);
-        let n = self.strip.visible.len();
+        self.view.refresh(doc);
+        let viewport = at(area, 0., TOOLBAR_HEIGHT, w, area.height() - TOOLBAR_HEIGHT);
+        let n = self.view.visible.len();
         if n == 0 {
             let label = if doc.project.photos.is_empty() {
                 "暂无照片，点击左侧「+」按钮导入图片或文件夹"
@@ -105,23 +111,29 @@ impl Filmstrip {
                 }
             });
         }
-        const STEP: f32 = 72.;
-        let width = n as f32 * STEP + 16.;
+        let width = n as f32 * TILE_STEP + 24.;
         let mut scroll = ScrollArea::horizontal()
             .id_salt("photos")
             .auto_shrink([false, false]);
         if std::mem::take(&mut self.reveal) {
-            if let Some(pos) = self.strip.visible.iter().position(|&i| i == active) {
-                let offset = pos as f32 * STEP + 44. - w * 0.5;
+            if let Some(pos) = self.view.position(active) {
+                let center = 12. + pos as f32 * TILE_STEP + TILE_WIDTH * 0.5;
+                let offset = center - w * 0.5;
                 scroll = scroll.horizontal_scroll_offset(offset.clamp(0., (width - w).max(0.)));
             }
         }
         scroll.show_viewport(&mut row, |ui, view| {
-            ui.set_min_size(vec2(width, 82.));
-            let start = ((view.left() - 12.) / STEP).floor() as usize;
-            let end = ((view.right() - 12.) / STEP).ceil() as usize;
+            ui.set_min_size(vec2(width, viewport.height()));
+            let start = ((view.left() - 12.) / TILE_STEP).floor().max(0.) as usize;
+            let end = ((view.right() - 12.) / TILE_STEP).ceil().max(0.) as usize;
             for pos in start..end.min(n) {
-                let r = at(ui.min_rect(), 12. + STEP * pos as f32, 9., 64., 64.);
+                let r = at(
+                    ui.min_rect(),
+                    12. + TILE_STEP * pos as f32,
+                    10.,
+                    TILE_WIDTH,
+                    TILE_HEIGHT,
+                );
                 action = self.tile(ui, r, doc, active, pos, false).or(action.take());
             }
         });

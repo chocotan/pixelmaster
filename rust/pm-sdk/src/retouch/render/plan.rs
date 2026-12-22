@@ -30,14 +30,8 @@ impl<'a> RenderPlan<'a> {
                 if deg == 0.0 {
                     continue;
                 }
-                let path = pm_ai::model_paths::resolve_retouch_paths(dir, spec.preset.key()).model;
-                let digest = session.cache_hub.model_digests(&path).with_context(|| {
-                    format!(
-                        "active retouch model {}: {}",
-                        spec.preset.key(),
-                        path.display()
-                    )
-                })?;
+                let digest = session.cache_hub.retouch_digests(dir, spec.preset, true)?
+                    .with_context(|| format!("active retouch model {} unavailable", spec.preset.key()))?;
                 if session.retouch.last_model_digests[i].is_some_and(|prev| prev != digest) {
                     session.retouch.invalidate_model_changed(i);
                 }

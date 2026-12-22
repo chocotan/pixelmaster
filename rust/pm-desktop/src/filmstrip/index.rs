@@ -33,8 +33,8 @@ impl Flag {
     pub(super) fn color(self, p: Palette) -> egui::Color32 {
         match self {
             Self::Picked => p.success,
-            Self::Pending => p.gold,
-            Self::Rejected => crate::style::ACCENT,
+            Self::Pending => p.accent,
+            Self::Rejected => p.danger,
         }
     }
 }
@@ -91,12 +91,22 @@ pub(super) struct View {
     pub(super) sort: Sort,
     pub(super) visible: Vec<usize>,
     cached: Option<(Filter, Sort)>,
+    positions: Vec<usize>,
+    pub(super) hidden_selected: Option<usize>,
+    pub(super) first_selected: [usize; 3],
 }
 
 impl View {
+    pub(super) fn position(&self, index: usize) -> Option<usize> {
+        self.positions
+            .get(index)
+            .copied()
+            .filter(|&pos| pos != usize::MAX)
+    }
+
     pub(super) fn refresh(&mut self, doc: &Document) {
         let key = (self.filter, self.sort);
-        if self.cached == Some(key) {
+        if self.cached == Some(key) && self.positions.len() == doc.project.photos.len() {
             return;
         }
         let photos = &doc.project.photos;
@@ -121,20 +131,25 @@ impl View {
                 .sort_by_cached_key(|&i| std::cmp::Reverse(doc.rating(i))),
             Sort::Order => (),
         }
+        self.positions.clear();
+        self.positions.resize(photos.len(), usize::MAX);
+        for (pos, &index) in self.visible.iter().enumerate() {
+            self.positions[index] = pos;
+        }
+        self.hidden_selected = None;
         self.cached = Some(key);
     }
 }
 
 impl Filmstrip {
-    pub(super) fn invalidate_views(&mut self, affected: impl Fn(Filter, Sort) -> bool) {
+    pub(super) fn invalidate_view(&mut self, affected: impl Fn(Filter, Sort) -> bool) {
         // A collapsed strip can change controls without rebuilding its cached order.
-        for view in [&mut self.strip, &mut self.grid] {
-            if view
-                .cached
-                .is_some_and(|(filter, sort)| affected(filter, sort))
-            {
-                view.cached = None;
-            }
+        if self
+            .view
+            .cached
+            .is_some_and(|(filter, sort)| affected(filter, sort))
+        {
+            self.view.cached = None;
         }
     }
 
@@ -159,7 +174,7 @@ impl Filmstrip {
             Flag::Rejected => "rejected",
         };
         meta.as_object_mut()?.insert("flag".into(), value.into());
-        self.invalidate_views(|filter, _| matches!(filter, Filter::Flag(_)));
+        self.invalidate_view(|filter, _| matches!(filter, Filter::Flag(_)));
         Some(Action::Changed)
     }
 }

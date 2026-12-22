@@ -15,7 +15,7 @@
 use crate::session::CudaArenaStats;
 use anyhow::{ensure, Context, Result};
 use ndarray::Array4;
-use ort::session::Session;
+use ort::{session::Session, value::{TensorElementType, ValueType}};
 use rayon::prelude::*;
 #[cfg(test)]
 use serde_json::Value;
@@ -28,8 +28,10 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 
 mod features;
+mod hyq;
 mod inference;
 mod preset;
+mod qyd;
 mod tensor;
 #[cfg(test)]
 mod feature_tests;
@@ -39,6 +41,9 @@ pub(crate) mod digest_tests;
 #[cfg(test)]
 use inference::is_cuda_oom_message;
 pub use preset::{RetouchIdentity, RetouchPreset};
+pub use inference::PreparedTextured;
+pub use hyq::{HyqEyeHeads, HyqEyeModel};
+pub use qyd::QydHeads;
 #[cfg(test)]
 use tensor::{pack_masked_nchw, pack_nchw, unpack_endpoint};
 
@@ -272,14 +277,49 @@ fn verify_retouch_model(path: &Path) -> Result<VerifiedRetouchModel> {
     })
 }
 
-fn validate_retouch_session_contract(session: &Session) -> Result<()> {
-    ensure!(
-        session.inputs().len() == 1 && session.outputs().len() == 1,
-        "retouch session contract mismatch: expected 1 input and 1 output, got {} inputs and {} outputs",
-        session.inputs().len(),
-        session.outputs().len()
-    );
-    Ok(())
+#[derive(Clone, Copy)]
+enum SessionContract {
+    Endpoint,
+    TexturedAligned142,
+    HyqEye,
+    QydDualHead,
+    WocanSeg,
+}
+
+impl SessionContract {
+    fn validate(self, session: &Session) -> Result<()> {
+        match self {
+            Self::HyqEye => return hyq::validate_session(session),
+            Self::QydDualHead => return qyd::validate_session(session, false),
+            Self::WocanSeg => return qyd::validate_session(session, true),
+            _ => {}
+        }
+        ensure!(
+            session.inputs().len() == 1 && session.outputs().len() == 1,
+            "retouch session contract mismatch: expected 1 input and 1 output, got {} inputs and {} outputs",
+            session.inputs().len(),
+            session.outputs().len()
+        );
+        if let Self::TexturedAligned142 = self {
+            let input = &session.inputs()[0];
+            let output = &session.outputs()[0];
+            ensure!(input.name() == "3597708705", "Textured input name mismatch");
+            ensure!(output.name() == "2294125226", "Textured output name mismatch");
+            let expected = [1i64, 4, 384, 320];
+            let check = |outlet: &ort::value::Outlet, label: &str| -> Result<()> {
+                ensure!(
+                    matches!(outlet.dtype(), ValueType::Tensor { ty, shape, .. }
+                        if *ty == TensorElementType::Float32
+                            && shape.iter().copied().eq(expected)),
+                    "Textured {label} must be fixed-shape FP32 [1,4,384,320]"
+                );
+                Ok(())
+            };
+            check(input, "input")?;
+            check(output, "output")?;
+        }
+        Ok(())
+    }
 }
 
 enum OrtCacheLoadFailure {
@@ -577,6 +617,7 @@ pub struct RetouchEndpointModel {
 impl RetouchEndpointModel {
     /// Unchanged CPU-only, four-thread numerical baseline.
     pub fn new_research(preset: RetouchPreset, paths: RetouchPaths) -> Result<Self> {
+        ensure!(preset != RetouchPreset::HairSmooth, "Hair Smooth requires paired M0/M1 inference");
         let verified_model = Some(verify_retouch_model(&paths.model)?);
         Ok(Self {
             preset,
@@ -669,12 +710,20 @@ impl RetouchEndpointModel {
         preset.canonical_shape()
     }
 
+    fn runtime_input_name(&self) -> &'static str {
+        if self.preset == RetouchPreset::Textured { "3597708705" }
+        else if self.preset == RetouchPreset::Qyd { "t39" }
+        else if self.preset == RetouchPreset::WocanSeg { "t126" }
+        else if self.preset.input_channels() == 4 { "rgb_mask" }
+        else { "input" }
+    }
+
     pub fn is_shape_warmed(&self, height: usize, width: usize) -> bool {
         let Some(ep) = self.execution_provider else {
             return false;
         };
         let channels = self.preset.input_channels();
-        let input_name = if channels == 4 { "rgb_mask" } else { "input" };
+        let input_name = self.runtime_input_name();
         self.session.is_some()
             && self.warmed_shapes.keys.contains(&WarmedShapeKey {
                 provider: ep.label(),
@@ -717,9 +766,14 @@ impl RetouchEndpointModel {
             width,
             height
         );
+        if matches!(self.preset, RetouchPreset::Qyd | RetouchPreset::WocanSeg) {
+            return self.prewarm_qyd_wocan(height, width);
+        }
+        ensure!(self.preset != RetouchPreset::Textured || (height, width) == self.canonical_prewarm_shape(),
+            "Textured prewarm shape must be 384x320");
         self.session()?;
         let channels = self.preset.input_channels();
-        let input_name = if channels == 4 { "rgb_mask" } else { "input" };
+        let input_name = self.runtime_input_name();
         let Some(ep) = self.execution_provider else {
             return Ok(());
         };
@@ -739,7 +793,14 @@ impl RetouchEndpointModel {
                 | RetouchExecutionProvider::CoreMl
                 | RetouchExecutionProvider::DirectMl
         ) {
-            let dummy = Array4::<f32>::zeros((1, channels, height, width));
+            let mut dummy = if self.preset == RetouchPreset::Textured {
+                Array4::<f32>::from_elem((1, channels, height, width), -1.0)
+            } else {
+                Array4::<f32>::zeros((1, channels, height, width))
+            };
+            if self.preset == RetouchPreset::Textured {
+                dummy.slice_mut(ndarray::s![0, 3, .., ..]).fill(0.0);
+            }
             let value = ort::value::Value::from_array(dummy)
                 .map_err(|e| anyhow::anyhow!("prewarm tensor: {e:?}"))?;
             let run_res = {
@@ -1037,6 +1098,7 @@ impl RetouchEndpointModel {
 
     fn load_optimized(
         &self,
+        contract: SessionContract,
         builder: ort::session::builder::SessionBuilder,
         provider: &str,
         cuda_device: Option<i32>,
@@ -1074,13 +1136,14 @@ impl RetouchEndpointModel {
         }
         if let Ok(ort_stamp) = pm_cache::FileStamp::from_path(&path) {
             match builder.clone().commit_from_file(&path) {
-                Ok(session) => match validate_retouch_session_contract(&session) {
+                Ok(session) => match contract.validate(&session) {
                     Ok(()) => return Ok(session),
                     Err(error) => {
                         eprintln!(
                             "[pm-ai] discard invalid optimized graph contract: {error:#}"
                         );
                         return self.rebuild_optimized_under_lock(
+                            contract,
                             directory,
                             &path,
                             Some(&ort_stamp),
@@ -1102,6 +1165,7 @@ impl RetouchEndpointModel {
                                 "[pm-ai] discard corrupt/incompatible optimized graph: {error:?}"
                             );
                             return self.rebuild_optimized_under_lock(
+                                contract,
                                 directory,
                                 &path,
                                 Some(&ort_stamp),
@@ -1114,11 +1178,12 @@ impl RetouchEndpointModel {
                 }
             }
         }
-        self.rebuild_optimized_under_lock(directory, &path, None, verified_ref, &source, builder)
+        self.rebuild_optimized_under_lock(contract, directory, &path, None, verified_ref, &source, builder)
     }
 
     fn rebuild_optimized_under_lock(
         &self,
+        contract: SessionContract,
         directory: &Path,
         path: &Path,
         corrupt_stamp: Option<&pm_cache::FileStamp>,
@@ -1142,7 +1207,7 @@ impl RetouchEndpointModel {
         // Re-check `.ort` after acquiring lock in case a peer just published it.
         if let Ok(ort_stamp) = pm_cache::FileStamp::from_path(path) {
             match builder.clone().commit_from_file(path) {
-                Ok(session) => match validate_retouch_session_contract(&session) {
+                Ok(session) => match contract.validate(&session) {
                     Ok(()) => return Ok(session),
                     Err(error) => {
                         eprintln!(
@@ -1197,7 +1262,7 @@ impl RetouchEndpointModel {
         };
         match session {
             Ok(session) => {
-                if let Err(error) = validate_retouch_session_contract(&session) {
+                if let Err(error) = contract.validate(&session) {
                     let _ = std::fs::remove_file(&temporary);
                     return Err(error);
                 }
@@ -1239,6 +1304,21 @@ impl RetouchEndpointModel {
     }
 
     fn session(&mut self) -> Result<&mut Session> {
+        let contract = match self.preset {
+            RetouchPreset::Textured => SessionContract::TexturedAligned142,
+            RetouchPreset::Qyd => SessionContract::QydDualHead,
+            RetouchPreset::WocanSeg => SessionContract::WocanSeg,
+            _ => SessionContract::Endpoint,
+        };
+        self.session_for(contract)
+    }
+
+    fn session_for(&mut self, contract: SessionContract) -> Result<&mut Session> {
+        let contract = match self.preset {
+            RetouchPreset::Qyd => SessionContract::QydDualHead,
+            RetouchPreset::WocanSeg => SessionContract::WocanSeg,
+            _ => contract,
+        };
         if self.session.is_none() {
             // Never silently adopt replacement bytes between pool admission and lazy load.
             self.verified_model
@@ -1266,7 +1346,7 @@ impl RetouchEndpointModel {
                         .then(|| "CUDA disabled or unavailable on the selected render adapter".into());
                     for (kind, cuda_dev, ep) in providers {
                         let attempt = retouch_session_builder_with_ep(Some(ep))
-                            .and_then(|builder| self.load_optimized(builder, kind.label(), cuda_dev));
+                            .and_then(|builder| self.load_optimized(contract, builder, kind.label(), cuda_dev));
                         match attempt {
                             Ok(session) => {
                                 let shrink_dev = if kind == crate::session::AcceleratedProvider::Cuda {
@@ -1329,10 +1409,18 @@ impl RetouchEndpointModel {
             }
             if self.session.is_none() {
                 let cpu_session =
-                    self.load_optimized(retouch_session_builder_with_ep(None)?, "CPU", None)?;
+                    self.load_optimized(contract, retouch_session_builder_with_ep(None)?, "CPU", None)?;
                 crate::session::record_session_cuda_shrink_device(&cpu_session, None);
                 self.session = Some(cpu_session);
                 self.execution_provider = Some(RetouchExecutionProvider::Cpu);
+            }
+            // Validate model ABI after every uncached load and optimized-cache rebuild.
+            if matches!(contract, SessionContract::HyqEye | SessionContract::TexturedAligned142
+                | SessionContract::QydDualHead | SessionContract::WocanSeg) {
+                if let Err(error) = contract.validate(self.session.as_ref().expect("loaded above")) {
+                    self.unload_session();
+                    return Err(error);
+                }
             }
             if let Err(error) = self
                 .verified_model

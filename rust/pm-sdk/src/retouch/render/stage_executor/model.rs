@@ -34,6 +34,7 @@ pub(super) struct ModelRuntime {
     pub primary_gpu: Arc<GlobalGpuBudgetCoordinator>,
     pub cpu: bool,
     targets: Vec<ExecutionTarget>,
+    cpu_targets: Vec<ExecutionTarget>,
 }
 
 /// Holds both pool residency and transient workspace until processing AND publication finish.
@@ -101,8 +102,18 @@ impl ModelRuntime {
         (shape, transfer)
     }
 
-    pub(super) fn targets(&self) -> &[ExecutionTarget] {
-        &self.targets
+    pub(super) fn targets_for(
+        &self,
+        frame: &FrameExchange<'_>,
+        stage: &StageExchange,
+    ) -> &[ExecutionTarget] {
+        let native_cpu = matches!(stage.spec.id, StageId::Textured | StageId::Qyd)
+            || (stage.spec.id == StageId::Hyq && frame.request.native_hyq());
+        if native_cpu {
+            &self.cpu_targets
+        } else {
+            &self.targets
+        }
     }
 
     pub(super) fn calibrate(
@@ -194,6 +205,11 @@ impl ModelRuntime {
         let cpu = session.config.backend == crate::config::Backend::Cpu
             || pm_ai::session::pm_ai_cpu_enabled();
         let targets = session.cache_hub.execution_targets(cpu);
+        let cpu_targets = if cpu {
+            targets.clone()
+        } else {
+            session.cache_hub.execution_targets(true)
+        };
         for target in &targets {
             if target.is_gpu() {
                 session.retouch_pool.ensure_reclaim_hook(target.gpu());
@@ -203,6 +219,7 @@ impl ModelRuntime {
             primary_gpu,
             cpu,
             targets,
+            cpu_targets,
         }
     }
 
@@ -246,18 +263,49 @@ impl ModelRuntime {
         stage: &StageExchange,
         target: &ExecutionTarget,
     ) -> Result<AcquiredModel> {
+        self.acquire_model(session, frame, stage, target, stage.spec.preset, false)
+    }
+
+    pub(super) fn acquire_qyd_wocan(
+        &self,
+        session: &mut Session,
+        frame: &FrameExchange<'_>,
+        stage: &StageExchange,
+        target: &ExecutionTarget,
+    ) -> Result<AcquiredModel> {
+        self.acquire_model(session, frame, stage, target, pm_ai::retouch_endpoint::RetouchPreset::WocanSeg, true)
+    }
+
+    fn acquire_model(
+        &self,
+        session: &mut Session,
+        frame: &FrameExchange<'_>,
+        stage: &StageExchange,
+        target: &ExecutionTarget,
+        preset: pm_ai::retouch_endpoint::RetouchPreset,
+        auxiliary: bool,
+    ) -> Result<AcquiredModel> {
         let i = stage.index();
-        let preset = stage.spec.preset;
         let started = Instant::now();
         let dir = frame
             .request
             .dir
             .context("retouch models directory unavailable")?;
+        if stage.spec.id == StageId::Qyd {
+            pm_ai::model_paths::ModelCatalogSnapshot::capture_runtime()?.verify_qyd_pair(dir)?;
+        }
         let paths = pm_ai::model_paths::resolve_retouch_paths(dir, preset.key());
-        let (model_sha, ext_sha) = session.retouch.last_model_digests[i]
-            .context("active retouch model identity unavailable")?;
+        let (model_sha, ext_sha) = if auxiliary {
+            session.cache_hub.model_digests(&paths.model)?
+        } else {
+            session.retouch.last_model_digests[i].context("active retouch model identity unavailable")?
+        };
         let resident_bytes = crate::retouch::model_pool::estimate_model_resident_bytes(preset);
-        let tiling = if stage.spec.id.is_tiled() {
+        let tiling = if stage.spec.id == StageId::Qyd {
+            "qyd_1024_dual_head_wocan_v1"
+        } else if stage.spec.id == StageId::Hyq && frame.request.native_hyq() {
+            "hyq_eye_194"
+        } else if stage.spec.id.is_tiled() {
             "tiled"
         } else {
             "single_pass"
@@ -275,7 +323,7 @@ impl ModelRuntime {
         let target_is_cpu = target.is_cpu();
         let mut fallback = target_is_cpu && !target.is_explicit_cpu();
         let mut pending = None;
-        let new_slot = if target_is_cpu || !target.is_gpu() {
+        let new_slot = if auxiliary || target_is_cpu || !target.is_gpu() {
             Arc::new(Mutex::new(None))
         } else {
             Arc::clone(&session.retouch.models[i])
@@ -369,9 +417,9 @@ impl ModelRuntime {
                     {
                         // Delayed load must strictly honor the pinned weight+external-data digest;
                         // if the pinned version was replaced or vanished, fail instead of borrowing a newer file.
-                        let current_digests = session
-                            .cache_hub
-                            .model_digests(&paths.model)
+                        let current_digests = (if preset == pm_ai::retouch_endpoint::RetouchPreset::Qyd {
+                            session.cache_hub.retouch_digests(dir, preset, true)?.context("Qyd pair identity missing")
+                        } else { session.cache_hub.model_digests(&paths.model) })
                             .with_context(|| {
                                 format!(
                                     "pinned retouch model '{}' unavailable during delayed load: {}",
@@ -400,9 +448,9 @@ impl ModelRuntime {
                             }
                         }
                         .with_context(|| format!("load retouch model {}", preset.key()))?;
-                        let post_digests = session
-                            .cache_hub
-                            .model_digests(model.model_path())
+                        let post_digests = (if preset == pm_ai::retouch_endpoint::RetouchPreset::Qyd {
+                            session.cache_hub.retouch_digests(dir, preset, true)?.context("Qyd pair identity missing")
+                        } else { session.cache_hub.model_digests(model.model_path()) })
                             .with_context(|| {
                                 format!(
                                     "pinned retouch model '{}' missing after load",
@@ -436,7 +484,7 @@ impl ModelRuntime {
             }
         };
         debug_assert_ne!(slot_lease.is_some(), pending.is_some());
-        session.retouch.models[i] = Arc::clone(&slot);
+        if !auxiliary { session.retouch.models[i] = Arc::clone(&slot); }
         session.diagnostics.detailed.ort_load_ms += started.elapsed().as_secs_f64() * 1000.0;
         Ok(AcquiredModel {
             slot,

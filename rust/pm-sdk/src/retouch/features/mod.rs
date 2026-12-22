@@ -6,11 +6,21 @@ use pm_render_contract::semantics::{BANK_STRIDE, DENSE_SLOTS, PERSON_SLOTS, SEMA
 
 mod delta;
 mod flyaway;
+mod hair_smooth;
+pub(super) use hair_smooth::HairSmooth;
+mod jawline;
+pub(super) use jawline::Jawline;
+mod hyq;
+pub(super) use hyq::Hyq;
+mod qyd;
+pub(super) use qyd::Qyd;
 mod mask_cache;
 pub(super) use flyaway::refine_flyaways;
 pub(crate) mod preprocess;
+mod resize;
 mod rois;
 mod source_crop;
+mod textured;
 #[cfg(test)]
 mod tests;
 
@@ -21,6 +31,7 @@ pub(super) use delta::{
 };
 #[allow(unused_imports)]
 pub(super) use source_crop::{compose_hd_running_roi, resize_base_roi, resized_source_for_stage};
+pub(super) use textured::Textured;
 use crate::retouch::makeup_protect::build_makeup_protect_proxy;
 use crate::retouch::registry::{is_tiled_stage, StageId};
 
@@ -386,5 +397,128 @@ impl Context {
         }
         context.check_projection()?;
         Ok(context)
+    }
+}
+
+/// Area-project signed native deltas once, with the same sample grid for tiles and previews.
+fn project_native<'a>(
+    full: (u32, u32), patches: impl Iterator<Item = ([u32; 4], &'a [i16])>,
+    frame: &mut Frame, canvas: [u32; 2], origin: [u32; 2], cancel: &CancellationToken,
+) -> Result<()> {
+    let sx = full.0 as f64 / canvas[0] as f64;
+    let sy = full.1 as f64 / canvas[1] as f64;
+    let stride = frame.width as usize;
+    for (rect, delta) in patches {
+        cancel.check()?;
+        let [l, t, r, b] = rect;
+        let left = origin[0].max((l as f64 / sx).floor() as u32);
+        let right = (origin[0] + frame.width).min((r as f64 / sx).ceil() as u32);
+        let top = origin[1].max((t as f64 / sy).floor() as u32);
+        let bottom = (origin[1] + frame.height).min((b as f64 / sy).ceil() as u32);
+        if right <= left || bottom <= top {
+            continue;
+        }
+        for y in top..bottom {
+            let row = (y - origin[1]) as usize * stride;
+            for x in left..right {
+                let j = (row + (x - origin[0]) as usize) * 4;
+                if canvas == [full.0, full.1] {
+                    let q = (((y - t) * (r - l) + x - l) * 3) as usize;
+                    for c in 0..3 {
+                        frame.rgba[j + c] =
+                            (frame.rgba[j + c] as i16 + delta[q + c]).clamp(0, 255) as u8;
+                    }
+                    continue;
+                }
+                let (x0, y0, x1, y1) = (
+                    x as f64 * sx,
+                    y as f64 * sy,
+                    (x + 1) as f64 * sx,
+                    (y + 1) as f64 * sy,
+                );
+                let mut sum = [0.; 3];
+                for py in t.max(y0 as u32)..b.min(y1.ceil() as u32) {
+                    let wy = y1.min((py + 1) as f64) - y0.max(py as f64);
+                    for px in l.max(x0 as u32)..r.min(x1.ceil() as u32) {
+                        let weight = wy * (x1.min((px + 1) as f64) - x0.max(px as f64));
+                        let q = (((py - t) * (r - l) + px - l) * 3) as usize;
+                        for c in 0..3 {
+                            sum[c] += weight * delta[q + c] as f64;
+                        }
+                    }
+                }
+                for c in 0..3 {
+                    frame.rgba[j + c] =
+                        (frame.rgba[j + c] as f64 + (sum[c] / (sx * sy)).round()) as u8;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Area-project signed native deltas into an interleaved f32 `[0, 1]` RGB buffer
+/// covering `height` rows starting at `origin[1] + y_offset` with row width `width`.
+pub(in crate::retouch) fn project_native_rgb_f32<'a>(
+    full: (u32, u32),
+    patches: impl Iterator<Item = ([u32; 4], &'a [i16])>,
+    rgb: &mut [f32],
+    width: usize,
+    y_offset: usize,
+    height: usize,
+    canvas: [u32; 2],
+    origin: [u32; 2],
+) {
+    let sx = full.0 as f64 / canvas[0].max(1) as f64;
+    let sy = full.1 as f64 / canvas[1].max(1) as f64;
+    let inv255 = 1.0_f32 / 255.0;
+    let inv_area = 1.0 / (sx * sy);
+    let row_origin = origin[1].saturating_add(y_offset as u32);
+    for (rect, delta) in patches {
+        let [l, t, r, b] = rect;
+        if r <= l || b <= t || delta.is_empty() {
+            continue;
+        }
+        let left = origin[0].max((l as f64 / sx).floor() as u32);
+        let right = (origin[0] + width as u32).min((r as f64 / sx).ceil() as u32);
+        let top = row_origin.max((t as f64 / sy).floor() as u32);
+        let bottom = (row_origin + height as u32).min((b as f64 / sy).ceil() as u32);
+        if right <= left || bottom <= top {
+            continue;
+        }
+        for y in top..bottom {
+            let row = (y - row_origin) as usize * width;
+            for x in left..right {
+                let j = (row + (x - origin[0]) as usize) * 3;
+                if canvas == [full.0, full.1] {
+                    let q = (((y - t) * (r - l) + x - l) * 3) as usize;
+                    for c in 0..3 {
+                        rgb[j + c] = (rgb[j + c] + delta[q + c] as f32 * inv255).clamp(0.0, 1.0);
+                    }
+                    continue;
+                }
+                let (x0, y0, x1, y1) = (
+                    x as f64 * sx,
+                    y as f64 * sy,
+                    (x + 1) as f64 * sx,
+                    (y + 1) as f64 * sy,
+                );
+                let mut sum = [0.; 3];
+                for py in t.max(y0 as u32)..b.min(y1.ceil() as u32) {
+                    let wy = y1.min((py + 1) as f64) - y0.max(py as f64);
+                    for px in l.max(x0 as u32)..r.min(x1.ceil() as u32) {
+                        let weight = wy * (x1.min((px + 1) as f64) - x0.max(px as f64));
+                        let q = (((py - t) * (r - l) + px - l) * 3) as usize;
+                        for c in 0..3 {
+                            sum[c] += weight * delta[q + c] as f64;
+                        }
+                    }
+                }
+                for c in 0..3 {
+                    let d = (sum[c] * inv_area).round() as f32 * inv255;
+                    rgb[j + c] = (rgb[j + c] + d).clamp(0.0, 1.0);
+                }
+            }
+        }
     }
 }

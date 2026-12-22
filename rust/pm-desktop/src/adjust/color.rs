@@ -10,7 +10,7 @@ fn tabs(ui: &mut Ui, names: &[&str], segmented: bool) -> usize {
     let mut active = ui.data(|d| d.get_temp::<usize>(id)).unwrap_or(0);
     let area = if segmented {
         let outer = row(ui, 32.5);
-        box_fill(ui, outer, palette.stage, palette.line);
+        box_fill(ui, outer, palette.raised, palette.line);
         outer.shrink(3.)
     } else {
         row(ui, 26.5)
@@ -39,12 +39,14 @@ fn tabs(ui: &mut Ui, names: &[&str], segmented: bool) -> usize {
                     palette.strong,
                 );
             } else {
-                box_fill(ui, rect, ui.visuals().selection.bg_fill, ACCENT);
+                box_fill(ui, rect, palette.selected, palette.accent);
             }
         } else if !segmented {
             box_fill(ui, rect, palette.inset, palette.line);
         }
-        let color = if i == active || r.hovered() || r.has_focus() {
+        let color = if i == active {
+            palette.accent
+        } else if r.hovered() || r.has_focus() {
             palette.text
         } else {
             palette.subtle
@@ -193,7 +195,7 @@ pub(super) fn grading(ui: &mut Ui, p: &mut AdjustParams) -> bool {
         changed |= signed(ui, "明度", &mut values[2]);
         changed |= amount(ui, "混合", &mut p.grading_blending, 50.);
         changed |= signed(ui, "平衡", &mut p.grading_balance);
-        if disclosure(ui, "精细调整") {
+        if disclosure(ui, "精细调整", false) {
             changed |= slider(ui, "色相 °", &mut values[0], 0.0..=360.0, 0., 0);
             changed |= amount(ui, "饱和度", &mut values[1], 0.);
         }
@@ -315,26 +317,20 @@ pub(super) fn points(ui: &mut Ui, p: &mut AdjustParams, picking: &mut bool) -> b
     } else {
         format!("吸管取样点颜色 ({count}/{limit})")
     };
-    let pick = ui.add_enabled(
-        *picking || count < limit,
-        egui::Button::new(label)
-            .min_size(vec2(ui.available_width(), 30.))
-            .selected(*picking),
-    );
-    crate::icons::paint(
-        ui.painter(),
-        Rect::from_center_size(pick.rect.left_center() + vec2(15., 0.), vec2(14., 14.)),
-        "pipette",
-        if pick.enabled() {
-            palette.text
-        } else {
-            palette.muted
-        },
-    );
-    if pick
-        .on_disabled_hover_text("已达到点颜色选区上限")
-        .clicked()
-    {
+    let bounds = row(ui, 32.);
+    let look = if *picking {
+        crate::widgets::Look::Active
+    } else if count < limit {
+        crate::widgets::Look::Box
+    } else {
+        crate::widgets::Look::Off
+    };
+    let hint = if count >= limit && !*picking {
+        "已达到点颜色选区上限"
+    } else {
+        ""
+    };
+    if crate::widgets::button(ui, bounds, "pipette", &label, hint, look).clicked() {
         *picking = !*picking;
     }
     if *picking {
@@ -375,7 +371,7 @@ pub(super) fn points(ui: &mut Ui, p: &mut AdjustParams, picking: &mut bool) -> b
             remove = Some(i);
         }
         if active == i {
-            box_fill(ui, rect, palette.raised, ACCENT);
+            box_fill(ui, rect, palette.selected, palette.accent);
         } else {
             box_fill(ui, rect, palette.inset, palette.line);
         }
@@ -402,7 +398,7 @@ pub(super) fn points(ui: &mut Ui, p: &mut AdjustParams, picking: &mut bool) -> b
             bin.shrink(3.),
             "trash-2",
             if delete.hovered() {
-                ACCENT
+                palette.accent
             } else {
                 palette.subtle
             },

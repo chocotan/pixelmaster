@@ -1,25 +1,14 @@
 use super::*;
-use crate::{
-    layout::CanvasControls,
-    widgets::{button, Look},
-};
 use egui::Key;
 use pm_engine::presets::EditPreset;
 use std::path::PathBuf;
-
-#[derive(Clone, Copy, Default, PartialEq, Eq)]
-pub(super) enum SyncScope {
-    #[default]
-    Selected,
-    Following,
-    All,
-}
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 pub(super) enum InspectorTab {
     #[default]
     Adjust,
     Beauty,
+    Presets,
     History,
 }
 
@@ -28,11 +17,19 @@ pub(super) struct Workspace {
     pub gallery: bool,
     pub(super) inspector: InspectorTab,
     pub folded: bool,
+    pub(super) focus_mode: bool,
+    pub(super) tool_exit: bool,
+    pub(super) tool_discard: bool,
+    pub(super) folded_before_tool: bool,
     pub progress: bool,
+    pub(super) feedback: Option<super::feedback::Feedback>,
     pub(super) preparation: super::preparation::Preparation,
     pub details: bool,
     pub sync: bool,
-    pub(super) sync_scope: SyncScope,
+    pub(super) sync_scope: crate::filmstrip::BatchScope,
+    pub(super) sync_hidden: bool,
+    pub(super) skip_color: bool,
+    pub(super) skip_tone: bool,
     pub(super) skip_global: bool,
     pub(super) skip_curves: bool,
     pub remove: Option<usize>,
@@ -41,7 +38,52 @@ pub(super) struct Workspace {
     pub(super) delete_preset: Option<PathBuf>,
 }
 
+impl Workspace {
+    pub(super) fn open_sync(&mut self) {
+        self.sync_scope = Default::default();
+        self.sync_hidden = false;
+        self.sync = true;
+    }
+
+    pub(super) fn open_tool_panel(&mut self) {
+        self.focus_mode = false;
+        self.folded_before_tool = self.folded;
+        self.folded = false;
+    }
+}
+
 impl Desktop {
+    pub(super) fn dialog_open(&self) -> bool {
+        self.leave.is_some()
+            || self.export.open
+            || self.workspace.sync
+            || self.workspace.remove.is_some()
+            || self.workspace.preset_name.is_some()
+            || self.workspace.delete_preset.is_some()
+    }
+
+    pub(super) fn tool_panel_enabled(&self) -> bool {
+        self.editor.info.is_some() && !self.dialog_open()
+    }
+
+    pub(super) fn tool_shortcuts(&mut self, ui: &egui::Ui) {
+        if !self.tool_panel_enabled() {
+            return;
+        }
+        if let Some(tool) = self.editor.activity.manual() {
+            if !self.editor.tool_pending {
+                if let Some(accept) = self.editor.tools.shortcuts(ui, tool) {
+                    self.close_tool(accept);
+                    ui.ctx().request_repaint();
+                }
+            }
+        } else if self.editor.activity.is_ai_removing() {
+            if let Some(event) = self.editor.ai_remove.shortcuts(ui) {
+                self.handle_ai_remove_event(ui.ctx(), event);
+            }
+        }
+    }
+
     pub(super) fn workspace(&mut self, ctx: &egui::Context) {
         if std::mem::take(&mut self.editor.sync_tools) {
             let photo = &self.doc.as_ref().unwrap().project.photos[self.editor.index];
@@ -56,22 +98,20 @@ impl Desktop {
         {
             self.editor.canvas.histogram.update(bins);
         }
-        self.inspector(ctx);
+        if !self.workspace.focus_mode {
+            self.inspector(ctx);
+            self.bottom(ctx);
+            self.editor_toolbar(ctx);
+        }
         if let Activity::Compose(draft) = &mut self.editor.activity {
             let confirmed = egui::CentralPanel::default()
                 .frame(egui::Frame::NONE.fill(ctx.style().visuals.extreme_bg_color))
                 .show(ctx, |ui| self.editor.canvas.composition(ui, draft))
                 .inner;
             if confirmed {
-                self.finish_crop(true);
+                self.apply_tool(ctx);
             }
             return;
-        }
-        if let Some(tool) = self.editor.activity.manual() {
-            self.manual_panel(ctx, tool);
-            if self.editor.activity.manual() != Some(tool) {
-                ctx.request_repaint();
-            }
         }
         if self.workspace.inspector != InspectorTab::Adjust
             || self.editor.adjustment != Adjustment::Global
@@ -121,15 +161,11 @@ impl Desktop {
     fn draw_canvas(&mut self, ctx: &egui::Context) {
         let mut action = None;
         let mut ai_event = None;
-        let mut open = None;
-        let mut presets = false;
         egui::CentralPanel::default()
             .frame(egui::Frame::NONE.fill(ctx.style().visuals.extreme_bg_color))
             .show(ctx, |ui| {
-                let viewport = ui.max_rect();
                 let manual = self.editor.activity.manual();
                 let ai_removing = self.editor.activity.is_ai_removing();
-                let controls = CanvasControls::new(viewport, self.editor.activity.is_adjust());
                 let space = !ctx.wants_keyboard_input() && ctx.input(|i| i.key_down(Key::Space));
                 let local_pan = self.editor.adjustment == Adjustment::Local
                     && !self.editor.masks.captures_canvas_drag();
@@ -142,7 +178,9 @@ impl Desktop {
                     || space;
                 let view = self.editor.canvas.interact(ui, allow_pan);
                 // Let the worker report obsolete edits instead of restoring a cached texture.
-                let can_reuse_edit = self.photo().is_some_and(|p| p.params.retouch_foot_veins == 0.0);
+                let can_reuse_edit = self
+                    .photo()
+                    .is_some_and(|p| p.params.retouch_foot_veins == 0.0);
                 if can_reuse_edit || self.editor.target().original {
                     self.restore_comparison();
                     self.direct_preview();
@@ -180,31 +218,9 @@ impl Desktop {
                     self.editor.canvas.set_live_liquify(None);
                 }
                 let active = self.editor.canvas.paint(ui, view);
-                if let Some(tools) = controls.tools {
-                    open = super::properties::tool_switch(ui, tools, None);
-                }
-                if let Some(presets_rect) = controls.presets {
-                    if button(
-                        ui,
-                        presets_rect,
-                        "",
-                        "预设    ···    ‹",
-                        "展开预设面板",
-                        Look::Float,
-                    )
-                    .clicked()
-                    {
-                        presets = true;
-                    }
-                }
-                self.editor
-                    .canvas
-                    .toolbar(ui, &controls, self.editor.before);
                 if let Some((response, painter, rect, panning)) = active {
                     let e = &mut self.editor;
                     let photo = &mut self.doc.as_mut().unwrap().project.photos[e.index];
-                    let pointer = ui.input(|i| i.pointer.interact_pos());
-                    let over_controls = pointer.is_some_and(|p| controls.contains(p));
                     let busy = e.tool_pending || e.restore_tools;
                     let local_guides = manual.is_none()
                         && !ai_removing
@@ -228,8 +244,7 @@ impl Desktop {
                             allow_interact,
                         );
                     } else if let Some(tool) = manual {
-                        // A captured stroke still needs its release when the pointer crosses
-                        // a floating control. Only a press inside the image can start one.
+                        // A captured stroke must still receive releases outside the viewport.
                         if allow_pan || panning || e.canvas.split || e.failed.is_some() {
                             e.tools.cancel_stroke();
                         } else {
@@ -255,7 +270,6 @@ impl Desktop {
                         && !e.canvas.split
                         && e.failed.is_none()
                         && !busy
-                        && (!over_controls || response.dragged() || response.drag_stopped())
                     {
                         e.handle_canvas(
                             &response,
@@ -281,15 +295,8 @@ impl Desktop {
         if let Some(ev) = ai_event {
             self.handle_ai_remove_event(ctx, ev);
         }
-        if let Some(tool) = open {
-            self.activate_tool(tool);
-            ctx.request_repaint();
-        }
         if let Some(action) = action {
             self.tool(action);
-        }
-        if presets {
-            self.reload_presets();
         }
     }
 
@@ -324,10 +331,16 @@ impl Desktop {
                     ..key
                 };
                 if !self.display.has_liquify_base(&ov_key) {
-                    if self.editor.canvas.has_direct_for(target.source, self.editor.edit, None) {
+                    if self
+                        .editor
+                        .canvas
+                        .has_direct_for(target.source, self.editor.edit, None)
+                    {
                         let _ = self.display.copy_direct_liquify_base(ov_key);
                     } else if let Some(img) =
-                        self.editor.canvas.base_pixels_for(target.source, self.editor.edit, None)
+                        self.editor
+                            .canvas
+                            .base_pixels_for(target.source, self.editor.edit, None)
                     {
                         self.display.upload_liquify_base(ov_key, &img);
                     }
@@ -341,11 +354,11 @@ impl Desktop {
             {
                 return Some(key);
             }
-            if let Some(img) = self.editor.canvas.base_pixels_for(
-                target.source,
-                self.editor.edit,
-                key.region,
-            ) {
+            if let Some(img) =
+                self.editor
+                    .canvas
+                    .base_pixels_for(target.source, self.editor.edit, key.region)
+            {
                 self.display.upload_liquify_base(key, &img);
                 return Some(key);
             }
@@ -421,12 +434,16 @@ impl PhotoSession {
                 }
             }
             Adjustment::Global if self.picking_color => {
-                if response.hovered() {
+                let visible = rect.intersect(painter.clip_rect());
+                if response
+                    .hover_pos()
+                    .is_some_and(|pos| visible.contains(pos))
+                {
                     response.ctx.set_cursor_icon(egui::CursorIcon::Crosshair);
                 }
                 if let Some(pos) = response
                     .interact_pointer_pos()
-                    .filter(|p| response.clicked() && rect.contains(*p))
+                    .filter(|p| response.clicked() && visible.contains(*p))
                 {
                     match worker.sample(photo, (pos - rect.min) / rect.size(), false) {
                         Ok(pick) => self.color_sample = Some((self.edit, pick)),

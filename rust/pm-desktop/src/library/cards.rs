@@ -60,9 +60,10 @@ impl Library {
         let w = (width + 16.) / cols as f32 - 16.;
         let h = (w - 2.) * 10. / 16. + 52.;
         let pitch = h + 16.;
+        let top = origin.y - ui.min_rect().top();
         let start =
-            (((view.min.y - 116.) / pitch).floor().max(0.) as usize * cols).min(self.items.len());
-        let end = (((view.max.y - 116.) / pitch).ceil() as usize * cols).min(self.items.len());
+            (((view.top() - top) / pitch).floor().max(0.) as usize * cols).min(self.items.len());
+        let end = (((view.bottom() - top) / pitch).ceil() as usize * cols).min(self.items.len());
         self.covers.trim(&self.items[start..end]);
         for index in start..end {
             let item = &self.items[index];
@@ -94,8 +95,12 @@ impl Library {
                 Some(Ok(texture)) => {
                     let zoom = 1.
                         + 0.02
-                            * ui.ctx()
-                                .animate_bool_with_time(open.id.with("zoom"), hot, 0.2);
+                            * crate::widgets::animate_bool(
+                                ui.ctx(),
+                                open.id.with("zoom"),
+                                hot,
+                                0.2,
+                            );
                     let ratio = cover.size() / texture.size_vec2();
                     let uv = Rect::from_center_size(
                         egui::pos2(0.5, 0.5),
@@ -130,7 +135,7 @@ impl Library {
                         cover.center() + vec2(0., 19.),
                         Align2::CENTER_CENTER,
                         label,
-                        FontId::proportional(11.),
+                        FontId::proportional(12.),
                         p.muted,
                     );
                 }
@@ -138,7 +143,7 @@ impl Library {
             if let Ok(photos) = &item.photos {
                 let count = ui.painter().layout_no_wrap(
                     format!("{} 张", photos.count),
-                    FontId::monospace(10.),
+                    FontId::monospace(12.),
                     Color32::WHITE,
                 );
                 let width = count.size().x + 18.;
@@ -154,7 +159,7 @@ impl Library {
                     .galley(pill.center() - count.size() * 0.5, count, Color32::WHITE);
             }
             let border = if hot {
-                p.line.lerp_to_gamma(ACCENT, 0.8)
+                p.line.lerp_to_gamma(p.accent, 0.65)
             } else {
                 p.line
             };
@@ -206,17 +211,29 @@ fn footer(
             }
         }
         Some(Edit::Delete(active)) if active == path => {
-            text(ui, r.left_center(), "确认删除项目？", 11., p.warning);
-            let delete = p
-                .button(
-                    ui,
-                    rect(r.right_top(), -80., 2., 38., 22.),
-                    "删除",
-                    true,
-                    4,
-                    true,
-                )
-                .on_hover_text("将永久删除工程文件及其中的编辑记录，原始照片不会被删除。");
+            text(ui, r.left_center(), "确认删除项目？", 13., p.danger);
+            let delete_rect = rect(r.right_top(), -80., 2., 38., 22.);
+            let delete = target(ui, delete_rect, "确认删除项目", true);
+            let hover = crate::widgets::animate_bool(
+                ui.ctx(),
+                delete.id.with("hover"),
+                delete.hovered(),
+                0.1,
+            );
+            ui.painter().rect_filled(
+                delete_rect,
+                4,
+                p.danger.lerp_to_gamma(p.danger.gamma_multiply(0.85), hover),
+            );
+            ui.painter().text(
+                delete_rect.center(),
+                Align2::CENTER_CENTER,
+                "删除",
+                FontId::proportional(12.),
+                p.on_accent,
+            );
+            let delete =
+                delete.on_hover_text("将永久删除工程文件及其中的编辑记录，原始照片不会被删除。");
             if delete.clicked() {
                 return Some(Command::Delete(path.to_owned(), item.stamp));
             }
@@ -239,8 +256,8 @@ fn footer(
                 ui,
                 title,
                 name,
-                FontId::proportional(12.),
-                if hot { ACCENT } else { p.text },
+                FontId::proportional(13.),
+                if hot { p.accent } else { p.text },
             );
             if target(ui, title, name, true)
                 .on_hover_text(path.display().to_string())

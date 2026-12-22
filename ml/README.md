@@ -189,7 +189,7 @@ CUDA_VISIBLE_DEVICES=0 python3 train/train_retouch_v2.py \
 | `ljw` | 祛脸颊纹 | [说明](models/ljw/README.md) |
 | `zzw` | 祛嘴周纹 | [说明](models/zzw/README.md) |
 | `hyq` | 去黑眼圈 | [说明](models/hyq/README.md) |
-| `qyd` | 去眼袋 | [说明](models/qyd/README.md) |
+| `qyd` + `wocan_seg` | 祛眼袋与卧蚕保留（独立双模型） | [主网](models/qyd/README.md) · [卧蚕分割](models/wocan_seg/README.md) |
 | `qwc` | 去卧蚕 | [说明](models/qwc/README.md) |
 | `yjfg` | 眼镜祛反光 | [说明](models/yjfg/README.md) |
 | `cw` | 去唇纹 | [说明](models/cw/README.md) |

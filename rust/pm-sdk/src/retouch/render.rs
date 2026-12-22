@@ -1,5 +1,6 @@
 use super::*;
 use base::render_base_region;
+pub(crate) use base::render_full_base;
 pub(super) use canonical_region::ZoomMaterial;
 pub(super) use coverage::compute_tiled_need_rect;
 use request_cache::PersistentStageCtx;
@@ -283,6 +284,11 @@ impl Session {
         }
         let dir = self.config.retouch_models_dir.clone();
         let strengths = released_degrees(params, dir.as_deref());
+        let interactive = interactive && strengths[StageId::Qyd.index()] == 0.0
+            && strengths[StageId::Textured.index()] == 0.0
+            && strengths[StageId::HairSmooth.index()] == 0.0
+            && strengths[StageId::JawlineEnhance.index()] == 0.0
+            && !(strengths[StageId::Hyq.index()] > 0.0 && features::Hyq::enabled(dir.as_deref()));
         let any_enabled = strengths.iter().any(|&d| d != 0.0);
         let any_features = strengths
             .iter()
@@ -438,10 +444,89 @@ impl Session {
         plan: &RenderPlan<'_>,
         target_extent: Option<(u32, u32)>,
     ) -> Result<Frame> {
+        let native_hyq = plan.request.native_hyq();
+        let native_qyd = plan.request.native_qyd();
+        let native_textured = plan.request.strengths[StageId::Textured.index()] != 0.0;
+        let native_hair = plan.request.strengths[StageId::HairSmooth.index()] > 0.0;
+        let native_jawline = plan.request.strengths[StageId::JawlineEnhance.index()] > 0.0;
+        let any_native = native_hyq || native_qyd || native_textured || native_hair || native_jawline;
+        let only_native = any_native
+            && plan.request.strengths.iter().enumerate().all(|(i, &s)| {
+                s == 0.0
+                    || (native_hyq && i == StageId::Hyq.index())
+                    || (native_qyd && i == StageId::Qyd.index())
+                    || (native_textured && i == StageId::Textured.index())
+                    || (native_hair && i == StageId::HairSmooth.index())
+                    || (native_jawline && i == StageId::JawlineEnhance.index())
+            });
         let contained = self.prepare_retouch_base(plan)?;
         if contained.is_none() {
             self.prepare_retouch_masks(plan)?;
             self.execute_retouch_stages(plan)?;
+        }
+        if only_native && !plan.has_l3 && plan.request.params.makeup_protect == 0.0 {
+            let view = plan.request.view;
+            let (w, h) = target_extent.unwrap_or(plan.request.canvas);
+            let mut output = if matches!(view, View::Preview) && (w, h) != plan.request.canvas {
+                let hp = backend_params(self, &plan.native_p);
+                run_with_renderer_retry(self, &hp, |engine| engine.render_preview_rgba(w, h, &hp))?
+            } else {
+                let base = &self.retouch.cache_mut(view).context("missing native stage base")?.base;
+                Frame { width: base.width, height: base.height, rgba: base.rgba.clone(), gpu_ms: base.gpu_ms, mip: base.mip }
+            };
+            let extent = [output.width, output.height];
+            let cache = self.retouch.cache_mut(view).context("missing native stage cache")?;
+            if native_hyq {
+                let degree = plan.request.strengths[StageId::Hyq.index()];
+                match cache.stages[StageId::Hyq.index()].as_mut().map(|s| &mut s.data) {
+                    Some(StageData::Hyq(data)) => {
+                        data.apply(degree, &self.cancel)?;
+                        data.project(&mut output, extent, [0, 0], &self.cancel)?;
+                    }
+                    _ => bail!("missing native stage material for {}", StageId::Hyq.component_id()),
+                }
+            }
+            if native_qyd {
+                let degree = plan.request.strengths[StageId::Qyd.index()];
+                match cache.stages[StageId::Qyd.index()].as_mut().map(|s| &mut s.data) {
+                    Some(StageData::Qyd(data)) => {
+                        data.apply(degree, SparseSubParams::from_params(plan.request.params).wocan_keep, &self.cancel)?;
+                        data.project(&mut output, extent, [0, 0], &self.cancel)?;
+                    }
+                    _ => bail!("missing native Qyd dual-head material"),
+                }
+            }
+            if native_textured {
+                let degree = plan.request.strengths[StageId::Textured.index()];
+                match cache.stages[StageId::Textured.index()].as_mut().map(|s| &mut s.data) {
+                    Some(StageData::Textured(data)) => {
+                        data.apply(degree, &self.cancel)?;
+                        data.project(&mut output, extent, [0, 0], &self.cancel)?;
+                    }
+                    _ => bail!("missing native stage material for {}", StageId::Textured.component_id()),
+                }
+            }
+            if native_hair {
+                let degree = plan.request.strengths[StageId::HairSmooth.index()];
+                match cache.stages[StageId::HairSmooth.index()].as_mut().map(|s| &mut s.data) {
+                    Some(StageData::HairSmooth(data)) => {
+                        data.apply(degree, &self.cancel)?;
+                        data.project(&mut output, extent, [0, 0], &self.cancel)?;
+                    }
+                    _ => bail!("missing native stage material for {}", StageId::HairSmooth.component_id()),
+                }
+            }
+            if native_jawline {
+                let degree = plan.request.strengths[StageId::JawlineEnhance.index()];
+                match cache.stages[StageId::JawlineEnhance.index()].as_mut().map(|s| &mut s.data) {
+                    Some(StageData::Jawline(data)) => {
+                        data.apply(degree, &self.cancel)?;
+                        data.project(&mut output, extent, [0, 0], &self.cancel)?;
+                    }
+                    _ => bail!("missing native stage material for {}", StageId::JawlineEnhance.component_id()),
+                }
+            }
+            return Ok(output);
         }
         self.render_retouch_display(plan, contained, target_extent)
     }

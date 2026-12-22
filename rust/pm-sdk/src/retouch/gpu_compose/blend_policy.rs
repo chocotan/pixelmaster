@@ -406,6 +406,13 @@ pub(in crate::retouch) fn can_use_gpu_composite(
     if !engine.supports_gpu_retouch_composite() {
         return false;
     }
+    if strengths[StageId::Textured.index()] > 1.0
+        || strengths[StageId::Qyd.index()] > 0.0
+        || strengths[StageId::HairSmooth.index()] > 0.0
+        || strengths[StageId::JawlineEnhance.index()] > 0.0
+    {
+        return false;
+    }
     let n_rgba = cache
         .base
         .width
@@ -421,7 +428,7 @@ pub(in crate::retouch) fn can_use_gpu_composite(
         }
         if matches!(
             cache.stages[i].as_ref().map(|s| &s.data),
-            Some(StageData::Full(Pixels::Disk { .. }))
+            Some(StageData::Full(Pixels::Disk { .. }) | StageData::Textured(_) | StageData::Hyq(_) | StageData::Qyd(_) | StageData::HairSmooth(_) | StageData::Jawline(_))
         ) {
             return false;
         }

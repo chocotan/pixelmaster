@@ -71,6 +71,7 @@ pub(crate) fn build_eye_highlight_bank(
             let catchlight = catchlight_mask(&gray, eye.x1 - eye.x0, eye.y1 - eye.y0);
             let packed = pack_eye_roi_rgba(
                 &catchlight,
+                &gray,
                 eye,
                 &face.landmarks,
                 side,
@@ -147,8 +148,8 @@ fn gray_roi(decoded: &DecodedImage, eye: EyeBox) -> Vec<u8> {
     for y in eye.y0..eye.y1 {
         for x in eye.x0..eye.x1 {
             let base = (y * width + x) * 8;
-            let luma = channel(base) * 4899 + channel(base + 2) * 9617 + channel(base + 4) * 1868;
-            out.push(((luma + 8192) >> 14) as u8);
+            let luma = channel(base) * 9798 + channel(base + 2) * 19235 + channel(base + 4) * 3735;
+            out.push(((luma + 16384) >> 15) as u8);
         }
     }
     out
@@ -157,20 +158,28 @@ fn gray_roi(decoded: &DecodedImage, eye: EyeBox) -> Vec<u8> {
 /// OpenCV-compatible `INTER_LINEAR` resize to the square ROI (no antialiasing, edge clamp).
 fn resize_to_roi(gray: &[u8], width: usize, height: usize) -> Vec<u8> {
     let n = EYE_HIGHLIGHT_ROI;
+    // A one-byte difference can connect a peak to the border or cross MASK_THRESHOLD.
+    // Use the same 11-bit weights and vertical truncation as the RGB8 detector resize.
     let axis = |dst: usize, src: usize| {
-        let pos = ((dst as f32 + 0.5) * src as f32 / n as f32 - 0.5).max(0.0);
-        let i0 = (pos.floor() as usize).min(src - 1);
-        (i0, (i0 + 1).min(src - 1), pos - i0 as f32)
+        let pos = (((dst as f64 + 0.5) * src as f64 / n as f64 - 0.5) as f32)
+            .clamp(0.0, (src - 1) as f32);
+        let i0 = pos as usize;
+        let weight = (pos.fract() * 2048.0).round_ties_even() as u32;
+        (i0, (i0 + 1).min(src - 1), weight)
     };
     let xs: Vec<_> = (0..n).map(|x| axis(x, width)).collect();
     let mut out = Vec::with_capacity(n * n);
     for y in 0..n {
         let (y0, y1, fy) = axis(y, height);
         for &(x0, x1, fx) in &xs {
-            let at = |yy: usize, xx: usize| f32::from(gray[yy * width + xx]);
-            let top = at(y0, x0) + (at(y0, x1) - at(y0, x0)) * fx;
-            let bottom = at(y1, x0) + (at(y1, x1) - at(y1, x0)) * fx;
-            out.push((top + (bottom - top) * fy).round().clamp(0.0, 255.0) as u8);
+            let row = |yy: usize| {
+                let a = u32::from(gray[yy * width + x0]);
+                let b = u32::from(gray[yy * width + x1]);
+                (a * (2048 - fx) + b * fx) >> 4
+            };
+            let top = (row(y0) * (2048 - fy)) >> 16;
+            let bottom = (row(y1) * fy) >> 16;
+            out.push(((top + bottom + 2) >> 2) as u8);
         }
     }
     out
@@ -297,7 +306,8 @@ fn iris_disc_params(
     height: usize,
 ) -> (f32, f32, f32) {
     let pupil_lm = landmarks[if side == 0 { 38 } else { 88 }];
-    let fallback = (pupil_lm[0], pupil_lm[1], eye_len * 0.23);
+    // Landmark coordinates index pixel centers; the ROI grid measures from the pixel edge.
+    let fallback = (pupil_lm[0] + 0.5, pupil_lm[1] + 0.5, eye_len * 0.23);
     let Some(bank) = super::semantic_bank(analysis) else {
         return fallback;
     };
@@ -307,35 +317,40 @@ fn iris_disc_params(
     }
     let sx = width as f32 / pw as f32;
     let sy = height as f32 / ph as f32;
-    let px0 = ((eye.x0 as f32 / sx).floor().max(0.0) as usize).min(pw - 1);
-    let py0 = ((eye.y0 as f32 / sy).floor().max(0.0) as usize).min(ph - 1);
-    let px1 = ((eye.x1 as f32 / sx).ceil().max(0.0) as usize).clamp(px0 + 1, pw);
-    let py1 = ((eye.y1 as f32 / sy).ceil().max(0.0) as usize).clamp(py0 + 1, ph);
-
-    let (mut sum_x, mut sum_y, mut count) = (0.0f64, 0.0f64, 0usize);
-    let (mut min_x, mut max_x) = (usize::MAX, 0usize);
-    let (mut min_y, mut max_y) = (usize::MAX, 0usize);
-    for py in py0..py1 {
-        let row = py * pw;
-        for px in px0..px1 {
-            if bank.slot(row + px, slot)[LocalToneSemantic::Iris.as_usize()] > 115 {
+    // Fit at source pixel centers. Rounding a small iris to the proxy grid can shift
+    // the limbal edge by several output pixels.
+    let mut sum_x = 0.0f64;
+    let mut sum_y = 0.0f64;
+    let mut count = 0usize;
+    let mut bounds = [eye.x1, eye.y1, eye.x0, eye.y0];
+    let axis = |p: usize, scale: f32, len: usize| {
+        let v = ((p as f32 + 0.5) / scale - 0.5).clamp(0.0, (len - 1) as f32);
+        (v as usize, (v as usize + 1).min(len - 1), v.fract())
+    };
+    let xs: Vec<_> = (eye.x0..eye.x1).map(|x| axis(x, sx, pw)).collect();
+    let iris = |x, y| f32::from(bank.slot(y * pw + x, slot)[LocalToneSemantic::Iris.as_usize()]);
+    for py in eye.y0..eye.y1 {
+        let (y0, y1, ty) = axis(py, sy, ph);
+        for (px, &(x0, x1, tx)) in (eye.x0..eye.x1).zip(&xs) {
+            let row = |y| iris(x0, y) * (1.0 - tx) + iris(x1, y) * tx;
+            if row(y0) * (1.0 - ty) + row(y1) * ty > 0.45 * 255.0 {
                 sum_x += px as f64;
                 sum_y += py as f64;
                 count += 1;
-                min_x = min_x.min(px);
-                max_x = max_x.max(px);
-                min_y = min_y.min(py);
-                max_y = max_y.max(py);
+                bounds[0] = bounds[0].min(px);
+                bounds[1] = bounds[1].min(py);
+                bounds[2] = bounds[2].max(px);
+                bounds[3] = bounds[3].max(py);
             }
         }
     }
-    if count < 4 {
+    if count < 12 {
         return fallback;
     }
-    let pcx = (sum_x as f32 / count as f32 + 0.5) * sx;
-    let pcy = (sum_y as f32 / count as f32 + 0.5) * sy;
-    let rad_x = 0.5 * ((max_x - min_x + 1) as f32 * sx);
-    let rad_y = 0.5 * ((max_y - min_y + 1) as f32 * sy);
+    let pcx = sum_x as f32 / count as f32 + 0.5;
+    let pcy = sum_y as f32 / count as f32 + 0.5;
+    let rad_x = 0.5 * (bounds[2] - bounds[0] + 1) as f32;
+    let rad_y = 0.5 * (bounds[3] - bounds[1] + 1) as f32;
     let iris_rad = rad_x.min(rad_y * 1.15).max(eye_len * 0.20);
     (pcx, pcy, iris_rad)
 }
@@ -345,6 +360,7 @@ fn iris_disc_params(
 #[allow(clippy::too_many_arguments)]
 fn pack_eye_roi_rgba(
     catchlight: &[u8],
+    gray: &[u8],
     eye: EyeBox,
     landmarks: &[[f32; 2]],
     side: usize,
@@ -374,11 +390,16 @@ fn pack_eye_roi_rgba(
     let half_h = (lid_span * 1.15).max(eye_len * 0.28) * 0.5;
     let mid_y = [0.5 * (p_top[0] + p_bot[0]), 0.5 * (p_top[1] + p_bot[1])];
     let shift = (mid_y[0] - eye_center[0]) * uy[0] + (mid_y[1] - eye_center[1]) * uy[1];
-    let c_eye = [eye_center[0] + uy[0] * shift, eye_center[1] + uy[1] * shift];
+    let c_eye = [eye_center[0] + uy[0] * shift + 0.5, eye_center[1] + uy[1] * shift + 0.5];
 
     let (pcx, pcy, iris_rad) =
         iris_disc_params(eye, landmarks, side, slot, eye_len, analysis, width, height);
-    let inv_iris = 1.0 / iris_rad.max(1.0);
+    let proxy_scale = analysis.proxy_width.max(1) as f32 / width as f32;
+    let small = 1.0 - smoothstep01((eye_len * proxy_scale - 12.0) / 16.0);
+    // Preserve bright reflections; only compensate for proxy expansion on darker irises.
+    let peak = f32::from(gray.iter().copied().max().unwrap_or(0));
+    let inset = 0.33 * small * (1.0 - smoothstep01((peak - 220.0) / 35.0));
+    let inv_iris = 1.0 / (iris_rad - inset / proxy_scale).max(1.0);
 
     let n = EYE_HIGHLIGHT_ROI;
     let step_x = (eye.x1 - eye.x0) as f32 / n as f32;
@@ -392,20 +413,20 @@ fn pack_eye_roi_rgba(
             let dy = fy - c_eye[1];
             let u = (dx * ux[0] + dy * ux[1]) / half_w;
             let v = (dx * uy[0] + dy * uy[1]) / half_h;
-            let v_lim = (1.0 - 0.36 * (u * u).min(1.0)).clamp(0.22, 1.0);
-            let r_alm = (u.abs().powf(3.2) + (v.abs() / v_lim).powf(3.2)).powf(1.0 / 3.2);
-            let h_g = 1.0 - smoothstep01((r_alm - 0.58) / (1.00 - 0.58));
+            // The inner corner sits lower: the half-weight contour reaches ~0.67
+            // on the upper nasal diagonal versus ~0.82 on the temporal side.
+            let nasal = (if side == 0 { u } else { -u }).max(0.0);
+            // On a short lid the upper contour otherwise drops almost a full proxy row.
+            let upper = smoothstep01(-v) * small;
+            let r_alm = u.hypot((v - 0.30 * nasal) * (1.0 - 0.15 * upper));
+            let h_g = 1.0 - smoothstep01((r_alm - 0.60) / 0.44);
             let h_r = 1.0 - smoothstep01((r_alm - 0.72) / (1.11 - 0.72));
 
             let dist = (fx - pcx).hypot(fy - pcy) * inv_iris;
-            let n_r = if dist <= 0.55 {
-                1.0
-            } else if dist >= 1.42 {
-                0.0
-            } else {
-                let s = 1.0 / (1.0 + ((dist - 1.0) * 7.2).exp());
-                ((s - 0.046) / (1.0 - 0.046)).clamp(0.0, 1.0)
-            };
+            // Quintic feather: ~90/50/10% at 0.8/1.0/1.2 radii. The shader's
+            // catchlight cutoff at 0.5 must coincide with the fitted iris radius.
+            let t = ((1.4 - dist) / 0.8).clamp(0.0, 1.0);
+            let n_r = t * t * t * (t * (6.0 * t - 15.0) + 10.0);
 
             out.push(catchlight[gy * n + gx]);
             out.push((h_g * 255.0).round() as u8);

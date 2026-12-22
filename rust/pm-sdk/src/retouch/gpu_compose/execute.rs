@@ -23,10 +23,10 @@ use crate::retouch::features;
 use crate::retouch::params::SparseSubParams;
 #[cfg(feature = "wgpu-backend")]
 use crate::retouch::registry::{
-    is_makeup_protected_stage, ExecKind, StageId, MAKEUP_PROTECT_ANCHOR,
+    is_makeup_protected_stage, ExecKind, MAKEUP_PROTECT_ANCHOR,
 };
-use crate::retouch::registry::{COUNT, EXEC_ORDER};
-use crate::retouch::stages::apply_single_stage_mem;
+use crate::retouch::registry::{StageId, COUNT, EXEC_ORDER};
+use crate::retouch::stages::apply_single_stage_mem_at;
 #[cfg(feature = "wgpu-backend")]
 use crate::retouch::{
     ensure_base_rgb_f32, feature_upstream_for_view_mode_sub, next_gpu_tag, Gpu512Batch, Pixels,
@@ -54,9 +54,10 @@ pub(in crate::retouch) fn apply_stage_to_cpu_input(
         _ => None,
     };
     let width = cache.base.width as usize;
+    let origin = cache.origin;
     let stage = if projected.is_some() { &mut projected } else { &mut cache.stages[stage_idx] };
-    apply_single_stage_mem(
-        rgb, width, stage_idx, stage, &mut cache.skin_masks, strengths, sub, view, strict_upstream,
+    apply_single_stage_mem_at(
+        rgb, width, origin, stage_idx, stage, &mut cache.skin_masks, strengths, sub, view, strict_upstream, cancel,
     )
 }
 
@@ -276,6 +277,7 @@ fn build_gpu_ops<'a>(
                     planned.push(lerp_endpoint_op(key, extent, deg_norm, ep.as_slice(), mask_slice));
                     if stage_idx == ng_idx { ng_op_info = Some((planned.len() - 1, deg_norm)); }
                 }
+                StageData::Textured(_) | StageData::Hyq(_) | StageData::Qyd(_) | StageData::HairSmooth(_) | StageData::Jawline(_) => anyhow::bail!("stage requires native CPU byte composition"),
                 StageData::Full(Pixels::Disk { .. }) => anyhow::bail!("unexpected disk full stage in GPU compositor"),
                 StageData::Gpu512(batch) => {
                     plan_gpu512_stage(cache, stage_idx, stage_id, st.gpu_tag, degree, batch, controls, &mut planned);

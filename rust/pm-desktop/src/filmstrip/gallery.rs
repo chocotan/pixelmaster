@@ -4,7 +4,7 @@ use super::{
 };
 use crate::{
     icons::paint,
-    library::widgets::{target, text, Palette, ACCENT},
+    library::widgets::{target, text, Palette},
     widgets::{at, button, Look},
 };
 use egui::{vec2, AboveOrBelow, Align2, FontId, Rect, ScrollArea, StrokeKind, Ui, UiBuilder};
@@ -24,36 +24,39 @@ impl Filmstrip {
             640.. => 3,
             _ => 2,
         };
-        let mut action = None;
+        let width = (bounds.width() - 48.).clamp(0., 1280.);
+        let x = (bounds.width() - width) * 0.5;
+        let header = at(bounds, x, 20., width, if width < 984. { 92. } else { 48. });
+        let mut action = self.gallery_controls(ui, header, p);
+        let hidden = self.hidden_selected(doc);
+        let n = self.view.visible.len();
+        text(ui, header.min + vec2(0., 12.), "图库", 22., p.text);
+        text(
+            ui,
+            header.min + vec2(64., 13.),
+            &format!(
+                "已选 {} 张，含 {hidden} 张已隐藏  ·  显示 {n} / {} 张",
+                self.selected.len(),
+                doc.project.photos.len()
+            ),
+            13.,
+            p.subtle,
+        );
+        text(
+            ui,
+            header.min + vec2(0., 40.),
+            "双击照片进入精修，按住 Ctrl 或 Shift 多选",
+            13.,
+            p.muted,
+        );
+        let grid = bounds.with_min_y(header.bottom() + 16.);
+        let mut grid_ui = ui.new_child(UiBuilder::new().max_rect(grid));
+        grid_ui.set_clip_rect(grid.intersect(ui.clip_rect()));
         ScrollArea::vertical()
             .id_salt("project-gallery")
             .auto_shrink([false, false])
-            .show_viewport(ui, |ui, view| {
-                let width = (ui.available_width() - 48.).clamp(0., 1280.);
-                let x = (ui.available_width() - width) * 0.5;
-                let header = at(
-                    ui.min_rect(),
-                    x,
-                    24.,
-                    width,
-                    if width >= 910. { 39. } else { 83. },
-                );
-                action = self.gallery_controls(ui, header, p);
-                self.grid.refresh(doc);
-                let n = self.grid.visible.len();
-                let title = format!(
-                    "图库视图（显示 {n} / 共 {} 张照片）",
-                    doc.project.photos.len()
-                );
-                text(ui, header.min + vec2(0., 10.), &title, 14., p.text);
-                text(
-                    ui,
-                    header.min + vec2(0., 30.),
-                    "单击选中，Ctrl/Shift 多选，双击照片卡片立即进入精修工作台",
-                    11.,
-                    p.muted,
-                );
-                let top = header.bottom() + 20. - ui.min_rect().top();
+            .show_viewport(&mut grid_ui, |ui, view| {
+                let top = 4.;
                 if n == 0 {
                     let r = at(ui.min_rect(), x, top, width, 262.);
                     ui.set_min_height(top + r.height() + 24.);
@@ -97,8 +100,15 @@ impl Filmstrip {
                 let height = ((pitch - GAP - 4.) * 0.75).round() + 59.;
                 let rows = n.div_ceil(cols);
                 ui.set_min_height(top + rows as f32 * (height + GAP) - GAP + 24.);
-                let start = ((view.top() - top) / (height + GAP)).floor() as usize;
-                let end = ((view.bottom() - top) / (height + GAP)).ceil() as usize;
+                if std::mem::take(&mut self.reveal) {
+                    if let Some(pos) = self.view.position(active) {
+                        let y = top + (pos / cols) as f32 * (height + GAP);
+                        ui.scroll_to_rect(at(ui.min_rect(), x, y, width, height), None);
+                    }
+                }
+                // show_viewport reports coordinates relative to the scrolled content.
+                let start = ((view.top() - top) / (height + GAP)).floor().max(0.) as usize;
+                let end = ((view.bottom() - top) / (height + GAP)).ceil().max(0.) as usize;
                 for row in start..end.min(rows) {
                     for pos in row * cols..((row + 1) * cols).min(n) {
                         let left = (pos % cols) as f32 * pitch;
@@ -124,26 +134,27 @@ impl Filmstrip {
             582.,
             32.,
         );
-        let filters = at(row, 0., 3., 247., 27.);
+        let filters = at(row, 0., 0., 247., 32.);
         ui.painter()
             .rect(filters, 6, p.panel, (1., p.line), StrokeKind::Inside);
         paint(
             ui.painter(),
-            at(filters, 9., 7., 12., 12.),
+            at(filters, 9., 9., 14., 14.),
             "filter",
             p.subtle,
         );
         let mut x = 27.;
         for f in Filter::ALL {
             let w = if f == Filter::Starred { 49. } else { 38. };
-            let r = at(filters, x, 3., w, 21.);
+            let r = at(filters, x, 3., w, 26.);
             let hit = target(ui, r, f.label(), true);
             if hit.clicked() {
-                self.grid.filter = f;
+                self.view.filter = f;
+                self.reveal = true;
             }
-            let color = if self.grid.filter == f {
-                ui.painter().rect_filled(r, 4, ACCENT.gamma_multiply(0.1));
-                ACCENT
+            let color = if self.view.filter == f {
+                ui.painter().rect_filled(r, 4, p.selected);
+                p.accent
             } else if hit.hovered() {
                 p.text
             } else {
@@ -153,7 +164,7 @@ impl Filmstrip {
                 r.center(),
                 Align2::CENTER_CENTER,
                 f.label(),
-                FontId::proportional(11.),
+                FontId::proportional(13.),
                 color,
             );
             x += w + 4.;
@@ -169,8 +180,8 @@ impl Filmstrip {
             p.subtle,
         );
         let labels = ["按文件名", "按导入顺序", "按评分"];
-        let current = labels[self.grid.sort as usize];
-        text(ui, sort.left_center() + vec2(29., 0.), current, 11., p.text);
+        let current = labels[self.view.sort as usize];
+        text(ui, sort.left_center() + vec2(26., 0.), current, 12., p.text);
         paint(
             ui.painter(),
             at(sort, 84., 8., 16., 16.),
@@ -178,31 +189,12 @@ impl Filmstrip {
             p.text,
         );
         if let Some(i) = menu(ui, p, response, AboveOrBelow::Below, &labels, Some(current)) {
-            self.grid.sort = Sort::ALL[i];
+            self.view.sort = Sort::ALL[i];
+            self.reveal = true;
         }
 
         let folder = at(row, 372., 0., 106., 32.);
-        let open = target(ui, folder, "导入文件夹", true);
-        ui.painter().rect(
-            folder,
-            6,
-            if open.hovered() { p.hover } else { p.raised },
-            (1., p.line),
-            StrokeKind::Inside,
-        );
-        paint(
-            ui.painter(),
-            at(folder, 13., 9., 14., 14.),
-            "folder-open",
-            p.gold,
-        );
-        text(
-            ui,
-            folder.left_center() + vec2(33., 0.),
-            "导入文件夹",
-            12.,
-            p.text,
-        );
+        let open = button(ui, folder, "folder-open", "导入文件夹", "", Look::Box);
         let files = button(
             ui,
             at(row, 486., 0., 96., 32.),

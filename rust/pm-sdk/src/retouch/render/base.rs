@@ -93,7 +93,7 @@ impl Session {
             );
             let l1_started = Instant::now();
             let base = run_with_renderer_retry(self, &l1_hp, |engine| match view {
-                View::Full => engine.export_rgba(&l1_hp),
+                View::Full => render_full_base(engine, &l1_hp),
                 View::Preview | View::Comparison => {
                     engine.render_preview_rgba(width, height, &l1_hp)
                 }
@@ -164,7 +164,10 @@ impl Session {
                             dirty_domains = dirty_domains.union(dom);
                             continue;
                         }
-                        let invariant = !footprint.intersects(delta_mask)
+                        let invariant = i != StageId::Textured.index() && i != StageId::HairSmooth.index()
+                            && i != StageId::JawlineEnhance.index()
+                            && !matches!(old.stages[i].as_ref().map(|s| &s.data), Some(StageData::Hyq(_) | StageData::Qyd(_)))
+                            && !footprint.intersects(delta_mask)
                             && !dom.intersects(dirty_domains)
                             && cov_ok
                             && old.stages[i].is_some()
@@ -315,8 +318,7 @@ impl Session {
                         })
                     )
             }) && cache.skin_masks[SkinMaskSlot::AllSkin.index()].is_none();
-            let need_face = (strengths[StageId::Textured.index()] != 0.0
-                || strengths[StageId::NeutralGray.index()] != 0.0)
+            let need_face = strengths[StageId::NeutralGray.index()] != 0.0
                 && cache.skin_masks[SkinMaskSlot::FaceSkin.index()].is_none();
             if (need_all || need_face) && cache.features.is_some() {
                 let [all_m, face_m] = cache.features.as_ref().unwrap().skin_masks_for(
@@ -360,6 +362,15 @@ impl Session {
         self.diagnostics.detailed.mask_and_roi_ms += mask_roi_started.elapsed().as_secs_f64() * 1000.0;
         Ok(())
     }
+}
+
+pub(crate) fn render_full_base(engine: &dyn RenderBackend, params: &AdjustParams) -> Result<Frame> {
+    #[cfg(all(debug_assertions, not(feature = "wgpu-backend")))]
+    if option_env!("PM_TEXTURED_FULL_DIAGNOSTIC") == Some("1") {
+        let (w, h) = engine.output_size(params)?;
+        return render_base_region(engine, 0, 0, w, h, params);
+    }
+    engine.export_rgba(params)
 }
 
 pub(super) fn render_base_region(

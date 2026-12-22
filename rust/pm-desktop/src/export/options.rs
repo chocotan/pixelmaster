@@ -1,24 +1,7 @@
+pub(super) use crate::filmstrip::BatchScope as Scope;
 use pm_engine::project::project_root;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
-
-#[derive(Default, PartialEq, Clone, Copy)]
-pub(super) enum Scope {
-    #[default]
-    Current,
-    Selected,
-    All,
-}
-
-impl Scope {
-    pub fn count(self, selected: usize, total: usize) -> usize {
-        match self {
-            Self::Current => 1,
-            Self::Selected => selected,
-            Self::All => total,
-        }
-    }
-}
 
 pub(super) const FORMATS: [(&str, &str); 4] = [
     ("jpg", "JPEG (.jpg)"),

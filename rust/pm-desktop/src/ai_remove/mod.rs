@@ -11,7 +11,7 @@ use crate::{
     tools,
 };
 use anyhow::Result;
-use pm_engine::project::{history::HistoryAction, PhotoEntry};
+use pm_engine::project::PhotoEntry;
 use pm_sdk::{
     AiRemoveEngine, AiRemoveRequest, CancellationToken, MaskTarget, Sam2Point, ScoredPerson,
     SubjectProtectMode,
@@ -44,8 +44,10 @@ pub enum PanelEvent {
     CancelTask,
     RecheckModels,
     RequestAnalysis,
-    History(HistoryAction),
-    Close(bool),
+    RequestClose,
+    Apply,
+    Compare,
+    Reprocess,
 }
 
 pub struct SubmitSpec {
@@ -79,6 +81,7 @@ pub struct DeliveryEffect {
 }
 
 struct PendingTask {
+    mask_edit: Option<AiRemoveRequest>,
     seq: u64,
     label: &'static str,
     history_label: Option<&'static str>,
@@ -133,8 +136,11 @@ pub struct AiRemove {
     pub repair_count: usize,
     pub ai_patch_count: usize,
     pub has_recent_ai_patch: bool,
-    pub can_undo: bool,
-    pub can_redo: bool,
+    // The SDK consumes its mask on success. Keep only the current and latest selection commands.
+    mask_edits: Vec<AiRemoveRequest>,
+    last_mask: Vec<AiRemoveRequest>,
+    replay: Vec<AiRemoveRequest>,
+    replay_index: Option<usize>,
 
     pub status_note: String,
 
@@ -185,8 +191,10 @@ impl Default for AiRemove {
             repair_count: 0,
             ai_patch_count: 0,
             has_recent_ai_patch: false,
-            can_undo: false,
-            can_redo: false,
+            mask_edits: Vec::new(),
+            last_mask: Vec::new(),
+            replay: Vec::new(),
+            replay_index: None,
             status_note: String::new(),
             next_seq: 1,
             pending: None,
@@ -201,11 +209,18 @@ impl Default for AiRemove {
 
 impl AiRemove {
     pub fn is_busy(&self) -> bool {
+        self.pending.is_some() || self.replay_index.is_some()
+    }
+
+    pub fn task_running(&self) -> bool {
         self.pending.is_some()
     }
 
     pub fn busy_label(&self) -> Option<&'static str> {
-        self.pending.as_ref().map(|p| p.label)
+        self.pending
+            .as_ref()
+            .map(|p| p.label)
+            .or_else(|| self.replay_index.map(|_| "恢复选区…"))
     }
 
     pub fn availability(&self) -> Option<&AiRemoveAvailability> {
@@ -258,8 +273,6 @@ impl AiRemove {
     }
 
     pub fn sync_photo(&mut self, photo: &PhotoEntry) {
-        self.can_undo = photo.history.can_undo();
-        self.can_redo = photo.history.can_redo();
         if let Ok((total, ai)) = tools::repair_counts(&photo.tool_state[tools::REPAIR_KEY]) {
             self.repair_count = total;
             self.ai_patch_count = ai;
@@ -286,16 +299,52 @@ impl AiRemove {
         self.gesture.cancel();
     }
 
-    pub fn cancel_active(&mut self) {
-        self.cancel_gesture();
-        self.preview_debounce_at = None;
-        if let Some(task) = self.pending.take() {
-            task.cancel.cancel();
-            self.status_note = "已取消当前操作".into();
+    pub fn cancel_active(&mut self) -> bool {
+        if self.replay_index.is_some() {
+            self.pause_replay();
+            return true;
         }
+        let reset_worker = self
+            .pending
+            .as_ref()
+            .is_some_and(|task| task.history_label.is_some() || task.mask_edit.is_some());
+        self.cancel_active_silent();
+        if reset_worker {
+            // Cancellation can race with a worker consuming or changing the mask.
+            let mut edits = std::mem::take(&mut self.mask_edits);
+            if !edits.is_empty() {
+                if let Some(preview) = self.build_preview_spec() {
+                    edits.push(preview.request);
+                }
+                self.restore_mask(edits);
+            } else {
+                self.discard_selection();
+            }
+        }
+        self.status_note = "已取消当前操作".into();
+        reset_worker
+    }
+
+    pub fn replay_paused(&self) -> bool {
+        !self.replay.is_empty() && self.replay_index.is_none()
+    }
+
+    pub fn resume_replay(&mut self) {
+        self.replay_index = Some(0);
+        self.status_note.clear();
+    }
+
+    fn pause_replay(&mut self) {
+        let edits = std::mem::take(&mut self.replay);
+        self.cancel_active_silent();
+        self.discard_selection();
+        self.replay = edits;
+        self.status_note = "选区恢复已暂停，可重新恢复或放弃选区。".into();
     }
 
     pub fn cancel_active_silent(&mut self) {
+        self.replay.clear();
+        self.replay_index = None;
         self.cancel_gesture();
         self.preview_debounce_at = None;
         if let Some(task) = self.pending.take() {
@@ -310,7 +359,15 @@ impl AiRemove {
         let seq = self.next_seq;
         self.next_seq = self.next_seq.wrapping_add(1).max(1);
         let cancel = CancellationToken::default();
+        let mask_edit = match &spec.request {
+            AiRemoveRequest::BrushMaskStroke { .. }
+            | AiRemoveRequest::SegmentObject { .. }
+            | AiRemoveRequest::InvertMask { .. }
+            | AiRemoveRequest::DetectPassersby { .. } => Some(spec.request.clone()),
+            _ => None,
+        };
         self.pending = Some(PendingTask {
+            mask_edit,
             seq,
             label: spec.busy_label,
             history_label: spec.history_label,
@@ -324,12 +381,13 @@ impl AiRemove {
     }
 
     pub fn schedule_preview_debounce(&mut self) {
-        self.preview_debounce_at = Some(Instant::now() + Duration::from_millis(PREVIEW_DEBOUNCE_MS));
+        self.preview_debounce_at =
+            Some(Instant::now() + Duration::from_millis(PREVIEW_DEBOUNCE_MS));
     }
 
     pub fn take_debounced_preview(&mut self) -> Option<SubmitSpec> {
         let at = self.preview_debounce_at?;
-        if Instant::now() < at || self.is_busy() {
+        if Instant::now() < at || self.is_busy() || self.gesture.active() {
             return None;
         }
         self.preview_debounce_at = None;
@@ -344,7 +402,7 @@ impl AiRemove {
     pub fn build_preview_spec(&self) -> Option<SubmitSpec> {
         match self.mode {
             SubMode::Object => {
-                if !self.has_mask && !self.protect_enabled {
+                if !self.has_mask {
                     return None;
                 }
                 Some(SubmitSpec::new(
@@ -359,7 +417,7 @@ impl AiRemove {
                 ))
             }
             SubMode::Passerby => {
-                if !self.passerby_scanned {
+                if !self.passerby_scanned || self.passerby_applied {
                     return None;
                 }
                 Some(SubmitSpec::new(
@@ -409,14 +467,123 @@ impl AiRemove {
         spec
     }
 
-    pub fn build_clear_selection_spec(&mut self) -> SubmitSpec {
+    pub fn gesture_active(&self) -> bool {
+        self.gesture.active()
+    }
+
+    pub fn has_selection(&self) -> bool {
+        self.replay_paused()
+            || self.has_mask
+            || !self.points.is_empty()
+            || self.box_norm.is_some()
+            || (!self.passerby_applied && !self.selected_ids.is_empty())
+    }
+
+    pub fn can_reprocess(&self) -> bool {
+        !self.last_mask.is_empty()
+            && self.has_recent_ai_patch
+            && !self.has_selection()
+            && !self.is_busy()
+    }
+
+    pub fn take_last_mask(&mut self) -> Vec<AiRemoveRequest> {
+        std::mem::take(&mut self.last_mask)
+    }
+
+    pub fn restore_mask(&mut self, edits: Vec<AiRemoveRequest>) {
+        self.clear_selection();
+        self.erase_back = false;
+        self.mode = if matches!(edits.first(), Some(AiRemoveRequest::DetectPassersby { .. })) {
+            SubMode::Passerby
+        } else {
+            SubMode::Object
+        };
+        self.replay = edits;
+        self.resume_replay();
+    }
+
+    pub fn next_mask_edit(&mut self) -> Option<SubmitSpec> {
+        if self.pending.is_some() {
+            return None;
+        }
+        let index = self.replay_index?;
+        let request = self.replay.get(index)?.clone();
+        match &request {
+            AiRemoveRequest::SegmentObject {
+                points, box_norm, ..
+            } => {
+                self.points.clone_from(points);
+                self.box_norm = *box_norm;
+            }
+            AiRemoveRequest::PreviewMask {
+                target: MaskTarget::Passerby,
+                candidate_ids,
+                ..
+            } => self.selected_ids.clone_from(candidate_ids),
+            _ => (),
+        }
+        let mut spec = SubmitSpec::new(request, "恢复选区…");
+        spec.is_passerby_detect = matches!(spec.request, AiRemoveRequest::DetectPassersby { .. });
+        Some(spec)
+    }
+
+    pub fn can_erase(&self) -> bool {
+        self.has_mask
+            && !self.is_busy()
+            && match self.mode {
+                SubMode::Object => {
+                    self.engine == AiRemoveEngine::Fast
+                        || self.availability().is_none_or(|a| a.deep_ready())
+                }
+                SubMode::Passerby => self.availability().is_none_or(|a| a.passerby_ready()),
+            }
+    }
+
+    pub fn erase_label(&self) -> &'static str {
+        if self.replay_paused() {
+            return "恢复选区";
+        }
+        match self.mode {
+            SubMode::Object => "开始消除",
+            SubMode::Passerby => "开始祛除",
+        }
+    }
+
+    pub fn erase_selection(&mut self) -> Option<SubmitSpec> {
+        if !self.can_erase() || self.gesture.active() {
+            return None;
+        }
+        self.erase_back = false;
+        self.preview_debounce_at = None;
+        Some(match self.mode {
+            SubMode::Object => self.build_erase_object_spec(),
+            SubMode::Passerby => self.build_erase_passersby_spec(),
+        })
+    }
+
+    pub fn clear_selection(&mut self) {
+        self.last_mask.clear();
+        self.discard_selection();
+    }
+
+    pub fn discard_selection(&mut self) {
+        self.mask_edits.clear();
+        self.replay.clear();
+        self.replay_index = None;
+        self.cancel_gesture();
+        self.preview_debounce_at = None;
         self.points.clear();
         self.box_norm = None;
         self.object_iou = None;
         self.has_mask = false;
         self.overlay = None;
         self.passerby_edit_mask = false;
-        SubmitSpec::new(AiRemoveRequest::ClearSelection, "清空选区…")
+        self.candidates.clear();
+        self.selected_ids.clear();
+        self.passerby_scanned = false;
+        self.passerby_applied = false;
+        self.depth_used = None;
+        self.status_note.clear();
     }
 
     pub fn apply_delivery(
@@ -435,23 +602,56 @@ impl AiRemove {
         let task = self.pending.take().unwrap();
         match result {
             Ok(delivery) => {
+                if let Some(index) = &mut self.replay_index {
+                    *index += 1;
+                    if *index == self.replay.len() {
+                        self.replay_index = None;
+                        self.replay.clear();
+                        self.status_note = "选区已恢复，可继续调整。".into();
+                    }
+                }
+                if let Some(edit) = task.mask_edit {
+                    if matches!(
+                        edit,
+                        AiRemoveRequest::DetectPassersby { .. }
+                            | AiRemoveRequest::SegmentObject { .. }
+                    ) {
+                        self.mask_edits.clear();
+                    }
+                    self.mask_edits.push(edit);
+                }
+                if task.clears_object_prompts || task.marks_passerby_applied {
+                    if !delivery.repair_changed || delivery.updated_tool_state.is_none() {
+                        self.status_note = "未生成有效消除结果，请检查选区。".into();
+                        return DeliveryEffect {
+                            error: Some(self.status_note.clone()),
+                            commit_repair: None,
+                            follow_up: None,
+                        };
+                    }
+                    let mut edits = std::mem::take(&mut self.mask_edits);
+                    if let Some(preview) = self.build_preview_spec() {
+                        edits.push(preview.request);
+                    }
+                    self.clear_selection();
+                    self.last_mask = edits;
+                }
                 if let Some(img) = delivery.overlay {
                     self.overlay = Some(ctx.load_texture(
                         "ai-remove-overlay",
                         img,
                         egui::TextureOptions::LINEAR,
                     ));
-                } else if task.clears_object_prompts || task.marks_passerby_applied {
+                } else if !delivery.repair_changed
+                    || task.clears_object_prompts
+                    || task.marks_passerby_applied
+                {
                     self.overlay = None;
                 }
                 if let Some(iou) = delivery.object_iou {
                     self.object_iou = Some(iou);
                 }
                 if task.clears_object_prompts {
-                    self.points.clear();
-                    self.box_norm = None;
-                    self.object_iou = None;
-                    self.has_mask = false;
                     self.status_note = "已完成物体消除，可开启「擦回原图」精修边缘".into();
                 } else if task.is_passerby_detect {
                     let candidates = delivery.candidates.unwrap_or_default();
@@ -477,21 +677,26 @@ impl AiRemove {
                     self.has_mask = delivery.has_mask;
                 } else if task.marks_passerby_applied {
                     self.passerby_applied = true;
-                    self.passerby_edit_mask = false;
-                    self.has_mask = false;
                     self.status_note = "已完成祛路人，可开启「擦回原图」精修细节".into();
                 } else if !delivery.repair_changed {
                     self.has_mask = delivery.has_mask;
+                    if !self.has_selection() && !self.passerby_scanned && self.replay.is_empty() {
+                        self.mask_edits.clear();
+                    }
                 }
 
                 let mut commit_repair = None;
                 if delivery.repair_changed {
+                    if !task.clears_object_prompts && !task.marks_passerby_applied {
+                        self.last_mask.clear();
+                    }
                     self.repair_count = delivery.repair_count;
                     self.ai_patch_count = delivery.ai_patch_count;
                     self.has_recent_ai_patch = delivery.has_recent_ai_patch;
                     if self.ai_patch_count == 0 {
                         self.erase_back = false;
                         self.passerby_applied = false;
+                        self.status_note.clear();
                     }
                     if let Some(state) = delivery.updated_tool_state {
                         commit_repair = Some((state, task.history_label.unwrap_or("AI 消除")));
@@ -511,7 +716,11 @@ impl AiRemove {
                 }
             }
             Err(err) => {
-                self.status_note.clear();
+                if self.replay_index.is_some() {
+                    self.pause_replay();
+                } else {
+                    self.status_note.clear();
+                }
                 DeliveryEffect {
                     error: Some(format!("AI 消除失败 · {err:#}")),
                     commit_repair: None,

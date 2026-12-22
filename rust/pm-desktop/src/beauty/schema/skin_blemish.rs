@@ -5,16 +5,10 @@ use pm_engine::AdjustParams;
 use pm_render_contract::FaceEdit;
 
 fn wocan_keep_unavailable(checks: &Checks, p: &AdjustParams) -> Option<String> {
-    match (p.retouch_qyd > 0.01, p.dark_circle > 0.01) {
-        (false, false) => Some("请先调整祛黑眼圈或祛眼袋".into()),
-        (true, false) => checks.disabled_reason("qyd"),
-        (false, true) => checks.disabled_reason("hyq"),
-        (true, true) => match (checks.disabled_reason("qyd"), checks.disabled_reason("hyq")) {
-            (Some(qyd), Some(hyq)) if qyd == hyq => Some(qyd),
-            (Some(qyd), Some(hyq)) => Some(format!("{qyd}；{hyq}")),
-            _ => None,
-        },
+    if p.retouch_qyd <= 0.1 {
+        return Some("请先调整祛眼袋".into());
     }
+    checks.disabled_reason("qyd").or_else(|| checks.disabled_reason("wocan_seg"))
 }
 
 // 1. 祛除瑕疵
@@ -48,15 +42,17 @@ pub(super) const BLEMISH_SECTION: Section = Section {
                 control!(retouch_quzhi, "祛痣", ["quzhi"], kind: Kind::Switch),
                 control!(deoil, "祛油光（脸部）", ["qyg"]),
                 control!(dark_circle, "祛黑眼圈", ["hyq"]),
-                control!(retouch_qyd, "祛眼袋", ["qyd"]),
-                control!(
-                    retouch_wocan_keep,
-                    "卧蚕保留",
-                    [],
-                    modifier_only: true,
-                    hint: Some("减弱祛黑眼圈和祛眼袋对卧蚕的修饰"),
-                    param_unavailable: Some(wocan_keep_unavailable)
-                ),
+                control!(retouch_qyd, "祛眼袋", ["qyd", "wocan_seg"], children: &[
+                    control!(
+                        retouch_wocan_keep,
+                        "卧蚕保留",
+                        [],
+                        default: 100.,
+                        modifier_only: true,
+                        hint: Some("祛眼袋时保留卧蚕"),
+                        param_unavailable: Some(wocan_keep_unavailable)
+                    ),
+                ]),
                 control!(retouch_cw, "唇纹修整", ["cw"]),
                 control!(retouch_sxb, "祛双下巴", ["sxb"], children: &[
                     control!(retouch_sxb_cd, "祛除程度", ["sxb"]),

@@ -2,7 +2,6 @@ use super::{
     adjustments, custom_record, edit::Edit, name, widgets::*, Geometry, Masks, Tool, AI_RECORDS,
     BACKGROUND, SEMANTICS,
 };
-use crate::style::ACCENT;
 use egui::{vec2, Align2, FontId, Rect, TextureHandle, Ui, UiBuilder};
 use pm_engine::project::PhotoEntry;
 use pm_sdk::AnalysisSummary;
@@ -241,8 +240,11 @@ impl Masks {
     ) {
         let active = adjustments::active(photo, record);
         if active {
-            ui.painter()
-                .circle_filled(resp.rect.right_top() + vec2(-5., 5.), 2., ACCENT);
+            ui.painter().circle_filled(
+                resp.rect.right_top() + vec2(-5., 5.),
+                2.,
+                Palette::get(ui.ctx()).accent,
+            );
         }
         let hovered = resp.hovered() && self.can_preview_hover(ui);
         if resp.clicked() {
@@ -411,7 +413,7 @@ fn person_button(
         egui::WidgetInfo::labeled(egui::WidgetType::Button, ui.is_enabled(), &text)
     });
     let color = if selected {
-        accent_text(palette)
+        palette.accent
     } else if resp.hovered() || resp.has_focus() {
         palette.text
     } else {
@@ -436,7 +438,14 @@ fn person_button(
     ui.painter().circle_stroke(
         center,
         14.,
-        (1., if selected { ACCENT } else { palette.strong }),
+        (
+            1.,
+            if selected {
+                palette.accent
+            } else {
+                palette.strong
+            },
+        ),
     );
     ui.painter().text(
         r.center_bottom() - vec2(0., 12.),

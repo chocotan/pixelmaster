@@ -69,18 +69,64 @@
   "custom": {
     "face_parsing_segnext22": {
       "category": "face_parsing",
-      "filename": "face_parsing_segnext22_det_v2.onnx",
-      "path": "custom/face_parsing_segnext22_det_v2.onnx",
+      "filename": "face_parsing_lite_26_r3.onnx",
+      "path": "custom/face_parsing_lite_26_r3.onnx",
       "required": true,
-      "manifestId": "face-parsing-segnext22-protected",
-      "version": "det-v2"
+      "manifestId": "face-parsing-lite-26-r3",
+      "version": "w05-local5090-v1-r3"
     },
     "body_parsing_v5": {
       "category": "body_parsing",
-      "filename": "body_parsing_v5_base.onnx",
-      "path": "custom/body_parsing_v5_base.onnx",
+      "filename": "body_parser_v5_1_clean_hd.onnx",
+      "path": "custom/body_parser_v5_1_clean_hd.onnx",
       "required": true,
-      "manifestId": "body-parsing-v5-base"
+      "manifestId": "body-parser-v5-1-clean-hd",
+      "version": "w05_clean_hd_local_gpu1_v5_1"
+    },
+    "jawline_front_155": {
+      "category": "jawline_enhance",
+      "filename": "jawline_front_155.onnx",
+      "path": "retouch/jawline_front_155.onnx",
+      "required": false,
+      "developmentOnly": true,
+      "manifestId": "jawline_front_155",
+      "version": "promote-jawline-v41"
+    },
+    "jawline_side_318": {
+      "category": "jawline_enhance",
+      "filename": "jawline_side_318.onnx",
+      "path": "retouch/jawline_side_318.onnx",
+      "required": false,
+      "developmentOnly": true,
+      "manifestId": "jawline_side_318",
+      "version": "promote-jawline-v41"
+    },
+    "jawline_side_377": {
+      "category": "jawline_enhance",
+      "filename": "jawline_side_377.onnx",
+      "path": "retouch/jawline_side_377.onnx",
+      "required": false,
+      "developmentOnly": true,
+      "manifestId": "jawline_side_377",
+      "version": "promote-jawline-v41"
+    },
+    "hair_smooth_m0": {
+      "category": "hair_smooth",
+      "filename": "hair_smooth_m0.onnx",
+      "path": "retouch/hair_smooth_m0.onnx",
+      "required": false,
+      "developmentOnly": true,
+      "manifestId": "hair_smooth_m0",
+      "version": "f15_w04_3080_v41_1to1"
+    },
+    "hair_smooth_m1": {
+      "category": "hair_smooth",
+      "filename": "hair_smooth_m1.onnx",
+      "path": "retouch/hair_smooth_m1.onnx",
+      "required": false,
+      "developmentOnly": true,
+      "manifestId": "hair_smooth_m1",
+      "version": "f15_w04_3080_v41_1to1"
     },
     "face_slim_flow": {
       "category": "face_warp",
@@ -138,6 +184,26 @@
       "path": "custom/pm_landmark_ext52.onnx",
       "required": false,
       "manifestId": "pm-landmark-ext52"
+    },
+    "qyd": {
+      "category": "qyd",
+      "filename": "qyd.onnx",
+      "path": "retouch/qyd.onnx",
+      "required": false,
+      "enabled": true,
+      "developmentOnly": true,
+      "manifestId": "qyd",
+      "version": "promote-qyd-v41"
+    },
+    "wocan_seg": {
+      "category": "qyd",
+      "filename": "wocan_seg.onnx",
+      "path": "retouch/wocan_seg.onnx",
+      "required": false,
+      "enabled": true,
+      "developmentOnly": true,
+      "manifestId": "wocan_seg",
+      "version": "promote-qyd-v41"
     }
   },
   "retouchModelsDir": "models",
@@ -155,9 +221,7 @@
     },
     "textured": {
       "model": "retouch/textured.onnx",
-      "report": "retouch/textured.onnx.export.json",
-      "legacyModel": "textured-v4-strength100-10k-5090.onnx",
-      "referenceManifest": "../data/shared/pairs-v4-strength100-10k/manifest.json"
+      "report": "retouch/textured.onnx.export.json"
     },
     "neutral_gray": {
       "model": "retouch/neutral_gray.onnx",
@@ -288,10 +352,6 @@
       "model": "retouch/qsf.onnx",
       "report": "retouch/qsf.onnx.export.json"
     },
-    "hair_smooth": {
-      "model": "retouch/hair_smooth.onnx",
-      "report": "retouch/hair_smooth.onnx.export.json"
-    },
     "hair_gloss": {
       "model": "retouch/hair_gloss.onnx",
       "report": "retouch/hair_gloss.onnx.export.json"
@@ -389,12 +449,16 @@
       "report": "retouch/plump.onnx.export.json"
     },
     "jawline_enhance": {
-      "model": "retouch/jawline_enhance.onnx",
-      "report": "retouch/jawline_enhance.onnx.export.json"
+      "model": "retouch/jawline_front_155.onnx",
+      "report": "retouch/jawline_front_155.onnx.export.json"
     },
     "tattoo_remove": {
       "model": "retouch/tattoo_remove.onnx",
       "report": "retouch/tattoo_remove.onnx.export.json"
+    },
+    "wocan_seg": {
+      "model": "retouch/wocan_seg.onnx",
+      "report": "retouch/wocan_seg.onnx.export.json"
     }
   }
 }

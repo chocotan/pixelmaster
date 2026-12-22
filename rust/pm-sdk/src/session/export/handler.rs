@@ -74,17 +74,19 @@ impl TypedRenderCommand for ExportCommand {
                 let params = self.params.as_ref().unwrap();
                 #[cfg(feature = "wgpu-backend")]
                 if uses_wgpu_backend(session) {
+                    pm_ai::portrait_trace::event("export_route", || serde_json::json!({"path":"export_bounded"}));
                     let hp = masks::strip_halide_vertical_stretch_if_pose(session.doc.analysis.as_deref(), params);
                     self.result = Some(session.export_bounded(recipe, &hp, self.options.take().unwrap(), self.started)?);
                     return Ok(command_completed("BoundedExport"));
                 }
+                pm_ai::portrait_trace::event("export_route", || serde_json::json!({"path":"Full"}));
                 session.notify("export", "render", 0.3);
                 self.frame = Some(if retouch::enabled_with_dir(params, session.config.retouch_models_dir.as_deref()) {
                     session.render_retouch_models(recipe, params, retouch::View::Full)?
                 } else {
                     let native = retouch::native_params(params, session.config.retouch_models_dir.as_deref());
                     let hp = backend_params(session, &masks::strip_halide_vertical_stretch_if_pose(session.doc.analysis.as_deref(), &native));
-                    run_with_renderer_retry(session, &hp, |engine| engine.export_rgba(&hp))?
+                    run_with_renderer_retry(session, &hp, |engine| retouch::render_full_base(engine, &hp))?
                 });
                 session.cancel.check()?;
                 session.notify("export", "finish", 0.8);

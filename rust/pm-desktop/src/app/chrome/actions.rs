@@ -1,20 +1,20 @@
 use super::Desktop;
 use crate::{
     library::widgets::Palette,
-    widgets::{at, button, Look},
+    widgets::{at, button, line, Look},
 };
 use egui::{vec2, Rect, Ui};
 use pm_engine::project::history::HistoryAction;
 
 fn right(r: Rect, x: f32, width: f32) -> Rect {
-    at(r, r.width() - x, 8., width, 32.)
+    at(r, r.width() - x, 12., width, 36.)
 }
 
 impl Desktop {
     pub(super) fn export_button(&mut self, ui: &mut Ui, r: Rect, enabled: bool) {
         if button(
             ui,
-            right(r, 86., 74.),
+            right(r, 100., 80.),
             "download",
             "导出",
             "导出照片  Ctrl + E",
@@ -32,63 +32,54 @@ impl Desktop {
         }
     }
 
-    pub(super) fn prepare_and_sync(&mut self, ui: &mut Ui, r: Rect, enabled: bool, ready: bool) {
+    pub(super) fn view_actions(&mut self, ui: &mut Ui, r: Rect, p: Palette, enabled: bool) {
+        for x in [186., 341.] {
+            let center = r.right_center() - vec2(x, 0.);
+            line(ui, center - vec2(0., 10.), center + vec2(0., 10.));
+        }
         let prep = &self.workspace.preparation;
         let running = prep.running();
-        if (self.photo().is_some() || running)
-            && crate::widgets::button_with_id(
-                ui,
-                ui.id().with("project-preparation"),
-                right(r, 188., 94.),
-                "",
-                &prep.label(),
-                if running {
-                    "取消项目准备"
-                } else {
-                    "准备原片、缩略图和人物识别缓存"
-                },
-                if running {
-                    Look::Active
-                } else if enabled {
-                    Look::Box
-                } else {
-                    Look::Off
-                },
-            )
-            .clicked()
-            && !self.editor.is_modal_busy()
+        if crate::widgets::button_with_id(
+            ui,
+            ui.id().with("project-preparation"),
+            right(r, 336., 36.),
+            "hard-drive",
+            "",
+            &prep.label(),
+            if running {
+                Look::Active
+            } else if enabled && self.photo().is_some() {
+                Look::Flat
+            } else {
+                Look::Off
+            },
+        )
+        .clicked()
         {
             self.prepare_project(ui.ctx());
         }
-        let can_sync = ready
-            && self
-                .doc
-                .as_ref()
-                .is_some_and(|d| d.project.photos.len() > 1);
-        if button(
+        let save = button(
             ui,
-            right(r, 288., 92.),
-            "copy-check",
-            "同步配置",
-            "同步全局调整到其他照片",
-            if can_sync { Look::Box } else { Look::Off },
-        )
-        .clicked()
-            && !self.editor.is_modal_busy()
-            && self.finish_exclusive_activity(true)
-        {
-            self.workspace.sync = true;
-        }
-    }
-
-    pub(super) fn view_actions(&mut self, ui: &mut Ui, r: Rect, p: Palette) {
-        if button(
-            ui,
-            right(r, 328., 32.),
-            if p.light { "moon" } else { "sun" },
+            right(r, 228., 36.),
+            "save",
             "",
+            "保存项目  Ctrl + S",
+            if enabled { Look::Flat } else { Look::Off },
+        );
+        if self.dirty() {
+            ui.painter()
+                .circle_filled(save.rect.right_top() + vec2(-6., 6.), 3., p.accent);
+        }
+        if save.clicked() {
+            self.save(ui.ctx());
+        }
+        if button(
+            ui,
+            right(r, 180., 70.),
+            if p.light { "moon" } else { "sun" },
+            if p.light { "暗色" } else { "亮色" },
             "切换主题",
-            Look::Box,
+            Look::Flat,
         )
         .clicked()
         {
@@ -96,11 +87,11 @@ impl Desktop {
         }
         if button(
             ui,
-            right(r, 368., 32.),
+            right(r, 300., 36.),
             "file-text",
             "",
             "照片和处理信息",
-            Look::Box,
+            Look::Flat,
         )
         .clicked()
         {
@@ -108,21 +99,22 @@ impl Desktop {
         }
         let progress = button(
             ui,
-            right(r, 444., 68.),
+            right(r, 264., 36.),
             "list-checks",
-            "进度",
+            "",
             "项目准备和导出进度",
-            Look::Box,
+            if self.workspace.progress {
+                Look::Active
+            } else {
+                Look::Flat
+            },
         );
         if progress.clicked() {
             self.workspace.progress = !self.workspace.progress;
         }
         if self.export.busy() || self.file_op.is_some() || self.workspace.preparation.running() {
-            ui.painter().circle_filled(
-                progress.rect.right_top() + vec2(-4., 5.),
-                3.,
-                crate::style::ACCENT,
-            );
+            ui.painter()
+                .circle_filled(progress.rect.right_top() + vec2(-4., 5.), 3., p.accent);
         }
     }
 
@@ -137,12 +129,27 @@ impl Desktop {
             if can_undo { Look::Flat } else { Look::Off },
         )
         .clicked()
+            && self.finish_exclusive_activity(true)
         {
             self.history(HistoryAction::Undo);
         }
+        let can_redo = ready && self.photo().is_some_and(|photo| photo.history.can_redo());
+        if button(
+            ui,
+            right(r, 406., 32.),
+            "redo-2",
+            "",
+            "重做  Ctrl + Shift + Z",
+            if can_redo { Look::Flat } else { Look::Off },
+        )
+        .clicked()
+            && self.finish_exclusive_activity(true)
+        {
+            self.history(HistoryAction::Redo);
+        }
         let history = button(
             ui,
-            right(r, 478., 26.),
+            right(r, 374., 26.),
             "chevron-down",
             "",
             "撤销 / 重做 / 历史记录",
@@ -164,20 +171,27 @@ impl Desktop {
     fn history_menu_items(&mut self, ui: &mut Ui, ready: bool, can_undo: bool) {
         ui.set_min_width(184.);
         ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
-        if history_menu_row(ui, can_undo, "撤销", Some("Ctrl + Z")) {
+        if history_menu_row(ui, can_undo, "撤销", Some("Ctrl + Z"))
+            && self.finish_exclusive_activity(true)
+        {
             self.history(HistoryAction::Undo);
         }
         let can_redo = ready && self.photo().is_some_and(|p| p.history.can_redo());
-        if history_menu_row(ui, can_redo, "重做", Some("Ctrl + Shift + Z")) {
+        if history_menu_row(ui, can_redo, "重做", Some("Ctrl + Shift + Z"))
+            && self.finish_exclusive_activity(true)
+        {
             self.history(HistoryAction::Redo);
         }
         ui.separator();
-        if history_menu_row(ui, true, "历史记录", None) && self.finish_exclusive_activity(true) {
+        if history_menu_row(ui, self.photo().is_some(), "历史记录", None)
+            && self.finish_exclusive_activity(true)
+        {
             self.workspace.inspector = crate::app::workspace::InspectorTab::History;
             self.workspace.folded = false;
             self.workspace.gallery = false;
         }
-        if history_menu_row(ui, ready, "重置全局调整", None) {
+        if history_menu_row(ui, ready, "重置全局调整", None) && self.finish_exclusive_activity(true)
+        {
             self.reset_global();
         }
     }
@@ -198,16 +212,9 @@ fn history_menu_row(ui: &mut Ui, enabled: bool, label: &str, shortcut: Option<&s
             .rect_filled(rect, 4., ui.visuals().widgets.hovered.weak_bg_fill);
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
     }
-    let text_color = if enabled {
-        ui.visuals().text_color()
-    } else {
-        crate::style::MUTED.gamma_multiply(0.55)
-    };
-    let shortcut_color = if enabled {
-        crate::style::MUTED
-    } else {
-        crate::style::MUTED.gamma_multiply(0.45)
-    };
+    let p = Palette::get(ui.ctx());
+    let text_color = if enabled { p.text } else { p.muted };
+    let shortcut_color = if enabled { p.subtle } else { p.muted };
     ui.painter().text(
         rect.left_center() + vec2(8., 0.),
         egui::Align2::LEFT_CENTER,

@@ -23,6 +23,8 @@ pub(in crate::retouch) fn sparse_deltas(
     };
     let stage_id = StageId::from_index(stage).context("invalid retouch stage id")?;
     let (edge, normalize_multi_roi) = match stage_id.spec().exec {
+        ExecKind::RoiPatch { .. } if stage_id.spec().square_edge().is_none() =>
+            anyhow::bail!("Aligned142 requires native Textured composition"),
         ExecKind::RoiPatch {
             edge,
             normalize_multi_roi,

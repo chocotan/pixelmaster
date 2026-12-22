@@ -2,8 +2,12 @@ mod dialog;
 mod options;
 mod queue;
 
-use crate::{library::widgets::Palette, render};
-use options::{Preferences, Scope};
+use crate::{
+    filmstrip::{BatchScope, BatchView, Filmstrip},
+    library::{widgets::Palette, Document},
+    render,
+};
+use options::Preferences;
 use pm_engine::project::Project;
 use queue::{Batch, Event, Run};
 use std::{
@@ -14,15 +18,15 @@ use std::{
 #[derive(Default)]
 pub struct Export {
     pub open: bool,
-    /// 由工作区在打开弹窗时同步，索引相对于 Project::photos。
-    selected: Vec<usize>,
     pub message: String,
     prefs: Preferences,
     prefs_error: Option<String>,
-    scope: Scope,
+    scope: BatchScope,
+    include_hidden: bool,
     run: Option<Run>,
     submitted: Option<Instant>,
     visible: bool,
+    output_dirs: std::collections::BTreeSet<std::path::PathBuf>,
 }
 
 impl Export {
@@ -68,6 +72,13 @@ impl Export {
                     run.finished += 1;
                     match result {
                         Ok(path) => {
+                            // Keep the last successful queue available until a new one writes a file.
+                            if run.finished - run.failed == 1 {
+                                self.output_dirs.clear();
+                            }
+                            if let Some(directory) = path.parent() {
+                                self.output_dirs.insert(directory.to_owned());
+                            }
                             self.message = format!(
                                 "已导出 {}/{}   {}",
                                 run.finished - run.failed,
@@ -85,6 +96,12 @@ impl Export {
                         if run.failed > 0 {
                             self.message = run.summary();
                             self.open = true;
+                        } else {
+                            self.message = format!(
+                                "导出完成 · {} 张，写入 {} 个目录",
+                                run.finished,
+                                self.output_dirs.len()
+                            );
                         }
                         break;
                     }
@@ -97,31 +114,20 @@ impl Export {
     pub fn show(
         &mut self,
         ctx: &egui::Context,
-        project: &Project,
+        strip: &mut Filmstrip,
+        document: &Document,
         index: usize,
-        selected: &[usize],
         enabled: bool,
     ) {
+        let project = &document.project;
         if !self.open || index >= project.photos.len() {
             self.open = false;
             self.visible = false;
             return;
         }
         if !self.visible {
-            self.selected.clear();
-            self.selected.extend(
-                selected
-                    .iter()
-                    .copied()
-                    .filter(|i| *i < project.photos.len()),
-            );
-            self.selected.sort_unstable();
-            self.selected.dedup();
-        }
-        if self.scope == Scope::Selected && self.selected.is_empty()
-            || self.scope == Scope::All && project.photos.len() < 2
-        {
-            self.scope = Scope::Current;
+            self.scope = BatchScope::Current;
+            self.include_hidden = false;
         }
         if let Some(time) = self.submitted {
             let delay = Duration::from_millis(600).saturating_sub(time.elapsed());
@@ -132,9 +138,10 @@ impl Export {
             }
         }
         let p = Palette::get(ctx);
-        let modal = p
-            .modal(egui::Id::new("batch-export"))
-            .show(ctx, |ui| self.dialog(ui, p, project, index, enabled));
+        let batch = strip.batch(document, index);
+        let modal = p.modal(egui::Id::new("batch-export")).show(ctx, |ui| {
+            self.dialog(ui, p, project, index, enabled, &batch)
+        });
         self.open = !modal.inner && !modal.should_close();
         self.visible = self.open;
         if !self.open {
@@ -153,31 +160,61 @@ impl Export {
         }
     }
 
-    fn selection<'a>(
-        &'a self,
-        project: &'a Project,
-        index: usize,
-    ) -> impl Iterator<Item = &'a pm_engine::project::PhotoEntry> + 'a {
-        let count = self.scope.count(self.selected.len(), project.photos.len());
-        (0..count).map(move |i| {
-            &project.photos[match self.scope {
-                Scope::Current => index,
-                Scope::All => i,
-                Scope::Selected => self.selected[i],
-            }]
-        })
+    pub fn output_button(&mut self, ui: &mut egui::Ui) {
+        let Some(first) = self.output_dirs.first() else {
+            return;
+        };
+        let mut chosen = None;
+        if self.output_dirs.len() == 1 {
+            if ui
+                .button("打开输出目录")
+                .on_hover_text(first.display().to_string())
+                .clicked()
+            {
+                chosen = Some(first);
+            }
+        } else {
+            ui.menu_button(
+                format!("打开输出目录 ({})", self.output_dirs.len()),
+                |ui| {
+                    ui.set_max_width(380.);
+                    egui::ScrollArea::vertical()
+                        .max_height(180.)
+                        .show(ui, |ui| {
+                            for path in &self.output_dirs {
+                                let label = path.display().to_string();
+                                if ui
+                                    .add(egui::Button::new(&label).truncate())
+                                    .on_hover_text(&label)
+                                    .clicked()
+                                {
+                                    chosen = Some(path);
+                                    ui.close_menu();
+                                }
+                            }
+                        });
+                },
+            );
+        }
+        if let Some(path) = chosen {
+            if let Err(error) = dialog::open_folder(path) {
+                self.message = format!("无法打开输出目录 · {error}");
+            }
+        }
     }
 
     fn start(
         &mut self,
         ctx: &egui::Context,
         project: &Project,
-        index: usize,
+        selection: &BatchView<'_>,
     ) -> anyhow::Result<()> {
         let mut catalog = None;
-        let items: Vec<_> = self
-            .selection(project, index)
-            .map(|photo| {
+        let items: Vec<_> = selection
+            .targets(self.scope, self.include_hidden)
+            .into_iter()
+            .map(|i| {
+                let photo = &project.photos[i];
                 (
                     render::snapshot(photo, true),
                     queue::Inputs::capture(photo, &mut catalog),

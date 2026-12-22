@@ -15,7 +15,7 @@ use super::registry::{
     has_active_earlier_dep, is_makeup_protected_stage, SkinMaskSlot, StageId, COUNT, EXEC_ORDER,
     MAKEUP_PROTECT_ANCHOR,
 };
-use super::stages::{apply_single_stage_mem, compose_sized_with_view};
+use super::stages::{apply_single_stage_mem_at, compose_sized_with_view};
 use super::{next_gpu_tag, Cache, View, DELTA_MEMORY_BYTES, L2_COMPOSED_CACHE_MAX_BYTES};
 
 pub(crate) struct SparseDeltaPatch {
@@ -37,6 +37,11 @@ pub(in crate::retouch) struct Gpu512Batch {
 
 pub(super) enum StageData {
     Full(Pixels),
+    Textured(features::Textured),
+    Hyq(features::Hyq),
+    Qyd(features::Qyd),
+    HairSmooth(features::HairSmooth),
+    Jawline(features::Jawline),
     Sparse(Vec<SparseDeltaPatch>),
     Gpu512(Gpu512Batch),
 }
@@ -148,6 +153,11 @@ fn stage_resident_bytes(st: &Stage) -> u64 {
     let coverage = st.flyaway_coverage.as_ref().map_or(0, |v| v.len() as u64);
     coverage + match &st.data {
         StageData::Full(px) => pixels_resident_bytes(px),
+        StageData::Textured(data) => data.bytes(),
+        StageData::Hyq(data) => data.bytes(),
+        StageData::Qyd(data) => data.bytes(),
+        StageData::HairSmooth(data) => data.bytes(),
+        StageData::Jawline(data) => data.bytes(),
         StageData::Sparse(patches) => patches
             .iter()
             .map(|p| {
@@ -254,9 +264,10 @@ pub(super) fn ensure_composed_l2(
                 } else {
                     None
                 };
-                apply_single_stage_mem(
+                apply_single_stage_mem_at(
                     &mut rgb,
                     cw,
+                    cache.origin,
                     stage_idx,
                     &mut cache.stages[stage_idx],
                     &mut cache.skin_masks,
@@ -264,6 +275,7 @@ pub(super) fn ensure_composed_l2(
                     sub,
                     view,
                     strict_upstream,
+                    &crate::CancellationToken::default(),
                 )?;
                 if is_makeup_protected_stage(stage_idx) {
                     face_skin_modified = true;
@@ -314,6 +326,7 @@ pub(super) fn ensure_composed_l2(
         compose_sized_with_view(
             &cache.base.rgba,
             cache.base.width as usize,
+            cache.origin,
             &mut cache.stages,
             &mut cache.skin_masks,
             cache.features.as_ref(),

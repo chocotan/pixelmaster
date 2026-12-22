@@ -4,12 +4,61 @@ use super::tensor::{
 use super::{
     apply_preserved_endpoint_transition, preserve_keep_edit, validate_degree, PreparedEndpoint,
     PreparedMultiHead6Ch, RetouchEndpointModel, RetouchExecutionProvider, RetouchPreset, SourceMask,
-    SourceRgb, WarmedShapeKey,
+    SessionContract, SourceRgb, WarmedShapeKey,
 };
 use anyhow::{ensure, Context, Result};
 use ndarray::Array4;
 
 impl RetouchEndpointModel {
+    /// Run the static Textured ABI on a 288x384 aligned RGB byte-domain crop.
+    /// The model receives black 16-column side pads and a zero fourth plane.
+    pub fn prepare_textured_aligned(&mut self, aligned_rgb_u8: &[u8]) -> Result<PreparedTextured> {
+        ensure!(self.preset == RetouchPreset::Textured, "aligned Textured inference requires the Textured preset");
+        ensure!(aligned_rgb_u8.len() == 288 * 384 * 3, "aligned Textured crop must be 288x384 RGB");
+        let (h, w) = self.canonical_prewarm_shape();
+        let mut tensor = Array4::<f32>::zeros((1, 4, h, w));
+        let planes = tensor.as_slice_mut().context("non-contiguous Textured input")?;
+        planes[..3 * h * w].fill(-1.0);
+        for (i, rgb) in aligned_rgb_u8.chunks_exact(3).enumerate() {
+            let dst = i / 288 * w + i % 288 + 16;
+            for c in 0..3 {
+                planes[c * h * w + dst] = (rgb[c] as f32 - 127.5) * (2.0 / 255.0);
+            }
+        }
+        ensure!(planes[3 * h * w..].iter().all(|x| x.to_bits() == 0), "invalid Textured plane 4");
+        let input_name = self.runtime_input_name();
+        let unpacked = self.run_with_oom_fallback(
+            SessionContract::TexturedAligned142,
+            input_name,
+            tensor,
+            "aligned Textured inference",
+            |outputs| {
+                ensure!(outputs.len() == 1, "Textured model must return one output");
+                let output = outputs.get("2294125226").context("Textured output name mismatch")?;
+                let (shape, data) = output.try_extract_tensor::<f32>()
+                    .map_err(|e| anyhow::anyhow!("Textured output tensor: {e:?}"))?;
+                let dimensions: Vec<i64> = shape.iter().copied().collect();
+                ensure!(dimensions == [1, 4, 384, 320] && data.len() == 491_520, "unexpected Textured output {dimensions:?}");
+                ensure!(data.iter().all(|v| (-1.0..=1.0).contains(v)), "Textured output is outside Tanh range");
+                let plane = 384 * 320;
+                let mut proposal_rgb = vec![0.0f32; 288 * 384 * 3];
+                let mut mask = vec![0.0f32; 288 * 384];
+                for y in 0..384 {
+                    for x in 0..288 {
+                        let src = y * 320 + x + 16;
+                        let dst = (y * 288 + x) * 3;
+                        proposal_rgb[dst] = (data[src] + 1.0) * 127.5;
+                        proposal_rgb[dst + 1] = (data[plane + src] + 1.0) * 127.5;
+                        proposal_rgb[dst + 2] = (data[2 * plane + src] + 1.0) * 127.5;
+                        mask[y * 288 + x] = (data[3 * plane + src] + 1.0) * 127.5 / 255.0;
+                    }
+                }
+                Ok(PreparedTextured { proposal_rgb, mask })
+            },
+        )?;
+        Ok(unpacked)
+    }
+
     /// Unmasked RGB3 inference; four-channel presets require prepare_masked.
     /// Raw HXS calls preserve legacy RGB3 semantics and do not certify eye protection.
     pub fn prepare(&mut self, source: &SourceRgb) -> Result<PreparedEndpoint> {
@@ -124,6 +173,7 @@ impl RetouchEndpointModel {
         };
         let preset = self.preset;
         let unpacked_batch = self.run_with_oom_fallback(
+            SessionContract::Endpoint,
             input_name,
             tensor,
             "research batched retouch inference",
@@ -180,8 +230,9 @@ impl RetouchEndpointModel {
         }
     }
 
-    fn run_with_oom_fallback<R>(
+    pub(super) fn run_with_oom_fallback<R>(
         &mut self,
+        contract: SessionContract,
         input_name: &'static str,
         tensor: Array4<f32>,
         err_prefix: &str,
@@ -191,19 +242,22 @@ impl RetouchEndpointModel {
         let preset = self.preset;
         // A cached portrait can make this the first ORT call in the process.
         // Load the configured runtime before Value::from_array invokes ort::api().
-        self.session()?;
+        self.session_for(contract)?;
         let value = ort::value::Value::from_array(tensor)
             .map_err(|e| anyhow::anyhow!("retouch tensor: {e:?}"))?;
         let is_cuda = self.execution_provider == Some(RetouchExecutionProvider::Cuda);
         let ep_label = self.execution_provider.map(|ep| ep.label());
         let run_started = std::time::Instant::now();
         let result = {
-            let session = self.session()?;
+            let session = self.session_for(contract)?;
             let shrink_dev = crate::session::session_cuda_shrink_device(session);
             let run = crate::inference_cancellation::InferenceRun::new_with_cuda(shrink_dev)
                 .map_err(|e| anyhow::anyhow!("retouch run options: {e:?}"))?;
+            let timer = crate::portrait_trace::timer();
             let res = session.run_with_options(ort::inputs![input_name => value.view()], &run.options);
+            let run_ms = crate::portrait_trace::ms(timer);
             crate::portrait_trace::event("retouch_ort_run", || serde_json::json!({
+                "input": input_name, "run_ms": run_ms,
                 "preset": preset.key(), "ok": res.is_ok(), "provider": ep_label,
                 "shape": [batch, channels, h, w],
             }));
@@ -258,6 +312,7 @@ impl RetouchEndpointModel {
         let preset = self.preset;
         let (input_name, output_name) = if channels == 4 { ("rgb_mask", "rgb") } else { ("input", "output") };
         let unpacked = self.run_with_oom_fallback(
+            SessionContract::Endpoint,
             input_name,
             tensor,
             "research retouch inference",
@@ -312,6 +367,7 @@ impl RetouchEndpointModel {
         let sw = source.width;
         let sh = source.height;
         let (repair_rgb, tri_masks) = self.run_with_oom_fallback(
+            SessionContract::Endpoint,
             "rgb_mask",
             tensor,
             "multihead blemish inference",
@@ -374,6 +430,12 @@ impl RetouchEndpointModel {
             tri_masks,
         })
     }
+}
+
+/// Aligned Textured output in the 288x384 canonical face canvas.
+pub struct PreparedTextured {
+    pub proposal_rgb: Vec<f32>,
+    pub mask: Vec<f32>,
 }
 
 pub(super) fn is_cuda_oom_message(msg: &str) -> bool {

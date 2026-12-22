@@ -56,7 +56,7 @@ pub(in crate::retouch) fn high_res_stage_detail<'a>(
     let batch = match &stage.data {
         StageData::Gpu512(batch) => batch,
         StageData::Sparse(_) => stage.hd_batch.as_ref()?,
-        StageData::Full(_) => return None,
+        StageData::Full(_) | StageData::Textured(_) | StageData::Hyq(_) | StageData::Qyd(_) | StageData::HairSmooth(_) | StageData::Jawline(_) => return None,
     };
     let has_relevant = batch.deltas.iter().zip(&batch.full_roi_rects).any(|(d, r)| {
         let rw = r[2].saturating_sub(r[0]);

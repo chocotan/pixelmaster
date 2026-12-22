@@ -101,6 +101,12 @@ fn append_hlf_roi(
     // 3) Chroma-safe Joint-RGB L-inf surface filter on local ROI processing extent.
     let small = if r.processing == roi_size { low } else { resize(plan, low, r.processing, u) };
     u.size = [r.processing[0], r.processing[1], r.processing[0], r.processing[1]];
+    // Small per-owner crops otherwise resolve to a one-pixel surface below byte precision.
+    if region.kind == HlfRegionKind::Body && dec_r <= 2 {
+        let low = u.controls[2];
+        u.region[2] = u.region[2].max((2. + 4. * low).round() as u32);
+        u.region[3] = u.region[3].max((10. + 5. * low).round() as u32);
+    }
     let surface = plan.image("HLF face ROI joint-RGB surface low", wgpu::TextureFormat::Rgba8Uint, r.processing);
     stage(
         plan,

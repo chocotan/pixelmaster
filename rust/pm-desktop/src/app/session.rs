@@ -350,9 +350,27 @@ impl Desktop {
     }
 
     pub(super) fn history(&mut self, action: HistoryAction) {
-        if self.editor.is_modal_busy() || self.editor.activity.is_composing() {
+        if self.editor.is_modal_busy()
+            || self.editor.tools.stroke_active()
+            || self.editor.ai_remove.gesture_active()
+            || self.editor.masks.dragging()
+        {
             return;
         }
+        if matches!(action, HistoryAction::Jump(_) | HistoryAction::Clear)
+            && !self.finish_exclusive_activity(true)
+        {
+            return;
+        }
+        if self.editor.activity.is_composing() {
+            self.crop_history(action);
+            return;
+        }
+        if self.editor.activity.is_ai_removing() && self.editor.ai_remove.has_selection() {
+            self.finish_exclusive_activity(true);
+            return;
+        }
+        self.dismiss_tool_exit();
         self.commit(None);
         let Some(photo) = self
             .doc
@@ -371,10 +389,7 @@ impl Desktop {
                 self.editor.canvas.fit();
             }
             if self.editor.activity.is_ai_removing() {
-                self.editor.ai_remove.points.clear();
-                self.editor.ai_remove.box_norm = None;
-                self.editor.ai_remove.has_mask = false;
-                self.editor.ai_remove.overlay = None;
+                self.editor.ai_remove.clear_selection();
                 self.worker.reset_ai_remove_photo();
             }
             self.editor.committed = Some(snapshot);

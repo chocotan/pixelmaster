@@ -1,181 +1,119 @@
 use super::*;
 use crate::{
-    layout,
+    icons,
+    layout::{INSET, INSPECTOR_CONTENT, TOOLBAR},
     library::widgets::Palette,
-    widgets::{at, button, card, line, Look},
+    widgets::{at, button, line, Look},
 };
-use egui::{vec2, Align2, FontId, Rect, Ui};
+use egui::{vec2, Align2, FontId, Ui};
 
 impl Desktop {
-    pub(super) fn manual_panel(&mut self, ctx: &egui::Context, tool: Tool) {
-        let p = Palette::get(ctx);
-        let mut action = None;
-        let mut switch = None;
-        let mut close = None;
+    pub(super) fn manual_panel(&mut self, ui: &mut Ui, tool: Tool) {
+        let p = Palette::get(ui.ctx());
+        let r = ui.max_rect();
         let e = &mut self.editor;
-        let photo = &self.doc.as_ref().unwrap().project.photos[e.index];
-        e.tools.can_undo = photo.history.can_undo();
-        e.tools.can_redo = photo.history.can_redo();
-        let repair = tool != Tool::Liquify;
-        let modal = self.leave.is_some()
-            || self.export.open
-            || self.workspace.sync
-            || self.workspace.remove.is_some()
-            || self.workspace.preset_name.is_some();
-        egui::SidePanel::left("properties")
-            .frame(egui::Frame::NONE.fill(p.panel))
-            .exact_width(layout::PROPERTIES)
-            .resizable(false)
-            .show(ctx, |ui| {
-                if e.info.is_none() || modal {
-                    ui.disable();
-                }
-                if !e.tool_pending {
-                    close = e.tools.shortcuts(ui, tool);
-                }
-                let r = ui.max_rect();
-                line(ui, r.right_top(), r.right_bottom());
-                switch = tool_switch(ui, at(r, 8., 8., r.width() - 17., 40.), Some(tool));
-                for dy in [56., 94., r.height() - layout::PANEL_FOOTER] {
-                    line(ui, r.min + vec2(0., dy), r.min + vec2(r.width() - 1., dy));
-                }
-                let mut title = match tool {
-                    Tool::Liquify => "液化属性",
-                    Tool::Stamp => "仿制图章",
-                    Tool::Repair => "修复",
-                }
-                .to_owned();
-                if repair && e.tools.repair_count > 0 {
-                    title.push_str(&format!(" ({})", e.tools.repair_count));
-                }
-                if e.canvas.split {
-                    title.push_str(" · 分屏对比中");
-                }
-                ui.painter().text(
-                    r.min + vec2(12., 75.),
-                    Align2::LEFT_CENTER,
-                    title,
-                    FontId::proportional(12.),
-                    p.text,
-                );
-                if button(
-                    ui,
-                    at(r, 214., 62., 26., 26.),
-                    "x",
-                    "",
-                    "应用当前修改并关闭",
-                    Look::Flat,
-                )
-                .clicked()
-                {
-                    close = Some(true);
-                }
-                let footer = r.height() - layout::PANEL_FOOTER;
-                let scroll_bottom = if repair { footer - 47. } else { footer };
-                let work = at(r, 12., 95., r.width() - 13., (scroll_bottom - 95.).max(1.));
-                let mut panel = ui.new_child(egui::UiBuilder::new().max_rect(work));
-                panel.set_clip_rect(work);
-                egui::ScrollArea::vertical()
-                    .id_salt(tool)
-                    .auto_shrink([false, false])
-                    .show(&mut panel, |ui| {
-                        ui.set_width(layout::PROPERTY_CONTENT);
-                        ui.add_space(11.);
-                        action = e.tools.panel(ui, tool);
-                        ui.add_space(10.);
-                    });
-                if repair {
-                    line(
-                        ui,
-                        r.min + vec2(0., scroll_bottom),
-                        r.min + vec2(r.width() - 1., scroll_bottom),
-                    );
-                    let row = at(r, 10., scroll_bottom + 10., r.width() - 21., 27.);
-                    let mut history = ui.new_child(egui::UiBuilder::new().max_rect(row));
-                    if e.tools
-                        .history_row(&mut history, tool, e.tools.repair_count > 0)
-                    {
-                        action = Some(tools::Action::ClearRepair);
-                    }
-                }
-                if button(
-                    ui,
-                    at(r, 10., r.height() - 36., 112., 28.),
-                    "",
-                    "取消",
-                    if repair {
-                        "取消本次工具编辑"
-                    } else {
-                        "取消本次液化 (Esc)"
-                    },
-                    Look::Box,
-                )
-                .clicked()
-                {
-                    close = Some(false);
-                }
-                if button(
-                    ui,
-                    at(r, 129., r.height() - 36., 112., 28.),
-                    "",
-                    "确认",
-                    if repair {
-                        "应用本次工具编辑"
-                    } else {
-                        "应用本次液化 (Enter)"
-                    },
-                    Look::Primary,
-                )
-                .clicked()
-                {
-                    close = Some(true);
-                }
-            });
-        if let Some(request) = e.tools.history_request.take() {
-            self.history(request);
-        }
-        if let Some(action) = action {
-            self.tool(action);
-        }
-        if let Some(next) = switch {
-            self.activate_tool(next);
-        }
-        if let Some(accept) = close {
-            self.close_tool(accept);
-        }
-    }
-}
-
-pub(super) fn tool_switch(ui: &mut Ui, r: Rect, selected: Option<Tool>) -> Option<Tool> {
-    let p = Palette::get(ui.ctx());
-    if selected.is_some() {
-        ui.painter().rect_filled(r, 8, p.inset);
-    } else {
-        card(ui, r, p.panel, 8);
-    }
-    let w = (r.width() - 8.) / Tool::ALL.len() as f32;
-    for (i, tool) in Tool::ALL.into_iter().enumerate() {
-        let name = tool.label();
-        if button(
-            ui,
-            at(r, 4. + i as f32 * w, (r.height() - 32.) / 2., w - 2., 32.),
+        let title = match tool {
+            Tool::Liquify => "液化属性",
+            Tool::Stamp => "仿制图章",
+            Tool::Repair => "修复",
+        };
+        let head = at(r, INSET, 0., INSPECTOR_CONTENT, TOOLBAR);
+        icons::paint(
+            ui.painter(),
+            at(head, 0., 15., 18., 18.),
             tool.icon(),
-            name,
-            match tool {
-                Tool::Liquify => "手动液化 · [ / ] 调大小，Shift+[ / ] 调压力，Alt 反向",
-                Tool::Stamp => "仿制图章 · Alt 点击取样，[ / ] 调大小，空格平移",
-                Tool::Repair => "污点修复 / 修补画笔 · [ / ] 调大小，空格平移",
-            },
-            if selected == Some(tool) {
-                Look::Primary
+            p.accent,
+        );
+        ui.painter().text(
+            head.left_center() + vec2(30., 0.),
+            Align2::LEFT_CENTER,
+            title,
+            FontId::proportional(16.),
+            p.text,
+        );
+        let status = if e.failed.is_some() {
+            "预览失败"
+        } else if e.tool_pending_visual() {
+            "处理中…"
+        } else if e.canvas.split {
+            "分屏对比中"
+        } else if tool == Tool::Stamp {
+            e.tools.stamp_status()
+        } else {
+            ""
+        };
+        if !status.is_empty() {
+            let label = ui.painter().text(
+                head.right_center() - vec2(36., 0.),
+                Align2::RIGHT_CENTER,
+                status,
+                FontId::proportional(13.),
+                p.secondary,
+            );
+            ui.painter().circle_filled(
+                label.left_center() - vec2(10., 0.),
+                3.,
+                if e.failed.is_some() {
+                    p.danger
+                } else {
+                    p.accent
+                },
+            );
+        }
+        let close = button(
+            ui,
+            at(head, head.width() - 26., 10., 28., 28.),
+            "x",
+            "",
+            "关闭工具，有改动时选择应用或放弃",
+            if e.tool_pending {
+                Look::Off
             } else {
                 Look::Flat
             },
         )
-        .clicked()
-        {
-            return Some(tool);
+        .clicked();
+        let footer = r.height() - Self::TOOL_FOOTER;
+        for y in [TOOLBAR, footer] {
+            line(ui, r.min + vec2(0., y), r.min + vec2(r.width(), y));
+        }
+        let work = at(
+            r,
+            INSET,
+            TOOLBAR + 1.,
+            r.width() - INSET - 1.,
+            (footer - TOOLBAR - 2.).max(1.),
+        );
+        let mut panel = ui.new_child(egui::UiBuilder::new().max_rect(work));
+        panel.set_clip_rect(work);
+        let action = egui::ScrollArea::vertical()
+            .id_salt(tool)
+            .auto_shrink([false, false])
+            .show(&mut panel, |ui| {
+                ui.set_width(INSPECTOR_CONTENT);
+                ui.spacing_mut().item_spacing = egui::Vec2::ZERO;
+                ui.add_space(20.);
+                let action = e.tools.panel(ui, tool);
+                if matches!(tool, Tool::Stamp | Tool::Repair) {
+                    ui.add_space(12.);
+                    ui.label(
+                        egui::RichText::new(format!("修复记录共 {} 笔", e.tools.repair_count))
+                            .size(13.)
+                            .color(p.secondary),
+                    );
+                }
+                ui.add_space(16.);
+                action
+            })
+            .inner;
+        if let Some(action) = action {
+            self.tool(action);
+        }
+        if close {
+            self.request_tool_exit();
+        }
+        if self.editor.activity.manual().is_some() {
+            self.tool_footer(ui);
         }
     }
-    None
 }

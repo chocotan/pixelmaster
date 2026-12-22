@@ -1,5 +1,9 @@
 use super::{Desktop, PhotoEntry};
-use crate::library::widgets::Palette;
+use crate::{
+    layout::{INSET, INSPECTOR_CONTENT, PANEL_FOOTER},
+    library::widgets::Palette,
+    widgets::{at, button, line, Look},
+};
 use anyhow::{ensure, Result};
 use pm_engine::presets::{self, EditPreset};
 use std::{
@@ -46,12 +50,76 @@ impl Desktop {
         }
         match write_preset(photo, name.trim()) {
             Ok(()) => {
-                self.notice = "预设已保存".into();
+                self.notify("预设已保存");
                 if self.workspace.presets.is_some() {
                     self.reload_presets();
                 }
             }
             Err(err) => self.error = Some(format!("保存预设失败 · {err:#}")),
+        }
+    }
+
+    pub(super) fn preset_panel(&mut self, ui: &mut egui::Ui, p: Palette) {
+        let r = ui.max_rect();
+        let bottom = r.height() - PANEL_FOOTER;
+        line(
+            ui,
+            r.min + egui::vec2(0., bottom),
+            r.min + egui::vec2(r.width(), bottom),
+        );
+        if button(
+            ui,
+            at(r, r.width() - INSET - 64., 14., 64., 30.),
+            "refresh-cw",
+            "刷新",
+            "重新读取预设目录",
+            Look::Flat,
+        )
+        .clicked()
+        {
+            self.reload_presets();
+        }
+        let mut area = ui.new_child(egui::UiBuilder::new().max_rect(at(
+            r,
+            INSET,
+            54.,
+            INSPECTOR_CONTENT,
+            (bottom - 55.).max(1.),
+        )));
+        area.set_clip_rect(area.max_rect());
+        let Some(list) = &self.workspace.presets else {
+            area.weak("预设未载入，请点击刷新。");
+            return;
+        };
+        if list.is_empty() {
+            area.weak("暂无预设，可保存当前全局调整。");
+            return;
+        }
+        let mut apply = None;
+        egui::ScrollArea::vertical()
+            .id_salt("presets")
+            .show(&mut area, |ui| {
+                for (path, preset) in list {
+                    ui.push_id(path, |ui| {
+                        ui.horizontal(|ui| {
+                            let width = ui.available_width() - ui.spacing().item_spacing.x - 32.;
+                            let row = ui.add_sized(
+                                [width, 32.],
+                                egui::Button::new(&preset.name).truncate(),
+                            );
+                            if row.on_hover_text(&preset.name).clicked() {
+                                apply = Some(preset.clone());
+                            }
+                            let (_, rect) = ui.allocate_space(egui::Vec2::splat(32.));
+                            if p.icon_button(ui, rect, "trash-2", "删除预设").clicked() {
+                                self.workspace.delete_preset = Some(path.clone());
+                            }
+                        });
+                    });
+                }
+            });
+        if let Some(preset) = apply {
+            self.apply_preset(&preset, false);
         }
     }
 
@@ -63,53 +131,10 @@ impl Desktop {
             self.workspace.delete_preset = None;
             return;
         };
-        let p = Palette::get(ctx);
-        let mut apply = None;
-        let mut open = true;
-        egui::Window::new("预设")
-            .open(&mut open)
-            .resizable(false)
-            .show(ctx, |ui| {
-                ui.set_width(220.);
-                if list.is_empty() {
-                    ui.weak("暂无预设");
-                }
-                let scroll = egui::ScrollArea::vertical().max_height(224.);
-                scroll.show(ui, |ui| {
-                    for (path, preset) in list {
-                        ui.push_id(path, |ui| {
-                            ui.horizontal(|ui| {
-                                let width =
-                                    ui.available_width() - ui.spacing().item_spacing.x - 24.;
-                                let button = egui::Button::new(&preset.name).truncate();
-                                let row = ui.add_sized([width, 24.], button);
-                                if row.on_hover_text(&preset.name).clicked() {
-                                    apply = Some(preset.clone());
-                                }
-                                let (_, rect) = ui.allocate_space(egui::Vec2::splat(24.));
-                                if p.icon_button(ui, rect, "trash-2", "删除预设").clicked() {
-                                    self.workspace.delete_preset = Some(path.clone());
-                                }
-                            });
-                        });
-                    }
-                });
-                if ui.button("保存预设").clicked() {
-                    self.workspace.preset_name = Some(String::new());
-                }
-            });
-        if !open || apply.is_some() {
-            self.workspace.presets = None;
-            self.workspace.delete_preset = None;
-            if let Some(preset) = apply {
-                self.apply_preset(&preset, false);
-            }
-            return;
-        }
-
         let Some(selected) = &self.workspace.delete_preset else {
             return;
         };
+        let p = Palette::get(ctx);
         let Some((path, preset)) = list.iter().find(|(path, _)| path == selected) else {
             self.workspace.delete_preset = None;
             return;
@@ -134,7 +159,7 @@ impl Desktop {
             self.workspace.delete_preset = None;
             match remove_preset(path, preset) {
                 Ok(()) => {
-                    self.notice = "预设已删除".into();
+                    self.notify("预设已删除");
                     self.reload_presets();
                 }
                 Err(err) => self.error = Some(format!("删除预设失败 · {err:#}")),

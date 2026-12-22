@@ -3,6 +3,7 @@ use super::*;
 
 pub(crate) fn validate_strengths(p: &AdjustParams) -> Result<()> {
     for value in [
+        p.dark_circle,
         p.retouch_textured,
         p.retouch_neutral_gray,
         p.retouch_blemish,

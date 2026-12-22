@@ -1,5 +1,7 @@
 //! Desktop orchestration for `Activity::AiRemove` (lock-free AI Object & Passerby Removal).
 
+mod exit;
+
 use super::*;
 use crate::ai_remove::{PanelEvent, SubmitSpec};
 use pm_sdk::CancellationToken;
@@ -7,7 +9,7 @@ use pm_sdk::CancellationToken;
 impl Desktop {
     pub(super) fn toggle_ai_remove(&mut self) {
         if self.editor.activity.is_ai_removing() {
-            self.finish_ai_remove(true);
+            self.finish_exclusive_activity(true);
             return;
         }
         if self.editor.is_modal_busy()
@@ -25,7 +27,7 @@ impl Desktop {
             return;
         };
         let before = photo.tool_state.clone();
-        self.workspace.folded = false;
+        self.workspace.open_tool_panel();
         let e = &mut self.editor;
         e.picking_color = false;
         e.color_sample = None;
@@ -37,7 +39,7 @@ impl Desktop {
         self.error = None;
     }
 
-    pub(super) fn finish_ai_remove(&mut self, accept: bool) -> bool {
+    fn finish_ai_remove(&mut self, accept: bool) -> bool {
         if !self.editor.activity.is_ai_removing() {
             return true;
         }
@@ -49,12 +51,11 @@ impl Desktop {
         let Activity::AiRemove { before } = std::mem::take(&mut self.editor.activity) else {
             return true;
         };
-        self.editor.ai_remove.overlay = None;
-        self.editor.ai_remove.points.clear();
-        self.editor.ai_remove.box_norm = None;
-        self.editor.ai_remove.has_mask = false;
+        self.workspace.folded = self.workspace.folded_before_tool;
+        self.editor.ai_remove.clear_selection();
         self.editor.ai_remove.erase_back = false;
-        self.editor.ai_remove.passerby_edit_mask = false;
+        self.editor.canvas.original = false;
+        self.editor.canvas.split = false;
         self.worker.reset_ai_remove_photo();
         self.worker.unload_ai_remove_models();
 
@@ -76,25 +77,20 @@ impl Desktop {
         true
     }
 
-    /// Close any exclusive modal activity (`Compose`, `Manual`, `AiRemove`) cleanly.
-    pub(super) fn finish_exclusive_activity(&mut self, accept: bool) -> bool {
-        match &self.editor.activity {
-            Activity::Adjust => true,
-            Activity::Compose(_) => self.finish_crop(accept),
-            Activity::Manual { .. } => {
-                if self.editor.tool_pending {
-                    false
-                } else {
-                    self.close_tool(accept);
-                    true
-                }
+    pub(super) fn poll_ai_remove(&mut self, ctx: &egui::Context) {
+        if !self.editor.activity.is_ai_removing() {
+            return;
+        }
+        self.editor.ai_remove.poll_availability();
+        // Restoring the photo changes the SDK repair revision, even with the inspector hidden.
+        if !self.editor.restore_tools && self.editor.info.is_some() && !self.editor.tool_pending {
+            if let Some(spec) = self.editor.ai_remove.next_mask_edit() {
+                self.submit_ai_remove(ctx, spec);
             }
-            Activity::AiRemove { .. } => self.finish_ai_remove(accept),
         }
     }
 
-    pub(super) fn ai_remove_panel(&mut self, ctx: &egui::Context) {
-        self.editor.ai_remove.poll_availability();
+    pub(super) fn ai_remove_panel(&mut self, ui: &mut egui::Ui) {
         let analysis_ready = self.editor.analysis_rev > 0
             || self
                 .editor
@@ -103,45 +99,25 @@ impl Desktop {
                 .is_some_and(|i| i.ai_analysis.is_some());
         self.editor.ai_remove.analysis_ready = analysis_ready;
         self.editor.ai_remove.analysis_pending = self.editor.tools.local_masks_pending;
-        let (can_undo, can_redo) = self
-            .photo()
-            .map(|p| (p.history.can_undo(), p.history.can_redo()))
-            .unwrap_or((false, false));
-        self.editor.ai_remove.can_undo = can_undo;
-        self.editor.ai_remove.can_redo = can_redo;
-        let modal = self.leave.is_some()
-            || self.export.open
-            || self.workspace.sync
-            || self.workspace.remove.is_some()
-            || self.workspace.preset_name.is_some();
-
-        let p = crate::library::widgets::Palette::get(ctx);
-        let mut event = None;
-        egui::SidePanel::right("inspector")
-            .frame(egui::Frame::NONE.fill(p.panel))
-            .exact_width(crate::layout::INSPECTOR)
-            .resizable(false)
-            .show(ctx, |ui| {
-                if self.editor.info.is_none() || modal {
-                    ui.disable();
-                }
-                if let Some(sc) = self.editor.ai_remove.shortcuts(ui) {
-                    event = Some(sc);
-                }
-                if let Some(ev) = self.editor.ai_remove.panel(ui) {
-                    event = Some(ev);
-                }
-            });
-        if let Some(ev) = event {
-            self.handle_ai_remove_event(ctx, ev);
+        if let Some(ev) = self.editor.ai_remove.panel(ui, Self::TOOL_FOOTER) {
+            self.handle_ai_remove_event(ui.ctx(), ev);
+        }
+        if self.editor.activity.is_ai_removing() {
+            self.tool_footer(ui);
         }
     }
 
     pub(super) fn handle_ai_remove_event(&mut self, ctx: &egui::Context, event: PanelEvent) {
         match event {
-            PanelEvent::Submit(spec) => self.submit_ai_remove(ctx, spec),
+            PanelEvent::Submit(spec) => {
+                self.dismiss_tool_exit();
+                self.submit_ai_remove(ctx, spec);
+            }
             PanelEvent::CancelTask => {
-                self.editor.ai_remove.cancel_active();
+                if self.editor.ai_remove.cancel_active() {
+                    self.worker.reset_ai_remove_photo();
+                    self.editor.restore_tools = true;
+                }
                 ctx.request_repaint();
             }
             PanelEvent::RecheckModels => {
@@ -158,16 +134,33 @@ impl Desktop {
                     }
                 }
             }
-            PanelEvent::History(action) => self.history(action),
-            PanelEvent::Close(accept) => {
-                self.finish_ai_remove(accept);
+            PanelEvent::Apply => self.apply_tool(ctx),
+            PanelEvent::RequestClose => {
+                self.request_tool_exit();
                 ctx.request_repaint();
+            }
+            PanelEvent::Compare => self.editor.before = true,
+            PanelEvent::Reprocess => {
+                if self.editor.ai_remove.can_reprocess() {
+                    let edits = self.editor.ai_remove.take_last_mask();
+                    let previous = self.editor.edit;
+                    self.history(HistoryAction::Undo);
+                    if previous != self.editor.edit {
+                        self.dismiss_tool_exit();
+                        self.editor.ai_remove.restore_mask(edits);
+                        ctx.request_repaint();
+                    }
+                }
             }
         }
     }
 
     pub(super) fn submit_ai_remove(&mut self, ctx: &egui::Context, spec: SubmitSpec) {
-        if self.editor.info.is_none() || self.editor.tool_pending {
+        if self.editor.info.is_none()
+            || self.editor.tool_pending
+            || self.editor.ai_remove.task_running()
+            || !self.editor.activity.is_ai_removing()
+        {
             return;
         }
         self.commit(None);
@@ -190,7 +183,9 @@ impl Desktop {
                 ctx.request_repaint();
             }
             Err(err) => {
-                self.editor.ai_remove.cancel_active_silent();
+                if self.editor.ai_remove.cancel_active() {
+                    self.worker.reset_ai_remove_photo();
+                }
                 self.error = Some(err.to_string());
             }
         }
@@ -204,6 +199,9 @@ impl Desktop {
     ) {
         let effect = self.editor.ai_remove.apply_delivery(ctx, seq, result);
         if let Some(err) = effect.error {
+            if self.editor.ai_remove.replay_paused() {
+                self.worker.reset_ai_remove_photo();
+            }
             self.error = Some(err);
         }
         if let Some((tool_state, label)) = effect.commit_repair {
@@ -212,13 +210,25 @@ impl Desktop {
                 .as_mut()
                 .and_then(|d| d.project.photos.get_mut(self.editor.index))
             {
-                photo.tool_state = tool_state;
+                // The worker's render snapshot can omit unrelated tools, including manualLiquify.
+                tools::cancel_repair_state(&mut photo.tool_state, tool_state);
                 self.editor.tools.repair_count = self.editor.ai_remove.repair_count;
                 self.editor.restore_tools = false;
                 self.editor.edit += 1;
                 self.editor.gesture = true;
                 self.error = None;
                 self.commit(Some(label));
+                if !self.photo().is_some_and(|photo| {
+                    let history = &photo.history;
+                    history.can_undo()
+                        && history.steps().get(history.cursor()).is_some_and(|step| {
+                            step.label == label
+                                && step.snapshot.tool_state[tools::REPAIR_KEY]
+                                    == photo.tool_state[tools::REPAIR_KEY]
+                        })
+                }) {
+                    self.editor.ai_remove.take_last_mask();
+                }
             }
         }
         if let Some(follow_up) = effect.follow_up {

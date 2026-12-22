@@ -473,6 +473,34 @@ impl SessionCacheHub {
         self.modelset_digest_for_scope(path, scope)
     }
 
+    pub(crate) fn retouch_digests(&self, dir: &Path, preset: pm_ai::retouch_endpoint::RetouchPreset, hash_missing: bool)
+        -> Result<Option<([u8; 32], Option<[u8; 32]>)>> {
+        let read = |path: &Path| if hash_missing { self.model_digests(path).map(Some) }
+            else { Ok(self.model_digests_verified(path)) };
+        if preset == pm_ai::retouch_endpoint::RetouchPreset::Qyd {
+            let primary = pm_ai::model_paths::resolve_retouch_paths(dir, "qyd").model;
+            let auxiliary = pm_ai::model_paths::resolve_retouch_paths(dir, "wocan_seg").model;
+            let Some(a) = read(&primary)? else { return Ok(None); };
+            let Some(b) = read(&auxiliary)? else { return Ok(None); };
+            let Some(t) = read(&primary.with_extension("template.bin"))? else { return Ok(None); };
+            return Ok(Some((a.0, Some(pm_cache::sha256_bytes(&serde_json::to_vec(&(a.1,b,t))?)))));
+        }
+        if preset == pm_ai::retouch_endpoint::RetouchPreset::HairSmooth {
+            let [m0, m1] = pm_ai::model_paths::ModelCatalogSnapshot::capture_runtime()?.hair_smooth_paths(dir)?;
+            return Ok(read(&m0)?.zip(read(&m1)?).map(|(a, b)| (a.0, Some(b.0))));
+        }
+        if preset == pm_ai::retouch_endpoint::RetouchPreset::JawlineEnhance {
+            let roles = pm_ai::model_paths::ModelCatalogSnapshot::capture_runtime()?.jawline_paths(dir)?;
+            let mut identities = Vec::new();
+            for path in roles.iter().chain(std::iter::once(&dir.join("retouch/jawline.template.bin"))) {
+                let Some(identity) = read(path)? else { return Ok(None); };
+                identities.push(identity);
+            }
+            return Ok(Some((pm_cache::sha256_bytes(&serde_json::to_vec(&identities)?), None)));
+        }
+        read(&pm_ai::model_paths::resolve_retouch_paths(dir, preset.key()).model)
+    }
+
     pub(crate) fn active_retouch_model_digests(&self, params: &pm_engine::AdjustParams, dir: Option<&Path>, hash_missing: bool)
         -> Result<Option<std::collections::BTreeMap<&'static str, ([u8; 32], Option<[u8; 32]>)>>> {
         let degrees = crate::retouch::released_degrees(params, dir);
@@ -480,10 +508,7 @@ impl SessionCacheHub {
         for (degree, spec) in degrees.iter().zip(crate::retouch::STAGE_SPECS.iter()) {
             if *degree == 0.0 || models.contains_key(spec.preset.key()) { continue; }
             let Some(dir) = dir else { anyhow::bail!("active retouch model {} requires retouchModelsDir", spec.preset.key()); };
-            let path = pm_ai::model_paths::resolve_retouch_paths(dir, spec.preset.key()).model;
-            let digests = if hash_missing { Some(self.model_digests(&path)
-                .with_context(|| format!("active retouch model {}: {}", spec.preset.key(), path.display()))?) }
-                else { self.model_digests_verified(&path) };
+            let digests = self.retouch_digests(dir, spec.preset, hash_missing)?;
             let Some(digests) = digests else { return Ok(None); };
             models.insert(spec.preset.key(), digests);
         }
@@ -500,6 +525,27 @@ impl SessionCacheHub {
         for (degree, spec) in degrees.iter().zip(crate::retouch::STAGE_SPECS.iter()) {
             if *degree == 0.0 || !seen.insert(spec.preset.key()) { continue; }
             let Some(dir) = dir else { anyhow::bail!("active retouch model {} requires retouchModelsDir", spec.preset.key()); };
+            if spec.preset == pm_ai::retouch_endpoint::RetouchPreset::Qyd {
+                let primary = pm_ai::model_paths::resolve_retouch_paths(dir, "qyd").model;
+                let auxiliary = pm_ai::model_paths::resolve_retouch_paths(dir, "wocan_seg").model;
+                out.push(("qyd", (fast_strong_stamp(&primary)?, None)));
+                out.push(("wocan_seg", (fast_strong_stamp(&auxiliary)?, None)));
+                out.push(("qyd_template", (fast_strong_stamp(&primary.with_extension("template.bin"))?, None)));
+                continue;
+            }
+            if spec.preset == pm_ai::retouch_endpoint::RetouchPreset::HairSmooth {
+                let [m0, m1] = pm_ai::model_paths::ModelCatalogSnapshot::capture_runtime()?.hair_smooth_paths(dir)?;
+                out.push((spec.preset.key(), (fast_strong_stamp(&m0)?, Some(fast_strong_stamp(&m1)?))));
+                continue;
+            }
+            if spec.preset == pm_ai::retouch_endpoint::RetouchPreset::JawlineEnhance {
+                let paths = pm_ai::model_paths::ModelCatalogSnapshot::capture_runtime()?.jawline_paths(dir)?;
+                for (key, path) in ["jawline_front_155", "jawline_side_318", "jawline_side_377"].into_iter().zip(paths) {
+                    out.push((key, (fast_strong_stamp(&path)?, None)));
+                }
+                out.push(("jawline_template", (fast_strong_stamp(&dir.join("retouch/jawline.template.bin"))?, None)));
+                continue;
+            }
             let path = pm_ai::model_paths::resolve_retouch_paths(dir, spec.preset.key()).model;
             let stamp = fast_strong_stamp(&path)
                 .with_context(|| format!("active retouch model {}: {}", spec.preset.key(), path.display()))?;

@@ -98,7 +98,9 @@ pub(super) fn apply_single_full_stage_slice(
     Ok(())
 }
 
-/// Apply ANY single stage (Full Tiled OR Sparse ROI) in-place onto a full-frame `rgb` buffer.
+/// Apply ANY single stage (Full Tiled, Native Byte-Domain, OR Sparse ROI) in-place onto a
+/// full-frame `rgb` buffer at `[0, 0]`.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(super) fn apply_single_stage_mem(
     rgb: &mut [f32],
     width: usize,
@@ -109,6 +111,36 @@ pub(super) fn apply_single_stage_mem(
     sub: SparseSubParams,
     view: View,
     strict_upstream: bool,
+) -> Result<()> {
+    apply_single_stage_mem_at(
+        rgb,
+        width,
+        [0, 0],
+        stage_idx,
+        stage,
+        skin_masks,
+        strengths,
+        sub,
+        view,
+        strict_upstream,
+        &CancellationToken::default(),
+    )
+}
+
+/// Apply ANY single stage (Full Tiled, Native Byte-Domain, OR Sparse ROI) in-place onto `rgb`.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn apply_single_stage_mem_at(
+    rgb: &mut [f32],
+    width: usize,
+    origin: [u32; 2],
+    stage_idx: usize,
+    stage: &mut Option<Stage>,
+    skin_masks: &mut [Option<Pixels>; 2],
+    strengths: &[f32; COUNT],
+    sub: SparseSubParams,
+    view: View,
+    strict_upstream: bool,
+    cancel: &CancellationToken,
 ) -> Result<()> {
     let degree = strengths[stage_idx];
     anyhow::ensure!(
@@ -130,6 +162,66 @@ pub(super) fn apply_single_stage_mem(
     let is_full = matches!(stage.as_ref().map(|s| &s.data), Some(StageData::Full(_)));
     if is_full {
         apply_single_full_stage_slice(rgb, stage_idx, stage, skin_masks, degree, 0)
+    } else if let Some(Stage {
+        data: StageData::Hyq(data),
+        ..
+    }) = stage.as_mut()
+    {
+        data.apply(degree, cancel)?;
+        let height = (rgb.len() / 3) / width.max(1);
+        let canvas = match view {
+            View::Region { .. } => data.full_extent(),
+            _ => [width as u32, height as u32],
+        };
+        data.project_rgb_f32(rgb, width, 0, height, canvas, origin)
+    } else if let Some(Stage {
+        data: StageData::Qyd(data),
+        ..
+    }) = stage.as_mut()
+    {
+        data.apply(degree, sub.wocan_keep, cancel)?;
+        let height = (rgb.len() / 3) / width.max(1);
+        let canvas = match view {
+            View::Region { .. } => data.full_extent(),
+            _ => [width as u32, height as u32],
+        };
+        data.project_rgb_f32(rgb, width, 0, height, canvas, origin)
+    } else if let Some(Stage {
+        data: StageData::Textured(data),
+        ..
+    }) = stage.as_mut()
+    {
+        data.apply(degree, cancel)?;
+        let height = (rgb.len() / 3) / width.max(1);
+        let canvas = match view {
+            View::Region { .. } => data.full_extent(),
+            _ => [width as u32, height as u32],
+        };
+        data.project_rgb_f32(rgb, width, 0, height, canvas, origin)
+    } else if let Some(Stage {
+        data: StageData::HairSmooth(data),
+        ..
+    }) = stage.as_mut()
+    {
+        data.apply(degree, cancel)?;
+        let height = (rgb.len() / 3) / width.max(1);
+        let canvas = match view {
+            View::Region { .. } => data.full_extent(),
+            _ => [width as u32, height as u32],
+        };
+        data.project_rgb_f32(rgb, width, 0, height, canvas, origin)
+    } else if let Some(Stage {
+        data: StageData::Jawline(data),
+        ..
+    }) = stage.as_mut()
+    {
+        data.apply(degree, cancel)?;
+        let height = (rgb.len() / 3) / width.max(1);
+        let canvas = match view {
+            View::Region { .. } => data.full_extent(),
+            _ => [width as u32, height as u32],
+        };
+        data.project_rgb_f32(rgb, width, 0, height, canvas, origin)
     } else if let Some(Stage {
         data: StageData::Sparse(patches),
         ..
@@ -1042,9 +1134,11 @@ pub(super) fn tile_bounds(w: u32, h: u32, x: u32, y: u32) -> [u32; 4] {
         (y + CORE + HALO).min(h),
     ]
 }
+#[allow(clippy::too_many_arguments)]
 pub(super) fn compose_sized_with_view(
     base: &[u8],
     width: usize,
+    origin: [u32; 2],
     stages: &mut [Option<Stage>; COUNT],
     skin_masks: &mut [Option<Pixels>; 2],
     context: Option<&features::Context>,
@@ -1059,6 +1153,7 @@ pub(super) fn compose_sized_with_view(
         return Ok(out);
     }
     let height = (base.len() / 4) / width.max(1);
+    let cancel = CancellationToken::default();
     for &stage_idx in &EXEC_ORDER {
         let degree = strengths[stage_idx];
         anyhow::ensure!(
@@ -1069,7 +1164,7 @@ pub(super) fn compose_sized_with_view(
             continue;
         }
         let stage = stages[stage_idx]
-            .as_ref()
+            .as_mut()
             .context("missing retouch stage endpoint")?;
         if strict_upstream {
             let expected =
@@ -1078,6 +1173,14 @@ pub(super) fn compose_sized_with_view(
                 stage.quality == StageQuality::Exact && stage.upstream == expected,
                 "stale downstream retouch endpoint"
             );
+        }
+        match &mut stage.data {
+            StageData::Hyq(data) => data.apply(degree, &cancel)?,
+            StageData::Qyd(data) => data.apply(degree, sub.wocan_keep, &cancel)?,
+            StageData::Textured(data) => data.apply(degree, &cancel)?,
+            StageData::HairSmooth(data) => data.apply(degree, &cancel)?,
+            StageData::Jawline(data) => data.apply(degree, &cancel)?,
+            _ => {}
         }
     }
     let anchor_idx = MAKEUP_PROTECT_ANCHOR.index();
@@ -1108,6 +1211,56 @@ pub(super) fn compose_sized_with_view(
                         degree,
                         row_start * 3,
                     )?;
+                } else if let Some(Stage {
+                    data: StageData::Hyq(data),
+                    ..
+                }) = stages[stage_idx].as_ref()
+                {
+                    let canvas = match view {
+                        View::Region { .. } => data.full_extent(),
+                        _ => [width as u32, height as u32],
+                    };
+                    data.project_rgb_f32(&mut rgb, width, y, 1, canvas, origin)?;
+                } else if let Some(Stage {
+                    data: StageData::Qyd(data),
+                    ..
+                }) = stages[stage_idx].as_ref()
+                {
+                    let canvas = match view {
+                        View::Region { .. } => data.full_extent(),
+                        _ => [width as u32, height as u32],
+                    };
+                    data.project_rgb_f32(&mut rgb, width, y, 1, canvas, origin)?;
+                } else if let Some(Stage {
+                    data: StageData::Textured(data),
+                    ..
+                }) = stages[stage_idx].as_ref()
+                {
+                    let canvas = match view {
+                        View::Region { .. } => data.full_extent(),
+                        _ => [width as u32, height as u32],
+                    };
+                    data.project_rgb_f32(&mut rgb, width, y, 1, canvas, origin)?;
+                } else if let Some(Stage {
+                    data: StageData::HairSmooth(data),
+                    ..
+                }) = stages[stage_idx].as_ref()
+                {
+                    let canvas = match view {
+                        View::Region { .. } => data.full_extent(),
+                        _ => [width as u32, height as u32],
+                    };
+                    data.project_rgb_f32(&mut rgb, width, y, 1, canvas, origin)?;
+                } else if let Some(Stage {
+                    data: StageData::Jawline(data),
+                    ..
+                }) = stages[stage_idx].as_ref()
+                {
+                    let canvas = match view {
+                        View::Region { .. } => data.full_extent(),
+                        _ => [width as u32, height as u32],
+                    };
+                    data.project_rgb_f32(&mut rgb, width, y, 1, canvas, origin)?;
                 } else if let Some(Stage {
                     data: StageData::Sparse(patches),
                     ..

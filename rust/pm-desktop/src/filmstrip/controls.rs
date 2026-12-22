@@ -3,7 +3,7 @@ use crate::{
     icons::paint,
     library::{
         pick_files, pick_folder,
-        widgets::{target, text, truncate, Palette, ACCENT},
+        widgets::{target, text, truncate, Palette},
     },
     widgets::at,
 };
@@ -33,7 +33,7 @@ pub(super) fn menu(
     let importing = current.is_none();
     if importing {
         ui.painter()
-            .rect_stroke(anchor.rect, 4, (1., ACCENT), StrokeKind::Inside);
+            .rect_stroke(anchor.rect, 4, (1., p.accent), StrokeKind::Inside);
     }
     let below = matches!(side, AboveOrBelow::Below);
     let width = if importing {
@@ -66,14 +66,14 @@ pub(super) fn menu(
                 }
                 if importing {
                     let (name, color) = if i == 0 {
-                        ("image-plus", ACCENT)
+                        ("image-plus", p.accent)
                     } else {
                         ("folder-open", p.gold)
                     };
                     paint(ui.painter(), at(row, 12., 9., 14., 14.), name, color);
                 }
                 let color = if current == Some(label) {
-                    ACCENT
+                    p.accent
                 } else {
                     p.text
                 };
@@ -102,19 +102,23 @@ fn pill(ui: &Ui, p: Palette, r: Rect, icon: &str, label: &str) -> Response {
         _ => label,
     };
     let response = target(ui, r, title, true);
-    let bg = if response.hovered() {
-        p.hover
-    } else {
-        p.raised
-    };
-    ui.painter()
-        .rect(r, 4, bg, (1., p.strong), StrokeKind::Inside);
+    if response.hovered() {
+        ui.painter().rect_filled(r, 5, p.hover);
+    }
     if icon == "plus" {
         paint(ui.painter(), at(r, 6., 4., 16., 16.), icon, p.text);
         response.on_hover_text(label)
     } else {
-        paint(ui.painter(), at(r, 11., 5., 14., 14.), icon, p.subtle);
-        text(ui, r.left_center() + vec2(31., 0.), label, 11., p.text);
+        paint(ui.painter(), at(r, 7., 5., 14., 14.), icon, p.secondary);
+        text(ui, r.left_center() + vec2(26., 0.), label, 13., p.secondary);
+        if icon == "filter" {
+            paint(
+                ui.painter(),
+                at(r, r.width() - 17., 6., 12., 12.),
+                "chevron-down",
+                p.subtle,
+            );
+        }
         response
     }
 }
@@ -146,7 +150,7 @@ impl Filmstrip {
                 for i in (0..10).step_by(2) {
                     ui.painter().add(egui::Shape::convex_polygon(
                         vec![b.center(), point(i - 1), point(i), point(i + 1)],
-                        crate::style::GOLD,
+                        p.gold,
                         egui::Stroke::NONE,
                     ));
                 }
@@ -165,7 +169,7 @@ impl Filmstrip {
             if enabled && hit.clicked() {
                 doc.set_rating(index, if rating == star { 0 } else { star });
                 if doc.rating(index) != rating {
-                    self.invalidate_views(|filter, sort| {
+                    self.invalidate_view(|filter, sort| {
                         filter == Filter::Starred || sort == Sort::Rating
                     });
                     ui.ctx().request_repaint();
@@ -189,7 +193,7 @@ impl Filmstrip {
         let plus = pill(
             ui,
             p,
-            at(area, 12., 7., 28., 24.),
+            at(area, 12., 9., 28., 24.),
             "plus",
             "添加图片或文件夹",
         );
@@ -204,12 +208,12 @@ impl Filmstrip {
             action = import(i == 1);
         }
 
-        let filter = self.strip.filter.label();
+        let filter = self.view.filter.label();
         let filter_rect = at(
             area,
             46.,
-            7.,
-            42. + filter.chars().count() as f32 * 11.,
+            9.,
+            50. + filter.chars().count() as f32 * 13.,
             24.,
         );
         let response = pill(ui, p, filter_rect, "filter", filter);
@@ -221,14 +225,15 @@ impl Filmstrip {
             &Filter::ALL.map(Filter::label),
             Some(filter),
         ) {
-            self.strip.filter = Filter::ALL[i];
+            self.view.filter = Filter::ALL[i];
+            self.reveal = true;
         }
-        let sort = self.strip.sort.label();
+        let sort = self.view.sort.label();
         let sort_rect = at(
             filter_rect,
             filter_rect.width() + 6.,
             0.,
-            42. + sort.chars().count() as f32 * 11.,
+            36. + sort.chars().count() as f32 * 13.,
             24.,
         );
         let response = pill(ui, p, sort_rect, "arrow-up-down", sort);
@@ -240,23 +245,31 @@ impl Filmstrip {
             &Sort::ALL.map(Sort::label),
             Some(sort),
         ) {
-            self.strip.sort = Sort::ALL[i];
+            self.view.sort = Sort::ALL[i];
+            self.reveal = true;
         }
-        let count = format!(
-            "已选 {} 张 / 总数{}张",
-            self.selected.len(),
-            doc.project.photos.len()
-        );
-        let left = text(
+        let hidden = self.hidden_selected(doc);
+        let selected = self.selected.len();
+        let total = doc.project.photos.len();
+        let count = format!("已选 {selected} 张，含 {hidden} 张已隐藏 / 共 {total} 张");
+        let compact = format!("已选 {selected} · 隐藏 {hidden}");
+        let label = if area.width() < 860. {
+            &compact
+        } else {
+            &count
+        };
+        let count_rect = text(
             ui,
             sort_rect.right_center() + vec2(10., 0.),
-            &count,
-            11.,
-            p.subtle,
-        )
-        .right();
-        let left = if doc.project.photos.len() > 1 && area.width() >= 930. {
-            let sync = at(area, left - area.left() + 8., 7., 90., 24.);
+            label,
+            12.,
+            if hidden > 0 { p.accent } else { p.subtle },
+        );
+        ui.interact(count_rect, ui.id().with("已选统计"), egui::Sense::hover())
+            .on_hover_text(count);
+        let left = count_rect.right();
+        let left = if doc.project.photos.len() > 1 && area.width() >= 1100. {
+            let sync = at(area, left - area.left() + 8., 9., 90., 24.);
             if pill(ui, p, sync, "copy-check", "同步配置").clicked() {
                 action = Some(Action::Sync);
             }
@@ -264,76 +277,73 @@ impl Filmstrip {
         } else {
             left
         };
-        let collapse = at(area, area.width() - 36., 7., 24., 24.);
+        let collapse = at(area, area.width() - 36., 9., 24., 24.);
         let (glyph, title) = if self.collapsed {
             ("chevron-up", "展开底部缩略图栏")
         } else {
             ("chevron-down", "收起底部缩略图栏")
         };
-        let toggle = target(ui, collapse, title, true).on_hover_text(title);
-        if toggle.hovered() {
-            ui.painter().rect_filled(collapse, 4, p.raised);
-        }
-        paint(
-            ui.painter(),
-            collapse.shrink(4.),
-            glyph,
-            if toggle.hovered() { p.text } else { p.subtle },
-        );
+        let toggle = p.icon_button(ui, collapse, glyph, title);
         if toggle.clicked() {
             self.collapsed = !self.collapsed;
             ui.ctx().request_repaint();
         }
 
-        let mut right = collapse.left();
+        let group = at(collapse, -147., -2., 138., 28.);
+        let stars = at(group, -120., 5., 98., 18.);
         if let Some(photo) = doc.project.photos.get(active) {
-            let group = at(collapse, -126., 1., 118., 22.);
-            ui.painter()
-                .rect(group, 4, p.inset, (1., p.line), StrokeKind::Inside);
-            let name = photo.path.file_name().unwrap_or_default().to_string_lossy();
-            let font = FontId::proportional(11.);
-            let width = ui
-                .painter()
-                .layout_no_wrap(name.to_string(), font.clone(), p.secondary)
-                .size()
-                .x
-                .min(150.);
-            let file = at(group, -width - 8., 0., width, 22.);
-            truncate(ui, file, &name, font, p.secondary);
-            ui.interact(file, ui.id().with("file"), egui::Sense::hover())
-                .on_hover_text(name.as_ref());
-            right = file.left();
-            if let Some(s) = size.filter(|_| area.width() >= 1280.) {
-                let mut info = format!("{}×{}", s.width, s.height);
-                if let Some(iso) = photo
-                    .path
-                    .to_str()
-                    .and_then(|k| doc.project.meta.get(k))
-                    .and_then(|m| m.get("iso"))
-                {
-                    if let Some(value) = iso.as_str().filter(|s| !s.is_empty()) {
-                        info.push_str(&format!(" · ISO {value}"));
-                    } else if let Some(value) = iso.as_u64().filter(|&v| v > 0) {
-                        info.push_str(&format!(" · ISO {value}"));
+            let room = (stars.left() - left - 32.).max(0.);
+            if room >= 100. {
+                let name = photo.path.file_name().unwrap_or_default().to_string_lossy();
+                let info = if let Some(s) = size.filter(|_| room >= 240.) {
+                    let mut info = format!("{}×{}", s.width, s.height);
+                    if let Some(iso) = photo
+                        .path
+                        .to_str()
+                        .and_then(|k| doc.project.meta.get(k))
+                        .and_then(|m| m.get("iso"))
+                    {
+                        if let Some(value) = iso.as_str().filter(|s| !s.is_empty()) {
+                            info.push_str(&format!(" · ISO {value}"));
+                        } else if let Some(value) = iso.as_u64().filter(|&v| v > 0) {
+                            info.push_str(&format!(" · ISO {value}"));
+                        }
                     }
-                }
-                right = ui
+                    info
+                } else {
+                    String::new()
+                };
+                let font = FontId::proportional(13.);
+                let info_width = (info.chars().count() as f32 * 7.5 + 14.).min(room * 0.5);
+                let file_width = ui
                     .painter()
-                    .text(
-                        file.left_center() - vec2(8., 0.),
-                        Align2::RIGHT_CENTER,
-                        info,
-                        FontId::monospace(10.),
-                        p.muted,
-                    )
-                    .left();
+                    .layout_no_wrap(name.to_string(), font.clone(), p.text)
+                    .size()
+                    .x
+                    .ceil()
+                    .min(room - info_width);
+                let start = (area.center().x - (file_width + info_width) / 2.)
+                    .clamp(left + 16., stars.left() - 15. - file_width - info_width);
+                let file = Rect::from_min_size(pos2(start, area.top() + 9.), vec2(file_width, 24.));
+                truncate(ui, file, &name, font, p.text);
+                ui.interact(file, ui.id().with("file"), egui::Sense::hover())
+                    .on_hover_text(name.as_ref());
+                if !info.is_empty() {
+                    truncate(
+                        ui,
+                        at(file, file.width() + 14., 0., info_width - 14., 24.),
+                        &info,
+                        FontId::proportional(12.),
+                        p.subtle,
+                    );
+                }
             }
             let flag = Flag::get(doc, active);
             for (i, f) in Flag::ALL.into_iter().enumerate() {
-                let r = at(group, 3. + i as f32 * 38., 3., 36., 16.);
+                let r = at(group, i as f32 * 46., 0., 44., 28.);
                 let hit = target(ui, r, f.label(), true);
                 let color = if flag == f {
-                    ui.painter().rect_filled(r, 4, p.hover);
+                    ui.painter().rect_filled(r, 4, p.selected);
                     f.color(p)
                 } else if hit.hovered() {
                     p.text
@@ -344,7 +354,7 @@ impl Filmstrip {
                     r.center(),
                     Align2::CENTER_CENTER,
                     f.label(),
-                    FontId::proportional(10.),
+                    FontId::proportional(13.),
                     color,
                 );
                 if hit.clicked() {
@@ -353,14 +363,6 @@ impl Filmstrip {
                 }
             }
         }
-        let center = pos2(((left + right) * 0.5).round(), collapse.center().y);
-        self.stars(
-            ui,
-            p,
-            doc,
-            active,
-            Rect::from_center_size(center, vec2(98., 18.)),
-        )
-        .or(action)
+        self.stars(ui, p, doc, active, stars).or(action)
     }
 }

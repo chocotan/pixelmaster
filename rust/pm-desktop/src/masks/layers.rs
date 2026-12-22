@@ -2,7 +2,6 @@ use super::{
     adjustments, custom_record, edit::Edit, key, name, targets, widgets::*, CustomMaskDocument,
     CustomMaskSlot, Masks, Scope, AI_RECORDS, SLOTS,
 };
-use crate::style::ACCENT;
 use egui::{self, vec2, Align2, FontId, StrokeKind, Ui, UiBuilder};
 use pm_engine::project::PhotoEntry;
 
@@ -259,13 +258,13 @@ impl Masks {
             r,
             6,
             if sel {
-                ui.visuals().selection.bg_fill
+                palette.selected
             } else if hovered {
                 palette.raised
             } else {
                 palette.inset
             },
-            (1., if sel { ACCENT } else { palette.line }),
+            (1., if sel { palette.accent } else { palette.line }),
             StrokeKind::Inside,
         );
         let content = r.shrink2(vec2(10., 6.));
@@ -285,11 +284,7 @@ impl Masks {
             title.with_min_x(title.left() + 44.),
             name,
             12.,
-            if sel {
-                accent_text(palette)
-            } else {
-                palette.text
-            },
+            if sel { palette.accent } else { palette.text },
         );
         if hit(ui, title).on_hover_text(name).clicked() {
             self.select_record(record);
@@ -394,7 +389,7 @@ fn menu_item(ui: &mut Ui, text: &str, enabled: bool) -> bool {
         text,
         11.,
         if text.starts_with("删除") {
-            accent_text(palette)
+            palette.accent
         } else {
             palette.text
         },

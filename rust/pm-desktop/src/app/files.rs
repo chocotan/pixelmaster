@@ -58,7 +58,8 @@ impl Desktop {
             } else {
                 self.command(ctx, Command::Open(paths[0].clone()));
             }
-        } else if !paths.is_empty() {
+        } else if !paths.is_empty() && (self.doc.is_none() || self.finish_exclusive_activity(true))
+        {
             self.command(ctx, Command::Import(paths));
         }
     }
@@ -128,14 +129,13 @@ impl Desktop {
                 self.leave = None;
             }
             Ok(FileResult::Refresh) => self.library.refresh(),
-            Ok(FileResult::Saved(version)) => {
+            Ok(FileResult::Saved { version, photos }) => {
                 self.saved = version;
-                self.notice = if self.dirty() {
-                    "已保存上次提交的版本，仍有未保存的更改"
+                self.notify(if self.dirty() {
+                    format!("已保存 {photos} 张的编辑，仍有后续更改未保存")
                 } else {
-                    "项目已保存"
-                }
-                .into();
+                    format!("项目已保存 · {photos} 张照片")
+                });
             }
             Ok(FileResult::Open(doc)) => {
                 let index = (doc.project.current.max(0) as usize)
@@ -167,11 +167,11 @@ impl Desktop {
                         self.select(0);
                     }
                 }
-                self.notice = if added > 0 {
+                self.notify(if added > 0 {
                     format!("已导入 {added} 张")
                 } else {
                     "所选照片已在项目中".into()
-                };
+                });
             }
         }
     }
@@ -182,7 +182,9 @@ impl Desktop {
             return;
         }
         if !self.finish_exclusive_activity(true) {
-            self.error = Some("暂未保存，请先确认或取消当前工具模式".into());
+            if !self.workspace.tool_exit {
+                self.error = Some("暂未保存，请等待当前操作完成".into());
+            }
             return;
         }
         self.commit(None);
@@ -192,9 +194,10 @@ impl Desktop {
         let version = self.modified;
         self.notice.clear();
         self.file_task(ctx, move || {
+            let photos = doc.project.photos.len();
             doc.save()
                 .context("项目保存失败，当前编辑仍保留，请处理后重试")?;
-            Ok(FileResult::Saved(version))
+            Ok(FileResult::Saved { version, photos })
         });
     }
 

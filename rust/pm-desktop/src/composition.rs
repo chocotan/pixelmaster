@@ -31,7 +31,6 @@ pub enum Auto {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Action {
-    Confirm,
     Cancel,
     Auto(Auto),
 }

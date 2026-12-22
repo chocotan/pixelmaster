@@ -1,13 +1,10 @@
-use crate::{icons, style};
-use egui::{self, Color32, FontId, Rect, Response, Sense, Stroke, StrokeKind, Ui, Vec2};
+use crate::{icons, library::widgets::Palette};
+use egui::{self, Color32, FontId, Id, Rect, Response, Sense, Stroke, StrokeKind, Ui, Vec2};
 
 pub fn at(area: Rect, x: f32, y: f32, w: f32, h: f32) -> Rect {
     Rect::from_min_size(area.min + egui::vec2(x, y), egui::vec2(w, h))
 }
 
-pub fn ink(ui: &Ui) -> Color32 {
-    ui.visuals().widgets.inactive.fg_stroke.color
-}
 pub fn border(ui: &Ui) -> Color32 {
     ui.visuals().widgets.noninteractive.bg_stroke.color
 }
@@ -22,14 +19,59 @@ pub fn card(ui: &Ui, r: Rect, fill: Color32, radius: u8) {
     );
 }
 
+// egui integrations can set animation_time to zero to request reduced motion.
+pub(crate) fn motion_time(ctx: &egui::Context, seconds: f32) -> f32 {
+    if ctx.style().animation_time <= 0. {
+        0.
+    } else {
+        seconds
+    }
+}
+
+pub(crate) fn animate_bool(ctx: &egui::Context, id: Id, target: bool, seconds: f32) -> f32 {
+    ctx.animate_bool_with_time(id, target, motion_time(ctx, seconds))
+}
+
+// Native collapsing-body behavior; moving controls stay inert until settled.
+pub(crate) fn animated_body<R>(
+    ui: &mut Ui,
+    id: Id,
+    open: bool,
+    body: impl FnOnce(&mut Ui) -> R,
+) -> Option<R> {
+    let mut state =
+        egui::collapsing_header::CollapsingState::load_with_default_open(ui.ctx(), id, open);
+    state.set_open(open);
+    let animating = (0.0..1.0).contains(&state.openness(ui.ctx()));
+    state
+        .show_body_unindented(ui, |ui| {
+            if animating {
+                ui.disable();
+            }
+            body(ui)
+        })
+        .map(|response| response.inner)
+}
+
 #[derive(Copy, Clone, PartialEq)]
 pub enum Look {
     Flat,
     Box,
     Active,
+    Segment,
     Primary,
-    Float,
     Off,
+}
+
+// Font size, icon size, and the gap between them.
+pub(crate) fn button_metrics(height: f32) -> (f32, f32, f32) {
+    if height >= 32. {
+        (14., 16., 6.)
+    } else if height >= 26. {
+        (13., 15., 5.)
+    } else {
+        (12., 14., 4.)
+    }
 }
 
 pub fn button(
@@ -79,24 +121,49 @@ pub fn button_with_id(
     });
     let hot = enabled && response.hovered();
     let painter = ui.painter_at(rect);
-    let v = ui.visuals();
-    let fill = match look {
-        Look::Primary => {
-            if hot {
-                Color32::from_rgb(255, 59, 107)
-            } else {
-                style::ACCENT
-            }
+    let p = Palette::get(ui.ctx());
+    let (fill, hot_fill, color, hot_color) = if !enabled {
+        let fill = p.raised;
+        (fill, fill, p.muted, p.muted)
+    } else {
+        match look {
+            Look::Primary => (p.accent, p.accent_hover, p.on_accent, p.on_accent),
+            Look::Active => (
+                p.selected,
+                p.selected.lerp_to_gamma(p.hover, 0.35),
+                p.accent,
+                p.accent,
+            ),
+            Look::Segment => (
+                if p.light { p.panel } else { p.raised },
+                p.hover,
+                p.accent,
+                p.accent,
+            ),
+            Look::Flat => (Color32::TRANSPARENT, p.hover, p.secondary, p.text),
+            Look::Box => (p.raised, p.hover, p.text, p.text),
+            Look::Off => unreachable!(),
         }
-        _ if hot => v.widgets.hovered.weak_bg_fill,
-        Look::Flat => Color32::TRANSPARENT,
-        Look::Float => v.panel_fill,
-        Look::Off => v.faint_bg_color.gamma_multiply(0.55),
-        _ => v.faint_bg_color,
     };
+    let hover = if enabled {
+        animate_bool(ui.ctx(), id.with("hover"), hot, 0.1)
+    } else {
+        0.
+    };
+    let fill = fill.lerp_to_gamma(hot_fill, hover);
+    let color = color.lerp_to_gamma(hot_color, hover);
     let stroke = if response.has_focus() {
-        Stroke::new(1_f32, style::ACCENT)
-    } else if matches!(look, Look::Box | Look::Float | Look::Off) {
+        Stroke::new(
+            1.5_f32,
+            if look == Look::Primary && enabled {
+                p.on_accent
+            } else {
+                p.accent
+            },
+        )
+    } else if look == Look::Segment {
+        Stroke::new(1_f32, p.line)
+    } else if matches!(look, Look::Box | Look::Off) {
         Stroke::new(1_f32, border(ui))
     } else {
         Stroke::NONE
@@ -108,19 +175,10 @@ pub fn button_with_id(
         stroke,
         StrokeKind::Inside,
     );
-    let color = if !enabled {
-        v.text_color().gamma_multiply(0.48)
-    } else if look == Look::Primary {
-        Color32::WHITE
-    } else if look == Look::Flat && !hot {
-        v.text_color()
-    } else {
-        ink(ui)
-    };
-    let font = FontId::proportional(if rect.height() <= 28. { 11. } else { 12. });
+    let (font_size, size, gap) = button_metrics(rect.height());
+    let font = FontId::proportional(font_size);
     let text = painter.layout_no_wrap(label.to_owned(), font, color);
-    let size = if rect.height() <= 28. { 12. } else { 14. };
-    let gap = if label.is_empty() { 0. } else { 6. };
+    let gap = if label.is_empty() { 0. } else { gap };
     let leading = if icon.is_empty() { 0. } else { size + gap };
     let mut x = rect.center().x - (text.size().x + leading) / 2.;
     if !icon.is_empty() {
@@ -131,7 +189,7 @@ pub fn button_with_id(
                 Vec2::splat(size),
             ),
             icon,
-            if icon == "sun" { style::GOLD } else { color },
+            color,
         );
         x += leading;
     }

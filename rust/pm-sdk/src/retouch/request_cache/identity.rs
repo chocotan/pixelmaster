@@ -340,9 +340,8 @@ impl Session {
         let analysis_component_identities = self.analysis_component_digest()?;
         let stage_id = StageId::from_index(stage)?;
         let preset = stage_id.spec().preset;
-        let paths = pm_ai::model_paths::resolve_retouch_paths(dir, preset.key());
         let (actual_model_sha256, external_weights_sha256) =
-            self.cache_hub.model_digests(&paths.model).ok()?;
+            self.cache_hub.retouch_digests(dir, preset, true).ok()??;
         if self.retouch.last_model_digests[stage]
             .is_some_and(|verified| verified != (actual_model_sha256, external_weights_sha256))
         {
@@ -350,6 +349,7 @@ impl Session {
         }
 
         let (edge, multihead_6ch, normalize_multi_roi, tiling_mode) = match stage_id.spec().exec {
+            ExecKind::RoiPatch { .. } if stage_id.spec().square_edge().is_none() => return None,
             ExecKind::RoiPatch {
                 edge,
                 normalize_multi_roi,

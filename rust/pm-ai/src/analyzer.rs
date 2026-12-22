@@ -39,7 +39,7 @@ type Slots = [i32; PERSON_SLOTS];
 type Previews = [Option<Vec<u8>>; PERSON_SLOTS];
 const ANALYSIS_MAX_EDGE: u32 = 2048;
 pub const MODEL_REVISION: &str =
-    "scrfd_2.5g+lm106+lm194-ext52-v1+dfine-s-obj2coco+rtmpose-m-body7-simcc+body-parsing-v5-base-retouch-mask-v1+segnext22-protected+eye-white-iris-v1+face-slim-flow-v1+face-smooth-flow-v1+body-slim-flow-v1+body-shaping-v1-three-conditions+scoped-feedback-bilinear-rgb8-v1+body-shaping-local-v1+body-condition-v1+no-face-sdk-profile0+scrfd-grid0-area-prominence+lm106-bbox-rgb+lm106-topology+face-slot-fallback+garment-roi-v6+foreground-rescue+fine-roi-v1+owners50-roi1+pipeline-v59";
+    "scrfd_2.5g+lm106+lm194-ext52-v1+dfine-s-obj2coco-040+rtmpose-m-body7-simcc+body-parsing-v5-or-clean30+segnext22-protected+eye-white-iris-v1+face-slim-flow-v1+face-smooth-flow-v1+body-slim-flow-v1+body-shaping-v1-three-conditions+scoped-feedback-bilinear-rgb8-v1+body-shaping-local-v1+body-condition-v1+no-face-sdk-profile0+scrfd-grid0-area-prominence+lm106-bbox-rgb+lm106-topology+face-slot-fallback+garment-roi-v6+foreground-rescue+fine-roi-v1+owners50-roi1+pipeline-v59";
 
 /// Analysis material scope: base person/face/clothes parsing vs full body-shaping materials.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Default)]

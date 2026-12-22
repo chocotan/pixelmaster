@@ -2,7 +2,7 @@ use std::ops::RangeInclusive;
 
 use super::widgets::*;
 use egui::{
-    self, emath::GuiRounding, pos2, vec2, Align2, Color32, CursorIcon, FontId, Key, Rect, Sense, Ui,
+    self, emath::GuiRounding, pos2, vec2, Align2, CursorIcon, FontId, Key, Rect, Sense, Ui,
 };
 
 pub fn slider(
@@ -36,7 +36,16 @@ pub(crate) fn beauty_slider(
     read_only: bool,
     details_rect: Option<&mut Rect>,
 ) -> bool {
-    beauty_slider_colored(ui, label, value, range, default, &[], read_only, details_rect)
+    beauty_slider_colored(
+        ui,
+        label,
+        value,
+        range,
+        default,
+        &[],
+        read_only,
+        details_rect,
+    )
 }
 
 pub(crate) fn beauty_slider_colored(
@@ -59,15 +68,21 @@ pub(crate) fn beauty_slider_colored(
 }
 
 pub(crate) fn skin_texture_slider(
-    ui: &mut Ui, label: &str, value: &mut f32, range: RangeInclusive<f32>,
-    read_only: bool, modified: bool, reset: &mut bool,
+    ui: &mut Ui,
+    label: &str,
+    value: &mut f32,
+    range: RangeInclusive<f32>,
+    read_only: bool,
+    modified: bool,
+    reset: &mut bool,
 ) -> bool {
     ResetSlider {
         read_only,
         page_step: Some(10.),
         reset_state: Some((modified, reset)),
         ..Default::default()
-    }.show(ui, label, value, range, 0., 0)
+    }
+    .show(ui, label, value, range, 0., 0)
 }
 
 #[derive(Default)]
@@ -80,6 +95,15 @@ pub(super) struct ResetSlider<'a> {
     pub reset_state: Option<(bool, &'a mut bool)>,
     pub read_only: bool,
     pub details_rect: Option<&'a mut Rect>,
+}
+
+#[derive(Clone, Copy)]
+struct DragState {
+    start: f32,
+    anchor: f32,
+    pointer_x: f32,
+    fine: bool,
+    cancelled: bool,
 }
 
 impl ResetSlider<'_> {
@@ -105,33 +129,40 @@ impl ResetSlider<'_> {
         };
         let pos = |v: f32| ((v - min) / (max - min).max(1e-6)).clamp(0., 1.);
         let modified = self.reset_state.as_ref().map_or_else(
-            || (*value - default).abs() > (0.25 / scale).max(1e-4), |state| state.0,
+            || (*value - default).abs() > (0.25 / scale).max(1e-4),
+            |state| state.0,
         );
         // Keep the reset slot and the track fixed across edits, including zero crossings.
-        let (id, rect) = ui.allocate_space(vec2(ui.available_width(), 42.));
+        let (id, rect) = ui.allocate_space(vec2(ui.available_width(), 38.));
         let editor = id.with("input");
-        let editing = ui.memory(|m| m.has_focus(editor) || m.had_focus_last_frame(editor));
-        let top = rect
-            .with_min_y(rect.top() + 4.)
-            .with_max_y(rect.bottom() - 22.);
-        let track = rect
-            .with_min_y(rect.bottom() - 18.)
-            .with_max_y(rect.bottom() - 4.);
+        let editing =
+            !self.read_only && ui.memory(|m| m.has_focus(editor) || m.had_focus_last_frame(editor));
+        let top = rect.with_max_y(rect.top() + 20.);
+        let track = rect.with_min_y(top.bottom()).with_max_y(rect.bottom() - 2.);
         let sense = if self.read_only {
             Sense::hover()
         } else {
             Sense::click_and_drag()
         };
-        let bar = ui
-            .interact(track, id.with("bar"), sense)
-            .on_hover_cursor(CursorIcon::PointingHand)
-            .on_hover_text("双击滑块重置为默认值");
+        let bar = ui.interact(track, id.with("bar"), sense);
+        let bar = if self.read_only {
+            bar.on_hover_text("原图对比中，参数只读")
+        } else {
+            bar.on_hover_cursor(CursorIcon::PointingHand).on_hover_text(
+                "点击轨道或拖动调整；Shift 精细拖动；方向键步进；点击数值输入；双击复位",
+            )
+        };
         bar.widget_info(|| {
-            egui::WidgetInfo::slider(ui.is_enabled(), display(*value) as f64, label)
+            egui::WidgetInfo::slider(
+                !self.read_only && ui.is_enabled(),
+                display(*value) as f64,
+                label,
+            )
         });
 
         let mut next = *value;
         if label == "曝光"
+            && !self.read_only
             && ui.is_enabled()
             && ui.is_rect_visible(track)
             && !ui.ctx().wants_keyboard_input()
@@ -140,29 +171,63 @@ impl ResetSlider<'_> {
             bar.request_focus();
         }
         let thumb_span = (rect.width() - 10.).max(1.);
+        let snap = |v: f32| (min + ((v - min) / step).round() * step).clamp(min, max);
         if !self.read_only
             && (bar.is_pointer_button_down_on() || bar.clicked() || bar.drag_stopped())
         {
-            let start = ui.data_mut(|d| *d.get_temp_mut_or(bar.id, (*value, false)));
+            let previous = ui.data(|d| d.get_temp::<DragState>(bar.id));
             if ui.input(|i| i.key_pressed(Key::Escape)) {
-                next = start.0;
-                ui.data_mut(|d| d.insert_temp(bar.id, (start.0, true)));
-            } else if !start.1 {
-                if let Some(pointer) = ui.input(crate::widgets::gesture_position) {
+                let mut state = previous.unwrap_or(DragState {
+                    start: *value,
+                    anchor: display(*value),
+                    pointer_x: 0.,
+                    fine: false,
+                    cancelled: false,
+                });
+                next = state.start;
+                state.cancelled = true;
+                ui.data_mut(|d| d.insert_temp(bar.id, state));
+            } else if let Some(pointer) = ui.input(crate::widgets::gesture_position) {
+                let fine = ui.input(|i| i.modifiers.shift);
+                let mut state = previous.unwrap_or(DragState {
+                    start: *value,
+                    anchor: display(*value),
+                    pointer_x: pointer.x,
+                    fine,
+                    cancelled: false,
+                });
+                if state.cancelled {
+                    // Keep the cancelled gesture inert until pointer-up.
+                } else if previous.is_some() {
+                    if fine != state.fine {
+                        // Re-anchor before changing speed so pressing Shift never jumps.
+                        state.anchor = display(*value);
+                        state.pointer_x = pointer.x;
+                        state.fine = fine;
+                    } else {
+                        // Use unsmoothed subpixel pointer coordinates for precise trackpads.
+                        let speed = if state.fine { 0.1 } else { 1. };
+                        next = snap(
+                            state.anchor
+                                + (pointer.x - state.pointer_x) * (max - min) / thumb_span * speed,
+                        );
+                    }
+                } else {
                     let x = pointer.x - rect.left() - 5.;
-                    let on_thumb = (x - pos(display(start.0)) * thumb_span).abs() <= 5.;
-                    if !on_thumb || bar.dragged() || bar.drag_stopped() {
-                        let t = (x / thumb_span).clamp(0., 1.);
-                        next = (min + ((max - min) * t / step).round() * step).clamp(min, max);
+                    let on_thumb = (x - pos(display(*value)) * thumb_span).abs() <= 5.;
+                    if !on_thumb {
+                        next = snap(min + (max - min) * (x / thumb_span).clamp(0., 1.));
+                        state.anchor = next;
                     }
                 }
+                ui.data_mut(|d| d.insert_temp(bar.id, state));
             }
             if bar.clicked() || bar.drag_started() {
                 bar.request_focus();
             }
         }
         if !bar.is_pointer_button_down_on() {
-            ui.data_mut(|d| d.remove::<(f32, bool)>(bar.id));
+            ui.data_mut(|d| d.remove::<DragState>(bar.id));
         }
         if !self.read_only && bar.has_focus() {
             ui.memory_mut(|m| {
@@ -209,20 +274,18 @@ impl ResetSlider<'_> {
 
         let palette = Palette::get(ui.ctx());
         let hovered = ui.is_enabled() && (ui.rect_contains_pointer(rect) || bar.dragged());
-        // egui tints disabled controls toward the panel automatically. Starting
-        // from the primary ink keeps their small labels readable in light mode.
-        let strong_text = modified || (palette.light && !ui.is_enabled());
+        let strong_text = modified;
         let formatted = format!(
             "{:.*}",
             digits,
             (display(next) * scale).round() / scale + 0.
         );
         let number = format!("{formatted}{}", self.unit);
-        let font = FontId::monospace(11.);
-        let field = top.with_min_x(top.right() - 60.);
+        let font = FontId::monospace(12.);
+        let field = top.with_min_x(top.right() - 68.);
         let reset_rect =
-            Rect::from_center_size(field.left_center() - vec2(12., 0.), vec2(16., 16.));
-        let label_font = FontId::proportional(11.);
+            Rect::from_center_size(field.left_center() - vec2(12., 0.), vec2(20., 20.));
+        let label_font = FontId::proportional(13.);
         let mut title = top.with_max_x(reset_rect.left());
         if let Some(details) = self.details_rect {
             let text_width = ui
@@ -234,28 +297,18 @@ impl ResetSlider<'_> {
             title = title.with_max_x(x);
             *details = Rect::from_center_size(title.right_center() + vec2(10., 0.), vec2(20., 20.));
         }
-        let label_response =
-            button(ui, title, id.with("label"), label).on_hover_text("双击滑块或名称重置为默认值");
+        let label_response = button_enabled(ui, title, id.with("label"), label, !self.read_only)
+            .on_hover_text("双击滑块或名称重置为默认值");
         let mut reset = bar.double_clicked() || label_response.double_clicked();
-        if modified && ui.is_enabled() {
+        if modified && ui.is_enabled() && !self.read_only {
             reset |= reset_button(ui, reset_rect, id.with("reset"), label, !hovered);
         }
         if editing {
             let mut draft = ui
                 .data_mut(|d| d.remove_temp::<String>(editor))
                 .unwrap_or_default();
-            let input_rect = Rect::from_center_size(field.center(), vec2(field.width(), 17.));
-            box_fill(
-                ui,
-                input_rect,
-                if palette.light {
-                    palette.panel
-                } else {
-                    palette.base
-                },
-                ACCENT,
-            );
-            let mut child = ui.new_child(egui::UiBuilder::new().max_rect(input_rect));
+            box_fill(ui, field, palette.panel, palette.accent);
+            let mut child = ui.new_child(egui::UiBuilder::new().max_rect(field));
             let input = child.add(
                 egui::TextEdit::singleline(&mut draft)
                     .id(editor)
@@ -263,7 +316,7 @@ impl ResetSlider<'_> {
                     .text_color(palette.text)
                     .frame(false)
                     .margin(egui::Margin::symmetric(4, 0))
-                    .min_size(input_rect.size())
+                    .min_size(field.size())
                     .horizontal_align(egui::Align::RIGHT)
                     .vertical_align(egui::Align::Center),
             );
@@ -281,8 +334,9 @@ impl ResetSlider<'_> {
             }
         } else {
             ui.skip_ahead_auto_ids(1); // Keep following sliders stable while the input child is visible.
-            let readout = button(ui, field, id.with("number"), &number);
-            if readout.hovered() || readout.has_focus() {
+            let readout = button_enabled(ui, field, id.with("number"), &number, !self.read_only);
+            let number_hot = !self.read_only && (readout.hovered() || readout.has_focus());
+            if number_hot {
                 ui.painter().rect_filled(field, 4, palette.raised);
             }
             ui.painter().text(
@@ -290,7 +344,9 @@ impl ResetSlider<'_> {
                 Align2::RIGHT_CENTER,
                 number,
                 font,
-                if strong_text || (palette.light && (readout.hovered() || readout.has_focus())) {
+                if !ui.is_enabled() {
+                    palette.muted
+                } else if strong_text || number_hot {
                     palette.text
                 } else {
                     palette.subtle
@@ -325,7 +381,9 @@ impl ResetSlider<'_> {
                 Align2::LEFT_CENTER,
                 label,
                 label_font,
-                if hovered || strong_text {
+                if !ui.is_enabled() {
+                    palette.muted
+                } else if hovered || strong_text {
                     palette.text
                 } else {
                     palette.secondary
@@ -338,19 +396,29 @@ impl ResetSlider<'_> {
                 pos(0.),
                 self.colors,
                 bar.hovered() || bar.dragged() || bar.has_focus(),
+                modified,
             );
         }
         if self.read_only || !ui.is_enabled() || !next.is_finite() || next == *value {
             return false;
         }
         let changed_at = std::time::Instant::now();
+        // The workspace commits pointer-down changes together on release.
         *value = next;
         ui.data_mut(|d| d.insert_temp(egui::Id::new("parameter-change"), changed_at));
         true
     }
 }
 
-fn draw_track(ui: &Ui, rect: Rect, t: f32, zero: f32, colors: &[u32], active: bool) {
+fn draw_track(
+    ui: &Ui,
+    rect: Rect,
+    t: f32,
+    zero: f32,
+    colors: &[u32],
+    active: bool,
+    modified: bool,
+) {
     let palette = Palette::get(ui.ctx());
     let painter = ui.painter();
     let y = rect.center().y.floor();
@@ -370,49 +438,29 @@ fn draw_track(ui: &Ui, rect: Rect, t: f32, zero: f32, colors: &[u32], active: bo
         }
         painter.add(mesh);
     } else {
-        painter.rect_filled(
-            line,
-            1,
-            if palette.light {
-                palette.strong
-            } else {
-                palette.hover
-            },
-        );
+        painter.rect_filled(line, 1, palette.strong);
         if t != zero {
             painter.rect_filled(
                 line.with_min_x(x(t.min(zero))).with_max_x(x(t.max(zero))),
                 0,
-                if palette.light {
-                    palette.secondary
-                } else {
-                    palette.text.gamma_multiply(0.8)
-                },
+                palette.accent,
             );
         }
     }
     let thumb = pos2(rect.left() + 5. + t * (rect.width() - 10.), y)
         .round_to_pixels(painter.pixels_per_point());
-    let (radius, rim, shadow) = if palette.light {
-        if active {
-            (6.1, ACCENT, ACCENT.gamma_multiply(0.25))
-        } else {
-            (5., palette.secondary, Color32::from_black_alpha(24))
-        }
-    } else if active {
-        (6.1, Color32::WHITE, ACCENT.gamma_multiply(0.35))
+    let rim = if active || modified || (colors.is_empty() && t != zero) {
+        palette.accent
     } else {
-        (5., rgb(0xf2f2f5), Color32::from_black_alpha(115))
+        palette.subtle
     };
-    painter.circle_filled(thumb, radius + if active { 2. } else { 1. }, shadow);
-    painter.circle_filled(thumb, radius, rim);
-    painter.circle_filled(
+    if active {
+        painter.circle_filled(thumb, 8., palette.accent.gamma_multiply(0.22));
+    }
+    painter.circle(
         thumb,
-        radius * 0.6,
-        if palette.light {
-            palette.panel
-        } else {
-            rgb(0x1a1a1c)
-        },
+        if active { 5.5 } else { 4.5 },
+        palette.panel,
+        (1.4, rim),
     );
 }

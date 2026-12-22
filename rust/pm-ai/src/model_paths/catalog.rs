@@ -579,6 +579,91 @@ impl ModelCatalogSnapshot {
         })
     }
 
+    /// Local paired retouch weights are independent of distributable analysis adapters.
+    pub fn hair_smooth_paths(&self, directory: &Path) -> Result<[PathBuf; 2]> {
+        let resolve = |id: &str| -> Result<PathBuf> {
+            let entry = self.config().custom.get(id).with_context(|| format!("missing {id}"))?;
+            let expected = cached_default()?.custom.get(id).context("missing Hair Smooth adapter")?;
+            ensure!(
+                entry.enabled
+                    && entry.filename == expected.filename
+                    && entry.category == expected.category
+                    && entry.version == expected.version
+                    && entry.manifest_id == expected.manifest_id
+                    && entry.development_only == expected.development_only
+                    && entry.data_path.is_none(),
+                "invalid {id} binding"
+            );
+            validate_path(id, entry)?;
+            entry.installed_path(directory, None)?.with_context(|| format!("missing {id} weight"))
+        };
+        Ok([resolve("hair_smooth_m0")?, resolve("hair_smooth_m1")?])
+    }
+
+    pub fn verify_hair_smooth_head(&self, directory: &Path, key: &str) -> Result<()> {
+        let index = match key {
+            "hair_smooth_m0" => 0,
+            "hair_smooth_m1" => 1,
+            _ => anyhow::bail!("invalid Hair Smooth head {key}"),
+        };
+        let record = model_manifest::find_by_filename(&format!("{key}.onnx"))?;
+        model_manifest::verify_file_integrity(&record, &self.hair_smooth_paths(directory)?[index])
+    }
+
+    /// Native Jawline roles ordered front_155, side_318, side_377.
+    pub fn jawline_paths(&self, directory: &Path) -> Result<[PathBuf; 3]> {
+        let resolve = |id: &str| -> Result<PathBuf> {
+            let entry = self.config().custom.get(id).with_context(|| format!("missing {id}"))?;
+            let expected = cached_default()?.custom.get(id).context("missing Jawline adapter")?;
+            ensure!(
+                entry.enabled
+                    && entry.filename == expected.filename
+                    && entry.category == expected.category
+                    && entry.required == expected.required
+                    && entry.version == expected.version
+                    && entry.manifest_id == expected.manifest_id
+                    && entry.development_only == expected.development_only
+                    && entry.data_path.is_none(),
+                "invalid {id} binding"
+            );
+            validate_path(id, entry)?;
+            entry.installed_path(directory, None)?.with_context(|| format!("missing {id} weight"))
+        };
+        Ok([
+            resolve("jawline_front_155")?,
+            resolve("jawline_side_318")?,
+            resolve("jawline_side_377")?,
+        ])
+    }
+
+    pub fn verify_jawline_head(&self, directory: &Path, key: &str) -> Result<()> {
+        let index = match key {
+            "jawline_front_155" => 0,
+            "jawline_side_318" => 1,
+            "jawline_side_377" => 2,
+            _ => anyhow::bail!("invalid Jawline head {key}"),
+        };
+        let record = model_manifest::find_by_filename(&format!("{key}.onnx"))?;
+        model_manifest::verify_file_integrity(&record, &self.jawline_paths(directory)?[index])
+    }
+
+    /// Qyd main, Wocan and alignment data form one local inference contract.
+    pub fn verify_qyd_pair(&self, directory: &Path) -> Result<()> {
+        let root = std::fs::canonicalize(directory)?;
+        for key in ["qyd", "wocan_seg"] {
+            let binding = self.verified_retouch_binding(directory, key).map_err(anyhow::Error::msg)?;
+            let record = model_manifest::find_by_filename(&format!("{key}.onnx"))?;
+            model_manifest::verify_file_integrity(&record, &binding.path)?;
+        }
+        let template = std::fs::canonicalize(root.join("retouch/qyd.template.bin"))?;
+        ensure!(template.starts_with(&root), "Qyd template escapes model root");
+        let data = std::fs::read(template)?;
+        ensure!(data.len() == 1552
+            && format!("{:x}", Sha256::digest(&data)) == "1e1bca8e8b7c760e81ed76da4dec51173e0d43b3b264c4e79d21ddb02587919f",
+            "Qyd alignment template mismatch");
+        Ok(())
+    }
+
     /// Routing uses the compiled inventory (manifest release or `local-retouch` pin).
     pub fn has_retouch_release(&self, preset: &str) -> bool {
         #[cfg(feature = "local-retouch")]

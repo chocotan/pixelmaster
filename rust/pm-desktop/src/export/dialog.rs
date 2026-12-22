@@ -1,6 +1,6 @@
 use super::{
     options::{default_directory, Scope, FORMATS},
-    Export,
+    BatchView, Export,
 };
 use crate::library::widgets::*;
 use egui::{self, vec2, Align2, FontId, Key, Pos2, Rect, Sense, StrokeKind, Ui};
@@ -15,6 +15,7 @@ impl Export {
         project: &Project,
         index: usize,
         enabled: bool,
+        batch: &BatchView<'_>,
     ) -> bool {
         let photo = &project.photos[index].path;
         let o = ui.min_rect().min;
@@ -22,14 +23,15 @@ impl Export {
         let mut pos = o + vec2(16., 61.);
         self.destination(ui, p, pos, photo);
         pos.y += if self.prefs.custom { 76. } else { 95. };
-        self.ranges(ui, p, pos, project.photos.len());
-        pos.y += 66.;
+        let count = self.ranges(ui, p, pos, batch);
+        pos.y += 124.;
         self.format(ui, p, pos);
         pos.y += 52.;
 
         let mut hdr_ok = true;
         if self.prefs.format == "exr" {
-            hdr_ok = self.selection(project, index).all(|photo| {
+            hdr_ok = batch.indices(self.scope, self.include_hidden).all(|i| {
+                let photo = &project.photos[i];
                 photo.params.hdr_enabled && (0.0..=5.0).contains(&photo.params.hdr_max_ev)
             });
             let hint = if hdr_ok {
@@ -49,7 +51,9 @@ impl Export {
             pos.y += 14.;
             pos.y += self.status(ui, p, pos);
         }
-        let warning = if !self.prefs.valid_directory() {
+        let warning = if count == 0 {
+            Some(batch.empty_reason(self.scope))
+        } else if !self.prefs.valid_directory() {
             Some("请指定有效目录，路径不能为空或含控制字符")
         } else if !enabled && !self.busy() {
             Some("照片未就绪或编辑尚未完成，暂时无法提交导出")
@@ -64,17 +68,17 @@ impl Export {
             pos.y += 26.;
         }
         let ready = enabled
+            && count > 0
             && hdr_ok
             && self.submitted.is_none()
             && self.prefs.valid_directory()
             && !self.run.as_ref().is_some_and(|r| r.cancel.is_cancelled());
-        let count = self.scope.count(self.selected.len(), project.photos.len());
         let footer = rect(pos, -16., 16., 478., 55.);
         ui.set_min_size(vec2(478., footer.bottom() - o.y));
         let (dismiss, submit) = self.footer(ui, p, footer, photo, count, ready);
         close |= dismiss;
         if submit && ready {
-            if let Err(e) = self.start(ui.ctx(), project, index) {
+            if let Err(e) = self.start(ui.ctx(), project, batch) {
                 self.message = format!("无法开始导出 · {e:#}");
             }
         }
@@ -82,17 +86,17 @@ impl Export {
     }
 
     fn header(&self, ui: &Ui, p: Palette, o: Pos2) -> bool {
-        let title = text(ui, o + vec2(16., 22.), "导出全分辨率成片", 14., p.text);
+        let title = text(ui, o + vec2(16., 22.), "导出全分辨率成片", 16., p.text);
         if let Some(run) = &self.run {
             let badge = ui.painter().layout_no_wrap(
                 format!("后台队列运行中 ({})", run.total - run.finished),
-                FontId::proportional(10.),
-                ACCENT,
+                FontId::proportional(12.),
+                p.accent,
             );
-            let r = rect(title.right_center(), 8., -9., badge.size().x + 12., 18.);
-            ui.painter().rect_filled(r, 4, ACCENT.gamma_multiply(0.2));
+            let r = rect(title.right_center(), 10., -11., badge.size().x + 16., 22.);
+            ui.painter().rect_filled(r, 6, p.selected);
             ui.painter()
-                .galley(r.center() - badge.size() / 2., badge, ACCENT);
+                .galley(r.center() - badge.size() / 2., badge, p.accent);
         }
         ui.painter()
             .hline(o.x..=o.x + 478., o.y + 44.5, (1., p.line));
@@ -123,14 +127,16 @@ impl Export {
             }
             let active = self.prefs.custom == custom;
             if active {
-                ui.painter().rect_filled(r, 4, p.raised);
+                ui.painter().rect_filled(r, 4, p.panel);
             }
             ui.painter().text(
                 r.center(),
                 Align2::CENTER_CENTER,
                 label,
                 FontId::proportional(11.),
-                if active || response.hovered() {
+                if active {
+                    p.accent
+                } else if response.hovered() {
                     p.text
                 } else {
                     p.subtle
@@ -212,26 +218,36 @@ impl Export {
         }
     }
 
-    fn ranges(&mut self, ui: &Ui, p: Palette, o: Pos2, total: usize) {
+    fn ranges(&mut self, ui: &mut Ui, p: Palette, o: Pos2, batch: &BatchView<'_>) -> usize {
         text(ui, o + vec2(0., 8.), "导出范围", 12., p.secondary);
-        for (i, (scope, title)) in [
-            (Scope::Current, "当前照片"),
-            (Scope::Selected, "已选照片"),
-            (Scope::All, "全部照片"),
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            let count = scope.count(self.selected.len(), total);
-            let enabled = count > 0 && (scope != Scope::All || total > 1);
-            let r = rect(o, i as f32 * (452. / 3.), 22., 434. / 3., 30.);
+        let summary = batch.selection_label();
+        let stats = rect(o, 70., -1., 376., 18.);
+        truncate(ui, stats, &summary, FontId::proportional(12.), p.secondary);
+        ui.interact(stats, ui.id().with("已选统计"), Sense::hover())
+            .on_hover_text(summary);
+        for (i, scope) in Scope::SCOPES.into_iter().enumerate() {
+            let (count, hidden) = batch.counts(scope);
+            let enabled = count > 0;
+            let title = scope.label();
+            let r = rect(
+                o,
+                (i % 3) as f32 * (452. / 3.),
+                22. + (i / 3) as f32 * 34.,
+                434. / 3.,
+                30.,
+            );
             let label = format!("{title} ({count})");
-            let response = target(ui, r, &label, enabled);
-            if enabled && response.clicked() {
+            let response = target(ui, r, &label, enabled).on_hover_text(if enabled {
+                format!("可见 {} 张 · 隐藏 {hidden} 张", count - hidden)
+            } else {
+                batch.empty_reason(scope).to_owned()
+            });
+            if enabled && response.clicked() && self.scope != scope {
                 self.scope = scope;
+                self.include_hidden = false;
             }
             let (bg, border, fg) = if self.scope == scope {
-                (p.panel.lerp_to_gamma(ACCENT, 0.15), ACCENT, p.text)
+                (p.selected, p.accent, p.accent)
             } else {
                 (
                     if response.hovered() && enabled {
@@ -256,6 +272,32 @@ impl Export {
                 fg,
             );
         }
+        let (total, hidden) = batch.counts(self.scope);
+        if hidden > 0 {
+            // The dialog sizes itself from the footer. Keep this row off its layout cursor.
+            let mut row = ui.new_child(
+                egui::UiBuilder::new()
+                    .id_salt("export-hidden")
+                    .max_rect(rect(o, 0., 91., 210., 24.))
+                    .layout(egui::Layout::left_to_right(egui::Align::Center)),
+            );
+            row.checkbox(
+                &mut self.include_hidden,
+                format!("包含 {hidden} 张隐藏照片"),
+            );
+        } else {
+            self.include_hidden = false;
+        }
+        let visible = total - hidden;
+        let count = if self.include_hidden { total } else { visible };
+        ui.painter().text(
+            o + vec2(446., 103.),
+            Align2::RIGHT_CENTER,
+            format!("可见 {visible} 张 · 最终导出 {count} 张"),
+            FontId::proportional(12.),
+            p.text,
+        );
+        count
     }
 
     fn format(&mut self, ui: &mut Ui, p: Palette, o: Pos2) {
@@ -319,7 +361,7 @@ impl Export {
         );
     }
 
-    fn status(&self, ui: &Ui, p: Palette, pos: Pos2) -> f32 {
+    fn status(&mut self, ui: &mut Ui, p: Palette, pos: Pos2) -> f32 {
         let height = if self.busy() { 70. } else { 58. };
         let r = rect(pos, 0., 0., 446., height);
         ui.painter()
@@ -344,8 +386,8 @@ impl Export {
                 pos + vec2(368., 18.),
                 Align2::RIGHT_CENTER,
                 percent,
-                FontId::monospace(11.),
-                ACCENT,
+                FontId::monospace(12.),
+                p.accent,
             );
             let cancel = rect(pos, 376., 7., 59., 22.);
             if p.button(ui, cancel, "取消导出", false, 4, !run.cancel.is_cancelled())
@@ -364,7 +406,7 @@ impl Export {
             ui.painter().rect_filled(
                 rect(pos, 11., 32., 424. * run.progress.max(0.04), 6.),
                 3,
-                ACCENT,
+                p.accent,
             );
         }
         truncate(ui, label, &message, FontId::proportional(11.), p.text);
@@ -386,7 +428,19 @@ impl Export {
         } else {
             "悬停查看完整路径或错误详情".into()
         };
-        text(ui, r.left_bottom() + vec2(27., -18.), &hint, 10., p.subtle);
+        let mut line = rect(r.left_bottom(), 27., -27., 408., 18.);
+        if !self.output_dirs.is_empty() {
+            line.max.x -= 165.;
+            let mut child = ui.new_child(egui::UiBuilder::new().max_rect(rect(
+                r.right_bottom(),
+                -165.,
+                -29.,
+                154.,
+                25.,
+            )));
+            self.output_button(&mut child);
+        }
+        truncate(ui, line, &hint, FontId::proportional(11.), p.subtle);
         height
     }
 
@@ -468,17 +522,21 @@ fn slider(ui: &Ui, p: Palette, r: Rect, quality: &mut u32, enabled: bool) {
         }
     }
     slider.widget_info(|| egui::WidgetInfo::slider(enabled, *quality as f64, "JPEG 品质"));
-    let track = r.shrink2(vec2(1., 8.));
+    let track = r.shrink2(vec2(8., 11.));
     let end = start + (*quality - 50) as f32 / 50. * span;
-    let color = if enabled { ACCENT } else { p.muted };
+    let color = if enabled { p.accent } else { p.muted };
+    ui.painter().rect_filled(track, 1, p.strong);
+    ui.painter().rect_filled(track.with_max_x(end), 1, color);
+    let radius = if enabled && (slider.hovered() || slider.has_focus()) {
+        6.
+    } else {
+        5.
+    };
     ui.painter()
-        .rect_filled(track, 4, if enabled { p.text } else { p.hover });
-    ui.painter().rect_filled(track.with_max_x(end), 4, color);
-    ui.painter()
-        .circle_filled(egui::pos2(end, r.center().y), 7.5, color);
+        .circle(egui::pos2(end, r.center().y), radius, p.panel, (1.5, color));
 }
 
-fn open_folder(path: &Path) -> std::io::Result<()> {
+pub(super) fn open_folder(path: &Path) -> std::io::Result<()> {
     let tool = if cfg!(target_os = "windows") {
         "explorer"
     } else if cfg!(target_os = "macos") {

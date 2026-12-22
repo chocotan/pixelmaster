@@ -218,6 +218,7 @@ fn build_skin_texture_bank(
             "invalid skin texture proxy"
         );
         let mut allowed = vec![0; AREA];
+        let mut has_uncovered_support = false;
         let mut parse = vec![0; AREA];
         let mut grid = c.then(|| vec![0; AREA]);
         let mut material = plus.then(|| vec![0; AREA]);
@@ -261,15 +262,18 @@ fn build_skin_texture_bank(
                 {
                     continue;
                 }
+                let mut on_other_clothes = false;
                 if (0..bank.slots()).any(|other| {
                     if other == slot {
                         return false;
                     }
                     let t = bank.slot(p, other);
+                    on_other_clothes |= t[S::Clothes as usize] >= 128;
                     t[S::AllFace as usize].max(t[S::FaceSkin as usize]) >= 128
                 }) {
                     continue;
                 }
+                has_uncovered_support |= !on_other_clothes;
                 allowed[k] = 255;
                 parse[k] = skin;
                 let (Some(support), Some(organ)) = (&support, &organ) else {
@@ -283,6 +287,12 @@ fn build_skin_texture_bank(
                     m[k] = regions.pore_mask(u, v, mesh_variant, edge);
                 }
             }
+        }
+        // Another owner's costume can trigger a face detection. Reject only a
+        // fully covered candidate: partial garment overlap occurs on real faces.
+        if !has_uncovered_support && allowed.contains(&255) {
+            out.faces.push(face);
+            continue;
         }
         face.grid = grid.map(plane);
         face.protection = plane(allowed);

@@ -256,6 +256,21 @@ fn verify_contained_retouch_file(dir: &Path, key: &str) -> Result<()> {
 
 fn verify(snapshot: &ModelCatalogSnapshot, dir: &Path, key: &str) -> Result<()> {
     let rel = format!("retouch/{key}.onnx");
+    if matches!(key, "qyd" | "wocan_seg") {
+        return snapshot.verify_qyd_pair(dir);
+    }
+    if matches!(key, "hair_smooth_m0" | "hair_smooth_m1") {
+        return snapshot.verify_hair_smooth_head(dir, key);
+    }
+    if key == "jawline_enhance" {
+        for role in ["jawline_front_155", "jawline_side_318", "jawline_side_377"] {
+            snapshot.verify_jawline_head(dir, role)?;
+        }
+        return Ok(());
+    }
+    if matches!(key, "jawline_front_155" | "jawline_side_318" | "jawline_side_377") {
+        return snapshot.verify_jawline_head(dir, key);
+    }
     if let Ok(binding) = snapshot.verified_retouch_binding(dir, key) {
         return check_non_empty_file(&binding.path, &rel);
     }

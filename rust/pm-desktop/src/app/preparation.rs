@@ -48,6 +48,9 @@ impl Desktop {
             run.cancel.cancel();
             return;
         }
+        if !self.finish_exclusive_activity(true) {
+            return;
+        }
         let Some(doc) = self.doc.as_ref() else { return };
         let photos = doc
             .project
@@ -161,6 +164,10 @@ impl Preparation {
         self.run.is_some()
     }
 
+    pub fn can_retry(&self) -> bool {
+        !self.running() && (self.cancelled || self.error.is_some())
+    }
+
     pub fn label(&self) -> String {
         let Some(run) = &self.run else {
             return "准备整个项目".into();
@@ -175,8 +182,8 @@ impl Preparation {
         format!("{}/{} · 取消", self.done, self.total)
     }
 
-    pub fn poll(&mut self) {
-        let Some(run) = &self.run else { return };
+    pub fn poll(&mut self) -> Option<String> {
+        let run = self.run.as_ref()?;
         loop {
             match run.events.try_recv() {
                 Ok(Event::Photo(result)) => {
@@ -198,7 +205,7 @@ impl Preparation {
                     break;
                 }
                 Ok(Event::Finished) => break,
-                Err(mpsc::TryRecvError::Empty) => return,
+                Err(mpsc::TryRecvError::Empty) => return None,
                 Err(mpsc::TryRecvError::Disconnected) => {
                     self.error = Some("项目准备意外中断".into());
                     break;
@@ -206,6 +213,14 @@ impl Preparation {
             }
         }
         self.run = None;
+        let prepared = self.done - self.failed;
+        Some(if self.cancelled {
+            format!("已取消准备 · 成功 {prepared}/{} 张", self.total)
+        } else if self.error.is_some() {
+            format!("准备未完成 · 成功 {prepared}/{} 张，详见进度", self.total)
+        } else {
+            format!("项目准备完成 · 成功 {prepared} 张")
+        })
     }
 
     pub fn progress(&mut self, ui: &mut egui::Ui) {

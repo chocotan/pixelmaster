@@ -10,11 +10,11 @@ mod slider;
 mod widgets;
 pub(crate) use color::hsl_channel;
 pub use curve::curves;
-pub(crate) use slider::{beauty_slider, beauty_slider_colored, skin_texture_slider};
 pub use slider::slider;
 use slider::ResetSlider;
-pub(crate) use widgets::{section_with_count, switch as beauty_switch};
+pub(crate) use slider::{beauty_slider, beauty_slider_colored, skin_texture_slider};
 use widgets::*;
+pub(crate) use widgets::{disclosure, divider, section_with_count, switch};
 
 // A group reset must not replace the rest of the recipe or create an empty history entry.
 macro_rules! restore {
@@ -34,7 +34,7 @@ pub fn panel(
     let mut changed = false;
     ui.push_id(("adjust", &info.path), |ui| {
         ui.spacing_mut().item_spacing = vec2(0., 0.);
-        divider(ui, 12.);
+        divider(ui, 0.);
         if section(ui, "相机配置文件", |ui| changed |= profile(ui, photo, info)) {
             if info.is_raw {
                 changed |= photo.set_dcp_profile_path(None);
@@ -138,7 +138,7 @@ fn profile(ui: &mut Ui, photo: &mut PhotoEntry, info: &LoadedPhotoInfo) -> bool 
         ui.painter(),
         Rect::from_center_size(rect.left_center() + vec2(7., 0.), vec2(14., 14.)),
         "camera",
-        ACCENT,
+        palette.accent,
     );
     let origin = rect.left_center() + vec2(20., 0.);
     if camera.is_empty() {
@@ -146,13 +146,13 @@ fn profile(ui: &mut Ui, photo: &mut PhotoEntry, info: &LoadedPhotoInfo) -> bool 
             origin,
             Align2::LEFT_CENTER,
             "RAW / 相机配置文件",
-            FontId::proportional(11.),
+            FontId::proportional(13.),
             palette.subtle,
         );
     } else {
         let galley = ui.painter().layout_no_wrap(
             camera.clone(),
-            FontId::proportional(10.),
+            FontId::proportional(12.),
             palette.secondary,
         );
         let badge = Rect::from_min_size(
@@ -213,22 +213,26 @@ fn wb_preset_matches(p: &AdjustParams, preset: &LoadedWbPreset) -> bool {
 
 fn wb_preset_picker(ui: &mut Ui, p: &mut AdjustParams, info: &LoadedPhotoInfo) -> bool {
     let palette = Palette::get(ui.ctx());
-    let line = row(ui, 30.);
+    let line = row(ui, 36.);
     ui.painter().text(
         line.left_center(),
         Align2::LEFT_CENTER,
         "白平衡预设",
-        FontId::proportional(11.),
+        FontId::proportional(13.),
         palette.secondary,
     );
     let combo_w = (line.width() - 72.).max(110.);
     let combo_rect = Rect::from_min_size(
-        egui::pos2(line.right() - combo_w, line.center().y - 12.),
-        vec2(combo_w, 24.),
+        egui::pos2(line.right() - combo_w, line.center().y - 15.),
+        vec2(combo_w, 30.),
     );
     let as_shot = p.kelvin <= 0.0 && p.tint.abs() <= 1e-4;
     let matched = (!as_shot)
-        .then(|| info.wb_presets.iter().find(|preset| wb_preset_matches(p, preset)))
+        .then(|| {
+            info.wb_presets
+                .iter()
+                .find(|preset| wb_preset_matches(p, preset))
+        })
         .flatten();
     let selected = if as_shot {
         "拍摄原样".to_owned()
@@ -240,7 +244,7 @@ fn wb_preset_picker(ui: &mut Ui, p: &mut AdjustParams, info: &LoadedPhotoInfo) -
 
     let mut changed = false;
     let mut child = ui.new_child(UiBuilder::new().max_rect(combo_rect));
-    child.spacing_mut().interact_size.y = 24.;
+    child.spacing_mut().interact_size.y = combo_rect.height();
     egui::ComboBox::from_id_salt("raw-wb-preset")
         .width(combo_rect.width())
         .selected_text(selected)
@@ -292,7 +296,7 @@ fn effects(ui: &mut Ui, photo: &mut PhotoEntry, info: &LoadedPhotoInfo) -> bool 
                 changed |= amount(ui, "AI 原生降噪", &mut p.ai_denoise_amount, 0.);
             });
         }
-        if disclosure(ui, "降噪细节") {
+        if disclosure(ui, "降噪细节", false) {
             changed |= amount(ui, "颜色细节", &mut p.color_noise_detail, 50.);
             changed |= amount(ui, "颜色平滑", &mut p.color_noise_smoothness, 50.);
             changed |= amount(ui, "亮度细节", &mut p.noise_reduction_detail, 50.);

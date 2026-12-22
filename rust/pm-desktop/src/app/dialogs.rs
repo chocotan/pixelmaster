@@ -1,6 +1,6 @@
-use super::workspace::SyncScope;
 use super::*;
-use crate::library::widgets::Palette;
+use crate::{filmstrip::BatchScope, library::widgets::Palette};
+use anyhow::Context;
 use pm_engine::presets::EditPreset;
 
 impl Desktop {
@@ -34,6 +34,9 @@ impl Desktop {
                 self.editor.edit += 1;
                 self.editor.gesture = true;
                 self.commit(Some(&preset.name));
+                if !reset && self.error.is_none() {
+                    self.notify("预设已应用");
+                }
             }
             Err(e) => self.error = Some(format!("应用预设失败 · {e:#}")),
         }
@@ -55,32 +58,61 @@ impl Desktop {
             .ok_or_else(|| anyhow::anyhow!("没有选中照片"))?;
         let mut preset =
             EditPreset::capture("同步调整".into(), source.params, source.curves.clone())?;
-        if self.workspace.skip_global {
-            preset.adjustments.retain(|key, _| key == "applyCurve");
-        } else if self.workspace.skip_curves {
-            preset.adjustments.remove("applyCurve");
-        }
-        let doc = self.doc.as_mut().unwrap();
-        let changes = targets
-            .iter()
-            .map(|&i| preset.apply(doc.project.photos[i].params))
-            .collect::<Result<Vec<_>>>()?;
-        for (&i, (params, curves)) in targets.iter().zip(changes) {
-            let photo = &mut doc.project.photos[i];
+        let ws = &self.workspace;
+        // Follow the adjustment panel's sections, including both kinds of curves.
+        preset.adjustments.retain(|key, _| match key.as_str() {
+            "kelvin" | "temperature" | "tint" | "vibrance" | "saturation" | "hsl" | "bwEnabled"
+            | "bwMix" | "colorGrading" | "gradingBlending" | "gradingBalance" | "pointCount"
+            | "pointColors" | "calibRh" | "calibRs" | "calibGh" | "calibGs" | "calibBh"
+            | "calibBs" | "profileId" | "profileAmount" => !ws.skip_color,
+            "exposure" | "contrast" | "brightness" | "highlights" | "shadows" | "whites"
+            | "blacks" | "clarity" | "dehaze" | "levelsInBlack" | "levelsInWhite"
+            | "levelsGamma" | "levelsOutBlack" | "levelsOutWhite" => !ws.skip_tone,
+            k if k.starts_with("hdr") || k.starts_with("sdr") => !ws.skip_tone,
+            k if k == "applyCurve" || k.starts_with("parametric") => !ws.skip_curves,
+            _ => !ws.skip_global,
+        });
+        anyhow::ensure!(
+            !targets.is_empty() && !preset.adjustments.is_empty(),
+            "请先选择同步目标和调整项"
+        );
+        let photos = &mut self.doc.as_mut().context("工程已关闭")?.project.photos;
+        // History validation can fail too. Stage the complete edit before publishing any of it.
+        let mut changes = Vec::new();
+        for &i in targets {
+            anyhow::ensure!(i != self.editor.index, "同步目标包含源片");
+            let mut photo = photos.get(i).context("同步目标已移除")?.clone();
             let before = photo.editor_snapshot();
+            let (params, curves) = preset
+                .apply(photo.params)
+                .with_context(|| photo.path.display().to_string())?;
             photo.params = params;
-            if photo.dcp_profile_path().is_some() {
+            // Keep the destination's RAW profile. Other groups must not change profile_id.
+            if !ws.skip_color && photo.dcp_profile_path().is_some() {
                 photo.params.profile_id = 0.;
             }
-            if !self.workspace.skip_curves {
+            if !ws.skip_curves {
                 photo.curves = curves;
             }
             let after = photo.editor_snapshot();
-            if photo.history.record(before, after, Some(&preset.name))? {
-                self.modified += 1;
+            if photo
+                .history
+                .record(before, after, Some(&preset.name))
+                .with_context(|| photo.path.display().to_string())?
+            {
+                changes.push((i, photo));
             }
         }
-        self.notice = format!("已同步到 {} 张照片", targets.len());
+        let changed = changes.len();
+        for (i, photo) in changes {
+            photos[i] = photo;
+        }
+        self.modified += changed as u64;
+        self.notify(format!(
+            "同步完成 · 目标 {} 张，已更新 {changed} 张，{} 张无需更改",
+            targets.len(),
+            targets.len() - changed
+        ));
         Ok(())
     }
 
@@ -108,17 +140,27 @@ impl Desktop {
 
     fn progress(&mut self, ctx: &egui::Context) {
         if self.workspace.progress {
+            let mut retry = false;
             egui::Window::new("进度")
                 .open(&mut self.workspace.progress)
                 .collapsible(false)
                 .show(ctx, |ui| {
                     ui.set_width(345.);
+                    if self.file_op.is_some() {
+                        ui.label("正在处理项目文件…");
+                    }
                     self.workspace.preparation.progress(ui);
+                    if self.workspace.preparation.can_retry() {
+                        retry = ui
+                            .add_enabled(self.file_op.is_none(), egui::Button::new("重新准备项目"))
+                            .clicked();
+                    }
                     ui.label(if self.export.message.is_empty() {
                         "暂无导出任务"
                     } else {
                         &self.export.message
                     });
+                    self.export.output_button(ui);
                     if !self.notice.is_empty() {
                         ui.label(&self.notice);
                     }
@@ -126,6 +168,9 @@ impl Desktop {
                         self.export.open = true;
                     }
                 });
+            if retry {
+                self.prepare_project(ctx);
+            }
         }
     }
 
@@ -183,62 +228,177 @@ impl Desktop {
 
     fn sync_dialog(&mut self, ctx: &egui::Context, p: Palette) {
         if self.workspace.sync {
-            let count = self.doc.as_ref().unwrap().project.photos.len();
-            let source = self.editor.index;
+            let active = self.editor.index;
+            let Some((doc, source)) = self
+                .doc
+                .as_ref()
+                .and_then(|doc| doc.project.photos.get(active).map(|source| (doc, source)))
+            else {
+                self.workspace.sync = false;
+                self.workspace.sync_hidden = false;
+                self.workspace.sync_scope = Default::default();
+                self.error = Some("无法同步 · 当前源片不可用，请重新选择照片".into());
+                return;
+            };
+            let source_name = source
+                .path
+                .file_name()
+                .unwrap_or_default()
+                .to_string_lossy();
+            let thumbnail = self.strip.cached_thumbnail(&source.path);
+            let batch = self.strip.batch(doc, active).excluding_source();
+            let mut submit = None;
             let modal = p.dialog(egui::Id::new("sync")).show(ctx, |ui| {
-                ui.set_width(358.);
-                ui.spacing_mut().item_spacing = egui::vec2(12., 10.);
+                ui.set_width(470.);
+                ui.spacing_mut().item_spacing = egui::vec2(10., 8.);
                 ui.heading("同步配置");
                 ui.horizontal(|ui| {
-                    let scope = &mut self.workspace.sync_scope;
-                    ui.radio_value(scope, SyncScope::Selected, "已选照片");
-                    ui.radio_value(scope, SyncScope::Following, "当前照片之后");
-                    ui.radio_value(scope, SyncScope::All, "全部照片");
-                });
-                let targets: Vec<_> = match self.workspace.sync_scope {
-                    SyncScope::Selected => self
-                        .strip
-                        .selected
-                        .iter()
-                        .copied()
-                        .filter(|&i| i != source && i < count)
-                        .collect(),
-                    SyncScope::Following => (source + 1..count).collect(),
-                    SyncScope::All => (0..count).filter(|&i| i != source).collect(),
-                };
-                ui.separator();
-                let mut global = !self.workspace.skip_global;
-                let mut curves = !self.workspace.skip_curves;
-                ui.horizontal(|ui| {
-                    ui.checkbox(&mut global, "全局调色");
-                    ui.checkbox(&mut curves, "曲线");
-                });
-                self.workspace.skip_global = !global;
-                self.workspace.skip_curves = !curves;
-                ui.separator();
-                ui.horizontal(|ui| {
-                    ui.label(format!("目标：{} 张", targets.len()));
-                    if ui.button("取消").clicked() {
-                        self.workspace.sync = false;
+                    if let Some(texture) = thumbnail {
+                        let (frame, _) =
+                            ui.allocate_exact_size(egui::vec2(72., 48.), egui::Sense::hover());
+                        ui.painter().rect_filled(frame, 5, p.stage);
+                        let size = texture.size * (frame.size() / texture.size).min_elem();
+                        egui::Image::new(texture)
+                            .corner_radius(5)
+                            .paint_at(ui, egui::Rect::from_center_size(frame.center(), size));
                     }
-                    if ui
-                        .add_enabled(
-                            !targets.is_empty()
-                                && (global || curves)
-                                && !self.editor.is_modal_busy(),
-                            egui::Button::new("开始同步"),
+                    ui.vertical(|ui| {
+                        ui.add(
+                            egui::Label::new(
+                                egui::RichText::new(format!("源片 · {source_name}")).color(p.text),
+                            )
+                            .truncate(),
                         )
-                        .clicked()
+                        .on_hover_text(source.path.display().to_string());
+                        ui.colored_label(p.subtle, batch.selection_label());
+                    });
+                });
+                ui.colored_label(
+                    p.subtle,
+                    "下列范围均排除源片，后续照片按当前筛选和排序确定。",
+                );
+                let previous_scope = self.workspace.sync_scope;
+                ui.horizontal_wrapped(|ui| {
+                    for scope in BatchScope::SCOPES
+                        .into_iter()
+                        .filter(|&s| s != BatchScope::Current)
                     {
-                        if let Err(err) = self.sync_to(&targets) {
-                            self.error = Some(format!("同步失败 · {err:#}"));
-                        }
-                        self.workspace.sync = false;
+                        let (count, hidden) = batch.counts(scope);
+                        let label = if hidden > 0 {
+                            format!("{} ({count} · 隐藏 {hidden})", scope.label())
+                        } else {
+                            format!("{} ({count})", scope.label())
+                        };
+                        ui.radio_value(&mut self.workspace.sync_scope, scope, label);
                     }
                 });
+                if self.workspace.sync_scope != previous_scope {
+                    self.workspace.sync_hidden = false;
+                }
+                let scope = self.workspace.sync_scope;
+                let (total, hidden) = batch.counts(scope);
+                ui.horizontal(|ui| {
+                    if hidden > 0 {
+                        ui.checkbox(
+                            &mut self.workspace.sync_hidden,
+                            format!("包含 {hidden} 张隐藏照片"),
+                        );
+                    } else {
+                        self.workspace.sync_hidden = false;
+                    }
+                    if scope == BatchScope::All {
+                        ui.colored_label(p.warning, "已选择全工程，请核对最终同步数量。");
+                    } else if hidden == 0 {
+                        ui.colored_label(p.subtle, "此范围没有隐藏目标。");
+                    }
+                });
+                let visible = total - hidden;
+                let included = if self.workspace.sync_hidden {
+                    hidden
+                } else {
+                    0
+                };
+                let count = visible + included;
+                ui.separator();
+                let mut color = !self.workspace.skip_color;
+                let mut tone = !self.workspace.skip_tone;
+                let mut curves = !self.workspace.skip_curves;
+                let mut global = !self.workspace.skip_global;
+                ui.horizontal_wrapped(|ui| {
+                    ui.checkbox(&mut color, "颜色");
+                    ui.checkbox(&mut tone, "影调");
+                    ui.checkbox(&mut curves, "曲线");
+                    ui.checkbox(&mut global, "其余全局调整");
+                });
+                self.workspace.skip_color = !color;
+                self.workspace.skip_tone = !tone;
+                self.workspace.skip_curves = !curves;
+                self.workspace.skip_global = !global;
+                ui.separator();
+                ui.label(format!(
+                    "可见 {visible} 张 · 包含隐藏 {included} 张 · 最终同步 {count} 张"
+                ));
+                ui.horizontal(|ui| {
+                    ui.colored_label(p.subtle, "目标");
+                    if count == 0 {
+                        ui.colored_label(p.subtle, "暂无照片");
+                    }
+                    let width = if count == 1 { 400. } else { 150. };
+                    for index in batch
+                        .preview(scope, self.workspace.sync_hidden)
+                        .into_iter()
+                        .flatten()
+                    {
+                        let path = &doc.project.photos[index].path;
+                        let name = path.file_name().unwrap_or_default().to_string_lossy();
+                        ui.add_sized([width, 20.], egui::Label::new(name.as_ref()).truncate())
+                            .on_hover_text(path.display().to_string());
+                    }
+                    if count > 2 {
+                        ui.colored_label(p.subtle, format!("另 {} 张", count - 2));
+                    }
+                });
+                let any_group = color || tone || curves || global;
+                if count == 0 {
+                    ui.colored_label(p.warning, batch.empty_reason(scope));
+                } else if !any_group {
+                    ui.colored_label(p.warning, "请至少选择一组调整项。");
+                } else {
+                    ui.colored_label(
+                        p.subtle,
+                        "保留每张照片的 DCP 和局部调整，可在目标照片的历史中撤销。",
+                    );
+                }
+                ui.add_space(4.);
+                let (footer, _) = ui.allocate_exact_size(
+                    egui::vec2(ui.available_width(), 36.),
+                    egui::Sense::hover(),
+                );
+                let action = footer.with_min_x(footer.right() - 152.);
+                let cancel = footer
+                    .with_min_x(action.left() - 106.)
+                    .with_max_x(action.left() - 10.);
+                if p.button(ui, cancel, "取消", false, 6, true).clicked() {
+                    self.workspace.sync = false;
+                }
+                let enabled = count > 0 && any_group && !self.editor.is_modal_busy();
+                if p.button(ui, action, &format!("开始同步 ({count})"), true, 6, enabled)
+                    .clicked()
+                    && enabled
+                {
+                    submit = Some(batch.targets(scope, self.workspace.sync_hidden));
+                    self.workspace.sync = false;
+                }
             });
-            if modal.should_close() {
+            if let Some(targets) = submit {
+                if let Err(err) = self.sync_to(&targets) {
+                    self.error = Some(format!("同步失败 · {err:#}"));
+                }
+            }
+            if modal.should_close() || !self.workspace.sync {
                 self.workspace.sync = false;
+                self.workspace.sync_hidden = false;
+                self.workspace.sync_scope = Default::default();
             }
         }
     }

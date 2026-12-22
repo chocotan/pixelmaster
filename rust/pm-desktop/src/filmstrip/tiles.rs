@@ -1,7 +1,7 @@
 use super::{Action, Document, Filmstrip, Flag};
 use crate::{
     icons::paint,
-    library::widgets::{target, truncate, Palette, ACCENT},
+    library::widgets::{target, truncate, Palette},
     widgets::at,
 };
 use egui::{
@@ -13,7 +13,6 @@ use std::{
     sync::mpsc,
 };
 
-const MULTI: Color32 = Color32::from_rgb(74, 158, 255);
 type Thumb = Result<egui::ColorImage, String>;
 
 #[derive(Default)]
@@ -87,6 +86,14 @@ impl Thumbnails {
 }
 
 impl Filmstrip {
+    pub fn cached_thumbnail(&self, path: &Path) -> Option<egui::load::SizedTexture> {
+        let (_, texture) = self.thumbs.images.get(path)?;
+        texture
+            .as_ref()
+            .ok()
+            .map(egui::load::SizedTexture::from_handle)
+    }
+
     pub(super) fn tile(
         &mut self,
         ui: &mut Ui,
@@ -97,21 +104,16 @@ impl Filmstrip {
         grid: bool,
     ) -> Option<Action> {
         let p = Palette::get(ui.ctx());
-        let index = if grid {
-            self.grid.visible[pos]
-        } else {
-            self.strip.visible[pos]
-        };
+        let index = self.view.visible[pos];
         let photo = &doc.project.photos[index];
         let name = photo.path.file_name().unwrap_or_default().to_string_lossy();
         let ui = &ui.new_child(UiBuilder::new().id_salt(("photo", grid, index)).max_rect(r));
-        let selected = index != active && self.selected.binary_search(&index).is_ok();
+        let current = index == active;
+        let selected = !current && self.selected.binary_search(&index).is_ok();
         let hot = ui.rect_contains_pointer(r);
         let body = target(ui, r, &name, true);
-        let border = if index == active {
-            ACCENT
-        } else if selected {
-            MULTI
+        let border = if current || selected {
+            p.accent
         } else if hot {
             p.strong
         } else if grid {
@@ -124,8 +126,8 @@ impl Filmstrip {
         painter.rect(
             r,
             radius,
-            if grid { p.panel } else { p.base },
-            (2., border),
+            if selected { p.selected } else { p.panel },
+            (if current { 2. } else { 1. }, border),
             StrokeKind::Inside,
         );
         let mut image = r.shrink(2.);
@@ -144,12 +146,12 @@ impl Filmstrip {
         };
         let thumb = self.thumbs.get(ui.ctx(), &photo.path, self.cache.as_ref());
         if let Some(Ok(tex)) = thumb {
-            // Center-crop in texture space so both formats use the same texture.
-            let ratio = image.size() / tex.size_vec2();
-            let uv = Rect::from_center_size(pos2(0.5, 0.5), ratio / ratio.max_elem());
+            let scale = (image.size() / tex.size_vec2()).min_elem();
+            let fitted = Rect::from_center_size(image.center(), tex.size_vec2() * scale);
+            painter.rect_filled(image, corners, p.stage);
             painter.add(
-                egui::epaint::RectShape::filled(image, corners, Color32::WHITE)
-                    .with_texture(tex.id(), uv),
+                egui::epaint::RectShape::filled(fitted, corners, Color32::WHITE)
+                    .with_texture(tex.id(), Rect::from_min_max(pos2(0., 0.), pos2(1., 1.))),
             );
         } else {
             painter.rect_filled(image, corners, p.base);
@@ -186,12 +188,12 @@ impl Filmstrip {
             } else {
                 image.min + vec2(10., 10.)
             };
-            painter.circle_filled(center, 8., MULTI);
+            painter.circle_filled(center, 8., p.accent);
             paint(
                 painter,
                 Rect::from_center_size(center, vec2(10., 10.)),
                 "check",
-                Color32::WHITE,
+                p.on_accent,
             );
         }
         if !grid
@@ -210,7 +212,7 @@ impl Filmstrip {
         let remove = target(ui, close, hint, true).on_hover_text(hint);
         if hot || remove.has_focus() {
             let bg = if remove.hovered() {
-                ACCENT
+                p.danger
             } else {
                 Color32::from_black_alpha(if grid { 191 } else { 204 })
             };
@@ -219,7 +221,11 @@ impl Filmstrip {
                 painter,
                 Rect::from_center_size(close.center(), vec2(12., 12.)),
                 glyph,
-                Color32::WHITE,
+                if remove.hovered() {
+                    p.on_accent
+                } else {
+                    Color32::WHITE
+                },
             );
         }
         if remove.clicked() {
@@ -233,7 +239,7 @@ impl Filmstrip {
         }
         if grid {
             let file = at(r, 10., image.height() + 10., r.width() - 20., 17.);
-            truncate(ui, file, &name, FontId::proportional(11.), p.text);
+            truncate(ui, file, &name, FontId::proportional(13.), p.text);
             if ui.rect_contains_pointer(file) {
                 body.clone().on_hover_text(name.as_ref());
             }
@@ -267,7 +273,7 @@ impl Filmstrip {
             }
         }
         if body.clicked() {
-            self.select(ui, active, pos, grid, grid && body.double_clicked())
+            self.select(ui, active, pos, grid && body.double_clicked())
         } else {
             None
         }

@@ -172,6 +172,12 @@ impl Session {
             let strengths = retouch::released_degrees(params, Some(dir));
             for (i, degree) in strengths.iter().enumerate() {
                 if *degree == 0.0 { continue; }
+                if retouch::STAGE_SPECS[i].preset == pm_ai::retouch_endpoint::RetouchPreset::HairSmooth {
+                    for path in pm_ai::model_paths::ModelCatalogSnapshot::capture_runtime()?.hair_smooth_paths(dir)? {
+                        files.push(FilePin::capture(&path)?);
+                    }
+                    continue;
+                }
                 let paths = pm_ai::model_paths::resolve_retouch_paths(dir, retouch::STAGE_SPECS[i].preset.key());
                 files.push(FilePin::capture(&paths.model)?);
                 if let Some(ext) = crate::cache_hub::external_weights_candidate(&paths.model) {

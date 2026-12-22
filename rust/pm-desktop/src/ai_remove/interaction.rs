@@ -1,7 +1,7 @@
 //! Strategy-based canvas pointer & keyboard interaction for AI Object & Passerby Removal.
 
 use super::{AiRemove, ObjectTool, PanelEvent, SubMode, SubmitSpec};
-use crate::{layout::CanvasControls, stroke_preview::LiveStroke, style::ACCENT};
+use crate::{stroke_preview::LiveStroke, style::ACCENT};
 use egui::{Color32, CursorIcon, Key, Painter, Pos2, Rect, Response, Vec2};
 use pm_sdk::{AiRemoveEngine, AiRemoveRequest, MaskTarget, Sam2Point};
 
@@ -103,31 +103,25 @@ impl AiRemove {
                 return;
             }
             if !focused && !i.modifiers.shift {
-                let esc = i.events.iter().any(|e| {
-                    matches!(
-                        e,
-                        egui::Event::Key {
-                            key: Key::Escape,
-                            pressed: true,
-                            repeat: false,
-                            ..
-                        }
-                    )
+                let pressed = |key| i.events.iter().any(|e| {
+                    matches!(e, egui::Event::Key { key: k, pressed: true, repeat: false, .. } if *k == key)
                 });
-                if esc {
+                if pressed(Key::Escape) {
                     if self.is_busy() {
                         event = Some(PanelEvent::CancelTask);
-                        return;
+                    } else if self.gesture.active() {
+                        self.cancel_gesture();
+                    } else if self.erase_back {
+                        self.erase_back = false;
+                    } else if self.passerby_edit_mask {
+                        self.passerby_edit_mask = false;
+                    } else {
+                        event = Some(PanelEvent::RequestClose);
                     }
-                    if self.gesture.active() {
-                        self.gesture.cancel();
-                        return;
-                    }
-                    if self.has_mask || !self.points.is_empty() || self.box_norm.is_some() {
-                        event = Some(PanelEvent::Submit(self.build_clear_selection_spec()));
-                        return;
-                    }
-                    event = Some(PanelEvent::Close(true));
+                    return;
+                }
+                if pressed(Key::Enter) && !i.pointer.any_down() && !self.gesture.active() && !self.is_busy() {
+                    event = Some(PanelEvent::Apply);
                     return;
                 }
             }
@@ -175,17 +169,23 @@ impl AiRemove {
             self.paint_overlay(&painter, rect);
         }
 
-        if !allow_interact || !response.enabled() {
+        if self.replay_paused() || !allow_interact || !response.enabled() {
             self.gesture.cancel();
             return None;
         }
 
         let mode = self.interaction_mode();
         match mode {
-            InteractionMode::SmartSelect => self.interact_smart_select(response, &painter, rect, visible),
-            InteractionMode::MaskBrush { target, add } => {
-                self.interact_brush(response, &painter, rect, visible, BrushKind::Mask { target, add })
+            InteractionMode::SmartSelect => {
+                self.interact_smart_select(response, &painter, rect, visible)
             }
+            InteractionMode::MaskBrush { target, add } => self.interact_brush(
+                response,
+                &painter,
+                rect,
+                visible,
+                BrushKind::Mask { target, add },
+            ),
             InteractionMode::EraseBack => {
                 self.interact_brush(response, &painter, rect, visible, BrushKind::EraseBack)
             }
@@ -204,8 +204,6 @@ impl AiRemove {
     ) -> Option<PanelEvent> {
         let sam2_ok = self.availability().is_none_or(|a| a.sam2_ready());
         let ctx = &response.ctx;
-        let controls = CanvasControls::new(response.rect, false);
-        let on_photo = |p: Pos2| visible.contains(p) && !controls.contains(p);
         let uv = |p: Pos2| ((p - rect.min) / rect.size()).clamp(Vec2::ZERO, Vec2::splat(1.0));
         let over_image = ctx.rect_contains_pointer(response.layer_id, visible);
 
@@ -237,7 +235,7 @@ impl AiRemove {
             )
         });
 
-        if hover.is_some_and(|p| on_photo(p) && over_image) {
+        if hover.is_some_and(|p| visible.contains(p) && over_image) {
             ctx.set_cursor_icon(if self.is_busy() {
                 CursorIcon::Wait
             } else if sam2_ok {
@@ -252,9 +250,9 @@ impl AiRemove {
             return None;
         }
 
-        if let Some(rp) = right_press.filter(|p| {
-            on_photo(*p) && ctx.layer_id_at(*p) == Some(response.layer_id)
-        }) {
+        if let Some(rp) = right_press
+            .filter(|p| visible.contains(*p) && ctx.layer_id_at(*p) == Some(response.layer_id))
+        {
             let p = uv(rp);
             self.points.push(Sam2Point {
                 x: p.x,
@@ -264,9 +262,9 @@ impl AiRemove {
             return Some(PanelEvent::Submit(self.build_segment_spec()));
         }
 
-        if let Some((origin, alt)) = left_press.filter(|(p, _)| {
-            on_photo(*p) && ctx.layer_id_at(*p) == Some(response.layer_id)
-        }) {
+        if let Some((origin, alt)) = left_press
+            .filter(|(p, _)| visible.contains(*p) && ctx.layer_id_at(*p) == Some(response.layer_id))
+        {
             let origin_uv = uv(origin);
             self.gesture.box_drag = Some(BoxDrag {
                 origin_pos: origin,
@@ -328,8 +326,6 @@ impl AiRemove {
         kind: BrushKind,
     ) -> Option<PanelEvent> {
         let ctx = &response.ctx;
-        let controls = CanvasControls::new(response.rect, false);
-        let on_photo = |p: Pos2| visible.contains(p) && !controls.contains(p);
         let uv = |p: Pos2| ((p - rect.min) / rect.size()).clamp(Vec2::ZERO, Vec2::splat(1.0));
         let over_image = ctx.rect_contains_pointer(response.layer_id, visible);
 
@@ -390,7 +386,7 @@ impl AiRemove {
 
         if !self.is_busy() {
             if let Some((origin, press_alt)) = press.filter(|(p, _)| {
-                on_photo(*p) && ctx.layer_id_at(*p) == Some(response.layer_id)
+                visible.contains(*p) && ctx.layer_id_at(*p) == Some(response.layer_id)
             }) {
                 let start = uv(origin);
                 let drag = BrushDrag {
@@ -413,7 +409,7 @@ impl AiRemove {
         }
 
         if let Some(drag) = &mut self.gesture.brush {
-            if let Some(p) = pos.filter(|p| on_photo(*p)) {
+            if let Some(p) = pos.filter(|p| visible.contains(*p)) {
                 let next_uv = uv(p);
                 let last = drag.points.last().map(Vec2::from).unwrap_or(next_uv);
                 let dist = ((next_uv - last) * rect.size()).length();
@@ -431,13 +427,17 @@ impl AiRemove {
             drag.preview.paint(painter);
         }
 
-        if let Some(p) = hover.filter(|p| on_photo(*p) && over_image) {
+        if let Some(p) = hover.filter(|p| visible.contains(*p) && over_image) {
             ctx.set_cursor_icon(if self.is_busy() {
                 CursorIcon::Wait
             } else {
                 CursorIcon::None
             });
-            painter.circle_stroke(p, screen_radius + 1.0, (1.2, Color32::from_black_alpha(170)));
+            painter.circle_stroke(
+                p,
+                screen_radius + 1.0,
+                (1.2, Color32::from_black_alpha(170)),
+            );
             painter.circle_stroke(p, screen_radius, (1.4, ring_color));
             if matches!(kind, BrushKind::EraseBack) && self.erase_back_feather > 5.0 {
                 let inner = screen_radius * (1.0 - 0.8 * self.erase_back_feather / 100.0);
@@ -515,14 +515,12 @@ impl AiRemove {
         visible: Rect,
     ) -> Option<PanelEvent> {
         let ctx = &response.ctx;
-        let controls = CanvasControls::new(response.rect, false);
-        let on_photo = |p: Pos2| visible.contains(p) && !controls.contains(p);
         let over_image = ctx.rect_contains_pointer(response.layer_id, visible);
         let hover = ctx.input(|i| i.pointer.hover_pos());
         let uv = |p: Pos2| (p - rect.min) / rect.size();
 
         let hit_id = hover
-            .filter(|p| on_photo(*p) && over_image)
+            .filter(|p| visible.contains(*p) && over_image)
             .and_then(|p| self.hit_test_candidate(uv(p)));
         self.gesture.hovered_person_id = hit_id;
 
@@ -538,7 +536,10 @@ impl AiRemove {
             return None;
         }
         if response.clicked_by(egui::PointerButton::Primary) {
-            if let Some(pos) = response.interact_pointer_pos().filter(|p| on_photo(*p)) {
+            if let Some(pos) = response
+                .interact_pointer_pos()
+                .filter(|p| visible.contains(*p))
+            {
                 if let Some(id) = self.hit_test_candidate(uv(pos)) {
                     self.toggle_candidate(id);
                     ctx.request_repaint();

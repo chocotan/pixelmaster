@@ -120,7 +120,7 @@ pub(crate) fn build_face_hlf_data(
         // Canonical 384x384 erode(5x5 RECT) -> blur(7x7, BORDER_REFLECT_101).
         let canonical = resize_f32_to_u8(&raw_crop, crop_side, crop_side, CANONICAL_MASK_SIZE, CANONICAL_MASK_SIZE);
         let eroded = erode_rect_5x5(&canonical, CANONICAL_MASK_SIZE, CANONICAL_MASK_SIZE);
-        let feathered = box_blur_7x7_reflect101(&eroded, CANONICAL_MASK_SIZE, CANONICAL_MASK_SIZE);
+        let feathered = box_blur_reflect101(&eroded, CANONICAL_MASK_SIZE, CANONICAL_MASK_SIZE, 3);
         let pure_crop = resize_u8(&feathered, CANONICAL_MASK_SIZE, CANONICAL_MASK_SIZE, crop_side, crop_side);
 
         let (mut mx0, mut my0, mut mx1, mut my1, mut active_count) = (pw, ph, 0usize, 0usize, 0usize);
@@ -287,7 +287,7 @@ fn build_state318_512(
 }
 
 /// Even-odd scanline polygon rasterizer (handles concave nose/brow polygon cleanly).
-fn fill_polygon_u8(buf: &mut [u8], w: usize, h: usize, poly: &[[f32; 2]], value: u8) {
+pub(crate) fn fill_polygon_u8(buf: &mut [u8], w: usize, h: usize, poly: &[[f32; 2]], value: u8) {
     let n = poly.len();
     if n < 3 || w == 0 || h == 0 {
         return;
@@ -366,7 +366,7 @@ fn triangular_blur_2d_u8(src: &[u8], w: usize, h: usize, radius: usize) -> Vec<u
 }
 
 /// Separable 5x5 rectangular morphological erosion matching OpenCV `cv::erode(MORPH_RECT, 5x5)`.
-fn erode_rect_5x5(src: &[u8], w: usize, h: usize) -> Vec<u8> {
+pub(crate) fn erode_rect_5x5(src: &[u8], w: usize, h: usize) -> Vec<u8> {
     let mut tmp = vec![0u8; w * h];
     for y in 0..h {
         let row = &src[y * w..(y + 1) * w];
@@ -413,8 +413,9 @@ fn reflect101(mut idx: isize, len: isize) -> usize {
     }
 }
 
-/// Exact 7x7 normalized box filter with `BORDER_REFLECT_101` matching `cv::blur(7x7)`.
-fn box_blur_7x7_reflect101(src: &[u8], w: usize, h: usize) -> Vec<u8> {
+/// Normalized square box filter with `BORDER_REFLECT_101`.
+pub(crate) fn box_blur_reflect101(src: &[u8], w: usize, h: usize, radius: isize) -> Vec<u8> {
+    let area = (2 * radius + 1).pow(2) as u32;
     let mut tmp = vec![0u32; w * h];
     let wi = w as isize;
     let hi = h as isize;
@@ -424,7 +425,7 @@ fn box_blur_7x7_reflect101(src: &[u8], w: usize, h: usize) -> Vec<u8> {
         for x in 0..w {
             let xi = x as isize;
             let mut sum = 0u32;
-            for dx in -3..=3isize {
+            for dx in -radius..=radius {
                 sum += u32::from(row[reflect101(xi + dx, wi)]);
             }
             out[x] = sum;
@@ -436,10 +437,10 @@ fn box_blur_7x7_reflect101(src: &[u8], w: usize, h: usize) -> Vec<u8> {
         let out = &mut dst[y * w..(y + 1) * w];
         for x in 0..w {
             let mut sum = 0u32;
-            for dy in -3..=3isize {
+            for dy in -radius..=radius {
                 sum += tmp[reflect101(yi + dy, hi) * w + x];
             }
-            out[x] = ((sum + 24) / 49).min(255) as u8;
+            out[x] = ((sum + area / 2) / area).min(255) as u8;
         }
     }
     dst

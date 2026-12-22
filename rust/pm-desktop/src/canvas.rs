@@ -1,8 +1,8 @@
 mod histogram;
 
 use crate::{
+    library::widgets::Palette,
     render::{Frame, Target},
-    style,
 };
 use egui::{self, Color32, Pos2, Rect, Sense, TextureHandle, TextureOptions, Vec2};
 use pm_render_contract::RenderExtent;
@@ -114,7 +114,7 @@ impl Canvas {
                 egui::Align2::CENTER_CENTER,
                 "正在准备照片…",
                 egui::FontId::proportional(14.),
-                style::MUTED,
+                Palette::get(ui.ctx()).muted,
             );
             return false;
         };
@@ -307,12 +307,7 @@ impl Canvas {
         }
     }
 
-    pub fn has_direct_for(
-        &self,
-        source: u64,
-        edit: u64,
-        region: Option<ViewportRect>,
-    ) -> bool {
+    pub fn has_direct_for(&self, source: u64, edit: u64, region: Option<ViewportRect>) -> bool {
         if let Some(r) = region {
             self.direct_tile.is_some()
                 && self.tile_target.is_some_and(|t| {
@@ -467,51 +462,76 @@ impl Canvas {
         }
     }
 
-    pub fn toolbar(
-        &mut self,
-        ui: &mut egui::Ui,
-        controls: &crate::layout::CanvasControls,
-        before: bool,
-    ) {
-        use crate::widgets::{at, button, Look};
-        let label = format!(
-            "{}{}%",
-            if self.zoom.is_none() { "适应  " } else { "" },
-            (self.scale * 100.).round() as i32
-        );
-        let zoom = button(
+    pub fn toolbar(&mut self, ui: &mut egui::Ui, compact: bool, before: bool) {
+        use crate::widgets::{at, button, button_with_id, line, Look};
+        let r = ui.max_rect();
+        let w = if compact { 64. } else { 70. };
+        let split_w = if compact { 64. } else { 100. };
+        let fit = at(r, r.width() - w, 8., w, 32.);
+        let plus = at(fit, -36., 0., 32., 32.);
+        let scale = at(plus, -58., 0., 58., 32.);
+        let minus = at(scale, -32., 0., 32., 32.);
+        let original = at(minus, -16. - w, 0., w, 32.);
+        let split = at(original, -4. - split_w, 0., split_w, 32.);
+        let divider = minus.left_center() - egui::vec2(8., 0.);
+        line(
             ui,
-            controls.zoom,
-            "maximize-2",
-            &label,
-            "适应窗口 · Ctrl + 0",
-            Look::Float,
+            divider - egui::vec2(0., 9.),
+            divider + egui::vec2(0., 9.),
         );
-        crate::icons::paint(
-            ui.painter(),
-            at(controls.zoom, controls.zoom.width() - 24., 10., 12., 12.),
-            "chevron-down",
-            style::MUTED,
+        if button(
+            ui,
+            split,
+            "columns-2",
+            if compact { "分屏" } else { "分屏对比" },
+            "分屏对比 · 拖动分隔线对比修改前后",
+            if self.split { Look::Active } else { Look::Flat },
+        )
+        .clicked()
+        {
+            self.split = !self.split;
+        }
+        let held = before || (self.original && ui.input(|i| i.pointer.primary_down()));
+        let response = button_with_id(
+            ui,
+            ui.id().with("hold-original"),
+            original,
+            "eye",
+            "原图",
+            "按住鼠标或反斜杠对比原图",
+            if held { Look::Active } else { Look::Flat },
+        );
+        let down = response.is_pointer_button_down_on()
+            && ui.input(|i| i.focused && i.pointer.primary_down());
+        if down != self.original {
+            ui.ctx().request_repaint();
+        }
+        self.original = down;
+        if button(ui, minus, "minus", "", "缩小 · Ctrl + -", Look::Flat).clicked() {
+            self.step_zoom(0.8);
+        }
+        let label = format!("{:.0}%", self.scale * 100.);
+        let zoom = button_with_id(
+            ui,
+            ui.id().with("zoom-button"),
+            scale,
+            "",
+            &label,
+            "选择缩放比例",
+            Look::Flat,
         );
         let id = ui.id().with("zoom");
         if zoom.clicked() {
-            if zoom
-                .interact_pointer_pos()
-                .is_some_and(|p| p.x < controls.zoom.left() + 31.)
-            {
-                self.fit();
-            } else {
-                ui.memory_mut(|m| m.toggle_popup(id));
-            }
+            ui.memory_mut(|m| m.toggle_popup(id));
         }
         egui::popup::popup_above_or_below_widget(
             ui,
             id,
             &zoom,
-            egui::AboveOrBelow::Above,
+            egui::AboveOrBelow::Below,
             egui::PopupCloseBehavior::CloseOnClick,
             |ui| {
-                ui.set_min_width(controls.zoom.width().max(108.));
+                ui.set_min_width(108.);
                 ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
                 if ui
                     .selectable_label(self.zoom.is_none(), "适应窗口")
@@ -532,39 +552,12 @@ impl Canvas {
                 }
             },
         );
-        if button(
-            ui,
-            controls.split,
-            "columns-2",
-            "分屏对比",
-            "拖动分隔线对比修改前后",
-            if self.split {
-                Look::Active
-            } else {
-                Look::Float
-            },
-        )
-        .clicked()
-        {
-            self.split = !self.split;
+        if button(ui, plus, "plus", "", "放大 · Ctrl + +", Look::Flat).clicked() {
+            self.step_zoom(1.25);
         }
-        let id = ui.id().with("hold-original");
-        let held = before || (self.original && ui.input(|i| i.pointer.primary_down()));
-        let original = crate::widgets::button_with_id(
-            ui,
-            id,
-            controls.original,
-            if held { "eye" } else { "square-filled" },
-            if held { "原图" } else { "按住原图" },
-            "按住鼠标或反斜杠对比原图",
-            if held { Look::Active } else { Look::Float },
-        );
-        let down = original.is_pointer_button_down_on()
-            && ui.input(|i| i.focused && i.pointer.primary_down());
-        if down != self.original {
-            ui.ctx().request_repaint();
+        if button(ui, fit, "scan", "适应", "适应窗口 · Ctrl + 0", Look::Flat).clicked() {
+            self.fit();
         }
-        self.original = down;
     }
 
     pub fn target(
@@ -669,12 +662,6 @@ impl Canvas {
 
     /// Process zoom/pan input before `direct_preview()` so same-frame GPU grading sees the latest view.
     pub fn interact(&mut self, ui: &mut egui::Ui, allow_pan: bool) -> CanvasView {
-        // Resolve pointer capture before painting; the floating toolbar is drawn last.
-        self.original = ui.input(|i| i.focused && i.pointer.primary_down())
-            && ui
-                .ctx()
-                .read_response(ui.id().with("hold-original"))
-                .is_some_and(|r| r.is_pointer_button_down_on());
         let (viewport, response) = ui.allocate_exact_size(
             ui.available_size().max(Vec2::splat(1.)),
             Sense::click_and_drag(),
@@ -774,7 +761,7 @@ impl Canvas {
                 egui::Align2::CENTER_CENTER,
                 "正在准备照片…",
                 egui::FontId::proportional(16.),
-                style::MUTED,
+                Palette::get(ui.ctx()).muted,
             );
             return None;
         };
@@ -807,12 +794,16 @@ impl Canvas {
                     {
                         painter.image(id, rect, UV, Color32::WHITE);
                     }
-                    let pos = rect.min
-                        + egui::vec2(region.x as f32, region.y as f32) / full * display;
-                    let scaled = egui::vec2(region.width as f32, region.height as f32)
-                        / full
-                        * display;
-                    painter.image(live_id, Rect::from_min_size(pos, scaled), UV, Color32::WHITE);
+                    let pos =
+                        rect.min + egui::vec2(region.x as f32, region.y as f32) / full * display;
+                    let scaled =
+                        egui::vec2(region.width as f32, region.height as f32) / full * display;
+                    painter.image(
+                        live_id,
+                        Rect::from_min_size(pos, scaled),
+                        UV,
+                        Color32::WHITE,
+                    );
                 }
             }
         } else {
@@ -840,10 +831,8 @@ impl Canvas {
                 .direct_tile
                 .or_else(|| self.tile.as_ref().map(TextureHandle::id));
             if let (Some(tile), Some(region)) = (tile, self.tile_target.and_then(|t| t.region)) {
-                let pos =
-                    rect.min + egui::vec2(region.x as f32, region.y as f32) / full * display;
-                let scaled =
-                    egui::vec2(region.width as f32, region.height as f32) / full * display;
+                let pos = rect.min + egui::vec2(region.x as f32, region.y as f32) / full * display;
+                let scaled = egui::vec2(region.width as f32, region.height as f32) / full * display;
                 painter.image(tile, Rect::from_min_size(pos, scaled), UV, Color32::WHITE);
             }
         }

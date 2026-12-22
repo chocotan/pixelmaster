@@ -1,6 +1,7 @@
 mod ai_remove;
 mod chrome;
 mod dialogs;
+mod feedback;
 mod files;
 mod framing;
 mod manual;
@@ -51,7 +52,7 @@ enum FileResult {
     Open(Box<Document>),
     Append(Vec<PathBuf>),
     Refresh,
-    Saved(u64),
+    Saved { version: u64, photos: usize },
 }
 
 pub struct Desktop {

@@ -54,7 +54,7 @@ pub struct ExportResourceBorrow<'a> {
 impl ExportResourceBorrow<'_> {
     pub fn original_reader(&self) -> OriginalLinearReader<'_> { OriginalLinearReader::new(self.source) }
     pub fn source_input_descriptor(&self,portrait:&crate::uniforms::portrait::PortraitParams,hdr:bool)->crate::export::SourceDescriptor {
-        let active=crate::passes::portrait_beauty::composition::native_enabled(&portrait.beauty)||!portrait.skin.is_identity()||!portrait.makeup.is_identity();
+        let active=crate::passes::portrait_beauty::composition::native_enabled(&portrait.beauty)||!portrait.skin.is_identity()||portrait.makeup.needs_wide_input();
         let coverage=self.sidecars.export_mask_banks().0.is_some_and(|(_,b)|b.iter().any(|v|*v>0));
         let repair=self.sidecars.repair_host().is_some_and(|b|!b.header.patches.is_empty());
         let wide=hdr||self.source.is_f32()||self.source.alpha_is_wide()||repair||(active&&coverage);

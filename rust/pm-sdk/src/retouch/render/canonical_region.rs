@@ -184,6 +184,87 @@ impl Session {
         let sampled = Instant::now();
         let strengths = released_degrees(params, self.config.retouch_models_dir.as_deref());
         let sub = SparseSubParams::from_params(params);
+        let native_hyq = strengths[StageId::Hyq.index()] > 0.0
+            && features::Hyq::enabled(self.config.retouch_models_dir.as_deref());
+        let native_qyd = strengths[StageId::Qyd.index()] > 0.0;
+        let native_textured = strengths[StageId::Textured.index()] != 0.0;
+        let native_hair = strengths[StageId::HairSmooth.index()] > 0.0;
+        let native_jawline = strengths[StageId::JawlineEnhance.index()] > 0.0;
+        let any_native = native_hyq || native_qyd || native_textured || native_hair || native_jawline;
+        let only_native = any_native
+            && strengths.iter().enumerate().all(|(i, &s)| {
+                s == 0.0
+                    || (native_hyq && i == StageId::Hyq.index())
+                    || (native_qyd && i == StageId::Qyd.index())
+                    || (native_textured && i == StageId::Textured.index())
+                    || (native_hair && i == StageId::HairSmooth.index())
+                    || (native_jawline && i == StageId::JawlineEnhance.index())
+            });
+        let has_l3 = if only_native && params.makeup_protect == 0.0 {
+            recipe_has_l3_grading(
+                recipe,
+                &native_params,
+                native_hyq,
+                strengths[StageId::Qyg.index()] > 0.0,
+                strengths[StageId::EyeWhiten.index()] > 0.0,
+                strengths[StageId::BodySkinUnify.index()] > 0.0,
+            )?
+        } else {
+            true
+        };
+        if only_native && !has_l3 && params.makeup_protect == 0.0 {
+            let mut output = source;
+            let cancel = self.cancel.clone();
+            let preview_cache = self.retouch.caches[View::Preview.slot()]
+                .as_mut()
+                .context("native preview cache unavailable for region")?;
+            if native_hyq {
+                let deg = strengths[StageId::Hyq.index()];
+                let Some(Stage { data: StageData::Hyq(data), .. }) =
+                    preview_cache.stages[StageId::Hyq.index()].as_mut() else {
+                    bail!("native HYQ material unavailable for region");
+                };
+                data.apply(deg, &cancel)?;
+                data.project(&mut output, display_canvas, [x, y], &cancel)?;
+            }
+            if native_qyd {
+                let deg = strengths[StageId::Qyd.index()];
+                let Some(Stage { data: StageData::Qyd(data), .. }) =
+                    preview_cache.stages[StageId::Qyd.index()].as_mut() else {
+                    bail!("native Qyd material unavailable for region");
+                };
+                data.apply(deg, sub.wocan_keep, &cancel)?;
+                data.project(&mut output, display_canvas, [x, y], &cancel)?;
+            }
+            if native_textured {
+                let deg = strengths[StageId::Textured.index()];
+                let Some(Stage { data: StageData::Textured(data), .. }) =
+                    preview_cache.stages[StageId::Textured.index()].as_mut() else {
+                    bail!("native Textured material unavailable for region");
+                };
+                data.apply(deg, &cancel)?;
+                data.project(&mut output, display_canvas, [x, y], &cancel)?;
+            }
+            if native_hair {
+                let deg = strengths[StageId::HairSmooth.index()];
+                let Some(Stage { data: StageData::HairSmooth(data), .. }) =
+                    preview_cache.stages[StageId::HairSmooth.index()].as_mut() else {
+                    bail!("native HairSmooth material unavailable for region");
+                };
+                data.apply(deg, &cancel)?;
+                data.project(&mut output, display_canvas, [x, y], &cancel)?;
+            }
+            if native_jawline {
+                let deg = strengths[StageId::JawlineEnhance.index()];
+                let Some(Stage { data: StageData::Jawline(data), .. }) =
+                    preview_cache.stages[StageId::JawlineEnhance.index()].as_mut() else {
+                    bail!("native Jawline material unavailable for region");
+                };
+                data.apply(deg, &cancel)?;
+                data.project(&mut output, display_canvas, [x, y], &cancel)?;
+            }
+            return Ok(output);
+        }
         let preview_cache = self.retouch.caches[View::Preview.slot()].as_ref();
         let hd_details = preview_cache
             .map(|c| gpu_compose::high_res_roi_details(c, &strengths, sub))
@@ -216,7 +297,10 @@ impl Session {
     /// Stage the already-composited portrait for subsequent display-only zooms.
     /// No inference, resolution changes or source raster generation are allowed here.
     pub fn warm_zoom_display(&self, recipe: &Recipe, device: &wgpu::Device) {
-        if self.owns_renderer || self.tools.is_active() { return; }
+        if self.owns_renderer || self.tools.is_active() || recipe.params.retouch_textured > 1.0 || recipe.params.retouch_hair_smooth > 0.0
+            || recipe.params.retouch_qyd > 0.1
+            || recipe.params.retouch_jawline > 0.0
+            || (recipe.params.dark_circle > 0.1 && features::Hyq::enabled(self.config.retouch_models_dir.as_deref())) { return; }
         let Some(material) = self.retouch.zoom_material.as_ref() else { return };
         if material.gpu.get().is_some() { return; }
         let Some(params) = self.sync.last_params.as_ref() else { return };
@@ -237,6 +321,10 @@ impl Session {
         &self, recipe: &Recipe, params: &AdjustParams, full: [u32; 2],
         tile: ([u32; 2], [u32; 4]), target: &wgpu::Texture, device: &wgpu::Device, queue: &wgpu::Queue,
     ) -> Result<bool> {
+        if params.retouch_textured > 1.0 || params.retouch_hair_smooth > 0.0
+            || params.retouch_qyd > 0.1
+            || params.retouch_jawline > 0.0
+            || (params.dark_circle > 0.1 && features::Hyq::enabled(self.config.retouch_models_dir.as_deref())) { return Ok(false); }
         let native = native_params(params, self.config.retouch_models_dir.as_deref());
         let source_params = display_source_params(native).unwrap_or(native);
         let hp = backend_params(self, &crate::masks::strip_halide_vertical_stretch_if_pose(

@@ -1,8 +1,6 @@
-//! ProjectHome 和 BatchExportModal 共用的颜色、控件和弹层。
+//! 项目库、精修、图库和导出共用的颜色、控件和弹层。
 use crate::{icons, style};
 use egui::{self, vec2, Align2, Color32, FontId, Id, Pos2, Rect, Response, Sense, StrokeKind, Ui};
-
-pub(crate) use crate::style::ACCENT;
 
 #[derive(Clone, Copy)]
 pub(crate) struct Palette {
@@ -22,7 +20,11 @@ pub(crate) struct Palette {
     pub gold: Color32,
     pub success: Color32,
     pub warning: Color32,
+    pub accent: Color32,
     pub accent_hover: Color32,
+    pub on_accent: Color32,
+    pub selected: Color32,
+    pub danger: Color32,
 }
 
 impl Palette {
@@ -34,35 +36,46 @@ impl Palette {
         };
         Self {
             light,
-            stage: color(0x121214, 0xe6e6ec),
-            base: color(0x111113, 0xebebf1),
-            inset: color(0x141416, 0xf4f4f8),
+            stage: if light {
+                Color32::from_rgb(232, 233, 234)
+            } else {
+                style::CANVAS
+            },
+            base: color(0x171819, 0xf3f4f5),
+            inset: color(0x1b1c1e, 0xf7f8f9),
             panel: if light { Color32::WHITE } else { style::PANEL },
-            raised: color(0x222228, 0xededf3),
-            hover: color(0x2c2c34, 0xe1e1eb),
+            raised: color(0x2b2d30, 0xeff0f1),
+            hover: color(0x383b3f, 0xe4e6e8),
             line: if light {
-                Color32::from_rgb(220, 220, 229)
+                Color32::from_rgb(229, 230, 231)
             } else {
                 style::LINE
             },
-            strong: color(0x32323a, 0xc8c8d6),
-            text: color(0xececef, 0x181820),
-            secondary: color(0xb4b4c0, 0x484858),
-            subtle: color(0x8e8e98, 0x646476),
-            muted: if light {
-                Color32::from_rgb(124, 124, 144)
+            strong: color(0x54585e, 0xd2d6da),
+            text: color(0xf2f3f4, 0x191c20),
+            secondary: color(0xc9cdd1, 0x373d44),
+            subtle: color(0xb2b7bd, 0x555d68),
+            muted: color(0xa3a9b0, 0x626a74),
+            gold: if light {
+                Color32::from_rgb(130, 87, 9)
             } else {
-                style::MUTED
+                style::GOLD
             },
-            gold: color(0xe5a93b, 0xb87c14),
-            success: color(0x4ec978, 0x1f9d55),
-            warning: color(0xf5b0c0, 0xb81843),
-            accent_hover: color(0xff3b6b, 0xd8204f),
+            success: color(0x72d6a2, 0x18734a),
+            warning: color(0xf3c37b, 0x925005),
+            accent: color(0xe3c58a, 0x825709),
+            accent_hover: color(0xf0d7a5, 0x704906),
+            on_accent: color(0x241e14, 0xffffff),
+            selected: color(0x433927, 0xfaf3e4),
+            danger: color(0xff9292, 0xb42332),
         }
     }
 
     pub fn toggle(self, ctx: &egui::Context) {
         style::theme(ctx, self.light);
+        if let Err(err) = style::save_theme(self.light) {
+            eprintln!("无法保存主题偏好，下次启动可能无法恢复当前主题：{err}");
+        }
         ctx.request_repaint();
     }
 
@@ -109,60 +122,68 @@ impl Palette {
         radius: u8,
         enabled: bool,
     ) -> Response {
-        let response = target(ui, r, label, enabled);
-        let hot = response.hovered() && enabled;
-        let (bg, fg) = match (primary, hot) {
-            (true, true) => (self.accent_hover, Color32::WHITE),
-            (true, false) => (ACCENT, Color32::WHITE),
-            (false, true) => (self.hover, self.text),
-            (false, false) => (self.raised, self.text),
+        let active = enabled && ui.is_enabled();
+        let response = target(ui, r, label, active);
+        let hot = response.hovered() && active;
+        let (bg, hot_bg, fg) = if !active {
+            let bg = self.raised;
+            (bg, bg, self.muted)
+        } else if primary {
+            (self.accent, self.accent_hover, self.on_accent)
+        } else {
+            (self.raised, self.hover, self.text)
         };
-        let mut painter = ui.painter().clone();
-        if !enabled {
-            painter.set_opacity(0.4);
-        }
-        painter.rect_filled(r, radius, bg);
+        let hover = if active {
+            crate::widgets::animate_bool(ui.ctx(), response.id.with("hover"), hot, 0.1)
+        } else {
+            0.
+        };
+        let painter = ui.painter();
+        painter.rect_filled(r, radius, bg.lerp_to_gamma(hot_bg, hover));
         painter.text(
             r.center(),
             Align2::CENTER_CENTER,
             label,
-            FontId::proportional(if r.height() < 24. { 11. } else { 12. }),
+            FontId::proportional(crate::widgets::button_metrics(r.height()).0),
             fg,
         );
         response
     }
 
     pub fn icon_button(self, ui: &Ui, r: Rect, name: &str, title: &str) -> Response {
-        let response = target(ui, r, title, true).on_hover_text(title);
-        let hot = response.hovered();
-        let bg = if r.width() == 26. {
-            if hot {
-                self.hover
+        let response = target(ui, r, title, ui.is_enabled()).on_hover_text(title);
+        let active = ui.is_enabled();
+        let hot = active && response.hovered();
+        let (bg, hot_bg) = if r.width() == 26. {
+            (self.raised, self.hover)
+        } else if r.width() > 16. {
+            (Color32::TRANSPARENT, self.raised)
+        } else {
+            (Color32::TRANSPARENT, Color32::TRANSPARENT)
+        };
+        let hover = crate::widgets::animate_bool(ui.ctx(), response.id.with("hover"), hot, 0.1);
+        ui.painter().rect_filled(
+            r,
+            4,
+            if active {
+                bg.lerp_to_gamma(hot_bg, hover)
             } else {
                 self.raised
-            }
-        } else if hot && r.width() > 16. {
-            self.raised
-        } else {
-            Color32::TRANSPARENT
+            },
+        );
+        let (color, hot_color) = match name {
+            "check" => (self.success, self.success),
+            "trash-2" => (self.secondary, self.danger),
+            "x" => (self.subtle, self.text),
+            _ => (self.secondary, self.text),
         };
-        ui.painter().rect_filled(r, 4, bg);
-        let color = match name {
-            "check" => self.success,
-            "trash-2" if hot => ACCENT,
-            _ if hot => self.text,
-            "x" => self.subtle,
-            _ => self.secondary,
-        };
+        let color = color.lerp_to_gamma(hot_color, hover);
+        let color = if active { color } else { self.muted };
         icon(
             ui,
             r.center(),
             name,
-            if r.width() == 24. || r.width() == 16. {
-                16.
-            } else {
-                14.
-            },
+            crate::widgets::button_metrics(r.height()).1,
             color,
         );
         response
@@ -184,9 +205,18 @@ impl Palette {
         } else {
             (4, 9)
         };
-        ui.painter().rect_filled(r, radius, self.base);
+        ui.painter().rect_filled(
+            r,
+            radius,
+            if ui.is_enabled() {
+                self.base
+            } else {
+                self.raised
+            },
+        );
         let mut child = ui.new_child(egui::UiBuilder::new().max_rect(r));
         child.spacing_mut().interact_size.y = r.height();
+        let size = crate::widgets::button_metrics(r.height()).0;
         let edit = egui::TextEdit::singleline(value)
             .id(id)
             .frame(false)
@@ -195,15 +225,21 @@ impl Palette {
             .desired_width(f32::INFINITY)
             .vertical_align(egui::Align::Center)
             .font(if mono {
-                FontId::monospace(12.)
+                FontId::monospace(size)
             } else {
-                FontId::proportional(12.)
+                FontId::proportional(size)
             })
-            .text_color(self.text)
-            .hint_text(egui::RichText::new(hint).color(self.muted).size(12.));
+            .text_color(if ui.is_enabled() {
+                self.text
+            } else {
+                self.muted
+            })
+            .hint_text(egui::RichText::new(hint).color(self.muted).size(size));
         let response = child.add(edit);
-        let border = if response.has_focus() || r.height() == 28. {
-            ACCENT
+        let border = if response.has_focus() {
+            self.accent
+        } else if response.hovered() {
+            self.strong
         } else {
             self.line
         };
@@ -231,7 +267,7 @@ pub(crate) fn target(ui: &Ui, r: Rect, label: &str, enabled: bool) -> Response {
         ui.painter().rect_stroke(
             r.expand(1.),
             4,
-            (1.5, ui.visuals().text_color()),
+            (1.5, Palette::get(ui.ctx()).accent),
             StrokeKind::Outside,
         );
     }

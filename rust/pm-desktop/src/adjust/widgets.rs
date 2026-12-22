@@ -1,11 +1,14 @@
-use crate::icons::paint;
-use egui::{self, pos2, vec2, Align2, Color32, CursorIcon, FontId, Rect, Sense, Stroke, Ui};
+use crate::{
+    icons::paint,
+    widgets::{animate_bool, animated_body},
+};
+use egui::{self, vec2, Align2, Color32, CursorIcon, FontId, Rect, Sense, Stroke, Ui};
 
 pub(super) const fn rgb(hex: u32) -> Color32 {
     Color32::from_rgb((hex >> 16) as u8, (hex >> 8) as u8, hex as u8)
 }
 
-pub(super) use crate::{library::widgets::Palette, style::ACCENT};
+pub(super) use crate::library::widgets::Palette;
 
 pub(super) fn row(ui: &mut Ui, height: f32) -> Rect {
     ui.allocate_space(vec2(ui.available_width(), height)).1
@@ -22,10 +25,41 @@ pub(super) fn box_fill(ui: &Ui, rect: Rect, fill: Color32, border: Color32) {
 }
 
 pub(super) fn button(ui: &Ui, rect: Rect, id: egui::Id, name: &str) -> egui::Response {
-    let r = ui
-        .interact(rect, id, Sense::click())
-        .on_hover_cursor(CursorIcon::PointingHand);
-    r.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, ui.is_enabled(), name));
+    button_enabled(ui, rect, id, name, true)
+}
+
+pub(super) fn button_enabled(
+    ui: &Ui,
+    rect: Rect,
+    id: egui::Id,
+    name: &str,
+    enabled: bool,
+) -> egui::Response {
+    let r = ui.interact(
+        rect,
+        id,
+        if enabled {
+            Sense::click()
+        } else {
+            Sense::hover()
+        },
+    );
+    let r = if enabled {
+        r.on_hover_cursor(CursorIcon::PointingHand)
+    } else {
+        r
+    };
+    r.widget_info(|| {
+        egui::WidgetInfo::labeled(egui::WidgetType::Button, enabled && ui.is_enabled(), name)
+    });
+    if r.has_focus() {
+        ui.painter().rect_stroke(
+            rect.expand(1.),
+            4,
+            (1.5, Palette::get(ui.ctx()).accent),
+            egui::StrokeKind::Outside,
+        );
+    }
     r
 }
 
@@ -33,60 +67,57 @@ pub(super) fn reset_button(ui: &Ui, rect: Rect, id: egui::Id, label: &str, dim: 
     let palette = Palette::get(ui.ctx());
     let name = format!("重置{label}");
     let r = button(ui, rect, id, &name).on_hover_text(name);
-    let color = if r.hovered() || r.has_focus() {
-        ACCENT
-    } else if dim {
-        palette.muted.gamma_multiply(0.55)
+    let hover = if r.has_focus() {
+        1.
     } else {
-        palette.muted
+        animate_bool(ui.ctx(), id.with("hover"), r.hovered(), 0.1)
     };
+    let base = if dim {
+        palette.muted
+    } else {
+        palette.secondary
+    };
+    let color = base.lerp_to_gamma(palette.accent, hover);
     let padding = if rect.width() > 16. { 4. } else { 2. };
     paint(ui.painter(), rect.shrink(padding), "rotate-ccw", color);
     r.clicked()
 }
 
-pub(super) fn divider(ui: &mut Ui, bleed: f32) {
+pub(crate) fn divider(ui: &mut Ui, bleed: f32) {
     let rect = row(ui, 1.).expand2(vec2(bleed, 0.));
     ui.painter()
         .rect_filled(rect, 0, Palette::get(ui.ctx()).line);
 }
 
-pub(super) fn disclosure(ui: &mut Ui, label: &str) -> bool {
+pub(crate) fn disclosure(ui: &mut Ui, label: &str, default_open: bool) -> bool {
     let id = ui.make_persistent_id(label);
-    let rect = row(ui, 24.);
+    let rect = row(ui, 36.);
     let palette = Palette::get(ui.ctx());
-    let mut open = ui.data(|d| d.get_temp::<bool>(id)).unwrap_or(false);
+    let mut open = ui.data(|d| d.get_temp::<bool>(id)).unwrap_or(default_open);
     let r = button(ui, rect, id, label);
     if r.clicked() {
         open = !open;
         ui.data_mut(|d| d.insert_temp(id, open));
     }
-    let color = if r.hovered() || r.has_focus() {
-        palette.text
+    let color = if r.has_focus() {
+        palette.accent
     } else {
-        palette.secondary
+        let hover = animate_bool(ui.ctx(), id.with("hover"), r.hovered(), 0.1);
+        palette.text.lerp_to_gamma(palette.accent, hover)
     };
-    paint(
-        ui.painter(),
-        Rect::from_center_size(rect.left_center() + vec2(6., 0.), vec2(12., 12.)),
-        if open {
-            "chevron-down"
-        } else {
-            "chevron-right"
-        },
-        color,
-    );
+    let icon_rect = Rect::from_center_size(rect.left_center() + vec2(7., 0.), vec2(14., 14.));
+    let openness = animate_bool(ui.ctx(), id.with("openness"), open, 0.15);
+    egui::collapsing_header::paint_default_icon(ui, openness, &r.clone().with_new_rect(icon_rect));
     ui.painter().text(
-        rect.left_center() + vec2(16., 0.),
+        rect.left_center() + vec2(22., 0.),
         Align2::LEFT_CENTER,
         label,
-        FontId::proportional(11.),
+        FontId::proportional(14.),
         color,
     );
     open
 }
 
-// The caller already provides the 287 px content column; only the chrome bleeds into the gutter.
 pub(super) fn section(ui: &mut Ui, title: &str, body: impl FnOnce(&mut Ui)) -> bool {
     section_with_default(ui, title, matches!(title, "颜色" | "影调"), body)
 }
@@ -110,10 +141,10 @@ pub(crate) fn section_with_count(
     ui.push_id(title, |ui| {
         let id = ui.id();
         let mut open = ui.data(|d| d.get_temp::<bool>(id)).unwrap_or(default_open);
-        let rect = row(ui, 42.);
-        let full = rect.expand2(vec2(12., 0.));
+        let rect = row(ui, 40.);
+        let full = rect.expand2(vec2(6., 0.));
         let reset_rect =
-            Rect::from_center_size(rect.right_center() - vec2(11., 0.), vec2(22., 22.));
+            Rect::from_center_size(rect.right_center() - vec2(10., 0.), vec2(24., 24.));
         let header = button(
             ui,
             full.with_max_x(reset_rect.left()),
@@ -125,25 +156,28 @@ pub(crate) fn section_with_count(
             ui.data_mut(|d| d.insert_temp(id, open));
         }
         let palette = Palette::get(ui.ctx());
-        let painter = ui.painter();
-        if ui.is_enabled() && (ui.rect_contains_pointer(full) || header.has_focus()) {
-            painter.rect_filled(full, 0, palette.raised);
+        let painter = ui.painter().clone();
+        let hot = ui.is_enabled() && (ui.rect_contains_pointer(full) || header.has_focus());
+        let hover = animate_bool(ui.ctx(), header.id.with("hover"), hot, 0.1);
+        if hover > 0. {
+            painter.rect_filled(
+                full,
+                6,
+                Color32::TRANSPARENT.lerp_to_gamma(palette.inset, hover),
+            );
         }
-        paint(
-            painter,
-            Rect::from_min_size(rect.min + vec2(0., 14.), vec2(14., 14.)),
-            if open {
-                "chevron-down"
-            } else {
-                "chevron-right"
-            },
-            palette.subtle,
+        let icon_rect = Rect::from_center_size(rect.left_center() + vec2(7., 0.), vec2(14., 14.));
+        let openness = animate_bool(ui.ctx(), id.with("openness"), open, 0.15);
+        egui::collapsing_header::paint_default_icon(
+            ui,
+            openness,
+            &header.clone().with_new_rect(icon_rect),
         );
         painter.text(
-            rect.left_center() + vec2(20., 0.),
+            rect.left_center() + vec2(22., 0.),
             Align2::LEFT_CENTER,
             title,
-            FontId::proportional(12.),
+            FontId::proportional(14.),
             palette.text,
         );
         if count > 0 {
@@ -151,20 +185,18 @@ pub(crate) fn section_with_count(
                 reset_rect.left_center() - vec2(8., 0.),
                 Align2::RIGHT_CENTER,
                 count.to_string(),
-                FontId::monospace(11.),
-                ACCENT,
+                FontId::monospace(12.),
+                palette.accent,
             );
         }
         let reset = reset_button(ui, reset_rect, id.with("reset"), title, false);
-        if open {
+        let _ = animated_body(ui, id.with("body"), open, |ui| {
             ui.add_space(2.);
-            ui.scope(|ui| {
-                ui.spacing_mut().item_spacing = vec2(4., 4.);
-                body(ui);
-            });
+            ui.spacing_mut().item_spacing = vec2(4., 3.);
+            body(ui);
             ui.add_space(12.);
-        }
-        divider(ui, 12.);
+        });
+        divider(ui, 0.);
         reset
     })
     .inner
@@ -172,23 +204,33 @@ pub(crate) fn section_with_count(
 
 pub(crate) fn switch(ui: &mut Ui, label: &str, checked: &mut bool, hint: Option<&str>) -> bool {
     let palette = Palette::get(ui.ctx());
-    let rect = row(ui, 28.5);
+    let rect = row(ui, 34.);
     let id = ui.make_persistent_id(label);
-    let toggle = Rect::from_center_size(rect.right_center() - vec2(14., 0.), vec2(28., 14.));
-    let r = button(ui, toggle, id, label);
+    let toggle = Rect::from_center_size(rect.right_center() - vec2(16., 0.), vec2(32., 18.));
+    let r = ui
+        .interact(rect, id, Sense::click())
+        .on_hover_cursor(CursorIcon::PointingHand);
     if r.clicked() {
         *checked = !*checked;
     }
+    r.widget_info(|| {
+        egui::WidgetInfo::selected(egui::WidgetType::Checkbox, ui.is_enabled(), *checked, label)
+    });
     let painter = ui.painter();
+    let enabled = ui.is_enabled();
     let title = painter.text(
         rect.left_center(),
         Align2::LEFT_CENTER,
         label,
-        FontId::proportional(11.),
-        palette.secondary,
+        FontId::proportional(13.),
+        if enabled {
+            palette.secondary
+        } else {
+            palette.muted
+        },
     );
     if let Some(hint) = hint {
-        let icon = Rect::from_center_size(title.right_center() + vec2(9., 0.), vec2(10., 10.));
+        let icon = Rect::from_center_size(title.right_center() + vec2(10., 0.), vec2(13., 13.));
         let hover = ui
             .interact(icon, id.with("info"), Sense::hover())
             .on_hover_text(hint);
@@ -203,32 +245,36 @@ pub(crate) fn switch(ui: &mut Ui, label: &str, checked: &mut bool, hint: Option<
             },
         );
     }
-    let edge = if r.has_focus() || (palette.light && r.hovered()) {
+    let t = animate_bool(ui.ctx(), id, *checked, 0.12);
+    let fill = palette
+        .strong
+        .lerp_to_gamma(palette.accent, t * if enabled { 1. } else { 0.35 });
+    let edge = if r.has_focus() || r.hovered() {
         palette.text
-    } else if *checked {
-        ACCENT
     } else {
-        palette.strong
+        fill
     };
-    painter.rect(
-        toggle,
-        7,
-        if *checked {
-            ACCENT
-        } else if palette.light {
-            palette.strong
-        } else {
-            palette.hover
-        },
-        Stroke::new(1.0_f32, edge),
-        egui::StrokeKind::Inside,
+    painter.rect(toggle, 9, fill, (1., edge), egui::StrokeKind::Inside);
+    if r.has_focus() {
+        painter.rect_stroke(
+            toggle.expand(2.),
+            10,
+            (1.5, palette.accent),
+            egui::StrokeKind::Outside,
+        );
+    }
+    painter.circle_filled(
+        toggle.left_center() + vec2(9. + 14. * t, 0.),
+        7.,
+        palette.on_accent.lerp_to_gamma(
+            if enabled {
+                Color32::WHITE
+            } else {
+                palette.muted
+            },
+            1. - t,
+        ),
     );
-    let x = if *checked {
-        toggle.right() - 7.
-    } else {
-        toggle.left() + 7.
-    };
-    painter.circle_filled(pos2(x, toggle.center().y), 5., Color32::WHITE);
     r.clicked()
 }
 
@@ -236,17 +282,17 @@ pub(super) fn select(ui: &mut Ui, label: &str, value: &mut f32, names: &[&str]) 
     let id = ui.make_persistent_id(label);
     let palette = Palette::get(ui.ctx());
     let rect = if label.is_empty() {
-        row(ui, 28.)
+        row(ui, 32.)
     } else {
-        let line = row(ui, 32.);
+        let line = row(ui, 36.);
         ui.painter().text(
             line.left_center(),
             Align2::LEFT_CENTER,
             label,
-            FontId::proportional(11.),
+            FontId::proportional(13.),
             palette.secondary,
         );
-        line.with_min_x(line.right() - 84.).shrink2(vec2(0., 4.))
+        line.with_min_x(line.right() - 96.).shrink2(vec2(0., 3.))
     };
     let selected = names
         .get(value.round() as usize)
@@ -258,21 +304,18 @@ pub(super) fn select(ui: &mut Ui, label: &str, value: &mut f32, names: &[&str]) 
         ui.memory_mut(|m| m.toggle_popup(popup));
     }
     let active = ui.memory(|m| m.is_popup_open(popup));
+    let hover = animate_bool(ui.ctx(), id.with("hover"), r.hovered(), 0.1);
     box_fill(
         ui,
         rect,
-        if palette.light {
-            palette.inset
+        palette.inset.lerp_to_gamma(palette.raised, hover),
+        if active || r.has_focus() {
+            palette.accent
         } else {
-            palette.stage
-        },
-        if active || r.has_focus() || (palette.light && r.hovered()) {
-            ACCENT
-        } else {
-            palette.line
+            palette.line.lerp_to_gamma(palette.accent, hover)
         },
     );
-    let font = FontId::proportional(if label.is_empty() { 12. } else { 11. });
+    let font = FontId::proportional(13.);
     ui.painter().text(
         rect.left_center() + vec2(9., 0.),
         Align2::LEFT_CENTER,

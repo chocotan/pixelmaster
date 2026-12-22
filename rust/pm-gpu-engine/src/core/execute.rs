@@ -328,7 +328,8 @@ impl CorePipeline {
             resolve_s3_roi_window(params, portrait_params, roi, s3_active, skin_halo, face_hlf_regions)?;
         let params = full_params.as_ref().unwrap_or(params);
         curves.validate()?;
-        let need_portrait = s3_active || !portrait_params.skin.is_identity() || !portrait_params.makeup.is_identity();
+        let wide_portrait = s3_active || !portrait_params.skin.is_identity() || portrait_params.makeup.needs_wide_input();
+        let need_portrait = wide_portrait || !portrait_params.makeup.is_identity();
         let mut portrait = if need_portrait {
             let _span = pm_render_contract::span_timing::SpanTimer::start("wgpu.portraitStore", "backend.wgpu");
             store.as_deref_mut().map(|s| s.portrait(ctx, pool, source, portrait_params.skin.active_face)).transpose()?.flatten()
@@ -391,7 +392,7 @@ impl CorePipeline {
         let prepared: Result<_> = pm_render_contract::span_timing::measure(
             "wgpu.sourceUpload", "backend.wgpu", || {
                 let wide = native.is_some() || source.is_f32()
-                    || portrait.as_ref().is_some_and(|p| p.has_beauty_coverage())
+                    || (wide_portrait && portrait.as_ref().is_some_and(|p| p.has_beauty_coverage()))
                     || repair.is_some() || self.resources.alpha_wide();
                 let (input, key, hit) =
                     self.resources.source_for_output(ctx, pool, graph, source, roi, wide, direct)?;
@@ -422,7 +423,7 @@ impl CorePipeline {
         };
         roi.mip = source_key.roi.mip;
         let mut prepared_state = Some((input, source_key, source_hit, guide));
-        let portrait_has_coverage = portrait.as_ref().is_some_and(|p| p.has_beauty_coverage() || portrait_params.makeup.eyelight.active());
+        let portrait_has_coverage = wide_portrait && portrait.as_ref().is_some_and(|p| p.has_beauty_coverage() || portrait_params.makeup.eyelight.active());
         let wide = native.is_some() || source.is_f32() || portrait_has_coverage
             || repair.is_some() || self.resources.alpha_wide();
         let s1_wide = native.is_some() || source.is_f32()

@@ -14,6 +14,8 @@ use pm_render_contract::semantics::{BankWriter, DENSE_SLOTS};
 
 use crate::{anatomy::goliath29, pose::PoseInstance, Face};
 
+mod clean;
+pub use clean::CleanCrop;
 mod contract;
 mod executor;
 mod garment;
@@ -50,7 +52,7 @@ pub struct PersonCrop {
 
 pub struct BodyParser {
     session: Session,
-    calibration: Calibration,
+    calibration: Option<Calibration>,
 }
 
 impl BodyParser {
@@ -71,7 +73,12 @@ impl BodyParser {
     }
 
     pub(crate) fn from_session(session: Session) -> Result<Self> {
-        let calibration = contract::read_contract(&session)?;
+        let calibration = if session.inputs().first().is_some_and(|p| p.name() == "rgb_prior") {
+            clean::validate(&session)?;
+            None
+        } else {
+            Some(contract::read_contract(&session)?)
+        };
         Ok(Self {
             session,
             calibration,
@@ -91,6 +98,7 @@ impl BodyParser {
     }
 
     fn parse_rect(&mut self, img: &RgbImage, rect: [u32; 4]) -> Result<PersonCrop> {
+        let calibration = self.calibration.context("Clean30 needs a person box and parse_clean_crop")?;
         let geometry = CropGeometry::new(rect[2] - rect[0], rect[3] - rect[1])?;
         let input = prepare_input(img, rect, geometry);
         let value = ort::value::Value::from_array(input)
@@ -143,7 +151,7 @@ impl BodyParser {
             out_width: OUTPUT_HW[1],
             out_height: OUTPUT_HW[0],
             geometry,
-            calibration: self.calibration,
+            calibration,
         })
     }
 
@@ -189,6 +197,18 @@ impl BodyParser {
         let headless: Vec<_> = poses.iter().filter(|p| p.face_index.is_none()).collect();
         ensure!(faces.len() + headless.len() <= LOCAL_TONE_PERSON_SLOTS, "too many logical owners");
         parsed.legacy = selected.is_empty();
+        if self.is_clean() {
+            let matched = selected.into_iter().map(|p| (p.face_index.unwrap(), p));
+            let others = headless.into_iter().enumerate().map(|(i, p)| (faces.len() + i, p));
+            for (slot, pose) in matched.chain(others) {
+                if let Some(face) = pose.face_index {
+                    parsed.slot_face_indices[slot] = face as i32;
+                    parsed.neck_owned[slot] = true;
+                }
+                parsed.clean[slot] = Some(self.parse_clean_crop(img, pose.bbox)?);
+            }
+            return Ok(parsed);
+        }
         // Single-person photos can parse the full frame once with zero cropping loss.
         // When multiple faces exist, never assign a full-frame crop to a single matched pose
         // (which could belong to a small background passerby and steal the main subject's body).
@@ -366,6 +386,7 @@ pub(crate) struct ParsedPersons {
     width: u32,
     height: u32,
     crops: [Option<PersonCrop>; LOCAL_TONE_PERSON_SLOTS],
+    clean: [Option<CleanCrop>; LOCAL_TONE_PERSON_SLOTS],
     garments: Vec<(usize, garment::ClippedEdges, PersonCrop)>,
     face_masks: [Option<crate::parser::FaceMask>; LOCAL_TONE_PERSON_SLOTS],
     neck_owned: [bool; LOCAL_TONE_PERSON_SLOTS],
@@ -379,6 +400,7 @@ impl ParsedPersons {
             width,
             height,
             crops: std::array::from_fn(|_| None),
+            clean: std::array::from_fn(|_| None),
             garments: Vec::new(),
             face_masks: std::array::from_fn(|_| None),
             neck_owned: [false; LOCAL_TONE_PERSON_SLOTS],
@@ -408,7 +430,7 @@ impl ParsedPersons {
             "invalid owned face mask for body v5 fusion"
         );
         self.neck_owned[slot] &= same_body_owner;
-        if self.crops.iter().all(Option::is_none) {
+        if self.crops.iter().all(Option::is_none) && self.clean.iter().all(Option::is_none) {
             self.neck_owned[slot] = true;
         }
         self.face_masks[slot] = Some(mask);
@@ -432,6 +454,7 @@ impl ParsedPersons {
                 }
             };
             if let Some(c) = &self.crops[slot] { include(c.rect); }
+            if let Some(c) = &self.clean[slot] { include(c.rect); }
             if let Some(f) = &self.face_masks[slot] {
                 let [x,y,w] = f.rect;
                 include([x,y,x+w,y+w]);
@@ -452,10 +475,12 @@ impl ParsedPersons {
         };
         let mut fine_masks = FineMaskSlots::default();
         let mut remaining = 512usize << 20;
+        let winners = clean::winners(&self.clean, self.width, pixels);
         for (slot, fine_mask) in fine_masks.masks.iter_mut().enumerate() {
             let crop = self.crops[slot].as_ref();
             let face = self.face_masks[slot].as_ref();
-            let mut rect = crop.map(|c| c.rect).or_else(|| {
+            let clean = self.clean[slot].as_ref();
+            let mut rect = crop.map(|c| c.rect).or_else(|| clean.map(|c| c.rect)).or_else(|| {
                 face.map(|f| {
                     [
                         f.rect[0],
@@ -512,6 +537,11 @@ impl ParsedPersons {
                         }
                     }
                     let pixel = (y * self.width + x) as usize;
+                    if let Some(c) = clean {
+                        if winners[pixel] == slot as u8 {
+                            values = c.sample(c.index(x, y).context("invalid Clean30 projection")?, &mut fine);
+                        }
+                    }
                     if let Some(f) = face {
                         if x >= f.rect[0]
                             && x < f.rect[0] + f.rect[2]
@@ -524,8 +554,8 @@ impl ParsedPersons {
                                 hat_mask[pixel] = hat_q;
                             }
                             if crop.is_none() {
-                                values[LocalToneSemantic::WholePerson as usize] = parts
-                                    [crate::parser::SOFT_ALL_FACE]
+                                values[LocalToneSemantic::WholePerson as usize] = values[LocalToneSemantic::WholePerson as usize]
+                                    .max(parts[crate::parser::SOFT_ALL_FACE])
                                     .max(parts[crate::parser::SOFT_NECK])
                                     .max(parts[crate::parser::SOFT_HAIR])
                                     .max(parts[crate::parser::SOFT_HAT]);
@@ -1008,6 +1038,7 @@ mod tests {
                 crate::parser::FaceMask {
                     rect: [0, 0, 1],
                     soft_parts: vec![[200, 180, 160, 140, 200, 220, 230, 240, 100, 80, 0, 0, 0]],
+                    aux_parts: None,
                     width: 1,
                     height: 1,
                 },
@@ -1094,6 +1125,7 @@ mod tests {
                 crate::parser::FaceMask {
                     rect: [0, 0, 1],
                     soft_parts: vec![[0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 220, 0, 0]],
+                    aux_parts: None,
                     width: 1,
                     height: 1,
                 },

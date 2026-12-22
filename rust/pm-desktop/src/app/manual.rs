@@ -2,22 +2,18 @@ use super::*;
 
 impl Desktop {
     pub(super) fn activate_tool(&mut self, tool: Tool) {
-        if self.editor.is_modal_busy() || self.editor.activity.is_composing() {
+        if self.editor.is_modal_busy() {
             return;
         }
-        if !self.finish_ai_remove(true) {
+        let closing = self.editor.activity.manual() == Some(tool);
+        if !self.finish_exclusive_activity(true) || closing {
             return;
         }
         self.commit(None);
-        if self.editor.activity.manual() == Some(tool) {
-            self.close_tool(true);
-            return;
-        }
         let Some(photo) = self.photo() else { return };
-        self.editor.activity = Activity::Manual {
-            tool,
-            before: photo.tool_state.clone(),
-        };
+        let before = photo.tool_state.clone();
+        self.workspace.open_tool_panel();
+        self.editor.activity = Activity::Manual { tool, before };
         self.editor.tools.reset_interaction();
         self.editor.canvas.split = false;
         self.editor.picking_color = false;
@@ -25,12 +21,21 @@ impl Desktop {
     }
 
     pub(super) fn close_tool(&mut self, accept: bool) {
+        if accept {
+            self.complete_tool(true);
+        } else {
+            self.request_tool_exit();
+        }
+    }
+
+    pub(super) fn finish_manual(&mut self, accept: bool) {
         if self.editor.tool_pending || self.editor.activity.manual().is_none() {
             return;
         }
         let Activity::Manual { tool, before } = std::mem::take(&mut self.editor.activity) else {
             return;
         };
+        self.workspace.folded = self.workspace.folded_before_tool;
         self.editor.tools.reset_interaction();
         self.editor.liquify_base_requested = None;
         self.editor.liquify_commit_until_edit = None;
@@ -52,6 +57,7 @@ impl Desktop {
         if self.editor.tool_pending || self.editor.restore_tools || self.editor.info.is_none() {
             return;
         }
+        self.dismiss_tool_exit();
         self.commit(None);
         let Some(photo) = self.photo() else { return };
         let committing_liquify_dabs = matches!(action, tools::Action::Dabs { .. });

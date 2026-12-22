@@ -80,9 +80,8 @@ pub(in crate::retouch) fn feature_upstream_for_view_mode_sub(
         let s = strengths[earlier];
         let val = if exact { s } else { coarse_upstream_bucket(s) };
         up.push(val);
-        // Both under-eye stages blend with wocan protection. A downstream model
-        // consumes that blend, even when Hyq is the only active eye correction.
-        if earlier == StageId::Qyd.index() || (earlier == StageId::Hyq.index() && s > 0.0) {
+        // Only Qyd consumes the Wocan child parameter.
+        if earlier == StageId::Qyd.index() {
             let wk = if s > 0.0 { quant(sub.wocan_keep) } else { 0.0 };
             up.push(wk);
         }

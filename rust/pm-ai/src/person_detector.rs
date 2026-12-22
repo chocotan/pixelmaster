@@ -45,7 +45,7 @@ impl PersonDetector {
     }
 
     pub fn detect(&mut self, image: &RgbImage) -> Result<Vec<PersonBox>> {
-        self.infer(image, 0.30)
+        self.infer(image, 0.40)
     }
 
     pub fn detect_for_removal(&mut self, image: &RgbImage) -> Result<Vec<PersonBox>> {

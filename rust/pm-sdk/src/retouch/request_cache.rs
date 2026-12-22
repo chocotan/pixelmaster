@@ -11,7 +11,7 @@ mod tiled;
 mod writer;
 
 use super::features::CachedFeatureDelta512;
-use super::registry::{ExecKind, StageId, COUNT};
+use super::registry::{StageId, COUNT};
 use super::View;
 use crate::cache_hub::{RequestCachePhase, SessionCacheHub};
 use crate::{AdjustParams, Session};
@@ -74,6 +74,16 @@ pub(super) struct PersistentStageCtx<'a> {
     pub dir: Option<&'a std::path::Path>,
 }
 
+impl PersistentStageCtx<'_> {
+    pub(super) fn native_qyd(&self) -> bool {
+        self.strengths[StageId::Qyd.index()] > 0.0
+    }
+
+    pub(super) fn native_hyq(&self) -> bool {
+        self.strengths[StageId::Hyq.index()] > 0.0 && super::features::Hyq::enabled(self.dir)
+    }
+}
+
 impl Session {
     fn sparse_key(
         &self,
@@ -81,9 +91,8 @@ impl Session {
         stage: usize,
         expected_up: &[f32],
     ) -> Option<identity::PersistentRetouchKey> {
-        let ExecKind::RoiPatch { edge, .. } = StageId::from_index(stage)?.spec().exec else {
-            return None;
-        };
+        if stage == StageId::Qyd.index() { return None; }
+        let edge = StageId::from_index(stage)?.spec().square_edge()?;
         let cache = match ctx.view {
             View::Region { .. } => self.retouch.region_caches.last(),
             view => self.retouch.caches[view.slot()].as_ref(),

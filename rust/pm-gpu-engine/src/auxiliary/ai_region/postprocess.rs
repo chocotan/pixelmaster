@@ -57,7 +57,7 @@ impl PostprocessPlan {
                     output.descriptor().slots.len() == 1 && output.descriptor().slots[0].slot == 0,
                     "pixel postprocessing requires slot 0 only"
                 );
-                let ([_, c, h, w], _) = output.nchw(0)?;
+                let ([batch, c, h, w], _) = output.nchw(0)?;
                 ensure!(
                     w <= 16384 && h <= 16384 && u64::from(w) * u64::from(h) <= 100_000_000,
                     "logits exceed native extent bounds"
@@ -67,6 +67,9 @@ impl PostprocessPlan {
                         [c, h, w] == [3, 512, 512],
                         "LaMa prediction must be [1,3,512,512]"
                     );
+                } else if transaction.model == TensorModel::FaceParser {
+                    ensure!(batch == 1 && matches!(c, 22 | 26), "FaceParser requires 22 or 26 channels");
+                    ensure!(output.values().iter().all(|v| v.is_finite()), "non-finite FaceParser logits");
                 } else {
                     ensure!(
                         (2..=256).contains(&c),
@@ -86,7 +89,9 @@ impl PostprocessPlan {
                         },
                     )
                 };
-                u.source = [w, h, c, 0];
+                // The shader reads source.z classes. The resource plan still covers the entire tensor.
+                let classes = if transaction.model == TensorModel::FaceParser { 22 } else { c };
+                u.source = [w, h, classes, 0];
                 u.output = [ow, oh, channels, 0];
                 Some(MappingDescriptor::tight(
                     MappingRole::Sidecar,

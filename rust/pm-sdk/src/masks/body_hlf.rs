@@ -7,7 +7,7 @@
 //! - Low-frequency edge-retreat permission (`state318`):
 //!   `tri_blur(r=11)(erode_rect_9x9(feathered))`, blended as
 //!   `low_final = mix(low, surface, state318)` so low-frequency smoothing retreats from borders;
-//! - Collar-bone 3D shading protection: `mask = trunc(mask * (1 - cb * 0.7 / 255))`;
+//! - Collar-bone 3D shading protection: attenuate the mask and low permission along the ridge;
 //! - Per-person ROI: active skin bbox (`>= 4`) padded `+-25px` at reference scale then `1.125x`;
 //!   `detailScale` derives from the person's face area, or `1.0` when no face is detected.
 //!
@@ -90,7 +90,13 @@ fn build_body_plane(
     let mut regions = Vec::new();
     let slot_faces = analysis.slot_faces();
     let kernel = Kernel::for_proxy(pw, ph);
-    let face_exclusion = super::union_mask(bank, pw, ph, &[LocalToneSemantic::FaceSkin, LocalToneSemantic::AllFace]);
+    // A duplicate pose crop can call another owner's hair or garment skin.
+    let face = super::union_mask(bank, pw, ph, &[LocalToneSemantic::FaceSkin, LocalToneSemantic::AllFace]);
+    let occluder = super::union_mask(bank, pw, ph, &[LocalToneSemantic::Hair, LocalToneSemantic::Clothes]);
+    let permission: Vec<_> = face.iter().zip(&occluder).map(|(&f, &o)| {
+        let skin = 1.0 - f32::from(f) / 255.0;
+        skin * skin * (1.0 - f32::from(o) / 255.0)
+    }).collect();
     let min_active = 32usize.min((pw * ph / 64).max(1));
     for slot in 0..bank.slots() {
         let face = usize::try_from(slot_faces[slot]).ok().filter(|&i| i < analysis.context.faces.len());
@@ -102,7 +108,7 @@ fn build_body_plane(
         if source.w == 0 || source.h == 0 {
             continue;
         }
-        let raw = person_raw_mask(bank, &face_exclusion, slot, pw);
+        let raw = person_raw_mask(bank, &permission, slot, pw);
         let Some([l, t, r, b]) = gate_bounds(&raw, source.w, source.h, ROI_GATE) else {
             continue;
         };
@@ -115,18 +121,23 @@ fn build_body_plane(
             continue;
         }
         let feathered = tri_blur(&clean, crop.w, crop.h, kernel.feather);
-        let state318 = tri_blur(
-            &erode_rect(&feathered, crop.w, crop.h, kernel.erode),
-            crop.w,
-            crop.h,
-            kernel.state,
-        );
+        // Thin fingers and neck strips can lose their entire core to the reference erosion.
+        let mut core = erode_rect(&feathered, crop.w, crop.h, kernel.erode);
+        let mass = |a: &[u8]| a.iter().map(|&v| u64::from(v)).sum::<u64>();
+        if mass(&core) * 3 < mass(&feathered) {
+            core = erode_rect(&feathered, crop.w, crop.h, (kernel.erode / 2).max(1));
+        }
+        let mut state318 = tri_blur(&core, crop.w, crop.h, kernel.state);
         // Feather inward only: the soft mask never reaches past the segmented skin (zero leak).
         let mut mask: Vec<u8> = feathered.iter().zip(&clean).map(|(&f, &c)| f.min(c)).collect();
-        let collar = collar_band(analysis, &person, &crop, pw, ph);
-        for (m, &cb) in mask.iter_mut().zip(&collar) {
+        let (collar, from_pose) = collar_band(analysis, &person, &crop, pw, ph);
+        for ((m, permission), &cb) in mask.iter_mut().zip(&mut state318).zip(&collar) {
             if cb > 0 {
-                *m = (f32::from(*m) * (1.0 - f32::from(cb) * COLLAR_WEIGHT / 255.0)) as u8;
+                let keep = 1.0 - f32::from(cb) * COLLAR_WEIGHT / 255.0;
+                *m = (f32::from(*m) * keep) as u8;
+                if from_pose {
+                    *permission = (f32::from(*permission) * keep) as u8;
+                }
             }
         }
 
@@ -183,17 +194,13 @@ impl Kernel {
     }
 }
 
-/// `max(Body, Neck) * (1 - face) * (1 - Hair) * (1 - Clothes)` within this owner ROI.
-fn person_raw_mask(bank: Bank<'_>, face_exclusion: &[u8], slot: usize, w: usize) -> Vec<u8> {
-    let inv = 1.0 / 255.0;
+/// Require the owning skin and exclude the strongest visible occluder across all slots.
+fn person_raw_mask(bank: Bank<'_>, permission: &[f32], slot: usize, w: usize) -> Vec<u8> {
     super::slot_pixels(bank, w, slot).map(|i| {
         let pixel = bank.slot(i, slot);
         let skin = pixel[LocalToneSemantic::BodySkin.as_usize()]
             .max(pixel[LocalToneSemantic::NeckSkin.as_usize()]);
-        let keep = (1.0 - f32::from(face_exclusion[i]) * inv)
-            * (1.0 - f32::from(pixel[LocalToneSemantic::Hair.as_usize()]) * inv)
-            * (1.0 - f32::from(pixel[LocalToneSemantic::Clothes.as_usize()]) * inv);
-        (f32::from(skin) * keep).round().clamp(0.0, 255.0) as u8
+        (f32::from(skin) * permission[i]).round().clamp(0.0, 255.0) as u8
     }).collect()
 }
 
@@ -267,20 +274,22 @@ impl Crop {
 }
 
 /// Collar-bone protection band `cb` (`0..=255`) over the crop, derived from COCO shoulder keypoints:
-/// a slightly sagging arc `t in [0.18, 0.82]` toward the sternal notch with half-width
-/// `0.075 * shoulder_distance`. Without shoulders it falls back to a face-bbox-anchored arc.
+/// a slightly sagging arc `t in [0.18, 0.82]` toward the sternal notch. Keep a full-strength
+/// ridge for measured shoulders; the less certain face estimate has no plateau.
 fn collar_band(
     analysis: &PhotoAnalysis,
     person: &Person,
     crop: &Crop,
     pw: usize,
     ph: usize,
-) -> Vec<u8> {
+) -> (Vec<u8>, bool) {
     let mut band = vec![0u8; crop.w * crop.h];
     let Some(arc) = collar_arc(analysis, person, pw, ph) else {
-        return band;
+        return (band, false);
     };
-    let width = (0.075 * arc.span).max(1.0);
+    let half_width = if arc.from_pose { 0.15 } else { 0.075 };
+    let width = (half_width * arc.span).max(1.0);
+    let slope = if arc.from_pose { 2.0 } else { 1.0 };
     let (lo, hi) = arc.points.iter().fold(([f32::MAX; 2], [f32::MIN; 2]), |(lo, hi), p| {
         ([lo[0].min(p[0]), lo[1].min(p[1])], [hi[0].max(p[0]), hi[1].max(p[1])])
     });
@@ -294,16 +303,17 @@ fn collar_band(
                 .windows(2)
                 .map(|s| segment_distance(p, s[0], s[1]))
                 .fold(f32::MAX, f32::min);
-            let v = (1.0 - dist / width).clamp(0.0, 1.0);
+            let v = ((1.0 - dist / width) * slope).clamp(0.0, 1.0);
             band[(y - crop.y0) * crop.w + (x - crop.x0)] = (255.0 * v * v * (3.0 - 2.0 * v)).round() as u8;
         }
     }
-    band
+    (band, arc.from_pose)
 }
 
 struct Arc {
     points: Vec<[f32; 2]>,
     span: f32,
+    from_pose: bool,
 }
 
 fn collar_arc(analysis: &PhotoAnalysis, person: &Person, pw: usize, ph: usize) -> Option<Arc> {
@@ -323,6 +333,7 @@ fn collar_arc(analysis: &PhotoAnalysis, person: &Person, pw: usize, ph: usize) -
         (l[2] >= SHOULDER_CONF && r[2] >= SHOULDER_CONF && [l[0], l[1], r[0], r[1]].iter().all(|v| v.is_finite()))
             .then(|| [to_proxy(l[0], l[1]), to_proxy(r[0], r[1])])
     });
+    let from_pose = shoulders.is_some();
     let mut away_from_head = [0.0f32, 1.0];
     if shoulders.is_none() {
         // Face-box estimate: shoulders ~ 2.6 face widths apart, one face height below the chin.
@@ -354,14 +365,15 @@ fn collar_arc(analysis: &PhotoAnalysis, person: &Person, pw: usize, ph: usize) -
     let points = (0..=24)
         .map(|i| {
             let t = 0.18 + 0.64 * i as f32 / 24.0;
-            let drop = sag * (1.0 - (2.0 * t - 1.0).powi(2));
+            let offset = (2.0 * t - 1.0).abs();
+            let drop = sag * (1.0 - if from_pose { offset } else { offset * offset });
             [
                 l[0] + (r[0] - l[0]) * t + away_from_head[0] * drop,
                 l[1] + (r[1] - l[1]) * t + away_from_head[1] * drop,
             ]
         })
         .collect();
-    Some(Arc { points, span })
+    Some(Arc { points, span, from_pose })
 }
 
 fn segment_distance(p: [f32; 2], a: [f32; 2], b: [f32; 2]) -> f32 {

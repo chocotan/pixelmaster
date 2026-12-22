@@ -137,7 +137,7 @@ pub(super) fn panel(
     );
     let reset = hit(ui, r.with_min_x(r.right() - 46.)).on_hover_text("重置当前蒙版局部参数");
     let color = if reset.hovered() || reset.has_focus() {
-        accent_text(palette)
+        palette.accent
     } else {
         palette.secondary
     };

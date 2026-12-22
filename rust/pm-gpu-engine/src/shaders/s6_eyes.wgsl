@@ -5,17 +5,33 @@ fn eye_roi_texel(layer:u32,xy:vec2i)->vec4f {
     let c=vec2u(clamp(xy,vec2i(0),vec2i(199)));
     return unpack4x8unorm(eye_hl_bytes[layer*40000u+c.y*200u+c.x]);
 }
-fn eye_roi(uv:vec2f)->vec4f {
-    var best=vec4f(0.);
+struct EyeWeights { aperture:f32, pupil:f32, catchlight:f32 }
+fn eye_roi(uv:vec2f)->EyeWeights {
+    var best=EyeWeights(0.,0.,0.);
     for(var i=0u;i<min(p.eye_hl.x,PM_PERSON_SLOTS*2u);i++) {
-        if !slot_enabled(p.eye_owners[i/4u][i%4u]) {continue;}
         let r=p.eye_rects[i];
         if uv.x<r.x || uv.y<r.y || uv.x>=r.z || uv.y>=r.w {continue;}
+        let owner=p.eye_owners[i/4u][i%4u];
+        if !slot_enabled(owner) {continue;}
         let pos=(uv-r.xy)/(r.zw-r.xy)*200.-0.5;
         let b=vec2i(floor(pos));let f=pos-floor(pos);
         let top=mix(eye_roi_texel(i,b),eye_roi_texel(i,b+vec2i(1,0)),f.x);
         let bottom=mix(eye_roi_texel(i,b+vec2i(0,1)),eye_roi_texel(i,b+vec2i(1,1)),f.x);
-        best=max(best,mix(top,bottom,f.y));
+        let roi=mix(top,bottom,f.y);
+        if roi.a<=0.05 || roi.g<=0. {continue;}
+        // Never combine one owner's eyelids with another's iris or catchlight.
+        let base=owner*PM_SEMANTICS_PER_SLOT;
+        let iris=mask(uv,base+PM_SEM_IRIS,true);
+        let sclera=mask(uv,base+PM_SEM_EYE_WHITE,true);
+        let eye=clamp(max(mask(uv,base+PM_SEM_EYES,true),sclera+iris),0.,1.);
+        // The proxy bank has already resampled the parser. Recover edge contrast on small eyes.
+        let small=1.-smoothstep(18.,42.,(r.z-r.x)*f32(p.semantic_mask.x));
+        let coverage=mix(eye,smoothstep(0.,1.,eye),small)*smoothstep(0.05,0.10,eye);
+        let aperture=coverage*roi.g;
+        if aperture>best.aperture {
+            let disc=mix(iris,smoothstep(0.,1.,iris),small);
+            best=EyeWeights(aperture,min(roi.b,disc*1.35),roi.r);
+        }
     }
     return best;
 }
@@ -24,19 +40,16 @@ fn brighten(rgb:vec3f,xy:vec2i,uv:vec2f)->vec3f {
     if p.eyes.x<=0. {return rgb;}
     // Sclera and iris partition the eye aperture: their sum avoids a limbal-ring dip,
     // while the per-eye ROI supplies smooth aperture feathering, pupil disc, and catchlight.
-    let sclera=semantic(uv,PM_SEM_EYE_WHITE);let iris=semantic(uv,PM_SEM_IRIS);
-    let sem_eye=clamp(max(semantic(uv,PM_SEM_EYES),sclera+iris),0.,1.);
-    var eye=sem_eye;var pupil=clamp(iris/max(sem_eye,1e-4),0.,1.);var hi_raw=0.;
-    if p.eye_hl.x>0u {
-        if sem_eye<=0. {return rgb;}
-        let roi=eye_roi(uv);
-        if roi.a<=0.05 {return rgb;}
-        eye=sem_eye*roi.g;
-        pupil=min(roi.b,clamp(iris*1.35,0.,1.));
-        hi_raw=roi.r;
-    } else if eye<=0.05 {return rgb;}
-    let strength=p.eyes.x*eye;
-    let hi=select(0.,hi_raw,pupil>=0.5 && p.eyes.z>0.);
+    var weights=eye_roi(uv);
+    if p.eye_hl.x==0u {
+        let sclera=semantic(uv,PM_SEM_EYE_WHITE);let iris=semantic(uv,PM_SEM_IRIS);
+        let eye=clamp(max(semantic(uv,PM_SEM_EYES),sclera+iris),0.,1.);
+        if eye<=0.05 {return rgb;}
+        weights=EyeWeights(eye,clamp(iris/eye,0.,1.),0.);
+    }
+    let pupil=weights.pupil;
+    let strength=p.eyes.x*weights.aperture;
+    let hi=select(0.,weights.catchlight,pupil>=0.5 && p.eyes.z>0.);
     let has_pupil=pupil>0. && (p.eyes.w>0. || hi>0.);
     if strength<=0. || (!has_pupil && (p.eyes.y<=0. || pupil>=1.)) {return rgb;}
     let white=curve(rgb,0u);let other=curve(rgb,1u);let highlight=curve(rgb,2u);
@@ -54,7 +67,7 @@ fn brighten(rgb:vec3f,xy:vec2i,uv:vec2f)->vec3f {
     var pupil_color=rgb;
     if has_pupil {
         var high_color=rgb;
-        if hi>0. {high_color=clamp(mix_rgb(rgb,highlight,1.79*p.eyes.z),vec3f(0.),vec3f(1.));}
+        if hi>0. {high_color=clamp(mix_rgb(rgb,highlight,min(1.79*p.eyes.z,1.)),vec3f(0.),vec3f(1.));}
         let before=mix_rgb(other_color,high_color,hi);let sat=sample_lut(before,pupil_sat);
         pupil_color=mix_rgb(before,sat,0.51);
     }

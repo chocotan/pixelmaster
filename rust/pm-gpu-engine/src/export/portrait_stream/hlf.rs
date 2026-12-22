@@ -34,6 +34,11 @@ pub(super) fn working_memory(plan: &crate::passes::portrait_beauty::composition:
             "mean_rows"=>{row_host=row_host.max(pixels*12+u64::from(core[1])*96);0},
             "mean_finish"=>u64::from(output[1])*3*16+3*16,
             "reconstruct_byte"=>pixels*16+3*16,
+            "reconstruct_face_roi" if word(&op.uniform,60)?!=0=>{
+                let w=u64::from((core[0]+4).min(output[0]));
+                let h=u64::from((core[1]+4).min(output[1]));
+                pixels*8+w*h*12+3*16
+            },
             "reconstruct_face_roi"=>pixels*20+3*16,
             "combine_byte"|"combine_face_and_body"=>pixels*20,
             "composite_face_roi"=>pixels*12,
@@ -140,6 +145,7 @@ impl PortraitStreamPlan {
                 }
             },
             ("mean_finish",4)|("reconstruct_byte",4)|("reconstruct_face_roi",4)=>whole(size),
+            ("reconstruct_face_roi",1..=3) if word(&op.uniform,60)?!=0=>expand(core,size,[2;2])?,
             ("reconstruct_byte"|"reconstruct_face_roi"|"combine_byte"|"combine_face_and_body",_)=>core,
             _=>anyhow::bail!("unknown HLF input domain {}/{binding}",op.entry),
         };

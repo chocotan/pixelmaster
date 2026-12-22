@@ -109,7 +109,7 @@ impl Default for AdjustParams {
             retouch_ttw: 0.0,
             retouch_yzw: 0.0,
             retouch_qyd: 0.0,
-            retouch_wocan_keep: 0.0,
+            retouch_wocan_keep: 100.0,
             retouch_cw: 0.0,
             retouch_jw: 0.0,
             retouch_sxb: 0.0,

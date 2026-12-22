@@ -203,7 +203,7 @@ pub(super) const HAIR_SECTION: Section = Section {
         (
             "发质与发色",
             &[
-                control!(retouch_hair_smooth, "头发柔顺", ["hair_smooth"]),
+                control!(retouch_hair_smooth, "头发柔顺", ["hair_smooth_m0", "hair_smooth_m1"]),
                 control!(retouch_hair_gloss, "头发光泽", ["hair_gloss"]),
                 control!(retouch_hair_gray, "祛白发", ["hair_gray"]),
                 control!(

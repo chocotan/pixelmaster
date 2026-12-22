@@ -164,6 +164,9 @@ pub fn resolve_retouch_paths(
     retouch_models_dir: &Path,
     preset_key: &str,
 ) -> crate::retouch_endpoint::RetouchPaths {
+    if preset_key == "textured" {
+        return crate::retouch_endpoint::RetouchPaths::from_model(retouch_models_dir.join("retouch/textured.onnx"));
+    }
     if let Ok(cfg) = load_config() {
         if let Some(entry) = cfg.retouch_models.get(preset_key) {
             let organized_model = retouch_models_dir.join(&entry.model);
@@ -317,7 +320,7 @@ mod tests {
             assert_eq!(entry.filename, format!("{key}.onnx"));
             assert_eq!(entry.path, format!("custom/{key}.onnx"));
         }
-        assert_eq!(cfg.retouch_models.len(), 59);
+        assert_eq!(cfg.retouch_models.len(), 58);
         for key in [
             "blemish",
             "blemish_multihead",

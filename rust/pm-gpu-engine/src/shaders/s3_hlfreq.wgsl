@@ -263,11 +263,43 @@ fn reconstruct_face_roi(@builtin(global_invocation_id) id:vec3u) {
     }
     let surf_restored=clamp(surf_f+vec3f(dy_mean),vec3f(0.),vec3f(255.));
     let state318_perm=f32(rm.g)*INV255;
-    let restored_low=mix(low_f,surf_restored,state318_perm);
+    var restored_low=mix(low_f,surf_restored,state318_perm);
+    if p.flags.w!=0u && rm.g>0u {
+        var taps=array<f32,5>(2.,4.,5.,4.,2.);
+        var correction=vec3f(0.);
+        var neighborhood=vec3f(0.);
+        var weight=0.;
+        for(var j=-2;j<=2;j++) {
+            for(var i=-2;i<=2;i++) {
+                let q=clamp(xy+vec2i(i,j),vec2i(0),vec2i(p.size.xy)-vec2i(1));
+                let m=textureLoad(masks,q,0).rg;
+                let w=taps[i+2]*taps[j+2]*f32(min(m.r,m.g));
+                let l=vec3f(textureLoad(low_image,q,0).rgb);
+                let s=vec3f(textureLoad(surface_image,q,0).rgb);
+                correction+=w*(clamp(s+vec3f(dy_mean),vec3f(0.),vec3f(255.))-l);
+                neighborhood+=w*l;
+                weight+=w;
+            }
+        }
+        var delta=correction/max(weight,1.);
+        if p.region.y<=2u {
+            // On narrow skin the joint surface can be dominated by adjacent clothing.
+            let local=neighborhood/max(weight,1.)-low_f;
+            delta=mix(delta,clamp(local,vec3f(-6.),vec3f(6.)),0.35);
+        }
+        // Keep luma contrast correction without transferring the full neighboring hue.
+        let neutral=vec3f(dot(delta,vec3f(0.299,0.587,0.114)));
+        restored_low=low_f+state318_perm*mix(neutral,delta,0.5);
+    }
     let face_area_pct=bitcast<f32>(p.flags.z);
     // Body regions without a detected face (`face_area_pct < 0`) keep detailScale = 1.0.
     let scale=select(0.3+clamp((face_area_pct-1.)*0.25,0.,1.)*0.4,1.,face_area_pct<0.);
-    let gain=(2.*p.controls.y-1.)*scale+1.;
+    var gain=(2.*p.controls.y-1.)*scale+1.;
+    if p.flags.w!=0u && gain>1. {
+        let boost=2.*p.controls.y-1.;
+        let support=mix(state318_perm*state318_perm,smoothstep(0.,0.75,state318_perm),boost);
+        gain=1.+(gain-1.)*support*sqrt(boost);
+    }
     let d=select(0.5+(amount-0.3)/0.7*0.5,amount/0.3*0.5,amount<=0.3);
     let rec=clamp((src_f-low_f)*gain+restored_low,vec3f(0.),vec3f(255.));
     let blend=mix(src_f,rec,d);

@@ -81,6 +81,10 @@ impl MakeupParams {
             || self.eye_red > 0.
             || v[8..].iter().any(|x| x.abs() > 0.))
     }
+    // Eye bright is local to S6. Switching the input representation also changes untouched pixels.
+    pub(crate) fn needs_wide_input(&self) -> bool {
+        !(Self { eye_bright: 0., ..*self }).is_identity()
+    }
     pub fn needs_semantics(&self) -> bool {
         self.values()[..8].iter().any(|x| *x > 0.)
             || self.values()[9..].iter().any(|x| x.abs() > 0.)

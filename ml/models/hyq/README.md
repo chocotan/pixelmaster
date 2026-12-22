@@ -1,95 +1,36 @@
-# `hyq` — 去黑眼圈 模型训练指南
+# 去黑眼圈（HYQ）
 
-| 属性 | 说明 |
-|---|---|
-| 模型标识 | `hyq` |
-| 中文功能 | 去黑眼圈 |
-| 所属类别 | 面部与皮肤 |
-| 通用训练架构 | `GatedRetouchUNetV2`（`--gated --rgb-backbone --decoupled-heads`），5 级下采样；自备成对数据的通用训练配方 |
-| 输入张量 | `[N, 4, 384, 384]` `float32`，RGB + mask 范围 `[0,1]`（支持 16 倍数动态尺寸） |
-| 输出张量 | `[N, 3, 384, 384]` `float32` 原始 RGB 端点；展示前裁到 `[0,1]`，掩码为 0 逐像素直通 |
-| ONNX 张量名 | `rgb_mask` → `rgb` |
-| 掩码语义 | `skin_face_seg`，定义见 [公共训练说明](../../README.md#成对数据与掩码约定) |
+配置的模型目录下存在 `retouch/hyq.template.bin` 时，[Rust SDK](../../../rust/pm-sdk/src/retouch/features/hyq.rs) 启用单眼双头路径，推理前校验模型同目录的 LM194 模板。缺少模板时使用旧版路径。两者的张量、裁剪和合成约定不同，不能直接互换权重。当前双头候选未通过实拍验收，禁止按成品发布。
 
-## 1. 公共数据、官方获取方式与存放位置
+| 项目 | 旧版 v4 | 单眼双头模型 |
+|---|---|---|
+| 网络 | GatedRetouchUNetV2，RGB 骨干和解耦头 | 研究网络为双头编码器和解码器，含 2,599,412 个可训练参数 |
+| 输入 | `rgb_mask`，FP32 NCHW，RGB 和人脸皮肤掩码，范围 [0,1] | `t57`，FP32 [1,3,384,384]，单眼 RGB |
+| 输出 | `rgb`，FP32 NCHW 三通道端点，掩码为零处直通 | `t9`，FP32 [1,3,384,384] 无界像素值，另有 `t69`，FP32 [1,1,384,384] 连续不透明度 [0,1] |
+| 空间约定 | 双眼互不重叠的方形单眼区域，常用 384²，网络边长为 16 的整数倍 | 有序 194 点拟合到 1536²，按眼取框，零填充至正方形，每眼单独推理 |
+| Rust 入口 | `RetouchPreset::Hyq` | SDK 调用 `infer_hyq_eye`，独立示例使用 `HyqEyeModel::new_research` |
 
-| 数据集 | 官方入口 | 本地目录 | 原始命名 |
-|---|---|---|---|
-| **FFHQ (1024×1024)** | https://github.com/NVlabs/ffhq-dataset | `ml/data/shared/ffhq/images1024x1024/` | `00000.png ~ 69999.png` |
-| **CelebAMask-HQ (30K)** | https://github.com/switchablenorms/CelebAMask-HQ | `ml/data/shared/celebamask-hq/CelebAMask-HQ/` | `CelebA-HQ-img/{0..29999}.jpg` |
+## 研究模型的数据准备
 
-按官方入口申请访问并核对当前授权条款；公开可访问不代表允许重新分发或商业使用。上述数据提供原图或基础标注，不保证带有本任务的成对精修目标。
+[FFHQ](https://github.com/NVlabs/ffhq-dataset)、[CelebAMask-HQ](https://github.com/switchablenorms/CelebAMask-HQ)、[PPR10K](https://github.com/csjliang/PPR10K) 可提供人像原图或基础标注。请核对各自授权并自行准备有使用权限的同图监督。通用人脸分割标签无法代替单眼的两项浮点监督。原图只在 `ml/data/shared/<dataset_id>/` 保留一份。使用 `python3 ml/scripts/download_datasets.py --list` 查看来源。
 
-在项目根目录查看获取指引（只打印说明，不联网下载）：
+1. 对上游 RGB8 图像的有序 194 点作单精度、全点、无反射相似拟合。按原生脸框重算 1536² 对齐矩阵，保留原生框、矩阵、点序、求解器和模板版本。将六个系数升至双精度求逆，按 10 位定点坐标、5 位插值相位进行线性采样，画外补零。依据原图眼位和偏航决定可用眼侧。左右均保留图像方向。按鼻梁分界取半开眼框，短边均分补黑，奇数余量放右侧或下侧，线性缩放至 384²。
+2. 为同一原图、脸、眼侧和对齐版本记录以下四个 CHW 张量。X 是 3 通道 uint8 RGB。Y 是 3 通道 float32 无界像素值。M 是 1 通道 float32 连续不透明度。valid 是 1 通道布尔几何有效区，将原生框内的全 255 平面经过相同采样、补边和缩放后以大于等于 250 判定。覆盖率只能说明采样范围，眼位和遮挡要另行检查。原始输入归一化为 `(float32(X) - 127.5) * (2 / 255)`。
+3. 仅以 `ml/data/mvud/catalog.sqlite` 的外键链配对。按人物、原图和拍摄组锁定划分，排除保留测试集及相近来源。监督放在 `ml/data/retouch_data/hyq/<dataset>/`，任务包放在 `ml/data/task_packs/hyq/<release-id>/`。张量使用无压缩的连续数组或原始 pack 成员。检查每项来源、形状、类型、有限性、掩码范围、切框和有效区，并将多张实拍图的目标与独立基准逐像素核对。数据审核通过后才能开训。
 
-```bash
-python3 ml/scripts/download_datasets.py --list
-```
+## 训练与验收
 
-`--verify` 仅统计本地图片数量，不能证明标签或压缩包完整性。
+研究网络先以四种奇偶空间偏移按偏移优先顺序排列 RGB，再经过残差编码器和跳接解码器。两个输出分支分别预测校正后的浮点 RGB 和连续不透明度。训练目标包含有效支撑区内的 Y 误差、M 的 L1 和平方分母 Dice，以及合成残差 `D = (Y - X) * M` 的误差和正向亮度能量误差。不要在计算残差前裁剪 Y，也不要二次激活 M。单眼网络不接收皮肤、闭眼保护或滑块强度。
 
-## 2. 预处理：裁剪、背景与输入标签
+从零训练可参考 AdamW、学习率 0.0002、批量 16、60 轮、种子 194。训练入口及审核材料按本地任务包准备，旧四通道通用训练参数不适用。每次试验在 `ml/runs/hyq/<run-id>/` 独立保存配置和检查点。逐眼检查正向峰值和能量比、方向、弱响应及自然阴性误伤。需要另行核验原生回贴、睫毛和妆容保护、预览与导出一致性。通过全部实拍门槛后才能将候选放入 `ml/exports/hyq/`。
 
-- **ROI 约定 `undereye_single_eye_384`**：基于 106 人脸关键点按双眼分别裁剪互不重叠的正方形单眼 ROI（以鼻梁中线沿头部主轴切分，保证左右眼框严格不相交；中心沿头部向下法向偏移 `0.22 × inter_eye`，边长 `max(1.00 × inter_eye, 2.20 × max(eye_w_l, eye_w_r))`），同步缩放到 `384×384`。该框型单眼有效宽度约为整头 `512×512` 裁剪的 3 倍，清晰保留睫毛、卧蚕与泪沟纹理。
-- **背景与骨干策略**：保留自然 RGB 背景。`--rgb-backbone` 模式仅将 RGB 送入 U-Net 骨干以避免刘海/睫毛/眼镜引起的面部语义掩码空洞形状偏移，同时在输出端严格保持四通道 `rgb_mask` 契约与 `mask == 0` 逐像素硬直通；训练入口不负责检测、分割或生成目标。
-- **样本选择**：涵盖血管型（青紫）、色素型（棕褐）与结构阴影型黑眼圈样本，并混入约 25%–30% 无需修饰的干净样本与高彩度腮红/眼妆负样本以防止误提亮或寄生压暗；运行时配合 `UnderEyeRefiner` 与卧蚕保护权重保留自然下睑卧蚕。
-- **掩码与权重约束**：必须提供同名、同尺寸掩码（可选连续 `target_w` 门控权重图）；目标在掩码等于 0 的像素必须与输入逐像素一致，且不得产生寄生压暗（`ΔY >= -0.5 u8`）。
+## 读取双头原始值
 
-公开配方从已经对齐的用户自备 PNG 开始。人工检查 ROI、左右方向、色彩空间与边界后再训练；同一原图、同一人物或其派生裁剪应按来源分组划分，不能跨训练/验证集。
-
-## 3. 自备目标数据 schema 与清单校验
-
-```text
-ml/data/models/hyq/pairs/v1-custom/
-├── input/<id>.png     # 384×384，8-bit RGB，无损 PNG（单眼无重叠 ROI）
-├── target/<id>.png    # 同名同尺寸的用户自备目标，表示完整修改强度
-├── masks/<id>.png     # 384×384，8-bit 灰度，0=保护，255=可编辑
-├── target_w/<id>.png  # 可选：384×384，8-bit 连续编辑门控权重图
-└── manifest.json      # 仅在本地生成，train/val + items + 兼容划分字段
-```
-
-保留无需修改的样本（`target == input`），以检查误修。掩码范围与目标强度必须一致，软掩码不应在输出后重复乘到残差上。
+在项目根运行示例。预先设置指向兼容运行库的 `ORT_DYLIB_PATH`。输入文件为无头、行优先的 384×384 交错 RGB8，输出目录须尚未创建。示例显式加载自备 ONNX，先预热，再推理一眼。
 
 ```bash
-python3 ml/scripts/build_pair_manifest.py \
-  --pair-dir ml/data/models/hyq/pairs/v1-custom \
-  --feature hyq --mask-kind skin_face_seg --val-ratio 0.08 --check-pixels
+CARGO_TARGET_DIR="$PWD/ml/build/hyq-runtime" cargo run --locked -p pm-ai --example hyq_eye -- \
+  "$MODEL" "$EYE_RGB8" "$OUT_DIR" cpu
 ```
 
-该脚本检查所有图像、尺寸、ID 对齐和掩码零区，错误时停止；默认按 ID 随机划分，**不会自动识别人物或原图分组**。存在关联样本时，须在本地清单中按分组同步设置 `train` / `val` 与兼容的 `train_ids` / `val_ids`，并同步校正 `val_pos_ids` / `val_neg_ids`。
-
-## 4. 训练目录、导出与验收
-
-从项目根目录切入 `ml/` 后训练；通用训练器要求支持 BF16 的 CUDA 环境：
-
-```bash
-CUDA_VISIBLE_DEVICES=0 python3 ml/train/train_retouch_v3.py \
-  --feature hyq --run-id hyq-eye384-v1 \
-  --data ml/data/models/hyq/pairs/v1-custom \
-  --gated --rgb-backbone --decoupled-heads \
-  --native-size 384 --crop 384 --stages 5 --base 32 \
-  --epochs 18 --steps-per-epoch 450 --batch 8 --lr 3.5e-4 \
-  --clamp-target-to-mask --calibrate-gate \
-  --w-gate 0.65 --w-gate-ohem 0.35 --ohem-erode-px 4 \
-  --w-delta 0.45 --delta-min -0.04 --delta-max 0.55 --w-delta-reg 0.15 --w-delta-chroma 0.25 \
-  --w-non-darken 4.0 --w-dc 1.2 --w-bg 1.6 --w-neg 3.0 --w-hard-inact 0.9 \
-  --w-chroma 0.8 --w-edge 0.45 --w-mag 0.50 \
-  --aug-rot-deg 25 --aug-scale-min 0.86 --aug-scale-max 1.14 \
-  --aug-exp-min 0.72 --aug-exp-max 1.24 --aug-blur-prob 0.15 \
-  --aug-flat-neg-prob 0.06 --identity-neg-prob 0.05 --neg-sample-mult 1.25
-```
-
-网络使用 SE 注意力、多尺度瓶颈和 EMA；损失包含活跃像素加权 L1、残差方向/幅度、梯度与未修改区域约束。预处理与超参数应针对自己的数据验证，本配方不声明可复现任何既有权重。
-
-本地输出：
-
-- `ml/runs/retouch_v2/hyq-v1/ckpt/best.pt`：验证复合分数最优的 EMA 参数。
-- `ml/runs/retouch_v2/hyq-v1/hyq.onnx` 与 `.onnx.export.json`：导出及数值校验报告。
-- `ml/runs/retouch_v2/hyq-v1/evaluation.json`、`eval_contact.jpg`：验证指标与五列对比图。
-- 需要本地复制时再加 `--publish`，输出到 `ml/exports/retouch/hyq.onnx`；该开关不会上传文件，也不代表质量验收通过。
-
-每次训练使用新的 `--run-name`，避免覆盖本地实验。导出会检查 ONNX 结构、两组动态尺寸、有限数值以及与 PyTorch 的最大误差 `≤ 1e-4`；四通道还检查全零掩码的逐像素直通。验证报告包含方向余弦、残差幅度比、活跃像素 MAE、无需修改样本误差与掩码零区误差。
-
-内置 `eval_contact.jpg` 排列为原图、目标、预测、目标差值、预测差值，最多展示 6 个有明显变化的验证样本。完整人工验收另外保留两张长图：原图 / 新模型 / 自备目标，以及原图和两者的逐像素差值；必须另看无需修改样本和完整验证集。三通道无掩码硬保护，四通道掩码零区误差应为 0；其余阈值由任务验证集确定。
-
-数据、权重、清单、图像及运行报告均保留在本地，不属于公共源码提交。
+可将设备参数指定为 `cuda:0` 并在末尾追加可选缓存目录。结果包含 `rgb.hwc.f32le`、`mask.hw.f32le` 与记录模型摘要和执行提供器的 `inference.json`。示例只输出浮点头。原生逆变换、偏移 80 的量化与死区、皮肤和闭眼保护、强度控制及回贴由调用方负责。独立示例显式指定模型路径，不走 SDK 的模板选择逻辑。

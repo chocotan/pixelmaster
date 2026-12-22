@@ -1,15 +1,26 @@
 use super::{Action, Auto, Composition, Guide};
 use crate::{
     adjust::slider,
-    library::widgets::{icon, target, text, truncate, Palette, ACCENT},
+    layout::INSET,
+    library::widgets::{icon, target, text, truncate, Palette},
     widgets::{button, line, Look},
 };
 use egui::{vec2, Align2, FontId, Rect, Ui, UiBuilder};
-use pm_engine::crop::CropAspect;
+use pm_engine::crop::{CropAspect, CropRect, CropSettings};
+
+#[derive(Clone, Copy, PartialEq)]
+struct Draft {
+    crop: CropSettings,
+    unrotated: CropRect,
+    lens: [f32; 3],
+}
 
 pub(super) struct PanelState {
     open: [bool; 4],
     ratio: [String; 2],
+    history: Vec<Draft>,
+    cursor: usize,
+    dragging: bool,
 }
 
 impl Default for PanelState {
@@ -17,6 +28,9 @@ impl Default for PanelState {
         Self {
             open: [true, true, true, false],
             ratio: Default::default(),
+            history: Vec::new(),
+            cursor: 0,
+            dragging: false,
         }
     }
 }
@@ -62,15 +76,15 @@ fn cells<const N: usize>(r: Rect, gap: f32) -> [Rect; N] {
 }
 
 fn choice(ui: &mut Ui, r: Rect, icon: &str, label: &str, hint: &str, active: bool) -> bool {
-    let mut child = ui.new_child(UiBuilder::new().max_rect(r));
-    if active {
-        let v = child.visuals_mut();
-        v.faint_bg_color = v.selection.bg_fill;
-        v.widgets.hovered.weak_bg_fill = v.selection.bg_fill;
-        v.widgets.noninteractive.bg_stroke.color = ACCENT;
-        v.widgets.inactive.fg_stroke.color = ACCENT;
-    }
-    button(&mut child, r, icon, label, hint, Look::Box).clicked()
+    button(
+        ui,
+        r,
+        icon,
+        label,
+        hint,
+        if active { Look::Active } else { Look::Box },
+    )
+    .clicked()
 }
 
 fn section(
@@ -83,7 +97,8 @@ fn section(
     ui.push_id(title, |ui| {
         let p = Palette::get(ui.ctx());
         let r = row(ui, 38.);
-        let clear = Rect::from_center_size(r.right_center() - vec2(23., 0.), vec2(22., 22.));
+        let clear =
+            Rect::from_center_size(r.right_center() - vec2(INSET + 11., 0.), vec2(22., 22.));
         let toggle = if reset { r.with_max_x(clear.left()) } else { r };
         let header = target(ui, toggle, title, true);
         if header.clicked() {
@@ -97,8 +112,20 @@ fn section(
         } else {
             "chevron-right"
         };
-        icon(ui, r.left_center() + vec2(19., 0.), arrow, 14., p.subtle);
-        text(ui, r.left_center() + vec2(32., 0.), title, 12., p.text);
+        icon(
+            ui,
+            r.left_center() + vec2(INSET + 7., 0.),
+            arrow,
+            14.,
+            p.subtle,
+        );
+        text(
+            ui,
+            r.left_center() + vec2(INSET + 22., 0.),
+            title,
+            14.,
+            p.text,
+        );
         let clicked = reset
             && p.icon_button(ui, clear, "rotate-ccw", &format!("重置{title}"))
                 .clicked();
@@ -106,7 +133,7 @@ fn section(
             egui::Frame::NONE
                 .inner_margin(egui::Margin {
                     top: 4,
-                    ..egui::Margin::same(12)
+                    ..egui::Margin::symmetric(INSET as i8, 12)
                 })
                 .show(ui, |ui| {
                     ui.spacing_mut().item_spacing = vec2(4., 4.);
@@ -121,32 +148,129 @@ fn section(
 }
 
 impl Composition {
-    pub fn panel(&mut self, ui: &mut Ui) -> Option<Action> {
+    pub fn changed(&self, params: &pm_engine::AdjustParams) -> bool {
+        let mut crop = params.crop;
+        if crop == CropSettings::default() {
+            crop.aspect = CropAspect::Original;
+        }
+        self.params.crop != crop
+            || self.lens() != [params.keystone_v, params.keystone_h, params.distortion]
+    }
+
+    // The pointer may be dragging a canvas handle or a slider. Store one step per gesture.
+    pub fn track_draft(&mut self, ctx: &egui::Context) {
+        let (down, pressed, escape) = ctx.input(|i| {
+            (
+                i.pointer.primary_down(),
+                i.pointer.primary_pressed(),
+                i.key_pressed(egui::Key::Escape),
+            )
+        });
+        if down && escape {
+            ctx.stop_dragging();
+        }
+        self.panel.dragging = down;
+        if down && !pressed && !self.panel.history.is_empty() {
+            return;
+        }
+        let draft = Draft {
+            crop: self.params.crop,
+            unrotated: self.unrotated_rect,
+            lens: self.lens(),
+        };
+        let state = &mut self.panel;
+        if state.history.get(state.cursor) != Some(&draft) {
+            state.history.truncate(state.cursor + 1);
+            state.history.push(draft);
+            if state.history.len() > 200 {
+                state.history.remove(0);
+            }
+            state.cursor = state.history.len() - 1;
+        }
+    }
+
+    fn restore_draft(&mut self) {
+        if let Some(draft) = self.panel.history.get(self.panel.cursor) {
+            self.params.crop = draft.crop;
+            self.unrotated_rect = draft.unrotated;
+            [
+                self.params.keystone_v,
+                self.params.keystone_h,
+                self.params.distortion,
+            ] = draft.lens;
+            self.error = None;
+        }
+        self.ruler = false;
+        self.overlay = Default::default();
+    }
+
+    pub fn cancel_transient(&mut self) -> bool {
+        if self.pending.take().is_some() {
+            return true;
+        }
+        if self.panel.dragging || self.ruler {
+            self.restore_draft();
+            return true;
+        }
+        false
+    }
+
+    pub fn history_available(&self) -> (bool, bool) {
+        (
+            self.panel.cursor > 0,
+            self.panel.cursor + 1 < self.panel.history.len(),
+        )
+    }
+
+    pub fn edit_history(&mut self, undo: bool, redo: bool) {
+        if undo && self.history_available().0 {
+            self.panel.cursor -= 1;
+        } else if redo && self.history_available().1 {
+            self.panel.cursor += 1;
+        } else if !undo && !redo {
+            self.reset();
+            return;
+        } else {
+            return;
+        }
+        self.restore_draft();
+    }
+
+    pub fn panel(&mut self, ui: &mut Ui, footer_height: f32) -> Option<Action> {
         let p = Palette::get(ui.ctx());
         let busy = self.busy();
         let r = ui.available_rect_before_wrap();
-        let footer = r.with_min_y(r.bottom() - 57.);
-        let mut head = r.with_max_y(r.top() + 38.);
+        let footer = r.with_min_y(r.bottom() - footer_height);
+        let mut head = r.with_max_y(r.top() + 48.);
         ui.painter().rect_filled(r, 0, p.panel);
         line(ui, r.left_top(), r.left_bottom());
         text(
             ui,
-            head.left_center() + vec2(13., 0.),
+            head.left_center() + vec2(INSET, 0.),
             "构图调整",
-            12.,
+            15.,
             p.text,
         );
-        let reset = head.with_min_x(head.right() - 72.).shrink2(vec2(6., 6.));
-        let look = if busy { Look::Off } else { Look::Flat };
-        if button(ui, reset, "", "全部重置", "", look).clicked() && !busy {
-            self.reset();
+        let close =
+            Rect::from_center_size(head.right_center() - vec2(INSET + 13., 0.), vec2(28., 28.));
+        if button(
+            ui,
+            close,
+            "x",
+            "",
+            "关闭构图，有改动时选择应用或放弃",
+            if busy { Look::Off } else { Look::Flat },
+        )
+        .clicked()
+        {
+            return Some(Action::Cancel);
         }
         if let Some(error) = &self.error {
             let note = r
                 .with_min_y(head.bottom())
                 .with_max_y(head.bottom() + 22.)
                 .shrink2(vec2(12., 0.));
-            truncate(ui, note, error, FontId::proportional(11.), p.warning);
+            truncate(ui, note, error, FontId::proportional(11.), p.danger);
             ui.interact(note, ui.id().with("crop-error"), egui::Sense::hover())
                 .on_hover_text(error.as_str());
             head.max.y = note.bottom();
@@ -203,19 +327,6 @@ impl Composition {
             self.panel.open = open;
         });
 
-        line(ui, footer.left_top(), footer.right_top());
-        let bar = footer.shrink(12.).with_min_y(footer.top() + 13.);
-        let [reset, cancel, confirm] = cells::<3>(bar, 6.);
-        if p.button(ui, reset, "重置", false, 4, !busy).clicked() && !busy {
-            self.reset();
-        }
-        if p.button(ui, cancel, "取消", false, 4, true).clicked() {
-            return Some(Action::Cancel);
-        }
-        let label = if busy { "处理中…" } else { "确认" };
-        if p.button(ui, confirm, label, true, 4, !busy).clicked() && !busy {
-            return Some(Action::Confirm);
-        }
         action
     }
 

@@ -27,8 +27,11 @@ impl RunningInput {
             .retouch
             .cache_mut(request.view)
             .context("retouch cache missing during input preparation")?;
+        let is_native_face = stage.spec.id == StageId::Textured
+            || (stage.spec.id == StageId::Hyq && request.native_hyq());
         let is_tiled = matches!(stage.spec.prepare(), PreparePolicy::SkinMask(_));
-        let need_running = (is_tiled || has_active_earlier_dep(stage.index(), request.strengths))
+        let need_running = !is_native_face
+            && (is_tiled || has_active_earlier_dep(stage.index(), request.strengths))
             && ensure_base_rgb_f32(cache);
         let rgb = if need_running {
             if self.rgb.is_none() {

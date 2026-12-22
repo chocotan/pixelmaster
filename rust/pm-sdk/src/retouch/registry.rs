@@ -73,7 +73,14 @@ impl SkinMaskSlot {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ExecKind {
     TiledFullFrame { mask_slot: SkinMaskSlot },
+    /// Model row width. Only Square geometry has an equal height.
     RoiPatch { edge: usize, normalize_multi_roi: bool },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RoiGeometry {
+    Square(usize),
+    Aligned142 { width: usize, height: usize, valid_width: usize },
 }
 
 /// Component identity is distinct from the reusable model preset/producer identity.
@@ -203,12 +210,14 @@ impl StageId {
 pub(crate) enum PreparePolicy {
     SkinMask(SkinMaskSlot),
     RoiMask { edge: usize },
+    Aligned142,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum PostPolicy {
     TiledDelta,
     RoiDelta { normalize_multi_roi: bool },
+    TexturedApply127,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -275,11 +284,30 @@ pub(crate) struct StageSpec {
 }
 
 impl StageSpec {
+    pub const fn roi_geometry(self) -> Option<RoiGeometry> {
+        let ExecKind::RoiPatch { edge, .. } = self.exec else { return None };
+        Some(match self.id {
+            StageId::Textured => RoiGeometry::Aligned142 {
+                width: edge, height: self.preset.canonical_shape().0, valid_width: 288,
+            },
+            _ => RoiGeometry::Square(edge),
+        })
+    }
+
+    pub const fn square_edge(self) -> Option<usize> {
+        match self.roi_geometry() {
+            Some(RoiGeometry::Square(edge)) => Some(edge),
+            _ => None,
+        }
+    }
+
     pub const fn materials(self) -> crate::execution::StageMaterialContract {
         crate::execution::StageMaterialContract {
             dependencies: &["source", "parameters", "geometry", "analysis", "mask", "model", "upstream", "quality"],
             consumes: match self.exec {
                 ExecKind::TiledFullFrame { .. } => &["orderedRgb", "skinMask", "model"],
+                ExecKind::RoiPatch { .. } if self.square_edge().is_none() =>
+                    &["orderedRgb", "faceLandmarks142", "parserMask", "model"],
                 ExecKind::RoiPatch { .. } => &["orderedRgb", "roiMask", "model"],
             },
             // Own strength is consumed by downstream composition, not this endpoint cache.
@@ -290,13 +318,17 @@ impl StageSpec {
     pub const fn prepare(self) -> PreparePolicy {
         match self.exec {
             ExecKind::TiledFullFrame { mask_slot } => PreparePolicy::SkinMask(mask_slot),
-            ExecKind::RoiPatch { edge, .. } => PreparePolicy::RoiMask { edge },
+            ExecKind::RoiPatch { .. } => match self.square_edge() {
+                Some(edge) => PreparePolicy::RoiMask { edge },
+                None => PreparePolicy::Aligned142,
+            },
         }
     }
 
     pub const fn post(self) -> PostPolicy {
         match self.exec {
             ExecKind::TiledFullFrame { .. } => PostPolicy::TiledDelta,
+            ExecKind::RoiPatch { .. } if self.square_edge().is_none() => PostPolicy::TexturedApply127,
             ExecKind::RoiPatch { normalize_multi_roi, .. } => PostPolicy::RoiDelta { normalize_multi_roi },
         }
     }
@@ -473,7 +505,8 @@ const STAGE_SPEC_LIST: &[StageSpec] = &[
     roi_stage(S::Blemish, P::Blemish, D::FACE_SKIN, 1024, 1.00, false, false)
         .native_hd_roi()
         .with_model_priority(2),
-    tiled(S::Textured, P::Textured, D::FACE_SKIN, M::FaceSkin).with_model_priority(3),
+    roi_stage(S::Textured, P::Textured, D::FACE_SKIN, P::Textured.canonical_shape().1, 1.0, false, false)
+        .disable_gpu512().with_model_priority(3),
     tiled(S::NeutralGray, P::NeutralGray, D::FACE_SKIN, M::FaceSkin).with_model_priority(0),
     roi_stage(S::Flw, P::Flw, D::FACE_SKIN, 512, 1.00, false, false)
         .with_model_priority(5)
@@ -529,7 +562,7 @@ const STAGE_SPEC_LIST: &[StageSpec] = &[
         .native_hd_roi()
         .with_requires_face(true)
         .with_prepare_priority(0),
-    roi_stage(S::HairSmooth, P::HairSmooth, D::HAIR, 512, 1.00, false, false),
+    roi_stage(S::HairSmooth, P::HairSmooth, D::HAIR, 448, 1.00, false, false).disable_gpu512(),
     roi_stage(S::HairGloss, P::HairGloss, D::HAIR, 512, 1.00, false, false),
     roi_stage(S::HairGray, P::HairGray, D::HAIR, 512, 1.00, false, false),
     roi_stage(S::HairPart, P::HairPart, D::HAIR, 512, 1.00, false, false),
@@ -581,6 +614,7 @@ const STAGE_SPEC_LIST: &[StageSpec] = &[
         .with_warp_footprint(FOOTPRINT_BODY),
     roi_stage(S::Plump, P::Plump, D::FACE_SKIN, 512, 1.00, false, false),
     roi_stage(S::JawlineEnhance, P::JawlineEnhance, D::FACE_SKIN.union(D::BODY_SKIN), 512, 1.00, false, false)
+        .disable_gpu512()
         .with_warp_footprint(FOOTPRINT_JAW_BODY),
     roi_stage(S::TattooRemove, P::TattooRemove, D::BODY_SKIN, 512, 1.00, true, true)
         .disable_gpu512(),

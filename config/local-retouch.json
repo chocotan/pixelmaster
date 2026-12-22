@@ -175,12 +175,12 @@
     },
     "jawline_enhance": {
       "model": {
-        "bytes": 8843733,
-        "sha256": "b5ba9567a74fc872b67ce575886163324255032719a6086f56e6416498232211"
+        "bytes": 10433420,
+        "sha256": "fb9d6f1b508eefcb26510e9d3102812f143c4c46a7d549f12ca48fab8fc7732a"
       },
       "report": {
-        "bytes": 3121,
-        "sha256": "0185df2addb6b6f597bb60676b27305759d7d2aa80a355dd8ac87d41a993b6da"
+        "bytes": 3191,
+        "sha256": "56b39d2a38a0ee90e0b6c1d748148e943a68ce22a0d53418b66619beb251e4d3"
       }
     },
     "stretch_marks": {
@@ -343,16 +343,6 @@
         "sha256": "768fb6f21f5b1f8516b7d265721a1f23a77090345f37003efd08beb3c5c80aa1"
       }
     },
-    "hair_smooth": {
-      "model": {
-        "bytes": 4947318,
-        "sha256": "bdcb34917353a5e9f634ae264fb69a993da1f34fc225fae125d20613b6615951"
-      },
-      "report": {
-        "bytes": 2728,
-        "sha256": "b7ce239ce5eae5f7ccff73adbc97c4a43667507de4942640a623a1030a8cd5c2"
-      }
-    },
     "hair_strand": {
       "model": {
         "bytes": 8843733,
@@ -471,6 +461,26 @@
       "report": {
         "bytes": 2937,
         "sha256": "9d4f990229d40735c07a6bc2f5933d2e89c0d8ce93b9d52bf045083b4dbaa818"
+      }
+    },
+    "qyd": {
+      "model": {
+        "bytes": 10515134,
+        "sha256": "ee2ef0efc7ac1e1cac121b1d60b37d63b1b603181aa0c80a92f6e11befb83e55"
+      },
+      "report": {
+        "bytes": 1433,
+        "sha256": "57c81ca6a97e93dc04d68cca34fefcf6a3609eed427ec557f667f6f9054f25ae"
+      }
+    },
+    "wocan_seg": {
+      "model": {
+        "bytes": 21769581,
+        "sha256": "7db63e9e62923b2675190839ea58984a9d1332835423d903b494e0d841720d6d"
+      },
+      "report": {
+        "bytes": 1364,
+        "sha256": "2f033186907bb5d2e91f3961ac5f7013cd0ad7d395b6cea60cd3b67efb27a7c2"
       }
     }
   }

@@ -10,7 +10,7 @@ use crate::{
 };
 use egui::{pos2, Ui};
 
-const ACTIONS_WIDTH: f32 = 510.;
+const ACTIONS_WIDTH: f32 = 440.;
 
 impl Desktop {
     pub(super) fn top_bar(&mut self, ctx: &egui::Context) {
@@ -28,9 +28,9 @@ impl Desktop {
                 let enabled = self.file_op.is_none() && !self.editor.is_visual_modal_busy();
                 if button(
                     ui,
-                    at(r, 12., 8., 32., 32.),
+                    at(r, 12., 12., 90., 36.),
                     "house",
-                    "",
+                    "项目库",
                     "返回项目管理",
                     if enabled { Look::Flat } else { Look::Off },
                 )
@@ -49,8 +49,7 @@ impl Desktop {
 
                 let ready =
                     self.photo().is_some() && enabled && !self.editor.activity.is_composing();
-                self.prepare_and_sync(ui, r, enabled, ready);
-                self.view_actions(ui, r, p);
+                self.view_actions(ui, r, p, enabled);
                 self.history_actions(ui, r, ready);
             });
     }
@@ -87,10 +86,10 @@ impl Desktop {
             self.strip
                 .show(ui, doc, self.editor.index, self.editor.canvas.size)
         };
-        if busy {
-            return;
-        }
         match action {
+            // Ratings and flags have already changed the document before delayed dimming.
+            Some(Action::Changed) => self.modified += 1,
+            _ if busy => (),
             Some(Action::Open(i)) => {
                 if self.finish_exclusive_activity(true) {
                     self.workspace.gallery = false;
@@ -101,9 +100,8 @@ impl Desktop {
             }
             Some(Action::Select(i)) if self.editor.index != i => self.select(i),
             Some(Action::Import(paths)) => self.open_paths(ui.ctx(), paths),
-            Some(Action::Changed) => self.modified += 1,
             Some(Action::Sync) if self.finish_exclusive_activity(true) => {
-                self.workspace.sync = true
+                self.workspace.open_sync()
             }
             Some(Action::Remove(i)) if self.finish_exclusive_activity(true) => {
                 self.workspace.remove = Some(i)

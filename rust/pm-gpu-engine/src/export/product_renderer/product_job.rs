@@ -152,7 +152,7 @@ pub fn with_product_renderer<C:JobSnapshotCurrent,R>(resources:ExportResourceBor
         let s3_active=!composition.is_identity();
         let local_dehaze=records.iter().any(|r|r.values[9]!=0.);
         let s2_active=params.denoise.luminance_amount!=0.||params.denoise.chroma_amount!=0.||params.denoise.dehaze!=0.||local_dehaze;
-        let portrait_active=!portrait.skin.is_identity()||!portrait.makeup.is_identity();
+        let portrait_active=!portrait.skin.is_identity()||portrait.makeup.needs_wide_input();
         let s1_wide=hdr.is_some()||source.is_f32()||s3_active||((has_coverage||light_active)&&portrait_active&&!s2_active)||repair.is_some()||source.alpha_is_wide();
         let s1_format=if s1_wide{wgpu::TextureFormat::Rgba32Float}else{wgpu::TextureFormat::Rgba16Float};
         let s2_format=if hdr.is_some()||s3_active{wgpu::TextureFormat::Rgba32Float}else{wgpu::TextureFormat::Rgba16Float};

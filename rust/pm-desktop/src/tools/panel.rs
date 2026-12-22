@@ -2,11 +2,20 @@ mod liquify;
 mod repair;
 mod widgets;
 
-use super::{Action, HistoryAction, Tool, Tools};
+use super::{Action, Tool, Tools};
 use egui::{Key, Ui};
-use widgets::{button, cells, Kind};
 
 impl Tools {
+    pub fn stamp_status(&self) -> &'static str {
+        if self.picking {
+            "正在取样"
+        } else if self.stamp.source.is_some() {
+            "已取样"
+        } else {
+            "等待取样"
+        }
+    }
+
     pub fn panel(&mut self, ui: &mut Ui, tool: Tool) -> Option<Action> {
         self.history_request = None;
         let action = ui
@@ -26,7 +35,7 @@ impl Tools {
             && (!ui.is_enabled()
                 || ui.input(|i| !i.focused || i.key_down(Key::Space) || i.key_down(Key::Backslash)))
         {
-            self.drag = None;
+            self.cancel_stroke();
         }
         if !ui.is_enabled()
             || self.editing_text
@@ -47,16 +56,14 @@ impl Tools {
                 ))
                 };
                 if pressed(Key::Escape) && (self.drag.is_some() || self.picking) {
-                    self.drag = None;
-                    self.picking = false;
-                    self.message = "";
+                    self.cancel_stroke();
                     return None;
                 }
                 if !i.pointer.any_down() && self.drag.is_none() {
                     if pressed(Key::Escape) {
-                        return Some(tool != Tool::Liquify);
+                        return Some(false);
                     }
-                    if tool == Tool::Liquify && pressed(Key::Enter) {
+                    if pressed(Key::Enter) {
                         return Some(true);
                     }
                 }
@@ -85,32 +92,12 @@ impl Tools {
         })
     }
 
-    pub fn history_row(&mut self, ui: &mut Ui, tool: Tool, enabled: bool) -> bool {
-        let liquify = tool == Tool::Liquify;
-        let [undo, redo, reset] = if liquify {
-            cells(ui, 22.67, 4.)
-        } else {
-            cells(ui, 26.67, 6.)
-        };
-        if button(ui, undo, "撤销", Kind::History, self.can_undo)
-            .on_hover_text("撤销 (Ctrl+Z)")
-            .clicked()
-        {
-            self.history_request = Some(HistoryAction::Undo);
-        }
-        if button(ui, redo, "重做", Kind::History, self.can_redo)
-            .on_hover_text("重做 (Ctrl+Shift+Z)")
-            .clicked()
-        {
-            self.history_request = Some(HistoryAction::Redo);
-        }
-        if liquify {
-            button(ui, reset, "重置", Kind::History, enabled).clicked()
-        } else {
-            button(ui, reset, "清空", Kind::History, enabled)
-                .on_hover_text("清空全部修复与图章笔画")
-                .clicked()
-        }
+    pub fn stroke_active(&self) -> bool {
+        self.drag.is_some()
+    }
+
+    pub fn can_reset_liquify(&self) -> bool {
+        self.liquify.is_active() || self.mask.is_some() || self.pin_edges
     }
 }
 

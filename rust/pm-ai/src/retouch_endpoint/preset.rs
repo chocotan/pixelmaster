@@ -52,7 +52,7 @@ macro_rules! define_retouch_presets {
 }
 
 define_retouch_presets! {
-    Textured         => { key: "textured",          batch_v3: false, in_ch: 3, out_ch: 3, shape: (832, 832),   bytes: 19_616_960 },
+    Textured         => { key: "textured",          batch_v3: false, in_ch: 4, out_ch: 4, shape: (384, 320),   bytes: 13_421_706 },
     NeutralGray      => { key: "neutral_gray",      batch_v3: false, in_ch: 3, out_ch: 3, shape: (832, 832),   bytes: 19_616_960 },
     Blemish          => { key: "blemish",           batch_v3: true,  in_ch: 4, out_ch: 3, shape: (1024, 1024), bytes: 34_880_817 },
     BlemishMultiHead => { key: "blemish_multihead", batch_v3: true,  in_ch: 4, out_ch: 6, shape: (512, 512),   bytes: 27_636_076 },
@@ -67,7 +67,7 @@ define_retouch_presets! {
     Ttw              => { key: "ttw",               batch_v3: true,  in_ch: 4, out_ch: 3, shape: (512, 512),   bytes: 19_620_795 },
     Yzw              => { key: "yzw",               batch_v3: true,  in_ch: 4, out_ch: 3, shape: (512, 512),   bytes: 19_620_795 },
     Hyq              => { key: "hyq",               batch_v3: true,  in_ch: 4, out_ch: 3, shape: (384, 384),   bytes: 34_880_817 },
-    Qyd              => { key: "qyd",               batch_v3: true,  in_ch: 4, out_ch: 3, shape: (384, 384),   bytes: 22_413_725 },
+    Qyd              => { key: "qyd",               batch_v3: false, in_ch: 3, out_ch: 4, shape: (384, 512),   bytes: 10_515_134 },
     Qwc              => { key: "qwc",               batch_v3: true,  in_ch: 4, out_ch: 3, shape: (512, 512),   bytes: 19_620_795 },
     Cw               => { key: "cw",                batch_v3: true,  in_ch: 4, out_ch: 3, shape: (512, 512),   bytes: 22_413_725 },
     Mow              => { key: "mow",               batch_v3: true,  in_ch: 4, out_ch: 3, shape: (512, 512),   bytes: 19_620_795 },
@@ -82,7 +82,7 @@ define_retouch_presets! {
     Ycxc             => { key: "ycxc",              batch_v3: true,  in_ch: 4, out_ch: 3, shape: (512, 512),   bytes: 19_620_795 },
     Ycby             => { key: "ycby",              batch_v3: true,  in_ch: 4, out_ch: 3, shape: (512, 512),   bytes: 19_620_795 },
     Qsf              => { key: "qsf",               batch_v3: true,  in_ch: 4, out_ch: 3, shape: (512, 512),   bytes: 24_753_069 },
-    HairSmooth       => { key: "hair_smooth",       batch_v3: true,  in_ch: 4, out_ch: 3, shape: (512, 512),   bytes: 19_620_795 },
+    HairSmooth       => { key: "hair_smooth",       batch_v3: false, in_ch: 4, out_ch: 4, shape: (448, 448),   bytes: 4_275_018 },
     HairGloss        => { key: "hair_gloss",        batch_v3: true,  in_ch: 4, out_ch: 3, shape: (512, 512),   bytes: 38_241_135 },
     HairGray         => { key: "hair_gray",         batch_v3: true,  in_ch: 4, out_ch: 3, shape: (512, 512),   bytes: 22_413_725 },
     HairPart         => { key: "hair_part",         batch_v3: true,  in_ch: 4, out_ch: 3, shape: (512, 512),   bytes: 19_620_795 },
@@ -111,6 +111,7 @@ define_retouch_presets! {
     JawlineEnhance   => { key: "jawline_enhance",   batch_v3: true,  in_ch: 4, out_ch: 3, shape: (512, 512),   bytes: 15_881_047 },
     TattooRemove     => { key: "tattoo_remove",     batch_v3: true,  in_ch: 4, out_ch: 3, shape: (512, 512),   bytes: 15_881_047 },
     WrinklesV2       => { key: "wrinkles_v2",       batch_v3: true,  in_ch: 4, out_ch: 3, shape: (512, 512),   bytes: 24_753_859 },
+    WocanSeg         => { key: "wocan_seg",         batch_v3: false, in_ch: 3, out_ch: 1, shape: (128, 384),   bytes: 21_769_581 },
 }
 
 impl RetouchPreset {
@@ -161,13 +162,13 @@ impl RetouchPreset {
     pub fn identity(self) -> RetouchIdentity {
         match self {
             Self::Textured => RetouchIdentity {
-                id: "pm-local-research-textured-strength100-10k-v4",
-                model_sha256: "38bb20c2473301643372fc1db9db8410e0a10d4dc06357040becbf0396b48816",
-                report_sha256: "3b9078735d6657372c8caee8a277b2f1e79e72a15de67350a309a4020da604be",
-                reference_manifest_sha256: REFERENCE_MANIFEST_SHA,
-                reference_signature: "6c2dbc3359106e7f52b3afe673998cca98f0d05c710bc19a48968b66d7e4dad5",
-                split_sha256: "53dc894f0d0586a181efd83e496f42d66d43c5f0622fe12740a20ea97f5c9ec6",
-                degree_field: "textured_smooth",
+                id: "f10-tiera20k-3080-v31-polish-aligned142",
+                model_sha256: "ac1857979c8d724594b7a98991552b41830931e528484ad5e011db19675a9cbc",
+                report_sha256: "182d37382c3d09a86333e67332767deea72cf2b6461a7fc35d51ddfad393b8ff",
+                reference_manifest_sha256: "",
+                reference_signature: "",
+                split_sha256: "",
+                degree_field: "retouch_textured",
             },
             Self::NeutralGray => RetouchIdentity {
                 id: "pm-local-research-neutral-gray-strength100-10k-v4",
@@ -186,6 +187,18 @@ impl RetouchPreset {
                 reference_signature: "",
                 split_sha256: "",
                 degree_field: "blemish",
+            },
+            Self::Qyd | Self::WocanSeg => RetouchIdentity {
+                id: match self {
+                    Self::Qyd => "pm-qyd-v41-dual-head",
+                    _ => "pm-wocan-seg-v4",
+                },
+                model_sha256: "",
+                report_sha256: "",
+                reference_manifest_sha256: "",
+                reference_signature: "",
+                split_sha256: "",
+                degree_field: "retouch_qyd",
             },
             _ => features::identity(self),
         }

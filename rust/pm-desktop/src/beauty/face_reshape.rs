@@ -5,7 +5,7 @@ use super::{
     schema::{face_reshape_fields, FACE_RESHAPE_TABS, SYMMETRY_CONTROL},
     widgets::{control_with_children, pill_visuals, swatch_cell},
 };
-use crate::{adjust, library::widgets::Palette, style::ACCENT};
+use crate::{adjust, library::widgets::Palette};
 use egui::{vec2, Align2, CursorIcon, FontId, Sense, Stroke, StrokeKind, Ui};
 use pm_engine::AdjustParams;
 
@@ -124,8 +124,7 @@ impl FaceReshapeState {
         ui.add_enabled_ui(grid_enabled, |ui| {
             let cols = 4;
             let gap = 4.;
-            let cell_w =
-                ((ui.available_width() - gap * (cols as f32 - 1.)) / cols as f32).max(20.);
+            let cell_w = ((ui.available_width() - gap * (cols as f32 - 1.)) / cols as f32).max(20.);
             for row in FACIAL_PRESETS.chunks(cols) {
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing = vec2(gap, 0.);
@@ -190,8 +189,13 @@ impl FaceReshapeState {
                     }
                     let (fill, border, fg) =
                         pill_visuals(palette, active, resp.hovered(), ui.is_enabled());
-                    ui.painter()
-                        .rect(rect, 4, fill, Stroke::new(1_f32, border), StrokeKind::Inside);
+                    ui.painter().rect(
+                        rect,
+                        4,
+                        fill,
+                        Stroke::new(1_f32, border),
+                        StrokeKind::Inside,
+                    );
                     ui.painter().text(
                         rect.center(),
                         Align2::CENTER_CENTER,
@@ -200,8 +204,11 @@ impl FaceReshapeState {
                         fg,
                     );
                     if tab_modified {
-                        ui.painter()
-                            .circle_filled(rect.right_top() + vec2(-4., 4.), 2., ACCENT);
+                        ui.painter().circle_filled(
+                            rect.right_top() + vec2(-4., 4.),
+                            2.,
+                            palette.accent,
+                        );
                     }
                 }
             });

@@ -1,10 +1,16 @@
-use egui::{self, Color32, FontFamily, FontId, Stroke, TextStyle};
+use crate::library::widgets::Palette;
+use egui::{self, Color32, FontFamily, FontId, Stroke, TextStyle, Theme};
+use std::{
+    env, fs,
+    io::{self, Write},
+    path::PathBuf,
+};
 
+// Keep the canvas overlay independent of the workbench accent.
 pub const ACCENT: Color32 = Color32::from_rgb(238, 43, 91);
-pub const MUTED: Color32 = Color32::from_rgb(118, 118, 130);
 pub const CANVAS: Color32 = Color32::from_rgb(18, 18, 20);
-pub const PANEL: Color32 = Color32::from_rgb(26, 26, 29);
-pub const LINE: Color32 = Color32::from_rgb(38, 38, 44);
+pub const PANEL: Color32 = Color32::from_rgb(33, 34, 36);
+pub const LINE: Color32 = Color32::from_rgb(61, 63, 67);
 pub const GOLD: Color32 = Color32::from_rgb(229, 169, 59);
 
 pub fn install(ctx: &egui::Context) {
@@ -19,10 +25,40 @@ pub fn install(ctx: &egui::Context) {
         ctx.set_fonts(fonts);
     }
     crate::icons::install(ctx);
-    theme(ctx, true);
+    let dark = config_dir()
+        .and_then(|dir| fs::read_to_string(dir.join("theme")).ok())
+        .is_some_and(|value| value.trim() == "dark");
+    theme(ctx, dark);
+}
+
+fn config_dir() -> Option<PathBuf> {
+    let path = |key| {
+        env::var_os(key)
+            .map(PathBuf::from)
+            .filter(|dir| dir.is_absolute())
+    };
+    #[cfg(target_os = "windows")]
+    let root = path("APPDATA")?;
+    #[cfg(target_os = "macos")]
+    let root = path("HOME")?.join("Library/Application Support");
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    let root = path("XDG_CONFIG_HOME").or_else(|| path("HOME").map(|home| home.join(".config")))?;
+    Some(root.join("pixelmaster"))
+}
+
+pub fn save_theme(dark: bool) -> io::Result<()> {
+    let dir =
+        config_dir().ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "缺少用户配置目录"))?;
+    fs::create_dir_all(&dir)?;
+    let mut file = tempfile::NamedTempFile::new_in(&dir)?;
+    file.write_all(if dark { b"dark" } else { b"light" })?;
+    file.persist(dir.join("theme"))?;
+    Ok(())
 }
 
 pub fn theme(ctx: &egui::Context, dark: bool) {
+    ctx.set_theme(if dark { Theme::Dark } else { Theme::Light });
+    let p = Palette::get(ctx);
     let mut style = (*ctx.style()).clone();
     style.visuals = if dark {
         egui::Visuals::dark()
@@ -30,46 +66,36 @@ pub fn theme(ctx: &egui::Context, dark: bool) {
         egui::Visuals::light()
     };
     let v = &mut style.visuals;
-    v.window_fill = if dark { PANEL } else { Color32::WHITE };
-    v.panel_fill = v.window_fill;
-    v.faint_bg_color = if dark {
-        Color32::from_rgb(34, 34, 40)
-    } else {
-        Color32::from_rgb(237, 237, 243)
-    };
-    v.extreme_bg_color = if dark {
-        CANVAS
-    } else {
-        Color32::from_rgb(230, 230, 236)
-    };
-    v.widgets.noninteractive.bg_stroke = Stroke::new(
-        1_f32,
-        if dark {
-            LINE
-        } else {
-            Color32::from_rgb(220, 220, 229)
-        },
-    );
-    v.widgets.noninteractive.fg_stroke.color = if dark {
-        Color32::from_rgb(180, 180, 192)
-    } else {
-        Color32::from_rgb(72, 72, 88)
-    };
-    v.widgets.inactive.weak_bg_fill = v.faint_bg_color;
-    v.widgets.inactive.fg_stroke.color = if dark {
-        Color32::from_rgb(236, 236, 239)
-    } else {
-        Color32::from_rgb(24, 24, 32)
-    };
-    v.widgets.hovered.bg_stroke = Stroke::new(1_f32, ACCENT);
-    v.widgets.active.fg_stroke.color = ACCENT;
-    v.selection.bg_fill = if dark {
-        Color32::from_rgb(45, 24, 32)
-    } else {
-        Color32::from_rgb(253, 236, 239)
-    };
-    v.selection.stroke = Stroke::new(1_f32, ACCENT);
+    v.window_fill = p.panel;
+    v.window_stroke = Stroke::new(1_f32, p.line);
+    v.panel_fill = p.panel;
+    v.faint_bg_color = p.raised;
+    v.extreme_bg_color = p.stage;
+    v.hyperlink_color = p.accent;
+    v.warn_fg_color = p.warning;
+    v.error_fg_color = p.danger;
+    v.widgets.noninteractive.bg_stroke = v.window_stroke;
+    v.widgets.noninteractive.fg_stroke.color = p.secondary;
+    v.widgets.inactive.weak_bg_fill = p.raised;
+    v.widgets.inactive.bg_fill = p.raised;
+    v.widgets.inactive.fg_stroke.color = p.text;
+    v.widgets.hovered.weak_bg_fill = p.hover;
+    v.widgets.hovered.bg_fill = p.hover;
+    v.widgets.hovered.bg_stroke = Stroke::new(1_f32, p.accent);
+    v.widgets.hovered.fg_stroke.color = p.text;
+    v.widgets.active.weak_bg_fill = p.selected;
+    v.widgets.active.bg_fill = p.selected;
+    v.widgets.active.bg_stroke = Stroke::new(1_f32, p.accent);
+    v.widgets.active.fg_stroke.color = p.accent;
+    v.widgets.open.weak_bg_fill = p.hover;
+    v.widgets.open.bg_fill = p.hover;
+    v.widgets.open.bg_stroke = Stroke::new(1_f32, p.accent);
+    v.widgets.open.fg_stroke.color = p.text;
+    v.selection.bg_fill = p.selected;
+    v.selection.stroke = Stroke::new(1_f32, p.accent);
     v.slider_trailing_fill = true;
+    // Native collapsing groups use 150 ms; zero remains the reduced-motion opt-out.
+    style.animation_time = if style.animation_time <= 0. { 0. } else { 0.15 };
     style.spacing.item_spacing = egui::vec2(6., 4.);
     style.spacing.button_padding = egui::vec2(8., 4.);
     style.spacing.interact_size.y = 24.;
@@ -78,10 +104,10 @@ pub fn theme(ctx: &egui::Context, dark: bool) {
     style.spacing.scroll.dormant_handle_opacity = 0.65;
     style.spacing.slider_width = 152.;
     for (text, size) in [
-        (TextStyle::Heading, 14.),
-        (TextStyle::Body, 12.),
-        (TextStyle::Button, 12.),
-        (TextStyle::Small, 11.),
+        (TextStyle::Heading, 16.),
+        (TextStyle::Body, 14.),
+        (TextStyle::Button, 13.),
+        (TextStyle::Small, 12.),
     ] {
         style
             .text_styles

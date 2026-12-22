@@ -4,7 +4,7 @@ mod geometry;
 mod eye_highlight;
 mod eye_mesh;
 pub(crate) mod skin_texture;
-mod hlf;
+pub(crate) mod hlf;
 mod overlay;
 mod warp;
 
