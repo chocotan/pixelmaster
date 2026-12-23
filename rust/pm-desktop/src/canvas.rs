@@ -462,18 +462,29 @@ impl Canvas {
         }
     }
 
-    pub fn toolbar(&mut self, ui: &mut egui::Ui, compact: bool, before: bool) {
-        use crate::widgets::{at, button, button_with_id, line, Look};
-        let r = ui.max_rect();
-        let w = if compact { 64. } else { 70. };
-        let split_w = if compact { 64. } else { 100. };
-        let fit = at(r, r.width() - w, 8., w, 32.);
-        let plus = at(fit, -36., 0., 32., 32.);
-        let scale = at(plus, -58., 0., 58., 32.);
-        let minus = at(scale, -32., 0., 32., 32.);
-        let original = at(minus, -16. - w, 0., w, 32.);
-        let split = at(original, -4. - split_w, 0., split_w, 32.);
-        let divider = minus.left_center() - egui::vec2(8., 0.);
+    pub fn control_bounds(&self, ui: &egui::Ui) -> (Rect, bool) {
+        let mut bounds = ui.max_rect().shrink(12.);
+        let Some(size) = self.size else {
+            return (bounds, false);
+        };
+        let full = egui::vec2(size.width as f32, size.height as f32);
+        let dpi = ui.ctx().pixels_per_point();
+        let fit = (bounds.size() * dpi / full).min_elem().min(1.);
+        let photo = Rect::from_center_size(bounds.center(), full * (fit / dpi));
+        // Align with the fitted photo when both rows fit in the letterbox. Keep
+        // anchors still while zooming and panning, even over a full-bleed photo.
+        if photo.top() - bounds.top() >= 42. && photo.width() >= 380. {
+            bounds.min.x = photo.left();
+            bounds.max.x = photo.right();
+        }
+        (bounds, self.zoom.is_some_and(|zoom| zoom > fit))
+    }
+
+    pub fn compare_controls(&mut self, ui: &mut egui::Ui, r: Rect, before: bool) {
+        use crate::widgets::{button, button_with_id, line, Look};
+        let split = r.with_max_x(r.center().x - 3.);
+        let original = r.with_min_x(r.center().x + 3.);
+        let divider = r.center();
         line(
             ui,
             divider - egui::vec2(0., 9.),
@@ -483,7 +494,7 @@ impl Canvas {
             ui,
             split,
             "columns-2",
-            if compact { "分屏" } else { "分屏对比" },
+            "分屏对比",
             "分屏对比 · 拖动分隔线对比修改前后",
             if self.split { Look::Active } else { Look::Flat },
         )
@@ -497,20 +508,27 @@ impl Canvas {
             ui.id().with("hold-original"),
             original,
             "eye",
-            "原图",
+            "按住原图",
             "按住鼠标或反斜杠对比原图",
             if held { Look::Active } else { Look::Flat },
         );
-        let down = response.is_pointer_button_down_on()
+        let down = (self.original || response.is_pointer_button_down_on())
+            && ui.is_enabled()
             && ui.input(|i| i.focused && i.pointer.primary_down());
         if down != self.original {
             ui.ctx().request_repaint();
         }
         self.original = down;
-        if button(ui, minus, "minus", "", "缩小 · Ctrl + -", Look::Flat).clicked() {
-            self.step_zoom(0.8);
+    }
+
+    pub fn zoom_controls(&mut self, ui: &mut egui::Ui, r: Rect) {
+        use crate::widgets::{button, button_with_id, Look};
+        let fit = r.with_max_x(r.left() + 30.);
+        if button(ui, fit, "scan", "", "适应窗口 · Ctrl + 0", Look::Flat).clicked() {
+            self.fit();
         }
-        let label = format!("{:.0}%", self.scale * 100.);
+        let scale = r.with_min_x(fit.right() + 2.);
+        let label = format!("{:.0}%    ", self.scale * 100.);
         let zoom = button_with_id(
             ui,
             ui.id().with("zoom-button"),
@@ -520,6 +538,12 @@ impl Canvas {
             "选择缩放比例",
             Look::Flat,
         );
+        crate::icons::paint(
+            ui.painter(),
+            Rect::from_center_size(scale.right_center() - egui::vec2(11., 0.), Vec2::splat(14.)),
+            "chevron-down",
+            Palette::get(ui.ctx()).secondary,
+        );
         let id = ui.id().with("zoom");
         if zoom.clicked() {
             ui.memory_mut(|m| m.toggle_popup(id));
@@ -528,7 +552,7 @@ impl Canvas {
             ui,
             id,
             &zoom,
-            egui::AboveOrBelow::Below,
+            egui::AboveOrBelow::Above,
             egui::PopupCloseBehavior::CloseOnClick,
             |ui| {
                 ui.set_min_width(108.);
@@ -552,12 +576,6 @@ impl Canvas {
                 }
             },
         );
-        if button(ui, plus, "plus", "", "放大 · Ctrl + +", Look::Flat).clicked() {
-            self.step_zoom(1.25);
-        }
-        if button(ui, fit, "scan", "适应", "适应窗口 · Ctrl + 0", Look::Flat).clicked() {
-            self.fit();
-        }
     }
 
     pub fn target(
@@ -674,7 +692,8 @@ impl Canvas {
             let full = egui::vec2(size.width as f32, size.height as f32);
             let fit = (self.area * self.dpi / full).min_elem().min(1.);
             self.scale = self.zoom.unwrap_or(fit);
-            if response.hovered()
+            let over_canvas = response.hovered() && ui.rect_contains_pointer(viewport);
+            if over_canvas
                 && (allow_pan
                     || !ui.input(|i| i.pointer.primary_down() || i.pointer.primary_released()))
             {
@@ -691,7 +710,8 @@ impl Canvas {
                     }
                 }
             }
-            if allow_pan && response.double_clicked_by(egui::PointerButton::Primary) {
+            if over_canvas && allow_pan && response.double_clicked_by(egui::PointerButton::Primary)
+            {
                 if self.zoom.is_some() {
                     self.fit();
                     self.scale = fit;
@@ -719,7 +739,7 @@ impl Canvas {
                 }
                 self.pan = self.pan.clamp(-limit, limit);
             }
-            if response.hovered() && (middle_pan || (allow_pan && pannable)) {
+            if over_canvas && (middle_pan || (allow_pan && pannable)) {
                 ui.ctx().set_cursor_icon(if panning {
                     egui::CursorIcon::Grabbing
                 } else {

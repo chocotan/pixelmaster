@@ -21,8 +21,8 @@ use std::path::PathBuf;
 pub const THUMB_EDGE: u32 = 384;
 
 const TOOLBAR_HEIGHT: f32 = crate::layout::STRIP_COLLAPSED;
-const TILE_WIDTH: f32 = 106.;
-const TILE_HEIGHT: f32 = 72.;
+const TILE_WIDTH: f32 = 94.;
+const TILE_HEIGHT: f32 = 64.;
 const TILE_STEP: f32 = TILE_WIDTH + 8.;
 
 pub enum Action {
@@ -130,7 +130,7 @@ impl Filmstrip {
                 let r = at(
                     ui.min_rect(),
                     12. + TILE_STEP * pos as f32,
-                    10.,
+                    (viewport.height() - TILE_HEIGHT) * 0.5,
                     TILE_WIDTH,
                     TILE_HEIGHT,
                 );

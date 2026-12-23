@@ -64,10 +64,6 @@ pub fn panel(
             changed |= restore!(p, kelvin: 0., temperature: 0., tint: 0., vibrance: 0., saturation: 0.);
         }
         if section(ui, "影调", |ui| {
-            changed |= switch(ui, "HDR", &mut p.hdr_enabled, Some("保留高于 SDR 白色的亮部，用于 HDR 预览与 OpenEXR 导出"));
-            if p.hdr_enabled {
-                changed |= slider(ui, "最大曝光范围", &mut p.hdr_max_ev, 0.0..=5.0, 3., 1);
-            }
             changed |= slider(ui, "曝光", &mut p.exposure, -5.0..=5.0, 0., 2);
             for (label, value) in [
                 ("对比度", &mut p.contrast), ("亮度", &mut p.brightness),
@@ -76,8 +72,8 @@ pub fn panel(
                 ("清晰度", &mut p.clarity), ("去雾", &mut p.dehaze),
             ] { changed |= signed(ui, label, value); }
         }) {
-            changed |= restore!(p, hdr_enabled: false, hdr_max_ev: 3., exposure: 0., contrast: 0.,
-                brightness: 0., highlights: 0., shadows: 0., whites: 0., blacks: 0., clarity: 0., dehaze: 0.);
+            changed |= restore!(p, exposure: 0., contrast: 0., brightness: 0., highlights: 0.,
+                shadows: 0., whites: 0., blacks: 0., clarity: 0., dehaze: 0.);
         }
         if section(ui, "曲线", |ui| {
             changed |= curve::global(ui, &mut photo.curves, p);

@@ -13,58 +13,6 @@ fn pressed_once(ctx: &egui::Context, key: Key) -> bool {
 }
 
 impl Desktop {
-    pub(crate) fn focus_shortcut(&mut self, ctx: &egui::Context, repeat: bool) -> bool {
-        if self.workspace.gallery
-            || self.photo().is_none()
-            || self.workspace.tool_exit
-            || (!self.workspace.focus_mode && self.editor.info.is_none())
-            || self.dialog_open()
-            || self.workspace.progress
-            || self.workspace.details
-            || ctx.memory(|m| {
-                m.focused().is_some() || m.any_popup_open() || m.top_modal_layer().is_some()
-            })
-            || ctx.input(|i| !i.focused)
-        {
-            return false;
-        }
-        // Do not move the viewport or start keyboard traversal in the middle of a stroke.
-        if !repeat
-            && !ctx.input(|i| i.pointer.any_down())
-            && !self.editor.tools.stroke_active()
-            && !self.editor.ai_remove.gesture_active()
-            && !self.editor.masks.dragging()
-        {
-            self.workspace.focus_mode = !self.workspace.focus_mode;
-        }
-        true
-    }
-
-    fn focus_bar(&mut self, ctx: &egui::Context) {
-        egui::TopBottomPanel::top("focus-bar")
-            .exact_height(38.)
-            .show(ctx, |ui| {
-                self.tool_shortcuts(ui);
-                ui.horizontal_centered(|ui| {
-                    let exit = ui.button("退出专注  Tab");
-                    if exit.clicked() {
-                        exit.surrender_focus();
-                        self.workspace.focus_mode = false;
-                        ctx.request_repaint();
-                    }
-                    if ui.button("进度").clicked() {
-                        self.workspace.progress = !self.workspace.progress;
-                    }
-                    if self.show_feedback(ui, ui.available_rect_before_wrap()) {
-                        return;
-                    }
-                    if let Some(name) = self.photo().and_then(|p| p.path.file_name()) {
-                        ui.add(egui::Label::new(name.to_string_lossy()).truncate());
-                    }
-                });
-            });
-    }
-
     pub(crate) fn interrupt_input(&mut self) {
         let e = &mut self.editor;
         e.before = false;
@@ -179,14 +127,7 @@ impl Desktop {
         if self.workspace.tool_exit {
             self.workspace.folded = false;
         }
-        if self.workspace.gallery || self.photo().is_none() || self.workspace.tool_exit {
-            self.workspace.focus_mode = false;
-        }
-        if self.workspace.focus_mode {
-            self.focus_bar(ctx);
-        } else {
-            self.top_bar(ctx);
-        }
+        self.top_bar(ctx);
         if self.doc.is_none() {
             return;
         }
@@ -265,7 +206,6 @@ impl Desktop {
         let consume = |modifiers, key| ctx.input_mut(|i| i.consume_key(modifiers, key));
         if !self.workspace.gallery
             && !self.workspace.folded
-            && !self.workspace.focus_mode
             && self.workspace.inspector == super::workspace::InspectorTab::Adjust
             && self.editor.adjustment == Adjustment::Local
             && matches!(self.editor.activity, Activity::Adjust)

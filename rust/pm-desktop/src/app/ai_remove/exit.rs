@@ -46,7 +46,6 @@ impl Desktop {
         if self.editor.activity.is_ai_removing() && self.editor.ai_remove.has_selection()
             || self.has_tool_edits()
         {
-            self.workspace.focus_mode = false;
             self.workspace.folded = false;
             self.workspace.tool_exit = true;
             self.workspace.tool_discard = false;

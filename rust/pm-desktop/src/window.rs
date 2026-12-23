@@ -425,27 +425,6 @@ impl ApplicationHandler<Wake> for Runner {
         if studio.trace.is_some() && matches!(event, WindowEvent::MouseWheel { .. }) {
             studio.wheel_at.get_or_insert_with(Instant::now);
         }
-        // Let egui keep Tab for text, keyboard traversal and modal windows.
-        if let WindowEvent::KeyboardInput {
-            event: key,
-            is_synthetic: false,
-            ..
-        } = &event
-        {
-            let raw = studio.input.egui_input();
-            if key.logical_key == winit::keyboard::NamedKey::Tab
-                && key.state.is_pressed()
-                && raw.focused && raw.modifiers.is_none()
-                // The pending click may give a text field focus on the next egui pass.
-                && !raw.events.iter().any(|event| matches!(event,
-                    egui::Event::PointerButton { .. } | egui::Event::Key { pressed: true, .. }
-                    | egui::Event::Text(_) | egui::Event::Ime(_)))
-                && studio.desktop.focus_shortcut(studio.input.egui_ctx(), key.repeat)
-            {
-                studio.window.request_redraw();
-                return;
-            }
-        }
         let response = studio.input.on_window_event(&studio.window, &event);
         if let WindowEvent::Focused(focused) = event {
             if studio.trace.is_some() {

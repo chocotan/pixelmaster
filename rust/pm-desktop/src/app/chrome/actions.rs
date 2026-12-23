@@ -1,13 +1,13 @@
 use super::Desktop;
 use crate::{
     library::widgets::Palette,
-    widgets::{at, button, line, Look},
+    widgets::{button, line, Look},
 };
 use egui::{vec2, Rect, Ui};
 use pm_engine::project::history::HistoryAction;
 
 fn right(r: Rect, x: f32, width: f32) -> Rect {
-    at(r, r.width() - x, 12., width, 36.)
+    super::top_button(r, r.width() - x, width)
 }
 
 impl Desktop {

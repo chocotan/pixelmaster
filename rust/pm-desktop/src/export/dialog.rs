@@ -37,7 +37,7 @@ impl Export {
             let hint = if hdr_ok {
                 "按所选照片当前的 HDR 设置导出；不会修改调色参数。"
             } else {
-                "EXR 需要启用 HDR，最大曝光范围须为 0–5 EV。请在调色面板开启 HDR，或选择 JPEG / PNG / TIFF。"
+                "EXR 要求所选照片均已启用 HDR，且最大曝光范围为 0–5 EV。请选择 JPEG / PNG / TIFF。"
             };
             pos.y += 14.;
             let galley = ui

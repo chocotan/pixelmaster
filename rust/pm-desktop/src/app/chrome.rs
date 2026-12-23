@@ -4,20 +4,29 @@ mod navigation;
 use super::{Desktop, Leave};
 use crate::{
     filmstrip::Action,
-    layout::{STRIP_COLLAPSED, STRIP_HEIGHT, TOP_BAR},
+    layout::{GALLERY_TOP_BAR, STRIP_COLLAPSED, STRIP_HEIGHT, TOP_BAR},
     library::widgets::Palette,
     widgets::{at, button, line, Look},
 };
-use egui::{pos2, Ui};
+use egui::{pos2, Rect, Ui};
 
 const ACTIONS_WIDTH: f32 = 440.;
+
+fn top_button(r: Rect, x: f32, width: f32) -> Rect {
+    let h = if r.height() <= TOP_BAR { 30. } else { 36. };
+    at(r, x, (r.height() - h) * 0.5, width, h)
+}
 
 impl Desktop {
     pub(super) fn top_bar(&mut self, ctx: &egui::Context) {
         let p = Palette::get(ctx);
         egui::TopBottomPanel::top("top")
             .frame(egui::Frame::NONE.fill(p.panel))
-            .exact_height(TOP_BAR)
+            .exact_height(if self.workspace.gallery {
+                GALLERY_TOP_BAR
+            } else {
+                TOP_BAR
+            })
             .show(ctx, |ui| {
                 let r = ui.max_rect();
                 line(
@@ -28,7 +37,7 @@ impl Desktop {
                 let enabled = self.file_op.is_none() && !self.editor.is_visual_modal_busy();
                 if button(
                     ui,
-                    at(r, 12., 12., 90., 36.),
+                    top_button(r, 12., 90.),
                     "house",
                     "项目库",
                     "返回项目管理",

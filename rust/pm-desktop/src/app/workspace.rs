@@ -17,7 +17,6 @@ pub(super) struct Workspace {
     pub gallery: bool,
     pub(super) inspector: InspectorTab,
     pub folded: bool,
-    pub(super) focus_mode: bool,
     pub(super) tool_exit: bool,
     pub(super) tool_discard: bool,
     pub(super) folded_before_tool: bool,
@@ -46,7 +45,6 @@ impl Workspace {
     }
 
     pub(super) fn open_tool_panel(&mut self) {
-        self.focus_mode = false;
         self.folded_before_tool = self.folded;
         self.folded = false;
     }
@@ -98,11 +96,8 @@ impl Desktop {
         {
             self.editor.canvas.histogram.update(bins);
         }
-        if !self.workspace.focus_mode {
-            self.inspector(ctx);
-            self.bottom(ctx);
-            self.editor_toolbar(ctx);
-        }
+        self.bottom(ctx);
+        self.inspector(ctx);
         if let Activity::Compose(draft) = &mut self.editor.activity {
             let confirmed = egui::CentralPanel::default()
                 .frame(egui::Frame::NONE.fill(ctx.style().visuals.extreme_bg_color))
@@ -164,6 +159,11 @@ impl Desktop {
         egui::CentralPanel::default()
             .frame(egui::Frame::NONE.fill(ctx.style().visuals.extreme_bg_color))
             .show(ctx, |ui| {
+                if self.workspace.folded {
+                    self.tool_shortcuts(ui);
+                }
+                // Register the floating layers before tools hit-test raw pointer events.
+                self.canvas_controls(ui);
                 let manual = self.editor.activity.manual();
                 let ai_removing = self.editor.activity.is_ai_removing();
                 let space = !ctx.wants_keyboard_input() && ctx.input(|i| i.key_down(Key::Space));

@@ -190,10 +190,11 @@ impl Filmstrip {
         size: Option<RenderExtent>,
     ) -> Option<Action> {
         let mut action = None;
+        let y = (area.height() - 24.) * 0.5;
         let plus = pill(
             ui,
             p,
-            at(area, 12., 9., 28., 24.),
+            at(area, 12., y, 28., 24.),
             "plus",
             "添加图片或文件夹",
         );
@@ -209,13 +210,7 @@ impl Filmstrip {
         }
 
         let filter = self.view.filter.label();
-        let filter_rect = at(
-            area,
-            46.,
-            9.,
-            50. + filter.chars().count() as f32 * 13.,
-            24.,
-        );
+        let filter_rect = at(area, 46., y, 50. + filter.chars().count() as f32 * 13., 24.);
         let response = pill(ui, p, filter_rect, "filter", filter);
         if let Some(i) = menu(
             ui,
@@ -269,7 +264,7 @@ impl Filmstrip {
             .on_hover_text(count);
         let left = count_rect.right();
         let left = if doc.project.photos.len() > 1 && area.width() >= 1100. {
-            let sync = at(area, left - area.left() + 8., 9., 90., 24.);
+            let sync = at(area, left - area.left() + 8., y, 90., 24.);
             if pill(ui, p, sync, "copy-check", "同步配置").clicked() {
                 action = Some(Action::Sync);
             }
@@ -277,7 +272,7 @@ impl Filmstrip {
         } else {
             left
         };
-        let collapse = at(area, area.width() - 36., 9., 24., 24.);
+        let collapse = at(area, area.width() - 36., y, 24., 24.);
         let (glyph, title) = if self.collapsed {
             ("chevron-up", "展开底部缩略图栏")
         } else {
@@ -324,7 +319,7 @@ impl Filmstrip {
                     .min(room - info_width);
                 let start = (area.center().x - (file_width + info_width) / 2.)
                     .clamp(left + 16., stars.left() - 15. - file_width - info_width);
-                let file = Rect::from_min_size(pos2(start, area.top() + 9.), vec2(file_width, 24.));
+                let file = Rect::from_min_size(pos2(start, area.top() + y), vec2(file_width, 24.));
                 truncate(ui, file, &name, font, p.text);
                 ui.interact(file, ui.id().with("file"), egui::Sense::hover())
                     .on_hover_text(name.as_ref());
