@@ -1,0 +1,33 @@
+[workspace]
+members = [
+    "rust/pm-desktop",
+    "rust/pm-sdk",
+    "rust/engine",
+    "rust/pm-cache",
+    "rust/pm-gpu-engine",
+    "rust/pm-ai",
+    "rust/pm-domain",
+    "rust/pm-render-contract",
+]
+default-members = ["rust/pm-desktop"]
+resolver = "2"
+
+# 本地日常调试（cargo run / cargo build 默认）：
+# 工作区关闭 LTO、精简调试符号以加快增量编译与链接；第三方依赖用 opt-level=2 保证 UI/解码/图像处理流畅
+[profile.dev]
+opt-level = 0
+debug = "line-tables-only"
+lto = false
+
+[profile.dev.package."*"]
+opt-level = 2
+
+# 开发迭代优先编译速度（单机 16 核并行），发布时再换回 lto=true + codegen-units=1
+[profile.release]
+lto = "thin"
+codegen-units = 16
+
+[profile.release-dist]
+inherits = "release"
+lto = true
+codegen-units = 1

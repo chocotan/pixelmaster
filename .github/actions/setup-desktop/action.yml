@@ -1,0 +1,90 @@
+name: Set up desktop build dependencies
+description: Set up the Rust host toolchain, bindgen, LibRaw and the vendored TurboJPEG build.
+inputs:
+  target:
+    description: Native Rust target matching the runner
+    required: true
+runs:
+  using: composite
+  steps:
+    - uses: dtolnay/rust-toolchain@stable
+      with:
+        targets: ${{ inputs.target }}
+
+    - name: Install Ubuntu development packages
+      if: runner.os == 'Linux'
+      shell: bash
+      run: |
+        sudo apt-get update
+        sudo apt-get install -y --no-install-recommends \
+          build-essential cmake nasm pkg-config clang libclang-dev \
+          libjpeg-dev liblcms2-dev zlib1g-dev \
+          libssl-dev libwayland-dev libxkbcommon-dev libx11-dev libxcb1-dev
+
+    - name: Build and install upstream LibRaw 0.22.3
+      if: runner.os == 'Linux'
+      shell: bash
+      run: |
+        set -euo pipefail
+        tarball="$RUNNER_TEMP/LibRaw-0.22.3.tar.gz"
+        curl -fsSL 'https://www.libraw.org/data/LibRaw-0.22.3.tar.gz' -o "$tarball"
+        echo "789f3c33466210a1a0907f747a97c715d21bbf4af712f257fcbbd90111b227e4  $tarball" | sha256sum -c -
+        tar -xzf "$tarball" -C "$RUNNER_TEMP"
+        pushd "$RUNNER_TEMP/LibRaw-0.22.3" >/dev/null
+        ./configure --prefix=/usr/local --disable-examples --disable-static
+        make -j"$(nproc)"
+        sudo make install
+        popd >/dev/null
+        echo "/usr/local/lib" | sudo tee /etc/ld.so.conf.d/libraw.conf >/dev/null
+        sudo ldconfig
+        echo "LIBRAW_DIR=/usr/local" >> "$GITHUB_ENV"
+        PKG_CONFIG_PATH="/usr/local/lib/pkgconfig${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}" \
+          pkg-config --print-errors --exact-version=0.22.3 libraw
+        python3 -c "import ctypes; r = ctypes.CDLL('/usr/local/lib/libraw.so'); r.libraw_version.restype = ctypes.c_char_p; v = r.libraw_version().decode('ascii'); print(f'Verified Linux LibRaw {v}'); assert v.startswith('0.22.3'), v"
+
+    - name: Locate Homebrew LibRaw and libclang
+      if: runner.os == 'macOS'
+      shell: bash
+      run: |
+        brew install libraw llvm pkgconf cmake
+        echo "LIBRAW_DIR=$(brew --prefix libraw)" >> "$GITHUB_ENV"
+        echo "LIBCLANG_PATH=$(brew --prefix llvm)/lib" >> "$GITHUB_ENV"
+        echo "BINDGEN_EXTRA_CLANG_ARGS=-isysroot $(xcrun --show-sdk-path)" >> "$GITHUB_ENV"
+
+    - name: Configure the MSVC developer shell
+      if: runner.os == 'Windows'
+      uses: ilammy/msvc-dev-cmd@v1
+      with:
+        arch: x64
+    - name: Install NASM and verify the upstream LibRaw SDK
+      if: runner.os == 'Windows'
+      shell: pwsh
+      run: |
+        $ErrorActionPreference = 'Stop'
+        $PSNativeCommandUseErrorActionPreference = $true
+        if (-not (Get-Command nasm -ErrorAction SilentlyContinue)) {
+          choco install nasm -y --no-progress
+          'C:\Program Files\NASM' >> $env:GITHUB_PATH
+          $env:PATH = "C:\Program Files\NASM;$env:PATH"
+        }
+        Get-Command cmake, nasm
+        $llvm = 'C:\Program Files\LLVM\bin'
+        $link = Join-Path $env:VCToolsInstallDir 'bin\Hostx64\x64\link.exe'
+        if (-not (Test-Path "$llvm\libclang.dll")) { throw 'Missing libclang.dll' }
+        if (-not (Test-Path $link)) { throw 'Missing MSVC linker' }
+        $zip = Join-Path $env:RUNNER_TEMP 'LibRaw-0.22.3-Win64.zip'
+        Invoke-WebRequest 'https://www.libraw.org/data/LibRaw-0.22.3-Win64.zip' -OutFile $zip
+        if ((Get-FileHash $zip -Algorithm SHA256).Hash -ne '4e2213a0b10e32199a30b9114a61376cdb40f94df861262b4a6dca659701276b') {
+          throw 'LibRaw SHA-256 mismatch'
+        }
+        Expand-Archive -LiteralPath $zip -DestinationPath $env:RUNNER_TEMP
+        $sdk = Join-Path $env:RUNNER_TEMP 'LibRaw-0.22.3'
+        New-Item -ItemType Directory -Path "$sdk\include" -Force | Out-Null
+        Copy-Item "$sdk\libraw" -Destination "$sdk\include\libraw" -Recurse
+        foreach ($path in 'include\libraw\libraw.h', 'lib\libraw.lib', 'bin\libraw.dll') {
+          if (-not (Test-Path (Join-Path $sdk $path))) { throw "Missing LibRaw SDK file: $path" }
+        }
+        "LIBRAW_DIR=$sdk" >> $env:GITHUB_ENV
+        "LIBCLANG_PATH=$llvm" >> $env:GITHUB_ENV
+        "CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER=$link" >> $env:GITHUB_ENV
+        "$sdk\bin" >> $env:GITHUB_PATH

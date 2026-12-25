@@ -1,0 +1,44 @@
+//! GPU retouch delta sequence builder & single-submission compositor bridge.
+
+mod blend_policy;
+mod display_residual;
+mod execute;
+mod hd_roi;
+#[cfg(feature = "wgpu-backend")]
+mod trace;
+#[cfg(feature = "wgpu-backend")]
+pub(super) mod zoom;
+#[cfg(test)]
+mod tests;
+
+// Explicit imports retained for sibling `trace.rs` (`use super::*;`) and `zoom.rs`.
+#[cfg(feature = "wgpu-backend")]
+use anyhow::Result;
+#[cfg(feature = "wgpu-backend")]
+use pm_engine::backend::{RetouchAtlasHostSlices, RetouchPatchDesc};
+#[cfg(feature = "wgpu-backend")]
+use std::fs;
+#[cfg(feature = "wgpu-backend")]
+use std::path::{Path, PathBuf};
+
+#[cfg(feature = "wgpu-backend")]
+use crate::retouch::Cache;
+#[cfg(feature = "wgpu-backend")]
+use crate::Frame;
+#[cfg(feature = "wgpu-backend")]
+use hd_roi::prepare_hd_rois;
+
+pub(super) use blend_policy::can_use_gpu_composite;
+#[cfg(test)]
+pub(super) use display_residual::{project_display_residual, project_region_residual};
+pub(super) use display_residual::{
+    project_display_residual_with_hd_rois, project_region_residual_with_hd_rois,
+};
+pub(super) use execute::{
+    apply_stage_to_cpu_input, execute_gpu_composite, materialize_gpu512_stages,
+    prepare_makeup_protect_assets,
+};
+pub(super) use hd_roi::{
+    add_hd_roi_hf_into_patch, flyaway_guide, high_res_roi_details, high_res_stage_detail,
+    FlyawayGuide, HighResRoiDetail,
+};

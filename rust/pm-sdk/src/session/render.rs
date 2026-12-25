@@ -1,0 +1,283 @@
+//! Public rendering facade. Every entry uses the same request boundary.
+use crate::*;
+use runtime::work_admission::{self, Priority};
+
+mod dimensions;
+mod preview;
+mod region;
+mod request;
+mod timings;
+mod viewport;
+
+pub(crate) use preview::portrait_uses_analysis;
+
+impl Session {
+    // Raster fragments inherit their request's intent, including NativeExport and SDR tiles.
+    fn admit_raster(&self, unit: &str, rect: [u32; 4], interactive: bool) -> Result<Option<work_admission::Permit>> {
+        let export = self.materials.active_exchange.as_ref()
+            .is_some_and(|e| e.request().context().kind == RenderKind::Export);
+        let priority = if export { Priority::Export }
+            else if interactive { Priority::Interactive }
+            else { Priority::Settled };
+        work_admission::raster(&self.cache_hub.gpu_coordinator(), unit, rect, priority, || self.cancel.check())
+    }
+
+    #[cfg(feature = "wgpu-backend")]
+    pub fn display_warp(&self) -> Option<&crate::liquify::LiquifyState> {
+        (self.tools.liquify.is_active() && !self.tools.repair.is_active()).then_some(&self.tools.liquify)
+    }
+
+    /// Grade the whole photo or a region in native, post-crop coordinates into a display texture.
+    /// With pre_warp, the caller must apply display_warp on the same queue before sampling.
+    /// A false result leaves the caller responsible for rendering the complete composited viewport.
+    #[cfg(feature = "wgpu-backend")]
+    pub fn try_render_display(&mut self, recipe: &Recipe, target: &wgpu::Texture,
+        region: Option<ViewportRect>, pre_warp: bool) -> Result<bool> {
+        retouch::validate_feature_geometry(&recipe.params)?;
+        let manual = self.tools.is_active() && !(pre_warp && region.is_none() && self.display_warp().is_some());
+        if manual || recipe.params.hdr_enabled || recipe.params.ai_denoise_amount>0.
+            || self.doc.analysis.is_some() || !recipe.makeup_face_overrides.is_empty() || overlays::has_active_overlays(&recipe.params)
+            || recipe.params.eyelight_params()?.active()
+            || retouch::enabled_with_dir(&recipe.params,self.config.retouch_models_dir.as_deref()) {
+            return Ok(false);
+        }
+        let _trace = pm_ai::portrait_trace::enter(pm_ai::portrait_trace::start(self.doc.source_sha256));
+        let gpu = self.cache_hub.gpu_coordinator();
+        let _foreground=self.warmup.enter_with_gpu(gpu.clone());
+        let _lease=self.cancel.enter(None)?;
+        self.diagnostics.begin_render();
+        let params=self.prepare_recipe(recipe,false)?;
+        let native=retouch::native_params(&params,self.config.retouch_models_dir.as_deref());
+        let params=backend_params(self,&native);
+        let engine=self.engine.as_deref().context("display renderer unavailable")?;
+        // The viewport resolves the raster size once. Fitting that size again floors
+        // one edge on many camera aspect ratios, invalidating the exact target.
+        pm_render_contract::RenderExtent::preview(target.width(), target.height())?;
+        let (width, height) = engine.output_size(&params)?;
+        if target.width() > width || target.height() > height { return Ok(false); }
+        let tile = if let Some(r) = region {
+            if r.width < target.width() || r.height < target.height()
+                || r.x.checked_add(r.width).is_none_or(|end| end > width)
+                || r.y.checked_add(r.height).is_none_or(|end| end > height) {
+                return Ok(false);
+            }
+            Some(region::scaled_tile([width, height], [r.x, r.y, r.width, r.height],
+                [target.width(), target.height()]))
+        } else { None };
+        // Never park the window thread. The existing worker fallback can queue the same intent.
+        let Some(_work) = work_admission::try_display(&gpu, target.width(), target.height(), || self.cancel.check())?
+            else { return Ok(false); };
+        engine.render_display(target, &params, tile)?;
+        self.sync.base_preview_cache=None;
+        self.sync.base_preview_artifact=None;
+        Ok(true)
+    }
+
+    /// Same-device display only. The texture and queue must be from the device passed
+    /// to `for_display`; false requests a full viewport render on the worker instead.
+    #[cfg(feature = "wgpu-backend")]
+    pub fn try_render_zoom_display(&mut self, recipe: &Recipe, region: ViewportRect,
+        target: &wgpu::Texture, device: &wgpu::Device, queue: &wgpu::Queue) -> Result<bool> {
+        let p = &recipe.params;
+        retouch::validate_feature_geometry(p)?;
+        if self.owns_renderer || self.tools.is_active() || p.hdr_enabled || p.ai_denoise_amount > 0.
+            || !recipe.makeup_face_overrides.is_empty() || overlays::has_active_overlays(p) || self.sync.raw_owned.has_source()
+            || (self.doc.analysis.is_none() && p.eyelight_params()?.active())
+        { return Ok(false); }
+        let (w, h) = (target.width(), target.height());
+        pm_render_contract::RenderExtent::preview(w, h)?;
+        if region.width < w || region.height < h || target.format() != wgpu::TextureFormat::Rgba8Unorm
+            || target.dimension() != wgpu::TextureDimension::D2 || target.depth_or_array_layers() != 1
+            || target.sample_count() != 1 || target.mip_level_count() != 1
+            || !target.usage().contains(wgpu::TextureUsages::STORAGE_BINDING | wgpu::TextureUsages::TEXTURE_BINDING)
+        { return Ok(false); }
+        let gpu = self.cache_hub.gpu_coordinator();
+        let _foreground = self.warmup.enter_with_gpu(gpu.clone());
+        let _lease = self.cancel.enter(None)?;
+        // A pure view transform consumes an existing exact material, never starts
+        // portrait analysis or rebuilds the recipe graph on the window thread.
+        let params = if retouch::enabled_with_dir(p, self.config.retouch_models_dir.as_deref()) {
+            let Some(params) = self.sync.last_params else { return Ok(false) };
+            let Some(path) = self.doc.path.as_deref() else { return Ok(false) };
+            if Some(source_stamp(path)?) != self.doc.source_stamp
+                || self.sync.last_global_curves.as_ref() != Some(&recipe.curves)
+                || self.sync.last_local_curves != recipe.local_curves
+                || !retouch::enabled_with_dir(&params, self.config.retouch_models_dir.as_deref())
+            { return Ok(false); }
+            // project_zoom_display also checks the exact recipe, analysis, model
+            // stamps, masks, source and current stage generations before use.
+            params
+        } else {
+            self.prepare_recipe(recipe, false)?
+        };
+        let hp = backend_params(self, &retouch::native_params(&params, self.config.retouch_models_dir.as_deref()));
+        let (width, height) = self.engine.as_ref().context("display renderer unavailable")?.output_size(&hp)?;
+        if region.x.checked_add(region.width).is_none_or(|v| v > width)
+            || region.y.checked_add(region.height).is_none_or(|v| v > height)
+        { return Ok(false); }
+        let full = [width, height];
+        let tile = region::scaled_tile(full, [region.x, region.y, region.width, region.height], [w, h]);
+        let Some(_work) = work_admission::try_display(&gpu, w, h, || self.cancel.check())? else { return Ok(false) };
+        self.project_zoom_display(recipe, &params, full, tile, target, device, queue)
+    }
+
+    /// Only a versioned, settled full-canvas request can publish a display pyramid.
+    pub fn render_viewport(
+        &mut self,
+        recipe: &Recipe,
+        job: ViewportJob,
+        target_epoch: Option<u64>,
+    ) -> Result<ViewportResult> {
+        let _perf_scope = pm_ai::perf_trace::enter(self.trace_id());
+        let _foreground = self.warmup.enter_with_gpu(self.cache_hub.gpu_coordinator());
+        let _lease = self.cancel.enter(None)?;
+        let started = Instant::now();
+        self.cache_hub.take_request_cache_timings();
+        self.diagnostics.begin_render();
+        let neutral = job.neutral_compare;
+        let interactive = job.fidelity.is_interactive();
+        let retouch_active = !neutral
+            && retouch::enabled_with_dir(&recipe.params, self.config.retouch_models_dir.as_deref());
+        let full_canvas = job.render_rect
+            == ViewportRect::new(0, 0, job.canvas_size.width, job.canvas_size.height);
+        let kind = if job.fidelity == RenderFidelity::NativeExport {
+            RenderKind::Export
+        } else if full_canvas {
+            RenderKind::Preview
+        } else {
+            RenderKind::Region
+        };
+        let context = RenderContext {
+            kind,
+            requested_width: job.output_extent.width,
+            requested_height: job.output_extent.height,
+            interactive,
+            neutral,
+            retouch_active,
+        };
+        let out = self.execute_render_request(
+            recipe,
+            context,
+            viewport::ViewportCommand::new(job, target_epoch, retouch_active, started),
+        );
+        if pm_ai::perf_trace::enabled() {
+            let total_ms = started.elapsed().as_secs_f64() * 1000.0;
+            let gpu_ms = self.diagnostics.timings.backend_wall_ms;
+            pm_ai::perf_trace::emit(
+                "sdk_render",
+                &format!(
+                    "kind=Viewport ok={} total_ms={total_ms:.2} gpu_ms={gpu_ms:.2} retouch_active={retouch_active} interactive={interactive} cache_status={}",
+                    out.is_ok(),
+                    self.diagnostics.timings.cache_status,
+                ),
+            );
+        }
+        out
+    }
+
+    pub fn render_preview(
+        &mut self,
+        recipe: &Recipe,
+        options: PreviewOptions,
+    ) -> Result<RenderedFrame> {
+        self.render_preview_with_flags(recipe, options, false, false)
+    }
+
+    /// Endpoint preparation can omit histogram work without changing preview defaults.
+    pub fn render_preview_with_flags(
+        &mut self,
+        recipe: &Recipe,
+        options: PreviewOptions,
+        interactive: bool,
+        skip_histogram: bool,
+    ) -> Result<RenderedFrame> {
+        let _perf_scope = pm_ai::perf_trace::enter(self.trace_id());
+        let _foreground = self.warmup.enter_with_gpu(self.cache_hub.gpu_coordinator());
+        let _lease = self.cancel.enter(None)?;
+        let started = Instant::now();
+        self.cache_hub.take_request_cache_timings();
+        self.diagnostics.begin_render();
+        let context = RenderContext {
+            kind: RenderKind::Preview,
+            requested_width: options.max_width,
+            requested_height: options.max_height,
+            interactive,
+            neutral: options.neutral_compare,
+            retouch_active: !options.neutral_compare
+                && retouch::enabled_with_dir(
+                    &recipe.params,
+                    self.config.retouch_models_dir.as_deref(),
+                ),
+        };
+        let retouch_active = context.retouch_active;
+        let out = self.execute_render_request(
+            recipe,
+            context,
+            preview::PreviewCommand::new(options, interactive, skip_histogram, started),
+        );
+        if pm_ai::perf_trace::enabled() {
+            let total_ms = started.elapsed().as_secs_f64() * 1000.0;
+            let gpu_ms = out.as_ref().map_or(0.0, |r| r.gpu_ms);
+            pm_ai::perf_trace::emit(
+                "sdk_render",
+                &format!(
+                    "kind=Preview ok={} total_ms={total_ms:.2} gpu_ms={gpu_ms:.2} retouch_active={retouch_active} interactive={interactive} cache_status={}",
+                    out.is_ok(),
+                    self.diagnostics.timings.cache_status,
+                ),
+            );
+        }
+        out
+    }
+
+    pub fn render_region(
+        &mut self,
+        recipe: &Recipe,
+        origin_x: u32,
+        origin_y: u32,
+        width: u32,
+        height: u32,
+        neutral: bool,
+    ) -> Result<RegionFrame> {
+        self.render_region_with_options(recipe, origin_x, origin_y, width, height, None, None, neutral, false)
+    }
+
+    pub fn render_region_with_options(
+        &mut self,
+        recipe: &Recipe,
+        origin_x: u32,
+        origin_y: u32,
+        width: u32,
+        height: u32,
+        output_width: Option<u32>,
+        output_height: Option<u32>,
+        neutral: bool,
+        interactive: bool,
+    ) -> Result<RegionFrame> {
+        let _foreground = self.warmup.enter();
+        let _lease = self.cancel.enter(None)?;
+        let started = Instant::now();
+        self.cache_hub.take_request_cache_timings();
+        self.diagnostics.begin_render();
+        let context = RenderContext {
+            kind: RenderKind::Region,
+            requested_width: width,
+            requested_height: height,
+            interactive,
+            neutral,
+            retouch_active: !neutral
+                && retouch::enabled_with_dir(
+                    &recipe.params,
+                    self.config.retouch_models_dir.as_deref(),
+                ),
+        };
+        self.execute_render_request(
+            recipe,
+            context,
+            region::RegionCommand::new(
+                [origin_x, origin_y], [width, height], output_width.zip(output_height).map(|(w, h)| [w, h]),
+                neutral, interactive, true, started,
+            ),
+        )
+    }
+}

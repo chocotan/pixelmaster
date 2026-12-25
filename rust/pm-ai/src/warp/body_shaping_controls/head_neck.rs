@@ -1,0 +1,246 @@
+//! Head and neck frame construction, crown/neck sectioning, and control-point builders.
+
+use super::geom::{
+    add, center, dot, face_points, fixed, mix, mul, normal, sub, unit, variable, BuildResult, P,
+};
+use super::materials::{
+    extent, section, width_points, Materials, Sample, Section, SEMANTIC_WHOLE_PERSON,
+};
+use super::{ControlOwner, FeatureKey};
+use crate::warp::body_shaping_mesh::PointKind;
+use crate::warp::neck_anchors::estimate_neck_anchors_for_face;
+
+struct HeadFrame {
+    c: P,
+    down: P,
+    n: P,
+    top: f32,
+    chin: f32,
+    width: f32,
+}
+
+fn head_frame(m: &Materials<'_>, owner: ControlOwner) -> Result<HeadFrame, &'static str> {
+    let face = owner
+        .face_index
+        .and_then(|i| m.a.context.faces.get(i))
+        .ok_or("requires Face106/194 material")?;
+    let pts =
+        face_points(face, m.dims).ok_or("invalid or missing reliable Face106/194 landmarks")?;
+    let n =
+        unit(sub(center(face.kps[1]), center(face.kps[0]))).ok_or("degenerate face eye axis")?;
+    let mut down = normal(n);
+    if down[1] < 0.0 {
+        down = mul(down, -1.0);
+    }
+    let c = center([
+        (face.bbox[0] + face.bbox[2]) * 0.5,
+        (face.bbox[1] + face.bbox[3]) * 0.5,
+    ]);
+    let mut top = f32::INFINITY;
+    let mut chin = f32::NEG_INFINITY;
+    let mut lo = f32::INFINITY;
+    let mut hi = f32::NEG_INFINITY;
+    for p in pts {
+        let p = sub(center(*p), c);
+        top = top.min(dot(p, down));
+        chin = chin.max(dot(p, down));
+        lo = lo.min(dot(p, n));
+        hi = hi.max(dot(p, n));
+    }
+    if hi - lo < 4.0 || chin - top < 4.0 {
+        return Err("degenerate face landmarks");
+    }
+    Ok(HeadFrame {
+        c,
+        down,
+        n,
+        top,
+        chin,
+        width: hi - lo,
+    })
+}
+
+fn head_sections(
+    m: &Materials<'_>,
+    owner: ControlOwner,
+    f: &HeadFrame,
+) -> Result<(Vec<Section>, P), &'static str> {
+    if m.bank.is_none() {
+        return Err("requires valid visible WholePerson/Hair semantics");
+    }
+    // Search upward for a confirmed foreground->background transition; the
+    // vertical head slice itself joins the torso and need not close below.
+    let mut top = None;
+    let mut previous = f.c;
+    for j in 1..=256 {
+        let p = add(f.c, mul(f.down, -j as f32 * (f.width / 64.0).max(m.step)));
+        match m.scene_sample(owner, p, SEMANTIC_WHOLE_PERSON) {
+            Sample::Inside => previous = p,
+            Sample::Outside => {
+                if m.scene_sample(owner, previous, SEMANTIC_WHOLE_PERSON) != Sample::Inside {
+                    return Err("face center is outside the visible head");
+                }
+                let mut inside = previous;
+                let mut outside = p;
+                for _ in 0..10 {
+                    let mid = mix(inside, outside, 0.5);
+                    match m.scene_sample(owner, mid, SEMANTIC_WHOLE_PERSON) {
+                        Sample::Inside => inside = mid,
+                        Sample::Outside => outside = mid,
+                        Sample::Unknown => return Err("ambiguous crown boundary"),
+                    }
+                }
+                top = Some(dot(sub(mix(inside, outside, 0.5), f.c), f.down));
+                break;
+            }
+            Sample::Unknown => {
+                // Close-up portraits whose hair crown touches or exits the top frame border still
+                // have a valid upper head span above the forehead (`f.top`): clamp to the highest
+                // confirmed in-frame head point instead of failing silently with 0px displacement.
+                let prev_proj = dot(sub(previous, f.c), f.down);
+                if j > 1
+                    && m.scene_sample(owner, previous, SEMANTIC_WHOLE_PERSON) == Sample::Inside
+                    && prev_proj <= f.top + m.step
+                {
+                    top = Some(prev_proj);
+                    break;
+                }
+                return Err("head crown is cropped or has ambiguous ownership");
+            }
+        }
+    }
+    let top = top.ok_or("no visible closed crown")?;
+    if top > f.top + m.step {
+        return Err("face landmarks extend beyond the visible head");
+    }
+    let mut sections = Vec::new();
+    for t in [0.18, 0.36, 0.54, 0.72, 0.90] {
+        let c = add(f.c, mul(f.down, top + (f.chin - top) * t));
+        if let Ok(sec) = section(c, f.n, extent(m, owner), m.step, |p| {
+            m.scene_sample(owner, p, SEMANTIC_WHOLE_PERSON)
+        }) {
+            sections.push(sec);
+        }
+    }
+    if sections.len() < 2 {
+        return Err("insufficient visible head contour sections");
+    }
+    Ok((sections, add(f.c, mul(f.down, top))))
+}
+
+pub(super) fn head_neck_points(
+    m: &Materials<'_>,
+    owner: ControlOwner,
+    feature: FeatureKey,
+) -> BuildResult {
+    let f = head_frame(m, owner)?;
+    if feature == FeatureKey::LittleHead {
+        let (sections, crown) = head_sections(m, owner, &f)?;
+        let mut points = vec![variable(crown, mul(sub(f.c, crown), 0.25))];
+        for sec in &sections {
+            for p in sec.ends {
+                points.push(variable(p, mul(sub(f.c, p), 0.25)));
+            }
+        }
+        // Real internal face guides make the head move coherently with its contour.
+        let face = &m.a.context.faces[owner.face_index.unwrap()];
+        for &p in face_points(face, m.dims).unwrap().iter().step_by(6) {
+            let p = center(p);
+            points.push(variable(p, mul(sub(f.c, p), 0.25)));
+        }
+        let base = add(f.c, mul(f.down, f.chin + m.step * 2.0));
+        for offset in [-f.width, 0.0, f.width] {
+            points.push(fixed(add(base, mul(f.n, offset))));
+        }
+        return Ok(points);
+    }
+    let face_index = owner.face_index.ok_or("requires Face106/194 material")?;
+    let anc = estimate_neck_anchors_for_face(m.a, face_index)?;
+    if anc.overlap_blocked {
+        return Err("neck blocked by neighboring face overlap guard");
+    }
+
+    let down = anc.u_neck;
+    let n = anc.u_lat;
+    let neck_top = center(anc.neck_top_c);
+    let neck_bot = center(anc.neck_bot_c);
+    let mut points = Vec::new();
+    let bot_rail = add(neck_bot, mul(down, anc.neck_len * 0.22));
+    if feature == FeatureKey::NeckLen {
+        // Attenuate upward head lift smoothly when crown is close to the top frame edge
+        // so doorframes and hairlines near the top border are never clipped or bent.
+        let top_y = (f.c[1] + f.top * f.down[1]).max(0.0);
+        let headroom_atten = (top_y / (0.10 * m.dims[1]).max(1.0)).clamp(0.25, 1.0);
+        let head_delta = mul(down, -anc.neck_len * 0.14 * headroom_atten);
+        for t in [0.22_f32, 0.44, 0.66, 0.88] {
+            let c = mix(neck_top, neck_bot, t);
+            let hw = anc.half_w_top + (anc.half_w_bot - anc.half_w_top) * t;
+            let ramp = (1.0 - t / 1.22).clamp(0.0, 1.0);
+            let delta = mul(head_delta, ramp);
+            for p in [sub(c, mul(n, hw)), c, add(c, mul(n, hw))] {
+                points.push(variable(p, delta));
+            }
+        }
+        // Top of neck moves rigidly with the head; only the lower shoulder rail stays fixed.
+        for offset in [-anc.frontal_jaw_w * 0.6, 0.0, anc.frontal_jaw_w * 0.6] {
+            points.push(variable(add(neck_top, mul(n, offset)), head_delta));
+            points.push(fixed(add(bot_rail, mul(n, offset))));
+        }
+        // Translate the owner's face and head contour rigidly by the same `head_delta`.
+        let face = &m.a.context.faces[face_index];
+        if let Some(pts) = face_points(face, m.dims) {
+            for &p in pts.iter().step_by(6) {
+                points.push(variable(center(p), head_delta));
+            }
+        }
+        if let Ok((sections, crown)) = head_sections(m, owner, &f) {
+            points.push(variable(crown, head_delta));
+            for sec in &sections {
+                for p in sec.ends {
+                    points.push(variable(p, head_delta));
+                }
+            }
+        }
+        return Ok(points);
+    }
+    for t in [0.22_f32, 0.44, 0.66, 0.88] {
+        let c = mix(neck_top, neck_bot, t);
+        let hw = anc.half_w_top + (anc.half_w_bot - anc.half_w_top) * t;
+        let sec = Section {
+            c,
+            ends: [sub(c, mul(n, hw)), add(c, mul(n, hw))],
+            width: 2.0 * hw,
+        };
+        let axial_weight = 1.0 - (2.0 * t - 1.0).abs();
+        width_points(&mut points, sec, false, 0.15);
+        if feature == FeatureKey::SwanNeck {
+            let delta = mul(down, -anc.neck_len * 0.12 * axial_weight);
+            for point in points
+                .iter_mut()
+                .rev()
+                .take(3)
+                .filter(|p| p.point_kind == PointKind::Variable)
+            {
+                point.move_to = add(point.move_to, delta);
+                point.move_back = sub(point.move_back, delta);
+            }
+        }
+    }
+    if feature == FeatureKey::SwanNeck {
+        // Gentle trapezius / inner-shoulder depression when shoulders are visible.
+        if let (Some(sh_l), Some(sh_r)) = (anc.shoulder_left, anc.shoulder_right) {
+            let drop_delta = mul(down, anc.neck_len * 0.10);
+            for (neck_corner, sh) in [(center(anc.kp1), center(sh_l)), (center(anc.kp20), center(sh_r))]
+            {
+                let trap = mix(neck_corner, sh, 0.45);
+                points.push(variable(trap, drop_delta));
+            }
+        }
+    }
+    for c in [neck_top, bot_rail] {
+        for offset in [-anc.frontal_jaw_w * 0.6, 0.0, anc.frontal_jaw_w * 0.6] {
+            points.push(fixed(add(c, mul(n, offset))));
+        }
+    }
+    Ok(points)
+}

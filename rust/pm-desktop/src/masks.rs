@@ -1,0 +1,876 @@
+mod adjustments;
+mod canvas;
+mod card;
+mod controls;
+mod edit;
+mod layers;
+mod panel;
+mod sample;
+mod targets;
+mod widgets;
+
+use std::{path::PathBuf, sync::LazyLock};
+
+use crate::i18n::{is_en, tr};
+use anyhow::{ensure, Context, Result};
+pub(crate) use canvas::Projection;
+use pm_engine::project::{self, PhotoEntry};
+use pm_render_contract::{
+    CustomMaskColorSpace, CustomMaskComponent, CustomMaskDocument, CustomMaskGeometry as Geometry,
+    CustomMaskOperation as Operation, CustomMaskSlot, CUSTOM_MASK_SLOTS as SLOTS,
+    LOCAL_ADJUSTMENT_AI_RECORDS as AI_RECORDS, LOCAL_ADJUSTMENT_RECORDS as RECORDS,
+    LOCAL_ADJUSTMENT_SEMANTICS as SEMANTICS,
+};
+use pm_sdk::{OverlayFrame, Session};
+use serde::Deserialize;
+use targets::Analysis;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum OverlayTarget {
+    Custom(u32),
+    Semantic { mask: u32, semantic: u32 },
+}
+
+const BACKGROUND: usize = SEMANTICS;
+
+pub enum PanelAction {
+    None,
+    Changed,
+    Global,
+}
+
+fn custom_record(slot: usize) -> usize {
+    AI_RECORDS + slot
+}
+
+fn record_key(record: usize) -> &'static str {
+    static KEYS: LazyLock<[String; RECORDS]> =
+        LazyLock::new(|| std::array::from_fn(project::record_key));
+    &KEYS[record]
+}
+
+fn key(slot: usize) -> &'static str {
+    record_key(custom_record(slot))
+}
+
+fn default_name(slot: usize) -> &'static str {
+    static NAMES: LazyLock<[String; SLOTS]> =
+        LazyLock::new(|| std::array::from_fn(|i| format!("蒙版 {}", i + 1)));
+    &NAMES[slot]
+}
+
+fn name(photo: &PhotoEntry, i: usize) -> &str {
+    photo.local_masks[key(i)]["name"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| default_name(i))
+}
+
+// The project owns the adjustment fields alongside the strict SDK slot in custom:N.mask.
+pub fn document(photo: &PhotoEntry) -> Result<CustomMaskDocument> {
+    read_document(photo, |_, _| {})
+}
+
+fn read_document(
+    photo: &PhotoEntry,
+    mut visit: impl FnMut(usize, bool),
+) -> Result<CustomMaskDocument> {
+    ensure!(
+        photo.local_masks.is_object() || photo.local_masks.is_null(),
+        "{}",
+        tr("局部蒙版数据格式错误")
+    );
+    let mut doc = CustomMaskDocument::default();
+    for (i, slot) in doc.slots.iter_mut().enumerate() {
+        let record = photo.local_masks.get(key(i));
+        visit(i, record.is_some());
+        if let Some(record) = record {
+            ensure!(
+                record.is_object(),
+                "{}",
+                if is_en() {
+                    format!("Invalid record format for Mask {}", i + 1)
+                } else {
+                    format!("蒙版 {} 的记录格式错误", i + 1)
+                }
+            );
+            if let Some(mask) = record.get("mask") {
+                *slot = CustomMaskSlot::deserialize(mask).with_context(|| {
+                    if is_en() {
+                        format!("Failed to read Mask {}", i + 1)
+                    } else {
+                        format!("无法读取蒙版 {}", i + 1)
+                    }
+                })?;
+            }
+        }
+    }
+    doc.validate().with_context(|| tr("蒙版几何或范围无效"))?;
+    Ok(doc)
+}
+
+pub fn apply(session: &Session, photo: &PhotoEntry, doc: &CustomMaskDocument) -> Result<()> {
+    // Submitting the empty document also clears the previous bank after delete or undo.
+    let json = serde_json::to_string(doc)?;
+    let crop = serde_json::to_string(&photo.params.crop)?;
+    ensure!(
+        session
+            .apply_custom_masks(&json, Some(&crop))
+            .with_context(|| tr("应用局部蒙版失败"))?,
+        "{}",
+        tr("未能应用局部蒙版")
+    );
+    Ok(())
+}
+
+pub fn overlay(
+    session: &Session,
+    photo: &PhotoEntry,
+    doc: &CustomMaskDocument,
+    slot: u32,
+) -> Result<Option<OverlayFrame>> {
+    let layer = doc
+        .slots
+        .get(slot as usize)
+        .with_context(|| tr("蒙版编号超出范围"))?;
+    if !layer.visible || layer.amount == 0.0 || (layer.components.is_empty() && !layer.invert) {
+        return Ok(None);
+    }
+    session
+        .custom_mask_overlay_for_params(
+            &serde_json::to_string(&doc)?,
+            slot as u8,
+            &photo.params,
+            Some(&photo.path),
+        )
+        .with_context(|| tr("生成蒙版叠加预览失败"))
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Scope {
+    People,
+    Other,
+    Custom,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Tool {
+    None,
+    Brush,
+    Linear,
+    Radial,
+    Luminance,
+    Color,
+    Semantic,
+}
+
+pub(super) fn is_editing_text(ctx: &egui::Context) -> bool {
+    ctx.memory(|m| m.focused())
+        .is_some_and(|id| egui::TextEdit::load_state(ctx, id).is_some())
+}
+
+pub struct Masks {
+    photo: PathBuf,
+    panel_document: Option<(u64, CustomMaskDocument)>,
+    scope: Scope,
+    analysis: Analysis,
+    subject: usize,
+    range: Option<usize>,
+    selected: Option<usize>,
+    active_component: Option<usize>,
+    editing_stroke: bool,
+    preview: Option<usize>,
+    draft: Option<String>,
+    layers: bool,
+    overlay: bool,
+    overlay_auto: bool,
+    active_unadjusted: bool,
+    last_edit_label: Option<&'static str>,
+    tool: Tool,
+    operation: Operation,
+    radius: f32,
+    feather: f32,
+    density: f32,
+    lower: f32,
+    upper: f32,
+    color: [u8; 3],
+    tolerance: f32,
+    semantic_mask: usize,
+    semantic_part: usize,
+    hsl_axis: usize,
+    open: [bool; 4],
+    drag: Option<canvas::Drag>,
+    projection: Option<Projection>,
+    projection_stale: bool,
+    pick: Option<crate::render::Sample>,
+    hovering_handle: bool,
+    error: Option<String>,
+}
+
+impl Drop for Masks {
+    fn drop(&mut self) {
+        if let Analysis::Running(token) = &self.analysis {
+            token.cancel();
+        }
+    }
+}
+
+impl Default for Masks {
+    fn default() -> Self {
+        Self {
+            photo: PathBuf::new(),
+            panel_document: None,
+            scope: Scope::People,
+            analysis: Analysis::Idle,
+            subject: 0,
+            range: None,
+            selected: None,
+            active_component: None,
+            editing_stroke: false,
+            preview: None,
+            draft: None,
+            layers: false,
+            overlay: false,
+            overlay_auto: true,
+            active_unadjusted: false,
+            last_edit_label: None,
+            tool: Tool::Brush,
+            operation: Operation::Add,
+            radius: 0.04,
+            feather: 0.5,
+            density: 1.0,
+            lower: 0.0,
+            upper: 0.35,
+            color: [210, 85, 55],
+            tolerance: 0.25,
+            semantic_mask: 0,
+            semantic_part: 3,
+            hsl_axis: 0,
+            open: [true, true, false, false],
+            drag: None,
+            projection: None,
+            projection_stale: false,
+            pick: None,
+            hovering_handle: false,
+            error: None,
+        }
+    }
+}
+
+impl Masks {
+    pub fn invalidate_projection(&mut self) {
+        // An analysis update may arrive before button-up. Finish the gesture
+        // with its original inverse map; switching photos cancels it separately.
+        self.projection_stale = true;
+        self.hovering_handle = false;
+    }
+
+    pub fn dragging(&self) -> bool {
+        self.drag.is_some()
+    }
+
+    pub fn layers_open(&self) -> bool {
+        self.layers
+    }
+
+    pub fn handles_canvas(&self) -> bool {
+        self.drawable()
+    }
+
+    pub fn captures_canvas_drag(&self) -> bool {
+        self.drawable()
+            && (!matches!(self.tool, Tool::None | Tool::Semantic)
+                || self.drag.is_some()
+                || self.pick.is_some()
+                || self.hovering_handle)
+    }
+
+    /// Circular 64x64 person portrait texture for semantic slot `0..4`, if decoded.
+    pub fn person_preview(&self, slot: usize) -> Option<egui::TextureId> {
+        let Analysis::Ready(_, textures) = &self.analysis else {
+            return None;
+        };
+        textures.get(slot)?.as_ref().map(egui::TextureHandle::id)
+    }
+
+    /// Circular 64x64 face avatar texture for detected `face_id`, shared with Beauty UI.
+    pub fn face_preview(&self, face_id: u32) -> Option<egui::TextureId> {
+        let Analysis::Ready(summary, textures) = &self.analysis else {
+            return None;
+        };
+        let slot = summary
+            .slot_faces
+            .iter()
+            .position(|&id| id == face_id as i32)?;
+        textures.get(slot)?.as_ref().map(egui::TextureHandle::id)
+    }
+
+    pub fn take_last_edit_label(&mut self) -> Option<&'static str> {
+        self.last_edit_label.take()
+    }
+
+    pub(super) fn effective_overlay(&self) -> bool {
+        self.overlay || (self.overlay_auto && self.active_unadjusted)
+    }
+
+    pub fn toggle_overlay(&mut self) {
+        self.overlay = !self.effective_overlay();
+        self.overlay_auto = false;
+    }
+
+    /// Reset all active local mask adjustments, or remove all custom/AI local masks when called
+    /// from the top-right inspector Reset button in Local mode.
+    pub fn reset_local_all(&mut self, photo: &mut PhotoEntry) -> bool {
+        self.sync_selection(photo);
+        let mut changed = false;
+        if let Some(map) = photo.local_masks.as_object_mut() {
+            if !map.is_empty() {
+                map.clear();
+                changed = true;
+            }
+        }
+        for record in 0..RECORDS {
+            if adjustments::has_adjustments(photo, record) {
+                adjustments::clear(photo, record);
+                changed = true;
+            }
+        }
+        if changed {
+            adjustments::sync_snapshot(photo);
+            self.selected = None;
+            self.active_component = None;
+            self.editing_stroke = false;
+            self.range = None;
+            self.preview = None;
+            self.panel_document = None;
+            self.active_unadjusted = false;
+            self.last_edit_label = Some("重置全部局部蒙版");
+            self.cancel();
+        }
+        changed
+    }
+
+    /// Global/folded-safe keyboard shortcuts for Local Masks (`O`, `[ / ]`, `Shift+[ / ]`, `E`, `Delete`/`Backspace`).
+    /// Gated strictly on actual `TextEdit` focus so focused sliders never hijack canvas keys.
+    pub fn handle_shortcuts(
+        &mut self,
+        ctx: &egui::Context,
+        photo: &mut PhotoEntry,
+    ) -> Option<&'static str> {
+        self.sync_selection(photo);
+        if self.draft.is_some()
+            || self.dragging()
+            || is_editing_text(ctx)
+            || ctx.memory(|m| m.any_popup_open() || m.top_modal_layer().is_some())
+        {
+            return None;
+        }
+        if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::O)) {
+            self.toggle_overlay();
+            ctx.request_repaint();
+            return None;
+        }
+        if self.has_selected_component()
+            && ctx.input_mut(|i| {
+                i.consume_key(egui::Modifiers::NONE, egui::Key::Delete)
+                    || i.consume_key(egui::Modifiers::NONE, egui::Key::Backspace)
+            })
+        {
+            match self.delete_selected_component(photo) {
+                Ok(true) => {
+                    self.last_edit_label = Some("删除蒙版组件");
+                    ctx.request_repaint();
+                    return Some("删除蒙版组件");
+                }
+                Ok(false) => {}
+                Err(err) => {
+                    self.error = Some(if is_en() {
+                        format!("Failed to delete mask component · {err:#}")
+                    } else {
+                        format!("删除蒙版组件失败 · {err:#}")
+                    });
+                    ctx.request_repaint();
+                }
+            }
+            return None;
+        }
+        if !self.drawable() {
+            return None;
+        }
+        if !matches!(self.tool, Tool::None | Tool::Semantic)
+            && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::E))
+        {
+            self.operation = match self.operation {
+                Operation::Subtract => Operation::Add,
+                _ => Operation::Subtract,
+            };
+            ctx.request_repaint();
+            return None;
+        }
+        let mut edited_component = false;
+        if !matches!(self.tool, Tool::None | Tool::Semantic) {
+            let feather_delta = ctx.input_mut(|i| {
+                let mut d = 0.0;
+                if i.consume_key(egui::Modifiers::SHIFT, egui::Key::OpenBracket) {
+                    d -= 0.05;
+                }
+                if i.consume_key(egui::Modifiers::SHIFT, egui::Key::CloseBracket) {
+                    d += 0.05;
+                }
+                d
+            });
+            if feather_delta != 0.0 {
+                self.feather = (self.feather + feather_delta).clamp(0.0, 1.0);
+                edited_component = true;
+                ctx.request_repaint();
+            }
+        }
+        if self.tool == Tool::Brush {
+            let size_delta = ctx.input_mut(|i| {
+                let mut d = 0.0;
+                if i.consume_key(egui::Modifiers::NONE, egui::Key::OpenBracket) {
+                    d -= 1.0;
+                }
+                if i.consume_key(egui::Modifiers::NONE, egui::Key::CloseBracket) {
+                    d += 1.0;
+                }
+                d
+            });
+            if size_delta != 0.0 {
+                let next_px = crate::stroke_preview::step_brush_size(
+                    (self.radius * 1000.0).round(),
+                    size_delta,
+                    5.0,
+                    150.0,
+                );
+                self.radius = (next_px / 1000.0).clamp(0.005, 0.15);
+                if self.editing_stroke {
+                    edited_component = true;
+                }
+                ctx.request_repaint();
+            }
+        }
+        if edited_component {
+            if let Some(slot) = self.selected {
+                if let Ok(mut doc) = document(photo) {
+                    if let Some(idx) = self.editable_component(&doc.slots[slot]) {
+                        if self.apply_params_to_geometry(&mut doc.slots[slot].components[idx].geometry)
+                            && edit::save(photo, slot, &doc.slots[slot]).is_ok()
+                        {
+                            self.panel_document = None;
+                            self.last_edit_label = Some("调整蒙版参数");
+                            return Some("调整蒙版参数");
+                        }
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    pub fn leave_local(&mut self) {
+        // Let in-flight same-photo portrait recognition finish in the background instead of
+        // cancelling at 90% completion on tab switch; photo switches cancel via select_source.
+        self.hide_local_controls();
+    }
+
+    // Switching directly from local masks to beauty keeps the same Base subscriber.
+    pub fn hide_local_controls(&mut self) {
+        self.layers = false;
+        self.preview = None;
+        self.overlay = false;
+        self.hovering_handle = false;
+    }
+
+    pub fn portrait_counts(&mut self) -> Option<Result<(u32, u32, Vec<i32>), &str>> {
+        self.analysis.request();
+        match &self.analysis {
+            Analysis::Ready(summary, _) => {
+                Some(Ok((summary.faces_count, summary.poses_count, summary.slot_faces.clone())))
+            }
+            Analysis::Failed(message) => Some(Err(message)),
+            _ => None,
+        }
+    }
+
+    pub fn retry_portrait(&mut self) {
+        if matches!(self.analysis, Analysis::Failed(_)) {
+            self.analysis = Analysis::Queued(false);
+        }
+    }
+
+    pub fn reanalyze_portrait(&mut self) {
+        if !matches!(self.analysis, Analysis::Running(_) | Analysis::Queued(_)) {
+            self.analysis = Analysis::Queued(true);
+        }
+    }
+
+    pub fn toggle_layers(&mut self, photo: &PhotoEntry) {
+        self.sync_selection(photo);
+        self.layers = !self.layers;
+        self.preview = None;
+        self.draft = None;
+        self.cancel();
+    }
+
+    pub fn analysis_status_name(&self) -> &'static str {
+        match &self.analysis {
+            Analysis::Idle => "idle",
+            Analysis::Queued(_) | Analysis::Running(_) => "pending",
+            Analysis::Ready(..) => "ready",
+            Analysis::Failed(_) => "failed",
+        }
+    }
+
+    pub fn take_analysis_request(&mut self) -> Option<(bool, pm_sdk::CancellationToken)> {
+        let Analysis::Queued(force) = self.analysis else {
+            return None;
+        };
+        let interest = pm_sdk::CancellationToken::default();
+        self.analysis = Analysis::Running(interest.clone());
+        Some((force, interest))
+    }
+
+    pub fn set_analysis(&mut self, result: Result<pm_sdk::AnalysisSummary, String>) {
+        self.analysis = match result {
+            Ok(summary) if summary.has_masks => Analysis::Ready(summary, Default::default()),
+            Ok(_) => Analysis::Failed(tr("未生成可用的语义蒙版").into()),
+            Err(message) => Analysis::Failed(message),
+        };
+        if !self.analysis.available(self.subject) {
+            self.subject = 0;
+        }
+    }
+
+    pub fn overlay_slot(&self) -> Option<OverlayTarget> {
+        // A handle drag changes one component, never the user's overlay preference.
+        let show = self.effective_overlay();
+        let record = self
+            .preview
+            .or_else(|| self.active_record().filter(|_| show))?;
+        if record >= AI_RECORDS {
+            return Some(OverlayTarget::Custom((record - AI_RECORDS) as u32));
+        }
+        // SDK masks are zero-based; project keys and render addresses are one-based.
+        self.analysis
+            .available(record)
+            .then_some(OverlayTarget::Semantic {
+                mask: (record / SEMANTICS) as u32,
+                semantic: (record % SEMANTICS) as u32,
+            })
+    }
+
+    fn active_record(&self) -> Option<usize> {
+        match self.scope {
+            Scope::People => Some(self.subject),
+            Scope::Other => Some(self.range.map_or(BACKGROUND, custom_record)),
+            Scope::Custom => self.selected.map(custom_record),
+        }
+    }
+
+    fn drawable(&self) -> bool {
+        self.scope == Scope::Custom
+            && !self.layers
+            && self.selected.is_some()
+            && self.draft.is_none()
+    }
+
+    fn switch_scope(&mut self, scope: Scope) {
+        self.scope = scope;
+        self.layers = false;
+        self.select(self.selected);
+    }
+
+    fn select_record(&mut self, record: usize) {
+        if record >= AI_RECORDS {
+            self.scope = Scope::Custom;
+            self.layers = false;
+            self.select(Some(record - AI_RECORDS));
+        } else if record == BACKGROUND {
+            self.range = None;
+            self.switch_scope(Scope::Other);
+        } else {
+            self.subject = record;
+            self.switch_scope(Scope::People);
+        }
+    }
+
+    fn select(&mut self, slot: Option<usize>) {
+        if self.selected != slot {
+            self.active_component = None;
+            self.editing_stroke = false;
+        }
+        self.selected = slot;
+        self.preview = None;
+        self.draft = None;
+        self.cancel();
+    }
+
+    fn tool_for_geometry(geometry: &Geometry) -> Option<Tool> {
+        match geometry {
+            Geometry::Brush { .. } => Some(Tool::Brush),
+            Geometry::Linear { .. } => Some(Tool::Linear),
+            Geometry::Radial { .. } | Geometry::RotatedRadial { .. } => Some(Tool::Radial),
+            Geometry::LuminanceRange { .. } => Some(Tool::Luminance),
+            Geometry::ColorRange { .. } => Some(Tool::Color),
+            Geometry::Semantic { .. } => Some(Tool::Semantic),
+            Geometry::InvertPrevious => None,
+        }
+    }
+
+    pub(super) fn editable_component(&self, layer: &CustomMaskSlot) -> Option<usize> {
+        let editable_tool = matches!(
+            self.tool,
+            Tool::Linear | Tool::Radial | Tool::Luminance | Tool::Color
+        ) || (self.tool == Tool::Brush && self.editing_stroke);
+        if !editable_tool {
+            return None;
+        }
+        self.active_component.filter(|&idx| {
+            layer
+                .components
+                .get(idx)
+                .and_then(|c| Self::tool_for_geometry(&c.geometry))
+                == Some(self.tool)
+        })
+    }
+
+    pub(super) fn sync_from_geometry(&mut self, geometry: &Geometry) {
+        match *geometry {
+            Geometry::Brush {
+                radius,
+                feather,
+                density,
+                ..
+            } => {
+                self.radius = radius.clamp(0.005, 0.15);
+                self.feather = feather;
+                self.density = density;
+            }
+            Geometry::Linear {
+                feather, density, ..
+            }
+            | Geometry::Radial {
+                feather, density, ..
+            }
+            | Geometry::RotatedRadial {
+                feather, density, ..
+            } => {
+                self.feather = feather;
+                self.density = density;
+            }
+            Geometry::LuminanceRange {
+                lower,
+                upper,
+                feather,
+                density,
+            } => {
+                self.lower = lower;
+                self.upper = upper;
+                self.feather = feather;
+                self.density = density;
+            }
+            Geometry::ColorRange {
+                tolerance,
+                feather,
+                density,
+                ..
+            } => {
+                self.tolerance = tolerance;
+                self.feather = feather;
+                self.density = density;
+            }
+            _ => {}
+        }
+    }
+
+    pub(super) fn apply_params_to_geometry(&self, geometry: &mut Geometry) -> bool {
+        let mut changed = false;
+        match geometry {
+            Geometry::Brush {
+                radius,
+                feather,
+                density,
+                ..
+            } => {
+                if (*radius - self.radius).abs() > 1e-6 {
+                    *radius = self.radius;
+                    changed = true;
+                }
+                if (*feather - self.feather).abs() > 1e-6 {
+                    *feather = self.feather;
+                    changed = true;
+                }
+                if (*density - self.density).abs() > 1e-6 {
+                    *density = self.density;
+                    changed = true;
+                }
+            }
+            Geometry::Linear {
+                feather, density, ..
+            }
+            | Geometry::Radial {
+                feather, density, ..
+            }
+            | Geometry::RotatedRadial {
+                feather, density, ..
+            } => {
+                if (*feather - self.feather).abs() > 1e-6 {
+                    *feather = self.feather;
+                    changed = true;
+                }
+                if (*density - self.density).abs() > 1e-6 {
+                    *density = self.density;
+                    changed = true;
+                }
+            }
+            Geometry::LuminanceRange {
+                lower,
+                upper,
+                feather,
+                density,
+            } => {
+                if (*lower - self.lower).abs() > 1e-6 {
+                    *lower = self.lower;
+                    changed = true;
+                }
+                if (*upper - self.upper).abs() > 1e-6 {
+                    *upper = self.upper;
+                    changed = true;
+                }
+                if (*feather - self.feather).abs() > 1e-6 {
+                    *feather = self.feather;
+                    changed = true;
+                }
+                if (*density - self.density).abs() > 1e-6 {
+                    *density = self.density;
+                    changed = true;
+                }
+            }
+            Geometry::ColorRange {
+                tolerance,
+                feather,
+                density,
+                ..
+            } => {
+                if (*tolerance - self.tolerance).abs() > 1e-6 {
+                    *tolerance = self.tolerance;
+                    changed = true;
+                }
+                if (*feather - self.feather).abs() > 1e-6 {
+                    *feather = self.feather;
+                    changed = true;
+                }
+                if (*density - self.density).abs() > 1e-6 {
+                    *density = self.density;
+                    changed = true;
+                }
+            }
+            _ => {}
+        }
+        changed
+    }
+
+    pub(crate) fn cancel(&mut self) {
+        self.drag = None;
+        self.pick = None;
+        self.hovering_handle = false;
+        self.error = None;
+    }
+
+    pub(super) fn refresh_overlay_state(&mut self, photo: &PhotoEntry) {
+        self.active_unadjusted = match self.active_record() {
+            Some(record) if record >= AI_RECORDS => {
+                let slot = record - AI_RECORDS;
+                let has_geometry = photo
+                    .local_masks
+                    .get(key(slot))
+                    .and_then(|r| r.get("mask"))
+                    .is_some_and(|m| {
+                        m.get("invert").and_then(|v| v.as_bool()).unwrap_or(false)
+                            || m.get("components")
+                                .and_then(|c| c.as_array())
+                                .is_some_and(|a| !a.is_empty())
+                    });
+                has_geometry && !adjustments::has_adjustments(photo, record)
+            }
+            _ => false,
+        };
+        if !self.active_unadjusted
+            && self
+                .active_record()
+                .is_some_and(|r| r >= AI_RECORDS && adjustments::has_adjustments(photo, r))
+        {
+            self.overlay_auto = false;
+        }
+    }
+
+    fn sync_selection(&mut self, photo: &PhotoEntry) {
+        if self.photo != photo.path {
+            // A fresh session may already have received a cached summary before its first panel.
+            if !self.photo.as_os_str().is_empty() {
+                self.analysis = Analysis::Idle;
+            }
+            self.photo.clone_from(&photo.path);
+            self.projection = None;
+            self.panel_document = None;
+            self.select(None);
+            self.layers = false;
+            self.subject = 0;
+            self.range = None;
+            self.overlay_auto = true;
+            self.active_unadjusted = false;
+        }
+        if self
+            .range
+            .is_some_and(|i| !targets::is_range(name(photo, i)))
+        {
+            self.range = None;
+        }
+        if self.selected.is_none() && photo.local_masks.as_object().is_none_or(|m| m.is_empty()) {
+            self.refresh_overlay_state(photo);
+            return;
+        }
+        if self
+            .selected
+            .is_none_or(|i| photo.local_masks.get(key(i)).is_none())
+        {
+            let first = (0..SLOTS).find(|&i| photo.local_masks.get(key(i)).is_some());
+            if self.selected != first {
+                self.select(first);
+            }
+        }
+        // History can undo a newly drawn shape without going through remove_component.
+        // Do not let its old selection attach to a later component at the same index.
+        if let (Some(slot), Some(index)) = (self.selected, self.active_component) {
+            if photo.local_masks[key(slot)]["mask"]["components"]
+                .get(index)
+                .is_none()
+            {
+                self.active_component = None;
+                self.editing_stroke = false;
+                self.cancel();
+            }
+        }
+        self.refresh_overlay_state(photo);
+    }
+
+    fn color_range(&self, rgb: [f32; 3]) -> Geometry {
+        Geometry::ColorRange {
+            color_space: CustomMaskColorSpace::LinearSrgb,
+            rgb,
+            tolerance: self.tolerance,
+            feather: self.feather,
+            density: self.density,
+        }
+    }
+
+    fn luminance_range(&self) -> Geometry {
+        Geometry::LuminanceRange {
+            lower: self.lower,
+            upper: self.upper,
+            feather: self.feather,
+            density: self.density,
+        }
+    }
+}

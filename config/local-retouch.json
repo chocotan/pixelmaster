@@ -1,0 +1,357 @@
+{
+  "approval": "development_only",
+  "commercialUse": "pending",
+  "redistribution": "pending",
+  "pins": {
+    "face_blemish": {
+      "model": {
+        "bytes": 13853901,
+        "sha256": "7e9de14fe2a3009acf8706b58ddc90a6bf36c5b05d2d13a0ffdff4322867118e"
+      },
+      "report": {
+        "bytes": 1714,
+        "sha256": "b751a0e6a8d6e2efcd0f13913177e175e4208c2d354c8c48f2b42b693aac1525"
+      }
+    },
+    "body_blemish": {
+      "model": {
+        "bytes": 3683587,
+        "sha256": "c4aac076d4ee7cc5c6d911295e6752ae43fdcf0f86fb2385fe9af03ff6d42224"
+      },
+      "report": {
+        "bytes": 1518,
+        "sha256": "90b65048f49a25bc4ef987841cf74f027884fa60db34f6fbbfc6b6300dcc0c96"
+      }
+    },
+    "face_mole": {
+      "model": {
+        "bytes": 13026649,
+        "sha256": "bf6f35d9083b70726331568b00ecf9c5f0125c827fb2b502848e8fc48286bb7f"
+      },
+      "report": {
+        "bytes": 639,
+        "sha256": "4af740750b6e120786b645ddaf533339e9da1e35fd6ae4e9cc351c70a471ce00"
+      }
+    },
+    "glasses_glare": {
+      "model": {
+        "bytes": 8844214,
+        "sha256": "85ce5b7e9676b02b08102c42639e039fd2d30825cc28b01e6118ea0178475a4e"
+      },
+      "report": {
+        "bytes": 2969,
+        "sha256": "62397d6646d210653e1b5db0a836a5bec0a89cae0e510b677e49a549001d67b0"
+      }
+    },
+    "armpit_fold": {
+      "model": {
+        "bytes": 8843733,
+        "sha256": "5f3ff4ba00cdef54d94b467e77b0541ef1594c2587002c4147553fc8dc0ce850"
+      },
+      "report": {
+        "bytes": 2972,
+        "sha256": "234862e4730c1bd4547f66002abe6c3189fcfa09828f68f05d2d4032b03d9b91"
+      }
+    },
+    "jawline_enhance": {
+      "model": {
+        "bytes": 10433420,
+        "sha256": "fb9d6f1b508eefcb26510e9d3102812f143c4c46a7d549f12ca48fab8fc7732a"
+      },
+      "report": {
+        "bytes": 3191,
+        "sha256": "56b39d2a38a0ee90e0b6c1d748148e943a68ce22a0d53418b66619beb251e4d3"
+      }
+    },
+    "stretch_marks": {
+      "model": {
+        "bytes": 4095482,
+        "sha256": "bb175fd6189eadf9ff15feb410c4421f5e34000687b8dc55ba692c6f021a547d"
+      },
+      "report": {
+        "bytes": 718,
+        "sha256": "556670b1b4cd1f5e3fdaba273ccd1642848e36fcbc1845553904bdece2747d35"
+      }
+    },
+    "tattoo_remove": {
+      "model": {
+        "bytes": 8844616,
+        "sha256": "5632befe4e3f02b416398e69367638f7c1f4ea88d6048bc4aed14d522aa06ce8"
+      },
+      "report": {
+        "bytes": 2978,
+        "sha256": "15e1fb9a058735ad52d1eaf54526b5f20b3a758740e482d0e62ec16472995374"
+      }
+    },
+    "beard_shadow": {
+      "model": {
+        "bytes": 8843733,
+        "sha256": "99a46c628a05538f3038976460b397cb176a50edbc7b4a7167ef4970573d34e5"
+      },
+      "report": {
+        "bytes": 3007,
+        "sha256": "f427a00606fd2a43645d0e6acb574848bbcb23a2e65fc8b225998bf97a012714"
+      }
+    },
+    "beard_stubble": {
+      "model": {
+        "bytes": 8843733,
+        "sha256": "ff7e7f62fc8fbe681be1f8960024d7c35143b1a23fa9f88f9149dc0959209bc7"
+      },
+      "report": {
+        "bytes": 2970,
+        "sha256": "e93a11fa3e337e26f4c18a22eefed534a6e8c0cae55b4a4f7ea0e41e814a52c3"
+      }
+    },
+    "body_neutral_gray": {
+      "model": {
+        "bytes": 8843733,
+        "sha256": "741aa945ffd3219ada43c6066e0a278442f0992589a962d7e4fec2657c9459e1"
+      },
+      "report": {
+        "bytes": 3029,
+        "sha256": "a80f83a65f3549b193df28f335fb612eb384aad08d32b3765e7a0872ee203f56"
+      }
+    },
+    "body_skin_unify": {
+      "model": {
+        "bytes": 8843331,
+        "sha256": "88d6a7e026b75da737875dda1865e007ee4d2c3c20c82fc3e1a1dcc73422959f"
+      },
+      "report": {
+        "bytes": 3041,
+        "sha256": "43be4ec7fc135c0c0e27f1c44f797cd19e2779f82e1f0a4a649764951251e227"
+      }
+    },
+    "clavicle_enhance": {
+      "model": {
+        "bytes": 8843733,
+        "sha256": "bf0a558b6a4e544fd8f77b32faa907ea92da01b88d69a7288ae11fb473ae20bb"
+      },
+      "report": {
+        "bytes": 3060,
+        "sha256": "ac92824260ea7f7e339e67a4c21cb12fc37da1a84818fe806e22c64c2b7fb382"
+      }
+    },
+    "eye_whiten": {
+      "model": {
+        "bytes": 6323946,
+        "sha256": "cb83f097c5332e673f9ff972923ee7838751041a4e5f1bb782c8854b85f0a19c"
+      },
+      "report": {
+        "bytes": 676,
+        "sha256": "fe4c05aa910df78e0e0c59e1ee202752f03b6be9cc02766c4932aaea6d6c1c7c"
+      }
+    },
+    "eyelid_enhance": {
+      "model": {
+        "bytes": 5705607,
+        "sha256": "6df7d67d21e403fb65f7fa248b31190c6dfd23f3d74c811fa857e2073c1a4dd5"
+      },
+      "report": {
+        "bytes": 3100,
+        "sha256": "4fc2767d3514377462654ebaedd3614636ae193bfd64539e3b7fa3439283241e"
+      }
+    },
+    "foot_veins": {
+      "model": {
+        "bytes": 4095482,
+        "sha256": "34a5fee805f4d415a27fd51713de5f2e2318a1490149839027ebf13dee62591a"
+      },
+      "report": {
+        "bytes": 712,
+        "sha256": "f7e5cf528b5d0af6b0726e193418ca9e159c056a41a72f7fba0b09339a57d294"
+      }
+    },
+    "hair_col_neg": {
+      "model": {
+        "bytes": 8843733,
+        "sha256": "0c5e823990a3e589dc765a7d5da4513aa05b8850c9c64522bc9a9d20f857b380"
+      },
+      "report": {
+        "bytes": 3052,
+        "sha256": "9e8c7316c3cfd580d9cc4ce3883681cd735026b08c2e2f41ef9724a090c9ef1e"
+      }
+    },
+    "hair_col_pos": {
+      "model": {
+        "bytes": 8843733,
+        "sha256": "29495dce65b8a5aeb4875f27d769dbde120ab15b9634a9e6bbd22a443821ec52"
+      },
+      "report": {
+        "bytes": 3027,
+        "sha256": "c7be95124c12d897b7dcb5560ff4311326110b3e265912ccf9a5e4aa6b1138ea"
+      }
+    },
+    "hair_gloss": {
+      "model": {
+        "bytes": 9089280,
+        "sha256": "88d1c138218d796393d3e3b0ba380eaebe18dc7b7b17d7d562c21c204e0e7afd"
+      },
+      "report": {
+        "bytes": 2395,
+        "sha256": "10e014f0f63ee49181420436c1a6cdb48d8439d14ff7e665bb11de6b014a95ee"
+      }
+    },
+    "hair_gray": {
+      "model": {
+        "bytes": 8843733,
+        "sha256": "c7404a7a48e97813c84da551d8b8dd911dcc7c4f13413265cdae42f958f2cd3b"
+      },
+      "report": {
+        "bytes": 3081,
+        "sha256": "451b645a24410cc85fafac9d207969b1f47427ff7a1b6e824c1d55b38d2279bb"
+      }
+    },
+    "hair_part": {
+      "model": {
+        "bytes": 8843733,
+        "sha256": "5fae7741d3352bd1952dbae98c3b1a35868eb9251bfd0941be1af2aeb4f6a249"
+      },
+      "report": {
+        "bytes": 3093,
+        "sha256": "768fb6f21f5b1f8516b7d265721a1f23a77090345f37003efd08beb3c5c80aa1"
+      }
+    },
+    "hair_strand": {
+      "model": {
+        "bytes": 8843733,
+        "sha256": "6cdc1894f7f9e4577f5c15ea74b58218e7da267c02458d3034f3ab9ef91cf513"
+      },
+      "report": {
+        "bytes": 3020,
+        "sha256": "ea8988be9fa20ad847d99632c2584f34a1b412943abed812c769bebb27e40f31"
+      }
+    },
+    "hand_neutral": {
+      "model": {
+        "bytes": 5683160,
+        "sha256": "ca2fadf92058a06e6c06a6ec2234d5e9f22041fff746ff6064081ac99b313250"
+      },
+      "report": {
+        "bytes": 2348,
+        "sha256": "323eec684d23e649f8fc007e30763bb372db6bf206287ead821527fa75448e4a"
+      }
+    },
+    "hand_veins": {
+      "model": {
+        "bytes": 8843331,
+        "sha256": "33991edddebaab07efdcb5a38ffefd903e94af81f042fa34856cba65df8471ae"
+      },
+      "report": {
+        "bytes": 3203,
+        "sha256": "f3f8ce3c9f3ea6d184a0cfa897d2db4907e3daf268d7837909e9ca958c1e51e8"
+      }
+    },
+    "face_contour_lighting": {
+      "model": {
+        "bytes": 4947318,
+        "sha256": "f69be202839f552043f7b99222cfa4cb8f7eebbe9bb8de8bc3c4117bda5b9f46"
+      },
+      "report": {
+        "bytes": 2675,
+        "sha256": "8186cee4a86f0a1223d4299d5bd4bc2b3d3f3cd334b19a0ec55dcb12d045a5a6"
+      }
+    },
+    "makeup_removal": {
+      "model": {
+        "bytes": 8843733,
+        "sha256": "1690530ea192ce19ae66c82b03cad1dcab702ff9591b99e19f0c6e70b820376a"
+      },
+      "report": {
+        "bytes": 3100,
+        "sha256": "88d311324d7a8b32d9467579f7fca46de17c80fba79480817a796d03615c8fad"
+      }
+    },
+    "plump": {
+      "model": {
+        "bytes": 8820884,
+        "sha256": "47f55b654635d26bdd5470ac94dafba2f13b889fe1b30e6f7a2f62c5ef1828c6"
+      },
+      "report": {
+        "bytes": 3660,
+        "sha256": "d85fa5097cab9ebfd81f76a24d0253607391d1381964a1a44faa42026f87b4d0"
+      }
+    },
+    "teeth_repair": {
+      "model": {
+        "bytes": 8843733,
+        "sha256": "1009a3294148578b2b1ba641bf44425c1b0283d250c22344c60879c52ae033da"
+      },
+      "report": {
+        "bytes": 2906,
+        "sha256": "8147e075b43963fb9533d6bed1d25711b05c1084453a1d78a6683efe1a2a142b"
+      }
+    },
+    "face_feature_lighting": {
+      "model": {
+        "bytes": 4947318,
+        "sha256": "16d421171f4ace0d93038c1087289f6e01352113a08f112841dc8cc9e94cef2c"
+      },
+      "report": {
+        "bytes": 2678,
+        "sha256": "6bcda954f11c678a5a5a799964aaa21bb3ae5a0ebdff7ce55bba2efa2d8d242e"
+      }
+    },
+    "teeth_edge": {
+      "model": {
+        "bytes": 8843733,
+        "sha256": "f29954b8a6bd6df13a046b88f74b6c7c8489f302ad4bf05b5f63d95bd2cef46e"
+      },
+      "report": {
+        "bytes": 2966,
+        "sha256": "0e9b77b6d570abbfc72a098094ea00985190339dd301f6eddf3827c8f2796b52"
+      }
+    },
+    "teeth_blemish": {
+      "model": {
+        "bytes": 8843733,
+        "sha256": "83e1938f3104c3c5fe6562b0a3e93947253918e96a6d5aa59bdcffdf459c8346"
+      },
+      "report": {
+        "bytes": 2965,
+        "sha256": "3734795894463889b36f05684d333cd88b15643f02eba3046add31bb485c2b31"
+      }
+    },
+    "clothes_wrinkle_coarse": {
+      "model": {
+        "bytes": 7544873,
+        "sha256": "54a4ef88427c2eae05c558d3c4730ef0e744129436f2cbfe3cfa6f972309c3d7"
+      },
+      "report": {
+        "bytes": 2941,
+        "sha256": "7abcf0a54b438b98733388d64cb4acca5197b93a9092e7876300bd03b30b6201"
+      }
+    },
+    "clothes_wrinkle_detail": {
+      "model": {
+        "bytes": 7544873,
+        "sha256": "c8c7b95cd784272dcbed96b504f0f2e5a68cdb877010105341dcfedc736801a5"
+      },
+      "report": {
+        "bytes": 2937,
+        "sha256": "9d4f990229d40735c07a6bc2f5933d2e89c0d8ce93b9d52bf045083b4dbaa818"
+      }
+    },
+    "eye_bag": {
+      "model": {
+        "bytes": 10515134,
+        "sha256": "ee2ef0efc7ac1e1cac121b1d60b37d63b1b603181aa0c80a92f6e11befb83e55"
+      },
+      "report": {
+        "bytes": 1433,
+        "sha256": "57c81ca6a97e93dc04d68cca34fefcf6a3609eed427ec557f667f6f9054f25ae"
+      }
+    },
+    "eye_aegyosal_seg": {
+      "model": {
+        "bytes": 21769581,
+        "sha256": "7db63e9e62923b2675190839ea58984a9d1332835423d903b494e0d841720d6d"
+      },
+      "report": {
+        "bytes": 1364,
+        "sha256": "2f033186907bb5d2e91f3961ac5f7013cd0ad7d395b6cea60cd3b67efb27a7c2"
+      }
+    }
+  }
+}

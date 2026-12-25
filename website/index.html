@@ -1,0 +1,579 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <meta name="color-scheme" content="dark" />
+  <script>
+    try {
+      const saved = localStorage.getItem("pm_color_scheme");
+      if (saved === "light" || saved === "dark") {
+        document.querySelector('meta[name="color-scheme"]').content = saved;
+      }
+    } catch {}
+  </script>
+  <title>PixelMaster Studio — 原生 RAW 暗房与全本地 AI 人像精修</title>
+  <meta
+    name="description"
+    content="PixelMaster Studio 是基于 Rust、wgpu 与 ONNX Runtime 构建的开源桌面工作台。RAW 解码、色彩分级、语义蒙版与部位级人像精修全部在本地离线运行。"
+  />
+  <meta property="og:title" content="PixelMaster Studio — Native RAW Darkroom & Local Portrait Studio" />
+  <meta
+    property="og:description"
+    content="Open-source local-first RAW color darkroom and AI portrait retouching workbench built with Rust, egui, wgpu, and ONNX Runtime. 100% offline, GPL-3.0."
+  />
+  <meta property="og:image" content="assets/screenshot-retouch.jpg" />
+  <meta property="og:type" content="website" />
+  <link rel="icon" type="image/svg+xml" href="favicon.svg" />
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link
+    href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600&family=JetBrains+Mono:wght@400;500&display=swap"
+    rel="stylesheet"
+  />
+  <link rel="stylesheet" href="styles.css" />
+</head>
+<body>
+  <a class="skip-link" href="#main-content" data-i18n="skipToMain">跳至正文</a>
+
+  <header class="site-header">
+    <div class="container header-inner">
+      <a href="#top" class="brand" aria-label="PixelMaster Studio Home">
+        <img src="favicon.svg" alt="" width="28" height="28" />
+        <span class="brand-name">PixelMaster</span>
+        <span class="brand-version" id="nav-version-tag">NATIVE</span>
+      </a>
+
+      <nav class="site-nav" aria-label="Primary">
+        <ul role="list">
+          <li><a href="#comparison" data-i18n="navComparison">对比</a></li>
+          <li><a href="#workspace" data-i18n="navWorkspace">工作台</a></li>
+          <li><a href="#capabilities" data-i18n="navCapabilities">能力</a></li>
+          <li><a href="#architecture" data-i18n="navArchitecture">架构</a></li>
+          <li><a href="#download" data-i18n="navDownload">下载</a></li>
+        </ul>
+      </nav>
+
+      <div class="header-controls">
+        <button type="button" class="ctrl-btn" id="lang-toggle" aria-label="Switch language">
+          EN
+        </button>
+
+        <button type="button" class="ctrl-btn icon-only" id="theme-toggle">
+          <span class="theme-opt theme-opt-to-light">
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <circle cx="12" cy="12" r="4"></circle>
+              <path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"></path>
+            </svg>
+            <span class="visually-hidden" data-i18n="themeToLight">切换至浅色纸感主题</span>
+          </span>
+          <span class="theme-opt theme-opt-to-dark">
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9Z"></path>
+            </svg>
+            <span class="visually-hidden" data-i18n="themeToDark">切换至暗房深色主题</span>
+          </span>
+        </button>
+
+        <a
+          class="ctrl-btn icon-only"
+          href="https://github.com/chocotan/pixelmaster"
+          target="_blank"
+          rel="noopener noreferrer"
+          aria-label="GitHub Repository"
+        >
+          <svg width="15" height="15" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+            <path d="M12 .5C5.65.5.5 5.65.5 12c0 5.08 3.29 9.39 7.86 10.91.58.11.79-.25.79-.56 0-.28-.01-1.02-.02-2-3.2.7-3.88-1.54-3.88-1.54-.52-1.33-1.28-1.69-1.28-1.69-1.05-.72.08-.7.08-.7 1.16.08 1.77 1.19 1.77 1.19 1.03 1.77 2.71 1.26 3.37.96.1-.75.4-1.26.73-1.55-2.55-.29-5.24-1.28-5.24-5.69 0-1.26.45-2.29 1.19-3.09-.12-.29-.52-1.46.11-3.05 0 0 .97-.31 3.18 1.18a11.1 11.1 0 0 1 5.8 0c2.21-1.49 3.18-1.18 3.18-1.18.63 1.59.23 2.76.11 3.05.74.8 1.19 1.83 1.19 3.09 0 4.42-2.7 5.39-5.27 5.68.42.36.79 1.07.79 2.16 0 1.56-.01 2.82-.01 3.2 0 .31.21.68.8.56A11.51 11.51 0 0 0 23.5 12C23.5 5.65 18.35.5 12 .5Z"/>
+          </svg>
+        </a>
+
+        <a href="#download" class="header-cta" data-i18n="navDownloadBtn">获取应用</a>
+      </div>
+    </div>
+  </header>
+
+  <main id="main-content">
+    <div id="top"></div>
+
+    <!-- 00 · Photography-First Hero -->
+    <section class="hero" id="comparison">
+      <div class="container hero-layout">
+        <div class="hero-editorial">
+          <p class="eyebrow">
+            <span class="reg-mark" aria-hidden="true"></span>
+            <span data-i18n="heroEyebrow">GPL-3.0 开源 · 全本地离线暗房</span>
+          </p>
+
+          <h1 class="hero-title" tabindex="-1" data-i18n="heroTitle">
+            原生 RAW 暗房，全本地人像精修。
+          </h1>
+
+          <p class="hero-lead" data-i18n="heroLead">
+            基于 Rust、wgpu 与 ONNX Runtime 构建的开源桌面工作台。RAW 场景线性解码、色彩分级、语义蒙版与部位级人像精修全部在本地完成，原片永不离开你的磁盘。
+          </p>
+
+          <div class="hero-actions">
+            <a href="#download" class="btn btn-solid">
+              <span data-i18n="heroPrimaryCta">获取桌面端</span>
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M12 5v14"></path>
+                <polyline points="19 12 12 19 5 12"></polyline>
+              </svg>
+            </a>
+            <a
+              href="https://github.com/chocotan/pixelmaster"
+              target="_blank"
+              rel="noopener noreferrer"
+              class="btn btn-hairline"
+            >
+              <span data-i18n="heroGithubCta">GitHub 源码</span>
+            </a>
+            <a
+              href="https://huggingface.co/chocotan2026/pixelmaster"
+              target="_blank"
+              rel="noopener noreferrer"
+              class="text-link"
+            >
+              <span data-i18n="heroHfCta">Hugging Face 模型</span>
+              <span aria-hidden="true">↗</span>
+            </a>
+          </div>
+
+          <dl class="spec-ledger">
+            <div class="spec-cell">
+              <dt data-i18n="spec1Key">引擎</dt>
+              <dd data-i18n="spec1Val">Rust · wgpu</dd>
+            </div>
+            <div class="spec-cell">
+              <dt data-i18n="spec2Key">解码</dt>
+              <dd data-i18n="spec2Val">LibRaw · DCP</dd>
+            </div>
+            <div class="spec-cell">
+              <dt data-i18n="spec3Key">推理</dt>
+              <dd data-i18n="spec3Val">ONNX 本地</dd>
+            </div>
+            <div class="spec-cell">
+              <dt data-i18n="spec4Key">隐私</dt>
+              <dd data-i18n="spec4Val">100% 离线</dd>
+            </div>
+          </dl>
+        </div>
+
+        <figure class="exhibition-plate">
+          <div class="plate-bar">
+            <span class="mono-label" data-i18n="plateLabel">PLATE 01 · LOCAL OUTPUT</span>
+            <span class="mono-value" id="compare-readout">SPLIT 50%</span>
+          </div>
+
+          <div
+            class="compare-stage"
+            id="compare-stage"
+            role="slider"
+            tabindex="0"
+            aria-label="AI 人像精修前后对比滑块"
+            aria-valuemin="0"
+            aria-valuemax="100"
+            aria-valuenow="50"
+            aria-valuetext="50%"
+            style="--split: 50%;"
+          >
+            <img
+              class="compare-img"
+              src="assets/demo-before.jpg"
+              alt="精修前的原始人像照片"
+              width="640"
+              height="800"
+              fetchpriority="high"
+              decoding="async"
+            />
+            <div class="compare-after-wrap">
+              <img
+                class="compare-img"
+                src="assets/demo-after.jpg"
+                alt="经过 PixelMaster Studio 本地 AI 精修后的人像照片"
+                width="640"
+                height="800"
+                fetchpriority="high"
+                decoding="async"
+              />
+            </div>
+
+            <span class="plate-tag plate-tag-before" data-i18n="compareBefore">BEFORE</span>
+            <span class="plate-tag plate-tag-after" data-i18n="compareAfter">AFTER</span>
+            <div class="compare-rule" aria-hidden="true"></div>
+            <div class="compare-grip" aria-hidden="true">
+              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+                <polyline points="9 18 3 12 9 6"></polyline>
+                <polyline points="15 6 21 12 15 18"></polyline>
+              </svg>
+            </div>
+          </div>
+
+          <figcaption class="plate-footer">
+            <span class="plate-caption" data-i18n="compareCaption">
+              本机输出：祛斑 · 质感磨皮 · 祛法令纹 · 美牙 · 柔顺发丝
+            </span>
+            <div class="split-controls" role="group" aria-label="对比比例预设">
+              <button type="button" class="split-btn" data-split="96" aria-pressed="false" data-i18n="presetBefore">原图</button>
+              <button type="button" class="split-btn" data-split="50" aria-pressed="true" data-i18n="presetSplit">50%</button>
+              <button type="button" class="split-btn" data-split="4" aria-pressed="false" data-i18n="presetAfter">精修</button>
+            </div>
+          </figcaption>
+        </figure>
+      </div>
+    </section>
+
+    <!-- 01 · Darkroom Workspace Exhibition -->
+    <section class="section" id="workspace">
+      <div class="container">
+        <div class="section-head split-head">
+          <div>
+            <p class="section-index">01 / WORKSPACE</p>
+            <h2 data-i18n="workspaceTitle">面向商业人像与 RAW 调色的暗室界面</h2>
+          </div>
+          <div class="section-aside">
+            <p data-i18n="workspaceDesc">
+              原生 egui + wgpu 桌面界面，支持明暗双主题、胶片选片、参数同步与实时 GPU 预览。所见即所得，无需云端队列。
+            </p>
+            <div class="underline-tabs" role="tablist" aria-label="工作台界面预览">
+              <button
+                type="button"
+                class="u-tab"
+                id="tab-retouch"
+                role="tab"
+                aria-selected="true"
+                data-shot="retouch"
+                data-i18n="tabRetouch"
+              >
+                人像精修工作台
+              </button>
+              <button
+                type="button"
+                class="u-tab"
+                id="tab-mask"
+                role="tab"
+                aria-selected="false"
+                data-shot="mask"
+                data-i18n="tabMask"
+              >
+                语义蒙版与局部调色
+              </button>
+            </div>
+          </div>
+        </div>
+
+        <figure class="studio-plate">
+          <div class="plate-bar">
+            <span class="mono-label plate-bar-primary" id="studio-frame-title">PM-DESKTOP · PORTRAIT RETOUCH · cand_02.png</span>
+            <span class="mono-value plate-bar-secondary">VULKAN · METAL · DX12</span>
+          </div>
+
+          <div class="studio-stage">
+            <div role="tabpanel" id="panel-retouch" aria-labelledby="tab-retouch">
+              <img
+                src="assets/screenshot-retouch.jpg"
+                alt="PixelMaster Studio 原生人像精修工作台界面截图"
+                width="1440"
+                height="880"
+                loading="lazy"
+                decoding="async"
+              />
+            </div>
+            <div role="tabpanel" id="panel-mask" aria-labelledby="tab-mask" hidden>
+              <img
+                src="assets/screenshot-mask.jpg"
+                alt="PixelMaster Studio 人物语义蒙版与局部调色界面截图"
+                width="1440"
+                height="880"
+                loading="lazy"
+                decoding="async"
+              />
+            </div>
+          </div>
+
+          <figcaption class="plate-footer">
+            <span class="plate-caption" id="studio-caption" data-i18n="captionRetouch">
+              自动人脸与姿态分析配合部位级 0–100 无级滑杆，在去除瑕疵的同时保留真实皮肤肌理。
+            </span>
+            <span class="mono-label">LOCAL GPU PIPELINE</span>
+          </figcaption>
+        </figure>
+      </div>
+    </section>
+
+    <!-- 02 · Capabilities Specification Matrix -->
+    <section class="section" id="capabilities">
+      <div class="container">
+        <div class="section-head">
+          <p class="section-index">02 / CAPABILITIES</p>
+          <h2 data-i18n="capTitle">四项核心能力，全链路本地闭环</h2>
+          <p data-i18n="capDesc">
+            从相机 RAW 解码到商业级人像精修与多图交付，所有计算都在本机硬件内完成。
+          </p>
+        </div>
+
+        <div class="spec-matrix">
+          <article class="matrix-cell">
+            <span class="cell-index">01</span>
+            <h3 data-i18n="c1Title">RAW 解码与色彩科学</h3>
+            <p data-i18n="c1Desc">
+              基于 LibRaw 完成主流相机 RAW 场景线性解码，支持自定义 .dcp 相机配置文件、RawNIND Bayer 降噪、点曲线与区域曲线、8 色 HSL、三轮色彩分级、Lensfun 镜头矫正及 HDR EXR / TIFF 导出。
+            </p>
+            <p class="cell-specs" data-i18n="c1Specs">LibRaw · DCP · RawNIND · 8-Band HSL · Lensfun · EXR</p>
+          </article>
+
+          <article class="matrix-cell">
+            <span class="cell-index">02</span>
+            <h3 data-i18n="c2Title">部位级本地 AI 人像精修</h3>
+            <p data-i18n="c2Desc">
+              按肤质磨皮、面部与身体瑕疵、多区域皱纹淡化、眼唇美牙、智能美发与服装除皱精细分区；所有参数支持 0–100 无级调节与双击归零，克制保留自然皮肤质感。
+            </p>
+            <p class="cell-specs" data-i18n="c2Specs">Blemish · Skin · Wrinkles · Teeth · Hair · Cloth</p>
+          </article>
+
+          <article class="matrix-cell">
+            <span class="cell-index">03</span>
+            <h3 data-i18n="c3Title">语义蒙版与智能消除</h3>
+            <p data-i18n="c3Desc">
+              29 类人体与 22 类人脸自动语义分割，支持多人槽位独立选择，并可叠加画笔、线性/径向渐变及明度与颜色范围；内置泊松无缝修复、仿制图章、SAM 2 选物消除与深度辅助一键去路人。
+            </p>
+            <p class="cell-specs" data-i18n="c3Specs">29-Class Body · 22-Class Face · Poisson · SAM 2 · LaMa</p>
+          </article>
+
+          <article class="matrix-cell">
+            <span class="cell-index">04</span>
+            <h3 data-i18n="c4Title">GPU 液化、塑形与多图工程</h3>
+            <p data-i18n="c4Desc">
+              原生 wgpu 实时液化网格配合人脸与背景一键冻结保护，内置面部五官微调与全身比例塑形；原生 .pmn 多图工程支持评星选片、跨照片参数同步与非阻塞批量导出。
+            </p>
+            <p class="cell-specs" data-i18n="c4Specs">wgpu Liquify · Face &amp; Body Sculpt · .pmn · Batch Sync</p>
+          </article>
+        </div>
+      </div>
+    </section>
+
+    <!-- 03 · Open-Source Architecture & Transparency -->
+    <section class="section" id="architecture">
+      <div class="container">
+        <div class="section-head split-head">
+          <div>
+            <p class="section-index">03 / ARCHITECTURE</p>
+            <h2 data-i18n="archTitle">无头 Rust 工作区与透明开源边界</h2>
+          </div>
+          <div class="section-aside">
+            <p data-i18n="archDesc">
+              8 个职责清晰的 Rust crate 将解码、GPU 着色、本地 AI 推理与无头会话从界面彻底解耦。代码完全开源，模型权重独立托管，零云端调用。
+            </p>
+          </div>
+        </div>
+
+        <ol class="pipeline-strip" role="list">
+          <li class="pipeline-step">
+            <span class="mono-label">01 · INPUT</span>
+            <h3 data-i18n="p1Title">解码与工程</h3>
+            <p data-i18n="p1Desc">pm-domain · pm-engine · pm-cache — LibRaw 解码、DCP 色彩、.pmn 多图工程与持久化缓存</p>
+          </li>
+          <li class="pipeline-step">
+            <span class="mono-label">02 · GPU</span>
+            <h3 data-i18n="p2Title">WGSL 渲染引擎</h3>
+            <p data-i18n="p2Desc">pm-render-contract · pm-gpu-engine — 单源着色器契约、实时视口直出与有界分块全分辨率导出</p>
+          </li>
+          <li class="pipeline-step">
+            <span class="mono-label">03 · INFERENCE</span>
+            <h3 data-i18n="p3Title">本地 AI 执行层</h3>
+            <p data-i18n="p3Desc">pm-ai — ONNX Runtime（CUDA / CoreML / DirectML / CPU）、语义分析缓存与形变网格计算</p>
+          </li>
+          <li class="pipeline-step">
+            <span class="mono-label">04 · SURFACE</span>
+            <h3 data-i18n="p4Title">无头 SDK 与桌面</h3>
+            <p data-i18n="p4Desc">pm-sdk · pm-desktop — 无 GUI 依赖的会话编排层，与基于 egui / winit 的原生桌面工作台</p>
+          </li>
+        </ol>
+
+        <div class="code-frame">
+          <div class="code-bar">
+            <div class="underline-tabs code-tablist" role="tablist" aria-label="代码示例">
+              <button
+                type="button"
+                class="u-tab"
+                id="code-tab-build"
+                role="tab"
+                aria-selected="true"
+                data-code="build"
+                data-i18n="codeTabBuild"
+              >
+                构建与运行
+              </button>
+              <button
+                type="button"
+                class="u-tab"
+                id="code-tab-rust"
+                role="tab"
+                aria-selected="false"
+                data-code="rust"
+              >
+                Rust (pm-sdk)
+              </button>
+            </div>
+            <button type="button" class="ctrl-btn copy-trigger" id="copy-code-btn">
+              <span data-i18n="copyBtn">复制</span>
+            </button>
+          </div>
+          <div role="tabpanel" id="code-panel-build" aria-labelledby="code-tab-build">
+            <pre class="code-pre" role="region" aria-labelledby="code-tab-build" tabindex="0"><code id="code-block-build"></code></pre>
+          </div>
+          <div role="tabpanel" id="code-panel-rust" aria-labelledby="code-tab-rust" hidden>
+            <pre class="code-pre" role="region" aria-labelledby="code-tab-rust" tabindex="0"><code id="code-block-rust"></code></pre>
+          </div>
+        </div>
+
+        <div class="boundary-strip">
+          <div class="boundary-item">
+            <h3 data-i18n="b1Title">GPL-3.0 开源协议</h3>
+            <p data-i18n="b1Desc">工作区源码遵循 GNU GPL-3.0，完整披露算法、图标与 Lensfun 校准数据库许可。</p>
+          </div>
+          <div class="boundary-item">
+            <h3 data-i18n="b2Title">独立模型与数据边界</h3>
+            <p data-i18n="b2Desc">源码仓库不包含图像素材或权重文件；本地模型通过 Hugging Face 单独分发，第三方预训练模型遵循各自上游条款。</p>
+          </div>
+          <div class="boundary-item">
+            <h3 data-i18n="b3Title">离线运行，零遥测</h3>
+            <p data-i18n="b3Desc">无需登录账号、无需订阅队列、不上传照片或元数据。支持硬件加速与纯 CPU 离线回退。</p>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- 04 · Downloads -->
+    <section class="section" id="download">
+      <div class="container">
+        <div class="section-head split-head">
+          <div>
+            <p class="section-index">04 / DOWNLOAD</p>
+            <h2 data-i18n="dlTitle">获取原生桌面端</h2>
+          </div>
+          <div class="section-aside">
+            <p data-i18n="dlDesc">
+              GitHub Releases 提供跨平台发布包（默认内置 ONNX Runtime 与已审核本地模型）及 SHA256 校验清单。Linux x64 已完成实机验收，macOS 与 Windows 通过 Actions 自动构建打包。
+            </p>
+          </div>
+        </div>
+
+        <div class="platform-grid">
+          <article class="platform-card" id="card-linux">
+            <div class="platform-top">
+              <span class="mono-label">LINUX · X64</span>
+              <span class="detected-tag" hidden data-i18n="detectedTag">当前系统</span>
+            </div>
+            <h3>Linux (x64)</h3>
+            <p class="platform-meta" data-i18n="linuxMeta">Vulkan 渲染 · CUDA / CPU 推理 · 实机完整验证</p>
+            <p class="platform-note" data-i18n="linuxNote">需要 Vulkan 驱动、X11 / Wayland 图形会话与系统 CJK 字体。</p>
+            <div class="platform-foot">
+              <a
+                class="btn btn-hairline platform-btn"
+                data-asset="linux"
+                href="https://github.com/chocotan/pixelmaster/releases"
+                target="_blank"
+                rel="noopener noreferrer"
+              >
+                <span data-i18n="dlLinuxBtn">下载 Linux (.tar.gz)</span>
+              </a>
+            </div>
+          </article>
+
+          <article class="platform-card" id="card-mac">
+            <div class="platform-top">
+              <span class="mono-label">MACOS · ARM64</span>
+              <span class="detected-tag" hidden data-i18n="detectedTag">当前系统</span>
+            </div>
+            <h3>macOS (Apple Silicon)</h3>
+            <p class="platform-meta" data-i18n="macMeta">Metal 渲染 · CoreML / CPU 推理 · Actions 自动构建</p>
+            <p class="platform-note" data-i18n="macNote">面向 Apple Silicon 的原生归档包，解压后直接运行 pm-desktop。</p>
+            <div class="platform-foot">
+              <a
+                class="btn btn-hairline platform-btn"
+                data-asset="macos"
+                href="https://github.com/chocotan/pixelmaster/releases"
+                target="_blank"
+                rel="noopener noreferrer"
+              >
+                <span data-i18n="dlMacBtn">下载 macOS (.tar.gz)</span>
+              </a>
+            </div>
+          </article>
+
+          <article class="platform-card" id="card-win">
+            <div class="platform-top">
+              <span class="mono-label">WINDOWS · X64</span>
+              <span class="detected-tag" hidden data-i18n="detectedTag">当前系统</span>
+            </div>
+            <h3>Windows (x64)</h3>
+            <p class="platform-meta" data-i18n="winMeta">DirectX 12 / Vulkan · CUDA / CPU 推理 · Actions 自动构建</p>
+            <p class="platform-note" data-i18n="winNote">绿色便携压缩包，解压后运行 pm-desktop.exe，加速不可用时自动回退 CPU。</p>
+            <div class="platform-foot">
+              <a
+                class="btn btn-hairline platform-btn"
+                data-asset="windows"
+                href="https://github.com/chocotan/pixelmaster/releases"
+                target="_blank"
+                rel="noopener noreferrer"
+              >
+                <span data-i18n="dlWinBtn">下载 Windows (.zip)</span>
+              </a>
+            </div>
+          </article>
+        </div>
+
+        <div class="source-bar">
+          <div class="source-bar-left">
+            <span class="mono-label" data-i18n="sourceBuildLabel">FROM SOURCE</span>
+            <code class="source-cmd">cargo run --release --locked</code>
+            <button type="button" class="ctrl-btn copy-trigger" id="copy-build-btn">
+              <span data-i18n="copyBtn">复制</span>
+            </button>
+          </div>
+          <a
+            href="https://github.com/chocotan/pixelmaster/releases"
+            target="_blank"
+            rel="noopener noreferrer"
+            class="text-link"
+          >
+            <span data-i18n="allReleases">全部版本与 SHA256 校验</span>
+            <span aria-hidden="true">↗</span>
+          </a>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <footer class="site-footer">
+    <div class="container footer-inner">
+      <div class="footer-brand">
+        <div class="brand">
+          <img src="favicon.svg" alt="" width="24" height="24" />
+          <span class="brand-name">PixelMaster Studio</span>
+        </div>
+        <p data-i18n="footerDesc">
+          开源原生 RAW 暗房与本地 AI 人像精修工作台 · 源代码遵循 GNU GPL-3.0 协议。
+        </p>
+      </div>
+
+      <nav class="footer-nav" aria-label="Footer">
+        <ul role="list">
+          <li><a href="https://github.com/chocotan/pixelmaster" target="_blank" rel="noopener noreferrer" data-i18n="footerRepo">GitHub</a></li>
+          <li><a href="https://github.com/chocotan/pixelmaster/releases" target="_blank" rel="noopener noreferrer" data-i18n="footerReleases">Releases</a></li>
+          <li><a href="https://huggingface.co/chocotan2026/pixelmaster" target="_blank" rel="noopener noreferrer" data-i18n="footerHf">Hugging Face</a></li>
+          <li><a href="https://github.com/chocotan/pixelmaster/blob/main/docs/README.md" target="_blank" rel="noopener noreferrer" data-i18n="footerDocs">技术文档</a></li>
+          <li><a href="https://github.com/chocotan/pixelmaster/blob/main/ml/README.md" target="_blank" rel="noopener noreferrer" data-i18n="footerTrain">模型训练</a></li>
+          <li><a href="https://github.com/chocotan/pixelmaster/blob/main/LICENSE" target="_blank" rel="noopener noreferrer" data-i18n="footerLicense">GPL-3.0</a></li>
+        </ul>
+      </nav>
+    </div>
+  </footer>
+
+  <div class="visually-hidden" id="live-status" aria-live="polite"></div>
+
+  <script defer src="data.js"></script>
+  <script defer src="app.js"></script>
+</body>
+</html>

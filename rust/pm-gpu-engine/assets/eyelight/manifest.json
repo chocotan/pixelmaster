@@ -1,0 +1,672 @@
+{
+  "contact_sheet": {
+    "blend": "straight NORMAL in display sRGB",
+    "bytes": 313337,
+    "dimensions": [
+      1008,
+      1416
+    ],
+    "file": "contact_sheet.png",
+    "rng": "PCG64",
+    "seed_key": "eyelight/iris/v1",
+    "seed_sha256": "d5ef7599b52ac702249013dc333f70ea35b89c2f006de795e9437caf3c2155d6",
+    "sha256": "7255645359e383593ee1e1f2acdfc2dfc47749ffb21b97ade611148e4ead87f3"
+  },
+  "dependencies": {
+    "numpy": "2.5.3",
+    "pillow": "12.3.0"
+  },
+  "design": {
+    "axes": "right, down; degrees clockwise",
+    "center": [
+      150,
+      150
+    ],
+    "iris_radius": 110,
+    "size": 300
+  },
+  "format": "RGBA8 straight sRGB; linear premultiplied source-over and box integration",
+  "generator_sha256": "30590e98184300467e7efa3a969ee8dee733ddfbb35003ffe5c3a57ed7fdd93a",
+  "generator_version": "1.0.0",
+  "metrics": "alpha_coverage: fraction A8>0; centroid: A8-weighted pixel centers in design units; centroid_px: raster units",
+  "presets": [
+    {
+      "alpha_coverage": 0.0483551025390625,
+      "alpha_max": 244,
+      "bytes": 22910,
+      "caption": "Round soft light",
+      "category": "general",
+      "centroid": [
+        114.00033118190767,
+        107.00018718235576
+      ],
+      "centroid_px": [
+        389.12113043424483,
+        365.227305582441
+      ],
+      "dimensions": [
+        1024,
+        1024
+      ],
+      "file": "01_general_01.png",
+      "id": "01",
+      "layers": [
+        {
+          "color": "#C4DFFF",
+          "feather": 16,
+          "peak_alpha": 0.28,
+          "r": 30,
+          "shape": "circle",
+          "x": 114,
+          "y": 107
+        },
+        {
+          "color": "#FFF5E5",
+          "feather": 3,
+          "peak_alpha": 0.94,
+          "r": 21,
+          "shape": "circle",
+          "x": 114,
+          "y": 107
+        }
+      ],
+      "name": "general_01",
+      "sha256": "24cf782f706ef779b035f48c46816386246ea1a5643af9ee7b9c2d44e792d344",
+      "style": "圆形柔光"
+    },
+    {
+      "alpha_coverage": 0.015137672424316406,
+      "alpha_max": 245,
+      "bytes": 14641,
+      "caption": "Scattered lights",
+      "category": "general",
+      "centroid": [
+        113.056569523711,
+        104.16407201681446
+      ],
+      "centroid_px": [
+        385.8997573076002,
+        355.5466991507267
+      ],
+      "dimensions": [
+        1024,
+        1024
+      ],
+      "file": "02_general_02.png",
+      "id": "02",
+      "layers": [
+        {
+          "color": "#D1EAFF",
+          "feather": 2,
+          "peak_alpha": 0.72,
+          "r": 8,
+          "shape": "circle",
+          "x": 91,
+          "y": 119
+        },
+        {
+          "color": "#FFF3D9",
+          "feather": 3,
+          "peak_alpha": 0.96,
+          "r": 12,
+          "shape": "circle",
+          "x": 106,
+          "y": 98
+        },
+        {
+          "color": "#BAD7FF",
+          "feather": 2,
+          "peak_alpha": 0.68,
+          "r": 6,
+          "shape": "circle",
+          "x": 126,
+          "y": 91
+        },
+        {
+          "color": "#FFF9EB",
+          "feather": 2,
+          "peak_alpha": 0.82,
+          "r": 9,
+          "shape": "circle",
+          "x": 133,
+          "y": 112
+        },
+        {
+          "color": "#C6E9FF",
+          "feather": 1.5,
+          "peak_alpha": 0.58,
+          "r": 4,
+          "shape": "circle",
+          "x": 151,
+          "y": 101
+        }
+      ],
+      "name": "general_02",
+      "sha256": "5a2680af997958d12e5c7a6628fd9e9c2f71b317dafb11826e7701da31793c17",
+      "style": "碎光源"
+    },
+    {
+      "alpha_coverage": 0.02479076385498047,
+      "alpha_max": 242,
+      "bytes": 12671,
+      "caption": "Ellipse + reflection",
+      "category": "general",
+      "centroid": [
+        122.63877890488078,
+        113.68574361883373
+      ],
+      "centroid_px": [
+        418.6070319953264,
+        388.04733821895246
+      ],
+      "dimensions": [
+        1024,
+        1024
+      ],
+      "file": "03_general_03.png",
+      "id": "03",
+      "layers": [
+        {
+          "angle": -24,
+          "color": "#FFEBC9",
+          "feather": 3,
+          "peak_alpha": 0.95,
+          "rx": 30,
+          "ry": 15,
+          "shape": "ellipse",
+          "x": 116,
+          "y": 104
+        },
+        {
+          "angle": -18,
+          "color": "#B4D9FF",
+          "feather": 5,
+          "peak_alpha": 0.43,
+          "rx": 20,
+          "ry": 6,
+          "shape": "ellipse",
+          "x": 177,
+          "y": 193
+        }
+      ],
+      "name": "general_03",
+      "sha256": "c769d8571d2ff688af08e2d41f7f5a6c4c464a9a0b1a752f1a67f80fcc290867",
+      "style": "椭圆加反光"
+    },
+    {
+      "alpha_coverage": 0.0258941650390625,
+      "alpha_max": 207,
+      "bytes": 11628,
+      "caption": "Split window + reflection",
+      "category": "general",
+      "centroid": [
+        123.24779786163494,
+        115.26933727879586
+      ],
+      "centroid_px": [
+        420.68581670104726,
+        393.45267124495655
+      ],
+      "dimensions": [
+        1024,
+        1024
+      ],
+      "file": "04_general_04.png",
+      "id": "04",
+      "layers": [
+        {
+          "color": "#D4ECFF",
+          "feather": 4,
+          "mullion_width": 4,
+          "mullion_x": 112,
+          "peak_alpha": 0.81,
+          "points": [
+            [
+              82,
+              106
+            ],
+            [
+              136,
+              82
+            ],
+            [
+              145,
+              111
+            ],
+            [
+              92,
+              129
+            ]
+          ],
+          "shape": "window"
+        },
+        {
+          "color": "#FFE3C2",
+          "feather": 3,
+          "peak_alpha": 0.54,
+          "r": 10,
+          "shape": "circle",
+          "x": 183,
+          "y": 177
+        }
+      ],
+      "name": "general_04",
+      "sha256": "07088760dd7048517cd72b6f702e49ad06bebac9890cd3d85c64819313f1ba04",
+      "style": "自然窗光加圆反光"
+    },
+    {
+      "alpha_coverage": 0.0283966064453125,
+      "alpha_max": 237,
+      "bytes": 11454,
+      "caption": "Twin square softboxes",
+      "category": "general",
+      "centroid": [
+        135.2743896764862,
+        119.36540122667344
+      ],
+      "centroid_px": [
+        461.7365834290729,
+        407.433902853712
+      ],
+      "dimensions": [
+        1024,
+        1024
+      ],
+      "file": "05_general_05.png",
+      "id": "05",
+      "layers": [
+        {
+          "angle": -9,
+          "color": "#FFF2DC",
+          "feather": 3,
+          "h": 36,
+          "peak_alpha": 0.93,
+          "r": 4,
+          "shape": "box",
+          "w": 36,
+          "x": 98,
+          "y": 119
+        },
+        {
+          "angle": 9,
+          "color": "#CFE5FF",
+          "feather": 3,
+          "h": 30,
+          "peak_alpha": 0.77,
+          "r": 3,
+          "shape": "box",
+          "w": 30,
+          "x": 200,
+          "y": 120
+        }
+      ],
+      "name": "general_05",
+      "sha256": "a2855f8b6dc4d9c0f38b3f3b05a5e0754deaba9fcf61446ae30cd9364df6f9f9",
+      "style": "左右方形柔光箱"
+    },
+    {
+      "alpha_coverage": 0.043417930603027344,
+      "alpha_max": 246,
+      "bytes": 18037,
+      "caption": "Blue + red lights",
+      "category": "general",
+      "centroid": [
+        143.6930005557842,
+        113.00014391297837
+      ],
+      "centroid_px": [
+        490.4721085637434,
+        385.70715788963287
+      ],
+      "dimensions": [
+        1024,
+        1024
+      ],
+      "file": "06_general_06.png",
+      "id": "06",
+      "layers": [
+        {
+          "color": "#4CA9FF",
+          "feather": 9,
+          "peak_alpha": 0.16,
+          "r": 22,
+          "shape": "circle",
+          "x": 101,
+          "y": 113
+        },
+        {
+          "color": "#FF6253",
+          "feather": 9,
+          "peak_alpha": 0.16,
+          "r": 20,
+          "shape": "circle",
+          "x": 199,
+          "y": 113
+        },
+        {
+          "color": "#4CA9FF",
+          "feather": 2,
+          "peak_alpha": 0.96,
+          "r": 16,
+          "shape": "circle",
+          "x": 101,
+          "y": 113
+        },
+        {
+          "color": "#FF6253",
+          "feather": 2,
+          "peak_alpha": 0.94,
+          "r": 14,
+          "shape": "circle",
+          "x": 199,
+          "y": 113
+        }
+      ],
+      "name": "general_06",
+      "sha256": "857f812ce008705e3a72046e1a02f9046e4e2fce19a856bc30d151ac949a7845",
+      "style": "蓝红反光点"
+    },
+    {
+      "alpha_coverage": 0.026604652404785156,
+      "alpha_max": 240,
+      "bytes": 14432,
+      "caption": "Two spots + reflection",
+      "category": "studio",
+      "centroid": [
+        144.09318021719724,
+        134.53124115773417
+      ],
+      "centroid_px": [
+        491.83805514136657,
+        459.1999698183993
+      ],
+      "dimensions": [
+        1024,
+        1024
+      ],
+      "file": "07_studio_01.png",
+      "id": "07",
+      "layers": [
+        {
+          "color": "#FFF5DA",
+          "feather": 2,
+          "peak_alpha": 0.94,
+          "r": 12,
+          "shape": "circle",
+          "x": 115,
+          "y": 100
+        },
+        {
+          "color": "#C3E5FF",
+          "feather": 2,
+          "peak_alpha": 0.87,
+          "r": 9,
+          "shape": "circle",
+          "x": 157,
+          "y": 94
+        },
+        {
+          "color": "#FFE2BF",
+          "feather": 7,
+          "peak_alpha": 0.35,
+          "r": 19,
+          "shape": "circle",
+          "x": 168,
+          "y": 194
+        }
+      ],
+      "name": "studio_01",
+      "sha256": "362159ad391fd45cd730ce63928ecdd2cc6088c184ef3ebe65a9ac2fe8cb1a13",
+      "style": "两点加圆反光"
+    },
+    {
+      "alpha_coverage": 0.040523529052734375,
+      "alpha_max": 219,
+      "bytes": 29448,
+      "caption": "Parabolic reflector",
+      "category": "studio",
+      "centroid": [
+        150.0,
+        189.57274103930445
+      ],
+      "centroid_px": [
+        512.0,
+        647.0749560808258
+      ],
+      "dimensions": [
+        1024,
+        1024
+      ],
+      "file": "08_studio_02.png",
+      "id": "08",
+      "layers": [
+        {
+          "color": "#C3DBFF",
+          "feather": 8,
+          "k": 0.006,
+          "peak_alpha": 0.21,
+          "shape": "parabola",
+          "span": 64,
+          "stroke": 16,
+          "x": 150,
+          "y": 183
+        },
+        {
+          "color": "#FFE7C4",
+          "feather": 3,
+          "k": 0.006,
+          "peak_alpha": 0.82,
+          "shape": "parabola",
+          "span": 64,
+          "stroke": 8,
+          "x": 150,
+          "y": 178
+        }
+      ],
+      "name": "studio_02",
+      "sha256": "a863cb6a942b35177f469edcbd104dfaead8e25b86a6358cd96258a261e07c0d",
+      "style": "抛物线反射板"
+    },
+    {
+      "alpha_coverage": 0.03762626647949219,
+      "alpha_max": 243,
+      "bytes": 6525,
+      "caption": "Upper octagonal softbox",
+      "category": "studio",
+      "centroid": [
+        150.0,
+        99.00013236774934
+      ],
+      "centroid_px": [
+        512.0,
+        337.9204518152511
+      ],
+      "dimensions": [
+        1024,
+        1024
+      ],
+      "file": "09_studio_03.png",
+      "id": "09",
+      "layers": [
+        {
+          "angle": 22.5,
+          "color": "#D5E7FF",
+          "feather": 3,
+          "peak_alpha": 0.86,
+          "r": 33,
+          "shape": "octagon",
+          "x": 150,
+          "y": 99
+        },
+        {
+          "angle": 22.5,
+          "color": "#FFF1DE",
+          "feather": 5,
+          "peak_alpha": 0.65,
+          "r": 23,
+          "shape": "octagon",
+          "x": 150,
+          "y": 99
+        }
+      ],
+      "name": "studio_03",
+      "sha256": "d47f36aae961497f660258260909a4f1d557667d1a666754a8b9c31a417e3af5",
+      "style": "上八边形柔光箱"
+    },
+    {
+      "alpha_coverage": 0.042858123779296875,
+      "alpha_max": 247,
+      "bytes": 24026,
+      "caption": "Ring + round lights",
+      "category": "studio",
+      "centroid": [
+        148.5723954332705,
+        125.74671768134728
+      ],
+      "centroid_px": [
+        507.12710974556325,
+        429.2154630189987
+      ],
+      "dimensions": [
+        1024,
+        1024
+      ],
+      "file": "10_studio_04.png",
+      "id": "10",
+      "layers": [
+        {
+          "color": "#E4F6FF",
+          "feather": 2,
+          "peak_alpha": 0.97,
+          "r": 28,
+          "shape": "ring",
+          "stroke": 8,
+          "x": 148,
+          "y": 108
+        },
+        {
+          "color": "#C4E7FF",
+          "feather": 6,
+          "peak_alpha": 0.12,
+          "r": 17,
+          "shape": "circle",
+          "x": 148,
+          "y": 108
+        },
+        {
+          "color": "#FFDDB4",
+          "feather": 4,
+          "peak_alpha": 0.49,
+          "r": 15,
+          "shape": "circle",
+          "x": 151,
+          "y": 201
+        }
+      ],
+      "name": "studio_04",
+      "sha256": "9c7af1bfdf65f4d443ee1da97c350c5926acf33cf3e1dd6faa1b07fbbb8f88e8",
+      "style": "上下圆光与环形灯"
+    },
+    {
+      "alpha_coverage": 0.026163101196289062,
+      "alpha_max": 244,
+      "bytes": 11786,
+      "caption": "Strip window",
+      "category": "studio",
+      "centroid": [
+        136.0000096954568,
+        106.97485256893806
+      ],
+      "centroid_px": [
+        464.2133664271592,
+        365.14083010197527
+      ],
+      "dimensions": [
+        1024,
+        1024
+      ],
+      "file": "11_studio_05.png",
+      "id": "11",
+      "layers": [
+        {
+          "angle": -12,
+          "color": "#FFEBD1",
+          "feather": 3,
+          "h": 25,
+          "peak_alpha": 0.91,
+          "r": 3,
+          "shape": "box",
+          "w": 82,
+          "x": 136,
+          "y": 107
+        },
+        {
+          "angle": -12,
+          "color": "#CFECFF",
+          "feather": 2,
+          "h": 7,
+          "peak_alpha": 0.52,
+          "r": 2,
+          "shape": "box",
+          "w": 72,
+          "x": 136,
+          "y": 105
+        }
+      ],
+      "name": "studio_05",
+      "sha256": "b692c340f14eaeda0eb690eb56e684f0c30b97b45940e4c86586a797555b7ecc",
+      "style": "长方形条窗"
+    },
+    {
+      "alpha_coverage": 0.046233177185058594,
+      "alpha_max": 245,
+      "bytes": 15019,
+      "caption": "Twin octagonal lights",
+      "category": "studio",
+      "centroid": [
+        159.28342443988242,
+        124.00001855898596
+      ],
+      "centroid_px": [
+        543.687422088132,
+        423.25339668133876
+      ],
+      "dimensions": [
+        1024,
+        1024
+      ],
+      "file": "12_studio_06.png",
+      "id": "12",
+      "layers": [
+        {
+          "angle": 15,
+          "color": "#C0E3FF",
+          "feather": 3,
+          "peak_alpha": 0.86,
+          "r": 24,
+          "shape": "octagon",
+          "x": 96,
+          "y": 124
+        },
+        {
+          "angle": 30,
+          "color": "#FFE5C9",
+          "feather": 3,
+          "peak_alpha": 0.96,
+          "r": 27,
+          "shape": "octagon",
+          "x": 204,
+          "y": 124
+        }
+      ],
+      "name": "studio_06",
+      "sha256": "c8f478396ead7b0a9f8e29e91ea10a7006e670f5c1a24e351c429c1be9b3f9d8",
+      "style": "左右八角灯"
+    }
+  ],
+  "provenance": "Original procedural geometry and iris; no input textures. Local QA preview.",
+  "size": 1024,
+  "source": "docs/research/2026-12-19-plan-eyelight-presets-1to1.md §3",
+  "spec_sha256": "0012852f0182a789cf563c736450af198f18e4e19d1f2e3dda50b38575083e0b",
+  "supersample": 4
+}

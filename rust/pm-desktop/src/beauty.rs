@@ -1,0 +1,66 @@
+//! Portrait sections follow the Electron editor schema from top to bottom.
+mod availability;
+mod face_reshape;
+mod filter;
+mod panel;
+mod presets;
+mod schema;
+mod status;
+mod widgets;
+
+pub use availability::sanitize_active_face;
+pub use panel::Panel;
+use pm_engine::AdjustParams;
+use schema::{all_controls, Control};
+
+#[derive(Clone, Copy)]
+pub struct Effect {
+    pub key: &'static str,
+    pub label: &'static str,
+    pub fallback_gpu: bool,
+}
+
+fn all_dependencies(c: &'static Control) -> impl Iterator<Item = Effect> {
+    c.models
+        .iter()
+        .chain(c.neg_models.iter())
+        .map(move |key| Effect {
+            key,
+            label: c.label,
+            fallback_gpu: c.fallback_gpu,
+        })
+}
+
+fn active_dependencies<'a>(
+    c: &'static Control,
+    params: &'a AdjustParams,
+) -> impl Iterator<Item = Effect> + 'a {
+    let val = (c.value)(params);
+    let pos = if val > 0. { c.models } else { &[] };
+    let neg = if val < 0. { c.neg_models } else { &[] };
+    pos.iter().chain(neg.iter()).map(move |key| Effect {
+        key,
+        label: c.label,
+        fallback_gpu: c.fallback_gpu,
+    })
+}
+
+pub fn effects() -> impl Iterator<Item = Effect> {
+    all_controls().flat_map(all_dependencies)
+}
+
+pub fn active_models(params: &AdjustParams) -> impl Iterator<Item = Effect> + '_ {
+    all_controls().flat_map(move |c| active_dependencies(c, params))
+}
+
+/// True when at least one actually-effective portrait control (AI retouch, GPU S6 beauty,
+/// facial/body liquify, or semantic overlay) is active and requires portrait analysis.
+/// Ignores orphan sub-parameters (e.g. `makeup_protect`, `face_hl_high`, `eye_bright_white`)
+/// whose master control is zero so they never trigger unnecessary analysis or block export.
+pub fn requires_analysis(params: &AdjustParams) -> bool {
+    all_controls().any(|c| c.is_effectively_active(params))
+}
+
+pub fn is_active(params: &AdjustParams) -> bool {
+    requires_analysis(params)
+}

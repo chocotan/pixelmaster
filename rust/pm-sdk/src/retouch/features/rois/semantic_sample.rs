@@ -1,0 +1,336 @@
+use pm_ai::body_parser::FineSemantic;
+use pm_render_contract::math::bilinear_mix_f32;
+use pm_render_contract::semantics::{
+    LocalToneSemantic, HAIR_HALO_GATE_EXCLUSION, HAIR_PERSON_HALO_GATE_EXCLUSION,
+};
+pub(super) use pm_render_contract::semantics::FACE_PROTECTION as FACIAL_FEATURE_PROTECTION;
+
+use super::face_eye::eye_sclera_and_iris_core;
+use crate::retouch::dsp::{bilinear, smoothstep};
+use crate::retouch::features::{Context, MaskMode, Roi};
+
+const EYE_SCLERA_EXCLUSION: [LocalToneSemantic; 4] = [
+    LocalToneSemantic::FaceSkin,
+    LocalToneSemantic::Hair,
+    LocalToneSemantic::Brows,
+    LocalToneSemantic::Background,
+];
+
+const UPPER_EYELID_EXCLUSION: [LocalToneSemantic; 4] = [
+    LocalToneSemantic::Eyes,
+    LocalToneSemantic::EyeWhite,
+    LocalToneSemantic::Iris,
+    LocalToneSemantic::Brows,
+];
+
+impl Context {
+    pub(crate) fn is_makeup_protect_enabled(&self) -> bool {
+        self.makeup_protect && !self.makeup_proxy.is_empty()
+    }
+
+    pub(in crate::retouch::features) fn semantic_point(&self, x: f64, y: f64) -> SemanticPoint<'_> {
+        let a = &self.analysis;
+        let xy = self.output_to_warped_source(x, y);
+        let (w, h) = (a.proxy_width as usize, a.proxy_height as usize);
+        let mx = (xy[0] * w as f64 / a.source_width as f64 - 0.5).clamp(0.0, (w - 1) as f64);
+        let my = (xy[1] * h as f64 / a.source_height as f64 - 0.5).clamp(0.0, (h - 1) as f64);
+        let (ix, iy) = (mx.floor() as usize, my.floor() as usize);
+        SemanticPoint {
+            context: self,
+            indices: [
+                iy * w + ix,
+                iy * w + (ix + 1).min(w - 1),
+                (iy + 1).min(h - 1) * w + ix,
+                (iy + 1).min(h - 1) * w + (ix + 1).min(w - 1),
+            ],
+            tx: (mx - ix as f64) as f32,
+            ty: (my - iy as f64) as f32,
+        }
+    }
+
+    pub(in crate::retouch::features) fn face_occluders(&self, [l, t, r, b]: [usize; 4]) -> Vec<usize> {
+        let overlaps = |[x0, y0, x1, y1]: [usize; 4]| {
+            x0 < x1 && y0 < y1 && x0 < r && y0 < b && x1 > l && y1 > t
+        };
+        (0..self.slot_count()).filter(|&s| {
+            let [clothes, _, _, hair] = self.raw_bounds[s];
+            overlaps(hair) || overlaps(clothes) || self.analysis.fine_masks[s].as_ref()
+                .is_some_and(|m| overlaps(m.rect.map(|v| v as usize)))
+        }).collect()
+    }
+
+    pub(in crate::retouch::features) fn face_occlusion_pixel(
+        &self, slot: usize, candidates: &[usize], p: usize,
+    ) -> f32 {
+        use FineSemantic::{LeftHand, LeftLowArm, RightHand, RightLowArm};
+        let w = self.analysis.proxy_width as usize;
+        let (x, y) = ((p % w) as u32, (p / w) as u32);
+        let (mut own_arm, mut other) = (0u8, 0u8);
+        for &s in candidates {
+            let pixel = self.slot_pixel(p, s);
+            other = other.max(pixel[LocalToneSemantic::Hair as usize])
+                .max(pixel[LocalToneSemantic::Clothes as usize]);
+            if let Some(fine) = &self.analysis.fine_masks[s] {
+                let arm = [LeftHand, RightHand, LeftLowArm, RightLowArm].into_iter()
+                    .map(|part| fine.sample(x, y, part)).max().unwrap();
+                if s == slot { own_arm = arm; } else { other = other.max(arm); }
+            }
+        }
+        // Each part is already person-limited. Require stronger local evidence across owners.
+        smoothstep(0.50, 0.90, own_arm as f32 / 255.0)
+            .max(smoothstep(0.70, 0.95, other as f32 / 255.0))
+    }
+
+    // x/y are output pixel indices in the full canvas, including region origin.
+    pub(crate) fn mask(&self, x: f64, y: f64, slot: usize, semantic: usize) -> f32 {
+        self.semantic_point(x, y).mask(slot, semantic)
+    }
+
+    pub(in crate::retouch::features) fn protection(&self, x: f64, y: f64, slot: usize) -> f32 {
+        self.semantic_point(x, y).protection(slot)
+    }
+
+    pub(crate) fn makeup_protection(&self, x: f64, y: f64) -> f32 {
+        if !self.makeup_protect || self.makeup_proxy.is_empty() {
+            return 0.0;
+        }
+        let a = &self.analysis;
+        let xy = self.output_to_warped_source(x, y);
+        let mx = xy[0] * a.proxy_width as f64 / a.source_width as f64 - 0.5;
+        let my = xy[1] * a.proxy_height as f64 / a.source_height as f64 - 0.5;
+        let pw = a.proxy_width as usize;
+        let ph = a.proxy_height as usize;
+        bilinear(mx, my, pw, ph, |px, py| self.makeup_proxy[py * pw + px])
+    }
+
+    fn max_masks(&self, x: f64, y: f64, slot: usize, semantics: &[LocalToneSemantic]) -> f32 {
+        semantics
+            .iter()
+            .fold(0.0f32, |acc, &sem| acc.max(self.mask(x, y, slot, sem.as_usize())))
+    }
+
+    fn other_person_mask(&self, x: f64, y: f64, exclude_slot: usize) -> f32 {
+        self.semantic_point(x, y).others(exclude_slot)
+    }
+
+    pub(in crate::retouch::features) fn allowed(&self, x: f64, y: f64, roi: Roi) -> f32 {
+        if matches!(
+            roi.mode,
+            MaskMode::Standard
+                | MaskMode::StrictMole
+                | MaskMode::BlemishEyeSafe
+                | MaskMode::BlemishVisibleEyeSafe
+                | MaskMode::FaceSkinNoMakeupProtect
+        ) {
+            let point = self.semantic_point(x, y);
+            let m = point.mask(roi.slot, roi.semantic);
+            return if roi.iris && point.mask(roi.slot, LocalToneSemantic::Iris as usize) > 0.0 {
+                0.0
+            } else if roi.semantic == LocalToneSemantic::BodySkin as usize {
+                let face_excl =
+                    (point.mask(roi.slot, LocalToneSemantic::AllFace as usize) * 1.25).clamp(0.0, 1.0);
+                (m * (1.0 - face_excl)).clamp(0.0, 1.0)
+            } else if roi.semantic == LocalToneSemantic::FaceSkin as usize
+                || roi.semantic == LocalToneSemantic::AllSkin as usize
+            {
+                let scale = if roi.mode == MaskMode::StrictMole { 2.0 } else { 1.35 };
+                let mut prot = (point.protection(roi.slot) * scale).clamp(0.0, 1.0);
+                if roi.mode == MaskMode::BlemishVisibleEyeSafe {
+                    let w = self.analysis.proxy_width as usize;
+                    let [first, _, _, last] = point.indices;
+                    let candidates = self.face_occluders([first % w, first / w, last % w + 1, last / w + 1]);
+                    prot = prot.max(point.interpolate(|p| self.face_occlusion_pixel(roi.slot, &candidates, p)));
+                }
+                (m * (1.0 - prot)).clamp(0.0, 1.0)
+            } else {
+                m
+            };
+        }
+        let mut m = self.mask(x, y, roi.slot, roi.semantic);
+        match roi.mode {
+            MaskMode::IncludeLips => {
+                // Lip wrinkle model (cw) uses face_seg mask that includes lips while excluding hair and background.
+                let lips = self
+                    .mask(x, y, roi.slot, LocalToneSemantic::Lips as usize)
+                    .max(self.mask(x, y, roi.slot, LocalToneSemantic::Teeth as usize));
+                let hair = self.mask(x, y, roi.slot, LocalToneSemantic::Hair as usize);
+                m = m.max(lips) * (1.0 - hair);
+                m.clamp(0.0, 1.0)
+            }
+            MaskMode::TeethDilated(_) | MaskMode::HairDilated(_) => m.clamp(0.0, 1.0),
+            MaskMode::HairHalo => {
+                let face_excl = self.max_masks(x, y, roi.slot, &HAIR_HALO_GATE_EXCLUSION);
+                let clothes_excl = self.mask(x, y, roi.slot, LocalToneSemantic::Clothes as usize);
+                let other_excl = self.other_person_mask(x, y, roi.slot);
+                let excl = face_excl.max(clothes_excl).max(other_excl);
+                (m * (1.0 - (excl * 1.25).clamp(0.0, 1.0))).clamp(0.0, 1.0)
+            }
+            MaskMode::HairPersonHalo => {
+                let face_excl = self.max_masks(x, y, roi.slot, &HAIR_PERSON_HALO_GATE_EXCLUSION);
+                let other_excl = self.other_person_mask(x, y, roi.slot);
+                let excl = face_excl.max(other_excl);
+                (m * (1.0 - (excl * 1.25).clamp(0.0, 1.0))).clamp(0.0, 1.0)
+            }
+            MaskMode::EyeSclera => {
+                let iris = self.mask(x, y, roi.slot, LocalToneSemantic::Iris as usize);
+                let excl = self.max_masks(x, y, roi.slot, &EYE_SCLERA_EXCLUSION);
+                eye_sclera_and_iris_core(m, iris, excl).0
+            }
+            MaskMode::UpperEyelidOnly => {
+                // Strictly gate eyelid-tape removal (`Sypt`) to the bilateral upper-eyelid arc
+                // above `regions.eye_l` / `regions.eye_r`, excluding sclera/iris/eyes/brows so
+                // mouth, beard, nose, and cheeks are guaranteed 0.0000 leakage.
+                let face_id = self.slot_faces[roi.slot];
+                let Some(regions) = usize::try_from(face_id)
+                    .ok()
+                    .and_then(|id| self.analysis.context.faces.get(id))
+                    .and_then(|f| f.regions)
+                else {
+                    return 0.0;
+                };
+                let xy = self.output_to_warped_source(x, y);
+                let (sx, sy) = (xy[0] as f32, xy[1] as f32);
+                let mut band = 0.0f32;
+                for [cx, cy, r] in [regions.eye_l, regions.eye_r] {
+                    if r <= 1.0 {
+                        continue;
+                    }
+                    let dx = (sx - cx).abs();
+                    let dy = sy - cy;
+                    // Smooth horizontal span |dx| <= 1.55*r, vertical span [-1.45*r, +0.18*r]
+                    let wx = 1.0 - smoothstep(1.25 * r, 1.60 * r, dx);
+                    let wy_top = smoothstep(-1.50 * r, -1.15 * r, dy);
+                    let wy_bot = 1.0 - smoothstep(-0.08 * r, 0.20 * r, dy);
+                    band = band.max(wx * wy_top * wy_bot);
+                }
+                if band <= 1e-4 {
+                    return 0.0;
+                }
+                let eye_excl = self.max_masks(x, y, roi.slot, &UPPER_EYELID_EXCLUSION);
+                let skin = m.max(self.mask(x, y, roi.slot, LocalToneSemantic::AllFace as usize));
+                (skin * band * (1.0 - (eye_excl * 1.35).clamp(0.0, 1.0))).clamp(0.0, 1.0)
+            }
+            MaskMode::EyelidCrease => {
+                let sclera = self
+                    .mask(x, y, roi.slot, LocalToneSemantic::EyeWhite as usize)
+                    .max(self.mask(x, y, roi.slot, LocalToneSemantic::Iris as usize));
+                let brow = self.mask(x, y, roi.slot, LocalToneSemantic::Brows as usize);
+                let excl = sclera.max(brow);
+                let skin = m.max(self.mask(x, y, roi.slot, LocalToneSemantic::AllFace as usize));
+                (skin * (1.0 - (excl * 1.35).clamp(0.0, 1.0))).clamp(0.0, 1.0)
+            }
+            MaskMode::BodySkinFillInkHoles => {
+                let face_excl =
+                    (self.mask(x, y, roi.slot, LocalToneSemantic::AllFace as usize) * 1.25)
+                        .clamp(0.0, 1.0);
+                (m * (1.0 - face_excl)).clamp(0.0, 1.0)
+            }
+            MaskMode::MakeupRemoval => {
+                let strict_excl = self
+                    .mask(x, y, roi.slot, LocalToneSemantic::EyeWhite as usize)
+                    .max(self.mask(x, y, roi.slot, LocalToneSemantic::Iris as usize))
+                    .max(self.mask(x, y, roi.slot, LocalToneSemantic::Teeth as usize))
+                    .max(self.mask(x, y, roi.slot, LocalToneSemantic::OralCavity as usize));
+                let eyes = self.mask(x, y, roi.slot, LocalToneSemantic::Eyes as usize);
+                let excl = (strict_excl * 1.25).max(eyes * 0.90).clamp(0.0, 1.0);
+                let hair = self.mask(x, y, roi.slot, LocalToneSemantic::Hair as usize);
+                (m * (1.0 - excl) * (1.0 - hair)).clamp(0.0, 1.0)
+            }
+            MaskMode::NeckSkinClean => {
+                let point = self.semantic_point(x, y);
+                let excl = point
+                    .mask(roi.slot, LocalToneSemantic::Hair as usize)
+                    .max(point.mask(roi.slot, LocalToneSemantic::Clothes as usize))
+                    .max(point.mask(roi.slot, LocalToneSemantic::AllFace as usize))
+                    .max(point.others(roi.slot));
+                let keep = 1.0 - smoothstep(0.08, 0.45, excl);
+                (m * keep).clamp(0.0, 1.0)
+            }
+            MaskMode::Standard
+            | MaskMode::StrictMole
+            | MaskMode::BlemishEyeSafe
+            | MaskMode::BlemishVisibleEyeSafe
+            | MaskMode::FaceSkinNoMakeupProtect => unreachable!(),
+        }
+    }
+}
+
+pub(in crate::retouch::features) struct SemanticPoint<'a> {
+    context: &'a Context,
+    indices: [usize; 4],
+    tx: f32,
+    ty: f32,
+}
+
+impl SemanticPoint<'_> {
+    fn interpolate(&self, sample: impl Fn(usize) -> f32) -> f32 {
+        let [a, b, c, d] = self.indices;
+        bilinear_mix_f32(sample(a), sample(b), sample(c), sample(d), self.tx, self.ty)
+    }
+
+    pub(in crate::retouch::features) fn mask(&self, slot: usize, semantic: usize) -> f32 {
+        if semantic == LocalToneSemantic::Background.as_usize() && !self.context.background.is_empty() {
+            return self.interpolate(|p| self.context.background[p] as f32 / 255.0);
+        }
+        self.interpolate(|p| self.context.slot_pixel(p, slot)[semantic] as f32 / 255.0)
+    }
+
+    pub(in crate::retouch::features) fn fine_mask(&self, slot: usize, part: FineSemantic) -> f32 {
+        let Some(fine) = self.context.analysis.fine_masks[slot].as_deref() else {
+            return 0.0;
+        };
+        let w = self.context.analysis.proxy_width as usize;
+        if w == 0 {
+            return 0.0;
+        }
+        self.interpolate(|p| fine.sample((p % w) as u32, (p / w) as u32, part) as f32 / 255.0)
+    }
+
+    pub(in crate::retouch::features) fn face_occlusion(
+        &self, coverage: &impl Fn(usize) -> f32, half_extent: [f32; 2],
+    ) -> f32 {
+        let analysis = &self.context.analysis;
+        let w = analysis.proxy_width as usize;
+        let soft = self.interpolate(coverage);
+        if soft >= 1.0 { return soft; }
+        // Include proxy centers on cell boundaries despite f32 rounding of the offset and extent.
+        let [rx, ry] = half_extent.map(|r| r as f64 + (1.0 + r as f64) * f32::EPSILON as f64);
+        let cx = (self.indices[0] % w) as f64 + self.tx as f64;
+        let cy = (self.indices[0] / w) as f64 + self.ty as f64;
+        let x1 = ((cx + rx) as usize).min(w - 1);
+        let y1 = ((cy + ry) as usize).min(analysis.proxy_height as usize - 1);
+        for y in (cy - ry).ceil() as usize..=y1 {
+            for x in (cx - rx).ceil() as usize..=x1 {
+                if coverage(y * w + x) >= 1.0 { return 1.0; }
+            }
+        }
+        soft
+    }
+
+    pub(in crate::retouch::features) fn others(&self, exclude_slot: usize) -> f32 {
+        (0..self.context.slot_count()).filter(|&s| s != exclude_slot)
+            .map(|s| self.mask(s, LocalToneSemantic::WholePerson.as_usize()))
+            .fold(0.0, f32::max)
+    }
+
+    pub(in crate::retouch::features) fn protection(&self, slot: usize) -> f32 {
+        self.interpolate(|p| {
+            let pixel = self.context.slot_pixel(p, slot);
+            FACIAL_FEATURE_PROTECTION
+                .into_iter()
+                .map(|semantic| pixel[semantic.as_usize()])
+                .max()
+                .unwrap() as f32
+                / 255.0
+        })
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(in crate::retouch::features) fn makeup_protection(&self) -> f32 {
+        if self.context.is_makeup_protect_enabled() {
+            self.interpolate(|p| self.context.makeup_proxy[p])
+        } else {
+            0.0
+        }
+    }
+}

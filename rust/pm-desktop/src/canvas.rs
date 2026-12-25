@@ -1,0 +1,1136 @@
+mod histogram;
+
+use crate::{
+    library::widgets::Palette,
+    render::{Frame, Target},
+};
+use egui::{self, Color32, Pos2, Rect, Sense, TextureHandle, TextureOptions, Vec2};
+use pm_render_contract::RenderExtent;
+use pm_sdk::ViewportRect;
+use std::time::{Duration, Instant};
+
+const UV: Rect = Rect {
+    min: Pos2::ZERO,
+    max: Pos2::new(1., 1.),
+};
+const VIEW_SETTLE: Duration = Duration::from_millis(90);
+const ZOOM_HISTORY_BYTES: usize = 96 * 1024 * 1024;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct OverviewMeta {
+    source: u64,
+    edit: u64,
+    size: RenderExtent,
+    original: bool,
+    liquify_compare: bool,
+}
+
+pub struct CanvasView {
+    viewport: Rect,
+    bounds: Rect,
+    response: egui::Response,
+    panning: bool,
+    split_hover: bool,
+}
+
+#[derive(Default)]
+pub struct Canvas {
+    pub displayed: Option<Target>,
+    pub size: Option<RenderExtent>,
+    // Comparison never overwrites the edited GPU texture or its zoom tile.
+    // Keep just one matching neutral view and the identity of the edited one.
+    original_view: Option<(Target, TextureHandle)>,
+    edited_view: Option<Target>,
+    direct: Option<egui::TextureId>,
+    direct_tile: Option<egui::TextureId>,
+    overview: Option<TextureHandle>,
+    overview_meta: Option<OverviewMeta>,
+    overview_pixels: Option<(OverviewMeta, std::sync::Arc<egui::ColorImage>)>,
+    settled_overview: Option<Target>,
+    zoom_history: Vec<(Target, TextureHandle)>,
+    // The current uncropped texture can show the confirmed crop immediately while
+    // the worker rebuilds geometry-dependent materials. It is never an export input.
+    crop_preview: Option<(pm_engine::crop::CropFrame, pm_engine::crop::SourceSize)>,
+    tile: Option<TextureHandle>,
+    tile_target: Option<Target>,
+    tile_pixels: Option<(Target, std::sync::Arc<egui::ColorImage>)>,
+    live_liquify: Option<(egui::TextureId, Option<ViewportRect>)>,
+    overlay: Option<TextureHandle>,
+    area: Vec2,
+    dpi: f32,
+    pan: Vec2,
+    zoom: Option<f32>,
+    scale: f32,
+    view_motion: Option<Instant>,
+    panning: bool,
+    pub original: bool,
+    pub split: bool,
+    split_at: Option<f32>,
+    neutral: Option<TextureHandle>,
+    pub histogram: histogram::Histogram,
+}
+
+fn upload(ctx: &egui::Context, texture: &mut Option<TextureHandle>, pixels: egui::ColorImage) {
+    if let Some(texture) = texture {
+        texture.set(pixels, TextureOptions::LINEAR);
+    } else {
+        *texture = Some(ctx.load_texture("photo", pixels, TextureOptions::LINEAR));
+    }
+}
+
+fn upload_shared(
+    ctx: &egui::Context,
+    texture: &mut Option<TextureHandle>,
+    pixels: &std::sync::Arc<egui::ColorImage>,
+) {
+    let data = egui::ImageData::Color(std::sync::Arc::clone(pixels));
+    if let Some(texture) = texture {
+        texture.set(data, TextureOptions::LINEAR);
+    } else {
+        *texture = Some(ctx.load_texture("photo", data, TextureOptions::LINEAR));
+    }
+}
+
+impl Canvas {
+    /// Draw the full, unframed texture once. Crop handles and rotation only change
+    /// the screen-space transform, never the RAW decode or preview raster.
+    pub fn composition(
+        &mut self,
+        ui: &mut egui::Ui,
+        draft: &mut crate::composition::Composition,
+    ) -> bool {
+        const HANDLE_MARGIN: f32 = 30.;
+        let (bounds, response) =
+            ui.allocate_exact_size(ui.available_size(), Sense::click_and_drag());
+        let painter = ui.painter_at(bounds);
+        let work = bounds.shrink(HANDLE_MARGIN);
+        self.area = work.size();
+        self.dpi = ui.ctx().pixels_per_point();
+        let Some(texture) = self
+            .direct
+            .or_else(|| self.overview.as_ref().map(TextureHandle::id))
+        else {
+            painter.text(
+                bounds.center(),
+                egui::Align2::CENTER_CENTER,
+                crate::i18n::tr("正在准备照片…"),
+                egui::FontId::proportional(14.),
+                Palette::get(ui.ctx()).muted,
+            );
+            return false;
+        };
+        let (rect, mesh) = draft.scene(texture, work, self.dpi);
+        painter.add(mesh);
+        !draft.busy() && draft.overlay(&response, &painter, rect)
+    }
+
+    pub fn confirm_crop(
+        &mut self,
+        crop: pm_engine::crop::CropSettings,
+        source: pm_engine::crop::SourceSize,
+    ) -> bool {
+        let Ok(frame) = crop.frame(source) else {
+            return false;
+        };
+        let (w, h) = frame.native_size();
+        let Ok(size) = RenderExtent::source(w, h) else {
+            return false;
+        };
+        let full = self
+            .size
+            .is_some_and(|s| (s.width, s.height) == (source.width, source.height))
+            && self
+                .overview_meta
+                .is_some_and(|m| !m.original && !m.liquify_compare)
+            && (self.direct.is_some() || self.overview.is_some());
+        self.size = Some(size);
+        self.displayed = None;
+        self.invalidate_comparison();
+        self.tile_target = None;
+        self.tile = None;
+        self.tile_pixels = None;
+        self.direct_tile = None;
+        self.neutral = None;
+        self.overlay = None;
+        self.live_liquify = None;
+        self.crop_preview = full.then_some((frame, source));
+        if !full {
+            self.direct = None;
+            self.overview = None;
+            self.overview_pixels = None;
+        }
+        self.overview_meta = None;
+        full
+    }
+
+    pub fn invalidate_comparison(&mut self) {
+        self.original_view = None;
+        self.edited_view = None;
+        self.settled_overview = None;
+        self.zoom_history.clear();
+    }
+
+    // Only managed texture handles can be held independently. Direct tiles
+    // reuse one mutable binding and must never be parked under an older key.
+    fn park_tile(&mut self, next: Target) {
+        let Some(old) = self.tile_target.take() else {
+            return;
+        };
+        if old.edit != next.edit
+            || old.source != next.source
+            || old.interactive
+            || old.split
+            || old.original
+            || old.liquify_compare
+            || old == next
+        {
+            return;
+        }
+        if let Some(texture) = self.tile.take() {
+            self.zoom_history.push((old, texture));
+            let mut bytes: usize = self.zoom_history.iter().map(|(_, t)| t.byte_size()).sum();
+            while bytes > ZOOM_HISTORY_BYTES || self.zoom_history.len() > 4 {
+                bytes -= self.zoom_history.remove(0).1.byte_size();
+            }
+        }
+    }
+
+    pub fn restore_zoom(&mut self, target: Target) -> bool {
+        if target.interactive
+            || target.original
+            || target.split
+            || target.liquify_compare
+            || self.displayed == Some(target)
+            || self.displayed.is_none_or(|t| t.original)
+            || self.crop_preview.is_some()
+        {
+            return false;
+        }
+        if target.region.is_none() {
+            if self.settled_overview != Some(target) || self.overview_meta.is_none() {
+                return false;
+            }
+            self.park_tile(target);
+            self.tile = None;
+            self.direct_tile = None;
+        } else {
+            let Some(i) = self.zoom_history.iter().position(|(t, _)| *t == target) else {
+                return false;
+            };
+            let (_, texture) = self.zoom_history.remove(i);
+            self.park_tile(target);
+            self.tile = Some(texture);
+            self.tile_target = Some(target);
+            self.direct_tile = None;
+        }
+        self.neutral = None;
+        self.edited(target);
+        true
+    }
+
+    pub fn restore_comparison(&mut self, target: Target) -> bool {
+        let Some(previous) = self.displayed else {
+            return false;
+        };
+        if previous.original == target.original || target.interactive {
+            return false;
+        }
+        if target.original {
+            let matched = self.original_view.as_mut().is_some_and(|(saved, _)| {
+                let same_view = saved.source == target.source
+                    && saved.edge == target.edge
+                    && saved.region == target.region;
+                if same_view {
+                    *saved = target;
+                }
+                same_view
+            });
+            if !matched {
+                // Split view already rendered the exact same neutral viewport.
+                let split = Target {
+                    original: false,
+                    split: true,
+                    liquify_compare: previous.liquify_compare,
+                    ..target
+                };
+                let Some(texture) = self.neutral.as_ref().filter(|_| previous == split) else {
+                    return false;
+                };
+                self.original_view = Some((target, texture.clone()));
+            }
+        } else if self.edited_view != Some(target) {
+            return false;
+        }
+        self.displayed = Some(target);
+        true
+    }
+
+    fn edited(&mut self, target: Target) {
+        self.zoom_history
+            .retain(|(old, _)| old.source == target.source && old.edit == target.edit);
+        if target.region.is_none() {
+            self.settled_overview =
+                (!target.interactive && !target.split && !target.liquify_compare).then_some(target);
+        }
+        if self.original_view.as_ref().is_some_and(|(saved, _)| {
+            saved.source != target.source
+                || saved.edge != target.edge
+                || saved.region != target.region
+        }) {
+            self.original_view = None;
+        }
+        self.edited_view = Some(target);
+        self.displayed = Some(target);
+    }
+
+    /// Cache a finished edited render while `original` comparison is still held so releasing
+    /// `按住原图` switches immediately via `restore_comparison()` with 0 ms SDK work.
+    pub fn stash_edited(&mut self, ctx: &egui::Context, frame: Frame) {
+        let displayed = self.displayed;
+        self.present(ctx, frame);
+        if displayed.is_some_and(|t| t.original) {
+            self.displayed = displayed;
+        }
+    }
+
+    pub fn set_overlay(&mut self, overlay: Option<TextureHandle>) {
+        self.overlay = overlay;
+    }
+
+    pub fn set_live_liquify(&mut self, live: Option<(egui::TextureId, Option<ViewportRect>)>) {
+        self.live_liquify = live;
+    }
+
+    pub fn base_pixels_for(
+        &self,
+        source: u64,
+        edit: u64,
+        region: Option<ViewportRect>,
+    ) -> Option<std::sync::Arc<egui::ColorImage>> {
+        if let Some(r) = region {
+            self.tile_pixels
+                .as_ref()
+                .filter(|(t, _)| {
+                    t.source == source
+                        && t.edit == edit
+                        && t.region == Some(r)
+                        && !t.original
+                        && !t.split
+                })
+                .map(|(_, img)| std::sync::Arc::clone(img))
+        } else {
+            self.overview_pixels
+                .as_ref()
+                .filter(|(m, _)| m.source == source && m.edit == edit && !m.original)
+                .map(|(_, img)| std::sync::Arc::clone(img))
+        }
+    }
+
+    pub fn has_direct_for(&self, source: u64, edit: u64, region: Option<ViewportRect>) -> bool {
+        if let Some(r) = region {
+            self.direct_tile.is_some()
+                && self.tile_target.is_some_and(|t| {
+                    t.source == source
+                        && t.edit == edit
+                        && t.region == Some(r)
+                        && !t.original
+                        && !t.split
+                })
+        } else {
+            self.direct.is_some()
+                && self
+                    .overview_meta
+                    .is_some_and(|m| m.source == source && m.edit == edit && !m.original)
+        }
+    }
+
+    pub fn view_moving(&self) -> bool {
+        self.view_motion
+            .is_some_and(|at| at.elapsed() < VIEW_SETTLE)
+    }
+
+    pub fn has_current_overview(
+        &self,
+        source: u64,
+        edit: u64,
+        original: bool,
+        liquify_compare: bool,
+    ) -> bool {
+        (self.direct.is_some() || self.overview.is_some())
+            && self.overview_meta.is_some_and(|m| {
+                m.source == source
+                    && m.edit == edit
+                    && m.original == original
+                    && m.liquify_compare == liquify_compare
+                    && self.size == Some(m.size)
+            })
+    }
+
+    fn retain_compatible_overview(&mut self, target: Target, size: Option<RenderExtent>) {
+        let keep = self.overview_meta.is_some_and(|m| {
+            m.source == target.source
+                && m.original == target.original
+                && m.liquify_compare == target.liquify_compare
+                && size.is_some_and(|s| s == m.size)
+        });
+        if !keep {
+            self.direct = None;
+            self.overview = None;
+            self.overview_meta = None;
+            self.overview_pixels = None;
+            self.settled_overview = None;
+        }
+    }
+
+    pub fn accept_direct(&mut self, id: egui::TextureId, target: Target) {
+        if target.region.is_none() {
+            self.direct = Some(id);
+            self.overview = None;
+            self.overview_pixels = None;
+            self.overview_meta = self.size.map(|size| OverviewMeta {
+                source: target.source,
+                edit: target.edit,
+                size,
+                original: target.original,
+                liquify_compare: target.liquify_compare,
+            });
+            self.direct_tile = None;
+            self.tile = None;
+            self.tile_target = None;
+            self.tile_pixels = None;
+        } else {
+            self.retain_compatible_overview(target, self.size);
+            self.direct_tile = Some(id);
+            self.tile = None;
+            self.tile_target = Some(target);
+            self.tile_pixels = None;
+        }
+        self.crop_preview = None;
+        self.edited(target);
+        self.neutral = None;
+    }
+
+    pub fn present_preliminary(&mut self, ctx: &egui::Context, frame: Frame) {
+        if self.size != Some(frame.canvas) {
+            self.invalidate_comparison();
+        }
+        self.size = Some(frame.canvas);
+        if let Some(bins) = frame.histogram {
+            self.histogram.update(bins);
+        }
+        self.direct = None;
+        self.direct_tile = None;
+        self.tile = None;
+        self.tile_target = None;
+        self.tile_pixels = None;
+        self.neutral = None;
+        self.crop_preview = None;
+        let shared = std::sync::Arc::new(frame.pixels);
+        upload_shared(ctx, &mut self.overview, &shared);
+        self.overview_meta = None;
+        self.overview_pixels = None;
+        self.displayed = None;
+        self.settled_overview = None;
+        self.edited_view = None;
+    }
+
+    pub fn present(&mut self, ctx: &egui::Context, frame: Frame) {
+        let target = frame.target;
+        if self.size != Some(frame.canvas) {
+            self.invalidate_comparison();
+        }
+        self.size = Some(frame.canvas);
+        if target.original {
+            let texture = ctx.load_texture("original", frame.pixels, TextureOptions::LINEAR);
+            self.original_view = Some((target, texture));
+            self.displayed = Some(target);
+            return;
+        }
+        if let Some(bins) = frame.histogram {
+            self.histogram.update(bins);
+        }
+        if let Some(base) = frame.neutral {
+            upload(ctx, &mut self.neutral, base);
+        } else {
+            self.neutral = None;
+        }
+        if target.region.is_some() {
+            self.retain_compatible_overview(target, Some(frame.canvas));
+            self.park_tile(target);
+            self.direct_tile = None;
+            let shared = std::sync::Arc::new(frame.pixels);
+            upload_shared(ctx, &mut self.tile, &shared);
+            self.tile_target = Some(target);
+            self.tile_pixels = (!target.split).then_some((target, shared));
+        } else {
+            self.direct = None;
+            let shared = std::sync::Arc::new(frame.pixels);
+            upload_shared(ctx, &mut self.overview, &shared);
+            let meta = OverviewMeta {
+                source: target.source,
+                edit: target.edit,
+                size: frame.canvas,
+                original: target.original,
+                liquify_compare: target.liquify_compare,
+            };
+            self.overview_meta = Some(meta);
+            self.overview_pixels = (!target.split).then_some((meta, shared));
+            self.direct_tile = None;
+            self.tile = None;
+            self.tile_target = None;
+            self.tile_pixels = None;
+        }
+        self.crop_preview = None;
+        self.edited(target);
+    }
+
+    pub fn fit(&mut self) {
+        self.zoom = None;
+        self.pan = Vec2::ZERO;
+        self.view_motion = None;
+    }
+
+    pub fn actual_size(&mut self) {
+        self.set_zoom(1.);
+    }
+
+    pub fn set_zoom(&mut self, next: f32) {
+        let next = next.clamp(0.1, 16.);
+        if self.scale > 1e-4 {
+            self.pan *= next / self.scale;
+        }
+        self.zoom = Some(next);
+        self.view_motion = None;
+    }
+
+    pub fn step_zoom(&mut self, factor: f32) {
+        if self.scale > 0. {
+            let next = (self.scale * factor).clamp(self.scale.min(0.1), 16.);
+            self.pan *= next / self.scale;
+            self.zoom = Some(next);
+            self.view_motion = None;
+        }
+    }
+
+    pub fn control_bounds(&self, ui: &egui::Ui) -> (Rect, bool) {
+        let mut bounds = ui.max_rect().shrink(12.);
+        let Some(size) = self.size else {
+            return (bounds, false);
+        };
+        let full = egui::vec2(size.width as f32, size.height as f32);
+        let dpi = ui.ctx().pixels_per_point();
+        let fit = (bounds.size() * dpi / full).min_elem().min(1.);
+        let photo = Rect::from_center_size(bounds.center(), full * (fit / dpi));
+        // Align with the fitted photo when both rows fit in the letterbox. Keep
+        // anchors still while zooming and panning, even over a full-bleed photo.
+        if photo.top() - bounds.top() >= 42. && photo.width() >= 380. {
+            bounds.min.x = photo.left();
+            bounds.max.x = photo.right();
+        }
+        (bounds, self.zoom.is_some_and(|zoom| zoom > fit))
+    }
+
+    pub fn compare_controls(&mut self, ui: &mut egui::Ui, r: Rect, before: bool) {
+        use crate::widgets::{button, button_with_id, line, Look};
+        let split = r.with_max_x(r.center().x - 3.);
+        let original = r.with_min_x(r.center().x + 3.);
+        let divider = r.center();
+        line(
+            ui,
+            divider - egui::vec2(0., 9.),
+            divider + egui::vec2(0., 9.),
+        );
+        if button(
+            ui,
+            split,
+            "columns-2",
+            "分屏对比",
+            "分屏对比 (Y) · 拖动分隔线，双击居中",
+            if self.split {
+                Look::Segment
+            } else {
+                Look::Flat
+            },
+        )
+        .clicked()
+        {
+            self.split = !self.split;
+        }
+        let held = before || (self.original && ui.input(|i| i.pointer.primary_down()));
+        let response = button_with_id(
+            ui,
+            ui.id().with("hold-original"),
+            original,
+            "eye",
+            "按住原图",
+            "按住鼠标或反斜杠 (\\) 对比原图",
+            if held { Look::Segment } else { Look::Flat },
+        );
+        let down = (self.original || response.is_pointer_button_down_on())
+            && ui.is_enabled()
+            && ui.input(|i| i.focused && i.pointer.primary_down());
+        if down != self.original {
+            ui.ctx().request_repaint();
+        }
+        self.original = down;
+    }
+
+    pub fn zoom_controls(&mut self, ui: &mut egui::Ui, r: Rect) {
+        use crate::widgets::{button, button_with_id, Look};
+        let fit = r.with_max_x(r.left() + 30.);
+        if button(
+            ui,
+            fit,
+            "scan",
+            "",
+            "适应窗口 · Ctrl + 0",
+            if self.zoom.is_none() {
+                Look::Segment
+            } else {
+                Look::Flat
+            },
+        )
+        .clicked()
+        {
+            self.fit();
+        }
+        let one_to_one = Rect::from_min_max(
+            egui::pos2(fit.right() + 2., r.top()),
+            egui::pos2(fit.right() + 48., r.bottom()),
+        );
+        let at_100 = self.zoom.is_some() && (self.scale - 1.0).abs() < 0.01;
+        if button(
+            ui,
+            one_to_one,
+            "",
+            "1:1",
+            "实际像素 100% / 切换适应窗口 · Ctrl + 1",
+            if at_100 { Look::Segment } else { Look::Flat },
+        )
+        .clicked()
+        {
+            if at_100 {
+                self.fit();
+            } else {
+                self.actual_size();
+            }
+        }
+        let scale = r.with_min_x(one_to_one.right() + 2.);
+        let label = format!("{:.0}%    ", self.scale * 100.);
+        let zoom = button_with_id(
+            ui,
+            ui.id().with("zoom-button"),
+            scale,
+            "",
+            &label,
+            "选择缩放比例 · Ctrl + 0/1/2",
+            Look::Flat,
+        );
+        let p = Palette::get(ui.ctx());
+        let chevron_color = if ui.is_enabled() {
+            p.secondary
+        } else {
+            p.text
+        };
+        crate::icons::paint(
+            ui.painter(),
+            Rect::from_center_size(scale.right_center() - egui::vec2(11., 0.), Vec2::splat(14.)),
+            "chevron-down",
+            chevron_color,
+        );
+        let id = ui.id().with("zoom");
+        if zoom.clicked() {
+            ui.memory_mut(|m| m.toggle_popup(id));
+        }
+        egui::popup::popup_above_or_below_widget(
+            ui,
+            id,
+            &zoom,
+            egui::AboveOrBelow::Above,
+            egui::PopupCloseBehavior::CloseOnClick,
+            |ui| {
+                ui.set_min_width(142.);
+                ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
+                if ui
+                    .selectable_label(self.zoom.is_none(), crate::i18n::tr("适应窗口    Ctrl+0"))
+                    .clicked()
+                {
+                    self.fit();
+                }
+                for pct in [25, 50, 75, 100, 150, 200, 400] {
+                    let scale = pct as f32 / 100.;
+                    let item = match pct {
+                        100 => "100%    Ctrl+1".to_owned(),
+                        200 => "200%    Ctrl+2".to_owned(),
+                        _ => format!("{pct}%"),
+                    };
+                    if ui
+                        .selectable_label(self.zoom == Some(scale), item)
+                        .clicked()
+                    {
+                        self.set_zoom(scale);
+                    }
+                }
+            },
+        );
+    }
+
+    pub fn target(
+        &self,
+        source: u64,
+        edit: u64,
+        interactive: bool,
+        before: bool,
+        liquify_compare: bool,
+    ) -> Target {
+        let bounds = self.area * self.dpi;
+        const MIN_PREVIEW_EDGE: u32 = 256;
+        let full_edge = (bounds.max_elem().ceil() as u32)
+            .clamp(MIN_PREVIEW_EDGE, pm_render_contract::MAX_PREVIEW_WIDTH);
+        let original = self.original || before;
+        let liquify_compare = liquify_compare && !original;
+        let split = self.split && !original;
+        if let Some(size) = self.size {
+            let full = egui::vec2(size.width as f32, size.height as f32);
+            let visible = bounds / self.scale.max(1e-4);
+            if self.zoom.is_some() && (visible.x < full.x || visible.y < full.y) {
+                let raw_start = (full - visible) * 0.5 - self.pan * self.dpi / self.scale;
+                let vis_end = (raw_start + visible).ceil().min(full);
+                let vis_start = raw_start.floor().max(Vec2::ZERO);
+                // Bound off-screen work on large displays. An oversized margin
+                // can even lower visible density when the tile hits the edge cap.
+                let pad = (visible * 0.25).min(Vec2::splat(96. / self.scale.min(1.)));
+                let ov_start = (vis_start - pad).floor().max(Vec2::ZERO);
+                let ov_end = (vis_end + pad).ceil().min(full);
+                let ov_extent = (ov_end - ov_start).max(Vec2::splat(1.));
+                let tile_cap = (bounds.max_elem() * 1.5).ceil().clamp(
+                    MIN_PREVIEW_EDGE as f32,
+                    pm_render_contract::MAX_PREVIEW_WIDTH as f32,
+                ) as u32;
+                let edge = ((ov_extent.max_elem() * self.scale.min(1.)).ceil() as u32)
+                    .clamp(MIN_PREVIEW_EDGE, tile_cap);
+                // Reuse the already-rendered overscan tile whenever the viewport stays inside it
+                // and its effective texel density remains sharp enough for the current zoom.
+                let tile = if original {
+                    self.original_view.as_ref().map(|v| v.0)
+                } else {
+                    self.tile_target
+                };
+                if let Some(cached) = tile.filter(|c| {
+                    c.source == source
+                        && c.edit == edit
+                        && c.original == original
+                        && c.liquify_compare == liquify_compare
+                        && c.split == split
+                        && (interactive || !c.interactive)
+                }) {
+                    if let Some(r) = cached.region {
+                        let c_min = egui::vec2(r.x as f32, r.y as f32);
+                        let c_max = egui::vec2((r.x + r.width) as f32, (r.y + r.height) as f32);
+                        let covered = vis_start.x >= c_min.x
+                            && vis_start.y >= c_min.y
+                            && vis_end.x <= c_max.x
+                            && vis_end.y <= c_max.y;
+                        let cached_density =
+                            (cached.edge as f32 / r.width.max(r.height).max(1) as f32).min(1.);
+                        let desired_density = (edge as f32 / ov_extent.max_elem()).min(1.);
+                        let (lo, hi) = if interactive {
+                            (0.65, 1.85)
+                        } else {
+                            (0.92, 1.60)
+                        };
+                        let sharp_ok = cached_density >= desired_density * lo
+                            && (desired_density >= 0.99 || cached_density <= desired_density * hi);
+                        if covered && sharp_ok {
+                            return cached;
+                        }
+                    }
+                }
+                return Target {
+                    source,
+                    edit,
+                    region: Some(ViewportRect::new(
+                        ov_start.x as _,
+                        ov_start.y as _,
+                        ov_extent.x as _,
+                        ov_extent.y as _,
+                    )),
+                    edge,
+                    original,
+                    liquify_compare,
+                    split,
+                    interactive,
+                };
+            }
+        }
+        Target {
+            source,
+            edit,
+            region: None,
+            edge: full_edge,
+            original,
+            liquify_compare,
+            split,
+            interactive,
+        }
+    }
+
+    /// Screen X coordinate of the split divider anchored to image coordinates (`rect`),
+    /// clamped to the visible intersection of the image (`visible`).
+    fn split_screen_x(&self, rect: Rect, visible: Rect) -> f32 {
+        let frac = self.split_at.unwrap_or(0.5).clamp(0., 1.);
+        (rect.left() + rect.width() * frac).clamp(visible.left(), visible.right())
+    }
+
+    /// Process zoom/pan input before `direct_preview()` so same-frame GPU grading sees the latest view.
+    pub fn interact(&mut self, ui: &mut egui::Ui, allow_pan: bool) -> CanvasView {
+        let (viewport, response) = ui.allocate_exact_size(
+            ui.available_size().max(Vec2::splat(1.)),
+            Sense::click_and_drag(),
+        );
+        let bounds = viewport.shrink(12.);
+        self.area = bounds.size().max(Vec2::splat(1.));
+        self.dpi = ui.ctx().pixels_per_point();
+        let mut panning = false;
+        let mut splitting = false;
+        let mut split_hover = false;
+        if let Some(size) = self.size {
+            let full = egui::vec2(size.width as f32, size.height as f32);
+            let fit = (self.area * self.dpi / full).min_elem().min(1.);
+            self.scale = self.zoom.unwrap_or(fit);
+            if self.split && !self.original && self.neutral.is_some() {
+                let display = full * (self.scale / self.dpi);
+                let rect = Rect::from_center_size(bounds.center() + self.pan, display);
+                let visible = rect.intersect(bounds);
+                if visible.width() >= 2. && visible.height() >= 2. {
+                    let x = self.split_screen_x(rect, visible);
+                    let handle = Rect::from_center_size(
+                        egui::pos2(x, visible.center().y),
+                        egui::vec2(26., visible.height()),
+                    );
+                    let drag = ui
+                        .interact(handle, ui.id().with("divider"), Sense::click_and_drag())
+                        .on_hover_cursor(egui::CursorIcon::ResizeHorizontal);
+                    if drag.double_clicked() {
+                        self.split_at = Some(
+                            ((visible.center().x - rect.left()) / rect.width().max(1.))
+                                .clamp(0., 1.),
+                        );
+                        splitting = true;
+                    } else if drag.dragged() {
+                        let next_x = drag
+                            .interact_pointer_pos()
+                            .map(|p| p.x)
+                            .unwrap_or(x + drag.drag_delta().x)
+                            .clamp(visible.left(), visible.right());
+                        self.split_at =
+                            Some(((next_x - rect.left()) / rect.width().max(1.)).clamp(0., 1.));
+                        splitting = true;
+                    } else if drag.is_pointer_button_down_on() {
+                        splitting = true;
+                    }
+                    split_hover = drag.hovered() || splitting;
+                }
+            }
+            if !splitting && (response.clicked() || response.drag_started()) {
+                if let Some(focused) = ui.memory(|m| m.focused()) {
+                    ui.memory_mut(|m| m.surrender_focus(focused));
+                }
+            }
+            let over_canvas = !split_hover && response.hovered() && ui.rect_contains_pointer(viewport);
+            if over_canvas
+                && (allow_pan
+                    || !ui.input(|i| i.pointer.primary_down() || i.pointer.primary_released()))
+            {
+                let scroll = ui.input(|i| i.raw_scroll_delta.y);
+                if scroll != 0. {
+                    let min_zoom = (fit * 0.85).min(0.25);
+                    let next = (self.scale * (scroll * 0.003).exp()).clamp(min_zoom, 16.);
+                    if scroll < 0. && next <= fit * 1.02 && self.zoom.is_some() {
+                        self.fit();
+                        self.scale = fit;
+                    } else if (next - self.scale).abs() > 1e-6 {
+                        let offset =
+                            response.hover_pos().unwrap_or(viewport.center()) - viewport.center();
+                        self.pan = offset - (offset - self.pan) * (next / self.scale);
+                        self.zoom = Some(next);
+                        self.scale = next;
+                        self.view_motion = Some(Instant::now());
+                    }
+                }
+            }
+            if !splitting
+                && over_canvas
+                && allow_pan
+                && response.double_clicked_by(egui::PointerButton::Primary)
+            {
+                let at_fit = self.zoom.is_none() || self.scale <= fit * 1.02;
+                if !at_fit {
+                    self.fit();
+                    self.scale = fit;
+                } else {
+                    let next = 1.0_f32.max(fit);
+                    let offset =
+                        response.hover_pos().unwrap_or(viewport.center()) - viewport.center();
+                    self.pan = offset - (offset - self.pan) * (next / self.scale.max(1e-4));
+                    self.zoom = Some(next);
+                    self.scale = next;
+                    self.view_motion = None;
+                }
+            }
+            let display = full * (self.scale / self.dpi);
+            let limit = ((display - self.area) * 0.5).max(Vec2::ZERO);
+            let pannable = limit.x > 0.5 || limit.y > 0.5;
+            // Read raw pointer delta while primary (with allow_pan/Space) or middle button is
+            // held on the canvas, bypassing egui's 12px `max_click_dist` drag deadzone.
+            let (raw_delta, middle_down, primary_down) = ui.input(|i| {
+                (
+                    i.pointer.delta(),
+                    i.pointer.middle_down(),
+                    i.pointer.primary_down(),
+                )
+            });
+            let primary_pan = !splitting
+                && allow_pan
+                && ((response.is_pointer_button_down_on() && primary_down)
+                    || response.dragged_by(egui::PointerButton::Primary));
+            let middle_pan = !splitting
+                && ((middle_down && (over_canvas || self.panning))
+                    || response.dragged_by(egui::PointerButton::Middle));
+            if primary_pan || middle_pan {
+                let delta = if raw_delta != Vec2::ZERO {
+                    raw_delta
+                } else {
+                    response.drag_delta()
+                };
+                let before = self.pan;
+                self.pan = (self.pan + delta).clamp(-limit, limit);
+                if self.pan != before {
+                    self.view_motion = Some(Instant::now());
+                }
+                panning = (pannable && (self.pan != before || delta.length() > 0.5)) || middle_pan;
+            } else {
+                if self.panning {
+                    self.view_motion = None;
+                }
+                self.pan = self.pan.clamp(-limit, limit);
+            }
+            if over_canvas && (middle_pan || (allow_pan && pannable)) {
+                ui.ctx().set_cursor_icon(if panning {
+                    egui::CursorIcon::Grabbing
+                } else {
+                    egui::CursorIcon::Grab
+                });
+            }
+            self.panning = panning;
+            if let Some(at) = self.view_motion {
+                let remaining = VIEW_SETTLE.saturating_sub(at.elapsed());
+                if remaining.is_zero() {
+                    self.view_motion = None;
+                } else {
+                    ui.ctx()
+                        .request_repaint_after(remaining + Duration::from_millis(8));
+                }
+            }
+        } else {
+            self.panning = false;
+            self.view_motion = None;
+        }
+        CanvasView {
+            viewport,
+            bounds,
+            response,
+            panning,
+            split_hover,
+        }
+    }
+
+    pub fn paint(
+        &mut self,
+        ui: &mut egui::Ui,
+        view: CanvasView,
+        ai_pending: bool,
+    ) -> Option<(egui::Response, egui::Painter, Rect, bool)> {
+        let painter = ui.painter_at(view.viewport);
+        painter.rect_filled(view.viewport, 0., ui.visuals().extreme_bg_color);
+        let Some(size) = self.size else {
+            painter.text(
+                view.viewport.center(),
+                egui::Align2::CENTER_CENTER,
+                crate::i18n::tr("正在准备照片…"),
+                egui::FontId::proportional(16.),
+                Palette::get(ui.ctx()).muted,
+            );
+            return None;
+        };
+        let full = egui::vec2(size.width as f32, size.height as f32);
+        let display = full * (self.scale / self.dpi);
+        let rect = Rect::from_center_size(view.bounds.center() + self.pan, display);
+        let painter = painter.with_clip_rect(view.bounds.intersect(rect));
+        if let Some((target, texture)) = self
+            .original_view
+            .as_ref()
+            .filter(|(target, _)| self.displayed == Some(*target))
+        {
+            let original_rect = target.region.map_or(rect, |region| {
+                let pos = rect.min + egui::vec2(region.x as f32, region.y as f32) / full * display;
+                let scaled = egui::vec2(region.width as f32, region.height as f32) / full * display;
+                Rect::from_min_size(pos, scaled)
+            });
+            painter.image(texture.id(), original_rect, UV, Color32::WHITE);
+            paint_canvas_badge(
+                &ui.painter_at(view.viewport),
+                egui::pos2(view.bounds.center().x, view.bounds.top() + 19.),
+                egui::Align2::CENTER_CENTER,
+                "原图",
+            );
+            return None;
+        }
+        if let Some((live_id, live_region)) = self.live_liquify {
+            match live_region {
+                None => {
+                    painter.image(live_id, rect, UV, Color32::WHITE);
+                }
+                Some(region) => {
+                    if let Some(id) = self
+                        .direct
+                        .or_else(|| self.overview.as_ref().map(TextureHandle::id))
+                    {
+                        painter.image(id, rect, UV, Color32::WHITE);
+                    }
+                    let pos =
+                        rect.min + egui::vec2(region.x as f32, region.y as f32) / full * display;
+                    let scaled =
+                        egui::vec2(region.width as f32, region.height as f32) / full * display;
+                    painter.image(
+                        live_id,
+                        Rect::from_min_size(pos, scaled),
+                        UV,
+                        Color32::WHITE,
+                    );
+                }
+            }
+        } else {
+            if let Some(id) = self
+                .direct
+                .or_else(|| self.overview.as_ref().map(TextureHandle::id))
+            {
+                if let Some((frame, source)) = self.crop_preview {
+                    let mut mesh = egui::Mesh::with_texture(id);
+                    mesh.add_rect_with_uv(rect, UV, Color32::WHITE);
+                    for vertex in &mut mesh.vertices {
+                        let [x, y] =
+                            frame.output_to_source([vertex.uv.x as f64, vertex.uv.y as f64]);
+                        vertex.uv = egui::pos2(
+                            (x / source.width as f64) as f32,
+                            (y / source.height as f64) as f32,
+                        );
+                    }
+                    painter.add(mesh);
+                } else {
+                    painter.image(id, rect, UV, Color32::WHITE);
+                }
+            }
+            let tile = self
+                .direct_tile
+                .or_else(|| self.tile.as_ref().map(TextureHandle::id));
+            if let (Some(tile), Some(region)) = (tile, self.tile_target.and_then(|t| t.region)) {
+                let pos = rect.min + egui::vec2(region.x as f32, region.y as f32) / full * display;
+                let scaled = egui::vec2(region.width as f32, region.height as f32) / full * display;
+                painter.image(tile, Rect::from_min_size(pos, scaled), UV, Color32::WHITE);
+            }
+        }
+        if let Some(o) = &self.overlay {
+            painter.image(o.id(), rect, UV, Color32::WHITE);
+        }
+        if let Some(base) = self.neutral.as_ref().filter(|_| self.split) {
+            let visible = rect.intersect(view.bounds);
+            if visible.width() >= 2. && visible.height() >= 2. {
+                let x = self.split_screen_x(rect, visible);
+                let mut left_clip = visible;
+                left_clip.max.x = x;
+                let mut right_clip = visible;
+                right_clip.min.x = x;
+                let source = if let Some(r) = self.displayed.and_then(|t| t.region) {
+                    Rect::from_min_size(
+                        rect.min + egui::vec2(r.x as f32, r.y as f32) / full * display,
+                        egui::vec2(r.width as f32, r.height as f32) / full * display,
+                    )
+                } else {
+                    rect
+                };
+                let left_painter = painter.with_clip_rect(left_clip);
+                if left_clip.width() > 0.0 {
+                    left_painter.image(base.id(), source, UV, Color32::WHITE);
+                }
+                let pill_y = (visible.top().max(view.bounds.top() + 46.) + 10.)
+                    .min((visible.bottom() - 28.).max(visible.top() + 4.));
+                if left_clip.width() >= 56. {
+                    paint_canvas_badge(
+                        &left_painter,
+                        egui::pos2(visible.left() + 12., pill_y),
+                        egui::Align2::LEFT_TOP,
+                        "原图",
+                    );
+                }
+                if right_clip.width() >= 68. {
+                    paint_canvas_badge(
+                        &painter.with_clip_rect(right_clip),
+                        egui::pos2(visible.right() - 12., pill_y),
+                        egui::Align2::RIGHT_TOP,
+                        "效果图",
+                    );
+                }
+                painter.vline(x, visible.y_range(), (3.5, Color32::from_black_alpha(150)));
+                painter.vline(x, visible.y_range(), (1.5, Color32::WHITE));
+                let center = egui::pos2(x, visible.center().y);
+                let radius = if view.split_hover { 13.5 } else { 11.5 };
+                let handle_painter = ui
+                    .painter_at(view.viewport)
+                    .with_clip_rect(visible.expand2(egui::vec2(15., 0.)).intersect(view.bounds));
+                handle_painter.circle(
+                    center,
+                    radius,
+                    Color32::from_black_alpha(190),
+                    egui::Stroke::new(1.5_f32, Color32::WHITE),
+                );
+                let arrow = 3.2;
+                let gap = 2.6;
+                for dir in [-1.0_f32, 1.0] {
+                    handle_painter.add(egui::Shape::line(
+                        vec![
+                            center + egui::vec2(dir * gap, -arrow),
+                            center + egui::vec2(dir * (gap + arrow), 0.),
+                            center + egui::vec2(dir * gap, arrow),
+                        ],
+                        egui::Stroke::new(1.5_f32, Color32::WHITE),
+                    ));
+                }
+            }
+        }
+        if ai_pending {
+            paint_canvas_badge(
+                &ui.painter_at(view.viewport),
+                egui::pos2(view.bounds.center().x, view.bounds.top() + 19.),
+                egui::Align2::CENTER_CENTER,
+                "AI 精修计算中…",
+            );
+        }
+        Some((view.response, painter, rect, view.panning))
+    }
+}
+
+fn paint_canvas_badge(painter: &egui::Painter, pos: Pos2, align: egui::Align2, text: &str) {
+    let font = egui::FontId::proportional(12.);
+    let galley = painter.layout_no_wrap(crate::i18n::tr_str(text).into_owned(), font, Color32::WHITE);
+    let size = galley.size() + egui::vec2(18., 8.);
+    let rect = align.anchor_size(pos, size);
+    painter.rect(
+        rect,
+        11,
+        Color32::from_black_alpha(188),
+        egui::Stroke::new(1.0_f32, Color32::from_white_alpha(64)),
+        egui::StrokeKind::Inside,
+    );
+    painter.galley(rect.center() - galley.size() * 0.5, galley, Color32::WHITE);
+}

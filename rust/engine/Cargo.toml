@@ -1,0 +1,53 @@
+[package]
+name = "pm-engine"
+version = "0.1.0"
+edition = "2021"
+build = "build.rs"
+
+[lib]
+name = "pm_engine"
+path = "src/lib.rs"
+crate-type = ["rlib", "cdylib"]
+
+[[bin]]
+name = "visualcheck"
+path = "src/bin/visualcheck.rs"
+
+[[bin]]
+name = "wgpu_parity"
+path = "src/bin/wgpu_parity.rs"
+required-features = ["wgpu-backend"]
+
+[[bin]]
+name = "wgpu_bench"
+path = "src/bin/wgpu_bench.rs"
+required-features = ["wgpu-backend"]
+
+[build-dependencies]
+bindgen = "0.72"
+
+[dependencies]
+wgpu = { version = "24", optional = true }
+half = "2"
+jpeg-encoder = "0.6"
+turbojpeg = { version = "1", optional = true }
+anyhow = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+toml = "0.9"
+zstd = "0.13"
+flate2 = "1"
+pm-cache = { path = "../pm-cache" }
+pm-render-contract = { path = "../pm-render-contract" }
+pm-gpu-engine = { path = "../pm-gpu-engine", optional = true }
+image = { version = "0.25", default-features = false, features = ["jpeg", "png", "tiff", "webp"] }
+exr = "1.74"
+kamadak-exif = "0.6"
+lensfun = "0.7"
+
+[features]
+default = ["wgpu-backend"]
+native-capi = ["wgpu-backend"]
+wgpu-backend = ["dep:wgpu", "dep:pm-gpu-engine"]
+turbo = ["turbojpeg"]

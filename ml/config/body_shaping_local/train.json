@@ -1,0 +1,12 @@
+{
+  "precision": "fp32",
+  "epochs": 60,
+  "batch": 4,
+  "workers": 4,
+  "lr": 0.0003,
+  "weight_decay": 0.0001,
+  "dice_weight": 0.5,
+  "seed": 71,
+  "minimum_sources": 10000,
+  "checkpoint_every": 100
+}

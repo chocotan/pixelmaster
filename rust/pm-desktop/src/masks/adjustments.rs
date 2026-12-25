@@ -1,0 +1,343 @@
+use super::{record_key, targets, widgets::*, AI_RECORDS};
+use crate::{
+    adjust,
+    i18n::{is_en, tr, tr_str},
+};
+use egui::{vec2, Rect, Ui};
+use pm_engine::{
+    project::{CurveBank, PhotoEntry},
+    AdjustParams, PM_LOCAL_ADJUSTMENT_HSL_VALUES as HSL,
+};
+use pm_render_contract::{local_adjustment_record, LOCAL_ADJUSTMENT_VALUE_COUNT as CONTROLS};
+
+const LABELS: [&str; CONTROLS] = [
+    "曝光",
+    "对比度",
+    "亮度",
+    "高光",
+    "阴影",
+    "白场",
+    "黑场",
+    "纹理",
+    "清晰度",
+    "去朦胧",
+    "鲜艳度",
+    "饱和度",
+];
+
+fn legacy(p: &AdjustParams, record: usize) -> bool {
+    record < AI_RECORDS
+        && p.lt_semantic.round() >= 0.
+        && local_adjustment_record(p.lt_mask.round() as u8, p.lt_semantic.round() as u8)
+            == Some(record)
+}
+
+// The renderer falls back to legacy scalar controls only for an empty bank row.
+fn values(p: &AdjustParams, record: usize) -> [f32; CONTROLS] {
+    let row = &p.lt_adjustment_bank[record * CONTROLS..][..CONTROLS];
+    if legacy(p, record) && row.iter().all(|v| v.abs() <= f32::EPSILON) {
+        [
+            p.lt_exposure,
+            p.lt_contrast,
+            p.lt_brightness,
+            p.lt_highlights,
+            p.lt_shadows,
+            p.lt_whites,
+            p.lt_blacks,
+            p.lt_texture,
+            p.lt_clarity,
+            p.lt_dehaze,
+            p.lt_vibrance,
+            p.lt_saturation,
+        ]
+    } else {
+        row.try_into().unwrap()
+    }
+}
+
+pub(super) fn has_adjustments(photo: &PhotoEntry, record: usize) -> bool {
+    let p = &photo.params;
+    p.lt_curve_active[record] != 0
+        || photo.local_curves.contains_key(&(record as u8))
+        || values(p, record)
+            .iter()
+            .chain(&p.lt_hsl_bank[record * HSL..][..HSL])
+            .any(|v| v.abs() > f32::EPSILON)
+}
+
+pub(super) fn active(photo: &PhotoEntry, record: usize) -> bool {
+    if record < AI_RECORDS {
+        has_adjustments(photo, record)
+    } else {
+        photo.local_masks.get(record_key(record)).is_some() || has_adjustments(photo, record)
+    }
+}
+
+fn store(p: &mut AdjustParams, record: usize, controls: [f32; CONTROLS]) {
+    p.lt_adjustment_bank[record * CONTROLS..][..CONTROLS].copy_from_slice(&controls);
+    if legacy(p, record) {
+        p.lt_mask = 0.;
+        p.lt_semantic = 0.;
+    }
+}
+
+pub(super) fn clear(photo: &mut PhotoEntry, record: usize) {
+    store(&mut photo.params, record, [0.; CONTROLS]);
+    photo.params.lt_hsl_bank[record * HSL..][..HSL].fill(0.);
+    photo.params.lt_curve_active[record] = 0;
+    photo.local_curves.remove(&(record as u8));
+    if record < AI_RECORDS {
+        if let Some(map) = photo.local_masks.as_object_mut() {
+            map.remove(record_key(record));
+        }
+    }
+}
+
+pub(super) fn duplicate(photo: &mut PhotoEntry, src: usize, dst: usize) {
+    let controls = values(&photo.params, src);
+    clear(photo, dst);
+    let p = &mut photo.params;
+    store(p, dst, controls);
+    p.lt_hsl_bank
+        .copy_within(src * HSL..(src + 1) * HSL, dst * HSL);
+    p.lt_curve_active[dst] = p.lt_curve_active[src];
+    if let Some(curves) = photo.local_curves.get(&(src as u8)).cloned() {
+        photo.local_curves.insert(dst as u8, curves);
+    }
+}
+
+fn header(ui: &mut Ui, title: &str, open: &mut bool, modified: bool) -> bool {
+    let palette = Palette::get(ui.ctx());
+    let r = row(ui, 38.);
+    let toggle = hit(ui, r.with_max_x(r.right() - 26.));
+    if toggle.clicked() {
+        *open = !*open;
+    }
+    if toggle.hovered() || toggle.has_focus() {
+        ui.painter().rect_filled(r, 0, palette.raised);
+    }
+    icon(
+        ui,
+        r.with_max_x(r.left() + 14.),
+        if *open {
+            "chevron-down"
+        } else {
+            "chevron-right"
+        },
+        14.,
+        palette.subtle,
+    );
+    let text_rect = label(
+        ui,
+        r.with_min_x(r.left() + 20.),
+        title,
+        12.,
+        if modified { palette.text } else { palette.secondary },
+    );
+    if modified {
+        ui.painter().circle_filled(
+            egui::pos2(text_rect.right() + 7., r.center().y),
+            2.6,
+            palette.accent,
+        );
+    }
+    if modified {
+        let reset = Rect::from_center_size(r.right_center() - vec2(11., 0.), vec2(22., 22.));
+        let tip = if is_en() {
+            format!("Reset {}", tr_str(title))
+        } else {
+            format!("重置{title}")
+        };
+        action(ui, reset, "rotate-ccw", &tip).clicked()
+    } else {
+        false
+    }
+}
+
+pub(super) fn panel(
+    ui: &mut Ui,
+    photo: &mut PhotoEntry,
+    record: usize,
+    open: &mut [bool; 4],
+    axis: &mut usize,
+) -> bool {
+    let palette = Palette::get(ui.ctx());
+    let key = record as u8;
+    let any_modified = has_adjustments(photo, record);
+    line(ui);
+    let r = row(ui, 35.);
+    let target_title = targets::title(photo, record);
+    let title_text = if is_en() {
+        format!("Local · {}", tr_str(&target_title))
+    } else {
+        format!("局部调节 · {target_title}")
+    };
+    let title_rect = label(
+        ui,
+        r.with_max_x(r.right() - if is_en() { 62. } else { 56. }),
+        &title_text,
+        11.,
+        palette.text,
+    );
+    if any_modified {
+        ui.painter().circle_filled(
+            egui::pos2(
+                (title_rect.right() + 6.).min(r.right() - if is_en() { 60. } else { 54. }),
+                r.center().y,
+            ),
+            2.5,
+            palette.accent,
+        );
+    }
+    let reset_clicked = if any_modified {
+        let reset_w = if is_en() { 54. } else { 48. };
+        let reset = hit(ui, r.with_min_x(r.right() - reset_w)).on_hover_text(tr("重置当前蒙版局部参数"));
+        let color = if reset.hovered() || reset.has_focus() {
+            palette.accent
+        } else {
+            palette.secondary
+        };
+        icon(
+            ui,
+            Rect::from_center_size(
+                r.right_center() - vec2(if is_en() { 40. } else { 32. }, 0.),
+                vec2(12., 12.),
+            ),
+            "rotate-ccw",
+            12.,
+            color,
+        );
+        label(
+            ui,
+            r.with_min_x(r.right() - if is_en() { 29. } else { 21. }),
+            "重置",
+            10.,
+            color,
+        );
+        reset.clicked()
+    } else {
+        false
+    };
+    line(ui);
+    let p = &mut photo.params;
+    let mut controls = values(p, record);
+    let hsl = &mut p.lt_hsl_bank[record * HSL..][..HSL];
+    let mut changed = false;
+    for (idx, title) in ["影调", "颜色", "HSL", "曲线"].into_iter().enumerate() {
+        ui.push_id(title, |ui| {
+            let section_modified = match idx {
+                0 => controls[0..10].iter().any(|v| v.abs() > f32::EPSILON),
+                1 => controls[10..CONTROLS].iter().any(|v| v.abs() > f32::EPSILON),
+                2 => hsl.iter().any(|v| v.abs() > f32::EPSILON),
+                _ => p.lt_curve_active[record] != 0 || photo.local_curves.contains_key(&key),
+            };
+            let clear_section = header(ui, title, &mut open[idx], section_modified);
+            let show = open[idx];
+            if !show && !clear_section {
+                line(ui);
+                return;
+            }
+            if show {
+                ui.add_space(2.);
+            }
+            match idx {
+                0 | 1 => {
+                    let range = if idx == 0 { 0..10 } else { 10..CONTROLS };
+                    for i in range {
+                        if clear_section && controls[i] != 0. {
+                            controls[i] = 0.;
+                            changed = true;
+                        }
+                        if show {
+                            changed |= if i == 0 {
+                                adjust::local_exposure(ui, &mut controls[i])
+                            } else {
+                                adjust::slider(
+                                    ui,
+                                    LABELS[i],
+                                    &mut controls[i],
+                                    -100.0..=100.,
+                                    0.,
+                                    0,
+                                )
+                            };
+                            ui.add_space(4.);
+                        }
+                    }
+                }
+                2 => {
+                    if clear_section {
+                        changed |= hsl.iter().any(|&v| v != 0.);
+                        hsl.fill(0.);
+                    }
+                    if show {
+                        let axis_dirty = [0usize, 1, 2].map(|a| {
+                            hsl.chunks_exact(3).any(|row| row[a].abs() > f32::EPSILON)
+                        });
+                        let labels = [
+                            if axis_dirty[0] { "色相 ·" } else { "色相" },
+                            if axis_dirty[1] { "饱和度 ·" } else { "饱和度" },
+                            if axis_dirty[2] { "明亮度 ·" } else { "明亮度" },
+                        ];
+                        *axis = tabs(ui, labels, *axis);
+                        ui.add_space(6.);
+                        ui.push_id(*axis, |ui| {
+                            for (sector, row) in hsl.chunks_exact_mut(3).enumerate() {
+                                changed |= adjust::hsl_channel(ui, sector, *axis, &mut row[*axis]);
+                                ui.add_space(2.);
+                            }
+                        });
+                    }
+                }
+                _ => {
+                    if clear_section {
+                        changed |= photo.local_curves.remove(&key).is_some()
+                            || p.lt_curve_active[record] != 0;
+                        p.lt_curve_active[record] = 0;
+                    }
+                    if show {
+                        const IDENTITY: [(f32, f32); 2] = [(0., 0.), (1., 1.)];
+                        let mut new_bank: Option<CurveBank> = None;
+                        let bank = match photo.local_curves.get_mut(&key) {
+                            Some(bank) => bank,
+                            None => new_bank.insert(std::array::from_fn(|_| IDENTITY.to_vec())),
+                        };
+                        if adjust::curves(ui, bank) {
+                            if bank.iter().all(|curve| curve.as_slice() == IDENTITY) {
+                                photo.local_curves.remove(&key);
+                                p.lt_curve_active[record] = 0;
+                            } else {
+                                if let Some(bank) = new_bank {
+                                    photo.local_curves.insert(key, bank);
+                                }
+                                p.lt_curve_active[record] = 1;
+                            }
+                            changed = true;
+                        }
+                    }
+                }
+            }
+            if show {
+                ui.add_space(10.);
+            }
+            line(ui);
+        });
+    }
+    if reset_clicked {
+        changed = true;
+        clear(photo, record);
+    } else if changed {
+        store(p, record, controls);
+    }
+    if changed {
+        sync_snapshot(photo);
+    }
+    changed
+}
+
+// Keep the project's record fields and undo snapshots in sync with the banks.
+pub(super) fn sync_snapshot(photo: &mut PhotoEntry) {
+    let local = std::mem::take(&mut photo.local_curves);
+    let curves = std::mem::take(&mut photo.curves);
+    photo.set_editor_snapshot(photo.params, curves, &local);
+}

@@ -1,0 +1,388 @@
+// Port of tone_color.cpp:77-368. Input is the selected linear source mip.
+struct Params {
+    full_canvas: vec4<f32>,
+    tile_scale: vec4<f32>,
+    crop_x: vec4<f32>,
+    crop_y: vec4<f32>, // w: normalized 222 field + Catmull9
+    lens_leg: vec4<f32>,
+    effects: vec4<f32>,
+    resources: vec4<f32>,
+    reserved: vec4<f32>,
+    halo_fields: vec4<f32>,
+    mip_window: vec4<f32>,
+    render_window: vec4<f32>,
+}
+@group(0) @binding(0) var source: texture_2d<f32>;
+@group(0) @binding(1) var output: texture_storage_2d<rgba16float, write>;
+@group(0) @binding(2) var<uniform> params: Params;
+@group(0) @binding(3) var warp: texture_2d<f32>;
+// R = max(person channels 0,17,34,51)/255; G = background channel 11/255.
+@group(0) @binding(4) var person_mask: texture_2d<f32>;
+@group(0) @binding(5) var source_fields: texture_storage_2d<rgba32float, write>;
+struct OpticalLut {
+    flags: u32,
+    auto_crop_scale: f32,
+    optical_center_px: vec2<f32>,
+    inv_r_dist_px: f32,
+    r_max_dist: f32,
+    inv_r_vig_px: f32,
+    r_max_vig: f32,
+    tangential: vec2<f32>,
+    _pad: vec2<f32>,
+    distortion_scale: array<f32, 256>,
+    tca_r_scale: array<f32, 256>,
+    tca_b_scale: array<f32, 256>,
+    vignette_gain: array<f32, 256>,
+}
+@group(0) @binding(7) var<storage, read> optical_lut: OpticalLut;
+
+fn finite4(v: vec4<f32>) -> vec4<f32> {
+    return select(vec4<f32>(0.0), v, abs(v) <= vec4<f32>(65504.0));
+}
+fn smooth_unit(v: f32) -> f32 {
+    let t = clamp(v, 0.0, 1.0);
+    return t * t * (3.0 - 2.0 * t);
+}
+fn native_divide(n:vec2<f32>,d:vec2<f32>)->vec2<f32> {
+    let q=n/d;return q+fma(-q,d,n)/d;
+}
+fn cubic(v: f32) -> f32 { return (v * v - 1.0) * v; }
+fn source_at(p: vec2<i32>) -> vec4<f32> {
+    let whole = clamp(p, vec2<i32>(0), vec2<i32>(params.mip_window.xy) - 1);
+    return textureLoad(source, whole - vec2<i32>(params.mip_window.zw), 0);
+}
+@group(0) @binding(8) var source_linear: sampler;
+fn filtered_tap(p: vec2<f32>) -> vec4<f32> {
+    let whole = clamp(p, vec2<f32>(0.0), params.mip_window.xy - 1.0);
+    let local = whole - params.mip_window.zw + 0.5;
+    return textureSampleLevel(source, source_linear, local / params.render_window.zw, 0.0);
+}
+fn bilinear(p: vec2<f32>) -> vec4<f32> {
+    let i = vec2<i32>(floor(p));
+    let t = p - floor(p);
+    return mix(mix(source_at(i), source_at(i + vec2<i32>(1, 0)), t.x),
+               mix(source_at(i + vec2<i32>(0, 1)), source_at(i + vec2<i32>(1, 1)), t.x), t.y);
+}
+fn weights(t: f32) -> vec4<f32> {
+    return alpha_weights(t);
+}
+// Runtime +0 preserves Native SSE rounding when drivers fold constant-zero FMA.
+fn alpha_product(a: f32, b: f32) -> f32 { return fma(a, b, params.halo_fields.w); }
+fn alpha_weights(t: f32) -> vec4<f32> {
+    let t2 = alpha_product(t, t);
+    let half_t = alpha_product(0.5, t);
+    let three_halves_t = alpha_product(1.5, t);
+    return vec4<f32>(alpha_product(t, -0.5 + alpha_product(t, 1.0 - half_t)),
+        1.0 + alpha_product(t2, -2.5 + three_halves_t),
+        alpha_product(t, 0.5 + alpha_product(t, 2.0 - three_halves_t)),
+        alpha_product(t2, -0.5 + half_t));
+}
+fn catmull(p: vec2<f32>) -> vec4<f32> {
+    let i = vec2<i32>(floor(p));
+    let wx = weights(p.x - floor(p.x));
+    let wy = weights(p.y - floor(p.y));
+    let ax = alpha_weights(p.x - floor(p.x));
+    let ay = alpha_weights(p.y - floor(p.y));
+    var result = vec4<f32>(0.0);
+    var alpha = 0.0;
+    for (var row = 0; row < 4; row++) {
+        let y = i.y + row - 1;
+        let a = source_at(vec2<i32>(i.x - 1, y));
+        let b = source_at(vec2<i32>(i.x, y));
+        let c = source_at(vec2<i32>(i.x + 1, y));
+        let d = source_at(vec2<i32>(i.x + 2, y));
+        // The pinned SSE4.1 sampler rounds each RGB product, as for alpha below.
+        let r = fma(a,vec4f(wx.x),vec4f(0.)) + fma(b,vec4f(wx.y),vec4f(0.))
+              + fma(c,vec4f(wx.z),vec4f(0.)) + fma(d,vec4f(wx.w),vec4f(0.));
+        result += fma(r,vec4f(wy[row]),vec4f(0.));
+        let ar = alpha_product(a.a, ax.x) + alpha_product(b.a, ax.y)
+               + alpha_product(c.a, ax.z) + alpha_product(d.a, ax.w);
+        alpha += alpha_product(ar, ay[row]);
+    }
+    return max(vec4<f32>(result.rgb, alpha), vec4<f32>(0.0));
+}
+// p is already in whole-mip texel indices (uv * N - 0.5).
+fn catmull9(p: vec2<f32>) -> vec4<f32> {
+    let i = floor(p);
+    let wx = weights(p.x - i.x);
+    let wy = weights(p.y - i.y);
+    let xw = vec3<f32>(wx.x, wx.y + wx.z, wx.w);
+    let yw = vec3<f32>(wy.x, wy.y + wy.z, wy.w);
+    let xs = vec3<f32>(i.x - 1.0, i.x + wx.z / xw.y, i.x + 2.0);
+    let ys = vec3<f32>(i.y - 1.0, i.y + wy.z / yw.y, i.y + 2.0);
+    var result = vec4<f32>(0.0);
+    for (var y = 0; y < 3; y++) {
+        for (var x = 0; x < 3; x++) {
+            let tap = vec2<f32>(xs[x], ys[y]);
+            // The filterable pipeline specializes this call. Bounds always visit all four texels.
+            result += bilinear(tap) * (xw[x] * yw[y]);
+        }
+    }
+    return max(result, vec4<f32>(0.0));
+}
+fn warp_at(p: vec2<i32>) -> vec2<f32> {
+    return textureLoad(warp, clamp(p, vec2<i32>(0), vec2<i32>(textureDimensions(warp)) - 1), 0).xy;
+}
+fn displacement(p: vec2<f32>) -> vec2<f32> {
+    let i = vec2<i32>(floor(p));
+    let t = p - floor(p);
+    let v = mix(mix(warp_at(i), warp_at(i + vec2<i32>(1, 0)), t.x),
+                mix(warp_at(i + vec2<i32>(0, 1)), warp_at(i + vec2<i32>(1, 1)), t.x), t.y);
+    return finite4(vec4<f32>(v, 0.0, 0.0)).xy;
+}
+fn sample_optical_dist(r_norm: f32) -> f32 {
+    let u = clamp(r_norm / max(optical_lut.r_max_dist, 1e-20), 0.0, 1.0) * 255.0;
+    let i0 = min(u32(floor(u)), 255u);
+    let i1 = min(i0 + 1u, 255u);
+    let t = u - f32(i0);
+    let a = optical_lut.distortion_scale[i0];
+    return a + (optical_lut.distortion_scale[i1] - a) * t;
+}
+fn sample_optical_tca_r(r_norm: f32) -> f32 {
+    let u = clamp(r_norm / max(optical_lut.r_max_dist, 1e-20), 0.0, 1.0) * 255.0;
+    let i0 = min(u32(floor(u)), 255u);
+    let i1 = min(i0 + 1u, 255u);
+    let t = u - f32(i0);
+    let a = optical_lut.tca_r_scale[i0];
+    return a + (optical_lut.tca_r_scale[i1] - a) * t;
+}
+fn sample_optical_tca_b(r_norm: f32) -> f32 {
+    let u = clamp(r_norm / max(optical_lut.r_max_dist, 1e-20), 0.0, 1.0) * 255.0;
+    let i0 = min(u32(floor(u)), 255u);
+    let i1 = min(i0 + 1u, 255u);
+    let t = u - f32(i0);
+    let a = optical_lut.tca_b_scale[i0];
+    return a + (optical_lut.tca_b_scale[i1] - a) * t;
+}
+fn sample_optical_vig(r_norm: f32) -> f32 {
+    let u = clamp(r_norm / max(optical_lut.r_max_vig, 1e-20), 0.0, 1.0) * 255.0;
+    let i0 = min(u32(floor(u)), 255u);
+    let i1 = min(i0 + 1u, 255u);
+    let t = u - f32(i0);
+    let a = optical_lut.vignette_gain[i0];
+    return a + (optical_lut.vignette_gain[i1] - a) * t;
+}
+// xyz: full-source pixel indices + pre-stretch lens edge coverage.
+fn coordinates(pixel: vec2<u32>) -> vec4<f32> {
+    let full = params.full_canvas.xy;
+    let global = vec2<f32>(pixel) + params.tile_scale.xy + 0.5;
+    let uv = native_divide(global,params.full_canvas.zw);
+    var base = native_divide(fma(global,full,vec2<f32>(0.0)),params.full_canvas.zw) - 0.5;
+    if params.crop_x.w > 0.5 {
+        base = vec2<f32>(dot(params.crop_x.xy, uv) + params.crop_x.z,
+                         dot(params.crop_y.xy, uv) + params.crop_y.z) - 0.5;
+    }
+    let kd = clamp(params.lens_leg.x / 100.0, -1.0, 1.0);
+    var kv = clamp(params.lens_leg.y / 100.0, -1.0, 1.0) * 0.35;
+    var kh = clamp(params.lens_leg.z / 100.0, -1.0, 1.0) * 0.35;
+    if params.crop_x.w > 0.5 && (abs(kv) > 1e-4 || abs(kh) > 1e-4) {
+        let ax = params.crop_x.x / max(full.x, 1.0);
+        let bx = params.crop_x.y / max(full.x, 1.0);
+        let dy = params.crop_y.x / max(full.y, 1.0);
+        let ey = params.crop_y.y / max(full.y, 1.0);
+        let kv_in = kv;
+        let kh_in = kh;
+        if abs(ax) >= abs(dy) {
+            kv = kv_in * select(1.0, -1.0, ey < 0.0);
+            kh = kh_in * select(1.0, -1.0, ax < 0.0);
+        } else {
+            kv = kh_in * select(1.0, -1.0, dy < 0.0);
+            kh = kv_in * select(1.0, -1.0, bx < 0.0);
+        }
+    }
+    var bounds = 1.0;
+    if abs(kd) > 1e-4 || abs(kv) > 1e-4 || abs(kh) > 1e-4 {
+        let n = (base + 0.5) * params.reserved.zw * 2.0 - 1.0;
+        let denom = max(1.0 - kv * n.y - kh * n.x, 0.20);
+        let persp_scale = 1.0 / (1.0 + 0.35 * (abs(kv) + abs(kh)));
+        let pk = (n * persp_scale) / denom;
+        let aspect = full.x / full.y;
+        let a = pk * vec2<f32>(max(aspect, 1.0), max(1.0 / aspect, 1.0));
+        let max_r2 = 1.0 + max(aspect * aspect, 1.0 / (aspect * aspect));
+        let r2 = clamp(dot(a, a) / max(max_r2 * 0.5, 1.0), 0.0, 2.0);
+        // The division model keeps d(r * radius)/dr positive through signed +100.
+        let radius = (1.0 + 0.35 * max(-kd, 0.0) * r2)
+                   / ((1.0 + 0.35 * max(kd, 0.0) * r2) * (1.0 + 0.25 * max(-kd, 0.0)));
+        let warped = (pk * radius + 1.0) * 0.5;
+        base = warped * full - 0.5;
+        let feather = 1.5 / full;
+        bounds = smooth_unit((warped.x + feather.x) / feather.x)
+               * smooth_unit((1.0 + feather.x - warped.x) / feather.x)
+               * smooth_unit((warped.y + feather.y) / feather.y)
+               * smooth_unit((1.0 + feather.y - warped.y) / feather.y);
+    }
+    let opt_has_dist = (optical_lut.flags & 1u) != 0u;
+    let opt_has_geom = opt_has_dist || abs(optical_lut.auto_crop_scale - 1.0) > 1e-6;
+    if opt_has_geom {
+        let p = base + 0.5;
+        let dp = (p - optical_lut.optical_center_px) * optical_lut.auto_crop_scale;
+        var scale = 1.0;
+        if opt_has_dist {
+            let r_norm = length(dp) * optical_lut.inv_r_dist_px;
+            scale = sample_optical_dist(r_norm);
+        }
+        let warped_px = optical_lut.optical_center_px + dp * scale;
+        base = warped_px - 0.5;
+        let warped = warped_px / full;
+        let feather = 1.5 / full;
+        bounds *= smooth_unit((warped.x + feather.x) / feather.x)
+                * smooth_unit((1.0 + feather.x - warped.x) / feather.x)
+                * smooth_unit((warped.y + feather.y) / feather.y)
+                * smooth_unit((1.0 + feather.y - warped.y) / feather.y);
+    }
+    let leg = clamp(params.lens_leg.w / 100.0, -1.0, 1.0);
+    if abs(leg) > 1e-4 {
+        let v = clamp((base.y + 0.5) / full.y, 0.0, 1.0);
+        let res_min = 0.48 + 0.045 * leg;
+        let res_max = 0.92 - 0.030 * leg;
+        let len_inv = (res_max - res_min) / (0.92 - 0.48);
+        let start_inv = res_min / 0.48;
+        let end_inv = (1.0 - res_max) / (1.0 - 0.92);
+        let more = (end_inv - len_inv) - 0.25 * (len_inv - start_inv);
+        let less = (len_inv - start_inv) - 0.25 * more;
+        let ref_less = (0.65 * 0.5 * less) / 0.92;
+        var mapped: f32;
+        if v < 0.48 {
+            let r = v / 0.48;
+            mapped = r * res_min + (0.48 * 0.48 / 0.65) * cubic(r) * ref_less;
+        } else if v > 0.92 {
+            let pad = 1.0 - 0.92;
+            let r = (v - 0.92) / pad;
+            let inv = 1.0 - r;
+            mapped = inv * res_max + r + (pad * pad / 0.65) * cubic(inv) * more;
+        } else {
+            let seg = 0.92 - 0.48;
+            let r = (v - 0.48) / seg;
+            let inv = 1.0 - r;
+            mapped = inv * res_min + r * res_max + (seg * seg / 0.65)
+                   * (cubic(inv) * ref_less + cubic(r) * more);
+        }
+        base.y += (clamp(mapped, 0.0, 1.0) - v) * full.y;
+    }
+    let warp_p = native_divide(fma(base+0.5,vec2<f32>(textureDimensions(warp)),vec2<f32>(0.0)),full) - 0.5;
+    var disp = displacement(warp_p);
+    if params.crop_y.w > 0.5 { disp *= full; }
+    let displaced = base + disp;
+    let disp_len = length(disp);
+    if disp_len > 1e-4 && (abs(kd) > 1e-4 || opt_has_geom) {
+        let final_uv = (displaced + 0.5) / full;
+        let feather = 1.5 / full;
+        bounds = smooth_unit((final_uv.x + feather.x) / feather.x)
+               * smooth_unit((1.0 + feather.x - final_uv.x) / feather.x)
+               * smooth_unit((final_uv.y + feather.y) / feather.y)
+               * smooth_unit((1.0 + feather.y - final_uv.y) / feather.y);
+    }
+    return vec4<f32>(displaced, bounds, disp_len);
+}
+
+fn sample_geometry(coord: vec4<f32>) -> vec4<f32> {
+    let sample_p = native_divide(fma(coord.xy+0.5,params.mip_window.xy,vec2<f32>(0.0)),params.full_canvas.xy) - 0.5;
+    let opt_has_dist = (optical_lut.flags & 1u) != 0u;
+    let opt_has_tca = (optical_lut.flags & 2u) != 0u;
+    let opt_has_vig = (optical_lut.flags & 4u) != 0u;
+    let opt_has_geom = opt_has_dist || abs(optical_lut.auto_crop_scale - 1.0) > 1e-6;
+    var base: vec4<f32>;
+    if params.crop_y.w > 0.5 {
+        base = catmull9(sample_p);
+    } else if opt_has_dist || coord.w >= 0.25 {
+        base = catmull(sample_p);
+    } else {
+        base = bilinear(sample_p);
+        // Only apply Catmull-Rom where the dense warp actually displaces pixels; untouched regions
+        // remain identical to the identity bilinear path with a smooth transition across the boundary.
+        if coord.w > 1e-4 {
+            base = mix(base, catmull(sample_p), smoothstep(1e-4, 0.25, coord.w));
+        }
+    }
+    base = finite4(base);
+    var vig_gain = 1.0;
+    if opt_has_vig {
+        let vig_r = length((coord.xy + 0.5) - optical_lut.optical_center_px) * optical_lut.inv_r_vig_px;
+        vig_gain = sample_optical_vig(vig_r);
+    }
+    if all(params.effects == vec4<f32>(0.0)) && !opt_has_tca {
+        return vec4<f32>(base.rgb * vig_gain * coord.z, base.a);
+    }
+    let src_size = params.mip_window.xy;
+    let src_min = min(src_size.x, src_size.y);
+    let d = (sample_p + 0.5) / src_size - 0.5;
+    let pb = clamp(params.effects.x / 100.0, 0.0, 1.0);
+    let cd = clamp(params.effects.y / 100.0, 0.0, 1.0);
+    let ca = clamp(params.effects.z / 100.0, -1.0, 1.0);
+    let rb = clamp(params.effects.w / 100.0, 0.0, 1.0);
+    let mask_size = vec2<i32>(textureDimensions(person_mask));
+    let mask_p = clamp(vec2<i32>(floor((coord.xy + 0.5) * params.resources.xy)),
+                       vec2<i32>(0), mask_size - 1);
+    let mask = textureLoad(person_mask, mask_p, 0).rg;
+    var bg = smooth_unit((length(d) - 0.22) / 0.38);
+    if mask.r > 0.01 || mask.g > 0.01 { bg = 1.0 - clamp(mask.r, 0.0, 1.0); }
+    let bokeh = pb * 0.014 * src_min * bg;
+    let radial = d * (rb * 0.14 * max(length(d) - 0.08, 0.0) * src_min);
+    var opt_tca_r = vec2<f32>(0.0);
+    var opt_tca_b = vec2<f32>(0.0);
+    if opt_has_tca {
+        let sensor_dp = (coord.xy + 0.5) - optical_lut.optical_center_px;
+        let r_tca = length(sensor_dp) * optical_lut.inv_r_dist_px;
+        let mip_scale = params.mip_window.xy / params.full_canvas.xy;
+        opt_tca_r = sensor_dp * (sample_optical_tca_r(r_tca) - 1.0) * mip_scale;
+        opt_tca_b = sensor_dp * (sample_optical_tca_b(r_tca) - 1.0) * mip_scale;
+    }
+    let lens_active = abs(clamp(params.lens_leg.x / 100.0, -1.0, 1.0)) > 1e-4
+        || abs(clamp(params.lens_leg.y / 100.0, -1.0, 1.0) * 0.35) > 1e-4
+        || abs(clamp(params.lens_leg.z / 100.0, -1.0, 1.0) * 0.35) > 1e-4
+        || opt_has_geom
+        || opt_has_vig;
+    var result = base;
+    for (var c = 0; c < 3; c++) {
+        let shift = select(select(0.0, cd * 0.025 - ca * 0.008, c == 2), -cd * 0.025 + ca * 0.008, c == 0);
+        let disp_active = abs(shift) > 1e-6;
+        let opt_tca_shift = select(select(vec2<f32>(0.0), opt_tca_b, c == 2), opt_tca_r, c == 0);
+        let opt_tca_channel = opt_has_tca && c != 1;
+        var eff = sample_p;
+        var disp = base[c];
+        if disp_active { eff += d * src_min * shift; }
+        if opt_tca_channel { eff += opt_tca_shift; }
+        if opt_tca_channel {
+            disp = catmull(eff)[c];
+        } else if disp_active {
+            disp = bilinear(eff)[c];
+        }
+        var radial_value = disp;
+        if rb > 0.001 {
+            radial_value = (disp + bilinear(eff - radial * 0.333333)[c]
+                + bilinear(eff - radial * 0.666667)[c] + bilinear(eff - radial)[c]) * 0.25;
+        }
+        var portrait_value = disp;
+        if bokeh > 0.25 {
+            portrait_value = (disp + bilinear(eff + vec2<f32>(bokeh, 0.0))[c]
+                + bilinear(eff - vec2<f32>(bokeh, 0.0))[c]
+                + bilinear(eff + vec2<f32>(0.0, bokeh))[c]
+                + bilinear(eff - vec2<f32>(0.0, bokeh))[c]) * 0.2;
+        }
+        var blurred = disp;
+        if rb > 0.001 && pb > 0.001 { blurred = (portrait_value * pb + radial_value * rb) / max(pb + rb, 1e-4); }
+        else if rb > 0.001 { blurred = radial_value; }
+        else if pb > 0.001 { blurred = portrait_value; }
+        if rb > 0.001 || pb > 0.001 || disp_active || opt_tca_channel || lens_active {
+            result[c] = finite4(vec4<f32>(blurred))[0] * vig_gain * coord.z;
+        }
+    }
+    return result;
+}
+
+@compute @workgroup_size(8, 8)
+fn main(@builtin(global_invocation_id) invocation: vec3<u32>) {
+    let size = textureDimensions(output);
+    if any(invocation.xy >= size) { return; }
+    let coord = coordinates(invocation.xy);
+    let halo = u32(params.halo_fields.x);
+    if params.halo_fields.y > 0.5 {
+        let full_fields = params.halo_fields.z > 0.5;
+        let core_pixel = select(invocation.xy - vec2<u32>(halo), invocation.xy, full_fields);
+        if (full_fields || all(invocation.xy >= vec2<u32>(halo))) && all(core_pixel < textureDimensions(source_fields)) {
+            textureStore(source_fields, vec2<i32>(core_pixel),
+                vec4<f32>((coord.xy + 0.5) * params.reserved.zw, 0.0, coord.z));
+        }
+    }
+    textureStore(output, vec2<i32>(invocation.xy), sample_geometry(coord));
+}

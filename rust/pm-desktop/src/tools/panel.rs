@@ -1,0 +1,113 @@
+mod liquify;
+mod repair;
+mod widgets;
+
+use super::{Action, Tool, Tools};
+use egui::{Key, Ui};
+
+impl Tools {
+    pub fn stamp_status(&self) -> &'static str {
+        if self.picking {
+            "正在取样"
+        } else if self.stamp.source.is_some() {
+            "已取样"
+        } else {
+            "等待取样"
+        }
+    }
+
+    pub fn panel(
+        &mut self,
+        ui: &mut Ui,
+        tool: Tool,
+        busy: bool,
+        tool_pending: bool,
+    ) -> Option<Action> {
+        self.history_request = None;
+        let action = ui
+            .push_id(tool, |ui| {
+                ui.spacing_mut().item_spacing = egui::Vec2::ZERO;
+                (tool.spec().panel)(self, ui, tool, busy, tool_pending)
+            })
+            .inner;
+        // Escape can clear egui focus before the next pass reaches the slider.
+        self.editing_text = editing_text(ui);
+        action
+    }
+
+    pub fn shortcuts(&mut self, ui: &Ui, tool: Tool) -> Option<bool> {
+        // Workspace skips canvas input while panning or viewing the original.
+        if self.drag.is_some()
+            && (!ui.is_enabled()
+                || ui.input(|i| !i.focused || i.key_down(Key::Space) || i.key_down(Key::Backslash)))
+        {
+            self.cancel_stroke();
+        }
+        if !ui.is_enabled()
+            || self.editing_text
+            || editing_text(ui)
+            || ui.memory(|m| m.any_popup_open() || m.top_modal_layer().is_some())
+        {
+            return None;
+        }
+        let outcome = ui.input(|i| {
+            if !i.focused || i.modifiers.command || i.modifiers.alt || i.modifiers.ctrl {
+                return None;
+            }
+            if !i.modifiers.shift {
+                let pressed = |key| {
+                    i.events.iter().any(|e| matches!(e,
+                    egui::Event::Key { key: k, pressed: true, repeat: false, .. } if *k == key
+                ))
+                };
+                if pressed(Key::Escape) && (self.drag.is_some() || self.picking) {
+                    self.cancel_stroke();
+                    return Some((Key::Escape, None));
+                }
+                if !i.pointer.any_down() && self.drag.is_none() {
+                    if pressed(Key::Escape) {
+                        return Some((Key::Escape, Some(false)));
+                    }
+                    if pressed(Key::Enter) {
+                        return Some((Key::Enter, Some(true)));
+                    }
+                }
+            }
+            let dir = |left, right| i.num_presses(right) as f32 - i.num_presses(left) as f32;
+            let brackets = dir(Key::OpenBracket, Key::CloseBracket);
+            let shift = i.modifiers.shift;
+            if tool == Tool::Liquify {
+                let pressure = dir(Key::OpenCurlyBracket, Key::CloseCurlyBracket)
+                    + if shift { brackets } else { 0. };
+                self.pressure = (self.pressure + 5. * pressure).clamp(1., 100.);
+                if !shift && brackets != 0. {
+                    let step = (self.size * 0.12).clamp(2.0, 120.0);
+                    self.size = (self.size + step * brackets).clamp(10., self.liquify_max_size());
+                }
+            } else if !shift && brackets != 0. {
+                let step = (self.repair_size * 0.12).clamp(1.0, 20.0);
+                self.repair_size = (self.repair_size + step * brackets).clamp(1., 250.);
+            }
+            None
+        });
+        if let Some((key, result)) = outcome {
+            ui.ctx()
+                .input_mut(|i| i.consume_key(egui::Modifiers::NONE, key));
+            return result;
+        }
+        None
+    }
+
+    pub fn stroke_active(&self) -> bool {
+        self.drag.is_some()
+    }
+
+    pub fn can_reset_liquify(&self) -> bool {
+        self.liquify.is_active() || self.mask.is_some() || self.pin_edges
+    }
+}
+
+fn editing_text(ui: &Ui) -> bool {
+    ui.memory(|m| m.focused())
+        .is_some_and(|id| egui::TextEdit::load_state(ui.ctx(), id).is_some())
+}

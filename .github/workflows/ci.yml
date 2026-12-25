@@ -1,0 +1,58 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_BUILD_JOBS: 2
+  CARGO_PROFILE_DEV_DEBUG: 0
+  TURBOJPEG_SOURCE: vendor
+
+jobs:
+  desktop:
+    name: Desktop build (${{ matrix.target }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-24.04
+            target: x86_64-unknown-linux-gnu
+          - os: macos-15
+            target: aarch64-apple-darwin
+          - os: windows-2025
+            target: x86_64-pc-windows-msvc
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          # Cone mode includes Cargo.toml and Cargo.lock at the repository root.
+          sparse-checkout: |
+            .github/actions/setup-desktop
+            rust
+            config
+            ml/config/body_parsing
+      - uses: ./.github/actions/setup-desktop
+        with:
+          target: ${{ matrix.target }}
+      - name: Build and link the desktop executable
+        run: cargo build --locked --target ${{ matrix.target }} -p pm-desktop --bin pm-desktop --features local-retouch
+      - name: Check default (no local-retouch) desktop build
+        if: runner.os == 'Linux'
+        run: cargo check --locked --target ${{ matrix.target }} -p pm-desktop --bin pm-desktop
+      - name: Run existing CPU contract and WGSL checks
+        if: runner.os == 'Linux'
+        run: |
+          cargo test --locked --target ${{ matrix.target }} -p pm-render-contract --lib
+          cargo test --locked --target ${{ matrix.target }} -p pm-gpu-engine --test shaders
