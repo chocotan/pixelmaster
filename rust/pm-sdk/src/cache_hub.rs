@@ -228,6 +228,7 @@ impl SessionCacheHub {
     }
 
     /// Cumulative async work can cross render boundaries; never sum it into foreground wall time.
+    #[cfg(test)]
     pub(crate) fn request_cache_write_stats(&self) -> crate::retouch::RequestCacheWriteStats {
         self.sparse_persistence.as_ref().map(|writer| writer.stats()).unwrap_or_default()
     }

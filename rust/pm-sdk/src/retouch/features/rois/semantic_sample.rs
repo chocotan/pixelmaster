@@ -86,6 +86,7 @@ impl Context {
         self.semantic_point(x, y).mask(slot, semantic)
     }
 
+    #[cfg(test)]
     pub(in crate::retouch::features) fn protection(&self, x: f64, y: f64, slot: usize) -> f32 {
         self.semantic_point(x, y).protection(slot)
     }

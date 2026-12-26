@@ -205,7 +205,9 @@ impl CoreResources {
             if let Some(placeholder)=source.mips.iter().chain(self.window_sources.iter()).find(|t|t.key.format==format) {
                 return Ok((placeholder.texture.clone(),key,true));
             }
-            anyhow::ensure!(!direct, "display ROI requires a prepared source window");
+            if direct {
+                return Err(crate::DisplayRoiNotResident("display ROI requires a prepared source window").into());
+            }
             let placeholder=pool.acquire(&ctx.device,TextureKey {width:1,height:1,format})?;
             let texture=placeholder.texture.clone();self.window_sources.push(placeholder);
             return Ok((texture,key,true));

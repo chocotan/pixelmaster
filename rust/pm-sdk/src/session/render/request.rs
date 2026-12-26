@@ -4,6 +4,7 @@ use execution::TypedRenderCommand;
 
 impl Session {
     /// Shared numerical provenance; file/content digests are supplied by the existing cacheHub.
+    #[cfg(test)]
     pub(crate) fn render_material_identity(&self, params: &AdjustParams, retouch_dir: Option<&Path>) -> Result<execution::ArtifactKey> {
         self.render_material_identity_with_analysis(params, retouch_dir, true)
     }
@@ -27,6 +28,7 @@ impl Session {
         Ok(execution::ArtifactKey::new("render/l1-material-scope", 1, &[&fields]))
     }
 
+    #[cfg(test)]
     pub(crate) fn render_material_identity_with_analysis(&self, params: &AdjustParams, retouch_dir: Option<&Path>, uses_analysis: bool) -> Result<execution::ArtifactKey> {
         let uses_analysis = uses_analysis || masks::skin_texture::requested(params);
         let source = self.doc.source_sha256.zip(self.doc.path.as_deref())

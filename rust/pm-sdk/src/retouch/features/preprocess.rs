@@ -105,6 +105,7 @@ pub(super) fn geometry_digest_with_optical(
     ))?))
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct RetouchPreprocessStats {
     pub scheduled_jobs: u64,
@@ -344,6 +345,7 @@ impl RetouchPreprocessCache {
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn stats(&self) -> RetouchPreprocessStats {
         let state = self.state.lock().unwrap_or_else(|p| p.into_inner());
         RetouchPreprocessStats {
@@ -848,6 +850,7 @@ impl Session {
         self.cache_hub.retouch_preprocess().invalidate();
     }
 
+    #[cfg(test)]
     pub(crate) fn retouch_preprocess_stats(&self) -> RetouchPreprocessStats {
         self.cache_hub.retouch_preprocess().stats()
     }

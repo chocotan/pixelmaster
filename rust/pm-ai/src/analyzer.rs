@@ -846,7 +846,7 @@ mod tests {
                 std::fs::remove_file(path).unwrap();
             }
         }
-        let mut analyzer = NativePhotoAnalyzer::new_cpu(&dir);
+        let analyzer = NativePhotoAnalyzer::new_cpu(&dir);
         let proxy = image::RgbImage::new(10, 8);
         assert!(analyzer.infer_body_conditions(&proxy, &[]).unwrap().is_empty());
         assert!(analyzer.infer_body_shaping_materials(&proxy, &[], &[]).unwrap().is_empty());
@@ -873,7 +873,7 @@ mod tests {
             .join(format!("pm-body-route-{}-{}", std::process::id(),
             std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
         std::fs::create_dir_all(&dir).unwrap();
-        let mut analyzer = NativePhotoAnalyzer::new_cpu(&dir);
+        let analyzer = NativePhotoAnalyzer::new_cpu(&dir);
         let proxy = image::RgbImage::new(10, 8);
         let face = Face {
             bbox: [1.0, 1.0, 8.0, 7.0], score: 1.0, kps: [[0.0; 2]; 5],

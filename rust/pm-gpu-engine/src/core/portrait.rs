@@ -47,19 +47,6 @@ pub(super) struct PortraitStage {
     assets: Option<[PoolTexture; 2]>,
 }
 impl PortraitStage {
-    pub(crate) fn prewarm_interactive(&mut self, ctx: &GpuContext, pool: &mut TexturePool) -> Result<bool> {
-        let mut built = self.beauty.prewarm(ctx, pool)?;
-        if self.skin.is_none() {
-            self.skin = Some(SkinTonePass::new(ctx)?);
-            built = true;
-        }
-        if self.makeup.is_none() {
-            self.makeup = Some(MakeupPass::new(ctx)?);
-            built = true;
-        }
-        Ok(built)
-    }
-
     pub(crate) fn prewarm_all(&mut self, ctx: &GpuContext, pool: &mut TexturePool) -> Result<usize> {
         let mut count = 0usize;
         if self.beauty.prewarm(ctx, pool)? {

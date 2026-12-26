@@ -99,13 +99,19 @@
 
 ## 下载安装
 
-前往 **[GitHub Releases](../../releases)** 获取对应平台的**开箱即用发布包**（由 GitHub Actions 自动构建并附带 `SHA256SUMS.txt`，默认包含 ONNX Runtime 与已审核本地模型，解压后运行 `pm-desktop` 即可）：
+前往 **[GitHub Releases](../../releases)** 获取对应平台的**开箱即用发布包**（由 GitHub Actions 自动构建并附带 `SHA256SUMS.txt`，默认包含 ONNX Runtime 与已审核本地模型，无需手动下载模型）：
 
 | 平台 | 发布归档 | 渲染与 AI 后端 | 当前状态 |
 |---|---|---|---|
-| **Linux (x64)** | `PixelMaster-<version>-linux-x64.tar.gz` | Vulkan 渲染 · CUDA / CPU 推理 | 实机完整验证 |
+| **Linux (x64)** | `PixelMaster-<version>-linux-x64.AppImage` | Vulkan 渲染 · CUDA / CPU 推理 | 实机完整验证 |
 | **macOS (Apple Silicon)** | `PixelMaster-<version>-macos-arm64.tar.gz` | Metal 渲染 · CoreML / CPU 推理 | GitHub Actions 自动构建 |
 | **Windows (x64)** | `PixelMaster-<version>-windows-x64.zip` | DirectX 12 / Vulkan · CUDA / CPU 推理 | GitHub Actions 自动构建 |
+
+Linux AppImage 直接赋予执行权限后即可运行（若环境无 FUSE，可附加 `--appimage-extract-and-run`）：
+
+```bash
+chmod +x PixelMaster-*-linux-x64.AppImage && ./PixelMaster-*-linux-x64.AppImage
+```
 
 > 桌面端 AI 推理默认 `Auto`：Linux / Windows 优先尝试与渲染 GPU 匹配的 CUDA，macOS 尝试 CoreML，加速后端不可用时自动回退 CPU；设置 `PM_AI_CPU=1` 可强制纯 CPU 推理而不影响 wgpu 渲染。Linux 运行需具备可用 Vulkan 驱动与图形会话（X11 / Wayland），建议安装 `fontconfig` 及 Noto Sans CJK 中文字体。
 

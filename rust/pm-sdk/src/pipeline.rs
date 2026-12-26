@@ -485,6 +485,7 @@ pub(crate) fn analysis_summary(analysis: &PhotoAnalysis, from_cache: bool) -> An
 /// Make `analysis` the session's current analysis: upload every sidecar for
 /// all faces and reset the per-render caches so the next render re-applies
 /// the active face and geometry exactly as after a fresh analysis.
+#[cfg(test)]
 pub(crate) fn install_analysis(
     guard: &mut Session,
     analysis: Arc<PhotoAnalysis>,

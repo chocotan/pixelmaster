@@ -263,12 +263,19 @@ impl Session {
                 sdk.retouch.begin_private_file_cache()?;
             }
             if compose {
-                let source_exif = session
-                    .borrow()
-                    .doc
-                    .path
-                    .as_deref()
-                    .and_then(pm_engine::read_source_exif_tiff_bytes);
+                let source_exif = {
+                    let sdk = session.borrow();
+                    sdk.doc
+                        .path
+                        .as_deref()
+                        .and_then(pm_engine::read_source_exif_tiff_bytes)
+                        .or_else(|| {
+                            sdk.doc
+                                .decoded
+                                .as_ref()
+                                .and_then(|d| pm_engine::build_exif_tiff_from_info(&d.exif))
+                        })
+                };
                 let request = ExportFileRequest {
                     params: &native_params, backend: &backend, sdk_material: &material,
                     cancellation_generation: current.operation.cancellation_generation(),

@@ -114,51 +114,6 @@ impl CorePipeline {
         })
     }
 
-    pub(crate) fn prewarm_portrait_preparation(
-        &mut self, ctx: &GpuContext, pool: &mut TexturePool,
-    ) -> Result<bool> {
-        let mut built = self.portrait.prewarm_interactive(ctx, pool)?;
-        // First active portrait beauty/skin request promotes the core pipeline to Rgba32Float.
-        // Prewarm the F32 passes alongside S3 composition so the first slider drag never compiles them.
-        let cache = ctx.pipeline_cache();
-        let f32_built = ctx.with_validation_scope("CorePipeline F32 portrait prewarm", |device, _| {
-            let mut any = false;
-            if self.geometry_f32.is_none() {
-                pool.reserve_pipeline_asset_delta(GeometryPass::IMMUTABLE_ASSET_BYTES)?;
-                self.geometry_f32 = Some(GeometryPass::new_for_format_cached(
-                    device,
-                    wgpu::TextureFormat::Rgba32Float,
-                    cache,
-                ));
-                any = true;
-            }
-            if self.denoise_f32.is_none() {
-                self.denoise_f32 = Some(DenoiseDehazePass::build(
-                    device,
-                    wgpu::TextureFormat::Rgba32Float,
-                    cache,
-                ));
-                any = true;
-            }
-            if self.tone_f32.is_none() {
-                let delta = TonePass::IMMUTABLE_ASSET_BYTES + 64;
-                pool.reserve_pipeline_asset_delta(delta)?;
-                self.tone_f32 = Some(TonePass::new_for_format_cached(
-                    device,
-                    wgpu::TextureFormat::Rgba32Float,
-                    cache,
-                ));
-                any = true;
-            }
-            Ok(any)
-        })?;
-        if f32_built {
-            ctx.mark_pipeline_cache_dirty();
-            built = true;
-        }
-        Ok(built)
-    }
-
     pub fn prewarm_all(
         &mut self,
         ctx: &GpuContext,

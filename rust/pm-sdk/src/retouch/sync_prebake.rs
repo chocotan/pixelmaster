@@ -172,13 +172,6 @@ impl SyncEpochGuard {
         ))?;
         Ok(sha256_bytes(&bytes))
     }
-
-    pub fn is_current(&self, active_project_epoch: u64, active_target_epoch: u64, active_recipe: &Recipe) -> bool {
-        if self.project_epoch != active_project_epoch || self.target_epoch != active_target_epoch {
-            return false;
-        }
-        Self::recipe_digest(active_recipe).is_ok_and(|d| d == self.final_recipe_digest)
-    }
 }
 
 #[allow(dead_code)]

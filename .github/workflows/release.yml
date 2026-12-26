@@ -58,7 +58,7 @@ jobs:
             if ! gh release view "$VERSION" >/dev/null 2>&1; then
               gh release create "$VERSION" --verify-tag --draft \
                 --title "PixelMaster Studio $VERSION" \
-                --notes "Native Rust desktop release (Linux x64 / macOS Apple Silicon / Windows x64) with bundled ONNX Runtime 1.32.0 and full AI portrait/beauty models from Hugging Face ($HF_MODEL_REPO). Extract and run \`pm-desktop\` directly — no manual model download required. Source: $GITHUB_SERVER_URL/$GH_REPO/tree/$GITHUB_SHA"
+                --notes "Native Rust desktop release (Linux x64 \`.AppImage\` / macOS Apple Silicon \`.tar.gz\` / Windows x64 \`.zip\`) with bundled ONNX Runtime 1.32.0 and full AI portrait/beauty models from Hugging Face ($HF_MODEL_REPO). On Linux run \`chmod +x PixelMaster-$VERSION-linux-x64.AppImage && ./PixelMaster-$VERSION-linux-x64.AppImage\` (on macOS/Windows extract and run \`pm-desktop\`) — no manual model download required. Source: $GITHUB_SERVER_URL/$GH_REPO/tree/$GITHUB_SHA"
             fi
           else
             VERSION="${INPUT_VERSION:-dev-${GITHUB_SHA:0:12}}"
@@ -115,9 +115,17 @@ jobs:
         with:
           target: ${{ matrix.target }}
 
-      - name: Install patchelf (Linux)
+      - name: Install Linux AppImage packaging tools
         if: matrix.platform == 'linux'
-        run: sudo apt-get install -y --no-install-recommends patchelf
+        run: |
+          set -euo pipefail
+          sudo apt-get install -y --no-install-recommends patchelf squashfs-tools file
+          tool="$RUNNER_TEMP/appimagetool-x86_64.AppImage"
+          curl -fsSL 'https://github.com/AppImage/appimagetool/releases/download/1.9.1/appimagetool-x86_64.AppImage' -o "$tool"
+          echo "ed4ce84f0d9caff66f50bcca6ff6f35aae54ce8135408b3fa33abfc3cb384eb0  $tool" | sha256sum -c -
+          chmod +x "$tool"
+          echo "APPIMAGETOOL=$tool" >> "$GITHUB_ENV"
+          echo "APPIMAGE_EXTRACT_AND_RUN=1" >> "$GITHUB_ENV"
 
       - name: Install Hugging Face download client
         if: github.event_name != 'workflow_dispatch' || inputs.bundle_models
@@ -164,8 +172,16 @@ jobs:
           VERSION: ${{ needs.prepare.outputs.version }}
         run: |
           set -euo pipefail
-          archive=(dist/PixelMaster-"$VERSION"-*.tar.gz)
-          gh release upload "$VERSION" "${archive[0]}" --clobber
+          shopt -s nullglob
+          archives=(
+            dist/PixelMaster-"$VERSION"-*.AppImage
+            dist/PixelMaster-"$VERSION"-*.tar.gz
+          )
+          if [[ ${#archives[@]} -eq 0 ]]; then
+            echo "Missing Unix release archive under dist/" >&2
+            exit 1
+          fi
+          gh release upload "$VERSION" "${archives[@]}" --clobber
 
       - name: Upload platform bundle to GitHub Release (Windows)
         if: matrix.platform == 'windows' && needs.prepare.outputs.is_tag == 'true'

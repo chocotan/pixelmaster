@@ -37,6 +37,7 @@ use pm_render_contract::semantics::{
     Bank, FACE_PROTECTION,
 };
 
+#[cfg(test)]
 pub(crate) fn build_local_overlay_rgba_for_params(
     analysis: &PhotoAnalysis,
     params: &pm_engine::AdjustParams,

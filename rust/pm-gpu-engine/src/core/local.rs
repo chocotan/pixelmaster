@@ -47,9 +47,6 @@ pub(super) struct LocalStage {
     cache: Option<Cached>,
 }
 impl LocalStage {
-    pub fn new(device: &wgpu::Device) -> Self {
-        Self::new_cached(device, None)
-    }
     pub fn new_cached(device: &wgpu::Device, cache: Option<&wgpu::PipelineCache>) -> Self {
         Self {
             pass: LocalControlsPass::new_cached(device, cache),

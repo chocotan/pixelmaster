@@ -218,6 +218,7 @@ impl SparseDeltaPersistence {
         })
     }
 
+    #[cfg(test)]
     pub(crate) fn stats(&self) -> RequestCacheWriteStats {
         self.stats.lock().unwrap_or_else(|p| p.into_inner()).clone()
     }

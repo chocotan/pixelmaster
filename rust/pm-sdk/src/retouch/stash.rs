@@ -152,6 +152,7 @@ impl RetouchRuntime {
         self.makeup_protect_masks.clear();
     }
 
+    #[cfg(test)]
     pub(crate) fn clear(&mut self) {
         self.invalidate_active_photo_preserving_l2();
         self.photo_l2_lru.clear();

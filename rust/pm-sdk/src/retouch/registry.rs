@@ -405,13 +405,6 @@ pub(crate) fn registered_prepare_stages() -> Vec<&'static StageSpec> {
     stages
 }
 
-pub(crate) fn registered_model_warmup_stages() -> Vec<&'static StageSpec> {
-    let mut stages: Vec<_> = STAGE_SPECS.iter()
-        .filter(|s| s.warmup().model_priority.is_some()).collect();
-    stages.sort_by_key(|s| (s.warmup().model_priority, stage_exec_pos(s.id.index())));
-    stages
-}
-
 // Canonical anatomical warp footprints referenced declaratively in `STAGE_SPECS`.
 // Skin, blemish, deoil, makeup, plump, and contour stages keep eye/mouth inner cores protected;
 // eye-only edits (`eyeSize`, `eyeWidth`, `eyeHeight`, `eyeTilt`, etc.) never perturb them.

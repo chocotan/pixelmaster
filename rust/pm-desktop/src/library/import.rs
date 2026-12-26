@@ -206,6 +206,7 @@ fn derive_project_name(top_dirs: &[PathBuf], raw_inputs: &[PathBuf], photos: &[P
 enum DirKey {
     #[cfg(unix)]
     Inode(u64, u64),
+    #[cfg(not(unix))]
     Path(PathBuf),
 }
 

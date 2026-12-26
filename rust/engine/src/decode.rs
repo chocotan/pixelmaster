@@ -374,11 +374,7 @@ fn extract_exif_subject_distance(exif: &exif::Exif) -> f32 {
 }
 
 fn read_exif_with_distance(path: &Path) -> (ExifInfo, f32) {
-    let Ok(file) = std::fs::File::open(path) else {
-        return (ExifInfo::default(), 0.0);
-    };
-    let mut reader = std::io::BufReader::new(file);
-    let Ok(exif) = exif::Reader::new().read_from_container(&mut reader) else {
+    let Some(exif) = crate::exif_export::read_source_exif(path) else {
         return (ExifInfo::default(), 0.0);
     };
     let get = |tag: exif::Tag| {

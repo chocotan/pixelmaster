@@ -934,14 +934,7 @@ impl Desktop {
         }
         let labels = groups.summary_labels();
         let summary = labels.join(" · ");
-        let source_name = source
-            .path
-            .file_name()
-            .unwrap_or_default()
-            .to_string_lossy()
-            .into_owned();
         self.workspace.copied = Some(CopiedSettings {
-            source_name,
             source_is_raw: is_raw_path(&source.path),
             params: source.params,
             curves: source.curves.clone(),

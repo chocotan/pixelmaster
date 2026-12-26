@@ -43,6 +43,7 @@ impl BeautyStore {
     }
 }
 impl SidecarStore {
+    #[cfg(test)]
     pub(crate) fn beauty_frame(&mut self, ctx: &GpuContext, pool: &mut TexturePool, source: &SourcePyramid) -> Result<BeautyFrame> {
         self.beauty_frame_with_hlf(ctx, pool, source, false)
     }

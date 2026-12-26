@@ -62,7 +62,6 @@ impl SourcePyramid {
         timing.finish(true);
         Ok(source)
     }
-    pub(crate) fn is_lazy_blended(&self) -> bool { self.lazy_blend.is_some() }
     pub fn content_identity(&self) -> (u64,u64,u64) { (self.identity.0,self.identity.1,self.generation) }
     pub fn is_f32(&self) -> bool { self.reader.is_some() }
     pub(crate) fn alpha_is_wide(&self) -> bool {

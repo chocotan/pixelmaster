@@ -52,6 +52,20 @@ pub struct GpuFrame {
     pub mip: u32,
 }
 
+/// Expected non-fatal miss when direct UI-thread display grading needs a large source
+/// window or geometry tile that is not currently resident in VRAM; callers fall back to
+/// the asynchronous worker viewport render.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DisplayRoiNotResident(pub &'static str);
+
+impl std::fmt::Display for DisplayRoiNotResident {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.0)
+    }
+}
+
+impl std::error::Error for DisplayRoiNotResident {}
+
 pub struct WgpuRenderEngine {
     context: GpuContext,
     sampler: BasicSampler,

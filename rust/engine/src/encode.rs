@@ -147,81 +147,10 @@ pub(crate) fn png_iccp_srgb_chunk() -> &'static [u8] {
     })
 }
 
-/// Extract raw TIFF-header EXIF bytes from `source_path` (JPEG/RAW/TIFF/PNG/HEIF), resetting
-/// the Primary IFD `Orientation` tag (`0x0112`) to `1` (Normal) so upright exported pixels are
-/// never double-rotated by viewers. Returns `None` if absent or > 65,520 bytes.
-pub fn read_source_exif_tiff_bytes(source_path: &std::path::Path) -> Option<Vec<u8>> {
-    let file = std::fs::File::open(source_path).ok()?;
-    let mut reader = std::io::BufReader::new(file);
-    let parsed = exif::Reader::new().read_from_container(&mut reader).ok()?;
-    let raw = parsed.buf();
-    if raw.len() < 16 || raw.len() > 65_520 {
-        return None;
-    }
-    let mut buf = raw.to_vec();
-    reset_exif_orientation_to_normal(&mut buf);
-    Some(buf)
-}
-
-/// Reset Primary IFD Orientation tag (`0x0112`, SHORT, count=1) in-place to `1` (Normal).
-fn reset_exif_orientation_to_normal(buf: &mut [u8]) {
-    let le = match buf.get(0..4) {
-        Some(b"II\x2a\x00") => true,
-        Some(b"MM\x00\x2a") => false,
-        _ => return,
-    };
-    let read_u16 = |b: &[u8], o: usize| -> Option<u16> {
-        let s: [u8; 2] = b.get(o..o + 2)?.try_into().ok()?;
-        Some(if le { u16::from_le_bytes(s) } else { u16::from_be_bytes(s) })
-    };
-    let read_u32 = |b: &[u8], o: usize| -> Option<u32> {
-        let s: [u8; 4] = b.get(o..o + 4)?.try_into().ok()?;
-        Some(if le { u32::from_le_bytes(s) } else { u32::from_be_bytes(s) })
-    };
-    let Some(ifd0) = read_u32(buf, 4).map(|v| v as usize) else { return };
-    let Some(count) = read_u16(buf, ifd0).map(|v| v as usize) else { return };
-    for i in 0..count {
-        let entry = ifd0 + 2 + i * 12;
-        if entry + 12 > buf.len() {
-            break;
-        }
-        if read_u16(buf, entry) == Some(0x0112)
-            && read_u16(buf, entry + 2) == Some(3)
-            && read_u32(buf, entry + 4) == Some(1)
-        {
-            let one = if le { 1u16.to_le_bytes() } else { 1u16.to_be_bytes() };
-            buf[entry + 8] = one[0];
-            buf[entry + 9] = one[1];
-            break;
-        }
-    }
-}
-
-/// Extract clean ASCII metadata tags `(Make, Model, DateTime)` from a raw TIFF-header EXIF block
-/// for standalone TIFF export IFD tags (271, 272, 306).
-pub(crate) fn extract_tiff_ascii_exif(exif_tiff: &[u8]) -> (Option<String>, Option<String>, Option<String>) {
-    let Ok(parsed) = exif::Reader::new().read_raw(exif_tiff.to_vec()) else {
-        return (None, None, None);
-    };
-    let read_ascii = |tag: exif::Tag| -> Option<String> {
-        let field = parsed.get_field(tag, exif::In::PRIMARY)?;
-        if let exif::Value::Ascii(vecs) = &field.value {
-            let s = vecs
-                .first()
-                .map(|v| String::from_utf8_lossy(v).trim_matches('\0').trim().to_string())
-                .unwrap_or_default();
-            if !s.is_empty() {
-                return Some(s);
-            }
-        }
-        None
-    };
-    (
-        read_ascii(exif::Tag::Make),
-        read_ascii(exif::Tag::Model),
-        read_ascii(exif::Tag::DateTimeOriginal).or_else(|| read_ascii(exif::Tag::DateTime)),
-    )
-}
+pub use crate::exif_export::{
+    build_exif_tiff_from_info, read_source_exif_tiff_bytes,
+};
+pub(crate) use crate::exif_export::{build_tiff_exif_subifd, extract_tiff_ascii_exif};
 
 /// Optional SIMD encoder (feature `turbo`).
 #[cfg(feature = "turbo")]

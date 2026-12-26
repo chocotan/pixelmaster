@@ -46,11 +46,12 @@ pub use render_types::*;
 pub use backend::RenderBackend;
 #[cfg(feature = "wgpu-backend")]
 pub use backend::WgpuBackend;
-pub use pm_gpu_engine::{default_gpu_cache_dir, PipelineCacheSlot};
+pub use pm_gpu_engine::{default_gpu_cache_dir, DisplayRoiNotResident, PipelineCacheSlot};
 mod color_math;
 pub(crate) use color_math::calibration_matrix;
 mod encode;
-pub use encode::{encode_jpeg, read_source_exif_tiff_bytes};
+mod exif_export;
+pub use encode::{build_exif_tiff_from_info, encode_jpeg, read_source_exif_tiff_bytes};
 #[cfg(feature = "turbo")]
 pub use encode::encode_jpeg_turbo;
 

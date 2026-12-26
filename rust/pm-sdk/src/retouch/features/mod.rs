@@ -1,7 +1,9 @@
 use super::*;
 use anyhow::Context as _;
 use pm_ai::{analyzer::PhotoAnalysis, retouch_endpoint::SourceMask};
-use pm_engine::crop::{CropFrame, SourceSize};
+#[cfg(test)]
+use pm_engine::crop::CropFrame;
+use pm_engine::crop::SourceSize;
 use pm_render_contract::semantics::{BANK_STRIDE, DENSE_SLOTS, PERSON_SLOTS, SEMANTICS_PER_SLOT};
 
 mod cw_v6;
@@ -43,7 +45,7 @@ pub(super) use delta::{
     QYG_GLINT_ACT_LO, QYG_GLINT_ATTENUATION,
 };
 #[allow(unused_imports)]
-pub(super) use source_crop::{compose_hd_running_roi, resize_base_roi, resized_source_for_stage};
+pub(super) use source_crop::{resize_base_roi, resized_source_for_stage};
 pub(super) use textured::Textured;
 use crate::retouch::makeup_protect::build_makeup_protect_proxy;
 use crate::retouch::registry::{is_tiled_stage, StageId};
@@ -158,6 +160,7 @@ pub(crate) struct Context {
     pub(in crate::retouch) slot_faces: [i32; PERSON_SLOTS],
     slots: Vec<SlotLayout>,
     background: Vec<u8>,
+    #[cfg(test)]
     pub(crate) crop: CropFrame,
     pub(crate) canvas: (u32, u32),
     pub(crate) origin: [u32; 2],
@@ -271,6 +274,8 @@ impl Context {
                 height: analysis.source_height,
             })
             .map_err(|e| anyhow!(e))?;
+        #[cfg(not(test))]
+        let _ = crop;
         let makeup_protect = p.makeup_protect > 0.5;
         let makeup_proxy = if makeup_protect {
             build_makeup_protect_proxy(&analysis, p.active_face)
@@ -288,6 +293,7 @@ impl Context {
             slots,
             background,
             analysis,
+            #[cfg(test)]
             crop,
             canvas,
             origin: [0, 0],

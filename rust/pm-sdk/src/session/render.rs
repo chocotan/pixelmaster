@@ -67,7 +67,13 @@ impl Session {
         // Never park the window thread. The existing worker fallback can queue the same intent.
         let Some(_work) = work_admission::try_display(&gpu, target.width(), target.height(), || self.cancel.check())?
             else { return Ok(false); };
-        engine.render_display(target, &params, tile)?;
+        match engine.render_display(target, &params, tile) {
+            Ok(()) => {}
+            Err(err) if err.downcast_ref::<pm_engine::DisplayRoiNotResident>().is_some() => {
+                return Ok(false);
+            }
+            Err(err) => return Err(err),
+        }
         self.sync.base_preview_cache=None;
         self.sync.base_preview_artifact=None;
         Ok(true)

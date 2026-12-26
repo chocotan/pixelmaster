@@ -76,7 +76,6 @@ impl SyncGroups {
 
 #[derive(Clone)]
 pub(super) struct CopiedSettings {
-    pub source_name: String,
     pub source_is_raw: bool,
     pub params: pm_engine::AdjustParams,
     pub curves: pm_engine::project::CurveBank,

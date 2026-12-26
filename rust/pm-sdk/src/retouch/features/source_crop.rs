@@ -97,35 +97,6 @@ pub(in crate::retouch) fn resized_source_for_stage(
     Ok(arc)
 }
 
-/// Transfer upstream canonical deltas (plus super-resolved `Blemish` high-frequency residual when
-/// active) onto a native full-resolution L1 crop so downstream HD ROI stages (e.g. `Qyg` 512px)
-/// keep crisp pinpoint highlights while respecting earlier face-skin edits.
-#[allow(clippy::too_many_arguments)]
-pub(in crate::retouch) fn compose_hd_running_roi(
-    cache: &Cache,
-    stage: usize,
-    strengths: &[f32; COUNT],
-    running_rgb: &[f32],
-    base_rgb: &[f32],
-    full_w: usize,
-    hd_base: &SourceRgb,
-    rect: [u32; 4],
-    edge: usize,
-) -> Result<SourceRgb> {
-    compose_hd_running_roi_with_sub(
-        cache,
-        stage,
-        strengths,
-        SparseSubParams::default(),
-        running_rgb,
-        base_rgb,
-        full_w,
-        hd_base,
-        rect,
-        edge,
-    )
-}
-
 #[allow(clippy::too_many_arguments)]
 pub(in crate::retouch) fn compose_hd_running_roi_with_sub(
     cache: &Cache,

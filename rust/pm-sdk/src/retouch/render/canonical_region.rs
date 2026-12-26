@@ -506,8 +506,13 @@ impl Session {
         if !enabled_with_dir(params, self.config.retouch_models_dir.as_deref()) {
             // Native beauty still needs its full-canvas statistics.
             if display_source_params(native).is_some() { return Ok(false); }
-            engine.render_display(target, &hp, Some(tile))?;
-            return Ok(true);
+            match engine.render_display(target, &hp, Some(tile)) {
+                Ok(()) => return Ok(true),
+                Err(err) if err.downcast_ref::<pm_engine::DisplayRoiNotResident>().is_some() => {
+                    return Ok(false);
+                }
+                Err(err) => return Err(err),
+            }
         }
         let Some(material) = &self.retouch.zoom_material else { return Ok(false) };
         if tile.0[0] < material.canonical.width || tile.0[1] < material.canonical.height
@@ -522,7 +527,13 @@ impl Session {
             usage: wgpu::TextureUsages::STORAGE_BINDING | wgpu::TextureUsages::TEXTURE_BINDING,
             view_formats: &[],
         });
-        engine.render_display(&input, &hp, Some(tile))?;
+        match engine.render_display(&input, &hp, Some(tile)) {
+            Ok(()) => {}
+            Err(err) if err.downcast_ref::<pm_engine::DisplayRoiNotResident>().is_some() => {
+                return Ok(false);
+            }
+            Err(err) => return Err(err),
+        }
         gpu.submit(device, queue, &input, target, tile.0, [tile.1[0], tile.1[1]]);
         Ok(true)
     }

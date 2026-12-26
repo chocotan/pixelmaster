@@ -26,7 +26,6 @@ struct JawSubmentalGeom {
     jaw_w: f32,
     pts: [[f32; 2]; 17],
     shifted: [[f32; 2]; 17],
-    sigma: f32,
     inv_2sig2: f32,
     pad2: f32,
 }
@@ -62,7 +61,6 @@ impl JawSubmentalGeom {
             jaw_w,
             pts,
             shifted,
-            sigma,
             inv_2sig2,
             pad2: pad * pad,
         })

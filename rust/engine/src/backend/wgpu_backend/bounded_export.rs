@@ -551,14 +551,17 @@ fn encode_tiff(pixels: &mut RasterReader, file: &mut PrivateOutput,
         b.push(0);
         ascii_fields.push((272, b));
     }
-    ascii_fields.push((305, b"PixelMaster\0".to_vec()));
+    ascii_fields.push((305, b"PixelMaster Studio\0".to_vec()));
     if let Some(s) = dt_str {
         let mut b = s.into_bytes();
         b.push(0);
         ascii_fields.push((306, b));
     }
+    let has_exif_subifd = exif_tiff
+        .and_then(|raw| crate::encode::build_tiff_exif_subifd(raw, 0))
+        .is_some();
     let ifd_offset = u32::try_from(pos)?;
-    let num_tags = 13u16 + ascii_fields.len() as u16;
+    let num_tags = 13u16 + ascii_fields.len() as u16 + u16::from(has_exif_subifd);
     let extra_start = ifd_offset + 2 + u32::from(num_tags) * 12 + 4;
     let mut cursor = extra_start;
     let bps_offset = cursor; // 4 * u16 = 8 bytes
@@ -585,6 +588,13 @@ fn encode_tiff(pixels: &mut RasterReader, file: &mut PrivateOutput,
         }
     }
     let icc_offset = cursor;
+    let icc_padded_len = (icc.len() as u32) + ((icc.len() as u32) % 2);
+    let exif_subifd_offset = icc_offset + icc_padded_len;
+    let exif_subifd = if has_exif_subifd {
+        exif_tiff.and_then(|raw| crate::encode::build_tiff_exif_subifd(raw, exif_subifd_offset))
+    } else {
+        None
+    };
     let offsets_val = if num_strips == 1 { strip_offsets[0] } else { offsets_offset };
     let counts_val = if num_strips == 1 { strip_counts[0] } else { counts_offset };
     let mut tags: Vec<(u16, u16, u32, u32)> = vec![
@@ -602,6 +612,9 @@ fn encode_tiff(pixels: &mut RasterReader, file: &mut PrivateOutput,
         (338, 3, 1, 2), // Unassociated alpha
         (34675, 7, icc.len() as u32, icc_offset), // ICCProfile (UNDEFINED)
     ];
+    if exif_subifd.is_some() {
+        tags.push((34665, 4, 1, exif_subifd_offset)); // ExifIFDPointer (LONG)
+    }
     for (tag, len, val) in ascii_offsets {
         tags.push((tag, 2, len, val)); // ASCII
     }
@@ -630,6 +643,12 @@ fn encode_tiff(pixels: &mut RasterReader, file: &mut PrivateOutput,
         }
     }
     out.write_all(icc)?;
+    if let Some(subifd) = &exif_subifd {
+        if icc.len() % 2 != 0 {
+            out.write_all(&[0u8])?;
+        }
+        out.write_all(subifd)?;
+    }
     out.flush()?;
     let inner = out.into_inner().map_err(|e| e.into_error())?;
     inner.seek(std::io::SeekFrom::Start(4))?;

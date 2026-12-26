@@ -96,13 +96,18 @@ def bundle_linux(binary: Path, out_dir: Path) -> list[str]:
             queue.append(dst)
             print(f"[deps]   bundled {soname} <- {resolved}", flush=True)
 
-    for target in [binary, *bundled]:
+    rel = os.path.relpath(out_dir.resolve(), binary.parent.resolve())
+    rel_posix = Path(rel).as_posix()
+    binary_rpath = "$ORIGIN" if rel_posix == "." else f"$ORIGIN/{rel_posix}:$ORIGIN"
+
+    run(["patchelf", "--force-rpath", "--set-rpath", binary_rpath, str(binary)])
+    for target in bundled:
         run(["patchelf", "--force-rpath", "--set-rpath", "$ORIGIN", str(target)])
 
     rpath_out = run(["patchelf", "--print-rpath", str(binary)], capture=True).strip()
     print(f"[deps] Linux RPATH on {binary.name}: {rpath_out} ({len(bundled)} deps bundled)", flush=True)
-    if "$ORIGIN" not in rpath_out:
-        raise RuntimeError(f"Expected $ORIGIN in RPATH of {binary}, got: {rpath_out}")
+    if "$ORIGIN" not in rpath_out or (rel_posix != "." and f"$ORIGIN/{rel_posix}" not in rpath_out):
+        raise RuntimeError(f"Expected {binary_rpath} in RPATH of {binary}, got: {rpath_out}")
     return sorted(seen)
 
 

@@ -41,6 +41,7 @@ fn cpu_phase_trace(phase: &str, roi: Roi, edge: usize, started: std::time::Insta
 }
 
 /// Build and cache an `edge x edge` ROI semantic mask + exact pixel allow-gate for `roi`.
+#[cfg(test)]
 pub(super) fn roi_mask_cached(
     cache: &mut Cache,
     roi: Roi,

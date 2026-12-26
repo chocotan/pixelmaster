@@ -32,7 +32,9 @@ mod rebuild_tests;
 mod refiners;
 pub(crate) mod registry;
 mod request_cache;
-pub(crate) use request_cache::{RequestCacheWriteStats, SparseDeltaPersistence};
+#[cfg(test)]
+pub(crate) use request_cache::RequestCacheWriteStats;
+pub(crate) use request_cache::SparseDeltaPersistence;
 mod snapshot;
 mod stash;
 #[cfg(feature = "local-retouch")]

@@ -21,7 +21,9 @@ use identity::{compute_sparse_roi_manifest_identity, PayloadKind};
 use std::sync::Arc;
 use std::time::Instant;
 use store::get_sparse_feature_deltas;
-pub(crate) use writer::{RequestCacheWriteStats, SparseDeltaPersistence};
+#[cfg(test)]
+pub(crate) use writer::RequestCacheWriteStats;
+pub(crate) use writer::SparseDeltaPersistence;
 
 struct CacheWorkTimer {
     hub: Arc<SessionCacheHub>,
