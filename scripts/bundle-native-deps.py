@@ -192,8 +192,14 @@ def bundle_macos(binary: Path, out_dir: Path, ort_dir: Path | None = None) -> li
     while queue:
         source, inherited = queue.pop(0)
         dst = staged[source]
-        run(["lipo", str(source), "-verify_arch", "arm64"])
-        deps, paths = macos_load_commands(source)
+        archs = run(["lipo", "-archs", str(dst)], capture=True).split()
+        if "arm64" not in archs:
+            raise RuntimeError(f"Missing arm64 slice in {dst}: {archs}")
+        if len(archs) > 1:
+            thinned = dst.with_name(dst.name + ".arm64")
+            run(["lipo", str(dst), "-thin", "arm64", "-output", str(thinned)])
+            thinned.replace(dst)
+        deps, paths = macos_load_commands(dst)
         rpaths = [macos_path(p, source, binary) for p in paths] + inherited
         if source == binary:
             queue.extend((p, rpaths) for p in roots[1:])
@@ -227,6 +233,8 @@ def bundle_macos(binary: Path, out_dir: Path, ort_dir: Path | None = None) -> li
             resolved = resolve_macos(dep, target, binary, [])
             if resolved is not None and (not dep.startswith("@loader_path/") or resolved not in targets):
                 raise RuntimeError(f"External macOS dependency {dep} in {target}")
+        subprocess.run(["codesign", "--remove-signature", str(target)], check=False)
+        os.utime(target, None)
         run(["codesign", "--force", "--sign", "-", "--timestamp=none", str(target)])
         run(["codesign", "--verify", "--strict", str(target)])
     for target in targets:

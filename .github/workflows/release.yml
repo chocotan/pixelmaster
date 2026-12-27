@@ -140,6 +140,10 @@ jobs:
           cargo test --locked -p pm-render-contract --lib
           cargo test --locked -p pm-gpu-engine --test shaders
 
+      - name: Synchronize macOS runner clock before codesign
+        if: matrix.platform == 'macos'
+        run: sudo sntp -sS time.apple.com || sudo sntp -sS time.windows.com || true
+
       - name: Build and package desktop bundle (Unix)
         if: matrix.platform != 'windows'
         env:
