@@ -1,12 +1,160 @@
 use crate::retouch::dsp::{fill_smooth_ellipse, smoothstep};
 use crate::retouch::features::{Context, Roi};
+use pm_ai::anatomy::{lm106, lm194};
 
-/// 106-landmark eyebrow index set (both brows).
-pub(crate) const BOTH_BROW_LANDMARKS: [usize; 18] = [
-    43, 44, 45, 46, 47, 48, 49, 50, 51, 97, 98, 99, 100, 101, 102, 103, 104, 105,
-];
+/// Returns `true` when `lm` uses the native `lm194` (`>= 142` pts) layout.
+#[inline]
+pub(crate) fn is_lm194(lm: &[[f32; 2]]) -> bool {
+    lm.len() >= lm194::BASE_142
+}
 
-/// Project a face's 106 landmarks into the `edge x edge` ROI pixel coordinate frame.
+/// Returns `true` when `lm` has a supported facial topology (`lm194` native or `lm106` synthetic fallback).
+#[inline]
+pub(crate) fn has_supported_landmarks(lm: &[[f32; 2]]) -> bool {
+    is_lm194(lm) || lm.len() == lm106::COUNT
+}
+
+#[inline]
+pub(crate) fn left_eye_outer(lm: &[[f32; 2]]) -> [f32; 2] {
+    if is_lm194(lm) { lm[lm194::LEFT_EYE_OUTER] } else { lm[lm106::LEFT_EYE_OUTER] }
+}
+
+#[inline]
+pub(crate) fn left_eye_inner(lm: &[[f32; 2]]) -> [f32; 2] {
+    if is_lm194(lm) { lm[lm194::LEFT_EYE_INNER] } else { lm[lm106::LEFT_EYE_INNER] }
+}
+
+#[inline]
+pub(crate) fn left_eye_top(lm: &[[f32; 2]]) -> [f32; 2] {
+    if is_lm194(lm) { lm[lm194::LEFT_EYE_TOP] } else { lm[lm106::LEFT_EYE_TOP] }
+}
+
+#[inline]
+pub(crate) fn left_eye_bottom(lm: &[[f32; 2]]) -> [f32; 2] {
+    if is_lm194(lm) { lm[lm194::LEFT_EYE_BOTTOM] } else { lm[lm106::LEFT_EYE_BOTTOM] }
+}
+
+#[inline]
+pub(crate) fn right_eye_outer(lm: &[[f32; 2]]) -> [f32; 2] {
+    if is_lm194(lm) { lm[lm194::RIGHT_EYE_OUTER] } else { lm[lm106::RIGHT_EYE_OUTER] }
+}
+
+#[inline]
+pub(crate) fn right_eye_inner(lm: &[[f32; 2]]) -> [f32; 2] {
+    if is_lm194(lm) { lm[lm194::RIGHT_EYE_INNER] } else { lm[lm106::RIGHT_EYE_INNER] }
+}
+
+#[inline]
+pub(crate) fn right_eye_top(lm: &[[f32; 2]]) -> [f32; 2] {
+    if is_lm194(lm) { lm[lm194::RIGHT_EYE_TOP] } else { lm[lm106::RIGHT_EYE_TOP] }
+}
+
+#[inline]
+pub(crate) fn right_eye_bottom(lm: &[[f32; 2]]) -> [f32; 2] {
+    if is_lm194(lm) { lm[lm194::RIGHT_EYE_BOTTOM] } else { lm[lm106::RIGHT_EYE_BOTTOM] }
+}
+
+#[inline]
+pub(crate) fn nose_bridge_top(lm: &[[f32; 2]]) -> [f32; 2] {
+    if is_lm194(lm) { lm[lm194::NOSE_BRIDGE_TOP] } else { lm[lm106::NOSE_BRIDGE_TOP] }
+}
+
+#[inline]
+pub(crate) fn nose_bridge_lower(lm: &[[f32; 2]]) -> [f32; 2] {
+    if is_lm194(lm) { lm[lm194::NOSE_BRIDGE_LOWER] } else { lm[lm106::NOSE_BRIDGE_LOWER] }
+}
+
+#[inline]
+pub(crate) fn nose_tip(lm: &[[f32; 2]]) -> [f32; 2] {
+    if is_lm194(lm) { lm[lm194::NOSE_TIP] } else { lm[lm106::NOSE_TIP] }
+}
+
+#[inline]
+pub(crate) fn nose_subnasale(lm: &[[f32; 2]]) -> [f32; 2] {
+    if is_lm194(lm) { lm[lm194::NOSE_SUBNASALE] } else { lm[lm106::NOSE_SUBNASALE] }
+}
+
+#[inline]
+pub(crate) fn nose_left_wing(lm: &[[f32; 2]]) -> [f32; 2] {
+    if is_lm194(lm) { lm[lm194::NOSE_LEFT_WING] } else { lm[lm106::NOSE_LEFT_WING] }
+}
+
+#[inline]
+pub(crate) fn nose_right_wing(lm: &[[f32; 2]]) -> [f32; 2] {
+    if is_lm194(lm) { lm[lm194::NOSE_RIGHT_WING] } else { lm[lm106::NOSE_RIGHT_WING] }
+}
+
+/// `(outer_alar_base, inner_nostril_anchor)` for viewer-left nostril.
+#[inline]
+pub(crate) fn nose_left_nostril_pair(lm: &[[f32; 2]]) -> ([f32; 2], [f32; 2]) {
+    if is_lm194(lm) {
+        (lm[lm194::NOSE_LEFT_NOSTRIL_OUTER], lm[lm194::NOSE_LEFT_NOSTRIL_CENTER])
+    } else {
+        (lm[lm106::NOSE_LEFT_NOSTRIL], lm[lm106::NOSE_LEFT_NOSTRIL + 1])
+    }
+}
+
+/// `(outer_alar_base, inner_nostril_anchor)` for viewer-right nostril.
+#[inline]
+pub(crate) fn nose_right_nostril_pair(lm: &[[f32; 2]]) -> ([f32; 2], [f32; 2]) {
+    if is_lm194(lm) {
+        (lm[lm194::NOSE_RIGHT_NOSTRIL_OUTER], lm[lm194::NOSE_RIGHT_NOSTRIL_CENTER])
+    } else {
+        (lm[lm106::NOSE_RIGHT_NOSTRIL], lm[lm106::NOSE_RIGHT_NOSTRIL + 1])
+    }
+}
+
+#[inline]
+pub(crate) fn mouth_left_corner(lm: &[[f32; 2]]) -> [f32; 2] {
+    if is_lm194(lm) { lm[lm194::MOUTH_LEFT_CORNER] } else { lm[lm106::MOUTH_LEFT_CORNER] }
+}
+
+#[inline]
+pub(crate) fn mouth_right_corner(lm: &[[f32; 2]]) -> [f32; 2] {
+    if is_lm194(lm) { lm[lm194::MOUTH_RIGHT_CORNER] } else { lm[lm106::MOUTH_RIGHT_CORNER] }
+}
+
+#[inline]
+pub(crate) fn mouth_upper_center(lm: &[[f32; 2]]) -> [f32; 2] {
+    if is_lm194(lm) { lm[lm194::MOUTH_UPPER_CENTER] } else { lm[lm106::MOUTH_UPPER_CENTER] }
+}
+
+#[inline]
+pub(crate) fn chin_tip(lm: &[[f32; 2]]) -> [f32; 2] {
+    if is_lm194(lm) { lm[lm194::CHIN_TIP] } else { lm[lm106::CHIN_TIP] }
+}
+
+/// Lowest (maximum `v`) vertical coordinate across both eyebrows in `frame`.
+#[inline]
+pub(crate) fn max_brow_v(lm: &[[f32; 2]], frame: &HeadFrame) -> f32 {
+    if is_lm194(lm) {
+        lm[lm194::BROWS]
+            .iter()
+            .map(|&p| frame.proj_v(p))
+            .fold(f32::NEG_INFINITY, f32::max)
+    } else {
+        lm106::BOTH_BROWS
+            .iter()
+            .map(|&i| frame.proj_v(lm[i]))
+            .fold(f32::NEG_INFINITY, f32::max)
+    }
+}
+
+/// 17-point lower jawline chain: left jaw angle -> chin tip (index 8) -> right jaw angle.
+pub(crate) fn jaw_lower_17(lm: &[[f32; 2]]) -> [[f32; 2]; 17] {
+    if is_lm194(lm) {
+        std::array::from_fn(|k| lm[lm194::JAW_LOWER_17.start + k])
+    } else {
+        const LM106_JAW_CHAIN: [usize; 17] = [
+            16, 2, 3, 4, 5, 6, 7, 8, 0, 24, 23, 22, 21, 20, 19, 18, 32,
+        ];
+        LM106_JAW_CHAIN.map(|idx| lm[idx])
+    }
+}
+
+/// Project a face's landmarks into the `edge x edge` ROI pixel coordinate frame.
+/// Prefers native `face.landmarks_194` (`>= 142` pts) and falls back to `face.landmarks`
+/// (`106` pts) only when synthetic test fixtures omit `landmarks_194`.
 pub(crate) fn face_landmarks_in_roi(
     context: &Context,
     roi: Roi,
@@ -16,17 +164,25 @@ pub(crate) fn face_landmarks_in_roi(
     let face_id = context.slot_faces[roi.slot];
     let fid = usize::try_from(face_id).ok()?;
     let face = context.analysis.context.faces.get(fid)?;
-    if face.landmarks.len() != 106 {
+    let src_pts: &[[f32; 2]] = if let Some(pts) = face
+        .landmarks_194
+        .as_deref()
+        .filter(|p| p.len() >= lm194::BASE_142)
+    {
+        pts
+    } else if face.landmarks.len() == lm106::COUNT {
+        &face.landmarks
+    } else {
         return None;
-    }
+    };
     let [l, t, r, b] = rect;
     let rw = (r.saturating_sub(l)).max(1) as f64;
     let rh = (b.saturating_sub(t)).max(1) as f64;
     let edge_f = edge as f64;
     let ox = (l + context.origin[0]) as f64;
     let oy = (t + context.origin[1]) as f64;
-    let mut pts = Vec::with_capacity(106);
-    for &[sx, sy] in &face.landmarks {
+    let mut pts = Vec::with_capacity(src_pts.len());
+    for &[sx, sy] in src_pts {
         if !sx.is_finite() || !sy.is_finite() {
             return None;
         }
@@ -55,11 +211,13 @@ pub(crate) struct HeadFrame {
 impl HeadFrame {
     /// Construct a head-roll-aware frame anchored at `origin` with `ey` oriented toward `down_ref`.
     pub(crate) fn from_landmarks(lm: &[[f32; 2]], origin: [f32; 2], down_ref: [f32; 2]) -> Option<Self> {
-        if lm.len() != 106 {
+        if !has_supported_landmarks(lm) {
             return None;
         }
-        let eye_l = [(lm[35][0] + lm[39][0]) * 0.5, (lm[35][1] + lm[39][1]) * 0.5];
-        let eye_r = [(lm[89][0] + lm[93][0]) * 0.5, (lm[89][1] + lm[93][1]) * 0.5];
+        let (lo, li) = (left_eye_outer(lm), left_eye_inner(lm));
+        let (ri, ro) = (right_eye_inner(lm), right_eye_outer(lm));
+        let eye_l = [(lo[0] + li[0]) * 0.5, (lo[1] + li[1]) * 0.5];
+        let eye_r = [(ri[0] + ro[0]) * 0.5, (ri[1] + ro[1]) * 0.5];
         let vx = eye_r[0] - eye_l[0];
         let vy = eye_r[1] - eye_l[1];
         let inter_eye = vx.hypot(vy);
@@ -80,8 +238,10 @@ impl HeadFrame {
     }
 
     pub(crate) fn eye_mid(lm: &[[f32; 2]]) -> [f32; 2] {
-        let eye_l = [(lm[35][0] + lm[39][0]) * 0.5, (lm[35][1] + lm[39][1]) * 0.5];
-        let eye_r = [(lm[89][0] + lm[93][0]) * 0.5, (lm[89][1] + lm[93][1]) * 0.5];
+        let (lo, li) = (left_eye_outer(lm), left_eye_inner(lm));
+        let (ri, ro) = (right_eye_inner(lm), right_eye_outer(lm));
+        let eye_l = [(lo[0] + li[0]) * 0.5, (lo[1] + li[1]) * 0.5];
+        let eye_r = [(ri[0] + ro[0]) * 0.5, (ri[1] + ro[1]) * 0.5];
         [(eye_l[0] + eye_r[0]) * 0.5, (eye_l[1] + eye_r[1]) * 0.5]
     }
 
@@ -188,13 +348,18 @@ impl HeadRollBelt {
 /// while genuine near-eye tear moles and lip-corner moles remain editable.
 pub(crate) fn rasterize_strict_mole_landmark_protection(lm: &[[f32; 2]], edge: usize) -> Vec<f32> {
     let mut prot = vec![0.0f32; edge * edge];
-    if lm.len() != 106 {
+    if !has_supported_landmarks(lm) {
         return prot;
     }
-    let nose_w = (lm[83][0] - lm[77][0]).hypot(lm[83][1] - lm[77][1]).max(10.0);
-    let nl = [(lm[78][0] + lm[79][0]) * 0.5, (lm[78][1] + lm[79][1]) * 0.5];
-    let nr = [(lm[84][0] + lm[85][0]) * 0.5, (lm[84][1] + lm[85][1]) * 0.5];
-    let ns = lm[80];
+    let wl = nose_left_wing(lm);
+    let wr = nose_right_wing(lm);
+    let nose_w = (wr[0] - wl[0]).hypot(wr[1] - wl[1]).max(10.0);
+    let (nl_a, nl_b) = nose_left_nostril_pair(lm);
+    let (nr_a, nr_b) = nose_right_nostril_pair(lm);
+    let nl = [(nl_a[0] + nl_b[0]) * 0.5, (nl_a[1] + nl_b[1]) * 0.5];
+    let nr = [(nr_a[0] + nr_b[0]) * 0.5, (nr_a[1] + nr_b[1]) * 0.5];
+    let ns = nose_subnasale(lm);
+    let radix = nose_bridge_top(lm);
     let n_rx = (nose_w * 0.22).max(4.0);
     let n_ry = (nose_w * 0.18).max(3.5);
     fill_smooth_ellipse(&mut prot, edge, nl[0], nl[1], n_rx, n_ry, 1.0);
@@ -203,34 +368,38 @@ pub(crate) fn rasterize_strict_mole_landmark_protection(lm: &[[f32; 2]], edge: u
     fill_smooth_ellipse(
         &mut prot,
         edge,
-        lm[72][0],
-        lm[72][1],
+        radix[0],
+        radix[1],
         (nose_w * 0.14).max(3.0),
         (nose_w * 0.14).max(3.0),
         1.0,
     );
 
-    let groups: [(&[usize], f32, f32); 5] = [
-        (&[33, 34, 35, 36, 37, 38, 39, 40, 41, 42], 1.00, 1.06),
-        (&[87, 88, 89, 90, 91, 92, 93, 94, 95, 96], 1.00, 1.06),
-        (&[43, 44, 45, 46, 47, 48, 49, 50, 51], 1.00, 1.04),
-        (&[97, 98, 99, 100, 101, 102, 103, 104, 105], 1.00, 1.04),
-        (
-            &[
-                52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62, 63, 64, 65, 66, 67, 68, 69, 70, 71,
-            ],
-            1.00,
-            1.03,
-        ),
-    ];
-    for (idxs, sx, sy) in groups {
+    let groups: [(&[[f32; 2]], f32, f32); 5] = if is_lm194(lm) {
+        [
+            (&lm[lm194::LEFT_EYE], 1.00, 1.06),
+            (&lm[lm194::RIGHT_EYE], 1.00, 1.06),
+            (&lm[lm194::LEFT_BROW], 1.00, 1.04),
+            (&lm[lm194::RIGHT_BROW], 1.00, 1.04),
+            (&lm[lm194::MOUTH], 1.00, 1.03),
+        ]
+    } else {
+        [
+            (&lm[lm106::LEFT_EYE], 1.00, 1.06),
+            (&lm[lm106::RIGHT_EYE], 1.00, 1.06),
+            (&lm[lm106::LEFT_BROW], 1.00, 1.04),
+            (&lm[lm106::RIGHT_BROW], 1.00, 1.04),
+            (&lm[lm106::MOUTH], 1.00, 1.03),
+        ]
+    };
+    for (pts, sx, sy) in groups {
         let (mut x0, mut x1, mut y0, mut y1) =
             (f32::INFINITY, f32::NEG_INFINITY, f32::INFINITY, f32::NEG_INFINITY);
-        for &i in idxs {
-            x0 = x0.min(lm[i][0]);
-            x1 = x1.max(lm[i][0]);
-            y0 = y0.min(lm[i][1]);
-            y1 = y1.max(lm[i][1]);
+        for &[px, py] in pts {
+            x0 = x0.min(px);
+            x1 = x1.max(px);
+            y0 = y0.min(py);
+            y1 = y1.max(py);
         }
         let cx = 0.5 * (x0 + x1);
         let cy = 0.5 * (y0 + y1);
@@ -293,22 +462,23 @@ fn fill_rotated_smooth_ellipse(
 /// while staying well clear of under-eye tear moles and cheek freckles (`>= 1.5 * eye_height`).
 pub(crate) fn rasterize_eyelash_rim_protection(lm: &[[f32; 2]], edge: usize) -> Vec<f32> {
     let mut prot = vec![0.0f32; edge * edge];
-    if lm.len() != 106 || edge == 0 {
+    if !has_supported_landmarks(lm) || edge == 0 {
         return prot;
     }
-    let Some(frame) = HeadFrame::from_landmarks(lm, HeadFrame::eye_mid(lm), lm[86]) else {
+    let Some(frame) = HeadFrame::from_landmarks(lm, HeadFrame::eye_mid(lm), nose_tip(lm)) else {
         return prot;
     };
-    const EYES: [&[usize]; 2] = [
-        &[33, 34, 35, 36, 37, 38, 39, 40, 41, 42],
-        &[87, 88, 89, 90, 91, 92, 93, 94, 95, 96],
-    ];
-    for idxs in EYES {
+    let eyes: [&[[f32; 2]]; 2] = if is_lm194(lm) {
+        [&lm[lm194::LEFT_EYE], &lm[lm194::RIGHT_EYE]]
+    } else {
+        [&lm[lm106::LEFT_EYE], &lm[lm106::RIGHT_EYE]]
+    };
+    for pts in eyes {
         let (mut u0, mut u1, mut v0, mut v1) =
             (f32::INFINITY, f32::NEG_INFINITY, f32::INFINITY, f32::NEG_INFINITY);
-        for &i in idxs {
-            let u = frame.proj_u(lm[i]);
-            let v = frame.proj_v(lm[i]);
+        for &pt in pts {
+            let u = frame.proj_u(pt);
+            let v = frame.proj_v(pt);
             u0 = u0.min(u);
             u1 = u1.max(u);
             v0 = v0.min(v);

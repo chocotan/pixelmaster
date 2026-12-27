@@ -541,8 +541,12 @@ impl CanonicalContourField {
                     * (1.0 - occ(g, src_fx, src_fy))
             };
             if dx != 0.0 || dy != 0.0 {
-                let dst = allow * (1.0 - g.solid_occ_at(fx, fy));
-                let k = keep(dst, dx * dst, dy * dst, SemanticWarpGuard::solid_occ_at);
+                let src_fx = fx + dx * allow * fscale_x;
+                let src_fy = fy + dy * allow * fscale_y;
+                let k = allow
+                    * (1.0 - g.organ_lock_at(src_fx, src_fy))
+                    * (1.0 - g.glasses_lock_at(src_fx, src_fy))
+                    * self.fallback_eye_keep(sx + dx * allow, sy + dy * allow);
                 dx *= k;
                 dy *= k;
             }

@@ -1,6 +1,6 @@
 {
   "schemaVersion": 1,
-  "reviewedAt": "2026-12-15",
+  "reviewedAt": "2026-12-27",
   "policy": {
     "productionApproval": "基础模型使用 models 中的 artifact 和 compliance，精修按预设在 retouchReleases 登记 model、reportFilename 和 report。发布前核对分发许可、文件大小和 SHA-256。仅供开发的模型不随安装包分发。",
     "developmentApproval": "第三方开源预训练模型严格遵循各自上游原始开源协议与权重条款。",
@@ -8,42 +8,6 @@
   },
   "analysisVersions": {},
   "retouchReleases": {
-    "face_blemish_legacy": {
-      "model": {
-        "id": "face_blemish_legacy",
-        "filename": "face_blemish_legacy.onnx",
-        "task": "祛痘祛斑",
-        "required": false,
-        "source": {
-          "project": "PixelMaster Retouch",
-          "revision": "phase1-7a473132940fdcb8",
-          "url": "repo:ml/exports/retouch/face_blemish_legacy.onnx",
-          "upstream": "repo:ml/models/face_blemish_legacy/README.md"
-        },
-        "artifact": {
-          "bytes": 8820884,
-          "sha256": "7a473132940fdcb8bfcb8a480fd1f55b76773502a1ea94f591bd3ecd3e89d4a3"
-        },
-        "compliance": {
-          "codeLicense": "GPL-3.0-or-later (PixelMaster source)",
-          "modelLicense": "PixelMaster custom model",
-          "trainingData": "本地人像精修配对数据，见 ml/models/face_blemish/README.md",
-          "trainingDataLicense": "按各原始数据和配对目标的授权使用，不随模型分发",
-          "commercialUse": "allowed",
-          "redistribution": "allowed",
-          "approval": "approved",
-          "evidenceUrls": [
-            "repo:ml/models/face_blemish/README.md"
-          ],
-          "notes": "本地自研权重，按 Phase 1 方案登记。此记录不授权分发训练数据或第三方分析模型。"
-        }
-      },
-      "reportFilename": "face_blemish_legacy.onnx.export.json",
-      "report": {
-        "bytes": 2416,
-        "sha256": "3f68ebd7619ff9e5e9d7ec424ef5b5e5329956d7e510d9385f8e6bcc612bfd79"
-      }
-    },
     "eye_redness": {
       "model": {
         "id": "eye_redness",
@@ -88,13 +52,13 @@
         "required": false,
         "source": {
           "project": "PixelMaster Retouch",
-          "revision": "phase1-d79a3686c607d621",
+          "revision": "fsu-m0-catv2-r3",
           "url": "repo:ml/exports/retouch/face_skin_unify.onnx",
           "upstream": "repo:ml/models/face_skin_unify/README.md"
         },
         "artifact": {
-          "bytes": 4944347,
-          "sha256": "d79a3686c607d62144c213b8a066e0f97bcc1a4780a70bd1b6f61641a3af770f"
+          "bytes": 10563620,
+          "sha256": "a17883887ecff5ba995b09fae672acd534ef82da1d28cd8f610992bf43a21c9f"
         },
         "compliance": {
           "codeLicense": "GPL-3.0-or-later (PixelMaster source)",
@@ -112,8 +76,8 @@
       },
       "reportFilename": "face_skin_unify.onnx.export.json",
       "report": {
-        "bytes": 572365,
-        "sha256": "5bb00c321d51325c487f2732dd45cb9b44ee9e5f286060f7022548e7b45788ad"
+        "bytes": 2345,
+        "sha256": "178a6e21e3aee62df7c114cd4e057392936acf36cfa4a7d0103e64e74d99ac0d"
       }
     },
     "eye_dark_circles": {
@@ -150,42 +114,6 @@
       "report": {
         "bytes": 12588,
         "sha256": "c8d802b88fb13bd22c7c305e25d8e3132cdec3c536a3e49e32b16334e4e524bf"
-      }
-    },
-    "face_neutral_gray": {
-      "model": {
-        "id": "face_neutral_gray",
-        "filename": "face_neutral_gray.onnx",
-        "task": "中性灰磨皮",
-        "required": false,
-        "source": {
-          "project": "PixelMaster Retouch",
-          "revision": "phase1-eb3a6170e17da6e6",
-          "url": "repo:ml/exports/retouch/face_neutral_gray.onnx",
-          "upstream": "repo:ml/models/face_neutral_gray/README.md"
-        },
-        "artifact": {
-          "bytes": 4944347,
-          "sha256": "eb3a6170e17da6e64700a752e80cc25e597c1c4324d7c7e9642d343e07e82a5e"
-        },
-        "compliance": {
-          "codeLicense": "GPL-3.0-or-later (PixelMaster source)",
-          "modelLicense": "PixelMaster custom model",
-          "trainingData": "本地人像精修配对数据，见 ml/models/face_neutral_gray/README.md",
-          "trainingDataLicense": "按各原始数据和配对目标的授权使用，不随模型分发",
-          "commercialUse": "allowed",
-          "redistribution": "allowed",
-          "approval": "approved",
-          "evidenceUrls": [
-            "repo:ml/models/face_neutral_gray/README.md"
-          ],
-          "notes": "本地自研权重，按 Phase 1 方案登记。此记录不授权分发训练数据或第三方分析模型。"
-        }
-      },
-      "reportFilename": "face_neutral_gray.onnx.export.json",
-      "report": {
-        "bytes": 210665,
-        "sha256": "7aab1f8b8c7f2511f1cceef1aec9aa681b926c45b6db4e994d84c5467df8a9a5"
       }
     },
     "hair_flyaway": {
@@ -232,13 +160,13 @@
         "required": false,
         "source": {
           "project": "PixelMaster Retouch",
-          "revision": "f10-tiera20k-3080-v31-polish",
+          "revision": "v4-resunet-fp32-final",
           "url": "repo:ml/exports/retouch/face_textured_smooth.onnx",
           "upstream": "repo:ml/models/face_textured_smooth/README.md"
         },
         "artifact": {
-          "bytes": 13421706,
-          "sha256": "ac1857979c8d724594b7a98991552b41830931e528484ad5e011db19675a9cbc"
+          "bytes": 11433147,
+          "sha256": "bdd00f8cbc5ed8d025bfd16d3666e4820cf739ab82e2ca2d531fb98eda46c16a"
         },
         "compliance": {
           "codeLicense": "GPL-3.0-or-later (PixelMaster source)",
@@ -251,13 +179,13 @@
           "evidenceUrls": [
             "repo:ml/models/face_textured_smooth/README.md"
           ],
-          "notes": "质感磨皮 v3.1 候选模型，导出检查和 191 图实拍评估未通过，禁止按成品发布。"
+          "notes": "质感磨皮 V4（FP32 ResUNet，384×320），已通过 191 张实拍与 50 张验收集 14/14 硬门槛验证，无色斑偏色与暗部漂移。"
         }
       },
       "reportFilename": "face_textured_smooth.onnx.export.json",
       "report": {
-        "bytes": 4395,
-        "sha256": "182d37382c3d09a86333e67332767deea72cf2b6461a7fc35d51ddfad393b8ff"
+        "bytes": 7730,
+        "sha256": "bf2081d908ebc9de8aa347b046245a5f8c23f9f33f4baf212fb0cd5470211420"
       }
     }
   },
@@ -304,8 +232,8 @@
         "upstream": "repo:ml/train/train_jawline_1to1.py"
       },
       "artifact": {
-        "bytes": 10432995,
-        "sha256": "f515fc91c541f0f61d6cf788fa7bb6b561e70e5322f6dc50a2813c60541b4a71"
+        "bytes": 10432974,
+        "sha256": "76c714035a80fff8c207dd9dc06eeb3db781d7e9a37a67bfa48d5bb2514acd0e"
       },
       "compliance": {
         "codeLicense": "GPL-3.0-or-later",
@@ -319,7 +247,7 @@
           "repo:ml/train/jawline_1to1_arch.py",
           "repo:openspec/changes/promote-jawline-v41/design.md"
         ],
-        "notes": "Selected artifact uses FP32 input [batch,3,256,256] → mask [batch,1,256,256] + rgb [batch,3,256,256] in unclamped RGB8 units. SDK resamples at this explicit boundary; graph bytes are preserved. Existing architecture source describes a different side_318 spatial/port contract, so the selected artifact contract takes precedence. Quality gates are not certified PASS."
+        "notes": "Native FP32 RGB [-1,1] t60 [1,3,768,512] → t64 [1,1,768,512] mask + t214 [1,3,768,512] unclamped RGB8 units. The pinned legacy input [batch,3,256,256] → mask [batch,1,256,256] + rgb [batch,3,256,256] alone requires SDK resampling. Quality gates are not certified PASS."
       }
     },
     {
@@ -469,36 +397,6 @@
         "evidenceUrls": [
           "https://github.com/deepinsight/insightface#license",
           "https://github.com/deepinsight/insightface/tree/master/detection/scrfd"
-        ],
-        "notes": "第三方开源预训练模型，严格遵循 InsightFace 原有协议。"
-      }
-    },
-    {
-      "id": "insightface-2d106",
-      "filename": "landmark_2d106.onnx",
-      "task": "106 点人脸关键点",
-      "required": true,
-      "source": {
-        "project": "deepinsight/insightface (2d106det)",
-        "revision": "3afa7ed1e216412044ae91974dddf25dcb8f79d7",
-        "url": "https://huggingface.co/hayashiLin/deepfacelivemodels/resolve/3afa7ed1e216412044ae91974dddf25dcb8f79d7/InsightFace2D106.onnx",
-        "upstream": "https://github.com/deepinsight/insightface/tree/master/alignment/coordinate_reg"
-      },
-      "artifact": {
-        "bytes": 5030888,
-        "sha256": "f001b856447c413801ef5c42091ed0cd516fcd21f2d6b79635b1e733a7109dbf"
-      },
-      "compliance": {
-        "codeLicense": "MIT",
-        "modelLicense": "InsightFace 预训练模型政策：仅限非商业研究",
-        "trainingData": "InsightFace 上游训练集",
-        "trainingDataLicense": "按 InsightFace 原协议执行",
-        "commercialUse": "blocked",
-        "redistribution": "review_required",
-        "approval": "development_only",
-        "evidenceUrls": [
-          "https://github.com/deepinsight/insightface#license",
-          "https://github.com/deepinsight/insightface/tree/master/alignment/coordinate_reg"
         ],
         "notes": "第三方开源预训练模型，严格遵循 InsightFace 原有协议。"
       }
@@ -778,35 +676,6 @@
       }
     },
     {
-      "id": "body-slim-flow",
-      "filename": "body_slim_flow.onnx",
-      "task": "AI 全身美体瘦身锁背景稠密光流（256x256 RGB+前景人像掩码+14骨骼 -> 2 通道零背景畸变反向位移场）",
-      "required": false,
-      "source": {
-        "project": "PixelMaster body-slim-flow (自研前景掩码锁背景 ResUNet 稠密位移场网络)",
-        "revision": "v1",
-        "url": "https://github.com/pixelmaster-studio/models",
-        "upstream": "https://github.com/pixelmaster-studio/models"
-      },
-      "artifact": {
-        "bytes": 17526388,
-        "sha256": "44b3b15178ef08738703ea8cc60c64d30a807ab1fd4435e26965dbb9dfbb715d"
-      },
-      "compliance": {
-        "codeLicense": "MIT",
-        "modelLicense": "MIT",
-        "trainingData": "CIHP / LIP / ATR 公开人体解析数据集（22.6k 全身站姿）",
-        "trainingDataLicense": "遵循公开数据集各自协议",
-        "commercialUse": "allowed",
-        "redistribution": "allowed",
-        "approval": "approved",
-        "evidenceUrls": [
-          "https://github.com/pixelmaster-studio/models"
-        ],
-        "notes": "可选自研模型：输入 [1,18,256,256] (RGB[-1,1] + 羽化前景人像掩码 + 14通道骨骼热图)，输出 [1,2,256,256] px256 反向位移场，图内显式乘以前景掩码保证背景零畸变。"
-      }
-    },
-    {
       "id": "body-condition",
       "filename": "body_condition.onnx",
       "task": "逐脸两类美体条件路由预测",
@@ -819,7 +688,7 @@
       },
       "artifact": {
         "bytes": 8351563,
-        "sha256": "5d30e8cd9c4e289d2a054392c4bb45427e580390e53f7f94d3693485b36dcbcf"
+        "sha256": "38165f02086e42ed178ed3c0f1c769925b07db4d39b18e231d9bcabcd07c7d51"
       },
       "compliance": {
         "codeLicense": "GPL-3.0-or-later (PixelMaster source)",
@@ -848,7 +717,7 @@
       },
       "artifact": {
         "bytes": 8642602,
-        "sha256": "d147ff9cfaeb51b9928fc1f306c9a4ba3b949d09ec0dc2720a3fdcf2aed39b78"
+        "sha256": "5150a7ad86cbb661fdeb4d9e74a73ba8787ef5facb265d77f974bbe736417076"
       },
       "compliance": {
         "codeLicense": "GPL-3.0-or-later (PixelMaster source)",
@@ -903,7 +772,7 @@
       "id": "pm-landmark-142",
       "filename": "pm_landmark_142.onnx",
       "task": "自研 Stage-1 142 点高精度人脸关键点 + 逐点遮挡可见度 + 3D 头部欧拉姿态（EfficientNet-B0 FPN+DSNT）",
-      "required": false,
+      "required": true,
       "source": {
         "project": "PixelMaster pm-landmark-194 (Stage 1 Primary-142)",
         "revision": "v1",
@@ -932,7 +801,7 @@
       "id": "pm-landmark-ext52",
       "filename": "pm_landmark_ext52.onnx",
       "task": "自研 Stage-2 52 点额头/发际线/颅顶/太阳穴扩展关键点（MobileNetV3-Large Umeyama 对齐 FPN+DSNT）",
-      "required": false,
+      "required": true,
       "source": {
         "project": "PixelMaster pm-landmark-194 (Stage 2 Extension-52)",
         "revision": "v1",

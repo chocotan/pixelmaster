@@ -1,9 +1,9 @@
 //! Fixed material protection guards: hand perimeter BFS sampler, canvas/ROI/face/person anchors.
 
 use super::geom::{
-    add, center, face_points, fixed, in_canvas, kp, len, mix, mul, normal, sub, unit,
-    COCO_KEYPOINT_COUNT, KP_LEFT_ELBOW, KP_LEFT_HIP, KP_LEFT_WRIST, KP_RIGHT_ELBOW,
-    KP_RIGHT_WRIST, P,
+    add, center, dot, face_points, fixed, in_canvas, kp, len, mix, mul, normal, sub, unit,
+    COCO_KEYPOINT_COUNT, KP_LEFT_ELBOW, KP_LEFT_HIP, KP_LEFT_SHOULDER, KP_LEFT_WRIST, KP_NOSE,
+    KP_RIGHT_ELBOW, KP_RIGHT_SHOULDER, KP_RIGHT_WRIST, P,
 };
 use super::materials::{
     rails, torso_axis, torso_section, Materials, Sample, LOCAL_CLASS_ARM_MAX, LOCAL_CLASS_LIMB_MIN,
@@ -11,6 +11,7 @@ use super::materials::{
 };
 use super::{ControlOwner, FeatureKey};
 use crate::body_shaping_local_v1::LocalBodyShapingMask;
+use crate::pose::PoseInstance;
 use crate::warp::body_shaping_mesh::{MeshPoint, PointKind};
 
 /// Encoded labels for local mask hand class IDs 5 and 6 (`class_id * 10`).
@@ -180,7 +181,11 @@ pub(super) fn protection(
         let unselected = active.is_some_and(|face| pose.face_index != Some(face));
         for k in 0..COCO_KEYPOINT_COUNT {
             if let Some(p) = kp(pose, k) {
-                if unselected || (owner.pose_index == Some(i) && k >= KP_LEFT_HIP) {
+                if unselected
+                    || (owner.pose_index == Some(i)
+                        && k >= KP_LEFT_HIP
+                        && is_plausible_owner_lower_body_kp(m, owner, pose, p))
+                {
                     guards.push(fixed(p));
                 }
             }
@@ -233,6 +238,96 @@ pub(super) fn protection(
     });
     guards.dedup_by(|a, b| a.position == b.position);
     (guards, canvas_anchors)
+}
+
+/// Reject anatomically impossible owner lower-body keypoints (`k >= KP_LEFT_HIP`) hallucinated
+/// inside the owner's own head/face region or above the owner's chin/shoulder line, while
+/// strictly preserving legitimate lower-body anchors, hand/arm occluders, and neighbor pins.
+fn is_plausible_owner_lower_body_kp(
+    m: &Materials<'_>,
+    owner: ControlOwner,
+    pose: &PoseInstance,
+    p: P,
+) -> bool {
+    let mut head_center: Option<P> = None;
+
+    if let Some(face) = owner
+        .face_index
+        .or(pose.face_index)
+        .and_then(|fi| m.a.context.faces.get(fi))
+    {
+        let mut fx0 = face.bbox[0] + 0.5;
+        let mut fy0 = face.bbox[1] + 0.5;
+        let mut fx1 = face.bbox[2] + 0.5;
+        let mut fy1 = face.bbox[3] + 0.5;
+        let pts = face_points(face, m.dims);
+        if let Some(pts) = pts {
+            for &pt in pts {
+                let c = center(pt);
+                fx0 = fx0.min(c[0]);
+                fy0 = fy0.min(c[1]);
+                fx1 = fx1.max(c[0]);
+                fy1 = fy1.max(c[1]);
+            }
+        }
+        let fw = (fx1 - fx0).max(1.0);
+        let fh = (fy1 - fy0).max(1.0);
+        let pad_x = 0.15 * fw;
+        let pad_y = 0.15 * fh;
+        if p[0] >= fx0 - pad_x
+            && p[0] <= fx1 + pad_x
+            && p[1] >= fy0 - pad_y
+            && p[1] <= fy1 + pad_y
+        {
+            return false;
+        }
+        let hc = [0.5 * (fx0 + fx1), 0.5 * (fy0 + fy1)];
+        head_center = Some(hc);
+        if let Some(eye_axis) = unit(sub(center(face.kps[1]), center(face.kps[0]))) {
+            let mut down = normal(eye_axis);
+            let eye_mid = mix(center(face.kps[0]), center(face.kps[1]), 0.5);
+            let mouth_mid = mix(center(face.kps[3]), center(face.kps[4]), 0.5);
+            if dot(sub(mouth_mid, eye_mid), down) < 0.0 {
+                down = mul(down, -1.0);
+            }
+            let chin_proj = if let Some(pts) = pts {
+                pts.iter()
+                    .map(|&pt| dot(sub(center(pt), hc), down))
+                    .fold(f32::NEG_INFINITY, f32::max)
+            } else {
+                0.5 * fh
+            };
+            if dot(sub(p, hc), down) <= chin_proj {
+                return false;
+            }
+        }
+    }
+
+    let sh_ref = match (kp(pose, KP_LEFT_SHOULDER), kp(pose, KP_RIGHT_SHOULDER)) {
+        (Some(l), Some(r)) => Some((mix(l, r, 0.5), Some(sub(r, l)))),
+        (Some(s), None) | (None, Some(s)) => Some((s, None)),
+        (None, None) => None,
+    };
+    if let Some((sh_mid, sh_vec)) = sh_ref {
+        let hc = head_center.or_else(|| kp(pose, KP_NOSE));
+        let down = hc.and_then(|c| unit(sub(sh_mid, c))).or_else(|| {
+            sh_vec.and_then(unit).map(|lat| {
+                let d = normal(lat);
+                if d[1] < 0.0 {
+                    mul(d, -1.0)
+                } else {
+                    d
+                }
+            })
+        });
+        if let Some(down) = down {
+            if dot(sub(p, sh_mid), down) <= 0.0 {
+                return false;
+            }
+        }
+    }
+
+    true
 }
 
 /// Bounded arm (`classes 1..=6` + elbow/wrist keypoints) and foreground-halo background `Fixed`

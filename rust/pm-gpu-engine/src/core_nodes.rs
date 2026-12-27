@@ -92,6 +92,7 @@ impl RenderPassNode for ColorNode<'_> {
                 .iter()
                 .map(|v| v.map(f32::to_bits))
                 .collect::<Vec<_>>(),
+            self.sidecars.extra_fingerprint(),
             self.local.map(|local| local.version),
             self.s1_alpha.map(|(_, dependency)| dependency),
             self.native.map(|(hdr, _, producer)| (bytemuck::bytes_of(hdr), producer, "DisplaySrgbF32->LinearRgba32F")),

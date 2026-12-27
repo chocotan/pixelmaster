@@ -56,12 +56,14 @@ fn sidecars_validate_and_parametric_curves_remain_monotone() {
     p.hsl[3][2] = f32::NAN;
     assert!(p.validate().is_err());
     assert!(ColorSidecars {
-        curves: vec![[0.; 4]]
+        curves: vec![[0.; 4]],
+        ..Default::default()
     }
     .validate()
     .is_err());
     assert!(ColorSidecars {
-        curves: vec![[f32::INFINITY; 4]; 2]
+        curves: vec![[f32::INFINITY; 4]; 2],
+        ..Default::default()
     }
     .validate()
     .is_err());
@@ -416,6 +418,7 @@ fn gpu_all_color_controls_match_scalar_reference() {
                 [x.powf(0.93), x.powf(1.12), x.powf(0.86), x.powf(1.07)]
             })
             .collect(),
+        ..Default::default()
     };
     let mut reports = Vec::new();
     let mut failures = Vec::new();

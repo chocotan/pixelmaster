@@ -1,6 +1,20 @@
 use crate::{aux::local_controls::MaskMetadata, Inner, WgpuRenderEngine};
 use anyhow::{anyhow, Result};
 impl WgpuRenderEngine {
+    /// Publish (or clear) active advanced local grading records (Point Color / 3D LUT / Detail).
+    pub fn set_local_pro_grading(
+        &self,
+        records: Vec<crate::passes::local_pro_grading::ProGradingRecordGpu>,
+        lut_data: Vec<[f32; 4]>,
+    ) -> Result<()> {
+        self.context.check()?;
+        let mut inner = self
+            .inner
+            .lock()
+            .map_err(|_| anyhow!("GPU renderer state poisoned"))?;
+        inner.sidecars.replace_local_pro_grading(records, lut_data);
+        Ok(())
+    }
     /// Publish 110 record-major 256xRGBA LUTs prepared by the shared host CurveBank.
     pub fn set_local_curve_lut(&self, lut: &[[f32; 4]]) -> Result<()> {
         self.context.check()?;
@@ -51,7 +65,18 @@ impl WgpuRenderEngine {
             true,
         )
     }
-    /// Rasterize a persistent source-owned document to an eight-channel GPU bank.
+    /// Upload packed custom raster mask planes (`pack_raster_planes(...)`) for
+    /// `CustomMaskGeometry::Raster` components (Subject / Background / Sky / SmartObject).
+    pub fn set_custom_mask_raster_planes(&self, packed_planes: &[u8]) -> Result<()> {
+        self.context.check()?;
+        let mut inner = self
+            .inner
+            .lock()
+            .map_err(|_| anyhow!("GPU renderer state poisoned"))?;
+        let Inner { sidecars, pool, .. } = &mut *inner;
+        sidecars.replace_custom_rasters(&self.context, pool, packed_planes)
+    }
+    /// Rasterize a persistent source-owned document to a compact 4..=32 channel GPU bank.
     /// Only an explicitly requested diagnostic overlay crosses the GPU boundary.
     pub fn set_custom_mask_document(
         &self,

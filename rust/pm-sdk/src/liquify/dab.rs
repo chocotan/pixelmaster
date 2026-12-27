@@ -1,6 +1,7 @@
 //! Per-dab brush evaluation for manual Liquify, decomposed by tool mode
 //! (Freeze/Thaw, Reconstruct, Smooth, Push, Push-Left, Twirl, Pucker, Bloat).
 
+use super::field::sample_channel_bilinear;
 use super::{LiquifyBrushMode, LiquifyDab, LiquifyState, MaskStroke};
 
 const DAB_RADIUS_RANGE_NORM: (f32, f32) = (0.0002, 0.75);
@@ -18,6 +19,36 @@ struct DabGeometry {
 }
 
 impl DabGeometry {
+    // A bilinear cell's determinant is affine, so its minimum is at a corner.
+    fn folds(&self, dx: &[f32], dy: &[f32], scale: &[f32]) -> bool {
+        let w = self.x1 - self.x0 + 1;
+        let delta = |a: usize, b: usize| {
+            ((dx[b] - dx[a]) * self.mesh_w, (dy[b] - dy[a]) * self.mesh_h)
+        };
+        let reversed = |x: (f32, f32), y: (f32, f32)| {
+            let det = (1.0 + x.0) * (1.0 + y.1) - x.1 * y.0;
+            !det.is_finite() || det <= 0.0
+        };
+        for row in 0..self.y1 - self.y0 {
+            for col in 0..w - 1 {
+                let i = row * w + col;
+                let top = delta(i, i + 1);
+                let bottom = delta(i + w, i + w + 1);
+                let left = delta(i, i + w);
+                let right = delta(i + 1, i + w + 1);
+                if reversed(top, left) || reversed(top, right)
+                    || reversed(bottom, left) || reversed(bottom, right)
+                {
+                    // An old fold outside this dab's support must not block editing nearby.
+                    if [i, i + 1, i + w, i + w + 1].iter().any(|&j| scale[j] != 0.0) {
+                        return true;
+                    }
+                }
+            }
+        }
+        false
+    }
+
     fn from_dab(width: u32, height: u32, dab: &LiquifyDab) -> Option<Self> {
         let (fw, fh) = (width as usize, height as usize);
         let (mesh_w, mesh_h) = (fw as f32, fh as f32);
@@ -56,6 +87,27 @@ struct DabStrengths {
 }
 
 impl DabStrengths {
+    // Push has one constant direction. Square only its scalar speed, never the prior map.
+    fn integrate_push(&self, mut scale: Vec<f32>, w: usize, h: usize) -> Vec<f32> {
+        const STEPS: usize = 5;
+        let mut scratch = vec![0.0; scale.len()];
+        for v in &mut scale {
+            *v /= (1 << STEPS) as f32;
+        }
+        for _ in 0..STEPS {
+            for (i, &v) in scale.iter().enumerate() {
+                if v == 0.0 { continue; }
+                let x = (i % w) as f32 + 0.5 - self.point_diff_x * v;
+                let y = (i / w) as f32 + 0.5 - self.point_diff_y * v;
+                scratch[i] = v + sample_channel_bilinear(
+                    &scale, w as u32, h as u32, x / w as f32, y / h as f32,
+                );
+            }
+            std::mem::swap(&mut scale, &mut scratch);
+        }
+        scale
+    }
+
     fn from_dab(dab: &LiquifyDab, geom: &DabGeometry, pressure_01: f32, gamma: f32) -> Self {
         let s = dab.rate.clamp(DAB_PARAM_RANGE.0, DAB_PARAM_RANGE.1);
         let s4 = s * s * s * s + 0.05;
@@ -93,8 +145,9 @@ struct TexelSample {
 
 impl LiquifyState {
     pub(super) fn apply_stroke_dab(&mut self, dab: &LiquifyDab, stroke: &mut MaskStroke) -> bool {
+        let previous_pin = self.pin_edges;
         self.pin_edges = dab.pin_edges;
-        let Some(geom) = DabGeometry::from_dab(self.width, self.height, dab) else {
+        let Some(mut geom) = DabGeometry::from_dab(self.width, self.height, dab) else {
             return false;
         };
         let pressure = dab.pressure.clamp(DAB_PARAM_RANGE.0, DAB_PARAM_RANGE.1);
@@ -114,7 +167,14 @@ impl LiquifyState {
 
         // Snapshot only the affected bounding box from the previous field so reads inside the
         // circle see the exact prior field (matching `LiquifyRunWarp.frag` sampling `s_texture`).
+        // Include cells straddling the support. The upper ceil bounds already lie outside.
+        let push = dab.mode == LiquifyBrushMode::Push;
+        if push {
+            geom.x0 = geom.x0.saturating_sub(1);
+            geom.y0 = geom.y0.saturating_sub(1);
+        }
         let (bw, bh) = (geom.x1 - geom.x0 + 1, geom.y1 - geom.y0 + 1);
+        let mut velocity = if push { vec![0.0; bw * bh] } else { Vec::new() };
         let (mut next_dx, mut next_dy) = (vec![0.0f32; bw * bh], vec![0.0f32; bw * bh]);
         for ry in 0..bh {
             let (src_off, dst_off) = ((geom.y0 + ry) * geom.fw + geom.x0, ry * bw);
@@ -153,23 +213,43 @@ impl LiquifyState {
                     src_u: self.dx[idx] + u,
                     src_v: self.dy[idx] + v,
                 };
+                let out_idx = (y - geom.y0) * bw + (x - geom.x0);
                 let (new_dx, new_dy) = match dab.mode {
                     LiquifyBrushMode::Reconstruct => eval_reconstruct(&strengths, &sample),
                     LiquifyBrushMode::Smooth => self.eval_smooth(x, y, &strengths, &sample),
-                    LiquifyBrushMode::Push => self.eval_push(&geom, &strengths, &sample),
+                    LiquifyBrushMode::Push => {
+                        let scale = sample.density * strengths.push * freeze_w * edge_w;
+                        velocity[out_idx] = scale;
+                        self.eval_push(&geom, &strengths, u, v, idx, scale)
+                    }
                     LiquifyBrushMode::PushLeft => self.eval_push_left(&geom, &strengths, &sample),
                     LiquifyBrushMode::Twirl => self.eval_twirl(&geom, &strengths, &sample),
                     LiquifyBrushMode::Pucker => self.eval_pucker(&geom, &strengths, &sample),
                     LiquifyBrushMode::Bloat => self.eval_bloat(&geom, &strengths, &sample),
                     LiquifyBrushMode::Freeze | LiquifyBrushMode::Thaw => unreachable!(),
                 };
-                let out_idx = (y - geom.y0) * bw + (x - geom.x0);
                 next_dx[out_idx] = new_dx;
                 next_dy[out_idx] = new_dy;
                 modified = true;
             }
         }
 
+        if push && modified && geom.folds(&next_dx, &next_dy, &velocity) {
+            let scale = strengths.integrate_push(velocity, bw, bh);
+            for (i, &weight) in scale.iter().enumerate() {
+                if weight == 0.0 { continue; }
+                let x = geom.x0 + i % bw;
+                let y = geom.y0 + i / bw;
+                let u = (x as f32 + 0.5) / geom.mesh_w;
+                let v = (y as f32 + 0.5) / geom.mesh_h;
+                (next_dx[i], next_dy[i]) = self.eval_push(&geom, &strengths, u, v, y * geom.fw + x, weight);
+            }
+            // Finite grids and sharp freeze boundaries can still reverse a cell.
+            if geom.folds(&next_dx, &next_dy, &scale) {
+                self.pin_edges = previous_pin;
+                return false;
+            }
+        }
         if modified {
             for ry in 0..bh {
                 let (dst_off, src_off) = ((geom.y0 + ry) * geom.fw + geom.x0, ry * bw);
@@ -223,13 +303,11 @@ impl LiquifyState {
     }
 
     #[inline]
-    fn eval_push(&self, g: &DabGeometry, s: &DabStrengths, t: &TexelSample) -> (f32, f32) {
-        // 1:1 LiquifyRunWarp.frag:137 — direct raised-cosine density, no `.sqrt()`.
-        let scale = t.density * s.push * t.freeze_w * t.edge_w;
-        let dst_u = t.u - (s.point_diff_x * scale / g.mesh_w);
-        let dst_v = t.v - (s.point_diff_y * scale / g.mesh_h);
-        let (res_u, res_v) = self.compose_warp(t.u, t.v, t.src_u, t.src_v, dst_u, dst_v);
-        (res_u - t.u, res_v - t.v)
+    fn eval_push(&self, g: &DabGeometry, s: &DabStrengths, u: f32, v: f32, idx: usize, scale: f32) -> (f32, f32) {
+        let dst_u = u - s.point_diff_x * scale / g.mesh_w;
+        let dst_v = v - s.point_diff_y * scale / g.mesh_h;
+        let (res_u, res_v) = self.compose_warp(u, v, self.dx[idx] + u, self.dy[idx] + v, dst_u, dst_v);
+        (res_u - u, res_v - v)
     }
 
     #[inline]

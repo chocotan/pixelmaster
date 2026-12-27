@@ -1,5 +1,6 @@
 pub mod beauty_makeup;
 pub(crate) mod face_surgery;
+pub mod local_pro_grading;
 pub(crate) mod remove_gingiva;
 pub mod precision;
 pub mod retouch_composite;

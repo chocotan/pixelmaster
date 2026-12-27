@@ -46,7 +46,7 @@ pub struct BatchView<'a> {
 
 impl Filmstrip {
     pub(super) fn hidden_selected(&mut self, doc: &Document) -> usize {
-        self.view.refresh(doc);
+        self.view.refresh(doc, &self.culling);
         // The editor can replace the selection with a single photo on navigation.
         if self.selected.len() > 1 {
             if let Some(count) = self.view.hidden_selected {

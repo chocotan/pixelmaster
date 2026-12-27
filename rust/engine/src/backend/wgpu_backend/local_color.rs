@@ -20,7 +20,8 @@ impl LocalCurveBanks {
     pub fn candidate(&self, record: u8, channel: u8, points: &[(f32, f32)]) -> Result<Self> {
         ensure!(
             (record as usize) < self.banks.len(),
-            "local curve record outside 0..109"
+            "local curve record outside 0..{}",
+            self.banks.len().saturating_sub(1)
         );
         let mut next = self.clone();
         next.banks[record as usize].replace(channel, points)?;

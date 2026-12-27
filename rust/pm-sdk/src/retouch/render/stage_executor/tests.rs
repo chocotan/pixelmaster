@@ -39,9 +39,7 @@ fn analysis() -> Arc<crate::PhotoAnalysis> {
         retouch_patches: vec![],
         slot_faces: [0, -1, -1, -1],
         person_previews: std::array::from_fn(|_| None),
-        face_flows: vec![],
         face_smooth_flows: vec![],
-        body_slim_flows: vec![],
         body_shaping_materials: vec![],
     })
 }
@@ -352,7 +350,7 @@ fn changed_upstream_invalidates_same_domain_but_retains_disjoint_material() -> R
     let mut session = session();
     let params = AdjustParams::default();
     let mut strengths = [0.0; COUNT];
-    for id in [StageId::FaceTexturedSmooth, StageId::FaceNeutralGray, StageId::HairSmooth] {
+    for id in [StageId::FaceTexturedSmooth, StageId::FaceDeoil, StageId::HairSmooth] {
         strengths[id.index()] = 31.0;
     }
     execute_with(
@@ -361,7 +359,7 @@ fn changed_upstream_invalidates_same_domain_but_retains_disjoint_material() -> R
         mock_compute,
     )?;
     let before_trace = session.materials.trace.iter().find(|trace|
-        trace.stage_id == StageId::FaceNeutralGray.component_id()).unwrap().clone();
+        trace.stage_id == StageId::FaceDeoil.component_id()).unwrap().clone();
     let hair_tag = session.retouch.cache_mut(View::Preview).unwrap().stages
         [StageId::HairSmooth.index()]
     .as_ref()
@@ -377,9 +375,9 @@ fn changed_upstream_invalidates_same_domain_but_retains_disjoint_material() -> R
             mock_compute(s, f, st)
         },
     )?;
-    assert_eq!(computed, vec![StageId::FaceNeutralGray]);
+    assert_eq!(computed, vec![StageId::FaceDeoil]);
     let after_trace = session.materials.trace.iter().rev().find(|trace|
-        trace.stage_id == StageId::FaceNeutralGray.component_id()).unwrap();
+        trace.stage_id == StageId::FaceDeoil.component_id()).unwrap();
     assert_ne!(before_trace.materials.lookups[0].request, after_trace.materials.lookups[0].request);
     assert_ne!(before_trace.materials.outputs.last().unwrap().id(), after_trace.materials.outputs.last().unwrap().id());
     assert!(!after_trace.materials.inputs.is_empty());
@@ -805,12 +803,12 @@ fn errors_close_entered_stage_records_and_keep_successful_upstream() {
     let params = AdjustParams::default();
     let mut strengths = [0.0; COUNT];
     strengths[StageId::FaceTexturedSmooth.index()] = 30.0;
-    strengths[StageId::FaceNeutralGray.index()] = 30.0;
+    strengths[StageId::FaceDeoil.index()] = 30.0;
     let error = execute_with(
         &mut session,
         &frame(&params, &strengths, "g:2x2", false),
         |s, f, stage| {
-            if stage.spec.id == StageId::FaceNeutralGray {
+            if stage.spec.id == StageId::FaceDeoil {
                 bail!("mock provider failure");
             }
             mock_compute(s, f, stage)

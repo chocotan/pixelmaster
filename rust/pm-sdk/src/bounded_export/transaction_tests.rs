@@ -24,7 +24,7 @@ fn public_session_mid_job_failures_preserve_accepted_witness() -> Result<()> {
             context: Default::default(), source_width: 601, source_height: 533, proxy_width: 1, proxy_height: 1,
             person_count: 1, face_mask_rgba: None, local_tone_bank: Some(bank), hat_mask: None, fine_masks: Default::default(), retouch_patches: Vec::new(),
             slot_faces: [0, -1, -1, -1], person_previews: std::array::from_fn(|_| None),
-            face_flows: Vec::new(), face_smooth_flows: Vec::new(), body_slim_flows: Vec::new(),
+            face_smooth_flows: Vec::new(),
             body_shaping_materials: Vec::new(),
         }))?;
         sdk.tools.repair.push_stroke(repair::RepairStroke { mode: repair::RepairMode::Stamp,
@@ -58,7 +58,7 @@ fn public_session_mid_job_failures_preserve_accepted_witness() -> Result<()> {
         let target = root.join(format!("{failure}.{}", if failure == "encode-quota" { "jpg" } else { "png" }));
         fs::write(&target, b"old target sentinel")?;
         let error = sdk.export(&recipe, ExportOptions { path: target.clone(),
-            format: if failure == "encode-quota" { "jpg" } else { "png" }.into(), quality: 95 }).unwrap_err();
+            format: if failure == "encode-quota" { "jpg" } else { "png" }.into(), quality: 95, ..Default::default() }).unwrap_err();
         sdk.set_progress_handler(None);
         let verify = sdk.verify_revision_witness(&witness);
         let after = sdk.revision_snapshot()?.context("retained witness")?;

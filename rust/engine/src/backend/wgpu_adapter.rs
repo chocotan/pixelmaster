@@ -115,6 +115,13 @@ impl RenderBackend for WgpuBackend {
         let _state = self.state()?;
         self.engine.trim_vram(aggressive)
     }
+    fn trim_vram_for_export(&self) -> Result<()> {
+        let _state = self.state()?;
+        self.engine.trim_vram_for_export()
+    }
+    fn gpu_budget_owner_id(&self) -> Option<String> {
+        self.engine.budget_owner_id()
+    }
     fn load_source(&self, source: &DecodedImage) -> Result<()> {
         self.load_original(source)
     }
@@ -204,11 +211,30 @@ impl RenderBackend for WgpuBackend {
     ) -> Result<()> {
         WgpuBackend::set_optical_lut(self, lut)
     }
+    fn set_global_lut_path(&self, path: Option<&std::path::Path>) -> Result<()> {
+        self.publish_global_lut_path(path)
+    }
+    fn set_creative_look_source(
+        &self,
+        path: Option<&std::path::Path>,
+        raw_meta: Option<&crate::dcp::RawColorMeta>,
+    ) -> Result<()> {
+        self.publish_creative_look_source(path, raw_meta)
+    }
     fn set_curve_points(&self, c: u8, points: &[(f32, f32)]) -> Result<()> {
         self.publish_curve(c, points)
     }
     fn set_local_curve_points(&self, r: u8, c: u8, points: &[(f32, f32)]) -> Result<()> {
         self.publish_local_curve(r, c, points)
+    }
+    fn set_local_pro_grading(
+        &self,
+        bank: &crate::local_pro_grading::LocalProGradingBank,
+    ) -> Result<()> {
+        self.publish_local_pro_grading(bank)
+    }
+    fn set_custom_mask_raster_planes(&self, packed_planes: &[u8]) -> Result<()> {
+        self.engine.set_custom_mask_raster_planes(packed_planes)
     }
     fn set_custom_mask_document_for_crop(
         &self,

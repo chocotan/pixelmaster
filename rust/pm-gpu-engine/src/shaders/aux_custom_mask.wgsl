@@ -4,9 +4,10 @@ struct Params { source_proxy: vec4<u32>, semantics: vec4<u32>, }
 @group(0) @binding(0) var<storage, read> records: array<Record>;
 @group(0) @binding(1) var<storage, read> slots: array<Slot>;
 @group(0) @binding(2) var<storage, read> semantic_bank: array<u32>;
-@group(0) @binding(3) var<storage, read_write> bank: array<vec2<u32>>;
+@group(0) @binding(3) var<storage, read_write> bank: array<u32>;
 @group(0) @binding(4) var source: texture_2d<f32>;
 @group(0) @binding(5) var<uniform> p: Params;
+@group(0) @binding(6) var<storage, read> raster_planes: array<u32>;
 fn mask_smooth(t0: f32) -> f32 {
     let t = clamp(t0, 0.0, 1.0);
     return t * t * (3.0 - 2.0 * t);
@@ -41,6 +42,46 @@ fn semantic(q: vec2<f32>, mask: u32, channel: u32) -> f32 {
         return value;
     }
     return sample_semantic(q, (mask-2u)*17u+channel);
+}
+fn raster_byte_at(byte_off: u32, w: u32, h: u32, x: i32, y: i32) -> f32 {
+    let q = clamp(vec2<i32>(x, y), vec2<i32>(0), vec2<i32>(i32(w), i32(h)) - vec2<i32>(1));
+    let idx = byte_off + u32(q.y) * w + u32(q.x);
+    return f32((raster_planes[idx / 4u] >> ((idx % 4u) * 8u)) & 255u) / 255.0;
+}
+fn sample_raster_bilinear(uv: vec2<f32>, w: u32, h: u32, byte_off: u32) -> f32 {
+    let q = clamp(uv * vec2<f32>(f32(w), f32(h)) - vec2<f32>(0.5), vec2<f32>(0.0), vec2<f32>(f32(w), f32(h)) - vec2<f32>(1.0));
+    let base = vec2<i32>(floor(q));
+    let f = q - floor(q);
+    let top = mix(raster_byte_at(byte_off, w, h, base.x, base.y), raster_byte_at(byte_off, w, h, base.x + 1, base.y), f.x);
+    let bottom = mix(raster_byte_at(byte_off, w, h, base.x, base.y + 1), raster_byte_at(byte_off, w, h, base.x + 1, base.y + 1), f.x);
+    return clamp(mix(top, bottom, f.y), 0.0, 1.0);
+}
+fn sample_raster_plane(uv: vec2<f32>, plane_id: u32, feather: f32) -> f32 {
+    let count = raster_planes[0u];
+    for (var i = 0u; i < count; i++) {
+        let base = 2u + i * 4u;
+        if raster_planes[base] == plane_id {
+            let w = raster_planes[base + 1u];
+            let h = raster_planes[base + 2u];
+            let off = raster_planes[base + 3u];
+            if w == 0u || h == 0u { return 0.0; }
+            let center = sample_raster_bilinear(uv, w, h, off);
+            if feather <= 1e-4 { return center; }
+            let r = feather * 0.018;
+            let rd = r * 0.70710678;
+            let acc = center * 0.28
+                + (sample_raster_bilinear(uv + vec2<f32>(r, 0.0), w, h, off)
+                 + sample_raster_bilinear(uv + vec2<f32>(-r, 0.0), w, h, off)
+                 + sample_raster_bilinear(uv + vec2<f32>(0.0, r), w, h, off)
+                 + sample_raster_bilinear(uv + vec2<f32>(0.0, -r), w, h, off)) * 0.11
+                + (sample_raster_bilinear(uv + vec2<f32>(rd, rd), w, h, off)
+                 + sample_raster_bilinear(uv + vec2<f32>(-rd, rd), w, h, off)
+                 + sample_raster_bilinear(uv + vec2<f32>(rd, -rd), w, h, off)
+                 + sample_raster_bilinear(uv + vec2<f32>(-rd, -rd), w, h, off)) * 0.07;
+            return clamp(acc, 0.0, 1.0);
+        }
+    }
+    return 0.0;
 }
 fn primitive(r: Record, s: vec2<f32>, rgb: vec3<f32>, ai: vec2<f32>) -> f32 {
     let kind = u32(r.v[0].x);
@@ -80,6 +121,9 @@ fn primitive(r: Record, s: vec2<f32>, rgb: vec3<f32>, ai: vec2<f32>) -> f32 {
         value = falloff(distance, feather);
     } else if kind == 5u {
         value = semantic(ai, u32(r.v[0].w), u32(r.v[1].x));
+    } else if kind == 8u {
+        let uv = s / vec2<f32>(p.source_proxy.xy);
+        value = sample_raster_plane(uv, u32(r.v[0].w), feather);
     }
     return clamp(value*density, 0.0, 1.0);
 }
@@ -90,29 +134,34 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
     let ai = s*vec2<f32>(p.semantics.xy)/vec2<f32>(p.source_proxy.xy)-vec2<f32>(0.5);
     let sample_position = min(id.xy, textureDimensions(source)-vec2<u32>(1));
     let rgb = clamp(textureLoad(source, vec2<i32>(sample_position), 0).rgb, vec3<f32>(0.0), vec3<f32>(65504.0));
-    var packed = vec2<u32>(0);
-    for (var slot = 0u; slot < 8u; slot++) {
-        let controls = slots[slot];
-        var previous = 0.0;
-        var component = 0.0;
-        for (var i = controls.bounds.x; i < controls.bounds.x+controls.bounds.y; i++) {
-            let r = records[i];
-            component = max(component, primitive(r,s,rgb,ai));
-            if r.v[0].z != 0.0 {
-                let kind = u32(r.v[0].x);
-                let op = u32(r.v[0].y);
-                if kind == 6u { previous = 1.0-previous; }
-                else if op == 0u { previous = max(previous, component); }
-                else if op == 1u { previous = previous*(1.0-component); }
-                else { previous = previous*component; }
-                component = 0.0;
+    let words = max(p.semantics.w, 1u);
+    let pixel_base = (id.y * p.source_proxy.z + id.x) * words;
+    for (var w = 0u; w < words; w++) {
+        var packed = 0u;
+        for (var lane = 0u; lane < 4u; lane++) {
+            let slot = w * 4u + lane;
+            let controls = slots[slot];
+            var previous = 0.0;
+            var component = 0.0;
+            for (var i = controls.bounds.x; i < controls.bounds.x+controls.bounds.y; i++) {
+                let r = records[i];
+                component = max(component, primitive(r,s,rgb,ai));
+                if r.v[0].z != 0.0 {
+                    let kind = u32(r.v[0].x);
+                    let op = u32(r.v[0].y);
+                    if kind == 6u { previous = 1.0-previous; }
+                    else if op == 0u { previous = max(previous, component); }
+                    else if op == 1u { previous = previous*(1.0-component); }
+                    else { previous = previous*component; }
+                    component = 0.0;
+                }
             }
+            let coverage = select(previous, 1.0-previous, controls.bounds.w != 0u);
+            let result = u32(clamp(coverage*controls.controls.x*f32(controls.bounds.z),0.0,1.0)*255.0+0.5);
+            packed = packed | (result << (lane * 8u));
         }
-        let coverage = select(previous, 1.0-previous, controls.bounds.w != 0u);
-        let result = u32(clamp(coverage*controls.controls.x*f32(controls.bounds.z),0.0,1.0)*255.0+0.5);
-        packed[slot/4u] = packed[slot/4u] | (result << ((slot%4u)*8u));
+        bank[pixel_base + w] = packed;
     }
-    bank[id.y*p.source_proxy.z+id.x] = packed;
 }
 
 // ROI1: header (magic, owner count, extent), five words per owner, background, ROI bytes.

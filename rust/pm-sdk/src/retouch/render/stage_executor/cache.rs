@@ -50,6 +50,7 @@ impl<'a> StageCache<'a> {
             StageData::Hyq(_) => "nativeHyq194",
             StageData::Qyd(_) => "nativeQyd194DualHeadWocan",
             StageData::QygV21(_) => "nativeQygV21",
+            StageData::EyelidV2(_) => "nativeEyelidV2",
             StageData::SkinDbFlat(_) => "nativeSkinDbFlat768",
             StageData::SkinDbStereo(_) => "nativeSkinDbStereo768",
             StageData::SxbV2Fold(_) => "nativeSxbV2Fold",
@@ -59,6 +60,8 @@ impl<'a> StageCache<'a> {
             StageData::CwV6(_) => "nativeCwV6",
             StageData::HairSmooth(_) => "nativeHairSmooth",
             StageData::Jawline(_) => "nativeJawline",
+            StageData::Teeth(_) => "nativeTeethStrip",
+            StageData::Glasses(_) => "nativeGlassesBand",
             StageData::Sparse(_) => "sparseRgbF32Delta",
             StageData::Gpu512(_) => "roiRgbF32Delta512",
         };
@@ -229,6 +232,7 @@ impl<'a> StageCache<'a> {
                     StageId::FaceTexturedSmooth
                         | StageId::HairSmooth
                         | StageId::JawlineEnhance
+                        | StageId::ClothesWrinkle
                         | StageId::EyeBag
                         | StageId::FaceNeutralGrayFlat
                         | StageId::FaceNeutralGrayStereo
@@ -236,12 +240,15 @@ impl<'a> StageCache<'a> {
                 )
                     && !(stage.spec.id == StageId::EyeDarkCircles && request.native_hyq())
                     && !(stage.spec.id == StageId::FaceDeoil && request.native_qyg())
+                    && !(stage.spec.id == StageId::EyelidEnhance && request.native_eyelid())
                     && !(stage.spec.id == StageId::DoubleChin && request.native_sxb())
                     && !(stage.spec.id == StageId::NeckWrinkles && request.native_jw())
                     && !request.native_wrinkle323(stage.spec.id)
                     && !(stage.spec.id == StageId::LipWrinkles && request.native_cw())
                     && request.interactive
-                    && cache.stages[i].is_some()))
+                    && cache.stages[i].as_ref().is_some_and(|s| {
+                        !matches!(&s.data, StageData::Teeth(_) | StageData::Glasses(_)) || s.upstream == stage.upstream
+                    })))
         });
         self.observe("retouch/stages", self.stage_lookup_key(frame, stage), hit,
             hit.then(|| self.output(frame, stage)).flatten());
@@ -273,12 +280,14 @@ impl<'a> StageCache<'a> {
             StageId::FaceTexturedSmooth
                 | StageId::HairSmooth
                 | StageId::JawlineEnhance
+                | StageId::ClothesWrinkle
                 | StageId::EyeBag
                 | StageId::FaceNeutralGrayFlat
                 | StageId::FaceNeutralGrayStereo
                 | StageId::DoubleChinShadow
         ) || (stage.spec.id == StageId::EyeDarkCircles && request.native_hyq())
             || (stage.spec.id == StageId::FaceDeoil && request.native_qyg())
+            || (stage.spec.id == StageId::EyelidEnhance && request.native_eyelid())
             || (stage.spec.id == StageId::DoubleChin && request.native_sxb())
             || (stage.spec.id == StageId::NeckWrinkles && request.native_jw())
             || request.native_wrinkle323(stage.spec.id)

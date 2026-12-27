@@ -23,9 +23,13 @@ pub mod body_shaping_materials;
 pub mod body_shaping_scene;
 pub mod body_shaping_v1;
 pub mod body_shaping_v1_inputs;
+pub mod clothes_wrinkle;
+pub mod culling;
 pub mod cw_v6;
 pub mod depth;
+pub mod eyelid_v2;
 pub mod face_flow;
+pub mod guided_filter;
 pub mod hair_smooth;
 pub mod jawline;
 pub mod jw_v6;
@@ -35,6 +39,7 @@ mod inpaint_seam_shield;
 pub mod denoise;
 pub mod landmark;
 pub mod matting;
+pub mod matting_refine;
 pub mod model_manifest;
 pub mod model_paths;
 pub mod model_source;
@@ -42,11 +47,13 @@ pub mod parser;
 pub mod passerby;
 pub mod perf_trace;
 pub mod person_detector;
+pub mod person_role;
 pub mod pose;
 pub mod qyg_v21;
 pub mod reconcile;
 pub mod retouch;
 pub mod sam2;
+pub mod scene_seg;
 pub mod scrfd;
 pub mod session;
 pub mod skin_db;
@@ -68,7 +75,7 @@ pub struct Face {
     pub score: f32,
     /// 5 keypoints (left eye, right eye, nose, left mouth corner, right mouth corner)
     pub kps: [[f32; 2]; 5],
-    /// 106 dense landmarks (2d106det), same pixel space as bbox
+    /// 106-point compatibility landmarks projected from `landmarks_194`, same pixel space as bbox
     #[serde(default)]
     pub landmarks: Vec<[f32; 2]>,
     /// Native 142 + 52 points only. Geometry synthesized from 106 stays local to the warp.
@@ -131,11 +138,9 @@ impl Face {
 
 /// Derived facial regions (uv-normalized at upload time by caller):
 /// eye_l = [cx,cy,r], eye_r = [cx,cy,r], mouth = [cx,cy,rx,ry].
-/// Uses the installed InsightFace2D106 topology; brows/nose are not eye/mouth points.
+/// Prefers native `landmarks_194` (`pm_landmark_142`) and falls back to 106-point
+/// compatibility landmarks only when `landmarks_194` is absent (e.g. synthetic fixtures).
 pub fn derive_regions(face: &Face) -> Option<FaceRegions> {
-    if face.landmarks.len() != 106 || !face.landmarks.iter().flatten().all(|v| v.is_finite()) {
-        return None;
-    }
     let stats = |pts: &[[f32; 2]]| -> ([f32; 2], f32) {
         if pts.is_empty() {
             return ([0.0, 0.0], 0.0);
@@ -151,9 +156,25 @@ pub fn derive_regions(face: &Face) -> Option<FaceRegions> {
             .fold(0.0f32, f32::max);
         (c, r)
     };
-    let (elc, elr) = stats(&face.landmarks[landmark::LEFT_EYE]);
-    let (erc, err) = stats(&face.landmarks[landmark::RIGHT_EYE]);
-    let (moc, mor) = stats(&face.landmarks[landmark::MOUTH]);
+    let (elc, elr, erc, err, moc, mor) = if let Some(pts) = face
+        .landmarks_194
+        .as_deref()
+        .filter(|p| p.len() >= anatomy::lm194::BASE_142 && p[..anatomy::lm194::BASE_142].iter().flatten().all(|v| v.is_finite()))
+    {
+        let (elc, elr) = stats(&pts[anatomy::lm194::LEFT_EYE]);
+        let (erc, err) = stats(&pts[anatomy::lm194::RIGHT_EYE]);
+        let (moc, mor) = stats(&pts[anatomy::lm194::MOUTH]);
+        (elc, elr, erc, err, moc, mor)
+    } else if face.landmarks.len() == anatomy::lm106::COUNT
+        && face.landmarks.iter().flatten().all(|v| v.is_finite())
+    {
+        let (elc, elr) = stats(&face.landmarks[anatomy::lm106::LEFT_EYE]);
+        let (erc, err) = stats(&face.landmarks[anatomy::lm106::RIGHT_EYE]);
+        let (moc, mor) = stats(&face.landmarks[anatomy::lm106::MOUTH]);
+        (elc, elr, erc, err, moc, mor)
+    } else {
+        return None;
+    };
     if elr <= 0.0 || err <= 0.0 || mor <= 0.0 {
         return None;
     }

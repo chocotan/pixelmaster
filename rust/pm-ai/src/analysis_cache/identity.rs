@@ -10,13 +10,11 @@ const BASE_SCOPE_TAG: &[u8] = b"analysis-scope:base-v1\0";
 
 // Legacy inventory fixtures. Runtime membership comes from the request catalog.
 #[cfg(test)]
-pub(super) const ANALYSIS_MODEL_FILES: [&str; 12] = [
+pub(super) const ANALYSIS_MODEL_FILES: [&str; 10] = [
     "scrfd_2.5g_bnkps.onnx",
-    "landmark_2d106.onnx",
     crate::pose::MODEL_FILENAME,
     crate::body_parser::MODEL_FILENAME,
     "face_parser.onnx",
-    "face_slim_flow.onnx",
     "face_fluency_flow.onnx",
     "pm_landmark_142.onnx",
     "pm_landmark_ext52.onnx",

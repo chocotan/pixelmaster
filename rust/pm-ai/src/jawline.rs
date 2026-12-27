@@ -8,7 +8,28 @@ use ort::{
     value::{TensorElementType, TensorRef, ValueType},
 };
 use sha2::{Digest, Sha256};
-use std::{path::Path, sync::Mutex};
+use std::{borrow::Cow, path::Path, sync::Mutex};
+
+#[cfg(feature = "local-retouch")]
+pub(crate) static SIDE_OVERRIDE: std::sync::OnceLock<(
+    std::path::PathBuf,
+    model_manifest::ModelArtifact,
+)> = std::sync::OnceLock::new();
+
+/// Pin the render process's explicit evaluation candidate before creating any SDK sessions.
+#[cfg(feature = "local-retouch")]
+pub fn select_side_candidate(path: &Path) -> Result<()> {
+    let stamp = pm_cache::FileStamp::from_path(path)?;
+    let digest = pm_cache::stream_file_sha256(&stamp.canonical_path)?;
+    let artifact = model_manifest::ModelArtifact {
+        bytes: stamp.byte_len,
+        sha256: digest.iter().map(|b| format!("{b:02x}")).collect(),
+        external_data: Default::default(),
+    };
+    SIDE_OVERRIDE
+        .set((stamp.canonical_path, artifact))
+        .map_err(|_| anyhow::anyhow!("jawline_side override already set"))
+}
 
 /// Native-sized outputs; RGB is interleaved HWC in unclamped byte units.
 pub struct Heads {
@@ -38,12 +59,12 @@ const ROLES: [Role; 3] = [
     },
     Role {
         id: "jawline_side",
-        height: 256,
-        width: 256,
-        input: "input",
-        mask: "mask",
-        rgb: "rgb",
-        batch: -1,
+        height: 768,
+        width: 512,
+        input: "t60",
+        mask: "t64",
+        rgb: "t214",
+        batch: 1,
     },
     Role {
         id: "jawline_side_hd",
@@ -56,7 +77,18 @@ const ROLES: [Role; 3] = [
     },
 ];
 
+const LEGACY_SIDE: Role = Role {
+    id: "jawline_side",
+    height: 256,
+    width: 256,
+    input: "input",
+    mask: "mask",
+    rgb: "rgb",
+    batch: -1,
+};
+
 struct CachedSession {
+    spec: &'static Role,
     stamp: [u8; 32],
     provider: &'static str,
     session: Session,
@@ -77,15 +109,17 @@ pub fn provider_label() -> &'static str {
 
 /// Run front_155 (0), side_318 (1), or side_377 (2) on native-sized interleaved RGB8.
 pub fn infer_in(models_dir: &Path, role: usize, input: &[u8]) -> Result<Heads> {
+    infer_with_input(models_dir, role, |_, _| Cow::Borrowed(input))
+}
+
+/// Prepare RGB8 at the validated session's (width, height), without a second model lookup.
+pub fn infer_with_input<'a>(
+    models_dir: &Path,
+    role: usize,
+    prepare: impl FnOnce(usize, usize) -> Cow<'a, [u8]>,
+) -> Result<Heads> {
     let spec = ROLES.get(role).context("invalid Jawline role")?;
     let id = spec.id;
-    let pixels = spec.height * spec.width;
-    ensure!(
-        input.len() == pixels * 3,
-        "{id}: expected RGB8 at {}x{}",
-        spec.width,
-        spec.height
-    );
     let catalog = ModelCatalogSnapshot::capture_runtime()?;
     let path = &catalog.jawline_paths(models_dir)?[role];
     let stamp = pm_cache::FileStamp::from_path(path)?.digest();
@@ -93,14 +127,18 @@ pub fn infer_in(models_dir: &Path, role: usize, input: &[u8]) -> Result<Heads> {
         .lock()
         .map_err(|_| anyhow::anyhow!("{id}: session lock poisoned"))?;
     if slot.as_ref().is_none_or(|c| c.stamp != stamp) {
-        let (session, provider) = load(path, spec)?;
-        *slot = Some(CachedSession {
-            stamp,
-            provider,
-            session,
-        });
+        *slot = Some(load(path, spec, stamp)?);
     }
     let cached = slot.as_mut().context("missing Jawline session")?;
+    let spec = cached.spec;
+    let input = prepare(spec.width, spec.height);
+    let pixels = spec.height * spec.width;
+    ensure!(
+        input.len() == pixels * 3,
+        "{id}: expected RGB8 at {}x{}",
+        spec.width,
+        spec.height
+    );
     let mut normalized = vec![0.0_f32; input.len()];
     for (i, pixel) in input.chunks_exact(3).enumerate() {
         for c in 0..3 {
@@ -147,18 +185,24 @@ pub fn infer_in(models_dir: &Path, role: usize, input: &[u8]) -> Result<Heads> {
     })
 }
 
-fn load(path: &Path, spec: &Role) -> Result<(Session, &'static str)> {
+fn load(path: &Path, spec: &'static Role, stamp: [u8; 32]) -> Result<CachedSession> {
     let id = spec.id;
     let model = model_manifest::find_by_filename(&format!("{id}.onnx"))?;
+    let artifact = &model.artifact;
+    #[cfg(feature = "local-retouch")]
+    let artifact = match SIDE_OVERRIDE.get() {
+        Some((candidate, pin)) if id == "jawline_side" && path == candidate => pin,
+        _ => artifact,
+    };
     ensure!(
-        path.metadata()?.len() == model.artifact.bytes,
+        path.metadata()?.len() == artifact.bytes,
         "{id}: wrong file size"
     );
     // Commit the verified bytes so a concurrent replacement cannot change what ORT loads.
     let bytes = std::fs::read(path).with_context(|| format!("read {}", path.display()))?;
     ensure!(
-        bytes.len() as u64 == model.artifact.bytes
-            && model.artifact.matches_sha(&Sha256::digest(&bytes).into()),
+        bytes.len() as u64 == artifact.bytes
+            && artifact.matches_sha(&Sha256::digest(&bytes).into()),
         "{id}: weight integrity mismatch at {}",
         path.display()
     );
@@ -174,6 +218,11 @@ fn load(path: &Path, spec: &Role) -> Result<(Session, &'static str)> {
         session.inputs().len() == 1 && session.outputs().len() == 2,
         "{id}: expected one input and two outputs"
     );
+    let spec = if id == LEGACY_SIDE.id && session.inputs()[0].name() == LEGACY_SIDE.input {
+        &LEGACY_SIDE
+    } else {
+        spec
+    };
     let mask = session
         .outputs()
         .iter()
@@ -197,5 +246,10 @@ fn load(path: &Path, spec: &Role) -> Result<(Session, &'static str)> {
             "{id}: invalid {name} tensor contract"
         );
     }
-    Ok((session, provider))
+    Ok(CachedSession {
+        spec,
+        stamp,
+        provider,
+        session,
+    })
 }

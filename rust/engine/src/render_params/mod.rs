@@ -104,10 +104,10 @@ impl HalideParameterSnapshot {
             params.color_noise_smoothness,params.sharpen_masking].iter().all(|v| v.is_finite() && (0.0..=100.0).contains(v)),
             "noise detail and sharpening masking must be finite within 0..100");
         anyhow::ensure!(params.ai_denoise_amount.is_finite() && (0.0..=100.0).contains(&params.ai_denoise_amount),"AI denoise amount must be within 0..100");
-        if local_record_count(&params) > indices::LOCAL_ADJUSTMENT_MAX_RECORDS {
+        if local_record_count(&params) > LOCAL_ADJUSTMENT_RECORDS {
             bail!(
                 "at most {} non-zero local adjustment masks are supported",
-                indices::LOCAL_ADJUSTMENT_MAX_RECORDS
+                LOCAL_ADJUSTMENT_RECORDS
             );
         }
 

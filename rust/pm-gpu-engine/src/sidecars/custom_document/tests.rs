@@ -50,7 +50,7 @@ fn render(engine: &WgpuRenderEngine) -> Vec<u8> {
     let mut record = LocalControlRecord {
         mask: 7,
         semantic: 0,
-        values: [0.; 12],
+        values: [0.; pm_render_contract::LOCAL_ADJUSTMENT_VALUE_COUNT],
     };
     record.values[0] = 0.5;
     engine
@@ -94,7 +94,7 @@ fn persistent_document_direct_storage_trim_source_reset_and_bank_replacement() {
             doc.resident.as_ref().unwrap().buffer.usage(),
             wgpu::BufferUsages::STORAGE
         );
-        assert_eq!(doc.resident.as_ref().unwrap().metadata.channels, 8);
+        assert_eq!(doc.resident.as_ref().unwrap().metadata.channels, 4);
     }
     engine.trim_vram(true).unwrap();
     {
@@ -176,7 +176,7 @@ fn semantic_contract_versions_controls_hash_and_trim_rebuild() {
     let mut record = LocalControlRecord {
         mask: 7,
         semantic: 0,
-        values: [0.; 12],
+        values: [0.; pm_render_contract::LOCAL_ADJUSTMENT_VALUE_COUNT],
     };
     record.values[0] = 0.5;
     assert!(engine

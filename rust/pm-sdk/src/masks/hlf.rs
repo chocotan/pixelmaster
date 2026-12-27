@@ -33,6 +33,8 @@ pub(crate) fn build_face_hlf_data(
     analysis: &PhotoAnalysis,
     bank: Bank<'_>,
     active_face: f32,
+    decoded: Option<&pm_engine::DecodedImage>,
+    makeup_protect: bool,
 ) -> Option<(u32, u32, Vec<u8>, Vec<FaceHlfRegion>)> {
     let pw = analysis.proxy_width as usize;
     let ph = analysis.proxy_height as usize;
@@ -62,6 +64,8 @@ pub(crate) fn build_face_hlf_data(
     let min_active_pixels = 32usize.min((pw * ph / 64).max(1));
     let clothes_all = super::union_mask(bank, pw, ph, &[LocalToneSemantic::Clothes]);
     let body_all = super::union_mask(bank, pw, ph, &[LocalToneSemantic::BodySkin]);
+    let mp_proxy = makeup_protect
+        .then(|| crate::retouch::makeup_protect::build_makeup_protect_proxy(analysis, active_face));
 
     for (slot, face_idx) in selected_slots {
         if regions.len() >= PERSON_SLOTS {
@@ -128,7 +132,31 @@ pub(crate) fn build_face_hlf_data(
         let canonical = resize_f32_to_u8(&raw_crop, crop_side, crop_side, CANONICAL_MASK_SIZE, CANONICAL_MASK_SIZE);
         let eroded = erode_rect_5x5(&canonical, CANONICAL_MASK_SIZE, CANONICAL_MASK_SIZE);
         let feathered = box_blur_reflect101(&eroded, CANONICAL_MASK_SIZE, CANONICAL_MASK_SIZE, 3);
-        let pure_crop = resize_u8(&feathered, CANONICAL_MASK_SIZE, CANONICAL_MASK_SIZE, crop_side, crop_side);
+        let mut pure_crop = resize_u8(&feathered, CANONICAL_MASK_SIZE, CANONICAL_MASK_SIZE, crop_side, crop_side);
+        if let Some(rgb_crop) = decoded.and_then(|d| {
+            super::sample_decoded_srgb_f32_crop(d, pw, ph, crop_x0, crop_y0, crop_side, crop_side)
+        }) {
+            crate::retouch::refiners::face_skin_guard::attenuate_rgb_f32_mask_u8_for_paint(
+                &rgb_crop,
+                crop_side,
+                crop_side,
+                &mut pure_crop,
+            );
+        }
+        if let Some(mp) = mp_proxy.as_deref() {
+            for ly in 0..crop_side {
+                let py = crop_y0 + ly;
+                for lx in 0..crop_side {
+                    let px = crop_x0 + lx;
+                    let w = mp[py * pw + px].clamp(0.0, 1.0);
+                    if w > 1e-4 {
+                        let slot_i = ly * crop_side + lx;
+                        pure_crop[slot_i] =
+                            (f32::from(pure_crop[slot_i]) * (1.0 - w)).round().clamp(0.0, 255.0) as u8;
+                    }
+                }
+            }
+        }
 
         let (mut mx0, mut my0, mut mx1, mut my1, mut active_count) = (pw, ph, 0usize, 0usize, 0usize);
         for ly in 0..crop_side {

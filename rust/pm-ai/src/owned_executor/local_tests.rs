@@ -32,11 +32,6 @@ fn owned_executor_local_light_models() -> Result<()> {
         crate::scrfd::Scrfd::new,
     )?;
     local(
-        "landmark_2d106.onnx",
-        TensorModel::Landmark,
-        crate::landmark::Landmark106::new,
-    )?;
-    local(
         crate::pose::MODEL_FILENAME,
         TensorModel::Pose,
         crate::pose::PoseEstimator::new,

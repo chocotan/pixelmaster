@@ -132,7 +132,7 @@ fn local_apply(base:vec3f,xy:vec2i)->vec3f {
         if mask==1u {var count=4u;if lp.ai.z==69u {count=local_ai[1u];}for(var person=0u;person<count;person++){coverage=max(coverage,local_mask(uv,person*17u+semantic,false));}}
         else if mask==2u && semantic==0u{coverage=local_mask(uv,11u,false);}
         else if mask>=3u && mask<=6u{coverage=local_mask(uv,(mask-3u)*17u+semantic,false);}
-        else if mask>=7u && mask<=14u && semantic==0u{coverage=local_mask(uv,mask-7u,true);}
+        else if mask>=7u && mask<=38u && semantic==0u{coverage=local_mask(uv,mask-7u,true);}
         if coverage<=0. {continue;}
         let master=vec3f(local_curve(base.r,record,0u),local_curve(base.g,record,0u),local_curve(base.b,record,0u));
         let rgb=vec3f(local_curve(master.r,record,1u),local_curve(master.g,record,2u),local_curve(master.b,record,3u));
@@ -189,8 +189,8 @@ fn rgb(v: vec3f) -> vec3f {
     let t=vec3f(v.x+0.3963377774*v.y+0.2158037573*v.z,v.x-0.1055613458*v.y-0.06385417283*v.z,v.x-0.08948418498*v.y-1.291485548*v.z); let c=t*t*t;
     return vec3f(dot(c,vec3f(4.077186584,-3.307622433,0.2308591902)),dot(c,vec3f(-1.268576503,2.609687090,-0.3411557376)),dot(c,vec3f(-0.004196542781,-0.7033996582,1.706796050)));
 }
-/// Hue- and lightness-preserving Oklab gamut compression into linear sRGB [0, 1]^3.
-/// In-gamut colors pass through bit-for-bit unchanged.
+/// Smooth C1 adaptive-L0 hue-preserving Oklab gamut fitting into linear sRGB [0, 1]^3.
+/// In-gamut colors pass through bit-for-bit unchanged (zero drift).
 fn oklab_to_srgb_gamut(ok: vec3f) -> vec3f {
     let raw = rgb(ok);
     if all(raw >= vec3f(0.0)) && all(raw <= vec3f(1.0)) {
@@ -199,16 +199,32 @@ fn oklab_to_srgb_gamut(ok: vec3f) -> vec3f {
     let l = clamp(ok.x, 0.0, 1.0);
     if l <= 0.0 { return vec3f(0.0); }
     if l >= 1.0 { return vec3f(1.0); }
+    let c = length(ok.yz);
+    if c <= 1e-6 { return vec3f(l * l * l); }
     var lo = 0.0;
     var hi = 1.0;
-    for (var i = 0u; i < 7u; i++) {
+    for (var i = 0u; i < 10u; i++) {
         let mid = 0.5 * (lo + hi);
         let cand = rgb(vec3f(l, ok.y * mid, ok.z * mid));
         let inside = all(cand >= vec3f(0.0)) && all(cand <= vec3f(1.0));
         lo = select(lo, mid, inside);
         hi = select(mid, hi, inside);
     }
-    return clamp(rgb(vec3f(l, ok.y * lo, ok.z * lo)), vec3f(0.0), vec3f(1.0));
+    let overshoot = c * (1.0 - lo);
+    let pull = 0.35 * (overshoot / (overshoot + 0.12));
+    let l_anchor = mix(l, 0.5, pull);
+    var lo2 = 0.0;
+    var hi2 = 1.0;
+    for (var i = 0u; i < 10u; i++) {
+        let mid = 0.5 * (lo2 + hi2);
+        let lm = mix(l_anchor, l, mid);
+        let cand = rgb(vec3f(lm, ok.y * mid, ok.z * mid));
+        let inside = all(cand >= vec3f(0.0)) && all(cand <= vec3f(1.0));
+        lo2 = select(lo2, mid, inside);
+        hi2 = select(mid, hi2, inside);
+    }
+    let lf = mix(l_anchor, l, lo2);
+    return clamp(rgb(vec3f(lf, ok.y * lo2, ok.z * lo2)), vec3f(0.0), vec3f(1.0));
 }
 fn fade_weight(width: f32, delta: f32) -> f32 { return 1.-smooth_unit((delta-width*0.5)/max(width*0.5,1e-6)); }
 fn bw_band(h: f32, i: u32, next: u32, start: f32, end: f32, previous: f32) -> f32 {
@@ -232,7 +248,9 @@ fn perceptual(v: vec3f) -> vec3f {
             l+=w*(sample_value.w*(l-sample_value.x)+adjustment.z);
         }
     }
-    if p.finish.w>0.5 { c*=0.88; }
+    if p.finish.w>0.5 {
+        c*=0.88;
+    }
     if bw {
         // Explicit reverse band selection avoids NVIDIA 615's dynamic-array loop crash.
         var mixv=bw_band(h,7u,0u,-0.2840927839,0.5101099610,0.);
@@ -337,6 +355,291 @@ fn grain(xy: vec2f, lum: f32) -> f32 {
     let l=clamp(lum,0.,1.);let env=0.25+2.1*l*(1.-l)-0.35*l;
     return n*amount*0.42*max(env,0.08);
 }
+fn lab_f_fwd(t: f32) -> f32 {
+    let x = max(t, 0.0);
+    return select(7.787037 * x + 16.0 / 116.0, pow(x, 1.0 / 3.0), x > 0.008856452);
+}
+fn lab_f_inv(t: f32) -> f32 {
+    return select((t - 16.0 / 116.0) / 7.787037, t * t * t, t > 0.20689655);
+}
+fn srgb_to_cie_lab(srgb: vec3f) -> vec3f {
+    let lin = decode(srgb);
+    let x = dot(lin, vec3f(0.4124564, 0.3575761, 0.1804375)) / 0.95047;
+    let y = dot(lin, vec3f(0.2126729, 0.7151522, 0.0721750));
+    let z = dot(lin, vec3f(0.0193339, 0.1191920, 0.9503041)) / 1.08883;
+    let fx = lab_f_fwd(x);
+    let fy = lab_f_fwd(y);
+    let fz = lab_f_fwd(z);
+    return vec3f(116.0 * fy - 16.0, 500.0 * (fx - fy), 200.0 * (fy - fz));
+}
+fn cie_lab_to_srgb_gamut(clab: vec3f) -> vec3f {
+    let fy = (clab.x + 16.0) / 116.0;
+    let fx = fy + clab.y / 500.0;
+    let fz = fy - clab.z / 200.0;
+    let x = lab_f_inv(fx) * 0.95047;
+    let y = lab_f_inv(fy);
+    let z = lab_f_inv(fz) * 1.08883;
+    let lin = vec3f(
+        3.2404542 * x - 1.5371385 * y - 0.4985314 * z,
+        -0.9692660 * x + 1.8760108 * y + 0.0415560 * z,
+        0.0556434 * x - 0.2040259 * y + 1.0572252 * z,
+    );
+    if all(lin >= vec3f(0.0)) && all(lin <= vec3f(1.0)) {
+        return clamp(encode(lin), vec3f(0.0), vec3f(1.0));
+    }
+    return clamp(encode(oklab_to_srgb_gamut(lab(lin))), vec3f(0.0), vec3f(1.0));
+}
+fn eval_quantile_l(l: f32, tail: u32) -> f32 {
+    let s0 = luts[tail + 0u];
+    let r0 = luts[tail + 7u];
+    if l <= s0 {
+        return r0 * clamp(l / max(s0, 1e-3), 0.0, 1.0);
+    }
+    let s6 = luts[tail + 6u];
+    let r6 = luts[tail + 13u];
+    if l >= s6 {
+        return mix(r6, 100.0, clamp((l - s6) / max(100.0 - s6, 1e-3), 0.0, 1.0));
+    }
+    for (var i = 0u; i < 6u; i++) {
+        let sa = luts[tail + i];
+        let sb = luts[tail + i + 1u];
+        if l <= sb {
+            let t = clamp((l - sa) / max(sb - sa, 1e-3), 0.0, 1.0);
+            return mix(luts[tail + 7u + i], luts[tail + 8u + i], t);
+        }
+    }
+    return r6;
+}
+fn skin_protection_weight(clab: vec3f, xy: vec2i) -> f32 {
+    if lp.ai.w != 0u && p.guide_options.x > 0.5 {
+        let uv = textureLoad(guide_coordinates, xy, 0).rg;
+        if all(uv >= vec2f(0.0)) && all(uv <= vec2f(1.0)) {
+            var cov = 0.0;
+            var count = 4u;
+            if lp.ai.z == 69u { count = local_ai[1u]; }
+            for (var person = 0u; person < count; person++) {
+                let base_ch = person * 17u;
+                // AllSkin (2), FaceSkin (3), BodySkin (4), NeckSkin (13), cohesive AllFace (12)
+                cov = max(cov, local_mask(uv, base_ch + 2u, false));
+                cov = max(cov, local_mask(uv, base_ch + 3u, false));
+                cov = max(cov, local_mask(uv, base_ch + 4u, false));
+                cov = max(cov, local_mask(uv, base_ch + 13u, false));
+                cov = max(cov, 0.90 * local_mask(uv, base_ch + 12u, false));
+            }
+            return clamp(cov, 0.0, 1.0);
+        }
+    }
+    // Analytic CIE Lab skin-ellipsoid fallback when AI semantic masks are absent.
+    let dl = (clab.x - 58.0) / 30.0;
+    let da = (clab.y - 14.0) / 11.0;
+    let db = (clab.z - 19.0) / 13.0;
+    let d2 = dl * dl + da * da + db * db;
+    return exp(-0.85 * d2) * smooth_unit((clab.y - 2.0) / 6.0) * smooth_unit((clab.z - 3.0) / 7.0);
+}
+fn apply_color_match(srgb_in: vec3f, xy: vec2i) -> vec3f {
+    let strength = clamp(p.vignette_extra.w, 0.0, 1.0);
+    if strength <= 1e-4 { return srgb_in; }
+    let tail = 1538u + p.config.z * 4u;
+    if luts[tail + 28u] < 0.5 { return srgb_in; }
+    let clab = srgb_to_cie_lab(srgb_in);
+    let dl_raw = eval_quantile_l(clab.x, tail) - clab.x;
+    let dl = 20.0 * tanh(dl_raw / 20.0);
+    let src_am = luts[tail + 14u];
+    let src_bm = luts[tail + 15u];
+    let src_as = max(luts[tail + 16u], 2.0);
+    let src_bs = max(luts[tail + 17u], 2.0);
+    let ref_am = luts[tail + 18u];
+    let ref_bm = luts[tail + 19u];
+    let ref_as = luts[tail + 20u];
+    let ref_bs = luts[tail + 21u];
+    let scale_a = clamp(ref_as / src_as, 0.55, 1.65);
+    let scale_b = clamp(ref_bs / src_bs, 0.55, 1.65);
+    let da_raw = ((clab.y - src_am) * scale_a + ref_am) - clab.y;
+    let db_raw = ((clab.z - src_bm) * scale_b + ref_bm) - clab.z;
+    let da = 34.0 * tanh(da_raw / 34.0);
+    let db = 34.0 * tanh(db_raw / 34.0);
+
+    let prot = clamp(p.calibration_sat.w, 0.0, 1.0);
+    var ab_mix = strength;
+    var l_mix = strength * 0.55;
+    if prot > 1e-4 {
+        let sw = skin_protection_weight(clab, xy);
+        ab_mix = strength * (1.0 - clamp(prot * 1.35, 0.0, 0.96) * sw);
+        l_mix = strength * 0.55 * (1.0 - 0.30 * prot * sw);
+    }
+    let out_lab = vec3f(
+        clamp(clab.x + dl * l_mix, 0.0, 100.0),
+        clab.y + da * ab_mix,
+        clab.z + db * ab_mix,
+    );
+    return cie_lab_to_srgb_gamut(out_lab);
+}
+fn prophoto_encode_ch(v: f32) -> f32 {
+    let x = clamp(v, 0.0, 1.0);
+    return select(pow(x, 1.0 / 1.8), 16.0 * x, x < (1.0 / 512.0));
+}
+fn prophoto_decode_ch(v: f32) -> f32 {
+    let x = clamp(v, 0.0, 1.0);
+    return select(pow(x, 1.8), x / 16.0, x < (16.0 / 512.0));
+}
+fn slog3_encode_ch(v: f32) -> f32 {
+    let x = max(v, 0.0);
+    let hi = (420.0 + log((x + 0.01) / 0.19) * 0.4342944819 * 261.5) / 1023.0;
+    let lo = (x * (171.2102946929 - 95.0) / 0.01125 + 95.0) / 1023.0;
+    return clamp(select(lo, hi, x >= 0.01125), 0.0, 1.0);
+}
+fn logc3_encode_ch(v: f32) -> f32 {
+    let x = max(v, 0.0);
+    let hi = 0.247190 * log(5.555556 * x + 0.052272) * 0.4342944819 + 0.385537;
+    let lo = 5.367655 * x + 0.092809;
+    return clamp(select(lo, hi, x > 0.010591), 0.0, 1.0);
+}
+fn global_lut_at(base: u32, n: u32, r: u32, g: u32, b: u32) -> vec3f {
+    let idx = base + (r + (g + b * n) * n) * 3u;
+    return vec3f(luts[idx], luts[idx + 1u], luts[idx + 2u]);
+}
+fn sample_lut_3d_tetra(base: u32, n: u32, scaled: vec3f) -> vec3f {
+    let r0 = min(u32(floor(scaled.r)), n - 1u);
+    let g0 = min(u32(floor(scaled.g)), n - 1u);
+    let b0 = min(u32(floor(scaled.b)), n - 1u);
+    let r1 = min(r0 + 1u, n - 1u);
+    let g1 = min(g0 + 1u, n - 1u);
+    let b1 = min(b0 + 1u, n - 1u);
+    let fr = scaled.r - f32(r0);
+    let fg = scaled.g - f32(g0);
+    let fb = scaled.b - f32(b0);
+
+    let c000 = global_lut_at(base, n, r0, g0, b0);
+    let c111 = global_lut_at(base, n, r1, g1, b1);
+    var c_a = c000;
+    var c_b = c111;
+    var wa = 0.0;
+    var wb = 0.0;
+    var wc = 0.0;
+
+    if fr >= fg {
+        if fg >= fb {
+            c_a = global_lut_at(base, n, r1, g0, b0);
+            c_b = global_lut_at(base, n, r1, g1, b0);
+            wa = fr - fg; wb = fg - fb; wc = fb;
+        } else if fr >= fb {
+            c_a = global_lut_at(base, n, r1, g0, b0);
+            c_b = global_lut_at(base, n, r1, g0, b1);
+            wa = fr - fb; wb = fb - fg; wc = fg;
+        } else {
+            c_a = global_lut_at(base, n, r0, g0, b1);
+            c_b = global_lut_at(base, n, r1, g0, b1);
+            wa = fb - fr; wb = fr - fg; wc = fg;
+        }
+    } else if fb > fg {
+        c_a = global_lut_at(base, n, r0, g0, b1);
+        c_b = global_lut_at(base, n, r0, g1, b1);
+        wa = fb - fg; wb = fg - fr; wc = fr;
+    } else if fb > fr {
+        c_a = global_lut_at(base, n, r0, g1, b0);
+        c_b = global_lut_at(base, n, r0, g1, b1);
+        wa = fg - fb; wb = fb - fr; wc = fr;
+    } else {
+        c_a = global_lut_at(base, n, r0, g1, b0);
+        c_b = global_lut_at(base, n, r1, g1, b0);
+        wa = fg - fr; wb = fr - fb; wc = fb;
+    }
+    let w0 = 1.0 - wa - wb - wc;
+    return clamp(c000 * w0 + c_a * wa + c_b * wb + c111 * wc, vec3f(0.0), vec3f(1.0));
+}
+fn apply_creative_look(srgb_in: vec3f) -> vec3f {
+    let strength = clamp(p.guide_options.z, 0.0, 1.0);
+    let edge_f = p.guide_options.w;
+    if strength <= 1e-4 || edge_f < 1.5 { return srgb_in; }
+    let tail = 1538u + p.config.z * 4u;
+    let g_active = luts[tail + 29u] >= 0.5;
+    let g_n = select(0u, u32(floor(luts[tail + 30u] + 0.5)), g_active);
+    let cl_base = tail + 32u + g_n * g_n * g_n * 3u;
+    let n = u32(floor(edge_f + 0.5));
+    let scaled = clamp(srgb_in, vec3f(0.0), vec3f(1.0)) * f32(n - 1u);
+    let mapped = sample_lut_3d_tetra(cl_base, n, scaled);
+    return mix(srgb_in, mapped, strength);
+}
+fn apply_global_lut(srgb_in: vec3f) -> vec3f {
+    let strength = clamp(p.vignette_extra.z, 0.0, 1.0);
+    let edge_f = p.parametric_splits.w;
+    if strength <= 1e-4 || edge_f < 1.5 { return srgb_in; }
+    let tail = 1538u + p.config.z * 4u;
+    if luts[tail + 29u] < 0.5 { return srgb_in; }
+    let color_space = u32(floor(luts[tail + 31u] + 0.5));
+
+    // Convert display sRGB into the LUT's expected input color space.
+    var lut_in = srgb_in;
+    if color_space == 1u {
+        lut_in = decode(srgb_in);
+    } else if color_space == 2u {
+        let lin = decode(srgb_in);
+        let pp_lin = max(vec3f(
+            dot(lin, vec3f(0.5293458, 0.3300728, 0.1405813)),
+            dot(lin, vec3f(0.0983744, 0.8734610, 0.0281647)),
+            dot(lin, vec3f(0.0168832, 0.1176725, 0.8654443)),
+        ), vec3f(0.0));
+        lut_in = vec3f(
+            prophoto_encode_ch(pp_lin.r),
+            prophoto_encode_ch(pp_lin.g),
+            prophoto_encode_ch(pp_lin.b),
+        );
+    } else if color_space == 3u {
+        let lin = decode(srgb_in);
+        let sg_lin = max(vec3f(
+            dot(lin, vec3f(0.6456795, 0.2591145, 0.0952060)),
+            dot(lin, vec3f(0.0875300, 0.7596996, 0.1527704)),
+            dot(lin, vec3f(0.0369574, 0.1292809, 0.8337617)),
+        ), vec3f(0.0));
+        lut_in = vec3f(
+            slog3_encode_ch(sg_lin.r),
+            slog3_encode_ch(sg_lin.g),
+            slog3_encode_ch(sg_lin.b),
+        );
+    } else if color_space == 4u {
+        let lin = decode(srgb_in);
+        let awg_lin = max(vec3f(
+            dot(lin, vec3f(0.6313210, 0.2708007, 0.0978783)),
+            dot(lin, vec3f(0.0368199, 0.7930370, 0.1701431)),
+            dot(lin, vec3f(0.0173697, 0.1487892, 0.8338411)),
+        ), vec3f(0.0));
+        lut_in = vec3f(
+            logc3_encode_ch(awg_lin.r),
+            logc3_encode_ch(awg_lin.g),
+            logc3_encode_ch(awg_lin.b),
+        );
+    }
+
+    let n = u32(floor(edge_f + 0.5));
+    let base = tail + 32u;
+    let dmin = vec3f(luts[tail + 22u], luts[tail + 23u], luts[tail + 24u]);
+    let dmax = vec3f(luts[tail + 25u], luts[tail + 26u], luts[tail + 27u]);
+    let span = max(dmax - dmin, vec3f(1e-6));
+    let scaled = clamp((lut_in - dmin) / span, vec3f(0.0), vec3f(1.0)) * f32(n - 1u);
+    let lut_out = sample_lut_3d_tetra(base, n, scaled);
+
+    var mapped = lut_out;
+    if color_space == 1u {
+        mapped = clamp(encode(lut_out), vec3f(0.0), vec3f(1.0));
+    } else if color_space == 2u {
+        let pp_lin_out = vec3f(
+            prophoto_decode_ch(lut_out.r),
+            prophoto_decode_ch(lut_out.g),
+            prophoto_decode_ch(lut_out.b),
+        );
+        let srgb_lin_out = vec3f(
+            dot(pp_lin_out, vec3f(2.0340758, -0.7273341, -0.3067418)),
+            dot(pp_lin_out, vec3f(-0.2288131, 1.2317301, -0.0029169)),
+            dot(pp_lin_out, vec3f(-0.0085698, -0.1532866, 1.1618564)),
+        );
+        if all(srgb_lin_out >= vec3f(0.0)) && all(srgb_lin_out <= vec3f(1.0)) {
+            mapped = clamp(encode(srgb_lin_out), vec3f(0.0), vec3f(1.0));
+        } else {
+            mapped = clamp(encode(oklab_to_srgb_gamut(lab(srgb_lin_out))), vec3f(0.0), vec3f(1.0));
+        }
+    }
+    return mix(srgb_in, mapped, strength);
+}
 fn display_input(v: vec3f) -> vec3f { return clamp(encode(v),vec3f(0.),vec3f(1.)); }
 fn write_finish(xy: vec2i, color: vec3f) {
     let input_alpha=textureLoad(s1_base_image,xy,0).a;
@@ -348,7 +651,7 @@ fn write_finish(xy: vec2i, color: vec3f) {
 fn main(@builtin(global_invocation_id) id: vec3u) {
     let dims=textureDimensions(output);if any(id.xy>=dims) {return;}
     let xy=vec2i(id.xy);let input=textureLoad(source,xy,0);
-    let base=display_input(input.rgb);
+    let base=apply_creative_look(display_input(input.rgb));
     var color=calibration(native(local_apply(base,xy)));
     let perceptual_enabled=p.finish.w>0.5 || p.grade_control.w>0.5 || p.grade_control.x>0.5 || p.config.y>0u;
     if perceptual_enabled || p.vignette.x!=0. {
@@ -358,7 +661,10 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
         let hi=max(color.x,max(color.y,color.z));let lo=min(color.x,min(color.y,color.z));
         if hi-lo<=1e-6 {color=vec3f((hi+lo)*0.5);}
     }
-    color=display_curve(color);let fade=clamp(p.controls.z/100.,0.,1.);
+    color=display_curve(color);
+    color=apply_color_match(color,xy);
+    color=apply_global_lut(color);
+    let fade=clamp(p.controls.z/100.,0.,1.);
     if fade>0.001 {color=mix(color,((-0.87*color+1.515)*color)*color+0.24,fade);}
     let glow=clamp(p.controls.w/100.,0.,1.);
     if glow>0.001 {

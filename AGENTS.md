@@ -38,9 +38,10 @@ pixelmaster/
     ├── models/<model_id>/README.md  # 每个模型的方法、接口与数据要求
     ├── data/                       # 本地材料，不提交
     │   ├── catalog.sqlite          # 唯一极简统一资产总库（5 张核心表：公开实拍 + ComfyUI 2K 全统一）
+    │   ├── model_registry.sqlite   # 唯一模型生命周期总库（6 张核心表：models / model_runs / model_artifacts / eval_records / model_issues / deployments，自动追踪训练/评分/缺陷闭环与上线门禁）
     │   ├── shared/<dataset_id>/    # L0 公开实拍原图实体目录（0 软链），原图仅存一次
     │   ├── shared/comfy_pool/      # ComfyUI 2K 合成专库实体存储（features/<16专库>/<YYYYMM>/ + sheets/ 拼图板）
-    │   ├── eval_suites/            # 独立主验收集（comfy_accept_v1/{face_50,upper_body_50,full_body_50}, bokeh_passerby_50，代码级 SHA-256 永不进训练）
+    │   ├── eval_suites/            # 每模型独立专属 50 图主验收集（<feature>_50/，独立种子现生、严禁共用通用集或从 comfy_pool 抽图，SHA-256 永久写入 blocked_shas 永不进训练）
     │   ├── comfy_queue/            # 纯 .30 生产调度队列（queue.sqlite，70% high / 30% normal；训练脚本永不读队列库）
     │   ├── cache/                  # 极轻量在线训练缓存（SCRFD/LM194 关键点缓存、浏览器缩略图缓存，仅 MB~GB 级）
     │   ├── archive/crhd3k/         # 历史审计留存，严禁进入训练/验证/挖掘
@@ -95,7 +96,7 @@ pixelmaster/
    - 新生图强制 **`min(width, height) >= 1024`**（主力原生 2K，如 `1344×2016`、`1440×1920`、`1536×1536`、`1664×1664`、`2016×1344`），严禁将无关瑕疵硬塞单图；所有配方必须声明合法年龄/性别/锁定角度白名单并通过 `validate_prompt_combo()` 10 条硬红线（儿童总占比 `<= 0.3%`、0 冲突），按 `2,000` 张/波滚筒发单。
    - 必须通过 **`ml/scripts/comfy_qc_sampler.py`** 执行 Gate 0 与每波抽样质检（SCRFD 人脸率、分辨率/糊图/零泄漏检查 + `sheets/` 拼图板目视复核），发现异常 `recipe_id` 立刻截停修正并在总库一键隔离，严禁盲生浪费算力。
 4. **零泄漏防火墙与无压缩/零漂移约束。**
-   - `ml/data/eval_suites/`（`comfy_accept_v1/{face_50,upper_body_50,full_body_50}`、`bokeh_passerby_50`）、`example-arw/test/jpg/`（191 实拍）与 `archive/crhd3k/` 的全部 SHA-256 永久写入 `blocked_shas` 硬隔离；合成图数据库级硬约束只能 `split='train'`，严禁污染验证与验收集。
+   - `ml/data/eval_suites/` 下**所有每模型专属 50 图 `eval_only` 验收集**（`<feature>_50/`，如 `face_blemish_50`、`eyelid_gen_50`、`hair_strand_50`、`plump_50`、`bokeh_passerby_50` 等）、`example-arw/test/jpg/`（191 实拍）与 `archive/crhd3k/` 的全部 SHA-256 永久写入 `blocked_shas` 硬隔离；专属 50 图验收集必须使用独立 `eval_only` 种子现生，**严禁从已参训的 `comfy_pool/` 拆图**，合成训练图数据库级硬约束只能 `split='train'`，严禁污染验证与验收集。
    - 如确需落盘临时 `.npy`/`mmap` 缓存，**禁止**使用 `ZIP_DEFLATED`、`np.savez_compressed`、`zstd` 或人为 `sleep` 限速；涉及历史 `lm194_v3` / `PM142` 缓存对齐须核验 `opencv`/`numpy` 版本零漂移，禁止盲目 `FP16` 量化导致弱尾损失。
 5. **Python 3.14 `forkserver` 防爆内存铁律与磁盘水位保护。**
    - 本机 venv 为 Python 3.14（Linux 默认 `forkserver`），所有 PyTorch `Dataset` **严禁**持有已打开的 `np.memmap` 或 SQLite 连接（必须在 `__getitem__` 内懒加载并在 `__getstate__` 剔除句柄，断言 `len(pickle.dumps(ds)) < 20_000_000`），且**所有 GPU 训练必须包在 `systemd-run --user --scope -p MemoryMax=30G --` 内运行**，防止多 worker 撑爆宿主机内存。
@@ -109,24 +110,46 @@ pixelmaster/
 4. **按 1:1 物理本质选架构与损失，先保召回幅值再压误伤（架构分流硬规，细则见 `docs/internal/2026-12-21-fastlane-arch-and-qa-spec.md`）。** 任何功能开训或修复前**第一步必须先核对 `ml/train/*_1to1_arch.py` 与 `docs/research/*deep-dive*.md`**，按任务本质严格分流：
    - **语义分割 / 人体与区域识别**（如 `BodyParser`、`MakeupSeg`、`FaceParsing`）：采用**轻量化预训练骨干 + 大教师在线蒸馏（KD）**（FP32 `<= 25 MB`，CPU 6 线程 `< 30 ms`）；
    - **像素级微瑕疵 / 高频边缘修图**（如 `1.2 去痣`、`5.5 AI 补牙`、`1.1 祛斑祛痘`、皱纹/发丝/衣服去褶等）：**优先直接复用仓库原生 `ml/train/*_1to1_arch.py` 1:1 架构**（多为 `2.6M~3.3M`、`10~13 MB` FP32 Pre-Act ResUNet，自带全分辨率 `in_RGB` 跳跃头、原生无 BN/无 Erf），**严禁把微像素修图硬塞进 ImageNet 分类骨干（如 `MobileNetV3`）**；
-   - **开训前 30 秒必存靶点自检图**（`(原图 / 教师目标 / support / veto)` 拼图目视确认核心目标未被 `erode`/`veto` 裁零），并完成本机 CPU 6 线程 `--smoke`（FP32 `<= 25 MB`、`p95 < 40 ms`、`Erf=0 / BN=0`、ORT `< 1e-4`）。训练与选模兼顾有效幅值比（如 `r ∈ [0.85, 1.15]`）与低误伤，禁止靠压死幅值换取表面低误报。
+   - **开训前必过「教师色序/数值/梯度/靶点」硬自检 + `gpt-6.3-astra` 独立算法预审**：
+     - **独立脚本与算法预审（强制门禁，防返工）**：**任何新模型或重训正式上 GPU 前，必须先派发 `pie`（`jkl/gpt-6.3-astra`，`--thinking high`）对完整的训练脚本、架构、教师预处理、数据管线、损失函数、EMA/导出与评估对齐代码执行只读深度审查**，重点排查：教师色序（`RGB`/`BGR`）与归一化/裁剪/缩放合同偏差、数据泄漏（`blocked_shas`）、左右翻转标签/坐标未同步、掩码腐蚀/截断把正例裁零、损失项梯度失衡或压死幅值、架构下采样瓶颈（如 `Focus2x2`）、EMA 设备/保存 bug、以及训练与 Rust 推理前后处理不一致等严重问题；**由主控亲自复核审查结论并确认 P0/P1 隐患全部修清后，方允许启动 GPU 训练**。
+     - **数值与靶点自检**：上 GPU 前必须先通过反汇编与实图探针核实每个教师模型的真实通道顺序（`RGB` vs `BGR`）及输入范围（`[0,1]` vs `[-1,+1]`），严禁盲猜统一色序；微幅肤质修图与高精发丝细化默认纯 `FP32`（`allow_tf32=False`，禁盲开 `bf16`），瓦片拼接网络禁用 `GroupNorm`；开训前须通过 Oracle 自检损失 `≈ 0`、Step-0 各损失分项梯度平衡检查、30 秒靶点自检图（`(原图 / 教师目标 / support / veto)` 拼图目视确认核心目标未被 `erode`/`veto` 裁零），并完成 `Erf=0 / BN=0`、ORT `< 1e-4` 与 CPU 6 线程测速校验（FP32 `<= 25 MB`、`p95 < 40 ms`）。训练与选模兼顾有效幅值比（如 `r ∈ [0.85, 1.15]`）与低误伤，禁止靠压死幅值换取表面低误报。
 5. **脚本先落盘再执行，统一使用新快车道启动模板。** 相关命令和脚本必须可追溯；路径相对项目或显式参数解析，不写个人绝对路径。禁止临时拼接无法保留的训练程序；所有新训练统一通过 `ml/scripts/launch_fastlane_train.sh` 启动（自动注入 `LD_LIBRARY_PATH`、显式绑定 GPU UUID、`MemoryMax=30G`、日志归口 `ml/logs/<task>/<run_id>.log`、60 秒自动 `nvidia-smi` 验活），**严禁复用残留 `ExecStartPre --smoke` / 旧 `w04` 路径 / 小 batch 的历史 `ml/qa/*/launch_*.sh` 脚本**；已验证过的 1:1 架构禁止开训前跑耗时 CPU `--smoke`，统一在完训导出后做 2 秒校验。
 6. **尊重已有运行。** 新运行先参考对应README和脚本，用明确的 `task/run_id` 区分数据、架构及训练版本。不得覆盖已有检查点、改写旧指标或借用其他运行结果冒充当前结果。
 7. **控制资源与 GPU/Vulkan `LD_LIBRARY_PATH` 环境。** 启动前检查GPU占用、显存、RAM与磁盘，显式选择设备，不终止用户其他作业。长任务保留日志、退出状态和恢复点。
    - **本机驱动/Vulkan 对齐（防 `CUDAExecutionProvider` / `wgpu` 静默退化到 CPU 或 SwiftShader）**：本机当前原生 NVIDIA 驱动已对齐（`620.85.02`），**严禁盲目注入旧版 `ml/build/wave1-615.71.09` 覆盖系统驱动库**；仅在宿主内核驱动与系统 `/usr/lib` 版本失配时才需注入匹配版本的用户态库路径。
    - **远程/虚拟环境 CUDA ORT 校验**：运行 ONNX Runtime GPU 前，须确保 `LD_LIBRARY_PATH` 包含对应 venv 内的 CUDA/cuDNN/torch 共享库路径，并以单行验证 `CUDAExecutionProvider` 实际注册且 `nvidia-smi` 显存上升，禁止静默退回 `CPUExecutionProvider`。
 8. **记录实际配置。** 对应运行目录保存脚本版本、依赖、随机种子、数据版本、超参数、输入输出合同与实际设备。各训练器已有的检查点文件名保留，不为统一形式破坏恢复兼容性。
-9. **导出前验证与每 4 轮实拍防跑偏体检。** 先检查数值有效、形状、掩码保护和代表性效果，再验证导出模型与训练模型的一致性。性能记录必须注明设备、精度、尺寸、预热与采样；未测不得声称达标。**所有新训练统一在 `epoch % 4 == 0`（Ep 4 / Ep 8 / Ep 12...）不中断训练落盘 `epXX_ema.pt`，1 分钟内离线导出 `epXX_ema.onnx` 并跑 `<= 30s` 全量 191 图 GPU 正式验收（禁抽检替代）与对比图，实现早发现早止损或 Ep 8/12 全绿早停上线。**
+9. **导出前验证与每 4 轮实拍防跑偏体检。** 先检查数值有效、形状、掩码保护和代表性效果，再验证导出模型与训练模型的一致性。性能记录必须注明设备、精度、尺寸、预热与采样；未测不得声称达标。**所有新训练统一在 `epoch % 4 == 0`（Ep 4 / Ep 8 / Ep 12...）不中断训练落盘 `epXX_ema.pt`，1 分钟内离线导出 `epXX_ema.onnx` 并跑全量「专属 50 图验收集 + 191 图实拍参考集」与教师相似度验收（禁抽检替代）及对比图，实现早发现早止损或 Ep 8/12 全绿早停上线。**
 10. **完成后生成两张长图。** 第一张按“原图 / 本次模型输出 / 对齐目标或基准输出”排列；第二张显示原图与两种输出的像素变化，并注明放大倍数。量化误差使用原始像素，不用缩略图、显示映射或差图替代指标。
 11. **部署候选独立保存，严禁带病放行。** 全部实拍门槛与端到端检查通过后才复制到 `ml/exports/<task>/`；运行清单、应用配置与输入输出合同同步更新。严禁使用强制覆盖开关放行幅度不达标或存在已知回归的半成品，也不要静默忽略参数、缩小支持域或放宽原有精度门槛。
 
 ## 模型评估与回归记录
 
 1. **按功能归档评估脚本。** 每个模型功能在 `ml/eval/<feature>/` 下维护可复用的参数化评估脚本（如 `eval_<feature>.py`），共享的推理、ROI/掩码对齐、指标与制图逻辑抽入 `ml/eval/common.py`。路径一律基于项目根目录或显式 CLI 参数/环境变量解析，禁止硬编码个人绝对路径或单次检查点路径。
-2. **必须全量跑通主验收集与实拍参考集逐图对比并过硬门槛。** 每个功能评估脚本须对对应的 **50 图分景别主验收集**（`ml/data/eval_suites/comfy_accept_v1/{face_50,upper_body_50,full_body_50}`、`bokeh_passerby_50`）与 **`example-arw/test/jpg/`（191 张真实相机参考集）** 逐张与参考基准同图对比，输出逐图量化记录、自动检出最差离群样本并独立判门；禁止仅凭 1–2 张样图或验证集均值放行，任一关键样本召回/幅度不达标或出现明显误伤须立刻分析解决。
+2. **统一双层评估入口（`ml/eval/unified_eval.py`）、每模型独立专属 50 图与统一判定标准（缺一不可入库）。**
+   - **独立专属 50 图主验收集**：每个现役模型功能必须在 `ml/data/eval_suites/<feature>_50/` 拥有**自己的专属 50 图 `eval_only` 验收集**（约 40 张覆盖多肤色/多光照/多角度的针对性正例 + 10 张高难硬负例，原生 2K 独立种子现生，过 50 图拼图板目视质检，SHA-256 永久写入 `blocked_shas` 零泄漏）。**禁止用通用公共 50 图替代专项功能的独立验收集**，有效正例 `< 15` 时必须标为 `PENDING_50`，严禁判为通过。
+   - **Layer 1 — 裸模型对教师全量相似度（专属 50 图为主评 + `example-arw/test/jpg/` 191 图作参考，均全量禁抽检）**：
+     - 必须**剥离上游分割/检测漏检**与模型自身误差（单独统计上游有效正例覆盖率，不再把上游漏掩码混算成模型坏掉）；
+     - **主评与参考口径**：**以该模型专属 50 图（`<feature>_50`）作为核心主评门禁**，`example-arw/test/jpg/`（191 图）作为实拍域泛化参考（完整输出指标与最差样图，供人工复核与防全局误伤/偏色参考，不因 191 通用棚拍中某专项正例极少或极端浓妆离群而误杀）；
+     - **统一判定标准（修图/光流类，以专属 50 图有效正例 `N >= 15` 为主判，不足标 `PENDING_50`）**：
+       - **`PASS`**：专属 50 图满足 `cos_med >= 0.85`（`p10 >= 0.70`）、`幅值比 r_med ∈ [0.80, 1.20]`、`静默与硬负例 FP% <= 1.5%`、纯色皮肤直流偏置 `<= 0.10 u8`、`zero_mask == 0.0`、`Erf=0 / BN=0 / IN=0`、ORT 误差 `< 1e-4`（且 191 参考集无明显全局偏色/灾难性误伤）；
+       - **`WARN`**：`cos_med ∈ [0.75, 0.85)` 或 `r_med ∈ [0.65, 0.80) ∪ (1.20, 1.35]` 或 `FP% ∈ (1.5%, 3.0%]` 或遗留慢算子，且肉眼无严重偏色/误伤；
+       - **`FAIL`**：`cos_med < 0.75` 或 `r_med < 0.65` / `> 1.35` 或反向/死零，或纯负例/静默区出现明显视觉误伤（黑斑、偏色、擦除配饰/嘴唇/素颜等）；
+     - 分割/抠图/分类模型按同类统一门禁（`mIoU` / `SAD` / `Sobel Grad` / `Accuracy`）判定；每次自动检出最差 Top-5 离群样本。
+   - **Layer 2 — 真实 Rust `pm-sdk` 端到端闭环（统一调 `target/release/examples/render`）**：
+     - 携带 App 真实掩码、Refiner 与 GPU 混合，在代表实拍 RAW + 专属 50 图锚点 + Layer 1 最差 Top-5 上实渲 `ORIG | SDK输出 | ×8 差图`，核实无 `SDK_ERROR`、真实肉眼生效、保护区（五官/手部/配饰/背景直线）零破坏；最终放行必须 **Layer 1 与 Layer 2 均通过**。
+   - **FAIL 模型标准重训与替换上线闭环（主控可按特殊任务物理本质灵活微调并记录依据）**：
+     1. **根因分析**：对 `FAIL`（或重点 `WARN`）模型，先派发 `pie`（`jkl/gpt-6.3-astra`，`--thinking high`）做只读根因深审，结论写入 `docs/internal/` 并登记 `model_registry.sqlite` `model_issues`；
+     2. **改进方案与脚本编写**：主控依据 `gpt-6.3-astra` 诊断结论编写针对性改进方案与标准 `ml/tasks/<feature>/` 训练/数据/导出脚本；
+     3. **开训前算法评审**：再交由 `pie`（`jkl/gpt-6.3-astra`，`--thinking high`）对完整训练脚本与算法做只读预审，主控复核确认 P0/P1 隐患全清并通过数值/靶点自检后，排队上 GPU 开训；
+     4. **双集评分（50 图主评 + 191 图参考）+ 与现役模型同图对比**：完训后跑 `unified_eval.py`（专属 50 图为主评、191 图作参考 + Layer 2 SDK 实渲），评分通过后必须再与 PixelMaster 当前在用模型（`models/...`）做**同图定量 + 目视对比**，**确认有明显净领先且无关键回退**后，才经 `ml/scripts/promote_model.py` 替换接入；无明显优势则保留现役模型不盲换。
+   - 所有模型评估统一经 **`ml/eval/unified_eval.py`** 驱动，自动回写 **`ml/data/model_registry.sqlite`** 并刷新 **`ml/eval/unified_scorecard.md`**，禁止再新增各定标准的零散一次性评估脚本。
+   - **唯一模型生命周期数据库与上线门禁（`ml/data/model_registry.sqlite`）**：
+     - 由 `ml/core/model_registry.py`（6 表：`models`、`model_runs`、`model_artifacts`、`eval_records`、`model_issues`、`deployments`）统一记录每个现役模型的历次训练时间/架构/教师色序/数据快照、导出产物算子体检、双层验收评分、缺陷根因与改进闭环（拦截或 FAIL 必须登记 `model_issues`，后续修复新训 `parent_run_id` 关联闭环），并集成至 `http://127.0.0.1:8765/models` 可视化看板；
+     - **严禁手工 `cp` 未验收模型覆盖 `models/`**；所有模型替换上线或回退统一经 **`ml/scripts/promote_model.py`** 执行硬门禁校验（`hygiene_pass == 1`、`eval_records.verdict == 'PASS'`、无未关闭 P0 缺陷、自动备份旧权重与 SHA-256 核验并落账 `deployments`）。
 3. **单功能单子代理专注推进，全过程结论落盘。** 针对多功能的逆向调研、缺陷分析与重构修复，必须按**每个功能独立派发专属子代理**（禁止在单个子代理内捆绑调查多项功能导致注意力分散）；所有调研报告、任务台账、量化指标与对比长图均须规范落盘到 `docs/research/`、`docs/internal/` 或 `ml/eval/`。
 4. **新训必跑同口径回归与端到端 SDK 闭环。** 每次针对某功能完成新模型训练、导出、算法重构或问题修复后，优先复用 `ml/eval/<feature>/` 下评估脚本执行同图/同门槛对比，并走真实 SDK 渲染管线（含 ROI 裁切、Refiner 掩码、混合策略与预览/导出一致性）验证最终视觉效果，杜绝“裸模型离线指标绿、端到端被后处理误切或 0 效果”。若该功能尚无评估脚本，须先落盘到 `ml/eval/<feature>/` 再运行，不留一次性散落脚本。
-5. **每次评估独立留痕。** 评估产物统一写入 `ml/eval/<feature>/records/<run_id>/`，至少包含原始像素计算的 `metrics.json`（记录模型 SHA-256、命令、设备与逐图门槛结果）、人类可读的 `summary.md` 以及两张对比长图（`compare.jpg` 效果对照 + `diff.jpg` 注明放大倍数的像素差图）。禁止覆盖历史 `<run_id>` 记录。
+5. **每次评估独立留痕。** 评估产物统一写入 `ml/eval/<feature>/records/<run_id>/`，至少包含原始像素计算的 `metrics.json`（记录模型 SHA-256、命令、设备及**专属 50 图集 + 191 图实拍集**双集教师相似度与逐图门槛结果）、人类可读的 `summary.md` 以及两套对比长图（锚点效果/差图 `compare.jpg` + `diff.jpg`，以及最差 Top-5 离群 `worst5_compare.jpg` + `worst5_diff.jpg`，均注明放大倍数）。禁止覆盖历史 `<run_id>` 记录。
 6. **固化已知缺陷门槛。** 问题定位后必须把已确认的缺陷指标与痛点样图固化进对应功能的评估脚本中作为永久回归门槛（例如 `face_wrinkles` 的防贴片陡峭度、纯色皮肤直流偏置与脸颊压暗占比、`face_deoil` 的冷白窄高光召回、分档油光幅值、Lab 彩度回补与亮部漫反射误暗占比、`double_chin` 的下巴正面零提亮与真实阴影方向等），新模型须与现役基线逐项对照通过后再部署。
 7. **保持本地不提交。** `ml/eval/` 下的评估脚本（尤其含外部参考教师对照的脚本）、对比图与 `records/` 仅用于本地评估与回归，不纳入公共源码提交。
 

@@ -11,8 +11,7 @@ use crate::{
     body_parser::BodyParser,
     body_shaping_local_v1::BodyShapingLocalV1,
     body_shaping_v1::BodyShapingV1,
-    face_flow::{BodySlimFlow, FaceSlimFlow, FaceSmoothFlow},
-    landmark::Landmark106,
+    face_flow::FaceSmoothFlow,
     model_paths::ModelCatalogSnapshot,
     model_source::{ExternalInitializer, ModelData, ModelLoader, ModelSource},
     parser::FaceParser,
@@ -25,16 +24,13 @@ use crate::{
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AnalysisModelKind {
     Scrfd,
-    Landmark,
     Landmark142,
     LandmarkExt52,
     PersonDetector,
     Pose,
     BodyParser,
     FaceParser,
-    FaceFlow,
     FaceSmoothFlow,
-    BodySlimFlow,
     BodyCondition,
     BodyShaping,
     BodyShapingLocal,
@@ -42,16 +38,13 @@ pub enum AnalysisModelKind {
 
 pub enum AnalysisModel {
     Scrfd(Scrfd),
-    Landmark(Landmark106),
     Landmark142(Session),
     LandmarkExt52(Session),
     PersonDetector(PersonDetector),
     Pose(PoseEstimator),
     BodyParser(BodyParser),
     FaceParser(FaceParser),
-    FaceFlow(FaceSlimFlow),
     FaceSmoothFlow(FaceSmoothFlow),
-    BodySlimFlow(BodySlimFlow),
     BodyCondition(BodyConditionV1),
     BodyShaping(BodyShapingV1),
     BodyShapingLocal(BodyShapingLocalV1),
@@ -61,15 +54,12 @@ impl AnalysisModel {
     pub fn session(&self) -> &Session {
         match self {
             Self::Scrfd(m) => m.session(),
-            Self::Landmark(m) => m.session(),
             Self::Landmark142(s) | Self::LandmarkExt52(s) => s,
             Self::PersonDetector(m) => m.session(),
             Self::Pose(m) => m.session(),
             Self::BodyParser(m) => m.session(),
             Self::FaceParser(m) => m.session(),
-            Self::FaceFlow(m) => m.session(),
             Self::FaceSmoothFlow(m) => m.session(),
-            Self::BodySlimFlow(m) => m.session(),
             Self::BodyCondition(m) => m.session(),
             Self::BodyShaping(m) => m.session(),
             Self::BodyShapingLocal(m) => m.session(),
@@ -179,7 +169,9 @@ impl AnalysisModelDescriptor {
     }
 }
 
-const ANALYSIS_MODEL_COUNT: usize = 14;
+const ANALYSIS_MODEL_COUNT: usize = 11;
+
+const RETIRED_LANDMARK_FILENAMES: &[&str] = &["landmark_2d106.onnx"];
 
 // The old joint model can be encountered before either top-down stage is loaded.
 const RETIRED_POSE_FILENAMES: &[&str] = &["yolov8n_pose.onnx"];
@@ -235,26 +227,25 @@ impl AnalysisModelKind {
         .required_on_missing()
         .linux_cuda_heuristic("PM_QA_ANALYSIS_CONV_ALGO"),
         AnalysisModelDescriptor::new(
-            Self::Landmark,
-            "landmark_2d106",
-            AnalysisScope::Base,
-            "landmark_2d106.onnx",
-        )
-        .linux_cuda_heuristic("PM_QA_ANALYSIS_CONV_ALGO"),
-        AnalysisModelDescriptor::new(
             Self::Landmark142,
             "pm_landmark_142",
             AnalysisScope::Base,
             "pm_landmark_142.onnx",
         )
-        .linux_cuda_heuristic("PM_QA_ANALYSIS_CONV_ALGO"),
+        .strict()
+        .required_on_missing()
+        .linux_cuda_heuristic("PM_QA_ANALYSIS_CONV_ALGO")
+        .with_retired_filenames(RETIRED_LANDMARK_FILENAMES),
         AnalysisModelDescriptor::new(
             Self::LandmarkExt52,
             "pm_landmark_ext52",
             AnalysisScope::Base,
             "pm_landmark_ext52.onnx",
         )
-        .linux_cuda_heuristic("PM_QA_ANALYSIS_CONV_ALGO"),
+        .strict()
+        .required_on_missing()
+        .linux_cuda_heuristic("PM_QA_ANALYSIS_CONV_ALGO")
+        .with_retired_filenames(RETIRED_LANDMARK_FILENAMES),
         AnalysisModelDescriptor::new(
             Self::PersonDetector,
             "person_detector",
@@ -295,24 +286,10 @@ impl AnalysisModelKind {
         )
         .linux_cuda_heuristic("PM_QA_FACE_CONV_ALGO"),
         AnalysisModelDescriptor::new(
-            Self::FaceFlow,
-            "face_slim_flow",
-            AnalysisScope::Base,
-            "face_slim_flow.onnx",
-        )
-        .linux_cuda_heuristic("PM_QA_ANALYSIS_CONV_ALGO"),
-        AnalysisModelDescriptor::new(
             Self::FaceSmoothFlow,
             "face_fluency_flow",
             AnalysisScope::Base,
             "face_fluency_flow.onnx",
-        )
-        .linux_cuda_heuristic("PM_QA_ANALYSIS_CONV_ALGO"),
-        AnalysisModelDescriptor::new(
-            Self::BodySlimFlow,
-            "body_slim_flow",
-            AnalysisScope::Full,
-            "body_slim_flow.onnx",
         )
         .linux_cuda_heuristic("PM_QA_ANALYSIS_CONV_ALGO"),
         AnalysisModelDescriptor::new(
@@ -563,11 +540,7 @@ impl AnalysisModelKind {
         };
         let builder = crate::session::apply_shared_session_options_for_device(
             Session::builder()?,
-            if ep != "cpu" {
-                resolved_cuda_dev
-            } else {
-                None
-            },
+            resolved_cuda_dev.filter(|_| arena.is_none()),
         )?
             .with_no_environment_execution_providers()
             .map_err(|e| anyhow::anyhow!("{e:?}"))?
@@ -588,11 +561,11 @@ impl AnalysisModelKind {
         let loader = ModelLoader::new(source)?;
         let session = loader.load(builder)?;
         let trace = trace.map(|t| t.loaded(&session, ep));
-        let shrink_dev = if ep.eq_ignore_ascii_case("cuda") {
-            resolved_cuda_dev
-        } else {
-            None
-        };
+        // The SDK retires the private parser after analysis. Reuse scratch across crops
+        // unless a smaller arena needs the space back between runs.
+        let shrink_dev = resolved_cuda_dev.filter(|_| {
+            arena.is_none() || (self == Self::BodyParser && arena.is_some_and(|n| n < 2048 << 20))
+        });
         crate::session::record_session_cuda_shrink_device(&session, shrink_dev);
         let model = self.wrap_session(session, path)?;
         Ok((model, trace))
@@ -601,18 +574,15 @@ impl AnalysisModelKind {
     fn wrap_session(self, session: Session, path: &Path) -> Result<AnalysisModel> {
         Ok(match self {
             Self::Scrfd => AnalysisModel::Scrfd(Scrfd::from_session(session)),
-            Self::Landmark => AnalysisModel::Landmark(Landmark106::from_session(session)),
             Self::Landmark142 => AnalysisModel::Landmark142(session),
             Self::LandmarkExt52 => AnalysisModel::LandmarkExt52(session),
             Self::PersonDetector => AnalysisModel::PersonDetector(PersonDetector::from_session(session)),
             Self::Pose => AnalysisModel::Pose(PoseEstimator::from_session(session)),
             Self::BodyParser => AnalysisModel::BodyParser(BodyParser::from_session(session)?),
             Self::FaceParser => AnalysisModel::FaceParser(FaceParser::from_session(session)),
-            Self::FaceFlow => AnalysisModel::FaceFlow(FaceSlimFlow::from_session(session)),
             Self::FaceSmoothFlow => {
                 AnalysisModel::FaceSmoothFlow(FaceSmoothFlow::from_session_with_path(session, path)?)
             }
-            Self::BodySlimFlow => AnalysisModel::BodySlimFlow(BodySlimFlow::from_session(session)),
             Self::BodyCondition => {
                 AnalysisModel::BodyCondition(BodyConditionV1::from_session(session)?)
             }

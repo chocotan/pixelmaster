@@ -13,7 +13,7 @@ use crate::uniforms::custom_mask as uniforms;
 
 pub use overlay::overlay_affine;
 pub use raster::CustomMaskPass;
-pub use resources::{MaskKey, PreparedMask, ResourcePlan};
+pub use resources::{pack_raster_planes, MaskKey, PreparedMask, ResourcePlan};
 pub use source::{gather_source, upload_source, SourceView};
 
 /// Standalone modules: whole-directory Naga validation requires no exclusions.

@@ -63,6 +63,22 @@ impl SdkConfig {
         }
         config.normalize()
     }
+    /// Parent for application-specific cache namespaces, before PM_AI_CACHE_DIR overrides.
+    pub fn system_cache_root() -> Option<PathBuf> {
+        let path = |key: &str| std::env::var_os(key).filter(|p| !p.is_empty()).map(PathBuf::from);
+        if let Some(root) = path("XDG_CACHE_HOME") {
+            return Some(root);
+        }
+        #[cfg(windows)]
+        return path("LOCALAPPDATA")
+            .or_else(|| path("USERPROFILE").map(|p| p.join("AppData/Local")))
+            .or_else(|| path("HOME").map(|p| p.join(".cache")));
+        #[cfg(target_os = "macos")]
+        return path("HOME").or_else(std::env::home_dir).map(|p| p.join("Library/Caches"));
+        #[cfg(not(any(windows, target_os = "macos")))]
+        path("HOME").map(|p| p.join(".cache"))
+    }
+
     /// Explicit environment configuration; retired worker variables are errors.
     /// The core does not discover resources in the caller's working directory.
     pub fn from_environment() -> Result<Self> {
@@ -76,11 +92,8 @@ impl SdkConfig {
                 .filter(|v| !v.is_empty())
                 .map(PathBuf::from)
         };
-        let cache_dir = env_path("PM_AI_CACHE_DIR").or_else(|| {
-            env_path("XDG_CACHE_HOME")
-                .or_else(|| env_path("HOME").map(|p| p.join(".cache")))
-                .map(|p| p.join("pixelmaster/ai"))
-        });
+        let cache_dir = env_path("PM_AI_CACHE_DIR")
+            .or_else(|| Self::system_cache_root().map(|p| p.join("pixelmaster/ai")));
         Ok(Self {
             models_dir: env_path("PM_MODELS"),
             retouch_models_dir: env_path("PM_RETOUCH_MODELS"),

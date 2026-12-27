@@ -48,7 +48,8 @@ pub(in crate::retouch) fn high_res_stage_detail<'a>(
     sub: SparseSubParams,
 ) -> Option<HighResRoiDetail<'a>> {
     let idx = stage_id.index();
-    let deg = (strengths[idx] / 100.0).clamp(0.0, 1.0);
+    let degree = crate::retouch::registry::square_roi_degree(idx, strengths[idx]);
+    let deg = (degree / 100.0).clamp(0.0, 1.0);
     if deg <= 0.0 {
         return None;
     }
@@ -61,6 +62,7 @@ pub(in crate::retouch) fn high_res_stage_detail<'a>(
         | StageData::Hyq(_)
         | StageData::Qyd(_)
         | StageData::QygV21(_)
+        | StageData::EyelidV2(_)
         | StageData::SkinDbFlat(_)
         | StageData::SkinDbStereo(_)
         | StageData::SxbV2Fold(_)
@@ -69,6 +71,8 @@ pub(in crate::retouch) fn high_res_stage_detail<'a>(
         | StageData::Wrinkles323(_)
         | StageData::CwV6(_)
         | StageData::HairSmooth(_)
+        | StageData::Teeth(_)
+        | StageData::Glasses(_)
         | StageData::Jawline(_) => return None,
     };
     let has_relevant = batch.deltas.iter().zip(&batch.full_roi_rects).any(|(d, r)| {
@@ -98,6 +102,7 @@ pub(in crate::retouch) fn high_res_stage_detail<'a>(
                 | StageId::LipWrinkles
                 | StageId::EyelidEnhance
                 | StageId::TeethRepair
+                | StageId::HairFlyaway
                 | StageId::HairStrand
                 | StageId::FaceDeoil
                 | StageId::FaceMole
@@ -116,7 +121,6 @@ pub(in crate::retouch) fn high_res_roi_details<'a>(
 ) -> Vec<HighResRoiDetail<'a>> {
     let mut details = Vec::new();
     for stage_id in [
-        StageId::FaceBlemishLegacy,
         StageId::FaceBlemish,
         StageId::FaceMole,
         StageId::EyeDarkCircles,
@@ -272,12 +276,12 @@ fn rects_overlap(a: [u32; 4], b: [u32; 4]) -> bool {
     a[0].max(b[0]) < a[2].min(b[2]) && a[1].max(b[1]) < a[3].min(b[3])
 }
 
-/// Bake `BlemishMultiHead` tri-mask + optional texture-keep high-frequency term into an effective
-/// 512px delta matching `stages.rs::apply_sparse_patch_row` 1:1.
+/// Bake `BlemishMultiHead` tri-mask into an effective 512px delta matching
+/// `stages.rs::apply_sparse_patch_row` 1:1.
 fn bake_multihead_hd_delta(
     delta: &[f32],
     mm: &[f32],
-    hf: Option<&[f32]>,
+    _hf: Option<&[f32]>,
     edge: usize,
     deg: f32,
     sub: SparseSubParams,
@@ -285,8 +289,6 @@ fn bake_multihead_hd_delta(
     let n = edge * edge;
     let a_val = sub.blemish_acne.clamp(0.0, 1.0);
     let f_val = sub.blemish_spot.clamp(0.0, 1.0);
-    let t_val = sub.blemish_texture.clamp(0.0, 1.0);
-    let hf_opt = (t_val > 0.0).then_some(hf).flatten();
     let mut baked = vec![0.0f32; n * 3];
     for p in 0..n {
         let s = p * 3;
@@ -295,18 +297,14 @@ fn bake_multihead_hd_delta(
         let fm = mm[s + 2];
         let base_u = am.max(fm);
         let rem = (bm - base_u).max(0.0);
-        let alpha = (deg * ((am * a_val).max(fm * f_val) + rem * (a_val * f_val))).clamp(0.0, 1.0);
+        let raw_p = ((am * a_val).max(fm * f_val) + rem * (a_val * f_val)).clamp(0.0, 1.0);
+        let db_t = ((raw_p - 0.12) / 0.14).clamp(0.0, 1.0);
+        let eff_p = raw_p * (db_t * db_t * (3.0 - 2.0 * db_t));
+        let alpha = (deg * eff_p).clamp(0.0, 1.0);
         if alpha > 1e-4 {
-            let tw = 0.45 * t_val * alpha;
-            if let Some(hf_buf) = hf_opt {
-                baked[s] = delta[s] * alpha + hf_buf[s] * tw;
-                baked[s + 1] = delta[s + 1] * alpha + hf_buf[s + 1] * tw;
-                baked[s + 2] = delta[s + 2] * alpha + hf_buf[s + 2] * tw;
-            } else {
-                baked[s] = delta[s] * alpha;
-                baked[s + 1] = delta[s + 1] * alpha;
-                baked[s + 2] = delta[s + 2] * alpha;
-            }
+            baked[s] = delta[s] * alpha;
+            baked[s + 1] = delta[s + 1] * alpha;
+            baked[s + 2] = delta[s + 2] * alpha;
         }
     }
     baked
@@ -472,7 +470,10 @@ pub(super) fn prepare_hd_rois<'a>(
                         | StageId::FaceDeoil
                         | StageId::FaceMole
                         | StageId::LipWrinkles
-                ) || (hd.stage_id == StageId::BodyBlemish && !hd.feather_overlap)
+                ) || (matches!(
+                    hd.stage_id,
+                    StageId::BodyBlemish | StageId::HairStrand | StageId::HairFlyaway
+                ) && !hd.feather_overlap)
                 {
                     let eff_mask: Vec<f32> = entry
                         .mask_512
@@ -490,7 +491,10 @@ pub(super) fn prepare_hd_rois<'a>(
                         hd.batch,
                         roi_idx,
                         hd.mask_div_080,
-                        hd.stage_id == StageId::BodyBlemish,
+                        matches!(
+                            hd.stage_id,
+                            StageId::BodyBlemish | StageId::HairStrand | StageId::HairFlyaway
+                        ),
                     );
                     (
                         Cow::Borrowed(entry.delta_512.as_ref()),

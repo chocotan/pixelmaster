@@ -202,15 +202,16 @@ impl ColorPass {
             contents: bytemuck::cast_slice(&lut),
             usage: wgpu::BufferUsages::STORAGE,
         });
+        let hsl_floats = crate::uniforms::local_color::LOCAL_HSL_FLOATS as u32;
         let words = local
             .map(|local| {
                 [
                     local.ai_metadata,
                     local.custom_metadata,
-                    [local.record_count, 0, 2640, 0],
+                    [local.record_count, 0, hsl_floats, 0],
                 ]
             })
-            .unwrap_or([[1, 1, 1, 0], [1, 1, 1, 0], [0, 0, 2640, 0]]);
+            .unwrap_or([[1, 1, 1, 0], [1, 1, 1, 0], [0, 0, hsl_floats, 0]]);
         let local_uniform = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("S7 local metadata"),
             contents: bytemuck::cast_slice(&words),

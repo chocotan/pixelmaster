@@ -16,7 +16,7 @@ use std::io::{Read, Seek, SeekFrom, Write};
 /// until its LAST real FD closes, including JobLease references after unlink.
 pub trait RawDiskLease: Send + Sync {
     fn bind_file(&self, file:&File)->Result<()>;
-    #[cfg(target_os="linux")]
+    #[cfg(any(target_os="linux", target_os="windows", target_os="macos"))]
     fn bind_name_lease(&self, name:Arc<dyn Send + Sync>)->Result<()>;
 }
 pub(super) struct SpoolOwnership {
@@ -50,10 +50,6 @@ impl F32Spool {
         Self::create_with_disk(path,descriptor,edge,None)
     }
     pub(super) fn create_with_disk(path:&Path,descriptor:SourceDescriptor,edge:u32,disk:Option<Arc<dyn RawDiskLease>>)->Result<Self> {
-        ensure!(
-            cfg!(unix),
-            "RAW private spool unsupported: no verified safe file identity/delete on this platform"
-        );
         descriptor.validate()?;
         ensure!(
             descriptor.element_type == pm_render_contract::ElementType::F32
@@ -75,7 +71,7 @@ impl F32Spool {
         };
         spool.ownership.check()?;
         if let Some(disk)=&spool.ownership._disk {
-            #[cfg(target_os="linux")]
+            #[cfg(any(target_os="linux", target_os="windows", target_os="macos"))]
             disk.bind_name_lease(spool.ownership.backing.name_lease())?;
             disk.bind_file(&spool.ownership.backing.file)?;
         }
@@ -88,7 +84,7 @@ impl F32Spool {
         )?;
         Ok(spool)
     }
-    /// Requested collision/guard name; on Linux the backing has no pathname.
+    /// Requested collision/guard name only, never the private pixels.
     pub fn path(&self) -> &Path {
         self.ownership.backing.requested_path()
     }

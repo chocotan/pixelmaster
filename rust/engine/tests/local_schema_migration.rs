@@ -16,16 +16,17 @@ fn legacy_seventy_four_record_projects_remap_ai_strides_and_custom_slots() {
     value["ltCurveActive"] = serde_json::json!(old_curves);
     let migrated: AdjustParams = serde_json::from_value(value).unwrap();
 
-    assert_eq!(LOCAL_ADJUSTMENT_RECORDS, 110);
+    assert_eq!(LOCAL_ADJUSTMENT_RECORDS, 134);
+    const N: usize = pm_engine::LOCAL_ADJUSTMENT_VALUES;
     // Old mask 1 semantic 10 remains record 10.
-    assert_eq!(migrated.lt_adjustment_bank[10 * 12], 11.0);
+    assert_eq!(migrated.lt_adjustment_bank[10 * N], 11.0);
     // Old mask 2 semantic 0 moved from record 11 to record 17.
-    assert_eq!(migrated.lt_adjustment_bank[17 * 12], 12.0);
-    assert_eq!(migrated.lt_adjustment_bank[11 * 12], 0.0);
+    assert_eq!(migrated.lt_adjustment_bank[17 * N], 12.0);
+    assert_eq!(migrated.lt_adjustment_bank[11 * N], 0.0);
     // Old custom 0 moved from record 66 to record 102.
-    assert_eq!(migrated.lt_adjustment_bank[102 * 12], 67.0);
+    assert_eq!(migrated.lt_adjustment_bank[102 * N], 67.0);
     assert_eq!(migrated.lt_hsl_bank[102 * 24], 167.0);
     assert_eq!(migrated.lt_curve_active[102], 67);
-    assert_eq!(migrated.lt_adjustment_bank[101 * 12], 0.0);
+    assert_eq!(migrated.lt_adjustment_bank[101 * N], 0.0);
     assert_eq!(migrated.lt_curve_active[101], 0);
 }

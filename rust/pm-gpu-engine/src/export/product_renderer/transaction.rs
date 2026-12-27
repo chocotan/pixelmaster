@@ -1,4 +1,4 @@
-use super::{raster::{create_private, owns_path, private_path, release_owned_path}, ExportPoint, JobSnapshot,
+use super::{raster::{create_private, owns_path, private_path, release_owned_file}, ExportPoint, JobSnapshot,
     JobSnapshotCurrent, RasterReader, Reservation, TypedRaster};
 use crate::export::{portrait_checkpoint::{CheckpointLedger, CheckpointMemory}, ExportJob,
     ExportReport, MemoryAudit, OutputContract, RenderedTile, ResourceRequirements,
@@ -25,8 +25,15 @@ pub struct PrivateOutput {
     limit: u64,
     failed: bool,
 }
+#[cfg(unix)]
 #[derive(Clone, Debug, Eq, PartialEq)]
 struct TargetIdentity(Option<(u64, u64, u64, i64, i64)>);
+#[cfg(target_os = "windows")]
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct TargetIdentity(Option<([u64; 3], u64, std::time::SystemTime)>);
+#[cfg(not(any(unix, target_os = "windows")))]
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct TargetIdentity(Option<()>);
 impl TargetIdentity {
     fn read(path: &Path) -> Result<Self> {
         #[cfg(unix)] {
@@ -38,7 +45,18 @@ impl TargetIdentity {
                 Err(e) => Err(e.into()),
             }
         }
-        #[cfg(not(unix))] { let _ = path; anyhow::bail!("atomic export requires verified Unix file identities") }
+        #[cfg(target_os = "windows")] {
+            match std::fs::symlink_metadata(path) {
+                Ok(m) => {
+                    ensure!(m.is_file(), "export target must be a regular file");
+                    let id = crate::private_spool::windows_file_id_for_path(path)?;
+                    Ok(Self(Some((id, m.len(), m.modified()?))))
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Self(None)),
+                Err(e) => Err(e.into()),
+            }
+        }
+        #[cfg(not(any(unix, target_os = "windows")))] { let _ = path; anyhow::bail!("atomic export requires verified file identities") }
     }
 }
 impl PrivateOutput {
@@ -71,12 +89,17 @@ impl PrivateOutput {
             current.check(snapshot, ExportPoint::BeforeCommit)?;
             self.check()?;
             ensure!(TargetIdentity::read(&self.target)? == self.prior, "export target changed during transaction");
+            #[cfg(target_os = "windows")]
+            super::raster::rename_private(self.file.as_ref().unwrap(), &self.target, self.prior.0.is_some())
+                .context("atomic export rename")?;
+            #[cfg(not(target_os = "windows"))]
             std::fs::rename(&self.path, &self.target).context("atomic export rename")?;
+            // Disarm rollback before returning control to the publication guard.
+            drop(self.file.take());
             published=true;
             Ok(())
         });
         if !published {publication?;anyhow::bail!("publication guard returned without atomic publication");}
-        drop(self.file.take());
         Ok(ExportResult { path: self.target.clone(), width: descriptor.extent.width,
             height: descriptor.extent.height, bytes, output: contract, report,
             snapshot: snapshot.clone(), _retained_disk: self.reservation.take() })
@@ -114,10 +137,11 @@ impl Seek for PrivateOutput {
 }
 impl Drop for PrivateOutput {
     fn drop(&mut self) {
-        let released=self.file.as_ref().is_none_or(|f|release_owned_path(f,&self.path));
-        drop(self.file.take());
-        if !released {if let Some(reservation)=self.reservation.as_mut(){reservation.cleanup_failed();}}
-        drop(self.reservation.take());
+        if let Some(mut reservation) = self.reservation.take() {
+            if !self.file.take().is_some_and(|f| release_owned_file(f, &self.path)) {
+                reservation.cleanup_failed();
+            }
+        }
     }
 }
 pub struct ExportResult {

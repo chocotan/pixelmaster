@@ -6,10 +6,17 @@ use pm_engine::crop::CropFrame;
 use pm_engine::crop::SourceSize;
 use pm_render_contract::semantics::{BANK_STRIDE, DENSE_SLOTS, PERSON_SLOTS, SEMANTICS_PER_SLOT};
 
+mod affine;
+mod clothes;
+pub(super) use clothes::GarmentGuard;
 mod cw_v6;
 pub(super) use cw_v6::CwV6;
 mod delta;
+mod eyelid_v2;
+pub(super) use eyelid_v2::EyelidV2;
 mod flyaway;
+mod glasses;
+pub(super) use glasses::Glasses;
 mod hair_smooth;
 pub(super) use hair_smooth::HairSmooth;
 mod jawline;
@@ -35,6 +42,8 @@ pub(crate) mod preprocess;
 mod resize;
 mod rois;
 mod source_crop;
+mod teeth;
+pub(super) use teeth::Teeth;
 mod textured;
 #[cfg(test)]
 mod tests;
@@ -82,7 +91,6 @@ pub fn validate_feature_geometry(p: &AdjustParams) -> Result<()> {
 pub(in crate::retouch) enum MaskMode {
     Standard,
     StrictMole,
-    BlemishEyeSafe,
     BlemishVisibleEyeSafe,
     IncludeLips,
     TeethDilated(usize),
@@ -96,6 +104,8 @@ pub(in crate::retouch) enum MaskMode {
     FaceSkinNoMakeupProtect,
     MakeupRemoval,
     NeckSkinClean,
+    BodySkinClean,
+    FaceRefClean,
 }
 
 impl MaskMode {
@@ -103,7 +113,6 @@ impl MaskMode {
         match self {
             Self::Standard => (0, 0),
             Self::StrictMole => (1, 1),
-            Self::BlemishEyeSafe => (11, 1),
             Self::BlemishVisibleEyeSafe => (14, 1),
             Self::IncludeLips => (2, 1),
             Self::TeethDilated(r) => (3, r as u64),
@@ -117,6 +126,8 @@ impl MaskMode {
             Self::FaceSkinNoMakeupProtect => (12, 0),
             Self::MakeupRemoval => (13, 0),
             Self::NeckSkinClean => (15, 0),
+            Self::BodySkinClean => (16, 0),
+            Self::FaceRefClean => (17, 0),
         }
     }
 }
@@ -172,7 +183,6 @@ pub(crate) struct Context {
     makeup_proxy: Vec<f32>,
     warp_active: bool,
     heads: Vec<Roi>,
-    blemish_heads: std::sync::OnceLock<Vec<Roi>>,
     blemish_visible_heads: std::sync::OnceLock<Vec<Roi>>,
     plump_heads: std::sync::OnceLock<Vec<Roi>>,
     makeup_removal_heads: std::sync::OnceLock<Vec<Roi>>,
@@ -188,6 +198,8 @@ pub(crate) struct Context {
     sxb_heads: std::sync::OnceLock<Vec<Roi>>,
     clavicles: std::sync::OnceLock<Vec<Roi>>,
     bodies: Vec<Roi>,
+    body_macro_rois: std::sync::OnceLock<Vec<Roi>>,
+    body_unify_rois: std::sync::OnceLock<Vec<Roi>>,
     body_blemish_rois: std::sync::OnceLock<Vec<Roi>>,
     body_medium_tile_rois: std::sync::OnceLock<Vec<Roi>>,
     tattoo_bodies: std::sync::OnceLock<Vec<Roi>>,
@@ -205,6 +217,8 @@ pub(crate) struct Context {
     hair_halos: std::sync::OnceLock<(Vec<Roi>, Vec<Roi>)>,
     raw_bounds: [[[usize; 4]; 4]; PERSON_SLOTS],
     active_face: Option<i32>,
+    pub(in crate::retouch) role_policy: pm_ai::person_role::RoleBeautyPolicy,
+    pub(in crate::retouch) face_roles: Vec<pm_ai::person_role::PersonRolePrediction>,
     clothes: std::sync::OnceLock<Vec<Roi>>,
     /// Background-built preview skin masks; consumed once by the matching foreground request.
     prebuilt_skin: std::sync::Mutex<Option<PrebuiltSkinMasks>>,
@@ -219,6 +233,58 @@ pub(super) struct PrebuiltSkinMasks {
 impl Context {
     pub(in crate::retouch) fn slot_count(&self) -> usize {
         self.slots.len()
+    }
+
+    #[inline]
+    pub(in crate::retouch) fn face_selected(&self, face_id: i32) -> bool {
+        crate::retouch::role_routing::face_selected(
+            &self.role_policy,
+            &self.face_roles,
+            self.active_face,
+            face_id,
+        )
+    }
+
+    fn strip_landmarks(&self, id: i32, full: (u32, u32)) -> Result<Option<Vec<[f32; 2]>>> {
+        let Some(lm) = self.analysis.context.faces.get(id as usize)
+            .and_then(|f| f.landmarks_194.as_deref())
+            .and_then(|p| p.get(..142))
+        else {
+            return Ok(None);
+        };
+        if !lm.iter().flatten().all(|v| v.is_finite()) {
+            return Ok(None);
+        }
+        let mut points = lm.to_vec();
+        for p in &mut points {
+            if self.geometry.is_identity() {
+                p[0] *= full.0 as f32 / self.analysis.source_width.max(1) as f32;
+                p[1] *= full.1 as f32 / self.analysis.source_height.max(1) as f32;
+            } else {
+                let (u, v) = self.geometry.source_to_output_norm(p[0] + 0.5, p[1] + 0.5)?;
+                *p = [u * full.0 as f32 - 0.5, v * full.1 as f32 - 0.5];
+            }
+        }
+        Ok(Some(points))
+    }
+
+    #[inline]
+    pub(in crate::retouch) fn face_stage_scale(&self, face_id: i32, stage_id: StageId) -> f32 {
+        crate::retouch::role_routing::face_stage_scale(
+            &self.role_policy,
+            &self.face_roles,
+            self.active_face,
+            face_id,
+            stage_id,
+        )
+    }
+
+    #[inline]
+    pub(in crate::retouch) fn slot_stage_scale(&self, slot: usize, stage_id: StageId) -> f32 {
+        let Some(&face_id) = self.slot_faces.get(slot) else {
+            return 1.0;
+        };
+        self.face_stage_scale(face_id, stage_id)
     }
 
     #[inline]
@@ -288,6 +354,8 @@ impl Context {
             crate::masks::OutputToSourceMapper::new(&analysis, p)?.with_optical(optical.clone());
         let prepare_geometry =
             preprocess::geometry_digest_with_optical(&analysis, p, optical.as_deref())?;
+        let role_policy = crate::retouch::role_routing::policy_from_params(p);
+        let face_roles = pm_ai::person_role::roles_for_analysis(&analysis);
         let mut context = Self {
             slot_faces: analysis.slot_faces(),
             slots,
@@ -305,7 +373,6 @@ impl Context {
             makeup_proxy,
             warp_active,
             heads: vec![],
-            blemish_heads: std::sync::OnceLock::new(),
             blemish_visible_heads: std::sync::OnceLock::new(),
             plump_heads: std::sync::OnceLock::new(),
             makeup_removal_heads: std::sync::OnceLock::new(),
@@ -321,6 +388,8 @@ impl Context {
             sxb_heads: std::sync::OnceLock::new(),
             clavicles: std::sync::OnceLock::new(),
             bodies: vec![],
+            body_macro_rois: std::sync::OnceLock::new(),
+            body_unify_rois: std::sync::OnceLock::new(),
             body_blemish_rois: std::sync::OnceLock::new(),
             body_medium_tile_rois: std::sync::OnceLock::new(),
             tattoo_bodies: std::sync::OnceLock::new(),
@@ -337,6 +406,8 @@ impl Context {
             hair_halos: std::sync::OnceLock::new(),
             raw_bounds,
             active_face: (p.active_face >= 0.0).then_some(p.active_face as i32),
+            role_policy,
+            face_roles,
             clothes: std::sync::OnceLock::new(),
             prebuilt_skin: std::sync::Mutex::new(None),
         };
@@ -346,7 +417,7 @@ impl Context {
         let body_exp = if warp_active { 1.2 } else { 1.1 };
         for slot in 0..context.slot_count() {
             let face_id = context.slot_faces[slot];
-            if p.active_face >= 0.0 && face_id != p.active_face as i32 {
+            if !context.face_selected(face_id) {
                 continue;
             }
             if let Some(rect) = context.project_raw_bound(slot, 1, head_exp) {

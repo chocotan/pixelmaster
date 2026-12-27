@@ -53,7 +53,7 @@ fn invalid_metadata_nonfinite_values_and_deferred_auxiliary_settings_are_explici
     let mut p = AdjustParams::default();
     p.lt_hsl_bank[1] = 1.0;
     assert!(pack(&p, source(), 300, 200).is_ok());
-    assert_eq!(local_records(&p).unwrap()[0].values, [0.; 12]);
+    assert_eq!(local_records(&p).unwrap()[0].values, [0.; crate::LOCAL_ADJUSTMENT_VALUES]);
     p = AdjustParams::default();
     p.lt_adjustment_bank[0] = f32::NAN;
     assert!(local_records(&p).is_err());

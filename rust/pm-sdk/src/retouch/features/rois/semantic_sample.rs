@@ -119,7 +119,6 @@ impl Context {
             roi.mode,
             MaskMode::Standard
                 | MaskMode::StrictMole
-                | MaskMode::BlemishEyeSafe
                 | MaskMode::BlemishVisibleEyeSafe
                 | MaskMode::FaceSkinNoMakeupProtect
         ) {
@@ -247,9 +246,45 @@ impl Context {
                 let keep = 1.0 - smoothstep(0.08, 0.45, excl);
                 (m * keep).clamp(0.0, 1.0)
             }
+            MaskMode::BodySkinClean => {
+                let point = self.semantic_point(x, y);
+                let body = point.mask(roi.slot, LocalToneSemantic::BodySkin as usize);
+                if body <= 0.0 {
+                    return 0.0;
+                }
+                // Recover exact body-parser body skin (torso/arms/legs) without face-parser's
+                // upper-neck merge so under-chin shadows and closed-collar turtlenecks stay zero.
+                let pure_body = if self.analysis.fine_masks[roi.slot].is_some() {
+                    let torso = point.fine_mask(roi.slot, FineSemantic::Torso);
+                    let neck = point.mask(roi.slot, LocalToneSemantic::NeckSkin as usize);
+                    torso.max((body - neck).max(0.0)).min(body)
+                } else {
+                    body
+                };
+                if pure_body < 0.05 {
+                    return 0.0;
+                }
+                let face = point.mask(roi.slot, LocalToneSemantic::AllFace as usize);
+                let hair = point.mask(roi.slot, LocalToneSemantic::Hair as usize);
+                let clothes = point.mask(roi.slot, LocalToneSemantic::Clothes as usize);
+                let other = point.others(roi.slot);
+                let v = (pure_body
+                    * (1.0 - face).clamp(0.0, 1.0)
+                    * (1.0 - hair).clamp(0.0, 1.0)
+                    * (1.0 - clothes).clamp(0.0, 1.0)
+                    * (1.0 - other).clamp(0.0, 1.0))
+                    .clamp(0.0, 1.0);
+                if v < 0.05 { 0.0 } else { v }
+            }
+            MaskMode::FaceRefClean => {
+                let point = self.semantic_point(x, y);
+                let face = point.mask(roi.slot, LocalToneSemantic::AllFace as usize);
+                let hair = point.mask(roi.slot, LocalToneSemantic::Hair as usize);
+                let v = (face * (1.0 - hair).clamp(0.0, 1.0)).clamp(0.0, 1.0);
+                if v < 0.05 { 0.0 } else { v }
+            }
             MaskMode::Standard
             | MaskMode::StrictMole
-            | MaskMode::BlemishEyeSafe
             | MaskMode::BlemishVisibleEyeSafe
             | MaskMode::FaceSkinNoMakeupProtect => unreachable!(),
         }
@@ -264,6 +299,21 @@ pub(in crate::retouch::features) struct SemanticPoint<'a> {
 }
 
 impl SemanticPoint<'_> {
+    pub(in crate::retouch::features) fn garment(&self, planes: &[[u8; 3]]) -> [u8; 3] {
+        let nearest = usize::from(self.tx >= 0.5) + 2 * usize::from(self.ty >= 0.5);
+        if planes[self.indices[nearest]][0] == 0 {
+            return [0; 3];
+        }
+        let [a, b, c, d] = self.indices.map(|i| planes[i]);
+        let [x, y] = [self.tx, self.ty].map(|t| (t * 2048.0).round_ties_even() as u32);
+        let row = |l: u8, r: u8| (u32::from(l) * (2048 - x) + u32::from(r) * x) >> 4;
+        std::array::from_fn(|k| {
+            let top = (row(a[k], b[k]) * (2048 - y)) >> 16;
+            let bottom = (row(c[k], d[k]) * y) >> 16;
+            ((top + bottom + 2) >> 2) as u8
+        })
+    }
+
     fn interpolate(&self, sample: impl Fn(usize) -> f32) -> f32 {
         let [a, b, c, d] = self.indices;
         bilinear_mix_f32(sample(a), sample(b), sample(c), sample(d), self.tx, self.ty)

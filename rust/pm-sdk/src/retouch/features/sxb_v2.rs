@@ -432,6 +432,7 @@ fn build_chin_and_deny(
 
 struct FaceSxbV2 {
     rect: [u32; 4],
+    role_scale: f32,
     src: Vec<u8>,
     deny: Vec<u8>,
     /// Unscaled signed residual on ROI grid in `(-1, 1)` units (`rw * rh * 3`), zeroed on `deny`.
@@ -517,7 +518,11 @@ impl SxbV2 {
 
         for (fi, face) in ctx.analysis.context.faces.iter().enumerate() {
             cancel.check()?;
-            if ctx.active_face.is_some_and(|sel| sel != fi as i32) {
+            if !ctx.face_selected(fi as i32) {
+                continue;
+            }
+            let role_scale = ctx.face_stage_scale(fi as i32, StageId::DoubleChin);
+            if role_scale <= 1e-4 {
                 continue;
             }
             let Some(lm194) = face.landmarks_194.as_deref().filter(|p| p.len() == 194) else {
@@ -694,6 +699,7 @@ impl SxbV2 {
 
             faces.push(FaceSxbV2 {
                 rect,
+                role_scale,
                 src,
                 deny,
                 raw_delta,
@@ -723,7 +729,8 @@ impl SxbV2 {
             cancel.check()?;
             f.delta.clear();
             f.delta.resize(f.src.len(), 0);
-            if weight <= 0.0 {
+            let f_weight = weight * f.role_scale;
+            if f_weight <= 0.0 {
                 continue;
             }
             for (p, &denied) in f.deny.iter().enumerate() {
@@ -733,7 +740,7 @@ impl SxbV2 {
                 let base = p * 3;
                 for c in 0..3 {
                     let s = i16::from(f.src[base + c]);
-                    let after = (f32::from(s) + 255.0 * f.raw_delta[base + c] * weight + 0.5)
+                    let after = (f32::from(s) + 255.0 * f.raw_delta[base + c] * f_weight + 0.5)
                         .floor()
                         .clamp(0.0, 255.0) as i16;
                     f.delta[base + c] = after - s;

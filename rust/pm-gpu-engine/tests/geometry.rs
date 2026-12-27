@@ -201,14 +201,32 @@ fn reference_pixel(p: &GeometryParams, pixels: &[[f64; 4]], size: [u32; 2], xy: 
     let ca = (p.chromatic_aberration as f64 / 100.).clamp(-1., 1.);
     let rb = (p.radial_blur as f64 / 100.).clamp(0., 1.);
     let mut bg = smooth((radius - 0.22) / 0.38);
+    let mut has_semantic = false;
     if mask {
         let mx = ((full[0] + 0.5) * 2. / p.full_size[0] as f64).floor().clamp(0., 1.) as usize;
         let my = ((full[1] + 0.5) * 2. / p.full_size[1] as f64).floor().clamp(0., 1.) as usize;
         let (person, hint) = [(0., 1.), (1., 0.), (128. / 255., 1.), (64. / 255., 0.)][my * 2 + mx];
         if person > 0.01 || hint > 0.01 {
+            has_semantic = true;
             bg = 1. - person;
         }
     }
+    let bg_at_mip = |mp: [f64; 2]| -> f64 {
+        if !has_semantic {
+            return 1.0;
+        }
+        let pm = [0.0, 1.0, 128.0 / 255.0, 64.0 / 255.0];
+        let at = |ix: i32, iy: i32| pm[(iy.clamp(0, 1) * 2 + ix.clamp(0, 1)) as usize];
+        let px = (mp[0] + 0.5) * 2.0 / size[0] as f64 - 0.5;
+        let py = (mp[1] + 0.5) * 2.0 / size[1] as f64 - 0.5;
+        let lx = px.floor() as i32;
+        let ly = py.floor() as i32;
+        let tx = px - px.floor();
+        let ty = py - py.floor();
+        let top = at(lx, ly) * (1.0 - tx) + at(lx + 1, ly) * tx;
+        let bot = at(lx, ly + 1) * (1.0 - tx) + at(lx + 1, ly + 1) * tx;
+        1.0 - (top * (1.0 - ty) + bot * ty).clamp(0.0, 1.0)
+    };
     let bokeh = pb * 0.014 * src_min * bg;
     let radial = d.map(|v| v * rb * 0.14 * (radius - 0.08).max(0.) * src_min);
     let mut result = base;
@@ -231,12 +249,25 @@ fn reference_pixel(p: &GeometryParams, pixels: &[[f64; 4]], size: [u32; 2], xy: 
                 .sum::<f64>())
             * 0.25;
         let portrait = if bokeh > 0.25 {
-            (disp
-                + [[bokeh, 0.], [-bokeh, 0.], [0., bokeh], [0., -bokeh]]
-                    .into_iter()
-                    .map(|o| sample(pixels, size, [eff[0] + o[0], eff[1] + o[1]], false)[c])
-                    .sum::<f64>())
-                * 0.2
+            let w0 = bg_at_mip(eff);
+            let mut sum_v = disp * w0;
+            let mut sum_w = w0;
+            let r1 = bokeh * 0.5;
+            for i in 0..8 {
+                let ang = i as f64 * 0.7853981634;
+                let q = [eff[0] + ang.cos() * r1, eff[1] + ang.sin() * r1];
+                let w = bg_at_mip(q);
+                sum_v += sample(pixels, size, q, false)[c] * w;
+                sum_w += w;
+            }
+            for i in 0..12 {
+                let ang = i as f64 * 0.5235987756 + 0.2617993878;
+                let q = [eff[0] + ang.cos() * bokeh, eff[1] + ang.sin() * bokeh];
+                let w = bg_at_mip(q);
+                sum_v += sample(pixels, size, q, false)[c] * w;
+                sum_w += w;
+            }
+            if sum_w > 1e-4 { sum_v / sum_w } else { disp }
         } else {
             disp
         };

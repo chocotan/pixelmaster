@@ -8,8 +8,10 @@ use pm_engine::{
 use pm_sdk::{LoadedPhotoInfo, LoadedWbPreset};
 
 mod color;
+mod creative_look;
 mod curve;
 mod dcp;
+mod film;
 mod lens;
 mod slider;
 mod widgets;
@@ -386,6 +388,8 @@ pub(crate) fn is_modified(photo: &PhotoEntry, info: Option<&LoadedPhotoInfo>) ->
     let raw_noise = if is_raw { 25. } else { 0. };
     let p = &photo.params;
     profile_modified_count(photo, is_raw)
+        + film::film_modified_count(photo)
+        + film::color_match_modified_count(p)
         + color_modified_count(p)
         + tone_modified_count(p)
         + curve_modified_count(photo)
@@ -457,14 +461,39 @@ pub fn panel_with_histogram(
         ui.spacing_mut().item_spacing = vec2(0., 0.);
         divider(ui, 0.);
         let profile_count = profile_modified_count(photo, info.is_raw);
-        if section_with_count(ui, "相机配置文件", false, profile_count, |ui| {
-            changed |= profile(ui, photo, info)
+        let cl_count = creative_look::modified_count(&photo.params);
+        let film_count = film::film_modified_count(photo);
+        let unified_count = profile_count + cl_count + film_count;
+        if section_with_count(ui, "配置文件与 LUT", false, unified_count, |ui| {
+            changed |= unified_profile_panel(ui, photo, info, profile_count, cl_count, film_count);
         }) {
             if info.is_raw {
                 changed |= photo.set_dcp_profile_path(None);
             }
+            changed |= photo.set_global_lut_path(None);
             let p = &mut photo.params;
-            changed |= restore!(p, profile_id: 0., profile_amount: 100.);
+            changed |= restore!(
+                p,
+                profile_id: 0.,
+                profile_amount: 100.,
+                creative_look_id: 0.,
+                creative_look_strength: 100.,
+                creative_look_illuminant: 0.,
+                global_lut_id: 0.,
+                global_lut_strength: 100.,
+                global_lut_color_space: 0.,
+            );
+        }
+        let cm_count = film::color_match_modified_count(&photo.params);
+        if section_with_count(ui, "参考图追色", false, cm_count, |ui| {
+            changed |= film::color_match(ui, photo)
+        }) {
+            let p = &mut photo.params;
+            if p.color_match_stats != Default::default() {
+                p.color_match_stats = Default::default();
+                changed = true;
+            }
+            changed |= restore!(p, color_match_strength: 0., color_match_skin_protect: 65.);
         }
         let p = &mut photo.params;
         let color_count = color_modified_count(p);
@@ -656,6 +685,108 @@ fn wb_eyedropper_bar(
     }
     if wb_picking {
         ui.weak(crate::i18n::tr("点击画面中性白/灰区域校正白平衡，Esc 取消"));
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ProfileSubTab {
+    CameraProfile,
+    CreativeLook,
+    FilmLut,
+}
+
+const PROFILE_SUBTAB_ID: &str = "pm-unified-profile-subtab";
+
+fn unified_profile_panel(
+    ui: &mut Ui,
+    photo: &mut PhotoEntry,
+    info: &LoadedPhotoInfo,
+    profile_count: usize,
+    cl_count: usize,
+    film_count: usize,
+) -> bool {
+    let show_looks = creative_look::has_available_looks(info, &photo.params);
+    let tab_id = Id::new(PROFILE_SUBTAB_ID);
+    let mut active = ui
+        .ctx()
+        .data(|d| d.get_temp::<ProfileSubTab>(tab_id))
+        .unwrap_or_else(|| {
+            if show_looks && cl_count > 0 {
+                ProfileSubTab::CreativeLook
+            } else if film_count > 0 {
+                ProfileSubTab::FilmLut
+            } else {
+                ProfileSubTab::CameraProfile
+            }
+        });
+    if !show_looks && active == ProfileSubTab::CreativeLook {
+        active = ProfileSubTab::CameraProfile;
+        ui.ctx().data_mut(|d| d.insert_temp(tab_id, active));
+    }
+
+    let palette = Palette::get(ui.ctx());
+    ui.spacing_mut().item_spacing.y = 8.0;
+    let bar = row(ui, 26.0);
+    let gap = 4.0;
+    let tabs_3 = [
+        (ProfileSubTab::CameraProfile, "配置文件", "dcp", profile_count),
+        (ProfileSubTab::CreativeLook, "创意外观", "look", cl_count),
+        (ProfileSubTab::FilmLut, "胶片 / LUT", "film", film_count),
+    ];
+    let tabs_2 = [
+        (ProfileSubTab::CameraProfile, "配置文件", "dcp", profile_count),
+        (ProfileSubTab::FilmLut, "胶片 / LUT", "film", film_count),
+    ];
+    let tabs: &[(ProfileSubTab, &str, &str, usize)] = if show_looks { &tabs_3 } else { &tabs_2 };
+    let count_f = tabs.len() as f32;
+    let tab_w = ((bar.width() - gap * (count_f - 1.0)) / count_f).max(56.0);
+    for (idx, &(tab, label, salt, count)) in tabs.iter().enumerate() {
+        let rect = Rect::from_min_size(
+            egui::pos2(bar.left() + idx as f32 * (tab_w + gap), bar.top()),
+            vec2(tab_w, bar.height()),
+        );
+        let selected = active == tab;
+        let resp = crate::widgets::button_with_id(
+            ui,
+            ui.id().with(("profile-tab", salt)),
+            rect,
+            "",
+            label,
+            "",
+            if selected {
+                crate::widgets::Look::Active
+            } else {
+                crate::widgets::Look::Box
+            },
+        );
+        if count > 0 && !selected {
+            ui.painter().circle_filled(
+                egui::pos2(rect.right() - 6.0, rect.top() + 6.0),
+                2.5,
+                palette.accent,
+            );
+        }
+        if resp.clicked() && !selected {
+            active = tab;
+            ui.ctx().data_mut(|d| d.insert_temp(tab_id, active));
+        }
+    }
+
+    match active {
+        ProfileSubTab::CameraProfile => {
+            let mut changed = profile(ui, photo, info);
+            if !show_looks {
+                let (btn_changed, imported) = creative_look::import_look_button(ui, photo);
+                changed |= btn_changed;
+                if imported {
+                    ui.ctx()
+                        .data_mut(|d| d.insert_temp(tab_id, ProfileSubTab::CreativeLook));
+                }
+            }
+            changed
+        }
+        ProfileSubTab::CreativeLook => creative_look::section(ui, photo, info),
+        ProfileSubTab::FilmLut => film::simulation(ui, photo),
     }
 }
 

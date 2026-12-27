@@ -41,6 +41,26 @@ pub(crate) fn validate_finite_params(params: &AdjustParams) -> Result<()> {
     {
         bail!("invalid lens profile optical correction settings");
     }
+    if !(0.0..=1000.0).contains(&params.global_lut_id)
+        || params.global_lut_id.fract() != 0.0
+        || !(0.0..=4.0).contains(&params.global_lut_color_space)
+        || params.global_lut_color_space.fract() != 0.0
+        || !(0.0..=12.0).contains(&params.creative_look_id)
+        || params.creative_look_id.fract() != 0.0
+        || !(0.0..=3.0).contains(&params.creative_look_illuminant)
+        || params.creative_look_illuminant.fract() != 0.0
+        || ![
+            params.global_lut_strength,
+            params.color_match_strength,
+            params.color_match_skin_protect,
+            params.creative_look_strength,
+        ]
+        .iter()
+        .all(|v| v.is_finite() && (0.0..=100.0).contains(v))
+    {
+        bail!("invalid global 3D LUT, creative look, or color match settings");
+    }
+    params.color_match_stats.validate()?;
     let mut value = serde_json::to_value(params).context("serialize typed Halide parameters")?;
     if let Some(object)=value.as_object_mut() {
         object.remove("hdrEnabled");

@@ -9,8 +9,12 @@ use image::{GrayImage, RgbImage};
 use pm_ai::{
     depth::DepthEstimator,
     inpaint::{
-        dilate_disk_mask, fast_inpaint_adaptive_with_cancel, normalize_dilate_px, AdaptivePatch,
+        dilate_disk_mask, fast_inpaint_adaptive_with_refiner, normalize_dilate_px, AdaptivePatch,
         InpaintEngine, InpaintOptions, LamaInpaint,
+    },
+    matting_refine::{
+        refine_gray_auto_with_config, MattingRefineConfig, MattingRefiner,
+        MODEL_FILENAME as MATTING_REFINE_FILENAME,
     },
     model_paths::ModelCatalogSnapshot,
     passerby::{bokeh_blur_factor, classify_passersby_with_faces, ScoredPerson},
@@ -24,7 +28,7 @@ use crate::runtime::analysis_models::SharedAnalysisModels;
 
 use super::blend::passersby_overlay_data_url;
 use super::crop::{
-    build_person_detections_from_norm_faces, project_faces_with_mapper, resize_mask_nearest,
+    build_person_detections_from_norm_faces, project_faces_with_mapper, resize_mask_bilinear,
 };
 use super::mask::{
     apply_binary_mask_override, fuse_subject_semantics, mask_has_active_pixels,
@@ -92,6 +96,72 @@ impl AiRemoveRuntime {
         self.lama.as_mut().context("LaMa inpaint unavailable")
     }
 
+    /// Lazily load or reload the optional neural boundary matting refiner
+    /// (`models/custom/matting_refine.onnx`), returning `None` cleanly when absent.
+    fn ensure_matting_refine(&mut self, models_dir: &Path) -> Option<&mut MattingRefiner> {
+        let custom_path = models_dir.join("custom").join(MATTING_REFINE_FILENAME);
+        let root_path = models_dir.join(MATTING_REFINE_FILENAME);
+        let found = if custom_path.is_file() {
+            Some(custom_path)
+        } else if root_path.is_file() {
+            Some(root_path)
+        } else {
+            None
+        };
+        let Some(path) = found else {
+            self.matting_refine = None;
+            self.matting_refine_key = None;
+            return None;
+        };
+        let mtime = std::fs::metadata(&path).and_then(|m| m.modified()).ok();
+        let key = (path, mtime);
+        if self.matting_refine.is_none() || self.matting_refine_key.as_ref() != Some(&key) {
+            self.matting_refine = MattingRefiner::try_load_from_models_dir(models_dir);
+            self.matting_refine_key = if self.matting_refine.is_some() {
+                Some(key)
+            } else {
+                None
+            };
+        }
+        self.matting_refine.as_mut()
+    }
+
+    /// Refine a subject/hero protection mask using the neural `MattingRefiner` when deployed,
+    /// falling back automatically to an interior-preserving RGB Guided Filter when absent.
+    fn refine_protect_mask(
+        &mut self,
+        models_dir: &Path,
+        rgb: &RgbImage,
+        coarse: &GrayImage,
+        fallback_radius: usize,
+    ) -> GrayImage {
+        let cfg = MattingRefineConfig {
+            fallback_radius,
+            fallback_eps: 1.0e-3,
+            ..MattingRefineConfig::default()
+        };
+        let refiner = self.ensure_matting_refine(models_dir);
+        let (mut refined, stats) = refine_gray_auto_with_config(refiner, rgb, coarse, &cfg);
+        let tail_thresh = if stats.used_neural { 16u8 } else { 28u8 };
+        for p in refined.as_mut() {
+            if *p < tail_thresh {
+                *p = 0;
+            }
+        }
+        // When using the RGB Guided Filter fallback, prevent dark garments near dark backgrounds
+        // from being softened deep inside the solid coarse hero interior.
+        if !stats.used_neural {
+            let aligned_coarse: std::borrow::Cow<'_, GrayImage> =
+                if coarse.dimensions() == rgb.dimensions() {
+                    std::borrow::Cow::Borrowed(coarse)
+                } else {
+                    std::borrow::Cow::Owned(resize_mask_bilinear(coarse, rgb.width(), rgb.height()))
+                };
+            preserve_guided_hero_interior(&mut refined, &aligned_coarse, (fallback_radius + 1) as u32);
+        }
+        refined
+    }
+
     fn ensure_embeddings(
         &mut self,
         models_dir: &Path,
@@ -127,7 +197,7 @@ impl AiRemoveRuntime {
     ) -> Vec<[f32; 4]> {
         let raw_mask = match target {
             MaskTarget::Object => match self.last_object_mask.as_ref() {
-                Some(m) => resize_mask_nearest(m, w, h),
+                Some(m) => resize_mask_bilinear(m, w, h),
                 None => return Vec::new(),
             },
             MaskTarget::Passerby => self.compose_passerby_raw_mask(w, h, selected_ids),
@@ -145,11 +215,13 @@ impl AiRemoveRuntime {
         } else {
             raw_mask
         };
+        // Only exclude solid deep hero interior when planning HD ROI boxes so touching rims stay
+        // fully inside the planned HD crop window.
         if let Some(pm) = protect_mask {
-            let aligned = resize_mask_nearest(pm, w, h);
+            let aligned = resize_mask_bilinear(pm, w, h);
             for y in 0..h {
                 for x in 0..w {
-                    if aligned.get_pixel(x, y)[0] > 127 {
+                    if aligned.get_pixel(x, y)[0] >= 245 {
                         work.put_pixel(x, y, image::Luma([0]));
                     }
                 }
@@ -211,11 +283,17 @@ impl AiRemoveRuntime {
         let (w, h) = rgb.dimensions();
         let emb = self.sam2_emb.as_ref().context("missing SAM2 embeddings")?;
         let sam2 = self.sam2.as_mut().context("SAM2 segmenter unavailable")?;
-        let res = sam2.segment(emb, points, box_norm, w, h)?;
+        let res = sam2.segment_with_guide(
+            emb,
+            rgb,
+            points,
+            box_norm,
+            Sam2Segmenter::DEFAULT_LOGIT_THRESH,
+        )?;
         let coverage = if additive {
             if let Some(mut prev) = self.last_object_mask.take() {
                 if prev.dimensions() != (w, h) {
-                    prev = resize_mask_nearest(&prev, w, h);
+                    prev = resize_mask_bilinear(&prev, w, h);
                 }
                 apply_binary_mask_override(&mut prev, &res.mask, MASK_ON);
                 let active = prev
@@ -285,7 +363,7 @@ impl AiRemoveRuntime {
         if w == 0 || h == 0 {
             return false;
         }
-        let erase = resize_mask_nearest(raw_mask, w, h);
+        let erase = resize_mask_bilinear(raw_mask, w, h);
         let mut erase_area = 0usize;
         let mut person_area = 0usize;
         let mut overlap = 0usize;
@@ -334,8 +412,12 @@ impl AiRemoveRuntime {
             .as_ref()
             .context("请先点选、框选或涂抹需要消除的杂物")?;
         let (w, h) = rgb.dimensions();
-        let aligned_mask = resize_mask_nearest(raw_mask, w, h);
-        let aligned_prot = protect_mask.map(|pm| resize_mask_nearest(pm, w, h));
+        let aligned_mask = resize_mask_bilinear(raw_mask, w, h);
+        let gf_r = ((w.max(h) as f32 / 192.0) * 1.1).round().clamp(4.0, 9.0) as usize;
+        let aligned_prot = protect_mask.map(|pm| {
+            let bilinear = resize_mask_bilinear(pm, w, h);
+            self.refine_protect_mask(models_dir, rgb, &bilinear, gf_r)
+        });
         let from_sam2 = self.object_mask_from_sam2;
         let opts = InpaintOptions {
             dilate_px: dilate_px.unwrap_or(DEFAULT_DILATE_PX),
@@ -344,29 +426,36 @@ impl AiRemoveRuntime {
             engine,
         };
         let adaptive = if engine == InpaintEngine::Fast {
-            fast_inpaint_adaptive_with_cancel(
+            let _ = self.ensure_matting_refine(models_dir);
+            fast_inpaint_adaptive_with_refiner(
                 rgb,
                 &aligned_mask,
                 aligned_prot.as_ref(),
                 opts,
+                self.matting_refine.as_mut(),
                 check_cancel,
             )?
         } else {
-            let lama = self.ensure_lama(models_dir)?;
+            let _ = self.ensure_lama(models_dir)?;
+            let _ = self.ensure_matting_refine(models_dir);
+            let lama = self.lama.as_mut().context("LaMa inpaint unavailable")?;
+            let matting = self.matting_refine.as_mut();
             if hd_rois.is_empty() {
-                lama.inpaint_adaptive_with_options_and_cancel(
+                lama.inpaint_adaptive_with_refiner(
                     rgb,
                     &aligned_mask,
                     aligned_prot.as_ref(),
                     opts,
+                    matting,
                     check_cancel,
                 )?
             } else {
-                lama.inpaint_adaptive_hd_with_cancel(
+                lama.inpaint_adaptive_hd_with_refiner(
                     rgb,
                     &aligned_mask,
                     aligned_prot.as_ref(),
                     opts,
+                    matting,
                     |rect_norm, _, _| Ok(match_pre_rendered_hd_roi(hd_rois, rect_norm)),
                     check_cancel,
                 )?
@@ -521,19 +610,24 @@ impl AiRemoveRuntime {
             }
             let emb = self.sam2_emb.as_ref().context("missing SAM2 embeddings")?;
             let sam2 = self.sam2.as_mut().context("SAM2 segmenter unavailable")?;
+            let blur_t = bokeh_blur_factor(person.sharpness_score);
             let logit_thresh = if person.is_passerby {
-                Sam2Segmenter::DEFAULT_LOGIT_THRESH
-                    - 0.85 * bokeh_blur_factor(person.sharpness_score)
+                Sam2Segmenter::DEFAULT_LOGIT_THRESH - 0.85 * blur_t
             } else {
                 Sam2Segmenter::DEFAULT_LOGIT_THRESH
             };
-            let mut seg = sam2.segment_with_threshold(
+            let gf_eps = if person.is_passerby {
+                1.5e-3 + 3.5e-3 * blur_t
+            } else {
+                1.2e-3
+            };
+            let mut seg = sam2.segment_with_guide_eps(
                 emb,
+                rgb,
                 &prompts,
                 Some(b),
-                rgb.width(),
-                rgb.height(),
                 logit_thresh,
+                gf_eps,
             )?;
             if let Some(semantic) = semantic_person_mask.filter(|_| !person.is_passerby) {
                 fuse_subject_semantics(
@@ -544,6 +638,10 @@ impl AiRemoveRuntime {
                     &scored,
                     primary == Some(person.id),
                 );
+                let gf_r = ((rgb.width().max(rgb.height()) as f32 / 256.0) * 1.1)
+                    .round()
+                    .clamp(4.0, 8.0) as usize;
+                seg.mask = self.refine_protect_mask(models_dir, rgb, &seg.mask, gf_r);
             }
             results.push((person.clone(), seg.mask));
         }
@@ -690,13 +788,28 @@ impl AiRemoveRuntime {
             "请先点击「智能识别」或使用「编辑选区」涂抹需要祛除的路人"
         );
 
-        let combined_protect = self.build_passerby_protect_mask(
+        let raw_protect = self.build_passerby_protect_mask(
             w,
             h,
             selected_ids,
             semantic_subject_mask,
             &combined_erase,
         );
+        let combined_protect = raw_protect.map(|pm| {
+            let gf_r = ((w.max(h) as f32 / 256.0) * 1.1).round().clamp(4.0, 8.0) as usize;
+            let mut refined = self.refine_protect_mask(models_dir, rgb, &pm, gf_r);
+            if let Some(sub) = &self.passerby_custom_sub {
+                let aligned_sub = resize_mask_bilinear(sub, w, h);
+                for y in 0..h {
+                    for x in 0..w {
+                        if aligned_sub.get_pixel(x, y)[0] > MASK_BINARY_THRESHOLD {
+                            refined.put_pixel(x, y, image::Luma([MASK_ON]));
+                        }
+                    }
+                }
+            }
+            refined
+        });
         let max_blur_t = self
             .last_passersby
             .iter()
@@ -718,21 +831,26 @@ impl AiRemoveRuntime {
                 .any(|(p, _)| selected_ids.contains(&p.id)),
             engine: InpaintEngine::Deep,
         };
-        let lama = self.ensure_lama(models_dir)?;
+        let _ = self.ensure_lama(models_dir)?;
+        let _ = self.ensure_matting_refine(models_dir);
+        let lama = self.lama.as_mut().context("LaMa inpaint unavailable")?;
+        let matting = self.matting_refine.as_mut();
         let adaptive = if hd_rois.is_empty() {
-            lama.inpaint_adaptive_with_options_and_cancel(
+            lama.inpaint_adaptive_with_refiner(
                 rgb,
                 &combined_erase,
                 combined_protect.as_ref(),
                 opts,
+                matting,
                 check_cancel,
             )?
         } else {
-            lama.inpaint_adaptive_hd_with_cancel(
+            lama.inpaint_adaptive_hd_with_refiner(
                 rgb,
                 &combined_erase,
                 combined_protect.as_ref(),
                 opts,
+                matting,
                 |rect_norm, _, _| Ok(match_pre_rendered_hd_roi(hd_rois, rect_norm)),
                 check_cancel,
             )?
@@ -758,6 +876,36 @@ fn match_pre_rendered_hd_roi(
                 && (r.rect_norm[3] - rect_norm[3]).abs() < 0.015
         })
         .map(|r| r.rgb.clone())
+}
+
+/// Restore solid deep-interior hero pixels (`>= inset_px` inside `coarse > 127` with `coarse >= 220`)
+/// when the Guided Filter fallback drops low-contrast dark garments below their coarse prior.
+fn preserve_guided_hero_interior(refined: &mut GrayImage, coarse: &GrayImage, inset_px: u32) {
+    let (w, h) = refined.dimensions();
+    if w == 0 || h == 0 || inset_px == 0 {
+        return;
+    }
+    let mut inv = GrayImage::new(w, h);
+    for y in 0..h {
+        for x in 0..w {
+            let is_fg = coarse.get_pixel(x, y)[0] > MASK_BINARY_THRESHOLD;
+            inv.put_pixel(x, y, image::Luma([if is_fg { 0 } else { MASK_ON }]));
+        }
+    }
+    let outer_rim = dilate_disk_mask(&inv, inset_px);
+    for y in 0..h {
+        for x in 0..w {
+            if outer_rim.get_pixel(x, y)[0] == 0 {
+                let c = coarse.get_pixel(x, y)[0];
+                if c >= 220 {
+                    let dst = refined.get_pixel_mut(x, y);
+                    if dst[0] < c {
+                        dst[0] = c;
+                    }
+                }
+            }
+        }
+    }
 }
 
 fn coarse_mask_boxes(mask: &GrayImage, min_pixels: u32) -> Vec<[u32; 4]> {

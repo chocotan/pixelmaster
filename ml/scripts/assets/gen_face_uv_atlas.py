@@ -222,13 +222,28 @@ def fields():
     corner_l, corner_r = bump(-0.37, 0.490, 0.135, 0.085), bump(0.37, 0.490, 0.135, 0.085)
     yield vector(4.6 * (corner_l - corner_r), -14.8 * tubercle + 4.1 * (cupid_l + cupid_r) + 6.4 * (corner_l + corner_r))
 
-    # Slot 15 (FaceLift, gain=1.5): full temple-to-chin sweeping arc peaking at v125 (154.7 deg, 7.66% FW).
+    # Slot 15 (FaceLift, gain=1.5): broad sweeping jawline ribbon from upper cheek through
+    # jaw angle and lower mandible, zero on organs, tight outer-ring dy falloff (ring 3..5 = 0).
+    def smoothstep(e0, e1, val):
+        u = np.clip((val - e0) / (e1 - e0), 0.0, 1.0)
+        return u * u * (3.0 - 2.0 * u)
+
     jaw = np.arctan2(y, np.abs(x)) * (2.0 / np.pi)
-    arc = (jaw - 0.55) / np.where(jaw < 0.55, 0.55, 1.0 - 0.55)
-    depth = (radius - 0.98) / np.where(radius < 0.98, 0.98 - 0.24, 1.54 - 0.98)
-    mouth_m = np.hypot(x / 0.40, (y - 0.49) / 0.11)
-    w15 = falloff(arc) * falloff(depth) * (1.0 - falloff(np.maximum(mouth_m - 1.0, 0.0)))
-    yield vector(27.5 * np.sign(x) * w15, 13.0 * w15)
+    arc_rise = smoothstep(-0.06, 0.64, jaw)
+    arc_fall = 1.0 - smoothstep(0.72, 1.00, jaw)
+    arc = (arc_rise ** 0.72) * (arc_fall ** 0.68)
+    arc = arc / arc.max()
+    depth_in = smoothstep(0.62, 1.00, radius)
+    depth_out_x = 1.0 - smoothstep(0.98, 1.36, radius)
+    depth_out_y = 1.0 - smoothstep(0.96, 1.30, radius)
+    mouth_r = np.hypot(x / 0.46, (y - 0.49) / 0.15)
+    mouth_keep = smoothstep(0.88, 1.28, mouth_r)
+    eye_r = np.hypot((np.abs(x) - 0.43) / 0.30, (y + 0.075) / 0.14)
+    eye_keep = smoothstep(0.95, 1.35, eye_r)
+    organ_keep = mouth_keep * eye_keep
+    wx = arc * depth_in * depth_out_x * organ_keep
+    wy = arc * depth_in * depth_out_y * organ_keep
+    yield vector(29.0 * np.tanh(x / 0.03) * wx, 13.4 * wy)
 
 
 def build():

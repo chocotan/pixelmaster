@@ -39,14 +39,14 @@ type Slots = [i32; PERSON_SLOTS];
 type Previews = [Option<Vec<u8>>; PERSON_SLOTS];
 const ANALYSIS_MAX_EDGE: u32 = 2048;
 pub const MODEL_REVISION: &str =
-    "scrfd_2.5g+lm106+lm194-ext52-v1+dfine-s-obj2coco-040+rtmpose-m-body7-simcc+body-parsing-v5-or-clean30+segnext22-protected+eye-white-iris-v1+face-slim-flow-v1+face-smooth-flow-v1+body-slim-flow-v1+body-shaping-v1-three-conditions+scoped-feedback-bilinear-rgb8-v1+body-shaping-local-v1+body-condition-v1+no-face-sdk-profile0+scrfd-grid0-area-prominence+lm106-bbox-rgb+lm106-topology+face-slot-fallback+garment-roi-v6+foreground-rescue+fine-roi-v1+owners50-roi1+clean30-bilinear-v1+pipeline-v62-neck-ext2";
+    "scrfd_2.5g+lm194-ext52-v2+dfine-s-obj2coco-040+rtmpose-m-body7-simcc+body-parsing-v5-or-clean30+segnext22-protected+eye-white-iris-v1+face-smooth-flow-v1+body-shaping-v1-three-conditions+scoped-feedback-bilinear-rgb8-v1+body-shaping-local-v1+body-condition-v1+no-face-sdk-profile0+scrfd-grid0-area-prominence+scrfd-dark-proxy-v1+pose-head-rescue-v1+lm194-primary-v1+face-slot-fallback+garment-roi-v6+foreground-rescue+fine-roi-v2-garment+owners50-roi1+clean30-bilinear-v1+pipeline-v65-clean-models";
 
 /// Analysis material scope: base person/face/clothes parsing vs full body-shaping materials.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Default)]
 pub enum AnalysisScope {
-    /// Person localization, poses, face/body/clothes parsing, landmarks, and face flows.
+    /// Person localization, poses, face/body/clothes parsing, landmarks, and face smooth flows.
     /// Does not load or run body-shaping models (`body_condition_v1`, `body_shaping_v1`,
-    /// `body_shaping_local_v1`, `body_slim_flow`).
+    /// `body_shaping_local_v1`).
     Base,
     /// Full analysis including body-shaping materials.
     #[default]
@@ -91,12 +91,8 @@ pub struct PhotoAnalysis {
     /// Compatibility first page. Use slot_faces() and previews() for all owners.
     pub slot_faces: [i32; DENSE_SLOTS],
     pub person_previews: [Option<Vec<u8>>; DENSE_SLOTS],
-    /// Cached per-face neural dense optical flow fields (`len() == context.faces.len()` or empty).
-    pub face_flows: Vec<Option<FaceFlowField>>,
     /// Cached per-face neural contour smoothing optical flow fields (`len() == context.faces.len()` or empty).
     pub face_smooth_flows: Vec<Option<FaceFlowField>>,
-    /// Cached per-pose neural background-locked body slimming optical flow fields (`len() == context.poses.len()` or empty).
-    pub body_slim_flows: Vec<Option<FaceFlowField>>,
     /// Owned per-pose 0/1/2 raw fields, optional ordinary route and independent local masks.
     pub body_shaping_materials: Vec<BodyShapingPersonMaterial>,
 }
@@ -232,18 +228,6 @@ impl NativePhotoAnalyzer {
             .map(|(a, _)| a)
     }
 
-    fn infer_landmarks(&self, proxy: &image::RgbImage, detected: &[Face]) -> Result<Vec<Face>> {
-        let mut faces = detected.to_vec();
-        with_model!(self, Landmark, |model| {
-            for (index, face) in faces.iter_mut().enumerate() {
-                face.landmarks = model_output(AnalysisModelKind::Landmark, Some(index), model.infer(proxy, &face.bbox))?.unwrap_or_default();
-                face.regions = crate::derive_regions(face);
-            }
-            Ok(())
-        })?;
-        Ok(faces)
-    }
-
     fn infer_cranial_landmarks(&self, proxy: &image::RgbImage, detected: &[Face]) -> Result<Vec<Face>> {
         let mut faces = detected.to_vec();
         with_model!(self, Landmark142, |stage1| {
@@ -256,9 +240,11 @@ impl NativePhotoAnalyzer {
                         AnalysisModelKind::Landmark142
                     };
                     if let Some(out) = model_output(kind, Some(index), result.context("Landmark142+LandmarkExt52"))? {
+                        face.landmarks = crate::anatomy::project_lm194_to_lm106(&out.landmarks_194);
                         face.landmarks_194 = Some(out.landmarks_194);
                         face.visibility_142 = Some(out.visibility_142);
                         face.pose_euler = Some(out.pose_euler);
+                        face.regions = crate::derive_regions(face);
                     }
                 }
                 Ok(())
@@ -266,14 +252,6 @@ impl NativePhotoAnalyzer {
             Ok(())
         })?;
         Ok(faces)
-    }
-
-    fn infer_face_flows(&self, proxy: &image::RgbImage, faces: &[Face]) -> Result<Vec<Option<FaceFlowField>>> {
-        Ok(with_model!(self, FaceFlow, |flow_model| {
-            faces.iter().enumerate().map(|(i, face)| {
-                model_output(AnalysisModelKind::FaceFlow, Some(i), flow_model.infer(proxy, face))
-            }).collect::<Result<Vec<_>>>()
-        })?.unwrap_or_default())
     }
 
     fn infer_face_smooth_flows(

@@ -31,7 +31,7 @@ impl TypedRenderCommand for ViewportCommand {
                     self.body_support = session.sync.geometry_body_support.clone();
                 }
                 self.full = session.engine.as_ref().context("renderer unavailable")?.output_size(&backend_params(session,
-                    &retouch::native_params(&params, session.config.retouch_models_dir.as_deref())))?;
+                    &session.retouch_native_params(&params)))?;
                 let ms = started.elapsed().as_secs_f64() * 1000.0;
                 session.diagnostics.timings.prepare_ms += ms;
                 session.diagnostics.detailed.prepare_ms += ms;

@@ -10,27 +10,35 @@ fn descriptor()->SourceDescriptor {SourceDescriptor{extent:RenderExtent{width:1,
     encoding:pm_render_contract::SourceEncoding::LinearSrgb,element_type:ElementType::F32}}
 #[cfg(not(target_os="linux"))]
 #[test]
-fn parent_short_file_cleanup_uses_identity_and_reader_never_revives()->Result<()> {
+fn parent_guard_collision_is_irreversible_and_last_lease_holds_the_name()->Result<()> {
     let path=case_path();let q=RawDiskQuota::new(16);
-    let mut spool=spool::ParentSpool::new(q.reserve(&path,16)?,descriptor(),1)?;
+    let last=q.reserve(&path,16)?;
+    let mut spool=spool::ParentSpool::new(last.clone(),descriptor(),1)?;
     let w=SourceWindow{origin:[0,0],extent:descriptor().extent};spool.write(w,&[0.,0.,0.,1.])?;spool.seal()?;
-    std::fs::OpenOptions::new().write(true).open(&path)?.set_len(0)?;
+    assert!(std::fs::OpenOptions::new().write(true).open(&path).is_err());
+    std::fs::write(&path,b"short")?;
     assert!(spool.read_window(w,&mut [0;16]).is_err());
-    std::fs::OpenOptions::new().write(true).open(&path)?.set_len(16)?;
+    std::fs::remove_file(&path)?;
     assert!(spool.read_window(w,&mut [0;16]).is_err());
-    std::fs::OpenOptions::new().write(true).open(&path)?.set_len(3)?;
-    drop(spool);assert!(!path.exists());assert_eq!(q.used_bytes(),0);Ok(())
+    drop(spool);assert_eq!(q.used_bytes(),16);
+    assert!(crate::private_spool::Backing::create(&path).is_err());
+    drop(last);assert_eq!(q.used_bytes(),0);Ok(())
 }
 #[cfg(not(target_os="linux"))]
 #[test]
-fn parent_renamed_file_is_irreversibly_invalid_and_unknown_cleanup_keeps_debit()->Result<()> {
+fn parent_unreachable_backing_and_unbound_lease_leave_foreign_guard_intact()->Result<()> {
     let path=case_path();let moved=path.with_extension("renamed");let q=RawDiskQuota::new(16);
     let mut spool=spool::ParentSpool::new(q.reserve(&path,16)?,descriptor(),1)?;
     let w=SourceWindow{origin:[0,0],extent:descriptor().extent};spool.write(w,&[0.,0.,0.,1.])?;spool.seal()?;
+    assert!(std::fs::rename(&path,&moved).is_err());
+    std::fs::write(&path,b"foreign")?;assert!(spool.read_window(w,&mut[0;16]).is_err());
     std::fs::rename(&path,&moved)?;assert!(spool.read_window(w,&mut[0;16]).is_err());
-    std::fs::rename(&moved,&path)?;assert!(spool.read_window(w,&mut[0;16]).is_err());
-    std::fs::rename(&path,&moved)?;drop(spool);assert_eq!(q.used_bytes(),16);
-    assert!(moved.exists());std::fs::remove_file(moved)?;Ok(())
+    drop(spool);assert_eq!(q.used_bytes(),0);
+    let unbound=q.reserve(&path,16)?;
+    std::fs::rename(&moved,&path)?;
+    assert!(spool::ParentSpool::new(unbound,descriptor(),1).is_err());
+    assert_eq!(q.used_bytes(),0);assert_eq!(std::fs::read(&path)?,b"foreign");
+    std::fs::remove_file(path)?;Ok(())
 }
 #[test]
 fn host_handles_release_only_their_charge_and_keep_raw_session_residents() {

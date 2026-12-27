@@ -11,7 +11,11 @@ pub(super) struct MaskSlot {
 impl MaskSlot {
     pub fn candidate(metadata: MaskMetadata, bytes: &[u8], custom: bool) -> Result<Self> {
         metadata.validate_bytes(bytes)?;
-        ensure!(!custom || metadata.channels <= 8, "custom bank requires 1..8 channels");
+        ensure!(
+            !custom || metadata.channels <= pm_render_contract::CUSTOM_MASK_SLOTS as u32,
+            "custom bank requires 1..{} channels",
+            pm_render_contract::CUSTOM_MASK_SLOTS
+        );
         Ok(Self {
             metadata,
             host: Arc::from(bytes),
@@ -105,6 +109,7 @@ pub(super) fn upload_candidates(
     let result: Result<Vec<_>> = slots.iter().map(|slot| slot.upload(ctx)).collect();
     ctx.queue.submit([]);
     ctx.device.poll(wgpu::Maintain::Wait);
+    pool.confirm_allocations();
     let validation = pollster::block_on(ctx.device.pop_error_scope());
     let memory = pollster::block_on(ctx.device.pop_error_scope());
     let result = result.and_then(|buffers| {

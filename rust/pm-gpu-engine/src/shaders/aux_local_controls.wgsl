@@ -1,6 +1,6 @@
 // Exact coverage/normalization graph from runtime/local_controls.h.
 struct Params { ai: vec4<u32>, custom: vec4<u32>, output: vec4<u32> }
-struct Record { mask: u32, semantic: u32, values: array<f32, 12> }
+struct Record { mask: u32, semantic: u32, values: array<f32, 14> }
 @group(0) @binding(0) var<storage, read> ai_bytes: array<u32>;
 @group(0) @binding(1) var<storage, read> custom_bytes: array<u32>;
 @group(0) @binding(2) var<storage, read> records: array<Record>;
@@ -53,7 +53,7 @@ fn all_people(pixel: vec2<u32>, semantic: u32) -> f32 {
 @compute @workgroup_size(8, 8)
 fn main(@builtin(global_invocation_id) id: vec3<u32>) {
     if any(id.xy >= p.output.xy) { return; }
-    var values: array<f32, 12>;
+    var values: array<f32, 14>;
     var weight = 0.0;
     for (var i = 0u; i < p.output.z; i++) {
         let record = records[i];
@@ -69,12 +69,12 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
             }
         } else if record.mask >= 3u && record.mask <= 6u {
             coverage = sample_channel(id.xy, (record.mask - 3u) * p.ai.w + record.semantic, false);
-        } else if record.mask >= 7u && record.mask <= 14u && record.semantic == 0u && p.custom.w != 0u {
+        } else if record.mask >= 7u && record.mask <= 38u && record.semantic == 0u && p.custom.w != 0u {
             coverage = sample_channel(id.xy, record.mask - 7u, true);
         }
         coverage = clamp(coverage, 0.0, 1.0);
         weight += coverage;
-        for (var c = 0u; c < 12u; c++) { values[c] += record.values[c] * coverage; }
+        for (var c = 0u; c < 14u; c++) { values[c] += record.values[c] * coverage; }
     }
     let denominator = max(1.0, weight);
     for (var layer = 0u; layer < 3u; layer++) {
@@ -82,6 +82,8 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
         textureStore(controls, vec2<i32>(id.xy), i32(layer),
             vec4<f32>(values[c], values[c+1u], values[c+2u], values[c+3u]) / denominator);
     }
+    textureStore(controls, vec2<i32>(id.xy), 3,
+        vec4<f32>(values[12], values[13], 0.0, 0.0) / denominator);
     textureStore(weight_image, vec2<i32>(id.xy), vec4<f32>(min(weight, 1.0), 0.0, 0.0, 0.0));
 }
 

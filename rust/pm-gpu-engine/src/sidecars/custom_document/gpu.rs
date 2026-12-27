@@ -12,6 +12,7 @@ use crate::{
 use anyhow::{ensure, Result};
 use pm_render_contract::SourceEncoding;
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn generate(
     ctx: &GpuContext,
     pool: &mut TexturePool,
@@ -22,6 +23,7 @@ pub(super) fn generate(
     encoding: SourceEncoding,
     reader: Option<&crate::passes::s0_source_pyramid::SharedSourceReader>,
     semantics: Option<PackedMask<'_>>,
+    raster_planes: Option<&wgpu::Buffer>,
 ) -> Result<(Resident, Option<Vec<u8>>)> {
     ctx.check()?;
     let plan = prepared.resource_plan_with_length(semantics.map(|m| m.metadata), semantics.map(|m|m.byte_len))?;
@@ -73,12 +75,13 @@ pub(super) fn generate(
         });
         let overlay = descriptor.map(|d| texture(ctx, d.width, d.height, false));
         let mut encoder = ctx.device.create_command_encoder(&Default::default());
-        pass.encode(
+        pass.encode_with_rasters(
             &ctx.device,
             &mut encoder,
             prepared,
             &view,
             semantics,
+            raster_planes,
             PackedMask {
                 buffer: &buffer,
                 metadata,

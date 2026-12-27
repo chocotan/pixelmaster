@@ -28,9 +28,11 @@ pub fn snapshot(src: &PhotoEntry, include_tools: bool) -> PhotoEntry {
     let mut photo = PhotoEntry::new(src.path.clone());
     photo.params = src.params;
     photo.set_dcp_profile_path(src.dcp_profile_path());
+    photo.set_global_lut_path(src.global_lut_path());
     photo.set_lens_profile_override(src.lens_profile_override());
     photo.curves = src.curves.clone();
     photo.local_curves = src.local_curves.clone();
+    photo.set_local_pro_grading(src.local_pro_grading());
     photo.local_masks = src.local_masks.clone();
     if include_tools {
         photo.tool_state = src.tool_state.clone();
@@ -44,9 +46,11 @@ pub fn recipe(photo: &PhotoEntry) -> Recipe {
     Recipe {
         params,
         dcp_profile_path: photo.dcp_profile_path().map(Into::into),
+        global_lut_path: photo.global_lut_path().map(Into::into),
         lens_profile_override: photo.lens_profile_override().map(str::to_owned),
         curves: photo.curves.clone(),
         local_curves: photo.local_curves.clone(),
+        local_pro_grading: photo.local_pro_grading(),
         ..Recipe::default()
     }
 }
@@ -157,6 +161,12 @@ pub enum Command {
         uv: [f64; 2],
         raw: bool,
         reply: mpsc::Sender<Result<[f32; 3]>>,
+    },
+    LocalAiMask {
+        source: u64,
+        photo: Box<PhotoEntry>,
+        request: LocalAiMaskRequest,
+        reply: mpsc::Sender<Result<LocalAiMaskDelivery>>,
     },
     TrimIdle {
         aggressive: bool,
@@ -337,6 +347,7 @@ impl Worker {
                         Command::LiquifyBase { .. } => "LiquifyBase",
                         Command::Tool { .. } => "Tool",
                         Command::Sample { .. } => "Sample",
+                        Command::LocalAiMask { .. } => "LocalAiMask",
                         Command::TrimIdle { .. } => "TrimIdle",
                         Command::Close => "Close",
                     };
@@ -580,9 +591,72 @@ impl Worker {
                             ctx.request_repaint();
                             continue;
                         }
+                        Command::LocalAiMask {
+                            source,
+                            photo,
+                            request,
+                            reply,
+                        } => {
+                            let result = renderer
+                                .session
+                                .as_mut()
+                                .filter(|_| {
+                                    renderer.source == source && latest.current() == source
+                                })
+                                .with_context(|| tr("照片已切换，AI 蒙版计算已取消"))
+                                .and_then(|session| {
+                                    let res = match request {
+                                        LocalAiMaskRequest::Subject => {
+                                            session.compute_subject_mask()?
+                                        }
+                                        LocalAiMaskRequest::Background => {
+                                            session.compute_background_mask()?
+                                        }
+                                        LocalAiMaskRequest::Sky => session.compute_sky_mask()?,
+                                        LocalAiMaskRequest::SmartObject { points, box_norm } => {
+                                            session.segment_local_object(&points, box_norm)?
+                                        }
+                                        LocalAiMaskRequest::ScenePet { classes } => {
+                                            session.compute_scene_pet_mask(&classes)?
+                                        }
+                                    };
+                                    let installed_analysis = session.installed_analysis_snapshot();
+                                    let overlay = session
+                                        .local_ai_mask_overlay(res.plane_id, &photo.params)?
+                                        .map(|o| {
+                                            overlay_image(o.width, o.height, &o.rgba).map(Arc::new)
+                                        })
+                                        .transpose()?;
+                                    Ok(LocalAiMaskDelivery {
+                                        result: res,
+                                        overlay,
+                                        installed_analysis,
+                                    })
+                                });
+                            if let Ok(delivery) = &result {
+                                if let (Some(info), Some((_, summary, _))) =
+                                    (renderer.info.as_mut(), delivery.installed_analysis.as_ref())
+                                {
+                                    info.ai_analysis = Some(summary.clone());
+                                }
+                            }
+                            crate::trace::emit(
+                                trace_id,
+                                "sdk_exec",
+                                vec![
+                                    ("cmd", "LocalAiMask".into()),
+                                    ("source", source.into()),
+                                    ("ok", result.is_ok().into()),
+                                    ("worker_ms", crate::trace::ms(dequeued_at).into()),
+                                ],
+                            );
+                            let _ = reply.send(result);
+                            ctx.request_repaint();
+                            continue;
+                        }
                         Command::TrimIdle { aggressive } => {
                             if let Some(session) = renderer.session.as_mut() {
-                                let _ = session.trim_idle_resources(aggressive);
+                                let _ = session.trim_idle_resources_mut(aggressive);
                             }
                             continue;
                         }
@@ -829,6 +903,21 @@ impl Worker {
         Ok(Sample(rx))
     }
 
+    pub fn compute_local_ai_mask(
+        &self,
+        photo: &PhotoEntry,
+        request: LocalAiMaskRequest,
+    ) -> Result<LocalAiMaskJob> {
+        let (reply, rx) = mpsc::channel();
+        self.submit(Command::LocalAiMask {
+            source: self.foreground.current(),
+            photo: Box::new(snapshot(photo, false)),
+            request,
+            reply,
+        })?;
+        Ok(LocalAiMaskJob(rx))
+    }
+
     pub fn analyze(
         &self,
         source: u64,
@@ -919,6 +1008,39 @@ impl Sample {
     }
 }
 
+#[derive(Clone, Debug)]
+pub enum LocalAiMaskRequest {
+    Subject,
+    Background,
+    Sky,
+    SmartObject {
+        points: Vec<pm_sdk::Sam2Point>,
+        box_norm: Option<[f32; 4]>,
+    },
+    ScenePet {
+        classes: Vec<pm_sdk::SceneClass>,
+    },
+}
+
+pub struct LocalAiMaskDelivery {
+    pub result: pm_sdk::LocalAiMaskResult,
+    pub overlay: Option<Arc<egui::ColorImage>>,
+    pub installed_analysis: Option<InstalledAnalysis>,
+}
+
+pub struct LocalAiMaskJob(mpsc::Receiver<Result<LocalAiMaskDelivery>>);
+impl LocalAiMaskJob {
+    pub fn result(&self) -> Result<Option<LocalAiMaskDelivery>> {
+        match self.0.try_recv() {
+            Ok(value) => value.map(Some),
+            Err(mpsc::TryRecvError::Empty) => Ok(None),
+            Err(mpsc::TryRecvError::Disconnected) => {
+                anyhow::bail!("{}", tr("AI 蒙版计算已中断"))
+            }
+        }
+    }
+}
+
 #[derive(Default)]
 struct Renderer {
     source: u64,
@@ -927,6 +1049,7 @@ struct Renderer {
     session: Option<Session>,
     info: Option<LoadedPhotoInfo>,
     masks: Option<MaskKey>,
+    resolved_masks: Option<pm_render_contract::CustomMaskDocument>,
 }
 
 type MaskKey = (
@@ -966,10 +1089,12 @@ impl Renderer {
                 let doc = masks::document(photo)?;
                 let mask_key = (doc, photo.params.crop);
                 if !Self::masks_match(&self.masks, &mask_key.0, mask_key.1) {
-                    masks::apply(session, photo, &mask_key.0)?;
+                    let resolved = masks::apply(session, photo, &mask_key.0)?;
+                    self.resolved_masks = Some(resolved);
                     self.masks = Some(mask_key.clone());
                 }
-                masks::overlay(session, photo, &mask_key.0, i)?
+                let overlay_doc = self.resolved_masks.as_ref().unwrap_or(&mask_key.0);
+                masks::overlay(session, photo, overlay_doc, i)?
             }
             OverlayTarget::Semantic { mask, semantic } => session.local_overlay_for_params(
                 mask,
@@ -1064,6 +1189,7 @@ impl Renderer {
             self.histogram_at = None;
             let info = session.open_for_preview(&photo.path)?;
             self.masks = None;
+            self.resolved_masks = None;
             tools::restore(session, photo)?;
             self.source = target.source;
             self.info = Some(info);
@@ -1189,7 +1315,8 @@ impl Renderer {
             }
             if !Self::masks_match(&self.masks, &mask_key.0, mask_key.1) {
                 let t_masks = Instant::now();
-                masks::apply(session, photo, &mask_key.0)?;
+                let resolved = masks::apply(session, photo, &mask_key.0)?;
+                self.resolved_masks = Some(resolved);
                 self.masks = Some(mask_key);
                 masks_ms = crate::trace::ms(t_masks);
             }
@@ -1300,7 +1427,8 @@ impl Renderer {
         let doc = masks::document(photo)?;
         let mask_key = (doc, photo.params.crop);
         if !Self::masks_match(&self.masks, &mask_key.0, mask_key.1) {
-            masks::apply(session, photo, &mask_key.0)?;
+            let resolved = masks::apply(session, photo, &mask_key.0)?;
+            self.resolved_masks = Some(resolved);
             self.masks = Some(mask_key);
         }
         let crop = photo

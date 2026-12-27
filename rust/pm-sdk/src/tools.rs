@@ -51,7 +51,7 @@ mod overlay_request_tests {
             context: pm_ai::AIContext::default(), local_tone_bank: Some(bank), hat_mask: None, fine_masks: Default::default(),
             face_mask_rgba: None, slot_faces: [-1; 4], person_count: 1,
             person_previews: [None, None, None, None], retouch_patches: Vec::new(),
-            face_flows: Vec::new(), face_smooth_flows: Vec::new(), body_slim_flows: Vec::new(),
+            face_smooth_flows: Vec::new(),
             body_shaping_materials: Vec::new(),
         };
         session.doc.path = Some(PathBuf::from("source.jpg"));
@@ -140,6 +140,9 @@ impl Session {
         } else {
             pm_cache::sha256_bytes(&serde_json::to_vec(&(&doc, &crop))?)
         };
+        if doc.requires_raster_planes() {
+            self.sync_custom_raster_planes_to_engine()?;
+        }
         self.engine
             .as_ref()
             .context("no photo loaded")?
@@ -162,9 +165,7 @@ impl Session {
     ) -> Result<pm_engine::Frame> {
         let (max_width, max_height) = (options.max_width, options.max_height);
         let (target_w, target_h) = retouch::preview_dimensions(out_w, out_h, options);
-        if !options.neutral_compare
-            && retouch::enabled_with_dir(params, self.config.retouch_models_dir.as_deref())
-        {
+        if !options.neutral_compare && self.retouch_enabled(params) {
             let view = if max_width == 0 && max_height == 0 {
                 retouch::View::Full
             } else {
@@ -175,7 +176,7 @@ impl Session {
             )?;
             if full { Ok(rendered) } else { Ok(retouch::fit_frame_to(rendered, target_w, target_h)) }
         } else {
-            let native_p = retouch::native_params(params, self.config.retouch_models_dir.as_deref());
+            let native_p = self.retouch_native_params(params);
             let hp = backend_params(
                 self,
                 &masks::strip_halide_vertical_stretch_if_pose(self.doc.analysis.as_deref(), &native_p),
@@ -238,7 +239,7 @@ impl Session {
             let mut recipe = self.latest_recipe.as_deref().cloned().unwrap_or_default();
             recipe.params.crop = crop;
             if let Ok(params) = self.prepare_materialized_recipe(&recipe, false) {
-                let native_p = retouch::native_params(&params, self.config.retouch_models_dir.as_deref());
+                let native_p = self.retouch_native_params(&params);
                 let hp = backend_params(
                     self,
                     &masks::strip_halide_vertical_stretch_if_pose(self.doc.analysis.as_deref(), &native_p),
@@ -297,7 +298,7 @@ impl Session {
         target_h: u32,
     ) -> Result<image::RgbImage> {
         let params = self.prepare_materialized_recipe(recipe, false)?;
-        let native_p = retouch::native_params(&params, self.config.retouch_models_dir.as_deref());
+        let native_p = self.retouch_native_params(&params);
         let hp = backend_params(
             self,
             &masks::strip_halide_vertical_stretch_if_pose(self.doc.analysis.as_deref(), &native_p),
@@ -348,7 +349,7 @@ impl Session {
         max_edge: u32,
     ) -> Result<Option<image::RgbImage>> {
         let params = self.prepare_materialized_recipe(recipe, false)?;
-        let native_p = retouch::native_params(&params, self.config.retouch_models_dir.as_deref());
+        let native_p = self.retouch_native_params(&params);
         let hp = backend_params(
             self,
             &masks::strip_halide_vertical_stretch_if_pose(self.doc.analysis.as_deref(), &native_p),

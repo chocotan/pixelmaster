@@ -1,6 +1,7 @@
 //! Per-eye catchlight (眼神光) masks for `eye_bright`.
 //!
-//! For every analysed eye the source is cropped to the lm106 eye box, converted to gray, resized
+//! For every analysed eye the source is cropped to the native `lm194` eye box (falling back
+//! to 106-point compatibility landmarks only on synthetic fixtures), converted to gray, resized
 //! to a fixed `200x200` ROI and reconstructed by grayscale dilation from a `255` border
 //! (Vincent hybrid algorithm). Pixels that stay `>= 8` above their reconstruction
 //! (`MASK_THRESHOLD`) are peaks enclosed by a darker ring, i.e. catchlights; the binary mask is
@@ -10,6 +11,8 @@
 use std::collections::VecDeque;
 
 use pm_ai::analyzer::PhotoAnalysis;
+use pm_ai::anatomy::{lm106, lm194};
+use pm_ai::Face;
 use pm_engine::DecodedImage;
 use pm_render_contract::eye_highlight::{
     EyeHighlightBank, EYE_HIGHLIGHT_CHANNELS, EYE_HIGHLIGHT_MASK_BYTES, EYE_HIGHLIGHT_MAX_EYES,
@@ -18,14 +21,71 @@ use pm_render_contract::eye_highlight::{
 use pm_render_contract::semantics::LocalToneSemantic;
 use pm_render_contract::SourceEncoding;
 
-/// lm106 eye contours (outer/inner corners plus eyelids), matching the reference eye ROI.
-const LEFT_EYE_CONTOUR: [usize; 8] = [35, 41, 40, 42, 39, 37, 33, 36];
-const RIGHT_EYE_CONTOUR: [usize; 8] = [89, 95, 94, 96, 93, 91, 87, 90];
+/// Legacy 106-point fallback eye contours (only used when synthetic test fixtures omit `landmarks_194`).
+const LM106_LEFT_EYE_CONTOUR: [usize; 8] = [35, 41, 40, 42, 39, 37, 33, 36];
+const LM106_RIGHT_EYE_CONTOUR: [usize; 8] = [89, 95, 94, 96, 93, 91, 87, 90];
 /// ROI margins around the contour box.
 const MARGIN_X: f32 = 0.25;
 const MARGIN_Y: f32 = 0.65;
 const MASK_THRESHOLD: i32 = 8;
 const BLUR_RADIUS: usize = 3;
+
+#[derive(Clone, Copy, Debug)]
+struct EyeAnchors {
+    contour: [[f32; 2]; 8],
+    outer: [f32; 2],
+    inner: [f32; 2],
+    top: [f32; 2],
+    bot: [f32; 2],
+    pupil: [f32; 2],
+}
+
+fn eye_anchors_for_face(face: &Face) -> Option<[EyeAnchors; 2]> {
+    if let Some(lm) = face
+        .landmarks_194
+        .as_deref()
+        .filter(|p| p.len() >= lm194::BASE_142)
+    {
+        let left = EyeAnchors {
+            contour: std::array::from_fn(|i| lm[lm194::LEFT_EYE.start + i]),
+            outer: lm[lm194::LEFT_EYE_OUTER],
+            inner: lm[lm194::LEFT_EYE_INNER],
+            top: lm[lm194::LEFT_EYE_TOP],
+            bot: lm[lm194::LEFT_EYE_BOTTOM],
+            pupil: lm[lm194::LEFT_PUPIL],
+        };
+        let right = EyeAnchors {
+            contour: std::array::from_fn(|i| lm[lm194::RIGHT_EYE.start + i]),
+            outer: lm[lm194::RIGHT_EYE_OUTER],
+            inner: lm[lm194::RIGHT_EYE_INNER],
+            top: lm[lm194::RIGHT_EYE_TOP],
+            bot: lm[lm194::RIGHT_EYE_BOTTOM],
+            pupil: lm[lm194::RIGHT_PUPIL],
+        };
+        return Some([left, right]);
+    }
+    if face.landmarks.len() == lm106::COUNT {
+        let lm = &face.landmarks;
+        let left = EyeAnchors {
+            contour: LM106_LEFT_EYE_CONTOUR.map(|i| lm[i]),
+            outer: lm[lm106::LEFT_EYE_OUTER],
+            inner: lm[lm106::LEFT_EYE_INNER],
+            top: lm[lm106::LEFT_EYE_TOP],
+            bot: lm[lm106::LEFT_EYE_BOTTOM],
+            pupil: lm[lm106::LEFT_EYE_PUPIL],
+        };
+        let right = EyeAnchors {
+            contour: LM106_RIGHT_EYE_CONTOUR.map(|i| lm[i]),
+            outer: lm[lm106::RIGHT_EYE_OUTER],
+            inner: lm[lm106::RIGHT_EYE_INNER],
+            top: lm[lm106::RIGHT_EYE_TOP],
+            bot: lm[lm106::RIGHT_EYE_BOTTOM],
+            pupil: lm[lm106::RIGHT_EYE_PUPIL],
+        };
+        return Some([left, right]);
+    }
+    None
+}
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct EyeBox {
@@ -57,14 +117,14 @@ pub(crate) fn build_eye_highlight_bank(
         else {
             continue;
         };
-        if face.landmarks.len() != 106 {
+        let Some(eyes) = eye_anchors_for_face(face) else {
             continue;
-        }
-        for (side, contour) in [&LEFT_EYE_CONTOUR, &RIGHT_EYE_CONTOUR].into_iter().enumerate() {
+        };
+        for (side, anchors) in eyes.into_iter().enumerate() {
             if rects.len() == EYE_HIGHLIGHT_MAX_EYES {
                 break 'slots;
             }
-            let Some(eye) = eye_box(&face.landmarks, contour, width, height) else {
+            let Some(eye) = eye_box(&anchors.contour, width, height) else {
                 continue;
             };
             let gray = gray_roi(decoded, eye);
@@ -73,7 +133,7 @@ pub(crate) fn build_eye_highlight_bank(
                 &catchlight,
                 &gray,
                 eye,
-                &face.landmarks,
+                &anchors,
                 side,
                 slot,
                 analysis,
@@ -97,13 +157,12 @@ pub(crate) fn build_eye_highlight_bank(
     EyeHighlightBank::with_owners(rects, owners, masks).ok()
 }
 
-fn eye_box(landmarks: &[[f32; 2]], contour: &[usize; 8], width: usize, height: usize) -> Option<EyeBox> {
-    let points = contour.iter().map(|&i| landmarks[i]);
-    if !points.clone().all(|p| p[0].is_finite() && p[1].is_finite()) {
+fn eye_box(contour: &[[f32; 2]; 8], width: usize, height: usize) -> Option<EyeBox> {
+    if !contour.iter().all(|p| p[0].is_finite() && p[1].is_finite()) {
         return None;
     }
     let fold = |pick: fn(f32, f32) -> f32, init: f32, axis: usize| {
-        points.clone().map(|p| p[axis]).fold(init, pick)
+        contour.iter().map(|p| p[axis]).fold(init, pick)
     };
     let (x_min, x_max) = (fold(f32::min, f32::INFINITY, 0), fold(f32::max, f32::NEG_INFINITY, 0));
     let (y_min, y_max) = (fold(f32::min, f32::INFINITY, 1), fold(f32::max, f32::NEG_INFINITY, 1));
@@ -297,15 +356,13 @@ fn smoothstep01(x: f32) -> f32 {
 /// the pupil landmark when iris coverage is sparse).
 fn iris_disc_params(
     eye: EyeBox,
-    landmarks: &[[f32; 2]],
-    side: usize,
+    pupil_lm: [f32; 2],
     slot: usize,
     eye_len: f32,
     analysis: &PhotoAnalysis,
     width: usize,
     height: usize,
 ) -> (f32, f32, f32) {
-    let pupil_lm = landmarks[if side == 0 { 38 } else { 88 }];
     // Landmark coordinates index pixel centers; the ROI grid measures from the pixel edge.
     let fallback = (pupil_lm[0] + 0.5, pupil_lm[1] + 0.5, eye_len * 0.23);
     let Some(bank) = super::semantic_bank(analysis) else {
@@ -362,17 +419,17 @@ fn pack_eye_roi_rgba(
     catchlight: &[u8],
     gray: &[u8],
     eye: EyeBox,
-    landmarks: &[[f32; 2]],
+    anchors: &EyeAnchors,
     side: usize,
     slot: usize,
     analysis: &PhotoAnalysis,
     width: usize,
     height: usize,
 ) -> Vec<u8> {
-    let p_outer = landmarks[if side == 0 { 35 } else { 93 }];
-    let p_inner = landmarks[if side == 0 { 39 } else { 89 }];
-    let p_top = landmarks[if side == 0 { 40 } else { 94 }];
-    let p_bot = landmarks[if side == 0 { 33 } else { 87 }];
+    let p_outer = anchors.outer;
+    let p_inner = anchors.inner;
+    let p_top = anchors.top;
+    let p_bot = anchors.bot;
     let eye_center = [0.5 * (p_outer[0] + p_inner[0]), 0.5 * (p_outer[1] + p_inner[1])];
     let axis_x = if side == 0 {
         [p_inner[0] - p_outer[0], p_inner[1] - p_outer[1]]
@@ -393,7 +450,7 @@ fn pack_eye_roi_rgba(
     let c_eye = [eye_center[0] + uy[0] * shift + 0.5, eye_center[1] + uy[1] * shift + 0.5];
 
     let (pcx, pcy, iris_rad) =
-        iris_disc_params(eye, landmarks, side, slot, eye_len, analysis, width, height);
+        iris_disc_params(eye, anchors.pupil, slot, eye_len, analysis, width, height);
     let proxy_scale = analysis.proxy_width.max(1) as f32 / width as f32;
     let small = 1.0 - smoothstep01((eye_len * proxy_scale - 12.0) / 16.0);
     // Preserve bright reflections; only compensate for proxy expansion on darker irises.

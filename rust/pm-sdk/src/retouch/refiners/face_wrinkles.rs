@@ -1,10 +1,10 @@
 use super::{DeltaRefiner, RefineCtx};
 use crate::retouch::dsp::smoothstep;
-use crate::retouch::guards::anatomy::BOTH_BROW_LANDMARKS;
+use crate::retouch::guards::anatomy as lm_geom;
 use crate::retouch::guards::{
     apply_semantic_diff_gate, face_landmarks_in_roi, HeadFrame, HeadRollBelt,
 };
-use pm_ai::anatomy::lm106;
+use pm_ai::anatomy::{lm106, lm194};
 use pm_ai::body_parser::LocalToneSemantic;
 
 /// Suppress hair strand overlap (`SEM_HAIR = 5`) inside facial wrinkle zones so
@@ -54,11 +54,10 @@ fn build_head_side_mask(frame: &HeadFrame, edge: usize) -> Vec<f32> {
     side
 }
 
-/// Smooth curved anatomical protection shield for the nose bridge (`lm[72, 74]`),
-/// nose tip (`lm[86]`), columella/subnasale (`lm[80]`), bilateral nostril openings
-/// (`lm[78, 79]` / `lm[84, 85]`), and central philtrum (`lm[80]` -> `lm[71]`).
+/// Smooth curved anatomical protection shield for the nose bridge,
+/// nose tip, columella/subnasale, bilateral nostril openings, and central philtrum.
 ///
-/// Stays strictly inward of the outer alar wings (`lm[77]` / `lm[83]`) with a wide
+/// Stays strictly inward of the outer alar wings with a wide
 /// `>= 0.14 * inter_eye` cubic feather so the upper nasolabial crease origin directly
 /// outside the alar groove is preserved at `>= 0.85..1.0` without sharp vertical walls.
 struct NasolabialNoseShield {
@@ -133,16 +132,20 @@ impl NostrilShield {
 impl NasolabialNoseShield {
     fn from_landmarks(frame: &HeadFrame, lm: &[[f32; 2]], mouth_v: f32, edge: usize) -> Option<Self> {
         let ie = frame.inter_eye;
-        let u_rad = frame.proj_u(lm[lm106::NOSE_BRIDGE_TOP]);
-        let v_rad = frame.proj_v(lm[lm106::NOSE_BRIDGE_TOP]);
-        let u_lo = frame.proj_u(lm[lm106::NOSE_BRIDGE_LOWER]);
-        let v_lo = frame.proj_v(lm[lm106::NOSE_BRIDGE_LOWER]);
-        let u_tip = frame.proj_u(lm[lm106::NOSE_TIP]);
-        let v_tip = frame.proj_v(lm[lm106::NOSE_TIP]);
-        let u_sub = frame.proj_u(lm[lm106::NOSE_SUBNASALE]);
-        let v_sub = frame.proj_v(lm[lm106::NOSE_SUBNASALE]);
-        let u_wl = frame.proj_u(lm[lm106::NOSE_LEFT_WING]);
-        let u_wr = frame.proj_u(lm[lm106::NOSE_RIGHT_WING]);
+        let bridge_top = lm_geom::nose_bridge_top(lm);
+        let bridge_lo = lm_geom::nose_bridge_lower(lm);
+        let tip = lm_geom::nose_tip(lm);
+        let sub = lm_geom::nose_subnasale(lm);
+        let u_rad = frame.proj_u(bridge_top);
+        let v_rad = frame.proj_v(bridge_top);
+        let u_lo = frame.proj_u(bridge_lo);
+        let v_lo = frame.proj_v(bridge_lo);
+        let u_tip = frame.proj_u(tip);
+        let v_tip = frame.proj_v(tip);
+        let u_sub = frame.proj_u(sub);
+        let v_sub = frame.proj_v(sub);
+        let u_wl = frame.proj_u(lm_geom::nose_left_wing(lm));
+        let u_wr = frame.proj_u(lm_geom::nose_right_wing(lm));
 
         // Extreme-profile guard: on strict side profiles (collapsed inter-eye distance or
         // nose projected far off-axis), bypass the bilateral central nose cut so the visible
@@ -160,30 +163,31 @@ impl NasolabialNoseShield {
             return None;
         }
 
-        // InsightFace 2D-106 nostril inner sills sit directly adjacent to outer nostril sills
-        // (`79` for viewer-left, `85` for viewer-right).
+        let (nl_out, nl_in) = lm_geom::nose_left_nostril_pair(lm);
         let nl = NostrilShield::new(
-            frame.proj_u(lm[lm106::NOSE_LEFT_NOSTRIL]),
-            frame.proj_v(lm[lm106::NOSE_LEFT_NOSTRIL]),
-            frame.proj_u(lm[lm106::NOSE_LEFT_NOSTRIL + 1]),
-            frame.proj_v(lm[lm106::NOSE_LEFT_NOSTRIL + 1]),
+            frame.proj_u(nl_out),
+            frame.proj_v(nl_out),
+            frame.proj_u(nl_in),
+            frame.proj_v(nl_in),
             u_wl,
             ie,
             true,
         );
+        let (nr_out, nr_in) = lm_geom::nose_right_nostril_pair(lm);
         let nr = NostrilShield::new(
-            frame.proj_u(lm[lm106::NOSE_RIGHT_NOSTRIL]),
-            frame.proj_v(lm[lm106::NOSE_RIGHT_NOSTRIL]),
-            frame.proj_u(lm[lm106::NOSE_RIGHT_NOSTRIL + 1]),
-            frame.proj_v(lm[lm106::NOSE_RIGHT_NOSTRIL + 1]),
+            frame.proj_u(nr_out),
+            frame.proj_v(nr_out),
+            frame.proj_u(nr_in),
+            frame.proj_v(nr_in),
             u_wr,
             ie,
             false,
         );
-        let u_ml = frame.proj_u(lm[lm106::MOUTH_LEFT_CORNER]);
-        let u_mr = frame.proj_u(lm[lm106::MOUTH_RIGHT_CORNER]);
-        let u_ul = frame.proj_u(lm[lm106::MOUTH_UPPER_CENTER]);
-        let v_ul = frame.proj_v(lm[lm106::MOUTH_UPPER_CENTER]);
+        let u_ml = frame.proj_u(lm_geom::mouth_left_corner(lm));
+        let u_mr = frame.proj_u(lm_geom::mouth_right_corner(lm));
+        let mouth_ul = lm_geom::mouth_upper_center(lm);
+        let u_ul = frame.proj_u(mouth_ul);
+        let v_ul = frame.proj_v(mouth_ul);
 
         Some(Self {
             ie,
@@ -287,12 +291,11 @@ impl DeltaRefiner for NasolabialZoneRefiner {
     fn refine(&self, ctx: &RefineCtx<'_>, delta_512: &mut [f32]) -> Option<Vec<f32>> {
         let lm = face_landmarks_in_roi(ctx.context, ctx.roi, ctx.rect, ctx.edge)?;
         let eye_mid = HeadFrame::eye_mid(&lm);
-        let frame = HeadFrame::from_landmarks(&lm, eye_mid, lm[lm106::NOSE_SUBNASALE])?;
+        let frame = HeadFrame::from_landmarks(&lm, eye_mid, lm_geom::nose_subnasale(&lm))?;
         let ie = frame.inter_eye;
-        let mouth_v = frame.proj_v([
-            (lm[lm106::MOUTH_LEFT_CORNER][0] + lm[lm106::MOUTH_RIGHT_CORNER][0]) * 0.5,
-            (lm[lm106::MOUTH_LEFT_CORNER][1] + lm[lm106::MOUTH_RIGHT_CORNER][1]) * 0.5,
-        ]);
+        let ml = lm_geom::mouth_left_corner(&lm);
+        let mr = lm_geom::mouth_right_corner(&lm);
+        let mouth_v = frame.proj_v([(ml[0] + mr[0]) * 0.5, (ml[1] + mr[1]) * 0.5]);
         HeadRollBelt::KeepBox {
             u_full: ie * 0.96,
             u_zero: ie * 1.28,
@@ -339,9 +342,10 @@ impl DeltaRefiner for BeardBelowNoseRefiner {
     fn refine(&self, ctx: &RefineCtx<'_>, delta_512: &mut [f32]) -> Option<Vec<f32>> {
         let lm = face_landmarks_in_roi(ctx.context, ctx.roi, ctx.rect, ctx.edge)?;
         let eye_mid = HeadFrame::eye_mid(&lm);
-        let frame = HeadFrame::from_landmarks(&lm, eye_mid, lm[80])?;
+        let sub = lm_geom::nose_subnasale(&lm);
+        let frame = HeadFrame::from_landmarks(&lm, eye_mid, sub)?;
         let ie = frame.inter_eye;
-        let nose_v = 0.5 * (frame.proj_v(lm[80]) + frame.proj_v(lm[86]));
+        let nose_v = 0.5 * (frame.proj_v(sub) + frame.proj_v(lm_geom::nose_tip(&lm)));
         HeadRollBelt::KeepBelow {
             v_zero: nose_v - ie * 0.12,
             v_full: nose_v + ie * 0.04,
@@ -372,8 +376,10 @@ impl DeltaRefiner for BeardBelowNoseRefiner {
         }
         let skin_lum = if skin_cnt >= 16 { skin_sum / skin_cnt as f32 } else { 0.55 };
         let mut raw = vec![0.0f32; edge * edge];
-        let chin_v = frame.proj_v(lm[0]);
-        let mouth_v = 0.5 * (frame.proj_v(lm[52]) + frame.proj_v(lm[61]));
+        let chin_v = frame.proj_v(lm_geom::chin_tip(&lm));
+        let mouth_v = 0.5
+            * (frame.proj_v(lm_geom::mouth_left_corner(&lm))
+                + frame.proj_v(lm_geom::mouth_right_corner(&lm)));
         for y in 0..edge {
             let py = y as f32 + 0.5;
             let row = y * edge;
@@ -442,7 +448,7 @@ impl DeltaRefiner for EyelidTapeSideRefiner {
     fn refine(&self, ctx: &RefineCtx<'_>, _delta_512: &mut [f32]) -> Option<Vec<f32>> {
         let lm = face_landmarks_in_roi(ctx.context, ctx.roi, ctx.rect, ctx.edge)?;
         let eye_mid = HeadFrame::eye_mid(&lm);
-        let frame = HeadFrame::from_landmarks(&lm, eye_mid, lm[80])?;
+        let frame = HeadFrame::from_landmarks(&lm, eye_mid, lm_geom::nose_subnasale(&lm))?;
         Some(build_head_side_mask(&frame, ctx.edge))
     }
 }
@@ -455,7 +461,7 @@ impl DeltaRefiner for PeriorbitalZoneRefiner {
     fn refine(&self, ctx: &RefineCtx<'_>, delta_512: &mut [f32]) -> Option<Vec<f32>> {
         let lm = face_landmarks_in_roi(ctx.context, ctx.roi, ctx.rect, ctx.edge)?;
         let eye_mid = HeadFrame::eye_mid(&lm);
-        let frame = HeadFrame::from_landmarks(&lm, eye_mid, lm[80])?;
+        let frame = HeadFrame::from_landmarks(&lm, eye_mid, lm_geom::nose_subnasale(&lm))?;
         let ie = frame.inter_eye;
         HeadRollBelt::KeepBox {
             u_full: ie * 1.25,
@@ -479,11 +485,8 @@ impl DeltaRefiner for ForeheadBeltRefiner {
     fn refine(&self, ctx: &RefineCtx<'_>, delta_512: &mut [f32]) -> Option<Vec<f32>> {
         let lm = face_landmarks_in_roi(ctx.context, ctx.roi, ctx.rect, ctx.edge)?;
         let eye_mid = HeadFrame::eye_mid(&lm);
-        let frame = HeadFrame::from_landmarks(&lm, eye_mid, lm[80])?;
-        let brow_low = BOTH_BROW_LANDMARKS
-            .iter()
-            .map(|&i| frame.proj_v(lm[i]))
-            .fold(f32::NEG_INFINITY, f32::max);
+        let frame = HeadFrame::from_landmarks(&lm, eye_mid, lm_geom::nose_subnasale(&lm))?;
+        let brow_low = lm_geom::max_brow_v(&lm, &frame);
         if brow_low.is_finite() {
             let band = (-brow_low).max(frame.inter_eye * 0.14).max(10.0);
             HeadRollBelt::KeepAbove {
@@ -504,8 +507,10 @@ pub(super) struct GlabellaBeltRefiner;
 impl DeltaRefiner for GlabellaBeltRefiner {
     fn refine(&self, ctx: &RefineCtx<'_>, delta_512: &mut [f32]) -> Option<Vec<f32>> {
         let lm = face_landmarks_in_roi(ctx.context, ctx.roi, ctx.rect, ctx.edge)?;
-        let glabella = [(lm[39][0] + lm[89][0]) * 0.5, (lm[39][1] + lm[89][1]) * 0.5];
-        let frame = HeadFrame::from_landmarks(&lm, glabella, lm[80])?;
+        let li = lm_geom::left_eye_inner(&lm);
+        let ri = lm_geom::right_eye_inner(&lm);
+        let glabella = [(li[0] + ri[0]) * 0.5, (li[1] + ri[1]) * 0.5];
+        let frame = HeadFrame::from_landmarks(&lm, glabella, lm_geom::nose_subnasale(&lm))?;
         let ie = frame.inter_eye;
         HeadRollBelt::KeepBox {
             u_full: ie * 0.48,
@@ -528,10 +533,11 @@ impl DeltaRefiner for MarionetteZoneRefiner {
     fn refine(&self, ctx: &RefineCtx<'_>, delta_512: &mut [f32]) -> Option<Vec<f32>> {
         let lm = face_landmarks_in_roi(ctx.context, ctx.roi, ctx.rect, ctx.edge)?;
         let eye_mid = HeadFrame::eye_mid(&lm);
-        let frame = HeadFrame::from_landmarks(&lm, eye_mid, lm[80])?;
+        let sub = lm_geom::nose_subnasale(&lm);
+        let frame = HeadFrame::from_landmarks(&lm, eye_mid, sub)?;
         let ie = frame.inter_eye;
-        let nose_v = 0.5 * (frame.proj_v(lm[80]) + frame.proj_v(lm[86]));
-        let chin_v = frame.proj_v(lm[0]);
+        let nose_v = 0.5 * (frame.proj_v(sub) + frame.proj_v(lm_geom::nose_tip(&lm)));
+        let chin_v = frame.proj_v(lm_geom::chin_tip(&lm));
         HeadRollBelt::KeepBox {
             u_full: ie * 0.96,
             u_zero: ie * 1.28,
@@ -553,9 +559,9 @@ impl DeltaRefiner for NoseBridgeZoneRefiner {
     fn refine(&self, ctx: &RefineCtx<'_>, delta_512: &mut [f32]) -> Option<Vec<f32>> {
         let lm = face_landmarks_in_roi(ctx.context, ctx.roi, ctx.rect, ctx.edge)?;
         let eye_mid = HeadFrame::eye_mid(&lm);
-        let frame = HeadFrame::from_landmarks(&lm, eye_mid, lm[80])?;
+        let frame = HeadFrame::from_landmarks(&lm, eye_mid, lm_geom::nose_subnasale(&lm))?;
         let ie = frame.inter_eye;
-        let nose_v = frame.proj_v(lm[86]);
+        let nose_v = frame.proj_v(lm_geom::nose_tip(&lm));
         HeadRollBelt::KeepBox {
             u_full: ie * 0.40,
             u_zero: ie * 0.66,
@@ -578,12 +584,11 @@ impl DeltaRefiner for CheekZoneRefiner {
     fn refine(&self, ctx: &RefineCtx<'_>, delta_512: &mut [f32]) -> Option<Vec<f32>> {
         let lm = face_landmarks_in_roi(ctx.context, ctx.roi, ctx.rect, ctx.edge)?;
         let eye_mid = HeadFrame::eye_mid(&lm);
-        let frame = HeadFrame::from_landmarks(&lm, eye_mid, lm[80])?;
+        let frame = HeadFrame::from_landmarks(&lm, eye_mid, lm_geom::nose_subnasale(&lm))?;
         let ie = frame.inter_eye;
-        let mouth_v = frame.proj_v([
-            (lm[52][0] + lm[61][0]) * 0.5,
-            (lm[52][1] + lm[61][1]) * 0.5,
-        ]);
+        let ml = lm_geom::mouth_left_corner(&lm);
+        let mr = lm_geom::mouth_right_corner(&lm);
+        let mouth_v = frame.proj_v([(ml[0] + mr[0]) * 0.5, (ml[1] + mr[1]) * 0.5]);
         let edge = ctx.edge;
         for y in 0..edge {
             let py = y as f32 + 0.5;
@@ -617,10 +622,11 @@ impl DeltaRefiner for PerioralZoneRefiner {
     fn refine(&self, ctx: &RefineCtx<'_>, delta_512: &mut [f32]) -> Option<Vec<f32>> {
         let lm = face_landmarks_in_roi(ctx.context, ctx.roi, ctx.rect, ctx.edge)?;
         let eye_mid = HeadFrame::eye_mid(&lm);
-        let frame = HeadFrame::from_landmarks(&lm, eye_mid, lm[80])?;
+        let sub = lm_geom::nose_subnasale(&lm);
+        let frame = HeadFrame::from_landmarks(&lm, eye_mid, sub)?;
         let ie = frame.inter_eye;
-        let nose_v = frame.proj_v(lm[80]);
-        let chin_v = frame.proj_v(lm[0]);
+        let nose_v = frame.proj_v(sub);
+        let chin_v = frame.proj_v(lm_geom::chin_tip(&lm));
         HeadRollBelt::KeepBox {
             u_full: ie * 0.68,
             u_zero: ie * 0.98,
@@ -641,8 +647,15 @@ fn mouth_source_max_side(context: &crate::retouch::features::Context, slot: usiz
     let face_id = context.slot_faces[slot];
     let fid = usize::try_from(face_id).ok()?;
     let face = context.analysis.context.faces.get(fid)?;
-    if face.landmarks.len() == lm106::COUNT {
-        let pts = &face.landmarks[lm106::MOUTH];
+    let mouth_pts: Option<&[[f32; 2]]> = face
+        .landmarks_194
+        .as_deref()
+        .filter(|pts| pts.len() >= lm194::BASE_142)
+        .map(|pts| &pts[lm194::MOUTH_OUTER])
+        .or_else(|| {
+            (face.landmarks.len() == lm106::COUNT).then_some(&face.landmarks[lm106::MOUTH])
+        });
+    if let Some(pts) = mouth_pts {
         if pts.iter().all(|p| p[0].is_finite() && p[1].is_finite()) {
             let (mut x0, mut y0) = (f64::INFINITY, f64::INFINITY);
             let (mut x1, mut y1) = (f64::NEG_INFINITY, f64::NEG_INFINITY);

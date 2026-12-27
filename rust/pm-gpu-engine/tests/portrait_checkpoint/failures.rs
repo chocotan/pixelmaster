@@ -38,24 +38,24 @@ fn private_spool_rejects_partial_unordered_alias_and_mutated_bytes() -> Result<(
     #[cfg(unix)]
     {
         let alias = dir.join("alias.rgba8");
-        fs::hard_link(spool.path(), &alias)?;
-        assert!(tight(&mut spool, pixel(0, 0)).is_err());
-        fs::remove_file(alias)?;
+        assert!(fs::hard_link(spool.path(), &alias).is_err());
+        assert_eq!(tight(&mut spool, pixel(0, 0))?, [1, 2, 3, 0]);
     }
     fs::write(spool.path(), [0u8; 3])?;
     assert!(tight(&mut spool, pixel(0, 0)).is_err());
     drop(spool);
-    assert!(!path.exists());
+    assert_eq!(fs::read(&path)?, [0u8; 3]);
+    fs::remove_file(&path)?;
     #[cfg(unix)]
     {
         let spool = ByteSpool::create(&path, e.descriptor(false), 1, None)?;
         let moved = dir.join("moved-private.rgba8");
-        fs::rename(&path, &moved)?;
+        assert!(fs::rename(&path, &moved).is_err());
         fs::write(&path, b"foreign accepted data")?;
         drop(spool);
         assert_eq!(fs::read(&path)?, b"foreign accepted data");
         fs::remove_file(path)?;
-        fs::remove_file(moved)?;
+        assert!(!moved.exists());
     }
     fs::remove_dir(dir)?;
     Ok(())
@@ -120,7 +120,7 @@ fn retained_checkpoint_cumulative_disk_quota() -> Result<()> {
         ledger.state().disk
     );
     assert_eq!(ledger.state().live_disk, 6 * image_bytes);
-    assert_eq!(fs::read_dir(&first_dir)?.count(), if cfg!(target_os="linux") {0} else {4});
+    assert_eq!(fs::read_dir(&first_dir)?.count(), if cfg!(windows) {4} else {0});
     // Failed replacement jobs share the accepted result's actual caller ledger.
     ledger.state.lock().unwrap().disk = 12 * image_bytes;
     for mode in 0..3 {
@@ -424,7 +424,7 @@ fn real_gpu_errors_budgets_cancellation_and_old_checkpoint_are_transactional() -
         .is_err());
     assert_eq!(fs::read(&collision)?, b"old accepted checkpoint");
     fs::remove_file(collision)?;
-    // Actual write-time I/O error after a valid private file has been opened.
+    // Occupy the guard after the private backing has been opened.
     let (mut s, mut m) = make();
     let mut input =
         PreparedCanvas::new(&mut s, MaskCanvasSourceReader::new(&mut m, &e)?, e.clone())?;
@@ -433,23 +433,14 @@ fn real_gpu_errors_budgets_cancellation_and_old_checkpoint_are_transactional() -
     let failed = plan.run(&ctx, &mut pool, &mut input, &dir, ledger.clone(), |_| {
         guard_calls += 1;
         let p = dir.join("original-stage-00.rgba8");
-        #[cfg(target_os="linux")]
         if guard_calls == 3 {
             assert!(fs::rename(&p, dir.join("removed-open-file")).is_err());
             fs::write(&p, b"foreign write-time collision")?;
             injected = true;
         }
-        #[cfg(not(target_os="linux"))]
-        if !injected && p.exists() {
-            let saved = dir.join("removed-open-file");
-            fs::rename(&p, &saved)?;
-            fs::remove_file(saved)?;
-            injected = true;
-        }
         Ok(())
     });
     assert!(failed.is_err() && injected);
-    #[cfg(target_os="linux")]
     {
         let foreign=dir.join("original-stage-00.rgba8");
         assert_eq!(fs::read(&foreign)?, b"foreign write-time collision");
@@ -483,7 +474,6 @@ fn real_gpu_errors_budgets_cancellation_and_old_checkpoint_are_transactional() -
         })
         .is_err());
     assert!(!published);
-    #[cfg(target_os="linux")]
     { assert_eq!(fs::read(&tampered_path)?, b"changed"); fs::remove_file(&tampered_path)?; }
     let lost = GpuContext::new()?;
     lost.device.destroy();

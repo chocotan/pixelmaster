@@ -62,13 +62,14 @@ impl From<&DecodedImage> for GpuSourceInfo {
 pub(crate) struct LocalToneRecord {
     pub mask: u8,
     pub semantic: u8,
-    pub values: [f32; 12],
+    pub values: [f32; crate::LOCAL_ADJUSTMENT_VALUES],
 }
 
 /// Equivalent to Halide's dense records followed by a non-overriding legacy record.
 /// Mask uploads and field generation are owned by the renderer; hash these records
 /// with the mask revisions, not only the four pointwise uniforms.
 pub(crate) fn local_records(params: &AdjustParams) -> Result<Vec<LocalToneRecord>> {
+    const N: usize = crate::LOCAL_ADJUSTMENT_VALUES;
     let values = [
         params.lt_exposure,
         params.lt_contrast,
@@ -82,6 +83,8 @@ pub(crate) fn local_records(params: &AdjustParams) -> Result<Vec<LocalToneRecord
         params.lt_dehaze,
         params.lt_vibrance,
         params.lt_saturation,
+        0.0,
+        0.0,
     ];
     ensure!(
         params
@@ -94,7 +97,7 @@ pub(crate) fn local_records(params: &AdjustParams) -> Result<Vec<LocalToneRecord
         "wgpu local controls must be finite"
     );
     let mut records = Vec::new();
-    for (slot, values) in params.lt_adjustment_bank.chunks_exact(12).enumerate() {
+    for (slot, values) in params.lt_adjustment_bank.chunks_exact(N).enumerate() {
         if values.iter().any(|v| v.abs() > f32::EPSILON)
             || params.lt_hsl_bank[slot * 24..(slot + 1) * 24]
                 .iter()
@@ -115,7 +118,7 @@ pub(crate) fn local_records(params: &AdjustParams) -> Result<Vec<LocalToneRecord
     if (1..=6).contains(&mask) && (0..17).contains(&semantic) {
         if let Some(slot) = pm_render_contract::local_adjustment_record(mask as u8, semantic as u8)
         {
-            if params.lt_adjustment_bank[slot * 12..slot * 12 + 12]
+            if params.lt_adjustment_bank[slot * N..slot * N + N]
                 .iter()
                 .all(|v| v.abs() <= f32::EPSILON)
                 && values.iter().any(|v| v.abs() > f32::EPSILON)
@@ -130,7 +133,8 @@ pub(crate) fn local_records(params: &AdjustParams) -> Result<Vec<LocalToneRecord
     }
     ensure!(
         records.len() <= pm_render_contract::LOCAL_ADJUSTMENT_RECORDS,
-        "wgpu supports at most 110 local adjustment records"
+        "wgpu supports at most {} local adjustment records",
+        pm_render_contract::LOCAL_ADJUSTMENT_RECORDS
     );
     Ok(records)
 }

@@ -213,21 +213,22 @@ impl SharedAnalysisModels {
         let result = analyzer.run_plan(input, scope, base);
         let analysis_ms = started.elapsed().as_secs_f64() * 1000.0;
         let started = std::time::Instant::now();
-        // Keep warmed analysis sessions resident inside `ModelManager` so subsequent photos and
-        // re-analyses avoid repeating ORT session creation and CUDA Run-0 cuDNN search; VRAM
-        // pressure still evicts idle analysis sessions automatically via `GlobalGpuBudgetCoordinator`'s
-        // `analysis_model_pool` reclaim hook. `PM_UNLOAD_ANALYSIS_AFTER_RUN=1` restores immediate unload.
-        let constrained_export = self.priority == GpuPriority::ExportActive && {
+        // Base already contains the expensive masks and poses; Full reuses those results.
+        let constrained_export = (self.priority == GpuPriority::ExportActive && {
             let (tier, _) = gpu.resolved_tier();
-            tier.conservative_mode || tier.global_session_cap <= 8
-        };
+            tier.conservative_mode || tier.total_vram_bytes < 11 << 30
+        }) || (gpu.export_active() && gpu.export_vram_plan().proactive_evict);
         let unloaded = if std::env::var("PM_UNLOAD_ANALYSIS_AFTER_RUN").as_deref() == Ok("1")
             || constrained_export
         {
             unload_idle_analysis_models_all().max(unload_idle_analysis_models(&gpu))
         } else {
-            // The directory may have changed while the last lease was running.
-            retire_idle_analysis_models_all().max(retire_idle_analysis_models(&gpu))
+            let heavy = self.manager.unload_idle_matching(&gpu, |s| {
+                !s.is_cpu() && matches!(s.kind, AnalysisModelKind::BodyParser
+                    | AnalysisModelKind::PersonDetector | AnalysisModelKind::Pose
+                    | AnalysisModelKind::FaceParser)
+            });
+            heavy + retire_idle_analysis_models_all().max(retire_idle_analysis_models(&gpu))
         };
         let unload_ms = started.elapsed().as_secs_f64() * 1000.0;
         trace::event("analysis_finish", || json!({"analysis_ms":analysis_ms, "unload_ms":unload_ms,
@@ -254,10 +255,13 @@ impl SharedAnalysisModels {
 // Enforced per-session CUDA arena ceilings, not calibration samples. The arena can
 // retain scratch after Run, so its entire limit stays charged until slot eviction.
 fn cuda_arena_limit(kind: AnalysisModelKind) -> usize {
+    use AnalysisModelKind::*;
     let mib = match kind {
-        AnalysisModelKind::FaceParser => 1536,
-        AnalysisModelKind::BodyParser => 2048,
-        _ => 512,
+        BodyParser => 2048,
+        // Keep both landmark heads and pose resident through the second body pass.
+        Landmark142 | LandmarkExt52 | BodyCondition => 128,
+        Pose | PersonDetector | Scrfd | FaceSmoothFlow => 256,
+        FaceParser | BodyShaping | BodyShapingLocal => 512,
     };
     mib * 1024 * 1024
 }
@@ -315,7 +319,7 @@ fn workspace_shape_bound(kind: AnalysisModelKind) -> &'static str {
     use AnalysisModelKind::*;
     match kind {
         Scrfd => "analysis-v1:1x3x[32:32:640]x[32:32:640]",
-        Landmark | Landmark142 => "analysis-v1:1x3x192x192",
+        Landmark142 => "analysis-v1:1x3x192x192",
         LandmarkExt52 => "analysis-v1:1x3x128x128",
         PersonDetector => "analysis-v1:1x3x640x640",
         // ONNX profile tracks the inference microbatch, never the logical owner count.
@@ -326,9 +330,7 @@ fn workspace_shape_bound(kind: AnalysisModelKind) -> &'static str {
         BodyParser => "analysis-v1:1x3x1024x768",
         BodyShapingLocal => "analysis-v1:1x3x512x384",
         FaceParser => "analysis-v1:1x3x512x512",
-        FaceFlow => "analysis-v1:1x3x256x256",
         FaceSmoothFlow => "analysis-v2:1x4x512x512",
-        BodySlimFlow => "analysis-v1:1x18x256x256",
         BodyCondition => "analysis-v1:1x3x96x96",
         BodyShaping => "analysis-v1:1x3x256x256+1x14x256x256+1i64",
     }
@@ -341,12 +343,10 @@ fn estimated_transfer_bytes(kind: AnalysisModelKind) -> u64 {
     match kind {
         Scrfd | PersonDetector => 6 * MIB,
         Pose => 4 * MIB,
-        Landmark | Landmark142 | LandmarkExt52 | BodyCondition => MIB,
+        Landmark142 | LandmarkExt52 | BodyCondition => MIB,
         BodyParser => 48 * MIB,
         FaceParser => 24 * MIB,
-        FaceFlow => 2 * MIB,
         FaceSmoothFlow => 8 * MIB,
-        BodySlimFlow => 6 * MIB,
         BodyShaping => 6 * MIB,
         BodyShapingLocal => 16 * MIB,
     }
@@ -455,11 +455,8 @@ impl AnalysisModelProvider for SharedAnalysisModels {
                         .0
                         .session_resident_cap_bytes
                         .saturating_sub(128 << 20) as usize;
-                    if max_arena >= (512 << 20) {
-                        base.min(max_arena)
-                    } else {
-                        base
-                    }
+                    let limit = base.min(max_arena.max(1));
+                    pm_ai::session::cuda_memory_limit_bytes().map_or(limit, |cap| limit.min(cap))
                 });
                 // Keep a separate allowance for driver/library allocations outside the ORT arena.
                 let resident_bytes = arena.map_or(host_estimate, |limit| limit as u64 + (128 << 20));
@@ -476,6 +473,7 @@ impl AnalysisModelProvider for SharedAnalysisModels {
                     1,
                     &[
                         &key.session_options_hash,
+                        &(arena.unwrap_or_default() as u64).to_le_bytes(),
                         manifest_id.as_bytes(),
                         model_name.as_bytes(),
                         revision.as_bytes(),
@@ -649,6 +647,14 @@ impl AnalysisModelProvider for SharedAnalysisModels {
                                 "evicted_stale_slots": evicted,
                             }));
                             continue;
+                        }
+                        if matches!(decision, GpuAdmissionDecision::DegradeToCpu { .. })
+                            && next_target.is_some()
+                        {
+                            // Budget-planned degradation to CPU ORT executes the exact same
+                            // FP32 ONNX graph deterministically; do not poison exact export
+                            // with a transient fallback failure when physical VRAM is constrained.
+                            deterministic_ep_fallback = true;
                         }
                         if let Some(next) = &next_target {
                             eprintln!(

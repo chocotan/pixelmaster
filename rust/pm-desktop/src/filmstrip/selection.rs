@@ -28,7 +28,7 @@ impl Filmstrip {
     }
 
     pub fn select_all_visible(&mut self, doc: &super::Document) -> usize {
-        self.view.refresh(doc);
+        self.view.refresh(doc, &self.culling);
         let mut next = self.view.visible.clone();
         next.sort_unstable();
         next.dedup();
@@ -62,7 +62,7 @@ impl Filmstrip {
     }
 
     pub fn edit_target(&mut self, doc: &super::Document, active: usize) -> Option<usize> {
-        self.view.refresh(doc);
+        self.view.refresh(doc, &self.culling);
         let order = &self.view.visible;
         if self.view.position(active).is_some() {
             return Some(active);
@@ -75,7 +75,7 @@ impl Filmstrip {
     }
 
     pub fn adjacent(&mut self, doc: &super::Document, active: usize, next: bool) -> Option<usize> {
-        self.view.refresh(doc);
+        self.view.refresh(doc, &self.culling);
         let order = &self.view.visible;
         match self.view.position(active) {
             Some(pos) if next => order.get(pos + 1),
@@ -92,7 +92,7 @@ impl Filmstrip {
         active: usize,
         down: bool,
     ) -> Option<usize> {
-        self.view.refresh(doc);
+        self.view.refresh(doc, &self.culling);
         let order = &self.view.visible;
         let step = self.gallery_cols.max(1);
         match self.view.position(active) {

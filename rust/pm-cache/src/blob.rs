@@ -495,18 +495,33 @@ pub fn sweep_orphan_temps(root: &Path, ignore_live_pids: bool) -> Result<usize> 
         };
         for entry in entries.flatten() {
             let path = entry.path();
-            if path.is_dir() {
+            let Ok(kind) = entry.file_type() else { continue };
+            if kind.is_dir() {
                 stack.push(path);
+                continue;
+            }
+            if !kind.is_file() {
                 continue;
             }
             let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
                 continue;
             };
             if let Some(pid) = parse_temp_pid(name) {
-                if ignore_live_pids || !process_alive(pid) {
-                    if fs::remove_file(&path).is_ok() {
-                        removed += 1;
+                if !ignore_live_pids {
+                    if !owner_is_dead(pid) {
+                        continue;
                     }
+                    // A header fragment cannot be published. Give other orphans a grace period.
+                    let Ok(meta) = entry.metadata() else { continue };
+                    if meta.len() >= FIXED_HEADER_BYTES as u64
+                        && !meta.modified().ok().and_then(|t| t.elapsed().ok())
+                            .is_some_and(|age| age >= std::time::Duration::from_secs(300))
+                    {
+                        continue;
+                    }
+                }
+                if fs::remove_file(&path).is_ok() {
+                    removed += 1;
                 }
             }
         }
@@ -517,21 +532,45 @@ pub fn sweep_orphan_temps(root: &Path, ignore_live_pids: bool) -> Result<usize> 
 fn parse_temp_pid(name: &str) -> Option<u32> {
     let idx = name.rfind(".tmp.")?;
     let suffix = &name[idx + 5..];
-    let pid_part = suffix.split('.').next()?;
-    pid_part.parse::<u32>().ok()
+    let (pid, sequence) = suffix.split_once('.')?;
+    sequence.parse::<u64>().ok()?;
+    pid.parse::<u32>().ok().filter(|pid| *pid != 0)
 }
 
-fn process_alive(pid: u32) -> bool {
+fn owner_is_dead(pid: u32) -> bool {
     if pid == std::process::id() {
-        return true;
+        return false;
     }
-    #[cfg(target_os = "linux")]
+    #[cfg(unix)]
     {
-        Path::new(&format!("/proc/{pid}")).exists()
+        let Ok(pid) = libc::pid_t::try_from(pid) else { return false };
+        // Signal zero probes existence only. EPERM and other unknowns are not death.
+        unsafe { libc::kill(pid, 0) == -1 && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH) }
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(windows)]
     {
-        let _ = pid;
-        false
+        use std::ffi::c_void;
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn OpenProcess(access: u32, inherit: i32, id: u32) -> *mut c_void;
+            fn GetExitCodeProcess(process: *mut c_void, code: *mut u32) -> i32;
+            fn CloseHandle(handle: *mut c_void) -> i32;
+        }
+        const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
+        const ERROR_INVALID_PARAMETER: i32 = 87;
+        const STILL_ACTIVE: u32 = 259;
+        // SAFETY: this handle is owned here and closed once after querying the exit code.
+        unsafe {
+            let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+            if handle.is_null() {
+                return std::io::Error::last_os_error().raw_os_error() == Some(ERROR_INVALID_PARAMETER);
+            }
+            let mut code = 0;
+            let queried = GetExitCodeProcess(handle, &mut code) != 0;
+            CloseHandle(handle);
+            queried && code != STILL_ACTIVE
+        }
     }
+    #[cfg(not(any(unix, windows)))]
+    false
 }

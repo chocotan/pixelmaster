@@ -24,30 +24,38 @@ impl Masks {
         photo: &PhotoEntry,
         active: &[usize],
         doc: &CustomMaskDocument,
+        below_adjustments: bool,
         edit: &mut Option<Edit>,
     ) {
         let mut records: Vec<_> = semantics(photo).collect();
         if self.scope != Scope::Custom {
             records.extend(active.iter().copied().map(custom_record));
         }
-        if records.is_empty() && active.is_empty() {
+        if !below_adjustments && records.is_empty() && active.is_empty() {
             return;
         }
         ui.add_space(10.);
-        line(ui);
-        ui.add_space(6.);
+        if !below_adjustments {
+            line(ui);
+            ui.add_space(6.);
+        }
         let palette = Palette::get(ui.ctx());
         let header = row(ui, 26.);
-        let title = if self.scope == Scope::Custom && !records.is_empty() {
+        let total_count = if self.scope == Scope::Custom {
+            records.len()
+        } else {
+            records.len().max(active.len())
+        };
+        let title = if self.scope == Scope::Custom {
             if is_en() {
                 format!("AI Masks ({})", records.len())
             } else {
                 format!("已添加 AI 蒙版 ({})", records.len())
             }
         } else if is_en() {
-            format!("Active Masks ({})", records.len().max(active.len()))
+            format!("Active Masks ({total_count})")
         } else {
-            format!("已添加蒙版 ({})", records.len().max(active.len()))
+            format!("已添加蒙版 ({total_count})")
         };
         label(ui, header, &title, 11., palette.secondary);
         if button(
@@ -61,11 +69,36 @@ impl Masks {
         {
             self.toggle_layers(photo);
         }
+        ui.add_space(6.);
         if records.is_empty() {
+            // Keep a constant 28px slot matching one chip row so transitioning 0 <-> 1 active
+            // mask produces 0.0 px total scroll height delta even at the bottom of the panel.
+            let empty_row = row(ui, 28.);
+            let msg = if self.scope == Scope::Custom {
+                if is_en() {
+                    "No AI masks added yet"
+                } else {
+                    "暂无已添加的 AI 蒙版"
+                }
+            } else if is_en() {
+                "Adjusted masks appear here"
+            } else {
+                "调整上方参数后将自动记录到此处"
+            };
+            label(ui, empty_row, msg, 10.5, caption(palette));
             return;
         }
-        ui.add_space(6.);
-        if let Some(record) = self.chips(ui, photo, records, doc, true) {
+        let removed = if records.len() > 6 {
+            egui::ScrollArea::vertical()
+                .id_salt("active-mask-chips")
+                .max_height(88.)
+                .auto_shrink([false, true])
+                .show(ui, |ui| self.chips(ui, photo, records, doc, true))
+                .inner
+        } else {
+            self.chips(ui, photo, records, doc, true)
+        };
+        if let Some(record) = removed {
             *edit = Some(Edit::Remove(record));
         }
     }
@@ -359,7 +392,36 @@ impl Masks {
         free: bool,
         edit: &mut Option<Edit>,
     ) {
-        let kind = if layer.invert { "自定义·反" } else { "自定义" };
+        let has_smart = layer.components.iter().any(|c| {
+            matches!(
+                c.geometry,
+                super::Geometry::Raster {
+                    semantic_origin: Some(super::RasterMaskOrigin::SmartObject),
+                    ..
+                }
+            )
+        });
+        let has_ai_raster = layer.components.iter().any(|c| {
+            matches!(
+                c.geometry,
+                super::Geometry::Raster {
+                    semantic_origin: Some(
+                        super::RasterMaskOrigin::Subject
+                            | super::RasterMaskOrigin::Background
+                            | super::RasterMaskOrigin::Sky
+                    ),
+                    ..
+                }
+            )
+        });
+        let kind = match (has_smart, has_ai_raster, layer.invert) {
+            (true, _, true) => "选区·反",
+            (true, _, false) => "AI 选区",
+            (_, true, true) => "AI·反",
+            (_, true, false) => "AI 主体",
+            (_, _, true) => "自定义·反",
+            (_, _, false) => "自定义",
+        };
         let content = self.layer_title(
             ui,
             custom_record(i),

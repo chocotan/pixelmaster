@@ -23,7 +23,10 @@ pub(crate) struct BodyProtectMasks {
     sh: f32,
     w: usize,
     h: usize,
-    bg_protect: bool,
+    has_face: bool,
+    has_hand: bool,
+    has_arm_hand: bool,
+    has_fg: bool,
     /// `1.0` over face/jawline cores, `0.0` outside.
     face: Vec<f32>,
     /// `1.0` over detected hands (local classes 5 & 6), `0.0` outside.
@@ -163,8 +166,13 @@ impl BodyProtectMasks {
         }
 
         let unit_s = (w.min(h) as f32 / 384.0).max(0.5);
+        let has_face = face_bin.iter().any(|&v| v);
 
-        let face = soften_binary(&face_bin, w, h, (3.0 * unit_s).round() as usize, 3.5 * unit_s);
+        let face = if has_face {
+            soften_binary(&face_bin, w, h, (3.0 * unit_s).round() as usize, 3.5 * unit_s)
+        } else {
+            vec![0.0; len]
+        };
         let hand = if any_hand {
             soften_binary(&hand_bin, w, h, (3.0 * unit_s).round() as usize, 4.0 * unit_s)
         } else {
@@ -176,7 +184,8 @@ impl BodyProtectMasks {
             vec![0.0; len]
         };
 
-        let (fg_slim, fg_expand) = if bg_protect && any_fg {
+        let has_fg = bg_protect && any_fg;
+        let (fg_slim, fg_expand) = if has_fg {
             // Tight halo for inward slimming keeps adjacent background lines straight;
             // slightly wider halo for outward expansion lets contours expand cleanly without
             // disturbing far/mid background lines.
@@ -204,7 +213,10 @@ impl BodyProtectMasks {
             sh,
             w,
             h,
-            bg_protect,
+            has_face,
+            has_hand: any_hand,
+            has_arm_hand: any_arm_hand,
+            has_fg,
             face,
             hand,
             arm_hand,
@@ -215,27 +227,36 @@ impl BodyProtectMasks {
 
     #[inline]
     pub(crate) fn bg_protect_enabled(&self) -> bool {
-        self.bg_protect
+        self.has_fg
     }
 
     #[inline]
     pub(crate) fn face_at(&self, px: f32, py: f32) -> f32 {
+        if !self.has_face {
+            return 0.0;
+        }
         self.sample(&self.face, px, py)
     }
 
     #[inline]
     pub(crate) fn hand_at(&self, px: f32, py: f32) -> f32 {
+        if !self.has_hand {
+            return 0.0;
+        }
         self.sample(&self.hand, px, py)
     }
 
     #[inline]
     pub(crate) fn arm_hand_at(&self, px: f32, py: f32) -> f32 {
+        if !self.has_arm_hand {
+            return 0.0;
+        }
         self.sample(&self.arm_hand, px, py)
     }
 
     #[inline]
     pub(crate) fn fg_slim_keep(&self, px: f32, py: f32) -> f32 {
-        if !self.bg_protect {
+        if !self.has_fg {
             return 1.0;
         }
         self.sample(&self.fg_slim, px, py)
@@ -243,10 +264,179 @@ impl BodyProtectMasks {
 
     #[inline]
     pub(crate) fn fg_expand_keep(&self, px: f32, py: f32) -> f32 {
-        if !self.bg_protect {
+        if !self.has_fg {
             return 1.0;
         }
         self.sample(&self.fg_expand, px, py)
+    }
+
+    pub(crate) fn has_hand_in_bounds(&self, bounds: [f32; 4]) -> bool {
+        if !self.has_hand {
+            return false;
+        }
+        let (x0, y0, x1, y1) = self.grid_range(bounds);
+        for y in y0..=y1 {
+            let row = y * self.w;
+            for x in x0..=x1 {
+                if self.hand[row + x] > 1e-4 {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    pub(crate) fn max_grad_hand_in(&self, bounds: [f32; 4]) -> f32 {
+        if !self.has_hand {
+            return 0.0;
+        }
+        self.max_grad_in_bounds(&self.hand, bounds)
+    }
+
+    pub(crate) fn max_grad_fg_slim_in(&self, bounds: [f32; 4]) -> f32 {
+        if !self.has_fg {
+            return 0.0;
+        }
+        self.max_grad_in_bounds(&self.fg_slim, bounds)
+    }
+
+    pub(crate) fn max_grad_fg_expand_in(&self, bounds: [f32; 4]) -> f32 {
+        if !self.has_fg {
+            return 0.0;
+        }
+        self.max_grad_in_bounds(&self.fg_expand, bounds)
+    }
+
+    fn grid_range(&self, bounds: [f32; 4]) -> (usize, usize, usize, usize) {
+        let max_x = (self.w - 1) as isize;
+        let max_y = (self.h - 1) as isize;
+        let x0 = (((bounds[0] + 0.5) * self.w as f32 / self.sw - 0.5).floor() as isize)
+            .clamp(0, max_x) as usize;
+        let y0 = (((bounds[1] + 0.5) * self.h as f32 / self.sh - 0.5).floor() as isize)
+            .clamp(0, max_y) as usize;
+        let x1 = (((bounds[2] + 0.5) * self.w as f32 / self.sw - 0.5).ceil() as isize)
+            .clamp(x0 as isize, max_x) as usize;
+        let y1 = (((bounds[3] + 0.5) * self.h as f32 / self.sh - 0.5).ceil() as isize)
+            .clamp(y0 as isize, max_y) as usize;
+        (x0, y0, x1, y1)
+    }
+
+    /// Maximum discrete gradient magnitude (in `1 / source_px`) of the actual combined weight
+    /// `border_taper(x, y, edge_frac) * protect(x, y)` inside `bounds`, avoiding conservative
+    /// over-summing of spatially disjoint border/face/hand/foreground edges.
+    pub(crate) fn max_combined_weight_grad_in(
+        &self,
+        bounds: [f32; 4],
+        edge_frac: f32,
+        face: bool,
+        hand: bool,
+        arm_hand: bool,
+        bg_mode: u8,
+    ) -> f32 {
+        if self.w < 2 || self.h < 2 {
+            return 0.0;
+        }
+        let band = (edge_frac * self.sw.min(self.sh)).max(3.0);
+        let touches_border = bounds[0] < band
+            || bounds[1] < band
+            || bounds[2] > self.sw - band
+            || bounds[3] > self.sh - band;
+        let use_face = face && self.has_face;
+        let use_arm = arm_hand && self.has_arm_hand;
+        let use_hand = !arm_hand && hand && self.has_hand;
+        let use_slim = bg_mode == 1 && self.has_fg;
+        let use_exp = bg_mode == 2 && self.has_fg;
+        if !touches_border && !use_face && !use_arm && !use_hand && !use_slim && !use_exp {
+            return 0.0;
+        }
+        let (x0, y0, x1, y1) = self.grid_range(bounds);
+        let xe = x1.min(self.w - 2);
+        let ye = y1.min(self.h - 2);
+        let xs = x0.min(xe);
+        let ys = y0.min(ye);
+        let sx = self.sw / self.w as f32;
+        let sy = self.sh / self.h as f32;
+        let inv_dx = 1.0 / sx.max(1e-3);
+        let inv_dy = 1.0 / sy.max(1e-3);
+        let eval_cell = |cx: usize, cy: usize| -> f32 {
+            let mut w = 1.0_f32;
+            if touches_border {
+                let px = (cx as f32 + 0.5) * sx - 0.5;
+                let py = (cy as f32 + 0.5) * sy - 0.5;
+                let d = px.min(self.sw - px).min(py).min(self.sh - py).max(0.0);
+                let t = (d / band).clamp(0.0, 1.0);
+                w *= t * t * (3.0 - 2.0 * t);
+                if w <= 1e-6 {
+                    return 0.0;
+                }
+            }
+            let idx = cy * self.w + cx;
+            if use_face {
+                w *= 1.0 - self.face[idx];
+            }
+            if use_arm {
+                w *= 1.0 - 0.90 * self.arm_hand[idx];
+            } else if use_hand {
+                w *= 1.0 - 0.92 * self.hand[idx];
+            }
+            if use_slim {
+                w *= self.fg_slim[idx];
+            } else if use_exp {
+                w *= self.fg_expand[idx];
+            }
+            w.clamp(0.0, 1.0)
+        };
+        let mut max_g2 = 0.0_f32;
+        for y in ys..=ye {
+            for x in xs..=xe {
+                let v00 = eval_cell(x, y);
+                let v10 = eval_cell(x + 1, y);
+                let v01 = eval_cell(x, y + 1);
+                let v11 = eval_cell(x + 1, y + 1);
+                let gx0 = (v10 - v00) * inv_dx;
+                let gy0 = (v01 - v00) * inv_dy;
+                let gx1 = (v11 - v01) * inv_dx;
+                let gy1 = (v11 - v10) * inv_dy;
+                max_g2 = max_g2
+                    .max(gx0 * gx0 + gy0 * gy0)
+                    .max(gx1 * gx1 + gy1 * gy1);
+            }
+        }
+        max_g2.sqrt()
+    }
+
+    /// Maximum discrete gradient magnitude (in `1 / source_px`) inside `bounds`, used to size
+    /// adaptive diffeomorphic substep counts tightly without guessing mask steepness.
+    fn max_grad_in_bounds(&self, buf: &[f32], bounds: [f32; 4]) -> f32 {
+        if self.w < 2 || self.h < 2 {
+            return 0.0;
+        }
+        let (x0, y0, x1, y1) = self.grid_range(bounds);
+        let xe = x1.min(self.w - 2);
+        let ye = y1.min(self.h - 2);
+        let xs = x0.min(xe);
+        let ys = y0.min(ye);
+        let inv_dx = self.w as f32 / self.sw.max(1.0);
+        let inv_dy = self.h as f32 / self.sh.max(1.0);
+        let mut max_g2 = 0.0_f32;
+        for y in ys..=ye {
+            let r0 = y * self.w;
+            let r1 = (y + 1) * self.w;
+            for x in xs..=xe {
+                let v00 = buf[r0 + x];
+                let v10 = buf[r0 + x + 1];
+                let v01 = buf[r1 + x];
+                let v11 = buf[r1 + x + 1];
+                let gx0 = (v10 - v00) * inv_dx;
+                let gy0 = (v01 - v00) * inv_dy;
+                let gx1 = (v11 - v01) * inv_dx;
+                let gy1 = (v11 - v10) * inv_dy;
+                max_g2 = max_g2
+                    .max(gx0 * gx0 + gy0 * gy0)
+                    .max(gx1 * gx1 + gy1 * gy1);
+            }
+        }
+        max_g2.sqrt()
     }
 
     #[inline]

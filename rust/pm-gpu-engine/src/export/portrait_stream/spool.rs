@@ -53,10 +53,7 @@ impl Spool {
         edge: u32,
         ledger: Arc<dyn super::CheckpointLedger>,
     ) -> Result<Self> {
-        ensure!(
-            cfg!(unix) && edge > 0,
-            "private stage needs verified Unix ownership"
-        );
+        ensure!(edge > 0, "private stage needs a positive tile edge");
         let lease = Lease::new(
             ledger,
             super::CheckpointMemory {

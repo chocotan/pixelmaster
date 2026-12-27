@@ -4,12 +4,24 @@ use crate::*;
 
 impl Session {
     pub fn set_dcp_profile(&mut self, path: Option<&Path>, amount: f32) -> Result<bool> {
+        self.set_dcp_profile_with_wb(path, amount, None, None)
+    }
+
+    pub(crate) fn set_dcp_profile_with_wb(
+        &mut self,
+        path: Option<&Path>,
+        amount: f32,
+        kelvin_override: Option<f32>,
+        tint_override: Option<f32>,
+    ) -> Result<bool> {
         let _lease = self.cancel.enter(None)?;
-        apply_dcp_to_session(
+        apply_dcp_to_session_with_wb(
             self,
             path.map(|p| p.to_str().context("DCP path must be UTF-8"))
                 .transpose()?,
             amount,
+            kelvin_override,
+            tint_override,
         )
     }
 
@@ -111,9 +123,13 @@ impl Session {
             bail!("no photo loaded");
         }
         pm_render_contract::span_timing::measure("prepare.dcp", "backend.prepare", || {
-            self.set_dcp_profile(
+            let kelvin_ov = (!neutral && recipe.params.kelvin > 0.0).then_some(recipe.params.kelvin);
+            let tint_ov = kelvin_ov.map(|_| recipe.params.tint);
+            self.set_dcp_profile_with_wb(
                 recipe.dcp_profile_path.as_deref(),
                 recipe.params.profile_amount,
+                kelvin_ov,
+                tint_ov,
             )
         })?;
         let curves = if neutral {
@@ -126,8 +142,19 @@ impl Session {
         } else {
             recipe.local_curves.clone()
         };
+        let empty_pro_grading = pm_engine::local_pro_grading::LocalProGradingBank::new();
+        let pro_grading = if neutral {
+            &empty_pro_grading
+        } else {
+            &recipe.local_pro_grading
+        };
         pm_render_contract::span_timing::measure("prepare.curves", "backend.prepare", || {
-            apply_curves_if_changed(self, &curves, &local)
+            apply_curves_if_changed(self, &curves, &local)?;
+            apply_local_pro_grading_if_changed(self, pro_grading)?;
+            apply_global_lut_path_if_changed(
+                self,
+                if neutral { None } else { recipe.global_lut_path.as_deref() },
+            )
         })?;
         let mut params = if neutral {
             // Optical lens correction sits at S1 as the geometric/optical baseline alongside
@@ -209,16 +236,27 @@ impl Session {
         let needs_geometry = !neutral && pipeline::geometry_sidecar_required(&params);
         self.cancel.check()?;
         if let Some(analysis) = self.doc.analysis.clone() {
-            let face_changed = (params.active_face - self.sync.last_active_face).abs() > 0.1;
+            let makeup_protect = params.makeup_protect > 0.5;
+            let face_changed = (params.active_face - self.sync.last_active_face).abs() > 0.1
+                || makeup_protect != self.sync.last_makeup_protect;
             let sig = geometry_sig(&params);
             let engine = self.engine.as_deref().context("renderer unavailable")?;
             if face_changed {
+                let decoded = self.doc.decoded.as_deref();
                 pm_render_contract::span_timing::measure("prepare.faceMask", "backend.prepare", || -> Result<()> {
-                    if pipeline::upload_selected_portrait(engine, &analysis, params.active_face)? {
+                    if pipeline::upload_selected_portrait(
+                        engine,
+                        &analysis,
+                        params.active_face,
+                        decoded,
+                        makeup_protect,
+                    )? {
                         // Replacing the portrait resource also clears the GPU skin bank.
                         self.sync.skin_texture = None;
                     }
-                    if let Some(atlas) = masks::build_hlf_atlas(&analysis, params.active_face) {
+                    if let Some(atlas) =
+                        masks::build_hlf_atlas(&analysis, params.active_face, decoded, makeup_protect)
+                    {
                         engine.set_hlf_data(atlas.width, atlas.height, &atlas.rgba, &atlas.regions, true)?;
                     }
                     Ok(())
@@ -249,6 +287,7 @@ impl Session {
                 }
             }
             self.sync.last_active_face = params.active_face;
+            self.sync.last_makeup_protect = makeup_protect;
         } else {
             self.sync.geometry_body_support = None;
             self.sync.body_support_sig.clear();

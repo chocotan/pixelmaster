@@ -194,9 +194,7 @@ pub(super) fn run(sdk: &mut Session, directory: &Path, photo: &Path) -> Result<V
             retouch_patches: Vec::new(),
             slot_faces: [0, -1, -1, -1],
             person_previews: std::array::from_fn(|_| None),
-            face_flows: Vec::new(),
             face_smooth_flows: Vec::new(),
-            body_slim_flows: Vec::new(),
             body_shaping_materials: Vec::new(),
         });
         crate::pipeline::install_analysis(sdk, analysis.clone())?;

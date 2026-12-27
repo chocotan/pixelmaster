@@ -158,19 +158,245 @@ impl Fit194 {
     }
 }
 
+fn erode_u8(src: &[u8], w: usize, h: usize, radius: usize) -> Vec<u8> {
+    if radius == 0 || w == 0 || h == 0 {
+        return src.to_vec();
+    }
+    let r = radius as isize;
+    let mut tmp = vec![0u8; w * h];
+    tmp.par_chunks_exact_mut(w)
+        .enumerate()
+        .for_each(|(y, trow)| {
+            let row = &src[y * w..(y + 1) * w];
+            for (x, out) in trow.iter_mut().enumerate() {
+                let x0 = (x as isize - r).max(0) as usize;
+                let x1 = (x as isize + r).min(w as isize - 1) as usize;
+                let mut m = 255u8;
+                for &v in &row[x0..=x1] {
+                    if v < m {
+                        m = v;
+                    }
+                }
+                *out = m;
+            }
+        });
+    let mut out = vec![0u8; w * h];
+    out.par_chunks_exact_mut(w)
+        .enumerate()
+        .for_each(|(y, orow)| {
+            let y0 = (y as isize - r).max(0) as usize;
+            let y1 = (y as isize + r).min(h as isize - 1) as usize;
+            for (x, dst) in orow.iter_mut().enumerate() {
+                let mut m = 255u8;
+                for sy in y0..=y1 {
+                    let v = tmp[sy * w + x];
+                    if v < m {
+                        m = v;
+                    }
+                }
+                *dst = m;
+            }
+        });
+    out
+}
+
+fn box_blur_u8(src: &[u8], w: usize, h: usize, radius: usize) -> Vec<u8> {
+    if radius == 0 || w == 0 || h == 0 {
+        return src.to_vec();
+    }
+    let k = (2 * radius + 1) as f32;
+    let inv_k = 1.0 / k;
+    let r = radius as isize;
+    let mut tmp = vec![0.0_f32; w * h];
+    tmp.par_chunks_exact_mut(w)
+        .enumerate()
+        .for_each(|(y, trow)| {
+            let row = &src[y * w..(y + 1) * w];
+            let mut acc = 0u32;
+            for d in -r..=r {
+                let sx = d.clamp(0, w as isize - 1) as usize;
+                acc += u32::from(row[sx]);
+            }
+            trow[0] = acc as f32 * inv_k;
+            for x in 1..w {
+                let rem = (x as isize - r - 1).clamp(0, w as isize - 1) as usize;
+                let add = (x as isize + r).clamp(0, w as isize - 1) as usize;
+                acc = acc + u32::from(row[add]) - u32::from(row[rem]);
+                trow[x] = acc as f32 * inv_k;
+            }
+        });
+    let mut out = vec![0u8; w * h];
+    // Transpose-free parallel vertical sliding sum by column stripes.
+    let mut out_t = vec![0u8; w * h];
+    out_t
+        .par_chunks_exact_mut(h)
+        .enumerate()
+        .for_each(|(x, col)| {
+            let mut acc = 0.0_f32;
+            for d in -r..=r {
+                let sy = d.clamp(0, h as isize - 1) as usize;
+                acc += tmp[sy * w + x];
+            }
+            col[0] = (acc * inv_k).round().clamp(0.0, 255.0) as u8;
+            for y in 1..h {
+                let rem = (y as isize - r - 1).clamp(0, h as isize - 1) as usize;
+                let add = (y as isize + r).clamp(0, h as isize - 1) as usize;
+                acc += tmp[add * w + x] - tmp[rem * w + x];
+                col[y] = (acc * inv_k).round().clamp(0.0, 255.0) as u8;
+            }
+        });
+    for y in 0..h {
+        let row = &mut out[y * w..(y + 1) * w];
+        for (x, dst) in row.iter_mut().enumerate() {
+            *dst = out_t[x * h + y];
+        }
+    }
+    out
+}
+
+/// Luminance-preserving neutral-gray chroma guard: decomposes a signed RGB delta into a
+/// proportional skin-chromaticity component (exact BT.601 luminance) plus a zero-luminance chroma
+/// residual, suppressing cool/cyan skew (`dR < dG/dB` relative to skin chromaticity) while
+/// preserving full luminance dodge/burn amplitude and gentle warm-blotch balancing.
+#[inline]
+fn guard_neutral_gray_chroma(src_rgb: [u8; 3], d: [f32; 3]) -> [f32; 3] {
+    let d_luma = 0.299 * d[0] + 0.587 * d[1] + 0.114 * d[2];
+    let sr = f32::from(src_rgb[0]);
+    let sg = f32::from(src_rgb[1]);
+    let sb = f32::from(src_rgb[2]);
+    let y = (0.299 * sr + 0.587 * sg + 0.114 * sb).max(8.0);
+    let mut ratio = [
+        (sr / y).clamp(0.75, 1.30),
+        (sg / y).clamp(0.75, 1.30),
+        (sb / y).clamp(0.75, 1.30),
+    ];
+    let norm = (0.299 * ratio[0] + 0.587 * ratio[1] + 0.114 * ratio[2]).max(1e-6);
+    for r in &mut ratio {
+        *r /= norm;
+    }
+    let d_prop = [d_luma * ratio[0], d_luma * ratio[1], d_luma * ratio[2]];
+    let c_res = [d[0] - d_prop[0], d[1] - d_prop[1], d[2] - d_prop[2]];
+    let cool_red_drop = (-c_res[0]).max(0.0);
+    let cool_gb_lead = (c_res[1] - c_res[0]).max(c_res[2] - c_res[0]).max(0.0);
+    let max_cool = cool_red_drop.max(cool_gb_lead * 0.5);
+    let mut scale = if max_cool > 0.20 { 0.20 / max_cool } else { 1.0 };
+    let max_chroma = c_res[0].abs().max(c_res[1].abs()).max(c_res[2].abs());
+    let cap = 0.8 + 0.15 * d_luma.abs();
+    if max_chroma * scale > cap {
+        scale = cap / max_chroma;
+    }
+    [
+        d_prop[0] + c_res[0] * scale,
+        d_prop[1] + c_res[1] * scale,
+        d_prop[2] + c_res[2] * scale,
+    ]
+}
+
+/// Luminance-proportional Dodge & Burn chroma guard for `Stereo768` so 3D sculpting preserves
+/// natural skin hue & saturation (`da, db ≈ 0`) without introducing warm/red or cool/cyan cast.
+#[inline]
+fn guard_stereo_chroma(src_rgb: [u8; 3], d: [f32; 3]) -> [f32; 3] {
+    let d_luma = 0.299 * d[0] + 0.587 * d[1] + 0.114 * d[2];
+    let sr = f32::from(src_rgb[0]);
+    let sg = f32::from(src_rgb[1]);
+    let sb = f32::from(src_rgb[2]);
+    let y = (0.299 * sr + 0.587 * sg + 0.114 * sb).max(8.0);
+    let mut ratio = [
+        (sr / y).clamp(0.78, 1.26),
+        (sg / y).clamp(0.78, 1.26),
+        (sb / y).clamp(0.78, 1.26),
+    ];
+    let norm = (0.299 * ratio[0] + 0.587 * ratio[1] + 0.114 * ratio[2]).max(1e-6);
+    for r in &mut ratio {
+        *r /= norm;
+    }
+    let d_prop = [d_luma * ratio[0], d_luma * ratio[1], d_luma * ratio[2]];
+    let c_res = [d[0] - d_prop[0], d[1] - d_prop[1], d[2] - d_prop[2]];
+    let max_c = c_res[0].abs().max(c_res[1].abs()).max(c_res[2].abs());
+    let keep = if max_c > 0.15 {
+        (0.15 / max_c).min(0.15)
+    } else {
+        0.15
+    };
+    [
+        d_prop[0] + c_res[0] * keep,
+        d_prop[1] + c_res[1] * keep,
+        d_prop[2] + c_res[2] * keep,
+    ]
+}
+
+/// Mild zero-mean DC neutralizer on a 768x768 Stereo control delta map so overall face luminance
+/// stays centered around 0 while preserving 3D nose-bridge highlight vs cheek/jawline shadow.
+fn neutralize_stereo_dc(delta: &mut [f32], face_768: &[u8], g_768: &[u8]) {
+    let mut sum_w = 0.0_f64;
+    let mut sum_dy = 0.0_f64;
+    for i in 0..SKIN_DB_PIXELS {
+        if g_768[i] < 180 {
+            continue;
+        }
+        let w = f64::from(g_768[i]) * (1.0 / 255.0);
+        let b = i * 3;
+        let dy = 0.299 * f64::from(delta[b])
+            + 0.587 * f64::from(delta[b + 1])
+            + 0.114 * f64::from(delta[b + 2]);
+        sum_w += w;
+        sum_dy += w * dy;
+    }
+    if sum_w < 64.0 {
+        return;
+    }
+    let mean_dy = (sum_dy / sum_w) as f32;
+    if mean_dy.abs() <= 0.10 {
+        return;
+    }
+    let dc = (mean_dy * 0.92).clamp(-4.5, 4.5);
+    for i in 0..SKIN_DB_PIXELS {
+        let g = g_768[i];
+        if g == 0 {
+            continue;
+        }
+        let gf = f32::from(g) * (1.0 / 255.0);
+        let b = i * 3;
+        let sr = f32::from(face_768[b]);
+        let sg = f32::from(face_768[b + 1]);
+        let sb = f32::from(face_768[b + 2]);
+        let y = (0.299 * sr + 0.587 * sg + 0.114 * sb).max(8.0);
+        let ratio = [
+            (sr / y).clamp(0.75, 1.30),
+            (sg / y).clamp(0.75, 1.30),
+            (sb / y).clamp(0.75, 1.30),
+        ];
+        let norm = (0.299 * ratio[0] + 0.587 * ratio[1] + 0.114 * ratio[2]).max(1e-6);
+        let shift = dc * gf / norm;
+        for c in 0..3 {
+            delta[b + c] -= shift * ratio[c];
+        }
+    }
+}
+
+fn encode_control_768(delta: &[f32]) -> Vec<u8> {
+    let mut ctrl = vec![127u8; SKIN_DB_PIXELS * 3];
+    for (dst, &d) in ctrl.iter_mut().zip(delta) {
+        *dst = (127.0 + d).round().clamp(0.0, 255.0) as u8;
+    }
+    ctrl
+}
+
 fn build_skin_mask(
     ctx: &Context,
     slot: usize,
     rect: [u32; 4],
     full: (u32, u32),
+    src_rgb_u8: &[u8],
     cancel: &CancellationToken,
 ) -> Result<Vec<u8>> {
     let [l, t, r, b] = rect;
     let (w, h) = ((r - l) as usize, (b - t) as usize);
-    let mut mask = vec![0u8; w * h];
+    let mut raw_mask = vec![0u8; w * h];
     let scale_x = ctx.canvas.0 as f64 / full.0 as f64;
     let scale_y = ctx.canvas.1 as f64 / full.1 as f64;
-    mask.par_chunks_exact_mut(w)
+    raw_mask
+        .par_chunks_exact_mut(w)
         .enumerate()
         .try_for_each(|(y, row)| -> Result<()> {
             if y & 63 == 0 {
@@ -216,51 +442,43 @@ fn build_skin_mask(
             }
             Ok(())
         })?;
-    Ok(mask)
-}
-
-fn box_blur_u8(src: &[u8], w: usize, h: usize, radius: usize) -> Vec<u8> {
-    if radius == 0 || w == 0 || h == 0 {
-        return src.to_vec();
+    if !raw_mask.iter().any(|&v| v > 0) {
+        return Ok(raw_mask);
     }
-    let k = (2 * radius + 1) as f32;
-    let inv_k = 1.0 / k;
-    let mut tmp = vec![0.0_f32; w * h];
-    tmp.par_chunks_exact_mut(w)
-        .enumerate()
-        .for_each(|(y, trow)| {
-            let row = &src[y * w..(y + 1) * w];
-            for x in 0..w {
-                let mut acc = 0u32;
-                for d in -(radius as isize)..=(radius as isize) {
-                    let sx = (x as isize + d).clamp(0, w as isize - 1) as usize;
-                    acc += u32::from(row[sx]);
-                }
-                trow[x] = acc as f32 * inv_k;
-            }
-        });
-    let mut out = vec![0u8; w * h];
-    out.par_chunks_exact_mut(w)
-        .enumerate()
-        .for_each(|(y, orow)| {
-            for x in 0..w {
-                let mut acc = 0.0_f32;
-                for d in -(radius as isize)..=(radius as isize) {
-                    let sy = (y as isize + d).clamp(0, h as isize - 1) as usize;
-                    acc += tmp[sy * w + x];
-                }
-                orow[x] = (acc * inv_k).round().clamp(0.0, 255.0) as u8;
-            }
-        });
-    out
+    // Face-scale-proportional inward feathering (~4px blur at 768 scale) clamped by raw_mask
+    // so eye/brow/lip/hair/jawline transitions are seamless with zero boundary bleed.
+    let roi_side = w.max(h) as f32;
+    let (erode_r, blur_r) = if roi_side >= 80.0 {
+        (
+            ((roi_side / 768.0) * 1.5).round().clamp(1.0, 6.0) as usize,
+            ((roi_side / 768.0) * 4.0).round().clamp(2.0, 14.0) as usize,
+        )
+    } else {
+        (0, 1)
+    };
+    let eroded = erode_u8(&raw_mask, w, h, erode_r);
+    let blurred1 = box_blur_u8(&eroded, w, h, blur_r);
+    let blurred2 = box_blur_u8(&blurred1, w, h, blur_r);
+    let mut mask: Vec<u8> = blurred2
+        .into_iter()
+        .zip(&raw_mask)
+        .map(|(b, &r)| b.min(r))
+        .collect();
+    crate::retouch::refiners::face_skin_guard::attenuate_rgb_u8_mask_u8_for_paint(
+        src_rgb_u8, w, h, &mut mask,
+    );
+    Ok(mask)
 }
 
 struct FaceControl {
     rect: [u32; 4],
+    role_scale: f32,
     src: Vec<u8>,
     mask: Vec<u8>,
-    /// Control image on ROI grid encoded around neutral `127` (`delta = control - 127`).
+    /// Primary control image on ROI grid encoded around neutral `127` (`delta = control - 127`).
+    /// For `Stereo768`, holds facial-feature (`wg`) sculpting; `control_b` holds contour (`lk`).
     control: Vec<u8>,
+    control_b: Option<Vec<u8>>,
     delta: Vec<i16>,
 }
 
@@ -268,7 +486,7 @@ pub(in crate::retouch) struct SkinDbStage {
     role: Role,
     faces: Vec<FaceControl>,
     full: (u32, u32),
-    applied: Option<f32>,
+    applied: Option<(f32, f32)>,
 }
 
 impl SkinDbStage {
@@ -283,6 +501,7 @@ impl SkinDbStage {
                 (f.src.len()
                     + f.mask.len()
                     + f.control.len()
+                    + f.control_b.as_ref().map_or(0, Vec::len)
                     + f.delta.len() * std::mem::size_of::<i16>()) as u64
             })
             .sum()
@@ -303,7 +522,16 @@ impl SkinDbStage {
                 let base = p * 3;
                 let mut m_px = 0u8;
                 for c in 0..3 {
-                    let d = (i16::from(f.control[base + c]) - 127).unsigned_abs().min(255) as u8;
+                    let da = i16::from(f.control[base + c]) - 127;
+                    let db = f
+                        .control_b
+                        .as_deref()
+                        .map_or(0, |cb| i16::from(cb[base + c]) - 127);
+                    let d = da
+                        .unsigned_abs()
+                        .max(db.unsigned_abs())
+                        .max((da + db).unsigned_abs())
+                        .min(255) as u8;
                     if d > m_px {
                         m_px = d;
                     }
@@ -333,13 +561,19 @@ impl SkinDbStage {
         let tpl = load_template(dir)?;
         let sx = full.0 as f32 / ctx.analysis.source_width.max(1) as f32;
         let sy = full.1 as f32 / ctx.analysis.source_height.max(1) as f32;
+        let stage_id = match role {
+            Role::Flat768 => StageId::FaceNeutralGrayFlat,
+            Role::Stereo768 => StageId::FaceNeutralGrayStereo,
+        };
         let mut faces = Vec::new();
         for (fi, face) in ctx.analysis.context.faces.iter().enumerate() {
             cancel.check()?;
-            if let Some(sel) = ctx.active_face {
-                if sel != fi as i32 {
-                    continue;
-                }
+            if !ctx.face_selected(fi as i32) {
+                continue;
+            }
+            let role_scale = ctx.face_stage_scale(fi as i32, stage_id);
+            if role_scale <= 1e-4 {
+                continue;
             }
             let Some(lm194) = face.landmarks_194.as_deref().filter(|p| p.len() == 194) else {
                 continue;
@@ -365,7 +599,7 @@ impl SkinDbStage {
             let (rw, rh) = ((rect[2] - rect[0]) as usize, (rect[3] - rect[1]) as usize);
             let src = fetch(rect)?;
             ensure!(src.len() == rw * rh * 3, "SkinDB V2 ROI RGB size mismatch");
-            let mask = build_skin_mask(ctx, slot, rect, full, cancel)?;
+            let mask = build_skin_mask(ctx, slot, rect, full, &src, cancel)?;
             if !mask.iter().any(|&v| v > 0) {
                 continue;
             }
@@ -375,37 +609,45 @@ impl SkinDbStage {
             let face_768 = fit_local.warp_u8(&src, rw, rh, SKIN_DB_SIDE, SKIN_DB_SIDE, 3, 0);
             let out = skin_db::infer_in(dir, role, &face_768)?;
 
-            let control_768 = match role {
+            let (control_768, control_b_768) = match role {
                 Role::Flat768 => {
                     let mut ctrl = vec![127u8; SKIN_DB_PIXELS * 3];
                     for i in 0..SKIN_DB_PIXELS {
                         let a = (out.weight_a[i] * 255.0).round_ties_even().clamp(0.0, 255.0)
                             * (1.0 / 255.0);
                         let base = i * 3;
-                        let mut c_rgb = [127i32; 3];
+                        let src_px = [face_768[base], face_768[base + 1], face_768[base + 2]];
+                        let mut d = [0.0_f32; 3];
                         for c in 0..3 {
                             let b = ((out.rgb[base + c] + 1.0) * 127.5)
                                 .round_ties_even()
                                 .clamp(0.0, 255.0);
-                            let after = (f32::from(face_768[base + c]) + (b - 127.0) * a)
-                                .clamp(0.0, 255.0) as i32;
-                            c_rgb[c] = (after - i32::from(face_768[base + c]) + 127).clamp(0, 255);
+                            let sc = f32::from(src_px[c]);
+                            let after = (sc + (b - 127.0) * a).clamp(0.0, 255.0);
+                            d[c] = after - sc;
                         }
-                        let total = c_rgb[0] + c_rgb[1] + c_rgb[2];
-                        let roll = (1.0 - (((total * 0x5556) >> 16) as f32 - 132.0) / 50.0)
-                            .clamp(0.0, 1.0);
-                        let gain = if c_rgb[0] >= 128 && total >= 399 {
-                            roll
-                        } else {
-                            1.0
-                        };
+                        let d_luma = 0.299 * d[0] + 0.587 * d[1] + 0.114 * d[2];
+                        if d_luma > 0.0 {
+                            // Soft low-amplitude brightening toe suppresses faint +1/+2 whole-face
+                            // brightening wash while keeping >= +3 dark-pore/blotch lifting at 100%.
+                            let t = (d_luma / 3.0).clamp(0.0, 1.0);
+                            let toe = t * t * (3.0 - 2.0 * t);
+                            let roll = if d_luma >= 6.0 {
+                                (1.0 - (d_luma - 5.0) / 50.0).clamp(0.0, 1.0)
+                            } else {
+                                1.0
+                            };
+                            let gain = toe * roll;
+                            for c in 0..3 {
+                                d[c] *= gain;
+                            }
+                        }
+                        let guarded = guard_neutral_gray_chroma(src_px, d);
                         for c in 0..3 {
-                            ctrl[base + c] =
-                                (c_rgb[c] as f32 * gain + (1.0 - gain) * 127.0).clamp(0.0, 255.0)
-                                    as u8;
+                            ctrl[base + c] = (127.0 + guarded[c]).round().clamp(0.0, 255.0) as u8;
                         }
                     }
-                    ctrl
+                    (ctrl, None)
                 }
                 Role::Stereo768 => {
                     let dl = (pts[54][0] - pts[109][0]).hypot(pts[54][1] - pts[109][1]);
@@ -425,9 +667,11 @@ impl SkinDbStage {
                     let g_768 =
                         fit_local.warp_u8(&mask, rw, rh, SKIN_DB_SIDE, SKIN_DB_SIDE, 1, 0);
                     let weight_b = out.weight_b.as_deref().unwrap_or(&out.weight_a);
-                    let mut ctrl = vec![127u8; SKIN_DB_PIXELS * 3];
+                    let mut delta_a = vec![0.0_f32; SKIN_DB_PIXELS * 3];
+                    let mut delta_b = vec![0.0_f32; SKIN_DB_PIXELS * 3];
                     for i in 0..SKIN_DB_PIXELS {
                         let base = i * 3;
+                        let src_px = [face_768[base], face_768[base + 1], face_768[base + 2]];
                         let mut s = [0.0_f32; 3];
                         let mut min_abs = f32::INFINITY;
                         for c in 0..3 {
@@ -447,7 +691,8 @@ impl SkinDbStage {
                         };
                         let mut a = q_w(out.weight_a[i]);
                         let mut b = q_w(weight_b[i]);
-                        let bright = s[0] * a > 0.0;
+                        let s_luma = 0.299 * s[0] + 0.587 * s[1] + 0.114 * s[2];
+                        let bright = s_luma * a > 0.0;
                         let g_f = f32::from(g_768[i]) * (1.0 / 255.0);
                         let nose_f = f32::from(nose_blur[i]) * (1.0 / 255.0);
                         a *= if bright {
@@ -467,18 +712,34 @@ impl SkinDbStage {
                         if min_abs < 2.0 {
                             b = 0.0;
                         }
-                        let contour = if side && s[0] * b < 0.0 { 2.0 } else { 1.0 };
+                        let contour = if side && s_luma * b < 0.0 { 2.0 } else { 1.0 };
+                        let raw_a = [
+                            s[0] * a * gain,
+                            s[1] * a * gain,
+                            s[2] * a * gain,
+                        ];
+                        let raw_b = [
+                            s[0] * b * contour,
+                            s[1] * b * contour,
+                            s[2] * b * contour,
+                        ];
+                        let ga = guard_stereo_chroma(src_px, raw_a);
+                        let gb = guard_stereo_chroma(src_px, raw_b);
                         for c in 0..3 {
-                            let step1 = (127.0 + s[c] * a * gain).clamp(0.0, 255.0) as i32;
-                            let step2 =
-                                (step1 as f32 + s[c] * b * contour).clamp(0.0, 255.0) as u8;
-                            ctrl[base + c] = step2;
+                            delta_a[base + c] = ga[c];
+                            delta_b[base + c] = gb[c];
                         }
                     }
-                    ctrl
+                    neutralize_stereo_dc(&mut delta_a, &face_768, &g_768);
+                    neutralize_stereo_dc(&mut delta_b, &face_768, &g_768);
+                    (
+                        encode_control_768(&delta_a),
+                        Some(encode_control_768(&delta_b)),
+                    )
                 }
             };
-            let control = fit_local.inverse().warp_u8(
+            let inv_fit = fit_local.inverse();
+            let control = inv_fit.warp_u8(
                 &control_768,
                 SKIN_DB_SIDE,
                 SKIN_DB_SIDE,
@@ -487,11 +748,16 @@ impl SkinDbStage {
                 3,
                 127,
             );
+            let control_b = control_b_768.map(|cb| {
+                inv_fit.warp_u8(&cb, SKIN_DB_SIDE, SKIN_DB_SIDE, rw, rh, 3, 127)
+            });
             faces.push(FaceControl {
                 rect,
+                role_scale,
                 src,
                 mask,
                 control,
+                control_b,
                 delta: Vec::new(),
             });
         }
@@ -506,10 +772,23 @@ impl SkinDbStage {
     pub(in crate::retouch) fn apply(
         &mut self,
         degree: f32,
+        sub: SparseSubParams,
         cancel: &CancellationToken,
     ) -> Result<()> {
         let strength = (degree / 100.0).clamp(0.0, 1.0);
-        if self.applied == Some(strength) {
+        let gains = match self.role {
+            Role::Flat768 => (strength, 0.0),
+            Role::Stereo768 => {
+                let wg = sub.stereo_wg.clamp(0.0, 1.0);
+                let lk = sub.stereo_lk.clamp(0.0, 1.0);
+                if wg > 0.0 || lk > 0.0 {
+                    (wg, lk)
+                } else {
+                    (strength, strength)
+                }
+            }
+        };
+        if self.applied == Some(gains) {
             return Ok(());
         }
         self.applied = None;
@@ -517,25 +796,34 @@ impl SkinDbStage {
             cancel.check()?;
             f.delta.clear();
             f.delta.resize(f.src.len(), 0);
-            if strength <= 0.0 {
+            let w_a = gains.0 * f.role_scale;
+            let w_b = gains.1 * f.role_scale;
+            if w_a <= 0.0 && w_b <= 0.0 {
                 continue;
             }
+            let cb = f.control_b.as_deref();
             for (p, &m) in f.mask.iter().enumerate() {
                 if m == 0 {
                     continue;
                 }
                 let alpha = f32::from(m) * (1.0 / 255.0);
-                let w = strength * alpha;
+                let fa = w_a * alpha;
+                let fb = w_b * alpha;
                 let base = p * 3;
                 for c in 0..3 {
                     let s = i16::from(f.src[base + c]);
-                    let d = f32::from(i16::from(f.control[base + c]) - 127) * w;
+                    let mut d = f32::from(i16::from(f.control[base + c]) - 127) * fa;
+                    if let Some(ctrl_b) = cb {
+                        if fb > 0.0 {
+                            d += f32::from(i16::from(ctrl_b[base + c]) - 127) * fb;
+                        }
+                    }
                     let q = (f32::from(s) + d).round_ties_even().clamp(0.0, 255.0) as i16;
                     f.delta[base + c] = q - s;
                 }
             }
         }
-        self.applied = Some(strength);
+        self.applied = Some(gains);
         Ok(())
     }
 

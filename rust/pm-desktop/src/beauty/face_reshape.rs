@@ -67,7 +67,7 @@ impl FaceReshapeState {
             self.preset_id = id;
             self.preset_strength = strength;
             self.preset_modified = modified;
-            self.sync_preset(p);
+            self.sync_preset(p, false);
         } else if let Some((id, strength)) = infer_facial_preset(p) {
             self.preset_id = id;
             self.preset_strength = strength;
@@ -82,14 +82,18 @@ impl FaceReshapeState {
 
     /// Keep the active preset selected as `· 已微调` when the user tweaks individual reshape
     /// sliders underneath (zero layout shift!). Only return to `无` when every face-reshape
-    /// parameter has been reset to neutral.
-    pub(super) fn sync_preset(&mut self, p: &AdjustParams) {
+    /// parameter has been reset to neutral outside an active pointer drag and not by dragging
+    /// `预设程度` to 0.
+    pub(super) fn sync_preset(&mut self, p: &AdjustParams, pointer_down: bool) {
         if self.preset_id == 0 {
             self.preset_modified = false;
             return;
         }
         let all_neutral = face_reshape_fields().all(|c| !c.is_modified(p));
         if all_neutral {
+            if pointer_down || (self.preset_strength <= 0.01 && !self.preset_modified) {
+                return;
+            }
             self.reset_preset();
             return;
         }

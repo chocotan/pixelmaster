@@ -103,6 +103,7 @@ fn protection(
 
 struct Face {
     rect: [u32; 4],
+    role_scale: f32,
     src: Vec<u8>,
     mask: Vec<u8>,
     eyes: Vec<(Eye, Vec<f32>)>,
@@ -152,7 +153,11 @@ impl Hyq {
         }
         let mut faces = Vec::new();
         for (id, face) in ctx.analysis.context.faces.iter().enumerate() {
-            if ctx.active_face.is_some_and(|active| active != id as i32) {
+            if !ctx.face_selected(id as i32) {
+                continue;
+            }
+            let role_scale = ctx.face_stage_scale(id as i32, StageId::EyeDarkCircles);
+            if role_scale <= 1e-4 {
                 continue;
             }
             cancel.check()?;
@@ -210,6 +215,7 @@ impl Hyq {
             }
             faces.push(Face {
                 rect,
+                role_scale,
                 src,
                 mask,
                 eyes,
@@ -238,9 +244,13 @@ impl Hyq {
             let stride = (f.rect[2] - f.rect[0]) as usize;
             f.delta.clear();
             f.delta.resize(f.src.len(), 0);
+            let fd = d * f.role_scale;
+            if fd <= 0.001 {
+                continue;
+            }
             for (eye, residual) in &f.eyes {
                 cancel.check()?;
-                let ([x, y, w, h], q) = eye.encode(residual, d)?;
+                let ([x, y, w, h], q) = eye.encode(residual, fd)?;
                 for j in 0..h {
                     for i in 0..w {
                         let p = (j + y) * stride + i + x;

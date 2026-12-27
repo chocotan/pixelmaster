@@ -28,7 +28,7 @@ pub fn execute_session(
     let bundle = prepared.bundle;
     let raw = expected_model == TensorModel::RawNindBayer;
     let image = if raw { measure(RawPhase::InputCopy, || input_value(&bundle, 0))? } else { input_value(&bundle, 0)? };
-    let shrink_ro = crate::session::cuda_shrink_run_options()?;
+    let shrink_ro = crate::session::cuda_shrink_run_options_for_session(session)?;
     let outputs = if expected_model == TensorModel::Lama {
         let mask = input_value(&bundle, 1)?;
         let inputs = ort::inputs!["image" => image, "mask" => mask];

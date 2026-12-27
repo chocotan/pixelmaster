@@ -241,6 +241,7 @@ pub(crate) fn apply_neutral_gray_keep_texture(
     );
 }
 
+#[cfg(test)]
 pub(super) fn apply_neutral_gray_keep_texture_with_source(
     rgb: &mut [f32],
     base_rgba: &[u8],

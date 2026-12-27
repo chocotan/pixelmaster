@@ -27,6 +27,10 @@ impl Session {
     /// decoded-source LRU cache (`decoded_cache`) or eagerly restoring unpinned analysis
     /// before `pin_export_analysis` binds the export revision.
     pub fn open_for_export(&mut self, path: impl AsRef<Path>) -> Result<LoadedPhotoInfo> {
+        let _export_vram = self.enter_export_vram_scope();
+        if self.export_vram_plan().proactive_evict {
+            let _ = self.evict_caches_for_low_vram_export(true);
+        }
         self.open_source(
             path.as_ref(),
             false,
@@ -100,6 +104,7 @@ impl Session {
             engine.load_source(&decoded)?;
             readiness()
         };
+        engine.set_creative_look_source(Some(&path), raw_meta.as_ref())?;
         info.raw_denoise_unavailable_reason = ready.err().map(|error| format!("{error:#}"));
         info.raw_denoise_ready = info.raw_denoise_unavailable_reason.is_none();
         if populate_decoded_cache && !from_decode_cache {
@@ -145,6 +150,7 @@ impl Session {
             .unwrap_or_else(|p| p.into_inner()) = None;
         self.tools.reset_for_source(src_w, src_h);
         self.tools.ai_remove.unload_heavy_models();
+        self.tools.local_ai_models.unload();
         self.retouch.trim_on_photo_switch();
         self.sync.reset_for_photo();
         #[cfg(feature = "wgpu-backend")]

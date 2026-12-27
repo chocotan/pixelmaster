@@ -35,6 +35,7 @@ impl Export {
         pos.y += 58.;
         self.naming(ui, p, pos, photo);
         pos.y += 60.;
+        pos.y += self.metadata_privacy(ui, p, pos);
 
         let mut hdr_ok = true;
         if self.prefs.format == "exr" {
@@ -517,7 +518,7 @@ impl Export {
             (
                 false,
                 "自动递增防覆盖",
-                "遇到同名文件时自动追加 -1、-2 编号，避免覆盖已有成片",
+                "遇到同名文件时自动追加 _1、_2 编号，原子发布绝不覆盖已有成片或原图",
                 0,
             ),
             (
@@ -531,6 +532,9 @@ impl Export {
             let resp = target(ui, r, label, true).on_hover_text(tr(tip));
             if resp.clicked() {
                 self.prefs.overwrite = overwrite;
+                if std::env::var_os("PM_DESKTOP_TRACE").is_some() {
+                    eprintln!("[export-ui] overwrite={}", self.prefs.overwrite);
+                }
             }
             let active = self.prefs.overwrite == overwrite;
             if active {
@@ -550,6 +554,121 @@ impl Export {
                 },
             );
         }
+    }
+
+    fn metadata_privacy(&mut self, ui: &mut Ui, p: Palette, o: Pos2) -> f32 {
+        let is_exr = self.prefs.format == "exr";
+        let card_h = if is_exr { 44. } else { 78. };
+        let r = rect(o, 0., 2., CONTENT_W, card_h);
+        ui.painter()
+            .rect(r, 6, p.base, (1., p.line), StrokeKind::Inside);
+
+        if is_exr {
+            text(
+                ui,
+                r.min + vec2(10., 14.),
+                "元数据与隐私",
+                12.,
+                p.secondary,
+            );
+            truncate(
+                ui,
+                rect(r.min, 10., 24., CONTENT_W - 20., 16.),
+                tr("OpenEXR 仅写入线性 HDR 色彩元数据，不含相机 EXIF 或 GPS 位置。"),
+                FontId::proportional(10.5),
+                p.subtle,
+            );
+            return card_h + 6.;
+        }
+
+        text(
+            ui,
+            r.min + vec2(10., 13.),
+            "元数据与隐私",
+            11.5,
+            p.secondary,
+        );
+        let badge = if !self.prefs.include_metadata {
+            tr("已剥离全部 EXIF")
+        } else if self.prefs.strip_gps {
+            tr("已保护隐私 · 移除 GPS 与旧缩略图")
+        } else {
+            tr("保留相机 EXIF · 自动移除旧缩略图")
+        };
+        let badge_color = if !self.prefs.include_metadata || self.prefs.strip_gps {
+            p.success
+        } else {
+            p.subtle
+        };
+        ui.painter().text(
+            r.right_top() + vec2(-10., 13.),
+            Align2::RIGHT_CENTER,
+            badge,
+            FontId::proportional(10.5),
+            badge_color,
+        );
+
+        let row_rect = rect(r.min, 10., 25., CONTENT_W - 20., 24.);
+        let mut row_ui = ui.new_child(
+            egui::UiBuilder::new()
+                .id_salt("export-metadata-privacy")
+                .max_rect(row_rect)
+                .layout(egui::Layout::left_to_right(egui::Align::Center)),
+        );
+        row_ui.spacing_mut().item_spacing.x = 14.;
+        let prev_meta = self.prefs.include_metadata;
+        let prev_gps = self.prefs.strip_gps;
+        row_ui
+            .checkbox(
+                &mut self.prefs.include_metadata,
+                egui::RichText::new(tr("保留拍摄元数据 (EXIF)")).size(12.),
+            )
+            .on_hover_text(tr(
+                "保留机身、镜头、光圈快门与 ISO 信息；始终自动剥离精修前的旧 IFD1 缩略图。",
+            ));
+        row_ui
+            .add_enabled(
+                self.prefs.include_metadata,
+                egui::Checkbox::new(
+                    &mut self.prefs.strip_gps,
+                    egui::RichText::new(tr("移除 GPS 位置信息")).size(12.),
+                ),
+            )
+            .on_hover_text(tr(
+                "移除 EXIF 中的 GPS 经纬度与海拔标签，同时完整保留相机、镜头与曝光参数。",
+            ));
+        if self.prefs.include_metadata != prev_meta || self.prefs.strip_gps != prev_gps {
+            if std::env::var_os("PM_DESKTOP_TRACE").is_some() {
+                eprintln!(
+                    "[export-ui] include_metadata={} strip_gps={}",
+                    self.prefs.include_metadata, self.prefs.strip_gps
+                );
+            }
+            crate::trace::ui_trigger(
+                "export_option",
+                "metadata_privacy",
+                format!(
+                    "include_metadata={} strip_gps={}",
+                    self.prefs.include_metadata, self.prefs.strip_gps
+                ),
+            );
+        }
+
+        let hint = if !self.prefs.include_metadata {
+            tr("导出成片将不含任何 EXIF、GPS 或嵌入缩略图（仅保留 sRGB 色彩配置文件）。")
+        } else if self.prefs.strip_gps {
+            tr("隐私保护已开启：保留拍摄参数，彻底移除 GPS 位置与精修前旧缩略图。")
+        } else {
+            tr("提示：若公开发布照片，建议勾选「移除 GPS 位置信息」；旧缩略图已自动清除。")
+        };
+        truncate(
+            ui,
+            rect(r.min, 10., 54., CONTENT_W - 20., 16.),
+            hint,
+            FontId::proportional(10.5),
+            p.subtle,
+        );
+        card_h + 6.
     }
 
     fn status(&mut self, ui: &mut Ui, p: Palette, pos: Pos2) -> f32 {

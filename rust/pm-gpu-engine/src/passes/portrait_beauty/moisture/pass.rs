@@ -115,6 +115,7 @@ impl MoisturePass {
         for stage in &plan.stages {
             self.stage(
                 device, encoder, input, output, p, inputs, &plan, buffers, stage, false,
+                super::scale_step(plan.width, plan.height),
             )?;
         }
         Ok(())
@@ -122,6 +123,12 @@ impl MoisturePass {
     /// Native byte input/output with source_fields mask projection (aligned with zoomed ROI tiles,
     /// crop/rotate, liquify, and other S3 passes); HDR/alpha restore belongs to the factory.
     pub fn encode_byte(&self, device:&wgpu::Device, encoder:&mut wgpu::CommandEncoder, input:&wgpu::Texture, output:&wgpu::Texture, p:&MoistureParams, inputs:&MoistureInputs<'_>, resources:&MoistureResources<'_>)->Result<()> {
+        self.encode_byte_for_canvas(device, encoder, input, output, p, inputs, resources, [input.width(), input.height()])
+    }
+    /// Native byte input/output anchored to full-image `full_canvas` dimensions so tiled exports
+    /// apply the same physical smoothing scale as 2048px previews.
+    #[allow(clippy::too_many_arguments)]
+    pub fn encode_byte_for_canvas(&self, device:&wgpu::Device, encoder:&mut wgpu::CommandEncoder, input:&wgpu::Texture, output:&wgpu::Texture, p:&MoistureParams, inputs:&MoistureInputs<'_>, resources:&MoistureResources<'_>, full_canvas:[u32;2])->Result<()> {
         let plan=MoisturePlan::new(input.width(),input.height(),p,inputs.beauty.coverage)?;
         if plan.is_identity() {return Ok(());}
         inputs.beauty.validate(input.width(),input.height())?;
@@ -131,7 +138,8 @@ impl MoisturePass {
         }
         resources.validate(&plan)?;
         ensure!(plan.slots.iter().all(|s|s.bytes<=u64::from(device.limits().max_storage_buffer_binding_size)),"S3 moisture full-canvas packed buffer exceeds device binding bound");
-        for stage in &plan.stages {self.stage(device,encoder,input,output,p,inputs,&plan,resources,stage,true)?;}
+        let step=super::scale_step(full_canvas[0].max(plan.width), full_canvas[1].max(plan.height));
+        for stage in &plan.stages {self.stage(device,encoder,input,output,p,inputs,&plan,resources,stage,true,step)?;}
         Ok(())
     }
     #[allow(clippy::too_many_arguments)]
@@ -147,6 +155,7 @@ impl MoisturePass {
         r: &MoistureResources<'_>,
         stage: &Stage,
         byte: bool,
+        scale_step: u32,
     ) -> Result<()> {
         let mut dimensions = [[1u32; 2]; 4];
         for (i, dim) in dimensions.iter_mut().enumerate() {
@@ -170,7 +179,7 @@ impl MoisturePass {
                 dimensions[3][1],
             ],
             canvas: [plan.width, plan.height, plan.padded[0], plan.padded[1]],
-            controls: [p.face_amount / 100., p.body_amount / 100., 0., 0.],
+            controls: [p.face_amount / 100., p.body_amount / 100., 0., scale_step as f32],
         };
         let uniform = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("S3 fixed-point stage parameters"),

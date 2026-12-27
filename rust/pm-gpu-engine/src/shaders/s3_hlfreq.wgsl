@@ -41,7 +41,8 @@ fn triangular(@builtin(global_invocation_id) id:vec3u) {
     let xy=vec2i(id.xy);let r=i32(p.region.y);let axis=select(vec2i(1,0),vec2i(0,1),p.flags.x!=0u);
     var sum=vec3u(0u);
     for(var k=-r;k<=r;k++) {sum+=u32(r+1-abs(k))*load(xy+axis*k);}
-    textureStore(byte_out,xy,vec4u(sum/u32((r+1)*(r+1)),0u));
+    let denom=u32((r+1)*(r+1));
+    textureStore(byte_out,xy,vec4u((sum+(denom>>1u))/denom,0u));
 }
 // Each invocation owns an exact 32-pixel row segment; integer histogram restart is lossless.
 @compute @workgroup_size(32,1)
@@ -113,8 +114,9 @@ fn mean_finish(@builtin(global_invocation_id) id:vec3u) {
     for(var c=0u;c<3u;c++) {
         let a=mean64(lo0[c],hi0[c],count);let b=mean64(lo1[c],hi1[c],count);
         before[c]=a.x;after[c]=b.x;
-        // Body: retain the fractional low-minus-surface difference without rounding large sums to f32.
-        if p.flags.w!=0u && count>0u {
+        // Retain exact fractional low-minus-surface difference for both Face and Body ROIs
+        // so preview and 45MP export never suffer +-1 u8 integer-truncation DC jumps.
+        if count>0u {
             delta[c]=(f32(a.x)-f32(b.x))+(f32(a.y)-f32(b.y))/f32(count);
         }
     }
@@ -215,12 +217,14 @@ fn surface_joint_rgb_1d(@builtin(global_invocation_id) id:vec3u) {
     if r<=0 || rng<=0. {textureStore(byte_out,xy,vec4u(c_u,0u));return;}
     let axis=select(vec2i(1,0),vec2i(0,1),p.flags.x!=0u);
     let inv_span=1./(rng*2.05);
+    let inv_r=1./f32(r+1);
     var num=vec3f(0.);
     var den=0.;
     for(var k=-r;k<=r;k++) {
         let q_f=vec3f(load(xy+axis*k));
         let dm=length(q_f-c_f)*0.57735027;
-        let w=max(0.,1.-dm*inv_span);
+        let ws=1.-f32(abs(k))*inv_r;
+        let w=max(0.,1.-dm*inv_span)*ws;
         if w>0. {
             num+=q_f*w;
             den+=w;
@@ -247,24 +251,15 @@ fn reconstruct_face_roi(@builtin(global_invocation_id) id:vec3u) {
     let before_stat=textureLoad(statistics,vec2i(0,0),0);
     var dy_mean=0.;
     if before_stat.a>0u && p.region.z>0u {
-        var dy=0.;
-        if p.flags.w!=0u {
-            dy=bitcast<f32>(textureLoad(statistics,vec2i(2,0),0).g);
-        } else {
-            let after_stat=textureLoad(statistics,vec2i(1,0),0);
-            let yb=0.299*f32(before_stat.r)+0.587*f32(before_stat.g)+0.114*f32(before_stat.b);
-            let ya=0.299*f32(after_stat.r)+0.587*f32(after_stat.g)+0.114*f32(after_stat.b);
-            dy=yb-ya;
-        }
-        let raw_dy=clamp(dy,-6.,6.);
-        if abs(raw_dy)>=0.25 {dy_mean=raw_dy;}
+        let dy=bitcast<f32>(textureLoad(statistics,vec2i(2,0),0).g);
+        dy_mean=clamp(dy,-6.,6.);
     }
     let surf_restored=clamp(surf_f+vec3f(dy_mean),vec3f(0.),vec3f(255.));
     let state318_perm=f32(rm.g)*INV255;
     let restored_low=mix(low_f,surf_restored,state318_perm);
     let face_area_pct=bitcast<f32>(p.flags.z);
     // Body regions without a detected face (`face_area_pct < 0`) keep detailScale = 1.0.
-    let scale=select(0.3+clamp((face_area_pct-1.)*0.25,0.,1.)*0.4,1.,face_area_pct<0.);
+    let scale=select(0.55+clamp((face_area_pct-1.)*0.25,0.,1.)*0.35,1.,face_area_pct<0.);
     var gain=(2.*p.controls.y-1.)*scale+1.;
     if p.flags.w!=0u && gain>1. {
         gain=1.+(gain-1.)*smoothstep(0.,0.5,state318_perm);
@@ -273,7 +268,7 @@ fn reconstruct_face_roi(@builtin(global_invocation_id) id:vec3u) {
     let h_mag=max(abs(high.r),max(abs(high.g),abs(high.b)));
     var eff_gain=gain;
     if gain>1. {
-        let h_rel=h_mag*(1./14.);
+        let h_rel=max(0.,h_mag-6.)*(1./28.);
         let damp=1./(1.+h_rel*h_rel);
         eff_gain=1.+(gain-1.)*damp;
     }
@@ -281,7 +276,7 @@ fn reconstruct_face_roi(@builtin(global_invocation_id) id:vec3u) {
     let ring_excess=max(0.,h_mag-7.)*(1./12.);
     let ring_keep=select(1.,1./(1.+ring_excess*ring_excess),dot(high,low_delta)>0.);
     let safe_low=low_f+low_delta*ring_keep;
-    let d=select(0.5+(amount-0.3)/0.7*0.5,amount/0.3*0.5,amount<=0.3);
+    let d=clamp(amount,0.,1.);
     let rec=clamp(high*eff_gain+safe_low,vec3f(0.),vec3f(255.));
     let blend=mix(src_f,rec,d);
     let pure_mask=f32(rm.r)*INV255;

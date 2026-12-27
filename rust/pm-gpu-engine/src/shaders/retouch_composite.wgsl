@@ -195,7 +195,10 @@ fn composite_patch(@builtin(global_invocation_id) id: vec3u) {
             let t_val = clamp(p.weights1.x, 0., 1.);
             let base_u = max(mm.y, mm.z);
             let rem = max(mm.x - base_u, 0.);
-            let alpha = clamp(deg * (max(mm.y * a_val, mm.z * f_val) + rem * (a_val * f_val)), 0., 1.) * feather;
+            let raw_p = clamp(max(mm.y * a_val, mm.z * f_val) + rem * (a_val * f_val), 0., 1.);
+            let db_t = clamp((raw_p - 0.12) / 0.14, 0., 1.);
+            let eff_p = raw_p * (db_t * db_t * (3. - 2. * db_t));
+            let alpha = clamp(deg * eff_p, 0., 1.) * feather;
             if alpha > 1e-4 {
                 var hf = vec3f(0.);
                 if (flags & FLAG_HAS_HIGH_FREQ) != 0u && t_val > 0. {
@@ -212,9 +215,8 @@ fn composite_patch(@builtin(global_invocation_id) id: vec3u) {
         }
     } else if mode == MODE_BODY_NEUTRAL_GRAY_SAT {
         let bm = select(mask_val, bilerp_s(body_mask_tex, i0, i1, t), (flags & FLAG_HAS_BODY_MASK) != 0u) * feather;
-        let twice_m = 2.0 * bm;
-        if twice_m > 1e-6 && deg > 0. {
-            let ratio = clamp(twice_m * deg, 0., 1.) / clamp(twice_m, 0., 1.);
+        if bm > 1e-6 && deg > 0. {
+            let ratio = clamp(deg, 0., 1.);
             out_canon = clamp(canon + (delta_raw * feather) * ratio, vec3f(0.), vec3f(1.));
         }
     } else if mode == MODE_WOCAN_KEEP || mode == MODE_MASK_SUPPORT_ONLY {

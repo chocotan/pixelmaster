@@ -57,6 +57,7 @@ pub(crate) struct LoadedDocument {
     pub source_sha256: Option<[u8; 32]>,
     pub custom_masks_digest: std::sync::Mutex<[u8; 32]>,
     pub custom_masks_need_analysis: std::sync::atomic::AtomicBool,
+    pub local_ai: std::sync::Mutex<crate::masks::ai_local::LocalAiMaskState>,
     pub remove_ops_digest: [u8; 32],
     pub has_unkeyed_auxiliary_state: bool,
     pub dcp_content_sha256: Option<[u8; 32]>,
@@ -232,6 +233,10 @@ impl LoadedDocument {
             .custom_masks_digest
             .lock()
             .unwrap_or_else(|p| p.into_inner()) = [0; 32];
+        self.local_ai
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clear();
         self.remove_ops_digest = [0; 32];
         self.has_unkeyed_auxiliary_state = false;
         self.dcp_content_sha256 = None;
@@ -263,15 +268,23 @@ impl LoadedDocument {
 /// kept synchronized with the active Halide renderer session.
 pub(crate) struct RendererSyncState {
     pub active_dcp_key: Option<(String, i32)>,
+    pub active_dcp_wb: Option<(i32, i32)>,
     pub active_dcp_stamp: Option<(u64, std::time::SystemTime)>,
     #[cfg(feature = "wgpu-backend")]
     pub raw_owned: crate::pipeline::raw_owned::State,
     pub dcp_cache: HashMap<String, Arc<DcpProfile>>,
-    /// Cached 100%-strength linear DCP output `(path, sha256, base_ptr, image)` so dragging
+    /// Cached 100%-strength linear DCP output `(path, sha256, base_ptr, wb_key, image)` so dragging
     /// `profile_amount` linearly blends in-place instead of re-evaluating 3D HSV/Look/Curve tables.
-    pub dcp_100_cache: Option<(String, Option<[u8; 32]>, usize, Arc<pm_engine::DecodedImage>)>,
+    pub dcp_100_cache: Option<(
+        String,
+        Option<[u8; 32]>,
+        usize,
+        Option<(i32, i32)>,
+        Arc<pm_engine::DecodedImage>,
+    )>,
     pub preview_hlf: pm_cache::WeakOwnerCache<PhotoAnalysis, Arc<crate::masks::HlfAtlas>>,
     pub last_active_face: f32,
+    pub last_makeup_protect: bool,
     pub skin_texture: Option<crate::masks::skin_texture::Published>,
     pub last_geometry_sig: Vec<f32>,
     pub gingiva_key: Option<(u64, u32, [u32; 2])>,
@@ -282,6 +295,8 @@ pub(crate) struct RendererSyncState {
     pub last_optical_request: Option<pm_engine::optical::OpticalBakeRequest>,
     pub active_optical_lut: Option<Arc<pm_render_contract::OpticalCorrectionLut>>,
     pub last_curves_sig: String,
+    pub last_local_pro_grading_sig: Option<u64>,
+    pub last_global_lut_path: Option<Option<PathBuf>>,
     pub last_global_curves: Option<crate::types::CurveBank>,
     pub last_local_curves: HashMap<u8, crate::types::CurveBank>,
     pub denoise_ready: Option<(u64, u64, [u8; 32])>,
@@ -294,6 +309,7 @@ impl Default for RendererSyncState {
     fn default() -> Self {
         Self {
             active_dcp_key: None,
+            active_dcp_wb: None,
             active_dcp_stamp: None,
             #[cfg(feature = "wgpu-backend")]
             raw_owned: crate::pipeline::raw_owned::State::default(),
@@ -301,6 +317,7 @@ impl Default for RendererSyncState {
             dcp_100_cache: None,
             preview_hlf: pm_cache::WeakOwnerCache::new(4),
             last_active_face: -2.0,
+            last_makeup_protect: false,
             skin_texture: None,
             last_geometry_sig: Vec::new(),
             gingiva_key: None,
@@ -311,6 +328,8 @@ impl Default for RendererSyncState {
             last_optical_request: None,
             active_optical_lut: None,
             last_curves_sig: String::new(),
+            last_local_pro_grading_sig: None,
+            last_global_lut_path: None,
             last_global_curves: None,
             last_local_curves: HashMap::new(),
             denoise_ready: None,
@@ -325,11 +344,13 @@ impl RendererSyncState {
     /// Reset per-photo dirty signatures and preview cache while retaining parsed DCP files.
     pub fn reset_for_photo(&mut self) {
         self.active_dcp_key = None;
+        self.active_dcp_wb = None;
         self.active_dcp_stamp = None;
         self.dcp_100_cache = None;
         #[cfg(feature = "wgpu-backend")]
         self.raw_owned.reset_for_photo();
         self.last_active_face = -2.0;
+        self.last_makeup_protect = false;
         self.skin_texture = None;
         self.last_geometry_sig.clear();
         self.body_support_sig.clear();
@@ -339,6 +360,8 @@ impl RendererSyncState {
         self.last_optical_request = None;
         self.active_optical_lut = None;
         self.last_curves_sig.clear();
+        self.last_local_pro_grading_sig = None;
+        self.last_global_lut_path = None;
         self.last_global_curves = None;
         self.last_local_curves.clear();
         self.denoise_ready = None;
@@ -363,6 +386,7 @@ pub(crate) struct ManualToolsState {
     pub liquify: liquify::LiquifyState,
     pub repair: repair::RepairState,
     pub ai_remove: ai_remove::AiRemoveRuntime,
+    pub local_ai_models: crate::masks::ai_local::LocalAiModels,
 }
 
 impl ManualToolsState {
@@ -376,6 +400,7 @@ impl ManualToolsState {
         self.liquify = liquify::LiquifyState::default();
         self.repair = repair::RepairState::default();
         self.ai_remove.reset_all();
+        self.local_ai_models.unload();
     }
 
     pub fn is_active(&self) -> bool {

@@ -61,7 +61,7 @@ fn source(w: u32, h: u32, value: f32) -> Vec<u8> {
         .collect()
 }
 fn record(mask: u32, exposure: f32, dehaze: f32) -> LocalControlRecord {
-    let mut values = [0.; 12];
+    let mut values = [0.; pm_render_contract::LOCAL_ADJUSTMENT_VALUE_COUNT];
     values[0] = exposure;
     values[9] = dehaze;
     LocalControlRecord {

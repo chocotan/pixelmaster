@@ -1,8 +1,8 @@
 //! GPU replacement for runtime/local_controls.h. Outputs remain in source space.
-pub use crate::uniforms::local::LocalControlRecord;
+pub use crate::uniforms::local::{LocalControlRecord, LOCAL_CONTROL_LAYERS};
 use crate::uniforms::local::{validate_records, LocalControlParams};
 use anyhow::{ensure, Result};
-use pm_render_contract::RenderPurpose;
+use pm_render_contract::{RenderPurpose, CUSTOM_MASK_SLOTS};
 use wgpu::util::DeviceExt;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -118,7 +118,10 @@ pub fn control_extent(
     if ai.channels != 69 { ai.byte_len()?; }
     if let Some(custom) = custom {
         custom.byte_len()?;
-        ensure!(custom.channels <= 8, "custom mask supports at most 8 channels");
+        ensure!(
+            custom.channels <= CUSTOM_MASK_SLOTS as u32,
+            "custom mask supports at most {CUSTOM_MASK_SLOTS} channels"
+        );
     }
     let custom = custom.unwrap_or(MaskMetadata {
         width: 1,
@@ -181,7 +184,7 @@ impl LocalControlsPass {
             entries: &[
                 buffer(0, false, 4),
                 buffer(1, false, 4),
-                buffer(2, false, 56),
+                buffer(2, false, std::mem::size_of::<LocalControlRecord>() as u64),
                 buffer(3, true, 48),
                 image(4, true),
                 image(5, false),
@@ -230,14 +233,17 @@ impl LocalControlsPass {
         validate_mask(device, ai)?;
         if let Some(custom) = custom {
             validate_mask(device, custom)?;
-            ensure!(custom.metadata.channels <= 8, "custom mask supports at most 8 channels");
+            ensure!(
+                custom.metadata.channels <= CUSTOM_MASK_SLOTS as u32,
+                "custom mask supports at most {CUSTOM_MASK_SLOTS} channels"
+            );
         }
         let extent = if records.is_empty() {
             (1, 1)
         } else {
             control_extent(target, ai.metadata, custom.map(|m| m.metadata), purpose)?
         };
-        validate_output(controls, extent, 3)?;
+        validate_output(controls, extent, LOCAL_CONTROL_LAYERS)?;
         validate_output(weight, extent, 1)?;
         ensure!(controls != weight, "local control and weight outputs must be distinct");
         let custom_meta = custom.map(|m| m.metadata).unwrap_or(MaskMetadata {
@@ -265,7 +271,7 @@ impl LocalControlsPass {
             contents: bytemuck::bytes_of(&parameters),
             usage: wgpu::BufferUsages::UNIFORM,
         });
-        let zero = [0u8; 56];
+        let zero = [0u8; std::mem::size_of::<LocalControlRecord>()];
         let record_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("local control records"),
             contents: if records.is_empty() {

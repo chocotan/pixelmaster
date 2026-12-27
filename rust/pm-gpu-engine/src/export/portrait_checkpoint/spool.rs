@@ -25,7 +25,6 @@ impl ByteSpool {
         edge: u32,
         reservation: Option<std::sync::Arc<super::Reservation>>,
     ) -> Result<Self> {
-        ensure!(cfg!(unix), "checkpoint private spool unsupported: no verified safe file identity/delete on this platform");
         ensure!(edge > 0 && edge <= 1024, "invalid spool tile edge");
         let full = SourceWindow {
             origin: [0, 0],

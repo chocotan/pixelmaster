@@ -75,7 +75,7 @@ impl Session {
                 limitations: [
                     "HDR must be enabled; HDR preview remains tone-mapped RGBA8 sRGB",
                     "Active float overlays, AI retouch and manual tool composition are unsupported",
-                    "Bounded 100MP file export requires wgpu, Linux private spools and sufficient resource budgets",
+                    "Bounded 100MP file export requires wgpu, verified private spools and sufficient resource budgets",
                 ].map(String::from).into(),
             },
             renderer_identity: self.engine.as_ref().map(|engine| engine.backend_identity().clone()),
@@ -83,7 +83,7 @@ impl Session {
                 ("halide", false, vec!["Retired; renderBackend=halide returns an error".into()]),
                 ("wgpu", cfg!(feature = "wgpu-backend"), vec![
                     "Requires a compatible GPU at first use".into(),
-                    format!("Full-frame pixel-buffer APIs are limited to {}x{} and {} pixels; bounded 100MP file export requires Linux private spools and sufficient resource budgets",
+                    format!("Full-frame pixel-buffer APIs are limited to {}x{} and {} pixels; bounded 100MP file export requires verified private spools and sufficient resource budgets",
                         pm_render_contract::MAX_PREVIEW_WIDTH, pm_render_contract::MAX_PREVIEW_HEIGHT,
                         pm_render_contract::MAX_PREVIEW_PIXELS),
                 ]),
@@ -227,6 +227,10 @@ pub(super) fn loaded_photo_info(
     } else {
         None
     };
+    let sony_sr2 = {
+        let summary = pm_engine::sony_sr2::probe_sony_sr2_summary(path);
+        (!summary.native_looks.is_empty()).then_some(summary)
+    };
     LoadedPhotoInfo {
         path: path.display().to_string(),
         width: decoded.width,
@@ -252,5 +256,6 @@ pub(super) fn loaded_photo_info(
         optical,
         wb_presets,
         default_dcp_path,
+        sony_sr2,
     }
 }

@@ -148,15 +148,58 @@ impl SourcePyramid {
         pool: &mut TexturePool,
     ) -> Result<()> {
         ensure!(self.mips.is_empty(), "source proxies already uploaded");
+        // Under tight-VRAM export, skip uploading preview-only GPU mips for resident f16 sources
+        // (bounded tiled export gathers directly from `self.host` and computes guide mips on demand).
+        if pool.should_defer_preview_mips() && !self.is_f32() && !self.host.is_empty() {
+            return Ok(());
+        }
+        let sync_each_mip = pool.is_pressure_or_export_active();
         let mut textures = Vec::new();
-        let mut transfers = Vec::new();
-        let mut write = |key: TextureKey, bytes: &[u8], bpp| -> Result<()> {
-            let transfer = pool.reserve_transfer(bytes.len() as u64)?;
-            let texture = pool.acquire(device, key)?;
-            write_f16(queue, &texture.texture, key.width, key.height, bytes, bpp);
-            transfers.push(transfer);
+        let mut write = |key: TextureKey, bytes: &[u8], bpp: u32| -> Result<()> {
+            let mut texture = pool.acquire(device, key)?;
+            let upload_res = (|| -> Result<()> {
+                const STRIP_ROWS: u32 = 512;
+                let row_bytes = key.width as usize * bpp as usize;
+                let mut y = 0u32;
+                while y < key.height {
+                    let strip_h = STRIP_ROWS.min(key.height - y);
+                    let start = y as usize * row_bytes;
+                    let end = (y + strip_h) as usize * row_bytes;
+                    let mut transfer = pool.reserve_transfer((end - start) as u64)?;
+                    queue.write_texture(
+                        wgpu::TexelCopyTextureInfo {
+                            texture: &texture.texture,
+                            mip_level: 0,
+                            origin: wgpu::Origin3d { x: 0, y, z: 0 },
+                            aspect: wgpu::TextureAspect::All,
+                        },
+                        &bytes[start..end],
+                        wgpu::TexelCopyBufferLayout {
+                            offset: 0,
+                            bytes_per_row: Some(row_bytes as u32),
+                            rows_per_image: Some(strip_h),
+                        },
+                        wgpu::Extent3d {
+                            width: key.width,
+                            height: strip_h,
+                            depth_or_array_layers: 1,
+                        },
+                    );
+                    let idx = queue.submit([]);
+                    pool.confirm_upload(
+                        std::slice::from_mut(&mut texture),
+                        std::slice::from_mut(&mut transfer),
+                    );
+                    if sync_each_mip {
+                        device.poll(wgpu::Maintain::WaitForSubmissionIndex(idx));
+                    }
+                    drop(transfer);
+                    y += strip_h;
+                }
+                Ok(())
+            })();
             textures.push(texture);
-            Ok(())
+            upload_res
         };
         let result = (|| -> Result<()> {
             if self.is_f32() || !self.linear_mips.is_empty() {
@@ -182,10 +225,6 @@ impl SourcePyramid {
             }
             Ok(())
         })();
-        if !textures.is_empty() {
-            queue.submit([]);
-            pool.confirm_upload(&mut textures, &mut transfers);
-        }
         if let Err(error) = result {
             for texture in textures { pool.discard(texture); }
             return Err(error);

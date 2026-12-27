@@ -1,7 +1,51 @@
 use super::uniforms::Slot;
 use crate::aux::local_controls::MaskMetadata;
 use anyhow::{ensure, Result};
-use pm_render_contract::{CustomMaskGeometry, CustomMaskRequest, MAX_CUSTOM_MASK_PRIMITIVES};
+use pm_render_contract::{
+    CustomMaskGeometry, CustomMaskRequest, CUSTOM_MASK_SLOTS, MAX_CUSTOM_MASK_PRIMITIVES,
+};
+
+/// Pack `(plane_id, width, height, alpha_u8)` planes into the self-describing u32 storage
+/// buffer consumed by `aux_custom_mask.wgsl` (`@binding(6) raster_planes`):
+/// `[count, 0, (plane_id, w, h, byte_offset) * count, u8_alpha_payload...]` (4-byte aligned).
+pub fn pack_raster_planes(planes: &[(u16, u32, u32, &[u8])]) -> Result<Vec<u8>> {
+    let mut out = Vec::new();
+    let count = u32::try_from(planes.len()).map_err(|_| anyhow::anyhow!("too many raster planes"))?;
+    out.extend_from_slice(&count.to_le_bytes());
+    out.extend_from_slice(&0u32.to_le_bytes());
+    let header_bytes = (2usize + planes.len() * 4) * 4;
+    let mut payload_offset = header_bytes;
+    let mut offsets = Vec::with_capacity(planes.len());
+    for &(plane_id, w, h, alpha) in planes {
+        let expected = (w as usize)
+            .checked_mul(h as usize)
+            .ok_or_else(|| anyhow::anyhow!("raster plane dimension overflow"))?;
+        ensure!(
+            w > 0 && h > 0 && alpha.len() == expected,
+            "raster plane {plane_id} length mismatch ({} != {w}x{h})",
+            alpha.len()
+        );
+        let off_u32 = u32::try_from(payload_offset)
+            .map_err(|_| anyhow::anyhow!("raster plane byte offset overflow"))?;
+        offsets.push(off_u32);
+        payload_offset = payload_offset
+            .checked_add(alpha.len().div_ceil(4) * 4)
+            .ok_or_else(|| anyhow::anyhow!("raster plane pool size overflow"))?;
+    }
+    for (&(plane_id, w, h, _), &off) in planes.iter().zip(&offsets) {
+        out.extend_from_slice(&u32::from(plane_id).to_le_bytes());
+        out.extend_from_slice(&w.to_le_bytes());
+        out.extend_from_slice(&h.to_le_bytes());
+        out.extend_from_slice(&off.to_le_bytes());
+    }
+    for &(_, _, _, alpha) in planes {
+        out.extend_from_slice(alpha);
+        while out.len() % 4 != 0 {
+            out.push(0);
+        }
+    }
+    Ok(out)
+}
 
 /// Identity for the bank only. Diagnostic overlays must also be keyed by their
 /// slot/transform; they can be regenerated directly from a resident bank.
@@ -12,17 +56,26 @@ pub struct MaskKey {
     pub mask_revision: u64,
     /// Semantic bank version must be part of cache invalidation.
     pub semantic_revision: u64,
+    /// Raster plane pool version must invalidate cached banks using `CustomMaskGeometry::Raster`.
+    pub raster_revision: u64,
     pub controls_hash: u64,
 }
 pub struct PreparedMask {
     pub(crate) request: CustomMaskRequest,
     pub(crate) records: Vec<[f32; 16]>,
-    pub(crate) slots: [Slot; 8],
+    pub(crate) slots: [Slot; CUSTOM_MASK_SLOTS],
     pub(crate) key: MaskKey,
     pub(crate) ranges: bool,
 }
 impl PreparedMask {
     pub fn new(request: &CustomMaskRequest, semantic_revision: u64) -> Result<Self> {
+        Self::new_with_raster(request, semantic_revision, 0)
+    }
+    pub fn new_with_raster(
+        request: &CustomMaskRequest,
+        semantic_revision: u64,
+        raster_revision: u64,
+    ) -> Result<Self> {
         request.validate()?;
         ensure!(
             !request.document.requires_semantics() || semantic_revision != 0,
@@ -52,6 +105,11 @@ impl PreparedMask {
             source_revision: request.source_revision,
             mask_revision: request.mask_revision,
             semantic_revision,
+            raster_revision: if request.document.requires_raster_planes() {
+                raster_revision
+            } else {
+                0
+            },
             controls_hash: hash,
         };
         let ranges = request
@@ -82,10 +140,14 @@ impl PreparedMask {
     }
     pub fn metadata(&self) -> MaskMetadata {
         let e = self.request.proxy_extent();
+        let channels = self
+            .request
+            .document
+            .active_channel_count(self.request.diagnostic_slot) as u32;
         MaskMetadata {
             width: e.width,
             height: e.height,
-            channels: 8,
+            channels,
         }
     }
     pub fn source_extent(&self) -> (u32, u32) {
@@ -120,8 +182,9 @@ impl PreparedMask {
             .overlay_descriptor()?
             .map_or(0, |d| u64::from(d.width) * u64::from(d.height) * 4);
         let scratch_bytes = self.records.len() as u64 * 64
-            + 256
+            + (CUSTOM_MASK_SLOTS as u64) * std::mem::size_of::<Slot>() as u64
             + 32
+            + 8
             + if self.request.diagnostic_slot.is_some() {
                 48
             } else {

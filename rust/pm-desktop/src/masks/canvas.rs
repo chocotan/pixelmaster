@@ -1,13 +1,15 @@
 mod guides;
 mod radial;
 
-use super::{document, edit::save, is_editing_text, Geometry, Masks, Operation, Tool};
-use crate::i18n::tr;
+use super::{
+    document, edit::save, is_editing_text, Geometry, Masks, Operation, PendingAiMaskKind, Tool,
+};
+use crate::{i18n::tr, render::LocalAiMaskRequest, style::ACCENT};
 use anyhow::{ensure, Context, Result};
 use egui::{
-    self, vec2, CursorIcon, Key, Painter,
+    self, pos2, vec2, Align2, Color32, CursorIcon, FontId, Key, Painter,
     PointerButton::{Primary, Secondary},
-    Pos2, Rect, Response, Vec2,
+    Pos2, Rect, Response, Stroke, StrokeKind, Vec2,
 };
 use pm_engine::{
     crop::{CropFrame, SourceSize},
@@ -219,13 +221,18 @@ impl Masks {
         worker: &crate::render::Worker,
     ) -> bool {
         self.sync_selection(photo);
+        let polled = self.poll_ai_mask(&response.ctx, photo);
+        if self.smart_selectable() {
+            return self.smart_select_canvas(response, painter, rect, photo, source, worker)
+                || polled;
+        }
         let Some(i) = self.selected else {
             self.hovering_handle = false;
-            return false;
+            return polled;
         };
         if !self.drawable() {
             self.hovering_handle = false;
-            return false;
+            return polled;
         }
         let visible = rect.intersect(painter.clip_rect());
         if !rect.is_finite() || !visible.is_positive() {
@@ -270,7 +277,7 @@ impl Masks {
                 )
             });
         match result {
-            Ok(changed) => changed,
+            Ok(changed) => changed || polled,
             Err(e) => {
                 self.drag = None;
                 self.pick = None;
@@ -279,9 +286,252 @@ impl Masks {
                     self.error = Some(message);
                     response.ctx.request_repaint();
                 }
-                false
+                polled
             }
         }
+    }
+
+    fn smart_select_canvas(
+        &mut self,
+        response: &Response,
+        painter: &Painter,
+        rect: Rect,
+        photo: &mut PhotoEntry,
+        source: SourceSize,
+        worker: &crate::render::Worker,
+    ) -> bool {
+        self.hovering_handle = false;
+        let visible = rect.intersect(painter.clip_rect());
+        if !rect.is_finite() || !visible.is_positive() {
+            self.smart_select.box_drag = None;
+            return false;
+        }
+        let frame = match photo.params.crop.frame(source) {
+            Ok(f) => f,
+            Err(_) => return false,
+        };
+        if (self.projection_stale || self.projection.is_none()) && !self.dragging() {
+            match worker.mask_projection(photo) {
+                Ok(Some(fresh)) => {
+                    self.projection = Some(fresh);
+                    self.projection_stale = false;
+                }
+                Ok(None) => {
+                    response
+                        .ctx
+                        .request_repaint_after(std::time::Duration::from_millis(16));
+                }
+                Err(_) => {}
+            }
+        }
+        let Some(projection) = self.projection.clone() else {
+            return false;
+        };
+        let view = View {
+            rect,
+            frame,
+            source,
+            projection,
+        };
+        let clipped = painter.with_clip_rect(visible);
+
+        // Paint instant SAM 2 preview overlay if no committed custom slot overlay is active yet.
+        if self.effective_overlay() && self.smart_select.slot.is_none() {
+            if let Some(tex) = &self.smart_select.live_overlay {
+                clipped.image(
+                    tex.id(),
+                    rect,
+                    Rect::from_min_max(Pos2::ZERO, pos2(1.0, 1.0)),
+                    Color32::WHITE,
+                );
+            }
+        }
+
+        // Paint committed bounding box & positive/negative point markers.
+        if let Some([x0, y0, x1, y1]) = self.smart_select.box_norm {
+            if let (Some(a), Some(b)) = (view.display([x0, y0]), view.display([x1, y1])) {
+                let box_rect = Rect::from_two_pos(a, b);
+                clipped.rect_stroke(
+                    box_rect,
+                    2.0,
+                    Stroke::new(1.5_f32, ACCENT),
+                    StrokeKind::Inside,
+                );
+            }
+        }
+        const POS_GREEN: Color32 = Color32::from_rgb(34, 197, 94);
+        const NEG_BLUE: Color32 = Color32::from_rgb(56, 189, 248);
+        for pt in &self.smart_select.points {
+            if let Some(center) = view.display([pt.x, pt.y]) {
+                let fill = if pt.positive { POS_GREEN } else { NEG_BLUE };
+                clipped.circle_filled(center, 6.8, Color32::from_black_alpha(150));
+                clipped.circle_filled(center, 5.4, fill);
+                clipped.circle_stroke(center, 5.4, Stroke::new(1.5_f32, Color32::WHITE));
+                clipped.text(
+                    center,
+                    Align2::CENTER_CENTER,
+                    if pt.positive { "+" } else { "−" },
+                    FontId::proportional(10.0),
+                    Color32::WHITE,
+                );
+            }
+        }
+
+        let ctx = &response.ctx;
+        let busy = self.ai_mask_busy().is_some();
+        let hover = response.hover_pos().filter(|p| visible.contains(*p));
+        if hover.is_some() {
+            ctx.set_cursor_icon(if busy {
+                CursorIcon::Wait
+            } else {
+                CursorIcon::Crosshair
+            });
+        }
+        if busy {
+            self.smart_select.box_drag = None;
+            return false;
+        }
+
+        let (
+            primary_pressed,
+            primary_down,
+            primary_released,
+            secondary_pressed,
+            alt,
+            escape,
+            origin,
+            pos,
+        ) = ctx.input(|s| {
+            let p = &s.pointer;
+            (
+                p.button_pressed(Primary),
+                p.primary_down(),
+                p.button_released(Primary),
+                p.button_pressed(Secondary),
+                s.modifiers.alt,
+                s.key_pressed(Key::Escape),
+                p.press_origin(),
+                crate::widgets::gesture_position(s),
+            )
+        });
+
+        if escape && self.draft.is_none() && !is_editing_text(ctx) {
+            self.smart_select.box_drag = None;
+            ctx.request_repaint();
+            return false;
+        }
+
+        // Right-click adds a negative exclusion point once on button press.
+        let secondary_hit = secondary_pressed && hover.is_some();
+        if secondary_hit {
+            if let Some(p) = origin.or(pos).or(hover).filter(|p| visible.contains(*p)) {
+                if let Some([x, y]) = view.source_clamped(p) {
+                    self.smart_select.points.push(pm_sdk::Sam2Point {
+                        x,
+                        y,
+                        positive: false,
+                    });
+                    crate::trace::ui_trigger(
+                        "mask_smart_select",
+                        "point_neg_right",
+                        format!("{x:.3},{y:.3}"),
+                    );
+                    self.request_ai_mask(
+                        photo,
+                        worker,
+                        PendingAiMaskKind::SmartObject,
+                        LocalAiMaskRequest::SmartObject {
+                            points: self.smart_select.points.clone(),
+                            box_norm: self.smart_select.box_norm,
+                        },
+                    );
+                    ctx.request_repaint();
+                }
+            }
+            return false;
+        }
+
+        // Primary press starts either a click point or a drag-box gesture.
+        let primary_hit = response.is_pointer_button_down_on()
+            || response.clicked_by(Primary)
+            || response.drag_started_by(Primary);
+        if primary_pressed && primary_hit {
+            if let Some(p) = origin.or(pos).or(hover).filter(|p| visible.contains(*p)) {
+                self.smart_select.box_drag = Some((p, p));
+            }
+        }
+
+        if let Some((start, mut current)) = self.smart_select.box_drag.take() {
+            if let Some(p) = pos.or(hover) {
+                current = visible.clamp(p);
+            }
+            let dist = start.distance(current);
+            if dist >= 5.0 {
+                let drag_rect = Rect::from_two_pos(start, current);
+                clipped.rect(
+                    drag_rect,
+                    2.0,
+                    ACCENT.gamma_multiply(0.14),
+                    Stroke::new(1.6_f32, ACCENT),
+                    StrokeKind::Inside,
+                );
+            }
+            let completed = primary_released || response.clicked_by(Primary);
+            if primary_down && !completed {
+                self.smart_select.box_drag = Some((start, current));
+                return false;
+            }
+            if completed {
+                if dist >= 5.0 {
+                    if let (Some(a), Some(b)) =
+                        (view.source_clamped(start), view.source_clamped(current))
+                    {
+                        let bx = [
+                            a[0].min(b[0]),
+                            a[1].min(b[1]),
+                            a[0].max(b[0]),
+                            a[1].max(b[1]),
+                        ];
+                        self.smart_select.box_norm = Some(bx);
+                        crate::trace::ui_trigger(
+                            "mask_smart_select",
+                            "box",
+                            format!("{:.3},{:.3},{:.3},{:.3}", bx[0], bx[1], bx[2], bx[3]),
+                        );
+                        self.request_ai_mask(
+                            photo,
+                            worker,
+                            PendingAiMaskKind::SmartObject,
+                            LocalAiMaskRequest::SmartObject {
+                                points: self.smart_select.points.clone(),
+                                box_norm: self.smart_select.box_norm,
+                            },
+                        );
+                    }
+                } else if let Some([x, y]) = view.source_clamped(start) {
+                    let positive = !alt;
+                    self.smart_select
+                        .points
+                        .push(pm_sdk::Sam2Point { x, y, positive });
+                    crate::trace::ui_trigger(
+                        "mask_smart_select",
+                        if positive { "point_pos" } else { "point_neg_alt" },
+                        format!("{x:.3},{y:.3}"),
+                    );
+                    self.request_ai_mask(
+                        photo,
+                        worker,
+                        PendingAiMaskKind::SmartObject,
+                        LocalAiMaskRequest::SmartObject {
+                            points: self.smart_select.points.clone(),
+                            box_norm: self.smart_select.box_norm,
+                        },
+                    );
+                }
+                ctx.request_repaint();
+            }
+        }
+        false
     }
 
     fn interact(

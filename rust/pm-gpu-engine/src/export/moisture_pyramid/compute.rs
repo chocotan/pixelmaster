@@ -70,8 +70,8 @@ impl PyramidPlan {
     ) -> Result<PyramidCandidate> {
         check(ctx, working, &self.epoch, guard)?;
         ensure!(
-            cfg!(unix) && cfg!(target_endian = "little"),
-            "native packed spool requires verified little-endian Unix ownership"
+            cfg!(any(unix, target_os = "windows")) && cfg!(target_endian = "little"),
+            "native packed spool requires verified little-endian private backing"
         );
         ensure!(directory.is_dir(), "pyramid private directory must exist");
         ensure!(

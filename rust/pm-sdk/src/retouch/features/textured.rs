@@ -175,6 +175,7 @@ impl Fit {
 
 struct Face {
     rect: [u32; 4],
+    role_scale: f32,
     fit: Fit,
     k: usize,
     src: Vec<u8>,
@@ -182,6 +183,8 @@ struct Face {
     opacity: Vec<u8>,
     protection: Vec<u8>,
     delta: Vec<i16>,
+    trace_active_px: usize,
+    trace_max_u8: u8,
 }
 
 pub(in crate::retouch) struct Textured {
@@ -204,6 +207,34 @@ impl Textured {
             .sum()
     }
 
+    pub(in crate::retouch) fn trace_stats(&self) -> (usize, usize, u8) {
+        let mut active_px = 0usize;
+        let mut max_u8 = 0u8;
+        for f in &self.faces {
+            if !f.delta.is_empty() {
+                for d in f.delta.chunks_exact(3) {
+                    let m = d[0]
+                        .unsigned_abs()
+                        .max(d[1].unsigned_abs())
+                        .max(d[2].unsigned_abs())
+                        .min(255) as u8;
+                    if m >= 1 {
+                        active_px += 1;
+                    }
+                    if m > max_u8 {
+                        max_u8 = m;
+                    }
+                }
+            } else {
+                active_px += f.trace_active_px;
+                if f.trace_max_u8 > max_u8 {
+                    max_u8 = f.trace_max_u8;
+                }
+            }
+        }
+        (self.faces.len(), active_px, max_u8)
+    }
+
     pub(in crate::retouch) fn detect(
         model: &mut RetouchEndpointModel,
         ctx: &Context,
@@ -216,7 +247,11 @@ impl Textured {
         let target = template(model)?;
         let mut faces = Vec::new();
         for (index, face) in ctx.analysis.context.faces.iter().enumerate() {
-            if ctx.active_face.is_some_and(|id| id != index as i32) {
+            if !ctx.face_selected(index as i32) {
+                continue;
+            }
+            let role_scale = ctx.face_stage_scale(index as i32, StageId::FaceTexturedSmooth);
+            if role_scale <= 1e-4 {
                 continue;
             }
             cancel.check()?;
@@ -290,6 +325,27 @@ impl Textured {
                 })
                 .collect();
             let opacity: Vec<u8> = pred.mask.iter().map(|m| (m * 255.) as u8).collect();
+            let mut trace_active_px = 0usize;
+            let mut trace_max_u8 = 0u8;
+            for (p, (a_px, b_px)) in aligned
+                .chunks_exact(3)
+                .zip(after.chunks_exact(3))
+                .enumerate()
+            {
+                if opacity[p] == 0 {
+                    continue;
+                }
+                let d = a_px[0]
+                    .abs_diff(b_px[0])
+                    .max(a_px[1].abs_diff(b_px[1]))
+                    .max(a_px[2].abs_diff(b_px[2]));
+                if d >= 1 {
+                    trace_active_px += 1;
+                }
+                if d > trace_max_u8 {
+                    trace_max_u8 = d;
+                }
+            }
             pm_ai::portrait_trace::event("textured_aligned142", || {
                 serde_json::json!({
                     "face":index,"slot":slot,"full":full,"roi":rect,"k":k,"fit":[fit.a,fit.b,fit.tx,fit.ty],
@@ -299,6 +355,7 @@ impl Textured {
             });
             faces.push(Face {
                 rect,
+                role_scale,
                 fit,
                 k,
                 src,
@@ -306,6 +363,8 @@ impl Textured {
                 opacity,
                 protection,
                 delta: Vec::new(),
+                trace_active_px,
+                trace_max_u8,
             });
         }
         Ok(Self {
@@ -347,13 +406,14 @@ impl Textured {
                 }
             }
             let before = f.fit.align(&src, w, f.k);
+            let fd = d * f.role_scale;
             let es: Vec<_> = f
                 .after
                 .iter()
                 .zip(before)
                 .map(|(&a, s)| {
                     let e = (a as i16 - s as i16 + 127).clamp(0, 255);
-                    ((e as f32 * d) as f64 + (1. - d as f64) * 127.) as u8
+                    ((e as f32 * fd) as f64 + (1. - fd as f64) * 127.) as u8
                 })
                 .collect();
             let er = f.fit.warp(&es, W, w, h, 127);

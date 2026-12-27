@@ -203,10 +203,10 @@ mod remove_tests {
 pub const AOT_PIPELINE_REVISION: u64 = 35;
 pub const RENDER_PARAMETER_FLOATS: usize = 1920;
 
-pub const LOCAL_ADJUSTMENT_RECORDS: usize = 110;
+pub const LOCAL_ADJUSTMENT_RECORDS: usize = 134;
 pub const LOCAL_ADJUSTMENT_MASKS: usize = 6;
 pub const LOCAL_ADJUSTMENT_SEMANTICS: usize = 17;
-pub const CUSTOM_MASK_SLOTS: usize = 8;
+pub const CUSTOM_MASK_SLOTS: usize = 32;
 pub const LOCAL_CURVE_SAMPLES: usize = 256;
 pub const LOCAL_CURVE_FLOATS: usize = LOCAL_ADJUSTMENT_RECORDS * LOCAL_CURVE_SAMPLES * 4;
 pub const LOCAL_HSL_FLOATS: usize = LOCAL_ADJUSTMENT_RECORDS * 24;
@@ -305,7 +305,10 @@ pub mod render_parameter_index {
     /// Sparse local adjustment records: count, then key + 12 controls.
     pub const LOCAL_ADJUSTMENT_COUNT: usize = 174;
     pub const LOCAL_ADJUSTMENT_BANK: usize = 175;
-    pub const LOCAL_ADJUSTMENT_MAX_RECORDS: usize = crate::LOCAL_ADJUSTMENT_RECORDS;
+    /// Legacy Halide flat parameter block retains its fixed 110-record × 13-float window
+    /// (`175..1605`, immediately preceding `BODY_SKIN_UNIFORM`). The typed wgpu path uses
+    /// `crate::LOCAL_ADJUSTMENT_RECORDS` (134) and `crate::LOCAL_ADJUSTMENT_VALUE_COUNT` (14).
+    pub const LOCAL_ADJUSTMENT_MAX_RECORDS: usize = 110;
     pub const LOCAL_ADJUSTMENT_RECORD_VALUES: usize = 13;
     pub const LOCAL_ADJUSTMENT_VALUE_COUNT: usize = 12;
     // Cosmetic controls follow the complete sparse local bank (175 + 110 * 13).

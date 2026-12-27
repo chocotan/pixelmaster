@@ -6,16 +6,24 @@ pub(super) struct ExportHandler;
 impl ExportHandler {
     pub(super) fn handle(session: &mut Session, recipe: &Recipe, options: ExportOptions) -> Result<ExportResult> {
         let _foreground = session.warmup.enter();
+        let _export_vram = session.enter_export_vram_scope();
         let _lease = session.cancel.enter(None)?;
         recipe.validate()?;
         session.cancel.check()?;
+        session.tools.ai_remove.unload_heavy_models();
+        session.tools.local_ai_models.unload();
+        if session.export_vram_plan().proactive_evict {
+            let _ = session.evict_caches_for_low_vram_export(false);
+        }
         let format = options.format.to_ascii_lowercase();
         if !["jpg", "jpeg", "png", "tiff", "tif", "exr"].contains(&format.as_str()) {
             bail!("unsupported export format: {format}");
         }
         if options.path.as_os_str().is_empty() { bail!("export path is empty"); }
-        if let Some(source) = &session.doc.path {
-            check_export_path(source, &options.path)?;
+        if options.overwrite {
+            if let Some(source) = &session.doc.path {
+                check_export_path(source, &options.path)?;
+            }
         }
         let started = Instant::now();
         let (width, height) = session.doc.source_dimensions()?;
@@ -63,7 +71,14 @@ impl TypedRenderCommand for ExportCommand {
             CommandStage::Prepare => {
                 if self.format == "exr" { return Ok(command_identity()); }
                 session.notify("export", "prepare", 0.05);
-                session.set_dcp_profile(recipe.dcp_profile_path.as_deref(), recipe.params.profile_amount)?;
+                let kelvin_ov = (recipe.params.kelvin > 0.0).then_some(recipe.params.kelvin);
+                let tint_ov = kelvin_ov.map(|_| recipe.params.tint);
+                session.set_dcp_profile_with_wb(
+                    recipe.dcp_profile_path.as_deref(),
+                    recipe.params.profile_amount,
+                    kelvin_ov,
+                    tint_ov,
+                )?;
                 self.params = Some(session.prepare_materialized_recipe(recipe, false)?);
             }
             CommandStage::Render => {
@@ -84,15 +99,22 @@ impl TypedRenderCommand for ExportCommand {
                 if uses_wgpu_backend(session) {
                     pm_ai::portrait_trace::event("export_route", || serde_json::json!({"path":"export_bounded"}));
                     let hp = masks::strip_halide_vertical_stretch_if_pose(session.doc.analysis.as_deref(), params);
-                    self.result = Some(session.export_bounded(recipe, &hp, self.options.take().unwrap(), self.started)?);
+                    let result = session.export_bounded(recipe, &hp, self.options.take().unwrap(), self.started);
+                    // SDR tiles bypass the product renderer's cleanup. Publication may already be committed.
+                    if let Some(engine) = &session.engine {
+                        if let Err(error) = engine.trim_vram(false) {
+                            eprintln!("[pm-sdk] post-export GPU trim failed: {error:#}");
+                        }
+                    }
+                    self.result = Some(result?);
                     return Ok(command_completed("BoundedExport"));
                 }
                 pm_ai::portrait_trace::event("export_route", || serde_json::json!({"path":"Full"}));
                 session.notify("export", "render", 0.3);
-                self.frame = Some(if retouch::enabled_with_dir(params, session.config.retouch_models_dir.as_deref()) {
+                self.frame = Some(if session.retouch_enabled(params) {
                     session.render_retouch_models(recipe, params, retouch::View::Full)?
                 } else {
-                    let native = retouch::native_params(params, session.config.retouch_models_dir.as_deref());
+                    let native = session.retouch_native_params(params);
                     let hp = backend_params(session, &masks::strip_halide_vertical_stretch_if_pose(session.doc.analysis.as_deref(), &native));
                     run_with_renderer_retry(session, &hp, |engine| retouch::render_full_base(engine, &hp))?
                 });
@@ -124,12 +146,20 @@ impl TypedRenderCommand for ExportCommand {
                 };
                 session.cancel.check()?;
                 let operation = session.cancel.operation_stamp();
-                export_file::write(&options.path, &bytes, |temporary| {
+                let source_path = session.doc.path.clone();
+                let out_path = export_file::write_with_policy(&options.path, &bytes, |temporary| {
                     session.verify_export_inputs(session.export_uses_analysis(recipe))?;
-                    session.cancel.with_current_operation_commit(&operation, || export_file::persist(&options.path, temporary))
+                    session.cancel.with_current_operation_commit(&operation, || {
+                        export_file::persist_with_policy(
+                            &options.path,
+                            temporary,
+                            source_path.as_deref(),
+                            options.overwrite,
+                        )
+                    })
                 })?;
                 session.notify("export", "ready", 1.0);
-                self.result = Some(ExportResult { out_path: options.path.display().to_string(), width: f.width, height: f.height,
+                self.result = Some(ExportResult { out_path: out_path.display().to_string(), width: f.width, height: f.height,
                     ms: self.started.elapsed().as_secs_f64() * 1000.0, bytes_written: bytes.len() as u64, hdr_color_metadata: None });
             }
             _ => return Ok(command_identity()),

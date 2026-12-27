@@ -312,15 +312,17 @@ impl Session {
         }
         buf.extend_from_slice(&params.profile_amount.to_bits().to_le_bytes());
         buf.extend_from_slice(&params.active_face.to_bits().to_le_bytes());
+        buf.extend_from_slice(&crate::retouch::role_routing::role_policy_key(params).to_le_bytes());
         buf.extend_from_slice(&params.ai_denoise_amount.to_bits().to_le_bytes());
         buf.extend_from_slice(&self.doc.remove_ops_digest);
         sha256_bytes(&buf)
     }
 
     fn effective_mask_digest(&self, params: &AdjustParams) -> [u8; 32] {
-        let mut buf = Vec::with_capacity(64);
+        let mut buf = Vec::with_capacity(72);
         buf.push(u8::from(params.makeup_protect > 0.5));
         buf.extend_from_slice(&params.active_face.to_bits().to_le_bytes());
+        buf.extend_from_slice(&crate::retouch::role_routing::role_policy_key(params).to_le_bytes());
         let cm = *self
             .doc
             .custom_masks_digest
@@ -422,7 +424,8 @@ impl Session {
         // Strengths alone cannot detect an upstream model replacement across processes.
         if matches!(
             stage_id,
-            StageId::HairPart | StageId::HairStrand | StageId::FaceBlemish
+            StageId::HairPart | StageId::HairStrand | StageId::FaceBlemish | StageId::TeethEdge
+                | StageId::GlassesGlare
         ) {
             for id in stage_id.spec().earlier_dependencies() {
                 if ctx.strengths[id.index()] != 0.0 {
@@ -438,6 +441,7 @@ impl Session {
         if uses_blemish_input(stage, ctx.strengths)
             && !(stage_id == StageId::EyeDarkCircles && ctx.native_hyq())
             && !(stage_id == StageId::FaceDeoil && ctx.native_qyg())
+            && !(stage_id == StageId::EyelidEnhance && ctx.native_eyelid())
             && !(stage_id == StageId::DoubleChin && ctx.native_sxb())
             && !(stage_id == StageId::NeckWrinkles && ctx.native_jw())
             && !ctx.native_wrinkle323(stage_id)

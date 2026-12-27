@@ -101,11 +101,31 @@ pub(in crate::warp) struct SemanticWarpGuard {
     solid_occ: Vec<f32>,
     /// Chin-only protection, excluding the hand dilation halo on confident face skin.
     chin_occ: Vec<f32>,
-    /// Smooth, face-width-proportional unobstructed cheek zone mask for `face_smooth_flow` destination gating.
+    /// Smooth, face-width-proportional unobstructed cheek zone mask for legacy 256² `face_smooth_flow`.
     cheek_zone_allow: Vec<f32>,
-    /// Source-side occluder/organ lock (`1.0` away from fingers/hands, clothes, and interior organs)
-    /// so cheek-contour inward slimming can sample adjacent bg/hair without smearing occluders.
+    /// Source-side occluder/organ lock for legacy 256² `face_smooth_flow`.
     cheek_src_keep: Vec<f32>,
+    /// Foreground-continuous contour-smoothing allow mask for 512² `face_fluency_flow`:
+    /// keeps cheek skin, neck, and cheek-hugging hair continuous along the jawline while strictly
+    /// locking hands/fingers, clothes/collars, inner organs, eyeglasses, and pure background.
+    fluency_512_allow: Vec<f32>,
+    /// Source-ray occluder/organ lock for 512² `face_fluency_flow`.
+    fluency_512_src_keep: Vec<f32>,
+    /// Face-width-proportional smooth hand/solid-occluder taper (`0.0` on hands/fingers, ramping
+    /// smoothly to `1.0` across ~10% face width into adjacent cheek skin without step cliffs).
+    hand_occ_keep: Vec<f32>,
+    /// Source-ray safety mask for face slimming (`0.0` on clothes/collars, inner organs, and
+    /// eyeglasses; `1.0` on cheek skin, cheek-hugging hair, and background).
+    face_slim_src_keep: Vec<f32>,
+    /// Soft foreground hand/body-skin occluder mask (`[0, 1]`) for hand-vs-background anti-bite.
+    hand_soft: Vec<f32>,
+    /// Feathered pure scene background mask (`[0, 1]`, `bg_smooth`) outside `WholePerson`.
+    bg_pure: Vec<f32>,
+    /// Hard Dirichlet pin mask (`1` on confirmed hand/solid-occluder pixels) preventing Jacobian
+    /// relaxation from diffusing neighbor displacement back into rigid fingers/hands.
+    hand_pin_mask: Vec<u8>,
+    /// True iff `hand_pin_mask` contains at least one pinned occluder pixel.
+    has_hand_pin: bool,
     /// Dedicated head-wear semantic from `PhotoAnalysis::hat_mask` (`SOFT_HAT`, decoupled from
     /// body clothing) with scale-invariant feathering; holds hats rigid in cranial meshes.
     headwear: Vec<f32>,
@@ -460,6 +480,27 @@ impl SemanticWarpGuard {
         let true_hand_blur_r = ((max_dim * 0.006).round() as usize).clamp(1, 5);
         box_blur_f32(&mut true_hand_blur, field_w, field_h, true_hand_blur_r);
 
+        // Face-width-proportional smooth hand/solid-occluder pre-taper (`hand_occ_keep`):
+        // Never cancelled by `face_core_map` so adjacent cheek displacement decays C1-smoothly
+        // to 0 BEFORE reaching the hand boundary (`|du/dx| < 0.65`), preventing both source-side
+        // finger pull-in and sharp Jacobian fold cliffs.
+        let hand_occ_dil_r = ((slim_ref_px * 0.016).round() as usize).clamp(1, 5);
+        let hand_occ_sigma = (slim_ref_px * 0.064).clamp(2.5, 26.0);
+        let mut hand_occ_blur = dilate_max_f32(&solid_guard_map, field_w, field_h, hand_occ_dil_r);
+        gaussian_blur_f32(&mut hand_occ_blur, field_w, field_h, hand_occ_sigma);
+        let mut hand_occ_keep = vec![1.0f32; n];
+        let mut hand_pin_mask = vec![0u8; n];
+        let mut has_hand_pin = false;
+        for i in 0..n {
+            if solid_guard_map[i] > 0.15 || true_hand_map[i] > 0.15 {
+                hand_occ_keep[i] = 0.0;
+                hand_pin_mask[i] = 1;
+                has_hand_pin = true;
+            } else {
+                hand_occ_keep[i] = (1.0 - smoothstep(0.02, 0.46, hand_occ_blur[i])).clamp(0.0, 1.0);
+            }
+        }
+
         // Dilated outer-ear rim guard so cheekbone/temple contour ops never pull exposed ears.
         let ear_dil_r = ((max_dim * 0.004).round() as usize).clamp(1, 3);
         let mut ear_blur = dilate_max_f32(&ear_map, field_w, field_h, ear_dil_r);
@@ -496,16 +537,12 @@ impl SemanticWarpGuard {
                 * 0.16;
             let carry = (near_skin * hair_gate).max(near_hair_halo);
             let bg_damp = 1.0 - 0.92 * smoothstep(0.35, 0.85, bg_smooth[i]);
-            let generic_hand_shield =
-                1.0 - 0.96 * smoothstep(0.14, 0.68, solid_blur[i]) * (1.0 - face_core_map[i]);
-            let true_hand_shield = 1.0 - 0.99 * smoothstep(0.08, 0.45, true_hand_blur[i]);
-            let hand_shield = generic_hand_shield.min(true_hand_shield);
             let ear_shield =
                 1.0 - 0.94 * smoothstep(0.12, 0.55, ear_blur[i]) * (1.0 - (face_skin_map[i] * 2.0).clamp(0.0, 1.0));
             let clothes_shield = 1.0
                 - 0.96 * smoothstep(0.20, 0.84, clothes_soft[i]) * (1.0 - face_core_map[i] * 0.85);
             contour_allow[i] =
-                (carry * bg_damp * hand_shield * ear_shield * clothes_shield).clamp(0.0, 1.0);
+                (carry * bg_damp * ear_shield * clothes_shield).clamp(0.0, 1.0);
         }
         let ca_smooth_r = ((face_ref_px * 0.018)
             .clamp(max_dim * 0.004, max_dim * 0.008)
@@ -547,7 +584,7 @@ impl SemanticWarpGuard {
             let bg_damp = 1.0 - 0.90 * smoothstep(0.35, 0.85, bg_smooth[i]) * (1.0 - near_face * hair_gate);
             let generic_hand_shield = 1.0 - 0.96 * smoothstep(0.14, 0.68, solid_blur[i]) * (1.0 - core);
             let true_hand_shield = 1.0 - 0.99 * smoothstep(0.08, 0.45, true_hand_blur[i]);
-            let hand_shield = generic_hand_shield.min(true_hand_shield);
+            let hand_shield = generic_hand_shield.min(true_hand_shield).min(hand_occ_keep[i]);
             let clothes_shield =
                 1.0 - 0.96 * smoothstep(0.20, 0.84, clothes_soft[i]) * (1.0 - core * 0.85);
             small_face_allow[i] =
@@ -566,6 +603,7 @@ impl SemanticWarpGuard {
                 && hair_smooth[i] < 0.08
                 && clothes_soft[i] < 0.12
                 && true_hand_blur[i] < 0.06
+                && hand_occ_keep[i] > 0.94
             {
                 small_face_allow[i] = small_face_allow[i].max(face_core_map[i]);
             }
@@ -591,19 +629,11 @@ impl SemanticWarpGuard {
         // Face-slimming allow: cheek-hugging hair and neck follow the jaw smoothly while pure
         // background outside the foreground silhouette, real hand occluders and inner organs are
         // damped without hard cliffs or small-face jaw shrinkage.
-        let mut hand_keep = vec![1.0f32; n];
         let mut fg_bin = vec![0.0f32; n];
         for i in 0..n {
-            let generic_hand_keep =
-                1.0 - 0.96 * smoothstep(0.14, 0.68, solid_blur[i]) * (1.0 - face_core_map[i]);
-            let true_hand_keep = 1.0 - 0.99 * smoothstep(0.08, 0.45, true_hand_blur[i]);
-            hand_keep[i] = generic_hand_keep.min(true_hand_keep).clamp(0.0, 1.0);
             let fg_any = person_fg[i].max(face_core_map[i]).max(neck_map[i]).max(hair_map[i]);
             fg_bin[i] = smoothstep(0.15, 0.55, fg_any);
         }
-        let hand_r = ((max_dim * 0.004).round() as usize).clamp(1, 4);
-        box_blur_f32(&mut hand_keep, field_w, field_h, hand_r);
-        box_blur_f32(&mut hand_keep, field_w, field_h, hand_r);
 
         // Scale the silhouette halo proportionally to the smallest face width (without the large
         // `face_ref_px` floor) so small faces and bare 3/4 cheeks keep nearby straight window
@@ -630,8 +660,10 @@ impl SemanticWarpGuard {
                 - 0.94
                     * smoothstep(0.45, 0.88, bg_smooth[i])
                     * (1.0 - (face_skin_map[i] * 2.0).clamp(0.0, 1.0));
-            face_slim_allow[i] = (hand_keep[i]
-                * clothes_shield
+            // Keep macro face slimming C²-continuous and bilaterally symmetric across cheek-touching
+            // fingertips (zero unilateral cheek freeze, zero cheek-lump cliff) while strictly locking
+            // pure background outside the silhouette, clothes/collars, and inner facial organs.
+            face_slim_allow[i] = (clothes_shield
                 * (1.0 - organ_slim[i])
                 * face_slim_bg_keep[i]
                 * pure_bg_damp)
@@ -804,6 +836,74 @@ impl SemanticWarpGuard {
             cheek_zone_allow[i] *= far_keep;
         }
 
+        // Foreground-continuous contour-smoothing allow mask for 512² `face_fluency_flow`:
+        // matches the 45-pt jawline contour ring x (WholePerson - Hands) contract so mid-shot
+        // portraits with cheek-hugging hair or braids keep full contour smoothing while hands/fingers,
+        // collars/clothes, inner organs, eyeglasses, and pure background stay strictly locked.
+        let mut f512_solid_raw = vec![0.0f32; n];
+        for i in 0..n {
+            f512_solid_raw[i] = solid_guard_map[i].max(true_hand_map[i]);
+        }
+        let f512_solid_dil_r = ((slim_ref_px * 0.014).round() as usize).clamp(1, 3);
+        let f512_solid_sigma = (slim_ref_px * 0.024).clamp(1.2, 5.0);
+        let mut f512_solid_blur =
+            dilate_max_f32(&f512_solid_raw, field_w, field_h, f512_solid_dil_r);
+        gaussian_blur_f32(&mut f512_solid_blur, field_w, field_h, f512_solid_sigma);
+
+        let f512_clothes_dil_r = ((slim_ref_px * 0.010).round() as usize).clamp(1, 3);
+        let f512_clothes_sigma = (slim_ref_px * 0.018).clamp(1.0, 3.5);
+        let mut f512_clothes_blur =
+            dilate_max_f32(&clothes_map, field_w, field_h, f512_clothes_dil_r);
+        gaussian_blur_f32(&mut f512_clothes_blur, field_w, field_h, f512_clothes_sigma);
+
+        let mut fluency_512_src_keep = vec![0.0f32; n];
+        let mut fluency_512_allow = vec![0.0f32; n];
+        for i in 0..n {
+            let solid_k = if solid_guard_map[i] > 0.15 || true_hand_map[i] > 0.15 {
+                0.0
+            } else {
+                1.0 - smoothstep(0.02, 0.55, f512_solid_blur[i])
+            };
+            let clothes_k = if clothes_map[i] > 0.25 {
+                0.0
+            } else {
+                1.0 - smoothstep(0.06, 0.65, f512_clothes_blur[i])
+            };
+            let organ_k = 1.0 - smoothstep(0.18, 0.68, organ_lock[i]);
+            let glass_k = if has_glasses {
+                1.0 - glasses_lock[i]
+            } else {
+                1.0
+            };
+            let src_k = (solid_k * clothes_k * organ_k * glass_k).clamp(0.0, 1.0);
+            fluency_512_src_keep[i] = src_k;
+            if src_k <= 1e-4 {
+                continue;
+            }
+            let pure_bg_damp = 1.0
+                - 0.94
+                    * smoothstep(0.45, 0.88, bg_smooth[i])
+                    * (1.0 - (face_skin_map[i] * 2.0).clamp(0.0, 1.0));
+            fluency_512_allow[i] = (face_slim_bg_keep[i] * pure_bg_damp * src_k).clamp(0.0, 1.0);
+        }
+
+        let mut face_slim_src_keep = vec![1.0f32; n];
+        for i in 0..n {
+            let clothes_src_k = if clothes_map[i] > 0.22 {
+                0.0
+            } else {
+                1.0 - smoothstep(0.08, 0.68, clothes_soft[i])
+            };
+            let organ_src_k = 1.0 - smoothstep(0.12, 0.55, organ_slim[i]);
+            let glass_src_k = if has_glasses {
+                1.0 - glasses_lock[i]
+            } else {
+                1.0
+            };
+            face_slim_src_keep[i] =
+                (clothes_src_k * organ_src_k * glass_src_k).clamp(0.0, 1.0);
+        }
+
         let face_skin_r = ((max_dim * 0.004).round() as usize).clamp(1, 3);
         box_blur_f32(&mut face_skin_map, field_w, field_h, face_skin_r);
 
@@ -831,6 +931,14 @@ impl SemanticWarpGuard {
             chin_occ,
             cheek_zone_allow,
             cheek_src_keep,
+            fluency_512_allow,
+            fluency_512_src_keep,
+            hand_occ_keep,
+            face_slim_src_keep,
+            hand_soft: f512_solid_raw,
+            bg_pure: bg_smooth,
+            hand_pin_mask,
+            has_hand_pin,
             headwear,
         })
     }
@@ -1126,6 +1234,46 @@ impl SemanticWarpGuard {
     #[inline]
     pub(super) fn cheek_src_keep_at(&self, fx: f32, fy: f32) -> f32 {
         Self::sample_chan(&self.cheek_src_keep, self.w, self.h, fx, fy)
+    }
+
+    #[inline]
+    pub(super) fn fluency_512_at(&self, fx: f32, fy: f32) -> f32 {
+        Self::sample_chan(&self.fluency_512_allow, self.w, self.h, fx, fy)
+    }
+
+    #[inline]
+    pub(super) fn fluency_512_src_keep_at(&self, fx: f32, fy: f32) -> f32 {
+        Self::sample_chan(&self.fluency_512_src_keep, self.w, self.h, fx, fy)
+    }
+
+    #[inline]
+    pub(in crate::warp) fn hand_occ_keep_at(&self, fx: f32, fy: f32) -> f32 {
+        Self::sample_chan(&self.hand_occ_keep, self.w, self.h, fx, fy)
+    }
+
+    #[inline]
+    pub(in crate::warp) fn face_slim_src_keep_at(&self, fx: f32, fy: f32) -> f32 {
+        Self::sample_chan(&self.face_slim_src_keep, self.w, self.h, fx, fy)
+    }
+
+    #[inline]
+    pub(in crate::warp) fn hand_mask_at(&self, fx: f32, fy: f32) -> f32 {
+        Self::sample_chan(&self.hand_soft, self.w, self.h, fx, fy)
+    }
+
+    #[inline]
+    pub(in crate::warp) fn pure_bg_at(&self, fx: f32, fy: f32) -> f32 {
+        Self::sample_chan(&self.bg_pure, self.w, self.h, fx, fy)
+    }
+
+    #[inline]
+    pub(in crate::warp) fn glasses_lock_val_at(&self, fx: f32, fy: f32) -> f32 {
+        self.glasses_lock_at(fx, fy)
+    }
+
+    #[inline]
+    pub(super) fn hand_pin_mask(&self) -> Option<&[u8]> {
+        self.has_hand_pin.then_some(self.hand_pin_mask.as_slice())
     }
 }
 

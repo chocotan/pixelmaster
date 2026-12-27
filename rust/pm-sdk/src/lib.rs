@@ -12,6 +12,7 @@ mod body_routing_tests;
 mod bounded_export;
 mod cache_hub;
 mod config;
+pub mod culling;
 mod export_file;
 mod export_hdr;
 pub mod execution;
@@ -36,7 +37,10 @@ mod viewport_rebuild_tests;
 use anyhow::{anyhow, bail, Context, Result};
 pub use cache_hub::BackgroundCacheHandle;
 pub use config::{Backend, PipelineCacheSlotKind, RenderBackendKind, SdkConfig};
-pub use export_file::{check_export_path, PendingExport};
+pub use export_file::{
+    check_export_path, persist_with_policy, publish_temp_path_with_policy, unique_suffixed_path,
+    PendingExport,
+};
 use pipeline::*;
 #[cfg(test)]
 use pm_ai::analysis_cache::{self, AnalysisCacheKey};
@@ -45,6 +49,9 @@ use pm_engine::{
     crop::CropSettings, dcp, encode_jpeg_turbo, RenderBackend,
 };
 use pm_render_contract::gpu_budget::GpuBudgetCoordinator;
+pub use pm_render_contract::gpu_budget::{
+    ExportVramPlan, GpuExportScopeGuard, LowVramExhaustion,
+};
 pub use pm_render_contract::{
     DetailedRenderTimings, ExecutionContract, GlobalHistogramResult, RenderFidelity, StageCoverage,
     StageExecutionRecord, ViewportJob, ViewportRect, ViewportResult,
@@ -73,6 +80,9 @@ use std::{
 };
 pub use types::*;
 pub use overlays::{align_bg_to_hp, BgModify, ModifyPlane};
+pub use masks::ai_local::LocalAiMaskResult;
+pub use pm_engine::project::{sync_local_masks, LocalMaskSyncReport, MaskSyncMode};
+pub use pm_render_contract::RasterMaskOrigin;
 pub use session::{GingivaInput, GingivaSnapshot};
 
 pub use operation::{CancellationToken, OperationStamp, SdkCancellation};
@@ -86,6 +96,12 @@ pub use pm_ai::model_paths::ModelCatalogSnapshot;
 pub use pm_ai::passerby::ScoredPerson;
 pub use pm_ai::perf_trace;
 pub use pm_ai::sam2::Sam2Point;
+pub use pm_ai::scene_seg::{SceneClass, SceneSegOutput, SceneSegmenter};
+pub use pm_engine::cube_lut::{BuiltinLutPreset, CubeLut3D};
+pub use pm_engine::local_pro_grading::{
+    LocalDetailParams, LocalLut3DRef, LocalPointColor, LocalProGradingBank, LocalProGradingRecord,
+    MAX_LOCAL_POINT_COLORS,
+};
 pub use pm_ai::warp::{BodyFeatureSupport, BodySupportReport, BodySupportStatus};
 
 #[derive(Debug, Clone, serde::Serialize)]

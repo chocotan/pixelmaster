@@ -45,10 +45,12 @@ pub enum FineSemantic {
     RightUpLeg,
     Torso,
     EyeGlasses,
+    UpperCloth,
+    LowerCloth,
 }
 
 impl FineSemantic {
-    pub const COUNT: usize = Self::EyeGlasses as usize + 1;
+    pub const COUNT: usize = Self::LowerCloth as usize + 1;
 }
 
 /// Stable ABI order inside each 17-channel slot of the 68-channel semantic bank.
@@ -199,6 +201,10 @@ pub const HAIR_HALO_GATE_EXCLUSION: [LocalToneSemantic; 4] = [
 /// protecting facial organs (aligned with [`FACE_PROTECTION`] and `build_hair_person_halo_mask_v2`).
 pub const HAIR_PERSON_HALO_GATE_EXCLUSION: [LocalToneSemantic; 8] = FACE_PROTECTION;
 
+/// Fine-semantic accessory exclusion set protected inside `MaskMode::HairPersonHalo`
+/// (prevents erasing eyeglasses frames/lenses when cleaning person-surface stray hairs).
+pub const HAIR_PERSON_HALO_FINE_EXCLUSION: [FineSemantic; 1] = [FineSemantic::EyeGlasses];
+
 /// Channel count of the 4-channel RGBA8 portrait face mask sidecar.
 pub const FACE_MASK_CHANNELS: usize = 4;
 
@@ -256,7 +262,7 @@ pub fn body_unification_coverage(body_skin: u8, neck_skin: u8) -> u8 {
 }
 
 /// Logical local-adjustment / overlay mask target bridging the two distinct wire numberings:
-/// - Local adjustment wire IDs (`1..=14`): `1=AllPeople, 2=Background, 3..=6=PersonSlot(0..=3), 7..=14=Custom(0..=7)`.
+/// - Local adjustment wire IDs (`1..=38`): `1=AllPeople, 2=Background, 3..=6=PersonSlot(0..=3), 7..=38=Custom(0..=31)`.
 /// - Overlay / custom-mask semantic IDs (`0..=51`): `0=AllPeople, 1=Background, 2..=51=PersonSlot(0..=49)`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum LocalMaskTarget {
@@ -264,24 +270,24 @@ pub enum LocalMaskTarget {
     Background,
     /// Logical owner index in `0..PERSON_SLOTS`.
     PersonSlot(u8),
-    /// Custom mask slot index in `0..CUSTOM_MASK_SLOTS` (`0..=7`).
+    /// Custom mask slot index in `0..CUSTOM_MASK_SLOTS` (`0..=31`).
     Custom(u8),
 }
 
 impl LocalMaskTarget {
-    /// Decode a local-adjustment wire mask ID (`1..=14`).
+    /// Decode a local-adjustment wire mask ID (`1..=38`).
     #[inline]
     pub const fn from_wire_id(id: u8) -> Option<Self> {
         match id {
             1 => Some(Self::AllPeople),
             2 => Some(Self::Background),
             3..=6 => Some(Self::PersonSlot(id - 3)),
-            7..=14 => Some(Self::Custom(id - 7)),
+            7..=38 if ((id - 7) as usize) < CUSTOM_MASK_SLOTS => Some(Self::Custom(id - 7)),
             _ => None,
         }
     }
 
-    /// Encode to a checked local-adjustment wire mask ID (`1..=14`).
+    /// Encode to a checked local-adjustment wire mask ID (`1..=38`).
     #[inline]
     pub const fn to_wire_id(self) -> Option<u8> {
         match self {
@@ -485,6 +491,7 @@ pub enum CustomMaskKindCode {
     Semantic = 5,
     InvertPrevious = 6,
     RotatedRadial = 7,
+    Raster = 8,
 }
 
 impl CustomMaskKindCode {
@@ -509,6 +516,7 @@ impl CustomMaskKindCode {
             5 => Some(Self::Semantic),
             6 => Some(Self::InvertPrevious),
             7 => Some(Self::RotatedRadial),
+            8 => Some(Self::Raster),
             _ => None,
         }
     }

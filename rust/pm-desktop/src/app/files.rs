@@ -268,7 +268,9 @@ impl Desktop {
                             format!("删除项目失败 {}", path.display())
                         }
                     })?;
-                    library::remove_autosave_for(&path);
+                    if let Err(err) = library::remove_autosave_for(&path) {
+                        set_op_report(OpReport::Message(format!("{err:#}")));
+                    }
                     FileResult::Deleted(path)
                 }
             });
@@ -329,9 +331,9 @@ impl Desktop {
                     self.queued_save = None;
                     self.leave = None;
                     self.save_error = Some(if is_en() {
-                        format!("Failed to save project (edits preserved, please retry) · {e:#}")
+                        format!("Could not complete project save (edits preserved, please retry) · {e:#}")
                     } else {
-                        format!("项目保存失败，当前编辑仍保留，请重试 · {e:#}")
+                        format!("项目保存流程未完成，当前编辑仍保留，请重试 · {e:#}")
                     });
                     // A disconnected worker may have exited before requesting a repaint.
                     ctx.request_repaint();
@@ -355,7 +357,8 @@ impl Desktop {
             let mut tracker = doc.autosave.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(result) = poll(&mut tracker.in_flight) {
                 match result {
-                    Ok(ver) => {
+                    Ok(None) => {} // Superseded before publication.
+                    Ok(Some(ver)) => {
                         tracker.autosaved_version = tracker.autosaved_version.max(ver);
                         if self.modified <= tracker.autosaved_version {
                             tracker.dirty_window = None;
@@ -409,8 +412,13 @@ impl Desktop {
         }
         if launch_snapshot {
             let version = self.modified;
+            let generation = doc.next_autosave_generation();
             let snapshot = doc.clone();
-            match file_task(ctx, move || snapshot.save_autosave().map(|()| version)) {
+            match file_task(ctx, move || {
+                snapshot
+                    .save_autosave(generation)
+                    .map(|saved| saved.then_some(version))
+            }) {
                 Ok(rx) => {
                     let mut tracker = doc.autosave.lock().unwrap_or_else(|e| e.into_inner());
                     tracker.in_flight = Some(rx);
@@ -441,17 +449,24 @@ impl Desktop {
         if already >= self.modified {
             return;
         }
-        if let Err(err) = doc.clone().save_autosave() {
-            eprintln!("[autosave] emergency flush failed: {err:#}");
-        } else {
-            eprintln!(
+        // A pending main save must finish cleanup before a newer emergency snapshot lands.
+        if let Some(save) = self.save_op.take() {
+            if matches!(save.recv(), Ok(Ok(version)) if version >= self.modified) {
+                return;
+            }
+        }
+        let generation = doc.next_autosave_generation();
+        match doc.clone().save_autosave(generation) {
+            Err(err) => eprintln!("[autosave] emergency flush failed: {err:#}"),
+            Ok(false) => {}
+            Ok(true) => eprintln!(
                 "[autosave] emergency recovery backup saved for {}",
                 doc.project
                     .path
                     .as_deref()
                     .map(|p| p.display().to_string())
                     .unwrap_or_default()
-            );
+            ),
         }
     }
 
@@ -556,6 +571,9 @@ impl Desktop {
             }
             Ok(FileResult::Deleted(path)) => {
                 self.library.remove_item(&path);
+                if let Some(OpReport::Message(msg)) = report {
+                    self.error = Some(msg);
+                }
             }
             Ok(FileResult::Renamed(old_path, new_path, new_stamp)) => {
                 self.library.rename_item(&old_path, new_path, new_stamp);
@@ -744,15 +762,15 @@ impl Desktop {
     pub(super) fn finish_leave(&mut self, ctx: &egui::Context, leave: Leave) {
         ctx.data_mut(|d| d.remove::<Leave>(egui::Id::new(DEFERRED_LEAVE_KEY)));
         ctx.data_mut(|d| d.remove::<bool>(egui::Id::new(PENDING_SAVE_KEY)));
-        cancel_neighbor_prefetch();
-        // 正常退出（无论刚完成正式保存还是用户明确选择了「不保存」）均清理自动恢复备份文件。
-        if let Some(path) = self
-            .doc
-            .as_ref()
-            .and_then(|doc| doc.project.path.as_deref())
-        {
-            library::remove_autosave_for(path);
+        // A completed main save has already fenced its sidecar under the commit lock.
+        if let Some(doc) = self.doc.as_ref().filter(|_| self.modified != self.saved) {
+            if let Err(err) = doc.discard_autosave() {
+                self.leave = None;
+                self.error = Some(format!("{err:#}"));
+                return;
+            }
         }
+        cancel_neighbor_prefetch();
         self.leave = None;
         self.doc = None;
         self.save_error = None;

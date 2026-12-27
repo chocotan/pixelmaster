@@ -334,7 +334,7 @@ pub fn analysis_resident_bytes(a: &pm_ai::analyzer::PhotoAnalysis) -> u64 {
     for preview in a.previews().flatten() {
         bytes += preview.capacity();
     }
-    for flows in [&a.face_flows, &a.face_smooth_flows, &a.body_slim_flows] {
+    for flows in [&a.face_smooth_flows] {
         bytes += vec_bytes(flows);
         for flow in flows.iter().flatten() {
             bytes += vec_bytes(&flow.primary_xy) + vec_bytes(&flow.subtle_xy);

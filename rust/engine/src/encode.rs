@@ -149,8 +149,11 @@ pub(crate) fn png_iccp_srgb_chunk() -> &'static [u8] {
 
 pub use crate::exif_export::{
     build_exif_tiff_from_info, read_source_exif_tiff_bytes,
+    read_source_exif_tiff_bytes_with_options, ExifExportOptions,
 };
-pub(crate) use crate::exif_export::{build_tiff_exif_subifd, extract_tiff_ascii_exif};
+pub(crate) use crate::exif_export::{
+    build_tiff_exif_subifd, build_tiff_gps_subifd, extract_tiff_ascii_exif,
+};
 
 /// Optional SIMD encoder (feature `turbo`).
 #[cfg(feature = "turbo")]

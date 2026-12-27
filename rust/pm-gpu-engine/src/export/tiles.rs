@@ -4,6 +4,35 @@ use pm_render_contract::{RenderExtent, RenderRegion};
 
 pub const DEFAULT_CORE_EDGE: u32 = 2048;
 
+/// Select the initial bounded export tile core edge (`2048 -> 1024 -> 512 -> 256`) based on
+/// the GPU tier and current physical free VRAM.
+pub fn adaptive_core_edge(
+    physical_free_bytes: Option<u64>,
+    tier: &pm_render_contract::gpu_budget::GpuBudgetTierConfig,
+) -> u32 {
+    tier.export_vram_plan(physical_free_bytes)
+        .tile_edge
+        .clamp(1, DEFAULT_CORE_EDGE)
+}
+
+/// Step down a bounded export tile core edge along the power-of-two ladder
+/// (`2048 -> 1024 -> 512 -> 256 -> 128 -> 64`) under VRAM pressure.
+pub const fn step_down_core_edge(edge: u32) -> Option<u32> {
+    if edge > 1024 {
+        Some(1024)
+    } else if edge > 512 {
+        Some(512)
+    } else if edge > 256 {
+        Some(256)
+    } else if edge > 128 {
+        Some(128)
+    } else if edge > 64 {
+        Some(64)
+    } else {
+        None
+    }
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Tile {
     pub index: u64,

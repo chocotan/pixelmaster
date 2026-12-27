@@ -89,7 +89,7 @@ impl OverlayPass {
         let (layout, pipeline) = pipeline(
             device,
             cache,
-            &[buffer(0, false, true, 8), buffer(1, true, true, 48), image],
+            &[buffer(0, false, true, 4), buffer(1, true, true, 48), image],
             super::shader_sources()[1],
             "custom mask crop diagnostic overlay",
         );
@@ -112,7 +112,7 @@ impl OverlayPass {
                     .request()
                     .diagnostic_slot
                     .expect("validated diagnostic slot") as u32,
-                0,
+                (bank.metadata.channels / 4).max(1),
             ],
             affine_x: [a[0], a[1], a[2], 0.0],
             affine_y: [a[3], a[4], a[5], 0.0],

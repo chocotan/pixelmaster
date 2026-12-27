@@ -170,7 +170,7 @@
     fn packs_all_local_controls_as_runtime_records() {
         let mut params = AdjustParams::default();
         params.lt_adjustment_bank[4] = 80.0; // slot 0 shadows
-        let second = 5 * indices::LOCAL_ADJUSTMENT_VALUE_COUNT;
+        let second = 5 * crate::LOCAL_ADJUSTMENT_VALUES;
         params.lt_adjustment_bank[second] = 1.25; // slot 5 exposure
         let block = HalideParameterSnapshot::new(1, params, [])
             .unwrap()

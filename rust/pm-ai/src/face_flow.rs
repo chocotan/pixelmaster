@@ -1,9 +1,8 @@
-//! Neural dense optical-flow face slimming (`face_slim_flow.onnx`).
+//! Neural dense optical-flow face contour smoothing (`face_fluency_flow.onnx`).
 //!
-//! Aligns each detected face via 5-point similarity transform into a canonical
-//! 256×256 frame, predicts pixel-space backward displacement fields (`primary`
-//! and `subtle` jaw-preserving profiles), and projects displacements cleanly
-//! back into source-image coordinates with native left/right split support.
+//! Aligns each detected face via 142/194-point (or 5-point fallback) similarity transform
+//! into a canonical frame, predicts pixel-space backward displacement fields, and projects
+//! displacements cleanly back into source-image coordinates.
 
 use anyhow::{Context, Result};
 use ndarray::Array4;
@@ -14,6 +13,7 @@ use crate::Face;
 pub const FLOW_SIZE: u32 = 256;
 
 /// Symmetric canonical 5-point template in 256×256 aligned face space.
+#[cfg(test)]
 const CANONICAL_5PT: [[f32; 2]; 5] = [
     [97.0, 120.5],  // left eye
     [159.0, 120.5], // right eye
@@ -452,7 +452,25 @@ fn face_five_points(face: &Face) -> Option<[[f32; 2]; 5]> {
     if iod > 4.0 && kps.iter().flatten().all(|v| v.is_finite()) {
         return Some(kps);
     }
-    if face.landmarks.len() == 106 {
+    if let Some(lm) = face
+        .landmarks_194
+        .as_deref()
+        .filter(|p| p.len() >= crate::anatomy::lm194::BASE_142)
+    {
+        let pts = [
+            lm[crate::anatomy::lm194::LEFT_PUPIL],
+            lm[crate::anatomy::lm194::RIGHT_PUPIL],
+            lm[crate::anatomy::lm194::NOSE_TIP],
+            lm[crate::anatomy::lm194::MOUTH_LEFT_CORNER],
+            lm[crate::anatomy::lm194::MOUTH_RIGHT_CORNER],
+        ];
+        if (pts[1][0] - pts[0][0]).hypot(pts[1][1] - pts[0][1]) > 4.0
+            && pts.iter().flatten().all(|v| v.is_finite())
+        {
+            return Some(pts);
+        }
+    }
+    if face.landmarks.len() == crate::anatomy::lm106::COUNT {
         let lm = &face.landmarks;
         let mean_range = |r: std::ops::Range<usize>| -> [f32; 2] {
             let n = r.len() as f32;
@@ -463,11 +481,11 @@ fn face_five_points(face: &Face) -> Option<[[f32; 2]; 5]> {
             }
             acc
         };
-        let le = mean_range(crate::landmark::LEFT_EYE);
-        let re = mean_range(crate::landmark::RIGHT_EYE);
-        let nose = lm[86];
-        let ml = lm[52];
-        let mr = lm[61];
+        let le = mean_range(crate::anatomy::lm106::LEFT_EYE);
+        let re = mean_range(crate::anatomy::lm106::RIGHT_EYE);
+        let nose = lm[crate::anatomy::lm106::NOSE_TIP];
+        let ml = lm[crate::anatomy::lm106::MOUTH_LEFT_CORNER];
+        let mr = lm[crate::anatomy::lm106::MOUTH_RIGHT_CORNER];
         let pts = [le, re, nose, ml, mr];
         if (re[0] - le[0]).hypot(re[1] - le[1]) > 4.0
             && pts.iter().flatten().all(|v| v.is_finite())
@@ -476,113 +494,6 @@ fn face_five_points(face: &Face) -> Option<[[f32; 2]; 5]> {
         }
     }
     None
-}
-
-pub struct FaceSlimFlow {
-    session: Session,
-}
-
-impl FaceSlimFlow {
-    pub(crate) fn from_session(session: Session) -> Self { Self { session } }
-
-    pub(crate) fn session(&self) -> &Session { &self.session }
-
-    pub fn new(model_path: &str) -> Result<Self> {
-        let session = crate::session::pm_session(model_path)?;
-        Ok(Self { session })
-    }
-
-    pub fn new_cpu(model_path: &str) -> Result<Self> {
-        let session = crate::session::pm_session_cpu(model_path)?;
-        Ok(Self { session })
-    }
-
-    /// Infer the 256×256 dense backward flow field for one face in `proxy` pixel space.
-    pub fn infer(&mut self, proxy: &image::RgbImage, face: &Face) -> Result<FaceFlowField> {
-        let kps = face_five_points(face).context("missing valid 5-point landmarks for face flow")?;
-        let (flow_from_source, source_from_flow_rot) =
-            fit_similarity_2d(&kps, &CANONICAL_5PT).context("degenerate 5-point similarity fit")?;
-
-        let [a, b, tx, c, d, ty] = flow_from_source;
-        let det = a * d - b * c;
-        let w_img = proxy.width() as i32;
-        let h_img = proxy.height() as i32;
-        let sz = FLOW_SIZE as usize;
-        let mut input = Array4::<f32>::zeros((1, 3, sz, sz));
-
-        for y in 0..sz {
-            for x in 0..sz {
-                let qx = x as f32 - tx;
-                let qy = y as f32 - ty;
-                let sx = (d * qx - b * qy) / det;
-                let sy = (-c * qx + a * qy) / det;
-                let ix = sx.floor() as i32;
-                let iy = sy.floor() as i32;
-                let fx = sx - ix as f32;
-                let fy = sy - iy as f32;
-                let at = |xx: i32, yy: i32, ch: usize| -> f32 {
-                    let cx = xx.clamp(0, w_img - 1) as u32;
-                    let cy = yy.clamp(0, h_img - 1) as u32;
-                    proxy.get_pixel(cx, cy)[ch] as f32 * (1.0 / 255.0)
-                };
-                for ch in 0..3 {
-                    let top = at(ix, iy, ch) * (1.0 - fx) + at(ix + 1, iy, ch) * fx;
-                    let bot = at(ix, iy + 1, ch) * (1.0 - fx) + at(ix + 1, iy + 1, ch) * fx;
-                    input[[0, ch, y, x]] = top * (1.0 - fy) + bot * fy;
-                }
-            }
-        }
-
-        let value =
-            ort::value::Value::from_array(input).map_err(|e| anyhow::anyhow!("{e:?}"))?;
-        let (channels, data) = crate::session::SessionRunExt::run_shrunk(
-            &mut self.session,
-            ort::inputs!["image" => value],
-            |e| anyhow::anyhow!("face_slim_flow infer failed: {e:?}"),
-            |outputs| {
-                let (shape, data) = outputs[0]
-                    .try_extract_tensor::<f32>()
-                    .map_err(|e| anyhow::anyhow!("{e:?}"))?;
-                let channels = shape.get(1).copied().unwrap_or(0) as usize;
-                let plane = sz * sz;
-                if (channels != 2 && channels != 4) || data.len() < channels * plane {
-                    anyhow::bail!("unexpected face_slim_flow output shape: {shape:?}");
-                }
-                Ok((channels, data.to_vec()))
-            },
-        )?;
-        let plane = sz * sz;
-
-        let mut primary_xy = vec![0.0f32; plane * 2];
-        for i in 0..plane {
-            let dx = data[i];
-            let dy = data[plane + i];
-            primary_xy[i * 2] = if dx.is_finite() { dx } else { 0.0 };
-            primary_xy[i * 2 + 1] = if dy.is_finite() { dy } else { 0.0 };
-        }
-        let mut subtle_xy = vec![0.0f32; plane * 2];
-        if channels == 4 {
-            for i in 0..plane {
-                let dx = data[2 * plane + i];
-                let dy = data[3 * plane + i];
-                subtle_xy[i * 2] = if dx.is_finite() { dx } else { 0.0 };
-                subtle_xy[i * 2 + 1] = if dy.is_finite() { dy } else { 0.0 };
-            }
-        } else {
-            for i in 0..plane * 2 {
-                subtle_xy[i] = primary_xy[i] * 0.5;
-            }
-        }
-
-        Ok(FaceFlowField {
-            width: FLOW_SIZE,
-            height: FLOW_SIZE,
-            flow_from_source,
-            source_from_flow_rot,
-            primary_xy,
-            subtle_xy,
-        })
-    }
 }
 
 const FLUENCY_TEMPLATE_SHA256: &str =
@@ -890,237 +801,6 @@ impl FaceSmoothFlow {
         Ok(FaceFlowField {
             width: sz as u32,
             height: sz as u32,
-            flow_from_source,
-            source_from_flow_rot,
-            primary_xy,
-            subtle_xy: Vec::new(),
-        })
-    }
-}
-
-/// Neural background-locked full-body slimming optical flow (`body_slim_flow.onnx`).
-///
-/// Takes `[1, 18, 256, 256]` (`RGB [-1,1]` + feathered foreground person mask + 14-bone
-/// skeleton heatmaps) and predicts `[1, 2, 256, 256]` px256 backward warp displacements
-/// strictly zeroed outside the person silhouette.
-pub struct BodySlimFlow {
-    session: Session,
-}
-
-impl BodySlimFlow {
-    pub(crate) fn from_session(session: Session) -> Self { Self { session } }
-
-    pub(crate) fn session(&self) -> &Session { &self.session }
-
-    pub fn new(model_path: &str) -> Result<Self> {
-        Ok(Self {
-            session: crate::session::pm_session(model_path)?,
-        })
-    }
-
-    pub fn new_cpu(model_path: &str) -> Result<Self> {
-        Ok(Self {
-            session: crate::session::pm_session_cpu(model_path)?,
-        })
-    }
-
-    pub fn infer(
-        &mut self,
-        proxy: &image::RgbImage,
-        pose: &crate::pose::PoseInstance,
-        person_mask: Option<&[u8]>,
-    ) -> Result<FaceFlowField> {
-        let kps = &pose.keypoints;
-        // Require upright torso + at least one knee so partial close-up portraits fall back cleanly.
-        let min_torso = kps[5][2].min(kps[6][2]).min(kps[11][2]).min(kps[12][2]);
-        let max_knee = kps[13][2].max(kps[14][2]);
-        if min_torso < 0.40 || max_knee < 0.35 {
-            anyhow::bail!("pose lacks standing torso/knee keypoints for body_slim_flow");
-        }
-        let w_img = proxy.width() as f32;
-        let h_img = proxy.height() as f32;
-        let [bx0, by0, bx1, by1] = pose.bbox;
-        let bw = (bx1 - bx0).max(1.0);
-        let bh = (by1 - by0).max(1.0);
-        let cx0 = (bx0 - bw * 0.25).round().clamp(0.0, (w_img - 2.0).max(0.0));
-        let cy0 = (by0 - bh * 0.08).round().clamp(0.0, (h_img - 2.0).max(0.0));
-        let cx1 = (bx1 + bw * 0.25).round().clamp(cx0 + 2.0, w_img);
-        let cy1 = (by1 + bh * 0.08).round().clamp(cy0 + 2.0, h_img);
-        let cw = (cx1 - cx0).max(2.0);
-        let ch = (cy1 - cy0).max(2.0);
-
-        let sz = FLOW_SIZE as usize;
-        let sz_f = FLOW_SIZE as f32;
-        let sx_scale = sz_f / cw;
-        let sy_scale = sz_f / ch;
-        let flow_from_source = [sx_scale, 0.0, -cx0 * sx_scale, 0.0, sy_scale, -cy0 * sy_scale];
-        let source_from_flow_rot = [cw / sz_f, 0.0, 0.0, ch / sz_f];
-
-        let mut input = Array4::<f32>::zeros((1, 18, sz, sz));
-        let iw = proxy.width() as i32;
-        let ih = proxy.height() as i32;
-        let expected_mask = (proxy.width() as usize) * (proxy.height() as usize);
-        let valid_mask = person_mask.filter(|m| m.len() == expected_mask);
-        let mut raw_mask = vec![0.0f32; sz * sz];
-
-        for y in 0..sz {
-            let sy = cy0 + (y as f32 + 0.5) * ch / sz_f - 0.5;
-            let iy = sy.floor() as i32;
-            let fy = sy - iy as f32;
-            for x in 0..sz {
-                let sx = cx0 + (x as f32 + 0.5) * cw / sz_f - 0.5;
-                let ix = sx.floor() as i32;
-                let fx = sx - ix as f32;
-                let at = |xx: i32, yy: i32, c: usize| -> f32 {
-                    let px = xx.clamp(0, iw - 1) as u32;
-                    let py = yy.clamp(0, ih - 1) as u32;
-                    proxy.get_pixel(px, py)[c] as f32
-                };
-                for c in 0..3 {
-                    let top = at(ix, iy, c) * (1.0 - fx) + at(ix + 1, iy, c) * fx;
-                    let bot = at(ix, iy + 1, c) * (1.0 - fx) + at(ix + 1, iy + 1, c) * fx;
-                    let val = top * (1.0 - fy) + bot * fy;
-                    input[[0, c, y, x]] = (val - 127.5) * (1.0 / 127.5);
-                }
-                let mv = if let Some(mask) = valid_mask {
-                    let at_m = |xx: i32, yy: i32| -> f32 {
-                        let px = xx.clamp(0, iw - 1) as usize;
-                        let py = yy.clamp(0, ih - 1) as usize;
-                        if mask[py * (iw as usize) + px] > 127 { 1.0 } else { 0.0 }
-                    };
-                    let top = at_m(ix, iy) * (1.0 - fx) + at_m(ix + 1, iy) * fx;
-                    let bot = at_m(ix, iy + 1) * (1.0 - fx) + at_m(ix + 1, iy + 1) * fx;
-                    if top * (1.0 - fy) + bot * fy > 0.5 { 1.0 } else { 0.0 }
-                } else {
-                    // Fallback soft box if body parser mask unavailable
-                    let rx = (x as f32 - 128.0) / 96.0;
-                    let ry = (y as f32 - 128.0) / 118.0;
-                    if rx * rx + ry * ry <= 1.0 { 1.0 } else { 0.0 }
-                };
-                raw_mask[y * sz + x] = mv;
-            }
-        }
-
-        // Dilate radius=5 + separable box-feather radius=4 (matches training fg_soft gate)
-        let mut dil = vec![0.0f32; sz * sz];
-        for y in 0..sz {
-            for x in 0..sz {
-                let mut m = 0.0f32;
-                let y0 = y.saturating_sub(5);
-                let y1 = (y + 5).min(sz - 1);
-                let x0 = x.saturating_sub(5);
-                let x1 = (x + 5).min(sz - 1);
-                'dloop: for yy in y0..=y1 {
-                    let dy = yy as i32 - y as i32;
-                    for xx in x0..=x1 {
-                        let dx = xx as i32 - x as i32;
-                        if dx * dx + dy * dy <= 25 && raw_mask[yy * sz + xx] > 0.5 {
-                            m = 1.0;
-                            break 'dloop;
-                        }
-                    }
-                }
-                dil[y * sz + x] = m;
-            }
-        }
-        let mut tmp = vec![0.0f32; sz * sz];
-        for y in 0..sz {
-            for x in 0..sz {
-                let mut sum = 0.0f32;
-                for k in -4i32..=4 {
-                    let xx = (x as i32 + k).clamp(0, sz as i32 - 1) as usize;
-                    sum += dil[y * sz + xx];
-                }
-                tmp[y * sz + x] = sum * (1.0 / 9.0);
-            }
-        }
-        for y in 0..sz {
-            for x in 0..sz {
-                let mut sum = 0.0f32;
-                for k in -4i32..=4 {
-                    let yy = (y as i32 + k).clamp(0, sz as i32 - 1) as usize;
-                    sum += tmp[yy * sz + x];
-                }
-                input[[0, 3, y, x]] = (sum * (1.0 / 9.0)).clamp(0.0, 1.0);
-            }
-        }
-
-        // Build 14-bone OpenPose skeleton heatmaps in 256x256 crop space
-        let neck = [
-            0.5 * (kps[5][0] + kps[6][0]),
-            0.5 * (kps[5][1] + kps[6][1]),
-            kps[5][2].min(kps[6][2]),
-        ];
-        let p14 = [
-            kps[0], neck, kps[6], kps[8], kps[10], kps[5], kps[7], kps[9],
-            kps[12], kps[14], kps[16], kps[11], kps[13], kps[15],
-        ];
-        const BONES: [(usize, usize); 14] = [
-            (1, 0), (1, 2), (2, 3), (3, 4), (1, 5), (5, 6), (6, 7),
-            (1, 8), (8, 9), (9, 10), (1, 11), (11, 12), (12, 13), (8, 11),
-        ];
-        for (bi, &(a, b)) in BONES.iter().enumerate() {
-            if p14[a][2] <= 0.2 || p14[b][2] <= 0.2 {
-                continue;
-            }
-            let ax = (p14[a][0] - cx0) * sx_scale;
-            let ay = (p14[a][1] - cy0) * sy_scale;
-            let bx = (p14[b][0] - cx0) * sx_scale;
-            let by = (p14[b][1] - cy0) * sy_scale;
-            let vx = bx - ax;
-            let vy = by - ay;
-            let len2 = (vx * vx + vy * vy).max(1e-6);
-            let min_x = (ax.min(bx) - 10.0).floor().max(0.0) as usize;
-            let max_x = (ax.max(bx) + 10.0).ceil().min(sz_f - 1.0) as usize;
-            let min_y = (ay.min(by) - 10.0).floor().max(0.0) as usize;
-            let max_y = (ay.max(by) + 10.0).ceil().min(sz_f - 1.0) as usize;
-            for y in min_y..=max_y {
-                let py = y as f32;
-                for x in min_x..=max_x {
-                    let px = x as f32;
-                    let t = (((px - ax) * vx + (py - ay) * vy) / len2).clamp(0.0, 1.0);
-                    let d2 = (px - (ax + vx * t)).powi(2) + (py - (ay + vy * t)).powi(2);
-                    // Matches 4px line + sigma=2.5 Gaussian blur profile
-                    let d = (d2.sqrt() - 1.5).max(0.0);
-                    let w = (-d * d / (2.0 * 2.5 * 2.5)).exp();
-                    if w > 0.005 {
-                        input[[0, 4 + bi, y, x]] = w;
-                    }
-                }
-            }
-        }
-
-        let value =
-            ort::value::Value::from_array(input).map_err(|e| anyhow::anyhow!("{e:?}"))?;
-        let data = crate::session::SessionRunExt::run_shrunk(
-            &mut self.session,
-            ort::inputs!["rgb_mask_skel" => value],
-            |e| anyhow::anyhow!("body_slim_flow infer failed: {e:?}"),
-            |outputs| {
-                let (shape, data) = outputs[0]
-                    .try_extract_tensor::<f32>()
-                    .map_err(|e| anyhow::anyhow!("{e:?}"))?;
-                let channels = shape.get(1).copied().unwrap_or(0) as usize;
-                let plane = sz * sz;
-                if channels != 2 || data.len() < 2 * plane {
-                    anyhow::bail!("unexpected body_slim_flow output shape: {shape:?}");
-                }
-                Ok(data.to_vec())
-            },
-        )?;
-        let plane = sz * sz;
-
-        let mut primary_xy = vec![0.0f32; plane * 2];
-        for i in 0..plane {
-            let dx = data[i];
-            let dy = data[plane + i];
-            primary_xy[i * 2] = if dx.is_finite() { dx } else { 0.0 };
-            primary_xy[i * 2 + 1] = if dy.is_finite() { dy } else { 0.0 };
-        }
-
-        Ok(FaceFlowField {
-            width: FLOW_SIZE,
-            height: FLOW_SIZE,
             flow_from_source,
             source_from_flow_rot,
             primary_xy,

@@ -2,7 +2,7 @@
 use super::{resize::resize_u8, *};
 use anyhow::ensure;
 use geometry::{crop, resize_f32, Geometry, Points, N};
-use pm_ai::jawline::{infer_in, Heads};
+use pm_ai::jawline::{infer_in, infer_with_input, Heads};
 use pm_render_contract::semantics::LocalToneSemantic as Sem;
 use sha2::{Digest, Sha256};
 
@@ -159,17 +159,22 @@ fn stages(
     }
     let half = resize_u8::<3>(canonical, N, N, 768, 768);
     let src = crop(&half, 768, [256, 0, 512, 768]);
-    let small = resize_u8::<3>(&src, 512, 768, 256, 256);
-    let raw = infer_in(dir, 1, &small)?;
+    let raw = infer_with_input(dir, 1, |w, h| {
+        if (w, h) == (512, 768) {
+            std::borrow::Cow::Borrowed(&src)
+        } else {
+            std::borrow::Cow::Owned(resize_u8::<3>(&src, 512, 768, w, h))
+        }
+    })?;
     cancel.check()?;
-    ensure!(
-        raw.rgb.len() == 256 * 256 * 3 && raw.mask.len() == 256 * 256,
-        "Jawline invalid side318 heads"
-    );
-    // Resize both raw heads before subtracting the native source and applying its mask.
-    let out = Heads {
-        rgb: resize_f32::<3>(&raw.rgb, 256, 256, 512, 768),
-        mask: resize_f32::<1>(&raw.mask, 256, 256, 512, 768),
+    // Only the legacy graph needs its raw heads restored to S0 before subtraction.
+    let out = if raw.mask.len() == 256 * 256 {
+        Heads {
+            rgb: resize_f32::<3>(&raw.rgb, 256, 256, 512, 768),
+            mask: resize_f32::<1>(&raw.mask, 256, 256, 512, 768),
+        }
+    } else {
+        raw
     };
     let first = residual(out, &src, 512, 768, None)?;
     let next: Vec<u8> = src
@@ -186,6 +191,7 @@ fn stages(
 
 struct Face {
     geo: Geometry,
+    role_scale: f32,
     src: Vec<u8>,
     mask: Vec<f32>,
     stages: Vec<Vec<f32>>,
@@ -218,7 +224,11 @@ impl Jawline {
         let target = template(dir)?;
         let mut faces = Vec::new();
         for (id, face) in ctx.analysis.context.faces.iter().enumerate() {
-            if ctx.active_face.is_some_and(|active| active != id as i32) {
+            if !ctx.face_selected(id as i32) {
+                continue;
+            }
+            let role_scale = ctx.face_stage_scale(id as i32, StageId::JawlineEnhance);
+            if role_scale <= 1e-4 {
                 continue;
             }
             cancel.check()?;
@@ -281,6 +291,7 @@ impl Jawline {
             let stages = stages(dir, &geo, &canonical, cancel)?;
             faces.push(Face {
                 geo,
+                role_scale,
                 src,
                 mask,
                 stages,
@@ -322,12 +333,13 @@ impl Jawline {
             cancel.check()?;
             face.delta.clear();
             face.delta.resize(face.src.len(), 0);
-            if strength == 0. {
+            let f_strength = strength * face.role_scale;
+            if f_strength <= 0. {
                 continue;
             }
             for stage in &face.stages {
                 cancel.check()?;
-                let native = face.geo.project(stage, strength)?;
+                let native = face.geo.project(stage, f_strength)?;
                 for (y, row) in face
                     .delta
                     .chunks_exact_mut((face.geo.rect[2] - face.geo.rect[0]) as usize * 3)

@@ -60,7 +60,13 @@ fn cached_mapping(
     } else {
         None
     };
+    let role_policy = crate::retouch::role_routing::policy_from_params(params);
     let mut sig_bits: Vec<u32> = liquify.as_sig_vec().into_iter().map(f32::to_bits).collect();
+    if role_policy.is_active() {
+        let rk = crate::retouch::role_routing::role_policy_key(params);
+        sig_bits.push(rk as u32);
+        sig_bits.push((rk >> 32) as u32);
+    }
     if surgery {
         for face in &analysis.context.faces {
             sig_bits.extend(face.bbox.map(f32::to_bits));
@@ -127,10 +133,11 @@ fn cached_mapping(
     }
     #[cfg(test)]
     DENSE_WARP_BUILD_COUNT.with(|count| count.set(count.get() + 1));
-    let built = Arc::new(pm_ai::warp::build_dense_warp_with_report(
+    let built = Arc::new(pm_ai::warp::build_dense_warp_with_role_policy(
         analysis,
         &liquify,
         active_face,
+        &role_policy,
         max_edge,
     )?);
     let (result, evicted, unused_built) = {

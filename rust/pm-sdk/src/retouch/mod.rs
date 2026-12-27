@@ -21,7 +21,7 @@ mod guards;
 mod keys;
 mod l3_transfer;
 pub(crate) mod model_pool;
-mod makeup_protect;
+pub(crate) mod makeup_protect;
 mod neutral_gray;
 #[cfg(test)]
 mod neutral_gray_sdk_tests;
@@ -29,8 +29,9 @@ mod params;
 mod pixels;
 #[cfg(test)]
 mod rebuild_tests;
-mod refiners;
+pub(crate) mod refiners;
 pub(crate) mod registry;
+pub(crate) mod role_routing;
 mod request_cache;
 #[cfg(test)]
 pub(crate) use request_cache::RequestCacheWriteStats;
@@ -115,7 +116,7 @@ const DELTA_MEMORY_BYTES: usize = 256 * 1024 * 1024;
 
 #[cfg(test)]
 const PRESETS: [RetouchPreset; COUNT] = {
-    let mut out = [RetouchPreset::FaceBlemishLegacy; COUNT];
+    let mut out = [RetouchPreset::FaceBlemish; COUNT];
     let mut i = 0;
     while i < COUNT {
         out[i] = STAGE_SPECS[i].preset;
@@ -195,7 +196,7 @@ pub(crate) struct RetouchRuntime {
     pub(super) draft_l1_l2_cache: Option<DraftL1L2Cache>,
     pub(super) cached_live_l3: Option<CachedLiveL3>,
     pub(super) cached_display_source: Option<CachedLiveL3>,
-    pub(super) last_interactive_l2_sig: Option<(String, [f32; COUNT], [u32; 16], u32)>,
+    pub(super) last_interactive_l2_sig: Option<(String, [f32; COUNT], [u32; 24], u32)>,
     pub(super) interactive_warp_base: Option<InteractiveWarpBase>,
     // At most one exact canonical pair per active photo. Never an export or model input.
     zoom_material: Option<Arc<render::ZoomMaterial>>,
@@ -379,7 +380,7 @@ struct Cache {
     stages: [Option<Stage>; COUNT],
     features: Option<features::Context>,
     skin_masks: [Option<Pixels>; 2],
-    composed_l2: Option<([f32; COUNT], [u32; 16], u32, Vec<u8>)>,
+    composed_l2: Option<([f32; COUNT], [u32; 24], u32, Vec<u8>)>,
     /// Materialized `base` flat RGB f32 buffer for fast zero-dep ROI cropping & unified cascade.
     base_rgb_f32: Option<Vec<f32>>,
     /// Shared resized ROI RGB inputs `(rect, edge) -> SourceRgb` for zero-dependency stages.

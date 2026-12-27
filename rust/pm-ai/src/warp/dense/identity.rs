@@ -131,7 +131,6 @@ pub(crate) fn compute_full_warp_analysis_identity(analysis: &PhotoAnalysis) -> [
             h.mix(0);
         }
     }
-    h.mix_flow_slots(&analysis.face_flows);
     h.mix_flow_slots(&analysis.face_smooth_flows);
     h.mix(analysis.context.poses.len() as u64);
     for (i, p) in analysis.context.poses.iter().enumerate() {
@@ -148,7 +147,6 @@ pub(crate) fn compute_full_warp_analysis_identity(analysis: &PhotoAnalysis) -> [
             h.mix(kp[2].to_bits() as u64);
         }
     }
-    h.mix_flow_slots(&analysis.body_slim_flows);
     h.mix(analysis.body_shaping_materials.len() as u64);
     for m in &analysis.body_shaping_materials {
         h.mix(m.pose_index as u64);

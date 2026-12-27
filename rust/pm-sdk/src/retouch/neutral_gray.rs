@@ -10,11 +10,10 @@ pub(super) fn protect_model_delta(delta: &mut [f32], mask: &[f32]) {
 }
 
 pub(super) fn degree_ratio(mask: f32, degree: f32) -> f32 {
-    let twice_m = 2.0 * mask;
-    if twice_m <= 0.0 || degree <= 0.0 {
+    if mask <= 0.0 || degree <= 0.0 {
         0.0
     } else {
-        (twice_m * degree).min(1.0) / twice_m.min(1.0)
+        degree.clamp(0.0, 1.0)
     }
 }
 
@@ -39,9 +38,7 @@ mod tests {
             let mut previous = 0.0;
             for d in 0..=100 {
                 let degree = d as f32 / 100.0;
-                let expected = if m == 0.0 { 0.0 } else {
-                    (2.0 * m * degree).min(1.0) / (2.0 * m).min(1.0)
-                };
+                let expected = if m <= 0.0 { 0.0 } else { degree };
                 let ratio = degree_ratio(m, degree);
                 assert_eq!(ratio, expected);
                 assert!(ratio >= previous && ratio <= 1.0);
@@ -52,12 +49,15 @@ mod tests {
             let at = |d| std::array::from_fn::<_, 3, _>(|c| source[c] + delta[c] * degree_ratio(m, d));
             assert_eq!(at(0.0), source);
             if m > 0.0 {
-                assert!(at(0.5)[0] > source[0] && at(0.5)[1] < source[1]);
+                assert!((at(0.5)[0] - 0.25).abs() < 1e-6);
+                assert!((at(0.5)[1] - 0.45).abs() < 1e-6);
                 assert_eq!(at(1.0), [0.3, 0.4, 0.8]);
             }
             assert_eq!(at(0.0), source);
         }
-        assert_eq!(degree_ratio(1.0, 0.5), 1.0);
+        assert_eq!(degree_ratio(1.0, 0.5), 0.5);
+        assert_eq!(degree_ratio(0.25, 0.5), 0.5);
         assert_eq!(degree_ratio(0.25, 1.0), 1.0);
+        assert_eq!(degree_ratio(0.0, 1.0), 0.0);
     }
 }

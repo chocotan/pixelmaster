@@ -25,6 +25,16 @@ use anyhow::{ensure, Result};
 use custom_document::CustomProducer;
 use masks::{reclaim_committed, reclaim_plan, upload_candidates, MaskSlot};
 
+pub(crate) struct LocalProGradingBindings {
+    pub records: std::sync::Arc<[crate::passes::local_pro_grading::ProGradingRecordGpu]>,
+    pub lut_data: std::sync::Arc<[[f32; 4]]>,
+    pub ai_masks: wgpu::Buffer,
+    pub custom_masks: wgpu::Buffer,
+    pub ai_metadata: [u32; 4],
+    pub custom_metadata: [u32; 4],
+    pub version: u64,
+}
+
 pub(crate) struct SidecarStore {
     source: Option<(u64, u64)>,
     revision: u64,
@@ -36,7 +46,13 @@ pub(crate) struct SidecarStore {
     eye_highlight: Option<std::sync::Arc<pm_render_contract::eye_highlight::EyeHighlightBank>>,
     custom: Option<CustomProducer>,
     custom_pass: Option<crate::aux::custom_mask::CustomMaskPass>,
+    custom_rasters: Option<std::sync::Arc<[u8]>>,
+    custom_rasters_gpu: Option<wgpu::Buffer>,
+    custom_rasters_revision: u64,
     color: local_color::ColorStore,
+    pro_grading_records: std::sync::Arc<[crate::passes::local_pro_grading::ProGradingRecordGpu]>,
+    pro_grading_luts: std::sync::Arc<[[f32; 4]]>,
+    pro_grading_revision: u64,
     warp: warp_runtime::WarpRuntime,
     optical: optical_lut::OpticalLutSlot,
     repair: repair::RepairStore,
@@ -54,7 +70,13 @@ impl Default for SidecarStore {
             eye_highlight: None,
             custom: None,
             custom_pass: None,
+            custom_rasters: None,
+            custom_rasters_gpu: None,
+            custom_rasters_revision: 0,
             color: local_color::ColorStore::default(),
+            pro_grading_records: std::sync::Arc::from([]),
+            pro_grading_luts: std::sync::Arc::from([]),
+            pro_grading_revision: 0,
             warp: warp_runtime::WarpRuntime::default(),
             optical: optical_lut::OpticalLutSlot::default(),
             repair: repair::RepairStore::default(),
@@ -69,6 +91,7 @@ impl SidecarStore {
         self.ai.bytes()
             + self.portrait.bytes()
             + self.custom.as_ref().map_or(0, CustomProducer::bytes)
+            + self.custom_rasters_gpu.as_ref().map_or(0, wgpu::Buffer::size)
             + self.color.bytes()
             + self.optical.bytes()
             + self.repair.bytes()
@@ -86,7 +109,13 @@ impl SidecarStore {
         self.eyelight = None;
         self.eye_highlight = None;
         self.custom = None;
+        self.custom_rasters = None;
+        self.custom_rasters_gpu = None;
+        self.custom_rasters_revision = 0;
         self.color = local_color::ColorStore::default();
+        self.pro_grading_records = std::sync::Arc::from([]);
+        self.pro_grading_luts = std::sync::Arc::from([]);
+        self.pro_grading_revision = 0;
         self.repair = repair::RepairStore::default();
         Ok(())
     }
@@ -101,6 +130,7 @@ impl SidecarStore {
         if let Some(custom) = &mut self.custom {
             custom.trim();
         }
+        self.custom_rasters_gpu = None;
         pool.reserve_sidecars(0)
     }
     fn pending_mask_bytes(&self) -> u64 {
@@ -215,6 +245,9 @@ impl SidecarStore {
             "sidecars belong to another source revision"
         );
         self.ensure_ai(ctx, pool)?;
+        if self.custom.as_ref().is_some_and(CustomProducer::requires_raster_planes) {
+            self.ensure_custom_rasters(ctx, pool)?;
+        }
         let old = self.gpu_bytes();
         if let Some(custom) = &mut self.custom {
             let pass = self.custom_pass.get_or_insert_with(|| {
@@ -225,7 +258,16 @@ impl SidecarStore {
                 ctx.mark_pipeline_cache_dirty();
                 p
             });
-            custom.ensure(ctx, pool, old, &self.ai, self.ai_revision, pass)?;
+            custom.ensure(
+                ctx,
+                pool,
+                old,
+                &self.ai,
+                self.ai_revision,
+                self.custom_rasters_gpu.as_ref(),
+                self.custom_rasters_revision,
+                pass,
+            )?;
         }
         pool.reserve_sidecars(self.gpu_bytes())?;
         Ok(())
@@ -235,11 +277,67 @@ impl SidecarStore {
         if let Some(custom) = &mut self.custom {
             custom.trim();
         }
+        self.custom_rasters_gpu = None;
         pool.reserve_sidecars(self.gpu_bytes())
     }
     pub(crate) fn resident_ai(&self) -> Option<PackedMask<'_>> {
         self.ai.gpu.as_ref().map(|gpu| gpu.as_mask())
     }
+    pub fn replace_local_pro_grading(
+        &mut self,
+        records: Vec<crate::passes::local_pro_grading::ProGradingRecordGpu>,
+        lut_data: Vec<[f32; 4]>,
+    ) {
+        self.pro_grading_records = std::sync::Arc::from(records);
+        self.pro_grading_luts = std::sync::Arc::from(lut_data);
+        self.pro_grading_revision = self.pro_grading_revision.wrapping_add(1).max(1);
+    }
+
+    pub(crate) fn local_pro_grading_bindings(
+        &mut self,
+        ctx: &GpuContext,
+        pool: &mut TexturePool,
+        source: (u64, u64),
+        direct: bool,
+    ) -> Result<Option<LocalProGradingBindings>> {
+        if self.pro_grading_records.is_empty() {
+            return Ok(None);
+        }
+        if direct {
+            ensure!(
+                self.resident_ai().is_some(),
+                "display requires resident masks for local pro grading"
+            );
+        } else {
+            self.ensure_resident(ctx, pool, source)?;
+        }
+        let (ai, custom) = self.masks();
+        let fallback = custom.unwrap_or(ai);
+        let ai_metadata = [
+            ai.metadata.width,
+            ai.metadata.height,
+            ai.metadata.channels,
+            u32::from(ai.metadata.is_semantic()),
+        ];
+        let custom_metadata = custom
+            .map(|m| [m.metadata.width, m.metadata.height, m.metadata.channels, 1])
+            .unwrap_or([1, 1, 1, 0]);
+        let version = crate::graph::node::fingerprint(&(
+            source,
+            self.revision(),
+            self.pro_grading_revision,
+        ));
+        Ok(Some(LocalProGradingBindings {
+            records: self.pro_grading_records.clone(),
+            lut_data: self.pro_grading_luts.clone(),
+            ai_masks: ai.buffer.clone(),
+            custom_masks: fallback.buffer.clone(),
+            ai_metadata,
+            custom_metadata,
+            version,
+        }))
+    }
+
     pub fn masks(&self) -> (PackedMask<'_>, Option<PackedMask<'_>>) {
         (
             self.ai.packed(),

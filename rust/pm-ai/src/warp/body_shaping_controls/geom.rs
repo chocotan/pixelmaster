@@ -10,7 +10,7 @@ const RELIABLE: f32 = 0.35;
 pub(super) const MAX_OWNERS: usize = 64;
 
 pub(super) const COCO_KEYPOINT_COUNT: usize = 17;
-const KP_NOSE: usize = 0;
+pub(super) const KP_NOSE: usize = 0;
 pub(super) const KP_LEFT_SHOULDER: usize = 5;
 pub(super) const KP_RIGHT_SHOULDER: usize = 6;
 pub(super) const KP_LEFT_ELBOW: usize = 7;

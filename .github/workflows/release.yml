@@ -102,6 +102,7 @@ jobs:
           sparse-checkout: |
             .github/actions/setup-desktop
             rust
+            assets/luts
             config
             ml/config/body_parsing
             docs/technical/licenses

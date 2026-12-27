@@ -28,9 +28,7 @@ impl ExportWorkError {
             "pyramid plus caller residents exceed 384MiB", "stream and caller residents exceed global 384MiB",
             "dominant plus caller residents exceed global 384 MiB", "consumer plus caller residents exceed 384MiB",
             "checkpoint + caller residents exceed global 384 MiB"].contains(&root.as_str())
-            || root.starts_with("texture budget exceeded:")
-            || root.starts_with("product window exceeds the ONE 384 MiB pool (")
-            || root.starts_with("export tile needs ") && root.contains(", budget is ")
+            || pm_render_contract::gpu_budget::is_vram_budget_error_message(&root)
     }
     /// Called before releasing Inner; rejected failures never capture a replacement witness.
     pub fn capture(error: anyhow::Error, witness: impl FnOnce() -> GpuRevisionWitness) -> anyhow::Error {
@@ -73,11 +71,12 @@ impl WgpuRenderEngine {
         let owner=BoundedSourceOwner {content:source.content_identity(),reader:pixels};
         self.context.check()?;
         let mut inner=self.inner.try_lock().map_err(|e|anyhow!("GPU source resources unavailable: {e}"))?;
-        let Inner {pool,graph,core,sidecars,source:previous,..}=&mut *inner;
+        let Inner {pool,sidecars,..}=&mut *inner;
         sidecars.reset(source.identity,pool)?;
-        graph.clear(pool);if let Some(core)=core {core.clear(pool);}
-        if let Some(old)=previous.as_mut(){old.release_mips(pool);}
-        *previous=Some(source);inner.before_gingiva=None;Ok(owner)
+        inner.before_gingiva = None;
+        inner.replace_source(source);
+        inner.trim_preview_cache(&self.context.device);
+        Ok(owner)
     }
     /// Borrows SAME inner pool/Core LUT registry/sidecars. The caller finishes NN work first.
     /// Guards inside `render` use their captured witness + external publication/cancel token;
@@ -103,6 +102,8 @@ impl WgpuRenderEngine {
         staging.trim();
         pool.reserve_staging(0)?;
         pool.trim(true);
+        self.context.device.poll(wgpu::Maintain::Wait);
+        pool.confirm_allocations();
         let source: &SourcePyramid = &*source;
         if core.is_none() {
             let previous = pool.pipeline_asset_bytes();
@@ -128,12 +129,19 @@ impl WgpuRenderEngine {
         })?;
         let (registry, assets) = core.as_mut().unwrap().export_registry();
         // No fallible work follows this callback: it may have atomically committed a file.
-        match render(ExportResourceBorrow {context:&self.context,pool,registry,source,assets,witness,ledger,sidecars}) {
+        let outcome = match render(ExportResourceBorrow {context:&self.context,pool,registry,source,assets,witness,ledger,sidecars}) {
             Ok(value) => Ok(value),
             Err(error) => Err(ExportWorkError::capture(error, || GpuRevisionWitness {
                 source_content: source.content_identity(), sidecars: sidecars.revision_witness(),
                 graph_keys: graph.cache.accepted_keys(),
             })),
-        }
+        };
+        // Retain only preview-sized idle resources, never at the expense of a tight export or retry.
+        staging.trim();
+        let _ = pool.reserve_staging(0);
+        pool.trim(outcome.is_err() || pool.should_defer_preview_mips());
+        self.context.device.poll(wgpu::Maintain::Wait);
+        pool.confirm_allocations();
+        outcome
     }
 }

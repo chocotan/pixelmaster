@@ -32,11 +32,17 @@ impl CustomMaskPass {
             cache,
             &[
                 buffer(0, false, true, 64),
-                buffer(1, false, true, 256),
+                buffer(
+                    1,
+                    false,
+                    true,
+                    (pm_render_contract::CUSTOM_MASK_SLOTS * std::mem::size_of::<super::uniforms::Slot>()) as u64,
+                ),
                 buffer(2, false, true, 4),
-                buffer(3, false, false, 8),
+                buffer(3, false, false, 4),
                 image,
                 buffer(5, true, true, 32),
+                buffer(6, false, true, 8),
             ],
             super::shader_sources()[0],
             "custom mask ordered raster",
@@ -47,7 +53,7 @@ impl CustomMaskPass {
             overlay: super::overlay::OverlayPass::new_cached(device, cache),
         }
     }
-    /// Render only the diagnostic overlay from an already-resident packed 8-slot custom bank.
+    /// Render only the diagnostic overlay from an already-resident packed custom bank.
     pub fn encode_overlay(
         &self,
         device: &wgpu::Device,
@@ -57,9 +63,14 @@ impl CustomMaskPass {
         output: &wgpu::Texture,
     ) -> Result<()> {
         validate_mask(device, bank)?;
+        let expected = prepared.metadata();
         ensure!(
-            bank.metadata == prepared.metadata(),
-            "custom bank must match proxy extent and eight channels"
+            bank.metadata.width == expected.width
+                && bank.metadata.height == expected.height
+                && bank.metadata.channels % 4 == 0
+                && bank.metadata.channels >= expected.channels
+                && bank.metadata.channels <= pm_render_contract::CUSTOM_MASK_SLOTS as u32,
+            "custom bank must match proxy extent and cover active channels"
         );
         super::overlay::validate(prepared, Some(output))?;
         self.overlay.encode(device, encoder, prepared, bank, output);
@@ -74,6 +85,32 @@ impl CustomMaskPass {
         prepared: &PreparedMask,
         source: &SourceView<'_>,
         semantics: Option<PackedMask<'_>>,
+        output: PackedMask<'_>,
+        overlay: Option<&wgpu::Texture>,
+        allowance: u64,
+    ) -> Result<()> {
+        self.encode_with_rasters(
+            device,
+            encoder,
+            prepared,
+            source,
+            semantics,
+            None,
+            output,
+            overlay,
+            allowance,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn encode_with_rasters(
+        &self,
+        device: &wgpu::Device,
+        encoder: &mut wgpu::CommandEncoder,
+        prepared: &PreparedMask,
+        source: &SourceView<'_>,
+        semantics: Option<PackedMask<'_>>,
+        raster_planes: Option<&wgpu::Buffer>,
         output: PackedMask<'_>,
         overlay: Option<&wgpu::Texture>,
         allowance: u64,
@@ -95,8 +132,8 @@ impl CustomMaskPass {
         );
         validate_mask(device, output)?;
         ensure!(
-            output.metadata == prepared.metadata(),
-            "custom bank must match proxy extent and eight channels"
+            output.metadata == prepared.metadata() && output.metadata.channels % 4 == 0,
+            "custom bank must match proxy extent and compact 4-aligned active channels"
         );
         if let Some(ai) = semantics {
             validate_mask(device, ai)?;
@@ -111,6 +148,7 @@ impl CustomMaskPass {
             prepared.records.len() as u64 * 64 <= u64::from(limits.max_storage_buffer_binding_size),
             "mask records exceed storage binding limit"
         );
+        let words_per_pixel = (output.metadata.channels / 4).max(1);
         let uniform = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("custom mask dimensions"),
             usage: wgpu::BufferUsages::UNIFORM,
@@ -121,8 +159,8 @@ impl CustomMaskPass {
                     output.metadata.width,
                     output.metadata.height,
                 ],
-                semantics: semantics.map_or([1, 1, 0, 0], |m| {
-                    [m.metadata.width, m.metadata.height, m.metadata.channels, 0]
+                semantics: semantics.map_or([1, 1, 0, words_per_pixel], |m| {
+                    [m.metadata.width, m.metadata.height, m.metadata.channels, words_per_pixel]
                 }),
             }),
         });
@@ -143,10 +181,20 @@ impl CustomMaskPass {
                 usage: wgpu::BufferUsages::STORAGE,
             })
         });
+        let dummy_rasters = raster_planes.is_none().then(|| {
+            device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("absent custom raster planes"),
+                contents: &[0; 8],
+                usage: wgpu::BufferUsages::STORAGE,
+            })
+        });
         let ai = semantics
             .map(|m| m.buffer)
             .or(dummy.as_ref())
             .expect("validated AI or dummy");
+        let rasters = raster_planes
+            .or(dummy_rasters.as_ref())
+            .expect("validated raster buffer or dummy");
         let source_view = source.texture.create_view(&Default::default());
         let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("custom mask raster inputs"),
@@ -161,11 +209,12 @@ impl CustomMaskPass {
                     resource: wgpu::BindingResource::TextureView(&source_view),
                 },
                 entry(5, &uniform),
+                entry(6, rasters),
             ],
         });
         {
             let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                label: Some("eight-slot custom mask raster"),
+                label: Some("custom mask compact raster"),
                 timestamp_writes: None,
             });
             pass.set_pipeline(&self.pipeline);

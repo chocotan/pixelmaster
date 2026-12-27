@@ -77,6 +77,12 @@ impl CustomProducer {
             }
         }
     }
+    pub(super) fn requires_raster_planes(&self) -> bool {
+        match self {
+            Self::Bank(_) => false,
+            Self::Document(doc) => doc.request.document.requires_raster_planes(),
+        }
+    }
     pub fn ensure(
         &mut self,
         ctx: &GpuContext,
@@ -84,6 +90,8 @@ impl CustomProducer {
         old: u64,
         ai: &MaskSlot,
         ai_revision: u64,
+        rasters: Option<&wgpu::Buffer>,
+        raster_revision: u64,
         pass: &crate::aux::custom_mask::CustomMaskPass,
     ) -> Result<()> {
         match self {
@@ -91,7 +99,7 @@ impl CustomProducer {
                 bank.gpu = Some(upload_candidates(ctx, pool, old, &[bank])?.remove(0));
             }
             Self::Document(doc) => {
-                let prepared = doc.prepare(ai_revision)?;
+                let prepared = doc.prepare(ai_revision, raster_revision)?;
                 if doc
                     .resident
                     .as_ref()
@@ -112,6 +120,7 @@ impl CustomProducer {
                         doc.encoding,
                         doc.reader.as_ref(),
                         semantics,
+                        rasters,
                     )?;
                     doc.resident = Some(resident);
                 }
@@ -122,11 +131,16 @@ impl CustomProducer {
     }
 }
 impl Document {
-    fn prepare(&self, ai_revision: u64) -> Result<PreparedMask> {
-        PreparedMask::new(
+    fn prepare(&self, ai_revision: u64, raster_revision: u64) -> Result<PreparedMask> {
+        PreparedMask::new_with_raster(
             &self.request,
             if self.request.document.requires_semantics() {
                 ai_revision
+            } else {
+                0
+            },
+            if self.request.document.requires_raster_planes() {
+                raster_revision
             } else {
                 0
             },
@@ -140,6 +154,60 @@ impl SidecarStore {
             doc.resident=None;
             pool.reserve_sidecars(self.gpu_bytes()).expect("dropping old custom residency only reduces its charge");
         }
+    }
+    pub fn replace_custom_rasters(
+        &mut self,
+        ctx: &GpuContext,
+        pool: &mut TexturePool,
+        packed_planes: &[u8],
+    ) -> Result<()> {
+        ensure!(self.source.is_some(), "custom raster planes require a loaded source");
+        ensure!(
+            packed_planes.len() >= 8 && packed_planes.len() % 4 == 0,
+            "packed custom raster planes must be 4-byte aligned with at least an 8-byte header"
+        );
+        let revision = self
+            .custom_rasters_revision
+            .checked_add(1)
+            .ok_or_else(|| anyhow::anyhow!("custom raster revision exhausted"))?;
+        let host: Arc<[u8]> = Arc::from(packed_planes);
+        let buffer = super::buffers::upload(
+            ctx,
+            pool,
+            self.gpu_bytes(),
+            &host,
+            "custom mask raster plane pool",
+        )?;
+        self.custom_rasters = Some(host);
+        self.custom_rasters_gpu = Some(buffer);
+        self.custom_rasters_revision = revision;
+        // Invalidate cached custom mask GPU bank if it uses raster planes.
+        if let Some(CustomProducer::Document(doc)) = &mut self.custom {
+            if doc.request.document.requires_raster_planes() {
+                doc.resident = None;
+            }
+        }
+        pool.reserve_sidecars(self.gpu_bytes())?;
+        Ok(())
+    }
+    pub(super) fn ensure_custom_rasters(
+        &mut self,
+        ctx: &GpuContext,
+        pool: &mut TexturePool,
+    ) -> Result<()> {
+        if self.custom_rasters_gpu.is_none() {
+            if let Some(host) = &self.custom_rasters {
+                let buffer = super::buffers::upload(
+                    ctx,
+                    pool,
+                    self.gpu_bytes(),
+                    host,
+                    "custom mask raster plane pool residency",
+                )?;
+                self.custom_rasters_gpu = Some(buffer);
+            }
+        }
+        Ok(())
     }
     pub fn replace_document(
         &mut self,
@@ -177,12 +245,13 @@ impl SidecarStore {
             encoding: source.encoding,
             resident: None,
         };
-        let prepared = doc.prepare(self.ai_revision)?;
+        let prepared = doc.prepare(self.ai_revision, self.custom_rasters_revision)?;
         let needs_ai = doc.request.document.requires_semantics();
+        let needs_rasters = doc.request.document.requires_raster_planes();
         prepared.resource_plan_with_length(needs_ai.then_some(self.ai.metadata), Some(self.ai.host.len() as u64))?;
         let old = self.gpu_bytes();
         // Fast path: when a diagnostic overlay matches the already-resident GPU bank,
-        // skip CPU source gather and 8-slot rasterization and run only the overlay readback pass.
+        // skip CPU source gather and custom rasterization and run only the overlay readback pass.
         if diagnostic {
             if let Some(CustomProducer::Document(existing)) = &self.custom {
                 if let Some(resident) = &existing.resident {
@@ -190,8 +259,11 @@ impl SidecarStore {
                     if resident.key.source_id == k.source_id
                         && resident.key.source_revision == k.source_revision
                         && resident.key.semantic_revision == k.semantic_revision
+                        && resident.key.raster_revision == k.raster_revision
                         && resident.key.controls_hash == k.controls_hash
-                        && resident.metadata == prepared.metadata()
+                        && resident.metadata.width == prepared.metadata().width
+                        && resident.metadata.height == prepared.metadata().height
+                        && resident.metadata.channels >= prepared.metadata().channels
                     {
                         let pass = self.custom_pass.get_or_insert_with(|| {
                             let p = crate::aux::custom_mask::CustomMaskPass::new_cached(
@@ -210,6 +282,9 @@ impl SidecarStore {
         }
         if needs_ai && !diagnostic {
             self.ensure_ai(ctx, pool)?;
+        }
+        if needs_rasters {
+            self.ensure_custom_rasters(ctx, pool)?;
         }
         let old = self.gpu_bytes();
         // A diagnostic after trim must not repopulate the semantic cache either.
@@ -239,6 +314,7 @@ impl SidecarStore {
             doc.encoding,
             doc.reader.as_ref(),
             semantics,
+            needs_rasters.then(|| self.custom_rasters_gpu.as_ref()).flatten(),
         );
         if diagnostic {
             let overlay = result.map(|(_, overlay)| overlay);

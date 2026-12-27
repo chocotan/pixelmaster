@@ -174,12 +174,36 @@ impl LamaInpaint {
     where
         C: Fn() -> Result<()>,
     {
+        self.inpaint_adaptive_with_refiner(
+            full_image,
+            full_mask,
+            protect_mask,
+            opts,
+            None,
+            check_cancel,
+        )
+    }
+
+    /// Adaptive connected-component inpainting with optional neural boundary matting refiner.
+    pub fn inpaint_adaptive_with_refiner<C>(
+        &mut self,
+        full_image: &RgbImage,
+        full_mask: &GrayImage,
+        protect_mask: Option<&GrayImage>,
+        opts: InpaintOptions,
+        matting_refiner: Option<&mut crate::matting_refine::MattingRefiner>,
+        check_cancel: C,
+    ) -> Result<Vec<AdaptivePatch>>
+    where
+        C: Fn() -> Result<()>,
+    {
         if opts.engine == InpaintEngine::Fast {
-            return fast_inpaint_adaptive_with_cancel(
+            return fast_inpaint_adaptive_with_refiner(
                 full_image,
                 full_mask,
                 protect_mask,
                 opts,
+                matting_refiner,
                 check_cancel,
             );
         }
@@ -188,6 +212,7 @@ impl LamaInpaint {
             full_mask,
             protect_mask,
             opts,
+            matting_refiner,
             check_cancel,
             |roi_img, roi_mask, roi_prot| self.predict_roi_rgb(roi_img, roi_mask, roi_prot),
         )
@@ -202,6 +227,32 @@ impl LamaInpaint {
         full_mask: &GrayImage,
         protect_mask: Option<&GrayImage>,
         opts: InpaintOptions,
+        render_hd_roi: R,
+        check_cancel: C,
+    ) -> Result<Vec<AdaptivePatch>>
+    where
+        R: FnMut([f32; 4], u32, u32) -> Result<Option<RgbImage>>,
+        C: Fn() -> Result<()>,
+    {
+        self.inpaint_adaptive_hd_with_refiner(
+            base_image,
+            full_mask,
+            protect_mask,
+            opts,
+            None,
+            render_hd_roi,
+            check_cancel,
+        )
+    }
+
+    /// High-resolution local-ROI adaptive inpainting with optional neural boundary matting refiner.
+    pub fn inpaint_adaptive_hd_with_refiner<R, C>(
+        &mut self,
+        base_image: &RgbImage,
+        full_mask: &GrayImage,
+        protect_mask: Option<&GrayImage>,
+        opts: InpaintOptions,
+        matting_refiner: Option<&mut crate::matting_refine::MattingRefiner>,
         mut render_hd_roi: R,
         check_cancel: C,
     ) -> Result<Vec<AdaptivePatch>>
@@ -210,11 +261,12 @@ impl LamaInpaint {
         C: Fn() -> Result<()>,
     {
         if opts.engine == InpaintEngine::Fast {
-            return fast_inpaint_adaptive_with_cancel(
+            return fast_inpaint_adaptive_with_refiner(
                 base_image,
                 full_mask,
                 protect_mask,
                 opts,
+                matting_refiner,
                 check_cancel,
             );
         }
@@ -223,6 +275,7 @@ impl LamaInpaint {
             full_mask,
             protect_mask,
             opts,
+            matting_refiner,
             &mut render_hd_roi,
             check_cancel,
             |roi_img, roi_mask, roi_prot| self.predict_roi_rgb(roi_img, roi_mask, roi_prot),
@@ -251,11 +304,27 @@ pub fn fast_inpaint_adaptive_with_cancel<C>(
 where
     C: Fn() -> Result<()>,
 {
+    fast_inpaint_adaptive_with_refiner(full_image, full_mask, protect_mask, opts, None, check_cancel)
+}
+
+/// Fast CPU multi-scale harmonic inpainting with optional neural boundary matting refiner.
+pub fn fast_inpaint_adaptive_with_refiner<C>(
+    full_image: &RgbImage,
+    full_mask: &GrayImage,
+    protect_mask: Option<&GrayImage>,
+    opts: InpaintOptions,
+    matting_refiner: Option<&mut crate::matting_refine::MattingRefiner>,
+    check_cancel: C,
+) -> Result<Vec<AdaptivePatch>>
+where
+    C: Fn() -> Result<()>,
+{
     inpaint_adaptive_driver(
         full_image,
         full_mask,
         protect_mask,
         opts,
+        matting_refiner,
         check_cancel,
         |roi_img, roi_mask, _roi_prot| Ok(fast_inpaint_roi(roi_img, roi_mask)),
     )
@@ -268,6 +337,7 @@ fn inpaint_adaptive_driver<F, C>(
     full_mask: &GrayImage,
     protect_mask: Option<&GrayImage>,
     opts: InpaintOptions,
+    matting_refiner: Option<&mut crate::matting_refine::MattingRefiner>,
     check_cancel: C,
     predict_roi: F,
 ) -> Result<Vec<AdaptivePatch>>
@@ -280,17 +350,20 @@ where
         full_mask,
         protect_mask,
         opts,
+        matting_refiner,
         &mut |_, _, _| Ok(None),
         check_cancel,
         predict_roi,
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn inpaint_adaptive_driver_ex<R, F, C>(
     full_image: &RgbImage,
     full_mask: &GrayImage,
     protect_mask: Option<&GrayImage>,
     opts: InpaintOptions,
+    mut matting_refiner: Option<&mut crate::matting_refine::MattingRefiner>,
     render_hd_roi: &mut R,
     check_cancel: C,
     mut predict_roi: F,
@@ -453,7 +526,7 @@ where
                 image::imageops::FilterType::Nearest,
             );
             let p = roi_prot_base.as_ref().map(|pm| {
-                image::imageops::resize(pm, work_rw, work_rh, image::imageops::FilterType::Nearest)
+                image::imageops::resize(pm, work_rw, work_rh, image::imageops::FilterType::Triangle)
             });
             (m, c, p)
         } else {
@@ -461,9 +534,14 @@ where
         };
 
         let feather_r = resolve_feather_px(work_rw, work_rh, fw, fh, opts.feather_px);
-        let seam_plan = roi_prot
-            .as_ref()
-            .and_then(|pm| crate::inpaint_seam_shield::plan_seam_shield(&work_roi_img, &roi_mask, pm));
+        let seam_plan = roi_prot.as_ref().and_then(|pm| {
+            crate::inpaint_seam_shield::plan_seam_shield(
+                &work_roi_img,
+                &roi_mask,
+                pm,
+                matting_refiner.as_deref_mut(),
+            )
+        });
         let mut patch_rgba = if let Some(plan) = seam_plan.as_ref() {
             let clean_bg = predict_roi(&work_roi_img, &plan.lama_mask, roi_prot.as_ref())?;
             crate::inpaint_seam_shield::compose_patch_seam_shield(

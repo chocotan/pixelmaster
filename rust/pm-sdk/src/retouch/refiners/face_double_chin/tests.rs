@@ -18,6 +18,10 @@ const CASES: [&str; 8] = [
     "offset_slot",
 ];
 
+const JAW_CHAIN: [usize; 17] = [
+    16, 2, 3, 4, 5, 6, 7, 8, 0, 24, 23, 22, 21, 20, 19, 18, 32,
+];
+
 fn fixture(name: &str) -> (Context, Roi) {
     let (source, proxy) = (320u32, 96u32);
     let slot = if name == "offset_slot" { 2 } else { 0 };
@@ -124,9 +128,7 @@ fn fixture(name: &str) -> (Context, Roi) {
         retouch_patches: vec![],
         slot_faces,
         person_previews: std::array::from_fn(|_| None),
-        face_flows: vec![],
         face_smooth_flows: vec![],
-        body_slim_flows: vec![],
         body_shaping_materials: vec![],
     };
     if occluded {
@@ -153,7 +155,7 @@ fn fixture(name: &str) -> (Context, Roi) {
         params.crop.quarter_turns = 1;
         params.crop.flip_h = true;
         params.crop.straighten = 7.0;
-        params.face_slim = 80.0;
+        params.face_fluency = 80.0;
         let template = [
             [97.0, 120.5],
             [159.0, 120.5],
@@ -170,19 +172,19 @@ fn fixture(name: &str) -> (Context, Roi) {
                 flow[(y * size + x) * 2] = if x < size / 2 { -18.0 } else { 4.0 };
             }
         }
-        analysis.face_flows = vec![Some(pm_ai::face_flow::FaceFlowField {
+        analysis.face_smooth_flows = vec![Some(pm_ai::face_flow::FaceFlowField {
             width: size as u32,
             height: size as u32,
             flow_from_source: m,
             source_from_flow_rot: rot,
-            primary_xy: flow.clone(),
-            subtle_xy: flow,
+            primary_xy: flow,
+            subtle_xy: Vec::new(),
         })];
     }
     let analysis = Arc::new(analysis);
     let mut context = Context::new(analysis.clone(), &params, (320, 320)).unwrap();
     if name == "crop_rotate_flip_warp" {
-        params.face_slim = 0.0;
+        params.face_fluency = 0.0;
         let unwarped = Context::new(analysis, &params, (320, 320)).unwrap();
         assert!(
             (32..288).step_by(8).any(|y| (32..288).step_by(8).any(|x| {

@@ -270,29 +270,37 @@ impl HalideParameterSnapshot {
         let mut record = 0usize;
         for (slot, values) in params
             .lt_adjustment_bank
-            .chunks_exact(index::LOCAL_ADJUSTMENT_VALUE_COUNT)
+            .chunks_exact(crate::LOCAL_ADJUSTMENT_VALUES)
             .enumerate()
             .filter(|(slot, _)| record_active(params, *slot))
         {
-            pack_local_record(&mut block, record, slot, values);
+            if record >= index::LOCAL_ADJUSTMENT_MAX_RECORDS {
+                break;
+            }
+            pack_local_record(
+                &mut block,
+                record,
+                slot,
+                &values[..index::LOCAL_ADJUSTMENT_VALUE_COUNT],
+            );
             record += 1;
         }
-        if let Some(slot) = local_scalar_slot(params) {
-            let base = slot * index::LOCAL_ADJUSTMENT_VALUE_COUNT;
-            if params.lt_adjustment_bank[base..base + index::LOCAL_ADJUSTMENT_VALUE_COUNT]
-                .iter()
-                .all(|value| value.abs() <= f32::EPSILON)
-            {
-                let values = local_scalar_values(params);
-                if values.iter().any(|value| value.abs() > f32::EPSILON) {
-                    pack_local_record(&mut block, record, slot, &values);
+        if record < index::LOCAL_ADJUSTMENT_MAX_RECORDS {
+            if let Some(slot) = local_scalar_slot(params) {
+                let base = slot * crate::LOCAL_ADJUSTMENT_VALUES;
+                if params.lt_adjustment_bank[base..base + crate::LOCAL_ADJUSTMENT_VALUES]
+                    .iter()
+                    .all(|value| value.abs() <= f32::EPSILON)
+                {
+                    let values = local_scalar_values(params);
+                    if values.iter().any(|value| value.abs() > f32::EPSILON) {
+                        pack_local_record(&mut block, record, slot, &values);
+                        record += 1;
+                    }
                 }
             }
         }
-        block.set(
-            index::LOCAL_ADJUSTMENT_COUNT,
-            local_record_count(params) as f32,
-        );
+        block.set(index::LOCAL_ADJUSTMENT_COUNT, record as f32);
         block
     }
 }
@@ -323,8 +331,8 @@ fn local_scalar_slot(params: &AdjustParams) -> Option<usize> {
 }
 
 fn record_active(params: &AdjustParams, slot: usize) -> bool {
-    let base = slot * indices::LOCAL_ADJUSTMENT_VALUE_COUNT;
-    params.lt_adjustment_bank[base..base + indices::LOCAL_ADJUSTMENT_VALUE_COUNT]
+    let base = slot * crate::LOCAL_ADJUSTMENT_VALUES;
+    params.lt_adjustment_bank[base..base + crate::LOCAL_ADJUSTMENT_VALUES]
         .iter()
         .any(|value| value.abs() > f32::EPSILON)
         || params.lt_hsl_bank[slot * 24..(slot + 1) * 24]
@@ -338,8 +346,8 @@ pub(super) fn local_record_count(params: &AdjustParams) -> usize {
         .filter(|&slot| record_active(params, slot))
         .count();
     let scalar = local_scalar_slot(params).is_some_and(|slot| {
-        let base = slot * indices::LOCAL_ADJUSTMENT_VALUE_COUNT;
-        params.lt_adjustment_bank[base..base + indices::LOCAL_ADJUSTMENT_VALUE_COUNT]
+        let base = slot * crate::LOCAL_ADJUSTMENT_VALUES;
+        params.lt_adjustment_bank[base..base + crate::LOCAL_ADJUSTMENT_VALUES]
             .iter()
             .all(|value| value.abs() <= f32::EPSILON)
             && local_scalar_values(params)

@@ -27,21 +27,14 @@ impl GpuContext {
         Self::new_with_cache_slot(PipelineCacheSlot::Ui, default_gpu_cache_dir())
     }
 
-    pub fn new_with_cache_slot(
-        slot: PipelineCacheSlot,
-        cache_dir: Option<PathBuf>,
-    ) -> Result<Self> {
-        let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor {
-            backends: wgpu::Backends::VULKAN | wgpu::Backends::DX12 | wgpu::Backends::METAL,
-            ..Default::default()
-        });
-        let adapters = instance.enumerate_adapters(wgpu::Backends::all());
-        let index = std::env::var("PM_GPU_INDEX")
-            .ok()
+    /// Preserve the original enumeration indices for diagnostics and device identity.
+    pub fn adapter_indices(adapters: &[wgpu::Adapter], selector: &str) -> Result<Vec<usize>> {
+        let index = std::env::var_os(selector)
             .map(|value| {
                 value
-                    .parse::<usize>()
-                    .context("PM_GPU_INDEX must be a nonnegative integer")
+                    .to_str()
+                    .and_then(|s| s.parse::<usize>().ok())
+                    .with_context(|| format!("{selector} must be a nonnegative integer"))
             })
             .transpose()?;
         let low_power = match std::env::var("PM_GPU_PREFER").as_deref() {
@@ -51,20 +44,32 @@ impl GpuContext {
                 bail!("invalid PM_GPU_PREFER={other}; expected low_power or high_performance")
             }
         };
-        let mut candidates: Vec<_> = adapters.into_iter().enumerate().collect();
         if let Some(index) = index {
-            candidates.retain(|(candidate, _)| *candidate == index);
-            if candidates.is_empty() {
-                bail!("PM_GPU_INDEX={index} is outside enumerate_adapters");
+            if index >= adapters.len() {
+                bail!("{selector}={index} is outside enumerate_adapters");
             }
-        } else {
-            candidates.sort_by_key(|(_, adapter)| {
-                let info = adapter.get_info();
-                adapter_rank(info.backend, info.device_type, low_power)
-            });
+            return Ok(vec![index]);
         }
+        let mut indices: Vec<_> = (0..adapters.len()).collect();
+        indices.sort_by_key(|&index| {
+            let info = adapters[index].get_info();
+            adapter_rank(info.backend, info.device_type, low_power)
+        });
+        Ok(indices)
+    }
+
+    pub fn new_with_cache_slot(
+        slot: PipelineCacheSlot,
+        cache_dir: Option<PathBuf>,
+    ) -> Result<Self> {
+        let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor {
+            backends: wgpu::Backends::VULKAN | wgpu::Backends::DX12 | wgpu::Backends::METAL,
+            ..Default::default()
+        });
+        let adapters = instance.enumerate_adapters(wgpu::Backends::all());
         let mut errors = Vec::new();
-        for (index, adapter) in candidates {
+        for index in Self::adapter_indices(&adapters, "PM_GPU_INDEX")? {
+            let adapter = &adapters[index];
             let info = adapter.get_info();
             let supported = adapter.limits();
             let mut limits = wgpu::Limits::default().using_resolution(supported.clone());
@@ -86,7 +91,7 @@ impl GpuContext {
                 },
                 None,
             )) {
-                Ok((device,queue)) => return Ok(Self::from_device(&adapter, index, device, queue, slot, cache_dir)),
+                Ok((device,queue)) => return Ok(Self::from_device(adapter, index, device, queue, slot, cache_dir)),
                 Err(error) => errors.push(format!("{}: {error}", info.name)),
             }
         }
@@ -111,7 +116,7 @@ impl GpuContext {
             }
         }));
         let lost = failure.clone();
-        let uuid = crate::device_identity::adapter_uuid(adapter).unwrap_or_default();
+        let uuid = crate::device_identity::adapter_uuid(adapter, &device).unwrap_or_default();
         let budget_key = pm_render_contract::gpu_budget::PhysicalDeviceKey {
             adapter_name: info.name.clone(),
             backend: format!("wgpu-{:?}", info.backend).to_lowercase(),

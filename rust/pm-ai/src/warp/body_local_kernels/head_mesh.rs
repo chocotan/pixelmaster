@@ -41,6 +41,8 @@ struct SingleHeadMesh {
     tris: Vec<HeadTri>,
     bin_offsets: Vec<u32>,
     bin_items: Vec<u16>,
+    /// Number of diffeomorphic composition substeps (`1` when clear of frame border & hands).
+    substeps: u8,
 }
 
 pub(crate) struct StructuredHeadPass {
@@ -54,6 +56,7 @@ impl StructuredHeadPass {
         analysis: &PhotoAnalysis,
         raw_strength: f32,
         active_face: Option<usize>,
+        masks: &BodyProtectMasks,
         mut forward: impl FnMut([f32; 2]) -> Result<Option<[f32; 2]>>,
     ) -> Result<(Option<Self>, bool, &'static str)> {
         let sw = analysis.source_width.max(1) as f32;
@@ -141,7 +144,7 @@ impl StructuredHeadPass {
             let scale_k = (0.10 * 0.80 * s_raw * y_factor * neighbor_atten * large_head_atten)
                 .clamp(-0.095, 0.095);
 
-            if let Some(mesh) = build_single_head_mesh(lm, c, scale_k) {
+            if let Some(mesh) = build_single_head_mesh(lm, c, scale_k, sw, sh, masks) {
                 heads.push(mesh);
             }
         }
@@ -160,36 +163,61 @@ impl StructuredHeadPass {
     pub(crate) fn inverse(&self, dst: [f32; 2], masks: &BodyProtectMasks) -> [f32; 2] {
         let mut p = dst;
         for head in &self.heads {
-            if let Some(src) = head.sample_inverse(p) {
+            if !head.in_bounds(p) {
+                continue;
+            }
+            if head.substeps <= 1 {
+                if let Some(src) = head.sample_inverse(p) {
+                    p = src;
+                }
+                continue;
+            }
+            for _ in 0..head.substeps {
+                let Some(src) = head.sample_inverse(p) else {
+                    break;
+                };
                 let dx = src[0] - p[0];
                 let dy = src[1] - p[1];
-                if dx.abs() > 1e-5 || dy.abs() > 1e-5 {
-                    let edge = border_taper(src[0], src[1], self.sw, self.sh);
-                    // Soft hand feathering protects fingers near the cheek (e.g. peace-sign hand)
-                    // without tearing the cheek against hard-pinned vertices.
-                    let hand_keep = 1.0 - 0.82 * masks.hand_at(p[0], p[1]);
-                    let w = edge * hand_keep;
-                    p = [p[0] + dx * w, p[1] + dy * w];
+                if dx.abs() <= 1e-6 && dy.abs() <= 1e-6 {
+                    break;
                 }
+                // Evaluate border taper at `p` (not `src`) inside the multi-step diffeomorphic
+                // composition so crowns near the frame edge and fingers near the cheek stay
+                // strictly fold-free while preserving exact interior homothety.
+                let edge = border_taper(p[0], p[1], self.sw, self.sh);
+                let hand_keep = 1.0 - 0.82 * masks.hand_at(p[0], p[1]);
+                let w = edge * hand_keep;
+                if w <= 1e-6 {
+                    break;
+                }
+                p = [p[0] + dx * w, p[1] + dy * w];
             }
         }
         p
     }
 
-    /// Fixed-point forward inversion for forwarding landmarks/keypoints through the head pass.
+    /// Damped fixed-point forward inversion for forwarding landmarks/keypoints through the head pass.
     pub(crate) fn forward(&self, src: [f32; 2], masks: &BodyProtectMasks) -> [f32; 2] {
         let mut dst = src;
-        for _ in 0..8 {
+        let mut best_dst = dst;
+        let mut best_err = f32::INFINITY;
+        for _ in 0..12 {
             let mapped = self.inverse(dst, masks);
             let err_x = mapped[0] - src[0];
             let err_y = mapped[1] - src[1];
-            dst[0] -= err_x;
-            dst[1] -= err_y;
-            if err_x.abs() < 1e-3 && err_y.abs() < 1e-3 {
-                break;
+            let err = err_x.hypot(err_y);
+            if err < best_err {
+                best_err = err;
+                best_dst = dst;
             }
+            if err < 1e-3 {
+                return dst;
+            }
+            let damp = if err > best_err * 1.05 { 0.5 } else { 0.9 };
+            dst[0] -= err_x * damp;
+            dst[1] -= err_y * damp;
         }
-        dst
+        best_dst
     }
 }
 
@@ -197,6 +225,9 @@ fn build_single_head_mesh(
     lm: &[[f32; 2]; lm194::TOTAL],
     center: [f32; 2],
     scale_k: f32,
+    sw: f32,
+    sh: f32,
+    masks: &BodyProtectMasks,
 ) -> Option<SingleHeadMesh> {
     let f_top = lm[lm194::FOREHEAD_TOP];
     let f_chin = lm[lm194::CHIN_TIP];
@@ -295,13 +326,56 @@ fn build_single_head_mesh(
         }
     }
 
+    // Determine conservative outer mesh bounds and peak backward displacement so we only use
+    // multi-step diffeomorphic composition when the head envelope touches the border taper band
+    // or overlaps a detected hand mask.
+    let mut outer_b = [f32::INFINITY, f32::INFINITY, f32::NEG_INFINITY, f32::NEG_INFINITY];
+    for p in &src[157..197] {
+        outer_b[0] = outer_b[0].min(p[0]);
+        outer_b[1] = outer_b[1].min(p[1]);
+        outer_b[2] = outer_b[2].max(p[0]);
+        outer_b[3] = outer_b[3].max(p[1]);
+    }
+    let band = (0.04 * sw.min(sh)).max(4.0);
+    let touches_border = outer_b[0] < band
+        || outer_b[1] < band
+        || outer_b[2] > sw - band
+        || outer_b[3] > sh - band;
+    let has_hand = masks.has_hand_in_bounds(outer_b);
+    let substeps: u8 = if !touches_border && !has_hand {
+        1
+    } else {
+        let inv_scale = (scale_k / (1.0 - scale_k)).abs();
+        let max_r1 = src[117..157]
+            .iter()
+            .map(|p| (p[0] - center[0]).hypot(p[1] - center[1]))
+            .fold(0.0_f32, f32::max);
+        let max_disp = max_r1 * inv_scale;
+        let grad_border = if touches_border { 1.5 / band } else { 0.0 };
+        let grad_hand = if has_hand {
+            0.82 * masks.max_grad_hand_in(outer_b)
+        } else {
+            0.0
+        };
+        let lip = max_disp * (grad_border + grad_hand);
+        (lip / 0.40).ceil().clamp(2.0, 10.0) as u8
+    };
+
+    // Per-substep homothety factor: composing `substeps` times reproduces the EXACT uniform
+    // homothety `(1 - scale_step)^K = (1 - scale_k)` everywhere inside the unprotected interior.
+    let scale_step = if substeps <= 1 {
+        scale_k
+    } else {
+        1.0 - (1.0 - scale_k).powf(1.0 / substeps as f32)
+    };
+
     // Destination vertices: pure homothety around nasal root C = F54 for i < 157;
     // outer ring 157..197 remains strictly stationary.
     let mut dst = src;
     for i in 0..157 {
         dst[i] = [
-            src[i][0] - (src[i][0] - center[0]) * scale_k,
-            src[i][1] - (src[i][1] - center[1]) * scale_k,
+            src[i][0] - (src[i][0] - center[0]) * scale_step,
+            src[i][1] - (src[i][1] - center[1]) * scale_step,
         ];
     }
 
@@ -417,17 +491,22 @@ fn build_single_head_mesh(
         tris: pre,
         bin_offsets,
         bin_items,
+        substeps,
     })
 }
 
 impl SingleHeadMesh {
     #[inline]
+    fn in_bounds(&self, p: [f32; 2]) -> bool {
+        p[0] >= self.bounds[0]
+            && p[0] <= self.bounds[2]
+            && p[1] >= self.bounds[1]
+            && p[1] <= self.bounds[3]
+    }
+
+    #[inline]
     fn sample_inverse(&self, p: [f32; 2]) -> Option<[f32; 2]> {
-        if p[0] < self.bounds[0]
-            || p[0] > self.bounds[2]
-            || p[1] < self.bounds[1]
-            || p[1] > self.bounds[3]
-        {
+        if !self.in_bounds(p) {
             return None;
         }
         let bx = (((p[0] - self.origin[0]) * self.inv_cell[0]).floor() as isize)

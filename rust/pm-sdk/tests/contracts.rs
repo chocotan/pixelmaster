@@ -101,9 +101,8 @@ fn config_and_recipe_paths_are_relative_to_their_files() {
 }
 #[test]
 fn retouch_controls_are_opt_in_persisted_and_validated() {
-    let controls: [(&str, fn(&mut Recipe) -> &mut f32); 9] = [
+    let controls: [(&str, fn(&mut Recipe) -> &mut f32); 8] = [
         ("retouchBlemish", |r| &mut r.params.retouch_blemish),
-        ("retouchBlemishLegacy", |r| &mut r.params.retouch_blemish_legacy),
         ("retouchTexturedSmooth", |r| &mut r.params.retouch_textured_smooth),
         ("retouchNeutralGray", |r| &mut r.params.retouch_neutral_gray),
         ("retouchNasolabialFolds", |r| &mut r.params.retouch_nasolabial_folds),

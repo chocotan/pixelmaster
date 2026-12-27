@@ -13,7 +13,7 @@ use pm_ai::{
     },
 };
 
-use super::crop::{paint_polyline_mask, resize_mask_nearest};
+use super::crop::{paint_polyline_mask, resize_mask_bilinear, resize_mask_nearest};
 use super::{AiRemoveRuntime, MaskTarget, SubjectProtectMode};
 
 pub(super) const MASK_BINARY_THRESHOLD: u8 = 127;
@@ -21,12 +21,8 @@ pub(super) const MASK_ON: u8 = 255;
 pub(super) const MASK_OFF: u8 = 0;
 
 const SUBJECT_SEMANTIC_THRESHOLD: u8 = 110;
-const SUBJECT_RELATED_DILATE_FRAC: f32 = 0.016;
-const SUBJECT_RELATED_DILATE_MIN: f32 = 6.0;
-const SUBJECT_RELATED_DILATE_MAX: f32 = 28.0;
-const OUTER_EDGE_DILATE_FRAC: f32 = 0.004;
-const OUTER_EDGE_DILATE_MIN: f32 = 3.0;
-const OUTER_EDGE_DILATE_MAX: f32 = 8.0;
+const SUBJECT_SOFT_LO: f32 = 30.0;
+const SUBJECT_SOFT_HI: f32 = 190.0;
 
 pub(super) fn mask_has_active_pixels(mask: &GrayImage) -> bool {
     mask.pixels().any(|p| p[0] > MASK_BINARY_THRESHOLD)
@@ -37,7 +33,7 @@ pub(super) fn apply_binary_mask_override(dst: &mut GrayImage, src: &GrayImage, v
     let aligned: std::borrow::Cow<'_, GrayImage> = if src.dimensions() == (w, h) {
         std::borrow::Cow::Borrowed(src)
     } else {
-        std::borrow::Cow::Owned(resize_mask_nearest(src, w, h))
+        std::borrow::Cow::Owned(resize_mask_bilinear(src, w, h))
     };
     for y in 0..h {
         for x in 0..w {
@@ -51,7 +47,7 @@ pub(super) fn apply_binary_mask_override(dst: &mut GrayImage, src: &GrayImage, v
 fn ensure_aligned_mask(slot: &mut Option<GrayImage>, width: u32, height: u32) -> &mut GrayImage {
     let mask = slot.get_or_insert_with(|| GrayImage::new(width, height));
     if mask.dimensions() != (width, height) {
-        *mask = resize_mask_nearest(mask, width, height);
+        *mask = resize_mask_bilinear(mask, width, height);
     }
     mask
 }
@@ -86,7 +82,7 @@ impl AiRemoveRuntime {
                     .last_object_mask
                     .get_or_insert_with(|| GrayImage::new(width, height));
                 if mask.dimensions() != (width, height) {
-                    *mask = resize_mask_nearest(mask, width, height);
+                    *mask = resize_mask_bilinear(mask, width, height);
                 }
                 let val = if add { MASK_ON } else { MASK_OFF };
                 paint_polyline_mask(mask, points, radius_norm, val);
@@ -414,17 +410,18 @@ impl AiRemoveRuntime {
         let aligned_add = self
             .passerby_custom_add
             .as_ref()
-            .map(|a| resize_mask_nearest(a, w, h));
+            .map(|a| resize_mask_bilinear(a, w, h));
         let mut protected_boxes: Vec<[f32; 4]> = Vec::new();
         for (person, mask) in &self.last_passersby {
             if selected_ids.contains(&person.id) {
                 continue;
             }
             protected_boxes.push(person.bbox_norm);
-            let aligned = resize_mask_nearest(mask, w, h);
+            let aligned = resize_mask_bilinear(mask, w, h);
             for y in 0..h {
                 for x in 0..w {
-                    if aligned.get_pixel(x, y)[0] <= MASK_BINARY_THRESHOLD {
+                    let val = aligned.get_pixel(x, y)[0];
+                    if val == 0 {
                         continue;
                     }
                     // Allow explicit user brush additions to override hero protection where painted
@@ -432,24 +429,35 @@ impl AiRemoveRuntime {
                         .as_ref()
                         .is_some_and(|a| a.get_pixel(x, y)[0] > MASK_BINARY_THRESHOLD);
                     if !explicitly_added {
-                        combined_protect.put_pixel(x, y, image::Luma([MASK_ON]));
-                        has_protect = true;
+                        let cur = combined_protect.get_pixel(x, y)[0];
+                        if val > cur {
+                            combined_protect.put_pixel(x, y, image::Luma([val]));
+                        }
+                        if val > MASK_BINARY_THRESHOLD {
+                            has_protect = true;
+                        }
                     }
                 }
             }
         }
-        // Do not reinstate selected passersby inside a wide subject box.
+        // Only supplement from coarse semantic_subject_mask well outside the touching erase zone
+        // so coarse 192x256 overshoots never lock touching passerby rims outside LaMa.
         if let Some(sem) = semantic_subject_mask {
             if !protected_boxes.is_empty() {
-                let aligned_sem = resize_mask_nearest(sem, w, h);
+                let aligned_sem = resize_mask_bilinear(sem, w, h);
+                let erase_guard = dilate_disk_mask(erase, 16);
                 for b in protected_boxes {
                     let [x0, y0, x1, y1] = padded_subject_rect(b, w, h);
                     for y in y0..y1 {
                         for x in x0..x1 {
-                            if aligned_sem.get_pixel(x, y)[0] > MASK_BINARY_THRESHOLD
-                                && erase.get_pixel(x, y)[0] <= MASK_BINARY_THRESHOLD
+                            let val = aligned_sem.get_pixel(x, y)[0];
+                            if val > MASK_BINARY_THRESHOLD
+                                && erase_guard.get_pixel(x, y)[0] <= MASK_BINARY_THRESHOLD
                             {
-                                combined_protect.put_pixel(x, y, image::Luma([MASK_ON]));
+                                let cur = combined_protect.get_pixel(x, y)[0];
+                                if val > cur {
+                                    combined_protect.put_pixel(x, y, image::Luma([val]));
+                                }
                                 has_protect = true;
                             }
                         }
@@ -459,7 +467,7 @@ impl AiRemoveRuntime {
         }
         // Merge explicit user-painted "protect subject" brush strokes so dilation cannot bleed back over them.
         if let Some(sub) = &self.passerby_custom_sub {
-            let aligned_sub = resize_mask_nearest(sub, w, h);
+            let aligned_sub = resize_mask_bilinear(sub, w, h);
             for y in 0..h {
                 for x in 0..w {
                     if aligned_sub.get_pixel(x, y)[0] > MASK_BINARY_THRESHOLD {
@@ -515,7 +523,7 @@ pub(crate) fn project_subject_mask(
     w: u32,
     h: u32,
     mode: SubjectProtectMode,
-    outer_edge_optimize: bool,
+    _outer_edge_optimize: bool,
     mark_primary: bool,
 ) -> Option<GrayImage> {
     if mode == SubjectProtectMode::None {
@@ -528,25 +536,41 @@ pub(crate) fn project_subject_mask(
     let count = if mode == SubjectProtectMode::SubjectRelated { 2 } else { 1 };
     let mut coverage = crate::masks::union_mask(bank, pw as usize, ph as usize, &channels[..count]);
     let mut any = false;
-    for (i, v) in coverage.iter_mut().enumerate() {
-        *v = if *v <= SUBJECT_SEMANTIC_THRESHOLD {
-            0
-        } else {
-            any = true;
-            // Keep the primary silhouette separable when neighboring slots touch it.
-            if mark_primary && bank.slot(i, 0)[LocalToneSemantic::WholePerson as usize] <= SUBJECT_SEMANTIC_THRESHOLD {
-                128
+    if mark_primary {
+        // Keep discrete 128 (secondary) / 255 (primary) slot encoding for semantic supplementation.
+        for (i, v) in coverage.iter_mut().enumerate() {
+            *v = if *v <= SUBJECT_SEMANTIC_THRESHOLD {
+                0
             } else {
-                MASK_ON
+                any = true;
+                if bank.slot(i, 0)[LocalToneSemantic::WholePerson as usize] <= SUBJECT_SEMANTIC_THRESHOLD {
+                    128
+                } else {
+                    MASK_ON
+                }
+            };
+        }
+    } else {
+        // Preserve continuous soft probability around SUBJECT_SEMANTIC_THRESHOLD (110 -> 127)
+        // for bilinear upsampling + RGB Guided Filter alignment (zero blind outward dilation!).
+        for v in coverage.iter_mut() {
+            let vf = f32::from(*v);
+            let mapped = (((vf - SUBJECT_SOFT_LO) / (SUBJECT_SOFT_HI - SUBJECT_SOFT_LO))
+                .clamp(0.0, 1.0)
+                * 255.0)
+                .round() as u8;
+            *v = mapped;
+            if mapped > MASK_BINARY_THRESHOLD {
+                any = true;
             }
-        };
+        }
     }
     let small = GrayImage::from_raw(pw, ph, coverage)?;
     if !any {
         return None;
     }
 
-    let mut mask = if let Some(mapper) = params.and_then(|p| {
+    let mask = if let Some(mapper) = params.and_then(|p| {
         crate::masks::OutputToSourceMapper::new(analysis, p)
             .ok()
             .map(|m| m.with_optical(optical))
@@ -554,6 +578,10 @@ pub(crate) fn project_subject_mask(
         let mut projected = GrayImage::new(w, h);
         let mut any_proj = false;
         let (pw_f, ph_f) = (pw as f32, ph as f32);
+        let max_sx = (pw.saturating_sub(1)) as f32;
+        let max_sy = (ph.saturating_sub(1)) as f32;
+        let raw = small.as_raw();
+        let pw_u = pw as usize;
         for y in 0..h {
             let v = (y as f32 + 0.5) / h as f32;
             for x in 0..w {
@@ -562,11 +590,32 @@ pub(crate) fn project_subject_mask(
                 if !(0.0..=1.0).contains(&su) || !(0.0..=1.0).contains(&sv) {
                     continue;
                 }
-                let sx = ((su * pw_f).floor() as u32).min(pw - 1);
-                let sy = ((sv * ph_f).floor() as u32).min(ph - 1);
-                if small.get_pixel(sx, sy)[0] > MASK_BINARY_THRESHOLD {
-                    projected.put_pixel(x, y, *small.get_pixel(sx, sy));
-                    any_proj = true;
+                let val = if mark_primary {
+                    let sx = ((su * pw_f).floor() as u32).min(pw - 1);
+                    let sy = ((sv * ph_f).floor() as u32).min(ph - 1);
+                    small.get_pixel(sx, sy)[0]
+                } else {
+                    let fx = (su * pw_f - 0.5).clamp(0.0, max_sx);
+                    let fy = (sv * ph_f - 0.5).clamp(0.0, max_sy);
+                    let x0 = fx.floor() as usize;
+                    let y0 = fy.floor() as usize;
+                    let x1 = (x0 + 1).min(pw_u - 1);
+                    let y1 = (y0 + 1).min(ph as usize - 1);
+                    let tx = fx - x0 as f32;
+                    let ty = fy - y0 as f32;
+                    let v00 = f32::from(raw[y0 * pw_u + x0]);
+                    let v10 = f32::from(raw[y0 * pw_u + x1]);
+                    let v01 = f32::from(raw[y1 * pw_u + x0]);
+                    let v11 = f32::from(raw[y1 * pw_u + x1]);
+                    let top = v00 + (v10 - v00) * tx;
+                    let bot = v01 + (v11 - v01) * tx;
+                    (top + (bot - top) * ty).round().clamp(0.0, 255.0) as u8
+                };
+                if val > 0 {
+                    projected.put_pixel(x, y, image::Luma([val]));
+                    if val > MASK_BINARY_THRESHOLD {
+                        any_proj = true;
+                    }
                 }
             }
         }
@@ -574,24 +623,14 @@ pub(crate) fn project_subject_mask(
             return None;
         }
         projected
-    } else {
+    } else if mark_primary {
         resize_mask_nearest(&small, w, h)
+    } else {
+        resize_mask_bilinear(&small, w, h)
     };
 
-    if mode == SubjectProtectMode::SubjectRelated {
-        // Expand silhouette gently to protect held/adjacent props connected to the main subject
-        let related_r = ((w.min(h) as f32) * SUBJECT_RELATED_DILATE_FRAC)
-            .round()
-            .clamp(SUBJECT_RELATED_DILATE_MIN, SUBJECT_RELATED_DILATE_MAX)
-            as u32;
-        mask = dilate_disk_mask(&mask, related_r);
-    } else if outer_edge_optimize {
-        // Guard hair & shoulder edges against erase dilation bleed
-        let edge_r = ((w.min(h) as f32) * OUTER_EDGE_DILATE_FRAC)
-            .round()
-            .clamp(OUTER_EDGE_DILATE_MIN, OUTER_EDGE_DILATE_MAX) as u32;
-        mask = dilate_disk_mask(&mask, edge_r);
-    }
+    // Never blindly dilate coarse protection masks outward: soft RGB Guided Filter + Seam Shield
+    // align hero_alpha tightly to real hair/clothing edges while letting LaMa erase touching rims.
     Some(mask)
 }
 
@@ -626,32 +665,22 @@ pub(super) fn fuse_subject_semantics(
         .filter(|p| p.is_passerby)
         .map(|p| (p.bbox_norm, p.depth_score))
         .collect();
-    // Guard the actual primary slot (including thin sleeves and ears), while never
-    // blindly dilating across touching passerby rims (Seam Shield handles contact edges).
+    // Rescue missed primary silhouette parts (e.g. thin sleeves/ears) via bilinear upsampling
+    // without blind outward dilation, staying strictly depth-gated near any touching passerby.
     if primary {
-        let mut slot = resize_mask_nearest(semantic, w, h);
-        for px in slot.as_mut() {
+        let mut primary_src = semantic.clone();
+        for px in primary_src.as_mut() {
             *px = if *px == MASK_ON { MASK_ON } else { MASK_OFF };
         }
-        let radius = ((w.min(h) as f32 * OUTER_EDGE_DILATE_FRAC).round() as u32).clamp(3, 8);
-        let guard = dilate_disk_mask(&slot, radius);
-        let pad_u = 12.0 / w.max(1) as f32;
-        let pad_v = 12.0 / h.max(1) as f32;
+        let slot = resize_mask_bilinear(&primary_src, w, h);
         for y in y0..y1 {
             let v = (y as f32 + 0.5) / h as f32;
             for x in x0..x1 {
-                let u = (x as f32 + 0.5) / w as f32;
-                let near_passerby = passerby_boxes.iter().any(|([l, t, r, b], _)| {
-                    u >= *l - pad_u && u <= *r + pad_u && v >= *t - pad_v && v <= *b + pad_v
-                });
-                let fg_px = if near_passerby {
-                    slot.get_pixel(x, y)[0]
-                } else {
-                    guard.get_pixel(x, y)[0]
-                };
+                let fg_px = slot.get_pixel(x, y)[0];
                 if fg_px <= MASK_BINARY_THRESHOLD {
                     continue;
                 }
+                let u = (x as f32 + 0.5) / w as f32;
                 let in_passerby = passerby_boxes.iter().find(|([l, t, r, b], _)| {
                     u >= *l && u <= *r && v >= *t && v <= *b
                 });
@@ -663,43 +692,50 @@ pub(super) fn fuse_subject_semantics(
                             let mh = map.height as usize;
                             let dx = ((u * map.width as f32) as usize).min(mw.saturating_sub(1));
                             let dy = ((v * map.height as f32) as usize).min(mh.saturating_sub(1));
-                            p_depth >= 0.8 * subject.depth_score
-                                || map.values[dy * mw + dx] < 0.78 * near
+                            p_depth >= 0.80 * subject.depth_score
+                                || map.values[dy * mw + dx] < 0.72 * near
                         }
                     };
                     if blocked {
                         continue;
                     }
                 }
-                mask.put_pixel(x, y, image::Luma([MASK_ON]));
+                let cur = mask.get_pixel(x, y)[0];
+                if fg_px > cur {
+                    mask.put_pixel(x, y, image::Luma([fg_px]));
+                }
             }
         }
     }
-    let conflicts: Vec<_> = passerby_boxes
-        .iter()
-        .filter(|&&(_, p_depth)| depth.is_none() || p_depth >= 0.8 * subject.depth_score)
-        .map(|&(bbox, _)| bbox)
-        .collect();
+    // Never merge coarse BodyParser pixels overlapping ANY passerby box (or secondary slot 128
+    // into the primary hero) — prevents rectangular bbox chunks of adjacent passersby from
+    // being stamped into the hero mask.
+    let pad_u = 12.0 / w.max(1) as f32;
+    let pad_v = 12.0 / h.max(1) as f32;
     for y in y0..y1 {
         let v = (y as f32 + 0.5) / h as f32;
-        let sy = (v * semantic.height() as f32) as u32;
+        let sy = ((v * semantic.height() as f32) as u32).min(semantic.height().saturating_sub(1));
         for x in x0..x1 {
             if mask.get_pixel(x, y)[0] > MASK_BINARY_THRESHOLD {
                 continue;
             }
             let u = (x as f32 + 0.5) / w as f32;
-            let sx = (u * semantic.width() as f32) as u32;
-            if semantic.get_pixel(sx, sy)[0] <= MASK_BINARY_THRESHOLD
-                || conflicts
-                    .iter()
-                    .any(|&[l, t, r, b]| u >= l && u <= r && v >= t && v <= b)
-            {
+            let sx = ((u * semantic.width() as f32) as u32).min(semantic.width().saturating_sub(1));
+            let sem_v = semantic.get_pixel(sx, sy)[0];
+            if sem_v <= MASK_BINARY_THRESHOLD || (primary && sem_v != MASK_ON) {
+                continue;
+            }
+            if passerby_boxes.iter().any(|([l, t, r, b], _)| {
+                u >= *l - pad_u && u <= *r + pad_u && v >= *t - pad_v && v <= *b + pad_v
+            }) {
                 continue;
             }
             if let Some(map) = depth {
-                let dx = (u * map.width as f32) as usize;
-                let dy = (v * map.height as f32) as usize;
-                if map.values[dy * map.width as usize + dx] < 0.65 * near {
+                let mw = map.width as usize;
+                let mh = map.height as usize;
+                let dx = ((u * map.width as f32) as usize).min(mw.saturating_sub(1));
+                let dy = ((v * map.height as f32) as usize).min(mh.saturating_sub(1));
+                if map.values[dy * mw + dx] < 0.78 * near {
                     continue;
                 }
             }

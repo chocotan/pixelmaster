@@ -3,7 +3,7 @@ use super::{
     Action, Document, Filmstrip, Filter, Sort,
 };
 use crate::{
-    i18n::{is_en, tr},
+    i18n::{is_en, pick, tr},
     icons::paint,
     library::widgets::{target, text, Palette},
     widgets::{at, button, Look},
@@ -19,7 +19,7 @@ impl Filmstrip {
         active: usize,
         exported: &HashSet<PathBuf>,
     ) -> Option<Action> {
-        let p = self.prepare(ui, doc, active);
+        let (p, poll_action) = self.prepare(ui, doc, active);
         let bounds = ui.available_rect_before_wrap();
         ui.advance_cursor_after_rect(bounds);
         let ui = &mut ui.new_child(UiBuilder::new().id_salt("gallery").max_rect(bounds));
@@ -36,10 +36,17 @@ impl Filmstrip {
         let width = (bounds.width() - 48.).clamp(0., 1280.);
         let x = (bounds.width() - width) * 0.5;
         let multi = self.selected.len() > 1;
-        let base_header_h = if width < 984. { 92. } else { 48. };
-        let header_h = base_header_h + if multi { 42. } else { 0. };
+        let base_header_h = if width < if is_en() { 1210. } else { 1120. } {
+            92.
+        } else {
+            48.
+        };
+        let cull_bar_h = if self.culling.has_bar() { 44. } else { 0. };
+        let header_h = base_header_h + cull_bar_h + if multi { 42. } else { 0. };
         let header = at(bounds, x, 20., width, header_h);
-        let mut action = self.gallery_controls(ui, at(bounds, x, 20., width, base_header_h), p);
+        let mut action = self
+            .gallery_controls(ui, at(bounds, x, 20., width, base_header_h), p, doc)
+            .or(poll_action);
         let hidden = self.hidden_selected(doc);
         let n = self.view.visible.len();
         let total = doc.project.photos.len();
@@ -104,8 +111,12 @@ impl Filmstrip {
             13.,
             p.muted,
         );
+        if self.culling.has_bar() {
+            let cull_bar = at(bounds, x, 20. + base_header_h + 6., width, 36.);
+            action = self.ai_culling_bar(ui, cull_bar, p, doc).or(action);
+        }
         if multi {
-            let bar = at(bounds, x, 20. + base_header_h + 6., width, 34.);
+            let bar = at(bounds, x, 20. + base_header_h + cull_bar_h + 6., width, 34.);
             ui.painter()
                 .rect(bar, 8, p.panel, (1., p.accent), StrokeKind::Inside);
             let count = self.selected.len();
@@ -288,17 +299,24 @@ impl Filmstrip {
         self.batch_remove_modal(ui.ctx(), doc).or(action)
     }
 
-    fn gallery_controls(&mut self, ui: &mut Ui, header: Rect, p: Palette) -> Option<Action> {
+    fn gallery_controls(
+        &mut self,
+        ui: &mut Ui,
+        header: Rect,
+        p: Palette,
+        doc: &Document,
+    ) -> Option<Action> {
         let filter_widths: [f32; 5] = if is_en() {
-            [32., 54., 52., 58., 62.]
+            [30., 46., 38., 64., 48.]
         } else {
             [38., 49., 38., 38., 38.]
         };
         let filters_w: f32 = 27. + filter_widths.iter().sum::<f32>() + 4. * 5.;
-        let sort_w = if is_en() { 126. } else { 109. };
-        let folder_w = if is_en() { 122. } else { 106. };
-        let files_w = if is_en() { 118. } else { 96. };
-        let total_w = filters_w + 8. + sort_w + 8. + folder_w + 8. + files_w;
+        let sort_w = if is_en() { 114. } else { 109. };
+        let cull_w = if is_en() { 84. } else { 92. };
+        let folder_w = if is_en() { 116. } else { 106. };
+        let files_w = if is_en() { 114. } else { 96. };
+        let total_w = filters_w + 8. + sort_w + 8. + cull_w + 8. + folder_w + 8. + files_w;
         let row = at(
             header,
             (header.width() - total_w).max(0.),
@@ -365,7 +383,28 @@ impl Filmstrip {
             self.reveal = true;
         }
 
-        let folder_x = sort_x + sort_w + 8.;
+        let cull_x = sort_x + sort_w + 8.;
+        let cull_rect = at(row, cull_x, 0., cull_w, 32.);
+        let cull_running = self.culling.is_running();
+        let cull_look = if cull_running || self.culling.has_results() {
+            Look::Active
+        } else {
+            Look::Box
+        };
+        let cull_label = if cull_running {
+            pick("停止选片", "Stop AI")
+        } else {
+            pick("AI 选片", "AI Cull")
+        };
+        let cull_tip = pick(
+            "离线 AI 智能选片：检测闭眼、眼部对焦锐度与连拍分组精选",
+            "Offline AI Smart Culling: closed-eye detection, eye focus sharpness & burst best picks",
+        );
+        if button(ui, cull_rect, "sparkles", cull_label, cull_tip, cull_look).clicked() {
+            self.culling.start(ui.ctx(), doc);
+        }
+
+        let folder_x = cull_x + cull_w + 8.;
         let folder = at(row, folder_x, 0., folder_w, 32.);
         let open = button(ui, folder, "folder-open", "导入文件夹", "", Look::Box);
         let files = button(

@@ -2,15 +2,21 @@
 use super::*;
 
 pub(crate) fn validate_strengths(p: &AdjustParams) -> Result<()> {
+    if let Some(v) = p.retouch_clothes_v2 {
+        anyhow::ensure!(v.iter().all(|x| x.is_finite() && (0.0..=100.0).contains(x)),
+            "retouchClothesV2 percentages must be finite in [0,100]");
+        anyhow::ensure!([p.retouch_clothes_coarse, p.retouch_clothes_detail,
+            p.retouch_clothes_top_coarse, p.retouch_clothes_top_detail,
+            p.retouch_clothes_bottom_coarse, p.retouch_clothes_bottom_detail] == [0.0; 6],
+            "retouchClothesV2 cannot be mixed with legacy clothing controls");
+    }
     for value in [
         p.dark_circle,
         p.retouch_textured_smooth,
         p.retouch_neutral_gray,
         p.retouch_blemish,
-        p.retouch_blemish_legacy,
         p.retouch_acne,
         p.retouch_spot,
-        p.retouch_blemish_texture,
         p.retouch_nasolabial_folds,
         p.retouch_face_skin_unify,
         p.retouch_body_hlsmooth,
@@ -38,6 +44,9 @@ pub(crate) fn validate_strengths(p: &AdjustParams) -> Result<()> {
         p.retouch_contour_lighting,
         p.retouch_teeth_blemish,
         p.retouch_teeth_edge,
+        p.retouch_hair_remove,
+        p.retouch_hair_remove_bg,
+        p.retouch_hair_remove_person,
         p.retouch_hair_flyaway,
         p.retouch_hair_smooth,
         p.retouch_hair_gloss,
@@ -67,6 +76,13 @@ pub(crate) fn validate_strengths(p: &AdjustParams) -> Result<()> {
         p.retouch_stretch_marks,
         p.retouch_teeth_repair,
         p.retouch_eyelid,
+        p.retouch_eyelid_style,
+        p.retouch_eyelid_width,
+        p.retouch_eyelid_length,
+        p.retouch_eyelid_medial_height,
+        p.retouch_eyelid_lateral_height,
+        p.retouch_eyelid_medial_length,
+        p.retouch_eyelid_lateral_length,
         p.retouch_makeup_removal,
         p.retouch_clavicle,
         p.retouch_plump,

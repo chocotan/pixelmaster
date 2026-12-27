@@ -240,6 +240,7 @@ impl ModelCatalogSnapshot {
         for (id, entry) in config.pretrained.iter().chain(&config.custom) {
             if entry.enabled {
                 model_manifest::ensure_not_retired(&entry.filename)?;
+                ensure!(id != "landmark_2d106", "旧关键点配置 {id} 已退休，请更新模型包");
                 ensure!(id != "yolov8n_pose", "旧姿态配置 {id} 已退休，请更新模型包");
             }
         }
@@ -627,6 +628,12 @@ impl ModelCatalogSnapshot {
                 "invalid {id} binding"
             );
             validate_path(id, entry)?;
+            #[cfg(feature = "local-retouch")]
+            if id == "jawline_side" {
+                if let Some((path, _)) = crate::jawline::SIDE_OVERRIDE.get() {
+                    return Ok(path.clone());
+                }
+            }
             entry.installed_path(directory, None)?.with_context(|| format!("missing {id} weight"))
         };
         Ok([
@@ -645,6 +652,16 @@ impl ModelCatalogSnapshot {
         };
         let record = model_manifest::find_by_filename(&format!("{key}.onnx"))?;
         model_manifest::verify_file_integrity(&record, &self.jawline_paths(directory)?[index])
+    }
+
+    pub fn clothes_pair_paths(&self, dir: &Path) -> Result<[PathBuf; 2]> {
+        let path = |key| -> Result<PathBuf> {
+            let binding = self.verified_retouch_binding(dir, key).map_err(anyhow::Error::msg)?;
+            ensure!(binding.path == std::fs::canonicalize(dir.join(format!("retouch/{key}.onnx")))?,
+                "{key} must use its canonical model path");
+            Ok(binding.path)
+        };
+        Ok([path("clothes_wrinkle_guide")?, path("clothes_wrinkle_repair")?])
     }
 
     /// Eye bag main, aegyosal mask and alignment data form one local inference contract.

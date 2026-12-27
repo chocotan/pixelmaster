@@ -21,6 +21,17 @@ pub struct PortraitStreamPlan {
     pub(super) edge: u32,
 }
 impl PortraitStreamPlan {
+    /// Step down the requested portrait stream tile edge (`512 -> 384 -> 256 -> 128`) according
+    /// to live physical VRAM availability so large exports stay within tight GPU memory bounds.
+    pub fn adaptive_edge_for_vram(
+        requested_edge: u32,
+        physical_free_bytes: Option<u64>,
+        tier: &pm_render_contract::gpu_budget::GpuBudgetTierConfig,
+    ) -> u32 {
+        let cap = tier.export_vram_plan(physical_free_bytes).stream_tile_edge;
+        requested_edge.clamp(1, 512).min(cap.clamp(1, 512))
+    }
+
     pub fn new(native: CompositionPlan, epoch: StreamEpoch, edge: u32) -> Result<Self> {
         epoch.validate()?;
         ensure!((1..=512).contains(&edge), "stream edge must be 1..512");

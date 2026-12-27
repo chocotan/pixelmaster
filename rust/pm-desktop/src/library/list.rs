@@ -2,6 +2,7 @@ use std::{
     collections::HashMap,
     fs,
     path::{Path, PathBuf},
+    sync::Arc,
 };
 
 use crate::i18n::{is_en, tr};
@@ -9,7 +10,7 @@ use anyhow::{Context, Result};
 use pm_engine::project::project_root;
 
 use super::{
-    document::{has_valid_autosave, is_project},
+    document::{autosave_path, has_valid_autosave, is_project, source_paths},
     FileStamp,
 };
 
@@ -23,6 +24,8 @@ pub(super) struct Item {
     pub stamp: FileStamp,
     pub has_autosave: bool,
     pub cover_missing: bool,
+    pub missing_folder: Option<PathBuf>,
+    sources: Option<Arc<[PathBuf]>>,
 }
 
 pub(super) type Photos = super::document::Header;
@@ -51,9 +54,8 @@ pub(super) fn load(previous: &[Item]) -> Result<Vec<Item>> {
         let Ok(stamp) = FileStamp::new(&meta) else {
             continue;
         };
-        let photos = cached
-            .get(&path)
-            .filter(|item| item.stamp == stamp)
+        let unchanged = cached.get(&path).filter(|item| item.stamp == stamp);
+        let photos = unchanged
             .and_then(|item| item.photos.as_ref().ok().cloned())
             .map(Ok)
             .unwrap_or_else(|| summary(&path).map_err(|error| error.to_string()));
@@ -66,6 +68,28 @@ pub(super) fn load(previous: &[Item]) -> Result<Vec<Item>> {
         let cover_folder = cover.and_then(|c| c.parent()).map(Path::to_path_buf);
         let cover_missing = cover.is_some_and(|c| !c.is_file());
         let has_autosave = has_valid_autosave(&path, &stamp);
+        let sources = if has_autosave {
+            source_paths(&autosave_path(&path)).ok()
+        } else {
+            unchanged
+                .filter(|item| !item.has_autosave)
+                .and_then(|item| item.sources.clone())
+        }
+        .or_else(|| {
+            let summary = photos.as_ref().ok()?;
+            if summary.count <= 1 {
+                Some(summary.cover.iter().cloned().collect())
+            } else {
+                source_paths(&path).ok()
+            }
+        });
+        let missing_folder = sources
+            .as_deref()
+            .unwrap_or_default()
+            .iter()
+            .find(|source| !source.is_file())
+            .map(|source| source.parent().map(Path::to_path_buf).unwrap_or_default())
+            .or_else(|| cover_missing.then(|| cover_folder.clone().unwrap_or_default()));
         let mut search_key = title.to_lowercase();
         if let Some(dir) = cover_folder.as_deref() {
             search_key.push(' ');
@@ -80,6 +104,8 @@ pub(super) fn load(previous: &[Item]) -> Result<Vec<Item>> {
             stamp,
             has_autosave,
             cover_missing,
+            missing_folder,
+            sources,
         });
     }
     items.sort_unstable_by(|a, b| {

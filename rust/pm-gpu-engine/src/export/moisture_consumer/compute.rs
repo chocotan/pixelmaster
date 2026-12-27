@@ -33,8 +33,8 @@ impl ConsumerPlan {
         check_pyramid(&mut pyramid, self)?;
         let memory = &reservation.memory;
         ensure!(
-            cfg!(unix) && cfg!(target_endian = "little") && directory.is_dir(),
-            "consumer requires an existing private directory on little-endian Unix"
+            cfg!(any(unix, target_os = "windows")) && cfg!(target_endian = "little") && directory.is_dir(),
+            "consumer requires an existing private directory on a little-endian supported platform"
         );
         ensure!(
             pool.allocated_bytes()

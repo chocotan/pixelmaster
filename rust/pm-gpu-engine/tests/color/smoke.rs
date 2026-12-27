@@ -64,6 +64,7 @@ fn gpu_finish_matches_cpu_preserves_alpha_and_handles_color_controls() {
                 [1. - x, x, x, x]
             })
             .collect(),
+        ..Default::default()
     };
     let curved = render(&ctx, &pass, &input, &guide, &p, &invert);
     for (i, pixel) in curved.chunks_exact(4).enumerate() {

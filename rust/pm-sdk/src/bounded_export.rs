@@ -13,6 +13,49 @@ fn retry_backend(error: &anyhow::Error) -> Option<&pm_engine::backend::snapshot:
     error.downcast_ref::<native::ExportRetryWitness>().map(|work| &work.backend)
 }
 
+fn is_vram_or_resource_error(error: &anyhow::Error) -> bool {
+    if error.is::<SdkCancellation>() {
+        return false;
+    }
+    if error.downcast_ref::<pm_render_contract::gpu_budget::LowVramExhaustion>().is_some() {
+        return true;
+    }
+    error.chain().any(|cause| {
+        let text = cause.to_string();
+        pm_render_contract::gpu_budget::is_vram_budget_error_message(&text)
+            || pm_ai::session::is_cuda_oom_message(&text)
+    })
+}
+
+fn low_vram_exhaustion_error(
+    gpu: &runtime::GlobalGpuBudgetCoordinator,
+    tile_edge: u32,
+    eviction_attempted: bool,
+    err: anyhow::Error,
+) -> anyhow::Error {
+    use pm_render_contract::gpu_budget::{
+        GpuBudgetCoordinator, LowVramExhaustion, EXPORT_MIN_PHYSICAL_FREE_FLOOR_BYTES,
+    };
+    let snap = gpu.snapshot();
+    let device_name = gpu.device_key().adapter_name.clone();
+    let exhaustion = LowVramExhaustion {
+        device_name: if device_name.is_empty() {
+            "GPU".into()
+        } else {
+            device_name
+        },
+        tier_name: snap.tier_name,
+        physical_free_bytes: snap.physical_free_bytes,
+        pending_bytes: snap.pending_physical_bytes,
+        requested_bytes: 0,
+        min_floor_bytes: EXPORT_MIN_PHYSICAL_FREE_FLOOR_BYTES,
+        tile_edge,
+        eviction_attempted,
+        underlying: format!("{err:#}"),
+    };
+    anyhow::Error::new(exhaustion)
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
 struct FilePin {
     path: PathBuf,
@@ -143,12 +186,34 @@ impl Session {
             "exr" => native::ExportFileFormat::OpenExr,
             other => bail!("unsupported export format: {other}"),
         };
-        // All SDR exports share the single-pass 512px GPU tile producer (`export_sdr_file`),
+        // All SDR exports share the single-pass GPU tile producer (`export_sdr_file`),
         // avoiding multi-stage F32 disk spooling reserved for native Float OpenEXR HDR output.
         let compose = format != native::ExportFileFormat::OpenExr;
+        // Tier 1: Hold an active export VRAM scope and proactively evict idle GPU/ORT caches
+        // whenever physical free VRAM is below `tier_floor + 512 MiB`.
+        let _export_vram_scope = self.enter_export_vram_scope();
         // Unload any idle RawNIND ORT session before bounded export so its real CUDA VRAM and
         // external reservation on the ONE 384 MiB pool are freed (export only reads sealed spools).
         self.sync.raw_owned.unload_idle_model_for_export();
+        let mut eviction_attempted = false;
+        let mut vram_plan = self.export_vram_plan();
+        if vram_plan.proactive_evict {
+            eviction_attempted = true;
+            vram_plan = self.evict_caches_for_low_vram_export(false);
+            eprintln!(
+                "[pm-sdk] low-vram pre-export eviction: free_mib={} effective_floor_mib={} initial_tile_edge={}",
+                vram_plan
+                    .physical_free_bytes
+                    .map(|b| format!("{:.1}", b as f64 / (1024.0 * 1024.0)))
+                    .unwrap_or_else(|| "unknown".into()),
+                vram_plan.effective_floor_bytes / (1024 * 1024),
+                vram_plan.sdr_tile_edge,
+            );
+        }
+        let mut standalone_cpu_guard = vram_plan
+            .proactive_evict
+            .then(pm_ai::session::enter_low_vram_standalone_cpu_guard);
+        let tile_edges = vram_plan.sdr_retry_edges();
         let mut witness = self.capture_revision_witness()?.context("missing prepared export witness")?;
         witness.export_uses_analysis = self.export_uses_analysis(recipe);
         self.verify_export_inputs(witness.export_uses_analysis)?;
@@ -164,16 +229,22 @@ impl Session {
             anyhow::ensure!(Some(pin.stamp) == self.sync.active_dcp_stamp, "DCP changed since preparation");
             files.push(pin);
         }
-        if retouch::enabled_with_dir(params, self.config.retouch_models_dir.as_deref()) {
+        if self.retouch_enabled(params) {
             self.configure_ai_runtime()?;
             files.push(FilePin::capture(&pm_ai::session::ensure_ort_library_file()?)?);
         }
         if let Some(dir) = self.config.retouch_models_dir.as_deref() {
-            let strengths = retouch::released_degrees(params, Some(dir));
+            let strengths = self.retouch_degrees(params);
             for (i, degree) in strengths.iter().enumerate() {
                 if *degree == 0.0 { continue; }
                 if retouch::STAGE_SPECS[i].preset == pm_ai::retouch_endpoint::RetouchPreset::HairSmooth {
                     for path in pm_ai::model_paths::ModelCatalogSnapshot::capture_runtime()?.hair_smooth_paths(dir)? {
+                        files.push(FilePin::capture(&path)?);
+                    }
+                    continue;
+                }
+                if retouch::STAGE_SPECS[i].id == retouch::registry::StageId::ClothesWrinkle {
+                    for path in pm_ai::model_paths::ModelCatalogSnapshot::capture_runtime()?.clothes_pair_paths(dir)? {
                         files.push(FilePin::capture(&path)?);
                     }
                     continue;
@@ -209,6 +280,20 @@ impl Session {
                         files.push(FilePin::capture(&model)?);
                     }
                     if let Some(tpl) = pm_ai::qyg_v21::template_path(dir) {
+                        files.push(FilePin::capture(&tpl)?);
+                    }
+                    continue;
+                }
+                if retouch::STAGE_SPECS[i].id == retouch::registry::StageId::EyelidEnhance
+                    && pm_ai::eyelid_v2::is_installed(dir)
+                {
+                    if let Some(rem) = pm_ai::eyelid_v2::model_path(dir, pm_ai::eyelid_v2::Role::Remover) {
+                        files.push(FilePin::capture(&rem)?);
+                    }
+                    if let Some(gen_m) = pm_ai::eyelid_v2::model_path(dir, pm_ai::eyelid_v2::Role::Generator) {
+                        files.push(FilePin::capture(&gen_m)?);
+                    }
+                    if let Some(tpl) = pm_ai::eyelid_v2::template_path(dir) {
                         files.push(FilePin::capture(&tpl)?);
                     }
                     continue;
@@ -252,42 +337,145 @@ impl Session {
         let extent = self.engine.as_ref().context("renderer unavailable")?.output_size(&native_params)?;
         let operation = self.cancel.operation_stamp();
         self.notify("export", "render", 0.3);
+        let gpu = self.cache_hub.gpu_coordinator();
         let session = RefCell::new(self);
         let current = Current { session: &session, witness, operation, files, unlocked: compose };
         let mut tiles = SdrTiles { current: &current, recipe, private_cache: false };
+        let source_exif = if options.include_metadata {
+            let exif_opts = pm_engine::ExifExportOptions {
+                strip_gps: options.strip_gps,
+            };
+            let sdk = session.borrow();
+            sdk.doc
+                .path
+                .as_deref()
+                .and_then(|p| pm_engine::read_source_exif_tiff_bytes_with_options(p, exif_opts))
+                .or_else(|| {
+                    sdk.doc
+                        .decoded
+                        .as_ref()
+                        .and_then(|d| pm_engine::build_exif_tiff_from_info(&d.exif))
+                })
+        } else {
+            None
+        };
+        let staging_path = if !options.overwrite {
+            let parent = options
+                .path
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .unwrap_or_else(|| Path::new("."));
+            fs::create_dir_all(parent)?;
+            let nanos = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos();
+            static NOCLOBBER_SEQ: AtomicU64 = AtomicU64::new(0);
+            let seq = NOCLOBBER_SEQ.fetch_add(1, Ordering::Relaxed);
+            Some(parent.join(format!(
+                ".pm-export-noclobber-{}-{}-{}.tmp",
+                std::process::id(),
+                nanos,
+                seq
+            )))
+        } else {
+            None
+        };
+        let encode_target = staging_path.as_deref().unwrap_or(&options.path);
         let result = (|| {
             if compose {
-                let mut sdk = session.borrow_mut();
-                sdk.engine.as_ref().context("renderer unavailable")?.begin_private_file_cache()?;
-                tiles.private_cache = true;
-                sdk.retouch.begin_private_file_cache()?;
-            }
-            if compose {
-                let source_exif = {
-                    let sdk = session.borrow();
-                    sdk.doc
-                        .path
-                        .as_deref()
-                        .and_then(pm_engine::read_source_exif_tiff_bytes)
-                        .or_else(|| {
-                            sdk.doc
-                                .decoded
-                                .as_ref()
-                                .and_then(|d| pm_engine::build_exif_tiff_from_info(&d.exif))
-                        })
-                };
-                let request = ExportFileRequest {
-                    params: &native_params, backend: &backend, sdk_material: &material,
-                    cancellation_generation: current.operation.cancellation_generation(),
-                    current: &current, budget: &budget, target: &options.path, format,
-                    tile_edge: 512, sdr_tiles: Some(&mut tiles),
-                };
-                native::export_sdr_file_with_exif(request, &device, extent.0, extent.1, source_exif)
+                let mut last_err: Option<anyhow::Error> = None;
+                let mut out = None;
+                for (attempt_idx, &tile_edge) in tile_edges.iter().enumerate() {
+                    current.check()?;
+                    {
+                        let mut sdk = session.borrow_mut();
+                        sdk.engine.as_ref().context("renderer unavailable")?.begin_private_file_cache()?;
+                        tiles.private_cache = true;
+                        sdk.retouch.begin_private_file_cache()?;
+                    }
+                    let attempt_res = {
+                        let request = ExportFileRequest {
+                            params: &native_params, backend: &backend, sdk_material: &material,
+                            cancellation_generation: current.operation.cancellation_generation(),
+                            current: &current, budget: &budget, target: encode_target, format,
+                            tile_edge, sdr_tiles: Some(&mut tiles),
+                        };
+                        native::export_sdr_file_with_exif(
+                            request,
+                            &device,
+                            extent.0,
+                            extent.1,
+                            source_exif.clone(),
+                        )
+                    };
+                    let restore_res = tiles.end_private_file_cache();
+                    match (attempt_res, restore_res) {
+                        (Ok(res), Ok(())) => {
+                            out = Some(res);
+                            break;
+                        }
+                        (Ok(_), Err(restore_err)) => return Err(restore_err),
+                        (Err(err), restore_res) => {
+                            if let Err(restore_err) = restore_res {
+                                return Err(err.context(format!(
+                                    "restore private export cache: {restore_err:#}"
+                                )));
+                            }
+                            if is_vram_or_resource_error(&err) {
+                                let has_next = attempt_idx + 1 < tile_edges.len();
+                                eviction_attempted = true;
+                                if has_next {
+                                    let next_edge = tile_edges[attempt_idx + 1];
+                                    eprintln!(
+                                        "[pm-sdk] low-vram SDR export retry tile_edge={tile_edge} -> {next_edge}: {err:#}"
+                                    );
+                                    standalone_cpu_guard.get_or_insert_with(
+                                        pm_ai::session::enter_low_vram_standalone_cpu_guard,
+                                    );
+                                    let _ = session
+                                        .borrow_mut()
+                                        .evict_caches_for_low_vram_export(true);
+                                    last_err = Some(if let Some(previous) = last_err.take() {
+                                        err.context(format!(
+                                            "previous bounded export attempt: {previous:#}"
+                                        ))
+                                    } else {
+                                        err
+                                    });
+                                    continue;
+                                }
+                                let combined = if let Some(previous) = last_err.take() {
+                                    err.context(format!(
+                                        "previous bounded export attempt: {previous:#}"
+                                    ))
+                                } else {
+                                    err
+                                };
+                                return Err(low_vram_exhaustion_error(
+                                    &gpu,
+                                    tile_edge,
+                                    eviction_attempted,
+                                    combined,
+                                ));
+                            }
+                            let error = if let Some(previous) = last_err.take() {
+                                err.context(format!("previous bounded export attempt: {previous:#}"))
+                            } else {
+                                err
+                            };
+                            return Err(error);
+                        }
+                    }
+                }
+                match out {
+                    Some(res) => Ok(res),
+                    None => Err(last_err.unwrap()),
+                }
             } else {
                 let mut last_err = None;
                 let mut out = None;
-                let gpu = session.borrow().cache_hub.gpu_coordinator();
-                for tile_edge in [512u32, 256, 128, 64] {
+                for (attempt_idx, &tile_edge) in tile_edges.iter().enumerate() {
                     current.check()?;
                     let slices = NativeSlices {
                         current: &current, gpu: &gpu, slice: RefCell::new(None),
@@ -296,7 +484,7 @@ impl Session {
                     let request = ExportFileRequest {
                         params: &native_params, backend: &backend, sdk_material: &material,
                         cancellation_generation: current.operation.cancellation_generation(),
-                        current: &slices, budget: &budget, target: &options.path, format,
+                        current: &slices, budget: &budget, target: encode_target, format,
                         tile_edge, sdr_tiles: None,
                     };
                     match session.borrow().engine.as_ref().context("renderer unavailable")?.export_file(request) {
@@ -305,14 +493,53 @@ impl Session {
                             break;
                         }
                         Err(err) => {
-                            if let Some(work) = retry_backend(&err) {
-                                eprintln!("[pm-sdk] bounded export retry tile_edge={tile_edge}: {err:#}");
-                                // The next admission still compares every field against this locked publication.
-                                backend = work.clone();
-                                last_err = Some(if let Some(previous) = last_err.take() {
+                            let vram_err = is_vram_or_resource_error(&err);
+                            let retry_work = retry_backend(&err).cloned();
+                            if retry_work.is_some() || vram_err {
+                                let has_next = attempt_idx + 1 < tile_edges.len();
+                                if vram_err {
+                                    eviction_attempted = true;
+                                }
+                                if let Some(work) = retry_work {
+                                    // The next admission still compares every field against this locked publication.
+                                    backend = work;
+                                }
+                                if has_next {
+                                    eprintln!("[pm-sdk] bounded export retry tile_edge={tile_edge}: {err:#}");
+                                    if vram_err {
+                                        standalone_cpu_guard.get_or_insert_with(
+                                            pm_ai::session::enter_low_vram_standalone_cpu_guard,
+                                        );
+                                        let _ = session
+                                            .borrow_mut()
+                                            .evict_caches_for_low_vram_export(true);
+                                        if let Ok(Some(fresh)) = session
+                                            .borrow()
+                                            .engine
+                                            .as_ref()
+                                            .context("renderer unavailable")?
+                                            .revision_snapshot()
+                                        {
+                                            backend = fresh;
+                                        }
+                                    }
+                                    last_err = Some(if let Some(previous) = last_err.take() {
+                                        err.context(format!("previous bounded export attempt: {previous:#}"))
+                                    } else { err });
+                                    continue;
+                                }
+                                let combined = if let Some(previous) = last_err.take() {
                                     err.context(format!("previous bounded export attempt: {previous:#}"))
-                                } else { err });
-                                continue;
+                                } else { err };
+                                if vram_err {
+                                    return Err(low_vram_exhaustion_error(
+                                        &gpu,
+                                        tile_edge,
+                                        eviction_attempted,
+                                        combined,
+                                    ));
+                                }
+                                return Err(combined);
                             }
                             let error = if let Some(previous) = last_err.take() {
                                 err.context(format!("previous bounded export attempt: {previous:#}"))
@@ -327,14 +554,27 @@ impl Session {
                 }
             }
         })();
+        drop(standalone_cpu_guard);
         let result = match (result, tiles.end_private_file_cache()) {
             (Ok(result), Ok(())) => result,
-            (Err(error), Err(restore)) => return Err(error.context(format!("restore private export cache: {restore:#}"))),
-            (Err(error), _) | (_, Err(error)) => return Err(error),
+            (Err(error), Err(restore)) => {
+                if let Some(staged) = &staging_path { let _ = fs::remove_file(staged); }
+                return Err(error.context(format!("restore private export cache: {restore:#}")));
+            }
+            (Err(error), _) | (_, Err(error)) => {
+                if let Some(staged) = &staging_path { let _ = fs::remove_file(staged); }
+                return Err(error);
+            }
+        };
+        let published_path = if let Some(staged) = staging_path {
+            let source_path = session.borrow().doc.path.clone();
+            export_file::publish_staged_file_noclobber(&staged, &options.path, source_path.as_deref())?
+        } else {
+            options.path.clone()
         };
         // A late cancellation cannot turn an already renamed file into an error.
         session.borrow().notify("export", "ready", 1.0);
-        Ok(ExportResult { out_path: options.path.display().to_string(), width: result.width,
+        Ok(ExportResult { out_path: published_path.display().to_string(), width: result.width,
             height: result.height, ms: started.elapsed().as_secs_f64() * 1000.0,
             bytes_written: result.bytes, hdr_color_metadata: result.hdr_color.map(Into::into) })
     }
@@ -378,7 +618,7 @@ mod tests {
         for format in ["png", "jpg", "tiff"] {
             let path = root.join(format!("public-session.{format}"));
             fs::write(&path, b"old-target-sentinel")?;
-            let result = sdk.export(&recipe, ExportOptions { path: path.clone(), format: format.into(), quality: 95 })?;
+            let result = sdk.export(&recipe, ExportOptions { path: path.clone(), format: format.into(), quality: 95, ..Default::default() })?;
             assert_eq!((result.width, result.height), (65, 54));
             assert_eq!(result.bytes_written, fs::metadata(&path)?.len());
             assert!(result.hdr_color_metadata.is_none());
@@ -393,7 +633,7 @@ mod tests {
             let params = sdk.prepare_recipe(&recipe, false)?;
             let reference = sdk.engine.as_ref().unwrap().export_hdr_f32(&params)?;
             let path = root.join(format!("public-session-ev{ev}.exr"));
-            let result = sdk.export(&recipe, ExportOptions { path: path.clone(), format: "exr".into(), quality: 95 })?;
+            let result = sdk.export(&recipe, ExportOptions { path: path.clone(), format: "exr".into(), quality: 95, ..Default::default() })?;
             assert_eq!(result.hdr_color_metadata.as_ref().unwrap().peak_linear, reference.color.peak_linear);
             assert_eq!(&fs::read(&path)?[..4], &[0x76, 0x2f, 0x31, 0x01]);
             assert_eq!(result.bytes_written, fs::metadata(&path)?.len());
@@ -407,7 +647,7 @@ mod tests {
         sdk.set_progress_handler(Some(Arc::new(move |progress| {
             if progress.operation == "export" && progress.stage == "render" { token.cancel(); token.reset(); }
         })));
-        let options = || ExportOptions { path: target.clone(), format: "png".into(), quality: 90 };
+        let options = || ExportOptions { path: target.clone(), format: "png".into(), quality: 90, ..Default::default() };
         let error = sdk.export(&recipe, options()).unwrap_err();
         assert!(error.is::<SdkCancellation>(), "{error:#}");
         assert_eq!(fs::read(&target)?, b"old-target-sentinel");
@@ -433,7 +673,7 @@ mod tests {
             context: Default::default(), source_width: 601, source_height: 533, proxy_width: 1, proxy_height: 1,
             person_count: 1, face_mask_rgba: None, local_tone_bank: Some(bank), hat_mask: None, fine_masks: Default::default(), retouch_patches: Vec::new(),
             slot_faces: [0, -1, -1, -1], person_previews: std::array::from_fn(|_| None),
-            face_flows: Vec::new(), face_smooth_flows: Vec::new(), body_slim_flows: Vec::new(),
+            face_smooth_flows: Vec::new(),
             body_shaping_materials: Vec::new(),
         }))?;
         sdk.tools.repair.push_stroke(repair::RepairStroke {
@@ -455,7 +695,7 @@ mod tests {
         sdk.tools.apply_full(&mut reference.rgba, 601, 533, true);
         image::RgbaImage::from_raw(601, 533, reference.rgba.clone()).unwrap().save(root.join("effects-whole-reference.png"))?;
         let path = root.join("effects-public-bounded.png");
-        let exported = sdk.export(&recipe, ExportOptions { path: path.clone(), format: "png".into(), quality: 95 })?;
+        let exported = sdk.export(&recipe, ExportOptions { path: path.clone(), format: "png".into(), quality: 95, ..Default::default() })?;
         assert_eq!((exported.width, exported.height), (601, 533));
         let actual = image::open(&path)?.into_rgba8();
         let mut max = [0u8; 4];
@@ -466,7 +706,7 @@ mod tests {
         let target = root.join("budget-sentinel.png");
         fs::write(&target, b"old-target-sentinel")?;
         let witness = sdk.capture_revision_witness()?.unwrap();
-        assert!(sdk.export(&recipe, ExportOptions { path: target.clone(), format: "png".into(), quality: 95 }).is_err());
+        assert!(sdk.export(&recipe, ExportOptions { path: target.clone(), format: "png".into(), quality: 95, ..Default::default() }).is_err());
         assert_eq!(fs::read(&target)?, b"old-target-sentinel");
         sdk.verify_revision_witness(&witness)?;
         drop(held);
@@ -480,7 +720,7 @@ mod tests {
         sdk.tools.apply_full(&mut reference.rgba, 601, 533, true);
         image::RgbaImage::from_raw(601, 533, reference.rgba.clone()).unwrap().save(root.join("retouch-effects-whole-reference.png"))?;
         let path = root.join("retouch-effects-public-bounded.png");
-        sdk.export(&recipe, ExportOptions { path: path.clone(), format: "png".into(), quality: 95 })?;
+        sdk.export(&recipe, ExportOptions { path: path.clone(), format: "png".into(), quality: 95, ..Default::default() })?;
         let actual = image::open(&path)?.into_rgba8();
         let mut max = [0u8; 4];
         for (i, (a, b)) in actual.as_raw().iter().zip(&reference.rgba).enumerate() { max[i % 4] = max[i % 4].max(a.abs_diff(*b)); }

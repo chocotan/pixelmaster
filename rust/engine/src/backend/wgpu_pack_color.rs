@@ -22,14 +22,36 @@ pub(super) fn pack(
             p.vignette_feather / 100.0,
             p.vignette_roundness / 100.0,
         ],
-        vignette_extra: [p.vignette_highlights / 100.0, p.vignette_style, 0.0, 0.0],
+        vignette_extra: [
+            p.vignette_highlights / 100.0,
+            p.vignette_style,
+            if p.global_lut_id > 0.5 && p.global_lut_strength > 1e-4 {
+                (p.global_lut_strength / 100.0).clamp(0.0, 1.0)
+            } else {
+                0.0
+            },
+            if p.color_match_stats.is_active() && p.color_match_strength > 1e-4 {
+                (p.color_match_strength / 100.0).clamp(0.0, 1.0)
+            } else {
+                0.0
+            },
+        ],
         grade_control: [
             0.0,
             p.grading_blending.clamp(0.0, 100.0) / 100.0,
             p.grading_balance.clamp(-100.0, 100.0) / 100.0,
             u8::from(p.bw_enabled > 0.5) as f32,
         ],
-        calibration_sat: [p.calib_rs, p.calib_gs, p.calib_bs, 0.0],
+        calibration_sat: [
+            p.calib_rs,
+            p.calib_gs,
+            p.calib_bs,
+            if p.color_match_stats.is_active() && p.color_match_strength > 1e-4 {
+                (p.color_match_skin_protect / 100.0).clamp(0.0, 1.0)
+            } else {
+                0.0
+            },
+        ],
         config: [u32::from(p.apply_curve > 0.5), 0, 0, 0],
         canvas: [width as f32, height as f32, 0.0, 0.0],
         parametric: p.parametric_regions,
@@ -37,6 +59,16 @@ pub(super) fn pack(
             p.parametric_splits[0] / 100.0,
             p.parametric_splits[1] / 100.0,
             p.parametric_splits[2] / 100.0,
+            0.0,
+        ],
+        guide_options: [
+            0.0,
+            0.0,
+            if p.creative_look_id > 0.5 && p.creative_look_strength > 1e-4 {
+                (p.creative_look_strength / 100.0).clamp(0.0, 1.0)
+            } else {
+                0.0
+            },
             0.0,
         ],
         ..Default::default()

@@ -638,6 +638,7 @@ fn compute_jw_affine(lm142: &[[f32; 2]], masks: &ViewMasks) -> Option<Affine2x3>
 
 struct FaceJwV6 {
     rect: [u32; 4],
+    role_scale: f32,
     src: Vec<u8>,
     /// Unscaled signed residual on ROI grid in `u8` units (`[-255, 255]`), already gated by `alpha_hd`.
     raw_delta_u8: Vec<f32>,
@@ -708,7 +709,11 @@ impl JwV6 {
 
         for (fi, face) in ctx.analysis.context.faces.iter().enumerate() {
             cancel.check()?;
-            if ctx.active_face.is_some_and(|sel| sel != fi as i32) {
+            if !ctx.face_selected(fi as i32) {
+                continue;
+            }
+            let role_scale = ctx.face_stage_scale(fi as i32, StageId::NeckWrinkles);
+            if role_scale <= 1e-4 {
                 continue;
             }
             let Some(slot) = (0..ctx.slot_count()).find(|&s| ctx.slot_faces[s] == fi as i32) else {
@@ -978,6 +983,7 @@ impl JwV6 {
 
             faces.push(FaceJwV6 {
                 rect,
+                role_scale,
                 src,
                 raw_delta_u8,
                 delta: Vec::new(),
@@ -1005,7 +1011,8 @@ impl JwV6 {
             cancel.check()?;
             f.delta.clear();
             f.delta.resize(f.src.len(), 0);
-            if weight <= 0.0 {
+            let f_weight = weight * f.role_scale;
+            if f_weight <= 0.0 {
                 continue;
             }
             f.delta
@@ -1020,7 +1027,7 @@ impl JwV6 {
                     }
                     for c in 0..3 {
                         let s = i16::from(s_in[c]);
-                        let after = (f32::from(s) + raw[c] * weight + 0.5)
+                        let after = (f32::from(s) + raw[c] * f_weight + 0.5)
                             .floor()
                             .clamp(0.0, 255.0) as i16;
                         d_out[c] = after - s;

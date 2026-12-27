@@ -1,3 +1,4 @@
+pub(crate) mod ai_local;
 pub(crate) mod constants;
 mod body_hlf;
 mod geometry;
@@ -126,10 +127,171 @@ fn feather_body_channel_3x3(rgba: &mut [u8], width: usize, height: usize) {
     }
 }
 
-/// Build RGBA8 portrait mask bank (`[skin, protection, body, under_eye_pouch]`).
-pub(crate) fn build_portrait_mask_rgba(
+#[inline]
+fn f16_bits_to_f32(bits: u16) -> f32 {
+    let sign = if bits & 0x8000 != 0 { -1.0 } else { 1.0 };
+    let (exponent, fraction) = ((bits >> 10) & 0x1f, f32::from(bits & 0x03ff));
+    match exponent {
+        0 => sign * fraction * 2f32.powi(-24),
+        0x1f if fraction == 0.0 => sign * f32::INFINITY,
+        0x1f => f32::NAN,
+        e => sign * (1.0 + fraction / 1024.0) * 2f32.powi(i32::from(e) - 15),
+    }
+}
+
+#[inline]
+fn linear_to_srgb_f32(v: f32) -> f32 {
+    let v = v.clamp(0.0, 1.0);
+    if v <= 0.003_130_8 {
+        12.92 * v
+    } else {
+        1.055 * v.powf(1.0 / 2.4) - 0.055
+    }
+}
+
+/// Sample display-referred sRGB `[0..1]` RGB f32 over proxy rectangle `[x0, y0, cw, ch]` from `decoded`.
+pub(crate) fn sample_decoded_srgb_f32_crop(
+    decoded: &pm_engine::DecodedImage,
+    proxy_w: usize,
+    proxy_h: usize,
+    x0: usize,
+    y0: usize,
+    cw: usize,
+    ch: usize,
+) -> Option<Vec<f32>> {
+    let sw = decoded.width as usize;
+    let sh = decoded.height as usize;
+    if sw < 2
+        || sh < 2
+        || proxy_w == 0
+        || proxy_h == 0
+        || cw == 0
+        || ch == 0
+        || x0 + cw > proxy_w
+        || y0 + ch > proxy_h
+        || decoded.pixels_f16.len() != sw * sh * 8
+    {
+        return None;
+    }
+    let is_linear = matches!(decoded.encoding, pm_render_contract::SourceEncoding::LinearSrgb);
+    let sx = sw as f32 / proxy_w as f32;
+    let sy = sh as f32 / proxy_h as f32;
+    let mut out = vec![0.0f32; cw * ch * 3];
+    for ly in 0..ch {
+        let src_y = (((y0 + ly) as f32 + 0.5) * sy - 0.5)
+            .round()
+            .clamp(0.0, (sh - 1) as f32) as usize;
+        let row_base = src_y * sw;
+        for lx in 0..cw {
+            let src_x = (((x0 + lx) as f32 + 0.5) * sx - 0.5)
+                .round()
+                .clamp(0.0, (sw - 1) as f32) as usize;
+            let off = (row_base + src_x) * 8;
+            let dst = (ly * cw + lx) * 3;
+            for c in 0..3 {
+                let bits = u16::from_le_bytes([
+                    decoded.pixels_f16[off + c * 2],
+                    decoded.pixels_f16[off + c * 2 + 1],
+                ]);
+                let raw = f16_bits_to_f32(bits);
+                out[dst + c] = if is_linear {
+                    linear_to_srgb_f32(raw)
+                } else {
+                    raw.clamp(0.0, 1.0)
+                };
+            }
+        }
+    }
+    Some(out)
+}
+
+/// Attenuate face-skin channel (`rgba[0]`) over detected non-skin cheek paint / heavy blush and
+/// optional `makeup_protect` zones so GPU Moisturize/Surface stages never bleach cheek artwork.
+fn apply_portrait_paint_and_makeup_guard(
     analysis: &PhotoAnalysis,
     active_face: f32,
+    decoded: Option<&pm_engine::DecodedImage>,
+    makeup_protect: bool,
+    rgba: &mut [u8],
+) {
+    let pw = analysis.proxy_width as usize;
+    let ph = analysis.proxy_height as usize;
+    if pw < 32 || ph < 32 || rgba.len() != pw * ph * FACE_MASK_CHANNELS {
+        return;
+    }
+    if let Some(decoded) = decoded {
+        let sw = analysis.source_width.max(1) as f32;
+        let sh = analysis.source_height.max(1) as f32;
+        for (fi, face) in analysis.context.faces.iter().enumerate() {
+            if active_face >= 0.0 && fi as i32 != active_face as i32 {
+                continue;
+            }
+            let bx1 = face.bbox[0] * (pw.saturating_sub(1)) as f32 / (sw - 1.0).max(1.0);
+            let by1 = face.bbox[1] * (ph.saturating_sub(1)) as f32 / (sh - 1.0).max(1.0);
+            let bx2 = face.bbox[2] * (pw.saturating_sub(1)) as f32 / (sw - 1.0).max(1.0);
+            let by2 = face.bbox[3] * (ph.saturating_sub(1)) as f32 / (sh - 1.0).max(1.0);
+            let side = (((bx2 - bx1).max(by2 - by1) * 1.6).round() as usize)
+                .clamp(8, pw.min(ph));
+            if side < 32 {
+                continue;
+            }
+            let x0 = (0.5 * (bx1 + bx2) - side as f32 * 0.5)
+                .round()
+                .clamp(0.0, (pw - side) as f32) as usize;
+            let y0 = (0.5 * (by1 + by2) - side as f32 * 0.5)
+                .round()
+                .clamp(0.0, (ph - side) as f32) as usize;
+            let Some(rgb_crop) = sample_decoded_srgb_f32_crop(decoded, pw, ph, x0, y0, side, side)
+            else {
+                continue;
+            };
+            let mut face_crop = vec![0u8; side * side];
+            for ly in 0..side {
+                let row = (y0 + ly) * pw + x0;
+                for lx in 0..side {
+                    let base = (row + lx) * FACE_MASK_CHANNELS;
+                    let skin = f32::from(rgba[base]);
+                    let prot = f32::from(rgba[base + 1]) * (1.0 / 255.0);
+                    face_crop[ly * side + lx] = (skin * (1.0 - prot)).round().clamp(0.0, 255.0) as u8;
+                }
+            }
+            let before = face_crop.clone();
+            crate::retouch::refiners::face_skin_guard::attenuate_rgb_f32_mask_u8_for_paint(
+                &rgb_crop,
+                side,
+                side,
+                &mut face_crop,
+            );
+            for ly in 0..side {
+                let row = (y0 + ly) * pw + x0;
+                for lx in 0..side {
+                    let i = ly * side + lx;
+                    if face_crop[i] < before[i] && before[i] > 0 {
+                        let keep = f32::from(face_crop[i]) / f32::from(before[i]);
+                        let base = (row + lx) * FACE_MASK_CHANNELS;
+                        rgba[base] = (f32::from(rgba[base]) * keep).round().clamp(0.0, 255.0) as u8;
+                    }
+                }
+            }
+        }
+    }
+    if makeup_protect {
+        let mp = crate::retouch::makeup_protect::build_makeup_protect_proxy(analysis, active_face);
+        for (i, dst) in rgba.chunks_exact_mut(FACE_MASK_CHANNELS).enumerate() {
+            let w = mp[i].clamp(0.0, 1.0);
+            if w > 1e-4 && dst[0] > 0 {
+                dst[0] = (f32::from(dst[0]) * (1.0 - w)).round().clamp(0.0, 255.0) as u8;
+            }
+        }
+    }
+}
+
+/// Build RGBA8 portrait mask bank (`[skin, protection, body, under_eye_pouch]`).
+pub(crate) fn build_portrait_mask_rgba_protected(
+    analysis: &PhotoAnalysis,
+    active_face: f32,
+    decoded: Option<&pm_engine::DecodedImage>,
+    makeup_protect: bool,
 ) -> Option<(u32, u32, Vec<u8>)> {
     if active_face < 0.0 {
         if let Some(rgba) = analysis.face_mask_rgba.as_ref() {
@@ -138,7 +300,17 @@ pub(crate) fn build_portrait_mask_rgba(
                     * (analysis.proxy_height as usize)
                     * FACE_MASK_CHANNELS
             {
-                return Some((analysis.proxy_width, analysis.proxy_height, rgba.clone()));
+                let mut out = rgba.clone();
+                if decoded.is_some() || makeup_protect {
+                    apply_portrait_paint_and_makeup_guard(
+                        analysis,
+                        active_face,
+                        decoded,
+                        makeup_protect,
+                        &mut out,
+                    );
+                }
+                return Some((analysis.proxy_width, analysis.proxy_height, out));
             }
         }
     }
@@ -208,6 +380,15 @@ pub(crate) fn build_portrait_mask_rgba(
     }
     if refine_body && any_body {
         feather_body_channel_3x3(&mut rgba, width, height);
+    }
+    if decoded.is_some() || makeup_protect {
+        apply_portrait_paint_and_makeup_guard(
+            analysis,
+            active_face,
+            decoded,
+            makeup_protect,
+            &mut rgba,
+        );
     }
     Some((analysis.proxy_width, analysis.proxy_height, rgba))
 }

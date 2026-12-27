@@ -11,7 +11,7 @@ fn linear_at(q:vec2i)->vec3i {
     let row=q.y+i32(q.x>=i32(u.ab.x));let col=select(max(q.x,0),0,q.x>=i32(u.ab.x));
     if row>=i32(u.ab.y) {return at(vec2i(u.ab.xy)-1);}return at(vec2i(col,row));
 }
-fn round_q(q:vec3i)->vec3i {return (q>>vec3u(2))+select(vec3i(0),vec3i(1),(~q&vec3i(3))==vec3i(0));}
+fn round_q(q:vec3i)->vec3i {return (q+vec3i(2))>>vec3u(2);}
 fn encode(v0:vec3f)->vec3f {let v=max(v0,vec3f(0.));return select(1.055*pow(v,vec3f(1./2.4))-0.055,v*12.92,v<=vec3f(0.0031308));}
 @compute @workgroup_size(8,8)
 fn build(@builtin(global_invocation_id) id:vec3u) {

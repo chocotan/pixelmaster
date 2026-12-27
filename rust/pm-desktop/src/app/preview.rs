@@ -52,6 +52,9 @@ fn active_stage_topology(photo: &PhotoEntry) -> u64 {
             eff.key.hash(&mut h);
         }
         photo.params.active_face.to_bits().hash(&mut h);
+        (photo.params.role_beauty_enabled > 0.5).hash(&mut h);
+        photo.params.active_role_filter.hash(&mut h);
+        photo.params.face_role_overrides.hash(&mut h);
         (photo.params.makeup_protect > 0.5).hash(&mut h);
         (photo.params.retouch_beard_protect > 0.5).hash(&mut h);
     }
@@ -59,8 +62,10 @@ fn active_stage_topology(photo: &PhotoEntry) -> u64 {
         bytes.hash(&mut h);
     }
     photo.dcp_profile_path().hash(&mut h);
+    photo.global_lut_path().hash(&mut h);
     photo.lens_profile_override().hash(&mut h);
     photo.local_masks.is_null().hash(&mut h);
+    photo.local_pro_grading().is_empty().hash(&mut h);
     h.finish()
 }
 
@@ -184,6 +189,14 @@ impl Desktop {
             Ok(Some(id)) => {
                 e.sdk_ms = submit.elapsed().as_secs_f64() * 1000.;
                 e.last_e2e_ms = start.elapsed().as_secs_f64() * 1000.;
+                if let Ok(extent) = target.extent(size) {
+                    crate::diagnostics::record_timing(
+                        "direct_gpu_grade",
+                        e.sdk_ms,
+                        Some((extent.width, extent.height)),
+                        if target.interactive { "interactive" } else { "settled" },
+                    );
+                }
                 let (trace_id, _) = crate::trace::active_or_new("direct_grade", "gpu");
                 crate::trace::emit(
                     trace_id,
@@ -473,6 +486,7 @@ impl Desktop {
                         }
                         Err(err) => {
                             eprintln!("[local-masks] source={source} {err:#}");
+                            crate::diagnostics::record_error("analysis", &format!("{err:#}"));
                             e.masks.set_analysis(Err(format!("{err:#}")));
                         }
                     }
@@ -594,6 +608,12 @@ impl Desktop {
                             }
                             e.sdk_ms = f.sdk_ms;
                             e.last_e2e_ms = f.start.elapsed().as_secs_f64() * 1000.;
+                            crate::diagnostics::record_timing(
+                                "preview_render",
+                                e.sdk_ms,
+                                Some((f.canvas.width, f.canvas.height)),
+                                if target.interactive { "interactive" } else { "settled" },
+                            );
                             if self.display.trace {
                                 eprintln!(
                                     "[present] source={} edit={} received_ms={:.3} interactive={} current_edit={}",
@@ -652,6 +672,7 @@ impl Desktop {
                                 panel.recheck(&self.worker);
                             }
                             e.failed = Some(target);
+                            crate::diagnostics::record_error("render", &format!("{error:#}"));
                             self.error = Some(if crate::i18n::is_en() {
                                 format!("Preview failed · {error:#}")
                             } else {

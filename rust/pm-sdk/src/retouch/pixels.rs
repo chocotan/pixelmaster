@@ -8,12 +8,10 @@ use std::sync::Arc;
 
 use super::features;
 use super::keys::{compose_sub_key, StageQuality};
-use super::l3_transfer::apply_neutral_gray_keep_texture_with_source;
 use super::makeup_protect;
 use super::params::SparseSubParams;
 use super::registry::{
-    has_active_earlier_dep, is_makeup_protected_stage, SkinMaskSlot, StageId, COUNT, EXEC_ORDER,
-    MAKEUP_PROTECT_ANCHOR,
+    is_makeup_protected_stage, COUNT, EXEC_ORDER, MAKEUP_PROTECT_ANCHOR,
 };
 use super::stages::{apply_single_stage_mem_at, compose_sized_with_view};
 use super::{next_gpu_tag, Cache, View, DELTA_MEMORY_BYTES, L2_COMPOSED_CACHE_MAX_BYTES};
@@ -41,6 +39,7 @@ pub(super) enum StageData {
     Hyq(features::Hyq),
     Qyd(features::Qyd),
     QygV21(features::QygV21),
+    EyelidV2(features::EyelidV2),
     SkinDbFlat(features::SkinDbStage),
     SkinDbStereo(features::SkinDbStage),
     SxbV2Fold(features::SxbV2),
@@ -50,6 +49,8 @@ pub(super) enum StageData {
     CwV6(features::CwV6),
     HairSmooth(features::HairSmooth),
     Jawline(features::Jawline),
+    Teeth(features::Teeth),
+    Glasses(features::Glasses),
     Sparse(Vec<SparseDeltaPatch>),
     Gpu512(Gpu512Batch),
 }
@@ -165,6 +166,7 @@ fn stage_resident_bytes(st: &Stage) -> u64 {
         StageData::Hyq(data) => data.bytes(),
         StageData::Qyd(data) => data.bytes(),
         StageData::QygV21(data) => data.bytes(),
+        StageData::EyelidV2(data) => data.bytes(),
         StageData::SkinDbFlat(data) | StageData::SkinDbStereo(data) => data.bytes(),
         StageData::SxbV2Fold(data) | StageData::SxbV2Shadow(data) => data.bytes(),
         StageData::JwV6(data) => data.bytes(),
@@ -172,6 +174,8 @@ fn stage_resident_bytes(st: &Stage) -> u64 {
         StageData::CwV6(data) => data.bytes(),
         StageData::HairSmooth(data) => data.bytes(),
         StageData::Jawline(data) => data.bytes(),
+        StageData::Teeth(data) => data.bytes(),
+        StageData::Glasses(data) => data.bytes(),
         StageData::Sparse(patches) => patches
             .iter()
             .map(|p| {
@@ -262,7 +266,6 @@ pub(super) fn ensure_composed_l2(
         let mut rgb = cache.base_rgb_f32.as_ref().unwrap().clone();
         let cw = cache.base.width as usize;
         let ch = cache.base.height as usize;
-        let ng_idx = StageId::FaceNeutralGray.index();
         let anchor_idx = MAKEUP_PROTECT_ANCHOR.index();
         let mut face_skin_modified = false;
         let mut makeup_restored = false;
@@ -270,20 +273,13 @@ pub(super) fn ensure_composed_l2(
         for &stage_idx in &EXEC_ORDER {
             let degree = strengths[stage_idx];
             if degree != 0.0 {
-                let pre_ng_rgb = if stage_idx == ng_idx
-                    && keep_texture > 0.501
-                    && has_active_earlier_dep(ng_idx, &strengths)
-                {
-                    Some(rgb.clone())
-                } else {
-                    None
-                };
                 apply_single_stage_mem_at(
                     &mut rgb,
                     cw,
                     cache.origin,
                     stage_idx,
                     &mut cache.stages[stage_idx],
+                    cache.features.as_ref(),
                     &mut cache.skin_masks,
                     &strengths,
                     sub,
@@ -293,22 +289,6 @@ pub(super) fn ensure_composed_l2(
                 )?;
                 if is_makeup_protected_stage(stage_idx) {
                     face_skin_modified = true;
-                }
-                if stage_idx == ng_idx && (keep_texture - 0.5).abs() > 1e-3 {
-                    let face_mask = match cache.skin_masks[SkinMaskSlot::FaceSkin.index()].as_ref() {
-                        Some(Pixels::Memory(v)) => Some(v.as_slice()),
-                        _ => None,
-                    };
-                    apply_neutral_gray_keep_texture_with_source(
-                        &mut rgb,
-                        &cache.base.rgba,
-                        pre_ng_rgb.as_deref(),
-                        face_mask,
-                        cw,
-                        ch,
-                        degree,
-                        keep_texture,
-                    );
                 }
             }
             if stage_idx == anchor_idx && face_skin_modified && !makeup_restored {

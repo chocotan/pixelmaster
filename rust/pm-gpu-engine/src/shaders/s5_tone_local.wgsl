@@ -76,6 +76,25 @@ fn raw_wb(rgb: vec3<f32>) -> vec3<f32> {
     }
     return balanced;
 }
+fn local_wb(rgb: vec3<f32>, temp_in: f32, tint_in: f32) -> vec3<f32> {
+    let t = clamp(temp_in / 100.0, -1.0, 1.0);
+    let g = clamp(tint_in / 100.0, -1.0, 1.0);
+    if abs(t) <= 1e-5 && abs(g) <= 1e-5 { return rgb; }
+    let reference_k = 5250.0;
+    let k = 1000000.0 / (1000000.0 / reference_k - 80.0 * t);
+    let wx = white_x(k);
+    let sx = wx - g * 0.02;
+    let sy = white_y(k, wx) + g * 0.05;
+    let dx = white_x(reference_k);
+    let dy = white_y(reference_k, dx);
+    let xyz = vec3(wb_dot(rgb,vec3(0.4124564,0.3575761,0.1804375)),
+        wb_dot(rgb,vec3(0.2126729,0.7151522,0.0721750)),
+        wb_dot(rgb,vec3(0.0193339,0.1191920,0.9503041)));
+    let src_w = cat_cone(vec3(sx/sy, 1.0, (1.0-sx-sy)/sy));
+    let dst_w = cat_cone(vec3(dx/dy, 1.0, (1.0-dx-dy)/dy));
+    let cone = cat_cone(xyz) * (dst_w / max(src_w, vec3(1e-5)));
+    return wb_from_cone(cone);
+}
 fn prophoto(v: vec3<f32>) -> vec3<f32> {
     let c = max(v, vec3(0.0));
     return vec3(c.x*0.52925831+c.y*0.33015621+c.z*0.14058548,
@@ -156,6 +175,29 @@ fn map_rgb(rgb: vec3<f32>, operation: u32, amount: f32) -> vec3<f32> {
     if operation == 1u { return preserve(c,blacks(lo,amount),blacks(hi,amount)); }
     return preserve(c,contrast(lo,amount),contrast(hi,amount));
 }
+fn local_exposure(rgb_in: vec3<f32>, ev_in: f32) -> vec3<f32> {
+    let rgb = clean3(rgb_in);
+    let ev = clamp(ev_in, -5.0, 5.0);
+    if abs(ev) <= 1e-5 { return rgb; }
+    // Preserve scene-linear RAW (>1.0) and native HDR headroom so locally darkening bright
+    // overexposed sky recovers true highlight detail instead of pre-clamping to flat gray.
+    if ev < 0.0 && (native_hdr() || p.source.x > 0.5) {
+        return clean3(rgb * pow(2.0, ev));
+    }
+    let sdr_ev = map_rgb(rgb, 0u, ev);
+    let max_c = max(rgb.x, max(rgb.y, rgb.z));
+    if max_c > 1.0 {
+        let scale = pow(2.0, ev);
+        if ev < 0.0 {
+            let anchor = exposure(1.0, ev);
+            let hi_cont = clean3(vec3(anchor) + max(rgb - vec3(1.0), vec3(0.0)) * scale);
+            return select(sdr_ev, hi_cont, rgb > vec3(1.0));
+        }
+        let linear_ev = clean3(rgb * scale);
+        return select(sdr_ev, linear_ev, vec3(native_hdr() || p.source.x > 0.5) && rgb > vec3(1.0));
+    }
+    return sdr_ev;
+}
 fn hl_sh(luma: f32, guide: f32, highlights: f32, shadows: f32) -> f32 {
     let h = clamp(highlights/100.0,-1.0,1.0); let s = clamp(shadows/100.0,-1.0,1.0);
     if abs(h)<=1e-5 && abs(s)<=1e-5 { return luma; }
@@ -178,7 +220,7 @@ fn brightness(rgb: vec3<f32>, amount: f32) -> vec3<f32> {
     let saturation = 0.75*(1.0-mn1/(mx1+1e-6))+0.25*(1.0-mn0/(mx0+1e-6));
     let os = clamp(select(vec3(mx1),mx1*(vec3(1.0)-saturation*(vec3(mx0)-s)/max(mx0-mn0,1e-6)),vec3(mx0-mn0>1e-6)),vec3(0.0),vec3(1.0));
     let out = clean3(vec3(linear(os.x),linear(os.y),linear(os.z)));
-    return select(out,rgb,vec3(native_hdr()) && rgb>vec3(1.0));
+    return select(out,rgb,vec3(native_hdr() || p.source.x > 0.5) && rgb>vec3(1.0));
 }
 fn tone(rgb_in: vec3<f32>, guide: f32, c: f32, h: f32, s: f32, w: f32, b: f32, bright: f32) -> vec3<f32> {
     let rgb = clean3(rgb_in); let luma = rgb.x*0.30+rgb.y*0.59+rgb.z*0.11; let mapped = hl_sh(luma,guide,h,s);
@@ -188,7 +230,7 @@ fn tone(rgb_in: vec3<f32>, guide: f32, c: f32, h: f32, s: f32, w: f32, b: f32, b
         var pp = lut_rgb(prophoto(out),true); let wl = pp.x*0.25+pp.y*0.50+pp.z*0.25;
         if abs(w)>1e-4 { pp = clamp(clean3(pp*select(1.0,whites(wl,w)/max(wl,1e-6),wl>1e-6)),vec3(0.0),vec3(1.0)); }
         pp = map_rgb(pp,1u,b); pp = map_rgb(pp,2u,c);
-        out = select(from_prophoto(lut_rgb(pp,false)),out,vec3(native_hdr()) && out>vec3(1.0));
+        out = select(from_prophoto(lut_rgb(pp,false)),out,vec3(native_hdr() || p.source.x > 0.5) && out>vec3(1.0));
     }
     return brightness(out,bright);
 }
@@ -257,9 +299,10 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
     if p.calibration[0].w>0.5 { rgb = matrix(rgb,p.calibration); } rgb = clean3(rgb);
     let d = clean4(textureLoad(detail_image,min(xy,vec2<i32>(textureDimensions(detail_image))-vec2(1)),0));
     let support = clean4(textureLoad(support_image,min(xy,vec2<i32>(textureDimensions(support_image))-vec2(1)),0));
-    let a = local_sample(xy,0); let b = local_sample(xy,1); let c = local_sample(xy,2);
+    let a = local_sample(xy,0); let b = local_sample(xy,1); let c = local_sample(xy,2); let d_wb = local_sample(xy,3);
     rgb = tone(rgb,d.z,clamp(p.basic.y,-100.0,100.0),clamp(p.basic.z,-100.0,100.0),clamp(p.basic.w,-100.0,100.0),clamp(p.endpoints.x,-100.0,100.0),p.endpoints.y,p.endpoints.z);
-    rgb = map_rgb(rgb,0u,clamp(a.x,-5.0,5.0)); rgb = tone(rgb,d.z,a.y,a.w,b.x,b.y,b.z,a.z);
+    rgb = local_wb(rgb,d_wb.x,d_wb.y);
+    rgb = local_exposure(rgb,a.x); rgb = tone(rgb,d.z,a.y,a.w,b.x,b.y,b.z,a.z);
     let local_luma = lum(rgb); let chroma = max(rgb.x,max(rgb.y,rgb.z))-min(rgb.x,min(rgb.y,rgb.z));
     let factor = max(0.0,1.0+clamp(c.w/100.0,-1.0,1.0)+clamp(c.z/100.0,-1.0,1.0)*(1.0-chroma)); rgb = vec3(local_luma)+(rgb-vec3(local_luma))*factor;
     if STRUCTURE_ENABLED && p.resources.x!=0u {

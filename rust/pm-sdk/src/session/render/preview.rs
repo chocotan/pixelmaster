@@ -5,8 +5,7 @@ use execution::{command_cache, command_completed, command_identity, CacheAccess,
 impl Session {
     pub(crate) fn base_cache_key(&self, recipe: &Recipe, out_w: u32, out_h: u32, options: PreviewOptions) -> Result<String> {
         self.doc.source_sha256.context("base source identity unavailable")?;
-        let dir = self.config.retouch_models_dir.as_deref().filter(|_| retouch::enabled_with_dir(
-            &recipe.params, self.config.retouch_models_dir.as_deref()));
+        let dir = self.config.retouch_models_dir.as_deref().filter(|_| self.retouch_enabled(&recipe.params));
         let uses_analysis = dir.is_some() || base_uses_analysis(recipe)
             || self.doc.analysis.as_ref().is_some_and(|a| !a.retouch_patches.is_empty());
         let provenance = self.render_preview_material_identity(&recipe.params, dir, uses_analysis)?;
@@ -20,6 +19,10 @@ impl Session {
 fn base_uses_analysis(recipe: &Recipe) -> bool {
     let p = &recipe.params;
     !recipe.makeup_face_overrides.is_empty() || portrait_uses_analysis(p)
+        || p.portrait_blur > 0.1
+        || (p.color_match_strength > 0.0
+            && p.color_match_stats.is_active()
+            && p.color_match_skin_protect > 0.0)
         || !recipe.local_curves.is_empty() || p.lt_mask > 0.0
         || p.lt_adjustment_bank.iter().chain(p.lt_hsl_bank.iter()).any(|&v| v != 0.0)
         || p.lt_curve_active.iter().any(|&v| v != 0)
@@ -33,6 +36,10 @@ impl Session {
             || self.doc.custom_masks_need_analysis.load(Ordering::Acquire)
             || !recipe.makeup_face_overrides.is_empty()
             || portrait_uses_analysis(p)
+            || p.portrait_blur > 0.1
+            || (p.color_match_strength > 0.0
+                && p.color_match_stats.is_active()
+                && p.color_match_skin_protect > 0.0)
             || retouch::enabled_with_dir(p, self.config.retouch_models_dir.as_deref())
             || p.lt_adjustment_bank[..AI * CONTROLS].iter().any(|&v| v != 0.)
             || p.lt_hsl_bank[..AI * pm_engine::PM_LOCAL_ADJUSTMENT_HSL_VALUES].iter().any(|&v| v != 0.)
@@ -128,7 +135,7 @@ impl TypedRenderCommand for PreviewCommand {
                     !skip_gpu_warp,
                 )?;
                 let (w, h) = session.engine.as_ref().context("renderer unavailable")?.output_size(&backend_params(
-                    session, &retouch::native_params(&params, session.config.retouch_models_dir.as_deref())))?;
+                    session, &session.retouch_native_params(&params)))?;
                 self.full_extent = (w, h);
                 self.full = retouch::full_preview(w, h, self.options);
                 let (tw, th) = retouch::preview_dimensions(w, h, self.options);

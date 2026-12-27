@@ -72,7 +72,7 @@ pub const MAX_COLOR_EDITOR_SELECTIONS: u32 = 4;
 pub const MAX_INPAINT_ATLAS: u32 = 2_048;
 pub const MAX_RENDER_SIDECARS: usize = 11;
 
-pub const LOCAL_ADJUSTMENT_VALUE_COUNT: usize = 12;
+pub const LOCAL_ADJUSTMENT_VALUE_COUNT: usize = 14;
 pub const LOCAL_ADJUSTMENT_AI_RECORDS: usize = LOCAL_ADJUSTMENT_MASKS * LOCAL_ADJUSTMENT_SEMANTICS;
 
 /// Stable mapping shared by parameter packing and coverage evaluation.
@@ -94,7 +94,7 @@ pub const fn local_adjustment_record(mask: u8, semantic: u8) -> Option<usize> {
         || (mask == 2 && semantic == 0)
     {
         Some((mask as usize - 1) * LOCAL_ADJUSTMENT_SEMANTICS + semantic as usize)
-    } else if mask >= 7 && mask <= 14 && semantic == 0 {
+    } else if mask >= 7 && (mask as usize) < 7 + CUSTOM_MASK_SLOTS && semantic == 0 {
         Some(LOCAL_ADJUSTMENT_AI_RECORDS + mask as usize - 7)
     } else {
         None

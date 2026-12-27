@@ -154,4 +154,148 @@ impl WgpuBackend {
         self.engine.set_optical_lut(lut)?;
         Ok(())
     }
+    pub(super) fn publish_global_lut_path(&self, path: Option<&std::path::Path>) -> Result<()> {
+        let mut state = self.state()?;
+        state.global_lut_path = path.map(std::path::Path::to_path_buf);
+        Ok(())
+    }
+    pub(super) fn publish_creative_look_source(
+        &self,
+        path: Option<&std::path::Path>,
+        raw_meta: Option<&crate::dcp::RawColorMeta>,
+    ) -> Result<()> {
+        let mut state = self.state()?;
+        let Some(p) = path else {
+            state.creative_look_source = None;
+            return Ok(());
+        };
+        let native_sr2 = crate::sony_sr2::parse_sony_sr2_cached(p).ok().flatten();
+        let header_cal = if raw_meta.is_some() || native_sr2.is_some() {
+            crate::raw::read_header_calibration(p).ok()
+        } else {
+            None
+        };
+        let current_rgb_cam = raw_meta
+            .map(|m| m.rgb_cam)
+            .or_else(|| header_cal.as_ref().map(|c| c.rgb_cam));
+        let raw_h2_scale = header_cal.as_ref().map_or(1.0, |c| c.h2_scale);
+        state.creative_look_source = Some(super::state::CreativeLookSourceState {
+            source_tag: p.to_string_lossy().into_owned(),
+            current_rgb_cam,
+            raw_h2_scale,
+            native_sr2,
+        });
+        Ok(())
+    }
+    pub(super) fn publish_local_pro_grading(
+        &self,
+        bank: &crate::local_pro_grading::LocalProGradingBank,
+    ) -> Result<()> {
+        use crate::cube_lut::CubeLut3D;
+        use pm_gpu_engine::passes::local_pro_grading::{
+            LocalPointColorGpu, ProGradingRecordGpu, FLAG_DETAIL, FLAG_LUT_3D, FLAG_POINT_COLOR,
+        };
+        use std::{
+            collections::HashMap,
+            sync::{Arc, Mutex, OnceLock},
+        };
+
+        static LUT_CACHE: OnceLock<Mutex<HashMap<String, Arc<CubeLut3D>>>> = OnceLock::new();
+        let resolve_cached_lut = |spec: &str| -> Result<Arc<CubeLut3D>> {
+            let cache = LUT_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+            if let Some(hit) = cache.lock().unwrap_or_else(|p| p.into_inner()).get(spec).cloned() {
+                return Ok(hit);
+            }
+            let parsed = Arc::new(CubeLut3D::resolve_ref(spec)?);
+            let mut guard = cache.lock().unwrap_or_else(|p| p.into_inner());
+            if guard.len() >= 32 {
+                guard.clear();
+            }
+            guard.insert(spec.to_owned(), parsed.clone());
+            Ok(parsed)
+        };
+
+        let mut records = Vec::new();
+        let mut lut_data: Vec<[f32; 4]> = Vec::new();
+
+        for (&rec_idx, entry) in bank {
+            if entry.is_neutral() {
+                continue;
+            }
+            entry.validate()?;
+            let rec_usize = usize::from(rec_idx);
+            if rec_usize >= crate::LOCAL_ADJUSTMENT_RECORDS {
+                continue;
+            }
+            let (mask, semantic) = if rec_usize < pm_render_contract::LOCAL_ADJUSTMENT_AI_RECORDS {
+                ((rec_usize / 17) as u32 + 1, (rec_usize % 17) as u32)
+            } else {
+                (7 + (rec_usize - pm_render_contract::LOCAL_ADJUSTMENT_AI_RECORDS) as u32, 0)
+            };
+
+            let mut flags = 0u32;
+            let mut points_gpu = [LocalPointColorGpu::default(); 4];
+            let mut point_count = 0u32;
+            for pt in entry.point_colors.iter().take(4) {
+                if !pt.is_neutral() {
+                    let packed = pt.pack_gpu();
+                    points_gpu[point_count as usize] = LocalPointColorGpu {
+                        sample: packed[0],
+                        adjustment: packed[1],
+                        widths: packed[2],
+                    };
+                    point_count += 1;
+                }
+            }
+            if point_count > 0 {
+                flags |= FLAG_POINT_COLOR;
+            }
+
+            let mut lut_meta = [0u32; 4];
+            let mut lut_domain_min = [0.0_f32; 4];
+            let mut lut_domain_max = [1.0_f32; 4];
+            let mut lut_strength = 0.0_f32;
+            if entry.has_lut() {
+                if let Some(spec) = entry.lut_3d.path.as_deref() {
+                    if let Ok(lut) = resolve_cached_lut(spec) {
+                        let offset = lut_data.len() as u32;
+                        lut_data.extend_from_slice(lut.packed_gpu_rgba32f());
+                        lut_meta = [offset, lut.size, 0, 0];
+                        lut_domain_min = [lut.domain_min[0], lut.domain_min[1], lut.domain_min[2], 0.0];
+                        lut_domain_max = [lut.domain_max[0], lut.domain_max[1], lut.domain_max[2], 0.0];
+                        lut_strength = entry.lut_3d.strength.clamp(0.0, 1.0);
+                        flags |= FLAG_LUT_3D;
+                    }
+                }
+            }
+
+            if entry.has_detail() {
+                flags |= FLAG_DETAIL;
+            }
+
+            if flags != 0 {
+                records.push(ProGradingRecordGpu {
+                    header: [mask, semantic, flags, point_count],
+                    detail0: [
+                        entry.detail.sharpness,
+                        entry.detail.sharpness_radius,
+                        entry.detail.sharpness_masking,
+                        entry.detail.denoise_luma,
+                    ],
+                    detail1: [
+                        entry.detail.denoise_chroma,
+                        entry.detail.moire,
+                        lut_strength,
+                        0.0,
+                    ],
+                    lut_meta,
+                    lut_domain_min,
+                    lut_domain_max,
+                    points: points_gpu,
+                });
+            }
+        }
+
+        self.engine.set_local_pro_grading(records, lut_data)
+    }
 }

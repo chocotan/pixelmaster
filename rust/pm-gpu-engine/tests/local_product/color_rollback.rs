@@ -54,7 +54,7 @@ fn setup(budget: Option<u64>) -> (WgpuRenderEngine, RenderParams, Vec<LocalContr
         vec![LocalControlRecord {
             mask: 3,
             semantic: 0,
-            values: [0.; 12],
+            values: [0.; pm_render_contract::LOCAL_ADJUSTMENT_VALUE_COUNT],
         }],
     )
 }

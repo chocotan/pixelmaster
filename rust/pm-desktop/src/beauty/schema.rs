@@ -206,6 +206,7 @@ pub(crate) struct Control {
 
 #[derive(Clone, Copy)]
 pub(crate) struct AbsolutePair {
+    pub labels: [&'static str; 2],
     pub values: fn(&AdjustParams) -> [f32; 2],
     pub write: fn(&mut AdjustParams, Option<[f32; 2]>),
     pub present: fn(&AdjustParams) -> bool,
@@ -431,6 +432,7 @@ macro_rules! face_slider {
 macro_rules! face_absolute {
     ($field:ident, $label:literal, $left:ident, $right:ident) => {
         face_slider!($field, $label, absolute: Some(crate::beauty::schema::AbsolutePair {
+            labels: ["左", "右"],
             values: |p| [p.$left.unwrap_or(p.$field), p.$right.unwrap_or(p.$field)],
             present: |p| p.$left.is_some() || p.$right.is_some(),
             write: |p, pair| {
@@ -503,7 +505,7 @@ mod skin_blemish;
 
 pub(crate) use face_reshape::{FACE_RESHAPE_TABS, SYMMETRY_CONTROL};
 
-pub(super) const NEUTRAL_GRAY_ALGORITHMS: &str = "中性灰算法";
+pub(super) const NEUTRAL_GRAY_GROUP: &str = "中性灰磨皮";
 
 pub(crate) const SECTIONS_TOP: &[Section] = &[
     skin_blemish::BLEMISH_SECTION,

@@ -89,6 +89,10 @@ impl PersistentStageCtx<'_> {
         self.strengths[StageId::FaceDeoil.index()] > 0.0 && super::features::QygV21::enabled(self.dir)
     }
 
+    pub(super) fn native_eyelid(&self) -> bool {
+        self.strengths[StageId::EyelidEnhance.index()] > 0.0 && super::features::EyelidV2::enabled(self.dir)
+    }
+
     pub(super) fn native_sxb(&self) -> bool {
         self.strengths[StageId::DoubleChin.index()] > 0.0 && super::features::SxbV2::enabled(self.dir)
     }
@@ -116,10 +120,12 @@ impl Session {
         expected_up: &[f32],
     ) -> Option<identity::PersistentRetouchKey> {
         if stage == StageId::EyeBag.index()
+            || stage == StageId::ClothesWrinkle.index()
             || stage == StageId::FaceNeutralGrayFlat.index()
             || stage == StageId::FaceNeutralGrayStereo.index()
             || stage == StageId::DoubleChinShadow.index()
             || (stage == StageId::FaceDeoil.index() && ctx.native_qyg())
+            || (stage == StageId::EyelidEnhance.index() && ctx.native_eyelid())
             || (stage == StageId::DoubleChin.index() && ctx.native_sxb())
             || (stage == StageId::NeckWrinkles.index() && ctx.native_jw())
             || (StageId::from_index(stage).is_some_and(|id| ctx.native_wrinkle323(id)))

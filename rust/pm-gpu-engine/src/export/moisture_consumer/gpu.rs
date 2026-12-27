@@ -65,7 +65,7 @@ impl Uniform {
                 } else {
                     0.
                 },
-                0.,
+                crate::passes::portrait_beauty::moisture::scale_step(w, h) as f32,
             ],
             windows: windows.map(|v| v.map_or([0; 4], |f| rect(f.primary))),
             tile: rect(core),

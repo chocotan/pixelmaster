@@ -10,7 +10,6 @@ pub(super) struct SparseSubParams {
     pub(super) sxb_yy: f32,
     pub(super) blemish_acne: f32,
     pub(super) blemish_spot: f32,
-    pub(super) blemish_texture: f32,
     pub(super) flw_left: f32,
     pub(super) flw_right: f32,
     pub(super) sypt_left: f32,
@@ -20,6 +19,15 @@ pub(super) struct SparseSubParams {
     pub(super) clothes_coarse_bottom: f32,
     pub(super) clothes_detail_top: f32,
     pub(super) clothes_detail_bottom: f32,
+    pub(super) stereo_wg: f32,
+    pub(super) stereo_lk: f32,
+    pub(super) eyelid_style: f32,
+    pub(super) eyelid_width: f32,
+    pub(super) eyelid_length: f32,
+    pub(super) eyelid_medial_height: f32,
+    pub(super) eyelid_lateral_height: f32,
+    pub(super) eyelid_medial_length: f32,
+    pub(super) eyelid_lateral_length: f32,
 }
 
 impl Default for SparseSubParams {
@@ -31,7 +39,6 @@ impl Default for SparseSubParams {
             sxb_yy: 0.0,
             blemish_acne: 1.0,
             blemish_spot: 1.0,
-            blemish_texture: 0.0,
             flw_left: 0.0,
             flw_right: 0.0,
             sypt_left: 0.0,
@@ -41,12 +48,22 @@ impl Default for SparseSubParams {
             clothes_coarse_bottom: 0.0,
             clothes_detail_top: 0.0,
             clothes_detail_bottom: 0.0,
+            stereo_wg: 0.0,
+            stereo_lk: 0.0,
+            eyelid_style: 0.0,
+            eyelid_width: 50.0,
+            eyelid_length: 50.0,
+            eyelid_medial_height: 50.0,
+            eyelid_lateral_height: 50.0,
+            eyelid_medial_length: 50.0,
+            eyelid_lateral_length: 50.0,
         }
     }
 }
 
 impl SparseSubParams {
     pub(super) fn from_params(p: &AdjustParams) -> Self {
+        let [[clothes_coarse_top, clothes_detail_top], [clothes_coarse_bottom, clothes_detail_bottom]] = p.clothes_bands();
         Self {
             wocan_keep: (p.retouch_aegyosal_keep / 100.0).clamp(0.0, 1.0),
             sxb_master: (p.retouch_double_chin / 100.0).clamp(0.0, 1.0),
@@ -54,26 +71,28 @@ impl SparseSubParams {
             sxb_yy: (p.retouch_double_chin_shadow / 100.0).clamp(0.0, 1.0),
             blemish_acne: (p.retouch_acne / 100.0).clamp(0.0, 1.0),
             blemish_spot: (p.retouch_spot / 100.0).clamp(0.0, 1.0),
-            blemish_texture: (p.retouch_blemish_texture / 100.0).clamp(0.0, 1.0),
             flw_left: (p.retouch_nasolabial_folds.max(p.retouch_nasolabial_folds_left) / 100.0).clamp(0.0, 1.0),
             flw_right: (p.retouch_nasolabial_folds.max(p.retouch_nasolabial_folds_right) / 100.0).clamp(0.0, 1.0),
             sypt_left: ((p.retouch_eyelid_tape + p.retouch_eyelid_tape_left) / 100.0).clamp(0.0, 1.0),
             sypt_right: ((p.retouch_eyelid_tape + p.retouch_eyelid_tape_right) / 100.0).clamp(0.0, 1.0),
             huxu_protect: (p.retouch_beard_protect / 100.0).clamp(0.0, 1.0),
-            clothes_coarse_top: ((p.retouch_clothes_coarse + p.retouch_clothes_top_coarse) / 100.0)
-                .clamp(0.0, 1.0),
-            clothes_coarse_bottom: ((p.retouch_clothes_coarse + p.retouch_clothes_bottom_coarse)
-                / 100.0)
-                .clamp(0.0, 1.0),
-            clothes_detail_top: ((p.retouch_clothes_detail + p.retouch_clothes_top_detail) / 100.0)
-                .clamp(0.0, 1.0),
-            clothes_detail_bottom: ((p.retouch_clothes_detail + p.retouch_clothes_bottom_detail)
-                / 100.0)
-                .clamp(0.0, 1.0),
+            clothes_coarse_top,
+            clothes_coarse_bottom,
+            clothes_detail_top,
+            clothes_detail_bottom,
+            stereo_wg: (screen_combine(p.neutral_gray_stereoscopic, p.retouch_feature_lighting) / 100.0).clamp(0.0, 1.0),
+            stereo_lk: (screen_combine(p.neutral_gray_stereoscopic, p.retouch_contour_lighting) / 100.0).clamp(0.0, 1.0),
+            eyelid_style: p.retouch_eyelid_style.clamp(0.0, 100.0),
+            eyelid_width: p.retouch_eyelid_width.clamp(0.0, 100.0),
+            eyelid_length: p.retouch_eyelid_length.clamp(0.0, 100.0),
+            eyelid_medial_height: p.retouch_eyelid_medial_height.clamp(0.0, 100.0),
+            eyelid_lateral_height: p.retouch_eyelid_lateral_height.clamp(0.0, 100.0),
+            eyelid_medial_length: p.retouch_eyelid_medial_length.clamp(0.0, 100.0),
+            eyelid_lateral_length: p.retouch_eyelid_lateral_length.clamp(0.0, 100.0),
         }
     }
 
-    pub(super) fn cache_key(self) -> [u32; 16] {
+    pub(super) fn cache_key(self) -> [u32; 24] {
         [
             (self.wocan_keep.clamp(0.0, 1.0) * 1000.0).round() as u32,
             (self.sxb_master.clamp(0.0, 1.0) * 1000.0).round() as u32,
@@ -81,16 +100,24 @@ impl SparseSubParams {
             (self.sxb_yy.clamp(0.0, 1.0) * 1000.0).round() as u32,
             (self.blemish_acne.clamp(0.0, 1.0) * 1000.0).round() as u32,
             (self.blemish_spot.clamp(0.0, 1.0) * 1000.0).round() as u32,
-            (self.blemish_texture.clamp(0.0, 1.0) * 1000.0).round() as u32,
             (self.flw_left.clamp(0.0, 1.0) * 1000.0).round() as u32,
             (self.flw_right.clamp(0.0, 1.0) * 1000.0).round() as u32,
             (self.sypt_left.clamp(0.0, 1.0) * 1000.0).round() as u32,
             (self.sypt_right.clamp(0.0, 1.0) * 1000.0).round() as u32,
             (self.huxu_protect.clamp(0.0, 1.0) * 1000.0).round() as u32,
-            (self.clothes_coarse_top.clamp(0.0, 1.0) * 1000.0).round() as u32,
-            (self.clothes_coarse_bottom.clamp(0.0, 1.0) * 1000.0).round() as u32,
-            (self.clothes_detail_top.clamp(0.0, 1.0) * 1000.0).round() as u32,
-            (self.clothes_detail_bottom.clamp(0.0, 1.0) * 1000.0).round() as u32,
+            self.clothes_coarse_top.to_bits(),
+            self.clothes_coarse_bottom.to_bits(),
+            self.clothes_detail_top.to_bits(),
+            self.clothes_detail_bottom.to_bits(),
+            (self.stereo_wg.clamp(0.0, 1.0) * 1000.0).round() as u32,
+            (self.stereo_lk.clamp(0.0, 1.0) * 1000.0).round() as u32,
+            self.eyelid_style.round().clamp(0.0, 100.0) as u32,
+            (self.eyelid_width.clamp(0.0, 100.0) * 10.0).round() as u32,
+            (self.eyelid_length.clamp(0.0, 100.0) * 10.0).round() as u32,
+            (self.eyelid_medial_height.clamp(0.0, 100.0) * 10.0).round() as u32,
+            (self.eyelid_lateral_height.clamp(0.0, 100.0) * 10.0).round() as u32,
+            (self.eyelid_medial_length.clamp(0.0, 100.0) * 10.0).round() as u32,
+            (self.eyelid_lateral_length.clamp(0.0, 100.0) * 10.0).round() as u32,
         ]
     }
 }
@@ -140,6 +167,9 @@ impl Session {
                 if spec.id == StageId::FaceDeoil && pm_ai::qyg_v21::is_installed(dir) {
                     continue;
                 }
+                if spec.id == StageId::EyelidEnhance && pm_ai::eyelid_v2::is_installed(dir) {
+                    continue;
+                }
                 if (spec.id == StageId::DoubleChin || spec.id == StageId::DoubleChinShadow)
                     && pm_ai::sxb_v2::is_installed(dir)
                 {
@@ -154,6 +184,10 @@ impl Session {
                     continue;
                 }
                 if !checked.insert(spec.preset.key()) {
+                    continue;
+                }
+                if spec.id == StageId::ClothesWrinkle {
+                    catalog.clothes_pair_paths(dir)?;
                     continue;
                 }
                 if spec.id == StageId::HairSmooth {
@@ -204,9 +238,8 @@ impl Session {
         }
         for (id, value) in [
             (StageId::FaceBlemish, &mut params.retouch_blemish),
-            (StageId::FaceBlemishLegacy, &mut params.retouch_blemish_legacy),
             (StageId::FaceTexturedSmooth, &mut params.retouch_textured_smooth),
-            (StageId::FaceNeutralGray, &mut params.retouch_neutral_gray),
+            (StageId::FaceNeutralGrayFlat, &mut params.retouch_neutral_gray),
             (StageId::FaceSkinUnify, &mut params.retouch_face_skin_unify),
             (StageId::FaceDeoil, &mut params.deoil),
             (StageId::EyeDarkCircles, &mut params.dark_circle),
@@ -222,32 +255,86 @@ impl Session {
         }
         params.retouch_aegyosal_keep = 0.0;
     }
+
+    pub(crate) fn retouch_degrees(&self, params: &AdjustParams) -> [f32; COUNT] {
+        released_degrees_with_analysis(
+            params,
+            self.config.retouch_models_dir.as_deref(),
+            self.doc.analysis.as_deref(),
+        )
+    }
+
+    pub(crate) fn retouch_enabled(&self, params: &AdjustParams) -> bool {
+        enabled_with_analysis(
+            params,
+            self.config.retouch_models_dir.as_deref(),
+            self.doc.analysis.as_deref(),
+        )
+    }
+
+    pub(crate) fn retouch_native_params(&self, params: &AdjustParams) -> AdjustParams {
+        native_params_with_analysis(
+            params,
+            self.config.retouch_models_dir.as_deref(),
+            self.doc.analysis.as_deref(),
+        )
+    }
 }
 
-/// Unbound parameter conversion for recipe validation and legacy inventory mapping.
+/// True when the portrait analysis has a detected face reference bound to a person slot
+/// (or when analysis has not yet executed). Reference-conditioned `BodySkinUnify` requires
+/// a face crop; faceless photos fall back cleanly to the native GPU `body_skin_uniform` pass.
+pub(crate) fn analysis_has_face_reference(
+    analysis: Option<&pm_ai::analyzer::PhotoAnalysis>,
+) -> bool {
+    let Some(a) = analysis else {
+        return true;
+    };
+    !a.context.faces.is_empty() && a.slot_faces().iter().any(|&fid| fid >= 0)
+}
+
+pub(crate) fn released_degrees_with_analysis(
+    p: &AdjustParams,
+    dir: Option<&Path>,
+    analysis: Option<&pm_ai::analyzer::PhotoAnalysis>,
+) -> [f32; COUNT] {
+    let mut out = released_degrees(p, dir);
+    if out[StageId::BodySkinUnify.index()] > 0.0 && !analysis_has_face_reference(analysis) {
+        out[StageId::BodySkinUnify.index()] = 0.0;
+    }
+    out
+}
+
+pub(crate) fn enabled_with_analysis(
+    p: &AdjustParams,
+    dir: Option<&Path>,
+    analysis: Option<&pm_ai::analyzer::PhotoAnalysis>,
+) -> bool {
+    p.retouch_foot_veins != 0.0
+        || released_degrees_with_analysis(p, dir, analysis)
+            .iter()
+            .any(|&d| d != 0.0)
+}
+
+pub(crate) fn native_params_with_analysis(
+    p: &AdjustParams,
+    dir: Option<&Path>,
+    analysis: Option<&pm_ai::analyzer::PhotoAnalysis>,
+) -> AdjustParams {
+    let strengths = released_degrees_with_analysis(p, dir, analysis);
+    strip_native_retouch_stages(*p, &strengths)
+}
+
+/// Unbound parameter conversion for recipe validation and inventory mapping.
 /// This helper never authorizes a producer. Requests use `released_degrees` instead.
 pub(super) fn degrees_with_dir(p: &AdjustParams, dir: Option<&Path>) -> [f32; COUNT] {
     let installed = |preset: RetouchPreset| {
         dir.is_some_and(|d| d.join("retouch").join(format!("{}.onnx", preset.key())).is_file())
     };
-    let mut degrees = map_degrees(p, dir, installed);
-    // Offline inventory expresses the total on the available stage when only
-    // one producer is known. Rendering and preflight never use this projection.
-    if p.retouch_blemish > 0.0 || p.retouch_blemish_legacy > 0.0 {
-        let total = screen_combine(p.retouch_blemish_legacy, p.retouch_blemish);
-        if !installed(RetouchPreset::FaceBlemish) {
-            degrees[StageId::FaceBlemishLegacy.index()] = total;
-            degrees[StageId::FaceBlemish.index()] = 0.0;
-        } else if !installed(RetouchPreset::FaceBlemishLegacy) {
-            degrees[StageId::FaceBlemishLegacy.index()] = 0.0;
-            degrees[StageId::FaceBlemish.index()] = total;
-        }
-    }
-    degrees
+    map_degrees(p, dir, installed)
 }
 
-/// The two trained blemish producers are independent. Preflight verifies each
-/// requested model; neither its strength nor its masks transfer to the other.
+/// Preflight verifies each requested model against the catalog and models directory.
 pub(crate) fn released_degrees(p: &AdjustParams, dir: Option<&Path>) -> [f32; COUNT] {
     let mut catalog = None;
     map_degrees(p, dir, |preset| {
@@ -271,6 +358,9 @@ fn map_degrees(
     dir: Option<&Path>,
     mut selected: impl FnMut(RetouchPreset) -> bool,
 ) -> [f32; COUNT] {
+    let [[tc, td], [bc, bd]] = p.clothes_bands();
+    // The joint two-stage clothing pyramid applies all coarse/detail & top/bottom weights once.
+    let clothes = if tc.max(bc) > 0.0 || td.max(bd) > 0.0 { 100.0 } else { 0.0 };
     let qyd = if p.retouch_eye_bag / 100.0 > 0.001 { p.retouch_eye_bag } else { 0.0 };
     let sxb_v2 = features::SxbV2::enabled(dir);
     let (sxb, sxb_shadow) = if sxb_v2 {
@@ -298,29 +388,39 @@ fn map_degrees(
     } else {
         0.0
     };
-    let skin_db_flat = if p.skin_smooth > 0.0
-        && features::SkinDbStage::enabled(dir, pm_ai::skin_db::Role::Flat768)
-    {
-        p.skin_smooth.clamp(0.0, 100.0)
+    let flat_installed = features::SkinDbStage::enabled(dir, pm_ai::skin_db::Role::Flat768);
+    let skin_db_flat = if flat_installed {
+        screen_combine(p.retouch_neutral_gray, p.skin_smooth)
+    } else if dir.is_none() {
+        p.retouch_neutral_gray.clamp(0.0, 100.0)
     } else {
         0.0
     };
-    let skin_db_stereo = if p.neutral_gray_stereoscopic > 0.0
-        && features::SkinDbStage::enabled(dir, pm_ai::skin_db::Role::Stereo768)
-    {
-        p.neutral_gray_stereoscopic.clamp(0.0, 100.0)
+    let stereo_installed = features::SkinDbStage::enabled(dir, pm_ai::skin_db::Role::Stereo768);
+    let (skin_db_stereo, feature_lighting, contour_lighting) = if stereo_installed {
+        let wg = screen_combine(p.neutral_gray_stereoscopic, p.retouch_feature_lighting);
+        let lk = screen_combine(p.neutral_gray_stereoscopic, p.retouch_contour_lighting);
+        (wg.max(lk), 0.0, 0.0)
     } else {
-        0.0
+        (0.0, p.retouch_feature_lighting, p.retouch_contour_lighting)
     };
     let eye_whiten = if p.eye_red != 0.0 && selected(RetouchPreset::EyeWhiten) {
         p.eye_red
     } else {
         0.0
     };
+    let hair_remove_master = p.retouch_hair_remove.clamp(0.0, 100.0);
+    let hair_flyaway = screen_combine(
+        (hair_remove_master * p.retouch_hair_remove_bg.clamp(0.0, 100.0) / 100.0).clamp(0.0, 100.0),
+        p.retouch_hair_flyaway,
+    );
+    let hair_strand = screen_combine(
+        (hair_remove_master * p.retouch_hair_remove_person.clamp(0.0, 100.0) / 100.0)
+            .clamp(0.0, 100.0),
+        p.retouch_hair_strand,
+    );
     [
-        p.retouch_blemish_legacy,
         if p.retouch_textured_smooth / 100.0 > 0.01 { p.retouch_textured_smooth } else { 0.0 },
-        p.retouch_neutral_gray,
         p.retouch_nasolabial_folds
             .max(p.retouch_nasolabial_folds_left)
             .max(p.retouch_nasolabial_folds_right)
@@ -344,30 +444,19 @@ fn map_degrees(
         p.retouch_neck_wrinkles,
         sxb,
         p.retouch_armpit_fold,
-        p.retouch_feature_lighting,
-        p.retouch_contour_lighting,
+        feature_lighting,
+        contour_lighting,
         p.retouch_teeth_blemish,
-        if p.retouch_teeth_edge > 0.5 {
-            p.retouch_teeth_edge.clamp(0.0, 100.0)
-        } else {
-            0.0
-        },
-        p.retouch_hair_flyaway,
+        p.retouch_teeth_edge.clamp(0.0, 100.0),
+        hair_flyaway,
         p.retouch_hair_smooth,
         p.retouch_hair_gloss,
         p.retouch_hair_gray,
         p.retouch_hair_part,
-        p.retouch_hair_strand,
+        hair_strand,
         p.retouch_hair_color_unify.max(0.0).clamp(0.0, 100.0),
         (-p.retouch_hair_color_unify).max(0.0).clamp(0.0, 100.0),
-        p.retouch_clothes_detail
-            .max(p.retouch_clothes_top_detail)
-            .max(p.retouch_clothes_bottom_detail)
-            .clamp(0.0, 100.0),
-        p.retouch_clothes_coarse
-            .max(p.retouch_clothes_top_coarse)
-            .max(p.retouch_clothes_bottom_coarse)
-            .clamp(0.0, 100.0),
+        clothes,
         qyg,
         p.retouch_hand_veins,
         p.retouch_hand_neutral,
@@ -420,6 +509,9 @@ pub(crate) fn l1_params(p: &AdjustParams) -> AdjustParams {
         lens_vignette_amount: p.lens_vignette_amount,
         lens_auto_crop: p.lens_auto_crop,
         active_face: p.active_face,
+        role_beauty_enabled: p.role_beauty_enabled,
+        active_role_filter: p.active_role_filter,
+        face_role_overrides: p.face_role_overrides,
         face_slim: p.face_slim,
         face_slim_left: p.face_slim_left,
         face_slim_right: p.face_slim_right,
@@ -594,6 +686,8 @@ pub(crate) fn strip_native_retouch_stages(
     );
     if strengths[StageId::FaceNeutralGrayFlat.index()] > 0.0 {
         out.skin_smooth = 0.0;
+    } else if p.retouch_neutral_gray > 0.0 {
+        out.skin_smooth = screen_combine(p.skin_smooth, p.retouch_neutral_gray);
     }
     if strengths[StageId::FaceNeutralGrayStereo.index()] > 0.0 {
         out.neutral_gray_stereoscopic = 0.0;
@@ -611,10 +705,8 @@ pub(crate) fn without_retouch_model_params(
     p.retouch_textured_smooth = 0.0;
     p.retouch_neutral_gray = 0.0;
     p.retouch_blemish = 0.0;
-    p.retouch_blemish_legacy = 0.0;
     p.retouch_acne = 100.0;
     p.retouch_spot = 100.0;
-    p.retouch_blemish_texture = 0.0;
     p.retouch_nasolabial_folds = 0.0;
     p.retouch_nasolabial_folds_left = 0.0;
     p.retouch_nasolabial_folds_right = 0.0;
@@ -645,6 +737,9 @@ pub(crate) fn without_retouch_model_params(
     p.retouch_contour_lighting = 0.0;
     p.retouch_teeth_blemish = 0.0;
     p.retouch_teeth_edge = 0.0;
+    p.retouch_hair_remove = 0.0;
+    p.retouch_hair_remove_bg = 100.0;
+    p.retouch_hair_remove_person = 100.0;
     p.retouch_hair_flyaway = 0.0;
     p.retouch_hair_smooth = 0.0;
     p.retouch_hair_gloss = 0.0;
@@ -658,6 +753,7 @@ pub(crate) fn without_retouch_model_params(
     p.retouch_clothes_top_detail = 0.0;
     p.retouch_clothes_bottom_coarse = 0.0;
     p.retouch_clothes_bottom_detail = 0.0;
+    p.retouch_clothes_v2 = None;
     p.retouch_hand_veins = 0.0;
     p.retouch_hand_neutral = 0.0;
     p.retouch_nasal_wrinkles = 0.0;
@@ -671,6 +767,13 @@ pub(crate) fn without_retouch_model_params(
     p.retouch_stretch_marks = 0.0;
     p.retouch_teeth_repair = 0.0;
     p.retouch_eyelid = 0.0;
+    p.retouch_eyelid_style = 0.0;
+    p.retouch_eyelid_width = 50.0;
+    p.retouch_eyelid_length = 50.0;
+    p.retouch_eyelid_medial_height = 50.0;
+    p.retouch_eyelid_lateral_height = 50.0;
+    p.retouch_eyelid_medial_length = 50.0;
+    p.retouch_eyelid_lateral_length = 50.0;
     p.retouch_makeup_removal = 0.0;
     p.retouch_clavicle = 0.0;
     p.retouch_plump = 0.0;
@@ -888,7 +991,10 @@ pub(crate) fn l1_params_for_zones(p: &AdjustParams, zones: WarpZoneMask) -> Adju
 /// Exact bitmask of which anatomical warp zones changed between `a` and `b`.
 pub(crate) fn warp_delta_mask(a: &AdjustParams, b: &AdjustParams) -> WarpZoneMask {
     let mut delta = WarpZoneMask::NONE;
-    if (a.active_face - b.active_face).abs() > 1e-4 {
+    if (a.active_face - b.active_face).abs() > 1e-4
+        || crate::retouch::role_routing::role_policy_key(a)
+            != crate::retouch::role_routing::role_policy_key(b)
+    {
         return WarpZoneMask::ALL;
     }
     for (zone, eq) in [
@@ -1128,6 +1234,8 @@ pub(super) fn strip_liquify_params(p: &AdjustParams) -> AdjustParams {
 
 pub(super) fn same_non_liquify_frame_transform(a: &AdjustParams, b: &AdjustParams) -> bool {
     a.active_face.to_bits() == b.active_face.to_bits()
+        && crate::retouch::role_routing::role_policy_key(a)
+            == crate::retouch::role_routing::role_policy_key(b)
         && a.crop == b.crop
         && a.rotate.to_bits() == b.rotate.to_bits()
         && a.zoom.to_bits() == b.zoom.to_bits()
@@ -1263,7 +1371,7 @@ mod body_hlf_native_tests {
             }
         }
         // An inactive registered producer is also outside this material scope.
-        let model = pm_ai::model_paths::resolve_retouch_paths(dir, RetouchPreset::FaceBlemishLegacy.key()).model;
+        let model = pm_ai::model_paths::resolve_retouch_paths(dir, RetouchPreset::FaceBlemish.key()).model;
         fs::create_dir_all(model.parent().unwrap())?;
         fs::write(model, b"registered producer")?;
         assert_eq!(session.render_material_identity(&p, Some(dir))?, identity);

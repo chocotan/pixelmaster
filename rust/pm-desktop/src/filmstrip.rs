@@ -1,5 +1,6 @@
 mod batch;
 mod controls;
+mod culling;
 mod gallery;
 mod index;
 mod selection;
@@ -51,6 +52,7 @@ pub struct Filmstrip {
     pub selected: Vec<usize>,
     pub collapsed: bool,
     view: View,
+    culling: culling::CullingState,
     thumbs: tiles::Thumbnails,
     photo_count: usize,
     removing: Option<usize>,
@@ -60,15 +62,16 @@ pub struct Filmstrip {
 }
 
 impl Filmstrip {
-    fn prepare(&mut self, ui: &Ui, doc: &Document, active: usize) -> Palette {
+    fn prepare(&mut self, ui: &Ui, doc: &mut Document, active: usize) -> (Palette, Option<Action>) {
         self.thumbs.poll(ui.ctx());
+        let cull_action = self.culling.poll(ui.ctx(), doc);
         let len = doc.project.photos.len();
         if self.photo_count != len {
             self.invalidate_view(|_, _| true);
         }
         self.sync_selection(active, len);
         self.photo_count = len;
-        Palette::get(ui.ctx())
+        (Palette::get(ui.ctx()), cull_action)
     }
 
     pub fn show(
@@ -79,7 +82,7 @@ impl Filmstrip {
         size: Option<RenderExtent>,
         exported: &HashSet<PathBuf>,
     ) -> Option<Action> {
-        let p = self.prepare(ui, doc, active);
+        let (p, poll_action) = self.prepare(ui, doc, active);
         let area = ui.available_rect_before_wrap();
         ui.advance_cursor_after_rect(area);
         let mut bar = ui.new_child(UiBuilder::new().id_salt("filmstrip").max_rect(area));
@@ -91,12 +94,14 @@ impl Filmstrip {
                 .rect_filled(at(area, 0., y, w, 1.), 0, p.line_subtle);
         }
         let toolbar = at(area, 0., 0., w, TOOLBAR_HEIGHT.min(area.height()));
-        let mut action = self.toolbar(&mut bar, toolbar, p, doc, active, size);
+        let mut action = self
+            .toolbar(&mut bar, toolbar, p, doc, active, size)
+            .or(poll_action);
         if self.collapsed || area.height() <= TOOLBAR_HEIGHT {
             return self.batch_remove_modal(ui.ctx(), doc).or(action);
         }
 
-        self.view.refresh(doc);
+        self.view.refresh(doc, &self.culling);
         let viewport = at(area, 0., TOOLBAR_HEIGHT, w, area.height() - TOOLBAR_HEIGHT);
         let n = self.view.visible.len();
         if n == 0 {

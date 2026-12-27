@@ -106,7 +106,15 @@ impl Context {
         let mut proxy_face = if need_face_skin { vec![0.0f32; pw * ph] } else { Vec::new() };
         let mut protection = vec![0u8; pw * ph];
         for slot in 0..self.slot_count() {
-            if active_face >= 0.0 && self.slot_faces[slot] != active_face as i32 {
+            let face_id = self.slot_faces[slot];
+            if active_face >= 0.0 && face_id != active_face as i32 {
+                continue;
+            }
+            if !self.face_selected(face_id) {
+                continue;
+            }
+            let role_scale = self.slot_stage_scale(slot, crate::retouch::registry::StageId::FaceNeutralGrayFlat);
+            if role_scale <= 1e-4 {
                 continue;
             }
             let [l, t, r, b] = self.slots[slot].rect;
@@ -116,12 +124,12 @@ impl Context {
                     let fs = pixel[LocalToneSemantic::FaceSkin as usize]
                         .max(pixel[LocalToneSemantic::NeckSkin as usize]);
                     if need_face_skin {
-                        proxy_face[i] = proxy_face[i].max(fs as f32);
+                        proxy_face[i] = proxy_face[i].max(fs as f32 * role_scale);
                     }
                     if need_all_skin {
                         let all = fs.max(pixel[LocalToneSemantic::AllSkin as usize])
                             .max(pixel[LocalToneSemantic::BodySkin as usize]);
-                        proxy_all[i] = proxy_all[i].max(all as f32);
+                        proxy_all[i] = proxy_all[i].max(all as f32 * role_scale);
                     }
                     for semantic in FACIAL_FEATURE_PROTECTION {
                         protection[i] = protection[i].max(pixel[semantic as usize]);

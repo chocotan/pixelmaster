@@ -261,9 +261,7 @@ fn build_analysis_from_cache(irec: &CacheImage, masks_raw_dir: &Path) -> Result<
         retouch_patches: Vec::new(),
         slot_faces: [-1; 4],
         person_previews: [None, None, None, None],
-        face_flows: Vec::new(),
         face_smooth_flows: Vec::new(),
-        body_slim_flows: Vec::new(),
         body_shaping_materials: Vec::new(),
     };
     analysis.assign_face_slots()?;

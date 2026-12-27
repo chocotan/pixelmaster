@@ -95,7 +95,7 @@ pub(super) struct View {
     pub(super) filter: Filter,
     pub(super) sort: Sort,
     pub(super) visible: Vec<usize>,
-    cached: Option<(Filter, Sort)>,
+    cached: Option<(Filter, Sort, u64)>,
     positions: Vec<usize>,
     pub(super) hidden_selected: Option<usize>,
     pub(super) first_selected: [usize; 3],
@@ -109,32 +109,59 @@ impl View {
             .filter(|&pos| pos != usize::MAX)
     }
 
-    pub(super) fn refresh(&mut self, doc: &Document) {
-        let key = (self.filter, self.sort);
+    pub(super) fn refresh(&mut self, doc: &Document, culling: &super::culling::CullingState) {
+        let key = (self.filter, self.sort, culling.revision);
         if self.cached == Some(key) && self.positions.len() == doc.project.photos.len() {
             return;
         }
         let photos = &doc.project.photos;
         self.visible.clear();
-        self.visible
-            .extend((0..photos.len()).filter(|&i| match self.filter {
+        self.visible.extend((0..photos.len()).filter(|&i| {
+            let base_ok = match self.filter {
                 Filter::All => true,
                 Filter::Starred => doc.rating(i) > 0,
                 Filter::Flag(flag) => Flag::get(doc, i) == flag,
-            }));
-        match self.sort {
-            Sort::Name => self.visible.sort_by_cached_key(|&i| {
-                photos[i]
-                    .path
-                    .file_name()
-                    .unwrap_or_default()
-                    .to_string_lossy()
-                    .to_lowercase()
-            }),
-            Sort::Rating => self
-                .visible
-                .sort_by_cached_key(|&i| std::cmp::Reverse(doc.rating(i))),
-            Sort::Order => (),
+            };
+            base_ok && culling.matches_photo(&photos[i].path)
+        }));
+        if culling.group_bursts {
+            match self.sort {
+                Sort::Name => self.visible.sort_by_cached_key(|&i| {
+                    (
+                        culling.burst_sort_key(&photos[i].path),
+                        photos[i]
+                            .path
+                            .file_name()
+                            .unwrap_or_default()
+                            .to_string_lossy()
+                            .to_lowercase(),
+                    )
+                }),
+                Sort::Rating => self.visible.sort_by_cached_key(|&i| {
+                    (
+                        culling.burst_sort_key(&photos[i].path),
+                        std::cmp::Reverse(doc.rating(i)),
+                    )
+                }),
+                Sort::Order => self
+                    .visible
+                    .sort_by_cached_key(|&i| (culling.burst_sort_key(&photos[i].path), i)),
+            }
+        } else {
+            match self.sort {
+                Sort::Name => self.visible.sort_by_cached_key(|&i| {
+                    photos[i]
+                        .path
+                        .file_name()
+                        .unwrap_or_default()
+                        .to_string_lossy()
+                        .to_lowercase()
+                }),
+                Sort::Rating => self
+                    .visible
+                    .sort_by_cached_key(|&i| std::cmp::Reverse(doc.rating(i))),
+                Sort::Order => (),
+            }
         }
         self.positions.clear();
         self.positions.resize(photos.len(), usize::MAX);
@@ -149,11 +176,15 @@ impl View {
 impl Filmstrip {
     pub fn is_filtered(&self) -> bool {
         self.view.filter != Filter::All
+            || self.culling.filter != super::culling::AiCullingFilter::All
     }
 
     pub fn reset_filter(&mut self) {
-        if self.view.filter != Filter::All {
+        if self.view.filter != Filter::All
+            || self.culling.filter != super::culling::AiCullingFilter::All
+        {
             self.view.filter = Filter::All;
+            self.culling.set_filter(super::culling::AiCullingFilter::All);
             self.view.cached = None;
             self.reveal = true;
         }
@@ -164,7 +195,7 @@ impl Filmstrip {
         if self
             .view
             .cached
-            .is_some_and(|(filter, sort)| affected(filter, sort))
+            .is_some_and(|(filter, sort, _)| affected(filter, sort))
         {
             self.view.cached = None;
         }

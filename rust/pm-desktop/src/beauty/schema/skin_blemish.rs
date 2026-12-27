@@ -17,8 +17,6 @@ pub(super) const BLEMISH_SECTION: Section = Section {
     default_open: true,
     extra_reset: &[
         control!(blemish, "祛瑕疵", []),
-        control!(retouch_blemish_legacy, "祛斑祛痘（旧）", ["face_blemish_legacy"]),
-        control!(retouch_blemish_texture, "祛斑祛痘质感保留（旧）", [], modifier_only: true),
         control!(
             retouch_body_blemish_deep,
             "深度身体祛瑕疵",
@@ -115,28 +113,38 @@ pub(super) const SKIN_SECTION: Section = Section {
     title: "皮肤调整",
     default_open: true,
     extra_reset: &[
+        control!(retouch_neutral_gray, "中性灰磨皮（旧）", []),
         control!(keep_texture, "质感保留（旧）", [], default: 50., modifier_only: true),
         control!(face_skin_uniform, "肤色统一（旧）", []),
     ],
     groups: &[
         (
-            "磨皮质感",
+            super::NEUTRAL_GRAY_GROUP,
             &[
-                control!(retouch_neutral_gray, "中性灰磨皮（脸部）", ["face_neutral_gray"]),
+                control!(skin_smooth, "中性灰平整（脸部）", []),
+                control!(neutral_gray_stereoscopic, "中性灰立体（脸部）", [], children: &[
+                    control!(retouch_feature_lighting, "五官", []),
+                    control!(retouch_contour_lighting, "轮廓", []),
+                ]),
                 control!(
                     retouch_body_neutral_gray,
                     "中性灰磨皮（身体）",
                     ["body_neutral_gray"]
                 ),
+            ],
+        ),
+        (
+            "磨皮质感",
+            &[
                 control!(retouch_textured_smooth, "质感磨皮", ["face_textured_smooth"]),
                 control!(face_hl_smooth, "高低频磨皮（脸部）", [], children: &[
                     control!(
                         face_hl_high,
                         "高频",
                         [],
-                        default: 55.,
+                        default: 50.,
                         modifier_only: true,
-                        hint: Some("50 为中性点（高频毛孔不增不减）；低于 50 柔化毛孔，高于 50 增强质感。默认 55")
+                        hint: Some("50 为中性点（高频毛孔不增不减）；低于 50 柔化毛孔，高于 50 增强质感。默认 50")
                     ),
                     control!(face_hl_low, "低频", [], default: 50., modifier_only: true),
                 ]),
@@ -145,25 +153,15 @@ pub(super) const SKIN_SECTION: Section = Section {
                         body_hl_high,
                         "高频",
                         [],
-                        default: 55.,
+                        default: 50.,
                         modifier_only: true,
-                        hint: Some("50 为中性点（高频纹理不增不减）；低于 50 进一步抹平，高于 50 增强纹理。默认 55")
+                        hint: Some("50 为中性点（高频纹理不增不减）；低于 50 进一步抹平，高于 50 增强纹理。默认 50")
                     ),
                     control!(body_hl_low, "低频", [], default: 50., modifier_only: true),
                 ]),
                 control!(face_moisturize, "水润磨皮（脸部）", []),
                 control!(body_moisturize, "水润磨皮（身体）", []),
                 control!(retouch_clavicle, "锁骨增强", ["clavicle_enhance"]),
-            ],
-        ),
-        (
-            super::NEUTRAL_GRAY_ALGORITHMS,
-            &[
-                control!(skin_smooth, "中性灰平整", []),
-                control!(neutral_gray_stereoscopic, "中性灰立体", [], children: &[
-                    control!(retouch_feature_lighting, "五官", ["face_feature_lighting"]),
-                    control!(retouch_contour_lighting, "轮廓", ["face_contour_lighting"]),
-                ]),
             ],
         ),
         (

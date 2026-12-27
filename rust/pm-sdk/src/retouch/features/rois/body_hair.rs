@@ -1,4 +1,4 @@
-use pm_ai::body_parser::{LocalToneSemantic as Sem, LOCAL_TONE_PERSON_SLOTS};
+use pm_ai::body_parser::{FineSemantic, LocalToneSemantic as Sem, LOCAL_TONE_PERSON_SLOTS};
 
 use crate::retouch::features::{Context, MaskMode, Roi};
 
@@ -25,7 +25,7 @@ impl Context {
         let [l, t, r, b] = self.slots.get(slot)?.rect;
         if l == r || t == b { return None; }
         let face_id = self.slot_faces[slot];
-        (!self.active_face.is_some_and(|id| id != face_id)).then_some(face_id)
+        self.face_selected(face_id).then_some(face_id)
     }
 
     fn collect_body_slot_rois(
@@ -112,6 +112,230 @@ impl Context {
         })
     }
 
+    fn person_and_body_bounds_src(&self, slot: usize, face_id: i32) -> Option<([f64; 4], [f64; 4])> {
+        let a = &self.analysis;
+        let (pw, ph) = (a.proxy_width as f64, a.proxy_height as f64);
+        let (sw, sh) = (a.source_width as f64, a.source_height as f64);
+        if pw <= 0.0 || ph <= 0.0 || sw <= 0.0 || sh <= 0.0 {
+            return None;
+        }
+        let [bl, bt, br, bb] = self.raw_bounds[slot][2];
+        if br <= bl || bb <= bt {
+            return None;
+        }
+        let (sx, sy) = (sw / pw, sh / ph);
+        let body_src = [bl as f64 * sx, bt as f64 * sy, br as f64 * sx, bb as f64 * sy];
+        let mut person = body_src;
+        for &[l, t, r, b] in &self.raw_bounds[slot] {
+            if r > l && b > t {
+                person[0] = person[0].min(l as f64 * sx);
+                person[1] = person[1].min(t as f64 * sy);
+                person[2] = person[2].max(r as f64 * sx);
+                person[3] = person[3].max(b as f64 * sy);
+            }
+        }
+        if let Some(pose) = self.pose_for_slot(slot, face_id) {
+            let [x0, y0, x1, y1] = pose.bbox;
+            if x1 > x0 && y1 > y0 && pose.bbox.iter().all(|v| v.is_finite()) {
+                person[0] = person[0].min((x0 as f64).clamp(0.0, sw));
+                person[1] = person[1].min((y0 as f64).clamp(0.0, sh));
+                person[2] = person[2].max((x1 as f64).clamp(0.0, sw));
+                person[3] = person[3].max((y1 as f64).clamp(0.0, sh));
+            }
+        }
+        Some((person, body_src))
+    }
+
+    fn has_clean_body_skin_in_src(&self, slot: usize, src_rect: [f64; 4]) -> bool {
+        let a = &self.analysis;
+        let (pw, ph) = (a.proxy_width as usize, a.proxy_height as usize);
+        if pw == 0 || ph == 0 || a.source_width == 0 || a.source_height == 0 {
+            return false;
+        }
+        let sx = a.source_width as f64 / pw as f64;
+        let sy = a.source_height as f64 / ph as f64;
+        let x0 = ((src_rect[0] / sx).floor() as isize).clamp(0, pw as isize) as usize;
+        let y0 = ((src_rect[1] / sy).floor() as isize).clamp(0, ph as isize) as usize;
+        let x1 = ((src_rect[2] / sx).ceil() as isize).clamp(0, pw as isize) as usize;
+        let y1 = ((src_rect[3] / sy).ceil() as isize).clamp(0, ph as isize) as usize;
+        if x1 <= x0 || y1 <= y0 {
+            return false;
+        }
+        let (body_ch, neck_ch, face_ch, hair_ch, clothes_ch) = (
+            Sem::BodySkin as usize,
+            Sem::NeckSkin as usize,
+            Sem::AllFace as usize,
+            Sem::Hair as usize,
+            Sem::Clothes as usize,
+        );
+        let fine_mask = a.fine_masks[slot].as_deref();
+        let [l, t, r, b] = self.slots[slot].rect;
+        let mut count = 0usize;
+        for y in y0.max(t)..y1.min(b) {
+            for x in x0.max(l)..x1.min(r) {
+                let px = self.slot_pixel(y * pw + x, slot);
+                if px[body_ch] <= 12 {
+                    continue;
+                }
+                let body = px[body_ch] as f32 / 255.0;
+                let pure_body = if let Some(fine) = fine_mask {
+                    let torso = fine.sample(x as u32, y as u32, FineSemantic::Torso) as f32 / 255.0;
+                    let neck = px[neck_ch] as f32 / 255.0;
+                    torso.max((body - neck).max(0.0)).min(body)
+                } else {
+                    body
+                };
+                if pure_body < 0.05 {
+                    continue;
+                }
+                let clean = pure_body
+                    * (1.0 - px[face_ch] as f32 / 255.0)
+                    * (1.0 - px[hair_ch] as f32 / 255.0)
+                    * (1.0 - px[clothes_ch] as f32 / 255.0);
+                if clean >= 0.05 {
+                    count += 1;
+                    if count >= 8 {
+                        return true;
+                    }
+                }
+            }
+        }
+        false
+    }
+
+    /// Per-person macro square ROIs (1 square for half-body/portrait, up to 2 upper/lower squares
+    /// for tall full-body portraits) aligned 1:1 with the 768² `body_neutral_gray` training crop.
+    pub(super) fn body_macro_rois(&self) -> &[Roi] {
+        self.body_macro_rois.get_or_init(|| {
+            let a = &self.analysis;
+            let (src_w, src_h) = (a.source_width as f64, a.source_height as f64);
+            let mut rois = Vec::new();
+            if src_w <= 0.0 || src_h <= 0.0 {
+                return rois;
+            }
+            let min_edge = src_w.min(src_h);
+            let make_box = |cx: f64, cy: f64, side: f64| -> [f64; 4] {
+                if side <= min_edge {
+                    super::projection::clamp_square_to_source(cx, cy, side, src_w, src_h)
+                } else {
+                    let half = side * 0.5;
+                    [
+                        (cx - half).max(0.0),
+                        (cy - half).max(0.0),
+                        (cx + half).min(src_w),
+                        (cy + half).min(src_h),
+                    ]
+                }
+            };
+            let warp_exp = if self.warp_active { 1.08 } else { 1.0 };
+            for slot in 0..LOCAL_TONE_PERSON_SLOTS {
+                let Some(face_id) = self.active_slot_face(slot) else {
+                    continue;
+                };
+                let Some((pbox, body_src)) = self.person_and_body_bounds_src(slot, face_id) else {
+                    continue;
+                };
+                let [px0, py0, px1, py1] = pbox;
+                let (bw, bh) = ((px1 - px0).max(1.0), (py1 - py0).max(1.0));
+                let mut cands: Vec<[f64; 4]> = Vec::with_capacity(2);
+                if bh > 1.35 * bw {
+                    let side = (bw * 1.25).max(bh * 0.58) * warp_exp;
+                    let cx = 0.5 * (px0 + px1);
+                    let cy_up = (py0 + 0.34 * bh).min(body_src[1] + 0.5 * side);
+                    let cy_lo = (py0 + 0.68 * bh).max(body_src[3] - 0.5 * side);
+                    cands.push(make_box(cx, cy_up, side));
+                    cands.push(make_box(cx, cy_lo, side));
+                } else if bw > 1.35 * bh {
+                    let side = (bh * 1.25).max(bw * 0.58) * warp_exp;
+                    let cy = 0.5 * (py0 + py1);
+                    let cx_l = (px0 + 0.34 * bw).min(body_src[0] + 0.5 * side);
+                    let cx_r = (px0 + 0.68 * bw).max(body_src[2] - 0.5 * side);
+                    cands.push(make_box(cx_l, cy, side));
+                    cands.push(make_box(cx_r, cy, side));
+                } else {
+                    let cx = 0.5 * (px0 + px1);
+                    let cy = 0.5 * (py0 + py1);
+                    let side = bw.max(bh) * 1.15 * warp_exp;
+                    cands.push(make_box(cx, cy, side));
+                }
+                let mut slot_rects: Vec<[u32; 4]> = Vec::with_capacity(cands.len());
+                for cand in cands {
+                    if !self.has_clean_body_skin_in_src(slot, cand) {
+                        continue;
+                    }
+                    if let Some(rect) = self.project_rect(cand) {
+                        if !slot_rects.contains(&rect) {
+                            slot_rects.push(rect);
+                            rois.push(Roi {
+                                rect,
+                                slot,
+                                semantic: Sem::BodySkin as usize,
+                                iris: false,
+                                mode: MaskMode::BodySkinClean,
+                            });
+                        }
+                    }
+                }
+            }
+            rois
+        })
+    }
+
+    /// Per-person whole-body ROI aligned 1:1 with the 4-input `body_skin_unify` model,
+    /// skipping slots with no clean exposed body skin (e.g., closed-collar turtleneck garments).
+    pub(super) fn body_unify_rois(&self) -> &[Roi] {
+        self.body_unify_rois.get_or_init(|| {
+            let exp = if self.warp_active { 1.2 } else { 1.125 };
+            let mut rois = Vec::new();
+            for slot in 0..LOCAL_TONE_PERSON_SLOTS {
+                let Some(face_id) = self.active_slot_face(slot) else {
+                    continue;
+                };
+                let Some((pbox, body_src)) = self.person_and_body_bounds_src(slot, face_id) else {
+                    continue;
+                };
+                if !self.has_clean_body_skin_in_src(slot, body_src) {
+                    continue;
+                }
+                let rect = self
+                    .project(pbox, exp)
+                    .or_else(|| self.bodies.iter().find(|r| r.slot == slot).map(|r| r.rect));
+                if let Some(rect) = rect {
+                    rois.push(Roi {
+                        rect,
+                        slot,
+                        semantic: Sem::BodySkin as usize,
+                        iris: false,
+                        mode: MaskMode::BodySkinClean,
+                    });
+                }
+            }
+            rois
+        })
+    }
+
+    /// Reference face ROI for `StageId::BodySkinUnify`, matching the `1.50x` face crop contract.
+    pub(in crate::retouch::features) fn body_skin_unify_ref_roi(&self, slot: usize) -> Option<Roi> {
+        let face_id = *self.slot_faces.get(slot)?;
+        let rect = usize::try_from(face_id)
+            .ok()
+            .and_then(|id| self.analysis.context.faces.get(id))
+            .and_then(|f| {
+                let [x0, y0, x1, y1] = f.bbox;
+                (x1 > x0 && y1 > y0 && f.bbox.iter().all(|v| v.is_finite()))
+                    .then(|| self.project([x0 as f64, y0 as f64, x1 as f64, y1 as f64], 1.50))
+                    .flatten()
+            })
+            .or_else(|| self.heads.iter().find(|r| r.slot == slot).map(|r| r.rect))?;
+        Some(Roi {
+            rect,
+            slot,
+            semantic: Sem::AllFace as usize,
+            iris: false,
+            mode: MaskMode::FaceRefClean,
+        })
+    }
+
     pub(super) fn hair_halo_rois(&self) -> &(Vec<Roi>, Vec<Roi>) {
         self.hair_halos.get_or_init(|| {
             let (mut strands, mut halos) = (Vec::new(), Vec::new());
@@ -180,19 +404,17 @@ impl Context {
             }
         }
 
-        let canvas_max = (self.canvas.0.max(self.canvas.1) as f64).max(1.0);
         let src_max = src_w.max(src_h).max(1.0);
-        // On downscaled previews, scale source tile cap proportionally (up to 2.2x) so each tile stays ~1:1 with
-        // the 512px model without wasting 15+ redundant preview tiles; full-res exports keep exact 1280px cap.
-        let preview_scale = (src_max / canvas_max).clamp(1.0, 2.2);
-        let max_tile_src = (1280.0 * preview_scale).min(src_max);
-        let base_min = (src_max * 0.5).clamp(64.0, 1120.0 * preview_scale);
+        // Source-locked deterministic tile geometry ensures preview and full-resolution export
+        // always share identical tile counts, coordinates, and effective model scale.
+        let max_tile_src = 1280.0_f64.min(src_max);
+        let base_min = (src_max * 0.5).clamp(64.0, 1120.0);
         let tile_edge = head_box_opt.map_or(base_min, |(_, hs)| hs.max(base_min))
             .min(max_tile_src).min(src_max).max(32.0);
         let stride = (tile_edge * 0.68).max(16.0);
         let pad = (tile_edge - stride) * 0.5;
         let safe_head = head_box_opt.and_then(|(hb_src, hs)| {
-            (hs <= 1400.0 * preview_scale).then(|| {
+            (hs <= 1400.0).then(|| {
                 let m = hs * 0.10;
                 [
                     if hb_src[0] <= 0.0 { 0.0 } else { hb_src[0] + m },

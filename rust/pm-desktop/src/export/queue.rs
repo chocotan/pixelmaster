@@ -12,6 +12,7 @@ use pm_sdk::{
     ModelCatalogSnapshot, PipelineCacheSlotKind, Session,
 };
 use std::{
+    collections::HashSet,
     fs, io,
     path::{Path, PathBuf},
     sync::{
@@ -21,8 +22,12 @@ use std::{
     thread,
 };
 
+// Clone a snapshot under the lock, never hold it while walking files on disk.
+pub(super) type ProjectOriginals = Arc<Mutex<Arc<HashSet<PathBuf>>>>;
+
 pub(super) struct Batch {
     pub photos: Vec<PhotoEntry>,
+    pub project_originals: ProjectOriginals,
     pub prefs: Preferences,
 }
 
@@ -334,6 +339,7 @@ impl Run {
                                     &item,
                                     inputs,
                                     &batch.prefs,
+                                    &batch.project_originals,
                                     revisions.as_ref(),
                                 )
                             })) {
@@ -422,13 +428,41 @@ impl Drop for StagingDir {
     }
 }
 
+fn format_export_error(err: anyhow::Error) -> anyhow::Error {
+    if let Some(low) = err
+        .chain()
+        .find_map(|cause| cause.downcast_ref::<pm_sdk::LowVramExhaustion>())
+    {
+        let free_mib = low
+            .physical_free_bytes
+            .map(|b| format!("{:.0} MiB", b as f64 / (1024.0 * 1024.0)))
+            .unwrap_or_else(|| "unknown".into());
+        let min_floor_mib = low.min_floor_bytes / (1024 * 1024);
+        let msg = if is_en() {
+            format!(
+                "Insufficient GPU VRAM on {} ({free_mib} free; minimum safety floor {min_floor_mib} MiB even after cache eviction and {}px tile backoff). Close other GPU workloads and retry.",
+                low.device_name, low.tile_edge
+            )
+        } else {
+            format!(
+                "显存不足（{} 剩余 {free_mib}，已自动清理缓存并缩小至 {}px 分块仍低于 {min_floor_mib} MiB 安全底线）；请关闭其他占用显存的程序后重试。",
+                low.device_name, low.tile_edge
+            )
+        };
+        return err.context(msg);
+    }
+    err
+}
+
 fn export_one(
     session: &mut Session,
     photo: &PhotoEntry,
     inputs: Result<Inputs>,
     prefs: &Preferences,
+    project_originals: &ProjectOriginals,
     revisions: Option<&Result<AnalysisRevisions>>,
 ) -> Result<PathBuf> {
+    let _export_vram = session.enter_export_vram_scope();
     let cancel = session.cancellation_token();
     let operation = cancel.capture();
     cancel.check_stamp(&operation)?;
@@ -502,15 +536,21 @@ fn export_one(
     let staged = staging.0.join(".pm-pending");
     let mut export_recipe = render::recipe(photo);
     beauty::sanitize_active_face(&mut export_recipe.params, restored_summary.as_ref());
-    let result = session.export(
-        &export_recipe,
-        ExportOptions {
-            path: staged.clone(),
-            format: format.clone(),
-            quality: prefs.quality,
-        },
-    )?;
-    let mut pending = tempfile::TempPath::try_from_path(staged)?;
+    let export_started = std::time::Instant::now();
+    let result = session
+        .export(
+            &export_recipe,
+            ExportOptions {
+                path: staged.clone(),
+                format: format.clone(),
+                quality: prefs.quality,
+                include_metadata: prefs.include_metadata,
+                strip_gps: prefs.strip_gps,
+                overwrite: true,
+            },
+        )
+        .map_err(format_export_error)?;
+    let pending = tempfile::TempPath::try_from_path(staged)?;
     cancel.check_stamp(&operation)?;
     check_source()?;
     let output = fs::symlink_metadata(&pending).with_context(|| tr("无法核对导出文件"))?;
@@ -537,51 +577,38 @@ fn export_one(
         .with_context(|| tr("照片缺少文件名"))?
         .to_string_lossy();
     let base = format!("{stem}{}", prefs.suffix.trim());
-    if prefs.overwrite {
-        let path = dir.join(format!("{base}.{format}"));
-        let same_as_source = path == photo.path
-            || fs::canonicalize(&dir)
-                .ok()
-                .zip(photo.path.parent().and_then(|p| fs::canonicalize(p).ok()))
-                .is_some_and(|(a, b)| a == b && path.file_name() == photo.path.file_name());
-        if !same_as_source {
-            return match cancel
-                .with_current_operation_commit(&operation, || Ok(pending.persist(&path)))?
-            {
-                Ok(()) => Ok(path),
-                Err(e) => Err(e.error).with_context(|| {
-                    if is_en() {
-                        format!("Failed to overwrite export file {}", path.display())
-                    } else {
-                        format!("覆盖写入导出文件失败 {}", path.display())
-                    }
-                }),
-            };
-        }
-    }
-    for i in 0..10_000 {
-        let name = if i == 0 {
-            format!("{base}.{format}")
-        } else {
-            format!("{base}-{i}.{format}")
-        };
-        let path = dir.join(name);
-        // Share the SDK cancellation lock only for the final no-clobber publication.
-        match cancel
-            .with_current_operation_commit(&operation, || Ok(pending.persist_noclobber(&path)))?
-        {
-            Ok(()) => return Ok(path),
-            Err(e) if e.error.kind() == io::ErrorKind::AlreadyExists => pending = e.path,
-            Err(e) => {
-                return Err(e.error).with_context(|| {
-                    if is_en() {
-                        format!("Failed to write export file {}", path.display())
-                    } else {
-                        format!("写入导出文件失败 {}", path.display())
-                    }
-                })
-            }
-        }
-    }
-    anyhow::bail!("{}", tr("无法分配导出文件名"))
+    let target_path = dir.join(format!("{base}.{format}"));
+    let originals = project_originals
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
+    let publish = pm_sdk::PendingExport::prepare_publication(
+        &target_path,
+        pending,
+        std::iter::once(photo.path.as_path()).chain(
+            originals
+                .iter()
+                .filter(|path| *path != &photo.path)
+                .map(PathBuf::as_path),
+        ),
+        prefs.overwrite,
+    )?;
+    let published = cancel.with_current_operation_commit(&operation, || {
+        let current = project_originals.lock().unwrap_or_else(|e| e.into_inner());
+        ensure!(
+            !prefs.overwrite || Arc::ptr_eq(&originals, &current),
+            "{}",
+            tr("原图已修改或被替换，请重新加载后再导出")
+        );
+        let result = publish();
+        drop(current);
+        result
+    })?;
+    crate::diagnostics::record_timing(
+        "export_item",
+        export_started.elapsed().as_secs_f64() * 1000.0,
+        Some((result.width, result.height)),
+        "ok",
+    );
+    Ok(published)
 }

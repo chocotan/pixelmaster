@@ -71,6 +71,7 @@ fn all_render_entries_and_export_share_real_source_materials() -> Result<()> {
             path: photo.path().join("result.png"),
             format: "png".into(),
             quality: 90,
+            ..Default::default()
         },
     )?;
     assert_eq!(stages(&sdk), expected);
@@ -314,7 +315,7 @@ fn numerical_content_keys_ignore_request_versions_and_reject_changed_dependencie
     let before = sdk.render_material_identity(&inactive, Some(&models))?;
     fs::write(&model, b"synthetic identity B; never loaded")?;
     assert_eq!(sdk.render_material_identity(&inactive, Some(&models))?, before);
-    let active = AdjustParams { retouch_blemish_legacy: 35.0, ..inactive };
+    let active = AdjustParams { retouch_textured_smooth: 35.0, ..inactive };
     let active_before = sdk.render_material_identity(&active, Some(&models))?;
     fs::write(&model, b"synthetic identity C; never loaded")?;
     assert_ne!(sdk.render_material_identity(&active, Some(&models))?, active_before);
@@ -340,7 +341,7 @@ fn model_scope_uses_only_enabled_stages_and_deduplicates_shared_presets() -> Res
     };
     use crate::retouch::StageId;
     let active = write_model(StageId::FaceTexturedSmooth.spec().preset, b"active A")?;
-    let inactive = write_model(StageId::FaceNeutralGray.spec().preset, b"inactive A")?;
+    let inactive = write_model(StageId::FaceSkinUnify.spec().preset, b"inactive A")?;
     sdk.config.retouch_models_dir = Some(models.clone());
     let mut recipe = Recipe::default();
     recipe.params.retouch_textured_smooth = 25.0;

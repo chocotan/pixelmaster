@@ -39,9 +39,7 @@ fn apply_frame_overlays_aligns_hair_tint_under_rotation() {
         person_count: 0,
         person_previews: [None, None, None, None],
         retouch_patches: Vec::new(),
-        face_flows: Vec::new(),
         face_smooth_flows: Vec::new(),
-        body_slim_flows: Vec::new(),
         body_shaping_materials: Vec::new(),
     };
     let mut params = AdjustParams::default();
@@ -132,9 +130,7 @@ fn apply_frame_overlays_lipstick_bounded_matches_unbounded_and_respects_teeth() 
         person_count: 1,
         person_previews: [None, None, None, None],
         retouch_patches: Vec::new(),
-        face_flows: Vec::new(),
         face_smooth_flows: Vec::new(),
-        body_slim_flows: Vec::new(),
         body_shaping_materials: Vec::new(),
     };
     let mut unbounded_analysis = bounded_analysis.clone();

@@ -1,4 +1,4 @@
-use super::{record_key, targets, widgets::*, AI_RECORDS};
+use super::{pro_grading, record_key, targets, widgets::*, AI_RECORDS};
 use crate::{
     adjust,
     i18n::{is_en, tr, tr_str},
@@ -23,6 +23,8 @@ const LABELS: [&str; CONTROLS] = [
     "去朦胧",
     "鲜艳度",
     "饱和度",
+    "色温",
+    "色调",
 ];
 
 fn legacy(p: &AdjustParams, record: usize) -> bool {
@@ -49,6 +51,8 @@ fn values(p: &AdjustParams, record: usize) -> [f32; CONTROLS] {
             p.lt_dehaze,
             p.lt_vibrance,
             p.lt_saturation,
+            0.,
+            0.,
         ]
     } else {
         row.try_into().unwrap()
@@ -59,6 +63,7 @@ pub(super) fn has_adjustments(photo: &PhotoEntry, record: usize) -> bool {
     let p = &photo.params;
     p.lt_curve_active[record] != 0
         || photo.local_curves.contains_key(&(record as u8))
+        || !photo.local_pro_grading_for(record as u8).is_neutral()
         || values(p, record)
             .iter()
             .chain(&p.lt_hsl_bank[record * HSL..][..HSL])
@@ -86,6 +91,7 @@ pub(super) fn clear(photo: &mut PhotoEntry, record: usize) {
     photo.params.lt_hsl_bank[record * HSL..][..HSL].fill(0.);
     photo.params.lt_curve_active[record] = 0;
     photo.local_curves.remove(&(record as u8));
+    photo.set_local_pro_grading_for(record as u8, Default::default());
     if record < AI_RECORDS {
         if let Some(map) = photo.local_masks.as_object_mut() {
             map.remove(record_key(record));
@@ -95,6 +101,7 @@ pub(super) fn clear(photo: &mut PhotoEntry, record: usize) {
 
 pub(super) fn duplicate(photo: &mut PhotoEntry, src: usize, dst: usize) {
     let controls = values(&photo.params, src);
+    let pro = photo.local_pro_grading_for(src as u8);
     clear(photo, dst);
     let p = &mut photo.params;
     store(p, dst, controls);
@@ -104,6 +111,7 @@ pub(super) fn duplicate(photo: &mut PhotoEntry, src: usize, dst: usize) {
     if let Some(curves) = photo.local_curves.get(&(src as u8)).cloned() {
         photo.local_curves.insert(dst as u8, curves);
     }
+    photo.set_local_pro_grading_for(dst as u8, pro);
 }
 
 fn header(ui: &mut Ui, title: &str, open: &mut bool, modified: bool) -> bool {
@@ -112,6 +120,11 @@ fn header(ui: &mut Ui, title: &str, open: &mut bool, modified: bool) -> bool {
     let toggle = hit(ui, r.with_max_x(r.right() - 26.));
     if toggle.clicked() {
         *open = !*open;
+        crate::trace::ui_trigger(
+            "local_section",
+            title,
+            if *open { "open" } else { "close" },
+        );
     }
     if toggle.hovered() || toggle.has_focus() {
         ui.painter().rect_filled(r, 0, palette.raised);
@@ -158,7 +171,7 @@ pub(super) fn panel(
     ui: &mut Ui,
     photo: &mut PhotoEntry,
     record: usize,
-    open: &mut [bool; 4],
+    open: &mut [bool; 7],
     axis: &mut usize,
 ) -> bool {
     let palette = Palette::get(ui.ctx());
@@ -219,17 +232,33 @@ pub(super) fn panel(
         false
     };
     line(ui);
+    let mut pro_entry = photo.local_pro_grading_for(key);
+    let mut pro_changed = false;
     let p = &mut photo.params;
     let mut controls = values(p, record);
     let hsl = &mut p.lt_hsl_bank[record * HSL..][..HSL];
     let mut changed = false;
-    for (idx, title) in ["影调", "颜色", "HSL", "曲线"].into_iter().enumerate() {
+    for (idx, title) in [
+        "影调",
+        "颜色",
+        "HSL",
+        "曲线",
+        "点颜色",
+        "3D LUT",
+        "细节",
+    ]
+    .into_iter()
+    .enumerate()
+    {
         ui.push_id(title, |ui| {
             let section_modified = match idx {
                 0 => controls[0..10].iter().any(|v| v.abs() > f32::EPSILON),
                 1 => controls[10..CONTROLS].iter().any(|v| v.abs() > f32::EPSILON),
                 2 => hsl.iter().any(|v| v.abs() > f32::EPSILON),
-                _ => p.lt_curve_active[record] != 0 || photo.local_curves.contains_key(&key),
+                3 => p.lt_curve_active[record] != 0 || photo.local_curves.contains_key(&key),
+                4 => pro_entry.has_point_color() || !pro_entry.point_colors.is_empty(),
+                5 => pro_entry.has_lut(),
+                _ => pro_entry.has_detail(),
             };
             let clear_section = header(ui, title, &mut open[idx], section_modified);
             let show = open[idx];
@@ -241,9 +270,8 @@ pub(super) fn panel(
                 ui.add_space(2.);
             }
             match idx {
-                0 | 1 => {
-                    let range = if idx == 0 { 0..10 } else { 10..CONTROLS };
-                    for i in range {
+                0 => {
+                    for i in 0..10 {
                         if clear_section && controls[i] != 0. {
                             controls[i] = 0.;
                             changed = true;
@@ -261,6 +289,33 @@ pub(super) fn panel(
                                     0,
                                 )
                             };
+                            ui.add_space(4.);
+                        }
+                    }
+                }
+                1 => {
+                    const COLOR_SLIDERS: [(usize, &[u32]); 4] = [
+                        (12, &[0x4b7be5, 0x8c8c96, 0xf5a623]),
+                        (13, &[0x4ec978, 0x8c8c96, 0xe064c8]),
+                        (10, &[0x6a6a74, 0x50a8e8, 0xe59c3c]),
+                        (11, &[0x6a6a74, 0xe05a5a, 0xf5b841]),
+                    ];
+                    for (i, colors) in COLOR_SLIDERS {
+                        if clear_section && controls[i] != 0. {
+                            controls[i] = 0.;
+                            changed = true;
+                        }
+                        if show {
+                            changed |= adjust::beauty_slider_colored(
+                                ui,
+                                LABELS[i],
+                                &mut controls[i],
+                                -100.0..=100.,
+                                0.,
+                                colors,
+                                false,
+                                None,
+                            );
                             ui.add_space(4.);
                         }
                     }
@@ -289,7 +344,7 @@ pub(super) fn panel(
                         });
                     }
                 }
-                _ => {
+                3 => {
                     if clear_section {
                         changed |= photo.local_curves.remove(&key).is_some()
                             || p.lt_curve_active[record] != 0;
@@ -316,6 +371,33 @@ pub(super) fn panel(
                         }
                     }
                 }
+                4 => {
+                    if clear_section && !pro_entry.point_colors.is_empty() {
+                        pro_entry.point_colors.clear();
+                        pro_changed = true;
+                    }
+                    if show && pro_grading::point_color_section(ui, record, &mut pro_entry) {
+                        pro_changed = true;
+                    }
+                }
+                5 => {
+                    if clear_section && pro_entry.has_lut() {
+                        pro_entry.lut_3d = Default::default();
+                        pro_changed = true;
+                    }
+                    if show && pro_grading::lut3d_section(ui, record, &mut pro_entry.lut_3d) {
+                        pro_changed = true;
+                    }
+                }
+                _ => {
+                    if clear_section && pro_entry.has_detail() {
+                        pro_entry.detail = Default::default();
+                        pro_changed = true;
+                    }
+                    if show && pro_grading::detail_section(ui, record, &mut pro_entry.detail) {
+                        pro_changed = true;
+                    }
+                }
             }
             if show {
                 ui.add_space(10.);
@@ -326,8 +408,14 @@ pub(super) fn panel(
     if reset_clicked {
         changed = true;
         clear(photo, record);
-    } else if changed {
-        store(p, record, controls);
+    } else {
+        if changed {
+            store(p, record, controls);
+        }
+        if pro_changed {
+            photo.set_local_pro_grading_for(key, pro_entry);
+            changed = true;
+        }
     }
     if changed {
         sync_snapshot(photo);

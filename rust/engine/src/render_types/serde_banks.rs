@@ -19,22 +19,28 @@ pub(super) mod serde_local_adjustment_bank {
         D: Deserializer<'de>,
     {
         let values = Vec::<f32>::deserialize(deserializer)?;
-        let values = if values.len() == 74 * LOCAL_ADJUSTMENT_VALUES {
+        let values = if values.len() == 74 * 12 {
             let mut migrated = vec![0.0; LOCAL_ADJUSTMENT_BANK_LEN];
             for mask in 0..6 {
                 for semantic in 0..11 {
-                    let old = (mask * 11 + semantic) * LOCAL_ADJUSTMENT_VALUES;
+                    let old = (mask * 11 + semantic) * 12;
                     let new =
                         (mask * LOCAL_ADJUSTMENT_SEMANTICS + semantic) * LOCAL_ADJUSTMENT_VALUES;
-                    migrated[new..new + LOCAL_ADJUSTMENT_VALUES]
-                        .copy_from_slice(&values[old..old + LOCAL_ADJUSTMENT_VALUES]);
+                    migrated[new..new + 12].copy_from_slice(&values[old..old + 12]);
                 }
             }
             for custom in 0..8 {
-                let old = (66 + custom) * LOCAL_ADJUSTMENT_VALUES;
+                let old = (66 + custom) * 12;
                 let new = (102 + custom) * LOCAL_ADJUSTMENT_VALUES;
-                migrated[new..new + LOCAL_ADJUSTMENT_VALUES]
-                    .copy_from_slice(&values[old..old + LOCAL_ADJUSTMENT_VALUES]);
+                migrated[new..new + 12].copy_from_slice(&values[old..old + 12]);
+            }
+            migrated
+        } else if values.len() == 110 * 12 {
+            let mut migrated = vec![0.0; LOCAL_ADJUSTMENT_BANK_LEN];
+            for record in 0..110 {
+                let old = record * 12;
+                let new = record * LOCAL_ADJUSTMENT_VALUES;
+                migrated[new..new + 12].copy_from_slice(&values[old..old + 12]);
             }
             migrated
         } else {
@@ -79,6 +85,10 @@ pub(super) mod serde_local_hsl_bank {
                 let new = (102 + custom) * 24;
                 migrated[new..new + 24].copy_from_slice(&values[old..old + 24]);
             }
+            migrated
+        } else if values.len() == 110 * 24 {
+            let mut migrated = vec![0.0; LOCAL_HSL_BANK_LEN];
+            migrated[..110 * 24].copy_from_slice(&values);
             migrated
         } else {
             values
@@ -149,6 +159,10 @@ pub(super) mod serde_local_curve_active {
                 }
             }
             migrated[102..110].copy_from_slice(&values[66..74]);
+            migrated
+        } else if values.len() == 110 {
+            let mut migrated = vec![0; LOCAL_CURVE_ACTIVE_LEN];
+            migrated[..110].copy_from_slice(&values);
             migrated
         } else {
             values

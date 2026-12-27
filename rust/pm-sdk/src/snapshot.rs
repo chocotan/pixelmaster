@@ -276,9 +276,7 @@ fn payload_key(analysis: &PhotoAnalysis, bank_fold: Option<u64>) -> String {
     for preview in analysis.previews() {
         hash_opt_bytes(&mut hasher, preview.as_deref());
     }
-    hash_flow_vec(&mut hasher, &analysis.face_flows);
     hash_flow_vec(&mut hasher, &analysis.face_smooth_flows);
-    hash_flow_vec(&mut hasher, &analysis.body_slim_flows);
     hasher.write_usize(analysis.body_shaping_materials.len());
     for material in &analysis.body_shaping_materials {
         hasher.write_usize(material.pose_index);
@@ -408,7 +406,7 @@ mod tests {
             proxy_width: 320, proxy_height: 240, person_count: 0,
             face_mask_rgba: None, local_tone_bank: None, hat_mask: None, fine_masks: Default::default(), retouch_patches: Vec::new(),
             slot_faces: [-1; 4], person_previews: std::array::from_fn(|_| None),
-            face_flows: Vec::new(), face_smooth_flows: Vec::new(), body_slim_flows: Vec::new(),
+            face_smooth_flows: Vec::new(),
             body_shaping_materials: vec![BodyShapingPersonMaterial {
                 pose_index: 0, source_bbox: [1.0, 2.0, 101.0, 202.0], proxy_bbox: [0.5, 1.0, 50.5, 101.0],
                 normal_condition: None,

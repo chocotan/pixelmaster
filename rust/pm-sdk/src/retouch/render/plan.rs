@@ -1,9 +1,8 @@
 use super::*;
 
-pub(super) const FIRST_ACTIVATION_STAGES: [StageId; 4] = [
+pub(super) const FIRST_ACTIVATION_STAGES: [StageId; 3] = [
     StageId::HairFlyaway,
     StageId::HairStrand,
-    StageId::FaceBlemishLegacy,
     StageId::FaceBlemish,
 ];
 
@@ -134,10 +133,11 @@ impl<'a> RenderPlan<'a> {
                 )
             }
         };
+        let role_key = crate::retouch::role_routing::role_policy_key(params);
         let req_rect = pm_render_contract::ViewportRect::new(x, y, width, height);
-        let key = format!("{material_scope}:{mp_flag}:{x}:{y}:{width}:{height}:{l1_key_str}");
+        let key = format!("{material_scope}:{mp_flag}:{role_key:x}:{x}:{y}:{width}:{height}:{l1_key_str}");
         let geom_key = format!(
-            "{material_scope}:{mp_flag}:{}:{}x{}",
+            "{material_scope}:{mp_flag}:{role_key:x}:{}:{}x{}",
             geometry_cache_key(
                 &l1_p,
                 revision,
@@ -150,7 +150,7 @@ impl<'a> RenderPlan<'a> {
         // Decouple spatial crop/origin/face-selection match key from localized sculpting warps so
         // eye/mouth/jaw slider changes keep all disjoint AI stages cached cleanly!
         let mask_key = format!(
-            "{material_scope}:{mp_flag}:{}:{}:{}:{}:{}:{:?}",
+            "{material_scope}:{mp_flag}:{role_key:x}:{}:{}:{}:{}:{}:{:?}",
             params.active_face.to_bits(),
             x,
             y,

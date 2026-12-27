@@ -166,7 +166,7 @@ impl TonePass {
             layout,
             output_format,
             zero: zero_texture(1),
-            zero_local: zero_texture(3),
+            zero_local: zero_texture(crate::uniforms::local::LOCAL_CONTROL_LAYERS),
             luts: luts::upload(device),
         }
     }

@@ -22,6 +22,7 @@ pub struct Display {
     histogram: Option<Histogram>,
     warp: Option<Warp>,
     live_liquify: live_liquify::LiveLiquify,
+    supports_live_liquify: bool,
     pub trace: bool,
     pub fallback_only: bool,
 }
@@ -30,8 +31,32 @@ impl Display {
     pub fn new(gpu: RenderState) -> Self {
         let fallback_only = separate_device() || std::env::var_os("PM_DESKTOP_RGBA").is_some();
         let histogram = (!fallback_only).then(|| Histogram::new(&gpu.device));
+        // A presentation-only device can have zero storage/compute limits even on a capable adapter.
+        let limits = gpu.device.limits();
+        // Warp rounds a 1024² two-float field plus its header up to the next power of two.
+        let field_capacity = 16 * 1024 * 1024;
+        let supports_live_liquify = limits.max_compute_workgroup_size_x >= 16
+            && limits.max_compute_workgroup_size_y >= 16
+            && limits.max_compute_invocations_per_workgroup >= 256
+            && limits.max_compute_workgroups_per_dimension
+                >= limits.max_texture_dimension_2d.div_ceil(16)
+            && limits.max_storage_buffers_per_shader_stage >= 1
+            && limits.max_storage_textures_per_shader_stage >= 1
+            && limits.max_storage_buffer_binding_size >= field_capacity
+            && limits.max_buffer_size >= u64::from(field_capacity)
+            && gpu
+                .adapter
+                .get_downlevel_capabilities()
+                .flags
+                .contains(wgpu::DownlevelFlags::COMPUTE_SHADERS)
+            && gpu
+                .adapter
+                .get_texture_format_features(wgpu::TextureFormat::Rgba8Unorm)
+                .allowed_usages
+                .contains(wgpu::TextureUsages::STORAGE_BINDING);
         Self {
             gpu,
+            supports_live_liquify,
             overview: None,
             tile: None,
             histogram,
@@ -40,6 +65,10 @@ impl Display {
             trace: std::env::var_os("PM_DESKTOP_TRACE").is_some(),
             fallback_only,
         }
+    }
+
+    pub fn supports_live_liquify(&self) -> bool {
+        self.supports_live_liquify
     }
 
     pub fn has_liquify_base(&self, key: &LiquifyBaseKey) -> bool {
@@ -51,7 +80,9 @@ impl Display {
     }
 
     pub fn upload_liquify_base(&mut self, key: LiquifyBaseKey, img: &egui::ColorImage) {
-        self.live_liquify.upload_rgba(&self.gpu, key, img);
+        if self.supports_live_liquify {
+            self.live_liquify.upload_rgba(&self.gpu, key, img);
+        }
     }
 
     pub fn copy_direct_liquify_base(&mut self, key: LiquifyBaseKey) -> bool {
@@ -103,6 +134,9 @@ impl Display {
         &mut self,
         desired: &LiquifyBaseKey,
     ) -> Option<(egui::TextureId, Option<ViewportRect>)> {
+        if !self.supports_live_liquify {
+            return None;
+        }
         self.live_liquify.prepare_output(&self.gpu, desired)
     }
 
@@ -111,8 +145,10 @@ impl Display {
         desired: &LiquifyBaseKey,
         field: &LiquifyState,
     ) -> bool {
-        self.live_liquify
-            .dispatch(&self.gpu, &mut self.warp, desired, field)
+        self.supports_live_liquify
+            && self
+                .live_liquify
+                .dispatch(&self.gpu, &mut self.warp, desired, field)
     }
 
     pub fn clear_live_liquify(&mut self) {
@@ -280,7 +316,9 @@ impl Histogram {
             gpu.device.poll(wgpu::Maintain::Poll);
             match rx.try_recv() {
                 Ok(Ok(())) => {
-                    if shown.is_some_and(|s| s.source == target.source && !s.original) {
+                    if shown.is_some_and(|s| {
+                        s.source == target.source && s.edit == target.edit && !s.original
+                    }) {
                         let data = self.staging.slice(..).get_mapped_range();
                         let mut bins = Box::new([[0u32; 256]; 4]);
                         for (n, bytes) in bins.iter_mut().flatten().zip(data.chunks_exact(4)) {

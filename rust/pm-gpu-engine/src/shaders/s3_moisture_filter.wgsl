@@ -17,8 +17,10 @@ fn cc(q0:vec2i)->vec3i {let q=clamp(q0,vec2i(0),vec2i(u.cd.xy)-1);let i=(u32(q.y
 fn mask_at(q:vec2i)->vec3i {let v=masks[u32(q.y)*u.size.x+u32(q.x)];return vec3i(i32(v&255u),i32((v>>8u)&255u),i32((v>>16u)&255u));}
 fn label(q:vec2i)->i32 {if !inside(q) {return 0;}return i32(a[u32(q.y)*u.ab.x+u32(q.x)]);}
 fn store(q:vec2u,v:vec3i) {let i=(q.y*u.size.x+q.x)*2u;let p=pack(v);output_data[i]=p.x;output_data[i+1u]=p.y;}
+fn scale_step()->i32 {let s=i32(round(u.controls.w));if s>1 {return clamp(s,1,4);}let m=max(u.canvas.x,u.canvas.y);if m<=2560u {return 1;}return clamp(i32(round(f32(m)*(1./2048.))),2,4);}
 fn lookup(bin:i32,chroma:bool)->i32 {let i=u.size.z*11u+u32(clamp(bin,0,10));if chroma {return tables.chroma[i/4u][i%4u];}return tables.luma[i/4u][i%4u];}
-fn average(sum:i32,count:i32)->i32 {let q=(sum<<2)/count;return (q>>2)+i32((~q&3)==0);}
+fn lookup_top_hi(bin:i32,st:i32)->i32 {let oct=select(1u,2u,st>=3);let lv=u.size.z-min(u.size.z,oct);let i=lv*11u+u32(clamp(bin,0,10));return tables.luma[i/4u][i%4u];}
+fn average(sum:i32,count:i32)->i32 {let q=(sum<<2)/count;return (q+2)>>2;}
 fn offset(direction:i32,index:i32)->vec2i {
     let radius=index/2+1;let sign=select(1,-1,(index&1)!=0);let major=sign*radius;let minor=sign*(radius/2);
     switch direction {case 0:{return vec2i(major,major);}case 1:{return vec2i(major,-major);}case 2:{return vec2i(major,0);}case 3:{return vec2i(0,major);}case 4:{return vec2i(major,minor);}case 5:{return vec2i(major,-minor);}case 6:{return vec2i(minor,major);}default:{return vec2i(minor,-major);}}
@@ -36,12 +38,38 @@ fn chroma_pixel(xy:vec2i,channel:u32,guide:i32,plane_mask:i32,raw:i32,m0:i32,has
 @compute @workgroup_size(8,8)
 fn top(@builtin(global_invocation_id) id:vec3u) {
     if any(id.xy>=u.size.xy) {return;}let xy=vec2i(id.xy);let center=ca(xy);let q=lookup((center.x&65535)>>11,false);let w0=q>>6;let cutoff=select(q>>8,q>>9,u.size.z==0u);
-    var weight=w0;var sum=center.x*w0;var enabled=true;
-    for(var i=0;i<10;i++) {var position=xy;var valid=false;
-        for(var d=0;d<4;d++) {let candidate=xy+offset(d,i);if !valid&&inside(candidate) {position=candidate;valid=true;}}
-        if enabled&&valid {let neighbor=ca(position).x;let w=w0-(abs(neighbor-center.x)>>6);if w>=cutoff {weight+=w;sum+=neighbor*w;} else {enabled=false;}}
+    var mean=center.x;let st=scale_step();
+    if st>1 {
+        let r=min(st,4);
+        let span=f32(2*r+2);
+        let q_hi=lookup_top_hi((center.x&65535)>>11,st);
+        let inv_sig=1./max(f32(q_hi>>6)*24.,512.);
+        var sum_f=f32(center.x);
+        var w_f=1.;
+        for(var dy=-r;dy<=r;dy++) {
+            for(var dx=-r;dx<=r;dx++) {
+                if dx==0&&dy==0 {continue;}
+                let candidate=xy+vec2i(dx,dy);
+                if inside(candidate) {
+                    let neighbor=ca(candidate).x;
+                    let ws=1.-f32(abs(dx)+abs(dy))/span;
+                    let wr=max(0.,1.-f32(abs(neighbor-center.x))*inv_sig);
+                    let w=wr*ws;
+                    if w>0. {w_f+=w;sum_f+=f32(neighbor)*w;}
+                }
+            }
+        }
+        let avg_f=sum_f/w_f;
+        let mix_l4=select(0.50,0.68,st>=3);
+        mean=i32(round(mix(f32(center.x),avg_f,mix_l4)));
+    } else {
+        var weight=w0;var sum=center.x*w0;var enabled=true;
+        for(var i=0;i<10;i++) {var position=xy;var valid=false;
+            for(var d=0;d<4;d++) {let candidate=xy+offset(d,i);if !valid&&inside(candidate) {position=candidate;valid=true;}}
+            if enabled&&valid {let neighbor=ca(position).x;let w=w0-(abs(neighbor-center.x)>>6);if w>=cutoff {weight+=w;sum+=neighbor*w;} else {enabled=false;}}
+        }
+        if weight!=0 {mean=average(sum,weight);}
     }
-    var mean=center.x;if weight!=0 {mean=average(sum,weight);}
     store(id.xy,vec3i(mean,chroma_pixel(xy,1u,center.x,1,0,0,false,center.y),chroma_pixel(xy,2u,center.x,1,0,0,false,center.z)));
 }
 @compute @workgroup_size(8,8)

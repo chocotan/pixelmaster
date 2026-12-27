@@ -80,6 +80,11 @@ pub(in crate::retouch) fn feature_upstream_for_view_mode_sub(
     let dom = stage_domains(stage);
     let stage_wrinkle = registry::is_wrinkle_v2_stage(stage);
     let mut up = Vec::new();
+    // The joint clothing endpoint is already blended, not a strength-independent ROI.
+    if stage == StageId::ClothesWrinkle.index() {
+        up.extend([sub.clothes_coarse_top, sub.clothes_coarse_bottom,
+            sub.clothes_detail_top, sub.clothes_detail_bottom]);
+    }
     for &earlier in &EXEC_ORDER {
         if earlier == stage {
             break;
@@ -112,7 +117,6 @@ pub(in crate::retouch) fn feature_upstream_for_view_mode_sub(
                 Some(StageId::FaceBlemish) => {
                     up.push(quant(sub.blemish_acne));
                     up.push(quant(sub.blemish_spot));
-                    up.push(quant(sub.blemish_texture));
                 }
                 Some(StageId::DoubleChin) => {
                     up.push(quant(sub.sxb_master));
@@ -137,13 +141,24 @@ pub(in crate::retouch) fn feature_upstream_for_view_mode_sub(
                 Some(StageId::BeardShadow | StageId::BeardStubble) => {
                     up.push(quant(sub.huxu_protect));
                 }
-                Some(StageId::ClothesWrinkleCoarse) => {
+                Some(StageId::ClothesWrinkle) => {
                     up.push(quant(sub.clothes_coarse_top));
                     up.push(quant(sub.clothes_coarse_bottom));
-                }
-                Some(StageId::ClothesWrinkleDetail) => {
                     up.push(quant(sub.clothes_detail_top));
                     up.push(quant(sub.clothes_detail_bottom));
+                }
+                Some(StageId::FaceNeutralGrayStereo) => {
+                    up.push(quant(sub.stereo_wg));
+                    up.push(quant(sub.stereo_lk));
+                }
+                Some(StageId::EyelidEnhance) => {
+                    up.push(sub.eyelid_style.round().clamp(0.0, 100.0));
+                    up.push(quant(sub.eyelid_width / 100.0));
+                    up.push(quant(sub.eyelid_length / 100.0));
+                    up.push(quant(sub.eyelid_medial_height / 100.0));
+                    up.push(quant(sub.eyelid_lateral_height / 100.0));
+                    up.push(quant(sub.eyelid_medial_length / 100.0));
+                    up.push(quant(sub.eyelid_lateral_length / 100.0));
                 }
                 _ => {}
             }
@@ -243,7 +258,7 @@ pub(super) fn feature_delta_key_sub(
     }
 }
 
-pub(super) fn compose_sub_key(sub: SparseSubParams) -> [u32; 16] {
+pub(super) fn compose_sub_key(sub: SparseSubParams) -> [u32; 24] {
     let mut key = sub.cache_key();
     key[0] = sub.wocan_keep.clamp(0.0, 1.0).to_bits();
     key

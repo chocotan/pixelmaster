@@ -138,7 +138,7 @@ pub(super) fn build_roi_mask_with_gate(
 
     let need_prot_dilation = matches!(
         roi.mode,
-        MaskMode::StrictMole | MaskMode::BlemishEyeSafe | MaskMode::BlemishVisibleEyeSafe
+        MaskMode::StrictMole | MaskMode::BlemishVisibleEyeSafe
             | MaskMode::FaceSkinNoMakeupProtect
     ) || (roi.mode == MaskMode::Standard
         && (roi.semantic == LocalToneSemantic::FaceSkin as usize

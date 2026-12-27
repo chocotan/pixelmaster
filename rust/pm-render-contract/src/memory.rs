@@ -28,7 +28,7 @@ pub fn default_budget() -> usize {
     total_ram().map_or(DEFAULT_CAP, |ram| (ram / 4).clamp(256 << 20, DEFAULT_CAP))
 }
 
-fn total_ram() -> Option<usize> {
+pub fn total_ram() -> Option<usize> {
     #[cfg(target_os = "linux")]
     {
         let s = std::fs::read_to_string("/proc/meminfo").ok()?;
@@ -54,7 +54,36 @@ fn total_ram() -> Option<usize> {
             .ok()?;
         String::from_utf8_lossy(&out.stdout).trim().parse().ok()
     }
-    #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "freebsd")))]
+    #[cfg(windows)]
+    {
+        #[repr(C)]
+        #[derive(Default)]
+        struct MemoryStatusEx {
+            length: u32,
+            load: u32,
+            total_phys: u64,
+            avail_phys: u64,
+            total_page_file: u64,
+            avail_page_file: u64,
+            total_virtual: u64,
+            avail_virtual: u64,
+            avail_extended_virtual: u64,
+        }
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn GlobalMemoryStatusEx(status: *mut MemoryStatusEx) -> i32;
+        }
+        let mut status = MemoryStatusEx {
+            length: std::mem::size_of::<MemoryStatusEx>() as u32,
+            ..Default::default()
+        };
+        // SAFETY: the initialized buffer has the size and alignment advertised to Win32.
+        if unsafe { GlobalMemoryStatusEx(&mut status) } == 0 || status.total_phys == 0 {
+            return None;
+        }
+        usize::try_from(status.total_phys).ok()
+    }
+    #[cfg(not(any(windows, target_os = "linux", target_os = "macos", target_os = "freebsd")))]
     {
         None
     }

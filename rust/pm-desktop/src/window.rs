@@ -22,6 +22,8 @@ const IDLE_TRIM_AFTER: Duration = Duration::from_secs(30);
 
 pub fn run(paths: Vec<PathBuf>) -> Result<()> {
     let event_loop = EventLoop::<Wake>::with_user_event().build()?;
+    #[cfg(target_os = "macos")]
+    install_quit_guard(event_loop.create_proxy())?;
     let mut runner = Runner {
         proxy: event_loop.create_proxy(),
         paths,
@@ -32,7 +34,61 @@ pub fn run(paths: Vec<PathBuf>) -> Result<()> {
     runner.result
 }
 
+#[cfg(target_os = "macos")]
+fn install_quit_guard(proxy: EventLoopProxy<Wake>) -> Result<()> {
+    use objc2::{
+        class, ffi, msg_send,
+        runtime::{AnyObject, Imp, Sel},
+        sel,
+    };
+    use std::sync::OnceLock;
+
+    static PROXY: OnceLock<EventLoopProxy<Wake>> = OnceLock::new();
+    type ShouldTerminate = extern "C" fn(*mut AnyObject, Sel, *mut AnyObject) -> usize;
+    extern "C" fn should_terminate(_: *mut AnyObject, _: Sel, _: *mut AnyObject) -> usize {
+        // Cancel AppKit's immediate termination. Only the normal close path may exit winit.
+        if let Some(proxy) = PROXY.get() {
+            let _ = proxy.send_event(Wake::Quit);
+        }
+        0 // NSTerminateCancel
+    }
+
+    ensure!(PROXY.set(proxy).is_ok(), "quit guard already installed");
+    // SAFETY: EventLoop::build installed and retains this delegate on the main thread.
+    // Keep winit's delegate and callbacks; add only the absent NSUInteger(id, SEL, id) method.
+    objc2::rc::autoreleasepool(|_| unsafe {
+        let app: *mut AnyObject = msg_send![class!(NSApplication), sharedApplication];
+        let delegate: *mut AnyObject = msg_send![app, delegate];
+        let class = delegate
+            .as_ref()
+            .context("missing application delegate")?
+            .class();
+        let selector = sel!(applicationShouldTerminate:);
+        ensure!(
+            class.name() == c"WinitApplicationDelegate" && class.instance_method(selector).is_none(),
+            "unexpected native quit handler"
+        );
+        let imp = std::mem::transmute::<ShouldTerminate, Imp>(should_terminate);
+        ensure!(
+            ffi::class_addMethod(
+                std::ptr::from_ref(class).cast_mut(),
+                selector,
+                imp,
+                c"Q@:@".as_ptr(),
+            )
+            .as_bool(),
+            "could not install native quit guard"
+        );
+        // Refresh AppKit's cached optional delegate selectors.
+        let _: () = msg_send![app, setDelegate: std::ptr::null_mut::<AnyObject>()];
+        let _: () = msg_send![app, setDelegate: delegate];
+        Ok(())
+    })
+}
+
 enum Wake {
+    #[cfg(target_os = "macos")]
+    Quit,
     Repaint(Instant, u64),
     AccessKit(accesskit_winit::Event),
 }
@@ -86,32 +142,44 @@ async fn configure(
     } else {
         "PM_GPU_INDEX"
     };
-    let adapter = if let Some(index) = std::env::var_os(selector) {
-        let index = index
-            .to_str()
-            .and_then(|s| s.parse::<usize>().ok())
-            .with_context(|| format!("{selector} must be a nonnegative integer"))?;
-        let adapter = instance
-            .enumerate_adapters(wgpu::Backends::all())
-            .into_iter()
-            .nth(index)
-            .with_context(|| format!("{selector}={index} is outside enumerate_adapters"))?;
-        ensure!(
-            adapter.is_surface_supported(&surface),
-            "{selector}={index} cannot present to this window"
-        );
-        adapter
-    } else {
-        instance
-            .request_adapter(&wgpu::RequestAdapterOptions {
-                power_preference: wgpu::PowerPreference::HighPerformance,
-                compatible_surface: Some(&surface),
-                force_fallback_adapter: false,
-            })
-            .await
-            .context("no GPU compatible with the window surface")?
-    };
-    let modes = surface.get_capabilities(&adapter).present_modes;
+    let adapters = instance.enumerate_adapters(wgpu::Backends::all());
+    if presentation_only && std::env::var_os("PM_GPU_INDEX").is_some() {
+        // The separate compute adapter need not support the window surface.
+        pm_gpu_engine::GpuContext::adapter_indices(&adapters, "PM_GPU_INDEX")?;
+    }
+    let mut errors = Vec::new();
+    for index in pm_gpu_engine::GpuContext::adapter_indices(&adapters, selector)? {
+        let adapter = &adapters[index];
+        match configure_adapter(&instance, &surface, adapter, size, presentation_only).await {
+            Ok((mut gpu, desc)) => {
+                // RenderState::create re-enumerates, yielding different adapter handles.
+                gpu.available_adapters = adapters;
+                return Ok((surface, gpu, desc));
+            }
+            Err(error) => {
+                let name = adapter.get_info().name;
+                errors.push(format!("{selector}={index} ({name}): {error:#}"));
+            }
+        }
+    }
+    anyhow::bail!("no usable GPU for the window surface: {}", errors.join("; "))
+}
+
+async fn configure_adapter(
+    instance: &wgpu::Instance,
+    surface: &wgpu::Surface<'static>,
+    adapter: &wgpu::Adapter,
+    size: winit::dpi::PhysicalSize<u32>,
+    presentation_only: bool,
+) -> Result<(RenderState, wgpu::SurfaceConfiguration)> {
+    ensure!(
+        adapter.is_surface_supported(surface),
+        "cannot present to this window"
+    );
+    let mut desc = surface
+        .get_default_config(adapter, size.width.max(1), size.height.max(1))
+        .context(crate::i18n::tr("窗口不支持当前 GPU"))?;
+    let modes = surface.get_capabilities(adapter).present_modes;
     let present_mode = if std::env::var("PM_DESKTOP_VSYNC").as_deref() != Ok("1")
         && modes.contains(&wgpu::PresentMode::Immediate)
     {
@@ -129,7 +197,7 @@ async fn configure(
             max_color_attachments: 1,
             ..wgpu::Limits::downlevel_webgl2_defaults()
                 .using_resolution(supported.clone())
-                .using_alignment(supported)
+                .using_alignment(supported.clone())
         }
     } else {
         let mut limits = wgpu::Limits::default().using_resolution(supported.clone());
@@ -137,6 +205,11 @@ async fn configure(
         limits.max_buffer_size = supported.max_buffer_size;
         limits
     };
+    ensure!(limits.check_limits(&supported), "insufficient device limits");
+    ensure!(
+        desc.width.max(desc.height) <= limits.max_texture_dimension_2d,
+        "window exceeds device texture limits"
+    );
     let (device, queue) = adapter
         .request_device(
             &wgpu::DeviceDescriptor {
@@ -155,25 +228,60 @@ async fn configure(
     let config = WgpuConfiguration {
         wgpu_setup: WgpuSetupExisting {
             instance: instance.clone(),
-            adapter,
+            adapter: adapter.clone(),
             device,
             queue,
         }
         .into(),
         ..Default::default()
     };
-    let gpu = RenderState::create(&config, &instance, Some(&surface), None, 1, true).await?;
-    let mut desc = surface
-        .get_default_config(&gpu.adapter, size.width.max(1), size.height.max(1))
-        .context(crate::i18n::tr("窗口不支持当前 GPU"))?;
+    let gpu = RenderState::create(&config, instance, Some(surface), None, 1, true).await?;
     desc.format = gpu.target_format;
     desc.present_mode = present_mode;
     desc.desired_maximum_frame_latency = 1;
     surface.configure(&gpu.device, &desc);
-    Ok((surface, gpu, desc))
+    Ok((gpu, desc))
 }
 
 impl Studio {
+    fn settings_shortcut(&mut self, event: &winit::event::KeyEvent) -> bool {
+        use winit::keyboard::{Key, KeyCode, PhysicalKey};
+        let modifiers = self.input.egui_input().modifiers;
+        if !event.state.is_pressed()
+            || !modifiers.matches_exact(egui::Modifiers::COMMAND | egui::Modifiers::SHIFT)
+        {
+            return false;
+        }
+        // Match egui-winit's logical-first mapping before it converts the press to Copy/Paste.
+        let physical_key = match event.physical_key {
+            PhysicalKey::Code(KeyCode::KeyC) => Some(egui::Key::C),
+            PhysicalKey::Code(KeyCode::KeyV) => Some(egui::Key::V),
+            _ => None,
+        };
+        let key = match &event.logical_key {
+            Key::Character(text) => egui::Key::from_name(text.as_str()).or(physical_key),
+            Key::Unidentified(_) => physical_key,
+            _ => None,
+        };
+        let Some(key @ (egui::Key::C | egui::Key::V)) = key else {
+            return false;
+        };
+        if !self.desktop.accepts_settings_shortcuts(self.input.egui_ctx()) {
+            return false;
+        }
+        if !event.repeat {
+            self.input.egui_input_mut().events.push(egui::Event::Key {
+                key,
+                physical_key,
+                pressed: true,
+                repeat: false,
+                modifiers,
+            });
+            self.window.request_redraw();
+        }
+        true
+    }
+
     async fn new(
         events: &ActiveEventLoop,
         proxy: EventLoopProxy<Wake>,
@@ -462,6 +570,16 @@ impl ApplicationHandler<Wake> for Runner {
         if studio.trace.is_some() && matches!(event, WindowEvent::MouseWheel { .. }) {
             studio.wheel_at.get_or_insert_with(Instant::now);
         }
+        if let WindowEvent::KeyboardInput {
+            event,
+            is_synthetic: false,
+            ..
+        } = &event
+        {
+            if studio.settings_shortcut(event) {
+                return;
+            }
+        }
         let response = studio.input.on_window_event(&studio.window, &event);
         if let WindowEvent::Focused(focused) = event {
             if studio.trace.is_some() {
@@ -515,11 +633,18 @@ impl ApplicationHandler<Wake> for Runner {
         }
     }
 
-    fn user_event(&mut self, _: &ActiveEventLoop, event: Wake) {
+    fn user_event(&mut self, _events: &ActiveEventLoop, event: Wake) {
         let Some(studio) = &mut self.studio else {
             return;
         };
         match event {
+            #[cfg(target_os = "macos")]
+            Wake::Quit => {
+                studio.window.set_minimized(false);
+                studio.window.focus_window();
+                let id = studio.window.id();
+                return self.window_event(_events, id, WindowEvent::CloseRequested);
+            }
             Wake::Repaint(at, pass) => {
                 if studio.occluded {
                     return;

@@ -111,8 +111,13 @@ impl PreparedAnalyticBody {
         }
 
         // 1. `little_head`: 197-vertex 3-ring structured head mesh on 194-pt landmarks.
-        let (head_pass, head_avail, head_reason) =
-            StructuredHeadPass::build(analysis, p.little_head, active_face, &mut upstream_forward)?;
+        let (head_pass, head_avail, head_reason) = StructuredHeadPass::build(
+            analysis,
+            p.little_head,
+            active_face,
+            &masks,
+            &mut upstream_forward,
+        )?;
         let head_applied = head_pass.is_some();
         if let Some(hp) = head_pass {
             stages.push(AnalyticStage::Head(hp));
@@ -148,7 +153,8 @@ impl PreparedAnalyticBody {
                 Ok(Some(cur))
             })?;
         let swan_applied = swan_op.is_some();
-        if let Some(op) = swan_op {
+        if let Some(mut op) = swan_op {
+            op.prepare_substeps(sw, sh, &masks);
             stages.push(AnalyticStage::Op(op));
         }
         outcomes.push(AnalyticFeatureOutcome {
@@ -162,7 +168,8 @@ impl PreparedAnalyticBody {
         // 3. `right_shoulder`
         let (rs_op, rs_avail, rs_reason) = build_right_shoulder(&scene, p.right_shoulder);
         let rs_applied = rs_op.is_some();
-        if let Some(op) = rs_op {
+        if let Some(mut op) = rs_op {
+            op.prepare_substeps(sw, sh, &masks);
             stages.push(AnalyticStage::Op(op));
         }
         outcomes.push(AnalyticFeatureOutcome {
@@ -176,7 +183,8 @@ impl PreparedAnalyticBody {
         // 4. `shoulder_width`
         let (sw_op, sw_avail, sw_reason) = build_shoulder_width(&scene, p.shoulder_width);
         let sw_applied = sw_op.is_some();
-        if let Some(op) = sw_op {
+        if let Some(mut op) = sw_op {
+            op.prepare_substeps(sw, sh, &masks);
             stages.push(AnalyticStage::Op(op));
         }
         outcomes.push(AnalyticFeatureOutcome {
@@ -190,7 +198,8 @@ impl PreparedAnalyticBody {
         // 5. `slim_arm`
         let (arm_op, arm_avail, arm_reason) = build_slim_arm(&scene, p.slim_arm);
         let arm_applied = arm_op.is_some();
-        if let Some(op) = arm_op {
+        if let Some(mut op) = arm_op {
+            op.prepare_substeps(sw, sh, &masks);
             stages.push(AnalyticStage::Op(op));
         }
         outcomes.push(AnalyticFeatureOutcome {
@@ -213,7 +222,8 @@ impl PreparedAnalyticBody {
         } else {
             let (waist_op, waist_avail, waist_reason) = build_slim_waist(&scene, p.slim_waist);
             let waist_applied = waist_op.is_some();
-            if let Some(op) = waist_op {
+            if let Some(mut op) = waist_op {
+                op.prepare_substeps(sw, sh, &masks);
                 stages.push(AnalyticStage::Op(op));
             }
             outcomes.push(AnalyticFeatureOutcome {
@@ -229,7 +239,8 @@ impl PreparedAnalyticBody {
         let (legs_op, thigh_avail, calf_avail, thigh_reason, calf_reason) =
             build_slim_legs(&scene, p.thigh, p.calf);
         let legs_has_op = legs_op.is_some();
-        if let Some(op) = legs_op {
+        if let Some(mut op) = legs_op {
+            op.prepare_substeps(sw, sh, &masks);
             stages.push(AnalyticStage::Op(op));
         }
         outcomes.push(AnalyticFeatureOutcome {
@@ -250,7 +261,8 @@ impl PreparedAnalyticBody {
         // 8. `chest_enlarge`
         let (ce_op, ce_avail, ce_reason) = build_chest_enlarge(&scene, p.chest_enlarge);
         let ce_applied = ce_op.is_some();
-        if let Some(op) = ce_op {
+        if let Some(mut op) = ce_op {
+            op.prepare_substeps(sw, sh, &masks);
             stages.push(AnalyticStage::Op(op));
         }
         outcomes.push(AnalyticFeatureOutcome {
@@ -264,7 +276,8 @@ impl PreparedAnalyticBody {
         // 9. `hips`
         let (hips_op, hips_avail, hips_reason) = build_hips(&scene, p.hips);
         let hips_applied = hips_op.is_some();
-        if let Some(op) = hips_op {
+        if let Some(mut op) = hips_op {
+            op.prepare_substeps(sw, sh, &masks);
             stages.push(AnalyticStage::Op(op));
         }
         outcomes.push(AnalyticFeatureOutcome {
@@ -278,7 +291,8 @@ impl PreparedAnalyticBody {
         // 10. `chest_lift`
         let (cl_op, cl_avail, cl_reason) = build_chest_lift(&scene, p.chest_lift);
         let cl_applied = cl_op.is_some();
-        if let Some(op) = cl_op {
+        if let Some(mut op) = cl_op {
+            op.prepare_substeps(sw, sh, &masks);
             stages.push(AnalyticStage::Op(op));
         }
         outcomes.push(AnalyticFeatureOutcome {
@@ -301,7 +315,8 @@ impl PreparedAnalyticBody {
         } else {
             let (fl_op, fl_avail, fl_reason) = build_body_fluency(&scene, p.body_fluency);
             let fl_applied = fl_op.is_some();
-            if let Some(op) = fl_op {
+            if let Some(mut op) = fl_op {
+                op.prepare_substeps(sw, sh, &masks);
                 stages.push(AnalyticStage::Op(op));
             }
             outcomes.push(AnalyticFeatureOutcome {
@@ -325,7 +340,8 @@ impl PreparedAnalyticBody {
         } else {
             let (wl_op, wl_avail, wl_reason) = build_vertical_torso(&scene, p.waist_len, true);
             let wl_applied = wl_op.is_some();
-            if let Some(op) = wl_op {
+            if let Some(mut op) = wl_op {
+                op.prepare_substeps(sw, sh, &masks);
                 stages.push(AnalyticStage::Op(op));
             }
             outcomes.push(AnalyticFeatureOutcome {
@@ -350,7 +366,8 @@ impl PreparedAnalyticBody {
             let (ub_op, ub_avail, ub_reason) =
                 build_vertical_torso(&scene, p.upper_body_len, false);
             let ub_applied = ub_op.is_some();
-            if let Some(op) = ub_op {
+            if let Some(mut op) = ub_op {
+                op.prepare_substeps(sw, sh, &masks);
                 stages.push(AnalyticStage::Op(op));
             }
             outcomes.push(AnalyticFeatureOutcome {

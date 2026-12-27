@@ -28,6 +28,20 @@ fn resolve_pair(master: f32, left: Option<f32>, right: Option<f32>) -> anyhow::R
 }
 
 impl AdjustParams {
+    /// Normalized [coarse, detail] per region; old child-only edits remain active.
+    pub fn clothes_bands(&self) -> [[f32; 2]; 2] {
+        if let Some(v) = self.retouch_clothes_v2 {
+            let [t, tc, td, b, bc, bd] = v.map(|x| x / 100.0);
+            return [[t * tc, t * td], [b * bc, b * bd]];
+        }
+        let region = |c: f32, d: f32| [
+            ((self.retouch_clothes_coarse + c) / 100.0_f32).clamp(0.0, 1.0),
+            ((self.retouch_clothes_detail + d) / 100.0_f32).clamp(0.0, 1.0),
+        ];
+        [region(self.retouch_clothes_top_coarse, self.retouch_clothes_top_detail),
+         region(self.retouch_clothes_bottom_coarse, self.retouch_clothes_bottom_detail)]
+    }
+
     /// Includes the revision itself so v1 readers can reject even a marker-only request.
     pub fn has_reshape_sides(&self) -> bool {
         self.reshape_sides_version.is_some() || self.has_reshape_overrides()
@@ -285,6 +299,15 @@ pub struct AdjustParams {
     pub apply_curve: f32,  // 1=apply tone curves, 0=skip (reference underlay)
     pub skin_smooth: f32,  // 0..100 磨皮（频分，脸区蒙版）
     pub active_face: f32,  // -1 = all faces, else face index
+    /// 0 = uniform beauty across faces, 1 = automatic per-role adaptive beauty protection
+    #[serde(default)]
+    pub role_beauty_enabled: f32,
+    /// Role group filter tab: 0 = All, 1 = Female, 2 = Male, 3 = Child, 4 = Elder
+    #[serde(default)]
+    pub active_role_filter: u8,
+    /// Per-face manual role overrides (`face_idx 0..16`: 0 = Auto, 1..4 = Female/Male/Child/Elder)
+    #[serde(default)]
+    pub face_role_overrides: [u8; 16],
     pub blemish: f32,      // 0..100 祛斑祛痘（负向高频抑制）
     pub keep_texture: f32, // 0..100 旧工程质感保留参数
     pub neutral_gray_stereoscopic: f32, // 0..100 中性灰立体
@@ -297,10 +320,8 @@ pub struct AdjustParams {
     pub retouch_textured_smooth: f32,
     pub retouch_neutral_gray: f32,
     pub retouch_blemish: f32,
-    pub retouch_blemish_legacy: f32,  // 0..100 祛斑祛痘(老)（第一版教师模型）
     pub retouch_acne: f32,            // 0..100 祛痘子项（默认100）
     pub retouch_spot: f32,            // 0..100 祛斑子项（默认100）
-    pub retouch_blemish_texture: f32, // 0..100 祛斑祛痘质感保留（默认0）
     pub retouch_nasolabial_folds: f32,
     pub retouch_face_skin_unify: f32,
     #[serde(rename = "retouchBodyHLSmooth")]
@@ -331,12 +352,15 @@ pub struct AdjustParams {
     pub retouch_contour_lighting: f32,                 // 0..100 轮廓光影
     pub retouch_teeth_blemish: f32,               // 0..100 牙齿祛瑕疵/修复
     pub retouch_teeth_edge: f32,               // 0..100 牙齿边缘补齐
-    pub retouch_hair_flyaway: f32,                // 0..100 祛背景碎发
+    pub retouch_hair_remove: f32,        // 0..100 AI 祛碎发总强度
+    pub retouch_hair_remove_bg: f32,     // 0..100 祛碎发-背景区域权重（默认100）
+    pub retouch_hair_remove_person: f32, // 0..100 祛碎发-人物区域权重（默认100）
+    pub retouch_hair_flyaway: f32,                // 0..100 祛背景碎发（旧配方兼容）
     pub retouch_hair_smooth: f32,        // 0..100 头发柔顺
     pub retouch_hair_gloss: f32,         // 0..100 头发光泽
     pub retouch_hair_gray: f32,          // 0..100 祛白发
     pub retouch_hair_part: f32,          // 0..100 发缝填充
-    pub retouch_hair_strand: f32,        // 0..100 祛人物碎发 / 发丝调整
+    pub retouch_hair_strand: f32,        // 0..100 祛人物碎发（旧配方兼容）
     pub retouch_hair_color_unify: f32,   // -100..100 发色统一 (+: Pos / -: Neg)
     pub retouch_clothes_detail: f32,     // 0..100 衣服祛细褶皱
     pub retouch_clothes_coarse: f32,     // 0..100 衣服祛粗褶皱
@@ -466,7 +490,7 @@ pub struct AdjustParams {
     pub skin_tone_preset: f32,       // 0..8 肤色选择 (0=无, 1..8=粉白皮..冷棕古铜)
     pub skin_tone_preset_amount: f32, // 0..100 肤色选择程度
     pub face_hl_smooth: f32,         // 0..100 高低频磨皮（脸部）
-    pub face_hl_high: f32,           // 0..100 高低频磨皮-高频 (default 55)
+    pub face_hl_high: f32,           // 0..100 高低频磨皮-高频 (default 50)
     pub face_hl_low: f32,            // 0..100 高低频磨皮-低频 (default 50)
     pub face_moisturize: f32,        // 0..100 水润磨皮（脸部）
     pub body_moisturize: f32,        // 0..100 水润磨皮（身体）
@@ -539,7 +563,7 @@ pub struct AdjustParams {
     pub retouch_glasses_glare: f32,           // 0..100 眼镜祛反光
     pub retouch_eyelid_tape: f32,           // 0..100 祛双眼皮贴
     // ---- Track D: Body HLF sub-sliders, Retouch L/R splits & Beard protection, Eye/Brow L/R splits ----
-    pub body_hl_high: f32,           // 0..100 身体高低频-高频 (default 55)
+    pub body_hl_high: f32,           // 0..100 身体高低频-高频 (default 50)
     pub body_hl_low: f32,            // 0..100 身体高低频-低频 (default 50)
     pub retouch_nasolabial_folds_left: f32,       // 0..100 祛法令纹-左
     pub retouch_nasolabial_folds_right: f32,      // 0..100 祛法令纹-右
@@ -581,6 +605,9 @@ pub struct AdjustParams {
     pub retouch_clothes_top_detail: f32,
     pub retouch_clothes_bottom_coarse: f32,
     pub retouch_clothes_bottom_detail: f32,
+    /// Top then bottom: [master, coarse, detail] percentages. None selects legacy controls.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retouch_clothes_v2: Option<[f32; 6]>,
     // ---- Track F (#76a): Lateral Hair Volume (master + L/R) ----
     pub hair_volume: f32,            // -100..100 发量调整
     pub hair_volume_left: f32,       // -100..100 发量调整-左
@@ -629,10 +656,37 @@ pub struct AdjustParams {
     pub retouch_foot_veins: f32,     // 0..100 #79b 脚部祛青筋
     pub retouch_stretch_marks: f32,  // 0..100 #20b 祛妊娠纹
     pub retouch_teeth_repair: f32,   // 0..100 #62b 牙齿修复
-    pub retouch_eyelid: f32,         // 0..100 #68c 双眼皮生成
+    pub retouch_eyelid: f32,                 // 0..100 #68c 双眼皮生成
+    pub retouch_eyelid_style: f32,           // 0=自然平扇, 1=开扇, 2=平行, 3=欧美, 4=新月, 5=单眼皮
+    pub retouch_eyelid_width: f32,           // 0..100 双眼皮宽度 (默认 50)
+    pub retouch_eyelid_length: f32,          // 0..100 双眼皮长度 (默认 50)
+    pub retouch_eyelid_medial_height: f32,   // 0..100 眼头高度 (默认 50)
+    pub retouch_eyelid_lateral_height: f32,  // 0..100 眼尾高度 (默认 50)
+    pub retouch_eyelid_medial_length: f32,   // 0..100 眼头长度 (默认 50)
+    pub retouch_eyelid_lateral_length: f32,  // 0..100 眼尾长度 (默认 50)
     pub retouch_makeup_removal: f32, // 0..100 #42b 妆容减淡
     pub retouch_clavicle: f32,       // 0..100 #37a 锁骨增强
     pub retouch_plump: f32,          // 0..100 #58e 面部丰盈
     pub retouch_jawline: f32,        // 0..100 #20a 下颌线增强
     pub retouch_tattoo_remove: f32,  // 0..100 #20e AI 祛纹身
+    // ---- Global Physical Film 3D LUT & 200B Lab Reference Color Match ----
+    /// 0 = Off, 1..=31 = Built-in Spectral Film 3D LUT, 1000 = Custom imported `.cube` path.
+    pub global_lut_id: f32,
+    /// 0..100 Global 3D LUT blend strength (default 100).
+    pub global_lut_strength: f32,
+    /// Input color space for external custom 3D LUTs (0=sRGB, 1=Linear, 2=ProPhoto RGB γ1.8, 3=Sony S-Log3, 4=ARRI LogC3).
+    pub global_lut_color_space: f32,
+    /// Compact 200B zero-pixel Lab 7-quantile + (a*, b*) reference color match descriptor.
+    pub color_match_stats: crate::color_match::ColorMatchStats,
+    /// 0..100 Reference color match intensity (default 0 = off).
+    pub color_match_strength: f32,
+    /// 0..100 Portrait skin-tone protection during reference color match (default 65).
+    pub color_match_skin_protect: f32,
+    // ---- Native Sony `.ARW` SR2 & Donor `.ARW` Camera Look ----
+    /// 0 = Off, 1..=12 = Sony Creative Look (`ST/PT/NT/VV/VV2/FL/FL2/FL3/IN/SH/BW/SE`).
+    pub creative_look_id: f32,
+    /// 0..100 Whole-image Creative Look blend strength (default 100).
+    pub creative_look_strength: f32,
+    /// Illuminant chroma mode: 0 = Auto, 1 = Daylight, 2 = Warm, 3 = Fluorescent.
+    pub creative_look_illuminant: f32,
 }

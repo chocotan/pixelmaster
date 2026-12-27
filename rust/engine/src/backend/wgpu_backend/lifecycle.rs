@@ -64,8 +64,15 @@ impl WgpuBackend {
             &decoded.pixels_f16,
             decoded.encoding,
         )?;
+        let source_color_match_stats =
+            crate::color_match::ColorMatchStats::from_decoded_image(decoded).ok();
+        let preserved_lut_path = state.global_lut_path.clone();
+        let preserved_creative_look = state.creative_look_source.clone();
         *state = BackendState {
             source: Some(source),
+            source_color_match_stats,
+            global_lut_path: preserved_lut_path,
+            creative_look_source: preserved_creative_look,
             ..Default::default()
         };
         Ok(())

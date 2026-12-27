@@ -63,7 +63,6 @@ pub fn photo_analysis_covers(analysis: &PhotoAnalysis, req: &AnalysisRequirement
             AnalysisComponent::LocalToneBank => analysis.local_tone_bank.is_some(),
             AnalysisComponent::FaceFlows => {
                 analysis.context.faces.is_empty()
-                    || !analysis.face_flows.is_empty()
                     || !analysis.face_smooth_flows.is_empty()
             }
             AnalysisComponent::BodyShapingMaterials => {

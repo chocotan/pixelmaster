@@ -15,7 +15,7 @@ pub(super) struct DiskReservation {
     bytes: u64,
     path: PathBuf,
     file: Mutex<Option<File>>,
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))]
     name: Mutex<Option<Arc<dyn Send + Sync>>>,
     external_lease: Mutex<Option<Box<dyn Send + Sync>>>,
 }
@@ -46,7 +46,7 @@ impl RawDiskQuota {
         Ok(self.reserve(path,bytes)?)
     }
     pub(super) fn reserve(&self,path:&Path,bytes:u64)->Result<Arc<DiskReservation>> {
-        ensure!(cfg!(unix),"RAW disk quota requires verified Unix file identity");
+        ensure!(cfg!(any(unix, target_os = "windows")),"RAW disk quota requires verified file identity");
         let external = {
             let u = self.0.lock().unwrap_or_else(|p| p.into_inner());
             ensure!(bytes <= u.limit.saturating_sub(u.used), "RAW retained disk quota exceeded");
@@ -69,32 +69,30 @@ impl RawDiskQuota {
         ensure!(matches!(std::fs::symlink_metadata(path),Err(e) if e.kind()==std::io::ErrorKind::NotFound),"RAW spool path must be exclusive and unused");
         u.used+=bytes;u.peak=u.peak.max(u.used);
         Ok(Arc::new(DiskReservation{quota:self.clone(),bytes,path:path.to_owned(),file:Mutex::new(None),
-            #[cfg(target_os="linux")] name:Mutex::new(None),
+            #[cfg(any(target_os="linux", target_os="windows", target_os="macos"))] name:Mutex::new(None),
             external_lease: Mutex::new(external_lease)}))
     }
 }
 impl DiskReservation {pub(super) fn path(&self)->&Path {&self.path}}
 impl RawDiskLease for DiskReservation {
-    #[cfg(target_os="linux")]
+    #[cfg(any(target_os="linux", target_os="windows", target_os="macos"))]
     fn bind_name_lease(&self,name:Arc<dyn Send + Sync>)->Result<()> {
         let mut binding=self.name.lock().unwrap_or_else(|p|p.into_inner());
         ensure!(binding.is_none(),"RAW disk name lease already bound");
         *binding=Some(name);Ok(())
     }
     fn bind_file(&self,file:&File)->Result<()> {
-        #[cfg(target_os="linux")]
+        #[cfg(any(target_os="linux", target_os="windows", target_os="macos"))]
         ensure!(self.name.lock().unwrap_or_else(|p|p.into_inner()).is_some(),"RAW disk FD requires retained name lease");
         let mut binding=self.file.lock().unwrap_or_else(|p|p.into_inner());
         ensure!(binding.is_none(),"RAW disk lease already bound");
         *binding=Some(file.try_clone()?);
-        #[cfg(target_os="linux")] {
+        #[cfg(unix)] {
             use std::os::unix::fs::MetadataExt;
             ensure!(file.metadata()?.nlink()==0,"RAW quota requires anonymous backing");
         }
-        #[cfg(all(unix,not(target_os="linux")))] {
-            use std::os::unix::fs::MetadataExt;
-            let fd=file.metadata()?;let path=std::fs::symlink_metadata(&self.path)?;
-            ensure!(path.is_file()&&fd.dev()==path.dev()&&fd.ino()==path.ino(),"RAW quota spool identity changed");
+        #[cfg(target_os="windows")] {
+            crate::private_spool::windows_private_file(file)?;
         }
         Ok(())
     }
@@ -107,14 +105,21 @@ impl Drop for DiskReservation {
             match &file {
                 Some(file)=>file.metadata().is_ok_and(|m|m.nlink()==0),
                 // No bound FD means no allocated backing; foreign guard names are never ours.
-                #[cfg(target_os="linux")]
                 None=>true,
-                #[cfg(not(target_os="linux"))]
-                None=>matches!(std::fs::symlink_metadata(&self.path),Err(e) if e.kind()==std::io::ErrorKind::NotFound),
             }
         };
-        #[cfg(not(unix))] let released=false;
+        #[cfg(target_os="windows")] let released={
+            match &file {
+                // Handle opened with FILE_FLAG_DELETE_ON_CLOSE releases disk when dropped below.
+                Some(file)=>crate::private_spool::windows_private_file(file).is_ok(),
+                // No bound handle means no allocated backing, regardless of a foreign collision.
+                None=>true,
+            }
+        };
+        #[cfg(not(any(unix, target_os="windows")))] let released=false;
         drop(file);
+        #[cfg(any(target_os="linux", target_os="windows", target_os="macos"))]
+        drop(self.name.get_mut().unwrap_or_else(|p|p.into_inner()).take());
         let ext_lease = self.external_lease.get_mut().unwrap_or_else(|p| p.into_inner()).take();
         if released {
             self.quota.0.lock().unwrap_or_else(|p| p.into_inner()).used -= self.bytes;

@@ -175,7 +175,8 @@ impl ConsumerPlan {
         let e = u64::from(self.edge);
         // ca: max radius 5; clean: max radius 6. Six input planes, plus the
         // disjoint finish guide, never a bounding box across the full source.
-        let packed = 7 * (e + 12).pow(2) * 8;
+        let halo = 12;
+        let packed = 7 * (e + halo).pow(2) * 8;
         let output = e * e * 8;
         let textures = e * e * 40; // working4 + fields16 + four mask taps16 + final4
         let queue_uploads = (e * 16).div_ceil(256) * 256 * e * 3;

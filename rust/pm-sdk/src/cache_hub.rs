@@ -19,19 +19,9 @@ use std::sync::{Arc, Mutex};
 use std::time::SystemTime;
 
 pub(crate) fn system_total_ram_bytes() -> u64 {
-    #[cfg(target_os = "linux")]
-    if let Ok(text) = fs::read_to_string("/proc/meminfo") {
-        for line in text.lines() {
-            if let Some(rest) = line.strip_prefix("MemTotal:") {
-                if let Some(kb) = rest
-                    .split_whitespace()
-                    .next()
-                    .and_then(|tok| tok.parse::<u64>().ok())
-                {
-                    return kb.saturating_mul(1024);
-                }
-            }
-        }
+    #[cfg(any(target_os = "linux", windows))]
+    if let Some(bytes) = pm_render_contract::memory::total_ram() {
+        return bytes as u64;
     }
     #[cfg(target_os = "macos")]
     if let Some(bytes) = crate::runtime::gpu_budget::macos_physical_ram_bytes() {
@@ -148,7 +138,10 @@ impl SessionCacheHub {
         let (cache_root, store, spool_dir) = if let Some(dir) = cache_dir {
             let store_root = dir.join("pm-cache");
             let spool_dir = store_root.join("spools");
-            let opened = CacheStore::open(&store_root).ok().map(Arc::new);
+            let opened = CacheStore::open(&store_root)
+                .inspect_err(|e| eprintln!("[pm-sdk] cache {}: {e:#}", store_root.display()))
+                .ok()
+                .map(Arc::new);
             if opened.is_some() {
                 let _ = fs::create_dir_all(&spool_dir);
             }
@@ -312,7 +305,9 @@ impl SessionCacheHub {
         if config.backend == crate::Backend::Cpu || pm_ai::session::pm_ai_cpu_enabled() {
             return Ok(());
         }
-        #[cfg(all(target_os = "linux", feature = "wgpu-backend"))]
+        #[cfg(all(feature = "wgpu-backend", any(
+            target_os = "linux", target_os = "windows", all(target_os = "macos", target_arch = "aarch64")
+        )))]
         if self.renderer_identity().is_none() {
             // request_device can skip the first adapter. Hand off the usable renderer to Session.
             let mut pending = self.pending_renderer.lock().unwrap_or_else(|p| p.into_inner());
@@ -502,7 +497,16 @@ impl SessionCacheHub {
             }
             return Ok(Some((pm_cache::sha256_bytes(&serde_json::to_vec(&identities)?), None)));
         }
-        read(&pm_ai::model_paths::resolve_retouch_paths(dir, preset.key()).model)
+        let path = pm_ai::model_paths::resolve_retouch_paths(dir, preset.key()).model;
+        let Some(primary) = read(&path)? else { return Ok(None); };
+        if preset == pm_ai::retouch_endpoint::RetouchPreset::GlassesGlare {
+            if let Some(gate) = pm_ai::retouch_endpoint::glasses::gate_path(&path)? {
+                let Some(gate) = read(&gate)? else { return Ok(None); };
+                let pair = pm_cache::sha256_bytes(&serde_json::to_vec(&(primary.1, gate))?);
+                return Ok(Some((primary.0, Some(pair))));
+            }
+        }
+        Ok(Some(primary))
     }
 
     pub(crate) fn retouch_stage_digests(
@@ -558,6 +562,28 @@ impl SessionCacheHub {
             };
             return Ok(Some((m.0, Some(t.0))));
         }
+        if stage_id == crate::retouch::registry::StageId::EyelidEnhance && pm_ai::eyelid_v2::is_installed(dir) {
+            let Some(rem) = pm_ai::eyelid_v2::model_path(dir, pm_ai::eyelid_v2::Role::Remover) else {
+                return Ok(None);
+            };
+            let Some(gen_m) = pm_ai::eyelid_v2::model_path(dir, pm_ai::eyelid_v2::Role::Generator) else {
+                return Ok(None);
+            };
+            let Some(tpl) = pm_ai::eyelid_v2::template_path(dir) else {
+                return Ok(None);
+            };
+            let (Some(r), Some(g), Some(t)) = (read(&rem)?, read(&gen_m)?, read(&tpl)?) else {
+                return Ok(None);
+            };
+            let combined: [u8; 32] = {
+                use sha2::{Digest, Sha256};
+                let mut h = Sha256::new();
+                h.update(r.0);
+                h.update(g.0);
+                h.finalize().into()
+            };
+            return Ok(Some((combined, Some(t.0))));
+        }
         if matches!(
             stage_id,
             crate::retouch::registry::StageId::DoubleChin | crate::retouch::registry::StageId::DoubleChinShadow
@@ -581,6 +607,11 @@ impl SessionCacheHub {
                 return Ok(None);
             };
             return Ok(Some((m.0, Some(t.0))));
+        }
+        if stage_id == crate::retouch::registry::StageId::ClothesWrinkle {
+            let [guide, repair] = crate::ModelCatalogSnapshot::current_runtime()?.clothes_pair_paths(dir)?;
+            let (Some(g), Some(r)) = (read(&guide)?, read(&repair)?) else { return Ok(None) };
+            return Ok(Some((g.0, Some(r.0))));
         }
         if stage_id == crate::retouch::registry::StageId::NeckWrinkles && pm_ai::jw_v6::is_installed(dir) {
             let Some(m1) = pm_ai::jw_v6::m1_path(dir) else {
@@ -661,6 +692,17 @@ impl SessionCacheHub {
                 out.push(("face_deoil", (fast_strong_stamp(&model)?, Some(fast_strong_stamp(&tpl)?))));
                 continue;
             }
+            if spec.id == crate::retouch::registry::StageId::EyelidEnhance && pm_ai::eyelid_v2::is_installed(dir) {
+                let rem = pm_ai::eyelid_v2::model_path(dir, pm_ai::eyelid_v2::Role::Remover)
+                    .context("missing eyelid_remover.onnx")?;
+                let gen_m = pm_ai::eyelid_v2::model_path(dir, pm_ai::eyelid_v2::Role::Generator)
+                    .context("missing eyelid_generator.onnx")?;
+                let tpl = pm_ai::eyelid_v2::template_path(dir)
+                    .context("missing eyelid_gen.template.bin")?;
+                out.push(("eyelid_remover", (fast_strong_stamp(&rem)?, Some(fast_strong_stamp(&tpl)?))));
+                out.push(("eyelid_generator", (fast_strong_stamp(&gen_m)?, Some(fast_strong_stamp(&tpl)?))));
+                continue;
+            }
             if matches!(
                 spec.id,
                 crate::retouch::registry::StageId::DoubleChin
@@ -677,6 +719,11 @@ impl SessionCacheHub {
                 let tpl = pm_ai::sxb_v2::template_path(dir)
                     .context("missing SXB v2 template.bin")?;
                 out.push((key, (fast_strong_stamp(&model)?, Some(fast_strong_stamp(&tpl)?))));
+                continue;
+            }
+            if spec.id == crate::retouch::registry::StageId::ClothesWrinkle {
+                let [guide, repair] = crate::ModelCatalogSnapshot::current_runtime()?.clothes_pair_paths(dir)?;
+                out.push(("clothes_wrinkle_guide", (fast_strong_stamp(&guide)?, Some(fast_strong_stamp(&repair)?))));
                 continue;
             }
             if spec.id == crate::retouch::registry::StageId::NeckWrinkles && pm_ai::jw_v6::is_installed(dir) {
@@ -707,6 +754,12 @@ impl SessionCacheHub {
                 continue;
             }
             let path = pm_ai::model_paths::resolve_retouch_paths(dir, spec.preset.key()).model;
+            if spec.preset == pm_ai::retouch_endpoint::RetouchPreset::GlassesGlare {
+                if let Some(gate) = pm_ai::retouch_endpoint::glasses::gate_path(&path)? {
+                    let ext = external_weights_candidate(&gate).as_deref().map(fast_strong_stamp).transpose()?;
+                    out.push(("glasses_gate", (fast_strong_stamp(&gate)?, ext)));
+                }
+            }
             let stamp = fast_strong_stamp(&path)
                 .with_context(|| format!("active retouch model {}: {}", spec.preset.key(), path.display()))?;
             let ext = external_weights_candidate(&path).as_deref().map(fast_strong_stamp).transpose()?;
@@ -1372,9 +1425,7 @@ fn finish_analysis_digest(
         hasher.update(bytes);
     }
 
-    feed_flow_list(&mut hasher, &analysis.face_flows, true);
     feed_flow_list(&mut hasher, &analysis.face_smooth_flows, false);
-    feed_flow_list(&mut hasher, &analysis.body_slim_flows, false);
 
     hasher.update((analysis.body_shaping_materials.len() as u32).to_le_bytes());
     for m in &analysis.body_shaping_materials {
@@ -1454,9 +1505,7 @@ mod tests {
             retouch_patches: Vec::new(),
             slot_faces: [-1; 4],
             person_previews: std::array::from_fn(|_| None),
-            face_flows: Vec::new(),
             face_smooth_flows: Vec::new(),
-            body_slim_flows: Vec::new(),
             body_shaping_materials: Vec::new(),
         })
     }

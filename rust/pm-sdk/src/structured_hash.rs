@@ -31,7 +31,9 @@ pub(crate) fn recipe_hash(recipe: &crate::Recipe) -> Result<u64> {
         makeup_face_overrides,
         curves,
         local_curves,
+        local_pro_grading,
         dcp_profile_path,
+        global_lut_path,
         lens_profile_override,
     } = recipe;
     let local: std::collections::BTreeMap<_, _> = local_curves.iter().collect();
@@ -41,7 +43,9 @@ pub(crate) fn recipe_hash(recipe: &crate::Recipe) -> Result<u64> {
         makeup_face_overrides,
         curves,
         local,
+        local_pro_grading,
         dcp_profile_path,
+        global_lut_path,
         lens_profile_override,
     ))
 }

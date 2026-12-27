@@ -211,7 +211,8 @@ impl Desktop {
                     tabs(ui, r, e, photo, p);
                     188.
                 };
-                let (changed, mask_label) = adjustments(ui, r, e, photo, show_beauty, content_top);
+                let (changed, mask_label) =
+                    adjustments(ui, r, e, photo, show_beauty, content_top, &self.worker);
                 let changed = changed || beauty_toolbar_changed;
                 let photo_count = self
                     .doc
@@ -582,6 +583,7 @@ fn adjustments(
     photo: &mut PhotoEntry,
     show_beauty: bool,
     content_top: f32,
+    worker: &crate::render::Worker,
 ) -> (bool, Option<&'static str>) {
     let ctx = ui.ctx().clone();
     let mut changed_photo = false;
@@ -622,7 +624,7 @@ fn adjustments(
                     }
                 } else if local {
                     ui.add_space(12.);
-                    return e.masks.panel(ui, photo);
+                    return e.masks.panel(ui, photo, worker);
                 } else if let Some(info) = &e.info {
                     if adjust::panel(ui, photo, info, &mut e.picking_color) {
                         return PanelAction::Changed;

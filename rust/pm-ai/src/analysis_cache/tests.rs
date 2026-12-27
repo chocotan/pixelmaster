@@ -91,9 +91,7 @@ fn sample_analysis(previews: bool) -> PhotoAnalysis {
         } else {
             [None, None, None, None]
         },
-        face_flows: Vec::new(),
         face_smooth_flows: Vec::new(),
-        body_slim_flows: Vec::new(),
         body_shaping_materials: Vec::new(),
     }
 }
@@ -756,9 +754,7 @@ fn no_face_background_channel_preserved_and_large_buffers_compress() {
         retouch_patches: Vec::new(),
         slot_faces: [-1; 4],
         person_previews: [None, None, None, None],
-        face_flows: Vec::new(),
         face_smooth_flows: Vec::new(),
-        body_slim_flows: Vec::new(),
         body_shaping_materials: Vec::new(),
     };
 

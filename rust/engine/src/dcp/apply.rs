@@ -84,6 +84,33 @@ pub(super) fn mat3_lerp(a: [[f64; 3]; 3], b: [[f64; 3]; 3], g: f64) -> [[f64; 3]
     out
 }
 
+pub(super) fn mat3_blend3(
+    mats: [Option<[[f64; 3]; 3]>; 3],
+    weights: [f64; 3],
+) -> Option<[[f64; 3]; 3]> {
+    let mut sum_w = 0.0;
+    for i in 0..3 {
+        if mats[i].is_some() {
+            sum_w += weights[i].max(0.0);
+        }
+    }
+    if sum_w <= 1e-12 {
+        return mats[0].or(mats[1]).or(mats[2]);
+    }
+    let mut out = [[0.0; 3]; 3];
+    for i in 0..3 {
+        if let Some(m) = mats[i] {
+            let w = weights[i].max(0.0) / sum_w;
+            for r in 0..3 {
+                for c in 0..3 {
+                    out[r][c] += w * m[r][c];
+                }
+            }
+        }
+    }
+    Some(out)
+}
+
 pub(super) fn to_f32_mat(m: [[f64; 3]; 3]) -> [[f32; 3]; 3] {
     [
         [m[0][0] as f32, m[0][1] as f32, m[0][2] as f32],
@@ -120,6 +147,46 @@ impl HsvTable {
             sat_divisions: a.sat_divisions,
             val_divisions: a.val_divisions,
             srgb_value: a.srgb_value,
+            data,
+        })
+    }
+
+    /// Blend up to 3 illuminant HSV tables (`ProfileHueSatMapData1/2/3`) using normalized weights.
+    pub fn blend3(tables: [Option<&HsvTable>; 3], weights: [f64; 3]) -> Option<HsvTable> {
+        let first = tables[0].or(tables[1]).or(tables[2])?;
+        let dims = (first.hue_divisions, first.sat_divisions, first.val_divisions);
+        let mut active: Vec<(&HsvTable, f64)> = Vec::with_capacity(3);
+        let mut sum_w = 0.0;
+        for i in 0..3 {
+            if let Some(t) = tables[i] {
+                if (t.hue_divisions, t.sat_divisions, t.val_divisions) == dims {
+                    let w = weights[i].max(0.0);
+                    active.push((t, w));
+                    sum_w += w;
+                }
+            }
+        }
+        if active.len() == 1 || sum_w <= 1e-12 {
+            return Some(active[0].0.clone());
+        }
+        let n = first.data.len();
+        let mut data = vec![[0.0_f32; 3]; n];
+        for (table, w_raw) in &active {
+            let w = (*w_raw / sum_w) as f32;
+            if w <= 0.0 {
+                continue;
+            }
+            for (dst, src) in data.iter_mut().zip(&table.data) {
+                dst[0] += w * src[0];
+                dst[1] += w * src[1];
+                dst[2] += w * src[2];
+            }
+        }
+        Some(HsvTable {
+            hue_divisions: first.hue_divisions,
+            sat_divisions: first.sat_divisions,
+            val_divisions: first.val_divisions,
+            srgb_value: first.srgb_value,
             data,
         })
     }
@@ -391,14 +458,45 @@ impl ToneCurveLut {
 }
 
 impl DcpProfile {
-    /// Compute illuminant interpolation weight `g` in `[0, 1]` (`g = 1` -> illuminant 1).
+    /// True when the profile has 2 or 3 illuminants (requiring WB-dependent interpolation).
+    pub fn is_multi_illuminant(&self) -> bool {
+        self.has_triple_illuminant()
+            || self.color_matrix[1].is_some()
+            || self.forward_matrix[1].is_some()
+            || self.hue_sat_map[1].is_some()
+    }
+
+    /// True when the profile carries DNG 1.6 third-illuminant calibration data.
+    pub fn has_triple_illuminant(&self) -> bool {
+        self.color_matrix_3.is_some()
+            || self.forward_matrix_3.is_some()
+            || self.hue_sat_map_3.is_some()
+    }
+
+    fn illuminant_kelvin_tint(&self, idx: usize) -> (f64, f64) {
+        if let Some([x, y]) = self.illuminant_xy[idx] {
+            if let Some(wb) = crate::raw::solve_kelvin_tint([x as f32, y as f32]) {
+                return (wb.kelvin as f64, wb.tint as f64);
+            }
+        }
+        let code = match idx {
+            0 => self.illuminant[0],
+            1 => self.illuminant[1],
+            _ => self.illuminant_3,
+        };
+        (illuminant_kelvin(code), 0.0)
+    }
+
+    /// Compute dual-illuminant interpolation weight `g` in `[0, 1]` (`g = 1` -> illuminant 1).
     pub fn illuminant_weight(&self, kelvin: f64) -> f64 {
-        let has_two = self.color_matrix[1].is_some() || self.forward_matrix[1].is_some();
-        if !has_two || self.illuminant[1] == 0 {
+        let has_two = self.color_matrix[1].is_some()
+            || self.forward_matrix[1].is_some()
+            || self.hue_sat_map[1].is_some();
+        if !has_two || (self.illuminant[1] == 0 && self.illuminant_xy[1].is_none()) {
             return 1.0;
         }
-        let t1 = illuminant_kelvin(self.illuminant[0]);
-        let t2 = illuminant_kelvin(self.illuminant[1]);
+        let (t1, _) = self.illuminant_kelvin_tint(0);
+        let (t2, _) = self.illuminant_kelvin_tint(1);
         if (t1 - t2).abs() < 1.0 {
             return 1.0;
         }
@@ -408,8 +506,84 @@ impl DcpProfile {
         ((inv_t - inv_2) / (inv_1 - inv_2)).clamp(0.0, 1.0)
     }
 
-    /// Build the 3×3 matrix from LibRaw's linear sRGB (D65) to DNG Linear ProPhoto RGB (D50).
+    /// Compute normalized 3-illuminant interpolation weights `[w1, w2, w3]` (`w1 + w2 + w3 = 1`).
+    ///
+    /// For single- and dual-illuminant profiles this reduces bit-identically to `[g, 1 - g, 0]`.
+    /// For DNG 1.6 triple-illuminant profiles this implements DNG 1.6 inverse-squared-distance
+    /// weighting in `(min(1500 / T, 1), 0.005 * tint)` space with cubic smoothstep normalization.
+    pub fn illuminant_weights(&self, kelvin: f64, tint: f64) -> [f64; 3] {
+        if !self.has_triple_illuminant() {
+            let g = self.illuminant_weight(kelvin);
+            return [g, 1.0 - g, 0.0];
+        }
+        let coord = |t: f64, tn: f64| -> (f64, f64) {
+            (
+                (1500.0 / t.clamp(1500.0, 25000.0)).min(1.0),
+                0.005 * tn.clamp(-150.0, 150.0),
+            )
+        };
+        let p = coord(kelvin, tint);
+        let mut d2 = [0.0_f64; 3];
+        for i in 0..3 {
+            let (ti, tni) = self.illuminant_kelvin_tint(i);
+            let pi = coord(ti, tni);
+            let dx = p.0 - pi.0;
+            let dy = p.1 - pi.1;
+            d2[i] = dx * dx + dy * dy;
+            if d2[i] < 1e-12 {
+                let mut exact = [0.0_f64; 3];
+                exact[i] = 1.0;
+                return exact;
+            }
+        }
+        let inv = [1.0 / d2[0], 1.0 / d2[1], 1.0 / d2[2]];
+        let inv_sum = inv[0] + inv[1] + inv[2];
+        let smooth = inv.map(|v| {
+            let u = (v / inv_sum).clamp(0.0, 1.0);
+            u * u * (3.0 - 2.0 * u)
+        });
+        let s_sum = smooth[0] + smooth[1] + smooth[2];
+        if s_sum <= 1e-12 {
+            [inv[0] / inv_sum, inv[1] / inv_sum, inv[2] / inv_sum]
+        } else {
+            [smooth[0] / s_sum, smooth[1] / s_sum, smooth[2] / s_sum]
+        }
+    }
+
+    /// Resolve the interpolated `ProfileHueSatMap` for normalized illuminant weights `[w1, w2, w3]`.
+    pub(super) fn resolved_hue_sat_map(&self, weights: [f64; 3]) -> Option<HsvTable> {
+        if !self.has_triple_illuminant() {
+            return match (&self.hue_sat_map[0], &self.hue_sat_map[1]) {
+                (Some(a), Some(b)) => HsvTable::blend(a, b, weights[0]).or_else(|| Some(a.clone())),
+                (Some(a), None) => Some(a.clone()),
+                (None, Some(b)) => Some(b.clone()),
+                (None, None) => None,
+            };
+        }
+        HsvTable::blend3(
+            [
+                self.hue_sat_map[0].as_ref(),
+                self.hue_sat_map[1].as_ref(),
+                self.hue_sat_map_3.as_ref(),
+            ],
+            weights,
+        )
+    }
+
+    /// Build the 3×3 matrix from LibRaw's linear sRGB (D65) to DNG Linear ProPhoto RGB (D50)
+    /// for single- or dual-illuminant profiles (`g = 1` -> illuminant 1).
+    #[cfg(test)]
     pub(super) fn srgb_to_prophoto_matrix(&self, raw_meta: Option<&RawColorMeta>, g: f64) -> [[f32; 3]; 3] {
+        self.srgb_to_prophoto_matrix_weighted(raw_meta, [g, 1.0 - g, 0.0])
+    }
+
+    /// Build the 3×3 matrix from LibRaw's linear sRGB (D65) to DNG Linear ProPhoto RGB (D50)
+    /// using normalized single-, dual-, or DNG 1.6 triple-illuminant weights.
+    pub(super) fn srgb_to_prophoto_matrix_weighted(
+        &self,
+        raw_meta: Option<&RawColorMeta>,
+        weights: [f64; 3],
+    ) -> [[f32; 3]; 3] {
         let fallback_in = mat3_mul(
             XYZ_D50_TO_PROPHOTO,
             mat3_mul(BRADFORD_D65_TO_D50, SRGB_TO_XYZ_D65),
@@ -435,9 +609,14 @@ impl DcpProfile {
 
         // Camera WB-neutral RGB -> XYZ D50 via ForwardMatrix (preferred) or ColorMatrix
         let cam_to_xyz_d50 = if let Some(fm1) = self.forward_matrix[0] {
-            let fm = match self.forward_matrix[1] {
-                Some(fm2) => mat3_lerp(fm1, fm2, g),
-                None => fm1,
+            let fm = if self.has_triple_illuminant() {
+                mat3_blend3([Some(fm1), self.forward_matrix[1], self.forward_matrix_3], weights)
+                    .unwrap_or(fm1)
+            } else {
+                match self.forward_matrix[1] {
+                    Some(fm2) => mat3_lerp(fm1, fm2, weights[0]),
+                    None => fm1,
+                }
             };
             // Ensure exact D50 white-point neutrality for [1, 1, 1]
             let w = mat3_mul_vec(fm, [1.0, 1.0, 1.0]);
@@ -454,9 +633,14 @@ impl DcpProfile {
                 fm
             }
         } else if let Some(cm1) = self.color_matrix[0] {
-            let cm = match self.color_matrix[1] {
-                Some(cm2) => mat3_lerp(cm1, cm2, g),
-                None => cm1,
+            let cm = if self.has_triple_illuminant() {
+                mat3_blend3([Some(cm1), self.color_matrix[1], self.color_matrix_3], weights)
+                    .unwrap_or(cm1)
+            } else {
+                match self.color_matrix[1] {
+                    Some(cm2) => mat3_lerp(cm1, cm2, weights[0]),
+                    None => cm1,
+                }
             };
             let Some(inv_cm) = mat3_inv(cm) else {
                 return to_f32_mat(fallback_in);
@@ -501,13 +685,26 @@ impl DcpProfile {
     }
 
     /// Apply this `.dcp` profile using an explicit active white-balance `kelvin_override`
-    /// (falling back to `base.as_shot_wb` when `None` or `<= 0`) for dual-illuminant interpolation.
+    /// (falling back to `base.as_shot_wb` when `None` or `<= 0`) for dual-/triple-illuminant interpolation.
     pub fn apply_to_decoded_with_kelvin(
         &self,
         base: &DecodedImage,
         raw_meta: Option<&RawColorMeta>,
         amount: f32,
         kelvin_override: Option<f32>,
+    ) -> DecodedImage {
+        self.apply_to_decoded_with_wb(base, raw_meta, amount, kelvin_override, None)
+    }
+
+    /// Apply this `.dcp` profile using explicit active white-balance `(kelvin_override, tint_override)`
+    /// (falling back to `base.as_shot_wb` when omitted) for DNG 1.4 dual- and DNG 1.6 triple-illuminant interpolation.
+    pub fn apply_to_decoded_with_wb(
+        &self,
+        base: &DecodedImage,
+        raw_meta: Option<&RawColorMeta>,
+        amount: f32,
+        kelvin_override: Option<f32>,
+        tint_override: Option<f32>,
     ) -> DecodedImage {
         let blend_k = (amount / 100.0).clamp(0.0, 2.0);
         if blend_k <= 1e-5 {
@@ -532,22 +729,30 @@ impl DcpProfile {
                     .filter(|k| k.is_finite() && *k > 0.0)
             })
             .unwrap_or(5500.0);
-        let g = self.illuminant_weight(kelvin);
-        let m_in = self.srgb_to_prophoto_matrix(
+        let tint = tint_override
+            .filter(|t| t.is_finite())
+            .map(|t| t as f64)
+            .unwrap_or_else(|| {
+                if kelvin_override.is_some_and(|k| k.is_finite() && k > 0.0) {
+                    0.0
+                } else {
+                    base.as_shot_wb
+                        .map(|wb| wb.tint as f64)
+                        .filter(|t| t.is_finite())
+                        .unwrap_or(0.0)
+                }
+            });
+        let weights = self.illuminant_weights(kelvin, tint);
+        let m_in = self.srgb_to_prophoto_matrix_weighted(
             if base.is_linear() { raw_meta } else { None },
-            g,
+            weights,
         );
         let m_out = to_f32_mat(mat3_mul(
             XYZ_D65_TO_SRGB,
             mat3_mul(BRADFORD_D50_TO_D65, PROPHOTO_TO_XYZ_D50),
         ));
 
-        let hue_sat = match (&self.hue_sat_map[0], &self.hue_sat_map[1]) {
-            (Some(a), Some(b)) => HsvTable::blend(a, b, g).or_else(|| Some(a.clone())),
-            (Some(a), None) => Some(a.clone()),
-            (None, Some(b)) => Some(b.clone()),
-            (None, None) => None,
-        };
+        let hue_sat = self.resolved_hue_sat_map(weights);
         let look = self.look_table.as_ref();
         let curve = self.tone_curve.as_deref().map(ToneCurveLut::from_points);
         let exp_scale = 2.0f32.powf(self.baseline_exposure_offset as f32);

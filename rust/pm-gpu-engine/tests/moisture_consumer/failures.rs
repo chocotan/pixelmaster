@@ -1,6 +1,6 @@
 use super::*;
 use anyhow::{bail, Result};
-use pm_gpu_engine::export::{portrait_checkpoint::CheckpointMemory, SourceWindow};
+use pm_gpu_engine::export::SourceWindow;
 use pm_render_contract::RenderExtent;
 fn build_pyramid(
     ctx: &GpuContext,
@@ -279,27 +279,14 @@ fn failure_matrix_preserves_accepted_reader_and_shared_quotas() {
                 "accept-file-modified" | "accept-file-missing" | "accept-shortread"
             ) {
                 let p = candidate.working().unwrap().path().to_owned();
-                #[cfg(target_os="linux")]
-                {
-                    if fault == "accept-file-missing" {
-                        assert!(fs::remove_file(&p).is_err());
-                        std::os::unix::fs::symlink("unreachable-backing",&p).unwrap();
-                    } else {fs::write(&p,b"changed").unwrap();}
-                    attacked_guard=Some((p.clone(),fault == "accept-file-missing"));
-                }
-                #[cfg(not(target_os="linux"))]
                 if fault == "accept-file-missing" {
-                    fs::remove_file(p).unwrap();
-                } else if fault == "accept-shortread" {
-                    std::fs::OpenOptions::new()
-                        .write(true)
-                        .open(p)
-                        .unwrap()
-                        .set_len(7)
-                        .unwrap();
-                } else {
-                    fs::write(p, b"changed").unwrap();
-                }
+                    assert!(fs::remove_file(&p).is_err());
+                    #[cfg(unix)]
+                    std::os::unix::fs::symlink("unreachable-backing",&p).unwrap();
+                    #[cfg(not(unix))]
+                    fs::write(&p,b"changed").unwrap();
+                } else {fs::write(&p,b"changed").unwrap();}
+                attacked_guard=Some((p,cfg!(unix) && fault == "accept-file-missing"));
             }
             if fault == "accept-working-modified" {
                 fs::write(input_dir.join("working.rgba8"), b"changed").unwrap();
@@ -318,19 +305,16 @@ fn failure_matrix_preserves_accepted_reader_and_shared_quotas() {
             if fault == "accept-pyramid-modified" {
                 let p=dir.join("moisture-level-0.native2word");
                 fs::write(&p, b"changed").unwrap();
-                #[cfg(target_os="linux")]
-                {attacked_guard=Some((p,false));}
+                attacked_guard=Some((p,false));
             }
             if fault == "accept-pyramid-missing" {
                 let p=dir.join("moisture-level-0.native2word");
-                #[cfg(target_os="linux")]
-                {
-                    assert!(fs::remove_file(&p).is_err());
-                    std::os::unix::fs::symlink("unreachable-backing",&p).unwrap();
-                    attacked_guard=Some((p,true));
-                }
-                #[cfg(not(target_os="linux"))]
-                fs::remove_file(p).unwrap();
+                assert!(fs::remove_file(&p).is_err());
+                #[cfg(unix)]
+                std::os::unix::fs::symlink("unreachable-backing",&p).unwrap();
+                #[cfg(not(unix))]
+                fs::write(&p,b"changed").unwrap();
+                attacked_guard=Some((p,cfg!(unix)));
             }
             if fault == "accept-other-device" {
                 let other = GpuContext::new().unwrap();
@@ -442,7 +426,7 @@ fn failure_matrix_preserves_accepted_reader_and_shared_quotas() {
 }
 #[test]
 #[ignore = "GPU + private ownership retention QA"]
-fn unknown_delete_identity_retains_file_and_disk_charge() {
+fn foreign_guard_survives_and_private_disk_charge_releases() {
     let ctx = GpuContext::new().unwrap();
     let ledger = Arc::new(Ledger::unlimited());
     let mut pool = TexturePool::new(DEFAULT_TEXTURE_BUDGET);
@@ -476,17 +460,13 @@ fn unknown_delete_identity_retains_file_and_disk_charge() {
         .unwrap();
     let original = c.working().unwrap().path().to_owned();
     let unknown = dir.join("quarantined.words");
-    #[cfg(target_os="linux")]
     assert!(fs::rename(&original,&unknown).is_err());
-    #[cfg(not(target_os="linux"))]
-    fs::rename(&original, &unknown).unwrap();
     fs::write(&original, b"foreign sentinel").unwrap();
     assert!(c.working().is_err());
     drop(c);
-    assert_eq!(unknown.exists(),!cfg!(target_os="linux"));
+    assert!(!unknown.exists());
     assert_eq!(fs::read(&original).unwrap(), b"foreign sentinel");
     let retained = *ledger.state.lock().unwrap();
-    let memory: CheckpointMemory = plan.memory_plan().unwrap();
-    assert_eq!(retained, if cfg!(target_os="linux") {(0,0)} else {(memory.host_bytes, memory.spool_bytes)});
-    fs::write(root().join("ownership-report.json"),format!("{{\"anonymous_backing_unreachable\":{},\"unknown_file_retained\":{},\"foreign_file_untouched\":true,\"retained_host_bytes\":{},\"retained_disk_bytes\":{}}}\n",cfg!(target_os="linux"),!cfg!(target_os="linux"),retained.0,retained.1)).unwrap();
+    assert_eq!(retained, (0,0));
+    fs::write(root().join("ownership-report.json"),"{\"anonymous_backing_unreachable\":true,\"unknown_file_retained\":false,\"foreign_file_untouched\":true,\"retained_host_bytes\":0,\"retained_disk_bytes\":0}\n").unwrap();
 }

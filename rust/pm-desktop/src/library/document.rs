@@ -49,14 +49,19 @@ impl<W: Write> Write for LimitedWriter<W> {
 pub(crate) struct AutosaveTracker {
     pub autosaved_version: u64,
     pub dirty_window: Option<(u64, Instant, Instant)>,
-    pub in_flight: Option<mpsc::Receiver<Result<u64>>>,
+    pub in_flight: Option<mpsc::Receiver<Result<Option<u64>>>>,
+}
+
+struct DiskState {
+    stamp: FileStamp,
+    generation: u64,
 }
 
 #[derive(Clone)]
 pub struct Document {
     pub project: Project,
     // The file worker saves a clone; only a successful replacement advances this stamp.
-    disk: Arc<Mutex<FileStamp>>,
+    disk: Arc<Mutex<DiskState>>,
     pub(crate) autosave: Arc<Mutex<AutosaveTracker>>,
     pub(crate) recovered_from_autosave: bool,
     pub(crate) recovered_warnings: Vec<String>,
@@ -120,13 +125,26 @@ pub(crate) fn has_valid_autosave(project_path: &Path, project_stamp: &FileStamp)
         .is_some()
 }
 
-pub(crate) fn remove_autosave_for(project_path: &Path) {
+pub(crate) fn remove_autosave_for(project_path: &Path) -> Result<()> {
     let sidecar = autosave_path(project_path);
-    if fs::remove_file(&sidecar).is_ok() {
-        if let Some(dir) = sidecar.parent() {
-            sync_parent_dir(dir);
+    match fs::remove_file(&sidecar) {
+        Ok(()) => {
+            if let Some(dir) = sidecar.parent() {
+                sync_parent_dir(dir);
+            }
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(err) => {
+            return Err(err).with_context(|| {
+                if is_en() {
+                    format!("Failed to remove autosave backup {}", sidecar.display())
+                } else {
+                    format!("删除自动备份失败 {}", sidecar.display())
+                }
+            })
         }
     }
+    Ok(())
 }
 
 pub(crate) fn rename_autosave_for(old_path: &Path, new_path: &Path) {
@@ -168,14 +186,49 @@ pub(super) fn header(mut input: impl Read) -> Result<Header> {
     Ok(summary)
 }
 
+fn body_stream(reader: impl Read) -> Result<std::io::Take<impl Read>> {
+    let mut stream = zstd::Decoder::new(reader)?;
+    stream.window_log_max(27)?;
+    Ok(stream.take(MAX_BODY + 1))
+}
+
+// Library scans need source paths, not edit history, masks or hydrated tool data.
+pub(super) fn source_paths(path: &Path) -> Result<Arc<[PathBuf]>> {
+    #[derive(Deserialize)]
+    struct Sources {
+        photos: Vec<Source>,
+    }
+    #[derive(Deserialize)]
+    struct Source {
+        path: PathBuf,
+    }
+
+    let mut reader = BufReader::new(fs::File::open(path)?);
+    let summary = header(&mut reader)?;
+    if summary.count <= 1 {
+        return Ok(summary.cover.into_iter().collect());
+    }
+    let mut stream = BufReader::new(body_stream(reader)?);
+    let sources: Sources = serde_json::from_reader(&mut stream)?;
+    ensure!(
+        stream.get_ref().limit() > 0,
+        "{}",
+        tr("工程内容超过 1 GiB 读取上限")
+    );
+    ensure!(
+        sources.photos.len() == summary.count,
+        "{}",
+        tr("工程摘要不匹配")
+    );
+    Ok(sources.photos.into_iter().map(|photo| photo.path).collect())
+}
+
 fn decode_project_file(path: &Path) -> Result<(Project, Vec<String>)> {
     let file = fs::File::open(path)?;
     let mut reader = BufReader::new(file);
     let summary = header(&mut reader)?;
-    let mut stream = zstd::Decoder::new(reader)?;
-    stream.window_log_max(27)?;
     let mut body = Vec::new();
-    stream.take(MAX_BODY + 1).read_to_end(&mut body)?;
+    body_stream(reader)?.read_to_end(&mut body)?;
     ensure!(
         body.len() as u64 <= MAX_BODY,
         "{}",
@@ -331,7 +384,10 @@ impl Document {
                     project.path = Some(path);
                     return Ok(Self {
                         project,
-                        disk: Arc::new(Mutex::new(stamp)),
+                        disk: Arc::new(Mutex::new(DiskState {
+                            stamp,
+                            generation: 0,
+                        })),
                         autosave: Arc::new(Mutex::new(AutosaveTracker::default())),
                         recovered_from_autosave: false,
                         recovered_warnings: Vec::new(),
@@ -365,7 +421,9 @@ impl Document {
                 }
                 Err(err) => {
                     eprintln!("[autosave] ignoring invalid recovery sidecar {}: {err:#}", sidecar.display());
-                    remove_autosave_for(path);
+                    if let Err(err) = remove_autosave_for(path) {
+                        eprintln!("[autosave] {err:#}");
+                    }
                     let (mut proj, mut warnings) = decode_project_file(path)?;
                     proj.path = Some(path.to_owned());
                     warnings.push(
@@ -384,7 +442,10 @@ impl Document {
 
         stamp.check_project(path)?;
         Ok(Self {
-            disk: Arc::new(Mutex::new(stamp)),
+            disk: Arc::new(Mutex::new(DiskState {
+                stamp,
+                generation: 0,
+            })),
             autosave: Arc::new(Mutex::new(AutosaveTracker::default())),
             recovered_from_autosave,
             recovered_warnings,
@@ -463,9 +524,10 @@ impl Document {
             .disk
             .lock()
             .map_err(|_| anyhow::anyhow!("{}", tr("工程保存状态异常")))?;
-        disk.check_writable(&path)?;
+        disk.stamp.check_writable(&path)?;
         let tmp = Self::encode(&mut self.project, dir)?;
-        tmp.as_file().set_permissions(disk.check_writable(&path)?)?;
+        tmp.as_file()
+            .set_permissions(disk.stamp.check_writable(&path)?)?;
         let stamp = FileStamp::new(&tmp.as_file().metadata()?)?;
         tmp.persist(&path).with_context(|| {
             if is_en() {
@@ -474,14 +536,34 @@ impl Document {
                 format!("替换项目失败 {}", path.display())
             }
         })?;
+        disk.stamp = stamp;
+        disk.generation += 1;
         sync_parent_dir(dir);
-        remove_autosave_for(&path);
-        *disk = stamp;
+        remove_autosave_for(&path).context(if is_en() {
+            "Project saved, but recovery cleanup failed"
+        } else {
+            "工程已保存，但清理自动备份失败"
+        })
+    }
+
+    pub(crate) fn discard_autosave(&self) -> Result<()> {
+        let mut disk = self.disk.lock().unwrap_or_else(|e| e.into_inner());
+        disk.generation += 1;
+        if let Some(path) = self.project.path.as_deref() {
+            remove_autosave_for(path)?;
+        }
         Ok(())
     }
 
+    // Reserve before dispatch so even a worker that has not started yet can be cancelled.
+    pub(crate) fn next_autosave_generation(&self) -> u64 {
+        let mut disk = self.disk.lock().unwrap_or_else(|e| e.into_inner());
+        disk.generation += 1;
+        disk.generation
+    }
+
     /// 原子写入崩溃恢复备份 `<project>.pmn.autosave`（不触碰主 `.pmn` 的 `FileStamp`）。
-    pub(crate) fn save_autosave(mut self) -> Result<()> {
+    pub(crate) fn save_autosave(mut self, generation: u64) -> Result<bool> {
         let path = self
             .project
             .path
@@ -490,6 +572,11 @@ impl Document {
         let dir = path.parent().with_context(|| tr("缺少项目目录"))?;
         let sidecar = autosave_path(&path);
         let tmp = Self::encode(&mut self.project, dir)?;
+        let disk = self.disk.lock().unwrap_or_else(|e| e.into_inner());
+        if generation != disk.generation {
+            return Ok(false);
+        }
+        disk.stamp.check_project(&path)?;
         tmp.persist(&sidecar).with_context(|| {
             if is_en() {
                 format!("Failed to write autosave backup {}", sidecar.display())
@@ -498,7 +585,7 @@ impl Document {
             }
         })?;
         sync_parent_dir(dir);
-        Ok(())
+        Ok(true)
     }
 
     pub(crate) fn missing_photos_summary(&self) -> (usize, Option<PathBuf>) {
@@ -526,14 +613,12 @@ impl Document {
                 format!("所选目录不可访问 {}", chosen_dir.display())
             }
         );
-        let root = chosen_dir
-            .canonicalize()
-            .unwrap_or_else(|_| chosen_dir.to_path_buf());
+        let root = chosen_dir.canonicalize()?;
         let mut occupied: HashSet<PathBuf> = self
             .project
             .photos
             .iter()
-            .map(|p| p.path.clone())
+            .map(|p| p.path.canonicalize().unwrap_or_else(|_| p.path.clone()))
             .collect();
         let mut missing_indices = Vec::new();
         for (idx, photo) in self.project.photos.iter().enumerate() {
@@ -550,62 +635,58 @@ impl Document {
         // Strategy A: 多级相对后缀匹配（支持选择原目录或其上级目录，保留子目录结构）。
         for idx in missing_indices {
             let old_path = self.project.photos[idx].path.clone();
-            let mut matched = None;
-            let comps: Vec<_> = old_path.components().collect();
-            for start in (0..comps.len()).rev() {
-                let tail: PathBuf = comps[start..].iter().collect();
-                let candidate = root.join(&tail);
-                if candidate.is_file() {
-                    let resolved = candidate.canonicalize().unwrap_or(candidate);
-                    if resolved.to_str().is_some() && !occupied.contains(&resolved) {
-                        matched = Some(resolved);
-                        break;
-                    }
-                }
-            }
+            let Some(parts) = relink_parts(&old_path) else {
+                continue;
+            };
+            // Leave the bare name to the index: a root-level duplicate must not win.
+            let matched = (0..parts.len() - 1).find_map(|start| {
+                let tail: PathBuf = parts[start..].iter().collect();
+                relink_candidate(&root, &root.join(tail))
+            });
             if let Some(new_path) = matched {
-                self.apply_relink(idx, &old_path, new_path, &mut occupied);
-                relinked += 1;
+                if !occupied.contains(&new_path) {
+                    self.apply_relink(idx, &old_path, new_path, &mut occupied);
+                    relinked += 1;
+                }
             } else {
                 unresolved.push(idx);
             }
         }
 
-        // Strategy B: 递归扫描 `chosen_dir` 建立文件名索引，按唯一文件名或同名父目录匹配剩余缺失原片。
+        // Match nested folders by the longest unique suffix, never by scan order.
         if !unresolved.is_empty() {
             let index = build_relink_index(&root);
             for idx in unresolved {
                 let old_path = self.project.photos[idx].path.clone();
-                let Some(fname) = old_path.file_name().and_then(|n| n.to_str()) else {
+                let Some(parts) = relink_parts(&old_path) else {
                     continue;
                 };
-                let key = fname.to_ascii_lowercase();
+                let key = parts[parts.len() - 1].to_ascii_lowercase();
                 let Some(candidates) = index.get(&key) else {
                     continue;
                 };
-                let picked = if candidates.len() == 1 {
-                    Some(candidates[0].clone())
-                } else {
-                    let old_parent = old_path
-                        .parent()
-                        .and_then(|p| p.file_name())
-                        .and_then(|n| n.to_str());
-                    let by_parent: Vec<_> = candidates
+                let mut best = 0;
+                let mut picked = None;
+                for candidate in candidates {
+                    let Ok(relative) = candidate.strip_prefix(&root) else {
+                        continue;
+                    };
+                    let score = relative
                         .iter()
-                        .filter(|cand| {
-                            cand.parent()
-                                .and_then(|p| p.file_name())
-                                .and_then(|n| n.to_str())
-                                == old_parent
-                        })
-                        .collect();
-                    (by_parent.len() == 1).then(|| by_parent[0].clone())
-                };
-                if let Some(new_path) = picked {
-                    if new_path.to_str().is_some() && !occupied.contains(&new_path) {
-                        self.apply_relink(idx, &old_path, new_path, &mut occupied);
-                        relinked += 1;
+                        .rev()
+                        .zip(parts.iter().rev())
+                        .take_while(|(new, old)| new.to_str().is_some_and(|s| s.eq_ignore_ascii_case(old)))
+                        .count();
+                    if score > best {
+                        best = score;
+                        picked = Some(candidate);
+                    } else if score == best {
+                        picked = None;
                     }
+                }
+                if let Some(new_path) = picked.filter(|p| !occupied.contains(*p)) {
+                    self.apply_relink(idx, &old_path, new_path.clone(), &mut occupied);
+                    relinked += 1;
                 }
             }
         }
@@ -662,6 +743,52 @@ impl Document {
     }
 }
 
+// Split foreign paths before using host Path semantics, excluding drive and UNC roots.
+fn relink_parts(path: &Path) -> Option<Vec<&str>> {
+    let raw = path.to_str()?;
+    let mut parts = raw.split(['/', '\\']).filter(|part| !part.is_empty());
+    if raw.starts_with(['/', '\\']) && raw[1..].starts_with(['/', '\\']) {
+        match parts.next()? {
+            "?" | "." => {
+                let prefix = parts.next()?;
+                if prefix.eq_ignore_ascii_case("UNC") {
+                    parts.next()?;
+                    parts.next()?;
+                } else if !prefix.ends_with(':') {
+                    return None;
+                }
+            }
+            _ => {
+                parts.next()?;
+            }
+        }
+    }
+    let mut parts: Vec<_> = parts.filter(|part| *part != ".").collect();
+    if parts
+        .first()
+        .is_some_and(|s| s.len() == 2 && s.ends_with(':'))
+    {
+        parts.remove(0);
+    }
+    if parts.is_empty()
+        || parts
+            .iter()
+            .any(|part| *part == ".." || part.contains([':', '\0']))
+    {
+        return None;
+    }
+    Some(parts)
+}
+
+fn relink_candidate(root: &Path, path: &Path) -> Option<PathBuf> {
+    let resolved = path.canonicalize().ok()?;
+    if !resolved.starts_with(root) || resolved.to_str().is_none() || !supported_photo(path) {
+        return None;
+    }
+    let meta = fs::metadata(&resolved).ok()?;
+    (meta.is_file() && meta.len() > 0).then_some(resolved)
+}
+
 fn build_relink_index(root: &Path) -> HashMap<String, Vec<PathBuf>> {
     let mut index: HashMap<String, Vec<PathBuf>> = HashMap::new();
     let mut queue = VecDeque::new();
@@ -690,14 +817,13 @@ fn build_relink_index(root: &Path) -> HashMap<String, Vec<PathBuf>> {
             if kind.is_dir() {
                 queue.push_back(path);
             } else if (kind.is_file() || kind.is_symlink()) && supported_photo(&path) {
-                if fs::metadata(&path).is_ok_and(|m| m.is_file() && m.len() > 0) {
+                if let Some(resolved) = relink_candidate(root, &path) {
                     scanned += 1;
                     let key = path
                         .file_name()
                         .and_then(|n| n.to_str())
                         .map(str::to_ascii_lowercase);
                     if let Some(key) = key {
-                        let resolved = path.canonicalize().unwrap_or(path);
                         index.entry(key).or_default().push(resolved);
                     }
                 }

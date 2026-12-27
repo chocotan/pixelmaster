@@ -191,6 +191,7 @@ fn eye_material(heads: pm_ai::retouch_endpoint::QydHeads) -> Result<(Vec<f32>, V
 struct Face {
     id: usize,
     slot: usize,
+    role_scale: f32,
     geo: Geometry,
     src: Vec<u8>,
     repair: Vec<f32>,
@@ -254,7 +255,11 @@ impl Qyd {
         );
         let mut faces = Vec::new();
         for (id, face) in ctx.analysis.context.faces.iter().enumerate() {
-            if ctx.active_face.is_some_and(|active| active != id as i32) {
+            if !ctx.face_selected(id as i32) {
+                continue;
+            }
+            let role_scale = ctx.face_stage_scale(id as i32, StageId::EyeBag);
+            if role_scale <= 1e-4 {
                 continue;
             }
             cancel.check()?;
@@ -373,6 +378,7 @@ impl Qyd {
             faces.push(Face {
                 id,
                 slot,
+                role_scale,
                 geo,
                 src,
                 repair,
@@ -415,11 +421,12 @@ impl Qyd {
             cancel.check()?;
             let (previous, current) = self.faces.split_at_mut(index);
             let f = &mut current[0];
+            let fq = q * f.role_scale;
             let canonical_alpha: Vec<_> = f
                 .mask_gate
                 .iter()
                 .zip(&f.wocan)
-                .map(|(&m, &w)| ((m * (1. - keep * w)) * q).clamp(0., 1.))
+                .map(|(&m, &w)| ((m * (1. - keep * w)) * fq).clamp(0., 1.))
                 .collect();
             let alpha = f.geo.back::<1>(&canonical_alpha)?;
             let [l, t, r, b] = f.geo.rect;

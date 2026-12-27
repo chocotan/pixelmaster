@@ -21,19 +21,27 @@ fn at(which:u32,q0:vec2i)->vec3i {let size=dims(which);let q=clamp(q0,vec2i(0),v
 }
 fn interpolate(which:u32,xy:vec2i)->vec3i {
     let q=xy>>vec2u(1);let size=vec2i(dims(which));let ox=(xy.x&1)!=0&&q.x+1<size.x;let oy=(xy.y&1)!=0&&q.y+1<size.y;
-    var top=at(which,q);if ox {top=(top+at(which,q+vec2i(1,0)))>>vec3u(1);}if !oy {return top;}
-    var bottom=at(which,q+vec2i(0,1));if ox {bottom=(bottom+at(which,q+vec2i(1)))>>vec3u(1);}return (top+bottom)>>vec3u(1);
+    var top=at(which,q);if ox {top=(top+at(which,q+vec2i(1,0))+vec3i(1))>>vec3u(1);}if !oy {return top;}
+    var bottom=at(which,q+vec2i(0,1));if ox {bottom=(bottom+at(which,q+vec2i(1))+vec3i(1))>>vec3u(1);}return (top+bottom+vec3i(1))>>vec3u(1);
 }
 fn lookup(level:u32,bin:i32)->i32 {let i=level*11u+u32(clamp(bin,0,10));return tables.chroma[i/4u][i%4u];}
 fn dh(v:i32,q:i32)->i32 {switch q {case 1:{return 0;}case 2:{return v>>3;}case 3:{return v>>2;}case 4:{return v>>1;}default:{return v;}}}
 fn df(v:i32,q:i32)->i32 {switch q {case 1:{return v>>3;}case 2:{return v>>1;}case 3:{return v-(v>>2);}default:{return v;}}}
+fn scale_step()->i32 {let s=i32(round(u.controls.w));if s>1 {return clamp(s,1,4);}let m=max(u.canvas.x,u.canvas.y);if m<=2560u {return 1;}return clamp(i32(round(f32(m)*(1./2048.))),2,4);}
 fn reconstruct(source:vec3i,current:vec3i,next_original:vec3i,next_processed:vec3i,mask:vec3i,level:u32)->vec3i {
     let difference=next_processed-current;var delta=vec3i(df(difference.x,mask.x&7),dh(difference.y,mask.y),dh(difference.z,mask.z));
     if level+1u>=2u {let limit=lookup(level+1u,(current.x&65535)>>11);delta.y=clamp(delta.y,-limit,limit);delta.z=clamp(delta.z,-limit,limit);}
-    var sy=tables.levels[level].x;if level<=1u {var shift=max((1-i32(level))-(next_processed.x>>11),0);if next_processed.x<0x800 {shift=6-i32(level);}sy=sy>>u32(shift);}
+    var sy=tables.levels[level].x;
+    let st=scale_step();
+    if st>=3&&level>=1u {
+        if level==1u {sy=20;} else if level==2u {sy=56;} else if level==3u {sy=80;}
+    } else if st==2&&level>=1u {
+        if level==1u {sy=28;} else if level==2u {sy=64;} else if level==3u {sy=84;}
+    }
+    if level<=1u {var shift=max((1-i32(level))-(next_processed.x>>11),0);if next_processed.x<0x800 {shift=6-i32(level);}sy=sy>>u32(shift);}
     let strength=vec3i(sy,tables.levels[level].z,tables.levels[level].z);
     let correction=((next_processed-(next_original+delta+current))+source)*(128-strength);
-    var result=current+delta+(correction>>vec3u(7));result.x=max(result.x,0);return low16(result);
+    var result=current+delta+((correction+vec3i(64))>>vec3u(7));result.x=max(result.x,0);return low16(result);
 }
 @compute @workgroup_size(8,8)
 fn up(@builtin(global_invocation_id) id:vec3u) {
@@ -65,11 +73,16 @@ fn finish(@builtin(global_invocation_id) id:vec3u) {
     let original_ycc=at(0u,xy);let processed=reconstruct(original_ycc,original_ycc,interpolate(1u,xy),interpolate(2u,xy),vec3i(0),0u);
     let guide=at(1u,vec2i(xy.x>>1,xy.y>>1)).x;let bin=u32(clamp((guide&65535)>>11,0,10));
     let blend=final_blend(bin);var value=processed;
-    if blend!=128 {value=original_ycc+(((processed-original_ycc)*blend)>>vec3u(7));}
-    let t=0x5f6*value.x;let rgb=clamp(vec3i(round17(t+0x82c*value.y),round17(t-0x42a*value.y-0x204*value.z),round17(t+0xa54*value.z)),vec3i(0),vec3i(255));
+    if blend!=128 {value=original_ycc+(((processed-original_ycc)*blend+vec3i(64))>>vec3u(7));}
     let original_byte=vec3i(round(clamp(encode(source.rgb),vec3f(0.),vec3f(1.))*255.));
-    // Native finish emits mulss, mulss, addss, cvttss2si; contraction crosses integer boundaries.
-    let inter=vec3i(fma(vec3f(original_byte),vec3f(1.-degree),vec3f(0.))+fma(vec3f(rgb),vec3f(degree),vec3f(0.)));
+    // Preserve skin hue & chroma by applying the smoothed luminance delta proportionally to RGB.
+    let dy=f32(value.x-original_ycc.x)*(1526./131072.);
+    let orig_f=vec3f(original_byte);
+    let y0=max(dot(orig_f,vec3f(0.299,0.587,0.114)),8.);
+    let raw_r=clamp(orig_f/y0,vec3f(0.78),vec3f(1.26));
+    let norm_r=max(dot(raw_r,vec3f(0.299,0.587,0.114)),1e-6);
+    let rgb_f=clamp(orig_f+dy*(raw_r/norm_r),vec3f(0.),vec3f(255.));
+    let inter=vec3i(clamp(round(mix(orig_f,rgb_f,degree)),vec3f(0.),vec3f(255.)));
     let mixed=((inter*mask_byte+original_byte*(255-mask_byte)+vec3i(127))/vec3i(255))&vec3i(255);
     textureStore(linear_out,xy,vec4f(decode(vec3f(mixed)*(1./255.))+max(source.rgb-1.,vec3f(0.)),source.a));
 }

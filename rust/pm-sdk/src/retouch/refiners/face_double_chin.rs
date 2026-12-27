@@ -1,18 +1,15 @@
 use super::{DeltaRefiner, RefineCtx};
 use crate::retouch::dsp::{box_blur_gray_2d, dilate_blur_2d, luma, smoothstep};
 use crate::retouch::features::{Context, Roi};
+use crate::retouch::guards::anatomy as lm_geom;
 use crate::retouch::guards::{face_landmarks_in_roi, HeadFrame, HeadRollBelt};
+use pm_ai::anatomy::{lm106, lm194};
 use rayon::prelude::*;
 
 #[cfg(test)]
 mod scalar_reference;
 #[cfg(test)]
 mod tests;
-
-/// 17-point lower jawline chain: left jaw angle -> chin tip (0) -> right jaw angle.
-const JAW_CHAIN: [usize; 17] = [
-    16, 2, 3, 4, 5, 6, 7, 8, 0, 24, 23, 22, 21, 20, 19, 18, 32,
-];
 
 struct HandCapsule {
     a: [f32; 2],
@@ -32,29 +29,24 @@ struct JawSubmentalGeom {
 
 impl JawSubmentalGeom {
     fn from_landmarks(lm: &[[f32; 2]]) -> Option<Self> {
-        if lm.len() != 106 {
+        if !lm_geom::has_supported_landmarks(lm) {
             return None;
         }
-        let nose = lm[80];
-        let frame = HeadFrame::from_landmarks(lm, nose, lm[0])?;
-        let mouth_mid = [(lm[52][0] + lm[61][0]) * 0.5, (lm[52][1] + lm[61][1]) * 0.5];
+        let nose = lm_geom::nose_subnasale(lm);
+        let frame = HeadFrame::from_landmarks(lm, nose, lm_geom::chin_tip(lm))?;
+        let ml = lm_geom::mouth_left_corner(lm);
+        let mr = lm_geom::mouth_right_corner(lm);
+        let mouth_mid = [(ml[0] + mr[0]) * 0.5, (ml[1] + mr[1]) * 0.5];
         let mouth_proj = frame.proj_v(mouth_mid).max(frame.inter_eye * 0.14);
-        let jaw_w = (lm[32][0] - lm[16][0])
-            .hypot(lm[32][1] - lm[16][1])
+        let pts = lm_geom::jaw_lower_17(lm);
+        let jaw_w = (pts[16][0] - pts[0][0])
+            .hypot(pts[16][1] - pts[0][1])
             .max(frame.inter_eye * 1.1);
         let off_down = jaw_w * 0.026;
         let sigma = (jaw_w * 0.032).max(2.5);
         let inv_2sig2 = 0.5 / (sigma * sigma);
         let pad = sigma * 3.2;
-        let mut pts = [[0.0f32; 2]; 17];
-        let mut shifted = [[0.0f32; 2]; 17];
-        for (k, &idx) in JAW_CHAIN.iter().enumerate() {
-            pts[k] = lm[idx];
-            shifted[k] = [
-                lm[idx][0] + frame.ey[0] * off_down,
-                lm[idx][1] + frame.ey[1] * off_down,
-            ];
-        }
+        let shifted = pts.map(|p| [p[0] + frame.ey[0] * off_down, p[1] + frame.ey[1] * off_down]);
         Some(Self {
             frame,
             mouth_proj,
@@ -70,11 +62,19 @@ impl JawSubmentalGeom {
         let face_id = context.slot_faces[roi.slot];
         let fid = usize::try_from(face_id).ok()?;
         let face = context.analysis.context.faces.get(fid)?;
-        if face.landmarks.len() != 106 {
+        let src_pts: &[[f32; 2]] = if let Some(pts) = face
+            .landmarks_194
+            .as_deref()
+            .filter(|p| p.len() >= lm194::BASE_142)
+        {
+            pts
+        } else if face.landmarks.len() == lm106::COUNT {
+            &face.landmarks
+        } else {
             return None;
-        }
-        let mut pts = Vec::with_capacity(106);
-        for &[sx, sy] in &face.landmarks {
+        };
+        let mut pts = Vec::with_capacity(src_pts.len());
+        for &[sx, sy] in src_pts {
             if !sx.is_finite() || !sy.is_finite() {
                 return None;
             }

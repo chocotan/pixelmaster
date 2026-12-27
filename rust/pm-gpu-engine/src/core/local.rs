@@ -131,7 +131,7 @@ impl LocalStage {
                 graph,
                 [extent.0, extent.1],
                 wgpu::TextureFormat::Rgba32Float,
-                3,
+                crate::uniforms::local::LOCAL_CONTROL_LAYERS,
                 &[],
             )?;
             let weight = batch.acquire(

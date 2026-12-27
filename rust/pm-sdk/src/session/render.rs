@@ -108,6 +108,8 @@ impl Session {
             if Some(source_stamp(path)?) != self.doc.source_stamp
                 || self.sync.last_global_curves.as_ref() != Some(&recipe.curves)
                 || self.sync.last_local_curves != recipe.local_curves
+                || self.sync.last_local_pro_grading_sig
+                    != crate::structured_hash::structured_hash(&recipe.local_pro_grading).ok()
                 || !retouch::enabled_with_dir(&params, self.config.retouch_models_dir.as_deref())
             { return Ok(false); }
             // project_zoom_display also checks the exact recipe, analysis, model

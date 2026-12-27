@@ -41,7 +41,7 @@ impl CheckpointLedger for RawExportLedger {
             let lease=self.disk.reserve_spool(&path,m.spool_bytes)?;
             let backing=crate::private_spool::Backing::create(&path)?;
             let owner=DiskOwner {backing:Some(backing),lease:Some(lease)};
-            #[cfg(target_os="linux")]
+            #[cfg(any(target_os="linux", target_os="windows", target_os="macos"))]
             owner.lease.as_ref().unwrap().bind_name_lease(owner.backing.as_ref().unwrap().name_lease())?;
             owner.lease.as_ref().unwrap().bind_file(&owner.backing.as_ref().unwrap().file)?;Some(owner)
         }else{None};

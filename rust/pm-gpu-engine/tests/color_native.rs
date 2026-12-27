@@ -233,6 +233,7 @@ fn gpu_s7_matches_native_production_reference() {
                 .chunks_exact(4)
                 .map(|v| v.try_into().unwrap())
                 .collect(),
+            ..Default::default()
         };
         let mut encoder = ctx.device.create_command_encoder(&Default::default());
         color

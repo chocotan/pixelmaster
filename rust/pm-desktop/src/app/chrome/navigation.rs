@@ -6,6 +6,7 @@ use crate::{
         self,
         widgets::{truncate, Palette},
     },
+    style::{shortcut_label, COMMAND_KEY},
     widgets::{at, button, Look},
 };
 use egui::{vec2, FontId, Rect, Ui};
@@ -49,9 +50,9 @@ impl Desktop {
             .on_hover_cursor(egui::CursorIcon::PointingHand)
             .on_hover_text(if dirty {
                 if is_en() {
-                    format!("Project Menu · {title} (Unsaved changes · Ctrl+S to save)")
+                    format!("Project Menu · {title} (Unsaved changes · {COMMAND_KEY}+S to save)")
                 } else {
-                    format!("项目菜单 · {title}（有未保存更改 · Ctrl+S 保存）")
+                    format!("项目菜单 · {title}（有未保存更改 · {COMMAND_KEY}+S 保存）")
                 }
             } else if is_en() {
                 format!("Project Menu · {title}")
@@ -127,10 +128,10 @@ impl Desktop {
         } else {
             tr("项目已保存")
         });
-        if ui.button(tr("保存项目    Ctrl + S")).clicked() {
+        if ui.button(shortcut_label("保存项目    Ctrl + S")).clicked() {
             self.save(ui.ctx());
         }
-        if ui.button(tr("导入图片…    Ctrl + O")).clicked() {
+        if ui.button(shortcut_label("导入图片…    Ctrl + O")).clicked() {
             self.open_paths(ui.ctx(), library::pick_files());
         }
         if ui.button(tr("导入文件夹…")).clicked() {
@@ -138,7 +139,7 @@ impl Desktop {
         }
         let has_photo = self.photo().is_some();
         if ui
-            .add_enabled(has_photo, egui::Button::new(tr("导出照片…    Ctrl + E")))
+            .add_enabled(has_photo, egui::Button::new(shortcut_label("导出照片…    Ctrl + E")))
             .clicked()
         {
             if self.export.busy() || self.finish_exclusive_activity(true) {
@@ -150,7 +151,7 @@ impl Desktop {
         if ui
             .add_enabled(
                 has_photo,
-                egui::Button::new(tr("快速导出    Ctrl + Shift + E")),
+                egui::Button::new(shortcut_label("快速导出    Ctrl + Shift + E")),
             )
             .clicked()
         {
@@ -161,7 +162,7 @@ impl Desktop {
             }
         }
         if ui
-            .add_enabled(has_photo, egui::Button::new(tr("复制参数    Ctrl + Shift + C")))
+            .add_enabled(has_photo, egui::Button::new(shortcut_label("复制参数    Ctrl + Shift + C")))
             .clicked()
         {
             self.copy_settings();
@@ -170,7 +171,7 @@ impl Desktop {
         if ui
             .add_enabled(
                 has_photo && has_copied,
-                egui::Button::new(tr("粘贴参数    Ctrl + Shift + V")),
+                egui::Button::new(shortcut_label("粘贴参数    Ctrl + Shift + V")),
             )
             .clicked()
         {
@@ -187,7 +188,7 @@ impl Desktop {
             && self.editor.info.is_some()
             && !self.editor.activity.is_composing();
         if ui
-            .add_enabled(can_sync, egui::Button::new(tr("同步配置    Ctrl + Shift + S")))
+            .add_enabled(can_sync, egui::Button::new(shortcut_label("同步配置    Ctrl + Shift + S")))
             .clicked()
             && self.finish_exclusive_activity(true)
         {
@@ -198,6 +199,10 @@ impl Desktop {
             .clicked()
         {
             self.workspace.details = true;
+        }
+        if ui.button(tr("诊断日志…")).clicked() {
+            self.workspace.diagnostics.open_and_refresh();
+            ui.close_menu();
         }
         let prep_label = self.workspace.preparation.label();
         if ui

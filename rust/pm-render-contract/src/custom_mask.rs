@@ -2,11 +2,81 @@ use crate::protocol::{CUSTOM_MASK_SLOTS, LOCAL_ADJUSTMENT_SEMANTICS};
 use crate::semantics::{CustomMaskKindCode, CustomMaskOpCode};
 use crate::{ElementType,MappingDescriptor,MappingRole,ProtocolError,ProtocolResult,RenderExtent,MAX_SOURCE_DIMENSION};
 use serde::{Deserialize,Serialize};
-pub const MAX_CUSTOM_MASK_COMPONENTS:usize=512;
+pub const MAX_CUSTOM_MASK_COMPONENTS:usize=1024;
 pub const MAX_CUSTOM_MASK_POINTS:usize=4096;
 pub const CUSTOM_MASK_PROXY_EDGE:u32=1024;
 pub const CUSTOM_MASK_CONTROL_FLOATS:usize=16;
 pub const MAX_CUSTOM_MASK_PRIMITIVES:usize=MAX_CUSTOM_MASK_COMPONENTS+MAX_CUSTOM_MASK_POINTS;
+pub const MAX_CUSTOM_RASTER_PLANES:usize=64;
+
+/// Pack `(plane_id, width, height, alpha_u8)` planes into the self-describing u32 storage
+/// buffer consumed by `aux_custom_mask.wgsl`:
+/// `[count, 0, (plane_id, w, h, byte_offset) * count, u8_alpha_payload...]` (4-byte aligned).
+pub fn pack_custom_raster_planes(planes:&[(u16,u32,u32,&[u8])])->ProtocolResult<Vec<u8>> {
+    if planes.len()>MAX_CUSTOM_RASTER_PLANES { return Err(invalid()); }
+    let mut out=Vec::new();
+    out.extend_from_slice(&(planes.len() as u32).to_le_bytes());
+    out.extend_from_slice(&0u32.to_le_bytes());
+    let header_bytes=(2usize+planes.len()*4)*4;
+    let mut payload_offset=header_bytes;
+    let mut offsets=Vec::with_capacity(planes.len());
+    for &(plane_id,w,h,alpha) in planes {
+        if usize::from(plane_id)>=MAX_CUSTOM_RASTER_PLANES || w==0 || h==0 { return Err(invalid()); }
+        let expected=(w as usize).checked_mul(h as usize).ok_or_else(invalid)?;
+        if alpha.len()!=expected { return Err(invalid()); }
+        let off_u32=u32::try_from(payload_offset).map_err(|_|invalid())?;
+        offsets.push(off_u32);
+        payload_offset=payload_offset.checked_add(alpha.len().div_ceil(4)*4).ok_or_else(invalid)?;
+    }
+    for (&(plane_id,w,h,_),&off) in planes.iter().zip(&offsets) {
+        out.extend_from_slice(&u32::from(plane_id).to_le_bytes());
+        out.extend_from_slice(&w.to_le_bytes());
+        out.extend_from_slice(&h.to_le_bytes());
+        out.extend_from_slice(&off.to_le_bytes());
+    }
+    for &(_,_,_,alpha) in planes {
+        out.extend_from_slice(alpha);
+        while out.len()%4!=0 { out.push(0); }
+    }
+    Ok(out)
+}
+
+fn default_density()->f32 { 1.0 }
+fn default_true()->bool { true }
+
+/// Semantic origin tag for computed soft alpha raster components so batch sync
+/// and presets can recompute pure AI semantic masks on target photos.
+#[derive(Clone,Copy,Debug,Deserialize,PartialEq,Eq,Hash,Serialize)]
+#[serde(rename_all="kebab-case")]
+pub enum RasterMaskOrigin {
+    /// Universal auto-subject (person semantic or Depth+SAM2 non-portrait foreground).
+    Subject,
+    /// Smart background (`1 - Subject`).
+    Background,
+    /// Guided-filter refined AI sky.
+    Sky,
+    /// Interactive click/box segmented object (photo-bound).
+    SmartObject,
+}
+
+impl RasterMaskOrigin {
+    /// Pure scene-semantic origins can be recomputed dynamically on target photos.
+    #[inline]
+    pub const fn is_recomputable_on_sync(self)->bool {
+        matches!(self, Self::Subject | Self::Background | Self::Sky)
+    }
+}
+
+/// Strategy when batch-syncing local masks onto target photos.
+#[derive(Clone,Copy,Debug,Default,Deserialize,PartialEq,Eq,Hash,Serialize)]
+#[serde(rename_all="kebab-case")]
+pub enum MaskSyncMode {
+    /// Clear existing target local masks before applying synced masks.
+    #[default]
+    Replace,
+    /// Preserve existing target local masks and append synced masks into free slots.
+    Append,
+}
 
 #[derive(Clone,Copy,Debug,Deserialize,PartialEq,Serialize)]
 #[serde(rename_all="kebab-case")]
@@ -28,6 +98,17 @@ pub enum CustomMaskGeometry {
     Semantic { mask:u8,semantic:u8 },
     /// Preserve an inverted base before subsequent Add/Subtract components.
     InvertPrevious,
+    /// Soft 8-bit alpha plane registered in the session's custom raster pool
+    /// (universal Subject, smart Background, AI Sky, or interactive SAM 2 SmartObject).
+    Raster {
+        plane_id:u16,
+        #[serde(default)]
+        feather:f32,
+        #[serde(default="default_density")]
+        density:f32,
+        #[serde(default)]
+        semantic_origin:Option<RasterMaskOrigin>,
+    },
 }
 #[derive(Clone,Copy,Debug,Deserialize,PartialEq,Serialize)]
 #[serde(rename_all="kebab-case")]
@@ -35,17 +116,85 @@ pub enum CustomMaskColorSpace { LinearSrgb }
 #[derive(Clone,Debug,Deserialize,PartialEq,Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct CustomMaskComponent { pub operation:CustomMaskOperation,pub geometry:CustomMaskGeometry }
+impl CustomMaskComponent {
+    /// Returns `true` when this component is purely semantic, geometric (normalized), or
+    /// range-based and can be safely synced across different photos without pixel misalignment.
+    #[inline]
+    pub fn is_sync_eligible(&self)->bool {
+        match &self.geometry {
+            CustomMaskGeometry::Brush {..}=>false,
+            CustomMaskGeometry::Raster {semantic_origin,..}=>{
+                semantic_origin.is_some_and(RasterMaskOrigin::is_recomputable_on_sync)
+            }
+            CustomMaskGeometry::Linear {..}
+            | CustomMaskGeometry::Radial {..}
+            | CustomMaskGeometry::RotatedRadial {..}
+            | CustomMaskGeometry::LuminanceRange {..}
+            | CustomMaskGeometry::ColorRange {..}
+            | CustomMaskGeometry::Semantic {..}
+            | CustomMaskGeometry::InvertPrevious=>true,
+        }
+    }
+}
 #[derive(Clone,Debug,Deserialize,PartialEq,Serialize)]
 #[serde(deny_unknown_fields)]
-pub struct CustomMaskSlot { pub visible:bool,pub invert:bool,pub amount:f32,pub components:Vec<CustomMaskComponent> }
-impl Default for CustomMaskSlot {
-    fn default()->Self { Self {visible:true,invert:false,amount:1.0,components:Vec::new()} }
+pub struct CustomMaskSlot {
+    pub visible:bool,
+    pub invert:bool,
+    pub amount:f32,
+    pub components:Vec<CustomMaskComponent>,
+    /// Tracks whether this mask remains purely semantic/parametric (`true`) or has been
+    /// modified by photo-bound hand brushing / pixel-level edits (`false`).
+    #[serde(default="default_true")]
+    pub semantic_intact:bool,
 }
-/// Eight slots map to local records 102..109. Ordered composition: Add=max,
+impl Default for CustomMaskSlot {
+    fn default()->Self { Self {visible:true,invert:false,amount:1.0,components:Vec::new(),semantic_intact:true} }
+}
+impl CustomMaskSlot {
+    /// Returns `true` when this slot has no components and is not inverted.
+    #[inline]
+    pub fn is_empty(&self)->bool { self.components.is_empty() && !self.invert }
+    /// Returns `true` when this mask can be safely synced to another photo and recomputed.
+    #[inline]
+    pub fn is_sync_eligible(&self)->bool {
+        self.semantic_intact && self.components.iter().all(CustomMaskComponent::is_sync_eligible)
+    }
+    /// Recomputes and updates `semantic_intact` based on current components (preserving manual `false`).
+    #[inline]
+    pub fn refresh_semantic_intact(&mut self) {
+        if !self.components.iter().all(CustomMaskComponent::is_sync_eligible) {
+            self.semantic_intact = false;
+        }
+    }
+}
+mod serde_custom_mask_slots {
+    use super::{CustomMaskSlot, CUSTOM_MASK_SLOTS};
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+    pub fn serialize<S: Serializer>(slots: &[CustomMaskSlot; CUSTOM_MASK_SLOTS], s: S) -> Result<S::Ok, S::Error> {
+        slots.as_slice().serialize(s)
+    }
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<[CustomMaskSlot; CUSTOM_MASK_SLOTS], D::Error> {
+        let mut vec = Vec::<CustomMaskSlot>::deserialize(d)?;
+        if vec.len() > CUSTOM_MASK_SLOTS {
+            return Err(serde::de::Error::custom(format!(
+                "expected at most {CUSTOM_MASK_SLOTS} custom mask slots, got {}",
+                vec.len()
+            )));
+        }
+        vec.resize_with(CUSTOM_MASK_SLOTS, CustomMaskSlot::default);
+        vec.try_into().map_err(|_| serde::de::Error::custom("custom mask slot count mismatch"))
+    }
+}
+/// Up to 32 slots map to local records 102..133. Ordered composition: Add=max,
 /// Subtract=a*(1-b), Intersect=a*b; final visible/amount/invert controls coverage.
 #[derive(Clone,Debug,Deserialize,PartialEq,Serialize)]
 #[serde(deny_unknown_fields)]
-pub struct CustomMaskDocument { pub version:u32,pub slots:[CustomMaskSlot;CUSTOM_MASK_SLOTS] }
+pub struct CustomMaskDocument {
+    pub version:u32,
+    #[serde(with="serde_custom_mask_slots")]
+    pub slots:[CustomMaskSlot;CUSTOM_MASK_SLOTS],
+}
 impl Default for CustomMaskDocument {
     fn default()->Self { Self {version:1,slots:std::array::from_fn(|_|Default::default())} }
 }
@@ -56,6 +205,23 @@ impl CustomMaskDocument {
     pub fn requires_semantics(&self)->bool {
         self.slots.iter().any(|slot|slot.components.iter().any(|component|
             matches!(component.geometry,CustomMaskGeometry::Semantic {..})))
+    }
+    pub fn requires_raster_planes(&self)->bool {
+        self.slots.iter().any(|slot|slot.components.iter().any(|component|
+            matches!(component.geometry,CustomMaskGeometry::Raster {..})))
+    }
+    /// Compact channel count (multiple of 4 in `4..=CUSTOM_MASK_SLOTS`) covering the highest
+    /// active slot (and optional diagnostic slot) so 0..4 masks use only 4 channels.
+    pub fn active_channel_count(&self, diagnostic_slot: Option<u8>) -> u16 {
+        let highest_slot = self.slots.iter().enumerate().rev()
+            .find(|(_, slot)| !slot.is_empty())
+            .map(|(i, _)| i + 1)
+            .unwrap_or(0);
+        let needed = highest_slot
+            .max(diagnostic_slot.map_or(0, |s| usize::from(s) + 1))
+            .max(1);
+        let rounded = needed.div_ceil(4) * 4;
+        rounded.min(CUSTOM_MASK_SLOTS) as u16
     }
     pub fn validate(&self)->ProtocolResult<()> {
         if self.version!=1 {return Err(invalid());}
@@ -94,6 +260,10 @@ impl CustomMaskDocument {
                         if usize::from(*mask)>=crate::semantics::PERSON_SLOTS + 2 || usize::from(*semantic)>=LOCAL_ADJUSTMENT_SEMANTICS {return Err(invalid());}
                     }
                     CustomMaskGeometry::InvertPrevious=>{},
+                    CustomMaskGeometry::Raster {plane_id,feather,density,..}=>{
+                        if usize::from(*plane_id)>=MAX_CUSTOM_RASTER_PLANES {return Err(invalid());}
+                        range(*feather,0.0,1.0)?;range(*density,0.0,1.0)?;
+                    }
                 }
             }
         }
@@ -156,6 +326,9 @@ impl CustomMaskDocument {
                     CustomMaskGeometry::ColorRange {rgb,tolerance,feather,density,..}=>{r[0]=CustomMaskKindCode::ColorRange.as_f32();r[3..6].copy_from_slice(rgb);r[7]=*tolerance;r[8]=*feather;r[9]=*density;}
                     CustomMaskGeometry::Semantic {mask,semantic}=>{r[0]=CustomMaskKindCode::Semantic.as_f32();r[3]=f32::from(*mask);r[4]=f32::from(*semantic);r[9]=1.0;}
                     CustomMaskGeometry::InvertPrevious=>{r[0]=CustomMaskKindCode::InvertPrevious.as_f32();}
+                    CustomMaskGeometry::Raster {plane_id,feather,density,..}=>{
+                        r[0]=CustomMaskKindCode::Raster.as_f32();r[3]=f32::from(*plane_id);r[8]=*feather;r[9]=*density;
+                    }
                 }
                 records.push(r);
             }
@@ -189,7 +362,9 @@ impl CustomMaskRequest {
         if long<=CUSTOM_MASK_PROXY_EDGE {RenderExtent::unchecked(self.source_width,self.source_height)} else {RenderExtent::unchecked(scale(self.source_width),scale(self.source_height))}
     }
     pub fn bank_descriptor(&self)->ProtocolResult<MappingDescriptor> {
-        self.validate()?;let e=self.proxy_extent();MappingDescriptor::tight(MappingRole::Sidecar,ElementType::U8,e.width,e.height,CUSTOM_MASK_SLOTS as u16,self.source_id,self.mask_revision)
+        self.validate()?;let e=self.proxy_extent();
+        let channels=self.document.active_channel_count(self.diagnostic_slot);
+        MappingDescriptor::tight(MappingRole::Sidecar,ElementType::U8,e.width,e.height,channels,self.source_id,self.mask_revision)
     }
     pub fn overlay_descriptor(&self)->ProtocolResult<Option<MappingDescriptor>> {
         self.validate()?;let e=self.proxy_extent();
@@ -243,7 +418,7 @@ mod tests {
     #[test]
     fn invalid_geometry_and_unbounded_work_are_rejected() {
         let mut r=request();r.source_revision=0;assert!(r.validate().is_err());
-        r=request();r.diagnostic_slot=Some(8);assert!(r.validate().is_err());
+        r=request();r.diagnostic_slot=Some(CUSTOM_MASK_SLOTS as u8);assert!(r.validate().is_err());
         r=request();r.document.slots[0].amount=f32::NAN;assert!(r.validate().is_err());
         r=request();r.document.slots[0].components[0].geometry=CustomMaskGeometry::Linear {
             start:[0.5,0.5],end:[0.5,0.5],feather:0.5,density:1.0};assert!(r.validate().is_err());

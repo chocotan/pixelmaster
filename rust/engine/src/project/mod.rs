@@ -125,6 +125,75 @@ impl PhotoEntry {
         true
     }
 
+    pub fn global_lut_path(&self) -> Option<&str> {
+        let path = self.extras.get("globalLutPath")?.as_str()?;
+        let trimmed = path.trim();
+        (!trimmed.is_empty()).then_some(trimmed)
+    }
+
+    pub fn set_global_lut_path(&mut self, path: Option<&str>) -> bool {
+        let path = path.map(str::trim).filter(|s| !s.is_empty());
+        if self.global_lut_path() == path {
+            return false;
+        }
+        if let Some(path) = path {
+            self.extras.insert("globalLutPath".into(), path.into());
+        } else {
+            self.extras.remove("globalLutPath");
+        }
+        true
+    }
+
+    /// Sparse advanced local grading bank (Local Point Color, Local 3D LUT, Local Detail)
+    /// persisted in `photo.params.localProGrading` and included in every undo/redo snapshot.
+    pub fn local_pro_grading(&self) -> crate::local_pro_grading::LocalProGradingBank {
+        self.extras
+            .get("localProGrading")
+            .and_then(|v| serde_json::from_value(v.clone()).ok())
+            .unwrap_or_default()
+    }
+
+    pub fn set_local_pro_grading(
+        &mut self,
+        mut bank: crate::local_pro_grading::LocalProGradingBank,
+    ) -> bool {
+        bank.retain(|&rec, val| {
+            usize::from(rec) < LOCAL_ADJUSTMENT_RECORDS && val.has_any_state()
+        });
+        if self.local_pro_grading() == bank {
+            return false;
+        }
+        if bank.is_empty() {
+            self.extras.remove("localProGrading");
+        } else if let Ok(val) = serde_json::to_value(&bank) {
+            self.extras.insert("localProGrading".into(), val);
+        }
+        true
+    }
+
+    pub fn local_pro_grading_for(
+        &self,
+        record: u8,
+    ) -> crate::local_pro_grading::LocalProGradingRecord {
+        self.local_pro_grading()
+            .remove(&record)
+            .unwrap_or_default()
+    }
+
+    pub fn set_local_pro_grading_for(
+        &mut self,
+        record: u8,
+        entry: crate::local_pro_grading::LocalProGradingRecord,
+    ) -> bool {
+        let mut bank = self.local_pro_grading();
+        if !entry.has_any_state() {
+            bank.remove(&record);
+        } else {
+            bank.insert(record, entry);
+        }
+        self.set_local_pro_grading(bank)
+    }
+
     pub fn set_editor_snapshot(
         &mut self,
         params: AdjustParams,
@@ -701,7 +770,7 @@ fn local_record(key: &str) -> Option<u8> {
         return custom
             .parse::<u8>()
             .ok()
-            .filter(|slot| *slot < 8)
+            .filter(|slot| usize::from(*slot) < pm_render_contract::CUSTOM_MASK_SLOTS)
             .map(|slot| 102 + slot);
     }
     let mut parts = key.split(':');
@@ -805,7 +874,7 @@ fn merge_local_snapshot(value: &mut Value, params: &AdjustParams, curves: &HashM
     }
 }
 
-const LOCAL_KEYS: [&str; 12] = [
+const LOCAL_KEYS: [&str; crate::LOCAL_ADJUSTMENT_VALUES] = [
     "ltExposure",
     "ltContrast",
     "ltBrightness",
@@ -818,6 +887,8 @@ const LOCAL_KEYS: [&str; 12] = [
     "ltDehaze",
     "ltVibrance",
     "ltSaturation",
+    "ltTemperature",
+    "ltTint",
 ];
 
 pub fn record_key(record: usize) -> String {
@@ -826,6 +897,201 @@ pub fn record_key(record: usize) -> String {
     } else {
         format!("custom:{}", record - 102)
     }
+}
+
+pub use pm_render_contract::MaskSyncMode;
+
+/// Structured outcome of syncing local masks from a source photo onto a target photo.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LocalMaskSyncReport {
+    /// AI semantic mask records (`AllPeople`, `Background`) copied into destination.
+    pub synced_ai_records: usize,
+    /// Custom mask slots copied (pure semantic / gradient / range / AI Subject / Sky).
+    pub synced_custom_slots: usize,
+    /// Hand-brushed, pixel-modified (`!semantic_intact`), or photo-bound (`SmartObject`) masks skipped.
+    pub skipped_brushed_slots: usize,
+    /// Display names of skipped masks for user-facing feedback.
+    pub skipped_names: Vec<String>,
+    /// Eligible custom masks dropped because destination reached the 32-slot cap in `Append` mode.
+    pub dropped_capacity_slots: usize,
+    /// Photo-specific single-person (`Person 1..4`) AI records skipped.
+    pub skipped_person_specific: usize,
+    /// Destination custom slots containing recomputable AI raster origins (`Subject`, `Background`, `Sky`)
+    /// that must be recomputed on the target photo before rendering.
+    pub recompute_origins: Vec<(usize, pm_render_contract::RasterMaskOrigin)>,
+}
+
+fn record_has_local_edits(photo: &PhotoEntry, record: usize) -> bool {
+    let offset = record * LOCAL_ADJUSTMENT_VALUES;
+    let hsl_offset = record * 24;
+    photo.params.lt_adjustment_bank[offset..offset + LOCAL_ADJUSTMENT_VALUES]
+        .iter()
+        .any(|v| v.abs() > f32::EPSILON)
+        || photo.params.lt_hsl_bank[hsl_offset..hsl_offset + 24]
+            .iter()
+            .any(|v| v.abs() > f32::EPSILON)
+        || photo.params.lt_curve_active[record] != 0
+        || photo.local_curves.contains_key(&(record as u8))
+        || !photo.local_pro_grading_for(record as u8).is_neutral()
+}
+
+fn clear_local_record(photo: &mut PhotoEntry, record: usize) {
+    let offset = record * LOCAL_ADJUSTMENT_VALUES;
+    let hsl_offset = record * 24;
+    photo.params.lt_adjustment_bank[offset..offset + LOCAL_ADJUSTMENT_VALUES].fill(0.0);
+    photo.params.lt_hsl_bank[hsl_offset..hsl_offset + 24].fill(0.0);
+    photo.params.lt_curve_active[record] = 0;
+    photo.local_curves.remove(&(record as u8));
+    photo.set_local_pro_grading_for(
+        record as u8,
+        crate::local_pro_grading::LocalProGradingRecord::default(),
+    );
+    if let Some(map) = photo.local_masks.as_object_mut() {
+        map.remove(&record_key(record));
+    }
+}
+
+fn copy_local_record_params(src: &PhotoEntry, src_rec: usize, dst: &mut PhotoEntry, dst_rec: usize) {
+    let so = src_rec * LOCAL_ADJUSTMENT_VALUES;
+    let doff = dst_rec * LOCAL_ADJUSTMENT_VALUES;
+    dst.params.lt_adjustment_bank[doff..doff + LOCAL_ADJUSTMENT_VALUES]
+        .copy_from_slice(&src.params.lt_adjustment_bank[so..so + LOCAL_ADJUSTMENT_VALUES]);
+    let sho = src_rec * 24;
+    let dho = dst_rec * 24;
+    dst.params.lt_hsl_bank[dho..dho + 24]
+        .copy_from_slice(&src.params.lt_hsl_bank[sho..sho + 24]);
+    dst.params.lt_curve_active[dst_rec] = src.params.lt_curve_active[src_rec];
+    if let Some(curve) = src.local_curves.get(&(src_rec as u8)) {
+        dst.local_curves.insert(dst_rec as u8, curve.clone());
+    } else {
+        dst.local_curves.remove(&(dst_rec as u8));
+    }
+    dst.set_local_pro_grading_for(dst_rec as u8, src.local_pro_grading_for(src_rec as u8));
+}
+
+/// Batch-sync local masks and their adjustments from `src` onto `dst` under `Replace` or `Append` mode.
+/// Pure semantic (`AllPeople`/`Background`), normalized geometric (Linear/Radial), range (Luminance/Color),
+/// and recomputable AI raster (`Subject`/`Background`/`Sky`) masks sync cleanly; hand-brushed,
+/// pixel-erased (`!semantic_intact`), and click-selected (`SmartObject`) masks are safely skipped.
+pub fn sync_local_masks(
+    src: &PhotoEntry,
+    dst: &mut PhotoEntry,
+    mode: MaskSyncMode,
+) -> LocalMaskSyncReport {
+    use pm_render_contract::{
+        CustomMaskGeometry, CustomMaskSlot, CUSTOM_MASK_SLOTS, LOCAL_ADJUSTMENT_AI_RECORDS,
+    };
+
+    let mut report = LocalMaskSyncReport::default();
+
+    if mode == MaskSyncMode::Replace {
+        for rec in 0..LOCAL_ADJUSTMENT_RECORDS {
+            clear_local_record(dst, rec);
+        }
+        dst.params.lt_mask = 0.0;
+        dst.params.lt_semantic = 0.0;
+        dst.local_masks = Value::Object(Map::new());
+    } else if !dst.local_masks.is_object() {
+        dst.local_masks = Value::Object(Map::new());
+    }
+
+    // 1. Sync AI semantic records (AllPeople: mask=1 sem 0..17 -> records 0..17; Background: mask=2 sem 0 -> record 17).
+    // Skip per-person records (mask=3..=6 -> records 34..102) so photo-specific person indices never cross-contaminate.
+    for rec in 0..LOCAL_ADJUSTMENT_AI_RECORDS {
+        let key = record_key(rec);
+        let present = record_has_local_edits(src, rec)
+            || src.local_masks.get(&key).is_some();
+        if !present {
+            continue;
+        }
+        let mask_id = rec / 17 + 1;
+        if mask_id >= 3 {
+            report.skipped_person_specific += 1;
+            continue;
+        }
+        if mask_id == 2 && rec % 17 != 0 {
+            continue;
+        }
+        copy_local_record_params(src, rec, dst, rec);
+        if let Some(entry) = src.local_masks.get(&key) {
+            if let Some(map) = dst.local_masks.as_object_mut() {
+                map.insert(key, entry.clone());
+            }
+        }
+        report.synced_ai_records += 1;
+    }
+
+    // 2. Sync eligible custom mask slots (0..CUSTOM_MASK_SLOTS).
+    for src_slot in 0..CUSTOM_MASK_SLOTS {
+        let src_rec = LOCAL_ADJUSTMENT_AI_RECORDS + src_slot;
+        let src_key = record_key(src_slot + LOCAL_ADJUSTMENT_AI_RECORDS);
+        let Some(entry) = src.local_masks.get(&src_key) else {
+            continue;
+        };
+        let label = entry
+            .get("name")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned)
+            .unwrap_or_else(|| format!("蒙版 {}", src_slot + 1));
+
+        let slot_opt = entry
+            .get("mask")
+            .and_then(|v| serde_json::from_value::<CustomMaskSlot>(v.clone()).ok());
+        let Some(mut slot_doc) = slot_opt else {
+            continue;
+        };
+        if !slot_doc.is_sync_eligible() {
+            report.skipped_brushed_slots += 1;
+            report.skipped_names.push(label);
+            continue;
+        }
+
+        // Choose destination slot: same index if Replace (or free in Append), otherwise first free slot.
+        let dst_slot = if mode == MaskSyncMode::Replace {
+            Some(src_slot)
+        } else {
+            (0..CUSTOM_MASK_SLOTS).find(|&i| {
+                let k = record_key(LOCAL_ADJUSTMENT_AI_RECORDS + i);
+                dst.local_masks.get(&k).is_none()
+                    && !record_has_local_edits(dst, LOCAL_ADJUSTMENT_AI_RECORDS + i)
+            })
+        };
+        let Some(dst_slot) = dst_slot else {
+            report.dropped_capacity_slots += 1;
+            continue;
+        };
+
+        // Record any recomputable AI raster origins (`Subject`/`Background`/`Sky`) so target photo regenerates them.
+        for comp in &mut slot_doc.components {
+            if let CustomMaskGeometry::Raster {
+                semantic_origin: Some(origin),
+                ..
+            } = &mut comp.geometry
+            {
+                if origin.is_recomputable_on_sync() {
+                    report.recompute_origins.push((dst_slot, *origin));
+                }
+            }
+        }
+
+        let dst_rec = LOCAL_ADJUSTMENT_AI_RECORDS + dst_slot;
+        let dst_key = record_key(dst_rec);
+        copy_local_record_params(src, src_rec, dst, dst_rec);
+        let mut cloned_entry = entry.clone();
+        if let Some(obj) = cloned_entry.as_object_mut() {
+            if let Ok(val) = serde_json::to_value(&slot_doc) {
+                obj.insert("mask".into(), val);
+            }
+        }
+        if let Some(map) = dst.local_masks.as_object_mut() {
+            map.insert(dst_key, cloned_entry);
+        }
+        report.synced_custom_slots += 1;
+    }
+
+    report
 }
 
 

@@ -7,7 +7,6 @@ use super::materials::{
     extent, section, width_points, Materials, Sample, Section, SEMANTIC_WHOLE_PERSON,
 };
 use super::{ControlOwner, FeatureKey};
-use crate::warp::body_shaping_mesh::PointKind;
 use crate::warp::neck_anchors::estimate_neck_anchors_for_face;
 
 struct HeadFrame {
@@ -203,6 +202,65 @@ pub(super) fn head_neck_points(
         }
         return Ok(points);
     }
+    if feature == FeatureKey::SwanNeck {
+        let up = mul(down, -1.0);
+        let neck_w = (anc.half_w_top + anc.half_w_bot).max(12.0);
+        let left_sh = anc.shoulder_left.map(center);
+        let right_sh = anc.shoulder_right.map(center);
+        let (sh_mid, sh_w_est) = match (left_sh, right_sh) {
+            (Some(l), Some(r)) => {
+                let d = sub(r, l);
+                (mix(l, r, 0.5), d[0].hypot(d[1]).max(neck_w * 1.8))
+            }
+            (Some(one), None) | (None, Some(one)) => {
+                let half_est = dot(sub(one, neck_bot), n).abs().max(neck_w * 0.9);
+                (add(neck_bot, mul(down, anc.neck_len * 0.45)), 2.0 * half_est)
+            }
+            (None, None) => return Err("requires visible shoulder anchors"),
+        };
+        let k8 = add(sh_mid, mul(down, 0.32 * sh_w_est));
+        for (corner, out_dir, sh_opt, side_valid) in [
+            (center(anc.kp1), mul(n, -1.0), left_sh, anc.left_valid),
+            (center(anc.kp20), n, right_sh, anc.right_valid),
+        ] {
+            if !side_valid {
+                continue;
+            }
+            let Some(sh) = sh_opt else {
+                continue;
+            };
+            if dot(sub(sh, corner), out_dir) < 0.30 * neck_w {
+                continue;
+            }
+            let span_v = sub(sh, corner);
+            let span = span_v[0].hypot(span_v[1]).max(neck_w * 0.55);
+            let sh_ridge = add(sh, mul(up, 0.22 * span));
+            let p2 = add(mix(corner, sh_ridge, 0.30), mul(up, 0.03 * span));
+            let p3 = mix(corner, sh_ridge, 0.62);
+            let l_ab = {
+                let d = sub(p3, p2);
+                d[0].hypot(d[1])
+            };
+            let Some(pull_dir) = unit(sub(k8, p2)) else {
+                continue;
+            };
+            if l_ab >= 6.0 && dot(pull_dir, down) >= 0.25 {
+                let d2 = mul(pull_dir, 0.34 * l_ab);
+                let d3 = mul(pull_dir, 0.34 * 0.75 * l_ab);
+                points.push(variable(p2, d2));
+                points.push(variable(p3, d3));
+            }
+        }
+        if points.is_empty() {
+            return Err("no valid trapezius slope anchors");
+        }
+        for c in [neck_top, neck_bot, bot_rail] {
+            for offset in [-anc.frontal_jaw_w * 0.35, 0.0, anc.frontal_jaw_w * 0.35] {
+                points.push(fixed(add(c, mul(n, offset))));
+            }
+        }
+        return Ok(points);
+    }
     for t in [0.22_f32, 0.44, 0.66, 0.88] {
         let c = mix(neck_top, neck_bot, t);
         let hw = anc.half_w_top + (anc.half_w_bot - anc.half_w_top) * t;
@@ -211,31 +269,7 @@ pub(super) fn head_neck_points(
             ends: [sub(c, mul(n, hw)), add(c, mul(n, hw))],
             width: 2.0 * hw,
         };
-        let axial_weight = 1.0 - (2.0 * t - 1.0).abs();
         width_points(&mut points, sec, false, 0.15);
-        if feature == FeatureKey::SwanNeck {
-            let delta = mul(down, -anc.neck_len * 0.12 * axial_weight);
-            for point in points
-                .iter_mut()
-                .rev()
-                .take(3)
-                .filter(|p| p.point_kind == PointKind::Variable)
-            {
-                point.move_to = add(point.move_to, delta);
-                point.move_back = sub(point.move_back, delta);
-            }
-        }
-    }
-    if feature == FeatureKey::SwanNeck {
-        // Gentle trapezius / inner-shoulder depression when shoulders are visible.
-        if let (Some(sh_l), Some(sh_r)) = (anc.shoulder_left, anc.shoulder_right) {
-            let drop_delta = mul(down, anc.neck_len * 0.10);
-            for (neck_corner, sh) in [(center(anc.kp1), center(sh_l)), (center(anc.kp20), center(sh_r))]
-            {
-                let trap = mix(neck_corner, sh, 0.45);
-                points.push(variable(trap, drop_delta));
-            }
-        }
     }
     for c in [neck_top, bot_rail] {
         for offset in [-anc.frontal_jaw_w * 0.6, 0.0, anc.frontal_jaw_w * 0.6] {

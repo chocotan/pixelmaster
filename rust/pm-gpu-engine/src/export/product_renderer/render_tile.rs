@@ -41,7 +41,7 @@ impl<C:JobSnapshotCurrent> TileRenderer for ExportProductRenderer<'_,'_,C> {
         let working=self.texture_keys(r)?.iter().map(|k|u64::from(k.width)*u64::from(k.height)*match k.format {wgpu::TextureFormat::Rgba32Float=>16,wgpu::TextureFormat::Rgba16Float=>8,_=>4}).sum::<u64>();
         Ok(ResourceRequirements {resident_gpu_bytes:self.pool.borrow().allocated_bytes(),working_gpu_bytes:working+source+65536+crate::lut_registry::DEFAULT_LUT_BUDGET,
             upload_staging_gpu_bytes:source+wp*16,readback_slots:1,resident_host_bytes:0,
-            working_host_bytes:source*2+wp*32+(1538+self.curves.curves.len()as u64*4)*4+65536})
+            working_host_bytes:source*2+wp*32+self.curves.packed_byte_len()+65536})
     }
     fn render(&mut self,r:&TileRequest<'_>,source:SourceWindowData<'_>)->Result<RenderedTile> {
         self.current.check(self.snapshot,ExportPoint::BeforeUpload)?;self.prepared_scene.verify()?;
@@ -85,7 +85,7 @@ impl<C:JobSnapshotCurrent> TileRenderer for ExportProductRenderer<'_,'_,C> {
             self.current.check(self.snapshot,ExportPoint::AfterGather)?;
             gpu::upload(ctx,pool,&t[4].texture,&prepared,16,self.ledger.clone(),&mut ||self.current.check(self.snapshot,ExportPoint::BeforeUpload))?;
             drop(prepared);
-            let _buffers=pool.reserve_external(65536+(1538+self.curves.curves.len()as u64*4)*4)?;
+            let _buffers=pool.reserve_external(65536+self.curves.packed_byte_len())?;
             let mut inputs=self.skin_inputs;inputs.geometry=Some(&t[2].texture);
             let node=self.s4.prepare_for_format(ctx,pool,self.registry,&self.portrait.skin,inputs,wgpu::TextureFormat::Rgba32Float)?;
             let identity=node.is_identity();let mut encoder=ctx.device.create_command_encoder(&Default::default());

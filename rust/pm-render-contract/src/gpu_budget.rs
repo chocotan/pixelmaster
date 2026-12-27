@@ -35,7 +35,18 @@ impl PhysicalDeviceKey {
             .then(|| hex.to_ascii_lowercase())
     }
 
+    /// Native adapter IDs are not CUDA UUIDs and must never be passed to NVML as such.
+    fn native_id(&self) -> Option<(&str, &str)> {
+        let (kind, hex) = self.uuid.as_deref()?.split_once(':')?;
+        (matches!(kind, "luid" | "metal") && hex.len() == 16
+            && hex.bytes().all(|b| b.is_ascii_hexdigit()) && hex.bytes().any(|b| b != b'0'))
+            .then_some((kind, hex))
+    }
+
     pub fn stable_lock_name(&self) -> String {
+        if let Some((kind, hex)) = self.native_id() {
+            return format!("{kind}-{}", hex.to_ascii_lowercase());
+        }
         if let Some(uuid) = self.physical_uuid() {
             return format!("gpu-{uuid}");
         }
@@ -58,6 +69,9 @@ impl PhysicalDeviceKey {
 
     /// Normalized physical GPU identifier used to merge wgpu, ORT, and CUDA ledgers on one GPU.
     pub fn canonical_uuid_or_key(&self) -> String {
+        if let Some((kind, hex)) = self.native_id() {
+            return format!("{kind}:{}", hex.to_ascii_lowercase());
+        }
         if let Some(uuid) = self.physical_uuid() {
             return format!("uuid:{uuid}");
         }
@@ -141,12 +155,112 @@ pub struct GpuBudgetTierConfig {
 const GIB: u64 = 1024 * 1024 * 1024;
 const MIB: u64 = 1024 * 1024;
 
+/// Minimum physical free VRAM safety floor allowed during active tiled/bounded export under
+/// constrained VRAM (keeps >= 256 MiB untouched for OS/display/driver/concurrent workloads).
+pub const EXPORT_MIN_PHYSICAL_FREE_FLOOR_BYTES: u64 = 256 * MIB;
+
+/// Minimum physical free VRAM required before active export is permitted to relax its safety
+/// floor down toward `EXPORT_MIN_PHYSICAL_FREE_FLOOR_BYTES`.
+pub const EXPORT_RELAXED_FLOOR_TRIGGER_BYTES: u64 = 384 * MIB;
+
+/// Cushion above the tier's nominal floor below which export proactively evicts non-essential
+/// interactive preview / display ROI / idle GPU caches before allocating export working buffers.
+pub const EXPORT_PROACTIVE_EVICT_CUSHION_BYTES: u64 = 512 * MIB;
+
+/// Descending tile-edge ladder for general bounded export tiling (`DEFAULT_CORE_EDGE` down to 128).
+pub const EXPORT_CORE_TILE_EDGE_LADDER: [u32; 5] = [2048, 1024, 512, 256, 128];
+
+/// Descending tile-edge ladder for bounded SDR / HDR product export (`<= 512`).
+pub const EXPORT_SDR_TILE_EDGE_LADDER: [u32; 4] = [512, 256, 128, 64];
+
+/// Adaptive VRAM protection plan derived from the active GPU tier and current physical free VRAM.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct ExportVramPlan {
+    pub nominal_floor_bytes: u64,
+    pub effective_floor_bytes: u64,
+    pub proactive_evict: bool,
+    pub floor_relaxed: bool,
+    pub exhausted: bool,
+    pub physical_free_bytes: Option<u64>,
+    pub tile_edge: u32,
+    pub sdr_tile_edge: u32,
+    pub stream_tile_edge: u32,
+    pub max_tile_gpu_budget_bytes: u64,
+}
+
+impl ExportVramPlan {
+    /// Ordered descending SDR/HDR bounded export tile edges starting at `<= self.sdr_tile_edge`.
+    pub fn sdr_retry_edges(&self) -> Vec<u32> {
+        let mut edges: Vec<u32> = EXPORT_SDR_TILE_EDGE_LADDER
+            .into_iter()
+            .filter(|&edge| edge <= self.sdr_tile_edge)
+            .collect();
+        if edges.is_empty() {
+            edges.push(64);
+        }
+        edges
+    }
+}
+
+/// Structured Tier-3 diagnostic returned only when physical VRAM remains genuinely exhausted
+/// after pre-export cache eviction and minimum tile-size backoff.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct LowVramExhaustion {
+    pub device_name: String,
+    pub tier_name: String,
+    pub physical_free_bytes: Option<u64>,
+    pub pending_bytes: u64,
+    pub requested_bytes: u64,
+    pub min_floor_bytes: u64,
+    pub tile_edge: u32,
+    pub eviction_attempted: bool,
+    pub underlying: String,
+}
+
+impl std::fmt::Display for LowVramExhaustion {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let free_mib = self
+            .physical_free_bytes
+            .map(|b| format!("{:.1} MiB", b as f64 / MIB as f64))
+            .unwrap_or_else(|| "unknown".into());
+        let min_floor_mib = self.min_floor_bytes as f64 / MIB as f64;
+        let pending_mib = self.pending_bytes as f64 / MIB as f64;
+        write!(
+            f,
+            "insufficient GPU VRAM for export on {} (tier={}): free={}, pending={:.1} MiB, \
+             min_floor={:.0} MiB, min_tile_edge={}, eviction_attempted={}; \
+             close other GPU workloads and retry [export_vram_exhausted: {}]",
+            self.device_name,
+            self.tier_name,
+            free_mib,
+            pending_mib,
+            min_floor_mib,
+            self.tile_edge,
+            self.eviction_attempted,
+            self.underlying
+        )
+    }
+}
+
+impl std::error::Error for LowVramExhaustion {}
+
+/// Canonical detector for GPU VRAM / pool budget rejection strings across engine and SDK layers.
+pub fn is_vram_budget_error_message(message: &str) -> bool {
+    message.contains("physical free ")
+        || message.contains(" GPU ledger ")
+        || message.contains("[export_vram_exhausted:")
+        || message.contains("insufficient GPU VRAM")
+        || message.starts_with("texture budget exceeded:")
+        || message.starts_with("product window exceeds the ONE 384 MiB pool (")
+        || (message.starts_with("export tile needs ") && message.contains(", budget is "))
+}
+
 impl GpuBudgetTierConfig {
     pub const fn tier_8gb(total_vram_bytes: u64) -> Self {
         let app_cap = if total_vram_bytes >= 8 * GIB {
-            6 * GIB
-        } else if total_vram_bytes >= 5 * GIB {
             4 * GIB
+        } else if total_vram_bytes >= 5 * GIB {
+            3584 * MIB
         } else {
             3 * GIB
         };
@@ -155,7 +269,7 @@ impl GpuBudgetTierConfig {
             total_vram_bytes,
             app_cap_bytes: app_cap,
             min_physical_free_bytes: 512 * MIB,
-            global_session_cap: 8,
+            global_session_cap: 4,
             session_resident_cap_bytes: app_cap / 2,
             startup_top_k: 1,
             conservative_mode: false,
@@ -166,10 +280,10 @@ impl GpuBudgetTierConfig {
         Self {
             tier_name: "12gb",
             total_vram_bytes,
-            app_cap_bytes: 8 * GIB,
+            app_cap_bytes: 4608 * MIB,
             min_physical_free_bytes: 768 * MIB,
-            global_session_cap: 10,
-            session_resident_cap_bytes: 4 * GIB,
+            global_session_cap: 5,
+            session_resident_cap_bytes: 2304 * MIB,
             startup_top_k: 1,
             conservative_mode: false,
         }
@@ -179,11 +293,11 @@ impl GpuBudgetTierConfig {
         Self {
             tier_name: "16gb",
             total_vram_bytes,
-            app_cap_bytes: 11 * GIB,
+            app_cap_bytes: 5 * GIB,
             min_physical_free_bytes: 768 * MIB,
-            global_session_cap: 12,
-            session_resident_cap_bytes: 5 * GIB,
-            startup_top_k: 2,
+            global_session_cap: 5,
+            session_resident_cap_bytes: 2560 * MIB,
+            startup_top_k: 1,
             conservative_mode: false,
         }
     }
@@ -192,11 +306,11 @@ impl GpuBudgetTierConfig {
         Self {
             tier_name: "24gb",
             total_vram_bytes,
-            app_cap_bytes: 16 * GIB,
+            app_cap_bytes: 6 * GIB,
             min_physical_free_bytes: 1024 * MIB,
-            global_session_cap: 16,
-            session_resident_cap_bytes: 8 * GIB,
-            startup_top_k: 3,
+            global_session_cap: 6,
+            session_resident_cap_bytes: 3 * GIB,
+            startup_top_k: 1,
             conservative_mode: false,
         }
     }
@@ -206,10 +320,10 @@ impl GpuBudgetTierConfig {
         Self {
             tier_name: "conservative_unknown",
             total_vram_bytes: 0,
-            app_cap_bytes: 4 * GIB,
+            app_cap_bytes: 3584 * MIB,
             min_physical_free_bytes: 2 * GIB,
-            global_session_cap: 4,
-            session_resident_cap_bytes: 2 * GIB,
+            global_session_cap: 3,
+            session_resident_cap_bytes: 1792 * MIB,
             startup_top_k: 0,
             conservative_mode: true,
         }
@@ -221,7 +335,9 @@ impl GpuBudgetTierConfig {
             Some(total) if total >= 23 * GIB => Self::tier_24gb(total),
             Some(total) if total >= 19 * GIB => Self {
                 tier_name: "20gb",
-                session_resident_cap_bytes: 10 * GIB,
+                app_cap_bytes: 5632 * MIB,
+                global_session_cap: 6,
+                session_resident_cap_bytes: 3 * GIB,
                 ..Self::tier_16gb(total)
             },
             Some(total) if total >= 15 * GIB => Self::tier_16gb(total),
@@ -241,6 +357,117 @@ impl GpuBudgetTierConfig {
             "24gb" | "24g" => Some(Self::tier_24gb(24 * GIB)),
             "conservative" | "conservative_unknown" => Some(Self::conservative_unknown()),
             _ => None,
+        }
+    }
+
+    /// Dynamic safety floor during active tiled/bounded export when physical free VRAM is tight.
+    /// Relaxes down to `256 MiB` only when `physical_free_bytes >= 384 MiB` so at least `256 MiB`
+    /// always stays reserved for display/driver/external workloads.
+    pub const fn export_backoff_floor_bytes(&self, physical_free_bytes: u64) -> Option<u64> {
+        if physical_free_bytes < EXPORT_RELAXED_FLOOR_TRIGGER_BYTES {
+            return None;
+        }
+        let min_floor = if self.min_physical_free_bytes < EXPORT_MIN_PHYSICAL_FREE_FLOOR_BYTES {
+            self.min_physical_free_bytes
+        } else {
+            EXPORT_MIN_PHYSICAL_FREE_FLOOR_BYTES
+        };
+        if min_floor < self.min_physical_free_bytes {
+            Some(min_floor)
+        } else {
+            None
+        }
+    }
+
+    /// Compute the 3-tier export VRAM plan (proactive eviction, tile-edge step-down, and floor backoff).
+    pub const fn export_vram_plan(&self, physical_free_bytes: Option<u64>) -> ExportVramPlan {
+        let nominal = self.min_physical_free_bytes;
+        let min_floor = if nominal < EXPORT_MIN_PHYSICAL_FREE_FLOOR_BYTES {
+            nominal
+        } else {
+            EXPORT_MIN_PHYSICAL_FREE_FLOOR_BYTES
+        };
+        let Some(free) = physical_free_bytes else {
+            return ExportVramPlan {
+                nominal_floor_bytes: nominal,
+                effective_floor_bytes: nominal,
+                proactive_evict: true,
+                floor_relaxed: false,
+                exhausted: false,
+                physical_free_bytes: None,
+                tile_edge: 1024,
+                sdr_tile_edge: 512,
+                stream_tile_edge: 384,
+                max_tile_gpu_budget_bytes: 256 * MIB,
+            };
+        };
+        let cushion = nominal.saturating_add(EXPORT_PROACTIVE_EVICT_CUSHION_BYTES);
+        if free >= cushion {
+            ExportVramPlan {
+                nominal_floor_bytes: nominal,
+                effective_floor_bytes: nominal,
+                proactive_evict: false,
+                floor_relaxed: false,
+                exhausted: false,
+                physical_free_bytes: Some(free),
+                tile_edge: 2048,
+                sdr_tile_edge: 512,
+                stream_tile_edge: 512,
+                max_tile_gpu_budget_bytes: 384 * MIB,
+            }
+        } else if free >= 1024 * MIB {
+            let eff = if nominal < 384 * MIB { nominal } else { 384 * MIB };
+            ExportVramPlan {
+                nominal_floor_bytes: nominal,
+                effective_floor_bytes: eff,
+                proactive_evict: true,
+                floor_relaxed: eff < nominal,
+                exhausted: false,
+                physical_free_bytes: Some(free),
+                tile_edge: 1024,
+                sdr_tile_edge: 512,
+                stream_tile_edge: 384,
+                max_tile_gpu_budget_bytes: 256 * MIB,
+            }
+        } else if free >= 640 * MIB {
+            ExportVramPlan {
+                nominal_floor_bytes: nominal,
+                effective_floor_bytes: min_floor,
+                proactive_evict: true,
+                floor_relaxed: min_floor < nominal,
+                exhausted: false,
+                physical_free_bytes: Some(free),
+                tile_edge: 512,
+                sdr_tile_edge: 256,
+                stream_tile_edge: 256,
+                max_tile_gpu_budget_bytes: 192 * MIB,
+            }
+        } else if free >= EXPORT_RELAXED_FLOOR_TRIGGER_BYTES {
+            ExportVramPlan {
+                nominal_floor_bytes: nominal,
+                effective_floor_bytes: min_floor,
+                proactive_evict: true,
+                floor_relaxed: min_floor < nominal,
+                exhausted: false,
+                physical_free_bytes: Some(free),
+                tile_edge: 512,
+                sdr_tile_edge: 128,
+                stream_tile_edge: 128,
+                max_tile_gpu_budget_bytes: 128 * MIB,
+            }
+        } else {
+            ExportVramPlan {
+                nominal_floor_bytes: nominal,
+                effective_floor_bytes: min_floor,
+                proactive_evict: true,
+                floor_relaxed: min_floor < nominal,
+                exhausted: free < EXPORT_MIN_PHYSICAL_FREE_FLOOR_BYTES,
+                physical_free_bytes: Some(free),
+                tile_edge: 256,
+                sdr_tile_edge: 64,
+                stream_tile_edge: 128,
+                max_tile_gpu_budget_bytes: 96 * MIB,
+            }
         }
     }
 }
@@ -484,6 +711,54 @@ pub trait GpuBudgetCoordinator: Send + Sync {
             pm_ai_bytes: 0,
             staging_bytes: 0,
         }
+    }
+
+    /// Enter/leave an active tiled/bounded export scope enabling Tier-1 cache eviction and
+    /// Tier-2 dynamic safety floor backoff under constrained VRAM.
+    fn enter_export_scope(&self) {}
+    fn leave_export_scope(&self) {}
+    fn export_active(&self) -> bool { false }
+
+    /// Proactively evict non-essential interactive preview / idle GPU caches and idle model
+    /// sessions on this physical GPU. `exclude_owner` prevents re-entering a locked WGPU pool.
+    fn trigger_export_eviction(&self, _exclude_owner: Option<&str>) -> usize { 0 }
+
+    /// Compute the current 3-tier export VRAM plan from live physical VRAM telemetry.
+    fn export_vram_plan(&self) -> ExportVramPlan {
+        let snap = self.snapshot();
+        let tier = GpuBudgetTierConfig::from_tier_name(&snap.tier_name)
+            .unwrap_or_else(GpuBudgetTierConfig::conservative_unknown);
+        tier.export_vram_plan(snap.physical_free_bytes)
+    }
+
+    /// Register a non-blocking (`try_lock`) eviction hook for an engine's WGPU pool owner.
+    fn register_engine_eviction_hook(
+        &self,
+        _owner_id: &str,
+        _hook: Arc<dyn Fn() -> usize + Send + Sync>,
+    ) {
+    }
+
+    /// Remove a previously registered engine eviction hook when the pool drops or rebinds.
+    fn unregister_engine_eviction_hook(&self, _owner_id: &str) {}
+}
+
+/// RAII guard marking an active tiled/bounded export on a `GpuBudgetCoordinator`.
+/// Automatically exits export mode on drop (including early returns, errors, or panics).
+pub struct GpuExportScopeGuard {
+    coordinator: Arc<dyn GpuBudgetCoordinator>,
+}
+
+impl GpuExportScopeGuard {
+    pub fn enter(coordinator: Arc<dyn GpuBudgetCoordinator>) -> Self {
+        coordinator.enter_export_scope();
+        Self { coordinator }
+    }
+}
+
+impl Drop for GpuExportScopeGuard {
+    fn drop(&mut self) {
+        self.coordinator.leave_export_scope();
     }
 }
 

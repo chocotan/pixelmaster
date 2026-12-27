@@ -6,6 +6,9 @@ use ort::session::Session;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
+#[path = "session/standalone.rs"]
+pub mod standalone;
+
 static CUDA_DEVICE: Mutex<Option<(String, Option<i32>)>> = Mutex::new(None);
 
 /// Match the selected renderer to CUDA's visible physical UUIDs, including CVD reordering.
@@ -20,9 +23,15 @@ pub fn probe_render_device(identity: &pm_render_contract::GpuIdentity) -> Result
 
 fn select_render_device(identity: &pm_render_contract::GpuIdentity, commit: bool) -> Result<Option<i32>> {
     let mut selection = CUDA_DEVICE.lock().map_err(|_| anyhow::anyhow!("CUDA device selection lock poisoned"))?;
+    #[cfg(target_os = "linux")]
     let key = format!("{}:{}:{}", identity.backend, identity.uuid, identity.name);
+    #[cfg(not(target_os = "linux"))]
+    let key = pm_render_contract::gpu_budget::PhysicalDeviceKey::from_renderer(identity).canonical_uuid_or_key();
     if let Some((selected, device)) = selection.as_ref() {
         anyhow::ensure!(selected == &key, "ORT render adapter is already pinned to another device; use a separate process");
+        if let Some(explicit) = explicit_cuda_device()? {
+            anyhow::ensure!(*device == Some(explicit), "PM_CUDA_DEVICE_ID differs from pinned render device");
+        }
         return Ok(*device);
     }
     let device = render_cuda_device(identity)?;
@@ -33,23 +42,40 @@ fn select_render_device(identity: &pm_render_contract::GpuIdentity, commit: bool
     Ok(device)
 }
 
+fn explicit_cuda_device() -> Result<Option<i32>> {
+    let Some(raw) = std::env::var_os("PM_CUDA_DEVICE_ID") else { return Ok(None) };
+    let id = raw.to_str().context("invalid PM_CUDA_DEVICE_ID")?
+        .trim().parse::<i32>().context("invalid PM_CUDA_DEVICE_ID")?;
+    anyhow::ensure!(id >= 0, "invalid PM_CUDA_DEVICE_ID: must be non-negative");
+    Ok(Some(id))
+}
+
 /// Identity/readiness probe only; initializes the driver but creates no CUDA context or model.
 pub fn render_cuda_device(identity: &pm_render_contract::GpuIdentity) -> Result<Option<i32>> {
+    let explicit = explicit_cuda_device()?;
     let visible = std::env::var("CUDA_VISIBLE_DEVICES").ok();
     if visible.as_deref().is_some_and(|value| value.trim().is_empty() || value.trim() == "-1")
         || !(identity.device_vendor.eq_ignore_ascii_case("0x10de") || identity.name.to_ascii_lowercase().contains("nvidia")) {
+        anyhow::ensure!(explicit.is_none(), "PM_CUDA_DEVICE_ID cannot select a hidden or non-NVIDIA render device");
         return Ok(None);
     }
-    #[cfg(all(target_os = "linux", feature = "wgpu-backend"))]
-    {
-        let explicit = std::env::var("PM_CUDA_DEVICE_ID").ok()
-            .map(|value| value.trim().parse::<i32>().context("invalid PM_CUDA_DEVICE_ID"))
-            .transpose()?;
-        let visible = pm_gpu_engine::device_identity::cuda_visible_uuids()?;
-        pm_gpu_engine::device_identity::cuda_ordinal_for_uuid(&identity.uuid, &visible, explicit).map(Some)
+    #[cfg(all(any(target_os = "linux", target_os = "windows"), feature = "wgpu-backend"))]
+    let mapping = cached_cuda_visible_uuids().and_then(|visible| {
+        pm_gpu_engine::device_identity::cuda_ordinal_for_uuid(&identity.uuid, &visible, explicit)
+    });
+    #[cfg(not(all(any(target_os = "linux", target_os = "windows"), feature = "wgpu-backend")))]
+    let mapping: Result<i32> = Err(anyhow::anyhow!("verified renderer/CUDA physical UUID mapping is unavailable on this backend"));
+    match mapping {
+        Ok(device) => Ok(Some(device)),
+        Err(error) if explicit.is_some() => Err(error.context("cannot verify PM_CUDA_DEVICE_ID")),
+        #[cfg(not(target_os = "linux"))]
+        Err(error) => {
+            eprintln!("[pm-ai] skipping unverified CUDA device, trying platform provider or CPU: {error:#}");
+            Ok(None)
+        }
+        #[cfg(target_os = "linux")]
+        Err(error) => Err(error),
     }
-    #[cfg(not(all(target_os = "linux", feature = "wgpu-backend")))]
-    anyhow::bail!("verified renderer/CUDA physical UUID mapping is unavailable on this backend")
 }
 
 pub(crate) fn render_device_cache_key()->String {
@@ -66,12 +92,13 @@ pub(crate) fn cuda_device_id() -> Option<i32> {
     {
         return None;
     }
-    if let Some(id) = std::env::var("PM_CUDA_DEVICE_ID")
-        .ok()
-        .and_then(|s| s.trim().parse::<i32>().ok())
-    {
+    if let Some(id) = explicit_cuda_device().ok()? {
         return Some(id);
     }
+    // Non-Linux Auto must not treat an unbound renderer index as a visible CUDA ordinal.
+    #[cfg(not(target_os = "linux"))]
+    return None;
+    #[cfg(target_os = "linux")]
     if visible.is_none() {
         if let Some(idx) = std::env::var("PM_GPU_INDEX")
             .ok()
@@ -80,12 +107,11 @@ pub(crate) fn cuda_device_id() -> Option<i32> {
             return Some(idx);
         }
     }
+    #[cfg(target_os = "linux")]
     Some(0)
 }
 
-/// Active CUDA device ordinal resolved from pinned render adapter, `PM_CUDA_DEVICE_ID`,
-/// or `PM_GPU_INDEX` (returns `None` when `CUDA_VISIBLE_DEVICES` disables CUDA or a
-/// non-NVIDIA render adapter was configured).
+/// Active visible CUDA ordinal, never inferred from a Windows adapter index.
 pub fn active_cuda_device_id() -> Option<i32> {
     cuda_device_id()
 }
@@ -97,7 +123,7 @@ pub struct CudaDeviceCandidate {
     pub uuid: Option<String>,
 }
 
-#[cfg(all(target_os = "linux", feature = "wgpu-backend"))]
+#[cfg(all(any(target_os = "linux", target_os = "windows"), feature = "wgpu-backend"))]
 fn cached_cuda_visible_uuids() -> Result<Vec<String>> {
     static CACHE: Mutex<Option<(Option<String>, Vec<String>)>> = Mutex::new(None);
     let cvd = std::env::var("CUDA_VISIBLE_DEVICES").ok();
@@ -113,8 +139,8 @@ fn cached_cuda_visible_uuids() -> Result<Vec<String>> {
 }
 
 /// Return CUDA devices in strict degradation order (NOT sorted by free VRAM):
-/// 1. Primary/preferred CUDA device first (render adapter / `PM_CUDA_DEVICE_ID` / `PM_GPU_INDEX` / 0).
-/// 2. Remaining visible CUDA devices in ascending CUDA ordinal order.
+/// 1. Primary/preferred CUDA device first (unbound index fallback is Linux-only).
+/// 2. Remaining visible CUDA devices only with explicit multi-GPU fallback.
 /// Returns empty when `PM_AI_CPU` is enabled, `CUDA_VISIBLE_DEVICES` disables CUDA, or a
 /// non-NVIDIA render adapter was configured.
 pub fn ordered_cuda_devices() -> Vec<CudaDeviceCandidate> {
@@ -124,7 +150,10 @@ pub fn ordered_cuda_devices() -> Vec<CudaDeviceCandidate> {
     let Some(primary) = cuda_device_id() else {
         return Vec::new();
     };
-    #[cfg(all(target_os = "linux", feature = "wgpu-backend"))]
+    if primary < 0 {
+        return Vec::new();
+    }
+    #[cfg(all(any(target_os = "linux", target_os = "windows"), feature = "wgpu-backend"))]
     {
         if let Ok(visible) = cached_cuda_visible_uuids() {
             if !visible.is_empty() {
@@ -136,6 +165,9 @@ pub fn ordered_cuda_devices() -> Vec<CudaDeviceCandidate> {
                             uuid: Some(uuid.clone()),
                         });
                     }
+                }
+                if ordered.is_empty() || std::env::var("PM_ALLOW_MULTI_GPU").as_deref() != Ok("1") {
+                    return ordered;
                 }
                 for (idx, uuid) in visible.into_iter().enumerate() {
                     let ord = idx as i32;
@@ -152,6 +184,9 @@ pub fn ordered_cuda_devices() -> Vec<CudaDeviceCandidate> {
             }
         }
     }
+    #[cfg(target_os = "windows")]
+    return Vec::new();
+    #[cfg(not(target_os = "windows"))]
     vec![CudaDeviceCandidate {
         ordinal: primary,
         uuid: None,
@@ -208,7 +243,10 @@ fn resolve_ort_dylib() -> PathBuf {
                 parent.join("onnxruntime-gpu/lib"),
                 parent.to_path_buf(),
             ];
+            #[cfg(target_os = "linux")]
             let names = [LIBRARY, "libonnxruntime.so.1.32.0", "libonnxruntime.so.1.29.0"];
+            #[cfg(not(target_os = "linux"))]
+            let names = [LIBRARY];
             dirs.into_iter().find_map(|directory| {
                 names
                     .into_iter()
@@ -301,6 +339,40 @@ pub fn pm_ai_cpu_enabled() -> bool {
         }
         Err(_) => false,
     }
+}
+
+static LOW_VRAM_STANDALONE_CPU_LEASES: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
+/// Scoped RAII guard routing unbudgeted standalone ONNX runners (e.g. `jw_v6`, `qyg_v21`,
+/// `sxb_v2`, `wrinkles_323`, `cw_v6`, `skin_db`, `clothes_wrinkle`) to deterministic CPU ORT
+/// while a constrained-VRAM export is active, preventing CUDA BFCArena OOMs and preserving
+/// remaining GPU VRAM exclusively for WGPU rendering.
+pub struct LowVramStandaloneCpuGuard {
+    _private: (),
+}
+
+impl Drop for LowVramStandaloneCpuGuard {
+    fn drop(&mut self) {
+        let _ = LOW_VRAM_STANDALONE_CPU_LEASES.try_update(
+            std::sync::atomic::Ordering::AcqRel,
+            std::sync::atomic::Ordering::Acquire,
+            |n| Some(n.saturating_sub(1)),
+        );
+    }
+}
+
+pub fn enter_low_vram_standalone_cpu_guard() -> LowVramStandaloneCpuGuard {
+    LOW_VRAM_STANDALONE_CPU_LEASES.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+    LowVramStandaloneCpuGuard { _private: () }
+}
+
+pub fn low_vram_standalone_cpu_active() -> bool {
+    LOW_VRAM_STANDALONE_CPU_LEASES.load(std::sync::atomic::Ordering::Acquire) > 0
+}
+
+pub(crate) fn standalone_cpu_forced() -> bool {
+    pm_ai_cpu_enabled() || low_vram_standalone_cpu_active()
 }
 
 /// Canonical, single-source CUDA EP execution policy shared by key construction,
@@ -403,6 +475,28 @@ pub(crate) fn configured_conv_algo_search() -> ort::ep::cuda::ConvAlgorithmSearc
     }
 }
 
+pub fn cuda_memory_limit_bytes() -> Option<usize> {
+    std::env::var("PM_GPU_MEM_LIMIT_MB").ok()?
+        .trim().parse::<usize>().ok()?.checked_mul(1 << 20).filter(|&n| n > 0)
+}
+
+fn default_cuda_arena_limit(_device_id: i32) -> usize {
+    use pm_render_contract::gpu_budget::GpuBudgetTierConfig;
+    let tier = std::env::var("PM_GPU_TIER").ok()
+        .and_then(|s| GpuBudgetTierConfig::from_tier_name(&s));
+    #[cfg(all(any(target_os = "linux", target_os = "windows"), feature = "wgpu-backend"))]
+    let tier = tier.or_else(|| {
+        use pm_render_contract::gpu_budget::{lookup_gpu_budget, PhysicalDeviceKey};
+        let devices = cached_cuda_visible_uuids().ok()?;
+        let uuid = devices.get(_device_id as usize)?.clone();
+        let key = PhysicalDeviceKey { uuid: Some(uuid), ..Default::default() };
+        let gpu = lookup_gpu_budget(&key.canonical_uuid_or_key())?;
+        GpuBudgetTierConfig::from_tier_name(&gpu.snapshot().tier_name)
+    });
+    let cap = tier.unwrap_or_else(GpuBudgetTierConfig::conservative_unknown).session_resident_cap_bytes as usize;
+    cuda_memory_limit_bytes().map_or(cap, |limit| limit.min(cap))
+}
+
 pub(crate) fn ensure_shared_cuda_env_allocator(device_id: i32) -> bool {
     use ort::{
         memory::{AllocationDevice, AllocatorType, MemoryInfo, MemoryType},
@@ -438,8 +532,10 @@ pub(crate) fn ensure_shared_cuda_env_allocator(device_id: i32) -> bool {
     };
     let api = ort::api();
     let mut arena_cfg: *mut ort::sys::OrtArenaCfg = std::ptr::null_mut();
+    let limit = default_cuda_arena_limit(device_id);
+    let initial = limit.min(32 << 20) as i32;
     let cfg_res = unsafe {
-        ort::Error::result_from_status((api.CreateArenaCfg)(0, 1, -1, -1, &mut arena_cfg))
+        ort::Error::result_from_status((api.CreateArenaCfg)(limit, 1, initial, -1, &mut arena_cfg))
     };
     if let Err(err) = cfg_res {
         eprintln!("[pm-ai] CreateArenaCfg failed: {err}");
@@ -449,24 +545,13 @@ pub(crate) fn ensure_shared_cuda_env_allocator(device_id: i32) -> bool {
         return false;
     }
     let ep_name = c"CUDAExecutionProvider";
+    let ordinal = std::ffi::CString::new(device_id.to_string()).expect("decimal device ordinal");
     let reg_res = unsafe {
         ort::Error::result_from_status((api.CreateAndRegisterAllocatorV2)(
-            env.ptr().cast_mut(),
-            ep_name.as_ptr(),
-            mem_info.ptr(),
-            arena_cfg,
-            std::ptr::null(),
-            std::ptr::null(),
-            0,
+            env.ptr().cast_mut(), ep_name.as_ptr(), mem_info.ptr(), arena_cfg,
+            &c"device_id".as_ptr(), &ordinal.as_ptr(), 1,
         ))
-    }
-    .or_else(|_| unsafe {
-        ort::Error::result_from_status((api.CreateAndRegisterAllocator)(
-            env.ptr().cast_mut(),
-            mem_info.ptr(),
-            arena_cfg,
-        ))
-    });
+    };
     unsafe { (api.ReleaseArenaCfg)(arena_cfg) };
     match reg_res {
         Ok(()) => {
@@ -474,30 +559,24 @@ pub(crate) fn ensure_shared_cuda_env_allocator(device_id: i32) -> bool {
             true
         }
         Err(err) => {
-            let msg = err.to_string();
-            if msg.contains("already") || msg.contains("registered") || msg.contains("exist") {
-                registered.push(device_id);
-                true
-            } else {
-                eprintln!("[pm-ai] CreateAndRegisterAllocator failed for gpu:{device_id}: {msg}");
-                false
-            }
+            eprintln!("[pm-ai] CUDA allocator registration failed for gpu:{device_id}: {err}");
+            false
         }
     }
 }
 
-static CUDA_SHRINK_SESSIONS: std::sync::OnceLock<
-    std::sync::Mutex<std::collections::HashMap<usize, i32>>,
-> = std::sync::OnceLock::new();
+type ShrinkSessions = std::collections::HashMap<usize, (std::sync::Weak<ort::session::SharedSessionInner>, i32)>;
+static CUDA_SHRINK_SESSIONS: std::sync::OnceLock<Mutex<ShrinkSessions>> = std::sync::OnceLock::new();
 
 pub(crate) fn record_session_cuda_shrink_device(session: &Session, cuda_device: Option<i32>) {
     use ort::AsPointer;
     let map = CUDA_SHRINK_SESSIONS.get_or_init(|| std::sync::Mutex::new(Default::default()));
     let mut guard = map.lock().unwrap_or_else(|p| p.into_inner());
     let key = session.ptr() as usize;
+    guard.retain(|_, (owner, _)| owner.strong_count() != 0);
     match cuda_device {
         Some(dev) => {
-            guard.insert(key, dev);
+            guard.insert(key, (std::sync::Arc::downgrade(&session.inner()), dev));
         }
         None => {
             guard.remove(&key);
@@ -506,11 +585,7 @@ pub(crate) fn record_session_cuda_shrink_device(session: &Session, cuda_device: 
 }
 
 fn cuda_shrink_enabled() -> bool {
-    std::env::var_os("PM_DISABLE_CUDA_SHRINK").is_none()
-        && std::env::var("PM_ENABLE_CUDA_SHRINK")
-            .ok()
-            .as_deref()
-            .is_some_and(|v| matches!(v.trim(), "1" | "true" | "TRUE" | "yes" | "YES"))
+    std::env::var("PM_DISABLE_CUDA_SHRINK").as_deref() != Ok("1")
 }
 
 pub(crate) fn session_cuda_shrink_device(session: &Session) -> Option<i32> {
@@ -520,7 +595,8 @@ pub(crate) fn session_cuda_shrink_device(session: &Session) -> Option<i32> {
     }
     let map = CUDA_SHRINK_SESSIONS.get_or_init(|| std::sync::Mutex::new(Default::default()));
     let guard = map.lock().unwrap_or_else(|p| p.into_inner());
-    guard.get(&(session.ptr() as usize)).copied()
+    let (owner, dev) = guard.get(&(session.ptr() as usize))?;
+    (owner.strong_count() != 0).then_some(*dev)
 }
 
 pub(crate) fn apply_shared_session_options_for_device(
@@ -551,10 +627,6 @@ pub(crate) fn cuda_shrink_run_options_for_device(
     ro.set("memory.enable_memory_arena_shrinkage", &format!("gpu:{dev}"))
         .map_err(|e| anyhow::anyhow!("ORT shrink config: {e:?}"))?;
     Ok(Some(ro))
-}
-
-pub(crate) fn cuda_shrink_run_options() -> Result<Option<ort::session::RunOptions>> {
-    cuda_shrink_run_options_for_device(None)
 }
 
 pub(crate) fn cuda_shrink_run_options_for_session(
@@ -613,7 +685,7 @@ pub(crate) fn accelerated_providers(
 /// Platform-ordered list of GPU execution providers to attempt before CPU fallback.
 /// - macOS: CoreML
 /// - Windows: CUDA (NVIDIA) -> DirectML (AMD/Intel/NVIDIA universal)
-/// - Linux: CUDA (primary GPU -> secondary visible GPUs in ordinal order)
+/// - Linux: selected CUDA adapter, with optional explicit multi-GPU fallback
 pub(crate) fn accelerated_providers_for_policy(
     policy: CudaExecutionPolicy,
 ) -> Vec<(AcceleratedProvider, ort::execution_providers::ExecutionProviderDispatch)> {
@@ -626,14 +698,14 @@ pub(crate) fn cuda_provider_for_device(
     device_id: i32,
     cuda_arena_bytes: Option<usize>,
 ) -> ort::execution_providers::ExecutionProviderDispatch {
+    use ort::ep::ArbitrarilyConfigurableExecutionProvider;
     let mut cuda = ort::ep::CUDA::default()
         .with_device_id(device_id)
+        .with_arbitrary_config("do_copy_in_default_stream", "1")
+        .with_memory_limit(cuda_arena_bytes.unwrap_or_else(|| default_cuda_arena_limit(device_id)))
         .with_arena_extend_strategy(ort::ep::ArenaExtendStrategy::SameAsRequested)
         .with_conv_max_workspace(policy.conv_max_workspace)
         .with_conv_algorithm_search(policy.conv_algo_search.clone());
-    if let Some(limit) = cuda_arena_bytes {
-        cuda = cuda.with_memory_limit(limit);
-    }
     if policy.strict_fp32 {
         cuda = cuda.with_tf32(false);
     }
@@ -642,8 +714,7 @@ pub(crate) fn cuda_provider_for_device(
 
 /// Build ordered accelerated provider candidates with explicit CUDA device ordinals.
 /// When `cuda_device_override` is `Some(dev)`, returns ONLY CUDA pinned to `dev`.
-/// When `None`, returns all visible CUDA GPUs in strict degradation order
-/// (primary GPU first, then remaining visible GPUs), plus platform fallbacks.
+/// Otherwise respect the selected device and explicit fallback policy.
 pub(crate) fn accelerated_providers_for_device(
     policy: CudaExecutionPolicy,
     cuda_device_override: Option<i32>,
@@ -746,7 +817,7 @@ fn build_session_with_provider(
         None => builder.commit_from_file(model_path),
     }
     .map_err(|e| anyhow::anyhow!("load model {model_path}: {e:?}"))?;
-    record_session_cuda_shrink_device(&session, None);
+    record_session_cuda_shrink_device(&session, cuda_device_id);
     Ok(session)
 }
 
@@ -829,14 +900,6 @@ fn pm_session_with_precision(
                 record_ep_assignments,
             ) {
                 Ok(session) => {
-                    record_session_cuda_shrink_device(
-                        &session,
-                        if kind == AcceleratedProvider::Cuda {
-                            cuda_dev
-                        } else {
-                            None
-                        },
-                    );
                     selection.registered_accelerator = Some(kind);
                     selection.selected_cuda_device_id = cuda_dev;
                     return Ok((session, selection));
@@ -1056,6 +1119,7 @@ pub fn is_gpu_provider_failure_message(message: &str) -> bool {
         "insufficient driver",
         "coreml",
         "directml",
+        "dmlexecutionprovider",
     ]
     .iter()
     .any(|needle| lower.contains(needle))

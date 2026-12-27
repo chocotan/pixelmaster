@@ -40,6 +40,10 @@ pub(in crate::retouch) fn sparse_deltas_from_cached(
         let Some(&roi) = rois.get(entry.roi_idx) else {
             continue;
         };
+        let role_scale = context.slot_stage_scale(roi.slot, stage_id);
+        if role_scale <= 1e-4 {
+            continue;
+        }
         let [rl, rt, rr, rb] = roi.rect;
         if rr <= rl || rb <= rt {
             continue;
@@ -407,6 +411,21 @@ pub(in crate::retouch) fn sparse_deltas_from_cached(
                 cache.base.width,
                 &mut delta_clip,
             );
+        }
+        if role_scale < 0.9999 {
+            for v in &mut delta_clip {
+                *v *= role_scale;
+            }
+            if let Some(bm) = &mut body_mask_clip {
+                for v in bm {
+                    *v *= role_scale;
+                }
+            }
+            if let Some(mm) = &mut multihead_masks_clip {
+                for v in mm {
+                    *v *= role_scale;
+                }
+            }
         }
         patch_meta.push(PatchOverlapMeta {
             rect: clip_rect,

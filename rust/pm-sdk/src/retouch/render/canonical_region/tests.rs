@@ -63,8 +63,8 @@ fn semantic_analysis() -> Arc<crate::PhotoAnalysis> {
         source_width: w, source_height: h, proxy_width: w, proxy_height: h,
         person_count: 1, face_mask_rgba: None, local_tone_bank: Some(bank), hat_mask: None, fine_masks: Default::default(),
         retouch_patches: vec![], slot_faces: [0, -1, -1, -1],
-        person_previews: std::array::from_fn(|_| None), face_flows: vec![],
-        face_smooth_flows: vec![], body_slim_flows: vec![], body_shaping_materials: vec![],
+        person_previews: std::array::from_fn(|_| None),
+        face_smooth_flows: vec![], body_shaping_materials: vec![],
     })
 }
 
@@ -123,7 +123,6 @@ fn half_strength_fit_zoom_pan_and_original_toggle_share_nonzero_canonical_layers
         let mut recipe = Recipe::default();
         recipe.params.retouch_blemish = 50.0;
         recipe.params.retouch_textured_smooth = 50.0;
-        recipe.params.retouch_neutral_gray = 50.0;
         recipe.params.retouch_nasolabial_folds = 50.0;
         recipe.params.exposure = exposure;
         recipe.params.face_hl_smooth = hlf;
@@ -136,7 +135,7 @@ fn half_strength_fit_zoom_pan_and_original_toggle_share_nonzero_canonical_layers
         cache.features = Some(features::Context::new(
             session.doc.analysis.clone().unwrap(), &recipe.params, canonical_extent,
         )?);
-        for id in [StageId::FaceBlemish, StageId::FaceTexturedSmooth, StageId::FaceNeutralGray, StageId::NasolabialFolds] {
+        for id in [StageId::FaceBlemish, StageId::FaceTexturedSmooth, StageId::NasolabialFolds] {
             let data = if id.is_tiled() {
                 let endpoint: Vec<f32> = cache.base.rgba.chunks_exact(4).enumerate().flat_map(|(i, px)| {
                     let amount = if (512..1536).contains(&(i as u32 % cw)) { 20.0 + id.index() as f32 * 5.0 } else { 0.0 };

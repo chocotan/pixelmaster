@@ -17,7 +17,7 @@ fn accepted_texture_owner_survives_private_roi() -> Result<()> {
     }, denoise: bytemuck::Zeroable::zeroed(), tone: Default::default(), color: Default::default() };
     params.tone.basic[0] = 0.25;
     let curves = ColorSidecars::default();
-    let mut values = [0.;12]; values[0] = 0.15;
+    let mut values = [0.; pm_render_contract::LOCAL_ADJUSTMENT_VALUE_COUNT]; values[0] = 0.15;
     let records = [LocalControlRecord { mask: 2, semantic: 0, values }];
     let local = crate::uniforms::local_color::LocalColorSidecars::default();
     engine.render_adjusted_rgba_with_local_color(&params, &curves, &records, &local)?;

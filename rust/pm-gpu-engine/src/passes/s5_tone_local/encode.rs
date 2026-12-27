@@ -72,14 +72,14 @@ impl TonePass {
             validate_sampled(coordinates, output, 1, false)?;
             if coordinates.format() != wgpu::TextureFormat::Rgba32Float
                 || local.width().max(local.height()) > 2048
-                || local.depth_or_array_layers() != 3
+                || local.depth_or_array_layers() != crate::uniforms::local::LOCAL_CONTROL_LAYERS
                 || local.format() != wgpu::TextureFormat::Rgba32Float
                 || local.sample_count() != 1
                 || local.mip_level_count() != 1
                 || local.dimension() != wgpu::TextureDimension::D2
                 || !local.usage().contains(wgpu::TextureUsages::TEXTURE_BINDING)
             {
-                bail!("S5 source controls require <=2048 RGBA32Float three-layer grid and core RGBA32Float coordinates");
+                bail!("S5 source controls require <=2048 RGBA32Float four-layer grid and core RGBA32Float coordinates");
             }
         }
         for (texture, layers) in [
@@ -91,7 +91,7 @@ impl TonePass {
                 } else {
                     None
                 },
-                3,
+                crate::uniforms::local::LOCAL_CONTROL_LAYERS,
             ),
         ] {
             if let Some(texture) = texture {

@@ -5,6 +5,7 @@ mod controls;
 mod edit;
 mod layers;
 mod panel;
+mod pro_grading;
 mod sample;
 mod targets;
 mod widgets;
@@ -17,7 +18,7 @@ pub(crate) use canvas::Projection;
 use pm_engine::project::{self, PhotoEntry};
 use pm_render_contract::{
     CustomMaskColorSpace, CustomMaskComponent, CustomMaskDocument, CustomMaskGeometry as Geometry,
-    CustomMaskOperation as Operation, CustomMaskSlot, CUSTOM_MASK_SLOTS as SLOTS,
+    CustomMaskOperation as Operation, CustomMaskSlot, RasterMaskOrigin, CUSTOM_MASK_SLOTS as SLOTS,
     LOCAL_ADJUSTMENT_AI_RECORDS as AI_RECORDS, LOCAL_ADJUSTMENT_RECORDS as RECORDS,
     LOCAL_ADJUSTMENT_SEMANTICS as SEMANTICS,
 };
@@ -109,9 +110,19 @@ fn read_document(
     Ok(doc)
 }
 
-pub fn apply(session: &Session, photo: &PhotoEntry, doc: &CustomMaskDocument) -> Result<()> {
+pub fn apply(
+    session: &mut Session,
+    photo: &PhotoEntry,
+    doc: &CustomMaskDocument,
+) -> Result<CustomMaskDocument> {
     // Submitting the empty document also clears the previous bank after delete or undo.
-    let json = serde_json::to_string(doc)?;
+    let mut resolved = doc.clone();
+    if resolved.requires_raster_planes() {
+        let _ = session
+            .recompute_synced_custom_masks(&mut resolved)
+            .with_context(|| tr("重算同步 AI 蒙版失败"))?;
+    }
+    let json = serde_json::to_string(&resolved)?;
     let crop = serde_json::to_string(&photo.params.crop)?;
     ensure!(
         session
@@ -120,7 +131,7 @@ pub fn apply(session: &Session, photo: &PhotoEntry, doc: &CustomMaskDocument) ->
         "{}",
         tr("未能应用局部蒙版")
     );
-    Ok(())
+    Ok(resolved)
 }
 
 pub fn overlay(
@@ -146,11 +157,75 @@ pub fn overlay(
         .with_context(|| tr("生成蒙版叠加预览失败"))
 }
 
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum Scope {
-    People,
-    Other,
-    Custom,
+    AiSelect = 0,
+    Subjects = 1,
+    Custom = 2,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum SubjectSelection {
+    Semantic(usize),
+    Slot(usize),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum PendingAiMaskKind {
+    Subject,
+    Background,
+    Sky,
+    SmartObject,
+    ScenePet(pm_sdk::SceneClass),
+}
+
+pub(super) struct SmartSelectState {
+    pub points: Vec<pm_sdk::Sam2Point>,
+    pub box_norm: Option<[f32; 4]>,
+    pub plane_id: Option<u16>,
+    pub slot: Option<usize>,
+    pub coverage: f32,
+    pub feather: f32,
+    pub density: f32,
+    pub invert: bool,
+    pub live_overlay: Option<egui::TextureHandle>,
+    pub box_drag: Option<(egui::Pos2, egui::Pos2)>,
+}
+
+impl Default for SmartSelectState {
+    fn default() -> Self {
+        Self {
+            points: Vec::new(),
+            box_norm: None,
+            plane_id: None,
+            slot: None,
+            coverage: 0.0,
+            feather: 0.0,
+            density: 1.0,
+            invert: false,
+            live_overlay: None,
+            box_drag: None,
+        }
+    }
+}
+
+impl SmartSelectState {
+    pub(super) fn clear_prompts(&mut self) {
+        self.points.clear();
+        self.box_norm = None;
+        self.plane_id = None;
+        self.coverage = 0.0;
+        self.live_overlay = None;
+        self.box_drag = None;
+    }
+
+    pub(super) fn reset_all(&mut self) {
+        self.clear_prompts();
+        self.slot = None;
+        self.feather = 0.0;
+        self.density = 1.0;
+        self.invert = false;
+    }
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -174,8 +249,11 @@ pub struct Masks {
     panel_document: Option<(u64, CustomMaskDocument)>,
     scope: Scope,
     analysis: Analysis,
-    subject: usize,
-    range: Option<usize>,
+    person_record: usize,
+    subject_sel: SubjectSelection,
+    subject_note: Option<String>,
+    smart_select: SmartSelectState,
+    ai_mask_job: Option<(PendingAiMaskKind, crate::render::LocalAiMaskJob)>,
     selected: Option<usize>,
     active_component: Option<usize>,
     editing_stroke: bool,
@@ -198,7 +276,7 @@ pub struct Masks {
     semantic_mask: usize,
     semantic_part: usize,
     hsl_axis: usize,
-    open: [bool; 4],
+    open: [bool; 7],
     drag: Option<canvas::Drag>,
     projection: Option<Projection>,
     projection_stale: bool,
@@ -220,10 +298,13 @@ impl Default for Masks {
         Self {
             photo: PathBuf::new(),
             panel_document: None,
-            scope: Scope::People,
+            scope: Scope::Subjects,
             analysis: Analysis::Idle,
-            subject: 0,
-            range: None,
+            person_record: 0,
+            subject_sel: SubjectSelection::Semantic(0),
+            subject_note: None,
+            smart_select: SmartSelectState::default(),
+            ai_mask_job: None,
             selected: None,
             active_component: None,
             editing_stroke: false,
@@ -246,7 +327,7 @@ impl Default for Masks {
             semantic_mask: 0,
             semantic_part: 3,
             hsl_axis: 0,
-            open: [true, true, false, false],
+            open: [true, true, false, false, false, false, false],
             drag: None,
             projection: None,
             projection_stale: false,
@@ -266,7 +347,7 @@ impl Masks {
     }
 
     pub fn dragging(&self) -> bool {
-        self.drag.is_some()
+        self.drag.is_some() || self.smart_select.box_drag.is_some()
     }
 
     pub fn layers_open(&self) -> bool {
@@ -274,15 +355,304 @@ impl Masks {
     }
 
     pub fn handles_canvas(&self) -> bool {
-        self.drawable()
+        self.drawable() || self.smart_selectable()
     }
 
     pub fn captures_canvas_drag(&self) -> bool {
-        self.drawable()
-            && (!matches!(self.tool, Tool::None | Tool::Semantic)
-                || self.drag.is_some()
-                || self.pick.is_some()
-                || self.hovering_handle)
+        self.smart_selectable()
+            || (self.drawable()
+                && (!matches!(self.tool, Tool::None | Tool::Semantic)
+                    || self.drag.is_some()
+                    || self.pick.is_some()
+                    || self.hovering_handle))
+    }
+
+    pub(super) fn smart_selectable(&self) -> bool {
+        self.scope == Scope::AiSelect && !self.layers && self.draft.is_none()
+    }
+
+    pub(super) fn ai_mask_busy(&self) -> Option<PendingAiMaskKind> {
+        self.ai_mask_job.as_ref().map(|(kind, _)| *kind)
+    }
+
+    pub(super) fn request_ai_mask(
+        &mut self,
+        photo: &PhotoEntry,
+        worker: &crate::render::Worker,
+        kind: PendingAiMaskKind,
+        request: crate::render::LocalAiMaskRequest,
+    ) {
+        self.error = None;
+        match worker.compute_local_ai_mask(photo, request) {
+            Ok(job) => {
+                self.ai_mask_job = Some((kind, job));
+            }
+            Err(err) => {
+                self.error = Some(format!("{err:#}"));
+            }
+        }
+    }
+
+    pub(super) fn poll_ai_mask(&mut self, ctx: &egui::Context, photo: &mut PhotoEntry) -> bool {
+        let Some((kind, job)) = self.ai_mask_job.take() else {
+            return false;
+        };
+        match job.result() {
+            Ok(None) => {
+                self.ai_mask_job = Some((kind, job));
+                ctx.request_repaint_after(std::time::Duration::from_millis(32));
+                false
+            }
+            Ok(Some(delivery)) => {
+                // If Subject/Background/Sky recovered or completed portrait analysis on the
+                // render thread, sync the panel's Analysis state & person avatars immediately.
+                if let Some((_, summary, snapshot)) = delivery.installed_analysis {
+                    if !matches!(self.analysis, Analysis::Ready(..)) {
+                        self.set_analysis(Ok(summary));
+                        self.set_person_previews(ctx, &snapshot.person_previews);
+                    }
+                }
+                if kind == PendingAiMaskKind::SmartObject {
+                    self.smart_select.live_overlay = delivery.overlay.map(|img| {
+                        ctx.load_texture("smart-select-overlay", img, egui::TextureOptions::LINEAR)
+                    });
+                }
+                match self.commit_ai_mask_delivery(photo, kind, delivery.result) {
+                    Ok(()) => {
+                        ctx.request_repaint();
+                        true
+                    }
+                    Err(err) => {
+                        self.error = Some(format!("{err:#}"));
+                        ctx.request_repaint();
+                        false
+                    }
+                }
+            }
+            Err(err) => {
+                let msg = format!("{err:#}");
+                if matches!(
+                    kind,
+                    PendingAiMaskKind::Subject
+                        | PendingAiMaskKind::Background
+                        | PendingAiMaskKind::Sky
+                ) && !matches!(self.analysis, Analysis::Ready(..))
+                {
+                    self.set_analysis(Err(msg.clone()));
+                }
+                self.error = Some(msg);
+                ctx.request_repaint();
+                false
+            }
+        }
+    }
+
+    fn commit_ai_mask_delivery(
+        &mut self,
+        photo: &mut PhotoEntry,
+        kind: PendingAiMaskKind,
+        res: pm_sdk::LocalAiMaskResult,
+    ) -> Result<()> {
+        let mut free = None;
+        let mut doc = read_document(photo, |i, occupied| {
+            if !occupied && free.is_none() {
+                free = Some(i);
+            }
+        })?;
+        match kind {
+            PendingAiMaskKind::SmartObject => {
+                let target_slot = self
+                    .smart_select
+                    .slot
+                    .filter(|&i| photo.local_masks.get(key(i)).is_some());
+                let (dst, is_new) = match target_slot {
+                    Some(i) => (i, false),
+                    None => (free.with_context(edit::limit_text)?, true),
+                };
+                let geom = Geometry::Raster {
+                    plane_id: res.plane_id,
+                    feather: self.smart_select.feather,
+                    density: self.smart_select.density,
+                    semantic_origin: Some(RasterMaskOrigin::SmartObject),
+                };
+                if is_new {
+                    let existing_smart = (0..SLOTS)
+                        .filter(|&i| {
+                            photo.local_masks.get(key(i)).is_some()
+                                && name(photo, i).starts_with("AI 选区")
+                        })
+                        .count();
+                    let label = if existing_smart == 0 {
+                        "AI 选区".to_owned()
+                    } else {
+                        format!("AI 选区 {}", existing_smart + 1)
+                    };
+                    doc.slots[dst] = CustomMaskSlot {
+                        visible: true,
+                        invert: self.smart_select.invert,
+                        amount: 1.0,
+                        components: vec![CustomMaskComponent {
+                            operation: Operation::Add,
+                            geometry: geom,
+                        }],
+                        semantic_intact: false,
+                    };
+                    doc.validate()?;
+                    let mut entry = serde_json::json!({ "name": label });
+                    entry["mask"] = serde_json::to_value(&doc.slots[dst])?;
+                    photo.local_masks[key(dst)] = entry;
+                    adjustments::clear(photo, custom_record(dst));
+                } else {
+                    if let Some(comp) = doc.slots[dst].components.iter_mut().find(|c| {
+                        matches!(
+                            c.geometry,
+                            Geometry::Raster {
+                                semantic_origin: Some(RasterMaskOrigin::SmartObject),
+                                ..
+                            }
+                        )
+                    }) {
+                        comp.geometry = geom;
+                    } else {
+                        doc.slots[dst].components.insert(
+                            0,
+                            CustomMaskComponent {
+                                operation: Operation::Add,
+                                geometry: geom,
+                            },
+                        );
+                    }
+                    doc.slots[dst].invert = self.smart_select.invert;
+                    doc.slots[dst].semantic_intact = false;
+                    doc.validate()?;
+                    edit::save(photo, dst, &doc.slots[dst])?;
+                }
+                self.smart_select.slot = Some(dst);
+                self.smart_select.plane_id = Some(res.plane_id);
+                self.smart_select.coverage = res.coverage;
+                self.selected = Some(dst);
+                self.active_component = Some(0);
+                if !self.overlay {
+                    self.overlay_auto = true;
+                }
+                self.panel_document = None;
+                self.refresh_overlay_state(photo);
+                self.last_edit_label = Some("AI 智能点选蒙版");
+                Ok(())
+            }
+            PendingAiMaskKind::Subject
+            | PendingAiMaskKind::Background
+            | PendingAiMaskKind::Sky
+            | PendingAiMaskKind::ScenePet(_) => {
+                let (origin, title, edit_label) = match kind {
+                    PendingAiMaskKind::Subject => (
+                        RasterMaskOrigin::Subject,
+                        "一键主体".to_owned(),
+                        "新建一键主体蒙版",
+                    ),
+                    PendingAiMaskKind::Background => (
+                        RasterMaskOrigin::Background,
+                        "背景 (AI)".to_owned(),
+                        "新建背景 (AI) 蒙版",
+                    ),
+                    PendingAiMaskKind::Sky => (
+                        RasterMaskOrigin::Sky,
+                        "天空 (AI)".to_owned(),
+                        "新建天空 (AI) 蒙版",
+                    ),
+                    PendingAiMaskKind::ScenePet(cls) => (
+                        RasterMaskOrigin::SmartObject,
+                        format!("{} (AI)", targets::scene_class_short_zh(cls)),
+                        "新建场景与宠物蒙版",
+                    ),
+                    PendingAiMaskKind::SmartObject => unreachable!(),
+                };
+                let existing = (0..SLOTS).find(|&i| {
+                    photo.local_masks.get(key(i)).is_some()
+                        && (name(photo, i) == title
+                            || (!matches!(kind, PendingAiMaskKind::ScenePet(_))
+                                && doc.slots[i].components.iter().any(|c| {
+                                    matches!(
+                                        c.geometry,
+                                        Geometry::Raster {
+                                            semantic_origin: Some(o),
+                                            ..
+                                        } if o == origin
+                                    )
+                                })))
+                });
+                let (dst, is_new) = match existing {
+                    Some(i) => (i, false),
+                    None => (free.with_context(edit::limit_text)?, true),
+                };
+                let geom = Geometry::Raster {
+                    plane_id: res.plane_id,
+                    feather: 0.0,
+                    density: 1.0,
+                    semantic_origin: Some(origin),
+                };
+                if is_new {
+                    doc.slots[dst] = CustomMaskSlot {
+                        visible: true,
+                        invert: false,
+                        amount: 1.0,
+                        components: vec![CustomMaskComponent {
+                            operation: Operation::Add,
+                            geometry: geom,
+                        }],
+                        semantic_intact: true,
+                    };
+                    doc.validate()?;
+                    let mut entry = serde_json::json!({ "name": title });
+                    entry["mask"] = serde_json::to_value(&doc.slots[dst])?;
+                    photo.local_masks[key(dst)] = entry;
+                    adjustments::clear(photo, custom_record(dst));
+                } else {
+                    if let Some(comp) = doc.slots[dst].components.iter_mut().find(|c| {
+                        matches!(
+                            c.geometry,
+                            Geometry::Raster {
+                                semantic_origin: Some(o),
+                                ..
+                            } if o == origin
+                        )
+                    }) {
+                        comp.geometry = geom;
+                    } else {
+                        doc.slots[dst].components.clear();
+                        doc.slots[dst].components.push(CustomMaskComponent {
+                            operation: Operation::Add,
+                            geometry: geom,
+                        });
+                    }
+                    doc.validate()?;
+                    edit::save(photo, dst, &doc.slots[dst])?;
+                }
+                self.subject_note = match kind {
+                    PendingAiMaskKind::Subject if res.used_depth_sam2 => {
+                        Some(tr("已通过通用景深 + AI 分割识别非人像主体").into())
+                    }
+                    PendingAiMaskKind::Background if res.used_depth_sam2 => {
+                        Some(tr("已自动生成非人像反向背景蒙版 (1 − 主体)").into())
+                    }
+                    PendingAiMaskKind::Sky if res.coverage < 0.005 => {
+                        Some(tr("当前画面未检测到明显天空，可结合画笔补充微调").into())
+                    }
+                    _ => None,
+                };
+                self.subject_sel = SubjectSelection::Slot(dst);
+                self.selected = Some(dst);
+                self.active_component = Some(0);
+                self.scope = Scope::Subjects;
+                if !self.overlay {
+                    self.overlay_auto = true;
+                }
+                self.panel_document = None;
+                self.refresh_overlay_state(photo);
+                self.last_edit_label = Some(edit_label);
+                Ok(())
+            }
+        }
     }
 
     /// Circular 64x64 person portrait texture for semantic slot `0..4`, if decoded.
@@ -340,7 +710,11 @@ impl Masks {
             self.selected = None;
             self.active_component = None;
             self.editing_stroke = false;
-            self.range = None;
+            self.person_record = 0;
+            self.subject_sel = SubjectSelection::Semantic(0);
+            self.subject_note = None;
+            self.smart_select.reset_all();
+            self.ai_mask_job = None;
             self.preview = None;
             self.panel_document = None;
             self.active_unadjusted = false;
@@ -537,14 +911,25 @@ impl Masks {
             Ok(_) => Analysis::Failed(tr("未生成可用的语义蒙版").into()),
             Err(message) => Analysis::Failed(message),
         };
-        if !self.analysis.available(self.subject) {
-            self.subject = 0;
+        if !self.analysis.available(self.person_record) {
+            self.person_record = 0;
+            if matches!(self.subject_sel, SubjectSelection::Semantic(r) if !self.analysis.available(r)) {
+                self.subject_sel = SubjectSelection::Semantic(0);
+            }
         }
     }
 
     pub fn overlay_slot(&self) -> Option<OverlayTarget> {
         // A handle drag changes one component, never the user's overlay preference.
         let show = self.effective_overlay();
+        if self.scope == Scope::AiSelect
+            && !self.layers
+            && self.preview.is_none()
+            && self.smart_select.live_overlay.is_some()
+            && self.smart_select.slot.is_none()
+        {
+            return None;
+        }
         let record = self
             .preview
             .or_else(|| self.active_record().filter(|_| show))?;
@@ -562,8 +947,11 @@ impl Masks {
 
     fn active_record(&self) -> Option<usize> {
         match self.scope {
-            Scope::People => Some(self.subject),
-            Scope::Other => Some(self.range.map_or(BACKGROUND, custom_record)),
+            Scope::AiSelect => self.smart_select.slot.map(custom_record),
+            Scope::Subjects => match self.subject_sel {
+                SubjectSelection::Semantic(r) => Some(r),
+                SubjectSelection::Slot(slot) => Some(custom_record(slot)),
+            },
             Scope::Custom => self.selected.map(custom_record),
         }
     }
@@ -586,12 +974,12 @@ impl Masks {
             self.scope = Scope::Custom;
             self.layers = false;
             self.select(Some(record - AI_RECORDS));
-        } else if record == BACKGROUND {
-            self.range = None;
-            self.switch_scope(Scope::Other);
         } else {
-            self.subject = record;
-            self.switch_scope(Scope::People);
+            if record != BACKGROUND {
+                self.person_record = record;
+            }
+            self.subject_sel = SubjectSelection::Semantic(record);
+            self.switch_scope(Scope::Subjects);
         }
     }
 
@@ -614,7 +1002,7 @@ impl Masks {
             Geometry::LuminanceRange { .. } => Some(Tool::Luminance),
             Geometry::ColorRange { .. } => Some(Tool::Color),
             Geometry::Semantic { .. } => Some(Tool::Semantic),
-            Geometry::InvertPrevious => None,
+            Geometry::InvertPrevious | Geometry::Raster { .. } => None,
         }
     }
 
@@ -677,6 +1065,12 @@ impl Masks {
                 ..
             } => {
                 self.tolerance = tolerance;
+                self.feather = feather;
+                self.density = density;
+            }
+            Geometry::Raster {
+                feather, density, ..
+            } => {
                 self.feather = feather;
                 self.density = density;
             }
@@ -766,6 +1160,18 @@ impl Masks {
                     changed = true;
                 }
             }
+            Geometry::Raster {
+                feather, density, ..
+            } => {
+                if (*feather - self.feather).abs() > 1e-6 {
+                    *feather = self.feather;
+                    changed = true;
+                }
+                if (*density - self.density).abs() > 1e-6 {
+                    *density = self.density;
+                    changed = true;
+                }
+            }
             _ => {}
         }
         changed
@@ -774,6 +1180,7 @@ impl Masks {
     pub(crate) fn cancel(&mut self) {
         self.drag = None;
         self.pick = None;
+        self.smart_select.box_drag = None;
         self.hovering_handle = false;
         self.error = None;
     }
@@ -816,16 +1223,23 @@ impl Masks {
             self.panel_document = None;
             self.select(None);
             self.layers = false;
-            self.subject = 0;
-            self.range = None;
+            self.person_record = 0;
+            self.subject_sel = SubjectSelection::Semantic(0);
+            self.subject_note = None;
+            self.smart_select.reset_all();
+            self.ai_mask_job = None;
             self.overlay_auto = true;
             self.active_unadjusted = false;
         }
-        if self
-            .range
-            .is_some_and(|i| !targets::is_range(name(photo, i)))
-        {
-            self.range = None;
+        if let SubjectSelection::Slot(i) = self.subject_sel {
+            if photo.local_masks.get(key(i)).is_none() {
+                self.subject_sel = SubjectSelection::Semantic(self.person_record);
+            }
+        }
+        if let Some(i) = self.smart_select.slot {
+            if photo.local_masks.get(key(i)).is_none() {
+                self.smart_select.reset_all();
+            }
         }
         if self.selected.is_none() && photo.local_masks.as_object().is_none_or(|m| m.is_empty()) {
             self.refresh_overlay_state(photo);

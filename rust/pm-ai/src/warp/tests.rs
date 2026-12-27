@@ -476,9 +476,7 @@ use super::face::*;
             retouch_patches: vec![],
             slot_faces: [0, -1, -1, -1],
             person_previews: [None, None, None, None],
-            face_flows: vec![],
             face_smooth_flows: vec![],
-            body_slim_flows: vec![],
             body_shaping_materials: Vec::new(),
         };
         let analysis = make_analysis(face.clone());
@@ -579,9 +577,7 @@ use super::face::*;
             retouch_patches: Vec::new(),
             slot_faces: [0, -1, -1, -1],
             person_previews: [None, None, None, None],
-            face_flows: Vec::new(),
             face_smooth_flows: Vec::new(),
-            body_slim_flows: Vec::new(),
             body_shaping_materials: Vec::new(),
         }
     }
@@ -637,7 +633,7 @@ use super::face::*;
             250,
             300,
         )
-        .expect("Grid_2005 must handle face_slim when neural face_flows is absent");
+        .expect("Grid_2005 must handle face_slim");
         assert!(uv_both.has_face_lift, "AtlasSlot::FaceLift should mark has_face_lift");
 
         let analysis = synthetic_photo_analysis(face);

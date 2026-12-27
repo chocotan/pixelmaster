@@ -9,13 +9,6 @@
       "required": true,
       "manifestId": "scrfd-2.5g-bnkps"
     },
-    "landmark_2d106": {
-      "category": "face",
-      "filename": "landmark_2d106.onnx",
-      "path": "pretrained/face/landmark_2d106.onnx",
-      "required": true,
-      "manifestId": "insightface-2d106"
-    },
     "person_detector": {
       "category": "person",
       "filename": "person_detector_dfine_s_obj2coco_fp16_folded.onnx",
@@ -126,27 +119,12 @@
       "manifestId": "hair_smooth_detail",
       "version": "f15_w04_3080_v41_1to1"
     },
-    "face_slim_flow": {
-      "category": "face_warp",
-      "filename": "face_slim_flow.onnx",
-      "path": "custom/face_slim_flow.onnx",
-      "required": false,
-      "developmentOnly": true
-    },
     "face_fluency_flow": {
       "category": "face_warp",
       "filename": "face_fluency_flow.onnx",
       "path": "custom/face_fluency_flow.onnx",
       "required": false,
       "manifestId": "face-fluency-flow"
-    },
-    "body_slim_flow": {
-      "category": "body_warp",
-      "filename": "body_slim_flow.onnx",
-      "path": "custom/body_slim_flow.onnx",
-      "required": false,
-      "enabled": false,
-      "manifestId": "body-slim-flow"
     },
     "body_condition": {
       "category": "body_condition",
@@ -173,14 +151,14 @@
       "category": "face_landmark",
       "filename": "pm_landmark_142.onnx",
       "path": "custom/pm_landmark_142.onnx",
-      "required": false,
+      "required": true,
       "manifestId": "pm-landmark-142"
     },
     "pm_landmark_ext52": {
       "category": "face_landmark",
       "filename": "pm_landmark_ext52.onnx",
       "path": "custom/pm_landmark_ext52.onnx",
-      "required": false,
+      "required": true,
       "manifestId": "pm-landmark-ext52"
     },
     "eye_bag": {
@@ -211,17 +189,13 @@
       "model": "retouch/face_blemish.onnx",
       "report": "retouch/face_blemish.onnx.export.json"
     },
-    "face_blemish_legacy": {
-      "model": "retouch/face_blemish_legacy.onnx",
-      "report": "retouch/face_blemish_legacy.onnx.export.json"
-    },
     "face_textured_smooth": {
       "model": "retouch/face_textured_smooth.onnx",
       "report": "retouch/face_textured_smooth.onnx.export.json"
     },
     "face_neutral_gray": {
-      "model": "retouch/face_neutral_gray.onnx",
-      "report": "retouch/face_neutral_gray.onnx.export.json"
+      "model": "retouch/face_neutral_gray_flat.onnx",
+      "report": "retouch/face_neutral_gray_flat.onnx.export.json"
     },
     "face_wrinkles": {
       "model": "retouch/face_wrinkles.onnx",
@@ -276,8 +250,16 @@
       "report": "retouch/eye_aegyosal_seg.onnx.export.json"
     },
     "eyelid_enhance": {
-      "model": "retouch/eyelid_enhance.onnx",
-      "report": "retouch/eyelid_enhance.onnx.export.json"
+      "model": "retouch/eyelid_generator.onnx",
+      "report": "retouch/eyelid_generator.onnx.export.json"
+    },
+    "eyelid_remover": {
+      "model": "retouch/eyelid_remover.onnx",
+      "report": "retouch/eyelid_remover.onnx.export.json"
+    },
+    "eyelid_generator": {
+      "model": "retouch/eyelid_generator.onnx",
+      "report": "retouch/eyelid_generator.onnx.export.json"
     },
     "glasses_glare": {
       "model": "retouch/glasses_glare.onnx",
@@ -355,13 +337,13 @@
       "model": "retouch/hair_col_neg.onnx",
       "report": "retouch/hair_col_neg.onnx.export.json"
     },
-    "clothes_wrinkle_coarse": {
-      "model": "retouch/clothes_wrinkle_coarse.onnx",
-      "report": "retouch/clothes_wrinkle_coarse.onnx.export.json"
+    "clothes_wrinkle_guide": {
+      "model": "retouch/clothes_wrinkle_guide.onnx",
+      "report": "retouch/clothes_wrinkle_guide.onnx.export.json"
     },
-    "clothes_wrinkle_detail": {
-      "model": "retouch/clothes_wrinkle_detail.onnx",
-      "report": "retouch/clothes_wrinkle_detail.onnx.export.json"
+    "clothes_wrinkle_repair": {
+      "model": "retouch/clothes_wrinkle_repair.onnx",
+      "report": "retouch/clothes_wrinkle_repair.onnx.export.json"
     },
     "hand_neutral": {
       "model": "retouch/hand_neutral.onnx",

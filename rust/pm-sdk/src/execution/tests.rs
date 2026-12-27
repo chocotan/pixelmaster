@@ -48,9 +48,7 @@ fn analysis() -> Arc<pm_ai::analyzer::PhotoAnalysis> {
         retouch_patches: vec![],
         slot_faces: [-1; 4],
         person_previews: std::array::from_fn(|_| None),
-        face_flows: vec![],
         face_smooth_flows: vec![],
-        body_slim_flows: vec![],
         body_shaping_materials: vec![],
     })
 }

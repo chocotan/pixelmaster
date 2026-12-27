@@ -9,7 +9,10 @@ use pm_engine::{HalideAiArtifact, HalideAiArtifactPayload};
 use pm_render_contract::{AiArtifactKind, TensorDirection, TensorModel};
 
 use crate::{
-    anatomy::{Face5Keypoint, FACE5_FLAT_FLOATS, FACE5_KEYPOINT_COUNT},
+    anatomy::{
+        Face5Keypoint, COCO_HEAD_KEYPOINTS, FACE5_FLAT_FLOATS, FACE5_KEYPOINT_COUNT,
+    },
+    pose::PoseInstance,
     subject_ranking::rank_faces,
     tensor_boundary::ModelTensorBundle,
     Face,
@@ -31,6 +34,191 @@ const FALLBACK_SCALE_FACTOR: f32 = 0.5;
 const LARGE_FACE_MIN_RATIO: f32 = 0.38;
 const FALLBACK_KEEP_MIN_RATIO: f32 = 0.35;
 const NMS_THRESH: f32 = 0.4;
+
+/// Global dark-proxy boost triggers strictly when detection-proxy luma `p93 < 0.35`.
+pub const DARK_PROXY_P93_THRESH: f32 = 0.35;
+/// Local pose-head crop dark boost triggers strictly when crop luma `p93 < 0.40`.
+pub const DARK_CROP_P93_THRESH: f32 = 0.40;
+const DARK_PROXY_MAX_GAIN: f32 = 4.0;
+const DARK_PROXY_RAMP_SPAN: f32 = 0.08;
+
+/// Secondary pose-head crop SCRFD fallback safety gates (prevents bokeh bystander promotion).
+const POSE_HEAD_MIN_SCORE: f32 = 0.45;
+const POSE_HEAD_KP_THRESH: f32 = 0.35;
+const POSE_HEAD_MIN_KPS: usize = 2;
+const POSE_HEAD_MIN_AREA_FRAC: f32 = 0.02;
+const POSE_HEAD_MIN_REL_AREA: f32 = 0.15;
+const POSE_HEAD_MIN_FACE_PX: f32 = 24.0;
+const POSE_HEAD_MIN_FACE_RATIO: f32 = 0.022;
+const POSE_HEAD_MIN_CROP_SIDE: u32 = 24;
+
+/// Fast strided luma 93rd percentile (`[0.0, 1.0]`) on an RGB8 detection proxy.
+/// Runs in `< 0.5 ms` and never mutates image pixels.
+pub fn proxy_luma_p93(img: &image::RgbImage) -> f32 {
+    let (w, h) = img.dimensions();
+    if w == 0 || h == 0 {
+        return 1.0;
+    }
+    let step = (w.min(h) / 256).max(1) as usize;
+    let raw = img.as_raw();
+    let stride = w as usize * 3;
+    let mut hist = [0u32; 256];
+    let mut total = 0u32;
+    let mut y = 0usize;
+    while y < h as usize {
+        let row = &raw[y * stride..(y + 1) * stride];
+        let mut x = 0usize;
+        while x < w as usize {
+            let off = x * 3;
+            let luma = (77u32 * u32::from(row[off])
+                + 150u32 * u32::from(row[off + 1])
+                + 29u32 * u32::from(row[off + 2]))
+                >> 8;
+            hist[luma.min(255) as usize] += 1;
+            total += 1;
+            x += step;
+        }
+        y += step;
+    }
+    if total == 0 {
+        return 1.0;
+    }
+    let target = ((total as f64) * 0.93).ceil() as u32;
+    let mut acc = 0u32;
+    for (bin, &count) in hist.iter().enumerate() {
+        acc += count;
+        if acc >= target {
+            return bin as f32 / 255.0;
+        }
+    }
+    1.0
+}
+
+/// Smooth hyperbolic gain `g ∈ [1.0, 4.0]` for dark detection proxies (`p93 < thresh`).
+/// Returns `1.0` (exact no-op) for all normally lit proxies (`p93 >= thresh`).
+pub fn dark_boost_gain(p93: f32, thresh: f32) -> f32 {
+    if !p93.is_finite() || p93 >= thresh {
+        return 1.0;
+    }
+    let g_target = ((1.0 - p93) / p93.max(0.02)).clamp(1.0, DARK_PROXY_MAX_GAIN);
+    let ramp = ((thresh - p93) / DARK_PROXY_RAMP_SPAN).clamp(0.0, 1.0);
+    1.0 + (g_target - 1.0) * ramp
+}
+
+/// Build a 256-entry monotonic hyperbolic tone-lift LUT `y = g*x / (1 + (g-1)*x)`.
+pub fn build_hyperbolic_lut(gain: f32) -> [u8; 256] {
+    let g = gain.clamp(1.0, DARK_PROXY_MAX_GAIN);
+    std::array::from_fn(|i| {
+        let x = i as f32 / 255.0;
+        let y = (g * x) / (1.0 + (g - 1.0) * x);
+        (y * 255.0).round().clamp(0.0, 255.0) as u8
+    })
+}
+
+/// Apply hyperbolic lift to a standalone RGB8 copy (detection/QA visualization only).
+pub fn apply_hyperbolic_boost(img: &image::RgbImage, gain: f32) -> image::RgbImage {
+    if !gain.is_finite() || gain <= 1.001 {
+        return img.clone();
+    }
+    let lut = build_hyperbolic_lut(gain);
+    let mut out = img.as_raw().clone();
+    for byte in &mut out {
+        *byte = lut[*byte as usize];
+    }
+    image::RgbImage::from_raw(img.width(), img.height(), out)
+        .expect("hyperbolic boost buffer extent matches source")
+}
+
+struct PoseHeadCrop {
+    x1: u32,
+    y1: u32,
+    w: u32,
+    h: u32,
+    head_center: [f32; 2],
+    side: f32,
+}
+
+fn pose_head_rescue_crops(poses: &[PoseInstance], img_w: u32, img_h: u32) -> Vec<PoseHeadCrop> {
+    if poses.is_empty() || img_w < POSE_HEAD_MIN_CROP_SIDE || img_h < POSE_HEAD_MIN_CROP_SIDE {
+        return Vec::new();
+    }
+    let w = img_w as f32;
+    let h = img_h as f32;
+    let img_area = (w * h).max(1.0);
+    let min_dim = w.min(h);
+    let area_of = |p: &PoseInstance| {
+        (p.bbox[2] - p.bbox[0]).max(0.0) * (p.bbox[3] - p.bbox[1]).max(0.0)
+    };
+    let max_area = poses.iter().map(area_of).fold(0.0f32, f32::max).max(1.0);
+    let mut crops = Vec::new();
+    for pose in poses {
+        if pose.face_index.is_some() || pose.score < POSE_HEAD_MIN_SCORE {
+            continue;
+        }
+        let area = area_of(pose);
+        if poses.len() > 1
+            && (area / img_area < POSE_HEAD_MIN_AREA_FRAC
+                || area / max_area < POSE_HEAD_MIN_REL_AREA)
+        {
+            continue;
+        }
+        let mut xs = [0.0f32; 5];
+        let mut ys = [0.0f32; 5];
+        let mut count = 0usize;
+        for kp in COCO_HEAD_KEYPOINTS {
+            let p = pose.keypoints[kp as usize];
+            if p[2] >= POSE_HEAD_KP_THRESH && p[0].is_finite() && p[1].is_finite() {
+                xs[count] = p[0];
+                ys[count] = p[1];
+                count += 1;
+            }
+        }
+        if count < POSE_HEAD_MIN_KPS {
+            continue;
+        }
+        let (mut min_x, mut max_x, mut sum_x) = (f32::INFINITY, f32::NEG_INFINITY, 0.0f32);
+        let (mut min_y, mut max_y, mut sum_y) = (f32::INFINITY, f32::NEG_INFINITY, 0.0f32);
+        for i in 0..count {
+            min_x = min_x.min(xs[i]);
+            max_x = max_x.max(xs[i]);
+            sum_x += xs[i];
+            min_y = min_y.min(ys[i]);
+            max_y = max_y.max(ys[i]);
+            sum_y += ys[i];
+        }
+        let cx = sum_x / count as f32;
+        let cy = sum_y / count as f32;
+        let kp_span = (max_x - min_x).max(max_y - min_y);
+        let bw = (pose.bbox[2] - pose.bbox[0]).max(1.0);
+        let bh = (pose.bbox[3] - pose.bbox[1]).max(1.0);
+        let side = (kp_span * 3.2)
+            .max(bw.min(bh) * 0.42)
+            .max(96.0)
+            .min(min_dim);
+        let x1 = (cx - side * 0.5).round().clamp(0.0, w - 1.0) as u32;
+        let y1 = (cy - side * 0.5).round().clamp(0.0, h - 1.0) as u32;
+        let x2 = (cx + side * 0.5).round().clamp((x1 + 1) as f32, w) as u32;
+        let y2 = (cy + side * 0.5).round().clamp((y1 + 1) as f32, h) as u32;
+        let cw = x2.saturating_sub(x1);
+        let ch = y2.saturating_sub(y1);
+        if cw >= POSE_HEAD_MIN_CROP_SIDE && ch >= POSE_HEAD_MIN_CROP_SIDE {
+            crops.push(PoseHeadCrop {
+                x1,
+                y1,
+                w: cw,
+                h: ch,
+                head_center: [cx, cy],
+                side,
+            });
+        }
+    }
+    crops
+}
+
+/// Fast zero-model check before acquiring the SCRFD session inside the `people` DAG node.
+pub(crate) fn has_pose_head_rescue_candidate(poses: &[PoseInstance], img_w: u32, img_h: u32) -> bool {
+    !pose_head_rescue_crops(poses, img_w, img_h).is_empty()
+}
 
 #[derive(Clone, Copy, Debug)]
 pub struct ScrfdDecodeGeometry {
@@ -140,8 +328,39 @@ impl Scrfd {
     }
 
     /// Detect faces in an RGB image. Returns boxes in original-image pixels.
+    ///
+    /// For severely dark proxies (`p93 < 0.35`), runs an additional detection pass using a
+    /// monotonic hyperbolic lift (`g <= 4.0`, detection-only — never mutates render pixels)
+    /// and merges results via NMS to maximize dark/backlit recall with zero regressions.
     pub fn detect(&mut self, img: &image::RgbImage) -> Result<Vec<Face>> {
-        let mut faces = self.detect_at_scale(img, 1.0, SCORE_THRESH)?;
+        let mut faces = self.detect_with_lut(img, None)?;
+        let p93 = proxy_luma_p93(img);
+        let gain = dark_boost_gain(p93, DARK_PROXY_P93_THRESH);
+        if gain > 1.01 {
+            let lut = build_hyperbolic_lut(gain);
+            let boosted = self.detect_with_lut(img, Some(&lut))?;
+            if !boosted.is_empty() {
+                faces.extend(boosted);
+                faces = nms(faces, NMS_THRESH);
+            }
+        }
+        rank_faces(&mut faces);
+        Ok(faces)
+    }
+
+    /// Raw baseline detection without dark-proxy boost (useful for A/B diagnostics).
+    pub fn detect_raw_unboosted(&mut self, img: &image::RgbImage) -> Result<Vec<Face>> {
+        let mut faces = self.detect_with_lut(img, None)?;
+        rank_faces(&mut faces);
+        Ok(faces)
+    }
+
+    fn detect_with_lut(
+        &mut self,
+        img: &image::RgbImage,
+        lut: Option<&[u8; 256]>,
+    ) -> Result<Vec<Face>> {
+        let mut faces = self.detect_at_scale_with_lut(img, 1.0, SCORE_THRESH, lut)?;
         let min_dim = (img.width().min(img.height()) as f32).max(1.0);
         let has_large_face = faces.iter().any(|f| {
             let bw = (f.bbox[2] - f.bbox[0]).max(0.0);
@@ -159,7 +378,7 @@ impl Scrfd {
             } else {
                 SCORE_THRESH
             };
-            let extra = self.detect_at_scale(img, FALLBACK_SCALE_FACTOR, thresh)?;
+            let extra = self.detect_at_scale_with_lut(img, FALLBACK_SCALE_FACTOR, thresh, lut)?;
             let keep_min_span = if faces.is_empty() {
                 0.0
             } else {
@@ -178,21 +397,102 @@ impl Scrfd {
                 faces = nms(faces, NMS_THRESH);
             }
         }
-        rank_faces(&mut faces);
         Ok(faces)
     }
 
-    /// One crop, one inference. Do not enter the full-frame multiscale fallback again.
+    /// Secondary pose-head crop SCRFD fallback: ONLY runs on salient unmatched poses
+    /// (`score >= 0.45`, visible head keypoints) with crop-local dark boost (`crop p93 < 0.40`),
+    /// strict `score >= 0.50`, minimum face size, head-proximity validation, and NMS/IoU dedup.
+    pub fn detect_pose_head_fallback(
+        &mut self,
+        img: &image::RgbImage,
+        poses: &[PoseInstance],
+        existing_faces: &[Face],
+    ) -> Result<Vec<Face>> {
+        let crops = pose_head_rescue_crops(poses, img.width(), img.height());
+        if crops.is_empty() {
+            return Ok(Vec::new());
+        }
+        let min_dim = (img.width().min(img.height()) as f32).max(1.0);
+        let min_face_px = POSE_HEAD_MIN_FACE_PX.max(min_dim * POSE_HEAD_MIN_FACE_RATIO);
+        let mut added: Vec<Face> = Vec::new();
+        for hc in crops {
+            let crop = image::imageops::crop_imm(img, hc.x1, hc.y1, hc.w, hc.h).to_image();
+            let crop_p93 = proxy_luma_p93(&crop);
+            let crop_gain = dark_boost_gain(crop_p93, DARK_CROP_P93_THRESH);
+            let mut cands = self.detect_at_scale_with_lut(&crop, 1.0, SCORE_THRESH, None)?;
+            if crop_gain > 1.01 {
+                let lut = build_hyperbolic_lut(crop_gain);
+                let boosted =
+                    self.detect_at_scale_with_lut(&crop, 1.0, SCORE_THRESH, Some(&lut))?;
+                if !boosted.is_empty() {
+                    cands.extend(boosted);
+                    cands = nms(cands, NMS_THRESH);
+                }
+            }
+            for mut face in cands {
+                if face.score < SCORE_THRESH {
+                    continue;
+                }
+                for point in face
+                    .bbox
+                    .chunks_exact_mut(2)
+                    .chain(face.kps.iter_mut().map(|k| k.as_mut_slice()))
+                {
+                    point[0] += hc.x1 as f32;
+                    point[1] += hc.y1 as f32;
+                }
+                let fw = (face.bbox[2] - face.bbox[0]).max(0.0);
+                let fh = (face.bbox[3] - face.bbox[1]).max(0.0);
+                if fw.min(fh) < min_face_px {
+                    continue;
+                }
+                let fcx = (face.bbox[0] + face.bbox[2]) * 0.5;
+                let fcy = (face.bbox[1] + face.bbox[3]) * 0.5;
+                let max_offset = hc.side * 0.35;
+                if (fcx - hc.head_center[0]).abs() > max_offset
+                    || (fcy - hc.head_center[1]).abs() > max_offset
+                {
+                    continue;
+                }
+                if existing_faces
+                    .iter()
+                    .chain(added.iter())
+                    .all(|other| iou(&face.bbox, &other.bbox) < NMS_THRESH)
+                {
+                    added.push(face);
+                }
+            }
+        }
+        Ok(added)
+    }
+
+    /// One crop, one inference (with optional dark-crop boost). Do not enter full-frame multiscale fallback.
     pub(crate) fn detect_head(
         &mut self,
         img: &image::RgbImage,
         [l, t, r, b]: [f32; 4],
     ) -> Result<Vec<Face>> {
         let (x, y) = (l.floor() as u32, t.floor() as u32);
-        let w = (r.ceil() as u32).min(img.width()) - x;
-        let h = ((t + 0.35 * (b - t)).ceil() as u32).min(img.height()) - y;
+        let w = (r.ceil() as u32).min(img.width()).saturating_sub(x);
+        let h = ((t + 0.35 * (b - t)).ceil() as u32)
+            .min(img.height())
+            .saturating_sub(y);
+        if w == 0 || h == 0 {
+            return Ok(Vec::new());
+        }
         let crop = image::imageops::crop_imm(img, x, y, w, h).to_image();
-        let mut faces = self.detect_at_scale(&crop, 1.0, SCORE_THRESH)?;
+        let crop_p93 = proxy_luma_p93(&crop);
+        let crop_gain = dark_boost_gain(crop_p93, DARK_CROP_P93_THRESH);
+        let mut faces = self.detect_at_scale_with_lut(&crop, 1.0, SCORE_THRESH, None)?;
+        if crop_gain > 1.01 {
+            let lut = build_hyperbolic_lut(crop_gain);
+            let boosted = self.detect_at_scale_with_lut(&crop, 1.0, SCORE_THRESH, Some(&lut))?;
+            if !boosted.is_empty() {
+                faces.extend(boosted);
+                faces = nms(faces, NMS_THRESH);
+            }
+        }
         for f in &mut faces {
             for point in f
                 .bbox
@@ -206,11 +506,12 @@ impl Scrfd {
         Ok(faces)
     }
 
-    fn detect_at_scale(
+    fn detect_at_scale_with_lut(
         &mut self,
         img: &image::RgbImage,
         scale_factor: f32,
         score_thresh: f32,
+        lut: Option<&[u8; 256]>,
     ) -> Result<Vec<Face>> {
         let (w, h) = (img.width() as f32, img.height() as f32);
         let max_side = SCRFD_INPUT_EDGE as f32 * scale_factor;
@@ -218,7 +519,15 @@ impl Scrfd {
         let nw = ((w * ratio) as u32).max(1);
         let nh = ((h * ratio) as u32).max(1);
         let resized = crate::area_resize::resize_rgb8(img.dimensions(), (nw, nh), |x, y| {
-            img.get_pixel(x as u32, y as u32).0.map(f32::from)
+            let p = img.get_pixel(x as u32, y as u32).0;
+            match lut {
+                Some(table) => [
+                    f32::from(table[p[0] as usize]),
+                    f32::from(table[p[1] as usize]),
+                    f32::from(table[p[2] as usize]),
+                ],
+                None => p.map(f32::from),
+            }
         });
         let (pw, ph, ox, oy) = if scale_factor < 0.999 {
             (

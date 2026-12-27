@@ -11,6 +11,15 @@ use anyhow::{ensure, Result};
 pub use node::MoistureNode;
 pub use pass::MoisturePass;
 pub use plan::{BufferImage, BufferSlot, MoistureDependency, MoisturePlan, MoistureResources};
+/// Spatial filter stride matching 2048px preview physical reach on 4K/45MP exports (`1` for <=2560px).
+pub fn scale_step(width: u32, height: u32) -> u32 {
+    let long = width.max(height);
+    if long <= 2560 {
+        1
+    } else {
+        ((long as f32 / 2048.0).round() as u32).clamp(2, 4)
+    }
+}
 #[repr(C, align(16))]
 #[derive(Clone, Copy, Debug, Default)]
 pub struct MoistureParams {

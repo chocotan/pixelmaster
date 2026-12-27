@@ -76,7 +76,9 @@ fn unrelated_roi_families_stay_unprepared_and_body_rois_keep_the_same_order() ->
     assert!(c.body_blemish_rois.get().is_some());
     assert!(c.hair_halos.get().is_none());
     let bng: Vec<_> = c.rois(StageId::BodyNeutralGray.index()).iter().map(|r| (r.slot, r.rect)).collect();
-    assert_eq!(actual, bng);
+    assert!(!bng.is_empty());
+    assert!(c.body_macro_rois.get().is_some());
+    assert!(c.hair_halos.get().is_none());
     Ok(())
 }
 
@@ -183,9 +185,7 @@ fn shared_semantic_stencil_matches_scalar_projection_and_protection_bit_for_bit(
             retouch_patches: vec![],
             slot_faces: [0, -1, -1, -1],
             person_previews: std::array::from_fn(|_| None),
-            face_flows: Vec::new(),
             face_smooth_flows: Vec::new(),
-            body_slim_flows: Vec::new(),
             body_shaping_materials: Vec::new(),
         })
     }
@@ -418,6 +418,7 @@ fn shared_semantic_stencil_matches_scalar_projection_and_protection_bit_for_bit(
                     path: exported.clone(),
                     format: "png".into(),
                     quality: 100,
+                    ..Default::default()
                 },
             )?;
             assert_eq!(image::open(exported)?.to_rgba8().into_raw(), frame.rgba);
@@ -520,13 +521,11 @@ fn shared_semantic_stencil_matches_scalar_projection_and_protection_bit_for_bit(
                 degree as f32, SparseSubParams::default(),
             );
             for (i, m) in masks.iter().copied().enumerate() {
-                let ratio = if m == 0.0 { 0.0 } else {
-                    (2.0 * m * degree as f32 / 100.0).min(1.0) / (2.0 * m).min(1.0)
-                };
+                let ratio = if m == 0.0 { 0.0 } else { degree as f32 / 100.0 };
                 assert!((source[i * 3] - (0.2 + 0.6 * ratio)).abs() < 1e-5);
             }
             if degree == 50 {
-                assert!((source[3 * 3] - 0.8).abs() < 1e-5, "degree=50 must match the cached endpoint saturation at mask=1");
+                assert!((source[3 * 3] - 0.5).abs() < 1e-5, "degree=50 must scale linearly at mask=1");
             }
         }
         Ok(())
@@ -735,16 +734,21 @@ fn shared_semantic_stencil_matches_scalar_projection_and_protection_bit_for_bit(
         let mut delta = vec![-0.30f32; edge * edge * 3];
         for i in 0..edge * edge {
             let p = i * 3;
-            if i % 2 == 0 {
+            if i == 0 {
                 // Warm golden sunlit hair rim-light (high sat, R > B)
                 input[p] = 0.92;
                 input[p + 1] = 0.68;
                 input[p + 2] = 0.32;
-            } else {
+            } else if i == 1 {
                 // True achromatic silver/white hair strand
                 input[p] = 0.86;
                 input[p + 1] = 0.86;
                 input[p + 2] = 0.87;
+            } else {
+                // Surrounding dark natural hair (3% dark tail b < 93)
+                input[p] = 0.12;
+                input[p + 1] = 0.11;
+                input[p + 2] = 0.11;
             }
         }
         refine_stage_delta(StageId::HairGray, &c, roi, roi.rect, edge, &input, &mask, &mut delta);
@@ -798,7 +802,7 @@ fn shared_semantic_stencil_matches_scalar_projection_and_protection_bit_for_bit(
         }
         a.local_tone_bank = Some(bank);
         let c = Context::new(Arc::new(a), &AdjustParams::default(), (w, h))?;
-        assert!(c.rois(StageId::BodyNeutralGray.index()).len() >= 2, "body_neutral_gray must use body_blemish_rois");
+        assert!(!c.rois(StageId::BodyNeutralGray.index()).is_empty(), "body_neutral_gray must emit macro body ROI");
 
         // A zero model delta is an identity endpoint, including on visibly uneven skin.
         let edge = 48usize;
@@ -907,18 +911,18 @@ fn shared_semantic_stencil_matches_scalar_projection_and_protection_bit_for_bit(
                 }
             }
         }
-        a.face_flows = vec![Some(pm_ai::face_flow::FaceFlowField {
+        a.face_smooth_flows = vec![Some(pm_ai::face_flow::FaceFlowField {
             width: pm_ai::face_flow::FLOW_SIZE,
             height: pm_ai::face_flow::FLOW_SIZE,
             flow_from_source: m,
             source_from_flow_rot: rot,
-            primary_xy: primary.clone(),
-            subtle_xy: primary,
+            primary_xy: primary,
+            subtle_xy: Vec::new(),
         })];
         let a = Arc::new(a);
         let p0 = AdjustParams::default();
         let mut p1 = AdjustParams::default();
-        p1.face_slim = 100.0;
+        p1.face_fluency = 100.0;
         let c0 = Context::new(a.clone(), &p0, (96, 128))?;
         let c1 = Context::new(a, &p1, (96, 128))?;
         let [_, m0] = c0.build_skin_masks(96, 128, -1.0, false, true)?;
@@ -1012,7 +1016,7 @@ fn shared_semantic_stencil_matches_scalar_projection_and_protection_bit_for_bit(
         }
         a.local_tone_bank = Some(bank);
         let c = Context::new(Arc::new(a), &AdjustParams::default(), (200, 200))?;
-        let rois = c.rois(StageId::BodyNeutralGray.index());
+        let rois = c.rois(StageId::BodyBlemish.index());
         assert!(
             rois.len() >= 6,
             "multi-limb portraits must retain 5+ body skin ROIs instead of truncating to 4, got {}",

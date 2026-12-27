@@ -277,17 +277,14 @@ fn failures_preserve_old_accepted_and_shared_accounting() {
             }
             if fault.starts_with("accept-file-") {
                 let path = c.level(PyramidLevel::Level0).unwrap().path().to_owned();
-                #[cfg(target_os="linux")]
-                {
-                    if fault == "accept-file-missing" {
-                        assert!(fs::remove_file(&path).is_err());
-                        std::os::unix::fs::symlink("unreachable-backing",&path).unwrap();
-                    } else {fs::write(&path,b"corrupt changed candidate").unwrap();}
-                    attacked_guard=Some((path,fault == "accept-file-missing"));
-                }
-                #[cfg(not(target_os="linux"))]
-                if fault == "accept-file-modified" {fs::write(path,b"corrupt changed candidate").unwrap();}
-                else {fs::remove_file(path).unwrap();}
+                if fault == "accept-file-missing" {
+                    assert!(fs::remove_file(&path).is_err());
+                    #[cfg(unix)]
+                    std::os::unix::fs::symlink("unreachable-backing",&path).unwrap();
+                    #[cfg(not(unix))]
+                    fs::write(&path,b"corrupt changed candidate").unwrap();
+                } else {fs::write(&path,b"corrupt changed candidate").unwrap();}
+                attacked_guard=Some((path,cfg!(unix) && fault == "accept-file-missing"));
             }
             if fault == "accept-source" {
                 let mut different = e.clone();
@@ -333,7 +330,7 @@ fn failures_preserve_old_accepted_and_shared_accounting() {
         );
         assert_eq!(
             fs::read_dir(&olddir).unwrap().count(),
-            if cfg!(target_os="linux") {0} else {5},
+            if cfg!(windows) {5} else {0},
             "old files changed on {fault}"
         );
         let files: Vec<_> = fs::read_dir(&dir).unwrap().collect();
@@ -375,7 +372,7 @@ fn failures_preserve_old_accepted_and_shared_accounting() {
         )
         .is_err());
     assert_eq!(*ledger.state.lock().unwrap(), retained);
-    assert_eq!(fs::read_dir(&olddir).unwrap().count(), if cfg!(target_os="linux") {0} else {5});
+    assert_eq!(fs::read_dir(&olddir).unwrap().count(), if cfg!(windows) {5} else {0});
     failures.push("\"device-lost\"".to_owned());
     let replacement_dir = directory(&base.join("replacement"));
     let replacement = p
@@ -435,7 +432,7 @@ fn failures_preserve_old_accepted_and_shared_accounting() {
 }
 #[test]
 #[ignore = "filesystem ownership QA"]
-fn unknown_file_identity_retains_file_and_persistent_charge() {
+fn foreign_guard_survives_and_private_disk_charge_releases() {
     let dir = directory(&root().join(format!("ownership-{}", std::process::id())));
     let ledger = Arc::new(Ledger::unlimited());
     let lease = reserve(
@@ -479,16 +476,13 @@ fn unknown_file_identity_retains_file_and_persistent_charge() {
     spool.write_next(core, &[NativeYuv::default()]).unwrap();
     spool.seal().unwrap();
     let quarantine = dir.join("unknown-retained.native2word");
-    #[cfg(target_os="linux")]
     assert!(fs::rename(&path,&quarantine).is_err());
-    #[cfg(not(target_os="linux"))]
-    fs::rename(&path, &quarantine).unwrap();
     fs::write(&path, b"foreign sentinel").unwrap();
     assert!(spool.check().is_err());
     drop(spool);
     drop(lease);
-    assert_eq!(quarantine.exists(),!cfg!(target_os="linux"));
+    assert!(!quarantine.exists());
     assert_eq!(fs::read(&path).unwrap(), b"foreign sentinel");
-    assert_eq!(*ledger.state.lock().unwrap(), (0, if cfg!(target_os="linux") {0} else {8}));
-    fs::write(root().join("ownership-report.json"),format!("{{\"anonymous_backing_unreachable\":{},\"unknown_identity_file_retained\":{},\"disk_charge_retained\":{},\"foreign_file_untouched\":true}}\n",cfg!(target_os="linux"),!cfg!(target_os="linux"),if cfg!(target_os="linux"){0}else{8})).unwrap();
+    assert_eq!(*ledger.state.lock().unwrap(), (0,0));
+    fs::write(root().join("ownership-report.json"),"{\"anonymous_backing_unreachable\":true,\"unknown_identity_file_retained\":false,\"disk_charge_retained\":0,\"foreign_file_untouched\":true}\n").unwrap();
 }

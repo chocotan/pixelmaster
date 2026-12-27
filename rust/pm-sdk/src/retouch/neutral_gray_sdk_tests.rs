@@ -1,30 +1,6 @@
 use super::*;
 
 #[test]
-fn neutral_gray_face_absolute_endpoint_is_masked_once_and_zero_fifty_zero_is_exact() -> Result<()> {
-    let source = [0.2, 0.5, 0.8].repeat(3);
-    let endpoint = [0.4, 0.3, 0.9].repeat(3);
-    let mut stage = Some(Stage::new(Vec::new(), StageData::Full(Pixels::Memory(endpoint.into()))));
-    let mut masks = [None, Some(Pixels::Memory(vec![0.0, 0.5, 1.0].into()))];
-    for degree in [0.0, 50.0, 100.0, 0.0] {
-        let mut actual = source.clone();
-        stages::apply_single_full_stage_slice(
-            &mut actual, StageId::FaceNeutralGray.index(), &mut stage, &mut masks, degree, 0,
-        )?;
-        for (i, mask) in [0.0, 0.5, 1.0].into_iter().enumerate() {
-            for c in 0..3 {
-                let s = source[i * 3 + c];
-                let e = [0.4, 0.3, 0.9][c];
-                let expected = s + (e - s) * degree / 100.0 * mask;
-                assert!((actual[i * 3 + c] - expected).abs() < 1e-6);
-            }
-        }
-        if degree == 0.0 { assert_eq!(actual, source); }
-    }
-    Ok(())
-}
-
-#[test]
 fn neutral_gray_body_sparse_matches_cached_endpoint_and_region_rows() {
     let masks = vec![0.0, 0.1, 0.25, 0.5, 0.75, 1.0];
     let width = masks.len();
@@ -44,9 +20,7 @@ fn neutral_gray_body_sparse_matches_cached_endpoint_and_region_rows() {
             degree, SparseSubParams::default(),
         );
         for (i, &m) in masks.iter().enumerate() {
-            let ratio = if m == 0.0 { 0.0 } else {
-                (2.0 * m * degree / 100.0).min(1.0) / (2.0 * m).min(1.0)
-            };
+            let ratio = if m <= 0.0 { 0.0 } else { (degree / 100.0).clamp(0.0, 1.0) };
             for c in 0..3 {
                 let expected = source[i * 3 + c] + [0.1, -0.1, 0.0][c] * ratio;
                 assert!((full[i * 3 + c] - expected).abs() < 1e-6);
@@ -72,7 +46,8 @@ fn neutral_gray_children_remain_native_and_do_not_enable_the_model_parent() {
         ..AdjustParams::default()
     };
     let strengths = degrees(&p);
-    assert_eq!(strengths[StageId::FaceNeutralGray.index()], 0.0);
+    assert_eq!(strengths[StageId::FaceNeutralGrayFlat.index()], 0.0);
+    assert_eq!(strengths[StageId::FaceNeutralGrayStereo.index()], 0.0);
     assert_eq!(strengths[StageId::FaceFeatureLighting.index()], 25.0);
     assert_eq!(strengths[StageId::FaceContourLighting.index()], 30.0);
     let native = native_params(&p, None);

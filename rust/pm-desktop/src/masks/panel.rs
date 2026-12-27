@@ -14,11 +14,17 @@ use egui::{self, Rect, Ui, UiBuilder, Vec2};
 use pm_engine::project::PhotoEntry;
 
 impl Masks {
-    pub fn panel(&mut self, ui: &mut Ui, photo: &mut PhotoEntry) -> PanelAction {
+    pub fn panel(
+        &mut self,
+        ui: &mut Ui,
+        photo: &mut PhotoEntry,
+        worker: &crate::render::Worker,
+    ) -> PanelAction {
         self.sync_selection(photo);
         self.panel_document = None;
         self.preview = None;
         self.last_edit_label = None;
+        let ai_mask_changed = self.poll_ai_mask(ui.ctx(), photo);
         let shortcut_changed = if ui.is_enabled() {
             self.handle_shortcuts(ui.ctx(), photo).is_some()
         } else {
@@ -28,14 +34,15 @@ impl Masks {
             ui.set_width(ui.available_width().min(INSPECTOR_CONTENT));
             ui.spacing_mut().item_spacing = Vec2::ZERO;
             ui.spacing_mut().interact_size.y = 16.;
-            let mut action = self.editor(ui, photo).unwrap_or_else(|e| {
+            let mut action = self.editor(ui, photo, worker).unwrap_or_else(|e| {
                 self.error = Some(format!("{e:#}"));
                 PanelAction::None
             });
-            if shortcut_changed && matches!(action, PanelAction::None) {
+            if (ai_mask_changed || shortcut_changed) && matches!(action, PanelAction::None) {
                 action = PanelAction::Changed;
             }
             if let Some(e) = &self.error {
+                ui.add_space(6.);
                 ui.colored_label(ui.visuals().error_fg_color, e);
             }
             action
@@ -43,7 +50,12 @@ impl Masks {
         .inner
     }
 
-    fn editor(&mut self, ui: &mut Ui, photo: &mut PhotoEntry) -> Result<PanelAction> {
+    fn editor(
+        &mut self,
+        ui: &mut Ui,
+        photo: &mut PhotoEntry,
+        worker: &crate::render::Worker,
+    ) -> Result<PanelAction> {
         let mut indices = [0; SLOTS];
         let mut count = 0;
         let mut free = None;
@@ -63,22 +75,25 @@ impl Masks {
                 return Ok(PanelAction::Global);
             }
         } else {
-            let tab = tabs(ui, ["主体", "其他", "自定义"], self.scope as usize);
-            let scope = [Scope::People, Scope::Other, Scope::Custom][tab];
+            let tab = tabs(ui, ["AI 选区", "智能主体", "自定义"], self.scope as usize);
+            let scope = [Scope::AiSelect, Scope::Subjects, Scope::Custom][tab];
             if self.scope != scope {
                 self.switch_scope(scope);
             }
             ui.add_space(12.);
             match self.scope {
-                Scope::People => self.people(ui, photo, free.is_some(), &mut edit),
-                Scope::Other => self.regions(ui, photo, active, free.is_some(), &mut edit),
+                Scope::AiSelect => {
+                    changed = self.ai_select_panel(ui, photo, &mut doc, free.is_some(), worker, &mut edit);
+                }
+                Scope::Subjects => {
+                    self.subjects_panel(ui, photo, active, &doc, free.is_some(), worker, &mut edit);
+                }
                 Scope::Custom => changed = self.custom(ui, photo, active, &mut doc, &mut edit),
             }
-            self.active_bar(ui, photo, active, &doc, &mut edit);
-            if let Some(record) = self
+            let active_record = self
                 .active_record()
-                .filter(|&r| !self.layers && (r >= AI_RECORDS || self.analysis.available(r)))
-            {
+                .filter(|&r| !self.layers && (r >= AI_RECORDS || self.analysis.available(r)));
+            if let Some(record) = active_record {
                 ui.add_space(12.);
                 let slider_changed = ui
                     .push_id(("adjustments", record), |ui| {
@@ -90,12 +105,20 @@ impl Masks {
                     changed = true;
                 }
             }
+            self.active_bar(
+                ui,
+                photo,
+                active,
+                &doc,
+                active_record.is_some(),
+                &mut edit,
+            );
         }
         if let Some(edit) = edit {
             self.apply_edit(photo, doc, free, edit)?;
             self.cancel();
             changed = true;
-        } else if !changed && self.drawable() {
+        } else if !changed && (self.drawable() || self.smart_selectable()) {
             // The canvas follows the inspector in this pass. Never reuse across passes or edits.
             self.panel_document = Some((ui.ctx().cumulative_pass_nr(), doc));
         }
@@ -146,13 +169,29 @@ impl Masks {
             *edit = Some(Edit::Create(next_tool));
         }
         if active.len() > 1 {
-            let _ = self.chips(
-                ui,
-                photo,
-                active.iter().copied().map(custom_record),
-                doc,
-                false,
-            );
+            if active.len() > 6 {
+                egui::ScrollArea::vertical()
+                    .id_salt("custom-mask-chips")
+                    .max_height(104.)
+                    .auto_shrink([false, true])
+                    .show(ui, |ui| {
+                        let _ = self.chips(
+                            ui,
+                            photo,
+                            active.iter().copied().map(custom_record),
+                            doc,
+                            false,
+                        );
+                    });
+            } else {
+                let _ = self.chips(
+                    ui,
+                    photo,
+                    active.iter().copied().map(custom_record),
+                    doc,
+                    false,
+                );
+            }
             ui.add_space(10.);
         }
         let Some(i) = self.selected else { return false };

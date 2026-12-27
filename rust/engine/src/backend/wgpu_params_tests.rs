@@ -310,17 +310,22 @@ fn local_bank_precedence_and_all_canonical_slots_match_reference() {
     p.lt_adjustment_bank[0] = 0.3;
     assert_eq!(local_records(&p).unwrap().len(), 1);
     assert_eq!(local_records(&p).unwrap()[0].values[0], 0.3);
+    const N: usize = crate::LOCAL_ADJUSTMENT_VALUES;
     for slot in 0..crate::LOCAL_ADJUSTMENT_RECORDS {
-        for control in 0..12 {
-            p.lt_adjustment_bank[slot * 12 + control] = (control + 1) as f32;
+        for control in 0..N {
+            p.lt_adjustment_bank[slot * N + control] = (control + 1) as f32;
         }
     }
     let records = local_records(&p).unwrap();
-    assert_eq!(records.len(), 110);
+    assert_eq!(records.len(), crate::LOCAL_ADJUSTMENT_RECORDS);
     let block = crate::HalideParameterSnapshot::new(1, p, [])
         .unwrap()
         .render_parameters();
-    for (i, record) in records.iter().enumerate() {
+    for (i, record) in records
+        .iter()
+        .take(pm_render_contract::render_parameter_index::LOCAL_ADJUSTMENT_MAX_RECORDS)
+        .enumerate()
+    {
         assert_eq!(
             block.get(175 + i * 13),
             f32::from(record.mask) * 32.0 + f32::from(record.semantic)

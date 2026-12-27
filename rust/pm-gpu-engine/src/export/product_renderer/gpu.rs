@@ -26,6 +26,7 @@ pub(super) fn with_textures<T>(ctx: &GpuContext, pool: &mut TexturePool, keys: &
     })();
     // Failed encoders may still have uploaded. Never release a charge before queue completion.
     ctx.queue.submit([]); ctx.device.poll(wgpu::Maintain::Wait);
+    pool.confirm_allocations();
     for texture in textures { pool.discard(texture); }
     result
 }
@@ -60,6 +61,7 @@ pub(super) fn upload(ctx: &GpuContext, pool: &mut TexturePool, texture: &wgpu::T
             texture.as_image_copy(), texture.size());
         guard()?; ctx.check()?;
         ctx.queue.submit([encoder.finish()]); ctx.device.poll(wgpu::Maintain::Wait);
+        pool.confirm_allocations();
         ctx.check()?; guard()
     })();
     staging.destroy(); result
@@ -84,6 +86,7 @@ pub(super) fn readback(ctx: &GpuContext, pool: &mut TexturePool, texture: &wgpu:
         let (send, recv) = std::sync::mpsc::channel();
         staging.slice(..).map_async(wgpu::MapMode::Read, move |r| { let _ = send.send(r); });
         ctx.device.poll(wgpu::Maintain::Wait);
+        pool.confirm_allocations();
         recv.recv().context("readback callback disconnected")??;
         ctx.check()?; guard()?;
         let mut bytes = Vec::new(); bytes.try_reserve_exact(length as usize)?;

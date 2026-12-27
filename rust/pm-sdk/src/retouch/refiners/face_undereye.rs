@@ -5,7 +5,7 @@ mod tests;
 use super::{DeltaRefiner, RefineCtx};
 use crate::retouch::dsp::smoothstep;
 use crate::retouch::features::{Context, Roi};
-use crate::retouch::guards::anatomy::BOTH_BROW_LANDMARKS;
+use crate::retouch::guards::anatomy as lm_geom;
 use crate::retouch::guards::{face_landmarks_in_roi, HeadFrame, HeadRollBelt};
 use crate::retouch::registry::StageId;
 
@@ -32,10 +32,22 @@ fn under_eye_zones(lm: &[[f32; 2]], edge: usize) -> UnderEyeZones {
     let mut eyebag_gate = vec![0.0f32; n];
     let mut dark_circle_gate = vec![0.0f32; n];
 
-    let radix = lm[72];
-    let bridge_end = lm[80];
-    let eye_l_mid = [(lm[35][0] + lm[39][0]) * 0.5, (lm[35][1] + lm[39][1]) * 0.5];
-    let eye_r_mid = [(lm[89][0] + lm[93][0]) * 0.5, (lm[89][1] + lm[93][1]) * 0.5];
+    let radix = lm_geom::nose_bridge_top(lm);
+    let bridge_end = lm_geom::nose_subnasale(lm);
+    let (lo, li, lt, lb) = (
+        lm_geom::left_eye_outer(lm),
+        lm_geom::left_eye_inner(lm),
+        lm_geom::left_eye_top(lm),
+        lm_geom::left_eye_bottom(lm),
+    );
+    let (ri, ro, rt, rb) = (
+        lm_geom::right_eye_inner(lm),
+        lm_geom::right_eye_outer(lm),
+        lm_geom::right_eye_top(lm),
+        lm_geom::right_eye_bottom(lm),
+    );
+    let eye_l_mid = [(lo[0] + li[0]) * 0.5, (lo[1] + li[1]) * 0.5];
+    let eye_r_mid = [(ri[0] + ro[0]) * 0.5, (ri[1] + ro[1]) * 0.5];
     let ie = (eye_r_mid[0] - eye_l_mid[0])
         .hypot(eye_r_mid[1] - eye_l_mid[1])
         .max(12.0);
@@ -44,8 +56,8 @@ fn under_eye_zones(lm: &[[f32; 2]], edge: usize) -> UnderEyeZones {
     let blen2 = (bdx * bdx + bdy * bdy).max(1.0);
 
     let eyes = [
-        (lm[35], lm[33], lm[39], lm[40], true),
-        (lm[89], lm[87], lm[93], lm[94], false),
+        (lo, lb, li, lt, true),
+        (ri, rb, ro, rt, false),
     ];
     for (p_a, p_low, p_b, p_up, is_left) in eyes {
         let (p_left, p_right) = if p_a[0] <= p_b[0] { (p_a, p_b) } else { (p_b, p_a) };
@@ -156,12 +168,13 @@ impl DeltaRefiner for UnderEyeRefiner {
         let edge = ctx.edge;
 
         if let Some(lm) = face_landmarks_in_roi(ctx.context, ctx.roi, ctx.rect, edge) {
-            if let Some(frame) = HeadFrame::from_landmarks(&lm, HeadFrame::eye_mid(&lm), lm[80]) {
-                let brow_v = BOTH_BROW_LANDMARKS
-                    .iter()
-                    .map(|&i| frame.proj_v(lm[i]))
-                    .fold(f32::NEG_INFINITY, f32::max);
-                let eye_v = 0.5 * (frame.proj_v(lm[33]) + frame.proj_v(lm[87]));
+            if let Some(frame) =
+                HeadFrame::from_landmarks(&lm, HeadFrame::eye_mid(&lm), lm_geom::nose_subnasale(&lm))
+            {
+                let brow_v = lm_geom::max_brow_v(&lm, &frame);
+                let eye_v = 0.5
+                    * (frame.proj_v(lm_geom::left_eye_bottom(&lm))
+                        + frame.proj_v(lm_geom::right_eye_bottom(&lm)));
                 let band = (eye_v - brow_v).abs().max(12.0);
                 let v_zero = brow_v;
                 let v_full = brow_v + band * 0.65;

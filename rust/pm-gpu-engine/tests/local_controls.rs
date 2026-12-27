@@ -16,7 +16,7 @@ fn metadata_records_extents_and_positive_lround_match_native_rules() {
         height: 3,
         channels: 68,
     };
-    assert_eq!(std::mem::size_of::<LocalControlRecord>(), 56);
+    assert_eq!(std::mem::size_of::<LocalControlRecord>(), 64);
     assert_eq!(
         control_extent((1024, 3), ai, None, RenderPurpose::Preview).unwrap(),
         (512, 2)
@@ -57,22 +57,22 @@ fn metadata_records_extents_and_positive_lround_match_native_rules() {
     assert!(control_extent(
         (1, 1),
         ai,
-        Some(MaskMetadata { channels: 9, ..custom }),
+        Some(MaskMetadata { channels: pm_render_contract::CUSTOM_MASK_SLOTS as u32 + 1, ..custom }),
         RenderPurpose::Preview
     )
     .is_err());
     let valid = LocalControlRecord {
         mask: 1,
         semantic: 16,
-        values: [1.0; 12],
+        values: [1.0; pm_render_contract::LOCAL_ADJUSTMENT_VALUE_COUNT],
     };
-    assert!(validate_records(&[valid; 110]).is_ok());
-    assert!(validate_records(&[valid; 111]).is_err());
+    assert!(validate_records(&[valid; pm_render_contract::LOCAL_ADJUSTMENT_RECORDS]).is_ok());
+    assert!(validate_records(&[valid; pm_render_contract::LOCAL_ADJUSTMENT_RECORDS + 1]).is_err());
     assert!(validate_records(&[LocalControlRecord { mask: 0, ..valid }]).is_err());
-    assert!(validate_records(&[LocalControlRecord { mask: 15, ..valid }]).is_err());
+    assert!(validate_records(&[LocalControlRecord { mask: 6 + pm_render_contract::CUSTOM_MASK_SLOTS as u32 + 1, ..valid }]).is_err());
     assert!(validate_records(&[LocalControlRecord { semantic: 17, ..valid }]).is_err());
     assert!(validate_records(&[LocalControlRecord {
-        values: [f32::NAN; 12],
+        values: [f32::NAN; pm_render_contract::LOCAL_ADJUSTMENT_VALUE_COUNT],
         ..valid
     }])
     .is_err());
@@ -107,7 +107,7 @@ fn local_control_shader_validates_packed_record_stride_and_bindings() {
         .unwrap()
         .1;
     match &record.inner {
-        naga::TypeInner::Struct { span, .. } => assert_eq!(*span, 56),
+        naga::TypeInner::Struct { span, .. } => assert_eq!(*span, std::mem::size_of::<LocalControlRecord>() as u32),
         _ => panic!("record not a struct"),
     }
     assert_eq!(
@@ -287,14 +287,14 @@ fn gpu_rejects_bad_masks_records_budgets_and_array_outputs() {
     assert!(upload_mask(&ctx.device, metadata, &[255], 3).is_err());
     assert!(upload_mask(&ctx.device, metadata, &[], u64::MAX).is_err());
     let ai = upload_mask(&ctx.device, metadata, &[255], 4).unwrap();
-    let controls = texture(&ctx, 1, 1, 3);
+    let controls = texture(&ctx, 1, 1, pm_gpu_engine::aux::local_controls::LOCAL_CONTROL_LAYERS);
     let weight = texture(&ctx, 1, 1, 1);
     let bad_layers = texture(&ctx, 1, 1, 2);
     let mut encoder = ctx.device.create_command_encoder(&Default::default());
     let valid = LocalControlRecord {
         mask: 1,
         semantic: 0,
-        values: [1.0; 12],
+        values: [1.0; pm_render_contract::LOCAL_ADJUSTMENT_VALUE_COUNT],
     };
     let run = |encoder: &mut wgpu::CommandEncoder, mask, records: &[LocalControlRecord], output| {
         pass.encode(
@@ -333,12 +333,12 @@ fn gpu_rejects_bad_masks_records_budgets_and_array_outputs() {
         &controls
     )
     .is_err());
-    assert!(run(&mut encoder, ai.as_mask(), &[valid; 111], &controls).is_err());
+    assert!(run(&mut encoder, ai.as_mask(), &[valid; pm_render_contract::LOCAL_ADJUSTMENT_RECORDS + 1], &controls).is_err());
     assert!(run(
         &mut encoder,
         ai.as_mask(),
         &[LocalControlRecord {
-            values: [f32::INFINITY; 12],
+            values: [f32::INFINITY; pm_render_contract::LOCAL_ADJUSTMENT_VALUE_COUNT],
             ..valid
         }],
         &controls

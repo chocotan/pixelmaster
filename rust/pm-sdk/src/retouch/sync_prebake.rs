@@ -46,8 +46,10 @@ pub fn derive_sync_execution_plan(
     let has_shape_warp = crate::masks::liquify_params_from_adjust(p).any_active()
         || p.long_legs != 0.0
         || p.body_height != 0.0;
-    let has_person_or_local_mask =
-        has_custom_masks || p.lt_mask > 0.0 || !recipe.local_curves.is_empty();
+    let has_person_or_local_mask = has_custom_masks
+        || p.lt_mask > 0.0
+        || !recipe.local_curves.is_empty()
+        || recipe.local_pro_grading.values().any(|r| !r.is_neutral());
     let has_ai_denoise = p.ai_denoise_amount > 0.0;
     let has_native_portrait = crate::session::portrait_uses_analysis(p);
     let needs_analysis = active_stage_count > 0
@@ -157,7 +159,9 @@ impl SyncEpochGuard {
             makeup_face_overrides,
             curves,
             local_curves,
+            local_pro_grading,
             dcp_profile_path,
+            global_lut_path,
             lens_profile_override,
         } = recipe;
         let local: std::collections::BTreeMap<_, _> = local_curves.iter().collect();
@@ -167,7 +171,9 @@ impl SyncEpochGuard {
             makeup_face_overrides,
             curves,
             local,
+            local_pro_grading,
             dcp_profile_path,
+            global_lut_path,
             lens_profile_override,
         ))?;
         Ok(sha256_bytes(&bytes))
@@ -217,23 +223,23 @@ mod tests {
     #[test]
     fn region_stage_closure_prunes_unrelated_domains_and_marks_partial_vs_complete() {
         let mut strengths = [0.0f32; COUNT];
-        strengths[StageId::FaceBlemishLegacy.index()] = 100.0; // FACE_SKIN
-        strengths[StageId::FaceNeutralGray.index()] = 60.0; // FACE_SKIN
+        strengths[StageId::FaceBlemish.index()] = 100.0; // FACE_SKIN
+        strengths[StageId::FaceNeutralGrayFlat.index()] = 60.0; // FACE_SKIN
         strengths[StageId::HairSmooth.index()] = 80.0; // HAIR
 
-        // Missing NeutralGray within FACE_SKIN filter -> pulls Blemish upstream, excludes HairSmooth -> Partial!
+        // Missing NeutralGrayFlat within FACE_SKIN filter -> pulls Blemish upstream, excludes HairSmooth -> Partial!
         let closure = compute_region_stage_closure(
-            &[StageId::FaceNeutralGray.index()],
+            &[StageId::FaceNeutralGrayFlat.index()],
             &strengths,
             Some(DomainMask::FACE_SKIN),
         );
-        assert!(closure.stages_to_run[StageId::FaceBlemishLegacy.index()]);
-        assert!(closure.stages_to_run[StageId::FaceNeutralGray.index()]);
+        assert!(closure.stages_to_run[StageId::FaceBlemish.index()]);
+        assert!(closure.stages_to_run[StageId::FaceNeutralGrayFlat.index()]);
         assert!(!closure.stages_to_run[StageId::HairSmooth.index()]);
         assert_eq!(closure.completeness, ClosureCompleteness::Partial);
 
         // Unfiltered closure with single missing stage but active Hair -> still marks Complete for missing domain closure
-        let full = compute_region_stage_closure(&[StageId::FaceNeutralGray.index()], &strengths, None);
+        let full = compute_region_stage_closure(&[StageId::FaceNeutralGrayFlat.index()], &strengths, None);
         assert_eq!(full.completeness, ClosureCompleteness::Complete);
     }
 }

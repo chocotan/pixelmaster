@@ -7,7 +7,7 @@ use crate::{
     },
     passes::{remove_gingiva, s0_source_pyramid::SourcePyramid},
     staging_ring::{bytes_for_extent_for_format, StagingRing},
-    texture_pool::TextureKey,
+    texture_pool::{TextureKey, MAX_PREVIEW_RESOURCE_BYTES},
     Inner, WgpuRenderEngine,
 };
 use anyhow::{anyhow, ensure, Context, Result};
@@ -35,9 +35,6 @@ impl WgpuRenderEngine {
             source,
             before_gingiva,
             pool,
-            graph,
-            core,
-            retouch_atlases,
             ..
         } = &mut *inner;
         let next = if let Some(plan) = plan {
@@ -67,14 +64,6 @@ impl WgpuRenderEngine {
                 ctx.with_validation_and_oom_scope("RemoveGingiva 80036000", |device, _| {
                     let queue = &ctx.queue;
                     let _readback = pool.reserve_external(padded)?;
-                    let base = pool.acquire(
-                        device,
-                        TextureKey {
-                            width,
-                            height,
-                            format,
-                        },
-                    )?;
                     let _upload = pool.reserve_transfer(padded)?;
                     let window = SourceWindow {
                         origin: [0, 0],
@@ -82,6 +71,7 @@ impl WgpuRenderEngine {
                     };
                     let mut pixels = vec![0; window.byte_len(desc)?];
                     reader.read_window(window, &mut pixels)?;
+                    let base = pool.acquire(device, TextureKey { width, height, format })?;
                     queue.write_texture(
                         base.texture.as_image_copy(),
                         &pixels,
@@ -94,7 +84,14 @@ impl WgpuRenderEngine {
                     );
                     drop(pixels);
                     let mut encoder = device.create_command_encoder(&Default::default());
-                    let out = remove_gingiva::encode(ctx, pool, &mut encoder, &base.texture, plan)?;
+                    let out = match remove_gingiva::encode(ctx, pool, &mut encoder, &base.texture, plan) {
+                        Ok(out) => out,
+                        Err(error) => {
+                            queue.submit([]);
+                            pool.discard(base);
+                            return Err(error);
+                        }
+                    };
                     let bytes = StagingRing::default().read_texture(
                         device,
                         queue,
@@ -102,10 +99,15 @@ impl WgpuRenderEngine {
                         &out.texture,
                         width,
                         height,
-                    )?;
-                    pool.recycle(out);
-                    pool.recycle(base);
-                    Ok(bytes)
+                    );
+                    for texture in [out, base] {
+                        if bytes.is_ok() && texture.bytes <= MAX_PREVIEW_RESOURCE_BYTES {
+                            pool.recycle(texture);
+                        } else {
+                            pool.discard(texture);
+                        }
+                    }
+                    bytes
                 })?;
             ctx.check_cancellation()?;
             let frame = Box::new(Frame(desc, bytes)) as Box<dyn SourceReader + Send>;
@@ -113,6 +115,10 @@ impl WgpuRenderEngine {
                 SourcePyramid::from_f32_reader(Arc::new(Mutex::new(frame)), original.identity)?;
             if before_gingiva.is_none() {
                 *before_gingiva = source.take();
+                // Undo needs the original pixels, not a second set of resident GPU proxies.
+                if let Some(original) = before_gingiva {
+                    original.release_mips(pool);
+                }
             }
             next
         } else if let Some(original) = before_gingiva.take() {
@@ -120,14 +126,7 @@ impl WgpuRenderEngine {
         } else {
             return Ok(());
         };
-        graph.clear(pool);
-        if let Some(core) = core {
-            core.clear(pool);
-        }
-        retouch_atlases.clear();
-        if let Some(mut old) = source.replace(next) {
-            old.release_mips(pool);
-        }
+        inner.replace_source(next);
         Ok(())
     }
 }

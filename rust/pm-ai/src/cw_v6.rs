@@ -3,7 +3,7 @@ use crate::inference_cancellation::InferenceRun;
 use crate::session::{
     accelerated_providers_for_device, active_cuda_device_id,
     apply_shared_session_options_for_device, configured_conv_algo_search, ensure_ort_dylib,
-    pm_ai_cpu_enabled, record_session_cuda_shrink_device, CudaExecutionPolicy,
+    record_session_cuda_shrink_device, standalone_cpu_forced, CudaExecutionPolicy,
 };
 use anyhow::{ensure, Context, Result};
 use ort::{
@@ -105,7 +105,7 @@ fn validate_io(session: &Session) -> Result<()> {
 
 fn load_session(path: &Path) -> Result<(Session, &'static str)> {
     ensure_ort_dylib()?;
-    if !pm_ai_cpu_enabled() {
+    if !standalone_cpu_forced() {
         let policy = CudaExecutionPolicy {
             conv_algo_search: configured_conv_algo_search(),
             conv_max_workspace: false,

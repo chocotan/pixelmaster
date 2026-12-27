@@ -292,10 +292,12 @@ fn draw_with_guard(
                 if let Some(g) = guard {
                     let fx = x as f32;
                     let fy = y as f32;
-                    let dst_allow = g.small_face_at(fx, fy) * (1.0 - g.solid_occ_at(fx, fy));
+                    let dst_occ = (1.0 - g.solid_occ_at(fx, fy)).min(g.hand_occ_keep_at(fx, fy));
+                    let dst_allow = g.small_face_at(fx, fy) * dst_occ;
                     let sfx = (q[0] + (ck[0] - q[0]) * k * dst_allow) * w as f32 - 0.5;
                     let sfy = (q[1] + (ck[1] - q[1]) * k * dst_allow) * h as f32 - 0.5;
-                    let src_allow = 1.0 - g.solid_occ_at(sfx, sfy);
+                    let src_allow =
+                        (1.0 - g.solid_occ_at(sfx, sfy)).min(g.hand_occ_keep_at(sfx, sfy));
                     k *= (dst_allow * src_allow).clamp(0.0, 1.0);
                 }
                 let b = [0, 1].map(|j| q[j] + (ck[j] - q[j]) * k);

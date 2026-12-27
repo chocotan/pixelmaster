@@ -3,14 +3,16 @@ use super::cranial::CranialArchField;
 use super::forehead::ForeheadField;
 use super::crown_mesh::CrownMeshField;
 use super::hair_volume_mesh::HairVolumeMeshField;
-use super::jacobian::enforce_jacobian_safety_in_bbox;
+use super::jacobian::{
+    enforce_corner_fold_and_convergence_guard_with_pin, enforce_jacobian_safety_in_bbox_with_pin,
+};
 use super::organ::eval_mode_b_tables;
 use super::small_face::SmallFaceField;
 use super::symmetry::TpsSymmetryField;
 use super::{face_field_dims, trace_prepare, DenseWarpField, SemanticWarpGuard};
 use crate::analyzer::PhotoAnalysis;
 use crate::face_flow::FaceFlowField;
-use crate::warp::uv_mesh::{face_slim_strengths, neighbor_face_points, UvMeshField};
+use crate::warp::uv_mesh::{neighbor_face_points, UvMeshField};
 use crate::warp::{face, FaceFrame, LiquifyParams};
 use crate::Face;
 
@@ -40,10 +42,19 @@ fn eval_bounded_smooth_flow(
         if let Some(g) = guard {
             let g_fx = (px + 0.5) * fscale_x - 0.5;
             let g_fy = (py + 0.5) * fscale_y - 0.5;
-            let keep_dst = g.cheek_zone_at(g_fx, g_fy);
+            let is_512 = sflow.width >= 512;
+            let keep_dst = if is_512 {
+                g.fluency_512_at(g_fx, g_fy)
+            } else {
+                g.cheek_zone_at(g_fx, g_fy)
+            };
             let sfx = (px + sdx * keep_dst + 0.5) * fscale_x - 0.5;
             let sfy = (py + sdy * keep_dst + 0.5) * fscale_y - 0.5;
-            let keep_src = g.cheek_src_keep_at(sfx, sfy);
+            let keep_src = if is_512 {
+                g.fluency_512_src_keep_at(sfx, sfy)
+            } else {
+                g.cheek_src_keep_at(sfx, sfy)
+            };
             let keep = keep_dst * keep_src;
             sdx *= keep;
             sdy *= keep;
@@ -131,13 +142,11 @@ pub(super) fn build_face_only_dense_with_bounds(
     let guard = SemanticWarpGuard::from_analysis_cached(analysis, fw, fh, active_face);
     trace_prepare(&mut trace, "face.semantic_guard");
 
-    // Collect active faces, their optional fallback neural flow fields, neural smooth-flow fields,
-    // conformal small-face fields, cranial arch/dome fields, canonical UV-atlas fields, smooth
-    // contour fields, TPS symmetry fields, and local organ tables.
+    // Collect active faces, their optional neural smooth-flow fields, conformal small-face fields,
+    // cranial arch/dome fields, canonical UV-atlas fields, smooth contour fields, TPS symmetry
+    // fields, and local organ tables.
     struct ActiveFaceEntry<'a> {
-        flow: Option<&'a FaceFlowField>,
-        flow_bounds: [f32; 4],
-        smooth_flow: Option<FaceFlowField>,
+        smooth_flow: Option<std::borrow::Cow<'a, FaceFlowField>>,
         smooth_bounds: [f32; 4],
         frame_bw: f32,
         small_face: Option<SmallFaceField>,
@@ -153,12 +162,10 @@ pub(super) fn build_face_only_dense_with_bounds(
         organ_bounds: [f32; 4],
     }
 
-    let (slim_l_t, slim_r_t) = face_slim_strengths(liquify);
-    let slim_active = slim_l_t.abs() > 1e-4 || slim_r_t.abs() > 1e-4;
     let fluency_t = (liquify.face_fluency / 100.0).clamp(0.0, 1.0);
     let fluency_active = fluency_t > 1e-4;
 
-    let mut face_entries: Vec<ActiveFaceEntry<'_>> = Vec::new();
+    let mut face_entries: Vec<ActiveFaceEntry> = Vec::new();
     for (idx, f) in analysis.context.faces.iter().enumerate() {
         if active_face.is_some_and(|sel| sel != idx) {
             continue;
@@ -168,15 +175,23 @@ pub(super) fn build_face_only_dense_with_bounds(
             .get(idx)
             .and_then(|opt| opt.as_ref())
             .filter(|_| fluency_active)
-            .map(FaceFlowField::smoothed_residual_field);
+            .map(|f| {
+                // 512² `SmoothFace1to1Net` embeds a frozen 9x9 Gaussian smoothing head;
+                // skip redundant CPU despiking (~250 ms) and borrow zero-copy.
+                if f.width >= 512 {
+                    std::borrow::Cow::Borrowed(f)
+                } else {
+                    std::borrow::Cow::Owned(f.smoothed_residual_field())
+                }
+            });
         let smooth_bounds = smooth_flow
-            .as_ref()
+            .as_deref()
             .map_or([0.0; 4], FaceFlowField::source_bounds);
         let raw_frame = FaceFrame::from_face(f);
         let frame_bw = raw_frame.as_ref().map_or(sw_f * 0.28, |fr| fr.bw);
         // Forward-propagate landmarks through `face_fluency` (first in forward order) before
         // building downstream Engine A / Engine B / Organ layers so contours stay aligned.
-        let warped_for_fluency = smooth_flow.as_ref().map(|sflow| {
+        let warped_for_fluency = smooth_flow.as_deref().map(|sflow| {
             forward_warp_face_with_smooth_flow(
                 f,
                 sflow,
@@ -214,14 +229,7 @@ pub(super) fn build_face_only_dense_with_bounds(
         let uv_mesh = frame.as_ref().and_then(|fr| {
             UvMeshField::build(f_active, fr, liquify, guard.as_deref(), &neighbors, sw_f, sh_f, fw, fh)
         });
-        let uv_has_face_lift = uv_mesh.as_ref().is_some_and(|u| u.has_face_lift);
-        let flow = if !uv_has_face_lift && slim_active {
-            analysis.face_flows.get(idx).and_then(|opt| opt.as_ref())
-        } else {
-            None
-        };
-        let flow_bounds = flow.map_or([0.0; 4], FaceFlowField::source_bounds);
-        let slim_handled = uv_has_face_lift || flow.is_some();
+        let slim_handled = uv_mesh.as_ref().is_some_and(|u| u.has_face_lift);
         let forehead = frame
             .as_ref()
             .and_then(|fr| ForeheadField::build(f_active, fr, liquify, sw_f, sh_f));
@@ -284,8 +292,7 @@ pub(super) fn build_face_only_dense_with_bounds(
         } else {
             [0.0, 0.0, sw_f, sh_f]
         };
-        if flow.is_some()
-            || smooth_flow.is_some()
+        if smooth_flow.is_some()
             || small_face.is_some()
             || cranial.is_some()
             || hair_volume.is_some()
@@ -298,8 +305,6 @@ pub(super) fn build_face_only_dense_with_bounds(
             || !organ_tables.is_empty()
         {
             face_entries.push(ActiveFaceEntry {
-                flow,
-                flow_bounds,
                 smooth_flow,
                 smooth_bounds,
                 frame_bw,
@@ -338,9 +343,6 @@ pub(super) fn build_face_only_dense_with_bounds(
         }
     };
     for fe in &face_entries {
-        if fe.flow.is_some() {
-            extend_box(fe.flow_bounds);
-        }
         if fe.smooth_flow.is_some() {
             extend_box(fe.smooth_bounds);
         }
@@ -411,25 +413,6 @@ pub(super) fn build_face_only_dense_with_bounds(
                     let mut px = gx;
                     let mut py = gy;
                     for fe in face_entries_ref {
-                        // Layer 1: Optional neural face-slim flow fallback when dense 106/194 landmarks are absent.
-                        if let Some(flow) = fe.flow {
-                            let b = fe.flow_bounds;
-                            if px >= b[0] && px <= b[2] && py >= b[1] && py <= b[3] {
-                                let (mut ndx, mut ndy) = flow.sample_source_displacement(
-                                    px, py, slim_l_t, slim_r_t, 0.0,
-                                );
-                                if (ndx != 0.0 || ndy != 0.0) && guard_ref.is_some() {
-                                    let g = guard_ref.unwrap();
-                                    let g_fx = (px + 0.5) * fscale_x - 0.5;
-                                    let g_fy = (py + 0.5) * fscale_y - 0.5;
-                                    let allow = g.face_slim_at(g_fx, g_fy);
-                                    ndx *= allow;
-                                    ndy *= allow;
-                                }
-                                px += ndx;
-                                py += ndy;
-                            }
-                        }
                         // Layer 2.5: 125-vertex Delaunay Mesh (`face_small`, split `face_width`, and `FaceWarp3D`)
                         if let Some(sf) = &fe.small_face {
                             let (sdx, sdy) = sf.eval(px, py, fscale_x, fscale_y);
@@ -533,7 +516,7 @@ pub(super) fn build_face_only_dense_with_bounds(
                         // (= first in forward order, matching `surgery.rs`) so combined sliders
                         // (`face_slim`, `v_face`, `quangu`, `hegu`, etc.) map back into original
                         // source-aligned coordinates where `smooth_flow` and `cheek_zone_allow` live.
-                        if let Some(sflow) = &fe.smooth_flow {
+                        if let Some(sflow) = fe.smooth_flow.as_deref() {
                             let b = fe.smooth_bounds;
                             if px >= b[0] && px <= b[2] && py >= b[1] && py <= b[3] {
                                 let (sdx, sdy) = eval_bounded_smooth_flow(
@@ -577,11 +560,47 @@ pub(super) fn build_face_only_dense_with_bounds(
         });
 
     trace_prepare(&mut trace, "face.compose");
+    // Hard-pin confirmed foreground hand/solid-occluder cells to zero before and throughout
+    // Jacobian relaxation for local/neural warps (`face_fluency`, `face_small`, organs), while
+    // keeping smooth C² macro cheek/jaw shaping (`face_slim`, `v_face`, `quangu`, `hegu`,
+    // `face_width`) free of hard fingertip step cliffs that create cheek lumps or asymmetry.
+    let macro_contour_active = liquify.face_slim != 0.0
+        || liquify.face_slim_left != 0.0
+        || liquify.face_slim_right != 0.0
+        || liquify.v_face != 0.0
+        || liquify.v_face_left != 0.0
+        || liquify.v_face_right != 0.0
+        || liquify.quangu != 0.0
+        || liquify.quangu_left != 0.0
+        || liquify.quangu_right != 0.0
+        || liquify.hegu != 0.0
+        || liquify.hegu_left != 0.0
+        || liquify.hegu_right != 0.0
+        || liquify.face_width != 0.0
+        || liquify.face_width_left != 0.0
+        || liquify.face_width_right != 0.0;
+    let pin_mask = if macro_contour_active {
+        None
+    } else {
+        guard.as_deref().and_then(SemanticWarpGuard::hand_pin_mask)
+    };
+    if let Some(pin) = pin_mask {
+        for y in gy0..=gy1 {
+            let row = y * fw;
+            for x in gx0..=gx1 {
+                if pin[row + x] != 0 {
+                    let i = (row + x) * 2;
+                    xy[i] = 0.0;
+                    xy[i + 1] = 0.0;
+                }
+            }
+        }
+    }
     // Layer 5b: Local Jacobian anti-fold relaxation + bilinear cell-corner convergence guard.
     let step_x = sw_f / fw as f32;
     let step_y = sh_f / fh as f32;
-    enforce_jacobian_safety_in_bbox(&mut xy, fw, fh, step_x, step_y, [gx0, gy0, gx1, gy1]);
-    super::jacobian::enforce_corner_fold_and_convergence_guard(&mut xy, fw, fh, step_x, step_y);
+    enforce_jacobian_safety_in_bbox_with_pin(&mut xy, fw, fh, step_x, step_y, [gx0, gy0, gx1, gy1], pin_mask);
+    enforce_corner_fold_and_convergence_guard_with_pin(&mut xy, fw, fh, step_x, step_y, pin_mask);
     trace_prepare(&mut trace, "face.jacobian");
 
     // Exact non-zero support bounding box of the final relaxed field (including Jacobian diffusion),

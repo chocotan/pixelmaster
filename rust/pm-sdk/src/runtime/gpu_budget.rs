@@ -38,6 +38,7 @@ pub struct GlobalGpuBudgetCoordinator {
     lock_dir: Option<PathBuf>,
     foreground_active: AtomicBool,
     foreground_leases: AtomicUsize,
+    export_leases: AtomicUsize,
     prewarm_epoch: AtomicU64,
     device_generation: AtomicU64,
     admission: Mutex<()>,
@@ -62,6 +63,7 @@ impl GlobalGpuBudgetCoordinator {
             lock_dir,
             foreground_active: AtomicBool::new(false),
             foreground_leases: AtomicUsize::new(0),
+            export_leases: AtomicUsize::new(0),
             prewarm_epoch: AtomicU64::new(1),
             device_generation: AtomicU64::new(1),
             admission: Mutex::new(()),
@@ -129,6 +131,7 @@ impl GlobalGpuBudgetCoordinator {
 
     pub(crate) fn can_prewarm(&self, epoch: u64) -> bool {
         !self.foreground_active()
+            && !self.export_active()
             && !self.speculative_paused.load(Ordering::Acquire)
             && self.prewarm_epoch() == epoch
             && self

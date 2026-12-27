@@ -149,7 +149,7 @@ pub(in crate::retouch) fn compose_hd_running_roi_with_sub(
                 }
             }
         });
-    for earlier_hd in [StageId::FaceBlemishLegacy, StageId::FaceBlemish, StageId::FaceMole] {
+    for earlier_hd in [StageId::FaceBlemish, StageId::FaceMole] {
         if stage == earlier_hd.index() {
             break;
         }

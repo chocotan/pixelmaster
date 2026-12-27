@@ -7,19 +7,19 @@ pub use adjust::AdjustParams;
 pub use pm_render_contract::{RendererState, SourceRgbStatistics, SourceRgbStatisticsRegion};
 use pm_render_contract::{AiTransaction, ReadOnlyTensorBundle, ReadOnlyMapping, AiArtifactDescriptor, ErrorCode};
 
-pub const LOCAL_ADJUSTMENT_MASKS: usize = 6;
-pub const LOCAL_ADJUSTMENT_SEMANTICS: usize = 17;
-pub const LOCAL_ADJUSTMENT_RECORDS: usize = 110;
-pub const LOCAL_ADJUSTMENT_VALUES: usize = 12;
+pub const LOCAL_ADJUSTMENT_MASKS: usize = pm_render_contract::LOCAL_ADJUSTMENT_MASKS;
+pub const LOCAL_ADJUSTMENT_SEMANTICS: usize = pm_render_contract::LOCAL_ADJUSTMENT_SEMANTICS;
+pub const LOCAL_ADJUSTMENT_RECORDS: usize = pm_render_contract::LOCAL_ADJUSTMENT_RECORDS;
+pub const LOCAL_ADJUSTMENT_VALUES: usize = pm_render_contract::LOCAL_ADJUSTMENT_VALUE_COUNT;
 pub const LOCAL_ADJUSTMENT_BANK_LEN: usize = LOCAL_ADJUSTMENT_RECORDS * LOCAL_ADJUSTMENT_VALUES;
 pub const LOCAL_HSL_BANK_LEN: usize = LOCAL_ADJUSTMENT_RECORDS * 24;
 pub const LOCAL_CURVE_ACTIVE_LEN: usize = LOCAL_ADJUSTMENT_RECORDS;
 pub const LOCAL_CURVE_SAMPLES: usize = pm_render_contract::LOCAL_CURVE_SAMPLES;
 pub const LOCAL_CURVE_FLOATS: usize = pm_render_contract::LOCAL_CURVE_FLOATS;
-pub const PM_LOCAL_ADJUSTMENT_SEMANTICS: usize = 17;
+pub const PM_LOCAL_ADJUSTMENT_SEMANTICS: usize = LOCAL_ADJUSTMENT_SEMANTICS;
 pub const PM_LOCAL_ADJUSTMENT_PERSON_SLOTS: usize = 4;
-pub const PM_LOCAL_ADJUSTMENT_RECORDS: usize = 110;
-pub const PM_LOCAL_ADJUSTMENT_VALUES: usize = 12;
+pub const PM_LOCAL_ADJUSTMENT_RECORDS: usize = LOCAL_ADJUSTMENT_RECORDS;
+pub const PM_LOCAL_ADJUSTMENT_VALUES: usize = LOCAL_ADJUSTMENT_VALUES;
 pub const PM_LOCAL_ADJUSTMENT_HSL_VALUES: usize = 24;
 
 const _: () = assert!(LOCAL_ADJUSTMENT_SEMANTICS == pm_render_contract::LOCAL_ADJUSTMENT_SEMANTICS);

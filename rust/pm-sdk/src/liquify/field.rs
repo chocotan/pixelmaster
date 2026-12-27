@@ -364,7 +364,7 @@ impl LiquifyState {
 }
 
 #[inline]
-fn sample_channel_bilinear(data: &[f32], width: u32, height: u32, u: f32, v: f32) -> f32 {
+pub(super) fn sample_channel_bilinear(data: &[f32], width: u32, height: u32, u: f32, v: f32) -> f32 {
     let (w, h) = (width as usize, height as usize);
     let fx = (u * w as f32 - 0.5).clamp(0.0, (w - 1) as f32);
     let fy = (v * h as f32 - 0.5).clamp(0.0, (h - 1) as f32);

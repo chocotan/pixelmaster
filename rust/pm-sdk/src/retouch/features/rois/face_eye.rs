@@ -1,3 +1,4 @@
+use pm_ai::anatomy::{lm106, lm194};
 use pm_ai::body_parser::LocalToneSemantic;
 
 use crate::retouch::dsp::{bilinear, smoothstep};
@@ -13,7 +14,7 @@ impl Context {
             let mut rois = Vec::new();
             for slot in 0..self.slot_count() {
                 let face_id = self.slot_faces[slot];
-                if self.active_face.is_some_and(|id| id != face_id) {
+                if !self.face_selected(face_id) {
                     continue;
                 }
                 if let Some(rect) = self.project_raw_bound(slot, 1, exp) {
@@ -36,7 +37,7 @@ impl Context {
             let sxb_exp = if self.warp_active { 1.52 } else { 1.42 };
             for slot in 0..self.slot_count() {
                 let face_id = self.slot_faces[slot];
-                if self.active_face.is_some_and(|id| id != face_id) {
+                if !self.face_selected(face_id) {
                     continue;
                 }
                 let [l, t, r, b] = self.raw_bounds[slot][1];
@@ -80,27 +81,59 @@ impl Context {
 
             for slot in 0..self.slot_count() {
                 let face_id = self.slot_faces[slot];
-                if self.active_face.is_some_and(|id| id != face_id) {
+                if !self.face_selected(face_id) {
                     continue;
                 }
                 let mut added = false;
                 if let Some(face) = usize::try_from(face_id)
                     .ok()
                     .and_then(|id| self.analysis.context.faces.get(id))
-                    .filter(|f| f.landmarks.len() == 106)
                 {
-                    let proj = |idx: usize| -> Option<[f64; 2]> {
-                        let [sx, sy] = face.landmarks[idx];
+                    let anchors = if let Some(lm) = face
+                        .landmarks_194
+                        .as_deref()
+                        .filter(|p| p.len() >= lm194::BASE_142)
+                    {
+                        Some((
+                            lm[lm194::LEFT_EYE_OUTER],
+                            lm[lm194::LEFT_EYE_INNER],
+                            lm[lm194::RIGHT_EYE_INNER],
+                            lm[lm194::RIGHT_EYE_OUTER],
+                            lm[lm194::NOSE_BRIDGE_TOP],
+                            lm[lm194::NOSE_SUBNASALE],
+                            lm[lm194::NOSE_TIP],
+                        ))
+                    } else if face.landmarks.len() == lm106::COUNT {
+                        let lm = &face.landmarks;
+                        Some((
+                            lm[lm106::LEFT_EYE_OUTER],
+                            lm[lm106::LEFT_EYE_INNER],
+                            lm[lm106::RIGHT_EYE_INNER],
+                            lm[lm106::RIGHT_EYE_OUTER],
+                            lm[lm106::NOSE_BRIDGE_TOP],
+                            lm[lm106::NOSE_SUBNASALE],
+                            lm[lm106::NOSE_TIP],
+                        ))
+                    } else {
+                        None
+                    };
+                    let proj = |[sx, sy]: [f32; 2]| -> Option<[f64; 2]> {
                         if !sx.is_finite() || !sy.is_finite() {
                             return None;
                         }
                         let uv = self.source_to_output([sx as f64, sy as f64])?;
                         Some([uv[0] * cw, uv[1] * ch])
                     };
-                    if let (Some(p35), Some(p39), Some(p89), Some(p93), Some(p72), Some(p80)) =
-                        (proj(35), proj(39), proj(89), proj(93), proj(72), proj(80))
-                    {
-                        let down_ref = proj(86).unwrap_or(p80);
+                    if let Some((a_lo, a_li, a_ri, a_ro, a_bt, a_sub, a_tip)) = anchors {
+                        if let (Some(p35), Some(p39), Some(p89), Some(p93), Some(p72), Some(p80)) = (
+                            proj(a_lo),
+                            proj(a_li),
+                            proj(a_ri),
+                            proj(a_ro),
+                            proj(a_bt),
+                            proj(a_sub),
+                        ) {
+                            let down_ref = proj(a_tip).unwrap_or(p80);
                         let el_mid = [0.5 * (p35[0] + p39[0]), 0.5 * (p35[1] + p39[1])];
                         let er_mid = [0.5 * (p89[0] + p93[0]), 0.5 * (p89[1] + p93[1])];
                         let ew_l = (p39[0] - p35[0]).hypot(p39[1] - p35[1]);
@@ -200,6 +233,7 @@ impl Context {
                                     }
                                 }
                             }
+                        }
                         }
                     }
                 }
@@ -360,7 +394,7 @@ impl Context {
             let mut rois = Vec::new();
             for slot in 0..self.slot_count() {
                 let face_id = self.slot_faces[slot];
-                if self.active_face.is_some_and(|id| id != face_id) {
+                if !self.face_selected(face_id) {
                     continue;
                 }
                 if let Some(regions) = usize::try_from(face_id)
@@ -417,7 +451,7 @@ impl Context {
 
             for slot in 0..self.slot_count() {
                 let face_id = self.slot_faces[slot];
-                if self.active_face.is_some_and(|id| id != face_id) {
+                if !self.face_selected(face_id) {
                     continue;
                 }
                 let [fl, ft, fr, fb] = self.raw_bounds[slot][1];
@@ -490,9 +524,9 @@ impl Context {
     /// Tight square mouth/lips ROI for `StageId::LipWrinkles`, matching
     /// `ml/scripts/gen_qhq_cw_hd10k.py::build_cw_sample` 1:1:
     /// locates the lips bbox from `LocalToneSemantic::Lips` (channel 8, `> 115`) inside
-    /// `raw_bounds[slot][1]` (falling back to 106-landmark `lm106::MOUTH` `52..72` or
-    /// `regions.mouth`), sizes `side = (2.15 * mw).max(160.0)` (`* 1.08` when `warp_active`),
-    /// clamps via `clamp_square_to_source`, and emits `MaskMode::IncludeLips`.
+    /// `raw_bounds[slot][1]` (falling back to native `lm194::MOUTH` `73..107`, legacy 106-landmark
+    /// `lm106::MOUTH`, or `regions.mouth`), sizes `side = (2.15 * mw).max(160.0)` (`* 1.08` when
+    /// `warp_active`), clamps via `clamp_square_to_source`, and emits `MaskMode::IncludeLips`.
     /// When neither lips mask nor landmarks/regions exist, falls back to the slot's `&self.heads`.
     pub(super) fn mouth_rois(&self) -> &[Roi] {
         self.lip_heads.get_or_init(|| {
@@ -507,23 +541,27 @@ impl Context {
 
             for slot in 0..self.slot_count() {
                 let face_id = self.slot_faces[slot];
-                if self.active_face.is_some_and(|id| id != face_id) {
+                if !self.face_selected(face_id) {
                     continue;
                 }
                 if let Some(face) = usize::try_from(face_id).ok().and_then(|id| a.context.faces.get(id)) {
-                    if face.landmarks.len() == pm_ai::anatomy::lm106::COUNT
-                        && mouth_lips_hull_coverage(
-                            self,
-                            pw,
-                            ph,
-                            sw,
-                            sh,
-                            slot,
-                            &face.landmarks[pm_ai::anatomy::lm106::MOUTH],
-                        )
-                        .is_some_and(|cov| cov < MOUTH_OCCLUSION_MIN_LIPS_COVERAGE)
+                    let mouth_pts: Option<&[[f32; 2]]> = if let Some(lm) = face
+                        .landmarks_194
+                        .as_deref()
+                        .filter(|p| p.len() >= lm194::BASE_142)
                     {
-                        continue;
+                        Some(&lm[lm194::MOUTH])
+                    } else if face.landmarks.len() == lm106::COUNT {
+                        Some(&face.landmarks[lm106::MOUTH])
+                    } else {
+                        None
+                    };
+                    if let Some(pts) = mouth_pts {
+                        if mouth_lips_hull_coverage(self, pw, ph, sw, sh, slot, pts)
+                            .is_some_and(|cov| cov < MOUTH_OCCLUSION_MIN_LIPS_COVERAGE)
+                        {
+                            continue;
+                        }
                     }
                 }
 
@@ -560,14 +598,24 @@ impl Context {
                     }
                 }
 
-                // Tier 2 / Tier 3: 106-landmark mouth indices (`52..72`), then `regions.mouth`.
+                // Tier 2 / Tier 3: native `lm194::MOUTH` (`73..107`), synthetic `lm106::MOUTH` fallback, then `regions.mouth`.
                 if mouth_center_w.is_none() {
                     if let Some(face) = usize::try_from(face_id)
                         .ok()
                         .and_then(|id| a.context.faces.get(id))
                     {
-                        if face.landmarks.len() == pm_ai::anatomy::lm106::COUNT {
-                            let pts = &face.landmarks[pm_ai::anatomy::lm106::MOUTH];
+                        let mouth_pts: Option<&[[f32; 2]]> = if let Some(lm) = face
+                            .landmarks_194
+                            .as_deref()
+                            .filter(|p| p.len() >= lm194::BASE_142)
+                        {
+                            Some(&lm[lm194::MOUTH])
+                        } else if face.landmarks.len() == lm106::COUNT {
+                            Some(&face.landmarks[lm106::MOUTH])
+                        } else {
+                            None
+                        };
+                        if let Some(pts) = mouth_pts {
                             if pts.iter().all(|p| p[0].is_finite() && p[1].is_finite()) {
                                 let (mut x0, mut y0) = (f64::INFINITY, f64::INFINITY);
                                 let (mut x1, mut y1) = (f64::NEG_INFINITY, f64::NEG_INFINITY);
@@ -640,7 +688,7 @@ impl Context {
             }
             for slot in 0..self.slot_count() {
                 let face_id = self.slot_faces[slot];
-                if self.active_face.is_some_and(|id| id != face_id) {
+                if !self.face_selected(face_id) {
                     continue;
                 }
                 let face_src = self.face_source_bounds(slot, face_id);
@@ -726,7 +774,7 @@ impl Context {
 
             for slot in 0..self.slot_count() {
                 let face_id = self.slot_faces[slot];
-                if self.active_face.is_some_and(|id| id != face_id) {
+                if !self.face_selected(face_id) {
                     continue;
                 }
                 let face_src = self.face_source_bounds(slot, face_id);
@@ -828,7 +876,7 @@ fn cross_2d(o: [f64; 2], a: [f64; 2], b: [f64; 2]) -> f64 {
     (a[0] - o[0]) * (b[1] - o[1]) - (a[1] - o[1]) * (b[0] - o[0])
 }
 
-fn convex_hull_2d(pts: &[[f32; 2]]) -> Option<Vec<[f64; 2]>> {
+pub(in crate::retouch::features) fn convex_hull_2d(pts: &[[f32; 2]]) -> Option<Vec<[f64; 2]>> {
     if pts.len() < 3 || !pts.iter().all(|p| p[0].is_finite() && p[1].is_finite()) {
         return None;
     }
@@ -859,7 +907,7 @@ fn convex_hull_2d(pts: &[[f32; 2]]) -> Option<Vec<[f64; 2]>> {
 }
 
 #[inline]
-fn point_in_convex_polygon(pt: [f64; 2], hull: &[[f64; 2]]) -> bool {
+pub(in crate::retouch::features) fn point_in_convex_polygon(pt: [f64; 2], hull: &[[f64; 2]]) -> bool {
     let n = hull.len();
     for i in 0..n {
         let a = hull[i];
@@ -872,7 +920,7 @@ fn point_in_convex_polygon(pt: [f64; 2], hull: &[[f64; 2]]) -> bool {
 }
 
 /// Lightweight mouth occlusion gate: computes mean `Lips` semantic coverage inside the
-/// `lm106::MOUTH` convex hull in source coordinates. Returns `None` if geometry is degenerate.
+/// mouth landmark convex hull in source coordinates. Returns `None` if geometry is degenerate.
 fn mouth_lips_hull_coverage(
     context: &Context,
     pw: usize,

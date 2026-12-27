@@ -361,6 +361,8 @@ fn execute_with(
 fn finish_records(session: &mut Session, primary: Option<String>, fallbacks: u32) {
     if let Some(provider) = primary {
         session.diagnostics.timings.provider = Some(provider);
+    } else if fallbacks > 0 {
+        session.diagnostics.timings.provider = Some("Cpu".into());
     } else if session.diagnostics.timings.provider.is_none() {
         if session.config.backend == crate::config::Backend::Cpu {
             session.diagnostics.timings.provider = Some("Cpu".into());
@@ -418,6 +420,7 @@ fn trace_stage_data_stats(data: &StageData, cache: &Cache, stage_idx: usize) -> 
             (batch.deltas.len(), active, max_u8)
         }
         StageData::QygV21(d) => d.trace_stats(),
+        StageData::EyelidV2(d) => d.trace_stats(),
         StageData::SkinDbFlat(d) | StageData::SkinDbStereo(d) => d.trace_stats(),
         StageData::SxbV2Fold(d) | StageData::SxbV2Shadow(d) => d.trace_stats(),
         StageData::JwV6(d) => d.trace_stats(),
@@ -458,10 +461,12 @@ fn trace_stage_data_stats(data: &StageData, cache: &Cache, stage_idx: usize) -> 
             (1, active, max_u8)
         }
         StageData::Full(Pixels::Disk { .. }) => (1, 0, 0),
-        StageData::Textured(_)
-        | StageData::Hyq(_)
+        StageData::Glasses(d) => d.trace_stats(),
+        StageData::Textured(d) => d.trace_stats(),
+        StageData::Hyq(_)
         | StageData::Qyd(_)
         | StageData::HairSmooth(_)
+        | StageData::Teeth(_)
         | StageData::Jawline(_) => (1, 0, 0),
     }
 }

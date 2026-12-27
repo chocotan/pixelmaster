@@ -36,7 +36,7 @@ pub(crate) fn execute_single_input_session(
     let value = ort::value::Value::from_array(input.to_owned())
         .map_err(|error| anyhow::anyhow!("prepared input value: {error:?}"))?;
     if let Some(copy) = copy { copy.finish(true); }
-    let shrink_ro = crate::session::cuda_shrink_run_options()?;
+    let shrink_ro = crate::session::cuda_shrink_run_options_for_session(session)?;
     let run_inputs = ort::inputs![value];
     let outputs = if raw {
         measure(RawPhase::OrtRun, || match shrink_ro.as_ref() {
@@ -81,7 +81,7 @@ pub(crate) fn execute_lama_session(
         .map_err(|error| anyhow::anyhow!("prepared LaMa image value: {error:?}"))?;
     let mask_value = ort::value::Value::from_array(mask.to_owned())
         .map_err(|error| anyhow::anyhow!("prepared LaMa mask value: {error:?}"))?;
-    let shrink_ro = crate::session::cuda_shrink_run_options()?;
+    let shrink_ro = crate::session::cuda_shrink_run_options_for_session(session)?;
     let run_inputs = ort::inputs!["image" => image_value, "mask" => mask_value];
     let outputs = match shrink_ro.as_ref() {
         Some(ro) => session.run_with_options(run_inputs, ro),

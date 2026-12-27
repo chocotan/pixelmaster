@@ -154,16 +154,23 @@ impl Session {
         } else {
             self.retouch.vram_strategy.max_resident_retouch_sessions()
         };
-        let max_warmup = limit.min(if cpu { 1 } else { tier.startup_top_k });
+        let max_warmup = if cpu {
+            limit.min(1)
+        } else {
+            let free_slots = tier.global_session_cap.saturating_sub(gpu_coord.snapshot().reserved_sessions);
+            limit.min(tier.startup_top_k).min(free_slots)
+        };
         let jobs: Vec<_> = self.retouch.model_lru.iter().rev().filter_map(|&i| {
             let spec = STAGE_SPECS[i];
             if matches!(
                 spec.id,
                 StageId::HairSmooth
                     | StageId::JawlineEnhance
+                    | StageId::ClothesWrinkle
                     | StageId::FaceNeutralGrayFlat
                     | StageId::FaceNeutralGrayStereo
             ) || (spec.id == StageId::FaceDeoil && pm_ai::qyg_v21::is_installed(&directory))
+                || (spec.id == StageId::EyelidEnhance && pm_ai::eyelid_v2::is_installed(&directory))
             {
                 return None;
             }

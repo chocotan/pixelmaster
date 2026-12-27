@@ -44,15 +44,11 @@ fn actual_retouch_models_share_preview_region_export_and_match_untiled_ort() -> 
     let specs = [
         (
             RetouchPreset::FaceTexturedSmooth,
-            "textured-v4-strength100-10k-5090.onnx",
+            "face_textured_smooth.onnx",
         ),
         (
-            RetouchPreset::FaceNeutralGray,
-            "neutral_gray-v4-strength100-10k-5090.onnx",
-        ),
-        (
-            RetouchPreset::FaceBlemishLegacy,
-            "blemish-v6-strength100-effectcrop128-3080.onnx",
+            RetouchPreset::FaceSkinUnify,
+            "face_skin_unify.onnx",
         ),
     ];
     let mut measurements = Vec::new();
@@ -60,8 +56,7 @@ fn actual_retouch_models_share_preview_region_export_and_match_untiled_ort() -> 
         let mut enabled = recipe.clone();
         match index {
             0 => enabled.params.retouch_textured_smooth = 100.0,
-            1 => enabled.params.retouch_neutral_gray = 100.0,
-            _ => enabled.params.retouch_blemish = 100.0,
+            _ => enabled.params.retouch_face_skin_unify = 100.0,
         }
         let start = Instant::now();
         let endpoint = session.render_preview(&enabled, full)?;
@@ -109,14 +104,14 @@ fn actual_retouch_models_share_preview_region_export_and_match_untiled_ort() -> 
                 path: output.clone(),
                 format: "png".into(),
                 quality: 95,
+                ..Default::default()
             },
         )?;
         assert_eq!(image::open(&output)?.to_rgba8().as_raw(), &endpoint.rgba);
         let mut half = enabled.clone();
         match index {
             0 => half.params.retouch_textured_smooth = 50.0,
-            1 => half.params.retouch_neutral_gray = 50.0,
-            _ => half.params.retouch_blemish = 50.0,
+            _ => half.params.retouch_face_skin_unify = 50.0,
         }
         let start = Instant::now();
         let middle = session.render_preview(&half, full)?;
@@ -167,8 +162,7 @@ fn actual_retouch_models_share_preview_region_export_and_match_untiled_ort() -> 
     }
     let mut combined = recipe.clone();
     combined.params.retouch_textured_smooth = 30.0;
-    combined.params.retouch_neutral_gray = 40.0;
-    combined.params.retouch_blemish = 50.0;
+    combined.params.retouch_face_skin_unify = 40.0;
     let combined = Recipe::from_file({
         let path = root.join("combined-recipe.json");
         std::fs::write(&path, serde_json::to_vec_pretty(&combined)?)?;
@@ -177,9 +171,8 @@ fn actual_retouch_models_share_preview_region_export_and_match_untiled_ort() -> 
     let combined_frame = session.render_preview(&combined, full)?;
     let mut cascade_source = source.clone();
     for (preset, filename, degree) in [
-        (RetouchPreset::FaceBlemishLegacy, "blemish-v6-strength100-effectcrop128-3080.onnx", combined.params.retouch_blemish),
-        (RetouchPreset::FaceTexturedSmooth, "textured-v4-strength100-10k-5090.onnx", combined.params.retouch_textured_smooth),
-        (RetouchPreset::FaceNeutralGray, "neutral_gray-v4-strength100-10k-5090.onnx", combined.params.retouch_neutral_gray),
+        (RetouchPreset::FaceSkinUnify, "face_skin_unify.onnx", combined.params.retouch_face_skin_unify),
+        (RetouchPreset::FaceTexturedSmooth, "face_textured_smooth.onnx", combined.params.retouch_textured_smooth),
     ] {
         let mut model = RetouchEndpointModel::new_research(preset, RetouchPaths::from_model(exports.join(filename)))?;
         cascade_source = model.process(&cascade_source, degree)?;
@@ -196,6 +189,7 @@ fn actual_retouch_models_share_preview_region_export_and_match_untiled_ort() -> 
             path: root.join("combined.png"),
             format: "png".into(),
             quality: 95,
+            ..Default::default()
         },
     )?;
     assert_eq!(

@@ -21,7 +21,7 @@ pub(super) struct ColorStore {
     pub(super) revision: u64,
     pub(super) data_key: Option<u64>,
     explicit_curves: bool,
-    active_curves: u128,
+    active_curves: [u64; 3],
 }
 impl ColorStore {
     pub(super) fn accepts_private_lut(&self, lut: &[[f32; 4]]) -> bool {
@@ -66,14 +66,14 @@ impl SidecarStore {
         let host: Arc<[u8]> = Arc::from(bytemuck::cast_slice(lut));
         let buffer = buffers::upload(ctx, pool, self.gpu_bytes(), &host, "record-major local curve LUT")?;
         // Activity is a property of the entire canonical curve, not of the current pixel.
-        const _: () = assert!(LOCAL_COLOR_RECORDS <= u128::BITS as usize);
-        let mut active_curves = 0u128;
+        const _: () = assert!(LOCAL_COLOR_RECORDS <= 3 * (u64::BITS as usize));
+        let mut active_curves = [0u64; 3];
         for (slot, curve) in lut.chunks_exact(LOCAL_COLOR_SAMPLES).enumerate() {
             if curve.iter().enumerate().any(|(i, row)| {
                 let identity = i as f32 / 255.;
                 row.iter().any(|v| (*v - identity).abs() > 4. * f32::EPSILON)
             }) {
-                active_curves |= 1u128 << slot;
+                active_curves[slot / 64] |= 1u64 << (slot % 64);
             }
         }
         self.color.host = Some(host);
@@ -93,7 +93,7 @@ impl SidecarStore {
         // Dense addresses are [mask, semantic, canonical slot, S7 active].
         for address in bytes[LOCAL_HSL_FLOATS * 4..].chunks_exact_mut(16).take(records.len()) {
             let slot = bytemuck::pod_read_unaligned::<u32>(&address[8..12]) as usize;
-            let active = self.color.active_curves & (1u128 << slot) != 0
+            let active = (self.color.active_curves[slot / 64] & (1u64 << (slot % 64))) != 0
                 || sidecars.hsl[slot].iter().any(|v| v.abs() > f32::EPSILON);
             address[12..].copy_from_slice(&u32::from(active).to_ne_bytes());
         }
@@ -151,6 +151,62 @@ impl SidecarStore {
             ai_metadata,
             custom_metadata,
             record_count: records.len() as u32,
+            version,
+        }))
+    }
+
+    /// Expose the semantic AI mask bank to S7 (with `record_count == 0`) when Color Match
+    /// skin-tone protection is active without any local curve/HSL records.
+    pub fn ai_skin_mask_bindings(
+        &mut self,
+        ctx: &GpuContext,
+        pool: &mut TexturePool,
+        source: (u64, u64),
+    ) -> Result<Option<LocalColorBindings>> {
+        if !self.ai.metadata.is_semantic() {
+            return Ok(None);
+        }
+        self.ensure_resident(ctx, pool, source)?;
+        if self.color.curves.is_none() {
+            let host = self
+                .color
+                .host
+                .clone()
+                .unwrap_or_else(|| Arc::from(bytemuck::cast_slice(&identity_curves())));
+            let curves =
+                buffers::upload(ctx, pool, self.gpu_bytes(), &host, "source local curves residency")?;
+            self.color.curves = Some(curves);
+            self.color.host = Some(host);
+        }
+        if self.color.data.is_none() {
+            let empty_sidecars = LocalColorSidecars::default();
+            let bytes = self.packed_local_color(&[], &empty_sidecars)?;
+            let key = fingerprint(&bytes);
+            let buffer = buffers::upload(ctx, pool, self.gpu_bytes(), &bytes, "skin mask binding data")?;
+            self.color.data = Some(buffer);
+            self.color.data_key = Some(key);
+            pool.reserve_sidecars(self.gpu_bytes())?;
+        }
+        let (ai, custom) = self.masks();
+        let fallback = custom.unwrap_or(ai);
+        let ai_metadata = [
+            ai.metadata.width,
+            ai.metadata.height,
+            ai.metadata.channels,
+            u32::from(ai.metadata.is_semantic()),
+        ];
+        let custom_metadata = custom
+            .map(|m| [m.metadata.width, m.metadata.height, m.metadata.channels, 1])
+            .unwrap_or([1, 1, 1, 0]);
+        let version = fingerprint(&(source, self.revision(), "s7-skin-protect"));
+        Ok(Some(LocalColorBindings {
+            curves: self.color.curves.as_ref().unwrap().clone(),
+            data: self.color.data.as_ref().unwrap().clone(),
+            ai: ai.buffer.clone(),
+            custom: fallback.buffer.clone(),
+            ai_metadata,
+            custom_metadata,
+            record_count: 0,
             version,
         }))
     }

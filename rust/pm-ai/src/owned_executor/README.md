@@ -9,7 +9,7 @@ legacy Halide prepared-executor behavior remains available.
 ```rust
 use pm_ai::owned_executor::{OwnedModelExecutor, OwnedPreparedAiInput, OwnedTensorBundle};
 
-// Implemented for Scrfd, Landmark106, PoseEstimator, FaceParser,
+// Implemented for Scrfd, PoseEstimator, FaceParser,
 // BodyParser, LamaInpaint and RawNindDenoise.
 let executor: &mut dyn OwnedModelExecutor = &mut already_constructed_model;
 let output: OwnedTensorBundle = bridge.execute(&ticket, executor, prepared)?;
@@ -153,7 +153,6 @@ The feature compile check enables **only the NAPI feature** to exercise forwardi
 | Adapter | Toy ORT / legacy-owned parity | Actual local weight validation |
 |---|---|---|
 | SCRFD | bit-exact multi-slot f32 output, metadata, NaN/Inf preservation | manifest-verified local 3.2 MiB weights, fixed-input transport parity |
-| Landmark106 | bit-exact, checked NCHW | manifest-verified local 4.8 MiB weights, fixed-input transport parity |
 | PoseEstimator | bit-exact | manifest-verified local 13 MiB weights, fixed-input transport parity |
 | FaceParser | bit-exact | 106 MiB weights not loaded in this scoped run |
 | BodyParser | bit-exact native 512 input | 217 MiB model not loaded; direct Sapiens input is 1024 high x 768 wide |

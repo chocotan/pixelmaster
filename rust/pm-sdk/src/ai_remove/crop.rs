@@ -28,6 +28,10 @@ pub(super) fn resize_mask_nearest(mask: &GrayImage, width: u32, height: u32) -> 
     }
 }
 
+pub(super) fn resize_mask_bilinear(mask: &GrayImage, width: u32, height: u32) -> GrayImage {
+    pm_ai::guided_filter::resize_mask_bilinear(mask, width, height)
+}
+
 /// Paint a smooth circular-capped polyline onto a binary `GrayImage`.
 pub(super) fn paint_polyline_mask(
     mask: &mut GrayImage,

@@ -167,11 +167,14 @@ fn recover_headless_renderer_after_device_loss(
 
     // Rehydrate verified host materials only (never borrow old-generation GPU state).
     let saved_dcp = guard.sync.active_dcp_key.clone();
+    let saved_dcp_wb = guard.sync.active_dcp_wb;
     guard.sync.active_dcp_key = None;
+    guard.sync.active_dcp_wb = None;
     guard.sync.active_dcp_stamp = None;
     guard.sync.denoise_ready = None;
     guard.sync.base_preview_cache = None;
     guard.sync.last_active_face = -2.0;
+    guard.sync.last_makeup_protect = false;
     guard.sync.last_geometry_sig.clear();
     guard.sync.body_support_sig.clear();
     guard.sync.gpu_warp_deferred = false;
@@ -179,17 +182,32 @@ fn recover_headless_renderer_after_device_loss(
     guard.sync.last_optical_request = None;
     guard.sync.active_optical_lut = None;
     guard.sync.last_curves_sig.clear();
+    guard.sync.last_local_pro_grading_sig = None;
+    guard.sync.last_global_lut_path = None;
     guard.sync.last_global_curves = None;
     guard.sync.last_local_curves.clear();
 
     if let Some((dcp_path, dcp_amt)) = saved_dcp {
-        let _ = apply_dcp_to_session(guard, Some(&dcp_path), dcp_amt as f32)?;
+        let (k_ov, t_ov) = saved_dcp_wb
+            .map(|(k, t)| (Some(k as f32), Some(t as f32)))
+            .unwrap_or((None, None));
+        let _ = apply_dcp_to_session_with_wb(guard, Some(&dcp_path), dcp_amt as f32, k_ov, t_ov)?;
+        if let Some(engine) = guard.engine.as_ref() {
+            engine.set_creative_look_source(
+                guard.doc.path.as_deref(),
+                guard.doc.raw_color_meta.as_ref(),
+            )?;
+        }
     } else if let Some(decoded) = guard.doc.decoded.clone() {
         let engine = guard
             .engine
             .as_ref()
             .ok_or_else(|| anyhow!("renderer missing after recovery"))?;
         engine.load_source(&decoded)?;
+        engine.set_creative_look_source(
+            guard.doc.path.as_deref(),
+            guard.doc.raw_color_meta.as_ref(),
+        )?;
         #[cfg(feature = "wgpu-backend")]
         guard.sync.raw_owned.source_loaded(decoded);
         if let Some(analysis) = guard.doc.analysis.clone() {
@@ -325,7 +343,14 @@ pub(crate) fn record_backend_timings(session:&mut Session,elapsed:f64,readback:O
 }
 
 pub(crate) fn geometry_sig(params: &AdjustParams) -> Vec<f32> {
-    let mut sig = vec![params.active_face];
+    let mut sig = vec![
+        params.active_face,
+        params.role_beauty_enabled,
+        f32::from(params.active_role_filter),
+    ];
+    for &ov in &params.face_role_overrides {
+        sig.push(f32::from(ov));
+    }
     sig.extend(crate::masks::liquify_params_from_adjust(params).as_sig_vec());
     sig
 }
@@ -393,6 +418,42 @@ pub(crate) fn apply_curves_if_changed(
     Ok(())
 }
 
+pub(crate) fn apply_local_pro_grading_if_changed(
+    state: &mut Session,
+    bank: &pm_engine::local_pro_grading::LocalProGradingBank,
+) -> anyhow::Result<()> {
+    let sig = crate::structured_hash::structured_hash(bank)?;
+    if state.sync.last_local_pro_grading_sig == Some(sig) {
+        return Ok(());
+    }
+    state.sync.base_preview_cache = None;
+    let engine = state
+        .engine
+        .as_ref()
+        .ok_or_else(|| anyhow!("renderer missing"))?;
+    engine.set_local_pro_grading(bank)?;
+    state.sync.last_local_pro_grading_sig = Some(sig);
+    Ok(())
+}
+
+pub(crate) fn apply_global_lut_path_if_changed(
+    state: &mut Session,
+    path: Option<&Path>,
+) -> anyhow::Result<()> {
+    let target = path.map(Path::to_path_buf);
+    if state.sync.last_global_lut_path.as_ref() == Some(&target) {
+        return Ok(());
+    }
+    state.sync.base_preview_cache = None;
+    let engine = state
+        .engine
+        .as_ref()
+        .ok_or_else(|| anyhow!("renderer missing"))?;
+    engine.set_global_lut_path(target.as_deref())?;
+    state.sync.last_global_lut_path = Some(target);
+    Ok(())
+}
+
 fn restore_skin_texture(guard: &Session) -> anyhow::Result<()> {
     if let Some(published) = &guard.sync.skin_texture {
         guard.engine.as_ref().context("renderer unavailable")?
@@ -407,9 +468,12 @@ pub(crate) fn upload_selected_portrait(
     engine: &dyn RenderBackend,
     analysis: &PhotoAnalysis,
     active_face: f32,
+    decoded: Option<&pm_engine::DecodedImage>,
+    makeup_protect: bool,
 ) -> anyhow::Result<bool> {
     let eyes = masks::build_eyelight_bank(analysis);
-    let mask = masks::build_portrait_mask_rgba(analysis, active_face);
+    let mask =
+        masks::build_portrait_mask_rgba_protected(analysis, active_face, decoded, makeup_protect);
     if let Some((w, h, rgba)) = &mask {
         engine.set_selected_face_mask_rgba(*w, *h, rgba, active_face)?;
     } else if eyes.is_some() {
@@ -425,7 +489,7 @@ pub(crate) fn upload_analysis_to_engine(
     active_face: f32,
     decoded: Option<&pm_engine::DecodedImage>,
 ) -> anyhow::Result<()> {
-    let atlas = masks::build_hlf_atlas(analysis, active_face);
+    let atlas = masks::build_hlf_atlas(analysis, active_face, decoded, false);
     upload_analysis_with_atlas(engine, analysis, active_face, decoded, atlas.as_ref())
 }
 
@@ -446,7 +510,7 @@ fn upload_analysis_with_atlas(
             engine.set_local_mask_bank(w, h, layout as u16, bank)?;
         }
     }
-    upload_selected_portrait(engine, analysis, active_face)?;
+    upload_selected_portrait(engine, analysis, active_face, decoded, false)?;
     if let Some(atlas) = atlas {
         engine.set_hlf_data(atlas.width, atlas.height, &atlas.rgba, &atlas.regions, true)?;
     }
@@ -467,6 +531,8 @@ fn upload_analysis_with_atlas(
 }
 
 pub(crate) fn analysis_summary(analysis: &PhotoAnalysis, from_cache: bool) -> AnalysisSummary {
+    let face_roles = pm_ai::person_role::roles_for_analysis(analysis);
+    pm_ai::person_role::record_active_photo_roles(face_roles.clone());
     AnalysisSummary {
         source_width: analysis.source_width,
         source_height: analysis.source_height,
@@ -479,6 +545,7 @@ pub(crate) fn analysis_summary(analysis: &PhotoAnalysis, from_cache: bool) -> An
         has_retouch_patches: !analysis.retouch_patches.is_empty(),
         warnings: Vec::new(),
         slot_faces: analysis.slot_faces().to_vec(),
+        face_roles,
     }
 }
 
@@ -504,6 +571,16 @@ pub(crate) fn install_analysis_with_payload_key(
     guard.cancel.check()?;
     pm_ai::warp::register_analysis_warp_identity(&analysis);
     crate::overlays::register_analysis_handle(&analysis);
+    if let (Some(models_dir), Some(decoded)) = (
+        guard.config.models_dir.as_deref(),
+        guard.doc.decoded.as_deref(),
+    ) {
+        if let Some(ort_lib) = guard.config.ort_library.as_deref() {
+            let _ = pm_ai::session::configure_ort_library(ort_lib);
+        }
+        let roles = pm_ai::person_role::ensure_analysis_roles(models_dir, decoded, &analysis);
+        pm_ai::person_role::record_active_photo_roles(roles);
+    }
     let gingiva = guard.new_gingiva_install(analysis.context.faces.len())?;
     if guard.doc.analysis.is_some() && guard.doc.analysis_payload_key.as_ref()==Some(&analysis_payload_key) {
         publish()?;
@@ -521,7 +598,12 @@ pub(crate) fn install_analysis_with_payload_key(
     if let Some(engine) = guard.engine.as_ref() {
         // GPU sidecars belong to the new source. Only the immutable all-person atlas is reusable.
         let atlas = guard.sync.preview_hlf.get(&analysis).cloned().or_else(|| {
-            let atlas = Arc::new(masks::build_hlf_atlas(&analysis, -1.0)?);
+            let atlas = Arc::new(masks::build_hlf_atlas(
+                &analysis,
+                -1.0,
+                guard.doc.decoded.as_deref(),
+                false,
+            )?);
             let bytes = atlas.rgba.capacity() + atlas.regions.capacity() * std::mem::size_of::<pm_render_contract::semantics::FaceHlfRegion>();
             if guard.config.pipeline_cache_slot == Some(PipelineCacheSlotKind::Ui)
                 && bytes as u64 <= guard.cache_hub.ram_budgets().semantic_lru_bytes / 16
@@ -545,6 +627,7 @@ pub(crate) fn install_analysis_with_payload_key(
             return Err(error);
         }
         guard.sync.last_active_face = -1.0;
+        guard.sync.last_makeup_protect = false;
     } else {
         publish()?;
     }
@@ -563,6 +646,10 @@ pub(crate) fn install_analysis_with_payload_key(
     guard.sync.skin_texture = None;
     guard.doc.gingiva = gingiva;
     guard.doc.hair.reinstalled();
+    guard.doc.local_ai
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .invalidate_analysis_derived();
     guard.doc.analysis = Some(analysis);
     guard.doc.analysis_payload_key = Some(analysis_payload_key);
     guard.sync.base_preview_cache = None;
@@ -587,30 +674,69 @@ fn schedule_installed_analysis_prepare(guard: &mut Session) {
     }
 }
 
+#[allow(dead_code)]
 pub(crate) fn apply_dcp_to_session(
     guard: &mut Session,
     dcp_path: Option<&str>,
     amount: f32,
 ) -> anyhow::Result<bool> {
+    apply_dcp_to_session_with_wb(guard, dcp_path, amount, None, None)
+}
+
+pub(crate) fn apply_dcp_to_session_with_wb(
+    guard: &mut Session,
+    dcp_path: Option<&str>,
+    amount: f32,
+    kelvin_override: Option<f32>,
+    tint_override: Option<f32>,
+) -> anyhow::Result<bool> {
     let amt_i = amount.round().clamp(0.0, 200.0) as i32;
     let cleaned = dcp_path.map(str::trim).filter(|s| !s.is_empty());
     let target_key = cleaned.map(|p| (p.to_string(), amt_i));
+    let requested_wb = kelvin_override
+        .filter(|k| k.is_finite() && *k > 0.0)
+        .map(|k| {
+            (
+                k.round().clamp(1500.0, 25000.0) as i32,
+                tint_override
+                    .filter(|t| t.is_finite())
+                    .unwrap_or(0.0)
+                    .round()
+                    .clamp(-150.0, 150.0) as i32,
+            )
+        });
     let target_stamp = cleaned.map(|p| source_stamp(Path::new(p))).transpose()?;
     let digest = cleaned.map(|p| guard.cache_hub.dcp_sha256(Path::new(p))).transpose()?;
     let same_profile = guard.doc.dcp_content_sha256 == digest && guard.sync.active_dcp_stamp == target_stamp;
-    if guard.sync.active_dcp_key == target_key && same_profile {
+    let cached_multi = cleaned
+        .and_then(|p| guard.sync.dcp_cache.get(p))
+        .map(|prof| prof.is_multi_illuminant());
+    let effective_wb = match (cleaned, cached_multi) {
+        (None, _) | (_, Some(false)) => None,
+        _ => requested_wb,
+    };
+    if guard.sync.active_dcp_key == target_key
+        && same_profile
+        && guard.sync.active_dcp_wb == effective_wb
+    {
         return Ok(false);
     }
     let Some(base) = guard.doc.decoded.clone() else {
         guard.sync.active_dcp_key = target_key;
+        guard.sync.active_dcp_wb = effective_wb;
         guard.sync.active_dcp_stamp = target_stamp;
         return Ok(false);
     };
 
+    let mut applied_wb = effective_wb;
     let profiled = match target_key.as_ref() {
-        None => None,
+        None => {
+            applied_wb = None;
+            None
+        }
         Some((path, amt)) => {
             if *amt == 0 {
+                applied_wb = None;
                 None
             } else {
                 let cached = (same_profile
@@ -625,21 +751,39 @@ pub(crate) fn apply_dcp_to_session(
                     Some(profile) => profile,
                     None => Arc::new(dcp::load_dcp(Path::new(path))?),
                 };
+                if !loaded.is_multi_illuminant() {
+                    applied_wb = None;
+                }
+                let eff_kelvin = applied_wb.map(|(k, _)| k as f32);
+                let eff_tint = applied_wb.map(|(_, t)| t as f32);
                 let base_ptr = Arc::as_ptr(&base) as usize;
                 let image = if base.is_linear() && *amt <= 100 {
-                    let cached_100 = guard.sync.dcp_100_cache.as_ref().and_then(|(p, d, ptr, img)| {
-                        (p == path && *d == digest && *ptr == base_ptr).then(|| img.clone())
-                    });
+                    let cached_100 =
+                        guard
+                            .sync
+                            .dcp_100_cache
+                            .as_ref()
+                            .and_then(|(p, d, ptr, wb, img)| {
+                                (p == path && *d == digest && *ptr == base_ptr && *wb == applied_wb)
+                                    .then(|| img.clone())
+                            });
                     let dcp_100 = match cached_100 {
                         Some(img) => img,
                         None => {
-                            let full = Arc::new(loaded.apply_to_decoded(
+                            let full = Arc::new(loaded.apply_to_decoded_with_wb(
                                 &base,
                                 guard.doc.raw_color_meta.as_ref(),
                                 100.0,
+                                eff_kelvin,
+                                eff_tint,
                             ));
-                            guard.sync.dcp_100_cache =
-                                Some((path.clone(), digest, base_ptr, full.clone()));
+                            guard.sync.dcp_100_cache = Some((
+                                path.clone(),
+                                digest,
+                                base_ptr,
+                                applied_wb,
+                                full.clone(),
+                            ));
                             full
                         }
                     };
@@ -649,10 +793,12 @@ pub(crate) fn apply_dcp_to_session(
                         Arc::new(blend_linear_f16_decoded(&base, &dcp_100, *amt as f32 / 100.0))
                     }
                 } else {
-                    Arc::new(loaded.apply_to_decoded(
+                    Arc::new(loaded.apply_to_decoded_with_wb(
                         &base,
                         guard.doc.raw_color_meta.as_ref(),
                         *amt as f32,
+                        eff_kelvin,
+                        eff_tint,
                     ))
                 };
                 if Some(guard.cache_hub.dcp_sha256(Path::new(path))?) != digest {
@@ -686,10 +832,12 @@ pub(crate) fn apply_dcp_to_session(
     guard.doc.dcp_content_sha256 = digest;
     guard.invalidate_global_histogram();
     guard.sync.active_dcp_key = target_key;
+    guard.sync.active_dcp_wb = applied_wb;
     guard.sync.active_dcp_stamp = target_stamp;
     guard.sync.denoise_ready = None;
     guard.sync.base_preview_cache = None;
     guard.sync.last_active_face = -2.0;
+    guard.sync.last_makeup_protect = false;
     guard.sync.last_geometry_sig.clear();
     guard.sync.body_support_sig.clear();
     guard.sync.gpu_warp_deferred = false;
@@ -697,6 +845,8 @@ pub(crate) fn apply_dcp_to_session(
     guard.sync.last_optical_request = None;
     guard.sync.active_optical_lut = None;
     guard.sync.last_curves_sig.clear();
+    guard.sync.last_local_pro_grading_sig = None;
+    guard.sync.last_global_lut_path = None;
     if let Some(analysis) = guard.doc.analysis.clone() {
         if let Some(engine) = guard.engine.as_ref() {
             upload_analysis_to_engine(engine.as_ref(), &analysis, -1.0, guard.doc.decoded.as_deref())?;

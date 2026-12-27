@@ -33,13 +33,12 @@ pub fn prepare_raw_dcp_with_kelvin(bytes:&[u8],original:&DecodedImage,raw_meta:O
     prepare_profile(&profile,key,raw_meta,original.is_linear())
 }
 fn prepare_profile(profile:&DcpProfile,key:DcpKey,raw_meta:Option<&RawColorMeta>,linear:bool)->Result<Arc<PreparedDcp>> {
-    let g=profile.illuminant_weight(f32::from_bits(key.wb_kelvin_bits)as f64);
-    let input=profile.srgb_to_prophoto_matrix(if linear{raw_meta}else{None},g);
+    let kelvin=f32::from_bits(key.wb_kelvin_bits) as f64;
+    let tint=f32::from_bits(key.wb_tint_bits) as f64;
+    let weights=profile.illuminant_weights(kelvin,tint);
+    let input=profile.srgb_to_prophoto_matrix_weighted(if linear{raw_meta}else{None},weights);
     let output=to_f32_mat(mat3_mul(XYZ_D65_TO_SRGB,mat3_mul(BRADFORD_D50_TO_D65,PROPHOTO_TO_XYZ_D50)));
-    let hue=match (&profile.hue_sat_map[0],&profile.hue_sat_map[1]) {
-        (Some(a),Some(b))=>HsvTable::blend(a,b,g).or_else(||Some(a.clone())),
-        (Some(a),None)=>Some(a.clone()),(None,Some(b))=>Some(b.clone()),(None,None)=>None,
-    };
+    let hue=profile.resolved_hue_sat_map(weights);
     let table=|t:HsvTable|->Result<DcpTable> {Ok(DcpTable{dimensions:[u32::try_from(t.hue_divisions)?,
         u32::try_from(t.sat_divisions)?,u32::try_from(t.val_divisions)?],srgb_value:t.srgb_value,data:t.data})};
     let curve=profile.tone_curve.as_deref().map(|points|ToneCurveLut::from_points(points).lut);

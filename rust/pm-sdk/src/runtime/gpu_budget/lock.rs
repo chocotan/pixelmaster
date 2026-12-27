@@ -2,8 +2,9 @@ use super::ledger::DEFAULT_LEGACY_OWNER_ID;
 use super::{GlobalGpuBudgetCoordinator, NvmlPhysicalVramProbe};
 use fs4::FileExt;
 use pm_render_contract::gpu_budget::{
-    GpuAdmissionDecision, GpuBudgetCoordinator, GpuBudgetLedgerReport, GpuBudgetSnapshot,
-    GpuComponentKind, GpuOwnerFootprint, GpuReservationRequest, PhysicalDeviceKey,
+    ExportVramPlan, GpuAdmissionDecision, GpuBudgetCoordinator, GpuBudgetLedgerReport,
+    GpuBudgetSnapshot, GpuComponentKind, GpuOwnerFootprint, GpuReservationRequest,
+    PhysicalDeviceKey, EXPORT_MIN_PHYSICAL_FREE_FLOOR_BYTES,
 };
 use std::collections::HashMap;
 use std::fs::{self, File, OpenOptions};
@@ -132,22 +133,82 @@ impl GpuBudgetCoordinator for GlobalGpuBudgetCoordinator {
                 sample = physical;
                 st = self.state.lock().unwrap_or_else(|p| p.into_inner());
                 self.prewarm_epoch.fetch_add(1, Ordering::AcqRel);
+                let phys_delta = pending.saturating_sub(previous);
                 // Rebinding charges all live bytes to the cap, but residency is already in the sample.
-                if let Err(reason) = st.check_growth(growth, pending.saturating_sub(previous), &tier, sample, 0) {
+                if let Err(reason) = st.check_growth(growth, phys_delta, &tier, sample, 0) {
                     self.pressure_active.store(true, Ordering::Release);
                     self.speculative_paused.store(true, Ordering::Release);
                     self.trace(&st, "pool_deny", || serde_json::json!({"owner":owner.owner_id,
-                        "requested":growth,"reason":reason}));
-                    // Only model-pool callbacks are safe here. A generic hook might
-                    // re-enter the renderer while it is growing its own buffer pool.
+                        "requested":growth,"reason":reason,"round":round}));
+                    // Only safe model-pool / standalone-ORT hooks and OTHER engines' non-blocking
+                    // eviction hooks run here so we never re-enter the allocating engine's mutex.
                     let reclaim: Vec<_> = st.reclaim_hooks.iter().filter(|h| {
                         h.id.as_deref().is_some_and(|id| id.starts_with("retouch_model_pool:")
-                            || id.starts_with("analysis_model_pool:"))
-                    }).map(|h| h.hook.clone()).collect();
+                            || id.starts_with("analysis_model_pool:")
+                            || id.starts_with("standalone_ort:"))
+                    }).map(|h| h.hook.clone())
+                    .chain(
+                        st.engine_evict_hooks.iter()
+                            .filter(|(id, _)| id.as_str() != owner.owner_id.as_str())
+                            .map(|(_, hook)| hook.clone()),
+                    )
+                    .collect();
                     drop(st);
                     drop(_gate);
                     if round < 16 && reclaim.iter().any(|hook| hook() > 0) {
                         continue;
+                    }
+                    // Tier 2: When an export scope is active and cache eviction has been attempted,
+                    // dynamically relax the safety floor down to 256 MiB (when physical free >= 384 MiB)
+                    // instead of hard-failing with a rigid 1 GiB floor on tight VRAM.
+                    if self.export_active() {
+                        let _gate = self.admission.lock().unwrap_or_else(|p| p.into_inner());
+                        let (tier, fresh_sample) = self.resolved_tier();
+                        let mut st = self.state.lock().unwrap_or_else(|p| p.into_inner());
+                        let before2 = st.owners.get(&owner.owner_id).map_or(0, GpuOwnerFootprint::total_bytes);
+                        let growth2 = after.saturating_sub(before2);
+                        let previous2 = st.pending_pools.get(&owner.owner_id).copied().unwrap_or(0);
+                        let pending2 = pending_bytes.unwrap_or_else(|| {
+                            previous2.saturating_sub(before2.saturating_sub(after)).saturating_add(growth2)
+                        });
+                        let phys_delta2 = pending2.saturating_sub(previous2);
+                        let relaxed_floor = fresh_sample
+                            .and_then(|s| tier.export_backoff_floor_bytes(s.free_bytes));
+                        if let Some(floor) = relaxed_floor {
+                            if st.check_growth_with_floor(
+                                growth2,
+                                phys_delta2,
+                                &tier,
+                                fresh_sample,
+                                0,
+                                Some(floor),
+                            ).is_ok() {
+                                if pending2 == 0 {
+                                    st.pending_pools.remove(&owner.owner_id);
+                                } else if pending2 != previous2 {
+                                    st.pending_pools.insert(owner.owner_id.clone(), pending2);
+                                }
+                                st.owners.insert(owner.owner_id.clone(), owner.clone());
+                                st.recompute_peaks(fresh_sample);
+                                self.trace(&st, "pool_export_backoff", || serde_json::json!({
+                                    "owner": owner.owner_id,
+                                    "before": before2,
+                                    "after": after,
+                                    "physical_free": fresh_sample.map(|s| s.free_bytes),
+                                    "nominal_floor": tier.min_physical_free_bytes,
+                                    "relaxed_floor": floor,
+                                }));
+                                return Ok(());
+                            }
+                        }
+                        let free_mib = fresh_sample
+                            .map(|s| format!("{:.1}", s.free_bytes as f64 / (1024.0 * 1024.0)))
+                            .unwrap_or_else(|| "unknown".into());
+                        let min_floor_mib = EXPORT_MIN_PHYSICAL_FREE_FLOOR_BYTES / (1024 * 1024);
+                        return Err(format!(
+                            "{reason} [export_vram_exhausted: free_mib={free_mib}, pending_bytes={}, new_bytes={phys_delta2}, min_floor_mib={min_floor_mib}, eviction_attempted=true]",
+                            st.pending_bytes()
+                        ));
                     }
                     return Err(reason);
                 }
@@ -303,6 +364,78 @@ impl GpuBudgetCoordinator for GlobalGpuBudgetCoordinator {
 
     fn pressure_trim_requested(&self) -> bool {
         self.pressure_active.load(Ordering::Acquire)
+    }
+
+    fn enter_export_scope(&self) {
+        self.export_leases.fetch_add(1, Ordering::AcqRel);
+        self.prewarm_epoch.fetch_add(1, Ordering::AcqRel);
+    }
+
+    fn leave_export_scope(&self) {
+        let _ = self
+            .export_leases
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |n| Some(n.saturating_sub(1)));
+        self.clear_pressure_flags_if_relaxed();
+    }
+
+    fn export_active(&self) -> bool {
+        self.export_leases.load(Ordering::Acquire) != 0
+    }
+
+    fn trigger_export_eviction(&self, exclude_owner: Option<&str>) -> usize {
+        self.speculative_paused.store(true, Ordering::Release);
+        self.prewarm_epoch.fetch_add(1, Ordering::AcqRel);
+        let hooks: Vec<super::ProgressReclaimHook> = {
+            let st = self.state.lock().unwrap_or_else(|p| p.into_inner());
+            st.reclaim_hooks
+                .iter()
+                .filter(|h| {
+                    h.id.as_deref().is_some_and(|id| {
+                        id.starts_with("retouch_model_pool:")
+                            || id.starts_with("analysis_model_pool:")
+                            || id.starts_with("standalone_ort:")
+                    })
+                })
+                .map(|h| h.hook.clone())
+                .chain(
+                    st.engine_evict_hooks
+                        .iter()
+                        .filter(|(id, _)| exclude_owner.is_none_or(|ex| id.as_str() != ex))
+                        .map(|(_, hook)| hook.clone()),
+                )
+                .collect()
+        };
+        let mut total = 0usize;
+        for hook in hooks {
+            total = total.saturating_add(hook());
+        }
+        if total > 0 {
+            let st = self.state.lock().unwrap_or_else(|p| p.into_inner());
+            self.trace(&st, "export_evict", || serde_json::json!({
+                "freed_units": total,
+                "exclude_owner": exclude_owner,
+            }));
+        }
+        total
+    }
+
+    fn export_vram_plan(&self) -> ExportVramPlan {
+        let (tier, sample) = self.resolved_tier();
+        tier.export_vram_plan(sample.map(|s| s.free_bytes))
+    }
+
+    fn register_engine_eviction_hook(
+        &self,
+        owner_id: &str,
+        hook: Arc<dyn Fn() -> usize + Send + Sync>,
+    ) {
+        let mut st = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        st.engine_evict_hooks.insert(owner_id.to_string(), hook);
+    }
+
+    fn unregister_engine_eviction_hook(&self, owner_id: &str) {
+        let mut st = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        st.engine_evict_hooks.remove(owner_id);
     }
 }
 

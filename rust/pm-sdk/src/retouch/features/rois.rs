@@ -11,7 +11,7 @@ use pm_ai::body_parser::LocalToneSemantic;
 use crate::retouch::features::{Context, MaskMode, Roi};
 use crate::retouch::registry::{is_tiled_stage, StageId, COUNT};
 
-pub(super) use face_eye::eye_sclera_and_iris_core;
+pub(super) use face_eye::{convex_hull_2d, eye_sclera_and_iris_core, point_in_convex_polygon};
 pub(super) use semantic_sample::SemanticPoint;
 
 impl Context {
@@ -32,12 +32,6 @@ impl Context {
                 &self.heads,
                 Sem::FaceSkin as usize,
                 MaskMode::BlemishVisibleEyeSafe,
-            ),
-            Some(S::FaceBlemishLegacy) => Self::derive_from_slice(
-                &self.blemish_heads,
-                &self.heads,
-                Sem::FaceSkin as usize,
-                MaskMode::BlemishEyeSafe,
             ),
             Some(S::EyeDarkCircles | S::EyeBag) => self.undereye_rois(),
             Some(
@@ -101,8 +95,8 @@ impl Context {
             Some(S::ClavicleEnhance) => self.clavicle_rois_v2(),
             Some(S::DoubleChin | S::DoubleChinShadow | S::JawlineEnhance) => self.sxb_rois(),
             Some(S::FaceNeutralGrayFlat | S::FaceNeutralGrayStereo) => &self.heads,
-            Some(S::BodyNeutralGray) => self.body_medium_tile_rois(),
-            Some(S::BodySkinUnify) => &self.bodies,
+            Some(S::BodyNeutralGray) => self.body_macro_rois(),
+            Some(S::BodySkinUnify) => self.body_unify_rois(),
             Some(S::BodyBlemish | S::BodyBlemishDeep | S::StretchMarks) => self.body_blemish_rois(),
             // Pending dedicated foot, leg and segmentation models: body tiles can affect arms and chest.
             Some(S::FootVeins) => &[],
@@ -126,7 +120,7 @@ impl Context {
             ) => &self.hairs,
             Some(S::HairPart) => self.hair_part_rois(),
             Some(S::HairStrand) => &self.hair_halo_rois().0,
-            Some(S::ClothesWrinkleDetail | S::ClothesWrinkleCoarse) => self.clothes_rois(),
+            Some(S::ClothesWrinkle) => self.clothes_rois(),
             _ => &[],
         }
     }

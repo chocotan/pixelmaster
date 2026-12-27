@@ -4,8 +4,8 @@
 //! Supports:
 //! - Little-endian (`IIRC`) and big-endian (`MMCR`) `.dcp` files up to 64 MiB
 //! - `UniqueCameraModel`, `ProfileName`, `BaselineExposureOffset`
-//! - Single- and dual-illuminant `ColorMatrix1/2` & `ForwardMatrix1/2` interpolation
-//! - 2.5D/3D `ProfileHueSatMapData1/2` (linear or sRGB value encoding)
+//! - Single-, dual-, and DNG 1.6 triple-illuminant `ColorMatrix1/2/3`, `ForwardMatrix1/2/3`, `IlluminantData1/2/3` interpolation
+//! - 2.5D/3D `ProfileHueSatMapData1/2/3` (linear or sRGB value encoding)
 //! - 3D `ProfileLookTableData` (linear or sRGB value encoding)
 //! - `ProfileToneCurve` (monotone cubic spline with hue-preserving RGB application)
 //! - Continuous profile amount blending (`0..200%`)
@@ -42,6 +42,14 @@ const TAG_PROFILE_LOOK_TABLE_DATA: u16 = 0xC726;
 const TAG_PROFILE_HUE_SAT_MAP_ENCODING: u16 = 0xC7A3;
 const TAG_PROFILE_LOOK_TABLE_ENCODING: u16 = 0xC7A4;
 const TAG_BASELINE_EXPOSURE_OFFSET: u16 = 0xC7A5;
+// DNG 1.6 triple-illuminant calibration tags.
+const TAG_CALIBRATION_ILLUMINANT_3: u16 = 0xCD31; // 52529
+const TAG_COLOR_MATRIX_3: u16 = 0xCD33; // 52531
+const TAG_FORWARD_MATRIX_3: u16 = 0xCD34; // 52532
+const TAG_ILLUMINANT_DATA_1: u16 = 0xCD35; // 52533
+const TAG_ILLUMINANT_DATA_2: u16 = 0xCD36; // 52534
+const TAG_ILLUMINANT_DATA_3: u16 = 0xCD37; // 52535
+const TAG_PROFILE_HUE_SAT_MAP_DATA_3: u16 = 0xCD39; // 52537
 
 /// Raw color calibration metadata captured during LibRaw development.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq)]
@@ -63,8 +71,8 @@ pub struct HsvTable {
     pub data: Vec<[f32; 3]>,
 }
 
-/// Parsed DNG Camera Profile (`.dcp`).
-#[derive(Debug, Clone, PartialEq)]
+/// Parsed DNG Camera Profile (`.dcp`, supporting DNG 1.4 dual-illuminant & DNG 1.6 triple-illuminant).
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct DcpProfile {
     pub name: String,
     pub camera_model: String,
@@ -72,6 +80,16 @@ pub struct DcpProfile {
     pub color_matrix: [Option<[[f64; 3]; 3]>; 2],
     pub forward_matrix: [Option<[[f64; 3]; 3]>; 2],
     pub hue_sat_map: [Option<HsvTable>; 2],
+    /// DNG 1.6 third calibration illuminant code (`CalibrationIlluminant3`, tag `52529`).
+    pub illuminant_3: u16,
+    /// DNG 1.6 optional custom CIE `(x, y)` chromaticities from `IlluminantData1/2/3` (`52533..=52535`).
+    pub illuminant_xy: [Option<[f64; 2]>; 3],
+    /// DNG 1.6 third color matrix (`ColorMatrix3`, tag `52531`).
+    pub color_matrix_3: Option<[[f64; 3]; 3]>,
+    /// DNG 1.6 third forward matrix (`ForwardMatrix3`, tag `52532`).
+    pub forward_matrix_3: Option<[[f64; 3]; 3]>,
+    /// DNG 1.6 third hue/sat/val table (`ProfileHueSatMapData3`, tag `52537`).
+    pub hue_sat_map_3: Option<HsvTable>,
     pub look_table: Option<HsvTable>,
     pub tone_curve: Option<Vec<[f32; 2]>>,
     pub baseline_exposure_offset: f64,
@@ -87,6 +105,8 @@ pub struct DcpProfileInfo {
     pub path: String,
     pub matched: bool,
     pub dual_illuminant: bool,
+    #[serde(default)]
+    pub triple_illuminant: bool,
     pub has_hue_sat: bool,
     pub has_look_table: bool,
     pub has_tone_curve: bool,
@@ -371,6 +391,32 @@ impl<'a> DcpIfd<'a> {
         })
     }
 
+    /// Parse DNG 1.6 `IlluminantData1/2/3` (`UNDEFINED`, tag `52533..=52535`).
+    /// Type `0` encodes CIE `(x, y)` chromaticity as `u16 type=0` + two `URATIONAL` pairs.
+    fn parse_illuminant_data(&self, tag: u16) -> Option<[f64; 2]> {
+        let e = *self.entries.get(&tag)?;
+        if !matches!(e.ty, 1 | 7) || e.count < 18 {
+            return None;
+        }
+        let data_type = self.read_u16(e.val_off).ok()?;
+        if data_type != 0 {
+            return None;
+        }
+        let x_num = self.read_u32(e.val_off + 2).ok()? as f64;
+        let x_den = self.read_u32(e.val_off + 6).ok()? as f64;
+        let y_num = self.read_u32(e.val_off + 10).ok()? as f64;
+        let y_den = self.read_u32(e.val_off + 14).ok()? as f64;
+        if x_den <= 0.0 || y_den <= 0.0 {
+            return None;
+        }
+        let x = x_num / x_den;
+        let y = y_num / y_den;
+        if !x.is_finite() || !y.is_finite() || !(0.05..=0.85).contains(&x) || !(0.05..=0.85).contains(&y) {
+            return None;
+        }
+        Some([x, y])
+    }
+
     fn parse_tone_curve(&self, tag: u16) -> Option<Vec<[f32; 2]>> {
         let raw = self.get_f64s(tag)?;
         if raw.len() < 4 || raw.len() % 2 != 0 || raw.iter().any(|x| !x.is_finite()) {
@@ -403,6 +449,8 @@ pub fn parse_dcp(bytes: &[u8]) -> Result<DcpProfile> {
         ifd.parse_mat3(TAG_FORWARD_MATRIX_1),
         ifd.parse_mat3(TAG_FORWARD_MATRIX_2),
     ];
+    let color_matrix_3 = ifd.parse_mat3(TAG_COLOR_MATRIX_3);
+    let forward_matrix_3 = ifd.parse_mat3(TAG_FORWARD_MATRIX_3);
     if color_matrix[0].is_none() && forward_matrix[0].is_none() {
         bail!("DCP profile has neither ColorMatrix1 nor ForwardMatrix1");
     }
@@ -410,6 +458,12 @@ pub fn parse_dcp(bytes: &[u8]) -> Result<DcpProfile> {
     let illuminant = [
         ifd.get_u16(TAG_CALIBRATION_ILLUMINANT_1).unwrap_or(21),
         ifd.get_u16(TAG_CALIBRATION_ILLUMINANT_2).unwrap_or(0),
+    ];
+    let illuminant_3 = ifd.get_u16(TAG_CALIBRATION_ILLUMINANT_3).unwrap_or(0);
+    let illuminant_xy = [
+        ifd.parse_illuminant_data(TAG_ILLUMINANT_DATA_1),
+        ifd.parse_illuminant_data(TAG_ILLUMINANT_DATA_2),
+        ifd.parse_illuminant_data(TAG_ILLUMINANT_DATA_3),
     ];
     let hue_sat_map = [
         ifd.parse_hsv(
@@ -423,6 +477,11 @@ pub fn parse_dcp(bytes: &[u8]) -> Result<DcpProfile> {
             TAG_PROFILE_HUE_SAT_MAP_ENCODING,
         ),
     ];
+    let hue_sat_map_3 = ifd.parse_hsv(
+        TAG_PROFILE_HUE_SAT_MAP_DIMS,
+        TAG_PROFILE_HUE_SAT_MAP_DATA_3,
+        TAG_PROFILE_HUE_SAT_MAP_ENCODING,
+    );
     let look_table = ifd.parse_hsv(
         TAG_PROFILE_LOOK_TABLE_DIMS,
         TAG_PROFILE_LOOK_TABLE_DATA,
@@ -443,6 +502,11 @@ pub fn parse_dcp(bytes: &[u8]) -> Result<DcpProfile> {
         color_matrix,
         forward_matrix,
         hue_sat_map,
+        illuminant_3,
+        illuminant_xy,
+        color_matrix_3,
+        forward_matrix_3,
+        hue_sat_map_3,
         look_table,
         tone_curve,
         baseline_exposure_offset,
@@ -502,6 +566,11 @@ pub fn from_dng_matrices(
         color_matrix: [Some(cm1), cm2],
         forward_matrix: [fm1, fm2],
         hue_sat_map: [None, None],
+        illuminant_3: 0,
+        illuminant_xy: [None, None, None],
+        color_matrix_3: None,
+        forward_matrix_3: None,
+        hue_sat_map_3: None,
         look_table: None,
         tone_curve: None,
         baseline_exposure_offset: 0.0,
@@ -577,15 +646,23 @@ const BUILTIN_CAMERA_MODEL_ALIASES: &[(&str, &[&str])] = &[
     ("SONY ILCE-7M2", &["SONY Alpha 7 II", "SONY A7 II", "SONY A7M2"]),
     ("SONY ILCE-7M3", &["SONY Alpha 7 III", "SONY A7 III", "SONY A7M3"]),
     ("SONY ILCE-7M4", &["SONY Alpha 7 IV", "SONY A7 IV", "SONY A7M4"]),
+    ("SONY ILCE-7M5", &["SONY Alpha 7 V", "SONY A7 V", "SONY A7M5", "SonyA7M5"]),
     ("SONY ILCE-7C", &["SONY Alpha 7C", "SONY A7C"]),
-    ("SONY ILCE-7CM2", &["SONY Alpha 7C II", "SONY A7C II", "SONY A7C Mark II"]),
+    ("SONY ILCE-7CM2", &["SONY Alpha 7C II", "SONY A7C II", "SONY A7C Mark II", "SONY A7CM2"]),
     ("SONY ILCE-7CR", &["SONY Alpha 7CR", "SONY A7CR"]),
     ("SONY ILCE-7RM2", &["SONY Alpha 7R II", "SONY A7R II", "SONY A7RM2"]),
     ("SONY ILCE-7RM3", &["SONY Alpha 7R III", "SONY A7R III", "SONY A7RM3"]),
     ("SONY ILCE-7RM4", &["SONY Alpha 7R IV", "SONY A7R IV", "SONY A7RM4"]),
     ("SONY ILCE-7RM5", &["SONY Alpha 7R V", "SONY A7R V", "SONY A7RM5"]),
+    ("SONY ILCE-7RM6", &["SONY Alpha 7R VI", "SONY A7R VI", "SONY A7RM6", "SonyA7RM6"]),
     ("SONY ILCE-7SM2", &["SONY Alpha 7S II", "SONY A7S II", "SONY A7SM2"]),
     ("SONY ILCE-7SM3", &["SONY Alpha 7S III", "SONY A7S III", "SONY A7SM3"]),
+    ("SONY ILME-FX2", &["SONY FX2", "SONY Cinema Line FX2"]),
+    ("SONY ILME-FX3", &["SONY FX3", "SONY Cinema Line FX3"]),
+    ("SONY ILME-FX30", &["SONY FX30", "SONY Cinema Line FX30"]),
+    ("SONY DSC-RX1RM3", &["SONY RX1R III", "SONY RX1R3", "SONY RX1RM3"]),
+    ("SONY ZV-E1", &["SONY ZVE1"]),
+    ("SONY ZV-E10M2", &["SONY ZV-E10 II", "SONY ZV-E10 Mark II", "SONY ZVE10M2"]),
     ("SONY ILCE-9", &["SONY Alpha 9", "SONY A9"]),
     ("SONY ILCE-9M2", &["SONY Alpha 9 II", "SONY A9 II", "SONY A9M2"]),
     ("SONY ILCE-9M3", &["SONY Alpha 9 III", "SONY A9 III", "SONY A9M3"]),
@@ -680,22 +757,168 @@ pub(crate) fn raw_profiles_root_candidates() -> Vec<PathBuf> {
     roots
 }
 
-/// Discover existing open-source DCP directories in priority order:
+/// Canonical user drop-in DCP directory (`~/.config/pixelmaster/dcp/` on Linux,
+/// `~/Library/Application Support/pixelmaster/dcp/` on macOS, `%APPDATA%\pixelmaster\dcp\` on Windows).
+pub fn user_dcp_drop_dir() -> Option<PathBuf> {
+    #[cfg(target_os = "windows")]
+    {
+        env_non_empty_path("APPDATA").map(|p| p.join("pixelmaster").join("dcp"))
+    }
+    #[cfg(target_os = "macos")]
+    {
+        env_non_empty_path("XDG_CONFIG_HOME")
+            .or_else(|| {
+                env_non_empty_path("HOME").map(|h| h.join("Library").join("Application Support"))
+            })
+            .map(|p| p.join("pixelmaster").join("dcp"))
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    {
+        env_non_empty_path("XDG_CONFIG_HOME")
+            .or_else(|| env_non_empty_path("HOME").map(|h| h.join(".config")))
+            .map(|p| p.join("pixelmaster").join("dcp"))
+    }
+}
+
+/// Origin category for an auto-discovered `.dcp` profile path.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DcpSourceOrigin {
+    /// User drop-in directory (`~/.config/pixelmaster/dcp/`).
+    UserDropIn,
+    /// Standard OS CameraRaw profile directory.
+    SystemCameraRaw,
+    /// Open-source / RawTherapee / `raw-profiles` directory.
+    OpenSource,
+}
+
+fn system_camera_raw_dcp_dirs() -> Vec<PathBuf> {
+    #[allow(unused_mut)]
+    let mut dirs = Vec::new();
+    #[cfg(target_os = "macos")]
+    {
+        if let Some(home) = env_non_empty_path("HOME") {
+            dirs.push(
+                home.join("Library")
+                    .join("Application Support")
+                    .join("Adobe")
+                    .join("CameraRaw")
+                    .join("CameraProfiles"),
+            );
+        }
+        dirs.push(PathBuf::from(
+            "/Library/Application Support/Adobe/CameraRaw/CameraProfiles",
+        ));
+    }
+    #[cfg(target_os = "windows")]
+    {
+        if let Some(appdata) = env_non_empty_path("APPDATA") {
+            dirs.push(
+                appdata
+                    .join("Adobe")
+                    .join("CameraRaw")
+                    .join("CameraProfiles"),
+            );
+        }
+        if let Some(progdata) = env_non_empty_path("PROGRAMDATA") {
+            dirs.push(
+                progdata
+                    .join("Adobe")
+                    .join("CameraRaw")
+                    .join("CameraProfiles"),
+            );
+        }
+    }
+    dirs
+}
+
+/// Classify whether a discovered `.dcp` file came from the user's drop-in directory,
+/// a system CameraRaw folder, or an open-source `raw-profiles` / RawTherapee folder.
+pub fn classify_dcp_origin(path: &Path) -> DcpSourceOrigin {
+    let canon = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    if let Some(drop_dir) = user_dcp_drop_dir() {
+        let drop_canon = std::fs::canonicalize(&drop_dir).unwrap_or(drop_dir);
+        if canon.starts_with(&drop_canon) {
+            return DcpSourceOrigin::UserDropIn;
+        }
+    }
+    #[cfg(target_os = "macos")]
+    if let Some(home) = env_non_empty_path("HOME") {
+        let alt = home.join(".config").join("pixelmaster").join("dcp");
+        let alt_canon = std::fs::canonicalize(&alt).unwrap_or(alt);
+        if canon.starts_with(&alt_canon) {
+            return DcpSourceOrigin::UserDropIn;
+        }
+    }
+    for sys_dir in system_camera_raw_dcp_dirs() {
+        let sys_canon = std::fs::canonicalize(&sys_dir).unwrap_or(sys_dir);
+        if canon.starts_with(&sys_canon) {
+            return DcpSourceOrigin::SystemCameraRaw;
+        }
+    }
+    DcpSourceOrigin::OpenSource
+}
+
+/// Discover existing user, system, and open-source DCP directories in priority order:
 /// 1. `$PM_RAW_PROFILES_DIR/dcp`
-/// 2. User data dir (`$XDG_DATA_HOME/pixelmaster/raw-profiles/dcp`, `~/.local/share/...`,
-///    Windows `%APPDATA%`, macOS `~/Library/Application Support/...`)
-/// 3. Executable-adjacent `raw-profiles/dcp`
-/// 4. Repository development directory `raw-profiles/dcp`
-/// 5. Linux fallback `/usr/share/rawtherapee/dcpprofiles`
+/// 2. User drop-in dir (`~/.config/pixelmaster/dcp/`, macOS Application Support, Windows `%APPDATA%`)
+/// 3. User data dir (`$XDG_DATA_HOME/pixelmaster/raw-profiles/dcp`, etc.)
+/// 4. Executable-adjacent & repository `raw-profiles/dcp`
+/// 5. Standard OS CameraRaw `CameraProfiles` & RawTherapee `dcpprofiles` directories
 pub fn default_dcp_directories() -> Vec<PathBuf> {
-    let mut candidates: Vec<PathBuf> = raw_profiles_root_candidates()
-        .into_iter()
-        .map(|root| root.join("dcp"))
-        .collect();
+    let mut candidates = Vec::new();
+    let roots = raw_profiles_root_candidates();
+    let mut roots_iter = roots.into_iter();
+    if env_non_empty_path("PM_RAW_PROFILES_DIR").is_some() {
+        if let Some(env_root) = roots_iter.next() {
+            candidates.push(env_root.join("dcp"));
+        }
+    }
+    if let Some(drop_dir) = user_dcp_drop_dir() {
+        candidates.push(drop_dir);
+    }
+    #[cfg(target_os = "macos")]
+    if let Some(home) = env_non_empty_path("HOME") {
+        candidates.push(home.join(".config").join("pixelmaster").join("dcp"));
+    }
+    candidates.extend(roots_iter.map(|root| root.join("dcp")));
+    candidates.extend(system_camera_raw_dcp_dirs());
 
     #[cfg(target_os = "linux")]
     {
+        if let Some(cfg_root) = env_non_empty_path("XDG_CONFIG_HOME")
+            .or_else(|| env_non_empty_path("HOME").map(|h| h.join(".config")))
+        {
+            candidates.push(cfg_root.join("RawTherapee").join("dcpprofiles"));
+            candidates.push(cfg_root.join("RawTherapee5").join("dcpprofiles"));
+        }
+        if let Some(data_root) = env_non_empty_path("XDG_DATA_HOME")
+            .or_else(|| env_non_empty_path("HOME").map(|h| h.join(".local").join("share")))
+        {
+            candidates.push(data_root.join("RawTherapee").join("dcpprofiles"));
+        }
         candidates.push(PathBuf::from("/usr/share/rawtherapee/dcpprofiles"));
+        candidates.push(PathBuf::from("/usr/local/share/rawtherapee/dcpprofiles"));
+    }
+    #[cfg(target_os = "macos")]
+    {
+        if let Some(home) = env_non_empty_path("HOME") {
+            candidates.push(
+                home.join("Library")
+                    .join("Application Support")
+                    .join("RawTherapee")
+                    .join("dcpprofiles"),
+            );
+        }
+        candidates.push(PathBuf::from(
+            "/Applications/RawTherapee.app/Contents/Resources/share/dcpprofiles",
+        ));
+    }
+    #[cfg(target_os = "windows")]
+    {
+        if let Some(local) = env_non_empty_path("LOCALAPPDATA") {
+            candidates.push(local.join("RawTherapee").join("dcpprofiles"));
+        }
+        candidates.push(PathBuf::from(r"C:\Program Files\RawTherapee\dcpprofiles"));
     }
 
     let mut out = Vec::new();
@@ -801,13 +1024,17 @@ fn expand_mark_tokens(norm: &str) -> String {
     for tok in norm.split_whitespace() {
         let mut expanded = false;
         for (suffix, roman) in [
+            ("markvi", "vi"),
             ("markiv", "iv"),
             ("markiii", "iii"),
             ("markii", "ii"),
             ("markv", "v"),
+            ("mkvi", "vi"),
             ("mkiv", "iv"),
             ("mkiii", "iii"),
             ("mkii", "ii"),
+            ("mk6", "vi"),
+            ("mk5", "v"),
             ("mk4", "iv"),
             ("mk3", "iii"),
             ("mk2", "ii"),
@@ -825,7 +1052,7 @@ fn expand_mark_tokens(norm: &str) -> String {
         if expanded {
             continue;
         }
-        for (suffix, roman) in [("m2", "ii"), ("m3", "iii"), ("m4", "iv"), ("m5", "v")] {
+        for (suffix, roman) in [("m2", "ii"), ("m3", "iii"), ("m4", "iv"), ("m5", "v"), ("m6", "vi")] {
             if let Some(prefix) = tok.strip_suffix(suffix) {
                 let bytes = prefix.as_bytes();
                 let valid_prefix = match bytes.last().copied() {
@@ -1284,18 +1511,34 @@ fn load_dcp_info(path: &Path) -> Result<DcpProfileInfo> {
         e.count >= 4 && e.count % 2 == 0 && matches!(e.ty, 3 | 4 | 5 | 8 | 9 | 10 | 11 | 12)
     });
 
+    let dual_illuminant = ifd.parse_mat3(TAG_COLOR_MATRIX_2).is_some()
+        || ifd.parse_mat3(TAG_FORWARD_MATRIX_2).is_some();
+    let triple_illuminant = ifd.parse_mat3(TAG_COLOR_MATRIX_3).is_some()
+        || ifd.parse_mat3(TAG_FORWARD_MATRIX_3).is_some()
+        || ifd.has_hsv_header(
+            TAG_PROFILE_HUE_SAT_MAP_DIMS,
+            TAG_PROFILE_HUE_SAT_MAP_DATA_3,
+        );
+    let has_hue_sat = ifd.has_hsv_header(
+        TAG_PROFILE_HUE_SAT_MAP_DIMS,
+        TAG_PROFILE_HUE_SAT_MAP_DATA_1,
+    ) || ifd.has_hsv_header(
+        TAG_PROFILE_HUE_SAT_MAP_DIMS,
+        TAG_PROFILE_HUE_SAT_MAP_DATA_2,
+    ) || ifd.has_hsv_header(
+        TAG_PROFILE_HUE_SAT_MAP_DIMS,
+        TAG_PROFILE_HUE_SAT_MAP_DATA_3,
+    );
+
     Ok(DcpProfileInfo {
         id: format!("dcp:{path_str}"),
         name,
         camera_model,
         path: path_str,
         matched: false,
-        dual_illuminant: ifd.parse_mat3(TAG_COLOR_MATRIX_2).is_some()
-            || ifd.parse_mat3(TAG_FORWARD_MATRIX_2).is_some(),
-        has_hue_sat: ifd.has_hsv_header(
-            TAG_PROFILE_HUE_SAT_MAP_DIMS,
-            TAG_PROFILE_HUE_SAT_MAP_DATA_1,
-        ),
+        dual_illuminant,
+        triple_illuminant,
+        has_hue_sat,
         has_look_table: ifd.has_hsv_header(
             TAG_PROFILE_LOOK_TABLE_DIMS,
             TAG_PROFILE_LOOK_TABLE_DATA,
@@ -1449,6 +1692,7 @@ pub fn find_default_dcp_for_camera(make: &str, model: &str) -> Option<DcpProfile
         b.quality
             .cmp(&a.quality)
             .then_with(|| a.dir_priority.cmp(&b.dir_priority))
+            .then_with(|| b.info.triple_illuminant.cmp(&a.info.triple_illuminant))
             .then_with(|| b.info.dual_illuminant.cmp(&a.info.dual_illuminant))
             .then_with(|| b.info.has_hue_sat.cmp(&a.info.has_hue_sat))
             .then_with(|| b.info.has_look_table.cmp(&a.info.has_look_table))

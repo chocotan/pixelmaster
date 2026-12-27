@@ -193,10 +193,10 @@ fn eye_size_warp_decoupling_and_multihead_disjoint_batches() {
     assert!(stage_warp_footprint(StageId::EyeWhiten.index()).intersects(delta));
     assert!(stage_warp_footprint(StageId::EyelidEnhance.index()).intersects(delta));
     for unchanged in [
-        StageId::FaceBlemishLegacy,
         StageId::FaceBlemish,
         StageId::FaceTexturedSmooth,
-        StageId::FaceNeutralGray,
+        StageId::FaceNeutralGrayFlat,
+        StageId::FaceNeutralGrayStereo,
         StageId::FaceSkinUnify,
         StageId::NasolabialFolds,
         StageId::FaceMole,
@@ -215,28 +215,14 @@ fn eye_size_warp_decoupling_and_multihead_disjoint_batches() {
         );
     }
 
-    let dir = std::env::temp_dir().join("pm_sdk_multihead_route_only_test");
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(dir.join("retouch")).unwrap();
-    std::fs::write(dir.join("retouch/face_blemish.onnx"), b"stub").unwrap();
-    let p_multi = AdjustParams {
-        retouch_blemish: 55.0,
-        retouch_blemish_legacy: 30.0,
-        ..AdjustParams::default()
-    };
-    let degs = degrees_with_dir(&p_multi, Some(&dir));
-    assert_eq!(degs[StageId::FaceBlemishLegacy.index()], 0.0);
-    assert!(degs[StageId::FaceBlemish.index()] > 55.0);
-    let _ = std::fs::remove_dir_all(&dir);
-
     let mut active = [false; COUNT];
     active[StageId::FaceBlemish.index()] = true;
-    active[StageId::FaceNeutralGray.index()] = true;
+    active[StageId::FaceDeoil.index()] = true;
     active[StageId::HandVeins.index()] = true;
     active[StageId::EyeRedness.index()] = true;
     active[StageId::TeethRepair.index()] = true;
     active[StageId::HairSmooth.index()] = true;
-    active[StageId::ClothesWrinkleDetail.index()] = true;
+    active[StageId::ClothesWrinkle.index()] = true;
     let waves = consolidate_disjoint_domain_batches(&active);
     assert_eq!(waves.len(), 2);
     assert_eq!(waves[0].len(), 6);
@@ -245,6 +231,6 @@ fn eye_size_warp_decoupling_and_multihead_disjoint_batches() {
     assert!(waves[0].contains(&StageId::EyeRedness.index()));
     assert!(waves[0].contains(&StageId::TeethRepair.index()));
     assert!(waves[0].contains(&StageId::HairSmooth.index()));
-    assert!(waves[0].contains(&StageId::ClothesWrinkleDetail.index()));
-    assert_eq!(waves[1], vec![StageId::FaceNeutralGray.index()]);
+    assert!(waves[0].contains(&StageId::ClothesWrinkle.index()));
+    assert_eq!(waves[1], vec![StageId::FaceDeoil.index()]);
 }

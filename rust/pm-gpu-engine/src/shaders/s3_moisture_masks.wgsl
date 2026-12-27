@@ -11,8 +11,10 @@ fn ca(q0:vec2i)->vec3i {let q=clamp(q0,vec2i(0),vec2i(u.ab.xy)-1);let i=(u32(q.y
 fn cb(q0:vec2i)->vec3i {let q=clamp(q0,vec2i(0),vec2i(u.ab.zw)-1);let i=(u32(q.y)*u.ab.z+u32(q.x))*2u;return unpack(vec2u(b[i],b[i+1u]));}
 fn mask(q:vec2i)->vec3i {if !inside(q) {return vec3i(0);}let v=a[u32(q.y)*u.ab.x+u32(q.x)];return vec3i(i32(v&255u),i32((v>>8u)&255u),i32((v>>16u)&255u));}
 fn store(q:vec2u,v:vec3i) {let b=bitcast<vec3u>(v)&vec3u(255u);output_data[q.y*u.size.x+q.x]=b.x|(b.y<<8u)|(b.z<<16u);}
-fn y_lut(bin:i32)->i32 {let index=u.size.z*11u+u32(clamp(bin,0,10));return tables.luma[index/4u][index%4u];}
-fn c_lut(bin:i32)->i32 {let index=u.size.z*11u+u32(clamp(bin,0,10));return tables.chroma[index/4u][index%4u];}
+fn scale_step()->i32 {let s=i32(round(u.controls.w));if s>1 {return clamp(s,1,4);}let m=max(u.canvas.x,u.canvas.y);if m<=2560u {return 1;}return clamp(i32(round(f32(m)*(1./2048.))),2,4);}
+fn eff_level()->u32 {let oct=select(0u,1u,scale_step()>1);return u.size.z-min(u.size.z,oct);}
+fn y_lut(bin:i32)->i32 {let index=eff_level()*11u+u32(clamp(bin,0,10));return tables.luma[index/4u][index%4u];}
+fn c_lut(bin:i32)->i32 {let index=eff_level()*11u+u32(clamp(bin,0,10));return tables.chroma[index/4u][index%4u];}
 @compute @workgroup_size(8,8)
 fn init(@builtin(global_invocation_id) id:vec3u) {
     if any(id.xy>=u.size.xy) {return;}let xy=vec2i(id.xy);let lv=i32(u.size.z);let deepest=lv==4;

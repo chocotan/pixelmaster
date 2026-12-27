@@ -13,6 +13,16 @@ pub const PANEL: Color32 = Color32::from_rgb(0x1B, 0x1B, 0x1E);
 pub const LINE: Color32 = Color32::from_rgb(0x2A, 0x2A, 0x2F);
 pub const GOLD: Color32 = Color32::from_rgb(0xE5, 0xA9, 0x3B);
 
+pub const COMMAND_KEY: &str = if cfg!(target_os = "macos") {
+    "⌘"
+} else {
+    "Ctrl"
+};
+
+pub fn shortcut_label(label: &'static str) -> String {
+    crate::i18n::tr(label).replace("Ctrl", COMMAND_KEY)
+}
+
 pub fn install(ctx: &egui::Context) {
     let mut fonts = egui::FontDefinitions::default();
     if let Some((bytes, index)) = chinese_font() {
@@ -136,15 +146,39 @@ pub fn theme(ctx: &egui::Context, dark: bool) {
     ctx.set_style(style);
 }
 
+fn read_font(path: impl AsRef<std::path::Path>, index: u32) -> Option<(Vec<u8>, u32)> {
+    use ab_glyph::{Font, FontRef};
+    let bytes = fs::read(path).ok()?;
+    let face = FontRef::try_from_slice_and_index(&bytes, index).ok()?;
+    face.units_per_em()?;
+    if face.height_unscaled() <= 0. || face.glyph_id('中').0 == 0 {
+        return None;
+    }
+    Some((bytes, index))
+}
+
 fn chinese_font() -> Option<(Vec<u8>, u32)> {
-    if let Some(override_path) = env::var_os("PM_CJK_FONT").filter(|p| !p.is_empty()) {
-        let index = env::var("PM_CJK_FONT_INDEX")
-            .ok()
-            .and_then(|v| v.trim().parse::<u32>().ok())
-            .unwrap_or(0);
-        if let Ok(data) = fs::read(&override_path) {
-            if !data.is_empty() {
-                return Some((data, index));
+    if let Some(path) = env::var_os("PM_CJK_FONT").filter(|p| !p.is_empty()) {
+        let index = env::var_os("PM_CJK_FONT_INDEX")
+            .map_or(Some(0), |value| value.to_str()?.trim().parse().ok());
+        if let Some(font) = index.and_then(|i| read_font(&path, i)) {
+            return Some(font);
+        }
+        eprintln!(
+            "[desktop] rejected PM_CJK_FONT={path:?} PM_CJK_FONT_INDEX={index:?}; using system fonts"
+        );
+    }
+    #[cfg(target_os = "windows")]
+    for root in ["SystemRoot", "WINDIR"].into_iter().filter_map(env::var_os) {
+        let fonts = PathBuf::from(root).join("Fonts");
+        if !fonts.is_absolute() {
+            continue;
+        }
+        for file in [
+            "msyh.ttc", "msyh.ttf", "simsun.ttc", "simhei.ttf", "Deng.ttf", "YuGothR.ttc",
+        ] {
+            if let Some(font) = read_font(fonts.join(file), 0) {
+                return Some(font);
             }
         }
     }
@@ -155,8 +189,8 @@ fn chinese_font() -> Option<(Vec<u8>, u32)> {
     {
         let font = String::from_utf8_lossy(&output.stdout);
         if let Some((file, index)) = font.split_once('\n') {
-            if let Ok(data) = std::fs::read(file) {
-                return Some((data, index.parse().unwrap_or(0)));
+            if let Some(font) = index.parse().ok().and_then(|i| read_font(file, i)) {
+                return Some(font);
             }
         }
     }
@@ -164,14 +198,16 @@ fn chinese_font() -> Option<(Vec<u8>, u32)> {
     if let Some(found) = macos_chinese_font() {
         return Some(found);
     }
-    [
-        ("/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc", 2),
-        ("/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc", 2),
-        ("C:/Windows/Fonts/msyh.ttc", 0),
-        ("/System/Library/Fonts/PingFang.ttc", 0),
-    ]
-    .iter()
-    .find_map(|(file, index)| std::fs::read(file).ok().map(|bytes| (bytes, *index)))
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    for file in [
+        "/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc",
+        "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
+    ] {
+        if let Some(font) = read_font(file, 2) {
+            return Some(font);
+        }
+    }
+    None
 }
 
 #[cfg(target_os = "macos")]
@@ -188,10 +224,8 @@ fn macos_chinese_font() -> Option<(Vec<u8>, u32)> {
         ("/System/Library/Fonts/Supplemental/Arial Unicode.ttf", 0),
     ];
     for &(file, index) in STATIC_CANDIDATES {
-        if let Ok(bytes) = fs::read(file) {
-            if !bytes.is_empty() {
-                return Some((bytes, index));
-            }
+        if let Some(font) = read_font(file, index) {
+            return Some(font);
         }
     }
 
@@ -228,7 +262,7 @@ fn macos_chinese_font() -> Option<(Vec<u8>, u32)> {
         root: &Path,
         max_depth: usize,
         budget: &mut usize,
-        best: &mut Option<(u8, PathBuf)>,
+        best: &mut Option<(u8, Vec<u8>)>,
     ) {
         if *budget == 0 || best.as_ref().is_some_and(|(prio, _)| *prio == 0) {
             return;
@@ -249,7 +283,10 @@ fn macos_chinese_font() -> Option<(Vec<u8>, u32)> {
                 if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
                     if let Some(prio) = font_priority(name) {
                         if best.as_ref().is_none_or(|(cur, _)| prio < *cur) {
-                            *best = Some((prio, path));
+                            let Some((bytes, _)) = read_font(&path, 0) else {
+                                continue;
+                            };
+                            *best = Some((prio, bytes));
                             if prio == 0 {
                                 return;
                             }
@@ -265,7 +302,7 @@ fn macos_chinese_font() -> Option<(Vec<u8>, u32)> {
         }
     }
 
-    let mut best: Option<(u8, PathBuf)> = None;
+    let mut best: Option<(u8, Vec<u8>)> = None;
     let mut budget = 4096usize;
 
     // macOS 15+/26/27 moved PingFang.ttc into MobileAsset bundles under /System/Library/AssetsV2/.
@@ -310,10 +347,5 @@ fn macos_chinese_font() -> Option<(Vec<u8>, u32)> {
         }
     }
 
-    best.and_then(|(_, path)| {
-        fs::read(&path)
-            .ok()
-            .filter(|b| !b.is_empty())
-            .map(|b| (b, 0))
-    })
+    best.map(|(_, bytes)| (bytes, 0))
 }

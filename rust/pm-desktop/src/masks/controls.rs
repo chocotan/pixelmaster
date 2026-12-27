@@ -36,7 +36,28 @@ impl Masks {
             self.tool = tool;
             self.cancel();
         }
+        let selected_raster = self.active_component.filter(|&idx| {
+            layer
+                .components
+                .get(idx)
+                .is_some_and(|c| matches!(c.geometry, Geometry::Raster { .. }))
+        });
         if self.tool == Tool::None {
+            if let Some(idx) = selected_raster {
+                ui.add_space(8.);
+                line(ui);
+                ui.add_space(4.);
+                self.sync_from_geometry(&layer.components[idx].geometry);
+                let mut edited = false;
+                edited |= percent(ui, "羽化", &mut self.feather, 0., 0.);
+                ui.add_space(2.);
+                edited |= percent(ui, "密度", &mut self.density, 1., 100.);
+                ui.add_space(2.);
+                if edited {
+                    edited = self.apply_params_to_geometry(&mut layer.components[idx].geometry);
+                }
+                return (None, edited);
+            }
             return (None, false);
         }
         ui.add_space(8.);

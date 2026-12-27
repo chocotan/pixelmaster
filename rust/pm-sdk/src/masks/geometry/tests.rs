@@ -61,9 +61,7 @@ fn dummy_analysis_with_face() -> PhotoAnalysis {
         person_count: 1,
         person_previews: [None, None, None, None],
         retouch_patches: Vec::new(),
-        face_flows: Vec::new(),
         face_smooth_flows: Vec::new(),
-        body_slim_flows: Vec::new(),
         body_shaping_materials: Vec::new(),
     }
 }

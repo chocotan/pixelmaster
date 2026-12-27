@@ -185,13 +185,15 @@ impl Session {
             "retouch region source/reference extent mismatch"
         );
         let sampled = Instant::now();
-        let strengths = released_degrees(params, self.config.retouch_models_dir.as_deref());
+        let strengths = self.retouch_degrees(params);
         let sub = SparseSubParams::from_params(params);
         let native_hyq = strengths[StageId::EyeDarkCircles.index()] > 0.0
             && features::Hyq::enabled(self.config.retouch_models_dir.as_deref());
         let native_qyd = strengths[StageId::EyeBag.index()] > 0.0;
         let native_qyg = strengths[StageId::FaceDeoil.index()] > 0.0
             && features::QygV21::enabled(self.config.retouch_models_dir.as_deref());
+        let native_eyelid = strengths[StageId::EyelidEnhance.index()] > 0.0
+            && features::EyelidV2::enabled(self.config.retouch_models_dir.as_deref());
         let native_skin_db_flat = strengths[StageId::FaceNeutralGrayFlat.index()] > 0.0;
         let native_skin_db_stereo = strengths[StageId::FaceNeutralGrayStereo.index()] > 0.0;
         let native_sxb_fold = strengths[StageId::DoubleChin.index()] > 0.0
@@ -213,9 +215,15 @@ impl Session {
         let native_textured = strengths[StageId::FaceTexturedSmooth.index()] != 0.0;
         let native_hair = strengths[StageId::HairSmooth.index()] > 0.0;
         let native_jawline = strengths[StageId::JawlineEnhance.index()] > 0.0;
-        let any_native = native_hyq
+        let native_teeth = features::Teeth::active(self.retouch.caches[View::Preview.slot()].as_ref(), &strengths);
+        let glasses_degree = strengths[StageId::GlassesGlare.index()];
+        let native_glasses = features::Glasses::active(self.retouch.caches[View::Preview.slot()].as_ref(), glasses_degree);
+        let any_native = !native_teeth.is_empty()
+            || native_glasses
+            || native_hyq
             || native_qyd
             || native_qyg
+            || native_eyelid
             || native_skin_db_flat
             || native_skin_db_stereo
             || native_sxb_fold
@@ -232,6 +240,7 @@ impl Session {
                     || (native_hyq && i == StageId::EyeDarkCircles.index())
                     || (native_qyd && i == StageId::EyeBag.index())
                     || (native_qyg && i == StageId::FaceDeoil.index())
+                    || (native_eyelid && i == StageId::EyelidEnhance.index())
                     || (native_skin_db_flat && i == StageId::FaceNeutralGrayFlat.index())
                     || (native_skin_db_stereo && i == StageId::FaceNeutralGrayStereo.index())
                     || (native_sxb_fold && i == StageId::DoubleChin.index())
@@ -244,6 +253,8 @@ impl Session {
                     || (native_cw && i == StageId::LipWrinkles.index())
                     || (native_textured && i == StageId::FaceTexturedSmooth.index())
                     || (native_hair && i == StageId::HairSmooth.index())
+                    || native_teeth.contains(&i)
+                    || (native_glasses && i == StageId::GlassesGlare.index())
                     || (native_jawline && i == StageId::JawlineEnhance.index())
             });
         let has_l3 = if only_native && params.makeup_protect == 0.0 {
@@ -368,7 +379,7 @@ impl Session {
                     preview_cache.stages[StageId::FaceNeutralGrayFlat.index()].as_mut() else {
                     bail!("native SkinDbFlat material unavailable for region");
                 };
-                data.apply(deg, &cancel)?;
+                data.apply(deg, sub, &cancel)?;
                 data.project(&mut output, display_canvas, [x, y], &cancel)?;
             }
             if native_skin_db_stereo {
@@ -377,7 +388,7 @@ impl Session {
                     preview_cache.stages[StageId::FaceNeutralGrayStereo.index()].as_mut() else {
                     bail!("native SkinDbStereo material unavailable for region");
                 };
-                data.apply(deg, &cancel)?;
+                data.apply(deg, sub, &cancel)?;
                 data.project(&mut output, display_canvas, [x, y], &cancel)?;
             }
             if native_qyg {
@@ -388,6 +399,20 @@ impl Session {
                 };
                 data.apply(deg, &cancel)?;
                 data.project(&mut output, display_canvas, [x, y], &cancel)?;
+            }
+            if native_eyelid {
+                let deg = strengths[StageId::EyelidEnhance.index()];
+                let Some(Stage { data: StageData::EyelidV2(data), .. }) =
+                    preview_cache.stages[StageId::EyelidEnhance.index()].as_mut() else {
+                    bail!("native EyelidV2 material unavailable for region");
+                };
+                data.apply(deg, sub, &cancel)?;
+                data.project(&mut output, display_canvas, [x, y], &cancel)?;
+            }
+            features::Teeth::project_frame(preview_cache, &native_teeth, &strengths,
+                &mut output, display_canvas, [x, y], &cancel)?;
+            if native_glasses {
+                features::Glasses::project_frame(preview_cache, glasses_degree, &mut output, display_canvas, [x, y], &cancel)?;
             }
             return Ok(output);
         }
@@ -405,6 +430,7 @@ impl Session {
             [x, y],
             &hd_details,
             preview_cache.and_then(|c| gpu_compose::flyaway_guide(c, &strengths)),
+            preview_cache.and_then(|c| features::GarmentGuard::new(c, &strengths, sub)),
         )?;
         if trace {
             eprintln!("[zoom-stage] hit={hit} setup_ms={:.3} source_ms={:.3} project_ms={:.3}",
@@ -424,13 +450,21 @@ impl Session {
     /// No inference, resolution changes or source raster generation are allowed here.
     pub fn warm_zoom_display(&self, recipe: &Recipe, device: &wgpu::Device) {
         if self.owns_renderer || self.tools.is_active() || recipe.params.retouch_textured_smooth > 1.0 || recipe.params.retouch_hair_smooth > 0.0
+            || recipe.params.clothes_bands() != [[0.0; 2]; 2]
             || recipe.params.retouch_eye_bag > 0.1
             || recipe.params.retouch_jawline > 0.0
+            || features::Glasses::active(self.retouch.caches[View::Preview.slot()].as_ref(), recipe.params.retouch_glasses_glare)
+            || ((recipe.params.retouch_teeth_blemish > 0.0 || recipe.params.retouch_teeth_edge > 0.0)
+                && !features::Teeth::active(self.retouch.caches[View::Preview.slot()].as_ref(), &self.retouch_degrees(&recipe.params)).is_empty())
             || (recipe.params.dark_circle > 0.1 && features::Hyq::enabled(self.config.retouch_models_dir.as_deref()))
             || (recipe.params.deoil > 0.0 && features::QygV21::enabled(self.config.retouch_models_dir.as_deref()))
+            || (recipe.params.retouch_eyelid > 0.0 && features::EyelidV2::enabled(self.config.retouch_models_dir.as_deref()))
+            || recipe.params.retouch_neutral_gray > 0.0
             || (recipe.params.skin_smooth > 0.0
                 && features::SkinDbStage::enabled(self.config.retouch_models_dir.as_deref(), pm_ai::skin_db::Role::Flat768))
-            || (recipe.params.neutral_gray_stereoscopic > 0.0
+            || ((recipe.params.neutral_gray_stereoscopic > 0.0
+                || recipe.params.retouch_feature_lighting > 0.0
+                || recipe.params.retouch_contour_lighting > 0.0)
                 && features::SkinDbStage::enabled(self.config.retouch_models_dir.as_deref(), pm_ai::skin_db::Role::Stereo768))
             || (recipe.params.retouch_double_chin > 0.0
                 && features::SxbV2::enabled(self.config.retouch_models_dir.as_deref()))
@@ -457,7 +491,7 @@ impl Session {
         let Ok(Some(full)) = self.engine.as_ref().map(|e| e.output_size(&backend_params(self, params))).transpose() else { return };
         if self.zoom_key(recipe, params, [full.0, full.1]).ok().flatten().as_ref() != Some(&material.key) { return; }
         material.gpu.get_or_init(|| {
-            let strengths = released_degrees(params, self.config.retouch_models_dir.as_deref());
+            let strengths = self.retouch_degrees(params);
             let sub = SparseSubParams::from_params(params);
             let details = gpu_compose::high_res_roi_details(cache, &strengths, sub);
             let guide = gpu_compose::flyaway_guide(cache, &strengths);
@@ -471,13 +505,21 @@ impl Session {
         tile: ([u32; 2], [u32; 4]), target: &wgpu::Texture, device: &wgpu::Device, queue: &wgpu::Queue,
     ) -> Result<bool> {
         if params.retouch_textured_smooth > 1.0 || params.retouch_hair_smooth > 0.0
+            || params.clothes_bands() != [[0.0; 2]; 2]
             || params.retouch_eye_bag > 0.1
             || params.retouch_jawline > 0.0
+            || features::Glasses::active(self.retouch.caches[View::Preview.slot()].as_ref(), params.retouch_glasses_glare)
+            || ((params.retouch_teeth_blemish > 0.0 || params.retouch_teeth_edge > 0.0)
+                && !features::Teeth::active(self.retouch.caches[View::Preview.slot()].as_ref(), &self.retouch_degrees(params)).is_empty())
             || (params.dark_circle > 0.1 && features::Hyq::enabled(self.config.retouch_models_dir.as_deref()))
             || (params.deoil > 0.0 && features::QygV21::enabled(self.config.retouch_models_dir.as_deref()))
+            || (params.retouch_eyelid > 0.0 && features::EyelidV2::enabled(self.config.retouch_models_dir.as_deref()))
+            || params.retouch_neutral_gray > 0.0
             || (params.skin_smooth > 0.0
                 && features::SkinDbStage::enabled(self.config.retouch_models_dir.as_deref(), pm_ai::skin_db::Role::Flat768))
-            || (params.neutral_gray_stereoscopic > 0.0
+            || ((params.neutral_gray_stereoscopic > 0.0
+                || params.retouch_feature_lighting > 0.0
+                || params.retouch_contour_lighting > 0.0)
                 && features::SkinDbStage::enabled(self.config.retouch_models_dir.as_deref(), pm_ai::skin_db::Role::Stereo768))
             || (params.retouch_double_chin > 0.0
                 && features::SxbV2::enabled(self.config.retouch_models_dir.as_deref()))
@@ -497,13 +539,13 @@ impl Session {
             || (params.retouch_lip_wrinkles > 0.0
                 && features::CwV6::enabled(self.config.retouch_models_dir.as_deref()))
         { return Ok(false); }
-        let native = native_params(params, self.config.retouch_models_dir.as_deref());
+        let native = self.retouch_native_params(params);
         let source_params = display_source_params(native).unwrap_or(native);
         let hp = backend_params(self, &crate::masks::strip_halide_vertical_stretch_if_pose(
             self.doc.analysis.as_deref(), &source_params,
         ));
         let engine = self.engine.as_deref().context("display renderer unavailable")?;
-        if !enabled_with_dir(params, self.config.retouch_models_dir.as_deref()) {
+        if !self.retouch_enabled(params) {
             // Native beauty still needs its full-canvas statistics.
             if display_source_params(native).is_some() { return Ok(false); }
             match engine.render_display(target, &hp, Some(tile)) {

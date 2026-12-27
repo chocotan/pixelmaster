@@ -1,7 +1,7 @@
 use super::{
     adjustments, custom_record, key, name, record_key, targets, CustomMaskComponent,
-    CustomMaskDocument, CustomMaskSlot, Geometry, Masks, Operation, Scope, Tool, AI_RECORDS,
-    RECORDS, SLOTS,
+    CustomMaskDocument, CustomMaskSlot, Geometry, Masks, Operation, Scope, SubjectSelection, Tool,
+    AI_RECORDS, RECORDS, SLOTS,
 };
 use crate::i18n::{is_en, tr};
 use anyhow::{ensure, Context, Result};
@@ -25,11 +25,14 @@ pub(super) enum Edit {
         tool: Tool,
         invert: bool,
     },
+    RefineSlot {
+        slot: usize,
+        operation: Operation,
+        tool: Tool,
+    },
+    ToggleSlotInvert(usize),
     Create(Tool),
     Region(&'static str, Geometry),
-    Sky {
-        exclude_people: bool,
-    },
     Copy(usize, bool),
     Remove(usize),
     RemoveAll,
@@ -154,6 +157,7 @@ impl Masks {
                     operation: Operation::Add,
                     geometry,
                 });
+                doc.slots[dst].refresh_semantic_intact();
                 (
                     dst,
                     serde_json::json!({"name": title}),
@@ -162,33 +166,35 @@ impl Masks {
                     "添加范围蒙版",
                 )
             }
-            Edit::Sky { exclude_people } => {
-                let dst = free.with_context(limit_text)?;
-                doc.slots[dst].components.push(CustomMaskComponent {
-                    operation: Operation::Add,
-                    geometry: Geometry::Linear {
-                        start: [0.5, 0.04],
-                        end: [0.5, 0.60],
-                        feather: 0.58,
-                        density: 1.0,
-                    },
-                });
-                if exclude_people {
-                    doc.slots[dst].components.push(CustomMaskComponent {
-                        operation: Operation::Intersect,
-                        geometry: Geometry::Semantic {
-                            mask: 1,
-                            semantic: 11,
-                        },
-                    });
-                }
-                (
-                    dst,
-                    serde_json::json!({"name": "天空区域"}),
-                    None,
-                    Tool::Linear,
-                    "新建天空蒙版",
-                )
+            Edit::RefineSlot {
+                slot,
+                operation,
+                tool,
+            } => {
+                ensure!(
+                    photo.local_masks.get(key(slot)).is_some(),
+                    "{}",
+                    tr("未找到可用的局部蒙版")
+                );
+                self.operation = operation;
+                self.tool = tool;
+                self.editing_stroke = false;
+                self.scope = Scope::Custom;
+                self.select(Some(slot));
+                self.refresh_overlay_state(photo);
+                return Ok(());
+            }
+            Edit::ToggleSlotInvert(slot) => {
+                ensure!(
+                    photo.local_masks.get(key(slot)).is_some(),
+                    "{}",
+                    tr("未找到可用的局部蒙版")
+                );
+                doc.slots[slot].invert = !doc.slots[slot].invert;
+                save(photo, slot, &doc.slots[slot])?;
+                self.refresh_overlay_state(photo);
+                self.last_edit_label = Some("反相蒙版");
+                return Ok(());
             }
             Edit::Convert(record) => {
                 let dst = free.with_context(limit_text)?;
@@ -335,23 +341,14 @@ impl Masks {
             self.overlay_auto = true;
         }
         if adding_range {
-            self.range = Some(dst);
+            self.subject_sel = SubjectSelection::Slot(dst);
+            self.scope = Scope::Subjects;
         } else {
             self.scope = Scope::Custom;
         }
         self.tool = tool;
         self.select(Some(dst));
-        // For Sky mask, select the horizon Linear Gradient (#0) so its handle is immediately draggable.
-        self.active_component = if doc.slots[dst]
-            .components
-            .first()
-            .is_some_and(|c| matches!(c.geometry, Geometry::Linear { .. }))
-            && tool == Tool::Linear
-        {
-            Some(0)
-        } else {
-            doc.slots[dst].components.len().checked_sub(1)
-        };
+        self.active_component = doc.slots[dst].components.len().checked_sub(1);
         self.refresh_overlay_state(photo);
         self.last_edit_label = Some(edit_label);
         Ok(())
@@ -384,6 +381,7 @@ impl Masks {
             operation,
             geometry,
         });
+        layer.refresh_semantic_intact();
         doc.validate().with_context(|| {
             if is_en() {
                 format!("Failed to add mask region (max {MAX_CUSTOM_MASK_COMPONENTS} components, {MAX_CUSTOM_MASK_POINTS} stroke points)")

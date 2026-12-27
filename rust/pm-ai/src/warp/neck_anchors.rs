@@ -68,9 +68,9 @@ pub(crate) struct NeckAnchors {
     pub center: [f32; 2],
     /// Mean anatomical neck half-width `0.5 * ||m_r - m_l||`.
     pub half_neck_w: f32,
-    /// Left shoulder if reliably detected (`score >= 0.35`).
+    /// Viewer-left shoulder (`-u_lat` side of `kp1`) if reliably detected (`score >= 0.35`).
     pub shoulder_left: Option<[f32; 2]>,
-    /// Right shoulder if reliably detected (`score >= 0.35`).
+    /// Viewer-right shoulder (`+u_lat` side of `kp20`) if reliably detected (`score >= 0.35`).
     pub shoulder_right: Option<[f32; 2]>,
     pub face_width: f32,
     pub left_valid: bool,
@@ -336,6 +336,41 @@ fn median_f32(vals: &mut [f32]) -> f32 {
     }
 }
 
+fn sort_viewer_shoulders(
+    raw_a: Option<[f32; 2]>,
+    raw_b: Option<[f32; 2]>,
+    neck_bot_c: [f32; 2],
+    u_lat: [f32; 2],
+    min_side_offset: f32,
+) -> (Option<[f32; 2]>, Option<[f32; 2]>) {
+    match (raw_a, raw_b) {
+        (Some(a), Some(b)) => {
+            let pa = dot(sub(a, neck_bot_c), u_lat);
+            let pb = dot(sub(b, neck_bot_c), u_lat);
+            let (cand_l, proj_l, cand_r, proj_r) = if pa <= pb {
+                (a, pa, b, pb)
+            } else {
+                (b, pb, a, pa)
+            };
+            (
+                (proj_l < -min_side_offset).then_some(cand_l),
+                (proj_r > min_side_offset).then_some(cand_r),
+            )
+        }
+        (Some(s), None) | (None, Some(s)) => {
+            let p = dot(sub(s, neck_bot_c), u_lat);
+            if p < -min_side_offset {
+                (Some(s), None)
+            } else if p > min_side_offset {
+                (None, Some(s))
+            } else {
+                (None, None)
+            }
+        }
+        (None, None) => (None, None),
+    }
+}
+
 /// Estimate hair/collar/tilt/closeup-immune neck geometry for one face.
 pub(crate) fn estimate_neck_anchors_for_face(
     analysis: &PhotoAnalysis,
@@ -404,12 +439,12 @@ pub(crate) fn estimate_neck_anchors_for_face(
         }
     }
 
-    let shoulder_left = pose.and_then(|p| reliable_pose_kp(p, KP_LEFT_SHOULDER, sw, sh));
-    let shoulder_right = pose.and_then(|p| reliable_pose_kp(p, KP_RIGHT_SHOULDER, sw, sh));
+    let raw_sh_l = pose.and_then(|p| reliable_pose_kp(p, KP_LEFT_SHOULDER, sw, sh));
+    let raw_sh_r = pose.and_then(|p| reliable_pose_kp(p, KP_RIGHT_SHOULDER, sw, sh));
 
     let jaw33 = &lm[lm194::JAW];
     let (u_neck, mut neck_top_c, mut neck_bot_c, neck_len, mut half_w_top, mut half_w_bot) =
-        if let (Some(sh_l), Some(sh_r)) = (shoulder_left, shoulder_right) {
+        if let (Some(sh_l), Some(sh_r)) = (raw_sh_l, raw_sh_r) {
             let sh_mid = mix(sh_l, sh_r, 0.5);
             let sh_dist = dist(sh_l, sh_r);
             let axis = sub(sh_mid, cranial_c);
@@ -502,6 +537,8 @@ pub(crate) fn estimate_neck_anchors_for_face(
     let kp1 = sub(neck_bot_c, mul(u_lat, half_w_bot));
     let kp21 = add(neck_top_c, mul(u_lat, half_w_top));
     let kp20 = add(neck_bot_c, mul(u_lat, half_w_bot));
+    let (shoulder_left, shoulder_right) =
+        sort_viewer_shoulders(raw_sh_l, raw_sh_r, neck_bot_c, u_lat, half_w_bot);
     let m_l = mix(kp0, kp1, 0.5);
     let m_r = mix(kp20, kp21, 0.5);
     let center = mix(m_l, m_r, 0.5);
@@ -682,6 +719,14 @@ pub(crate) fn forward_anchors_with(
     let Some(neck_bot_c) = forward_center(src.neck_bot_c)? else {
         return Ok(None);
     };
+    let fwd_sh_l = match src.shoulder_left {
+        Some(sh) => forward_center(sh)?,
+        None => None,
+    };
+    let fwd_sh_r = match src.shoulder_right {
+        Some(sh) => forward_center(sh)?,
+        None => None,
+    };
     let m_l = mix(kp0, kp1, 0.5);
     let m_r = mix(kp20, kp21, 0.5);
     let center = mix(m_l, m_r, 0.5);
@@ -694,6 +739,9 @@ pub(crate) fn forward_anchors_with(
     if dot(u_lat, sub(m_r, m_l)) < 0.0 {
         u_lat = mul(u_lat, -1.0);
     }
+    let half_w_bot = 0.5 * dist(kp1, kp20);
+    let (shoulder_left, shoulder_right) =
+        sort_viewer_shoulders(fwd_sh_l, fwd_sh_r, neck_bot_c, u_lat, half_w_bot);
     let mut out = src.clone();
     out.neck_top_c = neck_top_c;
     out.neck_bot_c = neck_bot_c;
@@ -709,6 +757,8 @@ pub(crate) fn forward_anchors_with(
     out.center = center;
     out.half_neck_w = half_neck_w;
     out.half_w_top = 0.5 * dist(kp0, kp21);
-    out.half_w_bot = 0.5 * dist(kp1, kp20);
+    out.half_w_bot = half_w_bot;
+    out.shoulder_left = shoulder_left;
+    out.shoulder_right = shoulder_right;
     Ok(Some(out))
 }

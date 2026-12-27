@@ -16,6 +16,7 @@ pub(super) struct PortraitStatus {
     pub(super) analysis_settled: bool,
     pub(super) faces_count: u32,
     pub(super) selectable_faces: Vec<u32>,
+    pub(super) face_roles: Vec<pm_sdk::PersonRolePrediction>,
 }
 
 pub(super) fn derive_selectable_faces(faces: u32, slot_faces: impl AsRef<[i32]>, out: &mut Vec<u32>) {
@@ -59,10 +60,20 @@ pub(super) fn render_status(
     status.faces_count = faces;
     status.analysis_settled = matches!(portrait, Some(Ok(_)));
     derive_selectable_faces(faces, slot_faces, &mut status.selectable_faces);
+    status.face_roles = if status.analysis_settled && faces > 0 {
+        pm_sdk::active_photo_face_roles(faces as usize)
+    } else {
+        Vec::new()
+    };
     let ready = status.analysis_settled && checks.is_ready();
     if ready && !status.ready && std::env::var_os("PM_DESKTOP_TRACE").is_some() {
+        let role_tags: Vec<&'static str> = status
+            .face_roles
+            .iter()
+            .map(|r| r.role.label_en())
+            .collect();
         eprintln!(
-            "[beauty] ready faces={faces} poses={poses} selectable={:?} unavailable={unavailable}",
+            "[beauty] ready faces={faces} poses={poses} selectable={:?} roles={role_tags:?} unavailable={unavailable}",
             status.selectable_faces
         );
     }

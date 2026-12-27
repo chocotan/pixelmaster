@@ -6,6 +6,7 @@ use rayon::prelude::*;
 use super::hd_roi::{prepare_hd_rois, sample_hd_roi_masked, FlyawayGuide, HighResRoiDetail};
 use crate::retouch::dsp;
 use crate::retouch::features::{QYG_GLINT_ACT_HI, QYG_GLINT_ACT_LO, QYG_GLINT_ATTENUATION};
+use crate::retouch::features::GarmentGuard;
 use crate::Frame;
 
 /// Project the canonical retouch correction, never the canonical image, onto a source-rendered base.
@@ -16,7 +17,7 @@ pub(in crate::retouch) fn project_display_residual(
     canonical: &Frame,
     source: Frame,
 ) -> Result<Frame> {
-    project_display_residual_with_hd_rois(reference_rgba, None, canonical, source, &[], None)
+    project_display_residual_with_hd_rois(reference_rgba, None, canonical, source, &[], None, None)
 }
 
 pub(in crate::retouch) fn project_display_residual_with_hd_rois(
@@ -26,6 +27,7 @@ pub(in crate::retouch) fn project_display_residual_with_hd_rois(
     source: Frame,
     hd_details: &[HighResRoiDetail<'_>],
     flyaway: Option<FlyawayGuide<'_>>,
+    garment: Option<GarmentGuard<'_>>,
 ) -> Result<Frame> {
     let full_extent = [source.width, source.height];
     project_region_residual_with_hd_rois(
@@ -37,6 +39,7 @@ pub(in crate::retouch) fn project_display_residual_with_hd_rois(
         [0, 0],
         hd_details,
         flyaway,
+        garment,
     )
 }
 
@@ -57,6 +60,7 @@ pub(in crate::retouch) fn project_region_residual(
         origin,
         &[],
         None,
+        None,
     )
 }
 
@@ -70,6 +74,7 @@ pub(in crate::retouch) fn project_region_residual_with_hd_rois(
     origin: [u32; 2],
     hd_details: &[HighResRoiDetail<'_>],
     flyaway: Option<FlyawayGuide<'_>>,
+    garment: Option<GarmentGuard<'_>>,
 ) -> Result<Frame> {
     let (cw, ch) = (canonical.width as usize, canonical.height as usize);
     let (dw, dh) = (source.width as usize, source.height as usize);
@@ -163,10 +168,6 @@ pub(in crate::retouch) fn project_region_residual_with_hd_rois(
             spans
         })
         .collect();
-    let delta_at = |sx: usize, sy: usize, c: usize| {
-        let i = (sy * cw + sx) * 4 + c;
-        canonical.rgba[i] as f32 - reference_rgba[i] as f32
-    };
     source
         .rgba
         .par_chunks_exact_mut(dw * 4)
@@ -180,6 +181,13 @@ pub(in crate::retouch) fn project_region_residual_with_hd_rois(
             for x in active_spans[y / TILE].iter().cloned().flatten() {
                 let pixel = &mut row[x * 4..x * 4 + 4];
                 let cx = (origin[0] as f64 + x as f64 + 0.5) * scale_x - 0.5;
+                let veto = garment.as_ref().filter(|g| g.excluded(cx, cy));
+                let delta_at = |sx: usize, sy: usize, c: usize| {
+                    let i = sy * cw + sx;
+                    let offset = i * 4 + c;
+                    let delta = canonical.rgba[offset] as f32 - reference_rgba[offset] as f32;
+                    delta - veto.map_or(0.0, |g| g.delta(i, c).clamp(delta.min(0.0), delta.max(0.0)))
+                };
                 if shrink {
                     let (x0, x1) = (
                         (origin[0] as f64 + x as f64) * scale_x,

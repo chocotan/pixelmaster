@@ -5,7 +5,7 @@ use anyhow::Context;
 use anyhow::Result;
 #[cfg(feature = "wgpu-backend")]
 use pm_engine::backend::{
-    GpuRetouchKeepTexture, GpuRetouchOp, RetouchAtlasCacheMissError, RetouchAtlasHostSlices,
+    GpuRetouchOp, RetouchAtlasCacheMissError, RetouchAtlasHostSlices,
     RetouchBlendMode, RetouchColorSpace,
 };
 #[cfg(feature = "wgpu-backend")]
@@ -57,7 +57,7 @@ pub(in crate::retouch) fn apply_stage_to_cpu_input(
     let origin = cache.origin;
     let stage = if projected.is_some() { &mut projected } else { &mut cache.stages[stage_idx] };
     apply_single_stage_mem_at(
-        rgb, width, origin, stage_idx, stage, &mut cache.skin_masks, strengths, sub, view, strict_upstream, cancel,
+        rgb, width, origin, stage_idx, stage, cache.features.as_ref(), &mut cache.skin_masks, strengths, sub, view, strict_upstream, cancel,
     )
 }
 
@@ -141,7 +141,6 @@ struct CompositeControls<'a> {
     strengths: &'a [f32; COUNT],
     sub: SparseSubParams,
     wocan_keep: f32,
-    keep_texture: f32,
     view: View,
     strict_upstream: bool,
     interactive: bool,
@@ -158,7 +157,6 @@ struct CompositeViewport<'a> {
 #[cfg(feature = "wgpu-backend")]
 struct BuiltGpuOps<'a> {
     planned: Vec<PlannedGpuOp<'a>>,
-    ng_op_info: Option<(usize, f32)>,
 }
 
 #[cfg(feature = "wgpu-backend")]
@@ -179,16 +177,35 @@ fn plan_gpu512_stage<'a>(
         let cr = rr.min(cache.origin[0].saturating_add(base_w));
         let cb = rb.min(cache.origin[1].saturating_add(base_h));
         if cr <= cl || cb <= ct { continue; }
+        let role_scale = cache
+            .features
+            .as_ref()
+            .and_then(|f| {
+                f.rois(stage_idx)
+                    .get(entry.roi_idx)
+                    .map(|r| f.slot_stage_scale(r.slot, stage_id))
+            })
+            .unwrap_or(1.0);
+        if role_scale <= 1e-4 {
+            continue;
+        }
+        let eff_degree = (degree * role_scale).clamp(0.0, 100.0);
+        let mut eff_sub = controls.sub;
+        if role_scale < 0.9999 {
+            eff_sub.sxb_master *= role_scale;
+            eff_sub.flw_left *= role_scale;
+            eff_sub.flw_right *= role_scale;
+            eff_sub.sypt_left *= role_scale;
+            eff_sub.sypt_right *= role_scale;
+        }
         let edge_u32 = entry.edge as u32;
         let blend = resolve_roi_blend(
-            stage_id, degree, controls.wocan_keep, controls.sub, rois_len,
+            stage_id, eff_degree, controls.wocan_keep, eff_sub, rois_len,
             false, entry.wocan_512.is_some(), entry.multihead_masks_512.is_some(), false,
         );
         let (mask_f32, body_mask_f32) =
-            if matches!(blend.mode, RetouchBlendMode::ClothesTopBottom | RetouchBlendMode::Sxb) {
+            if matches!(blend.mode, RetouchBlendMode::Sxb) {
                 (None, Some(entry.mask_512.as_ref()))
-            } else if matches!(stage_id, StageId::HairFlyaway | StageId::HairStrand) {
-                (None, None)
             } else {
                 (Some(entry.mask_512.as_ref()), None)
             };
@@ -246,12 +263,11 @@ fn build_gpu_ops<'a>(
 ) -> Result<BuiltGpuOps<'a>> {
     let extent = [cache.base.width, cache.base.height];
     let mut planned: Vec<PlannedGpuOp<'a>> = Vec::with_capacity(24);
-    let (ng_idx, anchor_idx) = (StageId::FaceNeutralGray.index(), MAKEUP_PROTECT_ANCHOR.index());
-    let mut ng_op_info: Option<(usize, f32)> = None;
+    let anchor_idx = MAKEUP_PROTECT_ANCHOR.index();
     let (mut face_skin_modified, mut makeup_restored) = (false, false);
 
     for &stage_idx in &EXEC_ORDER {
-        let degree = controls.strengths[stage_idx];
+        let degree = crate::retouch::registry::square_roi_degree(stage_idx, controls.strengths[stage_idx]);
         if degree != 0.0 {
             anyhow::ensure!(degree.is_finite() && (0.0..=100.0).contains(&degree), "invalid retouch degree");
             let st = cache.stages[stage_idx].as_ref().context("missing retouch stage endpoint")?;
@@ -275,12 +291,12 @@ fn build_gpu_ops<'a>(
                     let deg_norm = (degree / 100.0).clamp(0.0, 1.0);
                     let key = splitmix_atlas_key(st.gpu_tag, 1, extent[0], extent[1], 0);
                     planned.push(lerp_endpoint_op(key, extent, deg_norm, ep.as_slice(), mask_slice));
-                    if stage_idx == ng_idx { ng_op_info = Some((planned.len() - 1, deg_norm)); }
                 }
                 StageData::Textured(_)
                 | StageData::Hyq(_)
                 | StageData::Qyd(_)
                 | StageData::QygV21(_)
+                | StageData::EyelidV2(_)
                 | StageData::SkinDbFlat(_)
                 | StageData::SkinDbStereo(_)
                 | StageData::SxbV2Fold(_)
@@ -289,6 +305,8 @@ fn build_gpu_ops<'a>(
                 | StageData::Wrinkles323(_)
                 | StageData::CwV6(_)
                 | StageData::HairSmooth(_)
+                | StageData::Teeth(_)
+                | StageData::Glasses(_)
                 | StageData::Jawline(_) => anyhow::bail!("stage requires native CPU byte composition"),
                 StageData::Full(Pixels::Disk { .. }) => anyhow::bail!("unexpected disk full stage in GPU compositor"),
                 StageData::Gpu512(batch) => {
@@ -310,7 +328,7 @@ fn build_gpu_ops<'a>(
             makeup_restored = true;
         }
     }
-    Ok(BuiltGpuOps { planned, ng_op_info })
+    Ok(BuiltGpuOps { planned })
 }
 
 #[cfg(feature = "wgpu-backend")]
@@ -329,12 +347,6 @@ fn submit_gpu_sequence(
             .unwrap_or([viewport.crop_rect_when_no_l3[2], viewport.crop_rect_when_no_l3[3]])
     });
     let l3_gpu_ms = viewport.live_l3.map_or(0.0, |f| f.gpu_ms);
-    let keep_tex_arg = built.ng_op_info.and_then(|(after_op_index, ng_degree)| {
-        let delta_kt = controls.keep_texture.clamp(0.0, 1.0) - 0.5;
-        (ng_degree > 1e-4 && delta_kt.abs() > 1e-3).then_some(GpuRetouchKeepTexture {
-            after_op_index, ng_degree, keep_texture: controls.keep_texture, face_mask_f32: None,
-        })
-    });
 
     let capture = trace::capture(cache, &built.planned, viewport.live_l3, [out_w, out_h], controls.interactive)?;
     let keys: Vec<u64> = built.planned.iter().map(|(k, _, _)| *k).collect();
@@ -347,7 +359,7 @@ fn submit_gpu_sequence(
     };
     let run_seq = |ops: &[GpuRetouchOp<'_>]| {
         engine.composite_retouch_sequence_rgba8_for_display(
-            extent, &cache.base.rgba, ops, keep_tex_arg.as_ref(), RetouchColorSpace::CanonicalSrgb,
+            extent, &cache.base.rgba, ops, None, RetouchColorSpace::CanonicalSrgb,
             l3_tuple, viewport.crop_rect_when_no_l3, viewport.display_extent,
         )
     };
@@ -367,11 +379,11 @@ fn submit_gpu_sequence(
 #[allow(clippy::too_many_arguments)]
 pub(in crate::retouch) fn execute_gpu_composite(
     engine: &dyn pm_engine::RenderBackend, cache: &Cache, makeup_assets: Option<&(u64, Arc<Vec<f32>>)>,
-    strengths: &[f32; COUNT], sub: SparseSubParams, wocan_keep: f32, keep_texture: f32, view: View,
+    strengths: &[f32; COUNT], sub: SparseSubParams, wocan_keep: f32, _keep_texture: f32, view: View,
     strict_upstream: bool, live_l3: Option<&Frame>, l2_offset: [u32; 2], interactive: bool,
     crop_rect_when_no_l3: [u32; 4], display_extent: Option<[u32; 2]>,
 ) -> Result<Frame> {
-    let controls = CompositeControls { strengths, sub, wocan_keep, keep_texture, view, strict_upstream, interactive };
+    let controls = CompositeControls { strengths, sub, wocan_keep, view, strict_upstream, interactive };
     let viewport = CompositeViewport { live_l3, l2_offset, crop_rect_when_no_l3, display_extent };
     let built = build_gpu_ops(cache, makeup_assets, &controls)?;
     submit_gpu_sequence(engine, cache, built, &controls, &viewport)

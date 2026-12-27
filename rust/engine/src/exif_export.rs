@@ -1,9 +1,9 @@
 //! Universal EXIF extraction and compact TIFF EXIF serialization for JPEG, PNG, and TIFF exports.
 //!
 //! Supports:
-//! - Lossless fast path for compact source EXIF blocks (JPEG APP1, PNG `eXIf`, HEIF).
-//! - Compact IFD0 + ExifIFD + GPS IFD repacking for TIFF-based RAWs whose raw container exceeds
-//!   the 64 KiB JPEG APP1 limit (ARW, CR2, NEF, DNG, ORF, RW2, TIFF).
+//! - Safe whitelisted IFD0 + ExifIFD + optional GPS IFD repacking for all JPEG, PNG, HEIF,
+//!   and TIFF-based RAW containers (ARW, CR2, NEF, DNG, ORF, RW2, TIFF), ALWAYS stripping
+//!   stale `IFD1` pre-retouch thumbnails and MakerNote blocks.
 //! - Streaming ISO BMFF metadata extraction for Canon CR3 (`moov` -> Canon `uuid` -> `CMT1`/`CMT2`/`CMT4`).
 //! - Universal fallback synthesis from decoded [`crate::ExifInfo`] metadata.
 //! - Always forces `Orientation = 1` (Normal) since exported pixels are already upright.
@@ -12,6 +12,13 @@ use crate::ExifInfo;
 use std::collections::BTreeMap;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
+
+/// Privacy and filtering controls for exported EXIF metadata blocks.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ExifExportOptions {
+    /// Omit `GPSInfo` (`0x8825`) location tags while preserving camera, lens, and exposure EXIF.
+    pub strip_gps: bool,
+}
 
 const MAX_EXIF_BLOCK_BYTES: usize = 65_520;
 const MAX_CR3_MOOV_BYTES: u64 = 8 * 1024 * 1024;
@@ -189,6 +196,13 @@ impl TiffExifBuilder {
             self.exif.insert(0xa001, TiffEntry::short(1)); // sRGB
         }
         let include_gps = self.gps.len() > 1;
+        if include_gps {
+            self.gps.entry(0x0000).or_insert_with(|| TiffEntry {
+                field_type: 1,
+                count: 4,
+                data: vec![2, 3, 0, 0],
+            });
+        }
         if !self.exif.is_empty() {
             self.ifd0.insert(TAG_EXIF_IFD_POINTER, TiffEntry::long(0));
         }
@@ -477,9 +491,13 @@ fn convert_kamadak_value(value: &exif::Value) -> Option<TiffEntry> {
     }
 }
 
-/// Repack a parsed [`exif::Exif`] (including large TIFF-based RAWs like ARW/NEF/CR2/DNG)
-/// into a compact, standards-compliant Little-Endian TIFF EXIF block (`<= 65,520` bytes).
-fn build_exif_tiff_from_parsed(parsed: &exif::Exif) -> Option<Vec<u8>> {
+/// Repack a parsed [`exif::Exif`] into a compact, standards-compliant Little-Endian TIFF EXIF
+/// block (`<= 65,520` bytes), strictly excluding `IFD1` stale thumbnails and MakerNote blocks,
+/// and optionally stripping `GPSInfo` (`0x8825`).
+fn build_exif_tiff_from_parsed(
+    parsed: &exif::Exif,
+    options: ExifExportOptions,
+) -> Option<Vec<u8>> {
     let mut builder = TiffExifBuilder::default();
     for field in parsed.fields() {
         if field.ifd_num != exif::In::PRIMARY {
@@ -502,7 +520,7 @@ fn build_exif_tiff_from_parsed(parsed: &exif::Exif) -> Option<Vec<u8>> {
                 }
             }
             exif::Context::Gps => {
-                if num <= 0x001f {
+                if !options.strip_gps && num <= 0x001f {
                     if let Some(entry) = convert_kamadak_value(&field.value) {
                         builder.gps.insert(num, entry);
                     }
@@ -516,7 +534,10 @@ fn build_exif_tiff_from_parsed(parsed: &exif::Exif) -> Option<Vec<u8>> {
 
 /// Streaming ISO BMFF parser for Canon CR3 (`ftyp crx `).
 /// Walks top-level boxes -> `moov` -> Canon metadata `uuid` (`85c0b687-...`) -> `CMT1`/`CMT2`/`CMT4`.
-fn extract_cr3_exif_tiff_bytes(source_path: &Path) -> Option<Vec<u8>> {
+fn extract_cr3_exif_tiff_bytes(
+    source_path: &Path,
+    options: ExifExportOptions,
+) -> Option<Vec<u8>> {
     let mut file = std::fs::File::open(source_path).ok()?;
     let file_len = file.metadata().ok()?.len();
     if file_len < 24 {
@@ -600,11 +621,13 @@ fn extract_cr3_exif_tiff_bytes(source_path: &Path) -> Option<Vec<u8>> {
             }
         }
     }
-    if let Some(raw) = cmt4 {
-        if let Some(entries) = parse_tiff_ifd_entries(raw, None) {
-            for (tag, entry) in entries {
-                if tag <= 0x001f {
-                    builder.gps.insert(tag, entry);
+    if !options.strip_gps {
+        if let Some(raw) = cmt4 {
+            if let Some(entries) = parse_tiff_ifd_entries(raw, None) {
+                for (tag, entry) in entries {
+                    if tag <= 0x001f {
+                        builder.gps.insert(tag, entry);
+                    }
                 }
             }
         }
@@ -671,40 +694,6 @@ fn extract_cr3_cmt_boxes(meta: &[u8]) -> (Option<&[u8]>, Option<&[u8]>, Option<&
     (cmt1, cmt2, cmt4)
 }
 
-/// Reset Primary IFD Orientation tag (`0x0112`, SHORT, count=1) in-place to `1` (Normal).
-fn reset_exif_orientation_to_normal(buf: &mut [u8]) {
-    let le = match buf.get(0..4) {
-        Some(b"II\x2a\x00") => true,
-        Some(b"MM\x00\x2a") => false,
-        _ => return,
-    };
-    let read_u16 = |b: &[u8], o: usize| -> Option<u16> {
-        let s: [u8; 2] = b.get(o..o + 2)?.try_into().ok()?;
-        Some(if le { u16::from_le_bytes(s) } else { u16::from_be_bytes(s) })
-    };
-    let read_u32 = |b: &[u8], o: usize| -> Option<u32> {
-        let s: [u8; 4] = b.get(o..o + 4)?.try_into().ok()?;
-        Some(if le { u32::from_le_bytes(s) } else { u32::from_be_bytes(s) })
-    };
-    let Some(ifd0) = read_u32(buf, 4).map(|v| v as usize) else { return };
-    let Some(count) = read_u16(buf, ifd0).map(|v| v as usize) else { return };
-    for i in 0..count {
-        let entry = ifd0 + 2 + i * 12;
-        if entry + 12 > buf.len() {
-            break;
-        }
-        if read_u16(buf, entry) == Some(TAG_ORIENTATION)
-            && read_u16(buf, entry + 2) == Some(3)
-            && read_u32(buf, entry + 4) == Some(1)
-        {
-            let one = if le { 1u16.to_le_bytes() } else { 1u16.to_be_bytes() };
-            buf[entry + 8] = one[0];
-            buf[entry + 9] = one[1];
-            break;
-        }
-    }
-}
-
 /// Parse source EXIF from any container supported by `kamadak-exif` OR Canon CR3 ISO BMFF.
 pub(crate) fn read_source_exif(source_path: &Path) -> Option<exif::Exif> {
     if let Ok(file) = std::fs::File::open(source_path) {
@@ -713,29 +702,37 @@ pub(crate) fn read_source_exif(source_path: &Path) -> Option<exif::Exif> {
             return Some(parsed);
         }
     }
-    let cr3_tiff = extract_cr3_exif_tiff_bytes(source_path)?;
+    let cr3_tiff = extract_cr3_exif_tiff_bytes(source_path, ExifExportOptions::default())?;
     exif::Reader::new().read_raw(cr3_tiff).ok()
 }
 
-/// Extract raw TIFF-header EXIF bytes from `source_path` (JPEG/PNG/TIFF/HEIF/CR3/ARW/NEF/CR2/DNG/etc.),
-/// resetting Primary IFD `Orientation` (`0x0112`) to `1` (Normal) so upright exported pixels are
-/// never double-rotated by viewers. Guaranteed `<= 65,520` bytes for JPEG APP1 compatibility.
-pub fn read_source_exif_tiff_bytes(source_path: &Path) -> Option<Vec<u8>> {
+/// Extract clean, repacked TIFF-header EXIF bytes from `source_path`
+/// (JPEG/PNG/TIFF/HEIF/CR3/ARW/NEF/CR2/DNG/etc.) with privacy filtering:
+/// - Always strips stale `IFD1` embedded thumbnails and MakerNote blocks (preventing unretouched
+///   image leaks inside EXIF).
+/// - Always resets `Orientation` (`0x0112`) to `1` (Normal) so upright exported pixels are never
+///   double-rotated by viewers.
+/// - Optionally omits `GPSInfo` (`0x8825`) when `options.strip_gps` is `true`.
+/// - Guaranteed `<= 65,520` bytes for JPEG APP1 compatibility.
+pub fn read_source_exif_tiff_bytes_with_options(
+    source_path: &Path,
+    options: ExifExportOptions,
+) -> Option<Vec<u8>> {
     if let Ok(file) = std::fs::File::open(source_path) {
         let mut reader = std::io::BufReader::new(file);
         if let Ok(parsed) = exif::Reader::new().read_from_container(&mut reader) {
-            let raw = parsed.buf();
-            if (16..=MAX_EXIF_BLOCK_BYTES).contains(&raw.len()) {
-                let mut buf = raw.to_vec();
-                reset_exif_orientation_to_normal(&mut buf);
-                return Some(buf);
-            }
-            if let Some(repacked) = build_exif_tiff_from_parsed(&parsed) {
+            if let Some(repacked) = build_exif_tiff_from_parsed(&parsed, options) {
                 return Some(repacked);
             }
         }
     }
-    extract_cr3_exif_tiff_bytes(source_path)
+    extract_cr3_exif_tiff_bytes(source_path, options)
+}
+
+/// Backward-compatible wrapper preserving camera/EXIF/GPS while always stripping stale `IFD1`
+/// pre-retouch thumbnails and normalizing `Orientation = 1`.
+pub fn read_source_exif_tiff_bytes(source_path: &Path) -> Option<Vec<u8>> {
+    read_source_exif_tiff_bytes_with_options(source_path, ExifExportOptions::default())
 }
 
 /// Universal fallback: synthesize a compact, valid TIFF-header EXIF block directly from
@@ -897,5 +894,34 @@ pub(crate) fn build_tiff_exif_subifd(exif_tiff: &[u8], subifd_offset: u32) -> Op
     exif_entries.insert(0xa001, TiffEntry::short(1));
     let mut out = Vec::with_capacity(ifd_serialized_size(&exif_entries) as usize);
     write_ifd(&mut out, &exif_entries, subifd_offset);
+    Some(out)
+}
+
+/// Build a self-contained Little-Endian GPSInfo sub-IFD rebased to `subifd_offset` for embedding
+/// inside a standalone exported TIFF file (referenced by IFD0 tag `34853` / `0x8825`).
+pub(crate) fn build_tiff_gps_subifd(exif_tiff: &[u8], subifd_offset: u32) -> Option<Vec<u8>> {
+    let parsed = exif::Reader::new().read_raw(exif_tiff.to_vec()).ok()?;
+    let mut gps_entries = BTreeMap::new();
+    for field in parsed.fields() {
+        if field.ifd_num != exif::In::PRIMARY || field.tag.context() != exif::Context::Gps {
+            continue;
+        }
+        let num = field.tag.number();
+        if num <= 0x001f {
+            if let Some(entry) = convert_kamadak_value(&field.value) {
+                gps_entries.insert(num, entry);
+            }
+        }
+    }
+    if gps_entries.len() <= 1 {
+        return None;
+    }
+    gps_entries.entry(0x0000).or_insert_with(|| TiffEntry {
+        field_type: 1,
+        count: 4,
+        data: vec![2, 3, 0, 0],
+    });
+    let mut out = Vec::with_capacity(ifd_serialized_size(&gps_entries) as usize);
+    write_ifd(&mut out, &gps_entries, subifd_offset);
     Some(out)
 }

@@ -19,8 +19,8 @@ use super::*;
         let mut results = Vec::new();
         for preset in [
             RetouchPreset::FaceTexturedSmooth,
-            RetouchPreset::FaceNeutralGray,
-            RetouchPreset::FaceBlemishLegacy,
+            RetouchPreset::FaceSkinUnify,
+            RetouchPreset::EyeRedness,
         ] {
             let paths = crate::model_paths::resolve_retouch_paths(&models, preset.key());
             let mut cpu = RetouchEndpointModel::new_research(preset, paths.clone())?;
@@ -134,7 +134,7 @@ use super::*;
     fn degree_zero_never_loads_ort_or_model() {
         // Bypass artifact construction solely for this unit test: any accidental
         // session initialization would try to open a deliberately nonexistent path.
-        for preset in [RetouchPreset::FaceTexturedSmooth, RetouchPreset::FaceNeutralGray, RetouchPreset::FaceBlemishLegacy] {
+        for preset in [RetouchPreset::FaceTexturedSmooth, RetouchPreset::FaceNeutralGrayFlat, RetouchPreset::FaceBlemish] {
             for prefer_cuda in [false, true] {
                 let mut model = RetouchEndpointModel { preset,
                     paths: RetouchPaths::from_model("/nonexistent/not-a-model.onnx"), session: None,
@@ -154,7 +154,7 @@ use super::*;
     #[test]
     fn endpoint_is_clipped_then_mixed_without_second_mask_or_linear_light() {
         let src = source();
-        for preset in [RetouchPreset::FaceTexturedSmooth, RetouchPreset::FaceNeutralGray, RetouchPreset::FaceBlemishLegacy] {
+        for preset in [RetouchPreset::FaceTexturedSmooth, RetouchPreset::FaceNeutralGrayFlat, RetouchPreset::FaceBlemish] {
             let prepared = PreparedEndpoint::from_raw(&src, vec![-1.0, 0.8, 2.0], preset).unwrap();
             assert_eq!(prepared.preset(), preset);
             assert_eq!(prepared.at(0.0).unwrap(), src);
@@ -179,7 +179,7 @@ use super::*;
         assert!(SourceRgb::new(1, 1, vec![0.0]).is_err());
         assert!(SourceRgb::new(1, 1, vec![0.0, f32::NAN, 1.0]).is_err());
         assert!(SourceRgb::new(1, 1, vec![0.0, 1.1, 1.0]).is_err());
-        assert!(PreparedEndpoint::from_raw(&source(), vec![0.0, f32::INFINITY, 0.0], RetouchPreset::FaceNeutralGray).is_err());
+        assert!(PreparedEndpoint::from_raw(&source(), vec![0.0, f32::INFINITY, 0.0], RetouchPreset::FaceSkinUnify).is_err());
     }
 
     #[test]
@@ -208,7 +208,7 @@ use super::*;
 
     #[test]
     fn full_100_degree_slider_is_linear_and_cached() {
-        let prepared = PreparedEndpoint::from_raw(&source(), vec![0.2, 0.6, 0.8], RetouchPreset::FaceNeutralGray).unwrap();
+        let prepared = PreparedEndpoint::from_raw(&source(), vec![0.2, 0.6, 0.8], RetouchPreset::FaceSkinUnify).unwrap();
         for d in [0.0, 25.0, 50.0, 75.0, 100.0] {
             let out = prepared.at(d).unwrap();
             for c in 0..3 {
@@ -220,7 +220,7 @@ use super::*;
 
     #[test]
     fn preset_keys_parse_and_unsupported_versions_are_rejected() {
-        let presets = [RetouchPreset::FaceTexturedSmooth, RetouchPreset::FaceNeutralGray, RetouchPreset::FaceBlemishLegacy];
+        let presets = [RetouchPreset::FaceTexturedSmooth, RetouchPreset::FaceNeutralGrayFlat, RetouchPreset::FaceBlemish];
         for preset in presets {
             assert_eq!(RetouchPreset::parse(preset.key()).unwrap(), preset);
         }
@@ -274,10 +274,10 @@ use super::*;
         assert_eq!(eye.canonical_prewarm_shape(), (256, 256));
         let flw = RetouchEndpointModel::new_research(RetouchPreset::FaceWrinkles, paths.clone())?;
         assert_eq!(flw.canonical_prewarm_shape(), (512, 512));
-        let roi_blemish = RetouchEndpointModel::new_research(RetouchPreset::FaceBlemishLegacy, paths.clone())?;
-        assert_eq!(roi_blemish.canonical_prewarm_shape(), (1024, 1024));
-        let tiled = RetouchEndpointModel::new_research(RetouchPreset::FaceTexturedSmooth, paths.clone())?;
-        assert_eq!(tiled.canonical_prewarm_shape(), (832, 832));
+        let neutral_flat = RetouchEndpointModel::new_research(RetouchPreset::FaceNeutralGrayFlat, paths.clone())?;
+        assert_eq!(neutral_flat.canonical_prewarm_shape(), (768, 768));
+        let aligned = RetouchEndpointModel::new_research(RetouchPreset::FaceTexturedSmooth, paths.clone())?;
+        assert_eq!(aligned.canonical_prewarm_shape(), (384, 320));
 
         // 2048px speculative dummy must be rejected explicitly.
         assert!(eye.prewarm_shape(2048, 2048).is_err());
@@ -363,7 +363,7 @@ use super::*;
         let multi = RetouchPreset::FaceBlemish;
         assert_eq!(multi.input_channels(), 4);
         assert_eq!(multi.output_channels(), 6);
-        assert_eq!(multi.model_bytes(), 27_636_076);
+        assert_eq!(multi.model_bytes(), 13_853_901);
         assert_eq!(RetouchPreset::EyeRedness.model_bytes(), 24_750_465);
 
         let base = std::env::temp_dir().join(format!("pm-ai-retouch-telemetry-{}", std::process::id()));

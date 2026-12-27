@@ -34,7 +34,9 @@ impl Session {
         interceptors.push(metrics_interceptor.clone());
         let materials = super::materials::MaterialServices::new(cache_hub.ram_budgets());
         let retouch_pool = retouch::model_pool::RetouchModelPool::global();
-        retouch_pool.ensure_reclaim_hook(&cache_hub.gpu_coordinator());
+        let gpu = cache_hub.gpu_coordinator();
+        retouch_pool.ensure_reclaim_hook(&gpu);
+        Self::register_standalone_ort_reclaim_hook(&gpu);
         let sync = RendererSyncState::default();
         #[cfg(feature = "wgpu-backend")]
         sync.raw_owned
@@ -157,10 +159,35 @@ impl Session {
     fn install_engine(&mut self, engine: Box<dyn RenderBackend>) -> Result<()> {
         #[cfg(feature = "wgpu-backend")]
         engine.set_node_cache_coordinator(Some(self.materials.cache.clone()))?;
-        self.retouch_pool
-            .ensure_reclaim_hook(&self.cache_hub.gpu_coordinator());
+        let gpu = self.cache_hub.gpu_coordinator();
+        self.retouch_pool.ensure_reclaim_hook(&gpu);
+        Self::register_standalone_ort_reclaim_hook(&gpu);
         self.engine = Some(engine);
         Ok(())
+    }
+
+    fn register_standalone_ort_reclaim_hook(
+        gpu: &Arc<crate::runtime::GlobalGpuBudgetCoordinator>,
+    ) {
+        use pm_render_contract::gpu_budget::GpuBudgetCoordinator;
+        let hook_id = format!("standalone_ort:{}", gpu.device_key().canonical_uuid_or_key());
+        gpu.register_keyed_reclaim_hook(
+            hook_id,
+            Arc::new(|| {
+                pm_ai::qyg_v21::unload_idle_session();
+                pm_ai::eyelid_v2::unload_idle_sessions();
+                pm_ai::skin_db::unload_idle_sessions();
+                pm_ai::sxb_v2::unload_idle_sessions();
+                pm_ai::jw_v6::unload_idle_sessions();
+                pm_ai::wrinkles_323::unload_idle_sessions();
+                pm_ai::clothes_wrinkle::unload_idle_sessions();
+                pm_ai::cw_v6::unload_idle_sessions();
+                crate::retouch::clear_wrinkles323_shared_cache();
+                // Standalone sessions do not report exact freed counts; return 0 so the
+                // bounded reclaim loop never spins when no tracked pool/engine freed bytes.
+                0
+            }),
+        );
     }
 
     #[cfg(feature="wgpu-backend")]
@@ -192,10 +219,12 @@ impl Session {
             let _ = self.retouch_pool.unload_idle_models(gpu.as_ref());
         }
         pm_ai::qyg_v21::unload_idle_session();
+        pm_ai::eyelid_v2::unload_idle_sessions();
         pm_ai::skin_db::unload_idle_sessions();
         pm_ai::sxb_v2::unload_idle_sessions();
         pm_ai::jw_v6::unload_idle_sessions();
         pm_ai::wrinkles_323::unload_idle_sessions();
+        pm_ai::clothes_wrinkle::unload_idle_sessions();
         pm_ai::cw_v6::unload_idle_sessions();
         crate::retouch::clear_wrinkles323_shared_cache();
         self.tools.ai_remove.unload_heavy_models();
@@ -230,20 +259,25 @@ impl Session {
 
     /// Reclaim idle analysis/retouch models and GPU staging/texture pools on idle, occlusion, or VRAM pressure.
     pub fn trim_idle_resources(&self, aggressive: bool) -> Result<bool> {
+        use pm_render_contract::gpu_budget::GpuBudgetCoordinator;
         let gpu = self.cache_hub.gpu_coordinator();
         crate::runtime::analysis_models::unload_idle_analysis_models_all();
         crate::runtime::analysis_models::unload_idle_analysis_models(&gpu);
-        for coord in crate::runtime::all_global_gpu_coordinators() {
-            let _ = self.retouch_pool.unload_idle_models(coord.as_ref());
+        if aggressive || gpu.pressure_trim_requested() {
+            for coord in crate::runtime::all_global_gpu_coordinators() {
+                let _ = self.retouch_pool.unload_idle_models(coord.as_ref());
+            }
+            let _ = self.retouch_pool.unload_idle_models(gpu.as_ref());
+            pm_ai::qyg_v21::unload_idle_session();
+            pm_ai::eyelid_v2::unload_idle_sessions();
+            pm_ai::skin_db::unload_idle_sessions();
+            pm_ai::sxb_v2::unload_idle_sessions();
+            pm_ai::jw_v6::unload_idle_sessions();
+            pm_ai::wrinkles_323::unload_idle_sessions();
+            pm_ai::clothes_wrinkle::unload_idle_sessions();
+            pm_ai::cw_v6::unload_idle_sessions();
+            crate::retouch::clear_wrinkles323_shared_cache();
         }
-        let _unloaded = self.retouch_pool.unload_idle_models(gpu.as_ref());
-        pm_ai::qyg_v21::unload_idle_session();
-        pm_ai::skin_db::unload_idle_sessions();
-        pm_ai::sxb_v2::unload_idle_sessions();
-        pm_ai::jw_v6::unload_idle_sessions();
-        pm_ai::wrinkles_323::unload_idle_sessions();
-        pm_ai::cw_v6::unload_idle_sessions();
-        crate::retouch::clear_wrinkles323_shared_cache();
         if let Some(engine) = self.engine.as_ref() {
             engine.trim_vram(aggressive)?;
         }
@@ -254,6 +288,7 @@ impl Session {
     /// cached zoom material, and trims resident legacy retouch sessions.
     pub fn trim_idle_resources_mut(&mut self, aggressive: bool) -> Result<bool> {
         self.tools.ai_remove.unload_heavy_models();
+        self.tools.local_ai_models.unload();
         self.retouch.clear_zoom_material();
         self.retouch.trim_resident_sessions(if aggressive { 0 } else { 2 });
         self.trim_idle_resources(aggressive)
@@ -266,6 +301,63 @@ impl Session {
     pub fn gpu_budget_snapshot(&self) -> pm_render_contract::gpu_budget::GpuBudgetSnapshot {
         use pm_render_contract::gpu_budget::GpuBudgetCoordinator;
         self.cache_hub.gpu_coordinator().snapshot()
+    }
+
+    /// Enter a scoped low-VRAM export guard enabling Tier-1 cache eviction and Tier-2 dynamic
+    /// safety floor backoff on this session's physical GPU for the guard's lifetime.
+    /// Ensures the physical WGPU adapter is bound first so the guard never attaches to a
+    /// pre-init placeholder coordinator before `open_for_export` creates the engine.
+    pub fn enter_export_vram_scope(
+        &mut self,
+    ) -> pm_render_contract::gpu_budget::GpuExportScopeGuard {
+        let _ = self.ensure_engine();
+        let gpu: Arc<dyn pm_render_contract::gpu_budget::GpuBudgetCoordinator> =
+            self.cache_hub.gpu_coordinator();
+        pm_render_contract::gpu_budget::GpuExportScopeGuard::enter(gpu)
+    }
+
+    /// Inspect the current 3-tier export VRAM plan for this session's physical GPU.
+    pub fn export_vram_plan(&self) -> pm_render_contract::gpu_budget::ExportVramPlan {
+        use pm_render_contract::gpu_budget::GpuBudgetCoordinator;
+        self.cache_hub.gpu_coordinator().export_vram_plan()
+    }
+
+    /// Tier-1 pre-export cache eviction: unload idle ORT sessions (analysis, retouch, RawNIND,
+    /// standalone endpoints, AI remove), trim cross-engine interactive preview/display/graph GPU
+    /// caches (excluding this export session's own resident sidecars), reclaim this session's
+    /// preview/graph/mip/idle textures, and re-query live physical VRAM headroom.
+    pub(crate) fn evict_caches_for_low_vram_export(
+        &mut self,
+        aggressive_self: bool,
+    ) -> pm_render_contract::gpu_budget::ExportVramPlan {
+        use pm_render_contract::gpu_budget::GpuBudgetCoordinator;
+        #[cfg(feature = "wgpu-backend")]
+        self.sync.raw_owned.unload_idle_model_for_export();
+        self.tools.ai_remove.unload_heavy_models();
+        self.retouch.clear_zoom_material();
+        self.retouch.trim_resident_sessions(if aggressive_self { 0 } else { 2 });
+        let gpu = self.cache_hub.gpu_coordinator();
+        crate::runtime::analysis_models::unload_idle_analysis_models_all();
+        crate::runtime::analysis_models::unload_idle_analysis_models(&gpu);
+        for coord in crate::runtime::all_global_gpu_coordinators() {
+            let _ = self.retouch_pool.unload_idle_models(coord.as_ref());
+        }
+        let _ = self.retouch_pool.unload_idle_models(gpu.as_ref());
+        pm_ai::qyg_v21::unload_idle_session();
+        pm_ai::eyelid_v2::unload_idle_sessions();
+        pm_ai::skin_db::unload_idle_sessions();
+        pm_ai::sxb_v2::unload_idle_sessions();
+        pm_ai::jw_v6::unload_idle_sessions();
+        pm_ai::wrinkles_323::unload_idle_sessions();
+        pm_ai::clothes_wrinkle::unload_idle_sessions();
+        pm_ai::cw_v6::unload_idle_sessions();
+        crate::retouch::clear_wrinkles323_shared_cache();
+        let self_owner = self.engine.as_ref().and_then(|e| e.gpu_budget_owner_id());
+        if let Some(engine) = self.engine.as_ref() {
+            let _ = engine.trim_vram_for_export();
+        }
+        let _ = gpu.trigger_export_eviction(self_owner.as_deref());
+        gpu.export_vram_plan()
     }
 }
 

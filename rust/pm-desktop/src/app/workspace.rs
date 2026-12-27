@@ -19,6 +19,7 @@ pub(super) struct SyncGroups {
     pub tone: bool,
     pub curves: bool,
     pub global: bool,
+    pub local_masks: bool,
     pub beauty_skin: bool,
     pub beauty_makeup: bool,
     pub beauty_reshape: bool,
@@ -30,6 +31,7 @@ impl SyncGroups {
             || self.tone
             || self.curves
             || self.global
+            || self.local_masks
             || self.beauty_skin
             || self.beauty_makeup
             || self.beauty_reshape
@@ -41,6 +43,7 @@ impl SyncGroups {
             tone: true,
             curves: true,
             global: true,
+            local_masks: true,
             beauty_skin: true,
             beauty_makeup: true,
             beauty_reshape: true,
@@ -61,6 +64,9 @@ impl SyncGroups {
         if self.global {
             out.push(tr("细节与特效"));
         }
+        if self.local_masks {
+            out.push(tr("局部蒙版"));
+        }
         if self.beauty_skin {
             out.push(tr("人像美肤"));
         }
@@ -79,6 +85,9 @@ pub(super) struct CopiedSettings {
     pub source_is_raw: bool,
     pub params: pm_engine::AdjustParams,
     pub curves: pm_engine::project::CurveBank,
+    pub local_curves: std::collections::HashMap<u8, pm_engine::project::CurveBank>,
+    pub local_masks: serde_json::Value,
+    pub mask_mode: pm_engine::project::MaskSyncMode,
     pub groups: SyncGroups,
     pub summary: String,
 }
@@ -107,6 +116,7 @@ pub(super) struct Workspace {
     pub(super) sync_scope: crate::filmstrip::BatchScope,
     pub(super) sync_hidden: bool,
     pub(super) sync_groups: SyncGroups,
+    pub(super) sync_mask_mode: pm_engine::project::MaskSyncMode,
     pub(super) copied: Option<CopiedSettings>,
     pub(super) last_batch_undo: Option<BatchUndo>,
     pub remove: Option<usize>,
@@ -114,6 +124,7 @@ pub(super) struct Workspace {
     pub(super) presets: Option<Vec<(PathBuf, EditPreset)>>,
     pub(super) delete_preset: Option<PathBuf>,
     pub shortcuts_help: bool,
+    pub diagnostics: crate::diagnostics::DiagnosticsModalState,
     pub(super) deferred_commit_at: Option<Instant>,
     pub(super) prev_tab_before_presets: Option<InspectorTab>,
 }
@@ -141,6 +152,15 @@ impl Desktop {
             || self.workspace.preset_name.is_some()
             || self.workspace.delete_preset.is_some()
             || self.workspace.shortcuts_help
+            || self.workspace.diagnostics.open
+    }
+
+    pub(crate) fn accepts_settings_shortcuts(&self, ctx: &egui::Context) -> bool {
+        self.photo().is_some()
+            && !self.dialog_open()
+            && !self.editor.masks.dragging()
+            && !crate::widgets::editing_text(ctx)
+            && !ctx.memory(|m| m.any_popup_open() || m.top_modal_layer().is_some())
     }
 
     pub(super) fn tool_panel_enabled(&self) -> bool {
@@ -427,6 +447,9 @@ impl Desktop {
     fn sync_liquify_base(&mut self) -> Option<crate::display::LiquifyBaseKey> {
         let size = self.editor.canvas.size?;
         self.editor.tools.set_size(size.width, size.height);
+        if !self.display.supports_live_liquify() {
+            return None;
+        }
         let target = self.editor.target();
         let photo = self
             .doc

@@ -125,24 +125,29 @@ fn gray_curve(@builtin(global_invocation_id) id: vec3u) {
     store_cell(id.xy,prev,mix(s,saturate(s+(v-s)*p.kernel.z),m));
 }
 fn cross2(a: vec2f,b: vec2f) -> f32 { return a.x*b.y-a.y*b.x; }
-// Both triangles have clip w=1. Their common edge belongs to the first triangle.
+// Both triangles have clip w=1 and share diagonal b<->c (wa == 0 in tri 1, wc2+wb == 1 in tri 2).
 fn projected_uv(ck: vec2f) -> vec2f {
     let a = p.corners01.xy;
     let b = p.corners01.zw;
     let c = p.corners23.xy;
     let d = p.corners23.zw;
     let det = cross2(a-b,c-b);
-    let wa = cross2(ck-b,c-b)/det;
-    let wc = cross2(a-b,ck-b)/det;
-    if wa+wc<=1. {
-        if min(wa,wc)<0. { return vec2f(-1.); }
-        return vec2f(wc,wa+wc);
+    if abs(det)>1e-12 {
+        let wa = cross2(ck-b,c-b)/det;
+        let wc = cross2(a-b,ck-b)/det;
+        if wa>=0. && wc>=0. && wa+wc<=1. {
+            return vec2f(wc,wa+wc);
+        }
     }
     let det2 = cross2(c-d,b-d);
-    let wc2 = cross2(ck-d,b-d)/det2;
-    let wb = cross2(c-d,ck-d)/det2;
-    if min(wc2,wb)<0. || wc2+wb>1. { return vec2f(-1.); }
-    return vec2f(1.-wb,wc2);
+    if abs(det2)>1e-12 {
+        let wc2 = cross2(ck-d,b-d)/det2;
+        let wb = cross2(c-d,ck-d)/det2;
+        if wc2>=0. && wb>=0. && wc2+wb<=1.+1e-5 {
+            return clamp(vec2f(1.-wb,wc2),vec2f(0.),vec2f(1.));
+        }
+    }
+    return vec2f(-1.);
 }
 fn blur_plane(img: texture_2d<f32>, uv: vec2f, delta: vec2f) -> f32 {
     if all(delta==vec2f(0.)) { return sample_plane(img,uv); }

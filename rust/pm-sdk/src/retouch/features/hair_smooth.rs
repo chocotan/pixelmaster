@@ -137,7 +137,7 @@ impl HairSmooth {
         let mut patches = Vec::new();
         for slot in 0..ctx.slot_count() {
             let id = ctx.slot_faces[slot];
-            if ctx.active_face.is_some_and(|v| v != id) {
+            if !ctx.face_selected(id) {
                 continue;
             }
             cancel.check()?;

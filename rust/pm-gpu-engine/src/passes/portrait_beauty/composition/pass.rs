@@ -117,7 +117,7 @@ impl CompositionPass {
                 }
                 Operation::Moisture {current,output}=> {
                     let params=MoistureParams {face_amount:plan.params.moisturize[0].max(0.),body_amount:plan.params.moisturize[1].max(0.),reserved:[0.;2]};
-                    self.moisture.encode_byte(device,encoder,get(*current),get(*output),&params,&MoistureInputs {beauty:inputs.beauty,source_precision:inputs.source_precision},&MoistureResources {buffers:a.buffers.iter().collect(),tables:&self.moisture_table,table_revision:1})?;
+                    self.moisture.encode_byte_for_canvas(device,encoder,get(*current),get(*output),&params,&MoistureInputs {beauty:inputs.beauty,source_precision:inputs.source_precision},&MoistureResources {buffers:a.buffers.iter().collect(),tables:&self.moisture_table,table_revision:1},plan.canvas)?;
                 }
             }
         }

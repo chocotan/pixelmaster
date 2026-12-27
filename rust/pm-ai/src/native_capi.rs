@@ -145,9 +145,7 @@ fn analysis_into_result(analysis: PhotoAnalysis, started: Instant) -> PmAnalysis
         slot_faces,
         // Qt builds its own person thumbnails from the face boxes.
         person_previews: _,
-        face_flows: _,
         face_smooth_flows: _,
-        body_slim_flows: _,
         body_shaping_materials: _,
     } = analysis;
     let face_count = context.faces.len().min(u32::MAX as usize) as u32;
@@ -517,9 +515,7 @@ mod tests {
             person_count: 0, face_mask_rgba: None, local_tone_bank: None, hat_mask: None, fine_masks: Default::default(),
             retouch_patches: Vec::new(), slot_faces: [-1; 4],
             person_previews: [None, None, None, None],
-            face_flows: Vec::new(),
             face_smooth_flows: Vec::new(),
-            body_slim_flows: Vec::new(),
             body_shaping_materials: Vec::new(),
         });
         let file = key.path().unwrap();

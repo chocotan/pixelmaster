@@ -127,7 +127,11 @@ pub fn combine_passerby_masks(
 }
 
 /// Bokeh-aware passerby mask composition: expands soft optical bokeh halos (`+0..+14px @ 1024px`)
-/// strictly for out-of-focus passersby (`sharpness_score < 0.55`) BEFORE hero mask subtraction.
+/// strictly for out-of-focus passersby (`sharpness_score < 0.55`).
+///
+/// Only excludes the eroded deep hero interior (leaving the outer boundary transition intact so
+/// downstream soft-alpha boundary refinement + LaMa Seam Shield cleanly erase touching rims and
+/// composite the refined hero back without leaving unremovable fringes).
 pub fn combine_passerby_masks_with_bokeh(
     width: u32,
     height: u32,
@@ -140,16 +144,11 @@ pub fn combine_passerby_masks_with_bokeh(
         let mut aligned: std::borrow::Cow<'_, GrayImage> = if m.dimensions() == (width, height) {
             std::borrow::Cow::Borrowed(m)
         } else {
-            std::borrow::Cow::Owned(image::imageops::resize(
-                m,
-                width,
-                height,
-                image::imageops::FilterType::Nearest,
-            ))
+            std::borrow::Cow::Owned(crate::guided_filter::resize_mask_bilinear(m, width, height))
         };
         let blur_t = bokeh_blur_factor(*sharpness_score);
         if blur_t > 0.01 {
-            let extra_r = (blur_t * 14.0 * (min_edge / 1024.0)).round() as u32;
+            let extra_r = (blur_t * 18.0 * (min_edge / 1024.0)).round() as u32;
             if extra_r > 0 {
                 aligned = std::borrow::Cow::Owned(crate::inpaint::dilate_disk_mask(
                     aligned.as_ref(),
@@ -183,23 +182,39 @@ pub fn combine_passerby_masks_with_bokeh(
             }
         }
     }
-    // Strictly subtract protected main-subject masks at exact pixel boundaries
-    // (no blind outward dilation that locks touching passerby rims outside work_mask).
-    for pm in protected_masks {
-        let aligned: std::borrow::Cow<'_, GrayImage> = if pm.dimensions() == (width, height) {
-            std::borrow::Cow::Borrowed(pm)
-        } else {
-            std::borrow::Cow::Owned(image::imageops::resize(
-                pm,
-                width,
-                height,
-                image::imageops::FilterType::Nearest,
-            ))
-        };
-        for y in 0..height {
-            for x in 0..width {
-                if aligned.get_pixel(x, y)[0] > 127 {
-                    combined.put_pixel(x, y, image::Luma([0]));
+    // Exclude only the eroded deep hero core (keeping the outer boundary transition band erasable
+    // so touching passerby rims are never locked outside LaMa before Seam Shield refines hero_alpha).
+    if !protected_masks.is_empty() && width > 0 && height > 0 {
+        let mut inv_solid = GrayImage::from_pixel(width, height, image::Luma([255]));
+        let mut any_solid = false;
+        for pm in protected_masks {
+            let aligned: std::borrow::Cow<'_, GrayImage> = if pm.dimensions() == (width, height) {
+                std::borrow::Cow::Borrowed(pm)
+            } else {
+                std::borrow::Cow::Owned(crate::guided_filter::resize_mask_bilinear(
+                    pm, width, height,
+                ))
+            };
+            for y in 0..height {
+                for x in 0..width {
+                    if aligned.get_pixel(x, y)[0] >= 235 {
+                        inv_solid.put_pixel(x, y, image::Luma([0]));
+                        any_solid = true;
+                    }
+                }
+            }
+        }
+        if any_solid {
+            let d_in_sq = crate::inpaint::edt_sq_2d(&inv_solid);
+            let core_erode = (min_edge * 0.008).clamp(4.0, 12.0);
+            let core_erode_sq = core_erode * core_erode;
+            let wu = width as usize;
+            for y in 0..height {
+                let row = y as usize * wu;
+                for x in 0..width {
+                    if d_in_sq[row + x as usize] > core_erode_sq {
+                        combined.put_pixel(x, y, image::Luma([0]));
+                    }
                 }
             }
         }

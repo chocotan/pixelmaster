@@ -42,10 +42,10 @@ impl TypedRenderCommand for RegionCommand {
             let params = session.prepare_materialized_recipe(recipe, self.neutral)?;
             session.diagnostics.timings.prepare_ms = started.elapsed().as_secs_f64() * 1000.0;
             let (fw, fh) = session.engine.as_ref().context("renderer unavailable")?.output_size(&backend_params(session,
-                &retouch::native_params(&params, session.config.retouch_models_dir.as_deref())))?;
+                &session.retouch_native_params(&params)))?;
             let ox = self.origin[0].min(fw.saturating_sub(1));
             let oy = self.origin[1].min(fh.saturating_sub(1));
-            let retouch = !self.neutral && retouch::enabled_with_dir(&params, session.config.retouch_models_dir.as_deref());
+            let retouch = !self.neutral && session.retouch_enabled(&params);
             let (cw, ch) = region_caps(retouch);
             let max_w = (fw - ox).min(cw);
             let max_h = (fh - oy).min(ch);
@@ -135,7 +135,7 @@ impl RegionRaster {
     fn new_inner(session: &Session, params: AdjustParams, full: [u32; 2], rect: [u32; 4], neutral: bool,
         interactive: bool, manual: bool, scaled: bool) -> Self {
         let [_, _, w, h] = rect;
-        let retouch = !neutral && retouch::enabled_with_dir(&params, session.config.retouch_models_dir.as_deref());
+        let retouch = !neutral && session.retouch_enabled(&params);
         let (cw, ch) = if scaled {
             (pm_render_contract::MAX_PREVIEW_WIDTH, pm_render_contract::MAX_PREVIEW_HEIGHT)
         } else {
@@ -195,13 +195,13 @@ impl TypedRenderCommand for RegionRaster {
                     session.render_retouch_models_with_mode(recipe, &self.params,
                         retouch::View::Region { x: fx, y: fy, width: fw, height: fh }, self.interactive)?
                 } else if self.scaled {
-                    let native = retouch::native_params(&self.params, session.config.retouch_models_dir.as_deref());
+                    let native = session.retouch_native_params(&self.params);
                     let hp = backend_params(session, &masks::strip_halide_vertical_stretch_if_pose(session.doc.analysis.as_deref(), &native));
                     run_with_renderer_retry(session, &hp, |engine| {
                         engine.render_scaled_region_rgba(self.full[0], self.full[1], fx, fy, fw, fh, &hp)
                     })?
                 } else {
-                    let native = retouch::native_params(&self.params, session.config.retouch_models_dir.as_deref());
+                    let native = session.retouch_native_params(&self.params);
                     let hp = backend_params(session, &masks::strip_halide_vertical_stretch_if_pose(session.doc.analysis.as_deref(), &native));
                     run_with_renderer_retry(session, &hp, |engine| engine.render_region_rgba(fx, fy, fw, fh, &hp))?
                 });

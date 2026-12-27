@@ -166,9 +166,7 @@ pub(super) fn decode_from_reader(key: &AnalysisCacheKey, reader: &mut impl Read,
         }
     }
 
-    let face_flows = read_flow_list(&mut tail, true)?;
     let face_smooth_flows = read_flow_list(&mut tail, false)?;
-    let body_slim_flows = read_flow_list(&mut tail, false)?;
     let body_shaping_materials = read_body_materials(
         &mut tail,
         &context.poses,
@@ -200,9 +198,7 @@ pub(super) fn decode_from_reader(key: &AnalysisCacheKey, reader: &mut impl Read,
         retouch_patches,
         slot_faces: std::array::from_fn(|i| slot_faces[i]),
         person_previews,
-        face_flows,
         face_smooth_flows,
-        body_slim_flows,
         body_shaping_materials,
     })
 }
@@ -277,9 +273,7 @@ pub(super) fn write_encoded(key: &AnalysisCacheKey, analysis: &PhotoAnalysis, ou
         tail.write_all(&(bytes.len() as u64).to_le_bytes())?;
         tail.write_all(bytes)?;
     }
-    write_flow_list(&mut tail, &analysis.face_flows, true)?;
     write_flow_list(&mut tail, &analysis.face_smooth_flows, false)?;
-    write_flow_list(&mut tail, &analysis.body_slim_flows, false)?;
     write_body_materials(&mut tail, &analysis.body_shaping_materials)?;
     write_typed_chunk(out, Some(&tail))?;
     out.flush()

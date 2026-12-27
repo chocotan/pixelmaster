@@ -21,6 +21,7 @@ RETIRED_RETOUCH = frozenset()
 # Native 1:1 retouch models that ship without a legacy .onnx.export.json sidecar.
 REPORTLESS_RETOUCH = frozenset(
     {
+        "face_neutral_gray",
         "face_wrinkles",
         "lip_wrinkles",
         "face_deoil",
@@ -77,10 +78,6 @@ RETOUCH_COMPANIONS: dict[str, tuple[tuple[str, ...], tuple[str, ...]]] = {
         ("face_wrinkles.template.bin",),
         (),
     ),
-    "face_neutral_gray.onnx": (
-        ("face_neutral_gray_flat.onnx", "face_neutral_gray_stereo.onnx", "face_neutral_gray.template.bin"),
-        (),
-    ),
     "face_neutral_gray_flat.onnx": (
         ("face_neutral_gray_stereo.onnx", "face_neutral_gray.template.bin"),
         (),
@@ -93,10 +90,22 @@ RETOUCH_COMPANIONS: dict[str, tuple[tuple[str, ...], tuple[str, ...]]] = {
         ("hair_smooth_detail.onnx",),
         (),
     ),
+    "eyelid_generator.onnx": (
+        ("eyelid_remover.onnx", "eyelid_gen.template.bin"),
+        ("eyelid_remover.onnx.export.json",),
+    ),
+    "glasses_glare.onnx": (
+        ("glasses_gate.onnx",),
+        (),
+    ),
 }
 
 # Runtime companion files required by custom models under models/custom/.
 CUSTOM_COMPANIONS: dict[str, tuple[tuple[str, ...], tuple[str, ...]]] = {
+    "body_parser.onnx": (
+        ("matting_refine.onnx", "person_role.onnx", "scene_pet_seg.onnx"),
+        ("matting_refine.onnx.export.json",),
+    ),
     "face_fluency_flow.onnx": (
         ("face_fluency_flow.template.bin",),
         (),
@@ -105,6 +114,12 @@ CUSTOM_COMPANIONS: dict[str, tuple[tuple[str, ...], tuple[str, ...]]] = {
 
 # Verified integrity pins for native 1:1 models and alignment templates staged under models/{custom,retouch}/.
 COMPANION_PINS: dict[str, tuple[int, str]] = {
+    "matting_refine.onnx": (12330392, "d4ce0ac32fc92f53cc9fa64a80972e4fce83de4f3d9aed6ee27955dd9995ce71"),
+    "matting_refine.onnx.export.json": (13178, "beb7cbf1080184a67536b72b0b17e4e886e148a01825561026d62f2a8dff4f41"),
+    "person_role.onnx": (3328315, "33cc7493acc572e41039f3f92af488bd65a211b55970d8483a936741e566690d"),
+    "scene_pet_seg.onnx": (9000894, "7a7d36bba88895ffe38c4c2521b6478ad93f794a9f7e48e6c43ad84cc6b03363"),
+    "eyelid_gen.template.bin": (1552, "5d7b42206ba5c96a73c128b0bb3ed1030509d44bb224a4900695c45d6144e8ac"),
+    "glasses_gate.onnx": (6109792, "d38472a7d1988a8deda08a50b815bf5889a823edd677384dceb0a12fb3d8d0db"),
     "face_fluency_flow.template.bin": (1552, "b35c16b1bc6a6555553f6c59e24796d38700f81054f235de8970c299bd4a7d49"),
     "lip_wrinkles.onnx": (24154392, "cb16f6859ac165ca9e357fede153fcac291a60aeded6a3a48c85afd987e92ee3"),
     "lip_wrinkles.template.bin": (1552, "a70b1f67f9e89d48190644fe0b711c786e89fef56aa443caaba9b6ee371e978e"),
@@ -116,8 +131,8 @@ COMPANION_PINS: dict[str, tuple[int, str]] = {
     "face_deoil.template.bin": (1136, "91425d08e72dcac1f6ca3e6f5436e88869583d920826358723ae9f98060dc5e9"),
     "face_deoil.onnx": (13008831, "7ac5dd4b6a894515ffc03346b341c2acc6bd10a834108d1ceb16c438ed958d07"),
     "face_neutral_gray.template.bin": (1552, "c539587dc1aa28aae0441fa42db065b1a3885b1a41fae591242998e28bc339ce"),
-    "face_neutral_gray_flat.onnx": (10507802, "bc80dc2e3b0f82628960967a51d7d31567f0f30a5e260c994b2784d4ed0a2026"),
-    "face_neutral_gray_stereo.onnx": (10511209, "0943a17617eee4ab3108bec1ae547a2155deab8afdadd6ef2b8c04fa15ac873e"),
+    "face_neutral_gray_flat.onnx": (10507802, "91365ec72701708b44d1d64981ab05ae2c2797b3073296b9c985c4f07ae52ba3"),
+    "face_neutral_gray_stereo.onnx": (10511209, "a964a03264a1ea3433f7b0792332de36c7e7dae22606bd070ee4b0759203121b"),
     "double_chin.template.bin": (1552, "47dac2f50869a85a6ecea8431af81a3fe616bd4b32249f699b3a089d828ec2cc"),
     "double_chin_fold.onnx": (10861018, "36a90182ba30b06c2b03f43871f80f3bf254dff45c3cb86683c741f4d476e8f2"),
     "double_chin_shadow.onnx": (10861018, "5a4b0439d5439248cf18915073a7458a5aca757ae31262177487a1e3523e877b"),

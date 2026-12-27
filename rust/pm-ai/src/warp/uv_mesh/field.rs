@@ -205,7 +205,7 @@ impl UvMeshField {
         fh: usize,
     ) -> Option<Self> {
         let pts194_raw = resolve_194_points(face, Some(frame))?;
-        let slots = collect_active_slots(p);
+        let mut slots = collect_active_slots(p);
         if slots.is_empty() {
             return None;
         }
@@ -217,6 +217,7 @@ impl UvMeshField {
         // Prefer Stage-1 predicted 3D yaw when available; otherwise estimate from bilateral cheek ratio.
         let d_l = dist2(pts194_raw[LM194_NOSE_ROOT], pts194_raw[LM194_TEMPLE_L]);
         let d_r = dist2(pts194_raw[LM194_NOSE_ROOT], pts194_raw[LM194_TEMPLE_R]);
+        let d_max = d_l.max(d_r).max(1e-6);
         let yaw_deg = face
             .pose_euler
             .map(|e| e[1])
@@ -226,17 +227,33 @@ impl UvMeshField {
                 yaw_ratio * 65.0
             });
         // Combine profile yaw damping with multi-face proximity attenuation.
-        let yaw_damp = (0.5 + 0.5 * (d_l.min(d_r) / d_l.max(d_r).max(1e-6)))
+        let yaw_damp = (0.5 + 0.5 * (d_l.min(d_r) / d_max))
             * multi_face_proximity_factor(&pts194_raw, neighbors);
-
-        let live_526 = expand_194_to_526(&pts194_pp, false, 0.1, yaw_deg, &atlas.ring_consts);
-        let scale_526 = expand_194_to_526(&pts194_raw, true, 0.1, yaw_deg, &atlas.ring_consts);
-        let v_scales = atlas.compute_vertex_scales(&scale_526);
 
         let dv = sub2(pts194_raw[LM194_TEMPLE_R], pts194_raw[LM194_TEMPLE_L]);
         let (sin_t, cos_t) = dv[1].atan2(dv[0]).sin_cos();
         let (fscale_x, fscale_y) = (fw as f32 / sw.max(1.0), fh as f32 / sh.max(1.0));
         let slim_fg_gain = face_foreground_gain(&pts194_raw, face.score, guard, fscale_x, fscale_y);
+
+        // Per-side 3/4-profile yaw coherence for jaw slimming: keeps unobstructed frontal / studio
+        // 3/4 cheeks bilaterally balanced while smoothly easing strongly turned-away far cheeks.
+        let side_profile_keep = |r: f32| {
+            let t = ((r - 0.18) / (0.52 - 0.18)).clamp(0.0, 1.0);
+            t * t * (3.0 - 2.0 * t)
+        };
+        let side_keep_l = side_profile_keep(d_l / d_max);
+        let side_keep_r = side_profile_keep(d_r / d_max);
+        for (_, strength, part) in &mut slots.face_slim {
+            match part {
+                PartMode::LeftHalf => *strength *= side_keep_l,
+                PartMode::RightHalf => *strength *= side_keep_r,
+                PartMode::Full => {}
+            }
+        }
+
+        let live_526 = expand_194_to_526(&pts194_pp, false, 0.1, yaw_deg, &atlas.ring_consts);
+        let scale_526 = expand_194_to_526(&pts194_raw, true, 0.1, yaw_deg, &atlas.ring_consts);
+        let v_scales = atlas.compute_vertex_scales(&scale_526);
 
         let mut live_field = [[0.0f32; 2]; NUM_VERTS];
         let (mut bx0, mut by0, mut bx1, mut by1) =
@@ -278,7 +295,7 @@ impl UvMeshField {
             }
             field.raster_group(
                 atlas, &live_field, &v_scales, slots, mode,
-                guard, group_damp, (sin_t, cos_t),
+                guard, group_damp, (sin_t, cos_t), (fscale_x, fscale_y),
             );
         }
         Some(field)
@@ -295,6 +312,7 @@ impl UvMeshField {
         guard: Option<&SemanticWarpGuard>,
         yaw_damp: f32,
         (sin_t, cos_t): (f32, f32),
+        (fscale_x, fscale_y): (f32, f32),
     ) {
         if slots.is_empty() {
             return;
@@ -366,18 +384,66 @@ impl UvMeshField {
                             dy *= keep;
                             if let Some(g) = guard {
                                 let (fx, fy) = (px_i as f32, py_i as f32);
-                                let allow = match mode {
-                                    // Match Engine B: preserve cheek-hugging hair continuity
-                                    // without `small_face_at` clipping; only protect teeth.
-                                    GuardMode::FaceShape => 1.0 - 0.90 * g.teeth_lock_at(fx, fy),
+                                let dst_allow = match mode {
+                                    // Preserve cheek-hugging hair & bilateral cheek-contact continuity while
+                                    // strictly protecting teeth and eyeglasses.
+                                    GuardMode::FaceShape => {
+                                        (1.0 - 0.90 * g.teeth_lock_at(fx, fy))
+                                            * (1.0 - 0.95 * g.glasses_lock_val_at(fx, fy))
+                                    }
                                     GuardMode::FaceSlim => g.face_slim_at(fx, fy),
                                     GuardMode::Mouth => {
                                         g.small_face_at(fx, fy)
                                             * (1.0 - 0.65 * g.teeth_lock_at(fx, fy))
+                                            * g.hand_occ_keep_at(fx, fy)
                                     }
                                 };
-                                dx *= allow;
-                                dy *= allow;
+                                let (tx, ty) = (dx * dst_allow, dy * dst_allow);
+                                let src_allow = if tx != 0.0 || ty != 0.0 {
+                                    let dfx = tx * fscale_x;
+                                    let dfy = ty * fscale_y;
+                                    let (mx, my) = (fx + 0.5 * dfx, fy + 0.5 * dfy);
+                                    let (ex_s, ey_s) = (fx + dfx, fy + dfy);
+                                    match mode {
+                                        GuardMode::FaceSlim => {
+                                            let mut src_k = g
+                                                .face_slim_src_keep_at(mx, my)
+                                                .min(g.face_slim_src_keep_at(ex_s, ey_s));
+                                            let hand_dst = g.hand_mask_at(fx, fy);
+                                            if hand_dst > 0.05 {
+                                                // Prevent hand/thumb pixels touching a slimmed cheek
+                                                // from sampling outward into pure background (no bite).
+                                                let bg_src = g
+                                                    .pure_bg_at(mx, my)
+                                                    .max(g.pure_bg_at(ex_s, ey_s));
+                                                let t = ((bg_src - 0.12) / (0.52 - 0.12)).clamp(0.0, 1.0);
+                                                let bg_s = t * t * (3.0 - 2.0 * t);
+                                                src_k *= (1.0 - hand_dst * bg_s).clamp(0.0, 1.0);
+                                            }
+                                            src_k
+                                        }
+                                        GuardMode::FaceShape => {
+                                            let mut src_k = 1.0 - 0.95 * g.glasses_lock_val_at(ex_s, ey_s);
+                                            let hand_dst = g.hand_mask_at(fx, fy);
+                                            if hand_dst > 0.05 {
+                                                let bg_src = g
+                                                    .pure_bg_at(mx, my)
+                                                    .max(g.pure_bg_at(ex_s, ey_s));
+                                                let t = ((bg_src - 0.12) / (0.52 - 0.12)).clamp(0.0, 1.0);
+                                                let bg_s = t * t * (3.0 - 2.0 * t);
+                                                src_k *= (1.0 - hand_dst * bg_s).clamp(0.0, 1.0);
+                                            }
+                                            src_k
+                                        }
+                                        GuardMode::Mouth => g
+                                            .hand_occ_keep_at(mx, my)
+                                            .min(g.hand_occ_keep_at(ex_s, ey_s)),
+                                    }
+                                } else {
+                                    1.0
+                                };
+                                dx = tx * src_allow;
+                                dy = ty * src_allow;
                             }
                             let dst = row_off + (px_i - ox) * 2;
                             chunk[dst] += dx;

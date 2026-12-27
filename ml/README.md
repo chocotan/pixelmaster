@@ -10,19 +10,23 @@
 ml/
 ├── README.md / pyproject.toml      # 本说明与 Python 依赖
 ├── config/<task>/                  # 小型、版本化的任务配置与类别映射
-├── core/                           # 公共训练底座（统一资产库查询、懒加载 Dataset、通用导出/损失）
+├── core/                           # 公共训练底座（统一资产库查询、模型生命周期库 model_registry.py、懒加载 Dataset、通用导出/损失）
 ├── tasks/<feature>/                # 新模型标准自包含目录（README.md / arch.py / teacher.py / dataset.py / train.py）
 ├── pipeline/                       # 公共数据建库、可视化浏览器（:8765）、抽样质检与配方工厂
 ├── train/                          # 现役过渡训练实现与 dataset_db.py（后续迁入 core/ 与 tasks/，禁增平铺脚本）
 ├── scripts/                        # 现役数据处理、建库、质检、浏览器与启动模板（后续迁入 pipeline/）
 ├── models/<model_id>/README.md     # 现役模型的接口合同、数据要求与训练说明（不含权重）
-├── eval/<feature>/                 # 本地复用评估脚本（eval_<feature>.py）与历次记录（records/<run_id>/，不提交）
+├── eval/                           # 本地统一双层评估体系与历次记录（不提交）
+│   ├── unified_eval.py             # 唯一统一双层评估入口（Layer 1 专属 50 图+191 实拍相似度 + Layer 2 真实 SDK 闭环）
+│   ├── unified_scorecard.md        # 自动汇总的现役模型全局评分总表
+│   └── <feature>/records/<run_id>/ # 历次评估指标与 4 套对比板（禁止覆盖旧记录）
 ├── legacy/                         # 历史已废弃脚本与退休模型文档归档（本地保留，不提交）
 ├── data/                           # 本地数据根目录（不提交）
 │   ├── catalog.sqlite              # 唯一统一资产总库（公开实拍 + 2K 合成专库统一登记）
+│   ├── model_registry.sqlite       # 唯一模型生命周期总库（6 表：训练台账/导出体检/双层评分/缺陷改进/上线门禁）
 │   ├── shared/<dataset_id>/        # 公开实拍原图原地存放（0 软链，原图仅存一次）
 │   ├── shared/comfy_pool/          # 2K 合成专库（features/<feature>/<YYYYMM>/ + sheets/ 拼图板）
-│   ├── eval_suites/                # 独立主验收集（代码级 SHA-256 隔离，永不进训练）
+│   ├── eval_suites/                # 每模型独立专属 50 图 eval_only 主验收集（<feature>_50/，SHA-256 写入 blocked_shas 永不进训练）
 │   ├── comfy_queue/                # 异步生产调度队列（queue.sqlite；训练脚本永不读队列库）
 │   └── cache/                      # 极轻量在线训练缓存（关键点与缩略图缓存）
 ├── runs/<task>/<run_id>/           # 本地训练日志、检查点、评估与导出（不提交）
@@ -35,7 +39,18 @@ ml/
 1. **单一总库与在线蒸馏**：所有训练数据统一登记至 `ml/data/catalog.sqlite`（`assets`、`asset_features`、`synthetic_meta`、`blocked_shas`、`training_snapshots` 五张核心表）。新训练统一采用在线蒸馏与轻量缓存（`ml/data/cache/`），不再预生成百 GB 级离线图像大包。
 2. **按功能查询、零泄漏隔离**：训练脚本统一通过 `ml/train/dataset_db.py`（`query_trainable(feature=..., ...)` / `--use-catalog-db`）按功能检索样本，不按景别查询，也永不直接读取生产队列 `ml/data/comfy_queue/queue.sqlite`。独立主验收集与测试集 SHA-256 永久写入 `blocked_shas` 硬隔离，合成图仅允许 `split='train'`。
 3. **Python 3.14 `forkserver` 防爆内存铁律**：Linux 下 Python 3.14 默认使用 `forkserver` 启动 DataLoader worker。所有 PyTorch `Dataset` **严禁**持有已打开的 SQLite 连接或 `np.memmap` 句柄（须在 `__getitem__` 懒加载并在 `__getstate__` 剔除，保证 `len(pickle.dumps(ds)) < 20_000_000`）。所有 GPU 训练统一在 `systemd-run --user --scope -p MemoryMax=30G --` 内存限额内运行。
-4. **标准训练启动与体检**：新训练统一通过 `ml/scripts/launch_fastlane_train.sh` 启动（自动注入 CUDA/cuDNN 库路径、绑定 GPU UUID、`MemoryMax=30G` 与 60 秒验活），并在每 4 轮（`epoch % 4 == 0`）不中断训练落盘 EMA 检查点执行全量验收集对照。
+4. **标准训练启动与开训前算法预审**：新训练统一通过 `ml/scripts/launch_fastlane_train.sh` 启动（自动注入 CUDA/cuDNN 库路径、绑定 GPU UUID、`MemoryMax=30G` 与 60 秒验活），并在每 4 轮（`epoch % 4 == 0`）不中断训练落盘 EMA 检查点执行全量验收集对照。**每次正式开训前必须先完成独立的训练脚本与算法预审**（逐项核查输入色序/归一化、数据泄漏隔离、翻转对称变换、掩码/损失项平衡、架构分辨率瓶颈、EMA 与导出一致性，以及与 Rust 推理前/后处理对齐），并完成教师色序（RGB/BGR）与数值范围实证探针、纯 FP32 精度核对、Oracle 自检损失 `≈ 0` 与靶点自检图目视确认，消除隐患后再占卡开训。
+
+## 模型生命周期数据库与统一双层验收规范
+
+1. **模型生命周期总库（`ml/data/model_registry.sqlite`）**：
+   - 采用与 `catalog.sqlite` 一致的极简 SQLite WAL 设计，由 `ml/core/model_registry.py` 维护 6 张核心表：`models`（现役模型档案与专属 50 图路径）、`model_runs`（训练时间/架构/数据快照/教师色序/血缘继承）、`model_artifacts`（导出 ONNX SHA-256/算子体检/6T CPU 测速）、`eval_records`（双层验收不可覆盖评分）、`model_issues`（缺陷根因分类/对比图证据/改进方案/修复闭环）与 `deployments`（上线/回退审计流水，含发布 Tag 与远程模型版本）。
+   - 直接集成至本地可视化浏览器 `http://127.0.0.1:8765/models`，支持一屏查看全部现役模型红黄绿状态、历代分数时间轴、问题闭环及 4 套对比图目视复核。
+2. **每模型专属 50 图 + 191 实拍双层统一评估（`ml/eval/unified_eval.py`）**：
+   - **专属 50 图**：每个现役功能在 `ml/data/eval_suites/<feature>_50/` 拥有独立 50 图 `eval_only` 主验收集（约 40 针对性正例 + 10 硬负例，原生 2K 独立种子现生，SHA-256 锁入 `blocked_shas` 零泄漏，禁止共用通用集）。
+   - **Layer 1（裸模型对教师相似度，剥离上游漏检）**：全量跑通专属 50 图（50/50，**核心主评门禁**）+ `example-arw/test/jpg/`（191/191，**实拍域泛化参考**），统一判门——修图/光流类 **`PASS`** 要求专属 50 图有效正例（`N >= 15`，不足标 `PENDING_50`）满足 `cos_med >= 0.85`（`p10 >= 0.70`）、`r_med ∈ [0.80, 1.20]`、`FP% <= 1.5%`、纯色 DC `<= 0.10 u8`、`zero_mask == 0`、`Erf=0 / BN=0 / IN=0`、ORT `< 1e-4`（且 191 参考集无明显全局误伤/偏色）。
+   - **Layer 2（真实 Rust `pm-sdk` 端到端闭环）**：统一调用 `target/release/examples/render`（真实蒙版、Refiner 与 GPU 混合）渲染实拍 RAW + 专属 50 图锚点 + Layer 1 最差 Top-5，产出 4 套对比板并自动回写 `model_registry.sqlite` 与 `ml/eval/unified_scorecard.md`。
+3. **FAIL 模型重训闭环与唯一强制上线门禁（`ml/scripts/promote_model.py`）**：对 `FAIL` 模型按「根因深度分析 → 编写改进方案与训练脚本 → 开训前独立算法预审 → 排队 GPU 训练 → 专属 50 图主评 + 191 图参考 + 与现役模型同图对比明显领先」闭环迭代（特殊任务可按物理本质微调门槛并留痕）。严禁手工 `cp` 模型覆盖 `models/`；上线替换必须走 `promote_model.py` 校验 `hygiene_pass == 1`、`verdict == 'PASS'` 且无未闭环 P0 缺陷，自动备份旧权重、核验 SHA-256 并登记 `deployments` 流水。
 
 ## 常用公开与本地工具入口
 
@@ -50,7 +65,10 @@ ml/
 | [`train/train_face_parsing.py`](train/train_face_parsing.py) | 22 类面部语义解析监督训练与 ONNX 导出 |
 | [`train/train_body_shaping.py`](train/train_body_shaping.py) · [`train/train_body_condition.py`](train/train_body_condition.py) · [`train/train_body_shaping_local.py`](train/train_body_shaping_local.py) | 全身塑形、条件路由与局部塑形公开监督训练与网络定义 |
 | `ml/train/dataset_db.py`（本地） | 统一资产总库 `ml/data/catalog.sqlite` 查询与回写接口 |
-| `ml/scripts/dataset_browser.py`（本地） | 本地可视化资产浏览、抽检与拉黑隔离服务（`http://127.0.0.1:8765`） |
+| `ml/core/model_registry.py` · `ml/scripts/model_registry_cli.py`（本地） | 模型生命周期数据库 `ml/data/model_registry.sqlite` SDK 与命令行管理 |
+| `ml/eval/unified_eval.py`（本地） | 唯一统一双层模型评估入口（自动回写 `model_registry.sqlite` 与 `unified_scorecard.md`） |
+| `ml/scripts/promote_model.py`（本地） | 强制上线门禁脚本（校验 `PASS` + 零 P0 缺陷 + 自动备份 + 登记 `deployments`） |
+| `ml/scripts/dataset_browser.py`（本地） | 本地可视化资产与模型库看板（数据浏览 `http://127.0.0.1:8765` + 模型看板 `/models`） |
 | `ml/scripts/comfy_qc_sampler.py`（本地） | 2K 合成专库每波抽样质检与拼图板生成 |
 | `ml/scripts/launch_fastlane_train.sh`（本地） | 现役在线训练统一启动器（内置 `MemoryMax=30G` 与 GPU 绑定） |
 
@@ -61,8 +79,16 @@ ml/
 python3 ml/scripts/download_datasets.py --list
 python3 ml/scripts/download_datasets.py --dataset ffhq
 
-# 启动本地统一资产可视化浏览器（需先构建本地 ml/data/catalog.sqlite）
+# 启动本地统一资产与模型库可视化浏览器（数据页 / 与模型看板 /models）
 python3 ml/scripts/dataset_browser.py --port 8765
+
+# 运行统一双层模型评估（自动回写 ml/data/model_registry.sqlite 与 unified_scorecard.md）
+python3 ml/eval/unified_eval.py --feature face_fluency --layer both --run-id unified_v1
+
+# 查询模型库状态、缺陷闭环与门禁上线
+python3 ml/scripts/model_registry_cli.py list
+python3 ml/scripts/model_registry_cli.py show face_fluency
+python3 ml/scripts/promote_model.py --feature <feature> --artifact-sha <sha256> --dry-run
 
 # 合成批次抽样质检（需本地配置好 comfy_pool 与 catalog.sqlite）
 python3 ml/scripts/comfy_qc_sampler.py --help

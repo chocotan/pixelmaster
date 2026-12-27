@@ -41,8 +41,8 @@ mod display_residual_tests {
             source_width: 96, source_height: 128, proxy_width: 96, proxy_height: 128,
             person_count: 1, face_mask_rgba: None, local_tone_bank: Some(bank), hat_mask: None, fine_masks: Default::default(),
             retouch_patches: vec![], slot_faces: [0, -1, -1, -1],
-            person_previews: std::array::from_fn(|_| None), face_flows: vec![],
-            face_smooth_flows: vec![], body_slim_flows: vec![], body_shaping_materials: vec![],
+            person_previews: std::array::from_fn(|_| None),
+            face_smooth_flows: vec![], body_shaping_materials: vec![],
         });
         let cache = session.retouch.cache_mut(View::Preview).unwrap();
         cache.features = Some(features::Context::new(analysis, &params, (96, 128))?);
@@ -78,7 +78,7 @@ mod display_residual_tests {
                 repeated.iter().map(|x| x.to_bits()).collect::<Vec<_>>());
         }
         let mut stale = strengths;
-        stale[StageId::FaceBlemishLegacy.index()] = 50.0;
+        stale[StageId::FaceBlemish.index()] = 50.0;
         assert!(apply_stage_to_cpu_input(cache, &mut original.clone(), idx, &stale, sub,
             View::Preview, true, &cancel).is_err());
         assert!(matches!(&cache.stages[idx].as_ref().unwrap().data, StageData::Gpu512(_)));

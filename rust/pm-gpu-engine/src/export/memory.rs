@@ -1,6 +1,17 @@
 use super::{SourceDescriptor, SourceWindow, Tile};
 use anyhow::{ensure, Context, Result};
 
+/// Adaptive per-tile tracked GPU working budget (`384 MiB -> 256 MiB -> 192 MiB -> 128 MiB -> 96 MiB`)
+/// scaled cleanly to current physical VRAM headroom while staying within `DEFAULT_TEXTURE_BUDGET`.
+pub fn adaptive_export_gpu_limit(
+    physical_free_bytes: Option<u64>,
+    tier: &pm_render_contract::gpu_budget::GpuBudgetTierConfig,
+) -> u64 {
+    tier.export_vram_plan(physical_free_bytes)
+        .max_tile_gpu_budget_bytes
+        .clamp(64 * 1024 * 1024, crate::texture_pool::DEFAULT_TEXTURE_BUDGET)
+}
+
 /// Conservative caller ledger; include proxies, sidecars, idle pool entries and non-pool GPU buffers.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct ResourceRequirements {

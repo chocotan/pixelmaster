@@ -11,6 +11,10 @@ pub(super) const FORMATS: [(&str, &str); 4] = [
 ];
 const FILE: &str = ".pm_export_prefs_v1.json";
 
+fn default_true() -> bool {
+    true
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 pub(super) struct Preferences {
     pub custom: bool,
@@ -21,6 +25,10 @@ pub(super) struct Preferences {
     pub suffix: String,
     #[serde(default)]
     pub overwrite: bool,
+    #[serde(default = "default_true")]
+    pub include_metadata: bool,
+    #[serde(default)]
+    pub strip_gps: bool,
 }
 
 impl Default for Preferences {
@@ -42,6 +50,8 @@ impl Default for Preferences {
                 quality: 95,
                 suffix: String::new(),
                 overwrite: false,
+                include_metadata: true,
+                strip_gps: false,
             })
     }
 }

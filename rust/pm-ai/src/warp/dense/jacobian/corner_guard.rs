@@ -80,9 +80,21 @@ pub(in crate::warp::dense) fn enforce_corner_fold_and_convergence_guard(
     step_x: f32,
     step_y: f32,
 ) {
+    enforce_corner_fold_and_convergence_guard_with_pin(xy, w, h, step_x, step_y, None);
+}
+
+pub(in crate::warp::dense) fn enforce_corner_fold_and_convergence_guard_with_pin(
+    xy: &mut [f32],
+    w: usize,
+    h: usize,
+    step_x: f32,
+    step_y: f32,
+    pin_mask: Option<&[u8]>,
+) {
     if w < 2 || h < 2 || xy.len() < w * h * 2 {
         return;
     }
+    let pin = pin_mask.filter(|m| m.len() == w * h);
     let inv_sx = 1.0 / step_x.max(1e-3);
     let inv_sy = 1.0 / step_y.max(1e-3);
     let grid = CornerGrid {
@@ -142,6 +154,9 @@ pub(in crate::warp::dense) fn enforce_corner_fold_and_convergence_guard(
             1.0f32
         };
         for &(px, py) in &active_pts {
+            if pin.is_some_and(|m| m[py * w + px] != 0) {
+                continue;
+            }
             let (mut sx, mut sy, mut cnt) = (0.0f32, 0.0f32, 0.0f32);
             for dy in -1isize..=1 {
                 let ny = (py as isize + dy).clamp(0, h as isize - 1) as usize;

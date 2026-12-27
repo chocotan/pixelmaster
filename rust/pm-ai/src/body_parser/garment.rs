@@ -179,6 +179,7 @@ impl PersonCrop {
         original: [u32; 4],
         crossed: ClippedEdges,
         stride: u32,
+        ownership: Option<&super::instance_partition::OwnershipMap>,
         bank: &mut BankWriter,
         background: &mut [f32],
     ) -> Result<()> {
@@ -215,12 +216,16 @@ impl PersonCrop {
                 if other >= 128 {
                     continue;
                 }
+                let own_w = ownership.map_or(1.0, |o| o.sample_weight(slot, px, row));
+                if own_w <= 0.0 {
+                    continue;
+                }
                 let i = r_idx * w + col;
                 let cov = if has_side_clip {
                     self.person_coverage(x, y)?
                 } else {
                     self.garment_coverage(x, y)?
-                };
+                } * own_w;
                 let alpha = quantize(cov).saturating_sub(other);
                 candidate[i] = alpha;
                 if alpha < 128 {
@@ -259,13 +264,17 @@ impl PersonCrop {
             let (col, r_idx) = (i % w, i / w);
             let (x, y) = (left + col as u32, start + r_idx as u32);
             let pixel = (y * stride + x) as usize;
+            let own_w = ownership.map_or(1.0, |o| o.sample_weight(slot, x, y));
+            if own_w <= 0.0 {
+                continue;
+            }
             let other = competing(bank, pixel);
             let bank = bank.slot_mut(pixel, slot);
             let base = 0;
             let inside_original = x >= x0 && x < x1 && y >= y0 && y < edge;
             if inside_original {
-                let garment_alpha =
-                    quantize(self.garment_coverage(xs[col], ys[r_idx])?).saturating_sub(other);
+                let garment_alpha = quantize(self.garment_coverage(xs[col], ys[r_idx])? * own_w)
+                    .saturating_sub(other);
                 if garment_alpha > 0 {
                     let inset = x
                         .saturating_sub(x0)
@@ -292,7 +301,7 @@ impl PersonCrop {
                     let side_inset = x.saturating_sub(x0).min(x1.saturating_sub(x + 1));
                     if side_inset < fade {
                         let border = 1.0 - side_inset as f32 / fade as f32;
-                        let skin_raw = quantize(self.body_skin_coverage(xs[col], ys[r_idx])?)
+                        let skin_raw = quantize(self.body_skin_coverage(xs[col], ys[r_idx])? * own_w)
                             .saturating_sub(other);
                         let skin_add = ((skin_raw as f32 * border).round() as u8).min(alpha);
                         if skin_add > 0 {
@@ -311,13 +320,13 @@ impl PersonCrop {
                     (y - start).min(fade) as f32 / fade as f32
                 };
                 let person_add = (alpha as f32 * top_fade).round() as u8;
-                let clothes_raw =
-                    quantize(self.garment_coverage(xs[col], ys[r_idx])?).saturating_sub(other);
+                let clothes_raw = quantize(self.garment_coverage(xs[col], ys[r_idx])? * own_w)
+                    .saturating_sub(other);
                 let clothes_add = ((clothes_raw as f32 * top_fade).round() as u8).min(person_add);
                 bank[base + PERSON] = bank[base + PERSON].max(person_add);
                 bank[base + CLOTHES] = bank[base + CLOTHES].max(clothes_add);
                 if has_side_clip {
-                    let skin_raw = quantize(self.body_skin_coverage(xs[col], ys[r_idx])?)
+                    let skin_raw = quantize(self.body_skin_coverage(xs[col], ys[r_idx])? * own_w)
                         .saturating_sub(other);
                     let skin_add = ((skin_raw as f32 * top_fade).round() as u8).min(person_add);
                     bank[base + BODY_SKIN] = bank[base + BODY_SKIN].max(skin_add);

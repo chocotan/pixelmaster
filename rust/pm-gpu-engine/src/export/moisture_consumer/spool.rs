@@ -44,10 +44,6 @@ impl PlaneSpool {
         edge: u32,
         reservation: Arc<Reservation>,
     ) -> Result<Self> {
-        ensure!(
-            cfg!(unix),
-            "consumer private spool requires verified Unix file ownership"
-        );
         let backing = crate::private_spool::Backing::create(path)?;
         let spool = Self {
             backing,

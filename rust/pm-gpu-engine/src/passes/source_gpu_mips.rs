@@ -46,7 +46,6 @@ impl SourcePyramid {
             let mut cur_h = first.height;
             let mut cur_mip = first.mip;
             let mut cur_px: Vec<[f32; 4]> = bytemuck::cast_slice::<u8, [f32; 4]>(&first.bytes).to_vec();
-            let mut transfers = Vec::new();
             let pack_f16 = |pixels: &[[f32; 4]]| -> Vec<u8> {
                 let mut out = vec![0u8; pixels.len() * 8];
                 let threads = std::thread::available_parallelism()
@@ -79,28 +78,73 @@ impl SourcePyramid {
                 }
                 out
             };
+            let should_defer_gpu_mips = pool.should_defer_preview_mips();
+            let sync_each_mip = pool.is_pressure_or_export_active();
+            let write_mip_striped = |tex: &mut PoolTexture, pool: &mut TexturePool, f16_bytes: &[u8], w: u32, h: u32| -> Result<()> {
+                const STRIP_ROWS: u32 = 512;
+                let row_bytes = w as usize * 8;
+                let mut y = 0u32;
+                while y < h {
+                    let strip_h = STRIP_ROWS.min(h - y);
+                    let start = y as usize * row_bytes;
+                    let end = (y + strip_h) as usize * row_bytes;
+                    let mut transfer = pool.reserve_transfer((end - start) as u64)?;
+                    ctx.queue.write_texture(
+                        wgpu::TexelCopyTextureInfo {
+                            texture: &tex.texture,
+                            mip_level: 0,
+                            origin: wgpu::Origin3d { x: 0, y, z: 0 },
+                            aspect: wgpu::TextureAspect::All,
+                        },
+                        &f16_bytes[start..end],
+                        wgpu::TexelCopyBufferLayout {
+                            offset: 0,
+                            bytes_per_row: Some(row_bytes as u32),
+                            rows_per_image: Some(strip_h),
+                        },
+                        wgpu::Extent3d {
+                            width: w,
+                            height: strip_h,
+                            depth_or_array_layers: 1,
+                        },
+                    );
+                    let idx = ctx.queue.submit([]);
+                    pool.confirm_upload(
+                        std::slice::from_mut(tex),
+                        std::slice::from_mut(&mut transfer),
+                    );
+                    if sync_each_mip {
+                        ctx.device.poll(wgpu::Maintain::WaitForSubmissionIndex(idx));
+                    }
+                    drop(transfer);
+                    y += strip_h;
+                }
+                Ok(())
+            };
             let result = (|| {
-                let first_f16 = pack_f16(&cur_px);
-                let transfer = pool.reserve_transfer(first_f16.len() as u64)?;
-                let tex = pool.acquire(&ctx.device, TextureKey {
-                    width: cur_w, height: cur_h, format: wgpu::TextureFormat::Rgba16Float,
-                })?;
-                write_f16(&ctx.queue, &tex.texture, cur_w, cur_h, &first_f16, 8);
-                transfers.push(transfer);
-                textures.push(tex);
+                if !should_defer_gpu_mips {
+                    let first_f16 = pack_f16(&cur_px);
+                    let mut tex = pool.acquire(&ctx.device, TextureKey {
+                        width: cur_w, height: cur_h, format: wgpu::TextureFormat::Rgba16Float,
+                    })?;
+                    let upload_res = write_mip_striped(&mut tex, pool, &first_f16, cur_w, cur_h);
+                    textures.push(tex);
+                    upload_res?;
+                }
                 cache.push(first);
                 while !(cur_w == 1 && cur_h == 1) {
                     (cur_px, cur_w, cur_h) = downsample(&cur_px, cur_w, cur_h);
                     cur_mip += 1;
-                    let transfer = pool.reserve_transfer(u64::from(cur_w) * u64::from(cur_h) * 8)?;
-                    let tex = pool.acquire(&ctx.device, TextureKey {
-                        width: cur_w, height: cur_h, format: wgpu::TextureFormat::Rgba16Float,
-                    })?;
-                    let f16_bytes = pack_f16(&cur_px);
+                    if !should_defer_gpu_mips {
+                        let f16_bytes = pack_f16(&cur_px);
+                        let mut tex = pool.acquire(&ctx.device, TextureKey {
+                            width: cur_w, height: cur_h, format: wgpu::TextureFormat::Rgba16Float,
+                        })?;
+                        let upload_res = write_mip_striped(&mut tex, pool, &f16_bytes, cur_w, cur_h);
+                        textures.push(tex);
+                        upload_res?;
+                    }
                     let f32_bytes: Vec<u8> = bytemuck::cast_slice::<[f32; 4], u8>(&cur_px).to_vec();
-                    write_f16(&ctx.queue, &tex.texture, cur_w, cur_h, &f16_bytes, 8);
-                    transfers.push(transfer);
-                    textures.push(tex);
                     cache.push(SourceUpload {
                         bytes: f32_bytes.into(),
                         width: cur_w,
@@ -112,10 +156,6 @@ impl SourcePyramid {
                 }
                 ctx.check()
             })();
-            if !textures.is_empty() {
-                ctx.queue.submit([]);
-                pool.confirm_upload(&mut textures, &mut transfers);
-            }
             if let Err(error) = result.and_then(|_| ctx.check()) {
                 for texture in textures { pool.discard(texture); }
                 return Err(error);

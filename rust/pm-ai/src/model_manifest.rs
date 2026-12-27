@@ -364,6 +364,12 @@ impl LocalPin {
 pub(crate) fn ensure_not_retired(filename: &str) -> Result<()> {
     use crate::analysis_models::AnalysisModelKind;
     anyhow::ensure!(
+        !AnalysisModelKind::Landmark142.descriptor().retired_filenames.contains(&filename),
+        "旧关键点模型 {filename} 已退休，请安装 {} 和 {}；不支持静默重定向",
+        AnalysisModelKind::Landmark142.filename(),
+        AnalysisModelKind::LandmarkExt52.filename()
+    );
+    anyhow::ensure!(
         !AnalysisModelKind::Pose.descriptor().retired_filenames.contains(&filename),
         "旧姿态模型 {filename} 已退休，请更新模型包并安装 {} 和 {}；不支持静默重定向",
         AnalysisModelKind::PersonDetector.filename(),
@@ -582,7 +588,7 @@ mod tests {
     #[test]
     fn embedded_manifest_is_valid_and_complete() {
         let manifest = manifest().unwrap();
-        assert_eq!(manifest.models.len(), 25);
+        assert_eq!(manifest.models.len(), 23);
         for filename in ["body_condition.onnx", "body_shaping.onnx", "body_shaping_local.onnx"] {
             let model = manifest.models.iter().find(|model| model.filename == filename).unwrap();
             assert!(!model.required);
@@ -594,7 +600,7 @@ mod tests {
         assert!(condition.source.revision.contains(crate::body_condition_v1::INPUT_VERSION));
         assert!(condition.compliance.notes.contains("models/custom/body_condition.onnx"));
         for id in ["pm-landmark-142", "pm-landmark-ext52"] {
-            assert!(manifest.models.iter().any(|model| model.id == id && !model.required));
+            assert!(manifest.models.iter().any(|model| model.id == id && model.required));
         }
         assert_eq!(
             manifest
@@ -602,16 +608,12 @@ mod tests {
                 .iter()
                 .filter(|model| model.required)
                 .count(),
-            6
+            7
         );
         assert!(manifest
             .models
             .iter()
             .any(|model| model.id == "scrfd-2.5g-bnkps" && model.required));
-        assert!(manifest
-            .models
-            .iter()
-            .any(|model| model.id == "insightface-2d106" && model.required));
         assert!(manifest
             .models
             .iter()
@@ -630,10 +632,10 @@ mod tests {
 
     #[test]
     fn artifact_dependency_digest_is_order_independent_and_revision_sensitive() {
-        let models = ["scrfd_2.5g_bnkps.onnx", "landmark_2d106.onnx"];
+        let models = ["scrfd_2.5g_bnkps.onnx", "pm_landmark_142.onnx"];
         let forward = artifact_dependency_digest(&models, "geometry-v1", "schema-v1").unwrap();
         let reverse = artifact_dependency_digest(
-            &["landmark_2d106.onnx", "scrfd_2.5g_bnkps.onnx"],
+            &["pm_landmark_142.onnx", "scrfd_2.5g_bnkps.onnx"],
             "geometry-v1",
             "schema-v1",
         )
@@ -641,7 +643,7 @@ mod tests {
         let duplicate = artifact_dependency_digest(
             &[
                 "scrfd_2.5g_bnkps.onnx",
-                "landmark_2d106.onnx",
+                "pm_landmark_142.onnx",
                 "scrfd_2.5g_bnkps.onnx",
             ],
             "geometry-v1",

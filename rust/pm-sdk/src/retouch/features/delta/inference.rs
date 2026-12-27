@@ -638,6 +638,82 @@ pub(super) fn collect_or_compute_rois_512(
         let input =
             resized_source_for_stage(cache, stage, strengths, sub, running_rgb, rect, edge)?;
         trace_cpu_phase(stage_id, "source_resize", source_started, 0.0);
+        if stage_id == StageId::BodySkinUnify {
+            flush_roi_batch_512(
+                model.as_deref_mut(),
+                outputs,
+                cache,
+                stage_id,
+                edge,
+                &mut batch,
+                completed,
+                &mut out,
+                &mut raw_wrinkles,
+                cancel,
+            )?;
+            let ref_roi = cache
+                .features
+                .as_ref()
+                .and_then(|ctx| ctx.body_skin_unify_ref_roi(roi.slot));
+            let Some(ref_roi) = ref_roi else {
+                continue;
+            };
+            let ref_rect = [
+                ref_roi.rect[0].saturating_sub(origin[0]),
+                ref_roi.rect[1].saturating_sub(origin[1]),
+                ref_roi.rect[2].saturating_sub(origin[0]).min(w),
+                ref_roi.rect[3].saturating_sub(origin[1]).min(h),
+            ];
+            if ref_rect[2] <= ref_rect[0] || ref_rect[3] <= ref_rect[1] {
+                continue;
+            }
+            let ref_mask = roi_mask_cached_with_gate(cache, ref_roi, ref_rect, edge, false)?;
+            if !ref_mask.any_nonzero {
+                continue;
+            }
+            let ref_input =
+                resized_source_for_stage(cache, stage, strengths, sub, running_rgb, ref_rect, edge)?;
+            let m = model
+                .as_deref_mut()
+                .context("retouch model missing for body_skin_unify stage")?;
+            let prepare_started = Instant::now();
+            let ort_before = m.inference_ms();
+            let prepared = m.prepare_masked_with_ref(
+                &input,
+                &cached_mask.mask_512,
+                &ref_input,
+                &ref_mask.mask_512,
+                cached_mask.preserved_512.as_ref(),
+            )?;
+            trace_cpu_phase(
+                stage_id,
+                "endpoint_prepare",
+                prepare_started,
+                m.inference_ms() - ort_before,
+            );
+            let delta: Vec<f32> = prepared
+                .endpoint()
+                .pixels()
+                .iter()
+                .zip(input.pixels())
+                .map(|(e, s)| e - s)
+                .collect();
+            out.push(finalize_roi_entry_512(
+                cache,
+                stage_id,
+                roi_idx,
+                roi,
+                rect,
+                edge,
+                &input,
+                cached_mask,
+                delta,
+                None,
+                None,
+                completed,
+            )?);
+            continue;
+        }
         if stage_id == StageId::FaceBlemish {
             flush_roi_batch_512(
                 model.as_deref_mut(),

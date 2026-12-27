@@ -36,17 +36,25 @@ impl Session {
         self.notify("export", "encode", 0.9);
         self.cancel.check()?;
         let operation = self.cancel.operation_stamp();
-        let bytes_written = export_file::encode(
+        let source_path = self.doc.path.clone();
+        let (out_path, bytes_written) = export_file::encode_with_policy(
             &options.path,
             |file| frame.write_exr_to(file),
             |temporary| {
                 self.verify_export_inputs(self.export_uses_analysis(recipe))?;
-                self.cancel.with_current_operation_commit(&operation, || export_file::persist(&options.path, temporary))
+                self.cancel.with_current_operation_commit(&operation, || {
+                    export_file::persist_with_policy(
+                        &options.path,
+                        temporary,
+                        source_path.as_deref(),
+                        options.overwrite,
+                    )
+                })
             },
         )?;
         self.notify("export", "ready", 1.0);
         Ok(ExportResult {
-            out_path: options.path.display().to_string(),
+            out_path: out_path.display().to_string(),
             width: frame.width,
             height: frame.height,
             ms: started.elapsed().as_secs_f64() * 1000.0,

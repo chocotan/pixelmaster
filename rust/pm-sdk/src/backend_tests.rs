@@ -233,6 +233,7 @@ fn exr_export_uses_float_backend_and_preserves_target_on_unsupported_effects() -
         path: target.clone(),
         format: "exr".into(),
         quality: 90,
+        ..Default::default()
     };
     for requested_ev in [0.5, 3.0] {
         recipe.params.hdr_max_ev = requested_ev;
@@ -262,7 +263,7 @@ fn exr_export_uses_float_backend_and_preserves_target_on_unsupported_effects() -
         .to_string()
         .contains("HDR enabled"));
     assert_eq!(fs::read(&target)?, complete);
-    let sdr = sdk.export(&recipe, ExportOptions { path: target.with_extension("png"), format: "png".into(), quality: 90 })?;
+    let sdr = sdk.export(&recipe, ExportOptions { path: target.with_extension("png"), format: "png".into(), quality: 90, ..Default::default() })?;
     assert!(sdr.hdr_color_metadata.is_none());
     let json = serde_json::to_value(&sdr)?;
     assert!(json.get("hdrColorMetadata").is_none());
@@ -287,9 +288,7 @@ fn analysis_with_bank(bank: Vec<u8>) -> Arc<PhotoAnalysis> {
         retouch_patches: Vec::new(),
         slot_faces: [0, 1, -1, -1],
         person_previews: std::array::from_fn(|_| None),
-        face_flows: Vec::new(),
         face_smooth_flows: Vec::new(),
-        body_slim_flows: Vec::new(),
         body_shaping_materials: Vec::new(),
     })
 }

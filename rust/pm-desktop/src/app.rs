@@ -85,6 +85,7 @@ impl Desktop {
         paths: Vec<PathBuf>,
         gpu: egui_wgpu::RenderState,
     ) -> Result<Self> {
+        crate::diagnostics::record_gpu_adapter(&gpu.adapter.get_info());
         let mut app = Self {
             library: Library::default(),
             doc: None,

@@ -149,7 +149,7 @@ hf download chocotan2026/pixelmaster --local-dir .
 ```text
 models/
 ├── pretrained/
-│   ├── face/{scrfd_2.5g_bnkps.onnx, landmark_2d106.onnx}
+│   ├── face/scrfd_2.5g_bnkps.onnx
 │   ├── person/{person_detector_dfine_s_obj2coco_fp16_folded.onnx, pose_rtmpose_m_body7_256x192_min4_fp16_folded.onnx}
 │   ├── raw/rawnind_bayer.onnx
 │   ├── inpaint/{inpaint_lama.onnx, sam2_hiera_tiny_encoder.onnx, sam2_hiera_tiny_decoder.onnx}
@@ -242,7 +242,6 @@ python3 scripts/package-desktop.py dev-local --no-bundle-models
 | 第三方预训练模型 | 大小 | 用途 | 上游项目 | 上游协议 / 使用条款 |
 |---|---|---|---|---|
 | `scrfd_2.5g_bnkps.onnx` | 3.1 MB | 人脸检测 | [InsightFace (SCRFD)](https://github.com/deepinsight/insightface/tree/master/detection/scrfd) | 代码 MIT；预训练权重遵循 InsightFace 非商业研究条款 |
-| `landmark_2d106.onnx` | 4.8 MB | 人脸 106 关键点 | [InsightFace (2d106det)](https://github.com/deepinsight/insightface/tree/master/alignment/coordinate_reg) | 代码 MIT；预训练权重遵循 InsightFace 非商业研究条款 |
 | `person_detector_dfine_s_obj2coco_fp16_folded.onnx` | 20.2 MB | 人物检测 | [D-FINE](https://github.com/Peterande/D-FINE) | 代码 Apache-2.0；预训练权重遵循上游项目条款 |
 | `pose_rtmpose_m_body7_256x192_min4_fp16_folded.onnx` | 25.9 MB | 人体姿态估计 | [OpenMMLab RTMPose](https://github.com/open-mmlab/mmpose/tree/main/projects/rtmpose) | 代码 Apache-2.0；Body7 各训练集条款分别适用（含非商业研究限制） |
 | `rawnind_bayer.onnx` | 29.6 MB | Bayer RAW 降噪 | [darktable-ai (RawNIND UtNet2)](https://github.com/darktable-org/darktable-ai/tree/master/models/rawdenoise-nind) | **GPL-3.0**（数据集 CC BY 4.0 / CC0） |

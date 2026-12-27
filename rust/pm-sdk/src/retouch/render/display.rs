@@ -371,6 +371,7 @@ impl Session {
                         source,
                         &hd_details,
                         cache_ref.and_then(|c| gpu_compose::flyaway_guide(c, strengths)),
+                        cache_ref.and_then(|c| features::GarmentGuard::new(c, strengths, sub)),
                     )
                 },
             )?;
@@ -392,7 +393,7 @@ impl Session {
         &mut self,
         plan: &RenderPlan<'_>,
         frame: &Frame,
-        sub_key: [u32; 16],
+        sub_key: [u32; 24],
         keep_tex_q: u32,
     ) {
         let PersistentStageCtx {

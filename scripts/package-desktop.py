@@ -11,6 +11,7 @@ import os
 import platform as py_platform
 import re
 import shutil
+import struct
 import subprocess
 import tarfile
 import tempfile
@@ -36,6 +37,10 @@ if [ -d "$MODELS_DIR" ]; then
     if [ -d "$MODELS_DIR/retouch" ]; then
         export PM_RETOUCH_MODELS="${PM_RETOUCH_MODELS:-$MODELS_DIR}"
     fi
+fi
+
+if [ -d "$BIN_DIR/assets" ]; then
+    export PM_ASSETS="${PM_ASSETS:-$BIN_DIR/assets}"
 fi
 
 if [ -f "$ORT_LIB_DIR/libonnxruntime.so" ]; then
@@ -160,6 +165,37 @@ def write_notices(staging: Path, packages: list[dict]) -> Path:
     return directory
 
 
+def stage_film_luts(payload_root: Path) -> None:
+    source = ROOT / "assets" / "luts"
+    manifest = source / "manifest.json"
+    bundle = source / "film_luts_v1.pmlut"
+    if not manifest.exists() and not bundle.exists():
+        print("[pack] WARNING: no assets/luts catalog; built-in film LUTs will be unavailable", flush=True)
+        return
+    if not manifest.is_file() or not bundle.is_file():
+        raise RuntimeError(f"Incomplete built-in film catalog: need both {manifest} and {bundle}")
+
+    dest = payload_root / "assets" / "luts"
+    dest.mkdir(parents=True, exist_ok=True)
+    for src in (manifest, bundle):
+        shutil.copyfile(src, dest / src.name)
+    meta = json.loads((dest / manifest.name).read_text(encoding="utf-8"))
+    staged = dest / bundle.name
+    with staged.open("rb") as stream:
+        digest = hashlib.file_digest(stream, "sha256").hexdigest()
+    if (meta.get("bundle_file") != bundle.name or meta.get("bundle_bytes") != staged.stat().st_size
+            or meta.get("bundle_sha256") != digest):
+        raise RuntimeError(f"Built-in film LUT filename, size or SHA-256 mismatch: {staged}")
+    with staged.open("rb") as stream:
+        header = stream.read(24)
+    entries = meta["luts"]
+    count, edge = meta["count"], meta["edge"]
+    if (not entries or len(entries) != count or not 2 <= edge <= 65 or meta["schema_version"] != 1
+            or header != struct.pack("<8s4I", b"PMLUT001", count, edge, 1, count * edge**3 * 6)):
+        raise RuntimeError(f"Invalid built-in film LUT manifest or bundle header: {staged}")
+    print(f"[pack] Verified {count} built-in film LUTs (SHA-256 {digest})", flush=True)
+
+
 def write_readme(
     staging: Path,
     spec: PlatformSpec,
@@ -175,8 +211,10 @@ def write_readme(
         "in a graphical X11 or Wayland session with a Vulkan driver.\n"
         "Pass --appimage-extract-and-run if FUSE is unavailable.\n"
         "Install fontconfig and a CJK font (e.g. Noto Sans CJK) for Chinese UI text.",
-        "macos": "Run ./pm-desktop on macOS Apple Silicon (Metal + CoreML accelerated).",
-        "windows": "Run pm-desktop.exe on Windows 10/11 x64 (DirectX 12 / Vulkan; CUDA or CPU AI).",
+        "macos": "Run ./pm-desktop on macOS Apple Silicon (Metal; CoreML where supported).",
+        "windows": "Run pm-desktop.exe on Windows 10/11 x64 (DirectX 12 / Vulkan).\n"
+        "CUDA acceleration is optional and requires a compatible NVIDIA driver, CUDA and cuDNN runtime; "
+        "otherwise use an available provider or CPU.",
     }[spec.name]
     model_line = (
         f"Includes bundled AI models and ONNX Runtime {ort_version} under models/ for out-of-the-box AI editing."
@@ -383,8 +421,12 @@ def main() -> int:
     if args.bundle_models and args.model_source is not None:
         models_mod.check_local_reports(args.model_source)
 
+    deps_mod = _load_helper("bundle-native-deps.py")
     env = os.environ.copy()
     env.update(TURBOJPEG_SOURCE="vendor", TURBOJPEG_STATIC="1", LC_ALL="C")
+    if spec.name == "windows":
+        # Cargo build scripts run from the crate directory, not the packaging working directory.
+        env["LIBRAW_DIR"] = str(deps_mod.windows_sdk()[0])
 
     metadata = json.loads(
         subprocess.check_output(
@@ -430,7 +472,6 @@ def main() -> int:
     bundle_name = f"PixelMaster-{args.version}-{spec.name}-{spec.arch}"
     archive = dist / f"{bundle_name}{spec.archive_ext}"
 
-    deps_mod = _load_helper("bundle-native-deps.py")
     ort_mod = _load_helper("fetch-ort-runtime.py")
 
     with tempfile.TemporaryDirectory(
@@ -451,13 +492,8 @@ def main() -> int:
 
         notices_dir = write_notices(payload_root, metadata["packages"])
 
-        if spec.name == "linux":
-            bundled_deps = deps_mod.bundle_linux(staged_exe, payload_root / "lib")
-        elif spec.name == "macos":
-            bundled_deps = deps_mod.bundle_macos(staged_exe, payload_root)
-        else:
-            bundled_deps = deps_mod.bundle_windows(payload_root, notices_dir=notices_dir)
-
+        stage_film_luts(payload_root)
+        ort_dir = None
         if args.bundle_models:
             models_mod.stage_release_models(
                 payload_root,
@@ -467,6 +503,15 @@ def main() -> int:
             models_mod.audit_staged_bundle(payload_root)
             ort_dir = payload_root / "models" / "onnxruntime-gpu" / "lib"
             ort_mod.fetch_ort(spec.name, ort_dir, version=args.ort_version)
+
+        if spec.name == "linux":
+            bundled_deps = deps_mod.bundle_linux(staged_exe, payload_root / "lib")
+        elif spec.name == "macos":
+            bundled_deps = deps_mod.bundle_macos(staged_exe, payload_root, ort_dir=ort_dir)
+        else:
+            bundled_deps = deps_mod.bundle_windows(
+                staged_exe, payload_root, notices_dir=notices_dir, ort_dir=ort_dir
+            )
 
         write_readme(
             payload_root,

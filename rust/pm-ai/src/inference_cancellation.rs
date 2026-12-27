@@ -97,10 +97,10 @@ mod tests {
         let directory = std::env::var("PM_RETOUCH_MODELS")?;
         let cache = std::path::PathBuf::from(std::env::var("PM_RETOUCH_TEST_CACHE")?);
         let mut model = RetouchEndpointModel::new_accelerated(
-            RetouchPreset::FaceNeutralGray,
+            RetouchPreset::FaceSkinUnify,
             crate::model_paths::resolve_retouch_paths(
                 std::path::Path::new(&directory),
-                "neutral_gray",
+                "face_skin_unify",
             ),
         )?;
         model.set_cache_dir(Some(cache.clone()));
@@ -147,8 +147,8 @@ mod tests {
             .ok_or_else(||anyhow::anyhow!("optimized ORT graph was not persisted"))?;
         let modified=std::fs::metadata(&graph)?.modified()?;
         drop(model);
-        let mut cached=RetouchEndpointModel::new_accelerated(RetouchPreset::FaceNeutralGray,
-            crate::model_paths::resolve_retouch_paths(std::path::Path::new(&directory),"neutral_gray"))?;
+        let mut cached=RetouchEndpointModel::new_accelerated(RetouchPreset::FaceSkinUnify,
+            crate::model_paths::resolve_retouch_paths(std::path::Path::new(&directory),"face_skin_unify"))?;
         cached.set_cache_dir(Some(cache));
         assert_eq!(cached.prepare(&input)?.endpoint().pixels(),expected);
         assert_eq!(std::fs::metadata(graph)?.modified()?,modified,"a valid optimized graph must be loaded, not recompiled");

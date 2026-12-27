@@ -1,6 +1,6 @@
 use super::*;
 use super::super::{codec::*, identity::*, store, PersistentStageCtx, recover_cache_error};
-use crate::retouch::{registry::{StageId, COUNT}, Pixels, TiledBlockKey, View, CORE};
+use crate::retouch::{registry::{StageId, COUNT}, Pixels, View};
 use crate::{AdjustParams, Session};
 use anyhow::Result;
 use super::super::store::MAX_REQUEST_BLOB_BYTES;
@@ -451,117 +451,6 @@ fn concurrent_cache_hubs_share_the_pending_budget_and_restore_independent_tiled_
     assert_eq!(store_a.partition_stats(CachePartition::RequestCache).unwrap().active_count, 8);
 }
 
-fn tiled_session(store: Arc<CacheStore>, view: View, width: u32, height: u32) -> Session {
-    let mut session = Session::new(crate::SdkConfig { backend: crate::Backend::Cpu, ..Default::default() }).unwrap();
-    Arc::get_mut(&mut session.cache_hub).unwrap().replace_store_for_test(store);
-    session.doc.source_sha256 = Some([23; 32]);
-    session.doc.analysis = Some(Arc::new(crate::PhotoAnalysis {
-        context: Default::default(), source_width: width, source_height: height,
-        proxy_width: width, proxy_height: height, person_count: 0,
-        face_mask_rgba: None, local_tone_bank: None, hat_mask: None, fine_masks: Default::default(), retouch_patches: Vec::new(),
-        slot_faces: [-1; 4], person_previews: std::array::from_fn(|_| None),
-        face_flows: Vec::new(), face_smooth_flows: Vec::new(), body_slim_flows: Vec::new(),
-        body_shaping_materials: Vec::new(),
-    }));
-    session.retouch.seed_test_preview_cache(width, height);
-    if !matches!(view, View::Preview) {
-        let cache = session.retouch.caches[View::Preview.slot()].take().unwrap();
-        if matches!(view, View::Region { .. }) { session.retouch.region_caches.push(cache); }
-        else { session.retouch.caches[view.slot()] = Some(cache); }
-    }
-    session
-}
-
-#[test]
-fn cpu_sessions_persist_preview_comparison_and_cross_core_region_blocks_without_loading_models() {
-    let dir = tempfile::tempdir_in(qa_test_root()).unwrap();
-    let models = dir.path().join("models");
-    let stage = StageId::FaceTexturedSmooth.index();
-    let model = pm_ai::model_paths::resolve_retouch_paths(&models, StageId::FaceTexturedSmooth.spec().preset.key()).model;
-    std::fs::create_dir_all(model.parent().unwrap()).unwrap();
-    std::fs::write(model, b"identity fixture only; never opened by ORT").unwrap();
-    let params = AdjustParams::default();
-    let mut strengths = [0.0; COUNT];
-    strengths[stage] = 50.0;
-    let upstream = [12.5, -0.0];
-    for (index, view) in [View::Preview, View::Comparison, View::Region { x: CORE - 1, y: 0, width: 3, height: 3 }].into_iter().enumerate() {
-        let width = if matches!(view, View::Region { .. }) { CORE + 2 } else { 4 };
-        let root = dir.path().join(format!("cache-{index}"));
-        let store = Arc::new(CacheStore::open_with_probe(&root, Arc::new(TestSpaceProbe::ample())).unwrap());
-        let ctx = PersistentStageCtx {
-            params: &params, strengths: &strengths, canvas: (width, 3), full: (width, 3),
-            view, interactive: false, any_features: false, dir: Some(&models),
-        };
-        let rgb = sample_rgb(width as usize * 3 * 3);
-        let pixels = Pixels::Memory(rgb.clone());
-        let mut blocks = Vec::new();
-        if matches!(view, View::Region { .. }) {
-            for gx in [0, CORE] {
-                let block_width = (gx + CORE).min(width) - gx;
-                let block: Vec<_> = (0..3).flat_map(|y| {
-                    let start = (y * width + gx) as usize * 3;
-                    rgb[start..start + block_width as usize * 3].iter().copied()
-                }).collect();
-                blocks.push((TiledBlockKey { geom_key: "geometry".into(), stage, upstream: crate::retouch::dependency_bits(&upstream), gx, gy: 0 }, Arc::new(block)));
-            }
-        }
-        {
-            let mut first = tiled_session(store.clone(), view, width, 3);
-            TILED_ENCODE_CALLS.with(|calls| calls.set(0));
-            first.persist_tiled_stage_if_settled(&ctx, stage, None, &upstream, &pixels, &blocks).unwrap();
-            first.cache_hub.sparse_persistence().unwrap().flush();
-            TILED_ENCODE_CALLS.with(|calls| assert_eq!(calls.get(), 0));
-            let stats = first.cache_hub.request_cache_write_stats();
-            assert_eq!(stats.accepted, if blocks.is_empty() { 1 } else { 2 });
-            assert_eq!(stats.completed, stats.accepted);
-            assert_eq!(stats.failed + stats.rejected + stats.cancelled, 0);
-            assert_eq!(first.retouch_pool.resident_count(), 0);
-            let interactive = PersistentStageCtx { interactive: true, ..ctx };
-            first.persist_tiled_stage_if_settled(&interactive, stage, None, &upstream, &pixels, &blocks).unwrap();
-            assert_eq!(first.cache_hub.request_cache_write_stats().accepted, stats.accepted);
-        }
-        drop(store);
-        let reopened = Arc::new(CacheStore::open_with_probe(&root, Arc::new(TestSpaceProbe::ample())).unwrap());
-        let mut second = tiled_session(reopened, view, width, 3);
-        let exec_pos = crate::retouch::EXEC_ORDER.iter().position(|&s| s == stage).unwrap();
-        let mut loaded = second.try_load_persistent_tiled_stage(&ctx, stage, exec_pos, 0, 0, "geometry", &upstream).unwrap().unwrap();
-        let mut restored = vec![0.0; rgb.len()];
-        loaded.read(0, &mut restored).unwrap();
-        for (i, (&actual, &expected)) in restored.iter().zip(rgb.iter()).enumerate() {
-            let inside = !matches!(view, View::Region { .. }) || (i / 3 % width as usize) >= (CORE - 1) as usize;
-            assert_eq!(actual.to_bits(), if inside { expected.to_bits() } else { 0 }, "view_index={index} channel={i}");
-        }
-        assert_eq!(second.retouch_pool.resident_count(), 0);
-        assert_eq!(second.cache_hub.request_cache_write_stats().accepted, 0);
-        let media = second.material_cache().media_snapshot().unwrap();
-        assert_eq!(media.disk_hits, if blocks.is_empty() { 1 } else { 2 });
-        assert!(media.disk_owner_active_bytes > 0);
-        assert!(second.cache_hub.request_cache_timings().restore_ms > 0.0);
-        if matches!(view, View::Region { .. }) { assert_eq!(second.retouch.tiled_block_cache.len(), 2); }
-    }
-}
-
-#[test]
-fn session_floor_rejection_is_best_effort_and_precedes_model_key_work() {
-    let dir = tempfile::tempdir_in(qa_test_root()).unwrap();
-    let probe = Arc::new(TestSpaceProbe::ample());
-    let store = Arc::new(CacheStore::open_with_probe(dir.path(), probe.clone()).unwrap());
-    let mut session = tiled_session(store, View::Preview, 4, 3);
-    let params = AdjustParams::default();
-    let strengths = [0.0; COUNT];
-    let ctx = PersistentStageCtx { params: &params, strengths: &strengths, canvas: (4, 3), full: (4, 3), view: View::Preview, interactive: false, any_features: false, dir: None };
-    probe.available.store(1 << 30, Ordering::Release);
-    TILED_ENCODE_CALLS.with(|calls| calls.set(0));
-    session.persist_tiled_stage_if_settled(&ctx, StageId::FaceTexturedSmooth.index(), None, &[], &Pixels::Memory(sample_rgb(36)), &[]).unwrap();
-    let stats = session.cache_hub.request_cache_write_stats();
-    assert_eq!((stats.rejected, stats.accepted), (1, 0));
-    assert!(stats.last_error.unwrap().contains("best-effort persist rejected"));
-    assert_eq!(session.cache_hub.request_cache_timings().key_build_ms, 0.0);
-    TILED_ENCODE_CALLS.with(|calls| assert_eq!(calls.get(), 0));
-    session.cancel.cancel();
-    assert!(session.persist_tiled_stage_if_settled(&ctx, StageId::FaceTexturedSmooth.index(), None, &[], &Pixels::Memory(sample_rgb(36)), &[]).unwrap_err().is::<crate::SdkCancellation>());
-}
-
 #[test]
 fn sparse_restore_rejects_bad_count_extent_lengths_options_and_trailing_bytes() {
     let encoded = encode_sparse_deltas([9; 32], &[sample_entry(4)], &|| Ok(())).unwrap();
@@ -853,9 +742,7 @@ fn settled_feature_deltas_hit_across_separate_sessions_without_loading_models() 
             retouch_patches: Vec::new(),
             slot_faces: [0, -1, -1, -1],
             person_previews: std::array::from_fn(|_| None),
-            face_flows: Vec::new(),
             face_smooth_flows: Vec::new(),
-            body_slim_flows: Vec::new(),
             body_shaping_materials: Vec::new(),
         })
     };

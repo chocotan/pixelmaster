@@ -129,7 +129,11 @@ impl Session {
         source_path: Option<&Path>,
     ) -> Result<Option<OverlayFrame>> {
         let _lease = self.cancel.enter(None)?;
-        ensure!(slot < 8, "custom mask slot {slot} out of range (expected 0..7)");
+        ensure!(
+            usize::from(slot) < pm_render_contract::CUSTOM_MASK_SLOTS,
+            "custom mask slot {slot} out of range (expected 0..{})",
+            pm_render_contract::CUSTOM_MASK_SLOTS - 1
+        );
         let Some(decoded) = self.doc.decoded.as_ref() else {
             return Ok(None);
         };

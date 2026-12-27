@@ -250,8 +250,6 @@ fn check_retouch_policy(manifest: &ModelManifest, cfg: &ModelPathsConfig) -> Res
     let active = [
         "eye_dark_circles",
         "eye_redness",
-        "face_blemish_legacy",
-        "face_neutral_gray",
         "face_skin_unify",
         "face_textured_smooth",
         "hair_flyaway",
@@ -289,7 +287,7 @@ fn check_bundle_paths(model_dir: &Path, files: &[PathBuf], verify: bool) -> Resu
         anyhow::ensure!(
             !RETIRED_RETOUCH.contains(&stem)
                 && !matches!(stem, "body_parsing_convnext29" | "body_parsing_lite_v3"
-                    | "hand_slim_flow" | "teeth_align_flow" | "face_slim_flow"),
+                    | "hand_slim_flow" | "teeth_align_flow"),
             "退休或仅限本地的模型不可分发: {name}"
         );
         let mut part = model_dir.to_path_buf();

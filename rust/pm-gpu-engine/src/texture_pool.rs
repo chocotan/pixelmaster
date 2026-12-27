@@ -6,6 +6,9 @@ use std::sync::{Arc, Mutex, Weak};
 pub const DEFAULT_TEXTURE_BUDGET: u64 = 384 * 1024 * 1024;
 /// Retained idle textures only; interactive frames may use more than this.
 pub const DEFAULT_TEXTURE_CACHE_BYTES: u64 = 384 * 1024 * 1024;
+// Only at phase boundaries: keep up to three 2048² RGBA16F preview surfaces.
+pub(crate) const MAX_PREVIEW_RESOURCE_BYTES: u64 = 32 * 1024 * 1024;
+const SOFT_IDLE_BYTES: u64 = 3 * MAX_PREVIEW_RESOURCE_BYTES;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct TextureKey {
@@ -108,6 +111,7 @@ struct PoolAccount {
     device_key: Option<String>,
     auto_lookup: bool,
     coordinator: Option<Arc<dyn GpuBudgetCoordinator>>,
+    eviction_hook: Option<Arc<dyn Fn() -> usize + Send + Sync>>,
     epoch: u64,
     // Total outstanding; aggregate and retained are subsets, never additional charges.
     pending_bytes: u64,
@@ -140,13 +144,20 @@ impl PoolAccount {
             self.coordinator = self.device_key.as_deref().and_then(|key| {
                 lookup_gpu_budget(key).filter(|coord| coord.device_key().canonical_uuid_or_key() == key)
             });
+            if let (Some(coord), Some(hook)) = (&self.coordinator, &self.eviction_hook) {
+                coord.register_engine_eviction_hook(&self.owner.owner_id, Arc::clone(hook));
+            }
         }
         if let Err(error) = self.publish() {
             self.local.release(bytes);
             self.pending_bytes -= bytes;
             self.local.peak = peak;
             self.owner.wgpu_working_set_bytes -= bytes;
-            if binding { self.coordinator = None; }
+            if binding {
+                if let Some(coord) = self.coordinator.take() {
+                    coord.unregister_engine_eviction_hook(&self.owner.owner_id);
+                }
+            }
             return Err(error);
         }
         self.aggregate_pending += bytes;
@@ -163,6 +174,7 @@ impl PoolAccount {
 impl Drop for PoolAccount {
     fn drop(&mut self) {
         if let Some(coord) = &self.coordinator {
+            coord.unregister_engine_eviction_hook(&self.owner.owner_id);
             coord.release_owner(&self.owner.owner_id);
         }
     }
@@ -236,11 +248,83 @@ impl TexturePool {
             account.device_key = Some(key);
         }
         if let Some(previous) = account.coordinator.take() {
+            previous.unregister_engine_eviction_hook(&account.owner.owner_id);
             previous.release_owner(&account.owner.owner_id);
+        }
+        if let (Some(next), Some(hook)) = (&coordinator, &account.eviction_hook) {
+            next.register_engine_eviction_hook(&account.owner.owner_id, Arc::clone(hook));
         }
         account.coordinator = coordinator;
         account.auto_lookup = false;
         Ok(())
+    }
+
+    /// Install a non-blocking eviction hook for this pool's owning engine. Automatically
+    /// registered whenever a `GpuBudgetCoordinator` is bound (explicitly or via lazy lookup).
+    pub(crate) fn set_eviction_hook(&self, hook: Arc<dyn Fn() -> usize + Send + Sync>) {
+        let mut account = self.budget.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(coord) = &account.coordinator {
+            coord.register_engine_eviction_hook(&account.owner.owner_id, Arc::clone(&hook));
+        }
+        account.eviction_hook = Some(hook);
+    }
+
+    pub(crate) fn is_pressure_or_export_active(&self) -> bool {
+        let coord = {
+            let mut account = self.budget.lock().unwrap_or_else(|p| p.into_inner());
+            if account.coordinator.is_none() && account.auto_lookup {
+                if let Some(key) = account.device_key.as_deref() {
+                    if let Some(found) = lookup_gpu_budget(key)
+                        .filter(|c| c.device_key().canonical_uuid_or_key() == key)
+                    {
+                        if let Some(hook) = &account.eviction_hook {
+                            found.register_engine_eviction_hook(
+                                &account.owner.owner_id,
+                                Arc::clone(hook),
+                            );
+                        }
+                        account.coordinator = Some(found);
+                    }
+                }
+            }
+            account.coordinator.clone()
+        };
+        coord.is_some_and(|c| c.export_active() || c.pressure_trim_requested())
+    }
+
+    /// True when an active export is running under tight VRAM (`proactive_evict == true`),
+    /// signaling `load_source` to skip uploading preview-only GPU source mips that bounded
+    /// tiled export does not read.
+    pub(crate) fn should_defer_preview_mips(&self) -> bool {
+        let coord = {
+            let mut account = self.budget.lock().unwrap_or_else(|p| p.into_inner());
+            if account.coordinator.is_none() && account.auto_lookup {
+                if let Some(key) = account.device_key.as_deref() {
+                    if let Some(found) = lookup_gpu_budget(key)
+                        .filter(|c| c.device_key().canonical_uuid_or_key() == key)
+                    {
+                        if let Some(hook) = &account.eviction_hook {
+                            found.register_engine_eviction_hook(
+                                &account.owner.owner_id,
+                                Arc::clone(hook),
+                            );
+                        }
+                        account.coordinator = Some(found);
+                    }
+                }
+            }
+            account.coordinator.clone()
+        };
+        coord.is_some_and(|c| c.export_active() && c.export_vram_plan().proactive_evict)
+    }
+
+    pub(crate) fn owner_id(&self) -> String {
+        self.budget
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .owner
+            .owner_id
+            .clone()
     }
 
     pub(crate) fn confirm_allocations(&self) {
@@ -251,6 +335,17 @@ impl TexturePool {
         account.retained_pending = 0;
         if let Some(coord) = &account.coordinator {
             coord.confirm_wgpu_pool(&account.owner.owner_id);
+        }
+    }
+
+    fn confirm_created(&self, pending: &mut Pending, bytes: u64) {
+        let mut account = self.budget.lock().unwrap_or_else(|p| p.into_inner());
+        let delta = pending.take(account.epoch, bytes);
+        if delta != 0 {
+            account.pending_bytes -= delta;
+            account
+                .publish()
+                .expect("confirming created GPU allocation cannot require admission");
         }
     }
 
@@ -376,6 +471,7 @@ impl TexturePool {
                 device_key: None,
                 auto_lookup: true,
                 coordinator: None,
+                eviction_hook: None,
                 epoch: 0,
                 pending_bytes: 0,
                 aggregate_pending: 0,
@@ -433,7 +529,7 @@ impl TexturePool {
             self.classify();
             return Ok(texture);
         }
-        let pending = self.grow_tracked(bytes)?;
+        let mut pending = self.grow_tracked(bytes)?;
         let texture = device.create_texture(&wgpu::TextureDescriptor {
             label: Some("PixelMaster pooled texture"),
             size: wgpu::Extent3d {
@@ -451,6 +547,11 @@ impl TexturePool {
                 | wgpu::TextureUsages::COPY_DST,
             view_formats: &[],
         });
+        // `device.create_texture` synchronously commits the physical GPU allocation in the
+        // graphics driver (immediately visible in NVML `physical_free`). Clear this texture's
+        // pending-physical marker so subsequent textures in the same pass do not double-count
+        // already-committed VRAM against freshly sampled NVML free memory.
+        self.confirm_created(&mut pending, bytes);
         self.allocations += 1;
         Ok(PoolTexture {
             texture,
@@ -470,11 +571,16 @@ impl TexturePool {
             self.classify();
             return Ok(buffer);
         }
-        let pending = self.grow_tracked(bytes)?;
+        let mut pending = self.grow_tracked(bytes)?;
+        let buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("PixelMaster pooled storage"),
+            size: bytes,
+            usage: wgpu::BufferUsages::STORAGE,
+            mapped_at_creation: false,
+        });
+        self.confirm_created(&mut pending, bytes);
         self.allocations += 1;
-        Ok(PoolBuffer { bytes, pending, device: device.clone(), buffer: device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("PixelMaster pooled storage"), size: bytes, usage: wgpu::BufferUsages::STORAGE, mapped_at_creation: false,
-        }) })
+        Ok(PoolBuffer { bytes, pending, device: device.clone(), buffer })
     }
     pub fn recycle_buffer(&mut self, buffer: PoolBuffer) {
         self.idle_buffers.push(buffer);
@@ -518,17 +624,28 @@ impl TexturePool {
     }
 
     pub fn trim(&mut self, aggressive: bool) {
-        let keep_buffers = if aggressive { 0 } else { self.idle_buffers.len() / 2 };
-        while self.idle_buffers.len() > keep_buffers {
-            let old = self.idle_buffers.remove(0);
-            self.classify();
-            self.discard_buffer(old);
+        let mut idle = self.idle_cache_bytes();
+        if !aggressive {
+            self.idle.sort_unstable_by_key(|t| t.bytes);
+            self.idle_buffers.sort_unstable_by_key(|b| b.bytes);
         }
-        let keep = if aggressive { 0 } else { self.idle.len() / 2 };
-        while self.idle.len() > keep {
-            let texture = self.idle.remove(0);
-            self.classify();
-            self.discard(texture);
+        while idle > 0 {
+            let texture_bytes = self.idle.last().map_or(0, |t| t.bytes);
+            let buffer_bytes = self.idle_buffers.last().map_or(0, |b| b.bytes);
+            let largest = texture_bytes.max(buffer_bytes);
+            if !aggressive && idle <= SOFT_IDLE_BYTES && largest <= MAX_PREVIEW_RESOURCE_BYTES {
+                break;
+            }
+            idle -= largest;
+            if texture_bytes > buffer_bytes {
+                let texture = self.idle.pop().unwrap();
+                self.classify();
+                self.discard(texture);
+            } else {
+                let buffer = self.idle_buffers.pop().unwrap();
+                self.classify();
+                self.discard_buffer(buffer);
+            }
         }
     }
 

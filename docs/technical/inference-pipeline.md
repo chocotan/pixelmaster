@@ -21,7 +21,7 @@
 
 | 盘点范围（相对主仓） | 静态核对结果 |
 |---|---|
-| `models/` | 21 个 ONNX 路径，包括一个 v5 软链。运行路径表 18 项中 17 项位于此根，另一个 `body_condition` 经 `../ml/exports/` 解析。具备 `manifestId` 的 17 项全部与清单大小、SHA-256 匹配；`face_slim_flow` 仅有开发路径。另有 4 个未列路径表的文件。 |
+| `models/` | 21 个 ONNX 路径，包括一个 v5 软链。运行路径表 18 项中 17 项位于此根，另一个 `body_condition` 经 `../ml/exports/` 解析。具备 `manifestId` 的 17 项全部与清单大小、SHA-256 匹配；历史开发占位项已清理。另有 4 个未列路径表的文件。 |
 | `pm-native/models/` | 5 个 ONNX，与主仓对应文件逐字节同摘要；另有 ORT 动态库，不计为权重。其余 13 项在 Native 默认路径缺失。`D/models.rs:20–46` 取 `PM_MODELS` 或随程序/工作区目录，`retouch_models_dir=None`；父仓文件不会因此自动可用。 |
 | `ml/exports/` | 83 个 ONNX 路径：59 个精修、13 个归档、6 个 custom、5 个身体类导出。三个根合计 109 条路径，按完整图文件摘要去重为 97 份内容，**含退休、候选、未接线项**。未将训练检查点、构建副本、QA 缓存混入部署清单。 |
 | 发布资格 | 17 项中 SCRFD、106 点、两种解析为 `development_only`；人体 v3 另有 `FAIL_PARITY`、`deployment_allowed=false`。其余 13 项在清单标为 `approved`，仍须检查分发条件。两份 `retouchReleases` 均为空。`A/model_manifest.rs:199–218`、`A/bin/modelctl.rs:207–253` 分开校验报告、退休项及分发；本地读到文件不算发布批准。 |
@@ -46,15 +46,12 @@
 | 配置键 | 文件、指纹、可见根 | 实例 / 推理节点：输入 → 产物及使用方 |
 |---|---|---|
 | `scrfd` | F/scrfd_2.5g_bnkps `bc24bb349491` 双 | A池 B Scrfd：RGB 代理 → 框、置信度、五点；脸区域与关联。 |
-| `landmark_2d106` | F/landmark_2d106 `f001b856447c` 双 | A池 B Landmark：脸框 → 106 点和区域，供定位及保护。 |
 | `yolov8n_pose` | F/yolov8n_pose `04f6d2416266` 双 | A池 B Pose：代理 → 人框、COCO-17 点；路人检测另建工具 Pose，阈值、输入可不同。 |
 | `body_parsing_lite_v3` | C/body_parsing_lite_v3 `c9ef962a5308` 双 | A池 B BodyParser：人物 ROI、脸/姿态 → 29 类语义及 4 任务 logits，生成身体、衣物等软遮罩。 |
 | `face_parser` | C/face_parser `9573db10bfb8` 双 | A池 B FaceParser：脸 ROI → 22 类，整理软语义写入人物 bank。 |
-| `pm_landmark_142` | C/pm_landmark_142 `8ab8ef747a56` 旧 | A池 B Landmark142：脸区 → 点、可见性、姿态，供下一阶段定位。 |
-| `pm_landmark_ext52` | C/pm_landmark_ext52 `dc738e91cbd5` 旧 | A池 B LandmarkExt52：扩展区域 → 52 点，联合形成 194 点供几何；不是 194 个实例。 |
-| `face_slim_flow` | C/face_slim_flow `e05c538773b2` 旧 | A池 B FaceFlow 候选：五点对齐 → 反向场。无清单记录，默认非严格解析时清单校验失败会跳过，不能宣称瘦脸正在用此模型。 |
-| `face_fluency_flow` | C/face_fluency_flow `9248b58aba2d` 旧 | A池 B FaceSmoothFlow：对齐脸及皮肤面 → 平滑流，用于脸部流畅度。 |
-| `body_slim_flow` | C/body_slim_flow `44b3b15178ef` 旧 | A池 F+ BodySlimFlow：RGB、人物面、骨架热图 → 流。能计算、序列化及摘要，未确认当前变形器直接消费。 |
+| `pm_landmark_142` | C/pm_landmark_142 `8ab8ef747a56` 必选 | A池 B Landmark142：脸区 → 142 点、可见性、姿态，联合 Stage-2 衍生 194 点、区域与兼容 106 点投影（取代已退休的 `landmark_2d106`）。 |
+| `pm_landmark_ext52` | C/pm_landmark_ext52 `dc738e91cbd5` 必选 | A池 B LandmarkExt52：扩展区域 → 52 点，联合形成 194 点供几何与保护；不是 194 个实例。 |
+| `face_fluency_flow` | C/face_fluency_flow `9248b58aba2d` 旧 | A池 B FaceSmoothFlow：对齐脸及皮肤面 → 平滑流，用于脸部流畅度（已移除未启用的 `face_slim_flow` 与 `body_slim_flow` 幽灵配置）。 |
 | `body_condition` | X/body_condition/body_condition `817ddda55071` 旧 | A池 F+ BodyCondition：五点对齐脸 → 体型条件。路径表通过 `models/../ml/exports/` 定位。 |
 | `body_shaping` | C/body_shaping `e3cb61d63140` 旧 | A池 F+ BodyShaping：RGB、骨架、条件 → 基础场与反馈材料，`bodySlim/bodySlimInc` 显式依赖。 |
 | `body_shaping_local` | C/body_shaping_local `3b2c8c6b5743` 旧 | A池 F+ BodyShapingLocal：人体框 → 11 类局部 mask，`slimArm/thigh/calf` 需要。 |
@@ -74,10 +71,9 @@
 
 | 权重键 | SHA 前缀 | 旧 UI 功能 / 键 | 阶段、实际生产者或限制 |
 |---|---|---|---|
-| `blemish` | `7a47313294` | 祛斑祛痘（旧版独立滑杆）+BlemishLegacy | Blemish，1024；多头缺失时可合入 +Blemish |
-| `blemish_multihead` | `7e9de14fe2` | 祛斑祛痘 +Blemish | BlemishMultiHead，6 通道（`BlemishEyeSafe` 眼缘睫毛保护 + `native_hd_roi`）；+Acne、+Spot、+BlemishTexture 共用。两权重齐备时可与旧阶段并存；仅旧权重缺失时合入 +BlemishLegacy |
+| `face_blemish` | V9 1:1 | 祛斑祛痘 +Blemish / +Acne / +Spot | FaceBlemish，单模型多头 6 通道（取代已移除的旧单模型 legacy 祛痘） |
 | `textured` | `7c73351053` | 兼容 +Textured | Textured，全幅分块，脸皮肤面 |
-| `neutral_gray` | `eb3a6170e1` | 当前“质感磨皮” +NeutralGray | NeutralGray，全幅分块；不同于隐藏的 Textured |
+| `face_neutral_gray_{flat,stereo}` | SkinDB V2 | 中性灰磨皮（平面/立体） | FaceNeutralGrayFlat / FaceNeutralGrayStereo，768² SkinDB V2 双模型 + `face_neutral_gray.template.bin`（取代已移除的旧 832² 单模型） |
 | `flw` | `5edf3fdffe` | 法令纹 +Flw、左右 | Flw，左右共用 |
 | `wrinkles_v2` | `4c04ca134d` | 无联合入口 | 退休，无注册阶段；借用 flw 报告，不能通过身份校验 |
 | `face_skin_unify` | `d79a3686c6` | 面部肤色 +FaceSkinUnify | FaceSkinUnify |
@@ -113,8 +109,7 @@
 | `hair_strand` | `1309ae2c38` | 人物碎发 +HairStrand | HairStrand 专用 |
 | `hair_col_pos` | `d1ac5341ca` | 发色统一 +HairColorUnify > 0 | HairColPos |
 | `hair_col_neg` | `bec53752be` | 同一滑杆 < 0 | HairColNeg；零值两者都不激活 |
-| `clothes_wrinkle_detail` | `c8c7b95cd7` | 衣物细褶 +ClothesWrinkleDetail、Top/Bottom | ClothesWrinkleDetail，12.服装调整 → 去细褶皱 |
-| `clothes_wrinkle_coarse` | `54a4ef8842` | 衣物粗褶 +ClothesWrinkleCoarse、Top/Bottom | ClothesWrinkleCoarse，12.服装调整 → 去粗褶皱 |
+| `clothes_wrinkle_{guide,repair}` | 1:1 两阶段 | 衣物粗/细褶 +ClothesWrinkleCoarse / +ClothesWrinkleDetail、Top/Bottom | ClothesWrinkle，两阶段金字塔 `guide + repair` 统一路径（取代已移除的旧单阶段 coarse/detail 模型） |
 | `face_deoil` | `5de53601f3` | 去油光 deoil | FaceDeoil，按可用性选路 |
 | `hand_veins` | `8d9ca560d6` | 手部青筋 +HandVeins | HandVeins |
 | `hand_neutral` | `ca2fadf920` | 手部中性灰 +HandNeutral | HandNeutral |

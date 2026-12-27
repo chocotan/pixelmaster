@@ -107,7 +107,29 @@ pub(super) const EYES_SECTION: Section = Section {
                     ]
                 ),
                 control!(retouch_glasses_glare, "眼镜祛反光", ["glasses_glare"]),
-                control!(retouch_eyelid, "AI 双眼皮", ["eyelid_enhance"]),
+                control!(retouch_eyelid, "AI 双眼皮", ["eyelid_enhance"], children: &[
+                    control!(
+                        retouch_eyelid_style,
+                        "眼皮类型",
+                        [],
+                        kind: Kind::Choice(&[
+                            (0, "自然平扇"),
+                            (1, "开扇"),
+                            (2, "平行"),
+                            (3, "欧美"),
+                            (4, "新月"),
+                            (5, "单眼皮"),
+                        ]),
+                        max: 5.,
+                        modifier_only: true,
+                    ),
+                    control!(retouch_eyelid_width, "双眼皮宽度", [], default: 50., modifier_only: true),
+                    control!(retouch_eyelid_length, "双眼皮长度", [], default: 50., modifier_only: true),
+                    control!(retouch_eyelid_medial_height, "眼头高度", [], default: 50., modifier_only: true),
+                    control!(retouch_eyelid_lateral_height, "眼尾高度", [], default: 50., modifier_only: true),
+                    control!(retouch_eyelid_medial_length, "眼头长度", [], default: 50., modifier_only: true),
+                    control!(retouch_eyelid_lateral_length, "眼尾长度", [], default: 50., modifier_only: true),
+                ]),
             ],
         ),
         (
@@ -211,7 +233,10 @@ pub(super) const MAKEUP_SECTION: Section = Section {
 pub(super) const HAIR_SECTION: Section = Section {
     title: "头发调整",
     default_open: false,
-    extra_reset: &[],
+    extra_reset: &[
+        control!(retouch_hair_flyaway, "祛碎发-背景区域（旧）", []),
+        control!(retouch_hair_strand, "祛碎发-人物区域（旧）", []),
+    ],
     groups: &[
         (
             "发缝与碎发",
@@ -221,16 +246,28 @@ pub(super) const HAIR_SECTION: Section = Section {
                 face_slider!(hair_crown_top, "颅顶调整（头顶）"),
                 face_split!(hair_volume, "发量调整", hair_volume_left, "发量-左", hair_volume_right, "发量-右"),
                 control!(
-                    retouch_hair_strand,
-                    "祛碎发-人物区域",
-                    ["hair_strand"],
-                    hint: Some("祛除人物主体（面部、颈部及衣物前景）上的散落碎发")
-                ),
-                control!(
-                    retouch_hair_flyaway,
-                    "祛碎发-背景区域",
-                    ["hair_flyaway"],
-                    hint: Some("祛除人物轮廓外背景区域中的飞散碎发")
+                    retouch_hair_remove,
+                    "AI 祛碎发",
+                    ["hair_flyaway", "hair_strand"],
+                    hint: Some("同时祛除背景与人物区域上的散落碎发，展开可分别微调背景区域和人物区域强度"),
+                    children: &[
+                        control!(
+                            retouch_hair_remove_bg,
+                            "背景区域",
+                            ["hair_flyaway"],
+                            default: 100.,
+                            modifier_only: true,
+                            hint: Some("调整人物轮廓外背景区域中飞散碎发的祛除比例")
+                        ),
+                        control!(
+                            retouch_hair_remove_person,
+                            "人物区域",
+                            ["hair_strand"],
+                            default: 100.,
+                            modifier_only: true,
+                            hint: Some("调整人物主体（面部、颈部及衣物前景）上散落碎发的祛除比例")
+                        ),
+                    ]
                 ),
             ],
         ),
@@ -420,6 +457,31 @@ pub(super) const BODY_SECTION: Section = Section {
 };
 
 // 12. 服装调整
+fn clothes_pair(p: &AdjustParams, band: usize) -> [f32; 2] {
+    p.clothes_bands().map(|region| region[band] * 100.0)
+}
+
+fn write_clothes_pair(p: &mut AdjustParams, band: usize, values: Option<[f32; 2]>) {
+    let mut bands = p.clothes_bands();
+    for (region, value) in bands.iter_mut().zip(values.unwrap_or_default()) {
+        region[band] = value / 100.0;
+    }
+    // Canonicalize old additive controls without changing the other band's strength.
+    let [top, bottom] = bands.map(|[c, d]| if c > 0.0 || d > 0.0 {
+        [100.0, 100.0 * c, 100.0 * d]
+    } else {
+        [0.0, 100.0, 100.0]
+    });
+    p.retouch_clothes_coarse = 0.0;
+    p.retouch_clothes_detail = 0.0;
+    p.retouch_clothes_top_coarse = 0.0;
+    p.retouch_clothes_top_detail = 0.0;
+    p.retouch_clothes_bottom_coarse = 0.0;
+    p.retouch_clothes_bottom_detail = 0.0;
+    p.retouch_clothes_v2 = (top[0] > 0.0 || bottom[0] > 0.0)
+        .then_some([top[0], top[1], top[2], bottom[0], bottom[1], bottom[2]]);
+}
+
 pub(super) const CLOTHES_SECTION: Section = Section {
     title: "服装调整",
     default_open: false,
@@ -430,22 +492,28 @@ pub(super) const CLOTHES_SECTION: Section = Section {
             control!(
                 retouch_clothes_coarse,
                 "去粗褶皱",
-                ["clothes_wrinkle_coarse"],
+                ["clothes_wrinkle_guide", "clothes_wrinkle_repair"],
                 hint: Some("抚平衣物上的明显大折痕，展开可按上装与下装独立调整"),
-                children: &[
-                    control!(retouch_clothes_top_coarse, "上装-粗褶皱", ["clothes_wrinkle_coarse"]),
-                    control!(retouch_clothes_bottom_coarse, "下装-粗褶皱", ["clothes_wrinkle_coarse"]),
-                ]
+                value: |p| clothes_pair(p, 0).into_iter().fold(0.0, f32::max),
+                absolute: Some(super::AbsolutePair {
+                    labels: ["上装", "下装"],
+                    values: |p| clothes_pair(p, 0),
+                    present: |p| clothes_pair(p, 0) != [0.0; 2],
+                    write: |p, v| write_clothes_pair(p, 0, v),
+                })
             ),
             control!(
                 retouch_clothes_detail,
                 "去细褶皱",
-                ["clothes_wrinkle_detail"],
+                ["clothes_wrinkle_guide", "clothes_wrinkle_repair"],
                 hint: Some("淡化衣物面料上的细小褶纹，展开可按上装与下装独立调整"),
-                children: &[
-                    control!(retouch_clothes_top_detail, "上装-细褶皱", ["clothes_wrinkle_detail"]),
-                    control!(retouch_clothes_bottom_detail, "下装-细褶皱", ["clothes_wrinkle_detail"]),
-                ]
+                value: |p| clothes_pair(p, 1).into_iter().fold(0.0, f32::max),
+                absolute: Some(super::AbsolutePair {
+                    labels: ["上装", "下装"],
+                    values: |p| clothes_pair(p, 1),
+                    present: |p| clothes_pair(p, 1) != [0.0; 2],
+                    write: |p, v| write_clothes_pair(p, 1, v),
+                })
             ),
         ],
     )],

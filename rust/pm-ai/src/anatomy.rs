@@ -158,10 +158,14 @@ pub const FACE5_KEYPOINT_COUNT: usize = 5;
 pub const FACE5_FLAT_FLOATS: usize = FACE5_KEYPOINT_COUNT * 2;
 
 // ---------------------------------------------------------------------------
-// InsightFace 2D-106 Facial Landmark Topology
+// Legacy 2D-106 Facial Landmark Topology (Compatibility Projection Layout)
 // ---------------------------------------------------------------------------
 
-/// InsightFace `2d106det` 106-point facial landmark layout.
+/// 106-point facial landmark compatibility layout.
+///
+/// The third-party `landmark_2d106.onnx` runtime model has been retired; runtime
+/// `Face::landmarks` is now projected zero-cost from our self-trained `pm_landmark_142`
+/// (`landmarks_194`) via [`project_lm194_to_lm106`].
 pub mod lm106 {
     use super::Range;
 
@@ -243,31 +247,65 @@ pub mod lm194 {
     pub const RIGHT_BROW: Range<usize> = 9..18;
     pub const BROWS: Range<usize> = 0..18;
 
-    /// Left eye in native model order: lid, auxiliary anchor, iris ring, center.
+    /// Left eye in native model order: lid (`18..26`), auxiliary anchor (`26`), iris ring (`27..35`), center (`35`).
+    /// Lid contour order: `18` outer corner, `19..21` upper lid (outer->inner, `20` top),
+    /// `22` inner corner, `23..25` lower lid (inner->outer, `24` bottom).
     pub const LEFT_EYE: Range<usize> = 18..26;
     pub const LEFT_EYE_BLOCK: Range<usize> = 18..36;
+    pub const LEFT_EYE_OUTER: usize = 18;
+    pub const LEFT_EYE_TOP: usize = 20;
+    pub const LEFT_EYE_INNER: usize = 22;
+    pub const LEFT_EYE_BOTTOM: usize = 24;
     pub const LEFT_EYE_ANCHOR: usize = 26;
     pub const LEFT_IRIS_RING: Range<usize> = 27..35;
     pub const LEFT_PUPIL: usize = 35;
 
-    /// Right eye in native model order: lid, auxiliary anchor, iris ring, center.
+    /// Right eye in native model order: lid (`36..44`), auxiliary anchor (`44`), iris ring (`45..53`), center (`53`).
+    /// Lid contour order: `36` outer corner, `37..39` upper lid (outer->inner, `38` top),
+    /// `40` inner corner, `41..43` lower lid (inner->outer, `42` bottom).
     pub const RIGHT_EYE: Range<usize> = 36..44;
     pub const RIGHT_EYE_BLOCK: Range<usize> = 36..54;
+    pub const RIGHT_EYE_OUTER: usize = 36;
+    pub const RIGHT_EYE_TOP: usize = 38;
+    pub const RIGHT_EYE_INNER: usize = 40;
+    pub const RIGHT_EYE_BOTTOM: usize = 42;
     pub const RIGHT_EYE_ANCHOR: usize = 44;
     pub const RIGHT_IRIS_RING: Range<usize> = 45..53;
     pub const RIGHT_PUPIL: usize = 53;
 
+    /// Nose bridge (`54..59`), viewer-left flank/wing/nostril (`59..66`), viewer-right flank/wing/nostril (`66..73`).
     pub const NOSE: Range<usize> = 54..73;
+    pub const NOSE_BRIDGE_TOP: usize = 54;
+    pub const NOSE_BRIDGE_MID: usize = 55;
+    pub const NOSE_BRIDGE_LOWER: usize = 56;
     pub const NOSE_TIP: usize = 57;
+    pub const NOSE_SUBNASALE: usize = 58;
+    pub const NOSE_LEFT_WING: usize = 63;
+    pub const NOSE_LEFT_NOSTRIL_OUTER: usize = 64;
+    pub const NOSE_LEFT_NOSTRIL_CENTER: usize = 65;
+    pub const NOSE_RIGHT_WING: usize = 70;
+    pub const NOSE_RIGHT_NOSTRIL_OUTER: usize = 71;
+    pub const NOSE_RIGHT_NOSTRIL_CENTER: usize = 72;
 
-    /// Upper/lower outer & inner lip contours (`73..107`), followed by chin dimple (`107..109`).
+    /// Upper/lower outer (`73..95`) & inner (`95..107`) lip contours, followed by chin dimple (`107..109`).
     pub const MOUTH: Range<usize> = 73..107;
+    pub const MOUTH_OUTER: Range<usize> = 73..95;
+    pub const MOUTH_LEFT_CORNER: usize = 73;
+    pub const MOUTH_UPPER_CENTER: usize = 78;
+    pub const MOUTH_RIGHT_CORNER: usize = 83;
+    pub const MOUTH_LOWER_CENTER: usize = 89;
+    pub const MOUTH_INNER_UPPER_CENTER: usize = 98;
+    pub const MOUTH_INNER_LOWER_CENTER: usize = 104;
     pub const CHIN_DIMPLE: Range<usize> = 107..109;
 
     /// 33-point outer jawline contour (`109..142`) matching `lm106::JAW_33`.
     pub const JAW: Range<usize> = 109..142;
+    /// 17-point lower jawline chain (`117..134`: left jaw angle -> chin tip -> right jaw angle).
+    pub const JAW_LOWER_17: Range<usize> = 117..134;
     pub const LEFT_TEMPLE: usize = 109;
+    pub const LEFT_JAW_ANGLE: usize = 117;
     pub const CHIN_TIP: usize = 125;
+    pub const RIGHT_JAW_ANGLE: usize = 133;
     pub const RIGHT_TEMPLE: usize = 141;
 
     /// 23-point forehead arch (`142..165`, right temple -> top -> left temple).
@@ -286,6 +324,38 @@ pub mod lm194 {
     /// 4-point forehead midline anchors (`190..194`, glabella -> forehead top).
     pub const MIDLINE: Range<usize> = 190..194;
     pub const EXTRA_REGION: Range<usize> = 142..194;
+}
+
+/// Verified anatomical index table mapping each legacy 106-point slot (`0..106`)
+/// to its corresponding primary landmark index in `lm194` (`0..142`).
+pub const LM106_FROM_LM194: [usize; lm106::COUNT] = [
+    // 0..33: 33-point jawline (exact inverse of `lm106::JAW_33` -> `lm194::JAW`)
+    125, 109, 118, 119, 120, 121, 122, 123, 124, 110, 111, 112, 113, 114, 115, 116, 117,
+    141, 132, 131, 130, 129, 128, 127, 126, 140, 139, 138, 137, 136, 135, 134, 133,
+    // 33..43: left eye (8-pt lid contour + true pupil `35` at slots 34 & 38)
+    24, 35, 18, 25, 23, 35, 22, 20, 19, 21,
+    // 43..52: left brow (exact 9-pt bijection with `lm194::LEFT_BROW`)
+    0, 8, 7, 5, 6, 1, 2, 4, 3,
+    // 52..72: mouth (outer + inner lip contours)
+    73, 89, 106, 93, 91, 102, 85, 87, 104, 83, 98, 77, 75, 95, 96, 79, 81, 101, 100, 78,
+    // 72..87: nose (bridge 54..56, tip 57, subnasale 58, L/R flanks, wings & nostrils)
+    54, 55, 56, 59, 62, 63, 64, 65, 58, 66, 69, 70, 71, 72, 57,
+    // 87..97: right eye (8-pt lid contour + true pupil `53` at slots 88 & 92)
+    42, 53, 40, 41, 43, 53, 36, 38, 39, 37,
+    // 97..106: right brow (exact 9-pt bijection with `lm194::RIGHT_BROW`)
+    14, 15, 16, 17, 9, 13, 12, 11, 10,
+];
+
+/// Project 142- or 194-point landmarks (`pm_landmark_142` / `landmarks_194`) into
+/// the legacy 106-point compatibility layout with zero model overhead.
+/// Returns an empty `Vec` if `pts` has fewer than 142 points or contains non-finite coordinates.
+pub fn project_lm194_to_lm106(pts: &[[f32; 2]]) -> Vec<[f32; 2]> {
+    if pts.len() < lm194::BASE_142
+        || !pts[..lm194::BASE_142].iter().flatten().all(|v| v.is_finite())
+    {
+        return Vec::new();
+    }
+    LM106_FROM_LM194.iter().map(|&idx| pts[idx]).collect()
 }
 
 // ---------------------------------------------------------------------------
@@ -432,7 +502,7 @@ pub mod goliath29 {
     pub const UPPER_TEETH: usize = 27;
     pub const TONGUE: usize = 28;
 
-    /// Semantic head indices in dense `FineSemantic` order, with glasses last.
+    /// Semantic head indices in dense `FineSemantic` order.
     pub(crate) const FINE_CLASSES: [usize; pm_render_contract::semantics::FineSemantic::COUNT] = [
         LEFT_FOOT,
         LEFT_HAND,
@@ -452,6 +522,8 @@ pub mod goliath29 {
         RIGHT_UP_LEG,
         TORSO,
         EYEGLASS,
+        UPPER_CLOTH,
+        LOWER_CLOTH,
     ];
 
     /// Auxiliary facial-mouth ranges consumed by `body_parser`.

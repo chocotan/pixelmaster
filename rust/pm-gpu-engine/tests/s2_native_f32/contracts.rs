@@ -9,13 +9,13 @@ pub fn run(ctx: &GpuContext) {
     let fields = io::texture(ctx, 1, 1, 1, F32);
     let out32 = io::texture(ctx, 1, 1, 1, F32);
     let out16 = io::texture(ctx, 1, 1, 1, F16);
-    let local = io::texture(ctx, 1, 1, 3, F32);
+    let local = io::texture(ctx, 1, 1, pm_gpu_engine::aux::local_controls::LOCAL_CONTROL_LAYERS, F32);
     let values = [2.0003, 0.25, 0.75, 0.12345679];
     let pixels = values.repeat(81);
     io::upload(ctx, &input32, &pixels); io::upload(ctx, &input16, &pixels);
     io::upload(ctx, &guide, &[0.25, 1., 0., 0.]);
     io::upload(ctx, &fields, &[0.5, 0.5, 0., 0.]);
-    io::upload(ctx, &local, &[0.; 12]);
+    io::upload(ctx, &local, &[0.; 16]);
     let p = DenoiseParams::from_halide(&[0.; 1920], [4, 4]);
     let f32 = DenoiseDehazePass::new_f32(&ctx.device);
     let f16 = DenoiseDehazePass::new(&ctx.device);

@@ -121,6 +121,7 @@ fn cpu_export_encode_cancel_reset_keeps_sentinel_and_late_commit_succeeds() -> R
         path: target.clone(),
         format: "png".into(),
         quality: 95,
+        ..Default::default()
     };
     let token = sdk.cancellation_token();
     sdk.set_progress_handler(Some(Arc::new(move |event| {
@@ -178,9 +179,7 @@ fn published_analysis_identity_is_not_rehashed_by_400_guard_checks() -> Result<(
         retouch_patches: Vec::new(),
         slot_faces: [-1; 4],
         person_previews: std::array::from_fn(|_| None),
-        face_flows: Vec::new(),
         face_smooth_flows: Vec::new(),
-        body_slim_flows: Vec::new(),
         body_shaping_materials: Vec::new(),
     });
     let before = snapshot::analysis_payload_walks();
@@ -272,9 +271,7 @@ fn lockfree_prepared_analysis_discards_stale_result_after_photo_switch() -> Resu
         retouch_patches: Vec::new(),
         slot_faces: [-1; 4],
         person_previews: std::array::from_fn(|_| None),
-        face_flows: Vec::new(),
         face_smooth_flows: Vec::new(),
-        body_slim_flows: Vec::new(),
         body_shaping_materials: Vec::new(),
     };
     let outcome = PreparedAnalysisOutcome {
@@ -356,9 +353,7 @@ fn cached_analysis_runs_while_session_is_locked_and_persistence_is_deferred() ->
         retouch_patches: Vec::new(),
         slot_faces: [-1; 4],
         person_previews: std::array::from_fn(|_| None),
-        face_flows: Vec::new(),
         face_smooth_flows: Vec::new(),
-        body_slim_flows: Vec::new(),
         body_shaping_materials: Vec::new(),
     };
     analysis_cache::write_in(&key, &analysis, &cache);
@@ -509,9 +504,7 @@ fn open_install_analysis_and_switch_preserves_l2_and_stores_effect_pyramid() -> 
             retouch_patches: Vec::new(),
             slot_faces: [0, -1, -1, -1],
             person_previews: std::array::from_fn(|_| None),
-            face_flows: Vec::new(),
             face_smooth_flows: Vec::new(),
-            body_slim_flows: Vec::new(),
             body_shaping_materials: Vec::new(),
         })
     };
@@ -655,14 +648,6 @@ fn analysis_component_digest_matches_before_and_after_pmaic11_quantization() -> 
 
     let mut bank = vec![0u8; 16 * 12 * 68];
     bank[3] = 210;
-    let flow = pm_ai::face_flow::FaceFlowField {
-        width: 4,
-        height: 4,
-        flow_from_source: [1.0, 0.0, 0.0, 0.0, 1.0, 0.0],
-        source_from_flow_rot: [1.0, 0.0, 0.0, 1.0],
-        primary_xy: vec![0.123456; 4 * 4 * 2],
-        subtle_xy: vec![-0.43219; 4 * 4 * 2],
-    };
     let smooth = pm_ai::face_flow::FaceFlowField {
         width: 4,
         height: 4,
@@ -701,9 +686,7 @@ fn analysis_component_digest_matches_before_and_after_pmaic11_quantization() -> 
         retouch_patches: Vec::new(),
         slot_faces: [0, -1, -1, -1],
         person_previews: [Some(Vec::new()), None, None, None],
-        face_flows: vec![Some(flow)],
-        face_smooth_flows: vec![Some(smooth.clone())],
-        body_slim_flows: vec![Some(smooth)],
+        face_smooth_flows: vec![Some(smooth)],
         body_shaping_materials: Vec::new(),
     };
 

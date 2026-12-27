@@ -214,7 +214,9 @@ fn scan(ui: &Ui, id: Id, info: &LoadedPhotoInfo) {
 
 fn format_dcp_tags(p: &dcp::DcpProfileInfo) -> String {
     let mut tags = Vec::with_capacity(4);
-    if p.dual_illuminant {
+    if p.triple_illuminant {
+        tags.push(crate::i18n::tr("三光源"));
+    } else if p.dual_illuminant {
         tags.push(crate::i18n::tr("双光源"));
     }
     if p.has_hue_sat || p.has_look_table {
@@ -224,6 +226,42 @@ fn format_dcp_tags(p: &dcp::DcpProfileInfo) -> String {
         tags.push(crate::i18n::tr("曲线"));
     }
     tags.join("·")
+}
+
+fn origin_badge(path: &str) -> &'static str {
+    match dcp::classify_dcp_origin(Path::new(path)) {
+        dcp::DcpSourceOrigin::UserDropIn => crate::i18n::tr("本地"),
+        dcp::DcpSourceOrigin::SystemCameraRaw => crate::i18n::tr("系统"),
+        dcp::DcpSourceOrigin::OpenSource => crate::i18n::tr("开源"),
+    }
+}
+
+fn refresh_dcp_discovery(ui: &Ui, scan_id: Id, info: &LoadedPhotoInfo) {
+    let key = (
+        info.camera_make.trim().to_owned(),
+        info.camera_model.trim().to_owned(),
+    );
+    default_dcp_cache()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(&key);
+    ui.ctx().data_mut(|d| d.remove::<Scan>(scan_id));
+    ui.ctx().request_repaint();
+}
+
+fn short_user_dcp_hint() -> String {
+    #[cfg(target_os = "windows")]
+    {
+        "%APPDATA%\\pixelmaster\\dcp\\".to_owned()
+    }
+    #[cfg(target_os = "macos")]
+    {
+        "~/Library/Application Support/pixelmaster/dcp/".to_owned()
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    {
+        "~/.config/pixelmaster/dcp/".to_owned()
+    }
 }
 
 fn format_dcp_label(p: &dcp::DcpProfileInfo, suffix: Option<&str>) -> String {
@@ -236,6 +274,21 @@ fn format_dcp_label(p: &dcp::DcpProfileInfo, suffix: Option<&str>) -> String {
     }
 }
 
+fn truncate_display_cols(text: &str, max_cols: usize) -> String {
+    let mut cols = 0usize;
+    let mut out = String::new();
+    for ch in text.chars() {
+        let w = if ch.is_ascii() { 1 } else { 2 };
+        if cols + w > max_cols {
+            out.push('…');
+            return out;
+        }
+        cols += w;
+        out.push(ch);
+    }
+    out
+}
+
 fn format_dcp_hover(p: &dcp::DcpProfileInfo) -> String {
     let caps = format_dcp_tags(p);
     let model = if p.camera_model.trim().is_empty() {
@@ -245,14 +298,20 @@ fn format_dcp_hover(p: &dcp::DcpProfileInfo) -> String {
     };
     if caps.is_empty() {
         if crate::i18n::is_en() {
-            format!("Camera: {model}\nPath: {}", p.path)
+            format!("{}\nCamera: {model}\nPath: {}", p.name, p.path)
         } else {
-            format!("机型：{model}\n路径：{}", p.path)
+            format!("{}\n机型：{model}\n路径：{}", p.name, p.path)
         }
     } else if crate::i18n::is_en() {
-        format!("Camera: {model} · Features: {caps}\nPath: {}", p.path)
+        format!(
+            "{}\nCamera: {model} · Features: {caps}\nPath: {}",
+            p.name, p.path
+        )
     } else {
-        format!("机型：{model} · 特性：{caps}\n路径：{}", p.path)
+        format!(
+            "{}\n机型：{model} · 特性：{caps}\n路径：{}",
+            p.name, p.path
+        )
     }
 }
 
@@ -319,7 +378,7 @@ pub(super) fn picker(
                     open_source
                         .as_ref()
                         .and_then(|list| list.iter().find(|p| p.path == path))
-                        .map(|p| format_dcp_label(p, Some(crate::i18n::tr("开源"))))
+                        .map(|p| format_dcp_label(p, Some(origin_badge(&p.path))))
                 })
                 .or_else(|| Path::new(path).file_name()?.to_str().map(str::to_owned))
         })
@@ -367,7 +426,7 @@ pub(super) fn picker(
                         ui.separator();
                         shown_sep = true;
                     }
-                    let label = format_dcp_label(p, Some(crate::i18n::tr("开源")));
+                    let label = format_dcp_label(p, Some(origin_badge(&p.path)));
                     if ui
                         .selectable_label(current == Some(p.path.as_str()), label)
                         .on_hover_text(format_dcp_hover(p))
@@ -430,10 +489,11 @@ pub(super) fn picker(
         .flatten();
     if let Some(rec) = recommended {
         let rec_bar = super::widgets::row(ui, 25.);
+        let short_name = truncate_display_cols(&rec.name, 16);
         let rec_label = if crate::i18n::is_en() {
-            format!("Apply matched DCP: {}", rec.name)
+            format!("Apply matched DCP: {short_name}")
         } else {
-            format!("应用相机匹配 DCP：{}", rec.name)
+            format!("应用相机匹配 DCP：{short_name}")
         };
         if button(
             ui,
@@ -477,53 +537,97 @@ pub(super) fn picker(
     if let Some(error) = ui.data(|d| d.get_temp::<String>(error_id)) {
         ui.colored_label(ui.visuals().error_fg_color, error);
     }
-    let open_count = open_source.as_ref().map_or(0, |p| p.len());
-    match catalog {
+    let auto_count = open_source.as_ref().map_or(0, |p| p.len());
+    let local_count = open_source.as_ref().map_or(0, |list| {
+        list.iter()
+            .filter(|p| {
+                dcp::classify_dcp_origin(Path::new(&p.path)) != dcp::DcpSourceOrigin::OpenSource
+            })
+            .count()
+    });
+    let status_row = super::widgets::row(ui, 22.);
+    let refresh_w = if crate::i18n::is_en() { 68. } else { 54. };
+    let refresh_rect = at(
+        status_row,
+        (status_row.width() - refresh_w).max(0.),
+        0.,
+        refresh_w,
+        status_row.height(),
+    );
+    let status_text = match &catalog {
         Some(Scan::Ready(profiles)) if !profiles.is_empty() => {
-            if open_count > 0 {
-                ui.weak(if crate::i18n::is_en() {
-                    format!(
-                        "Loaded {} folder DCP(s) · {} open-source match(es)",
-                        profiles.len(),
-                        open_count
-                    )
+            if auto_count > 0 {
+                if crate::i18n::is_en() {
+                    format!("{} folder · {} auto-matched", profiles.len(), auto_count)
                 } else {
-                    format!(
-                        "已加载目录 DCP {} 个 · 开源匹配 {} 个",
-                        profiles.len(),
-                        open_count
-                    )
-                });
+                    format!("目录 {} 个 · 自动匹配 {} 个", profiles.len(), auto_count)
+                }
+            } else if crate::i18n::is_en() {
+                format!("Folder DCPs available: {}", profiles.len())
             } else {
-                ui.weak(if crate::i18n::is_en() {
-                    format!("Folder DCPs available: {}", profiles.len())
-                } else {
-                    format!("可选目录 DCP：{} 个", profiles.len())
-                });
+                format!("可选目录 DCP：{} 个", profiles.len())
             }
         }
-        Some(Scan::Error(error)) => {
-            ui.colored_label(ui.visuals().warn_fg_color, error);
-            if open_count > 0 {
-                ui.weak(if crate::i18n::is_en() {
-                    format!("Recommended open-source DCPs still available: {open_count}")
+        Some(Scan::Running) => crate::i18n::tr("正在扫描已保存的 DCP 目录…").to_owned(),
+        _ => {
+            if local_count > 0 {
+                if crate::i18n::is_en() {
+                    format!("Auto-matched DCPs: {auto_count} ({local_count} local)")
                 } else {
-                    format!("仍可使用推荐开源 DCP：{} 个", open_count)
-                });
+                    format!("自动匹配 DCP：{auto_count} 个（本地 {local_count}）")
+                }
+            } else if auto_count > 0 {
+                if crate::i18n::is_en() {
+                    format!("Auto-matched DCPs: {auto_count}")
+                } else {
+                    format!("自动匹配 DCP：{auto_count} 个")
+                }
+            } else if crate::i18n::is_en() {
+                format!("Auto-dir: {}", short_user_dcp_hint())
+            } else {
+                format!("自动目录：{}", short_user_dcp_hint())
             }
         }
-        Some(Scan::Ready(_)) | None => {
-            if open_count > 0 {
-                ui.weak(if crate::i18n::is_en() {
-                    format!("Recommended open-source DCPs: {open_count}")
-                } else {
-                    format!("推荐开源 DCP：{} 个", open_count)
-                });
-            }
-        }
-        Some(Scan::Running) => {
-            ui.weak(crate::i18n::tr("正在扫描已保存的 DCP 目录…"));
-        }
+    };
+    let palette = super::widgets::Palette::get(ui.ctx());
+    let text_clip = egui::Rect::from_min_max(
+        status_row.min,
+        egui::pos2((refresh_rect.left() - 6.).max(status_row.left()), status_row.bottom()),
+    );
+    ui.painter().with_clip_rect(text_clip).text(
+        status_row.left_center(),
+        egui::Align2::LEFT_CENTER,
+        status_text,
+        egui::FontId::proportional(11.),
+        palette.subtle,
+    );
+    if button(
+        ui,
+        refresh_rect,
+        "rotate-ccw",
+        "刷新",
+        "刷新本机与自动发现的 DCP 目录",
+        Look::Box,
+    )
+    .clicked()
+    {
+        refresh_dcp_discovery(ui, scan_id, info);
+    }
+    if let Some(Scan::Error(error)) = catalog {
+        ui.colored_label(ui.visuals().warn_fg_color, error);
+    } else if auto_count == 0 && manual_ready.is_none_or(|l| l.is_empty()) {
+        let drop_hint = if crate::i18n::is_en() {
+            format!(
+                "Drop .dcp files in {} or standard CameraRaw / RawTherapee folders and click Refresh.",
+                short_user_dcp_hint()
+            )
+        } else {
+            format!(
+                "将 .dcp 放入 {} 或 CameraRaw / RawTherapee 标准目录后点击刷新即可自动匹配。",
+                short_user_dcp_hint()
+            )
+        };
+        ui.weak(drop_hint);
     }
     false
 }

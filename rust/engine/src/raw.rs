@@ -7,6 +7,7 @@
 //! 16-bit linear sRGB, AHD, no auto-bright) -> unpack -> dcraw_process -> make_mem_image.
 
 use anyhow::{bail, Context, Result};
+#[cfg(any(not(windows), test))]
 use std::ffi::CString;
 use std::path::Path;
 
@@ -17,36 +18,26 @@ mod ffi {
 
 /// Try to extract the embedded JPEG preview from a RAW file (fast, no demosaic).
 pub fn extract_thumb_jpeg(path: &Path) -> Option<Vec<u8>> {
-    let c = CString::new(path.to_str()?).ok()?;
+    let handle = RawHandle::open(path, |_| {}).ok()?;
+    let h = handle.0;
     unsafe {
-        let h = ffi::libraw_init(0);
-        if h.is_null() {
+        if ffi::libraw_unpack_thumb(h) != 0 {
             return None;
         }
-        let out = (|| -> Option<Vec<u8>> {
-            if ffi::libraw_open_file(h, c.as_ptr()) != 0 {
-                return None;
-            }
-            if ffi::libraw_unpack_thumb(h) != 0 {
-                return None;
-            }
-            let mut err: std::ffi::c_int = 0;
-            let img = ffi::libraw_dcraw_make_mem_thumb(h, &mut err);
-            if img.is_null() || err != 0 {
-                return None;
-            }
-            let im = &*img;
-            let res = if im.type_ == 1 {
-                // LIBRAW_IMAGE_JPEG
-                Some(std::slice::from_raw_parts(im.data.as_ptr(), im.data_size as usize).to_vec())
-            } else {
-                None
-            };
-            ffi::libraw_dcraw_clear_mem(img);
-            res
-        })();
-        ffi::libraw_close(h);
-        out
+        let mut err: std::ffi::c_int = 0;
+        let img = ffi::libraw_dcraw_make_mem_thumb(h, &mut err);
+        if img.is_null() {
+            return None;
+        }
+        let im = &*img;
+        let res = if err == 0 && im.type_ == 1 {
+            // LIBRAW_IMAGE_JPEG
+            Some(std::slice::from_raw_parts(im.data.as_ptr(), im.data_size as usize).to_vec())
+        } else {
+            None
+        };
+        ffi::libraw_dcraw_clear_mem(img);
+        res
     }
 }
 
@@ -55,6 +46,89 @@ pub fn extract_thumb_jpeg(path: &Path) -> Option<Vec<u8>> {
 pub struct AsShotWb {
     pub kelvin: f32,
     pub tint: f32,
+}
+
+/// Lightweight header-only RAW camera color calibration (no pixel unpack/demosaic).
+#[derive(Debug, Clone)]
+pub struct RawHeaderCalibration {
+    pub make: String,
+    pub model: String,
+    pub rgb_cam: [[f32; 3]; 3],
+    /// LibRaw `highlight=2` fixed-daylight headroom factor `max(pre_mul[0..3]) / min(pre_mul[0..3])`.
+    pub h2_scale: f32,
+}
+
+/// Fast header-only LibRaw probe returning camera make/model, `rgb_cam`, and `h2_scale`.
+pub fn read_header_calibration(path: &Path) -> Result<RawHeaderCalibration> {
+    use std::collections::HashMap;
+    use std::path::PathBuf;
+    use std::sync::{Mutex, OnceLock};
+    use std::time::UNIX_EPOCH;
+
+    #[derive(Clone, PartialEq, Eq, Hash)]
+    struct Key(PathBuf, u64, u128);
+
+    static CACHE: OnceLock<Mutex<HashMap<Key, RawHeaderCalibration>>> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    let key = std::fs::metadata(path).ok().map(|m| {
+        let mt = m
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        Key(path.to_path_buf(), m.len(), mt)
+    });
+    if let Some(ref k) = key {
+        if let Some(hit) = cache.lock().unwrap_or_else(|e| e.into_inner()).get(k).cloned() {
+            return Ok(hit);
+        }
+    }
+
+    let cal = unsafe {
+        let handle = RawHandle::open(path, |_| {})
+            .with_context(|| format!("LibRaw header probe failed: {}", path.display()))?;
+        let make = c_str(&(*handle.0).idata.make);
+        let model = c_str(&(*handle.0).idata.model);
+        let rc = (*handle.0).color.rgb_cam;
+        let rgb_cam = [
+            [rc[0][0], rc[0][1], rc[0][2]],
+            [rc[1][0], rc[1][1], rc[1][2]],
+            [rc[2][0], rc[2][1], rc[2][2]],
+        ];
+        let pm = (*handle.0).color.pre_mul;
+        let mut lo = f32::INFINITY;
+        let mut hi = 0.0_f32;
+        for &v in &pm[..3] {
+            if v.is_finite() && v > 1e-4 {
+                lo = lo.min(v);
+                hi = hi.max(v);
+            }
+        }
+        // LibRaw `scale_colors` (`use_camera_wb=0`, `highlight=2`) divides D65-normalized
+        // `pre_mul` by `dmax = max(pre_mul[0..3])`, scaling neutral white by `1 / dmax`.
+        let h2_scale = if lo.is_finite() && lo > 1e-4 && hi >= lo {
+            let raw_dmax = if hi > 8.0 { hi / lo } else { hi };
+            raw_dmax.clamp(1.0, 8.0)
+        } else {
+            1.0
+        };
+        RawHeaderCalibration {
+            make,
+            model,
+            rgb_cam,
+            h2_scale,
+        }
+    };
+
+    if let Some(k) = key {
+        let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.len() >= 32 {
+            guard.clear();
+        }
+        guard.insert(k, cal.clone());
+    }
+    Ok(cal)
 }
 
 pub struct DevelopedRaw {
@@ -128,6 +202,42 @@ pub struct BayerRaw {
 }
 
 struct RawHandle(*mut ffi::libraw_data_t);
+
+impl RawHandle {
+    fn open(path: &Path, configure: impl FnOnce(&mut ffi::libraw_data_t)) -> Result<Self> {
+        #[cfg(windows)]
+        let native = {
+            use std::os::windows::ffi::OsStrExt;
+            // Rust supplies verbatim drive/UNC paths for long names; let LibRaw report missing files.
+            let resolved = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_owned());
+            let mut wide: Vec<u16> = resolved.as_os_str().encode_wide().collect();
+            if wide.contains(&0) {
+                bail!("NUL in RAW path");
+            }
+            wide.push(0);
+            wide
+        };
+        #[cfg(not(windows))]
+        let native = CString::new(path.as_os_str().as_encoded_bytes())?;
+
+        unsafe {
+            let ptr = ffi::libraw_init(0);
+            if ptr.is_null() {
+                bail!("libraw_init failed");
+            }
+            let handle = Self(ptr);
+            configure(&mut *ptr);
+            #[cfg(windows)]
+            let ret = ffi::libraw_open_wfile(ptr, native.as_ptr());
+            #[cfg(not(windows))]
+            let ret = ffi::libraw_open_file(ptr, native.as_ptr());
+            if ret != 0 {
+                bail!("libraw_open_file: {}", err_str(ret));
+            }
+            Ok(handle)
+        }
+    }
+}
 
 impl Drop for RawHandle {
     fn drop(&mut self) {
@@ -320,20 +430,12 @@ unsafe fn copy_unpacked_bayer(raw: &ffi::libraw_rawdata_t) -> Result<BayerRaw> {
 /// alone unpacks the sensor. Halide must perform all later pixel processing.
 pub fn acquire_bayer(path: &Path) -> Result<BayerRaw> {
     (|| {
-        let cpath = CString::new(path.as_os_str().as_encoded_bytes())?;
+        let handle = RawHandle::open(path, |raw| {
+            raw.rawparams.max_raw_memory_mb = (MAX_BAYER_RAW_BYTES / (1024 * 1024)) as u32;
+            raw.rawparams.use_rawspeed = 0;
+            raw.rawparams.use_dngsdk = 0;
+        })?;
         unsafe {
-            let ptr = ffi::libraw_init(0);
-            if ptr.is_null() {
-                bail!("libraw_init failed");
-            }
-            let handle = RawHandle(ptr);
-            (*handle.0).rawparams.max_raw_memory_mb = (MAX_BAYER_RAW_BYTES / (1024 * 1024)) as u32;
-            (*handle.0).rawparams.use_rawspeed = 0;
-            (*handle.0).rawparams.use_dngsdk = 0;
-            let ret = ffi::libraw_open_file(handle.0, cpath.as_ptr());
-            if ret != 0 {
-                bail!("libraw_open_file: {}", err_str(ret));
-            }
             bayer_cfa(&(*handle.0).idata)?;
             // raw_pitch can be unset until unpack allocates the integer plane.
             let mut sizes = (*handle.0).sizes;
@@ -367,7 +469,7 @@ fn kelvin2xy(k_in: f32) -> [f32; 2] {
     [x, y]
 }
 
-fn solve_kelvin_tint(xy: [f32; 2]) -> Option<AsShotWb> {
+pub(crate) fn solve_kelvin_tint(xy: [f32; 2]) -> Option<AsShotWb> {
     if !xy[0].is_finite()
         || !xy[1].is_finite()
         || !(0.2..=0.5).contains(&xy[0])
@@ -705,14 +807,9 @@ unsafe fn extract_raw_optical_meta(
 }
 
 pub fn develop(path: &Path) -> Result<DevelopedRaw> {
-    let cpath = CString::new(path.as_os_str().to_string_lossy().as_bytes())?;
-    unsafe {
-        let data = ffi::libraw_init(0);
-        if data.is_null() {
-            bail!("libraw_init failed");
-        }
-        let result = (|| {
-            let params = &mut (*data).params;
+    (|| {
+        let handle = RawHandle::open(path, |raw| {
+            let params = &mut raw.params;
             params.use_camera_wb = 0; // fixed daylight reference; Kelvin is applied in the shader
             params.use_camera_matrix = 3;
             params.output_bps = 16;
@@ -722,11 +819,9 @@ pub fn develop(path: &Path) -> Result<DevelopedRaw> {
             params.highlight = 2; // Blend partially saturated channels toward neutral white
             params.gamm[0] = 1.0;
             params.gamm[1] = 1.0;
-
-            let ret = ffi::libraw_open_file(data, cpath.as_ptr());
-            if ret != 0 {
-                bail!("libraw_open_file: {}", err_str(ret));
-            }
+        })?;
+        let data = handle.0;
+        unsafe {
             let color = &(*data).color;
             let cam_xyz = color.cam_xyz;
             let as_shot_wb = estimate_as_shot_wb(
@@ -785,10 +880,8 @@ pub fn develop(path: &Path) -> Result<DevelopedRaw> {
                 cam_xyz,
                 optical: Some(optical),
             })
-        })();
-        ffi::libraw_close(data);
-        result
-    }
+        }
+    })()
     .with_context(|| format!("LibRaw develop failed: {}", path.display()))
 }
 

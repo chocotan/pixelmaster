@@ -167,6 +167,7 @@ impl Session {
                         let invariant = i != StageId::FaceTexturedSmooth.index()
                             && i != StageId::HairSmooth.index()
                             && i != StageId::JawlineEnhance.index()
+                            && !matches!(old.stages[i].as_ref().map(|s| &s.data), Some(StageData::Teeth(_) | StageData::Glasses(_)))
                             && old.base.width == plan.rect.width
                             && old.base.height == plan.rect.height
                             && (old.geom_key == plan.geom_key
@@ -323,8 +324,15 @@ impl Session {
                         })
                     )
             }) && cache.skin_masks[SkinMaskSlot::AllSkin.index()].is_none();
-            let need_face = strengths[StageId::FaceNeutralGray.index()] != 0.0
-                && cache.skin_masks[SkinMaskSlot::FaceSkin.index()].is_none();
+            let need_face = (0..COUNT).any(|i| {
+                strengths[i] != 0.0
+                    && matches!(
+                        StageId::from_index(i).map(|s| s.spec().exec),
+                        Some(ExecKind::TiledFullFrame {
+                            mask_slot: SkinMaskSlot::FaceSkin
+                        })
+                    )
+            }) && cache.skin_masks[SkinMaskSlot::FaceSkin.index()].is_none();
             if (need_all || need_face) && cache.features.is_some() {
                 let [all_m, face_m] = cache.features.as_ref().unwrap().skin_masks_for(
                     cache.base.width,
@@ -343,7 +351,7 @@ impl Session {
                             .features
                             .as_ref()
                             .unwrap()
-                            .rois(StageId::FaceBlemishLegacy.index())
+                            .rois(StageId::FaceBlemish.index())
                             .iter()
                             .map(|r| r.rect)
                             .collect();

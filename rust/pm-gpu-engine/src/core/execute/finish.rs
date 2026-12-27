@@ -75,7 +75,7 @@ fn encode_color_node(
     batch.reserve_buffers(
         pool,
         std::mem::size_of::<ColorParams>() as u64
-            + (1538 + curves.curves.len() as u64 * 4) * 4 + 48
+            + curves.packed_byte_len() + 48
             + if native_active { std::mem::size_of::<NativeHdrParams>() as u64 } else { 0 },
     )?;
     pm_render_contract::span_timing::measure("wgpu.colorEncode", "backend.wgpu", || {
@@ -242,11 +242,19 @@ pub(super) fn commit_core_batch(
 ) -> Result<()> {
     pm_render_contract::span_timing::measure("wgpu.cacheCommit", "backend.wgpu", || -> Result<()> {
         drop(encoder);
+        let low_vram_export = !direct && pool.should_defer_preview_mips();
         if succeeded {
-            for entry in pending {
-                let main = batch.take(&entry.main);
-                let auxiliary = entry.auxiliary.iter().map(|t| batch.take(t)).collect();
-                graph.cache.insert_bundle(entry.key, main, auxiliary, pool);
+            if low_vram_export {
+                // Under tight-VRAM export, intermediate per-tile/per-pass textures are never
+                // reused by subsequent tiles; discard them immediately instead of caching
+                // hundreds of MiB of dead textures in `NodeHashCache` and `TexturePool::idle`.
+                graph.clear(pool);
+            } else {
+                for entry in pending {
+                    let main = batch.take(&entry.main);
+                    let auxiliary = entry.auxiliary.iter().map(|t| batch.take(t)).collect();
+                    graph.cache.insert_bundle(entry.key, main, auxiliary, pool);
+                }
             }
             graph.last_stats = stats;
         } else {
@@ -256,7 +264,10 @@ pub(super) fn commit_core_batch(
             }
             graph.last_stats = GraphStats::default();
         }
-        batch.finish(pool, succeeded)?;
+        batch.finish(pool, succeeded && !low_vram_export)?;
+        if low_vram_export {
+            pool.trim(true);
+        }
         if !direct { pool.reserve_staging(staging.allocated_bytes())?; }
         Ok(())
     })

@@ -81,9 +81,7 @@ fn make_synthetic_analysis(yaw_right_scale: f32, bumpy_zygoma: bool) -> PhotoAna
         retouch_patches: Vec::new(),
         slot_faces: [0, -1, -1, -1],
         person_previews: [None, None, None, None],
-        face_flows: Vec::new(),
         face_smooth_flows: Vec::new(),
-        body_slim_flows: Vec::new(),
         body_shaping_materials: Vec::new(),
     }
 }
@@ -124,44 +122,6 @@ fn neural_smooth_flow_drives_face_fluency_without_double_stacking() {
     let (rdx, _) = wf.sample_at_source(610.0, 620.0);
     assert!(ldx < -4.0, "left contour must smooth inward via neural flow, got {ldx}");
     assert!(rdx > 4.0, "right contour must smooth inward via neural flow, got {rdx}");
-}
-
-#[test]
-fn neural_flow_and_left_right_split_drive_asymmetric_slimming() {
-    let mut a = make_synthetic_analysis(1.0, false);
-    let tpl = [
-        [97.0, 120.5],
-        [159.0, 120.5],
-        [128.0, 159.0],
-        [100.8, 185.0],
-        [155.2, 185.0],
-    ];
-    let (m, rot) = fit_similarity_2d(&a.context.faces[0].kps, &tpl).unwrap();
-    let mut primary = vec![0.0f32; (FLOW_SIZE * FLOW_SIZE * 2) as usize];
-    for y in 120..220 {
-        for x in 40..110 {
-            primary[(y * FLOW_SIZE as usize + x) * 2] = -5.0; // left cheek backward flow
-        }
-        for x in 146..216 {
-            primary[(y * FLOW_SIZE as usize + x) * 2] = 5.0; // right cheek backward flow
-        }
-    }
-    a.face_flows = vec![Some(FaceFlowField {
-        width: FLOW_SIZE,
-        height: FLOW_SIZE,
-        flow_from_source: m,
-        source_from_flow_rot: rot,
-        primary_xy: primary.clone(),
-        subtle_xy: primary,
-    })];
-
-    let mut p = LiquifyParams::default();
-    p.face_slim_left = 100.0;
-    let wf = build_dense_warp_field(&a, &p, None).unwrap();
-    let (ldx, _) = wf.sample_at_source(390.0, 620.0);
-    let (rdx, _) = wf.sample_at_source(610.0, 620.0);
-    assert!(ldx < -5.0, "left cheek must slim via neural flow, got {ldx}");
-    assert!(rdx.abs() < 0.5, "right cheek must stay locked when only face_slim_left is set, got {rdx}");
 }
 
 #[test]
@@ -454,38 +414,10 @@ fn new_body_conditions_replace_legacy_flow_and_leave_face_only_identical() {
         ],
     };
     a.context.poses = vec![pose];
-    // Synthetic uniform inward flow field covering the full body bbox [300..700, 100..1100]
-    let edge = 32usize;
-    let mut primary_xy = vec![0.0f32; edge * edge * 2];
-    for i in 0..edge * edge {
-        primary_xy[i * 2] = 0.75; // flow-space dx -> ~9.3px in source space
-        primary_xy[i * 2 + 1] = 0.0;
-    }
-    let bf = crate::face_flow::FaceFlowField {
-        width: edge as u32,
-        height: edge as u32,
-        flow_from_source: [
-            edge as f32 / 400.0,
-            0.0,
-            -300.0 * edge as f32 / 400.0,
-            0.0,
-            edge as f32 / 1000.0,
-            -100.0 * edge as f32 / 1000.0,
-        ],
-        source_from_flow_rot: [
-            400.0 / edge as f32,
-            0.0,
-            0.0,
-            1000.0 / edge as f32,
-        ],
-        primary_xy: primary_xy.clone(),
-        subtle_xy: primary_xy,
-    };
-    a.body_slim_flows = vec![Some(bf)];
 
     let p_off = LiquifyParams { body_slim: 100.0, ..Default::default() };
     let missing = build_dense_warp_with_report(&a, &p_off, None, 256).unwrap();
-    assert!(missing.field.is_identity(), "old flow must never substitute for new-model materials");
+    assert!(missing.field.is_identity(), "missing body shaping materials must stay identity");
     assert!(!missing.body_support.features[0].applied);
     a.proxy_width = a.source_width;
     a.proxy_height = a.source_height;

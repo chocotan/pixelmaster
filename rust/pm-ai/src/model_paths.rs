@@ -164,6 +164,10 @@ pub fn resolve_retouch_paths(
     retouch_models_dir: &Path,
     preset_key: &str,
 ) -> crate::retouch_endpoint::RetouchPaths {
+    #[cfg(feature = "local-retouch")]
+    if let Some(path) = crate::retouch_endpoint::candidate::path(preset_key) {
+        return RetouchPaths::from_model(path);
+    }
     if preset_key == "face_textured_smooth" {
         return crate::retouch_endpoint::RetouchPaths::from_model(
             retouch_models_dir.join("retouch/face_textured_smooth.onnx"),
@@ -322,10 +326,9 @@ mod tests {
             assert_eq!(entry.filename, format!("{key}.onnx"));
             assert_eq!(entry.path, format!("custom/{key}.onnx"));
         }
-        assert_eq!(cfg.retouch_models.len(), 47);
+        assert_eq!(cfg.retouch_models.len(), 48);
         for key in [
             "face_blemish",
-            "face_blemish_legacy",
             "face_wrinkles",
             "face_textured_smooth",
             "face_neutral_gray",
@@ -338,6 +341,8 @@ mod tests {
             "stretch_marks",
             "teeth_repair",
             "eyelid_enhance",
+            "eyelid_remover",
+            "eyelid_generator",
             "makeup_removal",
             "clavicle_enhance",
             "plump",
@@ -355,8 +360,8 @@ mod tests {
             "double_chin",
             "armpit_fold",
             "hair_flyaway",
-            "clothes_wrinkle_coarse",
-            "clothes_wrinkle_detail",
+            "clothes_wrinkle_guide",
+            "clothes_wrinkle_repair",
         ] {
             assert!(
                 cfg.retouch_models.contains_key(key),

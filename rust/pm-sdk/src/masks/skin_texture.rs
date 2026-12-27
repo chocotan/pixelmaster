@@ -393,17 +393,16 @@ impl Regions {
                 lm194::RIGHT_BROW,
                 lm194::LEFT_EYE,
                 lm194::RIGHT_EYE,
-                lm194::MOUTH.start..lm194::MOUTH.start + 22,
+                lm194::MOUTH_OUTER,
             ]
             .map(|r| lm[r].iter().map(map).collect::<Vec<_>>());
-            let [nx, ny] = map(&lm[lm194::NOSE_TIP]);
             (
                 jaw,
                 outer,
                 organs,
                 [
-                    [nx.saturating_sub(48), ny.saturating_add(40)],
-                    [nx.saturating_add(48), ny.saturating_add(40)],
+                    map(&lm[lm194::NOSE_LEFT_NOSTRIL_CENTER]),
+                    map(&lm[lm194::NOSE_RIGHT_NOSTRIL_CENTER]),
                 ],
             )
         } else if face.landmarks.len() == lm106::COUNT {

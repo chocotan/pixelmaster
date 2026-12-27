@@ -1,9 +1,6 @@
 use super::features;
 use anyhow::Result;
 
-const REFERENCE_MANIFEST_SHA: &str =
-    "035d899f36a0a9767e27366daa7d9a2d3e9ea283040e21ee65905b5deab8fe8f";
-
 /// Declarative static specification for a fixed retouch model preset.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct RetouchPresetDescriptor {
@@ -52,13 +49,13 @@ macro_rules! define_retouch_presets {
 }
 
 define_retouch_presets! {
-    FaceTexturedSmooth   => { key: "face_textured_smooth",   batch_v3: false, in_ch: 4, out_ch: 4, shape: (384, 320),   bytes: 13_421_706 },
-    FaceNeutralGray      => { key: "face_neutral_gray",      batch_v3: false, in_ch: 3, out_ch: 3, shape: (832, 832),   bytes: 19_616_960 },
-    FaceBlemishLegacy    => { key: "face_blemish_legacy",    batch_v3: true,  in_ch: 4, out_ch: 3, shape: (1024, 1024), bytes: 34_880_817 },
-    FaceBlemish          => { key: "face_blemish",           batch_v3: true,  in_ch: 4, out_ch: 6, shape: (512, 512),   bytes: 27_636_076 },
-    FaceSkinUnify        => { key: "face_skin_unify",        batch_v3: false, in_ch: 3, out_ch: 3, shape: (512, 512),   bytes: 19_616_960 },
+    FaceTexturedSmooth   => { key: "face_textured_smooth",   batch_v3: false, in_ch: 4, out_ch: 4, shape: (384, 320),   bytes: 11_433_147 },
+    FaceNeutralGrayFlat  => { key: "face_neutral_gray_flat", batch_v3: false, in_ch: 3, out_ch: 4, shape: (768, 768),   bytes: 10_507_802 },
+    FaceNeutralGrayStereo => { key: "face_neutral_gray_stereo", batch_v3: false, in_ch: 3, out_ch: 5, shape: (768, 768), bytes: 10_511_209 },
+    FaceBlemish          => { key: "face_blemish",           batch_v3: true,  in_ch: 4, out_ch: 6, shape: (512, 512),   bytes: 17_491_899 },
+    FaceSkinUnify        => { key: "face_skin_unify",        batch_v3: false, in_ch: 3, out_ch: 3, shape: (768, 768),   bytes: 10_563_620 },
     EyeRedness           => { key: "eye_redness",            batch_v3: false, in_ch: 3, out_ch: 3, shape: (256, 256),   bytes: 24_750_465 },
-    BodyNeutralGray      => { key: "body_neutral_gray",      batch_v3: false, in_ch: 4, out_ch: 3, shape: (512, 512),   bytes: 22_413_725 },
+    BodyNeutralGray      => { key: "body_neutral_gray",      batch_v3: false, in_ch: 4, out_ch: 4, shape: (768, 768),   bytes: 10_491_941 },
     BodyHLSmooth         => { key: "body_hlsmooth",          batch_v3: false, in_ch: 4, out_ch: 3, shape: (512, 512),   bytes: 22_413_725 },
     FaceWrinkles         => { key: "face_wrinkles",          batch_v3: true,  in_ch: 4, out_ch: 3, shape: (512, 512),   bytes: 10_514_378 },
     BodyBlemish          => { key: "body_blemish",           batch_v3: true,  in_ch: 4, out_ch: 3, shape: (512, 512),   bytes: 19_620_795 },
@@ -72,35 +69,34 @@ define_retouch_presets! {
     BeardStubble         => { key: "beard_stubble",          batch_v3: true,  in_ch: 4, out_ch: 3, shape: (512, 512),   bytes: 22_413_725 },
     NeckWrinkles         => { key: "neck_wrinkles",          batch_v3: true,  in_ch: 4, out_ch: 3, shape: (512, 512),   bytes: 10_520_270 },
     DoubleChin           => { key: "double_chin",            batch_v3: true,  in_ch: 4, out_ch: 3, shape: (512, 512),   bytes: 10_861_018 },
-    ArmpitFold           => { key: "armpit_fold",            batch_v3: true,  in_ch: 4, out_ch: 3, shape: (512, 512),   bytes: 22_413_725 },
+    ArmpitFold           => { key: "armpit_fold",            batch_v3: true,  in_ch: 4, out_ch: 4, shape: (512, 512),   bytes: 10_643_735 },
     FaceFeatureLighting  => { key: "face_feature_lighting",  batch_v3: true,  in_ch: 4, out_ch: 3, shape: (512, 512),   bytes: 19_620_795 },
     FaceContourLighting  => { key: "face_contour_lighting",  batch_v3: true,  in_ch: 4, out_ch: 3, shape: (512, 512),   bytes: 19_620_795 },
-    TeethBlemish         => { key: "teeth_blemish",          batch_v3: true,  in_ch: 4, out_ch: 3, shape: (512, 512),   bytes: 19_620_795 },
-    TeethEdge            => { key: "teeth_edge",             batch_v3: true,  in_ch: 4, out_ch: 3, shape: (512, 512),   bytes: 19_620_795 },
+    TeethBlemish         => { key: "teeth_blemish",          batch_v3: true,  in_ch: 4, out_ch: 3, shape: (512, 512),   bytes: 10_514_034 },
+    TeethEdge            => { key: "teeth_edge",             batch_v3: true,  in_ch: 4, out_ch: 3, shape: (512, 512),   bytes: 5_941_105 },
     HairFlyaway          => { key: "hair_flyaway",           batch_v3: true,  in_ch: 4, out_ch: 3, shape: (512, 512),   bytes: 24_753_069 },
     HairSmooth           => { key: "hair_smooth",            batch_v3: false, in_ch: 4, out_ch: 4, shape: (448, 448),   bytes: 4_275_018 },
-    HairGloss            => { key: "hair_gloss",             batch_v3: true,  in_ch: 4, out_ch: 3, shape: (512, 512),   bytes: 38_241_135 },
-    HairGray             => { key: "hair_gray",              batch_v3: true,  in_ch: 4, out_ch: 3, shape: (512, 512),   bytes: 22_413_725 },
+    HairGloss            => { key: "hair_gloss",             batch_v3: true,  in_ch: 4, out_ch: 3, shape: (512, 512),   bytes: 2_713_772 },
+    HairGray             => { key: "hair_gray",              batch_v3: true,  in_ch: 4, out_ch: 3, shape: (512, 512),   bytes: 3_420_085 },
     HairPart             => { key: "hair_part",              batch_v3: true,  in_ch: 4, out_ch: 3, shape: (512, 512),   bytes: 19_620_795 },
     HairStrand           => { key: "hair_strand",            batch_v3: true,  in_ch: 4, out_ch: 3, shape: (512, 512),   bytes: 24_753_069 },
     HairColPos           => { key: "hair_col_pos",           batch_v3: true,  in_ch: 4, out_ch: 3, shape: (512, 512),   bytes: 19_620_795 },
     HairColNeg           => { key: "hair_col_neg",           batch_v3: true,  in_ch: 4, out_ch: 3, shape: (512, 512),   bytes: 19_620_795 },
-    ClothesWrinkleDetail => { key: "clothes_wrinkle_detail", batch_v3: true,  in_ch: 4, out_ch: 3, shape: (512, 512),   bytes: 29_717_466 },
-    ClothesWrinkleCoarse => { key: "clothes_wrinkle_coarse", batch_v3: true,  in_ch: 4, out_ch: 3, shape: (512, 512),   bytes: 29_717_466 },
+    ClothesWrinkleGuide  => { key: "clothes_wrinkle_guide",  batch_v3: false, in_ch: 4, out_ch: 4, shape: (512, 512),   bytes: 24_253_922 },
     FaceDeoil            => { key: "face_deoil",             batch_v3: true,  in_ch: 4, out_ch: 3, shape: (512, 512),   bytes: 13_008_831 },
     HandVeins            => { key: "hand_veins",             batch_v3: true,  in_ch: 4, out_ch: 3, shape: (512, 512),   bytes: 22_413_725 },
     HandNeutral          => { key: "hand_neutral",           batch_v3: true,  in_ch: 4, out_ch: 3, shape: (512, 512),   bytes: 22_413_725 },
-    GlassesGlare         => { key: "glasses_glare",          batch_v3: true,  in_ch: 4, out_ch: 3, shape: (512, 512),   bytes: 24_753_069 },
+    GlassesGlare         => { key: "glasses_glare",          batch_v3: true,  in_ch: 4, out_ch: 3, shape: (512, 512),   bytes: 17_604_263 },
     EyelidTape           => { key: "eyelid_tape",            batch_v3: true,  in_ch: 4, out_ch: 3, shape: (512, 512),   bytes: 24_753_069 },
     EyeWhiten            => { key: "eye_whiten",             batch_v3: false, in_ch: 3, out_ch: 3, shape: (256, 256),   bytes: 24_750_465 },
-    BodySkinUnify        => { key: "body_skin_unify",        batch_v3: true,  in_ch: 4, out_ch: 3, shape: (512, 512),   bytes: 24_753_069 },
+    BodySkinUnify        => { key: "body_skin_unify",        batch_v3: true,  in_ch: 4, out_ch: 10, shape: (512, 512),  bytes: 22_827_807 },
     FootVeins            => { key: "foot_veins",             batch_v3: true,  in_ch: 4, out_ch: 3, shape: (512, 512),   bytes: 15_881_047 },
     StretchMarks         => { key: "stretch_marks",          batch_v3: true,  in_ch: 4, out_ch: 3, shape: (512, 512),   bytes: 15_881_047 },
     TeethRepair          => { key: "teeth_repair",           batch_v3: true,  in_ch: 4, out_ch: 3, shape: (512, 512),   bytes: 15_881_047 },
-    EyelidEnhance        => { key: "eyelid_enhance",         batch_v3: true,  in_ch: 4, out_ch: 3, shape: (256, 256),   bytes: 24_753_069 },
+    EyelidEnhance        => { key: "eyelid_enhance",         batch_v3: true,  in_ch: 4, out_ch: 3, shape: (256, 256),   bytes: 10_410_709 },
     MakeupRemoval        => { key: "makeup_removal",         batch_v3: true,  in_ch: 4, out_ch: 3, shape: (512, 512),   bytes: 24_753_069 },
-    ClavicleEnhance      => { key: "clavicle_enhance",       batch_v3: true,  in_ch: 4, out_ch: 3, shape: (512, 512),   bytes: 15_881_047 },
-    Plump                => { key: "plump",                  batch_v3: true,  in_ch: 4, out_ch: 3, shape: (512, 512),   bytes: 15_881_047 },
+    ClavicleEnhance      => { key: "clavicle_enhance",       batch_v3: true,  in_ch: 4, out_ch: 4, shape: (768, 768),   bytes: 10_492_308 },
+    Plump                => { key: "plump",                  batch_v3: true,  in_ch: 4, out_ch: 3, shape: (512, 512),   bytes: 7_379_477 },
     JawlineEnhance       => { key: "jawline_enhance",        batch_v3: true,  in_ch: 4, out_ch: 3, shape: (512, 512),   bytes: 15_881_047 },
     TattooRemove         => { key: "tattoo_remove",          batch_v3: true,  in_ch: 4, out_ch: 3, shape: (512, 512),   bytes: 15_881_047 },
     EyeAegyosalSeg       => { key: "eye_aegyosal_seg",       batch_v3: false, in_ch: 3, out_ch: 1, shape: (128, 384),   bytes: 21_769_581 },
@@ -131,6 +127,11 @@ impl RetouchPreset {
     }
 
     #[inline]
+    pub const fn supports_teeth_strip(self) -> bool {
+        matches!(self, Self::TeethBlemish | Self::TeethEdge)
+    }
+
+    #[inline]
     pub const fn input_channels(self) -> usize {
         self.descriptor().input_channels as usize
     }
@@ -154,31 +155,37 @@ impl RetouchPreset {
     pub fn identity(self) -> RetouchIdentity {
         match self {
             Self::FaceTexturedSmooth => RetouchIdentity {
-                id: "f10-tiera20k-3080-v31-polish-aligned142",
-                model_sha256: "ac1857979c8d724594b7a98991552b41830931e528484ad5e011db19675a9cbc",
-                report_sha256: "182d37382c3d09a86333e67332767deea72cf2b6461a7fc35d51ddfad393b8ff",
+                id: "v4-resunet-fp32-final",
+                model_sha256: "bdd00f8cbc5ed8d025bfd16d3666e4820cf739ab82e2ca2d531fb98eda46c16a",
+                report_sha256: "bf2081d908ebc9de8aa347b046245a5f8c23f9f33f4baf212fb0cd5470211420",
                 reference_manifest_sha256: "",
                 reference_signature: "",
                 split_sha256: "",
                 degree_field: "retouch_textured_smooth",
             },
-            Self::FaceNeutralGray => RetouchIdentity {
-                id: "pm-local-research-neutral-gray-strength100-10k-v4",
-                model_sha256: "c0bfd412b96a303202a85de925e9f29ba0359dd5f2ac167973eee441e18fc627",
-                report_sha256: "71c0507ab70d0043655a15ce8f0ab523f9fd0841df906aa5c77918fea019cdf7",
-                reference_manifest_sha256: REFERENCE_MANIFEST_SHA,
-                reference_signature: "b6d141edb92ef3b7e936cfdabae8592d331f80f722d5a2bb8cd7721edba966d5",
-                split_sha256: "b5845e3a16ba6c7288f38e0ffc9feabe66943a1fe331d5e34bf13ed25496e35e",
-                degree_field: "retouch_neutral_gray",
-            },
-            Self::FaceBlemishLegacy => RetouchIdentity {
-                id: "pm-local-research-blemish-hd1024-rgbmask4-v2",
-                model_sha256: "f6024d71318d9ebc51b955db8ccf88715551c4262dc447a565855b0f5bafedbd",
-                report_sha256: "2dcd51ad6d260b09c07341e8df6628cf610505f3800c56852fc63cf487db9ddd",
+            Self::FaceNeutralGrayFlat | Self::FaceNeutralGrayStereo => RetouchIdentity {
+                id: match self {
+                    Self::FaceNeutralGrayFlat => "pm-skin-db-v2-flat-768",
+                    _ => "pm-skin-db-v2-stereo-768",
+                },
+                model_sha256: "",
+                report_sha256: "",
                 reference_manifest_sha256: "",
                 reference_signature: "",
                 split_sha256: "",
-                degree_field: "retouch_blemish_legacy",
+                degree_field: match self {
+                    Self::FaceNeutralGrayFlat => "retouch_neutral_gray",
+                    _ => "neutral_gray_stereoscopic",
+                },
+            },
+            Self::ClothesWrinkleGuide => RetouchIdentity {
+                id: "pm-clothes-wrinkle-1to1-pair",
+                model_sha256: "",
+                report_sha256: "",
+                reference_manifest_sha256: "",
+                reference_signature: "",
+                split_sha256: "",
+                degree_field: "retouch_clothes_coarse",
             },
             Self::EyeBag | Self::EyeAegyosalSeg => RetouchIdentity {
                 id: match self {

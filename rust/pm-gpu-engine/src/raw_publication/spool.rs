@@ -23,7 +23,7 @@ impl ParentSpool {
         ensure!(descriptor.element_type==ElementType::F32 && edge>0 && edge<=1024,"parent spool requires bounded RGBA F32");
         let backing=crate::private_spool::Backing::create(quota.path())?;
         let result=Self{backing:Some(backing),quota:Some(quota),descriptor,next:0,edge,sealed:false,modified:None,discarded:AtomicBool::new(false)};
-        #[cfg(target_os="linux")]
+        #[cfg(any(target_os="linux", target_os="windows", target_os="macos"))]
         result.quota.as_ref().unwrap().bind_name_lease(result.backing.as_ref().unwrap().name_lease())?;
         result.quota.as_ref().unwrap().bind_file(&result.backing.as_ref().unwrap().file)?;
         result.backing.as_ref().unwrap().file.set_len(descriptor.extent.pixels()*16)?;

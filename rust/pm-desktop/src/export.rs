@@ -12,11 +12,11 @@ use crate::{
 use options::Preferences;
 use pm_engine::project::{PhotoEntry, Project};
 use pm_sdk::BackgroundCacheHandle;
-use queue::{Batch, Event, FailedItem, Run};
+use queue::{Batch, Event, FailedItem, ProjectOriginals, Run};
 use std::{
     collections::{BTreeSet, HashSet},
     path::{Path, PathBuf},
-    sync::mpsc,
+    sync::{mpsc, Arc},
     time::{Duration, Instant},
 };
 
@@ -51,6 +51,8 @@ pub struct Export {
     visible: bool,
     output_dirs: BTreeSet<PathBuf>,
     failed_items: Vec<FailedItem>,
+    project_originals: ProjectOriginals,
+    project_photo_count: usize,
     last_succeeded: usize,
     last_cancelled: bool,
     copied_errors_at: Option<Instant>,
@@ -199,6 +201,7 @@ impl Export {
                         }
                         Err(e) => {
                             let detail = format!("{e:#}");
+                            crate::diagnostics::record_error("export", &detail);
                             run.failed += 1;
                             run.first_error.get_or_insert_with(|| detail.clone());
                             run.failed_items.push(FailedItem {
@@ -248,6 +251,12 @@ impl Export {
         enabled: bool,
     ) {
         let project = &document.project;
+        // Imports and removals can finish while the export dialog is closed.
+        if self.project_photo_count != project.photos.len()
+            && (self.busy() || !self.failed_items.is_empty())
+        {
+            self.refresh_originals(project, true);
+        }
         if let Some(cache) = &strip.cache {
             self.shared_cache = Some(cache.clone());
         }
@@ -388,12 +397,37 @@ impl Export {
         }
     }
 
+    fn refresh_originals(&mut self, project: &Project, append: bool) {
+        self.project_photo_count = project.photos.len();
+        let mut paths = if append {
+            let known = self
+                .project_originals
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone();
+            // A removal must not unprotect an original already known to the queue.
+            if project.photos.iter().all(|p| known.contains(&p.path)) {
+                return;
+            }
+            (*known).clone()
+        } else {
+            HashSet::new()
+        };
+        paths.extend(project.photos.iter().map(|p| p.path.clone()));
+        let mut originals = self
+            .project_originals
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        *originals = Arc::new(paths);
+    }
+
     fn start(
         &mut self,
         ctx: &egui::Context,
         project: &Project,
         selection: &BatchView<'_>,
     ) -> anyhow::Result<()> {
+        self.refresh_originals(project, self.busy());
         let photos: Vec<PhotoEntry> = selection
             .targets(self.scope, self.include_hidden)
             .into_iter()
@@ -429,6 +463,7 @@ impl Export {
         let run = self.run.as_mut().unwrap();
         let batch = Batch {
             photos,
+            project_originals: self.project_originals.clone(),
             prefs: self.prefs.clone(),
         };
         run.submit(batch)?;

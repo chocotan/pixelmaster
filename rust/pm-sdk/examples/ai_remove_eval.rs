@@ -171,6 +171,7 @@ fn export_image(session: &mut Session, recipe: &Recipe, path: &Path) -> Result<(
             path: path.to_path_buf(),
             format: "jpg".into(),
             quality: 98,
+            ..Default::default()
         },
     )?;
     eprintln!(

@@ -90,13 +90,13 @@ impl DenoiseDehazePass {
         if let Some(local) = local {
             ensure!(
                 local.format() == wgpu::TextureFormat::Rgba32Float
-                    && local.depth_or_array_layers() == 3
+                    && local.depth_or_array_layers() == crate::uniforms::local::LOCAL_CONTROL_LAYERS
                     && local.dimension() == wgpu::TextureDimension::D2
                     && local.sample_count() == 1
                     && local.mip_level_count() == 1
                     && local.width().max(local.height()) <= 2048
                     && local.usage().contains(wgpu::TextureUsages::TEXTURE_BINDING),
-                "S2 local controls require a sampled <=2048 RGBA32Float three-layer source grid"
+                "S2 local controls require a sampled <=2048 RGBA32Float four-layer source grid"
             );
         }
         let size = (output.width(), output.height());

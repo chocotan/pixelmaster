@@ -192,6 +192,14 @@ impl StagingRing {
         self.slots = [None, None];
     }
 
+    pub(crate) fn trim_oversized(&mut self, max_slot_bytes: u64) {
+        for slot in &mut self.slots {
+            if slot.as_ref().is_some_and(|s| s.capacity > max_slot_bytes) {
+                *slot = None;
+            }
+        }
+    }
+
     pub fn allocated_bytes(&self) -> u64 {
         self.slots.iter().flatten().map(|slot| slot.capacity).sum()
     }

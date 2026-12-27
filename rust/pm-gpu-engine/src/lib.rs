@@ -69,7 +69,7 @@ impl std::error::Error for DisplayRoiNotResident {}
 pub struct WgpuRenderEngine {
     context: GpuContext,
     sampler: BasicSampler,
-    inner: Mutex<Inner>,
+    inner: Arc<Mutex<Inner>>,
 }
 
 struct Inner {
@@ -87,6 +87,25 @@ struct Inner {
 }
 
 impl Inner {
+    fn trim_preview_cache(&mut self, device: &wgpu::Device) {
+        self.staging.trim_oversized(texture_pool::MAX_PREVIEW_RESOURCE_BYTES);
+        self.pool.reserve_staging(self.staging.allocated_bytes())
+            .expect("pruning pre-reserved staging slots cannot grow their charge");
+        self.pool.trim(false);
+        device.poll(wgpu::Maintain::Poll);
+    }
+
+    fn replace_source(&mut self, source: SourcePyramid) {
+        self.graph.clear(&mut self.pool);
+        if let Some(core) = &mut self.core {
+            core.clear(&mut self.pool);
+        }
+        self.retouch_atlases.clear();
+        if let Some(mut previous) = self.source.replace(source) {
+            previous.release_mips(&mut self.pool);
+        }
+    }
+
     fn acquire(
         &mut self,
         device: &wgpu::Device,
@@ -140,21 +159,74 @@ impl WgpuRenderEngine {
         ).canonical_uuid_or_key())?;
         let mut graph = graph::RenderGraph::default();
         graph.cache.bind_device(&context.device, &context.queue, &mut pool);
+        let device_for_evict = context.device.clone();
+        let inner = Arc::new(Mutex::new(Inner {
+            source: None,
+            before_gingiva: None,
+            pool,
+            staging: StagingRing::default(),
+            graph,
+            core: None,
+            sidecars: sidecars::SidecarStore::default(),
+            private_file_cache: None,
+            retouch_atlases: render::retouch::RetouchAtlasCache::default(),
+            retouch_runtime: None,
+        }));
+        let inner_weak = Arc::downgrade(&inner);
+        let evict_hook: Arc<dyn Fn() -> usize + Send + Sync> = Arc::new(move || {
+            let Some(inner_arc) = inner_weak.upgrade() else {
+                return 0;
+            };
+            // Strictly non-blocking: never deadlock if this engine is currently rendering or
+            // allocating, and never disrupt an active private-file-cache export.
+            let Ok(mut guard) = inner_arc.try_lock() else {
+                return 0;
+            };
+            if guard.private_file_cache.is_some() {
+                return 0;
+            }
+            let before = guard.pool.allocated_bytes();
+            if before == 0 {
+                return 0;
+            }
+            {
+                let Inner {
+                    graph,
+                    pool,
+                    core,
+                    source,
+                    staging,
+                    sidecars,
+                    retouch_atlases,
+                    ..
+                } = &mut *guard;
+                graph.clear(pool);
+                if let Some(core) = core {
+                    core.clear(pool);
+                }
+                if let Some(src) = source.as_mut() {
+                    src.release_mips(pool);
+                }
+                staging.trim();
+                let _ = pool.reserve_staging(0);
+                retouch_atlases.clear();
+                let _ = sidecars.trim(pool);
+                pool.trim(true);
+            }
+            device_for_evict.poll(wgpu::Maintain::Wait);
+            guard.pool.confirm_allocations();
+            let after = guard.pool.allocated_bytes();
+            usize::from(after < before)
+        });
+        inner
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .pool
+            .set_eviction_hook(evict_hook);
         Ok(Self {
             context,
             sampler,
-            inner: Mutex::new(Inner {
-                source: None,
-                before_gingiva: None,
-                pool,
-                staging: StagingRing::default(),
-                graph,
-                core: None,
-                sidecars: sidecars::SidecarStore::default(),
-                private_file_cache: None,
-                retouch_atlases: render::retouch::RetouchAtlasCache::default(),
-                retouch_runtime: None,
-            }),
+            inner,
         })
     }
 
@@ -275,9 +347,7 @@ impl WgpuRenderEngine {
         let mut source = SourcePyramid::new(width, height, pixels_f16, encoding)?;
         self.context.check()?;
         let mut inner = self.inner.lock().map_err(|_| anyhow!("GPU renderer state poisoned"))?;
-        inner.staging.trim();
-        inner.pool.reserve_staging(0)?;
-        let Inner { graph, pool, core, sidecars, retouch_atlases, .. } = &mut *inner;
+        let Inner { pool, sidecars, .. } = &mut *inner;
         let result = source.upload_source_proxies(&self.context, pool)
             .and_then(|_| self.context.check())
             .and_then(|_| sidecars.reset(source.identity, pool));
@@ -285,16 +355,10 @@ impl WgpuRenderEngine {
             for texture in source.mips.drain(..) { pool.discard(texture); }
             return Err(error);
         }
-        graph.clear(pool);
-        if let Some(core) = core {
-            core.clear(pool);
-        }
-        retouch_atlases.clear();
-        if let Some(mut previous) = inner.source.take() {
-            previous.release_mips(&mut inner.pool);
-        }
         inner.before_gingiva = None;
-        inner.source = Some(source);
+        inner.replace_source(source);
+        inner.trim_preview_cache(&self.context.device);
+        inner.pool.confirm_allocations();
         Ok(())
     }
 
@@ -360,6 +424,45 @@ impl WgpuRenderEngine {
         Ok(inner.graph.last_stats)
     }
 
+    pub fn budget_owner_id(&self) -> Option<String> {
+        self.inner.lock().ok().map(|inner| inner.pool.owner_id())
+    }
+
+    /// Reclaim non-essential preview/graph/idle/staging/mip caches before or between export
+    /// retries while preserving already-uploaded source sidecars (AI/person/warp masks) so the
+    /// active export does not drop and immediately re-upload its mask bank under tight VRAM.
+    pub fn trim_vram_for_export(&self) -> Result<()> {
+        let mut inner = self
+            .inner
+            .lock()
+            .map_err(|_| anyhow!("GPU renderer state poisoned"))?;
+        {
+            let Inner {
+                graph,
+                pool,
+                core,
+                source,
+                staging,
+                retouch_atlases,
+                ..
+            } = &mut *inner;
+            graph.clear(pool);
+            if let Some(core) = core {
+                core.clear(pool);
+            }
+            if let Some(src) = source.as_mut() {
+                src.release_mips(pool);
+            }
+            staging.trim();
+            let _ = pool.reserve_staging(0);
+            retouch_atlases.clear();
+            pool.trim(true);
+        }
+        self.context.device.poll(wgpu::Maintain::Wait);
+        inner.pool.confirm_allocations();
+        self.context.check()
+    }
+
     pub fn trim_vram(&self, aggressive: bool) -> Result<()> {
         let mut inner = self.inner.lock().map_err(|_| anyhow!("GPU renderer state poisoned"))?;
         if aggressive {
@@ -382,10 +485,12 @@ impl WgpuRenderEngine {
             } = &mut *inner;
             retouch_atlases.clear();
             sidecars.trim(pool)?;
+            pool.trim(true);
+            self.context.device.poll(wgpu::Maintain::Wait);
+            pool.confirm_allocations();
+        } else {
+            inner.trim_preview_cache(&self.context.device);
         }
-        inner.pool.trim(aggressive);
-        self.context.device.poll(wgpu::Maintain::Wait);
-        inner.pool.confirm_allocations();
         self.context.check()
     }
 }

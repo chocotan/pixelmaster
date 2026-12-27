@@ -54,6 +54,7 @@ fn is_photo_edited(photo: &PhotoEntry) -> bool {
         || !photo.local_curves.is_empty()
         || crate::masks::Masks::layer_count(photo) > 0
         || photo.dcp_profile_path().is_some()
+        || photo.global_lut_path().is_some()
         || photo.lens_profile_override().is_some()
     {
         return true;
@@ -74,6 +75,9 @@ fn is_photo_edited(photo: &PhotoEntry) -> bool {
     }
     let p = &photo.params;
     p.exposure != 0.
+        || p.creative_look_id > 0.5
+        || p.global_lut_id > 0.5
+        || (p.color_match_stats.is_active() && p.color_match_strength > 0.)
         || p.contrast != 0.
         || p.saturation != 0.
         || p.vibrance != 0.
@@ -419,6 +423,14 @@ impl Filmstrip {
         if remove.clicked() {
             return Some(Action::Remove(index));
         }
+        let cull_res = self.culling.get(&photo_path);
+        if let Some(res) = cull_res {
+            if grid {
+                super::culling::paint_grid_culling_badges(ui, image, p, res, selected);
+            } else {
+                super::culling::paint_strip_culling_indicator(ui, image, p, res);
+            }
+        }
         if let Some(Err(message)) = thumb {
             body.clone().on_hover_text(message);
         } else if !grid {
@@ -432,7 +444,14 @@ impl Filmstrip {
             if flag != Flag::Pending {
                 tip.push_str(&format!(" · {}", flag.label()));
             }
+            if let Some(res) = cull_res {
+                tip.push('\n');
+                tip.push_str(&super::culling::culling_tooltip_summary(res));
+            }
             body.clone().on_hover_text(tip);
+        } else if let Some(res) = cull_res {
+            body.clone()
+                .on_hover_text(format!("{name}\n{}", super::culling::culling_tooltip_summary(res)));
         }
 
         let mut context_action = None;

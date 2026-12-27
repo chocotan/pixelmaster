@@ -1,7 +1,9 @@
 use std::time::{Duration, Instant};
 
+#[cfg(target_os = "linux")]
+use pm_render_contract::validate_received_fd;
 use pm_render_contract::{
-    validate_received_fd, AiArtifactDescriptor, AiArtifactKind, AiArtifactPayloadDescriptor,
+    AiArtifactDescriptor, AiArtifactKind, AiArtifactPayloadDescriptor,
     AiDiscardReason, AiTransaction, AiTransform, CandidateCase, ElementType, FailureAction,
     GpuIdentity, Lifecycle, MappingDescriptor, MappingRole, Message, ProtocolSocket,
     ReadOnlyMapping, ReadOnlyTensorBundle, RenderExtent, RendererState, RevisionSnapshot,
@@ -123,12 +125,14 @@ fn sealed_memfd_maps_read_only_with_exact_bounds() {
         MappingDescriptor::tight(MappingRole::Frame, ElementType::U8, 2, 2, 4, 7, 9).unwrap();
     let payload: Vec<u8> = (0..16).collect();
     let sealed = SealedMemfd::create("pm-contract-test", descriptor, &payload).unwrap();
+    #[cfg(target_os = "linux")]
     assert!(rustix::fs::ftruncate(sealed.as_fd(), 1).is_err());
     let mapping = ReadOnlyMapping::from_received(sealed.into_fd(), descriptor).unwrap();
     assert_eq!(mapping.as_slice(), payload);
     assert_eq!(mapping.descriptor(), descriptor);
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn unsealed_or_wrong_size_memfd_is_rejected() {
     let descriptor =
@@ -558,6 +562,7 @@ fn sealed_tensor_bundle_maps_read_only_and_preserves_slot_offsets() {
     let payload: Vec<u8> = (0..112).collect();
     let sealed =
         SealedTensorBundle::create("pm-tensor-bundle", descriptor.clone(), &payload).unwrap();
+    #[cfg(target_os = "linux")]
     assert!(rustix::fs::ftruncate(sealed.as_fd(), 1).is_err());
     let mapped = ReadOnlyTensorBundle::from_received(sealed.into_fd(), descriptor).unwrap();
     assert_eq!(mapped.as_slice(), payload);

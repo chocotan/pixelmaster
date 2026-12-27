@@ -16,9 +16,7 @@ fn two_people() -> PhotoAnalysis {
         retouch_patches: vec![],
         slot_faces: [0, 1, -1, -1],
         person_previews: std::array::from_fn(|_| None),
-        face_flows: vec![],
         face_smooth_flows: vec![],
-        body_slim_flows: vec![],
         body_shaping_materials: vec![],
     };
     for (index, x) in [64.0_f32, 192.0].into_iter().enumerate() {

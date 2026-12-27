@@ -325,6 +325,12 @@ impl Masks {
                             "AI · {}",
                             tr_str(&targets::semantic_title(*mask as usize, *semantic as usize))
                         ),
+                        Geometry::Raster {
+                            semantic_origin, ..
+                        } => format!(
+                            "AI · {}",
+                            tr_str(targets::raster_origin_label(*semantic_origin))
+                        ),
                     };
                     row_resp.widget_info(|| {
                         egui::WidgetInfo::selected(

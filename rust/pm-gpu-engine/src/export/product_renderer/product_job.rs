@@ -91,7 +91,13 @@ pub fn with_product_renderer<C:JobSnapshotCurrent,R>(resources:ExportResourceBor
         host_bytes:if params.geometry.portrait_blur>0.1&&sidecars.export_person_host_bytes()==0&&semantic_metadata.is_semantic() {
             u64::from(semantic_metadata.width)*u64::from(semantic_metadata.height)*4}else{0},..Default::default()})?;
     let person=if params.geometry.portrait_blur>0.1 {sidecars.person_mask(ctx,pool,source.identity)?.map(|t|(t.texture.clone(),t.revision))}else{None};
-    let color=sidecars.local_color(ctx,pool,source.identity,records,local_color)?;
+    let color=match sidecars.local_color(ctx,pool,source.identity,records,local_color)? {
+        Some(c)=>Some(c),
+        None if params.color.vignette_extra[3]>1e-4&&params.color.calibration_sat[3]>1e-4 => {
+            sidecars.ai_skin_mask_bindings(ctx,pool,source.identity)?
+        }
+        None=>None,
+    };
     let records=tone.as_ref();
     let mut repair=sidecars.repair_frame(ctx,pool)?;
     if let Some(r)=repair.as_mut(){r.strength=portrait.beauty.repair[0].max(0.); }
@@ -108,7 +114,7 @@ pub fn with_product_renderer<C:JobSnapshotCurrent,R>(resources:ExportResourceBor
             let source_target=(params.geometry.full_size[0],params.geometry.full_size[1]);
             let extent=control_extent(source_target,ai.metadata,custom.map(|m|m.metadata),RenderPurpose::ExportTile)?;
             let key=TextureKey {width:extent.0,height:extent.1,format:wgpu::TextureFormat::Rgba32Float};
-            temporary.push(pool.acquire_array(&ctx.device,key,3)?);let controls=temporary.last().unwrap().texture.clone();
+            temporary.push(pool.acquire_array(&ctx.device,key,crate::uniforms::local::LOCAL_CONTROL_LAYERS)?);let controls=temporary.last().unwrap().texture.clone();
             temporary.push(pool.acquire(&ctx.device,key)?);let weight=&temporary.last().unwrap().texture;
             let _buffers=pool.reserve_external(32+records.len().max(1)as u64*std::mem::size_of::<LocalControlRecord>()as u64)?;
             let mut encoder=ctx.device.create_command_encoder(&Default::default());

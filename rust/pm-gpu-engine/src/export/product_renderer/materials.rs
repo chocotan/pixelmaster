@@ -37,7 +37,7 @@ impl MaskBank {
             let packed = expected.div_ceil(4)*4;
             let charge = pool.reserve_external(packed)?;
             let gpu = upload_mask(&ctx.device, self.metadata, &self.bytes, packed)?;
-            ctx.queue.submit([]); ctx.device.poll(wgpu::Maintain::Wait); ctx.check()?;
+            ctx.queue.submit([]); ctx.device.poll(wgpu::Maintain::Wait); pool.confirm_allocations(); ctx.check()?;
             self.gpu = Some(MaskGpu::Uploaded { mask: gpu, _charge: charge });
             return Ok(());
         }
@@ -48,7 +48,7 @@ impl MaskBank {
         let charge = pool.reserve_external(ph_packed)?;
         let zeros = vec![0u8; ph_len];
         let gpu = upload_mask(&ctx.device, ph_meta, &zeros, ph_packed)?;
-        ctx.queue.submit([]); ctx.device.poll(wgpu::Maintain::Wait); ctx.check()?;
+        ctx.queue.submit([]); ctx.device.poll(wgpu::Maintain::Wait); pool.confirm_allocations(); ctx.check()?;
         self.gpu = Some(MaskGpu::Uploaded { mask: gpu, _charge: charge });
         Ok(())
     }

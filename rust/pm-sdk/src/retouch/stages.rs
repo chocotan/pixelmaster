@@ -118,6 +118,7 @@ pub(super) fn apply_single_stage_mem(
         [0, 0],
         stage_idx,
         stage,
+        None,
         skin_masks,
         strengths,
         sub,
@@ -135,6 +136,7 @@ pub(super) fn apply_single_stage_mem_at(
     origin: [u32; 2],
     stage_idx: usize,
     stage: &mut Option<Stage>,
+    context: Option<&features::Context>,
     skin_masks: &mut [Option<Pixels>; 2],
     strengths: &[f32; COUNT],
     sub: SparseSubParams,
@@ -162,6 +164,10 @@ pub(super) fn apply_single_stage_mem_at(
     let is_full = matches!(stage.as_ref().map(|s| &s.data), Some(StageData::Full(_)));
     if is_full {
         apply_single_full_stage_slice(rgb, stage_idx, stage, skin_masks, degree, 0)
+    } else if let Some(Stage { data: StageData::Teeth(data), .. }) = stage.as_ref() {
+        data.project_rgb(context, degree, rgb, width, origin)
+    } else if let Some(Stage { data: StageData::Glasses(data), .. }) = stage.as_ref() {
+        data.project_rgb(context, degree, rgb, width, origin, cancel)
     } else if let Some(Stage {
         data: StageData::Hyq(data),
         ..
@@ -235,11 +241,23 @@ pub(super) fn apply_single_stage_mem_at(
         };
         data.project_rgb_f32(rgb, width, 0, height, canvas, origin)
     } else if let Some(Stage {
+        data: StageData::EyelidV2(data),
+        ..
+    }) = stage.as_mut()
+    {
+        data.apply(degree, sub, cancel)?;
+        let height = (rgb.len() / 3) / width.max(1);
+        let canvas = match view {
+            View::Region { .. } => data.full_extent(),
+            _ => [width as u32, height as u32],
+        };
+        data.project_rgb_f32(rgb, width, 0, height, canvas, origin)
+    } else if let Some(Stage {
         data: StageData::SkinDbFlat(data) | StageData::SkinDbStereo(data),
         ..
     }) = stage.as_mut()
     {
-        data.apply(degree, cancel)?;
+        data.apply(degree, sub, cancel)?;
         let height = (rgb.len() / 3) / width.max(1);
         let canvas = match view {
             View::Region { .. } => data.full_extent(),
@@ -370,12 +388,6 @@ fn apply_sparse_patch_row(
         if let Some(mm) = patch.multihead_masks.as_deref() {
             let a_val = sub.blemish_acne.clamp(0.0, 1.0);
             let f_val = sub.blemish_spot.clamp(0.0, 1.0);
-            let t_val = sub.blemish_texture.clamp(0.0, 1.0);
-            let hf = if t_val > 0.0 {
-                patch.high_freq_rgb.as_deref()
-            } else {
-                None
-            };
             for lx in lx_start..lx_end {
                 let s = src_row + lx * 3;
                 let bm = mm[s];
@@ -383,21 +395,15 @@ fn apply_sparse_patch_row(
                 let fm = mm[s + 2];
                 let base_u = am.max(fm);
                 let rem = (bm - base_u).max(0.0);
-                let alpha = (deg * ((am * a_val).max(fm * f_val) + rem * (a_val * f_val))).clamp(0.0, 1.0);
+                let raw_p = ((am * a_val).max(fm * f_val) + rem * (a_val * f_val)).clamp(0.0, 1.0);
+                let db_t = ((raw_p - 0.12) / 0.14).clamp(0.0, 1.0);
+                let eff_p = raw_p * (db_t * db_t * (3.0 - 2.0 * db_t));
+                let alpha = (deg * eff_p).clamp(0.0, 1.0);
                 if alpha > 1e-4 {
                     let d = (dst_x0 + (lx - lx_start)) * 3;
-                    let mut rr = rgb_row[d] + patch.delta[s] * alpha;
-                    let mut gg = rgb_row[d + 1] + patch.delta[s + 1] * alpha;
-                    let mut bb = rgb_row[d + 2] + patch.delta[s + 2] * alpha;
-                    if let Some(hf_buf) = hf {
-                        let tw = 0.45 * t_val * alpha;
-                        rr += hf_buf[s] * tw;
-                        gg += hf_buf[s + 1] * tw;
-                        bb += hf_buf[s + 2] * tw;
-                    }
-                    rgb_row[d] = rr.clamp(0.0, 1.0);
-                    rgb_row[d + 1] = gg.clamp(0.0, 1.0);
-                    rgb_row[d + 2] = bb.clamp(0.0, 1.0);
+                    rgb_row[d] = (rgb_row[d] + patch.delta[s] * alpha).clamp(0.0, 1.0);
+                    rgb_row[d + 1] = (rgb_row[d + 1] + patch.delta[s + 1] * alpha).clamp(0.0, 1.0);
+                    rgb_row[d + 2] = (rgb_row[d + 2] + patch.delta[s + 2] * alpha).clamp(0.0, 1.0);
                 }
             }
             return;
@@ -517,42 +523,6 @@ fn apply_sparse_patch_row(
                 }
             }
         }
-    } else if (stage_idx == StageId::ClothesWrinkleCoarse.index()
-        && (sub.clothes_coarse_top > 0.0 || sub.clothes_coarse_bottom > 0.0))
-        || (stage_idx == StageId::ClothesWrinkleDetail.index()
-            && (sub.clothes_detail_top > 0.0 || sub.clothes_detail_bottom > 0.0))
-    {
-        let (top_deg, bot_deg) = if stage_idx == StageId::ClothesWrinkleCoarse.index() {
-            (sub.clothes_coarse_top, sub.clothes_coarse_bottom)
-        } else {
-            (sub.clothes_detail_top, sub.clothes_detail_bottom)
-        };
-        let smask = patch.wocan_mask.as_deref();
-        let bmask = patch.body_mask.as_deref();
-        for lx in lx_start..lx_end {
-            let eff_deg = if let Some(sm) = smask {
-                let sv = sm[m_row + lx].clamp(0.0, 1.0);
-                (top_deg * (1.0 - sv) + bot_deg * sv).clamp(0.0, 1.0)
-            } else {
-                deg
-            };
-            if eff_deg <= 1e-4 {
-                continue;
-            }
-            let ratio = if let Some(bm) = bmask {
-                let m = bm[m_row + lx];
-                (m / 0.80).clamp(0.0, 1.0) * eff_deg
-            } else {
-                eff_deg
-            };
-            if ratio > 1e-4 {
-                let d = (dst_x0 + (lx - lx_start)) * 3;
-                let s = src_row + lx * 3;
-                rgb_row[d] = (rgb_row[d] + patch.delta[s] * ratio).clamp(0.0, 1.0);
-                rgb_row[d + 1] = (rgb_row[d + 1] + patch.delta[s + 1] * ratio).clamp(0.0, 1.0);
-                rgb_row[d + 2] = (rgb_row[d + 2] + patch.delta[s + 2] * ratio).clamp(0.0, 1.0);
-            }
-        }
     } else if let Some(bmask) = &patch.body_mask {
         for lx in lx_start..lx_end {
             let m = bmask[m_row + lx];
@@ -609,7 +579,7 @@ pub(super) fn apply_sparse_patches(
     degree: f32,
     sub: SparseSubParams,
 ) {
-    let deg = degree / 100.0;
+    let deg = registry::square_roi_degree(stage_idx, degree) / 100.0;
     let wk = sub.wocan_keep.clamp(0.0, 1.0);
     let row_stride = width * 3;
     for patch in patches {
@@ -653,7 +623,7 @@ pub(super) fn apply_sparse_patches_row(
     degree: f32,
     sub: SparseSubParams,
 ) {
-    let deg = degree / 100.0;
+    let deg = registry::square_roi_degree(stage_idx, degree) / 100.0;
     let wk = sub.wocan_keep.clamp(0.0, 1.0);
     let x_end = x_offset + row_w as u32;
     for patch in patches {
@@ -1243,7 +1213,8 @@ pub(super) fn compose_sized_with_view(
             StageData::Hyq(data) => data.apply(degree, &cancel)?,
             StageData::Qyd(data) => data.apply(degree, sub.wocan_keep, &cancel)?,
             StageData::QygV21(data) => data.apply(degree, &cancel)?,
-            StageData::SkinDbFlat(data) | StageData::SkinDbStereo(data) => data.apply(degree, &cancel)?,
+            StageData::EyelidV2(data) => data.apply(degree, sub, &cancel)?,
+            StageData::SkinDbFlat(data) | StageData::SkinDbStereo(data) => data.apply(degree, sub, &cancel)?,
             StageData::SxbV2Fold(data) | StageData::SxbV2Shadow(data) => data.apply(degree, &cancel)?,
             StageData::JwV6(data) => data.apply(degree, &cancel)?,
             StageData::Wrinkles323(data) => data.apply(degree, sub, &cancel)?,
@@ -1282,6 +1253,10 @@ pub(super) fn compose_sized_with_view(
                         degree,
                         row_start * 3,
                     )?;
+                } else if let Some(Stage { data: StageData::Teeth(data), .. }) = stages[stage_idx].as_ref() {
+                    data.project_rgb(context, degree, &mut rgb, width, [origin[0], origin[1] + y as u32])?;
+                } else if let Some(Stage { data: StageData::Glasses(data), .. }) = stages[stage_idx].as_ref() {
+                    data.project_rgb(context, degree, &mut rgb, width, [origin[0], origin[1] + y as u32], &cancel)?;
                 } else if let Some(Stage {
                     data: StageData::Hyq(data),
                     ..
@@ -1334,6 +1309,16 @@ pub(super) fn compose_sized_with_view(
                     data.project_rgb_f32(&mut rgb, width, y, 1, canvas, origin)?;
                 } else if let Some(Stage {
                     data: StageData::QygV21(data),
+                    ..
+                }) = stages[stage_idx].as_ref()
+                {
+                    let canvas = match view {
+                        View::Region { .. } => data.full_extent(),
+                        _ => [width as u32, height as u32],
+                    };
+                    data.project_rgb_f32(&mut rgb, width, y, 1, canvas, origin)?;
+                } else if let Some(Stage {
+                    data: StageData::EyelidV2(data),
                     ..
                 }) = stages[stage_idx].as_ref()
                 {

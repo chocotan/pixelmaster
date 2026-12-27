@@ -3,9 +3,13 @@ use super::{
     edit::{limit_text, Edit},
     name,
     widgets::*,
-    Geometry, Masks, Operation, Tool, AI_RECORDS, BACKGROUND, SEMANTICS,
+    CustomMaskDocument, Geometry, Masks, Operation, PendingAiMaskKind, RasterMaskOrigin,
+    SubjectSelection, Tool, AI_RECORDS, BACKGROUND, SEMANTICS,
 };
-use crate::i18n::{is_en, tr};
+use crate::{
+    i18n::{is_en, tr, tr_str},
+    render::LocalAiMaskRequest,
+};
 use egui::{vec2, Align2, FontId, Rect, TextureHandle, Ui, UiBuilder};
 use pm_engine::project::PhotoEntry;
 use pm_sdk::AnalysisSummary;
@@ -30,14 +34,50 @@ const PARTS: &[(usize, &str, &str)] = &[
     (1, "所有衣服", "衣服"),
 ];
 
-const RANGES: [(&str, f32, f32); 3] = [
-    ("暗部区域", 0., 0.32),
-    ("中灰区域", 0.25, 0.72),
-    ("亮部区域", 0.65, 1.),
+const RANGES: [(&str, &str, f32, f32); 3] = [
+    ("暗部", "暗部区域", 0., 0.32),
+    ("中灰", "中灰区域", 0.25, 0.72),
+    ("亮部", "亮部区域", 0.65, 1.),
 ];
 
-pub(super) fn is_range(title: &str) -> bool {
-    RANGES.iter().any(|&(label, _, _)| label == title)
+const SCENE_PET_PILLS: [(pm_sdk::SceneClass, &str); 10] = [
+    (pm_sdk::SceneClass::Vegetation, "植被"),
+    (pm_sdk::SceneClass::Architecture, "建筑"),
+    (pm_sdk::SceneClass::Water, "水体"),
+    (pm_sdk::SceneClass::GroundFloor, "地面"),
+    (pm_sdk::SceneClass::RoadPavement, "道路"),
+    (pm_sdk::SceneClass::InteriorWall, "墙面"),
+    (pm_sdk::SceneClass::Vehicle, "车辆"),
+    (pm_sdk::SceneClass::FoodTabletop, "美食"),
+    (pm_sdk::SceneClass::Cat, "猫"),
+    (pm_sdk::SceneClass::Dog, "狗"),
+];
+
+pub(super) fn scene_class_short_zh(cls: pm_sdk::SceneClass) -> &'static str {
+    match cls {
+        pm_sdk::SceneClass::Sky => "天空",
+        pm_sdk::SceneClass::Vegetation => "植被",
+        pm_sdk::SceneClass::Architecture => "建筑",
+        pm_sdk::SceneClass::Water => "水体",
+        pm_sdk::SceneClass::GroundFloor => "地面",
+        pm_sdk::SceneClass::RoadPavement => "道路",
+        pm_sdk::SceneClass::InteriorWall => "墙面",
+        pm_sdk::SceneClass::Vehicle => "车辆",
+        pm_sdk::SceneClass::FoodTabletop => "美食",
+        pm_sdk::SceneClass::Cat => "猫",
+        pm_sdk::SceneClass::Dog => "狗",
+        pm_sdk::SceneClass::Background => "背景",
+    }
+}
+
+pub(super) fn raster_origin_label(origin: Option<RasterMaskOrigin>) -> &'static str {
+    match origin {
+        Some(RasterMaskOrigin::Subject) => "一键主体",
+        Some(RasterMaskOrigin::Background) => "背景 (AI)",
+        Some(RasterMaskOrigin::Sky) => "天空 (AI)",
+        Some(RasterMaskOrigin::SmartObject) => "智能选区",
+        None => "栅格蒙版",
+    }
 }
 
 pub(super) fn title(photo: &PhotoEntry, record: usize) -> String {
@@ -91,7 +131,7 @@ impl Analysis {
             return false;
         };
         match record / SEMANTICS {
-            0 => true,
+            0 => summary.faces_count > 0 || summary.poses_count > 0,
             1 => record == BACKGROUND,
             mask => mask - 1 <= summary.faces_count.min(4) as usize,
         }
@@ -102,6 +142,26 @@ impl Analysis {
             *self = Self::Queued(false);
         }
     }
+}
+
+fn find_raster_slot(
+    photo: &PhotoEntry,
+    active: &[usize],
+    doc: &CustomMaskDocument,
+    origin: RasterMaskOrigin,
+    fallback_name: &str,
+) -> Option<usize> {
+    active.iter().copied().find(|&i| {
+        doc.slots[i].components.iter().any(|c| {
+            matches!(
+                c.geometry,
+                Geometry::Raster {
+                    semantic_origin: Some(o),
+                    ..
+                } if o == origin
+            )
+        }) || name(photo, i) == fallback_name
+    })
 }
 
 impl Masks {
@@ -128,6 +188,550 @@ impl Masks {
                 egui::TextureOptions::LINEAR,
             ))
         });
+    }
+
+    pub(super) fn ai_select_panel(
+        &mut self,
+        ui: &mut Ui,
+        photo: &PhotoEntry,
+        doc: &mut CustomMaskDocument,
+        free: bool,
+        worker: &crate::render::Worker,
+        edit: &mut Option<Edit>,
+    ) -> bool {
+        let palette = Palette::get(ui.ctx());
+        let busy = self.ai_mask_busy() == Some(PendingAiMaskKind::SmartObject);
+
+        let header = row(ui, 28.);
+        label(ui, header, "AI 智能点选", 11., palette.secondary);
+        self.overlay_button(ui, header);
+        ui.add_space(6.);
+
+        // Instruction & live selection status card.
+        let mut changed = false;
+        egui::Frame::NONE
+            .inner_margin(10)
+            .corner_radius(8)
+            .fill(palette.inset)
+            .stroke((1., palette.line))
+            .show(ui, |ui| {
+                hint(ui, "左键点选对象 · 右键 / Alt 点选排除 · 拖动框选目标");
+                ui.add_space(8.);
+                let status_row = row(ui, 20.);
+                if busy {
+                    ui.put(
+                        Rect::from_center_size(
+                            status_row.left_center() + vec2(7., 0.),
+                            vec2(12., 12.),
+                        ),
+                        egui::Spinner::new().size(11.),
+                    );
+                    label(
+                        ui,
+                        status_row.with_min_x(status_row.left() + 18.),
+                        "正在智能识别选区…",
+                        11.,
+                        palette.accent,
+                    );
+                } else if self.smart_select.plane_id.is_some() {
+                    let pos_n = self.smart_select.points.iter().filter(|p| p.positive).count();
+                    let neg_n = self.smart_select.points.len() - pos_n;
+                    let pct = (self.smart_select.coverage * 100.0).clamp(0.0, 100.0);
+                    let summary = if is_en() {
+                        if self.smart_select.box_norm.is_some() {
+                            format!("Box + {pos_n}+ / {neg_n}− pts · {pct:.1}% area")
+                        } else {
+                            format!("{pos_n}+ / {neg_n}− pts · {pct:.1}% area")
+                        }
+                    } else if self.smart_select.box_norm.is_some() {
+                        format!("框选 + {pos_n} 正 / {neg_n} 负点 · 覆盖 {pct:.1}%")
+                    } else {
+                        format!("已选 {pos_n} 正 / {neg_n} 负点 · 覆盖 {pct:.1}%")
+                    };
+                    label(ui, status_row, &summary, 11., palette.text);
+                } else if !free && self.smart_select.slot.is_none() {
+                    label(ui, status_row, &limit_text(), 11., palette.warning);
+                } else {
+                    label(
+                        ui,
+                        status_row,
+                        "在画布上点击或框选任意物体",
+                        11.,
+                        caption(palette),
+                    );
+                }
+
+                ui.add_space(8.);
+                let actions = row(ui, 28.);
+                let has_prompts =
+                    !self.smart_select.points.is_empty() || self.smart_select.box_norm.is_some();
+                let has_any = has_prompts || self.smart_select.plane_id.is_some();
+
+                let mut undo_ui = ui.new_child(UiBuilder::new().max_rect(cell(actions, 0, 2)));
+                if !has_prompts || busy {
+                    undo_ui.disable();
+                }
+                if button(
+                    &mut undo_ui,
+                    cell(actions, 0, 2),
+                    "undo-2",
+                    "撤销一点",
+                    Button::Plain,
+                )
+                .on_hover_text(tr("撤销最近添加的点击或框选提示"))
+                .clicked()
+                {
+                    if self.smart_select.points.pop().is_none() {
+                        self.smart_select.box_norm = None;
+                    }
+                    if !self.smart_select.points.is_empty() || self.smart_select.box_norm.is_some()
+                    {
+                        self.request_ai_mask(
+                            photo,
+                            worker,
+                            PendingAiMaskKind::SmartObject,
+                            LocalAiMaskRequest::SmartObject {
+                                points: self.smart_select.points.clone(),
+                                box_norm: self.smart_select.box_norm,
+                            },
+                        );
+                    } else if let Some(slot) = self.smart_select.slot.take() {
+                        self.smart_select.reset_all();
+                        *edit = Some(Edit::Remove(custom_record(slot)));
+                    } else {
+                        self.smart_select.clear_prompts();
+                    }
+                }
+
+                let mut reset_ui = ui.new_child(UiBuilder::new().max_rect(cell(actions, 1, 2)));
+                if !has_any || busy {
+                    reset_ui.disable();
+                }
+                if button(
+                    &mut reset_ui,
+                    cell(actions, 1, 2),
+                    "rotate-ccw",
+                    "重置选区",
+                    Button::Plain,
+                )
+                .on_hover_text(tr("清空当前 AI 选区点位与蒙版"))
+                .clicked()
+                {
+                    let slot = self.smart_select.slot.take();
+                    self.smart_select.reset_all();
+                    if let Some(slot) = slot {
+                        *edit = Some(Edit::Remove(custom_record(slot)));
+                    }
+                }
+
+                ui.add_space(8.);
+                line(ui);
+                ui.add_space(6.);
+
+                let mut mask_param_changed = false;
+                if crate::adjust::switch(ui, "反相蒙版", &mut self.smart_select.invert, None) {
+                    mask_param_changed = true;
+                }
+                ui.add_space(6.);
+                if percent(ui, "羽化", &mut self.smart_select.feather, 0., 0.) {
+                    mask_param_changed = true;
+                }
+                ui.add_space(4.);
+                if percent(ui, "密度", &mut self.smart_select.density, 1., 100.) {
+                    mask_param_changed = true;
+                }
+
+                if mask_param_changed {
+                    if let Some(slot) = self.smart_select.slot {
+                        doc.slots[slot].invert = self.smart_select.invert;
+                        for comp in &mut doc.slots[slot].components {
+                            if let Geometry::Raster {
+                                feather,
+                                density,
+                                semantic_origin: Some(RasterMaskOrigin::SmartObject),
+                                ..
+                            } = &mut comp.geometry
+                            {
+                                *feather = self.smart_select.feather;
+                                *density = self.smart_select.density;
+                            }
+                        }
+                        *edit = Some(Edit::Save(slot));
+                        changed = true;
+                    }
+                }
+
+                if let Some(slot) = self.smart_select.slot {
+                    ui.add_space(8.);
+                    let refine_row = row(ui, 27.);
+                    if button(
+                        ui,
+                        cell(refine_row, 0, 3),
+                        "brush",
+                        "+ 画笔补充",
+                        Button::Plain,
+                    )
+                    .on_hover_text(tr("使用画笔继续补充当前 AI 选区"))
+                    .clicked()
+                    {
+                        *edit = Some(Edit::RefineSlot {
+                            slot,
+                            operation: Operation::Add,
+                            tool: Tool::Brush,
+                        });
+                    }
+                    if button(
+                        ui,
+                        cell(refine_row, 1, 3),
+                        "eraser",
+                        "- 画笔擦除",
+                        Button::Plain,
+                    )
+                    .on_hover_text(tr("使用画笔擦除当前 AI 选区溢出边缘"))
+                    .clicked()
+                    {
+                        *edit = Some(Edit::RefineSlot {
+                            slot,
+                            operation: Operation::Subtract,
+                            tool: Tool::Brush,
+                        });
+                    }
+                    let mut new_ui =
+                        ui.new_child(UiBuilder::new().max_rect(cell(refine_row, 2, 3)));
+                    if !free || busy {
+                        new_ui.disable();
+                    }
+                    if button(
+                        &mut new_ui,
+                        cell(refine_row, 2, 3),
+                        "plus",
+                        "新建选区",
+                        Button::New,
+                    )
+                    .on_hover_text(tr("保留当前选区并创建新的 AI 选区图层"))
+                    .on_disabled_hover_text(limit_text())
+                    .clicked()
+                    {
+                        self.smart_select.reset_all();
+                    }
+                }
+            });
+        changed
+    }
+
+    pub(super) fn subjects_panel(
+        &mut self,
+        ui: &mut Ui,
+        photo: &PhotoEntry,
+        active: &[usize],
+        doc: &CustomMaskDocument,
+        free: bool,
+        worker: &crate::render::Worker,
+        edit: &mut Option<Edit>,
+    ) {
+        self.analysis_status(ui, false);
+        ui.add_space(6.);
+        let palette = Palette::get(ui.ctx());
+        let header = row(ui, 28.);
+        label(ui, header, "通用主体与场景", 11., palette.secondary);
+        self.overlay_button(ui, header);
+        ui.add_space(6.);
+
+        let busy_kind = self.ai_mask_busy();
+        let subject_slot = find_raster_slot(photo, active, doc, RasterMaskOrigin::Subject, "一键主体");
+        let bg_slot = find_raster_slot(photo, active, doc, RasterMaskOrigin::Background, "背景 (AI)");
+        let sky_slot = find_raster_slot(photo, active, doc, RasterMaskOrigin::Sky, "天空 (AI)");
+
+        // Row 1: Universal AI Subject / Smart Background / Guided-Filter AI Sky.
+        let r1 = row(ui, 34.);
+        let cards: [(&str, &str, &str, Option<usize>, PendingAiMaskKind, LocalAiMaskRequest); 3] = [
+            (
+                "sparkles",
+                "一键主体",
+                "自动识别主体（人像、宠物、静物、商品与建筑通用）",
+                subject_slot,
+                PendingAiMaskKind::Subject,
+                LocalAiMaskRequest::Subject,
+            ),
+            (
+                "image",
+                if is_en() { "Background" } else { "背景 (AI)" },
+                "智能识别主体外背景（非人像照片自动按 1 − 主体生成）",
+                bg_slot,
+                PendingAiMaskKind::Background,
+                LocalAiMaskRequest::Background,
+            ),
+            (
+                "sun-medium",
+                "天空 (AI)",
+                "智能识别天空并沿树梢、建筑与发丝引导滤波精修",
+                sky_slot,
+                PendingAiMaskKind::Sky,
+                LocalAiMaskRequest::Sky,
+            ),
+        ];
+
+        for (idx, (glyph, text, tip, existing, kind, req)) in cards.into_iter().enumerate() {
+            let rect = cell(r1, idx, 3);
+            let mut child = ui.new_child(UiBuilder::new().max_rect(rect));
+            let disabled = busy_kind.is_some() || (!free && existing.is_none());
+            if disabled {
+                child.disable();
+            }
+            let selected = existing.is_some()
+                && self.subject_sel == SubjectSelection::Slot(existing.unwrap());
+            let style = if selected {
+                Button::Selected
+            } else {
+                Button::Layer
+            };
+            let resp = button(&mut child, rect, glyph, text, style)
+                .on_hover_text(tr(tip))
+                .on_disabled_hover_text(if busy_kind.is_some() {
+                    tr("正在计算 AI 蒙版，请稍候").into()
+                } else {
+                    limit_text()
+                });
+            if existing.is_some_and(|i| adjustments::has_adjustments(photo, custom_record(i))) {
+                ui.painter().circle_filled(
+                    rect.right_top() + vec2(-5., 5.),
+                    2.2,
+                    palette.accent,
+                );
+            }
+            if resp.hovered() && self.can_preview_hover(ui) {
+                if let Some(i) = existing {
+                    self.preview = Some(custom_record(i));
+                }
+            }
+            if resp.clicked() {
+                self.subject_note = None;
+                if let Some(i) = existing {
+                    self.subject_sel = SubjectSelection::Slot(i);
+                    self.selected = Some(i);
+                    self.refresh_overlay_state(photo);
+                } else {
+                    self.request_ai_mask(photo, worker, kind, req);
+                }
+            }
+        }
+
+        // Row 2: Luminance range shortcuts (Shadows / Midtones / Highlights).
+        ui.add_space(4.);
+        let r2 = row(ui, 28.);
+        for (idx, (short_label, slot_name, lower, upper)) in RANGES.into_iter().enumerate() {
+            let existing = active.iter().copied().find(|&i| name(photo, i) == slot_name);
+            let rect = cell(r2, idx, 3);
+            let mut child = ui.new_child(UiBuilder::new().max_rect(rect));
+            if !free && existing.is_none() {
+                child.disable();
+            }
+            let selected = existing.is_some()
+                && self.subject_sel == SubjectSelection::Slot(existing.unwrap());
+            let style = if selected {
+                Button::Selected
+            } else {
+                Button::Layer
+            };
+            let resp = button(&mut child, rect, "", short_label, style)
+                .on_hover_text(tr(slot_name))
+                .on_disabled_hover_text(limit_text());
+            if existing.is_some_and(|i| adjustments::has_adjustments(photo, custom_record(i))) {
+                ui.painter().circle_filled(
+                    rect.right_top() + vec2(-5., 5.),
+                    2.2,
+                    palette.accent,
+                );
+            }
+            if resp.hovered() && self.can_preview_hover(ui) {
+                self.preview = existing.map(custom_record);
+            }
+            if resp.clicked() {
+                self.subject_note = None;
+                self.tool = Tool::None;
+                if let Some(i) = existing {
+                    self.subject_sel = SubjectSelection::Slot(i);
+                    self.selected = Some(i);
+                    self.refresh_overlay_state(photo);
+                } else {
+                    *edit = Some(Edit::Region(
+                        slot_name,
+                        Geometry::LuminanceRange {
+                            lower,
+                            upper,
+                            feather: 0.35,
+                            density: 1.,
+                        },
+                    ));
+                }
+            }
+        }
+
+        if let Some(kind) = busy_kind {
+            ui.add_space(6.);
+            let status_row = row(ui, 22.);
+            ui.put(
+                Rect::from_center_size(
+                    status_row.left_center() + vec2(7., 0.),
+                    vec2(12., 12.),
+                ),
+                egui::Spinner::new().size(11.),
+            );
+            let msg = match kind {
+                PendingAiMaskKind::Subject => "正在计算一键主体蒙版…",
+                PendingAiMaskKind::Background => "正在计算背景 (AI) 蒙版…",
+                PendingAiMaskKind::Sky => "正在计算天空 (AI) 蒙版…",
+                PendingAiMaskKind::SmartObject => "正在计算 AI 选区蒙版…",
+                PendingAiMaskKind::ScenePet(_) => "正在计算场景与宠物蒙版…",
+            };
+            label(
+                ui,
+                status_row.with_min_x(status_row.left() + 18.),
+                msg,
+                11.,
+                palette.accent,
+            );
+        } else if let Some(note) = &self.subject_note {
+            ui.add_space(6.);
+            hint(ui, note);
+        }
+
+        // Scene & Pet AI semantic quick masks (12-class lightweight scene_pet_seg.onnx + Guided Filter).
+        ui.add_space(8.);
+        let sp_hdr = row(ui, 18.);
+        label(ui, sp_hdr, "场景与宠物 (AI)", 10.5, palette.secondary);
+        ui.add_space(4.);
+        let mut sp_row = row(ui, 24.);
+        let mut sp_x = sp_row.left();
+        for &(cls, short_zh) in &SCENE_PET_PILLS {
+            let slot_name = format!("{short_zh} (AI)");
+            let existing = active.iter().copied().find(|&i| name(photo, i) == slot_name);
+            let width = button_text(ui, short_zh).size().x + 18.;
+            if sp_x + width > sp_row.right() {
+                ui.add_space(4.);
+                sp_row = row(ui, 24.);
+                sp_x = sp_row.left();
+            }
+            let rect = sp_row.with_min_x(sp_x).with_max_x(sp_x + width);
+            let mut child = ui.new_child(UiBuilder::new().max_rect(rect));
+            let disabled = busy_kind.is_some() || (!free && existing.is_none());
+            if disabled {
+                child.disable();
+            }
+            let selected = existing.is_some()
+                && self.subject_sel == SubjectSelection::Slot(existing.unwrap());
+            let style = if selected {
+                Button::Selected
+            } else {
+                Button::Layer
+            };
+            let resp = button(&mut child, rect, "", short_zh, style)
+                .on_hover_text(tr_str(&slot_name).into_owned())
+                .on_disabled_hover_text(if busy_kind.is_some() {
+                    tr("正在计算 AI 蒙版，请稍候").into()
+                } else {
+                    limit_text()
+                });
+            if existing.is_some_and(|i| adjustments::has_adjustments(photo, custom_record(i))) {
+                ui.painter().circle_filled(
+                    rect.right_top() + vec2(-5., 5.),
+                    2.2,
+                    palette.accent,
+                );
+            }
+            if resp.hovered() && self.can_preview_hover(ui) {
+                if let Some(i) = existing {
+                    self.preview = Some(custom_record(i));
+                }
+            }
+            if resp.clicked() {
+                self.subject_note = None;
+                if let Some(i) = existing {
+                    self.subject_sel = SubjectSelection::Slot(i);
+                    self.selected = Some(i);
+                    self.refresh_overlay_state(photo);
+                } else {
+                    self.request_ai_mask(
+                        photo,
+                        worker,
+                        PendingAiMaskKind::ScenePet(cls),
+                        LocalAiMaskRequest::ScenePet { classes: vec![cls] },
+                    );
+                }
+            }
+            sp_x += width + 4.;
+        }
+
+        // Person section: circular avatars (`所有人` / `人物 1..4`) + 16 semantic parts when persons detected.
+        let person_summary = match &self.analysis {
+            Analysis::Ready(summary, _)
+                if summary.faces_count > 0 || summary.poses_count > 0 =>
+            {
+                Some(summary.faces_count.min(4) as usize)
+            }
+            _ => None,
+        };
+
+        if let Some(count) = person_summary {
+            ui.add_space(10.);
+            line(ui);
+            ui.add_space(8.);
+            let p_header = row(ui, 20.);
+            label(ui, p_header, "人物与部位", 11., palette.secondary);
+            ui.add_space(6.);
+
+            let portraits: [Option<egui::TextureId>; 4] =
+                std::array::from_fn(|i| self.person_preview(i));
+            let people = row(ui, 56.);
+            let semantic = self.person_record % SEMANTICS;
+            let active_person_mask = match self.subject_sel {
+                SubjectSelection::Semantic(r) if r != BACKGROUND => Some(r / SEMANTICS),
+                _ => None,
+            };
+            for person in 0..=count {
+                let mask = if person == 0 { 0 } else { person + 1 };
+                let r = cell(people, person, count + 1);
+                let portrait = person.checked_sub(1).and_then(|i| portraits[i]);
+                let resp = person_button(ui, r, person, portrait, active_person_mask == Some(mask));
+                self.semantic_action(ui, resp, mask * SEMANTICS + semantic, photo);
+            }
+            ui.add_space(8.);
+            let mask = self.person_record / SEMANTICS;
+            let mut r = row(ui, 26.);
+            let mut x = r.left();
+            for &(id, all, single) in PARTS {
+                let text = if mask == 0 { all } else { single };
+                if text.is_empty() {
+                    continue;
+                }
+                let width = button_text(ui, text).size().x + 20.;
+                if x + width > r.right() {
+                    ui.add_space(4.);
+                    r = row(ui, 26.);
+                    x = r.left();
+                }
+                let record = mask * SEMANTICS + id;
+                let rect = r.with_min_x(x).with_max_x(x + width);
+                self.semantic_button(ui, rect, text, record, photo);
+                x += width + 4.;
+            }
+        } else if matches!(&self.analysis, Analysis::Ready(..)) {
+            ui.add_space(8.);
+            hint(
+                ui,
+                "未检测到人物 · 可直接使用上方「一键主体」「背景 (AI)」「天空 (AI)」或切换「AI 选区」点选任意物体",
+            );
+        }
+
+        // Refinement bar for whichever mask is currently active under Subjects.
+        match self.subject_sel {
+            SubjectSelection::Semantic(record) => {
+                self.ai_refine_bar(ui, record, free, edit);
+            }
+            SubjectSelection::Slot(slot) => {
+                self.slot_refine_bar(ui, slot, &doc.slots[slot], edit);
+            }
+        }
     }
 
     pub(super) fn semantic_tool(&mut self, ui: &mut Ui) -> Option<Geometry> {
@@ -189,7 +793,7 @@ impl Masks {
             Analysis::Ready(summary, _) => {
                 let text = match summary.faces_count {
                     0 if show_people_count => tr("未识别到人脸").into(),
-                    0 => tr("背景与区域蒙版已就绪").into(),
+                    0 => tr("通用主体与场景蒙版已就绪").into(),
                     n @ 1..=4 => {
                         if is_en() {
                             format!("{n} person(s) detected")
@@ -223,7 +827,7 @@ impl Masks {
                 "重试"
             }
             _ => {
-                label(ui, r, "正在识别人物与背景…", 11., palette.secondary);
+                label(ui, r, "正在识别人物与场景…", 11., palette.secondary);
                 return;
             }
         };
@@ -288,6 +892,50 @@ impl Masks {
         }
     }
 
+    /// Direct refinement bar for a Raster / Range slot active inside Subjects tab.
+    fn slot_refine_bar(
+        &mut self,
+        ui: &mut Ui,
+        slot: usize,
+        layer: &super::CustomMaskSlot,
+        edit: &mut Option<Edit>,
+    ) {
+        ui.add_space(8.);
+        let r = row(ui, 27.);
+        if button(ui, cell(r, 0, 3), "brush", "+ 画笔补充", Button::Plain)
+            .on_hover_text(tr("用画笔补充当前蒙版选区"))
+            .clicked()
+        {
+            *edit = Some(Edit::RefineSlot {
+                slot,
+                operation: Operation::Add,
+                tool: Tool::Brush,
+            });
+        }
+        if button(ui, cell(r, 1, 3), "eraser", "- 画笔擦除", Button::Plain)
+            .on_hover_text(tr("用画笔擦除当前蒙版溢出边缘"))
+            .clicked()
+        {
+            *edit = Some(Edit::RefineSlot {
+                slot,
+                operation: Operation::Subtract,
+                tool: Tool::Brush,
+            });
+        }
+        let invert_label = if layer.invert { "取消反相" } else { "反相蒙版" };
+        let invert_style = if layer.invert {
+            Button::Selected
+        } else {
+            Button::Plain
+        };
+        if button(ui, cell(r, 2, 3), "contrast", invert_label, invert_style)
+            .on_hover_text(tr("反相当前蒙版范围"))
+            .clicked()
+        {
+            *edit = Some(Edit::ToggleSlotInvert(slot));
+        }
+    }
+
     fn semantic_button(
         &mut self,
         ui: &mut Ui,
@@ -325,193 +973,6 @@ impl Masks {
         }
         if hovered {
             self.preview = Some(record);
-        }
-    }
-
-    pub(super) fn people(
-        &mut self,
-        ui: &mut Ui,
-        photo: &PhotoEntry,
-        free: bool,
-        edit: &mut Option<Edit>,
-    ) {
-        self.analysis_status(ui, true);
-        let Analysis::Ready(summary, _) = &self.analysis else {
-            return;
-        };
-        let count = summary.faces_count.min(4) as usize;
-        let portraits: [Option<egui::TextureId>; 4] =
-            std::array::from_fn(|i| self.person_preview(i));
-        ui.add_space(6.);
-        let people = row(ui, 56.);
-        let semantic = self.subject % SEMANTICS;
-        for person in 0..=count {
-            let mask = if person == 0 { 0 } else { person + 1 };
-            let r = cell(people, person, count + 1);
-            let portrait = person.checked_sub(1).and_then(|i| portraits[i]);
-            let resp = person_button(ui, r, person, portrait, self.subject / SEMANTICS == mask);
-            self.semantic_action(ui, resp, mask * SEMANTICS + semantic, photo);
-        }
-        ui.add_space(8.);
-        if !self.analysis.available(self.subject) {
-            let person_idx = self.subject / SEMANTICS - 1;
-            hint(
-                ui,
-                &if is_en() {
-                    format!("Person {person_idx} not detected")
-                } else {
-                    format!("当前未识别到人物 {person_idx}")
-                },
-            );
-            return;
-        }
-        let header = row(ui, 28.);
-        label(
-            ui,
-            header,
-            "选择部位",
-            11.,
-            Palette::get(ui.ctx()).secondary,
-        );
-        self.overlay_button(ui, header);
-        ui.add_space(6.);
-        let mask = self.subject / SEMANTICS;
-        let mut r = row(ui, 26.);
-        let mut x = r.left();
-        for &(id, all, single) in PARTS {
-            let text = if mask == 0 { all } else { single };
-            if text.is_empty() {
-                continue;
-            }
-            let width = button_text(ui, text).size().x + 20.;
-            if x + width > r.right() {
-                ui.add_space(4.);
-                r = row(ui, 26.);
-                x = r.left();
-            }
-            let record = mask * SEMANTICS + id;
-            let rect = r.with_min_x(x).with_max_x(x + width);
-            self.semantic_button(ui, rect, text, record, photo);
-            x += width + 4.;
-        }
-        self.ai_refine_bar(ui, self.subject, free, edit);
-    }
-
-    pub(super) fn regions(
-        &mut self,
-        ui: &mut Ui,
-        photo: &PhotoEntry,
-        active: &[usize],
-        free: bool,
-        edit: &mut Option<Edit>,
-    ) {
-        self.analysis_status(ui, false);
-        ui.add_space(6.);
-        let header = row(ui, 28.);
-        label(
-            ui,
-            header,
-            "选择区域",
-            11.,
-            Palette::get(ui.ctx()).secondary,
-        );
-        self.overlay_button(ui, header);
-        ui.add_space(6.);
-        let r1 = row(ui, 34.);
-        let bg = cell(r1, 0, 2);
-        let mut bg_child = ui.new_child(UiBuilder::new().max_rect(bg));
-        if !self.analysis.available(BACKGROUND) {
-            bg_child.disable();
-        }
-        self.semantic_button(&mut bg_child, bg, "背景 (AI)", BACKGROUND, photo);
-
-        let sky_rect = cell(r1, 1, 2);
-        let existing_sky = active.iter().copied().find(|&i| name(photo, i) == "天空区域");
-        let mut sky_child = ui.new_child(UiBuilder::new().max_rect(sky_rect));
-        if !free && existing_sky.is_none() {
-            sky_child.disable();
-        }
-        let sky_resp = button(
-            &mut sky_child,
-            sky_rect,
-            "sparkles",
-            "天空区域",
-            if existing_sky.is_some() && existing_sky == self.selected {
-                Button::Selected
-            } else {
-                Button::Layer
-            },
-        )
-        .on_hover_text(tr("一键创建可调节地平线渐变的天空蒙版（含人像时自动避开人物）"))
-        .on_disabled_hover_text(limit_text());
-        if existing_sky.is_some_and(|i| adjustments::has_adjustments(photo, custom_record(i))) {
-            ui.painter().circle_filled(
-                sky_rect.right_top() + vec2(-5., 5.),
-                2.2,
-                Palette::get(ui.ctx()).accent,
-            );
-        }
-        if sky_resp.hovered() && self.can_preview_hover(ui) {
-            self.preview = existing_sky.map(custom_record);
-        }
-        if sky_resp.clicked() {
-            if let Some(i) = existing_sky {
-                self.select_record(custom_record(i));
-            } else {
-                let exclude_people = matches!(
-                    &self.analysis,
-                    Analysis::Ready(s, _) if s.faces_count > 0 || s.poses_count > 0
-                );
-                *edit = Some(Edit::Sky { exclude_people });
-            }
-        }
-
-        ui.add_space(4.);
-        let r2 = row(ui, 34.);
-        for (idx, (title, lower, upper)) in RANGES.into_iter().enumerate() {
-            let existing = active.iter().copied().find(|&i| name(photo, i) == title);
-            let rect = cell(r2, idx, 3);
-            let mut child = ui.new_child(UiBuilder::new().max_rect(rect));
-            if !free && existing.is_none() {
-                child.disable();
-            }
-            let style = if existing.is_some() && existing == self.range {
-                Button::Selected
-            } else {
-                Button::Layer
-            };
-            let resp = button(&mut child, rect, "", title, style);
-            if existing.is_some_and(|i| adjustments::has_adjustments(photo, custom_record(i))) {
-                ui.painter().circle_filled(
-                    rect.right_top() + vec2(-5., 5.),
-                    2.2,
-                    Palette::get(ui.ctx()).accent,
-                );
-            }
-            let hovered = resp.hovered() && self.can_preview_hover(ui);
-            if resp.clicked() {
-                self.tool = Tool::None;
-                if let Some(i) = existing {
-                    self.range = Some(i);
-                    self.select(Some(i));
-                } else {
-                    *edit = Some(Edit::Region(
-                        title,
-                        Geometry::LuminanceRange {
-                            lower,
-                            upper,
-                            feather: 0.35,
-                            density: 1.,
-                        },
-                    ));
-                }
-            }
-            if hovered {
-                self.preview = existing.map(custom_record);
-            }
-        }
-        if self.range.is_none() {
-            self.ai_refine_bar(ui, BACKGROUND, free, edit);
         }
     }
 }

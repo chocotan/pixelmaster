@@ -90,17 +90,25 @@ fn cancelled_partial_features_are_retained_but_never_advertised_as_complete() {
             retouch_neutral_gray: 50.0,
             ..AdjustParams::default()
         };
+        let d = degrees(&params);
+        assert_eq!(d[StageId::FaceBlemish.index()], 30.0);
+        assert_eq!(d[StageId::FaceTexturedSmooth.index()], 40.0);
+        assert_eq!(d[StageId::FaceNeutralGrayFlat.index()], 50.0);
         assert_eq!(
-            &degrees(&params)[..8],
-            &[30.0, 40.0, 50.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+            d.iter()
+                .enumerate()
+                .filter(|(i, v)| **v != 0.0
+                    && !matches!(
+                        StageId::from_index(*i),
+                        Some(StageId::FaceBlemish | StageId::FaceTexturedSmooth | StageId::FaceNeutralGrayFlat)
+                    ))
+                .count(),
+            0
         );
-        assert!(degrees(&params)[8..].iter().all(|&d| d == 0.0));
         assert_eq!(
-            &PRESETS[..7],
+            &PRESETS[..5],
             &[
-                RetouchPreset::FaceBlemishLegacy,
                 RetouchPreset::FaceTexturedSmooth,
-                RetouchPreset::FaceNeutralGray,
                 RetouchPreset::FaceWrinkles,
                 RetouchPreset::FaceSkinUnify,
                 RetouchPreset::BodyNeutralGray,
@@ -195,8 +203,10 @@ fn cancelled_partial_features_are_retained_but_never_advertised_as_complete() {
             roi_masks: HashMap::new(),
         };
         // L2 retouch lifts blemish at pixel 0 and brightens pixel 2, leaves pixel 1 untouched
+        let mut strengths = [0.0f32; COUNT];
+        strengths[0] = 100.0;
         cache.stages[0] = Some(Stage::new(
-            vec![],
+            feature_upstream_for_view_mode(&strengths, 0.5, 0, View::Preview, true),
             StageData::Full(Pixels::Memory(vec![
                 190.0 / 255.0,
                 145.0 / 255.0,
@@ -209,8 +219,6 @@ fn cancelled_partial_features_are_retained_but_never_advertised_as_complete() {
                 105.0 / 255.0,
             ].into())),
         ));
-        let mut strengths = [0.0f32; COUNT];
-        strengths[0] = 100.0;
         let l2 = ensure_composed_l2(
             &mut cache,
             strengths,
@@ -343,9 +351,9 @@ fn cancelled_partial_features_are_retained_but_never_advertised_as_complete() {
         }
         assert!(seen.iter().all(|&s| s), "all {COUNT} stages must appear in EXEC_ORDER");
 
-        assert_eq!(EXEC_ORDER[0], StageId::ClothesWrinkleCoarse.index(), "ClothesCoarse must run first");
+        assert_eq!(EXEC_ORDER[0], StageId::ClothesWrinkle.index(), "ClothesWrinkle must run first");
         for pre_smooth in [
-            StageId::FaceBlemishLegacy,
+            StageId::FaceBlemish,
             StageId::FaceMole,
             StageId::BeardStubble,
             StageId::BeardShadow,
@@ -363,16 +371,16 @@ fn cancelled_partial_features_are_retained_but_never_advertised_as_complete() {
                 "expected {pre_smooth:?} before Textured smoothing in EXEC_ORDER"
             );
         }
-        assert!(stage_exec_pos(StageId::FaceTexturedSmooth.index()) < stage_exec_pos(StageId::FaceNeutralGray.index()));
-        assert!(stage_exec_pos(StageId::FaceNeutralGray.index()) < stage_exec_pos(StageId::FaceDeoil.index()));
+        assert!(stage_exec_pos(StageId::FaceTexturedSmooth.index()) < stage_exec_pos(StageId::FaceNeutralGrayFlat.index()));
+        assert!(stage_exec_pos(StageId::FaceNeutralGrayFlat.index()) < stage_exec_pos(StageId::FaceDeoil.index()));
 
         // Overlapping same-domain pairs MUST cascade in strict anatomical order
         let overlapping_pairs = [
-            (StageId::FaceBlemishLegacy.index(), StageId::NasolabialFolds.index()),
+            (StageId::FaceBlemish.index(), StageId::NasolabialFolds.index()),
             (StageId::NasolabialFolds.index(), StageId::FaceDeoil.index()),
             (StageId::FaceTexturedSmooth.index(), StageId::FaceDeoil.index()),
-            (StageId::FaceTexturedSmooth.index(), StageId::FaceNeutralGray.index()),
-            (StageId::FaceSkinUnify.index(), StageId::FaceNeutralGray.index()),
+            (StageId::FaceTexturedSmooth.index(), StageId::FaceNeutralGrayFlat.index()),
+            (StageId::FaceSkinUnify.index(), StageId::FaceNeutralGrayFlat.index()),
             (StageId::FaceSkinUnify.index(), StageId::FaceFeatureLighting.index()),
             (StageId::FaceFeatureLighting.index(), StageId::FaceContourLighting.index()),
             (StageId::BodyBlemish.index(), StageId::BodyBlemishDeep.index()),
@@ -383,7 +391,6 @@ fn cancelled_partial_features_are_retained_but_never_advertised_as_complete() {
             (StageId::EyeDarkCircles.index(), StageId::EyeBag.index()),
             (StageId::EyeBag.index(), StageId::EyeAegyosalRemove.index()),
             (StageId::TeethBlemish.index(), StageId::TeethEdge.index()),
-            (StageId::ClothesWrinkleCoarse.index(), StageId::ClothesWrinkleDetail.index()),
             (StageId::HairSmooth.index(), StageId::HairGloss.index()),
             (StageId::DoubleChin.index(), StageId::NeckWrinkles.index()),
         ];
@@ -420,8 +427,8 @@ fn cancelled_partial_features_are_retained_but_never_advertised_as_complete() {
         let independent_pairs = [
             (StageId::HairSmooth.index(), StageId::BodyBlemishDeep.index()),
             (StageId::HairSmooth.index(), StageId::FaceTexturedSmooth.index()),
-            (StageId::ClothesWrinkleCoarse.index(), StageId::FaceSkinUnify.index()),
-            (StageId::ClothesWrinkleCoarse.index(), StageId::FaceNeutralGray.index()),
+            (StageId::ClothesWrinkle.index(), StageId::FaceSkinUnify.index()),
+            (StageId::ClothesWrinkle.index(), StageId::FaceNeutralGrayFlat.index()),
             (StageId::TeethBlemish.index(), StageId::BodyBlemish.index()),
             (StageId::EyeRedness.index(), StageId::NasolabialFolds.index()),
             (StageId::NasolabialFolds.index(), StageId::BodyBlemishDeep.index()),
@@ -585,7 +592,7 @@ fn cancelled_partial_features_are_retained_but_never_advertised_as_complete() {
         let analysis=Arc::new(pm_ai::analyzer::PhotoAnalysis {
             context:Default::default(),source_width:1,source_height:1,proxy_width:1,proxy_height:1,person_count:0,
             face_mask_rgba:None,local_tone_bank:None,hat_mask:None,fine_masks:Default::default(),retouch_patches:Vec::new(),slot_faces:[-1;4],
-            person_previews:std::array::from_fn(|_|None),face_flows:Vec::new(),face_smooth_flows:Vec::new(),body_slim_flows:Vec::new(),
+            person_previews:std::array::from_fn(|_|None),face_smooth_flows:Vec::new(),
             body_shaping_materials: Vec::new(),
         });
         let mut session=crate::Session::new(crate::SdkConfig::default())?;
@@ -643,9 +650,7 @@ fn cancelled_partial_features_are_retained_but_never_advertised_as_complete() {
             retouch_patches: Vec::new(),
             slot_faces: [0, -1, -1, -1],
             person_previews: std::array::from_fn(|_| None),
-            face_flows: Vec::new(),
             face_smooth_flows: Vec::new(),
-            body_slim_flows: Vec::new(),
             body_shaping_materials: Vec::new(),
         });
 
@@ -713,47 +718,17 @@ fn cancelled_partial_features_are_retained_but_never_advertised_as_complete() {
         let stage_idx = StageId::FaceBlemish.index();
 
         let mut rgb_a = vec![0.40; 9];
-        let sub_a = SparseSubParams { blemish_acne: 1.0, blemish_spot: 0.0, blemish_texture: 0.0, ..SparseSubParams::default() };
+        let sub_a = SparseSubParams { blemish_acne: 1.0, blemish_spot: 0.0, ..SparseSubParams::default() };
         apply_sparse_patches(&mut rgb_a, 3, stage_idx, &[mk_patch()], 100.0, sub_a);
         assert!((rgb_a[0] - 0.80).abs() < 1e-5, "acne pixel must be repaired");
         assert!((rgb_a[3] - 0.40).abs() < 1e-5, "spot pixel must stay untouched when F=0");
         assert!((rgb_a[6] - 0.40).abs() < 1e-5, "clean pixel must stay untouched");
 
         let mut rgb_f = vec![0.40; 9];
-        let sub_f = SparseSubParams { blemish_acne: 0.0, blemish_spot: 1.0, blemish_texture: 0.0, ..SparseSubParams::default() };
+        let sub_f = SparseSubParams { blemish_acne: 0.0, blemish_spot: 1.0, ..SparseSubParams::default() };
         apply_sparse_patches(&mut rgb_f, 3, stage_idx, &[mk_patch()], 100.0, sub_f);
         assert!((rgb_f[0] - 0.40).abs() < 1e-5, "acne pixel must stay untouched when A=0");
         assert!((rgb_f[3] - 0.80).abs() < 1e-5, "spot pixel must be repaired");
-
-        let mut rgb_t = vec![0.40; 9];
-        let sub_t = SparseSubParams { blemish_acne: 1.0, blemish_spot: 1.0, blemish_texture: 1.0, ..SparseSubParams::default() };
-        apply_sparse_patches(&mut rgb_t, 3, stage_idx, &[mk_patch()], 100.0, sub_t);
-        assert!((rgb_t[0] - 0.755).abs() < 1e-5, "texture keep must restore 0.45*hf on repaired acne");
-        assert!((rgb_t[3] - 0.755).abs() < 1e-5, "texture keep must restore 0.45*hf on repaired spot");
-        assert!((rgb_t[6] - 0.40).abs() < 1e-5, "clean pixel must stay untouched with T=1");
-    }
-
-    #[test]
-    fn legacy_blemish_routes_independently_to_stage0_when_multihead_present() {
-        let dir = std::env::temp_dir().join(format!(
-            "pm-legacy-blemish-test-{}",
-            std::process::id()
-        ));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(dir.join("retouch")).unwrap();
-        // Dummy model files so batch_model_available sees both Blemish and BlemishMultiHead
-        std::fs::write(dir.join("retouch/face_blemish_legacy.onnx"), b"stub").unwrap();
-        std::fs::write(dir.join("retouch/face_blemish.onnx"), b"stub").unwrap();
-
-        let p = AdjustParams {
-            retouch_blemish: 60.0,
-            retouch_blemish_legacy: 80.0,
-            ..AdjustParams::default()
-        };
-        let d = degrees_with_dir(&p, Some(&dir));
-        assert_eq!(d[StageId::FaceBlemishLegacy.index()], 80.0);
-        assert_eq!(d[StageId::FaceBlemish.index()], 60.0);
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[cfg(feature = "wgpu-backend")]
@@ -810,21 +785,17 @@ fn cancelled_partial_features_are_retained_but_never_advertised_as_complete() {
             retouch_patches: Vec::new(),
             slot_faces: [0, -1, -1, -1],
             person_previews: std::array::from_fn(|_| None),
-            face_flows: Vec::new(),
             face_smooth_flows: Vec::new(),
-            body_slim_flows: Vec::new(),
             body_shaping_materials: Vec::new(),
         });
 
         let p = AdjustParams {
-            retouch_neutral_gray: 65.0,
             retouch_nasolabial_folds: 55.0,
             retouch_nasolabial_folds_left: 40.0,
             retouch_nasolabial_folds_right: 75.0,
             retouch_blemish: 70.0,
             retouch_acne: 80.0,
             retouch_spot: 50.0,
-            retouch_blemish_texture: 60.0,
             retouch_double_chin: 50.0,
             retouch_double_chin_fold: 60.0,
             retouch_double_chin_shadow: 45.0,
@@ -835,14 +806,11 @@ fn cancelled_partial_features_are_retained_but_never_advertised_as_complete() {
         let mut strengths = [0.0f32; COUNT];
         strengths[StageId::FaceBlemish.index()] = p.retouch_blemish;
         strengths[StageId::NasolabialFolds.index()] = p.retouch_nasolabial_folds;
-        strengths[StageId::FaceNeutralGray.index()] = p.retouch_neutral_gray;
         strengths[StageId::DoubleChin.index()] = p.retouch_double_chin;
         let sub = SparseSubParams::from_params(&p);
 
         let mut base_rgba = vec![0u8; n * 4];
         let mut live_l3_rgba = vec![0u8; n * 4];
-        let mut ng_ep = vec![0.0f32; n * 3];
-        let mut face_skin_mask = vec![0.0f32; n];
         for y in 0..h as usize {
             for x in 0..w as usize {
                 let i = y * w as usize + x;
@@ -856,12 +824,6 @@ fn cancelled_partial_features_are_retained_but_never_advertised_as_complete() {
                     b.saturating_add(5),
                     255,
                 ]);
-                ng_ep[i * 3] = (r as f32 / 255.0 + 0.08).min(1.0);
-                ng_ep[i * 3 + 1] = (g as f32 / 255.0 + 0.06).min(1.0);
-                ng_ep[i * 3 + 2] = (b as f32 / 255.0 + 0.04).min(1.0);
-                if (6..42).contains(&x) && (6..42).contains(&y) {
-                    face_skin_mask[i] = 0.85;
-                }
             }
         }
 
@@ -927,16 +889,6 @@ fn cancelled_partial_features_are_retained_but_never_advertised_as_complete() {
                 deltas: vec![flw_delta],
             }),
         ));
-        stages[StageId::FaceNeutralGray.index()] = Some(Stage::new(
-            feature_upstream_for_view_mode_sub(
-                &strengths,
-                sub,
-                StageId::FaceNeutralGray.index(),
-                View::Preview,
-                true,
-            ),
-            StageData::Full(Pixels::Memory(ng_ep.into())),
-        ));
         stages[StageId::DoubleChin.index()] = Some(Stage::new(
             feature_upstream_for_view_mode_sub(
                 &strengths,
@@ -963,7 +915,7 @@ fn cancelled_partial_features_are_retained_but_never_advertised_as_complete() {
             },
             stages,
             features: Some(ctx),
-            skin_masks: [None, Some(Pixels::Memory(face_skin_mask.into()))],
+            skin_masks: [None, None],
             composed_l2: None,
             base_rgb_f32: None,
             roi_inputs: HashMap::new(),

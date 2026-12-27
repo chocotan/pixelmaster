@@ -425,9 +425,7 @@ impl ModelRuntime {
                     {
                         // Delayed load must strictly honor the pinned weight+external-data digest;
                         // if the pinned version was replaced or vanished, fail instead of borrowing a newer file.
-                        let current_digests = (if preset == pm_ai::retouch_endpoint::RetouchPreset::EyeBag {
-                            session.cache_hub.retouch_digests(dir, preset, true)?.context("Qyd pair identity missing")
-                        } else { session.cache_hub.model_digests(&paths.model) })
+                        let current_digests = session.cache_hub.retouch_digests(dir, preset, true)?
                             .with_context(|| {
                                 format!(
                                     "pinned retouch model '{}' unavailable during delayed load: {}",
@@ -456,9 +454,7 @@ impl ModelRuntime {
                             }
                         }
                         .with_context(|| format!("load retouch model {}", preset.key()))?;
-                        let post_digests = (if preset == pm_ai::retouch_endpoint::RetouchPreset::EyeBag {
-                            session.cache_hub.retouch_digests(dir, preset, true)?.context("Qyd pair identity missing")
-                        } else { session.cache_hub.model_digests(model.model_path()) })
+                        let post_digests = session.cache_hub.retouch_digests(dir, preset, true)?
                             .with_context(|| {
                                 format!(
                                     "pinned retouch model '{}' missing after load",

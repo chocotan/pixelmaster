@@ -102,7 +102,11 @@ pub struct Recipe {
     pub makeup_face_overrides: Vec<MakeupFaceOverride>,
     pub curves: CurveBank,
     pub local_curves: HashMap<u8, CurveBank>,
+    #[serde(default, skip_serializing_if = "pm_engine::local_pro_grading::LocalProGradingBank::is_empty")]
+    pub local_pro_grading: pm_engine::local_pro_grading::LocalProGradingBank,
     pub dcp_profile_path: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub global_lut_path: Option<PathBuf>,
     pub lens_profile_override: Option<String>,
 }
 impl Default for Recipe {
@@ -113,7 +117,9 @@ impl Default for Recipe {
             makeup_face_overrides: Vec::new(),
             curves: identity_curves(),
             local_curves: HashMap::new(),
+            local_pro_grading: pm_engine::local_pro_grading::LocalProGradingBank::new(),
             dcp_profile_path: None,
+            global_lut_path: None,
             lens_profile_override: None,
         }
     }
@@ -134,6 +140,14 @@ impl Recipe {
                     .parent()
                     .expect("canonical file has parent")
                     .join(&profile);
+            }
+        }
+        if let Some(lut_path) = &mut recipe.global_lut_path {
+            if lut_path.is_relative() {
+                *lut_path = path
+                    .parent()
+                    .expect("canonical file has parent")
+                    .join(&lut_path);
             }
         }
         recipe.validate()?;
@@ -184,6 +198,12 @@ impl Recipe {
         {
             bail!("local curve record is out of range");
         }
+        for (&rec, entry) in &self.local_pro_grading {
+            if usize::from(rec) >= pm_engine::LOCAL_ADJUSTMENT_RECORDS {
+                bail!("local pro grading record {rec} is out of range");
+            }
+            entry.validate()?;
+        }
         for bank in std::iter::once(&self.curves).chain(self.local_curves.values()) {
             for points in bank {
                 if points.len() < 2 || points.len() > 256 {
@@ -224,12 +244,38 @@ impl Default for PreviewOptions {
     }
 }
 
+fn default_true() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ExportOptions {
     pub path: PathBuf,
     pub format: String,
     pub quality: u32,
+    /// Preserve source EXIF metadata (camera/lens/exposure). Stale `IFD1` thumbnails are always stripped.
+    #[serde(default = "default_true")]
+    pub include_metadata: bool,
+    /// Strip `GPSInfo` (`0x8825`) coordinates when `include_metadata` is enabled.
+    #[serde(default)]
+    pub strip_gps: bool,
+    /// When `false`, publish via atomic no-clobber hard-link using `_1`, `_2`, ... suffixes if `path` exists.
+    #[serde(default = "default_true")]
+    pub overwrite: bool,
+}
+
+impl Default for ExportOptions {
+    fn default() -> Self {
+        Self {
+            path: PathBuf::new(),
+            format: "jpg".into(),
+            quality: 95,
+            include_metadata: true,
+            strip_gps: false,
+            overwrite: true,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -260,7 +306,14 @@ pub struct AnalysisSummary {
     pub warnings: Vec<String>,
     #[serde(default = "default_slot_faces")]
     pub slot_faces: Vec<i32>,
+    #[serde(default)]
+    pub face_roles: Vec<pm_ai::person_role::PersonRolePrediction>,
 }
+
+pub use pm_ai::person_role::{
+    active_photo_roles as active_photo_face_roles, PersonRole, PersonRolePrediction,
+    RoleBeautyCategory, RoleBeautyPolicy, RoleBeautyProfile, RoleTargetFilter,
+};
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
@@ -314,6 +367,8 @@ pub struct LoadedPhotoInfo {
     pub wb_presets: Vec<LoadedWbPreset>,
     #[serde(default)]
     pub default_dcp_path: Option<String>,
+    #[serde(default)]
+    pub sony_sr2: Option<pm_engine::sony_sr2::SonySr2Summary>,
 }
 
 /// Wall-clock costs for the base material in a prepared analysis. Acquisition includes

@@ -154,6 +154,183 @@ impl Sam2Segmenter {
         out_height: u32,
         logit_thresh: f32,
     ) -> Result<Sam2MaskResult> {
+        let (logits, filled_interior, mw, mh, best_iou, logit_thresh) =
+            self.decode_best_logits(emb, points, box_norm, logit_thresh)?;
+
+        // Upsample logits smoothly via bilinear interpolation, unioned ONLY with filled interior holes
+        let ow = out_width.max(1);
+        let oh = out_height.max(1);
+        let mut out = GrayImage::new(ow, oh);
+        let mut min_x = ow;
+        let mut min_y = oh;
+        let mut max_x = 0u32;
+        let mut max_y = 0u32;
+        let mut fg_count = 0u64;
+
+        for y in 0..oh {
+            let fy = ((y as f32 + 0.5) * mh as f32 / oh as f32 - 0.5).clamp(0.0, (mh - 1) as f32);
+            let y0 = fy.floor() as usize;
+            let y1 = (y0 + 1).min(mh - 1);
+            let ty = fy - y0 as f32;
+            let yn = fy.round() as usize;
+            for x in 0..ow {
+                let fx =
+                    ((x as f32 + 0.5) * mw as f32 / ow as f32 - 0.5).clamp(0.0, (mw - 1) as f32);
+                let x0 = fx.floor() as usize;
+                let x1 = (x0 + 1).min(mw - 1);
+                let tx = fx - x0 as f32;
+
+                let v00 = logits[y0 * mw + x0];
+                let v10 = logits[y0 * mw + x1];
+                let v01 = logits[y1 * mw + x0];
+                let v11 = logits[y1 * mw + x1];
+                let top = v00 * (1.0 - tx) + v10 * tx;
+                let bot = v01 * (1.0 - tx) + v11 * tx;
+                let logit = top * (1.0 - ty) + bot * ty;
+                let xn = fx.round() as usize;
+                if logit > logit_thresh || filled_interior[yn * mw + xn] > 127 {
+                    out.put_pixel(x, y, image::Luma([255]));
+                    min_x = min_x.min(x);
+                    min_y = min_y.min(y);
+                    max_x = max_x.max(x);
+                    max_y = max_y.max(y);
+                    fg_count += 1;
+                }
+            }
+        }
+
+        let bbox_norm = if fg_count > 0 {
+            [
+                min_x as f32 / ow as f32,
+                min_y as f32 / oh as f32,
+                (max_x + 1) as f32 / ow as f32,
+                (max_y + 1) as f32 / oh as f32,
+            ]
+        } else {
+            [0.0, 0.0, 0.0, 0.0]
+        };
+
+        Ok(Sam2MaskResult {
+            mask: out,
+            iou: best_iou.clamp(0.0, 1.0),
+            bbox_norm,
+            coverage: fg_count as f32 / (ow as f32 * oh as f32),
+        })
+    }
+
+    /// Decode a soft alpha mask aligned tightly to RGB boundaries via bilinear logit upsampling
+    /// followed by Fast 3-channel RGB Guided Filter (`eps = 1.5e-3`).
+    pub fn segment_with_guide(
+        &mut self,
+        emb: &Sam2Embeddings,
+        guide_rgb: &RgbImage,
+        points: &[Sam2Point],
+        box_norm: Option<[f32; 4]>,
+        logit_thresh: f32,
+    ) -> Result<Sam2MaskResult> {
+        self.segment_with_guide_eps(emb, guide_rgb, points, box_norm, logit_thresh, 1.5e-3)
+    }
+
+    /// Decode a soft RGB-guided alpha mask with explicit guided-filter regularization `eps`.
+    pub fn segment_with_guide_eps(
+        &mut self,
+        emb: &Sam2Embeddings,
+        guide_rgb: &RgbImage,
+        points: &[Sam2Point],
+        box_norm: Option<[f32; 4]>,
+        logit_thresh: f32,
+        eps: f32,
+    ) -> Result<Sam2MaskResult> {
+        let (logits, filled_interior, mw, mh, best_iou, logit_thresh) =
+            self.decode_best_logits(emb, points, box_norm, logit_thresh)?;
+
+        let ow = guide_rgb.width().max(1);
+        let oh = guide_rgb.height().max(1);
+        let (ow_u, oh_u) = (ow as usize, oh as usize);
+        let mut coarse_prob = vec![0.0_f32; ow_u * oh_u];
+
+        for y in 0..oh_u {
+            let fy = ((y as f32 + 0.5) * mh as f32 / oh as f32 - 0.5).clamp(0.0, (mh - 1) as f32);
+            let y0 = fy.floor() as usize;
+            let y1 = (y0 + 1).min(mh - 1);
+            let ty = fy - y0 as f32;
+            let yn = fy.round() as usize;
+            let dst_row = y * ow_u;
+            for x in 0..ow_u {
+                let fx =
+                    ((x as f32 + 0.5) * mw as f32 / ow as f32 - 0.5).clamp(0.0, (mw - 1) as f32);
+                let x0 = fx.floor() as usize;
+                let x1 = (x0 + 1).min(mw - 1);
+                let tx = fx - x0 as f32;
+                let xn = fx.round() as usize;
+                if filled_interior[yn * mw + xn] > 127 {
+                    coarse_prob[dst_row + x] = 1.0;
+                    continue;
+                }
+                let v00 = logits[y0 * mw + x0];
+                let v10 = logits[y0 * mw + x1];
+                let v01 = logits[y1 * mw + x0];
+                let v11 = logits[y1 * mw + x1];
+                let top = v00 + (v10 - v00) * tx;
+                let bot = v01 + (v11 - v01) * tx;
+                let logit = top + (bot - top) * ty;
+                let delta = ((logit - logit_thresh) * 2.0).clamp(-16.0, 16.0);
+                coarse_prob[dst_row + x] = 1.0 / (1.0 + (-delta).exp());
+            }
+        }
+
+        let cell = (ow.max(oh) as f32 / mw.max(mh) as f32).max(1.0);
+        let gf_r = (cell * 1.5).round().clamp(4.0, 14.0) as usize;
+        let refined = crate::guided_filter::fast_guided_filter_mask(guide_rgb, &coarse_prob, gf_r, eps);
+
+        let mut out = GrayImage::new(ow, oh);
+        let mut min_x = ow;
+        let mut min_y = oh;
+        let mut max_x = 0u32;
+        let mut max_y = 0u32;
+        let mut fg_count = 0u64;
+
+        for y in 0..oh {
+            let row = y as usize * ow_u;
+            for x in 0..ow {
+                let v = (refined[row + x as usize] * 255.0).round().clamp(0.0, 255.0) as u8;
+                out.put_pixel(x, y, image::Luma([v]));
+                if v > 127 {
+                    min_x = min_x.min(x);
+                    min_y = min_y.min(y);
+                    max_x = max_x.max(x);
+                    max_y = max_y.max(y);
+                    fg_count += 1;
+                }
+            }
+        }
+
+        let bbox_norm = if fg_count > 0 {
+            [
+                min_x as f32 / ow as f32,
+                min_y as f32 / oh as f32,
+                (max_x + 1) as f32 / ow as f32,
+                (max_y + 1) as f32 / oh as f32,
+            ]
+        } else {
+            [0.0, 0.0, 0.0, 0.0]
+        };
+
+        Ok(Sam2MaskResult {
+            mask: out,
+            iou: best_iou.clamp(0.0, 1.0),
+            bbox_norm,
+            coverage: fg_count as f32 / (ow as f32 * oh as f32),
+        })
+    }
+
+    fn decode_best_logits(
+        &mut self,
+        emb: &Sam2Embeddings,
+        points: &[Sam2Point],
+        box_norm: Option<[f32; 4]>,
+        logit_thresh: f32,
+    ) -> Result<(Vec<f32>, Vec<u8>, usize, usize, f32, f32)> {
         let mut pts: Vec<[f32; 2]> = Vec::with_capacity(points.len() + 2);
         let mut lbls: Vec<f32> = Vec::with_capacity(points.len() + 2);
 
@@ -283,11 +460,10 @@ impl Sam2Segmenter {
         }
 
         let offset = best_idx * plane;
-        // Build interior hole-fill map at 256x256 (only enclosed holes / closed interior gaps,
-        // NOT the outer silhouette, so bilinear logit thresholding keeps crisp anti-staircase edges).
+        let logits = m_data[offset..offset + plane].to_vec();
         let mut bin_small = vec![0u8; plane];
         for i in 0..plane {
-            if m_data[offset + i] > logit_thresh {
+            if logits[i] > logit_thresh {
                 bin_small[i] = 255;
             }
         }
@@ -298,66 +474,7 @@ impl Sam2Segmenter {
                 filled_interior[i] = 255;
             }
         }
-
-        // Upsample logits smoothly via bilinear interpolation, unioned ONLY with filled interior holes
-        let ow = out_width.max(1);
-        let oh = out_height.max(1);
-        let mut out = GrayImage::new(ow, oh);
-        let mut min_x = ow;
-        let mut min_y = oh;
-        let mut max_x = 0u32;
-        let mut max_y = 0u32;
-        let mut fg_count = 0u64;
-
-        for y in 0..oh {
-            let fy = ((y as f32 + 0.5) * mh as f32 / oh as f32 - 0.5).clamp(0.0, (mh - 1) as f32);
-            let y0 = fy.floor() as usize;
-            let y1 = (y0 + 1).min(mh - 1);
-            let ty = fy - y0 as f32;
-            let yn = fy.round() as usize;
-            for x in 0..ow {
-                let fx =
-                    ((x as f32 + 0.5) * mw as f32 / ow as f32 - 0.5).clamp(0.0, (mw - 1) as f32);
-                let x0 = fx.floor() as usize;
-                let x1 = (x0 + 1).min(mw - 1);
-                let tx = fx - x0 as f32;
-
-                let v00 = m_data[offset + y0 * mw + x0];
-                let v10 = m_data[offset + y0 * mw + x1];
-                let v01 = m_data[offset + y1 * mw + x0];
-                let v11 = m_data[offset + y1 * mw + x1];
-                let top = v00 * (1.0 - tx) + v10 * tx;
-                let bot = v01 * (1.0 - tx) + v11 * tx;
-                let logit = top * (1.0 - ty) + bot * ty;
-                let xn = fx.round() as usize;
-                if logit > logit_thresh || filled_interior[yn * mw + xn] > 127 {
-                    out.put_pixel(x, y, image::Luma([255]));
-                    min_x = min_x.min(x);
-                    min_y = min_y.min(y);
-                    max_x = max_x.max(x);
-                    max_y = max_y.max(y);
-                    fg_count += 1;
-                }
-            }
-        }
-
-        let bbox_norm = if fg_count > 0 {
-            [
-                min_x as f32 / ow as f32,
-                min_y as f32 / oh as f32,
-                (max_x + 1) as f32 / ow as f32,
-                (max_y + 1) as f32 / oh as f32,
-            ]
-        } else {
-            [0.0, 0.0, 0.0, 0.0]
-        };
-
-        Ok(Sam2MaskResult {
-            mask: out,
-            iou: best_iou.clamp(0.0, 1.0),
-            bbox_norm,
-            coverage: fg_count as f32 / (ow as f32 * oh as f32),
-        })
+        Ok((logits, filled_interior, mw, mh, best_iou, logit_thresh))
     }
 }
 

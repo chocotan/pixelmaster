@@ -22,6 +22,7 @@ fn original_and_nonidentity_dcp_use_the_exact_retained_allocation_through_reset_
         name: "nonidentity".into(), camera_model: String::new(), illuminant:[21,0],
         color_matrix:[None,None],forward_matrix:[None,None],hue_sat_map:[None,None],look_table:None,
         tone_curve:Some(vec![[0.,0.],[0.5,0.63],[1.,1.]]),baseline_exposure_offset:0.25,
+        ..Default::default()
     };
     let profiled = Arc::new(profile.apply_to_decoded(&base,None,75.));
     assert_ne!(profiled.pixels_f16,base.pixels_f16,"DCP fixture must change real pixels");

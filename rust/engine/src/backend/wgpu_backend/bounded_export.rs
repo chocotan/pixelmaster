@@ -98,7 +98,9 @@ impl super::WgpuBackend {
         let hdr=request.format==BoundedFileFormat::OpenExr;
         if hdr {ensure!(params.hdr_enabled,"EXR requires actual HDR controls");parameters=parameters.with_hdr_export()?;}
         let parameters=parameters.render_parameters();let output=OutputContract::from_parameters(&parameters)?;
-        let packed=super::wgpu_params::pack_with_geometry_for_output(&params,source,width,height,self.engine.has_geometry_sidecar()?,output.format())?;
+        let mut packed=super::wgpu_params::pack_with_geometry_for_output(&params,source,width,height,self.engine.has_geometry_sidecar()?,output.format())?;
+        let (effective_sidecars, lut_size)=state.effective_color_sidecars(&params)?;
+        super::state::BackendState::patch_color_params(&mut packed,&effective_sidecars,lut_size);
         let records=super::wgpu_params::local_records(&params)?.into_iter().map(|r|LocalControlRecord {mask:u32::from(r.mask),semantic:u32::from(r.semantic),values:r.values}).collect::<Vec<_>>();
         let local_color=super::wgpu_params::local_color_sidecars(&params)?;
         let portrait=super::wgpu_params::portrait::pack(&params)?;
@@ -137,7 +139,7 @@ impl super::WgpuBackend {
             let plan=TilePlan::new(RenderExtent::source(width,height)?,request.tile_edge,Halo::new(0)?)?;
             let job=ExportJob::new(plan,descriptor,request.snapshot.revisions,parameters,
                 pm_gpu_engine::texture_pool::DEFAULT_TEXTURE_BUDGET,request.host_limit)?;
-            with_product_renderer(resources,&job,packed,portrait,native_hdr,&state.sidecars,&records,&local_color,
+            with_product_renderer(resources,&job,packed,portrait,native_hdr,&effective_sidecars,&records,&local_color,
                 request.spool_directory,request.snapshot,&current,|source,renderer| {
                     let revision=pm_gpu_engine::graph::node::fingerprint(&format!("{:?}{:?}{:?}",request.snapshot,params,request.format)).max(1);
                     render_bounded_export(&job,request.snapshot,&current,source,renderer,revision,request.target,request.format)
@@ -551,7 +553,9 @@ fn encode_tiff(pixels: &mut RasterReader, file: &mut PrivateOutput,
         b.push(0);
         ascii_fields.push((272, b));
     }
-    ascii_fields.push((305, b"PixelMaster Studio\0".to_vec()));
+    if exif_tiff.is_some() {
+        ascii_fields.push((305, b"PixelMaster Studio\0".to_vec()));
+    }
     if let Some(s) = dt_str {
         let mut b = s.into_bytes();
         b.push(0);
@@ -560,8 +564,14 @@ fn encode_tiff(pixels: &mut RasterReader, file: &mut PrivateOutput,
     let has_exif_subifd = exif_tiff
         .and_then(|raw| crate::encode::build_tiff_exif_subifd(raw, 0))
         .is_some();
+    let has_gps_subifd = exif_tiff
+        .and_then(|raw| crate::encode::build_tiff_gps_subifd(raw, 0))
+        .is_some();
     let ifd_offset = u32::try_from(pos)?;
-    let num_tags = 13u16 + ascii_fields.len() as u16 + u16::from(has_exif_subifd);
+    let num_tags = 13u16
+        + ascii_fields.len() as u16
+        + u16::from(has_exif_subifd)
+        + u16::from(has_gps_subifd);
     let extra_start = ifd_offset + 2 + u32::from(num_tags) * 12 + 4;
     let mut cursor = extra_start;
     let bps_offset = cursor; // 4 * u16 = 8 bytes
@@ -595,6 +605,15 @@ fn encode_tiff(pixels: &mut RasterReader, file: &mut PrivateOutput,
     } else {
         None
     };
+    let exif_padded_len = exif_subifd
+        .as_ref()
+        .map_or(0u32, |b| (b.len() as u32) + ((b.len() as u32) % 2));
+    let gps_subifd_offset = exif_subifd_offset + exif_padded_len;
+    let gps_subifd = if has_gps_subifd {
+        exif_tiff.and_then(|raw| crate::encode::build_tiff_gps_subifd(raw, gps_subifd_offset))
+    } else {
+        None
+    };
     let offsets_val = if num_strips == 1 { strip_offsets[0] } else { offsets_offset };
     let counts_val = if num_strips == 1 { strip_counts[0] } else { counts_offset };
     let mut tags: Vec<(u16, u16, u32, u32)> = vec![
@@ -614,6 +633,9 @@ fn encode_tiff(pixels: &mut RasterReader, file: &mut PrivateOutput,
     ];
     if exif_subifd.is_some() {
         tags.push((34665, 4, 1, exif_subifd_offset)); // ExifIFDPointer (LONG)
+    }
+    if gps_subifd.is_some() {
+        tags.push((34853, 4, 1, gps_subifd_offset)); // GPSInfoIFDPointer (LONG)
     }
     for (tag, len, val) in ascii_offsets {
         tags.push((tag, 2, len, val)); // ASCII
@@ -643,11 +665,19 @@ fn encode_tiff(pixels: &mut RasterReader, file: &mut PrivateOutput,
         }
     }
     out.write_all(icc)?;
-    if let Some(subifd) = &exif_subifd {
+    if exif_subifd.is_some() || gps_subifd.is_some() {
         if icc.len() % 2 != 0 {
             out.write_all(&[0u8])?;
         }
+    }
+    if let Some(subifd) = &exif_subifd {
         out.write_all(subifd)?;
+        if gps_subifd.is_some() && subifd.len() % 2 != 0 {
+            out.write_all(&[0u8])?;
+        }
+    }
+    if let Some(gps) = &gps_subifd {
+        out.write_all(gps)?;
     }
     out.flush()?;
     let inner = out.into_inner().map_err(|e| e.into_error())?;

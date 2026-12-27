@@ -50,7 +50,7 @@ fn public_mask_and_source_upload_failure_retains_old_host_gpu_revision_and_pixel
         pixel[0] = 255;
     }
     engine.set_local_mask_bank(32, 32, 68, &bank).unwrap();
-    let mut values = [0.; 12];
+    let mut values = [0.; pm_render_contract::LOCAL_ADJUSTMENT_VALUE_COUNT];
     values[0] = 0.5;
     let records = [LocalControlRecord {
         mask: 3,

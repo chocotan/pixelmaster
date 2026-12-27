@@ -57,6 +57,7 @@ pub(super) struct LedgerState {
     pub(super) pending_pools: HashMap<String, u64>,
     pub(super) verified_shape_peaks: HashMap<(String, String), u64>,
     pub(super) reclaim_hooks: Vec<RegisteredReclaimHook>,
+    pub(super) engine_evict_hooks: HashMap<String, ProgressReclaimHook>,
 }
 
 impl LedgerState {
@@ -72,6 +73,18 @@ impl LedgerState {
 
     pub(super) fn check_growth(&self, delta: u64, physical_delta: u64, tier: &GpuBudgetTierConfig,
         sample: Option<PhysicalVramSample>, headroom: u64) -> Result<(), String> {
+        self.check_growth_with_floor(delta, physical_delta, tier, sample, headroom, None)
+    }
+
+    pub(super) fn check_growth_with_floor(
+        &self,
+        delta: u64,
+        physical_delta: u64,
+        tier: &GpuBudgetTierConfig,
+        sample: Option<PhysicalVramSample>,
+        headroom: u64,
+        floor_override: Option<u64>,
+    ) -> Result<(), String> {
         let cap = tier.app_cap_bytes.saturating_sub(headroom);
         if delta > cap.saturating_sub(self.total_bytes()) || self.total_bytes() > cap {
             return Err(format!("{} GPU ledger {} + {} exceeds cap {} (headroom {})",
@@ -79,7 +92,8 @@ impl LedgerState {
         }
         if let Some(s) = sample {
             let pending = self.pending_bytes();
-            let floor = tier.min_physical_free_bytes.saturating_add(headroom);
+            let base_floor = floor_override.unwrap_or(tier.min_physical_free_bytes);
+            let floor = base_floor.saturating_add(headroom);
             if s.free_bytes < floor.saturating_add(pending).saturating_add(physical_delta) {
                 return Err(format!("physical free {} < pending {} + new {} + floor {}",
                     s.free_bytes, pending, physical_delta, floor));
@@ -173,6 +187,7 @@ impl GlobalGpuBudgetCoordinator {
         st: &mut LedgerState,
         slot_binding: Option<(&str, u64)>,
         transfer_bytes: u64,
+        allow_export_floor_backoff: bool,
     ) -> std::result::Result<u64, String> {
         st.recompute_component_aggregates();
         if request.priority == GpuPriority::Speculative {
@@ -218,7 +233,13 @@ impl GlobalGpuBudgetCoordinator {
             GpuPriority::Speculative | GpuPriority::BackgroundPrep => 256 * 1024 * 1024,
             _ => 0,
         };
-        st.check_growth(needed_total, needed_total, tier, sample, headroom)?;
+        let floor_override = if allow_export_floor_backoff && headroom == 0 {
+            sample.and_then(|s| tier.export_backoff_floor_bytes(s.free_bytes))
+        } else {
+            None
+        };
+        let effective_floor = floor_override.unwrap_or(tier.min_physical_free_bytes);
+        st.check_growth_with_floor(needed_total, needed_total, tier, sample, headroom, floor_override)?;
 
         let id = st.next_id;
         st.next_id += 1;
@@ -264,7 +285,8 @@ impl GlobalGpuBudgetCoordinator {
         st.recompute_peaks(sample);
         self.trace(st, "grant", || serde_json::json!({
             "id":id, "tier":tier.tier_name, "cap":tier.app_cap_bytes,
-            "physical_free":sample.map(|s|s.free_bytes), "floor":tier.min_physical_free_bytes,
+            "physical_free":sample.map(|s|s.free_bytes), "floor":effective_floor,
+            "floor_relaxed":floor_override.is_some(),
             "consumer":request.consumer, "priority":request.priority, "slot":slot_binding, "label":request.label,
             "resident":if request.adds_model_session {request.resident_bytes} else {0},
             "workspace":workspace_reserve, "estimated":request.verified_peak_workspace_bytes.is_none(),
@@ -298,7 +320,7 @@ impl GlobalGpuBudgetCoordinator {
         if request.priority != GpuPriority::Speculative {
             self.prewarm_epoch.fetch_add(1, Ordering::AcqRel);
         }
-        let attempt = || {
+        let attempt = |allow_export_backoff: bool| {
             let _gate = self.admission.lock().unwrap_or_else(|p| p.into_inner());
             let (tier, sample) = self.resolved_tier();
             let mut st = self.state.lock().unwrap_or_else(|p| p.into_inner());
@@ -319,10 +341,18 @@ impl GlobalGpuBudgetCoordinator {
             }) {
                 return Err((false, "unverified or conservative GPU work requires exclusive execution".into()));
             }
-            self.evaluate_and_reserve(request, &tier, sample, &mut st, slot_binding, transfer_bytes)
-                .map_err(|reason| (request.priority != GpuPriority::Speculative, reason))
+            self.evaluate_and_reserve(
+                request,
+                &tier,
+                sample,
+                &mut st,
+                slot_binding,
+                transfer_bytes,
+                allow_export_backoff,
+            )
+            .map_err(|reason| (request.priority != GpuPriority::Speculative, reason))
         };
-        let first_err = match attempt() {
+        let first_err = match attempt(false) {
             Ok(reservation_id) => return GpuAdmissionDecision::Granted { reservation_id },
             Err((false, reason)) => return refused(reason),
             Err((true, reason)) => reason,
@@ -333,12 +363,27 @@ impl GlobalGpuBudgetCoordinator {
         self.speculative_paused.store(true, Ordering::Release);
         self.pressure_active.store(true, Ordering::Release);
 
+        // Tier 2 floor backoff & cross-engine WGPU eviction apply ONLY to non-CPU-fallback
+        // GPU work during an active export scope. Optional CUDA ONNX models (`allow_cpu_fallback`)
+        // must keep the nominal physical floor (1 GiB on 24GB tier) so giant models such as
+        // `body_parser` (~2.4 GiB) cleanly degrade to CPU instead of hitting CUDA BFCArena OOM
+        // and pinning 1-2 GiB of process-wide CUDA/cuDNN context VRAM away from WGPU export.
+        let export_backoff_allowed = self.export_active() && !request.allow_cpu_fallback;
+        let evict_wgpu_engines = !request.allow_cpu_fallback;
         let mut last_err = first_err.clone();
         const MAX_RECLAIM_ROUNDS: usize = 16;
         for _ in 0..MAX_RECLAIM_ROUNDS {
             let hooks: Vec<ProgressReclaimHook> = {
                 let st = self.state.lock().unwrap_or_else(|p| p.into_inner());
-                st.reclaim_hooks.iter().map(|h| h.hook.clone()).collect()
+                let mut list: Vec<_> = st
+                    .reclaim_hooks
+                    .iter()
+                    .map(|h| h.hook.clone())
+                    .collect();
+                if evict_wgpu_engines {
+                    list.extend(st.engine_evict_hooks.values().cloned());
+                }
+                list
             };
             if hooks.is_empty() {
                 break;
@@ -350,7 +395,7 @@ impl GlobalGpuBudgetCoordinator {
                     continue;
                 }
                 freed_any = freed_any.saturating_add(freed);
-                match attempt() {
+                match attempt(false) {
                     Ok(reservation_id) => return GpuAdmissionDecision::Granted { reservation_id },
                     Err((false, reason)) => return refused(reason),
                     Err((true, reason)) => last_err = reason,
@@ -359,6 +404,15 @@ impl GlobalGpuBudgetCoordinator {
 
             if freed_any == 0 {
                 break;
+            }
+        }
+        // Tier 2: During active export, relax the physical safety floor down to 256 MiB
+        // (when physical free >= 384 MiB) after cache eviction has completed.
+        if export_backoff_allowed {
+            match attempt(true) {
+                Ok(reservation_id) => return GpuAdmissionDecision::Granted { reservation_id },
+                Err((false, reason)) => return refused(reason),
+                Err((true, reason)) => last_err = reason,
             }
         }
         refused(format!("{first_err}; after reclaim: {last_err}"))

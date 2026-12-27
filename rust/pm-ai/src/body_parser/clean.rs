@@ -219,6 +219,8 @@ impl CleanCrop {
             }
             match class {
                 4 => fine[FineSemantic::EyeGlasses as usize] += p,
+                5..=7 => fine[FineSemantic::UpperCloth as usize] += p,
+                9 | 12 | 20 => fine[FineSemantic::LowerCloth as usize] += p,
                 10 => fine[FineSemantic::Torso as usize] += p,
                 18 => fine[FineSemantic::LeftShoe as usize] += p,
                 19 => fine[FineSemantic::RightShoe as usize] += p,

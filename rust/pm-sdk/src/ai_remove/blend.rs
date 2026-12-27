@@ -10,7 +10,7 @@ use pm_ai::{
     passerby::{combine_passerby_masks_with_bokeh, ScoredPerson},
 };
 
-use super::crop::{overlay_scaled_dimensions, resize_mask_nearest};
+use super::crop::{overlay_scaled_dimensions, resize_mask_bilinear};
 use super::mask::{mask_has_active_pixels, MASK_BINARY_THRESHOLD, MASK_OFF, MASK_ON};
 use super::AiRemoveRuntime;
 
@@ -51,7 +51,7 @@ impl AiRemoveRuntime {
         }
 
         let (ow, oh, scale) = overlay_scaled_dimensions(w, h);
-        let small_core = resize_mask_nearest(core, ow, oh);
+        let small_core = resize_mask_bilinear(core, ow, oh);
         let eff_dil_full = normalize_dilate_px(dilate_px, w, h, self.object_mask_from_sam2);
         let small_dil_r = ((eff_dil_full as f32) * scale).round() as u32;
         let small_dil = if small_dil_r > 0 {
@@ -59,7 +59,7 @@ impl AiRemoveRuntime {
         } else {
             small_core.clone()
         };
-        let small_prot = protect_mask.map(|pm| resize_mask_nearest(pm, ow, oh));
+        let small_prot = protect_mask.map(|pm| resize_mask_bilinear(pm, ow, oh));
 
         let mut rgba = RgbaImage::new(ow, oh);
         for y in 0..oh {
@@ -192,7 +192,7 @@ fn is_mask_border(img: &GrayImage, x: u32, y: u32, w: u32, h: u32) -> bool {
 fn mask_to_overlay_rgba(mask: &GrayImage, fill: [u8; 4], border: [u8; 4]) -> RgbaImage {
     let (mw, mh) = mask.dimensions();
     let (ow, oh, _) = overlay_scaled_dimensions(mw, mh);
-    let small = resize_mask_nearest(mask, ow, oh);
+    let small = resize_mask_bilinear(mask, ow, oh);
     let mut rgba = RgbaImage::new(ow, oh);
     for y in 0..oh {
         for x in 0..ow {
@@ -226,7 +226,7 @@ pub(super) fn passersby_overlay_rgba(
         let is_erase = override_selected
             .map(|ids| ids.contains(&person.id))
             .unwrap_or(person.is_passerby);
-        let small = resize_mask_nearest(mask, ow, oh);
+        let small = resize_mask_bilinear(mask, ow, oh);
         if is_erase {
             to_erase.push((small, person.bbox_norm, person.sharpness_score));
         } else {
@@ -248,7 +248,7 @@ pub(super) fn passersby_overlay_rgba(
     };
 
     if let Some(add) = custom_add {
-        let small_add = resize_mask_nearest(add, ow, oh);
+        let small_add = resize_mask_bilinear(add, ow, oh);
         for y in 0..oh {
             for x in 0..ow {
                 if small_add.get_pixel(x, y)[0] > MASK_BINARY_THRESHOLD {
@@ -259,7 +259,7 @@ pub(super) fn passersby_overlay_rgba(
         }
     }
     if let Some(sub) = custom_sub {
-        let small_sub = resize_mask_nearest(sub, ow, oh);
+        let small_sub = resize_mask_bilinear(sub, ow, oh);
         for y in 0..oh {
             for x in 0..ow {
                 if small_sub.get_pixel(x, y)[0] > MASK_BINARY_THRESHOLD {

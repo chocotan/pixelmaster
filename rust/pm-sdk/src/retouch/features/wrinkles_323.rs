@@ -1206,6 +1206,7 @@ fn fingerprint_face_inputs(
 
 struct FaceWrinkle323 {
     rect: [u32; 4],
+    role_scale: f32,
     roi_src: Vec<u8>,
     /// Primary `1/16 u8` fixed-point delta (for `Flw`, this is `flw_left`).
     delta_q16: Vec<i16>,
@@ -1306,7 +1307,11 @@ impl Wrinkles323Stage {
         let mut faces = Vec::new();
         for (fi, face) in ctx.analysis.context.faces.iter().enumerate() {
             cancel.check()?;
-            if ctx.active_face.is_some_and(|sel| sel != fi as i32) {
+            if !ctx.face_selected(fi as i32) {
+                continue;
+            }
+            let role_scale = ctx.face_stage_scale(fi as i32, StageId::NasolabialFolds);
+            if role_scale <= 1e-4 {
                 continue;
             }
             let Some(lm194) = face.landmarks_194.as_deref().filter(|p| p.len() == 194) else {
@@ -1516,6 +1521,7 @@ impl Wrinkles323Stage {
             let out_roi = roi_src.clone();
             faces.push(FaceWrinkle323 {
                 rect,
+                role_scale,
                 roi_src,
                 delta_q16,
                 delta_right_q16,
@@ -1551,13 +1557,15 @@ impl Wrinkles323Stage {
         let inv16 = 1.0_f32 / 16.0_f32;
         for f in &mut self.faces {
             cancel.check()?;
-            if gain_a <= 1e-6 && gain_b <= 1e-6 {
+            let fa = gain_a * f.role_scale;
+            let fb = gain_b * f.role_scale;
+            if fa <= 1e-6 && fb <= 1e-6 {
                 f.out_roi.copy_from_slice(&f.roi_src);
                 continue;
             }
             if let Some(dr) = f.delta_right_q16.as_deref() {
-                let ga = gain_a * inv16;
-                let gb = gain_b * inv16;
+                let ga = fa * inv16;
+                let gb = fb * inv16;
                 f.out_roi
                     .par_iter_mut()
                     .enumerate()
@@ -1566,7 +1574,7 @@ impl Wrinkles323Stage {
                         *dst = (f32::from(f.roi_src[i]) + d).round().clamp(0.0, 255.0) as u8;
                     });
             } else {
-                let ga = gain_a * inv16;
+                let ga = fa * inv16;
                 f.out_roi
                     .par_iter_mut()
                     .enumerate()

@@ -19,6 +19,7 @@ pub use clean::CleanCrop;
 mod contract;
 mod executor;
 mod garment;
+mod instance_partition;
 pub mod foreground;
 use contract::{bilinear, OUTPUT_HW, PAD_RGB};
 pub use contract::{Calibration, CropGeometry};
@@ -227,10 +228,16 @@ impl BodyParser {
                 parsed.neck_owned[0] = true;
             }
         } else {
+            parsed.proxy_rgb = Some(instance_partition::ProxyRgb::from_image(img));
             for pose in selected {
                 let slot = pose.face_index.unwrap();
                 parsed.slot_face_indices[slot] = pose.face_index.unwrap() as i32;
                 parsed.neck_owned[slot] = true;
+                parsed.slot_anchors[slot] = Some(instance_partition::SlotAnchor {
+                    pose_bbox: Some(pose.bbox),
+                    keypoints: Some(pose.keypoints),
+                    face_bbox: faces.get(slot).map(|f| f.bbox),
+                });
                 let garment_bbox = garments.iter().find(|(body, _)| *body == pose.bbox)
                     .map_or(pose.bbox, |(_, garment)| *garment);
                 self.parse_slot_crop(img, pose.bbox, garment_bbox, slot, &mut parsed)?;
@@ -238,9 +245,15 @@ impl BodyParser {
             // Defense-in-depth: if any detected faces lacked a pose match, claim distinct
             // foreground components from body parsing rather than leaving those slots body-less.
             for (index, pose) in headless.iter().enumerate() {
+                let slot = faces.len() + index;
+                parsed.slot_anchors[slot] = Some(instance_partition::SlotAnchor {
+                    pose_bbox: Some(pose.bbox),
+                    keypoints: Some(pose.keypoints),
+                    face_bbox: None,
+                });
                 let garment = garments.iter().find(|(body, _)| *body == pose.bbox)
                     .map_or(pose.bbox, |(_, garment)| *garment);
-                self.parse_slot_crop(img, pose.bbox, garment, faces.len() + index, &mut parsed)?;
+                self.parse_slot_crop(img, pose.bbox, garment, slot, &mut parsed)?;
             }
             if !faces.is_empty() {
                 let unmatched: Vec<usize> = (0..faces.len())
@@ -277,6 +290,11 @@ impl BodyParser {
                             let slot = face_idx;
                             parsed.slot_face_indices[slot] = face_idx as i32;
                             parsed.neck_owned[slot] = true;
+                            parsed.slot_anchors[slot] = Some(instance_partition::SlotAnchor {
+                                pose_bbox: Some(bx),
+                                keypoints: None,
+                                face_bbox: Some(face.bbox),
+                            });
                             self.parse_slot_crop(img, bx, bx, slot, &mut parsed)?;
                         }
                     }
@@ -389,6 +407,8 @@ pub(crate) struct ParsedPersons {
     clean: [Option<CleanCrop>; LOCAL_TONE_PERSON_SLOTS],
     garments: Vec<(usize, garment::ClippedEdges, PersonCrop)>,
     face_masks: [Option<crate::parser::FaceMask>; LOCAL_TONE_PERSON_SLOTS],
+    slot_anchors: [Option<instance_partition::SlotAnchor>; LOCAL_TONE_PERSON_SLOTS],
+    proxy_rgb: Option<instance_partition::ProxyRgb>,
     neck_owned: [bool; LOCAL_TONE_PERSON_SLOTS],
     pub slot_face_indices: [i32; LOCAL_TONE_PERSON_SLOTS],
     legacy: bool,
@@ -403,6 +423,8 @@ impl ParsedPersons {
             clean: std::array::from_fn(|_| None),
             garments: Vec::new(),
             face_masks: std::array::from_fn(|_| None),
+            slot_anchors: std::array::from_fn(|_| None),
+            proxy_rgb: None,
             neck_owned: [false; LOCAL_TONE_PERSON_SLOTS],
             slot_face_indices: [-1; LOCAL_TONE_PERSON_SLOTS],
             legacy: true,
@@ -476,6 +498,20 @@ impl ParsedPersons {
         let mut fine_masks = FineMaskSlots::default();
         let mut remaining = 512usize << 20;
         let winners = clean::winners(&self.clean, self.width, pixels);
+        let ownership = if self.crops.iter().flatten().count() >= 2 {
+            instance_partition::OwnershipMap::build(
+                self.width,
+                self.height,
+                self.proxy_rgb.as_ref(),
+                &self.crops,
+                &self.garments,
+                &self.face_masks,
+                &self.slot_anchors,
+            )?
+        } else {
+            None
+        };
+        let ownership_ref = ownership.as_ref();
         for (slot, fine_mask) in fine_masks.masks.iter_mut().enumerate() {
             let crop = self.crops[slot].as_ref();
             let face = self.face_masks[slot].as_ref();
@@ -545,6 +581,20 @@ impl ParsedPersons {
                                         ys[(y - c.rect[1]) as usize],
                                         &mut fine,
                                     )?;
+                                    if let Some(own) = ownership_ref {
+                                        let w = own.sample_weight(slot, x, y);
+                                        if w <= 0.0 {
+                                            values = [0.0; LOCAL_TONE_SEMANTICS];
+                                            fine = [0.0; FineSemantic::COUNT];
+                                        } else if w < 1.0 {
+                                            for v in &mut values {
+                                                *v *= w;
+                                            }
+                                            for v in &mut fine {
+                                                *v *= w;
+                                            }
+                                        }
+                                    }
                                 }
                             }
                             let pixel = (y * width + x) as usize;
@@ -621,7 +671,15 @@ impl ParsedPersons {
         // All original person masks must be available before attributing extra clothing.
         for (slot, crossed, extra) in self.garments {
             let original = self.crops[slot].as_ref().context("missing garment owner")?;
-            extra.extend_garment(slot, original.rect, crossed, self.width, &mut bank, &mut background)?;
+            extra.extend_garment(
+                slot,
+                original.rect,
+                crossed,
+                self.width,
+                ownership.as_ref(),
+                &mut bank,
+                &mut background,
+            )?;
         }
         for (pixel, value) in background.into_iter().enumerate() {
             bank.set_background(pixel, quantize(value));
@@ -734,6 +792,11 @@ fn sample_crop(
     let total: f32 = probs.iter().sum();
     let person = result[LocalToneSemantic::WholePerson as usize];
     *fine = goliath29::FINE_CLASSES.map(|class| (probs[class] / total).min(person));
+    let cloth = result[LocalToneSemantic::Clothes as usize];
+    for (part, class) in [(FineSemantic::UpperCloth, goliath29::UPPER_CLOTH),
+                          (FineSemantic::LowerCloth, goliath29::LOWER_CLOTH)] {
+        fine[part as usize] = if logits[class] == maximum { cloth } else { 0.0 };
+    }
     // Class 3 (goliath29::FACE_NECK) mixes face and neck; only the owned face parser may split it.
     result[LocalToneSemantic::Lips as usize] =
         (probs[goliath29::LOWER_LIP] + probs[goliath29::UPPER_LIP]) / total;

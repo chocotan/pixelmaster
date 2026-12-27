@@ -3,7 +3,7 @@ use super::{
     availability::{sanitize_panel_active_face, AvailabilityContext, Checks},
     face_reshape::FaceReshapeState,
     filter::FilterState,
-    schema::{Section, NEUTRAL_GRAY_ALGORITHMS, SECTIONS_BOTTOM, SECTIONS_TOP},
+    schema::{Section, NEUTRAL_GRAY_GROUP, SECTIONS_BOTTOM, SECTIONS_TOP},
     status::{render_status, PortraitStatus},
     widgets::control_with_children,
 };
@@ -36,6 +36,9 @@ impl Panel {
     pub fn is_modified(p: &AdjustParams) -> bool {
         super::schema::all_controls().any(|c| c.is_modified(p))
             || p.active_face >= 0.
+            || p.role_beauty_enabled > 0.5
+            || p.active_role_filter != 0
+            || p.face_role_overrides.iter().any(|&c| c != 0)
             || p.skin_texture_overrides.iter().any(Option::is_some)
     }
 
@@ -43,6 +46,18 @@ impl Panel {
         let mut changed = false;
         if p.active_face != -1. {
             p.active_face = -1.;
+            changed = true;
+        }
+        if p.role_beauty_enabled > 0.5 {
+            p.role_beauty_enabled = 0.;
+            changed = true;
+        }
+        if p.active_role_filter != 0 {
+            p.active_role_filter = 0;
+            changed = true;
+        }
+        if p.face_role_overrides.iter().any(|&c| c != 0) {
+            p.face_role_overrides = [0; 16];
             changed = true;
         }
         if p.skin_texture_overrides.iter().any(Option::is_some) {
@@ -118,6 +133,7 @@ impl Panel {
                 self.status.faces_count,
                 &self.status.selectable_faces,
                 &self.face_avatars,
+                &self.status.face_roles,
                 p,
                 comparing,
             ) {
@@ -139,14 +155,20 @@ impl Panel {
         }
         let mut changed = None;
         let p = &mut photo.params;
-        self.face_reshape.sync_preset(p);
+        let pointer_down = ui.input(|i| i.pointer.any_down());
+        self.face_reshape.sync_preset(p, pointer_down);
 
         ui.push_id(("beauty", &photo.path), |ui| {
             ui.spacing_mut().item_spacing = egui::Vec2::ZERO;
             ui.add_space(4.);
 
             if let Some(term) = self.filter.filter_term() {
-                let avail = self.availability();
+                let avail = AvailabilityContext {
+                    checks: &self.checks,
+                    ready: self.status.ready,
+                    analysis_settled: self.status.analysis_settled,
+                    faces_count: self.status.faces_count,
+                };
                 if let Some(label) = self.filter.filtered_controls(ui, avail, p, comparing, &term) {
                     changed = Some(label);
                 }
@@ -205,15 +227,8 @@ impl Panel {
         let count = section.fields().filter(|c| c.is_modified(p)).count();
         let reset = adjust::section_with_count(ui, section.title, section.default_open, count, |ui| {
             for &(title, controls) in section.groups {
-                let algorithms = title == NEUTRAL_GRAY_ALGORITHMS;
-                if algorithms {
-                    let active = controls.iter().any(|c| {
-                        c.is_modified(p) || c.children.iter().any(|child| child.is_modified(p))
-                    });
-                    if !adjust::disclosure(ui, title, active) {
-                        continue;
-                    }
-                } else if !title.is_empty() {
+                let neutral_gray = title == NEUTRAL_GRAY_GROUP;
+                let header_rect = (!title.is_empty()).then(|| {
                     let rect = ui.allocate_space(vec2(ui.available_width(), 24.)).1;
                     ui.painter().text(
                         rect.left_center(),
@@ -222,12 +237,20 @@ impl Panel {
                         FontId::proportional(11.),
                         Palette::get(ui.ctx()).subtle,
                     );
-                }
-                if let Some(label) = super::widgets::skin_texture_presets(ui, avail, controls, p, comparing) {
+                    rect
+                });
+                if let Some(label) = super::widgets::skin_texture_presets(
+                    ui,
+                    avail,
+                    controls,
+                    p,
+                    comparing,
+                    header_rect,
+                ) {
                     changed = Some(label);
                 }
                 for c in controls {
-                    let show_details = algorithms && c.children.iter().any(|child| child.is_modified(p));
+                    let show_details = neutral_gray && c.children.iter().any(|child| child.is_modified(p));
                     if let Some(label) = control_with_children(ui, avail, c, p, comparing, show_details) {
                         changed = Some(label);
                     }

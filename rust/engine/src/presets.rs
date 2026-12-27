@@ -223,6 +223,11 @@ fn edit_key(key: &str) -> bool {
             | "gradingBalance"
             | "profileId"
             | "profileAmount"
+            | "globalLutId"
+            | "globalLutStrength"
+            | "colorMatchStats"
+            | "colorMatchStrength"
+            | "colorMatchSkinProtect"
             | "pointCount"
             | "pointColors"
             | "vignetteStyle"
@@ -280,6 +285,11 @@ fn modular_edit_group(key: &str) -> Option<PresetGroups> {
             | "gradingBalance"
             | "profileId"
             | "profileAmount"
+            | "globalLutId"
+            | "globalLutStrength"
+            | "colorMatchStats"
+            | "colorMatchStrength"
+            | "colorMatchSkinProtect"
             | "pointCount"
             | "pointColors"
             | "calibRh"
@@ -547,6 +557,13 @@ fn beauty_group_for_key(key: &str) -> Option<PresetGroups> {
             | "eyeRed"
             | "retouchGlassesGlare"
             | "retouchEyelid"
+            | "retouchEyelidStyle"
+            | "retouchEyelidWidth"
+            | "retouchEyelidLength"
+            | "retouchEyelidMedialHeight"
+            | "retouchEyelidLateralHeight"
+            | "retouchEyelidMedialLength"
+            | "retouchEyelidLateralLength"
             | "eyelightPreset"
             | "eyelightAmount"
             | "eyelightLeft"
@@ -587,6 +604,9 @@ fn beauty_group_for_key(key: &str) -> Option<PresetGroups> {
             | "hairVolume"
             | "hairVolumeLeft"
             | "hairVolumeRight"
+            | "retouchHairRemove"
+            | "retouchHairRemoveBg"
+            | "retouchHairRemovePerson"
             | "retouchHairStrand"
             | "retouchHairFlyaway"
             | "retouchHairSmooth"
@@ -1061,9 +1081,9 @@ impl EditPreset {
                 .open(&temporary)?;
             file.write_all(&bytes)?;
             file.sync_all()?;
+            drop(file);
             fs::rename(&temporary, path)?;
-            fs::File::open(parent)?.sync_all()?;
-            Ok(())
+            pm_cache::blob::fsync_dir(parent).context("预设已保存，但目录同步失败")
         })();
         if result.is_err() {
             let _ = fs::remove_file(&temporary);
@@ -1728,6 +1748,12 @@ fn interpolate_params(base: &AdjustParams, full: &AdjustParams, t: f32) -> Adjus
     l!(eye_red, 0.0, 100.0);
     l!(retouch_glasses_glare, 0.0, 100.0);
     l!(retouch_eyelid, 0.0, 100.0);
+    l!(retouch_eyelid_width, 0.0, 100.0);
+    l!(retouch_eyelid_length, 0.0, 100.0);
+    l!(retouch_eyelid_medial_height, 0.0, 100.0);
+    l!(retouch_eyelid_lateral_height, 0.0, 100.0);
+    l!(retouch_eyelid_medial_length, 0.0, 100.0);
+    l!(retouch_eyelid_lateral_length, 0.0, 100.0);
     l!(eyelight_amount, 0.0, 100.0);
     l!(eyelight_left, 0.0, 100.0);
     l!(eyelight_right, 0.0, 100.0);
@@ -1769,6 +1795,9 @@ fn interpolate_params(base: &AdjustParams, full: &AdjustParams, t: f32) -> Adjus
     l!(hair_volume, -100.0, 100.0);
     l!(hair_volume_left, -100.0, 100.0);
     l!(hair_volume_right, -100.0, 100.0);
+    l!(retouch_hair_remove, 0.0, 100.0);
+    l!(retouch_hair_remove_bg, 0.0, 100.0);
+    l!(retouch_hair_remove_person, 0.0, 100.0);
     l!(retouch_hair_strand, 0.0, 100.0);
     l!(retouch_hair_flyaway, 0.0, 100.0);
     l!(retouch_hair_smooth, 0.0, 100.0);

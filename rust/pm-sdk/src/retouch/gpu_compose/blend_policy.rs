@@ -120,13 +120,6 @@ pub(super) enum LeftRightChannel {
     Sypt,
 }
 
-#[cfg(feature = "wgpu-backend")]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum ClothesLayer {
-    Coarse,
-    Detail,
-}
-
 /// Declarative ROI GPU blend strategy dispatched purely by `StageId`.
 #[cfg(feature = "wgpu-backend")]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -138,7 +131,6 @@ pub(super) enum RoiBlendStrategy {
     BeardProtect,
     EyebagWocan,
     MaskSupportOnly,
-    ClothesTopBottom(ClothesLayer),
     BodyNeutralGraySat,
 }
 
@@ -155,6 +147,8 @@ pub(super) const fn strategy_for(stage_id: StageId) -> RoiBlendStrategy {
         StageId::EyeDarkCircles | StageId::EyeBag => RoiBlendStrategy::EyebagWocan,
         StageId::TattooRemove
         | StageId::EyelidEnhance
+        | StageId::HairFlyaway
+        | StageId::HairStrand
         | StageId::HairGloss
         | StageId::TeethRepair
         | StageId::JawlineEnhance
@@ -163,8 +157,6 @@ pub(super) const fn strategy_for(stage_id: StageId) -> RoiBlendStrategy {
         | StageId::LipWrinkles
         | StageId::NeckWrinkles
         | StageId::BodyBlemish => RoiBlendStrategy::MaskSupportOnly,
-        StageId::ClothesWrinkleCoarse => RoiBlendStrategy::ClothesTopBottom(ClothesLayer::Coarse),
-        StageId::ClothesWrinkleDetail => RoiBlendStrategy::ClothesTopBottom(ClothesLayer::Detail),
         StageId::BodyNeutralGray => RoiBlendStrategy::BodyNeutralGraySat,
         _ => RoiBlendStrategy::StandardLinear,
     }
@@ -182,7 +174,6 @@ impl RoiBlendStrategy {
             Self::BeardProtect => resolve_beard_protect(ctx, base),
             Self::EyebagWocan => resolve_eyebag_wocan(ctx, base),
             Self::MaskSupportOnly => resolve_mask_support_only(base),
-            Self::ClothesTopBottom(layer) => resolve_clothes_top_bottom(layer, ctx, base),
             Self::BodyNeutralGraySat => resolve_body_neutral_gray_sat(base),
         }
     }
@@ -257,7 +248,7 @@ fn resolve_blemish_multihead(ctx: RoiBlendContext, base: ResolvedRoiBlend) -> Re
         sub_params: [
             ctx.sub.blemish_acne,
             ctx.sub.blemish_spot,
-            ctx.sub.blemish_texture,
+            0.0,
             0.0,
         ],
         mask_div_080: false,
@@ -334,30 +325,6 @@ fn resolve_mask_support_only(base: ResolvedRoiBlend) -> ResolvedRoiBlend {
         mode: RetouchBlendMode::MaskSupportOnly,
         mask_div_080: false,
         ..base
-    }
-}
-
-#[cfg(feature = "wgpu-backend")]
-#[inline]
-fn resolve_clothes_top_bottom(
-    layer: ClothesLayer,
-    ctx: RoiBlendContext,
-    base: ResolvedRoiBlend,
-) -> ResolvedRoiBlend {
-    let (top, bottom) = match layer {
-        ClothesLayer::Coarse => (ctx.sub.clothes_coarse_top, ctx.sub.clothes_coarse_bottom),
-        ClothesLayer::Detail => (ctx.sub.clothes_detail_top, ctx.sub.clothes_detail_bottom),
-    };
-    if top > 0.0 || bottom > 0.0 {
-        ResolvedRoiBlend {
-            mode: RetouchBlendMode::ClothesTopBottom,
-            wocan_keep: bottom,
-            sub_params: [top, 0.0, 0.0, 0.0],
-            mask_div_080: false,
-            ..base
-        }
-    } else {
-        resolve_standard_linear(ctx, base)
     }
 }
 
@@ -440,6 +407,7 @@ pub(in crate::retouch) fn can_use_gpu_composite(
                     | StageData::Hyq(_)
                     | StageData::Qyd(_)
                     | StageData::QygV21(_)
+                    | StageData::EyelidV2(_)
                     | StageData::SkinDbFlat(_)
                     | StageData::SkinDbStereo(_)
                     | StageData::SxbV2Fold(_)
@@ -448,6 +416,8 @@ pub(in crate::retouch) fn can_use_gpu_composite(
                     | StageData::Wrinkles323(_)
                     | StageData::CwV6(_)
                     | StageData::HairSmooth(_)
+                    | StageData::Teeth(_)
+                    | StageData::Glasses(_)
                     | StageData::Jawline(_)
             )
         ) {

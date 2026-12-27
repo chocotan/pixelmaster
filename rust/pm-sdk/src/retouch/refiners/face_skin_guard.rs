@@ -148,6 +148,55 @@ fn morph_sep_2d(src: &[f32], w: usize, h: usize, radius: usize, erode: bool) -> 
     out
 }
 
+/// Isotropic disk geodesic dilation of `seed` gated by `gate`, avoiding axis-aligned square
+/// artifacts when region-growing across broad cheek highlights or soft blush gradients.
+fn geodesic_dilate_disk(
+    seed: &mut [f32],
+    gate: &[f32],
+    w: usize,
+    h: usize,
+    radius: usize,
+    iters: usize,
+) {
+    if radius == 0 || iters == 0 || w == 0 || h == 0 {
+        return;
+    }
+    let r = radius as isize;
+    let r2 = r * r;
+    let mut offsets = Vec::new();
+    for dy in -r..=r {
+        for dx in -r..=r {
+            if dx * dx + dy * dy <= r2 {
+                offsets.push((dx, dy));
+            }
+        }
+    }
+    let mut next = vec![0.0f32; w * h];
+    for _ in 0..iters {
+        next.copy_from_slice(seed);
+        for y in 0..h {
+            let row = y * w;
+            for x in 0..w {
+                let i = row + x;
+                let g = gate[i];
+                if g <= 1e-4 {
+                    continue;
+                }
+                let mut best = seed[i];
+                for &(dx, dy) in &offsets {
+                    let nx = x as isize + dx;
+                    let ny = y as isize + dy;
+                    if nx >= 0 && nx < w as isize && ny >= 0 && ny < h as isize {
+                        best = best.max(seed[ny as usize * w + nx as usize]);
+                    }
+                }
+                next[i] = seed[i].max(best * g);
+            }
+        }
+        seed.copy_from_slice(&next);
+    }
+}
+
 fn percentile_mut(vals: &mut [f32], p: f32) -> f32 {
     if vals.is_empty() {
         return 0.0;
@@ -358,22 +407,26 @@ fn compute_paint_guard_grid_sampled(
             * smoothstep(5.0, 11.0, hc);
         let mut vc = smoothstep(20.0, 30.0, d_ab[i]);
         let mut vg = smoothstep(10.0, 18.0, d_ab[i]);
+        // Directional warm golden/tungsten lighting or bright specular shine on shadowed cheeks
+        // raises L* well above base skin and inflates raw Lab `d_ab` along the natural human
+        // warm-skin hue band `[20°, 66°]`. Attenuate warm-skin `vivid_cand`/`vivid_gate` in ALL
+        // modes so warm sunlit/tungsten cheek highlights are never mistaken for face paint, while
+        // keeping matte/mid-tone paint, pink/crimson blush (`pink_cand`), and alien-hue artwork
+        // (`non_skin_hue`) fully protected.
+        let spec_lit = if mode == PaintGuardMode::DeoilLegacy {
+            smoothstep(3.0, 11.0, l_arr[i] - l0)
+        } else {
+            smoothstep(6.0, 14.0, l_arr[i] - l0)
+        };
+        let warm_skin_hue = smoothstep(20.0, 26.0, hue) * smoothstep(66.0, 58.0, hue);
+        let warm_lit_keep = 1.0 - warm_skin_hue * spec_lit;
+        vc *= warm_lit_keep;
+        vg *= 0.20 + 0.80 * warm_lit_keep;
         if mode != PaintGuardMode::PaintOnly {
-            // Directional warm golden/tungsten lighting or bright specular shine on sunlit/blushed
-            // cheeks raises L* well above base skin. Softly attenuate both `pink_cand` and
-            // warm-skin `vivid_cand` on bright specular skin so genuine white specular glare can
-            // be removed while keeping matte/mid-tone paint protected.
-            let spec_lit = if mode == PaintGuardMode::QygV21PaintGap {
-                smoothstep(6.0, 14.0, l_arr[i] - l0)
-            } else {
-                smoothstep(3.0, 11.0, l_arr[i] - l0)
-            };
+            // De-oil modes also attenuate `pink_cand` on bright specular shine so oil glare
+            // sitting on top of blushed cheeks can still be removed cleanly.
             pc *= 1.0 - spec_lit;
             pg *= 1.0 - 0.75 * spec_lit;
-            let warm_skin_hue = smoothstep(20.0, 26.0, hue) * smoothstep(66.0, 58.0, hue);
-            let warm_lit_keep = 1.0 - warm_skin_hue * spec_lit;
-            vc *= warm_lit_keep;
-            vg *= 0.20 + 0.80 * warm_lit_keep;
         }
         pink_cand[i] = pc;
         pink_gate[i] = pg;
@@ -393,12 +446,7 @@ fn compute_paint_guard_grid_sampled(
         .collect();
     let any_pink = pink_seed.iter().any(|&v| v > 1e-3);
     if any_pink {
-        for _ in 0..4 {
-            let dil = morph_sep_2d(&pink_seed, gw, gh, step_r, false);
-            for i in 0..n {
-                pink_seed[i] = pink_seed[i].max(dil[i] * pink_gate[i]);
-            }
-        }
+        geodesic_dilate_disk(&mut pink_seed, &pink_gate, gw, gh, step_r, 4);
     }
 
     let mut vivid_seed: Vec<f32> = morph_sep_2d(&vivid_cand, gw, gh, er_r, true)
@@ -407,12 +455,7 @@ fn compute_paint_guard_grid_sampled(
         .collect();
     let any_vivid = vivid_seed.iter().any(|&v| v > 1e-3);
     if any_vivid {
-        for _ in 0..3 {
-            let dil = morph_sep_2d(&vivid_seed, gw, gh, step_r, false);
-            for i in 0..n {
-                vivid_seed[i] = vivid_seed[i].max(dil[i] * vivid_gate[i]);
-            }
-        }
+        geodesic_dilate_disk(&mut vivid_seed, &vivid_gate, gw, gh, step_r, 3);
     }
 
     // 1px erosion on alien hues suppresses 1px chromatic aberration speckles while preserving
@@ -423,12 +466,7 @@ fn compute_paint_guard_grid_sampled(
         .collect();
     let any_nsh = nsh_seed.iter().any(|&v| v > 1e-3);
     if any_nsh {
-        for _ in 0..3 {
-            let dil = morph_sep_2d(&nsh_seed, gw, gh, step_r, false);
-            for i in 0..n {
-                nsh_seed[i] = nsh_seed[i].max(dil[i] * nsh_gate[i]);
-            }
-        }
+        geodesic_dilate_disk(&mut nsh_seed, &nsh_gate, gw, gh, step_r, 3);
     }
 
     if !any_pink && !any_vivid && !any_nsh && mode != PaintGuardMode::DeoilLegacy {
@@ -497,13 +535,105 @@ fn compute_paint_guard_grid_sampled(
     let soft_r = match mode {
         PaintGuardMode::DeoilLegacy => (0.025 * min_g).round().max(4.0) as usize,
         PaintGuardMode::QygV21PaintGap => (0.012 * min_g).round().max(2.0) as usize,
-        PaintGuardMode::PaintOnly => (0.005 * min_g).round().max(1.0) as usize,
+        PaintGuardMode::PaintOnly => (0.010 * min_g).round().max(2.0) as usize,
     };
     let mut guard = smooth_blur_2d(&dilated, gw, gh, soft_r);
     for i in 0..n {
         guard[i] = (guard[i] * w_skin[i]).clamp(0.0, 1.0);
     }
     Some((gw, gh, guard))
+}
+
+/// Attenuate an RGB8 ROI skin mask (`0..=255`) over detected non-skin cheek paint / blush
+/// strokes so native face-smoothing stages (`SkinDbStage`) never bleach or smear makeup artwork.
+pub(crate) fn attenuate_rgb_u8_mask_u8_for_paint(
+    src_rgb_u8: &[u8],
+    w: usize,
+    h: usize,
+    mask_u8: &mut [u8],
+) {
+    if w < 32 || h < 32 || src_rgb_u8.len() != w * h * 3 || mask_u8.len() != w * h {
+        return;
+    }
+    let inv255 = 1.0f32 / 255.0;
+    let Some((gw, gh, guard)) = compute_paint_guard_grid_sampled(
+        w,
+        h,
+        PaintGuardMode::PaintOnly,
+        |si| {
+            [
+                f32::from(src_rgb_u8[si * 3]) * inv255,
+                f32::from(src_rgb_u8[si * 3 + 1]) * inv255,
+                f32::from(src_rgb_u8[si * 3 + 2]) * inv255,
+            ]
+        },
+        |si| f32::from(mask_u8[si]) * inv255,
+    ) else {
+        return;
+    };
+    let sx = gw as f64 / w as f64;
+    let sy = gh as f64 / h as f64;
+    mask_u8
+        .par_chunks_exact_mut(w)
+        .enumerate()
+        .for_each(|(y, row)| {
+            let fy = ((y as f64 + 0.5) * sy - 0.5).clamp(0.0, (gh - 1) as f64);
+            for (x, m) in row.iter_mut().enumerate() {
+                if *m == 0 {
+                    continue;
+                }
+                let fx = ((x as f64 + 0.5) * sx - 0.5).clamp(0.0, (gw - 1) as f64);
+                let g = bilinear(fx, fy, gw, gh, |px, py| guard[py * gw + px]).clamp(0.0, 1.0);
+                if g > 1e-4 {
+                    *m = (f32::from(*m) * (1.0 - g)).round().clamp(0.0, 255.0) as u8;
+                }
+            }
+        });
+}
+
+/// Attenuate an sRGB f32 `[0..1]` ROI skin mask (`0..=255`) over detected non-skin cheek paint /
+/// blush strokes so GPU HLF and Moisturize face masks protect blush and cosplay makeup.
+pub(crate) fn attenuate_rgb_f32_mask_u8_for_paint(
+    src_rgb_f32: &[f32],
+    w: usize,
+    h: usize,
+    mask_u8: &mut [u8],
+) {
+    if w < 32 || h < 32 || src_rgb_f32.len() != w * h * 3 || mask_u8.len() != w * h {
+        return;
+    }
+    let inv255 = 1.0f32 / 255.0;
+    let Some((gw, gh, guard)) = compute_paint_guard_grid_sampled(
+        w,
+        h,
+        PaintGuardMode::PaintOnly,
+        |si| {
+            [
+                src_rgb_f32[si * 3],
+                src_rgb_f32[si * 3 + 1],
+                src_rgb_f32[si * 3 + 2],
+            ]
+        },
+        |si| f32::from(mask_u8[si]) * inv255,
+    ) else {
+        return;
+    };
+    let sx = gw as f64 / w as f64;
+    let sy = gh as f64 / h as f64;
+    for y in 0..h {
+        let fy = ((y as f64 + 0.5) * sy - 0.5).clamp(0.0, (gh - 1) as f64);
+        let row = &mut mask_u8[y * w..(y + 1) * w];
+        for (x, m) in row.iter_mut().enumerate() {
+            if *m == 0 {
+                continue;
+            }
+            let fx = ((x as f64 + 0.5) * sx - 0.5).clamp(0.0, (gw - 1) as f64);
+            let g = bilinear(fx, fy, gw, gh, |px, py| guard[py * gw + px]).clamp(0.0, 1.0);
+            if g > 1e-4 {
+                *m = (f32::from(*m) * (1.0 - g)).round().clamp(0.0, 255.0) as u8;
+            }
+        }
+    }
 }
 
 /// Attenuate native `QygV21` full-resolution ROI residual (`[-1, 1]` scale) over detected
@@ -659,7 +789,7 @@ pub(crate) fn attenuate_face_skin_mask_for_paint(
     }
 }
 
-/// Refiner for `StageId::FaceBlemishLegacy` and `StageId::FaceSkinUnify`: preserves non-skin cheek paint /
+/// Refiner for `StageId::FaceSkinUnify`: preserves non-skin cheek paint /
 /// blush / cosplay artwork without touching acne, spots, pores, or nose highlights.
 pub(crate) struct FaceSkinPaintGuardRefiner;
 

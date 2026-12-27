@@ -47,9 +47,15 @@ pub(crate) struct HlfAtlas {
 }
 
 /// Build the Face+Body atlas. `None` only when the analysis has no semantic bank (legacy fallback).
-pub(crate) fn build_hlf_atlas(analysis: &PhotoAnalysis, active_face: f32) -> Option<HlfAtlas> {
+pub(crate) fn build_hlf_atlas(
+    analysis: &PhotoAnalysis,
+    active_face: f32,
+    decoded: Option<&pm_engine::DecodedImage>,
+    makeup_protect: bool,
+) -> Option<HlfAtlas> {
     let bank = semantic_bank(analysis)?;
-    let (fw, fh, face_rgba, mut regions) = build_face_hlf_data(analysis, bank, active_face)?;
+    let (fw, fh, face_rgba, mut regions) =
+        build_face_hlf_data(analysis, bank, active_face, decoded, makeup_protect)?;
     let (pw, ph) = (analysis.proxy_width as usize, analysis.proxy_height as usize);
     let plane_bytes = pw * ph * FACE_MASK_CHANNELS;
     let mut rgba = Vec::with_capacity(plane_bytes * 2);

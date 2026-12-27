@@ -69,6 +69,7 @@ impl WarpRuntime {
                 ctx.queue.submit([]);
             }
             ctx.device.poll(wgpu::Maintain::Wait);
+            pool.confirm_allocations();
             let validation = pollster::block_on(ctx.device.pop_error_scope());
             let memory = pollster::block_on(ctx.device.pop_error_scope());
             let accepted = (|| {

@@ -275,6 +275,66 @@ fn coordinates(pixel: vec2<u32>) -> vec4<f32> {
     return vec4<f32>(displaced, bounds, disp_len);
 }
 
+fn person_mask_at(p: vec2<i32>, mask_size: vec2<i32>) -> vec2<f32> {
+    return textureLoad(person_mask, clamp(p, vec2<i32>(0), mask_size - 1), 0).rg;
+}
+fn bg_weight_at_mip(mip_p: vec2<f32>, mask_size: vec2<i32>, mip_to_mask: vec2<f32>, has_semantic: bool) -> f32 {
+    if !has_semantic { return 1.0; }
+    let pos = (mip_p + 0.5) * mip_to_mask - 0.5;
+    let lo = vec2<i32>(floor(pos));
+    let t = pos - floor(pos);
+    let top = mix(person_mask_at(lo, mask_size).r, person_mask_at(lo + vec2<i32>(1, 0), mask_size).r, t.x);
+    let bot = mix(person_mask_at(lo + vec2<i32>(0, 1), mask_size).r, person_mask_at(lo + vec2<i32>(1, 1), mask_size).r, t.x);
+    let person_cov = clamp(mix(top, bot, t.y), 0.0, 1.0);
+    return 1.0 - person_cov;
+}
+// 21-tap normalized-convolution optical disc: blur(bg * (1 - alpha)) / max(eps, blur(1 - alpha)).
+// All taps lie strictly within radius `bokeh`, preserving S1 source-window tap bounds.
+fn bokeh_normconv_rgb(eff: vec2<f32>, disp: vec3<f32>, bokeh: f32, mask_size: vec2<i32>, mip_to_mask: vec2<f32>, has_semantic: bool) -> vec3<f32> {
+    let w0 = bg_weight_at_mip(eff, mask_size, mip_to_mask, has_semantic);
+    var sum_rgb = disp * w0;
+    var sum_w = w0;
+    // Inner ring (8 taps at 0.5 * bokeh)
+    let r1 = bokeh * 0.5;
+    for (var i = 0u; i < 8u; i++) {
+        let ang = f32(i) * 0.7853981634;
+        let q = eff + vec2<f32>(cos(ang), sin(ang)) * r1;
+        let w = bg_weight_at_mip(q, mask_size, mip_to_mask, has_semantic);
+        sum_rgb += bilinear(q).rgb * w;
+        sum_w += w;
+    }
+    // Outer ring (12 taps at 1.0 * bokeh, staggered by pi/12)
+    for (var i = 0u; i < 12u; i++) {
+        let ang = f32(i) * 0.5235987756 + 0.2617993878;
+        let q = eff + vec2<f32>(cos(ang), sin(ang)) * bokeh;
+        let w = bg_weight_at_mip(q, mask_size, mip_to_mask, has_semantic);
+        sum_rgb += bilinear(q).rgb * w;
+        sum_w += w;
+    }
+    return select(disp, sum_rgb / max(sum_w, 1e-4), sum_w > 1e-4);
+}
+fn bokeh_normconv_ch(eff: vec2<f32>, disp: f32, c: i32, bokeh: f32, mask_size: vec2<i32>, mip_to_mask: vec2<f32>, has_semantic: bool) -> f32 {
+    let w0 = bg_weight_at_mip(eff, mask_size, mip_to_mask, has_semantic);
+    var sum_v = disp * w0;
+    var sum_w = w0;
+    let r1 = bokeh * 0.5;
+    for (var i = 0u; i < 8u; i++) {
+        let ang = f32(i) * 0.7853981634;
+        let q = eff + vec2<f32>(cos(ang), sin(ang)) * r1;
+        let w = bg_weight_at_mip(q, mask_size, mip_to_mask, has_semantic);
+        sum_v += bilinear(q)[c] * w;
+        sum_w += w;
+    }
+    for (var i = 0u; i < 12u; i++) {
+        let ang = f32(i) * 0.5235987756 + 0.2617993878;
+        let q = eff + vec2<f32>(cos(ang), sin(ang)) * bokeh;
+        let w = bg_weight_at_mip(q, mask_size, mip_to_mask, has_semantic);
+        sum_v += bilinear(q)[c] * w;
+        sum_w += w;
+    }
+    return select(disp, sum_v / max(sum_w, 1e-4), sum_w > 1e-4);
+}
+
 fn sample_geometry(coord: vec4<f32>) -> vec4<f32> {
     let sample_p = native_divide(fma(coord.xy+0.5,params.mip_window.xy,vec2<f32>(0.0)),params.full_canvas.xy) - 0.5;
     let opt_has_dist = (optical_lut.flags & 1u) != 0u;
@@ -314,9 +374,11 @@ fn sample_geometry(coord: vec4<f32>) -> vec4<f32> {
     let mask_p = clamp(vec2<i32>(floor((coord.xy + 0.5) * params.resources.xy)),
                        vec2<i32>(0), mask_size - 1);
     let mask = textureLoad(person_mask, mask_p, 0).rg;
+    let has_semantic = mask.r > 0.01 || mask.g > 0.01;
     var bg = smooth_unit((length(d) - 0.22) / 0.38);
-    if mask.r > 0.01 || mask.g > 0.01 { bg = 1.0 - clamp(mask.r, 0.0, 1.0); }
+    if has_semantic { bg = 1.0 - clamp(mask.r, 0.0, 1.0); }
     let bokeh = pb * 0.014 * src_min * bg;
+    let mip_to_mask = (params.full_canvas.xy / max(src_size, vec2<f32>(1.0))) * params.resources.xy;
     let radial = d * (rb * 0.14 * max(length(d) - 0.08, 0.0) * src_min);
     var opt_tca_r = vec2<f32>(0.0);
     var opt_tca_b = vec2<f32>(0.0);
@@ -332,6 +394,11 @@ fn sample_geometry(coord: vec4<f32>) -> vec4<f32> {
         || abs(clamp(params.lens_leg.z / 100.0, -1.0, 1.0) * 0.35) > 1e-4
         || opt_has_geom
         || opt_has_vig;
+    let shared_bokeh_rgb = (bokeh > 0.25) && !opt_has_tca && abs(cd * 0.025 - ca * 0.008) <= 1e-6;
+    var cached_bokeh = base.rgb;
+    if shared_bokeh_rgb {
+        cached_bokeh = bokeh_normconv_rgb(sample_p, base.rgb, bokeh, mask_size, mip_to_mask, has_semantic);
+    }
     var result = base;
     for (var c = 0; c < 3; c++) {
         let shift = select(select(0.0, cd * 0.025 - ca * 0.008, c == 2), -cd * 0.025 + ca * 0.008, c == 0);
@@ -354,10 +421,11 @@ fn sample_geometry(coord: vec4<f32>) -> vec4<f32> {
         }
         var portrait_value = disp;
         if bokeh > 0.25 {
-            portrait_value = (disp + bilinear(eff + vec2<f32>(bokeh, 0.0))[c]
-                + bilinear(eff - vec2<f32>(bokeh, 0.0))[c]
-                + bilinear(eff + vec2<f32>(0.0, bokeh))[c]
-                + bilinear(eff - vec2<f32>(0.0, bokeh))[c]) * 0.2;
+            if shared_bokeh_rgb {
+                portrait_value = cached_bokeh[c];
+            } else {
+                portrait_value = bokeh_normconv_ch(eff, disp, c, bokeh, mask_size, mip_to_mask, has_semantic);
+            }
         }
         var blurred = disp;
         if rb > 0.001 && pb > 0.001 { blurred = (portrait_value * pb + radial_value * rb) / max(pb + rb, 1e-4); }

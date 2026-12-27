@@ -57,12 +57,7 @@ fn append_hlf_roi(
     let full_groups = size.map(|v| v.div_ceil(8));
     let r = hlf_math::resolve_for_roi(region.preset(), roi_size, region.full_roi_side, canvas_scale, control[2] / 100.);
     ensure!(r.processing.iter().all(|v| *v > 0), "HLF face ROI resolved processing dimensions are empty");
-    let work_size = hlf_math::work_size(roi_size);
-    let work_scale = (work_size[0].max(work_size[1]) as f32
-        / roi_size[0].max(roi_size[1]).max(1) as f32)
-        .min(1.0);
-    let scaled_dec = ((r.decomposition_radius as f32 * work_scale).round() as u32).max(1);
-    let dec_r = hlf_math::clipped_radius(scaled_dec, work_size);
+    let (work_size, dec_r) = hlf_math::resolve_roi_work_and_dec(region.preset(), roi_size, region.full_roi_side, canvas_scale);
 
     // 1) Extract compact local ROI source RGB8 + warped pure face mask & state318 permission.
     let roi_src = plan.image("HLF face ROI RGB8", wgpu::TextureFormat::Rgba8Uint, roi_size);

@@ -164,7 +164,7 @@ fn unverified_cleanup_preserves_foreign_file() -> Result<()> {
 }
 #[cfg(all(unix,not(target_os="linux")))]
 #[test]
-fn failed_spool_cleanup_retains_disk_charge() -> Result<()> {
+fn anonymous_spool_cleanup_refunds_disk_charge_and_preserves_guard() -> Result<()> {
     let dir = failures::directory("unverified-owned-reservation")?;
     let path = dir.join("private.rgba8");
     let moved = dir.join("moved-owned.rgba8");
@@ -178,16 +178,14 @@ fn failed_spool_cleanup_retains_disk_charge() -> Result<()> {
         cleanup_failed: std::sync::atomic::AtomicBool::new(false),
     });
     let spool = ByteSpool::create(&path, e.descriptor(false), 1, Some(reservation.clone()))?;
-    fs::rename(&path, &moved)?;
+    assert!(fs::rename(&path, &moved).is_err());
     fs::write(&path, b"foreign accepted data")?;
     drop(spool);
     drop(reservation);
     assert_eq!(fs::read(&path)?, b"foreign accepted data");
-    assert_eq!(ledger.state().live_disk, memory.spool_bytes);
-    assert_eq!(ledger.state().releases, 0);
+    assert_eq!(ledger.state().releases, 1);
     fs::remove_file(path)?;
-    fs::remove_file(moved)?;
-    ledger.release(&memory); // Explicit caller reconciliation after removing its orphan.
+    assert!(!moved.exists());
     assert_eq!(ledger.state().live_disk, 0);
     fs::remove_dir(dir)?;
     Ok(())

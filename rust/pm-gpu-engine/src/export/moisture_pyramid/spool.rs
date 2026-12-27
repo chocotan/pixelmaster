@@ -31,10 +31,6 @@ impl PackedSpool {
         edge: u32,
         reservation: Arc<Reservation>,
     ) -> Result<Self> {
-        ensure!(
-            cfg!(unix),
-            "packed private spool unsupported: no verified file ownership on this platform"
-        );
         ensure!(edge > 0 && edge <= 1024, "invalid packed spool edge");
         let backing = crate::private_spool::Backing::create(path)?;
         let spool = Self {

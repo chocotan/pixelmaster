@@ -1,6 +1,6 @@
 //! Debug: decode a photo, run SCRFD on a downscaled mip, print faces,
 //! draw boxes under `build/debug/ai` (or `PM_AI_DEBUG_OUTPUT_DIR`).
-//! Usage: cargo run -p pm-ai --release --bin aidbg -- <model.onnx> <image>
+//! Usage: cargo run -p pm-ai --release --bin aidbg -- <scrfd.onnx> <image> [<pm_landmark_142.onnx> <pm_landmark_ext52.onnx>]
 
 use anyhow::Result;
 use std::path::PathBuf;
@@ -24,7 +24,8 @@ fn main() -> Result<()> {
     let output_dir = debug_output_dir()?;
     let model = std::env::args().nth(1).expect("model path");
     let image = std::env::args().nth(2).expect("image path");
-    let lmk_model = std::env::args().nth(3);
+    let lmk142_model = std::env::args().nth(3);
+    let lmk52_model = std::env::args().nth(4);
 
     let d = pm_engine::decode_file(std::path::Path::new(&image))?;
     // analysis input: downscale to <=1280 long edge
@@ -36,18 +37,25 @@ fn main() -> Result<()> {
     let t0 = std::time::Instant::now();
     let mut det = pm_ai::scrfd::Scrfd::new(&model)?;
     let mut faces = det.detect(&small)?;
-    if let Some(lm) = &lmk_model {
-        let mut lmk = pm_ai::landmark::Landmark106::new(lm)?;
+    if let (Some(lm142), Some(lm52)) = (&lmk142_model, &lmk52_model) {
+        let mut lmk = pm_ai::landmark::Landmark194::new(lm142, lm52)?;
         for f in faces.iter_mut() {
-            f.landmarks = lmk.infer(&small, &f.bbox).unwrap_or_default();
+            if let Ok(out) = lmk.infer(&small, &f.bbox) {
+                f.landmarks = pm_ai::anatomy::project_lm194_to_lm106(&out.landmarks_194);
+                f.landmarks_194 = Some(out.landmarks_194);
+            }
         }
         println!(
-            "landmarks: {} pts/face",
-            faces.first().map(|f| f.landmarks.len()).unwrap_or(0)
+            "landmarks_194: {} pts/face",
+            faces
+                .first()
+                .and_then(|f| f.landmarks_194.as_ref())
+                .map(|v| v.len())
+                .unwrap_or(0)
         );
         if let Some(f) = faces.first() {
-            let j = serde_json::to_string(&f.landmarks).unwrap();
-            let landmarks_path = output_dir.join("landmarks.json");
+            let j = serde_json::to_string(&f.landmarks_194).unwrap();
+            let landmarks_path = output_dir.join("landmarks_194.json");
             std::fs::write(&landmarks_path, j).unwrap();
             println!(
                 "landmarks json: {} (img {}x{})",
@@ -100,7 +108,7 @@ fn main() -> Result<()> {
                 }
             }
         }
-        for lp in &f.landmarks {
+        for lp in f.landmarks_194.as_deref().unwrap_or(&f.landmarks) {
             let (kx, ky) = ((lp[0] * vs) as i32, (lp[1] * vs) as i32);
             if kx >= 0 && ky >= 0 && (kx as u32) < pw && (ky as u32) < ph {
                 vis.put_pixel(kx as u32, ky as u32, image::Rgb([80, 140, 255]));

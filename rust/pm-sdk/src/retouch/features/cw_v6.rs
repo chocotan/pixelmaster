@@ -297,6 +297,7 @@ fn morph_close_5x5_u8(src: &[u8], w: usize, h: usize) -> Vec<u8> {
 
 struct FaceCwV6 {
     rect: [u32; 4],
+    role_scale: f32,
     roi_src: Vec<u8>,
     /// Native ROI full-strength (`degree=100`) float delta in u8 units (`3 * rw * rh`).
     delta_roi: Vec<f32>,
@@ -366,7 +367,11 @@ impl CwV6 {
         let mut faces = Vec::new();
         for (fi, face) in ctx.analysis.context.faces.iter().enumerate() {
             cancel.check()?;
-            if ctx.active_face.is_some_and(|sel| sel != fi as i32) {
+            if !ctx.face_selected(fi as i32) {
+                continue;
+            }
+            let role_scale = ctx.face_stage_scale(fi as i32, StageId::LipWrinkles);
+            if role_scale <= 1e-4 {
                 continue;
             }
             let Some(lm194) = face.landmarks_194.as_deref().filter(|p| p.len() == 194) else {
@@ -633,6 +638,7 @@ impl CwV6 {
             let out_roi = roi_src.clone();
             faces.push(FaceCwV6 {
                 rect,
+                role_scale,
                 roi_src,
                 delta_roi,
                 out_roi,
@@ -654,7 +660,8 @@ impl CwV6 {
         }
         for f in &mut self.faces {
             cancel.check()?;
-            if strength <= 0.005 {
+            let f_strength = strength * f.role_scale;
+            if f_strength <= 0.005 {
                 f.out_roi.copy_from_slice(&f.roi_src);
                 continue;
             }
@@ -662,7 +669,7 @@ impl CwV6 {
                 .par_iter_mut()
                 .enumerate()
                 .for_each(|(i, dst)| {
-                    let v = f32::from(f.roi_src[i]) + f.delta_roi[i] * strength;
+                    let v = f32::from(f.roi_src[i]) + f.delta_roi[i] * f_strength;
                     *dst = v.round().clamp(0.0, 255.0) as u8;
                 });
         }

@@ -24,7 +24,7 @@ fn budget_tiers_peak_formula_and_conservative_fallback() {
     // Unknown VRAM -> ConservativeUnknown (max 4 sessions, blocks speculative GPU)
     let snap0 = coord.snapshot();
     assert!(snap0.conservative_mode);
-    assert_eq!(snap0.global_session_cap, 4);
+    assert_eq!(snap0.global_session_cap, 3);
     let spec_res = coord.try_acquire(&GpuReservationRequest {
         consumer: GpuConsumerKind::Warmup,
         priority: GpuPriority::Speculative,
@@ -44,8 +44,8 @@ fn budget_tiers_peak_formula_and_conservative_fallback() {
         used_bytes: 2 * GIB,
     });
     assert_eq!(coord.snapshot().tier_name, "12gb");
-    assert_eq!(coord.snapshot().global_session_cap, 10);
-    assert_eq!(coord.snapshot().app_cap_bytes, 8 * GIB);
+    assert_eq!(coord.snapshot().global_session_cap, 5);
+    assert_eq!(coord.snapshot().app_cap_bytes, 9 * GIB / 2);
 
     *probe.0.lock().unwrap() = Some(PhysicalVramSample {
         total_bytes: 16 * GIB,
@@ -53,8 +53,8 @@ fn budget_tiers_peak_formula_and_conservative_fallback() {
         used_bytes: 2 * GIB,
     });
     assert_eq!(coord.snapshot().tier_name, "16gb");
-    assert_eq!(coord.snapshot().global_session_cap, 12);
-    assert_eq!(coord.snapshot().app_cap_bytes, 11 * GIB);
+    assert_eq!(coord.snapshot().global_session_cap, 5);
+    assert_eq!(coord.snapshot().app_cap_bytes, 5 * GIB);
 
     *probe.0.lock().unwrap() = Some(PhysicalVramSample {
         total_bytes: 24 * GIB,
@@ -62,8 +62,8 @@ fn budget_tiers_peak_formula_and_conservative_fallback() {
         used_bytes: 4 * GIB,
     });
     assert_eq!(coord.snapshot().tier_name, "24gb");
-    assert_eq!(coord.snapshot().global_session_cap, 16);
-    assert_eq!(coord.snapshot().app_cap_bytes, 16 * GIB);
+    assert_eq!(coord.snapshot().global_session_cap, 6);
+    assert_eq!(coord.snapshot().app_cap_bytes, 6 * GIB);
 }
 
 #[test]

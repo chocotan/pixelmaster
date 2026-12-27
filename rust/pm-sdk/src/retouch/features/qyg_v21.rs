@@ -297,6 +297,7 @@ fn build_skin_support(
 
 struct FaceEntry {
     rect: [u32; 4],
+    role_scale: f32,
     src: Vec<u8>,
     mask: Vec<u8>,
     residual: Vec<f32>,
@@ -362,6 +363,7 @@ impl QygV21 {
         full: (u32, u32),
         mut fetch: F,
         cancel: &CancellationToken,
+        target: &mut pm_ai::session::standalone::StandaloneTarget,
     ) -> Result<Self>
     where
         F: FnMut([u32; 4]) -> Result<Vec<u8>>,
@@ -372,10 +374,12 @@ impl QygV21 {
         let mut faces = Vec::new();
         for (fi, face) in ctx.analysis.context.faces.iter().enumerate() {
             cancel.check()?;
-            if let Some(sel) = ctx.active_face {
-                if sel != fi as i32 {
-                    continue;
-                }
+            if !ctx.face_selected(fi as i32) {
+                continue;
+            }
+            let role_scale = ctx.face_stage_scale(fi as i32, StageId::FaceDeoil);
+            if role_scale <= 1e-4 {
+                continue;
             }
             let Some(lm194) = face.landmarks_194.as_deref().filter(|p| p.len() >= 142) else {
                 continue;
@@ -444,7 +448,7 @@ impl QygV21 {
                 nchw[2 * QYG_V21_PIXELS + i] = f32::from(rgb_640[i * 3 + 2]) * (1.0 / 255.0);
                 nchw[3 * QYG_V21_PIXELS + i] = f32::from(mask_640[i]) * (1.0 / 255.0);
             }
-            let res_640 = qyg_v21::infer_in(dir, &nchw)?;
+            let res_640 = qyg_v21::infer_on(dir, &nchw, target)?;
             let res_grid = if big {
                 upsample_2x_f32_rgb(&res_640, QYG_V21_WIDTH, QYG_V21_HEIGHT)
             } else {
@@ -460,6 +464,7 @@ impl QygV21 {
             );
             faces.push(FaceEntry {
                 rect,
+                role_scale,
                 src,
                 mask,
                 residual,
@@ -487,7 +492,8 @@ impl QygV21 {
             cancel.check()?;
             f.delta.clear();
             f.delta.resize(f.src.len(), 0);
-            if strength <= 0.0 {
+            let f_strength = strength * f.role_scale;
+            if f_strength <= 0.0 {
                 continue;
             }
             for (p, &m) in f.mask.iter().enumerate() {
@@ -495,7 +501,7 @@ impl QygV21 {
                     continue;
                 }
                 let alpha = f32::from(m) * (1.0 / 255.0);
-                let w = strength * alpha;
+                let w = f_strength * alpha;
                 let base = p * 3;
                 for c in 0..3 {
                     let s = f32::from(f.src[base + c]) * (1.0 / 255.0);

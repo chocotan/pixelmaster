@@ -2,35 +2,46 @@ use super::{
     workspace::{BatchUndo, CopiedSettings, SyncGroups},
     *,
 };
+use crate::style::{shortcut_label, COMMAND_KEY};
 use crate::{filmstrip::BatchScope, library::widgets::Palette};
 use anyhow::Context;
-use pm_engine::{presets::EditPreset, AdjustParams};
+use pm_engine::{
+    presets::EditPreset,
+    project::{sync_local_masks, LocalMaskSyncReport, MaskSyncMode},
+    AdjustParams,
+};
 
 /// Per-group modified parameter counts on a source photo, compared against its file-type baseline.
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Default)]
 struct GroupCounts {
     color: usize,
     tone: usize,
     curves: usize,
     global: usize,
+    local_masks: usize,
+    local_masks_syncable: usize,
+    local_masks_skipped: usize,
+    local_masks_person_skipped: usize,
+    local_masks_skipped_names: Vec<String>,
     beauty_skin: usize,
     beauty_makeup: usize,
     beauty_reshape: usize,
 }
 
 impl GroupCounts {
-    fn default_safe_selection(self) -> SyncGroups {
+    fn default_safe_selection(&self) -> SyncGroups {
         let mut g = SyncGroups {
             color: self.color > 0,
             tone: self.tone > 0,
             curves: self.curves > 0,
             global: self.global > 0,
+            local_masks: self.local_masks_syncable > 0,
             beauty_skin: self.beauty_skin > 0,
             beauty_makeup: self.beauty_makeup > 0,
             // Reshape/body warps stay opt-in by default so different faces/angles are never blindly distorted.
             beauty_reshape: false,
         };
-        if !g.any() && self.beauty_reshape == 0 {
+        if !g.any() && self.beauty_reshape == 0 && self.local_masks == 0 {
             // Source has no edits at all: allow quick reset-sync across global adjust groups.
             g.color = true;
             g.tone = true;
@@ -40,11 +51,12 @@ impl GroupCounts {
         g
     }
 
-    fn has_unmodified_checked(self, selected: SyncGroups) -> bool {
+    fn has_unmodified_checked(&self, selected: SyncGroups) -> bool {
         (selected.color && self.color == 0)
             || (selected.tone && self.tone == 0)
             || (selected.curves && self.curves == 0)
             || (selected.global && self.global == 0)
+            || (selected.local_masks && self.local_masks == 0)
             || (selected.beauty_skin && self.beauty_skin == 0)
             || (selected.beauty_makeup && self.beauty_makeup == 0)
             || (selected.beauty_reshape && self.beauty_reshape == 0)
@@ -179,9 +191,19 @@ fn count_beauty_skin_diffs(s: &AdjustParams, b: &AdjustParams) -> usize {
             eye_red,
             retouch_glasses_glare,
             retouch_eyelid,
+            retouch_eyelid_style,
+            retouch_eyelid_width,
+            retouch_eyelid_length,
+            retouch_eyelid_medial_height,
+            retouch_eyelid_lateral_height,
+            retouch_eyelid_medial_length,
+            retouch_eyelid_lateral_length,
             retouch_hand_veins,
             retouch_hand_neutral,
             retouch_hair_part,
+            retouch_hair_remove,
+            retouch_hair_remove_bg,
+            retouch_hair_remove_person,
             retouch_hair_strand,
             retouch_hair_flyaway,
             retouch_hair_smooth,
@@ -285,9 +307,19 @@ fn copy_beauty_skin(dst: &mut AdjustParams, src: &AdjustParams) {
             eye_red,
             retouch_glasses_glare,
             retouch_eyelid,
+            retouch_eyelid_style,
+            retouch_eyelid_width,
+            retouch_eyelid_length,
+            retouch_eyelid_medial_height,
+            retouch_eyelid_lateral_height,
+            retouch_eyelid_medial_length,
+            retouch_eyelid_lateral_length,
             retouch_hand_veins,
             retouch_hand_neutral,
             retouch_hair_part,
+            retouch_hair_remove,
+            retouch_hair_remove_bg,
+            retouch_hair_remove_person,
             retouch_hair_strand,
             retouch_hair_flyaway,
             retouch_hair_smooth,
@@ -770,6 +802,15 @@ fn measure_source_groups(source: &PhotoEntry) -> GroupCounts {
     if source.curves != base.curves {
         counts.curves += 1;
     }
+    counts.local_masks = crate::masks::Masks::layer_count(source);
+    if counts.local_masks > 0 {
+        let mut probe = PhotoEntry::new(source.path.clone());
+        let report = sync_local_masks(source, &mut probe, MaskSyncMode::Replace);
+        counts.local_masks_syncable = report.synced_ai_records + report.synced_custom_slots;
+        counts.local_masks_skipped = report.skipped_brushed_slots;
+        counts.local_masks_person_skipped = report.skipped_person_specific;
+        counts.local_masks_skipped_names = report.skipped_names;
+    }
     counts
 }
 
@@ -796,10 +837,12 @@ fn build_filtered_preset(
 fn apply_sync_to_photo(
     photo: &mut PhotoEntry,
     preset: Option<&EditPreset>,
-    src_params: &AdjustParams,
+    src: &PhotoEntry,
     src_is_raw: bool,
     groups: SyncGroups,
-) -> Result<()> {
+    mask_mode: MaskSyncMode,
+) -> Result<Option<LocalMaskSyncReport>> {
+    let src_params = &src.params;
     let dst_is_raw = is_raw_path(&photo.path);
     let orig_kelvin = photo.params.kelvin;
     let orig_color_noise = photo.params.color_noise;
@@ -825,6 +868,11 @@ fn apply_sync_to_photo(
             photo.curves = curves;
         }
     }
+    let mask_report = if groups.local_masks {
+        Some(sync_local_masks(src, photo, mask_mode))
+    } else {
+        None
+    };
     if groups.beauty_skin {
         copy_beauty_skin(&mut photo.params, src_params);
     }
@@ -834,7 +882,7 @@ fn apply_sync_to_photo(
     if groups.beauty_reshape {
         copy_beauty_reshape(&mut photo.params, src_params);
     }
-    Ok(())
+    Ok(mask_report)
 }
 
 impl Desktop {
@@ -864,7 +912,7 @@ impl Desktop {
         self.editor.gesture = true;
         self.commit(Some("重置人像美颜"));
         if self.error.is_none() {
-            self.notify(crate::i18n::tr("已重置人像美颜 · Ctrl+Z 可撤销"));
+            self.notify(shortcut_label("已重置人像美颜 · Ctrl+Z 可撤销"));
         }
     }
 
@@ -896,9 +944,9 @@ impl Desktop {
                 self.commit(Some(&preset.name));
                 if self.error.is_none() {
                     self.notify(if reset {
-                        crate::i18n::tr("已重置全局调整 · Ctrl+Z 可撤销")
+                        shortcut_label("已重置全局调整 · Ctrl+Z 可撤销")
                     } else {
-                        crate::i18n::tr("预设已应用")
+                        crate::i18n::tr("预设已应用").to_owned()
                     });
                 }
             }
@@ -925,6 +973,7 @@ impl Desktop {
             && counts.tone == 0
             && counts.curves == 0
             && counts.global == 0
+            && counts.local_masks == 0
             && counts.beauty_skin == 0
             && counts.beauty_makeup == 0
             && counts.beauty_reshape == 0
@@ -938,13 +987,16 @@ impl Desktop {
             source_is_raw: is_raw_path(&source.path),
             params: source.params,
             curves: source.curves.clone(),
+            local_curves: source.local_curves.clone(),
+            local_masks: source.local_masks.clone(),
+            mask_mode: self.workspace.sync_mask_mode,
             groups,
             summary: summary.clone(),
         });
         self.notify(if crate::i18n::is_en() {
-            format!("Copied settings ({summary}) · Ctrl+Shift+V to paste")
+            format!("Copied settings ({summary}) · {COMMAND_KEY}+Shift+V to paste")
         } else {
-            format!("已复制参数（{summary}）· Ctrl+Shift+V 粘贴")
+            format!("已复制参数（{summary}）· {COMMAND_KEY}+Shift+V 粘贴")
         });
     }
 
@@ -954,7 +1006,7 @@ impl Desktop {
             return;
         }
         let Some(copied) = self.workspace.copied.clone() else {
-            self.notify(crate::i18n::tr("剪贴板暂无参数，请先按 Ctrl+Shift+C 复制"));
+            self.notify(shortcut_label("剪贴板暂无参数，请先按 Ctrl+Shift+C 复制"));
             return;
         };
         let Some(total) = self.doc.as_ref().map(|d| d.project.photos.len()) else {
@@ -971,13 +1023,18 @@ impl Desktop {
         } else {
             format!("已粘贴参数（{}）", copied.summary)
         };
+        let mut src_photo = PhotoEntry::new(std::path::PathBuf::new());
+        src_photo.params = copied.params;
+        src_photo.curves = copied.curves;
+        src_photo.local_curves = copied.local_curves;
+        src_photo.local_masks = copied.local_masks;
         if let Err(err) = self.apply_batch_params(
             &targets,
             "粘贴参数",
-            copied.params,
-            copied.curves,
+            &src_photo,
             copied.source_is_raw,
             copied.groups,
+            copied.mask_mode,
             &toast_prefix,
         ) {
             self.error = Some(if crate::i18n::is_en() {
@@ -1050,6 +1107,7 @@ impl Desktop {
         self.details(ctx);
         self.task_center_popover(ctx);
         self.shortcuts_dialog(ctx, p);
+        self.workspace.diagnostics.show(ctx, p);
         self.remove_photo(ctx, p);
         self.sync_dialog(ctx, p);
         self.save_preset(ctx, p);
@@ -1132,7 +1190,7 @@ impl Desktop {
                                     ui.add_sized(
                                         [key_w, 20.],
                                         egui::Label::new(
-                                            egui::RichText::new(crate::i18n::tr(keys))
+                                            egui::RichText::new(shortcut_label(keys))
                                                 .monospace()
                                                 .size(11.)
                                                 .color(p.text),
@@ -1164,13 +1222,13 @@ impl Desktop {
     fn sync_to(&mut self, targets: &[usize]) -> Result<()> {
         self.workspace.deferred_commit_at = None;
         self.commit(None);
-        let source = self
+        let src_photo = self
             .photo()
-            .ok_or_else(|| anyhow::anyhow!(crate::i18n::tr("没有选中照片")))?;
-        let src_params = source.params;
-        let src_curves = source.curves.clone();
-        let src_is_raw = is_raw_path(&source.path);
+            .ok_or_else(|| anyhow::anyhow!(crate::i18n::tr("没有选中照片")))?
+            .clone();
+        let src_is_raw = is_raw_path(&src_photo.path);
         let groups = self.workspace.sync_groups;
+        let mask_mode = self.workspace.sync_mask_mode;
         anyhow::ensure!(
             !targets.is_empty() && groups.any(),
             "{}",
@@ -1192,10 +1250,10 @@ impl Desktop {
         self.apply_batch_params(
             targets,
             "同步调整",
-            src_params,
-            src_curves,
+            &src_photo,
             src_is_raw,
             groups,
+            mask_mode,
             &toast_prefix,
         )
     }
@@ -1205,13 +1263,13 @@ impl Desktop {
         &mut self,
         targets: &[usize],
         history_label: &str,
-        src_params: AdjustParams,
-        src_curves: pm_engine::project::CurveBank,
+        src: &PhotoEntry,
         src_is_raw: bool,
         groups: SyncGroups,
+        mask_mode: MaskSyncMode,
         toast_prefix: &str,
     ) -> Result<()> {
-        let preset = build_filtered_preset(history_label, src_params, src_curves, groups)?;
+        let preset = build_filtered_preset(history_label, src.params, src.curves.clone(), groups)?;
         let photos = &mut self
             .doc
             .as_mut()
@@ -1220,13 +1278,22 @@ impl Desktop {
             .photos;
         // Stage the complete edit before publishing any of it.
         let mut changes = Vec::new();
+        let mut sample_report: Option<LocalMaskSyncReport> = None;
+        let mut total_dropped_cap = 0usize;
         for &i in targets {
             let mut photo = photos
                 .get(i)
                 .context(crate::i18n::tr("目标照片已移除"))?
                 .clone();
             let before = photo.editor_snapshot();
-            apply_sync_to_photo(&mut photo, preset.as_ref(), &src_params, src_is_raw, groups)?;
+            if let Some(report) =
+                apply_sync_to_photo(&mut photo, preset.as_ref(), src, src_is_raw, groups, mask_mode)?
+            {
+                total_dropped_cap += report.dropped_capacity_slots;
+                if sample_report.is_none() {
+                    sample_report = Some(report);
+                }
+            }
             let after = photo.editor_snapshot();
             if photo
                 .history
@@ -1256,6 +1323,32 @@ impl Desktop {
             self.error = None;
         }
         self.modified += changed as u64;
+        let mask_note = sample_report.as_ref().and_then(|r| {
+            let skipped = r.skipped_brushed_slots + r.skipped_person_specific;
+            let synced = r.synced_ai_records + r.synced_custom_slots;
+            if skipped > 0 && synced > 0 {
+                Some(if crate::i18n::is_en() {
+                    format!(" · {synced} AI/range mask(s) synced dynamically, {skipped} hand-brushed/photo-bound skipped")
+                } else {
+                    format!(" · 已动态同步 {synced} 个语义/范围蒙版，跳过 {skipped} 个手绘/单人蒙版")
+                })
+            } else if skipped > 0 {
+                Some(if crate::i18n::is_en() {
+                    format!(" · Skipped {skipped} hand-brushed/photo-bound mask(s)")
+                } else {
+                    format!(" · 已跳过 {skipped} 个手绘/单人蒙版")
+                })
+            } else if total_dropped_cap > 0 {
+                Some(if crate::i18n::is_en() {
+                    format!(" · {total_dropped_cap} mask(s) skipped (32-slot limit reached)")
+                } else {
+                    format!(" · {total_dropped_cap} 个蒙版因目标已达 32 槽上限未追加")
+                })
+            } else {
+                None
+            }
+        });
+        let suffix = mask_note.as_deref().unwrap_or("");
         if changed > 0 && (targets.len() > 1 || !active_updated) {
             let undo_id = self.workspace.tasks.next_undo_id();
             self.workspace.last_batch_undo = Some(BatchUndo {
@@ -1263,35 +1356,41 @@ impl Desktop {
                 label: history_label.to_owned(),
                 entries: undo_entries,
             });
-            self.workspace.tasks.push_sync(
-                toast_prefix.to_owned(),
-                if crate::i18n::is_en() {
-                    format!("Updated {changed}/{}", targets.len())
-                } else {
-                    format!("已完成 {changed}/{} 张", targets.len())
-                },
-                Some(undo_id),
-            );
+            let detail = if crate::i18n::is_en() {
+                format!("Updated {changed}/{}{suffix}", targets.len())
+            } else {
+                format!("已完成 {changed}/{} 张{suffix}", targets.len())
+            };
+            if mask_note.is_some() {
+                self.notify(detail.clone());
+            }
+            self.workspace
+                .tasks
+                .push_sync(toast_prefix.to_owned(), detail, Some(undo_id));
         } else if changed > 0 {
-            self.workspace.tasks.push_sync(
-                toast_prefix.to_owned(),
-                if crate::i18n::is_en() {
-                    format!("Updated {changed} photo(s)")
-                } else {
-                    format!("已完成 {changed} 张")
-                },
-                None,
-            );
+            let detail = if crate::i18n::is_en() {
+                format!("Updated {changed} photo(s){suffix}")
+            } else {
+                format!("已完成 {changed} 张{suffix}")
+            };
+            if mask_note.is_some() {
+                self.notify(detail.clone());
+            }
+            self.workspace
+                .tasks
+                .push_sync(toast_prefix.to_owned(), detail, None);
         } else {
-            self.workspace.tasks.push_sync(
-                toast_prefix.to_owned(),
-                if crate::i18n::is_en() {
-                    format!("All {} target(s) already match — no changes", targets.len())
-                } else {
-                    format!("目标 {} 张参数一致，无需更改", targets.len())
-                },
-                None,
-            );
+            let detail = if crate::i18n::is_en() {
+                format!("All {} target(s) already match — no changes{suffix}", targets.len())
+            } else {
+                format!("目标 {} 张参数一致，无需更改{suffix}", targets.len())
+            };
+            if mask_note.is_some() {
+                self.notify(detail.clone());
+            }
+            self.workspace
+                .tasks
+                .push_sync(toast_prefix.to_owned(), detail, None);
         }
         Ok(())
     }
@@ -1554,7 +1653,121 @@ impl Desktop {
                     ui.checkbox(&mut g.tone, group_label("影调", counts.tone));
                     ui.checkbox(&mut g.curves, group_label("曲线", counts.curves));
                     ui.checkbox(&mut g.global, group_label("细节与特效", counts.global));
+                    ui.checkbox(&mut g.local_masks, group_label("局部蒙版", counts.local_masks))
+                        .on_hover_text(crate::i18n::tr(
+                            "同步 AI 主体、背景、天空、渐变与范围蒙版（目标图动态重算；自动跳过手绘笔触与单人蒙版）",
+                        ));
                 });
+                if g.local_masks {
+                    egui::Frame::NONE
+                        .inner_margin(egui::Margin::symmetric(10, 8))
+                        .corner_radius(6)
+                        .fill(p.inset)
+                        .stroke(egui::Stroke::new(1_f32, p.line))
+                        .show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                ui.colored_label(p.secondary, crate::i18n::tr("蒙版同步策略"));
+                                let seg_w = (ui.available_width() - 6.).max(220.);
+                                let (seg_rect, _) = ui.allocate_exact_size(
+                                    egui::vec2(seg_w, 28.),
+                                    egui::Sense::hover(),
+                                );
+                                ui.painter().rect(
+                                    seg_rect,
+                                    5,
+                                    p.raised,
+                                    egui::Stroke::new(1_f32, p.line),
+                                    egui::StrokeKind::Inside,
+                                );
+                                let inner = seg_rect.shrink(2.);
+                                let half = (inner.width() - 3.) * 0.5;
+                                for (idx, (mode, label, tag)) in [
+                                    (MaskSyncMode::Replace, "替换现有蒙版", "replace"),
+                                    (MaskSyncMode::Append, "叠加保留现有蒙版", "append"),
+                                ]
+                                .into_iter()
+                                .enumerate()
+                                {
+                                    let btn_rect = egui::Rect::from_min_size(
+                                        egui::pos2(
+                                            inner.left() + idx as f32 * (half + 3.),
+                                            inner.top(),
+                                        ),
+                                        egui::vec2(half, inner.height()),
+                                    );
+                                    let resp = ui
+                                        .interact(
+                                            btn_rect,
+                                            ui.id().with(("sync-mask-mode", idx)),
+                                            egui::Sense::click(),
+                                        )
+                                        .on_hover_cursor(egui::CursorIcon::PointingHand);
+                                    let active = self.workspace.sync_mask_mode == mode;
+                                    if active {
+                                        ui.painter().rect(
+                                            btn_rect,
+                                            4,
+                                            p.selected,
+                                            egui::Stroke::new(1_f32, p.accent),
+                                            egui::StrokeKind::Inside,
+                                        );
+                                    } else if resp.hovered() {
+                                        ui.painter().rect_filled(btn_rect, 4, p.hover);
+                                    }
+                                    ui.painter().text(
+                                        btn_rect.center(),
+                                        egui::Align2::CENTER_CENTER,
+                                        crate::i18n::tr(label),
+                                        egui::FontId::proportional(11.5),
+                                        if active {
+                                            p.accent
+                                        } else if resp.hovered() {
+                                            p.text
+                                        } else {
+                                            p.secondary
+                                        },
+                                    );
+                                    if resp.clicked() {
+                                        self.workspace.sync_mask_mode = mode;
+                                        crate::trace::ui_trigger("sync_mask_mode", tag, label);
+                                    }
+                                }
+                            });
+                            let skipped_total =
+                                counts.local_masks_skipped + counts.local_masks_person_skipped;
+                            if skipped_total > 0 {
+                                ui.add_space(4.);
+                                let notice = if crate::i18n::is_en() {
+                                    format!(
+                                        "Note: {skipped_total} hand-brushed/click/single-person mask(s) will be skipped; {} semantic/range mask(s) recompute dynamically on targets.",
+                                        counts.local_masks_syncable
+                                    )
+                                } else {
+                                    format!(
+                                        "提示：将自动跳过 {skipped_total} 个手绘/点选/单人蒙版；{} 个 AI 语义与范围蒙版将在目标图动态重算。",
+                                        counts.local_masks_syncable
+                                    )
+                                };
+                                let resp = ui.colored_label(p.secondary, notice);
+                                if !counts.local_masks_skipped_names.is_empty() {
+                                    let skipped_list = counts.local_masks_skipped_names.join("、");
+                                    resp.on_hover_text(if crate::i18n::is_en() {
+                                        format!("Skipped: {skipped_list}")
+                                    } else {
+                                        format!("跳过列表：{skipped_list}")
+                                    });
+                                }
+                            } else if counts.local_masks_syncable > 0 {
+                                ui.add_space(4.);
+                                ui.colored_label(
+                                    p.subtle,
+                                    crate::i18n::tr(
+                                        "AI 主体、背景、天空、渐变与范围蒙版将在目标照片自动动态重算",
+                                    ),
+                                );
+                            }
+                        });
+                }
                 ui.horizontal_wrapped(|ui| {
                     ui.checkbox(
                         &mut g.beauty_skin,

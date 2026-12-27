@@ -151,6 +151,126 @@ pub fn build_dense_warp_field_with_max_edge(
     Ok(build_dense_warp_with_report(analysis, liquify, active_face, max_edge)?.field)
 }
 
+/// Role-aware dense warp builder: scales facial reshape controls per detected person role
+/// (`Female = 1.0x`, `Male = 0.25x`, `Child = 0.0x`, `Elder = 0.15x`) and honors role group
+/// filter tabs when `policy.is_active()`. Delegates directly to `build_dense_warp_with_report`
+/// with zero overhead when inactive.
+pub fn build_dense_warp_with_role_policy(
+    analysis: &PhotoAnalysis,
+    liquify: &LiquifyParams,
+    active_face: Option<usize>,
+    policy: &crate::person_role::RoleBeautyPolicy,
+    max_edge: u32,
+) -> Result<DenseWarpBuild> {
+    if !policy.is_active() || analysis.context.faces.is_empty() {
+        return build_dense_warp_with_report(analysis, liquify, active_face, max_edge);
+    }
+    let roles = crate::person_role::roles_for_analysis(analysis);
+    let active_i32 = active_face.map(|i| i as i32);
+    let face_scales: Vec<(usize, f32)> = (0..analysis.context.faces.len())
+        .filter_map(|fi| {
+            let s = policy.face_scale(
+                fi,
+                active_i32,
+                roles.get(fi).copied(),
+                crate::person_role::RoleBeautyCategory::Reshape,
+            );
+            (s > 1e-4).then_some((fi, s))
+        })
+        .collect();
+
+    // Fast path: every face is unselected/zero-scale (e.g., child-only photo with smart protection).
+    if face_scales.is_empty() {
+        let zero_face = liquify.scale_face_controls(0.0);
+        return build_dense_warp_with_report(analysis, &zero_face, active_face, max_edge);
+    }
+    // Fast path: all detected faces share scale ~1.0 (e.g., female-only photo).
+    if face_scales.len() == analysis.context.faces.len()
+        && face_scales.iter().all(|&(_, s)| (s - 1.0).abs() < 1e-4)
+    {
+        return build_dense_warp_with_report(analysis, liquify, active_face, max_edge);
+    }
+
+    // Compose per-face scaled dense fields independently, then layer body grid if active.
+    let (sw, sh) = (analysis.source_width, analysis.source_height);
+    let max_edge = if liquify.body_active() { MAX_FIELD_EDGE } else { max_edge };
+    let (fw, fh) = face_field_dims(sw, sh, max_edge);
+    let mut combined_xy = vec![0.0f32; fw as usize * fh as usize * 2];
+    let mut any_face_disp = false;
+    for (fi, scale) in &face_scales {
+        let scaled = liquify.scale_face_controls(*scale);
+        let (field, _) = execute::build_face_only_dense_with_bounds(analysis, &scaled, Some(*fi), max_edge);
+        if field.is_identity() {
+            continue;
+        }
+        any_face_disp = true;
+        if field.width == fw && field.height == fh {
+            for (dst, &src) in combined_xy.iter_mut().zip(&field.xy) {
+                *dst += src;
+            }
+        } else {
+            for y in 0..fh {
+                let sy = (y as f32 + 0.5) * sh as f32 / fh as f32 - 0.5;
+                for x in 0..fw {
+                    let sx = (x as f32 + 0.5) * sw as f32 / fw as f32 - 0.5;
+                    let (dx, dy) = field.sample_at_source(sx, sy);
+                    let idx = (y as usize * fw as usize + x as usize) * 2;
+                    combined_xy[idx] += dx;
+                    combined_xy[idx + 1] += dy;
+                }
+            }
+        }
+    }
+    let face_field = if any_face_disp {
+        DenseWarpField {
+            width: fw,
+            height: fh,
+            source_width: sw,
+            source_height: sh,
+            xy: combined_xy,
+        }
+    } else {
+        DenseWarpField::identity(sw, sh)
+    };
+    let analysis_id = warp_analysis_identity(analysis);
+    let body_grid = build_body_grid_cached(analysis, analysis_id, liquify, active_face, max_edge)?;
+    if body_grid.is_identity {
+        return Ok(DenseWarpBuild {
+            field: face_field,
+            body_support: body_grid.report.clone(),
+        });
+    }
+    let (width, height) = (body_grid.width, body_grid.height);
+    let mut xy = vec![0.0f32; width as usize * height as usize * 2];
+    let body_sources = body_grid.sources.as_slice();
+    let face_is_id = face_field.is_identity();
+    for y in 0..height as usize {
+        let py = (y as f32 + 0.5) * sh as f32 / height as f32 - 0.5;
+        for x in 0..width as usize {
+            let px = (x as f32 + 0.5) * sw as f32 / width as f32 - 0.5;
+            let source = body_sources[y * width as usize + x];
+            let (fx, fy) = if face_is_id {
+                (0.0, 0.0)
+            } else {
+                face_field.sample_at_source(source[0], source[1])
+            };
+            let idx = (y * width as usize + x) * 2;
+            xy[idx] = source[0] - px + fx;
+            xy[idx + 1] = source[1] - py + fy;
+        }
+    }
+    Ok(DenseWarpBuild {
+        field: DenseWarpField {
+            width,
+            height,
+            source_width: sw,
+            source_height: sh,
+            xy,
+        },
+        body_support: body_grid.report.clone(),
+    })
+}
+
 /// One shared builder for render, export, retouch and live-grid consumers.
 pub fn build_dense_warp_with_report(
     analysis: &PhotoAnalysis,

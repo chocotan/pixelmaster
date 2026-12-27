@@ -21,9 +21,22 @@ pub(in crate::warp::dense) fn enforce_jacobian_safety(
 pub(in crate::warp::dense) fn enforce_jacobian_safety_in_bbox(
     xy: &mut [f32], w: usize, h: usize, step_x: f32, step_y: f32, active_bbox: [usize; 4],
 ) {
+    enforce_jacobian_safety_in_bbox_with_pin(xy, w, h, step_x, step_y, active_bbox, None);
+}
+
+pub(in crate::warp::dense) fn enforce_jacobian_safety_in_bbox_with_pin(
+    xy: &mut [f32],
+    w: usize,
+    h: usize,
+    step_x: f32,
+    step_y: f32,
+    active_bbox: [usize; 4],
+    pin_mask: Option<&[u8]>,
+) {
     if w < 3 || h < 3 {
         return;
     }
+    let pin = pin_mask.filter(|m| m.len() == w * h);
     let scan = [
         active_bbox[0].saturating_sub(1).max(1),
         active_bbox[1].saturating_sub(1).max(1),
@@ -58,9 +71,9 @@ pub(in crate::warp::dense) fn enforce_jacobian_safety_in_bbox(
         scratch.prepare(w, h, xy.len());
         if !(w >= 16 && h >= 16 && n_threads > 1 && bad.len() > 128) {
             let base_stamp = scratch.allocate_stamp_range(w * h, stamp_base);
-            relax_stamped(xy, grid, &mut bad, scratch, base_stamp);
+            relax_stamped(xy, grid, &mut bad, scratch, base_stamp, pin);
         } else {
-            relax_bitset(xy, grid, n_threads, &mut bad, scratch, trace_on, pass0_ms);
+            relax_bitset(xy, grid, n_threads, &mut bad, scratch, trace_on, pass0_ms, pin);
         }
     });
 }
@@ -135,7 +148,7 @@ fn scan_initial_bad(
 
 fn relax_stamped(
     xy: &mut [f32], grid: CentralGrid, bad: &mut Vec<(usize, usize)>,
-    scratch: &mut JacobianScratch, base_stamp: u32,
+    scratch: &mut JacobianScratch, base_stamp: u32, pin: Option<&[u8]>,
 ) {
     let (w, h) = (grid.w, grid.h);
     let JacobianScratch { snap, mark_stamp, check_stamp, marked, to_check, .. } = scratch;
@@ -186,6 +199,9 @@ fn relax_stamped(
             snap[off..off + row_span].copy_from_slice(&xy[off..off + row_span]);
         }
         for &(x, y) in marked.iter() {
+            if pin.is_some_and(|m| m[y * w + x] != 0) {
+                continue;
+            }
             let idx = (y * w + x) * 2;
             xy[idx..idx + 2].copy_from_slice(&box_smooth_5x5_cell(snap, w, x, y));
             for (cx, cy) in [(x, y), (x - 1, y), (x + 1, y), (x, y - 1), (x, y + 1)] {
@@ -197,9 +213,10 @@ fn relax_stamped(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn relax_bitset(
     xy: &mut [f32], grid: CentralGrid, n_threads: usize, bad: &mut Vec<(usize, usize)>,
-    scratch: &mut JacobianScratch, trace_on: bool, pass0_ms: f64,
+    scratch: &mut JacobianScratch, trace_on: bool, pass0_ms: f64, pin: Option<&[u8]>,
 ) {
     let (w, h, bad0_len) = (grid.w, grid.h, bad.len());
     scratch.row_spans[..h].fill((w, 0));
@@ -216,7 +233,7 @@ fn relax_bitset(
             copy_active_spans(xy, &mut scratch.snap, &scratch.row_spans, w, &bounds);
         });
         timed_ms(trace_on, &mut dt_blr, || {
-            smooth_marked_rows(xy, scratch, w, &bounds, bad.len(), n_threads);
+            smooth_marked_rows(xy, scratch, w, &bounds, bad.len(), n_threads, pin);
         });
         timed_ms(trace_on, &mut dt_chk, || {
             collect_next_bad(xy, scratch, grid, &bounds, bad, n_threads);
@@ -233,12 +250,16 @@ fn relax_bitset(
 
 fn smooth_marked_rows(
     xy: &mut [f32], scratch: &JacobianScratch, w: usize, bounds: &DilationBounds, bad_len: usize,
-    n_threads: usize,
+    n_threads: usize, pin: Option<&[u8]>,
 ) {
     let snap = &scratch.snap[..xy.len()];
     let n_ry = bounds.ry1 - bounds.ry0 + 1;
     let smooth_row = |y: usize, xy_row: &mut [f32]| {
+        let pin_row = pin.map(|m| &m[y * w..(y + 1) * w]);
         scratch.for_each_marked_in_row(y, |x| {
+            if pin_row.is_some_and(|pr| pr[x] != 0) {
+                return;
+            }
             xy_row[x * 2..x * 2 + 2].copy_from_slice(&box_smooth_5x5_cell(snap, w, x, y));
         });
     };

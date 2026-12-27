@@ -34,10 +34,8 @@ struct Ports<'a> {
     raw_poses: OnceLock<Vec<PoseInstance>>,
     people: OnceLock<People>,
     bank: OnceLock<Bank<'a>>,
-    landmarks: OnceLock<Vec<Face>>,
     cranial: OnceLock<Vec<Face>>,
     faces: OnceLock<Vec<Face>>,
-    face_flows: OnceLock<Vec<Option<FaceFlowField>>>,
     smooth_flows: OnceLock<Vec<Option<FaceFlowField>>>,
     materials: OnceLock<Vec<BodyShapingPersonMaterial>>,
     previews: OnceLock<Previews>,
@@ -144,7 +142,6 @@ impl NativePhotoAnalyzer {
                 "people",
                 "bank",
                 "faces",
-                "face_flows",
                 "smooth_flows",
                 "previews",
             ]);
@@ -176,7 +173,7 @@ impl NativePhotoAnalyzer {
         let nodes = vec![
             node!(detected(proxy) => self.cached_node(
                 "detected",
-                "scrfd-grid0-shared-ranking-v4",
+                "scrfd-grid0-shared-ranking-v5-darkboost",
                 &[AnalysisModelKind::Scrfd],
                 &[],
                 proxy_dims,
@@ -248,11 +245,22 @@ impl NativePhotoAnalyzer {
             )),
             node!(people(proxy, primary_subjects, raw_poses) => {
                 let up = [digest_people(&primary_subjects.faces, raw_poses), digest_person_boxes(&primary_subjects.bodies), [u8::from(primary_subjects.group); 32]];
-                let (faces, poses) = self.cached_node("people", "linked-prominence-v8-bystander-filter", &[], &up, proxy_dims, &catalog,
+                let (faces, poses) = self.cached_node("people", "linked-prominence-v9-pose-head-rescue", &[AnalysisModelKind::Scrfd], &up, proxy_dims, &catalog,
                     |p| match p { NodePayload::People(f, p) => Some((f, p)), _ => None },
                     |(f, p)| NodePayload::People(f, p), || {
                         let (mut faces, mut poses) = (primary_subjects.faces.clone(), raw_poses.clone());
                         pose::associate_faces(&mut faces, &mut poses);
+                        if crate::scrfd::has_pose_head_rescue_candidate(&poses, proxy.width(), proxy.height()) {
+                            if let Some(rescued) = with_model!(self, Scrfd, |model| {
+                                model.detect_pose_head_fallback(proxy, &poses, &faces)
+                            })? {
+                                if !rescued.is_empty() {
+                                    faces.extend(rescued);
+                                    crate::subject_ranking::rank_faces(&mut faces);
+                                    pose::associate_faces(&mut faces, &mut poses);
+                                }
+                            }
+                        }
                         subjects::order_faces_with_image(proxy, &mut faces, &mut poses, primary_subjects);
                         pose::filter_bystander_poses(&mut faces, &mut poses, proxy.width(), proxy.height());
                         pose::retain_primary_poses(&mut faces, &mut poses, pose::MAX_PERSONS);
@@ -264,7 +272,7 @@ impl NativePhotoAnalyzer {
                 let up = [digest_people(&people.faces, &people.poses), digest_person_boxes(&primary_subjects.bodies), digest_person_boxes(&primary_subjects.garments)];
                 let (pixels, hat_mask, fine_masks, slots) = self.cached_node(
                     "bank",
-                    "body-parsing-v5-base+segnext22-protected+garment-roi-v6+topdown-rescue-v3+hat-mask-v1+fine-roi-v1+owners50-roi1+clean30-bilinear-v1+neck-ext-v2",
+                    "body-parsing-v5-base+segnext22-protected+garment-roi-v6+topdown-rescue-v3+hat-mask-v1+fine-roi-v1+owners50-roi1+clean30-bilinear-v1+neck-ext-v2+multiperson-geodesic-v2",
                     &[AnalysisModelKind::BodyParser, AnalysisModelKind::FaceParser],
                     &up,
                     proxy_dims,
@@ -283,27 +291,12 @@ impl NativePhotoAnalyzer {
                     slots,
                 })
             }),
-            node!(landmarks(proxy, people) => {
-                let detected = &people.faces;
-                let up = [digest_faces(detected)];
-                self.cached_node(
-                    "landmarks",
-                    "lm106-bbox-rgb+topology-v1",
-                    &[AnalysisModelKind::Landmark],
-                    &up,
-                    proxy_dims,
-                    &catalog,
-                    |p| match p { NodePayload::Faces(v) => Some(v), _ => None },
-                    NodePayload::Faces,
-                    || self.infer_landmarks(proxy, detected),
-                )
-            }),
             node!(cranial(proxy, people) => {
                 let detected = &people.faces;
                 let up = [digest_faces(detected)];
                 self.cached_node(
                     "cranial",
-                    "lm194-ext52-vis142-v2",
+                    "lm194-ext52-vis142-proj106-regions-v3",
                     &[AnalysisModelKind::Landmark142, AnalysisModelKind::LandmarkExt52],
                     &up,
                     proxy_dims,
@@ -313,33 +306,18 @@ impl NativePhotoAnalyzer {
                     || self.infer_cranial_landmarks(proxy, detected),
                 )
             }),
-            node!(faces(people, landmarks, cranial) => {
+            node!(faces(people, cranial) => {
                 // Merge by ranked face index before alignment, keeping the association's person_id.
-                ensure!(people.faces.len() == landmarks.len() && landmarks.len() == cranial.len(),
-                    "analysis face index mismatch");
+                ensure!(people.faces.len() == cranial.len(), "analysis face index mismatch");
                 let mut faces = people.faces.clone();
-                for ((face, lm), head) in faces.iter_mut().zip(landmarks).zip(cranial) {
-                    face.landmarks.clone_from(&lm.landmarks);
-                    face.regions.clone_from(&lm.regions);
+                for (face, head) in faces.iter_mut().zip(cranial) {
+                    face.landmarks.clone_from(&head.landmarks);
+                    face.regions.clone_from(&head.regions);
                     face.landmarks_194.clone_from(&head.landmarks_194);
                     face.visibility_142.clone_from(&head.visibility_142);
                     face.pose_euler.clone_from(&head.pose_euler);
                 }
                 Ok(faces)
-            }),
-            node!(face_flows(proxy, faces) => {
-                let up = [digest_faces(faces)];
-                self.cached_node(
-                    "face_flows",
-                    "face-slim-flow-v1",
-                    &[AnalysisModelKind::FaceFlow],
-                    &up,
-                    proxy_dims,
-                    &catalog,
-                    |p| match p { NodePayload::Flows(v) => Some(v), _ => None },
-                    NodePayload::Flows,
-                    || self.infer_face_flows(proxy, faces),
-                )
             }),
             node!(smooth_flows(proxy, faces, bank) => {
                 let up = [digest_faces(faces), digest_bank(bank.pixels.as_deref(), bank.slots)];
@@ -377,7 +355,6 @@ impl NativePhotoAnalyzer {
         let parallel = scope == AnalysisScope::Base && self.provider.parallel_ready();
         schedule::execute(nodes, ready, &targets, parallel)?;
 
-        let body_slim_flows = Vec::new();
         let mut body_shaping_materials = if scope.includes_body_shaping() {
             ports
                 .materials
@@ -437,30 +414,22 @@ impl NativePhotoAnalyzer {
                 retouch_patches: base.retouch_patches.clone(),
                 slot_faces: base.slot_faces,
                 person_previews: base.person_previews.clone(),
-                face_flows: base.face_flows.clone(),
                 face_smooth_flows: base.face_smooth_flows.clone(),
-                body_slim_flows,
                 body_shaping_materials,
             }, true));
         }
 
         let mut faces = ports.faces.into_inner().context("missing merged faces")?;
+        let face_roles = crate::person_role::classify_faces_optional(&self.models_dir, proxy, &faces);
         for face in &mut faces {
             transform.face_to_source(face);
         }
-        let mut face_flows = ports
-            .face_flows
-            .into_inner()
-            .context("missing face flows")?;
+        crate::person_role::register_analysis_roles(decoded.width, decoded.height, &faces, face_roles);
         let mut face_smooth_flows = ports
             .smooth_flows
             .into_inner()
             .context("missing smooth flows")?;
-        for flow in face_flows
-            .iter_mut()
-            .chain(&mut face_smooth_flows)
-            .flatten()
-        {
+        for flow in face_smooth_flows.iter_mut().flatten() {
             flow.scale_to_source(transform.scale_x, transform.scale_y);
         }
         let mut bank = ports.bank.into_inner().context("missing semantic bank")?;
@@ -488,9 +457,7 @@ impl NativePhotoAnalyzer {
             retouch_patches: Vec::new(),
             slot_faces: std::array::from_fn(|i| bank.slots[i]),
             person_previews: std::array::from_fn(|i| previews[i].take()),
-            face_flows,
             face_smooth_flows,
-            body_slim_flows,
             body_shaping_materials,
         }, false))
     }

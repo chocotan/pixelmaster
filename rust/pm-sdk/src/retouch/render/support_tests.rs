@@ -107,7 +107,7 @@ fn returning_to_zero_geometry_discards_region_and_full_semantic_context() -> Res
                 person_count: 0, face_mask_rgba: None, local_tone_bank: Some(vec![0; 68]), hat_mask: None, fine_masks: Default::default(),
                 retouch_patches: vec![], slot_faces: [-1; 4],
                 person_previews: std::array::from_fn(|_| None),
-                face_flows: vec![], face_smooth_flows: vec![], body_slim_flows: vec![],
+                face_smooth_flows: vec![],
                 body_shaping_materials: vec![],
             });
             session.doc.analysis = Some(Arc::clone(&analysis));
@@ -274,8 +274,17 @@ fn enlarged_display_reuses_exact_model_endpoint_and_projects_only_its_correction
         inner: session.engine.take().unwrap(), full, calls: Arc::clone(&calls), source: Some(source.clone()),
     }));
     session.config.retouch_models_dir = Some(directory.path().to_path_buf());
+    session.doc.analysis = Some(Arc::new(PhotoAnalysis {
+        context: pm_ai::AIContext::default(),
+        source_width: full.0, source_height: full.1, proxy_width: 1, proxy_height: 1,
+        person_count: 0, face_mask_rgba: None, local_tone_bank: Some(vec![0; 68]), hat_mask: None,
+        fine_masks: Default::default(), retouch_patches: vec![], slot_faces: [-1; 4],
+        person_previews: std::array::from_fn(|_| None),
+        face_smooth_flows: vec![],
+        body_shaping_materials: vec![],
+    }));
     let mut recipe = Recipe::default();
-    recipe.params.retouch_textured_smooth = 100.0;
+    recipe.params.retouch_plump = 100.0;
     seed_test_endpoint_base(&mut session, &recipe, full, directory.path())?;
     let strengths = degrees_with_dir(&recipe.params, session.config.retouch_models_dir.as_deref());
     let cache = session.retouch.caches[0].as_mut().unwrap();
@@ -285,11 +294,11 @@ fn enlarged_display_reuses_exact_model_endpoint_and_projects_only_its_correction
         [px[0], px[1], px[2]].map(|v| (v as f32 + delta) / 255.0)
     }).collect();
     let stage = Stage::new(
-        feature_upstream_for_view_mode(&strengths, 0.0, StageId::FaceTexturedSmooth.index(), View::Preview, true),
+        feature_upstream_for_view_mode(&strengths, 0.0, StageId::Plump.index(), View::Preview, true),
         StageData::Full(Pixels::Memory(Arc::new(endpoint))),
     );
     let tag = stage.gpu_tag;
-    cache.stages[StageId::FaceTexturedSmooth.index()] = Some(stage);
+    cache.stages[StageId::Plump.index()] = Some(stage);
     cache.composed_l2 = None;
     let canonical = session.render_retouch_models_for_target(
         &recipe, &recipe.params, View::Preview, false, Some((cw, ch)),
@@ -306,7 +315,7 @@ fn enlarged_display_reuses_exact_model_endpoint_and_projects_only_its_correction
         }
         let cache = session.retouch.caches[0].as_ref().unwrap();
         assert_eq!((cache.base.width, cache.base.height), (cw, ch));
-        assert_eq!(cache.stages[StageId::FaceTexturedSmooth.index()].as_ref().unwrap().gpu_tag, tag);
+        assert_eq!(cache.stages[StageId::Plump.index()].as_ref().unwrap().gpu_tag, tag);
     }
     let after = session.render_retouch_models_for_target(
         &recipe, &recipe.params, View::Preview, false, Some((cw, ch)),

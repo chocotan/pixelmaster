@@ -340,11 +340,26 @@ impl CorePipeline {
         );
         self.portrait.validate(portrait_params, portrait.as_ref())?;
         crate::uniforms::local::validate_records(records)?;
-        let local_color = if let (Some(store), Some(sidecars)) = (store.as_deref_mut(), local_color_sidecars) {
+        let mut local_color = if let (Some(store), Some(sidecars)) = (store.as_deref_mut(), local_color_sidecars) {
             let _span = pm_render_contract::span_timing::SpanTimer::start("wgpu.localColor", "backend.wgpu");
             if direct { local::validate_display_color(store, records, sidecars)?; }
             store.local_color(ctx, pool, source.identity, records, sidecars)?
         } else { None };
+        // Bind resident AI semantic masks for Color Match skin-tone protection when no local color records exist.
+        if local_color.is_none()
+            && !direct
+            && params.color.vignette_extra[3] > 1e-4
+            && params.color.calibration_sat[3] > 1e-4
+        {
+            if let Some(store) = store.as_deref_mut() {
+                local_color = store.ai_skin_mask_bindings(ctx, pool, source.identity)?;
+            }
+        }
+        let local_pro_grading = if let Some(store) = store.as_deref_mut() {
+            store.local_pro_grading_bindings(ctx, pool, source.identity, direct)?
+        } else {
+            None
+        };
         let warp = if let Some(store) = store.as_deref_mut() {
             let _span = pm_render_contract::span_timing::SpanTimer::start("wgpu.warpSidecar", "backend.wgpu");
             store.ensure_warp(ctx, pool, source.identity, [source.width, source.height])?;
@@ -399,7 +414,8 @@ impl CorePipeline {
         color.canvas = [roi.canvas_width as f32, roi.canvas_height as f32, roi.origin_x as f32, roi.origin_y as f32];
         color.guide_options[1] = 1.;
         color.validate()?;
-        let need_coordinates = color.controls[3] != 0. || local_color.is_some();
+        let need_coordinates =
+            color.controls[3] != 0. || local_color.is_some() || local_pro_grading.is_some();
         let read_size = [requested_roi.width, requested_roi.height];
         let prepared: Result<_> = pm_render_contract::span_timing::measure(
             "wgpu.sourceUpload", "backend.wgpu", || {
@@ -543,6 +559,93 @@ impl CorePipeline {
                     native: native.map(|(_, hdr)| hdr),
                 },
             )?;
+            let (toned, tone_key) = if let Some(pro) = local_pro_grading.as_ref() {
+                let fmt = toned.format();
+                let pro_key = crate::graph::node::NodeKey {
+                    node: NodeId::ToneExposureLocal,
+                    upstream: tone_key.fingerprint(),
+                    parameters: crate::graph::node::fingerprint(&(
+                        pro.version,
+                        native.is_some(),
+                        fmt,
+                    )),
+                    sidecars: frame.key.fingerprint(),
+                    roi,
+                };
+                if let Some(cached) = graph.cache.get(pro_key) {
+                    stats.hits += 1;
+                    (cached, pro_key)
+                } else {
+                    let pass = if fmt == wgpu::TextureFormat::Rgba32Float {
+                        self.pro_grading_f32.get_or_insert_with(|| {
+                            crate::passes::local_pro_grading::LocalProGradingPass::new_for_format(
+                                &ctx.device,
+                                wgpu::TextureFormat::Rgba32Float,
+                            )
+                        })
+                    } else {
+                        self.pro_grading.get_or_insert_with(|| {
+                            crate::passes::local_pro_grading::LocalProGradingPass::new_for_format(
+                                &ctx.device,
+                                wgpu::TextureFormat::Rgba16Float,
+                            )
+                        })
+                    };
+                    const PROTECTED_PRO: &[NodeId] = &[
+                        NodeId::SourcePyramid,
+                        NodeId::GeomWarp,
+                        NodeId::DenoiseDehaze,
+                        NodeId::PortraitReferences,
+                        NodeId::ToneFields,
+                        NodeId::PortraitBeauty,
+                        NodeId::SkinToneLut,
+                        NodeId::ToneExposureLocal,
+                        NodeId::BeautyMakeup,
+                    ];
+                    let pro_out = batch.acquire(ctx, pool, graph, size, fmt, PROTECTED_PRO)?;
+                    let buf_bytes =
+                        std::mem::size_of::<crate::passes::local_pro_grading::ProGradingUniform>()
+                            as u64
+                            + (pro.records.len().max(1)
+                                * std::mem::size_of::<
+                                    crate::passes::local_pro_grading::ProGradingRecordGpu,
+                                >()) as u64
+                            + (pro.lut_data.len().max(1) * std::mem::size_of::<[f32; 4]>()) as u64;
+                    batch.reserve_buffers(pool, buf_bytes)?;
+                    pm_render_contract::span_timing::measure(
+                        "wgpu.localProGrading",
+                        "backend.wgpu",
+                        || {
+                            pass.encode(
+                                &ctx.device,
+                                encoder.as_mut().unwrap(),
+                                &toned,
+                                &pro_out,
+                                Some(&frame.fields),
+                                &crate::passes::local_pro_grading::LocalProGradingInputs {
+                                    records: &pro.records,
+                                    lut_data: &pro.lut_data,
+                                    ai_masks: &pro.ai_masks,
+                                    custom_masks: &pro.custom_masks,
+                                    ai_metadata: pro.ai_metadata,
+                                    custom_metadata: pro.custom_metadata,
+                                    linear_io: native.is_none(),
+                                },
+                            )
+                        },
+                    )?;
+                    pending.push(super::Pending {
+                        key: pro_key,
+                        main: pro_out.clone(),
+                        auxiliary: vec![],
+                    });
+                    stats.dispatches += 1;
+                    stats.dirty.insert(NodeId::ToneExposureLocal);
+                    (pro_out, pro_key)
+                }
+            } else {
+                (toned, tone_key)
+            };
             self.finish_color_and_readback(
                 ctx, pool, graph, staging, &mut batch, &mut encoder, &mut pending, &mut stats,
                 ColorFinishInputs {

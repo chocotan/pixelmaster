@@ -27,13 +27,17 @@ use crate::model_source::{ensure_digest_current, ModelLoader, VerifiedFileDigest
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 
+#[cfg(feature = "local-retouch")]
+pub(crate) mod candidate;
 mod features;
+pub mod glasses;
 mod hyq;
 mod inference;
 mod preset;
 mod qyd;
 #[cfg(feature = "local-retouch")]
 pub mod sxb;
+pub mod teeth;
 mod tensor;
 #[cfg(test)]
 mod feature_tests;
@@ -286,6 +290,9 @@ enum SessionContract {
     HyqEye,
     QydDualHead,
     WocanSeg,
+    Teeth,
+    Glasses,
+    GlassesGate,
 }
 
 impl SessionContract {
@@ -294,13 +301,37 @@ impl SessionContract {
             Self::HyqEye => return hyq::validate_session(session),
             Self::QydDualHead => return qyd::validate_session(session, false),
             Self::WocanSeg => return qyd::validate_session(session, true),
+            Self::Teeth => return teeth::validate_session(session),
+            Self::Glasses => return glasses::validate_session(session),
+            Self::GlassesGate => return glasses::validate_gate(session),
             _ => {}
         }
+        let in_count = session.inputs().len();
+        let out_count = session.outputs().len();
+        let valid_single_in = in_count == 1
+            && (out_count == 1
+                || (matches!(self, Self::Endpoint)
+                    && ((out_count == 2
+                        && session.outputs().iter().any(|o| o.name() == "alpha")
+                        && session.outputs().iter().any(|o| o.name() == "pred_rgb"))
+                        || (out_count == 3
+                            && session.outputs().iter().any(|o| o.name() == "alpha_raw")
+                            && session.outputs().iter().any(|o| o.name() == "B")
+                            && session.outputs().iter().any(|o| o.name() == "A")))));
+        let valid_ref_affine = matches!(self, Self::Endpoint)
+            && in_count == 4
+            && out_count == 2
+            && session.inputs().iter().any(|i| i.name() == "body_rgb")
+            && session.inputs().iter().any(|i| i.name() == "body_mask")
+            && session.inputs().iter().any(|i| i.name() == "ref_rgb")
+            && session.inputs().iter().any(|i| i.name() == "ref_mask")
+            && session.outputs().iter().any(|o| o.name() == "affine9")
+            && session.outputs().iter().any(|o| o.name() == "alpha_raw");
         ensure!(
-            session.inputs().len() == 1 && session.outputs().len() == 1,
-            "retouch session contract mismatch: expected 1 input and 1 output, got {} inputs and {} outputs",
-            session.inputs().len(),
-            session.outputs().len()
+            valid_single_in || valid_ref_affine,
+            "retouch session contract mismatch: unsupported signature ({} inputs, {} outputs)",
+            in_count,
+            out_count
         );
         if let Self::TexturedAligned142 = self {
             let input = &session.inputs()[0];
@@ -570,11 +601,10 @@ fn retouch_session_builder_with_ep(
     cuda_dev: Option<i32>,
 ) -> Result<ort::session::builder::SessionBuilder> {
     let is_gpu = ep.is_some();
+    anyhow::ensure!(cuda_dev.is_none_or(|id| is_gpu && id >= 0), "invalid CUDA device binding");
     let provider = ep.unwrap_or_else(|| ort::ep::CPU::default().build().error_on_failure());
-    let builder = crate::session::apply_shared_session_options_for_device(
-        Session::builder().map_err(|e| anyhow::anyhow!("ORT builder: {e:?}"))?,
-        cuda_dev,
-    )?
+    // The LRU owns this arena: eviction drops its scratch along with the model weights.
+    let builder = Session::builder().map_err(|e| anyhow::anyhow!("ORT builder: {e:?}"))?
         .with_no_environment_execution_providers()
         .map_err(|e| anyhow::anyhow!("disable global GPU providers: {e:?}"))?
         .with_execution_providers([provider])
@@ -593,6 +623,8 @@ struct WarmedShapes {
     cuda_device_id: Option<i32>,
     post_load_arena: Option<CudaArenaStats>,
     last_inferred_shape: Option<(usize, usize, usize)>,
+    // Owned by the same pool slot; eviction or a device retry drops both sessions.
+    glasses_gate: Option<Box<RetouchEndpointModel>>,
 }
 
 impl WarmedShapes {
@@ -707,6 +739,7 @@ impl RetouchEndpointModel {
     /// True stage input shape aligned to `StageSpec::RoiPatch.edge` or single-tile contract
     /// (never speculatively runs a 2048px dummy tensor at startup).
     pub fn canonical_prewarm_shape(&self) -> (usize, usize) {
+        if self.native_glasses_input().is_some() { return (384, 768); }
         Self::canonical_shape(self.preset)
     }
 
@@ -714,7 +747,16 @@ impl RetouchEndpointModel {
         preset.canonical_shape()
     }
 
+    fn native_rgb_input(&self) -> Option<&'static str> {
+        self.native_teeth_input().or_else(|| self.native_glasses_input())
+    }
+
+    fn runtime_input_channels(&self) -> usize {
+        if self.native_rgb_input().is_some() { 3 } else { self.preset.input_channels() }
+    }
+
     fn runtime_input_name(&self) -> &'static str {
+        if let Some(name) = self.native_rgb_input() { return name; }
         if self.preset == RetouchPreset::FaceTexturedSmooth { "3597708705" }
         else if self.preset == RetouchPreset::EyeBag { "t39" }
         else if self.preset == RetouchPreset::EyeAegyosalSeg { "t126" }
@@ -726,7 +768,7 @@ impl RetouchEndpointModel {
         let Some(ep) = self.execution_provider else {
             return false;
         };
-        let channels = self.preset.input_channels();
+        let channels = self.runtime_input_channels();
         let input_name = self.runtime_input_name();
         self.session.is_some()
             && self.warmed_shapes.keys.contains(&WarmedShapeKey {
@@ -776,7 +818,17 @@ impl RetouchEndpointModel {
         ensure!(self.preset != RetouchPreset::FaceTexturedSmooth || (height, width) == self.canonical_prewarm_shape(),
             "FaceTexturedSmooth prewarm shape must be 384x320");
         self.session()?;
-        let channels = self.preset.input_channels();
+        // Do not run the eye-band graph until an eligible face reaches repair.
+        if self.native_glasses_input().is_some() { return Ok(()); }
+        let fixed_hw = self
+            .session
+            .as_ref()
+            .and_then(|s| inference::session_fixed_input_hw(s));
+        let (run_h, run_w) = fixed_hw.unwrap_or((height, width));
+        if self.native_teeth_input().is_some() {
+            teeth::check_size(run_w, run_h)?;
+        }
+        let channels = self.runtime_input_channels();
         let input_name = self.runtime_input_name();
         let Some(ep) = self.execution_provider else {
             return Ok(());
@@ -788,7 +840,15 @@ impl RetouchEndpointModel {
             width,
             input_name,
         };
-        if self.warmed_shapes.keys.contains(&key) {
+        let run_key = WarmedShapeKey {
+            provider: ep.label(),
+            channels,
+            height: run_h,
+            width: run_w,
+            input_name,
+        };
+        if self.warmed_shapes.keys.contains(&key) || self.warmed_shapes.keys.contains(&run_key) {
+            self.warmed_shapes.insert(key);
             return Ok(());
         }
         if matches!(
@@ -797,17 +857,46 @@ impl RetouchEndpointModel {
                 | RetouchExecutionProvider::CoreMl
                 | RetouchExecutionProvider::DirectMl
         ) {
-            let mut dummy = if self.preset == RetouchPreset::FaceTexturedSmooth {
-                Array4::<f32>::from_elem((1, channels, height, width), -1.0)
+            let is_ref_affine4 = self
+                .session
+                .as_ref()
+                .is_some_and(|s| s.inputs().len() == 4);
+            let run_res = if is_ref_affine4 {
+                let b_rgb = ort::value::Value::from_array(Array4::<f32>::zeros((1, 3, run_h, run_w)))
+                    .map_err(|e| anyhow::anyhow!("prewarm body_rgb tensor: {e:?}"))?;
+                let b_msk = ort::value::Value::from_array(Array4::<f32>::zeros((1, 1, run_h, run_w)))
+                    .map_err(|e| anyhow::anyhow!("prewarm body_mask tensor: {e:?}"))?;
+                let r_rgb = ort::value::Value::from_array(Array4::<f32>::zeros((1, 3, run_h, run_w)))
+                    .map_err(|e| anyhow::anyhow!("prewarm ref_rgb tensor: {e:?}"))?;
+                let r_msk = ort::value::Value::from_array(Array4::<f32>::zeros((1, 1, run_h, run_w)))
+                    .map_err(|e| anyhow::anyhow!("prewarm ref_mask tensor: {e:?}"))?;
+                let session = self.session()?;
+                let shrink_dev = crate::session::session_cuda_shrink_device(session);
+                let run = crate::inference_cancellation::InferenceRun::new_with_cuda(shrink_dev)
+                    .map_err(|e| anyhow::anyhow!("prewarm run options: {e:?}"))?;
+                session
+                    .run_with_options(
+                        ort::inputs![
+                            "body_rgb" => b_rgb.view(),
+                            "body_mask" => b_msk.view(),
+                            "ref_rgb" => r_rgb.view(),
+                            "ref_mask" => r_msk.view(),
+                        ],
+                        &run.options,
+                    )
+                    .map(|_| ())
+                    .map_err(|e| format!("{e:?}"))
             } else {
-                Array4::<f32>::zeros((1, channels, height, width))
-            };
-            if self.preset == RetouchPreset::FaceTexturedSmooth {
-                dummy.slice_mut(ndarray::s![0, 3, .., ..]).fill(0.0);
-            }
-            let value = ort::value::Value::from_array(dummy)
-                .map_err(|e| anyhow::anyhow!("prewarm tensor: {e:?}"))?;
-            let run_res = {
+                let mut dummy = if self.preset == RetouchPreset::FaceTexturedSmooth {
+                    Array4::<f32>::from_elem((1, channels, run_h, run_w), -1.0)
+                } else {
+                    Array4::<f32>::zeros((1, channels, run_h, run_w))
+                };
+                if self.preset == RetouchPreset::FaceTexturedSmooth {
+                    dummy.slice_mut(ndarray::s![0, 3, .., ..]).fill(0.0);
+                }
+                let value = ort::value::Value::from_array(dummy)
+                    .map_err(|e| anyhow::anyhow!("prewarm tensor: {e:?}"))?;
                 let session = self.session()?;
                 let shrink_dev = crate::session::session_cuda_shrink_device(session);
                 let run = crate::inference_cancellation::InferenceRun::new_with_cuda(shrink_dev)
@@ -824,14 +913,15 @@ impl RetouchEndpointModel {
                 anyhow::bail!(
                     "retouch prewarm dummy inference failed for {} ({}x{} {}ch {}): {err}",
                     preset_key,
-                    width,
-                    height,
+                    run_w,
+                    run_h,
                     channels,
                     ep.label()
                 );
             }
         }
         self.warmed_shapes.insert(key);
+        self.warmed_shapes.insert(run_key);
         Ok(())
     }
     pub fn identity(&self) -> RetouchIdentity { self.preset.identity() }
@@ -890,8 +980,8 @@ impl RetouchEndpointModel {
         RetouchModelTelemetry {
             preset: self.preset,
             model_path: self.paths.model.clone(),
-            input_channels: self.preset.input_channels(),
-            output_channels: self.preset.output_channels(),
+            input_channels: self.runtime_input_channels(),
+            output_channels: if self.native_rgb_input().is_some() { 4 } else { self.preset.output_channels() },
             canonical_prewarm_shape: (h, w),
             model_weight_bytes: self.model_weight_bytes(),
             estimated_workspace_bytes: self.estimated_workspace_bytes(h, w),
@@ -1111,6 +1201,14 @@ impl RetouchEndpointModel {
             .verified_model
             .as_ref()
             .context("retouch model has no verified digest")?;
+        // Explicit candidates must run the exact pinned bytes, not a path or derived graph.
+        #[cfg(feature = "local-retouch")]
+        let key = if matches!(contract, SessionContract::GlassesGate) { "glasses_gate" } else { self.preset.key() };
+        #[cfg(feature = "local-retouch")]
+        if let Some(bytes) = candidate::bytes(key, verified_ref)? {
+            let mut builder = builder;
+            return builder.commit_from_memory(&bytes).with_context(|| format!("load pinned {key} candidate"));
+        }
         let source = ModelLoader::from_verified_file_with_external(
             &self.paths.model,
             &verified_ref.graph,
@@ -1321,6 +1419,8 @@ impl RetouchEndpointModel {
         let contract = match self.preset {
             RetouchPreset::EyeBag => SessionContract::QydDualHead,
             RetouchPreset::EyeAegyosalSeg => SessionContract::WocanSeg,
+            RetouchPreset::GlassesGlare if !matches!(contract, SessionContract::GlassesGate) => SessionContract::Glasses,
+            preset if preset.supports_teeth_strip() => SessionContract::Teeth,
             _ => contract,
         };
         if self.session.is_none() {
@@ -1349,22 +1449,11 @@ impl RetouchEndpointModel {
                     let mut last_err: Option<String> = (!had_accelerated_provider)
                         .then(|| "CUDA disabled or unavailable on the selected render adapter".into());
                     for (kind, cuda_dev, ep) in providers {
-                        let shared_cuda = if kind == crate::session::AcceleratedProvider::Cuda {
-                            cuda_dev.or_else(crate::session::active_cuda_device_id)
-                        } else {
-                            None
-                        };
-                        let attempt = retouch_session_builder_with_ep(Some(ep), shared_cuda)
+                        let attempt = retouch_session_builder_with_ep(Some(ep), cuda_dev)
                             .and_then(|builder| self.load_optimized(contract, builder, kind.label(), cuda_dev));
                         match attempt {
                             Ok(session) => {
-                                let shrink_dev = if kind == crate::session::AcceleratedProvider::Cuda {
-                                    cuda_dev.or_else(crate::session::active_cuda_device_id)
-                                } else {
-                                    None
-                                };
-                                crate::session::record_session_cuda_shrink_device(&session, shrink_dev);
-                                self.warmed_shapes.cuda_device_id = shrink_dev;
+                                self.warmed_shapes.cuda_device_id = cuda_dev;
                                 self.session = Some(session);
                                 self.warmed_shapes.post_load_arena = self.cuda_arena_stats();
                                 self.execution_provider = Some(match kind {
@@ -1425,7 +1514,8 @@ impl RetouchEndpointModel {
             }
             // Validate model ABI after every uncached load and optimized-cache rebuild.
             if matches!(contract, SessionContract::HyqEye | SessionContract::TexturedAligned142
-                | SessionContract::QydDualHead | SessionContract::WocanSeg) {
+                | SessionContract::QydDualHead | SessionContract::WocanSeg | SessionContract::Teeth
+                | SessionContract::Glasses | SessionContract::GlassesGate) {
                 if let Err(error) = contract.validate(self.session.as_ref().expect("loaded above")) {
                     self.unload_session();
                     return Err(error);

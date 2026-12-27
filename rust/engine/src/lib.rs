@@ -11,14 +11,17 @@ pub mod crop_capi;
 // Fixed 64-bit native ABI; Qt headers assert these layouts independently.
 pub const PM_FRAME_SIZE: usize = 32;
 pub const PM_BYTES_SIZE: usize = 16;
-pub const PM_ADJUSTMENTS_SIZE: usize = 16572;
+pub const PM_ADJUSTMENTS_SIZE: usize = 21124;
 pub const PM_ADJUSTMENTS_LT_ADJUSTMENT_BANK_OFFSET: usize = 220;
-pub const PM_ADJUSTMENTS_LT_HSL_BANK_OFFSET: usize = 5500;
-pub const PM_ADJUSTMENTS_LT_CURVE_ACTIVE_OFFSET: usize = 16060;
+pub const PM_ADJUSTMENTS_LT_HSL_BANK_OFFSET: usize = 7724;
+pub const PM_ADJUSTMENTS_LT_CURVE_ACTIVE_OFFSET: usize = 20588;
 pub const PM_ADJUSTMENTS_NEUTRAL_GRAY_STEREOSCOPIC_OFFSET: usize = 16256;
 
 pub mod backend;
+pub mod color_match;
 pub mod crop;
+pub mod cube_lut;
+pub mod local_pro_grading;
 mod curves;
 pub mod dcp;
 pub mod project;
@@ -33,6 +36,8 @@ pub mod point_color;
 pub mod auto_geometry;
 pub mod optical;
 pub mod raw;
+pub mod sony_look;
+pub mod sony_sr2;
 pub mod wb_presets;
 pub mod visual_regression;
 
@@ -51,7 +56,10 @@ mod color_math;
 pub(crate) use color_math::calibration_matrix;
 mod encode;
 mod exif_export;
-pub use encode::{build_exif_tiff_from_info, encode_jpeg, read_source_exif_tiff_bytes};
+pub use encode::{
+    build_exif_tiff_from_info, encode_jpeg, read_source_exif_tiff_bytes,
+    read_source_exif_tiff_bytes_with_options, ExifExportOptions,
+};
 #[cfg(feature = "turbo")]
 pub use encode::encode_jpeg_turbo;
 

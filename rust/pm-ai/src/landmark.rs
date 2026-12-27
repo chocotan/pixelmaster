@@ -1,18 +1,17 @@
-//! 106-point facial landmarks (insightface landmark_106 / 2d106det).
-//! Pipeline: 1.5x SCRFD bbox crop -> 192x192 raw RGB -> ONNX ->
-//! 106x2 in [-1,1] -> source pixels. The shipped graph normalizes RGB internally.
+//! Two-stage 194-point facial & cranial landmark detector (`pm_landmark_142` + `pm_landmark_ext52`).
+//! Stage 1: 1.48x SCRFD bbox crop -> 192x192 ImageNet-normalized RGB -> 142 landmarks + visibility + 3D Euler pose.
+//! Stage 2: Umeyama 33-point jawline alignment -> 128x128 ImageNet-normalized RGB -> 52 forehead/temple/crown points.
 
 use anyhow::{Context, Result};
 use ndarray::Array4;
 use ort::session::Session;
 
-use crate::anatomy::{lm106, lm194};
+use crate::anatomy::lm194;
 
 const SIZE: u32 = 192;
 const EXT52_SIZE: u32 = 128;
 const STAGE1_BBOX_SCALE: f32 = 1.48;
 const STAGE1_MIN_BASE_SIDE: f32 = 8.0;
-const LM106_BBOX_SCALE: f32 = 1.5;
 const POSE_EULER_CLAMP_DEG: f32 = 90.0;
 const IMAGENET_MEAN: [f32; 3] = [0.485, 0.456, 0.406];
 const IMAGENET_STD: [f32; 3] = [0.229, 0.224, 0.225];
@@ -54,13 +53,8 @@ const EXT_TARGET_33: [[f64; 2]; lm194::JAW_CONTOUR_COUNT] = [
     [93.976898, 65.647331],
 ];
 
-// InsightFace2D106 topology, re-exported from `crate::anatomy::lm106`.
-pub(crate) const LEFT_EYE: std::ops::Range<usize> = lm106::LEFT_EYE;
-pub(crate) const MOUTH: std::ops::Range<usize> = lm106::MOUTH;
-pub(crate) const RIGHT_EYE: std::ops::Range<usize> = lm106::RIGHT_EYE;
-
 /// Similarity transform params: dst = w * src + t, w = a + bi (complex).
-pub(crate) struct Sim {
+struct Sim {
     a: f32,
     b: f32,
     tx: f32,
@@ -68,62 +62,13 @@ pub(crate) struct Sim {
 }
 
 impl Sim {
-    pub(crate) fn inv(&self, p: [f32; 2]) -> [f32; 2] {
+    fn inv(&self, p: [f32; 2]) -> [f32; 2] {
         // w^-1 = conj(w)/|w|^2 ; t' = -w^-1 t
         let d = (self.a * self.a + self.b * self.b).max(1e-12);
         let ia = self.a / d;
         let ib = -self.b / d;
         let q = [p[0] - self.tx, p[1] - self.ty];
         [ia * q[0] - ib * q[1], ib * q[0] + ia * q[1]]
-    }
-}
-
-pub struct Landmark106 {
-    session: Session,
-}
-
-impl Landmark106 {
-    pub(crate) fn from_session(session: Session) -> Self { Self { session } }
-
-    pub(crate) fn session(&self) -> &Session { &self.session }
-
-    pub fn new(model_path: &str) -> Result<Self> {
-        let session = crate::session::pm_session(model_path)?;
-        Ok(Self { session })
-    }
-
-    pub fn new_cpu(model_path: &str) -> Result<Self> {
-        let session = crate::session::pm_session_cpu(model_path)?;
-        Ok(Self { session })
-    }
-
-    /// Infer 106 landmarks in `img` pixel coordinates from its SCRFD bbox.
-    pub fn infer(&mut self, img: &image::RgbImage, bbox: &[f32; 4]) -> Result<Vec<[f32; 2]>> {
-        let (input, m) = prepare_input(img, bbox)?;
-        let value = ort::value::Value::from_array(input).map_err(|e| anyhow::anyhow!("{e:?}"))?;
-        crate::session::SessionRunExt::run_shrunk(
-            &mut self.session,
-            ort::inputs![value],
-            |e| anyhow::anyhow!("landmark run: {e:?}"),
-            |outputs| {
-                let (_, value) = outputs.iter().next().context("no output")?;
-                let (_, data) = value
-                    .try_extract_tensor::<f32>()
-                    .map_err(|e| anyhow::anyhow!("{e:?}"))?;
-                anyhow::ensure!(
-                    data.len() == lm106::FLAT_FLOATS && data.iter().all(|value| value.is_finite()),
-                    "unexpected landmark output {}",
-                    data.len()
-                );
-                let mut out = Vec::with_capacity(lm106::COUNT);
-                for i in 0..lm106::COUNT {
-                    let lx = (data[i * 2] + 1.0) * (SIZE as f32 / 2.0);
-                    let ly = (data[i * 2 + 1] + 1.0) * (SIZE as f32 / 2.0);
-                    out.push(m.inv([lx, ly]));
-                }
-                Ok(out)
-            },
-        )
     }
 }
 
@@ -392,40 +337,9 @@ fn prepare_stage1_input(img: &image::RgbImage, bbox: &[f32; 4]) -> Result<(Array
     Ok((input, m))
 }
 
-mod executor;
-
-fn prepare_input(img: &image::RgbImage, bbox: &[f32; 4]) -> Result<(Array4<f32>, Sim)> {
-    anyhow::ensure!(img.width() > 0 && img.height() > 0 && bbox.iter().all(|v| v.is_finite())
-        && bbox[2] > bbox[0] && bbox[3] > bbox[1], "invalid landmark image or face box");
-    let scale = SIZE as f32 / ((bbox[2] - bbox[0]).max(bbox[3] - bbox[1]) * LM106_BBOX_SCALE);
-    let m = Sim { a: scale, b: 0.0,
-        tx: SIZE as f32 * 0.5 - (bbox[0] + bbox[2]) * 0.5 * scale,
-        ty: SIZE as f32 * 0.5 - (bbox[1] + bbox[3]) * 0.5 * scale };
-    // landmark_2d106.onnx starts with Sub(127.5), Mul(1/128).
-    let input = sample_bilinear_rgb(img, SIZE, |x, y| m.inv([x, y]), false);
-    Ok((input, m))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn bbox_crop_keeps_raw_rgb_and_maps_model_center_to_face_center() {
-        let image = image::RgbImage::from_fn(256, 256, |x, y| image::Rgb([x as u8, y as u8, 200]));
-        let (input, transform) = prepare_input(&image, &[64.0, 48.0, 192.0, 176.0]).unwrap();
-        assert_eq!(transform.inv([96.0, 96.0]), [128.0, 112.0]);
-        assert_eq!(transform.inv([0.0, 0.0]), [32.0, 16.0]);
-        assert_eq!(input[[0, 0, 96, 96]], 128.0);
-        assert_eq!(input[[0, 1, 96, 96]], 112.0);
-        assert_eq!(input[[0, 2, 96, 96]], 200.0);
-        assert_eq!(transform.inv([32.0, 32.0]), [64.0, 48.0]);
-        let (edge, _) = prepare_input(&image, &[0.0, 0.0, 128.0, 128.0]).unwrap();
-        assert_eq!(edge[[0, 2, 0, 0]], 0.0, "crop outside image uses black border");
-        assert_eq!(edge[[0, 2, 32, 32]], 200.0);
-        assert!(prepare_input(&image, &[0.0, 0.0, 0.0, 128.0]).is_err());
-        assert!(prepare_input(&image, &[f32::NAN, 0.0, 128.0, 128.0]).is_err());
-    }
 
     #[test]
     fn stage1_and_umeyama_33_match_194_landmark_contract() {

@@ -60,11 +60,8 @@ fn bundled_ort_library(models: &Path) -> Option<PathBuf> {
 }
 
 pub(crate) fn cache_dir() -> Option<PathBuf> {
-    path("PM_AI_CACHE_DIR").or_else(|| {
-        path("XDG_CACHE_HOME")
-            .or_else(|| path("HOME").map(|p| p.join(".cache")))
-            .map(|p| p.join("pixelmaster-native/ai"))
-    })
+    path("PM_AI_CACHE_DIR")
+        .or_else(|| SdkConfig::system_cache_root().map(|p| p.join("pixelmaster-native/ai")))
 }
 
 pub fn config(slot: PipelineCacheSlotKind) -> SdkConfig {
@@ -312,6 +309,9 @@ fn verify_contained_retouch_file(dir: &Path, key: &str) -> Result<()> {
 
 fn verify(snapshot: &ModelCatalogSnapshot, dir: &Path, key: &str) -> Result<()> {
     let rel = format!("retouch/{key}.onnx");
+    if matches!(key, "clothes_wrinkle_guide" | "clothes_wrinkle_repair") {
+        return snapshot.clothes_pair_paths(dir).map(|_| ());
+    }
     if matches!(key, "eye_bag" | "eye_aegyosal_seg") {
         return snapshot.verify_qyd_pair(dir);
     }
@@ -326,6 +326,16 @@ fn verify(snapshot: &ModelCatalogSnapshot, dir: &Path, key: &str) -> Result<()> 
     }
     if matches!(key, "jawline_front" | "jawline_side" | "jawline_side_hd") {
         return snapshot.verify_jawline_head(dir, key);
+    }
+    if key == "eyelid_enhance" {
+        for rel in [
+            "retouch/eyelid_remover.onnx",
+            "retouch/eyelid_generator.onnx",
+            "retouch/eyelid_gen.template.bin",
+        ] {
+            verify_contained_rel_file(dir, rel)?;
+        }
+        return Ok(());
     }
     if key == "double_chin" {
         for rel in [
@@ -348,7 +358,6 @@ fn verify(snapshot: &ModelCatalogSnapshot, dir: &Path, key: &str) -> Result<()> 
     }
     if key == "face_neutral_gray" {
         for rel in [
-            "retouch/face_neutral_gray.onnx",
             "retouch/face_neutral_gray_flat.onnx",
             "retouch/face_neutral_gray_stereo.onnx",
             "retouch/face_neutral_gray.template.bin",

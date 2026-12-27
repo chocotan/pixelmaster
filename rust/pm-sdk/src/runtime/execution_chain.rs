@@ -88,7 +88,7 @@ impl ExecutionTarget {
 
 /// Build the strict ordered execution-target chain for one ONNX model operation:
 /// - Explicit CPU mode (`cpu_only` or `PM_AI_CPU=1`): `[Cpu(explicit=true)]`.
-/// - GPU mode: `[PrimaryGpu, SecondaryCudaGpu1, ..., (DirectML on Windows), Cpu(explicit=false)]`.
+/// - GPU mode: selected GPU, opted-in alternatives, then CPU.
 pub(crate) fn ordered_execution_targets(
     primary_gpu: Arc<GlobalGpuBudgetCoordinator>,
     lock_dir: Option<PathBuf>,
@@ -186,9 +186,10 @@ pub(crate) fn ordered_execution_targets(
                     device_uuid: sec_uuid,
                 });
             }
-        } else if let Some(first_cuda) = cuda_devices.first() {
-            // Single-device, Windows (without Linux CUDA UUID probe), unbound headless,
-            // or isolated synthetic-device tests: attempt primary coordinator first, then degrade.
+        } else if let Some(first_cuda) = cuda_devices.first().filter(|c| {
+            !cfg!(target_os = "windows") && (primary_physical_uuid.is_none() || c.uuid.is_none())
+        }) {
+            // Legacy unbound headless and synthetic targets. Windows requires a physical match.
             targets.push(ExecutionTarget::Gpu {
                 ep: "cuda",
                 cuda_device_id: Some(first_cuda.ordinal),

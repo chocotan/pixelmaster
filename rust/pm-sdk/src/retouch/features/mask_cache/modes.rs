@@ -412,7 +412,7 @@ pub(super) fn apply_prot_dilation(
     occlusion: &[f32],
 ) -> Vec<f32> {
     let strict = roi.mode == MaskMode::StrictMole;
-    let eye_safe = matches!(roi.mode, MaskMode::BlemishEyeSafe | MaskMode::BlemishVisibleEyeSafe);
+    let eye_safe = roi.mode == MaskMode::BlemishVisibleEyeSafe;
     let occlusion = protect_occlusion(occlusion, rect, edge);
     // Scale morphology radii proportionally with model edge so 1024px stages keep full physical protection width.
     let edge_scale = (edge as f32 / 512.0).max(1.0);

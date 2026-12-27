@@ -93,14 +93,16 @@ fn lease(spool: &F32Spool) -> (HostTensorBridge, JobLease) {
 }
 
 #[test]
-fn new_owned_spool_survives_old_lease_drop() {
+fn guard_reuse_waits_for_last_old_lease() {
     let dir = CaseDir::new();
     let path = dir.path();
     let old = spool(&path);
     let (_bridge, old_lease) = lease(&old);
+    let descriptor = old.descriptor();
     drop(old);
-    let mut new = spool(&path);
+    assert!(F32Spool::create(&path, descriptor, 1).is_err());
     drop(old_lease);
+    let mut new = spool(&path);
     let mut output = [0u8; 16];
     new.read_window(window(), &mut output).unwrap();
     assert_eq!(
@@ -112,19 +114,18 @@ fn new_owned_spool_survives_old_lease_drop() {
 }
 
 #[test]
-fn replaced_reader_cannot_revive_even_when_original_inode_returns() {
+fn occupied_guard_cannot_revive_after_foreign_file_is_removed() {
     let dir = CaseDir::new();
     let path = dir.path();
     let moved = dir.0.join("moved-owned");
     let mut cleaned = spool(&path);
     let (_bridge, lease) = lease(&cleaned);
-    fs::rename(&path, &moved).unwrap();
+    assert!(fs::rename(&path, &moved).is_err());
     fs::write(&path, b"foreign sentinel").unwrap();
     assert!(cleaned.read_window(window(), &mut [0; 16]).is_err());
     lease.discard();
     assert_eq!(fs::read(&path).unwrap(), b"foreign sentinel");
     fs::remove_file(&path).unwrap();
-    fs::rename(&moved, &path).unwrap();
     assert!(cleaned.read_window(window(), &mut [0; 16]).is_err());
     assert!(cleaned.write_next(window(), &[0.0; 4]).is_err());
     assert!(cleaned.seal().is_err());
@@ -133,33 +134,31 @@ fn replaced_reader_cannot_revive_even_when_original_inode_returns() {
 }
 
 #[test]
-fn missing_reader_cannot_revive_when_original_inode_returns() {
+fn short_reader_cannot_revive_when_original_length_returns() {
     let dir = CaseDir::new();
-    let path = dir.path();
-    let moved = dir.0.join("moved-owned");
-    let mut cleaned = spool(&path);
-    fs::rename(&path, &moved).unwrap();
+    let mut cleaned = spool(&dir.path());
+    cleaned.ownership.backing.file.set_len(0).unwrap();
     assert!(cleaned.read_window(window(), &mut [0; 16]).is_err());
-    fs::rename(&moved, &path).unwrap();
+    cleaned.ownership.backing.file.set_len(16).unwrap();
     assert!(cleaned.read_window(window(), &mut [0; 16]).is_err());
 }
 
 #[cfg(unix)]
 #[test]
-fn symlink_to_original_inode_is_preserved_and_rejected() {
+fn symlink_at_guard_is_preserved_and_rejected() {
     let dir = CaseDir::new();
     let path = dir.path();
     let moved = dir.0.join("moved-owned");
     let mut cleaned = spool(&path);
     let (_bridge, lease) = lease(&cleaned);
-    fs::rename(&path, &moved).unwrap();
+    fs::write(&moved, b"foreign sentinel").unwrap();
     std::os::unix::fs::symlink(&moved, &path).unwrap();
     assert!(cleaned.read_window(window(), &mut [0; 16]).is_err());
     lease.discard();
     drop(cleaned);
     drop(lease);
     assert!(fs::symlink_metadata(&path).unwrap().is_symlink());
-    assert_eq!(fs::metadata(&moved).unwrap().len(), 16);
+    assert_eq!(fs::read(&moved).unwrap(), b"foreign sentinel");
 }
 
 #[cfg(target_os = "linux")]
@@ -202,7 +201,8 @@ fn failed_create_never_takes_existing_file_ownership() {
     let path = dir.path();
     let cleaned = spool(&path);
     assert!(F32Spool::create(&path, cleaned.descriptor(), 1).is_err());
-    assert_eq!(fs::metadata(&path).unwrap().len(), 16);
+    assert!(!path.exists());
+    assert_eq!(cleaned.ownership.backing.file.metadata().unwrap().len(), 16);
     drop(cleaned);
     fs::write(&path, b"foreign sentinel").unwrap();
     assert!(F32Spool::create(
@@ -233,11 +233,11 @@ fn cleaned_drop_then_path_reuse_then_lease_drop_keeps_sentinel() {
 }
 
 #[test]
-fn renamed_spool_drop_keeps_replacement_path() {
+fn unreachable_spool_drop_keeps_replacement_path() {
     let dir = CaseDir::new();
     let path = dir.path();
     let cleaned = spool(&path);
-    fs::rename(&path, dir.0.join("moved-owned")).unwrap();
+    assert!(fs::rename(&path, dir.0.join("moved-owned")).is_err());
     fs::write(&path, b"foreign sentinel").unwrap();
     drop(cleaned);
     assert_eq!(fs::read(&path).unwrap(), b"foreign sentinel");
@@ -261,15 +261,15 @@ fn disk_credit_waits_for_last_old_job_fd_and_counts_accepted_replay() {
     drop(accepted);assert_eq!(quota.used_bytes(),0);
 }
 #[test]
-fn renamed_unknown_cleanup_never_refunds_real_linked_bytes() {
+fn unreachable_spool_refunds_private_bytes_without_removing_guard_collision() {
     use crate::passes::raw_publication::RawDiskQuota;
     let dir=CaseDir::new();let path=dir.path();let d=spool(&dir.0.join("descriptor")).descriptor();
     let quota=RawDiskQuota::new(16);let disk=quota.reserve_spool(&path,16).unwrap();
     let mut owned=F32Spool::create_with_disk(&path,d,1,Some(disk)).unwrap();
     owned.write_next(window(),&[0.,0.,0.,1.]).unwrap();owned.seal().unwrap();
-    let moved=dir.0.join("unknown-owned");fs::rename(&path,&moved).unwrap();
+    let moved=dir.0.join("unknown-owned");assert!(fs::rename(&path,&moved).is_err());
     fs::write(&path,b"foreign sentinel").unwrap();drop(owned);
-    assert_eq!(quota.used_bytes(),16);assert_eq!(fs::metadata(&moved).unwrap().len(),16);
+    assert_eq!(quota.used_bytes(),0);assert!(!moved.exists());
     assert_eq!(fs::read(path).unwrap(),b"foreign sentinel");
 }
 

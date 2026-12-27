@@ -2,6 +2,7 @@ use super::*;
 use crate::runtime::ExecutionTarget;
 use input::{RunningInput, StageInput};
 use model::{GpuBudgetDegradeError, ModelRuntime};
+use pm_ai::session::standalone::StandaloneTarget;
 
 /// Expand real post-detection ROIs for an ROI retouch stage and count how many intersect the
 /// current cache canvas. Returns `None` when `features::Context` is absent (preserving the
@@ -46,8 +47,7 @@ pub(super) fn process_stage(
             | StageId::FaceNeutralGrayFlat
             | StageId::FaceNeutralGrayStereo
             | StageId::DoubleChinShadow
-    ) || (stage.spec.id == StageId::FaceDeoil && frame.request.native_qyg())
-        || (stage.spec.id == StageId::DoubleChin && frame.request.native_sxb())
+    ) || (stage.spec.id == StageId::DoubleChin && frame.request.native_sxb())
         || (stage.spec.id == StageId::NeckWrinkles && frame.request.native_jw())
         || frame.request.native_wrinkle323(stage.spec.id)
         || (stage.spec.id == StageId::LipWrinkles && frame.request.native_cw())
@@ -55,11 +55,10 @@ pub(super) fn process_stage(
         runtime.begin_stage_miss(session, stage)?;
         StageCache::new(session).invalidate(frame, stage);
         let input = running.prepare(session, frame, stage)?;
-        let data = process_native(session, frame, stage.spec.id, None, None, input.rgb)?;
+        let data = process_native(session, frame, stage.spec.id, None, None, input.rgb, None)?;
         let provider = match stage.spec.id {
             StageId::HairSmooth => pm_ai::hair_smooth::provider_label(),
             StageId::JawlineEnhance => pm_ai::jawline::provider_label(),
-            StageId::FaceDeoil => pm_ai::qyg_v21::provider_label(),
             StageId::FaceNeutralGrayFlat => pm_ai::skin_db::provider_label(pm_ai::skin_db::Role::Flat768),
             StageId::FaceNeutralGrayStereo => pm_ai::skin_db::provider_label(pm_ai::skin_db::Role::Stereo768),
             StageId::DoubleChin => pm_ai::sxb_v2::provider_label(pm_ai::sxb_v2::Role::Fold),
@@ -76,10 +75,15 @@ pub(super) fn process_stage(
             raw_hit: false, _model: None,
         });
     }
+    let standalone = stage.spec.id == StageId::ClothesWrinkle
+        || (stage.spec.id == StageId::FaceDeoil && frame.request.native_qyg())
+        || (stage.spec.id == StageId::EyelidEnhance && frame.request.native_eyelid());
     // Expand real post-detection ROIs BEFORE acquiring ONNX sessions or GPU VRAM.
     // When detection/semantics produced 0 ROIs intersecting this canvas, skip model load entirely.
-    if matches!(stage.spec.prepare(), PreparePolicy::RoiMask { .. })
+    if !standalone && matches!(stage.spec.prepare(), PreparePolicy::RoiMask { .. })
         && stage.spec.id != StageId::EyeBag
+        && !stage.spec.preset.supports_teeth_strip()
+        && stage.spec.id != StageId::GlassesGlare
         && !(stage.spec.id == StageId::EyeDarkCircles && frame.request.native_hyq())
         && expanded_roi_count(session, frame, stage) == Some(0)
     {
@@ -127,7 +131,19 @@ pub(super) fn process_stage(
     }
 
     runtime.begin_stage_miss(session, stage)?;
-    let targets = runtime.targets_for(frame, stage);
+    // Windows Auto may only learn the verified CUDA primary when begin_stage_miss binds the renderer.
+    let refresh = standalone || (cfg!(target_os = "windows") && !runtime.cpu);
+    let refreshed = refresh.then(|| {
+        let cpu_only = runtime.cpu || (standalone && pm_ai::session::low_vram_standalone_cpu_active());
+        let targets = session.cache_hub.execution_targets(cpu_only);
+        for target in &targets {
+            if target.is_gpu() {
+                session.retouch_pool.ensure_reclaim_hook(target.gpu());
+            }
+        }
+        targets
+    });
+    let targets = refreshed.as_deref().unwrap_or_else(|| runtime.targets_for(frame, stage));
     for (target_idx, target) in targets.iter().enumerate() {
         let next_label = targets.get(target_idx + 1).map(ExecutionTarget::display_label);
         let max_attempts = if target.is_gpu() { 1 } else { 0 };
@@ -136,7 +152,11 @@ pub(super) fn process_stage(
             session.cancel.check()?;
             let gpu = target.gpu();
             let generation = gpu.device_generation();
-            let result = process_once(session, frame, stage, running, runtime, target, generation, raw);
+            let result = if standalone {
+                process_standalone(session, frame, stage, running, target, generation, runtime.cpu)
+            } else {
+                process_once(session, frame, stage, running, runtime, target, generation, raw)
+            };
             let err = match result {
                 Ok(processed) => return Ok(processed),
                 Err(err) => err,
@@ -220,6 +240,36 @@ pub(super) fn process_stage(
     )
 }
 
+fn process_standalone(
+    session: &mut Session,
+    frame: &FrameExchange<'_>,
+    stage: &StageExchange,
+    running: &mut RunningInput,
+    target: &ExecutionTarget,
+    generation: u64,
+    requested_cpu: bool,
+) -> Result<ProcessedStage> {
+    let mut attempt = StandaloneTarget::for_device(
+        target.is_explicit_cpu(),
+        target.ep(),
+        target.cuda_device_id(),
+        target.device_uuid(),
+        generation,
+    )?;
+    StageCache::new(session).invalidate(frame, stage);
+    let input = running.prepare(session, frame, stage)?;
+    let data = process_native(session, frame, stage.spec.id, None, None, input.rgb, Some(&mut attempt))?;
+    let provider = attempt.observed_provider();
+    Ok(ProcessedStage {
+        data,
+        feature_deltas: None,
+        provider: provider.into(),
+        fallback: provider == "Cpu" && !requested_cpu,
+        raw_hit: false,
+        _model: None,
+    })
+}
+
 fn process_once(
     session: &mut Session,
     frame: &FrameExchange<'_>,
@@ -244,10 +294,28 @@ fn process_once(
         )?)
     };
     StageCache::new(session).invalidate(frame, stage);
+    let native_strip = if stage.spec.preset.supports_teeth_strip() || stage.spec.id == StageId::GlassesGlare {
+        let mut slot = acquired.as_ref().context("missing strip model slot")?.slot.lock()
+            .map_err(|_| anyhow::anyhow!("retouch model lock poisoned"))?;
+        let model = slot.as_mut().context("missing strip model")?;
+        model.is_native_teeth()? || model.is_native_glasses()?
+    } else {
+        false
+    };
     let input = pm_render_contract::span_timing::measure(
         "retouch.stageInput",
         "backend.total",
-        || running.prepare(session, frame, stage),
+        || {
+            if native_strip && stage.spec.id == StageId::TeethEdge {
+                let cache = session.retouch.cache_mut(frame.request.view).context("missing teeth cache")?;
+                if features::Teeth::prior(cache, frame.request.strengths).is_some() {
+                    return Ok(StageInput {
+                        origin: cache.origin, extent: (cache.base.width, cache.base.height), rgb: None,
+                    });
+                }
+            }
+            running.prepare(session, frame, stage)
+        },
     )?;
     let mut loaded = acquired
         .as_ref()
@@ -272,16 +340,21 @@ fn process_once(
         .map_or(0.0, |m| m.inference_ms());
     // These registered adapters keep numerical postprocessing forward, before publication/consumers.
     let stage_result = match (stage.spec.prepare(), stage.spec.post()) {
+        _ if native_strip => {
+            let model = loaded.as_deref_mut().and_then(Option::as_mut);
+            process_native(session, frame, stage.spec.id, model, None, input.rgb, None)
+                .map(|data| (data, None))
+        }
         _ if stage.spec.id == StageId::EyeBag => {
             let auxiliary = runtime.acquire_qyd_wocan(session, frame, stage, target)?;
             let mut guard = auxiliary.slot.lock().map_err(|_| anyhow::anyhow!("Wocan model lock poisoned"))?;
             let wocan = guard.as_mut().context("missing Wocan model")?;
             let model = loaded.as_deref_mut().and_then(Option::as_mut).context("missing Qyd dual-head model")?;
-            process_native(session, frame, StageId::EyeBag, Some(model), Some(wocan), input.rgb).map(|data| (data, None))
+            process_native(session, frame, StageId::EyeBag, Some(model), Some(wocan), input.rgb, None).map(|data| (data, None))
         }
         _ if stage.spec.id == StageId::EyeDarkCircles && frame.request.native_hyq() => {
             let model = loaded.as_deref_mut().and_then(Option::as_mut).context("missing HYQ eye model")?;
-            process_native(session, frame, StageId::EyeDarkCircles, Some(model), None, input.rgb).map(|data| (data, None))
+            process_native(session, frame, StageId::EyeDarkCircles, Some(model), None, input.rgb, None).map(|data| (data, None))
         }
         (PreparePolicy::RoiMask { .. }, PostPolicy::RoiDelta { .. }) => {
             pm_render_contract::span_timing::measure(
@@ -328,7 +401,7 @@ fn process_once(
             pm_render_contract::span_timing::measure(
                 "retouch.aligned142Stage",
                 "backend.total",
-                || process_native(session, frame, StageId::FaceTexturedSmooth, Some(model), None, input.rgb),
+                || process_native(session, frame, StageId::FaceTexturedSmooth, Some(model), None, input.rgb, None),
             )
             .map(|data| (data, None))
         }
@@ -381,13 +454,9 @@ fn process_once(
         if ort_ms > 0.0 {
             // ORT is loaded lazily by the adapter. Revalidate the FileStamp identity after
             // inference without re-hashing whole model files from disk.
-            let post_digests = (if model.preset() == pm_ai::retouch_endpoint::RetouchPreset::EyeBag {
-                session.cache_hub.retouch_digests(
-                    frame.request.dir.context("missing Qyd model root")?, model.preset(), true,
-                )?.context("Qyd pair identity missing after inference")
-            } else {
-                session.cache_hub.model_digests(model.model_path())
-            }).with_context(|| {
+            let post_digests = session.cache_hub.retouch_digests(
+                frame.request.dir.context("missing retouch model root")?, model.preset(), true,
+            )?.with_context(|| {
                 format!(
                     "pinned retouch model '{}' unavailable after inference",
                     model.preset().key()
@@ -737,6 +806,7 @@ fn process_native(
     model: Option<&mut RetouchEndpointModel>,
     wocan: Option<&mut RetouchEndpointModel>,
     running: Option<&[f32]>,
+    target: Option<&mut StandaloneTarget>,
 ) -> Result<StageData> {
     let request = &frame.request;
     let cache = match request.view {
@@ -744,6 +814,14 @@ fn process_native(
         view => session.retouch.caches[view.slot()].as_ref(),
     }.context("missing native stage cache")?;
     let ctx = cache.features.as_ref().context("native stage requires semantic analysis")?;
+    if stage_id == StageId::ClothesWrinkle {
+        let dir = request.dir.context("missing garment model directory")?;
+        anyhow::ensure!(cache.origin == [0, 0] && request.canvas == (cache.base.width, cache.base.height),
+            "garment pyramid requires the entire canvas");
+        let target = target.context("missing garment inference target")?;
+        let rgb = ctx.render_clothes(dir, &cache.base.rgba, frame.sub, &session.cancel, target)?;
+        return Ok(StageData::Full(Pixels::Memory(rgb.into())));
+    }
     let hp = backend_params(session, &crate::masks::strip_halide_vertical_stretch_if_pose(
         session.doc.analysis.as_deref(), &l1_params(request.params),
     ));
@@ -754,6 +832,8 @@ fn process_native(
         let (wu, hu) = (w as usize, h as usize);
         let mut rgb = vec![0u8; wu * hu * 3];
         let use_preview_base = matches!(request.view, View::Preview | View::Comparison)
+            && (request.full == request.canvas || (!stage_id.spec().preset.supports_teeth_strip()
+                && stage_id != StageId::GlassesGlare))
             && cache.origin == [0, 0]
             && (cache.base.width, cache.base.height) == request.canvas;
         if use_preview_base && request.full != request.canvas {
@@ -850,6 +930,19 @@ fn process_native(
         }
         Ok(rgb)
     };
+    if stage_id == StageId::GlassesGlare {
+        return features::Glasses::detect(model.context("missing glasses model")?, ctx,
+            request.full, fetch, &session.cancel).map(StageData::Glasses);
+    }
+    if stage_id.spec().preset.supports_teeth_strip() {
+        let prior = if stage_id == StageId::TeethEdge {
+            features::Teeth::prior(cache, request.strengths)
+        } else {
+            None
+        };
+        return features::Teeth::detect(model.context("missing teeth model")?, ctx,
+            request.full, stage_id, prior, fetch, &session.cancel).map(StageData::Teeth);
+    }
     if stage_id == StageId::HairSmooth {
         let dir = request.dir.context("missing Hair Smooth model root")?;
         return features::HairSmooth::detect(dir, ctx, request.full, fetch, &session.cancel).map(StageData::HairSmooth);
@@ -860,7 +953,15 @@ fn process_native(
     }
     if stage_id == StageId::FaceDeoil && request.native_qyg() {
         let dir = request.dir.context("missing QYG V2.1 model root")?;
-        return features::QygV21::detect(dir, ctx, request.full, fetch, &session.cancel).map(StageData::QygV21);
+        let target = target.context("missing face inference target")?;
+        return features::QygV21::detect(dir, ctx, request.full, fetch, &session.cancel, target).map(StageData::QygV21);
+    }
+    if stage_id == StageId::EyelidEnhance && request.native_eyelid() {
+        let dir = request.dir.context("missing EyelidV2 model root")?;
+        let target = target.context("missing eyelid inference target")?;
+        let degree = request.strengths[StageId::EyelidEnhance.index()];
+        return features::EyelidV2::detect(dir, ctx, request.full, degree, frame.sub, fetch, &session.cancel, target)
+            .map(StageData::EyelidV2);
     }
     if stage_id == StageId::FaceNeutralGrayFlat {
         let dir = request.dir.context("missing SkinDB V2 flat model root")?;

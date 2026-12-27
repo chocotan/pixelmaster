@@ -63,7 +63,8 @@ mod tests;
 mod routing_tests;
 
 pub use dense::{prewarm_semantic_guard, register_analysis_warp_identity, build_dense_warp_field,
-    build_dense_warp_field_with_max_edge, build_dense_warp_with_report, DenseWarpBuild, DenseWarpField};
+    build_dense_warp_field_with_max_edge, build_dense_warp_with_report,
+    build_dense_warp_with_role_policy, DenseWarpBuild, DenseWarpField};
 pub use body_shaping_program::{BodyFeatureSupport, BodySupportReport, BodySupportStatus, PreparedBodyProgram};
 pub use face::{build_anchors, build_geometry_table, build_geometry_tables};
 
@@ -434,6 +435,138 @@ fn split_strength_pair(all: f32, left: f32, right: f32) -> (f32, f32) {
 }
 
 impl LiquifyParams {
+    /// Return a copy with all face-reshaping sliders scaled by `scale` in `[0, 1]`
+    /// (used by per-role beauty routing so children receive `0.0x` face-slim / reshape,
+    /// elders receive `0.15x`, males receive `0.25x`, and females receive `1.0x`).
+    pub fn scale_face_controls(&self, scale: f32) -> Self {
+        let s = scale.clamp(0.0, 1.0);
+        if (s - 1.0).abs() < 1e-6 {
+            return *self;
+        }
+        let mut out = *self;
+        let sm = |v: &mut f32| *v *= s;
+        let smo = |v: &mut Option<f32>| {
+            if let Some(x) = v {
+                *x *= s;
+            }
+        };
+        sm(&mut out.face_slim);
+        sm(&mut out.face_slim_left);
+        sm(&mut out.face_slim_right);
+        sm(&mut out.face_fluency);
+        sm(&mut out.face_small);
+        sm(&mut out.v_face);
+        sm(&mut out.v_face_left);
+        sm(&mut out.v_face_right);
+        sm(&mut out.chin_len);
+        sm(&mut out.chin_sharp);
+        sm(&mut out.chin_sharp_left);
+        sm(&mut out.chin_sharp_right);
+        sm(&mut out.eye_size);
+        sm(&mut out.eye_size_left);
+        sm(&mut out.eye_size_right);
+        sm(&mut out.eye_dist);
+        smo(&mut out.eye_dist_left);
+        smo(&mut out.eye_dist_right);
+        sm(&mut out.nose_size);
+        sm(&mut out.mouth_size);
+        sm(&mut out.mouth_width);
+        sm(&mut out.quangu);
+        sm(&mut out.quangu_left);
+        sm(&mut out.quangu_right);
+        sm(&mut out.hegu);
+        sm(&mut out.hegu_left);
+        sm(&mut out.hegu_right);
+        sm(&mut out.face_width);
+        sm(&mut out.face_width_left);
+        sm(&mut out.face_width_right);
+        sm(&mut out.temple);
+        sm(&mut out.temple_left);
+        sm(&mut out.temple_right);
+        sm(&mut out.dianxiaba);
+        sm(&mut out.shouxiaba);
+        sm(&mut out.sym_liquify);
+        sm(&mut out.eye_width);
+        sm(&mut out.eye_width_left);
+        sm(&mut out.eye_width_right);
+        sm(&mut out.eye_height);
+        sm(&mut out.eye_height_left);
+        sm(&mut out.eye_height_right);
+        sm(&mut out.eye_tilt);
+        sm(&mut out.eye_tilt_left);
+        sm(&mut out.eye_tilt_right);
+        sm(&mut out.eye_corner_in);
+        sm(&mut out.eye_corner_in_left);
+        sm(&mut out.eye_corner_in_right);
+        sm(&mut out.eye_corner_out);
+        sm(&mut out.eye_corner_out_left);
+        sm(&mut out.eye_corner_out_right);
+        sm(&mut out.eye_lid_down);
+        sm(&mut out.eye_lid_down_left);
+        sm(&mut out.eye_lid_down_right);
+        sm(&mut out.nose_len);
+        sm(&mut out.nose_tip);
+        sm(&mut out.nose_wing);
+        sm(&mut out.nose_bridge);
+        sm(&mut out.nose_root);
+        sm(&mut out.mouth_pos);
+        sm(&mut out.upper_lip);
+        sm(&mut out.lower_lip);
+        sm(&mut out.smile);
+        sm(&mut out.brow_height);
+        sm(&mut out.brow_height_left);
+        sm(&mut out.brow_height_right);
+        sm(&mut out.brow_thick);
+        sm(&mut out.brow_thick_left);
+        sm(&mut out.brow_thick_right);
+        sm(&mut out.brow_len);
+        sm(&mut out.brow_len_left);
+        sm(&mut out.brow_len_right);
+        sm(&mut out.brow_tilt);
+        sm(&mut out.brow_tilt_left);
+        sm(&mut out.brow_tilt_right);
+        sm(&mut out.brow_tail);
+        sm(&mut out.brow_tail_left);
+        sm(&mut out.brow_tail_right);
+        sm(&mut out.hairline);
+        sm(&mut out.hair_crown);
+        sm(&mut out.hair_crown_top);
+        sm(&mut out.double_chin);
+        sm(&mut out.short_face);
+        sm(&mut out.chin_tuck);
+        sm(&mut out.philtrum);
+        sm(&mut out.mid_face);
+        sm(&mut out.lower_face);
+        sm(&mut out.forehead_width);
+        smo(&mut out.forehead_width_left);
+        smo(&mut out.forehead_width_right);
+        sm(&mut out.forehead_height);
+        smo(&mut out.forehead_height_left);
+        smo(&mut out.forehead_height_right);
+        sm(&mut out.pupil_size);
+        sm(&mut out.pupil_size_left);
+        sm(&mut out.pupil_size_right);
+        sm(&mut out.eye_pos);
+        sm(&mut out.eye_pos_left);
+        sm(&mut out.eye_pos_right);
+        sm(&mut out.nose_shift);
+        sm(&mut out.mouth_shift);
+        sm(&mut out.mouth_m);
+        sm(&mut out.mouth_tilt);
+        sm(&mut out.brow_dist);
+        smo(&mut out.brow_dist_left);
+        smo(&mut out.brow_dist_right);
+        sm(&mut out.brow_shape);
+        sm(&mut out.brow_shape_left);
+        sm(&mut out.brow_shape_right);
+        sm(&mut out.eye_sym);
+        sm(&mut out.face3d_pitch);
+        sm(&mut out.face3d_yaw);
+        sm(&mut out.face3d_roll);
+        sm(&mut out.smile_3d);
+        out
+    }
+
     pub(crate) fn validate_reshape_sides(&self) -> anyhow::Result<()> {
         for (name, master, left, right) in [
             ("eye_dist", self.eye_dist, self.eye_dist_left, self.eye_dist_right),

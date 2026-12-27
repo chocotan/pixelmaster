@@ -384,7 +384,7 @@ impl Library {
                 }
             }
 
-            let actions_w = if item.cover_missing { 96. } else { 66. };
+            let actions_w = if item.missing_folder.is_some() { 96. } else { 66. };
             let meta_w = 210.;
             let editing_this = matches!(
                 &self.edit,
@@ -508,7 +508,7 @@ fn row_action_buttons(
 ) -> Option<Command> {
     let path = item.path.as_path();
     let id = ui.id().with("rename");
-    if item.cover_missing
+    if item.missing_folder.is_some()
         && p.icon_button(
             ui,
             rect(r.right_top(), -86., 0., 26., 26.),
@@ -519,7 +519,7 @@ fn row_action_buttons(
     {
         return Some(Command::Relink(
             path.to_owned(),
-            item.cover_folder.clone(),
+            item.missing_folder.clone(),
             item.stamp,
         ));
     }
@@ -628,7 +628,7 @@ fn footer(
             }
         }
         _ => {
-            let buttons_w = if item.cover_missing { 94. } else { 64. };
+            let buttons_w = if item.missing_folder.is_some() { 94. } else { 64. };
             let title = rect(r.min, 0., 0., (r.width() - buttons_w).max(24.), r.height());
             truncate(
                 ui,

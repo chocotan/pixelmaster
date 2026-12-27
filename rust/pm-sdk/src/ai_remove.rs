@@ -21,6 +21,7 @@ use image::{GrayImage, RgbImage};
 use pm_ai::{
     depth::DepthEstimator,
     inpaint::{InpaintEngine, LamaInpaint},
+    matting_refine::MattingRefiner,
     model_paths::ModelCatalogSnapshot,
     passerby::ScoredPerson,
     sam2::{Sam2Embeddings, Sam2Point, Sam2Segmenter},
@@ -651,6 +652,8 @@ pub(crate) struct AiRemoveRuntime {
     lama_binding: Option<[u8; 32]>,
     depth: Option<DepthEstimator>,
     depth_binding: Option<[u8; 32]>,
+    matting_refine: Option<MattingRefiner>,
+    matting_refine_key: Option<(PathBuf, Option<std::time::SystemTime>)>,
     last_object_mask: Option<GrayImage>,
     object_mask_from_sam2: bool,
     last_passersby: Vec<(ScoredPerson, GrayImage)>,
@@ -686,6 +689,8 @@ impl AiRemoveRuntime {
         self.lama_binding = None;
         self.depth = None;
         self.depth_binding = None;
+        self.matting_refine = None;
+        self.matting_refine_key = None;
         self.sam2 = None;
         self.sam2_binding = None;
         self.sam2_emb = None;

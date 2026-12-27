@@ -2763,6 +2763,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "fs4",
+ "libc",
  "rusqlite",
  "serde",
  "sha2",
@@ -2774,13 +2775,16 @@ dependencies = [
 name = "pm-desktop"
 version = "0.1.0"
 dependencies = [
+ "ab_glyph",
  "anyhow",
  "base64",
  "egui",
  "egui-wgpu",
  "egui-winit",
  "image",
+ "objc2 0.6.5",
  "pm-engine",
+ "pm-gpu-engine",
  "pm-render-contract",
  "pm-sdk",
  "pollster",

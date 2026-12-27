@@ -222,10 +222,8 @@ fn failures_keep_old_accepted_and_release_owned_stages() {
         )
         .unwrap();
     let path = candidate.output().unwrap().path().to_owned();
-    #[cfg(target_os="linux")]
-    {assert!(fs::OpenOptions::new().write(true).open(&path).is_err());fs::write(&path,b"foreign short output").unwrap();}
-    #[cfg(not(target_os="linux"))]
-    {let file = fs::OpenOptions::new().write(true).open(&path).unwrap();file.set_len(16).unwrap();}
+    assert!(fs::OpenOptions::new().write(true).open(&path).is_err());
+    fs::write(&path,b"foreign short output").unwrap();
     let mut published = false;
     assert!(candidate
         .accept(
@@ -240,8 +238,8 @@ fn failures_keep_old_accepted_and_release_owned_stages() {
         )
         .is_err());
     assert!(!published);
-    #[cfg(target_os="linux")]
-    {assert_eq!(fs::read(&path).unwrap(),b"foreign short output");fs::remove_file(&path).unwrap();}
+    assert_eq!(fs::read(&path).unwrap(),b"foreign short output");
+    fs::remove_file(&path).unwrap();
     assert_eq!(*counts.live.lock().unwrap(), old_memory);
     fault_count += 1;
     let source_copy = base.join("mutable-source.f32");
@@ -315,8 +313,8 @@ fn failures_keep_old_accepted_and_release_owned_stages() {
     fs::write(base.join("report.json"),format!("{{\"gpu_faults\":{fault_count},\"epoch_mutations\":32,\"old_accepted_sha_preserved\":true,\"live_after_cleanup\":0}}\n")).unwrap();
 }
 #[test]
-#[ignore = "real GPU foreign-file ownership/retained disk charge"]
-fn foreign_output_identity_is_not_deleted_and_retains_lease() {
+#[ignore = "real GPU foreign-file ownership and disk refund"]
+fn foreign_output_guard_is_not_deleted_and_private_lease_releases() {
     let ctx = GpuContext::new().unwrap();
     let mut c = case("photo-all-100");
     let plan = c.plan(64);
@@ -336,20 +334,15 @@ fn foreign_output_identity_is_not_deleted_and_retains_lease() {
         .unwrap();
     let path = candidate.output().unwrap().path().to_owned();
     let owned = dir.join("owned-held.f32");
-    #[cfg(target_os="linux")]
     assert!(fs::rename(&path,&owned).is_err());
-    #[cfg(not(target_os="linux"))]
-    fs::rename(&path, &owned).unwrap();
     fs::write(&path, b"foreign").unwrap();
     assert!(candidate.output().is_err());
     drop(candidate);
     assert_eq!(fs::read(&path).unwrap(), b"foreign");
-    assert_eq!(owned.is_file(),!cfg!(target_os="linux"));
+    assert!(!owned.exists());
     let memory = counts.live.lock().unwrap().clone();
-    assert_eq!(memory.spool_bytes, if cfg!(target_os="linux") {0} else {c.epoch.source.extent.pixels() * 16});
+    assert_eq!(memory.spool_bytes, 0);
     assert_eq!(memory.host_bytes, 0);
     assert_eq!(pool.allocated_bytes(), 0);
     fs::remove_file(path).unwrap();
-    #[cfg(not(target_os="linux"))]
-    fs::remove_file(owned).unwrap();
 }

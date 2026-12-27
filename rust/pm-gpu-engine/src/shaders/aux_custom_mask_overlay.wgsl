@@ -1,10 +1,12 @@
 struct Params { extent_slot: vec4<u32>, affine_x: vec4<f32>, affine_y: vec4<f32>, }
-@group(0) @binding(0) var<storage, read> bank: array<vec2<u32>>;
+@group(0) @binding(0) var<storage, read> bank: array<u32>;
 @group(0) @binding(1) var<uniform> p: Params;
 @group(0) @binding(2) var output: texture_storage_2d<rgba8unorm, write>;
 fn at(q: vec2<u32>) -> f32 {
     let slot = p.extent_slot.z;
-    return f32((bank[q.y*p.extent_slot.x+q.x][slot/4u] >> ((slot%4u)*8u)) & 255u);
+    let words = max(p.extent_slot.w, 1u);
+    let word = bank[(q.y * p.extent_slot.x + q.x) * words + slot / 4u];
+    return f32((word >> ((slot % 4u) * 8u)) & 255u);
 }
 @compute @workgroup_size(8,8,1)
 fn main(@builtin(global_invocation_id) id: vec3<u32>) {

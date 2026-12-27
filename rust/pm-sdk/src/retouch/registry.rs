@@ -72,6 +72,7 @@ impl SkinMaskSlot {
 /// Execution strategy of a retouch stage: either full-frame tiled U-Net or local ROI patch.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ExecKind {
+    #[allow(dead_code)]
     TiledFullFrame { mask_slot: SkinMaskSlot },
     /// Model row width. Only Square geometry has an equal height.
     RoiPatch { edge: usize, normalize_multi_roi: bool },
@@ -99,66 +100,63 @@ macro_rules! define_stage_ids {
     };
 }
 define_stage_ids! {
-    FaceBlemishLegacy = 0,
-    FaceTexturedSmooth = 1,
-    FaceNeutralGray = 2,
-    NasolabialFolds = 3,
-    FaceSkinUnify = 4,
-    BodyNeutralGray = 5,
-    EyeRedness = 6,
-    BodyBlemish = 7,
-    BodyBlemishDeep = 8,
-    FaceMole = 9,
-    ForeheadWrinkles = 10,
-    CrowFeet = 11,
-    EyeDarkCircles = 12,
-    EyeBag = 13,
-    EyeAegyosalRemove = 14,
-    LipWrinkles = 15,
-    MarionetteLines = 16,
-    FrownWrinkles = 17,
-    BeardShadow = 18,
-    BeardStubble = 19,
-    NeckWrinkles = 20,
-    DoubleChin = 21,
-    ArmpitFold = 22,
-    FaceFeatureLighting = 23,
-    FaceContourLighting = 24,
-    TeethBlemish = 25,
-    TeethEdge = 26,
-    HairFlyaway = 27,
-    HairSmooth = 28,
-    HairGloss = 29,
-    HairGray = 30,
-    HairPart = 31,
-    HairStrand = 32,
-    HairColPos = 33,
-    HairColNeg = 34,
-    ClothesWrinkleDetail = 35,
-    ClothesWrinkleCoarse = 36,
-    FaceDeoil = 37,
-    HandVeins = 38,
-    HandNeutral = 39,
-    NasalWrinkles = 40,
-    CheekWrinkles = 41,
-    PerioralWrinkles = 42,
-    GlassesGlare = 43,
-    EyelidTape = 44,
-    FaceBlemish = 45,
-    EyeWhiten = 46,
-    BodySkinUnify = 47,
-    FootVeins = 48,
-    StretchMarks = 49,
-    TeethRepair = 50,
-    EyelidEnhance = 51,
-    MakeupRemoval = 52,
-    ClavicleEnhance = 53,
-    Plump = 54,
-    JawlineEnhance = 55,
-    TattooRemove = 56,
-    FaceNeutralGrayFlat = 57,
-    FaceNeutralGrayStereo = 58,
-    DoubleChinShadow = 59,
+    FaceTexturedSmooth = 0,
+    NasolabialFolds = 1,
+    FaceSkinUnify = 2,
+    BodyNeutralGray = 3,
+    EyeRedness = 4,
+    BodyBlemish = 5,
+    BodyBlemishDeep = 6,
+    FaceMole = 7,
+    ForeheadWrinkles = 8,
+    CrowFeet = 9,
+    EyeDarkCircles = 10,
+    EyeBag = 11,
+    EyeAegyosalRemove = 12,
+    LipWrinkles = 13,
+    MarionetteLines = 14,
+    FrownWrinkles = 15,
+    BeardShadow = 16,
+    BeardStubble = 17,
+    NeckWrinkles = 18,
+    DoubleChin = 19,
+    ArmpitFold = 20,
+    FaceFeatureLighting = 21,
+    FaceContourLighting = 22,
+    TeethBlemish = 23,
+    TeethEdge = 24,
+    HairFlyaway = 25,
+    HairSmooth = 26,
+    HairGloss = 27,
+    HairGray = 28,
+    HairPart = 29,
+    HairStrand = 30,
+    HairColPos = 31,
+    HairColNeg = 32,
+    ClothesWrinkle = 33,
+    FaceDeoil = 34,
+    HandVeins = 35,
+    HandNeutral = 36,
+    NasalWrinkles = 37,
+    CheekWrinkles = 38,
+    PerioralWrinkles = 39,
+    GlassesGlare = 40,
+    EyelidTape = 41,
+    FaceBlemish = 42,
+    EyeWhiten = 43,
+    BodySkinUnify = 44,
+    FootVeins = 45,
+    StretchMarks = 46,
+    TeethRepair = 47,
+    EyelidEnhance = 48,
+    MakeupRemoval = 49,
+    ClavicleEnhance = 50,
+    Plump = 51,
+    JawlineEnhance = 52,
+    TattooRemove = 53,
+    FaceNeutralGrayFlat = 54,
+    FaceNeutralGrayStereo = 55,
+    DoubleChinShadow = 56,
 }
 
 impl StageId {
@@ -434,28 +432,6 @@ const FOOTPRINT_JAW_BODY: WarpZoneMask = WarpZoneMask::GLOBAL_FRAME
     .union(WarpZoneMask::LOWER_JAW_CHEEK)
     .union(WarpZoneMask::BODY);
 
-const fn tiled(
-    id: StageId,
-    preset: RetouchPreset,
-    domains: DomainMask,
-    mask_slot: SkinMaskSlot,
-) -> StageSpec {
-    StageSpec {
-        id,
-        preset,
-        domains,
-        exec: ExecKind::TiledFullFrame { mask_slot },
-        gain: 1.0,
-        non_face_geom: false,
-        supports_native_hd_roi: false,
-        requires_face: true,
-        allow_gpu_fallback: false,
-        gpu512_eligible: false,
-        warmup: WarmupPolicy::NONE,
-        warp_footprint: FOOTPRINT_FACE_SKIN,
-    }
-}
-
 const fn roi_stage(
     id: StageId,
     preset: RetouchPreset,
@@ -494,22 +470,17 @@ const fn roi_stage(
 
 use DomainMask as D;
 use RetouchPreset as P;
-use SkinMaskSlot as M;
 use StageId as S;
 
 /// Authoritative single-source specification list (derives `COUNT` and `STAGE_SPECS`).
 const STAGE_SPEC_LIST: &[StageSpec] = &[
-    roi_stage(S::FaceBlemishLegacy, P::FaceBlemishLegacy, D::FACE_SKIN, 1024, 1.00, false, false)
-        .native_hd_roi()
-        .with_model_priority(2),
     roi_stage(S::FaceTexturedSmooth, P::FaceTexturedSmooth, D::FACE_SKIN, P::FaceTexturedSmooth.canonical_shape().1, 1.0, false, false)
         .disable_gpu512().with_model_priority(3),
-    tiled(S::FaceNeutralGray, P::FaceNeutralGray, D::FACE_SKIN, M::FaceSkin).with_model_priority(0),
     roi_stage(S::NasolabialFolds, P::FaceWrinkles, D::FACE_SKIN, 512, 1.00, false, false)
         .with_model_priority(5)
         .with_warp_footprint(FOOTPRINT_NOSE_MOUTH_CHEEK),
     roi_stage(S::FaceSkinUnify, P::FaceSkinUnify, D::FACE_SKIN, 512, 1.00, false, false),
-    roi_stage(S::BodyNeutralGray, P::BodyNeutralGray, D::BODY_SKIN, 512, 1.00, true, true),
+    roi_stage(S::BodyNeutralGray, P::BodyNeutralGray, D::BODY_SKIN, 768, 1.00, true, true),
     roi_stage(S::EyeRedness, P::EyeRedness, D::EYE, 256, 1.00, false, false)
         .native_hd_roi()
         .with_warp_footprint(FOOTPRINT_EYE),
@@ -555,20 +526,20 @@ const STAGE_SPEC_LIST: &[StageSpec] = &[
     roi_stage(S::TeethEdge, P::TeethEdge, D::TEETH, 512, 1.00, false, false)
         .native_hd_roi()
         .with_warp_footprint(FOOTPRINT_MOUTH),
-    roi_stage(S::HairFlyaway, P::HairFlyaway, D::HAIR, 512, 1.00, false, false)
+    roi_stage(S::HairFlyaway, P::HairFlyaway, D::HAIR, 512, 1.00, true, false)
         .native_hd_roi()
         .with_prepare_priority(0),
     roi_stage(S::HairSmooth, P::HairSmooth, D::HAIR, 448, 1.00, false, false).disable_gpu512(),
     roi_stage(S::HairGloss, P::HairGloss, D::HAIR, 512, 1.00, false, false),
     roi_stage(S::HairGray, P::HairGray, D::HAIR, 512, 1.00, false, false),
     roi_stage(S::HairPart, P::HairPart, D::HAIR, 512, 1.00, false, false),
-    roi_stage(S::HairStrand, P::HairStrand, D::HAIR, 512, 1.00, false, false)
+    roi_stage(S::HairStrand, P::HairStrand, D::HAIR, 512, 1.00, true, false)
         .native_hd_roi()
         .with_prepare_priority(1),
     roi_stage(S::HairColPos, P::HairColPos, D::HAIR, 512, 1.00, false, false),
     roi_stage(S::HairColNeg, P::HairColNeg, D::HAIR, 512, 1.00, false, false),
-    roi_stage(S::ClothesWrinkleDetail, P::ClothesWrinkleDetail, D::CLOTHES, 512, 1.00, false, true),
-    roi_stage(S::ClothesWrinkleCoarse, P::ClothesWrinkleCoarse, D::CLOTHES, 512, 1.00, false, true),
+    roi_stage(S::ClothesWrinkle, P::ClothesWrinkleGuide, D::CLOTHES, 512, 1.00, false, true)
+        .disable_gpu512(),
     roi_stage(S::FaceDeoil, P::FaceDeoil, D::FACE_SKIN, 512, 1.00, false, false)
         .native_hd_roi()
         .with_gpu_fallback()
@@ -614,10 +585,10 @@ const STAGE_SPEC_LIST: &[StageSpec] = &[
         .with_warp_footprint(FOOTPRINT_JAW_BODY),
     roi_stage(S::TattooRemove, P::TattooRemove, D::BODY_SKIN, 512, 1.00, true, true)
         .disable_gpu512(),
-    roi_stage(S::FaceNeutralGrayFlat, P::FaceNeutralGray, D::FACE_SKIN, 768, 1.00, false, false)
+    roi_stage(S::FaceNeutralGrayFlat, P::FaceNeutralGrayFlat, D::FACE_SKIN, 768, 1.00, false, false)
         .disable_gpu512()
         .with_gpu_fallback(),
-    roi_stage(S::FaceNeutralGrayStereo, P::FaceNeutralGray, D::FACE_SKIN, 768, 1.00, false, false)
+    roi_stage(S::FaceNeutralGrayStereo, P::FaceNeutralGrayStereo, D::FACE_SKIN, 768, 1.00, false, false)
         .disable_gpu512()
         .with_gpu_fallback(),
     roi_stage(S::DoubleChinShadow, P::DoubleChin, D::FACE_SKIN.union(D::BODY_SKIN), 512, 1.00, false, false)
@@ -641,8 +612,7 @@ pub(crate) const STAGE_SPECS: [StageSpec; COUNT] = {
 pub(crate) const EXEC_ORDER_IDS: [StageId; COUNT] = [
     // Full picture: clothes 20001100, RepairBreast 20002000, double chin 20003000
     // with jaw child, then hair 20003500..20005100.
-    S::ClothesWrinkleCoarse,
-    S::ClothesWrinkleDetail,
+    S::ClothesWrinkle,
     S::ArmpitFold,
     S::DoubleChin,
     S::JawlineEnhance,
@@ -660,7 +630,6 @@ pub(crate) const EXEC_ORDER_IDS: [StageId; COUNT] = [
     S::HairPart,
     S::NeckWrinkles,
     S::StretchMarks,
-    S::FaceBlemishLegacy,
     S::FaceBlemish,
     S::FaceMole,
     S::TattooRemove,
@@ -692,7 +661,6 @@ pub(crate) const EXEC_ORDER_IDS: [StageId; COUNT] = [
     S::FaceTexturedSmooth,
     S::FaceNeutralGrayFlat,
     S::FaceNeutralGrayStereo,
-    S::FaceNeutralGray,
     S::FaceFeatureLighting,
     S::FaceContourLighting,
     S::Plump,
@@ -779,9 +747,15 @@ pub(crate) const MAKEUP_PROTECT_ANCHOR: StageId = StageId::FaceDeoil;
 #[inline]
 pub(crate) fn is_makeup_protected_stage(stage: usize) -> bool {
     let rank = stage_exec_pos(stage);
-    (stage_exec_pos(S::FaceBlemishLegacy.index())..=stage_exec_pos(S::FaceMole.index())).contains(&rank)
+    (stage_exec_pos(S::FaceBlemish.index())..=stage_exec_pos(S::FaceMole.index())).contains(&rank)
         || ((stage_exec_pos(S::CrowFeet.index())..=stage_exec_pos(MAKEUP_PROTECT_ANCHOR.index())).contains(&rank)
             && stage_domains(stage).intersects(DomainMask::FACE_SKIN))
+}
+
+/// The legacy edge endpoint ignores the first half point; native strips use every positive degree.
+#[inline]
+pub(super) fn square_roi_degree(stage: usize, degree: f32) -> f32 {
+    if stage == S::TeethEdge.index() && degree <= 0.5 { 0.0 } else { degree }
 }
 
 #[inline]
@@ -899,6 +873,6 @@ mod registration_tests {
             [StageId::HairFlyaway, StageId::HairStrand]);
         let hair = StageId::HairStrand.spec();
         assert!(hair.earlier_dependencies().any(|s| s == StageId::HairFlyaway));
-        assert!(!hair.earlier_dependencies().any(|s| s == StageId::FaceBlemishLegacy));
+        assert!(!hair.earlier_dependencies().any(|s| s == StageId::FaceBlemish));
     }
 }

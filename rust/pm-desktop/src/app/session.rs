@@ -261,6 +261,7 @@ impl PhotoSession {
             .and_then(|v| v.as_str())
             .hash(&mut h);
         photo.dcp_profile_path().hash(&mut h);
+        photo.global_lut_path().hash(&mut h);
         photo.lens_profile_override().hash(&mut h);
         let fp = h.finish();
         self.liquify_fp_cache = Some((self.edit, self.analysis_rev, fp));

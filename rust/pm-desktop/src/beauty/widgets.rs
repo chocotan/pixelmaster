@@ -193,7 +193,7 @@ pub(super) fn control_with_children(
                 }
                 ui.data_mut(|d| d.insert_temp(id, split));
                 if split {
-                    for (label, value) in ["左", "右"].into_iter().zip(&mut values) {
+                    for (label, value) in pair.labels.into_iter().zip(&mut values) {
                         if adjust::beauty_slider(
                             ui,
                             label,
@@ -262,7 +262,11 @@ pub(super) fn control_with_children(
         }
 
         let id = ui.id().with("details");
-        let mut open = force_open || ui.data(|d| d.get_temp::<bool>(id)).unwrap_or(false);
+        let mut open = ui.data(|d| d.get_temp::<bool>(id)).unwrap_or(false);
+        if force_open && !open {
+            open = true;
+            ui.data_mut(|d| d.insert_temp(id, true));
+        }
         let mut rect = Rect::NOTHING;
         let details =
             (!c.children.is_empty() && matches!(c.kind, Kind::Slider)).then_some(&mut rect);
@@ -582,6 +586,7 @@ pub(super) fn skin_texture_presets(
     controls: &[Control],
     p: &mut AdjustParams,
     comparing: bool,
+    header_rect: Option<Rect>,
 ) -> Option<&'static str> {
     if controls.first()?.texture_channel != Some(FaceEdit::GLOSS) {
         return None;
@@ -594,7 +599,16 @@ pub(super) fn skin_texture_presets(
     let mut changed = None;
     ui.push_id("skin-texture-presets", |ui| {
         if selected.is_none() {
-            ui.small(tr("自定义"));
+            if let Some(rect) = header_rect {
+                let palette = Palette::get(ui.ctx());
+                ui.painter().text(
+                    rect.right_center(),
+                    Align2::RIGHT_CENTER,
+                    tr("自定义"),
+                    FontId::proportional(11.),
+                    palette.accent,
+                );
+            }
         }
         ui.add_enabled_ui(enabled, |ui| {
             let width = ((ui.available_width() - 12.) / 4.).max(20.);

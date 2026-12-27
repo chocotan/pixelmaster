@@ -103,6 +103,12 @@ pub trait RenderBackend: RawDenoiseBackend {
     fn trim_vram(&self, _aggressive: bool) -> Result<()> {
         unsupported("VRAM trimming")
     }
+    fn trim_vram_for_export(&self) -> Result<()> {
+        self.trim_vram(false)
+    }
+    fn gpu_budget_owner_id(&self) -> Option<String> {
+        None
+    }
     fn source_rgb_statistics(
         &self,
         _region: SourceRgbStatisticsRegion,
@@ -119,6 +125,12 @@ pub trait RenderBackend: RawDenoiseBackend {
         _points: &[(f32, f32)],
     ) -> Result<()> {
         unsupported("local curves")
+    }
+    fn set_local_pro_grading(
+        &self,
+        _bank: &crate::local_pro_grading::LocalProGradingBank,
+    ) -> Result<()> {
+        Ok(())
     }
     fn set_face_mask_rgba(&self, _width: u32, _height: u32, _rgba: &[u8]) -> Result<()> {
         unsupported("face masks")
@@ -188,6 +200,9 @@ pub trait RenderBackend: RawDenoiseBackend {
     ) -> Result<()> {
         unsupported("custom mask banks")
     }
+    fn set_custom_mask_raster_planes(&self, _packed_planes: &[u8]) -> Result<()> {
+        Ok(())
+    }
     fn set_custom_mask_document_for_crop(
         &self,
         _document: CustomMaskDocument,
@@ -215,6 +230,16 @@ pub trait RenderBackend: RawDenoiseBackend {
     fn set_optical_lut(
         &self,
         _lut: Option<&pm_render_contract::OpticalCorrectionLut>,
+    ) -> Result<()> {
+        Ok(())
+    }
+    fn set_global_lut_path(&self, _path: Option<&std::path::Path>) -> Result<()> {
+        Ok(())
+    }
+    fn set_creative_look_source(
+        &self,
+        _path: Option<&std::path::Path>,
+        _raw_meta: Option<&crate::dcp::RawColorMeta>,
     ) -> Result<()> {
         Ok(())
     }

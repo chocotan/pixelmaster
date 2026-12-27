@@ -18,7 +18,7 @@ use super::{
 pub(crate) struct DraftL1L2Cache {
     pub(crate) key: String,
     pub(crate) strengths: [f32; COUNT],
-    pub(crate) sub_key: [u32; 16],
+    pub(crate) sub_key: [u32; 24],
     pub(crate) keep_tex_q: u32,
     pub(crate) width: u32,
     pub(crate) height: u32,
@@ -35,7 +35,7 @@ pub(crate) struct InteractiveWarpBase {
     pub(crate) mask_key: String,
     pub(crate) non_warp_l3_sig: u64,
     pub(crate) strengths: [f32; COUNT],
-    pub(crate) sub_key: [u32; 16],
+    pub(crate) sub_key: [u32; 24],
     pub(crate) keep_tex_q: u32,
     pub(crate) model_generation: u64,
     pub(crate) model_stamps_sig: u64,

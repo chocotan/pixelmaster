@@ -111,89 +111,130 @@ def bundle_linux(binary: Path, out_dir: Path) -> list[str]:
     return sorted(seen)
 
 
-def get_macos_install_id(binary: Path) -> str | None:
-    out = run(["otool", "-D", str(binary)], capture=True)
-    lines = [ln.strip() for ln in out.splitlines() if ln.strip()]
-    return lines[1] if len(lines) >= 2 else None
+def probe_native(library: Path, app_dir: Path) -> None:
+    # Keep loads out of the packager process and exclude developer search paths.
+    probe = """
+import ctypes, os, sys
+library, app_dir = sys.argv[1:]
+if os.name == 'nt':
+    # DLL_LOAD_DIR | USER_DIRS | SYSTEM32; retain the cookie throughout the probe.
+    cookie = os.add_dll_directory(app_dir)
+    dll = ctypes.CDLL(library, winmode=0xD00)
+else:
+    dll = ctypes.CDLL(library)
+if 'onnxruntime' in os.path.basename(library).lower():
+    dll.OrtGetApiBase.restype = ctypes.c_void_p
+    if not dll.OrtGetApiBase():
+        raise RuntimeError('OrtGetApiBase returned null')
+else:
+    if os.name == 'nt':
+        getattr(dll, 'libraw_open_wfile')
+    dll.libraw_version.restype = ctypes.c_char_p
+    print('LibRaw', dll.libraw_version().decode('ascii'))
+"""
+    env = {k: v for k, v in os.environ.items() if not k.startswith("DYLD_")}
+    subprocess.run(
+        [sys.executable, "-I", "-c", probe, str(library.resolve()), str(app_dir.resolve())],
+        cwd=app_dir, env=env, check=True,
+    )
+    print(f"[deps] Verified native load: {library}", flush=True)
 
 
-def parse_otool(binary: Path) -> list[str]:
-    self_id = get_macos_install_id(binary)
-    out = run(["otool", "-L", str(binary)], capture=True)
-    deps: list[str] = []
-    for line in out.splitlines()[1:]:
-        line = line.strip()
-        if not line:
-            continue
-        path = line.split(" (", 1)[0].strip()
-        if self_id and path == self_id:
-            continue
-        deps.append(path)
-    return deps
+def macos_load_commands(binary: Path) -> tuple[list[str], list[str]]:
+    out = run(["otool", "-arch", "arm64", "-l", str(binary)], capture=True)
+    deps, rpaths = [], []
+    for cmd, value in re.findall(
+        r"\bcmd (LC_\w+)\s+cmdsize \d+\s+(?:name|path) (.+?) \(offset \d+\)", out
+    ):
+        if cmd == "LC_RPATH":
+            rpaths.append(value)
+        elif cmd.endswith("_DYLIB") and cmd != "LC_ID_DYLIB":
+            deps.append(value)
+    expected = re.findall(r"\bcmd LC_(?!ID_DYLIB)(?:\w+_DYLIB|RPATH)\b", out)
+    if len(expected) != len(deps) + len(rpaths) or (not deps and "LC_ID_DYLIB" not in out):
+        raise RuntimeError(f"Cannot read arm64 load commands from {binary}")
+    return deps, rpaths
 
 
-def is_macos_non_system(dep: str) -> bool:
-    if dep.startswith(MACOS_SYSTEM_PREFIXES):
-        return False
-    if dep.startswith(("@loader_path/", "@rpath/", "@executable_path/")):
-        return False
-    return dep.startswith("/")
+def macos_path(value: str, loader: Path, binary: Path) -> Path:
+    head, _, tail = value.partition("/")
+    if head == "@loader_path":
+        return loader.parent / tail
+    if head == "@executable_path":
+        return binary.parent / tail
+    if not Path(value).is_absolute():
+        raise RuntimeError(f"Unsupported macOS install path {value} in {loader}")
+    return Path(value)
 
 
-def bundle_macos(binary: Path, out_dir: Path) -> list[str]:
+def resolve_macos(dep: str, loader: Path, binary: Path, rpaths: list[Path]) -> Path | None:
+    if dep.startswith("@rpath/"):
+        candidates = [root / dep.removeprefix("@rpath/") for root in rpaths]
+    else:
+        candidates = [macos_path(dep, loader, binary)]
+    for candidate in candidates:
+        path = candidate.resolve()
+        if dep.startswith(MACOS_SYSTEM_PREFIXES) and str(path).startswith(MACOS_SYSTEM_PREFIXES):
+            return None  # System images can live only in the dyld shared cache.
+        if path.is_file():
+            return path
+    raise RuntimeError(f"Unresolved macOS import {dep} in {loader}; searched {candidates}")
+
+
+def bundle_macos(binary: Path, out_dir: Path, ort_dir: Path | None = None) -> list[str]:
     out_dir.mkdir(parents=True, exist_ok=True)
-    os.chmod(binary, 0o755)
-    copied: dict[str, Path] = {}
-    queue: list[Path] = [binary]
-    visited: set[Path] = {binary.resolve()}
-
+    binary, out_dir = binary.resolve(), out_dir.resolve()
+    roots = [binary]
+    if ort_dir is not None:
+        roots.extend(p.resolve() for p in ort_dir.glob("*.dylib"))
+    staged = {p: p for p in roots}
+    queue = [(binary, [])]
     while queue:
-        cur = queue.pop(0)
-        for dep in parse_otool(cur):
-            if not is_macos_non_system(dep):
+        source, inherited = queue.pop(0)
+        dst = staged[source]
+        run(["lipo", str(source), "-verify_arch", "arm64"])
+        deps, paths = macos_load_commands(source)
+        rpaths = [macos_path(p, source, binary) for p in paths] + inherited
+        if source == binary:
+            queue.extend((p, rpaths) for p in roots[1:])
+        changes = []
+        for dep in deps:
+            lib = resolve_macos(dep, source, binary, rpaths)
+            if lib is None:
                 continue
-            dep_path = Path(dep)
-            if not dep_path.exists():
-                raise RuntimeError(f"Missing macOS dylib dependency {dep} referenced by {cur}")
-            name = dep_path.name
-            dst = out_dir / name
-            if name not in copied:
-                if dst.resolve() != dep_path.resolve():
-                    shutil.copy2(dep_path, dst, follow_symlinks=True)
-                    os.chmod(dst, 0o755)
-                copied[name] = dst
-                print(f"[deps]   bundled {name} <- {dep_path}", flush=True)
-            if dst.resolve() not in visited:
-                visited.add(dst.resolve())
-                queue.append(dst)
+            if lib not in staged:
+                target = out_dir / lib.name
+                if target in staged.values() or (target.exists() and target.resolve() != lib):
+                    raise RuntimeError(f"Conflicting macOS dylibs for {target}: {lib}")
+                if target != lib:
+                    shutil.copy2(lib, target)
+                staged[lib] = target
+                queue.append((lib, rpaths))
+            relative = "@loader_path/" + os.path.relpath(staged[lib], dst.parent)
+            if relative != dep:
+                changes.extend(["-change", dep, relative])
+        os.chmod(dst, 0o755)
+        if dst != binary:
+            changes.extend(["-id", f"@loader_path/{dst.name}"])
+        if changes:
+            run(["install_name_tool", *changes, str(dst)])
 
-    all_targets = [binary, *copied.values()]
-    if get_macos_install_id(binary):
-        run(["install_name_tool", "-id", f"@loader_path/{binary.name}", str(binary)])
-    for name, dst in copied.items():
-        run(["install_name_tool", "-id", f"@loader_path/{name}", str(dst)])
-
-    for target in all_targets:
-        for dep in parse_otool(target):
-            if is_macos_non_system(dep):
-                name = Path(dep).name
-                if name in copied:
-                    run(["install_name_tool", "-change", dep, f"@loader_path/{name}", str(target)])
-
-    for target in all_targets:
-        run(["codesign", "--remove-signature", str(target)])
+    targets = set(staged.values())
+    for target in targets:
+        deps, _ = macos_load_commands(target)
+        for dep in deps:
+            # All private edges must now resolve inside the package without build-host rpaths.
+            resolved = resolve_macos(dep, target, binary, [])
+            if resolved is not None and (not dep.startswith("@loader_path/") or resolved not in targets):
+                raise RuntimeError(f"External macOS dependency {dep} in {target}")
         run(["codesign", "--force", "--sign", "-", "--timestamp=none", str(target)])
         run(["codesign", "--verify", "--strict", str(target)])
-
-    for target in all_targets:
-        leftover = [d for d in parse_otool(target) if is_macos_non_system(d)]
-        if leftover:
-            raise RuntimeError(f"Unrewritten non-system dylibs in {target}: {leftover}")
-    print(
-        f"[deps] macOS @loader_path rewrite verified on {binary.name} ({len(copied)} deps bundled)",
-        flush=True,
-    )
-    return sorted(copied.keys())
+    for target in targets:
+        if target.name.startswith(("libraw.", "libraw_r.")):
+            probe_native(target, out_dir)
+    if ort_dir is not None:
+        probe_native(ort_dir / "libonnxruntime.dylib", out_dir)
+    return sorted(p.name for p in targets if p != binary)
 
 
 def _find_windows_crt_dir() -> Path:
@@ -210,18 +251,77 @@ def _find_windows_crt_dir() -> Path:
     raise RuntimeError("Visual C++ x64 redistributable CRT DLLs not found")
 
 
-def bundle_windows(out_dir: Path, notices_dir: Path | None = None) -> list[str]:
-    out_dir.mkdir(parents=True, exist_ok=True)
-    sdk = Path(os.environ["LIBRAW_DIR"])
-    crt = _find_windows_crt_dir()
-    bundled: list[str] = []
+def windows_sdk() -> tuple[Path, str]:
+    # Keep the complete-pair order in sync with rust/engine/build.rs.
+    if explicit := os.environ.get("LIBRAW_DIR"):
+        roots = [Path(explicit)]
+    else:
+        triplet = os.environ.get("VCPKG_DEFAULT_TRIPLET", "x64-windows")
+        candidates = (os.getenv("VCPKG_ROOT"), os.getenv("VCPKG_INSTALLATION_ROOT"), r"C:\vcpkg")
+        roots = [Path(root) / "installed" / triplet for root in candidates if root]
+    for root in roots:
+        if (root / "include/libraw/libraw.h").is_file():
+            for name in ("libraw", "raw", "raw_r"):
+                if (root / f"lib/{name}.lib").is_file() and (root / f"bin/{name}.dll").is_file():
+                    return root.resolve(), f"{name}.dll"
+    raise RuntimeError(f"No complete Windows LibRaw SDK (header/import library/DLL) in {roots}")
 
-    for dll in (sdk / "bin/libraw.dll", *sorted(crt.glob("*.dll"))):
-        if not dll.is_file():
-            raise FileNotFoundError(f"Required Windows DLL missing: {dll}")
+
+def windows_imports(binary: Path) -> set[str]:
+    # MSVC /DEPENDENTS includes the delay-load table as well as normal imports.
+    output = subprocess.check_output(
+        ["dumpbin", "/nologo", "/headers", "/dependents", str(binary)],
+        env={**os.environ, "VSLANG": "1033"}, text=True, errors="replace",
+    )
+    if not re.search(r"(?im)^\s*8664\s+machine\s+\(x64\)", output):
+        raise RuntimeError(f"Expected Windows x64 PE image: {binary}")
+    return {name.lower() for name in re.findall(r"(?im)^[ \t]+(\S[^\r\n]*?\.dll)[ \t]*$", output)}
+
+
+def bundle_windows(
+    binary: Path, out_dir: Path, notices_dir: Path | None = None, ort_dir: Path | None = None
+) -> list[str]:
+    out_dir.mkdir(parents=True, exist_ok=True)
+    sdk, raw_name = windows_sdk()
+    crt = _find_windows_crt_dir()
+    system = Path(os.environ["SystemRoot"]) / "System32"
+    for dll in (sdk / "bin" / raw_name, *sorted(crt.glob("*.dll"))):
         shutil.copy2(dll, out_dir / dll.name)
-        bundled.append(dll.name)
-        print(f"[deps]   bundled {dll.name}", flush=True)
+
+    queue = [binary, *out_dir.glob("*.dll")]
+    if ort_dir is not None:
+        queue.extend(ort_dir.glob("*.dll"))
+    checked = set()
+    while queue:
+        image = queue.pop(0)
+        if image in checked:
+            continue
+        checked.add(image)
+        imports = windows_imports(image)
+        if image == binary and imports.intersection({"libraw.dll", "raw.dll", "raw_r.dll"}) != {raw_name}:
+            raise RuntimeError(f"{image} does not import the selected {sdk}/bin/{raw_name}: {imports}")
+        for name in sorted(imports):
+            if Path(name).name != name:
+                raise RuntimeError(f"Invalid Windows import {name!r} in {image}")
+            if (out_dir / name).is_file() or (image.parent == ort_dir and (image.parent / name).is_file()):
+                continue
+            if name.startswith(("api-ms-win-", "ext-ms-win-")):
+                continue
+            if image.name.lower() == "onnxruntime_providers_cuda.dll" and re.fullmatch(
+                r"nvcuda\.dll|(?:cu(?:blas(?:lt)?|dnn\w*|dart|fft|rand|solver|sparse)|nvrtc\w*)64_[\d_]+\.dll", name
+            ):
+                print(f"[deps] Optional CUDA provider requires external {name}", flush=True)
+                continue
+            if (system / name).is_file() and not name.startswith(("vcruntime", "msvcp1", "vcomp1")):
+                continue
+            # Only source transitive redistributables from the selected SDK or MSVC redist.
+            source = sdk / "bin" / name
+            if name == "vcomp140.dll" and not source.is_file():
+                source = crt.with_suffix(".OpenMP") / name
+            if not source.is_file():
+                raise RuntimeError(f"Unresolved Windows import {name} in {image}")
+            shutil.copy2(source, out_dir / name)
+            queue.append(out_dir / name)
 
     notice_target = notices_dir if notices_dir is not None else out_dir
     notice_target.mkdir(parents=True, exist_ok=True)
@@ -230,23 +330,10 @@ def bundle_windows(out_dir: Path, notices_dir: Path | None = None) -> list[str]:
         if src.is_file():
             shutil.copy2(src, notice_target / f"LibRaw-{notice}.txt")
 
-    # Verify in a short-lived child process so Windows releases libraw.dll before staging cleanup.
-    probe = (
-        "import ctypes, os, sys; "
-        "d = sys.argv[1]; "
-        "os.add_dll_directory(d); "
-        "raw = ctypes.CDLL(os.path.join(d, 'libraw.dll')); "
-        "raw.libraw_version.restype = ctypes.c_char_p; "
-        "print(raw.libraw_version().decode('ascii'))"
-    )
-    version = subprocess.check_output(
-        [sys.executable, "-c", probe, str(out_dir.resolve())],
-        text=True,
-        encoding="utf-8",
-    ).strip()
-    print(f"[deps] Verified Windows LibRaw {version} in {out_dir}", flush=True)
-
-    return sorted(bundled)
+    probe_native(out_dir / raw_name, out_dir)
+    if ort_dir is not None:
+        probe_native(ort_dir / "onnxruntime.dll", out_dir)
+    return sorted(p.name for p in checked if p != binary)
 
 
 def main() -> int:
@@ -266,7 +353,7 @@ def main() -> int:
     elif args.platform == "macos":
         bundle_macos(binary, out_dir)
     else:
-        bundle_windows(out_dir)
+        bundle_windows(binary, out_dir)
     return 0
 
 
