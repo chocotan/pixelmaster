@@ -1,6 +1,6 @@
 use pm_ai::body_parser::{FineSemantic, LocalToneSemantic as Sem, LOCAL_TONE_PERSON_SLOTS};
 
-use crate::retouch::features::{Context, MaskMode, Roi};
+use crate::retouch::features::{Context, FootSide, MaskMode, Roi};
 
 const CORE_NEIGHBOR_DIRS: [(isize, isize); 8] = [
     (-1, 0), (1, 0), (0, -1), (0, 1), (-1, -1), (1, -1), (-1, 1), (1, 1),
@@ -87,6 +87,45 @@ impl Context {
                     // to full body.rect when a valid person skeleton simply has hidden/cropped wrists.
                     if let Some(body) = self.bodies.iter().find(|r| r.slot == slot) {
                         rois.push(standard_roi(body.rect, slot, Sem::BodySkin));
+                    }
+                }
+            }
+            rois
+        })
+    }
+
+    pub(super) fn foot_rois(&self) -> &[Roi] {
+        self.feet.get_or_init(|| {
+            let a = &self.analysis;
+            let sx = a.source_width as f64 / a.proxy_width as f64;
+            let sy = a.source_height as f64 / a.proxy_height as f64;
+            let mut rois = Vec::new();
+            for slot in 0..self.slot_count() {
+                if self.active_slot_face(slot).is_none() { continue; }
+                // Fine parts work without a pose on close-ups. Never substitute a body rectangle.
+                let Some(fine) = a.fine_masks[slot].as_deref() else { continue };
+                let [l, t, r, b] = fine.rect;
+                let mut bounds = [[r, b, 0, 0]; 2];
+                for y in t..b.min(a.proxy_height) {
+                    for x in l..r.min(a.proxy_width) {
+                        let i = y as usize * a.proxy_width as usize + x as usize;
+                        let Some((side, _)) = self.foot_pixel(slot, i) else { continue };
+                        let rect = &mut bounds[side as usize];
+                        rect[0] = rect[0].min(x);
+                        rect[1] = rect[1].min(y);
+                        rect[2] = rect[2].max(x + 1);
+                        rect[3] = rect[3].max(y + 1);
+                    }
+                }
+                for side in [FootSide::Left, FootSide::Right] {
+                    let [l, t, r, b] = bounds[side as usize];
+                    if l >= r || t >= b { continue; }
+                    let src = [l as f64 * sx, t as f64 * sy, r as f64 * sx, b as f64 * sy];
+                    if let Some(rect) = self.project(src, 1.35) {
+                        rois.push(Roi {
+                            mode: MaskMode::FootLowerLegClean(side),
+                            ..standard_roi(rect, slot, Sem::BodySkin)
+                        });
                     }
                 }
             }

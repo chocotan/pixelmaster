@@ -310,10 +310,9 @@ pub(crate) fn enabled_with_analysis(
     dir: Option<&Path>,
     analysis: Option<&pm_ai::analyzer::PhotoAnalysis>,
 ) -> bool {
-    p.retouch_foot_veins != 0.0
-        || released_degrees_with_analysis(p, dir, analysis)
-            .iter()
-            .any(|&d| d != 0.0)
+    released_degrees_with_analysis(p, dir, analysis)
+        .iter()
+        .any(|&d| d != 0.0)
 }
 
 pub(crate) fn native_params_with_analysis(
@@ -488,8 +487,7 @@ fn map_degrees(
 }
 
 pub(crate) fn enabled_with_dir(p: &AdjustParams, dir: Option<&Path>) -> bool {
-    // Keep an unsupported request active without probing other models before validation.
-    p.retouch_foot_veins != 0.0 || released_degrees(p, dir).iter().any(|&d| d != 0.0)
+    released_degrees(p, dir).iter().any(|&d| d != 0.0)
 }
 
 pub(crate) fn l1_params(p: &AdjustParams) -> AdjustParams {

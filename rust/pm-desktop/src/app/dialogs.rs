@@ -200,6 +200,7 @@ fn count_beauty_skin_diffs(s: &AdjustParams, b: &AdjustParams) -> usize {
             retouch_eyelid_lateral_length,
             retouch_hand_veins,
             retouch_hand_neutral,
+            retouch_foot_veins,
             retouch_hair_part,
             retouch_hair_remove,
             retouch_hair_remove_bg,
@@ -222,7 +223,7 @@ fn count_beauty_skin_diffs(s: &AdjustParams, b: &AdjustParams) -> usize {
 
 fn copy_beauty_skin(dst: &mut AdjustParams, src: &AdjustParams) {
     // Deliberately excludes `active_face`, `skin_texture_overrides` (face-ID bound),
-    // retired `retouch_foot_veins`, `retouch_eyelid_tape*`, and legacy fields.
+    // retired `retouch_eyelid_tape*`, and legacy fields.
     copy_fields!(
         dst,
         src,
@@ -316,6 +317,7 @@ fn copy_beauty_skin(dst: &mut AdjustParams, src: &AdjustParams) {
             retouch_eyelid_lateral_length,
             retouch_hand_veins,
             retouch_hand_neutral,
+            retouch_foot_veins,
             retouch_hair_part,
             retouch_hair_remove,
             retouch_hair_remove_bg,
@@ -1774,7 +1776,7 @@ impl Desktop {
                         group_label("人像美肤与去瑕", counts.beauty_skin),
                     )
                     .on_hover_text(crate::i18n::tr(
-                        "磨皮、祛斑祛痘、祛纹、眼部、牙齿、头发柔顺/去碎发、衣服去褶皱",
+                        "磨皮、祛斑祛痘、祛纹、眼部、牙齿、头发柔顺/去碎发、手足美化、衣服去褶皱",
                     ));
                     ui.checkbox(
                         &mut g.beauty_makeup,

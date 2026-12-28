@@ -36,11 +36,11 @@
     "glasses_glare": {
       "model": {
         "bytes": 17604263,
-        "sha256": "e2d8f2e010466ebac4d33ed6d2e570e25f01f2ac45d84c49c6653e9715aa7a9b"
+        "sha256": "04fb07ea6415b756b0cfe824b4b8c9f8196542944e727c65f6285211976ffab3"
       },
       "report": {
-        "bytes": 2969,
-        "sha256": "62397d6646d210653e1b5db0a836a5bec0a89cae0e510b677e49a549001d67b0"
+        "bytes": 945,
+        "sha256": "42349be98a97ab2142c263b02076f1aec4aed8d9e0013d5f13e56d94b29bb2be"
       }
     },
     "armpit_fold": {
@@ -65,18 +65,18 @@
     },
     "stretch_marks": {
       "model": {
-        "bytes": 4095482,
-        "sha256": "bb175fd6189eadf9ff15feb410c4421f5e34000687b8dc55ba692c6f021a547d"
+        "bytes": 3878435,
+        "sha256": "b712c69105279adbc908bd5a5405c6189921d2ac8e8db5bbd59998275b29837a"
       },
       "report": {
-        "bytes": 718,
-        "sha256": "556670b1b4cd1f5e3fdaba273ccd1642848e36fcbc1845553904bdece2747d35"
+        "bytes": 531,
+        "sha256": "08239ab8136044c08957726369635abc296186bec70f29594aabec2ab0c0fd85"
       }
     },
     "tattoo_remove": {
       "model": {
-        "bytes": 8844616,
-        "sha256": "5632befe4e3f02b416398e69367638f7c1f4ea88d6048bc4aed14d522aa06ce8"
+        "bytes": 8627594,
+        "sha256": "20f0e73f7d40cd1aa7bf515e535b188f96bfbafbdc6623a4a55fd41aab0fb820"
       },
       "report": {
         "bytes": 2978,
@@ -175,12 +175,12 @@
     },
     "hair_col_neg": {
       "model": {
-        "bytes": 8843733,
-        "sha256": "0c5e823990a3e589dc765a7d5da4513aa05b8850c9c64522bc9a9d20f857b380"
+        "bytes": 5446392,
+        "sha256": "5ad2220682166b5a7075b52ebae105760e3e58c2aa34343a700b0f8ca3a538be"
       },
       "report": {
-        "bytes": 3052,
-        "sha256": "9e8c7316c3cfd580d9cc4ce3883681cd735026b08c2e2f41ef9724a090c9ef1e"
+        "bytes": 747,
+        "sha256": "57b4403527f0e2d1aacc301f370a27cddcec94982e1d52826d71616c3cd24fd3"
       }
     },
     "hair_col_pos": {
@@ -215,8 +215,8 @@
     },
     "hair_part": {
       "model": {
-        "bytes": 8843733,
-        "sha256": "5fae7741d3352bd1952dbae98c3b1a35868eb9251bfd0941be1af2aeb4f6a249"
+        "bytes": 2481450,
+        "sha256": "4151c72fbe509e901d1f4b7a57d9fab91a7e28ae9688a1b38da2d76115762d94"
       },
       "report": {
         "bytes": 3093,
@@ -225,8 +225,8 @@
     },
     "hair_strand": {
       "model": {
-        "bytes": 8843733,
-        "sha256": "6cdc1894f7f9e4577f5c15ea74b58218e7da267c02458d3034f3ab9ef91cf513"
+        "bytes": 3136234,
+        "sha256": "3a2f7c088ff382b254096eb8ab7ff8ee69ff26dea8c404c515536b1dda355046"
       },
       "report": {
         "bytes": 3020,
@@ -265,12 +265,12 @@
     },
     "makeup_removal": {
       "model": {
-        "bytes": 8843733,
-        "sha256": "1690530ea192ce19ae66c82b03cad1dcab702ff9591b99e19f0c6e70b820376a"
+        "bytes": 3868406,
+        "sha256": "f29f5aeb8a586d4e1ec545cb8eace68ed1cda89a560ac3af8baec48d11971bd7"
       },
       "report": {
-        "bytes": 3100,
-        "sha256": "88d311324d7a8b32d9467579f7fca46de17c80fba79480817a796d03615c8fad"
+        "bytes": 645,
+        "sha256": "4563ec41d85560b1597bdc3740fc4165dce510fa65b8262b596d15c59b8325c9"
       }
     },
     "plump": {
@@ -336,11 +336,11 @@
     "clothes_wrinkle_repair": {
       "model": {
         "bytes": 48829564,
-        "sha256": "929c0cf69d17b3165b8d98054990ab5ed383d027f3ee544391cdf5eb847e3436"
+        "sha256": "abcfc5a23ace0e63f608448258c6e55543d9cf65007d316b756f04f6a5f7237a"
       },
       "report": {
-        "bytes": 1354,
-        "sha256": "fcac57b3c64662501f4accd5641fafb537a66392b88961fa1908091d69ee8823"
+        "bytes": 2023,
+        "sha256": "e98d61c3a2e6be45d8d323ac925f79782ffaabece27ac73d662ead6b06f91cb5"
       }
     },
     "eye_bag": {

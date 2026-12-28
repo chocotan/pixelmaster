@@ -135,9 +135,9 @@ COMPANION_PINS: dict[str, tuple[int, str]] = {
     "face_neutral_gray_stereo.onnx": (10511209, "a964a03264a1ea3433f7b0792332de36c7e7dae22606bd070ee4b0759203121b"),
     "double_chin.template.bin": (1552, "47dac2f50869a85a6ecea8431af81a3fe616bd4b32249f699b3a089d828ec2cc"),
     "double_chin_fold.onnx": (10861018, "36a90182ba30b06c2b03f43871f80f3bf254dff45c3cb86683c741f4d476e8f2"),
-    "double_chin_shadow.onnx": (10861018, "5a4b0439d5439248cf18915073a7458a5aca757ae31262177487a1e3523e877b"),
+    "double_chin_shadow.onnx": (13515453, "25bc0806818dac2896d97296a50d891557ffc3b54a354eb06d4621d19fdfbe56"),
     "face_textured_smooth.template.json": (9000, "f4cbda0b91ae015d096c6cbf27e1151010e0649f703c4638b4d5ff151dec19c3"),
-    "face_wrinkles.onnx": (10514378, "5a52f9b910eda736826cd54ceae2e482d80d9389ae2d7708ace44821fb4f887d"),
+    "face_wrinkles.onnx": (10515205, "84aeeba82db32dcadb8b2562da26f54397e1a4e0d8af38520f3c90f7dc6ea09d"),
     "face_wrinkles.template.bin": (1552, "a3e2cb86380cf5050eac56c0430296f97be033de3f00fbbc8f53d92ee386cd06"),
 }
 

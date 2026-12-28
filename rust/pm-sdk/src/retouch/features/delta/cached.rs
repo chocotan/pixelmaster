@@ -287,7 +287,7 @@ pub(in crate::retouch) fn sparse_deltas_from_cached(
             let clip_rect_pre = [cl - reg_x0, ct - reg_y0, cr - reg_x0, cb - reg_y0];
             let target_gate_clip: Option<Vec<u8>> = if matches!(
                 roi.mode,
-                MaskMode::EyelidCrease | MaskMode::BodySkinFillInkHoles
+                MaskMode::EyelidCrease | MaskMode::BodySkinFillInkHoles | MaskMode::FootLowerLegClean(_)
             ) {
                 let mut g = vec![1u8; cw * ch];
                 let ox = (clip_rect_pre[0] + origin[0]) as f64;
@@ -298,6 +298,7 @@ pub(in crate::retouch) fn sparse_deltas_from_cached(
                         let gx = ox + dx as f64;
                         let pt = context.semantic_point(gx, gy);
                         let allow = match roi.mode {
+                            MaskMode::FootLowerLegClean(side) => pt.foot_lower_leg(roi.slot, side) > 0.0,
                             MaskMode::EyelidCrease => {
                                 !(pt.mask(roi.slot, 15) > 0.18
                                     || pt.mask(roi.slot, 16) > 0.12

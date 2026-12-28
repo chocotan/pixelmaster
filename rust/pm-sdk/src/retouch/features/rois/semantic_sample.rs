@@ -7,7 +7,7 @@ pub(super) use pm_render_contract::semantics::FACE_PROTECTION as FACIAL_FEATURE_
 
 use super::face_eye::eye_sclera_and_iris_core;
 use crate::retouch::dsp::{bilinear, smoothstep};
-use crate::retouch::features::{Context, MaskMode, Roi};
+use crate::retouch::features::{Context, FootSide, MaskMode, Roi};
 
 const EYE_SCLERA_EXCLUSION: [LocalToneSemantic; 4] = [
     LocalToneSemantic::FaceSkin,
@@ -81,6 +81,35 @@ impl Context {
             .max(smoothstep(0.70, 0.95, other as f32 / 255.0))
     }
 
+    /// Require a majority of the fine parser's probability on one anatomical side.
+    pub(super) fn foot_pixel(&self, slot: usize, i: usize) -> Option<(FootSide, u8)> {
+        use FineSemantic::*;
+        use LocalToneSemantic as Sem;
+        let px = self.slot_pixel(i, slot);
+        let body = px[Sem::BodySkin as usize];
+        if body <= 12 { return None; }
+        let fine = self.analysis.fine_masks[slot].as_deref()?;
+        let w = self.analysis.proxy_width as usize;
+        let sample = |part| fine.sample((i % w) as u32, (i / w) as u32, part);
+        let left = sample(LeftFoot).saturating_add(sample(LeftLowLeg));
+        let right = sample(RightFoot).saturating_add(sample(RightLowLeg));
+        if left.max(right) < 128 || left == right { return None; }
+
+        // Veto either side's footwear, including crossed legs, before interpolating coverage.
+        const VETO: u8 = 26; // 10% confidence
+        if [LeftShoe, RightShoe, LeftSock, RightSock, UpperCloth, LowerCloth]
+            .into_iter().any(|part| sample(part) >= VETO)
+            || [Sem::Clothes, Sem::Hair, Sem::AllFace].into_iter().any(|s| px[s as usize] >= VETO)
+            || (0..self.slot_count()).any(|s| {
+                s != slot && self.slot_pixel(i, s)[Sem::WholePerson as usize] >= VETO
+            })
+        {
+            return None;
+        }
+        let side = if left > right { FootSide::Left } else { FootSide::Right };
+        Some((side, body.min(left.max(right))))
+    }
+
     // x/y are output pixel indices in the full canvas, including region origin.
     pub(crate) fn mask(&self, x: f64, y: f64, slot: usize, semantic: usize) -> f32 {
         self.semantic_point(x, y).mask(slot, semantic)
@@ -146,8 +175,10 @@ impl Context {
                 m
             };
         }
-        let mut m = self.mask(x, y, roi.slot, roi.semantic);
+        let point = self.semantic_point(x, y);
+        let mut m = point.mask(roi.slot, roi.semantic);
         match roi.mode {
+            MaskMode::FootLowerLegClean(side) => point.foot_lower_leg(roi.slot, side),
             MaskMode::IncludeLips => {
                 // Lip wrinkle model (cw) uses face_seg mask that includes lips while excluding hair and background.
                 let lips = self
@@ -299,6 +330,18 @@ pub(in crate::retouch::features) struct SemanticPoint<'a> {
 }
 
 impl SemanticPoint<'_> {
+    pub(in crate::retouch::features) fn foot_lower_leg(&self, slot: usize, side: FootSide) -> f32 {
+        let values = self.indices.map(|i| match self.context.foot_pixel(slot, i) {
+            Some((owner_side, coverage)) if owner_side == side => coverage as f32 / 255.0,
+            _ => 0.0,
+        });
+        // Bilinear filtering must not extend support over a protected proxy pixel.
+        let nearest = usize::from(self.tx >= 0.5) + 2 * usize::from(self.ty >= 0.5);
+        if values[nearest] == 0.0 { return 0.0; }
+        let [a, b, c, d] = values;
+        bilinear_mix_f32(a, b, c, d, self.tx, self.ty)
+    }
+
     pub(in crate::retouch::features) fn garment(&self, planes: &[[u8; 3]]) -> [u8; 3] {
         let nearest = usize::from(self.tx >= 0.5) + 2 * usize::from(self.ty >= 0.5);
         if planes[self.indices[nearest]][0] == 0 {

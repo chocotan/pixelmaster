@@ -566,7 +566,10 @@ const STAGE_SPEC_LIST: &[StageSpec] = &[
         .with_warp_footprint(FOOTPRINT_EYE),
     roi_stage(S::BodySkinUnify, P::BodySkinUnify, D::BODY_SKIN, 512, 1.00, false, true)
         .with_gpu_fallback(),
-    roi_stage(S::FootVeins, P::FootVeins, D::BODY_SKIN, 512, 1.00, true, true),
+    // The 512-only compositor bypasses the native footwear and ownership gate.
+    roi_stage(S::FootVeins, P::FootVeins, D::BODY_SKIN, 512, 1.00, true, true)
+        .native_hd_roi()
+        .disable_gpu512(),
     roi_stage(S::StretchMarks, P::StretchMarks, D::BODY_SKIN, 512, 1.00, true, true),
     roi_stage(S::TeethRepair, P::TeethRepair, D::TEETH, 512, 1.00, false, false)
         .native_hd_roi()

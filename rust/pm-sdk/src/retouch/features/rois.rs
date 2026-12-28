@@ -98,8 +98,7 @@ impl Context {
             Some(S::BodyNeutralGray) => self.body_macro_rois(),
             Some(S::BodySkinUnify) => self.body_unify_rois(),
             Some(S::BodyBlemish | S::BodyBlemishDeep | S::StretchMarks) => self.body_blemish_rois(),
-            // Pending dedicated foot, leg and segmentation models: body tiles can affect arms and chest.
-            Some(S::FootVeins) => &[],
+            Some(S::FootVeins) => self.foot_rois(),
             Some(S::TattooRemove) => Self::derive_from_slice(
                 &self.tattoo_bodies,
                 self.body_medium_tile_rois(),

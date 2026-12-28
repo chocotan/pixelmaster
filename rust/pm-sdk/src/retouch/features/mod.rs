@@ -78,13 +78,15 @@ pub(super) fn shape_warp_active(p: &AdjustParams) -> bool {
         || p.keystone_v != 0.0
         || p.keystone_h != 0.0
 }
-/// Check unsupported controls before model lookup or cache reuse on non-neutral renders.
-pub fn validate_feature_geometry(p: &AdjustParams) -> Result<()> {
-    anyhow::ensure!(
-        p.retouch_foot_veins == 0.0,
-        "foot_veins is unavailable: the dedicated foot and leg pipeline is not installed. Set retouchFootVeins to 0 (脚部美化 → 脚部祛青筋 → 归零复位)."
-    );
+/// Retain the public availability check; no controls currently require a geometry veto.
+pub fn validate_feature_geometry(_p: &AdjustParams) -> Result<()> {
     Ok(())
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(in crate::retouch) enum FootSide {
+    Left,
+    Right,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -106,6 +108,7 @@ pub(in crate::retouch) enum MaskMode {
     NeckSkinClean,
     BodySkinClean,
     FaceRefClean,
+    FootLowerLegClean(FootSide),
 }
 
 impl MaskMode {
@@ -128,6 +131,7 @@ impl MaskMode {
             Self::NeckSkinClean => (15, 0),
             Self::BodySkinClean => (16, 0),
             Self::FaceRefClean => (17, 0),
+            Self::FootLowerLegClean(side) => (18, side as u64),
         }
     }
 }
@@ -205,6 +209,7 @@ pub(crate) struct Context {
     tattoo_bodies: std::sync::OnceLock<Vec<Roi>>,
     upper_bodies: std::sync::OnceLock<Vec<Roi>>,
     hands: std::sync::OnceLock<Vec<Roi>>,
+    feet: std::sync::OnceLock<Vec<Roi>>,
     #[allow(dead_code)]
     stretch_mark_rois: std::sync::OnceLock<Vec<Roi>>,
     eyes: Vec<Roi>,
@@ -395,6 +400,7 @@ impl Context {
             tattoo_bodies: std::sync::OnceLock::new(),
             upper_bodies: std::sync::OnceLock::new(),
             hands: std::sync::OnceLock::new(),
+            feet: std::sync::OnceLock::new(),
             stretch_mark_rois: std::sync::OnceLock::new(),
             eyes: vec![],
             undereye_rois: std::sync::OnceLock::new(),

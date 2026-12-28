@@ -550,20 +550,25 @@ fn rasterize_contour_band_512(pts194: &[[f32; 2]], m: &[f32; 6]) -> Vec<f32> {
     let indices = (159..165).chain(109..148);
     for idx in indices {
         let [px, py] = pts194[idx];
-        let cx = (m[0] * px + m[1] * py + m[2]) as i32;
-        let cy = (m[3] * px + m[4] * py + m[5]) as i32;
-        let y0 = (cy - 40).max(0) as usize;
-        let y1 = (cy + 40).min(sz as i32 - 1) as usize;
-        let x0 = (cx - 40).max(0) as usize;
-        let x1 = (cx + 40).min(sz as i32 - 1) as usize;
+        let cx_f = m[0] * px + m[1] * py + m[2];
+        let cy_f = m[3] * px + m[4] * py + m[5];
+        if !cx_f.is_finite() || !cy_f.is_finite() {
+            continue;
+        }
+        let cx = cx_f.clamp(-1e6, 1e6) as i32;
+        let cy = cy_f.clamp(-1e6, 1e6) as i32;
+        let y0 = (cy - 40).max(0);
+        let y1 = (cy + 40).min(sz as i32 - 1);
+        let x0 = (cx - 40).max(0);
+        let x1 = (cx + 40).min(sz as i32 - 1);
         if y0 > y1 || x0 > x1 {
             continue;
         }
-        for y in y0..=y1 {
+        for y in (y0 as usize)..=(y1 as usize) {
             let dy = (y as i32 - cy) as f32;
             let dy2 = dy * dy;
             let row = y * sz;
-            for x in x0..=x1 {
+            for x in (x0 as usize)..=(x1 as usize) {
                 let dx = (x as i32 - cx) as f32;
                 let d2 = dx * dx + dy2;
                 if (r_in_sq..=r_out_sq).contains(&d2) {

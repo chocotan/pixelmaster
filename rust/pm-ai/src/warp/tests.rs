@@ -229,6 +229,25 @@ use super::face::*;
     }
 
     #[test]
+    fn tight_temple_allows_brow_tail_retraction_but_blocks_extension() {
+        let mut face = synthetic_face(106);
+        let tail = face.landmarks[101];
+        // 8 px of clearance is below 15% of the 67 px brow length.
+        face.landmarks[17][0] = tail[0] + 8.0;
+        let shift = |brow_tail_right| {
+            let params = LiquifyParams { brow_tail_right, ..Default::default() };
+            build_anchors(&face, &params)
+                .into_iter()
+                .find(|(origin, _)| *origin == tail)
+                .map_or([0.0; 2], |(_, target)| sub(target, tail))
+        };
+
+        let inward = shift(-100.0);
+        assert!(inward[0] < -1.0 && len(inward) <= 0.55 * 8.0, "{inward:?}");
+        assert_eq!(shift(100.0), [0.0; 2]);
+    }
+
+    #[test]
     fn each_control_behaves_anatomically_and_stays_bounded() {
         let face = synthetic_face(106);
         let nose = LiquifyParams {

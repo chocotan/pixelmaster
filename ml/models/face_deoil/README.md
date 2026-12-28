@@ -1,5 +1,9 @@
 # `face_deoil` — 面部去油光 模型训练指南
 
+## 无修图教师的物理配对实验
+
+[独立任务说明](../../tasks/face_deoil/physics/README.md)：使用经授权的底图和在线合成的已知镜面增量，从随机权重训练。定位和解析仅用于对齐与保护。开发验证用独立分组底图，去油光教师和现役学生只作离线对照。沿用 PM 的 `rgb_skin → signed_residual` 减法合同，实验不替换现役权重。
+
 ## FaceDeoil-Residual-V2 研究接口
 
 现行[网络](../../v2/face_deoil/FaceDeoil-Residual-V2/face_deoil/model.py)和[损失](../../v2/face_deoil/FaceDeoil-Residual-V2/face_deoil/loss.py)位于 `ml/face_deoil/FaceDeoil-Residual-V2/`。V2 采用 `rgb_skin` 输入和 `signed_residual` 输出，NCHW FP32，尺寸分别为 [1,4,640,512] 和 [1,3,640,512]。前三通道为 sRGB 编码值除以 255，第四通道为皮肤支持度。目标为同一原图与纯去油光成片的差值 `(原图 RGB8 − 成片 RGB8) / 255`。标签和输入必须同坐标并按主体隔离划分。

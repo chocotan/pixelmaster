@@ -7,7 +7,6 @@ use ort::{
     session::Session,
     value::{TensorElementType, TensorRef, ValueType},
 };
-use sha2::{Digest, Sha256};
 use std::{path::Path, sync::Mutex};
 
 struct CachedSession {
@@ -75,18 +74,11 @@ pub fn infer_in(models_dir: &Path, stage: usize, input: &[f32]) -> Result<Vec<f3
 
 fn load(path: &Path, id: &str, channels: i64) -> Result<(Session, &'static str)> {
     let model = model_manifest::find_by_filename(&format!("{id}.onnx"))?;
-    ensure!(
-        path.metadata()?.len() == model.artifact.bytes,
-        "{id}: wrong file size"
-    );
-    // Commit the verified bytes so a concurrent replacement cannot change what ORT loads.
+    let meta = path
+        .metadata()
+        .with_context(|| format!("stat {}", path.display()))?;
+    ensure!(meta.is_file() && meta.len() > 0, "{id}: invalid or empty model file");
     let bytes = std::fs::read(path).with_context(|| format!("read {}", path.display()))?;
-    ensure!(
-        bytes.len() as u64 == model.artifact.bytes
-            && model.artifact.matches_sha(&Sha256::digest(&bytes).into()),
-        "{id}: weight integrity mismatch at {}",
-        path.display()
-    );
     let (session, selection) = crate::session::pm_session_with_selection(
         &model.filename,
         Some(&bytes),

@@ -78,7 +78,7 @@ impl PresetGroups {
         (Self::RESHAPE, "面部重塑", "脸型预设、瘦脸、五官微调、3D 塑颜、对称液化"),
         (Self::EYES_TEETH, "表情、眼神与美牙", "微笑嘴角、牙齿美化、眼睛对称、亮眼、红血丝、眼神光"),
         (Self::MAKEUP_HAIR, "妆容与美发", "立体妆容、主题/口红/腮红/美瞳、发缝/碎发、柔顺、发色"),
-        (Self::BODY_CLOTHES, "全身美型与去褶", "AI 塑形、长腿瘦腰、手部美化、衣物去褶皱"),
+        (Self::BODY_CLOTHES, "全身美型与去褶", "AI 塑形、长腿瘦腰、手足美化、衣物去褶皱"),
     ];
 
     #[inline]
@@ -341,7 +341,7 @@ fn modular_edit_group(key: &str) -> Option<PresetGroups> {
 }
 
 /// Active portrait beauty keys allowed in `EditPreset::beauty`.
-/// Strictly excludes retired/blocked/legacy/per-photo fields (`retouchFootVeins`, `retouchEyelidTape*`,
+/// Strictly excludes retired/blocked/legacy/per-photo fields (`retouchEyelidTape*`,
 /// `qwc`, `blemish`, `retouchBlemishLegacy`, `retouchBlemishTexture`, `keepTexture`,
 /// `faceSkinUniform`, `retouchTeethRepair`, `activeFace`, `skinTextureOverrides`).
 fn beauty_group_for_key(key: &str) -> Option<PresetGroups> {
@@ -622,6 +622,7 @@ fn beauty_group_for_key(key: &str) -> Option<PresetGroups> {
         key,
         "retouchHandVeins"
             | "retouchHandNeutral"
+            | "retouchFootVeins"
             | "bodySlim"
             | "bodySlimInc"
             | "bodyFluency"
@@ -1004,7 +1005,7 @@ impl EditPreset {
 
     /// Applies this preset over `(base_params, base_curves)` at `strength` percent (`0..=150`),
     /// adapting RAW↔JPEG WB & chroma denoise cleanly, preserving destination curves when
-    /// `include_curves == Some(false)`, and preventing `MakeupPresetsV2` / `foot_veins` conflicts.
+    /// `include_curves == Some(false)`, and preventing `MakeupPresetsV2` conflicts with legacy makeup.
     pub fn apply_with_strength(
         &self,
         base_params: AdjustParams,
@@ -1031,7 +1032,6 @@ impl EditPreset {
         }
         let mut full: AdjustParams = serde_json::from_value(Value::Object(values))?;
         // Never allow a preset to enable blocked/disabled endpoints on the destination.
-        full.retouch_foot_veins = base_params.retouch_foot_veins;
         full.retouch_eyelid_tape = base_params.retouch_eyelid_tape;
         full.retouch_eyelid_tape_left = base_params.retouch_eyelid_tape_left;
         full.retouch_eyelid_tape_right = base_params.retouch_eyelid_tape_right;
@@ -1807,6 +1807,7 @@ fn interpolate_params(base: &AdjustParams, full: &AdjustParams, t: f32) -> Adjus
     l!(hair_color_amount, 0.0, 100.0);
     l!(retouch_hand_veins, 0.0, 100.0);
     l!(retouch_hand_neutral, 0.0, 100.0);
+    l!(retouch_foot_veins, 0.0, 100.0);
     l!(body_slim, -100.0, 100.0);
     l!(body_slim_inc, 0.0, 100.0);
     l!(body_fluency, 0.0, 100.0);

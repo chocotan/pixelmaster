@@ -130,6 +130,7 @@ pub(in crate::retouch) fn high_res_roi_details<'a>(
         StageId::BodyBlemish,
         StageId::HandVeins,
         StageId::HandNeutral,
+        StageId::FootVeins,
         StageId::EyeRedness,
         StageId::EyeWhiten,
         StageId::EyelidEnhance,

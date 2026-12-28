@@ -2,6 +2,68 @@ use super::*;
 use super::super::tests::{analysis, synthetic_cache};
 
 #[test]
+fn foot_rois_isolate_bare_sides_and_owners_without_a_pose() -> Result<()> {
+    use super::super::FootSide;
+    use pm_ai::body_parser::{FineMasks, FineSemantic as Fine, LocalToneSemantic as Sem};
+    use pm_render_contract::semantics::{BANK_STRIDE, SEMANTICS_PER_SLOT};
+
+    let params = AdjustParams { retouch_foot_veins: 80.0, ..Default::default() };
+    let stage = StageId::FootVeins.index();
+    let mut a = (*analysis(64, 64)).clone();
+    a.context.faces.clear();
+    a.slot_faces = [-1; 4];
+    assert!(Context::new(Arc::new(a.clone()), &params, (64, 64))?.rois(stage).is_empty());
+
+    let mut fine = FineMasks { rect: [24, 34, 40, 54], data: vec![0; 16 * 20 * Fine::COUNT] };
+    for (i, parts) in fine.data.chunks_exact_mut(Fine::COUNT).enumerate() {
+        let part = match (i % 16 < 8, i / 16 < 12) {
+            (true, true) => Fine::LeftLowLeg,
+            (true, false) => Fine::LeftFoot,
+            (false, true) => Fine::RightLowLeg,
+            (false, false) => Fine::RightFoot,
+        };
+        parts[part as usize] = 255;
+    }
+    for (row, guard) in [Fine::LeftShoe, Fine::RightShoe, Fine::LeftSock, Fine::RightSock,
+        Fine::UpperCloth, Fine::LowerCloth].into_iter().enumerate() {
+        fine.data[((row + 3) * 16 + 3) * Fine::COUNT + guard as usize] = 255;
+    }
+    a.fine_masks.masks[0] = Some(Arc::new(fine));
+    let bank = a.local_tone_bank.as_mut().unwrap();
+    bank[(43 * 64 + 27) * BANK_STRIDE + Sem::Clothes as usize] = 255;
+    bank[(44 * 64 + 27) * BANK_STRIDE + SEMANTICS_PER_SLOT + Sem::WholePerson as usize] = 255;
+    let mut other = FineMasks { rect: [42, 48, 46, 52], data: vec![0; 16 * Fine::COUNT] };
+    for (i, parts) in other.data.chunks_exact_mut(Fine::COUNT).enumerate() {
+        parts[Fine::RightFoot as usize] = 255;
+        let px = (48 + i / 4) * 64 + 42 + i % 4;
+        bank[px * BANK_STRIDE + SEMANTICS_PER_SLOT + Sem::BodySkin as usize] = 255;
+    }
+    a.fine_masks.masks[1] = Some(Arc::new(other));
+    let context = Context::new(Arc::new(a), &params, (64, 64))?;
+    let rois = context.rois(stage);
+    assert_eq!(rois.len(), 3);
+    assert_eq!(rois[2].slot, 1);
+    assert!(context.allowed(43.0, 50.0, rois[2]) > 0.0);
+    assert_ne!(rois[0].mode.encode_parts(), rois[1].mode.encode_parts());
+    for (roi, side, own, opposite) in [(rois[0], FootSide::Left, 27, 35), (rois[1], FootSide::Right, 35, 27)] {
+        assert_eq!(roi.mode, MaskMode::FootLowerLegClean(side));
+        let [l, t, r, b] = roi.rect.map(|v| v as usize);
+        let mask = build_roi_mask_with_gate(&context, roi, roi.rect, 512, true, &|| Ok(()))?;
+        let check = |x: usize, y: usize, allowed: bool| {
+            let gx = (2 * (x - l) + 1) * 256 / (r - l);
+            let gy = (2 * (y - t) + 1) * 256 / (b - t);
+            assert_eq!(mask.mask_512.pixels()[gy * 512 + gx] > 0.0, allowed);
+            assert_eq!(mask.gate_roi[(y - t) * (r - l) + x - l], u8::from(allowed));
+        };
+        check(own, 35, true);
+        check(own, 50, true);
+        check(opposite, 50, false);
+        for y in 37..=44 { check(27, y, false); }
+    }
+    Ok(())
+}
+
+#[test]
 fn parallel_standard_and_eye_masks_match_scalar_projection_bits() -> Result<()> {
     let mut a = (*analysis(37, 53)).clone();
     a.local_tone_bank = Some((0..37 * 53 * 68).map(|i| ((i * 47 + i / 68 * 11) % 256) as u8).collect());

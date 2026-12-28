@@ -690,11 +690,11 @@ fn compute_crease_curve_256(
         pts_y[i] = pts_y[i].clamp(y_ceil, y_floor);
     }
 
-    let ext_lat = (l + l_lat) * 0.45 * px_per_unit;
+    let ext_lat = (l + l_lat) * px_per_unit;
     let ext_med = if style == EyelidStyle::Open {
         0.0
     } else {
-        (l + l_med) * 0.45 * px_per_unit
+        (l + l_med) * px_per_unit
     };
     let (raw_start, raw_end) = if is_left {
         (x_min - ext_lat, x_max + ext_med)
@@ -1679,5 +1679,28 @@ impl EyelidV2 {
             origin,
         );
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{compute_crease_curve_256, EyelidStyle};
+
+    #[test]
+    fn crease_length_uses_full_gain_and_anchors_open_medial_corner() {
+        let lid = [60.0, 90.0, 120.0, 150.0, 180.0].map(|x| [x, 150.0]);
+        let brow = lid.map(|[x, _]| [x, 80.0]);
+        // 120 px span: (10 + 15) lateral and (10 - 5) medial become 20 and 4 px.
+        for (style, is_left, expected) in [
+            (EyelidStyle::Moon, true, (40.0, 184.0)),
+            (EyelidStyle::Moon, false, (56.0, 200.0)),
+            (EyelidStyle::Open, true, (40.0, 180.0)),
+            (EyelidStyle::Open, false, (60.0, 200.0)),
+        ] {
+            let (xs, _) = compute_crease_curve_256(
+                &lid, &brow, is_left, style, 10.0, 0.0, 0.0, 0.0, 15.0, -5.0, 1000,
+            );
+            assert_eq!((xs[0], xs[999]), expected, "{style:?} is_left={is_left}");
+        }
     }
 }

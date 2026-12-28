@@ -59,10 +59,9 @@ impl FilterState {
         let en = is_en();
         ui.add_space(4.);
 
-        // Smart Role-Aware Beauty protection toggle + Role group filter tabs (全部 / 女士 / 男士 / 儿童 / 长辈)
-        let smart_on = p.role_beauty_enabled > 0.5;
+        // Role group filter tabs (全角色 / 女士 / 男士 / 儿童 / 长辈)
         let policy = pm_sdk::RoleBeautyPolicy::new(
-            smart_on,
+            false,
             p.active_role_filter,
             p.face_role_overrides,
         );
@@ -73,24 +72,9 @@ impl FilterState {
             role_counts[eff.index()] += 1;
         }
 
-        ui.horizontal_wrapped(|ui| {
-            ui.spacing_mut().item_spacing = vec2(5., 4.);
-            let toggle_text = if en { "Role-Aware Beauty" } else { "智能分组美颜" };
-            let toggle_tip = if en {
-                "Auto-adapt beauty strength per detected role:\n• Female: 100% portrait beauty & contour\n• Male: natural matte skin, restrained smoothing & contour, 0 makeup\n• Child: preserves natural pores/texture, 0 face-slim & makeup\n• Elder: gentle 35% wrinkle attenuation preserving natural character"
-            } else {
-                "按自动识别的人物角色自动匹配美颜保护强度：\n• 女士：100% 完整人像美颜与轮廓修饰\n• 男士：清爽控油，克制磨皮与轮廓，零妆容\n• 儿童：保留真实毛孔质感，零瘦脸零妆容\n• 长辈：柔和淡纹（35%），保留自然神态不假面"
-            };
-            if role_toggle_pill(ui, toggle_text, smart_on, toggle_tip) && !comparing {
-                p.role_beauty_enabled = if smart_on { 0.0 } else { 1.0 };
-                crate::trace::ui_trigger(
-                    "role_beauty_toggle",
-                    toggle_text,
-                    if p.role_beauty_enabled > 0.5 { "on" } else { "off" },
-                );
-                changed = Some("智能分组美颜");
-            }
-            if !selectable_faces.is_empty() {
+        if !selectable_faces.is_empty() {
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = vec2(5., 4.);
                 let all_role_label = if en { "All Roles" } else { "全角色" };
                 let filter_all = p.active_role_filter == 0 && p.active_face < 0.0;
                 if role_filter_pill(ui, all_role_label, filter_all, None) && !comparing {
@@ -125,9 +109,9 @@ impl FilterState {
                         changed = Some("切换人物角色分组");
                     }
                 }
-            }
-        });
-        ui.add_space(5.);
+            });
+            ui.add_space(5.);
+        }
 
         // Person chips: 全部人物 / 人物 1..N (with crisp circular face avatar thumbnails + role badges)
         let active = p.active_face.round() as i32;
@@ -564,35 +548,6 @@ fn format_face_role_tooltip(
             eff_role.label_zh()
         )
     }
-}
-
-fn role_toggle_pill(ui: &mut Ui, text: &str, active: bool, tooltip: &str) -> bool {
-    let palette = Palette::get(ui.ctx());
-    let font = FontId::proportional(11.5);
-    let galley = ui
-        .painter()
-        .layout_no_wrap(text.to_owned(), font.clone(), palette.text);
-    let height = 24.;
-    let width = galley.size().x + 26.;
-    let rect = ui.allocate_space(vec2(width, height)).1;
-    let resp = ui
-        .interact(rect, ui.id().with(("role-toggle", text)), Sense::click())
-        .on_hover_cursor(CursorIcon::PointingHand)
-        .on_hover_text(tooltip);
-    let (fill, border, fg) = pill_visuals(palette, active, resp.hovered(), ui.is_enabled());
-    ui.painter()
-        .rect(rect, 6, fill, Stroke::new(1_f32, border), StrokeKind::Inside);
-    let dot_color = if active { palette.accent } else { palette.subtle };
-    ui.painter()
-        .circle_filled(rect.left_center() + vec2(10., 0.), 3.5, dot_color);
-    ui.painter().text(
-        rect.left_center() + vec2(18., 0.),
-        Align2::LEFT_CENTER,
-        text,
-        font,
-        fg,
-    );
-    resp.clicked()
 }
 
 fn role_filter_pill(

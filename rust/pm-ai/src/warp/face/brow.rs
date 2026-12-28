@@ -141,8 +141,10 @@ pub(super) fn collect_brow_core_ops(
             // Approximate the 1018 clearance with the available 106-point temple margin.
             let length = len(sub(tail, head));
             let gate = if length > 0.001 { ((margin / length - 0.15) / 0.35).clamp(0.0, 1.0) } else { 1.0 };
+            let clearance_gain = if bta_t > 0.0 { gate } else { 1.0 };
             let max_step = 0.55 * margin;
-            let sh = (signed_gain(bta_t, 1.6, 1.8) * gate * 0.042 * iod * yaw).clamp(-max_step, max_step);
+            let sh = (signed_gain(bta_t, 1.6, 1.8) * clearance_gain * 0.042 * iod * yaw)
+                .clamp(-max_step, max_step);
             ops.push(op_push(tail, 0.22 * iod, 0.16 * iod, mul(tdir, sh), PROTECT_BROW));
         }
     }
