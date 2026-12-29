@@ -13,6 +13,7 @@ struct CachedSession {
     stamp: [u8; 32],
     provider: &'static str,
     session: Session,
+    byte_zero: f32,
 }
 
 static SESSIONS: [Mutex<Option<CachedSession>>; 2] = [const { Mutex::new(None) }; 2];
@@ -30,6 +31,15 @@ pub fn provider_label() -> &'static str {
 
 /// Run M0 (448², RGB+alpha) or M1 (384², detail+aux) in flat NCHW FP32.
 pub fn infer_in(models_dir: &Path, stage: usize, input: &[f32]) -> Result<Vec<f32>> {
+    Ok(infer_with_byte_zero_in(models_dir, stage, input)?.0)
+}
+
+/// Return the byte center from the same session as the raw heads, even across model reloads.
+pub fn infer_with_byte_zero_in(
+    models_dir: &Path,
+    stage: usize,
+    input: &[f32],
+) -> Result<(Vec<f32>, f32)> {
     let (id, side, channels) = match stage {
         0 => ("hair_smooth_coarse", 448, 4),
         1 => ("hair_smooth_detail", 384, 2),
@@ -47,10 +57,17 @@ pub fn infer_in(models_dir: &Path, stage: usize, input: &[f32]) -> Result<Vec<f3
         .map_err(|_| anyhow::anyhow!("{id}: session lock poisoned"))?;
     if slot.as_ref().is_none_or(|c| c.stamp != stamp) {
         let (session, provider) = load(path, id, channels)?;
+        let metadata = session.metadata()?.custom("hair_smooth_detail_zero");
+        let byte_zero = match metadata.as_deref() {
+            None => 127.5, // Original untagged models use the reference half-code replay.
+            Some("128") if stage == 1 => 128.,
+            Some(other) => anyhow::bail!("{id}: unsupported detail zero {other}"),
+        };
         *slot = Some(CachedSession {
             stamp,
             provider,
             session,
+            byte_zero,
         });
     }
     let cached = slot.as_mut().context("missing Hair Smooth session")?;
@@ -69,7 +86,7 @@ pub fn infer_in(models_dir: &Path, stage: usize, input: &[f32]) -> Result<Vec<f3
             && data.iter().all(|x| f64::from(x.abs()) <= 1.00001),
         "{id}: invalid t12 shape or tanh values"
     );
-    Ok(data.to_vec())
+    Ok((data.to_vec(), cached.byte_zero))
 }
 
 fn load(path: &Path, id: &str, channels: i64) -> Result<(Session, &'static str)> {
@@ -77,7 +94,10 @@ fn load(path: &Path, id: &str, channels: i64) -> Result<(Session, &'static str)>
     let meta = path
         .metadata()
         .with_context(|| format!("stat {}", path.display()))?;
-    ensure!(meta.is_file() && meta.len() > 0, "{id}: invalid or empty model file");
+    ensure!(
+        meta.is_file() && meta.len() > 0,
+        "{id}: invalid or empty model file"
+    );
     let bytes = std::fs::read(path).with_context(|| format!("read {}", path.display()))?;
     let (session, selection) = crate::session::pm_session_with_selection(
         &model.filename,

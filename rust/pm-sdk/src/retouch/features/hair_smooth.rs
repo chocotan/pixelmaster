@@ -1,7 +1,7 @@
-//! Hair Smooth v4.1. Decode both tanh heads to bytes before any resampling.
+//! Hair Smooth. Decode both tanh heads to bytes before any resampling.
 use super::{resize::resize_u8, *};
 use anyhow::ensure;
-use pm_ai::hair_smooth::infer_in;
+use pm_ai::hair_smooth::{infer_in, infer_with_byte_zero_in};
 use pm_render_contract::semantics::LocalToneSemantic as Sem;
 
 const M0: usize = 448;
@@ -15,6 +15,7 @@ struct Patch {
     rgba: Vec<u8>,
     guide: Vec<u8>,
     detail: Vec<u8>,
+    detail_zero: f32,
     support: Vec<u8>,
     delta: Vec<i16>,
 }
@@ -279,8 +280,17 @@ impl HairSmooth {
                 &resize_u8::<3>(&mid, M0, M0, M1, M1),
                 &resize_u8::<1>(&guide, M0, M0, M1, M1),
             );
-            let raw = infer_in(dir, 1, &input)?;
-            let detail = raw[..M1 * M1].iter().copied().map(decode).collect();
+            let (raw, detail_zero) = infer_with_byte_zero_in(dir, 1, &input)?;
+            let detail = raw[..M1 * M1]
+                .iter()
+                .map(|&v| {
+                    if detail_zero == 127.5 {
+                        decode(v)
+                    } else {
+                        (v * 127.5 + detail_zero).round_ties_even() as u8
+                    }
+                })
+                .collect();
             pm_ai::portrait_trace::event(
                 "hair_smooth_heads",
                 || serde_json::json!({"slot":slot,"rect":rect,"full":full,"m0":[4,M0,M0],"m1":[2,M1,M1]}),
@@ -291,6 +301,7 @@ impl HairSmooth {
                 rgba,
                 guide,
                 detail,
+                detail_zero,
                 support,
                 delta: Vec::new(),
             });
@@ -346,7 +357,7 @@ impl HairSmooth {
                     let m = g[i] as f32 * INV;
                     // The single Smooth slider controls S. RemoveFrizzy defaults to F=1.
                     let alpha = rgba[4 * i + 3] as f32 * INV * m;
-                    let detail = (d[i] as f32 - 127.5) * 4. * (m * strength * 0.8);
+                    let detail = (d[i] as f32 - p.detail_zero) * 4. * (m * strength * 0.8);
                     for c in 0..3 {
                         let before = p.src[3 * i + c];
                         let base = before as f32 * (1. - alpha) + rgba[4 * i + c] as f32 * alpha;

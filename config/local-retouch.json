@@ -175,22 +175,22 @@
     },
     "hair_col_neg": {
       "model": {
-        "bytes": 5446392,
-        "sha256": "5ad2220682166b5a7075b52ebae105760e3e58c2aa34343a700b0f8ca3a538be"
+        "bytes": 12224651,
+        "sha256": "90ceb43b4358f8c4b8fd6ad554b5aa14c17953e745835ef05c420c3721d49409"
       },
       "report": {
-        "bytes": 747,
-        "sha256": "57b4403527f0e2d1aacc301f370a27cddcec94982e1d52826d71616c3cd24fd3"
+        "bytes": 1292,
+        "sha256": "9771176d7cdc21bbe06a3da652480561c878c9f7a2c57404e27bd063b1fd8d98"
       }
     },
     "hair_col_pos": {
       "model": {
-        "bytes": 8843733,
-        "sha256": "29495dce65b8a5aeb4875f27d769dbde120ab15b9634a9e6bbd22a443821ec52"
+        "bytes": 12224651,
+        "sha256": "32c44b6c38ce157cd23b3a41d675b761ff0400489cae26afde2d7a1daca21f54"
       },
       "report": {
-        "bytes": 3027,
-        "sha256": "c7be95124c12d897b7dcb5560ff4311326110b3e265912ccf9a5e4aa6b1138ea"
+        "bytes": 859,
+        "sha256": "70fd9841d480a07d3eca9118b641bff2d3a072cbfa49711337713627415b6e55"
       }
     },
     "hair_gloss": {
@@ -265,12 +265,12 @@
     },
     "makeup_removal": {
       "model": {
-        "bytes": 3868406,
-        "sha256": "f29f5aeb8a586d4e1ec545cb8eace68ed1cda89a560ac3af8baec48d11971bd7"
+        "bytes": 12921460,
+        "sha256": "91a0cb3cfb4cdae2ab07690371e18462070e69a3783512c87b798150dc336959"
       },
       "report": {
-        "bytes": 645,
-        "sha256": "4563ec41d85560b1597bdc3740fc4165dce510fa65b8262b596d15c59b8325c9"
+        "bytes": 651,
+        "sha256": "d74c4214030a99ea3255bc8cf2f11d52fcb8abd21f36fff49df64c21e8c7f28f"
       }
     },
     "plump": {

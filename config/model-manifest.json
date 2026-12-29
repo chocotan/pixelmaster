@@ -1,6 +1,6 @@
 {
   "schemaVersion": 1,
-  "reviewedAt": "2026-12-28",
+  "reviewedAt": "2026-12-29",
   "policy": {
     "productionApproval": "基础模型使用 models 中的 artifact 和 compliance，精修按预设在 retouchReleases 登记 model、reportFilename 和 report。发布前核对分发许可、文件大小和 SHA-256。仅供开发的模型不随安装包分发。",
     "developmentApproval": "第三方开源预训练模型严格遵循各自上游原始开源协议与权重条款。",
@@ -124,13 +124,13 @@
         "required": false,
         "source": {
           "project": "PixelMaster Retouch",
-          "revision": "phase1-7904728e170c299c",
+          "revision": "unified-hair-flyaway-fullres-20k-r2-polish-ep04",
           "url": "repo:ml/exports/retouch/hair_flyaway.onnx",
           "upstream": "repo:ml/models/hair_flyaway/README.md"
         },
         "artifact": {
-          "bytes": 6784709,
-          "sha256": "7904728e170c299c42a31c374a4657359c3d5fb9fe2793821a491c690a744d6a"
+          "bytes": 12262261,
+          "sha256": "b21683c0521f0fd3c27219ff014526f392895798d510ef2e6dd3cba1ed447d53"
         },
         "compliance": {
           "codeLicense": "GPL-3.0-or-later (PixelMaster source)",
@@ -143,13 +143,13 @@
           "evidenceUrls": [
             "repo:ml/models/hair_flyaway/README.md"
           ],
-          "notes": "本地自研权重（v6_pc_dropin_r2 INT8 常量折叠，Erf=0，精确对齐运行时 HairHalo 掩码），按 Phase 1 方案登记。此记录不授权分发训练数据或第三方分析模型。"
+          "notes": "本地自研权重（20k 全分辨率 512x512 HairFlyawayNet FP32 r2 polish，11.69MiB，Erf=BN=IN=GN=0，CPU 6T 25.6ms，L1+L2 PASS：50-suite cos=0.9358/r=0.8843/qfp=0.853%/hnfp=0.453%，test191 cos=0.7026，L2 7/7 prot=0.0）。此记录不授权分发训练数据或第三方分析模型。"
         }
       },
       "reportFilename": "hair_flyaway.onnx.export.json",
       "report": {
-        "bytes": 3167,
-        "sha256": "85daac618f5b749eacd23bbe82887857871dfa4a30ecb2d548327e8b0bf2f45c"
+        "bytes": 1284,
+        "sha256": "757f2055f1541470ba98ecefaa679ffd3299de49297c20f6eade430e2348af5b"
       }
     },
     "face_textured_smooth": {
@@ -682,13 +682,13 @@
       "required": false,
       "source": {
         "project": "PixelMaster body_condition",
-        "revision": "body_condition-source-v1+pm_body_condition_inputs_v1",
+        "revision": "body_condition-snv2-20k-r1-ep12+pm_body_condition_inputs_v1",
         "url": "https://huggingface.co/chocotan2026/pixelmaster/resolve/main/models/custom/body_condition.onnx",
         "upstream": "https://github.com/chocotan/pixelmaster"
       },
       "artifact": {
-        "bytes": 8351563,
-        "sha256": "38165f02086e42ed178ed3c0f1c769925b07db4d39b18e231d9bcabcd07c7d51"
+        "bytes": 8616868,
+        "sha256": "fb70be6349e3e8fa45c5affe9261ec2eee016c9dd63b201df7cef59de32d61f2"
       },
       "compliance": {
         "codeLicense": "GPL-3.0-or-later (PixelMaster source)",
@@ -701,7 +701,7 @@
         "evidenceUrls": [
           "https://github.com/chocotan/pixelmaster"
         ],
-        "notes": "已验收部署权重（FP16 折叠，8.35MB，导出候选路径 models/custom/body_condition.onnx）。独立 ABI: image F32 [1或dynamic,3,96,96] RGB01 -> logits F32 [1或dynamic,2]，仅 batch 可动态，pm_body_condition_inputs_v1。raw_class=(logit1>logit0)，平局0；普通路由=1-raw_class，只表示已选普通 route，不命名人体属性或第三 unknown class。无脸默认保持 None；孕期条件2由运行时单独选择。4线程 CPU 中位推理 0.68ms，多尺度 HD/Cand2/实拍一致性均已通过回归门槛。"
+        "notes": "已验收部署权重（ShuffleNetV2-1.5x zero-BN 折叠 FP32，8.22MiB，Erf=BN=IN=GN=0，导出路径 models/custom/body_condition.onnx）。独立 ABI: image F32 [1或dynamic,3,96,96] RGB01 -> logits F32 [1或dynamic,2]，仅 batch 可动态，pm_body_condition_inputs_v1。raw_class=(logit1>logit0)，平局0；普通路由=1-raw_class，只表示已选普通 route，不命名人体属性或第三 unknown class。无脸默认保持 None；孕期条件2由运行时单独选择。6线程 CPU 中位推理 0.66ms，ort=6.56e-7，body_shaping_50=1.0000 (49/49)，test191=0.8534，L2 7/7 PASS。"
       }
     },
     {
@@ -711,13 +711,13 @@
       "required": false,
       "source": {
         "project": "PixelMaster body_shaping",
-        "revision": "body_shaping-source-v1+pm_body_shaping_inputs_v1",
+        "revision": "body_shaping-wide-20k-r2-polish-ep04+pm_body_shaping_inputs_v1",
         "url": "https://huggingface.co/chocotan2026/pixelmaster/resolve/main/models/custom/body_shaping.onnx",
         "upstream": "https://github.com/chocotan/pixelmaster"
       },
       "artifact": {
-        "bytes": 8642602,
-        "sha256": "5150a7ad86cbb661fdeb4d9e74a73ba8787ef5facb265d77f974bbe736417076"
+        "bytes": 4747088,
+        "sha256": "65afafa7406af8a0c189049a4df6cbf8f8dac4d25598b8892fed60fffe418cc8"
       },
       "compliance": {
         "codeLicense": "GPL-3.0-or-later (PixelMaster source)",
@@ -733,7 +733,7 @@
           "https://lip.sysuhcp.net/",
           "https://github.com/lemondan/HumanParsing-Dataset"
         ],
-        "notes": "已验收部署权重（EfficientNet-B0 + SASA + GroupNorm-FiLM，INT8 折叠 8.64MB）。独立 ABI: image F32 [1,3,256,256] RGB01 + skeleton F32 [1,14,256,256] + condition I64 [1] (0/1/2)，flow F32 [1,2,256,256]，pm_body_shaping_inputs_v1。基础三条件全部保留，4线程 CPU 中位推理 43.65ms，7/7 数值与结构门槛及 pm-ai 回归测试均已通过。"
+        "notes": "已验收部署权重（20k 全量 bottleneck-wide FlowStudent FP32 r2 polish，4.53MiB，Erf=BN=IN=GN=0，ort=2.41e-5）。独立 ABI: image F32 [1,3,256,256] RGB01 + skeleton F32 [1,14,256,256] + condition I64 [1] (0/1/2)，flow F32 [1,2,256,256]，pm_body_shaping_inputs_v1。基础三条件全部保留，6线程 CPU 中位推理 7.19ms，body_shaping_50 cos=0.9160 / p10=0.8755 / r=1.141 / min_det_J=0.512 (0 folds)，test191 cos=0.8558 / r=1.075，L1+L2 7/7 全部 PASS。"
       }
     },
     {
