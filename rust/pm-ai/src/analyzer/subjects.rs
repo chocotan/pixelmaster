@@ -6,17 +6,165 @@ use crate::{
 };
 use image::RgbImage;
 
-fn protect_faces(people: &mut Vec<PersonBox>, faces: &[Face], w: f32, h: f32) {
-    let mut by_area: Vec<_> = (0..faces.len()).collect();
-    by_area.sort_by(|&a, &b| area(faces[b].bbox).total_cmp(&area(faces[a].bbox)));
-    let cutoff = by_area.first().map_or(0.0, |&i| area(faces[i].bbox) * 0.25);
-    by_area.truncate(MAX_PERSONS);
-    for (i, face) in faces.iter().enumerate() {
-        if (!by_area.contains(&i) && area(face.bbox) < cutoff)
-            || people.iter().any(|p| covers(p.bbox, face.bbox))
-        {
+fn intersection_area(a: [f32; 4], b: [f32; 4]) -> f32 {
+    area([
+        a[0].max(b[0]),
+        a[1].max(b[1]),
+        a[2].min(b[2]),
+        a[3].min(b[3]),
+    ])
+}
+
+/// Remove redundant multi-face composite detector boxes when every covered face already
+/// has a strictly cleaner, tighter box covering fewer faces (or when a smaller higher-score
+/// detector box covering the exact same multi-face set is enclosed inside the wrapper).
+/// Single-person images and genuine multi-face boxes that uniquely cover at least one face
+/// are never pruned.
+fn prune_redundant_composite_boxes(people: &mut Vec<PersonBox>, faces: &[Face]) {
+    if faces.len() < 2 || people.len() < 2 {
+        return;
+    }
+    let covered: Vec<Vec<usize>> = people
+        .iter()
+        .map(|p| {
+            faces
+                .iter()
+                .enumerate()
+                .filter(|(_, f)| covers(p.bbox, f.bbox))
+                .map(|(fi, _)| fi)
+                .collect()
+        })
+        .collect();
+    let areas: Vec<f32> = people.iter().map(|p| area(p.bbox)).collect();
+
+    let mut drop_flags = vec![false; people.len()];
+    for i in 0..people.len() {
+        if people[i].source != DetectionSource::Detector || covered[i].len() < 2 {
             continue;
         }
+        // Case A: Every face covered by composite box `i` already has a smaller box covering
+        // strictly fewer faces (e.g. a 3-person wrapper box overlapping 3 individual boxes).
+        let every_face_has_tighter_box = covered[i].iter().all(|&fi| {
+            (0..people.len()).any(|j| {
+                j != i
+                    && !drop_flags[j]
+                    && covered[j].len() < covered[i].len()
+                    && covered[j].contains(&fi)
+                    && areas[j] < areas[i]
+            })
+        });
+        // Case B: Exact same multi-face set covered by a smaller, higher-score detector box
+        // that sits >= 85% inside wrapper `i` (e.g. full-height stretched duplicate of a standing subject).
+        let dominated_same_set = (0..people.len()).any(|j| {
+            j != i
+                && !drop_flags[j]
+                && people[j].source == DetectionSource::Detector
+                && covered[j] == covered[i]
+                && areas[j] < areas[i] * 0.85
+                && people[j].score >= people[i].score
+                && intersection_area(people[j].bbox, people[i].bbox) >= 0.85 * areas[j]
+        });
+        if every_face_has_tighter_box || dominated_same_set {
+            drop_flags[i] = true;
+        }
+    }
+    if drop_flags.iter().any(|&d| d) {
+        let mut idx = 0usize;
+        people.retain(|_| {
+            let keep = !drop_flags[idx];
+            idx += 1;
+            keep
+        });
+    }
+}
+
+/// Ensure every prominent face has its own dedicated `PersonBox` (1-to-1 coverage),
+/// synthesizing a tight head-and-torso ROI whenever a composite detector box covers
+/// multiple faces without providing separate individual boxes.
+fn protect_faces(people: &mut Vec<PersonBox>, faces: &[Face], w: f32, h: f32) {
+    prune_redundant_composite_boxes(people, faces);
+    if faces.is_empty() {
+        return;
+    }
+
+    let mut by_area: Vec<usize> = (0..faces.len()).collect();
+    by_area.sort_by(|&a, &b| area(faces[b].bbox).total_cmp(&area(faces[a].bbox)));
+    let cutoff = by_area.first().map_or(0.0, |&i| area(faces[i].bbox) * 0.25);
+    let top_by_area: Vec<usize> = by_area.iter().copied().take(MAX_PERSONS).collect();
+
+    let eligible: Vec<usize> = (0..faces.len())
+        .filter(|&i| top_by_area.contains(&i) || area(faces[i].bbox) >= cutoff)
+        .collect();
+    if eligible.is_empty() {
+        return;
+    }
+
+    // Count how many eligible faces each existing box covers, and which boxes cover each face.
+    let box_face_counts: Vec<usize> = people
+        .iter()
+        .map(|p| {
+            eligible
+                .iter()
+                .filter(|&&fi| covers(p.bbox, faces[fi].bbox))
+                .count()
+        })
+        .collect();
+    let face_covering_boxes: Vec<Vec<usize>> = eligible
+        .iter()
+        .map(|&fi| {
+            people
+                .iter()
+                .enumerate()
+                .filter(|(_, p)| covers(p.bbox, faces[fi].bbox))
+                .map(|(bi, _)| bi)
+                .collect()
+        })
+        .collect();
+
+    // Process most-constrained faces first (fewest covering boxes), breaking ties by larger face.
+    let mut order: Vec<usize> = (0..eligible.len()).collect();
+    order.sort_by(|&a, &b| {
+        face_covering_boxes[a]
+            .len()
+            .cmp(&face_covering_boxes[b].len())
+            .then_with(|| area(faces[eligible[b]].bbox).total_cmp(&area(faces[eligible[a]].bbox)))
+    });
+
+    let mut box_claimed = vec![false; people.len()];
+    let mut face_has_box = vec![false; faces.len()];
+    for ord_idx in order {
+        let fi = eligible[ord_idx];
+        let face = &faces[fi];
+        let fcy = 0.5 * (face.bbox[1] + face.bbox[3]);
+        // Pick the cleanest unclaimed covering box: prefer upper-body placement, fewest covered faces,
+        // and tightest box area.
+        let best_box = face_covering_boxes[ord_idx]
+            .iter()
+            .copied()
+            .filter(|&bi| !box_claimed[bi])
+            .min_by(|&a, &b| {
+                let upper = |bi: usize| {
+                    let bb = people[bi].bbox;
+                    let bh = (bb[3] - bb[1]).max(1.0);
+                    let rel_y = (fcy - bb[1]) / bh;
+                    u8::from(rel_y > 0.60)
+                };
+                upper(a)
+                    .cmp(&upper(b))
+                    .then_with(|| box_face_counts[a].cmp(&box_face_counts[b]))
+                    .then_with(|| area(people[a].bbox).total_cmp(&area(people[b].bbox)))
+            });
+        if let Some(bi) = best_box {
+            box_claimed[bi] = true;
+            face_has_box[fi] = true;
+        }
+    }
+
+    for &fi in &eligible {
+        if face_has_box[fi] {
+            continue;
+        }
+        let face = &faces[fi];
         let [l, t, r, b] = face.bbox;
         let (dx, dy) = (0.7 * (r - l), b - t);
         let bbox = [
@@ -198,4 +346,66 @@ pub(super) fn prepare(
         bodies,
         garments,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn mk_face(bbox: [f32; 4], score: f32) -> Face {
+        Face {
+            bbox,
+            score,
+            kps: [[0.0; 2]; 5],
+            landmarks: Vec::new(),
+            landmarks_194: None,
+            visibility_142: None,
+            pose_euler: None,
+            skin_tone: [0.5; 3],
+            regions: None,
+            person_id: None,
+            instance_id: None,
+        }
+    }
+
+    fn mk_box(bbox: [f32; 4], score: f32) -> PersonBox {
+        PersonBox {
+            bbox,
+            score,
+            source: DetectionSource::Detector,
+        }
+    }
+
+    #[test]
+    fn protect_faces_synthesizes_second_box_when_composite_covers_two_faces() {
+        // Reproduces DSC09588: B3 covers both F1 and F7; F7 must receive a FaceSynthesis box.
+        let faces = vec![
+            mk_face([683.7, 453.4, 764.4, 550.7], 0.88),
+            mk_face([612.8, 465.9, 681.0, 553.7], 0.79),
+        ];
+        let mut people = vec![mk_box([475.7, 350.2, 832.1, 1308.1], 0.77)];
+        protect_faces(&mut people, &faces, 2048.0, 1365.0);
+        assert_eq!(people.len(), 2);
+        assert_eq!(people[1].source, DetectionSource::FaceSynthesis);
+        assert!(covers(people[1].bbox, faces[1].bbox));
+    }
+
+    #[test]
+    fn prune_redundant_composite_drops_wrapper_but_keeps_unique_multi_face_box() {
+        // Reproduces DSC04626: B3 wraps [0,1,2] while B0=[0], B1=[1], B2=[0,2] are tighter.
+        let faces = vec![
+            mk_face([900.8, 881.1, 997.7, 1026.0], 0.78),
+            mk_face([437.5, 488.7, 539.4, 610.1], 0.82),
+            mk_face([760.0, 570.0, 860.0, 690.0], 0.80),
+        ];
+        let mut people = vec![
+            mk_box([622.6, 819.8, 1181.6, 1869.7], 0.89),
+            mk_box([17.1, 412.4, 689.0, 1334.3], 0.75),
+            mk_box([556.1, 432.1, 1144.9, 1129.5], 0.49),
+            mk_box([369.5, 436.0, 1172.1, 1676.6], 0.45),
+        ];
+        prune_redundant_composite_boxes(&mut people, &faces);
+        assert_eq!(people.len(), 3);
+        assert!((people[2].score - 0.49).abs() < 1e-6);
+    }
 }

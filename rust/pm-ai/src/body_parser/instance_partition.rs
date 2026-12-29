@@ -23,18 +23,18 @@ use super::contract::bilinear;
 use super::garment::ClippedEdges;
 use super::{PersonCrop, LOCAL_TONE_PERSON_SLOTS};
 
-const GRID_MAX_EDGE: u32 = 320;
+const GRID_MAX_EDGE: u32 = 512;
 const BG_FOREGROUND_THRESHOLD: f32 = 0.20;
-const BG_BARRIER_COST: f32 = 500.0;
+const BG_BARRIER_COST: f32 = 2500.0;
 const RGB_EDGE_WEIGHT: f32 = 10.0;
 const SKIN_CLOTH_WEIGHT: f32 = 2.5;
 const WEAK_FG_WEIGHT: f32 = 4.0;
-const VALID_REASSIGN_MARGIN: f32 = 250.0;
+const VALID_REASSIGN_MARGIN: f32 = 120.0;
 const POSE_KP_MIN_SCORE: f32 = 0.30;
 const ISOLATED_LIMB_MIN_SCORE: f32 = 0.50;
 const OWN_SEED_COV_MIN: f32 = 0.50;
 const OWN_BONE_COV_MIN: f32 = 0.35;
-const EMIT_PRIMARY_COV_MIN: f32 = 0.25;
+const EMIT_PRIMARY_COV_MIN: f32 = 0.15;
 const GARMENT_GROW_COV_MIN: f32 = 0.50;
 const FACE_SEED_THRESHOLD: u8 = 160;
 const FACE_EXCLUDE_THRESHOLD: u8 = 140;
@@ -406,6 +406,49 @@ impl OwnershipMap {
             false
         };
 
+        // Compact per-slot torso cores from visible shoulders & hips so an isolated
+        // (disconnected-bone) limb keypoint of slot `k` cannot plant a seed inside another
+        // person's torso core on overlapping poses.
+        let torso_cores: Vec<Option<[f32; 4]>> = active_slots
+            .iter()
+            .map(|&slot| {
+                let kps = anchors[slot].as_ref()?.keypoints?;
+                let mut pts = Vec::with_capacity(4);
+                for kp in TORSO_KEYPOINTS {
+                    let p = kps[kp as usize];
+                    if p[2] >= POSE_KP_MIN_SCORE {
+                        pts.push(p);
+                    }
+                }
+                if pts.len() < 3 {
+                    return None;
+                }
+                let mut x0 = f32::INFINITY;
+                let mut y0 = f32::INFINITY;
+                let mut x1 = f32::NEG_INFINITY;
+                let mut y1 = f32::NEG_INFINITY;
+                for p in pts {
+                    x0 = x0.min(p[0]);
+                    y0 = y0.min(p[1]);
+                    x1 = x1.max(p[0]);
+                    y1 = y1.max(p[1]);
+                }
+                let inset_x = (x1 - x0) * 0.10;
+                let inset_y = (y1 - y0) * 0.10;
+                (x1 - x0 > 4.0 && y1 - y0 > 4.0)
+                    .then_some([x0 + inset_x, y0 + inset_y, x1 - inset_x, y1 - inset_y])
+            })
+            .collect();
+
+        let in_other_torso = |k: usize, px: f32, py: f32| -> bool {
+            torso_cores.iter().enumerate().any(|(j, core)| {
+                j != k
+                    && core.is_some_and(|[x0, y0, x1, y1]| {
+                        px >= x0 && px <= x1 && py >= y0 && py <= y1
+                    })
+            })
+        };
+
         let to_grid = |px: f32, py: f32| -> Option<(usize, usize)> {
             if !px.is_finite() || !py.is_finite() {
                 return None;
@@ -547,7 +590,7 @@ impl OwnershipMap {
                     let in_own_box = anchor.pose_bbox.is_some_and(|b| {
                         x >= b[0] && x <= b[2] && y >= b[1] && y <= b[3]
                     });
-                    if in_own_box {
+                    if in_own_box && !in_other_torso(k, x, y) {
                         connected[child as usize] = true;
                         add_seed(gy * gw as usize + gx);
                     }
@@ -703,11 +746,20 @@ impl OwnershipMap {
                 if slot_emits[gk][p] {
                     winner[p] = gk as u8;
                 } else if let Some((vk, vd)) = valid_best {
-                    // Reassign to `vk` if `vk` reaches `p` continuously in foreground OR if `gk`
-                    // had `p` inside its primary crop rect yet explicitly rejected it as background.
+                    // Never teleport ownership across a background gap or across another person's
+                    // entire body via a distant knee/hem contact. Allow reassignment only when
+                    // `vk` is within a bounded continuous geodesic margin of `gk` (and on explicit
+                    // rejection, require `vk` to predict solid foreground rather than a faint fringe).
+                    let vk_crossed_extra_bg = vd >= gd + BG_BARRIER_COST * 0.80;
                     let gk_explicitly_rejected =
                         in_primary_rect[gk][p] && primary_cov[gk][p] < 0.15;
-                    if vd < gd + VALID_REASSIGN_MARGIN || gk_explicitly_rejected {
+                    let within_normal_margin =
+                        vd < gd + VALID_REASSIGN_MARGIN && vd < gd * 1.8 + 40.0;
+                    let within_reject_margin = gk_explicitly_rejected
+                        && slot_cov[vk][p] >= 0.70
+                        && vd < gd + VALID_REASSIGN_MARGIN * 1.8
+                        && vd < gd * 2.2 + 60.0;
+                    if !vk_crossed_extra_bg && (within_normal_margin || within_reject_margin) {
                         winner[p] = vk as u8;
                     } else {
                         winner[p] = gk as u8;
@@ -746,6 +798,14 @@ impl OwnershipMap {
                     let q = ny as usize * gw_u + nx as usize;
                     let b = winner[q] as usize;
                     if b >= num_active || b == a || union_person[q] < BG_FOREGROUND_THRESHOLD {
+                        continue;
+                    }
+                    // Never stamp a 1-cell overlap across a diagonal background pinch.
+                    if dx != 0
+                        && dy != 0
+                        && union_person[gy as usize * gw_u + nx as usize] < BG_FOREGROUND_THRESHOLD
+                        && union_person[ny as usize * gw_u + gx as usize] < BG_FOREGROUND_THRESHOLD
+                    {
                         continue;
                     }
                     if a < b {
@@ -1062,4 +1122,207 @@ fn infer_face_bbox_from_grid(
         max_x as f32,
         max_y as f32,
     ])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::body_parser::contract::{Calibration, CropGeometry, OUTPUT_HW};
+
+    fn synthetic_crop(
+        rect: [u32; 4],
+        person_fn: impl Fn(u32, u32) -> f32,
+    ) -> PersonCrop {
+        let out_w = OUTPUT_HW[1];
+        let out_h = OUTPUT_HW[0];
+        let plane = (out_w * out_h) as usize;
+        let geom = CropGeometry::new(rect[2] - rect[0], rect[3] - rect[1]).unwrap();
+        let mut task_logits = vec![-20.0f32; goliath29::TASK_LOGITS * plane];
+        let [rh, rw] = geom.resized_hw;
+        let [pl, pt, _, _] = geom.pad_ltrb;
+        let cw = rect[2] - rect[0];
+        let ch = rect[3] - rect[1];
+        for oy in 0..out_h {
+            let iy = ((oy as f32 + 0.5) * 2.0 - pt as f32) / (rh.max(1) as f32) * ch as f32;
+            let py = (rect[1] as f32 + iy).round().clamp(0.0, 10_000.0) as u32;
+            for ox in 0..out_w {
+                let ix = ((ox as f32 + 0.5) * 2.0 - pl as f32) / (rw.max(1) as f32) * cw as f32;
+                let px = (rect[0] as f32 + ix).round().clamp(0.0, 10_000.0) as u32;
+                let p = person_fn(px, py).clamp(1e-5, 1.0 - 1e-5);
+                let logit = (p / (1.0 - p)).ln();
+                let idx = (oy * out_w + ox) as usize;
+                task_logits[goliath29::TASK_PERSON * plane + idx] = logit;
+                task_logits[goliath29::TASK_CLOTHES * plane + idx] = logit;
+            }
+        }
+        PersonCrop {
+            rect,
+            classes: vec![0u8; plane],
+            logits: vec![0.0f32; goliath29::NUM_CLASSES * plane],
+            task_logits,
+            out_width: out_w,
+            out_height: out_h,
+            geometry: geom,
+            calibration: Calibration {
+                a: [1.0; 4],
+                b: [0.0; 4],
+            },
+        }
+    }
+
+    #[test]
+    fn distant_slot_cannot_teleport_across_background_gap_onto_neighbor_fringe() {
+        // Reproduces 383A0158.CR3: Slot 1 (left person x=40..120) and Slot 0 (right person x=220..300)
+        // separated by an empty background gap (x=124..219). Slot 0's crop overlaps x=100..320 and
+        // predicts 0.35 on Slot 1's right silhouette fringe (x=120..123) where Slot 1 predicts 0.12.
+        // Slot 0 MUST NOT teleport across the gap onto x=120..123 or bleed onto x=115..119!
+        let (iw, ih) = (320u32, 200u32);
+        let img = RgbImage::from_pixel(iw, ih, image::Rgb([60, 60, 60]));
+        let proxy = ProxyRgb::from_image(&img);
+
+        let crop0 = synthetic_crop([100, 10, 320, 190], |x, y| {
+            if !(20..180).contains(&y) {
+                return 0.0;
+            }
+            if (220..300).contains(&x) {
+                0.98
+            } else if (100..120).contains(&x) {
+                0.95
+            } else if (120..=123).contains(&x) {
+                0.35
+            } else {
+                0.0
+            }
+        });
+        let crop1 = synthetic_crop([20, 10, 160, 190], |x, y| {
+            if !(20..180).contains(&y) {
+                return 0.0;
+            }
+            if (40..120).contains(&x) {
+                0.98
+            } else if (120..=123).contains(&x) {
+                0.12
+            } else {
+                0.0
+            }
+        });
+
+        let mut crops: [Option<PersonCrop>; LOCAL_TONE_PERSON_SLOTS] =
+            std::array::from_fn(|_| None);
+        crops[0] = Some(crop0);
+        crops[1] = Some(crop1);
+        let face_masks: [Option<crate::parser::FaceMask>; LOCAL_TONE_PERSON_SLOTS] =
+            std::array::from_fn(|_| None);
+        let mut anchors: [Option<SlotAnchor>; LOCAL_TONE_PERSON_SLOTS] =
+            std::array::from_fn(|_| None);
+        anchors[0] = Some(SlotAnchor {
+            pose_bbox: Some([220.0, 20.0, 300.0, 180.0]),
+            keypoints: None,
+            face_bbox: Some([245.0, 30.0, 275.0, 65.0]),
+        });
+        anchors[1] = Some(SlotAnchor {
+            pose_bbox: Some([40.0, 20.0, 120.0, 180.0]),
+            keypoints: None,
+            face_bbox: Some([65.0, 30.0, 95.0, 65.0]),
+        });
+
+        let own = OwnershipMap::build(iw, ih, Some(&proxy), &crops, &[], &face_masks, &anchors)
+            .unwrap()
+            .expect("multi-person ownership map");
+
+        // Slot 0 must have ZERO weight on Slot 1's body AND right silhouette fringe!
+        for x in 105..=123 {
+            let w0 = own.sample_weight(0, x, 100);
+            assert!(
+                w0 < 0.01,
+                "Slot 0 teleported across background gap to x={x}: w0={w0}"
+            );
+        }
+        // Slot 0 still owns its own body solidly, Slot 1 owns its own body solidly.
+        assert!(own.sample_weight(0, 260, 100) > 0.99);
+        assert!(own.sample_weight(1, 80, 100) > 0.99);
+    }
+
+    #[test]
+    fn knee_connected_slot_cannot_walk_up_body_to_steal_neighbors_upper_hair_fringe() {
+        // Exact 383A0158.CR3 topology: two seated people touch at the knees (y=260..360)
+        // while separated by a dark gap at head/torso (y=30..259). Slot 0's expanded crop
+        // overlaps Slot 1's right hair edge (x=120..124, y=60..140) and predicts 0.50 where
+        // Slot 1 predicts 0.12. Even though a continuous foreground path exists via the knees,
+        // Slot 0 must NOT walk up Slot 1's entire body to steal Slot 1's upper hair fringe!
+        let (iw, ih) = (320u32, 380u32);
+        let img = RgbImage::from_fn(iw, ih, |x, y| {
+            // Distinct colors for Slot 1 vs Slot 0 clothes to mirror real RGB edges along knees
+            if x < 160 {
+                image::Rgb([20 + (y % 40) as u8, 25, 30])
+            } else {
+                image::Rgb([210, 175, 110])
+            }
+        });
+        let proxy = ProxyRgb::from_image(&img);
+
+        let crop0 = synthetic_crop([100, 10, 320, 370], |x, y| {
+            if !(30..360).contains(&y) {
+                return 0.0;
+            }
+            if (260..360).contains(&y) && (40..300).contains(&x) {
+                0.98
+            } else if (210..300).contains(&x) {
+                0.98
+            } else if (100..120).contains(&x) {
+                0.95
+            } else if (120..=124).contains(&x) && (60..140).contains(&y) {
+                0.50
+            } else {
+                0.0
+            }
+        });
+        let crop1 = synthetic_crop([20, 10, 175, 370], |x, y| {
+            if !(30..360).contains(&y) {
+                return 0.0;
+            }
+            if (260..360).contains(&y) && (40..175).contains(&x) {
+                0.98
+            } else if (40..120).contains(&x) {
+                0.98
+            } else if (120..=124).contains(&x) && (60..140).contains(&y) {
+                0.12
+            } else {
+                0.0
+            }
+        });
+
+        let mut crops: [Option<PersonCrop>; LOCAL_TONE_PERSON_SLOTS] =
+            std::array::from_fn(|_| None);
+        crops[0] = Some(crop0);
+        crops[1] = Some(crop1);
+        let face_masks: [Option<crate::parser::FaceMask>; LOCAL_TONE_PERSON_SLOTS] =
+            std::array::from_fn(|_| None);
+        let mut anchors: [Option<SlotAnchor>; LOCAL_TONE_PERSON_SLOTS] =
+            std::array::from_fn(|_| None);
+        anchors[0] = Some(SlotAnchor {
+            pose_bbox: Some([210.0, 30.0, 300.0, 360.0]),
+            keypoints: None,
+            face_bbox: Some([240.0, 40.0, 275.0, 85.0]),
+        });
+        anchors[1] = Some(SlotAnchor {
+            pose_bbox: Some([40.0, 30.0, 120.0, 360.0]),
+            keypoints: None,
+            face_bbox: Some([65.0, 40.0, 100.0, 85.0]),
+        });
+
+        let own = OwnershipMap::build(iw, ih, Some(&proxy), &crops, &[], &face_masks, &anchors)
+            .unwrap()
+            .expect("multi-person ownership map");
+
+        for x in 105..=124 {
+            let w0 = own.sample_weight(0, x, 100);
+            assert!(
+                w0 < 0.01,
+                "Slot 0 walked up via knees to steal Slot 1 upper hair fringe at x={x}: w0={w0}"
+            );
+        }
+        assert!(own.sample_weight(0, 255, 310) > 0.99);
+        assert!(own.sample_weight(1, 80, 310) > 0.99);
+    }
 }

@@ -211,7 +211,7 @@ impl NativePhotoAnalyzer {
                     .context("required person detector unavailable"),
             )),
             node!(primary_subjects(proxy, detected, person_boxes) => self.cached_node(
-                "primary_subjects", "ranking-v6+person50-connected+head35-once-v2",
+                "primary_subjects", "ranking-v7+person50-connected+head35-once+1to1-face-protect-v1",
                 &[AnalysisModelKind::BodyParser, AnalysisModelKind::Scrfd],
                 &[digest_faces(detected), digest_person_boxes(person_boxes)], proxy_dims, &catalog,
                 |p| match p { NodePayload::Subjects(v) => Some(v), _ => None }, NodePayload::Subjects,
@@ -245,7 +245,7 @@ impl NativePhotoAnalyzer {
             )),
             node!(people(proxy, primary_subjects, raw_poses) => {
                 let up = [digest_people(&primary_subjects.faces, raw_poses), digest_person_boxes(&primary_subjects.bodies), [u8::from(primary_subjects.group); 32]];
-                let (faces, poses) = self.cached_node("people", "linked-prominence-v9-pose-head-rescue", &[AnalysisModelKind::Scrfd], &up, proxy_dims, &catalog,
+                let (faces, poses) = self.cached_node("people", "linked-prominence-v10-bipartite-pose-dedup", &[AnalysisModelKind::Scrfd], &up, proxy_dims, &catalog,
                     |p| match p { NodePayload::People(f, p) => Some((f, p)), _ => None },
                     |(f, p)| NodePayload::People(f, p), || {
                         let (mut faces, mut poses) = (primary_subjects.faces.clone(), raw_poses.clone());
@@ -261,6 +261,7 @@ impl NativePhotoAnalyzer {
                                 }
                             }
                         }
+                        pose::deduplicate_overlapping_poses(&mut faces, &mut poses);
                         subjects::order_faces_with_image(proxy, &mut faces, &mut poses, primary_subjects);
                         pose::filter_bystander_poses(&mut faces, &mut poses, proxy.width(), proxy.height());
                         pose::retain_primary_poses(&mut faces, &mut poses, pose::MAX_PERSONS);
@@ -272,7 +273,7 @@ impl NativePhotoAnalyzer {
                 let up = [digest_people(&people.faces, &people.poses), digest_person_boxes(&primary_subjects.bodies), digest_person_boxes(&primary_subjects.garments)];
                 let (pixels, hat_mask, fine_masks, slots) = self.cached_node(
                     "bank",
-                    "body-parsing-v5-base+segnext22-protected+garment-roi-v6+topdown-rescue-v3+hat-mask-v1+fine-roi-v1+owners50-roi1+clean30-bilinear-v1+neck-ext-v2+multiperson-geodesic-v2",
+                    "body-parsing-v5-base+segnext22-protected+garment-roi-v6+topdown-rescue-v3+hat-mask-v1+fine-roi-v1+owners50-roi1+clean30-bilinear-v1+neck-ext-v2+multiperson-geodesic-v4-512px-ratio-gate",
                     &[AnalysisModelKind::BodyParser, AnalysisModelKind::FaceParser],
                     &up,
                     proxy_dims,

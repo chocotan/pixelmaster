@@ -1,6 +1,6 @@
 {
   "schemaVersion": 1,
-  "reviewedAt": "2026-12-29",
+  "reviewedAt": "2026-12-30",
   "policy": {
     "productionApproval": "基础模型使用 models 中的 artifact 和 compliance，精修按预设在 retouchReleases 登记 model、reportFilename 和 report。发布前核对分发许可、文件大小和 SHA-256。仅供开发的模型不随安装包分发。",
     "developmentApproval": "第三方开源预训练模型严格遵循各自上游原始开源协议与权重条款。",
@@ -16,13 +16,13 @@
         "required": false,
         "source": {
           "project": "PixelMaster Retouch",
-          "revision": "phase1-dd3e01b9f7e859b4",
+          "revision": "unified-eye-redness-256-r2-ep04",
           "url": "repo:ml/exports/retouch/eye_redness.onnx",
           "upstream": "repo:ml/models/eye_redness/README.md"
         },
         "artifact": {
-          "bytes": 6323946,
-          "sha256": "dd3e01b9f7e859b405430acf2ec354e852abfb29148df99168db5fe3bba8bcb9"
+          "bytes": 7694258,
+          "sha256": "ca1338e2c90664dd0eb3e1b74f60fa44834d1facf4dab62cbcdaa3155901c98f"
         },
         "compliance": {
           "codeLicense": "GPL-3.0-or-later (PixelMaster source)",
@@ -35,13 +35,13 @@
           "evidenceUrls": [
             "repo:ml/models/eye_redness/README.md"
           ],
-          "notes": "本地自研权重，按 Phase 1 方案登记。此记录不授权分发训练数据或第三方分析模型。"
+          "notes": "本地自研权重（exact-scale 256x256 FP32 EyeRedness r2 ep04，7.34MiB，Erf=BN=IN=GN=0，CPU 6T 4.73/5.69ms / 提速 377x，ort=2.06e-7，dc=0.041u8，L1+L2 PASS：eye_care_50 cos=0.8936/p10=0.8589/r=0.8711/fp=0.49%/hn=0.73%，test191 cos=0.7477，L2 7/7 prot=0.0）。此记录不授权分发训练数据或第三方分析模型。"
         }
       },
       "reportFilename": "eye_redness.onnx.export.json",
       "report": {
-        "bytes": 1650,
-        "sha256": "a9c215ec5f40b05582ae5008ead5ed8c3753672e443f3ccf75abc73ee75f4fa1"
+        "bytes": 952,
+        "sha256": "ad4b7deea16aae7a859d4e25855e59dc2dc0229584b857ebb5849ed680eb45c4"
       }
     },
     "face_skin_unify": {
@@ -317,13 +317,13 @@
       "required": false,
       "source": {
         "project": "PixelMaster Hair Smooth",
-        "revision": "f15_w04_3080_v41_1to1",
+        "revision": "hair_smooth_detail_4k_r2_amp_ep08",
         "url": "repo:ml/exports/hair_smooth/hair_smooth_detail.onnx",
         "upstream": "repo:ml/train/train_hair_smooth_v4_1to1.py"
       },
       "artifact": {
-        "bytes": 2138035,
-        "sha256": "4429484f6e81680d79a62707d0f00109af2c9faac84959adf51055eb9777268a"
+        "bytes": 2138067,
+        "sha256": "57c4d9ee765ec78fbd8dfc51c19bb18e833e8086e16f417a00b4dfa4a397b13c"
       },
       "compliance": {
         "codeLicense": "GPL-3.0-or-later",
@@ -337,7 +337,7 @@
           "repo:ml/train/hair_smooth_1to1_arch.py",
           "repo:ml/runs/hair_smooth_1to1/f15_w04_3080_v41_1to1/m1/config.json"
         ],
-        "notes": "FP32 t30 [1,4,N,N] RGBG → t12 [1,2,N,N] D+aux，使用 384×384。"
+        "notes": "FP32 t30 [1,4,N,N] RGBG → t12 [1,2,N,N] D+aux，使用 384×384（hair_smooth_detail_4k_r2_amp ep08_ema，2.04MiB，Erf=BN=IN=GN=0，CPU 6T 7.02/8.89ms，ort=1.07e-6，L1+L2 PASS：hair_gloss_color_50 cos=0.9252/p10=0.8875/r=0.8026/fp=0.74%/hn=0.28%，test191 cos=0.9240/r=0.7648/fp=0.0%，L2 7/7 prot=0.0）。"
       }
     },
     {

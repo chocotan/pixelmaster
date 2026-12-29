@@ -2,7 +2,7 @@ use anyhow::Result;
 use pm_ai::{
     analysis_models::{AnalysisModel, AnalysisModelKind},
     analyzer::{analysis_proxy, primary_subjects},
-    pose::associate_faces,
+    pose::{associate_faces, deduplicate_overlapping_poses},
 };
 use std::path::Path;
 
@@ -32,6 +32,7 @@ fn main() -> Result<()> {
     let subjects = primary_subjects(&image, &faces, &boxes);
     let mut poses = estimator.estimate_for_boxes(&image, &subjects)?;
     associate_faces(&mut faces, &mut poses);
+    deduplicate_overlapping_poses(&mut faces, &mut poses);
     println!(
         "{}",
         serde_json::json!({"ep":ep, "proxy":image.dimensions(), "boxes":boxes,

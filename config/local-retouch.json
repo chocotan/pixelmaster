@@ -135,12 +135,12 @@
     },
     "eye_whiten": {
       "model": {
-        "bytes": 6323946,
-        "sha256": "cb83f097c5332e673f9ff972923ee7838751041a4e5f1bb782c8854b85f0a19c"
+        "bytes": 7698959,
+        "sha256": "54c757a0c938f0dc5ac94ba6cea2d287d103c9d1bf6f1cb42f71a26a282dc480"
       },
       "report": {
-        "bytes": 676,
-        "sha256": "fe4c05aa910df78e0e0c59e1ee202752f03b6be9cc02766c4932aaea6d6c1c7c"
+        "bytes": 951,
+        "sha256": "84882d242f3329be3cf0c4a5e83d71af842c2dbcf03b100936abd9ae462de400"
       }
     },
     "eyelid_enhance": {

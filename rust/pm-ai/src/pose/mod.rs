@@ -75,55 +75,332 @@ pub fn associate_faces(faces: &mut [Face], poses: &mut [PoseInstance]) {
     }
     for pose in poses.iter_mut() {
         pose.face_index = None;
+        // Reset reliability from base keypoints so repeated calls (e.g. after pose_head_rescue)
+        // stay idempotent instead of squaring `face_visibility_reliability`.
+        if pose.keypoints.iter().any(|kp| kp[2] > 0.0) {
+            pose.reliability = compute_reliability(&pose.keypoints);
+        }
+    }
+    if faces.is_empty() || poses.is_empty() {
+        return;
     }
 
-    let mut candidates = Vec::new();
+    let mut affinities = vec![vec![None; poses.len()]; faces.len()];
     for (face_index, face) in faces.iter().enumerate() {
-        let face_center = [
-            (face.bbox[0] + face.bbox[2]) * 0.5,
-            (face.bbox[1] + face.bbox[3]) * 0.5,
-        ];
         for (pose_index, pose) in poses.iter().enumerate() {
-            let width = (pose.bbox[2] - pose.bbox[0]).max(1.0);
-            let height = (pose.bbox[3] - pose.bbox[1]).max(1.0);
-            let expanded = [
-                pose.bbox[0] - width * 0.12,
-                pose.bbox[1] - height * 0.12,
-                pose.bbox[2] + width * 0.12,
-                pose.bbox[3] + height * 0.04,
-            ];
-            if face_center[0] < expanded[0]
-                || face_center[0] > expanded[2]
-                || face_center[1] < expanded[1]
-                || face_center[1] > expanded[3]
-            {
-                continue;
-            }
-            let head = estimated_head(pose);
-            let dx = (face_center[0] - head[0]) / (width * 0.28).max(1.0);
-            let dy = (face_center[1] - head[1]) / (height * 0.20).max(1.0);
-            let distance = (dx * dx + dy * dy).sqrt();
-            let geometry = (1.0 - distance / 2.5).clamp(0.0, 1.0);
-            if geometry <= 0.0 {
-                continue;
-            }
-            let score = geometry * 0.65 + pose.score * 0.25 + face.score * 0.10;
-            candidates.push((score, face_index, pose_index));
+            affinities[face_index][pose_index] = face_pose_affinity(face, pose);
         }
     }
-    candidates.sort_by(|left, right| right.0.total_cmp(&left.0));
-    let mut face_used = vec![false; faces.len()];
-    let mut pose_used = vec![false; poses.len()];
-    for (_, face_index, pose_index) in candidates {
-        if face_used[face_index] || pose_used[pose_index] {
-            continue;
-        }
-        face_used[face_index] = true;
-        pose_used[pose_index] = true;
+
+    for (face_index, pose_index) in solve_max_weight_bipartite(&affinities) {
         faces[face_index].person_id = Some(poses[pose_index].person_id);
         poses[pose_index].face_index = Some(face_index);
         poses[pose_index].reliability *= face_visibility_reliability(&poses[pose_index].keypoints);
     }
+}
+
+fn face_pose_affinity(face: &Face, pose: &PoseInstance) -> Option<f32> {
+    let width = (pose.bbox[2] - pose.bbox[0]).max(1.0);
+    let height = (pose.bbox[3] - pose.bbox[1]).max(1.0);
+    let face_center = [
+        (face.bbox[0] + face.bbox[2]) * 0.5,
+        (face.bbox[1] + face.bbox[3]) * 0.5,
+    ];
+    let expanded = [
+        pose.bbox[0] - width * 0.12,
+        pose.bbox[1] - height * 0.12,
+        pose.bbox[2] + width * 0.12,
+        pose.bbox[3] + height * 0.04,
+    ];
+    if face_center[0] < expanded[0]
+        || face_center[0] > expanded[2]
+        || face_center[1] < expanded[1]
+        || face_center[1] > expanded[3]
+    {
+        return None;
+    }
+
+    let face_w = (face.bbox[2] - face.bbox[0]).max(1.0);
+    let face_h = (face.bbox[3] - face.bbox[1]).max(1.0);
+    let face_scale = face_w.max(face_h);
+    let (head, has_direct_head_kps) = estimated_head(pose);
+
+    // Normalize direct head-keypoint distance by face scale (not raw body width) so wide
+    // ballgowns or bloated composite detector boxes cannot inflate their matching radius or
+    // outscore a tighter individual detection with identical head keypoints.
+    let (scale_x, scale_y) = if has_direct_head_kps {
+        ((face_w * 1.15).max(8.0), (face_h * 1.15).max(8.0))
+    } else {
+        (
+            (face_w * 1.5).max(width * 0.22).max(8.0),
+            (face_h * 1.5).max(height * 0.18).max(8.0),
+        )
+    };
+    let dx = (face_center[0] - head[0]) / scale_x;
+    let dy = (face_center[1] - head[1]) / scale_y;
+    let distance = dx.hypot(dy);
+    let head_dist_score = (1.0 - distance / 2.6).clamp(0.0, 1.0);
+    if head_dist_score <= 0.0 {
+        return None;
+    }
+
+    let geo = if has_direct_head_kps {
+        // Multi-cue head-keypoint-in-face coverage & eye-center alignment (PixCake SplitMask_hp cue).
+        let pad = face_scale * 0.20;
+        let (fx0, fy0, fx1, fy1) = (
+            face.bbox[0] - pad,
+            face.bbox[1] - pad,
+            face.bbox[2] + pad,
+            face.bbox[3] + pad,
+        );
+        let mut vis_head = 0u32;
+        let mut inside_head = 0u32;
+        for kp in COCO_HEAD_KEYPOINTS {
+            let p = pose.keypoints[kp as usize];
+            if p[2] >= KEYPOINT_THRESHOLD {
+                vis_head += 1;
+                if p[0] >= fx0 && p[0] <= fx1 && p[1] >= fy0 && p[1] <= fy1 {
+                    inside_head += 1;
+                }
+            }
+        }
+        let head_in_face_cov = if vis_head > 0 {
+            inside_head as f32 / vis_head as f32
+        } else {
+            0.0
+        };
+
+        let eye_score = face_pose_eye_score(face, pose, face_scale).unwrap_or(head_dist_score);
+        0.55 * head_dist_score + 0.30 * head_in_face_cov + 0.15 * eye_score
+    } else {
+        head_dist_score
+    };
+
+    // Penalize boxes where the face falls into the lower half of another person's body
+    // (`rel_y > 0.40`), without penalizing tight upper-body crops vs taller full-body wrappers.
+    let rel_y = ((face_center[1] - pose.bbox[1]) / height).clamp(0.0, 1.0);
+    let upper_bonus = (1.0 - ((rel_y - 0.40).max(0.0) / 0.55)).clamp(0.0, 1.0);
+    let score = geo * 0.65
+        + pose.score.clamp(0.0, 1.0) * 0.22
+        + face.score.clamp(0.0, 1.0) * 0.08
+        + upper_bonus * 0.05;
+    (score > 0.0).then_some(score)
+}
+
+fn face_pose_eye_score(face: &Face, pose: &PoseInstance, face_scale: f32) -> Option<f32> {
+    let fl = face.kps[0];
+    let fr = face.kps[1];
+    let in_face = |pt: [f32; 2]| {
+        pt[0] >= face.bbox[0]
+            && pt[0] <= face.bbox[2]
+            && pt[1] >= face.bbox[1]
+            && pt[1] <= face.bbox[3]
+            && (pt[0] != 0.0 || pt[1] != 0.0)
+    };
+    if !in_face(fl) || !in_face(fr) {
+        return None;
+    }
+    let pl = pose.keypoints[Coco17Keypoint::LeftEye as usize];
+    let pr = pose.keypoints[Coco17Keypoint::RightEye as usize];
+    if pl[2] < KEYPOINT_THRESHOLD || pr[2] < KEYPOINT_THRESHOLD {
+        return None;
+    }
+    let f_eye = [(fl[0] + fr[0]) * 0.5, (fl[1] + fr[1]) * 0.5];
+    let p_eye = [(pl[0] + pr[0]) * 0.5, (pl[1] + pr[1]) * 0.5];
+    let dist = (f_eye[0] - p_eye[0]).hypot(f_eye[1] - p_eye[1]);
+    Some((1.0 - dist / (1.5 * face_scale).max(1.0)).clamp(0.0, 1.0))
+}
+
+/// Exact globally optimal maximum-weight 1-to-1 bipartite matching (Kuhn-Munkres / Jonker-Volgenant).
+/// Invalid (`None`) edges carry zero gain and are never selected.
+fn solve_max_weight_bipartite(scores: &[Vec<Option<f32>>]) -> Vec<(usize, usize)> {
+    let rows = scores.len();
+    let cols = scores.first().map_or(0, Vec::len);
+    if rows == 0 || cols == 0 {
+        return Vec::new();
+    }
+    const SCALE: f64 = 1_000_000.0;
+    let n = rows.max(cols);
+    // Minimize negative scaled weights (`<= 0`); invalid/dummy entries have cost `0`.
+    let cost = |r: usize, c: usize| -> i64 {
+        if r < rows && c < cols {
+            scores[r][c]
+                .filter(|s| s.is_finite() && *s > 0.0)
+                .map_or(0, |s| -((s as f64 * SCALE).round() as i64).max(1))
+        } else {
+            0
+        }
+    };
+
+    let mut u = vec![0i64; n + 1];
+    let mut v = vec![0i64; n + 1];
+    let mut p = vec![0usize; n + 1];
+    let mut way = vec![0usize; n + 1];
+
+    for i in 1..=n {
+        p[0] = i;
+        let mut j0 = 0usize;
+        let mut minv = vec![i64::MAX / 4; n + 1];
+        let mut used = vec![false; n + 1];
+        loop {
+            used[j0] = true;
+            let i0 = p[j0];
+            let mut delta = i64::MAX / 4;
+            let mut j1 = 0usize;
+            for j in 1..=n {
+                if !used[j] {
+                    let cur = cost(i0 - 1, j - 1) - u[i0] - v[j];
+                    if cur < minv[j] {
+                        minv[j] = cur;
+                        way[j] = j0;
+                    }
+                    if minv[j] < delta {
+                        delta = minv[j];
+                        j1 = j;
+                    }
+                }
+            }
+            for j in 0..=n {
+                if used[j] {
+                    u[p[j]] += delta;
+                    v[j] -= delta;
+                } else {
+                    minv[j] -= delta;
+                }
+            }
+            j0 = j1;
+            if p[j0] == 0 {
+                break;
+            }
+        }
+        loop {
+            let j1 = way[j0];
+            p[j0] = p[j1];
+            j0 = j1;
+            if j0 == 0 {
+                break;
+            }
+        }
+    }
+
+    let mut matches = Vec::new();
+    for j in 1..=cols {
+        let i = p[j];
+        if i >= 1 && i <= rows && scores[i - 1][j - 1].is_some_and(|s| s > 0.0) {
+            matches.push((i - 1, j - 1));
+        }
+    }
+    matches.sort_unstable();
+    matches
+}
+
+/// Suppresses duplicate top-down poses whose predicted skeletons collapsed onto the same person
+/// (e.g., upper-half vs full-body overlapping detector boxes whose IoU fell below NMS 0.65).
+/// Face-matched poses always beat headless duplicates; two poses matched to distinct faces are
+/// never merged.
+pub fn deduplicate_overlapping_poses(faces: &mut [Face], poses: &mut Vec<PoseInstance>) {
+    if poses.len() <= 1 {
+        return;
+    }
+    let area_of = |p: &PoseInstance| {
+        (p.bbox[2] - p.bbox[0]).max(0.0) * (p.bbox[3] - p.bbox[1]).max(0.0)
+    };
+    let vis_count = |p: &PoseInstance| p.keypoints.iter().filter(|kp| kp[2] >= 0.30).count();
+
+    let mut dropped = vec![false; poses.len()];
+    for i in 0..poses.len() {
+        if dropped[i] {
+            continue;
+        }
+        for j in (i + 1)..poses.len() {
+            if dropped[j] {
+                continue;
+            }
+            // Never merge two poses matched to distinct faces.
+            if poses[i].face_index.is_some() && poses[j].face_index.is_some() {
+                continue;
+            }
+            if !is_duplicate_skeleton(&poses[i], &poses[j]) {
+                continue;
+            }
+            let drop_i = match (poses[i].face_index.is_some(), poses[j].face_index.is_some()) {
+                (true, false) => false,
+                (false, true) => true,
+                _ => {
+                    let key = |p: &PoseInstance| (vis_count(p), p.score.to_bits(), area_of(p).to_bits());
+                    // Prefer more visible keypoints, then higher score, then larger full-body area.
+                    let vi = vis_count(&poses[i]);
+                    let vj = vis_count(&poses[j]);
+                    if vi != vj {
+                        vi < vj
+                    } else if (poses[i].score - poses[j].score).abs() > 0.05 {
+                        poses[i].score < poses[j].score
+                    } else if (area_of(&poses[i]) - area_of(&poses[j])).abs() > 1.0 {
+                        area_of(&poses[i]) < area_of(&poses[j])
+                    } else {
+                        key(&poses[i]) < key(&poses[j])
+                    }
+                }
+            };
+            if drop_i {
+                dropped[i] = true;
+                break;
+            } else {
+                dropped[j] = true;
+            }
+        }
+    }
+
+    if dropped.iter().any(|&d| d) {
+        let mut idx = 0usize;
+        poses.retain(|_| {
+            let keep = !dropped[idx];
+            idx += 1;
+            keep
+        });
+        assign_stable_person_ids(poses);
+        for face in faces.iter_mut() {
+            face.person_id = None;
+        }
+        for pose in poses.iter() {
+            if let Some(i) = pose.face_index {
+                if let Some(face) = faces.get_mut(i) {
+                    face.person_id = Some(pose.person_id);
+                }
+            }
+        }
+    }
+}
+
+fn is_duplicate_skeleton(a: &PoseInstance, b: &PoseInstance) -> bool {
+    let wa = (a.bbox[2] - a.bbox[0]).max(1.0);
+    let wb = (b.bbox[2] - b.bbox[0]).max(1.0);
+    let ha = (a.bbox[3] - a.bbox[1]).max(1.0);
+    let hb = (b.bbox[3] - b.bbox[1]).max(1.0);
+    let scale = wa.min(wb).max(0.35 * ha.min(hb)).max(1.0);
+
+    // Guard hugging couples: if both poses see distinct noses far apart, they are two people.
+    let na = a.keypoints[Coco17Keypoint::Nose as usize];
+    let nb = b.keypoints[Coco17Keypoint::Nose as usize];
+    if na[2] >= 0.35 && nb[2] >= 0.35 {
+        let nose_dist = (na[0] - nb[0]).hypot(na[1] - nb[1]);
+        if nose_dist > 0.20 * scale {
+            return false;
+        }
+    }
+
+    let mut dists = Vec::with_capacity(COCO_KEYPOINT_COUNT);
+    for (ka, kb) in a.keypoints.iter().zip(b.keypoints.iter()) {
+        if ka[2] >= 0.30 && kb[2] >= 0.30 {
+            dists.push((ka[0] - kb[0]).hypot(ka[1] - kb[1]));
+        }
+    }
+    if dists.len() < 6 {
+        return false;
+    }
+    dists.sort_by(f32::total_cmp);
+    let median = dists[dists.len() / 2];
+    median < 0.10 * scale
 }
 
 /// Drops low-confidence or tiny bokeh/bystander headless poses before semantic parsing
@@ -135,6 +412,7 @@ pub fn filter_bystander_poses(
     img_w: u32,
     img_h: u32,
 ) {
+    deduplicate_overlapping_poses(faces, poses);
     if poses.len() <= 1 {
         return;
     }
@@ -211,7 +489,7 @@ pub fn retain_primary_poses(faces: &mut Vec<Face>, poses: &mut Vec<PoseInstance>
     debug_assert!(faces.len() + poses.iter().filter(|p| p.face_index.is_none()).count() <= limit);
 }
 
-fn estimated_head(pose: &PoseInstance) -> [f32; 2] {
+fn estimated_head(pose: &PoseInstance) -> ([f32; 2], bool) {
     let mut sum = [0.0f32; 2];
     let mut weight = 0.0f32;
     for kp in COCO_HEAD_KEYPOINTS {
@@ -223,16 +501,36 @@ fn estimated_head(pose: &PoseInstance) -> [f32; 2] {
         }
     }
     if weight > 0.0 {
-        return [sum[0] / weight, sum[1] / weight];
+        return ([sum[0] / weight, sum[1] / weight], true);
     }
+    let height = (pose.bbox[3] - pose.bbox[1]).max(1.0);
     let left_shoulder = pose.keypoints[Coco17Keypoint::LeftShoulder as usize];
     let right_shoulder = pose.keypoints[Coco17Keypoint::RightShoulder as usize];
-    let shoulder_x = (left_shoulder[0] + right_shoulder[0]) * 0.5;
-    let shoulder_y = (left_shoulder[1] + right_shoulder[1]) * 0.5;
-    [
-        shoulder_x,
-        shoulder_y - (pose.bbox[3] - pose.bbox[1]) * 0.16,
-    ]
+    let mut shoulder_sum = [0.0f32; 2];
+    let mut shoulder_weight = 0.0f32;
+    for shoulder in [left_shoulder, right_shoulder] {
+        if shoulder[2] >= KEYPOINT_THRESHOLD {
+            shoulder_sum[0] += shoulder[0] * shoulder[2];
+            shoulder_sum[1] += shoulder[1] * shoulder[2];
+            shoulder_weight += shoulder[2];
+        }
+    }
+    if shoulder_weight > 0.0 {
+        return (
+            [
+                shoulder_sum[0] / shoulder_weight,
+                shoulder_sum[1] / shoulder_weight - height * 0.16,
+            ],
+            false,
+        );
+    }
+    (
+        [
+            (pose.bbox[0] + pose.bbox[2]) * 0.5,
+            pose.bbox[1] + height * 0.14,
+        ],
+        false,
+    )
 }
 
 fn face_visibility_reliability(keypoints: &[[f32; 3]; COCO_KEYPOINT_COUNT]) -> f32 {
@@ -342,5 +640,76 @@ mod tests {
         side[0].keypoints[4][2] = 0.02;
         associate_faces(&mut side_faces, &mut side);
         assert!(side[0].reliability < frontal[0].reliability * 0.85);
+    }
+
+    #[test]
+    fn associate_faces_is_idempotent_on_reliability() {
+        let mut faces = vec![face([20.0, 15.0, 50.0, 50.0])];
+        let mut poses = vec![pose(0, [0.0, 0.0, 100.0, 220.0], 35.0)];
+        poses[0].keypoints[2][2] = 0.02;
+        poses[0].keypoints[4][2] = 0.02;
+        associate_faces(&mut faces, &mut poses);
+        let first = poses[0].reliability;
+        associate_faces(&mut faces, &mut poses);
+        assert!((poses[0].reliability - first).abs() < 1e-6);
+    }
+
+    #[test]
+    fn estimated_head_ignores_low_confidence_shoulders_and_uses_bbox_upper_center() {
+        let mut p = pose(0, [200.0, 100.0, 400.0, 600.0], 300.0);
+        for kp in &mut p.keypoints {
+            *kp = [0.0, 0.0, 0.01];
+        }
+        let (head, direct) = estimated_head(&p);
+        assert!(!direct);
+        assert!((head[0] - 300.0).abs() < 1e-3);
+        assert!((head[1] - 170.0).abs() < 1e-3);
+    }
+
+    #[test]
+    fn tighter_higher_score_box_beats_bloated_composite_box_with_identical_head() {
+        // Reproduces DSC04626: B2 (tight, score 0.49) vs B3 (bloated 2.4x composite, score 0.45)
+        // with identical head keypoints inside F2.
+        let mut faces = vec![face([760.0, 580.0, 860.0, 700.0])];
+        let mut bloated = pose(0, [370.0, 436.0, 1172.0, 1677.0], 810.0);
+        bloated.score = 0.45;
+        for kp in COCO_HEAD_KEYPOINTS {
+            bloated.keypoints[kp as usize] = [810.0, 630.0, 0.8];
+        }
+        let mut tight = pose(1, [556.0, 432.0, 1145.0, 1130.0], 810.0);
+        tight.score = 0.49;
+        for kp in COCO_HEAD_KEYPOINTS {
+            tight.keypoints[kp as usize] = [810.0, 630.0, 0.8];
+        }
+        let mut poses = vec![bloated, tight];
+        associate_faces(&mut faces, &mut poses);
+        assert_eq!(faces[0].person_id, Some(1));
+        assert_eq!(poses[1].face_index, Some(0));
+        assert_eq!(poses[0].face_index, None);
+    }
+
+    #[test]
+    fn deduplicate_overlapping_poses_drops_headless_duplicate_but_keeps_hugging_pair() {
+        let mut faces = vec![face([418.0, 837.0, 505.0, 937.0])];
+        let mut full_body = pose(0, [250.0, 739.0, 709.0, 1724.0], 450.0);
+        full_body.score = 0.80;
+        let mut half_dup = full_body.clone();
+        half_dup.person_id = 1;
+        half_dup.bbox = [254.0, 739.0, 708.0, 1243.0];
+        half_dup.score = 0.53;
+        for kp in &mut half_dup.keypoints {
+            kp[0] += 4.0;
+            kp[1] += 3.0;
+        }
+        let mut neighbor = pose(2, [530.0, 826.0, 939.0, 1725.0], 775.0);
+        neighbor.score = 0.79;
+        let mut poses = vec![full_body, half_dup, neighbor];
+        associate_faces(&mut faces, &mut poses);
+        assert_eq!(poses.len(), 3);
+        deduplicate_overlapping_poses(&mut faces, &mut poses);
+        assert_eq!(poses.len(), 2);
+        assert_eq!(faces[0].person_id, Some(0));
+        assert_eq!(poses[0].face_index, Some(0));
+        assert_eq!(poses[1].face_index, None);
     }
 }

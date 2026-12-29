@@ -285,8 +285,25 @@ impl BodyParser {
                                 })
                             })
                         });
-                        if let Some((bi, &bx)) = matched_box {
+                        let fallback_box = if let Some((bi, &bx)) = matched_box {
                             claimed_boxes[bi] = true;
+                            Some(bx)
+                        } else {
+                            // Touching-group fallback: synthesize a tight head-and-torso ROI
+                            // around the unmatched face so `OwnershipMap` can partition the shared
+                            // foreground component instead of leaving the face body-less.
+                            let [l, t, r, b] = face.bbox;
+                            let (dx, dy) = (0.7 * (r - l), b - t);
+                            let synth = [
+                                (l - dx).max(0.0),
+                                (t - 0.4 * dy).max(0.0),
+                                (r + dx).min(iw as f32),
+                                (b + 3.0 * dy).min(ih as f32),
+                            ];
+                            (synth[2] - synth[0] >= 2.0 && synth[3] - synth[1] >= 2.0)
+                                .then_some(synth)
+                        };
+                        if let Some(bx) = fallback_box {
                             let slot = face_idx;
                             parsed.slot_face_indices[slot] = face_idx as i32;
                             parsed.neck_owned[slot] = true;
@@ -610,7 +627,20 @@ impl ParsedPersons {
                                     && y >= f.rect[1]
                                     && y < f.rect[1] + f.rect[2]
                                 {
-                                    let parts = sample_face(f, x - f.rect[0], y - f.rect[1]);
+                                    let mut parts = sample_face(f, x - f.rect[0], y - f.rect[1]);
+                                    if let Some(own) = ownership_ref {
+                                        let own_w = own.sample_weight(slot, x, y);
+                                        if own_w < 1.0 {
+                                            // On multi-person photos, gate peripheral FaceParser
+                                            // channels (1.6x crop hair/hat/cloth/neck) by geodesic
+                                            // ownership so cheek-to-cheek crops never bleed onto a
+                                            // neighboring person while keeping own face interior intact.
+                                            parts[crate::parser::SOFT_HAIR] *= own_w;
+                                            parts[crate::parser::SOFT_HAT] *= own_w;
+                                            parts[crate::parser::SOFT_CLOTH] *= own_w;
+                                            parts[crate::parser::SOFT_NECK] *= own_w;
+                                        }
+                                    }
                                     hat_q = quantize(parts[crate::parser::SOFT_HAT]);
                                     if crop.is_none() {
                                         values[LocalToneSemantic::WholePerson as usize] = values[LocalToneSemantic::WholePerson as usize]
