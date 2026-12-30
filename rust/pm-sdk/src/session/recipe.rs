@@ -154,6 +154,11 @@ impl Session {
             apply_global_lut_path_if_changed(
                 self,
                 if neutral { None } else { recipe.global_lut_path.as_deref() },
+            )?;
+            apply_ai_color_match_if_changed(
+                self,
+                if neutral { None } else { recipe.color_match_ref_path.as_deref() },
+                if neutral { 0.0 } else { recipe.params.color_match_strength },
             )
         })?;
         let mut params = if neutral {

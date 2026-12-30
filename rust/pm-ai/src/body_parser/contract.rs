@@ -114,13 +114,16 @@ pub(super) fn read_contract(session: &Session) -> Result<Calibration> {
             "body v5 metadata {key} is not a SHA-256 digest"
         );
     }
-    if metadata.custom("strict_fp32_required").is_some() {
+    if metadata
+        .custom("strict_fp32_required")
+        .is_some_and(|s| !s.is_empty())
+    {
         ensure!(
             decode::<bool>(read("strict_fp32_required")?)?,
             "body v5 strict_fp32_required must be true"
         );
     }
-    if metadata.custom("geometry").is_some() {
+    if metadata.custom("geometry").is_some_and(|s| !s.is_empty()) {
         let geometry: BTreeMap<String, serde_json::Value> = decode(read("geometry")?)?;
         ensure!(
             geometry.get("resize_kernel").and_then(|v| v.as_str()) == Some("linear")

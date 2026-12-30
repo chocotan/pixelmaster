@@ -30,7 +30,7 @@ pub(super) fn pack(
             } else {
                 0.0
             },
-            if p.color_match_stats.is_active() && p.color_match_strength > 1e-4 {
+            if p.color_match_strength > 1e-4 {
                 (p.color_match_strength / 100.0).clamp(0.0, 1.0)
             } else {
                 0.0
@@ -46,7 +46,7 @@ pub(super) fn pack(
             p.calib_rs,
             p.calib_gs,
             p.calib_bs,
-            if p.color_match_stats.is_active() && p.color_match_strength > 1e-4 {
+            if p.color_match_strength > 1e-4 {
                 (p.color_match_skin_protect / 100.0).clamp(0.0, 1.0)
             } else {
                 0.0

@@ -11,6 +11,10 @@ fn deserialize_reshape_side<'de, D: serde::Deserializer<'de>>(d: D) -> std::resu
     Ok(Some(value))
 }
 
+fn default_color_match_scale() -> f32 {
+    100.0
+}
+
 fn deserialize_reshape_version<'de, D: serde::Deserializer<'de>>(d: D) -> std::result::Result<Option<u8>, D::Error> {
     match <u8 as serde::Deserialize>::deserialize(d)? {
         1 => Ok(Some(1)),
@@ -680,6 +684,12 @@ pub struct AdjustParams {
     pub color_match_stats: crate::color_match::ColorMatchStats,
     /// 0..100 Reference color match intensity (default 0 = off).
     pub color_match_strength: f32,
+    /// 0..200 Independent tone (L*) transfer intensity during color match (default 100).
+    #[serde(default = "default_color_match_scale")]
+    pub color_match_tone: f32,
+    /// 0..200 Independent color (a*, b*) transfer intensity during color match (default 100).
+    #[serde(default = "default_color_match_scale")]
+    pub color_match_color: f32,
     /// 0..100 Portrait skin-tone protection during reference color match (default 65).
     pub color_match_skin_protect: f32,
     // ---- Native Sony `.ARW` SR2 & Donor `.ARW` Camera Look ----

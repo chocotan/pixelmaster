@@ -436,12 +436,102 @@ fn skin_protection_weight(clab: vec3f, xy: vec2i) -> f32 {
     let d2 = dl * dl + da * da + db * db;
     return exp(-0.85 * d2) * smooth_unit((clab.y - 2.0) / 6.0) * smooth_unit((clab.z - 3.0) / 7.0);
 }
+fn ai_color_match_uv(xy: vec2i) -> vec2f {
+    if p.guide_options.x > 0.5 && p.guide_options.y > 0.5 {
+        return clamp(textureLoad(guide_coordinates, xy, 0).rg, vec2f(0.0), vec2f(1.0));
+    }
+    let dims = max(p.canvas.xy, vec2f(1.0));
+    return clamp((vec2f(xy) + p.canvas.zw + 0.5) / dims, vec2f(0.0), vec2f(1.0));
+}
+fn sample_ai_bilateral_affine(
+    grid_base: u32,
+    gd: u32,
+    gh: u32,
+    gw: u32,
+    uv: vec2f,
+    luma: f32,
+    c_lut: vec3f,
+) -> vec3f {
+    let fx = clamp(uv.x * f32(gw) - 0.5, 0.0, f32(gw - 1u));
+    let fy = clamp(uv.y * f32(gh) - 0.5, 0.0, f32(gh - 1u));
+    let fz = clamp(luma, 0.0, 1.0) * f32(gd - 1u);
+    let x0 = min(u32(floor(fx)), gw - 1u);
+    let y0 = min(u32(floor(fy)), gh - 1u);
+    let z0 = min(u32(floor(fz)), gd - 1u);
+    let x1 = min(x0 + 1u, gw - 1u);
+    let y1 = min(y0 + 1u, gh - 1u);
+    let z1 = min(z0 + 1u, gd - 1u);
+    let tx = fx - f32(x0);
+    let ty = fy - f32(y0);
+    let tz = fz - f32(z0);
+
+    var aff: array<f32, 12>;
+    let s000 = grid_base + ((z0 * gh + y0) * gw + x0) * 12u;
+    let s001 = grid_base + ((z0 * gh + y0) * gw + x1) * 12u;
+    let s010 = grid_base + ((z0 * gh + y1) * gw + x0) * 12u;
+    let s011 = grid_base + ((z0 * gh + y1) * gw + x1) * 12u;
+    let s100 = grid_base + ((z1 * gh + y0) * gw + x0) * 12u;
+    let s101 = grid_base + ((z1 * gh + y0) * gw + x1) * 12u;
+    let s110 = grid_base + ((z1 * gh + y1) * gw + x0) * 12u;
+    let s111 = grid_base + ((z1 * gh + y1) * gw + x1) * 12u;
+    for (var k = 0u; k < 12u; k++) {
+        let a00 = mix(luts[s000 + k], luts[s001 + k], tx);
+        let a01 = mix(luts[s010 + k], luts[s011 + k], tx);
+        let a10 = mix(luts[s100 + k], luts[s101 + k], tx);
+        let a11 = mix(luts[s110 + k], luts[s111 + k], tx);
+        aff[k] = mix(mix(a00, a01, ty), mix(a10, a11, ty), tz);
+    }
+    let out_r = c_lut.r + aff[0] * c_lut.r + aff[1] * c_lut.g + aff[2] * c_lut.b + aff[9];
+    let out_g = c_lut.g + aff[3] * c_lut.r + aff[4] * c_lut.g + aff[5] * c_lut.b + aff[10];
+    let out_b = c_lut.b + aff[6] * c_lut.r + aff[7] * c_lut.g + aff[8] * c_lut.b + aff[11];
+    return clamp(vec3f(out_r, out_g, out_b), vec3f(0.0), vec3f(1.0));
+}
 fn apply_color_match(srgb_in: vec3f, xy: vec2i) -> vec3f {
     let strength = clamp(p.vignette_extra.w, 0.0, 1.0);
     if strength <= 1e-4 { return srgb_in; }
     let tail = 1538u + p.config.z * 4u;
-    if luts[tail + 28u] < 0.5 { return srgb_in; }
+    let cm_mode = luts[tail + 28u];
+    if cm_mode < 0.5 { return srgb_in; }
+
+    let g_active = luts[tail + 29u] >= 0.5;
+    let g_n = select(0u, u32(floor(luts[tail + 30u] + 0.5)), g_active);
+    let cl_active = p.guide_options.w >= 1.5;
+    let cl_n = select(0u, u32(floor(p.guide_options.w + 0.5)), cl_active);
+    let extra_base = tail + 32u + g_n * g_n * g_n * 3u + cl_n * cl_n * cl_n * 3u;
+
     let clab = srgb_to_cie_lab(srgb_in);
+    let prot = clamp(p.calibration_sat.w, 0.0, 1.0);
+    let sw = select(0.0, skin_protection_weight(clab, xy), prot > 1e-4);
+
+    if cm_mode >= 1.5 {
+        let tone_scale = clamp(luts[extra_base + 0u], 0.0, 2.0);
+        let color_scale = clamp(luts[extra_base + 1u], 0.0, 2.0);
+        let lut_n = max(u32(floor(luts[extra_base + 2u] + 0.5)), 2u);
+        let gd = max(u32(floor(luts[extra_base + 3u] + 0.5)), 2u);
+        let gh = max(u32(floor(luts[extra_base + 4u] + 0.5)), 2u);
+        let gw = max(u32(floor(luts[extra_base + 5u] + 0.5)), 2u);
+        let lut_base = extra_base + 6u;
+        let grid_base = lut_base + lut_n * lut_n * lut_n * 3u;
+
+        let clamped_in = clamp(srgb_in, vec3f(0.0), vec3f(1.0));
+        let c_lut = sample_lut_3d_tetra(lut_base, lut_n, clamped_in * f32(lut_n - 1u));
+        let luma = clamp(dot(clamped_in, vec3f(0.2126, 0.7152, 0.0722)), 0.0, 1.0);
+        let uv = ai_color_match_uv(xy);
+        let cand = sample_ai_bilateral_affine(grid_base, gd, gh, gw, uv, luma, c_lut);
+        let cand_lab = srgb_to_cie_lab(cand);
+
+        let l_mix = strength * tone_scale * (1.0 - 0.30 * prot * sw);
+        let ab_mix = strength * color_scale * (1.0 - clamp(prot * 1.35, 0.0, 0.96) * sw);
+        let out_lab = vec3f(
+            clamp(clab.x + (cand_lab.x - clab.x) * l_mix, 0.0, 100.0),
+            clab.y + (cand_lab.y - clab.y) * ab_mix,
+            clab.z + (cand_lab.z - clab.z) * ab_mix,
+        );
+        return cie_lab_to_srgb_gamut(out_lab);
+    }
+
+    let tone_scale = clamp(luts[extra_base + 0u], 0.0, 2.0);
+    let color_scale = clamp(luts[extra_base + 1u], 0.0, 2.0);
     let dl_raw = eval_quantile_l(clab.x, tail) - clab.x;
     let dl = 20.0 * tanh(dl_raw / 20.0);
     let src_am = luts[tail + 14u];
@@ -459,14 +549,8 @@ fn apply_color_match(srgb_in: vec3f, xy: vec2i) -> vec3f {
     let da = 34.0 * tanh(da_raw / 34.0);
     let db = 34.0 * tanh(db_raw / 34.0);
 
-    let prot = clamp(p.calibration_sat.w, 0.0, 1.0);
-    var ab_mix = strength;
-    var l_mix = strength * 0.55;
-    if prot > 1e-4 {
-        let sw = skin_protection_weight(clab, xy);
-        ab_mix = strength * (1.0 - clamp(prot * 1.35, 0.0, 0.96) * sw);
-        l_mix = strength * 0.55 * (1.0 - 0.30 * prot * sw);
-    }
+    let ab_mix = strength * color_scale * (1.0 - clamp(prot * 1.35, 0.0, 0.96) * sw);
+    let l_mix = strength * 0.55 * tone_scale * (1.0 - 0.30 * prot * sw);
     let out_lab = vec3f(
         clamp(clab.x + dl * l_mix, 0.0, 100.0),
         clab.y + da * ab_mix,

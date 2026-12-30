@@ -59,7 +59,7 @@ pub fn infer_with_byte_zero_in(
         let (session, provider) = load(path, id, channels)?;
         let metadata = session.metadata()?.custom("hair_smooth_detail_zero");
         let byte_zero = match metadata.as_deref() {
-            None => 127.5, // Original untagged models use the reference half-code replay.
+            None | Some("") => 127.5, // Untagged models (ort 2.0.0-rc.13 returns Some("") when key is absent).
             Some("128") if stage == 1 => 128.,
             Some(other) => anyhow::bail!("{id}: unsupported detail zero {other}"),
         };

@@ -406,6 +406,8 @@ impl Default for AdjustParams {
             global_lut_color_space: 0.0,
             color_match_stats: crate::color_match::ColorMatchStats::default(),
             color_match_strength: 0.0,
+            color_match_tone: 100.0,
+            color_match_color: 100.0,
             color_match_skin_protect: 65.0,
             creative_look_id: 0.0,
             creative_look_strength: 100.0,

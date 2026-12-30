@@ -488,12 +488,19 @@ pub fn panel_with_histogram(
         if section_with_count(ui, "参考图追色", false, cm_count, |ui| {
             changed |= film::color_match(ui, photo)
         }) {
+            changed |= photo.set_color_match_ref_path(None);
             let p = &mut photo.params;
             if p.color_match_stats != Default::default() {
                 p.color_match_stats = Default::default();
                 changed = true;
             }
-            changed |= restore!(p, color_match_strength: 0., color_match_skin_protect: 65.);
+            changed |= restore!(
+                p,
+                color_match_strength: 0.,
+                color_match_tone: 100.,
+                color_match_color: 100.,
+                color_match_skin_protect: 65.,
+            );
         }
         let p = &mut photo.params;
         let color_count = color_modified_count(p);

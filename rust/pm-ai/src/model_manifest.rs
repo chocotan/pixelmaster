@@ -201,6 +201,9 @@ fn validate_provenance(model: &ModelRecord) -> Result<()> {
         "PixelMaster FaceParsing-Lite-26" => {
             model.source.url == format!("repo:ml/exports/face_parsing_lite_26/{}", model.filename)
         }
+        "PixelMaster SpatialColorMatchNet" => {
+            model.source.url == format!("repo:ml/exports/ai_color_match/{}", model.filename)
+        }
         _ => false,
     };
     anyhow::ensure!(
@@ -588,7 +591,10 @@ mod tests {
     #[test]
     fn embedded_manifest_is_valid_and_complete() {
         let manifest = manifest().unwrap();
-        assert_eq!(manifest.models.len(), 23);
+        assert_eq!(manifest.models.len(), 24);
+        assert!(manifest.models.iter().any(|model| {
+            model.id == "ai-color-match" && !model.required && model.compliance.approval == "approved"
+        }));
         for filename in ["body_condition.onnx", "body_shaping.onnx", "body_shaping_local.onnx"] {
             let model = manifest.models.iter().find(|model| model.filename == filename).unwrap();
             assert!(!model.required);

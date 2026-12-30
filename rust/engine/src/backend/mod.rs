@@ -236,6 +236,12 @@ pub trait RenderBackend: RawDenoiseBackend {
     fn set_global_lut_path(&self, _path: Option<&std::path::Path>) -> Result<()> {
         Ok(())
     }
+    fn set_ai_color_match_sidecar(
+        &self,
+        _sidecar: Option<crate::color_match::AiColorMatchData>,
+    ) -> Result<()> {
+        Ok(())
+    }
     fn set_creative_look_source(
         &self,
         _path: Option<&std::path::Path>,

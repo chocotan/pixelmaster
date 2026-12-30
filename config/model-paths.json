@@ -161,6 +161,13 @@
       "required": true,
       "manifestId": "pm-landmark-ext52"
     },
+    "ai_color_match": {
+      "category": "color_match",
+      "filename": "ai_color_match.onnx",
+      "path": "custom/ai_color_match.onnx",
+      "required": false,
+      "manifestId": "ai-color-match"
+    },
     "eye_bag": {
       "category": "eye_bag",
       "filename": "eye_bag.onnx",

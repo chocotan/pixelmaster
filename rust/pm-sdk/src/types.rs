@@ -107,6 +107,8 @@ pub struct Recipe {
     pub dcp_profile_path: Option<PathBuf>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub global_lut_path: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub color_match_ref_path: Option<PathBuf>,
     pub lens_profile_override: Option<String>,
 }
 impl Default for Recipe {
@@ -120,6 +122,7 @@ impl Default for Recipe {
             local_pro_grading: pm_engine::local_pro_grading::LocalProGradingBank::new(),
             dcp_profile_path: None,
             global_lut_path: None,
+            color_match_ref_path: None,
             lens_profile_override: None,
         }
     }
@@ -148,6 +151,14 @@ impl Recipe {
                     .parent()
                     .expect("canonical file has parent")
                     .join(&lut_path);
+            }
+        }
+        if let Some(cm_path) = &mut recipe.color_match_ref_path {
+            if cm_path.is_relative() {
+                *cm_path = path
+                    .parent()
+                    .expect("canonical file has parent")
+                    .join(&cm_path);
             }
         }
         recipe.validate()?;

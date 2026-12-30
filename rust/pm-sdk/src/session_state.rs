@@ -297,6 +297,8 @@ pub(crate) struct RendererSyncState {
     pub last_curves_sig: String,
     pub last_local_pro_grading_sig: Option<u64>,
     pub last_global_lut_path: Option<Option<PathBuf>>,
+    pub last_ai_color_match_key: Option<(Option<[u8; 32]>, Option<[u8; 32]>)>,
+    pub ai_color_match_cache: HashMap<([u8; 32], [u8; 32]), pm_engine::color_match::AiColorMatchData>,
     pub last_global_curves: Option<crate::types::CurveBank>,
     pub last_local_curves: HashMap<u8, crate::types::CurveBank>,
     pub denoise_ready: Option<(u64, u64, [u8; 32])>,
@@ -330,6 +332,8 @@ impl Default for RendererSyncState {
             last_curves_sig: String::new(),
             last_local_pro_grading_sig: None,
             last_global_lut_path: None,
+            last_ai_color_match_key: None,
+            ai_color_match_cache: HashMap::new(),
             last_global_curves: None,
             last_local_curves: HashMap::new(),
             denoise_ready: None,
@@ -362,6 +366,7 @@ impl RendererSyncState {
         self.last_curves_sig.clear();
         self.last_local_pro_grading_sig = None;
         self.last_global_lut_path = None;
+        self.last_ai_color_match_key = None;
         self.last_global_curves = None;
         self.last_local_curves.clear();
         self.denoise_ready = None;
@@ -376,6 +381,7 @@ impl RendererSyncState {
         #[cfg(feature = "wgpu-backend")]
         self.raw_owned.close();
         self.dcp_cache.clear();
+        self.ai_color_match_cache.clear();
         self.preview_hlf.clear();
     }
 }
@@ -387,6 +393,7 @@ pub(crate) struct ManualToolsState {
     pub repair: repair::RepairState,
     pub ai_remove: ai_remove::AiRemoveRuntime,
     pub local_ai_models: crate::masks::ai_local::LocalAiModels,
+    pub ai_color_matcher: Option<pm_ai::ai_color_match::AiColorMatcher>,
 }
 
 impl ManualToolsState {
@@ -401,6 +408,7 @@ impl ManualToolsState {
         self.repair = repair::RepairState::default();
         self.ai_remove.reset_all();
         self.local_ai_models.unload();
+        self.ai_color_matcher = None;
     }
 
     pub fn is_active(&self) -> bool {

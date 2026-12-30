@@ -144,6 +144,26 @@ impl PhotoEntry {
         true
     }
 
+    pub fn color_match_ref_path(&self) -> Option<&str> {
+        let path = self.extras.get("colorMatchRefPath")?.as_str()?;
+        let trimmed = path.trim();
+        (!trimmed.is_empty()).then_some(trimmed)
+    }
+
+    pub fn set_color_match_ref_path(&mut self, path: Option<&str>) -> bool {
+        let path = path.map(str::trim).filter(|s| !s.is_empty());
+        if self.color_match_ref_path() == path {
+            return false;
+        }
+        if let Some(path) = path {
+            self.extras
+                .insert("colorMatchRefPath".into(), path.into());
+        } else {
+            self.extras.remove("colorMatchRefPath");
+        }
+        true
+    }
+
     /// Sparse advanced local grading bank (Local Point Color, Local 3D LUT, Local Detail)
     /// persisted in `photo.params.localProGrading` and included in every undo/redo snapshot.
     pub fn local_pro_grading(&self) -> crate::local_pro_grading::LocalProGradingBank {

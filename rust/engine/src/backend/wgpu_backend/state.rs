@@ -17,6 +17,7 @@ pub(super) struct CreativeLookSourceState {
 pub(super) struct BackendState {
     pub source: Option<GpuSourceInfo>,
     pub source_color_match_stats: Option<crate::color_match::ColorMatchStats>,
+    pub ai_color_match: Option<crate::color_match::AiColorMatchData>,
     pub global_lut_path: Option<std::path::PathBuf>,
     pub creative_look_source: Option<CreativeLookSourceState>,
     pub raw_amount: Option<f32>,
@@ -85,23 +86,41 @@ impl BackendState {
                 });
             }
         }
-        if params.color_match_strength > 1e-4 && params.color_match_stats.is_active() {
-            if let Some(src) = self.source_color_match_stats {
-                if src.is_active() {
-                    sidecars.color_match = Some(pm_gpu_engine::uniforms::color::ColorMatchTransfer {
-                        src_l_q: src.l_quantiles,
-                        ref_l_q: params.color_match_stats.l_quantiles,
-                        src_ab_mean: [src.a_mean, src.b_mean],
-                        src_ab_std: [src.a_std, src.b_std],
-                        ref_ab_mean: [
-                            params.color_match_stats.a_mean,
-                            params.color_match_stats.b_mean,
-                        ],
-                        ref_ab_std: [
-                            params.color_match_stats.a_std,
-                            params.color_match_stats.b_std,
-                        ],
-                    });
+        if params.color_match_strength > 1e-4 {
+            let tone_scale = (params.color_match_tone / 100.0).clamp(0.0, 2.0);
+            let color_scale = (params.color_match_color / 100.0).clamp(0.0, 2.0);
+            if let Some(ai) = &self.ai_color_match {
+                sidecars.ai_color_match = Some(pm_gpu_engine::uniforms::color::AiColorMatchSidecar {
+                    lut_size: ai.lut_size,
+                    lut_rgb: std::sync::Arc::clone(&ai.lut_rgb),
+                    grid_d: ai.grid_d,
+                    grid_h: ai.grid_h,
+                    grid_w: ai.grid_w,
+                    grid_affine: std::sync::Arc::clone(&ai.grid_affine),
+                    tone_scale,
+                    color_scale,
+                    content_hash: ai.content_hash,
+                });
+            } else if params.color_match_stats.is_active() {
+                if let Some(src) = self.source_color_match_stats {
+                    if src.is_active() {
+                        sidecars.color_match = Some(pm_gpu_engine::uniforms::color::ColorMatchTransfer {
+                            src_l_q: src.l_quantiles,
+                            ref_l_q: params.color_match_stats.l_quantiles,
+                            src_ab_mean: [src.a_mean, src.b_mean],
+                            src_ab_std: [src.a_std, src.b_std],
+                            ref_ab_mean: [
+                                params.color_match_stats.a_mean,
+                                params.color_match_stats.b_mean,
+                            ],
+                            ref_ab_std: [
+                                params.color_match_stats.a_std,
+                                params.color_match_stats.b_std,
+                            ],
+                            tone_scale,
+                            color_scale,
+                        });
+                    }
                 }
             }
         }
@@ -167,7 +186,7 @@ impl BackendState {
             packed.color.parametric_splits[3] = 0.0;
             packed.color.vignette_extra[2] = 0.0;
         }
-        if sidecars.color_match.is_none() {
+        if sidecars.color_match.is_none() && sidecars.ai_color_match.is_none() {
             packed.color.vignette_extra[3] = 0.0;
             packed.color.calibration_sat[3] = 0.0;
         }

@@ -162,6 +162,7 @@ impl SyncEpochGuard {
             local_pro_grading,
             dcp_profile_path,
             global_lut_path,
+            color_match_ref_path,
             lens_profile_override,
         } = recipe;
         let local: std::collections::BTreeMap<_, _> = local_curves.iter().collect();
@@ -174,6 +175,7 @@ impl SyncEpochGuard {
             local_pro_grading,
             dcp_profile_path,
             global_lut_path,
+            color_match_ref_path,
             lens_profile_override,
         ))?;
         Ok(sha256_bytes(&bytes))

@@ -60,6 +60,12 @@ pub(crate) fn validate_finite_params(params: &AdjustParams) -> Result<()> {
     {
         bail!("invalid global 3D LUT, creative look, or color match settings");
     }
+    if ![params.color_match_tone, params.color_match_color]
+        .iter()
+        .all(|v| v.is_finite() && (0.0..=200.0).contains(v))
+    {
+        bail!("invalid color match tone/color scaling");
+    }
     params.color_match_stats.validate()?;
     let mut value = serde_json::to_value(params).context("serialize typed Halide parameters")?;
     if let Some(object)=value.as_object_mut() {

@@ -184,6 +184,7 @@ fn recover_headless_renderer_after_device_loss(
     guard.sync.last_curves_sig.clear();
     guard.sync.last_local_pro_grading_sig = None;
     guard.sync.last_global_lut_path = None;
+    guard.sync.last_ai_color_match_key = None;
     guard.sync.last_global_curves = None;
     guard.sync.last_local_curves.clear();
 
@@ -451,6 +452,78 @@ pub(crate) fn apply_global_lut_path_if_changed(
         .ok_or_else(|| anyhow!("renderer missing"))?;
     engine.set_global_lut_path(target.as_deref())?;
     state.sync.last_global_lut_path = Some(target);
+    Ok(())
+}
+
+pub(crate) fn apply_ai_color_match_if_changed(
+    state: &mut Session,
+    ref_path: Option<&Path>,
+    strength: f32,
+) -> anyhow::Result<()> {
+    let target_ref = (strength > 1e-4)
+        .then_some(ref_path)
+        .flatten()
+        .map(Path::to_path_buf);
+    let ref_sha = target_ref
+        .as_deref()
+        .filter(|p| p.is_file())
+        .and_then(|p| state.cache_hub.source_sha256(p).ok());
+    let key = (ref_sha.and(state.doc.source_sha256), ref_sha);
+    if state.sync.last_ai_color_match_key.as_ref() == Some(&key) {
+        return Ok(());
+    }
+    state.sync.base_preview_cache = None;
+    let sidecar = match (
+        state.doc.source_sha256,
+        ref_sha,
+        target_ref.as_ref(),
+        state.doc.decoded.as_deref(),
+    ) {
+        (Some(src_sha), Some(r_sha), Some(ref_p), Some(decoded)) if ref_p.is_file() => {
+            let cache_key = (src_sha, r_sha);
+            if let Some(hit) = state.sync.ai_color_match_cache.get(&cache_key) {
+                Some(hit.clone())
+            } else {
+                let model_path = state
+                    .config
+                    .models_dir
+                    .as_deref()
+                    .map(|dir| pm_ai::model_paths::resolve_model_file(dir, "ai_color_match"));
+                if let Some(model_path) = model_path.filter(|p| p.is_file()) {
+                    if state.tools.ai_color_matcher.is_none() {
+                        if let Some(model_str) = model_path.to_str() {
+                            if let Ok(matcher) = pm_ai::ai_color_match::AiColorMatcher::new(model_str) {
+                                state.tools.ai_color_matcher = Some(matcher);
+                            }
+                        }
+                    }
+                    if let Some(matcher) = state.tools.ai_color_matcher.as_mut() {
+                        match matcher.match_decoded_and_file(decoded, ref_p) {
+                            Ok(data) => {
+                                if state.sync.ai_color_match_cache.len() >= 16 {
+                                    state.sync.ai_color_match_cache.clear();
+                                }
+                                state.sync.ai_color_match_cache.insert(cache_key, data.clone());
+                                Some(data)
+                            }
+                            Err(_) => None,
+                        }
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            }
+        }
+        _ => None,
+    };
+    let engine = state
+        .engine
+        .as_ref()
+        .ok_or_else(|| anyhow!("renderer missing"))?;
+    engine.set_ai_color_match_sidecar(sidecar)?;
+    state.sync.last_ai_color_match_key = Some(key);
     Ok(())
 }
 
@@ -847,6 +920,7 @@ pub(crate) fn apply_dcp_to_session_with_wb(
     guard.sync.last_curves_sig.clear();
     guard.sync.last_local_pro_grading_sig = None;
     guard.sync.last_global_lut_path = None;
+    guard.sync.last_ai_color_match_key = None;
     if let Some(analysis) = guard.doc.analysis.clone() {
         if let Some(engine) = guard.engine.as_ref() {
             upload_analysis_to_engine(engine.as_ref(), &analysis, -1.0, guard.doc.decoded.as_deref())?;

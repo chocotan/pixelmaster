@@ -63,6 +63,7 @@ fn active_stage_topology(photo: &PhotoEntry) -> u64 {
     }
     photo.dcp_profile_path().hash(&mut h);
     photo.global_lut_path().hash(&mut h);
+    photo.color_match_ref_path().hash(&mut h);
     photo.lens_profile_override().hash(&mut h);
     photo.local_masks.is_null().hash(&mut h);
     photo.local_pro_grading().is_empty().hash(&mut h);

@@ -4,12 +4,211 @@
 //! from any reference photo without retaining a single reference pixel or file path.
 //! Matches `s7_color_finish.wgsl::apply_color_match` 1:1 on CPU and GPU.
 
-use std::path::Path;
+use std::{path::Path, sync::Arc};
 
 use anyhow::{ensure, Context, Result};
 use half::f16;
 
 use crate::{DecodedImage, SourceEncoding};
+
+/// Spatial AI Color Match sidecar data passed from `pm-ai` through `pm-engine` to `pm-gpu-engine`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct AiColorMatchData {
+    pub lut_size: u32,
+    /// Baked `(identity + delta_lut).clamp(0, 1)` table (`17^3 * 3 = 14,739` floats, R-fastest `[b, g, r, 3]`).
+    pub lut_rgb: Arc<[f32]>,
+    pub grid_d: u32,
+    pub grid_h: u32,
+    pub grid_w: u32,
+    /// Row-major `ΔW(9) + b(3)` (`8 * 16 * 16 * 12 = 24,576` floats).
+    pub grid_affine: Arc<[f32]>,
+    pub content_hash: u64,
+}
+
+impl AiColorMatchData {
+    /// Bake `identity_17 + delta_lut` `[17, 17, 17, 3]` and validate `grid_affine` `[8, 16, 16, 12]`.
+    pub fn from_raw_outputs(delta_lut: &[f32], bilateral_grid: &[f32], content_hash: u64) -> Result<Self> {
+        const N: usize = 17;
+        const GD: usize = 8;
+        const GH: usize = 16;
+        const GW: usize = 16;
+        ensure!(
+            delta_lut.len() == N * N * N * 3,
+            "delta_lut length {} != {}",
+            delta_lut.len(),
+            N * N * N * 3
+        );
+        ensure!(
+            bilateral_grid.len() == GD * GH * GW * 12,
+            "bilateral_grid length {} != {}",
+            bilateral_grid.len(),
+            GD * GH * GW * 12
+        );
+        ensure!(
+            delta_lut.iter().chain(bilateral_grid.iter()).all(|v| v.is_finite()),
+            "AI color match output contains non-finite value"
+        );
+        let mut lut_rgb = Vec::with_capacity(N * N * N * 3);
+        let denom = (N - 1) as f32;
+        for b in 0..N {
+            let bf = b as f32 / denom;
+            for g in 0..N {
+                let gf = g as f32 / denom;
+                for r in 0..N {
+                    let rf = r as f32 / denom;
+                    let idx = ((b * N + g) * N + r) * 3;
+                    lut_rgb.push((rf + delta_lut[idx]).clamp(0.0, 1.0));
+                    lut_rgb.push((gf + delta_lut[idx + 1]).clamp(0.0, 1.0));
+                    lut_rgb.push((bf + delta_lut[idx + 2]).clamp(0.0, 1.0));
+                }
+            }
+        }
+        Ok(Self {
+            lut_size: N as u32,
+            lut_rgb: Arc::from(lut_rgb),
+            grid_d: GD as u32,
+            grid_h: GH as u32,
+            grid_w: GW as u32,
+            grid_affine: Arc::from(bilateral_grid.to_vec()),
+            content_hash: content_hash.max(1),
+        })
+    }
+
+    /// 1:1 CPU reference pixel evaluation matching `s7_color_finish.wgsl::apply_color_match`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn apply_pixel_cpu(
+        &self,
+        srgb: [f32; 3],
+        uv: [f32; 2],
+        strength: f32,
+        tone_scale: f32,
+        color_scale: f32,
+        skin_protect: f32,
+        skin_weight: f32,
+    ) -> [f32; 3] {
+        let strength = strength.clamp(0.0, 1.0);
+        if strength <= 1e-4 {
+            return srgb;
+        }
+        let clamped_in = [
+            srgb[0].clamp(0.0, 1.0),
+            srgb[1].clamp(0.0, 1.0),
+            srgb[2].clamp(0.0, 1.0),
+        ];
+        let c_lut = sample_lut_3d_tetra_cpu(&self.lut_rgb, self.lut_size as usize, clamped_in);
+        let luma = (0.2126 * clamped_in[0] + 0.7152 * clamped_in[1] + 0.0722 * clamped_in[2]).clamp(0.0, 1.0);
+        let cand = sample_bilateral_affine_cpu(
+            &self.grid_affine,
+            self.grid_d as usize,
+            self.grid_h as usize,
+            self.grid_w as usize,
+            [uv[0].clamp(0.0, 1.0), uv[1].clamp(0.0, 1.0)],
+            luma,
+            c_lut,
+        );
+        let src_lab = srgb_to_lab_d65(srgb);
+        let cand_lab = srgb_to_lab_d65(cand);
+        let prot = skin_protect.clamp(0.0, 1.0);
+        let sw = skin_weight.clamp(0.0, 1.0);
+        let l_mix = strength * tone_scale.clamp(0.0, 2.0) * (1.0 - 0.30 * prot * sw);
+        let ab_mix = strength * color_scale.clamp(0.0, 2.0) * (1.0 - (prot * 1.35).clamp(0.0, 0.96) * sw);
+        let out_l = (src_lab[0] + (cand_lab[0] - src_lab[0]) * l_mix).clamp(0.0, 100.0);
+        let out_a = src_lab[1] + (cand_lab[1] - src_lab[1]) * ab_mix;
+        let out_b = src_lab[2] + (cand_lab[2] - src_lab[2]) * ab_mix;
+        lab_d65_to_srgb([out_l, out_a, out_b])
+    }
+}
+
+fn lut_at(lut: &[f32], n: usize, r: usize, g: usize, b: usize) -> [f32; 3] {
+    let idx = (r + (g + b * n) * n) * 3;
+    [lut[idx], lut[idx + 1], lut[idx + 2]]
+}
+
+fn sample_lut_3d_tetra_cpu(lut: &[f32], n: usize, srgb: [f32; 3]) -> [f32; 3] {
+    let scale = (n - 1) as f32;
+    let sr = srgb[0] * scale;
+    let sg = srgb[1] * scale;
+    let sb = srgb[2] * scale;
+    let r0 = (sr.floor() as usize).min(n - 1);
+    let g0 = (sg.floor() as usize).min(n - 1);
+    let b0 = (sb.floor() as usize).min(n - 1);
+    let r1 = (r0 + 1).min(n - 1);
+    let g1 = (g0 + 1).min(n - 1);
+    let b1 = (b0 + 1).min(n - 1);
+    let fr = sr - r0 as f32;
+    let fg = sg - g0 as f32;
+    let fb = sb - b0 as f32;
+
+    let c000 = lut_at(lut, n, r0, g0, b0);
+    let c111 = lut_at(lut, n, r1, g1, b1);
+    let (c_a, c_b, wa, wb, wc) = if fr >= fg {
+        if fg >= fb {
+            (lut_at(lut, n, r1, g0, b0), lut_at(lut, n, r1, g1, b0), fr - fg, fg - fb, fb)
+        } else if fr >= fb {
+            (lut_at(lut, n, r1, g0, b0), lut_at(lut, n, r1, g0, b1), fr - fb, fb - fg, fg)
+        } else {
+            (lut_at(lut, n, r0, g0, b1), lut_at(lut, n, r1, g0, b1), fb - fr, fr - fg, fg)
+        }
+    } else if fb > fg {
+        (lut_at(lut, n, r0, g0, b1), lut_at(lut, n, r0, g1, b1), fb - fg, fg - fr, fr)
+    } else if fb > fr {
+        (lut_at(lut, n, r0, g1, b0), lut_at(lut, n, r0, g1, b1), fg - fb, fb - fr, fr)
+    } else {
+        (lut_at(lut, n, r0, g1, b0), lut_at(lut, n, r1, g1, b0), fg - fr, fr - fb, fb)
+    };
+    let w0 = 1.0 - wa - wb - wc;
+    [
+        (c000[0] * w0 + c_a[0] * wa + c_b[0] * wb + c111[0] * wc).clamp(0.0, 1.0),
+        (c000[1] * w0 + c_a[1] * wa + c_b[1] * wb + c111[1] * wc).clamp(0.0, 1.0),
+        (c000[2] * w0 + c_a[2] * wa + c_b[2] * wb + c111[2] * wc).clamp(0.0, 1.0),
+    ]
+}
+
+fn sample_bilateral_affine_cpu(
+    grid: &[f32],
+    gd: usize,
+    gh: usize,
+    gw: usize,
+    uv: [f32; 2],
+    luma: f32,
+    c_lut: [f32; 3],
+) -> [f32; 3] {
+    let fx = (uv[0] * gw as f32 - 0.5).clamp(0.0, (gw - 1) as f32);
+    let fy = (uv[1] * gh as f32 - 0.5).clamp(0.0, (gh - 1) as f32);
+    let fz = luma.clamp(0.0, 1.0) * (gd - 1) as f32;
+    let x0 = (fx.floor() as usize).min(gw - 1);
+    let y0 = (fy.floor() as usize).min(gh - 1);
+    let z0 = (fz.floor() as usize).min(gd - 1);
+    let x1 = (x0 + 1).min(gw - 1);
+    let y1 = (y0 + 1).min(gh - 1);
+    let z1 = (z0 + 1).min(gd - 1);
+    let tx = fx - x0 as f32;
+    let ty = fy - y0 as f32;
+    let tz = fz - z0 as f32;
+
+    let mix = |a: f32, b: f32, t: f32| a + (b - a) * t;
+    let s000 = ((z0 * gh + y0) * gw + x0) * 12;
+    let s001 = ((z0 * gh + y0) * gw + x1) * 12;
+    let s010 = ((z0 * gh + y1) * gw + x0) * 12;
+    let s011 = ((z0 * gh + y1) * gw + x1) * 12;
+    let s100 = ((z1 * gh + y0) * gw + x0) * 12;
+    let s101 = ((z1 * gh + y0) * gw + x1) * 12;
+    let s110 = ((z1 * gh + y1) * gw + x0) * 12;
+    let s111 = ((z1 * gh + y1) * gw + x1) * 12;
+    let mut aff = [0.0_f32; 12];
+    for k in 0..12 {
+        let a00 = mix(grid[s000 + k], grid[s001 + k], tx);
+        let a01 = mix(grid[s010 + k], grid[s011 + k], tx);
+        let a10 = mix(grid[s100 + k], grid[s101 + k], tx);
+        let a11 = mix(grid[s110 + k], grid[s111 + k], tx);
+        aff[k] = mix(mix(a00, a01, ty), mix(a10, a11, ty), tz);
+    }
+    [
+        (c_lut[0] + aff[0] * c_lut[0] + aff[1] * c_lut[1] + aff[2] * c_lut[2] + aff[9]).clamp(0.0, 1.0),
+        (c_lut[1] + aff[3] * c_lut[0] + aff[4] * c_lut[1] + aff[5] * c_lut[2] + aff[10]).clamp(0.0, 1.0),
+        (c_lut[2] + aff[6] * c_lut[0] + aff[7] * c_lut[1] + aff[8] * c_lut[2] + aff[11]).clamp(0.0, 1.0),
+    ]
+}
 
 /// Quantile probabilities `[2%, 10%, 25%, 50%, 75%, 90%, 98%]` for monotone L* tone matching.
 pub const LAB_L_QUANTILES: [f32; 7] = [0.02, 0.10, 0.25, 0.50, 0.75, 0.90, 0.98];

@@ -414,8 +414,10 @@ impl CorePipeline {
         color.canvas = [roi.canvas_width as f32, roi.canvas_height as f32, roi.origin_x as f32, roi.origin_y as f32];
         color.guide_options[1] = 1.;
         color.validate()?;
-        let need_coordinates =
-            color.controls[3] != 0. || local_color.is_some() || local_pro_grading.is_some();
+        let need_coordinates = color.controls[3] != 0.
+            || color.vignette_extra[3] > 1e-4
+            || local_color.is_some()
+            || local_pro_grading.is_some();
         let read_size = [requested_roi.width, requested_roi.height];
         let prepared: Result<_> = pm_render_contract::span_timing::measure(
             "wgpu.sourceUpload", "backend.wgpu", || {

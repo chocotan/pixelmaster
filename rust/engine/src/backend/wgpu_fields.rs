@@ -239,6 +239,8 @@ pub(crate) const FIELDS: &[(&str, Disposition)] = &[
     ("globalLutColorSpace", Disposition::Supported),
     ("colorMatchStats", Disposition::Supported),
     ("colorMatchStrength", Disposition::Supported),
+    ("colorMatchTone", Disposition::Supported),
+    ("colorMatchColor", Disposition::Supported),
     ("colorMatchSkinProtect", Disposition::Supported),
     ("pointCount", Disposition::Supported),
     ("pointColors", Disposition::Supported),

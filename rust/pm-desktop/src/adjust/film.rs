@@ -61,6 +61,8 @@ pub(super) fn color_match_modified_count(p: &pm_engine::AdjustParams) -> usize {
     let active = p.color_match_stats.is_active();
     usize::from(active)
         + usize::from(active && p.color_match_strength.abs() > 1e-3)
+        + usize::from(active && (p.color_match_tone - 100.0).abs() > 1e-3)
+        + usize::from(active && (p.color_match_color - 100.0).abs() > 1e-3)
         + usize::from(active && (p.color_match_skin_protect - 65.0).abs() > 1e-3)
 }
 
@@ -437,7 +439,7 @@ pub(super) fn color_match(ui: &mut Ui, photo: &mut PhotoEntry) -> bool {
     let status_id = Id::new(CM_STATUS_ID);
     ui.spacing_mut().item_spacing.y = 8.0;
 
-    let active = photo.params.color_match_stats.is_active();
+    let active = photo.params.color_match_stats.is_active() || photo.color_match_ref_path().is_some();
     let btn_row = row(ui, 28.0);
     let pick_rect = if active {
         let gap = 6.0;
@@ -452,7 +454,7 @@ pub(super) fn color_match(ui: &mut Ui, photo: &mut PhotoEntry) -> bool {
         pick_rect,
         "pipette",
         "选择参考图…",
-        "从任意参考照片提取 200B Lab 色调与明度分布，零原像素留存",
+        "从任意参考照片提取空间 AI 追色 LUT 与 200B Lab 分布",
         if active { Look::Active } else { Look::Box },
     )
     .clicked()
@@ -471,6 +473,8 @@ pub(super) fn color_match(ui: &mut Ui, photo: &mut PhotoEntry) -> bool {
             match ColorMatchStats::from_image_file(&path) {
                 Ok(stats) => {
                     photo.params.color_match_stats = stats;
+                    let path_str = path.to_string_lossy().into_owned();
+                    photo.set_color_match_ref_path(Some(&path_str));
                     if photo.params.color_match_strength <= 1e-3 {
                         photo.params.color_match_strength = 75.0;
                     }
@@ -503,7 +507,10 @@ pub(super) fn color_match(ui: &mut Ui, photo: &mut PhotoEntry) -> bool {
         .clicked()
         {
             photo.params.color_match_stats = ColorMatchStats::default();
+            photo.set_color_match_ref_path(None);
             photo.params.color_match_strength = 0.0;
+            photo.params.color_match_tone = 100.0;
+            photo.params.color_match_color = 100.0;
             changed = true;
             ui.ctx()
                 .data_mut(|d| d.remove::<(bool, String)>(status_id));
@@ -512,10 +519,17 @@ pub(super) fn color_match(ui: &mut Ui, photo: &mut PhotoEntry) -> bool {
         let s = photo.params.color_match_stats;
         let badge = row(ui, 24.0);
         box_fill(ui, badge, palette.inset, palette.line);
-        let summary = format!(
-            "Lab L* {:.0}–{:.0} · a* {:+.1} · b* {:+.1}",
-            s.l_quantiles[0], s.l_quantiles[6], s.a_mean, s.b_mean
-        );
+        let summary = if photo.color_match_ref_path().is_some() {
+            format!(
+                "AI 空间追色 · Lab L* {:.0}–{:.0} · a* {:+.1} · b* {:+.1}",
+                s.l_quantiles[0], s.l_quantiles[6], s.a_mean, s.b_mean
+            )
+        } else {
+            format!(
+                "Lab L* {:.0}–{:.0} · a* {:+.1} · b* {:+.1}",
+                s.l_quantiles[0], s.l_quantiles[6], s.a_mean, s.b_mean
+            )
+        };
         ui.painter().text(
             badge.left_center() + vec2(8.0, 0.0),
             Align2::LEFT_CENTER,
@@ -534,6 +548,32 @@ pub(super) fn color_match(ui: &mut Ui, photo: &mut PhotoEntry) -> bool {
             &mut photo.params.color_match_strength,
             0.0..=100.0,
             0.0,
+            0,
+        );
+
+        changed |= ResetSlider {
+            unit: "%",
+            ..Default::default()
+        }
+        .show(
+            ui,
+            "影调迁移",
+            &mut photo.params.color_match_tone,
+            0.0..=200.0,
+            100.0,
+            0,
+        );
+
+        changed |= ResetSlider {
+            unit: "%",
+            ..Default::default()
+        }
+        .show(
+            ui,
+            "色彩迁移",
+            &mut photo.params.color_match_color,
+            0.0..=200.0,
+            100.0,
             0,
         );
 

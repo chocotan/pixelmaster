@@ -214,6 +214,12 @@ impl RenderBackend for WgpuBackend {
     fn set_global_lut_path(&self, path: Option<&std::path::Path>) -> Result<()> {
         self.publish_global_lut_path(path)
     }
+    fn set_ai_color_match_sidecar(
+        &self,
+        sidecar: Option<crate::color_match::AiColorMatchData>,
+    ) -> Result<()> {
+        self.publish_ai_color_match_sidecar(sidecar)
+    }
     fn set_creative_look_source(
         &self,
         path: Option<&std::path::Path>,

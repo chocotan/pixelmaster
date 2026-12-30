@@ -159,6 +159,14 @@ impl WgpuBackend {
         state.global_lut_path = path.map(std::path::Path::to_path_buf);
         Ok(())
     }
+    pub(super) fn publish_ai_color_match_sidecar(
+        &self,
+        sidecar: Option<crate::color_match::AiColorMatchData>,
+    ) -> Result<()> {
+        let mut state = self.state()?;
+        state.ai_color_match = sidecar;
+        Ok(())
+    }
     pub(super) fn publish_creative_look_source(
         &self,
         path: Option<&std::path::Path>,

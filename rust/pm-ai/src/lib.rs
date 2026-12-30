@@ -8,6 +8,7 @@ use serde::{Deserialize, Serialize};
 #[cfg(feature = "native-capi")]
 pub mod native_capi;
 
+pub mod ai_color_match;
 pub mod analysis_cache;
 pub mod analyzer;
 pub mod analysis_models;

@@ -77,7 +77,8 @@ fn is_photo_edited(photo: &PhotoEntry) -> bool {
     p.exposure != 0.
         || p.creative_look_id > 0.5
         || p.global_lut_id > 0.5
-        || (p.color_match_stats.is_active() && p.color_match_strength > 0.)
+        || ((p.color_match_stats.is_active() || photo.color_match_ref_path().is_some())
+            && p.color_match_strength > 0.)
         || p.contrast != 0.
         || p.saturation != 0.
         || p.vibrance != 0.

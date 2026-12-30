@@ -287,13 +287,13 @@
       "required": false,
       "source": {
         "project": "PixelMaster Hair Smooth",
-        "revision": "f15_w04_3080_v41_1to1",
+        "revision": "hair_smooth_coarse_v4_12k_base_isokd_r2b_ep24",
         "url": "repo:ml/exports/hair_smooth/hair_smooth_coarse.onnx",
         "upstream": "repo:ml/train/train_hair_smooth_v4_1to1.py"
       },
       "artifact": {
-        "bytes": 2138113,
-        "sha256": "5aeaccbbc0e68626e8eafb7c3de50844312ab6712863c59b5f6bfe3a23086f9d"
+        "bytes": 2137891,
+        "sha256": "bb1444cbe83189f39d842c0f3ce776391b97f2df5cf50ea9523a03f1f0f7b2cc"
       },
       "compliance": {
         "codeLicense": "GPL-3.0-or-later",
@@ -307,7 +307,7 @@
           "repo:ml/train/hair_smooth_1to1_arch.py",
           "repo:ml/runs/hair_smooth_1to1/f15_w04_3080_v41_1to1/m0/config.json"
         ],
-        "notes": "FP32 t30 [1,4,H0,W0] RGBG → t12 [1,4,H0,W0] RGB+alpha，使用 448×448。"
+        "notes": "FP32 t30 [1,4,H0,W0] RGBG → t12 [1,4,H0,W0] RGB+alpha，使用 448×448（hair_smooth_coarse_v4_12k_base_isokd_r2b_pass ep24_ema，2.04MiB，Erf=BN=IN=GN=0，CPU 6T 4.51/4.70ms，ort=2.91e-6，L1+L2 PASS：hair_gloss_color_50 cos=0.8556/p10=0.8089/r=0.8415/fp=1.02%，test191 cos=0.8224/r=0.7398，L2 PASS）。"
       }
     },
     {
@@ -884,6 +884,36 @@
           "repo:openspec/changes/promote-eye-bag-v41/design.md"
         ],
         "notes": "User-requested local desktop integration. Historical full191 FAIL; no full quality or public release approval."
+      }
+    },
+    {
+      "id": "ai-color-match",
+      "filename": "ai_color_match.onnx",
+      "task": "离线空间语义 AI 追色（17³ 3D LUT + 8×16×16×12 双边仿射网格，PETAL 风格蒸馏 + TST100K/实拍联合训练）",
+      "required": false,
+      "source": {
+        "project": "PixelMaster SpatialColorMatchNet",
+        "revision": "ai_color_match_v1_r3",
+        "url": "https://huggingface.co/chocotan2026/pixelmaster/resolve/main/models/custom/ai_color_match.onnx",
+        "upstream": "repo:ml/models/ai_color_match/README.md"
+      },
+      "artifact": {
+        "bytes": 7209311,
+        "sha256": "a7bb2bba0d49a9f193ed5f6ba5f2115c13179386be5f10d2c39c1f370ff34221"
+      },
+      "compliance": {
+        "codeLicense": "MIT",
+        "modelLicense": "non-commercial open-source",
+        "trainingData": "TST100K + MIT-Adobe FiveK + PixelMaster catalog.sqlite + PETAL style distillation",
+        "trainingDataLicense": "non-commercial research / open-source datasets",
+        "commercialUse": "non_commercial",
+        "redistribution": "allowed_non_commercial",
+        "approval": "approved",
+        "evidenceUrls": [
+          "repo:ml/tasks/ai_color_match/README.md",
+          "repo:openspec/changes/ai-color-match-spatial-lut/design.md"
+        ],
+        "notes": "双输入 source/ref [1,3,256,256] sRGB -> delta_lut [1,3,17,17,17] + bilateral_grid [1,12,8,16,16]，FP32 6.875 MiB，Erf=BN=IN=GN=0，自参照严格恒等 0.0。"
       }
     }
   ]
