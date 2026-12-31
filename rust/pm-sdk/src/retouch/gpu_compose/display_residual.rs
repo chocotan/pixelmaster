@@ -285,6 +285,35 @@ pub(in crate::retouch) fn project_region_residual_with_prepared_hd_rois(
                 let mut quzhi_core_gain = 0.0f32;
                 for &roi in &hd_rois {
                     let [rl, rt, rr, rb] = roi.rect;
+                    if let Some(nr) = &roi.native_rect {
+                        let lx = cx - rl as f64 + 1.0;
+                        let ly = cy - rt as f64 + 1.0;
+                        if lx > 0.0
+                            && lx < (roi.canon_pad_w - 1) as f64
+                            && ly > 0.0
+                            && ly < (roi.canon_pad_h - 1) as f64
+                        {
+                            let target = crate::retouch::features::CwV6::sample_rect_delta_f32(
+                                &nr.delta_u8,
+                                nr.rect,
+                                nr.full,
+                                full_extent,
+                                origin[0] + x as u32,
+                                origin[1] + y as u32,
+                            );
+                            for c in 0..3 {
+                                let canon_d = dsp::bilinear(
+                                    lx,
+                                    ly,
+                                    roi.canon_pad_w,
+                                    roi.canon_pad_h,
+                                    |sx, sy| roi.canon_padded[(sy * roi.canon_pad_w + sx) * 3 + c],
+                                );
+                                hd_hf[c] += target[c] - canon_d;
+                            }
+                        }
+                        continue;
+                    }
                     let rw = (rr - rl) as f64;
                     let rh = (rb - rt) as f64;
                     let u = (cx + 0.5 - rl as f64) / rw;

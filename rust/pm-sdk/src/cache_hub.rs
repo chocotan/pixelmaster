@@ -544,6 +544,13 @@ impl SessionCacheHub {
                 None,
             )));
         }
+        if preset == pm_ai::retouch_endpoint::RetouchPreset::LipWrinkles && pm_ai::cw_v6::is_installed(dir) {
+            let Some(model) = pm_ai::cw_v6::model_path(dir) else { return Ok(None); };
+            let Some(tpl) = pm_ai::cw_v6::template_path(dir) else { return Ok(None); };
+            let Some(m) = read(&model)? else { return Ok(None); };
+            let Some(t) = read(&tpl)? else { return Ok(None); };
+            return Ok(Some((m.0, Some(t.0))));
+        }
         let path = pm_ai::model_paths::resolve_retouch_paths(dir, preset.key()).model;
         let Some(primary) = read(&path)? else { return Ok(None); };
         if preset == pm_ai::retouch_endpoint::RetouchPreset::GlassesGlare {
@@ -677,6 +684,21 @@ impl SessionCacheHub {
             };
             return Ok(Some((d1.0, Some(d2.0))));
         }
+        if stage_id == crate::retouch::registry::StageId::LipWrinkles && pm_ai::cw_v6::is_installed(dir) {
+            let Some(model) = pm_ai::cw_v6::model_path(dir) else {
+                return Ok(None);
+            };
+            let Some(tpl) = pm_ai::cw_v6::template_path(dir) else {
+                return Ok(None);
+            };
+            let Some(m) = read(&model)? else {
+                return Ok(None);
+            };
+            let Some(t) = read(&tpl)? else {
+                return Ok(None);
+            };
+            return Ok(Some((m.0, Some(t.0))));
+        }
         self.retouch_digests(dir, preset, hash_missing)
     }
 
@@ -779,6 +801,12 @@ impl SessionCacheHub {
                 let m1 = pm_ai::jw_v6::m1_path(dir).context("missing neck_wrinkles_coarse.onnx")?;
                 let m2 = pm_ai::jw_v6::m2_path(dir).context("missing neck_wrinkles_detail.onnx")?;
                 out.push(("neck_wrinkles", (fast_strong_stamp(&m1)?, Some(fast_strong_stamp(&m2)?))));
+                continue;
+            }
+            if spec.id == crate::retouch::registry::StageId::LipWrinkles && pm_ai::cw_v6::is_installed(dir) {
+                let model = pm_ai::cw_v6::model_path(dir).context("missing lip_wrinkles.onnx")?;
+                let tpl = pm_ai::cw_v6::template_path(dir).context("missing lip_wrinkles.template.bin")?;
+                out.push(("lip_wrinkles", (fast_strong_stamp(&model)?, Some(fast_strong_stamp(&tpl)?))));
                 continue;
             }
             if spec.preset == pm_ai::retouch_endpoint::RetouchPreset::EyeBag {

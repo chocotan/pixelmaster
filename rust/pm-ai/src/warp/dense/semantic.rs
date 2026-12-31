@@ -837,9 +837,10 @@ impl SemanticWarpGuard {
         }
 
         // Foreground-continuous contour-smoothing allow mask for 512² `face_fluency_flow`:
-        // matches the 45-pt jawline contour ring x (WholePerson - Hands) contract so mid-shot
-        // portraits with cheek-hugging hair or braids keep full contour smoothing while hands/fingers,
-        // collars/clothes, inner organs, eyeglasses, and pure background stay strictly locked.
+        // keeps cheek/jaw skin, neck, and the immediately adjacent hairline (~10–14 px around
+        // `face_core_map`) movable so the jawline transitions cleanly with zero tearing/haloing,
+        // while smoothly decaying pure outer hair beyond ~14 px to 0.0 and strictly locking
+        // hands/fingers, collars/clothes, inner organs, eyeglasses, and pure background.
         let mut f512_solid_raw = vec![0.0f32; n];
         for i in 0..n {
             f512_solid_raw[i] = solid_guard_map[i].max(true_hand_map[i]);
@@ -855,6 +856,12 @@ impl SemanticWarpGuard {
         let mut f512_clothes_blur =
             dilate_max_f32(&clothes_map, field_w, field_h, f512_clothes_dil_r);
         gaussian_blur_f32(&mut f512_clothes_blur, field_w, field_h, f512_clothes_sigma);
+
+        let f512_hair_dil_r = ((slim_ref_px * 0.035).round() as usize).clamp(1, 6);
+        let f512_hair_sigma = (slim_ref_px * 0.032).clamp(1.2, 5.5);
+        let mut f512_near_face =
+            dilate_max_f32(&face_core_map, field_w, field_h, f512_hair_dil_r);
+        gaussian_blur_f32(&mut f512_near_face, field_w, field_h, f512_hair_sigma);
 
         let mut fluency_512_src_keep = vec![0.0f32; n];
         let mut fluency_512_allow = vec![0.0f32; n];
@@ -884,7 +891,17 @@ impl SemanticWarpGuard {
                 - 0.94
                     * smoothstep(0.45, 0.88, bg_smooth[i])
                     * (1.0 - (face_skin_map[i] * 2.0).clamp(0.0, 1.0));
-            fluency_512_allow[i] = (face_slim_bg_keep[i] * pure_bg_damp * src_k).clamp(0.0, 1.0);
+            let face_or_neck = (face_skin_map[i] * 2.0)
+                .max(face_core_map[i] * 1.5)
+                .max(neck_map[i] * 1.5)
+                .clamp(0.0, 1.0);
+            let hair_outer_raw =
+                (hair_map[i].max(hair_smooth[i]) * (1.0 - face_or_neck)).clamp(0.0, 1.0);
+            let near_hair_keep = smoothstep(0.06, 0.55, f512_near_face[i]);
+            let hair_outer_damp =
+                1.0 - smoothstep(0.15, 0.55, hair_outer_raw) * (1.0 - near_hair_keep);
+            fluency_512_allow[i] =
+                (face_slim_bg_keep[i] * pure_bg_damp * hair_outer_damp * src_k).clamp(0.0, 1.0);
         }
 
         let mut face_slim_src_keep = vec![1.0f32; n];

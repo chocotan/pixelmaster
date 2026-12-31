@@ -799,6 +799,64 @@ fn interactive_region_uses_exact_canonical_material_before_model_execution() -> 
 }
 
 #[test]
+fn hair_flyaway_change_does_not_invalidate_hair_strand_and_clothes_key_ignores_slider_degrees() -> Result<()> {
+    let mut session = session();
+    let params = AdjustParams::default();
+    let mut strengths = [0.0; COUNT];
+    strengths[StageId::HairFlyaway.index()] = 40.0;
+    strengths[StageId::HairStrand.index()] = 60.0;
+    execute_with(&mut session, &frame(&params, &strengths, "g:2x2", false), mock_compute)?;
+    let strand_tag = session.retouch.cache_mut(View::Preview).unwrap().stages
+        [StageId::HairStrand.index()]
+        .as_ref()
+        .unwrap()
+        .gpu_tag;
+
+    // Changing HairFlyaway strength must NOT invalidate or re-run HairStrand.
+    strengths[StageId::HairFlyaway.index()] = 85.0;
+    let mut recomputed = Vec::new();
+    execute_with(&mut session, &frame(&params, &strengths, "g:2x2", false), |s, f, st| {
+        recomputed.push(st.spec.id);
+        mock_compute(s, f, st)
+    })?;
+    assert!(
+        !recomputed.contains(&StageId::HairStrand),
+        "HairFlyaway drag must not invalidate HairStrand: recomputed={recomputed:?}"
+    );
+    assert_eq!(
+        session.retouch.cache_mut(View::Preview).unwrap().stages[StageId::HairStrand.index()]
+            .as_ref()
+            .unwrap()
+            .gpu_tag,
+        strand_tag
+    );
+
+    // ClothesWrinkle upstream signature must be independent of its 4 continuous slider weights.
+    let mut s_clothes = [0.0; COUNT];
+    s_clothes[StageId::ClothesWrinkle.index()] = 100.0;
+    let sub_a = SparseSubParams {
+        clothes_coarse_top: 0.2,
+        clothes_coarse_bottom: 0.4,
+        clothes_detail_top: 0.6,
+        clothes_detail_bottom: 0.8,
+        ..SparseSubParams::default()
+    };
+    let sub_b = SparseSubParams {
+        clothes_coarse_top: 0.9,
+        clothes_coarse_bottom: 0.1,
+        clothes_detail_top: 0.3,
+        clothes_detail_bottom: 0.5,
+        ..SparseSubParams::default()
+    };
+    assert_eq!(
+        feature_upstream_for_view_mode_sub(&s_clothes, sub_a, StageId::ClothesWrinkle.index(), View::Preview, true),
+        feature_upstream_for_view_mode_sub(&s_clothes, sub_b, StageId::ClothesWrinkle.index(), View::Preview, true),
+        "ClothesWrinkle stage key must not include its 4 continuous slider weights"
+    );
+    Ok(())
+}
+
+#[test]
 fn errors_close_entered_stage_records_and_keep_successful_upstream() {
     let mut session = session();
     let params = AdjustParams::default();

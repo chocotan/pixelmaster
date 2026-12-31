@@ -15,12 +15,12 @@
     },
     "body_blemish": {
       "model": {
-        "bytes": 13515147,
-        "sha256": "d1ad4407033e7cbf74c50fbdb8439e383adbee7efc76e269f82a130cfcd2a961"
+        "bytes": 3683587,
+        "sha256": "c4aac076d4ee7cc5c6d911295e6752ae43fdcf0f86fb2385fe9af03ff6d42224"
       },
       "report": {
-        "bytes": 892,
-        "sha256": "8bd871280f9944bec6689d561aac1012a81739b83d9571f50673e9be8fbb1205"
+        "bytes": 1518,
+        "sha256": "90b65048f49a25bc4ef987841cf74f027884fa60db34f6fbbfc6b6300dcc0c96"
       }
     },
     "face_mole": {

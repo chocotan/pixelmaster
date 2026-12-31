@@ -7,7 +7,108 @@ use std::path::Path;
 
 use super::StandaloneTarget;
 use anyhow::{ensure, Result};
+use rayon::prelude::*;
 use resample::{Filter, Rect, Size, View};
+
+/// Degree-independent neural outputs from the dual `clothes_wrinkle` ONNX cascade
+/// (`guide` + `repair`), plus lazily cached low-frequency pyramids for fast slider drag.
+pub struct ClothesWrinkleModelOutput {
+    width: usize,
+    height: usize,
+    source_rgb: Vec<u8>,
+    repaired_rgb: Vec<u8>,
+    lows: Option<(Vec<u8>, Vec<u8>)>,
+}
+
+impl ClothesWrinkleModelOutput {
+    pub fn width(&self) -> usize {
+        self.width
+    }
+
+    pub fn height(&self) -> usize {
+        self.height
+    }
+
+    pub fn source_rgb(&self) -> &[u8] {
+        &self.source_rgb
+    }
+
+    pub fn bytes(&self) -> u64 {
+        let low_bytes = self
+            .lows
+            .as_ref()
+            .map_or(0, |(a, b)| a.len() + b.len());
+        (self.source_rgb.len() + self.repaired_rgb.len() + low_bytes) as u64
+    }
+
+    /// Blend the cached neural garment prediction using per-pixel `[coarse, detail]` byte weights.
+    /// Produces bit-exact output matching [`render_on`] without re-running ONNX inference.
+    pub fn compose_weights(&mut self, weights: &[[u8; 2]]) -> Result<Vec<u8>> {
+        ensure!(
+            weights.len() == self.width * self.height,
+            "expected aligned garment weights"
+        );
+        if weights.iter().all(|&p| p == [0, 0]) {
+            return Ok(self.source_rgb.clone());
+        }
+        let size = (self.width, self.height);
+        let need_lows = weights.iter().any(|p| p[0] != p[1]);
+        if need_lows && self.lows.is_none() {
+            let (src, rep) = (&self.source_rgb, &self.repaired_rgb);
+            let (la, lb) = rayon::join(
+                || resample::pyramid_low(src, size),
+                || resample::pyramid_low(rep, size),
+            );
+            self.lows = Some((la, lb));
+        }
+        let lows = need_lows.then(|| self.lows.as_ref().unwrap());
+        let mut out = self.repaired_rgb.clone();
+        compose_with_lows(&self.source_rgb, &mut out, weights, lows);
+        Ok(out)
+    }
+}
+
+/// Run the degree-independent dual-ONNX garment cascade (`locate -> guide -> repair`) once.
+pub fn infer_on(
+    models_dir: &Path,
+    rgb: &[u8],
+    width: usize,
+    height: usize,
+    cloth: &[u8],
+    target: &mut StandaloneTarget,
+) -> Result<ClothesWrinkleModelOutput> {
+    ensure!(
+        width > 0
+            && height > 0
+            && width.checked_mul(height) == Some(cloth.len())
+            && cloth.len().checked_mul(3) == Some(rgb.len()),
+        "expected aligned garment mask and RGB image"
+    );
+    let source_rgb = rgb.to_vec();
+    let mut repaired_rgb = source_rgb.clone();
+    if cloth.iter().any(|&c| c != 0) {
+        let size = (width, height);
+        let (tiles, roi) = locate(cloth, size);
+        let source = View::<3>::new(rgb, size);
+        let guide = guide_grid(models_dir, target, source, size, tiles)?;
+        repair_roi(
+            models_dir,
+            target,
+            source,
+            &guide,
+            size,
+            roi,
+            &mut repaired_rgb,
+        )?;
+    }
+    Ok(ClothesWrinkleModelOutput {
+        width,
+        height,
+        source_rgb,
+        repaired_rgb,
+        lows: None,
+    })
+}
 
 pub fn render(
     models_dir: &Path,
@@ -294,6 +395,40 @@ fn repair_roi(
     Ok(())
 }
 
+fn compose_with_lows(
+    a: &[u8],
+    b: &mut [u8],
+    weights: &[[u8; 2]],
+    lows: Option<&(Vec<u8>, Vec<u8>)>,
+) {
+    const CHUNK_PX: usize = 8192;
+    b.par_chunks_mut(CHUNK_PX * 3)
+        .enumerate()
+        .for_each(|(chunk_idx, dst)| {
+            let start_px = chunk_idx * CHUNK_PX;
+            let count = dst.len() / 3;
+            let w_slice = &weights[start_px..start_px + count];
+            let a_slice = &a[start_px * 3..(start_px + count) * 3];
+            let low_slices = lows.map(|(la, lb)| {
+                (
+                    &la[start_px * 3..(start_px + count) * 3],
+                    &lb[start_px * 3..(start_px + count) * 3],
+                )
+            });
+            for (i, &[coarse, detail]) in w_slice.iter().enumerate() {
+                for c in 0..3 {
+                    let j = i * 3 + c;
+                    let src = i32::from(a_slice[j]);
+                    let full = i32::from(dst[j]) - src;
+                    let low = low_slices
+                        .map_or(0, |(la, lb)| i32::from(lb[j]) - i32::from(la[j]));
+                    let n = 255 * src + i32::from(coarse) * low + i32::from(detail) * (full - low);
+                    dst[j] = (n as f32 * (1.0 / 255.0)).round_ties_even() as u8;
+                }
+            }
+        });
+}
+
 fn compose(a: &[u8], b: &mut [u8], size: Size, weights: &[[u8; 2]]) {
     // Equal weights cancel the low band exactly, including for fractional strengths.
     let lows = weights.iter().any(|p| p[0] != p[1]).then(|| {
@@ -302,15 +437,5 @@ fn compose(a: &[u8], b: &mut [u8], size: Size, weights: &[[u8; 2]]) {
             resample::pyramid_low(b, size),
         )
     });
-    for (i, &[coarse, detail]) in weights.iter().enumerate() {
-        for j in i * 3..i * 3 + 3 {
-            let src = i32::from(a[j]);
-            let full = i32::from(b[j]) - src;
-            let low = lows
-                .as_ref()
-                .map_or(0, |(la, lb)| i32::from(lb[j]) - i32::from(la[j]));
-            let n = 255 * src + i32::from(coarse) * low + i32::from(detail) * (full - low);
-            b[j] = (n as f32 * (1.0 / 255.0)).round_ties_even() as u8;
-        }
-    }
+    compose_with_lows(a, b, weights, lows.as_ref());
 }

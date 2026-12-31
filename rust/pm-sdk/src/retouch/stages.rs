@@ -205,6 +205,14 @@ pub(super) fn apply_single_stage_mem_at(
         };
         data.project_rgb_f32(rgb, width, 0, height, canvas, origin)
     } else if let Some(Stage {
+        data: StageData::ClothesWrinkle(data),
+        ..
+    }) = stage.as_mut()
+    {
+        let ctx = context.context("missing context for ClothesWrinkle")?;
+        data.apply(ctx, sub, cancel)?;
+        data.project_rgb_f32_slice(rgb, 0, degree)
+    } else if let Some(Stage {
         data: StageData::HairSmooth(data),
         ..
     }) = stage.as_mut()
@@ -388,7 +396,13 @@ fn apply_sparse_patch_row(
         if let Some(mm) = patch.multihead_masks.as_deref() {
             let a_val = sub.blemish_acne.clamp(0.0, 1.0);
             let f_val = sub.blemish_spot.clamp(0.0, 1.0);
+            let smask = patch.body_mask.as_deref();
             for lx in lx_start..lx_end {
+                let mask_val = smask.map_or(1.0, |m| m[m_row + lx]);
+                let mask_gate = dsp::smoothstep(0.04, 0.45, mask_val);
+                if mask_gate <= 0.0 {
+                    continue;
+                }
                 let s = src_row + lx * 3;
                 let bm = mm[s];
                 let am = mm[s + 1];
@@ -397,7 +411,7 @@ fn apply_sparse_patch_row(
                 let rem = (bm - base_u).max(0.0);
                 let raw_p = ((am * a_val).max(fm * f_val) + rem * (a_val * f_val)).clamp(0.0, 1.0);
                 let db_t = ((raw_p - 0.12) / 0.14).clamp(0.0, 1.0);
-                let eff_p = raw_p * (db_t * db_t * (3.0 - 2.0 * db_t));
+                let eff_p = raw_p * (db_t * db_t * (3.0 - 2.0 * db_t)) * mask_gate;
                 let alpha = (deg * eff_p).clamp(0.0, 1.0);
                 if alpha > 1e-4 {
                     let d = (dst_x0 + (lx - lx_start)) * 3;
@@ -1220,6 +1234,10 @@ pub(super) fn compose_sized_with_view(
             StageData::Wrinkles323(data) => data.apply(degree, sub, &cancel)?,
             StageData::CwV6(data) => data.apply(degree, &cancel)?,
             StageData::Textured(data) => data.apply(degree, &cancel)?,
+            StageData::ClothesWrinkle(data) => {
+                let ctx = context.context("missing context for ClothesWrinkle")?;
+                data.apply(ctx, sub, &cancel)?;
+            }
             StageData::HairSmooth(data) => data.apply(degree, &cancel)?,
             StageData::Jawline(data) => data.apply(degree, &cancel)?,
             _ => {}
@@ -1300,6 +1318,12 @@ pub(super) fn compose_sized_with_view(
                             _ => [width as u32, height as u32],
                         };
                         data.project_rgb_f32(&mut rgb, width, y0, strip_h, canvas, origin)?;
+                    } else if let Some(Stage {
+                        data: StageData::ClothesWrinkle(data),
+                        ..
+                    }) = stages_ref[stage_idx].as_ref()
+                    {
+                        data.project_rgb_f32_slice(&mut rgb, row_start, degree)?;
                     } else if let Some(Stage {
                         data: StageData::HairSmooth(data),
                         ..

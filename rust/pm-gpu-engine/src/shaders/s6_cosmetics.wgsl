@@ -104,6 +104,69 @@ fn probe_after_red(@builtin(global_invocation_id) id:vec3u) {
     if any(id.xy>=textureDimensions(checkpoint)) {return;}let xy=vec2i(id.xy);let uv=textureLoad(geometry,xy,0).xy;
     textureStore(checkpoint,xy,vec4f(clamp(clean(remove_red(before_eye_red(xy,uv),xy,uv)),vec3f(0.),vec3f(1.)),1.));
 }
+fn silkworm_bands(uv:vec2f)->vec2f {
+    let sw_count=min(bitcast<u32>(p.teeth.w),PM_PERSON_SLOTS*2u);
+    var hl=0.;var sd=0.;
+    if sw_count>0u {
+        let base=p.eye_hl.x*40000u;
+        for(var i=0u;i<sw_count;i++) {
+            let o=base+i*12u;
+            let owner=eye_hl_bytes[o+10u];
+            if !slot_enabled(owner) {continue;}
+            let c_uv=vec2f(bitcast<f32>(eye_hl_bytes[o]),bitcast<f32>(eye_hl_bytes[o+1u]));
+            let ux_uv=vec2f(bitcast<f32>(eye_hl_bytes[o+2u]),bitcast<f32>(eye_hl_bytes[o+3u]));
+            let uy_uv=vec2f(bitcast<f32>(eye_hl_bytes[o+4u]),bitcast<f32>(eye_hl_bytes[o+5u]));
+            let duv=uv-c_uv;
+            let u=dot(duv,ux_uv);
+            if abs(u)>=0.45 {continue;}
+            let v=dot(duv,uy_uv);
+            let a0=bitcast<f32>(eye_hl_bytes[o+6u]);
+            let a1=bitcast<f32>(eye_hl_bytes[o+7u]);
+            let a2=bitcast<f32>(eye_hl_bytes[o+8u]);
+            let aspect=bitcast<f32>(eye_hl_bytes[o+9u]);
+            let v_lash=a0+u*(a1+a2*u);
+            let slope=(a1+2.*a2*u)*aspect;
+            let d=(v-v_lash)*inverseSqrt(1.+slope*slope);
+            if d<=0.02 || d>=0.62 {continue;}
+            let horiz=smooth_unit((0.45-abs(u))/0.14);
+            hl=max(hl,smooth_unit(1.-abs(d-0.22)/0.20)*horiz);
+            sd=max(sd,smooth_unit(1.-abs(d-0.48)/0.14)*horiz);
+        }
+    } else {
+        for(var i=0u;i<PM_PERSON_SLOTS;i++) {
+            if !slot_enabled(i) || p.pose[2u*i].w<=0.5 {continue;}
+            let xy=pose_at(uv,i);
+            for(var side=0u;side<2u;side++) {
+                let ec=select(vec2f(656.34,542.63),vec2f(358.03,549.96),side==0u);
+                let u=(xy.x-ec.x)/104.;
+                if abs(u)>=0.45 {continue;}
+                let v=(xy.y-ec.y)/34.;
+                let v_lash=0.45-1.6*u*u;
+                let slope=-3.2*u*(34./104.);
+                let d=(v-v_lash)*inverseSqrt(1.+slope*slope);
+                if d<=0.02 || d>=0.62 {continue;}
+                let horiz=smooth_unit((0.45-abs(u))/0.14);
+                hl=max(hl,smooth_unit(1.-abs(d-0.22)/0.20)*horiz);
+                sd=max(sd,smooth_unit(1.-abs(d-0.48)/0.14)*horiz);
+            }
+        }
+    }
+    return vec2f(hl,sd);
+}
+fn apply_silkworm(rgb:vec3f,uv:vec2f)->vec3f {
+    if p.face.y<=0.001 {return rgb;}
+    let skin=mask(uv,PM_FACE_MASK_SKIN_AND_NECK,false);
+    if skin<=0. {return rgb;}
+    let gate=clamp(skin*(1.-mask(uv,PM_FACE_MASK_PROTECTION,false))*(1.-semantic(uv,PM_SEM_EYES)),0.,1.);
+    if gate<=0.001 {return rgb;}
+    let bands=silkworm_bands(uv);
+    let hl=bands.x*gate;let sd=bands.y*gate;
+    if hl<=0.001 && sd<=0.001 {return rgb;}
+    var out=rgb;
+    if hl>0.001 {out=mix(out,out+(vec3f(1.)-out)*vec3f(0.14,0.12,0.10),hl*p.face.y);}
+    if sd>0.001 {out=mix(out,out*vec3f(0.84,0.79,0.76),sd*p.face.y*0.65);}
+    return clamp(out,vec3f(0.),vec3f(1.));
+}
 @compute @workgroup_size(8,8)
 fn main(@builtin(global_invocation_id) id:vec3u) {
     if any(id.xy>=textureDimensions(output)) {return;}let xy=vec2i(id.xy);
@@ -112,16 +175,7 @@ fn main(@builtin(global_invocation_id) id:vec3u) {
     if p.eye_hl.y>0u { lit = eyelight(vec4f(lit,original.a),xy,uv).rgb; }
     var rgb=clamp(clean(remove_red(lit,xy,uv)),vec3f(0.),vec3f(1.));
     rgb=enhance(rgb,uv);
-    if p.face.y>0.001 {
-        let pouch=clamp(mask(uv,PM_FACE_MASK_UNDER_EYE_POUCH,false)*mask(uv,PM_FACE_MASK_SKIN_AND_NECK,false),0.,1.);
-        if pouch>0. {
-            let weight=pouch*p.face.y*0.75;
-            var normal=rgb;
-            if weight>0.01 {normal=rgb*(1.-weight)+rgb*1.14*weight;}
-            if weight>0.01 {normal=normal*(1.-weight)+pow(rgb,vec3f(1.29))*weight;}
-            rgb=normal;
-        }
-    }
+    rgb=apply_silkworm(rgb,uv);
     rgb=face_contour(rgb,uv);
     // Preserve the original pixel exactly when no cell contributed.
     if all(rgb==input_display(original.rgb)) {textureStore(output,xy,original);return;}

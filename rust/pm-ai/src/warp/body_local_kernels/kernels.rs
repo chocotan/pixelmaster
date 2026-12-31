@@ -129,10 +129,14 @@ pub(crate) struct VerticalTorsoStretch {
     pub(crate) head_top_t: f32,
     /// Smooth taper distance above the hair crown (in units of `torso_len`).
     pub(crate) crown_fade_t: f32,
-    /// Full-weight lateral half-width covering shoulders/head/torso.
-    pub(crate) lateral_inner_half_w: f32,
-    /// Lateral smooth cosine taper margin outside `lateral_inner_half_w`.
-    pub(crate) lateral_pad: f32,
+    /// Full-weight lateral half-width along `-lat` (left) and `+lat` (right).
+    pub(crate) lateral_inner_neg: f32,
+    pub(crate) lateral_inner_pos: f32,
+    /// Lateral smooth cosine taper margin along `-lat` (left) and `+lat` (right).
+    pub(crate) lateral_pad_neg: f32,
+    pub(crate) lateral_pad_pos: f32,
+    /// Optional owner slot index in `WholePerson` bank for multi-person neighbor isolation.
+    pub(crate) owner_slot: Option<usize>,
     pub(crate) bounds: [f32; 4],
     pub(crate) substeps: u8,
 }
@@ -166,8 +170,8 @@ pub(crate) enum AnalyticOp {
         strokes: Vec<CosineControl>,
         stroke_substeps: Vec<u8>,
     },
-    /// Coherent upward torso + head stretch (upper_body_len & waist_len).
-    VerticalTorso(VerticalTorsoStretch),
+    /// Coherent upward torso + head stretch (upper_body_len & waist_len), one entry per subject.
+    VerticalTorso(Vec<VerticalTorsoStretch>),
 }
 
 /// Target per-substep Lipschitz ceiling (`L_step <= 0.42`) so every substep stays strictly
@@ -305,28 +309,35 @@ impl AnalyticOp {
                     stroke_substeps.push(substeps_from_lipschitz(lip, MAX_STROKE_SUBSTEPS));
                 }
             }
-            Self::VerticalTorso(v) => {
+            Self::VerticalTorso(stretches) => {
                 let band = (0.03 * sw.min(sh)).max(3.0);
-                let grad_border = if touches_border(v.bounds, sw, sh, band) {
-                    1.5 / band
-                } else {
-                    0.0
-                };
-                let min_v_span = ((v.stretch_bot_t - v.stretch_top_t)
-                    .min(v.crown_fade_t.max(0.05))
-                    * v.torso_len)
-                    .max(1.0);
-                let grad_profile = (0.5 * PI / min_v_span).max(0.5 * PI / v.lateral_pad.max(1.0));
-                let grad_fg = if masks.bg_protect_enabled() {
-                    let g_slim = masks.max_grad_fg_slim_in(v.bounds);
-                    let g_exp = masks.max_grad_fg_expand_in(v.bounds);
-                    let g_blend = 1.5 / (0.35 * v.torso_len).max(1.0);
-                    g_slim.max(g_exp) + g_blend
-                } else {
-                    0.0
-                };
-                let lip = v.lift_px.abs() * (grad_profile + grad_border + grad_fg);
-                v.substeps = substeps_from_lipschitz(lip, MAX_TORSO_SUBSTEPS);
+                for v in stretches {
+                    let grad_border = if touches_border(v.bounds, sw, sh, band) {
+                        1.5 / band
+                    } else {
+                        0.0
+                    };
+                    let min_v_span = ((v.stretch_bot_t - v.stretch_top_t)
+                        .min(v.crown_fade_t.max(0.05))
+                        * v.torso_len)
+                        .max(1.0);
+                    let min_pad = v.lateral_pad_neg.min(v.lateral_pad_pos).max(1.0);
+                    let grad_profile = (0.5 * PI / min_v_span).max(0.5 * PI / min_pad);
+                    let grad_fg = if masks.bg_protect_enabled() {
+                        let g_slim = masks.max_grad_fg_slim_in(v.bounds);
+                        let g_exp = masks.max_grad_fg_expand_in(v.bounds);
+                        let g_blend = 1.5 / (0.35 * v.torso_len).max(1.0);
+                        g_slim.max(g_exp) + g_blend
+                    } else {
+                        0.0
+                    };
+                    let grad_slot = v
+                        .owner_slot
+                        .filter(|_| masks.has_multi_slots())
+                        .map_or(0.0, |slot| masks.max_grad_other_slot_in(slot, v.bounds));
+                    let lip = v.lift_px.abs() * (grad_profile + grad_border + grad_fg + grad_slot);
+                    v.substeps = substeps_from_lipschitz(lip, MAX_TORSO_SUBSTEPS);
+                }
             }
         }
     }
@@ -484,23 +495,34 @@ impl AnalyticOp {
                 }
                 cur
             }
-            Self::VerticalTorso(v) => {
-                if !in_bounds(q, v.bounds) {
-                    return q;
-                }
-                let k = v.substeps.max(1);
-                // Positive `lift_px` moves upper body UP (`-down`), so backward lookup (`sign < 0`)
-                // steps along `+down * lift_px`, while forward lookup (`sign > 0`) steps `-down`.
-                let dir_scale = -sign / k as f32;
+            Self::VerticalTorso(stretches) => {
                 let mut cur = q;
-                for _ in 0..k {
-                    let shift = vertical_torso_shift(v, cur, sw, sh, masks);
-                    if shift.abs() <= 1e-5 {
-                        break;
+                let apply_one = |cur: &mut [f32; 2], v: &VerticalTorsoStretch| {
+                    if !in_bounds(*cur, v.bounds) {
+                        return;
                     }
-                    let step = shift * dir_scale;
-                    cur[0] += v.down[0] * step;
-                    cur[1] += v.down[1] * step;
+                    let k = v.substeps.max(1);
+                    // Positive `lift_px` moves upper body UP (`-down`), so backward lookup (`sign < 0`)
+                    // steps along `+down * lift_px`, while forward lookup (`sign > 0`) steps `-down`.
+                    let dir_scale = -sign / k as f32;
+                    for _ in 0..k {
+                        let shift = vertical_torso_shift(v, *cur, sw, sh, masks);
+                        if shift.abs() <= 1e-5 {
+                            break;
+                        }
+                        let step = shift * dir_scale;
+                        cur[0] += v.down[0] * step;
+                        cur[1] += v.down[1] * step;
+                    }
+                };
+                if sign < 0.0 {
+                    for v in stretches {
+                        apply_one(&mut cur, v);
+                    }
+                } else {
+                    for v in stretches.iter().rev() {
+                        apply_one(&mut cur, v);
+                    }
                 }
                 cur
             }
@@ -548,8 +570,13 @@ fn vertical_torso_shift(
     if t >= v.stretch_bot_t || t <= -(v.head_top_t + v.crown_fade_t) {
         return 0.0;
     }
-    let x_lat = (rel_x * v.lat[0] + rel_y * v.lat[1]).abs();
-    if x_lat >= v.lateral_inner_half_w + v.lateral_pad {
+    let x_signed = rel_x * v.lat[0] + rel_y * v.lat[1];
+    let (x_lat, inner_w, pad_w) = if x_signed >= 0.0 {
+        (x_signed, v.lateral_inner_pos, v.lateral_pad_pos)
+    } else {
+        (-x_signed, v.lateral_inner_neg, v.lateral_pad_neg)
+    };
+    if x_lat >= inner_w + pad_w {
         return 0.0;
     }
     let edge = border_taper_px(p[0], p[1], sw, sh, 0.03);
@@ -565,12 +592,21 @@ fn vertical_torso_shift(
         let u = ((-v.head_top_t - t) / v.crown_fade_t.max(0.05)).clamp(0.0, 1.0);
         0.5 * (1.0 + (PI * u).cos())
     };
-    let h_w = if x_lat <= v.lateral_inner_half_w {
+    let h_w = if x_lat <= inner_w {
         1.0
     } else {
-        let u = ((x_lat - v.lateral_inner_half_w) / v.lateral_pad.max(1.0)).clamp(0.0, 1.0);
+        let u = ((x_lat - inner_w) / pad_w.max(1.0)).clamp(0.0, 1.0);
         0.5 * (1.0 + (PI * u).cos())
     };
+    let owner_keep = match v.owner_slot {
+        Some(slot) if masks.has_multi_slots() => {
+            1.0 - masks.other_slot_person_at(slot, p[0], p[1])
+        }
+        _ => 1.0,
+    };
+    if owner_keep <= 1e-5 {
+        return 0.0;
+    }
     let fg_keep = if masks.bg_protect_enabled() {
         // Smooth transition between wider head/shoulder halo (`t <= -0.05`) and tight waist halo
         // (`t >= 0.30`) eliminates the old `t > 0.15` step discontinuity while keeping waist-adjacent
@@ -599,7 +635,7 @@ fn vertical_torso_shift(
     } else {
         1.0
     };
-    v.lift_px * v_w * h_w * edge * fg_keep
+    v.lift_px * v_w * h_w * owner_keep * edge * fg_keep
 }
 
 #[allow(clippy::too_many_arguments)]

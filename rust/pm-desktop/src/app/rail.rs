@@ -368,7 +368,7 @@ impl Desktop {
             e.canvas.zoom_controls(ui, r)
         });
         let (prev_orig, prev_split) = (e.canvas.original, e.canvas.split);
-        let compare_w = if is_en() { 222. } else { 194. };
+        let compare_w = 72.;
         group(
             "canvas-compare",
             Align2::RIGHT_BOTTOM,

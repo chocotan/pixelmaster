@@ -8,7 +8,7 @@ use pm_render_contract::semantics::{BANK_STRIDE, DENSE_SLOTS, PERSON_SLOTS, SEMA
 
 mod affine;
 mod clothes;
-pub(super) use clothes::GarmentGuard;
+pub(super) use clothes::{ClothesWrinkleStage, GarmentGuard};
 mod cw_v6;
 pub(super) use cw_v6::CwV6;
 mod delta;

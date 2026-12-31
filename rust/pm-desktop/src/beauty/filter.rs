@@ -426,32 +426,35 @@ impl FilterState {
                 FontId::proportional(11.),
                 palette.subtle,
             );
-            if let Some(label) = super::widgets::skin_texture_presets(
-                ui,
-                avail,
-                controls,
-                p,
-                comparing,
-                Some(rect),
-            ) {
-                changed = Some(label);
-            }
-            for c in controls {
-                if !self.matches_control(c, group_matches, p, term, pointer_down) {
-                    continue;
-                }
-                if self.adjusted_only {
-                    shown_labels.push(c.label);
-                }
-                let auto_expand = c.children.iter().any(|child| {
-                    (!term.is_empty() && control_label_matches(child, term))
-                        || (self.adjusted_only && child.is_modified(p))
-                });
-                if let Some(label) = control_with_children(ui, avail, c, p, comparing, auto_expand)
-                {
+            ui.push_id((section, sub), |ui| {
+                if let Some(label) = super::widgets::skin_texture_presets(
+                    ui,
+                    avail,
+                    controls,
+                    p,
+                    comparing,
+                    Some(rect),
+                ) {
                     changed = Some(label);
                 }
-            }
+                for c in controls {
+                    if !self.matches_control(c, group_matches, p, term, pointer_down) {
+                        continue;
+                    }
+                    if self.adjusted_only {
+                        shown_labels.push(c.label);
+                    }
+                    let auto_expand = c.children.iter().any(|child| {
+                        (!term.is_empty() && control_label_matches(child, term))
+                            || (self.adjusted_only && child.is_modified(p))
+                    });
+                    if let Some(label) =
+                        control_with_children(ui, avail, c, p, comparing, auto_expand)
+                    {
+                        changed = Some(label);
+                    }
+                }
+            });
         };
 
         for section in SECTIONS_TOP {

@@ -322,6 +322,9 @@ pub struct LongLegStripMesh {
     canvas: [f32; 2],
     orientation: LegOrientation,
     rows: [HorizontalControlLine; 5],
+    /// Optional control row above the head crown (between far_edge and hip) for upward-headroom
+    /// leg elongation when bottom sole clearance is exhausted or small.
+    head_row: Option<HorizontalControlLine>,
     /// Optional 6th control row at the shoe sole (between ankle and near border) so negative
     /// leg shortening translates footwear rigidly and only expands pure floor below the soles.
     sole_row: Option<HorizontalControlLine>,
@@ -336,7 +339,7 @@ impl LongLegStripMesh {
         rows: [HorizontalControlLine; 5],
         budget: LongLegBudget,
     ) -> Result<Self, GeometryError> {
-        Self::new_with_sole(canvas, orientation, rows, None, budget)
+        Self::new_with_head_and_sole(canvas, orientation, rows, None, None, budget)
     }
 
     /// Construct and validate an oriented triangle-strip mesh with an optional rigid-shoe sole row.
@@ -347,10 +350,27 @@ impl LongLegStripMesh {
         sole_row: Option<HorizontalControlLine>,
         budget: LongLegBudget,
     ) -> Result<Self, GeometryError> {
+        Self::new_with_head_and_sole(canvas, orientation, rows, None, sole_row, budget)
+    }
+
+    /// Construct and validate an oriented triangle-strip mesh with optional upward-headroom
+    /// crown row and rigid-shoe sole row.
+    pub fn new_with_head_and_sole(
+        canvas: [f32; 2],
+        orientation: LegOrientation,
+        rows: [HorizontalControlLine; 5],
+        head_row: Option<HorizontalControlLine>,
+        sole_row: Option<HorizontalControlLine>,
+        budget: LongLegBudget,
+    ) -> Result<Self, GeometryError> {
         validate_canvas(canvas[0], canvas[1])?;
         let axis = orientation.axis_len(canvas);
-        let mut all_rows: Vec<HorizontalControlLine> = Vec::with_capacity(6);
-        all_rows.extend_from_slice(&rows[0..4]);
+        let mut all_rows: Vec<HorizontalControlLine> = Vec::with_capacity(7);
+        all_rows.push(rows[0]);
+        if let Some(head) = head_row {
+            all_rows.push(head);
+        }
+        all_rows.extend_from_slice(&rows[1..4]);
         if let Some(sole) = sole_row {
             all_rows.push(sole);
         }
@@ -384,14 +404,19 @@ impl LongLegStripMesh {
             canvas,
             orientation,
             rows,
+            head_row,
             sole_row,
             budget,
         })
     }
 
     fn effective_rows(&self) -> Vec<HorizontalControlLine> {
-        let mut v = Vec::with_capacity(6);
-        v.extend_from_slice(&self.rows[0..4]);
+        let mut v = Vec::with_capacity(7);
+        v.push(self.rows[0]);
+        if let Some(head) = self.head_row {
+            v.push(head);
+        }
+        v.extend_from_slice(&self.rows[1..4]);
         if let Some(sole) = self.sole_row {
             v.push(sole);
         }
@@ -441,12 +466,15 @@ impl LongLegStripMesh {
         if !source_along.is_finite() {
             return source_along;
         }
-        if source_along >= self.rows[1].source_y {
-            return source_along;
-        }
         let eff = self.effective_rows();
-        for pair in eff[1..].windows(2) {
+        if source_along >= eff[0].source_y {
+            return source_along + (eff[0].target_y - eff[0].source_y);
+        }
+        for pair in eff.windows(2) {
             if source_along <= pair[0].source_y && source_along >= pair[1].source_y {
+                if pair[0].source_y == pair[0].target_y && pair[1].source_y == pair[1].target_y {
+                    return source_along;
+                }
                 let span = pair[0].source_y - pair[1].source_y;
                 if span <= 0.0 {
                     return pair[0].target_y;

@@ -18,9 +18,11 @@ pub(super) struct StageCache<'a> {
 }
 
 // Native-size inputs already retain the strand frequencies the network sees.
-// Only reconstruct detail lost by reducing a large image to the working canvas.
+// Only reconstruct detail lost by reducing a large image to the working canvas,
+// and skip the expensive full-canvas CPU scan on interactive drag drafts.
 fn needs_flyaway_guide(frame: &FrameExchange<'_>, stage: &StageExchange) -> bool {
     stage.spec.id == StageId::HairFlyaway
+        && !frame.request.interactive
         && matches!(frame.request.view, View::Preview | View::Comparison)
         && frame.request.full != frame.request.canvas
 }
@@ -58,6 +60,7 @@ impl<'a> StageCache<'a> {
             StageData::JwV6(_) => "nativeJwV6",
             StageData::Wrinkles323(_) => "nativeWrinkles323",
             StageData::CwV6(_) => "nativeCwV6",
+            StageData::ClothesWrinkle(_) => "nativeClothesWrinkle",
             StageData::HairSmooth(_) => "nativeHairSmooth",
             StageData::Jawline(_) => "nativeJawline",
             StageData::Teeth(_) => "nativeTeethStrip",

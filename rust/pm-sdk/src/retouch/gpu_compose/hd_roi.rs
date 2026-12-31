@@ -9,12 +9,23 @@ use crate::retouch::params::SparseSubParams;
 use crate::retouch::registry::{ExecKind, StageId, COUNT};
 use crate::retouch::{Cache, Gpu512Batch, StageData};
 
-/// Reference to a high-resolution ROI delta batch (from `StageData::Gpu512` or `Stage::hd_batch`)
-/// whose fine detail would otherwise be blurred when projected through a smaller canonical canvas.
+/// Source payload backing a [`HighResRoiDetail`].
+#[derive(Clone, Copy)]
+pub(in crate::retouch) enum HighResRoiSource<'a> {
+    Gpu512(&'a Gpu512Batch),
+    CwV6 {
+        data: &'a crate::retouch::features::CwV6,
+        canonical: [u32; 2],
+    },
+}
+
+/// Reference to a high-resolution ROI delta batch (from `StageData::Gpu512`, `Stage::hd_batch`,
+/// or native-HD `StageData::CwV6`) whose fine detail would otherwise be blurred when projected
+/// through a smaller canonical canvas.
 #[derive(Clone, Copy)]
 pub(in crate::retouch) struct HighResRoiDetail<'a> {
     pub stage_id: StageId,
-    pub batch: &'a Gpu512Batch,
+    pub source: HighResRoiSource<'a>,
     pub degree: f32,
     pub mask_div_080: bool,
     pub feather_overlap: bool,
@@ -57,6 +68,22 @@ pub(in crate::retouch) fn high_res_stage_detail<'a>(
     let batch = match &stage.data {
         StageData::Gpu512(batch) => batch,
         StageData::Sparse(_) => stage.hd_batch.as_ref()?,
+        StageData::CwV6(cw) => {
+            let full = cw.full_extent();
+            let canonical = [cache.base.width, cache.base.height];
+            let has_super_res = cw.has_active_faces()
+                && canonical[0] > 0
+                && canonical[1] > 0
+                && (full[0] > canonical[0] || full[1] > canonical[1]);
+            return has_super_res.then_some(HighResRoiDetail {
+                stage_id,
+                source: HighResRoiSource::CwV6 { data: cw, canonical },
+                degree: deg,
+                mask_div_080: false,
+                feather_overlap: false,
+                sub,
+            });
+        }
         StageData::Full(_)
         | StageData::Textured(_)
         | StageData::Hyq(_)
@@ -69,7 +96,7 @@ pub(in crate::retouch) fn high_res_stage_detail<'a>(
         | StageData::SxbV2Shadow(_)
         | StageData::JwV6(_)
         | StageData::Wrinkles323(_)
-        | StageData::CwV6(_)
+        | StageData::ClothesWrinkle(_)
         | StageData::HairSmooth(_)
         | StageData::Teeth(_)
         | StageData::Glasses(_)
@@ -91,7 +118,7 @@ pub(in crate::retouch) fn high_res_stage_detail<'a>(
         && batch.deltas.len() > 1;
     has_relevant.then_some(HighResRoiDetail {
         stage_id,
-        batch,
+        source: HighResRoiSource::Gpu512(batch),
         degree: deg,
         mask_div_080: !matches!(
             stage_id,
@@ -178,7 +205,7 @@ pub(in crate::retouch) fn add_hd_roi_hf_into_patch(
             for x in 0..edge {
                 let cx = (origin[0] + l) as f64 + (x as f64 + 0.5) * rw / edge as f64 - 0.5;
                 for roi in &hd_rois {
-                    if !roi.has_super_res {
+                    if !roi.has_super_res || roi.native_rect.is_some() {
                         continue;
                     }
                     let [rl, rt, rr, rb] = roi.rect;
@@ -212,6 +239,13 @@ pub(in crate::retouch) fn add_hd_roi_hf_into_patch(
         });
 }
 
+/// Rectangular native-resolution ROI delta (`rw * rh * 3` in u8 units) located at `rect` inside `full`.
+pub(in crate::retouch) struct PreparedNativeRect {
+    pub(super) full: [u32; 2],
+    pub(super) rect: [u32; 4],
+    pub(super) delta_u8: Arc<[f32]>,
+}
+
 pub(in crate::retouch) struct PreparedHdRoi {
     pub(super) rect: [u32; 4],
     pub(super) edge: usize,
@@ -227,6 +261,8 @@ pub(in crate::retouch) struct PreparedHdRoi {
     /// True for `StageId::FaceMole`: cancels downsampled `-HF` dark-core residue on high-res moles
     /// when display ROI extent exceeds `edge`.
     pub(super) is_quzhi_dark_core: bool,
+    /// Rectangular native-resolution ROI delta for native stages (`StageData::CwV6`).
+    pub(super) native_rect: Option<PreparedNativeRect>,
     /// Canonical-resolution masked delta padded with a 1px zero border (`(rw + 2) x (rh + 2) x 3`),
     /// empty when `!has_super_res`.
     pub(super) canon_pad_w: usize,
@@ -278,10 +314,11 @@ fn rects_overlap(a: [u32; 4], b: [u32; 4]) -> bool {
 }
 
 /// Bake `BlemishMultiHead` tri-mask into an effective 512px delta matching
-/// `stages.rs::apply_sparse_patch_row` 1:1.
+/// `stages.rs::apply_sparse_patch_row` and `retouch_composite.wgsl::MODE_BLEMISH_MULTIHEAD` 1:1.
 fn bake_multihead_hd_delta(
     delta: &[f32],
     mm: &[f32],
+    mask: &[f32],
     _hf: Option<&[f32]>,
     edge: usize,
     deg: f32,
@@ -292,6 +329,10 @@ fn bake_multihead_hd_delta(
     let f_val = sub.blemish_spot.clamp(0.0, 1.0);
     let mut baked = vec![0.0f32; n * 3];
     for p in 0..n {
+        let mask_gate = dsp::smoothstep(0.04, 0.45, mask[p]);
+        if mask_gate <= 0.0 {
+            continue;
+        }
         let s = p * 3;
         let bm = mm[s];
         let am = mm[s + 1];
@@ -300,7 +341,7 @@ fn bake_multihead_hd_delta(
         let rem = (bm - base_u).max(0.0);
         let raw_p = ((am * a_val).max(fm * f_val) + rem * (a_val * f_val)).clamp(0.0, 1.0);
         let db_t = ((raw_p - 0.12) / 0.14).clamp(0.0, 1.0);
-        let eff_p = raw_p * (db_t * db_t * (3.0 - 2.0 * db_t));
+        let eff_p = raw_p * (db_t * db_t * (3.0 - 2.0 * db_t)) * mask_gate;
         let alpha = (deg * eff_p).clamp(0.0, 1.0);
         if alpha > 1e-4 {
             baked[s] = delta[s] * alpha;
@@ -392,11 +433,83 @@ pub(in crate::retouch) fn prepare_hd_rois(
     }
     let mut out = Vec::new();
     for hd in details {
-        for (roi_idx, (entry, &rect)) in hd
-            .batch
+        let batch = match hd.source {
+            HighResRoiSource::Gpu512(batch) => batch,
+            HighResRoiSource::CwV6 { data, canonical } => {
+                let full = data.full_extent();
+                let sx = full[0] as f64 / canonical[0].max(1) as f64;
+                let sy = full[1] as f64 / canonical[1].max(1) as f64;
+                for (native_rect, delta_u8) in data.hd_face_deltas(hd.degree) {
+                    let [nl, nt, nr, nb] = native_rect;
+                    let cl = ((nl as f64 / sx).floor() as isize).clamp(0, canonical[0] as isize) as u32;
+                    let ct = ((nt as f64 / sy).floor() as isize).clamp(0, canonical[1] as isize) as u32;
+                    let cr = ((nr as f64 / sx).ceil() as isize).clamp(cl as isize, canonical[0] as isize) as u32;
+                    let cb = ((nb as f64 / sy).ceil() as isize).clamp(ct as isize, canonical[1] as isize) as u32;
+                    let rw = cr.saturating_sub(cl) as usize;
+                    let rh = cb.saturating_sub(ct) as usize;
+                    if rw == 0 || rh == 0 {
+                        continue;
+                    }
+                    if (cr as f64) < vis_cx0
+                        || (cl as f64) > vis_cx1
+                        || (cb as f64) < vis_cy0
+                        || (ct as f64) > vis_cy1
+                    {
+                        continue;
+                    }
+                    let pw = rw + 2;
+                    let ph = rh + 2;
+                    let mut canon_padded = vec![0.0f32; pw * ph * 3];
+                    let delta_ref = delta_u8.as_ref();
+                    canon_padded
+                        .par_chunks_exact_mut(pw * 3)
+                        .enumerate()
+                        .skip(1)
+                        .take(rh)
+                        .for_each(|(py, row)| {
+                            let gy = ct + (py - 1) as u32;
+                            for px in 0..rw {
+                                let d = crate::retouch::features::CwV6::sample_rect_delta_f32(
+                                    delta_ref,
+                                    native_rect,
+                                    full,
+                                    canonical,
+                                    cl + px as u32,
+                                    gy,
+                                );
+                                let dst = (px + 1) * 3;
+                                row[dst] = d[0];
+                                row[dst + 1] = d[1];
+                                row[dst + 2] = d[2];
+                            }
+                        });
+                    out.push(PreparedHdRoi {
+                        rect: [cl, ct, cr, cb],
+                        edge: 0,
+                        delta: Arc::from([]),
+                        mask: Arc::from([]),
+                        degree: 1.0,
+                        mask_div_080: false,
+                        has_super_res: true,
+                        is_qyg_glint: false,
+                        is_quzhi_dark_core: false,
+                        native_rect: Some(PreparedNativeRect {
+                            full,
+                            rect: native_rect,
+                            delta_u8,
+                        }),
+                        canon_pad_w: pw,
+                        canon_pad_h: ph,
+                        canon_padded,
+                    });
+                }
+                continue;
+            }
+        };
+        for (roi_idx, (entry, &rect)) in batch
             .deltas
             .iter()
-            .zip(&hd.batch.full_roi_rects)
+            .zip(&batch.full_roi_rects)
             .enumerate()
         {
             let [rl, rt, rr, rb] = rect;
@@ -422,6 +535,7 @@ pub(in crate::retouch) fn prepare_hd_rois(
                         let baked = bake_multihead_hd_delta(
                             entry.delta_512.as_ref(),
                             mm,
+                            entry.mask_512.as_ref(),
                             entry.high_freq_512.as_deref(),
                             edge,
                             hd.degree,
@@ -489,7 +603,7 @@ pub(in crate::retouch) fn prepare_hd_rois(
                     )
                 } else if hd.feather_overlap {
                     let feathered = build_feathered_overlap_mask(
-                        hd.batch,
+                        batch,
                         roi_idx,
                         hd.mask_div_080,
                         matches!(
@@ -550,6 +664,7 @@ pub(in crate::retouch) fn prepare_hd_rois(
                 has_super_res,
                 is_qyg_glint,
                 is_quzhi_dark_core,
+                native_rect: None,
                 canon_pad_w: pw,
                 canon_pad_h: ph,
                 canon_padded,
@@ -557,4 +672,172 @@ pub(in crate::retouch) fn prepare_hd_rois(
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::retouch::stages::apply_sparse_patches;
+    use crate::retouch::SparseDeltaPatch;
+
+    #[test]
+    fn multihead_blemish_feather_attenuates_smoothstep_004_to_045_in_hd_roi_and_cpu_sparse() {
+        let mask_vals = [0.0_f32, 0.04, 0.14, 0.245, 0.28, 0.45, 0.90, 1.0, 0.02];
+        let delta = vec![0.40_f32; mask_vals.len() * 3];
+        let mm = vec![1.0_f32; mask_vals.len() * 3];
+        let sub = SparseSubParams {
+            blemish_acne: 1.0,
+            blemish_spot: 1.0,
+            ..SparseSubParams::default()
+        };
+
+        // 1) HD ROI baker (`bake_multihead_hd_delta`)
+        let baked = bake_multihead_hd_delta(&delta, &mm, &mask_vals, None, 3, 1.0, sub);
+
+        // 2) CPU sparse compositor (`stages.rs::apply_sparse_patches`)
+        let patch = SparseDeltaPatch {
+            rect: [0, 0, 3, 3],
+            delta: delta.clone(),
+            body_mask: Some(mask_vals.to_vec()),
+            wocan_mask: None,
+            multihead_masks: Some(mm),
+            high_freq_rgb: None,
+        };
+        let mut rgb = vec![0.20_f32; mask_vals.len() * 3];
+        apply_sparse_patches(&mut rgb, 3, StageId::FaceBlemish.index(), &[patch], 100.0, sub);
+
+        for (i, &mv) in mask_vals.iter().enumerate() {
+            let expected_gate = dsp::smoothstep(0.04, 0.45, mv);
+            let expected_delta = if expected_gate > 1e-4 { 0.40 * expected_gate } else { 0.0 };
+            assert!(
+                (baked[i * 3] - expected_delta).abs() < 1e-6,
+                "hd_roi mismatch at mask={mv}: got {}, expected {expected_delta}",
+                baked[i * 3]
+            );
+            assert!(
+                ((rgb[i * 3] - 0.20) - expected_delta).abs() < 1e-6,
+                "stages.rs mismatch at mask={mv}: got {}, expected {expected_delta}",
+                rgb[i * 3] - 0.20
+            );
+        }
+        // Explicitly check feather boundaries: <=0.04 is zero, >=0.45 is full, midpoint ~0.5x.
+        assert_eq!(baked[0], 0.0);
+        assert_eq!(baked[3], 0.0);
+        assert_eq!(baked[8 * 3], 0.0);
+        assert!((baked[3 * 3] - 0.20).abs() < 1e-4, "midpoint mask=0.245 must be ~50%");
+        assert!((baked[5 * 3] - 0.40).abs() < 1e-6, "mask=0.45 must be 100%");
+    }
+
+    #[test]
+    fn cw_v6_native_hd_restoration_preserves_stripe_under_l3_with_zero_double_application() {
+        use crate::retouch::features::CwV6;
+        use crate::retouch::gpu_compose::project_region_residual_with_prepared_hd_rois;
+        use crate::{CancellationToken, Frame};
+
+        // Full native 32x16 image, canonical 8x4 (4x downscale). Mouth ROI [8, 4, 24, 12]
+        // carries a crisp 1px vertical wrinkle fix (+40 u8) at native column x=10 (roi x=2).
+        let full = [32u32, 16u32];
+        let canonical_dim = [8u32, 4u32];
+        let rect = [8u32, 4u32, 24u32, 12u32];
+        let (rw, rh) = (16usize, 8usize);
+        let roi_src = vec![100u8; rw * rh * 3];
+        let mut delta_roi = vec![0.0_f32; rw * rh * 3];
+        for y in 0..rh {
+            for c in 0..3 {
+                delta_roi[(y * rw + 2) * 3 + c] = 40.0;
+            }
+        }
+        let cw = CwV6::synthetic_for_test(full, rect, roi_src, delta_roi);
+
+        // Build L1 canonical base (100), L3 graded reference (150 -> gain = (150+12)/(100+12) ~= 1.446),
+        // and canonical L2+L3 frame containing area-averaged CwV6 delta scaled by the same L3 gain.
+        let l1_base = vec![100u8; (canonical_dim[0] * canonical_dim[1] * 4) as usize];
+        let reference: Vec<u8> = (0..(canonical_dim[0] * canonical_dim[1]))
+            .flat_map(|_| [150u8, 150, 150, 255])
+            .collect();
+        let mut l2_canon = Frame {
+            width: canonical_dim[0],
+            height: canonical_dim[1],
+            rgba: l1_base.clone(),
+            gpu_ms: 0.0,
+            mip: 0,
+        };
+        cw.project(&mut l2_canon, canonical_dim, [0, 0], &CancellationToken::default())
+            .unwrap();
+        let gain = (150.0_f32 + 12.0) / (100.0_f32 + 12.0);
+        let mut canon_rgba = reference.clone();
+        for i in 0..(canonical_dim[0] * canonical_dim[1]) as usize {
+            for c in 0..3 {
+                let d_l2 = l2_canon.rgba[i * 4 + c] as f32 - 100.0;
+                canon_rgba[i * 4 + c] = (150.0 + d_l2 * gain).round().clamp(0.0, 255.0) as u8;
+            }
+        }
+        let canonical = Frame {
+            width: canonical_dim[0],
+            height: canonical_dim[1],
+            rgba: canon_rgba,
+            gpu_ms: 0.0,
+            mip: 0,
+        };
+
+        let detail = HighResRoiDetail {
+            stage_id: StageId::LipWrinkles,
+            source: HighResRoiSource::CwV6 {
+                data: &cw,
+                canonical: canonical_dim,
+            },
+            degree: 1.0,
+            mask_div_080: false,
+            feather_overlap: false,
+            sub: SparseSubParams::default(),
+        };
+        let prepared = prepare_hd_rois(
+            &[detail],
+            f64::NEG_INFINITY,
+            f64::NEG_INFINITY,
+            f64::INFINITY,
+            f64::INFINITY,
+        );
+        assert_eq!(prepared.len(), 1);
+
+        // Render full native 32x16 graded source (150) with CwV6 HD ROI restoration.
+        let source = Frame {
+            width: full[0],
+            height: full[1],
+            rgba: (0..(full[0] * full[1])).flat_map(|_| [150u8, 150, 150, 255]).collect(),
+            gpu_ms: 0.0,
+            mip: 0,
+        };
+        let out = project_region_residual_with_prepared_hd_rois(
+            &reference,
+            Some(&l1_base),
+            &canonical,
+            source,
+            full,
+            [0, 0],
+            &[],
+            Some(&prepared),
+            None,
+            None,
+        )
+        .unwrap();
+
+        // Native stripe column x=10 inside y=4..12 must receive full L3-scaled +40 * gain ~= +58 u8
+        // (150 + 58 = 208), NOT blurred +14 u8 and NOT double-applied +72 u8!
+        let expected_stripe = (150.0 + 40.0 * gain).round() as u8;
+        for y in 4..12usize {
+            let px_stripe = out.rgba[(y * full[0] as usize + 10) * 4];
+            let px_neighbor = out.rgba[(y * full[0] as usize + 11) * 4];
+            let px_outside = out.rgba[(y * full[0] as usize + 2) * 4];
+            assert!(
+                px_stripe.abs_diff(expected_stripe) <= 1,
+                "stripe at (10,{y}) expected ~{expected_stripe}, got {px_stripe}"
+            );
+            assert!(
+                px_neighbor.abs_diff(150) <= 1,
+                "adjacent non-stripe pixel (11,{y}) must stay ~150 (no blur/bleed), got {px_neighbor}"
+            );
+            assert_eq!(px_outside, 150, "outside ROI pixel must stay untouched");
+        }
+    }
 }

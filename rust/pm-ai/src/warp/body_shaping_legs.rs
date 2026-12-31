@@ -927,7 +927,89 @@ pub fn prepare_long_legs_with_soles(
     } else {
         0.0
     };
-    let positive_total = desired_total.min(safe_room);
+
+    // Upward-headroom fallback when bottom sole margin is insufficient (`safe_room < desired_total`,
+    // including `safe_room == 0` when shoes touch the bottom edge): absorb remaining leg elongation
+    // by translating `[hip .. head_band]` rigidly upward into empty top background headroom,
+    // keeping shoes cleanly anchored at the bottom border.
+    let (head_band_along, safe_top_room) = if ankle_low_along > 0.0 && safe_room < desired_total {
+        let mut highest_crown_along = hip_along;
+        for pose in poses {
+            if !pose.score.is_finite() || pose.score <= KP_CONFIDENCE {
+                continue;
+            }
+            for idx in [5usize, 6] {
+                if pose.keypoints[idx][2] > KP_CONFIDENCE {
+                    let a = orientation
+                        .to_oriented([pose.keypoints[idx][0], pose.keypoints[idx][1]], canvas)[1];
+                    if a.is_finite() {
+                        highest_crown_along = highest_crown_along.max(a);
+                    }
+                }
+            }
+            let mut kp_head_hi = f32::NEG_INFINITY;
+            for idx in 0..5 {
+                if pose.keypoints[idx][2] > KP_CONFIDENCE {
+                    let a = orientation
+                        .to_oriented([pose.keypoints[idx][0], pose.keypoints[idx][1]], canvas)[1];
+                    if a.is_finite() {
+                        kp_head_hi = kp_head_hi.max(a);
+                    }
+                }
+            }
+            let pose_torso = if [5, 6, 11, 12]
+                .iter()
+                .all(|&i| pose.keypoints[i][2] > KP_CONFIDENCE)
+            {
+                let msh = mid(
+                    [pose.keypoints[5][0], pose.keypoints[5][1]],
+                    [pose.keypoints[6][0], pose.keypoints[6][1]],
+                );
+                let mhp = mid(
+                    [pose.keypoints[11][0], pose.keypoints[11][1]],
+                    [pose.keypoints[12][0], pose.keypoints[12][1]],
+                );
+                distance(msh, mhp)
+            } else {
+                r_ref
+            };
+            if kp_head_hi.is_finite() {
+                highest_crown_along = highest_crown_along.max(kp_head_hi + 0.35 * pose_torso);
+            }
+            if !is_full_canvas_bbox(pose.bbox, canvas) && pose.bbox.iter().all(|v| v.is_finite()) {
+                let bbox_far_along = match orientation {
+                    LegOrientation::VerticalDown => canvas[1] - pose.bbox[1],
+                    LegOrientation::VerticalUp => pose.bbox[3],
+                    LegOrientation::HorizontalRight => canvas[0] - pose.bbox[0],
+                    LegOrientation::HorizontalLeft => pose.bbox[2],
+                };
+                if bbox_far_along.is_finite() {
+                    highest_crown_along = highest_crown_along.max(bbox_far_along);
+                }
+            }
+        }
+        for face in faces {
+            let c0 = orientation.to_oriented([face.bbox[0], face.bbox[1]], canvas)[1];
+            let c1 = orientation.to_oriented([face.bbox[2], face.bbox[3]], canvas)[1];
+            let f_lo = c0.min(c1);
+            let f_hi = c0.max(c1);
+            let fh = (f_hi - f_lo).abs();
+            highest_crown_along = highest_crown_along.max(f_hi + 0.50 * fh);
+        }
+        let head_reserve = (0.045 * r_ref).clamp(2.0, 0.08 * axis_len);
+        let head_band = (highest_crown_along + head_reserve).clamp(hip_along + 4.0, axis_len);
+        let raw_top = (axis_len - head_band).max(0.0);
+        if raw_top >= 0.015 * axis_len && head_band > hip_along + 4.0 {
+            (head_band, raw_top * 0.70)
+        } else {
+            (axis_len, 0.0)
+        }
+    } else {
+        (axis_len, 0.0)
+    };
+
+    let total_room = safe_room + safe_top_room;
+    let positive_total = desired_total.min(total_room);
     let make_budget = |total: f32| LongLegBudget {
         total,
         thigh: total * thigh_len / denominator,
@@ -967,8 +1049,8 @@ pub fn prepare_long_legs_with_soles(
     if !signed {
         let mut gain = 1.0_f32;
         let total_shift = thigh_shift + calf_shift;
-        if total_shift > safe_room && total_shift > 0.0 {
-            gain = gain.min(safe_room / total_shift);
+        if total_shift > total_room && total_shift > 0.0 {
+            gain = gain.min(total_room / total_shift);
         }
         // Smooth strain cap preserves positive Jacobian margin standalone and paired with body_slim.
         if thigh_shift > MAX_POSITIVE_STRAIN * thigh_len {
@@ -985,9 +1067,20 @@ pub fn prepare_long_legs_with_soles(
         }
     }
 
-    let knee_target = knee_along - thigh_shift;
-    let ankle_target = ankle_along - thigh_shift - calf_shift;
-    if ![thigh_shift, calf_shift, knee_target, ankle_target]
+    let (down_shift, up_shift) = if signed {
+        (thigh_shift + calf_shift, 0.0_f32)
+    } else {
+        let total_shift = (thigh_shift + calf_shift).max(0.0);
+        let down = total_shift.min(safe_room);
+        let up = (total_shift - down).clamp(0.0, safe_top_room);
+        (down, up)
+    };
+    let use_headroom = !signed && up_shift > 1e-4 && head_band_along < axis_len - 1.0;
+
+    let hip_target = hip_along + up_shift;
+    let knee_target = knee_along + up_shift - thigh_shift;
+    let ankle_target = ankle_along + up_shift - thigh_shift - calf_shift;
+    if ![thigh_shift, calf_shift, hip_target, knee_target, ankle_target]
         .iter()
         .all(|v| v.is_finite())
     {
@@ -996,7 +1089,7 @@ pub fn prepare_long_legs_with_soles(
 
     // Anti-collapse guard for negative / mixed-sign shortening (guarantees zero folds).
     let actual_calf_span = knee_along - ankle_along;
-    if (hip_along - knee_target) < MIN_NEGATIVE_SPAN_RATIO * thigh_len
+    if (hip_target - knee_target) < MIN_NEGATIVE_SPAN_RATIO * thigh_len
         || (knee_target - ankle_target) < MIN_NEGATIVE_SPAN_RATIO * actual_calf_span
     {
         prepared.disposition = LegDisposition::NotApplicable(LegNotApplicable::InvalidTopology(
@@ -1005,7 +1098,7 @@ pub fn prepare_long_legs_with_soles(
         return Ok(prepared);
     }
 
-    // Build validated 5-row, 10-vertex oriented triangle-strip mesh.
+    // Build validated oriented triangle-strip mesh (5 rows + optional head_row / sole_row).
     let near_target = if signed {
         if ankle_low_along <= 0.0 || ankle_along <= 0.0 || ankle_target <= 0.0 {
             prepared.disposition =
@@ -1016,12 +1109,12 @@ pub fn prepare_long_legs_with_soles(
         }
         0.0_f32
     } else {
-        -thigh_shift - calf_shift
+        -down_shift
     };
-    let far_edge = if axis_len > hip_along {
+    let far_edge = if axis_len > hip_target {
         axis_len
     } else {
-        hip_along + 1.0_f32
+        hip_target + 1.0_f32
     };
     let rows = [
         HorizontalControlLine {
@@ -1030,7 +1123,7 @@ pub fn prepare_long_legs_with_soles(
         },
         HorizontalControlLine {
             source_y: hip_along,
-            target_y: hip_along,
+            target_y: hip_target,
         },
         HorizontalControlLine {
             source_y: knee_along,
@@ -1048,6 +1141,23 @@ pub fn prepare_long_legs_with_soles(
     if rows.iter().all(|r| r.source_y == r.target_y) {
         return Ok(prepared);
     }
+    let head_row = if use_headroom {
+        let head_target = head_band_along + up_shift;
+        if head_band_along > hip_along + 1.0
+            && head_band_along < far_edge - 1.0
+            && head_target > hip_target + 1.0
+            && head_target < far_edge - 1.0
+        {
+            Some(HorizontalControlLine {
+                source_y: head_band_along,
+                target_y: head_target,
+            })
+        } else {
+            None
+        }
+    } else {
+        None
+    };
     // For negative shortening, insert a rigid sole control row between ankle and bottom edge so
     // footwear translates rigidly upward without vertical stretching; only pure floor below expands.
     let sole_row = if signed && sole_along > 2.0 && sole_along < ankle_along - 2.0 {
@@ -1066,7 +1176,14 @@ pub fn prepare_long_legs_with_soles(
     } else {
         None
     };
-    let mesh = match LongLegStripMesh::new_with_sole(canvas, orientation, rows, sole_row, budget) {
+    let mesh = match LongLegStripMesh::new_with_head_and_sole(
+        canvas,
+        orientation,
+        rows,
+        head_row,
+        sole_row,
+        budget,
+    ) {
         Ok(mesh) => mesh,
         Err(e) => {
             prepared.disposition =
@@ -1254,6 +1371,8 @@ mod tests {
     #[test]
     fn insufficient_bottom_margin_is_unavailable_but_zero_and_shortening_still_work() {
         let mut p = pose();
+        p.keypoints[0] = [400.0, 10.0, 1.0];
+        p.bbox[1] = 0.0;
         p.keypoints[15][1] = 950.0;
         p.keypoints[16][1] = 950.0;
         let original = p.clone();
@@ -1281,6 +1400,59 @@ mod tests {
             LegDisposition::Applicable(LegTopology::SignedFixedBottom)
         );
         assert_eq!(p.keypoints, original.keypoints);
+    }
+
+    #[test]
+    fn positive_long_legs_uses_upward_headroom_fallback_when_sole_touches_bottom_edge() {
+        // Standing full-body pose whose shoes touch the bottom edge (`sole_along = 0`),
+        // with ample top headroom above the head crown (`y = 0..150`).
+        let mut p = pose();
+        p.keypoints[0] = [400.0, 220.0, 1.0];
+        p.keypoints[5] = [350.0, 290.0, 1.0];
+        p.keypoints[6] = [450.0, 290.0, 1.0];
+        p.keypoints[11] = [360.0, 490.0, 1.0];
+        p.keypoints[12] = [440.0, 490.0, 1.0];
+        p.keypoints[13] = [355.0, 700.0, 1.0];
+        p.keypoints[14] = [445.0, 700.0, 1.0];
+        p.keypoints[15] = [350.0, 920.0, 1.0];
+        p.keypoints[16] = [450.0, 920.0, 1.0];
+        p.bbox = [300.0, 160.0, 500.0, 1000.0];
+        p.face_index = Some(0);
+        let faces = [face(190.0, 250.0)];
+
+        let w = prepare_long_legs_with_soles(
+            &[p],
+            &faces,
+            &params(100.0, 0.0, 0.0),
+            None,
+            CANVAS,
+            &[Some([400.0, 1000.0])], // sole touching bottom border => sole_along = 0!
+        )
+        .unwrap();
+        assert_eq!(
+            w.disposition,
+            LegDisposition::Applicable(LegTopology::RecoveredExtension)
+        );
+        // Shoes/ankles stay anchored cleanly at the bottom edge (zero downward clipping).
+        close(w.forward_top_left([400.0, 995.0]).unwrap()[1], 995.0);
+        close(w.forward_top_left([400.0, 920.0]).unwrap()[1], 920.0);
+        // Hip, torso, and face translate rigidly upward into top headroom (zero torso/face stretch!).
+        let hip_dst = w.forward_top_left([400.0, 490.0]).unwrap()[1];
+        let sh_dst = w.forward_top_left([400.0, 290.0]).unwrap()[1];
+        let f_top_dst = w.forward_top_left([150.0, 190.0]).unwrap()[1];
+        let f_bot_dst = w.forward_top_left([150.0, 250.0]).unwrap()[1];
+        assert!(hip_dst < 450.0, "hip must lift upward, got {hip_dst}");
+        close(hip_dst - sh_dst, 200.0);
+        close(f_bot_dst - f_top_dst, 60.0);
+        // Leg span (ankle - hip) elongated cleanly!
+        assert!(920.0 - hip_dst > 470.0, "leg span should elongate >40px");
+        // Continuous exact forward/inverse roundtrip across entire height.
+        for i in 0..=1000 {
+            let y = i as f32;
+            let f = w.forward_top_left([400.0, y]).unwrap();
+            assert!((0.0..=1000.0).contains(&f[1]));
+            close(w.inverse_top_left(f).unwrap()[1], y);
+        }
     }
 
     #[test]

@@ -37,6 +37,8 @@ pub(crate) struct BodyProtectMasks {
     fg_slim: Vec<f32>,
     /// Slightly wider foreground keep mask for outward expansion & torso lengthening.
     fg_expand: Vec<f32>,
+    /// Per-slot soft person masks (populated only when `bank.slots() > 1`) for multi-person isolation.
+    slot_person: Vec<Vec<f32>>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -94,13 +96,17 @@ impl BodyProtectMasks {
             }
         }
 
-        // 2. Semantic bank (`AllFace` fallback + `WholePerson` foreground union).
+        // 2. Semantic bank (`AllFace` fallback + `WholePerson` foreground union + per-slot masks).
         let mut any_fg = false;
+        let mut slot_bins: Vec<Vec<bool>> = Vec::new();
         if let Some(bank) = analysis.bank() {
             let pw = analysis.proxy_width as usize;
             let ph = analysis.proxy_height as usize;
             let slots = bank.slots();
             if pw > 0 && ph > 0 && slots > 0 {
+                if slots > 1 {
+                    slot_bins = vec![vec![false; len]; slots];
+                }
                 for y in 0..h {
                     let py = (((y as f32 + 0.5) * ph as f32 / h as f32) as usize).min(ph - 1);
                     for x in 0..w {
@@ -117,6 +123,9 @@ impl BodyProtectMasks {
                             {
                                 fg_bin[idx] = true;
                                 any_fg = true;
+                                if slots > 1 {
+                                    slot_bins[slot][idx] = true;
+                                }
                             }
                         }
                     }
@@ -208,6 +217,23 @@ impl BodyProtectMasks {
             (vec![1.0; len], vec![1.0; len])
         };
 
+        let slot_person: Vec<Vec<f32>> = if slot_bins.len() > 1 {
+            let dil = (2.0 * unit_s).round().clamp(1.0, 4.0) as usize;
+            let sig = 2.5 * unit_s;
+            slot_bins
+                .iter()
+                .map(|bin| {
+                    if bin.iter().any(|&v| v) {
+                        soften_binary(bin, w, h, dil, sig)
+                    } else {
+                        vec![0.0; len]
+                    }
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+
         Self {
             sw,
             sh,
@@ -222,6 +248,7 @@ impl BodyProtectMasks {
             arm_hand,
             fg_slim,
             fg_expand,
+            slot_person,
         }
     }
 
@@ -268,6 +295,43 @@ impl BodyProtectMasks {
             return 1.0;
         }
         self.sample(&self.fg_expand, px, py)
+    }
+
+    #[inline]
+    pub(crate) fn has_multi_slots(&self) -> bool {
+        self.slot_person.len() > 1
+    }
+
+    /// Soft `[0, 1]` weight indicating a pixel belongs to another person's slot (not `owner_slot`).
+    #[inline]
+    pub(crate) fn other_slot_person_at(&self, owner_slot: usize, px: f32, py: f32) -> f32 {
+        if self.slot_person.len() <= 1 || owner_slot >= self.slot_person.len() {
+            return 0.0;
+        }
+        let own = self.sample(&self.slot_person[owner_slot], px, py);
+        if own >= 0.999 {
+            return 0.0;
+        }
+        let mut other = 0.0_f32;
+        for (s, buf) in self.slot_person.iter().enumerate() {
+            if s != owner_slot {
+                other = other.max(self.sample(buf, px, py));
+            }
+        }
+        (other * (1.0 - own)).clamp(0.0, 1.0)
+    }
+
+    pub(crate) fn max_grad_other_slot_in(&self, owner_slot: usize, bounds: [f32; 4]) -> f32 {
+        if self.slot_person.len() <= 1 || owner_slot >= self.slot_person.len() {
+            return 0.0;
+        }
+        let mut g = self.max_grad_in_bounds(&self.slot_person[owner_slot], bounds);
+        for (s, buf) in self.slot_person.iter().enumerate() {
+            if s != owner_slot {
+                g = g.max(self.max_grad_in_bounds(buf, bounds));
+            }
+        }
+        g
     }
 
     pub(crate) fn has_hand_in_bounds(&self, bounds: [f32; 4]) -> bool {

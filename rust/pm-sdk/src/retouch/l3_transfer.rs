@@ -130,6 +130,13 @@ pub(super) fn transfer_l3_after_l2_slices(
                         .max((b2 as i32 - b1 as i32).abs()) as f32
                         * (1.0 / 255.0);
                     if l2_diff > 0.025 {
+                        let center_l3_mag = (l3r - l1r)
+                            .abs()
+                            .max((l3g - l1g).abs())
+                            .max((l3b - l1b).abs());
+                        let is_double_lift = mr.max(mg).max(mb) > 2.8 && l2_diff > 0.15;
+                        let mr_sum = (mr + mg + mb).max(EPS);
+                        let (mr_nr, mr_ng, mr_nb) = (mr / mr_sum, mg / mr_sum, mb / mr_sum);
                         let mut w_sum = 0.0f32;
                         let mut sum_mr = 0.0f32;
                         let mut sum_mg = 0.0f32;
@@ -143,6 +150,19 @@ pub(super) fn transfer_l3_after_l2_slices(
                             let nb_l3 = ny * out_stride + nx * 4;
                             let (nr1, ng1, nb1) =
                                 (base_rgba[nb_b], base_rgba[nb_b + 1], base_rgba[nb_b + 2]);
+                            let nl1r = srgb_to_lin[nr1 as usize];
+                            let nl1g = srgb_to_lin[ng1 as usize];
+                            let nl1b = srgb_to_lin[nb1 as usize];
+                            let nl3r = srgb_to_lin[l3_src[nb_l3] as usize];
+                            let nl3g = srgb_to_lin[l3_src[nb_l3 + 1] as usize];
+                            let nl3b = srgb_to_lin[l3_src[nb_l3 + 2] as usize];
+                            let nb_l3_mag = (nl3r - nl1r)
+                                .abs()
+                                .max((nl3g - nl1g).abs())
+                                .max((nl3b - nl1b).abs());
+                            if center_l3_mag > 0.015 && nb_l3_mag < 0.004 {
+                                continue;
+                            }
                             let (nr2, ng2, nb2) =
                                 (l2_rgba[nb_b], l2_rgba[nb_b + 1], l2_rgba[nb_b + 2]);
                             let nb_change = ((nr2 as i32 - nr1 as i32).abs())
@@ -155,17 +175,23 @@ pub(super) fn transfer_l3_after_l2_slices(
                                 + (nb2 as i32 - b2 as i32).abs())
                                 as f32
                                 * (1.0 / (3.0 * 255.0));
-                            let w = (-nb_change * 32.0 - nb_col_dist * 12.0).exp();
+                            let nb_mr = ((nl3r + EPS) / (nl1r + EPS)).min(16.0);
+                            let nb_mg = ((nl3g + EPS) / (nl1g + EPS)).min(16.0);
+                            let nb_mb = ((nl3b + EPS) / (nl1b + EPS)).min(16.0);
+                            let mr_diff = if is_double_lift {
+                                let ns = (nb_mr + nb_mg + nb_mb).max(EPS);
+                                (nb_mr / ns - mr_nr).abs()
+                                    + (nb_mg / ns - mr_ng).abs()
+                                    + (nb_mb / ns - mr_nb).abs()
+                            } else {
+                                (nb_mr - mr).abs() + (nb_mg - mg).abs() + (nb_mb - mb).abs()
+                            };
+                            let w = (-nb_change * 32.0 - nb_col_dist * 12.0).exp()
+                                * (-mr_diff * 2.5).exp();
                             if w > 1e-3 {
-                                let nl1r = srgb_to_lin[nr1 as usize];
-                                let nl1g = srgb_to_lin[ng1 as usize];
-                                let nl1b = srgb_to_lin[nb1 as usize];
-                                let nl3r = srgb_to_lin[l3_src[nb_l3] as usize];
-                                let nl3g = srgb_to_lin[l3_src[nb_l3 + 1] as usize];
-                                let nl3b = srgb_to_lin[l3_src[nb_l3 + 2] as usize];
-                                sum_mr += w * ((nl3r + EPS) / (nl1r + EPS)).min(16.0);
-                                sum_mg += w * ((nl3g + EPS) / (nl1g + EPS)).min(16.0);
-                                sum_mb += w * ((nl3b + EPS) / (nl1b + EPS)).min(16.0);
+                                sum_mr += w * nb_mr;
+                                sum_mg += w * nb_mg;
+                                sum_mb += w * nb_mb;
                                 w_sum += w;
                             }
                         }
@@ -344,5 +370,99 @@ pub(super) fn apply_neutral_gray_keep_texture_with_source(
                 rgb[p + c] = (rgb[p + c] + (low[p + c] - rgb[p + c]) * w).clamp(0.0, 1.0);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn transfer_l3_preserves_teeth_white_on_narrow_tooth_strip_and_matches_drag_release() {
+        let (w, h) = (48u32, 48u32);
+        let n = (w * h) as usize;
+        let mut base = vec![0u8; n * 4];
+        let mut l2 = vec![0u8; n * 4];
+        let mut l3 = vec![0u8; n * 4];
+
+        for y in 0..h as usize {
+            for x in 0..w as usize {
+                let i = (y * w as usize + x) * 4;
+                let is_tooth = (20..28).contains(&y) && (14..34).contains(&x);
+                let is_lip = !is_tooth && (12..36).contains(&y) && (10..38).contains(&x);
+                let (r, g, b) = if is_tooth {
+                    (184u8, 174, 142)
+                } else if is_lip {
+                    (178, 112, 108)
+                } else {
+                    (188, 158, 138)
+                };
+                base[i..i + 4].copy_from_slice(&[r, g, b, 255]);
+                if is_tooth {
+                    // TeethBlemish modifies tooth pixels by > 0.025 (triggers clean_neighborhood ring)
+                    l2[i..i + 4].copy_from_slice(&[198, 192, 162, 255]);
+                    // S6 teeth_white whitens only the tooth strip
+                    l3[i..i + 4].copy_from_slice(&[222, 220, 214, 255]);
+                } else {
+                    l2[i..i + 4].copy_from_slice(&[r, g, b, 255]);
+                    if is_lip && y < 20 {
+                        // Lipstick tint on upper lip must not bleed into teeth
+                        l3[i..i + 4].copy_from_slice(&[206, 82, 82, 255]);
+                    } else {
+                        // Unmodified oral/lower-lip pixels outside PM_SEM_TEETH
+                        l3[i..i + 4].copy_from_slice(&[r, g, b, 255]);
+                    }
+                }
+            }
+        }
+
+        let clean = transfer_l3_after_l2_slices(
+            &base,
+            w,
+            h,
+            &l2,
+            [0, 0],
+            Frame { width: w, height: h, rgba: l3.clone(), gpu_ms: 0.0, mip: 0 },
+            false,
+        )
+        .unwrap();
+        let drag_same_policy = transfer_l3_after_l2_slices(
+            &base,
+            w,
+            h,
+            &l2,
+            [0, 0],
+            Frame { width: w, height: h, rgba: l3.clone(), gpu_ms: 0.0, mip: 0 },
+            false,
+        )
+        .unwrap();
+        assert_eq!(clean.rgba, drag_same_policy.rgba, "drag and release must be bit-identical");
+
+        let no_nb = transfer_l3_after_l2_slices(
+            &base,
+            w,
+            h,
+            &l2,
+            [0, 0],
+            Frame { width: w, height: h, rgba: l3, gpu_ms: 0.0, mip: 0 },
+            true,
+        )
+        .unwrap();
+
+        let center = (24 * w as usize + 24) * 4;
+        assert!(
+            clean.rgba[center + 2].abs_diff(no_nb.rgba[center + 2]) <= 3
+                && clean.rgba[center + 2] >= 225,
+            "clean_neighborhood erased teeth_white: clean={:?} no_nb={:?} l2={:?}",
+            &clean.rgba[center..center + 3],
+            &no_nb.rgba[center..center + 3],
+            &l2[center..center + 3]
+        );
+        assert!(
+            clean.rgba[center].abs_diff(no_nb.rgba[center]) <= 3,
+            "lip tint bled into tooth red channel: clean={:?} no_nb={:?}",
+            &clean.rgba[center..center + 3],
+            &no_nb.rgba[center..center + 3]
+        );
     }
 }

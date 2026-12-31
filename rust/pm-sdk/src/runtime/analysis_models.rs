@@ -796,12 +796,14 @@ impl AnalysisModelProvider for SharedAnalysisModels {
                                     }));
                                     return Err(error.context("analysis CUDA device lost during recovery retry"));
                                 }
-                                if matches!(ep, "coreml" | "directml")
-                                    && next_target.is_some()
-                                    && !pm_ai::session::is_cuda_oom_message(&format!("{error:#}"))
-                                {
-                                    // Platform EP (CoreML/DirectML) deterministically rejected this
-                                    // ONNX graph/op; clean CPU execution is deterministic, not transient.
+                                if is_deterministic_ep_load_fallback(
+                                    ep,
+                                    next_target.is_some(),
+                                    &format!("{error:#}"),
+                                ) {
+                                    // Platform/GPU EP (CoreML/DirectML/CUDA) deterministically rejected this
+                                    // ONNX graph/op (non-OOM, non-device-loss); clean CPU FP32 execution is
+                                    // deterministic, not transient, so RAM/disk analysis caches stay reusable.
                                     deterministic_ep_fallback = true;
                                 }
                                 if let Some(next) = &next_target {
@@ -1023,9 +1025,59 @@ impl AnalysisModelProvider for SharedAnalysisModels {
     }
 }
 
+fn is_deterministic_ep_load_fallback(
+    ep: &str,
+    has_next_target: bool,
+    error_message: &str,
+) -> bool {
+    matches!(ep, "coreml" | "directml" | "cuda")
+        && has_next_target
+        && !pm_ai::session::is_cuda_oom_message(error_message)
+        && !pm_ai::session::is_cuda_device_loss_message(error_message)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn deterministic_cuda_load_fallback_does_not_mark_transient_unless_oom_or_device_loss() {
+        assert!(is_deterministic_ep_load_fallback(
+            "cuda",
+            true,
+            "Failed to load model with CUDAExecutionProvider: unsupported op/node"
+        ));
+        assert!(is_deterministic_ep_load_fallback(
+            "coreml",
+            true,
+            "CoreML graph rejected"
+        ));
+        assert!(is_deterministic_ep_load_fallback(
+            "directml",
+            true,
+            "DirectML unsupported operator"
+        ));
+        // OOM and device loss are transient and must NOT be treated as deterministic fallback.
+        assert!(!is_deterministic_ep_load_fallback(
+            "cuda",
+            true,
+            "CUDA out of memory allocating 512MB"
+        ));
+        assert!(!is_deterministic_ep_load_fallback(
+            "cuda",
+            true,
+            "CUDNN_STATUS_ALLOC_FAILED"
+        ));
+        assert!(!is_deterministic_ep_load_fallback(
+            "cuda",
+            true,
+            "cudaErrorDeviceUnavailable"
+        ));
+        // Without a fallback target or on CPU, not a deterministic EP fallback.
+        assert!(!is_deterministic_ep_load_fallback("cuda", false, "unsupported op"));
+        assert!(!is_deterministic_ep_load_fallback("cpu", true, "load error"));
+    }
+
     #[test]
     fn analysis_clients_share_manager_and_keys_separate_models_devices_providers_and_options() {
         assert!(Arc::ptr_eq(&global_manager(), &global_manager()));

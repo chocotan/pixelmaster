@@ -1,6 +1,6 @@
 //! Paired dynamic FP32 garment guide and repair graphs.
 mod cascade;
-pub use cascade::{render, render_on};
+pub use cascade::{infer_on, render, render_on, ClothesWrinkleModelOutput};
 
 use crate::{
     inference_cancellation::InferenceRun,

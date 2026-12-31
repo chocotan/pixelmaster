@@ -162,9 +162,37 @@ impl Context {
             } else if roi.semantic == LocalToneSemantic::FaceSkin as usize
                 || roi.semantic == LocalToneSemantic::AllSkin as usize
             {
+                let raw_prot = point.protection(roi.slot);
+                if roi.mode == MaskMode::BlemishVisibleEyeSafe && raw_prot >= 0.30 {
+                    return 0.0;
+                }
                 let scale = if roi.mode == MaskMode::StrictMole { 2.0 } else { 1.35 };
-                let mut prot = (point.protection(roi.slot) * scale).clamp(0.0, 1.0);
+                let mut prot = (raw_prot * scale).clamp(0.0, 1.0);
                 if roi.mode == MaskMode::BlemishVisibleEyeSafe {
+                    if let Some(face) = usize::try_from(self.slot_faces[roi.slot])
+                        .ok()
+                        .and_then(|id| self.analysis.context.faces.get(id))
+                    {
+                        let lm: Option<&[[f32; 2]]> = face
+                            .landmarks_194
+                            .as_deref()
+                            .filter(|p| p.len() >= pm_ai::anatomy::lm194::BASE_142)
+                            .or_else(|| {
+                                (face.landmarks.len() == pm_ai::anatomy::lm106::COUNT)
+                                    .then_some(face.landmarks.as_slice())
+                            });
+                        if let Some(lm) = lm {
+                            let xy = self.output_to_warped_source(x, y);
+                            let lash = crate::retouch::guards::eyelash_rim_protection_at_source_point(
+                                lm,
+                                [xy[0] as f32, xy[1] as f32],
+                            );
+                            if lash >= 0.35 {
+                                return 0.0;
+                            }
+                            prot = prot.max(lash);
+                        }
+                    }
                     let w = self.analysis.proxy_width as usize;
                     let [first, _, _, last] = point.indices;
                     let candidates = self.face_occluders([first % w, first / w, last % w + 1, last / w + 1]);

@@ -280,6 +280,16 @@ pub(super) fn is_editing_text(ctx: &egui::Context) -> bool {
         .is_some_and(|id| egui::TextEdit::load_state(ctx, id).is_some())
 }
 
+pub(super) struct PendingLiveStroke {
+    pub(super) slot: usize,
+    pub(super) stroke: crate::stroke_preview::LiveStroke,
+    pub(super) canvas_rect: egui::Rect,
+    pub(super) min_edit: u64,
+    pub(super) needs_overlay: bool,
+    pub(super) prev_overlay_rev: u64,
+    pub(super) min_overlay_rev: Option<u64>,
+}
+
 pub struct Masks {
     photo: PathBuf,
     panel_document: Option<(u64, CustomMaskDocument)>,
@@ -314,6 +324,7 @@ pub struct Masks {
     hsl_axis: usize,
     open: [bool; 7],
     drag: Option<canvas::Drag>,
+    pending_live: Option<PendingLiveStroke>,
     projection: Option<Projection>,
     projection_stale: bool,
     pick: Option<crate::render::Sample>,
@@ -365,6 +376,7 @@ impl Default for Masks {
             hsl_axis: 0,
             open: [true, true, false, false, false, false, false],
             drag: None,
+            pending_live: None,
             projection: None,
             projection_stale: false,
             pick: None,
@@ -742,6 +754,9 @@ impl Masks {
     pub fn toggle_overlay(&mut self) {
         self.overlay = !self.effective_overlay();
         self.overlay_auto = false;
+        if !self.effective_overlay() {
+            self.pending_live = None;
+        }
     }
 
     /// Reset all active local mask adjustments, or remove all custom/AI local masks when called
@@ -910,6 +925,7 @@ impl Masks {
         self.preview = None;
         self.overlay = false;
         self.hovering_handle = false;
+        self.pending_live = None;
     }
 
     pub fn portrait_counts(&mut self) -> Option<Result<(u32, u32, Vec<i32>), &str>> {
@@ -962,6 +978,9 @@ impl Masks {
     }
 
     pub fn set_analysis(&mut self, result: Result<pm_sdk::AnalysisSummary, String>) {
+        if let Analysis::Running(token) = &self.analysis {
+            token.cancel();
+        }
         self.analysis = match result {
             Ok(summary) if summary.has_masks => Analysis::Ready(summary, Default::default()),
             Ok(_) => Analysis::Failed(tr("未生成可用的语义蒙版").into()),
@@ -973,6 +992,10 @@ impl Masks {
                 self.subject_sel = SubjectSelection::Semantic(0);
             }
         }
+    }
+
+    pub fn can_accept_frame_summary(&self) -> bool {
+        matches!(self.analysis, Analysis::Idle | Analysis::Queued(false))
     }
 
     pub fn overlay_slot(&self) -> Option<OverlayTarget> {
@@ -1233,8 +1256,63 @@ impl Masks {
         changed
     }
 
+    pub(crate) fn clear_pending_live(&mut self) {
+        self.pending_live = None;
+    }
+
+    /// Reconcile a released brush stroke's temporary preview against the latest async
+    /// overlay / rendered frame so the stroke never blinks out between pointer-up and arrival.
+    pub(crate) fn reconcile_pending_live(
+        &mut self,
+        source: u64,
+        displayed: Option<crate::render::Target>,
+        overlay_shown: Option<OverlayTarget>,
+        overlay_cache: &std::collections::HashMap<OverlayTarget, Option<egui::TextureHandle>>,
+        overlay_requested: Option<crate::render::OverlayKey>,
+        overlay_rev: u64,
+    ) {
+        let drawable = self.drawable();
+        let effective_overlay = self.effective_overlay();
+        let selected = self.selected;
+        let Some(pending) = &mut self.pending_live else {
+            return;
+        };
+        if selected != Some(pending.slot) || !drawable {
+            self.pending_live = None;
+            return;
+        }
+        if pending.needs_overlay {
+            if !effective_overlay {
+                self.pending_live = None;
+                return;
+            }
+            if overlay_rev > pending.prev_overlay_rev && pending.min_overlay_rev.is_none() {
+                pending.min_overlay_rev = Some(overlay_rev);
+            }
+            let target_slot = OverlayTarget::Custom(pending.slot as u32);
+            let ready = pending
+                .min_overlay_rev
+                .is_some_and(|min_rev| overlay_rev >= min_rev)
+                && overlay_rev > pending.prev_overlay_rev
+                && overlay_shown == Some(target_slot)
+                && overlay_cache.contains_key(&target_slot)
+                && overlay_requested.is_none();
+            if ready {
+                self.pending_live = None;
+            }
+        } else {
+            let ready = displayed.is_some_and(|t| {
+                t.source == source && t.edit >= pending.min_edit && !t.original
+            });
+            if ready {
+                self.pending_live = None;
+            }
+        }
+    }
+
     pub(crate) fn cancel(&mut self) {
         self.drag = None;
+        self.pending_live = None;
         self.pick = None;
         self.smart_select.box_drag = None;
         self.hovering_handle = false;
@@ -1342,5 +1420,164 @@ impl Masks {
             feather: self.feather,
             density: self.density,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::render::{OverlayKey, Target};
+    use std::collections::HashMap;
+
+    fn test_live_stroke() -> crate::stroke_preview::LiveStroke {
+        let ctx = egui::Context::default();
+        let rect = egui::Rect::from_min_size(egui::pos2(0., 0.), egui::vec2(128., 128.));
+        crate::stroke_preview::LiveStroke::tinted(
+            &ctx,
+            rect,
+            egui::pos2(64., 64.),
+            12.,
+            0.5,
+            [crate::style::ACCENT.r(), crate::style::ACCENT.g(), crate::style::ACCENT.b()],
+            148.,
+        )
+    }
+
+    fn masks_with_pending(needs_overlay: bool, prev_overlay_rev: u64, min_edit: u64) -> Masks {
+        let rect = egui::Rect::from_min_size(egui::pos2(0., 0.), egui::vec2(128., 128.));
+        let mut masks = Masks::default();
+        masks.scope = Scope::Custom;
+        masks.selected = Some(0);
+        masks.overlay = needs_overlay;
+        masks.overlay_auto = false;
+        masks.pending_live = Some(PendingLiveStroke {
+            slot: 0,
+            stroke: test_live_stroke(),
+            canvas_rect: rect,
+            min_edit,
+            needs_overlay,
+            prev_overlay_rev,
+            min_overlay_rev: None,
+        });
+        masks
+    }
+
+    #[test]
+    fn pending_live_retained_until_new_overlay_rev_lands() {
+        let mut masks = masks_with_pending(true, 4, 2);
+        let slot = OverlayTarget::Custom(0);
+        let mut cache = HashMap::new();
+        cache.insert(slot, None);
+
+        // Before sync_overlay_revision bumps overlay_rev past 4, old cached overlay must NOT clear it.
+        masks.reconcile_pending_live(1, None, Some(slot), &cache, None, 4);
+        assert!(masks.pending_live.is_some());
+        assert_eq!(masks.pending_live.as_ref().unwrap().min_overlay_rev, None);
+
+        // sync_overlay_revision bumped overlay_rev to 5, evicted slot from cache, and submitted Overlay.
+        cache.remove(&slot);
+        let in_flight = Some(OverlayKey {
+            source: 1,
+            revision: 5,
+            slot,
+        });
+        masks.reconcile_pending_live(1, None, Some(slot), &cache, in_flight, 5);
+        assert!(masks.pending_live.is_some());
+        assert_eq!(masks.pending_live.as_ref().unwrap().min_overlay_rev, Some(5));
+
+        // Still in flight even if cache had an entry -> must retain.
+        cache.insert(slot, None);
+        masks.reconcile_pending_live(1, None, Some(slot), &cache, in_flight, 5);
+        assert!(masks.pending_live.is_some());
+
+        // Overlay returns: overlay_requested is None, slot is shown and cached, rev >= min_overlay_rev.
+        masks.reconcile_pending_live(1, None, Some(slot), &cache, None, 5);
+        assert!(masks.pending_live.is_none());
+    }
+
+    #[test]
+    fn pending_live_without_overlay_waits_for_matching_non_original_edit() {
+        let mut masks = masks_with_pending(false, 2, 7);
+        let cache = HashMap::new();
+        let make_target = |source, edit, original| Target {
+            source,
+            edit,
+            region: None,
+            edge: 1024,
+            original,
+            liquify_compare: false,
+            split: false,
+            interactive: false,
+        };
+
+        // Older edit does not clear.
+        masks.reconcile_pending_live(1, Some(make_target(1, 6, false)), None, &cache, None, 2);
+        assert!(masks.pending_live.is_some());
+
+        // Original comparison frame at edit >= min_edit does not clear.
+        masks.reconcile_pending_live(1, Some(make_target(1, 7, true)), None, &cache, None, 2);
+        assert!(masks.pending_live.is_some());
+
+        // Different photo source does not clear.
+        masks.reconcile_pending_live(1, Some(make_target(2, 7, false)), None, &cache, None, 2);
+        assert!(masks.pending_live.is_some());
+
+        // Rendered frame for source 1 with edit >= 7 and !original clears immediately.
+        masks.reconcile_pending_live(1, Some(make_target(1, 7, false)), None, &cache, None, 2);
+        assert!(masks.pending_live.is_none());
+    }
+
+    #[test]
+    fn pending_live_clears_on_cancel_slot_switch_undo_and_overlay_off() {
+        let mut m1 = masks_with_pending(true, 1, 2);
+        m1.cancel();
+        assert!(m1.pending_live.is_none());
+
+        let mut m2 = masks_with_pending(true, 1, 2);
+        m2.select(Some(1));
+        assert!(m2.pending_live.is_none());
+
+        let mut m3 = masks_with_pending(true, 1, 2);
+        m3.clear_pending_live();
+        assert!(m3.pending_live.is_none());
+
+        let mut m4 = masks_with_pending(true, 1, 2);
+        m4.toggle_overlay();
+        assert!(!m4.effective_overlay());
+        assert!(m4.pending_live.is_none());
+    }
+
+    #[test]
+    fn frame_analysis_clears_queued_or_running_analysis_request() {
+        let mut masks = Masks::default();
+        let summary = pm_sdk::AnalysisSummary {
+            source_width: 1000,
+            source_height: 1500,
+            proxy_width: 500,
+            proxy_height: 750,
+            faces_count: 1,
+            poses_count: 1,
+            has_masks: true,
+            from_cache: false,
+            has_retouch_patches: false,
+            warnings: Vec::new(),
+            slot_faces: vec![0, -1, -1, -1],
+            face_roles: Vec::new(),
+        };
+        // Queued request (e.g. from beauty panel while PreliminaryRender ran) is cleared by set_analysis.
+        assert!(masks.portrait_counts().is_none());
+        assert!(masks.can_accept_frame_summary());
+        masks.set_analysis(Ok(summary.clone()));
+        assert!(masks.take_analysis_request().is_none());
+        assert!(!masks.can_accept_frame_summary());
+
+        // An already-running request token is cancelled if a frame delivers analysis first.
+        let mut masks2 = Masks::default();
+        masks2.portrait_counts();
+        let (_, token) = masks2.take_analysis_request().expect("queued request");
+        assert!(!token.is_cancelled());
+        masks2.set_analysis(Ok(summary));
+        assert!(token.is_cancelled());
+        assert!(masks2.take_analysis_request().is_none());
     }
 }

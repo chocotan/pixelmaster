@@ -172,7 +172,7 @@ impl MakeupPass {
         bank: Option<&pm_render_contract::eye_material::EyelightBank>,
     ) -> Result<MakeupNode<'a>> {
         let mut inputs = inputs;
-        if params.eye_bright <= 0. {
+        if params.eye_bright <= 0. && params.silkworm <= 0.1 {
             inputs.eye_highlight = None;
         }
         context.check()?;
@@ -220,8 +220,18 @@ impl MakeupPass {
 }
 impl MakeupNode<'_> {
     pub(crate) fn buffer_bytes(&self) -> u64 {
-        std::mem::size_of_val(&self.packed) as u64
-            + self.inputs.eye_highlight.map_or(16, |bank| bank.masks().len().max(16) as u64)
+        let include_masks = self.packed.eyes[0] > 0.;
+        let include_silkworm = self.packed.face[1] > 0.001;
+        let eye_bytes = self.inputs.eye_highlight.map_or(16, |bank| {
+            let m = if include_masks { bank.masks().len() } else { 0 };
+            let s = if include_silkworm {
+                bank.silkworm_curves().len() * pm_render_contract::eye_highlight::SILKWORM_CURVE_BYTES
+            } else {
+                0
+            };
+            (m + s).max(16) as u64
+        });
+        std::mem::size_of_val(&self.packed) as u64 + eye_bytes
     }
 
     /// Caller supplies a budgeted RGBA32F texture; does not submit or mutate the registry.

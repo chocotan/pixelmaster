@@ -91,8 +91,11 @@ impl CorePipeline {
         // Only the worker may gather a large source window. A hit above needs no source reads.
         if direct
             && windowed
-            && u64::from(source_key.roi.width) * u64::from(source_key.roi.height)
-                > pm_render_contract::MAX_PREVIEW_PIXELS
+            && crate::core_resources::exceeds_direct_source_limit(
+                source_key.roi.width,
+                source_key.roi.height,
+                ctx.device.limits().max_texture_dimension_2d,
+            )
         {
             return Err(crate::DisplayRoiNotResident("display ROI geometry is not resident").into());
         }

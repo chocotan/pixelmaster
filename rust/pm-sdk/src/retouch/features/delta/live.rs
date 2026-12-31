@@ -80,7 +80,9 @@ pub(in crate::retouch) fn sparse_deltas(
         let rw = (r - l) as usize;
         let rh = (b - t) as usize;
         let mut delta_roi = vec![0.0f32; rw * rh * 3];
-        let mut body_mask_roi = if stage_id == StageId::BodyNeutralGray {
+        let mut body_mask_roi = if stage_id == StageId::BodyNeutralGray
+            || (stage_id == StageId::FaceBlemish && multihead_masks_512.is_some())
+        {
             Some(vec![0.0f32; rw * rh])
         } else {
             None
@@ -128,6 +130,9 @@ pub(in crate::retouch) fn sparse_deltas(
             multihead_masks_512,
             high_freq_512,
         ) {
+            let mut bm_fallback = Vec::new();
+            let bm_slice = body_mask_roi.as_deref_mut().unwrap_or(&mut bm_fallback);
+            let has_bm = bm_slice.len() == rw * rh;
             delta_roi
                 .par_chunks_exact_mut(rw * 3)
                 .zip(mm_roi.par_chunks_exact_mut(rw * 3))
@@ -170,6 +175,37 @@ pub(in crate::retouch) fn sparse_deltas(
                         }
                     }
                 });
+            if has_bm {
+                bm_slice
+                    .par_chunks_exact_mut(rw)
+                    .enumerate()
+                    .for_each(|(ly, bm_row)| {
+                        let fy = ((ly as f64 + 0.5) * edge_f / rh_f - 0.5).clamp(0.0, max_e as f64);
+                        let iy0 = fy.floor() as usize;
+                        let iy1 = (iy0 + 1).min(max_e);
+                        let ty = (fy - iy0 as f64) as f32;
+                        let ity = 1.0 - ty;
+                        let row0 = iy0 * edge;
+                        let row1 = iy1 * edge;
+                        let gate_row = ly * rw;
+                        for lx in 0..rw {
+                            if gate_roi[gate_row + lx] == 0 {
+                                continue;
+                            }
+                            let ix0 = x0s[lx];
+                            let ix1 = x1s[lx];
+                            let tx = xts[lx];
+                            let itx = 1.0 - tx;
+                            let m00 = mask_px[row0 + ix0];
+                            let m10 = mask_px[row0 + ix1];
+                            let m01 = mask_px[row1 + ix0];
+                            let m11 = mask_px[row1 + ix1];
+                            bm_row[lx] = ((m00 * itx + m10 * tx) * ity
+                                + (m01 * itx + m11 * tx) * ty)
+                                .clamp(0.0, 1.0);
+                        }
+                    });
+            }
         } else if let Some(bm) = &mut body_mask_roi {
             delta_roi
                 .par_chunks_exact_mut(rw * 3)

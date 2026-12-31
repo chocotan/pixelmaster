@@ -325,6 +325,17 @@ impl Session {
                     }
                     continue;
                 }
+                if retouch::STAGE_SPECS[i].id == retouch::registry::StageId::LipWrinkles
+                    && pm_ai::cw_v6::is_installed(dir)
+                {
+                    if let Some(model) = pm_ai::cw_v6::model_path(dir) {
+                        files.push(FilePin::capture(&model)?);
+                    }
+                    if let Some(tpl) = pm_ai::cw_v6::template_path(dir) {
+                        files.push(FilePin::capture(&tpl)?);
+                    }
+                    continue;
+                }
                 let paths = pm_ai::model_paths::resolve_retouch_paths(dir, retouch::STAGE_SPECS[i].preset.key());
                 files.push(FilePin::capture(&paths.model)?);
                 if let Some(ext) = crate::cache_hub::external_weights_candidate(&paths.model) {

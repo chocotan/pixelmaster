@@ -588,3 +588,103 @@ fn face_fluency_with_cheek_occlusion_stays_smooth_protects_fingers_and_keeps_pos
         assert!(min_det > 0.15, "strength={strength} Jacobian must remain positive, min det={min_det}");
     }
 }
+
+#[test]
+fn fluency_512_allow_keeps_cheek_and_adjacent_hairline_but_attenuates_outer_hair() {
+    let mut a = make_synthetic_analysis(1.0, false);
+    let pw = 250usize;
+    let ph = 300usize;
+    a.proxy_width = pw as u32;
+    a.proxy_height = ph as u32;
+    let mut bank = vec![0u8; pw * ph * BANK_STRIDE];
+    for py in 0..ph {
+        for px in 0..pw {
+            let sx = (px as f32 + 0.5) * (a.source_width as f32 / pw as f32);
+            let sy = (py as f32 + 0.5) * (a.source_height as f32 / ph as f32);
+            let base = (py * pw + px) * BANK_STRIDE;
+            let nx = (sx - 500.0) / 140.0;
+            let ny = (sy - 580.0) / 170.0;
+            let in_face = nx * nx + ny * ny <= 1.0;
+            // Thick voluminous hair curtain flanking both cheeks (extending 160 source px outward).
+            let in_hair = !in_face
+                && sy >= 360.0
+                && sy <= 820.0
+                && ((200.0..=380.0).contains(&sx) || (620.0..=800.0).contains(&sx));
+            if in_face {
+                bank[base + SEM_FACE_SKIN] = 255;
+                bank[base + SEM_WHOLE_PERSON] = 255;
+            } else if in_hair {
+                bank[base + SEM_HAIR] = 255;
+                bank[base + SEM_WHOLE_PERSON] = 255;
+            } else {
+                bank[base + SEM_BACKGROUND] = 255;
+            }
+        }
+    }
+    a.local_tone_bank = Some(bank);
+
+    // Check guard mask directly at full field resolution (640x768).
+    let (fw, fh) = super::face_field_dims(a.source_width, a.source_height, super::MAX_FIELD_EDGE);
+    let guard = super::SemanticWarpGuard::from_analysis_cached(&a, fw as usize, fh as usize, None)
+        .expect("semantic guard built");
+    let fx_of = |sx: f32| (sx + 0.5) * (fw as f32 / a.source_width as f32) - 0.5;
+    let fy_of = |sy: f32| (sy + 0.5) * (fh as f32 / a.source_height as f32) - 0.5;
+
+    // 1. Cheek skin interior near contour (sx = 380, sy = 580; cheek edge at sx = 360): full allow.
+    let cheek_allow = guard.fluency_512_at(fx_of(380.0), fy_of(580.0));
+    assert!(
+        cheek_allow > 0.90,
+        "cheek skin should stay fully movable, got {cheek_allow:.3}"
+    );
+    // 2. Immediately adjacent hairline (sx = 356, ~2.5 field px outside cheek skin): stays movable
+    //    so hairline moves smoothly with jaw without tearing.
+    let adj_hair_allow = guard.fluency_512_at(fx_of(356.0), fy_of(580.0));
+    assert!(
+        adj_hair_allow > 0.70,
+        "hair immediately adjacent to cheek must stay movable, got {adj_hair_allow:.3}"
+    );
+    // 3. Far outer hair (sx = 250, ~70 field px outside cheek skin): attenuated to ~0.
+    let far_hair_allow = guard.fluency_512_at(fx_of(250.0), fy_of(580.0));
+    assert!(
+        far_hair_allow < 0.02,
+        "far outer hair must be attenuated to ~0, got {far_hair_allow:.4}"
+    );
+
+    // Also verify end-to-end 512² FaceFlowField warp suppresses far outer hair while keeping cheek.
+    let tpl512 = [
+        [95.7 * 2.0, 119.0 * 2.0],
+        [160.3 * 2.0, 119.0 * 2.0],
+        [128.0 * 2.0, 157.9 * 2.0],
+        [98.7 * 2.0, 185.7 * 2.0],
+        [157.3 * 2.0, 185.7 * 2.0],
+    ];
+    let (m, rot) = fit_similarity_2d(&a.context.faces[0].kps, &tpl512).unwrap();
+    let mut primary_512 = vec![0.0f32; 512 * 512 * 2];
+    for y in 180..440 {
+        for x in 20..220 {
+            primary_512[(y * 512 + x) * 2] = -6.0;
+        }
+    }
+    a.face_smooth_flows = vec![Some(FaceFlowField {
+        width: 512,
+        height: 512,
+        flow_from_source: m,
+        source_from_flow_rot: rot,
+        primary_xy: primary_512,
+        subtle_xy: Vec::new(),
+    })];
+
+    let mut p = LiquifyParams::default();
+    p.face_fluency = 100.0;
+    let wf = build_dense_warp_field(&a, &p, None).unwrap();
+    let cheek_disp = wf.sample_at_source(380.0, 580.0).0.abs();
+    let far_hair_disp = wf.sample_at_source(250.0, 580.0).0.abs();
+    assert!(
+        cheek_disp > 2.0,
+        "512² fluency cheek displacement should stay strong, got {cheek_disp:.3}"
+    );
+    assert!(
+        far_hair_disp < 0.10,
+        "512² fluency must not pull far outer hair, got {far_hair_disp:.3}"
+    );
+}

@@ -1,8 +1,6 @@
 use super::*;
 
-pub(super) const FIRST_ACTIVATION_STAGES: [StageId; 3] = [
-    StageId::HairFlyaway,
-    StageId::HairStrand,
+pub(super) const FIRST_ACTIVATION_STAGES: [StageId; 1] = [
     StageId::FaceBlemish,
 ];
 

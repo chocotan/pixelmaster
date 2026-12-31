@@ -183,6 +183,26 @@ impl Session {
                     );
                     continue;
                 }
+                if spec.id == StageId::LipWrinkles {
+                    anyhow::ensure!(
+                        pm_ai::cw_v6::is_installed(dir),
+                        "精修模型 lip_wrinkles 或模板缺失: {}",
+                        dir.join("retouch/lip_wrinkles.template.bin").display()
+                    );
+                    let model = pm_ai::cw_v6::model_path(dir).context("missing lip_wrinkles.onnx")?;
+                    let tpl = pm_ai::cw_v6::template_path(dir).context("missing lip_wrinkles.template.bin")?;
+                    for (label, path) in [("lip_wrinkles", model), ("lip_wrinkles.template.bin", tpl)] {
+                        let meta = fs::metadata(&path).with_context(|| {
+                            format!("精修模型 {label} 缺失或无法访问: {}", path.display())
+                        })?;
+                        anyhow::ensure!(
+                            meta.is_file() && meta.len() > 0,
+                            "精修模型 {label} 无效或为空: {}",
+                            path.display()
+                        );
+                    }
+                    continue;
+                }
                 if !checked.insert(spec.preset.key()) {
                     continue;
                 }

@@ -330,7 +330,7 @@ impl RetouchRuntime {
             cache.composed_l2_prefix = None;
             cache.stages[stage] = None;
             for &later in EXEC_ORDER.get(pos + 1..).unwrap_or(&[]) {
-                if registry::is_wrinkle_v2_stage(stage) && registry::is_wrinkle_v2_stage(later) {
+                if registry::is_decoupled_same_domain_pair(stage, later) {
                     continue;
                 }
                 if stage_domains(later).intersects(dom) {
@@ -342,7 +342,7 @@ impl RetouchRuntime {
         if let Some(arr) = self.stage_coverages.get_mut(&cache_key) {
             arr[stage] = None;
             for &later in EXEC_ORDER.get(pos + 1..).unwrap_or(&[]) {
-                if registry::is_wrinkle_v2_stage(stage) && registry::is_wrinkle_v2_stage(later) {
+                if registry::is_decoupled_same_domain_pair(stage, later) {
                     continue;
                 }
                 if stage_domains(later).intersects(dom) {

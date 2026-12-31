@@ -228,6 +228,12 @@ impl MakeupTilePlan {
         self.validate()?;
         self.boundary.output_key(self.output_window.extent)
     }
+    pub(super) fn controls_eye_bright(&self) -> bool {
+        self.params.eye_bright > 0.
+    }
+    pub(super) fn controls_silkworm(&self) -> bool {
+        self.params.silkworm > 0.1
+    }
     pub fn scratch_keys(&self) -> [TextureKey; 2] {
         let dummy = MakeupTileWindow {
             origin: [0; 2],

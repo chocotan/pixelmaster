@@ -444,13 +444,15 @@ impl Context {
         }
 
         let src_max = src_w.max(src_h).max(1.0);
-        // Source-locked deterministic tile geometry ensures preview and full-resolution export
-        // always share identical tile counts, coordinates, and effective model scale.
+        let is_preview = self.canvas.0 < a.source_width || self.canvas.1 < a.source_height;
+        // Source-locked deterministic tile geometry ensures full coverage without excessive
+        // redundant perimeter tiles on preview drags.
         let max_tile_src = 1280.0_f64.min(src_max);
         let base_min = (src_max * 0.5).clamp(64.0, 1120.0);
         let tile_edge = head_box_opt.map_or(base_min, |(_, hs)| hs.max(base_min))
             .min(max_tile_src).min(src_max).max(32.0);
-        let stride = (tile_edge * 0.68).max(16.0);
+        let stride_factor = if is_preview { 0.80 } else { 0.72 };
+        let stride = (tile_edge * stride_factor).max(16.0);
         let pad = (tile_edge - stride) * 0.5;
         let safe_head = head_box_opt.and_then(|(hb_src, hs)| {
             (hs <= 1400.0).then(|| {
@@ -469,7 +471,7 @@ impl Context {
         let (grid_x0, grid_y0) = ((hair_src[0] - pad).max(0.0), (hair_src[1] - pad).max(0.0));
         let grid_w = (((hair_src[2] + pad - grid_x0).max(1.0)) / stride).ceil() as usize + 1;
         let grid_h = (((hair_src[3] + pad - grid_y0).max(1.0)) / stride).ceil() as usize + 1;
-        let mut active_cells = vec![false; grid_w * grid_h];
+        let mut cell_counts = vec![0u32; grid_w * grid_h];
         let mut any_uncovered = false;
 
         let (hair_ch, face_ch) = (Sem::Hair as usize, Sem::FaceSkin as usize);
@@ -496,22 +498,39 @@ impl Context {
                 }
                 let ci = ((x_src - grid_x0) / stride).floor().clamp(0.0, (grid_w - 1) as f64) as usize;
                 let cj = ((y_src - grid_y0) / stride).floor().clamp(0.0, (grid_h - 1) as f64) as usize;
-                active_cells[cj * grid_w + ci] = true;
+                let cell = &mut cell_counts[cj * grid_w + ci];
+                *cell = cell.saturating_add(1);
                 any_uncovered = true;
             }
         }
 
         if any_uncovered {
+            // Skip sparse border-noise cells on preview; keep all substantive perimeter tiles.
+            let min_cell_px: u32 = if is_preview {
+                ((pw * ph) / 40_000).clamp(4, 16) as u32
+            } else {
+                1
+            };
+            let max_rects: usize = if is_preview { 12 } else { 25 };
+            let mut candidates: Vec<(u32, usize, usize)> = Vec::new();
             for cj in 0..grid_h {
                 for ci in 0..grid_w {
-                    if !active_cells[cj * grid_w + ci] { continue; }
-                    let tx0 = (grid_x0 + ci as f64 * stride - pad).clamp(0.0, (src_w - tile_edge).max(0.0));
-                    let ty0 = (grid_y0 + cj as f64 * stride - pad).clamp(0.0, (src_h - tile_edge).max(0.0));
-                    if let Some(rect) = self.project([tx0, ty0, (tx0 + tile_edge).min(src_w), (ty0 + tile_edge).min(src_h)], 1.0) {
-                        if !rects.contains(&rect) {
-                            rects.push(rect);
-                            if rects.len() >= 25 { return rects; }
-                        }
+                    let cnt = cell_counts[cj * grid_w + ci];
+                    if cnt >= min_cell_px {
+                        candidates.push((cnt, cj, ci));
+                    }
+                }
+            }
+            if is_preview && candidates.len() + rects.len() > max_rects {
+                candidates.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)).then(a.2.cmp(&b.2)));
+            }
+            for &(_, cj, ci) in &candidates {
+                let tx0 = (grid_x0 + ci as f64 * stride - pad).clamp(0.0, (src_w - tile_edge).max(0.0));
+                let ty0 = (grid_y0 + cj as f64 * stride - pad).clamp(0.0, (src_h - tile_edge).max(0.0));
+                if let Some(rect) = self.project([tx0, ty0, (tx0 + tile_edge).min(src_w), (ty0 + tile_edge).min(src_h)], 1.0) {
+                    if !rects.contains(&rect) {
+                        rects.push(rect);
+                        if rects.len() >= max_rects { return rects; }
                     }
                 }
             }

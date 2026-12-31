@@ -31,9 +31,22 @@ impl Session {
     /// With pre_warp, the caller must apply display_warp on the same queue before sampling.
     /// A false result leaves the caller responsible for rendering the complete composited viewport.
     #[cfg(feature = "wgpu-backend")]
-    pub fn try_render_display(&mut self, recipe: &Recipe, target: &wgpu::Texture,
-        region: Option<ViewportRect>, pre_warp: bool) -> Result<bool> {
-        self.try_render_display_with_fidelity(recipe, target, region, pre_warp, false)
+    pub fn try_render_display(
+        &mut self,
+        recipe: &Recipe,
+        target: &wgpu::Texture,
+        region: Option<ViewportRect>,
+        pre_warp: bool,
+        expected_canvas: pm_render_contract::RenderExtent,
+    ) -> Result<bool> {
+        self.try_render_display_with_fidelity(
+            recipe,
+            target,
+            region,
+            pre_warp,
+            false,
+            expected_canvas,
+        )
     }
 
     #[cfg(feature = "wgpu-backend")]
@@ -44,6 +57,7 @@ impl Session {
         region: Option<ViewportRect>,
         pre_warp: bool,
         interactive: bool,
+        expected_canvas: pm_render_contract::RenderExtent,
     ) -> Result<bool> {
         retouch::validate_feature_geometry(&recipe.params)?;
         let manual = self.tools.is_active() && !(pre_warp && region.is_none() && self.display_warp().is_some());
@@ -64,6 +78,19 @@ impl Session {
                     super::analysis::BodyShapingDemand::from_params(&recipe.params).required_scope(),
                 )
             {
+                return Ok(false);
+            }
+            let native = retouch::native_params(
+                &recipe.params,
+                self.config.retouch_models_dir.as_deref(),
+            );
+            let backend_p = backend_params(self, &native);
+            let (width, height) = self
+                .engine
+                .as_deref()
+                .context("display renderer unavailable")?
+                .output_size(&backend_p)?;
+            if (width, height) != (expected_canvas.width, expected_canvas.height) {
                 return Ok(false);
             }
             return self.try_render_beauty_l3_display(recipe, target, interactive);
@@ -88,6 +115,9 @@ impl Session {
         // one edge on many camera aspect ratios, invalidating the exact target.
         pm_render_contract::RenderExtent::preview(target.width(), target.height())?;
         let (width, height) = engine.output_size(&params)?;
+        if (width, height) != (expected_canvas.width, expected_canvas.height) {
+            return Ok(false);
+        }
         if target.width() > width || target.height() > height { return Ok(false); }
         let tile = if let Some(r) = region {
             if r.width < target.width() || r.height < target.height()
@@ -116,8 +146,15 @@ impl Session {
     /// Same-device display only. The texture and queue must be from the device passed
     /// to `for_display`; false requests a full viewport render on the worker instead.
     #[cfg(feature = "wgpu-backend")]
-    pub fn try_render_zoom_display(&mut self, recipe: &Recipe, region: ViewportRect,
-        target: &wgpu::Texture, device: &wgpu::Device, queue: &wgpu::Queue) -> Result<bool> {
+    pub fn try_render_zoom_display(
+        &mut self,
+        recipe: &Recipe,
+        region: ViewportRect,
+        expected_canvas: pm_render_contract::RenderExtent,
+        target: &wgpu::Texture,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+    ) -> Result<bool> {
         let p = &recipe.params;
         retouch::validate_feature_geometry(p)?;
         if self.owns_renderer || self.tools.is_active() || p.hdr_enabled || p.ai_denoise_amount > 0.
@@ -154,6 +191,9 @@ impl Session {
         };
         let hp = backend_params(self, &retouch::native_params(&params, self.config.retouch_models_dir.as_deref()));
         let (width, height) = self.engine.as_ref().context("display renderer unavailable")?.output_size(&hp)?;
+        if (width, height) != (expected_canvas.width, expected_canvas.height) {
+            return Ok(false);
+        }
         if region.x.checked_add(region.width).is_none_or(|v| v > width)
             || region.y.checked_add(region.height).is_none_or(|v| v > height)
         { return Ok(false); }
@@ -321,5 +361,91 @@ impl Session {
                 neutral, interactive, true, started,
             ),
         )
+    }
+}
+
+#[cfg(all(test, feature = "wgpu-backend"))]
+mod tests {
+    use super::*;
+    use std::task::{Context, Poll, Wake, Waker};
+
+    struct NoopWake;
+    impl Wake for NoopWake {
+        fn wake(self: Arc<Self>) {}
+    }
+
+    fn block_on<F: std::future::Future>(future: F) -> F::Output {
+        let waker = Waker::from(Arc::new(NoopWake));
+        let mut cx = Context::from_waker(&waker);
+        let mut future = std::pin::pin!(future);
+        loop {
+            match future.as_mut().poll(&mut cx) {
+                Poll::Ready(out) => return out,
+                Poll::Pending => std::thread::yield_now(),
+            }
+        }
+    }
+
+    #[test]
+    fn direct_display_rejects_mismatched_expected_canvas_extent() -> Result<()> {
+        let instance = wgpu::Instance::default();
+        let Some(adapter) = block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+            power_preference: wgpu::PowerPreference::LowPower,
+            compatible_surface: None,
+            force_fallback_adapter: false,
+        }))
+        .or_else(|| {
+            block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+                power_preference: wgpu::PowerPreference::LowPower,
+                compatible_surface: None,
+                force_fallback_adapter: true,
+            }))
+        }) else {
+            return Ok(());
+        };
+        let (device, queue) = block_on(adapter.request_device(&wgpu::DeviceDescriptor::default(), None))?;
+        let texture = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("expected-canvas-test"),
+            size: wgpu::Extent3d {
+                width: 1,
+                height: 1,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            usage: wgpu::TextureUsages::STORAGE_BINDING | wgpu::TextureUsages::TEXTURE_BINDING,
+            view_formats: &[],
+        });
+
+        let (mut sdk, _, _) = crate::backend_tests::session(0, false);
+        sdk.owns_renderer = false;
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("source.png");
+        image::RgbaImage::from_pixel(1, 1, image::Rgba([120, 110, 100, 255])).save(&path)?;
+        sdk.open(path)?;
+
+        let recipe = Recipe::default();
+        // Backend output_size is (1, 1); passing a mismatched proxy-sized expected_canvas must
+        // bail out cleanly with Ok(false) before touching render_display.
+        let mismatched = pm_render_contract::RenderExtent::source(1067, 1600)?;
+        assert!(!sdk.try_render_display_with_fidelity(
+            &recipe,
+            &texture,
+            None,
+            false,
+            false,
+            mismatched,
+        )?);
+        assert!(!sdk.try_render_zoom_display(
+            &recipe,
+            ViewportRect::new(0, 0, 1, 1),
+            mismatched,
+            &texture,
+            &device,
+            &queue,
+        )?);
+        Ok(())
     }
 }

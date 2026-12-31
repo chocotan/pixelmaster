@@ -326,7 +326,14 @@ impl Desktop {
                     || self.editor.before
                     || self.editor.canvas.original
                     || space;
-                let view = self.editor.canvas.interact(ui, allow_pan);
+                let can_zoom = self.editor.canvas.size.is_some()
+                    && !self.editor.ai_preview_pending
+                    && self
+                        .editor
+                        .canvas
+                        .displayed
+                        .is_some_and(|t| t.source == self.editor.source);
+                let view = self.editor.canvas.interact(ui, allow_pan, can_zoom);
                 let has_photo = self.photo().is_some();
                 if has_photo || self.editor.target().original {
                     self.restore_comparison();
@@ -370,6 +377,7 @@ impl Desktop {
                     .editor
                     .canvas
                     .paint(ui, view, self.editor.ai_preview_pending);
+                self.editor.sync_pending_live();
                 if let Some((response, painter, rect, panning)) = active {
                     let e = &mut self.editor;
                     let photo = &mut self.doc.as_mut().unwrap().project.photos[e.index];
@@ -576,10 +584,16 @@ impl PhotoSession {
                         width: info.width,
                         height: info.height,
                     };
-                    if self
-                        .masks
-                        .canvas(response, painter, rect, photo, size, worker)
-                    {
+                    if self.masks.canvas(
+                        response,
+                        painter,
+                        rect,
+                        photo,
+                        size,
+                        worker,
+                        self.edit,
+                        self.overlay_rev,
+                    ) {
                         self.edit += 1;
                         self.gesture = true;
                         response.ctx.request_repaint();

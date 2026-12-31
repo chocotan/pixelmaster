@@ -70,6 +70,83 @@ fn active_stage_topology(photo: &PhotoEntry) -> u64 {
     h.finish()
 }
 
+fn should_defer_moving_overview(
+    view_moving: bool,
+    gesture: bool,
+    target: Target,
+    restore: bool,
+    has_current_overview: bool,
+) -> bool {
+    // A wheel burst can cross the fit threshold repeatedly. Don't overwrite a
+    // current overview with a smaller draft of exactly the same edit, while
+    // always allowing zoomed region tiles (`target.region.is_some()`) to schedule.
+    view_moving
+        && !gesture
+        && target.region.is_none()
+        && !target.split
+        && !restore
+        && has_current_overview
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum InFlightAction {
+    Keep,
+    Cancel,
+    WakeAfterMs(u64),
+}
+
+#[allow(clippy::too_many_arguments)]
+fn evaluate_in_flight(
+    in_flight: Target,
+    target: Target,
+    gesture: bool,
+    beauty_active: bool,
+    topology_matches: bool,
+    can_cancel_same_photo: bool,
+    already_cancelled: bool,
+    elapsed: Option<Duration>,
+) -> InFlightAction {
+    let switched_photo = in_flight.source != target.source;
+    let mode_switched = target.original != in_flight.original
+        || target.split != in_flight.split
+        || target.liquify_compare != in_flight.liquify_compare;
+    let pure_viewport_move = !switched_photo
+        && !mode_switched
+        && target.edit == in_flight.edit
+        && target.region != in_flight.region
+        && !gesture;
+    // Degree-only drag on already-active AI stages: NEVER kill the in-flight neural
+    // detection every 250ms! Let it finish populating the SDK cache, then render the
+    // final degree in <20ms. When `!beauty_active`, disjoint viewport regions are
+    // never treated as uncancellable `same_ai_topology`.
+    let same_ai_topology =
+        !switched_photo && !mode_switched && beauty_active && topology_matches;
+    let stale_settled = !in_flight.interactive && target != in_flight && !same_ai_topology;
+    let interactive_budget = if pure_viewport_move {
+        Duration::from_millis(60)
+    } else {
+        Duration::from_millis(250)
+    };
+    let stale_interactive = in_flight.interactive
+        && target != in_flight
+        && (mode_switched
+            || (!same_ai_topology && elapsed.is_some_and(|d| d >= interactive_budget)));
+    if !already_cancelled
+        && (switched_photo || (can_cancel_same_photo && (stale_settled || stale_interactive)))
+    {
+        InFlightAction::Cancel
+    } else if in_flight.interactive
+        && target != in_flight
+        && !already_cancelled
+        && !same_ai_topology
+        && can_cancel_same_photo
+    {
+        InFlightAction::WakeAfterMs(if pure_viewport_move { 20 } else { 50 })
+    } else {
+        InFlightAction::Keep
+    }
+}
+
 impl Desktop {
     pub(crate) fn local_panel_presented(&mut self, at: Instant) {
         let e = &mut self.editor;
@@ -292,11 +369,13 @@ impl Desktop {
                 ctx.request_repaint_after(delay);
             }
         }
-        if let Some((force, interest)) = self.editor.masks.take_analysis_request() {
-            if let Err(err) = self.worker.analyze(self.editor.source, force, interest) {
-                self.editor.masks.set_analysis(Err(err.to_string()));
-            } else {
-                self.editor.tools.local_masks_pending = true;
+        if self.editor.info.is_some() && !self.editor.ai_preview_pending {
+            if let Some((force, interest)) = self.editor.masks.take_analysis_request() {
+                if let Err(err) = self.worker.analyze(self.editor.source, force, interest) {
+                    self.editor.masks.set_analysis(Err(err.to_string()));
+                } else {
+                    self.editor.tools.local_masks_pending = true;
+                }
             }
         }
         let (topology, beauty_active) = {
@@ -318,41 +397,27 @@ impl Desktop {
             if target.original && self.editor.canvas.displayed == Some(target) {
                 return;
             }
-            let switched_photo = in_flight.source != target.source;
-            let mode_switched = target.original != in_flight.original
-                || target.split != in_flight.split
-                || target.liquify_compare != in_flight.liquify_compare;
-            // Degree-only drag on already-active AI stages: NEVER kill the in-flight neural
-            // detection every 250ms! Let it finish populating the SDK cache, then render the
-            // final degree in <20ms.
-            let same_ai_topology =
-                !switched_photo && !mode_switched && beauty_active && topology == self.editor.requested_topology;
-            let stale_settled = !in_flight.interactive && target != in_flight && !same_ai_topology;
-            let stale_interactive = in_flight.interactive
-                && target != in_flight
-                && (mode_switched
-                    || (!same_ai_topology
-                        && self
-                            .editor
-                            .requested_at
-                            .is_some_and(|at| at.elapsed() >= Duration::from_millis(250))));
             let can_cancel_same_photo = self.editor.info.is_some()
                 && !self.editor.tools.local_masks_pending
                 && !self.editor.ai_preview_pending;
-            if !self.editor.requested_cancelled
-                && (switched_photo
-                    || (can_cancel_same_photo && (stale_settled || stale_interactive)))
-            {
-                self.worker.cancel_render(self.editor.requested_seq);
-                self.editor.requested_cancelled = true;
-            } else if in_flight.interactive
-                && target != in_flight
-                && !self.editor.requested_cancelled
-                && !same_ai_topology
-                && can_cancel_same_photo
-            {
-                // Wake up once the 250ms budget expires if an interactive frame gets stuck.
-                ctx.request_repaint_after(Duration::from_millis(50));
+            match evaluate_in_flight(
+                in_flight,
+                target,
+                self.editor.gesture,
+                beauty_active,
+                topology == self.editor.requested_topology,
+                can_cancel_same_photo,
+                self.editor.requested_cancelled,
+                self.editor.requested_at.map(|at| at.elapsed()),
+            ) {
+                InFlightAction::Cancel => {
+                    self.worker.cancel_render(self.editor.requested_seq);
+                    self.editor.requested_cancelled = true;
+                }
+                InFlightAction::WakeAfterMs(ms) => {
+                    ctx.request_repaint_after(Duration::from_millis(ms));
+                }
+                InFlightAction::Keep => {}
             }
             return;
         }
@@ -389,19 +454,18 @@ impl Desktop {
             if e.failed == Some(target) || (e.canvas.displayed == Some(target) && !restore) {
                 return;
             }
-            // A wheel burst can cross the fit threshold repeatedly. Don't overwrite a
-            // current overview with a smaller draft of exactly the same edit.
-            if e.canvas.view_moving()
-                && !e.gesture
-                && !target.split
-                && !restore
-                && e.canvas.has_current_overview(
+            if should_defer_moving_overview(
+                e.canvas.view_moving(),
+                e.gesture,
+                target,
+                restore,
+                e.canvas.has_current_overview(
                     target.source,
                     target.edit,
                     target.original,
                     target.liquify_compare,
-                )
-            {
+                ),
+            ) {
                 return;
             }
             let mut snapshot = render::snapshot(photo, restore || e.info.is_none());
@@ -451,7 +515,7 @@ impl Desktop {
     pub(super) fn poll_worker(&mut self, ctx: &egui::Context) {
         if let Some((source, img)) = self.worker.poll_fast_preview() {
             if source == self.editor.source {
-                self.editor.canvas.seed_proxy_image(ctx, img);
+                self.editor.canvas.seed_proxy_image(ctx, source, img);
             }
         }
         while let Ok(event) = self.worker.events.try_recv() {
@@ -576,7 +640,7 @@ impl Desktop {
                             if f.analysis.as_ref().map_or(0, |a| a.0) < e.analysis_rev {
                                 continue;
                             }
-                            if e.info.is_none() && !e.tools.local_masks_pending {
+                            if !e.tools.local_masks_pending && e.masks.can_accept_frame_summary() {
                                 if let Some(summary) = &f.info.ai_analysis {
                                     e.masks.set_analysis(Ok(summary.clone()));
                                 }
@@ -597,12 +661,16 @@ impl Desktop {
                             if !latest
                                 && !stash_while_comparing
                                 && !(target.advances(current, e.canvas.displayed)
-                                    && e.canvas.size == Some(f.canvas)
+                                    && (e.canvas.size.is_none() || e.canvas.size == Some(f.canvas))
                                     && !e.restore_tools
                                     && !e.tool_pending
                                     && !e.activity.is_composing()
                                     && f.analysis.as_ref().map_or(0, |a| a.0) == e.analysis_rev)
                             {
+                                if e.canvas.size.is_none() {
+                                    e.canvas.set_authoritative_size(f.canvas);
+                                    e.tools.set_size(f.canvas.width, f.canvas.height);
+                                }
                                 continue;
                             }
                             e.tools.set_size(f.canvas.width, f.canvas.height);
@@ -773,5 +841,97 @@ impl Desktop {
                 _ => (),
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use pm_sdk::ViewportRect;
+
+    fn sample_target(edit: u64, region: Option<ViewportRect>, interactive: bool) -> Target {
+        Target {
+            source: 1,
+            edit,
+            region,
+            edge: 1600,
+            original: false,
+            liquify_compare: false,
+            split: false,
+            interactive,
+        }
+    }
+
+    #[test]
+    fn moving_overview_guard_defers_overview_but_never_blocks_zoom_tiles() {
+        let overview = sample_target(1, None, true);
+        let zoomed = sample_target(1, Some(ViewportRect::new(100, 100, 800, 600)), true);
+
+        assert!(should_defer_moving_overview(true, false, overview, false, true));
+        assert!(!should_defer_moving_overview(true, false, zoomed, false, true));
+    }
+
+    #[test]
+    fn pure_viewport_pan_cancels_after_60ms_when_beauty_inactive() {
+        let region_a = sample_target(1, Some(ViewportRect::new(0, 0, 800, 600)), true);
+        let region_b = sample_target(1, Some(ViewportRect::new(400, 0, 800, 600)), true);
+
+        // Before 60 ms: wait and wake promptly (20 ms).
+        assert_eq!(
+            evaluate_in_flight(
+                region_a,
+                region_b,
+                false,
+                false,
+                true,
+                true,
+                false,
+                Some(Duration::from_millis(30)),
+            ),
+            InFlightAction::WakeAfterMs(20)
+        );
+        // At 60 ms: cancel superseded viewport pan even if topology hash matches when !beauty_active.
+        assert_eq!(
+            evaluate_in_flight(
+                region_a,
+                region_b,
+                false,
+                false,
+                true,
+                true,
+                false,
+                Some(Duration::from_millis(60)),
+            ),
+            InFlightAction::Cancel
+        );
+
+        // An active slider edit gesture still respects the 250 ms budget.
+        let edit_next = sample_target(2, Some(ViewportRect::new(0, 0, 800, 600)), true);
+        assert_eq!(
+            evaluate_in_flight(
+                region_a,
+                edit_next,
+                true,
+                false,
+                true,
+                true,
+                false,
+                Some(Duration::from_millis(100)),
+            ),
+            InFlightAction::WakeAfterMs(50)
+        );
+        assert_eq!(
+            evaluate_in_flight(
+                region_a,
+                edit_next,
+                true,
+                false,
+                true,
+                true,
+                false,
+                Some(Duration::from_millis(250)),
+            ),
+            InFlightAction::Cancel
+        );
     }
 }

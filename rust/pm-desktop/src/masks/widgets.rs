@@ -56,6 +56,10 @@ pub(super) fn cell(r: Rect, col: usize, n: usize) -> Rect {
 pub(super) fn hit(ui: &mut Ui, r: Rect) -> Response {
     let id = ui.next_auto_id();
     ui.skip_ahead_auto_ids(1);
+    hit_with_id(ui, id, r)
+}
+
+pub(super) fn hit_with_id(ui: &Ui, id: egui::Id, r: Rect) -> Response {
     ui.interact(r, id, Sense::click())
         .on_hover_cursor(egui::CursorIcon::PointingHand)
 }
@@ -80,8 +84,20 @@ pub(super) fn icon(ui: &Ui, r: Rect, glyph: &str, size: f32, color: Color32) {
 }
 
 pub(super) fn action(ui: &mut Ui, r: Rect, glyph: &str, tip: &str) -> Response {
+    let id = ui.next_auto_id();
+    ui.skip_ahead_auto_ids(1);
+    action_with_id(ui, id, r, glyph, tip)
+}
+
+pub(super) fn action_with_id(
+    ui: &Ui,
+    id: egui::Id,
+    r: Rect,
+    glyph: &str,
+    tip: &str,
+) -> Response {
     let palette = Palette::get(ui.ctx());
-    let response = hit(ui, r);
+    let response = hit_with_id(ui, id, r);
     let hover = response.hovered() || response.has_focus();
     if hover {
         ui.painter().rect_filled(r, 4, palette.hover);
@@ -144,6 +160,18 @@ pub(super) fn button(ui: &mut Ui, r: Rect, glyph: &str, text: &str, style: Butto
     button_galley(ui, r, glyph, galley, style)
 }
 
+pub(super) fn button_with_id(
+    ui: &Ui,
+    id: egui::Id,
+    r: Rect,
+    glyph: &str,
+    text: &str,
+    style: Button,
+) -> Response {
+    let galley = button_text(ui, text);
+    button_galley_with_id(ui, id, r, glyph, galley, style)
+}
+
 pub(super) fn button_text(ui: &Ui, text: &str) -> Arc<egui::Galley> {
     ui.painter().layout_no_wrap(
         tr_str(text).into_owned(),
@@ -159,8 +187,21 @@ pub(super) fn button_galley(
     galley: Arc<egui::Galley>,
     style: Button,
 ) -> Response {
+    let id = ui.next_auto_id();
+    ui.skip_ahead_auto_ids(1);
+    button_galley_with_id(ui, id, r, glyph, galley, style)
+}
+
+fn button_galley_with_id(
+    ui: &Ui,
+    id: egui::Id,
+    r: Rect,
+    glyph: &str,
+    galley: Arc<egui::Galley>,
+    style: Button,
+) -> Response {
     let palette = Palette::get(ui.ctx());
-    let response = hit(ui, r);
+    let response = hit_with_id(ui, id, r);
     let selected = matches!(style, Button::Selected | Button::ActiveTab);
     response.widget_info(|| {
         egui::WidgetInfo::selected(

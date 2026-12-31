@@ -361,10 +361,17 @@ fn process_once(
                 "retouch.roiStage",
                 "backend.total",
                 || {
-                    // Do not retain a head's worth of 512px flyaway tiles in the
-                    // face crop cache, including on error or cancellation.
+                    // Share `native_hd_roi_inputs` between `HairFlyaway` and `HairStrand` (which
+                    // share identical hair-halo rects) so `HairStrand` reuses HD crops with zero
+                    // redundant GPU readbacks, while still bounding resident hair tiles after use.
                     let view = frame.request.view;
+                    let hair_strand_active =
+                        frame.request.strengths[StageId::HairStrand.index()] != 0.0;
+                    let discard_hd_after = matches!(view, View::Preview | View::Comparison)
+                        && ((stage.spec.id == StageId::HairFlyaway && !hair_strand_active)
+                            || stage.spec.id == StageId::HairStrand);
                     let saved_hd = if stage.spec.id == StageId::HairFlyaway
+                        && !hair_strand_active
                         && matches!(view, View::Preview | View::Comparison)
                     {
                         session.retouch.cache_mut(view)
@@ -386,6 +393,24 @@ fn process_once(
                     if let Some(previous) = saved_hd {
                         if let Some(cache) = session.retouch.cache_mut(view) {
                             cache.native_hd_roi_inputs = previous;
+                        }
+                    } else if discard_hd_after {
+                        if let Some(cache) = session.retouch.cache_mut(view) {
+                            if cache.native_hd_roi_inputs.len() > 16 {
+                                let hair_rects: std::collections::HashSet<[u32; 4]> = cache
+                                    .features
+                                    .as_ref()
+                                    .map(|f| {
+                                        f.rois(StageId::HairStrand.index())
+                                            .iter()
+                                            .map(|r| r.rect)
+                                            .collect()
+                                    })
+                                    .unwrap_or_default();
+                                cache
+                                    .native_hd_roi_inputs
+                                    .retain(|(rect, _), _| !hair_rects.contains(rect));
+                            }
                         }
                     }
                     result
@@ -819,8 +844,14 @@ fn process_native(
         anyhow::ensure!(cache.origin == [0, 0] && request.canvas == (cache.base.width, cache.base.height),
             "garment pyramid requires the entire canvas");
         let target = target.context("missing garment inference target")?;
-        let rgb = ctx.render_clothes(dir, &cache.base.rgba, frame.sub, &session.cancel, target)?;
-        return Ok(StageData::Full(Pixels::Memory(rgb.into())));
+        let stage = features::ClothesWrinkleStage::detect(
+            dir,
+            ctx,
+            &cache.base.rgba,
+            &session.cancel,
+            target,
+        )?;
+        return Ok(StageData::ClothesWrinkle(stage));
     }
     let hp = backend_params(session, &crate::masks::strip_halide_vertical_stretch_if_pose(
         session.doc.analysis.as_deref(), &l1_params(request.params),
@@ -833,7 +864,8 @@ fn process_native(
         let mut rgb = vec![0u8; wu * hu * 3];
         let use_preview_base = matches!(request.view, View::Preview | View::Comparison)
             && (request.full == request.canvas || (!stage_id.spec().preset.supports_teeth_strip()
-                && stage_id != StageId::GlassesGlare))
+                && stage_id != StageId::GlassesGlare
+                && !(stage_id == StageId::LipWrinkles && request.native_cw())))
             && cache.origin == [0, 0]
             && (cache.base.width, cache.base.height) == request.canvas;
         if use_preview_base && request.full != request.canvas {

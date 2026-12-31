@@ -271,32 +271,10 @@ impl Session {
         }
         let dir = self.config.retouch_models_dir.clone();
         let strengths = self.retouch_degrees(params);
-        // Preserve caller drag intent for `interactive_warp_base` before disabling per-stage
-        // interactive approximation for native face stages (so dragging Face Reshape / `预设程度`
-        // warps the cached retouched preview in ~15ms instead of re-running every ONNX model).
+        // Per-stage exactness for native stages is enforced inside `stage_executor::cache::lookup`;
+        // keep caller interactive mode intact so non-native stages (hair/hand/foot/etc.) can reuse
+        // interactive approximations during slider drag without forcing pipeline-wide exact misses.
         let caller_interactive = interactive;
-        let interactive = interactive
-            && strengths[StageId::ClothesWrinkle.index()] == 0.0
-            && strengths[StageId::EyeBag.index()] == 0.0
-            && strengths[StageId::FaceTexturedSmooth.index()] == 0.0
-            && strengths[StageId::HairSmooth.index()] == 0.0
-            && strengths[StageId::JawlineEnhance.index()] == 0.0
-            && strengths[StageId::FaceNeutralGrayFlat.index()] == 0.0
-            && strengths[StageId::FaceNeutralGrayStereo.index()] == 0.0
-            && strengths[StageId::DoubleChinShadow.index()] == 0.0
-            && !(strengths[StageId::EyeDarkCircles.index()] > 0.0 && features::Hyq::enabled(dir.as_deref()))
-            && !(strengths[StageId::FaceDeoil.index()] > 0.0 && features::QygV21::enabled(dir.as_deref()))
-            && !(strengths[StageId::EyelidEnhance.index()] > 0.0 && features::EyelidV2::enabled(dir.as_deref()))
-            && !(strengths[StageId::DoubleChin.index()] > 0.0 && features::SxbV2::enabled(dir.as_deref()))
-            && !(strengths[StageId::NeckWrinkles.index()] > 0.0 && features::JwV6::enabled(dir.as_deref()))
-            && !(features::Wrinkles323Stage::enabled(dir.as_deref())
-                && [
-                    StageId::CrowFeet, StageId::ForeheadWrinkles, StageId::FrownWrinkles, StageId::NasalWrinkles,
-                    StageId::CheekWrinkles, StageId::PerioralWrinkles, StageId::NasolabialFolds, StageId::MarionetteLines,
-                ]
-                .iter()
-                .any(|id| strengths[id.index()] > 0.0))
-            && !(strengths[StageId::LipWrinkles.index()] > 0.0 && features::CwV6::enabled(dir.as_deref()));
         let any_enabled = strengths.iter().any(|&d| d != 0.0);
         let any_features = strengths
             .iter()
@@ -492,6 +470,7 @@ impl Session {
         .any(|&id| plan.request.native_wrinkle323(id));
         let native_cw = plan.request.native_cw();
         let native_textured = plan.request.strengths[StageId::FaceTexturedSmooth.index()] != 0.0;
+        let native_clothes = plan.request.strengths[StageId::ClothesWrinkle.index()] > 0.0;
         let native_hair = plan.request.strengths[StageId::HairSmooth.index()] > 0.0;
         let native_jawline = plan.request.strengths[StageId::JawlineEnhance.index()] > 0.0;
         let any_native = !native_teeth.is_empty()
@@ -508,6 +487,7 @@ impl Session {
             || native_wrinkles323
             || native_cw
             || native_textured
+            || native_clothes
             || native_hair
             || native_jawline;
         let only_native = any_native
@@ -525,12 +505,17 @@ impl Session {
                     || (StageId::from_index(i).is_some_and(|id| plan.request.native_wrinkle323(id)))
                     || (native_cw && i == StageId::LipWrinkles.index())
                     || (native_textured && i == StageId::FaceTexturedSmooth.index())
+                    || (native_clothes && i == StageId::ClothesWrinkle.index())
                     || (native_hair && i == StageId::HairSmooth.index())
                     || native_teeth.contains(&i)
                     || (native_glasses && i == StageId::GlassesGlare.index())
                     || (native_jawline && i == StageId::JawlineEnhance.index())
             });
-        if only_native && !plan.has_l3 && plan.request.params.makeup_protect == 0.0 {
+        if only_native
+            && !plan.has_l3
+            && plan.request.params.makeup_protect == 0.0
+            && (!native_clothes || target_extent.is_none_or(|e| e == plan.request.canvas))
+        {
             let view = plan.request.view;
             let (w, h) = target_extent.unwrap_or(plan.request.canvas);
             let mut output = if matches!(view, View::Preview) && (w, h) != plan.request.canvas {
@@ -542,6 +527,17 @@ impl Session {
             };
             let extent = [output.width, output.height];
             let cache = self.retouch.cache_mut(view).context("missing native stage cache")?;
+            if native_clothes {
+                let ctx = cache.features.as_ref().context("missing context for ClothesWrinkle")?;
+                let (features_ref, stages_mut) = (ctx, &mut cache.stages);
+                match stages_mut[StageId::ClothesWrinkle.index()].as_mut().map(|s| &mut s.data) {
+                    Some(StageData::ClothesWrinkle(data)) => {
+                        data.apply(features_ref, plan.sub, &self.cancel)?;
+                        data.project_frame(&mut output, &self.cancel)?;
+                    }
+                    _ => bail!("missing native stage material for {}", StageId::ClothesWrinkle.component_id()),
+                }
+            }
             if native_hyq {
                 let degree = plan.request.strengths[StageId::EyeDarkCircles.index()];
                 match cache.stages[StageId::EyeDarkCircles.index()].as_mut().map(|s| &mut s.data) {

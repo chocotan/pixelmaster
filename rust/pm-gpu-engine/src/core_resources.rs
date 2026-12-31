@@ -12,6 +12,15 @@ use crate::{
 };
 use anyhow::Result;
 
+pub(crate) fn exceeds_direct_source_limit(
+    width: u32,
+    height: u32,
+    max_texture_dimension_2d: u32,
+) -> bool {
+    u64::from(width) * u64::from(height) > pm_render_contract::MAX_PREVIEW_PIXELS
+        || width.max(height) > max_texture_dimension_2d
+}
+
 /// Owns only source-dependent guide/statistics. Node outputs belong to RenderGraph.
 #[derive(Default)]
 pub(crate) struct CoreResources {
@@ -199,7 +208,11 @@ impl CoreResources {
             return Ok((proxy.texture.clone(), key, true));
         }
         let format=if wide {wgpu::TextureFormat::Rgba32Float} else {wgpu::TextureFormat::Rgba16Float};
-        let large = u64::from(width) * u64::from(height) > pm_render_contract::MAX_PREVIEW_PIXELS;
+        let large = exceeds_direct_source_limit(
+            width,
+            height,
+            ctx.device.limits().max_texture_dimension_2d,
+        );
         if (!direct || large) && key.roi.mip == 0 && [roi.width,roi.height] != [roi.canvas_width,roi.canvas_height] {
             // No resident whole mip of the required precision. S1 will gather mapped taps.
             if let Some(placeholder)=source.mips.iter().chain(self.window_sources.iter()).find(|t|t.key.format==format) {
@@ -349,5 +362,24 @@ impl CoreResources {
                 Err(error)
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::exceeds_direct_source_limit;
+
+    #[test]
+    fn exceeds_direct_source_limit_checks_max_texture_dimension_2d() {
+        // Wide panorama: 9000x1000 = 9M px (<= MAX_PREVIEW_PIXELS), yet > 8192 max_texture_dimension_2d.
+        assert!(exceeds_direct_source_limit(9000, 1000, 8192));
+        assert!(exceeds_direct_source_limit(1000, 9000, 8192));
+        assert!(!exceeds_direct_source_limit(9000, 1000, 16384));
+
+        // Within both pixel budget and 8192 dimension limit (e.g. DSC00173 3525x5287 = 18.6M px).
+        assert!(!exceeds_direct_source_limit(3525, 5287, 8192));
+
+        // Above MAX_PREVIEW_PIXELS (25,165,824) even when within 16384 max dimension.
+        assert!(exceeds_direct_source_limit(6000, 5000, 16384));
     }
 }

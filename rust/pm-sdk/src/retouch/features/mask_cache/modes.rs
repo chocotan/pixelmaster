@@ -432,8 +432,14 @@ pub(super) fn apply_prot_dilation(
     };
     let scale = if strict { 1.38 } else { 1.35 };
     (0..edge * edge).map(|i| {
+        let lash_rim = lm_prot.as_ref().map_or(0.0, |v| v[i]);
+        // Hard-zero `mask_512` on lash rims and low-confidence eye/brow protection zones so
+        // `FaceBlemishNet`'s discontinuous `(skin > 0.0)` step never fires on lash tips.
+        if eye_safe && (lash_rim >= 0.35 || prot_dil[i] >= 0.30 || raw_prot[i] >= 0.30) {
+            return 0.0;
+        }
         let p_seg = (prot_dil[i] * scale).clamp(0.0, 1.0);
-        let p = lm_prot.as_ref().map_or(p_seg, |v| p_seg.max(v[i]));
+        let p = p_seg.max(lash_rim);
         let p = p.max(occlusion.get(i).copied().unwrap_or(0.0));
         let v = (raw_skin[i] * (1.0 - p)).clamp(0.0, 1.0);
         if v < (1.0 / 255.0) { 0.0 } else { v }

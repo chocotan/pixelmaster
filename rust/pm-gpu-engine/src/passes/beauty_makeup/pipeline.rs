@@ -169,7 +169,12 @@ impl Pipelines {
         });
         let masks = node.inputs.masks.unwrap();
         let luts = node.luts.as_ref().unwrap();
-        let highlights = super::eyes::highlight_buffer(device, node.inputs.eye_highlight);
+        let highlights = super::eyes::highlight_buffer(
+            device,
+            node.inputs.eye_highlight,
+            node.packed.eyes[0] > 0.,
+            node.packed.face[1] > 0.001,
+        );
         let sampled = match finish {
             STAGE_BEFORE_RED | STAGE_AFTER_RED => vec![
                 (0, input),

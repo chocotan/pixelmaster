@@ -141,20 +141,13 @@ impl NewHeightAdapter {
                     .into(),
                 ));
             }
-            // Standing-pose gate: reject seated, crouched, and half-body poses so seated
-            // subjects and furniture are never stretched vertically.
-            if !pose_eligible_for_height(pose) {
-                return Err(fail(
-                    Some(i),
-                    unavailable("height requires a standing full-body pose"),
-                ));
-            }
             pg.push(pose.map(|[x, y, score]| [canvas[1] as f32 - y, x, score]));
         }
-        Self::prepare_pg(&pg, strength, canvas, ratio).map_err(|(i, e)| fail(i, e))
+        Self::prepare_pg(poses, &pg, strength, canvas, ratio).map_err(|(i, e)| fail(i, e))
     }
 
     fn prepare_pg(
+        top_left_poses: &[HeightPose],
         poses: &[HeightPose],
         strength: f32,
         canvas: [i32; 2],
@@ -172,6 +165,14 @@ impl NewHeightAdapter {
                         "person length requires at least two nondegenerate qualifying points",
                     ),
                 ))?;
+            // Standing-pose gate (checked after integer/overflow validation above so malformed
+            // numeric inputs still report InvalidInput rather than Unavailable).
+            if !pose_eligible_for_height(&top_left_poses[i]) {
+                return Err((
+                    Some(i),
+                    unavailable("height requires a standing full-body pose"),
+                ));
+            }
             max_length = max_length.max(length.length);
             qualifying_points += length.qualifying_points;
         }
@@ -485,10 +486,14 @@ fn pose_eligible_for_height(pose: &HeightPose) -> bool {
             let rk_ang = angle_deg(sub(rh, rk), sub(ra, rk));
             let inter_thigh = angle_deg(sub(lk, lh), sub(rk, rh));
             // Bilateral bent knees or deeply crouched knee => seated/squatting.
+            // Allow one-knee-bent standing fashion poses when one leg is straight weight-bearing
+            // (max >= 155° and min >= 75°).
             if lk_ang < 142.0 && rk_ang < 142.0 {
                 return false;
             }
-            if lk_ang < 95.0 || rk_ang < 95.0 {
+            let max_k = lk_ang.max(rk_ang);
+            let min_k = lk_ang.min(rk_ang);
+            if min_k < 95.0 && !(max_k >= 155.0 && min_k >= 75.0) {
                 return false;
             }
             if inter_thigh > 60.0 && lk_ang < 125.0 && rk_ang < 125.0 {
@@ -614,30 +619,75 @@ fn calc_one_person_stretch_item_checked(
         })?
         .length;
     let direction = if (13..=16).all(|i| pose[i][2] > 0.5) {
-        let left = angle_direction(calc_angle(
+        let knee_angle = |hip: usize, knee: usize, ankle: usize| -> Option<f32> {
+            if pose[hip][2] < 0.5 {
+                return None;
+            }
+            let u = [pose[hip][1] - pose[knee][1], pose[hip][0] - pose[knee][0]];
+            let v = [
+                pose[ankle][1] - pose[knee][1],
+                pose[ankle][0] - pose[knee][0],
+            ];
+            let nu = u[0].hypot(u[1]);
+            let nv = v[0].hypot(v[1]);
+            if nu < 1e-4 || nv < 1e-4 {
+                return None;
+            }
+            Some(
+                ((u[0] * v[0] + u[1] * v[1]) / (nu * nv))
+                    .clamp(-1.0, 1.0)
+                    .acos()
+                    .to_degrees(),
+            )
+        };
+        let lk_ang = knee_angle(11, 13, 15);
+        let rk_ang = knee_angle(12, 14, 16);
+        let left_res = angle_direction(calc_angle(
             [pose[13][1], pose[13][0]],
             [pose[15][1], pose[15][0]],
-        )?)?;
-        let right = angle_direction(calc_angle(
+        )?);
+        let right_res = angle_direction(calc_angle(
             [pose[14][1], pose[14][0]],
             [pose[16][1], pose[16][0]],
-        )?)?;
-        let (direction, selected_left) = if left == right {
-            (right, false)
-        } else {
-            if (left as i32 - right as i32).abs() == 2 {
-                return Err(unavailable("height calf directions are opposite"));
+        )?);
+        let (direction, selected_left) = match (left_res, right_res) {
+            (Ok(left), Ok(right)) => {
+                if left == right {
+                    (right, false)
+                } else if (left as i32 - right as i32).abs() == 2 {
+                    match (lk_ang, rk_ang) {
+                        (Some(lk), Some(rk)) if lk >= 155.0 && (75.0..130.0).contains(&rk) => {
+                            (left, true)
+                        }
+                        (Some(lk), Some(rk)) if rk >= 155.0 && (75.0..130.0).contains(&lk) => {
+                            (right, false)
+                        }
+                        _ => return Err(unavailable("height calf directions are opposite")),
+                    }
+                } else {
+                    let ll = point_length(pose, 11, 15, 0.5)?;
+                    let rl = point_length(pose, 12, 16, 0.5)?;
+                    if ll <= 0 && rl <= 0 {
+                        return Err(unavailable("height neither hip-ankle length is valid"));
+                    }
+                    if ll > 0 && (rl <= 0 || ll > rl) {
+                        (left, true)
+                    } else {
+                        (right, false)
+                    }
+                }
             }
-            let ll = point_length(pose, 11, 15, 0.5)?;
-            let rl = point_length(pose, 12, 16, 0.5)?;
-            if ll <= 0 && rl <= 0 {
-                return Err(unavailable("height neither hip-ankle length is valid"));
-            }
-            if ll > 0 && (rl <= 0 || ll > rl) {
-                (left, true)
-            } else {
-                (right, false)
-            }
+            // One-knee-bent standing fashion pose: if the bent leg's calf falls into the
+            // diagonal 39..=51 sector, fall back to the straight weight-bearing leg's calf.
+            (Ok(left), Err(err)) => match (lk_ang, rk_ang) {
+                (Some(lk), Some(rk)) if lk >= 155.0 && (75.0..130.0).contains(&rk) => (left, true),
+                _ => return Err(err),
+            },
+            (Err(err), Ok(right)) => match (lk_ang, rk_ang) {
+                (Some(lk), Some(rk)) if rk >= 155.0 && (75.0..130.0).contains(&lk) => (right, false),
+                _ => return Err(err),
+            },
+            (Err(err), Err(_)) => return Err(err),
         };
         let (hip, ankle) = if selected_left { (11, 15) } else { (12, 16) };
         let axis = if matches!(
@@ -1230,45 +1280,58 @@ mod tests {
 
     #[test]
     fn combined_height_cases_a_b_c_share_one_unit_and_keep_raw_strength() {
-        // Vary actual measured pose scale/position; no fake box PersonLength.
-        let mut seen = [false; 3];
-        for scale in [0.3, 0.5, 0.7, 1.0] {
-            for y_offset in [0.0, 100.0, 200.0, 300.0] {
-                let p = bottom_pose()
-                    .map(|[y, x, s]| [y * scale + y_offset, (x - 500.0) * scale + 500.0, s]);
-                for strength in [10.0, 50.0, 100.0] {
-                    let Ok(prepared) = NewHeightAdapter::prepare_top_left(
-                        &[top_left(p, 1000.0)],
-                        strength,
-                        [1000, 1000],
-                    ) else {
-                        continue;
-                    };
-                    let index = match prepared.status {
-                        OrientedHeightStatus::Applicable(HeightCase::TopMargin) => 0,
-                        OrientedHeightStatus::Applicable(HeightCase::CombinedMargins) => 1,
-                        OrientedHeightStatus::Applicable(HeightCase::ScaleAndRestore) => 2,
-                        _ => continue,
-                    };
-                    seen[index] = true;
-                    assert_eq!(prepared.strength, strength);
-                    for dest in [[10.5, 200.5], [500.5, 500.5], [800.5, 800.5]] {
-                        let rect = prepared.orientation.to_rectangle(dest, [1000, 1000]);
-                        let direct = prepared.plan.inverse_boundary(rect);
-                        let actual = prepared.inverse_source_top_left(dest);
-                        assert_eq!(actual.is_some(), direct.is_some());
-                        if let (Some(actual), Some(direct)) = (actual, direct) {
-                            close(
-                                actual,
-                                prepared.orientation.source_top_left(direct, [1000, 1000]),
-                            );
-                            close(prepared.forward_source_top_left(actual).unwrap(), dest);
-                        }
+        // Vary actual measured pose scale/position to exercise both active HeightWarpKernel
+        // paths: VerticalStrip (`TopMargin`) when headroom exists, and Lattice11
+        // (`ScaleAndRestore`) when the head sits right against the top edge.
+        let mut seen_top_margin = false;
+        let mut seen_scale_restore = false;
+        for (scale, y_offset) in [
+            (0.5_f32, 100.0_f32),
+            (0.7, 200.0),
+            (1.0, 0.0),
+            (1.0, -92.0),
+        ] {
+            let p = bottom_pose().map(|[y, x, s]| {
+                [
+                    (y * scale + y_offset).clamp(1.0, 999.0),
+                    (x - 500.0) * scale + 500.0,
+                    s,
+                ]
+            });
+            for strength in [10.0, 50.0, 100.0] {
+                let Ok(prepared) = NewHeightAdapter::prepare_top_left(
+                    &[top_left(p, 1000.0)],
+                    strength,
+                    [1000, 1000],
+                ) else {
+                    continue;
+                };
+                match prepared.status {
+                    OrientedHeightStatus::Applicable(HeightCase::TopMargin) => {
+                        seen_top_margin = true;
+                    }
+                    OrientedHeightStatus::Applicable(HeightCase::ScaleAndRestore) => {
+                        seen_scale_restore = true;
+                    }
+                    _ => continue,
+                }
+                assert_eq!(prepared.strength, strength);
+                for dest in [[10.5, 200.5], [500.5, 500.5], [800.5, 800.5]] {
+                    let rect = prepared.orientation.to_rectangle(dest, [1000, 1000]);
+                    let direct = prepared.plan.inverse_boundary(rect);
+                    let actual = prepared.inverse_source_top_left(dest);
+                    assert_eq!(actual.is_some(), direct.is_some());
+                    if let (Some(actual), Some(direct)) = (actual, direct) {
+                        close(
+                            actual,
+                            prepared.orientation.source_top_left(direct, [1000, 1000]),
+                        );
+                        close(prepared.forward_source_top_left(actual).unwrap(), dest);
                     }
                 }
             }
         }
-        assert_eq!(seen, [true; 3]);
+        assert!(seen_top_margin && seen_scale_restore);
         let prepared = prepare(bottom_pose(), 0.0);
         assert_eq!(prepared.status, OrientedHeightStatus::Identity);
         close(
@@ -1290,5 +1353,73 @@ mod tests {
                 .strength
                 .is_infinite()
         );
+    }
+
+    #[test]
+    fn exact_vertical_upright_shin_resolves_top_orientation_for_multi_person() {
+        // Two upright standing poses in top-left coords; person 0 has exact vertical shins
+        // (`x_knee == x_ankle`) which previously triggered `calc_angle` returning 90° (Bottom).
+        let mut p0 = [[0.0_f32; 3]; 17];
+        for (i, [x, y]) in [
+            (0, [250.0, 150.0]),
+            (5, [200.0, 230.0]),
+            (6, [300.0, 230.0]),
+            (11, [220.0, 480.0]),
+            (12, [280.0, 480.0]),
+            (13, [220.0, 680.0]),
+            (14, [280.0, 680.0]),
+            (15, [220.0, 880.0]), // exact x_knee == x_ankle!
+            (16, [280.0, 880.0]),
+        ] {
+            p0[i] = [x, y, 1.0];
+        }
+        let mut p1 = p0;
+        for kp in &mut p1 {
+            if kp[2] > 0.0 {
+                kp[0] += 400.0;
+            }
+        }
+        // Slightly non-vertical shins on person 1.
+        p1[15][0] += 4.0;
+        p1[16][0] -= 4.0;
+
+        let prepared = NewHeightAdapter::prepare_top_left(&[p0, p1], 100.0, [1000, 1000]).unwrap();
+        assert_eq!(prepared.orientation, HeightOrientation::Top);
+        assert!(matches!(
+            prepared.status,
+            OrientedHeightStatus::Applicable(_)
+        ));
+        let shifted = prepared.forward_top_left([250.0, 230.0]).unwrap();
+        assert!(
+            shifted[1] < 220.0,
+            "upright shoulders should lift upward, got {shifted:?}"
+        );
+    }
+
+    #[test]
+    fn one_knee_bent_fashion_pose_uses_straight_weight_bearing_leg() {
+        // Standing fashion pose: left leg straight (`lk ≈ 178.8°`), right knee bent (`rk ≈ 91.2°`)
+        // with right calf angled at ~45° (inside the rejected 39..=51° sector).
+        let mut p = [[0.0_f32; 3]; 17];
+        for (i, [x, y]) in [
+            (0, [500.0, 150.0]),
+            (5, [440.0, 240.0]),
+            (6, [560.0, 240.0]),
+            (11, [460.0, 480.0]),
+            (12, [540.0, 480.0]),
+            (13, [462.0, 680.0]),
+            (15, [460.0, 880.0]),
+            // Right thigh slightly angled forward-right, right calf bent ~91° back-left at 45°:
+            (14, [610.0, 620.0]),
+            (16, [525.0, 705.0]),
+        ] {
+            p[i] = [x, y, 1.0];
+        }
+        let prepared = NewHeightAdapter::prepare_top_left(&[p], 100.0, [1000, 1000]).unwrap();
+        assert_eq!(prepared.orientation, HeightOrientation::Top);
+        assert!(matches!(
+            prepared.status,
+            OrientedHeightStatus::Applicable(_)
+        ));
     }
 }

@@ -297,12 +297,12 @@ impl DeltaRefiner for NasolabialZoneRefiner {
         let mr = lm_geom::mouth_right_corner(&lm);
         let mouth_v = frame.proj_v([(ml[0] + mr[0]) * 0.5, (ml[1] + mr[1]) * 0.5]);
         HeadRollBelt::KeepBox {
-            u_full: ie * 0.96,
-            u_zero: ie * 1.28,
+            u_full: ie * 0.88,
+            u_zero: ie * 1.15,
             v_top_zero: ie * 0.14,
             v_top_full: ie * 0.34,
-            v_bot_full: mouth_v + ie * 0.16,
-            v_bot_zero: mouth_v + ie * 0.42,
+            v_bot_full: mouth_v - ie * 0.04,
+            v_bot_zero: mouth_v + ie * 0.06,
         }
         .apply(&frame, ctx.edge, delta_512);
 
@@ -526,7 +526,7 @@ impl DeltaRefiner for GlabellaBeltRefiner {
     }
 }
 
-/// Smooth marionette-line zone below the nasal base down to jawline (`Mow`).
+/// Smooth marionette-line zone strictly below the mouth corners down to jawline (`Mow`).
 pub(super) struct MarionetteZoneRefiner;
 
 impl DeltaRefiner for MarionetteZoneRefiner {
@@ -536,15 +536,17 @@ impl DeltaRefiner for MarionetteZoneRefiner {
         let sub = lm_geom::nose_subnasale(&lm);
         let frame = HeadFrame::from_landmarks(&lm, eye_mid, sub)?;
         let ie = frame.inter_eye;
-        let nose_v = 0.5 * (frame.proj_v(sub) + frame.proj_v(lm_geom::nose_tip(&lm)));
+        let ml = lm_geom::mouth_left_corner(&lm);
+        let mr = lm_geom::mouth_right_corner(&lm);
+        let mouth_v = frame.proj_v([(ml[0] + mr[0]) * 0.5, (ml[1] + mr[1]) * 0.5]);
         let chin_v = frame.proj_v(lm_geom::chin_tip(&lm));
         HeadRollBelt::KeepBox {
-            u_full: ie * 0.96,
-            u_zero: ie * 1.28,
-            v_top_zero: nose_v - ie * 0.04,
-            v_top_full: nose_v + ie * 0.16,
-            v_bot_full: chin_v + ie * 0.15,
-            v_bot_zero: chin_v + ie * 0.40,
+            u_full: ie * 0.88,
+            u_zero: ie * 1.15,
+            v_top_zero: mouth_v - ie * 0.06,
+            v_top_full: mouth_v + ie * 0.04,
+            v_bot_full: chin_v + ie * 0.12,
+            v_bot_zero: chin_v + ie * 0.34,
         }
         .apply(&frame, ctx.edge, delta_512);
         suppress_hair_overlap(ctx, delta_512);
@@ -628,12 +630,12 @@ impl DeltaRefiner for PerioralZoneRefiner {
         let nose_v = frame.proj_v(sub);
         let chin_v = frame.proj_v(lm_geom::chin_tip(&lm));
         HeadRollBelt::KeepBox {
-            u_full: ie * 0.68,
-            u_zero: ie * 0.98,
-            v_top_zero: nose_v - ie * 0.08,
-            v_top_full: nose_v + ie * 0.10,
-            v_bot_full: chin_v - ie * 0.04,
-            v_bot_zero: chin_v + ie * 0.20,
+            u_full: ie * 0.44,
+            u_zero: ie * 0.62,
+            v_top_zero: nose_v - ie * 0.04,
+            v_top_full: nose_v + ie * 0.06,
+            v_bot_full: chin_v - ie * 0.06,
+            v_bot_zero: chin_v + ie * 0.14,
         }
         .apply(&frame, ctx.edge, delta_512);
         suppress_hair_overlap(ctx, delta_512);

@@ -37,6 +37,9 @@ pub struct CanvasView {
 pub struct Canvas {
     pub displayed: Option<Target>,
     pub size: Option<RenderExtent>,
+    // Thumbnail/fast-preview extent shown before the first authoritative frame lands.
+    // Never written to `size` so zoom/pan and direct GPU tiles never use proxy coordinates.
+    proxy_size: Option<RenderExtent>,
     // Comparison never overwrites the edited GPU texture or its zoom tile.
     // Keep just one matching neutral view and the identity of the edited one.
     original_view: Option<(Target, TextureHandle)>,
@@ -44,6 +47,8 @@ pub struct Canvas {
     direct: Option<egui::TextureId>,
     direct_tile: Option<egui::TextureId>,
     overview: Option<TextureHandle>,
+    overview_source: Option<u64>,
+    overview_extent: Option<RenderExtent>,
     overview_meta: Option<OverviewMeta>,
     overview_pixels: Option<(OverviewMeta, std::sync::Arc<egui::ColorImage>)>,
     settled_overview: Option<Target>,
@@ -145,6 +150,7 @@ impl Canvas {
                 .is_some_and(|m| !m.original && !m.liquify_compare)
             && (self.direct.is_some() || self.overview.is_some());
         self.size = Some(size);
+        self.proxy_size = None;
         self.displayed = None;
         self.invalidate_comparison();
         self.tile_target = None;
@@ -161,6 +167,8 @@ impl Canvas {
             self.overview_pixels = None;
         }
         self.overview_meta = None;
+        self.overview_source = None;
+        self.overview_extent = None;
         full
     }
 
@@ -367,19 +375,43 @@ impl Canvas {
             })
     }
 
+    pub fn set_authoritative_size(&mut self, size: RenderExtent) {
+        if self.size != Some(size) {
+            self.invalidate_comparison();
+        }
+        self.size = Some(size);
+        self.proxy_size = None;
+    }
+
+    fn aspect_compatible(a: RenderExtent, b: RenderExtent) -> bool {
+        let ar_a = a.width as f64 / a.height.max(1) as f64;
+        let ar_b = b.width as f64 / b.height.max(1) as f64;
+        (ar_a - ar_b).abs() <= 0.02 * ar_a.max(ar_b)
+    }
+
     fn retain_compatible_overview(&mut self, target: Target, size: Option<RenderExtent>) {
-        let keep = self.overview_meta.is_some_and(|m| {
+        let exact_meta = self.overview_meta.is_some_and(|m| {
             m.source == target.source
                 && m.original == target.original
                 && m.liquify_compare == target.liquify_compare
                 && size.is_some_and(|s| s == m.size)
         });
-        if !keep {
-            self.direct = None;
-            self.overview = None;
+        if !exact_meta {
             self.overview_meta = None;
             self.overview_pixels = None;
             self.settled_overview = None;
+        }
+        let keep_backdrop = self.crop_preview.is_none()
+            && self.overview_source == Some(target.source)
+            && match (self.overview_extent, size) {
+                (Some(ov), Some(cur)) => Self::aspect_compatible(ov, cur),
+                _ => false,
+            };
+        if !exact_meta && !keep_backdrop {
+            self.direct = None;
+            self.overview = None;
+            self.overview_source = None;
+            self.overview_extent = None;
         }
     }
 
@@ -388,6 +420,8 @@ impl Canvas {
             self.direct = Some(id);
             self.overview = None;
             self.overview_pixels = None;
+            self.overview_source = Some(target.source);
+            self.overview_extent = self.size;
             self.overview_meta = self.size.map(|size| OverviewMeta {
                 source: target.source,
                 edit: target.edit,
@@ -412,10 +446,7 @@ impl Canvas {
     }
 
     pub fn present_preliminary(&mut self, ctx: &egui::Context, frame: Frame) {
-        if self.size != Some(frame.canvas) {
-            self.invalidate_comparison();
-        }
-        self.size = Some(frame.canvas);
+        self.set_authoritative_size(frame.canvas);
         if let Some(bins) = frame.histogram {
             self.histogram.update(bins);
         }
@@ -428,6 +459,8 @@ impl Canvas {
         self.crop_preview = None;
         let shared = std::sync::Arc::new(frame.pixels);
         upload_shared(ctx, &mut self.overview, &shared);
+        self.overview_source = Some(frame.target.source);
+        self.overview_extent = Some(frame.canvas);
         self.overview_meta = None;
         self.overview_pixels = None;
         self.displayed = None;
@@ -437,10 +470,7 @@ impl Canvas {
 
     pub fn present(&mut self, ctx: &egui::Context, frame: Frame) {
         let target = frame.target;
-        if self.size != Some(frame.canvas) {
-            self.invalidate_comparison();
-        }
-        self.size = Some(frame.canvas);
+        self.set_authoritative_size(frame.canvas);
         if target.original {
             let texture = ctx.load_texture("original", frame.pixels, TextureOptions::LINEAR);
             self.original_view = Some((target, texture));
@@ -467,6 +497,8 @@ impl Canvas {
             self.direct = None;
             let shared = std::sync::Arc::new(frame.pixels);
             upload_shared(ctx, &mut self.overview, &shared);
+            self.overview_source = Some(target.source);
+            self.overview_extent = Some(frame.canvas);
             let meta = OverviewMeta {
                 source: target.source,
                 edit: target.edit,
@@ -485,26 +517,30 @@ impl Canvas {
         self.edited(target);
     }
 
-    pub fn seed_proxy_texture(&mut self, texture: TextureHandle) {
-        if self.displayed.is_some() || self.direct.is_some() {
+    pub fn seed_proxy_texture(&mut self, source: u64, texture: TextureHandle) {
+        if self.size.is_some() || self.displayed.is_some() || self.direct.is_some() {
             return;
         }
         let sz = texture.size();
-        if self.size.is_none() && sz[0] > 0 && sz[1] > 0 {
-            self.size = RenderExtent::preview(sz[0] as u32, sz[1] as u32).ok();
+        if sz[0] > 0 && sz[1] > 0 {
+            self.proxy_size = RenderExtent::preview(sz[0] as u32, sz[1] as u32).ok();
         }
         self.overview = Some(texture);
+        self.overview_source = Some(source);
+        self.overview_extent = self.proxy_size;
     }
 
-    pub fn seed_proxy_image(&mut self, ctx: &egui::Context, img: egui::ColorImage) {
-        if self.displayed.is_some() || self.direct.is_some() {
+    pub fn seed_proxy_image(&mut self, ctx: &egui::Context, source: u64, img: egui::ColorImage) {
+        if self.size.is_some() || self.displayed.is_some() || self.direct.is_some() {
             return;
         }
         let [w, h] = img.size;
-        if self.size.is_none() && w > 0 && h > 0 {
-            self.size = RenderExtent::preview(w as u32, h as u32).ok();
+        if w > 0 && h > 0 {
+            self.proxy_size = RenderExtent::preview(w as u32, h as u32).ok();
         }
         upload(ctx, &mut self.overview, img);
+        self.overview_source = Some(source);
+        self.overview_extent = self.proxy_size;
     }
 
     pub fn fit(&mut self) {
@@ -589,7 +625,7 @@ impl Canvas {
             ui,
             split,
             "columns-2",
-            "分屏对比",
+            "",
             "分屏对比 (Y) · 拖动分隔线，双击居中",
             if self.split {
                 Look::Segment
@@ -607,7 +643,7 @@ impl Canvas {
             ui.id().with("hold-original"),
             original,
             "eye",
-            "按住原图",
+            "",
             "按住鼠标或反斜杠 (\\) 对比原图",
             if held { Look::Segment } else { Look::Flat },
         );
@@ -744,7 +780,7 @@ impl Canvas {
                 let vis_start = raw_start.floor().max(Vec2::ZERO);
                 // Bound off-screen work on large displays. An oversized margin
                 // can even lower visible density when the tile hits the edge cap.
-                let pad = (visible * 0.25).min(Vec2::splat(96. / self.scale.min(1.)));
+                let pad = (visible * 0.25).min(Vec2::splat(256. / self.scale.min(1.)));
                 let ov_start = (vis_start - pad).floor().max(Vec2::ZERO);
                 let ov_end = (vis_end + pad).ceil().min(full);
                 let ov_extent = (ov_end - ov_start).max(Vec2::splat(1.));
@@ -828,7 +864,7 @@ impl Canvas {
     }
 
     /// Process zoom/pan input before `direct_preview()` so same-frame GPU grading sees the latest view.
-    pub fn interact(&mut self, ui: &mut egui::Ui, allow_pan: bool) -> CanvasView {
+    pub fn interact(&mut self, ui: &mut egui::Ui, allow_pan: bool, can_zoom: bool) -> CanvasView {
         let (viewport, response) = ui.allocate_exact_size(
             ui.available_size().max(Vec2::splat(1.)),
             Sense::click_and_drag(),
@@ -888,7 +924,8 @@ impl Canvas {
                 .memory(|m| m.any_popup_open() || m.top_modal_layer().is_some());
             let over_canvas =
                 !modal_or_popup && !split_hover && response.hovered() && ui.rect_contains_pointer(viewport);
-            if over_canvas
+            if can_zoom
+                && over_canvas
                 && (allow_pan
                     || !ui.input(|i| i.pointer.primary_down() || i.pointer.primary_released()))
             {
@@ -909,7 +946,8 @@ impl Canvas {
                     }
                 }
             }
-            if !splitting
+            if can_zoom
+                && !splitting
                 && over_canvas
                 && allow_pan
                 && response.double_clicked_by(egui::PointerButton::Primary)
@@ -1004,13 +1042,26 @@ impl Canvas {
         let painter = ui.painter_at(view.viewport);
         painter.rect_filled(view.viewport, 0., ui.visuals().extreme_bg_color);
         let Some(size) = self.size else {
-            painter.text(
-                view.viewport.center(),
-                egui::Align2::CENTER_CENTER,
-                crate::i18n::tr("正在准备照片…"),
-                egui::FontId::proportional(16.),
-                Palette::get(ui.ctx()).muted,
-            );
+            if let (Some(proxy), Some(id)) = (
+                self.proxy_size,
+                self.direct
+                    .or_else(|| self.overview.as_ref().map(TextureHandle::id)),
+            ) {
+                let full = egui::vec2(proxy.width as f32, proxy.height as f32);
+                let fit = (self.area * self.dpi / full).min_elem();
+                let display = full * (fit / self.dpi);
+                let rect = Rect::from_center_size(view.bounds.center(), display);
+                let painter = painter.with_clip_rect(view.bounds.intersect(rect));
+                painter.image(id, rect, UV, Color32::WHITE);
+            } else {
+                painter.text(
+                    view.viewport.center(),
+                    egui::Align2::CENTER_CENTER,
+                    crate::i18n::tr("正在准备照片…"),
+                    egui::FontId::proportional(16.),
+                    Palette::get(ui.ctx()).muted,
+                );
+            }
             return None;
         };
         let full = egui::vec2(size.width as f32, size.height as f32);
@@ -1022,6 +1073,14 @@ impl Canvas {
             .as_ref()
             .filter(|(target, _)| self.displayed == Some(*target))
         {
+            if target.region.is_some() && self.crop_preview.is_none() {
+                if let Some(id) = self
+                    .direct
+                    .or_else(|| self.overview.as_ref().map(TextureHandle::id))
+                {
+                    painter.image(id, rect, UV, Color32::WHITE);
+                }
+            }
             let original_rect = target.region.map_or(rect, |region| {
                 let pos = rect.min + egui::vec2(region.x as f32, region.y as f32) / full * display;
                 let scaled = egui::vec2(region.width as f32, region.height as f32) / full * display;
@@ -1183,4 +1242,219 @@ fn paint_canvas_badge(painter: &egui::Painter, pos: Pos2, align: egui::Align2, t
         egui::StrokeKind::Inside,
     );
     painter.galley(rect.center() - galley.size() * 0.5, galley, Color32::WHITE);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn target_with(source: u64, edit: u64, region: Option<ViewportRect>) -> Target {
+        Target {
+            source,
+            edit,
+            region,
+            edge: 1500,
+            original: false,
+            liquify_compare: false,
+            split: false,
+            interactive: false,
+        }
+    }
+
+    #[test]
+    fn seed_proxy_image_never_poisons_authoritative_size_or_zoom_regions() {
+        let ctx = egui::Context::default();
+        let mut canvas = Canvas {
+            area: egui::vec2(1200., 800.),
+            dpi: 1.0,
+            scale: 1.0,
+            ..Canvas::default()
+        };
+
+        canvas.seed_proxy_image(
+            &ctx,
+            1,
+            egui::ColorImage::new([1067, 1600], Color32::from_rgb(120, 120, 120)),
+        );
+        assert_eq!(canvas.size, None);
+        assert_eq!(
+            canvas.proxy_size,
+            Some(RenderExtent::preview(1067, 1600).unwrap())
+        );
+        assert_eq!(canvas.overview_source, Some(1));
+        assert!(canvas.overview.is_some());
+
+        // Even if zoom is set before the authoritative frame arrives, target() must NOT
+        // compute zoom regions in thumbnail/proxy coordinates.
+        canvas.set_zoom(2.0);
+        let t = canvas.target(1, 0, false, false, false);
+        assert_eq!(t.region, None);
+
+        // Authoritative size clears proxy_size and blocks late proxy overwrites.
+        let real = RenderExtent::source(3525, 5287).unwrap();
+        canvas.set_authoritative_size(real);
+        assert_eq!(canvas.size, Some(real));
+        assert_eq!(canvas.proxy_size, None);
+
+        let before_id = canvas.overview.as_ref().map(TextureHandle::id);
+        canvas.seed_proxy_image(
+            &ctx,
+            1,
+            egui::ColorImage::new([256, 384], Color32::BLACK),
+        );
+        assert_eq!(canvas.size, Some(real));
+        assert_eq!(canvas.proxy_size, None);
+        assert_eq!(canvas.overview.as_ref().map(TextureHandle::id), before_id);
+    }
+
+    #[test]
+    fn retain_compatible_overview_keeps_same_source_backdrop_and_clears_on_source_or_crop_change() {
+        let ctx = egui::Context::default();
+        let mut canvas = Canvas {
+            area: egui::vec2(1200., 800.),
+            dpi: 1.0,
+            ..Canvas::default()
+        };
+        // Seed a same-aspect fast proxy for source 1 (overview_meta is None).
+        canvas.seed_proxy_image(
+            &ctx,
+            1,
+            egui::ColorImage::new([1067, 1600], Color32::from_rgb(80, 90, 100)),
+        );
+        let real = RenderExtent::source(3525, 5287).unwrap();
+        canvas.set_authoritative_size(real);
+
+        // Accept a zoomed direct tile for source 1: visual overview backdrop MUST stay alive
+        // even though overview_meta is None (has_current_overview remains strict = false).
+        let zoom_s1 = target_with(1, 1, Some(ViewportRect::new(500, 500, 1000, 1000)));
+        canvas.accept_direct(egui::TextureId::Managed(42), zoom_s1);
+        assert!(canvas.overview.is_some());
+        assert_eq!(canvas.overview_source, Some(1));
+        assert!(!canvas.has_current_overview(1, 1, false, false));
+
+        // Switching to a different source must wipe the previous source's backdrop.
+        let zoom_s2 = target_with(2, 1, Some(ViewportRect::new(500, 500, 1000, 1000)));
+        canvas.accept_direct(egui::TextureId::Managed(43), zoom_s2);
+        assert!(canvas.overview.is_none());
+        assert!(canvas.direct.is_none());
+        assert_eq!(canvas.overview_source, None);
+
+        // Confirming a crop clears overview_source/extent so an uncropped backdrop is never
+        // retained once crop_preview ends.
+        canvas.accept_direct(egui::TextureId::Managed(50), target_with(2, 2, None));
+        assert!(canvas.direct.is_some());
+        assert_eq!(canvas.overview_source, Some(2));
+        let mut crop = pm_engine::crop::CropSettings::default();
+        crop.rect.width = 0.5;
+        let reused = canvas.confirm_crop(
+            crop,
+            pm_engine::crop::SourceSize {
+                width: 3525,
+                height: 5287,
+            },
+        );
+        assert!(reused);
+        assert_eq!(canvas.overview_source, None);
+        assert_eq!(canvas.overview_extent, None);
+        let zoom_after_crop = target_with(2, 3, Some(ViewportRect::new(0, 0, 500, 500)));
+        canvas.accept_direct(egui::TextureId::Managed(51), zoom_after_crop);
+        assert!(canvas.direct.is_none());
+        assert!(canvas.overview.is_none());
+    }
+
+    #[test]
+    fn zoom_overscan_cap_is_256px_at_100_percent() {
+        let canvas = Canvas {
+            size: Some(RenderExtent::source(4000, 3000).unwrap()),
+            area: egui::vec2(1600., 1200.),
+            dpi: 1.0,
+            zoom: Some(1.0),
+            scale: 1.0,
+            pan: Vec2::ZERO,
+            ..Canvas::default()
+        };
+        let target = canvas.target(1, 0, false, false, false);
+        let region = target.region.expect("zoomed target should emit a region");
+        // visible = 1600x1200, visible * 0.25 = 400x300, clamped by 256px cap on each side -> +512px.
+        assert_eq!(region.width, 1600 + 256 * 2);
+        assert_eq!(region.height, 1200 + 256 * 2);
+    }
+
+    #[test]
+    fn wheel_zoom_is_ignored_while_photo_is_loading_or_switching() {
+        let ctx = egui::Context::default();
+        let mut canvas = Canvas {
+            size: Some(RenderExtent::source(3525, 5287).unwrap()),
+            ..Canvas::default()
+        };
+        let screen = Rect::from_min_size(Pos2::ZERO, egui::vec2(1000., 800.));
+        let wheel_input = || egui::RawInput {
+            screen_rect: Some(screen),
+            events: vec![
+                egui::Event::PointerMoved(egui::pos2(500., 400.)),
+                egui::Event::MouseWheel {
+                    unit: egui::MouseWheelUnit::Point,
+                    delta: egui::vec2(0., 120.),
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+            ..Default::default()
+        };
+
+        // Frame 0: establish layout/hover rect while photo is still loading (`can_zoom = false`).
+        let _ = ctx.run(wheel_input(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let _ = canvas.interact(ui, true, false);
+            });
+        });
+        assert_eq!(canvas.zoom, None);
+
+        // Frame 1: wheel scroll while `can_zoom = false` must NOT mutate `canvas.zoom`.
+        let _ = ctx.run(wheel_input(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let _ = canvas.interact(ui, true, false);
+            });
+        });
+        assert_eq!(canvas.zoom, None);
+
+        // Frame 2: once photo has landed (`can_zoom = true`), wheel scroll zooms normally.
+        let _ = ctx.run(wheel_input(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let _ = canvas.interact(ui, true, true);
+            });
+        });
+        assert!(canvas.zoom.is_some_and(|z| z > 0.0));
+    }
+
+    #[test]
+    fn compare_controls_render_compact_icon_only_buttons() {
+        let ctx = egui::Context::default();
+        crate::icons::install(&ctx);
+        let mut canvas = Canvas::default();
+        let rect = Rect::from_min_size(Pos2::ZERO, egui::vec2(64., 30.));
+        let out = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(120., 60.))),
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    canvas.compare_controls(ui, rect, false);
+                });
+            },
+        );
+        // No non-empty button text shapes should be painted inside the compact 72px icon-only bar.
+        let non_empty_texts: Vec<&str> = out
+            .shapes
+            .iter()
+            .filter_map(|s| match &s.shape {
+                egui::Shape::Text(t) if !t.galley.text().is_empty() => Some(t.galley.text()),
+                _ => None,
+            })
+            .collect();
+        assert!(
+            non_empty_texts.is_empty(),
+            "expected icon-only compare controls, found labels: {non_empty_texts:?}"
+        );
+    }
 }
