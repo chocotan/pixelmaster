@@ -1,4 +1,4 @@
-use crate::{i18n::tr_str, icons, library::widgets::Palette};
+use crate::{i18n::tr_str, icons, library::widgets::Palette, style};
 use egui::{self, Color32, FontId, Id, Rect, Response, Sense, Stroke, StrokeKind, Ui, Vec2};
 
 pub fn at(area: Rect, x: f32, y: f32, w: f32, h: f32) -> Rect {
@@ -10,13 +10,13 @@ pub fn border(ui: &Ui) -> Color32 {
 }
 
 pub fn card(ui: &Ui, r: Rect, fill: Color32, radius: u8) {
-    ui.painter().rect(
-        r,
-        radius,
-        fill,
-        Stroke::new(1_f32, Palette::get(ui.ctx()).line_subtle),
-        StrokeKind::Inside,
-    );
+    let p = Palette::get(ui.ctx());
+    let stroke = if p.light || fill == p.panel {
+        Stroke::new(1_f32, p.line_subtle)
+    } else {
+        Stroke::NONE
+    };
+    ui.painter().rect(r, radius, fill, stroke, StrokeKind::Inside);
 }
 
 // egui integrations can set animation_time to zero to request reduced motion.
@@ -138,10 +138,8 @@ pub fn button_with_id(
         // ~3.5:1 muted grey instead of double-washed-out white-on-white.
         let fg = if ui_disabled {
             p.text
-        } else if p.light {
-            Color32::from_rgb(0x8A, 0x8C, 0x94)
         } else {
-            Color32::from_rgb(0x6E, 0x6E, 0x76)
+            p.muted
         };
         let fill = match look {
             Look::Flat | Look::FlatOff => Color32::TRANSPARENT,
@@ -168,7 +166,7 @@ pub fn button_with_id(
                 } else if p.light {
                     Color32::from_rgb(0xEC, 0xED, 0xF0)
                 } else {
-                    Color32::from_rgb(0x20, 0x20, 0x23)
+                    Color32::from_rgb(0x20, 0x20, 0x25)
                 }
             }
         };
@@ -176,22 +174,29 @@ pub fn button_with_id(
     } else {
         match look {
             Look::Primary => (p.accent, p.accent_hover, p.on_accent, p.on_accent),
-            Look::Active => (
-                p.selected,
-                p.selected.lerp_to_gamma(p.hover, 0.35),
-                if p.light { p.accent } else { p.text },
-                if p.light { p.accent } else { p.text },
-            ),
+            Look::Active => {
+                let active_fg = if p.light {
+                    Color32::from_rgb(0x1D, 0x4E, 0xD8)
+                } else {
+                    Color32::from_rgb(0xF2, 0xF2, 0xF5)
+                };
+                (
+                    p.chip_selected_bg,
+                    p.chip_selected_bg.lerp_to_gamma(p.hover, 0.25),
+                    active_fg,
+                    active_fg,
+                )
+            }
             Look::Segment => (
                 if p.light {
-                    p.panel
+                    Color32::WHITE
                 } else {
-                    Color32::from_rgb(0x2A, 0x2A, 0x2E)
+                    Color32::from_rgb(0x2E, 0x2E, 0x36)
                 },
                 if p.light {
-                    p.panel
+                    Color32::WHITE
                 } else {
-                    Color32::from_rgb(0x30, 0x30, 0x35)
+                    Color32::from_rgb(0x34, 0x34, 0x3D)
                 },
                 p.text,
                 p.text,
@@ -206,13 +211,15 @@ pub fn button_with_id(
     } else {
         0.
     };
-    let fill = fill.lerp_to_gamma(hot_fill, hover);
+    let mut fill = fill.lerp_to_gamma(hot_fill, hover);
+    if enabled && response.is_pointer_button_down_on() {
+        match look {
+            Look::Primary => fill = fill.lerp_to_gamma(p.pressed, 0.25),
+            Look::Box => fill = fill.lerp_to_gamma(p.pressed, 0.85),
+            _ => {}
+        }
+    }
     let color = color.lerp_to_gamma(hot_color, hover);
-    let box_hairline = if p.light {
-        p.line_subtle
-    } else {
-        Color32::from_rgb(0x2D, 0x2D, 0x32)
-    };
     let stroke = if response.has_focus() {
         Stroke::new(
             1.5_f32,
@@ -225,30 +232,49 @@ pub fn button_with_id(
     } else if !enabled {
         match look {
             Look::Flat | Look::FlatOff | Look::Active | Look::Segment => Stroke::NONE,
-            Look::Box | Look::Primary | Look::Off => Stroke::new(1_f32, p.line_subtle),
+            Look::Box | Look::Primary | Look::Off => {
+                if p.light {
+                    Stroke::new(1_f32, p.line_subtle)
+                } else {
+                    Stroke::NONE
+                }
+            }
         }
     } else if look == Look::Active {
-        Stroke::new(1_f32, p.selected_border)
-    } else if look == Look::Segment {
+        Stroke::new(1_f32, p.chip_selected_border)
+    } else if look == Look::Segment || look == Look::Box {
         if p.light {
             Stroke::new(1_f32, p.line_subtle)
         } else {
             Stroke::NONE
         }
-    } else if look == Look::Box {
-        Stroke::new(1_f32, box_hairline)
     } else {
         Stroke::NONE
     };
-    painter.rect(
-        rect,
-        if rect.height() <= 26. { 5 } else { 6 },
-        fill,
-        stroke,
-        StrokeKind::Inside,
-    );
+    let radius = if rect.height() <= 24. {
+        style::R_XS
+    } else {
+        style::R_SM
+    };
+    painter.rect(rect, radius, fill, stroke, StrokeKind::Inside);
+    if enabled && look == Look::Primary {
+        let r_px = f32::from(radius);
+        if rect.width() > 2.0 * r_px {
+            painter.line_segment(
+                [
+                    egui::pos2(rect.left() + r_px, rect.top() + 0.5),
+                    egui::pos2(rect.right() - r_px, rect.top() + 0.5),
+                ],
+                (1.0, Color32::from_white_alpha(38)),
+            );
+        }
+    }
     let (font_size, size, gap) = button_metrics(rect.height());
-    let font = FontId::proportional(font_size);
+    let font = if matches!(look, Look::Primary | Look::Active | Look::Segment) {
+        style::medium_font(ui.ctx(), font_size)
+    } else {
+        FontId::proportional(font_size)
+    };
     let text = painter.layout_no_wrap(label_t.as_ref().to_owned(), font, color);
     let gap = if label_t.is_empty() { 0. } else { gap };
     let leading = if icon.is_empty() { 0. } else { size + gap };

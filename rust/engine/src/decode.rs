@@ -479,6 +479,7 @@ fn read_raster_optical_meta(
         max_focal_mm,
         max_aperture,
         cam_xyz: [[0.0; 3]; 4],
+        withheld_exposure_ev: 0.0,
         sensor_crop: crate::optical::SensorCropTransform::identity(width, height),
         sony_embedded: None,
         dng_embedded: None,
@@ -531,18 +532,223 @@ fn decode_worker_count() -> usize {
         .clamp(1, 8)
 }
 
+fn cached_crop_key(path: &Path) -> Option<(std::path::PathBuf, u64, u128)> {
+    let meta = std::fs::metadata(path).ok()?;
+    let canon = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let mt = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map_or(0, |d| d.as_nanos());
+    Some((canon, meta.len(), mt))
+}
+
+fn raw_crop_cache() -> &'static std::sync::Mutex<std::collections::HashMap<(std::path::PathBuf, u64, u128), ([u32; 2], [u32; 4])>> {
+    static CACHE: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::HashMap<(std::path::PathBuf, u64, u128), ([u32; 2], [u32; 4])>>,
+    > = std::sync::OnceLock::new();
+    CACHE.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
+fn record_raw_crop(path: &Path, oriented: [u32; 2], crop: [u32; 4]) {
+    let Some(key) = cached_crop_key(path) else { return };
+    let mut g = raw_crop_cache().lock().unwrap_or_else(|e| e.into_inner());
+    if g.len() >= 128 {
+        g.clear();
+    }
+    g.insert(key, (oriented, crop));
+}
+
+#[cfg(feature = "wgpu-backend")]
+fn gpu_lmmse_pipeline() -> Option<&'static std::sync::Mutex<Option<(pm_gpu_engine::GpuContext, pm_gpu_engine::passes::s0_raw_demosaic::RawDemosaicPass)>>> {
+    static GPU: std::sync::OnceLock<
+        Option<std::sync::Mutex<Option<(pm_gpu_engine::GpuContext, pm_gpu_engine::passes::s0_raw_demosaic::RawDemosaicPass)>>>,
+    > = std::sync::OnceLock::new();
+    GPU.get_or_init(|| {
+        let ctx = pm_gpu_engine::GpuContext::new_with_cache_slot(
+            pm_gpu_engine::PipelineCacheSlot::Worker,
+            pm_gpu_engine::default_gpu_cache_dir(),
+        )
+        .ok()?;
+        let pass = pm_gpu_engine::passes::s0_raw_demosaic::RawDemosaicPass::new(
+            &ctx.device,
+            ctx.pipeline_cache(),
+        );
+        Some(std::sync::Mutex::new(Some((ctx, pass))))
+    })
+    .as_ref()
+}
+
+#[cfg(feature = "wgpu-backend")]
+fn crop_bounds_rgba_f16(rgba: &[u8], w: usize, h: usize) -> (usize, usize, usize, usize) {
+    const BLACK_LIN: f32 = 47.0 / 65535.0;
+    let px_dark = |x: usize, y: usize| -> bool {
+        let off = (y * w + x) * 8;
+        let r = half::f16::from_le_bytes([rgba[off], rgba[off + 1]]).to_f32();
+        let g = half::f16::from_le_bytes([rgba[off + 2], rgba[off + 3]]).to_f32();
+        let b = half::f16::from_le_bytes([rgba[off + 4], rgba[off + 5]]).to_f32();
+        r < BLACK_LIN && g < BLACK_LIN && b < BLACK_LIN
+    };
+    let row_black = |y: usize| (0..w).step_by(2).all(|x| px_dark(x, y));
+    let col_black = |x: usize| (0..h).step_by(2).all(|y| px_dark(x, y));
+    let x0 = (0..w / 4).find(|&x| !col_black(x)).unwrap_or(0);
+    let x1 = (3 * w / 4..w).rev().find(|&x| !col_black(x)).map(|x| x + 1).unwrap_or(w);
+    let y0 = (0..h / 4).find(|&y| !row_black(y)).unwrap_or(0);
+    let y1 = (3 * h / 4..h).rev().find(|&y| !row_black(y)).map(|y| y + 1).unwrap_or(h);
+    (x0, y0, x1.max(x0 + 256).min(w), y1.max(y0 + 256).min(h))
+}
+
+#[cfg(feature = "wgpu-backend")]
+fn try_gpu_lmmse_decode_raw(
+    path: &Path,
+    exif: &ExifInfo,
+    exif_focus_distance_m: f32,
+) -> Option<(DecodedImage, Option<crate::dcp::RawColorMeta>)> {
+    if std::env::var_os("PM_DISABLE_GPU_DEMOSAIC").is_some() {
+        return None;
+    }
+    let mosaic = crate::raw::acquire_raw_mosaic(path).ok()?;
+    let crate::raw::CfaPattern::Bayer(pat) = mosaic.pattern else {
+        return None;
+    };
+    let (mut red_x, mut red_y) = (0u32, 0u32);
+    for y in 0..2 {
+        for x in 0..2 {
+            if pat[y][x] == 0 {
+                red_x = x as u32;
+                red_y = y as u32;
+            }
+        }
+    }
+    let gain_grid = mosaic.stage2.as_ref().filter(|s| s.has_deferred_gains()).map(|st2| {
+        let edge = 16usize;
+        let [ew, eh] = st2.extent;
+        let mut grid = Vec::with_capacity(edge * edge);
+        for gy in 0..edge {
+            let fy = (gy as f64 / (edge - 1) as f64) * eh.max(1) as f64;
+            for gx in 0..edge {
+                let fx = (gx as f64 / (edge - 1) as f64) * ew.max(1) as f64;
+                grid.push([
+                    st2.deferred_gain_at(fy, fx, 0),
+                    st2.deferred_gain_at(fy, fx, 1),
+                    st2.deferred_gain_at(fy, fx, 2),
+                    st2.deferred_gain_at(fy, fx, 3),
+                ]);
+            }
+        }
+        (edge as u32, edge as u32, grid)
+    });
+    let withheld_ev = mosaic.optical.as_ref().map_or(0.0, |o| o.withheld_exposure_ev);
+    let dr_gain = if withheld_ev > 0.0 { 2.0f32.powf(withheld_ev) } else { 1.0 };
+    let params = pm_gpu_engine::passes::s0_raw_demosaic::RawDemosaicParams {
+        width: mosaic.width,
+        height: mosaic.height,
+        red_x,
+        red_y,
+        crop: [0, 0, mosaic.width, mosaic.height],
+        orientation_flip: mosaic.orientation.max(0) as u32,
+        black: mosaic.black_levels,
+        white: mosaic.white_levels,
+        daylight_wb: mosaic.daylight_wb,
+        rgb_cam: mosaic.rgb_cam,
+        dr_gain,
+        gain_grid,
+    };
+    let guard_lock = gpu_lmmse_pipeline()?;
+    let mut guard = guard_lock.lock().ok()?;
+    let (ctx, pass) = guard.as_mut()?;
+    let (ow, oh, rgba_full) = pass
+        .run_bayer_to_rgba_f16(ctx, &mosaic.samples, &params)
+        .ok()?;
+    drop(guard);
+
+    let (x0, y0, x1, y1) = crop_bounds_rgba_f16(&rgba_full, ow as usize, oh as usize);
+    let (cw, ch) = (x1 - x0, y1 - y0);
+    record_raw_crop(path, [ow, oh], [x0 as u32, y0 as u32, cw as u32, ch as u32]);
+    let out = if (x0, y0, cw, ch) == (0, 0, ow as usize, oh as usize) {
+        rgba_full
+    } else {
+        let mut cropped = Vec::with_capacity(cw * ch * 8);
+        for y in y0..y1 {
+            let s = (y * ow as usize + x0) * 8;
+            cropped.extend_from_slice(&rgba_full[s..s + cw * 8]);
+        }
+        cropped
+    };
+
+    let camera = format!("{} {}", mosaic.make, mosaic.model).trim().to_string();
+    let meta = crate::dcp::RawColorMeta {
+        make: mosaic.make.clone(),
+        model: mosaic.model.clone(),
+        rgb_cam: mosaic.rgb_cam,
+    };
+    let mut optical = mosaic.optical;
+    if let Some(opt) = optical.as_mut() {
+        opt.sensor_crop = crate::optical::SensorCropTransform {
+            libraw_oriented_size: [ow, oh],
+            crop_origin: [x0 as u32, y0 as u32],
+            decoded_size: [cw as u32, ch as u32],
+        };
+        if opt.lens_model.is_empty() && !exif.lens.trim().is_empty() {
+            opt.lens_model = exif.lens.trim().trim_matches('"').to_string();
+        }
+        if opt.focus_distance_m <= 0.0 && exif_focus_distance_m > 0.0 {
+            opt.focus_distance_m = exif_focus_distance_m;
+        }
+    }
+    let opt_ref = optical.as_ref();
+    let filled_exif = ExifInfo {
+        camera: if exif.camera.is_empty() { camera.clone() } else { exif.camera.clone() },
+        lens: if exif.lens.is_empty() { opt_ref.map(|o| o.lens_model.clone()).unwrap_or_default() } else { exif.lens.clone() },
+        iso: if exif.iso.is_empty() {
+            opt_ref.filter(|o| o.iso.is_finite() && o.iso > 0.0).map(|o| format!("{}", o.iso.round() as u32)).unwrap_or_default()
+        } else { exif.iso.clone() },
+        aperture: if exif.aperture.is_empty() { opt_ref.map(|o| format_aperture(o.aperture)).unwrap_or_default() } else { exif.aperture.clone() },
+        shutter: exif.shutter.clone(),
+        focal: if exif.focal.is_empty() { opt_ref.map(|o| format_focal_mm(o.focal_mm)).unwrap_or_default() } else { exif.focal.clone() },
+        exposure_bias: exif.exposure_bias,
+    };
+    Some((
+        DecodedImage {
+            width: cw as u32,
+            height: ch as u32,
+            pixels_f16: out,
+            encoding: SourceEncoding::LinearSrgb,
+            as_shot_wb: mosaic.as_shot_wb,
+            format: format!("RAW · {camera}"),
+            exif: filled_exif,
+            optical,
+        },
+        Some(meta),
+    ))
+}
+
 fn decode_raw_with_meta(
     path: &Path,
     exif: ExifInfo,
     exif_focus_distance_m: f32,
 ) -> Result<(DecodedImage, Option<crate::dcp::RawColorMeta>)> {
+    #[cfg(feature = "wgpu-backend")]
+    if let Some(gpu_decoded) = try_gpu_lmmse_decode_raw(path, &exif, exif_focus_distance_m) {
+        return Ok(gpu_decoded);
+    }
     let mut raw = crate::raw::develop(path)?;
     let (w, h) = (raw.width as usize, raw.height as usize);
     // LibRaw 旋转输出可能包含传感器遮蔽区黑边（本样本左侧 8.4%）——自动裁剪：
     // 只裁整行/整列都低于近黑阈值的部分，暗光照片的真实暗部不受影响。
     let (x0, y0, x1, y1) = crop_bounds(&raw.rgb16, w, h);
     let (cw, ch) = (x1 - x0, y1 - y0);
+    record_raw_crop(path, [w as u32, h as u32], [x0 as u32, y0 as u32, cw as u32, ch as u32]);
     // RGB u16 (linear sRGB) -> RGBA f16 via cached 128 KiB LUT in parallel row stripes.
+    let withheld_ev = raw
+        .optical
+        .as_ref()
+        .map_or(0.0, |o| o.withheld_exposure_ev);
+    let dr_gain = if withheld_ev > 0.0 {
+        2.0f32.powf(withheld_ev)
+    } else {
+        1.0
+    };
     let lut = u16_to_f16_lut();
     let one = half::f16::from_f32(1.0).to_le_bytes();
     let mut out = vec![0u8; cw * ch * 8];
@@ -556,19 +762,34 @@ fn decode_raw_with_meta(
             scope.spawn(move || {
                 for (dy, dst_row) in out_chunk.chunks_exact_mut(row_bytes).enumerate() {
                     let src_row = &rgb16[((y0 + start_row + dy) * w + x0) * 3..];
-                    for (x, dst_px) in dst_row.chunks_exact_mut(8).enumerate() {
-                        let s = x * 3;
-                        let r = lut[src_row[s] as usize].to_le_bytes();
-                        let g = lut[src_row[s + 1] as usize].to_le_bytes();
-                        let b = lut[src_row[s + 2] as usize].to_le_bytes();
-                        dst_px[0] = r[0];
-                        dst_px[1] = r[1];
-                        dst_px[2] = g[0];
-                        dst_px[3] = g[1];
-                        dst_px[4] = b[0];
-                        dst_px[5] = b[1];
-                        dst_px[6] = one[0];
-                        dst_px[7] = one[1];
+                    if dr_gain == 1.0 {
+                        for (x, dst_px) in dst_row.chunks_exact_mut(8).enumerate() {
+                            let s = x * 3;
+                            let r = lut[src_row[s] as usize].to_le_bytes();
+                            let g = lut[src_row[s + 1] as usize].to_le_bytes();
+                            let b = lut[src_row[s + 2] as usize].to_le_bytes();
+                            dst_px[0] = r[0];
+                            dst_px[1] = r[1];
+                            dst_px[2] = g[0];
+                            dst_px[3] = g[1];
+                            dst_px[4] = b[0];
+                            dst_px[5] = b[1];
+                            dst_px[6] = one[0];
+                            dst_px[7] = one[1];
+                        }
+                    } else {
+                        let inv = dr_gain / 65535.0;
+                        for (x, dst_px) in dst_row.chunks_exact_mut(8).enumerate() {
+                            let s = x * 3;
+                            for c in 0..3 {
+                                let v = ((src_row[s + c] as f32) * inv).clamp(0.0, 65504.0);
+                                let b = half::f16::from_f32(v).to_le_bytes();
+                                dst_px[c * 2] = b[0];
+                                dst_px[c * 2 + 1] = b[1];
+                            }
+                            dst_px[6] = one[0];
+                            dst_px[7] = one[1];
+                        }
                     }
                 }
             });
@@ -649,14 +870,25 @@ fn decode_raw_with_meta(
 }
 
 /// Recover the exact existing decoder's oriented black-border crop for a Bayer
-/// denoise job. No alternate RGB development or inferred centered crop is used.
+/// denoise job without triggering a redundant second `raw::develop` when cached or full-frame.
 pub fn acquire_bayer_for_source(path:&Path,source_width:u32,source_height:u32)->Result<(crate::raw::BayerRaw,[u32;4])> {
     let sensor=crate::raw::acquire_bayer(path)?;
-    let developed=crate::raw::develop(path)?;
     let expected=if sensor.orientation&4!=0 {(sensor.height,sensor.width)} else {(sensor.width,sensor.height)};
+    if let Some(key) = cached_crop_key(path) {
+        if let Some((oriented, crop)) = raw_crop_cache().lock().unwrap_or_else(|e| e.into_inner()).get(&key).copied() {
+            if oriented == [expected.0, expected.1] && (crop[2], crop[3]) == (source_width, source_height) {
+                return Ok((sensor, crop));
+            }
+        }
+    }
+    if expected == (source_width, source_height) {
+        return Ok((sensor, [0, 0, source_width, source_height]));
+    }
+    let developed=crate::raw::develop(path)?;
     anyhow::ensure!((developed.width,developed.height)==expected,"LibRaw developed extent differs from the Bayer orientation");
     let (x0,y0,x1,y1)=crop_bounds(&developed.rgb16,developed.width as usize,developed.height as usize);
     let crop=[x0 as u32,y0 as u32,(x1-x0) as u32,(y1-y0) as u32];
+    record_raw_crop(path, [expected.0, expected.1], crop);
     anyhow::ensure!((crop[2],crop[3])==(source_width,source_height),"Bayer source crop differs from the loaded photograph");
     Ok((sensor,crop))
 }
@@ -690,7 +922,7 @@ fn crop_bounds(rgb: &[u16], w: usize, h: usize) -> (usize, usize, usize, usize) 
         .find(|&y| !row_black(y))
         .map(|y| y + 1)
         .unwrap_or(h);
-    (x0, y0, x1.max(x0 + 256), y1.max(y0 + 256))
+    (x0, y0, x1.max(x0 + 256).min(w), y1.max(y0 + 256).min(h))
 }
 
 fn parallel_encode_f16<S: Sync>(
@@ -1147,6 +1379,13 @@ mod tests {
             1
         );
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn crop_bounds_clamps_small_images_below_256px() {
+        let rgb = vec![1000u16; 48 * 48 * 3];
+        let (x0, y0, x1, y1) = crop_bounds(&rgb, 48, 48);
+        assert_eq!((x0, y0, x1, y1), (0, 0, 48, 48));
     }
 
     fn tempfile_test_dir(prefix: &str) -> std::path::PathBuf {

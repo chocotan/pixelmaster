@@ -182,6 +182,9 @@ pub struct RawOpticalMeta {
     pub max_aperture: f32,
     /// Original D65 `XYZ -> camera` matrix (`color.cam_xyz`) for WB preset conversion.
     pub cam_xyz: [[f32; 3]; 4],
+    /// Exposure withheld by camera highlight-preservation modes (e.g. Fujifilm DR200=+1 EV, DR400=+2 EV).
+    #[serde(default)]
+    pub withheld_exposure_ev: f32,
     pub sensor_crop: SensorCropTransform,
     pub sony_embedded: Option<SonyEmbeddedCorrection>,
     pub dng_embedded: Option<DngEmbeddedCorrection>,

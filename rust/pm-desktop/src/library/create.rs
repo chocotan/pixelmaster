@@ -1,6 +1,9 @@
 use super::{document::validate_name, widgets::*, Command, Library};
-use crate::i18n::is_en;
-use egui::{vec2, Key, Ui};
+use crate::{
+    i18n::{is_en, tr},
+    style,
+};
+use egui::{vec2, Align2, Key, Ui};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 // ProjectHome 以 UTC 日期命名；避免依赖本地时区和平台日期命令。
@@ -41,7 +44,13 @@ impl Library {
             .modal(ui.id().with("create-project"))
             .show(ui.ctx(), |ui| {
                 let o = ui.min_rect().min + vec2(20., 20.);
-                text(ui, o + vec2(0., 12.), "新建项目", 16., p.text);
+                ui.painter().text(
+                    o + vec2(0., 12.),
+                    Align2::LEFT_CENTER,
+                    tr("新建项目"),
+                    style::medium_font(ui.ctx(), 16.),
+                    p.text,
+                );
                 close = p
                     .icon_button(ui, rect(o, 318., 0., 24., 24.), "x", "关闭  Esc")
                     .clicked();
@@ -74,7 +83,7 @@ impl Library {
                         rect(o, 342. - cre_w - 8. - can_w, y, can_w, 32.),
                         "取消",
                         false,
-                        8,
+                        style::R_SM,
                         true,
                     )
                     .clicked();
@@ -83,7 +92,7 @@ impl Library {
                     rect(o, 342. - cre_w, y, cre_w, 32.),
                     "创建",
                     true,
-                    8,
+                    style::R_SM,
                     error.is_none(),
                 );
                 let enter_pressed = ui.input(|i| i.key_pressed(Key::Enter));

@@ -434,7 +434,12 @@ fn analyze_single_photo(
     let rgb = load_culling_proxy_rgb(path, max_proxy_edge)
         .with_context(|| format!("decode culling proxy {}", path.display()))?;
     let capture_ts = extract_exif_capture_timestamp_ms(path);
-    analyzer.analyze_rgb(&rgb, capture_ts)
+    let af_box = pm_engine::focus_point::extract_focus_area(path, [rgb.width(), rgb.height()])
+        .map(|area| pm_ai::culling::FocusPointBox {
+            center: area.center,
+            size: area.size,
+        });
+    analyzer.analyze_rgb_with_af_box(&rgb, capture_ts, af_box)
 }
 
 /// Fast proxy loader:

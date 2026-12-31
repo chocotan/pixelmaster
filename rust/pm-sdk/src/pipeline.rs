@@ -14,7 +14,13 @@ pub(crate) fn backend_params(session: &Session, params: &AdjustParams) -> Adjust
     }
     let d = AdjustParams::default();
     let params = retouch::without_retouch_model_params(*params, false, false, false, false);
+    let relight_anchor = if params.is_relight_active() {
+        params.relight_anchor.or(session.sync.active_relight_anchor)
+    } else {
+        params.relight_anchor
+    };
     AdjustParams {
+        relight_anchor,
         hair_color_catalog: d.hair_color_catalog,
         hair_color_preset: d.hair_color_preset, hair_color_amount: d.hair_color_amount,
         skin_picker_amount: d.skin_picker_amount, skin_picker_r: d.skin_picker_r,
@@ -606,6 +612,8 @@ fn upload_analysis_with_atlas(
 pub(crate) fn analysis_summary(analysis: &PhotoAnalysis, from_cache: bool) -> AnalysisSummary {
     let face_roles = pm_ai::person_role::roles_for_analysis(analysis);
     pm_ai::person_role::record_active_photo_roles(face_roles.clone());
+    let active_relight_anchor = (!analysis.context.faces.is_empty())
+        .then(|| crate::overlays::relight::relight_anchor_for_analysis(Some(analysis), -1.0));
     AnalysisSummary {
         source_width: analysis.source_width,
         source_height: analysis.source_height,
@@ -619,6 +627,7 @@ pub(crate) fn analysis_summary(analysis: &PhotoAnalysis, from_cache: bool) -> An
         warnings: Vec::new(),
         slot_faces: analysis.slot_faces().to_vec(),
         face_roles,
+        active_relight_anchor,
     }
 }
 

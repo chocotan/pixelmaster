@@ -137,26 +137,32 @@ fn returning_to_zero_geometry_discards_region_and_full_semantic_context() -> Res
     Ok(())
 }
 
+#[inline(never)]
+fn verify_work_domain_case(view: View, interactive: bool) -> Result<()> {
+    let (mut session, _, _source) = work_domain_session((127, 191))?;
+    let recipe = Box::new(Recipe::default());
+    let out = session.render_retouch_models_for_target(
+        &recipe, &recipe.params, view, interactive, Some((2, 3)),
+    )?;
+    let cache = session.retouch.cache_mut(view).unwrap();
+    assert!(cache.geom_key.ends_with(":127x191"));
+    if matches!(view, View::Region { .. }) {
+        assert_eq!((out.width, out.height), (29, 37));
+        assert_eq!(cache.origin, [16, 16]);
+        assert_eq!((cache.base.width, cache.base.height), (32, 44));
+    } else {
+        assert_eq!((out.width, out.height), (127, 191));
+        assert_eq!(cache.origin, [0, 0]);
+        assert_eq!((cache.base.width, cache.base.height), (127, 191));
+    }
+    Ok(())
+}
+
 #[test]
 fn display_hint_does_not_change_full_comparison_or_region_work_domain() -> Result<()> {
     for view in [View::Full, View::Comparison, View::Region { x: 19, y: 23, width: 29, height: 37 }] {
         for interactive in [false, true] {
-            let (mut session, _, _source) = work_domain_session((127, 191))?;
-            let recipe = Recipe::default();
-            let out = session.render_retouch_models_for_target(
-                &recipe, &recipe.params, view, interactive, Some((2, 3)),
-            )?;
-            let cache = session.retouch.cache_mut(view).unwrap();
-            assert!(cache.geom_key.ends_with(":127x191"));
-            if matches!(view, View::Region { .. }) {
-                assert_eq!((out.width, out.height), (29, 37));
-                assert_eq!(cache.origin, [16, 16]);
-                assert_eq!((cache.base.width, cache.base.height), (32, 44));
-            } else {
-                assert_eq!((out.width, out.height), (127, 191));
-                assert_eq!(cache.origin, [0, 0]);
-                assert_eq!((cache.base.width, cache.base.height), (127, 191));
-            }
+            verify_work_domain_case(view, interactive)?;
         }
     }
     Ok(())

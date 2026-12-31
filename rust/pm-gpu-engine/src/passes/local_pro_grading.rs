@@ -83,6 +83,14 @@ impl LocalProGradingPass {
     }
 
     pub fn new_for_format(device: &wgpu::Device, format: wgpu::TextureFormat) -> Self {
+        Self::new_for_format_cached(device, format, None)
+    }
+
+    pub fn new_for_format_cached(
+        device: &wgpu::Device,
+        format: wgpu::TextureFormat,
+        cache: Option<&wgpu::PipelineCache>,
+    ) -> Self {
         let source = if format == wgpu::TextureFormat::Rgba32Float {
             SHADER_SOURCE.replace("rgba16float", "rgba32float")
         } else {
@@ -154,7 +162,7 @@ impl LocalProGradingPass {
             module: &module,
             entry_point: Some("main"),
             compilation_options: Default::default(),
-            cache: None,
+            cache,
         });
         Self {
             pipeline,

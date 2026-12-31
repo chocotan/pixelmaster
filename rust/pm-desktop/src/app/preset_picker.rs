@@ -5,8 +5,9 @@ use super::{workspace::InspectorTab, Desktop, PhotoEntry};
 use crate::{
     i18n::{is_en, tr, tr_str},
     icons,
-    layout::{INSET, INSPECTOR_CONTENT, PANEL_FOOTER},
+    layout::{INSET, INSPECTOR_CONTENT},
     library::widgets::{truncate, Palette},
+    style,
     widgets::{at, button_with_id, editing_text, line, Look},
 };
 use anyhow::{ensure, Result};
@@ -979,25 +980,44 @@ impl Desktop {
     pub(super) fn preset_panel(&mut self, ui: &mut Ui, p: Palette) {
         let ctx = ui.ctx().clone();
         let r = ui.max_rect();
-        let bottom = r.height() - PANEL_FOOTER;
-        line(
-            ui,
-            r.min + vec2(0., bottom),
-            r.min + vec2(r.width(), bottom),
-        );
+        let bottom = r.height() - 8.;
+        line(ui, r.min + vec2(0., 44.), r.min + vec2(r.width(), 44.));
 
-        // Header actions: [导入] + [刷新]
-        let refresh_w = if is_en() { 72. } else { 58. };
-        let import_w = if is_en() { 68. } else { 58. };
-        let refresh_rect = at(r, r.width() - INSET - refresh_w, 14., refresh_w, 30.);
-        let import_rect = at(r, refresh_rect.left() - r.left() - import_w - 4., 14., import_w, 30.);
+        // Header actions: [+ 保存] + [导入] + [刷新]
+        let has_photo = self.photo().is_some();
+        let refresh_w = if is_en() { 64. } else { 54. };
+        let import_w = if is_en() { 62. } else { 54. };
+        let save_w = if is_en() { 56. } else { 54. };
+        let refresh_rect = at(r, r.width() - INSET - refresh_w, 11., refresh_w, 26.);
+        let import_rect = at(r, refresh_rect.left() - r.left() - import_w - 4., 11., import_w, 26.);
+        let save_rect = at(r, import_rect.left() - r.left() - save_w - 4., 11., save_w, 26.);
+        let save_look = if has_photo && !self.editor.tool_pending {
+            Look::Box
+        } else {
+            Look::Off
+        };
+        if button_with_id(
+            ui,
+            ui.id().with("preset-save"),
+            save_rect,
+            "plus",
+            if is_en() { "Save" } else { "保存" },
+            "保存预设",
+            save_look,
+        )
+        .clicked()
+            && has_photo
+            && !self.editor.tool_pending
+        {
+            self.workspace.preset_name = Some(String::new());
+        }
         if button_with_id(
             ui,
             ui.id().with("preset-import"),
             import_rect,
             "file-up",
             "导入",
-            "导入外部 .pmpreset 预设文件",
+            "导入外部 .pmpreset 或 Lightroom .xmp 预设",
             Look::Flat,
         )
         .clicked()
@@ -1023,11 +1043,11 @@ impl Desktop {
             INSET,
             52.,
             r.width() - INSET - 1.,
-            (bottom - 54.).max(1.),
+            (bottom - 52.).max(1.),
         )));
         area.set_clip_rect(area.max_rect());
 
-        if self.photo().is_none() {
+        if !has_photo {
             area.weak(tr("请先打开一张照片。"));
             return;
         }
@@ -1078,29 +1098,16 @@ impl Desktop {
         // 2. Filter Tabs (全部 | 调色 | 美颜 | 内置 | 收藏)
         let (tab_strip, _) = area
             .allocate_exact_size(vec2(INSPECTOR_CONTENT, 28.), Sense::hover());
-        area.painter().rect_filled(tab_strip, 6, p.raised);
-        let tab_w = (tab_strip.width() - 6.) / FilterTab::ALL.len() as f32;
-        for (i, tab) in FilterTab::ALL.into_iter().enumerate() {
-            let rect = at(tab_strip, 3. + i as f32 * tab_w, 3., tab_w, 22.);
-            let look = if filter == tab {
-                Look::Segment
-            } else {
-                Look::Flat
-            };
-            let tab_id = area.id().with(("preset-tab", i));
-            if button_with_id(
-                &mut area,
-                tab_id,
-                rect,
-                "",
-                tab.label(),
-                tab.label(),
-                look,
-            )
-            .clicked()
-            {
-                filter = tab;
-            }
+        let tab_labels: Vec<&str> = FilterTab::ALL.iter().map(|t| t.label()).collect();
+        let mut filter_idx = FilterTab::ALL.iter().position(|t| *t == filter).unwrap_or(0);
+        if p.segmented(
+            &area,
+            tab_strip,
+            area.id().with("preset-filter-tabs"),
+            &tab_labels,
+            &mut filter_idx,
+        ) {
+            filter = FilterTab::ALL[filter_idx];
         }
         area.add_space(6.);
 
@@ -1139,9 +1146,9 @@ impl Desktop {
                 active.applied_params_json != cur_json || active.applied_curves != cur_photo_curves
             };
             let card_frame = egui::Frame::new()
-                .fill(p.selected)
-                .stroke(Stroke::new(1.0_f32, p.accent.gamma_multiply(0.55)))
-                .corner_radius(7)
+                .fill(p.chip_selected_bg)
+                .stroke(Stroke::new(1.0_f32, p.chip_selected_border))
+                .corner_radius(style::R_MD)
                 .inner_margin(egui::Margin::symmetric(10, 8));
             card_frame.show(&mut area, |ui| {
                 ui.set_width(INSPECTOR_CONTENT - 20.);
@@ -1479,16 +1486,26 @@ impl Desktop {
         self.restore_hover_preview_if_needed(ctx, true);
         let Some(paths) = FileDialog::new()
             .set_title(tr("导入预设文件"))
-            .add_filter(tr("PixelMaster 预设"), &["pmpreset"])
+            .add_filter(tr("预设文件 (.pmpreset / Lightroom .xmp)"), &["pmpreset", "xmp"])
             .pick_files()
         else {
             return;
         };
         let mut imported = 0usize;
+        let mut warn_count = 0usize;
+        let mut first_warn: Option<String> = None;
         let mut failed = Vec::new();
         for src in paths {
-            match presets::import_file(&src) {
-                Ok(_) => imported += 1,
+            match presets::import_file_with_warnings(&src) {
+                Ok((_, _, warnings)) => {
+                    imported += 1;
+                    if !warnings.is_empty() {
+                        warn_count += warnings.len();
+                        if first_warn.is_none() {
+                            first_warn = warnings.into_iter().next();
+                        }
+                    }
+                }
                 Err(err) => failed.push(format!(
                     "{}: {err:#}",
                     src.file_name().unwrap_or_default().to_string_lossy()
@@ -1498,7 +1515,19 @@ impl Desktop {
         if imported > 0 {
             self.reload_presets_with_ctx(ctx);
             self.notify(if is_en() {
-                format!("Imported {imported} preset(s)")
+                if warn_count > 0 {
+                    format!("Imported {imported} preset(s) · {warn_count} XMP compatibility note(s)")
+                } else {
+                    format!("Imported {imported} preset(s)")
+                }
+            } else if warn_count > 0 {
+                format!(
+                    "已导入 {imported} 个预设 · {warn_count} 条 XMP 兼容提示{}",
+                    first_warn
+                        .as_deref()
+                        .map(|w| format!("（{w}）"))
+                        .unwrap_or_default()
+                )
             } else {
                 format!("已导入 {imported} 个预设")
             });
@@ -1740,20 +1769,20 @@ fn render_preset_card(
     let card_hovered = ui.rect_contains_pointer(rect);
 
     let bg = if active {
-        p.selected
+        p.chip_selected_bg
     } else if card_hovered {
         p.hover
     } else {
-        p.inset
+        p.chip_bg
     };
     let border = if active {
-        Stroke::new(1.25_f32, p.selected_border)
-    } else if card_hovered {
-        Stroke::new(1.0_f32, p.strong)
+        Stroke::new(1.0_f32, p.chip_selected_border)
+    } else if p.light {
+        Stroke::new(1.0_f32, if card_hovered { p.strong } else { p.line_subtle })
     } else {
-        Stroke::new(1.0_f32, p.line_subtle)
+        Stroke::NONE
     };
-    ui.painter().rect(rect, 6, bg, border, StrokeKind::Inside);
+    ui.painter().rect(rect, style::R_MD, bg, border, StrokeKind::Inside);
 
     // Visual preview swatch on the left (46x32).
     let swatch_rect = Rect::from_min_size(pos2(rect.left() + 8., rect.center().y - 16.), vec2(46., 32.));
@@ -1914,7 +1943,12 @@ fn paint_preset_swatch(
     thumb: Option<egui::load::SizedTexture>,
 ) {
     let painter = ui.painter();
-    painter.rect(rect, 4, p.stage, Stroke::new(1.0_f32, p.line), StrokeKind::Inside);
+    let swatch_stroke = if p.light {
+        Stroke::new(1.0_f32, p.line_subtle)
+    } else {
+        Stroke::NONE
+    };
+    painter.rect(rect, style::R_XS, p.stage, swatch_stroke, StrokeKind::Inside);
 
     let preset = entry.preset();
     if preset.has_color() {

@@ -8,6 +8,48 @@ pub(crate) fn ensure(session: &mut Session, params: &AdjustParams) -> Result<()>
         "AI denoise amount must be finite and in 0..100"
     );
     let amount = if params.ai_denoise_amount == 0. { 0. } else { params.ai_denoise_amount / 100. };
+    if let Some(source_path_early) = session
+        .doc
+        .path
+        .clone()
+        .filter(|p| pm_engine::raw::is_xtrans_raw(p))
+    {
+        if amount == 0. {
+            if !session.sync.raw_owned.xtrans_active {
+                return Ok(());
+            }
+            if let Some(orig) = session.doc.decoded.as_ref().cloned() {
+                if let Some(engine) = session.engine.as_ref() {
+                    engine.load_source(&orig)?;
+                }
+            }
+            session.sync.raw_owned.xtrans_active = false;
+            return Ok(());
+        }
+        session.raw_denoise_readiness()?;
+        session.configure_ai_runtime()?;
+        let catalog = crate::ModelCatalogSnapshot::capture_runtime()?;
+        let _catalog = catalog.enter();
+        let weights = catalog
+            .verified_runtime_path(session.config.models()?, "xtrans_fast")
+            .or_else(|_| catalog.verified_runtime_path(session.config.models()?, "xtrans_best"))?;
+        let mosaic = pm_engine::raw::acquire_raw_mosaic(&source_path_early)?;
+        let mut runner = if session.config.backend == Backend::Cpu {
+            pm_ai::denoise::GreycardXTransDenoise::new_cpu(
+                weights.to_str().context("X-Trans model path UTF-8")?,
+            )?
+        } else {
+            pm_ai::denoise::GreycardXTransDenoise::new(
+                weights.to_str().context("X-Trans model path UTF-8")?,
+            )?
+        };
+        let denoised = Arc::new(runner.denoise_mosaic(&mosaic, amount)?);
+        if let Some(engine) = session.engine.as_ref() {
+            engine.load_source(&denoised)?;
+        }
+        session.sync.raw_owned.xtrans_active = true;
+        return Ok(());
+    }
     // Zero must replay a previously accepted source before the legacy early return.
     if amount == 0. && session.sync.raw_owned.accepted.is_none() {
         return Ok(());

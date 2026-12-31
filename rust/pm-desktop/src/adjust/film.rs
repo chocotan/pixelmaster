@@ -16,8 +16,9 @@ use std::path::Path;
 
 use super::{
     slider::ResetSlider,
-    widgets::{box_fill, row, Palette},
+    widgets::row,
 };
+use crate::library::widgets::Palette;
 
 const FILM_CAT_ID: &str = "pm-film-sim-category";
 const FILM_STATUS_ID: &str = "pm-film-sim-status";
@@ -569,7 +570,7 @@ pub(super) fn color_match(ui: &mut Ui, photo: &mut PhotoEntry) -> bool {
         std::thread::Builder::new()
             .name("pm-color-match-pick".into())
             .spawn(move || {
-                let res = if let Some(path) = FileDialog::new()
+                let picked = FileDialog::new()
                     .set_title(tr("选择追色参考图"))
                     .add_filter(
                         tr("照片和 RAW 文件"),
@@ -578,8 +579,8 @@ pub(super) fn color_match(ui: &mut Ui, photo: &mut PhotoEntry) -> bool {
                             "raf", "orf", "rw2",
                         ],
                     )
-                    .pick_file()
-                {
+                    .pick_file();
+                let res = if let Some(path) = picked {
                     match ColorMatchStats::from_image_file(&path) {
                         Ok(stats) => Ok((stats, path.to_string_lossy().into_owned())),
                         Err(err) => Err(format!("{err:#}")),
@@ -621,7 +622,17 @@ pub(super) fn color_match(ui: &mut Ui, photo: &mut PhotoEntry) -> bool {
 
         let s = photo.params.color_match_stats;
         let badge = row(ui, 24.0);
-        box_fill(ui, badge, palette.inset, palette.line);
+        ui.painter().rect(
+            badge,
+            crate::style::R_XS,
+            palette.chip_bg,
+            if palette.light {
+                egui::Stroke::new(1.0_f32, palette.line_subtle)
+            } else {
+                egui::Stroke::NONE
+            },
+            egui::StrokeKind::Inside,
+        );
         let summary = if photo.color_match_ref_path().is_some() {
             format!(
                 "AI 空间追色 · Lab L* {:.0}–{:.0} · a* {:+.1} · b* {:+.1}",

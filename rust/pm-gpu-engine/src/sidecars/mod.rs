@@ -10,6 +10,7 @@ pub(crate) mod optical_lut;
 mod person_mask;
 pub(crate) mod portrait;
 mod portrait_pose;
+pub(crate) mod relight;
 pub(crate) mod repair;
 mod warp_engine;
 #[cfg(test)]
@@ -55,6 +56,7 @@ pub(crate) struct SidecarStore {
     pro_grading_revision: u64,
     warp: warp_runtime::WarpRuntime,
     optical: optical_lut::OpticalLutSlot,
+    relight: relight::RelightSidecarSlot,
     repair: repair::RepairStore,
 }
 impl Default for SidecarStore {
@@ -79,6 +81,7 @@ impl Default for SidecarStore {
             pro_grading_revision: 0,
             warp: warp_runtime::WarpRuntime::default(),
             optical: optical_lut::OpticalLutSlot::default(),
+            relight: relight::RelightSidecarSlot::default(),
             repair: repair::RepairStore::default(),
         }
     }
@@ -94,12 +97,14 @@ impl SidecarStore {
             + self.custom_rasters_gpu.as_ref().map_or(0, wgpu::Buffer::size)
             + self.color.bytes()
             + self.optical.bytes()
+            + self.relight.bytes()
             + self.repair.bytes()
     }
     pub fn reset(&mut self, source: (u64, u64), pool: &mut TexturePool) -> Result<()> {
         self.trim(pool)?;
         self.warp.slot.reset(source.0, pool)?;
         self.optical.reset();
+        self.relight.reset();
         self.source = Some(source);
         self.revision = 0;
         self.ai = MaskSlot::fallback();
@@ -124,6 +129,7 @@ impl SidecarStore {
         self.portrait.trim();
         self.warp.slot.trim(pool);
         self.optical.trim();
+        self.relight.trim();
         self.color.trim();
         self.repair.gpu = None;
         self.ai.gpu = None;

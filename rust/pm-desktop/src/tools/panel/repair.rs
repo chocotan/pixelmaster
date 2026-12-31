@@ -17,8 +17,9 @@ impl Tools {
     ) -> Option<Action> {
         let stamp = tool == Tool::Stamp;
         if !stamp {
-            if choices(
+            if segmented_choice(
                 ui,
+                "repair-mode",
                 &mut self.repair,
                 [
                     (RepairMode::Spot, "污点修复"),
@@ -38,19 +39,26 @@ impl Tools {
         group(ui, "画笔", |ui| {
             if stamp {
                 caption(ui, "混合模式");
-                ui.add_space(6.);
-                choices(
+                ui.add_space(4.);
+                pills(
                     ui,
                     &mut self.blend,
                     [
                         (Blend::Normal, "正常"),
                         (Blend::Multiply, "叠底"),
                         (Blend::Screen, "滤色"),
+                    ],
+                );
+                ui.add_space(4.);
+                pills(
+                    ui,
+                    &mut self.blend,
+                    [
                         (Blend::Darken, "变暗"),
                         (Blend::Lighten, "变亮"),
                     ],
                 );
-                ui.add_space(12.);
+                ui.add_space(10.);
             }
             slider(ui, "画笔大小", &mut self.repair_size, 1.0..=250.0, 24., 0);
             ui.add_space(12.);

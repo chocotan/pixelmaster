@@ -2,6 +2,7 @@ use super::Desktop;
 use crate::{
     i18n::{is_en, tr, tr_str},
     library::widgets::Palette,
+    style::{self, COMMAND_KEY},
     widgets::{button, button_with_id, line, Look},
 };
 use egui::{vec2, Rect, StrokeKind, Ui};
@@ -192,7 +193,7 @@ impl Desktop {
         if button_with_id(
             ui,
             ui.id().with("top-undo"),
-            right(r, 244., 30.),
+            right(r, 266., 30.),
             "undo-2",
             "",
             &undo_hint,
@@ -216,7 +217,7 @@ impl Desktop {
         if button_with_id(
             ui,
             ui.id().with("top-redo"),
-            right(r, 212., 30.),
+            right(r, 234., 30.),
             "redo-2",
             "",
             &redo_hint,
@@ -228,7 +229,7 @@ impl Desktop {
         }
         let history = button(
             ui,
-            right(r, 184., 22.),
+            right(r, 202., 22.),
             "chevron-down",
             "",
             "撤销 / 重做 / 历史记录",
@@ -238,17 +239,21 @@ impl Desktop {
         if history.clicked() {
             ui.memory_mut(|m| m.toggle_popup(id));
         }
+        let p = Palette::get(ui.ctx());
         egui::popup::popup_below_widget(
             ui,
             id,
             &history,
             egui::PopupCloseBehavior::CloseOnClick,
-            |ui| self.history_menu_items(ui, ready, can_undo),
+            |ui| {
+                p.popup(ui);
+                self.history_menu_items(ui, ready, can_undo);
+            },
         );
     }
 
     fn history_menu_items(&mut self, ui: &mut Ui, ready: bool, can_undo: bool) {
-        ui.set_min_width(184.);
+        ui.set_min_width(196.);
         ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
         if history_menu_row(ui, can_undo, "撤销", Some("Ctrl + Z")) {
             self.history(HistoryAction::Undo);
@@ -257,7 +262,15 @@ impl Desktop {
         if history_menu_row(ui, can_redo, "重做", Some("Ctrl + Shift + Z")) {
             self.history(HistoryAction::Redo);
         }
-        ui.separator();
+        let p = Palette::get(ui.ctx());
+        let (sep_r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 7.), egui::Sense::hover());
+        ui.painter().line_segment(
+            [
+                egui::pos2(sep_r.left() + 8., sep_r.center().y),
+                egui::pos2(sep_r.right() - 8., sep_r.center().y),
+            ],
+            (1.0, p.line_subtle),
+        );
         if history_menu_row(ui, self.photo().is_some(), "历史记录", None)
             && self.finish_exclusive_activity(true)
         {
@@ -273,7 +286,7 @@ impl Desktop {
 }
 
 fn history_menu_row(ui: &mut Ui, enabled: bool, label: &str, shortcut: Option<&str>) -> bool {
-    let width = ui.available_width().max(184.);
+    let width = ui.available_width().max(196.);
     let (rect, response) = ui.allocate_exact_size(
         vec2(width, 28.),
         if enabled {
@@ -282,26 +295,27 @@ fn history_menu_row(ui: &mut Ui, enabled: bool, label: &str, shortcut: Option<&s
             egui::Sense::hover()
         },
     );
+    let p = Palette::get(ui.ctx());
     if enabled && response.hovered() {
         ui.painter()
-            .rect_filled(rect, 4., ui.visuals().widgets.hovered.weak_bg_fill);
+            .rect_filled(rect.shrink2(vec2(4., 1.)), style::R_XS, p.hover);
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
     }
-    let p = Palette::get(ui.ctx());
     let text_color = if enabled { p.text } else { p.muted };
     let shortcut_color = if enabled { p.subtle } else { p.muted };
     ui.painter().text(
-        rect.left_center() + vec2(8., 0.),
+        rect.left_center() + vec2(12., 0.),
         egui::Align2::LEFT_CENTER,
         tr_str(label).as_ref(),
-        egui::FontId::proportional(12.),
+        egui::FontId::proportional(12.5),
         text_color,
     );
     if let Some(shortcut) = shortcut {
+        let sc = shortcut.replace("Ctrl", COMMAND_KEY);
         ui.painter().text(
-            rect.right_center() - vec2(8., 0.),
+            rect.right_center() - vec2(12., 0.),
             egui::Align2::RIGHT_CENTER,
-            shortcut,
+            sc,
             egui::FontId::proportional(11.),
             shortcut_color,
         );

@@ -97,11 +97,15 @@ pub fn shader_source_from_components(source:&str)->Result<String> {
 pub struct DcpPass { pipeline:wgpu::ComputePipeline, payload:wgpu::Buffer, profile:Arc<PreparedDcp> }
 impl DcpPass {
     pub fn new(device:&wgpu::Device,queue:&wgpu::Queue,profile:Arc<PreparedDcp>)->Result<Self> {
+        Self::new_cached(device, queue, profile, None)
+    }
+
+    pub fn new_cached(device:&wgpu::Device,queue:&wgpu::Queue,profile:Arc<PreparedDcp>,cache:Option<&wgpu::PipelineCache>)->Result<Self> {
         ensure!(profile.payload_bytes()<=u64::from(device.limits().max_storage_buffer_binding_size),"DCP payload exceeds device typed storage limit");
         let source=actual_shader_source();
         let module=device.create_shader_module(wgpu::ShaderModuleDescriptor{label:Some("complete RAW DCP"),source:wgpu::ShaderSource::Wgsl(source.into())});
         let pipeline=device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor{label:Some("complete RAW DCP"),layout:None,module:&module,
-            entry_point:Some("main"),compilation_options:Default::default(),cache:None});
+            entry_point:Some("main"),compilation_options:Default::default(),cache});
         let payload=device.create_buffer(&wgpu::BufferDescriptor{label:Some("budgeted DCP typed storage"),size:profile.payload_bytes(),
             usage:wgpu::BufferUsages::STORAGE|wgpu::BufferUsages::COPY_DST,mapped_at_creation:false});
         queue.write_buffer(&payload,0,bytemuck::cast_slice(&profile.payload));

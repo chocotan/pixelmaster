@@ -3,6 +3,7 @@ use crate::{
     adjust::slider,
     layout::INSET,
     library::widgets::{icon, target, text, truncate, Palette},
+    style,
     widgets::{button, line, Look},
 };
 use egui::{vec2, Align2, FontId, Rect, Ui, UiBuilder};
@@ -81,15 +82,25 @@ fn cells<const N: usize>(r: Rect, gap: f32) -> [Rect; N] {
 }
 
 fn choice(ui: &mut Ui, r: Rect, icon: &str, label: &str, hint: &str, active: bool) -> bool {
-    button(
-        ui,
-        r,
-        icon,
-        label,
-        hint,
-        if active { Look::Active } else { Look::Box },
-    )
-    .clicked()
+    let resp = if icon.is_empty() {
+        let p = Palette::get(ui.ctx());
+        let resp = p.option_pill(ui, r, label, active, true);
+        if hint.is_empty() {
+            resp
+        } else {
+            resp.on_hover_text(crate::i18n::tr_str(hint).as_ref())
+        }
+    } else {
+        button(
+            ui,
+            r,
+            icon,
+            label,
+            hint,
+            if active { Look::Active } else { Look::Box },
+        )
+    };
+    resp.clicked()
 }
 
 fn section(
@@ -101,7 +112,7 @@ fn section(
 ) -> bool {
     ui.push_id(title, |ui| {
         let p = Palette::get(ui.ctx());
-        let r = row(ui, 38.);
+        let r = row(ui, 36.);
         let clear =
             Rect::from_center_size(r.right_center() - vec2(INSET + 11., 0.), vec2(22., 22.));
         let toggle = if reset { r.with_max_x(clear.left()) } else { r };
@@ -124,11 +135,11 @@ fn section(
             14.,
             p.subtle,
         );
-        text(
-            ui,
+        ui.painter().text(
             r.left_center() + vec2(INSET + 22., 0.),
-            title,
-            14.,
+            Align2::LEFT_CENTER,
+            crate::i18n::tr_str(title).as_ref(),
+            style::medium_font(ui.ctx(), 13.5),
             p.text,
         );
         let reset_tip = if crate::i18n::is_en() {
@@ -150,8 +161,8 @@ fn section(
                     body(ui);
                 });
         }
-        let divider = row(ui, 1.);
-        ui.painter().rect_filled(divider, 0, p.line);
+        let divider = row(ui, 1.).shrink2(vec2(INSET, 0.));
+        ui.painter().rect_filled(divider, 0, p.line_subtle);
         clicked
     })
     .inner
@@ -216,6 +227,7 @@ impl Composition {
             self.error = None;
         }
         self.ruler = false;
+        self.guided_mode = false;
         self.panel.geometry_dragging = false;
         self.overlay = Default::default();
     }
@@ -257,14 +269,14 @@ impl Composition {
         let busy = self.busy();
         let r = ui.available_rect_before_wrap();
         let footer = r.with_min_y(r.bottom() - footer_height);
-        let mut head = r.with_max_y(r.top() + 48.);
+        let mut head = r.with_max_y(r.top() + 42.);
         ui.painter().rect_filled(r, 0, p.panel);
         line(ui, r.left_top(), r.left_bottom());
-        text(
-            ui,
+        ui.painter().text(
             head.left_center() + vec2(INSET, 0.),
-            "构图调整",
-            15.,
+            Align2::LEFT_CENTER,
+            crate::i18n::tr("构图调整"),
+            style::medium_font(ui.ctx(), 14.5),
             p.text,
         );
         let close =
@@ -389,11 +401,10 @@ impl Composition {
             });
         ui.spacing_mut().interact_size.y = 28.;
         ui.visuals_mut().widgets.inactive.weak_bg_fill = p.stage;
-        egui::ComboBox::from_id_salt("print")
+        let print_label = crate::i18n::tr(selected.map_or("证件照 / 冲印尺寸预设…", |s| s.0));
+        let combo = egui::ComboBox::from_id_salt("print")
             .width(ui.available_width())
-            .selected_text(crate::i18n::tr(
-                selected.map_or("证件照 / 冲印尺寸预设…", |s| s.0),
-            ))
+            .selected_text(print_label)
             .show_ui(ui, |ui| {
                 for (label, aspect) in PRINTS {
                     if ui
@@ -408,6 +419,9 @@ impl Composition {
                     }
                 }
             });
+        combo.response.widget_info(|| {
+            egui::WidgetInfo::labeled(egui::WidgetType::ComboBox, !self.busy(), print_label)
+        });
 
         ui.add_space(6.);
         let size = self
@@ -468,16 +482,16 @@ impl Composition {
         }
         let mut lost = false;
         for i in 0..2 {
-            lost |= p
-                .input(
-                    ui,
-                    rects[i],
-                    ids[i],
-                    &mut self.panel.ratio[i],
-                    hints[i],
-                    true,
-                )
-                .lost_focus();
+            let resp = p.input(
+                ui,
+                rects[i],
+                ids[i],
+                &mut self.panel.ratio[i],
+                hints[i],
+                true,
+            );
+            self.panel.ratio[i].retain(|c| c.is_ascii_digit() || c == '.');
+            lost |= resp.lost_focus();
         }
         let has_ratio_focus = ui.memory(|m| ids.iter().any(|&id| m.has_focus(id)));
         self.panel.editing_ratio = has_ratio_focus;
@@ -570,6 +584,64 @@ impl Composition {
             if button(ui, rect, icon, label, hint, Look::Box).clicked() {
                 auto = Some(mode);
             }
+        }
+        let [guided_btn, clear_btn] = cells::<2>(row(ui, 28.), 6.);
+        let guided_label = if self.guided_mode {
+            "绘制引导线…"
+        } else {
+            "引导线垂直"
+        };
+        if choice(
+            ui,
+            guided_btn,
+            "pen-line",
+            guided_label,
+            "在画面沿建筑竖边或地平线绘制 2–4 条引导线，自动求解透视矫正",
+            self.guided_mode,
+        ) {
+            self.guided_mode = !self.guided_mode;
+            if self.guided_mode {
+                self.ruler = false;
+                // Begin from unwarped reference so guide line UVs match source geometry 1:1.
+                if self.guided_lines.is_empty() {
+                    self.params.keystone_v = 0.;
+                    self.params.keystone_h = 0.;
+                    self.angle(0.);
+                }
+            }
+        }
+        let has_guides = !self.guided_lines.is_empty();
+        if button(
+            ui,
+            clear_btn,
+            "rotate-ccw",
+            "清除引导线",
+            "清除已绘制的 Guided Upright 引导线",
+            if has_guides { Look::Box } else { Look::Off },
+        )
+        .clicked()
+            && has_guides
+        {
+            self.guided_lines.clear();
+            self.guided_mode = false;
+            self.params.keystone_v = 0.;
+            self.params.keystone_h = 0.;
+            self.angle(0.);
+        }
+        if has_guides || self.guided_mode {
+            let note_r = row(ui, 18.);
+            let msg = if crate::i18n::is_en() {
+                format!("Guides: {} / 4 (draw >= 2 lines on image)", self.guided_lines.len())
+            } else {
+                format!("已绘制 {} / 4 条引导线（至少 2 条自动求解）", self.guided_lines.len())
+            };
+            truncate(
+                ui,
+                note_r,
+                &msg,
+                FontId::proportional(11.),
+                Palette::get(ui.ctx()).subtle,
+            );
         }
         let mut changed = false;
         for (label, value) in [

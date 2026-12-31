@@ -46,6 +46,8 @@ pub(crate) struct CorePipeline {
     color_native: Option<ColorPass>,
     pro_grading: Option<crate::passes::local_pro_grading::LocalProGradingPass>,
     pro_grading_f32: Option<crate::passes::local_pro_grading::LocalProGradingPass>,
+    pub(crate) relight: Option<crate::passes::portrait_relight::PortraitRelightPass>,
+    pub(crate) relight_f32: Option<crate::passes::portrait_relight::PortraitRelightPass>,
     tone_fields: ToneFieldsPass,
     resources: CoreResources,
     local: local::LocalStage,
@@ -57,6 +59,7 @@ pub(crate) struct CorePipeline {
     transfer_l3: Option<crate::passes::retouch_composite::TransferL3Pass>,
     transfer_l3_f32: Option<crate::passes::retouch_composite::TransferL3Pass>,
     active_optical_lut: Option<crate::sidecars::optical_lut::ActiveOpticalLut>,
+    pub(crate) active_relight: Option<crate::sidecars::relight::ActiveRelightSidecar>,
 }
 pub(crate) struct DerivedCoreResources {
     resources: CoreResources,
@@ -78,6 +81,7 @@ impl CorePipeline {
     pub const IMMUTABLE_ASSET_BYTES: u64 =
         TonePass::IMMUTABLE_ASSET_BYTES + GeometryPass::IMMUTABLE_ASSET_BYTES + 64 + 16;
 
+    #[allow(dead_code)]
     pub fn new(device: &wgpu::Device) -> Result<Self> {
         Self::new_cached(device, None)
     }
@@ -104,6 +108,8 @@ impl CorePipeline {
             color_native: None,
             pro_grading: None,
             pro_grading_f32: None,
+            relight: None,
+            relight_f32: None,
             tone_fields: ToneFieldsPass::new_cached(device, cache),
             resources: CoreResources::default(),
             local: local::LocalStage::new_cached(device, cache),
@@ -115,6 +121,7 @@ impl CorePipeline {
             transfer_l3: None,
             transfer_l3_f32: None,
             active_optical_lut: None,
+            active_relight: None,
         })
     }
 
@@ -180,6 +187,34 @@ impl CorePipeline {
             }
             if self.color_native.is_none() {
                 self.color_native = Some(ColorPass::new_native_hdr_cached(device, cache)?);
+                warmed += 1;
+            }
+            if self.relight.is_none() {
+                pool.reserve_pipeline_asset_delta(
+                    crate::passes::portrait_relight::PortraitRelightPass::IMMUTABLE_ASSET_BYTES,
+                )?;
+                self.relight = Some(
+                    crate::passes::portrait_relight::PortraitRelightPass::new_for_format_cached(
+                        device,
+                        &ctx.queue,
+                        wgpu::TextureFormat::Rgba16Float,
+                        cache,
+                    ),
+                );
+                warmed += 1;
+            }
+            if self.relight_f32.is_none() {
+                pool.reserve_pipeline_asset_delta(
+                    crate::passes::portrait_relight::PortraitRelightPass::IMMUTABLE_ASSET_BYTES,
+                )?;
+                self.relight_f32 = Some(
+                    crate::passes::portrait_relight::PortraitRelightPass::new_for_format_cached(
+                        device,
+                        &ctx.queue,
+                        wgpu::TextureFormat::Rgba32Float,
+                        cache,
+                    ),
+                );
                 warmed += 1;
             }
 
@@ -264,6 +299,13 @@ impl CorePipeline {
         self.local.clear(pool);
         self.portrait.clear(pool);
         self.active_optical_lut = None;
+        self.active_relight = None;
+        if let Some(p) = &self.relight {
+            p.clear_cache();
+        }
+        if let Some(p) = &self.relight_f32 {
+            p.clear_cache();
+        }
     }
     pub(crate) fn roi(params: &RenderParams) -> NodeRoi {
         let g = &params.geometry;
@@ -354,13 +396,18 @@ impl CorePipeline {
             store.validate_display_optical_lut(source.identity)?;
         } else {
             store.ensure_optical_lut(ctx, pool, source.identity)?;
+            if params.relight.is_active() {
+                store.ensure_relight_sidecar(ctx, pool, source.identity)?;
+            }
         }
         self.active_optical_lut = store.optical_lut_snapshot();
+        self.active_relight = store.relight_snapshot();
         let result = self.run_with_target_mode(
             ctx, pool, graph, staging, source, params, curves, Some(store), records,
             Some(local_color), portrait, roi, None, None, None, target_mode,
         );
         self.active_optical_lut = None;
+        self.active_relight = None;
         result
     }
     #[allow(clippy::too_many_arguments)]
@@ -382,7 +429,11 @@ impl CorePipeline {
         keep_texture: Option<&crate::passes::retouch_composite::RetouchKeepTextureStage<'_>>,
     ) -> Result<GpuFrame> {
         store.ensure_optical_lut(ctx, pool, source.identity)?;
+        if params.relight.is_active() {
+            store.ensure_relight_sidecar(ctx, pool, source.identity)?;
+        }
         self.active_optical_lut = store.optical_lut_snapshot();
+        self.active_relight = store.relight_snapshot();
         let result = self.run_with_retouch_and_keep_texture(
             ctx,
             pool,
@@ -402,6 +453,7 @@ impl CorePipeline {
             None,
         );
         self.active_optical_lut = None;
+        self.active_relight = None;
         result?.into_sdr()
     }
     pub fn render_hdr_with_local_roi(
@@ -414,10 +466,15 @@ impl CorePipeline {
     ) -> Result<GpuFloatFrame> {
         output::validate_hdr(output, hdr)?;
         store.ensure_optical_lut(ctx, pool, source.identity)?;
+        if params.relight.is_active() {
+            store.ensure_relight_sidecar(ctx, pool, source.identity)?;
+        }
         self.active_optical_lut = store.optical_lut_snapshot();
+        self.active_relight = store.relight_snapshot();
         let result = self.run(ctx, pool, graph, staging, source, params, curves, Some(store), records,
             Some(local_color), portrait, roi, Some((output, hdr)));
         self.active_optical_lut = None;
+        self.active_relight = None;
         result?.into_hdr(output)
     }
     #[cfg(test)]

@@ -2,7 +2,11 @@
 use crate::{AdjustParams, AsShotWb, DecodedImage, SourceEncoding};
 use anyhow::{ensure, Result};
 use pm_gpu_engine::uniforms::{
-    denoise::DenoiseParams, geometry::GeometryParams, tone::ToneParams, RenderParams,
+    denoise::DenoiseParams,
+    geometry::GeometryParams,
+    relight::{RelightLightGpu, RelightParams},
+    tone::ToneParams,
+    RenderParams,
 };
 
 #[cfg(test)]
@@ -299,20 +303,140 @@ pub(crate) fn pack_with_geometry_for_output(
         dehaze: p.dehaze,
         tone_high_ev: 0.0,
         input_origin: [pm_gpu_engine::passes::s2_denoise_dehaze::DENOISE_HALO; 2],
-        padding: [0; 2],
+        // padding[1] carries defringe_amount * 100 (0..=10000) for S2 axial defringe pre-filter.
+        padding: [0, (p.defringe_amount.clamp(0.0, 100.0) * 100.0).round() as u32],
     };
     let tone = pack_tone(p, source, output == pm_gpu_engine::export::ExportFormat::SdrRgba8);
     let color = color::pack(p, source, out_width, out_height);
+    let relight = pack_relight(p, source.width, source.height);
     geometry.validate([out_width, out_height])?;
     denoise.validate()?;
     tone.validate()?;
     color.validate()?;
+    relight.validate()?;
     Ok(RenderParams {
         geometry,
         denoise,
         tone,
         color,
+        relight,
     })
+}
+
+#[inline]
+fn ui_xy_to_source_xy(dx_ui: f32, dy_ui: f32, crop: &crate::crop::CropSettings) -> [f32; 2] {
+    let mut du = dx_ui;
+    let mut dv = -dy_ui;
+    if crop.flip_h {
+        du = -du;
+    }
+    if crop.flip_v {
+        dv = -dv;
+    }
+    let (du, dv) = match crop.quarter_turns & 3 {
+        1 => (dv, -du),
+        2 => (-du, -dv),
+        3 => (-dv, du),
+        _ => (du, dv),
+    };
+    let (sin, cos) = (-crop.straighten.to_radians() as f32).sin_cos();
+    let su = cos * du - sin * dv;
+    let sv = sin * du + cos * dv;
+    [su, -sv]
+}
+
+pub(crate) fn pack_relight(p: &AdjustParams, source_width: u32, source_height: u32) -> RelightParams {
+    let master_amount = if p.is_relight_active() {
+        (p.relight_amount / 100.0).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let ambient_scale = (p.relight_ambient / 100.0).clamp(0.0, 2.0);
+    let bg_dim = (p.relight_bg_dim / 100.0).clamp(0.0, 1.0);
+    let delight = (p.relight_delight / 100.0).clamp(0.0, 1.0);
+    let sss = (p.relight_sss / 100.0).clamp(0.0, 1.0);
+    let normal_strength = (p.relight_normal_strength / 100.0).clamp(0.0, 2.0);
+    let ao = (p.relight_ao / 100.0).clamp(0.0, 1.0);
+
+    let aspect = (source_width.max(1) as f32) / (source_height.max(1) as f32);
+    let tan_half_fov = 0.42_f32;
+    let near_z = 0.6_f32;
+    let far_z = 3.2_f32;
+    let d_anchor = 0.85_f32;
+    let z_anchor = 1.0 / ((1.0 - d_anchor) / far_z + d_anchor / near_z);
+
+    let anchor = p.relight_anchor.unwrap_or([0.5, 0.42, 0.35, 0.0]);
+    let cx = anchor[0].clamp(0.0, 1.0);
+    let cy = anchor[1].clamp(0.0, 1.0);
+    let face_h = anchor[2].clamp(0.08, 0.90);
+    let ndc_x = cx * 2.0 - 1.0;
+    let ndc_y = 1.0 - cy * 2.0;
+    let anchor_pos = [
+        ndc_x * aspect * tan_half_fov * z_anchor,
+        ndc_y * tan_half_fov * z_anchor,
+        -z_anchor,
+    ];
+    let face_scale = (face_h * 2.0 * tan_half_fov * z_anchor).max(0.20);
+
+    let mut lights = [RelightLightGpu::default(); 4];
+    for (dst, slot) in lights.iter_mut().zip(p.relight_lights.iter()) {
+        if !slot.enabled || slot.kind == 0 || slot.intensity <= 1e-3 {
+            continue;
+        }
+        let az = slot.azimuth.clamp(-180.0, 180.0).to_radians();
+        let el = slot.elevation.clamp(-75.0, 85.0).to_radians();
+        let dir_ui = [el.cos() * az.sin(), el.sin(), el.cos() * az.cos()];
+        let [dx_src, dy_src] = ui_xy_to_source_xy(dir_ui[0], dir_ui[1], &p.crop);
+        let dir = [dx_src, dy_src, dir_ui[2]];
+        let radius = slot.distance.clamp(0.3, 3.0) * 1.45;
+        let pos = [
+            anchor_pos[0] + dir[0] * radius,
+            anchor_pos[1] + dir[1] * radius,
+            anchor_pos[2] + dir[2] * radius,
+        ];
+        let [tx_src, ty_src] =
+            ui_xy_to_source_xy(slot.target_offset[0], -slot.target_offset[1], &p.crop);
+        let target = [
+            anchor_pos[0] + tx_src * face_scale,
+            anchor_pos[1] + ty_src * face_scale,
+            anchor_pos[2],
+        ];
+        let dx = target[0] - pos[0];
+        let dy = target[1] - pos[1];
+        let dz = target[2] - pos[2];
+        let len = (dx * dx + dy * dy + dz * dz).sqrt().max(1e-5);
+        let aim = [dx / len, dy / len, dz / len];
+
+        let outer_rad = (slot.cone_angle.clamp(15.0, 120.0) * 0.65).to_radians();
+        let soft = (slot.softness / 100.0).clamp(0.0, 1.0);
+        let inner_rad = outer_rad * (1.0 - 0.85 * soft.max(0.35)).clamp(0.08, 0.90);
+        let rgb = crate::relight_light_linear_rgb(slot.kelvin, slot.color_hue, slot.color_sat);
+        let intensity = (slot.intensity / 100.0).clamp(0.0, 2.0) * 1.4;
+        let kind_f = match slot.kind {
+            1..=4 => slot.kind as f32,
+            _ => 1.0,
+        };
+
+        *dst = RelightLightGpu {
+            pos_type: [pos[0], pos[1], pos[2], kind_f],
+            color_intensity: [rgb[0], rgb[1], rgb[2], intensity],
+            dir_outer: [aim[0], aim[1], aim[2], outer_rad.cos()],
+            cone_shadow: [
+                inner_rad.cos(),
+                soft,
+                (slot.shadow / 100.0).clamp(0.0, 1.0),
+                (slot.falloff / 100.0).clamp(0.0, 1.0),
+            ],
+        };
+    }
+
+    RelightParams {
+        global_ctrl: [master_amount, ambient_scale, bg_dim, delight],
+        surface_ctrl: [sss, 0.5, normal_strength, ao],
+        region: [0.0, 0.0, 1.0, 1.0],
+        camera: [aspect, tan_half_fov, near_z, far_z],
+        lights,
+    }
 }
 
 fn pack_tone(p: &AdjustParams, source: GpuSourceInfo, sdr: bool) -> ToneParams {
@@ -320,7 +444,25 @@ fn pack_tone(p: &AdjustParams, source: GpuSourceInfo, sdr: bool) -> ToneParams {
     let temp = if p.kelvin > 0.0 { 0.0 } else { p.temperature };
     let override_wb = temp.abs() > 1e-5 || p.tint.abs() > 1e-5;
     let wb = crate::native_wb_tables::native_wb_matrix(temp, p.tint);
-    let (calibration, enabled) = crate::calibration_matrix(p);
+    let use_calib_v2 = p.calibration_version >= 1;
+    let (calibration, enabled) = if use_calib_v2 {
+        crate::calibration_matrix_v2(p)
+    } else {
+        crate::calibration_matrix(p)
+    };
+    let use_ohno_wb = p.wb_model_version >= 1;
+    let ohno_xy = if use_ohno_wb {
+        let raw = p.kelvin > 0.0;
+        let k = if raw {
+            p.kelvin.clamp(1667.0, 25000.0)
+        } else {
+            let rel_t = (p.temperature / 100.0).clamp(-1.0, 1.0);
+            1_000_000.0 / (1_000_000.0 / 5250.0 - 80.0 * rel_t)
+        };
+        crate::wb_ohno::ohno_xy_for_shader(k, p.tint)
+    } else {
+        [0.0, 0.0]
+    };
     let mut tone = ToneParams {
         basic: [
             (p.exposure + rendition(p.sdr_brightness) / 100.0).clamp(-5.0, 5.0),
@@ -332,7 +474,7 @@ fn pack_tone(p: &AdjustParams, source: GpuSourceInfo, sdr: bool) -> ToneParams {
             (p.whites + rendition(p.sdr_whites)).clamp(-100.0, 100.0),
             p.blacks,
             p.brightness,
-            0.0,
+            p.tone_mapping_mode as f32,
         ],
         white_balance: [
             p.kelvin,
@@ -351,12 +493,17 @@ fn pack_tone(p: &AdjustParams, source: GpuSourceInfo, sdr: bool) -> ToneParams {
             p.sharpen,
             p.noise_reduction,
         ],
-        sharpen: [p.sharpen_radius, p.sharpen_detail, p.sharpen_masking, 0.0],
+        sharpen: [
+            p.sharpen_radius,
+            p.sharpen_detail,
+            p.sharpen_masking,
+            u8::from(use_ohno_wb) as f32,
+        ],
         source: [
             u8::from(source.encoding == SourceEncoding::LinearSrgb) as f32,
             (-(0.7 - source.exposure_bias.clamp(-5.0, 5.0))).exp2(),
             0.0,
-            0.0,
+            u8::from(use_calib_v2) as f32,
         ],
         ..Default::default()
     };
@@ -365,5 +512,70 @@ fn pack_tone(p: &AdjustParams, source: GpuSourceInfo, sdr: bool) -> ToneParams {
         tone.calibration[row][..3].copy_from_slice(&calibration[row]);
     }
     tone.calibration[0][3] = enabled;
+    tone.calibration[1][3] = ohno_xy[0];
+    tone.calibration[2][3] = ohno_xy[1];
     tone
+}
+
+#[cfg(test)]
+mod relight_tests {
+    use super::*;
+
+    #[test]
+    fn pack_relight_uses_source_aspect_and_inverse_crop_rotation_and_flip() {
+        let mut p = AdjustParams::default();
+        crate::apply_relight_preset(&mut p, 1);
+        p.relight_anchor = Some([0.5, 0.5, 0.35, 0.0]);
+        p.relight_lights[0].azimuth = 90.0; // Pure +X (right) in UI
+        p.relight_lights[0].elevation = 0.0;
+        p.relight_lights[0].target_offset = [0.25, 0.0]; // +X right in UI
+
+        // Base uncropped 3:2 source -> camera.x = 1.5 even when output is cropped to 9:16
+        p.crop = crate::crop::CropSettings {
+            rect: crate::crop::CropRect {
+                x: 0.25,
+                y: 0.0,
+                width: 0.375,
+                height: 1.0,
+            },
+            quarter_turns: 0,
+            straighten: 0.0,
+            flip_h: true,
+            flip_v: false,
+            ..Default::default()
+        };
+        let packed_flip = pack_relight(&p, 3000, 2000);
+        assert!((packed_flip.camera[0] - 1.5).abs() < 1e-5);
+        // Under flip_h, UI +X light becomes -X in source space relative to anchor (0, 0, -z_anchor)
+        let anchor_z = -1.0 / (0.15 / 3.2 + 0.85 / 0.6);
+        assert!(packed_flip.lights[0].pos_type[0] < -0.5);
+        assert!(packed_flip.lights[0].pos_type[1].abs() < 1e-4);
+        assert!((packed_flip.lights[0].pos_type[2] - anchor_z).abs() < 1e-4);
+        // Check target_offset under flip_h using front light (az = 0) so dx reflects offset sign cleanly
+        let mut p_front = p;
+        p_front.relight_lights[0].azimuth = 0.0;
+        let packed_front = pack_relight(&p_front, 3000, 2000);
+        assert!(packed_front.lights[0].dir_outer[0] < -0.02);
+
+        let mut p_no_off = p_front;
+        p_no_off.relight_lights[0].target_offset = [0.0, 0.0];
+        let packed_no_off = pack_relight(&p_no_off, 3000, 2000);
+        assert!(packed_no_off.lights[0].dir_outer[0].abs() < 1e-5);
+
+        // 90° CW quarter_turns = 1: right edge of rotated output (+X_ui) is top of source (+Y_src)
+        p.crop = crate::crop::CropSettings {
+            quarter_turns: 1,
+            ..Default::default()
+        };
+        let packed_rot = pack_relight(&p, 3000, 2000);
+        assert!((packed_rot.camera[0] - 1.5).abs() < 1e-5);
+        assert!(packed_rot.lights[0].pos_type[0].abs() < 1e-4);
+        assert!(packed_rot.lights[0].pos_type[1] > 0.5);
+
+        // 90° CCW quarter_turns = 3: right edge of rotated output (+X_ui) is bottom of source (-Y_src)
+        p.crop.quarter_turns = 3;
+        let packed_rot3 = pack_relight(&p, 3000, 2000);
+        assert!(packed_rot3.lights[0].pos_type[0].abs() < 1e-4);
+        assert!(packed_rot3.lights[0].pos_type[1] < -0.5);
+    }
 }

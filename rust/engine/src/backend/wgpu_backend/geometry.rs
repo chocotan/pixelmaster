@@ -52,6 +52,14 @@ impl WgpuBackend {
             self.engine.render_adjusted_to_texture(packed,sidecars,records,local_color,portrait,region,target)
         })
     }
+    pub(super) fn render_geometry_portrait_display(&self, target: &wgpu::Texture, params: &AdjustParams,
+        tile: Option<([u32; 2], [u32; 4])>) -> Result<()> {
+        let canvas = tile.map(|(size, _)| size);
+        let region = tile.map(|(_, rect)| rect);
+        self.geometry_inputs(region,Some([target.width(),target.height()]),canvas,params,|sidecars,packed,records,local_color,portrait| {
+            self.engine.render_adjusted_to_portrait_target(packed,sidecars,records,local_color,portrait,region,target)
+        })
+    }
     #[allow(clippy::too_many_arguments)]
     pub(super) fn render_geometry_display_with_l3_transfer(
         &self,
@@ -147,6 +155,14 @@ impl WgpuBackend {
                 "viewport exceeds output canvas"
             );
             packed.geometry.tile_origin = [x, y];
+            let cw = canvas_width.max(1) as f32;
+            let ch = canvas_height.max(1) as f32;
+            packed.relight.region = [
+                x as f32 / cw,
+                y as f32 / ch,
+                w as f32 / cw,
+                h as f32 / ch,
+            ];
         }
         let (effective_sidecars, lut_size) = state.effective_color_sidecars(params)?;
         BackendState::patch_color_params(&mut packed, &effective_sidecars, lut_size);

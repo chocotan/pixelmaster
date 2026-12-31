@@ -8,6 +8,8 @@ pub(in crate::retouch) struct ZoomMaterial {
     hd_rois: std::sync::OnceLock<Arc<Vec<gpu_compose::PreparedHdRoi>>>,
     #[cfg(feature = "wgpu-backend")]
     gpu: std::sync::OnceLock<Option<(wgpu::Device, gpu_compose::zoom::ZoomProjector)>>,
+    #[cfg(feature = "wgpu-backend")]
+    zoom_input: std::sync::Mutex<Option<(wgpu::Device, wgpu::Extent3d, wgpu::Texture)>>,
 }
 
 impl Session {
@@ -21,6 +23,8 @@ impl Session {
                 hd_rois: Default::default(),
                 #[cfg(feature = "wgpu-backend")]
                 gpu: Default::default(),
+                #[cfg(feature = "wgpu-backend")]
+                zoom_input: Default::default(),
             }));
         }
         Ok(())
@@ -145,6 +149,8 @@ impl Session {
                 hd_rois: Default::default(),
                 #[cfg(feature = "wgpu-backend")]
                 gpu: Default::default(),
+                #[cfg(feature = "wgpu-backend")]
+                zoom_input: Default::default(),
             });
             if !interactive { self.retouch.zoom_material = Some(material.clone()); }
             material
@@ -579,13 +585,30 @@ impl Session {
         { return Ok(false); }
         let Some(Some((owner, gpu))) = material.gpu.get() else { return Ok(false) };
         if owner != device { return Ok(false); }
-        let input = device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("Zoom source before retouch"), size: target.size(),
-            mip_level_count: 1, sample_count: 1, dimension: wgpu::TextureDimension::D2,
-            format: wgpu::TextureFormat::Rgba8Unorm,
-            usage: wgpu::TextureUsages::STORAGE_BINDING | wgpu::TextureUsages::TEXTURE_BINDING,
-            view_formats: &[],
-        });
+        let target_size = target.size();
+        let input = {
+            let mut slot = material.zoom_input.lock().unwrap_or_else(|e| e.into_inner());
+            let reuse = slot
+                .as_ref()
+                .filter(|(d, sz, _)| d == device && *sz == target_size)
+                .map(|(_, _, tex)| tex.clone());
+            if let Some(tex) = reuse {
+                tex
+            } else {
+                let tex = device.create_texture(&wgpu::TextureDescriptor {
+                    label: Some("Zoom source before retouch"),
+                    size: target_size,
+                    mip_level_count: 1,
+                    sample_count: 1,
+                    dimension: wgpu::TextureDimension::D2,
+                    format: wgpu::TextureFormat::Rgba8Unorm,
+                    usage: wgpu::TextureUsages::STORAGE_BINDING | wgpu::TextureUsages::TEXTURE_BINDING,
+                    view_formats: &[],
+                });
+                *slot = Some((device.clone(), target_size, tex.clone()));
+                tex
+            }
+        };
         match engine.render_display(&input, &hp, Some(tile)) {
             Ok(()) => {}
             Err(err) if err.downcast_ref::<pm_engine::DisplayRoiNotResident>().is_some() => {

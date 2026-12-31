@@ -32,6 +32,9 @@ impl Session {
         let mut interceptors = InterceptorChain::new();
         interceptors.push(Arc::new(CancelGuardInterceptor::new(cancel.clone())));
         interceptors.push(metrics_interceptor.clone());
+        if let Some(ort_lib) = config.ort_library.as_deref() {
+            let _ = pm_ai::session::configure_ort_library(ort_lib);
+        }
         let materials = super::materials::MaterialServices::new(cache_hub.ram_budgets());
         let retouch_pool = retouch::model_pool::RetouchModelPool::global();
         let gpu = cache_hub.gpu_coordinator();
@@ -64,6 +67,7 @@ impl Session {
             tools: ManualToolsState::default(),
             cancel,
             progress: None,
+            depth_wakeup: None,
             retouch: retouch::RetouchRuntime::default(),
             retouch_revision: AtomicU64::new(0),
             trace_id: AtomicU64::new(0),
@@ -134,6 +138,10 @@ impl Session {
         self.progress = handler;
     }
 
+    pub fn set_depth_ready_wakeup(&mut self, wakeup: Option<Arc<dyn Fn() + Send + Sync>>) {
+        self.depth_wakeup = wakeup;
+    }
+
     pub(crate) fn notify(&self, operation: &str, stage: &str, fraction: f32) {
         if let Some(handler) = &self.progress {
             handler(Progress {
@@ -198,6 +206,10 @@ impl Session {
         session.cache_hub.update_gpu_device_identity(engine.backend_identity())?;
         session.install_engine(engine)?;
         Ok(session)
+    }
+
+    pub fn prewarm_ui_core(&mut self) -> Result<bool> {
+        self.ensure_engine()?.prewarm_ui_core()
     }
 
     pub fn probe_backend(&mut self) -> Result<BackendInfo> {
@@ -277,6 +289,7 @@ impl Session {
             pm_ai::clothes_wrinkle::unload_idle_sessions();
             pm_ai::cw_v6::unload_idle_sessions();
             crate::retouch::clear_wrinkles323_shared_cache();
+            crate::overlays::lens_blur::unload_depth_estimator();
         }
         if let Some(engine) = self.engine.as_ref() {
             engine.trim_vram(aggressive)?;
@@ -352,6 +365,7 @@ impl Session {
         pm_ai::clothes_wrinkle::unload_idle_sessions();
         pm_ai::cw_v6::unload_idle_sessions();
         crate::retouch::clear_wrinkles323_shared_cache();
+        crate::overlays::lens_blur::unload_depth_estimator();
         let self_owner = self.engine.as_ref().and_then(|e| e.gpu_budget_owner_id());
         if let Some(engine) = self.engine.as_ref() {
             let _ = engine.trim_vram_for_export();

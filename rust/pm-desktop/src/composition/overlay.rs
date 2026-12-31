@@ -22,6 +22,7 @@ enum Action {
     Crop(CropHandle, CursorIcon),
     Rotate,
     Line,
+    GuidedLine,
 }
 
 // The handle stays in source axes; only its position and cursor follow the display.
@@ -180,9 +181,13 @@ impl super::Composition {
         }
         let r = bounds(self.params.crop.rect);
         let ruler = self.ruler;
+        let guided = self.guided_mode;
         let hit = |p: Pos2| {
             if ruler {
                 return clip.contains(p).then_some(Action::Line);
+            }
+            if guided {
+                return clip.contains(p).then_some(Action::GuidedLine);
             }
             if let Some(action) = grips.iter().find_map(|g| g.hit(r, p)) {
                 return Some(action);
@@ -220,12 +225,13 @@ impl super::Composition {
         });
         let confirm = !cancel
             && !ruler
+            && !guided
             && response.double_clicked()
             && pos.is_some_and(|p| clip.contains(p) && r.contains(p));
-        let changed_tool = self
-            .overlay
-            .drag
-            .is_some_and(|d| ruler != matches!(d.action, Action::Line));
+        let changed_tool = self.overlay.drag.is_some_and(|d| {
+            (ruler != matches!(d.action, Action::Line))
+                || (guided != matches!(d.action, Action::GuidedLine))
+        });
         let fallback_origin = (self.overlay.drag.is_none()
             && (response.drag_started_by(egui::PointerButton::Primary)
                 || response.is_pointer_button_down_on()))
@@ -258,7 +264,7 @@ impl super::Composition {
         if let Some(action) = active.or_else(|| hover.and_then(hit)) {
             ctx.set_cursor_icon(match action {
                 Action::Crop(_, cursor) => cursor,
-                Action::Line => CursorIcon::Crosshair,
+                Action::Line | Action::GuidedLine => CursorIcon::Crosshair,
                 Action::Rotate if rotating => CursorIcon::Grabbing,
                 Action::Rotate => {
                     let _ = response
@@ -277,9 +283,26 @@ impl super::Composition {
             &self.guide
         };
         paint_frame(&painter, rect, r, guide);
-        if !self.ruler {
+        if !self.ruler && !self.guided_mode {
             for grip in &grips {
                 grip.paint(&painter, r, hover);
+            }
+        }
+        if !self.guided_lines.is_empty() {
+            for gl in &self.guided_lines {
+                let pts = [
+                    rect.lerp_inside(vec2(gl.p0[0], gl.p0[1])),
+                    rect.lerp_inside(vec2(gl.p1[0], gl.p1[1])),
+                ];
+                let col = match gl.axis {
+                    pm_engine::auto_geometry::GuidedAxis::Vertical => Color32::from_rgb(56, 189, 248),
+                    pm_engine::auto_geometry::GuidedAxis::Horizontal => Color32::from_rgb(251, 191, 36),
+                };
+                painter.line_segment(pts, (3.2, Color32::from_black_alpha(180)));
+                painter.line_segment(pts, (1.8, col));
+                for pt in pts {
+                    painter.circle(pt, 4.0, Color32::WHITE, (1.5, col));
+                }
             }
         }
         if show_align_grid {
@@ -369,6 +392,42 @@ impl Drag {
                     angle += 90.0;
                 }
                 -angle
+            }
+            Action::GuidedLine => {
+                let end = rect.clamp(p);
+                if !released {
+                    return Some([self.origin, end]);
+                }
+                let delta = end - self.origin;
+                if delta.length() <= 12.0 {
+                    return None;
+                }
+                let to_uv = |pt: Pos2| -> [f32; 2] {
+                    let u = ((pt.x - rect.left()) / rect.width().max(1.0)).clamp(0.0, 1.0);
+                    let v = ((pt.y - rect.top()) / rect.height().max(1.0)).clamp(0.0, 1.0);
+                    [u, v]
+                };
+                let aspect = rect.width() / rect.height().max(1.0);
+                let line = pm_engine::auto_geometry::GuidedLine::from_uv_auto(
+                    to_uv(self.origin),
+                    to_uv(end),
+                    aspect,
+                );
+                if editor.guided_lines.len() >= 4 {
+                    editor.guided_lines.remove(0);
+                }
+                editor.guided_lines.push(line);
+                if let Some(sol) = pm_engine::auto_geometry::solve_guided_upright(
+                    &editor.guided_lines,
+                    aspect,
+                ) {
+                    editor.params.keystone_v = (sol.keystone_v as f32).clamp(-100.0, 100.0);
+                    editor.params.keystone_h = (sol.keystone_h as f32).clamp(-100.0, 100.0);
+                    let crop = editor.params.crop;
+                    let sign = if crop.flip_h != crop.flip_v { -1. } else { 1. };
+                    editor.angle((sol.straighten * 100.).round() * sign / 100.);
+                }
+                return None;
             }
         };
         let signed = if self.start.flip_h != self.start.flip_v {

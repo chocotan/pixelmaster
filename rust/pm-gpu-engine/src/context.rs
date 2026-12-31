@@ -124,6 +124,9 @@ impl GpuContext {
             device_index: Some(index as i32),
             ..Default::default()
         }.canonical_uuid_or_key();
+        if let Some(vram) = crate::device_identity::query_adapter_vram(adapter) {
+            pm_render_contract::gpu_budget::register_adapter_vram(&budget_key, vram);
+        }
         device.set_device_lost_callback(move |reason, message| {
             if matches!(reason, wgpu::DeviceLostReason::Unknown) {
                 if let Some(coordinator) = pm_render_contract::gpu_budget::lookup_gpu_budget(&budget_key) {

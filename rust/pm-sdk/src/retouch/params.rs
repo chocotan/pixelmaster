@@ -777,6 +777,10 @@ pub(crate) fn without_retouch_model_params(
     p.retouch_plump = 0.0;
     p.retouch_jawline = 0.0;
     p.retouch_tattoo_remove = 0.0;
+    p.lens_blur_amount = 0.0;
+    p.lens_blur_focus = 0.5;
+    p.lens_blur_range = 0.2;
+    p.lens_blur_catseye = 0.0;
     if body_skin_unify_active {
         p.body_skin_uniform = 0.0;
     }
@@ -812,6 +816,10 @@ pub(crate) fn l1_params_for_zones(p: &AdjustParams, zones: WarpZoneMask) -> Adju
         out.lens_auto_crop = def.lens_auto_crop;
         out.ai_denoise_amount = 0.0;
         out.profile_amount = 0.0;
+        out.lens_blur_amount = 0.0;
+        out.lens_blur_focus = 0.5;
+        out.lens_blur_range = 0.2;
+        out.lens_blur_catseye = 0.0;
     }
     if !zones.intersects(WarpZoneMask::EYE) {
         out.eye_size = 0.0;

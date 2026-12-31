@@ -27,6 +27,9 @@ pub enum DomainEvent {
         gpu_ms: f64,
         total_ms: f64,
     },
+    DepthMapReady {
+        sha256: [u8; 32],
+    },
 }
 
 pub type EventListener = Arc<dyn Fn(&DomainEvent) + Send + Sync>;
@@ -49,6 +52,10 @@ impl EventBus {
         for listener in &self.listeners {
             listener(&event);
         }
+    }
+
+    pub(crate) fn listeners_snapshot(&self) -> Vec<EventListener> {
+        self.listeners.clone()
     }
 }
 

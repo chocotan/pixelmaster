@@ -43,7 +43,7 @@ pub(crate) struct InteractiveWarpBase {
     pub(crate) model_stamps_sig: u64,
     pub(crate) width: u32,
     pub(crate) height: u32,
-    pub(crate) base_params: AdjustParams,
+    pub(crate) base_params: Box<AdjustParams>,
     pub(crate) rgba: Arc<Vec<u8>>,
 }
 
@@ -136,7 +136,9 @@ impl RetouchRuntime {
         self.zoom_material = None;
         self.partial_feature_deltas.clear();
         self.raw_wrinkles_512.clear();
-        self.caches = std::array::from_fn(|_| None);
+        for slot in self.caches.iter_mut() {
+            *slot = None;
+        }
         self.region_caches.clear();
         self.feature_delta_cache.clear();
         self.feature_delta_order.clear();

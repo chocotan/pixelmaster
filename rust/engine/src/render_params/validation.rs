@@ -66,6 +66,60 @@ pub(crate) fn validate_finite_params(params: &AdjustParams) -> Result<()> {
     {
         bail!("invalid color match tone/color scaling");
     }
+    if !(0.0..=100.0).contains(&params.defringe_amount) {
+        bail!("invalid defringe amount");
+    }
+    if params.lens_blur_amount > 0.0
+        && (!(0.0..=100.0).contains(&params.lens_blur_amount)
+            || !(0.0..=1.0).contains(&params.lens_blur_focus)
+            || !(0.05..=0.5).contains(&params.lens_blur_range)
+            || !(0.0..=100.0).contains(&params.lens_blur_catseye))
+    {
+        bail!("invalid lens blur controls");
+    }
+    if params.relight_preset > 6
+        || params.relight_active_slot > 3
+        || ![
+            params.relight_amount,
+            params.relight_bg_dim,
+            params.relight_delight,
+            params.relight_sss,
+            params.relight_ao,
+        ]
+        .iter()
+        .all(|v| v.is_finite() && (0.0..=100.0).contains(v))
+        || ![params.relight_ambient, params.relight_normal_strength]
+            .iter()
+            .all(|v| v.is_finite() && (0.0..=200.0).contains(v))
+    {
+        bail!("invalid portrait relight controls");
+    }
+    for slot in &params.relight_lights {
+        if slot.kind > 4
+            || !( -180.0..=180.0).contains(&slot.azimuth)
+            || !(-75.0..=85.0).contains(&slot.elevation)
+            || !(0.3..=3.0).contains(&slot.distance)
+            || !(0.0..=200.0).contains(&slot.intensity)
+            || !(2000.0..=10000.0).contains(&slot.kelvin)
+            || !(0.0..=100.0).contains(&slot.color_sat)
+            || !(0.0..=360.0).contains(&slot.color_hue)
+            || !(15.0..=120.0).contains(&slot.cone_angle)
+            || ![slot.softness, slot.shadow, slot.falloff]
+                .iter()
+                .all(|v| v.is_finite() && (0.0..=100.0).contains(v))
+            || !slot
+                .target_offset
+                .iter()
+                .all(|v| v.is_finite() && (-2.0..=2.0).contains(v))
+        {
+            bail!("invalid portrait relight slot parameters");
+        }
+    }
+    if let Some(anchor) = params.relight_anchor {
+        if !anchor.iter().all(|v| v.is_finite()) {
+            bail!("invalid portrait relight anchor");
+        }
+    }
     params.color_match_stats.validate()?;
     let mut value = serde_json::to_value(params).context("serialize typed Halide parameters")?;
     if let Some(object)=value.as_object_mut() {
@@ -78,6 +132,7 @@ pub(crate) fn validate_finite_params(params: &AdjustParams) -> Result<()> {
     }
     fn finite(value: &serde_json::Value) -> bool {
         match value {
+            serde_json::Value::Bool(_) => true,
             serde_json::Value::Number(number) => number.as_f64().is_some_and(f64::is_finite),
             serde_json::Value::Array(values) => values.iter().all(finite),
             serde_json::Value::Object(values) => values.values().all(finite),

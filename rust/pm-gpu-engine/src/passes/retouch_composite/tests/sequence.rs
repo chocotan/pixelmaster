@@ -33,6 +33,7 @@ fn gpu_core_pipeline_retouch_hook_executes_before_s3_to_s7() {
         },
         tone: ToneParams::default(),
         color: ColorParams::default(),
+        ..Default::default()
     };
     let base_frame = engine.render_adjusted_roi_rgba_with_retouch(
         &params, &ColorSidecars::default(), &[], &Default::default(), &PortraitParams::default(), None, None,

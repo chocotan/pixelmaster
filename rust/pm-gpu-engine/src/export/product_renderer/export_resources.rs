@@ -108,7 +108,7 @@ impl WgpuRenderEngine {
         if core.is_none() {
             let previous = pool.pipeline_asset_bytes();
             pool.reserve_pipeline_assets(previous + CorePipeline::IMMUTABLE_ASSET_BYTES)?;
-            match CorePipeline::new(&self.context.device).and_then(|core| {self.context.check()?; Ok(core)}) {
+            match CorePipeline::new_cached(&self.context.device, self.context.pipeline_cache()).and_then(|core| {self.context.check()?; Ok(core)}) {
                 Ok(candidate) => *core = Some(candidate),
                 Err(error) => {pool.reserve_pipeline_assets(previous)?; return Err(error);}
             }

@@ -87,6 +87,10 @@ pub fn with_product_renderer<C:JobSnapshotCurrent,R>(resources:ExportResourceBor
     let warp=sidecars.warp_texture().map(|t|(t.texture.clone(),t.revision));
     sidecars.ensure_optical_lut(ctx,pool,source.identity)?;
     let optical_lut=sidecars.optical_lut_snapshot();
+    if params.relight.is_active() {
+        sidecars.ensure_relight_sidecar(ctx,pool,source.identity)?;
+    }
+    let relight_sidecar=sidecars.relight_snapshot();
     let _person_host=Reservation::new(ledger.clone(),crate::export::portrait_checkpoint::CheckpointMemory {
         host_bytes:if params.geometry.portrait_blur>0.1&&sidecars.export_person_host_bytes()==0&&semantic_metadata.is_semantic() {
             u64::from(semantic_metadata.width)*u64::from(semantic_metadata.height)*4}else{0},..Default::default()})?;
@@ -230,7 +234,7 @@ pub fn with_product_renderer<C:JobSnapshotCurrent,R>(resources:ExportResourceBor
         let makeup=MakeupTileInputs {full_source:params.geometry.full_size,producer,mask_owner:&ctx.device,
             masks:MakeupMasks {face:face.packed(),semantics:semantics.as_ref().map(MaskBank::packed),active_face:portrait.makeup.active_face,has_coverage},poses,eye_highlight:eye_bank.as_deref()};
         let mut renderer=ExportProductRenderer::for_precision(ctx,ProductResources {pool,registry,original_mip:original_descriptor,prepared_scene:&mut scene,prepared_window_pixels,
-            warp:warp_window,person:person_window,optical_lut:optical_window,guide:&guide,statistics:&tone_statistics,local_controls:local.as_ref(),local_color:color.as_ref(),skin,makeup,makeup_assets,
+            warp:warp_window,person:person_window,optical_lut:optical_window,relight_sidecar:relight_sidecar.as_ref(),guide:&guide,statistics:&tone_statistics,local_controls:local.as_ref(),local_color:color.as_ref(),skin,makeup,makeup_assets,
             repair:repair_canvas(),curves},params,portrait,hdr,windows,ledger.clone(),snapshot,current,s1_format,working_format)?
             .with_makeup_slot_mask(makeup_slot_mask,eyelight.as_deref());
         consume(original.as_mut(),&mut renderer)

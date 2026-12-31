@@ -30,7 +30,7 @@ impl WgpuRenderEngine {
         let m=plan.memory_plan()?;
         let cleaned_quota=budget.disk.reserve(&paths.cleaned,m.spool_bytes)?;
         let replay_quota=budget.disk.reserve(&paths.replay,m.spool_bytes)?;
-        let pass=RawDenoisePass::new(&self.context.device);self.context.check()?;
+        let pass=RawDenoisePass::new_cached(&self.context.device, self.context.pipeline_cache());self.context.check()?;
         let mut ledger=Ledger::new(self,&budget.host,&residents);
         let mut original_lock=original.lock().map_err(|_|anyhow!("original RAW reader poisoned"))?;
         let mut candidate=plan.run_with_disk(&self.context,&pass,bridge,executor,raw,&mut **original_lock,

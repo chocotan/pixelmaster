@@ -83,7 +83,7 @@ impl RawImagePlan {
             bridge.check_private_receipt(&candidate.job, &candidate.receipt)?;
             check_original(&self.epoch, original)?;
             guard(ctx, bridge, &candidate.job, &self.epoch, &mut external)?;
-            let profile=scoped(ctx,||self.dcp().map(|p|measure(RawPhase::DcpPrepare, || crate::raw_publication::dcp::DcpPass::new(&ctx.device,&ctx.queue,p.clone()))).transpose())?;
+            let profile=scoped(ctx,||self.dcp().map(|p|measure(RawPhase::DcpPrepare, || crate::raw_publication::dcp::DcpPass::new_cached(&ctx.device,&ctx.queue,p.clone(),ctx.pipeline_cache()))).transpose())?;
             let mut spool = measure(RawPhase::ReplaySpoolWrite, ||
                 F32Spool::create_with_disk(path, self.descriptor(), self.edge, disk))?;
             let key = RawJobKey {

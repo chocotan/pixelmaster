@@ -4,6 +4,7 @@ mod face_reshape;
 mod filter;
 mod panel;
 mod presets;
+pub(crate) mod relight;
 mod schema;
 mod status;
 mod widgets;
@@ -53,12 +54,18 @@ pub fn active_models(params: &AdjustParams) -> impl Iterator<Item = Effect> + '_
     all_controls().flat_map(move |c| active_dependencies(c, params))
 }
 
+/// True when at least one non-relight portrait beauty control (AI retouch, GPU S6 beauty,
+/// facial/body liquify, or semantic overlay) is active and requires portrait retouch stages.
+pub fn requires_portrait_retouch(params: &AdjustParams) -> bool {
+    all_controls().any(|c| c.is_effectively_active(params))
+}
+
 /// True when at least one actually-effective portrait control (AI retouch, GPU S6 beauty,
-/// facial/body liquify, or semantic overlay) is active and requires portrait analysis.
+/// facial/body liquify, semantic overlay, or 3D relighting) is active and requires portrait analysis.
 /// Ignores orphan sub-parameters (e.g. `makeup_protect`, `face_hl_high`, `eye_bright_white`)
 /// whose master control is zero so they never trigger unnecessary analysis or block export.
 pub fn requires_analysis(params: &AdjustParams) -> bool {
-    all_controls().any(|c| c.is_effectively_active(params))
+    requires_portrait_retouch(params) || params.is_relight_active()
 }
 
 pub fn is_active(params: &AdjustParams) -> bool {

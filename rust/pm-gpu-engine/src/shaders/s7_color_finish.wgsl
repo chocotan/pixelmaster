@@ -336,6 +336,45 @@ fn guide_luma(position: vec2f) -> f32 {
     return sqrt(clamp(select(0.,value,abs(value)<=65504.),0.,1.));
 }
 fn glow_tap(position: vec2f) -> f32 {let g=guide_luma(position);return smooth_unit((g-0.35)/0.55)*g;}
+fn grain_pcg3d(x: u32, y: u32, seed: u32) -> vec3<u32> {
+    var a = x * 1664525u + 1013904223u;
+    var b = y * 1664525u + 1013904223u;
+    var c = seed * 1664525u + 1013904223u;
+    a += b * c; b += c * a; c += a * b;
+    a ^= a >> 16u; b ^= b >> 16u; c ^= c >> 16u;
+    a += b * c; b += c * a; c += a * b;
+    return vec3<u32>(a, b, c);
+}
+fn grain_gaussian(bits: u32) -> f32 {
+    let u = f32(bits >> 9u) * (1.0 / 8388608.0) + (1.0 / 16777216.0);
+    let x = 2.0 * u - 1.0;
+    var w = -log(max(4.0 * u * (1.0 - u), 1e-20));
+    var p_val = 0.0;
+    if w < 5.0 {
+        w = w - 2.5;
+        p_val = 2.81022636e-08;
+        p_val = 3.43273939e-07 + p_val * w;
+        p_val = -3.5233877e-06 + p_val * w;
+        p_val = -4.39150654e-06 + p_val * w;
+        p_val = 0.00021858087 + p_val * w;
+        p_val = -0.00125372503 + p_val * w;
+        p_val = -0.00417768164 + p_val * w;
+        p_val = 0.246640727 + p_val * w;
+        p_val = 1.50140941 + p_val * w;
+    } else {
+        w = sqrt(w) - 3.0;
+        p_val = -0.000200214257;
+        p_val = 0.000100950558 + p_val * w;
+        p_val = 0.00134934322 + p_val * w;
+        p_val = -0.00367342844 + p_val * w;
+        p_val = 0.00573950773 + p_val * w;
+        p_val = -0.0076224613 + p_val * w;
+        p_val = 0.00943887047 + p_val * w;
+        p_val = 1.00167406 + p_val * w;
+        p_val = 2.83297682 + p_val * w;
+    }
+    return 1.41421356 * p_val * x;
+}
 fn grain_hash(xy: vec2i) -> f32 {
     var h=bitcast<u32>(xy.x)*0x9e3779b1u ^ bitcast<u32>(xy.y)*0x85ebca77u ^ 0x68bc21ebu;
     h=(h^(h>>16u))*0x7feb352du;h=(h^(h>>15u))*0x846ca68bu;h=h^(h>>16u);
@@ -346,13 +385,33 @@ fn grain(xy: vec2f, lum: f32) -> f32 {
     let size=clamp(p.finish.y,0.2,4.);let rough=clamp(p.finish.z,0.,1.);
     // Scale grain particles above 2048px so 4K/45MP exports match preview grain 1:1.
     let canvas_scale=max(max(p.canvas.x,p.canvas.y)/2048.,1.);
+    let l=clamp(lum,0.,1.);
+    if p.grading[0].w > 0.5 {
+        let cell = (0.75 + size * 0.85) * canvas_scale;
+        let coord = floor(xy) / cell;
+        let base = vec2i(floor(coord));
+        let f = vec2f(smooth_unit(fract(coord.x)), smooth_unit(fract(coord.y)));
+        let g00 = grain_gaussian(grain_pcg3d(bitcast<u32>(base.x), bitcast<u32>(base.y), 17u).x);
+        let g10 = grain_gaussian(grain_pcg3d(bitcast<u32>(base.x + 1), bitcast<u32>(base.y), 17u).x);
+        let g01 = grain_gaussian(grain_pcg3d(bitcast<u32>(base.x), bitcast<u32>(base.y + 1), 17u).x);
+        let g11 = grain_gaussian(grain_pcg3d(bitcast<u32>(base.x + 1), bitcast<u32>(base.y + 1), 17u).x);
+        let coarse_n = mix(mix(g00, g10, f.x), mix(g01, g11, f.x), f.y);
+        let fine_px = vec2i(floor(xy / canvas_scale));
+        let fine_n = grain_gaussian(grain_pcg3d(bitcast<u32>(fine_px.x), bitcast<u32>(fine_px.y), 93u).y);
+        var n = mix(coarse_n, coarse_n * 0.65 + fine_n * 0.55, rough) * 0.34;
+        // Highlight brightening damping (film print shoulder protection).
+        let hi_mask = smooth_unit((l - 0.72) / 0.24);
+        n = select(n, n * mix(1.0, 0.12, hi_mask), n > 0.0);
+        let env = sqrt(max(l * (1.0 - l), 0.02)) * 2.0 * (1.0 - 0.25 * l);
+        return n * amount * 0.24 * max(env, 0.10);
+    }
     let pixel=floor(xy);let cell=(0.65+size*0.75)*canvas_scale;let coarse=pixel/cell;let base=vec2i(floor(coarse));
     let frac=vec2f(smooth_unit(fract(coarse.x)),smooth_unit(fract(coarse.y)));
     let top=mix(grain_hash(base),grain_hash(base+vec2i(1,0)),frac.x);
     let bottom=mix(grain_hash(base+vec2i(0,1)),grain_hash(base+vec2i(1,1)),frac.x);
     let noise=mix(top,bottom,frac.y)-0.5;let fine=grain_hash(vec2i(floor(pixel/canvas_scale))+vec2i(17,31))-0.5;
     let n=mix(noise,noise*0.60+fine*0.65,rough)*(0.85+rough*0.30);
-    let l=clamp(lum,0.,1.);let env=0.25+2.1*l*(1.-l)-0.35*l;
+    let env=0.25+2.1*l*(1.-l)-0.35*l;
     return n*amount*0.42*max(env,0.08);
 }
 fn lab_f_fwd(t: f32) -> f32 {

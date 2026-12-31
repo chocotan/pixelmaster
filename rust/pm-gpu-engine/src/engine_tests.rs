@@ -61,6 +61,7 @@ fn core_immutable_assets_are_reserved_before_allocation() {
         denoise: bytemuck::Zeroable::zeroed(),
         tone: Default::default(),
         color: Default::default(),
+        ..Default::default()
     };
     assert!(engine
         .render_adjusted_rgba(&params, &Default::default())

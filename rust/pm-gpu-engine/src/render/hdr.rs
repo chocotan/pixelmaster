@@ -51,7 +51,7 @@ impl WgpuRenderEngine {
             let total = previous.checked_add(crate::core_pipeline::CorePipeline::IMMUTABLE_ASSET_BYTES)
                 .ok_or_else(|| anyhow!("pipeline asset reservation overflow"))?;
             inner.pool.reserve_pipeline_assets(total)?;
-            let candidate = crate::core_pipeline::CorePipeline::new(&self.context.device)
+            let candidate = crate::core_pipeline::CorePipeline::new_cached(&self.context.device, self.context.pipeline_cache())
                 .and_then(|core| { self.context.check()?; Ok(core) });
             match candidate {
                 Ok(core) => inner.core = Some(core),

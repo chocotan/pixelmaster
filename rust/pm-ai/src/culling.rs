@@ -254,6 +254,17 @@ impl CullingAnalyzer {
         img: &image::RgbImage,
         capture_timestamp_ms: Option<i64>,
     ) -> Result<PhotoCullingResult> {
+        self.analyze_rgb_with_af_box(img, capture_timestamp_ms, None)
+    }
+
+    /// Analyze a single oriented sRGB image with an optional normalized camera AF box
+    /// (center `[0..1, 0..1]`, size `[0..1, 0..1]`) used when no prominent face eyes are present.
+    pub fn analyze_rgb_with_af_box(
+        &mut self,
+        img: &image::RgbImage,
+        capture_timestamp_ms: Option<i64>,
+        af_box: Option<FocusPointBox>,
+    ) -> Result<PhotoCullingResult> {
         let (w, h) = img.dimensions();
         anyhow::ensure!(w >= 8 && h >= 8, "image too small for culling ({w}x{h})");
 
@@ -277,6 +288,10 @@ impl CullingAnalyzer {
         let (focus_score, used_eye_focus) = if let Some(eye_score) = aggregate_eye_focus(&face_metrics)
         {
             (eye_score, true)
+        } else if let Some(af_score) =
+            af_box.and_then(|box_area| compute_af_box_focus(&gray, w as usize, h as usize, box_area))
+        {
+            (af_score, false)
         } else {
             (compute_central_subject_focus(&gray, w as usize, h as usize), false)
         };
@@ -1018,6 +1033,47 @@ fn aggregate_eye_focus(faces: &[FaceCullingMetrics]) -> Option<f32> {
     }
 }
 
+/// Camera autofocus region in normalized upright coordinates `[0.0, 1.0]`.
+#[derive(Clone, Copy, Debug)]
+pub struct FocusPointBox {
+    pub center: [f32; 2],
+    pub size: [f32; 2],
+}
+
+/// Evaluate sharpness around the camera-reported autofocus box for non-portrait shots.
+fn compute_af_box_focus(
+    gray: &[f32],
+    w: usize,
+    h: usize,
+    af_box: FocusPointBox,
+) -> Option<f32> {
+    if !(0.0..=1.0).contains(&af_box.center[0])
+        || !(0.0..=1.0).contains(&af_box.center[1])
+        || w < 16
+        || h < 16
+    {
+        return None;
+    }
+    let cx = af_box.center[0] * w as f32;
+    let cy = af_box.center[1] * h as f32;
+    let bw = (af_box.size[0] * w as f32).clamp(36.0, (w as f32) * 0.50);
+    let bh = (af_box.size[1] * h as f32).clamp(36.0, (h as f32) * 0.50);
+    let ix1 = ((cx - 0.5 * bw).floor().max(0.0) as usize).min(w.saturating_sub(1));
+    let iy1 = ((cy - 0.5 * bh).floor().max(0.0) as usize).min(h.saturating_sub(1));
+    let ix2 = ((cx + 0.5 * bw).ceil() as usize).clamp(ix1 + 1, w);
+    let iy2 = ((cy + 0.5 * bh).ceil() as usize).clamp(iy1 + 1, h);
+    let rw = ix2.saturating_sub(ix1);
+    let rh = iy2.saturating_sub(iy1);
+    if rw < 12 || rh < 12 {
+        return None;
+    }
+    let mut patch = Vec::with_capacity(rw * rh);
+    for y in iy1..iy2 {
+        patch.extend_from_slice(&gray[y * w + ix1..y * w + ix2]);
+    }
+    Some(focus_score_from_patch(&patch, rw, rh))
+}
+
 /// Central subject sharpness fallback for non-portrait photos (pets, products, landscapes).
 /// Samples a 3x3 grid inside the central 64% frame and averages the top 2 sharpest tiles so
 /// shallow-DOF subjects with soft bokeh margins are never penalized.
@@ -1315,4 +1371,37 @@ fn mean_slice(values: &[f32]) -> f32 {
 #[inline]
 fn dist2(a: [f32; 2], b: [f32; 2]) -> f32 {
     (a[0] - b[0]).hypot(a[1] - b[1])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn af_box_focus_prefers_sharp_offcenter_subject_over_blurred_center() {
+        let w = 256usize;
+        let h = 256usize;
+        let mut gray = vec![128.0f32; w * h];
+        // Make top-left off-center corner region (x: 4..44, y: 4..44, outside central 64%) crisp.
+        for y in 4..44 {
+            for x in 4..44 {
+                gray[y * w + x] = if (x + y) % 2 == 0 { 235.0 } else { 20.0 };
+            }
+        }
+        let center_blur = compute_central_subject_focus(&gray, w, h);
+        let af_sharp = compute_af_box_focus(
+            &gray,
+            w,
+            h,
+            FocusPointBox {
+                center: [24.0 / 256.0, 24.0 / 256.0],
+                size: [40.0 / 256.0, 40.0 / 256.0],
+            },
+        )
+        .unwrap();
+        assert!(
+            af_sharp > center_blur + 50.0,
+            "expected off-center AF box ({af_sharp:.2}) >> blurred center ({center_blur:.2})"
+        );
+    }
 }

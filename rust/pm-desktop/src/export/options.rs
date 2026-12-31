@@ -3,10 +3,11 @@ use pm_engine::project::project_root;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
-pub(super) const FORMATS: [(&str, &str); 4] = [
+pub(super) const FORMATS: [(&str, &str); 5] = [
     ("jpg", "JPEG (.jpg)"),
     ("png", "PNG 8-bit (.png)"),
     ("tiff", "TIFF (.tiff)"),
+    ("jxl", "JPEG XL (.jxl)"),
     ("exr", "OpenEXR HDR (.exr)"),
 ];
 const FILE: &str = ".pm_export_prefs_v1.json";
@@ -47,6 +48,32 @@ pub(super) struct Preferences {
     pub strip_gps: bool,
     #[serde(default)]
     pub resize: ResizeMode,
+    #[serde(default)]
+    pub color_space: pm_engine::ExportColorSpace,
+    #[serde(default)]
+    pub max_file_size_kb: Option<u32>,
+    #[serde(default)]
+    pub border_width_pct: f32,
+    #[serde(default = "default_border_color")]
+    pub border_color_rgb: [u8; 3],
+    #[serde(default)]
+    pub watermark_enabled: bool,
+    #[serde(default)]
+    pub watermark_text: String,
+    #[serde(default)]
+    pub watermark_image_path: Option<String>,
+    #[serde(default = "default_watermark_opacity")]
+    pub watermark_opacity: f32,
+    #[serde(default)]
+    pub watermark_position: pm_sdk::WatermarkPosition,
+}
+
+fn default_border_color() -> [u8; 3] {
+    [255, 255, 255]
+}
+
+fn default_watermark_opacity() -> f32 {
+    0.72
 }
 
 impl Default for Preferences {
@@ -71,6 +98,15 @@ impl Default for Preferences {
                 include_metadata: true,
                 strip_gps: false,
                 resize: ResizeMode::Original,
+                color_space: pm_engine::ExportColorSpace::Srgb,
+                max_file_size_kb: None,
+                border_width_pct: 0.0,
+                border_color_rgb: default_border_color(),
+                watermark_enabled: false,
+                watermark_text: String::new(),
+                watermark_image_path: None,
+                watermark_opacity: default_watermark_opacity(),
+                watermark_position: pm_sdk::WatermarkPosition::BottomRight,
             })
     }
 }
@@ -101,6 +137,35 @@ impl Preferences {
             PathBuf::from(self.dir.trim())
         } else {
             default_directory(photo)
+        }
+    }
+
+    pub fn delivery_options(&self, format: &str) -> pm_sdk::ExportDeliveryOptions {
+        let watermark_text = if self.watermark_enabled {
+            let trimmed = self.watermark_text.trim();
+            (!trimmed.is_empty()).then(|| trimmed.to_owned())
+        } else {
+            None
+        };
+        let watermark_image_path = if self.watermark_enabled {
+            self.watermark_image_path
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(PathBuf::from)
+        } else {
+            None
+        };
+        pm_sdk::ExportDeliveryOptions {
+            color_space: self.color_space,
+            max_file_size_kb: (format == "jpg").then_some(self.max_file_size_kb).flatten(),
+            max_long_edge: self.resize.max_long_edge(),
+            border_width_pct: if format == "exr" { 0.0 } else { self.border_width_pct },
+            border_color_rgb: self.border_color_rgb,
+            watermark_text: if format == "exr" { None } else { watermark_text },
+            watermark_image_path: if format == "exr" { None } else { watermark_image_path },
+            watermark_opacity: self.watermark_opacity,
+            watermark_position: self.watermark_position,
         }
     }
 

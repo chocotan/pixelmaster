@@ -411,6 +411,14 @@ impl Masks {
         self.ai_mask_job.as_ref().map(|(kind, _)| *kind)
     }
 
+    pub(crate) fn ai_mask_busy_any(&self) -> bool {
+        self.ai_mask_job.is_some()
+    }
+
+    pub(crate) fn analysis_settled(&self) -> bool {
+        matches!(self.analysis, targets::Analysis::Ready(..))
+    }
+
     pub(super) fn request_ai_mask(
         &mut self,
         photo: &PhotoEntry,

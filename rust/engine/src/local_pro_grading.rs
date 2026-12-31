@@ -275,6 +275,30 @@ impl LocalDetailParams {
     }
 }
 
+/// Layer blend mode applied when compositing a mask's local Pro Grading over the base image.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum LocalBlendMode {
+    #[default]
+    Normal = 0,
+    Luminosity = 1,
+    Color = 2,
+    SoftLight = 3,
+    Multiply = 4,
+    Screen = 5,
+}
+
+impl LocalBlendMode {
+    pub const ALL: [Self; 6] = [
+        Self::Normal,
+        Self::Luminosity,
+        Self::Color,
+        Self::SoftLight,
+        Self::Multiply,
+        Self::Screen,
+    ];
+}
+
 /// Complete advanced local grading record attached to one canonical local mask slot (`0..134`).
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
@@ -285,6 +309,15 @@ pub struct LocalProGradingRecord {
     pub lut_3d: LocalLut3DRef,
     #[serde(default, skip_serializing_if = "LocalDetailParams::is_neutral")]
     pub detail: LocalDetailParams,
+    #[serde(default, skip_serializing_if = "LocalBlendMode::is_normal")]
+    pub blend_mode: LocalBlendMode,
+}
+
+impl LocalBlendMode {
+    #[inline]
+    pub fn is_normal(&self) -> bool {
+        *self == Self::Normal
+    }
 }
 
 impl LocalProGradingRecord {

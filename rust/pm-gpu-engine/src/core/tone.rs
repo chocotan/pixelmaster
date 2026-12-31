@@ -164,6 +164,7 @@ impl CorePipeline {
             NodeId::PortraitReferences,
             NodeId::ToneFields,
             NodeId::SkinToneLut,
+            NodeId::PortraitRelight,
             if native.is_some() { NodeId::ToneExposureLocal } else { NodeId::SourcePyramid },
         ];
         let fields_key = NodeKey {

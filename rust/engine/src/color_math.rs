@@ -91,3 +91,127 @@ pub(crate) fn calibration_matrix(p: &AdjustParams) -> ([[f32; 3]; 3], f32) {
     // source color-space transform twice and move the neutral axis.
     (mul(XYZ2SRGB, scaled), 1.0)
 }
+
+/// Wave 2 Linear Primaries Calibration (`calibration_matrix_v2`, AltRaw/CalibRaw Ohno-Hardis).
+/// Rotates sRGB/Rec.709 primaries about D65 (`[27°, 36°, 27°]`) with `limited_rotations`
+/// singularity guard and scales saturation distance (`[0.3, 0.5, 0.5]`), returning a single
+/// 3×3 linear-sRGB transform `M_orig^-1 * M_adj` preserving neutral white `(1,1,1) -> (1,1,1)`.
+pub(crate) fn calibration_matrix_v2(p: &AdjustParams) -> ([[f32; 3]; 3], f32) {
+    const PRIM: [[f32; 2]; 3] = [[0.64, 0.33], [0.30, 0.60], [0.15, 0.06]];
+    const W: [f32; 2] = [0.31271, 0.32902];
+    const MAX_ROT_DEG: [f64; 3] = [27.0, 36.0, 27.0];
+    const MAX_SAT_SCALE: [f64; 3] = [0.3, 0.5, 0.5];
+    let hs = [p.calib_rh, p.calib_gh, p.calib_bh];
+    let ss = [p.calib_rs, p.calib_gs, p.calib_bs];
+    if hs.iter().chain(ss.iter()).all(|v| v.abs() < 1e-4) {
+        return ([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]], 0.0);
+    }
+
+    let frac = |v: f32| if v.is_finite() { f64::from(v.clamp(-100.0, 100.0)) / 100.0 } else { 0.0 };
+    let mut rots = [
+        frac(hs[0]) * MAX_ROT_DEG[0],
+        frac(hs[1]) * MAX_ROT_DEG[1],
+        frac(hs[2]) * MAX_ROT_DEG[2],
+    ];
+    let mut scale = 1.0_f64;
+    for i in 0..3 {
+        let next = (i + 1) % 3;
+        let opening = rots[next] - rots[i];
+        let limit = MAX_ROT_DEG[i].max(MAX_ROT_DEG[next]);
+        if opening > limit {
+            scale = scale.min(limit / opening);
+        }
+    }
+    for r in &mut rots {
+        *r *= scale;
+    }
+
+    let adjusted: [[f64; 2]; 3] = std::array::from_fn(|i| {
+        let ox = f64::from(PRIM[i][0] - W[0]);
+        let oy = f64::from(PRIM[i][1] - W[1]);
+        let ang = oy.atan2(ox) + rots[i].to_radians();
+        let dist = ox.hypot(oy) * (1.0 + frac(ss[i]) * MAX_SAT_SCALE[i]);
+        [f64::from(W[0]) + dist * ang.cos(), f64::from(W[1]) + dist * ang.sin()]
+    });
+
+    fn inv3(m: [[f64; 3]; 3]) -> Option<[[f64; 3]; 3]> {
+        let det = m[0][0] * (m[1][1] * m[2][2] - m[1][2] * m[2][1])
+            - m[0][1] * (m[1][0] * m[2][2] - m[1][2] * m[2][0])
+            + m[0][2] * (m[1][0] * m[2][1] - m[1][1] * m[2][0]);
+        if !det.is_finite() || det.abs() <= 1e-10 {
+            return None;
+        }
+        let id = 1.0 / det;
+        Some([
+            [
+                (m[1][1] * m[2][2] - m[1][2] * m[2][1]) * id,
+                (m[0][2] * m[2][1] - m[0][1] * m[2][2]) * id,
+                (m[0][1] * m[1][2] - m[0][2] * m[1][1]) * id,
+            ],
+            [
+                (m[1][2] * m[2][0] - m[1][0] * m[2][2]) * id,
+                (m[0][0] * m[2][2] - m[0][2] * m[2][0]) * id,
+                (m[0][2] * m[1][0] - m[0][0] * m[1][2]) * id,
+            ],
+            [
+                (m[1][0] * m[2][1] - m[1][1] * m[2][0]) * id,
+                (m[0][1] * m[2][0] - m[0][0] * m[2][1]) * id,
+                (m[0][0] * m[1][1] - m[0][1] * m[1][0]) * id,
+            ],
+        ])
+    }
+    fn mul3(a: [[f64; 3]; 3], b: [[f64; 3]; 3]) -> [[f64; 3]; 3] {
+        std::array::from_fn(|r| {
+            std::array::from_fn(|c| a[r][0] * b[0][c] + a[r][1] * b[1][c] + a[r][2] * b[2][c])
+        })
+    }
+    fn rgb_to_xyz(prims: [[f64; 2]; 3]) -> Option<[[f64; 3]; 3]> {
+        let cols = prims.map(|[x, y]| [x, y, 1.0 - x - y]);
+        let chrom = [
+            [cols[0][0], cols[1][0], cols[2][0]],
+            [cols[0][1], cols[1][1], cols[2][1]],
+            [cols[0][2], cols[1][2], cols[2][2]],
+        ];
+        let inv = inv3(chrom)?;
+        let w = [f64::from(W[0]), f64::from(W[1]), 1.0 - f64::from(W[0]) - f64::from(W[1])];
+        let weights = [
+            inv[0][0] * w[0] + inv[0][1] * w[1] + inv[0][2] * w[2],
+            inv[1][0] * w[0] + inv[1][1] * w[1] + inv[1][2] * w[2],
+            inv[2][0] * w[0] + inv[2][1] * w[1] + inv[2][2] * w[2],
+        ];
+        Some(std::array::from_fn(|r| {
+            std::array::from_fn(|c| chrom[r][c] * weights[c])
+        }))
+    }
+
+    let orig_f64 = PRIM.map(|[x, y]| [f64::from(x), f64::from(y)]);
+    let (Some(m_orig), Some(m_adj)) = (rgb_to_xyz(orig_f64), rgb_to_xyz(adjusted)) else {
+        return ([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]], 0.0);
+    };
+    let Some(m_orig_inv) = inv3(m_orig) else {
+        return ([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]], 0.0);
+    };
+    let combined = mul3(m_orig_inv, m_adj);
+    let out = combined.map(|row| row.map(|v| v as f32));
+    (out, 1.0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn calibration_v2_preserves_neutral_white_and_guards_singularity() {
+        let mut p = AdjustParams::default();
+        p.calib_rh = 40.0;
+        p.calib_rs = 50.0;
+        p.calib_gh = -80.0;
+        p.calib_bs = -40.0;
+        let (m, en) = calibration_matrix_v2(&p);
+        assert_eq!(en, 1.0);
+        for r in 0..3 {
+            let row_sum = m[r][0] + m[r][1] + m[r][2];
+            assert!((row_sum - 1.0).abs() < 1e-5, "white row {r} drifted: {row_sum}");
+        }
+    }
+}

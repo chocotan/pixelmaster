@@ -39,16 +39,21 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
     let uv = textureLoad(geometry_core, vec2<i32>(id.xy), 0).rg;
     let guide_position = uv * vec2<f32>(textureDimensions(source_guide)) - 0.5;
     let guide_luma = guide_sample(guide_position, vec2<i32>(0));
+    let lc = log2(max(guide_luma, 1e-4));
     var base = guide_luma * 4.0;
-    base += guide_sample(guide_position, vec2<i32>(-3, 0));
-    base += guide_sample(guide_position, vec2<i32>(3, 0));
-    base += guide_sample(guide_position, vec2<i32>(0, -3));
-    base += guide_sample(guide_position, vec2<i32>(0, 3));
-    base += guide_sample(guide_position, vec2<i32>(-6, 0));
-    base += guide_sample(guide_position, vec2<i32>(6, 0));
-    base += guide_sample(guide_position, vec2<i32>(0, -6));
-    base += guide_sample(guide_position, vec2<i32>(0, 6));
-    textureStore(detail, vec2<i32>(id.xy), vec4<f32>(center, fine, guide_luma, base / 12.0));
+    var weight_sum = 4.0;
+    let offsets = array<vec2<i32>, 8>(
+        vec2<i32>(-3, 0), vec2<i32>(3, 0), vec2<i32>(0, -3), vec2<i32>(0, 3),
+        vec2<i32>(-6, 0), vec2<i32>(6, 0), vec2<i32>(0, -6), vec2<i32>(0, 6),
+    );
+    for (var i = 0u; i < 8u; i = i + 1u) {
+        let s = guide_sample(guide_position, offsets[i]);
+        let ln = log2(max(s, 1e-4));
+        let w = pow(1.0 - smoothstep(2.0, 3.5, abs(lc - ln)), 8.0);
+        base += s * w;
+        weight_sum += w;
+    }
+    textureStore(detail, vec2<i32>(id.xy), vec4<f32>(center, fine, guide_luma, base / max(weight_sum, 1e-4)));
     if params.emit_support != 0u {
         let gradient = abs(right - left) + abs(down - up);
         var repair = 0.0;

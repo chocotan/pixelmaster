@@ -15,10 +15,11 @@ use std::{
 };
 
 use crate::{
-    i18n::{self, is_en, Lang},
+    i18n::{is_en, pick, tr, Lang},
+    style,
     widgets::{button, Look},
 };
-use egui::{self, vec2, FontId, Key, Pos2, Sense, Ui};
+use egui::{self, vec2, Align2, FontId, Key, Pos2, Rect, Sense, Stroke, StrokeKind, Ui};
 use widgets::{icon, rect, target, text, truncate, Palette};
 
 pub use document::Document;
@@ -53,6 +54,7 @@ pub enum Command {
     Import(Vec<PathBuf>),
     PickFiles,
     PickFolder,
+    RescanFolders(Vec<PathBuf>),
     PickProject,
     Relink(PathBuf, Option<PathBuf>, FileStamp),
     Rename(PathBuf, String, FileStamp),
@@ -303,9 +305,10 @@ impl Library {
 
         let opening = self.creating.is_none();
         let mut command = None;
-        let visible_indices = self.visible_indices();
+        let launchpad_mode = self.items.is_empty() && self.search.trim().is_empty();
         let search_id = ui.id().with("library-search");
-        if ui.is_enabled()
+        if !launchpad_mode
+            && ui.is_enabled()
             && self.creating.is_none()
             && self.edit.is_none()
             && ui.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, Key::F))
@@ -313,38 +316,293 @@ impl Library {
             ui.memory_mut(|m| m.request_focus(search_id));
         }
 
-        egui::ScrollArea::vertical()
-            .auto_shrink([false, false])
-            .show_viewport(ui, |ui, view| {
-                let width = ui.available_width().min(1152.) - 48.;
-                let origin = ui.min_rect().min + vec2((ui.available_width() - width) / 2., 28.);
-                text(ui, origin + vec2(0., 12.), "项目库", 20., p.text);
-                text(
-                    ui,
-                    origin + vec2(0., 41.),
-                    "管理本地项目，继续选片与人像精修",
-                    12.,
-                    p.muted,
-                );
-                command = self.actions(ui, origin, width, p);
-                self.toolbar(ui, origin + vec2(0., 70.), width, p, visible_indices.len(), search_id);
-                let height = self.render_projects(
-                    ui,
-                    p,
-                    origin + vec2(0., 112.),
-                    width,
-                    view,
-                    &visible_indices,
-                    &mut command,
-                );
-                ui.set_min_height(28. + 112. + height + 28.);
-            });
+        if launchpad_mode {
+            egui::ScrollArea::vertical()
+                .auto_shrink([false, false])
+                .show(ui, |ui| {
+                    command = self.launchpad(ui, p);
+                });
+        } else {
+            let visible_indices = self.visible_indices();
+            egui::ScrollArea::vertical()
+                .auto_shrink([false, false])
+                .show_viewport(ui, |ui, view| {
+                    let width = ui.available_width().min(1152.) - 48.;
+                    let origin = ui.min_rect().min + vec2((ui.available_width() - width) / 2., 28.);
+                    ui.painter().text(
+                        origin + vec2(0., 12.),
+                        Align2::LEFT_CENTER,
+                        tr("项目库"),
+                        style::medium_font(ui.ctx(), 20.),
+                        p.text,
+                    );
+                    text(
+                        ui,
+                        origin + vec2(0., 41.),
+                        "管理本地项目，继续选片与人像精修",
+                        12.,
+                        p.muted,
+                    );
+                    command = self.actions(ui, origin, width, p);
+                    self.toolbar(
+                        ui,
+                        origin + vec2(0., 70.),
+                        width,
+                        p,
+                        visible_indices.len(),
+                        search_id,
+                    );
+                    let height = self.render_projects(
+                        ui,
+                        p,
+                        origin + vec2(0., 112.),
+                        width,
+                        view,
+                        &visible_indices,
+                        &mut command,
+                    );
+                    ui.set_min_height(28. + 112. + height + 28.);
+                });
+        }
         if self.creating.is_some() {
             return self.create_dialog(ui, p, opening);
         }
         if command.is_some() {
             self.edit = None;
         }
+        command
+    }
+
+    fn launchpad(&mut self, ui: &mut Ui, p: Palette) -> Option<Command> {
+        let mut command = None;
+        if ui.is_enabled()
+            && self.creating.is_none()
+            && self.edit.is_none()
+            && !crate::widgets::editing_text(ui.ctx())
+            && ui.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, Key::O))
+        {
+            command = Some(Command::PickProject);
+        }
+
+        let avail_w = ui.available_width();
+        let avail_h = ui.available_height();
+        let width = (avail_w - 64.).clamp(320., 936.);
+        let stacked = width < 720.;
+        let gap = 16.;
+        let card_w = if stacked {
+            width
+        } else {
+            (width - gap * 2.) / 3.
+        };
+        let card_h = 96.;
+        let cards_h = if stacked {
+            card_h * 3. + gap * 2.
+        } else {
+            card_h
+        };
+        let content_h = 68. + cards_h + 74.;
+        let top_pad = ((avail_h - content_h) * 0.42).max(44.);
+        let origin = ui.min_rect().min + vec2((avail_w - width) * 0.5, top_pad);
+
+        // Centered studio greeting
+        ui.painter().text(
+            Pos2::new(origin.x + width * 0.5, origin.y + 12.),
+            Align2::CENTER_CENTER,
+            pick("开始今天的人像与 RAW 工作流", "Start Your Portrait & RAW Workflow"),
+            style::medium_font(ui.ctx(), 20.),
+            p.text,
+        );
+        ui.painter().text(
+            Pos2::new(origin.x + width * 0.5, origin.y + 39.),
+            Align2::CENTER_CENTER,
+            pick(
+                "免建工程直修单图、按拍摄目录智能选片，或创建命名商业项目",
+                "Jump straight into retouching, import a shoot folder, or create a studio project",
+            ),
+            FontId::proportional(13.),
+            p.secondary,
+        );
+
+        let cards_top = origin.y + 68.;
+        let items = [
+            (
+                "image-plus",
+                p.accent,
+                pick("打开照片 / RAW 直修", "Open Photos / RAW"),
+                pick("免建工程，选图直接进入暗房精修", "Skip setup and jump straight into darkroom retouching"),
+                0u8,
+            ),
+            (
+                "folder-open",
+                p.gold,
+                pick("导入拍摄文件夹", "Import Shoot Folder"),
+                pick("按目录自动归档并开启 AI 智能选片", "Organize by folder and enable AI Smart Culling"),
+                1u8,
+            ),
+            (
+                "folder-plus",
+                p.accent,
+                pick("新建商业项目", "New Studio Project"),
+                pick("创建命名工程，管理多批次选片精修", "Create a named project for multi-batch culling & retouching"),
+                2u8,
+            ),
+        ];
+
+        for (i, (glyph, tint, title, subtitle, kind)) in items.into_iter().enumerate() {
+            let x = if stacked {
+                origin.x
+            } else {
+                origin.x + i as f32 * (card_w + gap)
+            };
+            let y = if stacked {
+                cards_top + i as f32 * (card_h + gap)
+            } else {
+                cards_top
+            };
+            let card_rect = Rect::from_min_size(Pos2::new(x, y), vec2(card_w, card_h));
+            let resp = target(ui, card_rect, title, true);
+            let hover = crate::widgets::animate_bool(
+                ui.ctx(),
+                resp.id.with("launchpad-hover"),
+                resp.hovered(),
+                0.1,
+            );
+            let mut fill = p.raised.lerp_to_gamma(p.hover, hover);
+            if resp.is_pointer_button_down_on() {
+                fill = fill.lerp_to_gamma(p.pressed, 0.7);
+            }
+            let stroke = if resp.has_focus() {
+                Stroke::new(1.5_f32, p.accent)
+            } else if resp.hovered() {
+                Stroke::new(1.0_f32, p.selected_border)
+            } else if p.light {
+                Stroke::new(1.0_f32, p.line_subtle)
+            } else {
+                Stroke::NONE
+            };
+            ui.painter()
+                .rect(card_rect, style::R_LG, fill, stroke, StrokeKind::Inside);
+
+            let badge = Rect::from_min_size(card_rect.min + vec2(18., 26.), vec2(44., 44.));
+            let badge_fill = if p.light { p.chip_bg } else { p.selected };
+            ui.painter().rect_filled(badge, style::R_MD, badge_fill);
+            icon(ui, badge.center(), glyph, 20., tint);
+
+            let text_x = badge.right() + 14.;
+            let text_w = (card_rect.right() - 16. - text_x).max(80.);
+            ui.painter().text(
+                Pos2::new(text_x, card_rect.top() + 30.),
+                Align2::LEFT_CENTER,
+                title,
+                style::medium_font(ui.ctx(), 14.5),
+                p.text,
+            );
+            let mut sub_job = egui::text::LayoutJob::simple(
+                subtitle.to_owned(),
+                FontId::proportional(12.),
+                p.secondary,
+                text_w,
+            );
+            sub_job.wrap.max_rows = 2;
+            let sub_galley = ui.painter().layout_job(sub_job);
+            ui.painter().galley(
+                Pos2::new(text_x, card_rect.top() + 44.),
+                sub_galley,
+                p.secondary,
+            );
+
+            if resp.clicked() {
+                match kind {
+                    0 => command = Some(Command::PickFiles),
+                    1 => command = Some(Command::PickFolder),
+                    _ => {
+                        self.creating = Some(String::new());
+                        self.edit = None;
+                    }
+                }
+            }
+        }
+
+        // Clean drag-and-drop footer strip with muted RAW format pills
+        let footer_y = cards_top + cards_h + 26.;
+        let formats = ["ARW", "CR3", "NEF", "RAF", "DNG", "TIFF"];
+        let pill_w = 42.;
+        let pill_gap = 6.;
+        let pills_total_w = formats.len() as f32 * pill_w + (formats.len() - 1) as f32 * pill_gap;
+        let pills_x = origin.x + (width - pills_total_w) * 0.5;
+        for (idx, ext) in formats.iter().enumerate() {
+            let pr = Rect::from_min_size(
+                Pos2::new(pills_x + idx as f32 * (pill_w + pill_gap), footer_y),
+                vec2(pill_w, 20.),
+            );
+            let stroke = if p.light {
+                Stroke::new(1.0_f32, p.line_subtle)
+            } else {
+                Stroke::NONE
+            };
+            ui.painter()
+                .rect(pr, style::R_XS, p.chip_bg, stroke, StrokeKind::Inside);
+            ui.painter().text(
+                pr.center(),
+                Align2::CENTER_CENTER,
+                *ext,
+                FontId::monospace(10.5),
+                p.subtle,
+            );
+        }
+
+        let hint_y = footer_y + 34.;
+        let open_btn_w = if is_en() { 150. } else { 132. };
+        let hint_text = pick(
+            "支持直接拖拽照片或文件夹到窗口中  ·  ",
+            "Drag and drop photos or folders here  ·  ",
+        );
+        let hint_font = FontId::proportional(12.);
+        let hint_galley = ui
+            .painter()
+            .layout_no_wrap(hint_text.to_owned(), hint_font, p.muted);
+        let total_row_w = hint_galley.size().x + open_btn_w;
+        let row_x = origin.x + (width - total_row_w) * 0.5;
+        ui.painter().galley(
+            Pos2::new(row_x, hint_y - hint_galley.size().y * 0.5),
+            hint_galley,
+            p.muted,
+        );
+        let open_rect = Rect::from_min_size(
+            Pos2::new(row_x + total_row_w - open_btn_w, hint_y - 12.),
+            vec2(open_btn_w, 24.),
+        );
+        let open_resp = target(ui, open_rect, "打开已有工程", true);
+        if open_resp.hovered() {
+            ui.painter().rect_filled(open_rect, style::R_XS, p.hover);
+        }
+        ui.painter().text(
+            open_rect.center(),
+            Align2::CENTER_CENTER,
+            pick("打开 .pmn 工程 (Ctrl+O)", "Open .pmn Project (Ctrl+O)"),
+            FontId::proportional(12.),
+            if open_resp.hovered() { p.accent } else { p.secondary },
+        );
+        if open_resp.clicked() {
+            command = Some(Command::PickProject);
+        }
+
+        if self.refresh_rx.is_some() {
+            let scan_y = hint_y + 24.;
+            egui::Spinner::new()
+                .size(12.)
+                .color(p.muted)
+                .paint_at(ui, Rect::from_center_size(Pos2::new(origin.x + width * 0.5 - 56., scan_y), vec2(12., 12.)));
+            ui.painter().text(
+                Pos2::new(origin.x + width * 0.5 - 42., scan_y),
+                Align2::LEFT_CENTER,
+                tr("正在扫描本地项目…"),
+                FontId::proportional(11.5),
+                p.muted,
+            );
+        }
+
+        ui.set_min_height((top_pad + content_h + 48.).max(avail_h));
         command
     }
 
@@ -365,7 +623,7 @@ impl Library {
                 format!("匹配 {shown} / {total} 个项目")
             }
         } else if self.refresh_rx.is_some() && total == 0 {
-            i18n::tr("正在扫描本地项目…").into()
+            tr("正在扫描本地项目…").into()
         } else if is_en() {
             format!("All Projects ({total})")
         } else {
@@ -505,12 +763,12 @@ impl Library {
             );
         }
         let lang_rect = rect(bar.right_top(), -178., 14., 66., 32.);
-        let (lang_label, lang_hint) = match i18n::current_lang() {
+        let (lang_label, lang_hint) = match crate::i18n::current_lang() {
             Lang::Zh => ("中文", "切换界面语言（中文 / English）"),
             Lang::En => ("EN", "Switch UI language (English / 中文)"),
         };
         if button(ui, lang_rect, "", lang_label, lang_hint, Look::Box).clicked() {
-            i18n::toggle_lang();
+            crate::i18n::toggle_lang();
             ui.ctx().request_repaint();
         }
         let r = rect(bar.right_top(), -104., 14., 80., 32.);
@@ -547,16 +805,38 @@ impl Library {
 
     fn actions(&mut self, ui: &mut Ui, origin: Pos2, width: f32, p: Palette) -> Option<Command> {
         let create_w = if is_en() { 118. } else { 110. };
-        let import_w = 124.;
-        let create = rect(origin, width - import_w - 10. - create_w, 0., create_w, 36.);
+        let import_w = if is_en() { 108. } else { 100. };
+        let create = rect(origin, width - create_w, 0., create_w, 36.);
         let add = button(ui, create, "plus", "新建项目", "", Look::Primary);
         if add.clicked() {
             self.creating = Some(String::new());
             self.edit = None;
             ui.memory_mut(|m| m.close_popup());
         }
-        let r = rect(origin, width - import_w, 0., import_w, 36.);
-        let mut import = button(ui, r, "image-plus", "导入图片", "导入或打开", Look::Box);
+        let r = rect(origin, width - create_w - 10. - import_w, 0., import_w, 36.);
+        let mut import = button(ui, r, "", "", "导入或打开", Look::Box);
+        let import_label = tr("导入");
+        let import_galley = ui.painter().layout_no_wrap(
+            import_label.to_owned(),
+            FontId::proportional(13.5),
+            p.text,
+        );
+        let import_span = 15. + 5. + import_galley.size().x + 4. + 13.;
+        let ix = r.center().x - import_span * 0.5;
+        let iy = r.center().y;
+        icon(ui, Pos2::new(ix + 7.5, iy), "plus", 15., p.text);
+        ui.painter().galley(
+            Pos2::new(ix + 20., iy - import_galley.size().y * 0.5),
+            import_galley,
+            p.text,
+        );
+        icon(
+            ui,
+            Pos2::new(ix + import_span - 6.5, iy),
+            "chevron-down",
+            13.,
+            p.secondary,
+        );
         let popup = import.id.with("menu");
         if import.clicked() {
             ui.memory_mut(|m| m.toggle_popup(popup));

@@ -461,6 +461,7 @@ fn gpu_keep_texture_matches_cpu_reference_f32_and_f16() {
             },
             tone: ToneParams::default(),
             color: ColorParams::default(),
+            ..Default::default()
         };
         let retouch = RetouchPipelineStage {
             ops: &ops_f32,

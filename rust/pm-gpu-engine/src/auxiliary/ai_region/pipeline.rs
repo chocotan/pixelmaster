@@ -29,7 +29,7 @@ pub fn shader_sources() -> [&'static str; 7] {
 }
 pub(super) struct Kernel(wgpu::ComputePipeline);
 impl Kernel {
-    fn new(device: &wgpu::Device, source: &'static str, entry: &str) -> Self {
+    fn new(device: &wgpu::Device, source: &'static str, entry: &str, cache: Option<&wgpu::PipelineCache>) -> Self {
         let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("independent AI region"),
             source: wgpu::ShaderSource::Wgsl(source.into()),
@@ -41,7 +41,7 @@ impl Kernel {
                 module: &module,
                 entry_point: Some(entry),
                 compilation_options: Default::default(),
-                cache: None,
+                cache,
             }),
         )
     }
@@ -92,22 +92,26 @@ pub struct AiRegionPass {
 }
 impl AiRegionPass {
     pub fn new(device: &wgpu::Device) -> Self {
+        Self::new_cached(device, None)
+    }
+
+    pub fn new_cached(device: &wgpu::Device, cache: Option<&wgpu::PipelineCache>) -> Self {
         let s = shader_sources();
         Self {
-            crop: Kernel::new(device, s[0], "main"),
-            prepare: Kernel::new(device, s[1], "main"),
-            body_vertical: Kernel::new(device, s[5], "vertical_sample"),
-            body_horizontal: Kernel::new(device, s[5], "horizontal_sample"),
-            finite: Kernel::new(device, s[2], "finite_copy"),
-            argmax: Kernel::new(device, s[2], "argmax"),
-            semantic: Kernel::new(device, s[2], "semantic"),
-            chroma: Kernel::new(device, s[3], "chroma_reference"),
-            morphology: Kernel::new(device, s[3], "morphology"),
-            resample: Kernel::new(device, s[3], "resample"),
-            lama: Kernel::new(device, s[4], "main"),
-            body_chroma: Kernel::new(device, s[6], "body_chroma"),
-            body_semantic: Kernel::new(device, s[6], "body_semantic"),
-            body_finish: Kernel::new(device, s[6], "body_finish"),
+            crop: Kernel::new(device, s[0], "main", cache),
+            prepare: Kernel::new(device, s[1], "main", cache),
+            body_vertical: Kernel::new(device, s[5], "vertical_sample", cache),
+            body_horizontal: Kernel::new(device, s[5], "horizontal_sample", cache),
+            finite: Kernel::new(device, s[2], "finite_copy", cache),
+            argmax: Kernel::new(device, s[2], "argmax", cache),
+            semantic: Kernel::new(device, s[2], "semantic", cache),
+            chroma: Kernel::new(device, s[3], "chroma_reference", cache),
+            morphology: Kernel::new(device, s[3], "morphology", cache),
+            resample: Kernel::new(device, s[3], "resample", cache),
+            lama: Kernel::new(device, s[4], "main", cache),
+            body_chroma: Kernel::new(device, s[6], "body_chroma", cache),
+            body_semantic: Kernel::new(device, s[6], "body_semantic", cache),
+            body_finish: Kernel::new(device, s[6], "body_finish", cache),
         }
     }
     pub fn crop(

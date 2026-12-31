@@ -1,7 +1,7 @@
 //! S2 values map directly to graph/common.h and tone_color.cpp (no slider remapping).
 
 #[repr(C)]
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct DenoiseParams {
     pub luminance_amount: f32,
     pub chroma_amount: f32,

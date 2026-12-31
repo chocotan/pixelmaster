@@ -230,7 +230,7 @@ fn evaluate(
             usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
-        let pass = RepairPass::new(&ctx.device);
+        let pass = RepairPass::new_cached(&ctx.device, ctx.pipeline_cache());
         ctx.check()?;
         upload_inputs(
             &ctx.queue,

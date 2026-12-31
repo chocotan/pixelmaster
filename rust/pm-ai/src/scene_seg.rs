@@ -256,6 +256,16 @@ impl SceneSegOutput {
                 combined[i] = (combined[i] + src[i]).min(1.0);
             }
         }
+        // Suppress false sky reflections on water in the lower half when selecting Sky without Water.
+        if classes.contains(&SceneClass::Sky) && !classes.contains(&SceneClass::Water) {
+            suppress_water_reflection_sky(
+                &mut combined,
+                &self.probs[SceneClass::Water.as_usize() * plane
+                    ..SceneClass::Water.as_usize() * plane + plane],
+                ow,
+                oh,
+            );
+        }
 
         let sx_out = self.out_width as f32 / INPUT_W as f32;
         let sy_out = self.out_height as f32 / INPUT_H as f32;
@@ -521,6 +531,65 @@ impl SceneSegmenter {
     ) -> Result<GrayImage> {
         let out = self.segment(img)?;
         Ok(out.class_mask_refined(img, class, DEFAULT_GUIDED_RADIUS, DEFAULT_GUIDED_EPS))
+    }
+}
+
+fn suppress_water_reflection_sky(sky: &mut [f32], water: &[f32], w: usize, h: usize) {
+    if w == 0 || h == 0 || sky.len() != w * h || water.len() != w * h {
+        return;
+    }
+    // Flood connected sky pixels seeded from the top 30% rows so contiguous true sky down
+    // to a low horizon is never suppressed, while isolated lower water pockets are attenuated.
+    let mut connected = vec![false; w * h];
+    let mut queue = std::collections::VecDeque::new();
+    let seed_rows = ((h * 30) / 100).max(1);
+    for y in 0..seed_rows {
+        let row = y * w;
+        for x in 0..w {
+            let idx = row + x;
+            if sky[idx] >= 0.30 && !connected[idx] {
+                connected[idx] = true;
+                queue.push_back((x, y));
+            }
+        }
+    }
+    while let Some((x, y)) = queue.pop_front() {
+        for (nx, ny) in [
+            (x.wrapping_sub(1), y),
+            (x + 1, y),
+            (x, y.wrapping_sub(1)),
+            (x, y + 1),
+        ] {
+            if nx < w && ny < h {
+                let nidx = ny * w + nx;
+                if !connected[nidx] && sky[nidx] >= 0.35 && water[nidx] < 0.25 {
+                    connected[nidx] = true;
+                    queue.push_back((nx, ny));
+                }
+            }
+        }
+    }
+    let half_y = h / 2;
+    for y in half_y..h {
+        let row = y * w;
+        for x in 0..w {
+            let idx = row + x;
+            if connected[idx] {
+                continue;
+            }
+            let mut max_water = water[idx];
+            if x > 0 {
+                max_water = max_water.max(water[idx - 1]);
+            }
+            if x + 1 < w {
+                max_water = max_water.max(water[idx + 1]);
+            }
+            if y > 0 {
+                max_water = max_water.max(water[idx - w]);
+            }
+            let atten = (1.0 - max_water * 1.6).clamp(0.0, 1.0);
+            sky[idx] *= atten * 0.5;
+        }
     }
 }
 

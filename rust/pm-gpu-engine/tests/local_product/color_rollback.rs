@@ -47,6 +47,7 @@ fn setup(budget: Option<u64>) -> (WgpuRenderEngine, RenderParams, Vec<LocalContr
         },
         tone: ToneParams::default(),
         color: ColorParams::default(),
+        ..Default::default()
     };
     (
         engine,

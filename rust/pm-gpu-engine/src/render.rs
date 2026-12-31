@@ -116,7 +116,7 @@ impl WgpuRenderEngine {
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn render_adjusted_to_portrait_target(
+    pub fn render_adjusted_to_portrait_target(
         &self,
         params: &crate::uniforms::RenderParams,
         curves: &crate::uniforms::color::ColorSidecars,

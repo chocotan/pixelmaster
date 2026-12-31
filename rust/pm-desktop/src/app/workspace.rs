@@ -109,11 +109,11 @@ pub(super) struct BatchUndo {
     pub entries: Vec<(usize, usize)>,
 }
 
-#[derive(Default)]
 pub(super) struct Workspace {
     pub gallery: bool,
     pub(super) inspector: InspectorTab,
     pub folded: bool,
+    pub(super) last_manual_tool: Tool,
     pub(super) tool_exit: bool,
     pub(super) tool_discard: bool,
     pub(super) folded_before_tool: bool,
@@ -137,6 +137,40 @@ pub(super) struct Workspace {
     pub(super) deferred_commit_at: Option<Instant>,
     pub(super) hover_preview_active: bool,
     pub(super) prev_tab_before_presets: Option<InspectorTab>,
+}
+
+impl Default for Workspace {
+    fn default() -> Self {
+        Self {
+            gallery: false,
+            inspector: InspectorTab::default(),
+            folded: false,
+            last_manual_tool: Tool::Liquify,
+            tool_exit: false,
+            tool_discard: false,
+            folded_before_tool: false,
+            tasks: Default::default(),
+            preparation: Default::default(),
+            details: false,
+            sync: false,
+            sync_initialized: false,
+            sync_scope: Default::default(),
+            sync_hidden: false,
+            sync_groups: Default::default(),
+            sync_mask_mode: Default::default(),
+            copied: None,
+            last_batch_undo: None,
+            remove: None,
+            preset_name: None,
+            presets: None,
+            delete_preset: None,
+            shortcuts_help: false,
+            diagnostics: Default::default(),
+            deferred_commit_at: None,
+            hover_preview_active: false,
+            prev_tab_before_presets: None,
+        }
+    }
 }
 
 impl Workspace {
@@ -207,7 +241,7 @@ impl Desktop {
         }
         if let Some(bins) = self
             .display
-            .histogram(ctx, self.editor.canvas.displayed, false)
+            .histogram(ctx, self.editor.canvas.displayed, self.editor.gesture)
         {
             self.editor.canvas.histogram.update(bins);
         }
@@ -270,6 +304,33 @@ impl Desktop {
     }
 
     fn poll_color(&mut self) {
+        if let Some((edit, rx)) = self.editor.depth_sample.take() {
+            if edit == self.editor.edit {
+                match rx.try_recv() {
+                    Err(mpsc::TryRecvError::Empty) => self.editor.depth_sample = Some((edit, rx)),
+                    Ok(Ok(depth)) => {
+                        let p = &mut self.doc.as_mut().unwrap().project.photos[self.editor.index]
+                            .params;
+                        p.lens_blur_focus = (depth.clamp(0.0, 1.0) * 100.0).round() / 100.0;
+                        if p.lens_blur_amount <= 0.1 {
+                            p.lens_blur_amount = 35.0;
+                        }
+                        self.editor.edit += 1;
+                        self.editor.gesture = true;
+                        self.commit(Some("镜头虚化对焦"));
+                        self.notify(tr("已更新虚化对焦深度"));
+                    }
+                    Ok(Err(err)) => {
+                        self.error = Some(if is_en() {
+                            format!("Depth focus pick failed · {err:#}")
+                        } else {
+                            format!("虚化对焦拾取失败 · {err:#}")
+                        });
+                    }
+                    Err(mpsc::TryRecvError::Disconnected) => {}
+                }
+            }
+        }
         if let Some((edit, pick)) = self.editor.color_sample.take() {
             if edit == self.editor.edit {
                 match pick.result() {
@@ -311,8 +372,6 @@ impl Desktop {
                 if self.workspace.folded {
                     self.tool_shortcuts(ui);
                 }
-                // Register the floating layers before tools hit-test raw pointer events.
-                self.canvas_controls(ui);
                 let manual = self.editor.activity.manual();
                 let ai_removing = self.editor.activity.is_ai_removing();
                 let space =
@@ -598,9 +657,23 @@ impl PhotoSession {
                     .interact_pointer_pos()
                     .filter(|p| response.clicked() && visible.contains(*p))
                 {
-                    match worker.sample(photo, (pos - rect.min) / rect.size(), false) {
-                        Ok(pick) => self.color_sample = Some((self.edit, pick)),
-                        Err(err) => *error = Some(err.to_string()),
+                    let uv = (pos - rect.min) / rect.size();
+                    if crate::adjust::color_pick_target(&response.ctx)
+                        == crate::adjust::ColorPickTarget::LensBlurFocus
+                    {
+                        match worker.sample_depth(uv) {
+                            Ok(rx) => self.depth_sample = Some((self.edit, rx)),
+                            Err(err) => *error = Some(err.to_string()),
+                        }
+                        crate::adjust::set_color_pick_target(
+                            &response.ctx,
+                            crate::adjust::ColorPickTarget::PointColor,
+                        );
+                    } else {
+                        match worker.sample(photo, uv, false) {
+                            Ok(pick) => self.color_sample = Some((self.edit, pick)),
+                            Err(err) => *error = Some(err.to_string()),
+                        }
                     }
                     self.picking_color = false;
                 }

@@ -177,6 +177,72 @@ impl Desktop {
                 self.editor.before_key = false;
             }
             self.workspace(ctx);
+            let space_pan = !crate::widgets::editing_text(ctx) && ctx.input(|i| i.key_down(Key::Space));
+            let show_relight_gizmo = !self.workspace.gallery
+                && !self.dialog_open()
+                && self.workspace.inspector == super::workspace::InspectorTab::Beauty
+                && self.editor.activity.is_adjust()
+                && !space_pan
+                && !self.editor.before
+                && !self.editor.canvas.original
+                && !self.editor.canvas.split
+                && !self.editor.tool_pending
+                && !self.editor.restore_tools
+                && !self.editor.is_modal_busy()
+                && crate::beauty::relight::gizmo_visible(ctx);
+            if show_relight_gizmo {
+                if let (Some(photo_rect), Some(doc)) = (
+                    self.editor.canvas.last_photo_screen_rect(),
+                    self.doc.as_mut(),
+                ) {
+                    let info_anchor = self
+                        .editor
+                        .info
+                        .as_ref()
+                        .and_then(|info| info.ai_analysis.as_ref())
+                        .and_then(|a| a.active_relight_anchor);
+                    let source_size = self.editor.info.as_ref().map(|info| {
+                        pm_engine::crop::SourceSize {
+                            width: info.width,
+                            height: info.height,
+                        }
+                    });
+                    if let Some(photo) = doc.project.photos.get_mut(self.editor.index) {
+                        if photo.params.is_relight_active() {
+                            let bounds = self
+                                .editor
+                                .canvas
+                                .last_canvas_bounds()
+                                .unwrap_or(photo_rect);
+                            if let Some(label) = crate::beauty::relight::canvas_gizmo(
+                                ctx,
+                                photo_rect,
+                                bounds,
+                                &mut photo.params,
+                                info_anchor,
+                                source_size,
+                            ) {
+                                self.editor.beauty_edit = Some(label);
+                                self.editor.changed_at = Some(Instant::now());
+                                self.editor.edit += 1;
+                                self.editor.gesture = true;
+                                self.error = None;
+                                self.maybe_commit_gesture(ctx);
+                                self.direct_preview();
+                                ctx.request_repaint();
+                            }
+                        } else {
+                            crate::beauty::relight::clear_gizmo_capture(ctx);
+                        }
+                    } else {
+                        crate::beauty::relight::clear_gizmo_capture(ctx);
+                    }
+                } else {
+                    crate::beauty::relight::clear_gizmo_capture(ctx);
+                }
+            } else {
+                crate::beauty::relight::clear_gizmo_capture(ctx);
+            }
             if shortcuts_after_canvas && !self.editor.masks.dragging() {
                 self.shortcuts(ctx, false);
             }
@@ -279,24 +345,38 @@ impl Desktop {
         }
         ctx.request_repaint_after(until - now + Duration::from_millis(16));
         let screen = ctx.screen_rect();
+        let bottom_inset = if self.workspace.gallery {
+            18.
+        } else if self.strip.collapsed {
+            crate::layout::STRIP_COLLAPSED + 14.
+        } else {
+            crate::layout::STRIP_HEIGHT.min(screen.height() * 0.25) + 14.
+        };
         let p = library::widgets::Palette::get(ctx);
         let msg = self.notice.clone();
         egui::Area::new(egui::Id::new("pm-toast-overlay"))
             .order(egui::Order::Foreground)
-            .anchor(
-                egui::Align2::CENTER_BOTTOM,
-                egui::vec2(0., -(crate::layout::STRIP_HEIGHT.min(screen.height() * 0.25) + 18.)),
-            )
+            .anchor(egui::Align2::CENTER_BOTTOM, egui::vec2(0., -bottom_inset))
             .show(ctx, |ui| {
                 let frame = egui::Frame::NONE
-                    .fill(p.panel.gamma_multiply(0.96))
-                    .stroke(egui::Stroke::new(1_f32, p.accent.gamma_multiply(0.7)))
-                    .corner_radius(16)
-                    .inner_margin(egui::Margin::symmetric(16, 8));
+                    .fill(p.overlay_bg)
+                    .stroke(egui::Stroke::new(1_f32, p.overlay_border))
+                    .corner_radius(crate::style::R_MD)
+                    .shadow(egui::epaint::Shadow {
+                        offset: [0, 6],
+                        blur: 16,
+                        spread: 0,
+                        color: egui::Color32::from_black_alpha(if p.light { 24 } else { 64 }),
+                    })
+                    .inner_margin(egui::Margin::symmetric(14, 8));
                 let resp = frame
                     .show(ui, |ui| {
                         ui.horizontal(|ui| {
-                            ui.colored_label(p.accent, "●");
+                            let (dot_r, _) = ui.allocate_exact_size(
+                                egui::vec2(8., 16.),
+                                egui::Sense::hover(),
+                            );
+                            ui.painter().circle_filled(dot_r.center(), 3., p.accent);
                             ui.label(
                                 egui::RichText::new(&msg)
                                     .color(p.text)
@@ -603,6 +683,16 @@ impl Desktop {
         if ctx.wants_keyboard_input() {
             return;
         }
+        if !self.workspace.gallery
+            && self.workspace.inspector == super::workspace::InspectorTab::Beauty
+            && self.editor.activity.is_adjust()
+            && self.photo().is_some_and(|p| p.params.is_relight_active())
+            && pressed_once(ctx, Key::H)
+        {
+            crate::beauty::relight::toggle_gizmo(ctx);
+            ctx.request_repaint();
+            return;
+        }
         if self.editor.activity.is_adjust() && self.photo().is_some() {
             if self.strip.selected.len() > 1
                 && !self.editor.picking_color
@@ -612,7 +702,18 @@ impl Desktop {
                 self.notify(tr("已取消多选"));
                 return;
             }
-            if self.workspace.gallery && pressed_once(ctx, Key::Enter) {
+            if !self.workspace.gallery
+                && pressed_once(ctx, Key::G)
+                && self.finish_exclusive_activity(true)
+            {
+                self.workspace.gallery = true;
+                return;
+            }
+            if self.workspace.gallery
+                && (pressed_once(ctx, Key::Enter)
+                    || pressed_once(ctx, Key::D)
+                    || pressed_once(ctx, Key::Space))
+            {
                 self.workspace.gallery = false;
                 self.strip.reveal = true;
                 return;

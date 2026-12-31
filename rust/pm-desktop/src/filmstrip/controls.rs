@@ -1,12 +1,13 @@
 use super::{Action, Document, Filmstrip, Filter, Flag, Sort};
 use crate::{
+    canvas::Canvas,
     i18n::{is_en, tr, tr_str},
     icons::paint,
-    library::widgets::{target, text, truncate, Palette},
-    widgets::at,
+    library::widgets::{target, text, Palette},
+    style,
+    widgets::{at, line},
 };
-use egui::{self, pos2, vec2, AboveOrBelow, Align2, FontId, Rect, Response, StrokeKind, Ui};
-use pm_render_contract::RenderExtent;
+use egui::{self, vec2, AboveOrBelow, Align2, FontId, Rect, Response, StrokeKind, Ui};
 
 pub(super) fn import(folder: bool) -> Option<Action> {
     Some(if folder {
@@ -34,7 +35,7 @@ pub(super) fn menu(
     let importing = current.is_none();
     if importing {
         ui.painter()
-            .rect_stroke(anchor.rect, 4, (1., p.accent), StrokeKind::Inside);
+            .rect_stroke(anchor.rect, style::R_XS, (1., p.accent), StrokeKind::Inside);
     }
     let below = matches!(side, AboveOrBelow::Below);
     let width = if importing {
@@ -49,7 +50,7 @@ pub(super) fn menu(
     anchor.rect = anchor.rect.expand2(vec2(0., 4.));
     p.popup(ui);
     ui.style_mut().visuals.menu_corner_radius =
-        egui::CornerRadius::same(if importing { 8 } else { 4 });
+        egui::CornerRadius::same(if importing { style::R_MD } else { style::R_XS });
     egui::popup::popup_above_or_below_widget(
         ui,
         id,
@@ -106,18 +107,23 @@ fn pill(ui: &Ui, p: Palette, r: Rect, icon: &str, label: &str) -> Response {
     };
     let response = target(ui, r, title, true);
     if response.hovered() {
-        ui.painter().rect_filled(r, 5, p.hover);
+        ui.painter().rect_filled(r, style::R_XS, p.hover);
     }
     if icon == "plus" {
-        paint(ui.painter(), at(r, 6., 4., 16., 16.), icon, p.text);
+        paint(
+            ui.painter(),
+            Rect::from_center_size(r.center(), vec2(15., 15.)),
+            icon,
+            p.text,
+        );
         response.on_hover_text(tr_str(label).as_ref())
     } else {
-        paint(ui.painter(), at(r, 7., 5., 14., 14.), icon, p.secondary);
-        text(ui, r.left_center() + vec2(26., 0.), label, 13., p.secondary);
+        paint(ui.painter(), at(r, 6., 5., 14., 14.), icon, p.secondary);
+        text(ui, r.left_center() + vec2(24., 0.), label, 12., p.secondary);
         if icon == "filter" {
             paint(
                 ui.painter(),
-                at(r, r.width() - 17., 6., 12., 12.),
+                at(r, r.width() - 16., 6., 12., 12.),
                 "chevron-down",
                 p.subtle,
             );
@@ -144,9 +150,11 @@ impl Filmstrip {
         } else {
             1
         };
+        let step = ((r.width() - 18.) / 4.).clamp(16., 20.);
+        let top_off = (r.height() - 18.) * 0.5;
         let mut action = None;
         for star in 1..=5 {
-            let b = at(r, (star - 1) as f32 * 20., 0., 18., 18.);
+            let b = at(r, (star - 1) as f32 * step, top_off, 18., 18.);
             let label = if multi_count > 1 {
                 if is_en() {
                     format!("Rate {multi_count} selected photo(s) {star} star(s)")
@@ -228,14 +236,48 @@ impl Filmstrip {
         p: Palette,
         doc: &mut Document,
         active: usize,
-        size: Option<RenderExtent>,
+        canvas: &mut Canvas,
     ) -> Option<Action> {
         let mut action = None;
         let y = (area.height() - 24.) * 0.5;
+
+        // Right End: [适应] [1:1] [XX%▾] [🔒] | [◫分屏] [👁原图] | [▾]
+        let collapse = at(area, area.width() - 34., y, 24., 24.);
+        let (glyph, title) = if self.collapsed {
+            ("chevron-up", "展开底部缩略图栏")
+        } else {
+            ("chevron-down", "收起底部缩略图栏")
+        };
+        if p.icon_button(ui, collapse, glyph, title).clicked() {
+            self.collapsed = !self.collapsed;
+            ui.ctx().request_repaint();
+        }
+        toolbar_divider(ui, area, y, collapse.left() - 5.);
+
+        let compare_w = if is_en() { 126. } else { 114. };
+        let compare_rect = Rect::from_min_size(
+            egui::pos2(collapse.left() - 10. - compare_w, area.top() + y),
+            vec2(compare_w, 24.),
+        );
+        toolbar_divider(ui, area, y, compare_rect.left() - 5.);
+
+        let zoom_w = 170.;
+        let zoom_rect = Rect::from_min_size(
+            egui::pos2(compare_rect.left() - 10. - zoom_w, area.top() + y),
+            vec2(zoom_w, 24.),
+        );
+        ui.add_enabled_ui(canvas.size.is_some(), |ui| {
+            canvas.zoom_controls(ui, zoom_rect);
+            canvas.compare_controls(ui, compare_rect);
+        });
+
+        let max_left_x = zoom_rect.left() - 10.;
+
+        // Left / Center-Left: Unified Culling & Filmstrip Flow
         let plus = pill(
             ui,
             p,
-            at(area, 12., y, 28., 24.),
+            at(area, 10., y, 26., 24.),
             "plus",
             "添加图片或文件夹",
         );
@@ -250,19 +292,19 @@ impl Filmstrip {
             action = import(i == 1);
         }
 
-        let char_w = if is_en() { 7.5 } else { 13. };
+        let char_w = if is_en() { 7.2 } else { 12. };
         let filter = self.view.filter.label();
         let filter_rect = at(
             area,
-            46.,
+            40.,
             y,
-            50. + filter.chars().count() as f32 * char_w,
+            44. + filter.chars().count() as f32 * char_w,
             24.,
         );
         let response = pill(ui, p, filter_rect, "filter", filter);
         if self.is_filtered() {
             ui.painter()
-                .rect_stroke(filter_rect, 5, (1., p.accent), StrokeKind::Inside);
+                .rect_stroke(filter_rect, style::R_XS, (1., p.accent), StrokeKind::Inside);
         }
         if let Some(i) = menu(
             ui,
@@ -275,12 +317,13 @@ impl Filmstrip {
             self.view.filter = Filter::ALL[i];
             self.reveal = true;
         }
+
         let sort = self.view.sort.label();
         let sort_rect = at(
             filter_rect,
-            filter_rect.width() + 6.,
+            filter_rect.width() + 4.,
             0.,
-            36. + sort.chars().count() as f32 * char_w,
+            32. + sort.chars().count() as f32 * char_w,
             24.,
         );
         let response = pill(ui, p, sort_rect, "arrow-up-down", sort);
@@ -295,6 +338,7 @@ impl Filmstrip {
             self.view.sort = Sort::ALL[i];
             self.reveal = true;
         }
+
         let hidden = self.hidden_selected(doc);
         let selected = self.selected.len();
         let total = doc.project.photos.len();
@@ -315,205 +359,88 @@ impl Filmstrip {
         };
         let compact = if is_en() {
             if hidden > 0 {
-                format!("{selected} sel · {hidden} hid")
+                format!("{selected}·{hidden}h")
             } else if selected > 1 {
                 format!("{selected}/{total}")
             } else {
                 format!("{total}")
             }
         } else if hidden > 0 {
-            format!("已选 {selected} · 隐藏 {hidden}")
+            format!("{selected}·隐{hidden}")
         } else if selected > 1 {
-            format!("已选 {selected}/{total}")
+            format!("{selected}/{total}")
         } else {
             format!("{total} 张")
         };
-        let label = if area.width() < 900. {
-            &compact
-        } else {
-            &full_count
-        };
-        let count_rect = text(
-            ui,
-            sort_rect.right_center() + vec2(10., 0.),
-            label,
-            12.,
-            if hidden > 0 || selected > 1 {
-                p.accent
-            } else {
-                p.subtle
-            },
+        let pill_font = FontId::proportional(11.5);
+        let pill_text_w = ui
+            .painter()
+            .layout_no_wrap(compact.clone(), pill_font.clone(), p.subtle)
+            .size()
+            .x
+            .ceil();
+        let count_rect = Rect::from_min_size(
+            egui::pos2(sort_rect.right() + 6., area.top() + y + 2.),
+            vec2(pill_text_w + 14., 20.),
+        );
+        let highlighted = hidden > 0 || selected > 1;
+        ui.painter().rect_filled(
+            count_rect,
+            10,
+            if highlighted { p.chip_selected_bg } else { p.chip_bg },
+        );
+        ui.painter().text(
+            count_rect.center(),
+            Align2::CENTER_CENTER,
+            &compact,
+            pill_font,
+            if highlighted { p.accent } else { p.subtle },
         );
         ui.interact(count_rect, ui.id().with("已选统计"), egui::Sense::hover())
             .on_hover_text(full_count);
+
         let mut left = count_rect.right();
-        if total > 1 && area.width() >= 920. {
-            let search_w = 104.;
-            let search_rect = at(area, left - area.left() + 8., y, search_w, 24.);
-            let resp = ui.put(
+        let search_w = ((max_left_x - left) * 0.16).clamp(84., 116.);
+        if total > 1 && left + 6. + search_w <= max_left_x {
+            let search_rect = at(area, left - area.left() + 6., y, search_w, 24.);
+            let resp = p.input(
+                ui,
                 search_rect,
-                egui::TextEdit::singleline(&mut self.view.search)
-                    .hint_text(tr("搜索文件名…"))
-                    .desired_width(search_w - 8.),
+                ui.id().with("strip-search"),
+                &mut self.view.search,
+                "搜索文件名…",
+                false,
             );
             if resp.changed() {
                 self.reveal = true;
             }
             left = search_rect.right();
         }
-        if total > 1 && area.width() >= 1060. {
-            let auto_w = if is_en() { 88. } else { 78. };
-            let auto_rect = at(area, left - area.left() + 6., y, auto_w, 24.);
-            let resp = target(ui, auto_rect, tr("自动推进"), true).on_hover_text(tr(
-                "评星 (1-5) 或标旗 (P/X/U) 后自动跳转到下一张照片",
-            ));
-            if self.auto_advance {
-                ui.painter().rect_filled(auto_rect, 5, p.selected);
-            } else if resp.hovered() {
-                ui.painter().rect_filled(auto_rect, 5, p.hover);
-            }
-            ui.painter().text(
-                auto_rect.center(),
-                Align2::CENTER_CENTER,
-                tr("自动下张"),
-                FontId::proportional(11.5),
-                if self.auto_advance { p.accent } else { p.secondary },
-            );
-            if resp.clicked() {
-                self.auto_advance = !self.auto_advance;
-            }
-            left = auto_rect.right();
-        }
-        if total > 1 && area.width() >= 1180. {
-            let cull_w = if is_en() { 68. } else { 66. };
-            let cull_rect = at(area, left - area.left() + 6., y, cull_w, 24.);
-            let active_cull = self.culling.is_running() || self.culling.has_results();
-            let resp = pill(ui, p, cull_rect, "sparkles", tr("AI 选片"));
-            if active_cull {
-                ui.painter().rect_stroke(cull_rect, 5, (1., p.accent), StrokeKind::Inside);
-            }
-            if resp.clicked() {
-                action = Some(Action::AiCull);
-            }
-            left = cull_rect.right();
-        }
-        if total > 1 && area.width() >= 860. {
-            let wide = area.width() >= 1100.;
-            let w = if is_en() {
-                if wide { 114. } else { 66. }
-            } else if wide {
-                90.
-            } else {
-                62.
-            };
-            let sync = at(area, left - area.left() + 8., y, w, 24.);
-            if pill(
-                ui,
-                p,
-                sync,
-                "copy-check",
-                if wide { "同步配置" } else { "同步" },
-            )
-            .on_hover_text(tr("批量同步当前照片参数  Ctrl + Shift + S"))
-            .clicked()
-            {
-                action = Some(Action::Sync);
-            }
-            left = sync.right();
-        }
-        if selected > 1 && area.width() >= 1020. {
-            let exp_w = if is_en() { 58. } else { 52. };
-            let exp_rect = at(area, left - area.left() + 6., y, exp_w, 24.);
-            let resp = target(ui, exp_rect, "导出", true).on_hover_text(if is_en() {
-                format!("Export {selected} selected photo(s)  Ctrl + E")
-            } else {
-                format!("导出已选 {selected} 张照片  Ctrl + E")
-            });
-            ui.painter().rect_filled(
-                exp_rect,
-                5,
-                if resp.hovered() { p.hover } else { p.selected },
-            );
-            ui.painter().text(
-                exp_rect.center(),
-                Align2::CENTER_CENTER,
-                tr("导出"),
-                FontId::proportional(12.),
-                p.accent,
-            );
-            if resp.clicked() {
-                action = Some(Action::Export);
-            }
-            left = exp_rect.right();
-        }
-        let collapse = at(area, area.width() - 36., y, 24., 24.);
-        let (glyph, title) = if self.collapsed {
-            ("chevron-up", "展开底部缩略图栏")
-        } else {
-            ("chevron-down", "收起底部缩略图栏")
-        };
-        let toggle = p.icon_button(ui, collapse, glyph, title);
-        if toggle.clicked() {
-            self.collapsed = !self.collapsed;
-            ui.ctx().request_repaint();
-        }
 
-        let flag_w = if is_en() { 58. } else { 44. };
+        let stars_w = 90.;
+        let flag_w = if is_en() { 44. } else { 36. };
         let flag_step = flag_w + 2.;
-        let group_w = flag_step * 3.;
-        let group = at(collapse, -(group_w + 9.), -2., group_w, 28.);
-        let stars = at(group, -120., 5., 98., 18.);
-        if let Some(photo) = doc.project.photos.get(active) {
-            let room = (stars.left() - left - 32.).max(0.);
-            if room >= 100. {
-                let name = photo.path.file_name().unwrap_or_default().to_string_lossy();
-                let info = if let Some(s) = size.filter(|_| room >= 240.) {
-                    let mut info = format!("{}×{}", s.width, s.height);
-                    if let Some(iso) = photo
-                        .path
-                        .to_str()
-                        .and_then(|k| doc.project.meta.get(k))
-                        .and_then(|m| m.get("iso"))
-                    {
-                        if let Some(value) = iso.as_str().filter(|s| !s.is_empty()) {
-                            info.push_str(&format!(" · ISO {value}"));
-                        } else if let Some(value) = iso.as_u64().filter(|&v| v > 0) {
-                            info.push_str(&format!(" · ISO {value}"));
-                        }
-                    }
-                    info
-                } else {
-                    String::new()
-                };
-                let font = FontId::proportional(13.);
-                let info_width = (info.chars().count() as f32 * 7.5 + 14.).min(room * 0.5);
-                let file_width = ui
-                    .painter()
-                    .layout_no_wrap(name.to_string(), font.clone(), p.text)
-                    .size()
-                    .x
-                    .ceil()
-                    .min(room - info_width);
-                let start = (area.center().x - (file_width + info_width) / 2.)
-                    .clamp(left + 16., stars.left() - 15. - file_width - info_width);
-                let file = Rect::from_min_size(pos2(start, area.top() + y), vec2(file_width, 24.));
-                truncate(ui, file, &name, font, p.text);
-                ui.interact(file, ui.id().with("file"), egui::Sense::hover())
-                    .on_hover_text(name.as_ref());
-                if !info.is_empty() {
-                    truncate(
-                        ui,
-                        at(file, file.width() + 14., 0., info_width - 14., 24.),
-                        &info,
-                        FontId::proportional(12.),
-                        p.subtle,
-                    );
-                }
-            }
+        let group_w = flag_step * 3. - 2.;
+        let has_photo = doc.project.photos.get(active).is_some();
+
+        if has_photo && left + 13. + stars_w + 6. + group_w <= max_left_x {
+            toolbar_divider(ui, area, y, left + 6.);
+            let stars_rect = Rect::from_min_size(
+                egui::pos2(left + 13., area.top() + y),
+                vec2(stars_w, 24.),
+            );
+            left = stars_rect.right();
+
+            let group_rect = Rect::from_min_size(
+                egui::pos2(left + 6., area.top() + y),
+                vec2(group_w, 24.),
+            );
+            left = group_rect.right();
+
             let flag = Flag::get(doc, active);
             let multi_count = self.selected.len();
             for (i, f) in Flag::ALL.into_iter().enumerate() {
-                let r = at(group, i as f32 * flag_step, 0., flag_w, 28.);
+                let r = at(group_rect, i as f32 * flag_step, 0., flag_w, 24.);
                 let tip = if multi_count > 1 {
                     if is_en() {
                         format!("Mark {multi_count} selected photo(s) as {}", f.label())
@@ -526,23 +453,34 @@ impl Filmstrip {
                     format!("标记为「{}」", f.label())
                 };
                 let hit = target(ui, r, f.label(), true).on_hover_text(tip);
-                let color = if flag == f {
-                    ui.painter().rect_filled(
-                        r,
-                        4,
-                        if p.light { p.inset } else { p.raised },
-                    );
+                let is_active = flag == f;
+                let color = if is_active {
+                    let fill = if p.light { p.raised } else { p.selected };
+                    ui.painter().rect_filled(r, style::R_XS, fill);
+                    if p.light {
+                        ui.painter().rect_stroke(
+                            r,
+                            style::R_XS,
+                            (1., p.line_subtle),
+                            StrokeKind::Inside,
+                        );
+                    }
                     f.color(p)
                 } else if hit.hovered() {
+                    ui.painter().rect_filled(r, style::R_XS, p.hover);
                     p.text
                 } else {
-                    p.muted
+                    p.secondary
                 };
                 ui.painter().text(
                     r.center(),
                     Align2::CENTER_CENTER,
                     f.label(),
-                    FontId::proportional(if is_en() { 11.5 } else { 13. }),
+                    if is_active {
+                        style::medium_font(ui.ctx(), if is_en() { 11. } else { 12. })
+                    } else {
+                        FontId::proportional(if is_en() { 11. } else { 12. })
+                    },
                     color,
                 );
                 if hit.clicked() {
@@ -563,7 +501,135 @@ impl Filmstrip {
                     }
                 }
             }
+            action = self.stars(ui, p, doc, active, stars_rect, true).or(action);
         }
-        self.stars(ui, p, doc, active, stars, true).or(action)
+
+        let auto_w = if is_en() { 72. } else { 60. };
+        if total > 1 && left + 6. + auto_w <= max_left_x {
+            let auto_rect = at(area, left - area.left() + 6., y, auto_w, 24.);
+            let resp = target(ui, auto_rect, tr("自动推进"), true).on_hover_text(tr(
+                "评星 (1-5) 或标旗 (P/X/U) 后自动跳转到下一张照片",
+            ));
+            if self.auto_advance {
+                ui.painter()
+                    .rect_filled(auto_rect, style::R_XS, p.chip_selected_bg);
+                ui.painter().rect_stroke(
+                    auto_rect,
+                    style::R_XS,
+                    (1., p.chip_selected_border),
+                    StrokeKind::Inside,
+                );
+            } else if resp.hovered() {
+                ui.painter().rect_filled(auto_rect, style::R_XS, p.hover);
+            }
+            ui.painter().text(
+                auto_rect.center(),
+                Align2::CENTER_CENTER,
+                if is_en() { "Auto" } else { "自动下张" },
+                FontId::proportional(11.5),
+                if self.auto_advance { p.accent } else { p.secondary },
+            );
+            if resp.clicked() {
+                self.auto_advance = !self.auto_advance;
+            }
+            left = auto_rect.right();
+        }
+
+        let cull_w = if is_en() { 72. } else { 68. };
+        if total > 1 && left + 4. + cull_w <= max_left_x {
+            let cull_rect = at(area, left - area.left() + 4., y, cull_w, 24.);
+            let active_cull = self.culling.is_running() || self.culling.has_results();
+            let resp = pill(ui, p, cull_rect, "sparkles", tr("AI 选片"));
+            if active_cull {
+                ui.painter().rect_stroke(
+                    cull_rect,
+                    style::R_XS,
+                    (1., p.accent),
+                    StrokeKind::Inside,
+                );
+            }
+            if resp.clicked() {
+                action = Some(Action::AiCull);
+            }
+            left = cull_rect.right();
+        }
+
+        let stack_w = if is_en() { 54. } else { 62. };
+        if self.view.has_companion_pairs() && left + 4. + stack_w <= max_left_x {
+            let stack_rect = at(area, left - area.left() + 4., y, stack_w, 24.);
+            let resp = target(ui, stack_rect, tr("折叠 RAW+JPG"), true).on_hover_text(tr(
+                "合并同目录同名 RAW 与伴生 JPEG（点击切换显示全部）",
+            ));
+            if self.view.stack_raw_jpeg {
+                ui.painter()
+                    .rect_filled(stack_rect, style::R_XS, p.chip_selected_bg);
+            } else if resp.hovered() {
+                ui.painter().rect_filled(stack_rect, style::R_XS, p.hover);
+            }
+            ui.painter().text(
+                stack_rect.center(),
+                Align2::CENTER_CENTER,
+                if is_en() { "RAW+J" } else { "折叠R+J" },
+                FontId::proportional(11.),
+                if self.view.stack_raw_jpeg { p.accent } else { p.secondary },
+            );
+            if resp.clicked() {
+                self.view.stack_raw_jpeg = !self.view.stack_raw_jpeg;
+                self.reveal = true;
+            }
+            left = stack_rect.right();
+        }
+
+        if selected > 1 {
+            let sync_w = if is_en() { 58. } else { 54. };
+            if left + 6. + sync_w <= max_left_x {
+                let sync = at(area, left - area.left() + 6., y, sync_w, 24.);
+                if pill(ui, p, sync, "copy-check", "同步")
+                    .on_hover_text(tr("批量同步当前照片参数  Ctrl + Shift + S"))
+                    .clicked()
+                {
+                    action = Some(Action::Sync);
+                }
+                left = sync.right();
+            }
+            let exp_w = if is_en() { 56. } else { 48. };
+            if left + 4. + exp_w <= max_left_x {
+                let exp_rect = at(area, left - area.left() + 4., y, exp_w, 24.);
+                let resp = target(ui, exp_rect, "导出", true).on_hover_text(if is_en() {
+                    format!("Export {selected} selected photo(s)  Ctrl + E")
+                } else {
+                    format!("导出已选 {selected} 张照片  Ctrl + E")
+                });
+                ui.painter().rect_filled(
+                    exp_rect,
+                    style::R_XS,
+                    if resp.hovered() {
+                        p.hover
+                    } else {
+                        p.chip_selected_bg
+                    },
+                );
+                ui.painter().text(
+                    exp_rect.center(),
+                    Align2::CENTER_CENTER,
+                    tr("导出"),
+                    style::medium_font(ui.ctx(), 11.5),
+                    p.accent,
+                );
+                if resp.clicked() {
+                    action = Some(Action::Export);
+                }
+            }
+        }
+
+        action
     }
+}
+
+fn toolbar_divider(ui: &Ui, area: Rect, y: f32, x: f32) {
+    line(
+        ui,
+        egui::pos2(x, area.top() + y + 4.),
+        egui::pos2(x, area.top() + y + 20.),
+    );
 }

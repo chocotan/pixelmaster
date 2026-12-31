@@ -10,6 +10,7 @@ pub enum NodeId {
     PortraitReferences,
     PortraitBeauty,
     SkinToneLut,
+    PortraitRelight,
     ToneFields,
     ToneExposureLocal,
     BeautyMakeup,

@@ -25,6 +25,7 @@ fn params(width: u32, height: u32) -> RenderParams {
         },
         tone: ToneParams::default(),
         color: ColorParams::default(),
+        ..Default::default()
     }
 }
 fn source(width: u32, height: u32, value: f32) -> SourcePyramid {

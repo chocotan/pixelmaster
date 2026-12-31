@@ -58,7 +58,7 @@ fn dormant_s3_does_not_select_f32_s2_or_invalidate_default_nodes() {
     let bytes:Vec<_>=(0..8*8).flat_map(|_|[0.2,0.1,0.05,1.].into_iter().flat_map(|v|half::f16::from_f32(v).to_le_bytes())).collect();
     engine.load_source(8,8,&bytes,SourceEncoding::LinearSrgb).unwrap();
     let face:Vec<_>=(0..4*4).flat_map(|_|[255u8,0,0,0]).collect();engine.set_face_mask_rgba(4,4,&face).unwrap();
-    let params=RenderParams {geometry:GeometryParams {full_size:[8,8],canvas_size:[8,8],..Default::default()},denoise:DenoiseParams {luminance_amount:13.,chroma_amount:7.,luminance_detail:50.,luminance_contrast:0.,color_detail:50.,color_smoothness:50.,dehaze:3.,tone_high_ev:0.,input_origin:[0;2],padding:[0;2]},tone:Default::default(),color:Default::default()};
+    let params=RenderParams {geometry:GeometryParams {full_size:[8,8],canvas_size:[8,8],..Default::default()},denoise:DenoiseParams {luminance_amount:13.,chroma_amount:7.,luminance_detail:50.,luminance_contrast:0.,color_detail:50.,color_smoothness:50.,dehaze:3.,tone_high_ev:0.,input_origin:[0;2],padding:[0;2]},tone:Default::default(),color:Default::default(),..Default::default()};
     let render=|p:&PortraitParams|engine.render_adjusted_roi_rgba_with_portrait(&params,&ColorSidecars::default(),&[],&Default::default(),p,None).unwrap().rgba;
     let before=render(&Default::default());
     for amount in [0.0000001,0.00001,-0.00001] {

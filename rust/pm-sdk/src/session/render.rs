@@ -68,7 +68,13 @@ impl Session {
             }
             return self.try_render_beauty_l3_display(recipe, target, interactive);
         }
-        if portrait_uses_analysis(&recipe.params) {
+        let use_portrait_target = portrait_uses_analysis(&recipe.params);
+        if use_portrait_target
+            && (self.doc.decoded.is_none()
+                || !self.analysis_satisfies(
+                    super::analysis::BodyShapingDemand::from_params(&recipe.params).required_scope(),
+                ))
+        {
             return Ok(false);
         }
         let _trace = pm_ai::portrait_trace::enter(pm_ai::portrait_trace::start(self.doc.source_sha256));
@@ -101,7 +107,12 @@ impl Session {
         // Never park the window thread. The existing worker fallback can queue the same intent.
         let Some(_work) = work_admission::try_display(&gpu, target.width(), target.height(), || self.cancel.check())?
             else { return Ok(false); };
-        match engine.render_display(target, &params, tile) {
+        let render_res = if use_portrait_target {
+            engine.render_portrait_display(target, &params, tile)
+        } else {
+            engine.render_display(target, &params, tile)
+        };
+        match render_res {
             Ok(()) => {}
             Err(err) if err.downcast_ref::<pm_engine::DisplayRoiNotResident>().is_some() => {
                 return Ok(false);

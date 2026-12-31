@@ -15,20 +15,21 @@ use crate::texture_pool::TexturePool;
 use crate::uniforms::color::{ColorParams, ColorSidecars};
 use crate::uniforms::local_color::LocalColorBindings;
 use crate::uniforms::portrait::PortraitParams;
+use crate::uniforms::relight::RelightParams;
 use crate::uniforms::tone::ToneParams;
 use crate::GpuContext;
 use anyhow::{ensure, Result};
 
 const PROTECTED_S7: &[NodeId] = &[
     NodeId::SourcePyramid, NodeId::GeomWarp, NodeId::DenoiseDehaze, NodeId::PortraitReferences,
-    NodeId::ToneFields, NodeId::PortraitBeauty, NodeId::SkinToneLut, NodeId::ToneExposureLocal,
-    NodeId::BeautyMakeup,
+    NodeId::ToneFields, NodeId::PortraitBeauty, NodeId::SkinToneLut, NodeId::PortraitRelight,
+    NodeId::ToneExposureLocal, NodeId::BeautyMakeup,
 ];
 
 const PROTECTED_CROP: &[NodeId] = &[
     NodeId::SourcePyramid, NodeId::GeomWarp, NodeId::DenoiseDehaze, NodeId::PortraitReferences,
-    NodeId::ToneFields, NodeId::PortraitBeauty, NodeId::SkinToneLut, NodeId::ToneExposureLocal,
-    NodeId::BeautyMakeup, NodeId::ColorGradeFinish,
+    NodeId::ToneFields, NodeId::PortraitBeauty, NodeId::SkinToneLut, NodeId::PortraitRelight,
+    NodeId::ToneExposureLocal, NodeId::BeautyMakeup, NodeId::ColorGradeFinish,
 ];
 
 pub(super) struct PostS3StageInputs<'a> {
@@ -37,6 +38,7 @@ pub(super) struct PostS3StageInputs<'a> {
     pub tone: &'a ToneParams,
     pub portrait_params: &'a PortraitParams,
     pub portrait: Option<&'a PortraitFrame>,
+    pub relight: &'a RelightParams,
     pub local: Option<&'a LocalFrame>,
     pub roi: NodeRoi,
     pub halo: u32,
@@ -88,6 +90,112 @@ fn encode_color_node(
 
 impl CorePipeline {
     #[allow(clippy::too_many_arguments)]
+    fn portrait_relight_frame(
+        &mut self,
+        ctx: &GpuContext,
+        pool: &mut TexturePool,
+        graph: &mut RenderGraph,
+        batch: &mut Batch,
+        encoder: &mut wgpu::CommandEncoder,
+        pending: &mut Vec<Pending>,
+        stats: &mut GraphStats,
+        params: &RelightParams,
+        s1_fields: &wgpu::Texture,
+        geometry_key: NodeKey,
+        working: &wgpu::Texture,
+        working_key: NodeKey,
+        roi: NodeRoi,
+    ) -> Result<(wgpu::Texture, NodeKey)> {
+        if !params.is_active() {
+            stats.bypasses += 1;
+            return Ok((working.clone(), working_key));
+        }
+        let format = working.format();
+        let sidecar_tag = self
+            .active_relight
+            .as_ref()
+            .map_or((0u64, 0u64), |s| (s.revision, s.content_hash));
+        let key = NodeKey {
+            node: NodeId::PortraitRelight,
+            upstream: working_key.fingerprint(),
+            parameters: crate::graph::node::fingerprint(&(bytemuck::bytes_of(params), format)),
+            sidecars: crate::graph::node::fingerprint(&(geometry_key.fingerprint(), sidecar_tag)),
+            roi,
+        };
+        if let Some(cached) = graph.cache.get(key) {
+            stats.hits += 1;
+            return Ok((cached, key));
+        }
+        let pass = if format == wgpu::TextureFormat::Rgba32Float {
+            if self.relight_f32.is_none() {
+                let delta = crate::passes::portrait_relight::PortraitRelightPass::IMMUTABLE_ASSET_BYTES;
+                pool.reserve_pipeline_asset_delta(delta)?;
+                let candidate =
+                    crate::passes::portrait_relight::PortraitRelightPass::new_for_format_cached(
+                        &ctx.device,
+                        &ctx.queue,
+                        wgpu::TextureFormat::Rgba32Float,
+                        ctx.pipeline_cache(),
+                    );
+                if let Err(err) = ctx.check() {
+                    pool.rollback_pipeline_asset_delta(delta);
+                    return Err(err);
+                }
+                self.relight_f32 = Some(candidate);
+                ctx.mark_pipeline_cache_dirty();
+            }
+            self.relight_f32.as_ref().unwrap()
+        } else {
+            if self.relight.is_none() {
+                let delta = crate::passes::portrait_relight::PortraitRelightPass::IMMUTABLE_ASSET_BYTES;
+                pool.reserve_pipeline_asset_delta(delta)?;
+                let candidate =
+                    crate::passes::portrait_relight::PortraitRelightPass::new_for_format_cached(
+                        &ctx.device,
+                        &ctx.queue,
+                        wgpu::TextureFormat::Rgba16Float,
+                        ctx.pipeline_cache(),
+                    );
+                if let Err(err) = ctx.check() {
+                    pool.rollback_pipeline_asset_delta(delta);
+                    return Err(err);
+                }
+                self.relight = Some(candidate);
+                ctx.mark_pipeline_cache_dirty();
+            }
+            self.relight.as_ref().unwrap()
+        };
+        const PROTECTED_RELIGHT: &[NodeId] = &[
+            NodeId::SourcePyramid,
+            NodeId::GeomWarp,
+            NodeId::DenoiseDehaze,
+            NodeId::PortraitReferences,
+            NodeId::ToneFields,
+            NodeId::PortraitBeauty,
+            NodeId::SkinToneLut,
+        ];
+        let output = batch.acquire(
+            ctx,
+            pool,
+            graph,
+            [roi.width, roi.height],
+            format,
+            PROTECTED_RELIGHT,
+        )?;
+        batch.reserve_buffers(pool, std::mem::size_of::<RelightParams>() as u64)?;
+        let sidecar = self.active_relight.as_ref().map(|s| s.textures());
+        pass.encode(&ctx.device, &ctx.queue, encoder, working, &output, s1_fields, sidecar, params)?;
+        pending.push(Pending {
+            key,
+            main: output.clone(),
+            auxiliary: vec![],
+        });
+        stats.dispatches += 1;
+        stats.dirty.insert(NodeId::PortraitRelight);
+        Ok((output, key))
+    }
+
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn encode_s4_to_s6_stages(
         &mut self, ctx: &GpuContext, pool: &mut TexturePool, graph: &mut RenderGraph,
         batch: &mut Batch, encoder: &mut Option<wgpu::CommandEncoder>, pending: &mut Vec<Pending>,
@@ -98,6 +206,13 @@ impl CorePipeline {
             "wgpu.skinFrame", "backend.wgpu", || self.portrait.skin_frame(
                 ctx, pool, graph, batch, encoder, pending, stats, &inputs.portrait_params.skin,
                 inputs.portrait, &inputs.frame.fields, inputs.frame.key, working, working_key,
+                inputs.roi,
+            ),
+        )?;
+        let (working, working_key) = pm_render_contract::span_timing::measure(
+            "wgpu.relightFrame", "backend.wgpu", || self.portrait_relight_frame(
+                ctx, pool, graph, batch, encoder.as_mut().unwrap(), pending, stats,
+                inputs.relight, &inputs.frame.fields, inputs.frame.key, &working, working_key,
                 inputs.roi,
             ),
         )?;

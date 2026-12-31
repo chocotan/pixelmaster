@@ -3,6 +3,7 @@ use super::{GlobalDetailGuide, GlobalToneStatistics, JobSnapshot, JobSnapshotCur
 use crate::{export::{portrait_checkpoint::{CheckpointLedger, CheckpointMemory}},
     lut_registry::LutRegistry, passes::{beauty_makeup::{MakeupResources,MakeupTileFactory,MakeupTileInputs},
     s1_geometry::{OpticalLutBinding,SourceWindowFactory,window::{GeometryWindowTexture,SourceWindowBinding}},
+    portrait_relight::PortraitRelightPass,
     s5_tone_local::{TonePass,hdr::NativeHdrParams}, s7_color_finish::ColorPass,
     skin_tone::{SkinToneInputs,SkinTonePass}, tone_fields::ToneFieldsPass},
     texture_pool::{ExternalReservation,TexturePool}, uniforms::{RenderParams,color::ColorSidecars,portrait::PortraitParams,
@@ -20,6 +21,7 @@ pub struct ProductResources<'a> {
     pub warp: Option<GeometryWindowTexture<'a>>,
     pub person: Option<GeometryWindowTexture<'a>>,
     pub optical_lut: Option<OpticalLutBinding<'a>>,
+    pub(crate) relight_sidecar: Option<&'a crate::sidecars::relight::ActiveRelightSidecar>,
     pub guide: &'a GlobalDetailGuide,
     pub statistics: &'a GlobalToneStatistics,
     pub local_controls: Option<&'a wgpu::Texture>,
@@ -42,6 +44,7 @@ pub struct ExportProductRenderer<'a,'ctx,C> {
     pub(super) warp:Option<GeometryWindowTexture<'a>>,
     pub(super) person:Option<GeometryWindowTexture<'a>>,
     pub(super) optical_lut:Option<OpticalLutBinding<'a>>,
+    pub(super) relight_sidecar:Option<&'a crate::sidecars::relight::ActiveRelightSidecar>,
     pub(super) guide:&'a GlobalDetailGuide,
     pub(super) statistics:&'a GlobalToneStatistics,
     pub(super) local_controls:Option<&'a wgpu::Texture>,
@@ -64,6 +67,7 @@ pub struct ExportProductRenderer<'a,'ctx,C> {
     pub(super) ledger:Arc<dyn CheckpointLedger>,
     pub(super) s1:Arc<SourceWindowFactory<'ctx>>,
     pub(super) s4:SkinTonePass,
+    pub(super) relight:Option<PortraitRelightPass>,
     pub(super) s5:TonePass,
     pub(super) s6:MakeupTileFactory<'ctx>,
     pub(super) s7:ColorPass,
@@ -104,21 +108,23 @@ impl<'a,'ctx,C:JobSnapshotCurrent> ExportProductRenderer<'a,'ctx,C> {
         ensure!(resources.prepared_window_pixels > 0, "prepared output reader has no actual window lease");
         ensure!(resources.original_mip.identity == (snapshot.revisions.source_id,snapshot.revisions.source_revision),"original source identity differs from snapshot");
         let opt_assets = 2 * pm_render_contract::OpticalCorrectionLut::BYTE_SIZE as u64;
-        let bytes=TonePass::IMMUTABLE_ASSET_BYTES+opt_assets+120;
+        let relight_assets = if params.relight.is_active() { PortraitRelightPass::IMMUTABLE_ASSET_BYTES } else { 0 };
+        let bytes=TonePass::IMMUTABLE_ASSET_BYTES+opt_assets+relight_assets+120;
         let assets=resources.pool.reserve_external(bytes)?;
-        let charge=Reservation::new(ledger.clone(),CheckpointMemory {buffer_bytes:TonePass::IMMUTABLE_ASSET_BYTES+opt_assets,texture_bytes:120,..Default::default()})?;
+        let charge=Reservation::new(ledger.clone(),CheckpointMemory {buffer_bytes:TonePass::IMMUTABLE_ASSET_BYTES+opt_assets,texture_bytes:120+relight_assets,..Default::default()})?;
         let s1=Arc::new(SourceWindowFactory::new(&ctx.device,s1_format)?);
         let s4=SkinTonePass::new(ctx)?;
+        let relight=params.relight.is_active().then(||PortraitRelightPass::new_for_format_cached(&ctx.device,&ctx.queue,wgpu::TextureFormat::Rgba32Float,ctx.pipeline_cache()));
         let s5=if hdr.is_some(){TonePass::new_native_hdr(&ctx.device)}else{TonePass::new_for_format(&ctx.device,tone_format)};
         let s6=MakeupTileFactory::new(ctx,windows.boundary)?;
         let s7=if hdr.is_some(){ColorPass::new_native_hdr(&ctx.device)?}else{ColorPass::new(&ctx.device)?};
         let fields=ToneFieldsPass::new(&ctx.device);
         let repair_pass=crate::aux::repair::RepairCompositionPass::with_rgba_coverage(&ctx.device);ctx.check()?;
         Ok(Self {ctx,pool:std::rc::Rc::new(RefCell::new(resources.pool)),registry:resources.registry,original:resources.original_mip,prepared_scene:resources.prepared_scene,prepared_window_pixels:resources.prepared_window_pixels,
-            warp:resources.warp,person:resources.person,optical_lut:resources.optical_lut,guide:resources.guide,statistics:resources.statistics,
+            warp:resources.warp,person:resources.person,optical_lut:resources.optical_lut,relight_sidecar:resources.relight_sidecar,guide:resources.guide,statistics:resources.statistics,
             local_controls:resources.local_controls,local_color:resources.local_color,skin_inputs:resources.skin,
             makeup_inputs:resources.makeup,eyelight:None,makeup_slot_mask:0,makeup_assets:resources.makeup_assets,repair:resources.repair,curves:resources.curves,
-            params,s1_format,tone_format,portrait,hdr,windows,snapshot,current,ledger,s1,s4,s5,s6,s7,fields,repair_pass,binding:std::rc::Rc::new(RefCell::new(None)),_assets:assets,_ledger:charge})
+            params,s1_format,tone_format,portrait,hdr,windows,snapshot,current,ledger,s1,s4,relight,s5,s6,s7,fields,repair_pass,binding:std::rc::Rc::new(RefCell::new(None)),_assets:assets,_ledger:charge})
     }
     pub(super) fn with_makeup_slot_mask(mut self, mask: u64, eyelight: Option<&'a pm_render_contract::eye_material::EyelightBank>) -> Self {
         self.eyelight = eyelight;

@@ -148,6 +148,7 @@ impl Desktop {
             Command::Import(paths) => format!("import:{} items", paths.len()),
             Command::PickFiles => "pick_files".into(),
             Command::PickFolder => "pick_folder".into(),
+            Command::RescanFolders(dirs) => format!("rescan:{} dirs", dirs.len()),
             Command::PickProject => "pick_project".into(),
             Command::Relink(..) => "relink".into(),
             Command::Rename(..) => "rename".into(),
@@ -187,6 +188,7 @@ impl Desktop {
                         import_on_worker(paths, append)?
                     }
                 }
+                Command::RescanFolders(dirs) => import_on_worker(dirs, true)?,
                 Command::PickProject => {
                     if let Some(path) = library::pick_project() {
                         FileResult::Open(Box::new(

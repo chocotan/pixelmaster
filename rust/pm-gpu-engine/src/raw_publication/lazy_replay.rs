@@ -79,7 +79,7 @@ impl CleanedProxyCache {
         if let Some(dcp_profile) = plan.dcp() {
             // Preserve GPU-only DCP evaluation by running DcpPass on each window strip.
             let profile = super::replay::scoped(ctx, || {
-                dcp::DcpPass::new(&ctx.device, &ctx.queue, dcp_profile.clone())
+                dcp::DcpPass::new_cached(&ctx.device, &ctx.queue, dcp_profile.clone(), ctx.pipeline_cache())
             })?;
             let edge = plan.windows().next().context("empty RAW plan")?.extent;
             let strip_h = edge.height.max(1);

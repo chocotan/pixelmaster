@@ -365,6 +365,24 @@ enum OrtCacheLoadFailure {
     CorruptOrIncompatible,
 }
 
+fn commit_cached_ort_model(
+    builder: &ort::session::builder::SessionBuilder,
+    path: &Path,
+) -> std::result::Result<Session, ort::Error> {
+    let fast_builder = builder
+        .clone()
+        .with_optimization_level(ort::session::builder::GraphOptimizationLevel::Disable)
+        .and_then(|b| b.with_config_entry("session.use_memory_mapped_ort_model", "1"))
+        .ok();
+    if let Some(mut fast) = fast_builder {
+        match fast.commit_from_file(path) {
+            Ok(session) => return Ok(session),
+            Err(_) => {}
+        }
+    }
+    builder.clone().commit_from_file(path)
+}
+
 fn classify_ort_cache_load_error(message: &str) -> OrtCacheLoadFailure {
     let lower = message.to_ascii_lowercase();
     if crate::session::is_cuda_device_loss_message(&lower)
@@ -1237,7 +1255,7 @@ impl RetouchEndpointModel {
             return source.load(builder).context("load retouch model");
         }
         if let Ok(ort_stamp) = pm_cache::FileStamp::from_path(&path) {
-            match builder.clone().commit_from_file(&path) {
+            match commit_cached_ort_model(&builder, &path) {
                 Ok(session) => match contract.validate(&session) {
                     Ok(()) => return Ok(session),
                     Err(error) => {
@@ -1308,7 +1326,7 @@ impl RetouchEndpointModel {
         }
         // Re-check `.ort` after acquiring lock in case a peer just published it.
         if let Ok(ort_stamp) = pm_cache::FileStamp::from_path(path) {
-            match builder.clone().commit_from_file(path) {
+            match commit_cached_ort_model(&builder, path) {
                 Ok(session) => match contract.validate(&session) {
                     Ok(()) => return Ok(session),
                     Err(error) => {

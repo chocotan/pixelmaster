@@ -159,13 +159,43 @@ impl Desktop {
         // The strip updates selection before returning a request to switch photos.
         let previous = self.tool_in_progress().then(|| self.strip.selected.clone());
         let exported = &self.export.exported_sources;
-        let doc = self.doc.as_mut().unwrap();
+        let (prev_orig, prev_split) = (self.editor.canvas.original, self.editor.canvas.split);
         let action = if gallery {
+            let doc = self.doc.as_mut().unwrap();
             self.strip.gallery(ui, doc, self.editor.index, exported)
         } else {
-            self.strip
-                .show(ui, doc, self.editor.index, self.editor.canvas.size, exported)
+            let doc = self.doc.as_mut().unwrap();
+            self.strip.show(
+                ui,
+                doc,
+                self.editor.index,
+                &mut self.editor.canvas,
+                exported,
+            )
         };
+        if self.editor.canvas.original != prev_orig {
+            self.editor.changed_at = Some(std::time::Instant::now());
+            crate::trace::ui_trigger(
+                "compare",
+                if self.editor.canvas.original {
+                    "original_on"
+                } else {
+                    "original_off"
+                },
+                format!("edit={}", self.editor.edit),
+            );
+        } else if self.editor.canvas.split != prev_split {
+            self.editor.changed_at = Some(std::time::Instant::now());
+            crate::trace::ui_trigger(
+                "compare",
+                if self.editor.canvas.split {
+                    "split_on"
+                } else {
+                    "split_off"
+                },
+                format!("edit={}", self.editor.edit),
+            );
+        }
         match action {
             Some(Action::Changed) => self.modified += 1,
             Some(Action::ChangedNotice(msg)) => {
@@ -205,7 +235,7 @@ impl Desktop {
                 if self.finish_exclusive_activity(true) {
                     self.workspace.open_sync();
                 } else {
-                    self.notify(tr("当前工具有未应用的修改，请先「应用」或「放弃」后再同步配置"));
+                    self.notify(tr("当前工具有未应用的修改，请先「应用」或「放弃」后再同步设置"));
                 }
             }
             Some(Action::Export) => {

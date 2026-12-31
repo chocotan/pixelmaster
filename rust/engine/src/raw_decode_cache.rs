@@ -19,6 +19,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex};
 
 pub const PMRAW_MAGIC: [u8; 8] = *b"PMRAW01\0";
+pub const PMRAW02_MAGIC: [u8; 8] = *b"PMRAW02\0";
 pub const LIBRAW_COMPAT_REVISION: u32 = 1;
 pub const FIXED_DECODE_PARAMS_REVISION: u32 = 1;
 pub const F16_LAYOUT_REVISION: u32 = 1;
@@ -105,6 +106,59 @@ fn complete_raw_meta(meta: Option<&RawColorMeta>) -> bool {
     })
 }
 
+/// Compact 2 B/px RAW mosaic manifest (`PMRAW02`) feeding GPU LMMSE+HCG demosaic (#1).
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct Pmraw02Manifest {
+    pub magic: [u8; 8],
+    pub source_sha256: [u8; 32],
+    pub width: u32,
+    pub height: u32,
+    pub cfa_2x2: [[u8; 2]; 2],
+    pub black_levels: [f32; 4],
+    pub white_levels: [f32; 4],
+    pub daylight_wb: [f32; 4],
+    pub rgb_cam: [[f32; 3]; 3],
+    pub orientation: i32,
+    pub exif: ExifInfo,
+    pub as_shot_wb: Option<AsShotWb>,
+    pub raw_color_meta: Option<RawColorMeta>,
+    pub optical: Option<crate::optical::RawOpticalMeta>,
+    pub format: String,
+}
+
+impl Pmraw02Manifest {
+    pub fn blob_key(&self) -> String {
+        let mut h = Sha256::new();
+        h.update(PMRAW02_MAGIC);
+        h.update(self.source_sha256);
+        let hex: String = h.finalize().iter().map(|b| format!("{b:02x}")).collect();
+        format!("pmraw02-{hex}")
+    }
+}
+
+/// Encode `u16` CFA samples as tightly packed little-endian `2 B/px` bytes (`PMRAW02`).
+pub fn pack_pmraw02_samples(samples: &[u16]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(samples.len() * 2);
+    for &s in samples {
+        out.extend_from_slice(&s.to_le_bytes());
+    }
+    out
+}
+
+/// Decode tightly packed `2 B/px` little-endian `u16` CFA samples (`PMRAW02`).
+pub fn unpack_pmraw02_samples(bytes: &[u8], expected_pixels: usize) -> Result<Vec<u16>> {
+    ensure!(
+        bytes.len() == expected_pixels.checked_mul(2).context("PMRAW02 pixel overflow")?,
+        "PMRAW02 payload length mismatch: expected {}, got {}",
+        expected_pixels * 2,
+        bytes.len()
+    );
+    Ok(bytes
+        .chunks_exact(2)
+        .map(|c| u16::from_le_bytes([c[0], c[1]]))
+        .collect())
+}
+
 #[derive(Clone, Debug)]
 pub struct DecodedWithMeta {
     pub image: Arc<DecodedImage>,
@@ -138,7 +192,9 @@ pub fn restore_rgba_f16_from_rgb_f16(rgb_f16: &[u8], expected_pixels: usize) -> 
         "stripped RGB-f16 payload length mismatch"
     );
     let mut rgba = vec![0u8; expected_pixels.checked_mul(8).context("rgba overflow")?];
-    let workers = 2usize; // strictly bounded CPU restore
+    let workers = std::thread::available_parallelism()
+        .map_or(4, usize::from)
+        .min(8);
     let chunk_px = expected_pixels.div_ceil(workers).max(1);
     std::thread::scope(|scope| {
         for (idx, dst) in rgba.chunks_mut(chunk_px * 8).enumerate() {
@@ -1138,5 +1194,32 @@ mod tests {
                 assert_eq!(*prio, DecodePriority::WindowNeighbor);
             }
         }
+    }
+
+    #[test]
+    fn pmraw02_packs_2bytes_per_pixel_and_restores_mosaic_samples() {
+        let samples: Vec<u16> = (0..64 * 32).map(|i| ((i * 37) & 0x3FFF) as u16).collect();
+        let packed = pack_pmraw02_samples(&samples);
+        assert_eq!(packed.len(), samples.len() * 2, "PMRAW02 must be exact 2 B/px");
+        let manifest = Pmraw02Manifest {
+            magic: PMRAW02_MAGIC,
+            source_sha256: [0xAB; 32],
+            width: 64,
+            height: 32,
+            cfa_2x2: [[0, 1], [3, 2]],
+            black_levels: [512.0; 4],
+            white_levels: [16383.0; 4],
+            daylight_wb: [2.0, 1.0, 1.5, 1.0],
+            rgb_cam: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
+            orientation: 0,
+            exif: ExifInfo::default(),
+            as_shot_wb: None,
+            raw_color_meta: None,
+            optical: None,
+            format: "RAW".into(),
+        };
+        assert!(manifest.blob_key().starts_with("pmraw02-"));
+        let unpacked = unpack_pmraw02_samples(&packed, 64 * 32).unwrap();
+        assert_eq!(unpacked, samples);
     }
 }

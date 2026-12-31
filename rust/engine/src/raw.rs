@@ -131,6 +131,195 @@ pub fn read_header_calibration(path: &Path) -> Result<RawHeaderCalibration> {
     Ok(cal)
 }
 
+/// CFA mosaic layout: 2×2 Bayer or Fujifilm 6×6 X-Trans (#3).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CfaPattern {
+    Bayer([[u8; 2]; 2]),
+    XTrans([[u8; 6]; 6]),
+}
+
+/// Owned, defect-repaired 1-channel CFA mosaic (Bayer or X-Trans) with full
+/// calibration & optional deferred Stage-2 DNG `GainMap`s (#1/#2B/#3).
+#[derive(Clone, Debug)]
+pub struct RawMosaic {
+    pub samples: Vec<u16>,
+    pub width: u32,
+    pub height: u32,
+    pub pattern: CfaPattern,
+    pub black_levels: [f32; 4],
+    pub white_levels: [f32; 4],
+    pub daylight_wb: [f32; 4],
+    pub camera_wb: [f32; 4],
+    pub rgb_cam: [[f32; 3]; 3],
+    pub cam_xyz: [[f32; 3]; 4],
+    pub orientation: i32,
+    pub make: String,
+    pub model: String,
+    pub as_shot_wb: Option<AsShotWb>,
+    pub optical: Option<crate::optical::RawOpticalMeta>,
+    pub stage2: Option<crate::dng_stage2::Stage2Corrections>,
+}
+
+/// Helper callable from `rawler_loader` reusing existing camera WB estimation.
+pub(crate) fn estimate_as_shot_wb_from_cam_xyz(
+    cam_mul: [f32; 4],
+    pre_mul: [f32; 4],
+    cam_xyz: [[f32; 3]; 4],
+) -> Option<AsShotWb> {
+    estimate_as_shot_wb(cam_mul, pre_mul, [[0.0; 4]; 3], cam_xyz, false)
+}
+
+/// Fast header check returning `true` when `path` uses a Fujifilm X-Trans CFA (`filters == 9`).
+pub fn is_xtrans_raw(path: &Path) -> bool {
+    RawHandle::open(path, |_| {})
+        .ok()
+        .is_some_and(|h| unsafe { (*h.0).idata.filters == 9 })
+}
+
+/// Acquire single-plane RAW mosaic (`Bayer` or `X-Trans`) using the dual-decoder
+/// policy (`DNG -> Rawler first, LibRaw fallback`; `Proprietary -> LibRaw first, Rawler fallback`),
+/// followed by zero/hot defect repair and Stage-2 pre-ops (`#2A/#2B/#3`).
+pub fn acquire_raw_mosaic(path: &Path) -> Result<RawMosaic> {
+    let mut mosaic = if crate::rawler_loader::is_dng_path(path) {
+        match crate::rawler_loader::acquire_mosaic_via_rawler(path) {
+            Ok(m) => Ok(m),
+            Err(_) => acquire_mosaic_libraw(path),
+        }
+    } else {
+        match acquire_mosaic_libraw(path) {
+            Ok(m) => Ok(m),
+            Err(_) => crate::rawler_loader::acquire_mosaic_via_rawler(path),
+        }
+    }?;
+    // Repair any remaining zero/hot pixels in unified single-plane space.
+    let (cw, ch, period) = (
+        mosaic.width as usize,
+        mosaic.height as usize,
+        match mosaic.pattern {
+            CfaPattern::Bayer(_) => 2usize,
+            CfaPattern::XTrans(_) => 6usize,
+        },
+    );
+    let pat = mosaic.pattern.clone();
+    let cfa_at = |x: usize, y: usize| -> u8 {
+        match &pat {
+            CfaPattern::Bayer(p) => {
+                let c = p[y % 2][x % 2];
+                if c == 1 && (y % 2) == 1 { 3 } else { c }
+            }
+            CfaPattern::XTrans(p) => p[y % 6][x % 6],
+        }
+    };
+    let defects = crate::sensor_defects::find_all_defects(
+        &mosaic.samples,
+        cw,
+        ch,
+        period,
+        &cfa_at,
+        mosaic.black_levels,
+        mosaic.white_levels,
+    );
+    if !defects.is_empty() {
+        crate::sensor_defects::repair_mosaic_defects(
+            &mut mosaic.samples,
+            cw,
+            ch,
+            &cfa_at,
+            &defects,
+            mosaic.black_levels,
+            mosaic.white_levels,
+        );
+    }
+    Ok(mosaic)
+}
+
+fn acquire_mosaic_libraw(path: &Path) -> Result<RawMosaic> {
+    (|| {
+        let handle = RawHandle::open(path, |raw| {
+            raw.rawparams.max_raw_memory_mb = (MAX_BAYER_RAW_BYTES / (1024 * 1024)) as u32;
+            raw.rawparams.use_rawspeed = 0;
+            raw.rawparams.use_dngsdk = 0;
+        })?;
+        unsafe {
+            let data = &*handle.0;
+            let optical = extract_raw_optical_meta(data, path);
+            let mut sizes = data.sizes;
+            if sizes.raw_pitch == 0 {
+                sizes.raw_pitch = sizes.raw_width as u32 * 2;
+            }
+            let rawdata = &data.rawdata;
+            if rawdata.raw_image.is_null() || rawdata.raw_alloc.is_null() {
+                bail!("LibRaw unpacked no integer raw_image");
+            }
+            let ret = ffi::libraw_unpack(handle.0);
+            if ret != 0 {
+                bail!("libraw_unpack: {}", err_str(ret));
+            }
+            let is_xtrans = data.idata.filters == 9;
+            let pattern = if is_xtrans {
+                let mut xt = [[0u8; 6]; 6];
+                for y in 0..6 {
+                    for x in 0..6 {
+                        xt[y][x] = (data.idata.xtrans[y][x] as u8).min(2);
+                    }
+                }
+                CfaPattern::XTrans(xt)
+            } else {
+                let (cfa_channels, _) = bayer_cfa(&data.idata)?;
+                CfaPattern::Bayer(cfa_channels)
+            };
+            let stride = sizes.raw_pitch as usize / 2;
+            let w = sizes.width as usize;
+            let h = sizes.height as usize;
+            anyhow::ensure!(
+                w > 0 && h > 0 && stride >= sizes.left_margin as usize + w,
+                "invalid LibRaw active window {w}x{h}"
+            );
+            let mut samples = Vec::new();
+            samples.try_reserve_exact(w * h)?;
+            for y in 0..h {
+                let off = (sizes.top_margin as usize + y) * stride + sizes.left_margin as usize;
+                samples.extend_from_slice(std::slice::from_raw_parts(rawdata.raw_image.add(off), w));
+            }
+            let color = &data.color;
+            let black_levels = std::array::from_fn(|c| (color.black + color.cblack[c]) as f32);
+            let white_levels = [color.maximum.max(color.black + 1) as f32; 4];
+            let rc = color.rgb_cam;
+            let rgb_cam = [
+                [rc[0][0], rc[0][1], rc[0][2]],
+                [rc[1][0], rc[1][1], rc[1][2]],
+                [rc[2][0], rc[2][1], rc[2][2]],
+            ];
+            let as_shot_wb = estimate_as_shot_wb(
+                color.cam_mul,
+                color.pre_mul,
+                color.rgb_cam,
+                color.cam_xyz,
+                color.as_shot_wb_applied != 0,
+            );
+            Ok(RawMosaic {
+                samples,
+                width: sizes.width as u32,
+                height: sizes.height as u32,
+                pattern,
+                black_levels,
+                white_levels,
+                daylight_wb: color.pre_mul,
+                camera_wb: color.cam_mul,
+                rgb_cam,
+                cam_xyz: color.cam_xyz,
+                orientation: sizes.flip,
+                make: c_str(&data.idata.make),
+                model: c_str(&data.idata.model),
+                as_shot_wb,
+                optical: Some(optical),
+                stage2: None,
+            })
+        }
+    })()
+    .with_context(|| format!("LibRaw mosaic acquisition failed: {}", path.display()))
+}
+
 pub struct DevelopedRaw {
     pub width: u32,
     pub height: u32,
@@ -708,6 +897,21 @@ fn first_positive_f32(values: &[f32]) -> f32 {
         .unwrap_or(0.0)
 }
 
+/// Fujifilm DR200/DR400 sensors intentionally underexpose by 1/2 stops to retain
+/// highlights and restore brightness in JPEG/development (`DevelopmentDynamicRange`
+/// `0x1403` takes precedence over `AutoDynamicRange` `0x140b`; `0xffff` = unset).
+pub(crate) fn fuji_withheld_exposure_ev(dng_version: u32, dev_dr: u16, auto_dr: u16) -> f32 {
+    if dng_version != 0 {
+        return 0.0;
+    }
+    let mode = if dev_dr == 0xffff { auto_dr } else { dev_dr };
+    match mode {
+        200 => 1.0,
+        400 => 2.0,
+        _ => 0.0,
+    }
+}
+
 unsafe fn extract_raw_optical_meta(
     data: &ffi::libraw_data_t,
     path: &Path,
@@ -783,6 +987,11 @@ unsafe fn extract_raw_optical_meta(
     } else {
         None
     };
+    let withheld_exposure_ev = fuji_withheld_exposure_ev(
+        data.idata.dng_version,
+        data.makernotes.fuji.DevelopmentDynamicRange,
+        data.makernotes.fuji.AutoDynamicRange,
+    );
 
     crate::optical::RawOpticalMeta {
         is_raw: true,
@@ -800,6 +1009,7 @@ unsafe fn extract_raw_optical_meta(
         max_focal_mm,
         max_aperture,
         cam_xyz,
+        withheld_exposure_ev,
         sensor_crop: crate::optical::SensorCropTransform::default(),
         sony_embedded,
         dng_embedded,
@@ -807,6 +1017,21 @@ unsafe fn extract_raw_optical_meta(
 }
 
 pub fn develop(path: &Path) -> Result<DevelopedRaw> {
+    if crate::rawler_loader::is_dng_path(path) {
+        if let Ok(raw) = crate::rawler_loader::develop_via_rawler(path) {
+            return Ok(raw);
+        }
+        return develop_libraw(path);
+    }
+    match develop_libraw(path) {
+        Ok(raw) => Ok(raw),
+        Err(libraw_err) => crate::rawler_loader::develop_via_rawler(path).with_context(|| {
+            format!("both LibRaw ({libraw_err:#}) and Rawler failed for {}", path.display())
+        }),
+    }
+}
+
+fn develop_libraw(path: &Path) -> Result<DevelopedRaw> {
     (|| {
         let handle = RawHandle::open(path, |raw| {
             let params = &mut raw.params;
@@ -929,6 +1154,17 @@ mod tests {
         raw.color.pre_mul = [2.0, 1.0, 1.5, 0.0];
         raw.color.rgb_cam = identity_rgb_cam();
         raw
+    }
+
+    #[test]
+    fn fuji_withheld_exposure_ev_handles_dr_modes_unset_and_dng() {
+        assert_eq!(fuji_withheld_exposure_ev(0, 100, 400), 0.0);
+        assert_eq!(fuji_withheld_exposure_ev(0, 200, 100), 1.0);
+        assert_eq!(fuji_withheld_exposure_ev(0, 400, 100), 2.0);
+        assert_eq!(fuji_withheld_exposure_ev(0, 0xffff, 200), 1.0);
+        assert_eq!(fuji_withheld_exposure_ev(0, 0xffff, 400), 2.0);
+        assert_eq!(fuji_withheld_exposure_ev(0, 0xffff, 0xffff), 0.0);
+        assert_eq!(fuji_withheld_exposure_ev(1_400_000, 400, 400), 0.0);
     }
 
     #[test]

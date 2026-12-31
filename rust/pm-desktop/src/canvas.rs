@@ -25,6 +25,12 @@ struct OverviewMeta {
     liquify_compare: bool,
 }
 
+#[derive(Clone, Copy, Debug)]
+pub struct KeptView {
+    pub scale: f32,
+    pub center_uv: [f32; 2],
+}
+
 pub struct CanvasView {
     viewport: Rect,
     bounds: Rect,
@@ -64,10 +70,14 @@ pub struct Canvas {
     scale: f32,
     view_motion: Option<Instant>,
     panning: bool,
+    pub keep_view_on_switch: bool,
+    pending_kept_view: Option<KeptView>,
     pub original: bool,
     pub split: bool,
     split_at: Option<f32>,
     neutral: Option<TextureHandle>,
+    last_photo_rect: Option<Rect>,
+    last_canvas_bounds: Option<Rect>,
     pub histogram: histogram::Histogram,
 }
 
@@ -407,6 +417,7 @@ impl Canvas {
             self.tile_pixels = None;
         }
         self.crop_preview = None;
+        self.apply_pending_kept_view(true);
         self.edited(target);
         self.neutral = None;
     }
@@ -433,6 +444,7 @@ impl Canvas {
         self.displayed = None;
         self.settled_overview = None;
         self.edited_view = None;
+        self.apply_pending_kept_view(true);
     }
 
     pub fn present(&mut self, ctx: &egui::Context, frame: Frame) {
@@ -482,6 +494,7 @@ impl Canvas {
             self.tile_pixels = None;
         }
         self.crop_preview = None;
+        self.apply_pending_kept_view(true);
         self.edited(target);
     }
 
@@ -492,6 +505,7 @@ impl Canvas {
         let sz = texture.size();
         if self.size.is_none() && sz[0] > 0 && sz[1] > 0 {
             self.size = RenderExtent::preview(sz[0] as u32, sz[1] as u32).ok();
+            self.apply_pending_kept_view(false);
         }
         self.overview = Some(texture);
     }
@@ -503,8 +517,61 @@ impl Canvas {
         let [w, h] = img.size;
         if self.size.is_none() && w > 0 && h > 0 {
             self.size = RenderExtent::preview(w as u32, h as u32).ok();
+            self.apply_pending_kept_view(false);
         }
         upload(ctx, &mut self.overview, img);
+    }
+
+    pub fn capture_kept_view(&self) -> Option<KeptView> {
+        if !self.keep_view_on_switch || self.zoom.is_none() {
+            return None;
+        }
+        let size = self.size?;
+        let full = egui::vec2(size.width.max(1) as f32, size.height.max(1) as f32);
+        let dpi = self.dpi.max(0.5);
+        let scale = self.scale.max(1e-4);
+        let pan_px = self.pan * dpi / scale;
+        Some(KeptView {
+            scale: self.scale.clamp(0.1, 16.0),
+            center_uv: [
+                (0.5 - pan_px.x / full.x).clamp(0.0, 1.0),
+                (0.5 - pan_px.y / full.y).clamp(0.0, 1.0),
+            ],
+        })
+    }
+
+    pub fn install_kept_view(&mut self, keep_view_on_switch: bool, pending: Option<KeptView>) {
+        self.keep_view_on_switch = keep_view_on_switch;
+        self.pending_kept_view = pending;
+    }
+
+    fn apply_pending_kept_view(&mut self, consume: bool) {
+        let kept = if consume {
+            self.pending_kept_view.take()
+        } else {
+            self.pending_kept_view
+        };
+        let (Some(kept), Some(size)) = (kept, self.size) else {
+            return;
+        };
+        let full = egui::vec2(size.width.max(1) as f32, size.height.max(1) as f32);
+        let dpi = self.dpi.max(0.5);
+        let fit = if self.area.x > 0.0 && self.area.y > 0.0 {
+            (self.area * dpi / full).min_elem().min(1.0)
+        } else {
+            0.25
+        };
+        let scale = kept.scale.max(fit).clamp(0.1, 16.0);
+        self.zoom = Some(scale);
+        self.scale = scale;
+        let display = full * (scale / dpi);
+        let limit = ((display - self.area) * 0.5).max(Vec2::ZERO);
+        let raw_pan = egui::vec2(
+            (0.5 - kept.center_uv[0]) * full.x * scale / dpi,
+            (0.5 - kept.center_uv[1]) * full.y * scale / dpi,
+        );
+        self.pan = raw_pan.clamp(-limit, limit);
+        self.view_motion = None;
     }
 
     pub fn fit(&mut self) {
@@ -557,42 +624,18 @@ impl Canvas {
         }
     }
 
-    pub fn control_bounds(&self, ui: &egui::Ui) -> (Rect, bool) {
-        let mut bounds = ui.max_rect().shrink(12.);
-        let Some(size) = self.size else {
-            return (bounds, false);
-        };
-        let full = egui::vec2(size.width as f32, size.height as f32);
-        let dpi = ui.ctx().pixels_per_point();
-        let fit = (bounds.size() * dpi / full).min_elem().min(1.);
-        let photo = Rect::from_center_size(bounds.center(), full * (fit / dpi));
-        // Align with the fitted photo when both rows fit in the letterbox. Keep
-        // anchors still while zooming and panning, even over a full-bleed photo.
-        if photo.top() - bounds.top() >= 42. && photo.width() >= 380. {
-            bounds.min.x = photo.left();
-            bounds.max.x = photo.right();
-        }
-        (bounds, self.zoom.is_some_and(|zoom| zoom > fit))
-    }
-
-    pub fn compare_controls(&mut self, ui: &mut egui::Ui, r: Rect, before: bool) {
-        use crate::widgets::{button, button_with_id, line, Look};
-        let split = r.with_max_x(r.center().x - 3.);
-        let original = r.with_min_x(r.center().x + 3.);
-        let divider = r.center();
-        line(
-            ui,
-            divider - egui::vec2(0., 9.),
-            divider + egui::vec2(0., 9.),
-        );
+    pub fn compare_controls(&mut self, ui: &mut egui::Ui, r: Rect) {
+        use crate::widgets::{button, button_with_id, Look};
+        let split = r.with_max_x(r.center().x - 2.);
+        let original = r.with_min_x(r.center().x + 2.);
         if button(
             ui,
             split,
             "columns-2",
-            "分屏对比",
+            "分屏",
             "分屏对比 (Y) · 拖动分隔线，双击居中",
             if self.split {
-                Look::Segment
+                Look::Active
             } else {
                 Look::Flat
             },
@@ -601,15 +644,15 @@ impl Canvas {
         {
             self.split = !self.split;
         }
-        let held = before || (self.original && ui.input(|i| i.pointer.primary_down()));
+        let held = self.original && ui.input(|i| i.pointer.primary_down());
         let response = button_with_id(
             ui,
             ui.id().with("hold-original"),
             original,
             "eye",
-            "按住原图",
+            "原图",
             "按住鼠标或反斜杠 (\\) 对比原图",
-            if held { Look::Segment } else { Look::Flat },
+            if held { Look::Active } else { Look::Flat },
         );
         let down = (self.original || response.is_pointer_button_down_on())
             && ui.is_enabled()
@@ -622,7 +665,7 @@ impl Canvas {
 
     pub fn zoom_controls(&mut self, ui: &mut egui::Ui, r: Rect) {
         use crate::widgets::{button, button_with_id, Look};
-        let fit = r.with_max_x(r.left() + 30.);
+        let fit = r.with_max_x(r.left() + 26.);
         if button(
             ui,
             fit,
@@ -630,7 +673,7 @@ impl Canvas {
             "",
             "适应窗口 · Ctrl + 0",
             if self.zoom.is_none() {
-                Look::Segment
+                Look::Active
             } else {
                 Look::Flat
             },
@@ -641,7 +684,7 @@ impl Canvas {
         }
         let one_to_one = Rect::from_min_max(
             egui::pos2(fit.right() + 2., r.top()),
-            egui::pos2(fit.right() + 48., r.bottom()),
+            egui::pos2(fit.right() + 42., r.bottom()),
         );
         let at_100 = self.zoom.is_some() && (self.scale - 1.0).abs() < 0.01;
         if button(
@@ -650,7 +693,7 @@ impl Canvas {
             "",
             "1:1",
             "实际像素 100% / 切换适应窗口 · Ctrl + 1",
-            if at_100 { Look::Segment } else { Look::Flat },
+            if at_100 { Look::Active } else { Look::Flat },
         )
         .clicked()
         {
@@ -660,8 +703,29 @@ impl Canvas {
                 self.actual_size();
             }
         }
-        let scale = r.with_min_x(one_to_one.right() + 2.);
-        let label = format!("{:.0}%    ", self.scale * 100.);
+        let scale = r.with_min_x(one_to_one.right() + 2.).with_max_x(r.right() - 28.);
+        let keep_btn = Rect::from_min_max(egui::pos2(r.right() - 26., r.top()), r.right_bottom());
+        if button(
+            ui,
+            keep_btn,
+            if self.keep_view_on_switch { "lock" } else { "lock-open" },
+            "",
+            if self.keep_view_on_switch {
+                "切图保持缩放位置：已开启（点击关闭）"
+            } else {
+                "切图保持缩放位置：已关闭（点击开启，便于连拍对比对焦）"
+            },
+            if self.keep_view_on_switch {
+                Look::Active
+            } else {
+                Look::Flat
+            },
+        )
+        .clicked()
+        {
+            self.keep_view_on_switch = !self.keep_view_on_switch;
+        }
+        let label = format!("{:.0}%   ", self.scale * 100.);
         let zoom = button_with_id(
             ui,
             ui.id().with("zoom-button"),
@@ -675,11 +739,11 @@ impl Canvas {
         let chevron_color = if ui.is_enabled() {
             p.secondary
         } else {
-            p.text
+            p.muted
         };
         crate::icons::paint(
             ui.painter(),
-            Rect::from_center_size(scale.right_center() - egui::vec2(11., 0.), Vec2::splat(14.)),
+            Rect::from_center_size(scale.right_center() - egui::vec2(10., 0.), Vec2::splat(12.)),
             "chevron-down",
             chevron_color,
         );
@@ -694,26 +758,22 @@ impl Canvas {
             egui::AboveOrBelow::Above,
             egui::PopupCloseBehavior::CloseOnClick,
             |ui| {
-                ui.set_min_width(142.);
+                p.popup(ui);
+                ui.set_min_width(146.);
                 ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
-                if ui
-                    .selectable_label(self.zoom.is_none(), crate::i18n::tr("适应窗口    Ctrl+0"))
-                    .clicked()
-                {
+                if zoom_menu_row(ui, p, "适应窗口", Some("Ctrl+0"), self.zoom.is_none()) {
                     self.fit();
                 }
                 for pct in [25, 50, 75, 100, 150, 200, 400] {
-                    let scale = pct as f32 / 100.;
-                    let item = match pct {
-                        100 => "100%    Ctrl+1".to_owned(),
-                        200 => "200%    Ctrl+2".to_owned(),
-                        _ => format!("{pct}%"),
+                    let s = pct as f32 / 100.;
+                    let shortcut = match pct {
+                        100 => Some("Ctrl+1"),
+                        200 => Some("Ctrl+2"),
+                        _ => None,
                     };
-                    if ui
-                        .selectable_label(self.zoom == Some(scale), item)
-                        .clicked()
-                    {
-                        self.set_zoom(scale);
+                    let lbl = format!("{pct}%");
+                    if zoom_menu_row(ui, p, &lbl, shortcut, self.zoom == Some(s)) {
+                        self.set_zoom(s);
                     }
                 }
             },
@@ -820,6 +880,14 @@ impl Canvas {
         }
     }
 
+    pub fn last_photo_screen_rect(&self) -> Option<Rect> {
+        self.last_photo_rect
+    }
+
+    pub(crate) fn last_canvas_bounds(&self) -> Option<Rect> {
+        self.last_canvas_bounds
+    }
+
     /// Screen X coordinate of the split divider anchored to image coordinates (`rect`),
     /// clamped to the visible intersection of the image (`visible`).
     fn split_screen_x(&self, rect: Rect, visible: Rect) -> f32 {
@@ -878,7 +946,8 @@ impl Canvas {
                     split_hover = drag.hovered() || splitting;
                 }
             }
-            if !splitting && (response.clicked() || response.drag_started()) {
+            let gizmo_active = crate::beauty::relight::is_gizmo_capturing_pointer(ui.ctx());
+            if !splitting && !gizmo_active && (response.clicked() || response.drag_started()) {
                 if let Some(focused) = ui.memory(|m| m.focused()) {
                     ui.memory_mut(|m| m.surrender_focus(focused));
                 }
@@ -886,8 +955,11 @@ impl Canvas {
             let modal_or_popup = ui
                 .ctx()
                 .memory(|m| m.any_popup_open() || m.top_modal_layer().is_some());
-            let over_canvas =
-                !modal_or_popup && !split_hover && response.hovered() && ui.rect_contains_pointer(viewport);
+            let over_canvas = !modal_or_popup
+                && !split_hover
+                && !gizmo_active
+                && response.hovered()
+                && ui.rect_contains_pointer(viewport);
             if over_canvas
                 && (allow_pan
                     || !ui.input(|i| i.pointer.primary_down() || i.pointer.primary_released()))
@@ -941,6 +1013,7 @@ impl Canvas {
                 )
             });
             let primary_pan = !splitting
+                && !gizmo_active
                 && allow_pan
                 && ((response.is_pointer_button_down_on() && primary_down)
                     || response.dragged_by(egui::PointerButton::Primary));
@@ -1004,6 +1077,8 @@ impl Canvas {
         let painter = ui.painter_at(view.viewport);
         painter.rect_filled(view.viewport, 0., ui.visuals().extreme_bg_color);
         let Some(size) = self.size else {
+            self.last_photo_rect = None;
+            self.last_canvas_bounds = None;
             painter.text(
                 view.viewport.center(),
                 egui::Align2::CENTER_CENTER,
@@ -1016,6 +1091,8 @@ impl Canvas {
         let full = egui::vec2(size.width as f32, size.height as f32);
         let display = full * (self.scale / self.dpi);
         let rect = Rect::from_center_size(view.bounds.center() + self.pan, display);
+        self.last_photo_rect = Some(rect);
+        self.last_canvas_bounds = Some(view.bounds);
         let painter = painter.with_clip_rect(view.bounds.intersect(rect));
         if let Some((target, texture)) = self
             .original_view
@@ -1168,6 +1245,50 @@ impl Canvas {
         }
         Some((view.response, painter, rect, view.panning))
     }
+}
+
+fn zoom_menu_row(
+    ui: &mut egui::Ui,
+    p: Palette,
+    label: &str,
+    shortcut: Option<&str>,
+    selected: bool,
+) -> bool {
+    let width = ui.available_width().max(146.);
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(width, 26.), Sense::click());
+    let label_tr = crate::i18n::tr_str(label).into_owned();
+    resp.widget_info(|| {
+        egui::WidgetInfo::selected(egui::WidgetType::Button, true, selected, label_tr.clone())
+    });
+    if selected {
+        ui.painter().rect_filled(rect, crate::style::R_XS, p.selected);
+    } else if resp.hovered() {
+        ui.painter().rect_filled(rect, crate::style::R_XS, p.hover);
+    }
+    if resp.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    ui.painter().text(
+        rect.left_center() + egui::vec2(10., 0.),
+        egui::Align2::LEFT_CENTER,
+        crate::i18n::tr_str(label).as_ref(),
+        if selected {
+            crate::style::medium_font(ui.ctx(), 12.)
+        } else {
+            egui::FontId::proportional(12.)
+        },
+        if selected { p.accent } else { p.text },
+    );
+    if let Some(sc) = shortcut {
+        ui.painter().text(
+            rect.right_center() - egui::vec2(10., 0.),
+            egui::Align2::RIGHT_CENTER,
+            sc.replace("Ctrl", crate::style::COMMAND_KEY),
+            egui::FontId::proportional(11.),
+            p.subtle,
+        );
+    }
+    resp.clicked()
 }
 
 fn paint_canvas_badge(painter: &egui::Painter, pos: Pos2, align: egui::Align2, text: &str) {

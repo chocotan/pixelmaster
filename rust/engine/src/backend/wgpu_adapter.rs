@@ -101,6 +101,9 @@ impl RenderBackend for WgpuBackend {
             }
         });
     }
+    fn prewarm_ui_core(&self) -> Result<bool> {
+        self.engine.prewarm_ui_core()
+    }
     fn backend_identity(&self) -> &GpuIdentity {
         self.engine.backend_identity()
     }
@@ -211,6 +214,12 @@ impl RenderBackend for WgpuBackend {
     ) -> Result<()> {
         WgpuBackend::set_optical_lut(self, lut)
     }
+    fn set_relight_sidecar(
+        &self,
+        sidecar: Option<&super::RelightSidecarInput<'_>>,
+    ) -> Result<()> {
+        WgpuBackend::set_relight_sidecar(self, sidecar)
+    }
     fn set_global_lut_path(&self, path: Option<&std::path::Path>) -> Result<()> {
         self.publish_global_lut_path(path)
     }
@@ -238,6 +247,32 @@ impl RenderBackend for WgpuBackend {
         bank: &crate::local_pro_grading::LocalProGradingBank,
     ) -> Result<()> {
         self.publish_local_pro_grading(bank)
+    }
+    fn run_lens_blur_rgba8(
+        &self,
+        rgba: &mut [u8],
+        frame_w: u32,
+        frame_h: u32,
+        depth_w: u32,
+        depth_h: u32,
+        depth_values: &[f32],
+        controls: [f32; 4],
+        region: [f32; 4],
+        scale: [f32; 4],
+    ) -> Result<()> {
+        self.engine.run_lens_blur_rgba8(
+            rgba,
+            frame_w,
+            frame_h,
+            depth_w,
+            depth_h,
+            depth_values,
+            pm_gpu_engine::passes::lens_blur::LensBlurUniform {
+                controls,
+                region,
+                scale,
+            },
+        )
     }
     fn set_custom_mask_raster_planes(&self, packed_planes: &[u8]) -> Result<()> {
         self.engine.set_custom_mask_raster_planes(packed_planes)
@@ -289,6 +324,10 @@ impl RenderBackend for WgpuBackend {
     fn render_display(&self, target: &wgpu::Texture, p: &AdjustParams,
         tile: Option<([u32; 2], [u32; 4])>) -> Result<()> {
         self.render_geometry_display(target, p, tile)
+    }
+    fn render_portrait_display(&self, target: &wgpu::Texture, p: &AdjustParams,
+        tile: Option<([u32; 2], [u32; 4])>) -> Result<()> {
+        self.render_geometry_portrait_display(target, p, tile)
     }
     fn render_preview_rgba(&self, w: u32, h: u32, p: &AdjustParams) -> Result<Frame> {
         self.render_geometry_region(None, w, h, p)

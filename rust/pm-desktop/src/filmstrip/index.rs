@@ -99,19 +99,88 @@ impl Sort {
     }
 }
 
-#[derive(Default)]
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+
+fn split_dir_stem_kind(path: &Path) -> Option<(PathBuf, String, u8)> {
+    let ext = path.extension()?.to_str()?.to_ascii_lowercase();
+    let kind = match ext.as_str() {
+        "jpg" | "jpeg" => 2u8,
+        "arw" | "cr2" | "cr3" | "nef" | "nrw" | "dng" | "orf" | "raf" | "rw2" | "pef"
+        | "srw" | "x3f" | "erf" | "kdc" | "mrw" | "raw" | "rwl" | "iiq" => 1u8,
+        _ => return None,
+    };
+    let stem = path.file_stem()?.to_string_lossy().to_ascii_lowercase();
+    let dir = path.parent().unwrap_or_else(|| Path::new("")).to_path_buf();
+    Some((dir, stem, kind))
+}
+
+/// Map companion `.jpg/.jpeg` paths that share directory + stem with a RAW file in `paths`.
+/// Returns `raw_path -> Vec<companion_jpeg_paths>`.
+pub(super) fn raw_jpeg_companion_map(paths: &[PathBuf]) -> HashMap<PathBuf, Vec<PathBuf>> {
+    let mut raws: HashMap<(PathBuf, String), PathBuf> = HashMap::new();
+    for p in paths {
+        if let Some((dir, stem, 1)) = split_dir_stem_kind(p) {
+            raws.entry((dir, stem)).or_insert_with(|| p.clone());
+        }
+    }
+    let mut map: HashMap<PathBuf, Vec<PathBuf>> = HashMap::new();
+    if raws.is_empty() {
+        return map;
+    }
+    for p in paths {
+        if let Some((dir, stem, 2)) = split_dir_stem_kind(p) {
+            if let Some(raw_path) = raws.get(&(dir, stem)) {
+                map.entry(raw_path.clone()).or_default().push(p.clone());
+            }
+        }
+    }
+    map
+}
+
 pub(super) struct View {
     pub(super) filter: Filter,
     pub(super) sort: Sort,
     pub(super) search: String,
+    pub(super) stack_raw_jpeg: bool,
     pub(super) visible: Vec<usize>,
-    cached: Option<(Filter, Sort, u64, String)>,
+    cached: Option<(Filter, Sort, u64, String, bool)>,
     positions: Vec<usize>,
+    has_raw_companion: Vec<bool>,
+    hidden_companion: Vec<bool>,
+    companion_pair_count: usize,
     pub(super) hidden_selected: Option<usize>,
     pub(super) first_selected: [usize; 3],
 }
 
+impl Default for View {
+    fn default() -> Self {
+        Self {
+            filter: Filter::default(),
+            sort: Sort::default(),
+            search: String::new(),
+            stack_raw_jpeg: true,
+            visible: Vec::new(),
+            cached: None,
+            positions: Vec::new(),
+            has_raw_companion: Vec::new(),
+            hidden_companion: Vec::new(),
+            companion_pair_count: 0,
+            hidden_selected: None,
+            first_selected: [0; 3],
+        }
+    }
+}
+
 impl View {
+    pub(super) fn has_companion_pairs(&self) -> bool {
+        self.companion_pair_count > 0
+    }
+
+    pub(super) fn is_stacked_raw(&self, index: usize) -> bool {
+        self.stack_raw_jpeg && self.has_raw_companion.get(index).copied().unwrap_or(false)
+    }
+
     pub(super) fn position(&self, index: usize) -> Option<usize> {
         self.positions
             .get(index)
@@ -121,13 +190,46 @@ impl View {
 
     pub(super) fn refresh(&mut self, doc: &Document, culling: &super::culling::CullingState) {
         let query = self.search.trim().to_lowercase();
-        let key = (self.filter, self.sort, culling.revision, query.clone());
+        let key = (
+            self.filter,
+            self.sort,
+            culling.revision,
+            query.clone(),
+            self.stack_raw_jpeg,
+        );
         if self.cached.as_ref() == Some(&key) && self.positions.len() == doc.project.photos.len() {
             return;
         }
         let photos = &doc.project.photos;
+        self.has_raw_companion.clear();
+        self.has_raw_companion.resize(photos.len(), false);
+        self.hidden_companion.clear();
+        self.hidden_companion.resize(photos.len(), false);
+        self.companion_pair_count = 0;
+
+        let mut raw_by_key: HashMap<(PathBuf, String), usize> = HashMap::new();
+        for (i, photo) in photos.iter().enumerate() {
+            if let Some((dir, stem, 1)) = split_dir_stem_kind(&photo.path) {
+                raw_by_key.entry((dir, stem)).or_insert(i);
+            }
+        }
+        if !raw_by_key.is_empty() {
+            for (i, photo) in photos.iter().enumerate() {
+                if let Some((dir, stem, 2)) = split_dir_stem_kind(&photo.path) {
+                    if let Some(&raw_idx) = raw_by_key.get(&(dir, stem)) {
+                        self.has_raw_companion[raw_idx] = true;
+                        self.hidden_companion[i] = true;
+                        self.companion_pair_count += 1;
+                    }
+                }
+            }
+        }
+
         self.visible.clear();
         self.visible.extend((0..photos.len()).filter(|&i| {
+            if self.stack_raw_jpeg && self.hidden_companion[i] {
+                return false;
+            }
             let base_ok = match self.filter {
                 Filter::All => true,
                 Filter::Starred => doc.rating(i) > 0,
@@ -143,7 +245,10 @@ impl View {
                     .to_string_lossy()
                     .to_lowercase()
                     .contains(&query);
-            base_ok && query_ok && culling.matches_photo(&photos[i].path)
+            base_ok
+                && query_ok
+                && culling.matches_photo(&photos[i].path)
+                && !culling.is_burst_hidden(&photos[i].path)
         }));
         if culling.group_bursts {
             match self.sort {
@@ -220,7 +325,7 @@ impl Filmstrip {
             .view
             .cached
             .as_ref()
-            .is_some_and(|(filter, sort, _, _)| affected(*filter, *sort))
+            .is_some_and(|(filter, sort, _, _, _)| affected(*filter, *sort))
         {
             self.view.cached = None;
         }

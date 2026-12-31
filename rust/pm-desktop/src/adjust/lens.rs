@@ -13,7 +13,7 @@ use pm_sdk::{LoadedOpticalInfo, LoadedPhotoInfo};
 use super::{
     slider::ResetSlider,
     toggle,
-    widgets::{box_fill, disclosure, divider, row, select, Palette},
+    widgets::{disclosure, row, select, Palette},
 };
 use crate::{
     library::widgets::truncate,
@@ -284,14 +284,21 @@ fn format_optics_exif(optical: Option<&LoadedOpticalInfo>, info: &LoadedPhotoInf
     }
 }
 
-fn paint_chip(ui: &mut Ui, text: &str, fill: Color32, border: Color32, color: Color32) {
+fn paint_chip(ui: &mut Ui, text: &str, fill: Color32, border: Option<Color32>, color: Color32) {
     let font = FontId::proportional(10.);
     let galley = ui
         .painter()
         .layout_no_wrap(crate::i18n::tr_str(text).into_owned(), font, color);
     let size = vec2(galley.size().x + 10., 18.);
     let (_, rect) = ui.allocate_space(size);
-    box_fill(ui, rect, fill, border);
+    let stroke = border.map_or(Stroke::NONE, |b| Stroke::new(1.0_f32, b));
+    ui.painter().rect(
+        rect,
+        crate::style::R_XS,
+        fill,
+        stroke,
+        egui::StrokeKind::Inside,
+    );
     ui.painter().galley(
         rect.left_center() + vec2(5., -galley.size().y * 0.5),
         galley,
@@ -300,24 +307,46 @@ fn paint_chip(ui: &mut Ui, text: &str, fill: Color32, border: Color32, color: Co
 }
 
 fn status_card(ui: &mut Ui, display: &ResolvedDisplay, exif_optics: &str, palette: Palette) {
+    let card_stroke = if palette.light {
+        Stroke::new(1.0_f32, palette.line_subtle)
+    } else {
+        Stroke::NONE
+    };
+    let card_fill = if palette.light {
+        palette.raised
+    } else {
+        palette.chip_bg
+    };
     egui::Frame::NONE
-        .fill(palette.inset)
-        .stroke(Stroke::new(1.0_f32, palette.line))
-        .corner_radius(4)
-        .inner_margin(Margin::symmetric(8, 6))
+        .fill(card_fill)
+        .stroke(card_stroke)
+        .corner_radius(crate::style::R_MD)
+        .inner_margin(Margin::symmetric(8, 7))
         .show(ui, |ui| {
             ui.spacing_mut().item_spacing = vec2(4., 5.);
             let top = row(ui, 18.);
             let (badge_fill, badge_border, badge_color) = if display.active {
                 (
-                    palette.selected,
-                    palette.accent.gamma_multiply(0.65),
-                    palette.accent,
+                    palette.chip_selected_bg,
+                    Some(palette.chip_selected_border),
+                    if palette.light {
+                        palette.accent_hover
+                    } else {
+                        palette.accent
+                    },
                 )
             } else if display.matched {
-                (palette.raised, palette.strong, palette.secondary)
+                (
+                    palette.raised,
+                    palette.light.then_some(palette.line_subtle),
+                    palette.secondary,
+                )
             } else {
-                (palette.raised, palette.line, palette.subtle)
+                (
+                    palette.raised,
+                    palette.light.then_some(palette.line_subtle),
+                    palette.subtle,
+                )
             };
             let badge_font = FontId::proportional(10.);
             let badge_galley = ui.painter().layout_no_wrap(
@@ -327,7 +356,13 @@ fn status_card(ui: &mut Ui, display: &ResolvedDisplay, exif_optics: &str, palett
             );
             let badge_w = (badge_galley.size().x + 12.).min(top.width());
             let badge_rect = Rect::from_min_size(top.min, vec2(badge_w, 18.));
-            box_fill(ui, badge_rect, badge_fill, badge_border);
+            ui.painter().rect(
+                badge_rect,
+                crate::style::R_XS,
+                badge_fill,
+                badge_border.map_or(Stroke::NONE, |b| Stroke::new(1.0_f32, b)),
+                egui::StrokeKind::Inside,
+            );
             ui.painter().with_clip_rect(badge_rect).galley(
                 badge_rect.left_center() + vec2(6., -badge_galley.size().y * 0.5),
                 badge_galley,
@@ -390,8 +425,14 @@ fn status_card(ui: &mut Ui, display: &ResolvedDisplay, exif_optics: &str, palett
             if !caps.is_empty() {
                 ui.horizontal_wrapped(|ui| {
                     ui.spacing_mut().item_spacing = vec2(4., 4.);
+                    let chip_fill = if palette.light {
+                        palette.chip_bg
+                    } else {
+                        palette.raised
+                    };
+                    let chip_border = palette.light.then_some(palette.line_subtle);
                     for cap in caps {
-                        paint_chip(ui, cap, palette.raised, palette.line, palette.secondary);
+                        paint_chip(ui, cap, chip_fill, chip_border, palette.secondary);
                     }
                 });
             }
@@ -491,6 +532,7 @@ fn override_picker(
     let selected_text = current
         .as_deref()
         .unwrap_or_else(|| crate::i18n::tr("自动匹配（未覆写）"));
+    let selected_label = selected_text.to_owned();
     let mut next_override: Option<Option<String>> = None;
     let combo = egui::ComboBox::from_id_salt(("lensfun-override-combo", &info.path))
         .width(ui.available_width())
@@ -520,6 +562,13 @@ fn override_picker(
                 }
             }
         });
+    combo.response.widget_info(|| {
+        egui::WidgetInfo::labeled(
+            egui::WidgetType::ComboBox,
+            ui.is_enabled(),
+            selected_label.clone(),
+        )
+    });
     if let Some(name) = current.as_deref() {
         combo.response.on_hover_text(name);
     }
@@ -624,6 +673,7 @@ pub(super) fn section_controls(
             changed |= override_picker(ui, photo, info, default_open, palette);
         }
     }
+    changed |= crate::adjust::amount(ui, "祛紫绿边", &mut photo.params.defringe_amount, 0.0);
 
     ui.add_space(6.);
     let manual_geom_active = photo.params.distortion.abs() > 1e-4
@@ -665,8 +715,6 @@ pub(super) fn section_controls(
     }
 
     ui.add_space(4.);
-    divider(ui, 0.);
-    ui.add_space(2.);
     changed
 }
 
@@ -691,6 +739,10 @@ pub(super) fn reset(photo: &mut PhotoEntry) -> bool {
     }
     if p.lens_auto_crop != 1.0 {
         p.lens_auto_crop = 1.0;
+        changed = true;
+    }
+    if p.defringe_amount != 0.0 {
+        p.defringe_amount = 0.0;
         changed = true;
     }
     changed

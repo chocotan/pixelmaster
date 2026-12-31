@@ -40,6 +40,7 @@ pub(crate) struct State {
     proxy_cache: Option<Box<dyn std::any::Any + Send + Sync>>,
     sequence: u64,
     next_request: u64,
+    pub(super) xtrans_active: bool,
 }
 impl Default for State {
     fn default() -> Self {
@@ -59,6 +60,7 @@ impl Default for State {
             proxy_cache: None,
             sequence: 0,
             next_request: 1,
+            xtrans_active: false,
         }
     }
 }
@@ -130,6 +132,7 @@ impl State {
         self.proxy_cache = None;
         self.input = None;
         self.original = None;
+        self.xtrans_active = false;
         // Budgets outlive photo resets: old readers still own their actual leases.
     }
     pub(crate) fn close(&mut self) {
@@ -139,7 +142,7 @@ impl State {
         self.directory = None;
     }
     pub(crate) fn has_source(&self) -> bool {
-        self.input.is_some() || self.accepted.is_some()
+        self.input.is_some() || self.accepted.is_some() || self.xtrans_active
     }
     fn original_reader(
         &mut self,

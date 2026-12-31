@@ -52,10 +52,12 @@ impl Session {
             return self.sync.active_optical_lut.clone();
         }
         let decoded = self.doc.decoded.as_ref()?;
-        let resolved = pm_engine::optical::bake_optical_lut(
+        let resolved = pm_engine::optical::bake_optical_lut_with_source(
             decoded.optical.as_ref(),
             [decoded.width, decoded.height],
             &req,
+            Some(&decoded.pixels_f16),
+            decoded.is_linear(),
         );
         if resolved.lut.is_identity() {
             None
@@ -108,7 +110,15 @@ impl Session {
         recipe: &Recipe,
         neutral: bool,
     ) -> Result<AdjustParams> {
-        self.prepare_materialized_recipe_with_warp_upload(recipe, neutral, true)
+        self.prepare_materialized_recipe_with_mode(recipe, neutral, true, true)
+    }
+
+    pub(crate) fn prepare_materialized_recipe_for_export(
+        &mut self,
+        recipe: &Recipe,
+        neutral: bool,
+    ) -> Result<AdjustParams> {
+        self.prepare_materialized_recipe_with_mode(recipe, neutral, true, false)
     }
 
     pub(crate) fn prepare_materialized_recipe_with_warp_upload(
@@ -116,6 +126,16 @@ impl Session {
         recipe: &Recipe,
         neutral: bool,
         upload_warp_to_gpu: bool,
+    ) -> Result<AdjustParams> {
+        self.prepare_materialized_recipe_with_mode(recipe, neutral, upload_warp_to_gpu, true)
+    }
+
+    pub(crate) fn prepare_materialized_recipe_with_mode(
+        &mut self,
+        recipe: &Recipe,
+        neutral: bool,
+        upload_warp_to_gpu: bool,
+        allow_async_depth: bool,
     ) -> Result<AdjustParams> {
         self.cancel.check()?;
         recipe.validate()?;
@@ -201,10 +221,12 @@ impl Session {
                 }
                 let decoded = self.doc.decoded.as_ref();
                 let decoded_size = decoded.map_or([1, 1], |d| [d.width, d.height]);
-                let resolved = pm_engine::optical::bake_optical_lut(
+                let resolved = pm_engine::optical::bake_optical_lut_with_source(
                     decoded.and_then(|d| d.optical.as_ref()),
                     decoded_size,
                     &req,
+                    decoded.map(|d| d.pixels_f16.as_slice()),
+                    decoded.is_some_and(|d| d.is_linear()),
                 );
                 if resolved.lut.is_identity() {
                     if self.sync.last_optical_lut_sig != Some(0) {
@@ -309,8 +331,83 @@ impl Session {
         pm_render_contract::span_timing::measure("prepare.rawDenoise", "backend.prepare", || {
             ensure_denoise_prepared(self, &params)
         })?;
+        pm_render_contract::span_timing::measure("prepare.relight", "backend.prepare", || {
+            sync_relight_sidecar(self, &params, allow_async_depth)
+        })?;
         self.sync_skin_texture(&params)?;
         self.sync.last_params = Some(params);
         Ok(params)
     }
+}
+
+fn sync_relight_sidecar(
+    session: &mut Session,
+    params: &AdjustParams,
+    allow_async_depth: bool,
+) -> Result<()> {
+    if !params.is_relight_active() {
+        session.sync.active_relight_anchor = None;
+        if session.sync.last_relight_sig.is_some() {
+            #[cfg(feature = "wgpu-backend")]
+            if uses_wgpu_backend(session) {
+                if let Some(engine) = session.engine.as_deref() {
+                    engine.set_relight_sidecar(None)?;
+                }
+            }
+            session.sync.last_relight_sig = None;
+            session.sync.last_relight_hash = None;
+            session.sync.relight_revision = session.sync.relight_revision.wrapping_add(1);
+            session.sync.base_preview_cache = None;
+            session.sync.base_preview_artifact = None;
+        }
+        return Ok(());
+    }
+
+    let anchor = crate::overlays::relight::relight_anchor_for_analysis(
+        session.doc.analysis.as_deref(),
+        params.active_face,
+    );
+    session.sync.active_relight_anchor = Some(anchor);
+
+    let has_real_depth = session.doc.source_sha256.is_some_and(|sha| {
+        crate::overlays::lens_blur::cached_depth_for_sha(&session.doc.depth_map, sha).is_some()
+    });
+    let sig = (
+        session.doc.source_sha256,
+        has_real_depth,
+        session.doc.analysis_install_id,
+        params.active_face.to_bits(),
+    );
+    if session.sync.last_relight_sig == Some(sig) && (has_real_depth || allow_async_depth) {
+        return Ok(());
+    }
+
+    let sidecar = crate::overlays::relight::build_relight_sidecar(
+        Some(session),
+        session.doc.analysis.as_deref(),
+        params.active_face,
+        allow_async_depth,
+    );
+    let sidecar_changed = session.sync.last_relight_hash != Some(sidecar.content_hash);
+    #[cfg(feature = "wgpu-backend")]
+    if uses_wgpu_backend(session) {
+        let engine = session.engine.as_deref().context("renderer unavailable")?;
+        engine.set_relight_sidecar(Some(&sidecar.as_input()))?;
+    }
+    if sidecar_changed {
+        session.sync.last_relight_hash = Some(sidecar.content_hash);
+        session.sync.relight_revision = session.sync.relight_revision.wrapping_add(1);
+        session.sync.base_preview_cache = None;
+        session.sync.base_preview_artifact = None;
+    }
+    let has_real_depth_after = session.doc.source_sha256.is_some_and(|sha| {
+        crate::overlays::lens_blur::cached_depth_for_sha(&session.doc.depth_map, sha).is_some()
+    });
+    session.sync.last_relight_sig = Some((
+        session.doc.source_sha256,
+        has_real_depth_after,
+        session.doc.analysis_install_id,
+        params.active_face.to_bits(),
+    ));
+    Ok(())
 }

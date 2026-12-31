@@ -4,20 +4,24 @@ use execution::{command_completed, command_identity, CommandStage, StageState, T
 
 pub(super) struct ExportHandler;
 impl ExportHandler {
-    pub(super) fn handle_with_max_edge(
+    pub(super) fn handle_with_delivery(
         session: &mut Session,
         recipe: &Recipe,
         options: ExportOptions,
-        max_long_edge: Option<u32>,
+        delivery: ExportDeliveryOptions,
     ) -> Result<ExportResult> {
-        let Some(target_long) = max_long_edge.filter(|&v| v > 0) else {
-            return Self::handle(session, recipe, options);
-        };
         let format = options.format.to_ascii_lowercase();
+        let needs_custom_encode = format == "jxl"
+            || delivery.color_space != pm_engine::ExportColorSpace::Srgb
+            || (matches!(format.as_str(), "jpg" | "jpeg") && delivery.max_file_size_kb.is_some())
+            || delivery.has_frame_overlay();
+        if delivery.max_long_edge.is_none_or(|v| v == 0) && !needs_custom_encode {
+            return Self::handle(session, recipe, options);
+        }
         if format == "exr" {
             return Self::handle(session, recipe, options);
         }
-        if !["jpg", "jpeg", "png", "tiff", "tif"].contains(&format.as_str()) {
+        if !["jpg", "jpeg", "png", "tiff", "tif", "jxl"].contains(&format.as_str()) {
             bail!("unsupported export format: {format}");
         }
         if options.path.as_os_str().is_empty() {
@@ -31,7 +35,7 @@ impl ExportHandler {
         recipe.validate()?;
         let started = Instant::now();
         let (full_w, full_h) = {
-            let params = session.prepare_materialized_recipe(recipe, false)?;
+            let params = session.prepare_materialized_recipe_for_export(recipe, false)?;
             let native = retouch::native_params(&params, session.config.retouch_models_dir.as_deref());
             let hp = backend_params(
                 session,
@@ -46,22 +50,25 @@ impl ExportHandler {
                 .context("renderer unavailable")?
                 .output_size(&hp)?
         };
-        if full_w.max(full_h) <= target_long {
-            return Self::handle(session, recipe, options);
-        }
-        let (tw, th) = if full_w >= full_h {
-            let h = ((u64::from(full_h) * u64::from(target_long) + u64::from(full_w) / 2)
-                / u64::from(full_w))
-            .max(1) as u32;
-            (target_long, h)
+        let (tw, th) = if let Some(target_long) = delivery.max_long_edge.filter(|&v| v > 0 && full_w.max(full_h) > v) {
+            if full_w >= full_h {
+                let h = ((u64::from(full_h) * u64::from(target_long) + u64::from(full_w) / 2)
+                    / u64::from(full_w))
+                .max(1) as u32;
+                (target_long, h)
+            } else {
+                let w = ((u64::from(full_w) * u64::from(target_long) + u64::from(full_h) / 2)
+                    / u64::from(full_h))
+                .max(1) as u32;
+                (w, target_long)
+            }
         } else {
-            let w = ((u64::from(full_w) * u64::from(target_long) + u64::from(full_h) / 2)
-                / u64::from(full_h))
-            .max(1) as u32;
-            (w, target_long)
+            (full_w, full_h)
         };
 
-        let mut frame = if pm_render_contract::RenderExtent::preview(tw, th).is_ok() {
+        let mut frame = if (tw, th) != (full_w, full_h)
+            && pm_render_contract::RenderExtent::preview(tw, th).is_ok()
+        {
             let rendered = session.render_preview(
                 recipe,
                 PreviewOptions {
@@ -110,18 +117,28 @@ impl ExportHandler {
                 },
             )?;
             let img = image::open(&tmp_path)?.into_rgba8();
-            let resized = image::imageops::resize(
-                &img,
-                tw,
-                th,
-                image::imageops::FilterType::Lanczos3,
-            );
-            pm_engine::Frame {
-                width: resized.width(),
-                height: resized.height(),
-                rgba: resized.into_raw(),
-                gpu_ms: 0.0,
-                mip: 0,
+            if (tw, th) != (full_w, full_h) {
+                let resized = image::imageops::resize(
+                    &img,
+                    tw,
+                    th,
+                    image::imageops::FilterType::Lanczos3,
+                );
+                pm_engine::Frame {
+                    width: resized.width(),
+                    height: resized.height(),
+                    rgba: resized.into_raw(),
+                    gpu_ms: 0.0,
+                    mip: 0,
+                }
+            } else {
+                pm_engine::Frame {
+                    width: img.width(),
+                    height: img.height(),
+                    rgba: img.into_raw(),
+                    gpu_ms: 0.0,
+                    mip: 0,
+                }
             }
         };
 
@@ -138,6 +155,8 @@ impl ExportHandler {
             frame.height = resized.height();
             frame.rgba = resized.into_raw();
         }
+        super::overlay::apply_border_and_watermark(&mut frame, &delivery)?;
+        let (final_w, final_h) = (frame.width, frame.height);
 
         let _lease = session.cancel.enter(None)?;
         session.notify("export", "encode", 0.9);
@@ -162,20 +181,27 @@ impl ExportHandler {
             None
         };
         let mut bytes = if format == "jpg" || format == "jpeg" {
-            encode_jpeg_turbo(&frame, options.quality.clamp(1, 100) as i32)?.0
+            pm_engine::encode_jpeg_with_options(
+                &frame,
+                options.quality.clamp(1, 100) as u8,
+                delivery.color_space,
+                delivery.max_file_size_kb,
+            )?
+            .0
+        } else if format == "png" {
+            pm_engine::encode_png_with_metadata(
+                &frame,
+                delivery.color_space,
+                source_exif.as_deref(),
+            )?
+        } else if format == "jxl" {
+            pm_engine::encode_jxl(&frame, delivery.color_space)?
         } else {
-            let image = image::RgbaImage::from_raw(frame.width, frame.height, frame.rgba)
-                .context("export frame extent mismatch")?;
-            let mut cursor = std::io::Cursor::new(Vec::new());
-            image.write_to(
-                &mut cursor,
-                if format == "png" {
-                    image::ImageFormat::Png
-                } else {
-                    image::ImageFormat::Tiff
-                },
-            )?;
-            cursor.into_inner()
+            pm_engine::encode_tiff_with_metadata(
+                &frame,
+                delivery.color_space,
+                source_exif.as_deref(),
+            )?
         };
         if (format == "jpg" || format == "jpeg") && bytes.starts_with(&[0xFF, 0xD8]) {
             if let Some(exif_tiff) = source_exif.as_deref() {
@@ -207,8 +233,8 @@ impl ExportHandler {
         session.notify("export", "ready", 1.0);
         Ok(ExportResult {
             out_path: out_path.display().to_string(),
-            width: tw,
-            height: th,
+            width: final_w,
+            height: final_h,
             ms: started.elapsed().as_secs_f64() * 1000.0,
             bytes_written: bytes.len() as u64,
             hdr_color_metadata: None,
@@ -290,7 +316,7 @@ impl TypedRenderCommand for ExportCommand {
                     kelvin_ov,
                     tint_ov,
                 )?;
-                self.params = Some(session.prepare_materialized_recipe(recipe, false)?);
+                self.params = Some(session.prepare_materialized_recipe_for_export(recipe, false)?);
             }
             CommandStage::Render => {
                 #[cfg(feature = "local-retouch")]

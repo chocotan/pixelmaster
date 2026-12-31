@@ -14,65 +14,26 @@ const fn srgb8_color([r, g, b]: [u8; 3]) -> Color32 {
     Color32::from_rgb(r, g, b)
 }
 
-fn tabs_with_dots(ui: &mut Ui, names: &[&str], modified: &[bool], segmented: bool) -> usize {
+fn tabs_with_dots(ui: &mut Ui, names: &[&str], modified: &[bool], _segmented: bool) -> usize {
     let palette = Palette::get(ui.ctx());
     let id = ui.make_persistent_id(names);
     let max_idx = names.len().saturating_sub(1);
     let mut active = ui.data(|d| d.get_temp::<usize>(id)).unwrap_or(0).min(max_idx);
-    let area = if segmented {
-        let outer = row(ui, 32.5);
-        box_fill(ui, outer, palette.raised, palette.line);
-        outer.shrink(3.)
-    } else {
-        row(ui, 26.5)
-    };
-    let pitch = (area.width() + 4.) / names.len() as f32;
-    for (i, &name) in names.iter().enumerate() {
-        let rect = Rect::from_min_size(
-            area.min + vec2(pitch * i as f32, 0.),
-            vec2(pitch - 4., area.height()),
-        );
-        let display_name = crate::i18n::tr_str(name);
-        let r = button(ui, rect, id.with(i), display_name.as_ref());
-        if r.clicked() {
-            active = i;
-            ui.data_mut(|d| d.insert_temp(id, i));
-        }
-        if i == active {
-            if segmented {
-                box_fill(
-                    ui,
-                    rect,
-                    if palette.light {
-                        palette.panel
-                    } else {
-                        palette.hover
-                    },
-                    palette.strong,
-                );
+    let outer = row(ui, 28.);
+    if palette.segmented(ui, outer, id.with("seg"), names, &mut active) {
+        ui.data_mut(|d| d.insert_temp(id, active));
+    }
+    let inner = outer.shrink(2.0);
+    let seg_w = (inner.width() / names.len().max(1) as f32).max(0.0);
+    for (i, _) in names.iter().enumerate() {
+        if *modified.get(i).unwrap_or(&false) && i != active {
+            let right = if i + 1 == names.len() {
+                inner.right()
             } else {
-                box_fill(ui, rect, palette.selected, palette.accent);
-            }
-        } else if !segmented {
-            box_fill(ui, rect, palette.inset, palette.line);
-        }
-        let color = if i == active {
-            palette.accent
-        } else if r.hovered() || r.has_focus() {
-            palette.text
-        } else {
-            palette.subtle
-        };
-        ui.painter().text(
-            rect.center(),
-            Align2::CENTER_CENTER,
-            display_name.as_ref(),
-            FontId::proportional(11.),
-            color,
-        );
-        if *modified.get(i).unwrap_or(&false) {
+                inner.left() + (i + 1) as f32 * seg_w
+            };
             ui.painter().circle_filled(
-                pos2(rect.right() - 5.5, rect.top() + 5.5),
+                pos2(right - 5.5, inner.top() + 5.5),
                 2.2,
                 palette.accent,
             );
@@ -207,6 +168,20 @@ pub(super) fn hsl(ui: &mut Ui, p: &mut AdjustParams) -> bool {
 
 pub(super) fn calibration(ui: &mut Ui, p: &mut AdjustParams) -> bool {
     let mut changed = false;
+    let mut cv = f32::from(p.calibration_version.min(1));
+    if super::select(ui, "校准域", &mut cv, &["经典显示域", "线性三原色 v2"]) {
+        p.calibration_version = cv.round().clamp(0.0, 1.0) as u8;
+        changed = true;
+    }
+    if p.calibration_version != 0
+        && [
+            p.calib_rh, p.calib_rs, p.calib_gh, p.calib_gs, p.calib_bh, p.calib_bs,
+        ]
+        .iter()
+        .all(|v| v.abs() <= 1e-4)
+    {
+        ui.weak(crate::i18n::tr("调整下方三原色滑块后生效"));
+    }
     let palette = Palette::get(ui.ctx());
     for (idx, (label, tint, hue, h, s)) in [
         (
@@ -306,11 +281,22 @@ pub(super) fn grading(ui: &mut Ui, p: &mut AdjustParams) -> bool {
         if r.clicked() {
             ui.data_mut(|d| d.insert_temp(tab_id, i));
         }
-        box_fill(
-            ui,
+        ui.painter().rect(
             cell,
-            palette.inset,
-            if i == band { palette.accent } else { palette.line },
+            crate::style::R_XS,
+            if i == band {
+                palette.chip_selected_bg
+            } else {
+                palette.chip_bg
+            },
+            if i == band {
+                Stroke::new(1.0_f32, palette.chip_selected_border)
+            } else if palette.light {
+                Stroke::new(1.0_f32, palette.line_subtle)
+            } else {
+                Stroke::NONE
+            },
+            egui::StrokeKind::Inside,
         );
         let vals = p.color_grading[i];
         let chip_col = grading_chip_color(vals, palette.muted);
@@ -505,7 +491,17 @@ fn wheel(ui: &mut Ui, values: &mut [f32; 3]) -> bool {
             readout.min + vec2(i as f32 * pitch, 0.),
             vec2(pitch - 6., 21.),
         );
-        box_fill(ui, cell, palette.inset, palette.line);
+        ui.painter().rect(
+            cell,
+            crate::style::R_XS,
+            palette.chip_bg,
+            if palette.light {
+                Stroke::new(1.0_f32, palette.line_subtle)
+            } else {
+                Stroke::NONE
+            },
+            egui::StrokeKind::Inside,
+        );
         ui.painter().text(
             cell.center(),
             Align2::CENTER_CENTER,
@@ -787,9 +783,25 @@ pub(super) fn points(ui: &mut Ui, p: &mut AdjustParams, picking: &mut bool) -> b
             }
         });
         if active == i {
-            box_fill(ui, rect, palette.selected, palette.accent);
+            ui.painter().rect(
+                rect,
+                crate::style::R_SM,
+                palette.chip_selected_bg,
+                Stroke::new(1.0_f32, palette.chip_selected_border),
+                egui::StrokeKind::Inside,
+            );
         } else {
-            box_fill(ui, rect, palette.inset, palette.line);
+            ui.painter().rect(
+                rect,
+                crate::style::R_SM,
+                palette.chip_bg,
+                if palette.light {
+                    Stroke::new(1.0_f32, palette.line_subtle)
+                } else {
+                    Stroke::NONE
+                },
+                egui::StrokeKind::Inside,
+            );
         }
         paint_point_swatch(
             ui,

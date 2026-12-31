@@ -38,7 +38,18 @@ fn channels(ui: &mut Ui, global: bool, modified: [bool; 5]) -> (usize, bool, boo
                 104.
             },
     );
-    box_fill(ui, group, palette.raised, palette.line);
+    let group_stroke = if palette.light {
+        Stroke::new(1.0_f32, palette.line_subtle)
+    } else {
+        Stroke::NONE
+    };
+    ui.painter().rect(
+        group,
+        crate::style::R_SM,
+        palette.inset,
+        group_stroke,
+        egui::StrokeKind::Inside,
+    );
     let mut x = group.left() + 3.;
     let param_w = if crate::i18n::is_en() { 62. } else { 52. };
     for (i, name, width) in [
@@ -59,14 +70,17 @@ fn channels(ui: &mut Ui, global: bool, modified: [bool; 5]) -> (usize, bool, boo
             ui.data_mut(|d| d.insert_temp(id, i));
         }
         let color = if i == channel {
-            ui.painter().rect_filled(
+            let (thumb_fill, thumb_stroke) = if palette.light {
+                (Color32::WHITE, Stroke::new(1.0_f32, palette.line_subtle))
+            } else {
+                (Color32::from_rgb(0x2E, 0x2E, 0x36), Stroke::NONE)
+            };
+            ui.painter().rect(
                 tab,
-                4,
-                if palette.light {
-                    palette.panel
-                } else {
-                    palette.hover
-                },
+                crate::style::R_XS,
+                thumb_fill,
+                thumb_stroke,
+                egui::StrokeKind::Inside,
             );
             channel_color(palette, i)
         } else if r.hovered() || r.has_focus() {

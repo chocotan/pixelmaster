@@ -89,8 +89,8 @@ impl WgpuRenderEngine {
         let edge=plan.windows().next().context("empty RAW plan")?.extent;
         let mut spool=measure(RawPhase::ReplaySpoolWrite, || ParentSpool::new(quota,plan.descriptor(),edge.width.max(edge.height)))?;
         let mut ledger=Ledger::new(self,&budget.host,&evidence.residents);ledger.reserve(&memory)?;
-        let pass=RawDenoisePass::new(&self.context.device);
-        let profile=scoped(&self.context,||plan.dcp().map(|p|measure(RawPhase::DcpPrepare, || dcp::DcpPass::new(&self.context.device,&self.context.queue,p.clone()))).transpose())?;
+        let pass=RawDenoisePass::new_cached(&self.context.device, self.context.pipeline_cache());
+        let profile=scoped(&self.context,||plan.dcp().map(|p|measure(RawPhase::DcpPrepare, || dcp::DcpPass::new_cached(&self.context.device,&self.context.queue,p.clone(),self.context.pipeline_cache()))).transpose())?;
         let mut cleaned=evidence.cleaned.lock().map_err(|_|anyhow!("RAW cleaned evidence poisoned"))?;
         let candidate=cleaned.candidate.as_mut().context("RAW cleaned evidence missing")?;
         ensure!(candidate.epoch()==plan.epoch(),"RAW lineage/model/source mismatch");

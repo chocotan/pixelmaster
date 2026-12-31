@@ -205,12 +205,13 @@ impl Desktop {
     }
 
     pub(super) fn composition_panel(&mut self, ui: &mut egui::Ui) {
+        let footer_h = self.tool_footer_height();
         let e = &mut self.editor;
         let Activity::Compose(draft) = &mut e.activity else {
             return;
         };
         let previous = draft.lens();
-        let choice = draft.panel(ui, Self::TOOL_FOOTER);
+        let choice = draft.panel(ui, footer_h);
         let current = draft.lens();
         if previous != current {
             draft.rendered_lens = current;

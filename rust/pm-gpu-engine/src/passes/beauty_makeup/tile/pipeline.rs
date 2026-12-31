@@ -27,7 +27,7 @@ impl Pipelines {
                 module: &module,
                 entry_point: Some(entry),
                 compilation_options: Default::default(),
-                cache: None,
+                cache: ctx.pipeline_cache(),
             })
         });
         let validation = pollster::block_on(device.pop_error_scope());

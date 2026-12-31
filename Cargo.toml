@@ -8,6 +8,8 @@ members = [
     "rust/pm-ai",
     "rust/pm-domain",
     "rust/pm-render-contract",
+    "rust/pm-cli",
+    "rust/xtask",
 ]
 default-members = ["rust/pm-desktop"]
 resolver = "2"

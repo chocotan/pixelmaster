@@ -20,6 +20,7 @@ impl WgpuBackend {
                 active_face: s.active_face,
                 geometry: s.geometry,
                 optical_lut: s.optical_lut,
+                relight: s.relight,
                 local_curve: s.local_curve,
                 repair: s.repair,
                 repair_strength_bits: s.repair_strength_bits,

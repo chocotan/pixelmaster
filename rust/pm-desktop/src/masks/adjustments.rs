@@ -404,11 +404,15 @@ pub(super) fn panel(
                     }
                 }
                 _ => {
-                    if clear_section && pro_entry.has_detail() {
+                    if clear_section && (pro_entry.has_detail() || !pro_entry.blend_mode.is_normal()) {
                         pro_entry.detail = Default::default();
+                        pro_entry.blend_mode = Default::default();
                         pro_changed = true;
                     }
                     if show && pro_grading::detail_section(ui, record, &mut pro_entry.detail) {
+                        pro_changed = true;
+                    }
+                    if show && pro_grading::blend_mode_section(ui, record, &mut pro_entry.blend_mode) {
                         pro_changed = true;
                     }
                 }

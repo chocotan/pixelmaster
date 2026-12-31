@@ -36,7 +36,7 @@ impl Tools {
                 (Mode::Thaw, "解冻"),
             ],
         ] {
-            choices(ui, &mut next_mode, modes);
+            pills(ui, &mut next_mode, modes);
             ui.add_space(4.);
         }
         if next_mode != self.mode {

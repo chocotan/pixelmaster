@@ -635,6 +635,39 @@ pub(crate) fn cuda_shrink_run_options_for_session(
     cuda_shrink_run_options_for_device(session_cuda_shrink_device(session))
 }
 
+/// RAII guard enabling x86_64 MXCSR FTZ (Flush-To-Zero) + DAZ (Denormals-Are-Zero)
+/// during ONNX Runtime inference to avoid slow denormal trapping on CPU paths.
+pub struct ScopedDenormalAsZero {
+    #[cfg(target_arch = "x86_64")]
+    saved_mxcsr: u32,
+}
+
+impl ScopedDenormalAsZero {
+    #[inline]
+    #[allow(deprecated)]
+    pub fn enter() -> Self {
+        #[cfg(target_arch = "x86_64")]
+        unsafe {
+            let saved = std::arch::x86_64::_mm_getcsr();
+            std::arch::x86_64::_mm_setcsr(saved | 0x8040);
+            Self { saved_mxcsr: saved }
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        Self {}
+    }
+}
+
+impl Drop for ScopedDenormalAsZero {
+    #[inline]
+    #[allow(deprecated)]
+    fn drop(&mut self) {
+        #[cfg(target_arch = "x86_64")]
+        unsafe {
+            std::arch::x86_64::_mm_setcsr(self.saved_mxcsr);
+        }
+    }
+}
+
 pub(crate) trait SessionRunExt {
     fn run_shrunk<'i, 'v: 'i, T, const N: usize>(
         &mut self,
@@ -651,6 +684,7 @@ impl SessionRunExt for ort::session::Session {
         map_err: impl FnOnce(ort::Error) -> anyhow::Error,
         extract: impl FnOnce(&ort::session::SessionOutputs<'_>) -> Result<T>,
     ) -> Result<T> {
+        let _daz = ScopedDenormalAsZero::enter();
         let ro = cuda_shrink_run_options_for_session(self)?;
         let trace = crate::portrait_trace::SessionTrace::current(self);
         let started = trace.as_ref().map(|_| std::time::Instant::now());
@@ -781,6 +815,20 @@ pub(crate) fn cpu_intra_threads() -> usize {
         .unwrap_or(4)
 }
 
+fn is_heavy_oneshot_model(model_path: &str) -> bool {
+    let lower = Path::new(model_path)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or(model_path)
+        .to_ascii_lowercase();
+    lower.contains("sam2_encoder")
+        || lower.contains("depth_anything")
+        || lower.contains("lama")
+        || lower.contains("body_parser")
+        || lower.contains("face_parser")
+        || lower.contains("scene_pet_seg")
+}
+
 fn build_session_with_provider(
     model_path: &str,
     ep: Option<ort::execution_providers::ExecutionProviderDispatch>,
@@ -807,6 +855,25 @@ fn build_session_with_provider(
         .map_err(|e| anyhow::anyhow!("{e:?}"))?
         .with_intra_threads(if is_gpu { 1 } else { cpu_intra_threads() })
         .map_err(|e| anyhow::anyhow!("{e:?}"))?;
+    if !is_gpu {
+        if let Ok(next) = builder
+            .clone()
+            .with_config_entry("session.set_denormal_as_zero", "1")
+        {
+            builder = next;
+        }
+    }
+    #[cfg(target_os = "windows")]
+    if is_gpu && cuda_device_id.is_none() && is_heavy_oneshot_model(model_path) {
+        if let Ok(next) = builder
+            .clone()
+            .with_config_entry("ep.dml.disable_memory_arena", "1")
+        {
+            builder = next;
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    let _ = is_heavy_oneshot_model(model_path);
     if record_ep_assignments {
         builder = builder
             .with_config_entry("session.record_ep_graph_assignment_info", "1")

@@ -44,6 +44,7 @@ fn public_mask_and_source_upload_failure_retains_old_host_gpu_revision_and_pixel
         },
         tone: ToneParams::default(),
         color: ColorParams::default(),
+        ..Default::default()
     };
     let mut bank = vec![0; 32 * 32 * 68];
     for pixel in bank.chunks_exact_mut(68) {

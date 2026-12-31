@@ -21,14 +21,18 @@ pub mod backend;
 pub mod color_match;
 pub mod crop;
 pub mod cube_lut;
+pub mod focus_point;
 pub mod local_pro_grading;
 mod curves;
 pub mod dcp;
+pub mod dng_stage2;
 pub mod project;
 pub mod presets;
 mod parameter_document;
 pub mod decode;
 pub mod raw_decode_cache;
+pub mod rawler_loader;
+pub mod sensor_defects;
 pub mod native_wb_tables;
 pub mod hdr;
 pub mod profiles;
@@ -38,6 +42,7 @@ pub mod optical;
 pub mod raw;
 pub mod sony_look;
 pub mod sony_sr2;
+pub mod wb_ohno;
 pub mod wb_presets;
 pub mod visual_regression;
 
@@ -53,12 +58,14 @@ pub use backend::RenderBackend;
 pub use backend::WgpuBackend;
 pub use pm_gpu_engine::{default_gpu_cache_dir, DisplayRoiNotResident, PipelineCacheSlot};
 mod color_math;
-pub(crate) use color_math::calibration_matrix;
+pub(crate) use color_math::{calibration_matrix, calibration_matrix_v2};
 mod encode;
 mod exif_export;
 pub use encode::{
-    build_exif_tiff_from_info, encode_jpeg, read_source_exif_tiff_bytes,
-    read_source_exif_tiff_bytes_with_options, ExifExportOptions,
+    build_exif_tiff_from_info, encode_jpeg, encode_jpeg_with_options, encode_jxl,
+    encode_png_with_metadata, encode_tiff_with_metadata, icc_profile_for_color_space,
+    read_source_exif_tiff_bytes, read_source_exif_tiff_bytes_with_options, ExifExportOptions,
+    ExportColorSpace,
 };
 #[cfg(feature = "turbo")]
 pub use encode::encode_jpeg_turbo;

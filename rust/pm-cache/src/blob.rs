@@ -404,42 +404,121 @@ pub fn read_blob_from_locked_file_with_check(
 
     check()?;
     let payload_cap = usize::try_from(logical_len).context("payload exceeds address space")?;
-    let mut payload = Vec::new();
-    payload.try_reserve_exact(payload_cap).context("allocate verified blob payload")?;
-    let mut decompressor = zstd::bulk::Decompressor::new()
-        .context("create zstd chunk decompressor")?;
-    let mut compressed = vec![0u8; max_compressed];
+    let mut payload = vec![0u8; payload_cap];
     let mut digest = Sha256::new();
     let mut payload_offset = header_end;
-    for idx in 0..count {
-        check()?;
-        if idx != 0 && idx % PAGE == 0 {
-            reader.seek(SeekFrom::Start(header_end - table_bytes + idx as u64 * CHUNK_ENTRY_BYTES as u64))?;
-            entries.clear();
-            for _ in 0..PAGE.min(count - idx) {
-                check()?;
-                entries.push(read_chunk_meta(&mut reader, chunk_size)?);
+    let workers = if count >= 4 && payload_cap >= 16 * 1024 * 1024 {
+        std::thread::available_parallelism().map_or(2, usize::from).clamp(2, 4)
+    } else {
+        1
+    };
+    if workers > 1 {
+        let mut comp_batch: Vec<Vec<u8>> = (0..workers).map(|_| Vec::new()).collect();
+        let mut idx = 0usize;
+        let mut write_off = 0usize;
+        while idx < count {
+            check()?;
+            let batch_n = (count - idx).min(workers);
+            let batch_start_off = write_off;
+            let mut batch_bytes = 0usize;
+            for lane in 0..batch_n {
+                let c_idx = idx + lane;
+                if c_idx != 0 && c_idx % PAGE == 0 {
+                    reader.seek(SeekFrom::Start(header_end - table_bytes + c_idx as u64 * CHUNK_ENTRY_BYTES as u64))?;
+                    entries.clear();
+                    for _ in 0..PAGE.min(count - c_idx) {
+                        check()?;
+                        entries.push(read_chunk_meta(&mut reader, chunk_size)?);
+                    }
+                    reader.seek(SeekFrom::Start(payload_offset))?;
+                }
+                let meta = &entries[c_idx % PAGE];
+                let len = meta.raw_len as usize;
+                ensure!(len <= payload_cap - write_off, "chunk exceeds logical length");
+                comp_batch[lane].resize(meta.compressed_len as usize, 0);
+                reader.read_exact(&mut comp_batch[lane])
+                    .with_context(|| format!("truncated compressed chunk {c_idx}"))?;
+                payload_offset += meta.compressed_len as u64;
+                write_off += len;
+                batch_bytes += len;
             }
-            reader.seek(SeekFrom::Start(payload_offset))?;
+            check()?;
+            let batch_dst = &mut payload[batch_start_off..write_off];
+            let metas: Vec<(usize, ChunkMeta)> = (0..batch_n)
+                .map(|lane| (idx + lane, entries[(idx + lane) % PAGE].clone()))
+                .collect();
+            let mut offset_in_batch = 0usize;
+            let mut slices = Vec::with_capacity(batch_n);
+            let mut rem = batch_dst;
+            for (_, meta) in &metas {
+                let len = meta.raw_len as usize;
+                let (head, tail) = rem.split_at_mut(len);
+                slices.push(head);
+                rem = tail;
+                offset_in_batch += len;
+            }
+            debug_assert_eq!(offset_in_batch, batch_bytes);
+            let mut results: Vec<Result<()>> = (0..batch_n).map(|_| Ok(())).collect();
+            std::thread::scope(|scope| {
+                for ((slot, (c_idx, meta)), (comp, raw)) in results
+                    .iter_mut()
+                    .zip(metas.iter())
+                    .zip(comp_batch[..batch_n].iter().zip(slices.into_iter()))
+                {
+                    scope.spawn(move || {
+                        *slot = (|| -> Result<()> {
+                            let mut dec = zstd::bulk::Decompressor::new()
+                                .context("create zstd chunk decompressor")?;
+                            let written = dec.decompress_to_buffer(comp, raw)
+                                .with_context(|| format!("zstd decompress failed on chunk {c_idx}"))?;
+                            ensure!(written == raw.len(), "decompressed chunk {c_idx} length mismatch");
+                            ensure!(sha256_bytes(raw) == meta.raw_sha256, "chunk {c_idx} sha256 mismatch");
+                            Ok(())
+                        })();
+                    });
+                }
+            });
+            for res in results {
+                res?;
+            }
+            check()?;
+            digest.update(&payload[batch_start_off..write_off]);
+            idx += batch_n;
         }
-        let meta = &entries[idx % PAGE];
-        let comp = compressed.get_mut(..meta.compressed_len as usize).context("chunk size changed")?;
-        reader.read_exact(comp)
-            .with_context(|| format!("truncated compressed chunk {idx}"))?;
-        check()?;
-        let start = payload.len();
-        let len = meta.raw_len as usize;
-        ensure!(len <= payload_cap - start, "chunk exceeds logical length");
-        payload.resize(start + len, 0);
-        let raw = &mut payload[start..];
-        let written = decompressor.decompress_to_buffer(comp, raw)
-            .with_context(|| format!("zstd decompress failed on chunk {idx}"))?;
-        ensure!(written == len, "decompressed chunk {idx} length mismatch");
-        check()?;
-        ensure!(sha256_bytes(raw) == meta.raw_sha256, "chunk {idx} sha256 mismatch");
-        check()?;
-        digest.update(raw);
-        payload_offset += meta.compressed_len as u64;
+    } else {
+        let mut decompressor = zstd::bulk::Decompressor::new()
+            .context("create zstd chunk decompressor")?;
+        let mut compressed = vec![0u8; max_compressed];
+        let mut write_off = 0usize;
+        for idx in 0..count {
+            check()?;
+            if idx != 0 && idx % PAGE == 0 {
+                reader.seek(SeekFrom::Start(header_end - table_bytes + idx as u64 * CHUNK_ENTRY_BYTES as u64))?;
+                entries.clear();
+                for _ in 0..PAGE.min(count - idx) {
+                    check()?;
+                    entries.push(read_chunk_meta(&mut reader, chunk_size)?);
+                }
+                reader.seek(SeekFrom::Start(payload_offset))?;
+            }
+            let meta = &entries[idx % PAGE];
+            let comp = compressed.get_mut(..meta.compressed_len as usize).context("chunk size changed")?;
+            reader.read_exact(comp)
+                .with_context(|| format!("truncated compressed chunk {idx}"))?;
+            check()?;
+            let len = meta.raw_len as usize;
+            ensure!(len <= payload_cap - write_off, "chunk exceeds logical length");
+            let raw = &mut payload[write_off..write_off + len];
+            let written = decompressor.decompress_to_buffer(comp, raw)
+                .with_context(|| format!("zstd decompress failed on chunk {idx}"))?;
+            ensure!(written == len, "decompressed chunk {idx} length mismatch");
+            check()?;
+            ensure!(sha256_bytes(raw) == meta.raw_sha256, "chunk {idx} sha256 mismatch");
+            check()?;
+            digest.update(raw);
+            write_off += len;
+            payload_offset += meta.compressed_len as u64;
+        }
     }
     check()?;
     ensure!(payload.len() == payload_cap && payload_offset == file_len, "blob payload bounds mismatch");

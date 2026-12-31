@@ -19,8 +19,9 @@ use super::{Action, Document, Filmstrip, Flag};
 use crate::{
     i18n::{is_en, pick},
     icons::paint,
-    library::widgets::{target, truncate, Palette},
+    library::widgets::{truncate, Palette},
     models,
+    style,
     widgets::{at, button, Look},
 };
 
@@ -156,6 +157,7 @@ pub(super) struct CullingCounts {
 #[derive(Default)]
 pub(super) struct CullingState {
     results: HashMap<PathBuf, PhotoCullingResult>,
+    companion_jpegs_by_raw: HashMap<PathBuf, Vec<PathBuf>>,
     hydrated: bool,
     job: Option<CullingJobHandle>,
     progress: Option<CullingProgress>,
@@ -163,6 +165,8 @@ pub(super) struct CullingState {
     cached_counts: std::cell::Cell<Option<(u64, usize, CullingCounts)>>,
     pub(super) filter: AiCullingFilter,
     pub(super) group_bursts: bool,
+    pub(super) collapse_bursts: bool,
+    pub(super) expanded_bursts: std::collections::HashSet<u32>,
     pub(super) revision: u64,
 }
 
@@ -193,12 +197,59 @@ impl CullingState {
 
     pub(super) fn toggle_group_bursts(&mut self) {
         self.group_bursts = !self.group_bursts;
+        if !self.group_bursts {
+            self.collapse_bursts = false;
+        }
         self.revision = self.revision.wrapping_add(1);
         crate::trace::ui_trigger(
             "ai_culling",
             "toggle_group_bursts",
             if self.group_bursts { "on" } else { "off" },
         );
+    }
+
+    pub(super) fn toggle_collapse_bursts(&mut self) {
+        self.collapse_bursts = !self.collapse_bursts;
+        if self.collapse_bursts {
+            self.group_bursts = true;
+        }
+        self.revision = self.revision.wrapping_add(1);
+    }
+
+    pub(super) fn toggle_burst_group_expanded(&mut self, gid: u32) {
+        if !self.expanded_bursts.remove(&gid) {
+            self.expanded_bursts.insert(gid);
+        }
+        self.revision = self.revision.wrapping_add(1);
+    }
+
+    pub(super) fn is_burst_hidden(&self, path: &Path) -> bool {
+        if !self.collapse_bursts {
+            return false;
+        }
+        let Some(r) = self.results.get(path) else {
+            return false;
+        };
+        let Some(gid) = r.group_id else {
+            return false;
+        };
+        if r.group_size.unwrap_or(1) < 2 || self.expanded_bursts.contains(&gid) {
+            return false;
+        }
+        r.group_rank != Some(1)
+    }
+
+    pub(super) fn burst_stack_info(&self, path: &Path) -> Option<(u32, u32, bool)> {
+        if !self.collapse_bursts {
+            return None;
+        }
+        let r = self.results.get(path)?;
+        let gid = r.group_id?;
+        let gsize = r.group_size?;
+        if gsize < 2 || r.group_rank != Some(1) {
+            return None;
+        }
+        Some((gid, gsize, self.expanded_bursts.contains(&gid)))
     }
 
     pub(super) fn hydrate_from_doc(&mut self, doc: &Document) {
@@ -229,10 +280,21 @@ impl CullingState {
             self.cancel();
             return;
         }
-        let paths: Vec<PathBuf> = doc.project.photos.iter().map(|p| p.path.clone()).collect();
-        if paths.is_empty() {
+        let all_paths: Vec<PathBuf> = doc.project.photos.iter().map(|p| p.path.clone()).collect();
+        if all_paths.is_empty() {
             return;
         }
+        let companions = super::index::raw_jpeg_companion_map(&all_paths);
+        let skip_jpegs: std::collections::HashSet<&PathBuf> = companions
+            .values()
+            .flat_map(|v| v.iter())
+            .collect();
+        let paths: Vec<PathBuf> = all_paths
+            .iter()
+            .filter(|p| !skip_jpegs.contains(p))
+            .cloned()
+            .collect();
+        self.companion_jpegs_by_raw = companions;
         let cfg = models::config(pm_sdk::PipelineCacheSlotKind::Worker);
         let Some(models_dir) = cfg.models_dir else {
             self.last_error = Some(
@@ -292,17 +354,29 @@ impl CullingState {
                 let mut ok_count = 0usize;
                 for item in report.items {
                     if let Ok(res) = item.result {
-                        if let Some(key) = item.path.to_str() {
-                            if let Ok(val) = serde_json::to_value(SavedCullingMeta::from(&res)) {
-                                let entry = doc
-                                    .project
-                                    .meta
-                                    .entry(key.to_owned())
-                                    .or_insert_with(|| serde_json::json!({}));
-                                if let Some(obj) = entry.as_object_mut() {
-                                    obj.insert("culling".into(), val);
+                        let companion_jpegs = self
+                            .companion_jpegs_by_raw
+                            .get(&item.path)
+                            .cloned()
+                            .unwrap_or_default();
+                        let save_meta = |target_path: &Path, r: &PhotoCullingResult, doc: &mut Document| {
+                            if let Some(key) = target_path.to_str() {
+                                if let Ok(val) = serde_json::to_value(SavedCullingMeta::from(r)) {
+                                    let entry = doc
+                                        .project
+                                        .meta
+                                        .entry(key.to_owned())
+                                        .or_insert_with(|| serde_json::json!({}));
+                                    if let Some(obj) = entry.as_object_mut() {
+                                        obj.insert("culling".into(), val);
+                                    }
                                 }
                             }
+                        };
+                        save_meta(&item.path, &res, doc);
+                        for jpg_path in companion_jpegs {
+                            save_meta(&jpg_path, &res, doc);
+                            self.results.insert(jpg_path, res.clone());
                         }
                         self.results.insert(item.path, res);
                         ok_count += 1;
@@ -576,21 +650,10 @@ impl Filmstrip {
                 .size()
                 .x
                 .ceil();
-            let pw = (text_w + 18.).max(54.);
+            let pw = (text_w + 20.).max(56.);
             let r = Rect::from_min_size(Pos2::new(x, pill_y), vec2(pw, pill_h));
             let active = self.culling.filter == f;
-            let resp = target(ui, r, f.label(), true);
-            let (bg, border_c, fg) = if active {
-                (p.selected, p.accent, p.accent)
-            } else if resp.hovered() {
-                (p.hover, p.strong, p.text)
-            } else {
-                (p.raised, p.line_subtle, p.secondary)
-            };
-            ui.painter()
-                .rect(r, 5, bg, (1., border_c), StrokeKind::Inside);
-            ui.painter()
-                .text(r.center(), Align2::CENTER_CENTER, text_label, font, fg);
+            let resp = p.option_pill(ui, r, &text_label, active, true);
             if resp.clicked() {
                 self.culling.set_filter(f);
                 self.reveal = true;
@@ -643,6 +706,41 @@ impl Filmstrip {
         {
             self.culling.toggle_group_bursts();
             self.reveal = true;
+        }
+
+        if counts.groups > 0 {
+            let collapse_label = pick("折叠连拍", "Collapse Bursts");
+            let collapse_w = ui
+                .painter()
+                .layout_no_wrap(collapse_label.to_owned(), FontId::proportional(12.), p.text)
+                .size()
+                .x
+                .ceil()
+                + 28.;
+            let collapse_rect = Rect::from_min_size(
+                Pos2::new(burst_rect.right() + 6., pill_y),
+                vec2(collapse_w, pill_h),
+            );
+            if button(
+                ui,
+                collapse_rect,
+                "combine",
+                collapse_label,
+                pick(
+                    "折叠每组连拍只显示最佳张，点击卡片连拍徽标可展开",
+                    "Collapse each burst to its best pick; click tile badge to expand",
+                ),
+                if self.culling.collapse_bursts {
+                    Look::Active
+                } else {
+                    Look::Box
+                },
+            )
+            .clicked()
+            {
+                self.culling.toggle_collapse_bursts();
+                self.reveal = true;
+            }
         }
 
         // Right-aligned quick actions: [Flag Best Picks] & [Filter Rejects].
@@ -706,7 +804,7 @@ impl Filmstrip {
                 "将全部 AI 最佳精选照片一键标记为「入选」",
                 "Mark all AI Best Picks as Picked",
             ),
-            Look::Primary,
+            Look::Box,
         )
         .clicked()
         {
@@ -737,18 +835,19 @@ impl Filmstrip {
 pub(super) fn paint_grid_culling_badges(
     ui: &Ui,
     image: Rect,
-    p: Palette,
+    _p: Palette,
     res: &PhotoCullingResult,
     selected: bool,
 ) {
     let painter = ui.painter();
-    let glass_bg = Color32::from_rgba_unmultiplied(17, 17, 18, 218);
+    let glass_bg = Color32::from_rgba_unmultiplied(16, 16, 20, 192);
+    let glass_border = Color32::from_white_alpha(28);
     let badge_h = 18.;
     let badge_y = image.bottom() - badge_h - 6.;
 
     // Bottom-left: quality verdict badge (Best Pick / Closed Eye / Blurry).
     let mut left_x = image.left() + if selected { 28. } else { 6. };
-    let mut draw_left_pill = |label: &str, fg: Color32, border: Color32| {
+    let mut draw_left_pill = |label: &str, fg: Color32| {
         let font = FontId::proportional(10.);
         let tw = painter
             .layout_no_wrap(label.to_owned(), font.clone(), fg)
@@ -760,19 +859,25 @@ pub(super) fn paint_grid_culling_badges(
             return;
         }
         let r = Rect::from_min_size(Pos2::new(left_x, badge_y), vec2(w, badge_h));
-        painter.rect(r, 4, glass_bg, (1., border), StrokeKind::Inside);
+        painter.rect(
+            r,
+            style::R_XS,
+            glass_bg,
+            (1., glass_border),
+            StrokeKind::Inside,
+        );
         painter.text(r.center(), Align2::CENTER_CENTER, label, font, fg);
         left_x = r.right() + 4.;
     };
 
     if is_best_pick(res) {
-        draw_left_pill(pick("★ 精选", "★ Pick"), p.accent, p.accent);
+        draw_left_pill(pick("★ 精选", "★ Pick"), Color32::from_rgb(228, 196, 128));
     }
     if res.eyes_closed {
-        draw_left_pill(pick("闭眼", "Closed Eye"), p.danger, p.danger);
+        draw_left_pill(pick("闭眼", "Closed Eye"), Color32::from_rgb(252, 165, 165));
     }
     if res.is_blurry {
-        draw_left_pill(pick("模糊", "Blurry"), p.warning, p.warning);
+        draw_left_pill(pick("模糊", "Blurry"), Color32::from_rgb(252, 211, 77));
     }
 
     // Bottom-right: Burst group tag (`G1 · 1/4`) + Focus sharpness score (`F88`).
@@ -780,11 +885,11 @@ pub(super) fn paint_grid_culling_badges(
 
     let focus_label = format!("F{:02}", res.focus_score.round().clamp(0.0, 99.0) as u32);
     let focus_fg = if res.is_blurry {
-        p.warning
+        Color32::from_rgb(252, 211, 77)
     } else if res.focus_score >= 70.0 {
-        p.success
+        Color32::from_rgb(167, 243, 208)
     } else {
-        p.secondary
+        Color32::from_rgb(212, 212, 220)
     };
     let focus_font = FontId::monospace(10.);
     let fw = painter
@@ -797,9 +902,9 @@ pub(super) fn paint_grid_culling_badges(
     if focus_r.left() > left_x + 2. {
         painter.rect(
             focus_r,
-            4,
+            style::R_XS,
             glass_bg,
-            (1., Color32::from_white_alpha(38)),
+            (1., glass_border),
             StrokeKind::Inside,
         );
         painter.text(
@@ -815,11 +920,10 @@ pub(super) fn paint_grid_culling_badges(
     if let (Some(gid), Some(rank), Some(size)) = (res.group_id, res.group_rank, res.group_size) {
         let g_label = format!("G{gid} · {rank}/{size}");
         let g_font = FontId::monospace(10.);
-        let g_fg = if rank == 1 { Color32::WHITE } else { p.secondary };
-        let g_border = if rank == 1 {
-            p.accent
+        let g_fg = if rank == 1 {
+            Color32::WHITE
         } else {
-            Color32::from_white_alpha(44)
+            Color32::from_rgb(200, 200, 208)
         };
         let gw = painter
             .layout_no_wrap(g_label.clone(), g_font.clone(), g_fg)
@@ -829,7 +933,13 @@ pub(super) fn paint_grid_culling_badges(
             + 9.;
         let gr = Rect::from_min_size(Pos2::new(right_x - gw, badge_y), vec2(gw, badge_h));
         if gr.left() > left_x + 2. {
-            painter.rect(gr, 4, glass_bg, (1., g_border), StrokeKind::Inside);
+            painter.rect(
+                gr,
+                style::R_XS,
+                glass_bg,
+                (1., glass_border),
+                StrokeKind::Inside,
+            );
             painter.text(gr.center(), Align2::CENTER_CENTER, g_label, g_font, g_fg);
         }
     }

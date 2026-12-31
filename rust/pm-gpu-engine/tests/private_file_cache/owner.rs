@@ -14,7 +14,7 @@ fn accepted_texture_owner_survives_private_roi() -> Result<()> {
     engine.set_local_curve_lut(&original_curves)?;
     let mut params = RenderParams { geometry: crate::uniforms::geometry::GeometryParams {
         full_size: [w,h], canvas_size: [w,h], ..Default::default()
-    }, denoise: bytemuck::Zeroable::zeroed(), tone: Default::default(), color: Default::default() };
+    }, denoise: bytemuck::Zeroable::zeroed(), tone: Default::default(), color: Default::default(), ..Default::default() };
     params.tone.basic[0] = 0.25;
     let curves = ColorSidecars::default();
     let mut values = [0.; pm_render_contract::LOCAL_ADJUSTMENT_VALUE_COUNT]; values[0] = 0.15;

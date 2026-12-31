@@ -43,6 +43,7 @@ fn params() -> RenderParams {
         denoise: crate::uniforms::denoise::DenoiseParams::from_halide(&[0.; 1920], [0; 2]),
         tone: Default::default(),
         color: Default::default(),
+        ..Default::default()
     }
 }
 fn render(engine: &WgpuRenderEngine) -> Vec<u8> {

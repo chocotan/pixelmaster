@@ -1,14 +1,18 @@
 //! Profile-based optical lens correction (Sony/DNG embedded + pure-Rust Lensfun)
 //! baked into the unified 256-tap radial `OpticalCorrectionLut`.
 
+pub mod auto_ca;
 pub mod baker;
 pub mod embedded;
 pub mod lensfun_provider;
 pub mod meta;
+pub mod nikon_lens_id;
+
+pub use auto_ca::{estimate_auto_tca_curves, AutoTcaEstimate};
 
 pub use baker::{
-    bake_optical_lut, OpticalBakeRequest, OpticalProfileSource, OpticalProfileSummary,
-    ResolvedOpticalProfile,
+    bake_optical_lut, bake_optical_lut_with_source, OpticalBakeRequest, OpticalProfileSource,
+    OpticalProfileSummary, ResolvedOpticalProfile,
 };
 pub use embedded::{
     eval_dng_vignette_gain, eval_dng_warp, eval_sony_distortion_scale, eval_sony_knot,

@@ -45,6 +45,7 @@ pub struct Session {
     pub(crate) tools: ManualToolsState,
     pub(crate) cancel: CancellationToken,
     pub(crate) progress: Option<ProgressHandler>,
+    pub(crate) depth_wakeup: Option<Arc<dyn Fn() + Send + Sync>>,
     pub(crate) retouch: retouch::RetouchRuntime,
     pub(crate) retouch_revision: AtomicU64,
     pub(crate) trace_id: AtomicU64,

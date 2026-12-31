@@ -7,11 +7,16 @@ use std::{
 };
 
 // Keep the canvas overlay independent of the workbench accent.
-pub const ACCENT: Color32 = Color32::from_rgb(0xE8, 0x3E, 0x6B);
-pub const CANVAS: Color32 = Color32::from_rgb(0x11, 0x11, 0x12);
-pub const PANEL: Color32 = Color32::from_rgb(0x1B, 0x1B, 0x1E);
-pub const LINE: Color32 = Color32::from_rgb(0x2A, 0x2A, 0x2F);
-pub const GOLD: Color32 = Color32::from_rgb(0xE5, 0xA9, 0x3B);
+pub const ACCENT: Color32 = Color32::from_rgb(0x3B, 0x82, 0xF6);
+pub const CANVAS: Color32 = Color32::from_rgb(0x0D, 0x0D, 0x0F);
+pub const PANEL: Color32 = Color32::from_rgb(0x18, 0x18, 0x1C);
+pub const LINE: Color32 = Color32::from_rgb(0x26, 0x26, 0x2C);
+pub const GOLD: Color32 = Color32::from_rgb(0xD4, 0xA8, 0x53);
+
+pub const R_XS: u8 = 4;
+pub const R_SM: u8 = 6;
+pub const R_MD: u8 = 8;
+pub const R_LG: u8 = 12;
 
 pub const COMMAND_KEY: &str = if cfg!(target_os = "macos") {
     "⌘"
@@ -23,8 +28,21 @@ pub fn shortcut_label(label: &'static str) -> String {
     crate::i18n::tr(label).replace("Ctrl", COMMAND_KEY)
 }
 
+pub fn medium_font(ctx: &egui::Context, size: f32) -> FontId {
+    let installed = ctx.data(|d| {
+        d.get_temp::<bool>(egui::Id::new("pm-medium-font"))
+            .unwrap_or(false)
+    });
+    if installed {
+        FontId::new(size, FontFamily::Name("medium".into()))
+    } else {
+        FontId::proportional(size)
+    }
+}
+
 pub fn install(ctx: &egui::Context) {
     let mut fonts = egui::FontDefinitions::default();
+    let mut updated_fonts = false;
     if let Some((bytes, index)) = chinese_font() {
         let mut font = egui::FontData::from_owned(bytes);
         font.index = index;
@@ -32,6 +50,29 @@ pub fn install(ctx: &egui::Context) {
         for family in fonts.families.values_mut() {
             family.push("chinese".into());
         }
+        updated_fonts = true;
+    }
+    if let Some((bytes, index)) = medium_chinese_font() {
+        let mut font = egui::FontData::from_owned(bytes);
+        font.index = index;
+        fonts.font_data.insert("chinese_medium".into(), font.into());
+        let mut medium_family = fonts
+            .families
+            .get(&FontFamily::Proportional)
+            .cloned()
+            .unwrap_or_default();
+        if let Some(pos) = medium_family.iter().position(|name| name == "chinese") {
+            medium_family.insert(pos, "chinese_medium".into());
+        } else {
+            medium_family.push("chinese_medium".into());
+        }
+        fonts
+            .families
+            .insert(FontFamily::Name("medium".into()), medium_family);
+        ctx.data_mut(|d| d.insert_temp(egui::Id::new("pm-medium-font"), true));
+        updated_fonts = true;
+    }
+    if updated_fonts {
         ctx.set_fonts(fonts);
     }
     crate::icons::install(ctx);
@@ -87,8 +128,8 @@ pub fn theme(ctx: &egui::Context, dark: bool) {
     };
     v.window_fill = p.panel;
     v.window_stroke = Stroke::new(1_f32, p.line_subtle);
-    v.window_corner_radius = 10.into();
-    v.menu_corner_radius = 8.into();
+    v.window_corner_radius = R_LG.into();
+    v.menu_corner_radius = R_MD.into();
     v.panel_fill = p.panel;
     v.faint_bg_color = p.raised;
     v.extreme_bg_color = p.stage;
@@ -99,27 +140,31 @@ pub fn theme(ctx: &egui::Context, dark: bool) {
     v.widgets.noninteractive.weak_bg_fill = disabled_fill;
     v.widgets.noninteractive.bg_stroke = Stroke::new(1_f32, p.line_subtle);
     v.widgets.noninteractive.fg_stroke.color = p.secondary;
-    v.widgets.noninteractive.corner_radius = 6.into();
+    v.widgets.noninteractive.corner_radius = R_SM.into();
     v.widgets.inactive.weak_bg_fill = p.raised;
     v.widgets.inactive.bg_fill = p.inset;
-    v.widgets.inactive.bg_stroke = Stroke::new(1_f32, p.line_subtle);
+    v.widgets.inactive.bg_stroke = if dark {
+        Stroke::NONE
+    } else {
+        Stroke::new(1_f32, p.line_subtle)
+    };
     v.widgets.inactive.fg_stroke.color = p.text;
-    v.widgets.inactive.corner_radius = 6.into();
+    v.widgets.inactive.corner_radius = R_SM.into();
     v.widgets.hovered.weak_bg_fill = p.hover;
     v.widgets.hovered.bg_fill = p.hover;
     v.widgets.hovered.bg_stroke = Stroke::new(1_f32, p.strong);
     v.widgets.hovered.fg_stroke.color = p.text;
-    v.widgets.hovered.corner_radius = 6.into();
+    v.widgets.hovered.corner_radius = R_SM.into();
     v.widgets.active.weak_bg_fill = p.selected;
     v.widgets.active.bg_fill = p.selected;
     v.widgets.active.bg_stroke = Stroke::new(1_f32, p.selected_border);
     v.widgets.active.fg_stroke.color = p.text;
-    v.widgets.active.corner_radius = 6.into();
+    v.widgets.active.corner_radius = R_SM.into();
     v.widgets.open.weak_bg_fill = p.hover;
     v.widgets.open.bg_fill = p.hover;
     v.widgets.open.bg_stroke = Stroke::new(1_f32, p.strong);
     v.widgets.open.fg_stroke.color = p.text;
-    v.widgets.open.corner_radius = 6.into();
+    v.widgets.open.corner_radius = R_SM.into();
     v.selection.bg_fill = p.selected;
     v.selection.stroke = Stroke::new(1_f32, p.accent);
     v.slider_trailing_fill = true;
@@ -202,6 +247,55 @@ fn chinese_font() -> Option<(Vec<u8>, u32)> {
     for file in [
         "/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc",
         "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
+    ] {
+        if let Some(font) = read_font(file, 2) {
+            return Some(font);
+        }
+    }
+    None
+}
+
+fn medium_chinese_font() -> Option<(Vec<u8>, u32)> {
+    #[cfg(target_os = "windows")]
+    for root in ["SystemRoot", "WINDIR"].into_iter().filter_map(env::var_os) {
+        let fonts = PathBuf::from(root).join("Fonts");
+        if !fonts.is_absolute() {
+            continue;
+        }
+        for file in ["msyhbd.ttc", "msyhbd.ttf", "YuGothM.ttc", "Dengb.ttf"] {
+            if let Some(font) = read_font(fonts.join(file), 0) {
+                return Some(font);
+            }
+        }
+    }
+    #[cfg(target_os = "linux")]
+    if let Ok(output) = std::process::Command::new("fc-match")
+        .args(["-f", "%{file}\\n%{index}", ":lang=zh-cn:weight=medium"])
+        .output()
+    {
+        let font = String::from_utf8_lossy(&output.stdout);
+        if let Some((file, index)) = font.split_once('\n') {
+            if let Some(font) = index.trim().parse().ok().and_then(|i| read_font(file, i)) {
+                return Some(font);
+            }
+        }
+    }
+    #[cfg(target_os = "macos")]
+    for (file, index) in [
+        ("/System/Library/Fonts/PingFang.ttc", 2),
+        ("/System/Library/Fonts/PingFang.ttc", 4),
+        ("/System/Library/Fonts/STHeiti Medium.ttc", 0),
+    ] {
+        if let Some(font) = read_font(file, index) {
+            return Some(font);
+        }
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    for file in [
+        "/usr/share/fonts/noto-cjk/NotoSansCJK-Medium.ttc",
+        "/usr/share/fonts/opentype/noto/NotoSansCJK-Medium.ttc",
+        "/usr/share/fonts/noto-cjk/NotoSansCJK-Bold.ttc",
+        "/usr/share/fonts/opentype/noto/NotoSansCJK-Bold.ttc",
     ] {
         if let Some(font) = read_font(file, 2) {
             return Some(font);

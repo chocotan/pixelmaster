@@ -253,7 +253,8 @@ impl FilterState {
 
         ui.add_space(6.);
         // Borderless recessed search input (with magnifying glass + inline clear) + 已调整 filter pill
-        let modified_total = all_controls().filter(|c| c.is_modified(p)).count();
+        let modified_total =
+            all_controls().filter(|c| c.is_modified(p)).count() + usize::from(p.is_relight_active());
         let filter_label = if modified_total > 0 {
             if is_en() {
                 format!("Edited {modified_total}")
@@ -288,9 +289,17 @@ impl FilterState {
             let input_rect = search_rect
                 .with_min_x(search_rect.left() + 24.)
                 .with_max_x(search_rect.right() - clear_w);
+            let search_id = ui.id().with("beauty-search-input");
+            if ui.memory(|m| m.has_focus(search_id))
+                && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
+            {
+                self.query.clear();
+                ui.memory_mut(|m| m.surrender_focus(search_id));
+            }
             let mut input_ui = ui.new_child(egui::UiBuilder::new().max_rect(input_rect));
             let search_resp = input_ui.add(
                 egui::TextEdit::singleline(&mut self.query)
+                    .id(search_id)
                     .frame(false)
                     .min_size(input_rect.size())
                     .desired_width(f32::INFINITY)
@@ -310,10 +319,6 @@ impl FilterState {
                     (1., palette.accent),
                     StrokeKind::Inside,
                 );
-                if ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
-                    self.query.clear();
-                    ui.memory_mut(|m| m.surrender_focus(search_resp.id));
-                }
             }
             if !self.query.is_empty() {
                 let clear_rect = egui::Rect::from_center_size(
@@ -324,6 +329,13 @@ impl FilterState {
                     .interact(clear_rect, ui.id().with("search-clear"), Sense::click())
                     .on_hover_cursor(CursorIcon::PointingHand)
                     .on_hover_text(tr("清空搜索 (Esc)"));
+                clear.widget_info(|| {
+                    egui::WidgetInfo::labeled(
+                        egui::WidgetType::Button,
+                        ui.is_enabled(),
+                        tr("清空搜索"),
+                    )
+                });
                 crate::icons::paint(
                     ui.painter(),
                     clear_rect.shrink(3.),
@@ -466,6 +478,35 @@ impl FilterState {
         for section in SECTIONS_BOTTOM {
             for &(sub, controls) in section.groups {
                 render_group(section.title, sub, controls);
+            }
+        }
+        let relight_matches = term.is_empty()
+            || "3d 人像打光".contains(term)
+            || tr("3D 人像打光").to_lowercase().contains(term)
+            || super::relight::SEARCH_KEYWORDS
+                .iter()
+                .any(|kw| kw.contains(term) || term.contains(kw));
+        let relight_pinned = pointer_down && self.drag_pinned.contains(&"3D 人像打光");
+        let relight_visible = relight_matches
+            && (!self.adjusted_only
+                || p.is_relight_active()
+                || p.relight_enabled
+                || relight_pinned);
+        if relight_visible {
+            any = true;
+            let rect = ui.allocate_space(vec2(ui.available_width(), 24.)).1;
+            ui.painter().text(
+                rect.left_center(),
+                Align2::LEFT_CENTER,
+                tr("3D 人像打光"),
+                FontId::proportional(11.),
+                palette.subtle,
+            );
+            if let Some(label) = super::relight::render_body(ui, p, comparing) {
+                changed = Some(label);
+            }
+            if self.adjusted_only {
+                shown_labels.push("3D 人像打光");
             }
         }
         if self.adjusted_only {

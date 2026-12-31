@@ -6,6 +6,7 @@ use crate::{
     i18n::{is_en, pick, tr},
     icons::paint,
     library::widgets::{target, text, Palette},
+    style,
     widgets::{at, button, Look},
 };
 use egui::{vec2, AboveOrBelow, Align2, FontId, Rect, ScrollArea, StrokeKind, Ui, UiBuilder};
@@ -36,7 +37,7 @@ impl Filmstrip {
         let width = (bounds.width() - 48.).clamp(0., 1280.);
         let x = (bounds.width() - width) * 0.5;
         let multi = self.selected.len() > 1;
-        let base_header_h = if width < if is_en() { 1210. } else { 1120. } {
+        let base_header_h = if width < if is_en() { 1100. } else { 1010. } {
             92.
         } else {
             48.
@@ -50,7 +51,13 @@ impl Filmstrip {
         let hidden = self.hidden_selected(doc);
         let n = self.view.visible.len();
         let total = doc.project.photos.len();
-        let title_rect = text(ui, header.min + vec2(0., 12.), "图库", 22., p.text);
+        let title_rect = ui.painter().text(
+            header.min + vec2(0., 12.),
+            Align2::LEFT_CENTER,
+            tr("图库"),
+            style::medium_font(ui.ctx(), 18.),
+            p.text,
+        );
         let stats = if is_en() {
             if hidden > 0 {
                 format!(
@@ -117,8 +124,13 @@ impl Filmstrip {
         }
         if multi {
             let bar = at(bounds, x, 20. + base_header_h + cull_bar_h + 6., width, 34.);
-            ui.painter()
-                .rect(bar, 8, p.panel, (1., p.accent), StrokeKind::Inside);
+            ui.painter().rect(
+                bar,
+                style::R_MD,
+                p.panel,
+                (1., p.selected_border),
+                StrokeKind::Inside,
+            );
             let count = self.selected.len();
             let left_text = text(
                 ui,
@@ -143,7 +155,7 @@ impl Filmstrip {
                 } else {
                     format!("导出已选 {count} 张照片  Ctrl + E")
                 },
-                Look::Primary,
+                Look::Active,
             )
             .clicked()
             {
@@ -156,7 +168,7 @@ impl Filmstrip {
                     ui,
                     Rect::from_min_size(egui::pos2(bx, bar.top() + 4.), vec2(sync_w, 26.)),
                     "copy-check",
-                    "同步配置",
+                    "同步设置",
                     "将当前照片参数同步到所选照片  Ctrl + Shift + S",
                     Look::Box,
                 )
@@ -257,7 +269,7 @@ impl Filmstrip {
                             "rotate-ccw",
                             "显示全部照片",
                             "清除筛选条件",
-                            Look::Primary,
+                            Look::Box,
                         )
                         .clicked()
                         {
@@ -321,10 +333,8 @@ impl Filmstrip {
         };
         let auto_gap = if multi_photo { 8. } else { 0. };
         let cull_w = if is_en() { 84. } else { 92. };
-        let folder_w = if is_en() { 116. } else { 106. };
-        let files_w = if is_en() { 114. } else { 96. };
-        let total_w =
-            filters_w + 8. + sort_w + auto_gap + auto_w + 8. + cull_w + 8. + folder_w + 8. + files_w;
+        let import_w = if is_en() { 104. } else { 96. };
+        let total_w = filters_w + 8. + sort_w + auto_gap + auto_w + 8. + cull_w + 8. + import_w;
         let row = at(
             header,
             (header.width() - total_w).max(0.),
@@ -333,8 +343,13 @@ impl Filmstrip {
             32.,
         );
         let filters = at(row, 0., 0., filters_w, 32.);
-        ui.painter()
-            .rect(filters, 6, p.panel, (1., p.line_subtle), StrokeKind::Inside);
+        ui.painter().rect(
+            filters,
+            style::R_SM,
+            p.panel,
+            (1., p.line_subtle),
+            StrokeKind::Inside,
+        );
         paint(
             ui.painter(),
             at(filters, 9., 9., 14., 14.),
@@ -349,19 +364,32 @@ impl Filmstrip {
                 self.view.filter = f;
                 self.reveal = true;
             }
-            let color = if self.view.filter == f {
-                ui.painter().rect_filled(r, 4, p.selected);
-                p.accent
+            let selected_filter = self.view.filter == f;
+            let color = if selected_filter {
+                ui.painter().rect(
+                    r,
+                    style::R_XS,
+                    p.chip_selected_bg,
+                    (1., p.chip_selected_border),
+                    StrokeKind::Inside,
+                );
+                if p.light { p.accent_hover } else { p.text }
             } else if hit.hovered() {
+                ui.painter().rect_filled(r, style::R_XS, p.hover);
                 p.text
             } else {
                 p.secondary
             };
+            let font_size = if is_en() { 12. } else { 13. };
             ui.painter().text(
                 r.center(),
                 Align2::CENTER_CENTER,
                 f.label(),
-                FontId::proportional(if is_en() { 12. } else { 13. }),
+                if selected_filter {
+                    style::medium_font(ui.ctx(), font_size)
+                } else {
+                    FontId::proportional(font_size)
+                },
                 color,
             );
             x += w + 4.;
@@ -369,8 +397,13 @@ impl Filmstrip {
         let sort_x = filters_w + 8.;
         let sort = at(row, sort_x, 0., sort_w, 32.);
         let response = target(ui, sort, "排序方式", true);
-        ui.painter()
-            .rect(sort, 6, p.panel, (1., p.line_subtle), StrokeKind::Inside);
+        ui.painter().rect(
+            sort,
+            style::R_SM,
+            p.panel,
+            (1., p.line_subtle),
+            StrokeKind::Inside,
+        );
         paint(
             ui.painter(),
             at(sort, 9., 10., 12., 12.),
@@ -394,36 +427,11 @@ impl Filmstrip {
         let mut next_x = sort_x + sort_w + 8.;
         if multi_photo {
             let auto_rect = at(row, next_x, 0., auto_w, 32.);
-            let resp = target(ui, auto_rect, tr("自动推进"), true).on_hover_text(tr(
-                "评星 (1-5) 或标旗 (P/X/U) 后自动跳转到下一张照片",
-            ));
-            ui.painter().rect(
-                auto_rect,
-                6,
-                if self.auto_advance {
-                    p.selected
-                } else if resp.hovered() {
-                    p.hover
-                } else {
-                    p.panel
-                },
-                (
-                    1.,
-                    if self.auto_advance {
-                        p.selected_border
-                    } else {
-                        p.line_subtle
-                    },
-                ),
-                StrokeKind::Inside,
-            );
-            ui.painter().text(
-                auto_rect.center(),
-                Align2::CENTER_CENTER,
-                tr("自动下张"),
-                FontId::proportional(12.5),
-                if self.auto_advance { p.accent } else { p.secondary },
-            );
+            let resp = p
+                .option_pill(ui, auto_rect, "自动下张", self.auto_advance, true)
+                .on_hover_text(tr(
+                    "评星 (1-5) 或标旗 (P/X/U) 后自动跳转到下一张照片",
+                ));
             if resp.clicked() {
                 self.auto_advance = !self.auto_advance;
             }
@@ -451,19 +459,54 @@ impl Filmstrip {
             self.culling.start(ui.ctx(), doc);
         }
 
-        let folder_x = cull_x + cull_w + 8.;
-        let folder = at(row, folder_x, 0., folder_w, 32.);
-        let open = button(ui, folder, "folder-open", "导入文件夹", "", Look::Box);
-        let files = button(
+        let import_x = cull_x + cull_w + 8.;
+        let import_rect = at(row, import_x, 0., import_w, 32.);
+        let import_btn = button(
             ui,
-            at(row, folder_x + folder_w + 8., 0., files_w, 32.),
-            "image-plus",
-            "导入图片",
+            import_rect,
             "",
-            Look::Primary,
+            "",
+            "导入图片或文件夹",
+            Look::Box,
         );
-        if open.clicked() || files.clicked() {
-            import(open.clicked())
+        let import_label = tr("导入");
+        let import_galley = ui.painter().layout_no_wrap(
+            import_label.to_owned(),
+            FontId::proportional(13.5),
+            p.text,
+        );
+        let import_span = 14. + 5. + import_galley.size().x + 4. + 13.;
+        let ix = import_rect.center().x - import_span * 0.5;
+        let iy = import_rect.center().y;
+        paint(
+            ui.painter(),
+            Rect::from_center_size(egui::pos2(ix + 7., iy), vec2(14., 14.)),
+            "plus",
+            p.text,
+        );
+        ui.painter().galley(
+            egui::pos2(ix + 19., iy - import_galley.size().y * 0.5),
+            import_galley,
+            p.text,
+        );
+        paint(
+            ui.painter(),
+            Rect::from_center_size(
+                egui::pos2(ix + import_span - 6.5, iy),
+                vec2(13., 13.),
+            ),
+            "chevron-down",
+            p.secondary,
+        );
+        if let Some(i) = menu(
+            ui,
+            p,
+            import_btn,
+            AboveOrBelow::Below,
+            &["导入图片", "导入文件夹"],
+            None,
+        ) {
+            import(i == 1)
         } else {
             None
         }

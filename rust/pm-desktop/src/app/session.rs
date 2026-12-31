@@ -109,6 +109,7 @@ pub(super) struct PhotoSession {
     pub(super) overlay_shown: Option<crate::masks::OverlayTarget>,
     pub(super) picking_color: bool,
     pub(super) color_sample: Option<(u64, render::Sample)>,
+    pub(super) depth_sample: Option<(u64, mpsc::Receiver<Result<f32>>)>,
     pub(super) tools: Tools,
     pub(super) ai_remove: crate::ai_remove::AiRemove,
     pub(super) liquify_base_requested: Option<crate::display::LiquifyBaseKey>,
@@ -138,6 +139,8 @@ pub(super) struct PhotoSession {
     pub(super) before: bool,
     pub(super) before_key: bool,
     pub(super) changed_at: Option<Instant>,
+    pub(super) history_hover: Option<(u64, std::sync::Arc<EditorSnapshot>)>,
+    pub(super) history_snapshot_name: String,
 }
 
 impl PhotoSession {
@@ -164,6 +167,8 @@ impl PhotoSession {
         self.tools.reset_photo();
         let tools = std::mem::take(&mut self.tools);
         let prev_edge = self.last_open_edge;
+        let keep_view = self.canvas.keep_view_on_switch;
+        let kept_view = self.canvas.capture_kept_view();
         let rapid_switch = self
             .last_switch_at
             .is_some_and(|t| t.elapsed() < Duration::from_millis(140));
@@ -179,6 +184,7 @@ impl PhotoSession {
             rapid_switch,
             ..Self::empty(self.source + 1)
         };
+        self.canvas.install_kept_view(keep_view, kept_view);
     }
 
     pub(super) fn cached_mask_doc(
@@ -302,6 +308,19 @@ impl PhotoSession {
             self.before,
             self.tools.comparing,
         )
+    }
+
+    pub(super) fn preview_photo<'a>(
+        &self,
+        photo: &'a PhotoEntry,
+    ) -> std::borrow::Cow<'a, PhotoEntry> {
+        if let Some((_, snap)) = &self.history_hover {
+            let mut copy = photo.clone();
+            copy.restore_snapshot(snap);
+            std::borrow::Cow::Owned(copy)
+        } else {
+            std::borrow::Cow::Borrowed(photo)
+        }
     }
 }
 
@@ -441,6 +460,7 @@ impl Desktop {
         }
         self.dismiss_tool_exit();
         self.commit(None);
+        self.editor.history_hover = None;
         let Some(photo) = self
             .doc
             .as_mut()

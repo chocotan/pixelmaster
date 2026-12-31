@@ -18,11 +18,14 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 
+#[path = "xmp_presets.rs"]
+pub mod xmp;
+
 const MAX_PRESET_BYTES: u64 = 256 * 1024;
 const MAX_PRESET_LIBRARY_FILES: usize = 2048;
 static NEXT_SAVE: AtomicU64 = AtomicU64::new(1);
 
-fn identity_curves() -> CurveBank {
+pub(crate) fn identity_curves() -> CurveBank {
     std::array::from_fn(|_| vec![(0.0, 0.0), (1.0, 1.0)])
 }
 
@@ -430,6 +433,17 @@ fn beauty_group_for_key(key: &str) -> Option<PresetGroups> {
             | "skinPickerR"
             | "skinPickerG"
             | "skinPickerB"
+            | "relightEnabled"
+            | "relightPreset"
+            | "relightAmount"
+            | "relightAmbient"
+            | "relightBgDim"
+            | "relightDelight"
+            | "relightSss"
+            | "relightNormalStrength"
+            | "relightAo"
+            | "relightActiveSlot"
+            | "relightLights"
     ) {
         Some(PresetGroups::SKIN)
     } else if matches!(
@@ -1114,6 +1128,9 @@ fn validate_beauty_number(key: &str, number: f64) -> Result<()> {
         "makeupContactPreset" | "makeupBlushColor" => (0.0, 8.0, true),
         "makeupLipColor" => (0.0, 10.0, true),
         "eyeSymRef" => (0.0, 2.0, true),
+        "relightPreset" => (0.0, 6.0, true),
+        "relightActiveSlot" => (0.0, 3.0, true),
+        "relightAmbient" | "relightNormalStrength" => (0.0, 200.0, false),
         "reshapeSidesVersion" => (1.0, 1.0, true),
         "eyelightRotation" => (-180.0, 180.0, false),
         "skinPickerR" | "skinPickerG" | "skinPickerB" => (0.0, 255.0, false),
@@ -1442,6 +1459,17 @@ fn interpolate_params(base: &AdjustParams, full: &AdjustParams, t: f32) -> Adjus
     l!(vignette_highlights, 0.0, 100.0);
     l!(distortion, -100.0, 100.0);
     l!(chromatic_aberration, -100.0, 100.0);
+    l!(defringe_amount, 0.0, 100.0);
+    l!(lens_blur_amount, 0.0, 100.0);
+    l!(lens_blur_focus, 0.0, 1.0);
+    l!(lens_blur_range, 0.05, 0.5);
+    l!(lens_blur_catseye, 0.0, 100.0);
+    if t < 0.5 {
+        out.tone_mapping_mode = base.tone_mapping_mode;
+        out.wb_model_version = base.wb_model_version;
+        out.calibration_version = base.calibration_version;
+        out.grain_version = base.grain_version;
+    }
     l!(lens_distortion_amount, 0.0, 200.0);
     l!(lens_tca_amount, 0.0, 200.0);
     l!(lens_vignette_amount, 0.0, 200.0);
@@ -1849,6 +1877,15 @@ fn interpolate_params(base: &AdjustParams, full: &AdjustParams, t: f32) -> Adjus
     l!(retouch_clothes_detail, 0.0, 100.0);
     l!(retouch_clothes_top_detail, 0.0, 100.0);
     l!(retouch_clothes_bottom_detail, 0.0, 100.0);
+    let base_relight_amount = if base.relight_enabled { base.relight_amount } else { 0.0 };
+    out.relight_amount = lerp_clamped(base_relight_amount, full.relight_amount, t, 0.0, 100.0);
+    l!(relight_ambient, 0.0, 200.0);
+    l!(relight_bg_dim, 0.0, 100.0);
+    l!(relight_delight, 0.0, 100.0);
+    l!(relight_sss, 0.0, 100.0);
+    l!(relight_normal_strength, 0.0, 200.0);
+    l!(relight_ao, 0.0, 100.0);
+    out.relight_anchor = base.relight_anchor;
     out
 }
 
@@ -2438,12 +2475,23 @@ pub fn list_with_diagnostics() -> Result<(Vec<(PathBuf, EditPreset)>, usize)> {
     Ok((loaded, skipped))
 }
 
-/// Validates and copies an external `.pmpreset` file into the native presets library.
+/// Validates and copies an external `.pmpreset` or Lightroom `.xmp` preset file into the native presets library.
 pub fn import_file(src: &Path) -> Result<(PathBuf, EditPreset)> {
-    let preset = EditPreset::load(src)?;
+    let (dst, preset, _) = import_file_with_warnings(src)?;
+    Ok((dst, preset))
+}
+
+/// Imports an external `.pmpreset` or `.xmp` preset file, returning any approximate/skipped tag warnings.
+pub fn import_file_with_warnings(src: &Path) -> Result<(PathBuf, EditPreset, Vec<String>)> {
+    let (preset, warnings) = if xmp::is_xmp_file(src) {
+        let imported = xmp::load_xmp_preset(src)?;
+        (imported.preset, imported.warnings)
+    } else {
+        (EditPreset::load(src)?, Vec::new())
+    };
     let dst = directory().join(suggested_filename(&preset.name));
     preset.save(&dst)?;
-    Ok((dst, preset))
+    Ok((dst, preset, warnings))
 }
 
 /// Exports a preset (user or built-in) to a user-selected destination path.
@@ -2583,5 +2631,49 @@ mod tests {
             "restoring the pre-preset edit restores source rendering"
         );
         fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn modular_preset_captures_relight_under_skin_and_excludes_relight_anchor() {
+        let mut src = AdjustParams::default();
+        crate::apply_relight_preset(&mut src, 6);
+        src.relight_ambient = 160.0;
+        src.relight_normal_strength = 150.0;
+        src.relight_anchor = Some([0.33, 0.44, 0.25, 12.0]);
+
+        let groups = PresetGroups::modified_on(&src, &identity(), false);
+        assert!(groups.contains(PresetGroups::SKIN));
+
+        let preset = EditPreset::capture_modular(
+            "3D Cyber Relight".into(),
+            None,
+            src,
+            identity(),
+            PresetGroups::ALL_SAFE,
+        )
+        .unwrap();
+        let beauty = preset.beauty.as_ref().expect("beauty map present");
+        assert!(beauty.contains_key("relightEnabled"));
+        assert!(beauty.contains_key("relightPreset"));
+        assert!(beauty.contains_key("relightLights"));
+        assert!(
+            !beauty.contains_key("relightAnchor") && !preset.adjustments.contains_key("relightAnchor"),
+            "per-photo relightAnchor must never be captured into presets"
+        );
+
+        let dst = AdjustParams {
+            relight_anchor: Some([0.70, 0.30, 0.40, -8.0]),
+            ..Default::default()
+        };
+        let (applied, _) = preset.apply_with_strength(dst, &identity(), false, 100.0).unwrap();
+        assert!(applied.is_relight_active());
+        assert_eq!(applied.relight_preset, 6);
+        assert_eq!(applied.relight_ambient, 160.0);
+        assert_eq!(applied.relight_normal_strength, 150.0);
+        assert_eq!(applied.relight_anchor, Some([0.70, 0.30, 0.40, -8.0]));
+
+        let (half, _) = preset.apply_with_strength(dst, &identity(), false, 50.0).unwrap();
+        assert!((half.relight_amount - 50.0).abs() < 1e-4);
+        assert_eq!(half.relight_anchor, Some([0.70, 0.30, 0.40, -8.0]));
     }
 }

@@ -49,6 +49,7 @@ fn params(w: u32, h: u32) -> RenderParams {
         },
         tone: ToneParams::default(),
         color: ColorParams::default(),
+        ..Default::default()
     }
 }
 fn source(w: u32, h: u32, value: f32) -> Vec<u8> {

@@ -45,6 +45,7 @@ fn params() -> RenderParams {
             input_origin: [0; 2],
             padding: [0; 2],
         },
+        ..Default::default()
     }
 }
 #[test]

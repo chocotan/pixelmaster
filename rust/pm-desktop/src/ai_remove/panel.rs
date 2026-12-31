@@ -6,9 +6,10 @@ use crate::{
     i18n::{is_en, tr, tr_str},
     layout::INSET,
     library::widgets::Palette,
-    widgets::{at, button, card, line, Look},
+    style,
+    widgets::{at, button, line, Look},
 };
-use egui::{vec2, Align2, Color32, FontId, Sense, Ui};
+use egui::{vec2, Align2, Color32, FontId, Sense, Stroke, Ui};
 use pm_sdk::{AiRemoveEngine, AiRemoveRequest, MaskTarget, SubjectProtectMode};
 
 impl AiRemove {
@@ -24,12 +25,12 @@ impl AiRemove {
 
         line(ui, r.left_top(), r.left_bottom());
 
-        // Header bar (height 42px)
+        // Header bar (height 40px)
         ui.painter().text(
-            r.min + vec2(INSET, 21.0),
+            r.min + vec2(INSET, 20.0),
             Align2::LEFT_CENTER,
             tr("AI 消除"),
-            FontId::proportional(15.0),
+            style::medium_font(ui.ctx(), 14.5),
             p.text,
         );
         let state = if self.is_heavy_busy() {
@@ -102,67 +103,47 @@ impl AiRemove {
         }
 
         // Sub-mode switcher: 智能去杂物 | AI 祛路人
-        let tabs_rect = at(r, INSET, 46.0, content_width, 31.0);
-        card(ui, tabs_rect, p.raised, 6);
-        let tab_w = (tabs_rect.width() - 8.0) * 0.5;
-        for (idx, (mode, label)) in [
-            (SubMode::Object, "智能去杂物"),
-            (SubMode::Passerby, "AI 祛路人"),
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            let tab_rect = at(
-                tabs_rect,
-                3.0 + idx as f32 * (tab_w + 2.0),
-                3.0,
-                tab_w,
-                25.0,
-            );
-            if button(
-                ui,
-                tab_rect,
-                "",
-                label,
-                label,
-                if self.is_heavy_busy() {
-                    Look::Off
-                } else if self.mode == mode {
-                    Look::Segment
-                } else {
-                    Look::Flat
-                },
-            )
-            .clicked()
-                && !self.is_heavy_busy()
-                && self.mode != mode
-            {
-                if self.has_selection() {
-                    return Some(PanelEvent::RequestClose);
-                }
-                self.mode = mode;
-                self.erase_back = false;
-                self.cancel_gesture();
-                if mode == SubMode::Passerby && self.candidates.is_empty() {
-                    self.passerby_edit_mask = true;
-                    self.passerby_brush_add = true;
-                }
-                if let Some(preview) = self.build_preview_spec() {
-                    out = Some(PanelEvent::Submit(preview));
-                }
+        let tabs_rect = at(r, INSET, 44.0, content_width, 30.0);
+        let modes = [SubMode::Object, SubMode::Passerby];
+        let mut active_mode = if self.mode == SubMode::Object { 0 } else { 1 };
+        let switched = ui
+            .add_enabled_ui(!self.is_heavy_busy(), |ui| {
+                p.segmented(
+                    ui,
+                    tabs_rect,
+                    ui.id().with("ai-remove-mode"),
+                    &["智能去杂物", "AI 祛路人"],
+                    &mut active_mode,
+                )
+            })
+            .inner;
+        if switched {
+            let mode = modes[active_mode];
+            if self.has_selection() {
+                return Some(PanelEvent::RequestClose);
+            }
+            self.mode = mode;
+            self.erase_back = false;
+            self.cancel_gesture();
+            if mode == SubMode::Passerby && self.candidates.is_empty() {
+                self.passerby_edit_mask = true;
+                self.passerby_brush_add = true;
+            }
+            if let Some(preview) = self.build_preview_spec() {
+                out = Some(PanelEvent::Submit(preview));
             }
         }
 
         let history_top = r.height() - footer_height;
-        line(ui, r.min + vec2(0., 84.), r.min + vec2(r.width(), 84.));
+        line(ui, r.min + vec2(0., 82.), r.min + vec2(r.width(), 82.));
 
         // Scrollable content body
         let body_rect = at(
             r,
             INSET,
-            85.0,
+            83.0,
             r.width() - INSET - 2.0,
-            (history_top - 86.0).max(1.0),
+            (history_top - 84.0).max(1.0),
         );
         let mut body = ui.new_child(egui::UiBuilder::new().max_rect(body_rect));
         body.set_clip_rect(body_rect.with_min_x(r.left() + 2.));
@@ -482,11 +463,16 @@ impl AiRemove {
 
     fn subject_protect_card(&mut self, ui: &mut Ui, p: Palette) -> Option<PanelEvent> {
         let mut out = None;
+        let card_stroke = if p.light {
+            Stroke::new(1.0_f32, p.line_subtle)
+        } else {
+            Stroke::NONE
+        };
         egui::Frame::NONE
-            .fill(p.base)
-            .stroke((1.0, p.line))
-            .corner_radius(6.0)
-            .inner_margin(egui::Margin::symmetric(8, 6))
+            .fill(p.raised)
+            .stroke(card_stroke)
+            .corner_radius(style::R_MD)
+            .inner_margin(egui::Margin::symmetric(10, 8))
             .show(ui, |ui| {
                 let head = ui.allocate_space(vec2(ui.available_width(), 22.0)).1;
                 let resp = ui
@@ -803,11 +789,16 @@ impl AiRemove {
         }
 
         if self.passerby_scanned {
+            let card_stroke = if p.light {
+                Stroke::new(1.0_f32, p.line_subtle)
+            } else {
+                Stroke::NONE
+            };
             egui::Frame::NONE
-                .fill(p.base)
-                .stroke((1.0, p.line))
-                .corner_radius(6.0)
-                .inner_margin(egui::Margin::symmetric(8, 6))
+                .fill(p.raised)
+                .stroke(card_stroke)
+                .corner_radius(style::R_MD)
+                .inner_margin(egui::Margin::symmetric(10, 8))
                 .show(ui, |ui| {
                     let head = ui.allocate_space(vec2(ui.available_width(), 22.0)).1;
                     ui.painter().text(
@@ -985,18 +976,18 @@ impl AiRemove {
     }
 
     fn erase_back_section(&mut self, ui: &mut Ui, p: Palette) {
+        let stroke = if self.erase_back {
+            Stroke::new(1.0_f32, p.accent)
+        } else if p.light {
+            Stroke::new(1.0_f32, p.line_subtle)
+        } else {
+            Stroke::NONE
+        };
         egui::Frame::NONE
-            .fill(p.base)
-            .stroke((
-                1.0,
-                if self.erase_back {
-                    Color32::from_rgb(56, 189, 248)
-                } else {
-                    p.line
-                },
-            ))
-            .corner_radius(6.0)
-            .inner_margin(egui::Margin::symmetric(8, 6))
+            .fill(p.raised)
+            .stroke(stroke)
+            .corner_radius(style::R_MD)
+            .inner_margin(egui::Margin::symmetric(10, 8))
             .show(ui, |ui| {
                 adjust::switch(ui, "蒙版精修 · 擦回原图", &mut self.erase_back, None);
                 if self.erase_back {

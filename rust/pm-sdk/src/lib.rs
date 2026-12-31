@@ -99,8 +99,8 @@ pub use pm_ai::sam2::Sam2Point;
 pub use pm_ai::scene_seg::{SceneClass, SceneSegOutput, SceneSegmenter};
 pub use pm_engine::cube_lut::{BuiltinLutPreset, CubeLut3D};
 pub use pm_engine::local_pro_grading::{
-    LocalDetailParams, LocalLut3DRef, LocalPointColor, LocalProGradingBank, LocalProGradingRecord,
-    MAX_LOCAL_POINT_COLORS,
+    LocalBlendMode, LocalDetailParams, LocalLut3DRef, LocalPointColor, LocalProGradingBank,
+    LocalProGradingRecord, MAX_LOCAL_POINT_COLORS,
 };
 pub use pm_ai::warp::{BodyFeatureSupport, BodySupportReport, BodySupportStatus};
 

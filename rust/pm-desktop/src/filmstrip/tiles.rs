@@ -3,16 +3,21 @@ use crate::{
     i18n::{is_en, tr},
     icons::paint,
     library::widgets::{target, truncate, Palette},
+    style,
     widgets::at,
 };
 use egui::{
-    self, pos2, vec2, Align2, Color32, CornerRadius, FontId, Rect, StrokeKind, Ui, UiBuilder,
+    self, pos2, vec2, Align2, Color32, CornerRadius, FontId, Rect, Stroke, StrokeKind, Ui,
+    UiBuilder,
 };
 use pm_engine::project::PhotoEntry;
 use std::{
     collections::{HashMap, HashSet},
     path::{Path, PathBuf},
-    sync::mpsc,
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        mpsc, Arc,
+    },
 };
 
 type Thumb = Result<egui::ColorImage, String>;
@@ -23,6 +28,7 @@ const MAX_THUMB_CACHE: usize = 1024;
 const TARGET_THUMB_CACHE: usize = 896;
 
 type ThumbJob = (
+    u64,
     PathBuf,
     Option<pm_sdk::BackgroundCacheHandle>,
     mpsc::Sender<Thumb>,
@@ -30,7 +36,8 @@ type ThumbJob = (
 );
 
 struct ThumbPool {
-    queue: std::sync::Arc<(
+    generation: Arc<AtomicU64>,
+    queue: Arc<(
         std::sync::Mutex<std::collections::VecDeque<ThumbJob>>,
         std::sync::Condvar,
     )>,
@@ -40,14 +47,16 @@ impl ThumbPool {
     fn global() -> &'static Self {
         static POOL: std::sync::OnceLock<ThumbPool> = std::sync::OnceLock::new();
         POOL.get_or_init(|| {
-            let queue = std::sync::Arc::new((
+            let generation = Arc::new(AtomicU64::new(1));
+            let queue = Arc::new((
                 std::sync::Mutex::new(std::collections::VecDeque::<ThumbJob>::with_capacity(
                     MAX_THUMB_QUEUE,
                 )),
                 std::sync::Condvar::new(),
             ));
             for i in 0..MAX_CONCURRENT_DECODES {
-                let q = std::sync::Arc::clone(&queue);
+                let q = Arc::clone(&queue);
+                let g = Arc::clone(&generation);
                 let _ = std::thread::Builder::new()
                     .name(format!("pm-thumb-{i}"))
                     .spawn(move || loop {
@@ -60,19 +69,26 @@ impl ThumbPool {
                                 guard = q.1.wait(guard).unwrap_or_else(|e| e.into_inner());
                             }
                         };
-                        let (path, cache, tx, ctx) = job;
+                        let (job_gen, path, cache, tx, ctx) = job;
+                        if g.load(Ordering::Acquire) != job_gen {
+                            continue;
+                        }
                         let _ = tx.send(thumbnail(&path, cache).map_err(|e| e.to_string()));
                         ctx.request_repaint();
                     });
             }
-            ThumbPool { queue }
+            ThumbPool { generation, queue }
         })
+    }
+
+    fn next_generation(&self) -> u64 {
+        self.generation.fetch_add(1, Ordering::AcqRel) + 1
     }
 
     fn enqueue(&self, job: ThumbJob) {
         let mut guard = self.queue.0.lock().unwrap_or_else(|e| e.into_inner());
         while guard.len() >= MAX_THUMB_QUEUE {
-            if let Some((_, _, old_tx, _)) = guard.pop_front() {
+            if let Some((_, _, _, old_tx, _)) = guard.pop_front() {
                 drop(old_tx);
             }
         }
@@ -81,11 +97,22 @@ impl ThumbPool {
     }
 }
 
-#[derive(Default)]
 pub(super) struct Thumbnails {
+    generation: u64,
     images: HashMap<PathBuf, (u64, Result<egui::TextureHandle, String>)>,
     pending: HashMap<PathBuf, mpsc::Receiver<Thumb>>,
     frame_clock: u64,
+}
+
+impl Default for Thumbnails {
+    fn default() -> Self {
+        Self {
+            generation: ThumbPool::global().next_generation(),
+            images: HashMap::new(),
+            pending: HashMap::new(),
+            frame_clock: 0,
+        }
+    }
 }
 
 fn thumbnail(
@@ -152,6 +179,7 @@ pub(super) fn is_photo_edited(photo: &PhotoEntry) -> bool {
         || p.dehaze != 0.
         || p.bw_enabled != 0.
         || p.profile_id != 0.
+        || p.is_relight_active()
 }
 
 impl Thumbnails {
@@ -209,7 +237,13 @@ impl Thumbnails {
             return;
         }
         let (tx, rx) = mpsc::channel();
-        ThumbPool::global().enqueue((path.to_owned(), cache.cloned(), tx, ctx.clone()));
+        ThumbPool::global().enqueue((
+            self.generation,
+            path.to_owned(),
+            cache.cloned(),
+            tx,
+            ctx.clone(),
+        ));
         self.pending.insert(path.to_owned(), rx);
     }
 
@@ -284,6 +318,8 @@ impl Filmstrip {
             .unwrap_or_default()
             .to_string_lossy()
             .into_owned();
+        let stacked_raw_jpeg = self.view.is_stacked_raw(index);
+        let burst_stack = self.culling.burst_stack_info(&photo_path);
         let edited = is_photo_edited(photo);
         let is_exported = exported.contains(&photo_path);
         let flag = Flag::get(doc, index);
@@ -292,17 +328,24 @@ impl Filmstrip {
         let current = index == active;
         let selected = !current && self.selected.binary_search(&index).is_ok();
         let hot = ui.rect_contains_pointer(r);
-        let body = target(ui, r, &name, true);
-        let border = if current || selected {
-            p.accent
-        } else if hot {
-            p.strong
-        } else if grid {
-            p.line_subtle
+        let hit_rect = if grid {
+            Rect::from_min_max(r.min, egui::pos2(r.max.x, r.bottom() - 32.))
         } else {
-            p.line_subtle
+            r
         };
-        let radius = if grid { 8 } else { 4 };
+        let body = target(ui, hit_rect, &name, true);
+        let stroke = if current {
+            Stroke::new(2.0_f32, p.photo_active_border)
+        } else if selected {
+            Stroke::new(1.5_f32, p.accent)
+        } else if hot {
+            Stroke::new(1.0_f32, p.strong)
+        } else if p.light || grid {
+            Stroke::new(1.0_f32, p.line_subtle)
+        } else {
+            Stroke::NONE
+        };
+        let radius = if grid { style::R_MD } else { style::R_XS };
         let painter = ui.painter();
         painter.rect(
             r,
@@ -314,7 +357,7 @@ impl Filmstrip {
             } else {
                 p.stage
             },
-            (if current { 2. } else { 1. }, border),
+            stroke,
             StrokeKind::Inside,
         );
         let mut image = r.shrink(2.);
@@ -332,21 +375,16 @@ impl Filmstrip {
             CornerRadius::same(2)
         };
         let thumb = self.thumbs.get(ui.ctx(), &photo_path, self.cache.as_ref());
-        let tint = if flag == Flag::Rejected {
-            Color32::from_white_alpha(115)
-        } else {
-            Color32::WHITE
-        };
         if let Some(Ok(tex)) = thumb {
             let scale = (image.size() / tex.size_vec2()).min_elem();
             let fitted = Rect::from_center_size(image.center(), tex.size_vec2() * scale);
-            painter.rect_filled(image, corners, p.stage);
+            painter.rect_filled(image, corners, p.gallery_well);
             painter.add(
-                egui::epaint::RectShape::filled(fitted, corners, tint)
+                egui::epaint::RectShape::filled(fitted, corners, Color32::WHITE)
                     .with_texture(tex.id(), Rect::from_min_max(pos2(0., 0.), pos2(1., 1.))),
             );
         } else {
-            painter.rect_filled(image, corners, p.base);
+            painter.rect_filled(image, corners, p.gallery_well);
             let s = if grid { 24. } else { 20. };
             paint(
                 painter,
@@ -355,6 +393,10 @@ impl Filmstrip {
                 p.muted,
             );
         }
+        if flag == Flag::Rejected {
+            painter.rect_filled(image, corners, Color32::from_black_alpha(107));
+        }
+        let glass_bg = Color32::from_rgba_unmultiplied(16, 16, 20, 192);
         let badge_text = (pos + 1).to_string();
         let badge_w = badge_text.len() as f32 * 6. + if grid { 12. } else { 8. };
         let badge = if grid {
@@ -362,32 +404,40 @@ impl Filmstrip {
         } else {
             at(image, 2., image.height() - 14., badge_w, 12.)
         };
-        painter.rect_filled(
-            badge,
-            4,
-            Color32::from_black_alpha(if grid { 179 } else { 153 }),
-        );
+        painter.rect_filled(badge, style::R_XS, glass_bg);
         painter.text(
             badge.center(),
             Align2::CENTER_CENTER,
             badge_text,
             FontId::monospace(10.),
-            Color32::WHITE,
+            Color32::from_rgb(240, 240, 245),
         );
         if grid {
             let mut pill_x = badge.right() + 4.;
+            if stacked_raw_jpeg {
+                let rj = Rect::from_min_size(pos2(pill_x, badge.top()), vec2(44., 19.));
+                painter.rect_filled(rj, style::R_XS, glass_bg);
+                painter.text(
+                    rj.center(),
+                    Align2::CENTER_CENTER,
+                    "RAW+J",
+                    FontId::monospace(9.5),
+                    Color32::from_rgb(147, 197, 253),
+                );
+                pill_x = rj.right() + 4.;
+            }
             if edited {
                 let ep = Rect::from_min_size(
                     pos2(pill_x, badge.top()),
                     vec2(if is_en() { 40. } else { 32. }, 19.),
                 );
-                painter.rect_filled(ep, 4, Color32::from_black_alpha(179));
+                painter.rect_filled(ep, style::R_XS, glass_bg);
                 painter.text(
                     ep.center(),
                     Align2::CENTER_CENTER,
                     tr("已修"),
                     FontId::proportional(10.),
-                    p.gold,
+                    Color32::from_rgb(228, 196, 128),
                 );
                 pill_x = ep.right() + 4.;
             }
@@ -396,26 +446,26 @@ impl Filmstrip {
                     pos2(pill_x, badge.top()),
                     vec2(if is_en() { 52. } else { 42. }, 19.),
                 );
-                painter.rect_filled(xp, 4, Color32::from_black_alpha(190));
+                painter.rect_filled(xp, style::R_XS, glass_bg);
                 painter.text(
                     xp.center(),
                     Align2::CENTER_CENTER,
                     tr("已导出"),
                     FontId::proportional(10.),
-                    p.success,
+                    Color32::from_rgb(167, 243, 208),
                 );
             }
         } else {
             // Compact filmstrip rating pill next to index number.
             if rating > 0 {
                 let star_r = Rect::from_min_size(pos2(badge.right() + 2., badge.top()), vec2(22., 12.));
-                painter.rect_filled(star_r, 4, Color32::from_black_alpha(165));
+                painter.rect_filled(star_r, style::R_XS, glass_bg);
                 painter.text(
                     star_r.center(),
                     Align2::CENTER_CENTER,
                     format!("★{rating}"),
                     FontId::proportional(9.),
-                    p.gold,
+                    Color32::from_rgb(228, 196, 128),
                 );
             }
             // Bottom-right status dots: exported (green check) + edited (gold dot).
@@ -571,7 +621,7 @@ impl Filmstrip {
                 context_action = Some(Action::PasteSettings);
                 ui.close_menu();
             }
-            if total_photos > 1 && ui.button(tr("同步配置…    Ctrl + Shift + S")).clicked() {
+            if total_photos > 1 && ui.button(tr("同步设置…    Ctrl + Shift + S")).clicked() {
                 context_action = Some(Action::Sync);
                 ui.close_menu();
             }
@@ -676,7 +726,11 @@ impl Filmstrip {
                 body.clone().on_hover_text(name.as_str());
             }
             let rating_rect = at(r, 10., r.height() - 28., 98., 18.);
-            let changed = self.stars(ui, p, doc, index, rating_rect, false);
+            let changed = if rating > 0 || hot || ui.rect_contains_pointer(rating_rect) {
+                self.stars(ui, p, doc, index, rating_rect, false)
+            } else {
+                None
+            };
             let label_w = if is_en() { 48. } else { 32. };
             let label = at(r, r.width() - label_w - 10., r.height() - 29., label_w, 19.);
             let title = "点击切换入选 / 淘汰 / 待定";
@@ -704,7 +758,54 @@ impl Filmstrip {
                 return changed;
             }
         }
-        if body.clicked() {
+        if let Some((gid, gsize, expanded)) = burst_stack {
+            let label = if expanded {
+                if is_en() {
+                    format!("−Burst ×{gsize}")
+                } else {
+                    format!("收起 ×{gsize}")
+                }
+            } else if is_en() {
+                format!("Burst ×{gsize}")
+            } else {
+                format!("连拍 ×{gsize}")
+            };
+            let bw = label.chars().count() as f32 * if grid { 7.5 } else { 6.5 } + 10.;
+            let br = if grid {
+                Rect::from_min_size(pos2(image.right() - bw - 34., badge.top()), vec2(bw, 19.))
+            } else {
+                Rect::from_min_size(pos2(badge.right() + 3., badge.top()), vec2(bw, 13.))
+            };
+            let burst_resp = target(ui, br, &label, true).on_hover_text(tr(
+                "点击展开或折叠该连拍组",
+            ));
+            painter.rect_filled(
+                br,
+                style::R_XS,
+                if burst_resp.hovered() {
+                    p.accent
+                } else {
+                    glass_bg
+                },
+            );
+            painter.text(
+                br.center(),
+                Align2::CENTER_CENTER,
+                label,
+                FontId::proportional(if grid { 10. } else { 9. }),
+                if burst_resp.hovered() {
+                    p.on_accent
+                } else {
+                    Color32::from_rgb(228, 196, 128)
+                },
+            );
+            if burst_resp.clicked() {
+                self.culling.toggle_burst_group_expanded(gid);
+                ui.ctx().request_repaint();
+                return None;
+            }
+        }
+        if body.clicked() && !remove.hovered() {
             self.select(ui, active, pos, grid && body.double_clicked())
         } else {
             None

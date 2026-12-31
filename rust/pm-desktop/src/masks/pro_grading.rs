@@ -9,7 +9,7 @@ use egui::{pos2, vec2, Align2, Color32, FontId, Pos2, Rect, Stroke, Ui};
 use pm_engine::{
     cube_lut::BUILTIN_LOCAL_LUT_PRESETS,
     local_pro_grading::{
-        LocalDetailParams, LocalLut3DRef, LocalPointColor, LocalProGradingRecord,
+        LocalBlendMode, LocalDetailParams, LocalLut3DRef, LocalPointColor, LocalProGradingRecord,
         MAX_LOCAL_POINT_COLORS,
     },
     point_color::PointColor,
@@ -478,6 +478,27 @@ pub(super) fn detail_section(ui: &mut Ui, record: usize, detail: &mut LocalDetai
             0.0,
             0,
         );
+    });
+    changed
+}
+
+pub(super) fn blend_mode_section(
+    ui: &mut Ui,
+    record: usize,
+    mode: &mut LocalBlendMode,
+) -> bool {
+    let mut val = (*mode as u8) as f32;
+    let labels = ["正常", "明度", "颜色", "柔光", "正片叠底", "滤色"];
+    let mut changed = false;
+    ui.push_id(("local-blend-mode", record), |ui| {
+        if crate::adjust::select(ui, "混合模式", &mut val, &labels) {
+            let idx = (val.round() as usize).min(LocalBlendMode::ALL.len() - 1);
+            let next = LocalBlendMode::ALL[idx];
+            if *mode != next {
+                *mode = next;
+                changed = true;
+            }
+        }
     });
     changed
 }

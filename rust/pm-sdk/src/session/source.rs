@@ -94,7 +94,7 @@ impl Session {
                 Some(Err(error)) => anyhow::bail!("{error:#}"),
                 None => None,
             };
-            Self::check_raw_source(&config, engine, raw_meta.is_some())
+            Self::check_raw_source_for(&config, engine, raw_meta.is_some(), Some(&path))
         };
         let ready = if raw_meta.is_some() && config.backend != Backend::Cpu {
             let (loaded, ready) = rayon::join(|| engine.load_source(&decoded), readiness);

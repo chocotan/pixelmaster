@@ -295,26 +295,42 @@ fn push_unique_query(out: &mut Vec<String>, s: String) {
 
 fn build_lens_query_candidates(meta: &RawOpticalMeta) -> Vec<String> {
     let raw = meta.lens_model.trim();
-    if raw.is_empty() {
+    let nikon_id_name = if meta.camera_make.to_ascii_lowercase().contains("nikon") {
+        crate::optical::nikon_lens_id::lookup_nikon_lens(meta.lens_id, meta.focal_mm)
+    } else {
+        None
+    };
+    let looks_numeric_or_hex = raw.is_empty()
+        || raw.chars().all(|c| c.is_ascii_hexdigit() || c.is_ascii_whitespace() || c == '.');
+    let primary_raw = if looks_numeric_or_hex {
+        nikon_id_name.as_deref().unwrap_or(raw)
+    } else {
+        raw
+    };
+    if primary_raw.is_empty() {
         return Vec::new();
     }
     let mut out: Vec<String> = Vec::new();
 
-    let norm = normalize_lens_query(raw);
+    let norm = normalize_lens_query(primary_raw);
     let lens_maker = normalize_maker(&meta.lens_make);
     let cam_maker = normalize_maker(&meta.camera_make);
 
-    push_unique_query(&mut out, raw.to_string());
+    push_unique_query(&mut out, primary_raw.to_string());
     push_unique_query(&mut out, norm.clone());
+    if let Some(nikon_name) = &nikon_id_name {
+        push_unique_query(&mut out, nikon_name.clone());
+        push_unique_query(&mut out, normalize_lens_query(nikon_name));
+    }
 
     // Prepend lens_make (or camera_make if lens_make is absent and model lacks maker).
     let norm_lower = norm.to_ascii_lowercase();
     if !lens_maker.is_empty() && !norm_lower.contains(&lens_maker.to_ascii_lowercase()) {
         push_unique_query(&mut out, format!("{lens_maker} {norm}"));
-        push_unique_query(&mut out, format!("{lens_maker} {raw}"));
+        push_unique_query(&mut out, format!("{lens_maker} {primary_raw}"));
     } else if !cam_maker.is_empty() && !norm_lower.contains(&cam_maker.to_ascii_lowercase()) {
         push_unique_query(&mut out, format!("{cam_maker} {norm}"));
-        push_unique_query(&mut out, format!("{cam_maker} {raw}"));
+        push_unique_query(&mut out, format!("{cam_maker} {primary_raw}"));
     }
 
     // Strip common trailing single-token mount suffixes (`E`, `FE`, `Z`, `RF`, `X`, `L`, `M`, `F`)
@@ -388,11 +404,40 @@ fn lens_focal_compatible(lens: &Lens, focal_mm: f32) -> bool {
     if !focal_mm.is_finite() || focal_mm <= 0.0 {
         return true;
     }
-    if lens.focal_min > 0.0 && focal_mm < lens.focal_min * 0.92 {
+    if lens.focal_min > 0.0 && focal_mm < lens.focal_min * 0.92 - 1.5 {
         return false;
     }
-    if lens.focal_max > 0.0 && focal_mm > lens.focal_max * 1.08 {
+    let fmax = lens.focal_max.max(lens.focal_min);
+    if fmax > 0.0 && focal_mm > fmax * 1.08 + 1.5 {
         return false;
+    }
+    true
+}
+
+/// Reject wrong fuzzy Lensfun matches whose focal range/prime type or zoom/aperture signature
+/// contradicts the actual shot metadata or lens model string.
+pub fn passes_shot_lens_check(lens: &Lens, meta: &RawOpticalMeta, queries: &[String]) -> bool {
+    if !lens_focal_compatible(lens, meta.focal_mm) {
+        return false;
+    }
+    let query_is_zoom = queries.iter().any(|q| {
+        q.split(|c: char| !c.is_ascii_digit() && c != '-')
+            .any(|tok| {
+                tok.split_once('-').is_some_and(|(a, b)| {
+                    a.parse::<f32>().is_ok() && b.parse::<f32>().is_ok()
+                })
+            })
+    });
+    let lens_is_prime = lens.focal_min > 0.0
+        && (lens.focal_max <= 0.0 || (lens.focal_max - lens.focal_min).abs() < 1.0);
+    if query_is_zoom && lens_is_prime {
+        return false;
+    }
+    if meta.max_aperture.is_finite() && meta.max_aperture > 0.0 && lens.aperture_min > 0.0 {
+        if meta.max_aperture + 0.8 < lens.aperture_min {
+            // Shot wide-open faster than the candidate lens's brightest possible f-stop?
+            return false;
+        }
     }
     true
 }
@@ -516,7 +561,7 @@ pub fn find_best_camera_and_lens(
     for (cand_idx, cand) in candidates.iter().enumerate() {
         let fc = FuzzyStrCmp::new(cand, false);
         for (rank, lens) in db.find_lenses(camera, cand).into_iter().take(8).enumerate() {
-            if !lens_has_any_calibration(lens) || !lens_focal_compatible(lens, meta.focal_mm) {
+            if !lens_has_any_calibration(lens) || !passes_shot_lens_check(lens, meta, &candidates) {
                 continue;
             }
             let exact_bonus = if lens.model.eq_ignore_ascii_case(cand) { 60 } else { 0 };
@@ -548,7 +593,7 @@ pub fn find_best_camera_and_lens(
         for lens in &db.lenses {
             if !lens_has_any_calibration(lens)
                 || !lens_matches_mount(db, lens, camera)
-                || !lens_focal_compatible(lens, meta.focal_mm)
+                || !passes_shot_lens_check(lens, meta, &candidates)
             {
                 continue;
             }
@@ -584,7 +629,7 @@ pub fn find_best_camera_and_lens(
         for cand in candidates.iter().take(4) {
             let fc = FuzzyStrCmp::new(cand, true);
             for lens in db.find_lenses(None, cand).into_iter().take(6) {
-                if !lens_has_any_calibration(lens) || !lens_focal_compatible(lens, meta.focal_mm) {
+                if !lens_has_any_calibration(lens) || !passes_shot_lens_check(lens, meta, &candidates) {
                     continue;
                 }
                 let s = fc.compare(&lens.model);

@@ -74,6 +74,10 @@ mod overlay_request_tests {
 }
 
 impl Session {
+    pub fn sample_lens_blur_depth(&self, uv_x: f64, uv_y: f64) -> f32 {
+        crate::overlays::lens_blur::sample_depth_at_uv(self, uv_x, uv_y)
+    }
+
     pub fn local_overlay(&self, mask: u32, semantic: u32) -> Result<Option<OverlayFrame>> {
         self.local_overlay_impl(mask, semantic, self.sync.last_params.as_ref(), None)
     }

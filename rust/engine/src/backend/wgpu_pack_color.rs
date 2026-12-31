@@ -43,9 +43,9 @@ pub(super) fn pack(
             u8::from(p.bw_enabled > 0.5) as f32,
         ],
         calibration_sat: [
-            p.calib_rs,
-            p.calib_gs,
-            p.calib_bs,
+            if p.calibration_version >= 1 { 0.0 } else { p.calib_rs },
+            if p.calibration_version >= 1 { 0.0 } else { p.calib_gs },
+            if p.calibration_version >= 1 { 0.0 } else { p.calib_bs },
             if p.color_match_strength > 1e-4 {
                 (p.color_match_skin_protect / 100.0).clamp(0.0, 1.0)
             } else {
@@ -80,6 +80,7 @@ pub(super) fn pack(
             result.grade_control[0] = 1.0;
         }
     }
+    result.grading[0][3] = u8::from(p.grain_version >= 1) as f32;
     for (i, value) in p.bw_mix.into_iter().enumerate() {
         result.bw_mix[i / 4][i % 4] = value.clamp(-100.0, 100.0) / 100.0;
     }

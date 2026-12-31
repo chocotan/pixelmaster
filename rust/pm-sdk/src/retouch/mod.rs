@@ -190,7 +190,7 @@ pub trait GpuDeltaAtlasBridge: Send + Sync {
 pub(crate) struct RetouchRuntime {
     models: [Arc<Mutex<Option<RetouchEndpointModel>>>; COUNT],
     model_lru: Vec<usize>,
-    caches: [Option<Cache>; 4],
+    caches: Box<[Option<Cache>; 4]>,
     region_caches: Vec<Cache>,
     feature_delta_cache: HashMap<FeatureDeltaKey, Arc<Vec<features::CachedFeatureDelta512>>>,
     partial_feature_deltas: HashMap<FeatureDeltaKey, Vec<features::CachedFeatureDelta512>>,
@@ -226,7 +226,7 @@ macro_rules! init_retouch_runtime {
         RetouchRuntime {
             models: std::array::from_fn(|_| Arc::new(Mutex::new(None))),
             model_lru: Vec::new(),
-            caches: [const { None }; 4],
+            caches: vec![None, None, None, None].into_boxed_slice().try_into().ok().unwrap(),
             region_caches: Vec::new(),
             feature_delta_cache: HashMap::new(),
             partial_feature_deltas: HashMap::new(),

@@ -141,6 +141,42 @@ impl SourcePyramid {
         })
     }
 
+    /// Construct directly from host-validated finite non-negative RGBA-f16 bytes
+    /// (for RAW decodes generated via finite `u16_to_f16_lut` + unit alpha),
+    /// eliminating the 360 MiB sanitize reallocation and LUT rescan.
+    pub fn from_pre_sanitized(
+        width: u32,
+        height: u32,
+        pixels: &[u8],
+        encoding: SourceEncoding,
+        alpha_wide: bool,
+    ) -> Result<Self> {
+        RenderExtent::source(width, height)?;
+        ensure!(
+            pixels.len() as u64 == u64::from(width) * u64::from(height) * 8,
+            "source must contain exactly width * height * 8 RGBA f16 little-endian bytes"
+        );
+        let cached_alpha = OnceLock::new();
+        let _ = cached_alpha.set(alpha_wide);
+        Ok(Self {
+            host: Arc::from(pixels),
+            width,
+            height,
+            encoding,
+            identity: (NEXT_SOURCE.fetch_add(1, Ordering::Relaxed), 1),
+            mips: Vec::new(),
+            reader: None,
+            generation: 0,
+            linear_mips: Vec::new(),
+            alpha_wide,
+            raw_host: None,
+            lazy_blend: None,
+            cached_tone_stats: Arc::new(std::sync::Mutex::new(None)),
+            cached_alpha_wide: Arc::new(cached_alpha),
+            cached_reduced_sources: Arc::new(std::sync::Mutex::new(Vec::new())),
+        })
+    }
+
     pub fn upload_proxies(
         &mut self,
         device: &wgpu::Device,
@@ -212,16 +248,27 @@ impl SourcePyramid {
             }
             ensure!(self.width.max(self.height) <= MAX_PROXY_DIMENSION,
                 "large source upload requires bounded GPU source proxies");
-            let (mut width, mut height) = (self.width, self.height);
-            let mut linear = self.linear_level(0);
-            loop {
-                let key = TextureKey { width, height, format: wgpu::TextureFormat::Rgba16Float };
-                let bytes: Vec<u8> = linear.iter().flatten()
-                    .flat_map(|value| f16::from_f32(value.min(65504.0)).to_le_bytes())
-                    .collect();
-                write(key, &bytes, 8)?;
-                if width == 1 && height == 1 { break; }
-                (linear, width, height) = downsample(&linear, width, height);
+            // Upload Mip 0 directly without a full-resolution `linear_level(0)` allocation:
+            // LinearSrgb already sits in `self.host`, while GammaSrgb uses parallel LUT rows.
+            let mip0_key = TextureKey { width: self.width, height: self.height, format: wgpu::TextureFormat::Rgba16Float };
+            if self.encoding == SourceEncoding::LinearSrgb {
+                write(mip0_key, &self.host, 8)?;
+            } else {
+                let mip0 = self.host_reduced_source(0, false)?;
+                write(mip0_key, &mip0.bytes, 8)?;
+            }
+            if self.width > 1 || self.height > 1 {
+                let first = self.host_reduced_source(1, true)?;
+                let (mut width, mut height) = (first.width, first.height);
+                let mut linear: Vec<[f32; 4]> =
+                    bytemuck::cast_slice::<u8, [f32; 4]>(&first.bytes).to_vec();
+                loop {
+                    let key = TextureKey { width, height, format: wgpu::TextureFormat::Rgba16Float };
+                    let bytes = pack_f16_rgba_parallel(&linear);
+                    write(key, &bytes, 8)?;
+                    if width == 1 && height == 1 { break; }
+                    (linear, width, height) = downsample(&linear, width, height);
+                }
             }
             Ok(())
         })();
@@ -629,6 +676,31 @@ fn write_pixel_bytes(px: [f32; 4], dst: &mut [u8], wide: bool) {
             out.copy_from_slice(&f16::from_f32(value.min(65504.0)).to_le_bytes());
         }
     }
+}
+
+pub(crate) fn pack_f16_rgba_parallel(pixels: &[[f32; 4]]) -> Vec<u8> {
+    let mut out = vec![0u8; pixels.len() * 8];
+    let threads = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(4)
+        .min(8);
+    if pixels.len() >= 16384 && threads > 1 {
+        let chunk_px = pixels.len().div_ceil(threads);
+        std::thread::scope(|s| {
+            for (src, dst) in pixels.chunks(chunk_px).zip(out.chunks_mut(chunk_px * 8)) {
+                s.spawn(move || {
+                    for (px, slot) in src.iter().zip(dst.chunks_exact_mut(8)) {
+                        write_pixel_bytes(*px, slot, false);
+                    }
+                });
+            }
+        });
+    } else {
+        for (px, slot) in pixels.iter().zip(out.chunks_exact_mut(8)) {
+            write_pixel_bytes(*px, slot, false);
+        }
+    }
+    out
 }
 
 pub(crate) fn average(pixels: [[f32; 4]; 4]) -> [f32; 4] {

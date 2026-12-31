@@ -18,7 +18,7 @@ use rfd::FileDialog;
 
 use super::{
     slider::ResetSlider,
-    widgets::{box_fill, row, Palette},
+    widgets::{row, Palette},
 };
 
 const CL_STATUS_ID: &str = "pm-creative-look-status";
@@ -250,16 +250,24 @@ pub(super) fn section(ui: &mut Ui, photo: &mut PhotoEntry, info: &LoadedPhotoInf
             vec2(bw, 19.0),
         );
         let fill = if entry.source == CreativeLookSource::InCamera {
-            palette.accent.gamma_multiply(0.16)
+            palette.chip_selected_bg
         } else {
-            palette.inset
+            palette.chip_bg
         };
         let stroke = if entry.source == CreativeLookSource::InCamera {
-            palette.accent.gamma_multiply(0.55)
+            egui::Stroke::new(1.0_f32, palette.chip_selected_border)
+        } else if palette.light {
+            egui::Stroke::new(1.0_f32, palette.line_subtle)
         } else {
-            palette.line
+            egui::Stroke::NONE
         };
-        box_fill(ui, badge_rect, fill, stroke);
+        ui.painter().rect(
+            badge_rect,
+            crate::style::R_XS,
+            fill,
+            stroke,
+            egui::StrokeKind::Inside,
+        );
         ui.painter().galley(
             egui::pos2(
                 badge_rect.center().x - galley.size().x * 0.5,

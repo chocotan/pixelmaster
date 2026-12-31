@@ -16,7 +16,7 @@ fn parameters(size: [u32; 2]) -> RenderParams {
             luminance_amount: 0., chroma_amount: 0., luminance_detail: 50.,
             luminance_contrast: 0., color_detail: 50., color_smoothness: 50.,
             dehaze: 0., tone_high_ev: 0., input_origin: [0; 2], padding: [0; 2],
-        } }
+        }, ..Default::default() }
 }
 struct FloatSource;
 impl crate::export::SourceReader for FloatSource {

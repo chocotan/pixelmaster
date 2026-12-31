@@ -1090,66 +1090,100 @@ pub(crate) fn find_best_source_offset_with(w: u32, h: u32, stroke: &RepairStroke
     let mut best_score = f32::INFINITY;
     let mut best_dx = (2.4 * search_r).min(wf * 0.25);
     let mut best_dy = 0.0f32;
+    let g_step = (r * 0.18).clamp(1.0, 4.0);
+
+    let mut eval_candidate = |dx: f32, dy: f32, min_clear: f32| -> anyhow::Result<Option<f32>> {
+        let sx = cx + dx;
+        let sy = cy + dy;
+        if sx - r * 1.1 < 1.0
+            || sy - r * 1.1 < 1.0
+            || sx + r * 1.1 >= wf - 1.0
+            || sy + r * 1.1 >= hf - 1.0
+            || dist_to_polyline(sx, sy, &stroke_px) < min_clear
+        {
+            return Ok(None);
+        }
+        let mut ring_pairs = Vec::with_capacity(target_ring.len());
+        let mut cand_luma_sum = 0.0f32;
+        for &(ox, oy, tc) in &target_ring {
+            let sc = sample(sx + ox, sy + oy)?;
+            cand_luma_sum += linear_luma(sc);
+            ring_pairs.push((tc, sc));
+        }
+        let cand_mean = cand_luma_sum / ring_pairs.len().max(1) as f32;
+        let luma_shift = target_mean - cand_mean;
+        let mut err = 0.0f32;
+        for (tc, sc) in ring_pairs {
+            let d0 = (tc[0] - linear_luma(tc)) - (sc[0] - linear_luma(sc));
+            let d1 = (tc[1] - linear_luma(tc)) - (sc[1] - linear_luma(sc));
+            let d2 = (tc[2] - linear_luma(tc)) - (sc[2] - linear_luma(sc));
+            let dl_pair = (linear_luma(tc) - (linear_luma(sc) + luma_shift)) * 0.5;
+            err += d0 * d0 + d1 * d1 + d2 * d2 + dl_pair * dl_pair;
+        }
+        let mut inner_pen = 0.0f32;
+        let mut grad_pen = 0.0f32;
+        for &ir in &inner_radii {
+            for b in 0..12 {
+                let bang = (b as f32) * std::f32::consts::TAU / 12.0;
+                let px = sx + bang.cos() * ir;
+                let py = sy + bang.sin() * ir;
+                let sc = sample(px, py)?;
+                let dl = linear_luma(sc) - cand_mean;
+                inner_pen += dl * dl;
+                let sc_x = sample(px + g_step, py)?;
+                let sc_y = sample(px, py + g_step)?;
+                let gx = linear_luma(sc_x) - linear_luma(sc);
+                let gy = linear_luma(sc_y) - linear_luma(sc);
+                grad_pen += gx * gx + gy * gy;
+            }
+        }
+        let exposure_pen = luma_shift * luma_shift * 0.25;
+        Ok(Some(err + inner_pen * 0.5 + grad_pen * 0.85 + exposure_pen))
+    };
 
     let mut candidate_dists = Vec::with_capacity(6);
     if stroke_px.len() > 1 && max_span > r * 1.8 {
-        candidate_dists.extend_from_slice(&[1.8 * r, 2.6 * r, 3.6 * r]);
+        candidate_dists.extend_from_slice(&[2.1 * r, 2.8 * r, 3.6 * r]);
     }
     for dm in [2.2f32, 3.0, 4.0] {
         candidate_dists.push(dm * search_r);
     }
-    for dist in candidate_dists {
-        for a in 0..ANGLES {
-            let ang = (a as f32) * std::f32::consts::TAU / ANGLES as f32;
-            let dx = ang.cos() * dist;
-            let dy = ang.sin() * dist;
-            let sx = cx + dx;
-            let sy = cy + dy;
-            if sx - r * 1.1 < 1.0
-                || sy - r * 1.1 < 1.0
-                || sx + r * 1.1 >= wf - 1.0
-                || sy + r * 1.1 >= hf - 1.0
-            {
-                continue;
-            }
-            // Reject candidates whose patch overlaps the stroke's own damaged region.
-            if dist_to_polyline(sx, sy, &stroke_px) < r * 1.45 {
-                continue;
-            }
-            let mut err = 0.0f32;
-            for &(ox, oy, tc) in &target_ring {
-                let sc = sample(sx + ox, sy + oy)?;
-                let d0 = tc[0] - sc[0];
-                let d1 = tc[1] - sc[1];
-                let d2 = tc[2] - sc[2];
-                err += d0 * d0 + d1 * d1 + d2 * d2;
-            }
-            // Prefer smooth interiors that match target border luminance AND penalize strong
-            // internal edges (avoids copying eyebrows, eyelashes, or crisp clothing seams).
-            let mut inner_pen = 0.0f32;
-            let mut grad_pen = 0.0f32;
-            let g_step = (r * 0.18).clamp(1.0, 4.0);
-            for &ir in &inner_radii {
-                for b in 0..12 {
-                    let bang = (b as f32) * std::f32::consts::TAU / 12.0;
-                    let px = sx + bang.cos() * ir;
-                    let py = sy + bang.sin() * ir;
-                    let sc = sample(px, py)?;
-                    let dl = linear_luma(sc) - target_mean;
-                    inner_pen += dl * dl;
-                    let sc_x = sample(px + g_step, py)?;
-                    let sc_y = sample(px, py + g_step)?;
-                    let gx = linear_luma(sc_x) - linear_luma(sc);
-                    let gy = linear_luma(sc_y) - linear_luma(sc);
-                    grad_pen += gx * gx + gy * gy;
+    // Prefer zero self-overlap (center clearance >= 2.05 * r); fall back to 1.45 * r on small canvases.
+    for min_clear in [r * 2.05, r * 1.45] {
+        for &dist in &candidate_dists {
+            for a in 0..ANGLES {
+                let ang = (a as f32) * std::f32::consts::TAU / ANGLES as f32;
+                let dx = ang.cos() * dist;
+                let dy = ang.sin() * dist;
+                if let Some(score) = eval_candidate(dx, dy, min_clear)? {
+                    if score < best_score {
+                        best_score = score;
+                        best_dx = dx;
+                        best_dy = dy;
+                    }
                 }
             }
-            let score = err + inner_pen * 0.5 + grad_pen * 0.85;
-            if score < best_score {
-                best_score = score;
-                best_dx = dx;
-                best_dy = dy;
+        }
+        if best_score.is_finite() {
+            // Fine 2D sub-grid refinement using the identical objective and clearance constraint.
+            let fine_step = (r * 0.35).clamp(2.0, 12.0);
+            for oy in -2..=2 {
+                for ox in -2..=2 {
+                    if ox == 0 && oy == 0 {
+                        continue;
+                    }
+                    let dx = best_dx + ox as f32 * fine_step;
+                    let dy = best_dy + oy as f32 * fine_step;
+                    if let Some(score) = eval_candidate(dx, dy, min_clear)? {
+                        if score < best_score {
+                            best_score = score;
+                            best_dx = dx;
+                            best_dy = dy;
+                        }
+                    }
+                }
             }
+            break;
         }
     }
 

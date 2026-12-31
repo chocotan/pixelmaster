@@ -423,6 +423,185 @@ pub fn estimate_perspective(
         keystone_h,
     })
 }
+
+/// Target axis constraint for interactive Guided Upright solver (#34).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GuidedAxis {
+    Vertical,
+    Horizontal,
+}
+
+/// A user-drawn alignment guide line in normalized source UV coordinates `[0.0, 1.0]`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct GuidedLine {
+    pub p0: [f32; 2],
+    pub p1: [f32; 2],
+    pub axis: GuidedAxis,
+}
+
+impl GuidedLine {
+    /// Classify a stroke segment as Horizontal or Vertical from its normalized aspect-corrected slope.
+    pub fn from_uv_auto(p0: [f32; 2], p1: [f32; 2], aspect: f32) -> Self {
+        let dx = ((p1[0] - p0[0]) * aspect.max(0.1)).abs();
+        let dy = (p1[1] - p0[1]).abs();
+        let axis = if dx >= dy {
+            GuidedAxis::Horizontal
+        } else {
+            GuidedAxis::Vertical
+        };
+        Self { p0, p1, axis }
+    }
+}
+
+fn project_guided_point(
+    uv: [f32; 2],
+    aspect: f64,
+    straighten_deg: f64,
+    keystone_v: f64,
+    keystone_h: f64,
+) -> [f64; 2] {
+    let kv = keystone_v * (0.35 / 100.0);
+    let kh = keystone_h * (0.35 / 100.0);
+    let scale = 1.0 / (1.0 + 0.35 * (kv.abs() + kh.abs()));
+    let pkx = uv[0] as f64 * 2.0 - 1.0;
+    let pky = uv[1] as f64 * 2.0 - 1.0;
+    let denom = (scale + kv * pky + kh * pkx).max(0.20 * scale);
+    let ox = (pkx / denom) * aspect;
+    let oy = pky / denom;
+    let rad = -straighten_deg.to_radians();
+    let (s, c) = rad.sin_cos();
+    [ox * c - oy * s, ox * s + oy * c]
+}
+
+fn guided_residuals(lines: &[GuidedLine], aspect: f64, state: [f64; 3]) -> Vec<f64> {
+    let [straighten, kv, kh] = state;
+    let mut res = Vec::with_capacity(lines.len() + 3);
+    for line in lines {
+        let a = project_guided_point(line.p0, aspect, straighten, kv, kh);
+        let b = project_guided_point(line.p1, aspect, straighten, kv, kh);
+        let dx = b[0] - a[0];
+        let dy = b[1] - a[1];
+        let len = dx.hypot(dy).max(1e-6);
+        let r = match line.axis {
+            GuidedAxis::Vertical => dx / len,
+            GuidedAxis::Horizontal => dy / len,
+        };
+        res.push(r);
+    }
+    // Weak Tikhonov damping keeps under-constrained 2-line systems well-conditioned.
+    res.push(1.5e-2 * (straighten / 45.0));
+    res.push(1.5e-2 * (kv / 100.0));
+    res.push(1.5e-2 * (kh / 100.0));
+    res
+}
+
+fn solve_3x3(mut a: [[f64; 3]; 3], mut b: [f64; 3]) -> Option<[f64; 3]> {
+    for col in 0..3 {
+        let mut pivot = col;
+        for row in (col + 1)..3 {
+            if a[row][col].abs() > a[pivot][col].abs() {
+                pivot = row;
+            }
+        }
+        if a[pivot][col].abs() < 1e-12 {
+            return None;
+        }
+        if pivot != col {
+            a.swap(col, pivot);
+            b.swap(col, pivot);
+        }
+        let diag = a[col][col];
+        for row in (col + 1)..3 {
+            let f = a[row][col] / diag;
+            for k in col..3 {
+                a[row][k] -= f * a[col][k];
+            }
+            b[row] -= f * b[col];
+        }
+    }
+    let mut x = [0.0; 3];
+    for row in (0..3).rev() {
+        let mut sum = b[row];
+        for k in (row + 1)..3 {
+            sum -= a[row][k] * x[k];
+        }
+        x[row] = sum / a[row][row];
+    }
+    Some(x)
+}
+
+/// Solve `(straighten, keystone_v, keystone_h)` from 2–4 user-drawn Guided Upright lines (#34)
+/// using damped Gauss-Newton (`Levenberg-Marquardt`) over aspect-corrected rectified coordinates.
+pub fn solve_guided_upright(lines: &[GuidedLine], aspect: f32) -> Option<AutoPerspective> {
+    if lines.len() < 2 || lines.len() > 4 {
+        return None;
+    }
+    let aspect = (aspect as f64).clamp(0.1, 10.0);
+    let mut state = [0.0f64; 3]; // [straighten_deg, keystone_v, keystone_h]
+    let limits = [25.0, 85.0, 85.0];
+    let eps = [1e-3, 5e-3, 5e-3];
+    let mut lambda = 1e-3;
+    let cost = |s: [f64; 3]| -> f64 {
+        guided_residuals(lines, aspect, s)
+            .into_iter()
+            .map(|v| v * v)
+            .sum()
+    };
+    let mut cur_cost = cost(state);
+
+    for _ in 0..32 {
+        let r0 = guided_residuals(lines, aspect, state);
+        let m = r0.len();
+        let mut j = vec![[0.0f64; 3]; m];
+        for k in 0..3 {
+            let mut perturbed = state;
+            perturbed[k] += eps[k];
+            let rp = guided_residuals(lines, aspect, perturbed);
+            for i in 0..m {
+                j[i][k] = (rp[i] - r0[i]) / eps[k];
+            }
+        }
+        let mut jtj = [[0.0f64; 3]; 3];
+        let mut jtr = [0.0f64; 3];
+        for i in 0..m {
+            for r in 0..3 {
+                jtr[r] -= j[i][r] * r0[i];
+                for c in 0..3 {
+                    jtj[r][c] += j[i][r] * j[i][c];
+                }
+            }
+        }
+        for k in 0..3 {
+            jtj[k][k] += lambda + 1e-6;
+        }
+        let Some(step) = solve_3x3(jtj, jtr) else {
+            break;
+        };
+        let next = [
+            (state[0] + step[0]).clamp(-limits[0], limits[0]),
+            (state[1] + step[1]).clamp(-limits[1], limits[1]),
+            (state[2] + step[2]).clamp(-limits[2], limits[2]),
+        ];
+        let next_cost = cost(next);
+        if next_cost < cur_cost {
+            let improve = (cur_cost - next_cost).abs();
+            state = next;
+            cur_cost = next_cost;
+            lambda = (lambda * 0.5).max(1e-6);
+            if improve < 1e-10 {
+                break;
+            }
+        } else {
+            lambda = (lambda * 4.0).min(1e4);
+        }
+    }
+
+    Some(AutoPerspective {
+        straighten: (state[0] * 100.0).round() / 100.0,
+        keystone_v: (state[1] * 10.0).round() / 10.0,
+        keystone_h: (state[2] * 10.0).round() / 10.0,
+    })
+}
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -461,5 +640,50 @@ mod tests {
         }
         let est = estimate_perspective(&image, w as u32, h as u32, "vertical").unwrap();
         assert!(est.keystone_v > 15.0 && est.keystone_v < 65.0, "est={est:?}");
+    }
+
+    #[test]
+    fn guided_upright_solves_two_verticals_and_four_line_quad() {
+        assert!(solve_guided_upright(&[GuidedLine::from_uv_auto([0.2, 0.1], [0.2, 0.9], 1.5)], 1.5).is_none());
+
+        // Two symmetrically converging verticals -> positive vertical keystone, near-zero horizontal/roll.
+        let v_lines = [
+            GuidedLine::from_uv_auto([0.30, 0.15], [0.24, 0.85], 1.5),
+            GuidedLine::from_uv_auto([0.70, 0.15], [0.76, 0.85], 1.5),
+        ];
+        let v_sol = solve_guided_upright(&v_lines, 1.5).unwrap();
+        assert!(v_sol.keystone_v > 15.0, "expected positive keystone_v, got {v_sol:?}");
+        assert!(v_sol.keystone_h.abs() < 2.0);
+        assert!(v_sol.straighten.abs() < 1.0);
+
+        // One tilted vertical + one horizon line -> corrects roll & keystone cleanly.
+        let vh_lines = [
+            GuidedLine::from_uv_auto([0.25, 0.20], [0.28, 0.80], 1.5),
+            GuidedLine::from_uv_auto([0.20, 0.70], [0.80, 0.75], 1.5),
+        ];
+        let vh_sol = solve_guided_upright(&vh_lines, 1.5).unwrap();
+        let res = guided_residuals(
+            &vh_lines,
+            1.5,
+            [vh_sol.straighten, vh_sol.keystone_v as f64, vh_sol.keystone_h as f64],
+        );
+        assert!(res[0].abs() < 0.02 && res[1].abs() < 0.02, "residuals did not converge: {res:?}");
+
+        // 4-line skewed rectangle converges to parallel vertical & horizontal edges.
+        let quad = [
+            GuidedLine::from_uv_auto([0.28, 0.18], [0.22, 0.82], 1.5),
+            GuidedLine::from_uv_auto([0.72, 0.18], [0.78, 0.82], 1.5),
+            GuidedLine::from_uv_auto([0.25, 0.20], [0.75, 0.23], 1.5),
+            GuidedLine::from_uv_auto([0.20, 0.80], [0.80, 0.77], 1.5),
+        ];
+        let q_sol = solve_guided_upright(&quad, 1.5).unwrap();
+        let q_res = guided_residuals(
+            &quad,
+            1.5,
+            [q_sol.straighten, q_sol.keystone_v as f64, q_sol.keystone_h as f64],
+        );
+        for r in &q_res[..4] {
+            assert!(r.abs() < 0.04, "quad edge residual too large: {q_res:?}");
+        }
     }
 }

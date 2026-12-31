@@ -1,6 +1,11 @@
 use super::{document::validate_name, widgets::*, Command, Edit, LayoutMode, Library};
-use crate::i18n::{is_en, tr};
-use egui::{self, vec2, Align2, Color32, CornerRadius, FontId, Key, Pos2, Rect, StrokeKind, Ui};
+use crate::{
+    i18n::{is_en, tr},
+    style,
+};
+use egui::{
+    self, vec2, Align2, Color32, CornerRadius, FontId, Key, Pos2, Rect, Stroke, StrokeKind, Ui,
+};
 use std::time::UNIX_EPOCH;
 
 fn empty(ui: &Ui, r: Rect, p: Palette, searching: bool) -> bool {
@@ -168,8 +173,23 @@ impl Library {
             let hot = ui.rect_contains_pointer(card);
             let name = item.title.as_str();
             let readable = item.photos.is_ok();
-            ui.painter().rect_filled(card, 12, p.panel);
-            let cover = rect(card.min, 1., 1., w - 2., h - 52.);
+            let card_stroke = if hot && readable {
+                Stroke::new(1.0_f32, p.selected_border)
+            } else if p.light {
+                Stroke::new(1.0_f32, p.line_subtle)
+            } else {
+                Stroke::NONE
+            };
+            ui.painter()
+                .rect(card, style::R_MD, p.panel, card_stroke, StrokeKind::Inside);
+            let cover_inset = if p.light || (hot && readable) { 1. } else { 0. };
+            let cover = rect(
+                card.min,
+                cover_inset,
+                cover_inset,
+                w - cover_inset * 2.,
+                h - 52. - cover_inset,
+            );
             let open = target(
                 ui,
                 cover,
@@ -183,9 +203,10 @@ impl Library {
             if readable && open.clicked() {
                 *command = Some(Command::Open(item.path.clone()));
             }
+            let cover_r = style::R_MD.saturating_sub(cover_inset as u8);
             let corners = CornerRadius {
-                nw: 11,
-                ne: 11,
+                nw: cover_r,
+                ne: cover_r,
                 sw: 0,
                 se: 0,
             };
@@ -211,7 +232,7 @@ impl Library {
                     );
                 }
                 result => {
-                    ui.painter().rect_filled(cover, corners, p.base);
+                    ui.painter().rect_filled(cover, corners, p.gallery_well);
                     let (glyph, label, color) = match (&item.photos, result) {
                         (Err(e), _) => {
                             open.on_hover_text(if is_en() {
@@ -292,25 +313,16 @@ impl Library {
                     FontId::monospace(12.),
                     Color32::WHITE,
                 );
-                let width = count.size().x + 18.;
+                let width = count.size().x + 16.;
                 let pill = rect(cover.right_top(), -10. - width, 10., width, 21.);
-                ui.painter().rect(
+                ui.painter().rect_filled(
                     pill,
-                    11,
-                    Color32::from_black_alpha(166),
-                    (1., Color32::from_white_alpha(51)),
-                    StrokeKind::Inside,
+                    style::R_XS,
+                    Color32::from_rgba_unmultiplied(16, 16, 20, 192),
                 );
                 ui.painter()
                     .galley(pill.center() - count.size() * 0.5, count, Color32::WHITE);
             }
-            let border = if hot && readable {
-                p.line.lerp_to_gamma(p.accent, 0.65)
-            } else {
-                p.line_subtle
-            };
-            ui.painter()
-                .rect_stroke(card, 12, (1., border), StrokeKind::Inside);
             let bar = rect(card.left_bottom(), 13., -39., w - 26., 26.);
             if let Some(action) = footer(ui, p, bar, hot, item, name, readable, &mut self.edit) {
                 *command = Some(action);
@@ -351,14 +363,15 @@ impl Library {
             let readable = item.photos.is_ok();
             let name = item.title.as_str();
 
-            ui.painter().rect_filled(row, 10, p.panel);
-            let border = if hot && readable {
-                p.line.lerp_to_gamma(p.accent, 0.65)
+            let stroke = if hot && readable {
+                Stroke::new(1.0_f32, p.selected_border)
+            } else if p.light {
+                Stroke::new(1.0_f32, p.line_subtle)
             } else {
-                p.line_subtle
+                Stroke::NONE
             };
             ui.painter()
-                .rect_stroke(row, 10, (1., border), StrokeKind::Inside);
+                .rect(row, style::R_MD, p.panel, stroke, StrokeKind::Inside);
 
             let thumb = rect(row.min, 8., 8., 64., 40.);
             let photo = item.photos.as_ref().ok().and_then(|s| s.cover.as_deref());
@@ -367,12 +380,12 @@ impl Library {
                     let ratio = thumb.size() / texture.size_vec2();
                     let uv = Rect::from_center_size(egui::pos2(0.5, 0.5), ratio / ratio.max_elem());
                     ui.painter().add(
-                        egui::epaint::RectShape::filled(thumb, 6, Color32::WHITE)
+                        egui::epaint::RectShape::filled(thumb, style::R_SM, Color32::WHITE)
                             .with_texture(texture.id(), uv),
                     );
                 }
                 _ => {
-                    ui.painter().rect_filled(thumb, 6, p.base);
+                    ui.painter().rect_filled(thumb, style::R_SM, p.gallery_well);
                     let (glyph, color) = if !readable {
                         ("circle-alert", p.danger)
                     } else if item.cover_missing {
@@ -417,7 +430,7 @@ impl Library {
                     ui,
                     title_rect,
                     name,
-                    FontId::proportional(14.),
+                    style::medium_font(ui.ctx(), 14.),
                     if !readable {
                         p.danger
                     } else if hot {
@@ -634,7 +647,7 @@ fn footer(
                 ui,
                 title,
                 name,
-                FontId::proportional(13.),
+                style::medium_font(ui.ctx(), 14.),
                 if !readable {
                     p.danger
                 } else if hot {

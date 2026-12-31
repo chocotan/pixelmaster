@@ -77,7 +77,8 @@ impl LamaInpaint {
         anyhow::ensure!(mask.pixels().any(|pixel| pixel[0] > 0), "empty LaMa mask");
 
         let (model_image, model_mask, transform) = prepare_model_inputs(image, mask);
-        let (image_input, mask_input) = build_inputs(&model_image, &model_mask);
+        let context_clean = pre_denoise_high_iso_context(&model_image, &model_mask);
+        let (image_input, mask_input) = build_inputs(context_clean.as_ref(), &model_mask);
         let image_value = ort::value::Value::from_array(image_input)
             .map_err(|error| anyhow::anyhow!("{error:?}"))?;
         let mask_value = ort::value::Value::from_array(mask_input)
@@ -1046,6 +1047,95 @@ fn restore_prediction(
     )
 }
 
+/// Edge-preserving context pre-denoise applied strictly to the model's unmasked 512×512
+/// tensor copy under high-ISO noise (MAD >= 2.8) so FFC layers do not hallucinate periodic
+/// Fourier grids. The untouched original `image` is retained for compositing and grain matching.
+fn pre_denoise_high_iso_context<'a>(
+    image: &'a RgbImage,
+    mask: &GrayImage,
+) -> std::borrow::Cow<'a, RgbImage> {
+    let (w, h) = image.dimensions();
+    if w < 16 || h < 16 {
+        return std::borrow::Cow::Borrowed(image);
+    }
+    let mut diffs = Vec::with_capacity(((w * h) / 4) as usize);
+    for y in (2..(h - 2)).step_by(2) {
+        for x in (2..(w - 2)).step_by(2) {
+            if mask.get_pixel(x, y)[0] > 127 {
+                continue;
+            }
+            let lum = |px: u32, py: u32| -> f32 {
+                let p = image.get_pixel(px, py).0;
+                0.299 * p[0] as f32 + 0.587 * p[1] as f32 + 0.114 * p[2] as f32
+            };
+            let c = lum(x, y);
+            let lap = (c - 0.25 * (lum(x - 1, y) + lum(x + 1, y) + lum(x, y - 1) + lum(x, y + 1))).abs();
+            if lap < 28.0 {
+                diffs.push(lap);
+            }
+        }
+    }
+    if diffs.len() < 64 {
+        return std::borrow::Cow::Borrowed(image);
+    }
+    let mid = diffs.len() / 2;
+    let (_, &mut median, _) = diffs.select_nth_unstable_by(mid, |a, b| a.total_cmp(b));
+    let noise_sigma = median * 1.4826 * 1.4;
+    if noise_sigma < 2.8 {
+        return std::borrow::Cow::Borrowed(image);
+    }
+    let range_sigma = (noise_sigma * 2.2).clamp(6.0, 24.0);
+    let inv_two_r2 = -0.5 / (range_sigma * range_sigma);
+    let mut filtered = image.clone();
+    for y in 1..(h - 1) {
+        for x in 1..(w - 1) {
+            if mask.get_pixel(x, y)[0] > 127 {
+                continue;
+            }
+            let c = image.get_pixel(x, y).0;
+            let cl = 0.299 * c[0] as f32 + 0.587 * c[1] as f32 + 0.114 * c[2] as f32;
+            let mut acc = [0.0_f32; 3];
+            let mut wsum = 0.0_f32;
+            for dy in -1..=1 {
+                for dx in -1..=1 {
+                    let nx = (x as i32 + dx) as u32;
+                    let ny = (y as i32 + dy) as u32;
+                    if mask.get_pixel(nx, ny)[0] > 127 {
+                        continue;
+                    }
+                    let n = image.get_pixel(nx, ny).0;
+                    let nl = 0.299 * n[0] as f32 + 0.587 * n[1] as f32 + 0.114 * n[2] as f32;
+                    let dl = nl - cl;
+                    let spatial = if dx == 0 && dy == 0 {
+                        1.0
+                    } else if dx == 0 || dy == 0 {
+                        0.75
+                    } else {
+                        0.5
+                    };
+                    let weight = spatial * (dl * dl * inv_two_r2).exp();
+                    for ch in 0..3 {
+                        acc[ch] += n[ch] as f32 * weight;
+                    }
+                    wsum += weight;
+                }
+            }
+            if wsum > 1e-4 {
+                filtered.put_pixel(
+                    x,
+                    y,
+                    image::Rgb([
+                        (acc[0] / wsum).round().clamp(0.0, 255.0) as u8,
+                        (acc[1] / wsum).round().clamp(0.0, 255.0) as u8,
+                        (acc[2] / wsum).round().clamp(0.0, 255.0) as u8,
+                    ]),
+                );
+            }
+        }
+    }
+    std::borrow::Cow::Owned(filtered)
+}
+
 /// Strictly zero RGB input wherever `mask == 1` (`image * (1 - mask)`), matching LaMa's
 /// training contract so no leaked foreground pixel can trigger FFC object regeneration.
 fn build_inputs(image: &RgbImage, mask: &GrayImage) -> (Array4<f32>, Array4<f32>) {
@@ -1093,8 +1183,10 @@ fn output_to_rgb(data: &[f32]) -> RgbImage {
 /// - Outward feather ring (`0 < dist <= feather_r`, excluding `protect_mask`): smooth cosine `255 -> 0`.
 /// - 2px alpha=0 halo outside the feather ring stores predicted RGB so bilinear zoom/export never
 ///   pulls raw object colors from zero-alpha neighbors.
-/// Match surrounding ISO luma micro-grain on Deep LaMa predictions so upscaled 512px regions
-/// blend naturally into noisy/high-ISO photos without looking waxy. Skips smooth bokeh/flat zones.
+/// Match surrounding ISO luma micro-grain on Deep LaMa predictions using real 16×16
+/// structure-tensor filtered patches harvested from the unmasked 96px ring (avoiding hair/edges)
+/// with linearized-sRGB shot-noise scaling clamped to `[0.5, 1.6]`. Falls back to calibrated
+/// pseudo-grain when no flat 16×16 patch exists. Skips smooth bokeh/flat zones.
 fn apply_adaptive_luma_grain(
     original: &RgbImage,
     prediction: &mut RgbImage,
@@ -1155,10 +1247,54 @@ fn apply_adaptive_luma_grain(
     let src_std = (src_var / cnt as f64).sqrt() as f32;
     let pred_std = (pred_var / cnt as f64).sqrt() as f32;
     let deficit = (src_std - pred_std).max(0.0);
-    // Do not inject synthetic grain into clean/smooth studio or bokeh backgrounds.
+    // Do not inject grain into clean/smooth studio or bokeh backgrounds.
     if deficit < 0.45 {
         return;
     }
+
+    let bank = extract_grain_bank_16x16(original, core_mask, protect_mask, &dist_sq, src_std);
+    let to_linear_luma = |u8_luma: f32| -> f32 {
+        let s = (u8_luma / 255.0).clamp(0.0, 1.0);
+        if s <= 0.04045 {
+            s / 12.92
+        } else {
+            ((s + 0.055) / 1.055).powf(2.4)
+        }
+    };
+
+    if !bank.is_empty() {
+        let tile_n = bank.len();
+        let gain_scale = (deficit / src_std.max(0.5)).clamp(0.35, 1.0);
+        for y in 0..h {
+            let row = y as usize * wu;
+            for x in 0..w {
+                if dist_sq[row + x as usize] > 0.0 {
+                    continue;
+                }
+                if protect_mask.is_some_and(|pm| pm.get_pixel(x, y)[0] > 127) {
+                    continue;
+                }
+                let bx = (x / 16) as usize;
+                let by = (y / 16) as usize;
+                let tile_idx = (bx.wrapping_mul(31) ^ by.wrapping_mul(97)) % tile_n;
+                let (patch_mean_luma, patch) = &bank[tile_idx];
+                let lx = (x % 16) as usize;
+                let ly = (y % 16) as usize;
+                let grain_val = patch[ly * 16 + lx];
+                let p = prediction.get_pixel_mut(x, y);
+                let pred_luma = 0.299 * p.0[0] as f32 + 0.587 * p.0[1] as f32 + 0.114 * p.0[2] as f32;
+                let shot_ratio = (to_linear_luma(pred_luma) / to_linear_luma(*patch_mean_luma).max(0.02))
+                    .sqrt()
+                    .clamp(0.5, 1.6);
+                let delta = grain_val * shot_ratio * gain_scale;
+                for c in 0..3 {
+                    p.0[c] = (p.0[c] as f32 + delta).round().clamp(0.0, 255.0) as u8;
+                }
+            }
+        }
+        return;
+    }
+
     let amp = (deficit * 0.85).min(4.2);
     for y in 0..h {
         let row = y as usize * wu;
@@ -1169,7 +1305,6 @@ fn apply_adaptive_luma_grain(
             if protect_mask.is_some_and(|pm| pm.get_pixel(x, y)[0] > 127) {
                 continue;
             }
-            // Deterministic triangular-PDF pseudo-grain (approximates Gaussian better than uniform)
             let h1 = (x.wrapping_mul(374_761_393) ^ y.wrapping_mul(668_265_263))
                 .wrapping_mul(1_274_126_177);
             let h2 = (x.wrapping_mul(2_246_822_519) ^ y.wrapping_mul(3_266_489_917))
@@ -1183,6 +1318,122 @@ fn apply_adaptive_luma_grain(
             p.0[2] = (p.0[2] as f32 + delta).round().clamp(0.0, 255.0) as u8;
         }
     }
+}
+
+/// Harvest clean 16×16 zero-mean sensor grain patches from the 96px ring outside `core_mask`.
+/// Rejects blocks with clipped tones, structure-tensor coherence > 0.05 (hair/edges), or MAD outliers.
+fn extract_grain_bank_16x16(
+    original: &RgbImage,
+    core_mask: &GrayImage,
+    protect_mask: Option<&GrayImage>,
+    dist_sq: &[f32],
+    ref_std: f32,
+) -> Vec<(f32, [f32; 256])> {
+    let (w, h) = original.dimensions();
+    let (wu, hu) = (w as usize, h as usize);
+    if w < 20 || h < 20 {
+        return Vec::new();
+    }
+    let luma_at = |x: usize, y: usize| -> f32 {
+        let p = original.get_pixel(x as u32, y as u32).0;
+        0.299 * p[0] as f32 + 0.587 * p[1] as f32 + 0.114 * p[2] as f32
+    };
+    const MAX_RING_D2: f32 = 96.0 * 96.0;
+    let mut candidates: Vec<(f32, f32, [f32; 256])> = Vec::new();
+    for y0 in (2..=(hu - 18)).step_by(8) {
+        for x0 in (2..=(wu - 18)).step_by(8) {
+            let mut valid = true;
+            let mut sum_luma = 0.0_f32;
+            let mut block = [0.0_f32; 256];
+            for dy in 0..16 {
+                let py = y0 + dy;
+                let row = py * wu;
+                for dx in 0..16 {
+                    let px = x0 + dx;
+                    let d2 = dist_sq[row + px];
+                    if d2 < 4.0 || d2 > MAX_RING_D2 {
+                        valid = false;
+                        break;
+                    }
+                    if core_mask.get_pixel(px as u32, py as u32)[0] > 0
+                        || protect_mask.is_some_and(|pm| pm.get_pixel(px as u32, py as u32)[0] > 0)
+                    {
+                        valid = false;
+                        break;
+                    }
+                    let l = luma_at(px, py);
+                    if l < 8.0 || l > 235.0 {
+                        valid = false;
+                        break;
+                    }
+                    block[dy * 16 + dx] = l;
+                    sum_luma += l;
+                }
+                if !valid {
+                    break;
+                }
+            }
+            if !valid {
+                continue;
+            }
+            let mean_luma = sum_luma / 256.0;
+            // Structure-tensor coherence test on interior 14x14 gradients to reject hair/edges.
+            let mut jxx = 0.0_f64;
+            let mut jyy = 0.0_f64;
+            let mut jxy = 0.0_f64;
+            for dy in 1..15 {
+                for dx in 1..15 {
+                    let gx = (block[dy * 16 + dx + 1] - block[dy * 16 + dx - 1]) as f64 * 0.5;
+                    let gy = (block[(dy + 1) * 16 + dx] - block[(dy - 1) * 16 + dx]) as f64 * 0.5;
+                    jxx += gx * gx;
+                    jyy += gy * gy;
+                    jxy += gx * gy;
+                }
+            }
+            let trace = jxx + jyy;
+            if trace > 1e-4 {
+                let diff = jxx - jyy;
+                let coherence = (diff * diff + 4.0 * jxy * jxy) / (trace * trace);
+                if coherence > 0.05 {
+                    continue;
+                }
+            }
+            // Local 5x5 zero-mean residual isolates sensor grain without low-freq shading gradients.
+            let mut residual = [0.0_f32; 256];
+            let mut var = 0.0_f32;
+            for dy in 0..16 {
+                for dx in 0..16 {
+                    let mut smooth = 0.0_f32;
+                    let mut n = 0.0_f32;
+                    for oy in -2_i32..=2 {
+                        let sy = (dy as i32 + oy).clamp(0, 15) as usize;
+                        for ox in -2_i32..=2 {
+                            let sx = (dx as i32 + ox).clamp(0, 15) as usize;
+                            smooth += block[sy * 16 + sx];
+                            n += 1.0;
+                        }
+                    }
+                    let r = block[dy * 16 + dx] - smooth / n;
+                    residual[dy * 16 + dx] = r;
+                    var += r * r;
+                }
+            }
+            let block_std = (var / 256.0).sqrt();
+            if block_std > 0.25 && block_std <= ref_std.max(1.5) * 2.5 {
+                candidates.push((block_std, mean_luma, residual));
+            }
+            if candidates.len() >= 16 {
+                break;
+            }
+        }
+        if candidates.len() >= 16 {
+            break;
+        }
+    }
+    candidates
+        .into_iter()
+        .map(|(_, mean, res)| (mean, res))
+        .collect()
 }
 
 pub fn compose_patch_outward(
@@ -1612,6 +1863,58 @@ mod tests {
         assert!((center[0] as i32 - 110).abs() <= 4, "center={center:?}");
         assert!((center[1] as i32 - 150).abs() <= 4, "center={center:?}");
         assert!((center[2] as i32 - 190).abs() <= 4, "center={center:?}");
+    }
+
+    #[test]
+    fn grain_bank_preserves_clean_images_rejects_edges_and_transfers_sensor_noise() {
+        // 1. Clean flat image adds zero synthetic grain.
+        let clean = RgbImage::from_pixel(64, 64, image::Rgb([128, 128, 128]));
+        let mut pred_clean = clean.clone();
+        let mut mask = GrayImage::from_pixel(64, 64, image::Luma([0]));
+        for y in 24..40 {
+            for x in 24..40 {
+                mask.put_pixel(x, y, image::Luma([255]));
+            }
+        }
+        apply_adaptive_luma_grain(&clean, &mut pred_clean, &mask, None);
+        assert_eq!(pred_clean, clean);
+
+        // 2. Strongly oriented vertical stripe patch in ring must be rejected by coherence > 0.05.
+        let mut striped = RgbImage::from_pixel(64, 64, image::Rgb([120, 120, 120]));
+        for y in 0..64 {
+            for x in 0..64 {
+                let v = if x % 4 < 2 { 150u8 } else { 90u8 };
+                striped.put_pixel(x, y, image::Rgb([v, v, v]));
+            }
+        }
+        let dist_sq = edt_sq_2d(&mask);
+        let rejected = extract_grain_bank_16x16(&striped, &mask, None, &dist_sq, 5.0);
+        assert!(rejected.is_empty(), "oriented stripes should be filtered out");
+
+        // 3. Isotropic high-ISO ring noise must harvest 16x16 patches and inject variance into hole.
+        let mut noisy = RgbImage::from_pixel(96, 96, image::Rgb([128, 128, 128]));
+        let mut mask_big = GrayImage::from_pixel(96, 96, image::Luma([0]));
+        for y in 36..60 {
+            for x in 36..60 {
+                mask_big.put_pixel(x, y, image::Luma([255]));
+            }
+        }
+        for y in 0..96 {
+            for x in 0..96 {
+                let h = ((x as u32).wrapping_mul(747_796_405) ^ (y as u32).wrapping_mul(2_891_336_453))
+                    .wrapping_mul(277_803_737);
+                let delta = (((h >> 24) & 0xF) as i32) - 7;
+                let v = (128 + delta).clamp(0, 255) as u8;
+                noisy.put_pixel(x, y, image::Rgb([v, v, v]));
+            }
+        }
+        let mut pred_noisy = RgbImage::from_pixel(96, 96, image::Rgb([128, 128, 128]));
+        apply_adaptive_luma_grain(&noisy, &mut pred_noisy, &mask_big, None);
+        let diff_count = (36..60)
+            .flat_map(|y| (36..60).map(move |x| (x, y)))
+            .filter(|&(x, y)| pred_noisy.get_pixel(x, y)[0] != 128)
+            .count();
+        assert!(diff_count > 100, "noisy ring should transfer sensor grain, diff={diff_count}");
     }
 
     #[test]

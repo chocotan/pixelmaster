@@ -253,3 +253,37 @@ fn qt_created_pmp_loads() {
         assert!(params["curves"].is_array());
         assert!(params["localMasks"]["1:0"].is_object());
     }
+
+    #[test]
+    fn pmn_relight_anchor_reset_does_not_leak_back_via_extras() {
+        let input = serde_json::json!({
+            "version": 2,
+            "current": 0,
+            "photos": [{
+                "path": "/tmp/portrait.jpg",
+                "params": {
+                    "relightEnabled": true,
+                    "relightPreset": 1,
+                    "relightAmount": 100.0,
+                    "relightAnchor": [0.48, 0.36, 0.28, -5.0]
+                }
+            }]
+        });
+        let mut project: Project = serde_json::from_value(input).unwrap();
+        assert_eq!(
+            project.photos[0].params.relight_anchor,
+            Some([0.48, 0.36, 0.28, -5.0])
+        );
+        assert!(!project.photos[0].extras.contains_key("relightAnchor"));
+        project.photos[0].params.reset_relight();
+        assert!(project.photos[0].params.relight_anchor.is_none());
+
+        let saved = serde_json::to_value(&project).unwrap();
+        assert!(
+            saved["photos"][0]["params"].get("relightAnchor").is_none(),
+            "relightAnchor must not resurrect after reset_relight(): {}",
+            saved["photos"][0]["params"]
+        );
+        let reloaded: Project = serde_json::from_value(saved).unwrap();
+        assert_eq!(reloaded.photos[0].params.relight_anchor, None);
+    }

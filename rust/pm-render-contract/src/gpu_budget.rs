@@ -642,6 +642,31 @@ pub fn lookup_gpu_budget(canonical_key: &str) -> Option<Arc<dyn GpuBudgetCoordin
     GPU_BUDGET_LOOKUP.get()?(canonical_key)
 }
 
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+pub struct AdapterVramStats {
+    pub total_bytes: u64,
+    pub free_bytes: u64,
+    pub used_bytes: u64,
+}
+
+static ADAPTER_VRAM_CACHE: OnceLock<std::sync::Mutex<std::collections::HashMap<String, AdapterVramStats>>> =
+    OnceLock::new();
+
+pub fn register_adapter_vram(canonical_key: &str, stats: AdapterVramStats) {
+    if stats.total_bytes == 0 {
+        return;
+    }
+    let cache = ADAPTER_VRAM_CACHE.get_or_init(|| std::sync::Mutex::new(Default::default()));
+    if let Ok(mut guard) = cache.lock() {
+        guard.insert(canonical_key.to_owned(), stats);
+    }
+}
+
+pub fn lookup_adapter_vram(canonical_key: &str) -> Option<AdapterVramStats> {
+    let cache = ADAPTER_VRAM_CACHE.get()?;
+    cache.lock().ok()?.get(canonical_key).copied()
+}
+
 pub trait GpuBudgetCoordinator: Send + Sync {
     fn device_key(&self) -> &PhysicalDeviceKey;
     fn snapshot(&self) -> GpuBudgetSnapshot;

@@ -46,6 +46,8 @@ pub struct Composition {
     custom_subcrop: bool,
     guide: Guide,
     ruler: bool,
+    pub(crate) guided_mode: bool,
+    pub(crate) guided_lines: Vec<auto_geometry::GuidedLine>,
     error: Option<String>,
     pending: Option<(Auto, Receiver<Result<AutoPerspective>>)>,
     panel: panel::PanelState,
@@ -135,6 +137,8 @@ impl Composition {
             params,
             guide: Guide::Thirds,
             ruler: false,
+            guided_mode: false,
+            guided_lines: Vec::new(),
             error: None,
             pending: None,
             panel: Default::default(),
@@ -452,6 +456,8 @@ impl Composition {
         self.params.keystone_h = 0.;
         self.params.distortion = 0.;
         self.ruler = false;
+        self.guided_mode = false;
+        self.guided_lines.clear();
     }
 
     pub fn apply(&mut self, photo: &mut PhotoEntry) -> bool {

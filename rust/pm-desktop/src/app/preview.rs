@@ -173,10 +173,16 @@ impl Desktop {
             return;
         }
         let start = e.changed_at.unwrap_or_else(Instant::now);
-        let photo = &self.doc.as_ref().unwrap().project.photos[e.index];
-        // Zoom regions with active beauty may only project settled cached tiles directly;
-        // full-canvas overview L3 edits route directly to GPU when preview L2 is materialized.
-        if crate::beauty::is_active(&photo.params)
+        let raw_photo = &self.doc.as_ref().unwrap().project.photos[e.index];
+        let photo_cow = if self.workspace.inspector == workspace::InspectorTab::History {
+            e.preview_photo(raw_photo)
+        } else {
+            std::borrow::Cow::Borrowed(raw_photo)
+        };
+        let photo: &PhotoEntry = &photo_cow;
+        // Zoom regions with active portrait retouch may only project settled cached tiles directly;
+        // pure-GPU 3D relighting and full-canvas overview L3 edits route directly to GPU when preview L2 is materialized.
+        if crate::beauty::requires_portrait_retouch(&photo.params)
             && target.region.is_some()
             && (target.interactive
                 || e.canvas.displayed.is_none_or(|shown| {
@@ -404,7 +410,12 @@ impl Desktop {
             {
                 return;
             }
-            let mut snapshot = render::snapshot(photo, restore || e.info.is_none());
+            let mut snapshot = if self.workspace.inspector == workspace::InspectorTab::History {
+                let preview = e.preview_photo(photo);
+                render::snapshot(&preview, restore || e.info.is_none())
+            } else {
+                render::snapshot(photo, restore || e.info.is_none())
+            };
             if let Activity::Compose(draft) = &e.activity {
                 snapshot.params = draft.preview();
             }

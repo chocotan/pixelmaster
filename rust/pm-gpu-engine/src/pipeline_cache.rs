@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 const MAGIC: [u8; 8] = *b"PMWGPUP1";
 const FORMAT_VERSION: u32 = 1;
 const HEADER_LEN: usize = 8 + 4 + 4 + 32 + 8 + 32; // 88 bytes
-const SHADER_ABI_REV: &str = "pm-wgsl-abi-v2";
+const SHADER_ABI_REV: &str = "pm-wgsl-abi-v6";
 const LAYOUT_ABI_REV: &str = "pm-layout-v1";
 const SAVE_THROTTLE: Duration = Duration::from_secs(5);
 

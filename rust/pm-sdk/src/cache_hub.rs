@@ -1118,6 +1118,23 @@ impl BackgroundCacheHandle {
             .map(|(jpeg, _)| jpeg)
     }
 
+    /// Lightweight read-only lookup of a cached `Full` or `Base` `PhotoAnalysis` from the
+    /// persistent store without decoding the image or opening a GPU `Session`.
+    pub fn cached_analysis_for_path(&self, path: &Path) -> Option<crate::PhotoAnalysisHandle> {
+        use pm_ai::analyzer::AnalysisScope::{Base, Full};
+        let store = self.hub.store()?;
+        let sha = self.hub.source_sha256(path).ok()?;
+        let active = store.analysis_revision(&sha, false).ok()?.0;
+        for scope in [Full, Base] {
+            if let Some(key) = self.verified_analysis_key(path, sha, scope, active) {
+                if let Some(analysis) = pm_ai::analysis_cache::read_from_store(store, &key) {
+                    return Some(Arc::new(analysis));
+                }
+            }
+        }
+        None
+    }
+
     pub fn load_effect_pyramid_preview(
         &self,
         path: &Path,

@@ -48,6 +48,7 @@ fn shared_lut_budget_failure_after_s4_submission_rolls_back_graph() {
         },
         tone: Default::default(),
         color: Default::default(),
+        ..Default::default()
     };
     let render = |portrait: &PortraitParams| {
         engine.render_adjusted_roi_rgba_with_portrait(

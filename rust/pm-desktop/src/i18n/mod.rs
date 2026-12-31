@@ -74,6 +74,11 @@ pub fn set_lang(lang: Lang) {
     }
 }
 
+#[cfg(test)]
+pub(crate) fn set_lang_transient(lang: Lang) {
+    CURRENT_LANG.store(lang as u8, Ordering::Relaxed);
+}
+
 /// Toggle between Chinese and English, persisting the new selection.
 pub fn toggle_lang() -> Lang {
     let next = current_lang().toggle();

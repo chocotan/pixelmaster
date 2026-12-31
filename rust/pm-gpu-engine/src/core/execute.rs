@@ -30,7 +30,7 @@ fn validate_direct_target(
     target: &wgpu::Texture, roi: NodeRoi, native: Option<(OutputContract, &NativeHdrParams)>,
     retouch: Option<&RetouchPipelineStage<'_>>, keep_texture: Option<&RetouchKeepTextureStage<'_>>,
     portrait_params: &PortraitParams, s3_active: bool, params: &RenderParams,
-    store: Option<&SidecarStore>, allow_portrait: bool,
+    store: Option<&SidecarStore>, source_identity: (u64, u64), allow_portrait: bool,
 ) -> Result<()> {
     output::validate_target(target, roi)?;
     ensure!(
@@ -42,12 +42,28 @@ fn validate_direct_target(
             params.geometry.portrait_blur == 0. && params.geometry.long_legs == 0.,
             "display texture does not support blur/long-legs portrait stages"
         );
+        if s3_active && [roi.width, roi.height] != [roi.canvas_width, roi.canvas_height] {
+            return Err(crate::DisplayRoiNotResident(
+                "display texture cannot crop an expanded S3 ROI",
+            )
+            .into());
+        }
     } else {
         ensure!(
             portrait_params.is_identity() && !s3_active
                 && params.geometry.portrait_blur == 0. && params.geometry.long_legs == 0.,
             "display texture does not support portrait stages"
         );
+    }
+    if params.relight.is_active() {
+        if let Some(store) = store {
+            store.validate_display_relight_sidecar(source_identity)?;
+        } else {
+            return Err(crate::DisplayRoiNotResident(
+                "display texture requires resident relight sidecar",
+            )
+            .into());
+        }
     }
     if let Some(store) = store {
         // A resident geometry field uses the same S1 path as RGBA output.
@@ -343,7 +359,7 @@ impl CorePipeline {
             || skin_halo != 0;
         if let Some(target) = target {
             validate_direct_target(
-                target, roi, native, retouch, keep_texture, portrait_params, s3_active, params, store.as_deref(), allow_portrait,
+                target, roi, native, retouch, keep_texture, portrait_params, s3_active, params, store.as_deref(), source.identity, allow_portrait,
             )?;
         }
         let requested_roi = roi;
@@ -585,8 +601,8 @@ impl CorePipeline {
                 &working, working_key,
                 PostS3StageInputs {
                     frame: &frame, guide: guide.as_ref(), tone: &tone, portrait_params,
-                    portrait: portrait.as_ref(), local: local.as_ref(), roi, halo, need_tone,
-                    native: native.map(|(_, hdr)| hdr),
+                    portrait: portrait.as_ref(), relight: &params.relight, local: local.as_ref(),
+                    roi, halo, need_tone, native: native.map(|(_, hdr)| hdr),
                 },
             )?;
             let (toned, tone_key) = if let Some(pro) = local_pro_grading.as_ref() {
@@ -608,16 +624,18 @@ impl CorePipeline {
                 } else {
                     let pass = if fmt == wgpu::TextureFormat::Rgba32Float {
                         self.pro_grading_f32.get_or_insert_with(|| {
-                            crate::passes::local_pro_grading::LocalProGradingPass::new_for_format(
+                            crate::passes::local_pro_grading::LocalProGradingPass::new_for_format_cached(
                                 &ctx.device,
                                 wgpu::TextureFormat::Rgba32Float,
+                                ctx.pipeline_cache(),
                             )
                         })
                     } else {
                         self.pro_grading.get_or_insert_with(|| {
-                            crate::passes::local_pro_grading::LocalProGradingPass::new_for_format(
+                            crate::passes::local_pro_grading::LocalProGradingPass::new_for_format_cached(
                                 &ctx.device,
                                 wgpu::TextureFormat::Rgba16Float,
+                                ctx.pipeline_cache(),
                             )
                         })
                     };
@@ -629,6 +647,7 @@ impl CorePipeline {
                         NodeId::ToneFields,
                         NodeId::PortraitBeauty,
                         NodeId::SkinToneLut,
+                        NodeId::PortraitRelight,
                         NodeId::ToneExposureLocal,
                         NodeId::BeautyMakeup,
                     ];

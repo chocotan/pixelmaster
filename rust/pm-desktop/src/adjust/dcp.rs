@@ -388,6 +388,7 @@ pub(super) fn picker(
 
     let mut builtin = None;
     let mut file = None;
+    let selected_label = selected.clone();
     let menu = egui::ComboBox::from_id_salt("raw-profile")
         .width(ui.available_width())
         .selected_text(selected)
@@ -437,6 +438,13 @@ pub(super) fn picker(
                 }
             }
         });
+    menu.response.widget_info(|| {
+        egui::WidgetInfo::labeled(
+            egui::WidgetType::ComboBox,
+            ui.is_enabled(),
+            selected_label.clone(),
+        )
+    });
     if let Some(path) = current {
         menu.response.on_hover_text(path);
     }

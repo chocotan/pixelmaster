@@ -13,6 +13,7 @@ impl SidecarStore {
             },
             geometry: self.warp.slot.revision(),
             optical_lut: self.optical.revision(),
+            relight: self.relight.revision(),
             local_curve: self.color.revision,
             repair: self.repair.revision,
             repair_strength_bits: self.repair.strength.to_bits(),

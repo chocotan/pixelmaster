@@ -22,17 +22,29 @@ impl Session {
     /// Preflight the identity and local prerequisites without loading or running a model.
     pub(crate) fn raw_denoise_readiness(&self) -> Result<()> {
         let engine = self.engine.as_deref().context("RAW renderer unavailable")?;
-        Self::check_raw_source(&self.config, engine, self.doc.raw_color_meta.is_some())
+        Self::check_raw_source_for(
+            &self.config,
+            engine,
+            self.doc.raw_color_meta.is_some(),
+            self.doc.path.as_deref(),
+        )
     }
 
-    pub(super) fn check_raw_source(config: &SdkConfig, engine: &dyn RenderBackend, is_raw: bool) -> Result<()> {
+    pub(super) fn check_raw_source_for(
+        config: &SdkConfig,
+        engine: &dyn RenderBackend,
+        is_raw: bool,
+        path: Option<&Path>,
+    ) -> Result<()> {
         anyhow::ensure!(cfg!(all(feature = "wgpu-backend", target_os = "linux")),
             "RAW native runtime accounting requires the Linux wgpu backend");
         anyhow::ensure!(is_raw, "RAW native denoise requires a RAW source");
         anyhow::ensure!(config.cache_dir.is_some(), "RAW native denoise requires cacheDir");
+        let is_xtrans = path.is_some_and(pm_engine::raw::is_xtrans_raw);
+        let model_key = if is_xtrans { "xtrans_fast" } else { "rawnind_bayer" };
         ModelCatalogSnapshot::capture_runtime()?
-            .runtime_path(config.models()?, "rawnind_bayer")
-            .context("RawNIND model is unavailable")?;
+            .runtime_path(config.models()?, model_key)
+            .with_context(|| format!("{model_key} model is unavailable"))?;
         anyhow::ensure!(engine.backend_identity().backend.starts_with("wgpu-"), "RAW native denoise requires wgpu");
         if config.backend != Backend::Cpu {
             anyhow::ensure!(std::env::var_os("PM_AI_CPU").is_none(), "RAW GPU denoise cannot fall back to PM_AI_CPU");

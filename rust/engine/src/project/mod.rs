@@ -302,21 +302,23 @@ impl Serialize for PhotoEntry {
         params.insert("skinTexturePreset".into(),
             serde_json::to_value(self.params.selected_skin_texture().preset()).map_err(S::Error::custom)?);
 
-        let mut photo = Map::new();
+        use serde::ser::SerializeMap;
+        let extra_count = self
+            .photo_extras
+            .keys()
+            .filter(|k| !matches!(k.as_str(), "path" | "params" | "toolState" | "history"))
+            .count();
+        let mut map = serializer.serialize_map(Some(extra_count + 4))?;
         for (key, value) in &self.photo_extras {
-            photo.insert(key.clone(), value.clone());
+            if !matches!(key.as_str(), "path" | "params" | "toolState" | "history") {
+                map.serialize_entry(key, value)?;
+            }
         }
-        photo.insert(
-            "path".into(),
-            serde_json::to_value(&self.path).map_err(S::Error::custom)?,
-        );
-        photo.insert("params".into(), Value::Object(params));
-        photo.insert("toolState".into(), self.tool_state.clone());
-        photo.insert(
-            "history".into(),
-            serde_json::to_value(&self.history).map_err(S::Error::custom)?,
-        );
-        Value::Object(photo).serialize(serializer)
+        map.serialize_entry("path", &self.path)?;
+        map.serialize_entry("params", &params)?;
+        map.serialize_entry("toolState", &self.tool_state)?;
+        map.serialize_entry("history", &self.history)?;
+        map.end()
     }
 }
 
@@ -387,7 +389,10 @@ impl<'de> Deserialize<'de> for PhotoEntry {
         if legacy_texture {
             adjusted.migrate_legacy_skin_texture().map_err(D::Error::custom)?;
             for step in history.steps_mut() {
-                step.snapshot.params.migrate_legacy_skin_texture().map_err(D::Error::custom)?;
+                std::sync::Arc::make_mut(&mut step.snapshot)
+                    .params
+                    .migrate_legacy_skin_texture()
+                    .map_err(D::Error::custom)?;
             }
         }
         apply_local_masks(&mut adjusted, &local_masks);
@@ -408,6 +413,7 @@ impl<'de> Deserialize<'de> for PhotoEntry {
         // These aliases are emitted from the typed fields, so they are not opaque metadata.
         extras.remove("neutralGraySmooth");
         extras.remove("waterySmooth");
+        extras.remove("relightAnchor");
         let local_pro_grading_cache = Arc::new(Self::parse_local_pro_grading(&extras));
         let mut entry = Self {
             path,
@@ -747,6 +753,7 @@ pub fn remove_project(path: &Path) -> Result<()> {
 fn is_legacy_param_key(key: &str) -> bool {
     key == "neutralGraySmooth"
         || key == "waterySmooth"
+        || key == "relightAnchor"
         || known_param_keys().contains(key)
 }
 

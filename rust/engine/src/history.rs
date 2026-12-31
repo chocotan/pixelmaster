@@ -38,7 +38,17 @@ impl EditorSnapshot {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct HistoryStep {
     pub label: String,
-    pub snapshot: EditorSnapshot,
+    #[serde(with = "serde_snapshot_arc")]
+    pub snapshot: Arc<EditorSnapshot>,
+}
+
+/// User-named checkpoint snapshot within a photo's edit history (#26).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct NamedSnapshot {
+    pub id: u64,
+    pub name: String,
+    #[serde(with = "serde_snapshot_arc")]
+    pub snapshot: Arc<EditorSnapshot>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -47,6 +57,16 @@ pub enum HistoryAction {
     Redo,
     Jump(usize),
     Clear,
+}
+
+mod serde_snapshot_arc {
+    use super::*;
+    pub fn serialize<S: Serializer>(snapshot: &Arc<EditorSnapshot>, s: S) -> Result<S::Ok, S::Error> {
+        snapshot.as_ref().serialize(s)
+    }
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Arc<EditorSnapshot>, D::Error> {
+        EditorSnapshot::deserialize(d).map(Arc::new)
+    }
 }
 
 mod serde_steps {
@@ -64,6 +84,8 @@ pub struct PhotoHistory {
     #[serde(with = "serde_steps")]
     steps: Arc<Vec<HistoryStep>>,
     cursor: usize,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    snapshots: Vec<NamedSnapshot>,
     #[serde(skip)]
     gesture: bool,
     #[serde(skip)]
@@ -79,6 +101,34 @@ impl PhotoHistory {
     }
     pub fn cursor(&self) -> usize {
         self.cursor
+    }
+    pub fn named_snapshots(&self) -> &[NamedSnapshot] {
+        &self.snapshots
+    }
+    pub fn save_named_snapshot(&mut self, name: String, snapshot: EditorSnapshot) -> u64 {
+        let trimmed = name.trim();
+        let label = if trimmed.is_empty() {
+            format!("快照 {}", self.snapshots.len() + 1)
+        } else {
+            trimmed.to_string()
+        };
+        let next_id = self.snapshots.iter().map(|s| s.id).max().unwrap_or(0) + 1;
+        self.snapshots.push(NamedSnapshot {
+            id: next_id,
+            name: label,
+            snapshot: Arc::new(snapshot),
+        });
+        next_id
+    }
+    pub fn delete_named_snapshot(&mut self, id: u64) -> bool {
+        let before = self.snapshots.len();
+        self.snapshots.retain(|s| s.id != id);
+        self.snapshots.len() != before
+    }
+    pub fn apply_named_snapshot(&mut self, id: u64) -> Option<EditorSnapshot> {
+        let found = self.snapshots.iter().find(|s| s.id == id)?.snapshot.clone();
+        self.end_gesture();
+        Some((*found).clone())
     }
     pub fn can_undo(&self) -> bool {
         self.cursor > 0 && !self.steps.is_empty()
@@ -147,7 +197,7 @@ impl PhotoHistory {
         if steps.is_empty() {
             steps.push(HistoryStep {
                 label: "初始状态".into(),
-                snapshot: before,
+                snapshot: Arc::new(before),
             });
             self.cursor = 0;
         }
@@ -168,14 +218,14 @@ impl PhotoHistory {
                 return Ok(true);
             }
             if let Some(step) = steps.get_mut(self.cursor) {
-                step.snapshot = after;
+                step.snapshot = Arc::new(after);
             }
         } else {
             steps.push(HistoryStep {
                 label: label
                     .map(str::to_owned)
                     .unwrap_or_else(|| edit_label(&paths)),
-                snapshot: after,
+                snapshot: Arc::new(after),
             });
             self.cursor = steps.len() - 1;
         }
@@ -197,7 +247,7 @@ impl PhotoHistory {
             }]);
             self.cursor = 0;
             self.end_gesture();
-            return Some(current);
+            return Some((*current).clone());
         }
         self.end_gesture();
         let index = match action {
@@ -208,7 +258,7 @@ impl PhotoHistory {
         };
         let snapshot = self.steps.get(index)?.snapshot.clone();
         self.cursor = index;
-        Some(snapshot)
+        Some((*snapshot).clone())
     }
 
     /// Validate persisted cursor/state before accepting a project from disk.
@@ -227,7 +277,7 @@ impl PhotoHistory {
             bail!("history cursor is out of range");
         };
         if !step.snapshot.semantic_eq(current)
-            && serde_json::to_value(&step.snapshot)? != serde_json::to_value(current)?
+            && serde_json::to_value(&*step.snapshot)? != serde_json::to_value(current)?
         {
             bail!("history current snapshot does not match photo state");
         }
@@ -429,5 +479,26 @@ mod tests {
         h.record(after, moved, None).unwrap();
         assert_eq!(h.steps().len(), 2);
         assert_eq!(h.apply(HistoryAction::Undo).unwrap().curves[0].len(), 2);
+    }
+
+    #[test]
+    fn named_snapshots_and_photo_entry_streaming_roundtrip() {
+        let mut h = PhotoHistory::default();
+        let mut s1 = snapshot(0.75);
+        s1.params.contrast = 18.0;
+        let id1 = h.save_named_snapshot("Warm Tone".into(), s1.clone());
+        let id2 = h.save_named_snapshot(String::new(), snapshot(-0.5));
+        assert_eq!(h.named_snapshots().len(), 2);
+        assert_eq!(h.named_snapshots()[1].name, "快照 2");
+        assert_eq!(h.apply_named_snapshot(id1).unwrap().params.contrast, 18.0);
+        assert!(h.delete_named_snapshot(id2));
+        assert_eq!(h.named_snapshots().len(), 1);
+
+        let mut entry = super::super::PhotoEntry::new(std::path::PathBuf::from("test.arw"));
+        entry.history = h;
+        let json = serde_json::to_string(&entry).unwrap();
+        let restored: super::super::PhotoEntry = serde_json::from_str(&json).unwrap();
+        assert_eq!(restored.history.named_snapshots().len(), 1);
+        assert_eq!(restored.history.named_snapshots()[0].name, "Warm Tone");
     }
 }

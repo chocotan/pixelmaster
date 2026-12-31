@@ -289,6 +289,71 @@ impl Default for ExportOptions {
     }
 }
 
+/// 9-point anchor placement for exported image or text watermarks.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum WatermarkPosition {
+    TopLeft,
+    TopCenter,
+    TopRight,
+    MiddleLeft,
+    Center,
+    MiddleRight,
+    BottomLeft,
+    BottomCenter,
+    #[default]
+    BottomRight,
+}
+
+/// Extended delivery options for color-managed ICC gamut conversion, JPEG size caps,
+/// resizing, exhibition borders, and text/image watermarks.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct ExportDeliveryOptions {
+    pub color_space: pm_engine::ExportColorSpace,
+    pub max_file_size_kb: Option<u32>,
+    pub max_long_edge: Option<u32>,
+    /// Exhibition frame padding width as percentage of `min(width, height)` (`0.0..=20.0`).
+    pub border_width_pct: f32,
+    /// Border fill color `[R, G, B]` (default white `[255, 255, 255]`).
+    pub border_color_rgb: [u8; 3],
+    /// Optional UTF-8 text watermark (rendered with shadow for contrast).
+    pub watermark_text: Option<String>,
+    /// Optional PNG/RGBA logo watermark path layered at `watermark_opacity`.
+    pub watermark_image_path: Option<PathBuf>,
+    /// Watermark opacity in `0.05..=1.0` (default `0.72`).
+    pub watermark_opacity: f32,
+    /// 9-point anchor placement inside the final image.
+    pub watermark_position: WatermarkPosition,
+}
+
+impl Default for ExportDeliveryOptions {
+    fn default() -> Self {
+        Self {
+            color_space: pm_engine::ExportColorSpace::default(),
+            max_file_size_kb: None,
+            max_long_edge: None,
+            border_width_pct: 0.0,
+            border_color_rgb: [255, 255, 255],
+            watermark_text: None,
+            watermark_image_path: None,
+            watermark_opacity: 0.72,
+            watermark_position: WatermarkPosition::BottomRight,
+        }
+    }
+}
+
+impl ExportDeliveryOptions {
+    pub fn has_frame_overlay(&self) -> bool {
+        self.border_width_pct > 0.01
+            || self
+                .watermark_text
+                .as_deref()
+                .is_some_and(|s| !s.trim().is_empty())
+            || self.watermark_image_path.is_some()
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct BackendInfo {
@@ -319,6 +384,8 @@ pub struct AnalysisSummary {
     pub slot_faces: Vec<i32>,
     #[serde(default)]
     pub face_roles: Vec<pm_ai::person_role::PersonRolePrediction>,
+    #[serde(default)]
+    pub active_relight_anchor: Option<[f32; 4]>,
 }
 
 pub use pm_ai::person_role::{

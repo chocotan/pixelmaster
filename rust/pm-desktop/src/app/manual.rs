@@ -31,6 +31,7 @@ impl Desktop {
         self.commit(None);
         let Some(photo) = self.photo() else { return };
         let before = photo.tool_state.clone();
+        self.workspace.last_manual_tool = tool;
         self.workspace.open_tool_panel();
         self.dismiss_tool_exit();
         self.editor.activity = Activity::Manual { tool, before };

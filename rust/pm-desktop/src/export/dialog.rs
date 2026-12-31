@@ -5,13 +5,22 @@ use super::{
 use crate::{
     i18n::{is_en, tr},
     library::widgets::*,
+    style,
+    widgets::{button, Look},
 };
-use egui::{self, vec2, Align2, FontId, Key, Pos2, Rect, Sense, StrokeKind, Ui};
+use egui::{self, vec2, Align2, FontId, Key, Pos2, Rect, Sense, Stroke, StrokeKind, Ui};
 use pm_engine::project::Project;
 use std::{path::Path, time::Instant};
 
-const DIALOG_W: f32 = 504.;
+const DIALOG_W: f32 = 540.;
 const CONTENT_W: f32 = DIALOG_W - 32.;
+const LABEL_W: f32 = 92.;
+const CTRL_W: f32 = CONTENT_W - LABEL_W;
+
+fn hairline(ui: &Ui, p: Palette, x: f32, y: f32) {
+    ui.painter()
+        .hline(x..=x + CONTENT_W, y, (1., p.line_subtle));
+}
 
 impl Export {
     pub(super) fn dialog(
@@ -26,60 +35,106 @@ impl Export {
         let photo = &project.photos[index].path;
         let o = ui.min_rect().min;
         let mut close = self.header(ui, p, o);
-        let mut pos = o + vec2(16., 60.);
-        self.destination(ui, p, pos, photo);
-        pos.y += if self.prefs.custom { 76. } else { 94. };
-        let count = self.ranges(ui, p, pos, batch);
-        pos.y += 124.;
-        self.format(ui, p, pos);
-        pos.y += 58.;
-        self.naming(ui, p, pos, photo);
-        pos.y += 60.;
-        pos.y += self.metadata_privacy(ui, p, pos);
-        pos.y += self.resize_section(ui, p, pos);
-
+        let mut count = 0usize;
         let mut hdr_ok = true;
-        if self.prefs.format == "exr" {
-            let blocker = batch
-                .indices(self.scope, self.include_hidden)
-                .find_map(|i| super::hdr_export_blocker(&project.photos[i]));
-            hdr_ok = blocker.is_none();
-            let hint = blocker
-                .unwrap_or_else(|| tr("按所选照片当前的 HDR 设置导出；不会修改调色参数。"));
-            let color = if hdr_ok { p.text } else { p.warning };
-            pos.y += 8.;
-            let galley = ui
-                .painter()
-                .layout(hint.into(), FontId::proportional(12.), color, CONTENT_W);
-            let height = galley.size().y;
-            ui.painter().galley(pos, galley, color);
-            pos.y += height;
-        }
-        if self.busy() || !self.message.is_empty() || !self.failed_items.is_empty() {
-            pos.y += 10.;
-            pos.y += self.status(ui, p, pos);
-        }
-        let dir_empty = self.prefs.custom && self.prefs.dir.trim().is_empty();
-        let warning = if count == 0 {
-            Some((batch.empty_reason(self.scope), p.warning))
-        } else if dir_empty {
-            Some((tr("请选择目标文件夹"), p.subtle))
-        } else if !self.prefs.valid_directory() {
-            Some((tr("保存路径无效"), p.warning))
-        } else if !self.prefs.valid_suffix() {
-            Some((tr("文件名后缀无效"), p.warning))
-        } else if !enabled && !self.busy() {
-            Some((tr("请先完成当前工具操作"), p.warning))
-        } else {
-            self.prefs_error.as_deref().map(|e| (e, p.warning))
-        };
-        if let Some((msg, color)) = warning {
-            let line = rect(pos, 0., 6., CONTENT_W, 18.);
-            truncate(ui, line, msg, FontId::proportional(11.), color);
-            ui.interact(line, ui.id().with("导出提示"), Sense::hover())
-                .on_hover_text(msg);
-            pos.y += 24.;
-        }
+
+        let was_editing_text = ui
+            .ctx()
+            .memory(|m| m.focused())
+            .is_some_and(|id| egui::TextEdit::load_state(ui.ctx(), id).is_some());
+
+        let scroll_top = o + vec2(0., 46.);
+        let max_scroll_h = (ui.ctx().screen_rect().height() - 168.).clamp(260., 760.);
+        let scroll_rect = Rect::from_min_size(scroll_top, vec2(DIALOG_W, max_scroll_h));
+        let mut body_ui = ui.new_child(
+            egui::UiBuilder::new()
+                .id_salt("export-dialog-body-box")
+                .max_rect(scroll_rect),
+        );
+        let scroll_out = egui::ScrollArea::vertical()
+            .id_salt("export-dialog-scroll")
+            .max_height(max_scroll_h)
+            .auto_shrink([false, true])
+            .show(&mut body_ui, |ui| {
+                let start = ui.min_rect().min;
+                let mut pos = start + vec2(16., 14.);
+
+                pos.y += self.destination(ui, p, pos, photo);
+                pos.y += 14.;
+                hairline(ui, p, pos.x, pos.y);
+                pos.y += 14.;
+
+                let (range_h, range_count) = self.ranges(ui, p, pos, batch);
+                count = range_count;
+                pos.y += range_h;
+                pos.y += 14.;
+                hairline(ui, p, pos.x, pos.y);
+                pos.y += 14.;
+
+                pos.y += self.format_and_naming(ui, p, pos, photo);
+                pos.y += 14.;
+                hairline(ui, p, pos.x, pos.y);
+                pos.y += 14.;
+
+                let resize_h = self.resize_section(ui, p, pos);
+                if resize_h > 0. {
+                    pos.y += resize_h;
+                    pos.y += 14.;
+                    hairline(ui, p, pos.x, pos.y);
+                    pos.y += 14.;
+                }
+
+                pos.y += self.metadata_and_watermark(ui, p, pos);
+
+                if self.prefs.format == "exr" {
+                    let blocker = batch
+                        .indices(self.scope, self.include_hidden)
+                        .find_map(|i| super::hdr_export_blocker(&project.photos[i]));
+                    hdr_ok = blocker.is_none();
+                    let hint = blocker
+                        .unwrap_or_else(|| tr("按所选照片当前的 HDR 设置导出；不会修改调色参数。"));
+                    let color = if hdr_ok { p.text } else { p.warning };
+                    pos.y += 10.;
+                    let galley = ui.painter().layout(
+                        hint.into(),
+                        FontId::proportional(12.),
+                        color,
+                        CONTENT_W,
+                    );
+                    let height = galley.size().y;
+                    ui.painter().galley(pos, galley, color);
+                    pos.y += height;
+                }
+                if self.busy() || !self.message.is_empty() || !self.failed_items.is_empty() {
+                    pos.y += 12.;
+                    pos.y += self.status(ui, p, pos);
+                }
+                let dir_empty = self.prefs.custom && self.prefs.dir.trim().is_empty();
+                let warning = if count == 0 {
+                    Some((batch.empty_reason(self.scope), p.warning))
+                } else if dir_empty {
+                    Some((tr("请选择目标文件夹"), p.subtle))
+                } else if !self.prefs.valid_directory() {
+                    Some((tr("保存路径无效"), p.warning))
+                } else if !self.prefs.valid_suffix() {
+                    Some((tr("文件名后缀无效"), p.warning))
+                } else if !enabled && !self.busy() {
+                    Some((tr("请先完成当前工具操作"), p.warning))
+                } else {
+                    self.prefs_error.as_deref().map(|e| (e, p.warning))
+                };
+                if let Some((msg, color)) = warning {
+                    let line = rect(pos, 0., 8., CONTENT_W, 18.);
+                    truncate(ui, line, msg, FontId::proportional(11.5), color);
+                    ui.interact(line, ui.id().with("导出提示"), Sense::hover())
+                        .on_hover_text(msg);
+                    pos.y += 26.;
+                }
+                let body_h = (pos.y - start.y + 14.).max(120.);
+                ui.allocate_space(vec2(DIALOG_W, body_h));
+                body_h
+            });
+        let used_scroll_h = scroll_out.inner.min(max_scroll_h);
         let ready = enabled
             && count > 0
             && hdr_ok
@@ -87,7 +142,7 @@ impl Export {
             && self.prefs.valid_directory()
             && self.prefs.valid_suffix()
             && !self.run.as_ref().is_some_and(|r| r.cancel.is_cancelled());
-        let footer = rect(pos, -16., 14., DIALOG_W, 56.);
+        let footer = Rect::from_min_size(o + vec2(0., 46. + used_scroll_h), vec2(DIALOG_W, 56.));
         ui.set_min_size(vec2(DIALOG_W, footer.bottom() - o.y));
         let (dismiss, mut submit) = self.footer(ui, p, footer, photo, count, ready);
         // Let Enter trigger export immediately (Ctrl+E -> Enter) when not typing in an input or popup.
@@ -96,6 +151,7 @@ impl Export {
             .memory(|m| m.focused())
             .is_some_and(|id| egui::TextEdit::load_state(ui.ctx(), id).is_some());
         if ready
+            && !was_editing_text
             && !editing_text
             && !ui.memory(|m| m.any_popup_open())
             && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::Enter))
@@ -119,7 +175,13 @@ impl Export {
     }
 
     fn header(&self, ui: &Ui, p: Palette, o: Pos2) -> bool {
-        let title = text(ui, o + vec2(16., 22.), "导出", 16., p.text);
+        let title = ui.painter().text(
+            o + vec2(16., 23.),
+            Align2::LEFT_CENTER,
+            tr("导出"),
+            style::medium_font(ui.ctx(), 16.),
+            p.text,
+        );
         if let Some(run) = &self.run {
             let remaining = run.total.saturating_sub(run.finished);
             let badge = ui.painter().layout_no_wrap(
@@ -132,63 +194,52 @@ impl Export {
                 p.accent,
             );
             let r = rect(title.right_center(), 10., -11., badge.size().x + 16., 22.);
-            ui.painter().rect_filled(r, 6, p.selected);
+            ui.painter().rect_filled(r, style::R_SM, p.selected);
             ui.painter()
                 .galley(r.center() - badge.size() / 2., badge, p.accent);
         }
         ui.painter()
-            .hline(o.x..=o.x + DIALOG_W, o.y + 44.5, (1., p.line));
+            .hline(o.x..=o.x + DIALOG_W, o.y + 45.5, (1., p.line_subtle));
         p.icon_button(
             ui,
-            rect(o, DIALOG_W - 38., 9., 26., 26.),
+            rect(o, DIALOG_W - 38., 10., 26., 26.),
             "x",
             "关闭  Esc",
         )
         .clicked()
     }
 
-    fn destination(&mut self, ui: &mut Ui, p: Palette, o: Pos2, photo: &Path) {
-        text(ui, o + vec2(0., 12.), "保存位置", 12., p.secondary);
-        let switch_w = if is_en() { 196. } else { 168. };
-        let switch = rect(o, CONTENT_W - switch_w, 0., switch_w, 24.);
-        ui.painter()
-            .rect(switch, 6, p.base, (1., p.line), StrokeKind::Inside);
-        let (sub_w, cus_w) = if is_en() { (86., 102.) } else { (88., 72.) };
-        for (custom, label, r) in [
-            (false, "原图子目录", rect(switch.min, 3., 3., sub_w, 18.)),
-            (true, "指定目录", rect(switch.min, 5. + sub_w, 3., cus_w, 18.)),
-        ] {
-            let response = target(ui, r, label, true);
-            if response.clicked() {
-                self.prefs.custom = custom;
+    fn destination(&mut self, ui: &mut Ui, p: Palette, o: Pos2, photo: &Path) -> f32 {
+        text(ui, o + vec2(0., 15.), "保存位置", 12.5, p.secondary);
+        let mut dest_idx = usize::from(self.prefs.custom);
+        let seg_r = rect(o, LABEL_W, 0., CTRL_W, 30.);
+        let prev_custom = self.prefs.custom;
+        let mut focus_custom_dir = false;
+        if p.segmented(
+            ui,
+            seg_r,
+            ui.id().with("export-dest-mode"),
+            &["原图子目录", "指定目录"],
+            &mut dest_idx,
+        ) {
+            self.prefs.custom = dest_idx == 1;
+            if self.prefs.custom && !prev_custom {
+                focus_custom_dir = true;
             }
-            let active = self.prefs.custom == custom;
-            if active {
-                ui.painter().rect_filled(r, 4, p.panel);
-            }
-            ui.painter().text(
-                r.center(),
-                Align2::CENTER_CENTER,
-                tr(label),
-                FontId::proportional(11.),
-                if active {
-                    p.accent
-                } else if response.hovered() {
-                    p.text
-                } else {
-                    p.subtle
-                },
-            );
         }
+
         let parent = photo.parent().unwrap_or(Path::new("."));
         let default_dir = default_directory(photo);
         let default = default_dir.display().to_string();
         if self.prefs.custom {
+            text(ui, o + vec2(0., 53.), "目标目录", 12., p.muted);
             let trimmed = self.prefs.dir.trim();
             let custom_exists = if trimmed.is_empty() {
                 false
             } else if let Some((cached_dir, checked_at, cached)) = &self.dir_exists_cache {
-                if cached_dir == trimmed && checked_at.elapsed() < std::time::Duration::from_millis(500) {
+                if cached_dir == trimmed
+                    && checked_at.elapsed() < std::time::Duration::from_millis(500)
+                {
                     *cached
                 } else {
                     let exists = Path::new(trimmed).is_dir();
@@ -201,28 +252,21 @@ impl Export {
                 exists
             };
             let open_w = if custom_exists { 34. } else { 0. };
-            let browse_w = if is_en() { 78. } else { 64. };
-            let input_w = CONTENT_W - (browse_w + 6.) - open_w;
-            p.input(
+            let browse_w = if is_en() { 82. } else { 70. };
+            let input_w = CTRL_W - (browse_w + 6.) - open_w;
+            let dir_resp = p.input(
                 ui,
-                rect(o, 0., 32., input_w, 30.),
+                rect(o, LABEL_W, 38., input_w, 30.),
                 ui.id().with("指定目录输入"),
                 &mut self.prefs.dir,
                 &default,
                 true,
             );
-            let r = rect(o, input_w + 6., 32., browse_w, 30.);
-            let browse = target(ui, r, "浏览", true);
-            ui.painter().rect(
-                r,
-                4,
-                if browse.hovered() { p.hover } else { p.raised },
-                (1., p.strong),
-                StrokeKind::Inside,
-            );
-            icon(ui, r.left_center() + vec2(16., 0.), "folder", 14., p.gold);
-            text(ui, r.left_center() + vec2(27., 0.), "浏览", 12., p.text);
-            if browse.clicked() {
+            if focus_custom_dir {
+                dir_resp.request_focus();
+            }
+            let browse_r = rect(o, LABEL_W + input_w + 6., 38., browse_w, 30.);
+            if button(ui, browse_r, "folder", "浏览", "", Look::Box).clicked() {
                 let start = if custom_exists {
                     Path::new(self.prefs.dir.trim())
                 } else {
@@ -238,7 +282,7 @@ impl Export {
                 }
             }
             if custom_exists {
-                let open_rect = rect(o, CONTENT_W - 28., 34., 26., 26.);
+                let open_rect = rect(o, CONTENT_W - 26., 40., 26., 26.);
                 if p.icon_button(ui, open_rect, "folder-open", "打开所选导出目录")
                     .clicked()
                 {
@@ -251,29 +295,28 @@ impl Export {
                     }
                 }
             }
+            68.
         } else {
-            let r = rect(o, 0., 32., CONTENT_W, 49.);
-            ui.painter()
-                .rect(r, 4, p.base, (1., p.line), StrokeKind::Inside);
-            let path = rect(r.min, 11., 8., CONTENT_W - 56., 16.);
-            truncate(ui, path, &default, FontId::monospace(11.), p.text);
-            ui.interact(path, ui.id().with("默认目录"), Sense::hover())
-                .on_hover_text(default);
+            text(ui, o + vec2(0., 47.), "默认路径", 12., p.muted);
+            let path_rect = rect(o, LABEL_W, 38., CTRL_W - 34., 18.);
+            truncate(ui, path_rect, &default, FontId::monospace(11.5), p.text);
+            ui.interact(path_rect, ui.id().with("默认目录"), Sense::hover())
+                .on_hover_text(&default);
             let before = text(
                 ui,
-                r.min + vec2(11., 32.),
+                o + vec2(LABEL_W, 64.),
                 "自动保存在每张照片所在文件夹的 ",
-                10.,
+                11.,
                 p.subtle,
             );
             let sub = ui.painter().text(
                 before.right_center(),
                 Align2::LEFT_CENTER,
                 "pixelmaster_export",
-                FontId::monospace(10.),
-                p.subtle,
+                FontId::monospace(11.),
+                p.secondary,
             );
-            text(ui, sub.right_center(), " 子目录中", 10., p.subtle);
+            text(ui, sub.right_center(), " 子目录中", 11., p.subtle);
             let export_exists = default_dir.is_dir();
             let (target_dir, tip) = if export_exists {
                 (default_dir.as_path(), "打开导出子目录 pixelmaster_export")
@@ -282,7 +325,7 @@ impl Export {
             };
             if p.icon_button(
                 ui,
-                rect(r.min, CONTENT_W - 37., 11.5, 26., 26.),
+                rect(o, CONTENT_W - 26., 40., 26., 26.),
                 "folder-open",
                 tip,
             )
@@ -296,92 +339,71 @@ impl Export {
                     };
                 }
             }
+            74.
         }
     }
 
-    fn ranges(&mut self, ui: &mut Ui, p: Palette, o: Pos2, batch: &BatchView<'_>) -> usize {
-        text(ui, o + vec2(0., 8.), "导出范围", 12., p.secondary);
+    fn ranges(&mut self, ui: &mut Ui, p: Palette, o: Pos2, batch: &BatchView<'_>) -> (f32, usize) {
+        text(ui, o + vec2(0., 9.), "导出范围", 12.5, p.secondary);
         let summary = batch.selection_label();
-        let stats = rect(o, 70., -1., CONTENT_W - 70., 18.);
+        let stats = rect(o, LABEL_W, 0., CTRL_W - 124., 18.);
         truncate(ui, stats, &summary, FontId::proportional(12.), p.secondary);
         ui.interact(stats, ui.id().with("已选统计"), Sense::hover())
-            .on_hover_text(summary);
+            .on_hover_text(&summary);
+
         let gap = 6.;
-        let cell_w = (CONTENT_W - gap * 3.) / 4.;
+        let cell_w = (CTRL_W - gap * 3.) / 4.;
         for (i, scope) in Scope::SCOPES.into_iter().enumerate() {
             let (count, hidden) = batch.counts(scope);
             let enabled = count > 0;
             let title = scope.label();
             let r = rect(
                 o,
-                (i % 4) as f32 * (cell_w + gap),
-                22. + (i / 4) as f32 * 34.,
+                LABEL_W + (i % 4) as f32 * (cell_w + gap),
+                26. + (i / 4) as f32 * 36.,
                 cell_w,
                 30.,
             );
             let label = format!("{title} ({count})");
-            let response = target(ui, r, &label, enabled).on_hover_text(if enabled {
-                if hidden > 0 {
-                    if is_en() {
-                        format!("{} visible · {hidden} hidden", count - hidden)
+            let response = p
+                .option_pill(ui, r, &label, self.scope == scope, enabled)
+                .on_hover_text(if enabled {
+                    if hidden > 0 {
+                        if is_en() {
+                            format!("{} visible · {hidden} hidden", count - hidden)
+                        } else {
+                            format!("可见 {} 张 · 隐藏 {hidden} 张", count - hidden)
+                        }
+                    } else if is_en() {
+                        format!("{count} photo(s)")
                     } else {
-                        format!("可见 {} 张 · 隐藏 {hidden} 张", count - hidden)
+                        format!("共 {count} 张照片")
                     }
-                } else if is_en() {
-                    format!("{count} photo(s)")
                 } else {
-                    format!("共 {count} 张照片")
-                }
-            } else {
-                batch.empty_reason(scope).to_owned()
-            });
+                    batch.empty_reason(scope).to_owned()
+                });
             if enabled && response.clicked() && self.scope != scope {
                 self.scope = scope;
                 self.include_hidden = false;
             }
-            let (bg, border, fg) = if self.scope == scope {
-                (p.selected, p.accent, p.accent)
-            } else {
-                (
-                    if response.hovered() && enabled {
-                        p.raised
-                    } else {
-                        p.inset
-                    },
-                    p.line,
-                    p.secondary,
-                )
-            };
-            let mut painter = ui.painter().clone();
-            if !enabled {
-                painter.set_opacity(0.35);
-            }
-            painter.rect(r, 4, bg, (1., border), StrokeKind::Inside);
-            painter.text(
-                r.center(),
-                Align2::CENTER_CENTER,
-                label,
-                FontId::proportional(12.),
-                fg,
-            );
         }
         let (total, hidden) = batch.counts(self.scope);
+        let mut h = 92.;
         if hidden > 0 {
-            // The dialog sizes itself from the footer. Keep this row off its layout cursor.
-            let mut row = ui.new_child(
-                egui::UiBuilder::new()
-                    .id_salt("export-hidden")
-                    .max_rect(rect(o, 0., 91., 210., 24.))
-                    .layout(egui::Layout::left_to_right(egui::Align::Center)),
-            );
-            row.checkbox(
+            let chk_label = if is_en() {
+                format!("Include {hidden} hidden")
+            } else {
+                format!("包含 {hidden} 张隐藏照片")
+            };
+            p.checkbox(
+                ui,
+                rect(o, LABEL_W, 98., CTRL_W, 24.),
+                ui.id().with("export-hidden"),
                 &mut self.include_hidden,
-                if is_en() {
-                    format!("Include {hidden} hidden")
-                } else {
-                    format!("包含 {hidden} 张隐藏照片")
-                },
+                &chk_label,
+                true,
             );
+            h = 122.;
         } else {
             self.include_hidden = false;
         }
@@ -399,34 +421,47 @@ impl Export {
             format!("最终导出 {count} 张")
         };
         ui.painter().text(
-            o + vec2(CONTENT_W, 103.),
+            o + vec2(CONTENT_W, 9.),
             Align2::RIGHT_CENTER,
             summary_text,
-            FontId::proportional(12.),
+            style::medium_font(ui.ctx(), 12.),
             p.text,
         );
-        count
+        (h, count)
     }
 
-    fn format(&mut self, ui: &mut Ui, p: Palette, o: Pos2) {
-        let half = (CONTENT_W - 12.) * 0.5;
-        text(ui, o + vec2(0., 8.), "文件格式", 12., p.secondary);
-        let r = rect(o, 0., 20., half, 30.);
+    fn format_and_naming(
+        &mut self,
+        ui: &mut Ui,
+        p: Palette,
+        o: Pos2,
+        photo: &Path,
+    ) -> f32 {
+        text(ui, o + vec2(0., 15.), "文件格式", 12.5, p.secondary);
+        let fmt_w = 220.;
+        let r = rect(o, LABEL_W, 0., fmt_w, 30.);
         let select = target(ui, r, "文件格式", true);
+        let stroke = if select.hovered() {
+            Stroke::new(1.0_f32, p.strong)
+        } else if p.light {
+            Stroke::new(1.0_f32, p.line)
+        } else {
+            Stroke::NONE
+        };
         ui.painter()
-            .rect(r, 4, p.base, (1., p.line), StrokeKind::Inside);
+            .rect(r, style::R_SM, p.inset, stroke, StrokeKind::Inside);
         let label = FORMATS
             .iter()
             .find(|(key, _)| *key == self.prefs.format)
             .unwrap()
             .1;
-        text(ui, r.left_center() + vec2(12., 0.), label, 12., p.text);
+        text(ui, r.left_center() + vec2(12., 0.), label, 12.5, p.text);
         icon(
             ui,
-            r.right_center() - vec2(10., 0.),
+            r.right_center() - vec2(12., 0.),
             "chevron-down",
             14.,
-            p.text,
+            p.secondary,
         );
         let popup = select.id.with("formats");
         if select.clicked() {
@@ -441,217 +476,252 @@ impl Export {
             |ui| {
                 ui.spacing_mut().item_spacing.y = 0.;
                 for (key, label) in FORMATS {
-                    let (r, _) = ui.allocate_exact_size(vec2(half - 2., 26.), Sense::hover());
+                    let (r, _) = ui.allocate_exact_size(vec2(fmt_w - 2., 28.), Sense::hover());
                     let option = target(ui, r, label, true);
-                    if option.hovered() || key == self.prefs.format {
-                        ui.painter().rect_filled(r, 2, p.hover);
+                    let active = key == self.prefs.format;
+                    if option.hovered() {
+                        ui.painter().rect_filled(r, style::R_XS, p.hover);
+                    } else if active {
+                        ui.painter().rect_filled(r, style::R_XS, p.selected);
                     }
-                    text(ui, r.left_center() + vec2(12., 0.), label, 12., p.text);
+                    text(
+                        ui,
+                        r.left_center() + vec2(12., 0.),
+                        label,
+                        12.5,
+                        if active { p.accent } else { p.text },
+                    );
                     if option.clicked() {
                         self.prefs.format = key.into();
                     }
                 }
             },
         );
-        if self.prefs.format == "exr" {
-            text(ui, o + vec2(half + 12., 8.), "HDR 导出要求", 12., p.secondary);
-            let hint_rect = rect(o, half + 12., 20., half, 30.);
+
+        let next_y = if self.prefs.format == "exr" {
+            text(ui, o + vec2(0., 52.), "HDR 要求", 12.5, p.secondary);
+            let hint_rect = rect(o, LABEL_W, 38., CTRL_W, 28.);
             ui.painter()
-                .rect(hint_rect, 4, p.inset, (1., p.line), StrokeKind::Inside);
+                .rect_filled(hint_rect, style::R_SM, p.chip_bg);
             truncate(
                 ui,
-                rect(hint_rect.min, 8., 7., half - 16., 16.),
+                rect(hint_rect.min, 10., 6., CTRL_W - 20., 16.),
                 tr("需开启「影调 → HDR 高动态范围」"),
-                FontId::proportional(11.),
+                FontId::proportional(11.5),
                 p.gold,
             );
             ui.interact(hint_rect, ui.id().with("exr-hdr-hint"), Sense::hover())
                 .on_hover_text(tr(
                     "OpenEXR 32-bit 浮点导出需要目标照片在「调整 → 影调 → HDR 高动态范围」中启用 HDR；未启用的照片导出时会报错。",
                 ));
+            74.
         } else {
-            let quality = &mut self.prefs.quality;
+            let is_jpg = self.prefs.format == "jpg";
             text(
                 ui,
-                o + vec2(half + 12., 8.),
-                &if is_en() {
-                    format!("JPEG Quality ({quality}%)")
-                } else {
-                    format!("JPEG 品质 ({quality}%)")
-                },
-                12.,
-                if self.prefs.format == "jpg" {
-                    p.secondary
-                } else {
-                    p.muted
-                },
+                o + vec2(0., 49.),
+                "JPEG 品质",
+                12.5,
+                if is_jpg { p.secondary } else { p.muted },
             );
-            slider(
-                ui,
-                p,
-                rect(o, half + 12., 22., half, 24.),
-                quality,
-                self.prefs.format == "jpg",
+            let slider_rect = rect(o, LABEL_W, 38., CTRL_W, 40.);
+            let mut q_ui = ui.new_child(
+                egui::UiBuilder::new()
+                    .id_salt("export-jpeg-quality")
+                    .max_rect(slider_rect),
             );
-        }
-    }
+            if !is_jpg {
+                q_ui.disable();
+            }
+            let mut q = self.prefs.quality as f32;
+            if crate::adjust::slider(&mut q_ui, "", &mut q, 50.0..=100.0, 95.0, 0) {
+                self.prefs.quality = q.round().clamp(50.0, 100.0) as u32;
+            }
+            86.
+        };
 
-    fn naming(&mut self, ui: &mut Ui, p: Palette, o: Pos2, photo: &Path) {
-        let half = (CONTENT_W - 12.) * 0.5;
-        text(ui, o + vec2(0., 8.), "文件名后缀", 12., p.secondary);
-        let preview = self.prefs.filename_preview(photo);
-        let preview_rect = rect(o, if is_en() { 92. } else { 70. }, 0., half - if is_en() { 92. } else { 70. }, 16.);
-        truncate(
-            ui,
-            preview_rect,
-            &preview,
-            FontId::monospace(10.),
-            p.subtle,
-        );
-        ui.interact(preview_rect, ui.id().with("命名预览"), Sense::hover())
-            .on_hover_text(if is_en() {
-                format!("Sample output filename: {preview}")
-            } else {
-                format!("示例输出文件名：{preview}")
-            });
+        text(ui, o + vec2(0., next_y + 14.), "文件名后缀", 12.5, p.secondary);
         p.input(
             ui,
-            rect(o, 0., 22., half, 28.),
+            rect(o, LABEL_W, next_y, CTRL_W, 28.),
             ui.id().with("文件名后缀输入"),
             &mut self.prefs.suffix,
             "可选，如 _精修 或 _web",
             false,
         );
+        if self.prefs.suffix.contains(['/', '\\']) {
+            self.prefs.suffix.retain(|c| c != '/' && c != '\\');
+        }
+        let preview = self.prefs.filename_preview(photo);
+        let readout = if is_en() {
+            format!("Output: {preview}")
+        } else {
+            format!("输出示例：{preview}")
+        };
+        let preview_rect = rect(o, LABEL_W, next_y + 32., CTRL_W, 16.);
+        truncate(ui, preview_rect, &readout, FontId::monospace(11.), p.subtle);
+        let preview_resp = ui
+            .interact(preview_rect, ui.id().with("命名预览"), Sense::hover())
+            .on_hover_text(readout.clone());
+        preview_resp.widget_info(|| {
+            egui::WidgetInfo::labeled(egui::WidgetType::Label, true, readout.clone())
+        });
 
-        let right_x = half + 12.;
-        text(ui, o + vec2(right_x, 8.), "重名处理", 12., p.secondary);
-        let switch = rect(o, right_x, 22., half, 28.);
-        ui.painter()
-            .rect(switch, 6, p.base, (1., p.line), StrokeKind::Inside);
-        let seg_w = (half - 6.) * 0.5;
-        for (overwrite, label, tip, idx) in [
-            (
-                false,
-                "自动递增防覆盖",
-                "遇到同名文件时自动追加 _1、_2 编号，原子发布绝不覆盖已有成片或原图",
-                0,
-            ),
-            (
-                true,
-                "覆盖同名成片",
-                "直接替换输出目录中的同名导出文件（绝不覆盖原图）",
-                1,
-            ),
+        let ow_y = next_y + 56.;
+        text(ui, o + vec2(0., ow_y + 15.), "重名处理", 12.5, p.secondary);
+        let mut ow_idx = usize::from(self.prefs.overwrite);
+        let ow_rect = rect(o, LABEL_W, ow_y, CTRL_W, 30.);
+        if p.segmented(
+            ui,
+            ow_rect,
+            ui.id().with("export-overwrite"),
+            &["自动递增防覆盖", "覆盖同名成片"],
+            &mut ow_idx,
+        ) {
+            self.prefs.overwrite = ow_idx == 1;
+            if std::env::var_os("PM_DESKTOP_TRACE").is_some() {
+                eprintln!("[export-ui] overwrite={}", self.prefs.overwrite);
+            }
+        }
+        ow_y + 30.
+    }
+
+    fn resize_section(&mut self, ui: &mut Ui, p: Palette, o: Pos2) -> f32 {
+        if self.prefs.format == "exr" {
+            self.prefs.resize = ResizeMode::Original;
+            return 0.;
+        }
+        let is_jpg = self.prefs.format == "jpg";
+
+        text(ui, o + vec2(0., 15.), "输出尺寸", 12.5, p.secondary);
+        let is_custom =
+            matches!(self.prefs.resize, ResizeMode::LongEdge(v) if v != 2048 && v != 3840);
+        let mut rx = LABEL_W;
+        for (label, mode, pw) in [
+            ("原图尺寸", ResizeMode::Original, 76.),
+            ("2048 px", ResizeMode::LongEdge(2048), 72.),
+            ("3840 px (4K)", ResizeMode::LongEdge(3840), 92.),
         ] {
-            let r = rect(switch.min, 3. + idx as f32 * seg_w, 3., seg_w, 22.);
-            let resp = target(ui, r, label, true).on_hover_text(tr(tip));
-            if resp.clicked() {
-                self.prefs.overwrite = overwrite;
-                if std::env::var_os("PM_DESKTOP_TRACE").is_some() {
-                    eprintln!("[export-ui] overwrite={}", self.prefs.overwrite);
-                }
+            let pr = rect(o, rx, 0., pw, 30.);
+            if p.option_pill(ui, pr, label, self.prefs.resize == mode, true)
+                .clicked()
+            {
+                self.prefs.resize = mode;
             }
-            let active = self.prefs.overwrite == overwrite;
-            if active {
-                ui.painter().rect_filled(r, 4, p.panel);
+            rx += pw + 6.;
+        }
+        let custom_r = rect(o, rx, 0., 64., 30.);
+        if p.option_pill(ui, custom_r, "自定义", is_custom, true)
+            .clicked()
+            && !is_custom
+        {
+            self.prefs.resize = ResizeMode::LongEdge(2560);
+        }
+        rx += 70.;
+        if is_custom {
+            if let ResizeMode::LongEdge(v) = &mut self.prefs.resize {
+                let dv_rect = rect(o, rx, 2., (CONTENT_W - rx).max(76.), 26.);
+                let mut dv_ui = ui.new_child(
+                    egui::UiBuilder::new()
+                        .id_salt("export-resize-custom-val")
+                        .max_rect(dv_rect)
+                        .layout(egui::Layout::left_to_right(egui::Align::Center)),
+                );
+                dv_ui.add(
+                    egui::DragValue::new(v)
+                        .range(256..=16384)
+                        .speed(16.0)
+                        .suffix(" px"),
+                );
             }
-            ui.painter().text(
-                r.center(),
-                Align2::CENTER_CENTER,
-                tr(label),
-                FontId::proportional(11.),
-                if active {
-                    p.accent
-                } else if resp.hovered() {
-                    p.text
-                } else {
-                    p.subtle
-                },
-            );
+        }
+
+        text(ui, o + vec2(0., 53.), "色彩空间", 12.5, p.secondary);
+        let cs_gap = 6.;
+        let cs_w = (CTRL_W - cs_gap * 2.) / 3.;
+        for (i, space) in pm_engine::ExportColorSpace::ALL.into_iter().enumerate() {
+            let pr = rect(o, LABEL_W + i as f32 * (cs_w + cs_gap), 38., cs_w, 30.);
+            if p.option_pill(ui, pr, space.label(), self.prefs.color_space == space, true)
+                .clicked()
+            {
+                self.prefs.color_space = space;
+            }
+        }
+
+        if is_jpg {
+            text(ui, o + vec2(0., 89.), "体积上限", 12.5, p.secondary);
+            let mut capped = self.prefs.max_file_size_kb.is_some();
+            if p.checkbox(
+                ui,
+                rect(o, LABEL_W, 76., 184., 26.),
+                ui.id().with("export-max-kb"),
+                &mut capped,
+                "限制 JPEG 文件大小",
+                true,
+            )
+            .changed()
+            {
+                self.prefs.max_file_size_kb = capped.then_some(2048);
+            }
+            if let Some(kb) = &mut self.prefs.max_file_size_kb {
+                let kb_rect = rect(o, LABEL_W + 190., 76., 110., 26.);
+                let mut kb_ui = ui.new_child(
+                    egui::UiBuilder::new()
+                        .id_salt("export-max-kb-val")
+                        .max_rect(kb_rect)
+                        .layout(egui::Layout::left_to_right(egui::Align::Center)),
+                );
+                kb_ui.add(
+                    egui::DragValue::new(kb)
+                        .range(64..=51200)
+                        .speed(32.0)
+                        .suffix(" KB"),
+                );
+            }
+            102.
+        } else {
+            68.
         }
     }
 
-    fn metadata_privacy(&mut self, ui: &mut Ui, p: Palette, o: Pos2) -> f32 {
-        let is_exr = self.prefs.format == "exr";
-        let card_h = if is_exr { 44. } else { 78. };
-        let r = rect(o, 0., 2., CONTENT_W, card_h);
-        ui.painter()
-            .rect(r, 6, p.base, (1., p.line), StrokeKind::Inside);
-
-        if is_exr {
-            text(
-                ui,
-                r.min + vec2(10., 14.),
-                "元数据与隐私",
-                12.,
-                p.secondary,
-            );
+    fn metadata_and_watermark(&mut self, ui: &mut Ui, p: Palette, o: Pos2) -> f32 {
+        if self.prefs.format == "exr" {
+            text(ui, o + vec2(0., 10.), "元数据", 12.5, p.secondary);
             truncate(
                 ui,
-                rect(r.min, 10., 24., CONTENT_W - 20., 16.),
+                rect(o, LABEL_W, 2., CTRL_W, 18.),
                 tr("OpenEXR 仅写入线性 HDR 色彩元数据，不含相机 EXIF 或 GPS 位置。"),
-                FontId::proportional(10.5),
+                FontId::proportional(11.5),
                 p.subtle,
             );
-            return card_h + 6.;
+            return 22.;
         }
 
-        text(
-            ui,
-            r.min + vec2(10., 13.),
-            "元数据与隐私",
-            11.5,
-            p.secondary,
-        );
-        let badge = if !self.prefs.include_metadata {
-            tr("已剥离全部 EXIF")
-        } else if self.prefs.strip_gps {
-            tr("已保护隐私 · 移除 GPS 与旧缩略图")
-        } else {
-            tr("保留相机 EXIF · 自动移除旧缩略图")
-        };
-        let badge_color = if !self.prefs.include_metadata || self.prefs.strip_gps {
-            p.success
-        } else {
-            p.subtle
-        };
-        ui.painter().text(
-            r.right_top() + vec2(-10., 13.),
-            Align2::RIGHT_CENTER,
-            badge,
-            FontId::proportional(10.5),
-            badge_color,
-        );
-
-        let row_rect = rect(r.min, 10., 25., CONTENT_W - 20., 24.);
-        let mut row_ui = ui.new_child(
-            egui::UiBuilder::new()
-                .id_salt("export-metadata-privacy")
-                .max_rect(row_rect)
-                .layout(egui::Layout::left_to_right(egui::Align::Center)),
-        );
-        row_ui.spacing_mut().item_spacing.x = 14.;
+        text(ui, o + vec2(0., 13.), "元数据与隐私", 12.5, p.secondary);
         let prev_meta = self.prefs.include_metadata;
         let prev_gps = self.prefs.strip_gps;
-        row_ui
-            .checkbox(
-                &mut self.prefs.include_metadata,
-                egui::RichText::new(tr("保留拍摄元数据 (EXIF)")).size(12.),
-            )
-            .on_hover_text(tr(
-                "保留机身、镜头、光圈快门与 ISO 信息；始终自动剥离精修前的旧 IFD1 缩略图。",
-            ));
-        row_ui
-            .add_enabled(
-                self.prefs.include_metadata,
-                egui::Checkbox::new(
-                    &mut self.prefs.strip_gps,
-                    egui::RichText::new(tr("移除 GPS 位置信息")).size(12.),
-                ),
-            )
-            .on_hover_text(tr(
-                "移除 EXIF 中的 GPS 经纬度与海拔标签，同时完整保留相机、镜头与曝光参数。",
-            ));
+        p.checkbox(
+            ui,
+            rect(o, LABEL_W, 0., 200., 26.),
+            ui.id().with("export-include-metadata"),
+            &mut self.prefs.include_metadata,
+            "保留拍摄元数据 (EXIF)",
+            true,
+        )
+        .on_hover_text(tr(
+            "保留机身、镜头、光圈快门与 ISO 信息；始终自动剥离精修前的旧 IFD1 缩略图。",
+        ));
+        p.checkbox(
+            ui,
+            rect(o, LABEL_W + 208., 0., 208., 26.),
+            ui.id().with("export-strip-gps"),
+            &mut self.prefs.strip_gps,
+            "移除 GPS 位置信息",
+            self.prefs.include_metadata,
+        )
+        .on_hover_text(tr(
+            "移除 EXIF 中的 GPS 经纬度与海拔标签，同时完整保留相机、镜头与曝光参数。",
+        ));
         if self.prefs.include_metadata != prev_meta || self.prefs.strip_gps != prev_gps {
             if std::env::var_os("PM_DESKTOP_TRACE").is_some() {
                 eprintln!(
@@ -670,71 +740,172 @@ impl Export {
         }
 
         let hint = if !self.prefs.include_metadata {
-            tr("导出成片将不含任何 EXIF、GPS 或嵌入缩略图（仅保留 sRGB 色彩配置文件）。")
+            tr("已剥离全部 EXIF、GPS 与嵌入缩略图（仅保留色彩配置文件）。")
         } else if self.prefs.strip_gps {
-            tr("隐私保护已开启：保留拍摄参数，彻底移除 GPS 位置与精修前旧缩略图。")
+            tr("隐私保护已开启：保留拍摄参数，彻底移除 GPS 与精修前旧缩略图。")
         } else {
-            tr("提示：若公开发布照片，建议勾选「移除 GPS 位置信息」；旧缩略图已自动清除。")
+            tr("保留相机 EXIF 并自动清除旧缩略图；公开发布建议勾选移除 GPS。")
+        };
+        let hint_color = if !self.prefs.include_metadata || self.prefs.strip_gps {
+            p.success
+        } else {
+            p.subtle
         };
         truncate(
             ui,
-            rect(r.min, 10., 54., CONTENT_W - 20., 16.),
+            rect(o, LABEL_W, 28., CTRL_W, 16.),
             hint,
-            FontId::proportional(10.5),
-            p.subtle,
+            FontId::proportional(11.),
+            hint_color,
         );
-        card_h + 6.
-    }
 
-    fn resize_section(&mut self, ui: &mut Ui, p: Palette, o: Pos2) -> f32 {
-        if self.prefs.format == "exr" {
-            self.prefs.resize = ResizeMode::Original;
-            return 0.;
-        }
-        let r = rect(o, 0., 2., CONTENT_W, 40.);
-        ui.painter()
-            .rect(r, 6, p.base, (1., p.line), StrokeKind::Inside);
-        text(ui, r.min + vec2(10., 20.), "输出尺寸", 12., p.secondary);
-        let row_rect = rect(r.min, 84., 8., CONTENT_W - 94., 24.);
-        let mut row_ui = ui.new_child(
-            egui::UiBuilder::new()
-                .id_salt("export-resize-mode")
-                .max_rect(row_rect)
-                .layout(egui::Layout::left_to_right(egui::Align::Center)),
-        );
-        row_ui.spacing_mut().item_spacing.x = 6.;
-        for (label, mode) in [
-            (tr("原图尺寸"), ResizeMode::Original),
-            ("2048 px", ResizeMode::LongEdge(2048)),
-            ("3840 px (4K)", ResizeMode::LongEdge(3840)),
+        let border_y = 54.;
+        text(ui, o + vec2(0., border_y + 15.), "画框边距", 12.5, p.secondary);
+        let mut bx = LABEL_W;
+        for (label, pct, pw) in [
+            ("无画框", 0.0f32, 66.),
+            ("2%", 2.0, 48.),
+            ("4%", 4.0, 48.),
+            ("6%", 6.0, 48.),
         ] {
-            if row_ui.selectable_label(self.prefs.resize == mode, label).clicked() {
-                self.prefs.resize = mode;
+            let pr = rect(o, bx, border_y, pw, 30.);
+            if p.option_pill(
+                ui,
+                pr,
+                label,
+                (self.prefs.border_width_pct - pct).abs() < 0.1,
+                true,
+            )
+            .clicked()
+            {
+                self.prefs.border_width_pct = pct;
+            }
+            bx += pw + 6.;
+        }
+        if self.prefs.border_width_pct > 0.01 {
+            bx += 8.;
+            let is_white = self.prefs.border_color_rgb[0] > 128;
+            if p.option_pill(ui, rect(o, bx, border_y, 58., 30.), "白框", is_white, true)
+                .clicked()
+            {
+                self.prefs.border_color_rgb = [255, 255, 255];
+            }
+            if p.option_pill(
+                ui,
+                rect(o, bx + 64., border_y, 58., 30.),
+                "黑框",
+                !is_white,
+                true,
+            )
+            .clicked()
+            {
+                self.prefs.border_color_rgb = [20, 20, 22];
             }
         }
-        let is_custom =
-            matches!(self.prefs.resize, ResizeMode::LongEdge(v) if v != 2048 && v != 3840);
-        let custom_label = if let ResizeMode::LongEdge(v) = self.prefs.resize {
-            if is_custom {
-                format!("{v} px")
-            } else {
-                tr("自定义").into()
+
+        let wm_y = border_y + 38.;
+        text(ui, o + vec2(0., wm_y + 13.), "导出水印", 12.5, p.secondary);
+        p.checkbox(
+            ui,
+            rect(o, LABEL_W, wm_y, CTRL_W, 26.),
+            ui.id().with("export-watermark-toggle"),
+            &mut self.prefs.watermark_enabled,
+            "添加文字 / 图片水印",
+            true,
+        );
+
+        if self.prefs.watermark_enabled {
+            let pos_y = wm_y + 32.;
+            text(ui, o + vec2(0., pos_y + 14.), "水印位置", 12., p.muted);
+            let anchors = [
+                ("右下", pm_sdk::WatermarkPosition::BottomRight),
+                ("左下", pm_sdk::WatermarkPosition::BottomLeft),
+                ("居中", pm_sdk::WatermarkPosition::Center),
+                ("左上", pm_sdk::WatermarkPosition::TopLeft),
+                ("右上", pm_sdk::WatermarkPosition::TopRight),
+            ];
+            let anchor_w = 58.;
+            for (i, (lbl, pos)) in anchors.into_iter().enumerate() {
+                let pr = rect(o, LABEL_W + i as f32 * (anchor_w + 6.), pos_y, anchor_w, 28.);
+                if p.option_pill(ui, pr, lbl, self.prefs.watermark_position == pos, true)
+                    .clicked()
+                {
+                    self.prefs.watermark_position = pos;
+                }
             }
-        } else {
-            tr("自定义").into()
-        };
-        if row_ui.selectable_label(is_custom, custom_label).clicked() && !is_custom {
-            self.prefs.resize = ResizeMode::LongEdge(2560);
-        }
-        if let ResizeMode::LongEdge(v) = &mut self.prefs.resize {
-            row_ui.add(
-                egui::DragValue::new(v)
-                    .range(256..=16384)
-                    .speed(16.0)
-                    .suffix(" px"),
+
+            let detail_y = pos_y + 36.;
+            text(ui, o + vec2(0., detail_y + 14.), "水印内容", 12., p.muted);
+            let has_logo = self.prefs.watermark_image_path.is_some();
+            let clear_w = if has_logo { 54. } else { 0. };
+            let logo_w = if has_logo { 86. } else { 86. };
+            let op_w = 60.;
+            let input_w = CTRL_W - op_w - 6. - logo_w - 6. - if has_logo { clear_w + 6. } else { 0. };
+            p.input(
+                ui,
+                rect(o, LABEL_W, detail_y, input_w, 28.),
+                ui.id().with("export-watermark-text"),
+                &mut self.prefs.watermark_text,
+                "输入版权或摄影师签名…",
+                false,
             );
+            let op_rect = rect(o, LABEL_W + input_w + 6., detail_y + 1., op_w, 26.);
+            let mut op_ui = ui.new_child(
+                egui::UiBuilder::new()
+                    .id_salt("export-watermark-opacity")
+                    .max_rect(op_rect)
+                    .layout(egui::Layout::left_to_right(egui::Align::Center)),
+            );
+            let mut pct = (self.prefs.watermark_opacity * 100.0).round();
+            if op_ui
+                .add(
+                    egui::DragValue::new(&mut pct)
+                        .range(15.0..=100.0)
+                        .speed(1.0)
+                        .suffix("%"),
+                )
+                .changed()
+            {
+                self.prefs.watermark_opacity = (pct / 100.0).clamp(0.15, 1.0);
+            }
+            let logo_x = LABEL_W + input_w + 6. + op_w + 6.;
+            let logo_lbl = if has_logo { "更换Logo" } else { "图片水印" };
+            if button(
+                ui,
+                rect(o, logo_x, detail_y, logo_w, 28.),
+                "image",
+                logo_lbl,
+                "",
+                Look::Box,
+            )
+            .clicked()
+            {
+                if let Some(path) = rfd::FileDialog::new()
+                    .add_filter("Image", &["png", "webp", "PNG", "WEBP"])
+                    .pick_file()
+                {
+                    self.prefs.watermark_image_path = Some(path.display().to_string());
+                }
+            }
+            if has_logo {
+                let clear_x = logo_x + logo_w + 6.;
+                if button(
+                    ui,
+                    rect(o, clear_x, detail_y, clear_w, 28.),
+                    "",
+                    "清除",
+                    "清除图片水印",
+                    Look::Box,
+                )
+                .clicked()
+                {
+                    self.prefs.watermark_image_path = None;
+                }
+            }
+            detail_y + 28.
+        } else {
+            wm_y + 26.
         }
-        46.
     }
 
     fn status(&mut self, ui: &mut Ui, p: Palette, pos: Pos2) -> f32 {
@@ -752,9 +923,9 @@ impl Export {
             62.
         };
         let r = rect(pos, 0., 0., CONTENT_W, height);
-        let border = if has_failures { p.danger } else { p.line };
+        let border = if has_failures { p.danger } else { p.line_subtle };
         ui.painter()
-            .rect(r, 8, p.stage, (1., border), StrokeKind::Inside);
+            .rect(r, style::R_MD, p.stage, (1., border), StrokeKind::Inside);
 
         if let Some(run) = &self.run {
             let overall = run.overall_progress();
@@ -793,7 +964,7 @@ impl Export {
                 cancel,
                 if cancelling { "取消中…" } else { "取消导出" },
                 false,
-                4,
+                style::R_XS,
                 !cancelling,
             )
             .clicked()
@@ -858,8 +1029,7 @@ impl Export {
 
         if has_failures {
             let list_rect = rect(pos, 11., 32., CONTENT_W - 22., error_list_h - 6.);
-            ui.painter()
-                .rect_filled(list_rect, 4, p.base);
+            ui.painter().rect_filled(list_rect, style::R_XS, p.base);
             let mut list_ui = ui.new_child(
                 egui::UiBuilder::new()
                     .id_salt("export-failures")
@@ -899,7 +1069,9 @@ impl Export {
                 Pos2::new(right_edge - retry_w, footer_y - 1.),
                 vec2(retry_w, 22.),
             );
-            if p.button(ui, retry_rect, "重试失败", true, 4, true).clicked() {
+            if p.button(ui, retry_rect, "重试失败", true, style::R_XS, true)
+                .clicked()
+            {
                 if let Err(e) = self.retry_failed(ui.ctx()) {
                     self.message = if is_en() {
                         format!("Retry failed · {e:#}")
@@ -919,7 +1091,9 @@ impl Export {
             } else {
                 "复制错误"
             };
-            if p.button(ui, copy_rect, copy_label, false, 4, true).clicked() {
+            if p.button(ui, copy_rect, copy_label, false, style::R_XS, true)
+                .clicked()
+            {
                 let text = self
                     .failed_items
                     .iter()
@@ -945,11 +1119,12 @@ impl Export {
         let corners = egui::CornerRadius {
             nw: 0,
             ne: 0,
-            sw: 11,
-            se: 11,
+            sw: style::R_LG,
+            se: style::R_LG,
         };
         ui.painter().rect_filled(r, corners, p.inset);
-        ui.painter().hline(r.x_range(), r.top() + 0.5, (1., p.line));
+        ui.painter()
+            .hline(r.x_range(), r.top() + 0.5, (1., p.line_subtle));
         let summary = if is_en() {
             format!("{count} photo(s)")
         } else {
@@ -974,14 +1149,12 @@ impl Export {
             ("取消", "开始导出")
         };
         let width = if is_en() { 104. } else { 92. };
-        let action = rect(r.right_top(), -16. - width, 14., width, 28.);
+        let action = rect(r.right_top(), -16. - width, 13., width, 30.);
         let w = if is_en() { 70. } else { 64. };
-        let cancel = rect(action.min, -8. - w, -1., w, 30.);
-        let close = p.button(ui, cancel, back, false, 4, true).clicked();
-        ui.painter()
-            .rect_stroke(cancel, 4, (1., p.strong), StrokeKind::Inside);
+        let cancel = rect(action.min, -8. - w, 0., w, 30.);
+        let close = p.button(ui, cancel, back, false, style::R_SM, true).clicked();
         let submit_resp = p
-            .button(ui, action, submit, true, 4, ready)
+            .button(ui, action, submit, true, style::R_SM, ready)
             .on_hover_text(if is_en() {
                 format!("Export {count} photo(s)  Enter")
             } else {
@@ -989,71 +1162,6 @@ impl Export {
             });
         (close, submit_resp.clicked())
     }
-}
-
-fn slider(ui: &Ui, p: Palette, r: Rect, quality: &mut u32, enabled: bool) {
-    let id = ui.id().with("JPEG 品质");
-    let slider = ui.interact(
-        r,
-        id,
-        if enabled {
-            Sense::click_and_drag()
-        } else {
-            Sense::hover()
-        },
-    );
-    let start = r.left() + 8.;
-    let span = r.width() - 16.;
-    if enabled {
-        if slider.double_clicked() {
-            *quality = 95;
-        } else if let Some(pos) = slider.interact_pointer_pos() {
-            *quality = 50 + (((pos.x - start) / span).clamp(0., 1.) * 50.).round() as u32;
-            slider.request_focus();
-        }
-        if slider.has_focus() {
-            ui.input_mut(|i| {
-                if i.consume_key(egui::Modifiers::NONE, Key::ArrowLeft) {
-                    *quality = (*quality - 1).max(50);
-                }
-                if i.consume_key(egui::Modifiers::NONE, Key::ArrowRight) {
-                    *quality = (*quality + 1).min(100);
-                }
-            });
-        }
-    }
-    slider.widget_info(|| egui::WidgetInfo::slider(enabled, *quality as f64, tr("JPEG 品质")));
-    let y = r.center().y.floor();
-    let track = Rect::from_center_size(egui::pos2(r.center().x, y), vec2(span, 1.8));
-    let end = start + (*quality - 50) as f32 / 50. * span;
-    let rail = if p.light {
-        egui::Color32::from_rgb(0xDC, 0xDD, 0xE2)
-    } else {
-        egui::Color32::from_rgb(0x32, 0x32, 0x37)
-    };
-    let ink = if !enabled {
-        p.muted
-    } else if p.light {
-        egui::Color32::from_rgb(0x18, 0x18, 0x1B)
-    } else {
-        egui::Color32::from_rgb(0xF2, 0xF2, 0xF4)
-    };
-    let active = enabled && (slider.hovered() || slider.dragged() || slider.has_focus());
-    ui.painter().rect_filled(track, 1., rail);
-    ui.painter().rect_filled(track.with_max_x(end), 1., ink);
-    let thumb = egui::pos2(end, y);
-    if slider.has_focus() && enabled {
-        ui.painter().circle_stroke(thumb, 8.0, (1.5, p.accent));
-    } else if active {
-        let halo = if p.light {
-            egui::Color32::from_rgba_premultiplied(24, 24, 27, 18)
-        } else {
-            egui::Color32::from_rgba_premultiplied(36, 36, 40, 38)
-        };
-        ui.painter().circle_filled(thumb, 7.5, halo);
-    }
-    let radius = if active { 5.0 } else { 4.5 };
-    ui.painter().circle(thumb, radius, p.panel, (1.5, ink));
 }
 
 pub(super) fn open_folder(path: &Path) -> std::io::Result<()> {

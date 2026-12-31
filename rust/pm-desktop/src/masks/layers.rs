@@ -500,6 +500,10 @@ fn menu_item(ui: &mut Ui, text: &str, enabled: bool) -> bool {
         child.disable();
     }
     let resp = hit(&mut child, r);
+    let label_tr = tr_str(text).into_owned();
+    resp.widget_info(|| {
+        egui::WidgetInfo::labeled(egui::WidgetType::Button, enabled, label_tr.clone())
+    });
     if resp.hovered() || resp.has_focus() {
         ui.painter().rect_filled(r, 4, palette.hover);
     }

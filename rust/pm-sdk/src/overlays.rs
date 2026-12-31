@@ -10,9 +10,11 @@ mod hair_color;
 mod hair_color_catalog;
 mod hair_color_mask;
 mod hair_skin;
+pub(crate) mod lens_blur;
 mod makeup;
 pub(crate) use makeup::{face_layers, resolve_makeup};
 mod palettes;
+pub(crate) mod relight;
 mod semantic_cache;
 
 use crate::masks::{semantic_bank, OutputToSourceMapper};
@@ -47,6 +49,7 @@ fn active_hair_color(params: &AdjustParams) -> bool {
 pub fn has_active_overlays(params: &AdjustParams) -> bool {
     active_hair_color(params)
         || params.skin_picker_amount > 0.1
+        || params.lens_blur_amount > 0.1
         || resolve_makeup(params).map_or(true, |m| m.is_active())
 }
 
@@ -88,6 +91,29 @@ pub(crate) fn apply_frame_overlays_with_optical(
     optical: Option<std::sync::Arc<pm_render_contract::OpticalCorrectionLut>>,
     context: Option<(&crate::Session, &crate::Recipe)>,
 ) -> anyhow::Result<()> {
+    apply_frame_overlays_with_optical_mode(
+        rgba, frame_w, frame_h, origin_x, origin_y, region_w, region_h, full_w, full_h, analysis,
+        params, optical, context, false,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn apply_frame_overlays_with_optical_mode(
+    rgba: &mut [u8],
+    frame_w: u32,
+    frame_h: u32,
+    origin_x: u32,
+    origin_y: u32,
+    region_w: u32,
+    region_h: u32,
+    full_w: u32,
+    full_h: u32,
+    analysis: Option<&PhotoAnalysis>,
+    params: &AdjustParams,
+    optical: Option<std::sync::Arc<pm_render_contract::OpticalCorrectionLut>>,
+    context: Option<(&crate::Session, &crate::Recipe)>,
+    allow_async_depth: bool,
+) -> anyhow::Result<()> {
     anyhow::ensure!(valid_hair_color(params), "invalid hair color catalog, key or amount");
     let makeup = resolve_makeup(params)?;
     let hair_session = context.map(|(session, _)| session);
@@ -97,10 +123,54 @@ pub(crate) fn apply_frame_overlays_with_optical(
         }
         _ => None,
     };
-    if !active_hair_color(params) && params.skin_picker_amount <= 0.1 && !makeup.is_active() && per_face.is_none() {
+    if !active_hair_color(params)
+        && params.skin_picker_amount <= 0.1
+        && params.lens_blur_amount <= 0.1
+        && !makeup.is_active()
+        && per_face.is_none()
+    {
+        return Ok(());
+    }
+    let hair_blur_only = !active_hair_color(params)
+        && params.skin_picker_amount <= 0.1
+        && !makeup.is_active()
+        && per_face.is_none();
+    if hair_blur_only && params.lens_blur_amount > 0.1 {
+        lens_blur::apply_lens_blur_overlay(
+            rgba,
+            frame_w,
+            frame_h,
+            origin_x,
+            origin_y,
+            region_w,
+            region_h,
+            full_w,
+            full_h,
+            analysis,
+            params,
+            context.map(|(s, _)| s),
+            allow_async_depth,
+        );
         return Ok(());
     }
     let Some(analysis) = analysis else {
+        if params.lens_blur_amount > 0.1 {
+            lens_blur::apply_lens_blur_overlay(
+                rgba,
+                frame_w,
+                frame_h,
+                origin_x,
+                origin_y,
+                region_w,
+                region_h,
+                full_w,
+                full_h,
+                None,
+                params,
+                context.map(|(s, _)| s),
+                allow_async_depth,
+            );
+        }
         return Ok(());
     };
     if active_hair_color(params) && !analysis.context.faces.is_empty() {
@@ -147,6 +217,23 @@ pub(crate) fn apply_frame_overlays_with_optical(
         }
     } else {
         makeup.apply(rgba, bank, analysis, &table, &viewport, selection);
+    }
+    if params.lens_blur_amount > 0.1 {
+        lens_blur::apply_lens_blur_overlay(
+            rgba,
+            frame_w,
+            frame_h,
+            origin_x,
+            origin_y,
+            region_w,
+            region_h,
+            full_w,
+            full_h,
+            Some(analysis),
+            params,
+            context.map(|(s, _)| s),
+            allow_async_depth,
+        );
     }
     Ok(())
 }

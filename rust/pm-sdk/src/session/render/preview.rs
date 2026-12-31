@@ -10,6 +10,13 @@ impl Session {
             || self.doc.analysis.as_ref().is_some_and(|a| !a.retouch_patches.is_empty());
         let provenance = self.render_preview_material_identity(&recipe.params, dir, uses_analysis)?;
         let recipe_hash = crate::structured_hash::recipe_hash(recipe)?;
+        let has_real_depth = self.doc.source_sha256.is_some_and(|sha| {
+            crate::overlays::lens_blur::cached_depth_for_sha(&self.doc.depth_map, sha).is_some()
+        });
+        let relight_rev = recipe
+            .params
+            .is_relight_active()
+            .then_some((has_real_depth, self.sync.relight_revision));
         let key = crate::structured_hash::fast_digest_32(
             "render/base-preview",
             2,
@@ -23,6 +30,8 @@ impl Session {
                 options.neutral_compare,
                 self.doc.gingiva.revision(),
                 self.doc.hair.cache_key(),
+                relight_rev,
+                (recipe.params.lens_blur_amount > 0.1).then_some(has_real_depth),
             ),
         )?;
         Ok(format!("{:032x}", u128::from_le_bytes(key[..16].try_into().unwrap())))
@@ -32,6 +41,7 @@ impl Session {
 fn base_uses_analysis(recipe: &Recipe) -> bool {
     let p = &recipe.params;
     !recipe.makeup_face_overrides.is_empty() || portrait_uses_analysis(p)
+        || p.is_relight_active()
         || p.portrait_blur > 0.1
         || (p.color_match_strength > 0.0
             && (p.color_match_stats.is_active() || recipe.color_match_ref_path.is_some())
@@ -49,6 +59,7 @@ impl Session {
             || self.doc.custom_masks_need_analysis.load(Ordering::Acquire)
             || !recipe.makeup_face_overrides.is_empty()
             || portrait_uses_analysis(p)
+            || p.is_relight_active()
             || p.portrait_blur > 0.1
             || (p.color_match_strength > 0.0
                 && (p.color_match_stats.is_active() || recipe.color_match_ref_path.is_some())
@@ -209,10 +220,10 @@ impl TypedRenderCommand for PreviewCommand {
                 let started = Instant::now();
                 let f = self.frame.as_mut().unwrap();
                 if !self.base_hit && !self.options.neutral_compare {
-                    overlays::apply_frame_overlays_with_optical(&mut f.rgba, f.width, f.height, 0, 0,
+                    overlays::apply_frame_overlays_with_optical_mode(&mut f.rgba, f.width, f.height, 0, 0,
                         self.full_extent.0, self.full_extent.1, self.full_extent.0, self.full_extent.1,
                         session.doc.analysis.as_deref(), self.params.as_ref().unwrap(),
-                        session.sync.active_optical_lut.clone(), Some((session, recipe)))?;
+                        session.sync.active_optical_lut.clone(), Some((session, recipe)), true)?;
                 }
                 if !self.base_hit {
                     if let Some(key) = self.cache_key.take() {

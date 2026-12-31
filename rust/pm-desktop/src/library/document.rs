@@ -292,12 +292,13 @@ fn decode_project_file(path: &Path) -> Result<(Project, Vec<String>)> {
         }
         let mut history_ok = true;
         for step in entry.history.steps_mut() {
-            if hydrate_tool_state(&mut step.snapshot.tool_state, &blobs).is_err() {
+            let snap = Arc::make_mut(&mut step.snapshot);
+            if hydrate_tool_state(&mut snap.tool_state, &blobs).is_err() {
                 history_ok = false;
                 break;
             }
-            if !sxb_multiplicative && step.snapshot.params.retouch_double_chin_fold == 0.0 {
-                step.snapshot.params.retouch_double_chin_fold = 100.0;
+            if !sxb_multiplicative && snap.params.retouch_double_chin_fold == 0.0 {
+                snap.params.retouch_double_chin_fold = 100.0;
             }
         }
 
@@ -492,7 +493,8 @@ impl Document {
             let mut history = std::mem::take(&mut p.history);
             dedup_tool_state(&mut current.tool_state, &mut blobs);
             for step in history.steps_mut() {
-                dedup_tool_state(&mut step.snapshot.tool_state, &mut blobs);
+                let snap = Arc::make_mut(&mut step.snapshot);
+                dedup_tool_state(&mut snap.tool_state, &mut blobs);
             }
             photos.push(Entry {
                 path: p.path.clone(),

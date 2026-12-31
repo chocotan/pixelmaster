@@ -97,6 +97,99 @@ pub(crate) fn adapter_uuid(adapter: &wgpu::Adapter, _device: &wgpu::Device) -> O
     }
 }
 
+/// Real non-NVIDIA (and fallback) physical VRAM budget probe using Vulkan `VK_EXT_memory_budget`
+/// or DX12 `GetDesc2()` DedicatedVideoMemory.
+pub fn query_adapter_vram(
+    adapter: &wgpu::Adapter,
+) -> Option<pm_render_contract::gpu_budget::AdapterVramStats> {
+    use pm_render_contract::gpu_budget::AdapterVramStats;
+    #[cfg(target_os = "windows")]
+    if adapter.get_info().backend == wgpu::Backend::Dx12 {
+        let dedicated = unsafe {
+            adapter.as_hal::<wgpu::hal::api::Dx12, _, _>(|hal| {
+                let desc = hal?.raw_adapter().GetDesc2().ok()?;
+                Some(desc.DedicatedVideoMemory as u64)
+            })
+        }
+        .filter(|&bytes| bytes > 0)?;
+        return Some(AdapterVramStats {
+            total_bytes: dedicated,
+            free_bytes: (dedicated / 4).saturating_mul(3),
+            used_bytes: dedicated / 4,
+        });
+    }
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
+    unsafe {
+        adapter.as_hal::<wgpu::hal::api::Vulkan, _, _>(|hal| {
+            let hal = hal?;
+            let shared = hal.shared_instance();
+            let raw_inst = shared.raw_instance();
+            let phys = hal.raw_physical_device();
+            let mut budget = ash::vk::PhysicalDeviceMemoryBudgetPropertiesEXT::default();
+            let mut props2 = ash::vk::PhysicalDeviceMemoryProperties2::default();
+            let has_budget_ext = hal
+                .physical_device_capabilities()
+                .supports_extension(ash::ext::memory_budget::NAME);
+            if has_budget_ext {
+                props2 = props2.push_next(&mut budget);
+            }
+            if shared.instance_api_version() >= ash::vk::API_VERSION_1_1 {
+                raw_inst.get_physical_device_memory_properties2(phys, &mut props2);
+            } else if shared
+                .extensions()
+                .contains(&ash::khr::get_physical_device_properties2::NAME)
+            {
+                ash::khr::get_physical_device_properties2::Instance::new(
+                    shared.entry(),
+                    raw_inst,
+                )
+                .get_physical_device_memory_properties2(phys, &mut props2);
+            } else {
+                let mem = raw_inst.get_physical_device_memory_properties(phys);
+                props2.memory_properties = mem;
+            }
+            let mem_props = props2.memory_properties;
+            let _ = props2;
+            let count = (mem_props.memory_heap_count as usize)
+                .min(mem_props.memory_heaps.len());
+            let mut total = 0u64;
+            let mut budget_sum = 0u64;
+            let mut usage_sum = 0u64;
+            for idx in 0..count {
+                let heap = mem_props.memory_heaps[idx];
+                if heap.flags.contains(ash::vk::MemoryHeapFlags::DEVICE_LOCAL) {
+                    total = total.saturating_add(heap.size);
+                    if has_budget_ext {
+                        budget_sum = budget_sum.saturating_add(budget.heap_budget[idx]);
+                        usage_sum = usage_sum.saturating_add(budget.heap_usage[idx]);
+                    }
+                }
+            }
+            if total == 0 && budget_sum == 0 {
+                return None;
+            }
+            let total_bytes = total.max(budget_sum);
+            let (free_bytes, used_bytes) = if has_budget_ext && budget_sum > 0 {
+                let free = budget_sum.saturating_sub(usage_sum).min(total_bytes);
+                let used = usage_sum.min(total_bytes);
+                (free, used)
+            } else {
+                ((total_bytes / 4).saturating_mul(3), total_bytes / 4)
+            };
+            Some(AdapterVramStats {
+                total_bytes,
+                free_bytes,
+                used_bytes,
+            })
+        })
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "windows")))]
+    {
+        let _ = adapter;
+        None
+    }
+}
+
 /// CUDA's own visible device list already applies CVD and CUDA_DEVICE_ORDER.
 /// No NVML/nvidia-smi ordinal is substituted for a CUDA ordinal.
 #[cfg(target_os = "linux")]

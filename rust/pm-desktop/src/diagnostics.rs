@@ -33,6 +33,10 @@ pub struct GpuDiagnosticInfo {
     pub device_type: String,
     pub driver: String,
     pub driver_info: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub vram_total_mib: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub vram_free_mib: Option<u64>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -180,7 +184,9 @@ pub fn sanitize_identifier(raw: &str) -> String {
 }
 
 /// Record the active `wgpu` adapter info once when `Desktop` initializes.
-pub fn record_gpu_adapter(info: &wgpu::AdapterInfo) {
+pub fn record_gpu_adapter(adapter: &wgpu::Adapter) {
+    let info = adapter.get_info();
+    let vram = pm_gpu_engine::device_identity::query_adapter_vram(adapter);
     let mut guard = store().lock().unwrap_or_else(|e| e.into_inner());
     guard.gpu = GpuDiagnosticInfo {
         adapter_name: sanitize_identifier(&info.name),
@@ -188,6 +194,8 @@ pub fn record_gpu_adapter(info: &wgpu::AdapterInfo) {
         device_type: format!("{:?}", info.device_type),
         driver: sanitize_identifier(&info.driver),
         driver_info: sanitize_identifier(&info.driver_info),
+        vram_total_mib: vram.map(|v| v.total_bytes / (1024 * 1024)),
+        vram_free_mib: vram.map(|v| v.free_bytes / (1024 * 1024)),
     };
 }
 
@@ -399,6 +407,10 @@ impl DiagnosticReport {
             "  Driver      : {} ({})\n",
             self.gpu.driver, self.gpu.driver_info
         ));
+        if let Some(total) = self.gpu.vram_total_mib {
+            let free = self.gpu.vram_free_mib.unwrap_or(0);
+            out.push_str(&format!("  VRAM        : {total} MiB total ({free} MiB free)\n"));
+        }
         out.push_str("\n[AI Runtime & Models]\n");
         out.push_str(&format!("  ORT EP      : {}\n", self.models.ort_ep));
         out.push_str(&format!(

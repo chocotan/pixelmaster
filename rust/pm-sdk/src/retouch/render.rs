@@ -249,7 +249,7 @@ impl Session {
         base.strengths == strengths
             && base.sub_key == sub_key
             && base.keep_tex_q == keep_tex_q
-            && [params, &base.base_params].iter().all(|p| p.gum_reduce == 0.0 && p.gum_reduce_left == 0.0 && p.gum_reduce_right == 0.0)
+            && [params, base.base_params.as_ref()].iter().all(|p| p.gum_reduce == 0.0 && p.gum_reduce_left == 0.0 && p.gum_reduce_right == 0.0)
             && crate::pipeline::geometry_sig(&base.base_params)
                 != crate::pipeline::geometry_sig(params)
             && same_non_liquify_frame_transform(&base.base_params, params)
@@ -366,7 +366,7 @@ impl Session {
                     && base.strengths == strengths
                     && base.sub_key == sub_key
                     && base.keep_tex_q == keep_tex_q
-                    && [params, &base.base_params].iter().all(|p| p.gum_reduce == 0.0 && p.gum_reduce_left == 0.0 && p.gum_reduce_right == 0.0)
+                    && [params, base.base_params.as_ref()].iter().all(|p| p.gum_reduce == 0.0 && p.gum_reduce_left == 0.0 && p.gum_reduce_right == 0.0)
                     && crate::pipeline::geometry_sig(&base.base_params)
                         != crate::pipeline::geometry_sig(params)
                     && same_non_liquify_frame_transform(&base.base_params, params)

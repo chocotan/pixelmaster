@@ -35,27 +35,36 @@ pub(super) fn pill_visuals(
     hovered: bool,
     enabled: bool,
 ) -> (Color32, Color32, Color32) {
-    let idle_fill = if palette.light {
-        palette.inset
+    let idle_fill = palette.chip_bg;
+    let idle_border = if palette.light {
+        palette.line_subtle
     } else {
-        palette.raised
+        Color32::TRANSPARENT
     };
     if selected {
         (
-            palette.selected,
-            palette.selected_border,
+            palette.chip_selected_bg,
+            palette.chip_selected_border,
             if palette.light {
-                palette.accent
+                palette.accent_hover
             } else {
                 palette.text
             },
         )
     } else if hovered && enabled {
-        (palette.hover, Color32::TRANSPARENT, palette.text)
+        (
+            palette.hover,
+            if palette.light {
+                palette.strong
+            } else {
+                Color32::TRANSPARENT
+            },
+            palette.text,
+        )
     } else if !enabled {
-        (idle_fill, Color32::TRANSPARENT, palette.muted)
+        (idle_fill, idle_border, palette.muted)
     } else {
-        (idle_fill, Color32::TRANSPARENT, palette.secondary)
+        (idle_fill, idle_border, palette.secondary)
     }
 }
 
@@ -75,11 +84,17 @@ fn paint_pill(
     let (fill, border, fg) = pill_visuals(palette, selected, false, enabled);
     let (hot_fill, hot_border, hot_fg) = pill_visuals(palette, selected, true, enabled);
     let hover = crate::widgets::animate_bool(ui.ctx(), id.with("hover"), enabled && hovered, 0.1);
+    let stroke_color = border.lerp_to_gamma(hot_border, hover);
+    let stroke = if stroke_color == Color32::TRANSPARENT {
+        Stroke::NONE
+    } else {
+        Stroke::new(1_f32, stroke_color)
+    };
     ui.painter().rect(
         rect,
-        6,
+        crate::style::R_SM,
         fill.lerp_to_gamma(hot_fill, hover),
-        Stroke::new(1_f32, border.lerp_to_gamma(hot_border, hover)),
+        stroke,
         StrokeKind::Inside,
     );
     fg.lerp_to_gamma(hot_fg, hover)
@@ -1119,6 +1134,7 @@ fn makeup_blend_mode_select(
         &resp,
         egui::PopupCloseBehavior::CloseOnClick,
         |ui| {
+            palette.popup(ui);
             ui.set_min_width(btn_rect.width().max(128.));
             ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
             egui::ScrollArea::vertical().max_height(260.).show(ui, |ui| {

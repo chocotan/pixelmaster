@@ -107,7 +107,8 @@ impl Desktop {
                 .is_some_and(|i| i.ai_analysis.is_some());
         self.editor.ai_remove.analysis_ready = analysis_ready;
         self.editor.ai_remove.analysis_pending = self.editor.tools.local_masks_pending;
-        if let Some(ev) = self.editor.ai_remove.panel(ui, Self::TOOL_FOOTER) {
+        let footer_h = self.tool_footer_height();
+        if let Some(ev) = self.editor.ai_remove.panel(ui, footer_h) {
             self.handle_ai_remove_event(ui.ctx(), ev);
         }
         if self.editor.activity.is_ai_removing() {

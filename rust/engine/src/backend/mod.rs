@@ -16,6 +16,8 @@ pub(crate) mod wgpu_params;
 #[cfg(feature = "wgpu-backend")]
 pub use wgpu_adapter::WgpuBackend;
 #[cfg(feature = "wgpu-backend")]
+pub use pm_gpu_engine::RelightSidecarInput;
+#[cfg(feature = "wgpu-backend")]
 pub use wgpu_adapter::bounded_export::{
     BoundedFileFormat, BoundedFileEncoder, encode_bounded_export, render_bounded_export,
 };
@@ -82,6 +84,7 @@ pub trait RenderBackend: RawDenoiseBackend {
     /// Last executed graph cache stats `(hits, dispatches, bypasses, dirty_mask)` if tracked.
     fn graph_stats(&self) -> Option<(u32, u32, u32, u16)> { None }
     fn prepare_portrait_background(&self) {}
+    fn prewarm_ui_core(&self) -> Result<bool> { Ok(false) }
     fn backend_identity(&self) -> &GpuIdentity;
     fn renderer_state(&self) -> Result<RendererState>;
     fn load_source(&self, decoded: &DecodedImage) -> Result<()>;
@@ -94,6 +97,11 @@ pub trait RenderBackend: RawDenoiseBackend {
     fn render_display(&self, _target: &wgpu::Texture, _params: &AdjustParams,
         _tile: Option<([u32; 2], [u32; 4])>) -> Result<()> {
         unsupported("direct display texture")
+    }
+    #[cfg(feature = "wgpu-backend")]
+    fn render_portrait_display(&self, _target: &wgpu::Texture, _params: &AdjustParams,
+        _tile: Option<([u32; 2], [u32; 4])>) -> Result<()> {
+        unsupported("direct portrait display texture")
     }
     fn render_preview_rgba(&self, width: u32, height: u32, params: &AdjustParams) -> Result<Frame>;
 
@@ -131,6 +139,21 @@ pub trait RenderBackend: RawDenoiseBackend {
         _bank: &crate::local_pro_grading::LocalProGradingBank,
     ) -> Result<()> {
         Ok(())
+    }
+    #[allow(clippy::too_many_arguments)]
+    fn run_lens_blur_rgba8(
+        &self,
+        _rgba: &mut [u8],
+        _frame_w: u32,
+        _frame_h: u32,
+        _depth_w: u32,
+        _depth_h: u32,
+        _depth_values: &[f32],
+        _controls: [f32; 4],
+        _region: [f32; 4],
+        _scale: [f32; 4],
+    ) -> Result<()> {
+        unsupported("GPU lens blur")
     }
     fn set_face_mask_rgba(&self, _width: u32, _height: u32, _rgba: &[u8]) -> Result<()> {
         unsupported("face masks")
@@ -231,6 +254,10 @@ pub trait RenderBackend: RawDenoiseBackend {
         &self,
         _lut: Option<&pm_render_contract::OpticalCorrectionLut>,
     ) -> Result<()> {
+        Ok(())
+    }
+    #[cfg(feature = "wgpu-backend")]
+    fn set_relight_sidecar(&self, _sidecar: Option<&RelightSidecarInput<'_>>) -> Result<()> {
         Ok(())
     }
     fn set_global_lut_path(&self, _path: Option<&std::path::Path>) -> Result<()> {

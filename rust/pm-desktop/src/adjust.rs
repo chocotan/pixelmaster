@@ -1,6 +1,6 @@
 use std::sync::Arc;
 
-use egui::{self, vec2, Align2, FontId, Id, Rect, Ui, UiBuilder};
+use egui::{self, pos2, vec2, Align2, FontId, Id, Rect, Ui, UiBuilder};
 use pm_engine::{
     native_wb_tables::native_wb_matrix, point_color::PointColor, project::PhotoEntry,
     raw::neutral_linear_srgb_to_kelvin_tint, AdjustParams,
@@ -21,7 +21,10 @@ pub use slider::slider;
 use slider::ResetSlider;
 pub(crate) use slider::{beauty_slider, beauty_slider_colored, skin_texture_slider};
 use widgets::*;
-pub(crate) use widgets::{disclosure, divider, section_with_count, switch};
+pub(crate) use widgets::{
+    disclosure, divider, flush_orphaned_bypass, section_with_bypass, section_with_bypass_params,
+    section_with_count, select, switch, take_bypass_preview_delta,
+};
 
 const COLOR_PICK_TARGET_ID: &str = "pm-color-pick-target";
 const WB_FALLBACK_SNAP_ID: &str = "pm-wb-pick-fallback-snap";
@@ -32,6 +35,7 @@ pub(crate) enum ColorPickTarget {
     #[default]
     PointColor,
     WhiteBalance,
+    LensBlurFocus,
 }
 
 pub(crate) fn color_pick_target(ctx: &egui::Context) -> ColorPickTarget {
@@ -166,11 +170,20 @@ pub(crate) fn apply_wb_linear_sample(
     linear_rgb: [f32; 3],
 ) -> bool {
     if uses_kelvin_wb(p, info) {
-        let Some(solved) = neutral_linear_srgb_to_kelvin_tint(linear_rgb) else {
-            return false;
+        let solved_ohno = (p.wb_model_version >= 1)
+            .then(|| pm_engine::wb_ohno::neutral_linear_srgb_to_ohno_kelvin_tint(linear_rgb))
+            .flatten();
+        let (next_k, next_t) = if let Some((ok, ot)) = solved_ohno {
+            (ok.round().clamp(2000.0, 12500.0), ot.round().clamp(-100.0, 100.0))
+        } else {
+            let Some(solved) = neutral_linear_srgb_to_kelvin_tint(linear_rgb) else {
+                return false;
+            };
+            (
+                solved.kelvin.round().clamp(2000.0, 12500.0),
+                solved.tint.round().clamp(-100.0, 100.0),
+            )
         };
-        let next_k = solved.kelvin.round().clamp(2000.0, 12500.0);
-        let next_t = solved.tint.round().clamp(-100.0, 100.0);
         if (p.kelvin - next_k).abs() > 1e-3 || (p.tint - next_t).abs() > 1e-3 {
             p.kelvin = next_k;
             p.tint = next_t;
@@ -272,6 +285,7 @@ fn color_modified_count(p: &AdjustParams) -> usize {
         + diff(p.tint, 0.)
         + diff(p.vibrance, 0.)
         + diff(p.saturation, 0.)
+        + usize::from(p.wb_model_version != 0)
 }
 
 fn tone_modified_count(p: &AdjustParams) -> usize {
@@ -284,6 +298,7 @@ fn tone_modified_count(p: &AdjustParams) -> usize {
         + diff(p.blacks, 0.)
         + diff(p.clarity, 0.)
         + diff(p.dehaze, 0.)
+        + usize::from(p.tone_mapping_mode != 0)
         + usize::from(p.hdr_enabled)
         + diff(p.hdr_max_ev, 3.)
         + diff(p.sdr_brightness, 0.)
@@ -341,7 +356,10 @@ fn detail_modified_count(p: &AdjustParams, raw_noise: f32) -> usize {
 }
 
 fn grain_modified_count(p: &AdjustParams) -> usize {
-    diff(p.grain_amount, 0.) + diff(p.grain_size, 1.) + diff(p.grain_roughness, 50.)
+    diff(p.grain_amount, 0.)
+        + diff(p.grain_size, 1.)
+        + diff(p.grain_roughness, 50.)
+        + usize::from(p.grain_version != 0)
 }
 
 fn vignette_modified_count(p: &AdjustParams) -> usize {
@@ -360,6 +378,13 @@ fn atmosphere_modified_count(p: &AdjustParams) -> usize {
         + diff(p.radial_blur, 0.)
 }
 
+fn lens_blur_modified_count(p: &AdjustParams) -> usize {
+    diff(p.lens_blur_amount, 0.)
+        + diff(p.lens_blur_focus, 0.5)
+        + diff(p.lens_blur_range, 0.2)
+        + diff(p.lens_blur_catseye, 0.)
+}
+
 fn lens_modified_count(photo: &PhotoEntry) -> usize {
     let p = &photo.params;
     usize::from(photo.lens_profile_override().is_some())
@@ -368,10 +393,8 @@ fn lens_modified_count(photo: &PhotoEntry) -> usize {
         + diff(p.lens_tca_amount, 100.)
         + diff(p.lens_vignette_amount, 100.)
         + diff(p.lens_auto_crop, 1.)
-        + diff(p.distortion, 0.)
+        + diff(p.defringe_amount, 0.)
         + diff(p.chromatic_aberration, 0.)
-        + diff(p.keystone_v, 0.)
-        + diff(p.keystone_h, 0.)
 }
 
 fn calibration_modified_count(p: &AdjustParams) -> usize {
@@ -381,6 +404,7 @@ fn calibration_modified_count(p: &AdjustParams) -> usize {
         + diff(p.calib_gs, 0.)
         + diff(p.calib_bh, 0.)
         + diff(p.calib_bs, 0.)
+        + usize::from(p.calibration_version != 0)
 }
 
 pub(crate) fn is_modified(photo: &PhotoEntry, info: Option<&LoadedPhotoInfo>) -> bool {
@@ -400,6 +424,7 @@ pub(crate) fn is_modified(photo: &PhotoEntry, info: Option<&LoadedPhotoInfo>) ->
         + grain_modified_count(p)
         + vignette_modified_count(p)
         + atmosphere_modified_count(p)
+        + lens_blur_modified_count(p)
         + lens_modified_count(photo)
         + calibration_modified_count(p)
         > 0
@@ -460,136 +485,170 @@ pub fn panel_with_histogram(
     ui.push_id(("adjust", &info.path), |ui| {
         ui.spacing_mut().item_spacing = vec2(0., 0.);
         divider(ui, 0.);
-        let profile_count = profile_modified_count(photo, info.is_raw);
-        let cl_count = creative_look::modified_count(&photo.params);
-        let film_count = film::film_modified_count(photo);
-        let unified_count = profile_count + cl_count + film_count;
-        if section_with_count(ui, "配置文件与 LUT", false, unified_count, |ui| {
-            changed |= unified_profile_panel(ui, photo, info, profile_count, cl_count, film_count);
-        }) {
-            if info.is_raw {
-                changed |= photo.set_dcp_profile_path(None);
-            }
-            changed |= photo.set_global_lut_path(None);
-            let p = &mut photo.params;
-            changed |= restore!(
-                p,
-                profile_id: 0.,
-                profile_amount: 100.,
-                creative_look_id: 0.,
-                creative_look_strength: 100.,
-                creative_look_illuminant: 0.,
-                global_lut_id: 0.,
-                global_lut_strength: 100.,
-                global_lut_color_space: 0.,
-            );
-        }
-        let cm_count = film::color_match_modified_count(&photo.params);
-        if section_with_count(ui, "参考图追色", false, cm_count, |ui| {
-            changed |= film::color_match(ui, photo)
-        }) {
-            changed |= photo.set_color_match_ref_path(None);
-            let p = &mut photo.params;
-            if p.color_match_stats != Default::default() {
-                p.color_match_stats = Default::default();
-                changed = true;
-            }
-            changed |= restore!(
-                p,
-                color_match_strength: 0.,
-                color_match_tone: 100.,
-                color_match_color: 100.,
-                color_match_skin_protect: 65.,
-            );
-        }
-        let p = &mut photo.params;
-        let color_count = color_modified_count(p);
-        if section_with_count(ui, "颜色", true, color_count, |ui| {
-            wb_eyedropper_bar(ui, p, info, picking);
-            if info.is_raw && !info.wb_presets.is_empty() {
-                changed |= wb_preset_picker(ui, p, info);
-            }
-            if info.is_raw || info.as_shot_wb.is_some() || p.kelvin > 0. {
-                let shot = info
-                    .as_shot_wb
-                    .as_ref()
-                    .and_then(|wb| wb.first())
-                    .copied()
-                    .filter(|k| k.is_finite() && *k > 0.)
-                    .unwrap_or(6500.) as f32;
-                let label = if p.kelvin > 0. {
-                    "色温 (RAW)"
+        let en = crate::i18n::is_en();
+
+        // 1. 颜色
+        let color_count = color_modified_count(&photo.params);
+        if section_with_bypass(
+            ui,
+            photo,
+            "颜色",
+            true,
+            color_count,
+            |photo| {
+                let p = &mut photo.params;
+                p.kelvin = 0.;
+                p.temperature = 0.;
+                p.tint = 0.;
+                p.vibrance = 0.;
+                p.saturation = 0.;
+                p.wb_model_version = 0;
+            },
+            |ui, photo| {
+                let p = &mut photo.params;
+                changed |= wb_controls(ui, p, info, picking);
+                let light = Palette::get(ui.ctx()).light;
+                let temp_colors: &[u32] = if light {
+                    &[0x5B82C4, 0x9CA3AF, 0xD49448]
                 } else {
-                    "色温 (按拍摄)"
+                    &[0x2E4C80, 0x6E6E77, 0x9A6B28]
                 };
-                changed |= ResetSlider {
-                    colors: &[0x4b7be5, 0xececef, 0xf5a623],
-                    unit: "K",
-                    as_shot: Some(shot.round()),
-                    step: Some(50.),
-                    ..Default::default()
-                }
-                .show(ui, label, &mut p.kelvin, 2000.0..=12500.0, 0., 0);
-            } else {
-                changed |=
-                    gradient(ui, "色温", &mut p.temperature, &[0x4b7be5, 0x8c8c96, 0xf5a623]);
-            }
-            changed |= gradient(ui, "色调", &mut p.tint, &[0x4ec978, 0x8c8c96, 0xe064c8]);
-            changed |=
-                gradient(ui, "自然饱和度", &mut p.vibrance, &[0x6a6a74, 0x50a8e8, 0xe59c3c]);
-            changed |= gradient(ui, "饱和度", &mut p.saturation, &[0x6a6a74, 0xe05a5a, 0xf5b841]);
-        }) {
-            changed |=
-                restore!(p, kelvin: 0., temperature: 0., tint: 0., vibrance: 0., saturation: 0.);
-        }
-        let tone_count = tone_modified_count(p);
-        if section_with_count(ui, "影调", true, tone_count, |ui| {
-            changed |= slider(ui, "曝光", &mut p.exposure, -5.0..=5.0, 0., 2);
-            for (label, value) in [
-                ("对比度", &mut p.contrast),
-                ("亮度", &mut p.brightness),
-                ("高光", &mut p.highlights),
-                ("阴影", &mut p.shadows),
-                ("白色", &mut p.whites),
-                ("黑色", &mut p.blacks),
-                ("清晰度", &mut p.clarity),
-                ("去雾", &mut p.dehaze),
-            ] {
-                changed |= signed(ui, label, value);
-            }
-            if disclosure(ui, "HDR 高动态范围", p.hdr_enabled) {
-                if switch(
-                    ui,
-                    "启用 HDR 编辑与导出",
-                    &mut p.hdr_enabled,
-                    Some("开启后解锁 OpenEXR (.exr) 32-bit 线性高动态范围导出，并支持 SDR 预览映射微调"),
-                ) {
-                    changed = true;
-                }
-                ui.add_enabled_ui(p.hdr_enabled, |ui| {
+                let tint_colors: &[u32] = if light {
+                    &[0x489E78, 0x9CA3AF, 0xB85D9E]
+                } else {
+                    &[0x2D6A4F, 0x6E6E77, 0x7B3B6E]
+                };
+                if info.is_raw || info.as_shot_wb.is_some() || p.kelvin > 0. {
+                    let shot = info
+                        .as_shot_wb
+                        .as_ref()
+                        .and_then(|wb| wb.first())
+                        .copied()
+                        .filter(|k| k.is_finite() && *k > 0.)
+                        .unwrap_or(6500.) as f32;
+                    let label = if p.kelvin > 0. {
+                        "色温 (RAW)"
+                    } else {
+                        "色温 (按拍摄)"
+                    };
                     changed |= ResetSlider {
-                        unit: " EV",
-                        step: Some(0.1),
+                        colors: temp_colors,
+                        unit: "K",
+                        as_shot: Some(shot.round()),
+                        step: Some(50.),
                         ..Default::default()
                     }
-                    .show(ui, "HDR 高光余量", &mut p.hdr_max_ev, 0.0..=5.0, 3., 1);
-                    if disclosure(ui, "SDR 预览映射微调", false) {
-                        for (label, value) in [
-                            ("SDR 亮度", &mut p.sdr_brightness),
-                            ("SDR 对比度", &mut p.sdr_contrast),
-                            ("SDR 高光", &mut p.sdr_highlights),
-                            ("SDR 阴影", &mut p.sdr_shadows),
-                            ("SDR 白色", &mut p.sdr_whites),
-                            ("SDR 清晰度", &mut p.sdr_clarity),
-                        ] {
-                            changed |= signed(ui, label, value);
-                        }
-                    }
-                });
+                    .show(ui, label, &mut p.kelvin, 2000.0..=12500.0, 0., 0);
+                } else {
+                    changed |= gradient(ui, "色温", &mut p.temperature, temp_colors);
+                }
+                changed |= gradient(ui, "色调", &mut p.tint, tint_colors);
+                changed |= signed(ui, "自然饱和度", &mut p.vibrance);
+                changed |= signed(ui, "饱和度", &mut p.saturation);
+                let mut wb_v = f32::from(p.wb_model_version.min(1));
+                if select(ui, "白平衡算法", &mut wb_v, &["经典曲线", "CIE Ohno 正交"]) {
+                    p.wb_model_version = wb_v.round().clamp(0.0, 1.0) as u8;
+                    changed = true;
+                }
+            },
+        ) {
+            let p = &mut photo.params;
+            changed |=
+                restore!(p, kelvin: 0., temperature: 0., tint: 0., vibrance: 0., saturation: 0.);
+            if p.wb_model_version != 0 {
+                p.wb_model_version = 0;
+                changed = true;
             }
-        }) {
+        }
+
+        // 2. 影调
+        let tone_count = tone_modified_count(&photo.params);
+        if section_with_bypass(
+            ui,
+            photo,
+            "影调",
+            true,
+            tone_count,
+            |photo| {
+                let p = &mut photo.params;
+                p.hdr_enabled = false;
+                p.tone_mapping_mode = 0;
+                p.exposure = 0.;
+                p.contrast = 0.;
+                p.brightness = 0.;
+                p.highlights = 0.;
+                p.shadows = 0.;
+                p.whites = 0.;
+                p.blacks = 0.;
+                p.clarity = 0.;
+                p.dehaze = 0.;
+                p.hdr_max_ev = 3.;
+                p.sdr_brightness = 0.;
+                p.sdr_contrast = 0.;
+                p.sdr_highlights = 0.;
+                p.sdr_shadows = 0.;
+                p.sdr_whites = 0.;
+                p.sdr_clarity = 0.;
+            },
+            |ui, photo| {
+                let p = &mut photo.params;
+                changed |= slider(ui, "曝光", &mut p.exposure, -5.0..=5.0, 0., 2);
+                for (label, value) in [
+                    ("对比度", &mut p.contrast),
+                    ("亮度", &mut p.brightness),
+                    ("高光", &mut p.highlights),
+                    ("阴影", &mut p.shadows),
+                    ("白色", &mut p.whites),
+                    ("黑色", &mut p.blacks),
+                    ("清晰度", &mut p.clarity),
+                    ("去雾", &mut p.dehaze),
+                ] {
+                    changed |= signed(ui, label, value);
+                }
+                let mut tm = f32::from(p.tone_mapping_mode.min(1));
+                if select(ui, "色调映射", &mut tm, &["标准胶片", "ALDRT 广色域"]) {
+                    p.tone_mapping_mode = tm.round().clamp(0.0, 1.0) as u8;
+                    changed = true;
+                }
+                if disclosure(ui, "HDR 高动态范围", p.hdr_enabled) {
+                    if switch(
+                        ui,
+                        "启用 HDR 编辑与导出",
+                        &mut p.hdr_enabled,
+                        Some("开启后解锁 OpenEXR (.exr) 32-bit 线性高动态范围导出，并支持 SDR 预览映射微调"),
+                    ) {
+                        changed = true;
+                    }
+                    ui.add_enabled_ui(p.hdr_enabled, |ui| {
+                        changed |= ResetSlider {
+                            unit: " EV",
+                            step: Some(0.1),
+                            ..Default::default()
+                        }
+                        .show(ui, "HDR 高光余量", &mut p.hdr_max_ev, 0.0..=5.0, 3., 1);
+                        if disclosure(ui, "SDR 预览映射微调", false) {
+                            for (label, value) in [
+                                ("SDR 亮度", &mut p.sdr_brightness),
+                                ("SDR 对比度", &mut p.sdr_contrast),
+                                ("SDR 高光", &mut p.sdr_highlights),
+                                ("SDR 阴影", &mut p.sdr_shadows),
+                                ("SDR 白色", &mut p.sdr_whites),
+                                ("SDR 清晰度", &mut p.sdr_clarity),
+                            ] {
+                                changed |= signed(ui, label, value);
+                            }
+                        }
+                    });
+                }
+            },
+        ) {
+            let p = &mut photo.params;
             if p.hdr_enabled {
                 p.hdr_enabled = false;
+                changed = true;
+            }
+            if p.tone_mapping_mode != 0 {
+                p.tone_mapping_mode = 0;
                 changed = true;
             }
             changed |= restore!(
@@ -600,10 +659,27 @@ pub fn panel_with_histogram(
                 sdr_highlights: 0., sdr_shadows: 0., sdr_whites: 0., sdr_clarity: 0.,
             );
         }
+
+        // 3. 曲线
         let curve_count = curve_modified_count(photo);
-        if section_with_count(ui, "曲线", false, curve_count, |ui| {
-            changed |= curve::global(ui, &mut photo.curves, &mut photo.params, histogram);
-        }) {
+        if section_with_bypass(
+            ui,
+            photo,
+            "曲线",
+            false,
+            curve_count,
+            |photo| {
+                for points in &mut photo.curves {
+                    *points = curve::IDENTITY.to_vec();
+                }
+                photo.params.apply_curve = 1.;
+                photo.params.parametric_regions = [0.; 4];
+                photo.params.parametric_splits = [25., 50., 75.];
+            },
+            |ui, photo| {
+                changed |= curve::global(ui, &mut photo.curves, &mut photo.params, histogram);
+            },
+        ) {
             for points in &mut photo.curves {
                 if *points != curve::IDENTITY {
                     *points = curve::IDENTITY.to_vec();
@@ -613,65 +689,252 @@ pub fn panel_with_histogram(
             let p = &mut photo.params;
             changed |= restore!(p, apply_curve: 1., parametric_regions: [0.; 4], parametric_splits: [25., 50., 75.]);
         }
-        let p = &mut photo.params;
-        let hsl_count = hsl_modified_count(p);
-        if section_with_count(ui, "HSL", false, hsl_count, |ui| changed |= color::hsl(ui, p)) {
-            changed |= restore!(p, hsl: [[0.; 3]; 8], bw_enabled: 0., bw_mix: [0.; 8]);
+
+        // 4. 风格与追色 ([配置文件 | 创意风格 | 胶片 LUT | 参考追色])
+        let profile_count = profile_modified_count(photo, info.is_raw);
+        let cl_count = creative_look::modified_count(&photo.params);
+        let film_count = film::film_modified_count(photo);
+        let cm_count = film::color_match_modified_count(&photo.params);
+        let style_count = profile_count + cl_count + film_count + cm_count;
+        let style_title = if en { "Look & Color Match" } else { "风格与追色" };
+        if section_with_bypass(
+            ui,
+            photo,
+            style_title,
+            false,
+            style_count,
+            |photo| {
+                if info.is_raw {
+                    let _ = photo.set_dcp_profile_path(None);
+                }
+                let _ = photo.set_global_lut_path(None);
+                let _ = photo.set_color_match_ref_path(None);
+                let p = &mut photo.params;
+                p.profile_id = 0.;
+                p.profile_amount = 100.;
+                p.creative_look_id = 0.;
+                p.creative_look_strength = 100.;
+                p.creative_look_illuminant = 0.;
+                p.global_lut_id = 0.;
+                p.global_lut_strength = 100.;
+                p.global_lut_color_space = 0.;
+                p.color_match_stats = Default::default();
+                p.color_match_strength = 0.;
+                p.color_match_tone = 100.;
+                p.color_match_color = 100.;
+                p.color_match_skin_protect = 65.;
+            },
+            |ui, photo| {
+                changed |= unified_profile_panel(
+                    ui,
+                    photo,
+                    info,
+                    profile_count,
+                    cl_count,
+                    film_count,
+                    cm_count,
+                );
+            },
+        ) {
+            if info.is_raw {
+                changed |= photo.set_dcp_profile_path(None);
+            }
+            changed |= photo.set_global_lut_path(None);
+            changed |= photo.set_color_match_ref_path(None);
+            let p = &mut photo.params;
+            if p.color_match_stats != Default::default() {
+                p.color_match_stats = Default::default();
+                changed = true;
+            }
+            changed |= restore!(
+                p,
+                profile_id: 0.,
+                profile_amount: 100.,
+                creative_look_id: 0.,
+                creative_look_strength: 100.,
+                creative_look_illuminant: 0.,
+                global_lut_id: 0.,
+                global_lut_strength: 100.,
+                global_lut_color_space: 0.,
+                color_match_strength: 0.,
+                color_match_tone: 100.,
+                color_match_color: 100.,
+                color_match_skin_protect: 65.,
+            );
         }
-        let grading_count = grading_modified_count(p);
-        if section_with_count(ui, "色彩分级", false, grading_count, |ui| {
-            changed |= color::grading(ui, p)
-        }) {
-            changed |=
-                restore!(p, color_grading: [[0.; 3]; 4], grading_blending: 50., grading_balance: 0.);
-        }
-        let points_count = points_modified_count(p);
-        if section_with_count(ui, "点颜色", false, points_count, |ui| {
-            changed |= color::points(ui, p, picking)
-        }) {
+
+        // 5. 混色器 ([HSL | 点颜色])
+        let hsl_count = hsl_modified_count(&photo.params);
+        let points_count = points_modified_count(&photo.params);
+        let mixer_count = hsl_count + points_count;
+        let mixer_title = if en { "Color Mixer" } else { "混色器" };
+        if section_with_bypass(
+            ui,
+            photo,
+            mixer_title,
+            false,
+            mixer_count,
+            |photo| {
+                let p = &mut photo.params;
+                p.hsl = [[0.; 3]; 8];
+                p.bw_enabled = 0.;
+                p.bw_mix = [0.; 8];
+                p.point_count = 0.;
+                p.point_colors.fill(Default::default());
+            },
+            |ui, photo| {
+                changed |= color_mixer_panel(
+                    ui,
+                    &mut photo.params,
+                    picking,
+                    hsl_count,
+                    points_count,
+                );
+            },
+        ) {
             if color_pick_target(&ctx) == ColorPickTarget::PointColor {
                 *picking = false;
             }
+            let p = &mut photo.params;
+            changed |= restore!(p, hsl: [[0.; 3]; 8], bw_enabled: 0., bw_mix: [0.; 8]);
             if p.point_count > 0. {
                 p.point_count = 0.;
                 p.point_colors.fill(Default::default());
                 changed = true;
             }
         }
-        changed |= effects(ui, photo, info);
-        let p = &mut photo.params;
-        let calib_count = calibration_modified_count(p);
-        if section_with_count(ui, "校准", false, calib_count, |ui| {
-            changed |= color::calibration(ui, p)
-        }) {
+
+        // 6. 色彩分级
+        let grading_count = grading_modified_count(&photo.params);
+        if section_with_bypass(
+            ui,
+            photo,
+            "色彩分级",
+            false,
+            grading_count,
+            |photo| {
+                let p = &mut photo.params;
+                p.color_grading = [[0.; 3]; 4];
+                p.grading_blending = 50.;
+                p.grading_balance = 0.;
+            },
+            |ui, photo| changed |= color::grading(ui, &mut photo.params),
+        ) {
+            let p = &mut photo.params;
+            changed |=
+                restore!(p, color_grading: [[0.; 3]; 4], grading_blending: 50., grading_balance: 0.);
+        }
+
+        // 7. 细节 + 8. 光学矫正 + 9. 质感与光效 + 10. 镜头虚化 (2.5D)
+        changed |= effects(ui, photo, info, picking);
+
+        // 11. 相机校准
+        let calib_count = calibration_modified_count(&photo.params);
+        let calib_title = if en {
+            "Camera Calibration"
+        } else {
+            "相机校准"
+        };
+        if section_with_bypass(
+            ui,
+            photo,
+            calib_title,
+            false,
+            calib_count,
+            |photo| {
+                let p = &mut photo.params;
+                p.calibration_version = 0;
+                p.calib_rh = 0.;
+                p.calib_rs = 0.;
+                p.calib_gh = 0.;
+                p.calib_gs = 0.;
+                p.calib_bh = 0.;
+                p.calib_bs = 0.;
+            },
+            |ui, photo| changed |= color::calibration(ui, &mut photo.params),
+        ) {
+            let p = &mut photo.params;
+            if p.calibration_version != 0 {
+                p.calibration_version = 0;
+                changed = true;
+            }
             changed |= restore!(p, calib_rh: 0., calib_rs: 0., calib_gh: 0., calib_gs: 0., calib_bh: 0., calib_bs: 0.);
         }
     });
     changed
 }
 
-fn wb_eyedropper_bar(
+fn segmented_subtabs_with_dots(
     ui: &mut Ui,
-    p: &AdjustParams,
+    id: Id,
+    labels: &[&str],
+    counts: &[usize],
+    active: &mut usize,
+) -> bool {
+    let palette = Palette::get(ui.ctx());
+    let bar = row(ui, 26.0);
+    let changed = palette.segmented(ui, bar, id, labels, active);
+    let inner = bar.shrink(2.0);
+    let seg_w = (inner.width() / labels.len().max(1) as f32).max(0.0);
+    for (idx, &count) in counts.iter().enumerate() {
+        if count > 0 && idx != *active {
+            let right = if idx + 1 == labels.len() {
+                inner.right()
+            } else {
+                inner.left() + (idx + 1) as f32 * seg_w
+            };
+            ui.painter().circle_filled(
+                pos2(right - 5.5, inner.top() + 5.5),
+                2.2,
+                palette.accent,
+            );
+        }
+    }
+    changed
+}
+
+const MIXER_SUBTAB_ID: &str = "pm-color-mixer-subtab";
+
+fn color_mixer_panel(
+    ui: &mut Ui,
+    p: &mut AdjustParams,
+    picking: &mut bool,
+    hsl_count: usize,
+    points_count: usize,
+) -> bool {
+    let en = crate::i18n::is_en();
+    let tab_id = Id::new(MIXER_SUBTAB_ID);
+    let mut active = ui
+        .ctx()
+        .data(|d| d.get_temp::<usize>(tab_id))
+        .unwrap_or_else(|| usize::from(hsl_count == 0 && points_count > 0))
+        .min(1);
+    ui.spacing_mut().item_spacing.y = 6.0;
+    let labels = ["HSL", if en { "Point Color" } else { "点颜色" }];
+    if segmented_subtabs_with_dots(ui, tab_id, &labels, &[hsl_count, points_count], &mut active) {
+        ui.ctx().data_mut(|d| d.insert_temp(tab_id, active));
+    }
+    if active == 0 {
+        color::hsl(ui, p)
+    } else {
+        color::points(ui, p, picking)
+    }
+}
+
+fn wb_controls(
+    ui: &mut Ui,
+    p: &mut AdjustParams,
     info: &LoadedPhotoInfo,
     picking: &mut bool,
-) {
+) -> bool {
     let ctx = ui.ctx().clone();
     let wb_picking = *picking && color_pick_target(&ctx) == ColorPickTarget::WhiteBalance;
     let cur_count = (p.point_count.round().max(0.) as usize).min(p.point_colors.len());
-    let bounds = row(ui, 30.);
-    let label = if wb_picking {
-        "取消白平衡取样"
-    } else {
-        "白平衡吸管"
-    };
+    let has_presets = info.is_raw && !info.wb_presets.is_empty();
     let hint = "点击照片中的中性白或中性灰区域，自动计算并对齐色温与色调（Esc 取消）";
-    let look = if wb_picking {
-        crate::widgets::Look::Active
-    } else {
-        crate::widgets::Look::Box
-    };
-    if crate::widgets::button(ui, bounds, "pipette", label, hint, look).clicked() {
+    let mut changed = false;
+
+    let mut toggle_wb_pick = || {
         if wb_picking {
             *picking = false;
             ctx.data_mut(|d| {
@@ -689,10 +952,57 @@ fn wb_eyedropper_bar(
             });
             *picking = true;
         }
+    };
+
+    if has_presets {
+        let palette = Palette::get(ui.ctx());
+        let line = row(ui, 32.);
+        ui.painter().text(
+            line.left_center(),
+            Align2::LEFT_CENTER,
+            crate::i18n::tr("白平衡预设"),
+            FontId::proportional(12.5),
+            palette.secondary,
+        );
+        let combo_w = (line.width() - 104.).max(108.);
+        let combo_rect = Rect::from_min_size(
+            pos2(line.right() - combo_w, line.center().y - 14.),
+            vec2(combo_w, 28.),
+        );
+        let pipette_rect = Rect::from_min_size(
+            pos2(combo_rect.left() - 32., line.center().y - 14.),
+            vec2(28., 28.),
+        );
+        let look = if wb_picking {
+            crate::widgets::Look::Active
+        } else {
+            crate::widgets::Look::Box
+        };
+        if crate::widgets::button(ui, pipette_rect, "pipette", "", hint, look).clicked() {
+            toggle_wb_pick();
+        }
+        changed |= wb_preset_combo(ui, p, info, combo_rect);
+    } else {
+        let bounds = row(ui, 28.);
+        let label = if wb_picking {
+            "取消白平衡取样"
+        } else {
+            "白平衡吸管"
+        };
+        let look = if wb_picking {
+            crate::widgets::Look::Active
+        } else {
+            crate::widgets::Look::Box
+        };
+        if crate::widgets::button(ui, bounds, "pipette", label, hint, look).clicked() {
+            toggle_wb_pick();
+        }
     }
+
     if wb_picking {
         ui.weak(crate::i18n::tr("点击画面中性白/灰区域校正白平衡，Esc 取消"));
     }
+    changed
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -700,6 +1010,7 @@ enum ProfileSubTab {
     CameraProfile,
     CreativeLook,
     FilmLut,
+    ColorMatch,
 }
 
 const PROFILE_SUBTAB_ID: &str = "pm-unified-profile-subtab";
@@ -711,7 +1022,9 @@ fn unified_profile_panel(
     profile_count: usize,
     cl_count: usize,
     film_count: usize,
+    cm_count: usize,
 ) -> bool {
+    let en = crate::i18n::is_en();
     let show_looks = creative_look::has_available_looks(info, &photo.params);
     let tab_id = Id::new(PROFILE_SUBTAB_ID);
     let mut active = ui
@@ -722,6 +1035,8 @@ fn unified_profile_panel(
                 ProfileSubTab::CreativeLook
             } else if film_count > 0 {
                 ProfileSubTab::FilmLut
+            } else if cm_count > 0 {
+                ProfileSubTab::ColorMatch
             } else {
                 ProfileSubTab::CameraProfile
             }
@@ -731,52 +1046,53 @@ fn unified_profile_panel(
         ui.ctx().data_mut(|d| d.insert_temp(tab_id, active));
     }
 
-    let palette = Palette::get(ui.ctx());
     ui.spacing_mut().item_spacing.y = 8.0;
-    let bar = row(ui, 26.0);
-    let gap = 4.0;
+    let tabs_4 = [
+        (
+            ProfileSubTab::CameraProfile,
+            if en { "Profile" } else { "配置文件" },
+            profile_count,
+        ),
+        (
+            ProfileSubTab::CreativeLook,
+            if en { "Look" } else { "创意风格" },
+            cl_count,
+        ),
+        (
+            ProfileSubTab::FilmLut,
+            if en { "Film LUT" } else { "胶片 LUT" },
+            film_count,
+        ),
+        (
+            ProfileSubTab::ColorMatch,
+            if en { "Match" } else { "参考追色" },
+            cm_count,
+        ),
+    ];
     let tabs_3 = [
-        (ProfileSubTab::CameraProfile, "配置文件", "dcp", profile_count),
-        (ProfileSubTab::CreativeLook, "创意外观", "look", cl_count),
-        (ProfileSubTab::FilmLut, "胶片 / LUT", "film", film_count),
+        (
+            ProfileSubTab::CameraProfile,
+            if en { "Profile" } else { "配置文件" },
+            profile_count,
+        ),
+        (
+            ProfileSubTab::FilmLut,
+            if en { "Film LUT" } else { "胶片 LUT" },
+            film_count,
+        ),
+        (
+            ProfileSubTab::ColorMatch,
+            if en { "Match" } else { "参考追色" },
+            cm_count,
+        ),
     ];
-    let tabs_2 = [
-        (ProfileSubTab::CameraProfile, "配置文件", "dcp", profile_count),
-        (ProfileSubTab::FilmLut, "胶片 / LUT", "film", film_count),
-    ];
-    let tabs: &[(ProfileSubTab, &str, &str, usize)] = if show_looks { &tabs_3 } else { &tabs_2 };
-    let count_f = tabs.len() as f32;
-    let tab_w = ((bar.width() - gap * (count_f - 1.0)) / count_f).max(56.0);
-    for (idx, &(tab, label, salt, count)) in tabs.iter().enumerate() {
-        let rect = Rect::from_min_size(
-            egui::pos2(bar.left() + idx as f32 * (tab_w + gap), bar.top()),
-            vec2(tab_w, bar.height()),
-        );
-        let selected = active == tab;
-        let resp = crate::widgets::button_with_id(
-            ui,
-            ui.id().with(("profile-tab", salt)),
-            rect,
-            "",
-            label,
-            "",
-            if selected {
-                crate::widgets::Look::Active
-            } else {
-                crate::widgets::Look::Box
-            },
-        );
-        if count > 0 && !selected {
-            ui.painter().circle_filled(
-                egui::pos2(rect.right() - 6.0, rect.top() + 6.0),
-                2.5,
-                palette.accent,
-            );
-        }
-        if resp.clicked() && !selected {
-            active = tab;
-            ui.ctx().data_mut(|d| d.insert_temp(tab_id, active));
-        }
+    let tabs: &[(ProfileSubTab, &str, usize)] = if show_looks { &tabs_4 } else { &tabs_3 };
+    let labels: Vec<&str> = tabs.iter().map(|t| t.1).collect();
+    let counts: Vec<usize> = tabs.iter().map(|t| t.2).collect();
+    let mut active_idx = tabs.iter().position(|t| t.0 == active).unwrap_or(0);
+    if segmented_subtabs_with_dots(ui, tab_id, &labels, &counts, &mut active_idx) {
+        active = tabs[active_idx].0;
+        ui.ctx().data_mut(|d| d.insert_temp(tab_id, active));
     }
 
     match active {
@@ -794,6 +1110,7 @@ fn unified_profile_panel(
         }
         ProfileSubTab::CreativeLook => creative_look::section(ui, photo, info),
         ProfileSubTab::FilmLut => film::simulation(ui, photo),
+        ProfileSubTab::ColorMatch => film::color_match(ui, photo),
     }
 }
 
@@ -895,21 +1212,12 @@ fn wb_preset_matches(p: &AdjustParams, preset: &LoadedWbPreset) -> bool {
         && (p.tint - preset.tint).abs() < 0.5
 }
 
-fn wb_preset_picker(ui: &mut Ui, p: &mut AdjustParams, info: &LoadedPhotoInfo) -> bool {
-    let palette = Palette::get(ui.ctx());
-    let line = row(ui, 36.);
-    ui.painter().text(
-        line.left_center(),
-        Align2::LEFT_CENTER,
-        crate::i18n::tr("白平衡预设"),
-        FontId::proportional(13.),
-        palette.secondary,
-    );
-    let combo_w = (line.width() - 72.).max(110.);
-    let combo_rect = Rect::from_min_size(
-        egui::pos2(line.right() - combo_w, line.center().y - 15.),
-        vec2(combo_w, 30.),
-    );
+fn wb_preset_combo(
+    ui: &mut Ui,
+    p: &mut AdjustParams,
+    info: &LoadedPhotoInfo,
+    combo_rect: Rect,
+) -> bool {
     let as_shot = p.kelvin <= 0.0 && p.tint.abs() <= 1e-4;
     let matched = (!as_shot)
         .then(|| {
@@ -929,7 +1237,8 @@ fn wb_preset_picker(ui: &mut Ui, p: &mut AdjustParams, info: &LoadedPhotoInfo) -
     let mut changed = false;
     let mut child = ui.new_child(UiBuilder::new().max_rect(combo_rect));
     child.spacing_mut().interact_size.y = combo_rect.height();
-    egui::ComboBox::from_id_salt("raw-wb-preset")
+    let selected_label = selected.clone();
+    let combo = egui::ComboBox::from_id_salt("raw-wb-preset")
         .width(combo_rect.width())
         .selected_text(selected)
         .truncate()
@@ -960,100 +1269,298 @@ fn wb_preset_picker(ui: &mut Ui, p: &mut AdjustParams, info: &LoadedPhotoInfo) -
                 }
             }
         });
+    combo.response.widget_info(|| {
+        egui::WidgetInfo::labeled(
+            egui::WidgetType::ComboBox,
+            child.is_enabled(),
+            selected_label.clone(),
+        )
+    });
     changed
 }
 
-fn effects(ui: &mut Ui, photo: &mut PhotoEntry, info: &LoadedPhotoInfo) -> bool {
+fn effects(ui: &mut Ui, photo: &mut PhotoEntry, info: &LoadedPhotoInfo, picking: &mut bool) -> bool {
     let mut changed = false;
+    let ctx = ui.ctx().clone();
+    let en = crate::i18n::is_en();
     let raw_noise = if info.is_raw { 25. } else { 0. };
-    let p = &mut photo.params;
-    let detail_count = detail_modified_count(p, raw_noise);
-    if section_with_count(ui, "细节", false, detail_count, |ui| {
-        changed |= slider(ui, "锐化数量", &mut p.sharpen, 0.0..=150.0, 0., 0);
-        changed |= slider(ui, "锐化半径", &mut p.sharpen_radius, 0.5..=3.0, 1., 1);
-        changed |= amount(ui, "锐化细节", &mut p.sharpen_detail, 25.);
-        changed |= amount(ui, "锐化蒙版", &mut p.sharpen_masking, 0.);
-        changed |= signed(ui, "纹理", &mut p.texture);
-        changed |= amount(ui, "祛颜色噪点", &mut p.color_noise, raw_noise);
-        changed |= amount(ui, "祛亮度噪点", &mut p.noise_reduction, 0.);
-        let ai_denoise = ui.add_enabled_ui(info.raw_denoise_ready, |ui| {
-            changed |= amount(ui, "AI 原生降噪", &mut p.ai_denoise_amount, 0.);
-        });
-        if !info.raw_denoise_ready {
-            let reason = if !info.is_raw {
-                crate::i18n::tr("AI 原生降噪仅支持 Bayer RAW 原片（当前为非 RAW 图像）")
-            } else {
-                crate::i18n::tr("当前 RAW 传感器类型不受支持或 AI 原生降噪模型（RawNIND）未就绪")
-            };
-            ui.interact(
-                ai_denoise.response.rect,
-                ui.id().with("ai-denoise-disabled-hint"),
-                egui::Sense::hover(),
-            )
-            .on_hover_text(reason);
-        }
-        if disclosure(ui, "降噪细节", false) {
-            changed |= amount(ui, "颜色细节", &mut p.color_noise_detail, 50.);
-            changed |= amount(ui, "颜色平滑", &mut p.color_noise_smoothness, 50.);
-            changed |= amount(ui, "亮度细节", &mut p.noise_reduction_detail, 50.);
-            changed |= amount(ui, "亮度对比", &mut p.noise_reduction_contrast, 0.);
-        }
-    }) {
+
+    // 7. 细节
+    let detail_count = detail_modified_count(&photo.params, raw_noise);
+    if section_with_bypass(
+        ui,
+        photo,
+        "细节",
+        false,
+        detail_count,
+        |photo| {
+            let p = &mut photo.params;
+            p.sharpen = 0.;
+            p.sharpen_radius = 1.;
+            p.sharpen_detail = 25.;
+            p.sharpen_masking = 0.;
+            p.texture = 0.;
+            p.color_noise = raw_noise;
+            p.color_noise_detail = 50.;
+            p.color_noise_smoothness = 50.;
+            p.noise_reduction = 0.;
+            p.noise_reduction_detail = 50.;
+            p.noise_reduction_contrast = 0.;
+            p.ai_denoise_amount = 0.;
+        },
+        |ui, photo| {
+            let p = &mut photo.params;
+            changed |= slider(ui, "锐化数量", &mut p.sharpen, 0.0..=150.0, 0., 0);
+            changed |= slider(ui, "锐化半径", &mut p.sharpen_radius, 0.5..=3.0, 1., 1);
+            changed |= amount(ui, "锐化细节", &mut p.sharpen_detail, 25.);
+            changed |= amount(ui, "锐化蒙版", &mut p.sharpen_masking, 0.);
+            changed |= signed(ui, "纹理", &mut p.texture);
+            changed |= amount(ui, "祛颜色噪点", &mut p.color_noise, raw_noise);
+            changed |= amount(ui, "祛亮度噪点", &mut p.noise_reduction, 0.);
+            let ai_denoise = ui.add_enabled_ui(info.raw_denoise_ready, |ui| {
+                changed |= amount(ui, "AI 原生降噪", &mut p.ai_denoise_amount, 0.);
+            });
+            if !info.raw_denoise_ready {
+                let reason = if !info.is_raw {
+                    crate::i18n::tr("AI 原生降噪仅支持相机 RAW 原片（Bayer / 富士 X-Trans）")
+                } else {
+                    crate::i18n::tr("当前 RAW 传感器暂不受支持或 AI 原生降噪模型未就绪")
+                };
+                ui.interact(
+                    ai_denoise.response.rect,
+                    ui.id().with("ai-denoise-disabled-hint"),
+                    egui::Sense::hover(),
+                )
+                .on_hover_text(reason);
+            }
+            if disclosure(ui, "降噪细节", false) {
+                changed |= amount(ui, "颜色细节", &mut p.color_noise_detail, 50.);
+                changed |= amount(ui, "颜色平滑", &mut p.color_noise_smoothness, 50.);
+                changed |= amount(ui, "亮度细节", &mut p.noise_reduction_detail, 50.);
+                changed |= amount(ui, "亮度对比", &mut p.noise_reduction_contrast, 0.);
+            }
+        },
+    ) {
+        let p = &mut photo.params;
         changed |= restore!(p, sharpen: 0., sharpen_radius: 1., sharpen_detail: 25., sharpen_masking: 0.,
             texture: 0., color_noise: raw_noise, color_noise_detail: 50., color_noise_smoothness: 50.,
             noise_reduction: 0., noise_reduction_detail: 50., noise_reduction_contrast: 0., ai_denoise_amount: 0.);
     }
-    let grain_count = grain_modified_count(p);
-    if section_with_count(ui, "颗粒", false, grain_count, |ui| {
-        changed |= amount(ui, "颗粒效果", &mut p.grain_amount, 0.);
-        let mut size = p.grain_size * 25.;
-        if amount(ui, "大小", &mut size, 25.) {
-            p.grain_size = size / 25.;
-            changed = true;
-        }
-        changed |= amount(ui, "粗糙度", &mut p.grain_roughness, 50.);
-    }) {
-        changed |= restore!(p, grain_amount: 0., grain_size: 1., grain_roughness: 50.);
-    }
-    let vignette_count = vignette_modified_count(p);
-    if section_with_count(ui, "暗角", false, vignette_count, |ui| {
-        changed |= select(
-            ui,
-            "暗角样式",
-            &mut p.vignette_style,
-            &["高光优先", "色彩优先", "叠加混合"],
-        );
-        changed |= signed(ui, "暗角大小", &mut p.vignette);
-        changed |= signed(ui, "暗角圆度", &mut p.vignette_roundness);
-        changed |= amount(ui, "暗角羽化", &mut p.vignette_feather, 50.);
-        changed |= amount(ui, "暗角中点", &mut p.vignette_mid, 50.);
-        changed |= amount(ui, "高光对比度", &mut p.vignette_highlights, 0.);
-    }) {
-        changed |= restore!(p, vignette_style: 0., vignette: 0., vignette_roundness: 0.,
-            vignette_feather: 50., vignette_mid: 50., vignette_highlights: 0.);
-    }
-    let atmosphere_count = atmosphere_modified_count(p);
-    if section_with_count(ui, "氛围光效", false, atmosphere_count, |ui| {
-        changed |= amount(ui, "胶片褪色", &mut p.fade, 0.);
-        changed |= amount(ui, "高光柔光", &mut p.soft_glow, 0.);
-        changed |= amount(ui, "光学色散", &mut p.color_dispersion, 0.);
-        changed |= amount(ui, "径向模糊", &mut p.radial_blur, 0.);
-    }) {
-        changed |= restore!(p, fade: 0., soft_glow: 0., color_dispersion: 0., radial_blur: 0.);
-    }
+
+    // 8. 光学矫正
     let lens_count = lens_modified_count(photo);
-    if section_with_count(ui, "镜头几何", false, lens_count, |ui| {
-        changed |= lens::section_controls(ui, photo, info);
-        let p = &mut photo.params;
-        changed |= signed(ui, "镜头畸变", &mut p.distortion);
-        changed |= signed(ui, "横向色差校正", &mut p.chromatic_aberration);
-        changed |= signed(ui, "垂直透视", &mut p.keystone_v);
-        changed |= signed(ui, "水平透视", &mut p.keystone_h);
-    }) {
+    let optics_title = if en { "Optics" } else { "光学矫正" };
+    if section_with_bypass(
+        ui,
+        photo,
+        optics_title,
+        false,
+        lens_count,
+        |photo| {
+            let _ = lens::reset(photo);
+            photo.params.chromatic_aberration = 0.;
+        },
+        |ui, photo| {
+            changed |= lens::section_controls(ui, photo, info);
+            let p = &mut photo.params;
+            changed |= signed(ui, "横向色差校正", &mut p.chromatic_aberration);
+        },
+    ) {
         changed |= lens::reset(photo);
         let p = &mut photo.params;
-        changed |=
-            restore!(p, distortion: 0., chromatic_aberration: 0., keystone_v: 0., keystone_h: 0.);
+        changed |= restore!(p, chromatic_aberration: 0.);
+    }
+
+    // 9. 质感与光效 ([暗角 | 颗粒 | 光效])
+    let vignette_count = vignette_modified_count(&photo.params);
+    let grain_count = grain_modified_count(&photo.params);
+    let atmosphere_count = atmosphere_modified_count(&photo.params);
+    let effects_count = vignette_count + grain_count + atmosphere_count;
+    let effects_title = if en {
+        "Effects & Glow"
+    } else {
+        "质感与光效"
+    };
+    if section_with_bypass(
+        ui,
+        photo,
+        effects_title,
+        false,
+        effects_count,
+        |photo| {
+            let p = &mut photo.params;
+            p.vignette_style = 0.;
+            p.vignette = 0.;
+            p.vignette_roundness = 0.;
+            p.vignette_feather = 50.;
+            p.vignette_mid = 50.;
+            p.vignette_highlights = 0.;
+            p.grain_version = 0;
+            p.grain_amount = 0.;
+            p.grain_size = 1.;
+            p.grain_roughness = 50.;
+            p.fade = 0.;
+            p.soft_glow = 0.;
+            p.color_dispersion = 0.;
+            p.radial_blur = 0.;
+        },
+        |ui, photo| {
+            let tab_id = Id::new("pm-effects-glow-subtab");
+            let mut active = ui
+                .ctx()
+                .data(|d| d.get_temp::<usize>(tab_id))
+                .unwrap_or_else(|| {
+                    if vignette_count > 0 {
+                        0
+                    } else if grain_count > 0 {
+                        1
+                    } else if atmosphere_count > 0 {
+                        2
+                    } else {
+                        0
+                    }
+                })
+                .min(2);
+            ui.spacing_mut().item_spacing.y = 6.0;
+            let labels = [
+                if en { "Vignette" } else { "暗角" },
+                if en { "Grain" } else { "颗粒" },
+                if en { "Glow" } else { "光效" },
+            ];
+            if segmented_subtabs_with_dots(
+                ui,
+                tab_id,
+                &labels,
+                &[vignette_count, grain_count, atmosphere_count],
+                &mut active,
+            ) {
+                ui.ctx().data_mut(|d| d.insert_temp(tab_id, active));
+            }
+            let p = &mut photo.params;
+            match active {
+                0 => {
+                    changed |= select(
+                        ui,
+                        "暗角样式",
+                        &mut p.vignette_style,
+                        &["高光优先", "色彩优先", "叠加混合"],
+                    );
+                    changed |= signed(ui, "暗角大小", &mut p.vignette);
+                    changed |= signed(ui, "暗角圆度", &mut p.vignette_roundness);
+                    changed |= amount(ui, "暗角羽化", &mut p.vignette_feather, 50.);
+                    changed |= amount(ui, "暗角中点", &mut p.vignette_mid, 50.);
+                    changed |= amount(ui, "高光对比度", &mut p.vignette_highlights, 0.);
+                }
+                1 => {
+                    let mut gv = f32::from(p.grain_version.min(1));
+                    if select(ui, "颗粒引擎", &mut gv, &["经典颗粒", "高斯胶片颗粒"]) {
+                        p.grain_version = gv.round().clamp(0.0, 1.0) as u8;
+                        changed = true;
+                    }
+                    if p.grain_version != 0 && p.grain_amount <= 0.1 {
+                        ui.weak(crate::i18n::tr("拖动「颗粒效果」后生效"));
+                    }
+                    changed |= amount(ui, "颗粒效果", &mut p.grain_amount, 0.);
+                    let mut size = p.grain_size * 25.;
+                    if amount(ui, "大小", &mut size, 25.) {
+                        p.grain_size = size / 25.;
+                        changed = true;
+                    }
+                    changed |= amount(ui, "粗糙度", &mut p.grain_roughness, 50.);
+                }
+                _ => {
+                    changed |= amount(ui, "胶片褪色", &mut p.fade, 0.);
+                    changed |= amount(ui, "高光柔光", &mut p.soft_glow, 0.);
+                    changed |= amount(ui, "光学色散", &mut p.color_dispersion, 0.);
+                    changed |= amount(ui, "径向模糊", &mut p.radial_blur, 0.);
+                }
+            }
+        },
+    ) {
+        let p = &mut photo.params;
+        if p.grain_version != 0 {
+            p.grain_version = 0;
+            changed = true;
+        }
+        changed |= restore!(
+            p,
+            vignette_style: 0., vignette: 0., vignette_roundness: 0.,
+            vignette_feather: 50., vignette_mid: 50., vignette_highlights: 0.,
+            grain_amount: 0., grain_size: 1., grain_roughness: 50.,
+            fade: 0., soft_glow: 0., color_dispersion: 0., radial_blur: 0.,
+        );
+    }
+
+    // 10. 镜头虚化 (2.5D)
+    let bokeh_count = lens_blur_modified_count(&photo.params);
+    if section_with_bypass(
+        ui,
+        photo,
+        "镜头虚化 (2.5D)",
+        false,
+        bokeh_count,
+        |photo| {
+            let p = &mut photo.params;
+            p.lens_blur_amount = 0.;
+            p.lens_blur_focus = 0.5;
+            p.lens_blur_range = 0.2;
+            p.lens_blur_catseye = 0.;
+        },
+        |ui, photo| {
+            let p = &mut photo.params;
+            let focus_picking =
+                *picking && color_pick_target(&ctx) == ColorPickTarget::LensBlurFocus;
+            let bounds = row(ui, 28.);
+            let label = if focus_picking {
+                "取消画面对焦"
+            } else {
+                "点击画面对焦"
+            };
+            if crate::widgets::button(
+                ui,
+                bounds,
+                "crosshair",
+                label,
+                "点击照片中的主体或前景区域，自动拾取并对齐 2.5D 对焦深度（Esc 取消）",
+                if focus_picking {
+                    crate::widgets::Look::Active
+                } else {
+                    crate::widgets::Look::Box
+                },
+            )
+            .clicked()
+            {
+                if focus_picking {
+                    *picking = false;
+                    set_color_pick_target(&ctx, ColorPickTarget::PointColor);
+                } else {
+                    set_color_pick_target(&ctx, ColorPickTarget::LensBlurFocus);
+                    *picking = true;
+                }
+            }
+            if focus_picking {
+                ui.weak(crate::i18n::tr("点击画面中的清晰主体即可自动对焦，Esc 取消"));
+            }
+            changed |= amount(ui, "虚化强度", &mut p.lens_blur_amount, 0.);
+            ui.add_enabled_ui(p.lens_blur_amount > 0.1, |ui| {
+                changed |= slider(ui, "对焦深度", &mut p.lens_blur_focus, 0.0..=1.0, 0.5, 2);
+                changed |= slider(ui, "景深范围", &mut p.lens_blur_range, 0.05..=0.5, 0.2, 2);
+                changed |= amount(ui, "猫眼口径蚀", &mut p.lens_blur_catseye, 0.);
+            });
+        },
+    ) {
+        if color_pick_target(&ctx) == ColorPickTarget::LensBlurFocus {
+            *picking = false;
+            set_color_pick_target(&ctx, ColorPickTarget::PointColor);
+        }
+        let p = &mut photo.params;
+        changed |= restore!(
+            p,
+            lens_blur_amount: 0.,
+            lens_blur_focus: 0.5,
+            lens_blur_range: 0.2,
+            lens_blur_catseye: 0.
+        );
     }
     changed
 }

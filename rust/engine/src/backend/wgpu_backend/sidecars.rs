@@ -154,6 +154,17 @@ impl WgpuBackend {
         self.engine.set_optical_lut(lut)?;
         Ok(())
     }
+    pub fn set_relight_sidecar(
+        &self,
+        sidecar: Option<&pm_gpu_engine::RelightSidecarInput<'_>>,
+    ) -> Result<()> {
+        let state = self.state()?;
+        if sidecar.is_some() {
+            state.source.context("relight sidecar requires source")?;
+        }
+        self.engine.set_relight_sidecar(sidecar)?;
+        Ok(())
+    }
     pub(super) fn publish_global_lut_path(&self, path: Option<&std::path::Path>) -> Result<()> {
         let mut state = self.state()?;
         state.global_lut_path = path.map(std::path::Path::to_path_buf);
@@ -294,7 +305,7 @@ impl WgpuBackend {
                         entry.detail.denoise_chroma,
                         entry.detail.moire,
                         lut_strength,
-                        0.0,
+                        entry.blend_mode as u8 as f32,
                     ],
                     lut_meta,
                     lut_domain_min,

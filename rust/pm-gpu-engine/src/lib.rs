@@ -33,6 +33,7 @@ pub use passes::retouch_composite::{
 pub use pipeline_cache::{default_gpu_cache_dir, PipelineCacheSlot, PrewarmPipelineReport};
 pub use render::hdr::GpuFloatFrame;
 pub use passes::raw_publication;
+pub use sidecars::relight::RelightSidecarInput;
 pub use pm_render_contract::SourceEncoding;
 
 use anyhow::{anyhow, Result};
@@ -325,6 +326,85 @@ impl WgpuRenderEngine {
         self.context.flush_pipeline_cache()
     }
 
+    /// Build only the interactive `Rgba16Float` display `CorePipeline` without holding
+    /// `self.inner.lock()`, persisting the warm `ManagedPipelineCache` in the background.
+    pub fn prewarm_ui_core(&self) -> Result<bool> {
+        self.context.check()?;
+        let (need_core, need_relight) = {
+            let inner = self
+                .inner
+                .lock()
+                .map_err(|_| anyhow!("GPU renderer state poisoned"))?;
+            match &inner.core {
+                None => (true, true),
+                Some(core) => (false, core.relight.is_none()),
+            }
+        };
+        if !need_core && !need_relight {
+            return Ok(false);
+        }
+        let cache = self.context.pipeline_cache();
+        let candidate_core = if need_core {
+            Some(self.context.with_validation_scope("CorePipeline", |device, _| {
+                core_pipeline::CorePipeline::new_cached(device, cache)
+            })?)
+        } else {
+            None
+        };
+        let candidate_relight = if need_relight {
+            Some(self.context.with_validation_scope("PortraitRelightPass", |device, _| {
+                Ok(passes::portrait_relight::PortraitRelightPass::new_for_format_cached(
+                    device,
+                    &self.context.queue,
+                    wgpu::TextureFormat::Rgba16Float,
+                    cache,
+                ))
+            })?)
+        } else {
+            None
+        };
+        self.context.mark_pipeline_cache_dirty();
+        self.context.maybe_save_pipeline_cache();
+        let installed = {
+            let mut inner = self
+                .inner
+                .lock()
+                .map_err(|_| anyhow!("GPU renderer state poisoned"))?;
+            let Inner { core, pool, .. } = &mut *inner;
+            let mut changed = false;
+            if core.is_none() {
+                if let Some(mut new_core) = candidate_core {
+                    let delta = core_pipeline::CorePipeline::IMMUTABLE_ASSET_BYTES
+                        + if candidate_relight.is_some() {
+                            passes::portrait_relight::PortraitRelightPass::IMMUTABLE_ASSET_BYTES
+                        } else {
+                            0
+                        };
+                    pool.reserve_pipeline_asset_delta(delta)?;
+                    if let Some(relight) = candidate_relight {
+                        new_core.relight = Some(relight);
+                    }
+                    *core = Some(new_core);
+                    changed = true;
+                }
+            } else if let Some(core_ref) = core.as_mut() {
+                if core_ref.relight.is_none() {
+                    if let Some(relight) = candidate_relight {
+                        let delta = passes::portrait_relight::PortraitRelightPass::IMMUTABLE_ASSET_BYTES;
+                        pool.reserve_pipeline_asset_delta(delta)?;
+                        core_ref.relight = Some(relight);
+                        changed = true;
+                    }
+                }
+            }
+            changed
+        };
+        if installed {
+            self.sync_gpu_budget();
+        }
+        Ok(installed)
+    }
+
     pub fn set_cancellation_flag(&self,flag:Option<std::sync::Arc<std::sync::atomic::AtomicBool>>) {
         self.context.set_cancellation_flag(flag);
     }
@@ -344,7 +424,24 @@ impl WgpuRenderEngine {
     }
 
     pub fn load_source(&self, width: u32, height: u32, pixels_f16: &[u8], encoding: SourceEncoding) -> Result<()> {
-        let mut source = SourcePyramid::new(width, height, pixels_f16, encoding)?;
+        let source = SourcePyramid::new(width, height, pixels_f16, encoding)?;
+        self.load_source_pyramid(source)
+    }
+
+    pub fn load_source_pre_sanitized(
+        &self,
+        width: u32,
+        height: u32,
+        pixels_f16: &[u8],
+        encoding: SourceEncoding,
+        alpha_wide: bool,
+    ) -> Result<()> {
+        let source =
+            SourcePyramid::from_pre_sanitized(width, height, pixels_f16, encoding, alpha_wide)?;
+        self.load_source_pyramid(source)
+    }
+
+    fn load_source_pyramid(&self, mut source: SourcePyramid) -> Result<()> {
         self.context.check()?;
         let mut inner = self.inner.lock().map_err(|_| anyhow!("GPU renderer state poisoned"))?;
         let Inner { pool, sidecars, .. } = &mut *inner;
@@ -406,6 +503,34 @@ impl WgpuRenderEngine {
             .lock()
             .map_err(|_| anyhow!("GPU renderer state poisoned"))?;
         Ok(inner.sidecars.optical_lut_revision())
+    }
+
+    /// Upload or clear the source-owned S4.5 portrait relighting sidecars (`depth_r32f`, `lm194_normal`, `material_mask`).
+    pub fn set_relight_sidecar(&self, sidecar: Option<&RelightSidecarInput<'_>>) -> Result<u64> {
+        self.context.check()?;
+        let mut inner = self
+            .inner
+            .lock()
+            .map_err(|_| anyhow!("GPU renderer state poisoned"))?;
+        let Inner { sidecars, pool, .. } = &mut *inner;
+        sidecars.set_relight_sidecar(&self.context, pool, sidecar)
+    }
+
+    pub fn clear_relight_sidecar(&self) -> Result<()> {
+        let mut inner = self
+            .inner
+            .lock()
+            .map_err(|_| anyhow!("GPU renderer state poisoned"))?;
+        let Inner { sidecars, pool, .. } = &mut *inner;
+        sidecars.clear_relight_sidecar(pool)
+    }
+
+    pub fn relight_sidecar_revision(&self) -> Result<u64> {
+        let inner = self
+            .inner
+            .lock()
+            .map_err(|_| anyhow!("GPU renderer state poisoned"))?;
+        Ok(inner.sidecars.relight_revision())
     }
 
     pub fn peak_gpu_bytes(&self) -> Result<u64> {
@@ -492,6 +617,30 @@ impl WgpuRenderEngine {
             inner.trim_preview_cache(&self.context.device);
         }
         self.context.check()
+    }
+
+    pub fn run_lens_blur_rgba8(
+        &self,
+        rgba: &mut [u8],
+        frame_w: u32,
+        frame_h: u32,
+        depth_w: u32,
+        depth_h: u32,
+        depth_values: &[f32],
+        uniform: passes::lens_blur::LensBlurUniform,
+    ) -> Result<()> {
+        passes::lens_blur::LensBlurPass::run_rgba8_in_place(
+            &self.context.device,
+            &self.context.queue,
+            self.context.pipeline_cache(),
+            rgba,
+            frame_w,
+            frame_h,
+            depth_w,
+            depth_h,
+            depth_values,
+            uniform,
+        )
     }
 }
 

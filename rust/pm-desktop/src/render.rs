@@ -164,6 +164,11 @@ pub enum Command {
         raw: bool,
         reply: mpsc::Sender<Result<[f32; 3]>>,
     },
+    SampleDepth {
+        source: u64,
+        uv: [f64; 2],
+        reply: mpsc::Sender<Result<f32>>,
+    },
     LocalAiMask {
         source: u64,
         photo: Box<PhotoEntry>,
@@ -173,6 +178,7 @@ pub enum Command {
     TrimIdle {
         aggressive: bool,
     },
+    Prewarm,
     Close,
 }
 
@@ -338,10 +344,12 @@ impl Worker {
         let (ai_remove_tx, ai_remove_thread) =
             ai_remove::start(ctx.clone(), shared.clone(), latest.clone(), emit.clone())?;
         let fp_ctx = ctx.clone();
+        let gpu_bg = gpu.clone();
         let preview_thread = thread::Builder::new()
             .name("pm-preview".into())
             .stack_size(8 << 20)
             .spawn(move || {
+                let gpu = gpu_bg;
                 for Envelope {
                     trace_id,
                     queued_at,
@@ -357,8 +365,10 @@ impl Worker {
                         Command::LiquifyBase { .. } => "LiquifyBase",
                         Command::Tool { .. } => "Tool",
                         Command::Sample { .. } => "Sample",
+                        Command::SampleDepth { .. } => "SampleDepth",
                         Command::LocalAiMask { .. } => "LocalAiMask",
                         Command::TrimIdle { .. } => "TrimIdle",
+                        Command::Prewarm => "Prewarm",
                         Command::Close => "Close",
                     };
                     let dequeued_at = Instant::now();
@@ -601,6 +611,21 @@ impl Worker {
                             ctx.request_repaint();
                             continue;
                         }
+                        Command::SampleDepth {
+                            source,
+                            uv: [x, y],
+                            reply,
+                        } => {
+                            let result = renderer
+                                .session
+                                .as_ref()
+                                .filter(|_| renderer.source == source)
+                                .with_context(|| tr("照片已切换，取样取消"))
+                                .map(|session| session.sample_lens_blur_depth(x, y));
+                            let _ = reply.send(result);
+                            ctx.request_repaint();
+                            continue;
+                        }
                         Command::LocalAiMask {
                             source,
                             photo,
@@ -670,6 +695,37 @@ impl Worker {
                             }
                             continue;
                         }
+                        Command::Prewarm => {
+                            if renderer.session.is_none() {
+                                let index = gpu
+                                    .available_adapters
+                                    .iter()
+                                    .position(|a| a == &gpu.adapter)
+                                    .or_else(|| std::env::var("PM_GPU_INDEX").ok()?.parse().ok())
+                                    .unwrap_or(0);
+                                let config = models::config(pm_sdk::PipelineCacheSlotKind::Ui);
+                                renderer.session = if crate::display::separate_device() {
+                                    Session::new(config).ok()
+                                } else {
+                                    Session::for_display(
+                                        config,
+                                        &gpu.adapter,
+                                        index,
+                                        gpu.device.clone(),
+                                        gpu.queue.clone(),
+                                    )
+                                    .ok()
+                                };
+                            }
+                            // Drop lock before heavy WGSL shader compilation if already constructed
+                            // by releasing `guard`, or run inside `prewarm_ui_core` which itself releases
+                            // `WgpuRenderEngine::inner`. Wait: `renderer` owns `session`, so just call
+                            // `prewarm_ui_core` here while `guard` is idle at startup.
+                            if let Some(session) = renderer.session.as_mut() {
+                                let _ = session.prewarm_ui_core();
+                            }
+                            continue;
+                        }
                         Command::Close => {
                             if let Some(session) = renderer.session.as_mut() {
                                 session.close();
@@ -728,6 +784,7 @@ impl Worker {
         ));
         let (fp_tx, fast_preview_rx) = mpsc::channel();
         let fp_req_bg = fast_preview_req.clone();
+        let fp_fg = foreground.clone();
         let fp_thread = thread::Builder::new()
             .name("pm-fast-preview".into())
             .stack_size(4 << 20)
@@ -744,8 +801,17 @@ impl Worker {
                 if source == 0 {
                     break;
                 }
+                if fp_fg.current() != source {
+                    continue;
+                }
                 if let Ok(raw) = pm_engine::decode::thumbnail(&path, 1600) {
+                    if fp_fg.current() != source {
+                        continue;
+                    }
                     if let Ok(img) = image::load_from_memory(&raw) {
+                        if fp_fg.current() != source {
+                            continue;
+                        }
                         let rgb = img.into_rgb8();
                         let ci = egui::ColorImage::from_rgb(
                             [rgb.width() as usize, rgb.height() as usize],
@@ -756,6 +822,11 @@ impl Worker {
                     }
                 }
             })?;
+        let _ = send.send(Envelope {
+            trace_id: 0,
+            queued_at: Instant::now(),
+            cmd: Command::Prewarm,
+        });
         Ok(Self {
             analysis: Some(analysis),
             ai_remove: Some(ai_remove_tx),
@@ -1005,6 +1076,16 @@ impl Worker {
             reply,
         })?;
         Ok(Sample(rx))
+    }
+
+    pub fn sample_depth(&self, uv: egui::Vec2) -> Result<mpsc::Receiver<Result<f32>>> {
+        let (reply, rx) = mpsc::channel();
+        self.submit(Command::SampleDepth {
+            source: self.foreground.current(),
+            uv: [uv.x as f64, uv.y as f64],
+            reply,
+        })?;
+        Ok(rx)
     }
 
     pub fn compute_local_ai_mask(

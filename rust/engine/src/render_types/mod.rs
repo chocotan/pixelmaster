@@ -2,8 +2,10 @@
 
 mod adjust;
 mod defaults;
+mod relight;
 mod serde_banks;
 pub use adjust::AdjustParams;
+pub use relight::{apply_relight_preset, relight_light_linear_rgb, RelightSlot};
 pub use pm_render_contract::{RendererState, SourceRgbStatistics, SourceRgbStatisticsRegion};
 use pm_render_contract::{AiTransaction, ReadOnlyTensorBundle, ReadOnlyMapping, AiArtifactDescriptor, ErrorCode};
 

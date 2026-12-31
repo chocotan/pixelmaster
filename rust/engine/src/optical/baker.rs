@@ -434,6 +434,18 @@ pub fn bake_optical_lut(
     decoded_size: [u32; 2],
     req: &OpticalBakeRequest,
 ) -> ResolvedOpticalProfile {
+    bake_optical_lut_with_source(meta, decoded_size, req, None, true)
+}
+
+/// Resolve and bake a 256-tap `OpticalCorrectionLut`, optionally running automatic radial
+/// chromatic aberration (`auto_ca`) on `source_f16` when no embedded or Lensfun TCA exists.
+pub fn bake_optical_lut_with_source(
+    meta: Option<&RawOpticalMeta>,
+    decoded_size: [u32; 2],
+    req: &OpticalBakeRequest,
+    source_f16: Option<&[u8]>,
+    is_linear: bool,
+) -> ResolvedOpticalProfile {
     let [dec_w, dec_h] = [decoded_size[0].max(1), decoded_size[1].max(1)];
     if req.mode == 0 {
         return ResolvedOpticalProfile::identity([dec_w, dec_h], meta);
@@ -441,7 +453,48 @@ pub fn bake_optical_lut(
     let Some(meta) = meta else {
         return ResolvedOpticalProfile::identity([dec_w, dec_h], None);
     };
-    let Some(curves) = select_provider(meta, [dec_w, dec_h], req) else {
+    let mut curves = select_provider(meta, [dec_w, dec_h], req);
+    // Automatic unprofiled lateral CA fallback when enabled (`mode == 1`) and TCA missing.
+    if req.mode == 1 && meta.is_raw && req.tca_amount > 1e-3 {
+        let needs_tca = curves.as_ref().is_none_or(|c| !c.has_tca);
+        if needs_tca {
+            if let Some(pixels) = source_f16 {
+                let [full_w, full_h] = meta.sensor_crop.effective_full_size([dec_w, dec_h]);
+                let center_px = meta.sensor_crop.optical_center_px([dec_w, dec_h]);
+                let inv_r = 1.0 / (full_w.hypot(full_h) * 0.5).max(1.0);
+                let r_max = ((max_corner_distance_px([dec_w, dec_h], center_px) * 1.02) * inv_r).max(1e-3);
+                if let Some(est) = crate::optical::auto_ca::estimate_auto_tca_curves(
+                    pixels, dec_w, dec_h, is_linear, center_px, inv_r, r_max,
+                ) {
+                    if let Some(ref mut existing) = curves {
+                        existing.has_tca = true;
+                        existing.tca_r_scale = est.tca_r_scale;
+                        existing.tca_b_scale = est.tca_b_scale;
+                    } else {
+                        curves = Some(NominalProviderCurves {
+                            source: OpticalProfileSource::None,
+                            profile_name: "Auto Lateral CA".to_string(),
+                            camera_label: format!("{} {}", meta.camera_make, meta.camera_model).trim().to_string(),
+                            lens_label: meta.lens_model.trim().to_string(),
+                            optical_center_px: center_px,
+                            inv_r_dist_px: inv_r,
+                            r_max_dist: r_max,
+                            inv_r_vig_px: inv_r,
+                            r_max_vig: r_max,
+                            has_distortion: false,
+                            has_tca: true,
+                            has_vignette: false,
+                            distortion_scale: [1.0; OPTICAL_LUT_TAPS],
+                            tca_r_scale: est.tca_r_scale,
+                            tca_b_scale: est.tca_b_scale,
+                            vignette_gain: [1.0; OPTICAL_LUT_TAPS],
+                        });
+                    }
+                }
+            }
+        }
+    }
+    let Some(curves) = curves else {
         return ResolvedOpticalProfile::identity([dec_w, dec_h], Some(meta));
     };
 

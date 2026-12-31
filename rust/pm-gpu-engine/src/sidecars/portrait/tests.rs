@@ -44,6 +44,7 @@ fn params() -> RenderParams {
         },
         tone: ToneParams::default(),
         color: ColorParams::default(),
+        ..Default::default()
     }
 }
 fn render(

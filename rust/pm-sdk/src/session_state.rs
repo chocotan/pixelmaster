@@ -75,6 +75,10 @@ pub(crate) struct LoadedDocument {
     pub hair: crate::overlays::HairState,
     pub export_generation: Option<u64>,
     pub last_crop: Option<pm_engine::crop::CropSettings>,
+    /// Cached monocular relative depth map for active source (`source_sha256`, `DepthMap`).
+    pub depth_map: std::sync::Arc<std::sync::Mutex<Option<([u8; 32], Arc<pm_ai::depth::DepthMap>)>>>,
+    /// Monotonic generation bumped on `LoadedDocument::clear()` so stale async depth threads cannot overwrite newer photos.
+    pub depth_generation: std::sync::Arc<std::sync::atomic::AtomicU64>,
 }
 
 /// Capacity-bounded LRU cache for decoded photos so switching back and forth between
@@ -271,6 +275,9 @@ impl LoadedDocument {
         self.hair = Default::default();
         self.export_generation = None;
         self.last_crop = None;
+        self.depth_generation
+            .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        *self.depth_map.lock().unwrap_or_else(|p| p.into_inner()) = None;
     }
 
     pub fn source_dimensions(&self) -> Result<(u32, u32)> {
@@ -311,6 +318,10 @@ pub(crate) struct RendererSyncState {
     pub last_optical_lut_sig: Option<u64>,
     pub last_optical_request: Option<pm_engine::optical::OpticalBakeRequest>,
     pub active_optical_lut: Option<Arc<pm_render_contract::OpticalCorrectionLut>>,
+    pub last_relight_sig: Option<(Option<[u8; 32]>, bool, u64, u32)>,
+    pub last_relight_hash: Option<u64>,
+    pub relight_revision: u64,
+    pub active_relight_anchor: Option<[f32; 4]>,
     pub last_curves_sig: String,
     pub last_local_pro_grading_sig: Option<u64>,
     pub last_global_lut_path: Option<Option<PathBuf>>,
@@ -346,6 +357,10 @@ impl Default for RendererSyncState {
             last_optical_lut_sig: None,
             last_optical_request: None,
             active_optical_lut: None,
+            last_relight_sig: None,
+            last_relight_hash: None,
+            relight_revision: 0,
+            active_relight_anchor: None,
             last_curves_sig: String::new(),
             last_local_pro_grading_sig: None,
             last_global_lut_path: None,
@@ -380,6 +395,10 @@ impl RendererSyncState {
         self.last_optical_lut_sig = None;
         self.last_optical_request = None;
         self.active_optical_lut = None;
+        self.last_relight_sig = None;
+        self.last_relight_hash = None;
+        self.relight_revision = self.relight_revision.wrapping_add(1);
+        self.active_relight_anchor = None;
         self.last_curves_sig.clear();
         self.last_local_pro_grading_sig = None;
         self.last_global_lut_path = None;
@@ -411,6 +430,7 @@ pub(crate) struct ManualToolsState {
     pub ai_remove: ai_remove::AiRemoveRuntime,
     pub local_ai_models: crate::masks::ai_local::LocalAiModels,
     pub ai_color_matcher: Option<pm_ai::ai_color_match::AiColorMatcher>,
+    pub overlay_depth_estimator: std::sync::Mutex<Option<pm_ai::depth::DepthEstimator>>,
 }
 
 impl ManualToolsState {
@@ -426,6 +446,7 @@ impl ManualToolsState {
         self.ai_remove.reset_all();
         self.local_ai_models.unload();
         self.ai_color_matcher = None;
+        *self.overlay_depth_estimator.lock().unwrap_or_else(|p| p.into_inner()) = None;
     }
 
     pub fn is_active(&self) -> bool {

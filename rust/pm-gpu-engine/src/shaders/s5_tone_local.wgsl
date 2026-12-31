@@ -57,8 +57,12 @@ fn raw_wb(rgb: vec3<f32>) -> vec3<f32> {
     let relative_k = 1000000.0 / (1000000.0 / 5250.0 - 80.0 * clamp(p.white_balance.y / 100.0, -1.0, 1.0));
     let k = select(relative_k, clamp(p.white_balance.x, 1667.0, 25000.0), raw);
     let tint = clamp(p.white_balance.z / 100.0, -1.0, 1.0);
-    let sx = white_x(k) - tint * 0.02;
-    let sy = white_y(k, white_x(k)) + tint * 0.05;
+    var sx = white_x(k) - tint * 0.02;
+    var sy = white_y(k, white_x(k)) + tint * 0.05;
+    if p.sharpen.w > 0.5 && p.calibration[1].w > 1e-4 && p.calibration[2].w > 1e-4 {
+        sx = p.calibration[1].w;
+        sy = p.calibration[2].w;
+    }
     let dx = white_x(reference_k);
     let dy = white_y(reference_k, dx);
     let xyz = vec3(wb_dot(rgb,vec3(0.4124564,0.3575761,0.1804375)),
@@ -76,6 +80,14 @@ fn raw_wb(rgb: vec3<f32>) -> vec3<f32> {
     }
     return balanced;
 }
+fn wb_uv_to_xy(u: f32, v: f32) -> vec2<f32> {
+    let den = max(u - 4.0 * v + 2.0, 1e-5);
+    return vec2<f32>(1.5 * u / den, v / den);
+}
+fn wb_xy_to_uv(x: f32, y: f32) -> vec2<f32> {
+    let den = max(-x + 6.0 * y + 1.5, 1e-5);
+    return vec2<f32>(2.0 * x / den, 3.0 * y / den);
+}
 fn local_wb(rgb: vec3<f32>, temp_in: f32, tint_in: f32) -> vec3<f32> {
     let t = clamp(temp_in / 100.0, -1.0, 1.0);
     let g = clamp(tint_in / 100.0, -1.0, 1.0);
@@ -83,8 +95,24 @@ fn local_wb(rgb: vec3<f32>, temp_in: f32, tint_in: f32) -> vec3<f32> {
     let reference_k = 5250.0;
     let k = 1000000.0 / (1000000.0 / reference_k - 80.0 * t);
     let wx = white_x(k);
-    let sx = wx - g * 0.02;
-    let sy = white_y(k, wx) + g * 0.05;
+    var sx = wx - g * 0.02;
+    var sy = white_y(k, wx) + g * 0.05;
+    if p.sharpen.w > 0.5 {
+        // CIE 1960 UCS orthogonal locus normal step for local WB brushes/masks.
+        let dk = max(k * 0.002, 2.0);
+        let wx_lo = white_x(k - dk);
+        let wx_hi = white_x(k + dk);
+        let uv_c = wb_xy_to_uv(wx, white_y(k, wx));
+        let uv_lo = wb_xy_to_uv(wx_lo, white_y(k - dk, wx_lo));
+        let uv_hi = wb_xy_to_uv(wx_hi, white_y(k + dk, wx_hi));
+        let tang = uv_hi - uv_lo;
+        let tlen = max(length(tang), 1e-6);
+        let perp = vec2<f32>(-tang.y / tlen, tang.x / tlen);
+        let duv = (clamp(tint_in, -100.0, 100.0) / 3000.0);
+        let xy = wb_uv_to_xy(uv_c.x - perp.x * duv, uv_c.y - perp.y * duv);
+        sx = xy.x;
+        sy = max(xy.y, 1e-4);
+    }
     let dx = white_x(reference_k);
     let dy = white_y(reference_k, dx);
     let xyz = vec3(wb_dot(rgb,vec3(0.4124564,0.3575761,0.1804375)),
@@ -175,13 +203,130 @@ fn map_rgb(rgb: vec3<f32>, operation: u32, amount: f32) -> vec3<f32> {
     if operation == 1u { return preserve(c,blacks(lo,amount),blacks(hi,amount)); }
     return preserve(c,contrast(lo,amount),contrast(hi,amount));
 }
+fn keep_headroom() -> bool { return native_hdr() || p.source.x > 0.5 || p.endpoints.w > 0.5; }
+fn aldrt_soft_cap32(x: vec3<f32>, limit: f32) -> vec3<f32> {
+    let r = max(x, vec3<f32>(0.0)) / limit;
+    let s = min(r, 1.0 / max(r, vec3<f32>(1e-10)));
+    let s2 = s * s; let s4 = s2 * s2; let s8 = s4 * s4; let s16 = s8 * s8; let s32 = s16 * s16;
+    return limit * min(r, vec3<f32>(1.0)) / exp2(log2(vec3<f32>(1.0) + s32) * (1.0 / 32.0));
+}
+fn aldrt_soft_cap16(x: vec3<f32>) -> vec3<f32> {
+    let r = max(x, vec3<f32>(0.0));
+    let s = min(r, 1.0 / max(r, vec3<f32>(1e-10)));
+    let s2 = s * s; let s4 = s2 * s2; let s8 = s4 * s4; let s16 = s8 * s8;
+    return min(r, vec3<f32>(1.0)) / exp2(log2(vec3<f32>(1.0) + s16) * (1.0 / 16.0));
+}
+fn aldrt_soft_cap4(x: f32) -> f32 {
+    let r = max(x, 0.0);
+    let s = min(r, 1.0 / max(r, 1e-10));
+    let s2 = s * s;
+    return min(r, 1.0) / sqrt(sqrt(1.0 + s2 * s2));
+}
+fn aldrt_brilliance(render: vec3<f32>) -> f32 {
+    // kRenderToBt2020
+    let b = vec3<f32>(
+        dot(render, vec3<f32>(1.2433575, -0.2273127, -0.0160447)),
+        dot(render, vec3<f32>(-0.0606734, 1.3261724, -0.2654991)),
+        dot(render, vec3<f32>(-0.0779225, -0.1805095, 1.2584320)),
+    );
+    let m = max(max(b.x, max(b.y, b.z)), 1e-10);
+    let v = max(b, vec3<f32>(0.0)) / m;
+    let v2 = v * v; let v4 = v2 * v2; let v8 = v4 * v4; let v16 = v8 * v8;
+    return m * exp2(log2((v16.x + v16.y + v16.z) * (1.0 / 3.0)) * (1.0 / 16.0));
+}
+fn aldrt_smooth_min(v: vec3<f32>) -> f32 {
+    let m = max(min(v.x, min(v.y, v.z)), 1e-10);
+    let q = m / max(v, vec3<f32>(1e-10));
+    let q2 = q * q; let q4 = q2 * q2; let q8 = q4 * q4;
+    return m * exp2(log2((q8.x + q8.y + q8.z) * (1.0 / 3.0)) * (-1.0 / 8.0));
+}
+fn aldrt_norm64(v: vec3<f32>) -> f32 {
+    let m = max(max(v.x, max(v.y, v.z)), 1e-10);
+    let q = v / m;
+    let q2 = q * q; let q4 = q2 * q2; let q8 = q4 * q4; let q16 = q8 * q8; let q32 = q16 * q16; let q64 = q32 * q32;
+    return m * exp2(log2(q64.x + q64.y + q64.z) * (1.0 / 64.0));
+}
+fn aldrt_render_to_rec709(r: vec3<f32>) -> vec3<f32> {
+    return vec3<f32>(
+        dot(r, vec3<f32>(2.1059147, -1.1436142, 0.0376995)),
+        dot(r, vec3<f32>(-0.2229470, 1.5322397, -0.3092927)),
+        dot(r, vec3<f32>(-0.1036396, -0.3312004, 1.4348400)),
+    );
+}
+fn aldrt_display_rec709(rgb_lin: vec3<f32>) -> vec3<f32> {
+    // Inverse of kRenderToRec709 maps linear sRGB (D65) directly to ALDRT rendering basis.
+    let input = vec3<f32>(
+        dot(rgb_lin, vec3<f32>(0.5213554, 0.4050341, 0.0736105)),
+        dot(rgb_lin, vec3<f32>(0.0875396, 0.7525430, 0.1599174)),
+        dot(rgb_lin, vec3<f32>(0.0578645, 0.2029635, 0.7391721)),
+    );
+    let top_raw = max(input.x, max(input.y, input.z));
+    let top = max(top_raw, 1e-10);
+    let r_reach = top * (vec3<f32>(1.0) - aldrt_soft_cap32((vec3<f32>(top) - input) / top, 0.995));
+    let n_brill = aldrt_brilliance(r_reach);
+    if top_raw <= 0.0 || n_brill <= 1e-10 { return vec3<f32>(0.0); }
+    let g_contrast = 1.16;
+    let tone_a = 1.0;
+    let tone_b = 1.0 / 0.18 - 1.0; // mid_grey_out = 0.18, headroom = 1.0
+    let tone_off = -g_contrast * log2(0.18);
+    let l_u = g_contrast * log2(max(n_brill, 1e-10)) + tone_off;
+    let u = exp2(l_u);
+    let ub = u + tone_b;
+    let n_out = tone_a * u / ub;
+    let t = u / ub;
+    let one_minus_t2 = (tone_b / ub) * (1.0 + t);
+    let l_r = log2(max(r_reach, vec3<f32>(1e-10)));
+    let low = aldrt_smooth_min(r_reach);
+    let depth = max(log2(max(n_brill, 1e-10)) - log2(max(low, 1e-10)), 1.442695e-4);
+    let g_depth = g_contrast * depth;
+    let u_low = exp2(l_u - g_depth);
+    let secant = 1.0 - (log2(ub) - log2(u_low + tone_b)) / g_depth;
+    let coupled = 1.0 - 0.65 * (1.0 - secant);
+    let k = exp2(1.25 * log2(max(coupled, 1e-20)));
+    let yellow = vec3<f32>(0.5652485, 0.2276410, -0.7928895);
+    let green = vec3<f32>(-0.5892036, 0.7841213, -0.1949177);
+    let cp = l_r - (l_r.x + l_r.y + l_r.z) * (1.0 / 3.0);
+    let pa = dot(cp, yellow);
+    let pb = dot(cp, green);
+    let radius2 = pa * pa + pb * pb;
+    let radius = sqrt(radius2);
+    let half_v = select(vec2<f32>(pb, radius - pa), vec2<f32>(radius + pa, pb), pa >= 0.0);
+    let half_u = half_v / max(length(half_v), 1e-20);
+    // Half-angles of kHueFlowZerosDegrees = {0, 70, 138, 222}
+    let hz_cos = array<f32, 4>(1.0, 0.8191520, 0.3583679, -0.3583679);
+    let hz_sin = array<f32, 4>(0.0, 0.5735764, 0.9335804, 0.9335804);
+    var field = 3.14159265;
+    for (var i = 0u; i < 4u; i++) {
+        field *= half_u.y * hz_cos[i] - half_u.x * hz_sin[i];
+    }
+    let c0 = k * cp;
+    let r0 = exp2(c0 - vec3<f32>(max(c0.x, max(c0.y, c0.z))));
+    let d0 = aldrt_render_to_rec709(r0 * (n_out / max(aldrt_brilliance(r0), 1e-10)));
+    let g0 = max(n_out, 1e-10);
+    let cap_d0 = aldrt_norm64(max((vec3<f32>(g0) - d0) / g0, vec3<f32>(0.0)));
+    let q = aldrt_soft_cap16(vec3<f32>(cap_d0)).x / max(cap_d0, 1e-10);
+    let keep = exp2(1.0 * log2(max(one_minus_t2, 1e-20)) + 0.5 * log2(max(q, 1e-20)));
+    let shift = (1.0 - keep) * field * radius2 / (radius2 + 0.0468308);
+    let cs = cos(shift);
+    let sn = sin(shift);
+    let c2 = k * ((pa * cs - pb * sn) * yellow + (pa * sn + pb * cs) * green);
+    let rho2 = exp2(c2 - vec3<f32>(max(c2.x, max(c2.y, c2.z))));
+    let r2 = rho2 * (n_out / max(aldrt_brilliance(rho2), 1e-10));
+    let d_in = aldrt_render_to_rec709(r2);
+    let grey = max(n_out, 1e-10);
+    let d = grey * (vec3<f32>(1.0) - aldrt_soft_cap16(max((vec3<f32>(grey) - d_in) / grey, vec3<f32>(0.0)))) + max(d_in - vec3<f32>(grey), vec3<f32>(0.0));
+    let e_norm = aldrt_norm64(max((d - vec3<f32>(grey)) / grey, vec3<f32>(0.0)));
+    let room = max(1.0 / grey - 1.0, 0.0);
+    let phi = aldrt_soft_cap4(room / max(e_norm, 1e-10));
+    return clamp(d * ((1.0 + e_norm * phi) / (1.0 + e_norm)), vec3<f32>(0.0), vec3<f32>(1.0));
+}
 fn local_exposure(rgb_in: vec3<f32>, ev_in: f32) -> vec3<f32> {
     let rgb = clean3(rgb_in);
     let ev = clamp(ev_in, -5.0, 5.0);
     if abs(ev) <= 1e-5 { return rgb; }
     // Preserve scene-linear RAW (>1.0) and native HDR headroom so locally darkening bright
     // overexposed sky recovers true highlight detail instead of pre-clamping to flat gray.
-    if ev < 0.0 && (native_hdr() || p.source.x > 0.5) {
+    if ev < 0.0 && keep_headroom() {
         return clean3(rgb * pow(2.0, ev));
     }
     let sdr_ev = map_rgb(rgb, 0u, ev);
@@ -194,7 +339,7 @@ fn local_exposure(rgb_in: vec3<f32>, ev_in: f32) -> vec3<f32> {
             return select(sdr_ev, hi_cont, rgb > vec3(1.0));
         }
         let linear_ev = clean3(rgb * scale);
-        return select(sdr_ev, linear_ev, vec3(native_hdr() || p.source.x > 0.5) && rgb > vec3(1.0));
+        return select(sdr_ev, linear_ev, vec3(keep_headroom()) && rgb > vec3(1.0));
     }
     return sdr_ev;
 }
@@ -220,7 +365,7 @@ fn brightness(rgb: vec3<f32>, amount: f32) -> vec3<f32> {
     let saturation = 0.75*(1.0-mn1/(mx1+1e-6))+0.25*(1.0-mn0/(mx0+1e-6));
     let os = clamp(select(vec3(mx1),mx1*(vec3(1.0)-saturation*(vec3(mx0)-s)/max(mx0-mn0,1e-6)),vec3(mx0-mn0>1e-6)),vec3(0.0),vec3(1.0));
     let out = clean3(vec3(linear(os.x),linear(os.y),linear(os.z)));
-    return select(out,rgb,vec3(native_hdr() || p.source.x > 0.5) && rgb>vec3(1.0));
+    return select(out,rgb,vec3(keep_headroom()) && rgb>vec3(1.0));
 }
 fn tone(rgb_in: vec3<f32>, guide: f32, c: f32, h: f32, s: f32, w: f32, b: f32, bright: f32) -> vec3<f32> {
     let rgb = clean3(rgb_in); let luma = rgb.x*0.30+rgb.y*0.59+rgb.z*0.11; let mapped = hl_sh(luma,guide,h,s);
@@ -230,7 +375,7 @@ fn tone(rgb_in: vec3<f32>, guide: f32, c: f32, h: f32, s: f32, w: f32, b: f32, b
         var pp = lut_rgb(prophoto(out),true); let wl = pp.x*0.25+pp.y*0.50+pp.z*0.25;
         if abs(w)>1e-4 { pp = clamp(clean3(pp*select(1.0,whites(wl,w)/max(wl,1e-6),wl>1e-6)),vec3(0.0),vec3(1.0)); }
         pp = map_rgb(pp,1u,b); pp = map_rgb(pp,2u,c);
-        out = select(from_prophoto(lut_rgb(pp,false)),out,vec3(native_hdr() || p.source.x > 0.5) && out>vec3(1.0));
+        out = select(from_prophoto(lut_rgb(pp,false)),out,vec3(keep_headroom()) && out>vec3(1.0));
     }
     return brightness(out,bright);
 }
@@ -289,7 +434,7 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
             if abs(ev)>1e-5 { pp = map_rgb(pp,0u,ev); }
             if p.white_balance.w>0.5 { pp = clamp(matrix(pp,p.wb_matrix),vec3(0.0),vec3(1.0)); }
             let sdr_ev = from_prophoto(lut_rgb(pp,false));
-            rgb = select(sdr_ev, linear_ev, vec3(native_hdr() || ev < -1e-5 || p.source.x > 0.5) && rgb > vec3(1.0));
+            rgb = select(sdr_ev, linear_ev, vec3(keep_headroom() || ev < -1e-5) && rgb > vec3(1.0));
         } else {
             var pp = lut_rgb(prophoto(rgb),true); if abs(ev)>1e-5 { pp = map_rgb(pp,0u,ev); }
             if p.white_balance.w>0.5 { pp = clamp(matrix(pp,p.wb_matrix),vec3(0.0),vec3(1.0)); }
@@ -316,7 +461,9 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
     }
     let detailed_luma = lum(rgb); let display_luma = clamp(max(detailed_luma,0.0),0.0,1.0);
     var display = select(vec3(display_luma),rgb*(display_luma/max(detailed_luma,1.0/65536.0)),vec3(detailed_luma>1.0/65536.0));
-    if p.source.x>0.5 {
+    if p.endpoints.w > 0.5 {
+        display = aldrt_display_rec709(rgb);
+    } else if p.source.x>0.5 {
         let film_in = max(clean(detailed_luma),0.0);
         let scene = (film_in+0.000244140625)/max(p.source.y+0.000244140625,1.0/65536.0);
         let film = pow(0.0014263709+scene,1.5); let mapped = clamp(film/(0.35435542+film),0.0,1.0);

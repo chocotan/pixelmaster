@@ -699,4 +699,105 @@ pub struct AdjustParams {
     pub creative_look_strength: f32,
     /// Illuminant chroma mode: 0 = Auto, 1 = Daylight, 2 = Warm, 3 = Fluorescent.
     pub creative_look_illuminant: f32,
+    // ---- Wave 2 Color Science, Optics Defringe & Depth Lens Blur (serde-default compatible) ----
+    /// 0 = Legacy Film tone curve, 1 = ALDRT display rendering transform (wide-gamut shoulder).
+    #[serde(default)]
+    pub tone_mapping_mode: u8,
+    /// 0 = Legacy spline White Balance, 1 = 1nm CIE 018:2019 Ohno orthogonal CCT/Duv White Balance.
+    #[serde(default)]
+    pub wb_model_version: u8,
+    /// 0 = Legacy S7 HSV calibration, 1 = S5 linear primaries calibration matrix v2.
+    #[serde(default)]
+    pub calibration_version: u8,
+    /// 0 = Legacy noise grain, 1 = pcg3d + rational Gaussian resolution-invariant grain v2.
+    #[serde(default)]
+    pub grain_version: u8,
+    /// 0..100 Longitudinal axial purple/green defringe with `-105°..15°` skin-hue protection.
+    #[serde(default)]
+    pub defringe_amount: f32,
+    /// 0..100 2.5D Depth-Aware Lens Blur strength.
+    #[serde(default)]
+    pub lens_blur_amount: f32,
+    /// 0..1 Focal proximity target (1.0 = closest foreground, 0.0 = far background).
+    #[serde(default = "default_half")]
+    pub lens_blur_focus: f32,
+    /// 0.05..0.5 Depth-of-field sharp focal band half-width.
+    #[serde(default = "default_blur_range")]
+    pub lens_blur_range: f32,
+    /// 0..100 Optical cat's-eye corner bokeh vignetting.
+    #[serde(default)]
+    pub lens_blur_catseye: f32,
+    // ---- Stage 0 3D Portrait Relighting (Scene-Linear S4.5) ----
+    #[serde(default)]
+    pub relight_enabled: bool,
+    #[serde(default)]
+    pub relight_preset: u8,
+    #[serde(default)]
+    pub relight_amount: f32,
+    #[serde(default = "default_relight_ambient")]
+    pub relight_ambient: f32,
+    #[serde(default)]
+    pub relight_bg_dim: f32,
+    #[serde(default = "default_relight_delight")]
+    pub relight_delight: f32,
+    #[serde(default = "default_relight_sss")]
+    pub relight_sss: f32,
+    #[serde(default = "default_relight_normal_strength")]
+    pub relight_normal_strength: f32,
+    #[serde(default = "default_relight_ao")]
+    pub relight_ao: f32,
+    #[serde(default)]
+    pub relight_active_slot: u8,
+    #[serde(default = "default_relight_lights_field")]
+    pub relight_lights: [RelightSlot; 4],
+    /// `[face_cx_norm, face_cy_norm, face_h_norm, yaw_deg]`
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub relight_anchor: Option<[f32; 4]>,
+}
+
+fn default_half() -> f32 {
+    0.5
+}
+fn default_blur_range() -> f32 {
+    0.2
+}
+fn default_relight_ambient() -> f32 {
+    85.0
+}
+fn default_relight_delight() -> f32 {
+    25.0
+}
+fn default_relight_sss() -> f32 {
+    65.0
+}
+fn default_relight_normal_strength() -> f32 {
+    100.0
+}
+fn default_relight_ao() -> f32 {
+    35.0
+}
+fn default_relight_lights_field() -> [RelightSlot; 4] {
+    super::relight::default_relight_lights()
+}
+
+impl AdjustParams {
+    #[inline]
+    pub fn is_relight_active(&self) -> bool {
+        self.relight_enabled && self.relight_amount > 1e-3
+    }
+
+    pub fn reset_relight(&mut self) {
+        self.relight_enabled = false;
+        self.relight_preset = 0;
+        self.relight_amount = 0.0;
+        self.relight_ambient = 85.0;
+        self.relight_bg_dim = 0.0;
+        self.relight_delight = 25.0;
+        self.relight_sss = 65.0;
+        self.relight_normal_strength = 100.0;
+        self.relight_ao = 35.0;
+        self.relight_active_slot = 0;
+        self.relight_lights = super::relight::default_relight_lights();
+        self.relight_anchor = None;
+    }
 }

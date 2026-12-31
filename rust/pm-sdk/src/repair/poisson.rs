@@ -111,9 +111,10 @@ pub(super) fn solve_harmonic_correction_with(
         return Ok((ds, gw, gh, c_field));
     }
 
-    // Coarse-to-fine warm start when grid is larger than 28px so SOR converges in far fewer steps.
-    if gw >= 28 && gh >= 28 {
-        warm_start_coarse(&mut c_field, &is_interior, gw, gh);
+    // Multi-level V-cycle coarse-to-fine warm start when grid is large (>= 16px) so
+    // >=128px brushes propagate low-frequency illumination cleanly without SOR stall.
+    if gw >= 16 && gh >= 16 {
+        warm_start_coarse(&mut c_field, &is_interior, gw, gh, 0);
     }
 
     // Red-Black SOR relaxation on Laplace's equation Delta(C) = 0.
@@ -152,7 +153,13 @@ pub(super) fn solve_harmonic_correction_with(
     Ok((ds, gw, gh, c_field))
 }
 
-fn warm_start_coarse(c_field: &mut [[f32; 3]], is_interior: &[bool], gw: usize, gh: usize) {
+fn warm_start_coarse(
+    c_field: &mut [[f32; 3]],
+    is_interior: &[bool],
+    gw: usize,
+    gh: usize,
+    depth: u8,
+) {
     let cw = gw.div_ceil(2).max(2);
     let ch = gh.div_ceil(2).max(2);
     let mut c_coarse = vec![[0.0f32; 3]; cw * ch];
@@ -188,6 +195,10 @@ fn warm_start_coarse(c_field: &mut [[f32; 3]], is_interior: &[bool], gw: usize, 
                 int_coarse[ci] = any_int && cx > 0 && cy > 0 && cx + 1 < cw && cy + 1 < ch;
             }
         }
+    }
+
+    if depth < 3 && cw >= 16 && ch >= 16 {
+        warm_start_coarse(&mut c_coarse, &int_coarse, cw, ch, depth + 1);
     }
 
     let omega = 1.72f32;

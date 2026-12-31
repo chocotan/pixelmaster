@@ -35,7 +35,7 @@ struct ProGradingRecord {
     // x = sharpness (0..100), y = sharpness_radius (0.5..3.0),
     // z = sharpness_masking (0..100), w = denoise_luma (0..100)
     detail0: vec4f,
-    // x = denoise_chroma (0..100), y = moire (0..100), z = lut_strength (0..1), w = pad
+    // x = denoise_chroma (0..100), y = moire (0..100), z = lut_strength (0..1), w = blend_mode (0..5)
     detail1: vec4f,
     // x = lut_offset (vec4f index into lut_data), y = lut_size (edge N), z = pad, w = pad
     lut_meta: vec4u,
@@ -470,6 +470,35 @@ fn sample_lut3d_tetrahedral(rgb: vec3f, rec: ProGradingRecord) -> vec3f {
     return mix(rgb, mapped, strength);
 }
 
+fn apply_blend_mode(base_srgb: vec3f, graded_srgb: vec3f, mode: u32) -> vec3f {
+    if mode == 0u {
+        return graded_srgb;
+    }
+    if mode == 1u {
+        // Luminosity: graded lightness L with base chrominance (a, b) in Oklab.
+        let b_ok = linear_to_oklab(srgb_to_linear(base_srgb));
+        let g_ok = linear_to_oklab(srgb_to_linear(graded_srgb));
+        return clamp(linear_to_srgb(oklab_to_linear_gamut(vec3f(g_ok.x, b_ok.y, b_ok.z))), vec3f(0.0), vec3f(1.0));
+    }
+    if mode == 2u {
+        // Color: base lightness L with graded chrominance (a, b) in Oklab.
+        let b_ok = linear_to_oklab(srgb_to_linear(base_srgb));
+        let g_ok = linear_to_oklab(srgb_to_linear(graded_srgb));
+        return clamp(linear_to_srgb(oklab_to_linear_gamut(vec3f(b_ok.x, g_ok.y, g_ok.z))), vec3f(0.0), vec3f(1.0));
+    }
+    if mode == 3u {
+        // Pegtop Soft Light in display sRGB.
+        let a = base_srgb;
+        let b = graded_srgb;
+        return clamp((1.0 - 2.0 * b) * (a * a) + 2.0 * b * a, vec3f(0.0), vec3f(1.0));
+    }
+    if mode == 4u {
+        return clamp(base_srgb * graded_srgb, vec3f(0.0), vec3f(1.0));
+    }
+    // Screen
+    return clamp(1.0 - (1.0 - base_srgb) * (1.0 - graded_srgb), vec3f(0.0), vec3f(1.0));
+}
+
 @compute @workgroup_size(8, 8)
 fn main(@builtin(global_invocation_id) id: vec3u) {
     let dims_u = textureDimensions(output_tex);
@@ -528,6 +557,8 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
         if (flags & 2u) != 0u {
             graded = sample_lut3d_tetrahedral(graded, rec);
         }
+        let blend_mode = u32(round(clamp(rec.detail1.w, 0.0, 5.0)));
+        graded = apply_blend_mode(base_srgb, graded, blend_mode);
         weight += cov;
         delta += cov * (graded - base_srgb);
     }

@@ -410,3 +410,166 @@ fn every_wgsl_file_parses_and_validates() {
     validate("bounded original-density source mip (production)", &mip);
     assert!(count > 0);
 }
+
+#[test]
+fn wgsl_uniform_and_storage_structs_match_rust_abi() {
+    let inspect_struct = |wgsl_src: &str, struct_name: &str| -> (usize, Vec<(String, u32)>) {
+        let module = naga::front::wgsl::parse_str(wgsl_src).expect("parse WGSL");
+        let mut layouter = naga::proc::Layouter::default();
+        layouter.update(module.to_ctx()).expect("layout");
+        for (handle, ty) in module.types.iter() {
+            if ty.name.as_deref() == Some(struct_name) {
+                if let naga::TypeInner::Struct { members, span } = &ty.inner {
+                    let offsets = members
+                        .iter()
+                        .map(|m| (m.name.clone().unwrap_or_default(), m.offset))
+                        .collect();
+                    return (*span as usize, offsets);
+                }
+                let _ = handle;
+            }
+        }
+        panic!("missing WGSL struct {struct_name}");
+    };
+    let offset_of = |members: &[(String, u32)], field: &str| -> usize {
+        members
+            .iter()
+            .find(|(name, _)| name == field)
+            .unwrap_or_else(|| panic!("missing WGSL field {field}"))
+            .1 as usize
+    };
+
+    // 1. LocalProGradingPass storage & uniform ABI
+    let lpg = pm_gpu_engine::passes::local_pro_grading::SHADER_SOURCE;
+    let (u_span, u_off) = inspect_struct(lpg, "ProGradingUniform");
+    assert_eq!(
+        u_span,
+        std::mem::size_of::<pm_gpu_engine::passes::local_pro_grading::ProGradingUniform>()
+    );
+    assert_eq!(
+        offset_of(&u_off, "config"),
+        std::mem::offset_of!(
+            pm_gpu_engine::passes::local_pro_grading::ProGradingUniform,
+            config
+        )
+    );
+    let (r_span, r_off) = inspect_struct(lpg, "ProGradingRecord");
+    assert_eq!(
+        r_span,
+        std::mem::size_of::<pm_gpu_engine::passes::local_pro_grading::ProGradingRecordGpu>()
+    );
+    assert_eq!(
+        offset_of(&r_off, "detail1"),
+        std::mem::offset_of!(
+            pm_gpu_engine::passes::local_pro_grading::ProGradingRecordGpu,
+            detail1
+        )
+    );
+    assert_eq!(
+        offset_of(&r_off, "points"),
+        std::mem::offset_of!(
+            pm_gpu_engine::passes::local_pro_grading::ProGradingRecordGpu,
+            points
+        )
+    );
+
+    // 2. S5 ToneParams & S7 ColorParams ABI
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/shaders");
+    let tone_wgsl = fs::read_to_string(dir.join("s5_tone_local.wgsl")).unwrap();
+    let (t_span, t_off) = inspect_struct(&tone_wgsl, "ToneParams");
+    assert_eq!(t_span, std::mem::size_of::<pm_gpu_engine::uniforms::tone::ToneParams>());
+    assert_eq!(
+        offset_of(&t_off, "wb_matrix"),
+        std::mem::offset_of!(pm_gpu_engine::uniforms::tone::ToneParams, wb_matrix)
+    );
+    assert_eq!(
+        offset_of(&t_off, "resources"),
+        std::mem::offset_of!(pm_gpu_engine::uniforms::tone::ToneParams, resources)
+    );
+
+    let color_wgsl = fs::read_to_string(dir.join("s7_color_finish.wgsl")).unwrap();
+    let (c_span, c_off) = inspect_struct(&color_wgsl, "Params");
+    assert_eq!(
+        c_span,
+        std::mem::size_of::<pm_gpu_engine::uniforms::color::ColorParams>()
+    );
+    assert_eq!(
+        offset_of(&c_off, "hsl"),
+        std::mem::offset_of!(pm_gpu_engine::uniforms::color::ColorParams, hsl)
+    );
+    assert_eq!(
+        offset_of(&c_off, "guide_options"),
+        std::mem::offset_of!(pm_gpu_engine::uniforms::color::ColorParams, guide_options)
+    );
+
+    // 3. LensBlurPass uniform ABI
+    let lb = pm_gpu_engine::passes::lens_blur::SHADER_SOURCE;
+    let (lb_span, lb_off) = inspect_struct(lb, "LensBlurParams");
+    assert_eq!(
+        lb_span,
+        std::mem::size_of::<pm_gpu_engine::passes::lens_blur::LensBlurUniform>()
+    );
+    assert_eq!(
+        offset_of(&lb_off, "scale"),
+        std::mem::offset_of!(pm_gpu_engine::passes::lens_blur::LensBlurUniform, scale)
+    );
+
+    // 4. S0 RawDemosaicPass uniform ABI
+    let rd = pm_gpu_engine::passes::s0_raw_demosaic::SHADER_SOURCE;
+    let (rd_span, rd_off) = inspect_struct(rd, "DemosaicParams");
+    assert_eq!(
+        rd_span,
+        std::mem::size_of::<pm_gpu_engine::passes::s0_raw_demosaic::S0RawDemosaicUniform>()
+    );
+    assert_eq!(
+        offset_of(&rd_off, "dims"),
+        std::mem::offset_of!(pm_gpu_engine::passes::s0_raw_demosaic::S0RawDemosaicUniform, dims)
+    );
+    assert_eq!(
+        offset_of(&rd_off, "gain_grid"),
+        std::mem::offset_of!(
+            pm_gpu_engine::passes::s0_raw_demosaic::S0RawDemosaicUniform,
+            gain_grid
+        )
+    );
+
+    // 5. PortraitRelightPass uniform ABI
+    let pr = pm_gpu_engine::passes::portrait_relight::SHADER_SOURCE;
+    let (pr_span, pr_off) = inspect_struct(pr, "RelightUniforms");
+    assert_eq!(
+        pr_span,
+        std::mem::size_of::<pm_gpu_engine::uniforms::relight::RelightParams>()
+    );
+    assert_eq!(
+        offset_of(&pr_off, "global_ctrl"),
+        std::mem::offset_of!(pm_gpu_engine::uniforms::relight::RelightParams, global_ctrl)
+    );
+    assert_eq!(
+        offset_of(&pr_off, "surface_ctrl"),
+        std::mem::offset_of!(pm_gpu_engine::uniforms::relight::RelightParams, surface_ctrl)
+    );
+    assert_eq!(
+        offset_of(&pr_off, "region"),
+        std::mem::offset_of!(pm_gpu_engine::uniforms::relight::RelightParams, region)
+    );
+    assert_eq!(
+        offset_of(&pr_off, "camera"),
+        std::mem::offset_of!(pm_gpu_engine::uniforms::relight::RelightParams, camera)
+    );
+    assert_eq!(
+        offset_of(&pr_off, "lights"),
+        std::mem::offset_of!(pm_gpu_engine::uniforms::relight::RelightParams, lights)
+    );
+    let (ls_span, ls_off) = inspect_struct(pr, "LightSlot");
+    assert_eq!(
+        ls_span,
+        std::mem::size_of::<pm_gpu_engine::uniforms::relight::RelightLightGpu>()
+    );
+    assert_eq!(
+        offset_of(&ls_off, "cone_shadow"),
+        std::mem::offset_of!(
+            pm_gpu_engine::uniforms::relight::RelightLightGpu,
+            cone_shadow
+        )
+    );
+}

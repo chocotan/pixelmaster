@@ -18,7 +18,6 @@ pub use batch::{BatchScope, BatchView};
 use egui::{vec2, Key, ScrollArea, Ui, UiBuilder};
 pub use index::Flag;
 use index::{Filter, Sort, View};
-use pm_render_contract::RenderExtent;
 use std::{collections::HashSet, path::PathBuf};
 
 pub const THUMB_EDGE: u32 = 384;
@@ -65,9 +64,21 @@ pub struct Filmstrip {
 }
 
 impl Filmstrip {
-    #[allow(dead_code)]
     pub fn is_culling_running(&self) -> bool {
         self.culling.is_running()
+    }
+
+    pub(crate) fn culling_has_results(&self) -> bool {
+        self.culling.has_results()
+    }
+
+    pub(crate) fn visible_count(&self) -> usize {
+        self.view.visible.len()
+    }
+
+    pub(crate) fn culling_counts_summary(&self, doc: &Document) -> (usize, usize, usize, usize) {
+        let c = self.culling.counts(doc);
+        (c.analyzed, c.best_picks, c.closed_eyes, c.blurry)
     }
 
     pub fn start_ai_culling(&mut self, ctx: &egui::Context, doc: &Document) {
@@ -91,7 +102,7 @@ impl Filmstrip {
         ui: &mut Ui,
         doc: &mut Document,
         active: usize,
-        size: Option<RenderExtent>,
+        canvas: &mut crate::canvas::Canvas,
         exported: &HashSet<PathBuf>,
     ) -> Option<Action> {
         let (p, poll_action) = self.prepare(ui, doc, active);
@@ -107,7 +118,7 @@ impl Filmstrip {
         }
         let toolbar = at(area, 0., 0., w, TOOLBAR_HEIGHT.min(area.height()));
         let mut action = self
-            .toolbar(&mut bar, toolbar, p, doc, active, size)
+            .toolbar(&mut bar, toolbar, p, doc, active, canvas)
             .or(poll_action);
         if self.collapsed || area.height() <= TOOLBAR_HEIGHT {
             return self.batch_remove_modal(ui.ctx(), doc).or(action);

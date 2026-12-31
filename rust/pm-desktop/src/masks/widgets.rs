@@ -1,5 +1,5 @@
-use crate::{i18n::tr_str, icons};
-use egui::{self, vec2, Align2, Color32, FontId, Rect, Response, Sense, StrokeKind, Ui, Vec2};
+use crate::{i18n::tr_str, icons, style};
+use egui::{self, vec2, Align2, Color32, FontId, Rect, Response, Sense, Stroke, StrokeKind, Ui, Vec2};
 use std::sync::Arc;
 
 pub(super) use crate::library::widgets::Palette;
@@ -134,8 +134,6 @@ pub(super) enum Button {
     Selected,
     Solid,
     New,
-    Tab,
-    ActiveTab,
     Layer,
 }
 
@@ -161,7 +159,7 @@ pub(super) fn button_galley(
 ) -> Response {
     let palette = Palette::get(ui.ctx());
     let response = hit(ui, r);
-    let selected = matches!(style, Button::Selected | Button::ActiveTab);
+    let selected = matches!(style, Button::Selected);
     response.widget_info(|| {
         egui::WidgetInfo::selected(
             egui::WidgetType::Button,
@@ -177,12 +175,33 @@ pub(super) fn button_galley(
         palette.secondary
     };
     let (bg, border, fg) = match style {
-        Button::Plain | Button::Layer if palette.light && hover => {
-            (palette.raised, palette.strong, text)
-        }
-        Button::Plain => (palette.panel, palette.line, text),
-        Button::Layer => (palette.inset, palette.line, text),
-        Button::Selected => (palette.selected, palette.accent, palette.accent),
+        Button::Plain => (
+            if hover { palette.hover } else { palette.chip_bg },
+            if palette.light {
+                if hover { palette.strong } else { palette.line_subtle }
+            } else {
+                Color32::TRANSPARENT
+            },
+            text,
+        ),
+        Button::Layer => (
+            if hover { palette.hover } else { palette.raised },
+            if palette.light {
+                if hover { palette.strong } else { palette.line_subtle }
+            } else {
+                Color32::TRANSPARENT
+            },
+            text,
+        ),
+        Button::Selected => (
+            palette.chip_selected_bg,
+            palette.chip_selected_border,
+            if palette.light {
+                palette.accent_hover
+            } else {
+                palette.text
+            },
+        ),
         Button::Solid => {
             let fill = if hover {
                 palette.accent_hover
@@ -193,25 +212,26 @@ pub(super) fn button_galley(
         }
         Button::New => (
             if hover { palette.hover } else { palette.raised },
-            palette.strong,
+            if palette.light {
+                if hover { palette.strong } else { palette.line_subtle }
+            } else {
+                Color32::TRANSPARENT
+            },
             palette.text,
         ),
-        Button::Tab => (
-            palette.raised,
-            palette.raised,
-            if hover { palette.text } else { palette.subtle },
-        ),
-        Button::ActiveTab if palette.light => (palette.panel, palette.panel, palette.accent),
-        Button::ActiveTab => (palette.hover, palette.hover, palette.accent),
     };
     let p = ui.painter_at(r);
-    p.rect(
-        r,
-        if glyph == "eye" { 6 } else { 4 },
-        bg,
-        (1., border),
-        StrokeKind::Inside,
-    );
+    let radius = if r.height() <= 24. {
+        style::R_XS
+    } else {
+        style::R_SM
+    };
+    let stroke = if border == Color32::TRANSPARENT {
+        Stroke::NONE
+    } else {
+        Stroke::new(1_f32, border)
+    };
+    p.rect(r, radius, bg, stroke, StrokeKind::Inside);
     let offset = match glyph {
         "" => 0.,
         "eye" => 20.,
@@ -242,20 +262,9 @@ pub(super) fn button_galley(
 pub(super) fn tabs(ui: &mut Ui, labels: [&str; 3], selected: usize) -> usize {
     let palette = Palette::get(ui.ctx());
     let r = row(ui, 30.);
-    ui.painter()
-        .rect(r, 4, palette.raised, (1., palette.line), StrokeKind::Inside);
-    let mut next = selected;
-    for (i, text) in labels.into_iter().enumerate() {
-        let style = if i == selected {
-            Button::ActiveTab
-        } else {
-            Button::Tab
-        };
-        if button(ui, cell(r.shrink(3.), i, 3), "", text, style).clicked() {
-            next = i;
-        }
-    }
-    next
+    let mut active = selected;
+    palette.segmented(ui, r, ui.id().with("masks-scope-tabs"), &labels, &mut active);
+    active
 }
 
 pub(super) fn percent(ui: &mut Ui, title: &str, v: &mut f32, min: f32, default: f32) -> bool {

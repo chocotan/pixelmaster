@@ -5,9 +5,10 @@ use crate::{
     layout::{INSET, INSPECTOR, INSPECTOR_CONTENT, PANEL_FOOTER},
     library::widgets::Palette,
     masks::PanelAction,
+    style,
     widgets::{at, button, line, Look},
 };
-use egui::{vec2, Align2, FontId, Rect, StrokeKind, Ui};
+use egui::{vec2, Align2, FontId, Rect, Ui};
 
 impl Desktop {
     pub(super) fn inspector(&mut self, ctx: &egui::Context) {
@@ -42,6 +43,17 @@ impl Desktop {
                     return;
                 }
                 let tab = self.workspace.inspector;
+                let force_flush = self.dialog_open()
+                    || !self.editor.activity.is_adjust()
+                    || matches!(tab, InspectorTab::History | InspectorTab::Presets);
+                let active_path = self.photo().map(|p| p.path.clone());
+                adjust::flush_orphaned_bypass(
+                    ctx,
+                    self.doc.as_mut().map(|d| d.project.photos.as_mut_slice()),
+                    active_path.as_deref(),
+                    force_flush,
+                    &mut self.editor.edit,
+                );
                 if matches!(tab, InspectorTab::History | InspectorTab::Presets) {
                     self.editor.select_adjustment(Adjustment::Global, ctx);
                 }
@@ -58,32 +70,92 @@ impl Desktop {
                     r.min + vec2(INSET, 24.),
                     Align2::LEFT_CENTER,
                     tr(head),
-                    FontId::proportional(15.),
+                    style::medium_font(ui.ctx(), 14.5),
                     p.text,
                 );
                 let photo_count = self
                     .doc
                     .as_ref()
                     .map_or(0, |doc| doc.project.photos.len());
+                if tab != InspectorTab::History && self.editor.history_hover.take().is_some() {
+                    self.editor.edit += 1;
+                    self.editor.changed_at = Some(Instant::now());
+                    self.workspace.hover_preview_active = false;
+                }
                 if tab == InspectorTab::History {
-                    if let Some(action) = history(ui, r, self.photo().unwrap(), p) {
+                    let prev_hover_key = self.editor.history_hover.as_ref().map(|(id, _)| *id);
+                    let mut snap_name = std::mem::take(&mut self.editor.history_snapshot_name);
+                    let ui_res = history(ui, r, self.photo().unwrap(), p, &mut snap_name);
+                    self.editor.history_snapshot_name = snap_name;
+                    let next_hover_key = ui_res.hover.as_ref().map(|(id, _)| *id);
+                    if next_hover_key != prev_hover_key {
+                        self.editor.history_hover = ui_res.hover;
+                        self.workspace.hover_preview_active = self.editor.history_hover.is_some();
+                        self.editor.edit += 1;
+                        self.editor.changed_at = Some(Instant::now());
+                        ctx.request_repaint();
+                    }
+                    if let Some(name) = ui_res.save_snapshot {
+                        self.commit(None);
+                        if let Some(photo) = self
+                            .doc
+                            .as_mut()
+                            .and_then(|d| d.project.photos.get_mut(self.editor.index))
+                        {
+                            let snap = photo.editor_snapshot();
+                            photo.history.save_named_snapshot(name, snap);
+                            self.modified += 1;
+                            self.notify(tr("已保存命名快照"));
+                        }
+                    } else if let Some(id) = ui_res.delete_snapshot {
+                        if let Some(photo) = self
+                            .doc
+                            .as_mut()
+                            .and_then(|d| d.project.photos.get_mut(self.editor.index))
+                        {
+                            if photo.history.delete_named_snapshot(id) {
+                                self.modified += 1;
+                            }
+                        }
+                    } else if let Some(id) = ui_res.apply_snapshot {
+                        self.commit(None);
+                        self.editor.history_hover = None;
+                        self.workspace.hover_preview_active = false;
+                        if let Some(photo) = self
+                            .doc
+                            .as_mut()
+                            .and_then(|d| d.project.photos.get_mut(self.editor.index))
+                        {
+                            let before = photo.editor_snapshot();
+                            if let Some(after) = photo.history.apply_named_snapshot(id) {
+                                let label = photo
+                                    .history
+                                    .named_snapshots()
+                                    .iter()
+                                    .find(|s| s.id == id)
+                                    .map(|s| format!("应用快照：{}", s.name));
+                                photo.restore_snapshot(&after);
+                                let _ = photo.history.record(before, after.clone(), label.as_deref());
+                                self.editor.committed = Some(after);
+                                self.editor.edit += 1;
+                                self.editor.restore_tools = true;
+                                self.editor.sync_tools = true;
+                                self.modified += 1;
+                                self.notify(tr("已应用命名快照"));
+                            }
+                        }
+                    } else if let Some(action) = ui_res.action {
+                        self.workspace.hover_preview_active = false;
                         self.history(action);
                     }
                     return;
                 }
                 if tab == InspectorTab::Presets {
                     self.preset_panel(ui, p);
-                    footer(
-                        ui,
-                        r,
-                        &mut self.workspace,
-                        self.editor.info.is_some(),
-                        self.editor.tool_pending,
-                        photo_count > 1,
-                    );
                     return;
                 }
                 let reset_rect = at(r, r.width() - INSET - 28., 10., 28., 28.);
+                let is_local = tab == InspectorTab::Adjust && self.editor.adjustment == Adjustment::Local;
                 if tab == InspectorTab::Adjust && self.editor.adjustment == Adjustment::Global {
                     let modified = self
                         .photo()
@@ -105,10 +177,41 @@ impl Desktop {
                     {
                         self.reset_global();
                     }
-                } else if tab == InspectorTab::Adjust && self.editor.adjustment == Adjustment::Local {
-                    let modified = self
-                        .photo()
-                        .is_some_and(|photo| Masks::layer_count(photo) > 0);
+                } else if is_local {
+                    let count = self.photo().map_or(0, Masks::layer_count);
+                    let layers_rect = at(r, reset_rect.left() - r.left() - 34., 10., 28., 28.);
+                    let layers_open = self.editor.masks.layers_open();
+                    let layers_tip = if is_en() { "Mask Layers" } else { "图层列表" };
+                    let layers_clicked = button(
+                        ui,
+                        layers_rect,
+                        "layers",
+                        "",
+                        layers_tip,
+                        if layers_open { Look::Active } else { Look::Flat },
+                    )
+                    .clicked();
+                    if count > 0 {
+                        let text = ui.painter().layout_no_wrap(
+                            count.to_string(),
+                            FontId::proportional(9.),
+                            p.on_accent,
+                        );
+                        let center = layers_rect.right_top() + vec2(-2., 2.);
+                        let badge = Rect::from_center_size(
+                            center,
+                            vec2((text.size().x + 4.).max(14.), 14.),
+                        );
+                        ui.painter().rect_filled(badge, 7, p.accent);
+                        ui.painter()
+                            .galley(center - text.size() * 0.5, text, p.on_accent);
+                    }
+                    if layers_clicked && !self.editor.tool_pending {
+                        let photo = &mut self.doc.as_mut().unwrap().project.photos[self.editor.index];
+                        self.editor.masks.toggle_layers(photo);
+                    }
+
+                    let modified = count > 0;
                     let enabled = self.editor.info.is_some() && modified && !self.editor.tool_pending;
                     if button(
                         ui,
@@ -159,6 +262,7 @@ impl Desktop {
                     e,
                     p,
                     show_beauty || tab == InspectorTab::Adjust,
+                    is_local,
                     !show_beauty,
                 );
                 // Clean bottom hairline below the 44 px inspector header.
@@ -208,18 +312,14 @@ impl Desktop {
                     );
                     bottom
                 } else {
-                    tabs(ui, r, e, photo, p);
-                    188.
+                    138.
                 };
                 let (changed, mask_label) =
                     adjustments(ui, r, e, photo, show_beauty, content_top, &self.worker);
                 let changed = changed || beauty_toolbar_changed;
-                let photo_count = self
-                    .doc
-                    .as_ref()
-                    .map_or(0, |doc| doc.project.photos.len());
                 let tool_pending = self.editor.tool_pending;
                 let has_info = self.editor.info.is_some();
+                let has_copied = self.workspace.copied.is_some();
                 if changed {
                     self.error = None;
                     if let Some(label) = mask_label.filter(|_| !ctx.input(|i| i.pointer.any_down()))
@@ -228,14 +328,12 @@ impl Desktop {
                         self.commit(Some(label));
                     }
                 }
-                footer(
-                    ui,
-                    r,
-                    &mut self.workspace,
-                    has_info,
-                    tool_pending,
-                    photo_count > 1,
-                );
+                match footer(ui, r, has_info, tool_pending, has_copied, photo_count > 1) {
+                    Some(FooterAction::Copy) => self.copy_settings(),
+                    Some(FooterAction::Paste) => self.paste_settings(),
+                    Some(FooterAction::Sync) => self.workspace.open_sync(),
+                    None => {}
+                }
             });
     }
 
@@ -322,8 +420,23 @@ impl PhotoSession {
     }
 }
 
-fn history(ui: &mut Ui, r: Rect, photo: &PhotoEntry, p: Palette) -> Option<HistoryAction> {
-    let mut jump = None;
+#[derive(Default)]
+struct HistoryUiResult {
+    action: Option<HistoryAction>,
+    hover: Option<(u64, std::sync::Arc<pm_engine::project::history::EditorSnapshot>)>,
+    save_snapshot: Option<String>,
+    apply_snapshot: Option<u64>,
+    delete_snapshot: Option<u64>,
+}
+
+fn history(
+    ui: &mut Ui,
+    r: Rect,
+    photo: &PhotoEntry,
+    p: Palette,
+    snapshot_name: &mut String,
+) -> HistoryUiResult {
+    let mut out = HistoryUiResult::default();
     let steps = photo.history.steps();
     let cursor = photo.history.cursor();
     let total = steps.len();
@@ -348,16 +461,90 @@ fn history(ui: &mut Ui, r: Rect, photo: &PhotoEntry, p: Palette) -> Option<Histo
         )
         .clicked()
     {
-        return Some(HistoryAction::Clear);
+        out.action = Some(HistoryAction::Clear);
+        return out;
     }
+
+    // Named Snapshots save bar (#26)
+    let snap_bar = at(r, INSET, 50., INSPECTOR_CONTENT, 28.);
+    let mut bar_ui = ui.new_child(egui::UiBuilder::new().max_rect(snap_bar));
+    bar_ui.horizontal(|ui| {
+        let btn_w = if is_en() { 82. } else { 72. };
+        let edit_w = (snap_bar.width() - btn_w - 8.).max(80.);
+        let edit_resp = ui.add_sized(
+            [edit_w, 24.],
+            egui::TextEdit::singleline(snapshot_name).hint_text(tr("快照名称…")),
+        );
+        let save_clicked = ui
+            .add_sized([btn_w, 24.], egui::Button::new(tr("保存快照")))
+            .clicked()
+            || (edit_resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)));
+        if save_clicked {
+            out.save_snapshot = Some(std::mem::take(snapshot_name));
+        }
+    });
+
     let mut history = ui.new_child(egui::UiBuilder::new().max_rect(at(
         r,
         INSET,
-        54.,
+        84.,
         INSPECTOR_CONTENT,
-        r.height() - 62.,
+        (r.height() - 92.).max(80.),
     )));
     egui::ScrollArea::vertical().show(&mut history, |ui| {
+        let named = photo.history.named_snapshots();
+        if !named.is_empty() {
+            ui.label(egui::RichText::new(tr("命名快照")).size(11.5).color(p.subtle));
+            ui.spacing_mut().item_spacing.y = 2.;
+            for snap in named.iter().rev() {
+                let row_w = ui.available_width();
+                let (row_rect, row_resp) =
+                    ui.allocate_exact_size(vec2(row_w, 26.), egui::Sense::click());
+                let del_r = Rect::from_min_size(
+                    egui::pos2(row_rect.right() - 24., row_rect.top() + 3.),
+                    vec2(20., 20.),
+                );
+                let del_resp = ui.interact(
+                    del_r,
+                    ui.id().with(("del-snap", snap.id)),
+                    egui::Sense::click(),
+                );
+                if row_resp.hovered() || del_resp.hovered() {
+                    ui.painter().rect_filled(row_rect, 5, p.hover);
+                }
+                if row_resp.hovered() {
+                    out.hover = Some((u64::MAX - snap.id, snap.snapshot.clone()));
+                }
+                crate::icons::paint(
+                    ui.painter(),
+                    at(row_rect, 8., 6., 13., 13.),
+                    "star",
+                    p.gold,
+                );
+                crate::library::widgets::truncate(
+                    ui,
+                    row_rect.with_min_x(row_rect.left() + 26.).with_max_x(del_r.left() - 4.),
+                    &snap.name,
+                    FontId::proportional(12.5),
+                    p.text,
+                );
+                crate::icons::paint(
+                    ui.painter(),
+                    del_r.shrink(4.),
+                    "x",
+                    if del_resp.hovered() { p.danger } else { p.subtle },
+                );
+                if del_resp.clicked() {
+                    out.delete_snapshot = Some(snap.id);
+                } else if row_resp.clicked() {
+                    out.apply_snapshot = Some(snap.id);
+                }
+            }
+            ui.add_space(6.);
+            ui.separator();
+            ui.add_space(4.);
+        }
+
         if steps.is_empty() {
             ui.weak(tr("暂无编辑记录"));
             return;
@@ -370,6 +557,14 @@ fn history(ui: &mut Ui, r: Rect, photo: &PhotoEntry, p: Palette) -> Option<Histo
                 vec2(ui.available_width(), 28.),
                 egui::Sense::click(),
             );
+            resp.widget_info(|| {
+                egui::WidgetInfo::selected(
+                    egui::WidgetType::Button,
+                    true,
+                    current,
+                    format!("{i:02} {}", tr_str(&step.label)),
+                )
+            });
             let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
             if current {
                 ui.painter().rect_filled(row_rect, 5, p.selected);
@@ -380,6 +575,7 @@ fn history(ui: &mut Ui, r: Rect, photo: &PhotoEntry, p: Palette) -> Option<Histo
                 );
             } else if resp.hovered() {
                 ui.painter().rect_filled(row_rect, 5, p.hover);
+                out.hover = Some((i as u64, step.snapshot.clone()));
             }
             let num_color = if current {
                 p.accent
@@ -410,11 +606,11 @@ fn history(ui: &mut Ui, r: Rect, photo: &PhotoEntry, p: Palette) -> Option<Histo
                 label_color,
             );
             if resp.clicked() && !current {
-                jump = Some(HistoryAction::Jump(i));
+                out.action = Some(HistoryAction::Jump(i));
             }
         }
     });
-    jump
+    out
 }
 
 fn summary(
@@ -423,6 +619,7 @@ fn summary(
     e: &mut PhotoSession,
     p: Palette,
     has_reset: bool,
+    has_layers_btn: bool,
     show_histogram: bool,
 ) {
     let show_processing = e.ai_preview_pending
@@ -430,8 +627,14 @@ fn summary(
             && e.requested.is_some()
             && e.requested_at
                 .is_some_and(|at| at.elapsed() >= Duration::from_millis(180)));
-    let right_margin = if has_reset { 34. } else { 0. };
-    let status_w = 104.;
+    let right_margin = if has_layers_btn {
+        68.
+    } else if has_reset {
+        34.
+    } else {
+        0.
+    };
+    let status_w = 96.;
     let status_rect = at(r, r.width() - INSET - right_margin - status_w, 10., status_w, 28.);
     if e.failed.is_some() {
         ui.painter().text(
@@ -471,108 +674,11 @@ fn summary(
             p.subtle,
         );
         ui.ctx().request_repaint_after(Duration::from_millis(100));
-    } else if e.info.is_some() {
-        let shown_ms = e.sdk_ms.max(0.0);
-        let label = if shown_ms >= 1000.0 {
-            format!("{:.2} s", shown_ms / 1000.0)
-        } else {
-            format!("{shown_ms:.1} ms")
-        };
-        let galley = ui
-            .painter()
-            .layout_no_wrap(label, FontId::monospace(11.5), p.subtle);
-        let hit_rect = Rect::from_min_size(
-            egui::pos2(
-                status_rect.right() - galley.size().x - 4.,
-                status_rect.center().y - 11.,
-            ),
-            vec2(galley.size().x + 4., 22.),
-        );
-        ui.painter().galley(
-            egui::pos2(
-                status_rect.right() - galley.size().x,
-                status_rect.center().y - galley.size().y * 0.5,
-            ),
-            galley,
-            p.subtle,
-        );
-        let tip = if e.last_e2e_ms > 0.0 {
-            if is_en() {
-                format!(
-                    "Last Render Timing\nSDK inference/render: {:.1} ms\nEnd-to-end display: {:.1} ms",
-                    shown_ms, e.last_e2e_ms
-                )
-            } else {
-                format!(
-                    "最近一次渲染耗时\nSDK 推理/渲染：{:.1} ms\n端到端到屏：{:.1} ms",
-                    shown_ms, e.last_e2e_ms
-                )
-            }
-        } else if is_en() {
-            format!("Last SDK render: {:.1} ms", shown_ms)
-        } else {
-            format!("最近一次 SDK 渲染耗时：{:.1} ms", shown_ms)
-        };
-        ui.interact(hit_rect, ui.id().with("render-latency"), egui::Sense::hover())
-            .on_hover_text(tip);
     }
     if show_histogram {
         e.canvas
             .histogram
             .show(ui, at(r, INSET, 46., INSPECTOR_CONTENT, 86.), p);
-    }
-}
-
-fn tabs(ui: &mut Ui, r: Rect, e: &mut PhotoSession, photo: &mut PhotoEntry, p: Palette) {
-    let tabs = at(r, INSET, 144., INSPECTOR_CONTENT - 40., 34.);
-    ui.painter().rect_filled(tabs, 7, p.inset);
-    let w = (tabs.width() - 6.) / 2.;
-    for (idx, mode) in [Adjustment::Global, Adjustment::Local]
-        .into_iter()
-        .enumerate()
-    {
-        let name = if idx == 0 {
-            "全局调色"
-        } else {
-            "局部调色"
-        };
-        if button(
-            ui,
-            at(tabs, 3. + w * idx as f32, 3., w, 28.),
-            "",
-            name,
-            name,
-            if e.adjustment == mode {
-                Look::Segment
-            } else {
-                Look::Flat
-            },
-        )
-        .clicked()
-            && !e.tool_pending
-        {
-            e.select_adjustment(mode, ui.ctx());
-        }
-    }
-    let layers = at(tabs, tabs.width() + 6., 0., 34., 34.);
-    if button(ui, layers, "layers", "", "蒙版列表", Look::Box).clicked() && !e.tool_pending {
-        e.select_adjustment(Adjustment::Local, ui.ctx());
-        e.masks.toggle_layers(photo);
-    }
-    if e.adjustment == Adjustment::Local && e.masks.layers_open() {
-        ui.painter()
-            .rect_stroke(layers, 6, (1., p.accent), StrokeKind::Inside);
-    }
-    let count = Masks::layer_count(photo);
-    if count > 0 {
-        let text =
-            ui.painter()
-                .layout_no_wrap(count.to_string(), FontId::proportional(9.), p.on_accent);
-        let center = layers.right_top() + vec2(-1., 1.);
-        let badge = Rect::from_center_size(center, vec2((text.size().x + 4.).max(14.), 14.));
-        ui.painter().rect_filled(badge, 7, p.accent);
-        ui.painter()
-            .galley(center - text.size() * 0.5, text, p.on_accent);
     }
 }
 
@@ -623,7 +729,7 @@ fn adjustments(
                         return PanelAction::Changed;
                     }
                 } else if local {
-                    ui.add_space(12.);
+                    ui.add_space(2.);
                     return e.masks.panel(ui, photo, worker);
                 } else if let Some(info) = &e.info {
                     if adjust::panel(ui, photo, info, &mut e.picking_color) {
@@ -633,6 +739,7 @@ fn adjustments(
                 PanelAction::None
             })
             .inner;
+        let bypass_delta = adjust::take_bypass_preview_delta(&ctx);
         if matches!(action, PanelAction::Global) {
             e.select_adjustment(Adjustment::Global, &ctx);
             ctx.request_repaint();
@@ -650,6 +757,9 @@ fn adjustments(
             e.gesture = true;
             changed_photo = true;
             ctx.request_repaint();
+        } else if bypass_delta {
+            e.edit += 1;
+            ctx.request_repaint();
         }
     } else if e.failed.is_some() {
         area.label(tr("预览失败，请重试或切换照片。"));
@@ -657,37 +767,77 @@ fn adjustments(
     (changed_photo, mask_label)
 }
 
-pub(super) fn footer_buttons(r: Rect) -> [Rect; 2] {
+enum FooterAction {
+    Copy,
+    Paste,
+    Sync,
+}
+
+pub(super) fn footer_buttons(r: Rect) -> [Rect; 3] {
     let h = 30.;
     let y = r.height() - (PANEL_FOOTER + h) / 2.;
-    let w = (INSPECTOR_CONTENT - 10.) / 2.;
-    [at(r, INSET, y, w, h), at(r, INSET + w + 10., y, w, h)]
+    let gap = 8.;
+    let w = (INSPECTOR_CONTENT - 2. * gap) / 3.;
+    [
+        at(r, INSET, y, w, h),
+        at(r, INSET + w + gap, y, w, h),
+        at(r, INSET + (w + gap) * 2., y, w, h),
+    ]
 }
 
 fn footer(
     ui: &mut Ui,
     r: Rect,
-    ws: &mut workspace::Workspace,
     enabled: bool,
     busy: bool,
+    has_copied: bool,
     multi_photo: bool,
-) {
-    let [save, sync] = footer_buttons(r);
-    let save_look = if enabled && !busy {
-        Look::Box
-    } else {
-        Look::Off
-    };
-    if button(ui, save, "save", "保存预设", "保存当前全局调整", save_look).clicked() && !busy {
-        ws.preset_name = Some(String::new());
+) -> Option<FooterAction> {
+    let [copy_r, paste_r, sync_r] = footer_buttons(r);
+    let en = is_en();
+    let copy_enabled = enabled && !busy;
+    let copy_look = if copy_enabled { Look::Box } else { Look::Off };
+    if button(
+        ui,
+        copy_r,
+        "copy",
+        if en { "Copy" } else { "复制" },
+        "复制参数    Ctrl + Shift + C",
+        copy_look,
+    )
+    .clicked()
+        && copy_enabled
+    {
+        return Some(FooterAction::Copy);
     }
+
+    let paste_enabled = enabled && !busy && has_copied;
+    let paste_look = if paste_enabled { Look::Box } else { Look::Off };
+    if button(
+        ui,
+        paste_r,
+        "check",
+        if en { "Paste" } else { "粘贴" },
+        if has_copied {
+            "粘贴参数    Ctrl + Shift + V"
+        } else {
+            "剪贴板暂无参数，请先按 Ctrl+Shift+C 复制"
+        },
+        paste_look,
+    )
+    .clicked()
+        && paste_enabled
+    {
+        return Some(FooterAction::Paste);
+    }
+
     let sync_enabled = enabled && !busy && multi_photo;
     let sync_look = if sync_enabled { Look::Box } else { Look::Off };
     if button(
         ui,
-        sync,
+        sync_r,
         "copy-check",
-        "同步设置",
+        if en { "Sync…" } else { "同步…" },
         if multi_photo {
             "打开同步选项，将当前参数同步到选中照片 (Ctrl + Shift + S)"
         } else {
@@ -698,6 +848,7 @@ fn footer(
     .clicked()
         && sync_enabled
     {
-        ws.open_sync();
+        return Some(FooterAction::Sync);
     }
+    None
 }

@@ -351,18 +351,30 @@ fn apply_simulated_free_cap(sample: PhysicalVramSample) -> PhysicalVramSample {
 
 impl PhysicalVramProbe for NvmlPhysicalVramProbe {
     fn probe(&self, key: &PhysicalDeviceKey) -> Option<PhysicalVramSample> {
+        let adapter_fallback = || {
+            pm_render_contract::gpu_budget::lookup_adapter_vram(&key.canonical_uuid_or_key()).map(
+                |s| PhysicalVramSample {
+                    total_bytes: s.total_bytes,
+                    free_bytes: s.free_bytes,
+                    used_bytes: s.used_bytes,
+                },
+            )
+        };
         #[cfg(any(target_os = "linux", target_os = "windows"))]
         {
-            nvml_dl::query(key).map(apply_simulated_free_cap)
+            nvml_dl::query(key)
+                .or_else(adapter_fallback)
+                .map(apply_simulated_free_cap)
         }
         #[cfg(target_os = "macos")]
         {
-            macos_mem::query(key).map(apply_simulated_free_cap)
+            macos_mem::query(key)
+                .or_else(adapter_fallback)
+                .map(apply_simulated_free_cap)
         }
         #[cfg(not(any(target_os = "linux", target_os = "windows", target_os = "macos")))]
         {
-            let _ = key;
-            None
+            adapter_fallback().map(apply_simulated_free_cap)
         }
     }
 }

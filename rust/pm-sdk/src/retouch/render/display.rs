@@ -470,7 +470,7 @@ impl Session {
                 model_stamps_sig,
                 width: frame.width,
                 height: frame.height,
-                base_params: *params,
+                base_params: Box::new(*params),
                 rgba: std::sync::Arc::new(frame.rgba.clone()),
             });
         } else {

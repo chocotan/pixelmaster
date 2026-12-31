@@ -3,12 +3,19 @@ use crate::{
     i18n::tr,
     layout::{INSET, PANEL_FOOTER},
     library::widgets::Palette,
-    widgets::{button, button_with_id, line, Look},
+    widgets::{button_with_id, line, Look},
 };
 use egui::{vec2, Align2, FontId, Rect, Ui};
 
 impl Desktop {
-    pub(in crate::app) const TOOL_FOOTER: f32 = PANEL_FOOTER + 44.;
+    pub(in crate::app) fn tool_footer_height(&self) -> f32 {
+        let manual = self.editor.activity.manual().is_some();
+        if self.workspace.tool_exit && !manual && !self.editor.is_modal_busy() {
+            PANEL_FOOTER + 40.
+        } else {
+            PANEL_FOOTER
+        }
+    }
 
     pub(in crate::app) fn dismiss_tool_exit(&mut self) {
         self.workspace.tool_exit = false;
@@ -71,6 +78,13 @@ impl Desktop {
             self.finish_manual(accept);
             return true;
         }
+        if self.editor.activity.is_composing() {
+            if self.tool_in_progress() {
+                self.notify(tr("请先完成当前工具操作"));
+                return false;
+            }
+            return self.complete_tool(accept && self.has_tool_edits());
+        }
         if self.tool_in_progress() {
             self.notify(tr("请先完成当前工具操作"));
             return false;
@@ -102,6 +116,11 @@ impl Desktop {
             self.notify(tr("请先完成当前工具操作"));
             return false;
         }
+        let accept = if self.editor.activity.is_composing() {
+            accept && self.has_tool_edits()
+        } else {
+            accept
+        };
         if accept && self.workspace.tool_discard {
             self.dismiss_tool_exit();
             return false;
@@ -147,7 +166,8 @@ impl Desktop {
 
     pub(in crate::app) fn tool_footer(&mut self, ui: &mut Ui) {
         let r = ui.max_rect();
-        let area = r.with_min_y(r.bottom() - Self::TOOL_FOOTER);
+        let footer_h = self.tool_footer_height();
+        let area = r.with_min_y(r.bottom() - footer_h);
         let ai = self.editor.activity.is_ai_removing();
         let manual = self.editor.activity.manual();
         let manual_exit = manual.and_then(|_| self.editor.tools.pending_exit());
@@ -186,8 +206,8 @@ impl Desktop {
         };
         let bar = area
             .with_min_y(r.bottom() - PANEL_FOOTER)
-            .shrink2(vec2(INSET, 14.));
-        let upper = area.with_max_y(bar.top() - 14.);
+            .shrink2(vec2(INSET, 7.));
+        let upper = area.with_max_y(bar.top() - 7.);
         line(ui, area.left_top(), area.right_top());
         if self.workspace.tool_exit && manual.is_none() && !self.editor.is_modal_busy() {
             let p = Palette::get(ui.ctx());
@@ -205,7 +225,7 @@ impl Desktop {
                 upper.left_center() + vec2(INSET, 0.),
                 Align2::LEFT_CENTER,
                 tr(message),
-                FontId::proportional(14.),
+                FontId::proportional(13.),
                 p.text,
             );
             let [stay, discard, apply] = cells(bar);
@@ -267,19 +287,112 @@ impl Desktop {
             }
             return;
         }
-        line(ui, upper.left_bottom(), upper.right_bottom());
-        let [cancel, apply] = cells(bar);
+        let gap = 6.;
+        let reset_w = if selection {
+            86.
+        } else if crate::i18n::is_en() {
+            78.
+        } else {
+            74.
+        };
+        let cancel_w = if busy { 84. } else { 74. };
+        let reset_rect = bar.with_max_x(bar.left() + reset_w);
+        let cancel_rect = Rect::from_min_max(
+            egui::pos2(reset_rect.right() + gap, bar.top()),
+            egui::pos2(reset_rect.right() + gap + cancel_w, bar.bottom()),
+        );
+        let apply_rect = bar.with_min_x(cancel_rect.right() + gap);
+
+        let mask_editing = ai && selection;
+        let (can_reset, reset_label, reset_hint) = if self.editor.activity.is_composing() {
+            (true, "重置", "重置构图")
+        } else if mask_editing {
+            (
+                self.editor.ai_remove.has_selection(),
+                "清空选区",
+                "一键清空当前未消除的选区",
+            )
+        } else if ai {
+            (
+                self.editor.ai_remove.ai_patch_count > 0,
+                "清空消除",
+                "仅清空 AI 消除，保留图章与修复",
+            )
+        } else if manual == Some(Tool::Liquify) {
+            (
+                self.editor.tools.can_reset_liquify(),
+                "重置",
+                "重置液化、冻结区域和固定边缘",
+            )
+        } else {
+            (
+                self.editor.tools.repair_count > 0,
+                "清空",
+                "清空全部图章、修复和 AI 消除记录",
+            )
+        };
+        let row_busy = busy || manual_visibly_busy;
+        let reset_look = if can_reset && !row_busy && (!selection || mask_editing) {
+            Look::Box
+        } else {
+            Look::Off
+        };
+        let reset_icon = if reset_label == "重置" {
+            "rotate-ccw"
+        } else if reset_label == "清空选区" {
+            "x-circle"
+        } else {
+            "trash-2"
+        };
+        if button_with_id(
+            ui,
+            ui.id().with("tool-footer-reset"),
+            reset_rect,
+            reset_icon,
+            reset_label,
+            reset_hint,
+            reset_look,
+        )
+        .clicked()
+        {
+            if self.editor.activity.is_composing() {
+                self.edit_crop_history(false, false);
+            } else if mask_editing {
+                self.handle_ai_remove_event(ui.ctx(), crate::ai_remove::PanelEvent::ClearSelection);
+            } else if ai {
+                let mut spec =
+                    SubmitSpec::new(pm_sdk::AiRemoveRequest::ClearAiPatches, "清空 AI 消除…");
+                spec.history_label = Some("清空 AI 消除");
+                self.submit_ai_remove(ui.ctx(), spec);
+            } else {
+                self.tool(if manual == Some(Tool::Liquify) {
+                    tools::Action::Reset
+                } else {
+                    tools::Action::ClearRepair
+                });
+            }
+            return;
+        }
+
         if busy {
-            let label = if ai {
+            let busy_lbl = if ai {
                 self.editor.ai_remove.busy_label().unwrap_or("处理中…")
             } else {
                 "处理中…"
             };
-            button_with_id(ui, ui.id().with("tool-footer-apply"), apply, "", label, "", Look::Off);
+            button_with_id(
+                ui,
+                ui.id().with("tool-footer-apply"),
+                apply_rect,
+                "",
+                busy_lbl,
+                "",
+                Look::Off,
+            );
             if button_with_id(
                 ui,
                 ui.id().with("tool-footer-cancel"),
-                cancel,
+                cancel_rect,
                 "",
                 "取消任务",
                 "停止当前操作并保留编辑 (Esc)",
@@ -313,7 +426,7 @@ impl Desktop {
             if button_with_id(
                 ui,
                 ui.id().with("tool-footer-cancel"),
-                cancel,
+                cancel_rect,
                 "",
                 cancel_label,
                 cancel_hint,
@@ -335,7 +448,7 @@ impl Desktop {
             if button_with_id(
                 ui,
                 ui.id().with("tool-footer-apply"),
-                apply,
+                apply_rect,
                 "",
                 label,
                 hint,
@@ -344,112 +457,7 @@ impl Desktop {
             .clicked()
             {
                 self.apply_tool(ui.ctx());
-                return;
             }
-        }
-        let [undo, redo, reset] = cells(upper.shrink2(vec2(INSET, 7.)));
-        let mask_editing = ai && selection;
-        let (can_undo, can_redo, can_reset, undo_hint, redo_hint, reset_label, reset_hint) =
-            if let Activity::Compose(draft) = &self.editor.activity {
-                let (undo, redo) = draft.history_available();
-                (undo, redo, true, "撤销", "重做", "重置", "重置构图")
-            } else if mask_editing {
-                (
-                    self.editor.ai_remove.can_undo_mask(),
-                    self.editor.ai_remove.can_redo_mask(),
-                    self.editor.ai_remove.has_selection(),
-                    "撤销上一笔选区",
-                    "重做选区操作",
-                    "清空选区",
-                    "一键清空当前未消除的选区",
-                )
-            } else {
-                let Some(photo) = self.photo() else { return };
-                let (enabled, name, hint) = if ai {
-                    (
-                        self.editor.ai_remove.ai_patch_count > 0,
-                        "清空消除",
-                        "仅清空 AI 消除，保留图章与修复",
-                    )
-                } else if self.editor.activity.manual() == Some(Tool::Liquify) {
-                    (
-                        self.editor.tools.can_reset_liquify(),
-                        "重置",
-                        "重置液化、冻结区域和固定边缘",
-                    )
-                } else {
-                    (
-                        self.editor.tools.repair_count > 0,
-                        "清空",
-                        "清空全部图章、修复和 AI 消除记录",
-                    )
-                };
-                (
-                    photo.history.can_undo(),
-                    photo.history.can_redo(),
-                    enabled,
-                    "撤销",
-                    "重做",
-                    name,
-                    hint,
-                )
-            };
-        let row_busy = busy || manual_visibly_busy;
-        let look = |enabled| {
-            if enabled && !row_busy && (!selection || mask_editing) {
-                Look::Box
-            } else {
-                Look::Off
-            }
-        };
-        let undo = button(ui, undo, "undo-2", "撤销", undo_hint, look(can_undo)).clicked();
-        let redo = button(ui, redo, "redo-2", "重做", redo_hint, look(can_redo)).clicked();
-        let reset = button(
-            ui,
-            reset,
-            if reset_label == "重置" {
-                "rotate-ccw"
-            } else if reset_label == "清空选区" {
-                "x-circle"
-            } else {
-                "trash-2"
-            },
-            reset_label,
-            reset_hint,
-            look(can_reset),
-        )
-        .clicked();
-        if !undo && !redo && !reset {
-            return;
-        }
-        if self.editor.activity.is_composing() {
-            self.edit_crop_history(undo, redo);
-        } else if mask_editing {
-            let ev = if undo {
-                crate::ai_remove::PanelEvent::UndoMask
-            } else if redo {
-                crate::ai_remove::PanelEvent::RedoMask
-            } else {
-                crate::ai_remove::PanelEvent::ClearSelection
-            };
-            self.handle_ai_remove_event(ui.ctx(), ev);
-        } else if undo || redo {
-            self.history(if undo {
-                HistoryAction::Undo
-            } else {
-                HistoryAction::Redo
-            });
-        } else if ai {
-            let mut spec =
-                SubmitSpec::new(pm_sdk::AiRemoveRequest::ClearAiPatches, "清空 AI 消除…");
-            spec.history_label = Some("清空 AI 消除");
-            self.submit_ai_remove(ui.ctx(), spec);
-        } else {
-            self.tool(if self.editor.activity.manual() == Some(Tool::Liquify) {
-                tools::Action::Reset
-            } else {
-                tools::Action::ClearRepair
-            });
         }
     }
 }

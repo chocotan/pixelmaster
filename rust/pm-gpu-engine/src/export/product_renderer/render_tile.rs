@@ -92,6 +92,15 @@ impl<C:JobSnapshotCurrent> TileRenderer for ExportProductRenderer<'_,'_,C> {
             if !identity {node.encode(&ctx.device,&mut encoder,&t[4].texture,&t[5].texture)?;}
             self.current.check(self.snapshot,ExportPoint::BeforeSubmit)?;ctx.queue.submit([encoder.finish()]);ctx.device.poll(wgpu::Maintain::Wait);ctx.check()?;drop(node);
             let working=if identity{&t[4].texture}else{&t[5].texture};
+            let working=if let Some(relight_pass)=&self.relight {
+                let (src_tex,dst_tex)=if identity{(&t[4].texture,&t[5].texture)}else{(&t[5].texture,&t[4].texture)};
+                let _relight_buf=pool.reserve_external(std::mem::size_of::<crate::uniforms::relight::RelightParams>()as u64)?;
+                let mut encoder=ctx.device.create_command_encoder(&Default::default());
+                relight_pass.encode(&ctx.device,&ctx.queue,&mut encoder,src_tex,dst_tex,&t[2].texture,
+                    self.relight_sidecar.map(|s|s.textures()),&self.params.relight)?;
+                self.current.check(self.snapshot,ExportPoint::BeforeSubmit)?;ctx.queue.submit([encoder.finish()]);ctx.device.poll(wgpu::Maintain::Wait);ctx.check()?;
+                dst_tex
+            }else{working};
             let mut tone=self.params.tone;tone.statistics=[self.statistics.ev[0],self.statistics.ev[1],self.statistics.ev[2],1.];tone.source[3]=f32::from(self.repair.is_some());tone.resources=[0;4];
             let need=tone.needs_guide()||self.local_controls.is_some()||self.repair.is_some();
             let mut encoder=ctx.device.create_command_encoder(&Default::default());

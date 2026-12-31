@@ -13,7 +13,7 @@ fn backend(amount: Option<f32>) -> BackendRevisionSnapshot {
     BackendRevisionSnapshot::Wgpu {
         source_content: (11, 23, 0),
         sidecars: WgpuSidecarSnapshot { source: (11, 23), mask_bank: 3, ai_mask: 4,
-            portrait_mask: 5, active_face: -1, geometry: 6, optical_lut: 13, local_curve: 7, repair: 8,
+            portrait_mask: 5, active_face: -1, geometry: 6, optical_lut: 13, relight: 14, local_curve: 7, repair: 8,
             repair_strength_bits: 0, analysis_key: Some(9), statistics_key: Some((11,23,0,4,5,-1,0)),
             custom_key: Some((11,23,4,5,10)), local_data_key: Some(12) },
         accepted_graph: vec![AcceptedGraphNode { node: 1, upstream: 23, parameters: 24,
@@ -79,7 +79,7 @@ fn raw_export_retry_binds_own_cache_cleanup_and_rejects_every_external_field() -
                     source_content: (11,23,0), graph_keys: Vec::new(),
                     sidecars: pm_gpu_engine::revision_snapshot::NativeSidecarWitness {
                         source:(11,23),mask_bank:3,ai_mask:4,portrait_mask:5,active_face:-1,
-                        geometry:6,optical_lut:13,local_curve:7,repair:8,repair_strength_bits:0,analysis_key:Some(9),
+                        geometry:6,optical_lut:13,relight:0,local_curve:7,repair:8,repair_strength_bits:0,analysis_key:Some(9),
                         statistics_key:None,custom_key:None,local_data_key:None,
                     },
                 }), true, |_| work.clone());
@@ -95,13 +95,13 @@ fn raw_export_retry_binds_own_cache_cleanup_and_rejects_every_external_field() -
             match component { 0 => source.0 += 1, 1 => source.1 += 1, _ => source.2 += 1 }
             changed.push(BackendRevisionSnapshot::Wgpu { source_content:source, sidecars:sidecars.clone(), curves:curves.clone(), local_curves:local_curves.clone(), raw_amount:*raw_amount, accepted_graph:accepted_graph.clone() });
         }
-        for field in ["geometry", "mask_bank", "ai_mask", "portrait_mask", "local_curve", "repair", "active_face", "analysis_key", "statistics_key", "custom_key", "local_data_key", "source", "repair_strength_bits"] {
+        for field in ["geometry", "mask_bank", "ai_mask", "portrait_mask", "relight", "local_curve", "repair", "active_face", "analysis_key", "statistics_key", "custom_key", "local_data_key", "source", "repair_strength_bits"] {
             let mut candidate = work.clone();
             let BackendRevisionSnapshot::Wgpu { sidecars, .. } = &mut candidate else { unreachable!() };
             match field {
                 "geometry" => sidecars.geometry += 1, "mask_bank" => sidecars.mask_bank += 1,
                 "ai_mask" => sidecars.ai_mask += 1, "portrait_mask" => sidecars.portrait_mask += 1,
-                "local_curve" => sidecars.local_curve += 1, "repair" => sidecars.repair += 1,
+                "relight" => sidecars.relight += 1, "local_curve" => sidecars.local_curve += 1, "repair" => sidecars.repair += 1,
                 "active_face" => sidecars.active_face += 1, "analysis_key" => sidecars.analysis_key = None,
                 "statistics_key" => sidecars.statistics_key = None, "custom_key" => sidecars.custom_key = Some((1,2,3,4,5)),
                 "local_data_key" => sidecars.local_data_key = Some(77), "source" => sidecars.source.1 += 1,

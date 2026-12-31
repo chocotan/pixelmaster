@@ -13,6 +13,7 @@ pub mod image;
 pub mod job;
 mod prepare;
 mod resources;
+pub mod xtrans;
 use crate::uniforms::raw_denoise::RawDenoiseUniform as Uniform;
 use anyhow::{ensure, Result};
 pub use resources::{
@@ -42,7 +43,7 @@ struct Kernel {
     pipeline: wgpu::ComputePipeline,
 }
 impl Kernel {
-    fn new(device: &wgpu::Device, source: &'static str, entry: &str) -> Self {
+    fn new(device: &wgpu::Device, source: &'static str, entry: &str, cache: Option<&wgpu::PipelineCache>) -> Self {
         let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("RAW denoise"),
             source: wgpu::ShaderSource::Wgsl(source.into()),
@@ -54,7 +55,7 @@ impl Kernel {
                 module: &module,
                 entry_point: Some(entry),
                 compilation_options: Default::default(),
-                cache: None,
+                cache,
             }),
         }
     }
@@ -109,15 +110,19 @@ pub struct RawDenoisePass {
 }
 impl RawDenoisePass {
     pub fn new(device: &wgpu::Device) -> Self {
+        Self::new_cached(device, None)
+    }
+
+    pub fn new_cached(device: &wgpu::Device, cache: Option<&wgpu::PipelineCache>) -> Self {
         let s = shader_sources();
         Self {
-            prepare: Kernel::new(device, s[0], "main"),
-            gain_partial: Kernel::new(device, s[1], "partial"),
-            gain_final: Kernel::new(device, s[1], "finish_gain"),
-            finish: Kernel::new(device, s[2], "main"),
-            accumulate: Kernel::new(device, s[3], "main"),
-            develop: Kernel::new(device, s[4], "main"),
-            blend: Kernel::new(device, s[5], "main"),
+            prepare: Kernel::new(device, s[0], "main", cache),
+            gain_partial: Kernel::new(device, s[1], "partial", cache),
+            gain_final: Kernel::new(device, s[1], "finish_gain", cache),
+            finish: Kernel::new(device, s[2], "main", cache),
+            accumulate: Kernel::new(device, s[3], "main", cache),
+            develop: Kernel::new(device, s[4], "main", cache),
+            blend: Kernel::new(device, s[5], "main", cache),
         }
     }
 }

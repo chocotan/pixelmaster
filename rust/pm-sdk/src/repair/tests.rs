@@ -259,3 +259,46 @@ use super::*;
             "Poisson seamless healing across +60 luminance shift must match ~160 tightly, got {center_luma}"
         );
     }
+
+    #[test]
+    fn large_brush_multigrid_and_mean_normalized_auto_source_heal_smoothly() {
+        let (w, h) = (320u32, 320u32);
+        let mut img = vec![0u8; (w * h * 4) as usize];
+        for y in 0..h {
+            for x in 0..w {
+                let luma = (50.0 + (x as f32 / w as f32) * 140.0).round() as u8;
+                let off = ((y * w + x) * 4) as usize;
+                img[off..off + 4].copy_from_slice(&[luma, luma, luma, 255]);
+            }
+        }
+        // Large radius 45px brush healing a 28px defect at (192, 160) (`rw = 144 >= 128px` V-cycle Multigrid)
+        for y in 132..=188 {
+            for x in 164..=220 {
+                if ((x as i32 - 192).pow(2) + (y as i32 - 160).pow(2)) <= 28 * 28 {
+                    let off = ((y * w + x) * 4) as usize;
+                    img[off..off + 4].copy_from_slice(&[20, 20, 20, 255]);
+                }
+            }
+        }
+        let mut st = RepairState::default();
+        assert!(st.push_stroke(
+            RepairStroke {
+                mode: RepairMode::Spot,
+                blend_mode: CloneBlendMode::Normal,
+                points: vec![[192.0 / 320.0, 160.0 / 320.0]],
+                radius: 45.0 / 320.0,
+                feather: 0.3,
+                opacity: 1.0,
+                source_offset: None,
+            },
+            Some((&img, w, h)),
+        ));
+        let mut out = img.clone();
+        st.apply_full(&mut out, w, h);
+        let center_luma = out[((160 * w + 192) * 4) as usize] as i32;
+        let expected = (50.0_f32 + (192.0_f32 / 320.0_f32) * 140.0_f32).round() as i32;
+        assert!(
+            (center_luma - expected).abs() <= 14,
+            "large-brush Multigrid heal expected ~{expected}, got {center_luma}"
+        );
+    }

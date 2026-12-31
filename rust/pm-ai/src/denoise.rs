@@ -8,6 +8,9 @@ use pm_engine::PreparedAiInput;
 #[cfg(test)]
 use pm_render_contract::{SealedTensorBundle, TensorModel};
 
+pub mod xtrans;
+pub use xtrans::GreycardXTransDenoise;
+
 pub struct RawNindDenoise {
     session: Session,
     identity: Option<RawNindIdentity>,

@@ -114,7 +114,7 @@ macro_rules! copy_fields {
 }
 
 fn count_beauty_skin_diffs(s: &AdjustParams, b: &AdjustParams) -> usize {
-    count_diffs!(
+    let mut n = count_diffs!(
         s,
         b,
         [
@@ -222,7 +222,32 @@ fn count_beauty_skin_diffs(s: &AdjustParams, b: &AdjustParams) -> usize {
             retouch_clothes_top_detail,
             retouch_clothes_bottom_detail,
         ]
-    )
+    );
+    if s.is_relight_active() || b.is_relight_active() {
+        n += count_diffs!(
+            s,
+            b,
+            [
+                relight_amount,
+                relight_ambient,
+                relight_bg_dim,
+                relight_delight,
+                relight_sss,
+                relight_normal_strength,
+                relight_ao,
+            ]
+        );
+        if s.relight_enabled != b.relight_enabled {
+            n += 1;
+        }
+        if s.relight_preset != b.relight_preset {
+            n += 1;
+        }
+        if s.relight_lights != b.relight_lights {
+            n += 1;
+        }
+    }
+    n
 }
 
 fn copy_beauty_skin(dst: &mut AdjustParams, src: &AdjustParams) {
@@ -338,6 +363,17 @@ fn copy_beauty_skin(dst: &mut AdjustParams, src: &AdjustParams) {
             retouch_clothes_detail,
             retouch_clothes_top_detail,
             retouch_clothes_bottom_detail,
+            relight_enabled,
+            relight_preset,
+            relight_amount,
+            relight_ambient,
+            relight_bg_dim,
+            relight_delight,
+            relight_sss,
+            relight_normal_strength,
+            relight_ao,
+            relight_active_slot,
+            relight_lights,
         ]
     );
 }
@@ -852,6 +888,114 @@ fn build_filtered_preset(
     Ok(Some(preset))
 }
 
+const DEFAULT_RELIGHT_ANCHOR: [f32; 4] = [0.5, 0.42, 0.35, 0.0];
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct RelightFaceAnchor {
+    anchor: [f32; 4],
+    has_valid_yaw: bool,
+}
+
+impl RelightFaceAnchor {
+    fn fallback() -> Self {
+        Self {
+            anchor: DEFAULT_RELIGHT_ANCHOR,
+            has_valid_yaw: false,
+        }
+    }
+}
+
+static LAST_COPIED_RELIGHT_ANCHOR: std::sync::Mutex<Option<RelightFaceAnchor>> =
+    std::sync::Mutex::new(None);
+
+fn relight_anchor_from_analysis(
+    analysis: &pm_sdk::PhotoAnalysisHandle,
+    active_face: f32,
+) -> RelightFaceAnchor {
+    if analysis.context.faces.is_empty() {
+        return RelightFaceAnchor::fallback();
+    }
+    let idx = if active_face >= 0.0 {
+        let wanted = active_face.round() as usize;
+        if wanted < analysis.context.faces.len() {
+            wanted
+        } else {
+            0
+        }
+    } else {
+        0
+    };
+    let face = &analysis.context.faces[idx];
+    if !face.bbox.iter().all(|v| v.is_finite()) {
+        return RelightFaceAnchor::fallback();
+    }
+    let sw = analysis.source_width.max(1) as f32;
+    let sh = analysis.source_height.max(1) as f32;
+    let cx = ((face.bbox[0] + face.bbox[2]) * 0.5 / sw).clamp(0.05, 0.95);
+    let cy = ((face.bbox[1] + face.bbox[3]) * 0.5 / sh).clamp(0.05, 0.95);
+    let fh = ((face.bbox[3] - face.bbox[1]) / sh).clamp(0.08, 0.90);
+    let has_valid_yaw = face.pose_euler.is_some_and(|e| e[1].is_finite());
+    let yaw = face.pose_euler.map_or(0.0, |e| {
+        if e[1].is_finite() {
+            e[1].clamp(-85.0, 85.0)
+        } else {
+            0.0
+        }
+    });
+    RelightFaceAnchor {
+        anchor: [cx, cy, fh, yaw],
+        has_valid_yaw,
+    }
+}
+
+fn cached_relight_anchor(
+    shared_cache: Option<&pm_sdk::BackgroundCacheHandle>,
+    path: &std::path::Path,
+    active_face: f32,
+) -> Option<RelightFaceAnchor> {
+    if path.as_os_str().is_empty() || !path.is_file() {
+        return None;
+    }
+    let analysis = shared_cache?.cached_analysis_for_path(path)?;
+    Some(relight_anchor_from_analysis(&analysis, active_face))
+}
+
+fn wrap_azimuth_deg(azimuth: f32) -> f32 {
+    let mut wrapped = (azimuth + 180.0).rem_euclid(360.0) - 180.0;
+    if wrapped <= -180.0 {
+        wrapped += 360.0;
+    }
+    wrapped.clamp(-180.0, 180.0)
+}
+
+fn effective_relight_yaw(yaw: f32, crop: &pm_engine::crop::CropSettings) -> f32 {
+    let turns = crop.quarter_turns % 4;
+    if turns % 2 == 1 {
+        return 0.0;
+    }
+    let sign = if crop.flip_h ^ (turns == 2) { -1.0 } else { 1.0 };
+    sign * (crop.straighten as f32).to_radians().cos() * yaw
+}
+
+fn apply_relight_semantic_sync(
+    dst: &mut AdjustParams,
+    src_anchor: RelightFaceAnchor,
+    dst_anchor: RelightFaceAnchor,
+    src_crop: &pm_engine::crop::CropSettings,
+) {
+    dst.relight_anchor = Some(dst_anchor.anchor);
+    if src_anchor.has_valid_yaw && dst_anchor.has_valid_yaw {
+        let yaw_a = effective_relight_yaw(src_anchor.anchor[3], src_crop);
+        let yaw_b = effective_relight_yaw(dst_anchor.anchor[3], &dst.crop);
+        let delta_az = (yaw_b - yaw_a) * 0.5;
+        if delta_az.is_finite() && delta_az.abs() > 1e-4 {
+            for slot in &mut dst.relight_lights {
+                slot.azimuth = wrap_azimuth_deg(slot.azimuth + delta_az);
+            }
+        }
+    }
+}
+
 fn apply_sync_to_photo(
     photo: &mut PhotoEntry,
     preset: Option<&EditPreset>,
@@ -859,6 +1003,7 @@ fn apply_sync_to_photo(
     src_is_raw: bool,
     groups: SyncGroups,
     mask_mode: MaskSyncMode,
+    relight_anchors: Option<(RelightFaceAnchor, RelightFaceAnchor)>,
 ) -> Result<Option<LocalMaskSyncReport>> {
     let src_params = &src.params;
     let dst_is_raw = is_raw_path(&photo.path);
@@ -897,6 +1042,18 @@ fn apply_sync_to_photo(
     };
     if groups.beauty_skin {
         copy_beauty_skin(&mut photo.params, src_params);
+        if src_params.is_relight_active() {
+            if let Some((src_anchor, dst_anchor)) = relight_anchors {
+                apply_relight_semantic_sync(
+                    &mut photo.params,
+                    src_anchor,
+                    dst_anchor,
+                    &src_params.crop,
+                );
+            }
+        } else {
+            photo.params.relight_anchor = None;
+        }
     }
     if groups.beauty_makeup {
         copy_beauty_makeup(&mut photo.params, src_params);
@@ -958,6 +1115,12 @@ impl Desktop {
                     photo.params.keystone_v = 0.;
                     photo.params.keystone_h = 0.;
                     photo.params.ai_denoise_amount = 0.;
+                    let defaults = pm_engine::AdjustParams::default();
+                    photo.params.defringe_amount = defaults.defringe_amount;
+                    photo.params.lens_blur_amount = defaults.lens_blur_amount;
+                    photo.params.lens_blur_focus = defaults.lens_blur_focus;
+                    photo.params.lens_blur_range = defaults.lens_blur_range;
+                    photo.params.lens_blur_catseye = defaults.lens_blur_catseye;
                 } else if photo.dcp_profile_path().is_some() {
                     photo.params.profile_id = 0.;
                 }
@@ -1006,9 +1169,40 @@ impl Desktop {
         }
         let labels = groups.summary_labels();
         let summary = labels.join(" · ");
+        let mut copied_params = source.params;
+        if groups.beauty_skin && copied_params.is_relight_active() {
+            let shared_cache = self.strip.cache.clone().or_else(|| self.worker.cache_handle());
+            let anchor_a = cached_relight_anchor(
+                shared_cache.as_ref(),
+                &source.path,
+                copied_params.active_face,
+            )
+            .or_else(|| {
+                self.editor
+                    .info
+                    .as_ref()
+                    .and_then(|i| i.ai_analysis.as_ref())
+                    .and_then(|a| a.active_relight_anchor)
+                    .map(|anchor| RelightFaceAnchor {
+                        anchor,
+                        has_valid_yaw: anchor[3].is_finite(),
+                    })
+            })
+            .unwrap_or_else(RelightFaceAnchor::fallback);
+            if copied_params.relight_anchor.is_none() {
+                copied_params.relight_anchor = Some(anchor_a.anchor);
+            }
+            *LAST_COPIED_RELIGHT_ANCHOR
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()) = Some(anchor_a);
+        } else {
+            *LAST_COPIED_RELIGHT_ANCHOR
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()) = None;
+        }
         self.workspace.copied = Some(CopiedSettings {
             source_is_raw: is_raw_path(&source.path),
-            params: source.params,
+            params: copied_params,
             curves: source.curves.clone(),
             local_curves: source.local_curves.clone(),
             local_pro_grading: source.local_pro_grading(),
@@ -1057,6 +1251,25 @@ impl Desktop {
         src_photo.set_global_lut_path(copied.global_lut_path.as_deref());
         src_photo.set_color_match_ref_path(copied.color_match_ref_path.as_deref());
         src_photo.local_masks = copied.local_masks;
+        let src_relight_anchor = if copied.groups.beauty_skin && src_photo.params.is_relight_active()
+        {
+            *LAST_COPIED_RELIGHT_ANCHOR
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .as_ref()
+                .unwrap_or(&RelightFaceAnchor {
+                    anchor: src_photo
+                        .params
+                        .relight_anchor
+                        .unwrap_or(DEFAULT_RELIGHT_ANCHOR),
+                    has_valid_yaw: src_photo
+                        .params
+                        .relight_anchor
+                        .is_some_and(|a| a != DEFAULT_RELIGHT_ANCHOR),
+                })
+        } else {
+            RelightFaceAnchor::fallback()
+        };
         if let Err(err) = self.apply_batch_params(
             &targets,
             "粘贴参数",
@@ -1064,6 +1277,7 @@ impl Desktop {
             copied.source_is_raw,
             copied.groups,
             copied.mask_mode,
+            Some(src_relight_anchor),
             &toast_prefix,
         ) {
             self.error = Some(if crate::i18n::is_en() {
@@ -1155,10 +1369,34 @@ impl Desktop {
         });
         let mut close_clicked = false;
         let modal = p.dialog(egui::Id::new("shortcuts-help")).show(ctx, |ui| {
-            ui.set_width(if crate::i18n::is_en() { 640. } else { 560. });
+            let width = if crate::i18n::is_en() { 640. } else { 560. };
+            ui.set_width(width);
             ui.spacing_mut().item_spacing = egui::vec2(12., 8.);
-            ui.heading(crate::i18n::tr("快捷键"));
-            ui.separator();
+            let (hdr, _) =
+                ui.allocate_exact_size(egui::vec2(width, 28.), egui::Sense::hover());
+            ui.painter().text(
+                hdr.left_center(),
+                egui::Align2::LEFT_CENTER,
+                crate::i18n::tr("快捷键"),
+                crate::style::medium_font(ui.ctx(), 16.),
+                p.text,
+            );
+            if p.icon_button(
+                ui,
+                egui::Rect::from_min_size(
+                    egui::pos2(hdr.right() - 26., hdr.center().y - 13.),
+                    egui::vec2(26., 26.),
+                ),
+                "x",
+                "关闭  Esc",
+            )
+            .clicked()
+            {
+                close_clicked = true;
+            }
+            let (sep, _) = ui.allocate_exact_size(egui::vec2(width, 1.), egui::Sense::hover());
+            ui.painter()
+                .hline(sep.x_range(), sep.center().y, (1., p.line_subtle));
             let groups: [(&str, &[(&str, &str)]); 4] = [
                 (
                     "对比与画布",
@@ -1176,7 +1414,9 @@ impl Desktop {
                     &[
                         ("1 – 5 / 0", "评星 1–5 星 / 清除星级"),
                         ("P / X / U", "入选 / 淘汰 / 待定"),
-                        ("← / → (图库 ↑/↓)", "切换照片（图库 Enter 精修）"),
+                        ("G / D", "切换图库网格 / 精修视图"),
+                        ("Enter / Space", "图库中打开选中照片进入精修"),
+                        ("← / → (图库 ↑/↓)", "切换照片"),
                         ("Ctrl + A / Esc", "全选可见照片 / 取消多选"),
                         ("双击滑块 / Shift+拖", "归零复位 / 0.1× 精细微调"),
                         ("Tab", "收起 / 展开右侧属性栏"),
@@ -1187,6 +1427,7 @@ impl Desktop {
                     &[
                         ("C", "进入 / 退出构图裁剪"),
                         ("O", "局部蒙版红膜开关"),
+                        ("H", "显示/隐藏画布 3D 控光手柄"),
                         ("[ / ]", "缩小 / 放大画笔尺寸"),
                         ("Shift + [ / ]", "调整液化压力 / 羽化"),
                         ("Alt + 点击 / 拖动", "图章取样 / 液化反向"),
@@ -1198,7 +1439,7 @@ impl Desktop {
                     &[
                         ("Ctrl + Z / Shift+Z", "撤销 / 重做"),
                         ("Ctrl + Shift + C / V", "复制 / 粘贴参数到已选"),
-                        ("Ctrl + Shift + S", "批量同步配置（含人像美颜）"),
+                        ("Ctrl + Shift + S", "批量同步设置（含人像美颜）"),
                         ("Ctrl + E", "导出弹窗（Enter 立即导出）"),
                         ("Ctrl + Shift + E", "沿用上次设置一键快速导出"),
                         ("Ctrl + S / Ctrl + O", "保存项目 / 导入照片"),
@@ -1206,24 +1447,42 @@ impl Desktop {
                 ),
             ];
             let col_w = if crate::i18n::is_en() { 308. } else { 268. };
-            let key_w = if crate::i18n::is_en() { 138. } else { 124. };
+            let key_w = if crate::i18n::is_en() { 138. } else { 126. };
             for pair in groups.chunks(2) {
                 ui.horizontal_top(|ui| {
                     for &(title, rows) in pair {
                         ui.vertical(|ui| {
                             ui.set_width(col_w);
-                            ui.colored_label(p.accent, crate::i18n::tr(title));
+                            ui.label(
+                                egui::RichText::new(crate::i18n::tr(title))
+                                    .font(crate::style::medium_font(ui.ctx(), 13.))
+                                    .color(p.accent),
+                            );
                             ui.add_space(2.);
                             for &(keys, desc) in rows {
                                 ui.horizontal(|ui| {
-                                    ui.add_sized(
-                                        [key_w, 20.],
-                                        egui::Label::new(
-                                            egui::RichText::new(shortcut_label(keys))
-                                                .monospace()
-                                                .size(11.)
-                                                .color(p.text),
-                                        ),
+                                    let (kr, _) = ui.allocate_exact_size(
+                                        egui::vec2(key_w, 20.),
+                                        egui::Sense::hover(),
+                                    );
+                                    let stroke = if p.light {
+                                        egui::Stroke::new(1.0_f32, p.line_subtle)
+                                    } else {
+                                        egui::Stroke::NONE
+                                    };
+                                    ui.painter().rect(
+                                        kr,
+                                        crate::style::R_XS,
+                                        p.chip_bg,
+                                        stroke,
+                                        egui::StrokeKind::Inside,
+                                    );
+                                    ui.painter().text(
+                                        kr.left_center() + egui::vec2(6., 0.),
+                                        egui::Align2::LEFT_CENTER,
+                                        shortcut_label(keys),
+                                        egui::FontId::monospace(10.5),
+                                        p.text,
                                     );
                                     ui.colored_label(p.secondary, crate::i18n::tr(desc));
                                 });
@@ -1233,13 +1492,17 @@ impl Desktop {
                 });
                 ui.add_space(4.);
             }
-            ui.separator();
+            let (sep2, _) = ui.allocate_exact_size(egui::vec2(width, 1.), egui::Sense::hover());
+            ui.painter()
+                .hline(sep2.x_range(), sep2.center().y, (1., p.line_subtle));
             let (bar, _) = ui.allocate_exact_size(
                 egui::vec2(ui.available_width(), 32.),
                 egui::Sense::hover(),
             );
             let btn = bar.with_min_x(bar.right() - 88.);
-            if p.button(ui, btn, "关闭", true, 6, true).clicked() {
+            if p.button(ui, btn, "关闭", true, crate::style::R_SM, true)
+                .clicked()
+            {
                 close_clicked = true;
             }
         });
@@ -1283,6 +1546,7 @@ impl Desktop {
             src_is_raw,
             groups,
             mask_mode,
+            None,
             &toast_prefix,
         )
     }
@@ -1296,9 +1560,46 @@ impl Desktop {
         src_is_raw: bool,
         groups: SyncGroups,
         mask_mode: MaskSyncMode,
+        src_relight_anchor_override: Option<RelightFaceAnchor>,
         toast_prefix: &str,
     ) -> Result<()> {
         let preset = build_filtered_preset(history_label, src.params, src.curves.clone(), groups)?;
+        let sync_relight = groups.beauty_skin && src.params.is_relight_active();
+        let shared_cache = sync_relight
+            .then(|| self.strip.cache.clone().or_else(|| self.worker.cache_handle()))
+            .flatten();
+        let active_index = self.editor.index;
+        let active_info_anchor = self
+            .editor
+            .info
+            .as_ref()
+            .and_then(|info| info.ai_analysis.as_ref())
+            .and_then(|a| a.active_relight_anchor);
+        let src_relight_anchor = if sync_relight {
+            Some(src_relight_anchor_override.unwrap_or_else(|| {
+                if !src.path.as_os_str().is_empty() {
+                    cached_relight_anchor(
+                        shared_cache.as_ref(),
+                        &src.path,
+                        src.params.active_face,
+                    )
+                    .or_else(|| {
+                        active_info_anchor.map(|anchor| RelightFaceAnchor {
+                            anchor,
+                            has_valid_yaw: anchor[3].is_finite(),
+                        })
+                    })
+                    .unwrap_or_else(RelightFaceAnchor::fallback)
+                } else {
+                    RelightFaceAnchor {
+                        anchor: src.params.relight_anchor.unwrap_or(DEFAULT_RELIGHT_ANCHOR),
+                        has_valid_yaw: false,
+                    }
+                }
+            }))
+        } else {
+            None
+        };
         let photos = &mut self
             .doc
             .as_mut()
@@ -1315,9 +1616,35 @@ impl Desktop {
                 .context(crate::i18n::tr("目标照片已移除"))?
                 .clone();
             let before = photo.editor_snapshot();
-            if let Some(report) =
-                apply_sync_to_photo(&mut photo, preset.as_ref(), src, src_is_raw, groups, mask_mode)?
-            {
+            let relight_anchors = if let Some(src_anchor) = src_relight_anchor {
+                let dst_anchor = cached_relight_anchor(
+                    shared_cache.as_ref(),
+                    &photo.path,
+                    photo.params.active_face,
+                )
+                .or_else(|| {
+                    (i == active_index)
+                        .then_some(active_info_anchor)
+                        .flatten()
+                        .map(|anchor| RelightFaceAnchor {
+                            anchor,
+                            has_valid_yaw: anchor[3].is_finite(),
+                        })
+                })
+                .unwrap_or_else(RelightFaceAnchor::fallback);
+                Some((src_anchor, dst_anchor))
+            } else {
+                None
+            };
+            if let Some(report) = apply_sync_to_photo(
+                &mut photo,
+                preset.as_ref(),
+                src,
+                src_is_raw,
+                groups,
+                mask_mode,
+                relight_anchors,
+            )? {
                 total_dropped_cap += report.dropped_capacity_slots;
                 if sample_report.is_none() {
                     sample_report = Some(report);
@@ -1483,33 +1810,73 @@ impl Desktop {
                 .unwrap_or_default();
             let mut confirmed = false;
             let modal = p.dialog(egui::Id::new("remove")).show(ctx, |ui| {
-                ui.set_width(340.);
-                ui.heading(if filename.is_empty() {
+                ui.set_width(360.);
+                ui.spacing_mut().item_spacing = egui::vec2(10., 10.);
+                let title = if filename.is_empty() {
                     crate::i18n::tr("从项目移除照片？").into()
                 } else if crate::i18n::is_en() {
                     format!("Remove \"{filename}\" from project?")
                 } else {
                     format!("从项目移除「{filename}」？")
-                });
-                ui.label(crate::i18n::tr("只移除项目中的照片及编辑记录，磁盘上的原始文件始终保留。"));
-                ui.add_space(6.);
-                ui.horizontal(|ui| {
-                    if ui.button(crate::i18n::tr("取消")).clicked() {
-                        self.workspace.remove = None;
-                    }
-                    if ui
-                        .add_enabled(
-                            !self.editor.is_modal_busy(),
-                            egui::Button::new(
-                                egui::RichText::new(crate::i18n::tr("确认移除")).color(p.danger),
-                            ),
-                        )
-                        .clicked()
-                    {
-                        confirmed = true;
-                    }
-                });
-                if !self.editor.is_modal_busy()
+                };
+                ui.label(
+                    egui::RichText::new(title)
+                        .font(crate::style::medium_font(ui.ctx(), 15.5))
+                        .color(p.text),
+                );
+                ui.label(
+                    egui::RichText::new(crate::i18n::tr(
+                        "只移除项目中的照片及编辑记录，磁盘上的原始文件始终保留。",
+                    ))
+                    .size(12.5)
+                    .color(p.secondary),
+                );
+                ui.add_space(4.);
+                let (bar, _) = ui.allocate_exact_size(
+                    egui::vec2(ui.available_width(), 32.),
+                    egui::Sense::hover(),
+                );
+                let del_w = if crate::i18n::is_en() { 96. } else { 88. };
+                let can_w = if crate::i18n::is_en() { 76. } else { 68. };
+                let del_rect = bar.with_min_x(bar.right() - del_w);
+                let can_rect = egui::Rect::from_min_size(
+                    egui::pos2(del_rect.left() - can_w - 8., bar.top()),
+                    egui::vec2(can_w, 32.),
+                );
+                if p.button(ui, can_rect, "取消", false, crate::style::R_SM, true)
+                    .clicked()
+                {
+                    self.workspace.remove = None;
+                }
+                let enabled = !self.editor.is_modal_busy();
+                let del_resp = ui.interact(
+                    del_rect,
+                    ui.id().with("confirm-remove-btn"),
+                    if enabled {
+                        egui::Sense::click()
+                    } else {
+                        egui::Sense::hover()
+                    },
+                );
+                let fill = if !enabled {
+                    p.muted
+                } else if del_resp.hovered() {
+                    p.danger.gamma_multiply(0.85)
+                } else {
+                    p.danger
+                };
+                ui.painter().rect_filled(del_rect, crate::style::R_SM, fill);
+                ui.painter().text(
+                    del_rect.center(),
+                    egui::Align2::CENTER_CENTER,
+                    crate::i18n::tr("确认移除"),
+                    crate::style::medium_font(ui.ctx(), 13.),
+                    p.on_accent,
+                );
+                if enabled && del_resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                    confirmed = true;
+                }
+                if enabled
                     && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Enter))
                 {
                     confirmed = true;
@@ -1586,17 +1953,41 @@ impl Desktop {
             }
             let mut submit = None;
             let modal = p.dialog(egui::Id::new("sync")).show(ctx, |ui| {
-                ui.set_width(496.);
-                ui.spacing_mut().item_spacing = egui::vec2(10., 8.);
-                ui.heading(crate::i18n::tr("批量同步配置"));
+                let width = 520.;
+                ui.set_width(width);
+                ui.spacing_mut().item_spacing = egui::vec2(10., 10.);
+                let (hdr, _) =
+                    ui.allocate_exact_size(egui::vec2(width, 28.), egui::Sense::hover());
+                ui.painter().text(
+                    hdr.left_center(),
+                    egui::Align2::LEFT_CENTER,
+                    crate::i18n::tr("批量同步设置"),
+                    crate::style::medium_font(ui.ctx(), 16.),
+                    p.text,
+                );
+                if p.icon_button(
+                    ui,
+                    egui::Rect::from_min_size(
+                        egui::pos2(hdr.right() - 26., hdr.center().y - 13.),
+                        egui::vec2(26., 26.),
+                    ),
+                    "x",
+                    "关闭  Esc",
+                )
+                .clicked()
+                {
+                    self.workspace.sync = false;
+                }
+
                 ui.horizontal(|ui| {
                     if let Some(texture) = thumbnail {
                         let (frame, _) =
                             ui.allocate_exact_size(egui::vec2(72., 48.), egui::Sense::hover());
-                        ui.painter().rect_filled(frame, 5, p.stage);
+                        ui.painter()
+                            .rect_filled(frame, crate::style::R_SM, p.gallery_well);
                         let size = texture.size * (frame.size() / texture.size).min_elem();
                         egui::Image::new(texture)
-                            .corner_radius(5)
+                            .corner_radius(crate::style::R_SM)
                             .paint_at(ui, egui::Rect::from_center_size(frame.center(), size));
                     }
                     ui.vertical(|ui| {
@@ -1607,6 +1998,7 @@ impl Desktop {
                                 } else {
                                     format!("源片 · {source_name}")
                                 })
+                                .font(crate::style::medium_font(ui.ctx(), 13.))
                                 .color(p.text),
                             )
                             .truncate(),
@@ -1615,46 +2007,75 @@ impl Desktop {
                         ui.colored_label(p.subtle, batch.selection_label());
                     });
                 });
+
+                let (sep1, _) = ui.allocate_exact_size(egui::vec2(width, 1.), egui::Sense::hover());
+                ui.painter()
+                    .hline(sep1.x_range(), sep1.center().y, (1., p.line_subtle));
+
+                // Section 1: 同步范围
+                ui.label(
+                    egui::RichText::new(crate::i18n::tr("同步范围"))
+                        .font(crate::style::medium_font(ui.ctx(), 12.5))
+                        .color(p.secondary),
+                );
                 let previous_scope = self.workspace.sync_scope;
-                ui.horizontal_wrapped(|ui| {
-                    for scope in BatchScope::SCOPES
-                        .into_iter()
-                        .filter(|&s| s != BatchScope::Current)
-                    {
-                        let (count, hidden) = batch.counts(scope);
-                        let scope_label = crate::i18n::tr(scope.label());
-                        let label = if hidden > 0 {
-                            if crate::i18n::is_en() {
-                                format!("{scope_label} ({count} · {hidden} hidden)")
-                            } else {
-                                format!("{scope_label} ({count} · 隐藏 {hidden})")
-                            }
+                let scopes: Vec<BatchScope> = BatchScope::SCOPES
+                    .into_iter()
+                    .filter(|&s| s != BatchScope::Current)
+                    .collect();
+                let scope_rows = scopes.len().div_ceil(3);
+                let scope_gap = 6.;
+                let scope_cell_w = (width - scope_gap * 2.) / 3.;
+                let (scope_area, _) = ui.allocate_exact_size(
+                    egui::vec2(width, scope_rows as f32 * 30. + (scope_rows - 1) as f32 * scope_gap),
+                    egui::Sense::hover(),
+                );
+                for (i, scope) in scopes.into_iter().enumerate() {
+                    let (count, hidden) = batch.counts(scope);
+                    let scope_label = crate::i18n::tr(scope.label());
+                    let label = if hidden > 0 {
+                        if crate::i18n::is_en() {
+                            format!("{scope_label} ({count} · {hidden} hidden)")
                         } else {
-                            format!("{scope_label} ({count})")
-                        };
-                        ui.add_enabled(
-                            count > 0,
-                            egui::RadioButton::new(self.workspace.sync_scope == scope, label),
-                        )
+                            format!("{scope_label} ({count} · 隐藏 {hidden})")
+                        }
+                    } else {
+                        format!("{scope_label} ({count})")
+                    };
+                    let r = egui::Rect::from_min_size(
+                        egui::pos2(
+                            scope_area.left() + (i % 3) as f32 * (scope_cell_w + scope_gap),
+                            scope_area.top() + (i / 3) as f32 * (30. + scope_gap),
+                        ),
+                        egui::vec2(scope_cell_w, 30.),
+                    );
+                    if p.option_pill(ui, r, &label, self.workspace.sync_scope == scope, count > 0)
                         .clicked()
-                        .then(|| {
-                            self.workspace.sync_scope = scope;
-                        });
+                        && count > 0
+                    {
+                        self.workspace.sync_scope = scope;
                     }
-                });
+                }
                 if self.workspace.sync_scope != previous_scope {
                     self.workspace.sync_hidden = false;
                 }
                 let scope = self.workspace.sync_scope;
                 let (total, hidden) = batch.counts(scope);
                 if hidden > 0 {
-                    ui.checkbox(
+                    let (chk_r, _) =
+                        ui.allocate_exact_size(egui::vec2(width, 24.), egui::Sense::hover());
+                    let chk_label = if crate::i18n::is_en() {
+                        format!("Include {hidden} hidden photo(s)")
+                    } else {
+                        format!("包含 {hidden} 张隐藏照片")
+                    };
+                    p.checkbox(
+                        ui,
+                        chk_r,
+                        ui.id().with("sync-include-hidden"),
                         &mut self.workspace.sync_hidden,
-                        if crate::i18n::is_en() {
-                            format!("Include {hidden} hidden photo(s)")
-                        } else {
-                            format!("包含 {hidden} 张隐藏照片")
-                        },
+                        &chk_label,
+                        true,
                     );
                 } else {
                     self.workspace.sync_hidden = false;
@@ -1666,176 +2087,250 @@ impl Desktop {
                     0
                 };
                 let count = visible + included;
-                ui.separator();
 
-                ui.horizontal(|ui| {
-                    ui.colored_label(p.secondary, crate::i18n::tr("同步参数组"));
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui.small_button(crate::i18n::tr("全不选")).clicked() {
-                            self.workspace.sync_groups = SyncGroups::default();
-                        }
-                        if ui.small_button(crate::i18n::tr("全选")).clicked() {
-                            self.workspace.sync_groups = SyncGroups::all();
-                        }
-                        if ui.small_button(crate::i18n::tr("仅选已改")).clicked() {
-                            self.workspace.sync_groups = counts.default_safe_selection();
-                        }
-                    });
-                });
+                let (sep2, _) = ui.allocate_exact_size(egui::vec2(width, 1.), egui::Sense::hover());
+                ui.painter()
+                    .hline(sep2.x_range(), sep2.center().y, (1., p.line_subtle));
 
-                let group_label = |name: &'static str, n: usize| {
-                    let name = crate::i18n::tr(name);
-                    if n > 0 {
-                        egui::RichText::new(format!("{name} ({n})")).color(p.accent)
-                    } else if crate::i18n::is_en() {
-                        egui::RichText::new(format!("{name} (unchanged)")).color(p.subtle)
-                    } else {
-                        egui::RichText::new(format!("{name} (未改)")).color(p.subtle)
-                    }
-                };
-                let g = &mut self.workspace.sync_groups;
-                ui.horizontal_wrapped(|ui| {
-                    ui.checkbox(&mut g.white_balance, group_label("白平衡", counts.white_balance));
-                    ui.checkbox(&mut g.color, group_label("颜色", counts.color));
-                    ui.checkbox(&mut g.tone, group_label("影调", counts.tone));
-                    ui.checkbox(&mut g.curves, group_label("曲线", counts.curves));
-                    ui.checkbox(&mut g.global, group_label("细节与特效", counts.global));
-                    ui.checkbox(&mut g.local_masks, group_label("局部蒙版", counts.local_masks))
-                        .on_hover_text(crate::i18n::tr(
-                            "同步 AI 主体、背景、天空、渐变与范围蒙版（目标图动态重算；自动跳过手绘笔触与单人蒙版）",
-                        ));
-                });
-                if g.local_masks {
-                    egui::Frame::NONE
-                        .inner_margin(egui::Margin::symmetric(10, 8))
-                        .corner_radius(6)
-                        .fill(p.inset)
-                        .stroke(egui::Stroke::new(1_f32, p.line))
-                        .show(ui, |ui| {
-                            ui.horizontal(|ui| {
-                                ui.colored_label(p.secondary, crate::i18n::tr("蒙版同步策略"));
-                                let seg_w = (ui.available_width() - 6.).max(220.);
-                                let (seg_rect, _) = ui.allocate_exact_size(
-                                    egui::vec2(seg_w, 28.),
-                                    egui::Sense::hover(),
-                                );
-                                ui.painter().rect(
-                                    seg_rect,
-                                    5,
-                                    p.raised,
-                                    egui::Stroke::new(1_f32, p.line),
-                                    egui::StrokeKind::Inside,
-                                );
-                                let inner = seg_rect.shrink(2.);
-                                let half = (inner.width() - 3.) * 0.5;
-                                for (idx, (mode, label, tag)) in [
-                                    (MaskSyncMode::Replace, "替换现有蒙版", "replace"),
-                                    (MaskSyncMode::Append, "叠加保留现有蒙版", "append"),
-                                ]
-                                .into_iter()
-                                .enumerate()
-                                {
-                                    let btn_rect = egui::Rect::from_min_size(
-                                        egui::pos2(
-                                            inner.left() + idx as f32 * (half + 3.),
-                                            inner.top(),
-                                        ),
-                                        egui::vec2(half, inner.height()),
-                                    );
-                                    let resp = ui
-                                        .interact(
-                                            btn_rect,
-                                            ui.id().with(("sync-mask-mode", idx)),
-                                            egui::Sense::click(),
-                                        )
-                                        .on_hover_cursor(egui::CursorIcon::PointingHand);
-                                    let active = self.workspace.sync_mask_mode == mode;
-                                    if active {
-                                        ui.painter().rect(
-                                            btn_rect,
-                                            4,
-                                            p.selected,
-                                            egui::Stroke::new(1_f32, p.accent),
-                                            egui::StrokeKind::Inside,
-                                        );
-                                    } else if resp.hovered() {
-                                        ui.painter().rect_filled(btn_rect, 4, p.hover);
-                                    }
-                                    ui.painter().text(
-                                        btn_rect.center(),
-                                        egui::Align2::CENTER_CENTER,
-                                        crate::i18n::tr(label),
-                                        egui::FontId::proportional(11.5),
-                                        if active {
-                                            p.accent
-                                        } else if resp.hovered() {
-                                            p.text
-                                        } else {
-                                            p.secondary
-                                        },
-                                    );
-                                    if resp.clicked() {
-                                        self.workspace.sync_mask_mode = mode;
-                                        crate::trace::ui_trigger("sync_mask_mode", tag, label);
-                                    }
-                                }
-                            });
-                            let skipped_total =
-                                counts.local_masks_skipped + counts.local_masks_person_skipped;
-                            if skipped_total > 0 {
-                                ui.add_space(4.);
-                                let notice = if crate::i18n::is_en() {
-                                    format!(
-                                        "Note: {skipped_total} hand-brushed/click/single-person mask(s) will be skipped; {} semantic/range mask(s) recompute dynamically on targets.",
-                                        counts.local_masks_syncable
-                                    )
-                                } else {
-                                    format!(
-                                        "提示：将自动跳过 {skipped_total} 个手绘/点选/单人蒙版；{} 个 AI 语义与范围蒙版将在目标图动态重算。",
-                                        counts.local_masks_syncable
-                                    )
-                                };
-                                let resp = ui.colored_label(p.secondary, notice);
-                                if !counts.local_masks_skipped_names.is_empty() {
-                                    let skipped_list = counts.local_masks_skipped_names.join("、");
-                                    resp.on_hover_text(if crate::i18n::is_en() {
-                                        format!("Skipped: {skipped_list}")
-                                    } else {
-                                        format!("跳过列表：{skipped_list}")
-                                    });
-                                }
-                            } else if counts.local_masks_syncable > 0 {
-                                ui.add_space(4.);
-                                ui.colored_label(
-                                    p.subtle,
-                                    crate::i18n::tr(
-                                        "AI 主体、背景、天空、渐变与范围蒙版将在目标照片自动动态重算",
-                                    ),
-                                );
-                            }
-                        });
+                // Section 2: 同步参数组
+                let (hdr_row, _) =
+                    ui.allocate_exact_size(egui::vec2(width, 24.), egui::Sense::hover());
+                ui.painter().text(
+                    hdr_row.left_center(),
+                    egui::Align2::LEFT_CENTER,
+                    crate::i18n::tr("同步参数组"),
+                    crate::style::medium_font(ui.ctx(), 12.5),
+                    p.secondary,
+                );
+                let bw_none = if crate::i18n::is_en() { 54. } else { 52. };
+                let bw_all = if crate::i18n::is_en() { 44. } else { 44. };
+                let bw_mod = if crate::i18n::is_en() { 96. } else { 68. };
+                let r_none = egui::Rect::from_min_size(
+                    egui::pos2(hdr_row.right() - bw_none, hdr_row.top()),
+                    egui::vec2(bw_none, 24.),
+                );
+                let r_all = egui::Rect::from_min_size(
+                    egui::pos2(r_none.left() - bw_all - 6., hdr_row.top()),
+                    egui::vec2(bw_all, 24.),
+                );
+                let r_mod = egui::Rect::from_min_size(
+                    egui::pos2(r_all.left() - bw_mod - 6., hdr_row.top()),
+                    egui::vec2(bw_mod, 24.),
+                );
+                if crate::widgets::button(
+                    ui,
+                    r_mod,
+                    "",
+                    "仅选已改",
+                    "",
+                    crate::widgets::Look::Box,
+                )
+                .clicked()
+                {
+                    self.workspace.sync_groups = counts.default_safe_selection();
                 }
-                ui.horizontal_wrapped(|ui| {
-                    ui.checkbox(
+                if crate::widgets::button(ui, r_all, "", "全选", "", crate::widgets::Look::Box)
+                    .clicked()
+                {
+                    self.workspace.sync_groups = SyncGroups::all();
+                }
+                if crate::widgets::button(ui, r_none, "", "全不选", "", crate::widgets::Look::Box)
+                    .clicked()
+                {
+                    self.workspace.sync_groups = SyncGroups::default();
+                }
+
+                let g = &mut self.workspace.sync_groups;
+                let items: [(&'static str, usize, &mut bool, &'static str); 9] = [
+                    ("白平衡", counts.white_balance, &mut g.white_balance, ""),
+                    ("颜色", counts.color, &mut g.color, ""),
+                    ("影调", counts.tone, &mut g.tone, ""),
+                    ("曲线", counts.curves, &mut g.curves, ""),
+                    ("细节与特效", counts.global, &mut g.global, ""),
+                    (
+                        "局部蒙版",
+                        counts.local_masks,
+                        &mut g.local_masks,
+                        "同步 AI 主体、背景、天空、渐变与范围蒙版（目标图动态重算；自动跳过手绘笔触与单人蒙版）",
+                    ),
+                    (
+                        "美肤去瑕与 3D 打光",
+                        counts.beauty_skin,
                         &mut g.beauty_skin,
-                        group_label("人像美肤与去瑕", counts.beauty_skin),
-                    )
-                    .on_hover_text(crate::i18n::tr(
-                        "磨皮、祛斑祛痘、祛纹、眼部、牙齿、头发柔顺/去碎发、手足美化、衣服去褶皱",
-                    ));
-                    ui.checkbox(
+                        "磨皮、祛斑祛痘、祛纹、眼部、牙齿、头发柔顺/去碎发、手足美化、衣服去褶皱、3D 人像打光",
+                    ),
+                    (
+                        "妆容与发色",
+                        counts.beauty_makeup,
                         &mut g.beauty_makeup,
-                        group_label("妆容与发色", counts.beauty_makeup),
-                    )
-                    .on_hover_text(crate::i18n::tr("妆容主题/口红/腮红/美瞳、发色、眼神光"));
-                    ui.checkbox(
+                        "妆容主题/口红/腮红/美瞳、发色、眼神光",
+                    ),
+                    (
+                        "面部重塑与美体",
+                        counts.beauty_reshape,
                         &mut g.beauty_reshape,
-                        group_label("面部重塑与美体", counts.beauty_reshape),
-                    )
-                    .on_hover_text(crate::i18n::tr(
                         "瘦脸、五官微调与美体塑形（不同人物/角度建议按需勾选）",
-                    ));
-                });
+                    ),
+                ];
+                let card_gap = 8.;
+                let card_w = (width - card_gap) * 0.5;
+                let card_h = 34.;
+                let card_rows = items.len().div_ceil(2);
+                let (grid_rect, _) = ui.allocate_exact_size(
+                    egui::vec2(
+                        width,
+                        card_rows as f32 * card_h + (card_rows - 1) as f32 * card_gap,
+                    ),
+                    egui::Sense::hover(),
+                );
+                for (i, (name, n, checked, tip)) in items.into_iter().enumerate() {
+                    let card_r = egui::Rect::from_min_size(
+                        egui::pos2(
+                            grid_rect.left() + (i % 2) as f32 * (card_w + card_gap),
+                            grid_rect.top() + (i / 2) as f32 * (card_h + card_gap),
+                        ),
+                        egui::vec2(card_w, card_h),
+                    );
+                    let active = *checked;
+                    let fill = if active {
+                        p.chip_selected_bg
+                    } else {
+                        p.chip_bg
+                    };
+                    let stroke = if active {
+                        egui::Stroke::new(1.0_f32, p.chip_selected_border)
+                    } else if p.light {
+                        egui::Stroke::new(1.0_f32, p.line_subtle)
+                    } else {
+                        egui::Stroke::NONE
+                    };
+                    ui.painter().rect(
+                        card_r,
+                        crate::style::R_SM,
+                        fill,
+                        stroke,
+                        egui::StrokeKind::Inside,
+                    );
+                    let inner_r = card_r.shrink2(egui::vec2(10., 0.));
+                    let resp = p.checkbox(
+                        ui,
+                        inner_r,
+                        ui.id().with(("sync-group-card", i)),
+                        checked,
+                        "",
+                        true,
+                    );
+                    if !tip.is_empty() {
+                        resp.on_hover_text(crate::i18n::tr(tip));
+                    }
+                    let title_font = if active {
+                        crate::style::medium_font(ui.ctx(), 12.5)
+                    } else {
+                        egui::FontId::proportional(12.5)
+                    };
+                    let title_fg = if active || n > 0 {
+                        p.text
+                    } else {
+                        p.secondary
+                    };
+                    ui.painter().text(
+                        egui::pos2(inner_r.left() + 24., card_r.center().y),
+                        egui::Align2::LEFT_CENTER,
+                        crate::i18n::tr(name),
+                        title_font,
+                        title_fg,
+                    );
+                    let (badge_text, badge_font, badge_fg) = if n > 0 {
+                        (
+                            format!("{n}"),
+                            crate::style::medium_font(ui.ctx(), 11.5),
+                            p.accent,
+                        )
+                    } else {
+                        (
+                            if crate::i18n::is_en() {
+                                "(unchanged)".into()
+                            } else {
+                                "(未改)".into()
+                            },
+                            egui::FontId::proportional(11.),
+                            p.muted,
+                        )
+                    };
+                    ui.painter().text(
+                        egui::pos2(inner_r.right(), card_r.center().y),
+                        egui::Align2::RIGHT_CENTER,
+                        badge_text,
+                        badge_font,
+                        badge_fg,
+                    );
+                }
+
+                if g.local_masks {
+                    let (mode_row, _) =
+                        ui.allocate_exact_size(egui::vec2(width, 30.), egui::Sense::hover());
+                    ui.painter().text(
+                        mode_row.left_center(),
+                        egui::Align2::LEFT_CENTER,
+                        crate::i18n::tr("蒙版同步策略"),
+                        egui::FontId::proportional(12.),
+                        p.secondary,
+                    );
+                    let seg_r = egui::Rect::from_min_max(
+                        egui::pos2(mode_row.left() + 92., mode_row.top()),
+                        mode_row.right_bottom(),
+                    );
+                    let mut mode_idx = match self.workspace.sync_mask_mode {
+                        MaskSyncMode::Replace => 0,
+                        MaskSyncMode::Append => 1,
+                    };
+                    if p.segmented(
+                        ui,
+                        seg_r,
+                        ui.id().with("sync-mask-mode"),
+                        &["替换现有蒙版", "叠加保留现有蒙版"],
+                        &mut mode_idx,
+                    ) {
+                        let (next_mode, tag, label) = if mode_idx == 0 {
+                            (MaskSyncMode::Replace, "replace", "替换现有蒙版")
+                        } else {
+                            (MaskSyncMode::Append, "append", "叠加保留现有蒙版")
+                        };
+                        self.workspace.sync_mask_mode = next_mode;
+                        crate::trace::ui_trigger("sync_mask_mode", tag, label);
+                    }
+                    let skipped_total =
+                        counts.local_masks_skipped + counts.local_masks_person_skipped;
+                    if skipped_total > 0 {
+                        let notice = if crate::i18n::is_en() {
+                            format!(
+                                "Note: {skipped_total} hand-brushed/click/single-person mask(s) will be skipped; {} semantic/range mask(s) recompute dynamically on targets.",
+                                counts.local_masks_syncable
+                            )
+                        } else {
+                            format!(
+                                "提示：将自动跳过 {skipped_total} 个手绘/点选/单人蒙版；{} 个 AI 语义与范围蒙版将在目标图动态重算。",
+                                counts.local_masks_syncable
+                            )
+                        };
+                        let resp = ui.colored_label(p.secondary, notice);
+                        if !counts.local_masks_skipped_names.is_empty() {
+                            let skipped_list = counts.local_masks_skipped_names.join("、");
+                            resp.on_hover_text(if crate::i18n::is_en() {
+                                format!("Skipped: {skipped_list}")
+                            } else {
+                                format!("跳过列表：{skipped_list}")
+                            });
+                        }
+                    } else if counts.local_masks_syncable > 0 {
+                        ui.colored_label(
+                            p.subtle,
+                            crate::i18n::tr(
+                                "AI 主体、背景、天空、渐变与范围蒙版将在目标照片自动动态重算",
+                            ),
+                        );
+                    }
+                }
                 if counts.has_unmodified_checked(*g) {
                     ui.colored_label(
                         p.warning,
@@ -1843,7 +2338,10 @@ impl Desktop {
                     );
                 }
 
-                ui.separator();
+                let (sep3, _) = ui.allocate_exact_size(egui::vec2(width, 1.), egui::Sense::hover());
+                ui.painter()
+                    .hline(sep3.x_range(), sep3.center().y, (1., p.line_subtle));
+
                 let summary_line = if included > 0 {
                     if crate::i18n::is_en() {
                         format!("{visible} visible · {included} hidden · Syncing {count} total")
@@ -1855,13 +2353,17 @@ impl Desktop {
                 } else {
                     format!("最终同步 {count} 张")
                 };
-                ui.label(summary_line);
+                ui.label(
+                    egui::RichText::new(summary_line)
+                        .font(crate::style::medium_font(ui.ctx(), 12.5))
+                        .color(p.text),
+                );
                 ui.horizontal(|ui| {
                     ui.colored_label(p.subtle, crate::i18n::tr("目标"));
                     if count == 0 {
                         ui.colored_label(p.subtle, crate::i18n::tr("暂无照片"));
                     }
-                    let width = if count == 1 { 420. } else { 156. };
+                    let preview_w = if count == 1 { 420. } else { 156. };
                     for index in batch
                         .preview(scope, self.workspace.sync_hidden)
                         .into_iter()
@@ -1869,7 +2371,7 @@ impl Desktop {
                     {
                         let path = &doc.project.photos[index].path;
                         let name = path.file_name().unwrap_or_default().to_string_lossy();
-                        ui.add_sized([width, 20.], egui::Label::new(name.as_ref()).truncate())
+                        ui.add_sized([preview_w, 20.], egui::Label::new(name.as_ref()).truncate())
                             .on_hover_text(path.display().to_string());
                     }
                     if count > 2 {
@@ -1889,23 +2391,26 @@ impl Desktop {
                 } else if !any_group {
                     ui.colored_label(p.warning, crate::i18n::tr("请选择至少一组参数"));
                 }
-                ui.add_space(4.);
+                ui.add_space(2.);
                 let (footer, _) = ui.allocate_exact_size(
-                    egui::vec2(ui.available_width(), 36.),
+                    egui::vec2(ui.available_width(), 34.),
                     egui::Sense::hover(),
                 );
                 let action = footer.with_min_x(footer.right() - 108.);
                 let cancel = footer
                     .with_min_x(action.left() - 88.)
                     .with_max_x(action.left() - 10.);
-                if p.button(ui, cancel, "取消", false, 6, true).clicked() {
+                if p.button(ui, cancel, "取消", false, crate::style::R_SM, true)
+                    .clicked()
+                {
                     self.workspace.sync = false;
                 }
                 let enabled = count > 0 && any_group && !self.editor.is_modal_busy();
                 let enter_submit = enabled
                     && !crate::widgets::editing_text(ui.ctx())
                     && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Enter));
-                if (p.button(ui, action, "开始同步", true, 6, enabled)
+                if (p
+                    .button(ui, action, "开始同步", true, crate::style::R_SM, enabled)
                     .on_hover_text(if crate::i18n::is_en() {
                         format!("Sync to {count} photo(s)  Enter")
                     } else {
@@ -1935,5 +2440,66 @@ impl Desktop {
                 self.workspace.sync_scope = Default::default();
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod relight_sync_tests {
+    use super::*;
+
+    #[test]
+    fn beauty_skin_sync_counts_and_reanchors_relight() {
+        let base = AdjustParams::default();
+        let mut inactive = AdjustParams::default();
+        inactive.relight_amount = 80.0;
+        inactive.relight_ambient = 45.0;
+        inactive.relight_enabled = false;
+        assert!(!inactive.is_relight_active());
+        assert_eq!(count_beauty_skin_diffs(&inactive, &base), 0);
+
+        inactive.relight_enabled = true;
+        inactive.relight_amount = 0.0;
+        assert!(!inactive.is_relight_active());
+        assert_eq!(count_beauty_skin_diffs(&inactive, &base), 0);
+
+        let mut src = AdjustParams::default();
+        pm_engine::apply_relight_preset(&mut src, 1);
+        let init_az = src.relight_lights[0].azimuth;
+        assert!(count_beauty_skin_diffs(&src, &base) >= 3);
+
+        let mut dst = AdjustParams::default();
+        copy_beauty_skin(&mut dst, &src);
+        assert!(dst.is_relight_active());
+        assert_eq!(dst.relight_preset, 1);
+
+        let src_anchor = RelightFaceAnchor {
+            anchor: [0.48, 0.40, 0.42, -20.0],
+            has_valid_yaw: true,
+        };
+        let dst_anchor = RelightFaceAnchor {
+            anchor: [0.52, 0.24, 0.14, 16.0],
+            has_valid_yaw: true,
+        };
+        apply_relight_semantic_sync(&mut dst, src_anchor, dst_anchor, &src.crop);
+        assert_eq!(dst.relight_anchor, Some([0.52, 0.24, 0.14, 16.0]));
+        assert!((dst.relight_lights[0].azimuth - (init_az + 18.0)).abs() < 1e-4);
+
+        let mut flipped_dst = AdjustParams::default();
+        copy_beauty_skin(&mut flipped_dst, &src);
+        flipped_dst.crop.flip_h = true;
+        apply_relight_semantic_sync(&mut flipped_dst, src_anchor, dst_anchor, &src.crop);
+        // dst yaw = -16.0 when flipped_h, src yaw = -20.0 => delta = +2.0 deg
+        assert!((flipped_dst.relight_lights[0].azimuth - (init_az + 2.0)).abs() < 1e-4);
+
+        let mut fallback_dst = AdjustParams::default();
+        copy_beauty_skin(&mut fallback_dst, &src);
+        apply_relight_semantic_sync(
+            &mut fallback_dst,
+            src_anchor,
+            RelightFaceAnchor::fallback(),
+            &src.crop,
+        );
+        assert_eq!(fallback_dst.relight_anchor, Some([0.5, 0.42, 0.35, 0.0]));
+        assert!((fallback_dst.relight_lights[0].azimuth - init_az).abs() < 1e-4);
     }
 }

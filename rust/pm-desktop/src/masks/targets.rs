@@ -814,16 +814,30 @@ impl Masks {
                 "重识别"
             }
             Analysis::Failed(message) => {
-                label(
-                    ui,
-                    status,
-                    "人物与背景识别失败",
-                    11.,
-                    ui.visuals().error_fg_color,
-                );
-                if !message.is_empty() {
+                let is_vram = message.contains("physical free")
+                    || message.contains("DegradeToCpu")
+                    || message.to_ascii_lowercase().contains("out of memory");
+                let summary = if is_vram {
+                    "显存不足，识别未完成"
+                } else {
+                    "人物与背景识别失败"
+                };
+                label(ui, status, summary, 11., ui.visuals().error_fg_color);
+                let tip = if is_vram {
+                    let base = crate::i18n::tr(
+                        "当前可用 GPU 显存低于安全预留水位，请关闭其他占用显存的程序后点击「重试」",
+                    );
+                    if message.is_empty() {
+                        base.to_owned()
+                    } else {
+                        format!("{base}\n{message}")
+                    }
+                } else {
+                    message.clone()
+                };
+                if !tip.is_empty() {
                     ui.interact(status, ui.id().with("analysis-error"), egui::Sense::hover())
-                        .on_hover_text(message.as_str());
+                        .on_hover_text(tip);
                 }
                 "重试"
             }

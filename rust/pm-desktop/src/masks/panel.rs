@@ -10,7 +10,7 @@ use crate::{
     layout::INSPECTOR_CONTENT,
 };
 use anyhow::Result;
-use egui::{self, Rect, Ui, UiBuilder, Vec2};
+use egui::{self, Color32, Rect, Ui, UiBuilder, Vec2};
 use pm_engine::project::PhotoEntry;
 
 impl Masks {
@@ -196,11 +196,20 @@ impl Masks {
         }
         let Some(i) = self.selected else { return false };
         ui.push_id(("card", i), |ui| {
+            let stroke = if palette.light {
+                (1., palette.line_subtle)
+            } else {
+                (0., Color32::TRANSPARENT)
+            };
             egui::Frame::NONE
                 .inner_margin(10)
-                .corner_radius(8)
-                .fill(palette.inset)
-                .stroke((1., palette.line))
+                .corner_radius(crate::style::R_MD)
+                .fill(if palette.light {
+                    palette.raised
+                } else {
+                    palette.chip_bg
+                })
+                .stroke(stroke)
                 .show(ui, |ui| {
                     self.card(ui, photo, i, &mut doc.slots[i], free, edit)
                 })

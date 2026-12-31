@@ -149,7 +149,9 @@ impl Session {
                 self.config.retouch_models_dir.as_deref(),
             );
         let needs_eye_mesh = !context.neutral && recipe.params.eyelight_params()?.active();
-        let required = needs_features || needs_eye_mesh || (needs_geometry && self.config.models_dir.is_some())
+        let needs_relight = !context.neutral && recipe.params.is_relight_active();
+        let required = needs_features || needs_eye_mesh
+            || ((needs_geometry || needs_relight) && self.config.models_dir.is_some())
             || (!context.neutral && crate::masks::skin_texture::requested(&recipe.params));
         if needs_features {
             retouch::validate_feature_geometry(&recipe.params)?;
