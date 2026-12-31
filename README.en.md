@@ -182,7 +182,7 @@ Commercial portrait retouchers charge per-photo cloud credits and upload client 
 
 ## Fast, native, private
 
-- **Pure native desktop**: Written in **Rust** with **egui / winit** and **wgpu** compute/render pipelines (Vulkan on Linux, Metal on macOS, DirectX 12 / Vulkan on Windows). No Electron, no browser engine overhead.
+- **Pure native desktop**: Written in **Rust** with **egui / winit** and **wgpu** compute/render pipelines (Vulkan on Linux, Metal on macOS, DirectX 12 / Vulkan on Windows) for low memory footprint and instant response.
 - **Smart local acceleration**: AI inference defaults to `Auto` — CUDA on Linux/Windows, CoreML on macOS, with seamless fallback to multi-threaded CPU. Set `PM_AI_CPU=1` to run AI on CPU while keeping GPU rendering active.
 - **100% local-first**: No sign-in, no cloud storage, no per-image credits, no subscription, zero telemetry. Your RAW files and client portraits never leave your disk.
 
@@ -337,7 +337,7 @@ models/
   pm-desktop                          ── Native egui / winit cross-platform darkroom workbench
 ```
 
-- **Technical documentation**: [`docs/README.md`](docs/README.md) ([UI sessions](docs/technical/ui-sessions.md), [inference pipeline](docs/technical/inference-pipeline.md), [phase-one verification](docs/technical/phase-one.md)).
+- **Technical documentation**: [`docs/README.md`](docs/README.md) ([architecture](docs/technical/architecture.md), [inference pipeline](docs/technical/inference-pipeline.md), [model training methods](docs/technical/model-training.md), [UI sessions](docs/technical/ui-sessions.md), [verification & RAW benchmarks](docs/technical/phase-one.md)).
 - **Model contracts &amp; open training guides**: [`ml/README.md`](ml/README.md) and [`ml/models/`](ml/models/) (repository rules in [`AGENTS.md`](AGENTS.md); this git repo never ships images, private labels, or model weights).
 - **Official website**: [`website/`](website/index.html) (auto-deployed to [pixmaster.art](https://pixmaster.art/) via GitHub Pages).
 

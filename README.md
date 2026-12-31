@@ -182,7 +182,7 @@ PixelMaster Studio 首先是一套面向真实拍摄工作流的无损 RAW 暗�
 
 ## 原生、极速、隐私优先
 
-- **纯原生桌面端**：基于 **Rust + egui + winit** 与 **wgpu**（Linux Vulkan / macOS Metal / Windows DirectX 12 & Vulkan），无 Electron 或浏览器壳体内存负担。
+- **纯原生桌面端**：基于 **Rust + egui + winit** 与 **wgpu**（Linux Vulkan / macOS Metal / Windows DirectX 12 & Vulkan），轻量低内存、即时响应。
 - **自适应本地加速**：AI 推理默认 `Auto` 模式，Linux / Windows 自动匹配 CUDA、macOS 尝试 CoreML，加速后端不可用时无感回退多线程 CPU；设置 `PM_AI_CPU=1` 可强制纯 CPU 推理同时保留 GPU 渲染。
 - **100% 本地离线**：免注册、免登录、无云端上传、无按张计费、无遥测收集，所有 RAW 客片始终留在你的本地硬盘。
 
@@ -337,7 +337,7 @@ models/
   pm-desktop                          ── 原生 egui / winit 跨平台暗室工作台
 ```
 
-- **公开技术文档**：[`docs/README.md`](docs/README.md)（[照片会话与工具接入](docs/technical/ui-sessions.md) · [推理管线设计](docs/technical/inference-pipeline.md) · [原生一期验收方法](docs/technical/phase-one.md)）。
+- **公开技术文档**：[`docs/README.md`](docs/README.md)（[工作区与 GPU 架构](docs/technical/architecture.md) · [推理管线设计](docs/technical/inference-pipeline.md) · [模型训练算法](docs/technical/model-training.md) · [照片会话与工具接入](docs/technical/ui-sessions.md) · [功能验收与 RAW 时序基准](docs/technical/phase-one.md)）。
 - **模型合同与公开训练指引**：[`ml/README.md`](ml/README.md) 与 [`ml/models/`](ml/models/)；项目目录规范见 [`AGENTS.md`](AGENTS.md)。本源码仓库不包含原始图片、私有标注或模型权重。
 - **官方网站源码**：[`website/`](website/index.html)（推送 `main` 时自动部署至 [pixmaster.art](https://pixmaster.art/)）。
 
