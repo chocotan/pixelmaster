@@ -164,6 +164,7 @@ impl Display {
         &mut self,
         worker: &Worker,
         photo: &PhotoEntry,
+        cached_doc: Option<&pm_render_contract::CustomMaskDocument>,
         target: Target,
         size: RenderExtent,
     ) -> Result<Option<egui::TextureId>> {
@@ -186,7 +187,7 @@ impl Display {
         });
         if (texture.width(), texture.height()) != (width, height) {
             let replacement = texture_for_size(&self.gpu.device, width, height);
-            if !worker.grade(target, photo, &replacement, &self.gpu, &mut self.warp)? {
+            if !worker.grade(target, photo, cached_doc, &replacement, &self.gpu, &mut self.warp)? {
                 return Ok(None);
             }
             self.gpu
@@ -199,7 +200,7 @@ impl Display {
                     *id,
                 );
             *texture = replacement;
-        } else if !worker.grade(target, photo, texture, &self.gpu, &mut self.warp)? {
+        } else if !worker.grade(target, photo, cached_doc, texture, &self.gpu, &mut self.warp)? {
             return Ok(None);
         }
         if !target.original && target.region.is_none() {

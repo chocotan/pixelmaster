@@ -7,16 +7,18 @@ pub enum BatchScope {
     #[default]
     VisibleSelected,
     Selected,
+    Picked,
     Filtered,
     Following,
     All,
 }
 
 impl BatchScope {
-    pub const SCOPES: [Self; 6] = [
+    pub const SCOPES: [Self; 7] = [
         Self::Current,
         Self::VisibleSelected,
         Self::Selected,
+        Self::Picked,
         Self::Filtered,
         Self::Following,
         Self::All,
@@ -27,6 +29,7 @@ impl BatchScope {
             Self::Current => "当前照片",
             Self::VisibleSelected => "仅可见已选",
             Self::Selected => "已选照片",
+            Self::Picked => "全部留用",
             Self::Filtered => "当前筛选结果",
             Self::Following => "当前照片之后",
             Self::All => "全工程",
@@ -34,13 +37,17 @@ impl BatchScope {
     }
 }
 
+#[derive(Clone, Copy)]
 pub struct BatchView<'a> {
+    doc: &'a Document,
     view: &'a View,
     selected: &'a [usize],
     total: usize,
     active: usize,
     active_selected: bool,
     hidden_selected: usize,
+    picked_total: usize,
+    picked_hidden: usize,
     exclude_source: bool,
 }
 
@@ -71,15 +78,28 @@ impl Filmstrip {
         count
     }
 
-    pub fn batch(&mut self, doc: &Document, active: usize) -> BatchView<'_> {
+    pub fn batch<'a>(&'a mut self, doc: &'a Document, active: usize) -> BatchView<'a> {
         let hidden_selected = self.hidden_selected(doc);
+        let mut picked_total = 0usize;
+        let mut picked_hidden = 0usize;
+        for i in 0..doc.project.photos.len() {
+            if super::Flag::get(doc, i) == super::Flag::Picked {
+                picked_total += 1;
+                if self.view.position(i).is_none() {
+                    picked_hidden += 1;
+                }
+            }
+        }
         BatchView {
+            doc,
             view: &self.view,
             selected: &self.selected,
             total: doc.project.photos.len(),
             active,
             active_selected: self.selected.binary_search(&active).is_ok(),
             hidden_selected,
+            picked_total,
+            picked_hidden,
             exclude_source: false,
         }
     }
@@ -175,6 +195,7 @@ impl BatchView<'_> {
     /// Candidate count and hidden subset, excluding the source only when present.
     pub fn counts(&self, scope: BatchScope) -> (usize, usize) {
         let visible = self.view.visible.len();
+        let active_is_picked = super::Flag::get(self.doc, self.active) == super::Flag::Picked;
         let (count, hidden, contains_active) = match scope {
             BatchScope::Current => (1, usize::from(self.active_hidden()), true),
             BatchScope::VisibleSelected => (
@@ -187,6 +208,7 @@ impl BatchView<'_> {
                 self.hidden_selected,
                 self.active_selected,
             ),
+            BatchScope::Picked => (self.picked_total, self.picked_hidden, active_is_picked),
             BatchScope::Filtered => (visible, 0, !self.active_hidden()),
             BatchScope::Following => (self.following().len(), 0, false),
             BatchScope::All => (self.total, self.total - visible, true),
@@ -227,20 +249,25 @@ impl BatchView<'_> {
         scope: BatchScope,
         include_hidden: bool,
     ) -> impl Iterator<Item = usize> + '_ {
-        let candidates: &[usize] = match scope {
-            BatchScope::Current => std::slice::from_ref(&self.active),
-            BatchScope::VisibleSelected | BatchScope::Selected => self.selected,
-            BatchScope::Filtered | BatchScope::All => &self.view.visible,
-            BatchScope::Following => self.following(),
+        let (candidates, all_range): (&[usize], Option<std::ops::Range<usize>>) = match scope {
+            BatchScope::Current => (std::slice::from_ref(&self.active), None),
+            BatchScope::VisibleSelected | BatchScope::Selected => (self.selected, None),
+            BatchScope::Picked => (&[], Some(0..self.total)),
+            BatchScope::Filtered | BatchScope::All => (&self.view.visible, None),
+            BatchScope::Following => (self.following(), None),
         };
         let hidden = if scope == BatchScope::All && include_hidden {
             self.total
         } else {
             0
         };
+        let doc = self.doc;
         candidates
             .iter()
             .copied()
+            .chain(all_range.into_iter().flatten().filter(move |&i| {
+                scope != BatchScope::Picked || super::Flag::get(doc, i) == super::Flag::Picked
+            }))
             .filter(move |&i| {
                 (include_hidden && scope != BatchScope::VisibleSelected)
                     || self.view.position(i).is_some()

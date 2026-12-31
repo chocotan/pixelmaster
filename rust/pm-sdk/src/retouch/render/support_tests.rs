@@ -172,9 +172,9 @@ fn cpu_output_fallback_resizes_crop_and_l3_without_resizing_cache() -> Result<()
     let base = Frame { width: 5, height: 7, rgba: (0..140).map(|i| (i * 17) as u8).collect(), gpu_ms: 0.0, mip: 0 };
     session.retouch.caches[View::Preview.slot()] = Some(Cache {
         key: String::new(), geom_key: String::new(), mask_key: String::new(),
-        non_face_l1_key: String::new(), origin: [0, 0], base: duplicate(&base),
+        non_face_l1_key: String::new(), origin: [0, 0], base_id: next_retouch_buffer_id(), base: duplicate(&base),
         stages: std::array::from_fn(|_| None), features: None, skin_masks: [None, None],
-        composed_l2: None, base_rgb_f32: None, roi_inputs: HashMap::new(), native_hd_roi_inputs: HashMap::new(), roi_masks: HashMap::new(),
+        composed_l2_id: 0, composed_l2: None, composed_l2_prefix: None, base_rgb_f32: None, roi_inputs: HashMap::new(), native_hd_roi_inputs: HashMap::new(), roi_masks: HashMap::new(),
     });
     let live = Frame { width: 3, height: 5, rgba: (0..60).map(|i| (i * 31) as u8).collect(), gpu_ms: 0.0, mip: 0 };
     for l3 in [None, Some(live)] {
@@ -300,6 +300,7 @@ fn enlarged_display_reuses_exact_model_endpoint_and_projects_only_its_correction
     let tag = stage.gpu_tag;
     cache.stages[StageId::Plump.index()] = Some(stage);
     cache.composed_l2 = None;
+    cache.composed_l2_prefix = None;
     let canonical = session.render_retouch_models_for_target(
         &recipe, &recipe.params, View::Preview, false, Some((cw, ch)),
     )?;

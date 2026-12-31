@@ -23,6 +23,29 @@ pub(crate) fn structured_hash(value: &impl Serialize) -> Result<u64> {
     value.serialize(&mut state)?;
     Ok(state.0.finish())
 }
+/// Zero-allocation 256-bit in-memory cache key derived from 4 domain-separated typed hashes.
+pub(crate) fn fast_digest_32(domain: &str, version: u32, value: &impl Serialize) -> Result<[u8; 32]> {
+    let mut out = [0u8; 32];
+    for lane in 0u64..4 {
+        let mut state = State(DefaultHasher::new());
+        state.text(250, domain.as_bytes());
+        state.word(251, u64::from(version));
+        state.word(252, lane);
+        value.serialize(&mut state)?;
+        let h = state.0.finish();
+        out[(lane as usize) * 8..(lane as usize + 1) * 8].copy_from_slice(&h.to_le_bytes());
+    }
+    Ok(out)
+}
+pub(crate) fn fast_artifact_key(
+    domain: &str,
+    version: u32,
+    value: &impl Serialize,
+) -> Result<crate::execution::ArtifactKey> {
+    Ok(crate::execution::ArtifactKey(fast_digest_32(
+        domain, version, value,
+    )?))
+}
 /// Recipe identity canonicalizes local-curve map order before hashing typed values.
 pub(crate) fn recipe_hash(recipe: &crate::Recipe) -> Result<u64> {
     let crate::Recipe {

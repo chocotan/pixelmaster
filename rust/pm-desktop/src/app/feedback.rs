@@ -243,6 +243,7 @@ enum PopoverCommand {
 impl Desktop {
     pub(super) fn notify(&mut self, message: impl Into<String>) {
         self.notice = message.into();
+        self.notice_until = Some(Instant::now() + std::time::Duration::from_millis(3200));
     }
 
     pub(super) fn running_task_count(&self) -> usize {

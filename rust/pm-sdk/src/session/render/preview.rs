@@ -9,10 +9,23 @@ impl Session {
         let uses_analysis = dir.is_some() || base_uses_analysis(recipe)
             || self.doc.analysis.as_ref().is_some_and(|a| !a.retouch_patches.is_empty());
         let provenance = self.render_preview_material_identity(&recipe.params, dir, uses_analysis)?;
-        let encoded = serde_json::to_vec(&(recipe, out_w, out_h, options.max_width, options.max_height,
-            options.neutral_compare, self.doc.gingiva.revision(), self.doc.hair.cache_key()))?;
-        let key = execution::ArtifactKey::new("render/base-preview", 2, &[&provenance.0, &encoded]);
-        Ok(key.0.iter().map(|v| format!("{v:02x}")).collect())
+        let recipe_hash = crate::structured_hash::recipe_hash(recipe)?;
+        let key = crate::structured_hash::fast_digest_32(
+            "render/base-preview",
+            2,
+            &(
+                provenance.0,
+                recipe_hash,
+                out_w,
+                out_h,
+                options.max_width,
+                options.max_height,
+                options.neutral_compare,
+                self.doc.gingiva.revision(),
+                self.doc.hair.cache_key(),
+            ),
+        )?;
+        Ok(format!("{:032x}", u128::from_le_bytes(key[..16].try_into().unwrap())))
     }
 }
 
@@ -73,6 +86,9 @@ pub(super) fn cached_base(session: &Session, key: Option<&str>, expected: (u32, 
 }
 
 pub(super) fn base_lookup(session: &Session, key: Option<&str>, extent: (u32, u32), hit: bool) -> Option<usize> {
+    if !cfg!(test) {
+        return None;
+    }
     key.map(|key| command_cache(session, execution::MaterialLookup {
         request: execution::LookupRequest::Native { store: "render/base-preview", key: serde_json::json!({
             "key": key, "extent": [extent.0, extent.1], "format": "rgba8", "quality": "Exact"}) },
@@ -82,6 +98,13 @@ pub(super) fn base_lookup(session: &Session, key: Option<&str>, extent: (u32, u3
 
 pub(super) fn base_ready(session: &Session, lookup: Option<usize>, key: Option<&str>, frame: &pm_engine::Frame,
     id: execution::ArtifactId, hit: bool) -> StageState {
+    if !cfg!(test) {
+        return StageState::Ready {
+            access: if hit { CacheAccess::Hit } else { CacheAccess::Produced },
+            artifact: id,
+            producer: "render/base-and-overlays",
+        };
+    }
     let observation = execution::request_observation(session);
     let output = execution::MaterialIdentity::Native { artifact: Some(id), descriptor: serde_json::json!({
         "key": key, "extent": [frame.width, frame.height], "format": "rgba8", "boundary": "baseAndOverlays"}) };

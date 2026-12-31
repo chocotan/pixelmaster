@@ -102,6 +102,9 @@ pub(super) fn point_color_section(
     for (idx, &(name, rgb)) in QUICK_SWATCH_TARGETS.iter().enumerate() {
         let r = cell(chip_row, idx, QUICK_SWATCH_TARGETS.len());
         let resp = hit(ui, r).on_hover_text(tr(name));
+        resp.widget_info(|| {
+            egui::WidgetInfo::labeled(egui::WidgetType::Button, ui.is_enabled(), tr(name))
+        });
         let fill = if resp.hovered() && can_add {
             palette.hover
         } else {

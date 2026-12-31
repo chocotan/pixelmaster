@@ -160,6 +160,7 @@ pub(super) struct CullingState {
     job: Option<CullingJobHandle>,
     progress: Option<CullingProgress>,
     last_error: Option<String>,
+    cached_counts: std::cell::Cell<Option<(u64, usize, CullingCounts)>>,
     pub(super) filter: AiCullingFilter,
     pub(super) group_bursts: bool,
     pub(super) revision: u64,
@@ -365,6 +366,12 @@ impl CullingState {
     }
 
     pub(super) fn counts(&self, doc: &Document) -> CullingCounts {
+        let len = doc.project.photos.len();
+        if let Some((rev, cached_len, counts)) = self.cached_counts.get() {
+            if rev == self.revision && cached_len == len {
+                return counts;
+            }
+        }
         let mut c = CullingCounts::default();
         for photo in &doc.project.photos {
             let Some(r) = self.results.get(&photo.path) else {
@@ -387,6 +394,7 @@ impl CullingState {
                 c.groups = c.groups.max(gid);
             }
         }
+        self.cached_counts.set(Some((self.revision, len, c)));
         c
     }
 

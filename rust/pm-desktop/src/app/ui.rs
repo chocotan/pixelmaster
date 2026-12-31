@@ -44,6 +44,19 @@ impl Desktop {
     }
 
     pub fn update(&mut self, ctx: &egui::Context) {
+        // Clear orphaned popup IDs left behind when switching tabs/photos hides the popup's anchor area.
+        ctx.memory_mut(|m| {
+            if m.any_popup_open()
+                && !m.everything_is_visible()
+                && !m
+                    .areas()
+                    .visible_layer_ids()
+                    .into_iter()
+                    .any(|layer| m.is_popup_open(layer.id))
+            {
+                m.close_popup();
+            }
+        });
         self.poll_files(ctx);
         self.poll_worker(ctx);
         self.poll_ai_remove(ctx);
@@ -182,13 +195,13 @@ impl Desktop {
                             .add_enabled(self.file_op.is_none(), Button::new(tr("导入照片…")))
                             .clicked()
                         {
-                            self.open_paths(ctx, library::pick_files());
+                            self.command(ctx, Command::PickFiles);
                         }
                         if ui
                             .add_enabled(self.file_op.is_none(), Button::new(tr("导入文件夹…")))
                             .clicked()
                         {
-                            self.open_paths(ctx, library::pick_folder());
+                            self.command(ctx, Command::PickFolder);
                         }
                     });
                 });
@@ -245,7 +258,58 @@ impl Desktop {
                 self.leave = None;
             }
         }
+        self.rename_project_modal(ctx);
+        self.toast_overlay(ctx);
         self.drag_drop_overlay(ctx);
+    }
+
+    fn toast_overlay(&mut self, ctx: &egui::Context) {
+        if self.notice.is_empty() {
+            self.notice_until = None;
+            return;
+        }
+        let Some(until) = self.notice_until else {
+            return;
+        };
+        let now = Instant::now();
+        if now >= until {
+            self.notice.clear();
+            self.notice_until = None;
+            return;
+        }
+        ctx.request_repaint_after(until - now + Duration::from_millis(16));
+        let screen = ctx.screen_rect();
+        let p = library::widgets::Palette::get(ctx);
+        let msg = self.notice.clone();
+        egui::Area::new(egui::Id::new("pm-toast-overlay"))
+            .order(egui::Order::Foreground)
+            .anchor(
+                egui::Align2::CENTER_BOTTOM,
+                egui::vec2(0., -(crate::layout::STRIP_HEIGHT.min(screen.height() * 0.25) + 18.)),
+            )
+            .show(ctx, |ui| {
+                let frame = egui::Frame::NONE
+                    .fill(p.panel.gamma_multiply(0.96))
+                    .stroke(egui::Stroke::new(1_f32, p.accent.gamma_multiply(0.7)))
+                    .corner_radius(16)
+                    .inner_margin(egui::Margin::symmetric(16, 8));
+                let resp = frame
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.colored_label(p.accent, "●");
+                            ui.label(
+                                egui::RichText::new(&msg)
+                                    .color(p.text)
+                                    .size(12.5),
+                            );
+                        });
+                    })
+                    .response;
+                if resp.interact(egui::Sense::click()).clicked() {
+                    self.notice.clear();
+                    self.notice_until = None;
+                }
+            });
     }
 
     fn drag_drop_overlay(&self, ctx: &egui::Context) {
@@ -475,7 +539,18 @@ impl Desktop {
             self.history(HistoryAction::Redo);
         } else if consume(cmd, Key::Z) {
             self.workspace.deferred_commit_at = None;
-            self.history(HistoryAction::Undo);
+            let batch_undo_matches = self.workspace.last_batch_undo.as_ref().is_some_and(|undo| {
+                self.photo().is_some_and(|p| {
+                    undo.entries
+                        .iter()
+                        .any(|&(idx, cur)| idx == self.editor.index && p.history.cursor() == cur)
+                })
+            });
+            if batch_undo_matches {
+                self.undo_last_batch_sync();
+            } else {
+                self.history(HistoryAction::Undo);
+            }
         }
         if consume(cmd | egui::Modifiers::SHIFT, Key::E) && self.photo().is_some() {
             if self.finish_exclusive_activity(true) {
@@ -506,6 +581,10 @@ impl Desktop {
             return;
         }
         if !self.workspace.gallery && !self.editor.activity.is_composing() {
+            if !editing_text && pressed_once(ctx, Key::Z) {
+                self.editor.canvas.toggle_100_zoom(ctx.pointer_latest_pos());
+                return;
+            }
             if consume(cmd, Key::Num0) {
                 self.editor.canvas.fit();
             } else if consume(cmd, Key::Num1) {
@@ -519,7 +598,7 @@ impl Desktop {
             }
         }
         if consume(cmd, Key::O) {
-            self.open_paths(ctx, library::pick_files());
+            self.command(ctx, Command::PickFiles);
         }
         if ctx.wants_keyboard_input() {
             return;
@@ -551,6 +630,8 @@ impl Desktop {
             .find_map(|(k, r)| pressed_once(ctx, k).then_some(r));
             if let Some(star) = rating_key {
                 let active = self.editor.index;
+                let mut notice_msg: Option<String> = None;
+                let mut advance_to: Option<usize> = None;
                 if let Some(doc) = self.doc.as_mut() {
                     let targets = self.strip.action_targets(active, doc.project.photos.len());
                     let next = if star == 0 || targets.iter().all(|&i| doc.rating(i) == star) {
@@ -561,7 +642,7 @@ impl Desktop {
                     let changed = self.strip.set_rating_many(doc, &targets, next);
                     if changed > 0 {
                         self.modified += 1;
-                        self.notify(if next == 0 {
+                        notice_msg = Some(if next == 0 {
                             if targets.len() > 1 {
                                 if is_en() {
                                     format!("Cleared rating on {changed} photo(s)")
@@ -583,6 +664,15 @@ impl Desktop {
                             format!("已评为 {next} 星")
                         });
                     }
+                    if self.strip.auto_advance && targets.len() == 1 {
+                        advance_to = self.strip.adjacent(doc, active, true);
+                    }
+                }
+                if let Some(msg) = notice_msg {
+                    self.notify(msg);
+                }
+                if let Some(next_idx) = advance_to {
+                    self.select(next_idx);
                 }
                 return;
             }
@@ -595,13 +685,15 @@ impl Desktop {
             .find_map(|(k, f)| pressed_once(ctx, k).then_some(f));
             if let Some(flag) = flag_key {
                 let active = self.editor.index;
+                let mut notice_msg: Option<String> = None;
+                let mut advance_to: Option<usize> = None;
                 if let Some(doc) = self.doc.as_mut() {
                     let targets = self.strip.action_targets(active, doc.project.photos.len());
                     let changed = self.strip.set_flag_many(doc, &targets, flag);
                     if changed > 0 {
                         self.modified += 1;
                         let flag_label = tr(flag.label());
-                        self.notify(if targets.len() > 1 {
+                        notice_msg = Some(if targets.len() > 1 {
                             if is_en() {
                                 format!("Flagged {changed} photo(s) as {flag_label}")
                             } else {
@@ -613,6 +705,15 @@ impl Desktop {
                             format!("已标记为「{flag_label}」")
                         });
                     }
+                    if self.strip.auto_advance && targets.len() == 1 {
+                        advance_to = self.strip.adjacent(doc, active, true);
+                    }
+                }
+                if let Some(msg) = notice_msg {
+                    self.notify(msg);
+                }
+                if let Some(next_idx) = advance_to {
+                    self.select(next_idx);
                 }
                 return;
             }

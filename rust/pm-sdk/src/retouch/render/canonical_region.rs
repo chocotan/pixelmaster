@@ -5,6 +5,7 @@ pub(in crate::retouch) struct ZoomMaterial {
     key: crate::execution::ArtifactKey,
     reference: Vec<u8>,
     canonical: Frame,
+    hd_rois: std::sync::OnceLock<Arc<Vec<gpu_compose::PreparedHdRoi>>>,
     #[cfg(feature = "wgpu-backend")]
     gpu: std::sync::OnceLock<Option<(wgpu::Device, gpu_compose::zoom::ZoomProjector)>>,
 }
@@ -17,6 +18,7 @@ impl Session {
         if let Some(key) = self.zoom_key(recipe, params, full)? {
             self.retouch.zoom_material = Some(Arc::new(ZoomMaterial {
                 key, reference, canonical,
+                hd_rois: Default::default(),
                 #[cfg(feature = "wgpu-backend")]
                 gpu: Default::default(),
             }));
@@ -37,8 +39,12 @@ impl Session {
             &params, self.config.retouch_models_dir.as_deref(), true,
         )?;
         let tags = cache.stages.iter().map(|s| s.as_ref().map_or(0, |s| s.gpu_tag)).collect::<Vec<_>>();
-        let identity = serde_json::to_vec(&(recipe, params, full, &cache.key, tags))?;
-        Ok(Some(crate::execution::ArtifactKey::new("retouch/zoom-material", 2, &[&scope.0, &identity])))
+        let r_hash = crate::structured_hash::recipe_hash(&recipe)?;
+        Ok(Some(crate::structured_hash::fast_artifact_key(
+            "retouch/zoom-material",
+            2,
+            &(&scope.0, r_hash, &params, full, &cache.key, &tags),
+        )?))
     }
 }
 
@@ -136,6 +142,7 @@ impl Session {
             let key = self.zoom_key(recipe, params, full_extent)?.context("missing retouch base")?;
             let material = Arc::new(ZoomMaterial {
                 key, canonical, reference: reference.rgba,
+                hd_rois: Default::default(),
                 #[cfg(feature = "wgpu-backend")]
                 gpu: Default::default(),
             });
@@ -417,18 +424,28 @@ impl Session {
             return Ok(output);
         }
         let preview_cache = self.retouch.caches[View::Preview.slot()].as_ref();
-        let hd_details = preview_cache
-            .map(|c| gpu_compose::high_res_roi_details(c, &strengths, sub))
-            .unwrap_or_default();
+        let prepared_hd = preview_cache.map(|c| {
+            material.hd_rois.get_or_init(|| {
+                let hd_details = gpu_compose::high_res_roi_details(c, &strengths, sub);
+                Arc::new(gpu_compose::prepare_hd_rois(
+                    &hd_details,
+                    f64::NEG_INFINITY,
+                    f64::NEG_INFINITY,
+                    f64::INFINITY,
+                    f64::INFINITY,
+                ))
+            })
+        });
         let l1_base_rgba = preview_cache.map(|c| c.base.rgba.as_slice());
-        let mut output = gpu_compose::project_region_residual_with_hd_rois(
+        let mut output = gpu_compose::project_region_residual_with_prepared_hd_rois(
             &material.reference,
             l1_base_rgba,
             &material.canonical,
             source,
             display_canvas,
             [x, y],
-            &hd_details,
+            &[],
+            prepared_hd.map(|arc| arc.as_slice()),
             preview_cache.and_then(|c| gpu_compose::flyaway_guide(c, &strengths)),
             preview_cache.and_then(|c| features::GarmentGuard::new(c, &strengths, sub)),
         )?;

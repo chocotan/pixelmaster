@@ -50,7 +50,7 @@ fn work_rebinding_keeps_sdk_source_dcp_and_cancel_guards_and_writes_no_png() -> 
             _ => unreachable!(),
         }
         let session = RefCell::new(&mut sdk);
-        let current = Current { session:&session,witness,operation,files,unlocked:false };
+        let current = Current { session:&session,witness,operation,files,unlocked:false, last_checked: std::cell::Cell::new(None) };
         assert!(current.check().is_err(),"{change} must be rejected before encoding");
         assert!(!target.exists(),"stale export created a PNG");
         fs::write(&target,b"previous output")?;

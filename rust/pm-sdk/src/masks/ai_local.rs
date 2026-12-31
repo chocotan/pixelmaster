@@ -1241,7 +1241,10 @@ impl Session {
         let origin = if classes == [SceneClass::Sky] {
             RasterMaskOrigin::Sky
         } else {
-            RasterMaskOrigin::SmartObject
+            let bits = classes
+                .iter()
+                .fold(0u16, |acc, c| acc | (1u16 << (c.as_usize() as u32)));
+            RasterMaskOrigin::SceneClasses(bits)
         };
         let plane_id = self.register_custom_raster_mask(gw, gh, alpha.clone(), Some(origin))?;
         Ok(LocalAiMaskResult {
@@ -1355,7 +1358,87 @@ impl Session {
         }))
     }
 
-    /// Recompute any recomputable AI semantic raster components (`Subject`, `Background`, `Sky`)
+    pub fn has_custom_raster_plane(&self, plane_id: u16) -> bool {
+        self.doc
+            .local_ai
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get_plane(plane_id)
+            .is_some()
+    }
+
+    /// Returns `true` when `plane_id` is already resident on the active session with the expected semantic origin.
+    pub fn has_custom_raster_plane_for(
+        &self,
+        plane_id: u16,
+        expected_origin: Option<RasterMaskOrigin>,
+    ) -> bool {
+        self.doc
+            .local_ai
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get_plane(plane_id)
+            .is_some_and(|p| p.origin == expected_origin)
+    }
+
+    pub fn restore_smart_object_plane(
+        &mut self,
+        plane_id: u16,
+        pos_points: &[[f32; 2]],
+        neg_points: &[[f32; 2]],
+        box_xyxy: Option<[f32; 4]>,
+    ) -> Result<()> {
+        let mut points: Vec<Sam2Point> = Vec::with_capacity(pos_points.len() + neg_points.len());
+        for &[x, y] in pos_points {
+            points.push(Sam2Point { x, y, positive: true });
+        }
+        for &[x, y] in neg_points {
+            points.push(Sam2Point { x, y, positive: false });
+        }
+        if points.is_empty() && box_xyxy.is_none() {
+            return Ok(());
+        }
+        let _lease = self.cancel.enter(None)?;
+        let guide = self.ensure_local_guide_rgb()?;
+        let (gw, gh) = guide.dimensions();
+        let emb = self.ensure_local_sam2_embeddings(&guide)?;
+        let models_dir = self.config.models()?.to_path_buf();
+        let sam_res = self.tools.local_ai_models.sam2(&models_dir)?.segment_with_guide(
+            &emb,
+            &guide,
+            &points,
+            box_xyxy,
+            Sam2Segmenter::DEFAULT_LOGIT_THRESH,
+        )?;
+        let alpha = sam_res.mask.into_raw();
+        {
+            let mut guard = self
+                .doc
+                .local_ai
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            if let Some(existing) = guard.planes.iter_mut().find(|p| p.plane_id == plane_id) {
+                existing.width = gw;
+                existing.height = gh;
+                existing.alpha = alpha;
+                existing.origin = Some(RasterMaskOrigin::SmartObject);
+            } else {
+                guard.planes.push(RegisteredRasterPlane {
+                    plane_id,
+                    width: gw,
+                    height: gh,
+                    alpha,
+                    origin: Some(RasterMaskOrigin::SmartObject),
+                });
+                guard.next_plane_id = guard.next_plane_id.max(plane_id.saturating_add(1));
+            }
+            guard.dirty_gpu_rasters = true;
+        }
+        self.sync_custom_raster_planes_to_engine()?;
+        Ok(())
+    }
+
+    /// Recompute any recomputable AI semantic raster components (`Subject`, `Background`, `Sky`, `SceneClasses`)
     /// inside `doc` for the currently opened target photo (updating `plane_id` in place) so
     /// batch-synced local masks adapt dynamically to every target photo!
     pub fn recompute_synced_custom_masks(
@@ -1371,13 +1454,26 @@ impl Session {
                     ..
                 } = &mut comp.geometry
                 {
-                    if !origin.is_recomputable_on_sync() {
+                    if !origin.is_recomputable_on_sync()
+                        || self.has_custom_raster_plane_for(*plane_id, Some(*origin))
+                    {
                         continue;
                     }
-                    let res = match origin {
+                    let res = match *origin {
                         RasterMaskOrigin::Subject => self.compute_subject_mask()?,
                         RasterMaskOrigin::Background => self.compute_background_mask()?,
                         RasterMaskOrigin::Sky => self.compute_sky_mask()?,
+                        RasterMaskOrigin::SceneClasses(bits) => {
+                            let classes: Vec<SceneClass> = SceneClass::SELECTABLE
+                                .iter()
+                                .copied()
+                                .filter(|c| (bits & (1u16 << (c.as_usize() as u32))) != 0)
+                                .collect();
+                            if classes.is_empty() {
+                                continue;
+                            }
+                            self.compute_scene_pet_mask(&classes)?
+                        }
                         RasterMaskOrigin::SmartObject => continue,
                     };
                     *plane_id = res.plane_id;

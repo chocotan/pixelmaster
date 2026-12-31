@@ -279,17 +279,14 @@ fn read_source(
 ) -> Result<DecodedSource> {
     let path = fs::canonicalize(path).with_context(|| format!("open {}", path.display()))?;
     let stamp = source_stamp(&path)?;
-    // A stamp only locates a candidate. Verify the bytes before promoting it.
-    if let Some(cache) = decoded_cache.filter(|c| c.lock().unwrap_or_else(|e| e.into_inner()).has_candidate(&path, stamp)) {
-        let version = SourceVersion { stamp, sha256: cache_hub.source_sha256(&path)? };
+    if let Some((version, decoded, raw_meta)) = decoded_cache
+        .and_then(|c| c.lock().unwrap_or_else(|e| e.into_inner()).get_by_stamp(&path, stamp))
+    {
         cancel.check()?;
-        let hit = cache.lock().unwrap_or_else(|e| e.into_inner()).get(&path, version);
-        if let Some((decoded, raw_meta)) = hit {
-            if source_stamp(&path)? != stamp {
-                bail!("source changed during decode; reopen the photo");
-            }
-            return Ok(DecodedSource { path, version, decoded, raw_meta, from_decode_cache: true });
+        if source_stamp(&path)? != stamp {
+            bail!("source changed during decode; reopen the photo");
         }
+        return Ok(DecodedSource { path, version, decoded, raw_meta, from_decode_cache: true });
     }
     let entry = cache_hub.decode_source(&path, priority)?;
     cancel.check()?;

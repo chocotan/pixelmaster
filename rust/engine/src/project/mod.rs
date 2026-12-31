@@ -1,8 +1,8 @@
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     fs,
     path::{Path, PathBuf},
-    sync::{mpsc, Arc},
+    sync::{mpsc, Arc, OnceLock},
     thread,
     time::{Duration, SystemTime},
 };
@@ -37,6 +37,7 @@ pub struct PhotoEntry {
     pub history: PhotoHistory,
     extras: Map<String, Value>,
     photo_extras: Map<String, Value>,
+    local_pro_grading_cache: Arc<crate::local_pro_grading::LocalProGradingBank>,
 }
 
 fn is_raw_photo_path(path: &std::path::Path) -> bool {
@@ -79,6 +80,7 @@ impl PhotoEntry {
             history: PhotoHistory::default(),
             extras: Map::new(),
             photo_extras: Map::new(),
+            local_pro_grading_cache: Arc::new(crate::local_pro_grading::LocalProGradingBank::new()),
         }
     }
 
@@ -166,8 +168,18 @@ impl PhotoEntry {
 
     /// Sparse advanced local grading bank (Local Point Color, Local 3D LUT, Local Detail)
     /// persisted in `photo.params.localProGrading` and included in every undo/redo snapshot.
+    pub fn local_pro_grading_arc(&self) -> &Arc<crate::local_pro_grading::LocalProGradingBank> {
+        &self.local_pro_grading_cache
+    }
+
     pub fn local_pro_grading(&self) -> crate::local_pro_grading::LocalProGradingBank {
-        self.extras
+        (*self.local_pro_grading_cache).clone()
+    }
+
+    fn parse_local_pro_grading(
+        extras: &Map<String, Value>,
+    ) -> crate::local_pro_grading::LocalProGradingBank {
+        extras
             .get("localProGrading")
             .and_then(|v| serde_json::from_value(v.clone()).ok())
             .unwrap_or_default()
@@ -180,7 +192,7 @@ impl PhotoEntry {
         bank.retain(|&rec, val| {
             usize::from(rec) < LOCAL_ADJUSTMENT_RECORDS && val.has_any_state()
         });
-        if self.local_pro_grading() == bank {
+        if *self.local_pro_grading_cache == bank {
             return false;
         }
         if bank.is_empty() {
@@ -188,6 +200,7 @@ impl PhotoEntry {
         } else if let Ok(val) = serde_json::to_value(&bank) {
             self.extras.insert("localProGrading".into(), val);
         }
+        self.local_pro_grading_cache = Arc::new(bank);
         true
     }
 
@@ -195,8 +208,9 @@ impl PhotoEntry {
         &self,
         record: u8,
     ) -> crate::local_pro_grading::LocalProGradingRecord {
-        self.local_pro_grading()
-            .remove(&record)
+        self.local_pro_grading_cache
+            .get(&record)
+            .cloned()
             .unwrap_or_default()
     }
 
@@ -244,6 +258,7 @@ impl PhotoEntry {
         self.local_masks = snapshot.local_masks.clone();
         self.tool_state = snapshot.tool_state.clone();
         self.extras = snapshot.param_extras.clone();
+        self.local_pro_grading_cache = Arc::new(Self::parse_local_pro_grading(&self.extras));
     }
 
     pub fn apply_history(&mut self, action: HistoryAction) -> Option<EditorSnapshot> {
@@ -385,7 +400,7 @@ impl<'de> Deserialize<'de> for PhotoEntry {
         });
         let mut extras = params;
         for key in known_param_keys() {
-            extras.remove(&key);
+            extras.remove(key);
         }
         if let Some(crop) = crop_extras {
             extras.insert("crop".into(), crop);
@@ -393,6 +408,7 @@ impl<'de> Deserialize<'de> for PhotoEntry {
         // These aliases are emitted from the typed fields, so they are not opaque metadata.
         extras.remove("neutralGraySmooth");
         extras.remove("waterySmooth");
+        let local_pro_grading_cache = Arc::new(Self::parse_local_pro_grading(&extras));
         let mut entry = Self {
             path,
             params: adjusted,
@@ -403,6 +419,7 @@ impl<'de> Deserialize<'de> for PhotoEntry {
             history,
             extras,
             photo_extras,
+            local_pro_grading_cache,
         };
         entry
             .history
@@ -502,9 +519,10 @@ impl Project {
     where
         I: IntoIterator<Item = PathBuf>,
     {
+        let mut seen: HashSet<PathBuf> = self.photos.iter().map(|photo| photo.path.clone()).collect();
         let mut added = 0;
         for path in paths {
-            if !path.is_file() || self.photos.iter().any(|photo| photo.path == path) {
+            if !path.is_file() || !seen.insert(path.clone()) {
                 continue;
             }
             self.photos.push(PhotoEntry::new(path));
@@ -677,17 +695,19 @@ pub fn list_projects() -> Result<Vec<ProjectSummary>> {
 }
 
 pub fn rename_project(path: &Path, new_name: &str) -> Result<PathBuf> {
-    let root = project_root()?.canonicalize()?;
     let file = path.canonicalize()?;
-    if file.parent() != Some(root.as_path())
-        || file
-            .extension()
-            .and_then(|v| v.to_str())
-            .map(|v| v.eq_ignore_ascii_case("pmn"))
-            != Some(true)
+    if file
+        .extension()
+        .and_then(|v| v.to_str())
+        .map(|v| v.eq_ignore_ascii_case("pmn"))
+        != Some(true)
     {
-        bail!("only .pmn files inside ~/PixelMaster Native may be renamed");
+        bail!("only .pmn project files may be renamed");
     }
+    let dir = file
+        .parent()
+        .map(Path::to_path_buf)
+        .unwrap_or(project_root()?.canonicalize()?);
     let safe = new_name
         .trim()
         .replace(['/', '\\', ':', '*', '?', '"', '<', '>', '|'], "_");
@@ -698,10 +718,10 @@ pub fn rename_project(path: &Path, new_name: &str) -> Result<PathBuf> {
     if safe == current_stem {
         return Ok(file);
     }
-    let mut target = root.join(format!("{safe}.pmn"));
+    let mut target = dir.join(format!("{safe}.pmn"));
     let mut suffix = 2;
     while target.exists() && target.canonicalize().ok().as_ref() != Some(&file) {
-        target = root.join(format!("{safe}-{suffix}.pmn"));
+        target = dir.join(format!("{safe}-{suffix}.pmn"));
         suffix += 1;
     }
     fs::rename(&file, &target)?;
@@ -727,7 +747,7 @@ pub fn remove_project(path: &Path) -> Result<()> {
 fn is_legacy_param_key(key: &str) -> bool {
     key == "neutralGraySmooth"
         || key == "waterySmooth"
-        || known_param_keys().iter().any(|known| known == key)
+        || known_param_keys().contains(key)
 }
 
 fn normalize_legacy_params(params: &mut Map<String, Value>) {
@@ -743,11 +763,14 @@ fn normalize_legacy_params(params: &mut Map<String, Value>) {
     }
 }
 
-fn known_param_keys() -> Vec<String> {
-    let Value::Object(map) = serde_json::to_value(AdjustParams::default()).unwrap() else {
-        return Vec::new();
-    };
-    map.keys().cloned().collect()
+fn known_param_keys() -> &'static HashSet<String> {
+    static KEYS: OnceLock<HashSet<String>> = OnceLock::new();
+    KEYS.get_or_init(|| {
+        let Value::Object(map) = serde_json::to_value(AdjustParams::default()).unwrap() else {
+            return HashSet::new();
+        };
+        map.into_iter().map(|(k, _)| k).collect()
+    })
 }
 
 fn parse_curve_bank(value: Option<Value>) -> Option<CurveBank> {
@@ -927,17 +950,20 @@ pub use pm_render_contract::MaskSyncMode;
 pub struct LocalMaskSyncReport {
     /// AI semantic mask records (`AllPeople`, `Background`) copied into destination.
     pub synced_ai_records: usize,
-    /// Custom mask slots copied (pure semantic / gradient / range / AI Subject / Sky).
+    /// Custom mask slots copied (pure semantic / gradient / range / AI Subject / Sky / SceneClasses).
     pub synced_custom_slots: usize,
     /// Hand-brushed, pixel-modified (`!semantic_intact`), or photo-bound (`SmartObject`) masks skipped.
     pub skipped_brushed_slots: usize,
+    /// Hybrid masks (`Subject + Brush`) whose photo-bound brush strokes were stripped to sync the semantic base.
+    #[serde(default)]
+    pub stripped_hybrid_slots: usize,
     /// Display names of skipped masks for user-facing feedback.
     pub skipped_names: Vec<String>,
     /// Eligible custom masks dropped because destination reached the 32-slot cap in `Append` mode.
     pub dropped_capacity_slots: usize,
     /// Photo-specific single-person (`Person 1..4`) AI records skipped.
     pub skipped_person_specific: usize,
-    /// Destination custom slots containing recomputable AI raster origins (`Subject`, `Background`, `Sky`)
+    /// Destination custom slots containing recomputable AI raster origins (`Subject`, `Background`, `Sky`, `SceneClasses`)
     /// that must be recomputed on the target photo before rendering.
     pub recompute_origins: Vec<(usize, pm_render_contract::RasterMaskOrigin)>,
 }
@@ -1059,13 +1085,16 @@ pub fn sync_local_masks(
         let slot_opt = entry
             .get("mask")
             .and_then(|v| serde_json::from_value::<CustomMaskSlot>(v.clone()).ok());
-        let Some(mut slot_doc) = slot_opt else {
+        let Some(slot_doc) = slot_opt else {
             continue;
         };
-        if !slot_doc.is_sync_eligible() {
+        let Some((mut slot_doc, stripped)) = slot_doc.extract_syncable_base() else {
             report.skipped_brushed_slots += 1;
             report.skipped_names.push(label);
             continue;
+        };
+        if stripped {
+            report.stripped_hybrid_slots += 1;
         }
 
         // Choose destination slot: same index if Replace (or free in Append), otherwise first free slot.
@@ -1083,7 +1112,7 @@ pub fn sync_local_masks(
             continue;
         };
 
-        // Record any recomputable AI raster origins (`Subject`/`Background`/`Sky`) so target photo regenerates them.
+        // Record any recomputable AI raster origins (`Subject`/`Background`/`Sky`/`SceneClasses`) so target photo regenerates them.
         for comp in &mut slot_doc.components {
             if let CustomMaskGeometry::Raster {
                 semantic_origin: Some(origin),
@@ -1101,6 +1130,7 @@ pub fn sync_local_masks(
         copy_local_record_params(src, src_rec, dst, dst_rec);
         let mut cloned_entry = entry.clone();
         if let Some(obj) = cloned_entry.as_object_mut() {
+            obj.remove("smartPrompt");
             if let Ok(val) = serde_json::to_value(&slot_doc) {
                 obj.insert("mask".into(), val);
             }

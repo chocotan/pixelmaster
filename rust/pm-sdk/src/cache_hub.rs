@@ -124,6 +124,7 @@ pub(crate) struct SessionCacheHub {
     gpu: Mutex<GpuBinding>,
     pending_renderer: Mutex<Option<Renderer>>,
     model_digests: Mutex<HashMap<PathBuf, (FileStamp, Option<FileStamp>, [u8; 32], Option<[u8; 32]>)>>,
+    fast_model_digests: Mutex<HashMap<PathBuf, (StrongStamp, Option<StrongStamp>, [u8; 32], Option<[u8; 32]>)>>,
     modelset_digests: Mutex<HashMap<(PathBuf, pm_ai::analyzer::AnalysisScope, [u8; 32]), (Vec<Option<FileStamp>>, [u8; 32])>>,
     dcp_digests: Mutex<HashMap<PathBuf, (SourceFileStat, [u8; 32])>>,
     analysis_component_digests: Mutex<HashMap<String, (SourceFileStat, [u8; 32])>>,
@@ -192,6 +193,7 @@ impl SessionCacheHub {
             gpu,
             pending_renderer: Mutex::new(None),
             model_digests: Mutex::new(HashMap::new()),
+            fast_model_digests: Mutex::new(HashMap::new()),
             modelset_digests: Mutex::new(HashMap::new()),
             dcp_digests: Mutex::new(HashMap::new()),
             analysis_component_digests: Mutex::new(HashMap::new()),
@@ -372,10 +374,27 @@ impl SessionCacheHub {
     /// `FileStamp` metadata (zero file-body I/O), cached by file identity, length, mtime and
     /// ctime, without constructing an ONNX Runtime session.
     pub fn model_digests(&self, model_path: &Path) -> Result<([u8; 32], Option<[u8; 32]>)> {
+        let fast_stamp = fast_strong_stamp(model_path)?;
+        let ext_path = external_weights_candidate(model_path);
+        let fast_ext_stamp = ext_path
+            .as_deref()
+            .map(fast_strong_stamp)
+            .transpose()?;
+        if let Some((cached_fast, cached_ext_fast, model_digest, ext_digest)) = self
+            .fast_model_digests
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(model_path)
+            .cloned()
+        {
+            if cached_fast == fast_stamp && cached_ext_fast == fast_ext_stamp {
+                return Ok((model_digest, ext_digest));
+            }
+        }
+
         let stamp = FileStamp::from_path(model_path)
             .with_context(|| format!("stat model file {}", model_path.display()))?;
         let key_path = stamp.canonical_path.clone();
-        let ext_path = external_weights_candidate(model_path);
         let ext_stamp = ext_path
             .as_deref()
             .map(|p| {
@@ -392,6 +411,17 @@ impl SessionCacheHub {
             .cloned()
         {
             if cached_stamp == stamp && cached_ext_stamp == ext_stamp {
+                let mut fast_guard = self
+                    .fast_model_digests
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner());
+                if fast_guard.len() >= 256 {
+                    fast_guard.clear();
+                }
+                fast_guard.insert(
+                    model_path.to_path_buf(),
+                    (fast_stamp, fast_ext_stamp, model_digest, ext_digest),
+                );
                 return Ok((model_digest, ext_digest));
             }
         }
@@ -403,6 +433,17 @@ impl SessionCacheHub {
             guard.clear();
         }
         guard.insert(key_path, (stamp, ext_stamp, model_digest, ext_digest));
+        let mut fast_guard = self
+            .fast_model_digests
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        if fast_guard.len() >= 256 {
+            fast_guard.clear();
+        }
+        fast_guard.insert(
+            model_path.to_path_buf(),
+            (fast_stamp, fast_ext_stamp, model_digest, ext_digest),
+        );
         Ok((model_digest, ext_digest))
     }
 
@@ -482,7 +523,10 @@ impl SessionCacheHub {
             let Some(a) = read(&primary)? else { return Ok(None); };
             let Some(b) = read(&auxiliary)? else { return Ok(None); };
             let Some(t) = read(&primary.with_extension("template.bin"))? else { return Ok(None); };
-            return Ok(Some((a.0, Some(pm_cache::sha256_bytes(&serde_json::to_vec(&(a.1,b,t))?)))));
+            return Ok(Some((
+                a.0,
+                Some(crate::structured_hash::fast_digest_32("retouch-digest/eye_bag", 1, &(a.1, b, t))?),
+            )));
         }
         if preset == pm_ai::retouch_endpoint::RetouchPreset::HairSmooth {
             let [m0, m1] = pm_ai::model_paths::ModelCatalogSnapshot::capture_runtime()?.hair_smooth_paths(dir)?;
@@ -495,14 +539,21 @@ impl SessionCacheHub {
                 let Some(identity) = read(path)? else { return Ok(None); };
                 identities.push(identity);
             }
-            return Ok(Some((pm_cache::sha256_bytes(&serde_json::to_vec(&identities)?), None)));
+            return Ok(Some((
+                crate::structured_hash::fast_digest_32("retouch-digest/jawline", 1, &identities)?,
+                None,
+            )));
         }
         let path = pm_ai::model_paths::resolve_retouch_paths(dir, preset.key()).model;
         let Some(primary) = read(&path)? else { return Ok(None); };
         if preset == pm_ai::retouch_endpoint::RetouchPreset::GlassesGlare {
             if let Some(gate) = pm_ai::retouch_endpoint::glasses::gate_path(&path)? {
                 let Some(gate) = read(&gate)? else { return Ok(None); };
-                let pair = pm_cache::sha256_bytes(&serde_json::to_vec(&(primary.1, gate))?);
+                let pair = crate::structured_hash::fast_digest_32(
+                    "retouch-digest/glasses",
+                    1,
+                    &(primary.1, gate),
+                )?;
                 return Ok(Some((primary.0, Some(pair))));
             }
         }
@@ -575,13 +626,11 @@ impl SessionCacheHub {
             let (Some(r), Some(g), Some(t)) = (read(&rem)?, read(&gen_m)?, read(&tpl)?) else {
                 return Ok(None);
             };
-            let combined: [u8; 32] = {
-                use sha2::{Digest, Sha256};
-                let mut h = Sha256::new();
-                h.update(r.0);
-                h.update(g.0);
-                h.finalize().into()
-            };
+            let combined = crate::structured_hash::fast_digest_32(
+                "retouch-digest/eyelid_v2",
+                1,
+                &(r.0, g.0),
+            )?;
             return Ok(Some((combined, Some(t.0))));
         }
         if matches!(

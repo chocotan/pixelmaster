@@ -15,6 +15,22 @@ fn default_true() -> bool {
     true
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub(super) enum ResizeMode {
+    #[default]
+    Original,
+    LongEdge(u32),
+}
+
+impl ResizeMode {
+    pub fn max_long_edge(self) -> Option<u32> {
+        match self {
+            Self::Original => None,
+            Self::LongEdge(px) => (px > 0).then_some(px),
+        }
+    }
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 pub(super) struct Preferences {
     pub custom: bool,
@@ -29,6 +45,8 @@ pub(super) struct Preferences {
     pub include_metadata: bool,
     #[serde(default)]
     pub strip_gps: bool,
+    #[serde(default)]
+    pub resize: ResizeMode,
 }
 
 impl Default for Preferences {
@@ -52,6 +70,7 @@ impl Default for Preferences {
                 overwrite: false,
                 include_metadata: true,
                 strip_gps: false,
+                resize: ResizeMode::Original,
             })
     }
 }

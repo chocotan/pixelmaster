@@ -19,6 +19,9 @@ pub(super) mod serde_local_adjustment_bank {
         D: Deserializer<'de>,
     {
         let values = Vec::<f32>::deserialize(deserializer)?;
+        if values.is_empty() {
+            return Ok([0.0; LOCAL_ADJUSTMENT_BANK_LEN]);
+        }
         let values = if values.len() == 74 * 12 {
             let mut migrated = vec![0.0; LOCAL_ADJUSTMENT_BANK_LEN];
             for mask in 0..6 {
@@ -71,6 +74,9 @@ pub(super) mod serde_local_hsl_bank {
         D: Deserializer<'de>,
     {
         let values = Vec::<f32>::deserialize(deserializer)?;
+        if values.is_empty() {
+            return Ok([0.0; LOCAL_HSL_BANK_LEN]);
+        }
         let values = if values.len() == 74 * 24 {
             let mut migrated = vec![0.0; LOCAL_HSL_BANK_LEN];
             for mask in 0..6 {
@@ -150,6 +156,9 @@ pub(super) mod serde_local_curve_active {
         D: Deserializer<'de>,
     {
         let values = Vec::<u8>::deserialize(deserializer)?;
+        if values.is_empty() {
+            return Ok([0; LOCAL_CURVE_ACTIVE_LEN]);
+        }
         let values = if values.len() == 74 {
             let mut migrated = vec![0; LOCAL_CURVE_ACTIVE_LEN];
             for mask in 0..6 {

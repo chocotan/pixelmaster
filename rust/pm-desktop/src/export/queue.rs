@@ -537,8 +537,9 @@ fn export_one(
     let mut export_recipe = render::recipe(photo);
     beauty::sanitize_active_face(&mut export_recipe.params, restored_summary.as_ref());
     let export_started = std::time::Instant::now();
+    let max_long_edge = prefs.resize.max_long_edge();
     let result = session
-        .export(
+        .export_with_max_edge(
             &export_recipe,
             ExportOptions {
                 path: staged.clone(),
@@ -548,6 +549,7 @@ fn export_one(
                 strip_gps: prefs.strip_gps,
                 overwrite: true,
             },
+            max_long_edge,
         )
         .map_err(format_export_error)?;
     let pending = tempfile::TempPath::try_from_path(staged)?;

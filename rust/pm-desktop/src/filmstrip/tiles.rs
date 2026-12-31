@@ -18,8 +18,68 @@ use std::{
 type Thumb = Result<egui::ColorImage, String>;
 
 const MAX_CONCURRENT_DECODES: usize = 4;
-const MAX_THUMB_CACHE: usize = 256;
-const TARGET_THUMB_CACHE: usize = 200;
+const MAX_THUMB_QUEUE: usize = 64;
+const MAX_THUMB_CACHE: usize = 1024;
+const TARGET_THUMB_CACHE: usize = 896;
+
+type ThumbJob = (
+    PathBuf,
+    Option<pm_sdk::BackgroundCacheHandle>,
+    mpsc::Sender<Thumb>,
+    egui::Context,
+);
+
+struct ThumbPool {
+    queue: std::sync::Arc<(
+        std::sync::Mutex<std::collections::VecDeque<ThumbJob>>,
+        std::sync::Condvar,
+    )>,
+}
+
+impl ThumbPool {
+    fn global() -> &'static Self {
+        static POOL: std::sync::OnceLock<ThumbPool> = std::sync::OnceLock::new();
+        POOL.get_or_init(|| {
+            let queue = std::sync::Arc::new((
+                std::sync::Mutex::new(std::collections::VecDeque::<ThumbJob>::with_capacity(
+                    MAX_THUMB_QUEUE,
+                )),
+                std::sync::Condvar::new(),
+            ));
+            for i in 0..MAX_CONCURRENT_DECODES {
+                let q = std::sync::Arc::clone(&queue);
+                let _ = std::thread::Builder::new()
+                    .name(format!("pm-thumb-{i}"))
+                    .spawn(move || loop {
+                        let job = {
+                            let mut guard = q.0.lock().unwrap_or_else(|e| e.into_inner());
+                            loop {
+                                if let Some(job) = guard.pop_back() {
+                                    break job;
+                                }
+                                guard = q.1.wait(guard).unwrap_or_else(|e| e.into_inner());
+                            }
+                        };
+                        let (path, cache, tx, ctx) = job;
+                        let _ = tx.send(thumbnail(&path, cache).map_err(|e| e.to_string()));
+                        ctx.request_repaint();
+                    });
+            }
+            ThumbPool { queue }
+        })
+    }
+
+    fn enqueue(&self, job: ThumbJob) {
+        let mut guard = self.queue.0.lock().unwrap_or_else(|e| e.into_inner());
+        while guard.len() >= MAX_THUMB_QUEUE {
+            if let Some((_, _, old_tx, _)) = guard.pop_front() {
+                drop(old_tx);
+            }
+        }
+        guard.push_back(job);
+        self.queue.1.notify_one();
+    }
+}
 
 #[derive(Default)]
 pub(super) struct Thumbnails {
@@ -45,7 +105,7 @@ fn thumbnail(
 }
 
 /// Fast O(1) edit indicator covering global adjustments, curves, beauty, masks, crop, and manual tools.
-fn is_photo_edited(photo: &PhotoEntry) -> bool {
+pub(super) fn is_photo_edited(photo: &PhotoEntry) -> bool {
     if photo.history.cursor() > 0 {
         return true;
     }
@@ -105,7 +165,7 @@ impl Thumbnails {
             match rx.try_recv() {
                 Ok(image) => finished.push((path.clone(), image)),
                 Err(mpsc::TryRecvError::Disconnected) => {
-                    finished.push((path.clone(), Err(tr("缩略图加载中断").into())));
+                    finished.push((path.clone(), Err("__evicted__".into())));
                 }
                 Err(mpsc::TryRecvError::Empty) => {}
             }
@@ -115,6 +175,11 @@ impl Thumbnails {
         }
         for (path, image) in finished {
             self.pending.remove(&path);
+            if let Err(ref msg) = image {
+                if msg == "__evicted__" {
+                    continue;
+                }
+            }
             let texture =
                 image.map(|img| ctx.load_texture("thumb", img, egui::TextureOptions::LINEAR));
             self.images.insert(path, (self.frame_clock, texture));
@@ -140,26 +205,12 @@ impl Thumbnails {
         path: &Path,
         cache: Option<&pm_sdk::BackgroundCacheHandle>,
     ) {
-        if self.images.contains_key(path)
-            || self.pending.contains_key(path)
-            || self.pending.len() >= MAX_CONCURRENT_DECODES
-        {
+        if self.images.contains_key(path) || self.pending.contains_key(path) {
             return;
         }
-        let ctx = ctx.clone();
-        let path_owned = path.to_owned();
-        let cache = cache.cloned();
         let (tx, rx) = mpsc::channel();
-        if std::thread::Builder::new()
-            .name("pm-thumb".into())
-            .spawn(move || {
-                let _ = tx.send(thumbnail(&path_owned, cache).map_err(|e| e.to_string()));
-                ctx.request_repaint();
-            })
-            .is_ok()
-        {
-            self.pending.insert(path.to_owned(), rx);
-        }
+        ThumbPool::global().enqueue((path.to_owned(), cache.cloned(), tx, ctx.clone()));
+        self.pending.insert(path.to_owned(), rx);
     }
 
     pub(super) fn prefetch(
@@ -207,6 +258,11 @@ impl Filmstrip {
             .as_ref()
             .ok()
             .map(egui::load::SizedTexture::from_handle)
+    }
+
+    pub fn cached_thumbnail_texture(&self, path: &Path) -> Option<egui::TextureHandle> {
+        let (_, texture) = self.thumbs.images.get(path)?;
+        texture.as_ref().ok().cloned()
     }
 
     pub(super) fn tile(

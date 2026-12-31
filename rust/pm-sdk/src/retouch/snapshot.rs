@@ -26,7 +26,7 @@ impl RetouchRuntime {
                         .iter()
                         .map(|s| s.as_ref().map(|s| &s.upstream))
                         .collect::<Vec<_>>(),
-                    c.composed_l2.as_ref().map(|(a, b, c, _)| (a, b, c)),
+                    c.composed_l2.as_deref().map(|(a, b, c, _)| (a, b, c)),
                 )
             })
             .collect();

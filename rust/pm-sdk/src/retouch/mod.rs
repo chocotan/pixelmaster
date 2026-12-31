@@ -12,6 +12,12 @@ pub(super) fn next_gpu_tag() -> u64 {
     crate::execution::next_artifact_id().expect("retouch material identity exhausted").0
 }
 
+pub(in crate::retouch) fn next_retouch_buffer_id() -> u64 {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    NEXT.fetch_add(1, Ordering::Relaxed)
+}
+
 mod dsp;
 pub(crate) mod effect_pyramid;
 mod features;
@@ -76,8 +82,10 @@ use params::{
     degrees_with_dir, geometry_cache_key, l1_cache_key, non_face_l1_params, recipe_has_l3_grading,
     same_non_liquify_frame_transform, strip_liquify_params, SparseSubParams,
 };
+#[cfg(test)]
+pub(in crate::retouch) use pixels::ensure_composed_l2;
 pub(in crate::retouch) use pixels::{
-    ensure_base_rgb_f32, ensure_composed_l2, Gpu512Batch, Pixels, Stage, StageData,
+    ensure_base_rgb_f32, ensure_composed_l2_arc, Gpu512Batch, Pixels, Stage, StageData,
 };
 pub(super) use pixels::SparseDeltaPatch;
 pub(super) use stash::{CachedLiveL3, DraftL1L2Cache, InteractiveWarpBase};
@@ -213,18 +221,12 @@ pub(crate) struct RetouchRuntime {
     export_shared_models: [bool; COUNT],
 }
 
-impl Default for RetouchRuntime {
-    fn default() -> Self {
-        Self::with_strategy(default_vram_strategy())
-    }
-}
-
-impl RetouchRuntime {
-    pub(crate) fn with_strategy(vram_strategy: Arc<dyn VramBudgetStrategy>) -> Self {
-        Self {
+macro_rules! init_retouch_runtime {
+    ($vram_strategy:expr) => {
+        RetouchRuntime {
             models: std::array::from_fn(|_| Arc::new(Mutex::new(None))),
             model_lru: Vec::new(),
-            caches: std::array::from_fn(|_| None),
+            caches: [const { None }; 4],
             region_caches: Vec::new(),
             feature_delta_cache: HashMap::new(),
             partial_feature_deltas: HashMap::new(),
@@ -246,13 +248,25 @@ impl RetouchRuntime {
             makeup_protect_masks: HashMap::new(),
             gpu_bridge: None,
             photo_l2_lru: Vec::new(),
-            vram_strategy,
+            vram_strategy: $vram_strategy,
             last_model_digests: [None; COUNT],
             model_generation: 0,
             #[cfg(feature = "wgpu-backend")]
             export_accepted: None,
             export_shared_models: [false; COUNT],
         }
+    };
+}
+
+impl Default for RetouchRuntime {
+    fn default() -> Self {
+        init_retouch_runtime!(default_vram_strategy())
+    }
+}
+
+impl RetouchRuntime {
+    pub(crate) fn with_strategy(vram_strategy: Arc<dyn VramBudgetStrategy>) -> Self {
+        init_retouch_runtime!(vram_strategy)
     }
 
     pub(crate) fn set_gpu_bridge(&mut self, bridge: Option<Arc<dyn GpuDeltaAtlasBridge>>) {
@@ -313,6 +327,7 @@ impl RetouchRuntime {
         let cache_key = {
             let Some(cache) = self.cache_mut(view) else { return; };
             cache.composed_l2 = None;
+            cache.composed_l2_prefix = None;
             cache.stages[stage] = None;
             for &later in EXEC_ORDER.get(pos + 1..).unwrap_or(&[]) {
                 if registry::is_wrinkle_v2_stage(stage) && registry::is_wrinkle_v2_stage(later) {
@@ -350,11 +365,14 @@ impl RetouchRuntime {
             mask_key: String::from("test"),
             non_face_l1_key: String::from("test"),
             origin: [0, 0],
+            base_id: next_retouch_buffer_id(),
             base: Frame { width: w, height: h, rgba: vec![128; (w as usize) * (h as usize) * 4], gpu_ms: 0.0, mip: 0 },
             stages: std::array::from_fn(|_| None),
             features: None,
             skin_masks: [None, None],
+            composed_l2_id: 0,
             composed_l2: None,
+            composed_l2_prefix: None,
             base_rgb_f32: None,
             roi_inputs: HashMap::new(),
             native_hd_roi_inputs: HashMap::new(),
@@ -376,11 +394,14 @@ struct Cache {
     mask_key: String,
     non_face_l1_key: String,
     origin: [u32; 2],
+    base_id: u64,
     base: Frame,
     stages: [Option<Stage>; COUNT],
     features: Option<features::Context>,
     skin_masks: [Option<Pixels>; 2],
-    composed_l2: Option<([f32; COUNT], [u32; 24], u32, Vec<u8>)>,
+    composed_l2_id: u64,
+    composed_l2: Option<Box<([f32; COUNT], [u32; 24], u32, Arc<[u8]>)>>,
+    composed_l2_prefix: Option<Box<([f32; COUNT], [u32; 24], usize, bool, bool, Vec<f32>)>>,
     /// Materialized `base` flat RGB f32 buffer for fast zero-dep ROI cropping & unified cascade.
     base_rgb_f32: Option<Vec<f32>>,
     /// Shared resized ROI RGB inputs `(rect, edge) -> SourceRgb` for zero-dependency stages.

@@ -22,8 +22,10 @@ pub(crate) struct DraftL1L2Cache {
     pub(crate) keep_tex_q: u32,
     pub(crate) width: u32,
     pub(crate) height: u32,
-    pub(crate) base_rgba: Arc<Vec<u8>>,
-    pub(crate) l2_rgba: Arc<Vec<u8>>,
+    pub(crate) base_id: u64,
+    pub(crate) l2_id: u64,
+    pub(crate) base_rgba: Arc<[u8]>,
+    pub(crate) l2_rgba: Arc<[u8]>,
 }
 
 pub(crate) struct CachedLiveL3 {
@@ -84,6 +86,7 @@ impl RetouchRuntime {
                 }
             }
             c.composed_l2 = None;
+            c.composed_l2_prefix = None;
         }
         self.feature_delta_cache.retain(|k, _| !affected[k.stage]);
         self.feature_delta_order.retain(|k| !affected[k.stage]);

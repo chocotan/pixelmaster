@@ -22,6 +22,10 @@ use super::{
 };
 
 const CL_STATUS_ID: &str = "pm-creative-look-status";
+const CL_IMPORT_RX: &str = "pm-creative-look-import-rx";
+
+type LookImportRx =
+    std::sync::Arc<std::sync::Mutex<std::sync::mpsc::Receiver<Result<(String, usize), String>>>>;
 
 #[derive(Clone, Debug)]
 struct AvailableLookEntry {
@@ -119,61 +123,94 @@ pub(super) fn import_look_button(ui: &mut Ui, photo: &mut PhotoEntry) -> (bool, 
     let mut changed = false;
     let mut imported = false;
     let status_id = Id::new(CL_STATUS_ID);
-    let import_row = row(ui, 26.0);
-    let import_tip = tr(
-        "从任意 Sony .ARW 照片导入内置创意外观至本地外观库（如 FL / FL2 / FL3）",
-    );
-    if button(
-        ui,
-        import_row,
-        "folder",
-        "导入相机外观 (.ARW)",
-        import_tip,
-        Look::Box,
-    )
-    .clicked()
-    {
-        if let Some(arw_path) = FileDialog::new()
-            .set_title(tr("导入相机外观 (.ARW)"))
-            .add_filter("Sony RAW (.arw)", &["arw", "ARW"])
-            .pick_file()
-        {
-            match import_donor_arw(&arw_path) {
-                Ok(summary) => {
+    let rx_id = Id::new(CL_IMPORT_RX);
+    if let Some(rx_arc) = ui.ctx().data(|d| d.get_temp::<LookImportRx>(rx_id)) {
+        let mut done = false;
+        if let Ok(rx) = rx_arc.lock() {
+            match rx.try_recv() {
+                Ok(Ok((model, count))) => {
                     let msg = if is_en() {
-                        format!(
-                            "Imported {} ({} looks)",
-                            summary.camera_model,
-                            summary.looks.len()
-                        )
+                        format!("Imported {model} ({count} looks)")
                     } else {
-                        format!(
-                            "已导入 {}（{} 套外观）",
-                            summary.camera_model,
-                            summary.looks.len()
-                        )
+                        format!("已导入 {model}（{count} 套外观）")
                     };
                     ui.ctx().data_mut(|d| d.insert_temp(status_id, msg));
-                    trace_event(&format!(
-                        "import_donor model={} looks={}",
-                        summary.camera_model,
-                        summary.looks.len()
-                    ));
+                    trace_event(&format!("import_donor model={model} looks={count}"));
                     imported = true;
                     if photo.params.creative_look_id > 0.5 {
                         changed = true;
                     }
+                    done = true;
                 }
-                Err(err) => {
-                    let msg = if is_en() {
-                        format!("Import failed: {err}")
-                    } else {
-                        format!("导入失败：{err}")
-                    };
-                    ui.ctx().data_mut(|d| d.insert_temp(status_id, msg));
+                Ok(Err(err)) => {
+                    if !err.is_empty() {
+                        ui.ctx().data_mut(|d| d.insert_temp(status_id, err));
+                    }
+                    done = true;
                 }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => done = true,
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
             }
         }
+        if done {
+            ui.ctx().data_mut(|d| d.remove::<LookImportRx>(rx_id));
+        }
+    }
+
+    let import_busy = ui.ctx().data(|d| d.get_temp::<LookImportRx>(rx_id)).is_some();
+    let import_row = row(ui, 26.0);
+    let import_tip = tr(
+        "从任意 Sony .ARW 照片导入内置创意外观至本地外观库（如 FL / FL2 / FL3）",
+    );
+    let clicked = ui
+        .add_enabled_ui(!import_busy, |ui| {
+            button(
+                ui,
+                import_row,
+                "folder",
+                if import_busy {
+                    "正在导入相机外观…"
+                } else {
+                    "导入相机外观 (.ARW)"
+                },
+                import_tip,
+                if import_busy { Look::Off } else { Look::Box },
+            )
+            .clicked()
+        })
+        .inner;
+    if clicked && !import_busy {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let ctx = ui.ctx().clone();
+        ui.ctx().data_mut(|d| {
+            d.insert_temp(
+                rx_id,
+                std::sync::Arc::new(std::sync::Mutex::new(rx)),
+            );
+        });
+        std::thread::Builder::new()
+            .name("pm-arw-look-import".into())
+            .spawn(move || {
+                let res = if let Some(arw_path) = FileDialog::new()
+                    .set_title(tr("导入相机外观 (.ARW)"))
+                    .add_filter("Sony RAW (.arw)", &["arw", "ARW"])
+                    .pick_file()
+                {
+                    match import_donor_arw(&arw_path) {
+                        Ok(summary) => Ok((summary.camera_model, summary.looks.len())),
+                        Err(err) => Err(if is_en() {
+                            format!("Import failed: {err}")
+                        } else {
+                            format!("导入失败：{err}")
+                        }),
+                    }
+                } else {
+                    Err(String::new())
+                };
+                let _ = tx.send(res);
+                ctx.request_repaint();
+            })
+            .ok();
     }
     (changed, imported)
 }

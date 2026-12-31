@@ -9,8 +9,8 @@ pub(super) fn stage_matches(stage: &Option<Stage>, upstream: &[f32]) -> bool {
 pub(super) fn apply_single_full_stage_slice(
     source: &mut [f32],
     stage_idx: usize,
-    stage: &mut Option<Stage>,
-    skin_masks: &mut [Option<Pixels>; 2],
+    stage: &Option<Stage>,
+    skin_masks: &[Option<Pixels>; 2],
     degree: f32,
     offset: usize,
 ) -> Result<()> {
@@ -21,8 +21,8 @@ pub(super) fn apply_single_full_stage_slice(
     if degree == 0.0 {
         return Ok(());
     }
-    let st = stage.as_mut().context("missing retouch stage endpoint")?;
-    let StageData::Full(ep) = &mut st.data else {
+    let st = stage.as_ref().context("missing retouch stage endpoint")?;
+    let StageData::Full(ep) = &st.data else {
         return Ok(());
     };
     let mut disk_endpoint = Vec::new();
@@ -46,7 +46,7 @@ pub(super) fn apply_single_full_stage_slice(
         ExecKind::RoiPatch { .. } => None,
     });
     let mut disk_mask = Vec::new();
-    if let Some(mask) = mask_slot.and_then(|slot| skin_masks[slot].as_mut()) {
+    if let Some(mask) = mask_slot.and_then(|slot| skin_masks[slot].as_ref()) {
         let mask_off = offset / 3;
         let mask_len = source.len() / 3;
         let m_slice: &[f32] = match mask {
@@ -1229,185 +1229,208 @@ pub(super) fn compose_sized_with_view(
     let any_face_skin = EXEC_ORDER.iter().any(|&idx| {
         strengths[idx] != 0.0 && is_makeup_protected_stage(idx)
     });
-    for y in 0..height {
-        let row_start = y * width;
-        let byte_start = row_start * 4;
-        let chunk = &mut out[byte_start..byte_start + width * 4];
-        let mut rgb: Vec<f32> = chunk
-            .chunks_exact(4)
-            .flat_map(|p| p[..3].iter().map(|&v| v as f32 / 255.0))
-            .collect();
-        for &stage_idx in &EXEC_ORDER {
-            let degree = strengths[stage_idx];
-            if degree != 0.0 {
-                let is_full = matches!(
-                    stages[stage_idx].as_ref().map(|s| &s.data),
-                    Some(StageData::Full(_))
-                );
-                if is_full {
-                    apply_single_full_stage_slice(
-                        &mut rgb,
-                        stage_idx,
-                        &mut stages[stage_idx],
-                        skin_masks,
-                        degree,
-                        row_start * 3,
-                    )?;
-                } else if let Some(Stage { data: StageData::Teeth(data), .. }) = stages[stage_idx].as_ref() {
-                    data.project_rgb(context, degree, &mut rgb, width, [origin[0], origin[1] + y as u32])?;
-                } else if let Some(Stage { data: StageData::Glasses(data), .. }) = stages[stage_idx].as_ref() {
-                    data.project_rgb(context, degree, &mut rgb, width, [origin[0], origin[1] + y as u32], &cancel)?;
-                } else if let Some(Stage {
-                    data: StageData::Hyq(data),
-                    ..
-                }) = stages[stage_idx].as_ref()
-                {
-                    let canvas = match view {
-                        View::Region { .. } => data.full_extent(),
-                        _ => [width as u32, height as u32],
-                    };
-                    data.project_rgb_f32(&mut rgb, width, y, 1, canvas, origin)?;
-                } else if let Some(Stage {
-                    data: StageData::Qyd(data),
-                    ..
-                }) = stages[stage_idx].as_ref()
-                {
-                    let canvas = match view {
-                        View::Region { .. } => data.full_extent(),
-                        _ => [width as u32, height as u32],
-                    };
-                    data.project_rgb_f32(&mut rgb, width, y, 1, canvas, origin)?;
-                } else if let Some(Stage {
-                    data: StageData::Textured(data),
-                    ..
-                }) = stages[stage_idx].as_ref()
-                {
-                    let canvas = match view {
-                        View::Region { .. } => data.full_extent(),
-                        _ => [width as u32, height as u32],
-                    };
-                    data.project_rgb_f32(&mut rgb, width, y, 1, canvas, origin)?;
-                } else if let Some(Stage {
-                    data: StageData::HairSmooth(data),
-                    ..
-                }) = stages[stage_idx].as_ref()
-                {
-                    let canvas = match view {
-                        View::Region { .. } => data.full_extent(),
-                        _ => [width as u32, height as u32],
-                    };
-                    data.project_rgb_f32(&mut rgb, width, y, 1, canvas, origin)?;
-                } else if let Some(Stage {
-                    data: StageData::Jawline(data),
-                    ..
-                }) = stages[stage_idx].as_ref()
-                {
-                    let canvas = match view {
-                        View::Region { .. } => data.full_extent(),
-                        _ => [width as u32, height as u32],
-                    };
-                    data.project_rgb_f32(&mut rgb, width, y, 1, canvas, origin)?;
-                } else if let Some(Stage {
-                    data: StageData::QygV21(data),
-                    ..
-                }) = stages[stage_idx].as_ref()
-                {
-                    let canvas = match view {
-                        View::Region { .. } => data.full_extent(),
-                        _ => [width as u32, height as u32],
-                    };
-                    data.project_rgb_f32(&mut rgb, width, y, 1, canvas, origin)?;
-                } else if let Some(Stage {
-                    data: StageData::EyelidV2(data),
-                    ..
-                }) = stages[stage_idx].as_ref()
-                {
-                    let canvas = match view {
-                        View::Region { .. } => data.full_extent(),
-                        _ => [width as u32, height as u32],
-                    };
-                    data.project_rgb_f32(&mut rgb, width, y, 1, canvas, origin)?;
-                } else if let Some(Stage {
-                    data: StageData::SkinDbFlat(data) | StageData::SkinDbStereo(data),
-                    ..
-                }) = stages[stage_idx].as_ref()
-                {
-                    let canvas = match view {
-                        View::Region { .. } => data.full_extent(),
-                        _ => [width as u32, height as u32],
-                    };
-                    data.project_rgb_f32(&mut rgb, width, y, 1, canvas, origin)?;
-                } else if let Some(Stage {
-                    data: StageData::SxbV2Fold(data) | StageData::SxbV2Shadow(data),
-                    ..
-                }) = stages[stage_idx].as_ref()
-                {
-                    let canvas = match view {
-                        View::Region { .. } => data.full_extent(),
-                        _ => [width as u32, height as u32],
-                    };
-                    data.project_rgb_f32(&mut rgb, width, y, 1, canvas, origin)?;
-                } else if let Some(Stage {
-                    data: StageData::JwV6(data),
-                    ..
-                }) = stages[stage_idx].as_ref()
-                {
-                    let canvas = match view {
-                        View::Region { .. } => data.full_extent(),
-                        _ => [width as u32, height as u32],
-                    };
-                    data.project_rgb_f32(&mut rgb, width, y, 1, canvas, origin)?;
-                } else if let Some(Stage {
-                    data: StageData::Wrinkles323(data),
-                    ..
-                }) = stages[stage_idx].as_ref()
-                {
-                    let canvas = match view {
-                        View::Region { .. } => data.full_extent(),
-                        _ => [width as u32, height as u32],
-                    };
-                    data.project_rgb_f32(&mut rgb, width, y, 1, canvas, origin)?;
-                } else if let Some(Stage {
-                    data: StageData::CwV6(data),
-                    ..
-                }) = stages[stage_idx].as_ref()
-                {
-                    let canvas = match view {
-                        View::Region { .. } => data.full_extent(),
-                        _ => [width as u32, height as u32],
-                    };
-                    data.project_rgb_f32(&mut rgb, width, y, 1, canvas, origin)?;
-                } else if let Some(Stage {
-                    data: StageData::Sparse(patches),
-                    ..
-                }) = stages[stage_idx].as_ref()
-                {
-                    apply_sparse_patches_row(
-                        &mut rgb,
-                        y as u32,
-                        0,
-                        width,
-                        stage_idx,
-                        patches,
-                        degree,
-                        sub,
+    const STRIP_ROWS: usize = 64;
+    let stages_ref: &[Option<Stage>; COUNT] = &*stages;
+    let skin_masks_ref: &[Option<Pixels>; 2] = &*skin_masks;
+    out.par_chunks_mut(STRIP_ROWS * width * 4)
+        .enumerate()
+        .try_for_each(|(strip_idx, strip_rgba)| -> Result<()> {
+            let y0 = strip_idx * STRIP_ROWS;
+            let strip_h = (strip_rgba.len() / 4) / width.max(1);
+            let row_start = y0 * width;
+            let mut rgb: Vec<f32> = strip_rgba
+                .chunks_exact(4)
+                .flat_map(|p| p[..3].iter().map(|&v| v as f32 / 255.0))
+                .collect();
+            for &stage_idx in &EXEC_ORDER {
+                let degree = strengths[stage_idx];
+                if degree != 0.0 {
+                    let is_full = matches!(
+                        stages_ref[stage_idx].as_ref().map(|s| &s.data),
+                        Some(StageData::Full(_))
                     );
+                    if is_full {
+                        apply_single_full_stage_slice(
+                            &mut rgb,
+                            stage_idx,
+                            &stages_ref[stage_idx],
+                            skin_masks_ref,
+                            degree,
+                            row_start * 3,
+                        )?;
+                    } else if let Some(Stage { data: StageData::Teeth(data), .. }) = stages_ref[stage_idx].as_ref() {
+                        for dy in 0..strip_h {
+                            let y = y0 + dy;
+                            let rslice = &mut rgb[dy * width * 3..(dy + 1) * width * 3];
+                            data.project_rgb(context, degree, rslice, width, [origin[0], origin[1] + y as u32])?;
+                        }
+                    } else if let Some(Stage { data: StageData::Glasses(data), .. }) = stages_ref[stage_idx].as_ref() {
+                        for dy in 0..strip_h {
+                            let y = y0 + dy;
+                            let rslice = &mut rgb[dy * width * 3..(dy + 1) * width * 3];
+                            data.project_rgb(context, degree, rslice, width, [origin[0], origin[1] + y as u32], &cancel)?;
+                        }
+                    } else if let Some(Stage {
+                        data: StageData::Hyq(data),
+                        ..
+                    }) = stages_ref[stage_idx].as_ref()
+                    {
+                        let canvas = match view {
+                            View::Region { .. } => data.full_extent(),
+                            _ => [width as u32, height as u32],
+                        };
+                        data.project_rgb_f32(&mut rgb, width, y0, strip_h, canvas, origin)?;
+                    } else if let Some(Stage {
+                        data: StageData::Qyd(data),
+                        ..
+                    }) = stages_ref[stage_idx].as_ref()
+                    {
+                        let canvas = match view {
+                            View::Region { .. } => data.full_extent(),
+                            _ => [width as u32, height as u32],
+                        };
+                        data.project_rgb_f32(&mut rgb, width, y0, strip_h, canvas, origin)?;
+                    } else if let Some(Stage {
+                        data: StageData::Textured(data),
+                        ..
+                    }) = stages_ref[stage_idx].as_ref()
+                    {
+                        let canvas = match view {
+                            View::Region { .. } => data.full_extent(),
+                            _ => [width as u32, height as u32],
+                        };
+                        data.project_rgb_f32(&mut rgb, width, y0, strip_h, canvas, origin)?;
+                    } else if let Some(Stage {
+                        data: StageData::HairSmooth(data),
+                        ..
+                    }) = stages_ref[stage_idx].as_ref()
+                    {
+                        let canvas = match view {
+                            View::Region { .. } => data.full_extent(),
+                            _ => [width as u32, height as u32],
+                        };
+                        data.project_rgb_f32(&mut rgb, width, y0, strip_h, canvas, origin)?;
+                    } else if let Some(Stage {
+                        data: StageData::Jawline(data),
+                        ..
+                    }) = stages_ref[stage_idx].as_ref()
+                    {
+                        let canvas = match view {
+                            View::Region { .. } => data.full_extent(),
+                            _ => [width as u32, height as u32],
+                        };
+                        data.project_rgb_f32(&mut rgb, width, y0, strip_h, canvas, origin)?;
+                    } else if let Some(Stage {
+                        data: StageData::QygV21(data),
+                        ..
+                    }) = stages_ref[stage_idx].as_ref()
+                    {
+                        let canvas = match view {
+                            View::Region { .. } => data.full_extent(),
+                            _ => [width as u32, height as u32],
+                        };
+                        data.project_rgb_f32(&mut rgb, width, y0, strip_h, canvas, origin)?;
+                    } else if let Some(Stage {
+                        data: StageData::EyelidV2(data),
+                        ..
+                    }) = stages_ref[stage_idx].as_ref()
+                    {
+                        let canvas = match view {
+                            View::Region { .. } => data.full_extent(),
+                            _ => [width as u32, height as u32],
+                        };
+                        data.project_rgb_f32(&mut rgb, width, y0, strip_h, canvas, origin)?;
+                    } else if let Some(Stage {
+                        data: StageData::SkinDbFlat(data) | StageData::SkinDbStereo(data),
+                        ..
+                    }) = stages_ref[stage_idx].as_ref()
+                    {
+                        let canvas = match view {
+                            View::Region { .. } => data.full_extent(),
+                            _ => [width as u32, height as u32],
+                        };
+                        data.project_rgb_f32(&mut rgb, width, y0, strip_h, canvas, origin)?;
+                    } else if let Some(Stage {
+                        data: StageData::SxbV2Fold(data) | StageData::SxbV2Shadow(data),
+                        ..
+                    }) = stages_ref[stage_idx].as_ref()
+                    {
+                        let canvas = match view {
+                            View::Region { .. } => data.full_extent(),
+                            _ => [width as u32, height as u32],
+                        };
+                        data.project_rgb_f32(&mut rgb, width, y0, strip_h, canvas, origin)?;
+                    } else if let Some(Stage {
+                        data: StageData::JwV6(data),
+                        ..
+                    }) = stages_ref[stage_idx].as_ref()
+                    {
+                        let canvas = match view {
+                            View::Region { .. } => data.full_extent(),
+                            _ => [width as u32, height as u32],
+                        };
+                        data.project_rgb_f32(&mut rgb, width, y0, strip_h, canvas, origin)?;
+                    } else if let Some(Stage {
+                        data: StageData::Wrinkles323(data),
+                        ..
+                    }) = stages_ref[stage_idx].as_ref()
+                    {
+                        let canvas = match view {
+                            View::Region { .. } => data.full_extent(),
+                            _ => [width as u32, height as u32],
+                        };
+                        data.project_rgb_f32(&mut rgb, width, y0, strip_h, canvas, origin)?;
+                    } else if let Some(Stage {
+                        data: StageData::CwV6(data),
+                        ..
+                    }) = stages_ref[stage_idx].as_ref()
+                    {
+                        let canvas = match view {
+                            View::Region { .. } => data.full_extent(),
+                            _ => [width as u32, height as u32],
+                        };
+                        data.project_rgb_f32(&mut rgb, width, y0, strip_h, canvas, origin)?;
+                    } else if let Some(Stage {
+                        data: StageData::Sparse(patches),
+                        ..
+                    }) = stages_ref[stage_idx].as_ref()
+                    {
+                        for dy in 0..strip_h {
+                            let y = y0 + dy;
+                            let rslice = &mut rgb[dy * width * 3..(dy + 1) * width * 3];
+                            apply_sparse_patches_row(
+                                rslice,
+                                y as u32,
+                                0,
+                                width,
+                                stage_idx,
+                                patches,
+                                degree,
+                                sub,
+                            );
+                        }
+                    }
+                }
+                if stage_idx == anchor_idx && any_face_skin {
+                    if let Some(ctx) = context.filter(|c| c.is_makeup_protect_enabled()) {
+                        for dy in 0..strip_h {
+                            let y = y0 + dy;
+                            let rslice = &mut rgb[dy * width * 3..(dy + 1) * width * 3];
+                            let cslice = &strip_rgba[dy * width * 4..(dy + 1) * width * 4];
+                            makeup_protect::apply_global_makeup_restore_row(
+                                rslice, cslice, y, width, ctx,
+                            );
+                        }
+                    }
                 }
             }
-            if stage_idx == anchor_idx && any_face_skin {
-                if let Some(ctx) = context.filter(|c| c.is_makeup_protect_enabled()) {
-                    makeup_protect::apply_global_makeup_restore_row(
-                        &mut rgb, chunk, y, width, ctx,
-                    );
+            for (i, pixel) in strip_rgba.chunks_exact_mut(4).enumerate() {
+                for c in 0..3 {
+                    pixel[c] = (rgb[i * 3 + c].clamp(0.0, 1.0) * 255.0).round() as u8;
                 }
             }
-        }
-        for (i, pixel) in chunk.chunks_exact_mut(4).enumerate() {
-            for c in 0..3 {
-                pixel[c] = (rgb[i * 3 + c].clamp(0.0, 1.0) * 255.0).round() as u8;
-            }
-        }
-    }
+            Ok(())
+        })?;
     Ok(out)
 }
 #[cfg(test)]

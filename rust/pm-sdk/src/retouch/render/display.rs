@@ -11,9 +11,11 @@ impl Session {
             params,
             strengths,
             view,
-            interactive,
+            interactive: stage_interactive,
+            caller_interactive,
             ..
         } = plan.request;
+        let interactive = stage_interactive;
         let RenderPlan {
             recipe,
             native_p,
@@ -31,10 +33,8 @@ impl Session {
         // + downscaling 2048->1024 on CPU, cache a downscaled (base_l1, l2) pair at the
         // requested draft target size (e.g. 1024px) and run Halide L3 + linear transfer
         // directly at draft resolution (~5-8ms total!).
-        let draft_l3_target = if interactive && has_l3 && matches!(view, View::Preview) {
-            target_extent.filter(|&(tw, th)| {
-                tw > 0 && th > 0 && tw <= width && th <= height && (tw < width || th < height)
-            })
+        let draft_l3_target = if caller_interactive && has_l3 && matches!(view, View::Preview) {
+            target_extent.filter(|&(tw, th)| tw > 0 && th > 0 && tw <= width && th <= height)
         } else {
             None
         };
@@ -67,7 +67,7 @@ impl Session {
                 || self.retouch.last_interactive_l2_sig.as_ref() == Some(&cur_l2_sig);
             self.retouch.last_interactive_l2_sig = Some(cur_l2_sig);
             if use_draft_path {
-                let (draft_base, draft_l2) = {
+                let (draft_base_id, draft_l2_id, draft_base, draft_l2) = {
                     let hit = self.retouch.draft_l1_l2_cache.as_ref().filter(|d| {
                         d.key == cache_key
                             && &d.strengths == strengths
@@ -81,13 +81,15 @@ impl Session {
                             self.diagnostics.timings.cache_status = "draft_l2_hit".into();
                         }
                         (
+                            d.base_id,
+                            d.l2_id,
                             std::sync::Arc::clone(&d.base_rgba),
                             std::sync::Arc::clone(&d.l2_rgba),
                         )
                     } else {
-                        let (bw, bh, base_full) = {
+                        let (bw, bh, base_id, base_full) = {
                             let cache = self.retouch.cache_mut(view).unwrap();
-                            (cache.base.width, cache.base.height, cache.base.rgba.clone())
+                            (cache.base.width, cache.base.height, cache.base_id, cache.base.rgba.clone())
                         };
                         let l2_small = self.compose_l2_and_transfer_l3_ref(
                             view,
@@ -101,19 +103,24 @@ impl Session {
                             [0, 0, bw, bh],
                             Some([tw, th]),
                         )?;
-                        let b_small = fit_frame_to(
-                            Frame {
-                                width: bw,
-                                height: bh,
-                                rgba: base_full,
-                                gpu_ms: 0.0,
-                                mip: 0,
-                            },
-                            tw,
-                            th,
-                        );
-                        let b_arc = std::sync::Arc::new(b_small.rgba);
-                        let l2_arc = std::sync::Arc::new(l2_small.rgba);
+                        let (b_id, b_arc): (u64, Arc<[u8]>) = if (bw, bh) == (tw, th) {
+                            (base_id, Arc::from(base_full))
+                        } else {
+                            let b_small = fit_frame_to(
+                                Frame {
+                                    width: bw,
+                                    height: bh,
+                                    rgba: base_full,
+                                    gpu_ms: 0.0,
+                                    mip: 0,
+                                },
+                                tw,
+                                th,
+                            );
+                            (next_retouch_buffer_id(), Arc::from(b_small.rgba))
+                        };
+                        let l2_id = next_retouch_buffer_id();
+                        let l2_arc: Arc<[u8]> = Arc::from(l2_small.rgba);
                         self.retouch.draft_l1_l2_cache = Some(DraftL1L2Cache {
                             key: cache_key,
                             strengths: *strengths,
@@ -121,10 +128,12 @@ impl Session {
                             keep_tex_q,
                             width: tw,
                             height: th,
-                            base_rgba: std::sync::Arc::clone(&b_arc),
-                            l2_rgba: std::sync::Arc::clone(&l2_arc),
+                            base_id: b_id,
+                            l2_id,
+                            base_rgba: Arc::clone(&b_arc),
+                            l2_rgba: Arc::clone(&l2_arc),
                         });
-                        (b_arc, l2_arc)
+                        (b_id, l2_id, b_arc, l2_arc)
                     }
                 };
                 apply_curves_if_changed(self, &recipe.curves, &recipe.local_curves)?;
@@ -138,6 +147,33 @@ impl Session {
                 let live_l3 = run_with_renderer_retry(self, &l3_hp, |engine| {
                     engine.render_preview_rgba(tw, th, &l3_hp)
                 })?;
+                #[cfg(feature = "wgpu-backend")]
+                if let Some(engine) = self
+                    .engine
+                    .as_deref()
+                    .filter(|e| e.supports_gpu_retouch_composite())
+                {
+                    let rgba = engine.transfer_l3_rgba8_for_display(
+                        Some((draft_base_id, draft_l2_id)),
+                        [tw, th],
+                        &draft_base,
+                        &draft_l2,
+                        &live_l3.rgba,
+                        [live_l3.width, live_l3.height],
+                        [0, 0],
+                        false,
+                        None,
+                    )?;
+                    return Ok(Frame {
+                        width: tw,
+                        height: th,
+                        rgba,
+                        gpu_ms: self.diagnostics.timings.backend_wall_ms,
+                        mip: 0,
+                    });
+                }
+                let _ = draft_base_id;
+                let _ = draft_l2_id;
                 let mut out =
                     transfer_l3_after_l2_slices(&draft_base, tw, th, &draft_l2, [0, 0], live_l3, true)?;
                 out.gpu_ms = self.diagnostics.timings.backend_wall_ms;
@@ -251,7 +287,7 @@ impl Session {
                     strengths,
                     sub,
                     keep_texture,
-                    interactive,
+                    caller_interactive,
                     !interactive,
                     crop_rect,
                     target_extent
@@ -375,7 +411,7 @@ impl Session {
                     )
                 },
             )?;
-            if !interactive && matches!(view, View::Preview) && (out.width, out.height) == (base_w, base_h) {
+            if !caller_interactive && matches!(view, View::Preview) && (out.width, out.height) == (base_w, base_h) {
                 let full = plan.request.full;
                 let reference = display_reference.to_vec();
                 self.remember_zoom_material(recipe, params, [full.0, full.1], out, reference)?;
@@ -400,7 +436,7 @@ impl Session {
             params,
             strengths,
             view,
-            interactive,
+            caller_interactive: interactive,
             ..
         } = plan.request;
         if !(matches!(view, View::Preview)
@@ -440,5 +476,211 @@ impl Session {
         } else {
             self.retouch.interactive_warp_base = None;
         }
+    }
+
+    /// Zero-readback direct-to-GPU grading path when active L2 beauty stages and base cache are
+    /// already exact and materialized for `View::Preview`: renders live L3 and runs 16-tap
+    /// `TransferL3Pass::encode_u8` directly into `target` on GPU.
+    #[cfg(feature = "wgpu-backend")]
+    pub(crate) fn try_render_beauty_l3_display(
+        &mut self,
+        recipe: &Recipe,
+        target: &wgpu::Texture,
+        interactive: bool,
+    ) -> Result<bool> {
+        let p = &recipe.params;
+        if self.owns_renderer
+            || self.tools.is_active()
+            || p.hdr_enabled
+            || p.ai_denoise_amount > 0.0
+            || p.portrait_blur.abs() > 0.001
+            || p.long_legs.abs() > 0.001
+            || !recipe.makeup_face_overrides.is_empty()
+            || crate::overlays::has_active_overlays(p)
+            || self.sync.raw_owned.has_source()
+            || self.doc.decoded.is_none()
+            || self.doc.analysis.is_none()
+        {
+            return Ok(false);
+        }
+        if target.format() != wgpu::TextureFormat::Rgba8Unorm
+            || !target
+                .usage()
+                .contains(wgpu::TextureUsages::STORAGE_BINDING | wgpu::TextureUsages::TEXTURE_BINDING)
+            || !self
+                .engine
+                .as_deref()
+                .is_some_and(|e| e.supports_gpu_retouch_composite())
+        {
+            return Ok(false);
+        }
+        let dir = self.config.retouch_models_dir.as_deref();
+        let mut eff_p = recipe.params;
+        if dir.is_some() {
+            self.prune_faceless_retouch(&mut eff_p);
+        }
+        let strengths = released_degrees(&eff_p, dir);
+        if !strengths.iter().any(|&s| s != 0.0) {
+            return Ok(false);
+        }
+        let native_p = native_params(&eff_p, dir);
+        let l1_p = l1_params(&eff_p);
+        let sub = SparseSubParams::from_params(&eff_p);
+        let sub_key = compose_sub_key(sub);
+        let keep_tex_q = ((eff_p.keep_texture / 100.0).clamp(0.0, 1.0) * 1000.0).round() as u32;
+        let mp_flag = u8::from(eff_p.makeup_protect > 0.5);
+        let role_key = crate::retouch::role_routing::role_policy_key(&eff_p);
+
+        let Some((base_w, base_h, cached_key)) = self
+            .retouch
+            .caches[View::Preview.slot()]
+            .as_ref()
+            .map(|c| (c.base.width, c.base.height, c.key.clone()))
+        else {
+            return Ok(false);
+        };
+        let (tw, th) = (target.width(), target.height());
+        if tw == 0 || th == 0 || tw > base_w || th > base_h {
+            return Ok(false);
+        }
+        if !interactive && (tw != base_w || th != base_h) {
+            return Ok(false);
+        }
+
+        let provenance = self.render_l1_material_identity(true)?;
+        let material_scope: String = provenance.0.iter().map(|v| format!("{v:02x}")).collect();
+        let l1_key_str = l1_cache_key(
+            &l1_p,
+            recipe.dcp_profile_path.as_deref(),
+            recipe.lens_profile_override.as_deref(),
+        )?;
+        let expected_key = format!(
+            "{material_scope}:{mp_flag}:{role_key:x}:0:0:{base_w}:{base_h}:{l1_key_str}"
+        );
+        if cached_key != expected_key {
+            return Ok(false);
+        }
+
+        let halo_pad = HALO
+            * (0..COUNT)
+                .filter(|&i| is_tiled_stage(i) && strengths[i] != 0.0)
+                .count() as u32;
+        let req_rect = pm_render_contract::ViewportRect::new(0, 0, base_w, base_h);
+        {
+            let Some(cache) = self.retouch.caches[View::Preview.slot()].as_ref() else {
+                return Ok(false);
+            };
+            for &i in &EXEC_ORDER {
+                if strengths[i] == 0.0 {
+                    continue;
+                }
+                let expected_up = feature_upstream_for_view_mode_sub(
+                    &strengths,
+                    sub,
+                    i,
+                    View::Preview,
+                    true,
+                );
+                if !cache.stages[i]
+                    .as_ref()
+                    .is_some_and(|s| s.quality == StageQuality::Exact && s.upstream == expected_up)
+                {
+                    return Ok(false);
+                }
+                if !self.retouch.stage_coverage_valid(
+                    cache,
+                    i,
+                    req_rect,
+                    halo_pad,
+                    &expected_up,
+                ) {
+                    return Ok(false);
+                }
+            }
+        }
+
+        let (base_id, l2_id, l2_arc) = {
+            let existing = self.retouch.caches[View::Preview.slot()]
+                .as_ref()
+                .and_then(|c| {
+                    c.composed_l2.as_deref().and_then(|(cs, csub, ckt, c_rgba)| {
+                        (*cs == strengths
+                            && *csub == sub_key
+                            && *ckt == keep_tex_q
+                            && c_rgba.len() == c.base.rgba.len())
+                        .then(|| (c.base_id, c.composed_l2_id, Arc::clone(c_rgba)))
+                    })
+                });
+            if let Some(hit) = existing {
+                hit
+            } else {
+                let keep_tex = (eff_p.keep_texture / 100.0).clamp(0.0, 1.0);
+                let frame = self.compose_l2_and_transfer_l3_ref(
+                    View::Preview,
+                    None,
+                    None,
+                    &strengths,
+                    sub,
+                    keep_tex,
+                    false,
+                    true,
+                    [0, 0, base_w, base_h],
+                    None,
+                )?;
+                let cache = self.retouch.caches[View::Preview.slot()].as_mut().unwrap();
+                let (l2_id, l2_arc) = if let Some((_, _, _, c_rgba)) = cache.composed_l2.as_deref()
+                {
+                    (cache.composed_l2_id, Arc::clone(c_rgba))
+                } else {
+                    let id = next_retouch_buffer_id();
+                    let arc: Arc<[u8]> = Arc::from(frame.rgba);
+                    (id, arc)
+                };
+                (cache.base_id, l2_id, l2_arc)
+            }
+        };
+
+        let gpu = self.cache_hub.gpu_coordinator();
+        let _foreground = self.warmup.enter_with_gpu(gpu.clone());
+        let _lease = self.cancel.enter(None)?;
+        let Some(_work) = crate::runtime::work_admission::try_display(
+            &gpu,
+            tw,
+            th,
+            || self.cancel.check(),
+        )?
+        else {
+            return Ok(false);
+        };
+        let _ = self.prepare_materialized_recipe(recipe, false)?;
+        let l3_hp = backend_params(
+            self,
+            &crate::masks::strip_halide_vertical_stretch_if_pose(
+                self.doc.analysis.as_deref(),
+                &native_p,
+            ),
+        );
+        let engine = self.engine.as_deref().context("display renderer unavailable")?;
+        let cache = self.retouch.caches[View::Preview.slot()]
+            .as_ref()
+            .context("preview cache missing")?;
+        match engine.render_display_with_l3_transfer(
+            target,
+            &l3_hp,
+            Some((base_id, l2_id)),
+            [base_w, base_h],
+            &cache.base.rgba,
+            &l2_arc,
+            !interactive,
+        ) {
+            Ok(()) => {}
+            Err(err) if err.downcast_ref::<pm_engine::DisplayRoiNotResident>().is_some() => {
+                return Ok(false);
+            }
+            Err(err) => return Err(err),
+        }
+        self.sync.base_preview_cache = None;
+        self.sync.base_preview_artifact = None;
+        Ok(true)
     }
 }

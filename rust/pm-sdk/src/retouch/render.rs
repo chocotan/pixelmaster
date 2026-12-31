@@ -450,6 +450,7 @@ impl Session {
             full: (full_w, full_h),
             view,
             interactive,
+            caller_interactive,
             any_features,
             dir: dir.as_deref(),
         };
@@ -770,6 +771,7 @@ fn seed_test_endpoint_base(
         full,
         canvas: preview_extent(full.0, full.1),
         interactive: false,
+        caller_interactive: false,
         any_features: false,
         dir: Some(dir),
     };

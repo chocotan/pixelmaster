@@ -230,7 +230,7 @@ impl Desktop {
                             format!("所选目录中未找到匹配的缺失原片 {}", chosen_dir.display())
                         }
                     );
-                    doc.save().with_context(|| {
+                    doc.clone().save().with_context(|| {
                         if is_en() {
                             format!("Failed to save relinked project {}", path.display())
                         } else {
@@ -242,7 +242,11 @@ impl Desktop {
                     } else {
                         format!("已重新关联 {relinked} 张原片")
                     }));
-                    FileResult::Refresh
+                    if append {
+                        FileResult::Open(Box::new(doc))
+                    } else {
+                        FileResult::Refresh
+                    }
                 }
                 Command::Rename(path, name, stamp) => {
                     stamp.check_project(&path)?;
@@ -397,6 +401,7 @@ impl Desktop {
                 let busy = self.tool_in_progress()
                     || self.editor.gesture
                     || self.editor.masks.dragging()
+                    || self.workspace.hover_preview_active
                     || self.save_op.is_some()
                     || self.leave.is_some()
                     || in_flight_now;
@@ -543,11 +548,17 @@ impl Desktop {
             .get_or_insert_with(|| Arc::new(AtomicUsize::new(0)))
             .clone();
         fg.store(0, Ordering::Release);
-        let paths: Vec<PathBuf> = doc.project.photos.iter().map(|p| p.path.clone()).collect();
+        let start = self.editor.index.saturating_sub(15);
+        let end = (self.editor.index + 16).min(doc.project.photos.len());
+        let paths: Vec<PathBuf> = doc.project.photos[start..end]
+            .iter()
+            .map(|p| p.path.clone())
+            .collect();
+        let local_index = self.editor.index - start;
         state.source = self.editor.source;
         state.cancel = Some(Arc::clone(&cancel));
         drop(state);
-        cache.schedule_raw_window(paths, self.editor.index, fg, cancel);
+        cache.schedule_raw_window(paths, local_index, fg, cancel);
     }
 
     pub(super) fn poll_files(&mut self, ctx: &egui::Context) {
@@ -576,7 +587,19 @@ impl Desktop {
                 }
             }
             Ok(FileResult::Renamed(old_path, new_path, new_stamp)) => {
-                self.library.rename_item(&old_path, new_path, new_stamp);
+                self.library.rename_item(&old_path, new_path.clone(), new_stamp);
+                if self
+                    .doc
+                    .as_ref()
+                    .and_then(|d| d.project.path.as_ref())
+                    == Some(&old_path)
+                {
+                    if let Some(doc) = self.doc.as_mut() {
+                        doc.project.path = Some(new_path.clone());
+                    }
+                    let _ = library::record_recent_project(&new_path);
+                    self.notify(tr("项目已重命名"));
+                }
             }
             Ok(FileResult::Refresh) => {
                 self.library.refresh();
@@ -588,7 +611,7 @@ impl Desktop {
                 cancel_neighbor_prefetch();
                 let recovered = doc.recovered_from_autosave;
                 let warnings = std::mem::take(&mut doc.recovered_warnings);
-                let (missing_count, _) = doc.missing_photos_summary();
+                let (missing_count, _) = doc.initial_missing;
                 let index = (doc.project.current.max(0) as usize)
                     .min(doc.project.photos.len().saturating_sub(1));
                 self.doc = Some(*doc);

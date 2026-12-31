@@ -111,7 +111,22 @@ impl WgpuRenderEngine {
         region: Option<[u32; 4]>,
         target: &wgpu::Texture,
     ) -> anyhow::Result<()> {
-        self.render_adjusted(params, curves, records, local_color, portrait, region, Some(target))?
+        self.render_adjusted(params, curves, records, local_color, portrait, region, Some((target, false)))?
+            .into_submitted()
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn render_adjusted_to_portrait_target(
+        &self,
+        params: &crate::uniforms::RenderParams,
+        curves: &crate::uniforms::color::ColorSidecars,
+        records: &[crate::uniforms::local::LocalControlRecord],
+        local_color: &crate::uniforms::local_color::LocalColorSidecars,
+        portrait: &crate::uniforms::portrait::PortraitParams,
+        region: Option<[u32; 4]>,
+        target: &wgpu::Texture,
+    ) -> anyhow::Result<()> {
+        self.render_adjusted(params, curves, records, local_color, portrait, region, Some((target, true)))?
             .into_submitted()
     }
 
@@ -124,7 +139,7 @@ impl WgpuRenderEngine {
         local_color: &crate::uniforms::local_color::LocalColorSidecars,
         portrait: &crate::uniforms::portrait::PortraitParams,
         region: Option<[u32; 4]>,
-        target: Option<&wgpu::Texture>,
+        target: Option<(&wgpu::Texture, bool)>,
     ) -> Result<crate::core_pipeline::CoreOutput> {
         local_color.validate()?;
         portrait.validate()?;
@@ -157,7 +172,7 @@ impl WgpuRenderEngine {
             canvas_height: params.geometry.canvas_size[1],
             mip: 0,
         }).unwrap_or_else(|| crate::core_pipeline::CorePipeline::roi(params));
-        let frame_res = core.as_mut().unwrap().render_with_local_roi(
+        let frame_res = core.as_mut().unwrap().render_with_local_roi_mode(
             &self.context, pool, graph, staging, source.as_ref().unwrap(), params, curves,
             sidecars, records, local_color, portrait, roi, target,
         );

@@ -174,20 +174,25 @@ impl Desktop {
         }
         let start = e.changed_at.unwrap_or_else(Instant::now);
         let photo = &self.doc.as_ref().unwrap().project.photos[e.index];
-        // Only a view change may project a completed portrait. Parameter edits
-        // must pass through the worker's model checks and exact materialization.
-        if (e.analysis_rev != 0 || crate::beauty::is_active(&photo.params))
-            && (target.region.is_none()
-                || target.interactive
+        // Zoom regions with active beauty may only project settled cached tiles directly;
+        // full-canvas overview L3 edits route directly to GPU when preview L2 is materialized.
+        if crate::beauty::is_active(&photo.params)
+            && target.region.is_some()
+            && (target.interactive
                 || e.canvas.displayed.is_none_or(|shown| {
                     shown.source != target.source || shown.edit != target.edit || shown.interactive
                 }))
         {
             return;
         }
+        let cached_doc = e.cached_mask_doc(photo);
         let submit = Instant::now();
-        match self.display.grade(&self.worker, photo, target, size) {
+        match self
+            .display
+            .grade(&self.worker, photo, cached_doc.as_deref(), target, size)
+        {
             Ok(Some(id)) => {
+                let e = &mut self.editor;
                 e.sdk_ms = submit.elapsed().as_secs_f64() * 1000.;
                 e.last_e2e_ms = start.elapsed().as_secs_f64() * 1000.;
                 if let Ok(extent) = target.extent(size) {
@@ -351,6 +356,20 @@ impl Desktop {
             }
             return;
         }
+        // Rapid culling switches (<140ms between switches): show instant fast proxy first
+        // and debounce launching full LibRaw RAW demosaic by 55ms so fast Left/Right taps
+        // never stall behind obsolete full-res decodes.
+        if self.editor.info.is_none() && self.editor.rapid_switch {
+            let elapsed = self
+                .editor
+                .last_switch_at
+                .map_or(Duration::MAX, |t| t.elapsed());
+            if elapsed < Duration::from_millis(55) {
+                ctx.request_repaint_after(Duration::from_millis(55) - elapsed);
+                return;
+            }
+            self.editor.rapid_switch = false;
+        }
         // Wait 1 UI layout frame on initial open when transitioning from Library -> Editor so
         // the right inspector panel settles its width before locking the first preview edge.
         if self.editor.info.is_none() {
@@ -430,6 +449,11 @@ impl Desktop {
     }
 
     pub(super) fn poll_worker(&mut self, ctx: &egui::Context) {
+        if let Some((source, img)) = self.worker.poll_fast_preview() {
+            if source == self.editor.source {
+                self.editor.canvas.seed_proxy_image(ctx, img);
+            }
+        }
         while let Ok(event) = self.worker.events.try_recv() {
             match event {
                 Event::PreviewAnalysis(source, interest, result)

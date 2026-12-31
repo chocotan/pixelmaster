@@ -409,6 +409,7 @@ impl Masks {
                         super::RasterMaskOrigin::Subject
                             | super::RasterMaskOrigin::Background
                             | super::RasterMaskOrigin::Sky
+                            | super::RasterMaskOrigin::SceneClasses(_)
                     ),
                     ..
                 }

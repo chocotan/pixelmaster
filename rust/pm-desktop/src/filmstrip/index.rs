@@ -49,13 +49,18 @@ pub(super) enum Filter {
     #[default]
     All,
     Starred,
+    RatingAtLeast(u8),
+    Edited,
     Flag(Flag),
 }
 
 impl Filter {
-    pub(super) const ALL: [Self; 5] = [
+    pub(super) const ALL: [Self; 8] = [
         Self::All,
         Self::Starred,
+        Self::RatingAtLeast(3),
+        Self::RatingAtLeast(4),
+        Self::Edited,
         Self::Flag(Flag::Picked),
         Self::Flag(Flag::Pending),
         Self::Flag(Flag::Rejected),
@@ -65,6 +70,10 @@ impl Filter {
         match self {
             Self::All => tr("所有"),
             Self::Starred => tr("已星标"),
+            Self::RatingAtLeast(3) => "≥3★",
+            Self::RatingAtLeast(4) => "≥4★",
+            Self::RatingAtLeast(_) => tr("高星级"),
+            Self::Edited => tr("已修图"),
             Self::Flag(flag) => flag.label(),
         }
     }
@@ -94,8 +103,9 @@ impl Sort {
 pub(super) struct View {
     pub(super) filter: Filter,
     pub(super) sort: Sort,
+    pub(super) search: String,
     pub(super) visible: Vec<usize>,
-    cached: Option<(Filter, Sort, u64)>,
+    cached: Option<(Filter, Sort, u64, String)>,
     positions: Vec<usize>,
     pub(super) hidden_selected: Option<usize>,
     pub(super) first_selected: [usize; 3],
@@ -110,8 +120,9 @@ impl View {
     }
 
     pub(super) fn refresh(&mut self, doc: &Document, culling: &super::culling::CullingState) {
-        let key = (self.filter, self.sort, culling.revision);
-        if self.cached == Some(key) && self.positions.len() == doc.project.photos.len() {
+        let query = self.search.trim().to_lowercase();
+        let key = (self.filter, self.sort, culling.revision, query.clone());
+        if self.cached.as_ref() == Some(&key) && self.positions.len() == doc.project.photos.len() {
             return;
         }
         let photos = &doc.project.photos;
@@ -120,9 +131,19 @@ impl View {
             let base_ok = match self.filter {
                 Filter::All => true,
                 Filter::Starred => doc.rating(i) > 0,
+                Filter::RatingAtLeast(min) => doc.rating(i) >= min,
+                Filter::Edited => super::tiles::is_photo_edited(&photos[i]),
                 Filter::Flag(flag) => Flag::get(doc, i) == flag,
             };
-            base_ok && culling.matches_photo(&photos[i].path)
+            let query_ok = query.is_empty()
+                || photos[i]
+                    .path
+                    .file_name()
+                    .unwrap_or_default()
+                    .to_string_lossy()
+                    .to_lowercase()
+                    .contains(&query);
+            base_ok && query_ok && culling.matches_photo(&photos[i].path)
         }));
         if culling.group_bursts {
             match self.sort {
@@ -176,14 +197,17 @@ impl View {
 impl Filmstrip {
     pub fn is_filtered(&self) -> bool {
         self.view.filter != Filter::All
+            || !self.view.search.trim().is_empty()
             || self.culling.filter != super::culling::AiCullingFilter::All
     }
 
     pub fn reset_filter(&mut self) {
         if self.view.filter != Filter::All
+            || !self.view.search.trim().is_empty()
             || self.culling.filter != super::culling::AiCullingFilter::All
         {
             self.view.filter = Filter::All;
+            self.view.search.clear();
             self.culling.set_filter(super::culling::AiCullingFilter::All);
             self.view.cached = None;
             self.reveal = true;
@@ -195,7 +219,8 @@ impl Filmstrip {
         if self
             .view
             .cached
-            .is_some_and(|(filter, sort, _)| affected(filter, sort))
+            .as_ref()
+            .is_some_and(|(filter, sort, _, _)| affected(*filter, *sort))
         {
             self.view.cached = None;
         }
@@ -214,7 +239,9 @@ impl Filmstrip {
             }
         }
         if changed > 0 {
-            self.invalidate_view(|filter, sort| filter == Filter::Starred || sort == Sort::Rating);
+            self.invalidate_view(|filter, sort| {
+                matches!(filter, Filter::Starred | Filter::RatingAtLeast(_)) || sort == Sort::Rating
+            });
         }
         changed
     }

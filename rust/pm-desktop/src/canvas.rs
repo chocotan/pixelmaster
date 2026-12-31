@@ -59,6 +59,7 @@ pub struct Canvas {
     area: Vec2,
     dpi: f32,
     pan: Vec2,
+    last_viewport_center: Option<Pos2>,
     zoom: Option<f32>,
     scale: f32,
     view_motion: Option<Instant>,
@@ -484,6 +485,28 @@ impl Canvas {
         self.edited(target);
     }
 
+    pub fn seed_proxy_texture(&mut self, texture: TextureHandle) {
+        if self.displayed.is_some() || self.direct.is_some() {
+            return;
+        }
+        let sz = texture.size();
+        if self.size.is_none() && sz[0] > 0 && sz[1] > 0 {
+            self.size = RenderExtent::preview(sz[0] as u32, sz[1] as u32).ok();
+        }
+        self.overview = Some(texture);
+    }
+
+    pub fn seed_proxy_image(&mut self, ctx: &egui::Context, img: egui::ColorImage) {
+        if self.displayed.is_some() || self.direct.is_some() {
+            return;
+        }
+        let [w, h] = img.size;
+        if self.size.is_none() && w > 0 && h > 0 {
+            self.size = RenderExtent::preview(w as u32, h as u32).ok();
+        }
+        upload(ctx, &mut self.overview, img);
+    }
+
     pub fn fit(&mut self) {
         self.zoom = None;
         self.pan = Vec2::ZERO;
@@ -492,6 +515,28 @@ impl Canvas {
 
     pub fn actual_size(&mut self) {
         self.set_zoom(1.);
+    }
+
+    pub fn toggle_100_zoom(&mut self, cursor: Option<Pos2>) {
+        let Some(size) = self.size else {
+            return;
+        };
+        let full = egui::vec2(size.width as f32, size.height as f32);
+        let fit = (self.area * self.dpi / full).min_elem().min(1.);
+        let at_100 = self.zoom.is_some() && (self.scale - 1.0).abs() < 0.01;
+        if at_100 || self.scale > 1.0 {
+            self.fit();
+            self.scale = fit;
+        } else {
+            let next = 1.0_f32.max(fit);
+            if let (Some(pos), Some(center)) = (cursor, self.last_viewport_center) {
+                let offset = pos - center;
+                self.pan = offset - (offset - self.pan) * (next / self.scale.max(1e-4));
+            }
+            self.zoom = Some(next);
+            self.scale = next;
+            self.view_motion = None;
+        }
     }
 
     pub fn set_zoom(&mut self, next: f32) {
@@ -791,6 +836,7 @@ impl Canvas {
         let bounds = viewport.shrink(12.);
         self.area = bounds.size().max(Vec2::splat(1.));
         self.dpi = ui.ctx().pixels_per_point();
+        self.last_viewport_center = Some(viewport.center());
         let mut panning = false;
         let mut splitting = false;
         let mut split_hover = false;
@@ -837,7 +883,11 @@ impl Canvas {
                     ui.memory_mut(|m| m.surrender_focus(focused));
                 }
             }
-            let over_canvas = !split_hover && response.hovered() && ui.rect_contains_pointer(viewport);
+            let modal_or_popup = ui
+                .ctx()
+                .memory(|m| m.any_popup_open() || m.top_modal_layer().is_some());
+            let over_canvas =
+                !modal_or_popup && !split_hover && response.hovered() && ui.rect_contains_pointer(viewport);
             if over_canvas
                 && (allow_pan
                     || !ui.input(|i| i.pointer.primary_down() || i.pointer.primary_released()))

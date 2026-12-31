@@ -14,6 +14,7 @@ use pm_engine::{
 /// Per-group modified parameter counts on a source photo, compared against its file-type baseline.
 #[derive(Clone, Default)]
 struct GroupCounts {
+    white_balance: usize,
     color: usize,
     tone: usize,
     curves: usize,
@@ -31,6 +32,7 @@ struct GroupCounts {
 impl GroupCounts {
     fn default_safe_selection(&self) -> SyncGroups {
         let mut g = SyncGroups {
+            white_balance: self.white_balance > 0,
             color: self.color > 0,
             tone: self.tone > 0,
             curves: self.curves > 0,
@@ -43,6 +45,7 @@ impl GroupCounts {
         };
         if !g.any() && self.beauty_reshape == 0 && self.local_masks == 0 {
             // Source has no edits at all: allow quick reset-sync across global adjust groups.
+            g.white_balance = true;
             g.color = true;
             g.tone = true;
             g.curves = true;
@@ -52,7 +55,8 @@ impl GroupCounts {
     }
 
     fn has_unmodified_checked(&self, selected: SyncGroups) -> bool {
-        (selected.color && self.color == 0)
+        (selected.white_balance && self.white_balance == 0)
+            || (selected.color && self.color == 0)
             || (selected.tone && self.tone == 0)
             || (selected.curves && self.curves == 0)
             || (selected.global && self.global == 0)
@@ -761,10 +765,14 @@ fn copy_beauty_reshape(dst: &mut AdjustParams, src: &AdjustParams) {
 
 fn classify_edit_key(key: &str) -> u8 {
     match key {
-        "kelvin" | "temperature" | "tint" | "vibrance" | "saturation" | "hsl" | "bwEnabled"
+        "kelvin" | "temperature" | "tint" => 4, // white_balance
+        "vibrance" | "saturation" | "hsl" | "bwEnabled"
         | "bwMix" | "colorGrading" | "gradingBlending" | "gradingBalance" | "pointCount"
         | "pointColors" | "calibRh" | "calibRs" | "calibGh" | "calibGs" | "calibBh"
-        | "calibBs" | "profileId" | "profileAmount" => 0, // color
+        | "calibBs" | "profileId" | "profileAmount"
+        | "creativeLookId" | "creativeLookStrength" | "creativeLookIlluminant"
+        | "globalLutId" | "globalLutStrength" | "globalLutColorSpace"
+        | "colorMatchStrength" | "colorMatchTone" | "colorMatchColor" | "colorMatchSkinProtect" => 0, // color
         "exposure" | "contrast" | "brightness" | "highlights" | "shadows" | "whites"
         | "blacks" | "clarity" | "dehaze" | "levelsInBlack" | "levelsInWhite"
         | "levelsGamma" | "levelsOutBlack" | "levelsOutWhite" => 1, // tone
@@ -796,10 +804,17 @@ fn measure_source_groups(source: &PhotoEntry) -> GroupCounts {
                     1 => counts.tone += 1,
                     2 => counts.curves += 1,
                     3 => counts.global += 1,
+                    4 => counts.white_balance += 1,
                     _ => {}
                 }
             }
         }
+    }
+    if source.global_lut_path().is_some()
+        || source.color_match_ref_path().is_some()
+        || source.params.color_match_stats.is_active()
+    {
+        counts.color += 1;
     }
     if source.curves != base.curves {
         counts.curves += 1;
@@ -822,7 +837,7 @@ fn build_filtered_preset(
     curves: pm_engine::project::CurveBank,
     groups: SyncGroups,
 ) -> Result<Option<EditPreset>> {
-    if !(groups.color || groups.tone || groups.curves || groups.global) {
+    if !(groups.white_balance || groups.color || groups.tone || groups.curves || groups.global) {
         return Ok(None);
     }
     let mut preset = EditPreset::capture(name.into(), params, curves)?;
@@ -831,6 +846,7 @@ fn build_filtered_preset(
         1 => groups.tone,
         2 => groups.curves,
         3 => groups.global,
+        4 => groups.white_balance,
         _ => false,
     });
     Ok(Some(preset))
@@ -853,14 +869,18 @@ fn apply_sync_to_photo(
             .apply(photo.params)
             .with_context(|| photo.path.display().to_string())?;
         photo.params = params;
+        if groups.white_balance && src_is_raw != dst_is_raw {
+            // Prevent RAW<->JPEG Kelvin mismatch when batch syncing across mixed formats.
+            photo.params.kelvin = orig_kelvin;
+        }
         if groups.color {
-            // Keep the destination's RAW profile, and prevent RAW<->JPEG Kelvin mismatch.
+            // Keep the destination's RAW profile.
             if photo.dcp_profile_path().is_some() {
                 photo.params.profile_id = 0.;
             }
-            if src_is_raw != dst_is_raw {
-                photo.params.kelvin = orig_kelvin;
-            }
+            photo.set_global_lut_path(src.global_lut_path());
+            photo.set_color_match_ref_path(src.color_match_ref_path());
+            photo.params.color_match_stats = src_params.color_match_stats;
         }
         if groups.global && !src_is_raw && dst_is_raw && src_params.color_noise == 0. {
             // Do not let a JPEG source's default 0.0 wipe a RAW destination's chroma denoise.
@@ -971,7 +991,8 @@ impl Desktop {
         if !groups.any() && counts.beauty_reshape > 0 {
             groups.beauty_reshape = true;
         }
-        if counts.color == 0
+        if counts.white_balance == 0
+            && counts.color == 0
             && counts.tone == 0
             && counts.curves == 0
             && counts.global == 0
@@ -990,6 +1011,9 @@ impl Desktop {
             params: source.params,
             curves: source.curves.clone(),
             local_curves: source.local_curves.clone(),
+            local_pro_grading: source.local_pro_grading(),
+            global_lut_path: source.global_lut_path().map(str::to_owned),
+            color_match_ref_path: source.color_match_ref_path().map(str::to_owned),
             local_masks: source.local_masks.clone(),
             mask_mode: self.workspace.sync_mask_mode,
             groups,
@@ -1029,6 +1053,9 @@ impl Desktop {
         src_photo.params = copied.params;
         src_photo.curves = copied.curves;
         src_photo.local_curves = copied.local_curves;
+        src_photo.set_local_pro_grading(copied.local_pro_grading);
+        src_photo.set_global_lut_path(copied.global_lut_path.as_deref());
+        src_photo.set_color_match_ref_path(copied.color_match_ref_path.as_deref());
         src_photo.local_masks = copied.local_masks;
         if let Err(err) = self.apply_batch_params(
             &targets,
@@ -1328,7 +1355,14 @@ impl Desktop {
         let mask_note = sample_report.as_ref().and_then(|r| {
             let skipped = r.skipped_brushed_slots + r.skipped_person_specific;
             let synced = r.synced_ai_records + r.synced_custom_slots;
-            if skipped > 0 && synced > 0 {
+            let hybrid = r.stripped_hybrid_slots;
+            if hybrid > 0 {
+                Some(if crate::i18n::is_en() {
+                    format!(" · {synced} dynamic AI mask(s) synced; {hybrid} hybrid mask(s) stripped hand brushes & recomputed AI base")
+                } else {
+                    format!(" · 已动态同步 {synced} 个蒙版，其中 {hybrid} 个混合蒙版已剥离手绘笔触并保留/重算 AI 基础")
+                })
+            } else if skipped > 0 && synced > 0 {
                 Some(if crate::i18n::is_en() {
                     format!(" · {synced} AI/range mask(s) synced dynamically, {skipped} hand-brushed/photo-bound skipped")
                 } else {
@@ -1530,7 +1564,17 @@ impl Desktop {
                 .to_string_lossy()
                 .into_owned();
             let source_path_str = source.path.display().to_string();
-            let counts = measure_source_groups(source);
+            let cur_edit = self.editor.edit;
+            let counts_id = egui::Id::new("pm-sync-counts-cache");
+            let counts = ctx
+                .data(|d| d.get_temp::<(usize, u64, GroupCounts)>(counts_id))
+                .filter(|(idx, ed, _)| *idx == active && *ed == cur_edit)
+                .map(|(_, _, c)| c)
+                .unwrap_or_else(|| {
+                    let c = measure_source_groups(source);
+                    ctx.data_mut(|d| d.insert_temp(counts_id, (active, cur_edit, c.clone())));
+                    c
+                });
             let thumbnail = self.strip.cached_thumbnail(&source.path);
             let batch = self.strip.batch(doc, active).excluding_source();
             if !self.workspace.sync_initialized {
@@ -1651,6 +1695,7 @@ impl Desktop {
                 };
                 let g = &mut self.workspace.sync_groups;
                 ui.horizontal_wrapped(|ui| {
+                    ui.checkbox(&mut g.white_balance, group_label("白平衡", counts.white_balance));
                     ui.checkbox(&mut g.color, group_label("颜色", counts.color));
                     ui.checkbox(&mut g.tone, group_label("影调", counts.tone));
                     ui.checkbox(&mut g.curves, group_label("曲线", counts.curves));

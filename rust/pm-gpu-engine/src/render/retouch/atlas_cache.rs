@@ -20,6 +20,7 @@ const RETOUCH_RGBA8_INPUT_CACHE_MAX_BYTES: usize = 16 * 1024 * 1024;
 
 pub(super) struct CachedRetouchRgba8 {
     extent: [u32; 2],
+    fast_id: Option<u64>,
     pub(super) host: Vec<u8>,
     texture: wgpu::Texture,
     _reservation: ExternalReservation,
@@ -38,6 +39,7 @@ pub(crate) struct RetouchAtlasCache {
     order: VecDeque<u64>,
     max_entries: usize,
     pub(super) rgba8_inputs: [Option<CachedRetouchRgba8>; 2],
+    pub(super) l2_rgba8_input: Option<CachedRetouchRgba8>,
     pub(super) rgba8_transfers: [Rgba8InputTransfers; 2],
     #[cfg(test)]
     pub(super) disable_rgba8_reuse: bool,
@@ -56,6 +58,7 @@ impl RetouchAtlasCache {
             order: VecDeque::with_capacity(max_entries),
             max_entries: max_entries.max(1),
             rgba8_inputs: [None, None],
+            l2_rgba8_input: None,
             rgba8_transfers: [Rgba8InputTransfers::default(); 2],
             #[cfg(test)]
             disable_rgba8_reuse: false,
@@ -78,6 +81,7 @@ impl RetouchAtlasCache {
         self.entries.clear();
         self.order.clear();
         self.rgba8_inputs = [None, None];
+        self.l2_rgba8_input = None;
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -91,86 +95,72 @@ impl RetouchAtlasCache {
         rgba8: &[u8],
         transient: &mut Option<PoolTexture>,
     ) -> Result<wgpu::Texture> {
-        let limit = device.limits().max_texture_dimension_2d;
-        ensure!(
-            extent[0] > 0 && extent[1] > 0 && extent[0] <= limit && extent[1] <= limit,
-            "texture exceeds adapter dimension limit"
-        );
-        let stats = &mut self.rgba8_transfers[slot];
-        #[cfg(test)]
-        if self.disable_rgba8_reuse {
-            self.rgba8_inputs[slot] = None;
-            *transient = Some(upload_rgba8_pool_tex(
-                device, queue, pool, extent[0], extent[1], rgba8,
-            )?);
-            stats.uploads += 1;
-            stats.uploaded_bytes += rgba8.len() as u64;
-            return Ok(transient.as_ref().unwrap().texture.clone());
-        }
-        // Exact bytes, not a pointer or lossy hash, identify this quantized representation.
-        if let Some(hit) = self.rgba8_inputs[slot]
-            .as_ref()
-            .filter(|cached| cached.extent == extent && cached.host == rgba8)
-        {
-            stats.hits += 1;
-            stats.reused_bytes += rgba8.len() as u64;
-            return Ok(hit.texture.clone());
-        }
-        // The backend lock and completed synchronous readback leave no outstanding consumer.
-        let mut cached = self.rgba8_inputs[slot]
-            .take()
-            .filter(|input| input.extent == extent);
-        if cached.is_none() && rgba8.len() <= RETOUCH_RGBA8_INPUT_CACHE_MAX_BYTES {
-            if let Ok(reservation) = pool.reserve_external(rgba8.len() as u64) {
-                let texture = device.create_texture(&wgpu::TextureDescriptor {
-                    label: Some("Retouch retained RGBA8 input"),
-                    size: wgpu::Extent3d {
-                        width: extent[0],
-                        height: extent[1],
-                        depth_or_array_layers: 1,
-                    },
-                    mip_level_count: 1,
-                    sample_count: 1,
-                    dimension: wgpu::TextureDimension::D2,
-                    format: wgpu::TextureFormat::Rgba8Unorm,
-                    usage: wgpu::TextureUsages::TEXTURE_BINDING
-                        | wgpu::TextureUsages::COPY_DST
-                        | wgpu::TextureUsages::COPY_SRC,
-                    view_formats: &[],
-                });
-                cached = Some(CachedRetouchRgba8 {
-                    extent,
-                    host: Vec::with_capacity(rgba8.len()),
-                    texture,
-                    _reservation: reservation,
-                });
-            }
-        }
-        let texture = if let Some(mut input) = cached {
-            queue.write_texture(
-                input.texture.as_image_copy(),
-                rgba8,
-                wgpu::TexelCopyBufferLayout {
-                    offset: 0,
-                    bytes_per_row: Some(extent[0] * 4),
-                    rows_per_image: Some(extent[1]),
-                },
-                input.texture.size(),
-            );
-            input.host.clear();
-            input.host.extend_from_slice(rgba8);
-            let texture = input.texture.clone();
-            self.rgba8_inputs[slot] = Some(input);
-            texture
-        } else {
-            *transient = Some(upload_rgba8_pool_tex(
-                device, queue, pool, extent[0], extent[1], rgba8,
-            )?);
-            transient.as_ref().unwrap().texture.clone()
-        };
-        stats.uploads += 1;
-        stats.uploaded_bytes += rgba8.len() as u64;
-        Ok(texture)
+        cached_rgba8_slot(
+            &mut self.rgba8_inputs[slot],
+            Some(&mut self.rgba8_transfers[slot]),
+            #[cfg(test)]
+            self.disable_rgba8_reuse,
+            None,
+            device,
+            queue,
+            pool,
+            extent,
+            rgba8,
+            transient,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn rgba8_input_tagged(
+        &mut self,
+        slot: usize,
+        fast_id: Option<u64>,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        pool: &mut TexturePool,
+        extent: [u32; 2],
+        rgba8: &[u8],
+        transient: &mut Option<PoolTexture>,
+    ) -> Result<wgpu::Texture> {
+        cached_rgba8_slot(
+            &mut self.rgba8_inputs[slot],
+            Some(&mut self.rgba8_transfers[slot]),
+            #[cfg(test)]
+            self.disable_rgba8_reuse,
+            fast_id,
+            device,
+            queue,
+            pool,
+            extent,
+            rgba8,
+            transient,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn l2_rgba8_input_tagged(
+        &mut self,
+        fast_id: Option<u64>,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        pool: &mut TexturePool,
+        extent: [u32; 2],
+        rgba8: &[u8],
+        transient: &mut Option<PoolTexture>,
+    ) -> Result<wgpu::Texture> {
+        cached_rgba8_slot(
+            &mut self.l2_rgba8_input,
+            None,
+            #[cfg(test)]
+            self.disable_rgba8_reuse,
+            fast_id,
+            device,
+            queue,
+            pool,
+            extent,
+            rgba8,
+            transient,
+        )
     }
 
     pub(crate) fn get_and_touch(&mut self, key: u64) -> Option<Arc<RetouchDeltaAtlas>> {
@@ -314,4 +304,111 @@ impl WgpuRenderEngine {
             .retouch_atlases
             .len()
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn cached_rgba8_slot(
+    slot: &mut Option<CachedRetouchRgba8>,
+    mut stats: Option<&mut Rgba8InputTransfers>,
+    #[cfg(test)] disable_reuse: bool,
+    fast_id: Option<u64>,
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    pool: &mut TexturePool,
+    extent: [u32; 2],
+    rgba8: &[u8],
+    transient: &mut Option<PoolTexture>,
+) -> Result<wgpu::Texture> {
+    let limit = device.limits().max_texture_dimension_2d;
+    ensure!(
+        extent[0] > 0 && extent[1] > 0 && extent[0] <= limit && extent[1] <= limit,
+        "texture exceeds adapter dimension limit"
+    );
+    #[cfg(test)]
+    if disable_reuse {
+        *slot = None;
+        *transient = Some(upload_rgba8_pool_tex(
+            device, queue, pool, extent[0], extent[1], rgba8,
+        )?);
+        if let Some(stats) = stats.as_deref_mut() {
+            stats.uploads += 1;
+            stats.uploaded_bytes += rgba8.len() as u64;
+        }
+        return Ok(transient.as_ref().unwrap().texture.clone());
+    }
+    if let Some(hit) = slot.as_ref().filter(|cached| {
+        cached.extent == extent
+            && match fast_id {
+                Some(id) => cached.fast_id == Some(id),
+                None => cached.fast_id.is_none() && cached.host == rgba8,
+            }
+    }) {
+        if let Some(stats) = stats.as_deref_mut() {
+            stats.hits += 1;
+            stats.reused_bytes += rgba8.len() as u64;
+        }
+        return Ok(hit.texture.clone());
+    }
+    let mut cached = slot.take().filter(|input| input.extent == extent);
+    if cached.is_none() && rgba8.len() <= RETOUCH_RGBA8_INPUT_CACHE_MAX_BYTES {
+        if let Ok(reservation) = pool.reserve_external(rgba8.len() as u64) {
+            let texture = device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("Retouch retained RGBA8 input"),
+                size: wgpu::Extent3d {
+                    width: extent[0],
+                    height: extent[1],
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: wgpu::TextureFormat::Rgba8Unorm,
+                usage: wgpu::TextureUsages::TEXTURE_BINDING
+                    | wgpu::TextureUsages::COPY_DST
+                    | wgpu::TextureUsages::COPY_SRC,
+                view_formats: &[],
+            });
+            cached = Some(CachedRetouchRgba8 {
+                extent,
+                fast_id: None,
+                host: if fast_id.is_some() {
+                    Vec::new()
+                } else {
+                    Vec::with_capacity(rgba8.len())
+                },
+                texture,
+                _reservation: reservation,
+            });
+        }
+    }
+    let texture = if let Some(mut input) = cached {
+        queue.write_texture(
+            input.texture.as_image_copy(),
+            rgba8,
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(extent[0] * 4),
+                rows_per_image: Some(extent[1]),
+            },
+            input.texture.size(),
+        );
+        input.fast_id = fast_id;
+        input.host.clear();
+        if fast_id.is_none() {
+            input.host.extend_from_slice(rgba8);
+        }
+        let texture = input.texture.clone();
+        *slot = Some(input);
+        texture
+    } else {
+        *transient = Some(upload_rgba8_pool_tex(
+            device, queue, pool, extent[0], extent[1], rgba8,
+        )?);
+        transient.as_ref().unwrap().texture.clone()
+    };
+    if let Some(stats) = stats.as_deref_mut() {
+        stats.uploads += 1;
+        stats.uploaded_bytes += rgba8.len() as u64;
+    }
+    Ok(texture)
 }

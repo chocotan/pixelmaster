@@ -359,6 +359,36 @@ pub trait RenderBackend: RawDenoiseBackend {
             l3_live, crop_rect_when_no_l3,
         )
     }
+    #[cfg(feature = "wgpu-backend")]
+    #[allow(clippy::too_many_arguments)]
+    fn transfer_l3_rgba8_for_display(
+        &self,
+        _pair_ids: Option<(u64, u64)>,
+        _base_extent: [u32; 2],
+        _base_rgba8: &[u8],
+        _l2_rgba8: &[u8],
+        _l3_rgba8: &[u8],
+        _l3_extent: [u32; 2],
+        _l2_offset: [u32; 2],
+        _clean_neighborhood: bool,
+        _display_extent: Option<[u32; 2]>,
+    ) -> Result<Vec<u8>> {
+        unsupported("GPU standalone L3 transfer")
+    }
+    #[cfg(feature = "wgpu-backend")]
+    #[allow(clippy::too_many_arguments)]
+    fn render_display_with_l3_transfer(
+        &self,
+        _target: &wgpu::Texture,
+        _params: &AdjustParams,
+        _pair_ids: Option<(u64, u64)>,
+        _base_extent: [u32; 2],
+        _base_rgba8: &[u8],
+        _l2_rgba8: &[u8],
+        _clean_neighborhood: bool,
+    ) -> Result<()> {
+        unsupported("Direct GPU display render with L3 transfer")
+    }
 }
 
 #[cfg(feature = "wgpu-backend")]

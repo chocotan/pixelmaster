@@ -1,9 +1,9 @@
 //! Per-photo editor history. A gesture is explicit; independent edits never merge by time.
-use std::collections::HashMap;
+use std::{collections::HashMap, sync::Arc};
 
 use anyhow::{bail, Result};
 use crate::AdjustParams;
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::{Map, Value};
 
 use super::CurveBank;
@@ -11,7 +11,7 @@ use super::CurveBank;
 /// Includes the baseline; at most 199 undoable edits remain after eviction.
 pub const HISTORY_LIMIT: usize = 200;
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct EditorSnapshot {
     pub params: AdjustParams,
     pub curves: CurveBank,
@@ -21,6 +21,18 @@ pub struct EditorSnapshot {
     pub tool_state: Value,
     #[serde(default)]
     pub param_extras: Map<String, Value>,
+}
+
+impl EditorSnapshot {
+    /// Fast structural equality avoiding full `serde_json::to_value` DOM serialization.
+    pub fn semantic_eq(&self, other: &Self) -> bool {
+        self.params == other.params
+            && self.curves == other.curves
+            && self.local_curves == other.local_curves
+            && self.local_masks == other.local_masks
+            && self.tool_state == other.tool_state
+            && self.param_extras == other.param_extras
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -37,9 +49,20 @@ pub enum HistoryAction {
     Clear,
 }
 
+mod serde_steps {
+    use super::*;
+    pub fn serialize<S: Serializer>(steps: &Arc<Vec<HistoryStep>>, s: S) -> Result<S::Ok, S::Error> {
+        steps.as_slice().serialize(s)
+    }
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Arc<Vec<HistoryStep>>, D::Error> {
+        Vec::<HistoryStep>::deserialize(d).map(Arc::new)
+    }
+}
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct PhotoHistory {
-    steps: Vec<HistoryStep>,
+    #[serde(with = "serde_steps")]
+    steps: Arc<Vec<HistoryStep>>,
     cursor: usize,
     #[serde(skip)]
     gesture: bool,
@@ -52,7 +75,7 @@ impl PhotoHistory {
         &self.steps
     }
     pub fn steps_mut(&mut self) -> &mut [HistoryStep] {
-        &mut self.steps
+        Arc::make_mut(&mut self.steps).as_mut_slice()
     }
     pub fn cursor(&self) -> usize {
         self.cursor
@@ -83,72 +106,78 @@ impl PhotoHistory {
         label: Option<&str>,
     ) -> Result<bool> {
         after.params.validate_skin_texture()?;
-        let before_json = serde_json::to_value(&before)?;
-        let after_json = serde_json::to_value(&after)?;
-        if before_json == after_json {
+        if before.semantic_eq(&after) {
             return Ok(false);
         }
-        let mut paths = Vec::new();
-        changed_paths("", &before_json, &after_json, &mut paths);
-        // localMasks mirrors engine banks/curves; its newly created slots are not another action.
-        if paths
-            .iter()
-            .any(|p| p.starts_with("/params/lt") || p.starts_with("/local_curves/"))
-        {
-            paths.retain(|p| !p.starts_with("/local_masks/"));
-        }
-        if paths.iter().any(|p| p.starts_with("/local_curves/")) {
-            paths.retain(|p| !p.starts_with("/params/ltCurveActive/"));
-        }
-        // A curve point changes x/y together and insertion changes the array length.
-        for path in &mut paths {
-            if path.starts_with("/curves/") || path.starts_with("/local_curves/") {
-                *path = path.split('/').take(3).collect::<Vec<_>>().join("/");
+        // Only compute JSON diff paths when we need auto-labelling or gesture merging.
+        let paths = if label.is_none() || self.gesture {
+            let before_json = serde_json::to_value(&before)?;
+            let after_json = serde_json::to_value(&after)?;
+            if before_json == after_json {
+                return Ok(false);
             }
-            if path.starts_with("/params/colorGrading/") {
-                *path = path.split('/').take(4).collect::<Vec<_>>().join("/");
+            let mut paths = Vec::new();
+            changed_paths("", &before_json, &after_json, &mut paths);
+            // localMasks mirrors engine banks/curves; its newly created slots are not another action.
+            if paths
+                .iter()
+                .any(|p| p.starts_with("/params/lt") || p.starts_with("/local_curves/"))
+            {
+                paths.retain(|p| !p.starts_with("/local_masks/"));
             }
-        }
-        paths.sort();
-        paths.dedup();
-        if self.steps.is_empty() {
-            self.steps.push(HistoryStep {
+            if paths.iter().any(|p| p.starts_with("/local_curves/")) {
+                paths.retain(|p| !p.starts_with("/params/ltCurveActive/"));
+            }
+            // A curve point changes x/y together and insertion changes the array length.
+            for path in &mut paths {
+                if path.starts_with("/curves/") || path.starts_with("/local_curves/") {
+                    *path = path.split('/').take(3).collect::<Vec<_>>().join("/");
+                }
+                if path.starts_with("/params/colorGrading/") {
+                    *path = path.split('/').take(4).collect::<Vec<_>>().join("/");
+                }
+            }
+            paths.sort();
+            paths.dedup();
+            paths
+        } else {
+            Vec::new()
+        };
+        let steps = Arc::make_mut(&mut self.steps);
+        if steps.is_empty() {
+            steps.push(HistoryStep {
                 label: "初始状态".into(),
                 snapshot: before,
             });
             self.cursor = 0;
         }
         // Truncating first ensures an edit after undo always creates a new branch.
-        self.steps.truncate(self.cursor + 1);
+        steps.truncate(self.cursor + 1);
         let merge = label.is_none()
             && self.gesture
             && self.merge_paths.as_ref() == Some(&paths)
             && self.cursor > 0;
         if merge {
-            let returned_to_start = self
-                .steps
+            let returned_to_start = steps
                 .get(self.cursor - 1)
-                .map(|step| serde_json::to_value(&step.snapshot))
-                .transpose()?
-                .as_ref()
-                == Some(&after_json);
+                .is_some_and(|step| step.snapshot.semantic_eq(&after));
             if returned_to_start {
-                self.steps.pop();
+                steps.pop();
                 self.cursor -= 1;
                 self.merge_paths = None;
                 return Ok(true);
             }
-            if let Some(step) = self.steps.get_mut(self.cursor) {
+            if let Some(step) = steps.get_mut(self.cursor) {
                 step.snapshot = after;
             }
         } else {
-            self.steps.push(HistoryStep {
+            steps.push(HistoryStep {
                 label: label
                     .map(str::to_owned)
                     .unwrap_or_else(|| edit_label(&paths)),
                 snapshot: after,
             });
-            self.cursor = self.steps.len() - 1;
+            self.cursor = steps.len() - 1;
         }
         self.merge_paths = if self.gesture && label.is_none() {
             Some(paths)
@@ -162,10 +191,10 @@ impl PhotoHistory {
     pub fn apply(&mut self, action: HistoryAction) -> Option<EditorSnapshot> {
         if matches!(action, HistoryAction::Clear) {
             let current = self.steps.get(self.cursor)?.snapshot.clone();
-            self.steps = vec![HistoryStep {
+            self.steps = Arc::new(vec![HistoryStep {
                 label: "清空历史".into(),
                 snapshot: current.clone(),
-            }];
+            }]);
             self.cursor = 0;
             self.end_gesture();
             return Some(current);
@@ -185,7 +214,7 @@ impl PhotoHistory {
     /// Validate persisted cursor/state before accepting a project from disk.
     pub fn validate(&mut self, current: &EditorSnapshot) -> Result<()> {
         current.params.validate_skin_texture()?;
-        for step in &self.steps {
+        for step in self.steps.iter() {
             step.snapshot.params.validate_skin_texture()?;
         }
         if self.steps.is_empty() {
@@ -197,7 +226,9 @@ impl PhotoHistory {
         let Some(step) = self.steps.get(self.cursor) else {
             bail!("history cursor is out of range");
         };
-        if serde_json::to_value(&step.snapshot)? != serde_json::to_value(current)? {
+        if !step.snapshot.semantic_eq(current)
+            && serde_json::to_value(&step.snapshot)? != serde_json::to_value(current)?
+        {
             bail!("history current snapshot does not match photo state");
         }
         self.enforce_limit();
@@ -210,10 +241,11 @@ impl PhotoHistory {
             return;
         }
         // Keep the current step even when loading a larger history with an early cursor.
-        let front = (self.steps.len() - HISTORY_LIMIT).min(self.cursor);
-        self.steps.drain(..front);
+        let steps = Arc::make_mut(&mut self.steps);
+        let front = (steps.len() - HISTORY_LIMIT).min(self.cursor);
+        steps.drain(..front);
         self.cursor -= front;
-        self.steps.truncate(HISTORY_LIMIT);
+        steps.truncate(HISTORY_LIMIT);
     }
 }
 

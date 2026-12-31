@@ -153,6 +153,7 @@ fn half_strength_fit_zoom_pan_and_original_toggle_share_nonzero_canonical_layers
             ));
         }
         cache.composed_l2 = None;
+        cache.composed_l2_prefix = None;
         let cache_key = cache.key.clone();
         let tags: Vec<_> = cache.stages.iter().filter_map(|stage| stage.as_ref().map(|s| s.gpu_tag)).collect();
         let fit = session.render_retouch_models_for_target(

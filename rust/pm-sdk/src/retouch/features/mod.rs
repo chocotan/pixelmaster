@@ -510,6 +510,7 @@ fn project_native<'a>(
     let sx = full.0 as f64 / canvas[0] as f64;
     let sy = full.1 as f64 / canvas[1] as f64;
     let stride = frame.width as usize;
+    let exact = canvas == [full.0, full.1];
     for (rect, delta) in patches {
         cancel.check()?;
         let [l, t, r, b] = rect;
@@ -520,41 +521,68 @@ fn project_native<'a>(
         if right <= left || bottom <= top {
             continue;
         }
-        for y in top..bottom {
-            let row = (y - origin[1]) as usize * stride;
-            for x in left..right {
-                let j = (row + (x - origin[0]) as usize) * 4;
-                if canvas == [full.0, full.1] {
-                    let q = (((y - t) * (r - l) + x - l) * 3) as usize;
-                    for c in 0..3 {
-                        frame.rgba[j + c] =
-                            (frame.rgba[j + c] as i16 + delta[q + c]).clamp(0, 255) as u8;
-                    }
-                    continue;
-                }
-                let (x0, y0, x1, y1) = (
-                    x as f64 * sx,
-                    y as f64 * sy,
-                    (x + 1) as f64 * sx,
-                    (y + 1) as f64 * sy,
-                );
-                let mut sum = [0.; 3];
-                for py in t.max(y0 as u32)..b.min(y1.ceil() as u32) {
-                    let wy = y1.min((py + 1) as f64) - y0.max(py as f64);
-                    for px in l.max(x0 as u32)..r.min(x1.ceil() as u32) {
-                        let weight = wy * (x1.min((px + 1) as f64) - x0.max(px as f64));
-                        let q = (((py - t) * (r - l) + px - l) * 3) as usize;
+        let rw = (r - l) as usize;
+        let y_start = (top - origin[1]) as usize;
+        let row_count = (bottom - top) as usize;
+        let rgba_slice = &mut frame.rgba[y_start * stride * 4..(y_start + row_count) * stride * 4];
+        if exact {
+            rgba_slice
+                .par_chunks_exact_mut(stride * 4)
+                .enumerate()
+                .for_each(|(dy, row)| {
+                    let y = top + dy as u32;
+                    let row_q = (y - t) as usize * rw;
+                    for x in left..right {
+                        let j = (x - origin[0]) as usize * 4;
+                        let q = (row_q + (x - l) as usize) * 3;
                         for c in 0..3 {
-                            sum[c] += weight * delta[q + c] as f64;
+                            row[j + c] = (row[j + c] as i16 + delta[q + c]).clamp(0, 255) as u8;
                         }
                     }
-                }
-                for c in 0..3 {
-                    frame.rgba[j + c] =
-                        (frame.rgba[j + c] as f64 + (sum[c] / (sx * sy)).round()) as u8;
-                }
-            }
+                });
+            continue;
         }
+        let x_cols: Vec<(usize, std::ops::Range<u32>, Vec<f64>)> = (left..right)
+            .map(|x| {
+                let (x0, x1) = (x as f64 * sx, (x + 1) as f64 * sx);
+                let px0 = l.max(x0 as u32);
+                let px1 = r.min(x1.ceil() as u32);
+                let wxs = (px0..px1)
+                    .map(|px| x1.min((px + 1) as f64) - x0.max(px as f64))
+                    .collect();
+                ((x - origin[0]) as usize * 4, px0..px1, wxs)
+            })
+            .collect();
+        rgba_slice
+            .par_chunks_exact_mut(stride * 4)
+            .enumerate()
+            .for_each(|(dy, row)| {
+                let y = top + dy as u32;
+                let (y0, y1) = (y as f64 * sy, (y + 1) as f64 * sy);
+                let py0 = t.max(y0 as u32);
+                let py1 = b.min(y1.ceil() as u32);
+                let wys: Vec<f64> = (py0..py1)
+                    .map(|py| y1.min((py + 1) as f64) - y0.max(py as f64))
+                    .collect();
+                for (j, px_range, wxs) in &x_cols {
+                    let mut sum = [0.; 3];
+                    for (yi, py) in (py0..py1).enumerate() {
+                        let wy = wys[yi];
+                        let row_q = (py - t) as usize * rw;
+                        for (xi, px) in px_range.clone().enumerate() {
+                            let weight = wy * wxs[xi];
+                            let q = (row_q + (px - l) as usize) * 3;
+                            for c in 0..3 {
+                                sum[c] += weight * delta[q + c] as f64;
+                            }
+                        }
+                    }
+                    for c in 0..3 {
+                        row[j + c] =
+                            (row[j + c] as f64 + (sum[c] / (sx * sy)).round()) as u8;
+                    }
+                }
+            });
     }
     Ok(())
 }
@@ -576,6 +604,7 @@ pub(in crate::retouch) fn project_native_rgb_f32<'a>(
     let inv255 = 1.0_f32 / 255.0;
     let inv_area = 1.0 / (sx * sy);
     let row_origin = origin[1].saturating_add(y_offset as u32);
+    let exact = canvas == [full.0, full.1];
     for (rect, delta) in patches {
         let [l, t, r, b] = rect;
         if r <= l || b <= t || delta.is_empty() {
@@ -588,39 +617,68 @@ pub(in crate::retouch) fn project_native_rgb_f32<'a>(
         if right <= left || bottom <= top {
             continue;
         }
-        for y in top..bottom {
-            let row = (y - row_origin) as usize * width;
-            for x in left..right {
-                let j = (row + (x - origin[0]) as usize) * 3;
-                if canvas == [full.0, full.1] {
-                    let q = (((y - t) * (r - l) + x - l) * 3) as usize;
-                    for c in 0..3 {
-                        rgb[j + c] = (rgb[j + c] + delta[q + c] as f32 * inv255).clamp(0.0, 1.0);
-                    }
-                    continue;
-                }
-                let (x0, y0, x1, y1) = (
-                    x as f64 * sx,
-                    y as f64 * sy,
-                    (x + 1) as f64 * sx,
-                    (y + 1) as f64 * sy,
-                );
-                let mut sum = [0.; 3];
-                for py in t.max(y0 as u32)..b.min(y1.ceil() as u32) {
-                    let wy = y1.min((py + 1) as f64) - y0.max(py as f64);
-                    for px in l.max(x0 as u32)..r.min(x1.ceil() as u32) {
-                        let weight = wy * (x1.min((px + 1) as f64) - x0.max(px as f64));
-                        let q = (((py - t) * (r - l) + px - l) * 3) as usize;
+        let rw = (r - l) as usize;
+        let y_start = (top - row_origin) as usize;
+        let row_count = (bottom - top) as usize;
+        let rgb_slice = &mut rgb[y_start * width * 3..(y_start + row_count) * width * 3];
+        if exact {
+            rgb_slice
+                .par_chunks_exact_mut(width * 3)
+                .enumerate()
+                .for_each(|(dy, row)| {
+                    let y = top + dy as u32;
+                    let row_q = (y - t) as usize * rw;
+                    for x in left..right {
+                        let j = (x - origin[0]) as usize * 3;
+                        let q = (row_q + (x - l) as usize) * 3;
                         for c in 0..3 {
-                            sum[c] += weight * delta[q + c] as f64;
+                            row[j + c] =
+                                (row[j + c] + delta[q + c] as f32 * inv255).clamp(0.0, 1.0);
                         }
                     }
-                }
-                for c in 0..3 {
-                    let d = (sum[c] * inv_area).round() as f32 * inv255;
-                    rgb[j + c] = (rgb[j + c] + d).clamp(0.0, 1.0);
-                }
-            }
+                });
+            continue;
         }
+        let x_cols: Vec<(usize, std::ops::Range<u32>, Vec<f64>)> = (left..right)
+            .map(|x| {
+                let (x0, x1) = (x as f64 * sx, (x + 1) as f64 * sx);
+                let px0 = l.max(x0 as u32);
+                let px1 = r.min(x1.ceil() as u32);
+                let wxs = (px0..px1)
+                    .map(|px| x1.min((px + 1) as f64) - x0.max(px as f64))
+                    .collect();
+                ((x - origin[0]) as usize * 3, px0..px1, wxs)
+            })
+            .collect();
+        rgb_slice
+            .par_chunks_exact_mut(width * 3)
+            .enumerate()
+            .for_each(|(dy, row)| {
+                let y = top + dy as u32;
+                let (y0, y1) = (y as f64 * sy, (y + 1) as f64 * sy);
+                let py0 = t.max(y0 as u32);
+                let py1 = b.min(y1.ceil() as u32);
+                let wys: Vec<f64> = (py0..py1)
+                    .map(|py| y1.min((py + 1) as f64) - y0.max(py as f64))
+                    .collect();
+                for (j, px_range, wxs) in &x_cols {
+                    let mut sum = [0.; 3];
+                    for (yi, py) in (py0..py1).enumerate() {
+                        let wy = wys[yi];
+                        let row_q = (py - t) as usize * rw;
+                        for (xi, px) in px_range.clone().enumerate() {
+                            let weight = wy * wxs[xi];
+                            let q = (row_q + (px - l) as usize) * 3;
+                            for c in 0..3 {
+                                sum[c] += weight * delta[q + c] as f64;
+                            }
+                        }
+                    }
+                    for c in 0..3 {
+                        let d = (sum[c] * inv_area).round() as f32 * inv255;
+                        row[j + c] = (row[j + c] + d).clamp(0.0, 1.0);
+                    }
+                }
+            });
     }
 }

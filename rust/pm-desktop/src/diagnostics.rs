@@ -472,6 +472,7 @@ pub struct DiagnosticsModalState {
     cached_report: Option<DiagnosticReport>,
     cached_text: String,
     cached_json: String,
+    pending_rx: Option<std::sync::mpsc::Receiver<DiagnosticReport>>,
     copied_at: Option<Instant>,
     status: Option<(String, bool)>,
 }
@@ -487,18 +488,37 @@ impl DiagnosticsModalState {
     }
 
     pub fn refresh(&mut self) {
-        let report = capture_report();
-        self.cached_text = report.to_plain_text();
-        self.cached_json = report.to_json_pretty();
-        self.cached_report = Some(report);
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.pending_rx = Some(rx);
         self.status = None;
+        std::thread::Builder::new()
+            .name("pm-diagnostics".into())
+            .spawn(move || {
+                let _ = tx.send(capture_report());
+            })
+            .ok();
     }
 
     pub fn show(&mut self, ctx: &egui::Context, p: Palette) {
         if !self.open {
             return;
         }
-        if self.cached_report.is_none() {
+        if let Some(rx) = &self.pending_rx {
+            match rx.try_recv() {
+                Ok(report) => {
+                    self.cached_text = report.to_plain_text();
+                    self.cached_json = report.to_json_pretty();
+                    self.cached_report = Some(report);
+                    self.pending_rx = None;
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {
+                    ctx.request_repaint_after(Duration::from_millis(50));
+                }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    self.pending_rx = None;
+                }
+            }
+        } else if self.cached_report.is_none() {
             self.refresh();
         }
         if let Some(at) = self.copied_at {

@@ -201,6 +201,9 @@ impl FaceReshapeState {
                 } else {
                     format!("恢复「{preset_label}」原始参数")
                 });
+            resp.widget_info(|| {
+                egui::WidgetInfo::labeled(egui::WidgetType::Button, ui.is_enabled(), tr("恢复预设"))
+            });
             let fill = if resp.hovered() {
                 palette.hover
             } else {
@@ -368,6 +371,14 @@ impl FaceReshapeState {
                 .interact(rect, ui.id().with(("reshape-tab", idx)), Sense::click())
                 .on_hover_cursor(CursorIcon::PointingHand)
                 .on_hover_text(tooltip);
+            resp.widget_info(|| {
+                egui::WidgetInfo::selected(
+                    egui::WidgetType::Button,
+                    ui.is_enabled(),
+                    active,
+                    tab_display,
+                )
+            });
             if resp.clicked() {
                 self.sub_tab = idx;
             }

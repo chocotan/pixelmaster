@@ -88,6 +88,7 @@ fn frame<'a>(
             full: (2, 2),
             view: View::Preview,
             interactive,
+            caller_interactive: interactive,
             any_features: true,
             dir: None,
         },
@@ -785,7 +786,7 @@ fn interactive_region_uses_exact_canonical_material_before_model_execution() -> 
     let view = View::Region { x: 0, y: 0, width: 192, height: 256 };
     let frame = FrameExchange::new(request_cache::PersistentStageCtx {
         params: &params, strengths: &strengths, canvas: (192, 256), full: (192, 256),
-        view, interactive: true, any_features: true, dir: None,
+        view, interactive: true, caller_interactive: true, any_features: true, dir: None,
     }, "g:192x256", ViewportRect::new(0, 0, 192, 256), SparseSubParams::default(), None, None);
     execute_with(&mut session, &frame, |_, _, _| panic!("zoom must not acquire/infer a model"))?;
     assert!(session.diagnostics.stages.iter().any(|record| record.cache_outcome == "preview_cross_scale_hit"));

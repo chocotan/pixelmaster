@@ -468,6 +468,14 @@ impl RawDecodeCoordinator {
     fn identify_source(
         &self, path: &Path, stat: &SourceFileStat, background: bool, snapshot: bool,
     ) -> Result<Arc<SourceIdentity>> {
+        if !snapshot {
+            if let Some(sha256) = self.cached_source_sha256(stat) {
+                return Ok(Arc::new(SourceIdentity {
+                    sha256,
+                    snapshot: self.token_cache.get_live(stat),
+                }));
+            }
+        }
         let producer = match self.source_flights.join_or_start(stat.clone(), !background, background, false) {
             JoinResult::Waiter(w) => return match w.wait() {
                 WaiterOutcome::Ok(identity) => Ok(identity),
@@ -482,6 +490,7 @@ impl RawDecodeCoordinator {
             } else {
                 self.token_cache.get_live(stat)
             };
+            let mut candidate_fp: Option<pm_cache::CandidateFingerprint> = None;
             let sha256 = if let Some(t) = &token {
                 if t.stat != *stat {
                     bail!(pm_cache::SourceChangedError {
@@ -490,16 +499,49 @@ impl RawDecodeCoordinator {
                 }
                 t.source_sha256
             } else {
+                if cfg!(unix) {
+                    if let Ok(fp) = pm_cache::source_token::compute_candidate_fingerprint(path) {
+                        if fp.stat == *stat {
+                            if let Ok(Some(hit)) = self.store.lookup_candidate_sha256(
+                                &fp.stat.canonical_path,
+                                fp.stat.volume_id,
+                                fp.stat.file_id,
+                                fp.stat.byte_len,
+                                fp.stat.mtime_ns,
+                                fp.stat.ctime_ns,
+                                &fp.sample_sha256,
+                            ) {
+                                return Ok(SourceIdentity { sha256: hit, snapshot: None });
+                            }
+                            candidate_fp = Some(fp);
+                        }
+                    }
+                }
                 let _bg = background.then(|| self.bg_sha_gate.acquire());
                 pm_cache::source_token::verified_file_sha256(path, stat)?
             };
+            if cfg!(unix) {
+                let fp = candidate_fp.or_else(|| pm_cache::source_token::compute_candidate_fingerprint(path).ok());
+                if let Some(fp) = fp.filter(|fp| fp.stat == *stat) {
+                    let _ = self.store.upsert_candidate_file(&pm_cache::store::CandidateRecord {
+                        canonical_path: fp.stat.canonical_path,
+                        volume_id: fp.stat.volume_id,
+                        file_id: fp.stat.file_id,
+                        byte_len: fp.stat.byte_len,
+                        mtime_ns: fp.stat.mtime_ns,
+                        ctime_ns: fp.stat.ctime_ns,
+                        sample_sha256: fp.sample_sha256,
+                        full_sha256: sha256,
+                    });
+                }
+            }
             Ok(SourceIdentity { sha256, snapshot: token })
         })();
         match result {
             Ok(identity) => {
                 let identity = Arc::new(identity);
                 let mut digests = self.source_digests.lock().unwrap_or_else(|p| p.into_inner());
-                if digests.len() >= 4096 {
+                if digests.len() >= 16384 {
                     let mut keep = true;
                     digests.retain(|_, _| {
                         keep = !keep;
@@ -634,7 +676,46 @@ impl RawDecodeCoordinator {
         let held_by_export = priority == DecodePriority::ExportNext;
         let route = crate::decode::source_decoder_route(path);
         let stat = stat_file(path)?;
-        let identity = self.identify_source(path, &stat, background, background || route != "libraw")?;
+        let need_snapshot = if background || route != "libraw" {
+            true
+        } else if let Some(hint) = self.cached_source_sha256(&stat) {
+            let hint_key = RawDecodeKey {
+                source_sha256: hint,
+                decoder_route: route,
+                decoder_revision: SOURCE_DECODER_REVISION,
+                libraw_compat_revision: LIBRAW_COMPAT_REVISION,
+                fixed_decode_parameters_revision: FIXED_DECODE_PARAMS_REVISION,
+                f16_layout_revision: F16_LAYOUT_REVISION,
+            };
+            let has_cached = self.pending_persists.lock().unwrap_or_else(|p| p.into_inner()).contains_key(&hint_key)
+                || self.store.acquire_read_lease(&hint_key.blob_key()).ok().flatten().is_some();
+            !has_cached
+        } else if cfg!(unix) {
+            // Probe SQLite candidate_files before forcing a cold 50MB spool snapshot.
+            let has_cached = pm_cache::source_token::compute_candidate_fingerprint(path)
+                .ok()
+                .filter(|fp| fp.stat == stat)
+                .and_then(|fp| self.store.lookup_candidate_sha256(
+                    &fp.stat.canonical_path, fp.stat.volume_id, fp.stat.file_id,
+                    fp.stat.byte_len, fp.stat.mtime_ns, fp.stat.ctime_ns, &fp.sample_sha256,
+                ).ok().flatten())
+                .is_some_and(|digest| {
+                    let hint_key = RawDecodeKey {
+                        source_sha256: digest,
+                        decoder_route: route,
+                        decoder_revision: SOURCE_DECODER_REVISION,
+                        libraw_compat_revision: LIBRAW_COMPAT_REVISION,
+                        fixed_decode_parameters_revision: FIXED_DECODE_PARAMS_REVISION,
+                        f16_layout_revision: F16_LAYOUT_REVISION,
+                    };
+                    self.pending_persists.lock().unwrap_or_else(|p| p.into_inner()).contains_key(&hint_key)
+                        || self.store.acquire_read_lease(&hint_key.blob_key()).ok().flatten().is_some()
+                });
+            !has_cached
+        } else {
+            false
+        };
+        let identity = self.identify_source(path, &stat, background, need_snapshot)?;
         let key = RawDecodeKey {
             source_sha256: identity.sha256,
             decoder_route: route,

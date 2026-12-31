@@ -1037,6 +1037,7 @@ fn shared_semantic_stencil_matches_scalar_projection_and_protection_bit_for_bit(
             mask_key: "mask".into(),
             non_face_l1_key: "non-face".into(),
             origin: [0, 0],
+            base_id: crate::retouch::next_retouch_buffer_id(),
             base: crate::Frame {
                 width: w,
                 height: h,
@@ -1052,7 +1053,9 @@ fn shared_semantic_stencil_matches_scalar_projection_and_protection_bit_for_bit(
             stages: std::array::from_fn(|_| None),
             features: Some(context),
             skin_masks: [None, None],
+            composed_l2_id: 0,
             composed_l2: None,
+            composed_l2_prefix: None,
             base_rgb_f32: None,
             roi_inputs: std::collections::HashMap::new(),
             native_hd_roi_inputs: std::collections::HashMap::new(),

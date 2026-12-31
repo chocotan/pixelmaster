@@ -221,6 +221,25 @@ fn dir_key(path: &Path, _meta: &fs::Metadata) -> DirKey {
     DirKey::Path(path.canonicalize().unwrap_or_else(|_| path.to_path_buf()))
 }
 
+fn resolve_photo_path_cached(
+    path: PathBuf,
+    dir_cache: &mut std::collections::HashMap<PathBuf, PathBuf>,
+) -> PathBuf {
+    if let (Some(parent), Some(name)) = (path.parent(), path.file_name()) {
+        if !parent.as_os_str().is_empty() {
+            let canon_parent = dir_cache
+                .entry(parent.to_path_buf())
+                .or_insert_with(|| parent.canonicalize().unwrap_or_else(|_| parent.to_path_buf()));
+            let candidate = canon_parent.join(name);
+            if path.symlink_metadata().is_ok_and(|m| m.file_type().is_symlink()) {
+                return resolve_photo_path(path);
+            }
+            return candidate;
+        }
+    }
+    resolve_photo_path(path)
+}
+
 fn resolve_photo_path(path: PathBuf) -> PathBuf {
     match path.canonicalize() {
         // Keep the symlink's photo filename if a CAS/git-annex target lacks a photo extension.
@@ -332,6 +351,7 @@ pub(crate) fn scan_import(paths: Vec<PathBuf>) -> Result<ImportReport> {
         }
     }
 
+    let mut dir_cache = std::collections::HashMap::new();
     let mut visited = HashSet::new();
     while let Some((dir, dir_meta, is_root)) = folders.pop_front() {
         if !visited.insert(dir_key(&dir, &dir_meta)) {
@@ -384,7 +404,7 @@ pub(crate) fn scan_import(paths: Vec<PathBuf>) -> Result<ImportReport> {
                     report.skipped_empty += 1;
                     continue;
                 }
-                let resolved = resolve_photo_path(path);
+                let resolved = resolve_photo_path_cached(path, &mut dir_cache);
                 if resolved.to_str().is_none() {
                     report.skipped_invalid_path += 1;
                     continue;
@@ -398,7 +418,7 @@ pub(crate) fn scan_import(paths: Vec<PathBuf>) -> Result<ImportReport> {
                             report.skipped_empty += 1;
                             continue;
                         }
-                        let resolved = resolve_photo_path(path);
+                        let resolved = resolve_photo_path_cached(path, &mut dir_cache);
                         if resolved.to_str().is_none() {
                             report.skipped_invalid_path += 1;
                             continue;

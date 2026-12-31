@@ -56,6 +56,7 @@ pub struct Export {
     last_succeeded: usize,
     last_cancelled: bool,
     copied_errors_at: Option<Instant>,
+    dir_exists_cache: Option<(String, Instant, bool)>,
     shared_cache: Option<BackgroundCacheHandle>,
 }
 

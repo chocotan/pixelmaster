@@ -2783,6 +2783,7 @@ dependencies = [
  "egui-winit",
  "image",
  "objc2 0.6.5",
+ "pm-cache",
  "pm-engine",
  "pm-gpu-engine",
  "pm-render-contract",

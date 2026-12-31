@@ -126,6 +126,7 @@ struct PresetUiState {
     skipped_corrupt: usize,
     active: Option<ActivePreset>,
     hover: Option<HoverPreview>,
+    cached_cur_json: Option<(PathBuf, u64, Option<serde_json::Value>)>,
     save_modal: SaveModalState,
     rename_modal: Option<RenameModalState>,
     builtin_favorites: Option<BTreeSet<String>>,
@@ -139,6 +140,7 @@ impl Default for PresetUiState {
             skipped_corrupt: 0,
             active: None,
             hover: None,
+            cached_cur_json: None,
             save_modal: SaveModalState::default(),
             rename_modal: None,
             builtin_favorites: None,
@@ -337,6 +339,7 @@ impl Desktop {
             }
         };
         if let Some(snap) = to_restore {
+            self.workspace.hover_preview_active = false;
             if let Some(doc) = self.doc.as_mut() {
                 if let Some(photo) = doc.project.photos.get_mut(self.editor.index) {
                     if photo.path == snap.photo_path {
@@ -404,6 +407,7 @@ impl Desktop {
         if !needs_apply {
             return;
         }
+        self.workspace.hover_preview_active = true;
         if let Ok((params, curves)) = preset.apply_with_strength(base_params, &base_curves, is_raw, 100.0) {
             if let Some(photo) = self
                 .doc
@@ -1116,8 +1120,22 @@ impl Desktop {
         let mut batch_apply_active: Option<(EditPreset, f32)> = None;
 
         if let Some(active) = active_opt.as_ref().filter(|a| a.photo_path == cur_photo_path) {
+            let cur_edit = self.editor.edit;
             let tweaked = {
-                let cur_json = serde_json::to_value(cur_photo_params).ok();
+                let mut st = handle.lock().unwrap_or_else(|e| e.into_inner());
+                let hit = st
+                    .cached_cur_json
+                    .as_ref()
+                    .filter(|(p, e, _)| *p == cur_photo_path && *e == cur_edit)
+                    .map(|(_, _, j)| j.clone());
+                let cur_json = match hit {
+                    Some(j) => j,
+                    None => {
+                        let j = serde_json::to_value(cur_photo_params).ok();
+                        st.cached_cur_json = Some((cur_photo_path.clone(), cur_edit, j.clone()));
+                        j
+                    }
+                };
                 active.applied_params_json != cur_json || active.applied_curves != cur_photo_curves
             };
             let card_frame = egui::Frame::new()

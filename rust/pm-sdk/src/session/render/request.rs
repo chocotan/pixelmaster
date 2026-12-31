@@ -14,8 +14,7 @@ impl Session {
     /// so activating a second retouch slider never evicts L1 base, ROI masks, or upstream stages.
     pub(crate) fn render_l1_material_identity(&self, uses_analysis: bool) -> Result<execution::ArtifactKey> {
         let source = self.doc.source_sha256.zip(self.doc.path.as_deref())
-            .map(|(source, path)| execution::ArtifactKey::new("source/decode", 1,
-                &[&source, &super::super::materials::decoder_identity(path)]).0);
+            .map(|(source, path)| (source, super::super::materials::decoder_identity(path)));
         let analysis = self.doc.analysis.as_ref().filter(|_| uses_analysis)
             .map(|a| self.cache_hub.analysis_component_digest_cached(a));
         let masks = *self.doc.custom_masks_digest.lock().unwrap_or_else(|p| p.into_inner());
@@ -23,9 +22,22 @@ impl Session {
         let backend = self.engine.as_ref().map(|e| e.backend_identity().backend.as_str());
         let encoding = self.doc.decoded.as_ref().map(|d| (&d.format, d.as_shot_wb.as_ref()));
         let optical = self.sync.active_optical_lut.as_ref().map(|l| l.content_hash());
-        let fields = serde_json::to_vec(&(source, analysis, masks, self.doc.dcp_content_sha256,
-            &self.doc.raw_color_meta, encoding, optical, self.doc.remove_ops_digest, device, backend))?;
-        Ok(execution::ArtifactKey::new("render/l1-material-scope", 1, &[&fields]))
+        Ok(crate::structured_hash::fast_artifact_key(
+            "render/l1-material-scope",
+            1,
+            &(
+                source,
+                analysis,
+                masks,
+                self.doc.dcp_content_sha256,
+                &self.doc.raw_color_meta,
+                encoding,
+                optical,
+                self.doc.remove_ops_digest,
+                device,
+                backend,
+            ),
+        )?)
     }
 
     #[cfg(test)]
@@ -53,8 +65,7 @@ impl Session {
     pub(crate) fn render_preview_material_identity(&self, params: &AdjustParams, retouch_dir: Option<&Path>, uses_analysis: bool) -> Result<execution::ArtifactKey> {
         let uses_analysis = uses_analysis || masks::skin_texture::requested(params);
         let source = self.doc.source_sha256.zip(self.doc.path.as_deref())
-            .map(|(source, path)| execution::ArtifactKey::new("source/decode", 1,
-                &[&source, &super::super::materials::decoder_identity(path)]).0);
+            .map(|(source, path)| (source, super::super::materials::decoder_identity(path)));
         let analysis = self.doc.analysis.as_ref().filter(|_| uses_analysis)
             .map(|a| self.cache_hub.analysis_component_digest_cached(a));
         let masks = *self.doc.custom_masks_digest.lock().unwrap_or_else(|p| p.into_inner());
@@ -63,9 +74,23 @@ impl Session {
         let backend = self.engine.as_ref().map(|e| e.backend_identity().backend.as_str());
         let encoding = self.doc.decoded.as_ref().map(|d| (&d.format, d.as_shot_wb.as_ref()));
         let optical = self.sync.active_optical_lut.as_ref().map(|l| l.content_hash());
-        let fields = serde_json::to_vec(&(source, analysis, masks, self.doc.dcp_content_sha256,
-            &self.doc.raw_color_meta, encoding, optical, self.doc.remove_ops_digest, models, device, backend))?;
-        Ok(execution::ArtifactKey::new("render/preview-material-scope", 1, &[&fields]))
+        Ok(crate::structured_hash::fast_artifact_key(
+            "render/preview-material-scope",
+            1,
+            &(
+                source,
+                analysis,
+                masks,
+                self.doc.dcp_content_sha256,
+                &self.doc.raw_color_meta,
+                encoding,
+                optical,
+                self.doc.remove_ops_digest,
+                models,
+                device,
+                backend,
+            ),
+        )?)
     }
 
     pub(in crate::session) fn execute_render_request<C: TypedRenderCommand>(

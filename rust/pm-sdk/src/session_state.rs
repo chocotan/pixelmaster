@@ -100,10 +100,27 @@ impl DecodedLruCache {
         Self { capacity, ..Self::new(u64::MAX) }
     }
 
+    #[allow(dead_code)]
     pub fn has_candidate(&self, path: &std::path::Path, stamp: (u64, std::time::SystemTime)) -> bool {
         self.entries.iter().any(|(p, v, _, _)| p == path && v.stamp == stamp)
     }
 
+    pub fn get_by_stamp(
+        &mut self,
+        path: &std::path::Path,
+        stamp: (u64, std::time::SystemTime),
+    ) -> Option<(SourceVersion, Arc<pm_engine::DecodedImage>, Option<RawColorMeta>)> {
+        let pos = self
+            .entries
+            .iter()
+            .position(|(p, v, _, _)| p == path && v.stamp == stamp)?;
+        let item = self.entries.remove(pos);
+        let out = (item.1, item.2.clone(), item.3.clone());
+        self.entries.push(item);
+        Some(out)
+    }
+
+    #[allow(dead_code)]
     pub fn get(
         &mut self,
         path: &std::path::Path,

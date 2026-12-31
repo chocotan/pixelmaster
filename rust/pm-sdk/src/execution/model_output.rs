@@ -45,7 +45,13 @@ impl ModelOutputRequest {
                 hash.update([u8::from(values.is_some())]);
                 if let Some(values) = values {
                     hash.update((values.len() as u64).to_le_bytes());
-                    for value in values { hash.update(value.to_bits().to_le_bytes()); }
+                    let mut buf = [0u8; 4096];
+                    for chunk in values.chunks(1024) {
+                        for (dst, &v) in buf.chunks_exact_mut(4).zip(chunk) {
+                            dst.copy_from_slice(&v.to_bits().to_le_bytes());
+                        }
+                        hash.update(&buf[..chunk.len() * 4]);
+                    }
                 }
             }
         }

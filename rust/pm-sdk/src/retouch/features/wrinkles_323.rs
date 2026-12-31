@@ -67,9 +67,13 @@ struct SharedFaceRun {
     planes: Vec<f32>,
     /// Interleaved RGB residual `(t427 - small_1024)` of length `3 * 1024 * 1024`.
     residual: Vec<f32>,
+    roi_src: Vec<u8>,
+    skin_gate: Vec<f32>,
 }
 
 static SHARED_RUNS: Mutex<Option<VecDeque<(u64, Arc<SharedFaceRun>)>>> = Mutex::new(None);
+static TEMPLATE_CACHE: std::sync::OnceLock<Mutex<Option<(std::path::PathBuf, pm_cache::FileStamp, Points194)>>> =
+    std::sync::OnceLock::new();
 
 pub(crate) fn clear_shared_cache() {
     if let Ok(mut g) = SHARED_RUNS.lock() {
@@ -108,6 +112,15 @@ fn digest_hex(bytes: &[u8]) -> String {
 
 fn load_template(dir: &Path) -> Result<Points194> {
     let path = wrinkles_323::template_path(dir).context("missing WrinklesMain323 LM194 template")?;
+    let stamp = pm_cache::FileStamp::from_path(&path)?;
+    let cache = TEMPLATE_CACHE.get_or_init(|| Mutex::new(None));
+    if let Ok(g) = cache.lock() {
+        if let Some((cached_path, cached_stamp, pts)) = g.as_ref() {
+            if cached_path == &path && *cached_stamp == stamp {
+                return Ok(*pts);
+            }
+        }
+    }
     let raw = fs::read(&path)?;
     ensure!(
         raw.len() == 194 * 8 && digest_hex(&raw) == TEMPLATE_SHA,
@@ -122,6 +135,9 @@ fn load_template(dir: &Path) -> Result<Points194> {
         pts.iter().flatten().all(|v| v.is_finite()),
         "WrinklesMain323 non-finite template"
     );
+    if let Ok(mut g) = cache.lock() {
+        *g = Some((path, stamp, pts));
+    }
     Ok(pts)
 }
 
@@ -1278,11 +1294,27 @@ impl Wrinkles323Stage {
         (self.faces.len(), active_px, max_u8)
     }
 
+    #[allow(dead_code)]
     pub(in crate::retouch) fn detect<F>(
         zone: Wrinkle323Zone,
         dir: &Path,
         ctx: &Context,
         full: (u32, u32),
+        fetch: F,
+        cancel: &CancellationToken,
+    ) -> Result<Self>
+    where
+        F: FnMut([u32; 4]) -> Result<Vec<u8>>,
+    {
+        Self::detect_with_sig(zone, dir, ctx, full, None, fetch, cancel)
+    }
+
+    pub(in crate::retouch) fn detect_with_sig<F>(
+        zone: Wrinkle323Zone,
+        dir: &Path,
+        ctx: &Context,
+        full: (u32, u32),
+        input_sig: Option<u64>,
         mut fetch: F,
         cancel: &CancellationToken,
     ) -> Result<Self>
@@ -1368,101 +1400,125 @@ impl Wrinkles323Stage {
                 continue;
             }
 
-            let roi_src = fetch(rect)?;
-            ensure!(roi_src.len() == rw * rh * 3, "WrinklesMain323 ROI RGB mismatch");
-
-            // Sample FaceSkin support + strict non-skin protection across the ROI.
-            let mut skin_roi_u8 = vec![0u8; rw * rh];
-            let mut skin_gate = vec![0.0_f32; rw * rh];
-            skin_roi_u8
-                .par_chunks_exact_mut(rw)
-                .zip(skin_gate.par_chunks_exact_mut(rw))
-                .enumerate()
-                .for_each(|(y, (su_row, sg_row))| {
-                    let cy = (t as f64 + y as f64 + 0.5) * sem_sy - 0.5;
-                    for x in 0..rw {
-                        let cx = (l as f64 + x as f64 + 0.5) * sem_sx - 0.5;
-                        let pt = ctx.semantic_point(cx, cy);
-                        let face_skin = pt.mask(slot, Sem::FaceSkin.as_usize());
-                        su_row[x] = (face_skin * 255.0).round().clamp(0.0, 255.0) as u8;
-                        let block = pt
-                            .mask(slot, Sem::Hair.as_usize())
-                            .max(pt.mask(slot, Sem::Eyes.as_usize()))
-                            .max(pt.mask(slot, Sem::Brows.as_usize()))
-                            .max(pt.mask(slot, Sem::Lips.as_usize()))
-                            .max(pt.mask(slot, Sem::Teeth.as_usize()))
-                            .max(pt.mask(slot, Sem::OralCavity.as_usize()))
-                            .max(pt.mask(slot, Sem::Clothes.as_usize()))
-                            .max(pt.mask(slot, Sem::Background.as_usize()))
-                            .max(pt.fine_mask(slot, FineSemantic::EyeGlasses));
-                        let allow = if face_skin > block && face_skin > 0.15 {
-                            ((face_skin - 0.15) / 0.30).clamp(0.0, 1.0) * (1.0 - block).clamp(0.0, 1.0)
-                        } else {
-                            0.0
-                        };
-                        sg_row[x] = allow;
-                    }
-                });
-
-            let face_1536 = warp_affine_u8(&roi_src, rw, rh, 3, WRINKLES_323_CANON, WRINKLES_323_CANON, back);
-            let mut support_1536 =
-                warp_affine_u8(&skin_roi_u8, rw, rh, 1, WRINKLES_323_CANON, WRINKLES_323_CANON, back);
-            let nostril_poly: Vec<[f32; 2]> = NOSTRIL_RING_IDX.iter().map(|&idx| f_pts[idx]).collect();
-            fill_polygon_u8(&mut support_1536, WRINKLES_323_CANON, WRINKLES_323_CANON, &nostril_poly, 0);
-
-            let small_1024 = resize_linear_u8(
-                &face_1536,
-                WRINKLES_323_CANON,
-                WRINKLES_323_CANON,
-                WRINKLES_323_SIDE,
-                WRINKLES_323_SIDE,
-                3,
-            );
-            let supp_1024 = resize_linear_u8(
-                &support_1536,
-                WRINKLES_323_CANON,
-                WRINKLES_323_CANON,
-                WRINKLES_323_SIDE,
-                WRINKLES_323_SIDE,
-                1,
-            );
-
-            let cache_key = fingerprint_face_inputs(&model_stamp, full, rect, &small_1024, &supp_1024);
-            let shared = if let Some(hit) = lookup_shared_run(cache_key) {
-                hit
+            let fast_key = input_sig.map(|sig| {
+                let mut h = std::collections::hash_map::DefaultHasher::new();
+                sig.hash(&mut h);
+                model_stamp.hash(&mut h);
+                full.hash(&mut h);
+                rect.hash(&mut h);
+                slot.hash(&mut h);
+                h.finish()
+            });
+            let cached_fast = fast_key.and_then(lookup_shared_run);
+            let (roi_src, skin_gate, shared) = if let Some(hit) = cached_fast {
+                (hit.roi_src.clone(), None, hit)
             } else {
-                cancel.check()?;
-                let scale_norm = 2.0_f32 / 255.0_f32;
-                let mut t126 = vec![0.0_f32; 4 * WRINKLES_323_PIXELS];
-                for i in 0..WRINKLES_323_PIXELS {
-                    t126[i] = (f32::from(small_1024[i * 3]) - 127.5) * scale_norm;
-                    t126[WRINKLES_323_PIXELS + i] = (f32::from(small_1024[i * 3 + 1]) - 127.5) * scale_norm;
-                    t126[2 * WRINKLES_323_PIXELS + i] =
-                        (f32::from(small_1024[i * 3 + 2]) - 127.5) * scale_norm;
-                    t126[3 * WRINKLES_323_PIXELS + i] = (f32::from(supp_1024[i]) - 127.5) * scale_norm;
-                }
-                let out = wrinkles_323::infer_in(dir, &t126)?;
-                ensure!(
-                    out.planes.len() == WRINKLES_323_PLANES * WRINKLES_323_PIXELS
-                        && out.color.len() == 3 * WRINKLES_323_PIXELS,
-                    "WrinklesMain323 output size mismatch"
+                let roi_src = fetch(rect)?;
+                ensure!(roi_src.len() == rw * rh * 3, "WrinklesMain323 ROI RGB mismatch");
+
+                // Sample FaceSkin support + strict non-skin protection across the ROI.
+                let mut skin_roi_u8 = vec![0u8; rw * rh];
+                let mut skin_gate = vec![0.0_f32; rw * rh];
+                skin_roi_u8
+                    .par_chunks_exact_mut(rw)
+                    .zip(skin_gate.par_chunks_exact_mut(rw))
+                    .enumerate()
+                    .for_each(|(y, (su_row, sg_row))| {
+                        let cy = (t as f64 + y as f64 + 0.5) * sem_sy - 0.5;
+                        for x in 0..rw {
+                            let cx = (l as f64 + x as f64 + 0.5) * sem_sx - 0.5;
+                            let pt = ctx.semantic_point(cx, cy);
+                            let face_skin = pt.mask(slot, Sem::FaceSkin.as_usize());
+                            su_row[x] = (face_skin * 255.0).round().clamp(0.0, 255.0) as u8;
+                            let block = pt
+                                .mask(slot, Sem::Hair.as_usize())
+                                .max(pt.mask(slot, Sem::Eyes.as_usize()))
+                                .max(pt.mask(slot, Sem::Brows.as_usize()))
+                                .max(pt.mask(slot, Sem::Lips.as_usize()))
+                                .max(pt.mask(slot, Sem::Teeth.as_usize()))
+                                .max(pt.mask(slot, Sem::OralCavity.as_usize()))
+                                .max(pt.mask(slot, Sem::Clothes.as_usize()))
+                                .max(pt.mask(slot, Sem::Background.as_usize()))
+                                .max(pt.fine_mask(slot, FineSemantic::EyeGlasses));
+                            let allow = if face_skin > block && face_skin > 0.15 {
+                                ((face_skin - 0.15) / 0.30).clamp(0.0, 1.0) * (1.0 - block).clamp(0.0, 1.0)
+                            } else {
+                                0.0
+                            };
+                            sg_row[x] = allow;
+                        }
+                    });
+
+                let face_1536 = warp_affine_u8(&roi_src, rw, rh, 3, WRINKLES_323_CANON, WRINKLES_323_CANON, back);
+                let mut support_1536 =
+                    warp_affine_u8(&skin_roi_u8, rw, rh, 1, WRINKLES_323_CANON, WRINKLES_323_CANON, back);
+                let nostril_poly: Vec<[f32; 2]> = NOSTRIL_RING_IDX.iter().map(|&idx| f_pts[idx]).collect();
+                fill_polygon_u8(&mut support_1536, WRINKLES_323_CANON, WRINKLES_323_CANON, &nostril_poly, 0);
+
+                let small_1024 = resize_linear_u8(
+                    &face_1536,
+                    WRINKLES_323_CANON,
+                    WRINKLES_323_CANON,
+                    WRINKLES_323_SIDE,
+                    WRINKLES_323_SIDE,
+                    3,
                 );
-                let mut residual = vec![0.0_f32; 3 * WRINKLES_323_PIXELS];
-                for i in 0..WRINKLES_323_PIXELS {
-                    residual[i * 3] = out.color[i] - f32::from(small_1024[i * 3]);
-                    residual[i * 3 + 1] =
-                        out.color[WRINKLES_323_PIXELS + i] - f32::from(small_1024[i * 3 + 1]);
-                    residual[i * 3 + 2] =
-                        out.color[2 * WRINKLES_323_PIXELS + i] - f32::from(small_1024[i * 3 + 2]);
-                }
-                let run = Arc::new(SharedFaceRun {
-                    gate: out.gate,
-                    planes: out.planes,
-                    residual,
-                });
-                insert_shared_run(cache_key, Arc::clone(&run));
-                run
+                let supp_1024 = resize_linear_u8(
+                    &support_1536,
+                    WRINKLES_323_CANON,
+                    WRINKLES_323_CANON,
+                    WRINKLES_323_SIDE,
+                    WRINKLES_323_SIDE,
+                    1,
+                );
+
+                let cache_key = fingerprint_face_inputs(&model_stamp, full, rect, &small_1024, &supp_1024);
+                let shared = if let Some(hit) = lookup_shared_run(cache_key) {
+                    if let Some(fk) = fast_key {
+                        insert_shared_run(fk, Arc::clone(&hit));
+                    }
+                    hit
+                } else {
+                    cancel.check()?;
+                    let scale_norm = 2.0_f32 / 255.0_f32;
+                    let mut t126 = vec![0.0_f32; 4 * WRINKLES_323_PIXELS];
+                    for i in 0..WRINKLES_323_PIXELS {
+                        t126[i] = (f32::from(small_1024[i * 3]) - 127.5) * scale_norm;
+                        t126[WRINKLES_323_PIXELS + i] = (f32::from(small_1024[i * 3 + 1]) - 127.5) * scale_norm;
+                        t126[2 * WRINKLES_323_PIXELS + i] =
+                            (f32::from(small_1024[i * 3 + 2]) - 127.5) * scale_norm;
+                        t126[3 * WRINKLES_323_PIXELS + i] = (f32::from(supp_1024[i]) - 127.5) * scale_norm;
+                    }
+                    let out = wrinkles_323::infer_in(dir, &t126)?;
+                    ensure!(
+                        out.planes.len() == WRINKLES_323_PLANES * WRINKLES_323_PIXELS
+                            && out.color.len() == 3 * WRINKLES_323_PIXELS,
+                        "WrinklesMain323 output size mismatch"
+                    );
+                    let mut residual = vec![0.0_f32; 3 * WRINKLES_323_PIXELS];
+                    for i in 0..WRINKLES_323_PIXELS {
+                        residual[i * 3] = out.color[i] - f32::from(small_1024[i * 3]);
+                        residual[i * 3 + 1] =
+                            out.color[WRINKLES_323_PIXELS + i] - f32::from(small_1024[i * 3 + 1]);
+                        residual[i * 3 + 2] =
+                            out.color[2 * WRINKLES_323_PIXELS + i] - f32::from(small_1024[i * 3 + 2]);
+                    }
+                    let run = Arc::new(SharedFaceRun {
+                        gate: out.gate,
+                        planes: out.planes,
+                        residual,
+                        roi_src: roi_src.clone(),
+                        skin_gate: skin_gate.clone(),
+                    });
+                    insert_shared_run(cache_key, Arc::clone(&run));
+                    if let Some(fk) = fast_key {
+                        insert_shared_run(fk, Arc::clone(&run));
+                    }
+                    run
+                };
+                (roi_src, Some(skin_gate), shared)
             };
+            let skin_gate_ref: &[f32] = skin_gate.as_deref().unwrap_or(&shared.skin_gate);
 
             let p_raw: [[i32; 2]; 194] = std::array::from_fn(|i| {
                 [(f_pts[i][0] / 1.5).trunc() as i32, (f_pts[i][1] / 1.5).trunc() as i32]
@@ -1483,37 +1539,37 @@ impl Wrinkles323Stage {
             let (delta_q16, delta_right_q16) = match zone {
                 Wrinkle323Zone::Ttw => {
                     let m = select_ttw(&p_raw, &shared.gate, plane(1), plane(2));
-                    (warp_zone_delta_q16(&shared.residual, &m, mat_1024, rw, rh, &eye_512, &skin_gate), None)
+                    (warp_zone_delta_q16(&shared.residual, &m, mat_1024, rw, rh, &eye_512, skin_gate_ref), None)
                 }
                 Wrinkle323Zone::Czw => {
                     let m = select_czw(&p_raw, &shared.gate, plane(1));
-                    (warp_zone_delta_q16(&shared.residual, &m, mat_1024, rw, rh, &eye_512, &skin_gate), None)
+                    (warp_zone_delta_q16(&shared.residual, &m, mat_1024, rw, rh, &eye_512, skin_gate_ref), None)
                 }
                 Wrinkle323Zone::Yzw => {
                     let m = select_yzw(&p_raw, &shared.gate, plane(4), plane(5), plane(7));
-                    (warp_zone_delta_q16(&shared.residual, &m, mat_1024, rw, rh, &eye_512, &skin_gate), None)
+                    (warp_zone_delta_q16(&shared.residual, &m, mat_1024, rw, rh, &eye_512, skin_gate_ref), None)
                 }
                 Wrinkle323Zone::Bbw => {
                     let m = select_bbw(&p_raw, &shared.gate, plane(1), plane(4), plane(8));
-                    (warp_zone_delta_q16(&shared.residual, &m, mat_1024, rw, rh, &eye_512, &skin_gate), None)
+                    (warp_zone_delta_q16(&shared.residual, &m, mat_1024, rw, rh, &eye_512, skin_gate_ref), None)
                 }
                 Wrinkle323Zone::Ljw => {
                     let scale = img_long / rw.max(rh).max(1) as f32;
                     let m = select_ljw(&f_pts, &p_raw, &shared.gate, plane(4), plane(6), scale);
-                    (warp_zone_delta_q16(&shared.residual, &m, mat_1024, rw, rh, &eye_512, &skin_gate), None)
+                    (warp_zone_delta_q16(&shared.residual, &m, mat_1024, rw, rh, &eye_512, skin_gate_ref), None)
                 }
                 Wrinkle323Zone::Mow => {
                     let m = select_mow(&p_raw, &shared.gate, plane(0), plane(3), plane(6));
-                    (warp_zone_delta_q16(&shared.residual, &m, mat_1024, rw, rh, &eye_512, &skin_gate), None)
+                    (warp_zone_delta_q16(&shared.residual, &m, mat_1024, rw, rh, &eye_512, skin_gate_ref), None)
                 }
                 Wrinkle323Zone::Zzw => {
                     let m = select_zzw(&f_pts, &p_raw, &shared.gate, plane(0));
-                    (warp_zone_delta_q16(&shared.residual, &m, mat_1024, rw, rh, &eye_512, &skin_gate), None)
+                    (warp_zone_delta_q16(&shared.residual, &m, mat_1024, rw, rh, &eye_512, skin_gate_ref), None)
                 }
                 Wrinkle323Zone::Flw => {
                     let (ml, mr) = select_flw_lr(&f_pts, &shared.gate, plane(4), plane(6));
-                    let dl = warp_zone_delta_q16(&shared.residual, &ml, mat_1024, rw, rh, &eye_512, &skin_gate);
-                    let dr = warp_zone_delta_q16(&shared.residual, &mr, mat_1024, rw, rh, &eye_512, &skin_gate);
+                    let dl = warp_zone_delta_q16(&shared.residual, &ml, mat_1024, rw, rh, &eye_512, skin_gate_ref);
+                    let dr = warp_zone_delta_q16(&shared.residual, &mr, mat_1024, rw, rh, &eye_512, skin_gate_ref);
                     (dl, Some(dr))
                 }
             };

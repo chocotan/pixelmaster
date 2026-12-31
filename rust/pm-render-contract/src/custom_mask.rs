@@ -57,13 +57,19 @@ pub enum RasterMaskOrigin {
     Sky,
     /// Interactive click/box segmented object (photo-bound).
     SmartObject,
+    /// Bitmask (`1 << class_id`) of 12-class semantic `SceneClass` targets (`scene_pet_seg`).
+    SceneClasses(u16),
 }
 
 impl RasterMaskOrigin {
     /// Pure scene-semantic origins can be recomputed dynamically on target photos.
     #[inline]
     pub const fn is_recomputable_on_sync(self)->bool {
-        matches!(self, Self::Subject | Self::Background | Self::Sky)
+        match self {
+            Self::Subject | Self::Background | Self::Sky => true,
+            Self::SceneClasses(bits) => bits != 0,
+            Self::SmartObject => false,
+        }
     }
 }
 
@@ -126,12 +132,12 @@ impl CustomMaskComponent {
             CustomMaskGeometry::Raster {semantic_origin,..}=>{
                 semantic_origin.is_some_and(RasterMaskOrigin::is_recomputable_on_sync)
             }
+            CustomMaskGeometry::Semantic {mask,..}=>*mask<=1,
             CustomMaskGeometry::Linear {..}
             | CustomMaskGeometry::Radial {..}
             | CustomMaskGeometry::RotatedRadial {..}
             | CustomMaskGeometry::LuminanceRange {..}
             | CustomMaskGeometry::ColorRange {..}
-            | CustomMaskGeometry::Semantic {..}
             | CustomMaskGeometry::InvertPrevious=>true,
         }
     }
@@ -160,12 +166,47 @@ impl CustomMaskSlot {
     pub fn is_sync_eligible(&self)->bool {
         self.semantic_intact && self.components.iter().all(CustomMaskComponent::is_sync_eligible)
     }
-    /// Recomputes and updates `semantic_intact` based on current components (preserving manual `false`).
+    /// Recomputes and updates `semantic_intact` based on current components.
     #[inline]
     pub fn refresh_semantic_intact(&mut self) {
-        if !self.components.iter().all(CustomMaskComponent::is_sync_eligible) {
-            self.semantic_intact = false;
+        self.semantic_intact=self.components.iter().all(CustomMaskComponent::is_sync_eligible);
+    }
+    /// Extracts a sync-eligible semantic/parametric base slot, stripping any photo-bound
+    /// `Brush`/`SmartObject` refinement strokes while preserving the underlying semantic base.
+    pub fn extract_syncable_base(&self)->Option<(Self,bool)> {
+        if self.is_empty() {
+            return None;
         }
+        if self.is_sync_eligible() {
+            return Some((self.clone(),false));
+        }
+        let mut kept:Vec<CustomMaskComponent>=self.components.iter()
+            .filter(|c|c.is_sync_eligible())
+            .cloned()
+            .collect();
+        if kept.is_empty() {
+            return None;
+        }
+        // Drop leading InvertPrevious or non-Add operations that lost their base component.
+        while let Some(first)=kept.first() {
+            if matches!(first.geometry,CustomMaskGeometry::InvertPrevious)
+                || first.operation!=CustomMaskOperation::Add
+            {
+                kept.remove(0);
+            } else {
+                break;
+            }
+        }
+        if kept.is_empty() {
+            return None;
+        }
+        Some((Self {
+            visible:self.visible,
+            invert:self.invert,
+            amount:self.amount,
+            components:kept,
+            semantic_intact:true,
+        },true))
     }
 }
 mod serde_custom_mask_slots {
@@ -209,6 +250,12 @@ impl CustomMaskDocument {
     pub fn requires_raster_planes(&self)->bool {
         self.slots.iter().any(|slot|slot.components.iter().any(|component|
             matches!(component.geometry,CustomMaskGeometry::Raster {..})))
+    }
+    /// Returns `true` when any visible non-empty slot needs AI segmentation/recomputation.
+    pub fn requires_recomputable_ai(&self)->bool {
+        self.requires_semantics() || self.slots.iter().any(|slot|
+            slot.visible && !slot.is_empty() && slot.components.iter().any(|component|
+                matches!(component.geometry,CustomMaskGeometry::Raster {semantic_origin:Some(o),..} if o.is_recomputable_on_sync())))
     }
     /// Compact channel count (multiple of 4 in `4..=CUSTOM_MASK_SLOTS`) covering the highest
     /// active slot (and optional diagnostic slot) so 0..4 masks use only 4 channels.

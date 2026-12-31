@@ -185,7 +185,14 @@ impl Desktop {
                 }
             }
             Some(Action::Select(i)) if self.editor.index != i => self.select(i),
-            Some(Action::Import(paths)) => self.open_paths(ui.ctx(), paths),
+            Some(Action::PickFiles) => self.command(ui.ctx(), crate::library::Command::PickFiles),
+            Some(Action::PickFolder) => self.command(ui.ctx(), crate::library::Command::PickFolder),
+            Some(Action::AiCull) => {
+                if let Some(doc) = self.doc.as_ref() {
+                    self.strip.start_ai_culling(ui.ctx(), doc);
+                    self.workspace.gallery = true;
+                }
+            }
             Some(Action::CopySettings) => self.copy_settings(),
             Some(Action::PasteSettings) => {
                 if self.finish_exclusive_activity(true) {

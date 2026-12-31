@@ -2,18 +2,18 @@ use super::{Action, Document, Filmstrip, Filter, Flag, Sort};
 use crate::{
     i18n::{is_en, tr, tr_str},
     icons::paint,
-    library::{
-        pick_files, pick_folder,
-        widgets::{target, text, truncate, Palette},
-    },
+    library::widgets::{target, text, truncate, Palette},
     widgets::at,
 };
 use egui::{self, pos2, vec2, AboveOrBelow, Align2, FontId, Rect, Response, StrokeKind, Ui};
 use pm_render_contract::RenderExtent;
 
 pub(super) fn import(folder: bool) -> Option<Action> {
-    let paths = if folder { pick_folder() } else { pick_files() };
-    (!paths.is_empty()).then_some(Action::Import(paths))
+    Some(if folder {
+        Action::PickFolder
+    } else {
+        Action::PickFiles
+    })
 }
 
 pub(super) fn menu(
@@ -347,6 +347,56 @@ impl Filmstrip {
         ui.interact(count_rect, ui.id().with("已选统计"), egui::Sense::hover())
             .on_hover_text(full_count);
         let mut left = count_rect.right();
+        if total > 1 && area.width() >= 920. {
+            let search_w = 104.;
+            let search_rect = at(area, left - area.left() + 8., y, search_w, 24.);
+            let resp = ui.put(
+                search_rect,
+                egui::TextEdit::singleline(&mut self.view.search)
+                    .hint_text(tr("搜索文件名…"))
+                    .desired_width(search_w - 8.),
+            );
+            if resp.changed() {
+                self.reveal = true;
+            }
+            left = search_rect.right();
+        }
+        if total > 1 && area.width() >= 1060. {
+            let auto_w = if is_en() { 88. } else { 78. };
+            let auto_rect = at(area, left - area.left() + 6., y, auto_w, 24.);
+            let resp = target(ui, auto_rect, tr("自动推进"), true).on_hover_text(tr(
+                "评星 (1-5) 或标旗 (P/X/U) 后自动跳转到下一张照片",
+            ));
+            if self.auto_advance {
+                ui.painter().rect_filled(auto_rect, 5, p.selected);
+            } else if resp.hovered() {
+                ui.painter().rect_filled(auto_rect, 5, p.hover);
+            }
+            ui.painter().text(
+                auto_rect.center(),
+                Align2::CENTER_CENTER,
+                tr("自动下张"),
+                FontId::proportional(11.5),
+                if self.auto_advance { p.accent } else { p.secondary },
+            );
+            if resp.clicked() {
+                self.auto_advance = !self.auto_advance;
+            }
+            left = auto_rect.right();
+        }
+        if total > 1 && area.width() >= 1180. {
+            let cull_w = if is_en() { 68. } else { 66. };
+            let cull_rect = at(area, left - area.left() + 6., y, cull_w, 24.);
+            let active_cull = self.culling.is_running() || self.culling.has_results();
+            let resp = pill(ui, p, cull_rect, "sparkles", tr("AI 选片"));
+            if active_cull {
+                ui.painter().rect_stroke(cull_rect, 5, (1., p.accent), StrokeKind::Inside);
+            }
+            if resp.clicked() {
+                action = Some(Action::AiCull);
+            }
+            left = cull_rect.right();
+        }
         if total > 1 && area.width() >= 860. {
             let wide = area.width() >= 1100.;
             let w = if is_en() {

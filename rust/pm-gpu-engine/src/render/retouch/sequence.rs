@@ -371,4 +371,307 @@ impl WgpuRenderEngine {
         if let Some(trace) = pixel_trace { trace.finish(&self.context.device)?; }
         Ok(bytes)
     }
+
+    /// Run `TransferL3Pass::encode_u8` (+ 16-tap ring neighborhood transfer & optional display resize)
+    /// directly on GPU for already-composed `(L1, L2)` RGBA8 buffers, caching `(L1, L2)` textures in VRAM
+    /// via `pair_ids` so pure L3 grading updates upload only `l3_rgba8`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn transfer_l3_rgba8_for_display(
+        &self,
+        pair_ids: Option<(u64, u64)>,
+        base_extent: [u32; 2],
+        base_rgba8: &[u8],
+        l2_rgba8: &[u8],
+        l3_rgba8: &[u8],
+        l3_extent: [u32; 2],
+        l2_offset: [u32; 2],
+        clean_neighborhood: bool,
+        display_extent: Option<[u32; 2]>,
+    ) -> Result<Vec<u8>> {
+        let ([out_w, out_h], _) = validate_rgba8_sequence_inputs(
+            base_extent,
+            base_rgba8,
+            Some((l3_rgba8, l3_extent, l2_offset, clean_neighborhood)),
+            [0, 0, base_extent[0], base_extent[1]],
+        )?;
+        ensure!(
+            l2_rgba8.len() == base_rgba8.len(),
+            "transfer_l3_rgba8_for_display: l2_rgba8 length {} != base_rgba8 {}",
+            l2_rgba8.len(),
+            base_rgba8.len()
+        );
+        let [display_w, display_h] = display_extent.unwrap_or([out_w, out_h]);
+        ensure!(
+            display_w > 0 && display_h > 0,
+            "retouch display extent must be nonempty"
+        );
+        let limit = self.context.device.limits().max_texture_dimension_2d;
+        ensure!(
+            display_w <= limit && display_h <= limit,
+            "retouch display extent exceeds device limit"
+        );
+        self.context.check()?;
+
+        let resizing = [display_w, display_h] != [out_w, out_h];
+        let mut inner = self.inner.lock().map_err(|_| anyhow!("GPU renderer state poisoned"))?;
+        let Inner { pool, staging, retouch_atlases, retouch_runtime, .. } = &mut *inner;
+        let runtime = RetouchSequenceRuntime::ensure_initialized(retouch_runtime, &self.context, pool)?;
+        reserve_rgba8_staging(pool, staging, display_w, display_h)?;
+
+        let mut scratch = SequencePoolScratch::default();
+        let readback_res = (|| -> Result<Vec<u8>> {
+            let (device, queue) = (&self.context.device, &self.context.queue);
+            let l1_tex = retouch_atlases.rgba8_input_tagged(
+                0,
+                pair_ids.map(|p| p.0),
+                device,
+                queue,
+                pool,
+                base_extent,
+                base_rgba8,
+                &mut scratch.base_u8,
+            )?;
+            let l2_tex = retouch_atlases.l2_rgba8_input_tagged(
+                pair_ids.map(|p| p.1),
+                device,
+                queue,
+                pool,
+                base_extent,
+                l2_rgba8,
+                &mut scratch.kt_snap,
+            )?;
+            let l3_tex = retouch_atlases.rgba8_input_tagged(
+                1,
+                None,
+                device,
+                queue,
+                pool,
+                l3_extent,
+                l3_rgba8,
+                &mut scratch.l3_u8,
+            )?;
+            scratch.out_u8 = Some(acquire_tex(
+                pool,
+                device,
+                out_w,
+                out_h,
+                wgpu::TextureFormat::Rgba8Unorm,
+            )?);
+            let mut encoder = device.create_command_encoder(&Default::default());
+            runtime.transfer_l3.encode_u8(
+                device,
+                &mut encoder,
+                &TransferL3Inputs {
+                    l1_base: &l1_tex,
+                    l2_retouched: &l2_tex,
+                    l3_live: &l3_tex,
+                    l2_offset,
+                    clean_neighborhood,
+                    color_space: RetouchColorSpace::CanonicalSrgb,
+                },
+                tex(&scratch.out_u8),
+            )?;
+            if resizing {
+                scratch.display_u8 = Some(acquire_tex(
+                    pool,
+                    device,
+                    display_w,
+                    display_h,
+                    wgpu::TextureFormat::Rgba8Unorm,
+                )?);
+                if display_w < out_w || display_h < out_h {
+                    scratch.resize_scratch = Some(acquire_tex(
+                        pool,
+                        device,
+                        display_w,
+                        out_h,
+                        wgpu::TextureFormat::Rgba32Float,
+                    )?);
+                }
+                runtime.resize.encode(
+                    device,
+                    &mut encoder,
+                    tex(&scratch.out_u8),
+                    tex(&scratch.display_u8),
+                    scratch.resize_scratch.as_ref().map(|t| &t.texture),
+                )?;
+            }
+            let read_tex = if resizing {
+                tex(&scratch.display_u8)
+            } else {
+                tex(&scratch.out_u8)
+            };
+            staging.read_rgba(device, queue, encoder, read_tex, display_w, display_h)
+        })();
+
+        scratch.recycle_all(pool);
+        let staging_bytes = staging.allocated_bytes();
+        pool.reserve_staging(staging_bytes)?;
+        drop(inner);
+        self.sync_gpu_budget();
+        self.context.maybe_save_pipeline_cache();
+        let bytes = readback_res?;
+        self.context.check()?;
+        Ok(bytes)
+    }
+
+    /// Zero-readback direct-to-GPU grading path with active L2 beauty: renders live L3 into a
+    /// pooled GPU texture, applies 16-tap `TransferL3Pass::encode_u8` against cached `(L1, L2)`,
+    /// and writes directly into `target` (resizing on GPU if `target` differs from `base_extent`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn render_adjusted_with_l3_transfer_to_texture(
+        &self,
+        params: &crate::uniforms::RenderParams,
+        curves: &crate::uniforms::color::ColorSidecars,
+        records: &[crate::uniforms::local::LocalControlRecord],
+        local_color: &crate::uniforms::local_color::LocalColorSidecars,
+        portrait: &crate::uniforms::portrait::PortraitParams,
+        pair_ids: Option<(u64, u64)>,
+        base_extent: [u32; 2],
+        base_rgba8: &[u8],
+        l2_rgba8: &[u8],
+        clean_neighborhood: bool,
+        target: &wgpu::Texture,
+    ) -> Result<()> {
+        let [base_w, base_h] = base_extent;
+        ensure!(
+            base_w > 0 && base_h > 0,
+            "render_adjusted_with_l3_transfer_to_texture: empty base extent"
+        );
+        let expected_len = usize::try_from(base_w)?
+            .checked_mul(usize::try_from(base_h)?)
+            .and_then(|px| px.checked_mul(4))
+            .ok_or_else(|| anyhow!("render_adjusted_with_l3_transfer_to_texture: extent overflow"))?;
+        ensure!(
+            base_rgba8.len() == expected_len && l2_rgba8.len() == expected_len,
+            "render_adjusted_with_l3_transfer_to_texture: L1/L2 buffer length mismatch"
+        );
+        let [display_w, display_h] = [target.width(), target.height()];
+        ensure!(
+            display_w > 0 && display_h > 0,
+            "render_adjusted_with_l3_transfer_to_texture: empty target extent"
+        );
+        ensure!(
+            target.format() == wgpu::TextureFormat::Rgba8Unorm
+                && target.usage().contains(wgpu::TextureUsages::STORAGE_BINDING),
+            "render_adjusted_with_l3_transfer_to_texture: target must be STORAGE_BINDING Rgba8Unorm"
+        );
+        self.context.check()?;
+
+        let l3_tex = {
+            let mut inner = self.inner.lock().map_err(|_| anyhow!("GPU renderer state poisoned"))?;
+            acquire_tex(
+                &mut inner.pool,
+                &self.context.device,
+                base_w,
+                base_h,
+                wgpu::TextureFormat::Rgba8Unorm,
+            )?
+        };
+        if let Err(err) = self.render_adjusted_to_portrait_target(
+            params,
+            curves,
+            records,
+            local_color,
+            portrait,
+            None,
+            &l3_tex.texture,
+        ) {
+            if let Ok(mut inner) = self.inner.lock() {
+                inner.pool.recycle(l3_tex);
+            }
+            return Err(err);
+        }
+
+        let mut inner = self.inner.lock().map_err(|_| anyhow!("GPU renderer state poisoned"))?;
+        let Inner { pool, retouch_atlases, retouch_runtime, .. } = &mut *inner;
+        let runtime = RetouchSequenceRuntime::ensure_initialized(retouch_runtime, &self.context, pool)?;
+        let mut scratch = SequencePoolScratch::default();
+        scratch.l3_u8 = Some(l3_tex);
+        let resizing = [display_w, display_h] != base_extent;
+        let res = (|| -> Result<()> {
+            let (device, queue) = (&self.context.device, &self.context.queue);
+            let l1_tex = retouch_atlases.rgba8_input_tagged(
+                0,
+                pair_ids.map(|p| p.0),
+                device,
+                queue,
+                pool,
+                base_extent,
+                base_rgba8,
+                &mut scratch.base_u8,
+            )?;
+            let l2_tex = retouch_atlases.l2_rgba8_input_tagged(
+                pair_ids.map(|p| p.1),
+                device,
+                queue,
+                pool,
+                base_extent,
+                l2_rgba8,
+                &mut scratch.kt_snap,
+            )?;
+            let mut encoder = device.create_command_encoder(&Default::default());
+            if !resizing {
+                runtime.transfer_l3.encode_u8(
+                    device,
+                    &mut encoder,
+                    &TransferL3Inputs {
+                        l1_base: &l1_tex,
+                        l2_retouched: &l2_tex,
+                        l3_live: &scratch.l3_u8.as_ref().unwrap().texture,
+                        l2_offset: [0, 0],
+                        clean_neighborhood,
+                        color_space: RetouchColorSpace::CanonicalSrgb,
+                    },
+                    target,
+                )?;
+            } else {
+                scratch.out_u8 = Some(acquire_tex(
+                    pool,
+                    device,
+                    base_w,
+                    base_h,
+                    wgpu::TextureFormat::Rgba8Unorm,
+                )?);
+                if display_w < base_w || display_h < base_h {
+                    scratch.resize_scratch = Some(acquire_tex(
+                        pool,
+                        device,
+                        display_w,
+                        base_h,
+                        wgpu::TextureFormat::Rgba32Float,
+                    )?);
+                }
+                runtime.transfer_l3.encode_u8(
+                    device,
+                    &mut encoder,
+                    &TransferL3Inputs {
+                        l1_base: &l1_tex,
+                        l2_retouched: &l2_tex,
+                        l3_live: &scratch.l3_u8.as_ref().unwrap().texture,
+                        l2_offset: [0, 0],
+                        clean_neighborhood,
+                        color_space: RetouchColorSpace::CanonicalSrgb,
+                    },
+                    tex(&scratch.out_u8),
+                )?;
+                runtime.resize.encode(
+                    device,
+                    &mut encoder,
+                    tex(&scratch.out_u8),
+                    target,
+                    scratch.resize_scratch.as_ref().map(|t| &t.texture),
+                )?;
+            }
+            queue.submit(Some(encoder.finish()));
+            Ok(())
+        })();
+        scratch.recycle_all(pool);
+        drop(inner);
+        self.sync_gpu_budget();
+        self.context.maybe_save_pipeline_cache();
+        res?;
+        self.context.check()?;
+        Ok(())
+    }
 }

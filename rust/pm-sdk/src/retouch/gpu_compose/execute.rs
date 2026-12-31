@@ -47,7 +47,8 @@ pub(in crate::retouch) fn apply_stage_to_cpu_input(
             let patches = features::sparse_deltas_from_cached(cache, stage_idx, &batch.deltas, cancel)?;
             Some(Stage {
                 upstream: stage.upstream.clone(), quality: stage.quality,
-                gpu_tag: stage.gpu_tag, flyaway_coverage: None, hd_batch: None,
+                gpu_tag: stage.gpu_tag, shared_offered: std::sync::atomic::AtomicBool::new(false),
+                flyaway_coverage: None, hd_batch: None,
                 data: StageData::Sparse(patches),
             })
         }

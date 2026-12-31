@@ -75,6 +75,7 @@ pub(super) fn raster_origin_label(origin: Option<RasterMaskOrigin>) -> &'static 
         Some(RasterMaskOrigin::Subject) => "一键主体",
         Some(RasterMaskOrigin::Background) => "背景 (AI)",
         Some(RasterMaskOrigin::Sky) => "天空 (AI)",
+        Some(RasterMaskOrigin::SceneClasses(_)) => "场景与宠物 (AI)",
         Some(RasterMaskOrigin::SmartObject) => "智能选区",
         None => "栅格蒙版",
     }

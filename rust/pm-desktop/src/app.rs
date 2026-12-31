@@ -69,6 +69,7 @@ pub struct Desktop {
     leave: Option<Leave>,
     error: Option<String>,
     notice: String,
+    notice_until: Option<Instant>,
     export: Export,
     strip: Filmstrip,
     // Drop the photo's analysis interest before Worker joins the inference thread.
@@ -99,6 +100,7 @@ impl Desktop {
             leave: None,
             error: None,
             notice: String::new(),
+            notice_until: None,
             export: Export::default(),
             strip: Filmstrip::default(),
             worker: Worker::new(ctx.clone(), gpu.clone())?,

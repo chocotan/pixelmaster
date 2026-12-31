@@ -102,12 +102,18 @@ pub(super) fn action(ui: &mut Ui, r: Rect, glyph: &str, tip: &str) -> Response {
     if response.clicked() {
         crate::trace::ui_trigger("mask_action", tip, glyph);
     }
+    response.widget_info(|| {
+        egui::WidgetInfo::labeled(egui::WidgetType::Button, ui.is_enabled(), tr_str(tip).as_ref())
+    });
     response.on_hover_text(tr_str(tip).as_ref())
 }
 
 pub(super) fn link(ui: &mut Ui, r: Rect, text: &str) -> bool {
     let palette = Palette::get(ui.ctx());
     let response = hit(ui, r);
+    response.widget_info(|| {
+        egui::WidgetInfo::labeled(egui::WidgetType::Button, ui.is_enabled(), tr_str(text).as_ref())
+    });
     ui.painter().text(
         r.right_center(),
         Align2::RIGHT_CENTER,
@@ -155,6 +161,15 @@ pub(super) fn button_galley(
 ) -> Response {
     let palette = Palette::get(ui.ctx());
     let response = hit(ui, r);
+    let selected = matches!(style, Button::Selected | Button::ActiveTab);
+    response.widget_info(|| {
+        egui::WidgetInfo::selected(
+            egui::WidgetType::Button,
+            ui.is_enabled(),
+            selected,
+            galley.text(),
+        )
+    });
     let hover = response.hovered() || response.has_focus();
     let text = if hover {
         palette.text

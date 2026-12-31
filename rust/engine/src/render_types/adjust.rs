@@ -213,7 +213,7 @@ fn makeup_presets<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<pm_re
     serde::Deserialize::deserialize(d).map(Some)
 }
 
-#[derive(Debug, Clone, Copy, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct AdjustParams {
     /// Source-relative non-destructive crop/rotate transaction.

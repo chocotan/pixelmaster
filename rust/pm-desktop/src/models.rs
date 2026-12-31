@@ -405,6 +405,95 @@ pub fn beauty_availability(dir: Option<&Path>) -> BeautyAvailability {
         .collect()
 }
 
+fn verify_fast_presence(snapshot: &ModelCatalogSnapshot, dir: &Path, key: &str) -> Result<()> {
+    let rel = format!("retouch/{key}.onnx");
+    if matches!(key, "clothes_wrinkle_guide" | "clothes_wrinkle_repair") {
+        let [guide, repair] = snapshot.clothes_pair_paths(dir)?;
+        check_non_empty_file(&guide, "clothes_wrinkle_guide")?;
+        check_non_empty_file(&repair, "clothes_wrinkle_repair")?;
+        return Ok(());
+    }
+    if matches!(key, "eye_bag" | "eye_aegyosal_seg") {
+        let a = snapshot
+            .verified_retouch_binding(dir, "eye_bag")
+            .map_err(anyhow::Error::msg)?;
+        let b = snapshot
+            .verified_retouch_binding(dir, "eye_aegyosal_seg")
+            .map_err(anyhow::Error::msg)?;
+        check_non_empty_file(&a.path, "retouch/eye_bag.onnx")?;
+        check_non_empty_file(&b.path, "retouch/eye_aegyosal_seg.onnx")?;
+        return check_non_empty_file(
+            &dir.join("retouch/eye_bag.template.bin"),
+            "retouch/eye_bag.template.bin",
+        );
+    }
+    if matches!(key, "hair_smooth_coarse" | "hair_smooth_detail") {
+        let paths = snapshot.hair_smooth_paths(dir)?;
+        check_non_empty_file(&paths[0], "hair_smooth_coarse")?;
+        check_non_empty_file(&paths[1], "hair_smooth_detail")?;
+        return Ok(());
+    }
+    if matches!(
+        key,
+        "jawline_enhance" | "jawline_front" | "jawline_side" | "jawline_side_hd"
+    ) {
+        let paths = snapshot.jawline_paths(dir)?;
+        for path in paths {
+            check_non_empty_file(&path, key)?;
+        }
+        if key == "jawline_enhance" {
+            check_non_empty_file(
+                &dir.join("retouch/jawline_enhance.template.bin"),
+                "retouch/jawline_enhance.template.bin",
+            )?;
+        }
+        return Ok(());
+    }
+    if key == "eyelid_enhance" {
+        for sub in [
+            "retouch/eyelid_remover.onnx",
+            "retouch/eyelid_generator.onnx",
+            "retouch/eyelid_gen.template.bin",
+        ] {
+            check_non_empty_file(&dir.join(sub), sub)?;
+        }
+        return Ok(());
+    }
+    if key == "double_chin" {
+        for sub in [
+            "retouch/double_chin_fold.onnx",
+            "retouch/double_chin_shadow.onnx",
+            "retouch/double_chin.template.bin",
+        ] {
+            check_non_empty_file(&dir.join(sub), sub)?;
+        }
+        return Ok(());
+    }
+    if key == "neck_wrinkles" {
+        for sub in [
+            "retouch/neck_wrinkles_coarse.onnx",
+            "retouch/neck_wrinkles_detail.onnx",
+        ] {
+            check_non_empty_file(&dir.join(sub), sub)?;
+        }
+        return Ok(());
+    }
+    if key == "face_neutral_gray" {
+        for sub in [
+            "retouch/face_neutral_gray_flat.onnx",
+            "retouch/face_neutral_gray_stereo.onnx",
+            "retouch/face_neutral_gray.template.bin",
+        ] {
+            check_non_empty_file(&dir.join(sub), sub)?;
+        }
+        return Ok(());
+    }
+    if let Ok(binding) = snapshot.verified_retouch_binding(dir, key) {
+        return check_non_empty_file(&binding.path, &rel);
+    }
+    check_non_empty_file(&dir.join(&rel), &rel)
+}
+
 /// Validate active retouch models with fast file-presence checks before SDK parameter routing.
 pub fn verify_beauty(
     catalog: &ModelCatalogSnapshot,
@@ -430,7 +519,7 @@ pub fn verify_beauty(
                 )
             }
         })?;
-        verify(catalog, dir, effect.key).with_context(|| {
+        verify_fast_presence(catalog, dir, effect.key).with_context(|| {
             if is_en() {
                 format!("{} model unavailable ({})", tr(effect.label), effect.key)
             } else {
@@ -446,6 +535,7 @@ pub fn required(photo: &PhotoEntry, doc: &CustomMaskDocument) -> bool {
     let p = &photo.params;
     beauty::is_active(p)
         || doc.requires_semantics()
+        || doc.requires_recomputable_ai()
         || p.lt_adjustment_bank[..RECORDS * CONTROLS]
             .iter()
             .any(|v| *v != 0.)

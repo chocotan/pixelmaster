@@ -92,17 +92,20 @@ pub(super) fn geometry_digest_with_optical(
     let optical_hash = optical
         .filter(|lut| lut.has_geometry_warp())
         .map(pm_render_contract::OpticalCorrectionLut::content_hash);
-    Ok(pm_cache::sha256_bytes(&serde_json::to_vec(&(
+    Ok(crate::structured_hash::fast_digest_32(
         "semantic-roi-prepare-v3-s1-geometry",
-        crop.affine.map(f64::to_bits),
-        lens.map(f32::to_bits),
-        warp.into_iter().map(f32::to_bits).collect::<Vec<_>>(),
-        shape_warp_active(params) || optical_hash.is_some(),
-        crate::masks::effective_leg_k_for_analysis(analysis, params).to_bits(),
-        active_face,
-        params.makeup_protect > 0.5,
-        optical_hash,
-    ))?))
+        3,
+        &(
+            crop.affine.map(f64::to_bits),
+            lens.map(f32::to_bits),
+            warp.into_iter().map(f32::to_bits).collect::<Vec<_>>(),
+            shape_warp_active(params) || optical_hash.is_some(),
+            crate::masks::effective_leg_k_for_analysis(analysis, params).to_bits(),
+            active_face,
+            params.makeup_protect > 0.5,
+            optical_hash,
+        ),
+    )?)
 }
 
 #[cfg_attr(not(test), allow(dead_code))]

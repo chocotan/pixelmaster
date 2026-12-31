@@ -72,6 +72,7 @@ pub(super) struct PersistentStageCtx<'a> {
     pub full: (u32, u32),
     pub view: View,
     pub interactive: bool,
+    pub caller_interactive: bool,
     pub any_features: bool,
     pub dir: Option<&'a std::path::Path>,
 }

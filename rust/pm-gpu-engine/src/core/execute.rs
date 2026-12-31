@@ -30,18 +30,25 @@ fn validate_direct_target(
     target: &wgpu::Texture, roi: NodeRoi, native: Option<(OutputContract, &NativeHdrParams)>,
     retouch: Option<&RetouchPipelineStage<'_>>, keep_texture: Option<&RetouchKeepTextureStage<'_>>,
     portrait_params: &PortraitParams, s3_active: bool, params: &RenderParams,
-    store: Option<&SidecarStore>,
+    store: Option<&SidecarStore>, allow_portrait: bool,
 ) -> Result<()> {
     output::validate_target(target, roi)?;
     ensure!(
         native.is_none() && retouch.is_none() && keep_texture.is_none(),
         "display texture supports SDR grading only, not HDR or retouch"
     );
-    ensure!(
-        portrait_params.is_identity() && !s3_active
-            && params.geometry.portrait_blur == 0. && params.geometry.long_legs == 0.,
-        "display texture does not support portrait stages"
-    );
+    if allow_portrait {
+        ensure!(
+            params.geometry.portrait_blur == 0. && params.geometry.long_legs == 0.,
+            "display texture does not support blur/long-legs portrait stages"
+        );
+    } else {
+        ensure!(
+            portrait_params.is_identity() && !s3_active
+                && params.geometry.portrait_blur == 0. && params.geometry.long_legs == 0.,
+            "display texture does not support portrait stages"
+        );
+    }
     if let Some(store) = store {
         // A resident geometry field uses the same S1 path as RGBA output.
         // Never rebuild a missing field or a repair on the display thread.
@@ -282,7 +289,7 @@ impl CorePipeline {
     pub(super) fn run_with_retouch_and_keep_texture(
         &mut self, ctx: &GpuContext, pool: &mut TexturePool, graph: &mut RenderGraph,
         staging: &mut StagingRing, source: &SourcePyramid, params: &RenderParams,
-        curves: &ColorSidecars, mut store: Option<&mut SidecarStore>,
+        curves: &ColorSidecars, store: Option<&mut SidecarStore>,
         records: &[LocalControlRecord], local_color_sidecars: Option<&LocalColorSidecars>,
         portrait_params: &PortraitParams, roi: NodeRoi,
         native: Option<(OutputContract, &NativeHdrParams)>,
@@ -290,6 +297,27 @@ impl CorePipeline {
         keep_texture: Option<&RetouchKeepTextureStage<'_>>,
         target: Option<&wgpu::Texture>,
     ) -> Result<CoreOutput> {
+        self.run_with_target_mode(
+            ctx, pool, graph, staging, source, params, curves, store, records,
+            local_color_sidecars, portrait_params, roi, native, retouch, keep_texture,
+            target.map(|t| (t, false)),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn run_with_target_mode(
+        &mut self, ctx: &GpuContext, pool: &mut TexturePool, graph: &mut RenderGraph,
+        staging: &mut StagingRing, source: &SourcePyramid, params: &RenderParams,
+        curves: &ColorSidecars, mut store: Option<&mut SidecarStore>,
+        records: &[LocalControlRecord], local_color_sidecars: Option<&LocalColorSidecars>,
+        portrait_params: &PortraitParams, roi: NodeRoi,
+        native: Option<(OutputContract, &NativeHdrParams)>,
+        retouch: Option<&RetouchPipelineStage<'_>>,
+        keep_texture: Option<&RetouchKeepTextureStage<'_>>,
+        target_mode: Option<(&wgpu::Texture, bool)>,
+    ) -> Result<CoreOutput> {
+        let target = target_mode.map(|(t, _)| t);
+        let allow_portrait = target_mode.is_some_and(|(_, allow)| allow);
         let direct = target.is_some();
         let started = Instant::now();
         ctx.check_cancellation()?;
@@ -315,7 +343,7 @@ impl CorePipeline {
             || skin_halo != 0;
         if let Some(target) = target {
             validate_direct_target(
-                target, roi, native, retouch, keep_texture, portrait_params, s3_active, params, store.as_deref(),
+                target, roi, native, retouch, keep_texture, portrait_params, s3_active, params, store.as_deref(), allow_portrait,
             )?;
         }
         let requested_roi = roi;

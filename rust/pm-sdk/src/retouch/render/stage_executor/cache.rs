@@ -65,16 +65,24 @@ impl<'a> StageCache<'a> {
             StageData::Sparse(_) => "sparseRgbF32Delta",
             StageData::Gpu512(_) => "roiRgbF32Delta512",
         };
-        Some(MaterialIdentity::Native {
-            artifact: Some(ArtifactId(material.gpu_tag)),
-            descriptor: serde_json::json!({"cacheKey": cache.key, "stage": index,
+        let descriptor = if cfg!(test) {
+            serde_json::json!({"cacheKey": cache.key, "stage": index,
                 "upstream": dependency_bits(&material.upstream), "quality": material.quality,
                 "origin": cache.origin, "extent": [cache.base.width, cache.base.height],
-                "coverage": self.session.retouch.coverage_for(&cache.key, index), "format": format}),
+                "coverage": self.session.retouch.coverage_for(&cache.key, index), "format": format})
+        } else {
+            serde_json::Value::Null
+        };
+        Some(MaterialIdentity::Native {
+            artifact: Some(ArtifactId(material.gpu_tag)),
+            descriptor,
         })
     }
 
     pub(super) fn trace_inputs(&self, frame: &FrameExchange<'_>, stage: &StageExchange) {
+        if !cfg!(test) {
+            return;
+        }
         let observation = crate::execution::request_observation(self.session);
         if let Some(exchange) = &self.session.materials.active_exchange {
             if let Some(source) = &exchange.materials.source { observation.input(source); }
@@ -96,6 +104,9 @@ impl<'a> StageCache<'a> {
     }
 
     fn observe(&self, store: &'static str, key: serde_json::Value, hit: bool, output: Option<MaterialIdentity>) {
+        if !cfg!(test) {
+            return;
+        }
         crate::execution::command_cache(self.session, MaterialLookup {
             request: LookupRequest::Native { store, key },
             access: Some(if hit { CacheAccess::Hit } else { CacheAccess::Produced }), output,
@@ -250,8 +261,10 @@ impl<'a> StageCache<'a> {
                         !matches!(&s.data, StageData::Teeth(_) | StageData::Glasses(_)) || s.upstream == stage.upstream
                     })))
         });
-        self.observe("retouch/stages", self.stage_lookup_key(frame, stage), hit,
-            hit.then(|| self.output(frame, stage)).flatten());
+        if cfg!(test) {
+            self.observe("retouch/stages", self.stage_lookup_key(frame, stage), hit,
+                hit.then(|| self.output(frame, stage)).flatten());
+        }
         if hit {
             stage.access.set(Some(CacheAccess::Hit));
             let coverage = self
@@ -581,10 +594,16 @@ impl<'a> StageCache<'a> {
     }
 
     fn observe_feature(&self, key: &FeatureDeltaKey, deltas: Option<&[features::CachedFeatureDelta512]>) {
-        self.observe("retouch/featureDelta", serde_json::to_value(key).expect("feature key serialization"), deltas.is_some(),
-            deltas.map(|deltas| MaterialIdentity::Native { artifact: None,
-                descriptor: serde_json::json!({"featureDeltaKey": key, "format": "roiRgbF32Delta",
-                    "rois": deltas.iter().map(|d| (d.roi_idx, d.edge)).collect::<Vec<_>>()}) }));
+        let key_val = serde_json::to_value(key).expect("feature key serialization");
+        let output = deltas.map(|deltas| MaterialIdentity::Native {
+            artifact: None,
+            descriptor: serde_json::json!({
+                "featureDeltaKey": key_val.clone(),
+                "format": "roiRgbF32Delta",
+                "rois": deltas.iter().map(|d| (d.roi_idx, d.edge)).collect::<Vec<_>>(),
+            }),
+        });
+        self.observe("retouch/featureDelta", key_val, deltas.is_some(), output);
     }
 
     pub(super) fn use_gpu512(
@@ -646,6 +665,7 @@ impl<'a> StageCache<'a> {
         stage.access.set(Some(CacheAccess::Produced));
         cache.stages[stage.index()] = Some(material);
         cache.composed_l2 = None;
+        cache.composed_l2_prefix = None;
         let key = cache.key.clone();
         self.session
             .retouch

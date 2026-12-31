@@ -38,6 +38,8 @@ pub(super) fn load(previous: &[Item]) -> Result<Vec<Item>> {
     let root = project_root().with_context(|| tr("无法访问项目目录"))?;
     let cached: HashMap<_, _> = previous.iter().map(|item| (&item.path, item)).collect();
     let mut items = Vec::new();
+    let mut seen_canon: std::collections::HashSet<PathBuf> = std::collections::HashSet::new();
+    let mut candidates: Vec<(PathBuf, Option<fs::Metadata>)> = Vec::new();
     for entry in fs::read_dir(&root).with_context(|| {
         if is_en() {
             format!("Failed to read projects folder {}", root.display())
@@ -50,7 +52,20 @@ pub(super) fn load(previous: &[Item]) -> Result<Vec<Item>> {
         if !is_project(&path) || !entry.file_type().is_ok_and(|t| t.is_file()) {
             continue;
         }
-        let Ok(meta) = entry.metadata() else { continue };
+        if let Ok(canon) = path.canonicalize() {
+            seen_canon.insert(canon);
+        }
+        candidates.push((path, entry.metadata().ok()));
+    }
+    for ext in super::document::recent_external_projects() {
+        let canon = ext.canonicalize().unwrap_or_else(|_| ext.clone());
+        if seen_canon.insert(canon) {
+            let meta = fs::symlink_metadata(&ext).ok().filter(|m| m.is_file());
+            candidates.push((ext, meta));
+        }
+    }
+    for (path, meta_opt) in candidates {
+        let Some(meta) = meta_opt else { continue };
         let Ok(stamp) = FileStamp::new(&meta) else {
             continue;
         };

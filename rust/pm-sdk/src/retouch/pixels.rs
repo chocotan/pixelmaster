@@ -3,7 +3,9 @@
 use anyhow::{Context, Result};
 use rayon::prelude::*;
 use std::fs;
-use std::io::{Read, Seek, SeekFrom, Write};
+#[cfg(not(unix))]
+use std::io::Read;
+use std::io::{Seek, SeekFrom, Write};
 use std::sync::Arc;
 
 use super::features;
@@ -14,7 +16,10 @@ use super::registry::{
     is_makeup_protected_stage, COUNT, EXEC_ORDER, MAKEUP_PROTECT_ANCHOR,
 };
 use super::stages::{apply_single_stage_mem_at, compose_sized_with_view};
-use super::{next_gpu_tag, Cache, View, DELTA_MEMORY_BYTES, L2_COMPOSED_CACHE_MAX_BYTES};
+use super::{
+    next_gpu_tag, next_retouch_buffer_id, Cache, View, DELTA_MEMORY_BYTES,
+    L2_COMPOSED_CACHE_MAX_BYTES,
+};
 
 pub(crate) struct SparseDeltaPatch {
     pub(crate) rect: [u32; 4],
@@ -60,6 +65,7 @@ pub(super) struct Stage {
     pub(super) quality: StageQuality,
     pub(super) data: StageData,
     pub(super) gpu_tag: u64,
+    pub(super) shared_offered: std::sync::atomic::AtomicBool,
     pub(super) flyaway_coverage: Option<Box<[u8]>>,
     /// Retained 512/1024px ROI deltas when a `.native_hd_roi()` stage runs via `StageData::Sparse`
     /// (e.g. overlapping multi-tile `BodyBlemish`), preserving crisp HD export and zoom detail.
@@ -78,6 +84,7 @@ impl Stage {
             quality,
             data,
             gpu_tag: next_gpu_tag(),
+            shared_offered: std::sync::atomic::AtomicBool::new(false),
             flyaway_coverage: None,
             hd_batch: None,
         }
@@ -130,7 +137,7 @@ impl Pixels {
         Ok(())
     }
 
-    pub(super) fn read(&mut self, offset: usize, values: &mut [f32]) -> Result<()> {
+    pub(super) fn read(&self, offset: usize, values: &mut [f32]) -> Result<()> {
         anyhow::ensure!(
             offset <= self.len() && values.len() <= self.len() - offset,
             "retouch delta read outside extent"
@@ -138,10 +145,21 @@ impl Pixels {
         match self {
             Self::Memory(v) => values.copy_from_slice(&v[offset..offset + values.len()]),
             Self::Disk { file, .. } => {
-                file.seek(SeekFrom::Start((offset * 4) as u64))?;
                 let mut bytes = vec![0; values.len() * 4];
-                file.read_exact(&mut bytes)
-                    .context("read retouch endpoint cache")?;
+                let pos = (offset * 4) as u64;
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::FileExt;
+                    file.read_exact_at(&mut bytes, pos)
+                        .context("read retouch endpoint cache")?;
+                }
+                #[cfg(not(unix))]
+                {
+                    let mut f = file;
+                    f.seek(SeekFrom::Start(pos))?;
+                    f.read_exact(&mut bytes)
+                        .context("read retouch endpoint cache")?;
+                }
                 for (v, b) in values.iter_mut().zip(bytes.chunks_exact(4)) {
                     *v = f32::from_le_bytes(b.try_into().unwrap());
                 }
@@ -203,7 +221,11 @@ fn stage_resident_bytes(st: &Stage) -> u64 {
 impl Cache {
     pub(super) fn estimated_bytes(&self) -> u64 {
         let mut sum = self.base.rgba.len() as u64
-            + self.composed_l2.as_ref().map_or(0, |(_, _, _, v)| v.len() as u64)
+            + self.composed_l2.as_deref().map_or(0, |(_, _, _, v)| v.len() as u64)
+            + self
+                .composed_l2_prefix
+                .as_deref()
+                .map_or(0, |(_, _, _, _, _, v)| (v.len() * 4) as u64)
             + self.base_rgb_f32.as_ref().map_or(0, |v| (v.len() * 4) as u64);
         for p in self.skin_masks.iter().flatten() {
             sum = sum.saturating_add(pixels_resident_bytes(p));
@@ -242,7 +264,8 @@ pub(super) fn ensure_base_rgb_f32(cache: &mut Cache) -> bool {
     true
 }
 
-pub(super) fn ensure_composed_l2(
+#[cfg(test)]
+pub(crate) fn ensure_composed_l2(
     cache: &mut Cache,
     strengths: [f32; COUNT],
     sub: SparseSubParams,
@@ -250,27 +273,72 @@ pub(super) fn ensure_composed_l2(
     view: View,
     strict_upstream: bool,
 ) -> Result<Vec<u8>> {
+    ensure_composed_l2_arc(cache, strengths, sub, keep_texture, view, strict_upstream)
+        .map(|(_, rgba)| rgba.to_vec())
+}
+
+pub(crate) fn ensure_composed_l2_arc(
+    cache: &mut Cache,
+    strengths: [f32; COUNT],
+    sub: SparseSubParams,
+    keep_texture: f32,
+    view: View,
+    strict_upstream: bool,
+) -> Result<(u64, Arc<[u8]>)> {
     let sub_key = compose_sub_key(sub);
     let keep_tex_q = (keep_texture.clamp(0.0, 1.0) * 1000.0).round() as u32;
-    if let Some((cached_strengths, cached_sub, cached_kt, cached_rgba)) = &cache.composed_l2 {
+    if let Some((cached_strengths, cached_sub, cached_kt, cached_rgba)) = cache.composed_l2.as_deref() {
         if *cached_strengths == strengths
             && *cached_sub == sub_key
             && *cached_kt == keep_tex_q
             && cached_rgba.len() == cache.base.rgba.len()
         {
-            return Ok(cached_rgba.clone());
+            return Ok((cache.composed_l2_id, Arc::clone(cached_rgba)));
         }
     }
     let has_mem_base = ensure_base_rgb_f32(cache);
     let composed = if has_mem_base {
-        let mut rgb = cache.base_rgb_f32.as_ref().unwrap().clone();
+        let expected_len = cache.base_rgb_f32.as_ref().unwrap().len();
+        let save_pos = cache.composed_l2.as_deref().and_then(|(prev_s, prev_sub, _, _)| {
+            (*prev_sub == sub_key).then(|| {
+                EXEC_ORDER
+                    .iter()
+                    .position(|&idx| strengths[idx] != prev_s[idx])
+                    .filter(|&pos| pos > 0)
+            })?
+        });
+        let hit_prefix = cache.composed_l2_prefix.as_deref().and_then(
+            |(p_s, p_sub, p_pos, p_face_mod, p_makeup_restored, p_rgb)| {
+                (*p_sub == sub_key
+                    && *p_pos <= EXEC_ORDER.len()
+                    && p_rgb.len() == expected_len
+                    && EXEC_ORDER[..*p_pos]
+                        .iter()
+                        .all(|&idx| strengths[idx] == p_s[idx]))
+                .then(|| (*p_pos, *p_face_mod, *p_makeup_restored, p_rgb.clone()))
+            },
+        );
+        let (start_pos, mut face_skin_modified, mut makeup_restored, mut rgb) =
+            if let Some(hit) = hit_prefix {
+                hit
+            } else {
+                (0, false, false, cache.base_rgb_f32.as_ref().unwrap().clone())
+            };
         let cw = cache.base.width as usize;
         let ch = cache.base.height as usize;
         let anchor_idx = MAKEUP_PROTECT_ANCHOR.index();
-        let mut face_skin_modified = false;
-        let mut makeup_restored = false;
 
-        for &stage_idx in &EXEC_ORDER {
+        for (pos, &stage_idx) in EXEC_ORDER.iter().enumerate().skip(start_pos) {
+            if Some(pos) == save_pos && pos > start_pos {
+                cache.composed_l2_prefix = Some(Box::new((
+                    strengths,
+                    sub_key,
+                    pos,
+                    face_skin_modified,
+                    makeup_restored,
+                    rgb.clone(),
+                )));
+            }
             let degree = strengths[stage_idx];
             if degree != 0.0 {
                 apply_single_stage_mem_at(
@@ -330,10 +398,14 @@ pub(super) fn ensure_composed_l2(
             strict_upstream,
         )?
     };
-    if composed.len() <= L2_COMPOSED_CACHE_MAX_BYTES {
-        cache.composed_l2 = Some((strengths, sub_key, keep_tex_q, composed.clone()));
+    let l2_arc: Arc<[u8]> = Arc::from(composed);
+    let l2_id = next_retouch_buffer_id();
+    if l2_arc.len() <= L2_COMPOSED_CACHE_MAX_BYTES {
+        cache.composed_l2_id = l2_id;
+        cache.composed_l2 = Some(Box::new((strengths, sub_key, keep_tex_q, Arc::clone(&l2_arc))));
     } else {
+        cache.composed_l2_id = 0;
         cache.composed_l2 = None;
     }
-    Ok(composed)
+    Ok((l2_id, l2_arc))
 }

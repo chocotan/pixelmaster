@@ -299,7 +299,7 @@ impl CorePipeline {
             Self::roi(params),
         )
     }
-    #[allow(clippy::too_many_arguments)]
+    #[allow(dead_code, clippy::too_many_arguments)]
     pub fn render_with_local_roi(
         &mut self,
         ctx: &GpuContext,
@@ -316,15 +316,49 @@ impl CorePipeline {
         roi: NodeRoi,
         target: Option<&wgpu::Texture>,
     ) -> Result<CoreOutput> {
-        if target.is_some() {
+        self.render_with_local_roi_mode(
+            ctx,
+            pool,
+            graph,
+            staging,
+            source,
+            params,
+            curves,
+            store,
+            records,
+            local_color,
+            portrait,
+            roi,
+            target.map(|t| (t, false)),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn render_with_local_roi_mode(
+        &mut self,
+        ctx: &GpuContext,
+        pool: &mut TexturePool,
+        graph: &mut RenderGraph,
+        staging: &mut StagingRing,
+        source: &SourcePyramid,
+        params: &RenderParams,
+        curves: &ColorSidecars,
+        store: &mut SidecarStore,
+        records: &[LocalControlRecord],
+        local_color: &crate::uniforms::local_color::LocalColorSidecars,
+        portrait: &crate::uniforms::portrait::PortraitParams,
+        roi: NodeRoi,
+        target_mode: Option<(&wgpu::Texture, bool)>,
+    ) -> Result<CoreOutput> {
+        if target_mode.is_some() {
             store.validate_display_optical_lut(source.identity)?;
         } else {
             store.ensure_optical_lut(ctx, pool, source.identity)?;
         }
         self.active_optical_lut = store.optical_lut_snapshot();
-        let result = self.run_with_retouch_and_keep_texture(
+        let result = self.run_with_target_mode(
             ctx, pool, graph, staging, source, params, curves, Some(store), records,
-            Some(local_color), portrait, roi, None, None, None, target,
+            Some(local_color), portrait, roi, None, None, None, target_mode,
         );
         self.active_optical_lut = None;
         result

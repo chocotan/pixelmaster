@@ -118,6 +118,13 @@ fn header(ui: &mut Ui, title: &str, open: &mut bool, modified: bool) -> bool {
     let palette = Palette::get(ui.ctx());
     let r = row(ui, 38.);
     let toggle = hit(ui, r.with_max_x(r.right() - 26.));
+    toggle.widget_info(|| {
+        egui::WidgetInfo::labeled(
+            egui::WidgetType::Button,
+            ui.is_enabled(),
+            tr_str(title).as_ref(),
+        )
+    });
     if toggle.clicked() {
         *open = !*open;
         crate::trace::ui_trigger(
@@ -205,6 +212,13 @@ pub(super) fn panel(
     let reset_clicked = if any_modified {
         let reset_w = if is_en() { 54. } else { 48. };
         let reset = hit(ui, r.with_min_x(r.right() - reset_w)).on_hover_text(tr("重置当前蒙版局部参数"));
+        reset.widget_info(|| {
+            egui::WidgetInfo::labeled(
+                egui::WidgetType::Button,
+                ui.is_enabled(),
+                tr("重置当前蒙版局部参数"),
+            )
+        });
         let color = if reset.hovered() || reset.has_focus() {
             palette.accent
         } else {

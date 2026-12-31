@@ -22,7 +22,7 @@ use egui::{self, vec2, FontId, Key, Pos2, Sense, Ui};
 use widgets::{icon, rect, target, text, truncate, Palette};
 
 pub use document::Document;
-pub(crate) use document::{remove_autosave_for, rename_autosave_for};
+pub(crate) use document::{record_recent_project, remove_autosave_for, rename_autosave_for};
 pub use import::{pick_files, pick_folder};
 pub(crate) use import::{pick_project, pick_relink_folder, scan_import, ImportReport};
 

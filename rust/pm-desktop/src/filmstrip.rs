@@ -31,12 +31,14 @@ const TILE_STEP: f32 = TILE_WIDTH + 8.;
 pub enum Action {
     Select(usize),
     Open(usize),
-    Import(Vec<PathBuf>),
+    PickFiles,
+    PickFolder,
     Changed,
     ChangedNotice(String),
     CopySettings,
     PasteSettings,
     Sync,
+    AiCull,
     Export,
     QuickExport,
     Remove(usize),
@@ -48,6 +50,7 @@ pub enum Action {
 pub struct Filmstrip {
     pub cache: Option<pm_sdk::BackgroundCacheHandle>,
     pub reveal: bool,
+    pub auto_advance: bool,
     // Sorted, unique project indices shared by gallery, filmstrip and export.
     pub selected: Vec<usize>,
     pub collapsed: bool,
@@ -62,6 +65,15 @@ pub struct Filmstrip {
 }
 
 impl Filmstrip {
+    #[allow(dead_code)]
+    pub fn is_culling_running(&self) -> bool {
+        self.culling.is_running()
+    }
+
+    pub fn start_ai_culling(&mut self, ctx: &egui::Context, doc: &Document) {
+        self.culling.start(ctx, doc);
+    }
+
     fn prepare(&mut self, ui: &Ui, doc: &mut Document, active: usize) -> (Palette, Option<Action>) {
         self.thumbs.poll(ui.ctx());
         let cull_action = self.culling.poll(ui.ctx(), doc);
@@ -131,8 +143,6 @@ impl Filmstrip {
             }
             return self.batch_remove_modal(ui.ctx(), doc).or(action);
         }
-        self.thumbs
-            .prefetch(ui.ctx(), doc, &self.view.visible, active, self.cache.as_ref());
         let mut row = bar.new_child(UiBuilder::new().max_rect(viewport));
         row.set_clip_rect(row.clip_rect().intersect(viewport));
         if row.rect_contains_pointer(viewport) {
@@ -172,6 +182,8 @@ impl Filmstrip {
                     .or(action.take());
             }
         });
+        self.thumbs
+            .prefetch(ui.ctx(), doc, &self.view.visible, active, self.cache.as_ref());
         self.batch_remove_modal(ui.ctx(), doc).or(action)
     }
 

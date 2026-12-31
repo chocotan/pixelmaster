@@ -537,7 +537,12 @@ pub fn verify_file_integrity(model: &ModelRecord, path: impl AsRef<Path>) -> Res
 }
 
 fn verify_artifact_integrity(artifact: &ModelArtifact, path: &Path) -> Result<()> {
+    use std::collections::HashMap;
     use std::io::Read;
+    use std::sync::{Mutex, OnceLock};
+    type VerifiedKey = (String, u64, u64, u64, i64, i64, String);
+    static VERIFIED_ARTIFACTS: OnceLock<Mutex<HashMap<VerifiedKey, ()>>> = OnceLock::new();
+
     let metadata = path
         .metadata()
         .with_context(|| format!("读取模型元数据失败: {}", path.display()))?;
@@ -552,6 +557,23 @@ fn verify_artifact_integrity(artifact: &ModelArtifact, path: &Path) -> Result<()
         .with_context(|| format!("解析模型规范路径失败: {}", path.display()))?;
     let stamp = pm_cache::stat_file(&canonical)
         .with_context(|| format!("读取模型文件状态失败: {}", canonical.display()))?;
+    let key: VerifiedKey = (
+        stamp.canonical_path.clone(),
+        stamp.volume_id,
+        stamp.file_id,
+        stamp.byte_len,
+        stamp.mtime_ns,
+        stamp.ctime_ns,
+        artifact.sha256.clone(),
+    );
+    if VERIFIED_ARTIFACTS
+        .get_or_init(Default::default)
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .contains_key(&key)
+    {
+        return Ok(());
+    }
     let mut file =
         File::open(&canonical).with_context(|| format!("打开模型失败: {}", canonical.display()))?;
     let mut hash = Sha256::new();
@@ -576,6 +598,14 @@ fn verify_artifact_integrity(artifact: &ModelArtifact, path: &Path) -> Result<()
         "模型 SHA-256 不匹配: {}",
         path.display()
     );
+    let mut cache = VERIFIED_ARTIFACTS
+        .get_or_init(Default::default)
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if cache.len() >= 512 {
+        cache.clear();
+    }
+    cache.insert(key, ());
     Ok(())
 }
 

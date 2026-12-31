@@ -379,6 +379,50 @@ impl RenderBackend for WgpuBackend {
             crop_rect_when_no_l3, keep_texture, display_extent,
         )
     }
+    fn transfer_l3_rgba8_for_display(
+        &self,
+        pair_ids: Option<(u64, u64)>,
+        base_extent: [u32; 2],
+        base_rgba8: &[u8],
+        l2_rgba8: &[u8],
+        l3_rgba8: &[u8],
+        l3_extent: [u32; 2],
+        l2_offset: [u32; 2],
+        clean_neighborhood: bool,
+        display_extent: Option<[u32; 2]>,
+    ) -> Result<Vec<u8>> {
+        self.engine.transfer_l3_rgba8_for_display(
+            pair_ids,
+            base_extent,
+            base_rgba8,
+            l2_rgba8,
+            l3_rgba8,
+            l3_extent,
+            l2_offset,
+            clean_neighborhood,
+            display_extent,
+        )
+    }
+    fn render_display_with_l3_transfer(
+        &self,
+        target: &wgpu::Texture,
+        params: &AdjustParams,
+        pair_ids: Option<(u64, u64)>,
+        base_extent: [u32; 2],
+        base_rgba8: &[u8],
+        l2_rgba8: &[u8],
+        clean_neighborhood: bool,
+    ) -> Result<()> {
+        self.render_geometry_display_with_l3_transfer(
+            target,
+            params,
+            pair_ids,
+            base_extent,
+            base_rgba8,
+            l2_rgba8,
+            clean_neighborhood,
+        )
+    }
 }
 #[cfg(test)]
 fn parameters_for_render(

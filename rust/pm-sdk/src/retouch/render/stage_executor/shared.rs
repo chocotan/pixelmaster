@@ -52,22 +52,25 @@ fn identity(session: &Session, frame: &FrameExchange<'_>, stage: &StageExchange)
     }
     // cache.key includes the L1 source, analysis digest, masks, geometry, backend,
     // physical device, RAW metadata and DCP. Preserve the exact ordered dependencies.
-    let fields = serde_json::to_vec(&(
-        &cache.key,
-        &cache.mask_key,
-        frame.geom_key,
-        r.canvas,
-        r.full,
-        stage.index(),
-        dependency_bits(&stage.upstream),
-        pins,
-        catalog.catalog_fingerprint(),
-        session.config.backend == crate::Backend::Cpu || pm_ai::session::pm_ai_cpu_enabled(),
-        gpu.device_generation(),
-        session.config.cache_dir.as_ref()?,
-    ))
-    .ok()?;
-    Some(crate::execution::ArtifactKey::new("retouch/canonical-preview", 1, &[&fields]).0)
+    crate::structured_hash::fast_digest_32(
+        "retouch/canonical-preview",
+        1,
+        &(
+            &cache.key,
+            &cache.mask_key,
+            frame.geom_key,
+            r.canvas,
+            r.full,
+            stage.index(),
+            dependency_bits(&stage.upstream),
+            pins,
+            catalog.catalog_fingerprint(),
+            session.config.backend == crate::Backend::Cpu || pm_ai::session::pm_ai_cpu_enabled(),
+            gpu.device_generation(),
+            session.config.cache_dir.as_ref()?,
+        ),
+    )
+    .ok()
 }
 
 pub(super) fn offer(session: &Session, frame: &FrameExchange<'_>, stage: &StageExchange) {
@@ -75,9 +78,6 @@ pub(super) fn offer(session: &Session, frame: &FrameExchange<'_>, stage: &StageE
     if session.retouch.is_private_export() {
         return;
     }
-    let Some(key) = identity(session, frame, stage) else {
-        return;
-    };
     let rt = &session.retouch;
     let Some(cache) = rt.caches[frame.request.view.slot()].as_ref() else {
         return;
@@ -85,9 +85,15 @@ pub(super) fn offer(session: &Session, frame: &FrameExchange<'_>, stage: &StageE
     let Some(material) = &cache.stages[stage.index()] else {
         return;
     };
+    if material.shared_offered.load(Ordering::Relaxed) {
+        return;
+    }
     if material.quality != StageQuality::Exact || material.upstream != stage.upstream {
         return;
     }
+    let Some(key) = identity(session, frame, stage) else {
+        return;
+    };
     let entry = match &material.data {
         StageData::Full(Pixels::Memory(rgb)) => Entry::Tiled(Arc::downgrade(rgb)),
         StageData::Full(_) => return,
@@ -108,6 +114,7 @@ pub(super) fn offer(session: &Session, frame: &FrameExchange<'_>, stage: &StageE
     let mut entries = index().lock().unwrap_or_else(|e| e.into_inner());
     entries.retain(|_, entry| entry.live());
     entries.insert(key, entry);
+    material.shared_offered.store(true, Ordering::Relaxed);
 }
 
 pub(super) fn tiled(

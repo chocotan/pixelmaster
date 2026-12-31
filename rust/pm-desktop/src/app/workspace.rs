@@ -15,6 +15,7 @@ pub(super) enum InspectorTab {
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(super) struct SyncGroups {
+    pub white_balance: bool,
     pub color: bool,
     pub tone: bool,
     pub curves: bool,
@@ -27,7 +28,8 @@ pub(super) struct SyncGroups {
 
 impl SyncGroups {
     pub(super) fn any(self) -> bool {
-        self.color
+        self.white_balance
+            || self.color
             || self.tone
             || self.curves
             || self.global
@@ -39,6 +41,7 @@ impl SyncGroups {
 
     pub(super) fn all() -> Self {
         Self {
+            white_balance: true,
             color: true,
             tone: true,
             curves: true,
@@ -52,6 +55,9 @@ impl SyncGroups {
 
     pub(super) fn summary_labels(self) -> Vec<&'static str> {
         let mut out = Vec::new();
+        if self.white_balance {
+            out.push(tr("白平衡"));
+        }
         if self.color {
             out.push(tr("颜色"));
         }
@@ -86,6 +92,9 @@ pub(super) struct CopiedSettings {
     pub params: pm_engine::AdjustParams,
     pub curves: pm_engine::project::CurveBank,
     pub local_curves: std::collections::HashMap<u8, pm_engine::project::CurveBank>,
+    pub local_pro_grading: pm_engine::local_pro_grading::LocalProGradingBank,
+    pub global_lut_path: Option<String>,
+    pub color_match_ref_path: Option<String>,
     pub local_masks: serde_json::Value,
     pub mask_mode: pm_engine::project::MaskSyncMode,
     pub groups: SyncGroups,
@@ -126,6 +135,7 @@ pub(super) struct Workspace {
     pub shortcuts_help: bool,
     pub diagnostics: crate::diagnostics::DiagnosticsModalState,
     pub(super) deferred_commit_at: Option<Instant>,
+    pub(super) hover_preview_active: bool,
     pub(super) prev_tab_before_presets: Option<InspectorTab>,
 }
 

@@ -52,6 +52,39 @@ impl WgpuBackend {
             self.engine.render_adjusted_to_texture(packed,sidecars,records,local_color,portrait,region,target)
         })
     }
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn render_geometry_display_with_l3_transfer(
+        &self,
+        target: &wgpu::Texture,
+        params: &AdjustParams,
+        pair_ids: Option<(u64, u64)>,
+        base_extent: [u32; 2],
+        base_rgba8: &[u8],
+        l2_rgba8: &[u8],
+        clean_neighborhood: bool,
+    ) -> Result<()> {
+        self.geometry_inputs(
+            None,
+            Some(base_extent),
+            None,
+            params,
+            |sidecars, packed, records, local_color, portrait| {
+                self.engine.render_adjusted_with_l3_transfer_to_texture(
+                    packed,
+                    sidecars,
+                    records,
+                    local_color,
+                    portrait,
+                    pair_ids,
+                    base_extent,
+                    base_rgba8,
+                    l2_rgba8,
+                    clean_neighborhood,
+                    target,
+                )
+            },
+        )
+    }
     fn geometry_inputs<T>(&self, region: Option<[u32; 4]>, requested_size: Option<[u32; 2]>,
         canvas_override: Option<[u32; 2]>, params: &AdjustParams,
         draw:impl FnOnce(&pm_gpu_engine::uniforms::color::ColorSidecars,&pm_gpu_engine::uniforms::RenderParams,&[pm_gpu_engine::uniforms::local::LocalControlRecord],

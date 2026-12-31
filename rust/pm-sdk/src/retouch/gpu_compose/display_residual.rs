@@ -3,7 +3,9 @@
 use anyhow::Result;
 use rayon::prelude::*;
 
-use super::hd_roi::{prepare_hd_rois, sample_hd_roi_masked, FlyawayGuide, HighResRoiDetail};
+use super::hd_roi::{
+    prepare_hd_rois, sample_hd_roi_masked, FlyawayGuide, HighResRoiDetail, PreparedHdRoi,
+};
 use crate::retouch::dsp;
 use crate::retouch::features::{QYG_GLINT_ACT_HI, QYG_GLINT_ACT_LO, QYG_GLINT_ATTENUATION};
 use crate::retouch::features::GarmentGuard;
@@ -64,8 +66,34 @@ pub(in crate::retouch) fn project_region_residual(
     )
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, dead_code)]
 pub(in crate::retouch) fn project_region_residual_with_hd_rois(
+    reference_rgba: &[u8],
+    l1_base_rgba: Option<&[u8]>,
+    canonical: &Frame,
+    source: Frame,
+    full_extent: [u32; 2],
+    origin: [u32; 2],
+    hd_details: &[HighResRoiDetail<'_>],
+    flyaway: Option<FlyawayGuide<'_>>,
+    garment: Option<GarmentGuard<'_>>,
+) -> Result<Frame> {
+    project_region_residual_with_prepared_hd_rois(
+        reference_rgba,
+        l1_base_rgba,
+        canonical,
+        source,
+        full_extent,
+        origin,
+        hd_details,
+        None,
+        flyaway,
+        garment,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(in crate::retouch) fn project_region_residual_with_prepared_hd_rois(
     reference_rgba: &[u8],
     l1_base_rgba: Option<&[u8]>,
     canonical: &Frame,
@@ -73,6 +101,7 @@ pub(in crate::retouch) fn project_region_residual_with_hd_rois(
     full_extent: [u32; 2],
     origin: [u32; 2],
     hd_details: &[HighResRoiDetail<'_>],
+    prepared_hd_rois: Option<&[PreparedHdRoi]>,
     flyaway: Option<FlyawayGuide<'_>>,
     garment: Option<GarmentGuard<'_>>,
 ) -> Result<Frame> {
@@ -110,12 +139,26 @@ pub(in crate::retouch) fn project_region_residual_with_hd_rois(
     let flyaway = flyaway.filter(|g| {
         !shrink && (scale_x < 0.999 || scale_y < 0.999) && g.coverage.len() == cw * ch
     });
-    let hd_rois = if !shrink && (scale_x < 0.999 || scale_y < 0.999) {
+    let owned_hd_rois: Vec<PreparedHdRoi>;
+    let hd_rois: Vec<&PreparedHdRoi> = if !shrink && (scale_x < 0.999 || scale_y < 0.999) {
         let vis_cx0 = (origin[0] as f64 * scale_x) - 1.0;
         let vis_cy0 = (origin[1] as f64 * scale_y) - 1.0;
         let vis_cx1 = ((origin[0] + source.width) as f64 * scale_x) + 1.0;
         let vis_cy1 = ((origin[1] + source.height) as f64 * scale_y) + 1.0;
-        prepare_hd_rois(hd_details, vis_cx0, vis_cy0, vis_cx1, vis_cy1)
+        if let Some(pre) = prepared_hd_rois {
+            pre.iter()
+                .filter(|roi| {
+                    let [rl, rt, rr, rb] = roi.rect;
+                    (rr as f64) >= vis_cx0
+                        && (rl as f64) <= vis_cx1
+                        && (rb as f64) >= vis_cy0
+                        && (rt as f64) <= vis_cy1
+                })
+                .collect()
+        } else {
+            owned_hd_rois = prepare_hd_rois(hd_details, vis_cx0, vis_cy0, vis_cx1, vis_cy1);
+            owned_hd_rois.iter().collect()
+        }
     } else {
         Vec::new()
     };
@@ -240,7 +283,7 @@ pub(in crate::retouch) fn project_region_residual_with_hd_rois(
                 let mut hd_hf = [0.0f32; 3];
                 let mut qyg_glint_gain = 0.0f32;
                 let mut quzhi_core_gain = 0.0f32;
-                for roi in &hd_rois {
+                for &roi in &hd_rois {
                     let [rl, rt, rr, rb] = roi.rect;
                     let rw = (rr - rl) as f64;
                     let rh = (rb - rt) as f64;

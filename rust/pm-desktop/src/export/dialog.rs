@@ -1,5 +1,5 @@
 use super::{
-    options::{default_directory, Scope, FORMATS},
+    options::{default_directory, ResizeMode, Scope, FORMATS},
     BatchView, Export,
 };
 use crate::{
@@ -36,6 +36,7 @@ impl Export {
         self.naming(ui, p, pos, photo);
         pos.y += 60.;
         pos.y += self.metadata_privacy(ui, p, pos);
+        pos.y += self.resize_section(ui, p, pos);
 
         let mut hdr_ok = true;
         if self.prefs.format == "exr" {
@@ -183,8 +184,22 @@ impl Export {
         let default_dir = default_directory(photo);
         let default = default_dir.display().to_string();
         if self.prefs.custom {
-            let custom_exists = !self.prefs.dir.trim().is_empty()
-                && Path::new(self.prefs.dir.trim()).is_dir();
+            let trimmed = self.prefs.dir.trim();
+            let custom_exists = if trimmed.is_empty() {
+                false
+            } else if let Some((cached_dir, checked_at, cached)) = &self.dir_exists_cache {
+                if cached_dir == trimmed && checked_at.elapsed() < std::time::Duration::from_millis(500) {
+                    *cached
+                } else {
+                    let exists = Path::new(trimmed).is_dir();
+                    self.dir_exists_cache = Some((trimmed.to_owned(), Instant::now(), exists));
+                    exists
+                }
+            } else {
+                let exists = Path::new(trimmed).is_dir();
+                self.dir_exists_cache = Some((trimmed.to_owned(), Instant::now(), exists));
+                exists
+            };
             let open_w = if custom_exists { 34. } else { 0. };
             let browse_w = if is_en() { 78. } else { 64. };
             let input_w = CONTENT_W - (browse_w + 6.) - open_w;
@@ -292,15 +307,15 @@ impl Export {
         ui.interact(stats, ui.id().with("已选统计"), Sense::hover())
             .on_hover_text(summary);
         let gap = 6.;
-        let cell_w = (CONTENT_W - gap * 2.) / 3.;
+        let cell_w = (CONTENT_W - gap * 3.) / 4.;
         for (i, scope) in Scope::SCOPES.into_iter().enumerate() {
             let (count, hidden) = batch.counts(scope);
             let enabled = count > 0;
             let title = scope.label();
             let r = rect(
                 o,
-                (i % 3) as f32 * (cell_w + gap),
-                22. + (i / 3) as f32 * 34.,
+                (i % 4) as f32 * (cell_w + gap),
+                22. + (i / 4) as f32 * 34.,
                 cell_w,
                 30.,
             );
@@ -669,6 +684,57 @@ impl Export {
             p.subtle,
         );
         card_h + 6.
+    }
+
+    fn resize_section(&mut self, ui: &mut Ui, p: Palette, o: Pos2) -> f32 {
+        if self.prefs.format == "exr" {
+            self.prefs.resize = ResizeMode::Original;
+            return 0.;
+        }
+        let r = rect(o, 0., 2., CONTENT_W, 40.);
+        ui.painter()
+            .rect(r, 6, p.base, (1., p.line), StrokeKind::Inside);
+        text(ui, r.min + vec2(10., 20.), "输出尺寸", 12., p.secondary);
+        let row_rect = rect(r.min, 84., 8., CONTENT_W - 94., 24.);
+        let mut row_ui = ui.new_child(
+            egui::UiBuilder::new()
+                .id_salt("export-resize-mode")
+                .max_rect(row_rect)
+                .layout(egui::Layout::left_to_right(egui::Align::Center)),
+        );
+        row_ui.spacing_mut().item_spacing.x = 6.;
+        for (label, mode) in [
+            (tr("原图尺寸"), ResizeMode::Original),
+            ("2048 px", ResizeMode::LongEdge(2048)),
+            ("3840 px (4K)", ResizeMode::LongEdge(3840)),
+        ] {
+            if row_ui.selectable_label(self.prefs.resize == mode, label).clicked() {
+                self.prefs.resize = mode;
+            }
+        }
+        let is_custom =
+            matches!(self.prefs.resize, ResizeMode::LongEdge(v) if v != 2048 && v != 3840);
+        let custom_label = if let ResizeMode::LongEdge(v) = self.prefs.resize {
+            if is_custom {
+                format!("{v} px")
+            } else {
+                tr("自定义").into()
+            }
+        } else {
+            tr("自定义").into()
+        };
+        if row_ui.selectable_label(is_custom, custom_label).clicked() && !is_custom {
+            self.prefs.resize = ResizeMode::LongEdge(2560);
+        }
+        if let ResizeMode::LongEdge(v) = &mut self.prefs.resize {
+            row_ui.add(
+                egui::DragValue::new(v)
+                    .range(256..=16384)
+                    .speed(16.0)
+                    .suffix(" px"),
+            );
+        }
+        46.
     }
 
     fn status(&mut self, ui: &mut Ui, p: Palette, pos: Pos2) -> f32 {

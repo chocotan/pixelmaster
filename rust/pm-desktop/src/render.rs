@@ -303,6 +303,8 @@ pub struct Worker {
     threads: Vec<thread::JoinHandle<()>>,
     foreground: Arc<Foreground>,
     pub events: mpsc::Receiver<Event>,
+    fast_preview_req: Arc<(Mutex<Option<(u64, std::path::PathBuf)>>, std::sync::Condvar)>,
+    fast_preview_rx: mpsc::Receiver<(u64, egui::ColorImage)>,
 }
 
 impl Drop for Worker {
@@ -311,6 +313,11 @@ impl Drop for Worker {
         self.analysis.take();
         self.ai_remove.take();
         self.send.take();
+        {
+            let mut req = self.fast_preview_req.0.lock().unwrap_or_else(|e| e.into_inner());
+            *req = Some((0, std::path::PathBuf::new()));
+            self.fast_preview_req.1.notify_one();
+        }
         // Keep the renderer alive here until all workers release their GPU references.
         for handle in self.threads.drain(..) {
             let _ = handle.join();
@@ -330,6 +337,7 @@ impl Worker {
             analysis::start(ctx.clone(), shared.clone(), latest.clone(), emit.clone())?;
         let (ai_remove_tx, ai_remove_thread) =
             ai_remove::start(ctx.clone(), shared.clone(), latest.clone(), emit.clone())?;
+        let fp_ctx = ctx.clone();
         let preview_thread = thread::Builder::new()
             .name("pm-preview".into())
             .stack_size(8 << 20)
@@ -714,14 +722,50 @@ impl Worker {
                 }
                 *guard = Renderer::default();
             })?;
+        let fast_preview_req = Arc::new((
+            Mutex::new(Option::<(u64, std::path::PathBuf)>::None),
+            std::sync::Condvar::new(),
+        ));
+        let (fp_tx, fast_preview_rx) = mpsc::channel();
+        let fp_req_bg = fast_preview_req.clone();
+        let fp_thread = thread::Builder::new()
+            .name("pm-fast-preview".into())
+            .stack_size(4 << 20)
+            .spawn(move || loop {
+                let (source, path) = {
+                    let mut guard = fp_req_bg.0.lock().unwrap_or_else(|e| e.into_inner());
+                    loop {
+                        if let Some(item) = guard.take() {
+                            break item;
+                        }
+                        guard = fp_req_bg.1.wait(guard).unwrap_or_else(|e| e.into_inner());
+                    }
+                };
+                if source == 0 {
+                    break;
+                }
+                if let Ok(raw) = pm_engine::decode::thumbnail(&path, 1600) {
+                    if let Ok(img) = image::load_from_memory(&raw) {
+                        let rgb = img.into_rgb8();
+                        let ci = egui::ColorImage::from_rgb(
+                            [rgb.width() as usize, rgb.height() as usize],
+                            &rgb,
+                        );
+                        let _ = fp_tx.send((source, ci));
+                        fp_ctx.request_repaint();
+                    }
+                }
+            })?;
         Ok(Self {
             analysis: Some(analysis),
             ai_remove: Some(ai_remove_tx),
             shared,
             send: Some(send),
-            threads: vec![analysis_thread, ai_remove_thread, preview_thread],
+            threads: vec![analysis_thread, ai_remove_thread, preview_thread, fp_thread],
             foreground,
             events,
+            fast_preview_req,
+            fast_preview_rx,
         })
     }
 
@@ -818,11 +862,29 @@ impl Worker {
         masks::Projection::new(session, &photo.params).map(Some)
     }
 
+    pub fn request_fast_preview(&self, source: u64, path: std::path::PathBuf) {
+        if source == 0 {
+            return;
+        }
+        let mut guard = self.fast_preview_req.0.lock().unwrap_or_else(|e| e.into_inner());
+        *guard = Some((source, path));
+        self.fast_preview_req.1.notify_one();
+    }
+
+    pub fn poll_fast_preview(&self) -> Option<(u64, egui::ColorImage)> {
+        let mut latest = None;
+        while let Ok(item) = self.fast_preview_rx.try_recv() {
+            latest = Some(item);
+        }
+        latest
+    }
+
     // Only a materialized, idle session can encode on the current window frame.
     pub fn grade(
         &self,
         target: Target,
         photo: &PhotoEntry,
+        cached_doc: Option<&pm_render_contract::CustomMaskDocument>,
         texture: &wgpu::Texture,
         gpu: &egui_wgpu::RenderState,
         warp: &mut Option<crate::display::Warp>,
@@ -830,12 +892,46 @@ impl Worker {
         let Ok(mut state) = self.shared.try_lock() else {
             return Ok(false);
         };
-        if state.source != target.source
-            || state.info.is_none()
-            || !state.opaque
-            || !Renderer::masks_match(&state.masks, &masks::document(photo)?, photo.params.crop)
-        {
+        if state.source != target.source || state.info.is_none() || !state.opaque {
             return Ok(false);
+        }
+        let owned_doc;
+        let doc = match cached_doc {
+            Some(doc) => doc,
+            None => {
+                owned_doc = masks::document(photo)?;
+                &owned_doc
+            }
+        };
+        if !Renderer::masks_match(&state.masks, doc, photo.params.crop) {
+            if doc.requires_semantics()
+                && state.session.as_ref().is_none_or(|s| s.analysis_snapshot().is_none())
+            {
+                return Ok(false);
+            }
+            let all_resident = state.session.as_ref().is_some_and(|s| {
+                doc.slots.iter().all(|slot| {
+                    slot.components.iter().all(|comp| match comp.geometry {
+                        pm_render_contract::CustomMaskGeometry::Raster {
+                            plane_id,
+                            semantic_origin,
+                            ..
+                        } => s.has_custom_raster_plane_for(plane_id, semantic_origin),
+                        _ => true,
+                    })
+                })
+            });
+            if !all_resident {
+                return Ok(false);
+            }
+            if let Some(session) = state.session.as_mut() {
+                if masks::apply(session, photo, doc).is_ok() {
+                    state.resolved_masks = Some(doc.clone());
+                    state.masks = Some((doc.clone(), photo.params.crop));
+                } else {
+                    return Ok(false);
+                }
+            }
         }
         let session = state.session.as_mut().with_context(|| tr("照片未就绪"))?;
         let (trace_id, _) = crate::trace::active_or_new("direct_grade", "gpu");
@@ -865,7 +961,13 @@ impl Worker {
             warp.submit(gpu, target.source, field, texture);
             return Ok(true);
         }
-        session.try_render_display(&recipe, texture, target.region, false)
+        session.try_render_display_with_fidelity(
+            &recipe,
+            texture,
+            target.region,
+            false,
+            target.interactive,
+        )
     }
 
     pub fn render_liquify_base_direct(
@@ -1048,6 +1150,7 @@ struct Renderer {
     source: u64,
     opaque: bool,
     histogram_at: Option<Instant>,
+    verified_beauty: Option<(std::path::PathBuf, Vec<&'static str>, Instant)>,
     session: Option<Session>,
     info: Option<LoadedPhotoInfo>,
     masks: Option<MaskKey>,
@@ -1173,11 +1276,25 @@ impl Renderer {
         // Pin the same catalog for preflight, Base restoration and SDK cache lookup.
         let _catalog = if !target.original && beauty::is_active(&photo.params) {
             let catalog = pm_sdk::ModelCatalogSnapshot::capture_runtime()?;
-            models::verify_beauty(
-                &catalog,
-                session.config().retouch_models_dir.as_deref(),
-                beauty::active_models(&photo.params),
-            )?;
+            let retouch_dir = session.config().retouch_models_dir.as_deref();
+            let active_keys: Vec<&'static str> =
+                beauty::active_models(&photo.params).map(|e| e.key).collect();
+            let fresh = retouch_dir.is_some_and(|dir| {
+                self.verified_beauty.as_ref().is_some_and(|(d, keys, at)| {
+                    d.as_path() == dir
+                        && *keys == active_keys
+                        && at.elapsed() < std::time::Duration::from_millis(500)
+                })
+            });
+            if !fresh {
+                models::verify_beauty(
+                    &catalog,
+                    retouch_dir,
+                    beauty::active_models(&photo.params),
+                )?;
+                self.verified_beauty =
+                    retouch_dir.map(|dir| (dir.to_path_buf(), active_keys, Instant::now()));
+            }
             Some(catalog.enter())
         } else {
             None

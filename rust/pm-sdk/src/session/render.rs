@@ -33,12 +33,42 @@ impl Session {
     #[cfg(feature = "wgpu-backend")]
     pub fn try_render_display(&mut self, recipe: &Recipe, target: &wgpu::Texture,
         region: Option<ViewportRect>, pre_warp: bool) -> Result<bool> {
+        self.try_render_display_with_fidelity(recipe, target, region, pre_warp, false)
+    }
+
+    #[cfg(feature = "wgpu-backend")]
+    pub fn try_render_display_with_fidelity(
+        &mut self,
+        recipe: &Recipe,
+        target: &wgpu::Texture,
+        region: Option<ViewportRect>,
+        pre_warp: bool,
+        interactive: bool,
+    ) -> Result<bool> {
         retouch::validate_feature_geometry(&recipe.params)?;
         let manual = self.tools.is_active() && !(pre_warp && region.is_none() && self.display_warp().is_some());
         if manual || recipe.params.hdr_enabled || recipe.params.ai_denoise_amount>0.
-            || self.doc.analysis.is_some() || !recipe.makeup_face_overrides.is_empty() || overlays::has_active_overlays(&recipe.params)
-            || recipe.params.eyelight_params()?.active()
-            || retouch::enabled_with_dir(&recipe.params,self.config.retouch_models_dir.as_deref()) {
+            || recipe.params.portrait_blur.abs() > 0.001
+            || recipe.params.long_legs.abs() > 0.001
+            || !recipe.makeup_face_overrides.is_empty() || overlays::has_active_overlays(&recipe.params)
+        {
+            return Ok(false);
+        }
+        let retouch_on = retouch::enabled_with_dir(
+            &recipe.params,
+            self.config.retouch_models_dir.as_deref(),
+        );
+        if retouch_on {
+            if region.is_some()
+                || !self.analysis_satisfies(
+                    super::analysis::BodyShapingDemand::from_params(&recipe.params).required_scope(),
+                )
+            {
+                return Ok(false);
+            }
+            return self.try_render_beauty_l3_display(recipe, target, interactive);
+        }
+        if portrait_uses_analysis(&recipe.params) {
             return Ok(false);
         }
         let _trace = pm_ai::portrait_trace::enter(pm_ai::portrait_trace::start(self.doc.source_sha256));
@@ -46,7 +76,11 @@ impl Session {
         let _foreground=self.warmup.enter_with_gpu(gpu.clone());
         let _lease=self.cancel.enter(None)?;
         self.diagnostics.begin_render();
-        let params=self.prepare_recipe(recipe,false)?;
+        let params = if self.doc.decoded.is_some() {
+            self.prepare_materialized_recipe(recipe, false)?
+        } else {
+            self.prepare_recipe(recipe, false)?
+        };
         let native=retouch::native_params(&params,self.config.retouch_models_dir.as_deref());
         let params=backend_params(self,&native);
         let engine=self.engine.as_deref().context("display renderer unavailable")?;

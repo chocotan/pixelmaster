@@ -121,6 +121,9 @@ pub(super) struct PhotoSession {
     pub(super) requested_cancelled: bool,
     pub(super) ai_preview_pending: bool,
     pub(super) last_open_edge: Option<u32>,
+    pub(super) last_switch_at: Option<Instant>,
+    pub(super) rapid_switch: bool,
+    pub(super) cached_mask_doc: Option<(u64, std::sync::Arc<pm_render_contract::CustomMaskDocument>)>,
     pub(super) failed: Option<Target>,
     pub(super) restore_tools: bool,
     pub(super) sync_tools: bool,
@@ -160,6 +163,10 @@ impl PhotoSession {
         let ai_remove = std::mem::take(&mut self.ai_remove);
         self.tools.reset_photo();
         let tools = std::mem::take(&mut self.tools);
+        let prev_edge = self.last_open_edge;
+        let rapid_switch = self
+            .last_switch_at
+            .is_some_and(|t| t.elapsed() < Duration::from_millis(140));
         *self = Self {
             index,
             adjustment: self.adjustment,
@@ -167,8 +174,26 @@ impl PhotoSession {
             sync_tools: true,
             tools,
             ai_remove,
+            last_open_edge: prev_edge,
+            last_switch_at: Some(Instant::now()),
+            rapid_switch,
             ..Self::empty(self.source + 1)
         };
+    }
+
+    pub(super) fn cached_mask_doc(
+        &mut self,
+        photo: &PhotoEntry,
+    ) -> Option<std::sync::Arc<pm_render_contract::CustomMaskDocument>> {
+        if let Some((edit, doc)) = &self.cached_mask_doc {
+            if *edit == self.edit {
+                return Some(std::sync::Arc::clone(doc));
+            }
+        }
+        let doc = crate::masks::document(photo).ok()?;
+        let arc = std::sync::Arc::new(doc);
+        self.cached_mask_doc = Some((self.edit, std::sync::Arc::clone(&arc)));
+        Some(arc)
     }
 
     pub(super) fn desired_overlay(&self) -> Option<crate::masks::OverlayTarget> {
@@ -300,12 +325,19 @@ impl Desktop {
             crate::trace::ui_trigger("photo_select", name, format!("index={index}"));
         }
         doc.project.current = if photo.is_some() { index as i32 } else { -1 };
+        let proxy_path = photo.map(|p| p.path.clone());
         self.editor.change_source(index, photo);
         self.workspace.preparation.set_active(index);
         self.display.clear_live_liquify();
         self.worker.select_source(self.editor.source);
         self.presented = None;
         self.strip.reveal = true;
+        if let Some(path) = proxy_path {
+            if let Some(thumb) = self.strip.cached_thumbnail_texture(&path) {
+                self.editor.canvas.seed_proxy_texture(thumb);
+            }
+            self.worker.request_fast_preview(self.editor.source, path);
+        }
         if photo.is_none() {
             self.strip.selected.clear();
             self.workspace.presets = None;

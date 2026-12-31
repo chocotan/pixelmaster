@@ -112,7 +112,7 @@ impl Drop for ThumbSlotGuard {
 
 fn acquire_thumb_slot() -> ThumbSlotGuard {
     use std::sync::{Condvar, Mutex, OnceLock};
-    const MAX_CONCURRENT_THUMBS: usize = 2;
+    const MAX_CONCURRENT_THUMBS: usize = 4;
     static GATE: OnceLock<ThumbGate> = OnceLock::new();
     let gate = GATE.get_or_init(|| ThumbGate {
         active: Mutex::new(0),

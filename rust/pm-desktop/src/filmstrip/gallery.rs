@@ -306,17 +306,25 @@ impl Filmstrip {
         p: Palette,
         doc: &Document,
     ) -> Option<Action> {
-        let filter_widths: [f32; 5] = if is_en() {
-            [30., 46., 38., 64., 48.]
+        let filter_widths: [f32; 8] = if is_en() {
+            [30., 46., 38., 38., 46., 38., 64., 48.]
         } else {
-            [38., 49., 38., 38., 38.]
+            [38., 49., 38., 38., 48., 38., 38., 38.]
         };
-        let filters_w: f32 = 27. + filter_widths.iter().sum::<f32>() + 4. * 5.;
+        let filters_w: f32 = 27. + filter_widths.iter().sum::<f32>() + 4. * 8.;
         let sort_w = if is_en() { 114. } else { 109. };
+        let multi_photo = doc.project.photos.len() > 1;
+        let auto_w = if multi_photo {
+            if is_en() { 88. } else { 78. }
+        } else {
+            0.
+        };
+        let auto_gap = if multi_photo { 8. } else { 0. };
         let cull_w = if is_en() { 84. } else { 92. };
         let folder_w = if is_en() { 116. } else { 106. };
         let files_w = if is_en() { 114. } else { 96. };
-        let total_w = filters_w + 8. + sort_w + 8. + cull_w + 8. + folder_w + 8. + files_w;
+        let total_w =
+            filters_w + 8. + sort_w + auto_gap + auto_w + 8. + cull_w + 8. + folder_w + 8. + files_w;
         let row = at(
             header,
             (header.width() - total_w).max(0.),
@@ -383,7 +391,46 @@ impl Filmstrip {
             self.reveal = true;
         }
 
-        let cull_x = sort_x + sort_w + 8.;
+        let mut next_x = sort_x + sort_w + 8.;
+        if multi_photo {
+            let auto_rect = at(row, next_x, 0., auto_w, 32.);
+            let resp = target(ui, auto_rect, tr("自动推进"), true).on_hover_text(tr(
+                "评星 (1-5) 或标旗 (P/X/U) 后自动跳转到下一张照片",
+            ));
+            ui.painter().rect(
+                auto_rect,
+                6,
+                if self.auto_advance {
+                    p.selected
+                } else if resp.hovered() {
+                    p.hover
+                } else {
+                    p.panel
+                },
+                (
+                    1.,
+                    if self.auto_advance {
+                        p.selected_border
+                    } else {
+                        p.line_subtle
+                    },
+                ),
+                StrokeKind::Inside,
+            );
+            ui.painter().text(
+                auto_rect.center(),
+                Align2::CENTER_CENTER,
+                tr("自动下张"),
+                FontId::proportional(12.5),
+                if self.auto_advance { p.accent } else { p.secondary },
+            );
+            if resp.clicked() {
+                self.auto_advance = !self.auto_advance;
+            }
+            next_x += auto_w + 8.;
+        }
+
+        let cull_x = next_x;
         let cull_rect = at(row, cull_x, 0., cull_w, 32.);
         let cull_running = self.culling.is_running();
         let cull_look = if cull_running || self.culling.has_results() {

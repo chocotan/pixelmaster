@@ -549,7 +549,7 @@ fn recoverable_cache_failures_are_misses_but_typed_cancellation_always_propagate
     let mut session = Session::new(crate::SdkConfig { backend: crate::Backend::Cpu, ..Default::default() }).unwrap();
     let params = AdjustParams::default();
     let strengths = [0.0; COUNT];
-    let ctx = PersistentStageCtx { params: &params, strengths: &strengths, canvas: (1, 1), full: (1, 1), view: View::Preview, interactive: false, any_features: false, dir: None };
+    let ctx = PersistentStageCtx { params: &params, strengths: &strengths, canvas: (1, 1), full: (1, 1), view: View::Preview, interactive: false, caller_interactive: false, any_features: false, dir: None };
     let _lease = session.cancel.enter(None).unwrap();
     session.cancel.cancel();
     session.cancel.reset();
@@ -795,6 +795,7 @@ fn settled_feature_deltas_hit_across_separate_sessions_without_loading_models() 
             full: (w, h),
             view: View::Preview,
             interactive: false,
+            caller_interactive: false,
             any_features: true,
             dir: Some(&models_dir),
         };
@@ -826,6 +827,7 @@ fn settled_feature_deltas_hit_across_separate_sessions_without_loading_models() 
         full: (w, h),
         view: View::Preview,
         interactive: false,
+        caller_interactive: false,
         any_features: true,
         dir: Some(&models_dir),
     };

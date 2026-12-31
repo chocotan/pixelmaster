@@ -22,6 +22,11 @@ use super::{
 const FILM_CAT_ID: &str = "pm-film-sim-category";
 const FILM_STATUS_ID: &str = "pm-film-sim-status";
 const CM_STATUS_ID: &str = "pm-color-match-status";
+const FILM_IMPORT_RX: &str = "pm-film-import-rx";
+const FILM_EXPORT_RX: &str = "pm-film-export-rx";
+const CM_PICK_RX: &str = "pm-cm-pick-rx";
+
+type SyncRx<T> = std::sync::Arc<std::sync::Mutex<std::sync::mpsc::Receiver<T>>>;
 
 const CATEGORIES: &[(&str, &str)] = &[
     ("all", "全部"),
@@ -308,6 +313,62 @@ pub(super) fn simulation(ui: &mut Ui, photo: &mut PhotoEntry) -> bool {
     );
     let status_id = Id::new(FILM_STATUS_ID);
 
+    if let Some(rx_arc) = ui.ctx().data(|d| d.get_temp::<SyncRx<Result<(String, String), String>>>(Id::new(FILM_IMPORT_RX))) {
+        let mut done = false;
+        if let Ok(rx) = rx_arc.lock() {
+            match rx.try_recv() {
+                Ok(Ok((path_str, _))) => {
+                    let _ = photo.set_global_lut_path(Some(&path_str));
+                    photo.params.global_lut_id = CUSTOM_GLOBAL_LUT_ID as f32;
+                    if photo.params.global_lut_strength <= 0.0 {
+                        photo.params.global_lut_strength = 100.0;
+                    }
+                    changed = true;
+                    ui.ctx().data_mut(|d| d.remove::<(bool, String)>(status_id));
+                    done = true;
+                }
+                Ok(Err(err)) => {
+                    if !err.is_empty() {
+                        ui.ctx().data_mut(|d| d.insert_temp(status_id, (true, err)));
+                    }
+                    done = true;
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {
+                    ui.ctx().request_repaint_after(std::time::Duration::from_millis(40));
+                }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => done = true,
+            }
+        }
+        if done {
+            ui.ctx().data_mut(|d| d.remove::<SyncRx<Result<(String, String), String>>>(Id::new(FILM_IMPORT_RX)));
+        }
+    }
+
+    if let Some(rx_arc) = ui.ctx().data(|d| d.get_temp::<SyncRx<Result<(), String>>>(Id::new(FILM_EXPORT_RX))) {
+        let mut done = false;
+        if let Ok(rx) = rx_arc.lock() {
+            match rx.try_recv() {
+                Ok(Ok(())) => {
+                    ui.ctx().data_mut(|d| d.insert_temp(status_id, (false, tr("已导出 .cube LUT").to_owned())));
+                    done = true;
+                }
+                Ok(Err(err)) => {
+                    if !err.is_empty() {
+                        ui.ctx().data_mut(|d| d.insert_temp(status_id, (true, err)));
+                    }
+                    done = true;
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {
+                    ui.ctx().request_repaint_after(std::time::Duration::from_millis(40));
+                }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => done = true,
+            }
+        }
+        if done {
+            ui.ctx().data_mut(|d| d.remove::<SyncRx<Result<(), String>>>(Id::new(FILM_EXPORT_RX)));
+        }
+    }
+
     if button(
         ui,
         import_rect,
@@ -317,36 +378,40 @@ pub(super) fn simulation(ui: &mut Ui, photo: &mut PhotoEntry) -> bool {
         Look::Box,
     )
     .clicked()
+        && ui.ctx().data(|d| d.get_temp::<SyncRx<Result<(String, String), String>>>(Id::new(FILM_IMPORT_RX))).is_none()
     {
-        if let Some(path) = FileDialog::new()
-            .set_title(tr("导入 3D LUT (.cube / HaldCLUT PNG)"))
-            .add_filter(
-                tr("3D LUT (.cube / HaldCLUT .png)"),
-                &["cube", "CUBE", "png", "PNG"],
-            )
-            .add_filter("3D LUT (.cube)", &["cube", "CUBE"])
-            .add_filter("HaldCLUT (.png)", &["png", "PNG"])
-            .pick_file()
-        {
-            match CubeLut3D::from_file(&path) {
-                Ok(_) => {
-                    if let Some(path_str) = path.to_str() {
-                        let _ = photo.set_global_lut_path(Some(path_str));
-                        photo.params.global_lut_id = CUSTOM_GLOBAL_LUT_ID as f32;
-                        if photo.params.global_lut_strength <= 0.0 {
-                            photo.params.global_lut_strength = 100.0;
-                        }
-                        changed = true;
-                        ui.ctx()
-                            .data_mut(|d| d.remove::<(bool, String)>(status_id));
+        let (tx, rx) = std::sync::mpsc::channel();
+        let ctx = ui.ctx().clone();
+        ui.ctx().data_mut(|d| {
+            d.insert_temp(Id::new(FILM_IMPORT_RX), std::sync::Arc::new(std::sync::Mutex::new(rx)));
+        });
+        std::thread::Builder::new()
+            .name("pm-lut-import".into())
+            .spawn(move || {
+                let res = if let Some(path) = FileDialog::new()
+                    .set_title(tr("导入 3D LUT (.cube / HaldCLUT PNG)"))
+                    .add_filter(
+                        tr("3D LUT (.cube / HaldCLUT .png)"),
+                        &["cube", "CUBE", "png", "PNG"],
+                    )
+                    .add_filter("3D LUT (.cube)", &["cube", "CUBE"])
+                    .add_filter("HaldCLUT (.png)", &["png", "PNG"])
+                    .pick_file()
+                {
+                    match CubeLut3D::from_file(&path) {
+                        Ok(_) => match path.to_str() {
+                            Some(s) => Ok((s.to_owned(), String::new())),
+                            None => Err(tr("LUT 路径包含无效字符").to_owned()),
+                        },
+                        Err(err) => Err(format!("{err:#}")),
                     }
-                }
-                Err(err) => {
-                    ui.ctx()
-                        .data_mut(|d| d.insert_temp(status_id, (true, format!("{err:#}"))));
-                }
-            }
-        }
+                } else {
+                    Err(String::new())
+                };
+                let _ = tx.send(res);
+                ctx.request_repaint();
+            })
+            .ok();
     }
 
     let has_active_lut = photo.params.global_lut_id > 0.5;
@@ -363,9 +428,12 @@ pub(super) fn simulation(ui: &mut Ui, photo: &mut PhotoEntry) -> bool {
             .clicked()
         })
         .inner;
-    if export_clicked {
+    if export_clicked
+        && ui.ctx().data(|d| d.get_temp::<SyncRx<Result<(), String>>>(Id::new(FILM_EXPORT_RX))).is_none()
+    {
         let lut_id = photo.params.global_lut_id.round().max(0.0) as u32;
         let strength = (photo.params.global_lut_strength / 100.0).clamp(0.0, 1.0);
+        let pct = photo.params.global_lut_strength.round() as u32;
         let space = if lut_id == CUSTOM_GLOBAL_LUT_ID {
             LutInputColorSpace::from_f32(photo.params.global_lut_color_space)
         } else {
@@ -374,46 +442,48 @@ pub(super) fn simulation(ui: &mut Ui, photo: &mut PhotoEntry) -> bool {
         let default_name = catalog
             .as_ref()
             .and_then(|c| c.meta_by_id(lut_id))
-            .map(|m| format!("{}_{}pct.cube", m.slug, photo.params.global_lut_strength.round() as u32))
-            .unwrap_or_else(|| format!("pixelmaster_lut_{}pct.cube", photo.params.global_lut_strength.round() as u32));
-        if let Some(dst) = FileDialog::new()
-            .set_title(tr("导出烘焙 3D LUT (.cube)"))
-            .set_file_name(&default_name)
-            .add_filter("3D LUT (.cube)", &["cube"])
-            .save_file()
-        {
-            let export_res = resolve_global_lut(
-                lut_id,
-                photo.global_lut_path().map(Path::new),
-            )
-            .and_then(|opt| {
-                let lut = opt.ok_or_else(|| anyhow::anyhow!("no active global LUT"))?;
-                let title = format!("{} ({}%)", lut.title, photo.params.global_lut_strength.round() as u32);
-                let out_edge = if space == LutInputColorSpace::Srgb {
-                    lut.size
+            .map(|m| format!("{}_{pct}pct.cube", m.slug))
+            .unwrap_or_else(|| format!("pixelmaster_lut_{pct}pct.cube"));
+        let custom_lut = photo.global_lut_path().map(std::path::PathBuf::from);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let ctx = ui.ctx().clone();
+        ui.ctx().data_mut(|d| {
+            d.insert_temp(Id::new(FILM_EXPORT_RX), std::sync::Arc::new(std::sync::Mutex::new(rx)));
+        });
+        std::thread::Builder::new()
+            .name("pm-lut-export".into())
+            .spawn(move || {
+                let res = if let Some(dst) = FileDialog::new()
+                    .set_title(tr("导出烘焙 3D LUT (.cube)"))
+                    .set_file_name(&default_name)
+                    .add_filter("3D LUT (.cube)", &["cube"])
+                    .save_file()
+                {
+                    resolve_global_lut(lut_id, custom_lut.as_deref())
+                        .and_then(|opt| {
+                            let lut = opt.ok_or_else(|| anyhow::anyhow!("no active global LUT"))?;
+                            let title = format!("{} ({pct}%)", lut.title);
+                            let out_edge = if space == LutInputColorSpace::Srgb {
+                                lut.size
+                            } else {
+                                33
+                            };
+                            let baked = lut.baked_srgb_with_strength(space, strength, out_edge, Some(&title))?;
+                            let content = baked.to_cube_string_with_comments(&[
+                                "Generated by PixelMaster Studio (6-tetrahedra sRGB 3D LUT)",
+                                "Spectral film base: Spectral Film LUT (MIT License)",
+                            ]);
+                            std::fs::write(&dst, content)?;
+                            Ok(())
+                        })
+                        .map_err(|e| format!("{e:#}"))
                 } else {
-                    33
+                    Err(String::new())
                 };
-                let baked = lut.baked_srgb_with_strength(space, strength, out_edge, Some(&title))?;
-                let content = baked.to_cube_string_with_comments(&[
-                    "Generated by PixelMaster Studio (6-tetrahedra sRGB 3D LUT)",
-                    "Spectral film base: Spectral Film LUT (MIT License)",
-                ]);
-                std::fs::write(&dst, content)?;
-                Ok(())
-            });
-            match export_res {
-                Ok(()) => {
-                    ui.ctx().data_mut(|d| {
-                        d.insert_temp(status_id, (false, tr("已导出 .cube LUT").to_owned()))
-                    });
-                }
-                Err(err) => {
-                    ui.ctx()
-                        .data_mut(|d| d.insert_temp(status_id, (true, format!("{err:#}"))));
-                }
-            }
-        }
+                let _ = tx.send(res);
+                ctx.request_repaint();
+            })
+            .ok();
     }
 
     if catalog.is_none() {
@@ -449,6 +519,37 @@ pub(super) fn color_match(ui: &mut Ui, photo: &mut PhotoEntry) -> bool {
         btn_row
     };
 
+    if let Some(rx_arc) = ui.ctx().data(|d| d.get_temp::<SyncRx<Result<(ColorMatchStats, String), String>>>(Id::new(CM_PICK_RX))) {
+        let mut done = false;
+        if let Ok(rx) = rx_arc.lock() {
+            match rx.try_recv() {
+                Ok(Ok((stats, path_str))) => {
+                    photo.params.color_match_stats = stats;
+                    photo.set_color_match_ref_path(Some(&path_str));
+                    if photo.params.color_match_strength <= 1e-3 {
+                        photo.params.color_match_strength = 75.0;
+                    }
+                    changed = true;
+                    ui.ctx().data_mut(|d| d.remove::<(bool, String)>(status_id));
+                    done = true;
+                }
+                Ok(Err(err)) => {
+                    if !err.is_empty() {
+                        ui.ctx().data_mut(|d| d.insert_temp(status_id, (true, err)));
+                    }
+                    done = true;
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {
+                    ui.ctx().request_repaint_after(std::time::Duration::from_millis(40));
+                }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => done = true,
+            }
+        }
+        if done {
+            ui.ctx().data_mut(|d| d.remove::<SyncRx<Result<(ColorMatchStats, String), String>>>(Id::new(CM_PICK_RX)));
+        }
+    }
+
     if button(
         ui,
         pick_rect,
@@ -458,36 +559,38 @@ pub(super) fn color_match(ui: &mut Ui, photo: &mut PhotoEntry) -> bool {
         if active { Look::Active } else { Look::Box },
     )
     .clicked()
+        && ui.ctx().data(|d| d.get_temp::<SyncRx<Result<(ColorMatchStats, String), String>>>(Id::new(CM_PICK_RX))).is_none()
     {
-        if let Some(path) = FileDialog::new()
-            .set_title(tr("选择追色参考图"))
-            .add_filter(
-                tr("照片和 RAW 文件"),
-                &[
-                    "jpg", "jpeg", "png", "tif", "tiff", "webp", "arw", "cr2", "cr3", "nef", "dng",
-                    "raf", "orf", "rw2",
-                ],
-            )
-            .pick_file()
-        {
-            match ColorMatchStats::from_image_file(&path) {
-                Ok(stats) => {
-                    photo.params.color_match_stats = stats;
-                    let path_str = path.to_string_lossy().into_owned();
-                    photo.set_color_match_ref_path(Some(&path_str));
-                    if photo.params.color_match_strength <= 1e-3 {
-                        photo.params.color_match_strength = 75.0;
+        let (tx, rx) = std::sync::mpsc::channel();
+        let ctx = ui.ctx().clone();
+        ui.ctx().data_mut(|d| {
+            d.insert_temp(Id::new(CM_PICK_RX), std::sync::Arc::new(std::sync::Mutex::new(rx)));
+        });
+        std::thread::Builder::new()
+            .name("pm-color-match-pick".into())
+            .spawn(move || {
+                let res = if let Some(path) = FileDialog::new()
+                    .set_title(tr("选择追色参考图"))
+                    .add_filter(
+                        tr("照片和 RAW 文件"),
+                        &[
+                            "jpg", "jpeg", "png", "tif", "tiff", "webp", "arw", "cr2", "cr3", "nef", "dng",
+                            "raf", "orf", "rw2",
+                        ],
+                    )
+                    .pick_file()
+                {
+                    match ColorMatchStats::from_image_file(&path) {
+                        Ok(stats) => Ok((stats, path.to_string_lossy().into_owned())),
+                        Err(err) => Err(format!("{err:#}")),
                     }
-                    changed = true;
-                    ui.ctx()
-                        .data_mut(|d| d.remove::<(bool, String)>(status_id));
-                }
-                Err(err) => {
-                    ui.ctx()
-                        .data_mut(|d| d.insert_temp(status_id, (true, format!("{err:#}"))));
-                }
-            }
-        }
+                } else {
+                    Err(String::new())
+                };
+                let _ = tx.send(res);
+                ctx.request_repaint();
+            })
+            .ok();
     }
 
     if active {

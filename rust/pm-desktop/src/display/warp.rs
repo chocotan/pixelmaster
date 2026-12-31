@@ -94,9 +94,11 @@ impl Warp {
                 for v in region_uv {
                     self.staging.extend_from_slice(&v.to_le_bytes());
                 }
-                for (x, y) in dx.iter().zip(dy) {
-                    self.staging.extend_from_slice(&x.to_le_bytes());
-                    self.staging.extend_from_slice(&y.to_le_bytes());
+                let start = self.staging.len();
+                self.staging.resize(start + dx.len() * 8, 0);
+                for (dst, (&x, &y)) in self.staging[start..].chunks_exact_mut(8).zip(dx.iter().zip(dy)) {
+                    dst[..4].copy_from_slice(&x.to_le_bytes());
+                    dst[4..].copy_from_slice(&y.to_le_bytes());
                 }
             } else {
                 self.staging.extend_from_slice(&1u32.to_le_bytes());

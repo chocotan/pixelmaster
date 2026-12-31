@@ -110,6 +110,17 @@ fn read_document(
     Ok(doc)
 }
 
+#[derive(Clone, Debug, Default, Deserialize, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct SmartObjectPromptMeta {
+    #[serde(default)]
+    pub pos_points: Vec<[f32; 2]>,
+    #[serde(default)]
+    pub neg_points: Vec<[f32; 2]>,
+    #[serde(default)]
+    pub box_norm: Option<[f32; 4]>,
+}
+
 pub fn apply(
     session: &mut Session,
     photo: &PhotoEntry,
@@ -117,6 +128,31 @@ pub fn apply(
 ) -> Result<CustomMaskDocument> {
     // Submitting the empty document also clears the previous bank after delete or undo.
     let mut resolved = doc.clone();
+    for (slot_idx, slot) in resolved.slots.iter().enumerate() {
+        for comp in &slot.components {
+            if let Geometry::Raster {
+                plane_id,
+                semantic_origin: Some(RasterMaskOrigin::SmartObject),
+                ..
+            } = comp.geometry
+            {
+                if !session.has_custom_raster_plane(plane_id) {
+                    if let Ok(prompt) = serde_json::from_value::<SmartObjectPromptMeta>(
+                        photo.local_masks[key(slot_idx)]["smartPrompt"].clone(),
+                    ) {
+                        session
+                            .restore_smart_object_plane(
+                                plane_id,
+                                &prompt.pos_points,
+                                &prompt.neg_points,
+                                prompt.box_norm,
+                            )
+                            .with_context(|| tr("恢复 SAM 2 智能选区失败"))?;
+                    }
+                }
+            }
+        }
+    }
     if resolved.requires_raster_planes() {
         let _ = session
             .recompute_synced_custom_masks(&mut resolved)
@@ -527,6 +563,26 @@ impl Masks {
                     doc.validate()?;
                     edit::save(photo, dst, &doc.slots[dst])?;
                 }
+                let prompt_meta = SmartObjectPromptMeta {
+                    pos_points: self
+                        .smart_select
+                        .points
+                        .iter()
+                        .filter(|p| p.positive)
+                        .map(|p| [p.x, p.y])
+                        .collect(),
+                    neg_points: self
+                        .smart_select
+                        .points
+                        .iter()
+                        .filter(|p| !p.positive)
+                        .map(|p| [p.x, p.y])
+                        .collect(),
+                    box_norm: self.smart_select.box_norm,
+                };
+                if let Some(obj) = photo.local_masks[key(dst)].as_object_mut() {
+                    obj.insert("smartPrompt".into(), serde_json::to_value(&prompt_meta)?);
+                }
                 self.smart_select.slot = Some(dst);
                 self.smart_select.plane_id = Some(res.plane_id);
                 self.smart_select.coverage = res.coverage;
@@ -561,7 +617,7 @@ impl Masks {
                         "新建天空 (AI) 蒙版",
                     ),
                     PendingAiMaskKind::ScenePet(cls) => (
-                        RasterMaskOrigin::SmartObject,
+                        RasterMaskOrigin::SceneClasses(1u16 << (cls.as_usize() as u32)),
                         format!("{} (AI)", targets::scene_class_short_zh(cls)),
                         "新建场景与宠物蒙版",
                     ),

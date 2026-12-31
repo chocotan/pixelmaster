@@ -25,15 +25,14 @@ use std::path::{Path, PathBuf};
 use crate::retouch::Cache;
 #[cfg(feature = "wgpu-backend")]
 use crate::Frame;
-#[cfg(feature = "wgpu-backend")]
-use hd_roi::prepare_hd_rois;
 
 pub(super) use blend_policy::can_use_gpu_composite;
 #[cfg(test)]
 pub(super) use display_residual::{project_display_residual, project_region_residual};
 pub(super) use display_residual::{
-    project_display_residual_with_hd_rois, project_region_residual_with_hd_rois,
+    project_display_residual_with_hd_rois, project_region_residual_with_prepared_hd_rois,
 };
+pub(in crate::retouch) use hd_roi::{prepare_hd_rois, PreparedHdRoi};
 pub(super) use execute::{
     apply_stage_to_cpu_input, execute_gpu_composite, materialize_gpu512_stages,
     prepare_makeup_protect_assets,

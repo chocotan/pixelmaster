@@ -19,6 +19,7 @@ egui-winit = { version = "0.31.1", default-features = false, features = ["access
 pollster = "0.4"
 wgpu = "24"
 image = { version = "0.25", default-features = false, features = ["jpeg"] }
+pm-cache = { path = "../pm-cache" }
 pm-engine = { path = "../engine" }
 pm-gpu-engine = { path = "../pm-gpu-engine" }
 pm-render-contract = { path = "../pm-render-contract" }

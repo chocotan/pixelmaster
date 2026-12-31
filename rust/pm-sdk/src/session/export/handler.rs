@@ -4,6 +4,217 @@ use execution::{command_completed, command_identity, CommandStage, StageState, T
 
 pub(super) struct ExportHandler;
 impl ExportHandler {
+    pub(super) fn handle_with_max_edge(
+        session: &mut Session,
+        recipe: &Recipe,
+        options: ExportOptions,
+        max_long_edge: Option<u32>,
+    ) -> Result<ExportResult> {
+        let Some(target_long) = max_long_edge.filter(|&v| v > 0) else {
+            return Self::handle(session, recipe, options);
+        };
+        let format = options.format.to_ascii_lowercase();
+        if format == "exr" {
+            return Self::handle(session, recipe, options);
+        }
+        if !["jpg", "jpeg", "png", "tiff", "tif"].contains(&format.as_str()) {
+            bail!("unsupported export format: {format}");
+        }
+        if options.path.as_os_str().is_empty() {
+            bail!("export path is empty");
+        }
+        if options.overwrite {
+            if let Some(source) = &session.doc.path {
+                check_export_path(source, &options.path)?;
+            }
+        }
+        recipe.validate()?;
+        let started = Instant::now();
+        let (full_w, full_h) = {
+            let params = session.prepare_materialized_recipe(recipe, false)?;
+            let native = retouch::native_params(&params, session.config.retouch_models_dir.as_deref());
+            let hp = backend_params(
+                session,
+                &masks::strip_halide_vertical_stretch_if_pose(
+                    session.doc.analysis.as_deref(),
+                    &native,
+                ),
+            );
+            session
+                .engine
+                .as_deref()
+                .context("renderer unavailable")?
+                .output_size(&hp)?
+        };
+        if full_w.max(full_h) <= target_long {
+            return Self::handle(session, recipe, options);
+        }
+        let (tw, th) = if full_w >= full_h {
+            let h = ((u64::from(full_h) * u64::from(target_long) + u64::from(full_w) / 2)
+                / u64::from(full_w))
+            .max(1) as u32;
+            (target_long, h)
+        } else {
+            let w = ((u64::from(full_w) * u64::from(target_long) + u64::from(full_h) / 2)
+                / u64::from(full_h))
+            .max(1) as u32;
+            (w, target_long)
+        };
+
+        let mut frame = if pm_render_contract::RenderExtent::preview(tw, th).is_ok() {
+            let rendered = session.render_preview(
+                recipe,
+                PreviewOptions {
+                    max_width: tw,
+                    max_height: th,
+                    neutral_compare: false,
+                },
+            )?;
+            pm_engine::Frame {
+                width: rendered.width,
+                height: rendered.height,
+                rgba: rendered.rgba,
+                gpu_ms: rendered.gpu_ms,
+                mip: 0,
+            }
+        } else {
+            let parent = options
+                .path
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .unwrap_or_else(|| Path::new("."));
+            fs::create_dir_all(parent)?;
+            let tmp_png = tempfile::Builder::new()
+                .prefix(".pm-export-resize-")
+                .suffix(".png")
+                .tempfile_in(parent)?;
+            let tmp_path = tmp_png.path().to_path_buf();
+            drop(tmp_png);
+            struct RemoveOnDrop(PathBuf);
+            impl Drop for RemoveOnDrop {
+                fn drop(&mut self) {
+                    let _ = fs::remove_file(&self.0);
+                }
+            }
+            let _cleanup = RemoveOnDrop(tmp_path.clone());
+            Self::handle(
+                session,
+                recipe,
+                ExportOptions {
+                    path: tmp_path.clone(),
+                    format: "png".into(),
+                    quality: 100,
+                    overwrite: true,
+                    include_metadata: false,
+                    strip_gps: true,
+                },
+            )?;
+            let img = image::open(&tmp_path)?.into_rgba8();
+            let resized = image::imageops::resize(
+                &img,
+                tw,
+                th,
+                image::imageops::FilterType::Lanczos3,
+            );
+            pm_engine::Frame {
+                width: resized.width(),
+                height: resized.height(),
+                rgba: resized.into_raw(),
+                gpu_ms: 0.0,
+                mip: 0,
+            }
+        };
+
+        if (frame.width, frame.height) != (tw, th) {
+            let img = image::RgbaImage::from_raw(frame.width, frame.height, frame.rgba)
+                .context("resized export frame extent mismatch")?;
+            let resized = image::imageops::resize(
+                &img,
+                tw,
+                th,
+                image::imageops::FilterType::Lanczos3,
+            );
+            frame.width = resized.width();
+            frame.height = resized.height();
+            frame.rgba = resized.into_raw();
+        }
+
+        let _lease = session.cancel.enter(None)?;
+        session.notify("export", "encode", 0.9);
+        session.cancel.check()?;
+        let source_exif = if options.include_metadata {
+            let exif_opts = pm_engine::ExifExportOptions {
+                strip_gps: options.strip_gps,
+            };
+            session
+                .doc
+                .path
+                .as_deref()
+                .and_then(|p| pm_engine::read_source_exif_tiff_bytes_with_options(p, exif_opts))
+                .or_else(|| {
+                    session
+                        .doc
+                        .decoded
+                        .as_ref()
+                        .and_then(|d| pm_engine::build_exif_tiff_from_info(&d.exif))
+                })
+        } else {
+            None
+        };
+        let mut bytes = if format == "jpg" || format == "jpeg" {
+            encode_jpeg_turbo(&frame, options.quality.clamp(1, 100) as i32)?.0
+        } else {
+            let image = image::RgbaImage::from_raw(frame.width, frame.height, frame.rgba)
+                .context("export frame extent mismatch")?;
+            let mut cursor = std::io::Cursor::new(Vec::new());
+            image.write_to(
+                &mut cursor,
+                if format == "png" {
+                    image::ImageFormat::Png
+                } else {
+                    image::ImageFormat::Tiff
+                },
+            )?;
+            cursor.into_inner()
+        };
+        if (format == "jpg" || format == "jpeg") && bytes.starts_with(&[0xFF, 0xD8]) {
+            if let Some(exif_tiff) = source_exif.as_deref() {
+                if let Some(seg_len) = (exif_tiff.len() + 8).try_into().ok().map(|v: u16| v) {
+                    let mut out = Vec::with_capacity(bytes.len() + exif_tiff.len() + 10);
+                    out.extend_from_slice(&[0xFF, 0xD8, 0xFF, 0xE1]);
+                    out.extend_from_slice(&seg_len.to_be_bytes());
+                    out.extend_from_slice(b"Exif\0\0");
+                    out.extend_from_slice(exif_tiff);
+                    out.extend_from_slice(&bytes[2..]);
+                    bytes = out;
+                }
+            }
+        }
+        session.cancel.check()?;
+        let operation = session.cancel.operation_stamp();
+        let source_path = session.doc.path.clone();
+        let out_path = export_file::write_with_policy(&options.path, &bytes, |temporary| {
+            session.verify_export_inputs(session.export_uses_analysis(recipe))?;
+            session.cancel.with_current_operation_commit(&operation, || {
+                export_file::persist_with_policy(
+                    &options.path,
+                    temporary,
+                    source_path.as_deref(),
+                    options.overwrite,
+                )
+            })
+        })?;
+        session.notify("export", "ready", 1.0);
+        Ok(ExportResult {
+            out_path: out_path.display().to_string(),
+            width: tw,
+            height: th,
+            ms: started.elapsed().as_secs_f64() * 1000.0,
+            bytes_written: bytes.len() as u64,
+            hdr_color_metadata: None,
+        })
+    }
+
     pub(super) fn handle(session: &mut Session, recipe: &Recipe, options: ExportOptions) -> Result<ExportResult> {
         let _foreground = session.warmup.enter();
         let _export_vram = session.enter_export_vram_scope();

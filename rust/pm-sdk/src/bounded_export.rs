@@ -84,11 +84,19 @@ struct Current<'a, 's> {
     operation: OperationStamp,
     files: Vec<FilePin>,
     unlocked: bool,
+    last_checked: std::cell::Cell<Option<Instant>>,
 }
 impl Current<'_, '_> {
     fn inputs(&self, sdk: &Session) -> Result<()> {
+        if self.last_checked.get().is_some_and(|t| t.elapsed() < std::time::Duration::from_millis(200)) {
+            return sdk.sync.raw_owned.check_export_inputs();
+        }
+        self.inputs_unconditional(sdk)
+    }
+    fn inputs_unconditional(&self, sdk: &Session) -> Result<()> {
         for file in &self.files { file.check()?; }
         sdk.sync.raw_owned.check_export_inputs()?;
+        self.last_checked.set(Some(Instant::now()));
         Ok(())
     }
 }
@@ -101,12 +109,13 @@ impl ExportFileGuard for Current<'_, '_> {
         else { sdk.verify_sdk_revision_witness(&self.witness) }
     }
     fn commit(&self, publish: &mut dyn FnMut() -> Result<()>) -> Result<()> {
+        self.inputs_unconditional(&self.session.borrow())?;
         self.check()?;
         let sdk = self.session.borrow();
         sdk.verify_export_inputs(self.witness.export_uses_analysis)?;
         sdk.cancel.with_current_operation_commit(&self.operation, || {
             // Only SDK owners and immutable file stamps here; no cancellation/backend reentry.
-            self.inputs(&sdk)?;
+            self.inputs_unconditional(&sdk)?;
             sdk.verify_sdk_revision_witness(&self.witness)?;
             publish()
         })
@@ -339,7 +348,14 @@ impl Session {
         self.notify("export", "render", 0.3);
         let gpu = self.cache_hub.gpu_coordinator();
         let session = RefCell::new(self);
-        let current = Current { session: &session, witness, operation, files, unlocked: compose };
+        let current = Current {
+            session: &session,
+            witness,
+            operation,
+            files,
+            unlocked: compose,
+            last_checked: std::cell::Cell::new(None),
+        };
         let mut tiles = SdrTiles { current: &current, recipe, private_cache: false };
         let source_exif = if options.include_metadata {
             let exif_opts = pm_engine::ExifExportOptions {

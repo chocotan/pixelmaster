@@ -134,7 +134,7 @@ impl Session {
             .filter(|s| !s.trim().is_empty())
             .map(serde_json::from_str)
             .transpose()?;
-        let needs_analysis = doc.requires_semantics();
+        let needs_analysis = doc.requires_semantics() || doc.requires_recomputable_ai();
         let next_mask_digest = if doc.slots.iter().all(|s| s.components.is_empty() && !s.invert) {
             [0u8; 32]
         } else {

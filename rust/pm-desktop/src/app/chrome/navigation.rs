@@ -59,6 +59,9 @@ impl Desktop {
             } else {
                 format!("项目菜单 · {title}")
             });
+        resp.widget_info(|| {
+            egui::WidgetInfo::labeled(egui::WidgetType::Button, ui.is_enabled(), tr("项目菜单"))
+        });
         if resp.hovered() || resp.has_focus() {
             ui.painter().rect_filled(menu, 6, p.hover);
         }
@@ -132,10 +135,10 @@ impl Desktop {
             self.save(ui.ctx());
         }
         if ui.button(shortcut_label("导入图片…    Ctrl + O")).clicked() {
-            self.open_paths(ui.ctx(), library::pick_files());
+            self.command(ui.ctx(), library::Command::PickFiles);
         }
         if ui.button(tr("导入文件夹…")).clicked() {
-            self.open_paths(ui.ctx(), library::pick_folder());
+            self.command(ui.ctx(), library::Command::PickFolder);
         }
         let has_photo = self.photo().is_some();
         if ui
@@ -211,6 +214,35 @@ impl Desktop {
         {
             self.prepare_project(ui.ctx());
         }
+        let proj_path = self.doc.as_ref().and_then(|d| d.project.path.clone());
+        let missing_info = self.doc.as_ref().map(|d| d.initial_missing.clone());
+        if let Some(path) = proj_path.filter(|_| self.save_op.is_none() && self.file_op.is_none()) {
+            let mut hint_dir = missing_info.and_then(|(n, d)| (n > 0).then_some(d).flatten());
+            if hint_dir.is_none() {
+                hint_dir = path.parent().map(std::path::Path::to_path_buf);
+            }
+            if ui.button(tr("重命名当前项目…")).clicked() {
+                let stem = path
+                    .file_stem()
+                    .unwrap_or_default()
+                    .to_string_lossy()
+                    .into_owned();
+                ui.ctx().data_mut(|d| {
+                    d.insert_temp(
+                        egui::Id::new("pm-editor-rename-project"),
+                        (path.clone(), stem, false),
+                    );
+                });
+                ui.close_menu();
+            }
+            if ui.button(tr("重新链接缺失原图…")).clicked() {
+                if let Ok(meta) = std::fs::symlink_metadata(&path) {
+                    if let Ok(stamp) = library::FileStamp::new(&meta) {
+                        self.command(ui.ctx(), library::Command::Relink(path.clone(), hint_dir, stamp));
+                    }
+                }
+            }
+        }
         ui.separator();
         let lang_label = match i18n::current_lang() {
             Lang::Zh => "语言：中文  →  English",
@@ -244,6 +276,57 @@ impl Desktop {
         }
         if ui.button(tr("项目库…")).clicked() {
             self.request_leave(ui.ctx(), Leave::Library);
+        }
+    }
+
+    pub(in crate::app) fn rename_project_modal(&mut self, ctx: &egui::Context) {
+        let id = egui::Id::new("pm-editor-rename-project");
+        let Some((path, mut next_name, mut focused)) =
+            ctx.data_mut(|d| d.get_temp::<(std::path::PathBuf, String, bool)>(id))
+        else {
+            return;
+        };
+        let p = Palette::get(ctx);
+        let mut close = false;
+        let mut submit = false;
+        let modal = p.dialog(egui::Id::new("editor-rename-project-dlg")).show(ctx, |ui| {
+            ui.set_width(340.);
+            ui.spacing_mut().item_spacing = vec2(8., 8.);
+            ui.heading(tr("重命名项目"));
+            let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 32.), egui::Sense::hover());
+            let resp = p.input(ui, rect, egui::Id::new("editor-rename-input"), &mut next_name, "新项目名称", false);
+            if !focused {
+                resp.request_focus();
+                focused = true;
+            }
+            let valid = !next_name.trim().is_empty();
+            if resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) && valid {
+                submit = true;
+            }
+            let (bar, _) = ui.allocate_exact_size(vec2(ui.available_width(), 32.), egui::Sense::hover());
+            let ok_r = bar.with_min_x(bar.right() - 88.);
+            let cancel_r = bar.with_min_x(ok_r.left() - 80.).with_max_x(ok_r.left() - 8.);
+            if p.button(ui, cancel_r, "取消", false, 6, true).clicked() {
+                close = true;
+            }
+            if p.button(ui, ok_r, "确认", true, 6, valid).clicked() && valid {
+                submit = true;
+            }
+        });
+        if submit {
+            let trimmed = next_name.trim().to_owned();
+            if self.dirty() {
+                self.notify(tr("请先按 Ctrl+S 保存当前更改后再重命名项目"));
+            } else if let Ok(meta) = std::fs::symlink_metadata(&path) {
+                if let Ok(stamp) = library::FileStamp::new(&meta) {
+                    self.command(ctx, library::Command::Rename(path, trimmed, stamp));
+                }
+            }
+            ctx.data_mut(|d| d.remove::<(std::path::PathBuf, String, bool)>(id));
+        } else if close || modal.should_close() {
+            ctx.data_mut(|d| d.remove::<(std::path::PathBuf, String, bool)>(id));
+        } else {
+            ctx.data_mut(|d| d.insert_temp(id, (path, next_name, focused)));
         }
     }
 

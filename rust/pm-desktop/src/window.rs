@@ -180,7 +180,7 @@ async fn configure_adapter(
         .get_default_config(adapter, size.width.max(1), size.height.max(1))
         .context(crate::i18n::tr("窗口不支持当前 GPU"))?;
     let modes = surface.get_capabilities(adapter).present_modes;
-    let present_mode = if std::env::var("PM_DESKTOP_VSYNC").as_deref() != Ok("1")
+    let present_mode = if std::env::var("PM_DESKTOP_IMMEDIATE").as_deref() == Ok("1")
         && modes.contains(&wgpu::PresentMode::Immediate)
     {
         wgpu::PresentMode::Immediate

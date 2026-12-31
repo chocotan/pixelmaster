@@ -60,6 +60,7 @@ fn hand_veins_and_downstream_proven_noop_move_into_viewport_never_crash_strict_u
         mask_key: "m0".into(),
         non_face_l1_key: "nf0".into(),
         origin: [0, 0],
+        base_id: next_retouch_buffer_id(),
         base: Frame {
             width: w,
             height: h,
@@ -70,7 +71,9 @@ fn hand_veins_and_downstream_proven_noop_move_into_viewport_never_crash_strict_u
         stages,
         features: None,
         skin_masks: [None, None],
+        composed_l2_id: 0,
         composed_l2: None,
+        composed_l2_prefix: None,
         base_rgb_f32: None,
         roi_inputs: HashMap::new(),
         native_hd_roi_inputs: HashMap::new(),

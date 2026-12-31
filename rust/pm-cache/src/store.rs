@@ -63,8 +63,9 @@ pub struct PartitionStats {
 
 pub struct CacheStore {
     root: PathBuf,
+    #[allow(dead_code)]
     db_path: PathBuf,
-    db_lock: Arc<Mutex<()>>,
+    conn: Arc<Mutex<Connection>>,
     space_probe: Arc<dyn VolumeSpaceProbe>,
     partition_caps_override: Mutex<std::collections::HashMap<CachePartition, u64>>,
     now_ns_override: Mutex<Option<i64>>,
@@ -81,10 +82,11 @@ impl CacheStore {
             fs::create_dir_all(root.join(partition.subdir()))?;
         }
         let db_path = root.join(CachePartition::IndexAndControl.subdir()).join("index.sqlite3");
+        let conn = Self::open_conn_at(&db_path)?;
         let store = Self {
             root: root.to_path_buf(),
             db_path,
-            db_lock: Arc::new(Mutex::new(())),
+            conn: Arc::new(Mutex::new(conn)),
             space_probe,
             partition_caps_override: Mutex::new(std::collections::HashMap::new()),
             now_ns_override: Mutex::new(None),
@@ -147,23 +149,28 @@ impl CacheStore {
             .unwrap_or(0)
     }
 
-    fn open_conn(&self) -> Result<Connection> {
-        let conn = Connection::open(&self.db_path)
-            .with_context(|| format!("open SQLite WAL index {}", self.db_path.display()))?;
+    fn open_conn_at(db_path: &Path) -> Result<Connection> {
+        let conn = Connection::open(db_path)
+            .with_context(|| format!("open SQLite WAL index {}", db_path.display()))?;
         conn.execute_batch(
             "
             PRAGMA journal_mode = WAL;
-            PRAGMA synchronous = FULL;
+            PRAGMA synchronous = NORMAL;
             PRAGMA busy_timeout = 5000;
             PRAGMA foreign_keys = ON;
+            PRAGMA cache_size = -16384;
             ",
         )?;
         Ok(conn)
     }
 
+    #[cfg(test)]
+    fn open_conn(&self) -> Result<Connection> {
+        Self::open_conn_at(&self.db_path)
+    }
+
     fn init_schema(&self) -> Result<()> {
-        let _guard = self.db_lock.lock().unwrap_or_else(|p| p.into_inner());
-        let conn = self.open_conn()?;
+        let conn = self.conn.lock().unwrap_or_else(|p| p.into_inner());
         conn.execute_batch(
             "
             CREATE TABLE IF NOT EXISTS entries (
@@ -225,7 +232,7 @@ impl CacheStore {
 
     /// Reserve a new identity without invalidating the last successful analysis.
     pub fn analysis_revision(&self, source: &[u8; 32], force: bool) -> Result<(u64, u64)> {
-        let conn = self.open_conn()?;
+        let conn = self.conn.lock().unwrap_or_else(|p| p.into_inner());
         let query = if force {
             "INSERT INTO analysis_revisions(source,issued) VALUES(?1,1)
              ON CONFLICT(source) DO UPDATE SET issued=issued+1 RETURNING active,issued"
@@ -233,7 +240,8 @@ impl CacheStore {
             "SELECT active,issued FROM analysis_revisions WHERE source=?1"
         };
         let (active, issued): (i64, i64) = conn
-            .query_row(query, [source], |row| Ok((row.get(0)?, row.get(1)?)))
+            .prepare_cached(query)?
+            .query_row([source], |row| Ok((row.get(0)?, row.get(1)?)))
             .optional()?
             .unwrap_or_default();
         ensure!(active <= issued, "invalid analysis revision");
@@ -242,18 +250,18 @@ impl CacheStore {
 
     pub fn publish_analysis_revision(&self, source: &[u8; 32], revision: u64) -> Result<()> {
         let _publication = self.publication_lock(true)?;
-        let changed = self.open_conn()?.execute(
+        let conn = self.conn.lock().unwrap_or_else(|p| p.into_inner());
+        let changed = conn.prepare_cached(
             "UPDATE analysis_revisions SET active=?2 WHERE source=?1 AND issued=?2 AND active<?2",
-            params![source, i64::try_from(revision)?],
-        )?;
+        )?.execute(params![source, i64::try_from(revision)?])?;
         ensure!(changed == 1, "analysis superseded by re-identification");
         Ok(())
     }
 
     /// A queue submission needs only refreshed photos, not a hash pass over the originals.
     pub fn active_analysis_revisions(&self) -> Result<std::collections::HashMap<[u8; 32], u64>> {
-        let conn = self.open_conn()?;
-        let mut stmt = conn.prepare("SELECT source,active FROM analysis_revisions WHERE active>0")?;
+        let conn = self.conn.lock().unwrap_or_else(|p| p.into_inner());
+        let mut stmt = conn.prepare_cached("SELECT source,active FROM analysis_revisions WHERE active>0")?;
         let rows = stmt.query_map([], |row| Ok((row.get(0)?, row.get::<_, i64>(1)?)))?;
         rows.map(|entry| {
             let (source, generation) = entry?;
@@ -267,8 +275,7 @@ impl CacheStore {
         let _publication = self.publication_lock(true)?;
         let _ = sweep_orphan_temps(&self.root, false)?;
         let now = self.now_ns();
-        let _guard = self.db_lock.lock().unwrap_or_else(|p| p.into_inner());
-        let mut conn = self.open_conn()?;
+        let mut conn = self.conn.lock().unwrap_or_else(|p| p.into_inner());
 
         // Clean expired lease rows only for non-active files; live readers still hold OS flock!
         conn.execute(
@@ -454,10 +461,9 @@ impl CacheStore {
             PinLevel::HardPinned => (0i64, 0i64, 1i64),
         };
 
-        let _guard = self.db_lock.lock().unwrap_or_else(|p| p.into_inner());
-        let mut conn = self.open_conn()?;
+        let mut conn = self.conn.lock().unwrap_or_else(|p| p.into_inner());
         let tx = conn.transaction()?;
-        tx.execute(
+        tx.prepare_cached(
             "
             INSERT INTO entries (
                 blob_key, partition, rel_path, blob_bytes, content_sha256,
@@ -476,6 +482,7 @@ impl CacheStore {
                 state = 'active',
                 epoch = excluded.epoch
             ",
+        )?.execute(
             params![
                 req.blob_key,
                 req.partition.as_str(),
@@ -507,36 +514,42 @@ impl CacheStore {
             std::process::id(),
             LEASE_SEQ.fetch_add(1, Ordering::Relaxed)
         );
-        let (rel_path, content_sha256, epoch): (String, Vec<u8>, i64) = {
-            let _guard = self.db_lock.lock().unwrap_or_else(|p| p.into_inner());
-            let mut conn = self.open_conn()?;
+        let (rel_path, content_sha256, epoch, needs_access_touch): (String, Vec<u8>, i64, bool) = {
+            let mut conn = self.conn.lock().unwrap_or_else(|p| p.into_inner());
             let tx = conn.transaction()?;
-            let row: Option<(String, String, Vec<u8>, i64)> = tx
+            let row: Option<(String, String, Vec<u8>, i64, i64)> = tx
+                .prepare_cached(
+                    "SELECT rel_path, state, content_sha256, epoch, last_access_ns FROM entries WHERE blob_key = ?1",
+                )?
                 .query_row(
-                    "SELECT rel_path, state, content_sha256, epoch FROM entries WHERE blob_key = ?1",
                     params![blob_key],
-                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
                 )
                 .optional()?;
-            let Some((rel, state, content_sha256, epoch)) = row else {
+            let Some((rel, state, content_sha256, epoch, last_access_ns)) = row else {
                 return Ok(None);
             };
             if state != "active" {
                 return Ok(None);
             }
-            tx.execute(
+            tx.prepare_cached(
                 "INSERT INTO leases (lease_id, blob_key, owner_pid, acquired_ns, expires_ns)
                  VALUES (?1, ?2, ?3, ?4, ?5)",
-                params![
-                    lease_id,
-                    blob_key,
-                    std::process::id() as i64,
-                    now,
-                    now.saturating_add(LEASE_TTL_NS)
-                ],
-            )?;
+            )?
+            .execute(params![
+                lease_id,
+                blob_key,
+                std::process::id() as i64,
+                now,
+                now.saturating_add(LEASE_TTL_NS)
+            ])?;
             tx.commit()?;
-            (rel, content_sha256, epoch)
+            (
+                rel,
+                content_sha256,
+                epoch,
+                now.saturating_sub(last_access_ns) >= ACCESS_DEBOUNCE_NS,
+            )
         };
 
         let abs_path = self.root.join(&rel_path);
@@ -557,15 +570,13 @@ impl CacheStore {
 
         // Re-check row still active after acquiring shared flock to eliminate open/GC race.
         let still_active = {
-            let _guard = self.db_lock.lock().unwrap_or_else(|p| p.into_inner());
-            let conn = self.open_conn()?;
-            conn.query_row(
-                "SELECT state FROM entries WHERE blob_key = ?1",
-                params![blob_key],
-                |r| r.get::<_, String>(0),
-            )
-            .optional()?
-            .is_some_and(|st| st == "active")
+            let conn = self.conn.lock().unwrap_or_else(|p| p.into_inner());
+            let active = conn
+                .prepare_cached("SELECT state FROM entries WHERE blob_key = ?1")?
+                .query_row(params![blob_key], |r| r.get::<_, String>(0))
+                .optional()?
+                .is_some_and(|st| st == "active");
+            active
         };
         if !still_active {
             let _ = FileExt::unlock(&file);
@@ -574,12 +585,12 @@ impl CacheStore {
         }
 
         Ok(Some(LeaseGuard {
-            store_db_path: self.db_path.clone(),
-            db_lock: Arc::clone(&self.db_lock),
+            conn: Arc::clone(&self.conn),
             lease_id,
             blob_key: blob_key.to_string(),
             content_sha256,
             epoch,
+            needs_access_touch,
             file: Some(file),
         }))
     }
@@ -612,20 +623,22 @@ impl CacheStore {
         let decoded = read_blob_from_locked_file_with_check(lease.file_mut(), max_logical_bytes, check)?;
         ensure!(decoded.logical_sha256.as_slice() == lease.content_sha256, "cache blob/index content digest mismatch");
         check()?;
-        self.touch_access_debounced(blob_key)?;
-        check()?;
+        if lease.needs_access_touch {
+            self.touch_access_debounced(blob_key)?;
+            check()?;
+        }
         Ok(Some(LeasedBlob { decoded, lease }))
     }
 
     pub fn touch_access_debounced(&self, blob_key: &str) -> Result<bool> {
         let now = self.now_ns();
-        let _guard = self.db_lock.lock().unwrap_or_else(|p| p.into_inner());
-        let conn = self.open_conn()?;
-        let changed = conn.execute(
-            "UPDATE entries SET last_access_ns = ?1
-             WHERE blob_key = ?2 AND (?1 - last_access_ns) >= ?3",
-            params![now, blob_key, ACCESS_DEBOUNCE_NS],
-        )?;
+        let conn = self.conn.lock().unwrap_or_else(|p| p.into_inner());
+        let changed = conn
+            .prepare_cached(
+                "UPDATE entries SET last_access_ns = ?1
+                 WHERE blob_key = ?2 AND (?1 - last_access_ns) >= ?3",
+            )?
+            .execute(params![now, blob_key, ACCESS_DEBOUNCE_NS])?;
         Ok(changed > 0)
     }
 
@@ -636,24 +649,22 @@ impl CacheStore {
             PinLevel::SoftBatch => (0i64, 1i64, 0i64),
             PinLevel::HardPinned => (0i64, 0i64, 1i64),
         };
-        let _guard = self.db_lock.lock().unwrap_or_else(|p| p.into_inner());
-        let conn = self.open_conn()?;
-        conn.execute(
+        let conn = self.conn.lock().unwrap_or_else(|p| p.into_inner());
+        conn.prepare_cached(
             "UPDATE entries SET soft_pin_project = ?1, soft_pin_batch = ?2, hard_pin_count = ?3
              WHERE blob_key = ?4",
-            params![soft_proj, soft_batch, hard_cnt, blob_key],
-        )?;
+        )?
+        .execute(params![soft_proj, soft_batch, hard_cnt, blob_key])?;
         Ok(())
     }
 
     pub fn partition_stats(&self, partition: CachePartition) -> Result<PartitionStats> {
-        let _guard = self.db_lock.lock().unwrap_or_else(|p| p.into_inner());
-        let conn = self.open_conn()?;
-        let (bytes, count): (i64, i64) = conn.query_row(
-            "SELECT COALESCE(SUM(blob_bytes), 0), COUNT(*) FROM entries WHERE partition = ?1 AND state = 'active'",
-            params![partition.as_str()],
-            |r| Ok((r.get(0)?, r.get(1)?)),
-        )?;
+        let conn = self.conn.lock().unwrap_or_else(|p| p.into_inner());
+        let (bytes, count): (i64, i64) = conn
+            .prepare_cached(
+                "SELECT COALESCE(SUM(blob_bytes), 0), COUNT(*) FROM entries WHERE partition = ?1 AND state = 'active'",
+            )?
+            .query_row(params![partition.as_str()], |r| Ok((r.get(0)?, r.get(1)?)))?;
         Ok(PartitionStats {
             active_bytes: bytes.max(0) as u64,
             active_count: count.max(0) as u64,
@@ -692,19 +703,18 @@ impl CacheStore {
 
         loop {
             let candidate: Option<(String, String, u64)> = {
-                let _guard = self.db_lock.lock().unwrap_or_else(|p| p.into_inner());
-                let conn = self.open_conn()?;
-                let active_sum: i64 = conn.query_row(
-                    "SELECT COALESCE(SUM(blob_bytes), 0) FROM entries WHERE partition = ?1 AND state = 'active' AND (?2 IS NULL OR blob_key != ?2)",
-                    params![partition.as_str(), exclude_key],
-                    |r| r.get(0),
-                )?;
+                let conn = self.conn.lock().unwrap_or_else(|p| p.into_inner());
+                let active_sum: i64 = conn
+                    .prepare_cached(
+                        "SELECT COALESCE(SUM(blob_bytes), 0) FROM entries WHERE partition = ?1 AND state = 'active' AND (?2 IS NULL OR blob_key != ?2)",
+                    )?
+                    .query_row(params![partition.as_str(), exclude_key], |r| r.get(0))?;
                 if (active_sum.max(0) as u64) <= target_limit {
                     return Ok(());
                 }
 
                 // Candidate selection: skip hard pins, skip entries with non-expired DB leases.
-                let mut stmt = conn.prepare(
+                let mut stmt = conn.prepare_cached(
                     "
                     SELECT e.blob_key, e.rel_path, e.blob_bytes
                     FROM entries e
@@ -737,12 +747,11 @@ impl CacheStore {
 
             // Mark `deleting` in DB first so new readers stop opening it.
             {
-                let _guard = self.db_lock.lock().unwrap_or_else(|p| p.into_inner());
-                let conn = self.open_conn()?;
-                conn.execute(
+                let conn = self.conn.lock().unwrap_or_else(|p| p.into_inner());
+                conn.prepare_cached(
                     "UPDATE entries SET state = 'deleting' WHERE blob_key = ?1 AND state = 'active'",
-                    params![victim_key],
-                )?;
+                )?
+                .execute(params![victim_key])?;
             }
 
             let abs = self.root.join(&rel_path);
@@ -752,16 +761,14 @@ impl CacheStore {
                 true
             };
 
-            let _guard = self.db_lock.lock().unwrap_or_else(|p| p.into_inner());
-            let conn = self.open_conn()?;
+            let conn = self.conn.lock().unwrap_or_else(|p| p.into_inner());
             if unlinked {
-                conn.execute("DELETE FROM entries WHERE blob_key = ?1", params![victim_key])?;
+                conn.prepare_cached("DELETE FROM entries WHERE blob_key = ?1")?
+                    .execute(params![victim_key])?;
             } else {
                 // Live reader holds OS shared flock even if TTL expired -> restore active and block GC!
-                conn.execute(
-                    "UPDATE entries SET state = 'active' WHERE blob_key = ?1",
-                    params![victim_key],
-                )?;
+                conn.prepare_cached("UPDATE entries SET state = 'active' WHERE blob_key = ?1")?
+                    .execute(params![victim_key])?;
                 bail!(CacheQuotaBlocked {
                     reason: format!(
                         "eviction blocked by active OS file lock on {victim_key} despite lease TTL",
@@ -773,9 +780,8 @@ impl CacheStore {
 
     pub fn upsert_candidate_file(&self, rec: &CandidateRecord) -> Result<()> {
         let now = self.now_ns();
-        let _guard = self.db_lock.lock().unwrap_or_else(|p| p.into_inner());
-        let conn = self.open_conn()?;
-        conn.execute(
+        let conn = self.conn.lock().unwrap_or_else(|p| p.into_inner());
+        conn.prepare_cached(
             "
             INSERT INTO candidate_files (
                 canonical_path, volume_id, file_id, byte_len, mtime_ns, ctime_ns,
@@ -791,18 +797,18 @@ impl CacheStore {
                 full_sha256 = excluded.full_sha256,
                 updated_ns = excluded.updated_ns
             ",
-            params![
-                rec.canonical_path,
-                rec.volume_id as i64,
-                rec.file_id as i64,
-                rec.byte_len as i64,
-                rec.mtime_ns,
-                rec.ctime_ns,
-                rec.sample_sha256.as_slice(),
-                rec.full_sha256.as_slice(),
-                now
-            ],
-        )?;
+        )?
+        .execute(params![
+            rec.canonical_path,
+            rec.volume_id as i64,
+            rec.file_id as i64,
+            rec.byte_len as i64,
+            rec.mtime_ns,
+            rec.ctime_ns,
+            rec.sample_sha256.as_slice(),
+            rec.full_sha256.as_slice(),
+            now
+        ])?;
         Ok(())
     }
 
@@ -816,13 +822,14 @@ impl CacheStore {
         ctime_ns: i64,
         sample_sha256: &[u8; 32],
     ) -> Result<Option<[u8; 32]>> {
-        let _guard = self.db_lock.lock().unwrap_or_else(|p| p.into_inner());
-        let conn = self.open_conn()?;
+        let conn = self.conn.lock().unwrap_or_else(|p| p.into_inner());
         let row: Option<Vec<u8>> = conn
-            .query_row(
+            .prepare_cached(
                 "SELECT full_sha256 FROM candidate_files
                  WHERE canonical_path = ?1 AND volume_id = ?2 AND file_id = ?3
                    AND byte_len = ?4 AND mtime_ns = ?5 AND ctime_ns = ?6 AND sample_sha256 = ?7",
+            )?
+            .query_row(
                 params![
                     canonical_path,
                     volume_id as i64,
@@ -846,9 +853,8 @@ impl CacheStore {
         state_json: &str,
     ) -> Result<()> {
         let now = self.now_ns();
-        let _guard = self.db_lock.lock().unwrap_or_else(|p| p.into_inner());
-        let conn = self.open_conn()?;
-        conn.execute(
+        let conn = self.conn.lock().unwrap_or_else(|p| p.into_inner());
+        conn.prepare_cached(
             "
             INSERT INTO prep_manifests (project_epoch, photo_id, target_epoch, state_json, updated_ns)
             VALUES (?1, ?2, ?3, ?4, ?5)
@@ -858,8 +864,8 @@ impl CacheStore {
                 updated_ns = excluded.updated_ns
             WHERE excluded.target_epoch >= prep_manifests.target_epoch
             ",
-            params![project_epoch, photo_id, target_epoch, state_json, now],
-        )?;
+        )?
+        .execute(params![project_epoch, photo_id, target_epoch, state_json, now])?;
         Ok(())
     }
 
@@ -868,23 +874,21 @@ impl CacheStore {
         project_epoch: i64,
         photo_id: &str,
     ) -> Result<Option<(i64, String)>> {
-        let _guard = self.db_lock.lock().unwrap_or_else(|p| p.into_inner());
-        let conn = self.open_conn()?;
+        let conn = self.conn.lock().unwrap_or_else(|p| p.into_inner());
         let row = conn
-            .query_row(
+            .prepare_cached(
                 "SELECT target_epoch, state_json FROM prep_manifests WHERE project_epoch = ?1 AND photo_id = ?2",
-                params![project_epoch, photo_id],
-                |r| Ok((r.get(0)?, r.get(1)?)),
-            )
+            )?
+            .query_row(params![project_epoch, photo_id], |r| Ok((r.get(0)?, r.get(1)?)))
             .optional()?;
         Ok(row)
     }
 
     fn release_lease_row(&self, lease_id: &str) {
-        let _guard = self.db_lock.lock().unwrap_or_else(|p| p.into_inner());
-        if let Ok(conn) = self.open_conn() {
-            let _ = conn.execute("DELETE FROM leases WHERE lease_id = ?1", params![lease_id]);
-        }
+        let conn = self.conn.lock().unwrap_or_else(|p| p.into_inner());
+        let _ = conn
+            .prepare_cached("DELETE FROM leases WHERE lease_id = ?1")
+            .and_then(|mut stmt| stmt.execute(params![lease_id]));
     }
 }
 
@@ -895,12 +899,12 @@ pub struct LeasedBlob {
 }
 
 pub struct LeaseGuard {
-    store_db_path: PathBuf,
-    db_lock: Arc<Mutex<()>>,
+    conn: Arc<Mutex<Connection>>,
     lease_id: String,
     blob_key: String,
     content_sha256: Vec<u8>,
     epoch: i64,
+    needs_access_touch: bool,
     file: Option<File>,
 }
 
@@ -922,12 +926,9 @@ impl LeaseGuard {
                 .map(|d| d.as_nanos().min(i64::MAX as u128) as i64)
                 .unwrap_or(0)
         });
-        let _guard = self.db_lock.lock().unwrap_or_else(|p| p.into_inner());
-        let conn = Connection::open(&self.store_db_path)?;
-        conn.execute(
-            "UPDATE leases SET expires_ns = ?1 WHERE lease_id = ?2",
-            params![now.saturating_add(LEASE_TTL_NS), self.lease_id],
-        )?;
+        let conn = self.conn.lock().unwrap_or_else(|p| p.into_inner());
+        conn.prepare_cached("UPDATE leases SET expires_ns = ?1 WHERE lease_id = ?2")?
+            .execute(params![now.saturating_add(LEASE_TTL_NS), self.lease_id])?;
         Ok(())
     }
 }
@@ -938,13 +939,10 @@ impl Drop for LeaseGuard {
             let _ = FileExt::unlock(&f);
             drop(f);
         }
-        let _guard = self.db_lock.lock().unwrap_or_else(|p| p.into_inner());
-        if let Ok(conn) = Connection::open(&self.store_db_path) {
-            let _ = conn.execute(
-                "DELETE FROM leases WHERE lease_id = ?1",
-                params![self.lease_id],
-            );
-        }
+        let conn = self.conn.lock().unwrap_or_else(|p| p.into_inner());
+        let _ = conn
+            .prepare_cached("DELETE FROM leases WHERE lease_id = ?1")
+            .and_then(|mut stmt| stmt.execute(params![self.lease_id]));
     }
 }
 

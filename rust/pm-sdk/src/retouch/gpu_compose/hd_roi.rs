@@ -1,6 +1,6 @@
 //! High-resolution ROI delta preparation and high-frequency patch restoration.
 
-use std::borrow::Cow;
+use std::sync::Arc;
 
 use rayon::prelude::*;
 
@@ -212,11 +212,11 @@ pub(in crate::retouch) fn add_hd_roi_hf_into_patch(
         });
 }
 
-pub(super) struct PreparedHdRoi<'a> {
+pub(in crate::retouch) struct PreparedHdRoi {
     pub(super) rect: [u32; 4],
     pub(super) edge: usize,
-    pub(super) delta: Cow<'a, [f32]>,
-    pub(super) mask: Cow<'a, [f32]>,
+    pub(super) delta: Arc<[f32]>,
+    pub(super) mask: Arc<[f32]>,
     pub(super) degree: f32,
     pub(super) mask_div_080: bool,
     /// True when the model grid (`edge`) exceeds canonical ROI size and restores `(D_hd - D_canon)`.
@@ -380,13 +380,13 @@ fn build_feathered_overlap_mask(
     out
 }
 
-pub(super) fn prepare_hd_rois<'a>(
-    details: &[HighResRoiDetail<'a>],
+pub(in crate::retouch) fn prepare_hd_rois(
+    details: &[HighResRoiDetail<'_>],
     vis_cx0: f64,
     vis_cy0: f64,
     vis_cx1: f64,
     vis_cy1: f64,
-) -> Vec<PreparedHdRoi<'a>> {
+) -> Vec<PreparedHdRoi> {
     if details.is_empty() {
         return Vec::new();
     }
@@ -416,7 +416,7 @@ pub(super) fn prepare_hd_rois<'a>(
                 continue;
             }
             let edge = entry.edge;
-            let (delta, mask, degree, div080): (Cow<'a, [f32]>, Cow<'a, [f32]>, f32, bool) =
+            let (delta, mask, degree, div080): (Arc<[f32]>, Arc<[f32]>, f32, bool) =
                 if hd.stage_id == StageId::FaceBlemish {
                     if let Some(mm) = entry.multihead_masks_512.as_deref() {
                         let baked = bake_multihead_hd_delta(
@@ -428,15 +428,15 @@ pub(super) fn prepare_hd_rois<'a>(
                             hd.sub,
                         );
                         (
-                            Cow::Owned(baked),
-                            Cow::Owned(vec![1.0f32; edge * edge]),
+                            Arc::from(baked),
+                            Arc::from(vec![1.0f32; edge * edge]),
                             1.0,
                             false,
                         )
                     } else {
                         (
-                            Cow::Borrowed(entry.delta_512.as_ref()),
-                            Cow::Borrowed(entry.mask_512.as_ref()),
+                            Arc::clone(&entry.delta_512),
+                            Arc::clone(&entry.mask_512),
                             hd.degree,
                             hd.mask_div_080,
                         )
@@ -459,8 +459,8 @@ pub(super) fn prepare_hd_rois<'a>(
                         })
                         .collect();
                     (
-                        Cow::Borrowed(entry.delta_512.as_ref()),
-                        Cow::Owned(eff_mask),
+                        Arc::clone(&entry.delta_512),
+                        Arc::from(eff_mask),
                         hd.degree,
                         false,
                     )
@@ -482,8 +482,8 @@ pub(super) fn prepare_hd_rois<'a>(
                         .map(|&m| if m > 0.0 { 1.0 } else { 0.0 })
                         .collect();
                     (
-                        Cow::Borrowed(entry.delta_512.as_ref()),
-                        Cow::Owned(eff_mask),
+                        Arc::clone(&entry.delta_512),
+                        Arc::from(eff_mask),
                         hd.degree,
                         false,
                     )
@@ -498,15 +498,15 @@ pub(super) fn prepare_hd_rois<'a>(
                         ),
                     );
                     (
-                        Cow::Borrowed(entry.delta_512.as_ref()),
-                        Cow::Owned(feathered),
+                        Arc::clone(&entry.delta_512),
+                        Arc::from(feathered),
                         hd.degree,
                         false,
                     )
                 } else {
                     (
-                        Cow::Borrowed(entry.delta_512.as_ref()),
-                        Cow::Borrowed(entry.mask_512.as_ref()),
+                        Arc::clone(&entry.delta_512),
+                        Arc::clone(&entry.mask_512),
                         hd.degree,
                         hd.mask_div_080,
                     )

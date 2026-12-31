@@ -20,10 +20,12 @@ use tempfile::NamedTempFile;
 const MAGIC: &[u8; 8] = b"PMNATIVE";
 const VERSION_V1: u32 = 1;
 const VERSION: u32 = 2;
-const MAX_BODY: u64 = 1 << 30;
+const MAX_BODY: u64 = 4 << 30;
+const MAX_COMPRESSED_BODY: u64 = 1 << 30;
 const BLOB_REF_KEY: &str = "$pmBlob";
 const BLOB_DEDUP_MIN_BYTES: usize = 4096;
 const RELINK_SCAN_LIMIT: usize = 50_000;
+const RECENT_PROJECTS_FILE: &str = "recent_projects.json";
 
 struct LimitedWriter<W> {
     inner: W,
@@ -65,6 +67,7 @@ pub struct Document {
     pub(crate) autosave: Arc<Mutex<AutosaveTracker>>,
     pub(crate) recovered_from_autosave: bool,
     pub(crate) recovered_warnings: Vec<String>,
+    pub(crate) initial_missing: (usize, Option<PathBuf>),
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -391,6 +394,7 @@ impl Document {
                         autosave: Arc::new(Mutex::new(AutosaveTracker::default())),
                         recovered_from_autosave: false,
                         recovered_warnings: Vec::new(),
+                        initial_missing: (0, None),
                     });
                 }
                 Err(e) if e.error.kind() == std::io::ErrorKind::AlreadyExists => tmp = e.file,
@@ -440,6 +444,8 @@ impl Document {
             proj
         };
 
+        let initial_missing = compute_missing_summary(&project);
+        let _ = record_recent_project(path);
         stamp.check_project(path)?;
         Ok(Self {
             disk: Arc::new(Mutex::new(DiskState {
@@ -449,6 +455,7 @@ impl Document {
             autosave: Arc::new(Mutex::new(AutosaveTracker::default())),
             recovered_from_autosave,
             recovered_warnings,
+            initial_missing,
             project,
         })
     }
@@ -461,7 +468,10 @@ impl Document {
             cover: project.photos.first().map(|p| p.path.clone()),
         })?;
         ensure!(header.len() <= 65536, "{}", tr("工程摘要过长"));
-        let mut out = BufWriter::new(tmp.as_file_mut());
+        let mut out = BufWriter::new(LimitedWriter {
+            inner: tmp.as_file_mut(),
+            remaining: MAX_COMPRESSED_BODY,
+        });
         out.write_all(MAGIC)?;
         out.write_all(&VERSION.to_le_bytes())?;
         out.write_all(&(header.len() as u32).to_le_bytes())?;
@@ -476,8 +486,9 @@ impl Document {
                 && crate::masks::document(p).is_ok()
             {
                 p.history = PhotoHistory::default();
+            } else {
+                validate_photo_without_history(p)?;
             }
-            validate_photo(p, &current)?;
             let mut history = std::mem::take(&mut p.history);
             dedup_tool_state(&mut current.tool_state, &mut blobs);
             for step in history.steps_mut() {
@@ -489,19 +500,16 @@ impl Document {
                 history,
             });
         }
-        let body = Body {
+        let body = CompactBody {
             sxb_multiplicative: true,
             current: project.current,
-            meta: std::mem::take(&mut project.meta),
-            photos,
-            blobs,
+            meta: &project.meta,
+            photos: &photos,
+            blobs: &blobs,
         };
         let mut compressor = zstd::Encoder::new(out, 3)?;
         compressor.include_checksum(true)?;
-        let mut encoded = BufWriter::new(LimitedWriter {
-            inner: &mut compressor,
-            remaining: MAX_BODY,
-        });
+        let mut encoded = BufWriter::new(&mut compressor);
         serde_json::to_writer(&mut encoded, &body)?;
         encoded.flush()?;
         drop(encoded);
@@ -588,18 +596,9 @@ impl Document {
         Ok(true)
     }
 
+    #[allow(dead_code)]
     pub(crate) fn missing_photos_summary(&self) -> (usize, Option<PathBuf>) {
-        let mut count = 0usize;
-        let mut first_dir = None;
-        for photo in &self.project.photos {
-            if !photo.path.is_file() {
-                count += 1;
-                if first_dir.is_none() {
-                    first_dir = photo.path.parent().map(Path::to_path_buf);
-                }
-            }
-        }
-        (count, first_dir)
+        compute_missing_summary(&self.project)
     }
 
     /// 针对移动硬盘改盘符或素材目录迁移，批量重新关联缺失原片路径并同步迁移 `project.meta` 评分/标记键。
@@ -851,6 +850,21 @@ pub(super) fn validate_name(name: &str) -> Result<()> {
     Ok(())
 }
 
+fn validate_photo_without_history(photo: &PhotoEntry) -> Result<()> {
+    let context = || {
+        if is_en() {
+            format!("Invalid photo edit record: {}", photo.path.display())
+        } else {
+            format!("照片编辑记录无效 {}", photo.path.display())
+        }
+    };
+    crate::render::recipe(photo)
+        .validate()
+        .with_context(context)?;
+    crate::masks::document(photo).with_context(context)?;
+    Ok(())
+}
+
 fn validate_photo(photo: &mut PhotoEntry, current: &EditorSnapshot) -> Result<()> {
     let context = || {
         if is_en() {
@@ -860,11 +874,150 @@ fn validate_photo(photo: &mut PhotoEntry, current: &EditorSnapshot) -> Result<()
         }
     };
     photo.history.validate(current).with_context(context)?;
-    crate::render::recipe(photo)
-        .validate()
-        .with_context(context)?;
-    crate::masks::document(photo).with_context(context)?;
+    validate_photo_without_history(photo)
+}
+
+fn compute_missing_summary(project: &Project) -> (usize, Option<PathBuf>) {
+    let mut count = 0usize;
+    let mut first_dir = None;
+    for photo in &project.photos {
+        if !photo.path.is_file() {
+            count += 1;
+            if first_dir.is_none() {
+                first_dir = photo.path.parent().map(Path::to_path_buf);
+            }
+        }
+    }
+    (count, first_dir)
+}
+
+fn compact_snapshot_value(snapshot: &EditorSnapshot) -> Result<Value> {
+    let mut v = serde_json::to_value(snapshot)?;
+    if let Some(params) = v.get_mut("params").and_then(Value::as_object_mut) {
+        for key in ["ltAdjustmentBank", "ltHslBank", "ltCurveActive"] {
+            if let Some(Value::Array(arr)) = params.get(key) {
+                let all_zero = !arr.is_empty()
+                    && arr
+                        .iter()
+                        .all(|x| x.as_f64().is_some_and(|f| f == 0.0));
+                if all_zero {
+                    params.insert(key.into(), Value::Array(Vec::new()));
+                }
+            }
+        }
+    }
+    Ok(v)
+}
+
+struct CompactSnapshot<'a>(&'a EditorSnapshot);
+impl serde::Serialize for CompactSnapshot<'_> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error> {
+        compact_snapshot_value(self.0)
+            .map_err(serde::ser::Error::custom)?
+            .serialize(serializer)
+    }
+}
+
+struct CompactHistory<'a>(&'a PhotoHistory);
+impl serde::Serialize for CompactHistory<'_> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error> {
+        #[derive(Serialize)]
+        struct StepRef<'a> {
+            snapshot: CompactSnapshot<'a>,
+            #[serde(default, skip_serializing_if = "Option::is_none")]
+            label: Option<&'a str>,
+        }
+        #[derive(Serialize)]
+        struct HistoryRef<'a> {
+            steps: Vec<StepRef<'a>>,
+            cursor: usize,
+        }
+        let steps = self
+            .0
+            .steps()
+            .iter()
+            .map(|s| StepRef {
+                snapshot: CompactSnapshot(&s.snapshot),
+                label: if s.label.is_empty() { None } else { Some(s.label.as_str()) },
+            })
+            .collect();
+        HistoryRef {
+            steps,
+            cursor: self.0.cursor(),
+        }
+        .serialize(serializer)
+    }
+}
+
+struct CompactEntry<'a>(&'a Entry);
+impl serde::Serialize for CompactEntry<'_> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error> {
+        #[derive(Serialize)]
+        struct EntryRef<'a> {
+            path: &'a PathBuf,
+            current: CompactSnapshot<'a>,
+            history: CompactHistory<'a>,
+        }
+        EntryRef {
+            path: &self.0.path,
+            current: CompactSnapshot(&self.0.current),
+            history: CompactHistory(&self.0.history),
+        }
+        .serialize(serializer)
+    }
+}
+
+#[derive(Serialize)]
+struct CompactBody<'a> {
+    current: i32,
+    meta: &'a Map<String, Value>,
+    #[serde(serialize_with = "compact_photos::serialize")]
+    photos: &'a [Entry],
+    sxb_multiplicative: bool,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    blobs: &'a BTreeMap<String, String>,
+}
+
+mod compact_photos {
+    use super::*;
+    pub fn serialize<S: serde::Serializer>(
+        photos: &&[Entry],
+        serializer: S,
+    ) -> std::result::Result<S::Ok, S::Error> {
+        serializer.collect_seq(photos.iter().map(CompactEntry))
+    }
+}
+
+pub(crate) fn record_recent_project(path: &Path) -> Result<()> {
+    let root = project_root()?;
+    if path.parent() == Some(root.as_path()) {
+        return Ok(());
+    }
+    let canon = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+    let mut list = recent_external_projects();
+    list.retain(|p| p != &canon);
+    list.insert(0, canon);
+    list.truncate(20);
+    let file = root.join(RECENT_PROJECTS_FILE);
+    let mut tmp = NamedTempFile::new_in(&root)?;
+    serde_json::to_writer(&mut tmp, &list)?;
+    tmp.persist(&file)?;
     Ok(())
+}
+
+pub(crate) fn recent_external_projects() -> Vec<PathBuf> {
+    let Ok(root) = project_root() else {
+        return Vec::new();
+    };
+    let file = root.join(RECENT_PROJECTS_FILE);
+    let Ok(bytes) = fs::read(&file) else {
+        return Vec::new();
+    };
+    serde_json::from_slice::<Vec<PathBuf>>(&bytes)
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|p| is_project(p) && p.is_file())
+        .collect()
 }
 
 fn check_file(path: &Path) -> Result<fs::Metadata> {
@@ -968,87 +1121,12 @@ fn hydrate_tool_state(state: &mut Value, blobs: &BTreeMap<String, String>) -> Re
     Ok(())
 }
 
-/// Self-contained FIPS 180-4 SHA-256 hex digest for content-addressed `.pmn` v2 blob deduplication.
 fn sha256_hex(data: &[u8]) -> String {
-    const K: [u32; 64] = [
-        0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
-        0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
-        0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
-        0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
-        0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
-        0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
-        0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
-        0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
-    ];
-    let mut h: [u32; 8] = [
-        0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a,
-        0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19,
-    ];
-    let bit_len = (data.len() as u64).wrapping_mul(8);
-    let pad_len = (64 - (data.len() + 9) % 64) % 64;
-    let total = data.len() + 1 + pad_len + 8;
-    let mut block = [0u8; 64];
-    let mut offset = 0usize;
-    while offset < total {
-        for (i, b) in block.iter_mut().enumerate() {
-            let idx = offset + i;
-            *b = if idx < data.len() {
-                data[idx]
-            } else if idx == data.len() {
-                0x80
-            } else if idx >= total - 8 {
-                bit_len.to_be_bytes()[idx - (total - 8)]
-            } else {
-                0
-            };
-        }
-        let mut w = [0u32; 64];
-        for i in 0..16 {
-            w[i] = u32::from_be_bytes([
-                block[4 * i],
-                block[4 * i + 1],
-                block[4 * i + 2],
-                block[4 * i + 3],
-            ]);
-        }
-        for i in 16..64 {
-            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
-            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
-            w[i] = w[i - 16]
-                .wrapping_add(s0)
-                .wrapping_add(w[i - 7])
-                .wrapping_add(s1);
-        }
-        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh] = h;
-        for i in 0..64 {
-            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
-            let ch = (e & f) ^ ((!e) & g);
-            let t1 = hh
-                .wrapping_add(s1)
-                .wrapping_add(ch)
-                .wrapping_add(K[i])
-                .wrapping_add(w[i]);
-            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
-            let maj = (a & b) ^ (a & c) ^ (b & c);
-            let t2 = s0.wrapping_add(maj);
-            hh = g;
-            g = f;
-            f = e;
-            e = d.wrapping_add(t1);
-            d = c;
-            c = b;
-            b = a;
-            a = t1.wrapping_add(t2);
-        }
-        for (slot, delta) in h.iter_mut().zip([a, b, c, d, e, f, g, hh]) {
-            *slot = slot.wrapping_add(delta);
-        }
-        offset += 64;
-    }
+    let digest = pm_cache::sha256_bytes(data);
     let mut hex = String::with_capacity(64);
-    for word in h {
+    for byte in digest {
         use std::fmt::Write as _;
-        let _ = write!(&mut hex, "{word:08x}");
+        let _ = write!(&mut hex, "{byte:02x}");
     }
     hex
 }

@@ -1006,12 +1006,29 @@ fn process_native(
     }
     if let Some(zone) = features::Wrinkle323Zone::from_stage_id(stage_id) {
         if request.native_wrinkle323(stage_id) {
+            use std::hash::{Hash, Hasher};
             let dir = request.dir.context("missing WrinklesMain323 model root")?;
-            return features::Wrinkles323Stage::detect(
+            let upstream = crate::retouch::keys::feature_upstream_for_view_mode_sub(
+                request.strengths,
+                frame.sub,
+                stage_id.index(),
+                request.view,
+                !request.interactive,
+            );
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            cache.geom_key.hash(&mut h);
+            cache.mask_key.hash(&mut h);
+            cache.non_face_l1_key.hash(&mut h);
+            running.is_some().hash(&mut h);
+            for v in &upstream {
+                v.to_bits().hash(&mut h);
+            }
+            return features::Wrinkles323Stage::detect_with_sig(
                 zone,
                 dir,
                 ctx,
                 request.full,
+                Some(h.finish()),
                 fetch,
                 &session.cancel,
             )
