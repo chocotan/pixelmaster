@@ -6,16 +6,16 @@
 
 <h1 align="center">PixelMaster Studio</h1>
 
-<h3 align="center">Your RAW darkroom. Your portrait studio. 100% on your machine.</h3>
+<h3 align="center">你的 RAW 暗房，你的人像精修台，100% 运行在你的机器上。</h3>
 
 <p align="center">
-  <b>English</b> ·
-  <a href="README.zh-CN.md">简体中文</a>
+  <b>简体中文</b> ·
+  <a href="README.en.md">English</a>
 </p>
 
 <p align="center">
-  <b>An open-source, non-destructive RAW developer and offline AI portrait retouching workbench, built in Rust.</b><br>
-  Native GPU rendering with <code>wgpu</code>. Local AI inference with ONNX Runtime. Zero cloud uploads. Zero subscriptions.
+  <b>基于 Rust 构建的开源无损 RAW 调色暗房与全本地 AI 人像精修工作台。</b><br>
+  <code>wgpu</code> 原生 GPU 实时渲染 · ONNX Runtime 本地 AI 推理 · 零云端上传 · 零按张扣费与订阅。
 </p>
 
 <p align="center">
@@ -30,62 +30,62 @@
 <br>
 
 <p align="center">
-  <img src="website/assets/screenshot-retouch.jpg" width="100%" alt="PixelMaster Studio native portrait retouching workbench">
+  <img src="website/assets/screenshot-retouch.jpg" width="100%" alt="PixelMaster Studio 原生人像精修工作台界面">
   <br>
-  <sub><i>PixelMaster Studio running natively on Linux — automatic multi-person analysis with continuous 0–100 local AI portrait retouching.</i></sub>
+  <sub><i>PixelMaster Studio Linux 原生实机运行 — 自动多人分析与部位级 0–100 全本地无级人像精修。</i></sub>
 </p>
 
 <table width="100%">
   <tr>
     <td width="50%" valign="top" align="center">
-      <h3>Download PixelMaster Studio</h3>
-      <p>Ready-to-run releases for <b>Linux</b>, <b>macOS (Apple Silicon)</b>, and <b>Windows</b> — ONNX Runtime and verified local AI models included out of the box.</p>
-      <strong><a href="https://github.com/chocotan/pixelmaster/releases/latest">Download Latest Release →</a></strong>
+      <h3>下载 PixelMaster Studio</h3>
+      <p>开箱即用的 <b>Linux</b>、<b>macOS (Apple Silicon)</b> 与 <b>Windows</b> 发布包，内置 ONNX Runtime 与已校验本地模型。</p>
+      <strong><a href="https://github.com/chocotan/pixelmaster/releases/latest">获取最新版本 →</a></strong>
     </td>
     <td width="50%" valign="top" align="center">
-      <h3>Website &amp; Documentation</h3>
-      <p>Explore the darkroom architecture, inference pipeline, dataset boundaries, and model contracts.</p>
-      <strong><a href="https://pixmaster.art/">pixmaster.art →</a></strong> &nbsp;·&nbsp; <strong><a href="docs/README.md">Technical Docs →</a></strong>
+      <h3>官网与技术文档</h3>
+      <p>了解暗房架构、多模型推理管线、公开数据集边界与模型接口说明。</p>
+      <strong><a href="https://pixmaster.art/">访问官网 pixmaster.art →</a></strong> &nbsp;·&nbsp; <strong><a href="docs/README.md">阅读文档 →</a></strong>
     </td>
   </tr>
 </table>
 
 <p align="center">
-  <a href="#a-complete-raw-darkroom">RAW Darkroom</a> ·
-  <a href="#studio-grade-ai-portrait-retouching--100-offline">AI Portrait Retouching</a> ·
-  <a href="#before--after">Before &amp; After</a> ·
-  <a href="#semantic-masking-that-understands-subjects">Semantic Masking</a> ·
-  <a href="#liquify-sculpt--intelligent-removal">Liquify &amp; Remove</a> ·
-  <a href="#fast-native-private">Performance &amp; Privacy</a> ·
-  <a href="#downloads">Downloads</a> ·
-  <a href="#build-from-source">Build from Source</a> ·
-  <a href="#license--credits">License</a>
+  <a href="#完整原生-raw-暗房">RAW 暗房</a> ·
+  <a href="#影楼级全本地-ai-人像精修">AI 人像精修</a> ·
+  <a href="#实机效果对比">效果对比</a> ·
+  <a href="#看得懂人物与场景的语义蒙版">语义蒙版</a> ·
+  <a href="#液化美型与智能消除">液化与消除</a> ·
+  <a href="#原生极速隐私优先">性能与隐私</a> ·
+  <a href="#下载安装">下载安装</a> ·
+  <a href="#从源码构建">源码构建</a> ·
+  <a href="#开源协议与致谢">开源协议</a>
 </p>
 
 ---
 
-## A complete RAW darkroom
+## 完整原生 RAW 暗房
 
-PixelMaster Studio starts as a serious, non-destructive RAW developer. Originals are never modified, and adjustments execute on the GPU through a scene-linear `wgpu` pipeline built for speed and color fidelity.
+PixelMaster Studio 首先是一套面向真实拍摄工作流的无损 RAW 暗房：原始文件永不被改动，所有调色与影调计算均运行在场景线性 `wgpu` GPU 管线上。
 
 <table>
 <tr>
 <td width="50%" valign="top">
 
-### ☀️ Light &amp; Tone
-**Exposure, Contrast, Highlights, Shadows, Whites, Blacks**, live histogram, parametric region curves, and RGB/per-channel point curves. Decode mainstream camera RAWs with **LibRaw**, apply custom **`.dcp`** camera profiles, and export all the way to **HDR EXR**.
+### ☀️ 光影与影调
+**曝光、对比度、高光、阴影、白色、黑色**、实时直方图、区域曲线与 RGB/分通道点曲线。支持 **LibRaw** 主流相机 RAW 场景线性解码、自定义 **`.dcp`** 相机配置文件与 **HDR EXR** 高动态输出。
 
-### 🎨 Color &amp; Local AI Color Match
-**White balance** with eyedropper, **8-band HSL mixer**, **3-way color grading wheels**, targeted **point-color** adjustments, and B&amp;W mixing. Match the look of any reference photograph locally with **Spatial AI Color Match** — zero cloud dependency and strict identity on self-reference.
+### 🎨 色彩与本地 AI 追色
+白平衡吸管、**8 色 HSL 混色器**、**三轮色彩分级**、**点颜色**局部微调与黑白混合；内置**离线空间语义 AI 追色**，一键学习任意参考图色调风格，自参照严格零漂移。
 
 </td>
 <td width="50%" valign="top">
 
-### ✨ Optics &amp; AI RAW Denoise
-**Lensfun** lens distortion and vignette profiles, crop with auto-level and perspective geometry correction, plus **RawNIND** neural Bayer RAW denoising right inside the linear darkroom workflow.
+### ✨ 光学矫正与 AI RAW 降噪
+集成 **Lensfun** 镜头畸变与暗角配置文件、自动水平与透视裁剪，并在线性管线中直接支持 **RawNIND** Bayer RAW 神经网络降噪。
 
-### ⚡ Built for Full Shoots
-Native **`.pmn`** multi-photo projects, fast **5,000+ photo** filmstrip culling with star ratings and filters, instant cross-photo adjustment sync (`Ctrl+Shift+S`), and non-blocking batch export to **JPEG, PNG, TIFF, and HDR EXR**.
+### ⚡ 为大批量选片与出图而生
+原生 **`.pmn`** 多图工程、**5,000+ 张级**胶片带高速看图选片与评星筛选、跨照片参数同步（`Ctrl+Shift+S`），以及非阻塞多线程批量导出（**JPEG / PNG / TIFF / HDR EXR**）。
 
 </td>
 </tr>
@@ -93,86 +93,86 @@ Native **`.pmn`** multi-photo projects, fast **5,000+ photo** filmstrip culling 
 
 ---
 
-## Studio-grade AI portrait retouching — 100% offline
+## 影楼级全本地 AI 人像精修
 
-Commercial portrait retouchers charge per-photo cloud credits and upload client RAWs to remote servers. PixelMaster Studio runs an entire studio retouching suite **locally on your own GPU or CPU** — with per-person isolation for group shots (up to 4 subjects), continuous **0–100** sliders, double-click reset, and instant before/after preview.
+传统商业人像修图软件通常按张扣费并要求上传客片到云端。PixelMaster Studio 将一整套人像精修能力**完整放进本地显卡与 CPU** —— 无需联网、不限量使用，支持多人合照最多 **4 人独立隔离**、**0–100** 连续滑杆、双击归零与即时原图对比。
 
-### Before &amp; after
+### 实机效果对比
 
 <table width="100%">
   <thead>
     <tr>
-      <th width="33%">Original</th>
-      <th width="33%">PixelMaster Studio (Local AI)</th>
-      <th width="34%">Live Comparison</th>
+      <th width="33%">原图</th>
+      <th width="33%">PixelMaster Studio（本地输出）</th>
+      <th width="34%">动态前后对比</th>
     </tr>
   </thead>
   <tbody>
     <tr>
-      <td align="center"><img src="website/assets/demo-before.jpg" width="100%" alt="Original unretouched portrait"></td>
-      <td align="center"><img src="website/assets/demo-after.jpg" width="100%" alt="Portrait retouched offline in PixelMaster Studio"></td>
-      <td align="center"><img src="website/assets/retouch-before-after.gif" width="100%" alt="Before and after toggle showing offline blemish, skin, wrinkle, eye, teeth, hair and clothing retouching"></td>
+      <td align="center"><img src="website/assets/demo-before.jpg" width="100%" alt="未精修原图"></td>
+      <td align="center"><img src="website/assets/demo-after.jpg" width="100%" alt="PixelMaster Studio 本地离线精修输出"></td>
+      <td align="center"><img src="website/assets/retouch-before-after.gif" width="100%" alt="PixelMaster Studio 祛斑祛痘、磨皮、祛皱、眼部去红血丝、牙齿美白、美发与服装祛皱前后对比"></td>
     </tr>
   </tbody>
 </table>
 
 <p align="center">
-  <sub><i>100% offline desktop output: blemish removal · textured &amp; frequency skin smoothing · nasolabial folds · eye redness · teeth whitening · hair smoothing · clothing de-wrinkling.</i></sub>
+  <sub><i>100% 本机离线实时输出：祛斑祛痘 · 质感/中性灰磨皮 · 祛法令纹 · 眼部去红血丝 · 牙齿美白 · 头发柔顺 · 衣服祛皱。</i></sub>
 </p>
 
-- **Blemishes &amp; Wrinkles** — Acne, blemishes, moles, oil shine, dark circles, eye bags (preserving aegyosal), unified 8-zone facial wrinkles, lip/neck wrinkles, double chin, two-stage glasses glare removal, beard stubble/shadow softening, and makeup softening.
-- **Skin Texture &amp; Tone** — Textured skin smoothing, flat &amp; sculptural dodge-and-burn (face, body, hands), face/body skin tone unification, 3D facial contour &amp; feature lighting, brightening, rosiness, and custom skin-tone sampler.
-- **Eyes, Lips &amp; Teeth** — Eye redness removal, sclera whitening, eye brightening, catchlight presets, two-stage AI double eyelid, AI tooth repair, teeth blemish &amp; edge refinement, whitening, and studio makeup overlays.
-- **Hair, Body &amp; Clothing** — Flyaway &amp; stray hair cleanup, two-stage hair smoothing, gloss, gray-hair coverage, hair-part filling, hair color unification; body blemishes, armpit folds, clavicle &amp; jawline enhancement, hand/foot veins, stretch marks, AI tattoo removal, and **two-stage clothing de-wrinkling** that preserves fabric texture and prints.
+- **祛除瑕疵与纹路** — 祛斑祛痘、祛痣、祛油光、去黑眼圈、祛眼袋（保留卧蚕）、统一面部 8 区去皱、去唇纹、去颈纹、去双下巴、双阶段眼镜祛反光（带佩戴门控）、胡渣/嘴角青黑淡化、妆容减淡。
+- **皮肤质感与肤色** — 质感磨皮、面部/身体/手部中性灰磨皮、面部与身体肤色统一、立体轮廓与五官光影、美白红润与自定义肤色吸管。
+- **眼部、唇齿与妆容** — 眼睛去红血丝、眼白净化、亮眼、眼神光预设、双阶段 AI 双眼皮、AI 补牙、牙齿祛瑕疵、牙齿边缘补齐、牙齿美白与主题妆容叠加。
+- **智能美发、身体与服装** — 去碎发、双阶段头发柔顺、发丝光泽、白发覆盖、发缝填补、发色统一；身体祛痘、祛副乳、锁骨与下颌线增强、手部与足部去青筋、祛妊娠纹、AI 祛纹身，以及**双阶段服装去褶**（抚平折痕的同时保留织物纹理、印花与纽扣）。
 
 <details>
-<summary><strong>View full local AI portrait retouching &amp; sculpting catalog</strong></summary>
+<summary><strong>展开查看全部本地 AI 人像精修与美型清单</strong></summary>
 
 <br>
 
-| Category | Local AI Models, GPU Shaders &amp; Sculpting Controls |
+| 分类 | 本地 AI 模型、GPU 着色器与美型覆盖范围 |
 |---|---|
-| **Blemishes &amp; Wrinkles** | Acne &amp; blemishes, mole removal, oil shine removal, dark circles, eye bags (with aegyosal protection), 8-zone facial wrinkles (forehead, frown, crow's feet, nose bridge, nasolabial, cheek, marionette, perioral), lip wrinkles, neck wrinkles, double chin, two-stage glasses glare removal (with glasses gate), beard stubble &amp; shadow softening, makeup softening |
-| **Skin Texture &amp; Tone** | Textured smoothing, facial dodge-and-burn (flat / sculptural), body dodge-and-burn, hand dodge-and-burn, face &amp; body skin-tone unification, whitening, rosiness, facial contour &amp; feature 3D lighting, dewy glow, custom skin-tone eyedropper |
-| **Body, Hands &amp; Feet** | Body blemishes, armpit fold cleanup, hand vein removal, foot vein removal, stretch marks, AI tattoo removal, AI clavicle enhancement, multi-angle jawline enhancement |
-| **Eyes, Teeth &amp; Makeup** | Eye redness removal, sclera whitening, eye brightening, aegyosal brightening, two-stage AI double eyelid (generator + remover), catchlight presets, AI tooth repair, teeth blemish removal, teeth edge alignment, teeth whitening, themed makeup, lipstick, blush, contour |
-| **Hair &amp; Clothing** | Stray hair removal (person &amp; outer edge), two-stage hair smoothing, hair gloss, gray-hair coverage, hair-part fill, hair color unify &amp; darken; two-stage clothing de-wrinkling (structure guide + detail repair) |
-| **Facial &amp; Body Sculpting** | Facial contour fluency flow, slim face, V-line, cheekbones, jaw, eyes/nose/mouth/hairline micro-tuning; AI full-body shaping flow, conditional routing, 11-region local body shaping (height, legs, head, neck, shoulders, arms, waist, pregnancy belly protection) |
+| **祛除瑕疵与纹路** | 祛斑祛痘、祛痣、祛油光、去黑眼圈、祛眼袋（卧蚕保留）、统一面部 8 区去皱（抬头/川字/鱼尾/鼻背/法令/脸颊/木偶/唇周）、去唇纹、去颈纹、去双下巴、双阶段眼镜祛反光（带佩戴门控）、胡渣/嘴角青黑淡化、妆容减淡 |
+| **皮肤质感与肤色** | 质感磨皮、面部中性灰（平整/立体双模型）、身体中性灰、手部中性灰、面部/身体肤色统一、肤色美白/红润、面部轮廓与五官立体光影、水润光泽、自定义肤色吸管 |
+| **身体与手足精修** | 身体祛痘、祛副乳、手部去青筋、足部去青筋、祛妊娠纹、AI 祛纹身、AI 锁骨增强、多视角下颌线增强 |
+| **眼部、唇齿与妆容** | 眼睛去红血丝、眼白净化、亮眼、卧蚕提亮、双阶段 AI 双眼皮（生成/预处理）、眼神光预设、AI 补牙、牙齿祛瑕疵、牙齿边缘补齐、牙齿美白、主题妆容与唇/腮红/修容叠加 |
+| **智能美发与服装** | 去碎发（人物区域与外缘）、双阶段头发柔顺、发丝光泽、白发覆盖、发缝填补、发色统一与压暗；双阶段服装去褶（结构引导 + 细节修复） |
+| **面部与全身美型** | 脸部流畅位移场、瘦脸、V 脸、颧骨、下颌角、眼/鼻/嘴/发际线微调；AI 全身塑形位移场、条件路由与 11 类局部美体（增高、长腿、小头、天鹅颈、直角肩、瘦手臂/腰/腿、孕妇护腹） |
 
 </details>
 
 ---
 
-## Semantic masking that understands subjects
+## 看得懂人物与场景的语义蒙版
 
 <p align="center">
-  <img src="website/assets/screenshot-mask.jpg" width="100%" alt="PixelMaster Studio AI semantic masking and local color grading">
+  <img src="website/assets/screenshot-mask.jpg" width="100%" alt="PixelMaster Studio 人物语义蒙版与局部调色">
   <br>
-  <sub><i>Automatic multi-person semantic segmentation with independent GPU local grading per mask layer.</i></sub>
+  <sub><i>自动识别人物部位、头发与场景元素，每个蒙版图层独立驱动 GPU 局部调色。</i></sub>
 </p>
 
-- **Automatic Subject &amp; Organ Segmentation**: 26-channel facial parsing, 29-class body &amp; 4-task parsing (with automatic high-resolution zoom for small subjects in wide frames), fine hair-edge matting refinement, person role/age recognition, and 12-class scene &amp; pet segmentation.
-- **Multi-Person Isolation**: Select up to **4 individual people** independently in group photos — isolate whole subject, face/body skin, brows, sclera, iris, lips, teeth, hair, clothing, sky, pets, or background in one click.
-- **Composable Local Grading**: Combine AI semantic layers with brushes, linear/radial gradients, luminance ranges, and color ranges using add, subtract, and intersect operations. Every mask layer drives independent **Direct-GPU local tone, HSL, and curves**.
+- **人物、发丝与场景自动解析**：26 通道面部语义分割、29 类人体与四任务解析（支持远景小占比人物自动局部放大重解析）、发丝边缘精细抠图、人物角色/年龄段识别，以及 12 类环境场景与宠物分割。
+- **多人独立槽位**：合照自动区分最多 **4 个人物槽位**，一键隔离整人、面部/身体皮肤、眉毛、眼白、眼瞳、嘴唇、牙齿、头发、服装、天空、宠物或背景。
+- **自由组合与 GPU 局部调色**：AI 语义蒙版可与画笔、线性/径向渐变、明度范围、颜色范围自由加/减/交集组合，每个图层均拥有独立的局部影调、局部 HSL 与局部曲线。
 
 ---
 
-## Liquify, sculpt &amp; intelligent removal
+## 液化、美型与智能消除
 
 <table>
 <tr>
 <td width="50%" valign="top">
 
-### 🪞 Real-Time GPU Liquify &amp; Auto Sculpt
-- Native `wgpu` mesh liquify with **push, push-left, smooth, twirl, pinch, bloat, reconstruct**, and one-click **freeze protection** for faces, organs, subjects, or backgrounds.
-- **30+ facial** (with independent left/right controls) and **20+ body** proportion sliders applied per subject slot.
+### 🪞 原生 GPU 液化与自动美型
+- `wgpu` 实时网格液化：支持**推挤、左推、平滑、旋转、收缩、膨胀、重建**，并可一键开启人脸、五官、人物或背景**冻结保护**。
+- **30+ 项面部微调**（含左右独立控制）与 **20+ 项全身比例塑形**，多人合照按槽位独立生效。
 
 </td>
 <td width="50%" valign="top">
 
-### 🪄 Heal, Clone &amp; AI Object Removal
-- Spot heal, seamless **Poisson healing brush**, and multi-blend **clone stamp** for classic cleanup.
-- Built-in **SAM 2** interactive click-to-select, **LaMa** structural inpainting, and **Depth Anything V2** depth-assisted passerby removal.
+### 🪄 修复画笔与智能消除
+- 经典**污点修复**、**泊松无缝修复画笔**与多混合模式**仿制图章**。
+- 集成 **SAM 2** 点选吸附选物、**LaMa** 结构重建与 **Depth Anything V2** 辅助去背景路人。
 
 </td>
 </tr>
@@ -180,94 +180,94 @@ Commercial portrait retouchers charge per-photo cloud credits and upload client 
 
 ---
 
-## Fast, native, private
+## 原生、极速、隐私优先
 
-- **Pure native desktop**: Written in **Rust** with **egui / winit** and **wgpu** compute/render pipelines (Vulkan on Linux, Metal on macOS, DirectX 12 / Vulkan on Windows). No Electron, no browser engine overhead.
-- **Smart local acceleration**: AI inference defaults to `Auto` — CUDA on Linux/Windows, CoreML on macOS, with seamless fallback to multi-threaded CPU. Set `PM_AI_CPU=1` to run AI on CPU while keeping GPU rendering active.
-- **100% local-first**: No sign-in, no cloud storage, no per-image credits, no subscription, zero telemetry. Your RAW files and client portraits never leave your disk.
-
----
-
-## Current status
-
-PixelMaster Studio is under active development and ships frequent releases:
-
-- **Linux (x64)** is our primary hardware-verified daily-driver platform (Vulkan rendering + CUDA / CPU inference).
-- **macOS (Apple Silicon)** and **Windows (x64)** release archives are built automatically by GitHub Actions on every release tag and bundle ONNX Runtime and verified local models.
-- All core RAW development, semantic masking, GPU liquify, smart removal, AI color match, and local portrait retouching pipelines work fully offline today.
+- **纯原生桌面端**：基于 **Rust + egui + winit** 与 **wgpu**（Linux Vulkan / macOS Metal / Windows DirectX 12 & Vulkan），无 Electron 或浏览器壳体内存负担。
+- **自适应本地加速**：AI 推理默认 `Auto` 模式，Linux / Windows 自动匹配 CUDA、macOS 尝试 CoreML，加速后端不可用时无感回退多线程 CPU；设置 `PM_AI_CPU=1` 可强制纯 CPU 推理同时保留 GPU 渲染。
+- **100% 本地离线**：免注册、免登录、无云端上传、无按张计费、无遥测收集，所有 RAW 客片始终留在你的本地硬盘。
 
 ---
 
-## Downloads
+## 当前状态
 
-Grab a ready-to-run release archive from **[GitHub Releases](https://github.com/chocotan/pixelmaster/releases)** (includes `SHA256SUMS.txt`, ONNX Runtime, and verified local models — no separate model setup required):
+PixelMaster Studio 处于高速迭代期并持续发布版本：
 
-| Platform | Package | Render &amp; AI Backends | Status |
+- **Linux (x64)** 为主力实机持续验收平台（Vulkan 渲染 + CUDA / CPU 推理）。
+- **macOS (Apple Silicon)** 与 **Windows (x64)** 发布包由 GitHub Actions 在每次发版自动构建，默认已内置 ONNX Runtime 与经校验的本地模型。
+- RAW 解码、色彩分级、语义蒙版、GPU 液化、智能消除、本地 AI 追色与人像精修核心链路均已全本地可用。
+
+---
+
+## 下载安装
+
+前往 **[GitHub Releases](https://github.com/chocotan/pixelmaster/releases)** 获取对应平台的开箱即用发布包（附带 `SHA256SUMS.txt`，内置 ONNX Runtime 与已校验本地模型，无需另行下载）：
+
+| 平台 | 发布归档 | 渲染与 AI 后端 | 当前状态 |
 |---|---|---|---|
-| **Linux (x64)** | `PixelMaster-<version>-linux-x64.AppImage` | Vulkan · CUDA / CPU | Hardware-verified |
-| **macOS (Apple Silicon)** | `PixelMaster-<version>-macos-arm64.tar.gz` | Metal · CoreML / CPU | CI-built release |
-| **Windows (x64)** | `PixelMaster-<version>-windows-x64.zip` | DX12 / Vulkan · CUDA / CPU | CI-built release |
+| **Linux (x64)** | `PixelMaster-<version>-linux-x64.AppImage` | Vulkan · CUDA / CPU | 实机完整验证 |
+| **macOS (Apple Silicon)** | `PixelMaster-<version>-macos-arm64.tar.gz` | Metal · CoreML / CPU | CI 自动构建 |
+| **Windows (x64)** | `PixelMaster-<version>-windows-x64.zip` | DX12 / Vulkan · CUDA / CPU | CI 自动构建 |
 
-On Linux, make the AppImage executable and run (add `--appimage-extract-and-run` if FUSE is unavailable):
+Linux 赋予执行权限后直接启动（无 FUSE 环境可加 `--appimage-extract-and-run`）：
 
 ```bash
 chmod +x PixelMaster-*-linux-x64.AppImage && ./PixelMaster-*-linux-x64.AppImage
 ```
 
-> Linux requires a working Vulkan driver and X11/Wayland session (`fontconfig` and Noto Sans CJK are recommended for CJK UI text).
+> Linux 运行需具备可用 Vulkan 驱动与图形会话（X11 / Wayland），建议安装 `fontconfig` 及 Noto Sans CJK 中文字体。
 
 ---
 
-## Build from source
+## 从源码构建
 
-Requires stable **Rust**, **LibRaw**, and standard native build tools:
+需要稳定版 **Rust**、**LibRaw** 及平台基础编译工具：
 
 ```bash
-# 1. Clone the repository
+# 1. 克隆仓库
 git clone https://github.com/chocotan/pixelmaster.git
 cd pixelmaster
 
-# 2. (Optional) Download the local AI model pack from Hugging Face
+# 2. （可选）从 Hugging Face 获取全套本地 AI 模型
 hf download chocotan2026/pixelmaster --local-dir .
 
-# 3. Build & launch the desktop workbench
+# 3. 编译并启动桌面端
 cargo run --release --locked
 ```
 
-Basic RAW decoding, global grading, cropping, and manual brush/heal tools work without downloading any models.
+基础 RAW 解码、全局调色、裁剪与手工画笔无需下载模型即可运行。
 
 <details>
-<summary><strong>System dependencies, build options, packaging &amp; environment variables</strong></summary>
+<summary><strong>系统依赖、常用构建/打包命令、模型目录与环境变量</strong></summary>
 
-### System dependencies
-- **Ubuntu / Debian**:
+### 系统依赖
+- **Ubuntu / Debian**：
   ```bash
   sudo apt install python3 build-essential cmake nasm pkg-config clang libclang-dev \
     libraw-dev libssl-dev libwayland-dev libxkbcommon-dev libx11-dev libxcb1-dev
   ```
-- **macOS**:
+- **macOS**：
   ```bash
   brew install libraw llvm pkgconf cmake
   ```
-- **Windows (x64)**: Install Visual Studio C++ Build Tools, LLVM (`libclang`), CMake, NASM, and LibRaw (set `LIBRAW_DIR` and `LIBCLANG_PATH`).
+- **Windows (x64)**：安装 Visual Studio C++ 构建工具、LLVM（`libclang`）、CMake、NASM 与 LibRaw（配置 `LIBRAW_DIR` 与 `LIBCLANG_PATH`）。
 
-### Useful commands
+### 常用命令
 ```bash
-# Launch with local retouch manifest support or open a folder / .pmn project directly
+# 启用本地精修清单启动，或直接指定照片目录 / .pmn 工程启动
 cargo run --release --locked --features local-retouch
 cargo run --release --locked -- /path/to/photos
-cargo run --release --locked -- /path/to/project.pmn
+cargo run --release --locked -- '/path/to/项目.pmn'
 
-# Verify release model inventory & SHA-256 pins
+# 校验发布模型清单与 SHA-256 锁定
 python3 scripts/fetch-release-models.py --dry-run
 
-# Package a self-contained release bundle (with or without bundled models)
+# 打包完整开箱即用发布包 / 轻量无模型开发包
 python3 scripts/package-desktop.py dev-local --bundle-models
 python3 scripts/package-desktop.py dev-local --no-bundle-models
 ```
 
-### Model directory layout &amp; environment variables
-PixelMaster checks `models/` next to the executable first, then at the repository root (mapped by [`config/model-paths.json`](config/model-paths.json) and SHA-256 pinned in [`config/model-manifest.json`](config/model-manifest.json), [`config/local-retouch.json`](config/local-retouch.json), and [`scripts/fetch-release-models.py`](scripts/fetch-release-models.py)):
+### 模型目录与环境变量
+程序优先读取可执行文件旁的 `models/`，其次读取仓库根目录 `models/`（路径映射由 [`config/model-paths.json`](config/model-paths.json) 管理，SHA-256 校验锁定在 [`config/model-manifest.json`](config/model-manifest.json)、[`config/local-retouch.json`](config/local-retouch.json) 与 [`scripts/fetch-release-models.py`](scripts/fetch-release-models.py)）：
 
 ```text
 models/
@@ -282,96 +282,96 @@ models/
 │   ├── {pm_landmark_142, pm_landmark_ext52, ai_color_match}.onnx
 │   └── {face_fluency_flow, body_condition, body_shaping, body_shaping_local}.onnx + *.template.bin
 ├── retouch/
-│   └── *.onnx + companion *.onnx.export.json / *.template.{bin,json}
-└── onnxruntime-gpu/lib/libonnxruntime.so (optional platform runtime)
+│   └── *.onnx + 配套 *.onnx.export.json / *.template.{bin,json}
+└── onnxruntime-gpu/lib/libonnxruntime.so（按平台可选）
 ```
 
-| Environment Variable | Purpose |
+| 环境变量 | 作用 |
 |---|---|
-| `PM_MODELS` / `PM_RETOUCH_MODELS` | Override root model directory / parent directory containing `retouch/` |
-| `ORT_DYLIB_PATH` | Explicit path to `libonnxruntime` shared library |
-| `PM_AI_CACHE_DIR` | Custom AI analysis &amp; `.ort` optimized graph cache directory |
-| `PM_AI_CPU=1` | Force CPU inference for AI while keeping `wgpu` GPU rendering |
-| `PM_DESKTOP_VSYNC=1` / `PM_DESKTOP_TRACE=1` | Enable VSync presentation or real-time frame timing logs |
+| `PM_MODELS` / `PM_RETOUCH_MODELS` | 覆盖基础模型根目录 / 包含 `retouch/` 的精修模型父目录 |
+| `ORT_DYLIB_PATH` | 显式指定 `libonnxruntime` 动态库路径 |
+| `PM_AI_CACHE_DIR` | 自定义 AI 分析与 `.ort` 优化图缓存目录 |
+| `PM_AI_CPU=1` | 强制 AI 使用 CPU 推理（保留 `wgpu` GPU 渲染） |
+| `PM_DESKTOP_VSYNC=1` / `PM_DESKTOP_TRACE=1` | 开启 VSync 同步或输出实时帧计时日志 |
 
 </details>
 
 <details>
-<summary><strong>Keyboard shortcuts</strong></summary>
+<summary><strong>常用快捷键</strong></summary>
 
 <br>
 
-| Shortcut | Action |
+| 快捷键 | 作用 |
 |---|---|
-| `Ctrl + O` / `Ctrl + S` / `Ctrl + E` | Import photos / Save `.pmn` project / Export |
-| `Ctrl + Z` / `Ctrl + Shift + Z` (or `Ctrl + Y`) | Undo / Redo |
-| `Ctrl + 0` / `Ctrl + 1` / `Ctrl + ±` | Fit to window / 100% view / Zoom |
-| `Ctrl + Shift + S` | Sync grading &amp; curve adjustments across photos |
-| `←` / `→` | Previous / Next photo |
-| `C` / `E` / `O` / `[` `]` | Crop / Focus exposure / Toggle mask overlay / Brush size |
-| Hold `\` / `Enter` / `Esc` | Hold for before-original / Confirm tool / Cancel |
+| `Ctrl + O` / `Ctrl + S` / `Ctrl + E` | 导入图片 / 保存 `.pmn` 工程 / 导出 |
+| `Ctrl + Z` / `Ctrl + Shift + Z`（或 `Ctrl + Y`） | 撤销 / 重做 |
+| `Ctrl + 0` / `Ctrl + 1` / `Ctrl + ±` | 适应窗口 / 100% 原始尺寸 / 缩放 |
+| `Ctrl + Shift + S` | 跨照片同步调色与曲线配置 |
+| `←` / `→` | 切换上一张 / 下一张照片 |
+| `C` / `E` / `O` / `[` `]` | 构图裁剪 / 聚焦曝光滑杆 / 蒙版红膜 / 调整笔刷大小 |
+| 按住 `\` / `Enter` / `Esc` | 按住查看原图 / 确认工具或构图 / 取消当前操作 |
 
 </details>
 
 <details>
-<summary><strong>Workspace architecture &amp; ML documentation</strong></summary>
+<summary><strong>工作区架构与模型训练文档</strong></summary>
 
-### Native Rust workspace (8 core crates)
+### 原生 Rust 工作区（8 个核心 Crate）
 
 ```text
   RAW / Image / .pmn
          │
          ▼
-  pm-domain · pm-engine · pm-cache    ── LibRaw decode, DCP color, projects & persistent cache
+  pm-domain · pm-engine · pm-cache    ── LibRaw 解码、DCP 色彩、工程与持久化缓存
          │
          ▼
-  pm-render-contract · pm-gpu-engine  ── Single-source WGSL ABI, wgpu viewport & tiled export
+  pm-render-contract · pm-gpu-engine  ── 单源 WGSL ABI 契约、wgpu 实时视口与分块导出
          │
          ▼
-  pm-ai                               ── ONNX Runtime pool, semantic analysis & warp solvers
+  pm-ai                               ── ONNX Runtime 推理池、多模型语义分析与形变求解
          │
          ▼
-  pm-sdk                              ── Headless GUI-free photo session & pipeline orchestration
+  pm-sdk                              ── 无 GUI 依赖的无头照片会话、精修与管线编排
          │
          ▼
-  pm-desktop                          ── Native egui / winit cross-platform darkroom workbench
+  pm-desktop                          ── 原生 egui / winit 跨平台暗室工作台
 ```
 
-- **Technical documentation**: [`docs/README.md`](docs/README.md) ([UI sessions](docs/technical/ui-sessions.md), [inference pipeline](docs/technical/inference-pipeline.md), [phase-one verification](docs/technical/phase-one.md)).
-- **Model contracts &amp; open training guides**: [`ml/README.md`](ml/README.md) and [`ml/models/`](ml/models/) (repository rules in [`AGENTS.md`](AGENTS.md); this git repo never ships images, private labels, or model weights).
-- **Official website**: [`website/`](website/index.html) (auto-deployed to [pixmaster.art](https://pixmaster.art/) via GitHub Pages).
+- **公开技术文档**：[`docs/README.md`](docs/README.md)（[照片会话与工具接入](docs/technical/ui-sessions.md) · [推理管线设计](docs/technical/inference-pipeline.md) · [原生一期验收方法](docs/technical/phase-one.md)）。
+- **模型合同与公开训练指引**：[`ml/README.md`](ml/README.md) 与 [`ml/models/`](ml/models/)；项目目录规范见 [`AGENTS.md`](AGENTS.md)。本源码仓库不包含原始图片、私有标注或模型权重。
+- **官方网站源码**：[`website/`](website/index.html)（推送 `main` 时自动部署至 [pixmaster.art](https://pixmaster.art/)）。
 
 </details>
 
 ---
 
-## License &amp; credits
+## 开源协议与致谢
 
-PixelMaster Studio source code is licensed under **[GNU General Public License v3.0 (GPL-3.0)](LICENSE)**. Additional third-party notices: [algorithm-MIT.txt](docs/technical/licenses/algorithm-MIT.txt) · [icons-ISC.txt](docs/technical/licenses/icons-ISC.txt) · [lensfun-CC-BY-SA-3.0.txt](docs/technical/licenses/lensfun-CC-BY-SA-3.0.txt).
+本项目源代码采用 **[GNU General Public License v3.0 (GPL-3.0)](LICENSE)**。补充第三方许可声明：[algorithm-MIT.txt](docs/technical/licenses/algorithm-MIT.txt) · [icons-ISC.txt](docs/technical/licenses/icons-ISC.txt) · [lensfun-CC-BY-SA-3.0.txt](docs/technical/licenses/lensfun-CC-BY-SA-3.0.txt)。
 
-No model weights are bundled in this source repository. Separately downloaded third-party pretrained models remain subject to their respective upstream licenses:
+源码仓库不附带任何模型权重；单独下载的第三方预训练模型各自遵循原有上游协议与使用条款：
 
 <details>
-<summary><strong>Third-party pretrained model licenses</strong></summary>
+<summary><strong>查看第三方预训练模型许可表</strong></summary>
 
 <br>
 
-| Pretrained Model | Size | Role | Upstream Project | Upstream License / Terms |
+| 第三方预训练模型 | 大小 | 用途 | 上游项目 | 上游协议 / 使用条款 |
 |---|---|---|---|---|
-| `scrfd_2.5g_bnkps.onnx` | 3.1 MB | Face detection | [InsightFace (SCRFD)](https://github.com/deepinsight/insightface/tree/master/detection/scrfd) | Code MIT; pretrained weights under InsightFace non-commercial research terms |
-| `person_detector_dfine_s_obj2coco_fp16_folded.onnx` | 20.2 MB | Person detection | [D-FINE](https://github.com/Peterande/D-FINE) | Code Apache-2.0; upstream pretrained weight terms apply |
-| `pose_rtmpose_m_body7_256x192_min4_fp16_folded.onnx` | 25.9 MB | Human pose estimation | [OpenMMLab RTMPose](https://github.com/open-mmlab/mmpose/tree/main/projects/rtmpose) | Code Apache-2.0; Body7 dataset licenses apply (incl. non-commercial restrictions) |
-| `rawnind_bayer.onnx` | 29.6 MB | Bayer RAW AI denoise | [darktable-ai (RawNIND UtNet2)](https://github.com/darktable-org/darktable-ai/tree/master/models/rawdenoise-nind) | **GPL-3.0** (dataset CC BY 4.0 / CC0) |
-| `xtrans-fast.onnx` / `xtrans-best.onnx` | 4.7 / 19.4 MB | Fujifilm X-Trans AI demosaic &amp; denoise | [Greycard / CalibRaw](https://github.com/Duecki1/CalibRaw) | **GPL-3.0-or-later** |
-| `inpaint_lama.onnx` | 101.4 MB | AI structural inpainting | [Big-LaMa](https://github.com/advimman/lama) | **Apache-2.0** |
-| `sam2_hiera_tiny_{encoder,decoder}.onnx` | 76.2 MB | Interactive object segmentation | [Meta SAM 2](https://github.com/facebookresearch/sam2) | **Apache-2.0** |
-| `depth_anything_v2_small.onnx` | 25.7 MB | Monocular depth estimation | [Depth Anything V2](https://github.com/DepthAnything/Depth-Anything-V2) | **Apache-2.0** |
+| `scrfd_2.5g_bnkps.onnx` | 3.1 MB | 人脸检测 | [InsightFace (SCRFD)](https://github.com/deepinsight/insightface/tree/master/detection/scrfd) | 代码 MIT；预训练权重遵循 InsightFace 非商业研究条款 |
+| `person_detector_dfine_s_obj2coco_fp16_folded.onnx` | 20.2 MB | 人物检测 | [D-FINE](https://github.com/Peterande/D-FINE) | 代码 Apache-2.0；预训练权重遵循上游项目条款 |
+| `pose_rtmpose_m_body7_256x192_min4_fp16_folded.onnx` | 25.9 MB | 人体姿态估计 | [OpenMMLab RTMPose](https://github.com/open-mmlab/mmpose/tree/main/projects/rtmpose) | 代码 Apache-2.0；Body7 各训练集条款分别适用（含非商业研究限制） |
+| `rawnind_bayer.onnx` | 29.6 MB | Bayer RAW AI 降噪 | [darktable-ai (RawNIND UtNet2)](https://github.com/darktable-org/darktable-ai/tree/master/models/rawdenoise-nind) | **GPL-3.0**（数据集 CC BY 4.0 / CC0） |
+| `xtrans-fast.onnx` / `xtrans-best.onnx` | 4.7 / 19.4 MB | Fujifilm X-Trans 联合 AI 去马赛克与降噪 | [Greycard / CalibRaw](https://github.com/Duecki1/CalibRaw) | **GPL-3.0-or-later** |
+| `inpaint_lama.onnx` | 101.4 MB | AI 结构重建修复 | [Big-LaMa](https://github.com/advimman/lama) | **Apache-2.0** |
+| `sam2_hiera_tiny_{encoder,decoder}.onnx` | 76.2 MB | AI 交互式选物分割 | [Meta SAM 2](https://github.com/facebookresearch/sam2) | **Apache-2.0** |
+| `depth_anything_v2_small.onnx` | 25.7 MB | 单目深度估计（辅助去路人） | [Depth Anything V2](https://github.com/DepthAnything/Depth-Anything-V2) | **Apache-2.0** |
 
 </details>
 
 ---
 
-## Star history
+## Star 趋势
 
 <p align="center">
   <a href="https://star-history.com/#chocotan/pixelmaster&Date">
