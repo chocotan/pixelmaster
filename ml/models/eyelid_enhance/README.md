@@ -1,15 +1,13 @@
-# `eyelid_enhance` — AI 双眼皮 模型训练指南
+# `eyelid_enhance` — AI 双眼皮（双阶段现役合同与通用训练指南）
 
 | 属性 | 说明 |
 |---|---|
-| 模型标识 | `eyelid_enhance` |
-| 中文功能 | AI 双眼皮（上眼睑自然褶皱生成） |
+| 模型标识 | `eyelid_enhance`（现役由 `eyelid_generator.onnx` + `eyelid_remover.onnx` + `eyelid_gen.template.bin` 协同完成） |
+| 中文功能 | AI 双眼皮（上眼睑自然褶皱生成与原褶皱预处理） |
 | 所属类别 | 眼睛增强 |
-| 通用训练架构 | `RetouchUNetV2`，4 级下采样；这是自备成对数据的训练配方 |
-| 输入张量 | `[N, 4, 256, 256]` `float32`，RGB + mask 范围 `[0,1]` |
-| 输出张量 | `[N, 3, 256, 256]` `float32` 原始 RGB 端点；输出端 `mask == 0` 严格直通，展示前裁到 `[0,1]` |
-| ONNX 张量名 | `rgb_mask` → `rgb`（部署体积约 `6.33 MB`） |
-| 掩码与合成语义 | 运行时 `MaskMode::EyelidCrease` + `.native_hd_roi()` + `MaskSupportOnly`（含右眼镜像规范化） |
+| 现役张量合同 | `eyelid_generator.onnx`：输入 `rgb` `[1,3,256,256]` + `guide` `[1,1,256,256]` → 输出 `delta` / `y` `[1,3,256,256]`；`eyelid_remover.onnx`：输入 `rgb` `[1,3,512,512]` → 输出 `delta` / `y` `[1,3,512,512]` |
+| 公开通用配方 | `RetouchUNetV2` 4 通道 `[N,4,256,256]` → `[N,3,256,256]`（供自备成对数据参考） |
+| 校验清单 | 现役字节数与 SHA-256 见 [`config/local-retouch.json`](../../../config/local-retouch.json) 与 [`scripts/fetch-release-models.py`](../../../scripts/fetch-release-models.py) |
 
 ## 1. 公共数据、官方获取方式与存放位置
 

@@ -8,11 +8,13 @@ type Tap = (usize, usize, f32);
 const BODY_SKIN: usize = LocalToneSemantic::BodySkin as usize;
 const ALL_SKIN: usize = LocalToneSemantic::AllSkin as usize;
 const CLOTHES: usize = LocalToneSemantic::Clothes as usize;
+const HAIR: usize = LocalToneSemantic::Hair as usize;
 const PERSON: usize = LocalToneSemantic::WholePerson as usize;
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(super) struct ClippedEdges {
     pub left: bool,
+    pub top: bool,
     pub right: bool,
     pub bottom: bool,
 }
@@ -20,12 +22,18 @@ pub(super) struct ClippedEdges {
 impl ClippedEdges {
     pub(super) fn include(&mut self, body: [u32; 4], garment: [u32; 4]) {
         self.left |= garment[0] < body[0];
+        self.top |= garment[1] < body[1];
         self.right |= garment[2] > body[2];
         self.bottom |= garment[3] > body[3];
     }
 
     pub(super) fn any(self) -> bool {
-        self.left || self.right || self.bottom
+        self.left || self.top || self.right || self.bottom
+    }
+
+    /// True when side or top edges clipped (requires whole-person / hair / limb growth, not only bottom garment).
+    pub(super) fn has_person_clip(self) -> bool {
+        self.left || self.top || self.right
     }
 }
 
@@ -45,6 +53,7 @@ pub(super) fn expanded_rect(
     } else {
         0
     };
+    let expand_top = if crossed.top { h.div_ceil(3) } else { 0 };
     let expand_right = if crossed.right {
         w
     } else if crossed.bottom {
@@ -61,7 +70,7 @@ pub(super) fn expanded_rect(
     };
     [
         left.saturating_sub(expand_left),
-        top,
+        top.saturating_sub(expand_top),
         right.saturating_add(expand_right).min(image_w),
         bottom.saturating_add(expand_bottom).min(image_h),
     ]
@@ -111,12 +120,34 @@ impl PersonCrop {
         Ok(self.task_coverage(0, x, y)?.min(self.task_coverage(3, x, y)?))
     }
 
-    /// Detect when a person's garment or outstretched limbs exit the tight pose crop on the
-    /// bottom (seated dress/skirt) or left/right edges (wide ballgown, cape, extended arms).
+    fn hair_coverage(&self, x: Tap, y: Tap) -> Result<f32> {
+        Ok(self.task_coverage(2, x, y)?.min(self.task_coverage(3, x, y)?))
+    }
+
+    /// Detect when a person's garment, hair/headdress, or outstretched limbs exit the tight pose crop on
+    /// top, bottom (seated dress/skirt), or left/right edges (wide ballgown, cape, extended arms).
     pub(super) fn clipped_edges(&self, image_w: u32, image_h: u32) -> Result<ClippedEdges> {
         let [left, top, right, bottom] = self.rect;
         let (w, h) = (right - left, bottom - top);
         let mut crossed = ClippedEdges::default();
+
+        if top > 0 {
+            let y = self.geometry.output_axis(0, h, self.out_height, true)?;
+            let mut run = 0;
+            let needed = w.div_ceil(6);
+            for col in 0..w {
+                let x = self.geometry.output_axis(col, w, self.out_width, false)?;
+                if self.person_coverage(x, y)? >= 0.5 {
+                    run += 1;
+                    if run >= needed {
+                        crossed.top = true;
+                        break;
+                    }
+                } else {
+                    run = 0;
+                }
+            }
+        }
 
         if bottom < image_h {
             let y = self.geometry.output_axis(h - 1, h, self.out_height, true)?;
@@ -185,7 +216,7 @@ impl PersonCrop {
     ) -> Result<()> {
         let [left, top, right, bottom] = self.rect;
         let [x0, y0, x1, edge] = original;
-        let has_side_clip = crossed.left || crossed.right;
+        let has_side_clip = crossed.has_person_clip();
         let start = if has_side_clip {
             top
         } else {
@@ -236,6 +267,11 @@ impl PersonCrop {
                     && px >= x0
                     && px < x1
                     && masks[CLOTHES] >= 128;
+                let on_top = crossed.top
+                    && row == y0
+                    && px >= x0
+                    && px < x1
+                    && masks[PERSON] >= 128;
                 let on_left = crossed.left
                     && px == x0
                     && row >= y0
@@ -246,7 +282,7 @@ impl PersonCrop {
                     && row >= y0
                     && row < edge
                     && masks[PERSON] >= 128;
-                if on_bottom || on_left || on_right {
+                if on_bottom || on_top || on_left || on_right {
                     pending.push_back(i);
                 }
             }
@@ -331,6 +367,12 @@ impl PersonCrop {
                     let skin_add = ((skin_raw as f32 * top_fade).round() as u8).min(person_add);
                     bank[base + BODY_SKIN] = bank[base + BODY_SKIN].max(skin_add);
                     bank[base + ALL_SKIN] = bank[base + ALL_SKIN].max(skin_add);
+                    if crossed.top {
+                        let hair_raw = quantize(self.hair_coverage(xs[col], ys[r_idx])? * own_w)
+                            .saturating_sub(other);
+                        let hair_add = ((hair_raw as f32 * top_fade).round() as u8).min(person_add);
+                        bank[base + HAIR] = bank[base + HAIR].max(hair_add);
+                    }
                 }
                 background[pixel] = background[pixel].min(1.0 - person_add as f32 / 255.0);
             }

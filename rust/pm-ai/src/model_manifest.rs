@@ -621,7 +621,13 @@ mod tests {
     #[test]
     fn embedded_manifest_is_valid_and_complete() {
         let manifest = manifest().unwrap();
-        assert_eq!(manifest.models.len(), 24);
+        assert_eq!(manifest.models.len(), 26);
+        assert!(manifest.models.iter().any(|model| {
+            model.id == "xtrans-fast" && !model.required && model.compliance.approval == "approved"
+        }));
+        assert!(manifest.models.iter().any(|model| {
+            model.id == "xtrans-best" && !model.required && model.compliance.approval == "approved"
+        }));
         assert!(manifest.models.iter().any(|model| {
             model.id == "ai-color-match" && !model.required && model.compliance.approval == "approved"
         }));

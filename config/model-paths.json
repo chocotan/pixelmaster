@@ -30,6 +30,20 @@
       "required": false,
       "manifestId": "rawnind-utnet2-bayer"
     },
+    "xtrans_fast": {
+      "category": "raw",
+      "filename": "xtrans-fast.onnx",
+      "path": "pretrained/raw/xtrans-fast.onnx",
+      "required": false,
+      "manifestId": "xtrans-fast"
+    },
+    "xtrans_best": {
+      "category": "raw",
+      "filename": "xtrans-best.onnx",
+      "path": "pretrained/raw/xtrans-best.onnx",
+      "required": false,
+      "manifestId": "xtrans-best"
+    },
     "inpaint_lama": {
       "category": "inpaint",
       "filename": "inpaint_lama.onnx",

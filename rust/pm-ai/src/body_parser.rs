@@ -32,6 +32,8 @@ const STD: [f32; 3] = [0.229, 0.224, 0.225];
 const BACKGROUND_CHANNEL: usize = LocalToneSemantic::Background as usize;
 const PERSON_BOX_PROB_THRESHOLD: f32 = 0.5;
 const PERSON_ROI_MARGIN_RATIO: f64 = 0.08;
+const SINGLE_PERSON_CROP_AREA_THRESHOLD: f64 = 0.35;
+const SINGLE_PERSON_CROP_MIN_SIDE_PX: f64 = 16.0;
 const MASK_BINARY_THRESHOLD: u8 = 128;
 const CHAMFER_ORTHO_COST: u16 = 3;
 const CHAMFER_DIAG_COST: u16 = 4;
@@ -210,16 +212,38 @@ impl BodyParser {
             }
             return Ok(parsed);
         }
-        // Single-person photos can parse the full frame once with zero cropping loss.
+        // Single-person photos with a full-sized subject parse the full frame once with zero
+        // cropping loss. When a lone person occupies a small share of a scenic/wide frame (<35%
+        // area), zoom into their D-FINE person ROI via `parse_slot_crop` (8% base margin +
+        // 4-edge clipped-border expansion) so fine 29-class anatomy gets full model resolution.
         // When multiple faces exist, never assign a full-frame crop to a single matched pose
         // (which could belong to a small background passerby and steal the main subject's body).
         if faces.len() + headless.len() <= 1 {
-            parsed.crops[0] = Some(
-                frame
-                    .filter(|c| c.rect == [0, 0, iw, ih])
-                    .map(Ok)
-                    .unwrap_or_else(|| self.parse_frame(img))?,
-            );
+            let single_pose = selected.first().copied().or_else(|| headless.first().copied());
+            let small_single_roi = single_pose.and_then(|pose| {
+                let garment_bbox = garments
+                    .iter()
+                    .find(|(body, _)| *body == pose.bbox)
+                    .map_or(pose.bbox, |(_, garment)| *garment);
+                (should_crop_single_person(pose.bbox, iw, ih)
+                    && should_crop_single_person(garment_bbox, iw, ih))
+                .then_some((pose, garment_bbox))
+            });
+            if let Some((pose, garment_bbox)) = small_single_roi {
+                parsed.slot_anchors[0] = Some(instance_partition::SlotAnchor {
+                    pose_bbox: Some(pose.bbox),
+                    keypoints: Some(pose.keypoints),
+                    face_bbox: pose.face_index.and_then(|i| faces.get(i)).map(|f| f.bbox),
+                });
+                self.parse_slot_crop(img, pose.bbox, garment_bbox, 0, &mut parsed)?;
+            } else {
+                parsed.crops[0] = Some(
+                    frame
+                        .filter(|c| c.rect == [0, 0, iw, ih])
+                        .map(Ok)
+                        .unwrap_or_else(|| self.parse_frame(img))?,
+                );
+            }
             if let Some(pose) = selected.first() {
                 parsed.slot_face_indices[0] = pose.face_index.unwrap() as i32;
                 parsed.neck_owned[0] = true;
@@ -349,7 +373,7 @@ impl BodyParser {
                         "pose": bbox,
                         "before": crop.rect,
                         "after": wider,
-                        "edges": { "left": crossed.left, "right": crossed.right, "bottom": crossed.bottom },
+                        "edges": { "left": crossed.left, "top": crossed.top, "right": crossed.right, "bottom": crossed.bottom },
                     })
                 });
                 let extra = self
@@ -723,6 +747,23 @@ impl ParsedPersons {
             legacy: self.legacy,
         })
     }
+}
+
+fn should_crop_single_person(bbox: [f32; 4], iw: u32, ih: u32) -> bool {
+    if iw == 0 || ih == 0 || !bbox.iter().all(|v| v.is_finite()) || bbox[2] <= bbox[0] || bbox[3] <= bbox[1] {
+        return false;
+    }
+    let fw = iw as f64;
+    let fh = ih as f64;
+    let x0 = (bbox[0] as f64).clamp(0.0, fw);
+    let y0 = (bbox[1] as f64).clamp(0.0, fh);
+    let x1 = (bbox[2] as f64).clamp(0.0, fw);
+    let y1 = (bbox[3] as f64).clamp(0.0, fh);
+    let bw = x1 - x0;
+    let bh = y1 - y0;
+    bw >= SINGLE_PERSON_CROP_MIN_SIDE_PX
+        && bh >= SINGLE_PERSON_CROP_MIN_SIDE_PX
+        && (bw * bh) / (fw * fh) < SINGLE_PERSON_CROP_AREA_THRESHOLD
 }
 
 fn person_rect(bbox: [f32; 4], iw: u32, ih: u32) -> Result<[u32; 4]> {
@@ -1184,6 +1225,29 @@ mod tests {
         let geometry = CropGeometry::new(116, 928).unwrap();
         assert_eq!(geometry.resized_hw, [1024, 128]);
         assert_eq!(geometry.pad_ltrb, [320, 0, 320, 0]);
+    }
+
+    #[test]
+    fn single_person_small_roi_gate_and_top_clip_expansion() {
+        // Scenic lone person (~9% area) triggers high-res ROI crop; close-up portrait (~48%) stays full-frame.
+        assert!(should_crop_single_person([600.0, 300.0, 900.0, 780.0], 1600, 1000));
+        assert!(!should_crop_single_person([200.0, 50.0, 1000.0, 950.0], 1600, 1000));
+        // Degenerate / tiny boxes stay on full-frame path.
+        assert!(!should_crop_single_person([10.0, 10.0, 20.0, 20.0], 1600, 1000));
+        assert!(!should_crop_single_person([f32::NAN, 0.0, 100.0, 100.0], 1600, 1000));
+
+        // Top-edge clipping expands upward by ceil(h/3) and clamps cleanly at 0.
+        let top_clip = garment::ClippedEdges { top: true, ..Default::default() };
+        assert!(top_clip.any() && top_clip.has_person_clip());
+        assert_eq!(garment::expanded_rect([400, 200, 600, 500], top_clip, 1600, 1000), [400, 100, 600, 500]);
+        assert_eq!(garment::expanded_rect([400, 40, 600, 340], top_clip, 1600, 1000), [400, 0, 600, 340]);
+
+        // Clipped-edge detector flags top edge when person reaches y=0 inside a non-border crop.
+        let c_mid = crop([400, 200, 600, 500], [0.0, 0.0, 10.0, 10.0], 2);
+        let edges_mid = c_mid.clipped_edges(1600, 1000).unwrap();
+        assert!(edges_mid.top && edges_mid.left && edges_mid.right);
+        let c_top = crop([400, 0, 600, 500], [0.0, 0.0, 10.0, 10.0], 2);
+        assert!(!c_top.clipped_edges(1600, 1000).unwrap().top);
     }
 
     #[test]

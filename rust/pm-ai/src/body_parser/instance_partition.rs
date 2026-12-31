@@ -300,7 +300,7 @@ impl OwnershipMap {
                     &mut g_cloth,
                     None,
                 )?;
-                let has_side_clip = crossed.left || crossed.right;
+                let has_side_clip = crossed.has_person_clip();
                 let g_metric: &[f32] = if has_side_clip { &g_person } else { &g_cloth };
                 let reachable = trace_reachable_garment(
                     orig_rect,
@@ -887,7 +887,7 @@ fn trace_reachable_garment(
     let mut visited = vec![false; n];
     let [ox0, oy0, ox1, oy1] = orig_rect;
     let [ex0, ey0, ex1, ey1] = extra_rect;
-    let has_side_clip = crossed.left || crossed.right;
+    let has_side_clip = crossed.has_person_clip();
     let start_y = if has_side_clip {
         ey0
     } else {
@@ -899,6 +899,7 @@ fn trace_reachable_garment(
     let gy_in = |gy: u32| grid_py[gy as usize] >= oy0 && grid_py[gy as usize] < oy1;
     let gx_lo = (0..gw).find(|&gx| gx_in(gx));
     let gx_hi = (0..gw).rev().find(|&gx| gx_in(gx));
+    let gy_lo = (0..gh).find(|&gy| gy_in(gy));
     let gy_hi = (0..gh).rev().find(|&gy| gy_in(gy));
 
     let mut queue = VecDeque::new();
@@ -920,6 +921,10 @@ fn trace_reachable_garment(
                 && gy_hi == Some(gy)
                 && gx_in(gx)
                 && primary_cloth[p] >= GARMENT_GROW_COV_MIN;
+            let on_top = crossed.top
+                && gy_lo == Some(gy)
+                && gx_in(gx)
+                && primary_person[p] >= GARMENT_GROW_COV_MIN;
             let on_left = crossed.left
                 && gx_lo == Some(gx)
                 && gy_in(gy)
@@ -928,7 +933,7 @@ fn trace_reachable_garment(
                 && gx_hi == Some(gx)
                 && gy_in(gy)
                 && primary_person[p] >= GARMENT_GROW_COV_MIN;
-            if on_bottom || on_left || on_right {
+            if on_bottom || on_top || on_left || on_right {
                 visited[p] = true;
                 queue.push_back((gx, gy));
             }

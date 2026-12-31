@@ -1,15 +1,15 @@
-# `face_parser` — 22 类面部语义解析
+# `face_parser` — 面部语义解析（26 通道现役合同 / 22 类公开配方）
 
 | 属性 | 说明 |
 |---|---|
-| 公开训练实现 | MSCAN 风格多尺度卷积注意力编码器 + FPN 解码器，从随机参数开始监督训练 |
-| 输入 | `input`，`[1,3,512,512]` `float32`，RGB/255 后减均值 `[0.485,0.456,0.406]`，除标准差 `[0.229,0.224,0.225]` |
-| 输出 | `output`，`[1,22,512,512]` `float32` 类别 logits，类别取通道 argmax |
+| 现役部署模型 | `models/custom/face_parser.onnx`（EfficientNet-B2 26 通道纯 FP32，无 `Erf` / `BN` / `IN` / `GN`） |
+| 现役张量合同 | 输入 `input` `[1,3,512,512]` RGB ImageNet 归一化 → 输出 `output` `[1,26,512,512]`（`0..22` softmax 语义类 + `22..26` 独立 sigmoid：睫毛、鼻孔、胡须、颈肩外延皮肤） |
+| 公开训练实现 | `ml/train/train_face_parsing.py`（MSCAN 风格多尺度卷积注意力编码器 + FPN 解码器，22 类基础配方） |
 | 本地准备集 | `ml/data/models/face_parsing/prepared/`，沿用现有入口默认目录 |
 | 新运行示例 | `ml/runs/face_parser/manual-v1/` |
 | 本地导出 | `ml/exports/custom/face_parser.onnx` |
 
-该实现提供通用训练方法与张量接口，不声明与任何现有权重的网络结构或效果相同。
+现役模型字节数与 SHA-256 校验值以 [`config/model-manifest.json`](../../../config/model-manifest.json) 为准；下方公开训练脚本提供通用 22 类监督流程，不声明与现役权重结构完全相同。
 
 ## 1. 公共数据、官方获取方式与命名
 

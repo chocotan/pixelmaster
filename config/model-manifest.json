@@ -1,6 +1,6 @@
 {
   "schemaVersion": 1,
-  "reviewedAt": "2026-12-30",
+  "reviewedAt": "2026-12-31",
   "policy": {
     "productionApproval": "基础模型使用 models 中的 artifact 和 compliance，精修按预设在 retouchReleases 登记 model、reportFilename 和 report。发布前核对分发许可、文件大小和 SHA-256。仅供开发的模型不随安装包分发。",
     "developmentApproval": "第三方开源预训练模型严格遵循各自上游原始开源协议与权重条款。",
@@ -467,17 +467,17 @@
     {
       "id": "face-parser",
       "filename": "face_parser.onnx",
-      "task": "自训练 MobileNetV3-Large 22+4 分头轻量面部语义解析（FP32 无 Erf/BN）",
+      "task": "自训练 EfficientNet-B2 26通道纯FP32面部语义解析（22+4分头，无Erf/BN/IN/GN）",
       "required": true,
       "source": {
-        "project": "PixelMaster FaceParsing-Lite-26",
-        "revision": "w05-local5090-v1-r3",
+        "project": "PixelMaster FaceParsing-EffB2-26",
+        "revision": "face_parser_effb2_26ch_r2_ep12",
         "url": "https://huggingface.co/chocotan2026/pixelmaster/resolve/main/models/custom/face_parser.onnx",
         "upstream": "repo:ml/train/train_face_parser.py"
       },
       "artifact": {
-        "bytes": 12945092,
-        "sha256": "8b5f48d5c5e10894222b1cd51c165cb2b9735edc82b7ead3038f5fa5d66af70c"
+        "bytes": 35006570,
+        "sha256": "2c7346e23b78134b72e049da4787bbe9e14c2ca79dfc479782d7d1efa76edc13"
       },
       "compliance": {
         "codeLicense": "Apache-2.0",
@@ -491,28 +491,28 @@
           "repo:ml/train/train_face_parser.py",
           "repo:ml/exports/face_parser/cpu_export_verification.json"
         ],
-        "notes": "固定 RGB NCHW 输入 input [1,3,512,512] float32，输出 output [1,26,512,512] float32。仅对 0..22 做 softmax，22..26 独立 sigmoid，依次为 eyelash、nostril、beard、other_skin。Erf=0，BN=0，GN=0，IN=0。"
+        "notes": "固定 RGB NCHW 输入 input [1,3,512,512] float32，输出 output [1,26,512,512] float32。仅对 0..22 做 softmax，22..26 独立 sigmoid，依次为 eyelash、nostril、beard、other_skin。FP32 33.38 MiB，Erf=0，BN=0，GN=0，IN=0，ORT 1.80e-5，CPU 6T p50 22.0 ms，face_blemish_50 mIoU 0.9183 (p10 0.8803)，test191 mIoU 0.7258，L2 SDK 7/7 PASS。"
       }
     },
     {
       "id": "body-parser",
       "filename": "body_parser.onnx",
-      "task": "DINOv2-B/DPT v5 29类人体语义与4任务修图蒙版（FP32 letterbox）",
+      "task": "DINOv2-Small/DPT 29类人体语义与4任务修图蒙版（纯FP32 768x576 letterbox，无Erf/BN/IN/GN）",
       "required": true,
       "source": {
-        "project": "PixelMaster body-parsing-v5 D3 research candidate",
-        "revision": "5ec2f9c508ed427a9ef69ee054bff7b4467d8df0",
+        "project": "PixelMaster body-parsing-dinov2-small-768",
+        "revision": "body_parser_dinov2_small_768_v3_30k_r2_pass_ep04",
         "url": "https://huggingface.co/chocotan2026/pixelmaster/resolve/main/models/custom/body_parser.onnx",
         "upstream": "https://github.com/facebookresearch/dinov2"
       },
       "artifact": {
-        "bytes": 95551113,
-        "sha256": "4aa3d5e16cfa4c641f157389fafce51e219445154a79d07aafe8b0ff867fd912"
+        "bytes": 97818148,
+        "sha256": "027d7889377df7d6fa198c431a525fcf6431cafe288af75d909d63eeb9ad34fa"
       },
       "compliance": {
         "codeLicense": "GPL-3.0-or-later; DINOv2 backbone Apache-2.0",
         "modelLicense": "Research candidate; underlying dataset and teacher terms apply",
-        "trainingData": "9471准备样本（9013训练）：PPR10K、CRHD-3K、EasyPortrait、ATR、CIHP、LIP、CelebAMask-HQ及少量FiveK/本地RAW",
+        "trainingData": "30K 本地多源人像与场景训练集（PPR10K、EasyPortrait、ATR、CIHP、LIP、CelebAMask-HQ、FiveK 及 2K 合成专库，Sapiens2-1B Goliath-29 蒸馏）",
         "trainingDataLicense": "各发布方条款；未声明独立商用或数据再分发许可",
         "commercialUse": "blocked",
         "redistribution": "review_required",
@@ -524,7 +524,7 @@
           "https://github.com/switchablenorms/CelebAMask-HQ",
           "https://data.csail.mit.edu/graphics/fivek/"
         ],
-        "notes": "研究接入（91.12MiB INT8-folded 单文件无外置权重，由 351.62MiB FP32 近无损折叠压缩 -260.5MiB）。固定 RGB NCHW [1,3,1024,768] 等比 letterbox，输出 semantic_logits [1,29,512,384] 与 task_logits [1,4,512,384]，内嵌 Platt 校准与合同元数据；CUDA 禁用 TF32。bokeh_50 mIoU 0.8284 (Δ-0.0063)，test191 0.6662 (Δ-0.0003)，L2 SDK 6/6 PASS。"
+        "notes": "纯 FP32 93.29 MiB 单文件无外置权重（Erf=0，BN=0，IN=0，GN=0，ORT 7.36e-5）。输入 rgb [1,3,768,576] 等比 letterbox，输出 semantic_logits [1,29,384,288] 与 task_logits [1,4,384,288]，内嵌 Platt 校准与合同元数据，配合 Rust 端小占比人物自动局部放大融合。bokeh_passerby_50 mIoU 0.8517 (+0.0233)，CPU 6T p50 171.35 ms (较旧版 2887.57 ms 提速 16.8x)，L1+L2 SDK 6/6 全绿 PASS。"
       }
     },
     {
@@ -889,22 +889,22 @@
     {
       "id": "ai-color-match",
       "filename": "ai_color_match.onnx",
-      "task": "离线空间语义 AI 追色（17³ 3D LUT + 8×16×16×12 双边仿射网格，PETAL 风格蒸馏 + TST100K/实拍联合训练）",
+      "task": "离线空间语义 AI 追色（MobileNetV3-Large + 17³ 3D LUT + 8×16×16×12 双边仿射网格，纯 Lightroom TST100K 预设解耦训练）",
       "required": false,
       "source": {
         "project": "PixelMaster SpatialColorMatchNet",
-        "revision": "ai_color_match_v1_r3",
+        "revision": "ai_color_match_lr100k_v5",
         "url": "https://huggingface.co/chocotan2026/pixelmaster/resolve/main/models/custom/ai_color_match.onnx",
         "upstream": "repo:ml/models/ai_color_match/README.md"
       },
       "artifact": {
-        "bytes": 7209311,
-        "sha256": "a7bb2bba0d49a9f193ed5f6ba5f2115c13179386be5f10d2c39c1f370ff34221"
+        "bytes": 16776035,
+        "sha256": "7e26a4aeeb3c991f4911fe2747125cd3307346cd37cd8d5ae6a8911aa9893b3d"
       },
       "compliance": {
         "codeLicense": "MIT",
         "modelLicense": "non-commercial open-source",
-        "trainingData": "TST100K + MIT-Adobe FiveK + PixelMaster catalog.sqlite + PETAL style distillation",
+        "trainingData": "ToneStyle/TST100K (pure Adobe Lightroom triplets, zero PETAL) + ToneStyle/TST2K holdout",
         "trainingDataLicense": "non-commercial research / open-source datasets",
         "commercialUse": "non_commercial",
         "redistribution": "allowed_non_commercial",
@@ -913,7 +913,65 @@
           "repo:ml/tasks/ai_color_match/README.md",
           "repo:openspec/changes/ai-color-match-spatial-lut/design.md"
         ],
-        "notes": "双输入 source/ref [1,3,256,256] sRGB -> delta_lut [1,3,17,17,17] + bilateral_grid [1,12,8,16,16]，FP32 6.875 MiB，Erf=BN=IN=GN=0，自参照严格恒等 0.0。"
+        "notes": "双输入 source/ref [1,3,256,256] sRGB -> delta_lut [1,17,17,17,3] + bilateral_grid [1,8,16,16,12]，FP32 16.00 MiB (MobileNetV3-Large + 48 基 LUT)，Erf=BN=IN=GN=0，自参照严格恒等 0.0，CPU 6T p50 3.45 ms。"
+      }
+    },
+    {
+      "id": "xtrans-fast",
+      "filename": "xtrans-fast.onnx",
+      "task": "Fujifilm X-Trans 1ch 6x6 RAW AI joint demosaic and denoise (Greycard Fast)",
+      "required": false,
+      "source": {
+        "project": "Greycard / CalibRaw X-Trans Denoise",
+        "revision": "greycard-fast-1",
+        "url": "https://huggingface.co/Duecki/CalibRaw-Artifacts/resolve/d602d7c85d44ec9ac598c9c689b3300fa84243b9/models/greycard/greycard-fast-1.zip",
+        "upstream": "Greycard"
+      },
+      "artifact": {
+        "bytes": 4959937,
+        "sha256": "ee4100d7899ee523b73b4c1dcc874455d088969ef04484f3c6f7b3fd34a0138f"
+      },
+      "compliance": {
+        "codeLicense": "GPL-3.0-or-later",
+        "modelLicense": "GPL-3.0-or-later",
+        "trainingData": "Greycard X-Trans RAW dataset",
+        "trainingDataLicense": "open research",
+        "commercialUse": "allowed_with_gpl",
+        "redistribution": "allowed",
+        "approval": "approved",
+        "evidenceUrls": [
+          "https://github.com/Duecki1/CalibRaw"
+        ],
+        "notes": "Single-channel 6x6 X-Trans [1,1,672,672] -> [1,3,672,672] with Anscombe VST + 64px smoothstep overlap feather."
+      }
+    },
+    {
+      "id": "xtrans-best",
+      "filename": "xtrans-best.onnx",
+      "task": "Fujifilm X-Trans 1ch 6x6 RAW AI joint demosaic and denoise (Greycard Best)",
+      "required": false,
+      "source": {
+        "project": "Greycard / CalibRaw X-Trans Denoise",
+        "revision": "greycard-best-1",
+        "url": "https://huggingface.co/Duecki/CalibRaw-Artifacts/resolve/d602d7c85d44ec9ac598c9c689b3300fa84243b9/models/greycard/greycard-best-1.zip",
+        "upstream": "Greycard"
+      },
+      "artifact": {
+        "bytes": 20345043,
+        "sha256": "3b483e25841561db314c9f864df3c6179271a9c278f18bdf83e25d9ac02654f0"
+      },
+      "compliance": {
+        "codeLicense": "GPL-3.0-or-later",
+        "modelLicense": "GPL-3.0-or-later",
+        "trainingData": "Greycard X-Trans RAW dataset",
+        "trainingDataLicense": "open research",
+        "commercialUse": "allowed_with_gpl",
+        "redistribution": "allowed",
+        "approval": "approved",
+        "evidenceUrls": [
+          "https://github.com/Duecki1/CalibRaw"
+        ],
+        "notes": "High-quality X-Trans Greycard checkpoint [1,1,672,672] -> [1,3,672,672]."
       }
     }
   ]

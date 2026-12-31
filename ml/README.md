@@ -135,15 +135,19 @@ systemd-run --user --scope -p MemoryMax=30G -- \
 
 ## 现役模型说明索引
 
-模型目录与 `catalog.sqlite` / `comfy_pool/features/` 全链路统一使用规范英文命名；已退休的历史模型文档（如 `body_parsing_lite_v1..v3`、`body_parsing_convnext29`、`body_hlsmooth`、`lk`、`wg`、`qwc`、`sypt`、`body_blemish_deep` 及旧 8 个分部位皱纹文档）已移至本地 `ml/legacy/models/`。
+模型目录与 `catalog.sqlite` / `comfy_pool/features/` 全链路统一使用规范英文命名；已退休的历史模型文档（如 `body_parsing_lite_v1..v3`、`body_parsing_convnext29`、`clothes_wrinkle_coarse`、`clothes_wrinkle_detail`、`body_hlsmooth`、`lk`、`wg`、`qwc`、`sypt`、`body_blemish_deep` 及旧 8 个分部位皱纹文档）已归档至本地 `ml/legacy/models/`。
 
-### 语义解析与几何塑形
+### 语义解析、追色与几何塑形
 
 | 模型 | 功能 | 说明 |
 |---|---|---|
-| `face_parser` | 22 类面部语义解析 | [README](models/face_parser/README.md) |
-| `body_parser` | 29 类人体语义与四任务软蒙版 | [README](models/body_parser/README.md) |
-| `makeup_seg` | 面部妆容保护软概率分割 | [README](models/makeup_seg/README.md) |
+| `face_parser` | 26 通道面部语义解析（含 22 类公开配方） | [README](models/face_parser/README.md) |
+| `body_parser` | DINOv2-Small 29 类人体语义与四任务软蒙版 | [README](models/body_parser/README.md) |
+| `matting_refine` | 人像与发丝边缘精细抠图（`body_parser` 伴随） | [README](models/matting_refine/README.md) |
+| `person_role` | 多人角色分类与年龄段回归（`body_parser` 伴随） | [README](models/person_role/README.md) |
+| `scene_pet_seg` | 12 类环境场景与宠物语义分割（`body_parser` 伴随） | [README](models/scene_pet_seg/README.md) |
+| `pm_landmark_142` · `pm_landmark_ext52` | 194 点精细人脸关键点与 3D 头部姿态 | [README](models/pm_landmark_142/README.md) |
+| `ai_color_match` | 离线空间语义 AI 追色（3D LUT + 双边仿射网格） | [README](models/ai_color_match/README.md) |
 | `face_fluency_flow` | AI 面部轮廓流畅位移场 | [README](models/face_fluency_flow/README.md) |
 | `body_shaping` | AI 全身塑形位移场 | [README](models/body_shaping/README.md) |
 | `body_condition` | AI 塑形条件路由分类 | [README](models/body_condition/README.md) |
@@ -157,31 +161,32 @@ systemd-run --user --scope -p MemoryMax=30G -- \
 | `face_mole` | 祛痣 | [README](models/face_mole/README.md) |
 | `face_deoil` | 面部去油光 | [README](models/face_deoil/README.md) |
 | `face_textured_smooth` | 质感磨皮 | [README](models/face_textured_smooth/README.md) |
-| `face_neutral_gray` | 中性灰磨皮（平整 / 立体） | [README](models/face_neutral_gray/README.md) |
+| `face_neutral_gray` | 中性灰磨皮（平整 / 立体双模型） | [README](models/face_neutral_gray/README.md) |
 | `face_skin_unify` | 面部肤色统一 | [README](models/face_skin_unify/README.md) |
+| `face_contour_lighting` · `face_feature_lighting` | 面部轮廓与五官立体光影 | [轮廓](models/face_contour_lighting/README.md) · [五官](models/face_feature_lighting/README.md) |
 | `face_wrinkles` | 统一面部 8 区去皱（抬头/川字/眼周/鼻背/法令/脸颊/木偶/嘴周） | [README](models/face_wrinkles/README.md) |
 | `lip_wrinkles` | 去唇纹 | [README](models/lip_wrinkles/README.md) |
 | `eye_dark_circles` | 去黑眼圈 | [README](models/eye_dark_circles/README.md) |
 | `eye_bag` · `eye_aegyosal_seg` | 祛眼袋与卧蚕保留（双模型） | [主网](models/eye_bag/README.md) · [卧蚕分割](models/eye_aegyosal_seg/README.md) |
 | `eye_whiten` | 眼白净化 | [README](models/eye_whiten/README.md) |
 | `eye_redness` | 眼部去红血丝 | [README](models/eye_redness/README.md) |
-| `eyelid_enhance` | AI 双眼皮 | [README](models/eyelid_enhance/README.md) |
-| `glasses_glare` | 眼镜祛反光 | [README](models/glasses_glare/README.md) |
+| `eyelid_enhance` | AI 双眼皮（`eyelid_generator` + `eyelid_remover`） | [README](models/eyelid_enhance/README.md) |
+| `glasses_glare` | 眼镜祛反光（含 `glasses_gate` 佩戴门控） | [README](models/glasses_glare/README.md) |
 | `beard_stubble` · `beard_shadow` | 去胡渣与嘴角青黑 | [README](models/beard_stubble/README.md) · [README](models/beard_shadow/README.md) |
 | `makeup_removal` | 妆容减淡 | [README](models/makeup_removal/README.md) |
 | `plump` | 面部丰盈 | [README](models/plump/README.md) |
-| `neck_wrinkles` | 去颈纹 | [README](models/neck_wrinkles/README.md) |
-| `double_chin` | 去双下巴 | [README](models/double_chin/README.md) |
-| `jawline_enhance` | 下颌线增强 | [README](models/jawline_enhance/README.md) |
+| `neck_wrinkles` | 去颈纹（粗/细双模型） | [README](models/neck_wrinkles/README.md) |
+| `double_chin` | 去双下巴（折痕/阴影双模型） | [README](models/double_chin/README.md) |
+| `jawline_enhance` | 下颌线增强（正脸/侧脸/高清侧脸） | [README](models/jawline_enhance/README.md) |
 | `teeth_repair` | AI 补牙 / 牙齿修复 | [README](models/teeth_repair/README.md) |
 | `teeth_blemish` | 牙齿祛瑕疵 | [README](models/teeth_blemish/README.md) |
 | `teeth_edge` | 牙齿边缘补齐 | [README](models/teeth_edge/README.md) |
 
-### 头发、身体、手部与服装精修
+### 头发、身体、手足与服装精修
 
 | 模型 | 功能 | 说明 |
 |---|---|---|
-| `hair_smooth` | 头发柔顺 | [README](models/hair_smooth/README.md) |
+| `hair_smooth` | 头发柔顺（粗/细双模型） | [README](models/hair_smooth/README.md) |
 | `hair_gloss` | 头发光泽 | [README](models/hair_gloss/README.md) |
 | `hair_gray` | 白发变黑 | [README](models/hair_gray/README.md) |
 | `hair_part` | 填补发缝 | [README](models/hair_part/README.md) |
@@ -189,12 +194,15 @@ systemd-run --user --scope -p MemoryMax=30G -- \
 | `hair_col_pos` | 发色统一（+） | [README](models/hair_col_pos/README.md) |
 | `hair_col_neg` | 发色压暗 | [README](models/hair_col_neg/README.md) |
 | `hair_flyaway` | 去碎发 | [README](models/hair_flyaway/README.md) |
+| `body_skin_unify` | 身体肤色统一 | [README](models/body_skin_unify/README.md) |
 | `body_neutral_gray` | 身体中性灰磨皮 | [README](models/body_neutral_gray/README.md) |
 | `body_blemish` | 身体去瑕疵 | [README](models/body_blemish/README.md) |
 | `armpit_fold` | 去副乳 | [README](models/armpit_fold/README.md) |
 | `clavicle_enhance` | 锁骨增强 | [README](models/clavicle_enhance/README.md) |
+| `stretch_marks` | 祛妊娠纹 | [README](models/stretch_marks/README.md) |
 | `tattoo_remove` | AI 祛纹身 | [README](models/tattoo_remove/README.md) |
 | `hand_veins` | 手部去青筋 | [README](models/hand_veins/README.md) |
 | `hand_neutral` | 手部中性灰 | [README](models/hand_neutral/README.md) |
-| `clothes_wrinkle_coarse` | 服装去大褶皱 | [README](models/clothes_wrinkle_coarse/README.md) |
-| `clothes_wrinkle_detail` | 服装精细除皱 | [README](models/clothes_wrinkle_detail/README.md) |
+| `foot_veins` | 足部去青筋 | [README](models/foot_veins/README.md) |
+| `clothes_wrinkle_guide` | 服装去褶（结构引导第一阶段） | [README](models/clothes_wrinkle_guide/README.md) |
+| `clothes_wrinkle_repair` | 服装去褶（细节修复第二阶段） | [README](models/clothes_wrinkle_repair/README.md) |

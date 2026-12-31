@@ -2,14 +2,12 @@
 
 | 属性 | 说明 |
 |---|---|
-| 模型标识 | `glasses_glare` |
+| 模型标识 | `glasses_glare`（现役配套门控模型 `glasses_gate.onnx`） |
 | 中文功能 | 眼镜祛反光（消除镜片大面积强反光、彩色镀膜炫光、无框镜片反光与细小点状反光，保留镜框轮廓、眼部结构与无眼镜裸脸零误伤） |
 | 所属类别 | 面部与皮肤 |
-| 通用训练架构 | 5 级 4 通道门控残差 U-Net（`GatedRetouchUNetV2` / `RetouchUNetV2-SE-MSBot`，`in_ch=4, base=32, stages=5`，约 `8.73 M` 参数；现役部署版本采用 RGB 主干特征提取 `--rgb-backbone`、解耦残差/门控精修子头与 `C¹` 死区门控标定）；本页为自备成对数据的训练配方 |
-| 输入张量 | `[N, 4, H, W]` `float32`，RGB + mask 范围 `[0,1]`；原生训练/推理尺寸 `native_size = 512`（`512×512`），动态空间轴须满足 `spatial_multiple = 16` |
-| 输出张量 | `[N, 3, H, W]` `float32` 原始 RGB 端点；输出端 `mask == 0` 严格直通（`zero_mask_max = 0.0`），展示前裁到 `[0,1]` |
-| ONNX 张量名与体积 | `rgb_mask` → `rgb`；INT8 常量折叠部署候选 `8,844,214` 字节（约 `8.84 MB`，SHA-256 `85ce5b7e9676…`，详见 `config/local-retouch.json`） |
-| ROI / 掩码与合成语义 | 运行时 `&self.heads`（`1.40×` 人脸方形 ROI）+ `Sem::AllFace` + `MaskMode::Standard` + `StandardLinear`（`gain = 1.00`，刻意保留 `.disable_gpu512()` 以在高分辨率预览与导出路径完整执行 `apply_yjfg_target_pupil_gate` 深色瞳孔安全护栏），定义见 [公共训练说明](../../README.md#2-成对数据与掩码约定) |
+| 现役张量合同 | `glasses_gate.onnx`：`face` `[1,3,256,256]` → `scores` `[1,5]`（先判是否佩戴眼镜）；`glasses_glare.onnx`：`band` `[1,3,384,768]` → `aux` `[1,1,384,768]` + `rgb` `[1,3,384,768]` |
+| 公开通用配方 | 下方同时保留 4 通道 `RetouchUNetV2`（`[N,4,H,W] -> [N,3,H,W]`）通用自备成对训练说明 |
+| 校验清单 | 现役字节数与 SHA-256 见 [`config/local-retouch.json`](../../../config/local-retouch.json) 与 [`scripts/fetch-release-models.py`](../../../scripts/fetch-release-models.py) |
 
 ## 1. 公共数据、官方获取方式与存放位置
 
