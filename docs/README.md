@@ -47,6 +47,14 @@ flowchart TD
 
 ---
 
+## 附录
+
+| 章节 | 专题文档 | 内容 |
+|---|---|---|
+| **A** | **[Windows 源码构建、GNU 链接修复与 GPU 后端说明](technical/windows-build-and-gpu-backend.md)** | 官方 MSVC 构建路径；无管理员权限时的 GNU 工具链（zig cc）路径；rust-lld 丢失 raw-dylib 导入描述符的症状与 PE 补丁（`scripts/patch-gnu-imports.py`）；NAGA 24 / FXC 的 DX12 着色器不兼容与 `PM_GPU_INDEX=0`（Vulkan）规避方案；可复用验证清单 |
+
+---
+
 ## 开源协议与第三方许可声明
 
 - [项目主协议 GNU GPL-3.0](../LICENSE)
