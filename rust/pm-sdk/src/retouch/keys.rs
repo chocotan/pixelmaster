@@ -78,18 +78,12 @@ pub(in crate::retouch) fn feature_upstream_for_view_mode_sub(
         if exact { c } else { (c * 10.0).round() / 10.0 }
     };
     let dom = stage_domains(stage);
-    let stage_wrinkle = registry::is_wrinkle_v2_stage(stage);
     let mut up = Vec::new();
-    // The joint clothing endpoint is already blended, not a strength-independent ROI.
-    if stage == StageId::ClothesWrinkle.index() {
-        up.extend([sub.clothes_coarse_top, sub.clothes_coarse_bottom,
-            sub.clothes_detail_top, sub.clothes_detail_bottom]);
-    }
     for &earlier in &EXEC_ORDER {
         if earlier == stage {
             break;
         }
-        if stage_wrinkle && registry::is_wrinkle_v2_stage(earlier) {
+        if registry::is_decoupled_same_domain_pair(earlier, stage) {
             continue;
         }
         if earlier >= strengths.len() {

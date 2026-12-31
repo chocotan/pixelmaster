@@ -192,7 +192,7 @@ impl Session {
                 &l3.rgba,
                 [l3.width, l3.height],
                 l2_offset,
-                !interactive,
+                true,
                 display_extent,
             )?;
             let transfer_ms = transfer_started.elapsed().as_secs_f64() * 1000.0;
@@ -232,7 +232,7 @@ impl Session {
                     gpu_ms: l3.gpu_ms,
                     mip: l3.mip,
                 },
-                interactive,
+                false,
             )?;
             let transfer_ms = transfer_started.elapsed().as_secs_f64() * 1000.0;
             self.diagnostics.timings.l3_transfer_ms += transfer_ms;

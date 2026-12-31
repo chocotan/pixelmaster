@@ -1,0 +1,204 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 554" width="960" height="554">
+  <defs>
+    <linearGradient id="hdrWarp" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#58a6ff" stop-opacity="0.22"/>
+      <stop offset="50%" stop-color="#a371f7" stop-opacity="0.16"/>
+      <stop offset="100%" stop-color="#3fb950" stop-opacity="0.22"/>
+    </linearGradient>
+    <marker id="arrBlue" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#58a6ff"/>
+    </marker>
+    <marker id="arrGreen" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#3fb950"/>
+    </marker>
+    <marker id="arrAmber" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#d29922"/>
+    </marker>
+  </defs>
+
+  <rect width="960" height="554" rx="14" fill="#0d1117" stroke="#30363d" stroke-width="1.5"/>
+
+  <!-- Header -->
+  <rect x="18" y="14" width="924" height="54" rx="10" fill="url(#hdrWarp)" stroke="#30363d" stroke-width="1"/>
+  <text x="34" y="37" fill="#e6edf3" font-family="-apple-system, BlinkMacSystemFont, 'Noto Sans CJK SC', 'Noto Sans CJK HK', 'Microsoft YaHei', sans-serif" font-size="16" font-weight="700">四层逆映射位移场复合、单次 Catmull-Rom 重采样与全身分段比例求解</text>
+  <text x="34" y="56" fill="#8b949e" font-family="-apple-system, BlinkMacSystemFont, 'Noto Sans CJK SC', 'Noto Sans CJK HK', 'Microsoft YaHei', sans-serif" font-size="11.5">连续位移域反向复合 Φ₁→₂(p) = p + d₂(p) + d₁(p + d₂(p)) · S1 阶段与光学畸变合并单次采样 · F1 → O1 → F2 与无损增高</text>
+  <rect x="794" y="27" width="134" height="28" rx="14" fill="#1f242d" stroke="#58a6ff" stroke-width="1.2"/>
+  <text x="861" y="45" text-anchor="middle" fill="#58a6ff" font-family="'JetBrains Mono', 'Fira Code', monospace" font-size="11" font-weight="700">1-PASS 16-TAP</text>
+
+  <!-- ==================== LEFT CARD ==================== -->
+  <rect x="18" y="80" width="452" height="458" rx="10" fill="#161b22" stroke="#58a6ff" stroke-width="1.4"/>
+  <rect x="32" y="92" width="88" height="20" rx="5" fill="#58a6ff" fill-opacity="0.18" stroke="#58a6ff" stroke-width="1"/>
+  <text x="76" y="106" text-anchor="middle" fill="#58a6ff" font-family="'JetBrains Mono', 'Fira Code', monospace" font-size="10.5" font-weight="700">BACKMAP 4L</text>
+  <text x="128" y="107" fill="#e6edf3" font-family="-apple-system, BlinkMacSystemFont, 'Noto Sans CJK SC', 'Noto Sans CJK HK', 'Microsoft YaHei', sans-serif" font-size="13.5" font-weight="700">四层位移场反向重映射复合与单次高阶采样</text>
+
+  <!-- 4-Layer Backward Composition Stack -->
+  <rect x="32" y="120" width="424" height="196" rx="8" fill="#0d1117" stroke="#30363d" stroke-width="1"/>
+
+  <!-- Target p_dst -> Body -> Face Mesh -> MLS/Analytic -> Neural Flow -> Source p_src -->
+  <rect x="42" y="130" width="268" height="30" rx="6" fill="#1f242d" stroke="#3fb950" stroke-width="1.1"/>
+  <text x="50" y="149" fill="#3fb950" font-family="'JetBrains Mono', 'Fira Code', monospace" font-size="10.0" font-weight="700">① 全身比例与流</text>
+  <text x="150" y="149" fill="#8b949e" font-family="-apple-system, BlinkMacSystemFont, 'Noto Sans CJK SC', 'Noto Sans CJK HK', 'Microsoft YaHei', sans-serif" font-size="9.6">增高/长腿 → 197小头 → F2∘F1</text>
+
+  <rect x="42" y="168" width="268" height="30" rx="6" fill="#1f242d" stroke="#58a6ff" stroke-width="1.1"/>
+  <text x="50" y="187" fill="#58a6ff" font-family="'JetBrains Mono', 'Fira Code', monospace" font-size="10.0" font-weight="700">② 解剖拓扑网格</text>
+  <text x="150" y="187" fill="#8b949e" font-family="-apple-system, BlinkMacSystemFont, 'Noto Sans CJK SC', 'Noto Sans CJK HK', 'Microsoft YaHei', sans-serif" font-size="9.6">125小脸/3D · 颅顶网 · 526 UV</text>
+
+  <rect x="42" y="206" width="268" height="30" rx="6" fill="#1f242d" stroke="#a371f7" stroke-width="1.1"/>
+  <text x="50" y="225" fill="#d2a8ff" font-family="'JetBrains Mono', 'Fira Code', monospace" font-size="10.0" font-weight="700">③ 样条与解析核</text>
+  <text x="150" y="225" fill="#8b949e" font-family="-apple-system, BlinkMacSystemFont, 'Noto Sans CJK SC', 'Noto Sans CJK HK', 'Microsoft YaHei', sans-serif" font-size="9.6">轮廓 RBF · TPS 对称 · Mode B</text>
+
+  <rect x="42" y="244" width="268" height="30" rx="6" fill="#1f242d" stroke="#d29922" stroke-width="1.1"/>
+  <text x="50" y="263" fill="#f2cc60" font-family="'JetBrains Mono', 'Fira Code', monospace" font-size="10.0" font-weight="700">④ 神经轮廓流场</text>
+  <text x="150" y="263" fill="#8b949e" font-family="-apple-system, BlinkMacSystemFont, 'Noto Sans CJK SC', 'Noto Sans CJK HK', 'Microsoft YaHei', sans-serif" font-size="9.6">512² face_fluency + det J 松弛</text>
+
+  <!-- Right side of stack: Coordinate chain trace p -> p + d2 -> ... -> p_src -->
+  <circle cx="324" cy="145" r="4.0" fill="#3fb950"/>
+  <text x="334" y="149" fill="#e6edf3" font-family="'JetBrains Mono', 'Fira Code', monospace" font-size="9.6">p (目标像素)</text>
+  <line x1="324" y1="151" x2="324" y2="176" stroke="#58a6ff" stroke-width="1.4" marker-end="url(#arrBlue)"/>
+  <circle cx="324" cy="183" r="3.8" fill="#58a6ff"/>
+  <text x="334" y="187" fill="#8b949e" font-family="'JetBrains Mono', 'Fira Code', monospace" font-size="9.2">p₁ = p + d_body(p)</text>
+  <line x1="324" y1="189" x2="324" y2="214" stroke="#58a6ff" stroke-width="1.4" marker-end="url(#arrBlue)"/>
+  <circle cx="324" cy="221" r="3.8" fill="#a371f7"/>
+  <text x="334" y="225" fill="#8b949e" font-family="'JetBrains Mono', 'Fira Code', monospace" font-size="9.2">p₂ = p₁ + d_mesh(p₁)</text>
+  <line x1="324" y1="227" x2="324" y2="252" stroke="#58a6ff" stroke-width="1.4" marker-end="url(#arrBlue)"/>
+  <circle cx="324" cy="259" r="4.0" fill="#d29922"/>
+  <text x="334" y="263" fill="#e6edf3" font-family="'JetBrains Mono', 'Fira Code', monospace" font-size="9.5">p_src (单次采样)</text>
+
+  <!-- Formula Strip inside stack -->
+  <rect x="42" y="282" width="404" height="26" rx="5" fill="#161b22" stroke="#30363d" stroke-width="1"/>
+  <text x="244" y="299" text-anchor="middle" fill="#58a6ff" font-family="'JetBrains Mono', 'Fira Code', monospace" font-size="10.0" font-weight="700">Φ₁→₂(p) = p + d₂(p) + d₁(p + d₂(p))  →  s1_geometry.wgsl (1× 采样)</text>
+
+  <!-- Bottom-Left: Mathematical MTF High-Frequency Sharpness Retention Plot -->
+  <rect x="32" y="326" width="424" height="200" rx="8" fill="#0d1117" stroke="#30363d" stroke-width="1"/>
+  <text x="46" y="346" fill="#e6edf3" font-family="-apple-system, BlinkMacSystemFont, 'Noto Sans CJK SC', 'Noto Sans CJK HK', 'Microsoft YaHei', sans-serif" font-size="12" font-weight="700">空间频率传递函数 MTF(f)：单次双三次 vs 4 遍级联双线性扭曲</text>
+  <text x="46" y="363" fill="#8b949e" font-family="-apple-system, BlinkMacSystemFont, 'Noto Sans CJK SC', 'Noto Sans CJK HK', 'Microsoft YaHei', sans-serif" font-size="10.2">合并裁剪/透视 + 256点 Lensfun 畸变 + 768 晶格位移，末端独立挂载 LiveLiquify (~0.3 ms)</text>
+
+  <!-- Plot Grid & Axes -->
+  <line x1="78.0" y1="382.0" x2="78.0" y2="478.0" stroke="#8b949e" stroke-width="1.1"/>
+  <line x1="78.0" y1="478.0" x2="432.0" y2="478.0" stroke="#8b949e" stroke-width="1.1"/>
+  <line x1="78.0" y1="430.0" x2="432.0" y2="430.0" stroke="#21262d" stroke-width="1" stroke-dasharray="3,3"/>
+  <line x1="255.0" y1="382.0" x2="255.0" y2="478.0" stroke="#21262d" stroke-width="1" stroke-dasharray="3,3"/>
+
+  <text x="72.0" y="386.0" text-anchor="end" fill="#8b949e" font-family="'JetBrains Mono', 'Fira Code', monospace" font-size="9.5">1.0</text>
+  <text x="72.0" y="434.0" text-anchor="end" fill="#8b949e" font-family="'JetBrains Mono', 'Fira Code', monospace" font-size="9.5">0.5</text>
+  <text x="72.0" y="481.0" text-anchor="end" fill="#8b949e" font-family="'JetBrains Mono', 'Fira Code', monospace" font-size="9.5">0.0</text>
+
+  <text x="78.0" y="493.0" text-anchor="middle" fill="#8b949e" font-family="'JetBrains Mono', 'Fira Code', monospace" font-size="9.2">0.0</text>
+  <text x="255.0" y="493.0" text-anchor="middle" fill="#8b949e" font-family="'JetBrains Mono', 'Fira Code', monospace" font-size="9.2">0.25 cyc/px (毛孔/发丝频段)</text>
+  <text x="420.0" y="493.0" text-anchor="middle" fill="#8b949e" font-family="'JetBrains Mono', 'Fira Code', monospace" font-size="9.2">0.50 (Nyquist)</text>
+
+  <!-- MTF Curves -->
+  <polyline points="78.0,382.0 83.9,382.1 89.8,382.4 95.7,382.9 101.6,383.6 107.5,384.5 113.4,385.6 119.3,386.9 125.2,388.4 131.1,390.0 137.0,391.8 142.9,393.7 148.8,395.8 154.7,397.9 160.6,400.2 166.5,402.6 172.4,405.1 178.3,407.6 184.2,410.2 190.1,412.8 196.0,415.5 201.9,418.2 207.8,420.9 213.7,423.5 219.6,426.2 225.5,428.8 231.4,431.4 237.3,433.9 243.2,436.4 249.1,438.8 255.0,441.2 260.9,443.4 266.8,445.6 272.7,447.7 278.6,449.7 284.5,451.6 290.4,453.4 296.3,455.1 302.2,456.7 308.1,458.2 314.0,459.6 319.9,460.9 325.8,462.2 331.7,463.3 337.6,464.3 343.5,465.3 349.4,466.2 355.3,467.0 361.2,467.8 367.1,468.4 373.0,469.0 378.9,469.6 384.8,470.1 390.7,470.5 396.6,470.9 402.5,471.2 408.4,471.5 414.3,471.8 420.2,472.0 426.1,472.2 432.0,472.3" fill="none" stroke="#e83e6b" stroke-width="2.2" stroke-dasharray="5,3"/>
+  <polyline points="78.0,382.0 83.9,382.0 89.8,382.0 95.7,382.0 101.6,382.0 107.5,382.0 113.4,382.0 119.3,382.0 125.2,382.0 131.1,382.0 137.0,382.0 142.9,382.0 148.8,382.0 154.7,382.0 160.6,382.0 166.5,382.0 172.4,382.0 178.3,382.0 184.2,382.0 190.1,382.0 196.0,382.0 201.9,382.0 207.8,382.0 213.7,382.2 219.6,382.7 225.5,383.2 231.4,383.8 237.3,384.5 243.2,385.3 249.1,386.2 255.0,387.1 260.9,388.1 266.8,389.3 272.7,390.5 278.6,391.7 284.5,393.0 290.4,394.4 296.3,395.9 302.2,397.4 308.1,398.9 314.0,400.5 319.9,402.1 325.8,403.7 331.7,405.2 337.6,406.8 343.5,408.4 349.4,409.9 355.3,411.4 361.2,412.8 367.1,414.2 373.0,415.4 378.9,416.6 384.8,417.7 390.7,418.7 396.6,419.5 402.5,420.3 408.4,420.9 414.3,421.4 420.2,421.7 426.1,422.0 432.0,422.0" fill="none" stroke="#3fb950" stroke-width="2.5"/>
+
+  <!-- Curve Legend -->
+  <line x1="92" y1="511" x2="114" y2="511" stroke="#3fb950" stroke-width="2.5"/>
+  <text x="120" y="515" fill="#e6edf3" font-family="-apple-system, BlinkMacSystemFont, 'Noto Sans CJK SC', 'Noto Sans CJK HK', 'Microsoft YaHei', sans-serif" font-size="10.2">单次自适应 16-tap Catmull-Rom</text>
+  <line x1="286" y1="511" x2="308" y2="511" stroke="#e83e6b" stroke-width="2.2" stroke-dasharray="5,3"/>
+  <text x="314" y="515" fill="#ff6b93" font-family="-apple-system, BlinkMacSystemFont, 'Noto Sans CJK SC', 'Noto Sans CJK HK', 'Microsoft YaHei', sans-serif" font-size="10.2">传统 4 遍级联重采样糊化</text>
+
+  <!-- ==================== RIGHT CARD ==================== -->
+  <rect x="490" y="80" width="452" height="458" rx="10" fill="#161b22" stroke="#3fb950" stroke-width="1.4"/>
+  <rect x="504" y="92" width="96" height="20" rx="5" fill="#3fb950" fill-opacity="0.18" stroke="#3fb950" stroke-width="1"/>
+  <text x="552" y="106" text-anchor="middle" fill="#3fb950" font-family="'JetBrains Mono', 'Fira Code', monospace" font-size="10.5" font-weight="700">BODY SOLVER</text>
+  <text x="608" y="107" fill="#e6edf3" font-family="-apple-system, BlinkMacSystemFont, 'Noto Sans CJK SC', 'Noto Sans CJK HK', 'Microsoft YaHei', sans-serif" font-size="13.5" font-weight="700">F1 → O1 → F2 闭环美体与 4 节点分段等距增高</text>
+
+  <!-- Top-Right: F1 -> O1 -> F2 Closed-Loop Pipeline -->
+  <rect x="504" y="120" width="424" height="106" rx="8" fill="#0d1117" stroke="#30363d" stroke-width="1"/>
+  <text x="518" y="139" fill="#e6edf3" font-family="-apple-system, BlinkMacSystemFont, 'Noto Sans CJK SC', 'Noto Sans CJK HK', 'Microsoft YaHei', sans-serif" font-size="11.5" font-weight="700">双阶段条件神经美体闭环（body_slim ≈ 100 &amp; body_slim_inc &gt; 0）</text>
+
+  <rect x="516" y="149" width="122" height="46" rx="6" fill="#1f242d" stroke="#58a6ff" stroke-width="1.1"/>
+  <text x="577" y="167" text-anchor="middle" fill="#58a6ff" font-family="'JetBrains Mono', 'Fira Code', monospace" font-size="10.5" font-weight="700">Stage 1: F1</text>
+  <text x="577" y="184" text-anchor="middle" fill="#8b949e" font-family="-apple-system, BlinkMacSystemFont, 'Noto Sans CJK SC', 'Noto Sans CJK HK', 'Microsoft YaHei', sans-serif" font-size="9.8">256² + 14ch + cond</text>
+
+  <line x1="638" y1="172" x2="653" y2="172" stroke="#d29922" stroke-width="1.5" marker-end="url(#arrAmber)"/>
+
+  <rect x="656" y="149" width="132" height="46" rx="6" fill="#1f242d" stroke="#d29922" stroke-width="1.1"/>
+  <text x="722" y="167" text-anchor="middle" fill="#f2cc60" font-family="'JetBrains Mono', 'Fira Code', monospace" font-size="10.5" font-weight="700">O1 + 骨骼牛顿投射</text>
+  <text x="722" y="184" text-anchor="middle" fill="#8b949e" font-family="-apple-system, BlinkMacSystemFont, 'Noto Sans CJK SC', 'Noto Sans CJK HK', 'Microsoft YaHei', sans-serif" font-size="9.8">残差 ≤ 0.002px · 原框不变</text>
+
+  <line x1="788" y1="172" x2="803" y2="172" stroke="#3fb950" stroke-width="1.5" marker-end="url(#arrGreen)"/>
+
+  <rect x="806" y="149" width="110" height="46" rx="6" fill="#1f242d" stroke="#3fb950" stroke-width="1.1"/>
+  <text x="861" y="167" text-anchor="middle" fill="#3fb950" font-family="'JetBrains Mono', 'Fira Code', monospace" font-size="10.5" font-weight="700">Stage 2: F2</text>
+  <text x="861" y="184" text-anchor="middle" fill="#8b949e" font-family="-apple-system, BlinkMacSystemFont, 'Noto Sans CJK SC', 'Noto Sans CJK HK', 'Microsoft YaHei', sans-serif" font-size="9.8">d₂ + s₁(p + d₂)</text>
+
+  <text x="518" y="214" fill="#8b949e" font-family="-apple-system, BlinkMacSystemFont, 'Noto Sans CJK SC', 'Noto Sans CJK HK', 'Microsoft YaHei', sans-serif" font-size="10.0">孕妇护腹模式强制切换 cond = 2 并联动禁用腰腹挤压；768 晶格联合执行正雅可比防折叠</text>
+
+  <!-- Bottom-Right: 4-Node Piecewise Isometric Height & 4-Way Long-Leg Solver -->
+  <rect x="504" y="236" width="424" height="290" rx="8" fill="#0d1117" stroke="#30363d" stroke-width="1"/>
+  <text x="518" y="256" fill="#e6edf3" font-family="-apple-system, BlinkMacSystemFont, 'Noto Sans CJK SC', 'Noto Sans CJK HK', 'Microsoft YaHei', sans-serif" font-size="11.8" font-weight="700">4 节点分段积分无损增高 y_src(y) 与实测鞋底净空护栏</text>
+
+  <!-- Left Sub-column (x=518..648): Anatomical Zone Bands Diagram -->
+  <rect x="518" y="278.0" width="118" height="206.0" rx="6" fill="#161b22" stroke="#30363d" stroke-width="1"/>
+
+  <!-- Zone 1 band: 0..d1 -->
+  <rect x="519" y="278.0" width="116" height="13.4" fill="#d29922" fill-opacity="0.22"/>
+  <!-- Zone 2 band: d1..d2 -->
+  <rect x="519" y="291.4" width="116" height="57.7" fill="#58a6ff" fill-opacity="0.16"/>
+  <!-- Zone 3 band: d2..d3 -->
+  <rect x="519" y="349.1" width="116" height="102.0" fill="#3fb950" fill-opacity="0.16"/>
+  <!-- Zone 4 band: d3..1 -->
+  <rect x="519" y="451.0" width="116" height="33.0" fill="#a371f7" fill-opacity="0.20"/>
+
+  <!-- Horizontal knot dashed lines across silhouette to plot -->
+  <line x1="518" y1="291.4" x2="916.0" y2="291.4" stroke="#d29922" stroke-width="0.9" stroke-dasharray="3,3"/>
+  <line x1="518" y1="349.1" x2="916.0" y2="349.1" stroke="#58a6ff" stroke-width="0.9" stroke-dasharray="3,3"/>
+  <line x1="518" y1="451.0" x2="916.0" y2="451.0" stroke="#a371f7" stroke-width="0.9" stroke-dasharray="3,3"/>
+
+  <!-- Stylized Human Proportion Stick/Silhouette inside x=518..636 -->
+  <!-- Head (rigid in Zone 2) -->
+  <circle cx="577" cy="304.8" r="11" fill="none" stroke="#58a6ff" stroke-width="2"/>
+  <!-- Shoulders & Torso -->
+  <line x1="557" y1="321.3" x2="597" y2="321.3" stroke="#58a6ff" stroke-width="2" stroke-linecap="round"/>
+  <line x1="577" y1="316.1" x2="577" y2="349.1" stroke="#58a6ff" stroke-width="2"/>
+  <!-- Waist & Legs (stretched in Zone 3) -->
+  <line x1="577" y1="349.1" x2="577" y2="375.9" stroke="#3fb950" stroke-width="2"/>
+  <line x1="566" y1="375.9" x2="588" y2="375.9" stroke="#3fb950" stroke-width="2"/>
+  <line x1="568" y1="375.9" x2="564" y2="451.0" stroke="#3fb950" stroke-width="2.2"/>
+  <line x1="586" y1="375.9" x2="590" y2="451.0" stroke="#3fb950" stroke-width="2.2"/>
+  <!-- Shifted knee marker (-0.20 L_calf) -->
+  <line x1="554" y1="412.9" x2="600" y2="412.9" stroke="#3fb950" stroke-width="1.1" stroke-dasharray="2,2"/>
+  <!-- Shoes & Floor (anchored in Zone 4) -->
+  <rect x="556" y="451.0" width="14" height="9" rx="3" fill="#a371f7" fill-opacity="0.45" stroke="#d2a8ff" stroke-width="1.4"/>
+  <rect x="584" y="451.0" width="14" height="9" rx="3" fill="#a371f7" fill-opacity="0.45" stroke="#d2a8ff" stroke-width="1.4"/>
+  <line x1="532" y1="462.4" x2="622" y2="462.4" stroke="#d2a8ff" stroke-width="1.4"/>
+
+  <!-- Zone badges inside left sub-column -->
+  <text x="524" y="289.0" fill="#f2cc60" font-family="-apple-system, BlinkMacSystemFont, 'Noto Sans CJK SC', 'Noto Sans CJK HK', 'Microsoft YaHei', sans-serif" font-size="9.2" font-weight="700">① 留白吸收</text>
+  <text x="524" y="338.8" fill="#58a6ff" font-family="-apple-system, BlinkMacSystemFont, 'Noto Sans CJK SC', 'Noto Sans CJK HK', 'Microsoft YaHei', sans-serif" font-size="9.2" font-weight="700">② 头胸刚体 ↑Δ</text>
+  <text x="524" y="439.7" fill="#3fb950" font-family="-apple-system, BlinkMacSystemFont, 'Noto Sans CJK SC', 'Noto Sans CJK HK', 'Microsoft YaHei', sans-serif" font-size="9.2" font-weight="700">③ 腰腿拉长</text>
+  <text x="524" y="477.8" fill="#d2a8ff" font-family="-apple-system, BlinkMacSystemFont, 'Noto Sans CJK SC', 'Noto Sans CJK HK', 'Microsoft YaHei', sans-serif" font-size="9.2" font-weight="700">④ 鞋底锚定</text>
+
+  <!-- Knot labels between silhouette and plot -->
+  <text x="659" y="282.0" text-anchor="middle" fill="#8b949e" font-family="'JetBrains Mono', 'Fira Code', monospace" font-size="9">0</text>
+  <text x="659" y="294.4" text-anchor="middle" fill="#f2cc60" font-family="'JetBrains Mono', 'Fira Code', monospace" font-size="9" font-weight="700">d₁</text>
+  <text x="659" y="352.1" text-anchor="middle" fill="#58a6ff" font-family="'JetBrains Mono', 'Fira Code', monospace" font-size="9" font-weight="700">d₂</text>
+  <text x="659" y="454.0" text-anchor="middle" fill="#d2a8ff" font-family="'JetBrains Mono', 'Fira Code', monospace" font-size="9" font-weight="700">d₃</text>
+  <text x="659" y="484.0" text-anchor="middle" fill="#8b949e" font-family="'JetBrains Mono', 'Fira Code', monospace" font-size="9">H</text>
+
+  <!-- Right Sub-column: Piecewise Inverse Plot y_src(y) -->
+  <rect x="682.0" y="278.0" width="234.0" height="206.0" fill="#161b22" stroke="#30363d" stroke-width="1"/>
+  <!-- Identity diagonal y_src = y -->
+  <line x1="682.0" y1="278.0" x2="916.0" y2="484.0" stroke="#484f58" stroke-width="1.2" stroke-dasharray="4,3"/>
+
+  <!-- 4 Piecewise Segments -->
+  <line x1="682.0" y1="278.0" x2="697.2" y2="311.0" stroke="#d29922" stroke-width="2.6"/>
+  <line x1="697.2" y1="311.0" x2="762.7" y2="368.6" stroke="#58a6ff" stroke-width="2.6"/>
+  <line x1="762.7" y1="368.6" x2="878.6" y2="451.0" stroke="#3fb950" stroke-width="2.6"/>
+  <line x1="878.6" y1="451.0" x2="916.0" y2="484.0" stroke="#a371f7" stroke-width="2.6"/>
+
+  <!-- Knot vertices -->
+  <circle cx="697.2" cy="311.0" r="3.6" fill="#d29922"/>
+  <circle cx="762.7" cy="368.6" r="3.6" fill="#58a6ff"/>
+  <circle cx="878.6" cy="451.0" r="3.6" fill="#3fb950"/>
+
+  <!-- Plot Annotations -->
+  <text x="724.0" y="301.0" fill="#f2cc60" font-family="'JetBrains Mono', 'Fira Code', monospace" font-size="9.0">斜率 &gt; 1 (压缩顶边空白)</text>
+  <text x="754.0" y="340.0" fill="#58a6ff" font-family="'JetBrains Mono', 'Fira Code', monospace" font-size="9.0" font-weight="700">斜率 = 1 (y+Δ 零变形)</text>
+  <text x="706.0" y="426.0" fill="#3fb950" font-family="'JetBrains Mono', 'Fira Code', monospace" font-size="9.0" font-weight="700">斜率 &lt; 1 (拉长腰腿)</text>
+  <text x="778.0" y="473.0" fill="#d2a8ff" font-family="'JetBrains Mono', 'Fira Code', monospace" font-size="9.0">斜率 = 1 (y_src = y)</text>
+
+  <text x="799.0" y="499.0" text-anchor="middle" fill="#8b949e" font-family="'JetBrains Mono', 'Fira Code', monospace" font-size="9.5">目标画幅纵向坐标 y (0 → d₁ → d₂ → d₃ → H)</text>
+  <text x="518" y="516" fill="#8b949e" font-family="-apple-system, BlinkMacSystemFont, 'Noto Sans CJK SC', 'Noto Sans CJK HK', 'Microsoft YaHei', sans-serif" font-size="10.0">膝线下移 -0.20L 护髌骨 · 踝上 +0.08L 护鞋领 · 顶边无留白自动回退 11×11 单调晶格</text>
+</svg>

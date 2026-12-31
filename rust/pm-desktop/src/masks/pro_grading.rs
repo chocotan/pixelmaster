@@ -16,7 +16,7 @@ use pm_engine::{
 };
 use rfd::FileDialog;
 
-use super::widgets::{button, cell, hit, percent, row, Button, Palette};
+use super::widgets::{button, button_with_id, cell, hit, percent, row, Button, Palette};
 use crate::{
     adjust,
     i18n::{is_en, tr},
@@ -214,7 +214,16 @@ pub(super) fn point_color_section(
 
     let del_w = if is_en() { 58. } else { 48. };
     let del_rect = Rect::from_min_size(pos2(bar.right() - del_w, bar.top()), vec2(del_w, 22.));
-    if button(ui, del_rect, "trash-2", "删除", Button::Plain).clicked() {
+    if button_with_id(
+        ui,
+        ui.id().with(("point-delete", record, active)),
+        del_rect,
+        "trash-2",
+        "删除",
+        Button::Plain,
+    )
+    .clicked()
+    {
         entry.point_colors.remove(active);
         let next = active.saturating_sub(1);
         ui.data_mut(|d| d.insert_temp(active_id, next));
@@ -225,7 +234,17 @@ pub(super) fn point_color_section(
         pos2(del_rect.left() - rst_w - 4., bar.top()),
         vec2(rst_w, 22.),
     );
-    if !pt.is_neutral() && button(ui, rst_rect, "rotate-ccw", "重置", Button::Plain).clicked() {
+    if !pt.is_neutral()
+        && button_with_id(
+            ui,
+            ui.id().with(("point-reset", record, active)),
+            rst_rect,
+            "rotate-ccw",
+            "重置",
+            Button::Plain,
+        )
+        .clicked()
+    {
         let s = &mut entry.point_colors[active];
         s.hue_shift = 0.0;
         s.sat_shift = 0.0;
@@ -387,7 +406,16 @@ pub(super) fn lut3d_section(ui: &mut Ui, record: usize, lut: &mut LocalLut3DRef)
             pos2(load_rect.right() + 4., action_row.top()),
             action_row.max,
         );
-        if button(ui, clear_rect, "", "清除", Button::Plain).clicked() {
+        if button_with_id(
+            ui,
+            ui.id().with(("local-lut-clear", record)),
+            clear_rect,
+            "",
+            "清除",
+            Button::Plain,
+        )
+        .clicked()
+        {
             lut.path = None;
             changed = true;
         }

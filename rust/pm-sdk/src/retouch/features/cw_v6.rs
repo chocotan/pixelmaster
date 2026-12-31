@@ -677,6 +677,131 @@ impl CwV6 {
         Ok(())
     }
 
+    pub(in crate::retouch) fn has_active_faces(&self) -> bool {
+        !self.faces.is_empty()
+    }
+
+    #[cfg(test)]
+    pub(in crate::retouch) fn synthetic_for_test(
+        full: [u32; 2],
+        rect: [u32; 4],
+        roi_src: Vec<u8>,
+        delta_roi: Vec<f32>,
+    ) -> Self {
+        let out_roi: Vec<u8> = roi_src
+            .iter()
+            .zip(&delta_roi)
+            .map(|(&s, &d)| (f32::from(s) + d).round().clamp(0.0, 255.0) as u8)
+            .collect();
+        Self {
+            faces: vec![FaceCwV6 {
+                rect,
+                role_scale: 1.0,
+                roi_src,
+                delta_roi,
+                out_roi,
+            }],
+            full,
+            applied_degree: Some(1.0_f32.to_bits()),
+        }
+    }
+
+    /// Build exact native-ROI signed deltas (in u8 units, matching [`Self::apply`] rounding)
+    /// for HD high-pass restoration under L3 grading or mixed-stage compositing.
+    pub(in crate::retouch) fn hd_face_deltas(&self, degree_01: f32) -> Vec<([u32; 4], Arc<[f32]>)> {
+        let strength = degree_01.clamp(0.0, 1.0);
+        let mut out = Vec::new();
+        for f in &self.faces {
+            let f_strength = strength * f.role_scale;
+            if f_strength <= 0.005 {
+                continue;
+            }
+            let mut any_nonzero = false;
+            let mut delta_u8 = vec![0.0_f32; f.roi_src.len()];
+            for (i, dst) in delta_u8.iter_mut().enumerate() {
+                let s = i32::from(f.roi_src[i]);
+                let out_u8 = (s as f32 + f.delta_roi[i] * f_strength)
+                    .round()
+                    .clamp(0.0, 255.0) as i32;
+                let d = (out_u8 - s) as f32;
+                if d != 0.0 {
+                    any_nonzero = true;
+                    *dst = d;
+                }
+            }
+            if any_nonzero {
+                out.push((f.rect, Arc::from(delta_u8)));
+            }
+        }
+        out
+    }
+
+    /// Sample a native-ROI signed delta buffer (`rw * rh * 3`, u8 units) at global canvas pixel
+    /// `(gx, gy)` on `canvas`, using exact fractional area integration when downsampling
+    /// (`sx > 1.001 || sy > 1.001`) and bilinear interpolation at 1:1 or upsampling.
+    pub(in crate::retouch) fn sample_rect_delta_f32(
+        delta_u8: &[f32],
+        rect: [u32; 4],
+        full: [u32; 2],
+        canvas: [u32; 2],
+        gx: u32,
+        gy: u32,
+    ) -> [f32; 3] {
+        let [l, t, r, b] = rect;
+        let rw = r.saturating_sub(l) as usize;
+        let rh = b.saturating_sub(t) as usize;
+        if rw == 0 || rh == 0 || canvas[0] == 0 || canvas[1] == 0 {
+            return [0.0; 3];
+        }
+        let sx = full[0] as f64 / canvas[0] as f64;
+        let sy = full[1] as f64 / canvas[1] as f64;
+        if sx > 1.001 || sy > 1.001 {
+            let x_src0 = gx as f64 * sx - l as f64;
+            let x_src1 = x_src0 + sx;
+            let y_src0 = gy as f64 * sy - t as f64;
+            let y_src1 = y_src0 + sy;
+            if x_src1 <= 0.0 || x_src0 >= rw as f64 || y_src1 <= 0.0 || y_src0 >= rh as f64 {
+                return [0.0; 3];
+            }
+            let ix0 = x_src0.max(0.0).floor() as usize;
+            let ix1 = (x_src1.min(rw as f64).ceil() as usize).min(rw);
+            let iy0 = y_src0.max(0.0).floor() as usize;
+            let iy1 = (y_src1.min(rh as f64).ceil() as usize).min(rh);
+            let mut sum = [0.0_f64; 3];
+            for py in iy0..iy1 {
+                let wy = (y_src1.min(py as f64 + 1.0) - y_src0.max(py as f64)).max(0.0);
+                if wy <= 0.0 {
+                    continue;
+                }
+                let row = py * rw;
+                for px in ix0..ix1 {
+                    let wx = (x_src1.min(px as f64 + 1.0) - x_src0.max(px as f64)).max(0.0);
+                    if wx <= 0.0 {
+                        continue;
+                    }
+                    let w = wy * wx;
+                    let k = (row + px) * 3;
+                    sum[0] += w * f64::from(delta_u8[k]);
+                    sum[1] += w * f64::from(delta_u8[k + 1]);
+                    sum[2] += w * f64::from(delta_u8[k + 2]);
+                }
+            }
+            let inv_area = 1.0 / (sx * sy);
+            [
+                (sum[0] * inv_area) as f32,
+                (sum[1] * inv_area) as f32,
+                (sum[2] * inv_area) as f32,
+            ]
+        } else {
+            let px = (gx as f64 + 0.5) * sx - 0.5 - l as f64;
+            let py = (gy as f64 + 0.5) * sy - 0.5 - t as f64;
+            sample_delta_bilinear(rw, rh, px, py, |ix, iy, c| {
+                f64::from(delta_u8[(iy * rw + ix) * 3 + c])
+            })
+            .map(|v| v as f32)
+        }
+    }
+
     pub(in crate::retouch) fn project(
         &self,
         frame: &mut Frame,
@@ -688,36 +813,107 @@ impl CwV6 {
         let (fw, fh) = (frame.width as usize, frame.height as usize);
         let sx = self.full[0] as f64 / canvas[0] as f64;
         let sy = self.full[1] as f64 / canvas[1] as f64;
+        let downsample = sx > 1.001 || sy > 1.001;
+        let inv_area = 1.0 / (sx * sy);
         for f in &self.faces {
             cancel.check()?;
             let [l, t, r, b] = f.rect;
             let (rw, rh) = ((r - l) as usize, (b - t) as usize);
-            let x0 = ((l as f64 / sx).floor() as isize - origin[0] as isize).clamp(0, fw as isize) as usize;
-            let x1 = ((r as f64 / sx).ceil() as isize - origin[0] as isize).clamp(0, fw as isize) as usize;
-            let y0 = ((t as f64 / sy).floor() as isize - origin[1] as isize).clamp(0, fh as isize) as usize;
-            let y1 = ((b as f64 / sy).ceil() as isize - origin[1] as isize).clamp(0, fh as isize) as usize;
+            if rw == 0 || rh == 0 {
+                continue;
+            }
+            let (x0, x1, y0, y1) = if downsample {
+                (
+                    ((l as f64 / sx).floor() as isize - origin[0] as isize).clamp(0, fw as isize) as usize,
+                    ((r as f64 / sx).ceil() as isize - origin[0] as isize).clamp(0, fw as isize) as usize,
+                    ((t as f64 / sy).floor() as isize - origin[1] as isize).clamp(0, fh as isize) as usize,
+                    ((b as f64 / sy).ceil() as isize - origin[1] as isize).clamp(0, fh as isize) as usize,
+                )
+            } else {
+                (
+                    (((l as f64 - 0.5) / sx - 0.5).floor() as isize - origin[0] as isize).clamp(0, fw as isize) as usize,
+                    (((r as f64 + 0.5) / sx + 0.5).ceil() as isize - origin[0] as isize).clamp(0, fw as isize) as usize,
+                    (((t as f64 - 0.5) / sy - 0.5).floor() as isize - origin[1] as isize).clamp(0, fh as isize) as usize,
+                    (((b as f64 + 0.5) / sy + 0.5).ceil() as isize - origin[1] as isize).clamp(0, fh as isize) as usize,
+                )
+            };
             if x1 <= x0 || y1 <= y0 {
                 continue;
             }
-            for y in y0..y1 {
-                let py = (origin[1] as f64 + y as f64 + 0.5) * sy - 0.5 - t as f64;
-                if py < -0.5 || py > rh as f64 - 0.5 {
-                    continue;
-                }
-                let iy = (py.round() as isize).clamp(0, rh as isize - 1) as usize;
-                let row_out = y * fw;
-                for x in x0..x1 {
-                    let px = (origin[0] as f64 + x as f64 + 0.5) * sx - 0.5 - l as f64;
-                    if px < -0.5 || px > rw as f64 - 0.5 {
+            if downsample {
+                let x_cols: Vec<(usize, usize, usize, Vec<f64>)> = (x0..x1)
+                    .filter_map(|x| {
+                        let x_src0 = (origin[0] as f64 + x as f64) * sx - l as f64;
+                        let x_src1 = x_src0 + sx;
+                        if x_src1 <= 0.0 || x_src0 >= rw as f64 {
+                            return None;
+                        }
+                        let ix0 = x_src0.max(0.0).floor() as usize;
+                        let ix1 = (x_src1.min(rw as f64).ceil() as usize).min(rw);
+                        let wxs = (ix0..ix1)
+                            .map(|px| (x_src1.min(px as f64 + 1.0) - x_src0.max(px as f64)).max(0.0))
+                            .collect();
+                        Some((x, ix0, ix1, wxs))
+                    })
+                    .collect();
+                for y in y0..y1 {
+                    let y_src0 = (origin[1] as f64 + y as f64) * sy - t as f64;
+                    let y_src1 = y_src0 + sy;
+                    if y_src1 <= 0.0 || y_src0 >= rh as f64 {
                         continue;
                     }
-                    let ix = (px.round() as isize).clamp(0, rw as isize - 1) as usize;
-                    let src_k = (iy * rw + ix) * 3;
-                    let dst_k = (row_out + x) * 4;
-                    for c in 0..3 {
-                        let d = i32::from(f.out_roi[src_k + c]) - i32::from(f.roi_src[src_k + c]);
-                        if d != 0 {
-                            frame.rgba[dst_k + c] = (i32::from(frame.rgba[dst_k + c]) + d).clamp(0, 255) as u8;
+                    let iy0 = y_src0.max(0.0).floor() as usize;
+                    let iy1 = (y_src1.min(rh as f64).ceil() as usize).min(rh);
+                    let wys: Vec<f64> = (iy0..iy1)
+                        .map(|py| (y_src1.min(py as f64 + 1.0) - y_src0.max(py as f64)).max(0.0))
+                        .collect();
+                    let row_out = y * fw;
+                    for (x, ix0, ix1, wxs) in &x_cols {
+                        let mut sum = [0.0_f64; 3];
+                        for (yi, py) in (iy0..iy1).enumerate() {
+                            let wy = wys[yi];
+                            let src_row = py * rw;
+                            for (xi, px) in (*ix0..*ix1).enumerate() {
+                                let w = wy * wxs[xi];
+                                let src_k = (src_row + px) * 3;
+                                for c in 0..3 {
+                                    let d = f64::from(f.out_roi[src_k + c]) - f64::from(f.roi_src[src_k + c]);
+                                    sum[c] += w * d;
+                                }
+                            }
+                        }
+                        let dst_k = (row_out + *x) * 4;
+                        for c in 0..3 {
+                            let d = sum[c] * inv_area;
+                            if d != 0.0 {
+                                frame.rgba[dst_k + c] =
+                                    (f64::from(frame.rgba[dst_k + c]) + d).round().clamp(0.0, 255.0) as u8;
+                            }
+                        }
+                    }
+                }
+            } else {
+                for y in y0..y1 {
+                    let py = (origin[1] as f64 + y as f64 + 0.5) * sy - 0.5 - t as f64;
+                    if py <= -1.0 || py >= rh as f64 {
+                        continue;
+                    }
+                    let row_out = y * fw;
+                    for x in x0..x1 {
+                        let px = (origin[0] as f64 + x as f64 + 0.5) * sx - 0.5 - l as f64;
+                        if px <= -1.0 || px >= rw as f64 {
+                            continue;
+                        }
+                        let d = sample_delta_bilinear(rw, rh, px, py, |ix, iy, c| {
+                            let k = (iy * rw + ix) * 3 + c;
+                            f64::from(f.out_roi[k]) - f64::from(f.roi_src[k])
+                        });
+                        let dst_k = (row_out + x) * 4;
+                        for c in 0..3 {
+                            if d[c] != 0.0 {
+                                frame.rgba[dst_k + c] =
+                                    (f64::from(frame.rgba[dst_k + c]) + d[c]).round().clamp(0.0, 255.0) as u8;
+                            }
                         }
                     }
                 }
@@ -738,38 +934,272 @@ impl CwV6 {
         ensure!(canvas[0] > 0 && canvas[1] > 0, "empty CW v6 canvas");
         let sx = self.full[0] as f64 / canvas[0] as f64;
         let sy = self.full[1] as f64 / canvas[1] as f64;
+        let downsample = sx > 1.001 || sy > 1.001;
+        let inv_area = 1.0 / (sx * sy);
         let inv255 = 1.0_f32 / 255.0_f32;
         for f in &self.faces {
             let [l, t, r, b] = f.rect;
             let (rw, rh) = ((r - l) as usize, (b - t) as usize);
-            let x0 = ((l as f64 / sx).floor() as isize - origin[0] as isize).clamp(0, width as isize) as usize;
-            let x1 = ((r as f64 / sx).ceil() as isize - origin[0] as isize).clamp(0, width as isize) as usize;
+            if rw == 0 || rh == 0 {
+                continue;
+            }
+            let (x0, x1) = if downsample {
+                (
+                    ((l as f64 / sx).floor() as isize - origin[0] as isize).clamp(0, width as isize) as usize,
+                    ((r as f64 / sx).ceil() as isize - origin[0] as isize).clamp(0, width as isize) as usize,
+                )
+            } else {
+                (
+                    (((l as f64 - 0.5) / sx - 0.5).floor() as isize - origin[0] as isize).clamp(0, width as isize) as usize,
+                    (((r as f64 + 0.5) / sx + 0.5).ceil() as isize - origin[0] as isize).clamp(0, width as isize) as usize,
+                )
+            };
             if x1 <= x0 {
                 continue;
             }
-            for dy in 0..rows {
-                let y = y_start + dy;
-                let py = (origin[1] as f64 + y as f64 + 0.5) * sy - 0.5 - t as f64;
-                if py < -0.5 || py > rh as f64 - 0.5 {
-                    continue;
-                }
-                let iy = (py.round() as isize).clamp(0, rh as isize - 1) as usize;
-                let row_out = dy * width;
-                for x in x0..x1 {
-                    let px = (origin[0] as f64 + x as f64 + 0.5) * sx - 0.5 - l as f64;
-                    if px < -0.5 || px > rw as f64 - 0.5 {
+            if downsample {
+                let x_cols: Vec<(usize, usize, usize, Vec<f64>)> = (x0..x1)
+                    .filter_map(|x| {
+                        let x_src0 = (origin[0] as f64 + x as f64) * sx - l as f64;
+                        let x_src1 = x_src0 + sx;
+                        if x_src1 <= 0.0 || x_src0 >= rw as f64 {
+                            return None;
+                        }
+                        let ix0 = x_src0.max(0.0).floor() as usize;
+                        let ix1 = (x_src1.min(rw as f64).ceil() as usize).min(rw);
+                        let wxs = (ix0..ix1)
+                            .map(|px| (x_src1.min(px as f64 + 1.0) - x_src0.max(px as f64)).max(0.0))
+                            .collect();
+                        Some((x, ix0, ix1, wxs))
+                    })
+                    .collect();
+                for dy in 0..rows {
+                    let y = y_start + dy;
+                    let y_src0 = (origin[1] as f64 + y as f64) * sy - t as f64;
+                    let y_src1 = y_src0 + sy;
+                    if y_src1 <= 0.0 || y_src0 >= rh as f64 {
                         continue;
                     }
-                    let ix = (px.round() as isize).clamp(0, rw as isize - 1) as usize;
-                    let src_k = (iy * rw + ix) * 3;
-                    let dst_k = (row_out + x) * 3;
-                    for c in 0..3 {
-                        let d = f32::from(f.out_roi[src_k + c]) - f32::from(f.roi_src[src_k + c]);
-                        if d != 0.0 {
-                            rgb[dst_k + c] = (rgb[dst_k + c] + d * inv255).clamp(0.0, 1.0);
+                    let iy0 = y_src0.max(0.0).floor() as usize;
+                    let iy1 = (y_src1.min(rh as f64).ceil() as usize).min(rh);
+                    let wys: Vec<f64> = (iy0..iy1)
+                        .map(|py| (y_src1.min(py as f64 + 1.0) - y_src0.max(py as f64)).max(0.0))
+                        .collect();
+                    let row_out = dy * width;
+                    for (x, ix0, ix1, wxs) in &x_cols {
+                        let mut sum = [0.0_f64; 3];
+                        for (yi, py) in (iy0..iy1).enumerate() {
+                            let wy = wys[yi];
+                            let src_row = py * rw;
+                            for (xi, px) in (*ix0..*ix1).enumerate() {
+                                let w = wy * wxs[xi];
+                                let src_k = (src_row + px) * 3;
+                                for c in 0..3 {
+                                    let d = f64::from(f.out_roi[src_k + c]) - f64::from(f.roi_src[src_k + c]);
+                                    sum[c] += w * d;
+                                }
+                            }
+                        }
+                        let dst_k = (row_out + *x) * 3;
+                        for c in 0..3 {
+                            let d = (sum[c] * inv_area) as f32;
+                            if d != 0.0 {
+                                rgb[dst_k + c] = (rgb[dst_k + c] + d * inv255).clamp(0.0, 1.0);
+                            }
                         }
                     }
                 }
+            } else {
+                for dy in 0..rows {
+                    let y = y_start + dy;
+                    let py = (origin[1] as f64 + y as f64 + 0.5) * sy - 0.5 - t as f64;
+                    if py <= -1.0 || py >= rh as f64 {
+                        continue;
+                    }
+                    let row_out = dy * width;
+                    for x in x0..x1 {
+                        let px = (origin[0] as f64 + x as f64 + 0.5) * sx - 0.5 - l as f64;
+                        if px <= -1.0 || px >= rw as f64 {
+                            continue;
+                        }
+                        let d = sample_delta_bilinear(rw, rh, px, py, |ix, iy, c| {
+                            let k = (iy * rw + ix) * 3 + c;
+                            f64::from(f.out_roi[k]) - f64::from(f.roi_src[k])
+                        });
+                        let dst_k = (row_out + x) * 3;
+                        for c in 0..3 {
+                            let dc = d[c] as f32;
+                            if dc != 0.0 {
+                                rgb[dst_k + c] = (rgb[dst_k + c] + dc * inv255).clamp(0.0, 1.0);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+#[inline]
+fn sample_delta_bilinear(
+    rw: usize,
+    rh: usize,
+    px: f64,
+    py: f64,
+    get: impl Fn(usize, usize, usize) -> f64,
+) -> [f64; 3] {
+    if px <= -1.0 || px >= rw as f64 || py <= -1.0 || py >= rh as f64 {
+        return [0.0; 3];
+    }
+    let x0 = px.floor() as isize;
+    let y0 = py.floor() as isize;
+    let fx = px - x0 as f64;
+    let fy = py - y0 as f64;
+    let w00 = (1.0 - fx) * (1.0 - fy);
+    let w10 = fx * (1.0 - fy);
+    let w01 = (1.0 - fx) * fy;
+    let w11 = fx * fy;
+    let rw_i = rw as isize;
+    let rh_i = rh as isize;
+    let tap = |ix: isize, iy: isize, c: usize| -> f64 {
+        if ix >= 0 && ix < rw_i && iy >= 0 && iy < rh_i {
+            get(ix as usize, iy as usize, c)
+        } else {
+            0.0
+        }
+    };
+    let mut out = [0.0; 3];
+    for c in 0..3 {
+        let mut acc = 0.0;
+        if w00 > 0.0 {
+            acc += w00 * tap(x0, y0, c);
+        }
+        if w10 > 0.0 {
+            acc += w10 * tap(x0 + 1, y0, c);
+        }
+        if w01 > 0.0 {
+            acc += w01 * tap(x0, y0 + 1, c);
+        }
+        if w11 > 0.0 {
+            acc += w11 * tap(x0 + 1, y0 + 1, c);
+        }
+        out[c] = acc;
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn synthetic_cw_v6(full: [u32; 2], rect: [u32; 4], stripe_xs: &[usize], delta_val: i32) -> CwV6 {
+        let rw = (rect[2] - rect[0]) as usize;
+        let rh = (rect[3] - rect[1]) as usize;
+        let roi_src = vec![100u8; rw * rh * 3];
+        let mut out_roi = roi_src.clone();
+        let mut delta_roi = vec![0.0_f32; rw * rh * 3];
+        for y in 0..rh {
+            for &x in stripe_xs {
+                let k = (y * rw + x) * 3;
+                for c in 0..3 {
+                    delta_roi[k + c] = delta_val as f32;
+                    out_roi[k + c] = (100 + delta_val).clamp(0, 255) as u8;
+                }
+            }
+        }
+        CwV6 {
+            faces: vec![FaceCwV6 {
+                rect,
+                role_scale: 1.0,
+                roi_src,
+                delta_roi,
+                out_roi,
+            }],
+            full,
+            applied_degree: Some(1.0_f32.to_bits()),
+        }
+    }
+
+    #[test]
+    fn down_projection_conserves_energy_on_thin_vertical_stripe() -> Result<()> {
+        // 1px vertical stripe (+64 u8) at x = 1 inside a 16x16 native ROI downsampled 4x -> 4x4.
+        // Nearest-neighbor at pixel centers (1.5, 5.5, ...) would sample x=2 and drop the stripe to 0!
+        let cw = synthetic_cw_v6([16, 16], [0, 0, 16, 16], &[1], 64);
+        let expected_native_energy = 16.0 * 64.0;
+
+        let mut frame = Frame {
+            width: 4,
+            height: 4,
+            rgba: vec![100u8; 4 * 4 * 4],
+            gpu_ms: 0.0,
+            mip: 0,
+        };
+        cw.project(&mut frame, [4, 4], [0, 0], &CancellationToken::default())?;
+        // Each row's x=0 pixel averages 1 stripe column (+64) + 3 zero columns -> +16 u8.
+        let mut u8_energy = 0.0_f64;
+        for y in 0..4usize {
+            assert_eq!(frame.rgba[(y * 4) * 4], 116);
+            assert_eq!(frame.rgba[(y * 4 + 1) * 4], 100);
+            for x in 0..4usize {
+                u8_energy += f64::from(frame.rgba[(y * 4 + x) * 4] as i32 - 100) * 16.0;
+            }
+        }
+        assert!((u8_energy - expected_native_energy).abs() < 1e-6);
+
+        // Also test non-integer scale (16x16 -> 7x7) on a 2px vertical stripe in project_rgb_f32.
+        let cw2 = synthetic_cw_v6([16, 16], [0, 0, 16, 16], &[3, 4], 40);
+        let mut rgb = vec![100.0_f32 / 255.0; 7 * 7 * 3];
+        cw2.project_rgb_f32(&mut rgb, 7, 0, 7, [7, 7], [0, 0])?;
+        let sx = 16.0 / 7.0;
+        let sy = 16.0 / 7.0;
+        let f32_energy: f64 = rgb
+            .chunks_exact(3)
+            .map(|p| (f64::from(p[0]) * 255.0 - 100.0) * sx * sy)
+            .sum();
+        let expected_2px = 2.0 * 16.0 * 40.0;
+        assert!(
+            (f32_energy - expected_2px).abs() < 1e-2,
+            "area down-projection must conserve stripe energy: got {f32_energy}, expected {expected_2px}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn one_to_one_bilinear_projection_is_exact_including_region_origin() -> Result<()> {
+        let cw = synthetic_cw_v6([20, 16], [4, 3, 14, 11], &[0, 5, 9], 32);
+        let mut frame = Frame {
+            width: 12,
+            height: 10,
+            rgba: vec![100u8; 12 * 10 * 4],
+            gpu_ms: 0.0,
+            mip: 0,
+        };
+        cw.project(&mut frame, [20, 16], [3, 2], &CancellationToken::default())?;
+        for y in 0..10usize {
+            let gy = 2 + y;
+            for x in 0..12usize {
+                let gx = 3 + x;
+                let inside = (4..14).contains(&gx) && (3..11).contains(&gy);
+                let on_stripe = inside && [0, 5, 9].contains(&(gx - 4));
+                let expected = if on_stripe { 132 } else { 100 };
+                assert_eq!(frame.rgba[(y * 12 + x) * 4], expected, "mismatch at ({gx},{gy})");
+            }
+        }
+
+        let mut rgb = vec![100.0_f32 / 255.0; 12 * 10 * 3];
+        cw.project_rgb_f32(&mut rgb, 12, 0, 10, [20, 16], [3, 2])?;
+        for y in 0..10usize {
+            let gy = 2 + y;
+            for x in 0..12usize {
+                let gx = 3 + x;
+                let inside = (4..14).contains(&gx) && (3..11).contains(&gy);
+                let on_stripe = inside && [0, 5, 9].contains(&(gx - 4));
+                let expected = if on_stripe { 132.0 / 255.0 } else { 100.0 / 255.0 };
+                assert!(
+                    (rgb[(y * 12 + x) * 3] - expected).abs() < 1e-6,
+                    "f32 mismatch at ({gx},{gy})"
+                );
             }
         }
         Ok(())

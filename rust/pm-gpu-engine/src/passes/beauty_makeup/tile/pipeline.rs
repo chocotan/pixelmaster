@@ -50,7 +50,13 @@ impl Pipelines {
         let images = node.images;
         let r = images.resources;
         let uniforms = node.uniforms.as_ref().unwrap();
-        let highlights = super::super::eyes::highlight_buffer(&ctx.device, node.inputs.eye_highlight);
+        let highlights = super::super::eyes::highlight_buffer(
+            &ctx.device,
+            node.inputs.eye_highlight,
+            node.inputs.eye_highlight.is_some_and(|b| !b.rects().is_empty())
+                && node.plan.controls_eye_bright(),
+            node.plan.controls_silkworm(),
+        );
         let sampled = match finish {
             STAGE_BEFORE_RED | STAGE_AFTER_RED => vec![
                 (0, images.source.texture()),

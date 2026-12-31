@@ -300,6 +300,17 @@ impl PhotoSession {
         fp
     }
 
+    pub(super) fn sync_pending_live(&mut self) {
+        self.masks.reconcile_pending_live(
+            self.source,
+            self.canvas.displayed,
+            self.overlay_shown,
+            &self.overlay_cache,
+            self.overlay_requested,
+            self.overlay_rev,
+        );
+    }
+
     pub(super) fn target(&self) -> Target {
         self.canvas.target(
             self.source,
@@ -353,7 +364,7 @@ impl Desktop {
         self.strip.reveal = true;
         if let Some(path) = proxy_path {
             if let Some(thumb) = self.strip.cached_thumbnail_texture(&path) {
-                self.editor.canvas.seed_proxy_texture(thumb);
+                self.editor.canvas.seed_proxy_texture(self.editor.source, thumb);
             }
             self.worker.request_fast_preview(self.editor.source, path);
         }
@@ -481,6 +492,7 @@ impl Desktop {
                 self.editor.ai_remove.clear_selection();
                 self.worker.reset_ai_remove_photo();
             }
+            self.editor.masks.clear_pending_live();
             self.editor.committed = Some(snapshot);
             self.editor.liquify_commit_until_edit = None;
             self.editor.edit += 1;

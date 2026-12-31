@@ -951,9 +951,11 @@ impl Worker {
     }
 
     // Only a materialized, idle session can encode on the current window frame.
+    #[allow(clippy::too_many_arguments)]
     pub fn grade(
         &self,
         target: Target,
+        expected_canvas: RenderExtent,
         photo: &PhotoEntry,
         cached_doc: Option<&pm_render_contract::CustomMaskDocument>,
         texture: &wgpu::Texture,
@@ -1010,10 +1012,11 @@ impl Worker {
         session.set_trace_id(trace_id);
         let recipe = recipe(photo);
         if let Some(region) = target.region.filter(|_| !target.interactive) {
-            if session.analysis_snapshot().is_some() || beauty::is_active(&photo.params) {
+            if beauty::is_active(&photo.params) {
                 return session.try_render_zoom_display(
                     &recipe,
                     region,
+                    expected_canvas,
                     texture,
                     &gpu.device,
                     &gpu.queue,
@@ -1023,7 +1026,7 @@ impl Worker {
         if target.interactive && target.region.is_none() && session.display_warp().is_some() {
             let warp = warp.get_or_insert_with(|| crate::display::Warp::new(&gpu.device, texture));
             let input = warp.input(&gpu.device, texture);
-            if !session.try_render_display(&recipe, input, None, true)? {
+            if !session.try_render_display(&recipe, input, None, true, expected_canvas)? {
                 return Ok(false);
             }
             let field = session
@@ -1038,6 +1041,7 @@ impl Worker {
             target.region,
             false,
             target.interactive,
+            expected_canvas,
         )
     }
 
@@ -1046,6 +1050,7 @@ impl Worker {
         source: u64,
         photo: &PhotoEntry,
         region: Option<ViewportRect>,
+        expected_canvas: RenderExtent,
         texture: &wgpu::Texture,
     ) -> Result<bool> {
         let Ok(mut state) = self.shared.try_lock() else {
@@ -1063,7 +1068,7 @@ impl Worker {
         let _sdk_trace = pm_sdk::perf_trace::enter(trace_id);
         session.set_trace_id(trace_id);
         let recipe = recipe(photo);
-        session.try_render_display(&recipe, texture, region, true)
+        session.try_render_display(&recipe, texture, region, true, expected_canvas)
     }
 
     pub fn sample(&self, photo: &PhotoEntry, uv: egui::Vec2, raw: bool) -> Result<Sample> {
@@ -1404,9 +1409,9 @@ impl Renderer {
         let mut ready_analysis_ms = 0.0_f64;
         if opening {
             let t_ready = Instant::now();
-            match session.ready_preview_analysis(interest.clone()) {
+            let required = !target.original && models::required(photo, &mask_key.0);
+            match session.ready_preview_analysis_with_disk(interest.clone(), required) {
                 Ok(Some(outcome)) => {
-                    let required = !target.original && models::required(photo, &mask_key.0);
                     mask_timing(target.source, format_args!("reuse ready required={required}"));
                     if required {
                         info.ai_analysis = Some(session.commit_prepared_analysis(outcome)?);

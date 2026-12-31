@@ -360,21 +360,38 @@ fn gpu_composite_sequence_rgba8_lerp_and_sparse_with_atlas_lru_and_l3() {
                 let mut mb = ((l3b + EPS) / (l1b + EPS)).min(16.0);
                 let l2_diff = (s2r - base_f32[bi]).abs().max((s2g - base_f32[bi + 1]).abs()).max((s2b - base_f32[bi + 2]).abs());
                 if l2_diff > 0.025 {
+                    let center_l3_mag = (l3r - l1r).abs().max((l3g - l1g).abs()).max((l3b - l1b).abs());
+                    let is_double_lift = mr.max(mg).max(mb) > 2.8 && l2_diff > 0.15;
+                    let mr_sum = (mr + mg + mb).max(EPS);
+                    let (mr_nr, mr_ng, mr_nb) = (mr / mr_sum, mg / mr_sum, mb / mr_sum);
                     let (mut w_sum, mut smr, mut smg, mut smb) = (0.0f32, 0.0f32, 0.0f32, 0.0f32);
                     for &(dx, dy) in &RING {
                         let nx = (x as isize + dx).clamp(0, l3_w as isize - 1) as usize;
                         let ny = (y as isize + dy).clamp(0, l3_h as isize - 1) as usize;
                         let nbi = ((oy as usize + ny) * bw as usize + (ox as usize + nx)) * 4;
                         let noi = (ny * l3_w as usize + nx) * 4;
+                        let (nl1r, nl1g, nl1b) = (srgb_to_lin(base_f32[nbi]), srgb_to_lin(base_f32[nbi + 1]), srgb_to_lin(base_f32[nbi + 2]));
+                        let (nl3r, nl3g, nl3b) = (srgb_to_lin(l3_rgba8[noi] as f32 / 255.0), srgb_to_lin(l3_rgba8[noi + 1] as f32 / 255.0), srgb_to_lin(l3_rgba8[noi + 2] as f32 / 255.0));
+                        let nb_l3_mag = (nl3r - nl1r).abs().max((nl3g - nl1g).abs()).max((nl3b - nl1b).abs());
+                        if center_l3_mag > 0.015 && nb_l3_mag < 0.004 {
+                            continue;
+                        }
                         let nb_change = (cpu_l2[nbi] - base_f32[nbi]).abs().max((cpu_l2[nbi + 1] - base_f32[nbi + 1]).abs()).max((cpu_l2[nbi + 2] - base_f32[nbi + 2]).abs());
                         let nb_col = ((cpu_l2[nbi] - s2r).abs() + (cpu_l2[nbi + 1] - s2g).abs() + (cpu_l2[nbi + 2] - s2b).abs()) / 3.0;
-                        let w = (-nb_change * 32.0 - nb_col * 12.0).exp();
+                        let nb_mr = ((nl3r + EPS) / (nl1r + EPS)).min(16.0);
+                        let nb_mg = ((nl3g + EPS) / (nl1g + EPS)).min(16.0);
+                        let nb_mb = ((nl3b + EPS) / (nl1b + EPS)).min(16.0);
+                        let mr_diff = if is_double_lift {
+                            let ns = (nb_mr + nb_mg + nb_mb).max(EPS);
+                            (nb_mr / ns - mr_nr).abs() + (nb_mg / ns - mr_ng).abs() + (nb_mb / ns - mr_nb).abs()
+                        } else {
+                            (nb_mr - mr).abs() + (nb_mg - mg).abs() + (nb_mb - mb).abs()
+                        };
+                        let w = (-nb_change * 32.0 - nb_col * 12.0).exp() * (-mr_diff * 2.5).exp();
                         if w > 1e-3 {
-                            let (nl1r, nl1g, nl1b) = (srgb_to_lin(base_f32[nbi]), srgb_to_lin(base_f32[nbi + 1]), srgb_to_lin(base_f32[nbi + 2]));
-                            let (nl3r, nl3g, nl3b) = (srgb_to_lin(l3_rgba8[noi] as f32 / 255.0), srgb_to_lin(l3_rgba8[noi + 1] as f32 / 255.0), srgb_to_lin(l3_rgba8[noi + 2] as f32 / 255.0));
-                            smr += w * ((nl3r + EPS) / (nl1r + EPS)).min(16.0);
-                            smg += w * ((nl3g + EPS) / (nl1g + EPS)).min(16.0);
-                            smb += w * ((nl3b + EPS) / (nl1b + EPS)).min(16.0);
+                            smr += w * nb_mr;
+                            smg += w * nb_mg;
+                            smb += w * nb_mb;
                             w_sum += w;
                         }
                     }

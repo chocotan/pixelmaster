@@ -39,7 +39,7 @@ type Slots = [i32; PERSON_SLOTS];
 type Previews = [Option<Vec<u8>>; PERSON_SLOTS];
 const ANALYSIS_MAX_EDGE: u32 = 2048;
 pub const MODEL_REVISION: &str =
-    "scrfd_2.5g+lm194-ext52-v2+dfine-s-obj2coco-040+rtmpose-m-body7-simcc+body-parsing-v5-or-clean30+segnext22-protected+eye-white-iris-v1+face-smooth-flow-v1+body-shaping-v1-three-conditions+scoped-feedback-bilinear-rgb8-v1+body-shaping-local-v1+body-condition-v1+no-face-sdk-profile0+scrfd-grid0-area-prominence+scrfd-dark-proxy-v1+pose-head-rescue-v1+lm194-primary-v1+face-slot-fallback+garment-roi-v6+foreground-rescue+fine-roi-v2-garment+owners50-roi1+clean30-bilinear-v1+pipeline-v65-clean-models";
+    "scrfd_2.5g+lm194-ext52-v2+dfine-s-obj2coco-040+rtmpose-m-body7-simcc+body-parsing-v5-or-clean30+segnext22-protected+eye-white-iris-v1+face-smooth-flow-v1+body-shaping-v1-three-conditions+scoped-feedback-bilinear-rgb8-v1+body-shaping-local-v1+body-condition-v1+no-face-sdk-profile0+scrfd-grid0-area-prominence+scrfd-dark-proxy-v1+pose-head-rescue-v1+lm194-primary-v1+face-slot-fallback+garment-roi-v6+foreground-rescue+fine-roi-v2-garment+owners50-roi1+clean30-bilinear-v1+pipeline-v65-clean-models+aux-eyelash-skin-excl-v1+fluency-hair-excl-v1";
 
 /// Analysis material scope: base person/face/clothes parsing vs full body-shaping materials.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Default)]
@@ -265,42 +265,11 @@ impl NativePhotoAnalyzer {
         let pw = proxy.width() as usize;
         let ph = proxy.height() as usize;
         let bank = local_tone_bank.and_then(|b| SemanticBank::new(b, pw, ph));
-        let person_ch = body_parser::LocalToneSemantic::WholePerson as usize;
-        let face_skin_ch = body_parser::LocalToneSemantic::FaceSkin as usize;
         Ok(with_model!(self, FaceSmoothFlow, |model| {
             faces.iter().enumerate().map(|(i, face)| {
                 let mask = bank.and_then(|b| {
                     let slot = slot_faces.iter().position(|&id| id == i as i32)?;
-                    if slot >= b.slots() {
-                        return None;
-                    }
-                    let [x0, y0, x1, y1] = b.rect(slot);
-                    if x0 >= x1 || y0 >= y1 {
-                        return None;
-                    }
-                    let mut buf = vec![0u8; pw * ph];
-                    for y in y0..y1 {
-                        let row = y * pw;
-                        for x in x0..x1 {
-                            let cell = b.slot(row + x, slot);
-                            let mut fg = cell[person_ch].max(cell[face_skin_ch]);
-                            if fg > 0 {
-                                // Exclude hands (from any person slot) so fingers resting on the
-                                // cheek never enter the contour-smoothing foreground mask.
-                                let mut hand = 0u8;
-                                for fm in fine_masks.iter().flatten() {
-                                    hand = hand
-                                        .max(fm.sample(x as u32, y as u32, body_parser::FineSemantic::LeftHand))
-                                        .max(fm.sample(x as u32, y as u32, body_parser::FineSemantic::RightHand));
-                                }
-                                if hand > 0 {
-                                    fg = ((fg as u32 * (255 - hand as u32)) / 255) as u8;
-                                }
-                            }
-                            buf[row + x] = fg;
-                        }
-                    }
-                    Some(buf)
+                    build_face_smooth_fg_mask(b, fine_masks, slot, pw, ph)
                 });
                 model_output(AnalysisModelKind::FaceSmoothFlow, Some(i), model.infer(proxy, face, mask.as_deref()))
             }).collect::<Result<Vec<_>>>()
@@ -986,4 +955,128 @@ mod tests {
         assert!(bytes.starts_with(&[0xFF, 0xD8]));
         assert!(bytes.len() > 32);
     }
+
+    #[test]
+    fn face_smooth_fg_mask_excludes_hair_clothes_and_hands_while_preserving_face_and_neck() {
+        use body_parser::LocalToneSemantic as Sem;
+        use pm_render_contract::semantics::BANK_STRIDE;
+
+        let (pw, ph) = (16usize, 16usize);
+        let mut raw = vec![0u8; pw * ph * BANK_STRIDE];
+        let set_px = |buf: &mut [u8], x: usize, y: usize, sem: Sem, val: u8| {
+            buf[(y * pw + x) * BANK_STRIDE + sem as usize] = val;
+        };
+
+        // Bare cheek skin (x=4..8, y=4..10)
+        for y in 4..10 {
+            for x in 4..8 {
+                set_px(&mut raw, x, y, Sem::WholePerson, 255);
+                set_px(&mut raw, x, y, Sem::FaceSkin, 255);
+                set_px(&mut raw, x, y, Sem::AllFace, 255);
+            }
+        }
+        // Soft cheek-hair boundary at x=8, y=4..10
+        for y in 4..10 {
+            set_px(&mut raw, 8, y, Sem::WholePerson, 255);
+            set_px(&mut raw, 8, y, Sem::FaceSkin, 128);
+            set_px(&mut raw, 8, y, Sem::Hair, 127);
+        }
+        // Hair framing cheek at x=9..14, y=4..10 (WholePerson=255, Hair=255, FaceSkin=0)
+        for y in 4..10 {
+            for x in 9..14 {
+                set_px(&mut raw, x, y, Sem::WholePerson, 255);
+                set_px(&mut raw, x, y, Sem::Hair, 255);
+            }
+        }
+        // Neck below jaw (x=5..8, y=10..13)
+        for y in 10..13 {
+            for x in 5..8 {
+                set_px(&mut raw, x, y, Sem::WholePerson, 255);
+                set_px(&mut raw, x, y, Sem::NeckSkin, 255);
+            }
+        }
+        // Collar / clothes (x=5..8, y=13..15)
+        for y in 13..15 {
+            for x in 5..8 {
+                set_px(&mut raw, x, y, Sem::WholePerson, 255);
+                set_px(&mut raw, x, y, Sem::Clothes, 255);
+            }
+        }
+
+        let bank = SemanticBank::new(&raw, pw, ph).expect("valid dense bank");
+        let fine_masks = body_parser::FineMaskSlots::default();
+        let fg = super::build_face_smooth_fg_mask(bank, &fine_masks, 0, pw, ph)
+            .expect("mask produced");
+
+        // Cheek skin and neck remain at full foreground weight.
+        assert_eq!(fg[6 * pw + 6], 255, "cheek skin must stay 255");
+        assert_eq!(fg[11 * pw + 6], 255, "neck skin must stay 255");
+        // Soft cheek-hair boundary keeps anti-aliased edge weight (~128).
+        assert!(
+            (126..=130).contains(&fg[6 * pw + 8]),
+            "cheek-hair transition should be ~128, got {}",
+            fg[6 * pw + 8]
+        );
+        // Framing hair and clothes must NOT inflate fg (so channel 3 exposes true jaw/cheek edge).
+        assert_eq!(fg[6 * pw + 10], 0, "hair beside cheek must be excluded");
+        assert_eq!(fg[6 * pw + 13], 0, "outer hair must be excluded");
+        assert_eq!(fg[14 * pw + 6], 0, "clothes/collar must be excluded");
+        assert_eq!(fg[1 * pw + 1], 0, "background must remain 0");
+    }
+}
+
+/// Build the proxy-space foreground mask passed to `FaceSmoothFlow` (channel 3 of the 512² input).
+///
+/// Excludes hair, clothes, and hands from `WholePerson` while retaining face skin, facial parts
+/// (`AllFace`), and neck skin (`NeckSkin`). Bare cheeks keep their exact outer silhouette, while
+/// hair-framed cheeks expose the true cheek/jaw contour edge instead of the outer hair boundary.
+fn build_face_smooth_fg_mask(
+    bank: SemanticBank<'_>,
+    fine_masks: &body_parser::FineMaskSlots,
+    slot: usize,
+    pw: usize,
+    ph: usize,
+) -> Option<Vec<u8>> {
+    if slot >= bank.slots() {
+        return None;
+    }
+    let [x0, y0, x1, y1] = bank.rect(slot);
+    if x0 >= x1 || y0 >= y1 {
+        return None;
+    }
+    let person_ch = body_parser::LocalToneSemantic::WholePerson as usize;
+    let face_skin_ch = body_parser::LocalToneSemantic::FaceSkin as usize;
+    let all_face_ch = body_parser::LocalToneSemantic::AllFace as usize;
+    let neck_skin_ch = body_parser::LocalToneSemantic::NeckSkin as usize;
+    let hair_ch = body_parser::LocalToneSemantic::Hair as usize;
+    let clothes_ch = body_parser::LocalToneSemantic::Clothes as usize;
+
+    let mut buf = vec![0u8; pw * ph];
+    for y in y0..y1 {
+        let row = y * pw;
+        for x in x0..x1 {
+            let cell = bank.slot(row + x, slot);
+            let face_core = cell[face_skin_ch]
+                .max(cell[all_face_ch])
+                .max(cell[neck_skin_ch]);
+            let non_face_occluder = cell[hair_ch].saturating_add(cell[clothes_ch]);
+            let person_clean = cell[person_ch].saturating_sub(non_face_occluder);
+            let mut fg = face_core.max(person_clean);
+            if fg > 0 {
+                // Exclude hands (from any person slot) so fingers resting on the
+                // cheek never enter the contour-smoothing foreground mask.
+                let mut hand = 0u8;
+                for fm in fine_masks.iter().flatten() {
+                    hand = hand
+                        .max(fm.sample(x as u32, y as u32, body_parser::FineSemantic::LeftHand))
+                        .max(fm.sample(x as u32, y as u32, body_parser::FineSemantic::RightHand));
+                }
+                if hand > 0 {
+                    fg = ((fg as u32 * (255 - hand as u32)) / 255) as u8;
+                }
+            }
+            buf[row + x] = fg;
+        }
+    }
+    Some(buf)
 }

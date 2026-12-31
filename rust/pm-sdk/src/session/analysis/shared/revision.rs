@@ -270,7 +270,7 @@ impl Session {
         (required != AnalysisScope::Base
             || (version.usable_masks
                 && !version.legacy
-                && (scope == required || !version.transient)))
+                && (self.doc.export_generation.is_none() || !version.transient)))
             && self.config.models_dir.as_ref() == Some(&version.models)
             && self.config.ort_library == version.ort_library
             && version.current()

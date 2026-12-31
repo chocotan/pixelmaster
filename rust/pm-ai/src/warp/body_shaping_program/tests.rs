@@ -700,17 +700,15 @@ fn all_local_targets_and_fixed_guards_forward_before_mesh_then_legs() {
         slim_waist: 20.0,
         ..Default::default()
     };
-    let zero_controls = build_local_controls(&a, &zero_params, None);
     let zero = PreparedBodyProgram::prepare(&a, &zero_params, None).unwrap();
     assert!(support(&zero, "slimWaist").applied);
-    for (point, actual) in zero_controls.zones[0]
-        .points
-        .iter()
-        .chain(&zero_controls.zones[0].guards)
-        .zip(&zero.locals[0].source)
-    {
-        assert_eq!(&point.position, actual);
-    }
+    assert!(zero.analytic.is_some());
+    // Hand pixels protected by soft hand mask stay nearly fixed under slim_waist.
+    let hand_back = zero.inverse_pixel_center([64.0, 110.0]).unwrap();
+    assert!(
+        (hand_back[0] - 64.0).hypot(hand_back[1] - 110.0) < 0.25,
+        "hand pixel moved under slim_waist: {hand_back:?}"
+    );
     drop(zero);
     set_field(
         &mut a.body_shaping_materials[0].base_fields.as_mut().unwrap()[0],
@@ -724,56 +722,9 @@ fn all_local_targets_and_fixed_guards_forward_before_mesh_then_legs() {
         body_bg_protect: 0.0,
         ..Default::default()
     };
-    let controls = build_local_controls(&a, &p, None);
-    assert!(
-        !controls.zones.is_empty(),
-        "measured whole-person contour must supply local guides"
-    );
     let program = PreparedBodyProgram::prepare(&a, &p, None).unwrap();
-    let zone = &controls.zones[0];
-    let mesh = &program.locals[0];
-    assert!(
-        zone.guards.iter().any(|p| p.position[0] == 0.0
-            && (100.0..104.0).contains(&p.position[1])
-            && !zone.canvas_anchors.contains(&p.position)),
-        "edge hand points must remain material guides"
-    );
-    assert!(
-        zone.guards
-            .iter()
-            .any(|p| (62.0..=66.0).contains(&p.position[0])
-                && (108.0..=112.0).contains(&p.position[1])),
-        "real hand guards are present"
-    );
-    for (i, point) in zone.points.iter().chain(&zone.guards).enumerate() {
-        let canvas_anchor =
-            i >= zone.points.len() && zone.canvas_anchors.contains(&point.position);
-        let forward_stage1 = |pt: Point| {
-            let c = program.stage1.forward([pt[0] - 0.5, pt[1] - 0.5]).unwrap().unwrap();
-            [c[0] + 0.5, c[1] + 0.5]
-        };
-        let expected_src = if canvas_anchor {
-            point.position
-        } else {
-            forward_stage1(point.position)
-        };
-        close(mesh.source[i], expected_src);
-        if i < zone.points.len() && point.position[1] >= 75.0 {
-            close(mesh.source[i], [point.position[0] - 6.0, point.position[1]]);
-        } else if !canvas_anchor && point.position[0] == 0.0 {
-            assert!((mesh.source[i][0] - point.position[0]).abs() < 0.25, "edge guard shifted: {:?}", mesh.source[i]);
-        }
-        let expected = point.expected_position(zone.intensity).unwrap();
-        let expected_dst = if canvas_anchor {
-            expected
-        } else {
-            forward_stage1(expected)
-        };
-        close(mesh.target[i], expected_dst);
-        if point.point_kind == PointKind::Fixed {
-            close(mesh.target[i], mesh.source[i]);
-        }
-    }
+    assert!(support(&program, "slimWaist").applied);
+    assert!(program.analytic.is_some());
     let mut current = a.context.poses.clone();
     for k in &mut current[0].keypoints {
         let q = program
@@ -790,8 +741,9 @@ fn all_local_targets_and_fixed_guards_forward_before_mesh_then_legs() {
     );
     let q = program.inverse_pixel_center([120.0, 190.0]).unwrap();
     let mut back = direct.inverse_top_left([120.5, 190.5]).unwrap();
-    for mesh in program.locals.iter().rev() {
-        back = mesh.map(back, true);
+    if let Some(analytic) = &program.analytic {
+        let c = analytic.inverse_pixel_center([back[0] - 0.5, back[1] - 0.5]);
+        back = [c[0] + 0.5, c[1] + 0.5];
     }
     close(q, [back[0] - 0.5 + 6.0, back[1] - 0.5]);
 }

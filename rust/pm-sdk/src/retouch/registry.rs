@@ -390,7 +390,7 @@ impl StageSpec {
             .take(stage_exec_pos(self.id.index()))
             .filter(move |id| {
                 id.domains().intersects(self.domains)
-                    && !(is_wrinkle_v2_stage(self.id.index()) && is_wrinkle_v2_stage(id.index()))
+                    && !is_decoupled_same_domain_pair(id.index(), self.id.index())
             })
     }
 }
@@ -771,6 +771,14 @@ pub(crate) fn stage_domains(stage: usize) -> DomainMask {
 #[inline]
 pub(crate) const fn is_wrinkle_v2_stage(stage: usize) -> bool {
     stage < COUNT && matches!(STAGE_SPECS[stage].preset, RetouchPreset::FaceWrinkles)
+}
+
+/// Same-domain stage pairs that edit disjoint masks (`wrinkle_v2` zones, or `HairFlyaway`
+/// background halo vs `HairStrand` person/skin halo) and therefore never invalidate each other.
+#[inline]
+pub(crate) const fn is_decoupled_same_domain_pair(earlier: usize, later: usize) -> bool {
+    (is_wrinkle_v2_stage(earlier) && is_wrinkle_v2_stage(later))
+        || (earlier == StageId::HairFlyaway.index() && later == StageId::HairStrand.index())
 }
 
 #[inline]

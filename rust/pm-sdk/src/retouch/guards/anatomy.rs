@@ -489,30 +489,84 @@ pub(crate) fn rasterize_eyelash_rim_protection(lm: &[[f32; 2]], edge: usize) -> 
         let ew = (u1 - u0).max(10.0);
         // Clamp eye height for squinted/blinking eyes so lash protection stays physically sized.
         let eh = (v1 - v0).max(ew * 0.28);
-        // Upper lid + flared upper lash arc (reaches ~0.68*eh above upper lid, clears eyebrows
-        // while keeping outer temple blemishes outside `0.60*ew` editable).
+        // Upper lid + flared upper lash arc (widened laterally/vertically to cover outer-corner
+        // and upward-curled lashes on profiles and small faces).
         fill_rotated_smooth_ellipse(
             &mut prot,
             edge,
             &frame,
             u_c,
-            v_c - 0.24 * eh,
-            (0.60 * ew).max(6.0),
-            (0.94 * eh).max(5.0),
-            0.76,
+            v_c - 0.28 * eh,
+            (0.72 * ew).max(6.0),
+            (1.08 * eh).max(5.0),
+            0.80,
         );
-        // Lower lash rim + curled mascara lower lashes (reaches ~0.88*eh below lower lid,
-        // still >=0.55*eh clear of under-eye tear moles at ~2.0*eh).
+        // Lower lash rim + curled mascara lower lashes (widened laterally while staying clear
+        // of under-eye tear moles and cheek freckles).
         fill_rotated_smooth_ellipse(
             &mut prot,
             edge,
             &frame,
             u_c,
-            v_c + 0.36 * eh,
-            (0.56 * ew).max(5.5),
-            (1.02 * eh).max(4.5),
-            0.78,
+            v_c + 0.22 * eh,
+            (0.66 * ew).max(5.5),
+            (0.74 * eh).max(4.5),
+            0.80,
         );
     }
     prot
+}
+
+/// Fast point-wise geometric eyelash rim protection in source-image coordinates,
+/// matching [`rasterize_eyelash_rim_protection`] without allocating a mask grid.
+pub(crate) fn eyelash_rim_protection_at_source_point(lm: &[[f32; 2]], pt: [f32; 2]) -> f32 {
+    if !has_supported_landmarks(lm) {
+        return 0.0;
+    }
+    let Some(frame) = HeadFrame::from_landmarks(lm, HeadFrame::eye_mid(lm), nose_tip(lm)) else {
+        return 0.0;
+    };
+    let u = frame.proj_u(pt);
+    let v = frame.proj_v(pt);
+    let eyes: [&[[f32; 2]]; 2] = if is_lm194(lm) {
+        [&lm[lm194::LEFT_EYE], &lm[lm194::RIGHT_EYE]]
+    } else {
+        [&lm[lm106::LEFT_EYE], &lm[lm106::RIGHT_EYE]]
+    };
+    let mut best = 0.0f32;
+    for pts in eyes {
+        let (mut u0, mut u1, mut v0, mut v1) =
+            (f32::INFINITY, f32::NEG_INFINITY, f32::INFINITY, f32::NEG_INFINITY);
+        for &p in pts {
+            let pu = frame.proj_u(p);
+            let pv = frame.proj_v(p);
+            u0 = u0.min(pu);
+            u1 = u1.max(pu);
+            v0 = v0.min(pv);
+            v1 = v1.max(pv);
+        }
+        let u_c = 0.5 * (u0 + u1);
+        let v_c = 0.5 * (v0 + v1);
+        let ew = (u1 - u0).max(1.0);
+        let eh = (v1 - v0).max(ew * 0.28);
+        for (ev, rx, ry, inner_r) in [
+            (v_c - 0.28 * eh, 0.72 * ew, 1.08 * eh, 0.80_f32),
+            (v_c + 0.22 * eh, 0.66 * ew, 0.74 * eh, 0.80_f32),
+        ] {
+            let du = (u - u_c) / rx;
+            let dv = (v - ev) / ry;
+            let r2 = du * du + dv * dv;
+            if r2 >= 1.0 {
+                continue;
+            }
+            let r = r2.sqrt();
+            let val = if r <= inner_r {
+                1.0
+            } else {
+                smoothstep(1.0, inner_r, r)
+            };
+            best = best.max(val);
+        }
+    }
+    best
 }

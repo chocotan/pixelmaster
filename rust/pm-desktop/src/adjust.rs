@@ -532,6 +532,7 @@ pub fn panel_with_histogram(
                         "色温 (按拍摄)"
                     };
                     changed |= ResetSlider {
+                        id_salt: Some("raw-kelvin"),
                         colors: temp_colors,
                         unit: "K",
                         as_shot: Some(shot.round()),

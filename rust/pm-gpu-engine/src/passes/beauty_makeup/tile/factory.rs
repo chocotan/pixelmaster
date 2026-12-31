@@ -185,7 +185,7 @@ impl<'ctx> MakeupTileFactory<'ctx> {
         let mut packed = params.pack();
         packed.flags[1] = u32::from(self.boundary.domain() == MakeupDomain::NativeDisplaySrgb);
         let mut inputs = inputs;
-        if params.eye_bright <= 0. {
+        if params.eye_bright <= 0. && params.silkworm <= 0.1 {
             inputs.eye_highlight = None;
         }
         let bindings = if active {

@@ -214,7 +214,12 @@ fn cpu_apply_patch(w: usize, h: usize, rgba: &mut [f32], p: &CpuPatch<'_>) {
                         );
                         let base_u = mm[1].max(mm[2]);
                         let rem = (mm[0] - base_u).max(0.0);
-                        let alpha = (deg * ((mm[1] * a_val).max(mm[2] * f_val) + rem * (a_val * f_val))).clamp(0.0, 1.0) * feather;
+                        let raw_p = ((mm[1] * a_val).max(mm[2] * f_val) + rem * (a_val * f_val)).clamp(0.0, 1.0);
+                        let db_t = ((raw_p - 0.12) / 0.14).clamp(0.0, 1.0);
+                        let mt = ((mask_val - 0.04) / (0.45 - 0.04)).clamp(0.0, 1.0);
+                        let mask_gate = mt * mt * (3.0 - 2.0 * mt);
+                        let eff_p = raw_p * (db_t * db_t * (3.0 - 2.0 * db_t)) * mask_gate;
+                        let alpha = (deg * eff_p).clamp(0.0, 1.0) * feather;
                         if alpha > 1e-4 {
                             let hf = p.high_freq.filter(|_| t_val > 0.0).map(sample3).unwrap_or([0.0; 3]);
                             for c in 0..3 {
@@ -234,9 +239,8 @@ fn cpu_apply_patch(w: usize, h: usize, rgba: &mut [f32], p: &CpuPatch<'_>) {
                 }
                 RetouchBlendMode::BodyNeutralGraySat => {
                     let bm = p.body_mask.map(&sample1).unwrap_or(mask_val) * feather;
-                    let twice_m = 2.0 * bm;
-                    if twice_m > 1e-6 && deg > 0.0 {
-                        let ratio = (twice_m * deg).clamp(0.0, 1.0) / twice_m.clamp(0.0, 1.0);
+                    if bm > 1e-6 && deg > 0.0 {
+                        let ratio = deg.clamp(0.0, 1.0);
                         for c in 0..3 {
                             rgba[idx + c] = (rgba[idx + c] + (d_raw[c] * feather) * ratio).clamp(0.0, 1.0);
                         }
@@ -379,6 +383,10 @@ fn cpu_transfer_l3_rgba8_ref(
                     .max((g2 as i32 - g1 as i32).abs())
                     .max((b2 as i32 - b1 as i32).abs()) as f32 / 255.0;
                 if l2_diff > 0.025 {
+                    let center_l3_mag = (l3r - l1r).abs().max((l3g - l1g).abs()).max((l3b - l1b).abs());
+                    let is_double_lift = mr.max(mg).max(mb) > 2.8 && l2_diff > 0.15;
+                    let mr_sum = (mr + mg + mb).max(EPS);
+                    let (mr_nr, mr_ng, mr_nb) = (mr / mr_sum, mg / mr_sum, mb / mr_sum);
                     let (mut w_sum, mut smr, mut smg, mut smb) = (0.0f32, 0.0f32, 0.0f32, 0.0f32);
                     for &(dx, dy) in &RING {
                         let nx = (x as isize + dx).clamp(0, l3_w as isize - 1) as usize;
@@ -386,6 +394,12 @@ fn cpu_transfer_l3_rgba8_ref(
                         let nbi = ((oy + ny) * base_w + (ox + nx)) * 4;
                         let noi = (ny * l3_w + nx) * 4;
                         let (nr1, ng1, nb1) = (base_rgba8[nbi], base_rgba8[nbi + 1], base_rgba8[nbi + 2]);
+                        let (nl1r, nl1g, nl1b) = (srgb_to_lin(nr1 as f32 / 255.0), srgb_to_lin(ng1 as f32 / 255.0), srgb_to_lin(nb1 as f32 / 255.0));
+                        let (nl3r, nl3g, nl3b) = (srgb_to_lin(l3_rgba8[noi] as f32 / 255.0), srgb_to_lin(l3_rgba8[noi + 1] as f32 / 255.0), srgb_to_lin(l3_rgba8[noi + 2] as f32 / 255.0));
+                        let nb_l3_mag = (nl3r - nl1r).abs().max((nl3g - nl1g).abs()).max((nl3b - nl1b).abs());
+                        if center_l3_mag > 0.015 && nb_l3_mag < 0.004 {
+                            continue;
+                        }
                         let (nr2, ng2, nb2) = (l2_u8[nbi], l2_u8[nbi + 1], l2_u8[nbi + 2]);
                         let nb_change = (nr2 as i32 - nr1 as i32).abs()
                             .max((ng2 as i32 - ng1 as i32).abs())
@@ -393,13 +407,20 @@ fn cpu_transfer_l3_rgba8_ref(
                         let nb_col = ((nr2 as i32 - r2 as i32).abs()
                             + (ng2 as i32 - g2 as i32).abs()
                             + (nb2 as i32 - b2 as i32).abs()) as f32 / (3.0 * 255.0);
-                        let w = (-nb_change * 32.0 - nb_col * 12.0).exp();
+                        let nb_mr = ((nl3r + EPS) / (nl1r + EPS)).min(16.0);
+                        let nb_mg = ((nl3g + EPS) / (nl1g + EPS)).min(16.0);
+                        let nb_mb = ((nl3b + EPS) / (nl1b + EPS)).min(16.0);
+                        let mr_diff = if is_double_lift {
+                            let ns = (nb_mr + nb_mg + nb_mb).max(EPS);
+                            (nb_mr / ns - mr_nr).abs() + (nb_mg / ns - mr_ng).abs() + (nb_mb / ns - mr_nb).abs()
+                        } else {
+                            (nb_mr - mr).abs() + (nb_mg - mg).abs() + (nb_mb - mb).abs()
+                        };
+                        let w = (-nb_change * 32.0 - nb_col * 12.0).exp() * (-mr_diff * 2.5).exp();
                         if w > 1e-3 {
-                            let (nl1r, nl1g, nl1b) = (srgb_to_lin(nr1 as f32 / 255.0), srgb_to_lin(ng1 as f32 / 255.0), srgb_to_lin(nb1 as f32 / 255.0));
-                            let (nl3r, nl3g, nl3b) = (srgb_to_lin(l3_rgba8[noi] as f32 / 255.0), srgb_to_lin(l3_rgba8[noi + 1] as f32 / 255.0), srgb_to_lin(l3_rgba8[noi + 2] as f32 / 255.0));
-                            smr += w * ((nl3r + EPS) / (nl1r + EPS)).min(16.0);
-                            smg += w * ((nl3g + EPS) / (nl1g + EPS)).min(16.0);
-                            smb += w * ((nl3b + EPS) / (nl1b + EPS)).min(16.0);
+                            smr += w * nb_mr;
+                            smg += w * nb_mg;
+                            smb += w * nb_mb;
                             w_sum += w;
                         }
                     }

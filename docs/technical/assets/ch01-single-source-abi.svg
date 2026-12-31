@@ -1,0 +1,143 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 596" width="960" height="596">
+<defs>
+  <marker id="arr-v" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+    <path d="M 0 1.5 L 8.5 5 L 0 8.5 z" fill="#a371f7"/>
+  </marker>
+  <marker id="arr-g" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+    <path d="M 0 1.5 L 8.5 5 L 0 8.5 z" fill="#3fb950"/>
+  </marker>
+</defs>
+<rect width="960" height="596" rx="14" fill="#0d1117" stroke="#30363d" stroke-width="1.5"/>
+<text x="26" y="36" fill="#e6edf3" font-family="-apple-system, BlinkMacSystemFont, 'Noto Sans CJK SC', 'Noto Sans CJK HK', 'Microsoft YaHei', sans-serif" font-size="17" font-weight="700">单源 Rust → WGSL 编译期 ABI 生成与 Naga 16-Byte 内存布局反射校验</text>
+<text x="26" y="55" fill="#8b949e" font-family="-apple-system, BlinkMacSystemFont, 'Noto Sans CJK SC', 'Noto Sans CJK HK', 'Microsoft YaHei', sans-serif" font-size="11.5">构建期生成 $OUT_DIR/shared_abi.wgsl · 显式 vec4 四元组消除跨驱动填充错位 · 测试期 Layouter 逐字段 offset_of! 断言</text>
+<rect x="742" y="20" width="194" height="30" rx="15" fill="#161b22" stroke="#3fb950" stroke-width="1.2"/>
+<circle cx="759" cy="35" r="4.5" fill="#3fb950"/>
+<text x="772" y="39" fill="#e6edf3" font-family="'JetBrains Mono', 'Fira Code', 'SFMono-Regular', Consolas, 'Liberation Mono', monospace" font-size="11.5" font-weight="600">Uniform &lt;= 4096 B</text>
+<rect x="24" y="72" width="272" height="190" rx="10" fill="#161b22" stroke="#58a6ff" stroke-width="1.3"/>
+<rect x="24" y="72" width="272" height="25" rx="10" fill="#58a6ff" fill-opacity="0.15"/>
+<text x="34" y="89" fill="#58a6ff" font-family="-apple-system, BlinkMacSystemFont, 'Noto Sans CJK SC', 'Noto Sans CJK HK', 'Microsoft YaHei', sans-serif" font-size="11.2" font-weight="700">① 权威单一真相源 (pm-render-contract)</text>
+<text x="34" y="111" fill="#8b949e" font-family="'JetBrains Mono', 'Fira Code', 'SFMono-Regular', Consolas, 'Liberation Mono', monospace" font-size="9.6">gpu_abi.rs · semantics.rs · geometry.rs</text>
+<rect x="33" y="120" width="254" height="132" rx="6" fill="#0d1117" stroke="#30363d" stroke-width="1"/>
+<text x="41" y="136.0" fill="#e6edf3" font-family="'JetBrains Mono', 'Fira Code', 'SFMono-Regular', Consolas, 'Liberation Mono', monospace" font-size="9.2">pub const PERSON_SLOTS: usize = 50;</text>
+<text x="41" y="150.5" fill="#e6edf3" font-family="'JetBrains Mono', 'Fira Code', 'SFMono-Regular', Consolas, 'Liberation Mono', monospace" font-size="9.2">pub const BANK_STRIDE: usize = 68;</text>
+<text x="41" y="165.0" fill="#8b949e" font-family="'JetBrains Mono', 'Fira Code', 'SFMono-Regular', Consolas, 'Liberation Mono', monospace" font-size="9.2">#[repr(transparent)] // 10 bitflags</text>
+<text x="41" y="179.5" fill="#58a6ff" font-family="'JetBrains Mono', 'Fira Code', 'SFMono-Regular', Consolas, 'Liberation Mono', monospace" font-size="9.2">pub struct RetouchCompositeFlags(u32);</text>
+<text x="41" y="194.0" fill="#8b949e" font-family="'JetBrains Mono', 'Fira Code', 'SFMono-Regular', Consolas, 'Liberation Mono', monospace" font-size="9.2">#[repr(u32)] // 0..=10 blend modes</text>
+<text x="41" y="208.5" fill="#58a6ff" font-family="'JetBrains Mono', 'Fira Code', 'SFMono-Regular', Consolas, 'Liberation Mono', monospace" font-size="9.2">pub enum RetouchBlendModeCode { .. }</text>
+<text x="41" y="223.0" fill="#d29922" font-family="'JetBrains Mono', 'Fira Code', 'SFMono-Regular', Consolas, 'Liberation Mono', monospace" font-size="9.2">MakeupSlotMask::UNIFORM_NONE = 1&lt;&lt;50;</text>
+<text x="41" y="237.5" fill="#a371f7" font-family="'JetBrains Mono', 'Fira Code', 'SFMono-Regular', Consolas, 'Liberation Mono', monospace" font-size="9.2">WarpProtectMask · TransferL3Flags</text>
+<line x1="298" y1="169" x2="340" y2="169" stroke="#a371f7" stroke-width="1.8" marker-end="url(#arr-v)"/>
+<text x="320" y="159" text-anchor="middle" fill="#a371f7" font-family="'JetBrains Mono', 'Fira Code', 'SFMono-Regular', Consolas, 'Liberation Mono', monospace" font-size="8.8">build.rs</text>
+<rect x="344" y="72" width="272" height="190" rx="10" fill="#161b22" stroke="#a371f7" stroke-width="1.3"/>
+<rect x="344" y="72" width="272" height="25" rx="10" fill="#a371f7" fill-opacity="0.15"/>
+<text x="354" y="89" fill="#a371f7" font-family="-apple-system, BlinkMacSystemFont, 'Noto Sans CJK SC', 'Noto Sans CJK HK', 'Microsoft YaHei', sans-serif" font-size="11.2" font-weight="700">② 紧凑幂等生成 (shared_abi.wgsl)</text>
+<text x="354" y="111" fill="#8b949e" font-family="-apple-system, BlinkMacSystemFont, 'Noto Sans CJK SC', 'Noto Sans CJK HK', 'Microsoft YaHei', sans-serif" font-size="9.8">12 常量/行紧凑排版 · 内容未变免刷 mtime</text>
+<rect x="353" y="120" width="254" height="132" rx="6" fill="#0d1117" stroke="#30363d" stroke-width="1"/>
+<text x="361" y="136.0" fill="#8b949e" font-family="'JetBrains Mono', 'Fira Code', 'SFMono-Regular', Consolas, 'Liberation Mono', monospace" font-size="9.1">// Auto-generated — do not hand-edit.</text>
+<text x="361" y="150.5" fill="#3fb950" font-family="'JetBrains Mono', 'Fira Code', 'SFMono-Regular', Consolas, 'Liberation Mono', monospace" font-size="9.1">const PM_PERSON_SLOTS: u32 = 50u;</text>
+<text x="361" y="165.0" fill="#3fb950" font-family="'JetBrains Mono', 'Fira Code', 'SFMono-Regular', Consolas, 'Liberation Mono', monospace" font-size="9.1">const PM_SEMANTICS_PER_SLOT: u32 = 17u;</text>
+<text x="361" y="179.5" fill="#3fb950" font-family="'JetBrains Mono', 'Fira Code', 'SFMono-Regular', Consolas, 'Liberation Mono', monospace" font-size="9.1">const PM_BANK_STRIDE: u32 = 68u;</text>
+<text x="361" y="194.0" fill="#d29922" font-family="'JetBrains Mono', 'Fira Code', 'SFMono-Regular', Consolas, 'Liberation Mono', monospace" font-size="9.1">const PM_MAKEUP_SLOT_MASK_NONE:</text>
+<text x="361" y="208.5" fill="#d29922" font-family="'JetBrains Mono', 'Fira Code', 'SFMono-Regular', Consolas, 'Liberation Mono', monospace" font-size="9.1">  vec2&lt;u32&gt; = vec2&lt;u32&gt;(0u, 262144u);</text>
+<text x="361" y="223.0" fill="#58a6ff" font-family="'JetBrains Mono', 'Fira Code', 'SFMono-Regular', Consolas, 'Liberation Mono', monospace" font-size="9.1">const PM_RETOUCH_FLAG_HAS_MASK: u32 = 1u;</text>
+<text x="361" y="237.5" fill="#e6edf3" font-family="'JetBrains Mono', 'Fira Code', 'SFMono-Regular', Consolas, 'Liberation Mono', monospace" font-size="9.1">const PM_REC709_LUMA: vec3&lt;f32&gt; = ...;</text>
+<line x1="618" y1="169" x2="660" y2="169" stroke="#3fb950" stroke-width="1.8" marker-end="url(#arr-g)"/>
+<text x="640" y="159" text-anchor="middle" fill="#3fb950" font-family="'JetBrains Mono', 'Fira Code', 'SFMono-Regular', Consolas, 'Liberation Mono', monospace" font-size="8.8">include!</text>
+<rect x="664" y="72" width="272" height="190" rx="10" fill="#161b22" stroke="#3fb950" stroke-width="1.3"/>
+<rect x="664" y="72" width="272" height="25" rx="10" fill="#3fb950" fill-opacity="0.15"/>
+<text x="674" y="89" fill="#3fb950" font-family="-apple-system, BlinkMacSystemFont, 'Noto Sans CJK SC', 'Noto Sans CJK HK', 'Microsoft YaHei', sans-serif" font-size="11.2" font-weight="700">③ 生产着色器拼装与多维变体矩阵</text>
+<text x="674" y="111" fill="#8b949e" font-family="-apple-system, BlinkMacSystemFont, 'Noto Sans CJK SC', 'Noto Sans CJK HK', 'Microsoft YaHei', sans-serif" font-size="9.8">守护 S6 分块 350 行预算 · 全生产变体一致</text>
+<rect x="673" y="120" width="254" height="132" rx="6" fill="#1f242d" stroke="#30363d" stroke-width="1"/>
+<circle cx="684" cy="136" r="3.5" fill="#3fb950"/>
+<text x="694" y="140" fill="#e6edf3" font-family="-apple-system, BlinkMacSystemFont, 'Noto Sans CJK SC', 'Noto Sans CJK HK', 'Microsoft YaHei', sans-serif" font-size="10.3" font-weight="600">SHARED_ABI_WGSL 编译期注入</text>
+<text x="694" y="155" fill="#8b949e" font-family="'JetBrains Mono', 'Fira Code', 'SFMono-Regular', Consolas, 'Liberation Mono', monospace" font-size="8.9">s6_common / eyes / cosmetics (全图+分块)</text>
+<circle cx="684" cy="176" r="3.5" fill="#58a6ff"/>
+<text x="694" y="180" fill="#e6edf3" font-family="-apple-system, BlinkMacSystemFont, 'Noto Sans CJK SC', 'Noto Sans CJK HK', 'Microsoft YaHei', sans-serif" font-size="10.3" font-weight="600">位宽与色域边界变体</text>
+<text x="694" y="195" fill="#8b949e" font-family="'JetBrains Mono', 'Fira Code', 'SFMono-Regular', Consolas, 'Liberation Mono', monospace" font-size="8.9">Rgba16Float (SDR) × Rgba32Float (HDR)</text>
+<circle cx="684" cy="216" r="3.5" fill="#a371f7"/>
+<text x="694" y="220" fill="#e6edf3" font-family="-apple-system, BlinkMacSystemFont, 'Noto Sans CJK SC', 'Noto Sans CJK HK', 'Microsoft YaHei', sans-serif" font-size="10.3" font-weight="600">跨平台算术精度变体</text>
+<text x="694" y="235" fill="#8b949e" font-family="'JetBrains Mono', 'Fira Code', 'SFMono-Regular', Consolas, 'Liberation Mono', monospace" font-size="8.9">HostFma × CanonicalSse41 (S3 肤质/统一)</text>
+<rect x="24" y="280" width="540" height="292" rx="10" fill="#161b22" stroke="#d29922" stroke-width="1.3"/>
+<rect x="24" y="280" width="540" height="25" rx="10" fill="#d29922" fill-opacity="0.15"/>
+<text x="36" y="297" fill="#d29922" font-family="-apple-system, BlinkMacSystemFont, 'Noto Sans CJK SC', 'Noto Sans CJK HK', 'Microsoft YaHei', sans-serif" font-size="11.5" font-weight="700">④ #[repr(C, align(16))] Pod 四元组显式对齐（根除 vec3 隐式 4B 填充漂移）</text>
+<rect x="36" y="314" width="246" height="48" rx="6" fill="#1f242d" stroke="#e83e6b" stroke-width="1"/>
+<text x="44" y="330" fill="#e83e6b" font-family="-apple-system, BlinkMacSystemFont, 'Noto Sans CJK SC', 'Noto Sans CJK HK', 'Microsoft YaHei', sans-serif" font-size="10" font-weight="700">✕ 裸 [f32; 3] vs WGSL vec3f 陷阱</text>
+<text x="44" y="345" fill="#8b949e" font-family="'JetBrains Mono', 'Fira Code', 'SFMono-Regular', Consolas, 'Liberation Mono', monospace" font-size="8.9">Rust: 12B 紧排 | WGSL: align(16)+4B</text>
+<text x="44" y="357" fill="#8b949e" font-family="-apple-system, BlinkMacSystemFont, 'Noto Sans CJK SC', 'Noto Sans CJK HK', 'Microsoft YaHei', sans-serif" font-size="8.9">后续标量/数组字段在跨驱动下整体错位</text>
+<rect x="292" y="314" width="260" height="48" rx="6" fill="#1f242d" stroke="#3fb950" stroke-width="1"/>
+<text x="300" y="330" fill="#3fb950" font-family="-apple-system, BlinkMacSystemFont, 'Noto Sans CJK SC', 'Noto Sans CJK HK', 'Microsoft YaHei', sans-serif" font-size="10" font-weight="700">✓ PixelMaster 16-Byte 四元组契约</text>
+<rect x="300.0" y="337" width="58" height="19" rx="3" fill="#0d1117" stroke="#58a6ff" stroke-width="0.9"/>
+<text x="329.0" y="350" text-anchor="middle" fill="#e6edf3" font-family="'JetBrains Mono', 'Fira Code', 'SFMono-Regular', Consolas, 'Liberation Mono', monospace" font-size="8.5">+0 x:f32</text>
+<rect x="361.5" y="337" width="58" height="19" rx="3" fill="#0d1117" stroke="#58a6ff" stroke-width="0.9"/>
+<text x="390.5" y="350" text-anchor="middle" fill="#e6edf3" font-family="'JetBrains Mono', 'Fira Code', 'SFMono-Regular', Consolas, 'Liberation Mono', monospace" font-size="8.5">+4 y:f32</text>
+<rect x="423.0" y="337" width="58" height="19" rx="3" fill="#0d1117" stroke="#58a6ff" stroke-width="0.9"/>
+<text x="452.0" y="350" text-anchor="middle" fill="#e6edf3" font-family="'JetBrains Mono', 'Fira Code', 'SFMono-Regular', Consolas, 'Liberation Mono', monospace" font-size="8.5">+8 z:f32</text>
+<rect x="484.5" y="337" width="58" height="19" rx="3" fill="#0d1117" stroke="#d29922" stroke-width="0.9"/>
+<text x="513.5" y="350" text-anchor="middle" fill="#e6edf3" font-family="'JetBrains Mono', 'Fira Code', 'SFMono-Regular', Consolas, 'Liberation Mono', monospace" font-size="8.5">+12 w:f32</text>
+<text x="36" y="381" fill="#e6edf3" font-family="-apple-system, BlinkMacSystemFont, 'Noto Sans CJK SC', 'Noto Sans CJK HK', 'Microsoft YaHei', sans-serif" font-size="10.8" font-weight="600">S7 ColorParams ↔ WGSL struct Params 逐段字节偏移映射（总长 800 B = 50 × 16 B）：</text>
+<rect x="36" y="390" width="516" height="24" rx="4" fill="#0d1117" stroke="#30363d" stroke-width="0.9"/>
+<rect x="36" y="390" width="4" height="24" rx="2" fill="#58a6ff"/>
+<text x="46" y="405.5" fill="#58a6ff" font-family="'JetBrains Mono', 'Fira Code', 'SFMono-Regular', Consolas, 'Liberation Mono', monospace" font-size="9.3" font-weight="600">0x000</text>
+<text x="90" y="405.5" fill="#8b949e" font-family="'JetBrains Mono', 'Fira Code', 'SFMono-Regular', Consolas, 'Liberation Mono', monospace" font-size="9.0">0..64 B</text>
+<text x="160" y="405.5" fill="#e6edf3" font-family="'JetBrains Mono', 'Fira Code', 'SFMono-Regular', Consolas, 'Liberation Mono', monospace" font-size="9.1">controls, finish, vignette[2]</text>
+<text x="543" y="405.5" text-anchor="end" fill="#8b949e" font-family="'JetBrains Mono', 'Fira Code', 'SFMono-Regular', Consolas, 'Liberation Mono', monospace" font-size="8.9">4 × vec4f (64 B)</text>
+<rect x="36" y="418" width="516" height="24" rx="4" fill="#0d1117" stroke="#30363d" stroke-width="0.9"/>
+<rect x="36" y="418" width="4" height="24" rx="2" fill="#58a6ff"/>
+<text x="46" y="433.5" fill="#58a6ff" font-family="'JetBrains Mono', 'Fira Code', 'SFMono-Regular', Consolas, 'Liberation Mono', monospace" font-size="9.3" font-weight="600">0x040</text>
+<text x="90" y="433.5" fill="#8b949e" font-family="'JetBrains Mono', 'Fira Code', 'SFMono-Regular', Consolas, 'Liberation Mono', monospace" font-size="9.0">64..192 B</text>
+<text x="160" y="433.5" fill="#e6edf3" font-family="'JetBrains Mono', 'Fira Code', 'SFMono-Regular', Consolas, 'Liberation Mono', monospace" font-size="9.1">grading[4], grade_ctrl, bw[2], cal</text>
+<text x="543" y="433.5" text-anchor="end" fill="#8b949e" font-family="'JetBrains Mono', 'Fira Code', 'SFMono-Regular', Consolas, 'Liberation Mono', monospace" font-size="8.9">8 × vec4f (128 B)</text>
+<rect x="36" y="446" width="516" height="24" rx="4" fill="#0d1117" stroke="#30363d" stroke-width="0.9"/>
+<rect x="36" y="446" width="4" height="24" rx="2" fill="#a371f7"/>
+<text x="46" y="461.5" fill="#a371f7" font-family="'JetBrains Mono', 'Fira Code', 'SFMono-Regular', Consolas, 'Liberation Mono', monospace" font-size="9.3" font-weight="600">0x0C0</text>
+<text x="90" y="461.5" fill="#8b949e" font-family="'JetBrains Mono', 'Fira Code', 'SFMono-Regular', Consolas, 'Liberation Mono', monospace" font-size="9.0">192..320 B</text>
+<text x="160" y="461.5" fill="#e6edf3" font-family="'JetBrains Mono', 'Fira Code', 'SFMono-Regular', Consolas, 'Liberation Mono', monospace" font-size="9.1">hsl: [[f32; 4]; 8] (8 色相带 H/S/L)</text>
+<text x="543" y="461.5" text-anchor="end" fill="#8b949e" font-family="'JetBrains Mono', 'Fira Code', 'SFMono-Regular', Consolas, 'Liberation Mono', monospace" font-size="8.9">array&lt;vec4f, 8&gt;</text>
+<rect x="36" y="474" width="516" height="24" rx="4" fill="#0d1117" stroke="#30363d" stroke-width="0.9"/>
+<rect x="36" y="474" width="4" height="24" rx="2" fill="#d29922"/>
+<text x="46" y="489.5" fill="#d29922" font-family="'JetBrains Mono', 'Fira Code', 'SFMono-Regular', Consolas, 'Liberation Mono', monospace" font-size="9.3" font-weight="600">0x140</text>
+<text x="90" y="489.5" fill="#8b949e" font-family="'JetBrains Mono', 'Fira Code', 'SFMono-Regular', Consolas, 'Liberation Mono', monospace" font-size="9.0">320..704 B</text>
+<text x="160" y="489.5" fill="#e6edf3" font-family="'JetBrains Mono', 'Fira Code', 'SFMono-Regular', Consolas, 'Liberation Mono', monospace" font-size="9.1">points: [PointColor; 8] (Oklab 点色)</text>
+<text x="543" y="489.5" text-anchor="end" fill="#8b949e" font-family="'JetBrains Mono', 'Fira Code', 'SFMono-Regular', Consolas, 'Liberation Mono', monospace" font-size="8.9">8 × 48 B (384 B)</text>
+<rect x="36" y="502" width="516" height="24" rx="4" fill="#0d1117" stroke="#30363d" stroke-width="0.9"/>
+<rect x="36" y="502" width="4" height="24" rx="2" fill="#3fb950"/>
+<text x="46" y="517.5" fill="#3fb950" font-family="'JetBrains Mono', 'Fira Code', 'SFMono-Regular', Consolas, 'Liberation Mono', monospace" font-size="9.3" font-weight="600">0x2C0</text>
+<text x="90" y="517.5" fill="#8b949e" font-family="'JetBrains Mono', 'Fira Code', 'SFMono-Regular', Consolas, 'Liberation Mono', monospace" font-size="9.0">704..784 B</text>
+<text x="160" y="517.5" fill="#e6edf3" font-family="'JetBrains Mono', 'Fira Code', 'SFMono-Regular', Consolas, 'Liberation Mono', monospace" font-size="9.1">config, canvas, param[2], guide_xform</text>
+<text x="543" y="517.5" text-anchor="end" fill="#8b949e" font-family="'JetBrains Mono', 'Fira Code', 'SFMono-Regular', Consolas, 'Liberation Mono', monospace" font-size="8.9">vec4u + 4 × vec4f</text>
+<rect x="36" y="530" width="516" height="24" rx="4" fill="#0d1117" stroke="#30363d" stroke-width="0.9"/>
+<rect x="36" y="530" width="4" height="24" rx="2" fill="#e83e6b"/>
+<text x="46" y="545.5" fill="#e83e6b" font-family="'JetBrains Mono', 'Fira Code', 'SFMono-Regular', Consolas, 'Liberation Mono', monospace" font-size="9.3" font-weight="600">0x310</text>
+<text x="90" y="545.5" fill="#8b949e" font-family="'JetBrains Mono', 'Fira Code', 'SFMono-Regular', Consolas, 'Liberation Mono', monospace" font-size="9.0">784..800 B</text>
+<text x="160" y="545.5" fill="#e6edf3" font-family="'JetBrains Mono', 'Fira Code', 'SFMono-Regular', Consolas, 'Liberation Mono', monospace" font-size="9.1">guide_options (导引与 Creative Look)</text>
+<text x="543" y="545.5" text-anchor="end" fill="#8b949e" font-family="'JetBrains Mono', 'Fira Code', 'SFMono-Regular', Consolas, 'Liberation Mono', monospace" font-size="8.9">offset == 784 B ✓</text>
+<rect x="580" y="280" width="356" height="292" rx="10" fill="#161b22" stroke="#e83e6b" stroke-width="1.3"/>
+<rect x="580" y="280" width="356" height="25" rx="10" fill="#e83e6b" fill-opacity="0.15"/>
+<text x="592" y="297" fill="#e83e6b" font-family="-apple-system, BlinkMacSystemFont, 'Noto Sans CJK SC', 'Noto Sans CJK HK', 'Microsoft YaHei', sans-serif" font-size="11.5" font-weight="700">⑤ 测试期 Naga AST 布局反射断言 (shaders.rs)</text>
+<rect x="592" y="314" width="332" height="62" rx="6" fill="#1f242d" stroke="#30363d" stroke-width="1"/>
+<text x="602" y="331" fill="#58a6ff" font-family="-apple-system, BlinkMacSystemFont, 'Noto Sans CJK SC', 'Noto Sans CJK HK', 'Microsoft YaHei', sans-serif" font-size="10.5" font-weight="700">A. 无 GPU 纯编译器全量 AST 校验</text>
+<text x="602" y="347" fill="#e6edf3" font-family="'JetBrains Mono', 'Fira Code', 'SFMono-Regular', Consolas, 'Liberation Mono', monospace" font-size="9.3">naga::front::wgsl::parse_str + Validator::all()</text>
+<text x="602" y="364" fill="#8b949e" font-family="-apple-system, BlinkMacSystemFont, 'Noto Sans CJK SC', 'Noto Sans CJK HK', 'Microsoft YaHei', sans-serif" font-size="9.6">覆盖全部独立 .wgsl 与运行时动态拼接生产源码</text>
+<rect x="592" y="384" width="332" height="92" rx="6" fill="#1f242d" stroke="#30363d" stroke-width="1"/>
+<text x="602" y="401" fill="#3fb950" font-family="-apple-system, BlinkMacSystemFont, 'Noto Sans CJK SC', 'Noto Sans CJK HK', 'Microsoft YaHei', sans-serif" font-size="10.5" font-weight="700">B. var&lt;uniform&gt; &lt;= 4096 B 跨平台硬上限</text>
+<text x="602" y="419.0" fill="#8b949e" font-family="'JetBrains Mono', 'Fira Code', 'SFMono-Regular', Consolas, 'Liberation Mono', monospace" font-size="8.8">LensBlurUniform</text>
+<rect x="736" y="411.0" width="14" height="8.5" rx="2" fill="#58a6ff"/>
+<text x="914" y="419.0" text-anchor="end" fill="#e6edf3" font-family="'JetBrains Mono', 'Fira Code', 'SFMono-Regular', Consolas, 'Liberation Mono', monospace" font-size="8.8">48 B / 4096 B</text>
+<text x="602" y="431.5" fill="#8b949e" font-family="'JetBrains Mono', 'Fira Code', 'SFMono-Regular', Consolas, 'Liberation Mono', monospace" font-size="8.8">ProGradingUniform</text>
+<rect x="736" y="423.5" width="19" height="8.5" rx="2" fill="#a371f7"/>
+<text x="914" y="431.5" text-anchor="end" fill="#e6edf3" font-family="'JetBrains Mono', 'Fira Code', 'SFMono-Regular', Consolas, 'Liberation Mono', monospace" font-size="8.8">64 B / 4096 B</text>
+<text x="602" y="444.0" fill="#8b949e" font-family="'JetBrains Mono', 'Fira Code', 'SFMono-Regular', Consolas, 'Liberation Mono', monospace" font-size="8.8">S0RawDemosaicUniform</text>
+<rect x="736" y="436.0" width="59" height="8.5" rx="2" fill="#3fb950"/>
+<text x="914" y="444.0" text-anchor="end" fill="#e6edf3" font-family="'JetBrains Mono', 'Fira Code', 'SFMono-Regular', Consolas, 'Liberation Mono', monospace" font-size="8.8">192 B / 4096 B</text>
+<text x="602" y="456.5" fill="#8b949e" font-family="'JetBrains Mono', 'Fira Code', 'SFMono-Regular', Consolas, 'Liberation Mono', monospace" font-size="8.8">ToneParams (S5)</text>
+<rect x="736" y="448.5" width="69" height="8.5" rx="2" fill="#d29922"/>
+<text x="914" y="456.5" text-anchor="end" fill="#e6edf3" font-family="'JetBrains Mono', 'Fira Code', 'SFMono-Regular', Consolas, 'Liberation Mono', monospace" font-size="8.8">224 B / 4096 B</text>
+<text x="602" y="469.0" fill="#8b949e" font-family="'JetBrains Mono', 'Fira Code', 'SFMono-Regular', Consolas, 'Liberation Mono', monospace" font-size="8.8">RelightParams (S4.5)</text>
+<rect x="736" y="461.0" width="99" height="8.5" rx="2" fill="#e83e6b"/>
+<text x="914" y="469.0" text-anchor="end" fill="#e6edf3" font-family="'JetBrains Mono', 'Fira Code', 'SFMono-Regular', Consolas, 'Liberation Mono', monospace" font-size="8.8">320 B / 4096 B</text>
+<rect x="592" y="484" width="332" height="76" rx="6" fill="#0d1117" stroke="#e83e6b" stroke-width="1"/>
+<text x="602" y="501" fill="#e83e6b" font-family="-apple-system, BlinkMacSystemFont, 'Noto Sans CJK SC', 'Noto Sans CJK HK', 'Microsoft YaHei', sans-serif" font-size="10.5" font-weight="700">C. Layouter span / offset_of! 双向锁死</text>
+<text x="602" y="518" fill="#e6edf3" font-family="'JetBrains Mono', 'Fira Code', 'SFMono-Regular', Consolas, 'Liberation Mono', monospace" font-size="9.2">assert_eq!(wgsl_span, size_of::&lt;ColorParams&gt;());</text>
+<text x="602" y="534" fill="#e6edf3" font-family="'JetBrains Mono', 'Fira Code', 'SFMono-Regular', Consolas, 'Liberation Mono', monospace" font-size="9.2">assert_eq!(wgsl_off(&quot;hsl&quot;), offset_of!(.., hsl));</text>
+<text x="602" y="550" fill="#3fb950" font-family="-apple-system, BlinkMacSystemFont, 'Noto Sans CJK SC', 'Noto Sans CJK HK', 'Microsoft YaHei', sans-serif" font-size="9.5" font-weight="600">✓ 单侧增删字段或对齐漂移毫秒级报错拦截</text>
+</svg>

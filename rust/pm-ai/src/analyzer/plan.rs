@@ -273,7 +273,7 @@ impl NativePhotoAnalyzer {
                 let up = [digest_people(&people.faces, &people.poses), digest_person_boxes(&primary_subjects.bodies), digest_person_boxes(&primary_subjects.garments)];
                 let (pixels, hat_mask, fine_masks, slots) = self.cached_node(
                     "bank",
-                    "body-parsing-v5-base+segnext22-protected+garment-roi-v6+topdown-rescue-v3+hat-mask-v1+fine-roi-v1+owners50-roi1+clean30-bilinear-v1+neck-ext-v2+multiperson-geodesic-v4-512px-ratio-gate",
+                    "body-parsing-v5-base+segnext22-protected+garment-roi-v6+topdown-rescue-v3+hat-mask-v1+fine-roi-v1+owners50-roi1+clean30-bilinear-v1+neck-ext-v2+multiperson-geodesic-v4-512px-ratio-gate+aux-eyelash-skin-excl-v1",
                     &[AnalysisModelKind::BodyParser, AnalysisModelKind::FaceParser],
                     &up,
                     proxy_dims,
@@ -324,7 +324,7 @@ impl NativePhotoAnalyzer {
                 let up = [digest_faces(faces), digest_bank(bank.pixels.as_deref(), bank.slots)];
                 self.cached_node(
                     "smooth_flows",
-                    "face-fluency-flow-v2",
+                    "face-fluency-flow-v2+fluency-hair-excl-v1",
                     &[AnalysisModelKind::FaceSmoothFlow],
                     &up,
                     proxy_dims,

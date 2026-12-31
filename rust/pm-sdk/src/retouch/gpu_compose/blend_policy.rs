@@ -378,6 +378,7 @@ pub(in crate::retouch) fn can_use_gpu_composite(
     }
     if strengths[StageId::FaceTexturedSmooth.index()] > 1.0
         || strengths[StageId::EyeBag.index()] > 0.0
+        || strengths[StageId::ClothesWrinkle.index()] > 0.0
         || strengths[StageId::HairSmooth.index()] > 0.0
         || strengths[StageId::JawlineEnhance.index()] > 0.0
         || strengths[StageId::FaceNeutralGrayFlat.index()] > 0.0
@@ -415,6 +416,7 @@ pub(in crate::retouch) fn can_use_gpu_composite(
                     | StageData::JwV6(_)
                     | StageData::Wrinkles323(_)
                     | StageData::CwV6(_)
+                    | StageData::ClothesWrinkle(_)
                     | StageData::HairSmooth(_)
                     | StageData::Teeth(_)
                     | StageData::Glasses(_)

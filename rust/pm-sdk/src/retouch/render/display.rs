@@ -161,7 +161,7 @@ impl Session {
                         &live_l3.rgba,
                         [live_l3.width, live_l3.height],
                         [0, 0],
-                        false,
+                        true,
                         None,
                     )?;
                     return Ok(Frame {
@@ -175,7 +175,7 @@ impl Session {
                 let _ = draft_base_id;
                 let _ = draft_l2_id;
                 let mut out =
-                    transfer_l3_after_l2_slices(&draft_base, tw, th, &draft_l2, [0, 0], live_l3, true)?;
+                    transfer_l3_after_l2_slices(&draft_base, tw, th, &draft_l2, [0, 0], live_l3, false)?;
                 out.gpu_ms = self.diagnostics.timings.backend_wall_ms;
                 return Ok(out);
             }
@@ -671,7 +671,7 @@ impl Session {
             [base_w, base_h],
             &cache.base.rgba,
             &l2_arc,
-            !interactive,
+            true,
         ) {
             Ok(()) => {}
             Err(err) if err.downcast_ref::<pm_engine::DisplayRoiNotResident>().is_some() => {

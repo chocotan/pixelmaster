@@ -42,7 +42,15 @@ pub fn inputs(
     }
     let limits = device.limits();
     let uniform = std::mem::size_of::<crate::uniforms::makeup::MakeupUniform>() as u64;
-    let eyes = inputs.eye_highlight.map_or(16, |bank| bank.masks().len().max(16) as u64);
+    let eyes = inputs.eye_highlight.map_or(16, |bank| {
+        let m = if params.eye_bright > 0. { bank.masks().len() } else { 0 };
+        let s = if params.silkworm > 0.1 {
+            bank.silkworm_curves().len() * pm_render_contract::eye_highlight::SILKWORM_CURVE_BYTES
+        } else {
+            0
+        };
+        (m + s).max(16) as u64
+    });
     ensure!(uniform <= u64::from(limits.max_uniform_buffer_binding_size)
         && eyes <= u64::from(limits.max_storage_buffer_binding_size)
         && uniform.max(eyes) <= limits.max_buffer_size, "S6 controls or eye bank exceed device limits");

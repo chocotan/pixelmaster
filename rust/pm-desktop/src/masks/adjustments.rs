@@ -117,7 +117,11 @@ pub(super) fn duplicate(photo: &mut PhotoEntry, src: usize, dst: usize) {
 fn header(ui: &mut Ui, title: &str, open: &mut bool, modified: bool) -> bool {
     let palette = Palette::get(ui.ctx());
     let r = row(ui, 38.);
-    let toggle = hit(ui, r.with_max_x(r.right() - 26.));
+    let toggle = hit_with_id(
+        ui,
+        ui.id().with("section-toggle"),
+        r.with_max_x(r.right() - 26.),
+    );
     toggle.widget_info(|| {
         egui::WidgetInfo::labeled(
             egui::WidgetType::Button,
@@ -168,7 +172,7 @@ fn header(ui: &mut Ui, title: &str, open: &mut bool, modified: bool) -> bool {
         } else {
             format!("重置{title}")
         };
-        action(ui, reset, "rotate-ccw", &tip).clicked()
+        action_with_id(ui, ui.id().with("section-reset"), reset, "rotate-ccw", &tip).clicked()
     } else {
         false
     }
@@ -211,7 +215,12 @@ pub(super) fn panel(
     }
     let reset_clicked = if any_modified {
         let reset_w = if is_en() { 54. } else { 48. };
-        let reset = hit(ui, r.with_min_x(r.right() - reset_w)).on_hover_text(tr("重置当前蒙版局部参数"));
+        let reset = hit_with_id(
+            ui,
+            ui.id().with("local-reset-all"),
+            r.with_min_x(r.right() - reset_w),
+        )
+        .on_hover_text(tr("重置当前蒙版局部参数"));
         reset.widget_info(|| {
             egui::WidgetInfo::labeled(
                 egui::WidgetType::Button,

@@ -1,0 +1,133 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 592" width="960" height="592" font-family="-apple-system, BlinkMacSystemFont, 'Noto Sans CJK SC', 'Noto Sans CJK HK', 'Microsoft YaHei', sans-serif">
+  <defs>
+    <marker id="arr2-blue" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 0 1.5 L 8.5 5 L 0 8.5 z" fill="#58a6ff"/>
+    </marker>
+    <pattern id="hatch-red" width="8" height="8" patternTransform="rotate(45 0 0)" patternUnits="userSpaceOnUse">
+      <line x1="0" y1="0" x2="0" y2="8" stroke="#e83e6b" stroke-width="2" stroke-opacity="0.45"/>
+    </pattern>
+  </defs>
+  <rect width="960" height="592" rx="14" fill="#0d1117" stroke="#30363d" stroke-width="1.5"/>
+  <rect x="24" y="20" width="4" height="38" rx="2" fill="#58a6ff"/>
+  <text x="38" y="37" font-size="16.5" font-weight="700" fill="#e6edf3">100MP (10000×10000) 受限显存分块导出几何拓扑与 MemoryAudit 账本</text>
+  <text x="38" y="55" font-size="11.5" fill="#8b949e">TilePlan 惰性网格 (2048..64 px) · Halo::serial (≤ 192 px) · SourceWindow 按需回溯 · 峰值 318.90 MiB ≤ 384 MiB</text>
+  <rect x="768" y="23" width="168" height="28" rx="14" fill="#161b22" stroke="#58a6ff" stroke-width="1.2"/>
+  <circle cx="784" cy="37" r="4" fill="#58a6ff"/>
+  <text x="795" y="41" font-size="11.5" font-weight="700" fill="#58a6ff">6 GB 显存零 OOM 导出</text>
+  <rect x="24" y="72" width="446" height="322" rx="10" fill="#161b22" stroke="#30363d" stroke-width="1.2"/>
+  <text x="40" y="95" font-size="13" font-weight="700" fill="#58a6ff">1. 100MP 画布网格 (5×5) 与零接缝 Halo 外扩几何</text>
+  <text x="129" y="121" text-anchor="middle" font-size="10" font-weight="600" fill="#8b949e">10000 px (4×2048 + 1808)</text>
+  <rect x="46" y="130" width="34" height="34" fill="#3fb950" fill-opacity="0.18" stroke="#3fb950" stroke-width="1"/>
+  <rect x="80" y="130" width="34" height="34" fill="#3fb950" fill-opacity="0.18" stroke="#3fb950" stroke-width="1"/>
+  <rect x="114" y="130" width="34" height="34" fill="#3fb950" fill-opacity="0.18" stroke="#3fb950" stroke-width="1"/>
+  <rect x="148" y="130" width="34" height="34" fill="#3fb950" fill-opacity="0.18" stroke="#3fb950" stroke-width="1"/>
+  <rect x="182" y="130" width="30" height="34" fill="#3fb950" fill-opacity="0.18" stroke="#3fb950" stroke-width="1"/>
+  <rect x="46" y="164" width="34" height="34" fill="#3fb950" fill-opacity="0.18" stroke="#3fb950" stroke-width="1"/>
+  <rect x="80" y="164" width="34" height="34" fill="#58a6ff" fill-opacity="0.32" stroke="#58a6ff" stroke-width="1"/>
+  <rect x="114" y="164" width="34" height="34" fill="#1f242d" fill-opacity="1.0" stroke="#30363d" stroke-width="1"/>
+  <rect x="148" y="164" width="34" height="34" fill="#1f242d" fill-opacity="1.0" stroke="#30363d" stroke-width="1"/>
+  <rect x="182" y="164" width="30" height="34" fill="#1f242d" fill-opacity="1.0" stroke="#30363d" stroke-width="1"/>
+  <rect x="46" y="198" width="34" height="34" fill="#1f242d" fill-opacity="1.0" stroke="#30363d" stroke-width="1"/>
+  <rect x="80" y="198" width="34" height="34" fill="#1f242d" fill-opacity="1.0" stroke="#30363d" stroke-width="1"/>
+  <rect x="114" y="198" width="34" height="34" fill="#1f242d" fill-opacity="1.0" stroke="#30363d" stroke-width="1"/>
+  <rect x="148" y="198" width="34" height="34" fill="#1f242d" fill-opacity="1.0" stroke="#30363d" stroke-width="1"/>
+  <rect x="182" y="198" width="30" height="34" fill="#1f242d" fill-opacity="1.0" stroke="#30363d" stroke-width="1"/>
+  <rect x="46" y="232" width="34" height="34" fill="#1f242d" fill-opacity="1.0" stroke="#30363d" stroke-width="1"/>
+  <rect x="80" y="232" width="34" height="34" fill="#1f242d" fill-opacity="1.0" stroke="#30363d" stroke-width="1"/>
+  <rect x="114" y="232" width="34" height="34" fill="#1f242d" fill-opacity="1.0" stroke="#30363d" stroke-width="1"/>
+  <rect x="148" y="232" width="34" height="34" fill="#1f242d" fill-opacity="1.0" stroke="#30363d" stroke-width="1"/>
+  <rect x="182" y="232" width="30" height="34" fill="#1f242d" fill-opacity="1.0" stroke="#30363d" stroke-width="1"/>
+  <rect x="46" y="266" width="34" height="30" fill="#1f242d" fill-opacity="1.0" stroke="#30363d" stroke-width="1"/>
+  <rect x="80" y="266" width="34" height="30" fill="#1f242d" fill-opacity="1.0" stroke="#30363d" stroke-width="1"/>
+  <rect x="114" y="266" width="34" height="30" fill="#1f242d" fill-opacity="1.0" stroke="#30363d" stroke-width="1"/>
+  <rect x="148" y="266" width="34" height="30" fill="#1f242d" fill-opacity="1.0" stroke="#30363d" stroke-width="1"/>
+  <rect x="182" y="266" width="30" height="30" fill="#1f242d" fill-opacity="1.0" stroke="#30363d" stroke-width="1"/>
+  <rect x="41" y="125" width="44" height="44" fill="none" stroke="#d29922" stroke-width="1" stroke-dasharray="2,2"/>
+  <rect x="74" y="158" width="46" height="46" fill="#e83e6b" fill-opacity="0.14" stroke="#e83e6b" stroke-width="1.5" stroke-dasharray="3,2"/>
+  <rect x="80" y="164" width="34" height="34" fill="none" stroke="#3fb950" stroke-width="1.6"/>
+  <text x="97" y="185" text-anchor="middle" font-size="9.5" font-weight="700" fill="#e6edf3">T₆</text>
+  <line x1="120" y1="158" x2="254" y2="120" stroke="#e83e6b" stroke-opacity="0.55" stroke-width="1.0" stroke-dasharray="3,3"/>
+  <line x1="120" y1="204" x2="254" y2="312" stroke="#e83e6b" stroke-opacity="0.55" stroke-width="1.0" stroke-dasharray="3,3"/>
+  <text x="46" y="314" font-size="10" font-weight="600" fill="#3fb950">■ 已流式落盘瓦片 (0..5)</text>
+  <text x="46" y="330" font-size="9.8" fill="#d29922">◌ 边界负坐标 render_origin=[-192,-192]</text>
+  <rect x="250" y="116" width="200" height="200" rx="6" fill="none" stroke="#d29922" stroke-width="1.1" stroke-dasharray="4,3"/>
+  <rect x="254" y="120" width="192" height="192" rx="4" fill="#e83e6b" fill-opacity="0.15" stroke="#e83e6b" stroke-width="1.5" stroke-dasharray="4,2"/>
+  <rect x="278" y="144" width="144" height="144" rx="3" fill="#1f242d" stroke="#3fb950" stroke-width="2"/>
+  <text x="350.0" y="136" text-anchor="middle" font-size="10" font-weight="700" fill="#e83e6b">外扩重算区 Halo ≤ 192 px</text>
+  <text x="350.0" y="304" text-anchor="middle" font-size="9.5" fill="#e83e6b">render_extent = 2432 × 2432 px</text>
+  <text x="350.0" y="180" text-anchor="middle" font-size="12.5" font-weight="700" fill="#3fb950">核心瓦片 Core Tile</text>
+  <text x="350.0" y="200" text-anchor="middle" font-size="13" font-weight="700" fill="#e6edf3">2048 × 2048 px</text>
+  <text x="350.0" y="220" text-anchor="middle" font-size="10" fill="#8b949e">core_offset = [192, 192]</text>
+  <text x="350.0" y="240" text-anchor="middle" font-size="9.8" font-weight="600" fill="#58a6ff">RenderedTile::crop 裁切</text>
+  <text x="350.0" y="258" text-anchor="middle" font-size="9.5" fill="#8b949e">SDR ≤ 1 LSB · Float 零误差</text>
+  <rect x="40" y="342" width="414" height="42" rx="6" fill="#0d1117" stroke="#30363d" stroke-width="0.9"/>
+  <text x="50" y="358" font-size="10" fill="#e6edf3">• <tspan fill="#d29922" font-weight="600">虚线外框 2434×2434</tspan>：SourceWindow 含 8·f32::EPSILON 舍入与双线性插值核</text>
+  <text x="50" y="375" font-size="10" fill="#8b949e">• 紧显存自动幂次降档：2048 → 1024 → 512 → 256 → 128 → 64 px (预算同步收缩)</text>
+  <rect x="482" y="72" width="454" height="322" rx="10" fill="#161b22" stroke="#30363d" stroke-width="1.2"/>
+  <text x="498" y="95" font-size="13" font-weight="700" fill="#a371f7">2. 单瓦片按需源切片、零接缝剥离与原子提交流水线</text>
+  <rect x="498" y="108" width="422" height="60" rx="7" fill="#1f242d" stroke="#30363d" stroke-width="1"/>
+  <rect x="498" y="108" width="4" height="60" rx="2" fill="#d29922"/>
+  <text x="512" y="126" font-size="11.5" font-weight="700" fill="#d29922">① SourceWindowPlanner &amp; SliceSource 局部按行切片</text>
+  <text x="512" y="144" font-size="10" fill="#e6edf3">求取仿射/镜头畸变/液化连续极值包围盒 → 仅拷贝 2434² 窗口 (45.20 MiB)</text>
+  <text x="512" y="159" font-size="9.8" fill="#8b949e">拒绝克隆 800 MB 全幅源图；着色器全源空间 [0, full-1] 限幅后减 window.origin</text>
+  <line x1="709" y1="168" x2="709" y2="178" stroke="#58a6ff" stroke-width="1.4" marker-end="url(#arr2-blue)"/>
+  <rect x="498" y="179" width="422" height="60" rx="7" fill="#1f242d" stroke="#30363d" stroke-width="1"/>
+  <rect x="498" y="179" width="4" height="60" rx="2" fill="#58a6ff"/>
+  <text x="512" y="197" font-size="11.5" font-weight="700" fill="#58a6ff">② MemoryAudit::for_tile 事前审计 &amp; CorePipeline 渲染</text>
+  <text x="512" y="215" font-size="10" fill="#e6edf3">分配前硬断言 tracked_gpu_bytes ≤ 384 MiB；S1 全程保持 Rgba32Float 坐标场</text>
+  <text x="512" y="230" font-size="9.8" fill="#8b949e">low_vram_export 模式下每块提交后即刻清空 NodeHashCache，零跨块死纹理</text>
+  <line x1="709" y1="239" x2="709" y2="249" stroke="#58a6ff" stroke-width="1.4" marker-end="url(#arr2-blue)"/>
+  <rect x="498" y="250" width="422" height="60" rx="7" fill="#1f242d" stroke="#30363d" stroke-width="1"/>
+  <rect x="498" y="250" width="4" height="60" rx="2" fill="#e83e6b"/>
+  <text x="512" y="268" font-size="11.5" font-weight="700" fill="#e83e6b">③ RenderedTile::crop 剥离 Halo &amp; RevisionSnapshot 校验</text>
+  <text x="512" y="286" font-size="10" fill="#e6edf3">精确剥离四边 192 px 重叠区输出 2048² 核心块，无二次量化或 Alpha 改写</text>
+  <text x="512" y="301" font-size="9.8" fill="#8b949e">逐块核验 generation + tile.index 与 FilePin (源文件/DCP/ONNX 权重防篡改)</text>
+  <line x1="709" y1="310" x2="709" y2="320" stroke="#58a6ff" stroke-width="1.4" marker-end="url(#arr2-blue)"/>
+  <rect x="498" y="321" width="422" height="60" rx="7" fill="#1f242d" stroke="#30363d" stroke-width="1"/>
+  <rect x="498" y="321" width="4" height="60" rx="2" fill="#3fb950"/>
+  <text x="512" y="339" font-size="11.5" font-weight="700" fill="#3fb950">④ 流式 TileSink 编码 → PendingExport → 原子 rename</text>
+  <text x="512" y="357" font-size="10" fill="#e6edf3">支持 JPEG / 8·16-bit PNG·TIFF / JXL / 32-bit Float OpenEXR (D65, 100 nit)</text>
+  <text x="512" y="372" font-size="9.8" fill="#8b949e">底层 FileId 禁覆写原片；sync_all 刷盘后在 OperationStamp 锁内原子重命名</text>
+  <rect x="24" y="406" width="912" height="166" rx="10" fill="#161b22" stroke="#30363d" stroke-width="1.2"/>
+  <text x="40" y="430" font-size="13" font-weight="700" fill="#3fb950">3. MemoryAudit::for_tile 单瓦片受控 GPU 显存账本（100MP RGBA f16 · 单回读槽位）</text>
+  <rect x="654" y="413" width="266" height="24" rx="12" fill="#0d1117" stroke="#3fb950" stroke-width="1.1"/>
+  <text x="787" y="429" text-anchor="middle" font-size="11" font-weight="700" fill="#3fb950">峰值 318.90 MiB ≤ 384.00 MiB (83.0%)</text>
+  <rect x="40.0" y="456.0" width="92.8" height="34.0" fill="#a371f7" fill-opacity="0.88" stroke="#0d1117" stroke-width="1.2"/>
+  <text x="86.4" y="477.0" text-anchor="middle" font-size="10.2" font-weight="700" fill="#0d1117">常驻 48.0M</text>
+  <rect x="132.8" y="456.0" width="87.4" height="34.0" fill="#d29922" fill-opacity="0.88" stroke="#0d1117" stroke-width="1.2"/>
+  <text x="176.5" y="477.0" text-anchor="middle" font-size="10.2" font-weight="700" fill="#0d1117">源窗 45.2M</text>
+  <rect x="220.2" y="456.0" width="174.5" height="34.0" fill="#58a6ff" fill-opacity="0.88" stroke="#0d1117" stroke-width="1.2"/>
+  <text x="307.4" y="477.0" text-anchor="middle" font-size="10.2" font-weight="700" fill="#0d1117">工作帧 90.25 MiB (2432² Rgba32F)</text>
+  <rect x="394.7" y="456.0" width="87.4" height="34.0" fill="#3fb950" fill-opacity="0.88" stroke="#0d1117" stroke-width="1.2"/>
+  <text x="438.4" y="477.0" text-anchor="middle" font-size="10.2" font-weight="700" fill="#0d1117">上载 45.2M</text>
+  <rect x="482.1" y="456.0" width="174.5" height="34.0" fill="#e83e6b" fill-opacity="0.88" stroke="#0d1117" stroke-width="1.2"/>
+  <text x="569.3" y="477.0" text-anchor="middle" font-size="10.2" font-weight="700" fill="#0d1117">单回读槽 90.25 MiB (256B 对齐)</text>
+  <rect x="656.5" y="456.0" width="125.9" height="34.0" fill="#0d1117" stroke="#3fb950" stroke-width="1.1" stroke-dasharray="4,2"/>
+  <text x="719.5" y="477.0" text-anchor="middle" font-size="10" font-weight="600" fill="#3fb950">余量 65.10 MiB</text>
+  <rect x="782.4" y="456.0" width="48.6" height="34.0" fill="url(#hatch-red)" stroke="#e83e6b" stroke-width="1.1" stroke-dasharray="3,2"/>
+  <line x1="782.4" y1="446.0" x2="782.4" y2="496.0" stroke="#e83e6b" stroke-width="2.2"/>
+  <text x="777.4" y="452.0" text-anchor="end" font-size="9.5" font-weight="700" fill="#e83e6b">硬上限 384.00 MiB</text>
+  <text x="839.0" y="471.0" font-size="9.5" font-weight="700" fill="#e83e6b">双回读槽</text>
+  <text x="839.0" y="484.0" font-size="9.2" fill="#e83e6b">409.15M 拒止</text>
+  <rect x="40" y="504" width="168" height="40" rx="5" fill="#1f242d" stroke="#30363d" stroke-width="0.9"/>
+  <circle cx="51" cy="517" r="3.5" fill="#a371f7"/>
+  <text x="60" y="520.5" font-size="10" font-weight="700" fill="#e6edf3">resident_gpu</text>
+  <text x="51" y="536.5" font-size="9.5" fill="#8b949e">50,331,648 B (48.00M)</text>
+  <rect x="218" y="504" width="168" height="40" rx="5" fill="#1f242d" stroke="#30363d" stroke-width="0.9"/>
+  <circle cx="229" cy="517" r="3.5" fill="#d29922"/>
+  <text x="238" y="520.5" font-size="10" font-weight="700" fill="#e6edf3">source_texture</text>
+  <text x="229" y="536.5" font-size="9.5" fill="#8b949e">47,394,848 B (45.20M)</text>
+  <rect x="396" y="504" width="168" height="40" rx="5" fill="#1f242d" stroke="#30363d" stroke-width="0.9"/>
+  <circle cx="407" cy="517" r="3.5" fill="#58a6ff"/>
+  <text x="416" y="520.5" font-size="10" font-weight="700" fill="#e6edf3">working_gpu</text>
+  <text x="407" y="536.5" font-size="9.5" fill="#8b949e">94,633,984 B (90.25M)</text>
+  <rect x="574" y="504" width="168" height="40" rx="5" fill="#1f242d" stroke="#30363d" stroke-width="0.9"/>
+  <circle cx="585" cy="517" r="3.5" fill="#3fb950"/>
+  <text x="594" y="520.5" font-size="10" font-weight="700" fill="#e6edf3">upload_staging</text>
+  <text x="585" y="536.5" font-size="9.5" fill="#8b949e">47,394,848 B (45.20M)</text>
+  <rect x="752" y="504" width="168" height="40" rx="5" fill="#1f242d" stroke="#30363d" stroke-width="0.9"/>
+  <circle cx="763" cy="517" r="3.5" fill="#e83e6b"/>
+  <text x="772" y="520.5" font-size="10" font-weight="700" fill="#e6edf3">readback_gpu (×1)</text>
+  <text x="763" y="536.5" font-size="9.5" fill="#8b949e">94,633,984 B (90.25M)</text>
+  <text x="40" y="560" font-size="9.8" fill="#8b949e">总受控 GPU 峰值 = 334,389,312 B (318.90 MiB) · 配套宿主峰值 host_peak_bytes = 1,103,771,680 B (含 800 MB 源切片只读借用，与整图分辨率解耦)</text>
+</svg>

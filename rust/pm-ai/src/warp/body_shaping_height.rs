@@ -46,12 +46,13 @@ pub fn calc_angle(first: [f32; 2], second: [f32; 2]) -> Result<f32, GeometryErro
     if !degrees.is_finite() {
         return Err(GeometryError("height angle asin domain is invalid"));
     }
-    // Strict comparisons deliberately leave down-axis=90 and left-axis=0.
+    // Handle all four quadrants and all four cardinal axes consistently:
+    // +X = 0°, +Y = 90°, -X = 180°, -Y = 270° (upright vertical shin in PG coords).
     Ok(if y2 > y1 && x1 > x2 {
         180.0_f32 - degrees
-    } else if y1 > y2 && x1 > x2 {
+    } else if y1 >= y2 && x1 > x2 {
         180.0_f32 + degrees
-    } else if y1 > y2 && x2 > x1 {
+    } else if y1 > y2 && x2 >= x1 {
         360.0_f32 - degrees
     } else {
         degrees
@@ -954,6 +955,23 @@ fn uncovered_rectangles(canvas: [i32; 2], steps: &[HeightStep]) -> Vec<HeightRec
 #[cfg(test)]
 mod coverage_tests {
     use super::*;
+
+    #[test]
+    fn calc_angle_cardinal_axes_return_exact_directions() {
+        // +X (Right) = 0°
+        assert_eq!(calc_angle([100.0, 200.0], [200.0, 200.0]).unwrap(), 0.0);
+        // +Y (Bottom in PG) = 90°
+        assert_eq!(calc_angle([100.0, 200.0], [100.0, 300.0]).unwrap(), 90.0);
+        // -X (Left) = 180°
+        assert_eq!(calc_angle([200.0, 200.0], [100.0, 200.0]).unwrap(), 180.0);
+        // -Y (Top in PG = upright vertical shin in top-left coords) = 270°
+        assert_eq!(calc_angle([100.0, 300.0], [100.0, 200.0]).unwrap(), 270.0);
+        // Degenerate zero-length vector = -1°
+        assert_eq!(calc_angle([100.0, 200.0], [100.0, 200.0]).unwrap(), -1.0);
+        // Quadrants near vertical upright axis agree continuously with 270°
+        assert_eq!(calc_angle([100.0, 300.0], [99.9, 200.0]).unwrap(), 270.0);
+        assert_eq!(calc_angle([100.0, 300.0], [100.1, 200.0]).unwrap(), 270.0);
+    }
 
     #[test]
     fn uncovered_rects_exclude_intermediates_and_zero_area_writes() {

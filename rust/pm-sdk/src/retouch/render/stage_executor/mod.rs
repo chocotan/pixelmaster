@@ -465,6 +465,7 @@ fn trace_stage_data_stats(data: &StageData, cache: &Cache, stage_idx: usize) -> 
         StageData::Textured(d) => d.trace_stats(),
         StageData::Hyq(_)
         | StageData::Qyd(_)
+        | StageData::ClothesWrinkle(_)
         | StageData::HairSmooth(_)
         | StageData::Teeth(_)
         | StageData::Jawline(_) => (1, 0, 0),

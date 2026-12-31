@@ -1,0 +1,203 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 628" width="960" height="628" font-family="-apple-system, BlinkMacSystemFont, 'Noto Sans CJK SC', 'Noto Sans CJK HK', 'Microsoft YaHei', sans-serif">
+  <defs>
+    <marker id="arr-blue" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 0 1.5 L 8.5 5 L 0 8.5 z" fill="#58a6ff"/>
+    </marker>
+    <marker id="arr-green" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 0 1.5 L 8.5 5 L 0 8.5 z" fill="#3fb950"/>
+    </marker>
+    <marker id="arr-pink" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 0 1.5 L 8.5 5 L 0 8.5 z" fill="#e83e6b"/>
+    </marker>
+    <marker id="arr-purple" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 0 1.5 L 8.5 5 L 0 8.5 z" fill="#a371f7"/>
+    </marker>
+    <marker id="arr-gold" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 0 1.5 L 8.5 5 L 0 8.5 z" fill="#d29922"/>
+    </marker>
+    <radialGradient id="dome-grad" cx="42%" cy="38%" r="60%">
+      <stop offset="0%" stop-color="#58a6ff" stop-opacity="0.22"/>
+      <stop offset="65%" stop-color="#e83e6b" stop-opacity="0.12"/>
+      <stop offset="100%" stop-color="#161b22" stop-opacity="0.05"/>
+    </radialGradient>
+  </defs>
+  <rect width="960" height="628" rx="14" fill="#0d1117" stroke="#30363d" stroke-width="1.5"/>
+  <rect x="24" y="20" width="4" height="38" rx="2" fill="#e83e6b"/>
+  <text x="38" y="37" font-size="16.5" font-weight="700" fill="#e6edf3">Direct-GPU 零回读视口渲染 · L1/L2/L3 增量比率传递与 2.5D/3D 光学内核</text>
+  <text x="38" y="55" font-size="11.5" fill="#8b949e">共享 wgpu::Device 直写 egui_wgpu (Rgba8UnormSrgb) · 0 字节 CPU 回读 · 20+ AI 模型叠加下交互调色 &lt; 5 ms</text>
+  <rect x="786" y="23" width="150" height="28" rx="14" fill="#161b22" stroke="#3fb950" stroke-width="1.2"/>
+  <circle cx="802" cy="37" r="4" fill="#3fb950"/>
+  <text x="813" y="41" font-size="11.5" font-weight="700" fill="#3fb950">交互 SLA &lt; 5.0 ms</text>
+  <rect x="24" y="72" width="586" height="354" rx="10" fill="#161b22" stroke="#30363d" stroke-width="1.2"/>
+  <text x="40" y="95" font-size="13" font-weight="700" fill="#58a6ff">1. L1 / L2 / L3 三级正交解耦与 TransferL3Pass 零回读上屏链路</text>
+  <rect x="40" y="106" width="248" height="66" rx="8" fill="#1f242d" stroke="#58a6ff" stroke-width="1.2"/>
+  <rect x="48" y="114" width="28" height="18" rx="4" fill="#58a6ff" fill-opacity="0.18"/>
+  <text x="62" y="127" text-anchor="middle" font-size="10.5" font-weight="700" fill="#58a6ff">L1</text>
+  <text x="84" y="127" font-size="12" font-weight="700" fill="#e6edf3">源几何与分析基准层</text>
+  <text x="48" y="145" font-size="10.3" fill="#8b949e">• S0–S2 中性线性几何帧 (Rgba16F / 32F)</text>
+  <text x="48" y="161" font-size="10.3" fill="#8b949e">• SCRFD + LM194 + 68/69ch 语义库常驻</text>
+  <line x1="288" y1="139" x2="318" y2="139" stroke="#a371f7" stroke-width="1.6" marker-end="url(#arr-purple)"/>
+  <rect x="324" y="106" width="270" height="66" rx="8" fill="#1f242d" stroke="#a371f7" stroke-width="1.2"/>
+  <rect x="332" y="114" width="28" height="18" rx="4" fill="#a371f7" fill-opacity="0.18"/>
+  <text x="346" y="127" text-anchor="middle" font-size="10.5" font-weight="700" fill="#a371f7">L2</text>
+  <text x="368" y="127" font-size="12" font-weight="700" fill="#e6edf3">20+ AI 精修层与 effect_pyramid</text>
+  <text x="332" y="145" font-size="10.3" fill="#8b949e">• 稀疏 ROI 差分图集 + KeepTexture 回注</text>
+  <text x="332" y="161" font-size="10.3" fill="#8b949e">• 256/512/1024/2048px 只读金字塔单向落盘</text>
+  <path d="M 164 172 L 164 188 L 288 188 L 288 216" fill="none" stroke="#58a6ff" stroke-width="1.3" stroke-dasharray="4,3" marker-end="url(#arr-blue)"/>
+  <path d="M 459 172 L 459 188 L 356 188 L 356 216" fill="none" stroke="#a371f7" stroke-width="1.3" stroke-dasharray="4,3" marker-end="url(#arr-purple)"/>
+  <rect x="248" y="179" width="148" height="17" rx="4" fill="#0d1117" stroke="#30363d" stroke-width="0.9"/>
+  <text x="322" y="191" text-anchor="middle" font-size="9.5" fill="#8b949e">GPU 驻留纹理直读 (0 重算)</text>
+  <rect x="40" y="206" width="554" height="102" rx="8" fill="#1f242d" stroke="#3fb950" stroke-width="1.3"/>
+  <rect x="50" y="218" width="154" height="78" rx="6" fill="#161b22" stroke="#d29922" stroke-width="1"/>
+  <text x="58" y="235" font-size="11" font-weight="700" fill="#d29922">L3 实时纯净调色帧</text>
+  <text x="58" y="252" font-size="10" fill="#e6edf3">曝光 / 白平衡 / 曲线 / HSL</text>
+  <text x="58" y="268" font-size="10" fill="#8b949e">LocalProGrading 局部精修</text>
+  <text x="58" y="284" font-size="9.5" font-weight="600" fill="#3fb950">0 次 ONNX · 0 图集重合成</text>
+  <line x1="204" y1="257" x2="222" y2="257" stroke="#3fb950" stroke-width="1.6" marker-end="url(#arr-green)"/>
+  <rect x="226" y="218" width="192" height="78" rx="6" fill="#161b22" stroke="#e83e6b" stroke-width="1.2"/>
+  <text x="234" y="235" font-size="11" font-weight="700" fill="#e83e6b">TransferL3Pass::encode_u8</text>
+  <text x="234" y="252" font-size="10" fill="#e6edf3">m = min((L₃+ε)/(L₁+ε), 16.0)</text>
+  <text x="234" y="268" font-size="10" fill="#e6edf3">L_out = (L₂+ε)·m̃ - ε  (ε=0.004)</text>
+  <text x="234" y="284" font-size="9.5" fill="#8b949e">单趟融合 Rgba32F · 0-LSB 对齐</text>
+  <line x1="418" y1="257" x2="436" y2="257" stroke="#3fb950" stroke-width="1.6" marker-end="url(#arr-green)"/>
+  <rect x="440" y="218" width="144" height="78" rx="6" fill="#161b22" stroke="#3fb950" stroke-width="1.2"/>
+  <text x="448" y="235" font-size="11" font-weight="700" fill="#3fb950">egui_wgpu 视口纹理</text>
+  <text x="448" y="252" font-size="10" fill="#e6edf3">共享 wgpu::Device 直写</text>
+  <text x="448" y="268" font-size="10" fill="#8b949e">Rgba8UnormSrgb 零拷贝</text>
+  <text x="448" y="284" font-size="9.5" fill="#58a6ff">+ 4KiB 异步 GPU 直方图</text>
+  <rect x="40" y="318" width="554" height="96" rx="8" fill="#0d1117" stroke="#30363d" stroke-width="1"/>
+  <circle cx="92.0" cy="366.0" r="17.6" fill="none" stroke="#58a6ff" stroke-width="0.9" stroke-dasharray="2,2"/>
+  <circle cx="92.0" cy="366.0" r="35.2" fill="none" stroke="#3fb950" stroke-width="0.9" stroke-dasharray="3,2"/>
+  <circle cx="92.0" cy="366.0" r="5.5" fill="#e83e6b" fill-opacity="0.35" stroke="#e83e6b" stroke-width="1.2"/>
+  <circle cx="92.0" cy="366.0" r="2.0" fill="#e83e6b"/>
+  <circle cx="74.4" cy="366.0" r="2.3" fill="#58a6ff"/>
+  <circle cx="109.6" cy="366.0" r="2.3" fill="#58a6ff"/>
+  <circle cx="92.0" cy="348.4" r="2.3" fill="#58a6ff"/>
+  <circle cx="92.0" cy="383.6" r="2.3" fill="#58a6ff"/>
+  <circle cx="78.8" cy="352.8" r="2.3" fill="#58a6ff"/>
+  <circle cx="105.2" cy="352.8" r="2.3" fill="#58a6ff"/>
+  <circle cx="78.8" cy="379.2" r="2.3" fill="#58a6ff"/>
+  <circle cx="105.2" cy="379.2" r="2.3" fill="#58a6ff"/>
+  <circle cx="56.8" cy="366.0" r="2.3" fill="#3fb950"/>
+  <circle cx="127.2" cy="366.0" r="2.3" fill="#3fb950"/>
+  <circle cx="92.0" cy="330.8" r="2.3" fill="#3fb950"/>
+  <circle cx="92.0" cy="401.2" r="2.3" fill="#3fb950"/>
+  <circle cx="67.8" cy="341.8" r="2.3" fill="#3fb950"/>
+  <circle cx="116.2" cy="341.8" r="2.3" fill="#3fb950"/>
+  <circle cx="67.8" cy="390.2" r="2.3" fill="#3fb950"/>
+  <circle cx="116.2" cy="390.2" r="2.3" fill="#3fb950"/>
+  <text x="144" y="338" font-size="11.2" font-weight="700" fill="#e6edf3">16-Tap 双环干净邻域比率平滑 (CLEAN_NEIGHBORHOOD, |S₂ - S₁|∞ &gt; 0.025)</text>
+  <text x="144" y="357" font-size="10.5" font-weight="600" fill="#58a6ff">wₖ = exp(-32·Δ_nb(qₖ) - 12·d_col(qₖ))    [内环 r=8px (8点) + 外环 r=16px (8点)]</text>
+  <text x="144" y="376" font-size="9.8" fill="#8b949e">• 从邻近未修改真实皮肤借入增益比率 m̃，根除大曲线提亮时已祛痘印呈“亮斑鬼影”反现</text>
+  <text x="144" y="394" font-size="9.8" fill="#8b949e">• 去彩保护：当 C₃ &lt; 0.25·C₁ 时平滑收敛至 Rec.709 亮度 Y_out，杜绝黑白调色残留彩斑</text>
+  <rect x="24" y="438" width="586" height="170" rx="10" fill="#161b22" stroke="#30363d" stroke-width="1.2"/>
+  <text x="40" y="461" font-size="13" font-weight="700" fill="#d29922">2. 叠加 20+ AI 人像模型拖动调色滑杆：单帧端到端延迟实测对比</text>
+  <line x1="194.2" y1="472" x2="194.2" y2="578" stroke="#3fb950" stroke-width="1.1" stroke-dasharray="3,2"/>
+  <line x1="213.5" y1="472" x2="213.5" y2="578" stroke="#58a6ff" stroke-width="1.0" stroke-dasharray="2,3" stroke-opacity="0.7"/>
+  <text x="40" y="493" font-size="11" fill="#8b949e">传统串行重合成管线</text>
+  <rect x="186.0" y="480" width="184.8" height="18" rx="3" fill="#e83e6b" fill-opacity="0.85"/>
+  <rect x="370.8" y="480" width="49.5" height="18" fill="#d29922" fill-opacity="0.85"/>
+  <rect x="420.3" y="480" width="29.7" height="18" rx="3" fill="#a371f7" fill-opacity="0.85"/>
+  <text x="458.0" y="493" font-size="11" font-weight="700" fill="#e83e6b">50 – 200 ms (掉帧卡顿)</text>
+  <text x="40" y="527" font-size="11" fill="#8b949e">GPU 离屏 + CPU 回读传递</text>
+  <rect x="186.0" y="514" width="44.5" height="18" rx="3" fill="#d29922" fill-opacity="0.85"/>
+  <rect x="230.6" y="514" width="33.0" height="18" rx="3" fill="#a371f7" fill-opacity="0.85"/>
+  <text x="271.6" y="527" font-size="11" font-weight="600" fill="#d29922">~47 ms (3×11MB 拷贝)</text>
+  <text x="40" y="561" font-size="11.5" font-weight="700" fill="#e6edf3">PixelMaster Direct-GPU</text>
+  <rect x="186.0" y="548" width="7.5" height="18" rx="3" fill="#3fb950"/>
+  <text x="203.5" y="561" font-size="11.5" font-weight="700" fill="#3fb950">&lt; 5.0 ms (0 B CPU 回读 · 原生 60/120Hz 满帧)</text>
+  <rect x="40" y="585" width="9" height="9" rx="2" fill="#e83e6b"/>
+  <text x="53" y="593.5" font-size="9.8" fill="#8b949e">AI 图集重合成</text>
+  <rect x="130" y="585" width="9" height="9" rx="2" fill="#d29922"/>
+  <text x="143" y="593.5" font-size="9.8" fill="#8b949e">MAP_READ 回读</text>
+  <rect x="228" y="585" width="9" height="9" rx="2" fill="#a371f7"/>
+  <text x="241" y="593.5" font-size="9.8" fill="#8b949e">CPU 缩放与纹理重传</text>
+  <rect x="346" y="585" width="9" height="9" rx="2" fill="#3fb950"/>
+  <text x="359" y="593.5" font-size="9.8" fill="#8b949e">5 ms SLA / 16.7 ms (60Hz) 基准线</text>
+  <rect x="624" y="72" width="312" height="256" rx="10" fill="#161b22" stroke="#30363d" stroke-width="1.2"/>
+  <text x="640" y="95" font-size="13" font-weight="700" fill="#a371f7">3. 24 点 Vogel 黄金角口径蚀散景核</text>
+  <text x="640" y="112" font-size="10.2" fill="#8b949e">θᵢ = i · 2.399963 rad,  rᵢ = √((i+0.5)/24) · r_CoC</text>
+  <circle cx="716.0" cy="204.0" r="66.0" fill="#0d1117" stroke="#30363d" stroke-width="1.2" stroke-dasharray="4,3"/>
+  <circle cx="716.0" cy="204.0" r="33.0" fill="none" stroke="#30363d" stroke-width="0.8" stroke-dasharray="2,3"/>
+  <line x1="644.0" y1="204.0" x2="788.0" y2="204.0" stroke="#30363d" stroke-width="0.8"/>
+  <line x1="716.0" y1="132.0" x2="716.0" y2="276.0" stroke="#30363d" stroke-width="0.8"/>
+  <g transform="translate(716.0,204.0) rotate(-28)">
+    <ellipse cx="0" cy="0" rx="46.2" ry="64.0" fill="#a371f7" fill-opacity="0.07" stroke="#d29922" stroke-width="1.1" stroke-dasharray="4,2"/>
+  </g>
+  <circle cx="716.0" cy="204.0" r="3.2" fill="#e6edf3"/>
+  <circle cx="725.5" cy="204.0" r="3.3" fill="#58a6ff" fill-opacity="0.95" stroke="#0d1117" stroke-width="0.7"/>
+  <text x="731.5" y="207.5" font-size="8.5" fill="#8b949e">0</text>
+  <circle cx="703.8" cy="215.1" r="3.3" fill="#58a6ff" fill-opacity="0.95" stroke="#0d1117" stroke-width="0.7"/>
+  <circle cx="717.9" cy="182.8" r="3.3" fill="#58a6ff" fill-opacity="0.95" stroke="#0d1117" stroke-width="0.7"/>
+  <circle cx="731.3" cy="224.0" r="3.3" fill="#58a6ff" fill-opacity="0.95" stroke="#0d1117" stroke-width="0.7"/>
+  <circle cx="687.9" cy="199.0" r="3.3" fill="#58a6ff" fill-opacity="0.95" stroke="#0d1117" stroke-width="0.7"/>
+  <circle cx="742.7" cy="187.0" r="3.3" fill="#58a6ff" fill-opacity="0.95" stroke="#0d1117" stroke-width="0.7"/>
+  <circle cx="707.1" cy="237.2" r="3.3" fill="#58a6ff" fill-opacity="0.95" stroke="#0d1117" stroke-width="0.7"/>
+  <circle cx="699.0" cy="171.3" r="3.3" fill="#58a6ff" fill-opacity="0.95" stroke="#0d1117" stroke-width="0.7"/>
+  <text x="689.0" y="166.8" font-size="8.5" fill="#8b949e">7</text>
+  <circle cx="752.9" cy="217.5" r="3.3" fill="#58a6ff" fill-opacity="0.95" stroke="#0d1117" stroke-width="0.7"/>
+  <circle cx="677.6" cy="219.8" r="2.8" fill="#d29922" fill-opacity="0.55" stroke="#0d1117" stroke-width="0.7"/>
+  <circle cx="734.5" cy="164.5" r="2.8" fill="#d29922" fill-opacity="0.55" stroke="#0d1117" stroke-width="0.7"/>
+  <circle cx="729.7" cy="247.6" r="3.3" fill="#a371f7" fill-opacity="0.95" stroke="#0d1117" stroke-width="0.7"/>
+  <circle cx="674.8" cy="180.1" r="3.3" fill="#a371f7" fill-opacity="0.95" stroke="#0d1117" stroke-width="0.7"/>
+  <text x="680.3" y="189.6" font-size="8.5" fill="#8b949e">12</text>
+  <circle cx="764.3" cy="193.4" r="2.8" fill="#d29922" fill-opacity="0.55" stroke="#0d1117" stroke-width="0.7"/>
+  <circle cx="686.5" cy="246.0" r="2.8" fill="#d29922" fill-opacity="0.55" stroke="#0d1117" stroke-width="0.7"/>
+  <circle cx="709.2" cy="151.4" r="3.3" fill="#a371f7" fill-opacity="0.95" stroke="#0d1117" stroke-width="0.7"/>
+  <circle cx="757.8" cy="239.3" r="2.8" fill="#d29922" fill-opacity="0.55" stroke="#0d1117" stroke-width="0.7"/>
+  <circle cx="659.7" cy="206.3" r="2.8" fill="#d29922" fill-opacity="0.55" stroke="#0d1117" stroke-width="0.7"/>
+  <circle cx="757.1" cy="163.1" r="2.8" fill="#d29922" fill-opacity="0.55" stroke="#0d1117" stroke-width="0.7"/>
+  <circle cx="713.3" cy="263.4" r="2.8" fill="#d29922" fill-opacity="0.55" stroke="#0d1117" stroke-width="0.7"/>
+  <circle cx="676.9" cy="157.2" r="2.8" fill="#d29922" fill-opacity="0.55" stroke="#0d1117" stroke-width="0.7"/>
+  <circle cx="777.9" cy="212.3" r="2.8" fill="#d29922" fill-opacity="0.55" stroke="#0d1117" stroke-width="0.7"/>
+  <circle cx="663.5" cy="240.5" r="2.8" fill="#d29922" fill-opacity="0.55" stroke="#0d1117" stroke-width="0.7"/>
+  <circle cx="730.3" cy="140.3" r="2.8" fill="#d29922" fill-opacity="0.55" stroke="#0d1117" stroke-width="0.7"/>
+  <text x="736.8" y="136.8" font-size="8.5" fill="#8b949e">23</text>
+  <circle cx="806" cy="142" r="3.5" fill="#e6edf3"/>
+  <text x="815" y="145.5" font-size="10" fill="#e6edf3">中心合焦直通</text>
+  <text x="815" y="158.5" font-size="9.2" fill="#8b949e">r_CoC ≤ 0.35 px</text>
+  <circle cx="806" cy="178" r="3.5" fill="#58a6ff"/>
+  <text x="815" y="181.5" font-size="10" fill="#e6edf3">内圈等面积采样</text>
+  <circle cx="806" cy="197" r="3.5" fill="#a371f7"/>
+  <text x="815" y="200.5" font-size="10" fill="#e6edf3">外圈线性光高光</text>
+  <circle cx="806" cy="222" r="3.5" fill="#d29922" fill-opacity="0.7"/>
+  <text x="815" y="225.5" font-size="10" fill="#d29922">机械口径蚀猫眼</text>
+  <text x="815" y="238.5" font-size="9.2" fill="#8b949e">径向正交压缩外圈</text>
+  <rect x="802" y="252" width="122" height="36" rx="5" fill="#1f242d" stroke="#3fb950" stroke-width="0.9"/>
+  <text x="809" y="266" font-size="9.5" font-weight="700" fill="#3fb950">非对称防漏色门控</text>
+  <text x="809" y="280" font-size="9" fill="#8b949e">d_tap &lt; d_center 压权</text>
+  <text x="640" y="314" font-size="9.8" fill="#8b949e">r_CoC ∈ [2, 48] px · 65% 分位前景人物深度保底防边缘塌陷</text>
+  <rect x="624" y="340" width="312" height="268" rx="10" fill="#161b22" stroke="#30363d" stroke-width="1.2"/>
+  <text x="640" y="363" font-size="13" font-weight="700" fill="#e83e6b">4. S4.5 颅面 3D 法线、SSS 与软阴影</text>
+  <text x="640" y="380" font-size="10.2" fill="#8b949e">n_sharp (1.5px) ⊕ LM194 鼻梁 SDF 穹顶 (pose_euler)</text>
+  <ellipse cx="708.0" cy="488.0" rx="47" ry="60" fill="url(#dome-grad)" stroke="#58a6ff" stroke-width="1.2" stroke-opacity="0.75"/>
+  <path d="M 663.0 480.0 Q 714.0 498.0 754.0 482.0" fill="none" stroke="#30363d" stroke-width="1" stroke-dasharray="3,2"/>
+  <path d="M 673.0 454.0 Q 713.0 466.0 745.0 456.0" fill="none" stroke="#30363d" stroke-width="0.9" stroke-dasharray="2,2"/>
+  <path d="M 704.0 429.0 Q 723.0 488.0 706.0 547.0" fill="none" stroke="#58a6ff" stroke-width="0.9" stroke-opacity="0.45" stroke-dasharray="3,2"/>
+  <path d="M 713.0 436.0 Q 736.0 488.0 712.0 540.0" fill="none" stroke="#e83e6b" stroke-width="5" stroke-opacity="0.32" stroke-linecap="round"/>
+  <line x1="712.0" y1="466.0" x2="719.0" y2="498.0" stroke="#d29922" stroke-width="2.4" stroke-linecap="round"/>
+  <circle cx="712.0" cy="466.0" r="2.5" fill="#d29922"/>
+  <circle cx="719.0" cy="498.0" r="2.8" fill="#d29922"/>
+  <circle cx="699.0" cy="482.0" r="3.2" fill="#e6edf3"/>
+  <line x1="699.0" y1="482.0" x2="657.0" y2="458.0" stroke="#58a6ff" stroke-width="2.0" marker-end="url(#arr-blue)"/>
+  <text x="638.0" y="453.0" font-size="9.8" font-weight="700" fill="#58a6ff">N_face</text>
+  <line x1="699.0" y1="482.0" x2="660.0" y2="425.0" stroke="#d29922" stroke-width="2.0" marker-end="url(#arr-gold)"/>
+  <circle cx="653.0" cy="416.0" r="5.5" fill="#d29922" fill-opacity="0.25" stroke="#d29922" stroke-width="1.3"/>
+  <text x="662.0" y="419.0" font-size="9.8" font-weight="700" fill="#d29922">L (虚拟光源)</text>
+  <line x1="699.0" y1="482.0" x2="655.0" y2="508.0" stroke="#3fb950" stroke-width="1.8" marker-end="url(#arr-green)"/>
+  <text x="638.0" y="521.0" font-size="9.8" font-weight="700" fill="#3fb950">V (-p_view)</text>
+  <line x1="718.0" y1="434.0" x2="756.0" y2="442.0" stroke="#a371f7" stroke-width="1.7" marker-end="url(#arr-purple)"/>
+  <text x="724.0" y="426.0" font-size="9.5" font-weight="700" fill="#a371f7">T (发丝切向)</text>
+  <line x1="719.0" y1="498.0" x2="748.0" y2="513.0" stroke="#e83e6b" stroke-width="1.4" stroke-dasharray="2.5,2" marker-end="url(#arr-pink)"/>
+  <rect x="794" y="402" width="130" height="170" rx="6" fill="#1f242d" stroke="#30363d" stroke-width="1"/>
+  <text x="803" y="420" font-size="10" font-weight="700" fill="#58a6ff">• 单侧防断崖法线</text>
+  <text x="803" y="434" font-size="9.2" fill="#8b949e">选 |Δz| 较小侧求偏导</text>
+  <text x="803" y="454" font-size="10" font-weight="700" fill="#e83e6b">• 预积分皮肤 SSS</text>
+  <text x="803" y="468" font-size="9.2" fill="#8b949e">红光宽包络 + 曲率混合</text>
+  <text x="803" y="488" font-size="10" font-weight="700" fill="#a371f7">• Kajiya-Kay 发丝</text>
+  <text x="803" y="502" font-size="9.2" fill="#8b949e">sin²⁴(T,H) 各向异性高光</text>
+  <text x="803" y="522" font-size="10" font-weight="700" fill="#d29922">• 16 步 IGN 软阴影</text>
+  <text x="803" y="536" font-size="9.2" fill="#8b949e">二次步长高度场追迹</text>
+  <text x="803" y="556" font-size="9.5" font-weight="700" fill="#3fb950">• 五官镜片保护 ≥0.78</text>
+  <text x="640" y="594" font-size="9.8" fill="#8b949e">嵌入 S4→S5 纯线性光域 (Rgba16F/32F) · 最多 4 路并行三维光源</text>
+</svg>

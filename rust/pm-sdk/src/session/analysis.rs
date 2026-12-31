@@ -14,7 +14,7 @@ pub(crate) struct BodyShapingDemand {
     /// `body_slim` or `body_slim_inc` active -> requires `body_shaping_v1` (+ `body_condition_v1` when faces exist & !pregnant_protect).
     pub global_flow: bool,
     pub pregnant_protect: bool,
-    /// `slim_arm`, `thigh`, or `calf` active -> requires `body_shaping_local_v1`.
+    /// `slim_arm`, `thigh`, `calf`, `slim_waist`, or `body_fluency` active -> requires `body_shaping_local_v1`.
     pub local_limb_mask: bool,
     /// Any body geometry control active (`liquify.body_active()`).
     pub any_body_active: bool,
@@ -26,7 +26,9 @@ impl BodyShapingDemand {
         let global_flow = liquify.body_slim.abs() > 0.01 || liquify.body_slim_inc.abs() > 0.01;
         let local_limb_mask = liquify.slim_arm.abs() > 0.01
             || liquify.thigh.abs() > 0.01
-            || liquify.calf.abs() > 0.01;
+            || liquify.calf.abs() > 0.01
+            || liquify.slim_waist.abs() > 0.01
+            || liquify.body_fluency.abs() > 0.01;
         let any_body_active = liquify.body_active();
         Self {
             global_flow,
@@ -323,21 +325,37 @@ impl Session {
         &mut self,
         interest: CancellationToken,
     ) -> Result<Option<PreparedAnalysisOutcome>> {
+        self.ready_preview_analysis_with_disk(interest, false)
+    }
+
+    /// Rebind ready portrait material to this preview's epoch and interest. When `allow_disk`
+    /// is true (photo requires AI analysis), also probe the disk analysis cache (~40 ms)
+    /// before emitting a preliminary render or rerunning inference.
+    pub fn ready_preview_analysis_with_disk(
+        &mut self,
+        interest: CancellationToken,
+        allow_disk: bool,
+    ) -> Result<Option<PreparedAnalysisOutcome>> {
         let stashed = self.doc.reopening_analysis.as_ref();
         let Some(version) = self.doc.source_version() else { return Ok(None) };
-        if self.doc.export_generation.is_some() || self.doc.analysis.is_some()
-            || (stashed.is_none()
+        let has_disk_store = allow_disk
+            && (self.cache_hub.store().is_some() || self.config.cache_dir.is_some());
+        if self.doc.export_generation.is_some()
+            || self.doc.analysis.is_some()
+            || (!has_disk_store
+                && stashed.is_none()
                 && !shared::shared_materials(&self.cache_hub).has_ready_analysis(version.sha256))
         {
             return Ok(None);
         }
-        let job = self.analysis_job_snapshot(false, AnalysisScope::Base, Default::default(), true)?
+        let job = self
+            .analysis_job_snapshot(false, AnalysisScope::Base, Default::default(), true)?
             .with_interest(interest);
         let _trace = trace::enter(job.trace);
         let _catalog = job.catalog.enter();
         crate::cache_hub::validate_base_models(&job.models)?;
         for scope in [AnalysisScope::Full, AnalysisScope::Base] {
-            if let Some(outcome) = job.probe_cached_outcome(scope, false, stashed)? {
+            if let Some(outcome) = job.probe_cached_outcome(scope, allow_disk, stashed)? {
                 return Ok(Some(outcome));
             }
         }
@@ -477,11 +495,15 @@ impl Session {
             return Ok(None);
         };
         let installed_scope = self.doc.analysis_scope.unwrap_or(AnalysisScope::Full);
+        let allow_transient_base = allows_transient_installed_analysis(job.pinned, job.scope);
         if job.force
             || !self.analysis_satisfies(job.scope)
-            || self.doc.analysis_version.as_ref().is_none_or(|v| v.transient
-                || !v.matches(&job.path, job.backend, &job.cache_hub)
-                || !Arc::ptr_eq(&v.revision, &job.revision.0) || v.generation != job.revision.1)
+            || self.doc.analysis_version.as_ref().is_none_or(|v| {
+                (v.transient && !allow_transient_base)
+                    || !v.matches(&job.path, job.backend, &job.cache_hub)
+                    || !Arc::ptr_eq(&v.revision, &job.revision.0)
+                    || v.generation != job.revision.1
+            })
             || source_stamp(&job.path)? != job.version.stamp
             || job
                 .cache_hub
@@ -778,5 +800,45 @@ impl Session {
             gh,
         )?;
         Ok(Some((gw, gh, data)))
+    }
+}
+
+fn allows_transient_installed_analysis(pinned: bool, scope: AnalysisScope) -> bool {
+    !pinned && scope == AnalysisScope::Base
+}
+
+#[cfg(test)]
+mod preview_cache_tests {
+    use super::*;
+
+    #[test]
+    fn installed_analysis_allows_transient_only_for_unpinned_base_scope() {
+        assert!(allows_transient_installed_analysis(false, AnalysisScope::Base));
+        assert!(!allows_transient_installed_analysis(true, AnalysisScope::Base));
+        assert!(!allows_transient_installed_analysis(false, AnalysisScope::Full));
+        assert!(!allows_transient_installed_analysis(true, AnalysisScope::Full));
+    }
+
+    #[test]
+    fn ready_preview_analysis_skips_disk_when_false_and_probes_when_true() -> Result<()> {
+        let (mut sdk, _, _) = crate::backend_tests::session(0, false);
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("source.png");
+        image::RgbaImage::from_pixel(1, 1, image::Rgba([120, 110, 100, 255])).save(&path)?;
+        sdk.config.cache_dir = Some(dir.path().join("cache"));
+        sdk.config.models_dir = None;
+        sdk.open(path)?;
+
+        // Neutral open (`allow_disk = false`) exits immediately without touching disk or models_dir.
+        assert!(sdk
+            .ready_preview_analysis_with_disk(CancellationToken::default(), false)?
+            .is_none());
+
+        // AI-required open (`allow_disk = true`) proceeds past the RAM-only fast exit to probe disk
+        // (here models_dir is None, so reaching `config.models()` proves it entered the disk-probe path).
+        assert!(sdk
+            .ready_preview_analysis_with_disk(CancellationToken::default(), true)
+            .is_err());
+        Ok(())
     }
 }

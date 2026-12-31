@@ -9,6 +9,12 @@ const M1: usize = 384;
 const INV: f32 = f32::from_bits(0x3b808081);
 const MID_INV: f32 = f32::from_bits(0x3b808080);
 
+struct UpsampledBuffers {
+    rgba: Vec<u8>,
+    guide: Vec<u8>,
+    detail: Vec<u8>,
+}
+
 struct Patch {
     rect: [u32; 4],
     src: Vec<u8>,
@@ -17,6 +23,7 @@ struct Patch {
     detail: Vec<u8>,
     detail_zero: f32,
     support: Vec<u8>,
+    upsampled: Option<UpsampledBuffers>,
     delta: Vec<i16>,
 }
 
@@ -303,6 +310,7 @@ impl HairSmooth {
                 detail,
                 detail_zero,
                 support,
+                upsampled: None,
                 delta: Vec::new(),
             });
         }
@@ -317,11 +325,15 @@ impl HairSmooth {
         self.patches
             .iter()
             .map(|p| {
+                let up = p.upsampled.as_ref().map_or(0, |u| {
+                    u.rgba.len() + u.guide.len() + u.detail.len()
+                });
                 (p.src.len()
                     + p.rgba.len()
                     + p.guide.len()
                     + p.detail.len()
                     + p.support.len()
+                    + up
                     + 2 * p.delta.len()) as u64
             })
             .sum()
@@ -342,9 +354,14 @@ impl HairSmooth {
             cancel.check()?;
             let [l, t, r, b] = p.rect;
             let (w, h) = ((r - l) as usize, (b - t) as usize);
-            let rgba = resize_u8::<4>(&p.rgba, M0, M0, w, h);
-            let g = resize_u8::<1>(&p.guide, M0, M0, w, h);
-            let d = resize_u8::<1>(&p.detail, M1, M1, w, h);
+            let up = p.upsampled.get_or_insert_with(|| UpsampledBuffers {
+                rgba: resize_u8::<4>(&p.rgba, M0, M0, w, h),
+                guide: resize_u8::<1>(&p.guide, M0, M0, w, h),
+                detail: resize_u8::<1>(&p.detail, M1, M1, w, h),
+            });
+            let rgba = up.rgba.as_slice();
+            let g = up.guide.as_slice();
+            let d = up.detail.as_slice();
             p.delta.resize(p.src.len(), 0);
             p.delta
                 .par_chunks_exact_mut(3)

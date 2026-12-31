@@ -122,7 +122,13 @@ impl Display {
         let texture =
             self.live_liquify
                 .target_for_direct(&self.gpu, key, extent.width, extent.height);
-        let ok = worker.render_liquify_base_direct(key.source, photo, key.region, texture)?;
+        let ok = worker.render_liquify_base_direct(
+            key.source,
+            photo,
+            key.region,
+            key.size,
+            texture,
+        )?;
         if !ok {
             // Clear only the failed slot so we never treat unrendered memory as a valid base.
             self.live_liquify.clear_slot(key.region.is_some());
@@ -187,7 +193,15 @@ impl Display {
         });
         if (texture.width(), texture.height()) != (width, height) {
             let replacement = texture_for_size(&self.gpu.device, width, height);
-            if !worker.grade(target, photo, cached_doc, &replacement, &self.gpu, &mut self.warp)? {
+            if !worker.grade(
+                target,
+                size,
+                photo,
+                cached_doc,
+                &replacement,
+                &self.gpu,
+                &mut self.warp,
+            )? {
                 return Ok(None);
             }
             self.gpu
@@ -200,7 +214,15 @@ impl Display {
                     *id,
                 );
             *texture = replacement;
-        } else if !worker.grade(target, photo, cached_doc, texture, &self.gpu, &mut self.warp)? {
+        } else if !worker.grade(
+            target,
+            size,
+            photo,
+            cached_doc,
+            texture,
+            &self.gpu,
+            &mut self.warp,
+        )? {
             return Ok(None);
         }
         if !target.original && target.region.is_none() {

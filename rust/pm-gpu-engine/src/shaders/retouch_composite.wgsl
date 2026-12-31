@@ -197,7 +197,8 @@ fn composite_patch(@builtin(global_invocation_id) id: vec3u) {
             let rem = max(mm.x - base_u, 0.);
             let raw_p = clamp(max(mm.y * a_val, mm.z * f_val) + rem * (a_val * f_val), 0., 1.);
             let db_t = clamp((raw_p - 0.12) / 0.14, 0., 1.);
-            let eff_p = raw_p * (db_t * db_t * (3. - 2. * db_t));
+            let mask_gate = smoothstep(0.04, 0.45, mask_val);
+            let eff_p = raw_p * (db_t * db_t * (3. - 2. * db_t)) * mask_gate;
             let alpha = clamp(deg * eff_p, 0., 1.) * feather;
             if alpha > 1e-4 {
                 var hf = vec3f(0.);
@@ -344,6 +345,10 @@ fn eval_transfer_l3(out_xy: vec2i) -> vec4f {
         let d21 = abs(s2 - s1);
         let l2_diff = max(d21.r, max(d21.g, d21.b));
         if l2_diff > tp.thresholds.y {
+            let c_l3d = abs(l3 - l1);
+            let center_l3_mag = max(c_l3d.r, max(c_l3d.g, c_l3d.b));
+            let is_double_lift = max(mr.r, max(mr.g, mr.b)) > 2.8 && l2_diff > 0.15;
+            let mr_norm = mr / max(mr.r + mr.g + mr.b, eps);
             var ring = array<vec2i, 16>(
                 vec2i(-8, 0), vec2i(8, 0), vec2i(0, -8), vec2i(0, 8),
                 vec2i(-6, -6), vec2i(6, -6), vec2i(-6, 6), vec2i(6, 6),
@@ -362,15 +367,27 @@ fn eval_transfer_l3(out_xy: vec2i) -> vec4f {
                 let nl1 = select(srgb_to_lin(nr1), max(clean3(nr1), vec3f(0.)), linear_io);
                 let nl2 = select(srgb_to_lin(nr2), max(clean3(nr2), vec3f(0.)), linear_io);
                 let nl3 = select(srgb_to_lin(nr3), max(clean3(nr3), vec3f(0.)), linear_io);
+                let nl3_d = abs(nl3 - nl1);
+                let nb_l3_mag = max(nl3_d.r, max(nl3_d.g, nl3_d.b));
+                if center_l3_mag > 0.015 && nb_l3_mag < 0.004 {
+                    continue;
+                }
                 let ns1 = select(clamp(nr1, vec3f(0.), vec3f(1.)), lin_to_srgb(nl1), linear_io);
                 let ns2 = select(clamp(nr2, vec3f(0.), vec3f(1.)), lin_to_srgb(nl2), linear_io);
                 let ndc = abs(ns2 - ns1);
                 let nb_change = max(ndc.r, max(ndc.g, ndc.b));
                 let nc = abs(ns2 - s2);
                 let nb_col_dist = (nc.r + nc.g + nc.b) * (1. / 3.);
-                let w = exp(-nb_change * 32. - nb_col_dist * 12.);
+                let nb_mr = min((nl3 + eps) / (nl1 + eps), vec3f(max_ratio));
+                let nb_mr_norm = nb_mr / max(nb_mr.r + nb_mr.g + nb_mr.b, eps);
+                let mr_diff = select(
+                    dot(abs(nb_mr - mr), vec3f(1.0)),
+                    dot(abs(nb_mr_norm - mr_norm), vec3f(1.0)),
+                    is_double_lift,
+                );
+                let w = exp(-nb_change * 32. - nb_col_dist * 12.) * exp(-mr_diff * 2.5);
                 if w > 1e-3 {
-                    sum_mr = sum_mr + w * min((nl3 + eps) / (nl1 + eps), vec3f(max_ratio));
+                    sum_mr = sum_mr + w * nb_mr;
                     w_sum = w_sum + w;
                 }
             }

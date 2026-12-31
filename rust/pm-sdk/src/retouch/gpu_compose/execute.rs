@@ -242,11 +242,18 @@ fn plan_sparse_stage<'a>(
             stage_id, degree, controls.wocan_keep, controls.sub, patches.len(),
             patch.body_mask.is_some(), patch.wocan_mask.is_some(), patch.multihead_masks.is_some(), true,
         );
+        let (mask_f32, body_mask_f32) =
+            if stage_id == StageId::FaceBlemish && patch.multihead_masks.is_some() {
+                (patch.body_mask.as_deref(), None)
+            } else {
+                (None, patch.body_mask.as_deref())
+            };
         planned.push((
             splitmix_atlas_key(stag, 3, pw, ph, patch_idx as u64),
             blend.into_patch_desc([l as i32, t as i32, r as i32, b as i32], [pw, ph]),
             RetouchAtlasHostSlices {
-                body_mask_f32: patch.body_mask.as_deref(),
+                mask_f32,
+                body_mask_f32,
                 wocan_mask_f32: patch.wocan_mask.as_deref(),
                 multihead_f32: patch.multihead_masks.as_deref(),
                 high_freq_f32: patch.high_freq_rgb.as_deref(),
@@ -305,6 +312,7 @@ fn build_gpu_ops<'a>(
                 | StageData::JwV6(_)
                 | StageData::Wrinkles323(_)
                 | StageData::CwV6(_)
+                | StageData::ClothesWrinkle(_)
                 | StageData::HairSmooth(_)
                 | StageData::Teeth(_)
                 | StageData::Glasses(_)
@@ -340,7 +348,7 @@ fn submit_gpu_sequence(
     let extent = [cache.base.width, cache.base.height];
     let l3_tuple = viewport
         .live_l3
-        .map(|f| (f.rgba.as_slice(), [f.width, f.height], viewport.l2_offset, !controls.interactive));
+        .map(|f| (f.rgba.as_slice(), [f.width, f.height], viewport.l2_offset, true));
     let [out_w, out_h] = viewport.display_extent.unwrap_or_else(|| {
         viewport
             .live_l3

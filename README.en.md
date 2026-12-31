@@ -72,20 +72,20 @@ PixelMaster Studio starts as a serious, non-destructive RAW developer. Originals
 <tr>
 <td width="50%" valign="top">
 
-### ☀️ Light &amp; Tone
-**Exposure, Contrast, Highlights, Shadows, Whites, Blacks**, live histogram, parametric region curves, and RGB/per-channel point curves. Decode mainstream camera RAWs with **LibRaw**, apply custom **`.dcp`** camera profiles, and export all the way to **HDR EXR**.
+### ☀️ Light &amp; Dual-Engine RAW Decode
+**Exposure, Contrast, Highlights, Shadows, Whites, Blacks**, live histogram, parametric region curves, and RGB/per-channel point curves. **LibRaw + Rawler** dual-engine decoding covers Bayer RAWs, Fujifilm X-Trans, Apple ProRAW JPEG-XL DNG, LinearRaw, and DNG Stage-2 `OpcodeList2/GainMap`, with **`.dcp`** camera profiles, **Lightroom `.xmp` preset import**, and **HDR EXR** output.
 
-### 🎨 Color &amp; Local AI Color Match
-**White balance** with eyedropper, **8-band HSL mixer**, **3-way color grading wheels**, targeted **point-color** adjustments, and B&amp;W mixing. Match the look of any reference photograph locally with **Spatial AI Color Match** — zero cloud dependency and strict identity on self-reference.
+### 🎨 Color, AI Style Match &amp; 3D Relight
+Ohno Planckian white balance &amp; eyedropper, **8-band HSL mixer**, **3-way color grading wheels**, targeted **point-color**, and B&amp;W mixing. Match any reference photo locally with **Spatial AI Color Match** (strict zero drift on self-reference) and shape virtual key/fill/rim light with **3D Normal Portrait Relighting**.
 
 </td>
 <td width="50%" valign="top">
 
-### ✨ Optics &amp; AI RAW Denoise
-**Lensfun** lens distortion and vignette profiles, crop with auto-level and perspective geometry correction, plus **RawNIND** neural Bayer RAW denoising right inside the linear darkroom workflow.
+### ✨ Optics, X-Trans/Bayer AI Denoise &amp; 2.5D Bokeh
+**Lensfun** distortion/vignette profiles, **automatic lateral chromatic aberration** estimation for unprofiled lenses, and perspective crop; **RawNIND** Bayer AI denoise, **Fujifilm X-Trans joint AI demosaic &amp; denoise**, and depth-aware **GPU 2.5D Optical Lens Blur**.
 
-### ⚡ Built for Full Shoots
-Native **`.pmn`** multi-photo projects, fast **5,000+ photo** filmstrip culling with star ratings and filters, instant cross-photo adjustment sync (`Ctrl+Shift+S`), and non-blocking batch export to **JPEG, PNG, TIFF, and HDR EXR**.
+### ⚡ 5K Culling, Bounded-VRAM Export &amp; Headless CLI
+Native **`.pmn`** multi-photo projects, **5,000+ photo** filmstrip culling with offline AI quality scoring, cross-photo sync (`Ctrl+Shift+S`), bounded-VRAM tiled batch export (60–100 MP on 6 GB GPUs, Display P3 / Adobe RGB / target KB cap / borders &amp; watermarks), plus the **`pm-cli` headless CLI**.
 
 </td>
 </tr>
@@ -182,7 +182,7 @@ Commercial portrait retouchers charge per-photo cloud credits and upload client 
 
 ## Fast, native, private
 
-- **Pure native desktop**: Written in **Rust** with **egui / winit** and **wgpu** compute/render pipelines (Vulkan on Linux, Metal on macOS, DirectX 12 / Vulkan on Windows). No Electron, no browser engine overhead.
+- **Pure native desktop**: Written in **Rust** with **egui / winit** and **wgpu** compute/render pipelines (Vulkan on Linux, Metal on macOS, DirectX 12 / Vulkan on Windows) for low memory footprint and instant response.
 - **Smart local acceleration**: AI inference defaults to `Auto` — CUDA on Linux/Windows, CoreML on macOS, with seamless fallback to multi-threaded CPU. Set `PM_AI_CPU=1` to run AI on CPU while keeping GPU rendering active.
 - **100% local-first**: No sign-in, no cloud storage, no per-image credits, no subscription, zero telemetry. Your RAW files and client portraits never leave your disk.
 
@@ -258,6 +258,14 @@ cargo run --release --locked --features local-retouch
 cargo run --release --locked -- /path/to/photos
 cargo run --release --locked -- /path/to/project.pmn
 
+# Headless CLI for metadata inspection, single render, or batch .xmp export
+cargo run --release --locked -p pm-cli -- info photo.arw
+cargo run --release --locked -p pm-cli -- render photo.arw -o out.jpg --color-space p3 --max-kb 2048
+cargo run --release --locked -p pm-cli -- batch ./raws ./exports --preset film.xmp
+
+# Run workspace architecture, pipeline-cache, i18n & WGSL quality gates
+cargo run -p xtask -- baseline-run
+
 # Verify release model inventory & SHA-256 pins
 python3 scripts/fetch-release-models.py --dry-run
 
@@ -316,28 +324,38 @@ models/
 <details>
 <summary><strong>Workspace architecture &amp; ML documentation</strong></summary>
 
-### Native Rust workspace (8 core crates)
+### Native Rust workspace (10 crates)
 
 ```text
-  RAW / Image / .pmn
+  RAW / Image / .pmn / .xmp
          │
          ▼
-  pm-domain · pm-engine · pm-cache    ── LibRaw decode, DCP color, projects & persistent cache
+  pm-domain · pm-engine · pm-cache    ── Dual RAW decode, DCP/XMP/optics, projects & 9-partition cache
          │
          ▼
-  pm-render-contract · pm-gpu-engine  ── Single-source WGSL ABI, wgpu viewport & tiled export
+  pm-render-contract · pm-gpu-engine  ── Single-source WGSL ABI, Direct-GPU viewport, 2.5D bokeh/relight & tiled export
          │
          ▼
-  pm-ai                               ── ONNX Runtime pool, semantic analysis & warp solvers
+  pm-ai                               ── ONNX Runtime pool, semantic analysis, AI denoise & warp solvers
          │
          ▼
-  pm-sdk                              ── Headless GUI-free photo session & pipeline orchestration
+  pm-sdk                              ── Headless GUI-free photo session, 57-stage retouch & export orchestration
          │
-         ▼
-  pm-desktop                          ── Native egui / winit cross-platform darkroom workbench
+     ┌───┴────┐
+     ▼        ▼
+  pm-desktop  pm-cli                  ── Native egui/winit darkroom workbench & headless batch CLI (xtask runs arch/i18n gates)
 ```
 
-- **Technical documentation**: [`docs/README.md`](docs/README.md) ([UI sessions](docs/technical/ui-sessions.md), [inference pipeline](docs/technical/inference-pipeline.md), [phase-one verification](docs/technical/phase-one.md)).
+- **9-part Technical Whitepaper Suite ([`docs/README.md`](docs/README.md))**:
+  1. [System Architecture, Single-Source WGSL ABI & Headless Session Engine](docs/technical/architecture.md)
+  2. [Dual-Engine Scene-Linear RAW, X-Trans/Bayer AI Denoise & Color/Optics](docs/technical/raw-and-color-science.md)
+  3. [Zero-Readback Direct-GPU Rendering, L3 Delta Transfer, 2.5D Effects & Tiled Export](docs/technical/gpu-rendering-and-export.md)
+  4. [Multi-Person Reconciliation, 512px Geodesic Partitioning & Semantic Masking](docs/technical/multi-person-and-masking.md)
+  5. [57-Stage Local AI Portrait Retouch DAG, Dual-Stage Pipelines & High/Low-Freq Skin Engine](docs/technical/portrait-retouch-engine.md)
+  6. [Neural Dense Flow, Proportion Solvers & Fold-Free Jacobian GPU Liquify](docs/technical/geometric-sculpting-and-liquify.md)
+  7. [SAM 2 + LaMa Interactive Removal, Depth Passerby Cleanup & Poisson Healing](docs/technical/smart-removal-and-healing.md)
+  8. [Adaptive VRAM Governance, 48 GiB 9-Partition Cache, 5K Culling & `.pmn` Container](docs/technical/caching-vram-and-culling.md)
+  9. [Model Training Algorithms, Anti-Collapse Loss Engineering & Dual-Layer Verification](docs/technical/model-training.md)
 - **Model contracts &amp; open training guides**: [`ml/README.md`](ml/README.md) and [`ml/models/`](ml/models/) (repository rules in [`AGENTS.md`](AGENTS.md); this git repo never ships images, private labels, or model weights).
 - **Official website**: [`website/`](website/index.html) (auto-deployed to [pixmaster.art](https://pixmaster.art/) via GitHub Pages).
 

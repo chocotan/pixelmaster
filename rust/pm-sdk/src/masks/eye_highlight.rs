@@ -15,8 +15,8 @@ use pm_ai::anatomy::{lm106, lm194};
 use pm_ai::Face;
 use pm_engine::DecodedImage;
 use pm_render_contract::eye_highlight::{
-    EyeHighlightBank, EYE_HIGHLIGHT_CHANNELS, EYE_HIGHLIGHT_MASK_BYTES, EYE_HIGHLIGHT_MAX_EYES,
-    EYE_HIGHLIGHT_ROI,
+    EyeHighlightBank, SilkwormEyeCurve, EYE_HIGHLIGHT_CHANNELS, EYE_HIGHLIGHT_MASK_BYTES,
+    EYE_HIGHLIGHT_MAX_EYES, EYE_HIGHLIGHT_ROI,
 };
 use pm_render_contract::semantics::LocalToneSemantic;
 use pm_render_contract::SourceEncoding;
@@ -33,6 +33,8 @@ const BLUR_RADIUS: usize = 3;
 #[derive(Clone, Copy, Debug)]
 struct EyeAnchors {
     contour: [[f32; 2]; 8],
+    /// Lower-eyelid contour `[outer, lower_outer, bottom, lower_inner, inner]`.
+    lower_lid: [[f32; 2]; 5],
     outer: [f32; 2],
     inner: [f32; 2],
     top: [f32; 2],
@@ -48,6 +50,7 @@ fn eye_anchors_for_face(face: &Face) -> Option<[EyeAnchors; 2]> {
     {
         let left = EyeAnchors {
             contour: std::array::from_fn(|i| lm[lm194::LEFT_EYE.start + i]),
+            lower_lid: [lm[18], lm[25], lm[24], lm[23], lm[22]],
             outer: lm[lm194::LEFT_EYE_OUTER],
             inner: lm[lm194::LEFT_EYE_INNER],
             top: lm[lm194::LEFT_EYE_TOP],
@@ -56,6 +59,7 @@ fn eye_anchors_for_face(face: &Face) -> Option<[EyeAnchors; 2]> {
         };
         let right = EyeAnchors {
             contour: std::array::from_fn(|i| lm[lm194::RIGHT_EYE.start + i]),
+            lower_lid: [lm[36], lm[43], lm[42], lm[41], lm[40]],
             outer: lm[lm194::RIGHT_EYE_OUTER],
             inner: lm[lm194::RIGHT_EYE_INNER],
             top: lm[lm194::RIGHT_EYE_TOP],
@@ -68,6 +72,7 @@ fn eye_anchors_for_face(face: &Face) -> Option<[EyeAnchors; 2]> {
         let lm = &face.landmarks;
         let left = EyeAnchors {
             contour: LM106_LEFT_EYE_CONTOUR.map(|i| lm[i]),
+            lower_lid: [lm[35], lm[36], lm[33], lm[37], lm[39]],
             outer: lm[lm106::LEFT_EYE_OUTER],
             inner: lm[lm106::LEFT_EYE_INNER],
             top: lm[lm106::LEFT_EYE_TOP],
@@ -76,6 +81,7 @@ fn eye_anchors_for_face(face: &Face) -> Option<[EyeAnchors; 2]> {
         };
         let right = EyeAnchors {
             contour: LM106_RIGHT_EYE_CONTOUR.map(|i| lm[i]),
+            lower_lid: [lm[93], lm[91], lm[87], lm[90], lm[89]],
             outer: lm[lm106::RIGHT_EYE_OUTER],
             inner: lm[lm106::RIGHT_EYE_INNER],
             top: lm[lm106::RIGHT_EYE_TOP],
@@ -85,6 +91,98 @@ fn eye_anchors_for_face(face: &Face) -> Option<[EyeAnchors; 2]> {
         return Some([left, right]);
     }
     None
+}
+
+/// Fit an anatomical least-squares quadratic lower-lash curve `v_lash(u) = a0 + a1*u + a2*u^2`
+/// across `[outer, lower_outer, bottom, lower_inner, inner]` with `eye_height` clamped to
+/// `[0.22, 0.48] * eye_width` so pretarsal `silkworm` stays tight and anatomically proportioned.
+fn fit_silkworm_curve(
+    anchors: &EyeAnchors,
+    src_w: usize,
+    src_h: usize,
+    owner: u8,
+) -> Option<SilkwormEyeCurve> {
+    if src_w == 0 || src_h == 0 {
+        return None;
+    }
+    if !anchors
+        .lower_lid
+        .iter()
+        .chain([&anchors.top, &anchors.bot])
+        .all(|p| p[0].is_finite() && p[1].is_finite())
+    {
+        return None;
+    }
+    let p_outer = anchors.lower_lid[0];
+    let p_inner = anchors.lower_lid[4];
+    let dx = p_inner[0] - p_outer[0];
+    let dy = p_inner[1] - p_outer[1];
+    let eye_width = dx.hypot(dy);
+    if eye_width < 4.0 {
+        return None;
+    }
+    let ux = [dx / eye_width, dy / eye_width];
+    let mut uy = [-ux[1], ux[0]];
+    if (anchors.bot[0] - anchors.top[0]) * uy[0] + (anchors.bot[1] - anchors.top[1]) * uy[1] < 0.0 {
+        uy = [-uy[0], -uy[1]];
+    }
+    let raw_eye_height = (anchors.bot[0] - anchors.top[0]).hypot(anchors.bot[1] - anchors.top[1]);
+    let eye_height = raw_eye_height.clamp(0.22 * eye_width, 0.48 * eye_width);
+    let aspect = eye_height / eye_width;
+    let cx = 0.5 * (p_outer[0] + p_inner[0]) + 0.5;
+    let cy = 0.5 * (p_outer[1] + p_inner[1]) + 0.5;
+
+    // Project 5 lower-eyelid points into local `(u, v)` and solve 3x3 normal equations.
+    let mut s = [0.0f64; 5]; // sum u^0 .. u^4
+    let mut b = [0.0f64; 3]; // sum v * u^0 .. u^2
+    let mut v_bot = 0.0f64;
+    for (idx, p) in anchors.lower_lid.iter().enumerate() {
+        let rx = f64::from(p[0] + 0.5 - cx);
+        let ry = f64::from(p[1] + 0.5 - cy);
+        let u = (rx * f64::from(ux[0]) + ry * f64::from(ux[1])) / f64::from(eye_width);
+        let v = (rx * f64::from(uy[0]) + ry * f64::from(uy[1])) / f64::from(eye_height);
+        if idx == 2 {
+            v_bot = v;
+        }
+        let u2 = u * u;
+        s[0] += 1.0;
+        s[1] += u;
+        s[2] += u2;
+        s[3] += u2 * u;
+        s[4] += u2 * u2;
+        b[0] += v;
+        b[1] += v * u;
+        b[2] += v * u2;
+    }
+    let det3 = |m: [[f64; 3]; 3]| {
+        m[0][0] * (m[1][1] * m[2][2] - m[1][2] * m[2][1])
+            - m[0][1] * (m[1][0] * m[2][2] - m[1][2] * m[2][0])
+            + m[0][2] * (m[1][0] * m[2][1] - m[1][1] * m[2][0])
+    };
+    let a = [
+        [s[0], s[1], s[2]],
+        [s[1], s[2], s[3]],
+        [s[2], s[3], s[4]],
+    ];
+    let det = det3(a);
+    let quad = if det.abs() > 1e-10 {
+        let a0 = det3([[b[0], a[0][1], a[0][2]], [b[1], a[1][1], a[1][2]], [b[2], a[2][1], a[2][2]]]) / det;
+        let a1 = det3([[a[0][0], b[0], a[0][2]], [a[1][0], b[1], a[1][2]], [a[2][0], b[2], a[2][2]]]) / det;
+        let a2 = det3([[a[0][0], a[0][1], b[0]], [a[1][0], a[1][1], b[1]], [a[2][0], a[2][1], b[2]]]) / det;
+        [a0 as f32, a1 as f32, a2 as f32]
+    } else {
+        [v_bot as f32, 0.0, 0.0]
+    };
+
+    let curve = SilkwormEyeCurve {
+        center_uv: [cx / src_w as f32, cy / src_h as f32],
+        ux_uv: [ux[0] * src_w as f32 / eye_width, ux[1] * src_h as f32 / eye_width],
+        uy_uv: [uy[0] * src_w as f32 / eye_height, uy[1] * src_h as f32 / eye_height],
+        quad,
+        aspect,
+        owner,
+    };
+    curve.is_valid().then_some(curve)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -112,6 +210,7 @@ pub(crate) fn build_eye_highlight_bank(
     let mut rects = Vec::new();
     let mut masks = Vec::new();
     let mut owners = Vec::new();
+    let mut silkworm_curves = Vec::new();
     'slots: for (slot, face_index) in analysis.slot_faces().into_iter().enumerate() {
         let Some(face) = usize::try_from(face_index).ok().and_then(|i| analysis.context.faces.get(i))
         else {
@@ -123,6 +222,9 @@ pub(crate) fn build_eye_highlight_bank(
         for (side, anchors) in eyes.into_iter().enumerate() {
             if rects.len() == EYE_HIGHLIGHT_MAX_EYES {
                 break 'slots;
+            }
+            if let Some(curve) = fit_silkworm_curve(&anchors, width, height, slot as u8) {
+                silkworm_curves.push(curve);
             }
             let Some(eye) = eye_box(&anchors.contour, width, height) else {
                 continue;
@@ -150,11 +252,13 @@ pub(crate) fn build_eye_highlight_bank(
             ]);
         }
     }
-    if rects.is_empty() {
+    if rects.is_empty() && silkworm_curves.is_empty() {
         return None;
     }
     debug_assert_eq!(masks.len(), rects.len() * EYE_HIGHLIGHT_MASK_BYTES);
-    EyeHighlightBank::with_owners(rects, owners, masks).ok()
+    EyeHighlightBank::with_owners(rects, owners, masks)
+        .and_then(|b| b.with_silkworm_curves(silkworm_curves))
+        .ok()
 }
 
 fn eye_box(contour: &[[f32; 2]; 8], width: usize, height: usize) -> Option<EyeBox> {
@@ -492,4 +596,50 @@ fn pack_eye_roi_rgba(
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fit_silkworm_curve_clamps_eye_height_and_tracks_lower_eyelid() {
+        let anchors = EyeAnchors {
+            contour: [[0.0; 2]; 8],
+            lower_lid: [
+                [40.0, 50.0], // outer
+                [50.0, 55.0], // lower_outer
+                [60.0, 57.0], // bottom
+                [70.0, 55.0], // lower_inner
+                [80.0, 50.0], // inner
+            ],
+            outer: [40.0, 50.0],
+            inner: [80.0, 50.0],
+            top: [60.0, 43.0],
+            bot: [60.0, 57.0], // eye_width=40, raw eye_height=14 => aspect=0.35 in [0.22, 0.48]
+            pupil: [60.0, 50.0],
+        };
+        let c = fit_silkworm_curve(&anchors, 200, 200, 0).unwrap();
+        assert!((c.aspect - 0.35).abs() < 1e-4);
+        // Evaluate at bottom center (60.5, 57.5) => u=0, v_lash should match v closely.
+        let du = 60.5 / 200.0 - c.center_uv[0];
+        let dv = 57.5 / 200.0 - c.center_uv[1];
+        let u = du * c.ux_uv[0] + dv * c.ux_uv[1];
+        let v = du * c.uy_uv[0] + dv * c.uy_uv[1];
+        let v_lash = c.quad[0] + u * (c.quad[1] + c.quad[2] * u);
+        assert!(u.abs() < 1e-4 && (v - v_lash).abs() < 0.08, "u={u} v={v} v_lash={v_lash}");
+
+        // Narrow squinted eye must clamp aspect >= 0.22; overly tall eye must clamp <= 0.48.
+        let mut narrow = anchors;
+        narrow.top = [60.0, 49.0];
+        narrow.bot = [60.0, 51.0];
+        let c_narrow = fit_silkworm_curve(&narrow, 200, 200, 0).unwrap();
+        assert!((c_narrow.aspect - 0.22).abs() < 1e-4);
+
+        let mut tall = anchors;
+        tall.top = [60.0, 30.0];
+        tall.bot = [60.0, 70.0];
+        let c_tall = fit_silkworm_curve(&tall, 200, 200, 0).unwrap();
+        assert!((c_tall.aspect - 0.48).abs() < 1e-4);
+    }
 }

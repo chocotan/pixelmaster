@@ -2,7 +2,8 @@ mod guides;
 mod radial;
 
 use super::{
-    document, edit::save, is_editing_text, Geometry, Masks, Operation, PendingAiMaskKind, Tool,
+    document, edit::save, is_editing_text, Geometry, Masks, Operation, PendingAiMaskKind,
+    PendingLiveStroke, Tool,
 };
 use crate::{i18n::tr, render::LocalAiMaskRequest, style::ACCENT};
 use anyhow::{ensure, Context, Result};
@@ -219,6 +220,8 @@ impl Masks {
         photo: &mut PhotoEntry,
         source: SourceSize,
         worker: &crate::render::Worker,
+        edit: u64,
+        overlay_rev: u64,
     ) -> bool {
         self.sync_selection(photo);
         let polled = self.poll_ai_mask(&response.ctx, photo);
@@ -237,9 +240,20 @@ impl Masks {
         let visible = rect.intersect(painter.clip_rect());
         if !rect.is_finite() || !visible.is_positive() {
             self.drag = None;
+            self.pending_live = None;
             self.hovering_handle = false;
             self.error = Some(tr("无法绘制，请检查照片显示区域。").into());
             return false;
+        }
+        // Paint any just-released brush stroke until its async overlay / render catches up.
+        if let Some(pending) = &self.pending_live {
+            let rect_matches = (rect.min - pending.canvas_rect.min).length_sq() <= 0.25
+                && (rect.size() - pending.canvas_rect.size()).length_sq() <= 0.25;
+            if pending.slot == i && rect_matches {
+                pending.stroke.paint(painter);
+            } else {
+                self.pending_live = None;
+            }
         }
         let result = photo
             .params
@@ -274,6 +288,8 @@ impl Masks {
                         source,
                         projection,
                     },
+                    edit,
+                    overlay_rev,
                 )
             });
         match result {
@@ -534,6 +550,7 @@ impl Masks {
         false
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn interact(
         &mut self,
         response: &Response,
@@ -542,6 +559,8 @@ impl Masks {
         i: usize,
         worker: &crate::render::Worker,
         view: View,
+        edit: u64,
+        overlay_rev: u64,
     ) -> Result<bool> {
         let mut doc = match self.panel_document.take() {
             Some((pass, doc)) if pass == response.ctx.cumulative_pass_nr() => doc,
@@ -880,6 +899,19 @@ impl Masks {
                 }
                 let geometry = self.geometry(&view, &points, p, shift)?;
                 self.append(photo, doc, i, operation, geometry)?;
+                if self.tool == Tool::Brush {
+                    if let Some(stroke) = live {
+                        self.pending_live = Some(PendingLiveStroke {
+                            slot: i,
+                            stroke,
+                            canvas_rect: view.rect,
+                            min_edit: edit + 1,
+                            needs_overlay: self.effective_overlay(),
+                            prev_overlay_rev: overlay_rev,
+                            min_overlay_rev: None,
+                        });
+                    }
+                }
                 Ok(true)
             }
         }

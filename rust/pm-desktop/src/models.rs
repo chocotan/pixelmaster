@@ -366,6 +366,14 @@ fn verify(snapshot: &ModelCatalogSnapshot, dir: &Path, key: &str) -> Result<()> 
         }
         return Ok(());
     }
+    if key == "lip_wrinkles" {
+        if let Ok(binding) = snapshot.verified_retouch_binding(dir, key) {
+            check_non_empty_file(&binding.path, &rel)?;
+        } else {
+            verify_contained_retouch_file(dir, key)?;
+        }
+        return verify_contained_rel_file(dir, "retouch/lip_wrinkles.template.bin");
+    }
     if let Ok(binding) = snapshot.verified_retouch_binding(dir, key) {
         return check_non_empty_file(&binding.path, &rel);
     }
@@ -487,6 +495,17 @@ fn verify_fast_presence(snapshot: &ModelCatalogSnapshot, dir: &Path, key: &str) 
             check_non_empty_file(&dir.join(sub), sub)?;
         }
         return Ok(());
+    }
+    if key == "lip_wrinkles" {
+        if let Ok(binding) = snapshot.verified_retouch_binding(dir, key) {
+            check_non_empty_file(&binding.path, &rel)?;
+        } else {
+            check_non_empty_file(&dir.join(&rel), &rel)?;
+        }
+        return check_non_empty_file(
+            &dir.join("retouch/lip_wrinkles.template.bin"),
+            "retouch/lip_wrinkles.template.bin",
+        );
     }
     if let Ok(binding) = snapshot.verified_retouch_binding(dir, key) {
         return check_non_empty_file(&binding.path, &rel);

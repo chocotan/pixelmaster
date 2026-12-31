@@ -664,9 +664,9 @@ fn summary(
             .layout_no_wrap(label, FontId::monospace(11.5), p.subtle);
         let text_left = status_rect.right() - galley.size().x;
         let spinner_cx = (text_left - 11.).max(status_rect.left() + 7.);
-        ui.put(
+        egui::Spinner::new().size(11.).paint_at(
+            ui,
             Rect::from_center_size(egui::pos2(spinner_cx, status_rect.center().y), vec2(12., 12.)),
-            egui::Spinner::new().size(11.),
         );
         ui.painter().galley(
             egui::pos2(text_left, status_rect.center().y - galley.size().y * 0.5),

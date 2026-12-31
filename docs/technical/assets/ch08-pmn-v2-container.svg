@@ -1,0 +1,110 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 632" width="960" height="632">
+  <defs>
+    <linearGradient id="hdrGrad2" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#58a6ff" stop-opacity="0.18"/>
+      <stop offset="55%" stop-color="#a371f7" stop-opacity="0.14"/>
+      <stop offset="100%" stop-color="#3fb950" stop-opacity="0.16"/>
+    </linearGradient>
+    <marker id="arrB2" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 0 1.5 L 8.5 5 L 0 8.5 z" fill="#58a6ff"/>
+    </marker>
+    <marker id="arrG2" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 0 1.5 L 8.5 5 L 0 8.5 z" fill="#3fb950"/>
+    </marker>
+    <marker id="arrP2" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 0 1.5 L 8.5 5 L 0 8.5 z" fill="#a371f7"/>
+    </marker>
+    <marker id="arrA2" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 0 1.5 L 8.5 5 L 0 8.5 z" fill="#d29922"/>
+    </marker>
+    <marker id="arrR2" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 0 1.5 L 8.5 5 L 0 8.5 z" fill="#e83e6b"/>
+    </marker>
+  </defs>
+  <rect width="960" height="632" rx="14" fill="#0d1117" stroke="#30363d" stroke-width="1.5"/>
+  <rect x="18" y="16" width="924" height="52" rx="10" fill="url(#hdrGrad2)" stroke="#30363d" stroke-width="1"/>
+  <text x="34" y="38" fill="#e6edf3" font-family="-apple-system, BlinkMacSystemFont, 'Noto Sans CJK SC', 'Noto Sans CJK HK', 'Microsoft YaHei', sans-serif" font-size="15.5" font-weight="700">PMNATIVE v2 (.pmn) 二进制工程容器解剖、$pmBlob 跨历史去重与断电自愈状态机</text>
+  <text x="34" y="57" fill="#8b949e" font-family="-apple-system, BlinkMacSystemFont, 'Noto Sans CJK SC', 'Noto Sans CJK HK', 'Microsoft YaHei', sans-serif" font-size="11.3">免解压 &lt; 2 ms 轻量 JSON 索引头  |  有界 zstd Level-3 压缩主体 (≤1 GiB / 解压 ≤4 GiB)  |  ≥4 KiB 内容寻址去重  |  双 fsync 原子替换</text>
+  <rect x="18" y="80" width="924" height="156" rx="10" fill="#161b22" stroke="#30363d" stroke-width="1"/>
+  <rect x="32" y="92" width="8" height="18" rx="3" fill="#58a6ff"/>
+  <text x="46" y="106" fill="#e6edf3" font-family="-apple-system, BlinkMacSystemFont, 'Noto Sans CJK SC', 'Noto Sans CJK HK', 'Microsoft YaHei', sans-serif" font-size="13.5" font-weight="700">1. PMNATIVE v2 字节级二进制布局 (LimitedWriter 全文件硬上限 ≤ 1 GiB)</text>
+  <text x="36" y="126" fill="#e83e6b" font-family="'JetBrains Mono', 'SFMono-Regular', Consolas, 'Liberation Mono', monospace" font-size="9.3" font-weight="700">0 .. 8 (8 B)</text>
+  <rect x="32" y="132" width="112" height="52" rx="7" fill="#1f242d" stroke="#e83e6b" stroke-width="1.3"/>
+  <text x="88.0" y="153" text-anchor="middle" fill="#e6edf3" font-family="'JetBrains Mono', 'SFMono-Regular', Consolas, 'Liberation Mono', monospace" font-size="10.2" font-weight="700">Magic &quot;PMNATIVE&quot;</text>
+  <text x="88.0" y="171" text-anchor="middle" fill="#8b949e" font-family="-apple-system, BlinkMacSystemFont, 'Noto Sans CJK SC', 'Noto Sans CJK HK', 'Microsoft YaHei', sans-serif" font-size="9.6">8 字节固定签名</text>
+  <text x="152" y="126" fill="#d29922" font-family="'JetBrains Mono', 'SFMono-Regular', Consolas, 'Liberation Mono', monospace" font-size="9.3" font-weight="700">8 .. 12 (4 B)</text>
+  <rect x="148" y="132" width="92" height="52" rx="7" fill="#1f242d" stroke="#d29922" stroke-width="1.3"/>
+  <text x="194.0" y="153" text-anchor="middle" fill="#e6edf3" font-family="'JetBrains Mono', 'SFMono-Regular', Consolas, 'Liberation Mono', monospace" font-size="10.2" font-weight="700">Version = 2</text>
+  <text x="194.0" y="171" text-anchor="middle" fill="#8b949e" font-family="-apple-system, BlinkMacSystemFont, 'Noto Sans CJK SC', 'Noto Sans CJK HK', 'Microsoft YaHei', sans-serif" font-size="9.6">u32 LE (兼容 v1)</text>
+  <text x="248" y="126" fill="#58a6ff" font-family="'JetBrains Mono', 'SFMono-Regular', Consolas, 'Liberation Mono', monospace" font-size="9.3" font-weight="700">12 .. 16 (4 B)</text>
+  <rect x="244" y="132" width="120" height="52" rx="7" fill="#1f242d" stroke="#58a6ff" stroke-width="1.3"/>
+  <text x="304.0" y="153" text-anchor="middle" fill="#e6edf3" font-family="'JetBrains Mono', 'SFMono-Regular', Consolas, 'Liberation Mono', monospace" font-size="10.2" font-weight="700">Header Len (H)</text>
+  <text x="304.0" y="171" text-anchor="middle" fill="#8b949e" font-family="-apple-system, BlinkMacSystemFont, 'Noto Sans CJK SC', 'Noto Sans CJK HK', 'Microsoft YaHei', sans-serif" font-size="9.6">u32 LE ≤ 65,536</text>
+  <text x="372" y="126" fill="#3fb950" font-family="'JetBrains Mono', 'SFMono-Regular', Consolas, 'Liberation Mono', monospace" font-size="9.3" font-weight="700">16 .. 16+H (Uncompressed)</text>
+  <rect x="368" y="132" width="224" height="52" rx="7" fill="#1f242d" stroke="#3fb950" stroke-width="1.3"/>
+  <text x="480.0" y="153" text-anchor="middle" fill="#e6edf3" font-family="'JetBrains Mono', 'SFMono-Regular', Consolas, 'Liberation Mono', monospace" font-size="10.2" font-weight="700">JSON Header { count, cover }</text>
+  <text x="480.0" y="171" text-anchor="middle" fill="#8b949e" font-family="-apple-system, BlinkMacSystemFont, 'Noto Sans CJK SC', 'Noto Sans CJK HK', 'Microsoft YaHei', sans-serif" font-size="9.6">免解压直读! 首页扫描 &lt; 2 ms</text>
+  <text x="600" y="126" fill="#a371f7" font-family="'JetBrains Mono', 'SFMono-Regular', Consolas, 'Liberation Mono', monospace" font-size="9.3" font-weight="700">16+H .. EOF (zstd Level-3 + Checksum)</text>
+  <rect x="596" y="132" width="332" height="52" rx="7" fill="#1f242d" stroke="#a371f7" stroke-width="1.3"/>
+  <text x="762.0" y="153" text-anchor="middle" fill="#e6edf3" font-family="'JetBrains Mono', 'SFMono-Regular', Consolas, 'Liberation Mono', monospace" font-size="10.2" font-weight="700">CompactBody (window ≤ 128M, 解压 ≤ 4 GiB)</text>
+  <text x="762.0" y="171" text-anchor="middle" fill="#8b949e" font-family="-apple-system, BlinkMacSystemFont, 'Noto Sans CJK SC', 'Noto Sans CJK HK', 'Microsoft YaHei', sans-serif" font-size="9.6">{ current, meta, photos[], sxb, blobs{} }</text>
+  <rect x="32" y="194" width="896" height="30" rx="6" fill="#121820" stroke="#30363d" stroke-width="0.8"/>
+  <text x="44" y="213" fill="#3fb950" font-family="-apple-system, BlinkMacSystemFont, 'Noto Sans CJK SC', 'Noto Sans CJK HK', 'Microsoft YaHei', sans-serif" font-size="10.1" font-weight="700">⚡ 双级零水合快路径：</text>
+  <text x="150" y="213" fill="#e6edf3" font-family="-apple-system, BlinkMacSystemFont, 'Noto Sans CJK SC', 'Noto Sans CJK HK', 'Microsoft YaHei', sans-serif" font-size="10.0">header() 仅读前 16+H 字节即获照片数与封面 (0 解压)；source_paths() 单图直返 Header，多图流式投影 photos[].path 跳过历史与大块水合。</text>
+  <rect x="18" y="248" width="924" height="184" rx="10" fill="#161b22" stroke="#30363d" stroke-width="1"/>
+  <rect x="32" y="260" width="8" height="18" rx="3" fill="#a371f7"/>
+  <text x="46" y="274" fill="#e6edf3" font-family="-apple-system, BlinkMacSystemFont, 'Noto Sans CJK SC', 'Noto Sans CJK HK', 'Microsoft YaHei', sans-serif" font-size="13.5" font-weight="700">2. $pmBlob (≥ 4096 B) 跨撤销栈内容寻址去重与单图双级故障隔离</text>
+  <rect x="32" y="288" width="496" height="130" rx="8" fill="#1f242d" stroke="#30363d" stroke-width="1"/>
+  <text x="46" y="307" fill="#58a6ff" font-family="-apple-system, BlinkMacSystemFont, 'Noto Sans CJK SC', 'Noto Sans CJK HK', 'Microsoft YaHei', sans-serif" font-size="10.8" font-weight="700">photos[i].current + history.steps[0..50+] (全零局部数组自动折叠为 [])</text>
+  <rect x="44" y="318" width="472" height="24" rx="4" fill="#0d1117" stroke="#a371f7" stroke-width="0.8"/>
+  <text x="52" y="334" fill="#a371f7" font-family="-apple-system, BlinkMacSystemFont, 'Noto Sans CJK SC', 'Noto Sans CJK HK', 'Microsoft YaHei', sans-serif" font-size="9.5" font-weight="700">Step #1 (液化推脸 + 手绘蒙版)</text>
+  <text x="230" y="334" fill="#e6edf3" font-family="'JetBrains Mono', 'SFMono-Regular', Consolas, 'Liberation Mono', monospace" font-size="8.9">toolState.liquify = {&quot;$pmBlob&quot;: &quot;9f86d0...&quot;}</text>
+  <rect x="44" y="348" width="472" height="24" rx="4" fill="#0d1117" stroke="#58a6ff" stroke-width="0.8"/>
+  <text x="52" y="364" fill="#58a6ff" font-family="-apple-system, BlinkMacSystemFont, 'Noto Sans CJK SC', 'Noto Sans CJK HK', 'Microsoft YaHei', sans-serif" font-size="9.5" font-weight="700">Step #2..#49 (微调曝光/HSL)</text>
+  <text x="230" y="364" fill="#e6edf3" font-family="'JetBrains Mono', 'SFMono-Regular', Consolas, 'Liberation Mono', monospace" font-size="8.9">toolState.liquify = {&quot;$pmBlob&quot;: &quot;9f86d0...&quot;} (80B)</text>
+  <rect x="44" y="378" width="472" height="24" rx="4" fill="#0d1117" stroke="#3fb950" stroke-width="0.8"/>
+  <text x="52" y="394" fill="#3fb950" font-family="-apple-system, BlinkMacSystemFont, 'Noto Sans CJK SC', 'Noto Sans CJK HK', 'Microsoft YaHei', sans-serif" font-size="9.5" font-weight="700">Current (新增修复笔 + 定稿)</text>
+  <text x="230" y="394" fill="#e6edf3" font-family="'JetBrains Mono', 'SFMono-Regular', Consolas, 'Liberation Mono', monospace" font-size="8.9">liquify -&gt; &quot;9f86d0...&quot; | heal -&gt; &quot;4b2277...&quot;</text>
+  <path d="M 518 330 C 544 330, 544 344, 566 344" fill="none" stroke="#a371f7" stroke-width="1.4" marker-end="url(#arrP2)"/>
+  <path d="M 518 360 C 544 360, 544 348, 566 348" fill="none" stroke="#58a6ff" stroke-width="1.4" marker-end="url(#arrB2)"/>
+  <path d="M 518 390 C 544 390, 544 380, 566 380" fill="none" stroke="#3fb950" stroke-width="1.4" marker-end="url(#arrG2)"/>
+  <rect x="570" y="288" width="358" height="130" rx="8" fill="#1f242d" stroke="#a371f7" stroke-width="1.2"/>
+  <text x="584" y="307" fill="#a371f7" font-family="'JetBrains Mono', 'SFMono-Regular', Consolas, 'Liberation Mono', monospace" font-size="10.6" font-weight="700">blobs: BTreeMap&lt;Sha256Hex, String&gt;</text>
+  <rect x="582" y="317" width="334" height="27" rx="5" fill="#24182e" stroke="#a371f7" stroke-width="0.9"/>
+  <text x="590" y="334" fill="#e6edf3" font-family="'JetBrains Mono', 'SFMono-Regular', Consolas, 'Liberation Mono', monospace" font-size="9.3">"9f86d0...": 液化位移网格载荷 (唯一物理副本!)</text>
+  <rect x="582" y="350" width="334" height="27" rx="5" fill="#12261e" stroke="#3fb950" stroke-width="0.9"/>
+  <text x="590" y="367" fill="#e6edf3" font-family="'JetBrains Mono', 'SFMono-Regular', Consolas, 'Liberation Mono', monospace" font-size="9.3">"4b2277...": 修复笔触蒙版载荷 (唯一物理副本!)</text>
+  <text x="584" y="394" fill="#8b949e" font-family="-apple-system, BlinkMacSystemFont, 'Noto Sans CJK SC', 'Noto Sans CJK HK', 'Microsoft YaHei', sans-serif" font-size="9.4">• 50 步撤销历史零冗余膨胀；Tier-1 坏历史保当前参数，</text>
+  <text x="584" y="409" fill="#8b949e" font-family="-apple-system, BlinkMacSystemFont, 'Noto Sans CJK SC', 'Noto Sans CJK HK', 'Microsoft YaHei', sans-serif" font-size="9.4">  Tier-2 单图隔离重置，绝不因单图损坏锁死千张工程。</text>
+  <rect x="18" y="444" width="924" height="172" rx="10" fill="#161b22" stroke="#30363d" stroke-width="1"/>
+  <rect x="32" y="456" width="8" height="18" rx="3" fill="#3fb950"/>
+  <text x="46" y="470" fill="#e6edf3" font-family="-apple-system, BlinkMacSystemFont, 'Noto Sans CJK SC', 'Noto Sans CJK HK', 'Microsoft YaHei', sans-serif" font-size="13.5" font-weight="700">3. 双 fsync 同目录原子替换协议与 .pmn.autosave 断电自愈状态机</text>
+  <rect x="32" y="490" width="174" height="108" rx="8" fill="#1f242d" stroke="#58a6ff" stroke-width="1.1"/>
+  <text x="119" y="510" text-anchor="middle" fill="#58a6ff" font-family="-apple-system, BlinkMacSystemFont, 'Noto Sans CJK SC', 'Noto Sans CJK HK', 'Microsoft YaHei', sans-serif" font-size="11" font-weight="700">内存编辑态 (Document)</text>
+  <text x="119" y="529" text-anchor="middle" fill="#e6edf3" font-family="'JetBrains Mono', 'SFMono-Regular', Consolas, 'Liberation Mono', monospace" font-size="9.3">modified &gt; saved</text>
+  <text x="119" y="547" text-anchor="middle" fill="#8b949e" font-family="-apple-system, BlinkMacSystemFont, 'Noto Sans CJK SC', 'Noto Sans CJK HK', 'Microsoft YaHei', sans-serif" font-size="9.4">拖拽/笔触进行中按 Ctrl+S</text>
+  <text x="119" y="564" text-anchor="middle" fill="#d29922" font-family="'JetBrains Mono', 'SFMono-Regular', Consolas, 'Liberation Mono', monospace" font-size="9.1">PENDING_SAVE_KEY 排队</text>
+  <text x="119" y="582" text-anchor="middle" fill="#8b949e" font-family="-apple-system, BlinkMacSystemFont, 'Noto Sans CJK SC', 'Noto Sans CJK HK', 'Microsoft YaHei', sans-serif" font-size="9.2">手势结束瞬间无感落盘</text>
+  <line x1="208" y1="516" x2="294" y2="516" stroke="#d29922" stroke-width="1.5" marker-end="url(#arrA2)"/>
+  <text x="250" y="508" text-anchor="middle" fill="#d29922" font-family="-apple-system, BlinkMacSystemFont, 'Noto Sans CJK SC', 'Noto Sans CJK HK', 'Microsoft YaHei', sans-serif" font-size="9.1" font-weight="600">静置10s / 满45s</text>
+  <text x="250" y="530" text-anchor="middle" fill="#e83e6b" font-family="-apple-system, BlinkMacSystemFont, 'Noto Sans CJK SC', 'Noto Sans CJK HK', 'Microsoft YaHei', sans-serif" font-size="8.7">或致命崩溃逃生</text>
+  <rect x="298" y="492" width="290" height="46" rx="7" fill="#1f242d" stroke="#d29922" stroke-width="1.1"/>
+  <text x="443" y="510" text-anchor="middle" fill="#d29922" font-family="-apple-system, BlinkMacSystemFont, 'Noto Sans CJK SC', 'Noto Sans CJK HK', 'Microsoft YaHei', sans-serif" font-size="10.4" font-weight="700">后台伴生备份: {project}.pmn.autosave</text>
+  <text x="443" y="527" text-anchor="middle" fill="#8b949e" font-family="'JetBrains Mono', 'SFMono-Regular', Consolas, 'Liberation Mono', monospace" font-size="8.9">NamedTempFile → sync_all → generation栅栏 → rename</text>
+  <line x1="208" y1="573" x2="294" y2="573" stroke="#3fb950" stroke-width="1.5" marker-end="url(#arrG2)"/>
+  <text x="250" y="565" text-anchor="middle" fill="#3fb950" font-family="-apple-system, BlinkMacSystemFont, 'Noto Sans CJK SC', 'Noto Sans CJK HK', 'Microsoft YaHei', sans-serif" font-size="9.2" font-weight="600">Ctrl+S 正式保存</text>
+  <text x="250" y="587" text-anchor="middle" fill="#8b949e" font-family="'JetBrains Mono', 'SFMono-Regular', Consolas, 'Liberation Mono', monospace" font-size="8.7">校验 FileStamp</text>
+  <rect x="298" y="548" width="290" height="48" rx="7" fill="#12261e" stroke="#3fb950" stroke-width="1.2"/>
+  <text x="443" y="566" text-anchor="middle" fill="#3fb950" font-family="-apple-system, BlinkMacSystemFont, 'Noto Sans CJK SC', 'Noto Sans CJK HK', 'Microsoft YaHei', sans-serif" font-size="10.4" font-weight="700">主工程原子提交: {project}.pmn</text>
+  <text x="443" y="584" text-anchor="middle" fill="#e6edf3" font-family="'JetBrains Mono', 'SFMono-Regular', Consolas, 'Liberation Mono', monospace" font-size="8.8">file.sync_all → rename → dir.sync_all → 删备份</text>
+  <line x1="590" y1="515" x2="646" y2="531" stroke="#e83e6b" stroke-width="1.5" marker-end="url(#arrR2)"/>
+  <text x="619" y="511" text-anchor="middle" fill="#e83e6b" font-family="-apple-system, BlinkMacSystemFont, 'Noto Sans CJK SC', 'Noto Sans CJK HK', 'Microsoft YaHei', sans-serif" font-size="8.9">断电重启</text>
+  <line x1="590" y1="573" x2="646" y2="559" stroke="#3fb950" stroke-width="1.5" marker-end="url(#arrG2)"/>
+  <text x="619" y="584" text-anchor="middle" fill="#3fb950" font-family="-apple-system, BlinkMacSystemFont, 'Noto Sans CJK SC', 'Noto Sans CJK HK', 'Microsoft YaHei', sans-serif" font-size="8.9">正常重开</text>
+  <rect x="650" y="492" width="278" height="106" rx="8" fill="#1f242d" stroke="#e83e6b" stroke-width="1.1"/>
+  <text x="789" y="511" text-anchor="middle" fill="#e83e6b" font-family="-apple-system, BlinkMacSystemFont, 'Noto Sans CJK SC', 'Noto Sans CJK HK', 'Microsoft YaHei', sans-serif" font-size="10.8" font-weight="700">重启自愈探测 (Document::open)</text>
+  <text x="662" y="531" fill="#e6edf3" font-family="-apple-system, BlinkMacSystemFont, 'Noto Sans CJK SC', 'Noto Sans CJK HK', 'Microsoft YaHei', sans-serif" font-size="9.5">1. 若 .autosave 修改时间 ≥ 主文件且解码校验通过：</text>
+  <text x="662" y="548" fill="#3fb950" font-family="-apple-system, BlinkMacSystemFont, 'Noto Sans CJK SC', 'Noto Sans CJK HK', 'Microsoft YaHei', sans-serif" font-size="9.5" font-weight="600">   → 无损恢复进度，置脏标 (modified=1) 供用户确认；</text>
+  <text x="662" y="566" fill="#e6edf3" font-family="-apple-system, BlinkMacSystemFont, 'Noto Sans CJK SC', 'Noto Sans CJK HK', 'Microsoft YaHei', sans-serif" font-size="9.5">2. 若 .autosave 半截损坏：自动清理并回退主 .pmn；</text>
+  <text x="662" y="584" fill="#8b949e" font-family="-apple-system, BlinkMacSystemFont, 'Noto Sans CJK SC', 'Noto Sans CJK HK', 'Microsoft YaHei', sans-serif" font-size="9.3">3. 盘符迁移：relink_folder 最长唯一路径后缀批量重连。</text>
+</svg>
