@@ -1,0 +1,201 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 446" width="960" height="446">
+  <defs>
+    <linearGradient id="hdr1" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#3fb950" stop-opacity="0.20"/>
+      <stop offset="50%" stop-color="#58a6ff" stop-opacity="0.16"/>
+      <stop offset="100%" stop-color="#a371f7" stop-opacity="0.20"/>
+    </linearGradient>
+    <marker id="arrB" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="5.5" markerHeight="5.5" orient="auto-start-reverse">
+      <path d="M 0 1.5 L 9 5 L 0 8.5 z" fill="#58a6ff"/>
+    </marker>
+    <marker id="arrG" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="5.5" markerHeight="5.5" orient="auto-start-reverse">
+      <path d="M 0 1.5 L 9 5 L 0 8.5 z" fill="#3fb950"/>
+    </marker>
+    <marker id="arrA" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="5.5" markerHeight="5.5" orient="auto-start-reverse">
+      <path d="M 0 1.5 L 9 5 L 0 8.5 z" fill="#d29922"/>
+    </marker>
+  </defs>
+  <rect width="960" height="446" rx="14" fill="#0d1117" stroke="#30363d" stroke-width="1.5"/>
+  <rect x="16" y="14" width="928" height="52" rx="10" fill="url(#hdr1)" stroke="#30363d" stroke-width="1"/>
+  <text x="32" y="37" fill="#e6edf3" font-family="-apple-system, BlinkMacSystemFont, 'Noto Sans CJK SC', 'Noto Sans CJK HK', 'Microsoft YaHei', sans-serif" font-size="15.5" font-weight="700">富士 X-Trans 6×6 相位对齐、Anscombe 方差稳定变换与 672×672 整周期瓦片融合</text>
+  <text x="32" y="56" fill="#8b949e" font-family="-apple-system, BlinkMacSystemFont, 'Noto Sans CJK SC', 'Noto Sans CJK HK', 'Microsoft YaHei', sans-serif" font-size="11.2">xtrans.rs · aux_raw_xtrans_prepare/finish.wgsl · 单平面 [1, 1, 672, 672] → 相机线性 RGB [1, 3, 672, 672]</text>
+  <rect x="814" y="25" width="116" height="28" rx="14" fill="#1f242d" stroke="#3fb950" stroke-width="1.2"/>
+  <text x="872" y="43" text-anchor="middle" fill="#3fb950" font-family="'JetBrains Mono', 'Fira Code', 'DejaVu Sans Mono', monospace" font-size="11" font-weight="700">6×6 NON-BAYER</text>
+  <rect x="16" y="78" width="296" height="352" rx="10" fill="#161b22" stroke="#30363d" stroke-width="1.2"/>
+  <rect x="28" y="89" width="24" height="20" rx="5" fill="#3fb950" fill-opacity="0.18" stroke="#3fb950" stroke-width="1"/>
+  <text x="40" y="103" text-anchor="middle" fill="#3fb950" font-family="'JetBrains Mono', 'Fira Code', 'DejaVu Sans Mono', monospace" font-size="11" font-weight="700">01</text>
+  <text x="60" y="104" fill="#e6edf3" font-family="-apple-system, BlinkMacSystemFont, 'Noto Sans CJK SC', 'Noto Sans CJK HK', 'Microsoft YaHei', sans-serif" font-size="13" font-weight="700">XTRANS_TEMPLATE 与中心反射</text>
+  <text x="64.5" y="125" text-anchor="middle" fill="#d29922" font-family="'JetBrains Mono', 'Fira Code', 'DejaVu Sans Mono', monospace" font-size="9.5">-1(反)</text>
+  <text x="99.5" y="125" text-anchor="middle" fill="#8b949e" font-family="'JetBrains Mono', 'Fira Code', 'DejaVu Sans Mono', monospace" font-size="9.5">x=0</text>
+  <text x="129.5" y="125" text-anchor="middle" fill="#d29922" font-family="'JetBrains Mono', 'Fira Code', 'DejaVu Sans Mono', monospace" font-size="9.5">x=1</text>
+  <text x="159.5" y="125" text-anchor="middle" fill="#8b949e" font-family="'JetBrains Mono', 'Fira Code', 'DejaVu Sans Mono', monospace" font-size="9.5">x=2</text>
+  <text x="189.5" y="125" text-anchor="middle" fill="#8b949e" font-family="'JetBrains Mono', 'Fira Code', 'DejaVu Sans Mono', monospace" font-size="9.5">x=3</text>
+  <text x="219.5" y="125" text-anchor="middle" fill="#8b949e" font-family="'JetBrains Mono', 'Fira Code', 'DejaVu Sans Mono', monospace" font-size="9.5">x=4</text>
+  <text x="249.5" y="125" text-anchor="middle" fill="#8b949e" font-family="'JetBrains Mono', 'Fira Code', 'DejaVu Sans Mono', monospace" font-size="9.5">x=5</text>
+  <text x="44" y="149.0" text-anchor="end" fill="#8b949e" font-family="'JetBrains Mono', 'Fira Code', 'DejaVu Sans Mono', monospace" font-size="9.5">y=0</text>
+  <rect x="51" y="132" width="27" height="27" rx="4" fill="#3fb950" fill-opacity="0.28" stroke="#3fb950" stroke-dasharray="3,2" stroke-width="1"/>
+  <text x="64.5" y="149.5" text-anchor="middle" fill="#e6edf3" fill-opacity="0.82" font-family="'JetBrains Mono', 'Fira Code', 'DejaVu Sans Mono', monospace" font-size="11" font-weight="700">G</text>
+  <rect x="86" y="132" width="27" height="27" rx="4.5" fill="#3fb950" fill-opacity="0.82" stroke="#3fb950" stroke-width="1"/>
+  <text x="99.5" y="149.5" text-anchor="middle" fill="#dcffe4" font-family="'JetBrains Mono', 'Fira Code', 'DejaVu Sans Mono', monospace" font-size="11.5" font-weight="700">G</text>
+  <rect x="116" y="132" width="27" height="27" rx="4.5" fill="#58a6ff" fill-opacity="0.82" stroke="#58a6ff" stroke-width="1"/>
+  <text x="129.5" y="149.5" text-anchor="middle" fill="#dceeff" font-family="'JetBrains Mono', 'Fira Code', 'DejaVu Sans Mono', monospace" font-size="11.5" font-weight="700">B</text>
+  <rect x="146" y="132" width="27" height="27" rx="4.5" fill="#3fb950" fill-opacity="0.82" stroke="#3fb950" stroke-width="1"/>
+  <line x1="129.5" y1="127" x2="129.5" y2="315" stroke="#d29922" stroke-opacity="0.55" stroke-width="1.4" stroke-dasharray="3,2"/>
+  <text x="159.5" y="149.5" text-anchor="middle" fill="#dcffe4" font-family="'JetBrains Mono', 'Fira Code', 'DejaVu Sans Mono', monospace" font-size="11.5" font-weight="700">G</text>
+  <rect x="176" y="132" width="27" height="27" rx="4.5" fill="#3fb950" fill-opacity="0.82" stroke="#3fb950" stroke-width="1"/>
+  <text x="189.5" y="149.5" text-anchor="middle" fill="#dcffe4" font-family="'JetBrains Mono', 'Fira Code', 'DejaVu Sans Mono', monospace" font-size="11.5" font-weight="700">G</text>
+  <rect x="206" y="132" width="27" height="27" rx="4.5" fill="#e83e6b" fill-opacity="0.82" stroke="#e83e6b" stroke-width="1"/>
+  <text x="219.5" y="149.5" text-anchor="middle" fill="#ffdce5" font-family="'JetBrains Mono', 'Fira Code', 'DejaVu Sans Mono', monospace" font-size="11.5" font-weight="700">R</text>
+  <rect x="236" y="132" width="27" height="27" rx="4.5" fill="#3fb950" fill-opacity="0.82" stroke="#3fb950" stroke-width="1"/>
+  <text x="249.5" y="149.5" text-anchor="middle" fill="#dcffe4" font-family="'JetBrains Mono', 'Fira Code', 'DejaVu Sans Mono', monospace" font-size="11.5" font-weight="700">G</text>
+  <text x="44" y="179.0" text-anchor="end" fill="#8b949e" font-family="'JetBrains Mono', 'Fira Code', 'DejaVu Sans Mono', monospace" font-size="9.5">y=1</text>
+  <rect x="51" y="162" width="27" height="27" rx="4" fill="#58a6ff" fill-opacity="0.28" stroke="#58a6ff" stroke-dasharray="3,2" stroke-width="1"/>
+  <text x="64.5" y="179.5" text-anchor="middle" fill="#e6edf3" fill-opacity="0.82" font-family="'JetBrains Mono', 'Fira Code', 'DejaVu Sans Mono', monospace" font-size="11" font-weight="700">B</text>
+  <rect x="86" y="162" width="27" height="27" rx="4.5" fill="#e83e6b" fill-opacity="0.82" stroke="#e83e6b" stroke-width="1"/>
+  <text x="99.5" y="179.5" text-anchor="middle" fill="#ffdce5" font-family="'JetBrains Mono', 'Fira Code', 'DejaVu Sans Mono', monospace" font-size="11.5" font-weight="700">R</text>
+  <rect x="116" y="162" width="27" height="27" rx="4.5" fill="#3fb950" fill-opacity="0.82" stroke="#3fb950" stroke-width="1"/>
+  <text x="129.5" y="179.5" text-anchor="middle" fill="#dcffe4" font-family="'JetBrains Mono', 'Fira Code', 'DejaVu Sans Mono', monospace" font-size="11.5" font-weight="700">G</text>
+  <rect x="146" y="162" width="27" height="27" rx="4.5" fill="#e83e6b" fill-opacity="0.82" stroke="#e83e6b" stroke-width="1"/>
+  <text x="159.5" y="179.5" text-anchor="middle" fill="#ffdce5" font-family="'JetBrains Mono', 'Fira Code', 'DejaVu Sans Mono', monospace" font-size="11.5" font-weight="700">R</text>
+  <rect x="176" y="162" width="27" height="27" rx="4.5" fill="#58a6ff" fill-opacity="0.82" stroke="#58a6ff" stroke-width="1"/>
+  <text x="189.5" y="179.5" text-anchor="middle" fill="#dceeff" font-family="'JetBrains Mono', 'Fira Code', 'DejaVu Sans Mono', monospace" font-size="11.5" font-weight="700">B</text>
+  <rect x="206" y="162" width="27" height="27" rx="4.5" fill="#3fb950" fill-opacity="0.82" stroke="#3fb950" stroke-width="1"/>
+  <text x="219.5" y="179.5" text-anchor="middle" fill="#dcffe4" font-family="'JetBrains Mono', 'Fira Code', 'DejaVu Sans Mono', monospace" font-size="11.5" font-weight="700">G</text>
+  <rect x="236" y="162" width="27" height="27" rx="4.5" fill="#58a6ff" fill-opacity="0.82" stroke="#58a6ff" stroke-width="1"/>
+  <text x="249.5" y="179.5" text-anchor="middle" fill="#dceeff" font-family="'JetBrains Mono', 'Fira Code', 'DejaVu Sans Mono', monospace" font-size="11.5" font-weight="700">B</text>
+  <text x="44" y="209.0" text-anchor="end" fill="#8b949e" font-family="'JetBrains Mono', 'Fira Code', 'DejaVu Sans Mono', monospace" font-size="9.5">y=2</text>
+  <rect x="51" y="192" width="27" height="27" rx="4" fill="#3fb950" fill-opacity="0.28" stroke="#3fb950" stroke-dasharray="3,2" stroke-width="1"/>
+  <text x="64.5" y="209.5" text-anchor="middle" fill="#e6edf3" fill-opacity="0.82" font-family="'JetBrains Mono', 'Fira Code', 'DejaVu Sans Mono', monospace" font-size="11" font-weight="700">G</text>
+  <rect x="86" y="192" width="27" height="27" rx="4.5" fill="#3fb950" fill-opacity="0.82" stroke="#3fb950" stroke-width="1"/>
+  <text x="99.5" y="209.5" text-anchor="middle" fill="#dcffe4" font-family="'JetBrains Mono', 'Fira Code', 'DejaVu Sans Mono', monospace" font-size="11.5" font-weight="700">G</text>
+  <rect x="116" y="192" width="27" height="27" rx="4.5" fill="#58a6ff" fill-opacity="0.82" stroke="#58a6ff" stroke-width="1"/>
+  <text x="129.5" y="209.5" text-anchor="middle" fill="#dceeff" font-family="'JetBrains Mono', 'Fira Code', 'DejaVu Sans Mono', monospace" font-size="11.5" font-weight="700">B</text>
+  <rect x="146" y="192" width="27" height="27" rx="4.5" fill="#3fb950" fill-opacity="0.82" stroke="#3fb950" stroke-width="1"/>
+  <text x="159.5" y="209.5" text-anchor="middle" fill="#dcffe4" font-family="'JetBrains Mono', 'Fira Code', 'DejaVu Sans Mono', monospace" font-size="11.5" font-weight="700">G</text>
+  <rect x="176" y="192" width="27" height="27" rx="4.5" fill="#3fb950" fill-opacity="0.82" stroke="#3fb950" stroke-width="1"/>
+  <text x="189.5" y="209.5" text-anchor="middle" fill="#dcffe4" font-family="'JetBrains Mono', 'Fira Code', 'DejaVu Sans Mono', monospace" font-size="11.5" font-weight="700">G</text>
+  <rect x="206" y="192" width="27" height="27" rx="4.5" fill="#e83e6b" fill-opacity="0.82" stroke="#e83e6b" stroke-width="1"/>
+  <text x="219.5" y="209.5" text-anchor="middle" fill="#ffdce5" font-family="'JetBrains Mono', 'Fira Code', 'DejaVu Sans Mono', monospace" font-size="11.5" font-weight="700">R</text>
+  <rect x="236" y="192" width="27" height="27" rx="4.5" fill="#3fb950" fill-opacity="0.82" stroke="#3fb950" stroke-width="1"/>
+  <text x="249.5" y="209.5" text-anchor="middle" fill="#dcffe4" font-family="'JetBrains Mono', 'Fira Code', 'DejaVu Sans Mono', monospace" font-size="11.5" font-weight="700">G</text>
+  <text x="44" y="239.0" text-anchor="end" fill="#8b949e" font-family="'JetBrains Mono', 'Fira Code', 'DejaVu Sans Mono', monospace" font-size="9.5">y=3</text>
+  <rect x="51" y="222" width="27" height="27" rx="4" fill="#3fb950" fill-opacity="0.28" stroke="#3fb950" stroke-dasharray="3,2" stroke-width="1"/>
+  <text x="64.5" y="239.5" text-anchor="middle" fill="#e6edf3" fill-opacity="0.82" font-family="'JetBrains Mono', 'Fira Code', 'DejaVu Sans Mono', monospace" font-size="11" font-weight="700">G</text>
+  <rect x="86" y="222" width="27" height="27" rx="4.5" fill="#3fb950" fill-opacity="0.82" stroke="#3fb950" stroke-width="1"/>
+  <text x="99.5" y="239.5" text-anchor="middle" fill="#dcffe4" font-family="'JetBrains Mono', 'Fira Code', 'DejaVu Sans Mono', monospace" font-size="11.5" font-weight="700">G</text>
+  <rect x="116" y="222" width="27" height="27" rx="4.5" fill="#e83e6b" fill-opacity="0.82" stroke="#e83e6b" stroke-width="1"/>
+  <text x="129.5" y="239.5" text-anchor="middle" fill="#ffdce5" font-family="'JetBrains Mono', 'Fira Code', 'DejaVu Sans Mono', monospace" font-size="11.5" font-weight="700">R</text>
+  <rect x="146" y="222" width="27" height="27" rx="4.5" fill="#3fb950" fill-opacity="0.82" stroke="#3fb950" stroke-width="1"/>
+  <text x="159.5" y="239.5" text-anchor="middle" fill="#dcffe4" font-family="'JetBrains Mono', 'Fira Code', 'DejaVu Sans Mono', monospace" font-size="11.5" font-weight="700">G</text>
+  <rect x="176" y="222" width="27" height="27" rx="4.5" fill="#3fb950" fill-opacity="0.82" stroke="#3fb950" stroke-width="1"/>
+  <text x="189.5" y="239.5" text-anchor="middle" fill="#dcffe4" font-family="'JetBrains Mono', 'Fira Code', 'DejaVu Sans Mono', monospace" font-size="11.5" font-weight="700">G</text>
+  <rect x="206" y="222" width="27" height="27" rx="4.5" fill="#58a6ff" fill-opacity="0.82" stroke="#58a6ff" stroke-width="1"/>
+  <text x="219.5" y="239.5" text-anchor="middle" fill="#dceeff" font-family="'JetBrains Mono', 'Fira Code', 'DejaVu Sans Mono', monospace" font-size="11.5" font-weight="700">B</text>
+  <rect x="236" y="222" width="27" height="27" rx="4.5" fill="#3fb950" fill-opacity="0.82" stroke="#3fb950" stroke-width="1"/>
+  <text x="249.5" y="239.5" text-anchor="middle" fill="#dcffe4" font-family="'JetBrains Mono', 'Fira Code', 'DejaVu Sans Mono', monospace" font-size="11.5" font-weight="700">G</text>
+  <text x="44" y="269.0" text-anchor="end" fill="#8b949e" font-family="'JetBrains Mono', 'Fira Code', 'DejaVu Sans Mono', monospace" font-size="9.5">y=4</text>
+  <rect x="51" y="252" width="27" height="27" rx="4" fill="#e83e6b" fill-opacity="0.28" stroke="#e83e6b" stroke-dasharray="3,2" stroke-width="1"/>
+  <text x="64.5" y="269.5" text-anchor="middle" fill="#e6edf3" fill-opacity="0.82" font-family="'JetBrains Mono', 'Fira Code', 'DejaVu Sans Mono', monospace" font-size="11" font-weight="700">R</text>
+  <rect x="86" y="252" width="27" height="27" rx="4.5" fill="#58a6ff" fill-opacity="0.82" stroke="#58a6ff" stroke-width="1"/>
+  <text x="99.5" y="269.5" text-anchor="middle" fill="#dceeff" font-family="'JetBrains Mono', 'Fira Code', 'DejaVu Sans Mono', monospace" font-size="11.5" font-weight="700">B</text>
+  <rect x="116" y="252" width="27" height="27" rx="4.5" fill="#3fb950" fill-opacity="0.82" stroke="#3fb950" stroke-width="1"/>
+  <text x="129.5" y="269.5" text-anchor="middle" fill="#dcffe4" font-family="'JetBrains Mono', 'Fira Code', 'DejaVu Sans Mono', monospace" font-size="11.5" font-weight="700">G</text>
+  <rect x="146" y="252" width="27" height="27" rx="4.5" fill="#58a6ff" fill-opacity="0.82" stroke="#58a6ff" stroke-width="1"/>
+  <text x="159.5" y="269.5" text-anchor="middle" fill="#dceeff" font-family="'JetBrains Mono', 'Fira Code', 'DejaVu Sans Mono', monospace" font-size="11.5" font-weight="700">B</text>
+  <rect x="176" y="252" width="27" height="27" rx="4.5" fill="#e83e6b" fill-opacity="0.82" stroke="#e83e6b" stroke-width="1"/>
+  <text x="189.5" y="269.5" text-anchor="middle" fill="#ffdce5" font-family="'JetBrains Mono', 'Fira Code', 'DejaVu Sans Mono', monospace" font-size="11.5" font-weight="700">R</text>
+  <rect x="206" y="252" width="27" height="27" rx="4.5" fill="#3fb950" fill-opacity="0.82" stroke="#3fb950" stroke-width="1"/>
+  <text x="219.5" y="269.5" text-anchor="middle" fill="#dcffe4" font-family="'JetBrains Mono', 'Fira Code', 'DejaVu Sans Mono', monospace" font-size="11.5" font-weight="700">G</text>
+  <rect x="236" y="252" width="27" height="27" rx="4.5" fill="#e83e6b" fill-opacity="0.82" stroke="#e83e6b" stroke-width="1"/>
+  <text x="249.5" y="269.5" text-anchor="middle" fill="#ffdce5" font-family="'JetBrains Mono', 'Fira Code', 'DejaVu Sans Mono', monospace" font-size="11.5" font-weight="700">R</text>
+  <text x="44" y="299.0" text-anchor="end" fill="#8b949e" font-family="'JetBrains Mono', 'Fira Code', 'DejaVu Sans Mono', monospace" font-size="9.5">y=5</text>
+  <rect x="51" y="282" width="27" height="27" rx="4" fill="#3fb950" fill-opacity="0.28" stroke="#3fb950" stroke-dasharray="3,2" stroke-width="1"/>
+  <text x="64.5" y="299.5" text-anchor="middle" fill="#e6edf3" fill-opacity="0.82" font-family="'JetBrains Mono', 'Fira Code', 'DejaVu Sans Mono', monospace" font-size="11" font-weight="700">G</text>
+  <rect x="86" y="282" width="27" height="27" rx="4.5" fill="#3fb950" fill-opacity="0.82" stroke="#3fb950" stroke-width="1"/>
+  <text x="99.5" y="299.5" text-anchor="middle" fill="#dcffe4" font-family="'JetBrains Mono', 'Fira Code', 'DejaVu Sans Mono', monospace" font-size="11.5" font-weight="700">G</text>
+  <rect x="116" y="282" width="27" height="27" rx="4.5" fill="#e83e6b" fill-opacity="0.82" stroke="#e83e6b" stroke-width="1"/>
+  <text x="129.5" y="299.5" text-anchor="middle" fill="#ffdce5" font-family="'JetBrains Mono', 'Fira Code', 'DejaVu Sans Mono', monospace" font-size="11.5" font-weight="700">R</text>
+  <rect x="146" y="282" width="27" height="27" rx="4.5" fill="#3fb950" fill-opacity="0.82" stroke="#3fb950" stroke-width="1"/>
+  <text x="159.5" y="299.5" text-anchor="middle" fill="#dcffe4" font-family="'JetBrains Mono', 'Fira Code', 'DejaVu Sans Mono', monospace" font-size="11.5" font-weight="700">G</text>
+  <rect x="176" y="282" width="27" height="27" rx="4.5" fill="#3fb950" fill-opacity="0.82" stroke="#3fb950" stroke-width="1"/>
+  <text x="189.5" y="299.5" text-anchor="middle" fill="#dcffe4" font-family="'JetBrains Mono', 'Fira Code', 'DejaVu Sans Mono', monospace" font-size="11.5" font-weight="700">G</text>
+  <rect x="206" y="282" width="27" height="27" rx="4.5" fill="#58a6ff" fill-opacity="0.82" stroke="#58a6ff" stroke-width="1"/>
+  <text x="219.5" y="299.5" text-anchor="middle" fill="#dceeff" font-family="'JetBrains Mono', 'Fira Code', 'DejaVu Sans Mono', monospace" font-size="11.5" font-weight="700">B</text>
+  <rect x="236" y="282" width="27" height="27" rx="4.5" fill="#3fb950" fill-opacity="0.82" stroke="#3fb950" stroke-width="1"/>
+  <text x="249.5" y="299.5" text-anchor="middle" fill="#dcffe4" font-family="'JetBrains Mono', 'Fira Code', 'DejaVu Sans Mono', monospace" font-size="11.5" font-weight="700">G</text>
+  <rect x="84" y="130" width="91" height="91" rx="6" fill="none" stroke="#e6edf3" stroke-opacity="0.45" stroke-width="1.2" stroke-dasharray="4,3"/>
+  <rect x="174" y="220" width="91" height="91" rx="6" fill="none" stroke="#e6edf3" stroke-opacity="0.45" stroke-width="1.2" stroke-dasharray="4,3"/>
+  <line x1="82" y1="128" x2="82" y2="312" stroke="#d29922" stroke-width="1.6"/>
+  <rect x="28" y="320" width="272" height="98" rx="7" fill="#1f242d" stroke="#30363d" stroke-width="1"/>
+  <text x="38" y="339" fill="#e6edf3" font-family="-apple-system, BlinkMacSystemFont, 'Noto Sans CJK SC', 'Noto Sans CJK HK', 'Microsoft YaHei', sans-serif" font-size="10.2" font-weight="600">• 36 相位对齐：穷举 0..6×0..6 求 (pad_x, pad_y)</text>
+  <text x="38" y="358" fill="#8b949e" font-family="-apple-system, BlinkMacSystemFont, 'Noto Sans CJK SC', 'Noto Sans CJK HK', 'Microsoft YaHei', sans-serif" font-size="10.0">• 中心对称反射：锚点 low=(phase+1)%3, stride=3</text>
+  <text x="38" y="377" fill="#8b949e" font-family="-apple-system, BlinkMacSystemFont, 'Noto Sans CJK SC', 'Noto Sans CJK HK', 'Microsoft YaHei', sans-serif" font-size="10.0">  镜像列 x=-1↔3, 0↔2 严格保持 3×3 绿十字拓扑</text>
+  <text x="38" y="397" fill="#3fb950" font-family="-apple-system, BlinkMacSystemFont, 'Noto Sans CJK SC', 'Noto Sans CJK HK', 'Microsoft YaHei', sans-serif" font-size="10.0" font-weight="600">• 单晶胞配比：20 G (55.6%) · 8 R · 8 B (各 22.2%)</text>
+  <rect x="326" y="78" width="308" height="352" rx="10" fill="#161b22" stroke="#30363d" stroke-width="1.2"/>
+  <rect x="338" y="89" width="24" height="20" rx="5" fill="#58a6ff" fill-opacity="0.18" stroke="#58a6ff" stroke-width="1"/>
+  <text x="350" y="103" text-anchor="middle" fill="#58a6ff" font-family="'JetBrains Mono', 'Fira Code', 'DejaVu Sans Mono', monospace" font-size="11" font-weight="700">02</text>
+  <text x="370" y="104" fill="#e6edf3" font-family="-apple-system, BlinkMacSystemFont, 'Noto Sans CJK SC', 'Noto Sans CJK HK', 'Microsoft YaHei', sans-serif" font-size="13" font-weight="700">物理标定 Anscombe VST 方差稳定</text>
+  <rect x="374" y="126" width="240" height="126" rx="5" fill="#0d1117" stroke="#30363d" stroke-width="1"/>
+  <line x1="374" y1="252.0" x2="614" y2="252.0" stroke="#21262d" stroke-width="1"/>
+  <text x="368" y="255.5" text-anchor="end" fill="#8b949e" font-family="'JetBrains Mono', 'Fira Code', 'DejaVu Sans Mono', monospace" font-size="9">0</text>
+  <line x1="374" y1="189.0" x2="614" y2="189.0" stroke="#21262d" stroke-width="1"/>
+  <text x="368" y="192.5" text-anchor="end" fill="#8b949e" font-family="'JetBrains Mono', 'Fira Code', 'DejaVu Sans Mono', monospace" font-size="9">55</text>
+  <line x1="374" y1="126.0" x2="614" y2="126.0" stroke="#21262d" stroke-width="1"/>
+  <text x="368" y="129.5" text-anchor="end" fill="#8b949e" font-family="'JetBrains Mono', 'Fira Code', 'DejaVu Sans Mono', monospace" font-size="9">110</text>
+  <line x1="374.0" y1="126" x2="374.0" y2="252" stroke="#21262d" stroke-width="1"/>
+  <text x="374.0" y="264" text-anchor="middle" fill="#8b949e" font-family="'JetBrains Mono', 'Fira Code', 'DejaVu Sans Mono', monospace" font-size="8.8">0.0</text>
+  <line x1="434.0" y1="126" x2="434.0" y2="252" stroke="#21262d" stroke-width="1"/>
+  <text x="434.0" y="264" text-anchor="middle" fill="#8b949e" font-family="'JetBrains Mono', 'Fira Code', 'DejaVu Sans Mono', monospace" font-size="8.8">0.25</text>
+  <line x1="494.0" y1="126" x2="494.0" y2="252" stroke="#21262d" stroke-width="1"/>
+  <text x="494.0" y="264" text-anchor="middle" fill="#8b949e" font-family="'JetBrains Mono', 'Fira Code', 'DejaVu Sans Mono', monospace" font-size="8.8">0.50</text>
+  <line x1="554.0" y1="126" x2="554.0" y2="252" stroke="#21262d" stroke-width="1"/>
+  <text x="554.0" y="264" text-anchor="middle" fill="#8b949e" font-family="'JetBrains Mono', 'Fira Code', 'DejaVu Sans Mono', monospace" font-size="8.8">0.75</text>
+  <line x1="614.0" y1="126" x2="614.0" y2="252" stroke="#21262d" stroke-width="1"/>
+  <text x="614.0" y="264" text-anchor="middle" fill="#8b949e" font-family="'JetBrains Mono', 'Fira Code', 'DejaVu Sans Mono', monospace" font-size="8.8">1.0</text>
+  <text x="348" y="189.0" text-anchor="middle" fill="#8b949e" font-family="-apple-system, BlinkMacSystemFont, 'Noto Sans CJK SC', 'Noto Sans CJK HK', 'Microsoft YaHei', sans-serif" font-size="9.5" transform="rotate(-90 348 189.0)">VST 域 d (σ=1)</text>
+  <polyline points="374.00,252.00 377.00,240.21 380.00,234.65 383.00,230.38 386.00,226.77 389.00,223.59 392.00,220.71 395.00,218.07 398.00,215.60 401.00,213.29 404.00,211.10 407.00,209.02 410.00,207.03 413.00,205.12 416.00,203.29 419.00,201.51 422.00,199.80 425.00,198.14 428.00,196.53 431.00,194.96 434.00,193.43 437.00,191.94 440.00,190.48 443.00,189.06 446.00,187.67 449.00,186.31 452.00,184.97 455.00,183.66 458.00,182.37 461.00,181.11 464.00,179.87 467.00,178.64 470.00,177.44 473.00,176.26 476.00,175.09 479.00,173.94 482.00,172.81 485.00,171.69 488.00,170.59 491.00,169.50 494.00,168.43 497.00,167.37 500.00,166.32 503.00,165.29 506.00,164.26 509.00,163.25 512.00,162.25 515.00,161.26 518.00,160.28 521.00,159.32 524.00,158.36 527.00,157.41 530.00,156.47 533.00,155.53 536.00,154.61 539.00,153.70 542.00,152.79 545.00,151.89 548.00,151.00 551.00,150.12 554.00,149.25 557.00,148.38 560.00,147.52 563.00,146.66 566.00,145.82 569.00,144.98 572.00,144.14 575.00,143.32 578.00,142.49 581.00,141.68 584.00,140.87 587.00,140.07 590.00,139.27 593.00,138.48 596.00,137.69 599.00,136.91 602.00,136.13 605.00,135.36 608.00,134.59 611.00,133.83 614.00,133.07" fill="none" stroke="#3fb950" stroke-width="2"/>
+  <line x1="384" y1="138" x2="398" y2="138" stroke="#3fb950" stroke-width="2.2"/>
+  <text x="403" y="141" fill="#e6edf3" font-family="'JetBrains Mono', 'Fira Code', 'DejaVu Sans Mono', monospace" font-size="9">ISO 200 (105σ)</text>
+  <polyline points="374.00,252.00 377.00,248.47 380.00,246.56 383.00,245.07 386.00,243.81 389.00,242.69 392.00,241.68 395.00,240.75 398.00,239.88 401.00,239.07 404.00,238.30 407.00,237.57 410.00,236.86 413.00,236.19 416.00,235.55 419.00,234.92 422.00,234.32 425.00,233.73 428.00,233.16 431.00,232.61 434.00,232.07 437.00,231.54 440.00,231.03 443.00,230.53 446.00,230.04 449.00,229.55 452.00,229.08 455.00,228.62 458.00,228.17 461.00,227.72 464.00,227.28 467.00,226.85 470.00,226.42 473.00,226.01 476.00,225.59 479.00,225.19 482.00,224.79 485.00,224.39 488.00,224.01 491.00,223.62 494.00,223.24 497.00,222.87 500.00,222.50 503.00,222.13 506.00,221.77 509.00,221.41 512.00,221.06 515.00,220.71 518.00,220.36 521.00,220.02 524.00,219.68 527.00,219.35 530.00,219.02 533.00,218.69 536.00,218.36 539.00,218.04 542.00,217.72 545.00,217.40 548.00,217.09 551.00,216.77 554.00,216.46 557.00,216.16 560.00,215.85 563.00,215.55 566.00,215.25 569.00,214.96 572.00,214.66 575.00,214.37 578.00,214.08 581.00,213.79 584.00,213.50 587.00,213.22 590.00,212.94 593.00,212.66 596.00,212.38 599.00,212.10 602.00,211.83 605.00,211.56 608.00,211.29 611.00,211.02 614.00,210.75" fill="none" stroke="#58a6ff" stroke-width="2"/>
+  <line x1="384" y1="152" x2="398" y2="152" stroke="#58a6ff" stroke-width="2.2"/>
+  <text x="403" y="155" fill="#e6edf3" font-family="'JetBrains Mono', 'Fira Code', 'DejaVu Sans Mono', monospace" font-size="9">ISO 1600 (37σ)</text>
+  <polyline points="374.00,252.00 377.00,250.64 380.00,249.76 383.00,249.05 386.00,248.44 389.00,247.90 392.00,247.40 395.00,246.95 398.00,246.52 401.00,246.12 404.00,245.74 407.00,245.38 410.00,245.03 413.00,244.70 416.00,244.38 419.00,244.07 422.00,243.77 425.00,243.48 428.00,243.19 431.00,242.92 434.00,242.65 437.00,242.39 440.00,242.14 443.00,241.89 446.00,241.64 449.00,241.40 452.00,241.17 455.00,240.94 458.00,240.71 461.00,240.49 464.00,240.27 467.00,240.06 470.00,239.84 473.00,239.64 476.00,239.43 479.00,239.23 482.00,239.03 485.00,238.83 488.00,238.64 491.00,238.45 494.00,238.26 497.00,238.07 500.00,237.89 503.00,237.71 506.00,237.53 509.00,237.35 512.00,237.17 515.00,237.00 518.00,236.82 521.00,236.65 524.00,236.48 527.00,236.32 530.00,236.15 533.00,235.99 536.00,235.82 539.00,235.66 542.00,235.50 545.00,235.35 548.00,235.19 551.00,235.03 554.00,234.88 557.00,234.73 560.00,234.57 563.00,234.42 566.00,234.27 569.00,234.13 572.00,233.98 575.00,233.83 578.00,233.69 581.00,233.54 584.00,233.40 587.00,233.26 590.00,233.12 593.00,232.98 596.00,232.84 599.00,232.70 602.00,232.57 605.00,232.43 608.00,232.29 611.00,232.16 614.00,232.03" fill="none" stroke="#e83e6b" stroke-width="2"/>
+  <line x1="384" y1="166" x2="398" y2="166" stroke="#e83e6b" stroke-width="2.2"/>
+  <text x="403" y="169" fill="#e6edf3" font-family="'JetBrains Mono', 'Fira Code', 'DejaVu Sans Mono', monospace" font-size="9">ISO 6400 (18.6σ)</text>
+  <rect x="374" y="274" width="240" height="68" rx="5" fill="#0d1117" stroke="#30363d" stroke-width="1"/>
+  <text x="348" y="308.0" text-anchor="middle" fill="#8b949e" font-family="-apple-system, BlinkMacSystemFont, 'Noto Sans CJK SC', 'Noto Sans CJK HK', 'Microsoft YaHei', sans-serif" font-size="9.2" transform="rotate(-90 348 308.0)">噪声标准差</text>
+  <polyline points="374.00,341.41 377.00,335.19 380.00,332.39 383.00,330.24 386.00,328.43 389.00,326.83 392.00,325.38 395.00,324.05 398.00,322.81 401.00,321.65 404.00,320.55 407.00,319.50 410.00,318.50 413.00,317.55 416.00,316.62 419.00,315.73 422.00,314.87 425.00,314.04 428.00,313.23 431.00,312.44 434.00,311.67 437.00,310.92 440.00,310.19 443.00,309.48 446.00,308.78 449.00,308.09 452.00,307.42 455.00,306.76 458.00,306.12 461.00,305.48 464.00,304.86 467.00,304.24 470.00,303.64 473.00,303.05 476.00,302.46 479.00,301.88 482.00,301.31 485.00,300.75 488.00,300.20 491.00,299.65 494.00,299.11 497.00,298.58 500.00,298.05 503.00,297.53 506.00,297.02 509.00,296.51 512.00,296.01 515.00,295.51 518.00,295.02 521.00,294.53 524.00,294.05 527.00,293.57 530.00,293.10 533.00,292.63 536.00,292.17 539.00,291.71 542.00,291.26 545.00,290.81 548.00,290.36 551.00,289.92 554.00,289.48 557.00,289.04 560.00,288.61 563.00,288.18 566.00,287.75 569.00,287.33 572.00,286.91 575.00,286.50 578.00,286.08 581.00,285.67 584.00,285.27 587.00,284.86 590.00,284.46 593.00,284.07 596.00,283.67 599.00,283.28 602.00,282.89 605.00,282.50 608.00,282.11 611.00,281.73 614.00,281.35" fill="none" stroke="#d29922" stroke-width="1.8" stroke-dasharray="4,3"/>
+  <polyline points="374.00,331.59 377.00,306.72 380.00,306.01 383.00,305.76 386.00,305.63 389.00,305.56 392.00,305.50 395.00,305.47 398.00,305.44 401.00,305.42 404.00,305.40 407.00,305.39 410.00,305.37 413.00,305.36 416.00,305.36 419.00,305.35 422.00,305.34 425.00,305.34 428.00,305.33 431.00,305.33 434.00,305.32 437.00,305.32 440.00,305.32 443.00,305.31 446.00,305.31 449.00,305.31 452.00,305.30 455.00,305.30 458.00,305.30 461.00,305.30 464.00,305.30 467.00,305.29 470.00,305.29 473.00,305.29 476.00,305.29 479.00,305.29 482.00,305.29 485.00,305.29 488.00,305.28 491.00,305.28 494.00,305.28 497.00,305.28 500.00,305.28 503.00,305.28 506.00,305.28 509.00,305.28 512.00,305.28 515.00,305.28 518.00,305.28 521.00,305.28 524.00,305.27 527.00,305.27 530.00,305.27 533.00,305.27 536.00,305.27 539.00,305.27 542.00,305.27 545.00,305.27 548.00,305.27 551.00,305.27 554.00,305.27 557.00,305.27 560.00,305.27 563.00,305.27 566.00,305.27 569.00,305.27 572.00,305.27 575.00,305.27 578.00,305.27 581.00,305.27 584.00,305.27 587.00,305.27 590.00,305.27 593.00,305.26 596.00,305.26 599.00,305.26 602.00,305.26 605.00,305.26 608.00,305.26 611.00,305.26 614.00,305.26" fill="none" stroke="#58a6ff" stroke-width="2.1"/>
+  <text x="382" y="288" fill="#d29922" font-family="-apple-system, BlinkMacSystemFont, 'Noto Sans CJK SC', 'Noto Sans CJK HK', 'Microsoft YaHei', sans-serif" font-size="8.8">--- 原始散粒+读出噪声 σ(x) 随亮度剧增</text>
+  <text x="418" y="334" fill="#58a6ff" font-family="-apple-system, BlinkMacSystemFont, 'Noto Sans CJK SC', 'Noto Sans CJK HK', 'Microsoft YaHei', sans-serif" font-size="8.8">─── VST 后全量程同方差拉平 (σ ≈ 1.0)</text>
+  <text x="494.0" y="355" text-anchor="middle" fill="#8b949e" font-family="-apple-system, BlinkMacSystemFont, 'Noto Sans CJK SC', 'Noto Sans CJK HK', 'Microsoft YaHei', sans-serif" font-size="9.5">归一化传感器光子信号 x ∈ [0, 1]</text>
+  <rect x="338" y="362" width="284" height="56" rx="7" fill="#1f242d" stroke="#30363d" stroke-width="1"/>
+  <text x="480" y="382" text-anchor="middle" fill="#e6edf3" font-family="'JetBrains Mono', 'Fira Code', 'DejaVu Sans Mono', monospace" font-size="10.5" font-weight="600">d = 2x / (√(s_c·x + σ_c²) + σ_c)</text>
+  <text x="480" y="401" text-anchor="middle" fill="#8b949e" font-family="'JetBrains Mono', 'Fira Code', 'DejaVu Sans Mono', monospace" font-size="10">x̂ = ¼ s_c·max(d,0)² + σ_c·max(d,0)</text>
+  <rect x="648" y="78" width="296" height="352" rx="10" fill="#161b22" stroke="#30363d" stroke-width="1.2"/>
+  <rect x="660" y="89" width="24" height="20" rx="5" fill="#a371f7" fill-opacity="0.18" stroke="#a371f7" stroke-width="1"/>
+  <text x="672" y="103" text-anchor="middle" fill="#a371f7" font-family="'JetBrains Mono', 'Fira Code', 'DejaVu Sans Mono', monospace" font-size="11" font-weight="700">03</text>
+  <text x="692" y="104" fill="#e6edf3" font-family="-apple-system, BlinkMacSystemFont, 'Noto Sans CJK SC', 'Noto Sans CJK HK', 'Microsoft YaHei', sans-serif" font-size="13" font-weight="700">672×672 瓦片与 64px 羽化剖面</text>
+  <rect x="719.0" y="134.0" width="154.0" height="154.0" rx="6" fill="#1f242d" stroke="#58a6ff" stroke-width="1.6"/>
+  <rect x="741.0" y="156.0" width="110.0" height="110.0" rx="4" fill="#3fb950" fill-opacity="0.13" stroke="#3fb950" stroke-width="1.6"/>
+  <rect x="755.7" y="170.7" width="80.7" height="80.7" rx="3" fill="#a371f7" fill-opacity="0.10" stroke="#a371f7" stroke-width="1.2" stroke-dasharray="3,2"/>
+  <line x1="719.0" y1="124.0" x2="873.0" y2="124.0" stroke="#58a6ff" stroke-width="1.2" marker-start="url(#arrB)" marker-end="url(#arrB)"/>
+  <text x="796.0" y="119.0" text-anchor="middle" fill="#58a6ff" font-family="'JetBrains Mono', 'Fira Code', 'DejaVu Sans Mono', monospace" font-size="9.5" font-weight="700">672 px (112×6 整周期)</text>
+  <text x="796.0" y="206.0" text-anchor="middle" fill="#3fb950" font-family="'JetBrains Mono', 'Fira Code', 'DejaVu Sans Mono', monospace" font-size="10.5" font-weight="700">480×480</text>
+  <text x="796.0" y="221.0" text-anchor="middle" fill="#e6edf3" font-family="-apple-system, BlinkMacSystemFont, 'Noto Sans CJK SC', 'Noto Sans CJK HK', 'Microsoft YaHei', sans-serif" font-size="9.5">核心区 (80×6)</text>
+  <text x="796.0" y="235.0" text-anchor="middle" fill="#a371f7" font-family="-apple-system, BlinkMacSystemFont, 'Noto Sans CJK SC', 'Noto Sans CJK HK', 'Microsoft YaHei', sans-serif" font-size="8.8">内缘 64px 羽化</text>
+  <text x="713.0" y="208.0" text-anchor="end" fill="#58a6ff" font-family="'JetBrains Mono', 'Fira Code', 'DejaVu Sans Mono', monospace" font-size="9.5" font-weight="600">96 px</text>
+  <text x="713.0" y="221.0" text-anchor="end" fill="#8b949e" font-family="-apple-system, BlinkMacSystemFont, 'Noto Sans CJK SC', 'Noto Sans CJK HK', 'Microsoft YaHei', sans-serif" font-size="8.8">(16×6 感受野)</text>
+  <text x="879.0" y="208.0" text-anchor="start" fill="#d29922" font-family="'JetBrains Mono', 'Fira Code', 'DejaVu Sans Mono', monospace" font-size="9.5" font-weight="600">≥ 0.98</text>
+  <text x="879.0" y="221.0" text-anchor="start" fill="#8b949e" font-family="-apple-system, BlinkMacSystemFont, 'Noto Sans CJK SC', 'Noto Sans CJK HK', 'Microsoft YaHei', sans-serif" font-size="8.8">3×3 削顶回退</text>
+  <rect x="688" y="308" width="236" height="72" rx="5" fill="#0d1117" stroke="#30363d" stroke-width="1"/>
+  <line x1="845.3" y1="308" x2="845.3" y2="380" stroke="#a371f7" stroke-width="1" stroke-dasharray="3,2"/>
+  <text x="683" y="318" text-anchor="end" fill="#8b949e" font-family="'JetBrains Mono', 'Fira Code', 'DejaVu Sans Mono', monospace" font-size="8.5">1.0</text>
+  <text x="683" y="380" text-anchor="end" fill="#8b949e" font-family="'JetBrains Mono', 'Fira Code', 'DejaVu Sans Mono', monospace" font-size="8.5">0.0</text>
+  <polyline points="688.00,312.65 690.46,312.74 692.92,312.92 695.38,313.19 697.83,313.54 700.29,313.96 702.75,314.47 705.21,315.05 707.67,315.70 710.12,316.41 712.58,317.20 715.04,318.04 717.50,318.95 719.96,319.91 722.42,320.92 724.88,321.99 727.33,323.10 729.79,324.26 732.25,325.46 734.71,326.70 737.17,327.98 739.62,329.29 742.08,330.63 744.54,331.99 747.00,333.39 749.46,334.80 751.92,336.23 754.38,337.68 756.83,339.14 759.29,340.62 761.75,342.09 764.21,343.58 766.67,345.06 769.12,346.55 771.58,348.02 774.04,349.50 776.50,350.96 778.96,352.41 781.42,353.84 783.88,355.25 786.33,356.65 788.79,358.01 791.25,359.35 793.71,360.66 796.17,361.94 798.62,363.18 801.08,364.38 803.54,365.54 806.00,366.65 808.46,367.72 810.92,368.73 813.38,369.69 815.83,370.60 818.29,371.44 820.75,372.23 823.21,372.94 825.67,373.59 828.12,374.17 830.58,374.68 833.04,375.10 835.50,375.45 837.96,375.72 840.42,375.90 842.88,375.94 845.33,375.94 847.79,375.94 850.25,375.94 852.71,375.94 855.17,375.94 857.62,375.94 860.08,375.94 862.54,375.94 865.00,375.94 867.46,375.94 869.92,375.94 872.38,375.94 874.83,375.94 877.29,375.94 879.75,375.94 882.21,375.94 884.67,375.94 887.12,375.94 889.58,375.94 892.04,375.94 894.50,375.94 896.96,375.94 899.42,375.94 901.88,375.94 904.33,375.94 906.79,375.94 909.25,375.94 911.71,375.94 914.17,375.94 916.62,375.94 919.08,375.94 921.54,375.94 924.00,375.94" fill="none" stroke="#58a6ff" stroke-width="1.6" stroke-dasharray="4,3"/>
+  <polyline points="688.00,375.94 690.46,375.90 692.92,375.72 695.38,375.45 697.83,375.10 700.29,374.68 702.75,374.17 705.21,373.59 707.67,372.94 710.12,372.23 712.58,371.44 715.04,370.60 717.50,369.69 719.96,368.73 722.42,367.72 724.88,366.65 727.33,365.54 729.79,364.38 732.25,363.18 734.71,361.94 737.17,360.66 739.62,359.35 742.08,358.01 744.54,356.65 747.00,355.25 749.46,353.84 751.92,352.41 754.38,350.96 756.83,349.50 759.29,348.02 761.75,346.55 764.21,345.06 766.67,343.58 769.12,342.09 771.58,340.62 774.04,339.14 776.50,337.68 778.96,336.23 781.42,334.80 783.88,333.39 786.33,331.99 788.79,330.63 791.25,329.29 793.71,327.98 796.17,326.70 798.62,325.46 801.08,324.26 803.54,323.10 806.00,321.99 808.46,320.92 810.92,319.91 813.38,318.95 815.83,318.04 818.29,317.20 820.75,316.41 823.21,315.70 825.67,315.05 828.12,314.47 830.58,313.96 833.04,313.54 835.50,313.19 837.96,312.92 840.42,312.74 842.88,312.65 845.33,312.64 847.79,312.64 850.25,312.64 852.71,312.64 855.17,312.64 857.62,312.64 860.08,312.64 862.54,312.64 865.00,312.64 867.46,312.64 869.92,312.64 872.38,312.64 874.83,312.64 877.29,312.64 879.75,312.64 882.21,312.64 884.67,312.64 887.12,312.64 889.58,312.64 892.04,312.64 894.50,312.64 896.96,312.64 899.42,312.64 901.88,312.64 904.33,312.64 906.79,312.64 909.25,312.64 911.71,312.64 914.17,312.64 916.62,312.64 919.08,312.64 921.54,312.64 924.00,312.64" fill="none" stroke="#a371f7" stroke-width="2.2"/>
+  <text x="692" y="393" fill="#8b949e" font-family="'JetBrains Mono', 'Fira Code', 'DejaVu Sans Mono', monospace" font-size="8.8">0 px (接缝)</text>
+  <text x="845.3" y="393" text-anchor="middle" fill="#a371f7" font-family="'JetBrains Mono', 'Fira Code', 'DejaVu Sans Mono', monospace" font-size="8.8" font-weight="700">64 px (w=1.0)</text>
+  <text x="924" y="393" text-anchor="end" fill="#8b949e" font-family="'JetBrains Mono', 'Fira Code', 'DejaVu Sans Mono', monospace" font-size="8.8">96 px</text>
+  <text x="796" y="413" text-anchor="middle" fill="#8b949e" font-family="-apple-system, BlinkMacSystemFont, 'Noto Sans CJK SC', 'Noto Sans CJK HK', 'Microsoft YaHei', sans-serif" font-size="10.2">smoothstep_64 羽化权重 (下限 0.001) + DR200/400 增益</text>
+</svg>

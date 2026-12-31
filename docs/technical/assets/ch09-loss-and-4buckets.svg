@@ -1,0 +1,155 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 476" width="960" height="476">
+  <defs>
+    <linearGradient id="hdr9a" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#e83e6b" stop-opacity="0.22"/>
+      <stop offset="52%" stop-color="#58a6ff" stop-opacity="0.16"/>
+      <stop offset="100%" stop-color="#3fb950" stop-opacity="0.20"/>
+    </linearGradient>
+    <marker id="arrRed" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#e83e6b"/>
+    </marker>
+    <marker id="arrGrn" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#3fb950"/>
+    </marker>
+    <marker id="arrBlu" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#58a6ff"/>
+    </marker>
+  </defs>
+
+  <rect width="960" height="476" rx="14" fill="#0d1117" stroke="#30363d" stroke-width="1.5"/>
+
+  <!-- Header -->
+  <rect x="18" y="14" width="924" height="52" rx="10" fill="url(#hdr9a)" stroke="#30363d" stroke-width="1"/>
+  <text x="34" y="37" fill="#e6edf3" font-family="-apple-system, BlinkMacSystemFont, 'Noto Sans CJK SC', 'Noto Sans CJK HK', 'Microsoft YaHei', sans-serif" font-size="15.5" font-weight="700">抗实拍弱正例塌缩复合损失曲线与四桶分层配额采样机制</text>
+  <text x="34" y="55" fill="#8b949e" font-family="-apple-system, BlinkMacSystemFont, 'Noto Sans CJK SC', 'Noto Sans CJK HK', 'Microsoft YaHei', sans-serif" font-size="11.5">0.5–3 u8 弱信号连续监督 · 幅值比锁 r ∈ [0.85, 1.15] · 静默区 &gt;= 3 u8 铰链罚 · 5 肤色 DC &lt;= 0.10 u8 · SHA-256 零泄漏防火墙</text>
+  <rect x="802" y="26" width="124" height="26" rx="13" fill="#1f242d" stroke="#e83e6b" stroke-width="1.2"/>
+  <text x="864" y="43" text-anchor="middle" fill="#ff6b93" font-family="'JetBrains Mono', 'Fira Code', monospace" font-size="10.5" font-weight="700">ANTI-COLLAPSE</text>
+
+  <!-- ==================== LEFT CARD ==================== -->
+  <rect x="18" y="78" width="484" height="382" rx="10" fill="#161b22" stroke="#30363d" stroke-width="1.2"/>
+  <text x="34" y="101" fill="#e6edf3" font-family="-apple-system, BlinkMacSystemFont, 'Noto Sans CJK SC', 'Noto Sans CJK HK', 'Microsoft YaHei', sans-serif" font-size="13.5" font-weight="700">分区残差响应曲线：预测幅值 |Δs| vs 监督目标幅值 δ</text>
+
+  <line x1="34" y1="118" x2="54" y2="118" stroke="#3fb950" stroke-width="2.8"/>
+  <text x="60" y="122" fill="#e6edf3" font-family="-apple-system, BlinkMacSystemFont, 'Noto Sans CJK SC', 'Noto Sans CJK HK', 'Microsoft YaHei', sans-serif" font-size="10.8">PixelMaster 连续残差网</text>
+  <line x1="194" y1="118" x2="214" y2="118" stroke="#e83e6b" stroke-width="2.2" stroke-dasharray="5,3"/>
+  <text x="220" y="122" fill="#8b949e" font-family="-apple-system, BlinkMacSystemFont, 'Noto Sans CJK SC', 'Noto Sans CJK HK', 'Microsoft YaHei', sans-serif" font-size="10.8">强负偏置硬门控 / 全图重静默 L1</text>
+  <rect x="394" y="111" width="12" height="12" rx="2" fill="#3fb950" fill-opacity="0.22" stroke="#3fb950" stroke-width="0.8"/>
+  <text x="410" y="122" fill="#8b949e" font-family="-apple-system, BlinkMacSystemFont, 'Noto Sans CJK SC', 'Noto Sans CJK HK', 'Microsoft YaHei', sans-serif" font-size="10.5">r ∈ [0.85,1.15]</text>
+
+  <rect x="70.0" y="142.0" width="33.7" height="210.0" fill="#58a6ff" fill-opacity="0.08"/>
+  <rect x="103.7" y="142.0" width="168.3" height="210.0" fill="#d29922" fill-opacity="0.09"/>
+  <rect x="272.0" y="142.0" width="202.0" height="210.0" fill="#3fb950" fill-opacity="0.07"/>
+
+  <line x1="70.0" y1="352.0" x2="474.0" y2="352.0" stroke="#21262d" stroke-width="1"/><text x="62.0" y="356.0" text-anchor="end" fill="#8b949e" font-family="'JetBrains Mono', 'Fira Code', monospace" font-size="10">0</text><line x1="70.0" y1="317.0" x2="474.0" y2="317.0" stroke="#21262d" stroke-width="1"/><text x="62.0" y="321.0" text-anchor="end" fill="#8b949e" font-family="'JetBrains Mono', 'Fira Code', monospace" font-size="10">1</text><line x1="70.0" y1="282.0" x2="474.0" y2="282.0" stroke="#21262d" stroke-width="1"/><text x="62.0" y="286.0" text-anchor="end" fill="#8b949e" font-family="'JetBrains Mono', 'Fira Code', monospace" font-size="10">2</text><line x1="70.0" y1="247.0" x2="474.0" y2="247.0" stroke="#21262d" stroke-width="1"/><text x="62.0" y="251.0" text-anchor="end" fill="#8b949e" font-family="'JetBrains Mono', 'Fira Code', monospace" font-size="10">3</text><line x1="70.0" y1="212.0" x2="474.0" y2="212.0" stroke="#21262d" stroke-width="1"/><text x="62.0" y="216.0" text-anchor="end" fill="#8b949e" font-family="'JetBrains Mono', 'Fira Code', monospace" font-size="10">4</text><line x1="70.0" y1="177.0" x2="474.0" y2="177.0" stroke="#21262d" stroke-width="1"/><text x="62.0" y="181.0" text-anchor="end" fill="#8b949e" font-family="'JetBrains Mono', 'Fira Code', monospace" font-size="10">5</text><line x1="70.0" y1="142.0" x2="474.0" y2="142.0" stroke="#21262d" stroke-width="1"/><text x="62.0" y="146.0" text-anchor="end" fill="#8b949e" font-family="'JetBrains Mono', 'Fira Code', monospace" font-size="10">6</text><text x="70.0" y="367.0" text-anchor="middle" fill="#8b949e" font-family="'JetBrains Mono', 'Fira Code', monospace" font-size="10">0</text><text x="103.7" y="367.0" text-anchor="middle" fill="#8b949e" font-family="'JetBrains Mono', 'Fira Code', monospace" font-size="10">0.5</text><line x1="171.0" y1="142.0" x2="171.0" y2="352.0" stroke="#21262d" stroke-width="1"/><text x="171.0" y="367.0" text-anchor="middle" fill="#8b949e" font-family="'JetBrains Mono', 'Fira Code', monospace" font-size="10">1.5</text><text x="272.0" y="367.0" text-anchor="middle" fill="#8b949e" font-family="'JetBrains Mono', 'Fira Code', monospace" font-size="10">3.0</text><line x1="373.0" y1="142.0" x2="373.0" y2="352.0" stroke="#21262d" stroke-width="1"/><text x="373.0" y="367.0" text-anchor="middle" fill="#8b949e" font-family="'JetBrains Mono', 'Fira Code', monospace" font-size="10">4.5</text><text x="474.0" y="367.0" text-anchor="middle" fill="#8b949e" font-family="'JetBrains Mono', 'Fira Code', monospace" font-size="10">6.0</text>
+
+  <line x1="103.7" y1="142.0" x2="103.7" y2="352.0" stroke="#d29922" stroke-width="1.2" stroke-dasharray="3,3"/>
+  <line x1="272.0" y1="142.0" x2="272.0" y2="352.0" stroke="#3fb950" stroke-width="1.2" stroke-dasharray="4,3"/>
+
+  <text x="187.8" y="157.0" text-anchor="middle" fill="#d29922" font-family="-apple-system, BlinkMacSystemFont, 'Noto Sans CJK SC', 'Noto Sans CJK HK', 'Microsoft YaHei', sans-serif" font-size="10.5" font-weight="700">弱信号段 (0.5–3 u8 / &lt;40px)</text>
+  <text x="373.0" y="157.0" text-anchor="middle" fill="#3fb950" font-family="-apple-system, BlinkMacSystemFont, 'Noto Sans CJK SC', 'Noto Sans CJK HK', 'Microsoft YaHei', sans-serif" font-size="10.5" font-weight="700">主正例活跃段 (&gt;= 3 u8)</text>
+
+  <polygon points="103.7,331.9 421.3,142.0 474.0,142.0 474.0,173.5 103.7,337.1" fill="#3fb950" fill-opacity="0.16"/>
+  <line x1="70.0" y1="352.0" x2="474.0" y2="142.0" stroke="#8b949e" stroke-width="1.1" stroke-dasharray="3,3"/>
+  <polyline points="70.0,352.0 73.4,352.0 76.7,352.0 80.1,352.0 83.5,352.0 86.8,352.0 90.2,352.0 93.6,352.0 96.9,352.0 100.3,352.0 103.7,352.0 107.0,352.0 110.4,352.0 113.8,352.0 117.1,352.0 120.5,352.0 123.9,352.0 127.2,352.0 130.6,352.0 134.0,352.0 137.3,352.0 140.7,352.0 144.1,352.0 147.4,352.0 150.8,352.0 154.2,352.0 157.5,352.0 160.9,352.0 164.3,352.0 167.6,352.0 171.0,351.9 174.4,351.9 177.7,351.9 181.1,351.9 184.5,351.9 187.8,351.8 191.2,351.8 194.6,351.8 197.9,351.7 201.3,351.6 204.7,351.6 208.0,351.5 211.4,351.4 214.8,351.2 218.1,351.0 221.5,350.8 224.9,350.6 228.2,350.2 231.6,349.9 235.0,349.4 238.3,348.9 241.7,348.2 245.1,347.4 248.4,346.5 251.8,345.4 255.2,344.0 258.5,342.5 261.9,340.7 265.3,338.6 268.6,336.2 272.0,333.4 275.4,330.4 278.7,326.9 282.1,323.1 285.5,319.0 288.8,314.6 292.2,309.9 295.6,305.1 298.9,300.1 302.3,295.1 305.7,290.1 309.0,285.1 312.4,280.3 315.8,275.7 319.1,271.3 322.5,267.1 325.9,263.2 329.2,259.5 332.6,256.0 336.0,252.8 339.3,249.8 342.7,247.0 346.1,244.4 349.4,242.0 352.8,239.7 356.2,237.5 359.5,235.4 362.9,233.4 366.3,231.5 369.6,229.7 373.0,228.0 376.4,226.3 379.7,224.6 383.1,223.0 386.5,221.4 389.8,219.9 393.2,218.3 396.6,216.8 399.9,215.3 403.3,213.8 406.7,212.4 410.0,210.9 413.4,209.5 416.8,208.0 420.1,206.6 423.5,205.2 426.9,203.7 430.2,202.3 433.6,200.9 437.0,199.5 440.3,198.1 443.7,196.7 447.1,195.2 450.4,193.8 453.8,192.4 457.2,191.0 460.5,189.6 463.9,188.2 467.3,186.8 470.6,185.4 474.0,184.0" fill="none" stroke="#e83e6b" stroke-width="2.4" stroke-dasharray="6,3"/>
+  <polyline points="70.0,352.0 73.4,351.4 76.7,350.8 80.1,350.0 83.5,348.4 86.8,346.6 90.2,344.5 93.6,342.4 96.9,340.1 100.3,337.7 103.7,335.2 107.0,333.5 110.4,331.8 113.8,330.0 117.1,328.3 120.5,326.6 123.9,324.9 127.2,323.1 130.6,321.4 134.0,319.7 137.3,318.0 140.7,316.2 144.1,314.5 147.4,312.8 150.8,311.1 154.2,309.3 157.5,307.6 160.9,305.9 164.3,304.2 167.6,302.4 171.0,300.7 174.4,299.0 177.7,297.3 181.1,295.6 184.5,293.8 187.8,292.1 191.2,290.4 194.6,288.7 197.9,286.9 201.3,285.2 204.7,283.5 208.0,281.8 211.4,280.0 214.8,278.3 218.1,276.6 221.5,274.9 224.9,273.1 228.2,271.4 231.6,269.7 235.0,268.0 238.3,266.2 241.7,264.5 245.1,262.8 248.4,261.1 251.8,259.4 255.2,257.6 258.5,255.9 261.9,254.2 265.3,252.5 268.6,250.7 272.0,249.0 275.4,247.3 278.7,245.6 282.1,243.8 285.5,242.1 288.8,240.4 292.2,238.7 295.6,236.9 298.9,235.2 302.3,233.5 305.7,231.8 309.0,230.1 312.4,228.3 315.8,226.6 319.1,224.9 322.5,223.2 325.9,221.4 329.2,219.7 332.6,218.0 336.0,216.3 339.3,214.5 342.7,212.8 346.1,211.1 349.4,209.4 352.8,207.6 356.2,205.9 359.5,204.2 362.9,202.5 366.3,200.7 369.6,199.0 373.0,197.3 376.4,195.6 379.7,193.9 383.1,192.1 386.5,190.4 389.8,188.7 393.2,187.0 396.6,185.2 399.9,183.5 403.3,181.8 406.7,180.1 410.0,178.3 413.4,176.6 416.8,174.9 420.1,173.2 423.5,171.4 426.9,169.7 430.2,168.0 433.6,166.3 437.0,164.5 440.3,162.8 443.7,161.1 447.1,159.4 450.4,157.7 453.8,155.9 457.2,154.2 460.5,152.5 463.9,150.8 467.3,149.0 470.6,147.3 474.0,145.6" fill="none" stroke="#3fb950" stroke-width="2.8"/>
+  <rect x="70.0" y="142.0" width="404.0" height="210.0" fill="none" stroke="#30363d" stroke-width="1.2"/>
+
+  <text x="272.0" y="384.0" text-anchor="middle" fill="#e6edf3" font-family="-apple-system, BlinkMacSystemFont, 'Noto Sans CJK SC', 'Noto Sans CJK HK', 'Microsoft YaHei', sans-serif" font-size="11">监督目标残差幅值 δ = max |T - I| (u8 量纲)</text>
+  <text x="27" y="247.0" text-anchor="middle" fill="#e6edf3" font-family="-apple-system, BlinkMacSystemFont, 'Noto Sans CJK SC', 'Noto Sans CJK HK', 'Microsoft YaHei', sans-serif" font-size="11" transform="rotate(-90 27 247.0)">预测输出幅值 |Δs| (u8)</text>
+
+  <!-- Callout Box 1: Collapse Deadzone -->
+  <rect x="118" y="302" width="146" height="34" rx="6" fill="#1f242d" stroke="#e83e6b" stroke-width="1"/>
+  <text x="191" y="316" text-anchor="middle" fill="#ff6b93" font-family="-apple-system, BlinkMacSystemFont, 'Noto Sans CJK SC', 'Noto Sans CJK HK', 'Microsoft YaHei', sans-serif" font-size="10" font-weight="700">硬门控死区塌缩 (r &lt; 0.20)</text>
+  <text x="191" y="329" text-anchor="middle" fill="#8b949e" font-family="-apple-system, BlinkMacSystemFont, 'Noto Sans CJK SC', 'Noto Sans CJK HK', 'Microsoft YaHei', sans-serif" font-size="9.5">浅痘印/暗光细纹被截断清零</text>
+  <line x1="191" y1="336" x2="191" y2="347.9" stroke="#e83e6b" stroke-width="1.2" marker-end="url(#arrRed)"/>
+
+  <!-- Callout Box 2: Continuous Weak Supervision -->
+  <rect x="112" y="176" width="140" height="34" rx="6" fill="#1f242d" stroke="#3fb950" stroke-width="1"/>
+  <text x="182" y="190" text-anchor="middle" fill="#3fb950" font-family="-apple-system, BlinkMacSystemFont, 'Noto Sans CJK SC', 'Noto Sans CJK HK', 'Microsoft YaHei', sans-serif" font-size="10" font-weight="700">连续 L1 + 局部幅值比锁</text>
+  <text x="182" y="203" text-anchor="middle" fill="#8b949e" font-family="-apple-system, BlinkMacSystemFont, 'Noto Sans CJK SC', 'Noto Sans CJK HK', 'Microsoft YaHei', sans-serif" font-size="9.5">保住实拍微瑕线性响应</text>
+  <line x1="182" y1="210" x2="211.4" y2="277.2" stroke="#3fb950" stroke-width="1.2" marker-end="url(#arrGrn)"/>
+
+  <!-- Callout Box 3: Main Active Weighted + Cosine (placed cleanly in lower-right open area) -->
+  <rect x="308" y="290" width="158" height="36" rx="6" fill="#1f242d" stroke="#58a6ff" stroke-width="1"/>
+  <text x="387" y="304" text-anchor="middle" fill="#58a6ff" font-family="-apple-system, BlinkMacSystemFont, 'Noto Sans CJK SC', 'Noto Sans CJK HK', 'Microsoft YaHei', sans-serif" font-size="10" font-weight="700">幅值加权 + 峰值 L1 + L_cos</text>
+  <text x="387" y="318" text-anchor="middle" fill="#8b949e" font-family="'JetBrains Mono', 'Fira Code', monospace" font-size="9.1">w = 1 + 4·min(δ/0.12, 2.5)</text>
+  <line x1="387" y1="290" x2="387" y2="193.2" stroke="#58a6ff" stroke-width="1.2" marker-end="url(#arrBlu)"/>
+
+  <!-- Bottom 3 Invariant Pills -->
+  <rect x="30" y="396" width="144" height="50" rx="7" fill="#1f242d" stroke="#58a6ff" stroke-width="1"/>
+  <text x="102" y="414" text-anchor="middle" fill="#58a6ff" font-family="-apple-system, BlinkMacSystemFont, 'Noto Sans CJK SC', 'Noto Sans CJK HK', 'Microsoft YaHei', sans-serif" font-size="10.5" font-weight="700">静默区越界铰链罚</text>
+  <text x="102" y="430" text-anchor="middle" fill="#e6edf3" font-family="'JetBrains Mono', 'Fira Code', monospace" font-size="9.5">max(0, |Δs| - 3u8)</text>
+  <text x="102" y="442" text-anchor="middle" fill="#8b949e" font-family="-apple-system, BlinkMacSystemFont, 'Noto Sans CJK SC', 'Noto Sans CJK HK', 'Microsoft YaHei', sans-serif" font-size="9">不压死亚量化过渡带</text>
+
+  <rect x="184" y="396" width="152" height="50" rx="7" fill="#1f242d" stroke="#a371f7" stroke-width="1"/>
+  <text x="260" y="414" text-anchor="middle" fill="#a371f7" font-family="-apple-system, BlinkMacSystemFont, 'Noto Sans CJK SC', 'Noto Sans CJK HK', 'Microsoft YaHei', sans-serif" font-size="10.5" font-weight="700">5 肤色平场零偏色锁</text>
+  <text x="260" y="430" text-anchor="middle" fill="#e6edf3" font-family="'JetBrains Mono', 'Fira Code', monospace" font-size="9.5">DC = |E[Δs]| &lt;= 0.10u8</text>
+  <text x="260" y="442" text-anchor="middle" fill="#8b949e" font-family="-apple-system, BlinkMacSystemFont, 'Noto Sans CJK SC', 'Noto Sans CJK HK', 'Microsoft YaHei', sans-serif" font-size="9">根治磨皮去油发灰偏黄</text>
+
+  <rect x="346" y="396" width="144" height="50" rx="7" fill="#1f242d" stroke="#3fb950" stroke-width="1"/>
+  <text x="418" y="414" text-anchor="middle" fill="#3fb950" font-family="-apple-system, BlinkMacSystemFont, 'Noto Sans CJK SC', 'Noto Sans CJK HK', 'Microsoft YaHei', sans-serif" font-size="10.5" font-weight="700">单次零掩码硬旁路</text>
+  <text x="418" y="430" text-anchor="middle" fill="#e6edf3" font-family="'JetBrains Mono', 'Fira Code', monospace" font-size="9.5">zero_mask_max == 0.0</text>
+  <text x="418" y="442" text-anchor="middle" fill="#8b949e" font-family="-apple-system, BlinkMacSystemFont, 'Noto Sans CJK SC', 'Noto Sans CJK HK', 'Microsoft YaHei', sans-serif" font-size="9">规避软掩码 m² 二次衰减</text>
+
+  <!-- ==================== RIGHT CARD ==================== -->
+  <rect x="516" y="78" width="426" height="382" rx="10" fill="#161b22" stroke="#30363d" stroke-width="1.2"/>
+  <text x="532" y="101" fill="#e6edf3" font-family="-apple-system, BlinkMacSystemFont, 'Noto Sans CJK SC', 'Noto Sans CJK HK', 'Microsoft YaHei', sans-serif" font-size="13.5" font-weight="700">四桶分层配额采样与 SHA-256 零泄漏防火墙</text>
+  <text x="532" y="119" fill="#8b949e" font-family="-apple-system, BlinkMacSystemFont, 'Noto Sans CJK SC', 'Noto Sans CJK HK', 'Microsoft YaHei', sans-serif" font-size="10.8">统一资产库 catalog.sqlite (5 核心表) · 按功能标签检索 · 实时审计命中率</text>
+
+  <path d="M 607.07 150.01 A 68.0 68.0 0 0 1 666.10 249.82 L 642.23 237.19 A 41.0 41.0 0 0 0 606.64 177.01 Z" fill="#58a6ff" fill-opacity="0.90"/><path d="M 665.07 251.69 A 68.0 68.0 0 0 1 574.18 278.10 L 586.81 254.23 A 41.0 41.0 0 0 0 641.61 238.31 Z" fill="#e83e6b" fill-opacity="0.90"/><path d="M 572.31 277.07 A 68.0 68.0 0 0 1 541.01 198.01 L 566.81 205.94 A 41.0 41.0 0 0 0 585.69 253.61 Z" fill="#a371f7" fill-opacity="0.90"/><path d="M 541.67 195.97 A 68.0 68.0 0 0 1 604.93 150.01 L 605.36 177.01 A 41.0 41.0 0 0 0 567.21 204.72 Z" fill="#3fb950" fill-opacity="0.90"/>
+  <circle cx="606.0" cy="218.0" r="38.0" fill="#0d1117" stroke="#30363d" stroke-width="1"/>
+  <text x="606.0" y="215.0" text-anchor="middle" fill="#e6edf3" font-family="'JetBrains Mono', 'Fira Code', monospace" font-size="12" font-weight="700">4-BUCKET</text>
+  <text x="606.0" y="230.0" text-anchor="middle" fill="#8b949e" font-family="-apple-system, BlinkMacSystemFont, 'Noto Sans CJK SC', 'Noto Sans CJK HK', 'Microsoft YaHei', sans-serif" font-size="9.5">批次分层配额</text>
+
+  <rect x="690" y="130" width="238" height="42" rx="6" fill="#1f242d" stroke="#58a6ff" stroke-width="1.1"/>
+  <circle cx="703" cy="145" r="4.5" fill="#58a6ff"/>
+  <text x="713" y="149" fill="#e6edf3" font-family="-apple-system, BlinkMacSystemFont, 'Noto Sans CJK SC', 'Noto Sans CJK HK', 'Microsoft YaHei', sans-serif" font-size="11" font-weight="700">实拍强正例桶</text>
+  <text x="920" y="149" text-anchor="end" fill="#58a6ff" font-family="'JetBrains Mono', 'Fira Code', monospace" font-size="10" font-weight="700">主干动态</text>
+  <text x="703" y="165" fill="#8b949e" font-family="-apple-system, BlinkMacSystemFont, 'Noto Sans CJK SC', 'Noto Sans CJK HK', 'Microsoft YaHei', sans-serif" font-size="9.6">亚洲棚拍 / 冷白 / 暗光高清实拍显著目标</text>
+
+  <rect x="690" y="178" width="238" height="42" rx="6" fill="#1f242d" stroke="#e83e6b" stroke-width="1.4"/>
+  <circle cx="703" cy="193" r="4.5" fill="#e83e6b"/>
+  <text x="713" y="197" fill="#e6edf3" font-family="-apple-system, BlinkMacSystemFont, 'Noto Sans CJK SC', 'Noto Sans CJK HK', 'Microsoft YaHei', sans-serif" font-size="11" font-weight="700">实拍弱 / 小正例桶</text>
+  <text x="920" y="197" text-anchor="end" fill="#ff6b93" font-family="'JetBrains Mono', 'Fira Code', monospace" font-size="10.2" font-weight="700">固定 20%–30%</text>
+  <text x="703" y="213" fill="#8b949e" font-family="-apple-system, BlinkMacSystemFont, 'Noto Sans CJK SC', 'Noto Sans CJK HK', 'Microsoft YaHei', sans-serif" font-size="9.6">0.5–3 u8 微瑕 / &lt;40px 小目标防召回塌缩</text>
+
+  <rect x="690" y="226" width="238" height="42" rx="6" fill="#1f242d" stroke="#a371f7" stroke-width="1.1"/>
+  <circle cx="703" cy="241" r="4.5" fill="#a371f7"/>
+  <text x="713" y="245" fill="#e6edf3" font-family="-apple-system, BlinkMacSystemFont, 'Noto Sans CJK SC', 'Noto Sans CJK HK', 'Microsoft YaHei', sans-serif" font-size="11" font-weight="700">2K 合成专库正例桶</text>
+  <text x="920" y="245" text-anchor="end" fill="#a371f7" font-family="'JetBrains Mono', 'Fira Code', monospace" font-size="10" font-weight="700">split='train'</text>
+  <text x="703" y="261" fill="#8b949e" font-family="-apple-system, BlinkMacSystemFont, 'Noto Sans CJK SC', 'Noto Sans CJK HK', 'Microsoft YaHei', sans-serif" font-size="9.6">min&gt;=1024 原生 2K 定向补齐极端长尾姿态</text>
+
+  <rect x="690" y="274" width="238" height="42" rx="6" fill="#1f242d" stroke="#3fb950" stroke-width="1.1"/>
+  <circle cx="703" cy="289" r="4.5" fill="#3fb950"/>
+  <text x="713" y="293" fill="#e6edf3" font-family="-apple-system, BlinkMacSystemFont, 'Noto Sans CJK SC', 'Noto Sans CJK HK', 'Microsoft YaHei', sans-serif" font-size="11" font-weight="700">显式硬负例桶</text>
+  <text x="920" y="293" text-anchor="end" fill="#3fb950" font-family="'JetBrains Mono', 'Fira Code', monospace" font-size="10" font-weight="700">~20% (门控&gt;=38%)</text>
+  <text x="703" y="309" fill="#8b949e" font-family="-apple-system, BlinkMacSystemFont, 'Noto Sans CJK SC', 'Noto Sans CJK HK', 'Microsoft YaHei', sans-serif" font-size="9.6">无瑕原肤 / 眼神光 / 卧蚕 / 5 肤色平场块</text>
+
+  <!-- SHA-256 Zero-Leakage Firewall Box -->
+  <rect x="530" y="328" width="398" height="118" rx="8" fill="#1f242d" stroke="#e83e6b" stroke-width="1.2" stroke-dasharray="5,3"/>
+  <rect x="542" y="337" width="186" height="19" rx="4" fill="#e83e6b" fill-opacity="0.18" stroke="#e83e6b" stroke-width="0.9"/>
+  <text x="635" y="350" text-anchor="middle" fill="#ff6b93" font-family="-apple-system, BlinkMacSystemFont, 'Noto Sans CJK SC', 'Noto Sans CJK HK', 'Microsoft YaHei', sans-serif" font-size="10.2" font-weight="700">SHA-256 零泄漏硬隔离防火墙</text>
+  <text x="738" y="350" fill="#8b949e" font-family="'JetBrains Mono', 'Fira Code', monospace" font-size="9.5">pickle &lt; 20MB · MemoryMax=30G</text>
+
+  <rect x="540" y="364" width="114" height="70" rx="6" fill="#161b22" stroke="#30363d" stroke-width="1"/>
+  <text x="597" y="382" text-anchor="middle" fill="#e6edf3" font-family="-apple-system, BlinkMacSystemFont, 'Noto Sans CJK SC', 'Noto Sans CJK HK', 'Microsoft YaHei', sans-serif" font-size="10" font-weight="700">独立主验收与参考集</text>
+  <text x="597" y="398" text-anchor="middle" fill="#8b949e" font-family="-apple-system, BlinkMacSystemFont, 'Noto Sans CJK SC', 'Noto Sans CJK HK', 'Microsoft YaHei', sans-serif" font-size="9.2">每功能专属 50 图</text>
+  <text x="597" y="412" text-anchor="middle" fill="#8b949e" font-family="-apple-system, BlinkMacSystemFont, 'Noto Sans CJK SC', 'Noto Sans CJK HK', 'Microsoft YaHei', sans-serif" font-size="9.2">+ 191 实拍泛化集</text>
+  <text x="597" y="426" text-anchor="middle" fill="#d29922" font-family="-apple-system, BlinkMacSystemFont, 'Noto Sans CJK SC', 'Noto Sans CJK HK', 'Microsoft YaHei', sans-serif" font-size="9">独立种子 · 禁拆池</text>
+
+  <line x1="654" y1="399" x2="670" y2="399" stroke="#e83e6b" stroke-width="1.4" marker-end="url(#arrRed)"/>
+
+  <rect x="673" y="364" width="124" height="70" rx="6" fill="#161b22" stroke="#e83e6b" stroke-width="1.1"/>
+  <text x="735" y="382" text-anchor="middle" fill="#ff6b93" font-family="'JetBrains Mono', 'Fira Code', monospace" font-size="10" font-weight="700">blocked_shas</text>
+  <text x="735" y="398" text-anchor="middle" fill="#e6edf3" font-family="-apple-system, BlinkMacSystemFont, 'Noto Sans CJK SC', 'Noto Sans CJK HK', 'Microsoft YaHei', sans-serif" font-size="9.3">全量原图 SHA-256</text>
+  <text x="735" y="412" text-anchor="middle" fill="#8b949e" font-family="-apple-system, BlinkMacSystemFont, 'Noto Sans CJK SC', 'Noto Sans CJK HK', 'Microsoft YaHei', sans-serif" font-size="9.2">永久锁入总库黑名单</text>
+  <text x="735" y="426" text-anchor="middle" fill="#58a6ff" font-family="'JetBrains Mono', 'Fira Code', monospace" font-size="8.4">source_id / group_id</text>
+
+  <line x1="797" y1="399" x2="813" y2="399" stroke="#3fb950" stroke-width="1.4" marker-end="url(#arrGrn)"/>
+
+  <rect x="816" y="364" width="102" height="70" rx="6" fill="#161b22" stroke="#3fb950" stroke-width="1.1"/>
+  <text x="867" y="382" text-anchor="middle" fill="#3fb950" font-family="-apple-system, BlinkMacSystemFont, 'Noto Sans CJK SC', 'Noto Sans CJK HK', 'Microsoft YaHei', sans-serif" font-size="10.2" font-weight="700">双重硬拦截</text>
+  <text x="867" y="398" text-anchor="middle" fill="#e6edf3" font-family="-apple-system, BlinkMacSystemFont, 'Noto Sans CJK SC', 'Noto Sans CJK HK', 'Microsoft YaHei', sans-serif" font-size="9.2">1. 资产登记拒入</text>
+  <text x="867" y="412" text-anchor="middle" fill="#e6edf3" font-family="-apple-system, BlinkMacSystemFont, 'Noto Sans CJK SC', 'Noto Sans CJK HK', 'Microsoft YaHei', sans-serif" font-size="9.2">2. 采样器再校验</text>
+  <text x="867" y="426" text-anchor="middle" fill="#3fb950" font-family="'JetBrains Mono', 'Fira Code', monospace" font-size="9" font-weight="700">0 CROSS-SPLIT</text>
+</svg>

@@ -1,0 +1,119 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 532" width="960" height="532">
+  <defs>
+    <linearGradient id="hdr9b" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#58a6ff" stop-opacity="0.22"/>
+      <stop offset="50%" stop-color="#a371f7" stop-opacity="0.16"/>
+      <stop offset="100%" stop-color="#3fb950" stop-opacity="0.22"/>
+    </linearGradient>
+    <marker id="arr2Blu" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#58a6ff"/>
+    </marker>
+    <marker id="arr2Amb" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#d29922"/>
+    </marker>
+  </defs>
+
+  <rect width="960" height="532" rx="14" fill="#0d1117" stroke="#30363d" stroke-width="1.5"/>
+
+  <!-- Header -->
+  <rect x="18" y="14" width="924" height="52" rx="10" fill="url(#hdr9b)" stroke="#30363d" stroke-width="1"/>
+  <text x="34" y="37" fill="#e6edf3" font-family="-apple-system, BlinkMacSystemFont, 'Noto Sans CJK SC', 'Noto Sans CJK HK', 'Microsoft YaHei', sans-serif" font-size="15.5" font-weight="700">纯 FP32 算子融合 CPU 加速比与双层闭环上线门禁体系</text>
+  <text x="34" y="55" fill="#8b949e" font-family="-apple-system, BlinkMacSystemFont, 'Noto Sans CJK SC', 'Noto Sans CJK HK', 'Microsoft YaHei', sans-serif" font-size="11.5">Conv+BN 静态折叠 · Erf=0 / BN=0 / IN=0 · PyTorch↔ORT &lt; 1e-4 · 专属 50 图 + 真实 pm-sdk/wgpu 双层实机验收</text>
+  <rect x="794" y="26" width="132" height="26" rx="13" fill="#1f242d" stroke="#3fb950" stroke-width="1.2"/>
+  <text x="860" y="43" text-anchor="middle" fill="#3fb950" font-family="'JetBrains Mono', 'Fira Code', monospace" font-size="10.5" font-weight="700">SHA-256 GATED</text>
+
+  <!-- ==================== TOP CARD ==================== -->
+  <rect x="18" y="76" width="924" height="214" rx="10" fill="#161b22" stroke="#30363d" stroke-width="1.2"/>
+  <text x="34" y="99" fill="#e6edf3" font-family="-apple-system, BlinkMacSystemFont, 'Noto Sans CJK SC', 'Noto Sans CJK HK', 'Microsoft YaHei', sans-serif" font-size="13.5" font-weight="700">代表生产模型 6 线程 CPU 推理延迟演进 (对数坐标 ms，越短越快)</text>
+
+  <rect x="610" y="89" width="14" height="10" rx="2" fill="#484f58"/>
+  <text x="629" y="98" fill="#8b949e" font-family="-apple-system, BlinkMacSystemFont, 'Noto Sans CJK SC', 'Noto Sans CJK HK', 'Microsoft YaHei', sans-serif" font-size="10.5">重构前基线 (含 Erf/IN 或冗余层)</text>
+  <rect x="796" y="89" width="14" height="10" rx="2" fill="#3fb950"/>
+  <text x="815" y="98" fill="#e6edf3" font-family="-apple-system, BlinkMacSystemFont, 'Noto Sans CJK SC', 'Noto Sans CJK HK', 'Microsoft YaHei', sans-serif" font-size="10.5">现役纯 FP32 模型</text>
+
+  <line x1="234.0" y1="118" x2="234.0" y2="266" stroke="#30363d" stroke-width="1.2"/>
+  <line x1="234.0" y1="118" x2="234.0" y2="266" stroke="#21262d" stroke-width="1" stroke-dasharray="2,2"/><text x="234.0" y="279" text-anchor="middle" fill="#8b949e" font-family="'JetBrains Mono', 'Fira Code', monospace" font-size="9.5">1 ms</text><line x1="329.9" y1="118" x2="329.9" y2="266" stroke="#21262d" stroke-width="1" stroke-dasharray="2,2"/><text x="329.9" y="279" text-anchor="middle" fill="#8b949e" font-family="'JetBrains Mono', 'Fira Code', monospace" font-size="9.5">5 ms</text><line x1="412.5" y1="118" x2="412.5" y2="266" stroke="#21262d" stroke-width="1" stroke-dasharray="2,2"/><text x="412.5" y="279" text-anchor="middle" fill="#8b949e" font-family="'JetBrains Mono', 'Fira Code', monospace" font-size="9.5">20 ms</text><line x1="508.4" y1="118" x2="508.4" y2="266" stroke="#21262d" stroke-width="1" stroke-dasharray="2,2"/><text x="508.4" y="279" text-anchor="middle" fill="#8b949e" font-family="'JetBrains Mono', 'Fira Code', monospace" font-size="9.5">100 ms</text><line x1="604.4" y1="118" x2="604.4" y2="266" stroke="#21262d" stroke-width="1" stroke-dasharray="2,2"/><text x="604.4" y="279" text-anchor="middle" fill="#8b949e" font-family="'JetBrains Mono', 'Fira Code', monospace" font-size="9.5">500 ms</text><line x1="711.1" y1="118" x2="711.1" y2="266" stroke="#21262d" stroke-width="1" stroke-dasharray="2,2"/><text x="711.1" y="279" text-anchor="middle" fill="#8b949e" font-family="'JetBrains Mono', 'Fira Code', monospace" font-size="9.5">3000 ms</text>
+  
+    <text x="222" y="134" text-anchor="end" fill="#e6edf3" font-family="'JetBrains Mono', 'Fira Code', monospace" font-size="11" font-weight="700">body_parser</text>
+    <text x="222" y="147" text-anchor="end" fill="#8b949e" font-family="-apple-system, BlinkMacSystemFont, 'Noto Sans CJK SC', 'Noto Sans CJK HK', 'Microsoft YaHei', sans-serif" font-size="9.5">全身 29+4 解析 (Erf 35→0)</text>
+    <rect x="234.0" y="124" width="474.9" height="11" rx="3" fill="#484f58" fill-opacity="0.85"/>
+    <text x="714.9" y="133" fill="#8b949e" font-family="'JetBrains Mono', 'Fira Code', monospace" font-size="9.5">2888 ms</text>
+    <rect x="234.0" y="138" width="306.5" height="12" rx="3" fill="#58a6ff"/>
+    <text x="546.5" y="148" fill="#e6edf3" font-family="'JetBrains Mono', 'Fira Code', monospace" font-size="10" font-weight="700">171.4 ms</text>
+    <rect x="786" y="125" width="142" height="24" rx="12" fill="#1f242d" stroke="#58a6ff" stroke-width="1.2"/>
+    <text x="857" y="141" text-anchor="middle" fill="#58a6ff" font-family="'JetBrains Mono', 'Fira Code', monospace" font-size="10.2" font-weight="700">16.8× · mIoU 0.8517</text>
+    
+    <text x="222" y="170" text-anchor="end" fill="#e6edf3" font-family="'JetBrains Mono', 'Fira Code', monospace" font-size="11" font-weight="700">clothes_wrinkle_repair</text>
+    <text x="222" y="183" text-anchor="end" fill="#8b949e" font-family="-apple-system, BlinkMacSystemFont, 'Noto Sans CJK SC', 'Noto Sans CJK HK', 'Microsoft YaHei', sans-serif" font-size="9.5">服装去褶修复 (46.6→8.2 MiB)</text>
+    <rect x="234.0" y="160" width="178.6" height="11" rx="3" fill="#484f58" fill-opacity="0.85"/>
+    <text x="418.6" y="169" fill="#8b949e" font-family="'JetBrains Mono', 'Fira Code', monospace" font-size="9.5">20.0 ms</text>
+    <rect x="234.0" y="174" width="44.2" height="12" rx="3" fill="#3fb950"/>
+    <text x="284.2" y="184" fill="#e6edf3" font-family="'JetBrains Mono', 'Fira Code', monospace" font-size="10" font-weight="700">2.1 ms</text>
+    <rect x="786" y="161" width="142" height="24" rx="12" fill="#1f242d" stroke="#3fb950" stroke-width="1.2"/>
+    <text x="857" y="177" text-anchor="middle" fill="#3fb950" font-family="'JetBrains Mono', 'Fira Code', monospace" font-size="10.2" font-weight="700">9.5× · cos 0.8972</text>
+    
+    <text x="222" y="206" text-anchor="end" fill="#e6edf3" font-family="'JetBrains Mono', 'Fira Code', monospace" font-size="11" font-weight="700">clavicle_enhance</text>
+    <text x="222" y="219" text-anchor="end" fill="#8b949e" font-family="-apple-system, BlinkMacSystemFont, 'Noto Sans CJK SC', 'Noto Sans CJK HK', 'Microsoft YaHei', sans-serif" font-size="9.5">锁骨增强精修 (纯 FP32 RegNet)</text>
+    <rect x="234.0" y="196" width="249.5" height="11" rx="3" fill="#484f58" fill-opacity="0.85"/>
+    <text x="489.5" y="205" fill="#8b949e" font-family="'JetBrains Mono', 'Fira Code', monospace" font-size="9.5">65.8 ms</text>
+    <rect x="234.0" y="210" width="119.8" height="12" rx="3" fill="#a371f7"/>
+    <text x="359.8" y="220" fill="#e6edf3" font-family="'JetBrains Mono', 'Fira Code', monospace" font-size="10" font-weight="700">7.46 ms</text>
+    <rect x="786" y="197" width="142" height="24" rx="12" fill="#1f242d" stroke="#a371f7" stroke-width="1.2"/>
+    <text x="857" y="213" text-anchor="middle" fill="#a371f7" font-family="'JetBrains Mono', 'Fira Code', monospace" font-size="10.2" font-weight="700">8.8× · L2 7/7 PASS</text>
+    
+    <text x="222" y="242" text-anchor="end" fill="#e6edf3" font-family="'JetBrains Mono', 'Fira Code', monospace" font-size="11" font-weight="700">clothes_wrinkle_guide</text>
+    <text x="222" y="255" text-anchor="end" fill="#8b949e" font-family="-apple-system, BlinkMacSystemFont, 'Noto Sans CJK SC', 'Noto Sans CJK HK', 'Microsoft YaHei', sans-serif" font-size="9.5">服装去褶引导 (三路结构场)</text>
+    <rect x="234.0" y="232" width="304.2" height="11" rx="3" fill="#484f58" fill-opacity="0.85"/>
+    <text x="544.2" y="241" fill="#8b949e" font-family="'JetBrains Mono', 'Fira Code', monospace" font-size="9.5">164.9 ms</text>
+    <rect x="234.0" y="246" width="176.1" height="12" rx="3" fill="#d29922"/>
+    <text x="416.1" y="256" fill="#e6edf3" font-family="'JetBrains Mono', 'Fira Code', monospace" font-size="10" font-weight="700">19.2 ms</text>
+    <rect x="786" y="233" width="142" height="24" rx="12" fill="#1f242d" stroke="#d29922" stroke-width="1.2"/>
+    <text x="857" y="249" text-anchor="middle" fill="#d29922" font-family="'JetBrains Mono', 'Fira Code', monospace" font-size="10.2" font-weight="700">8.6× · L2 7/7 PASS</text>
+    
+
+  <!-- ==================== BOTTOM CARD ==================== -->
+  <rect x="18" y="302" width="924" height="214" rx="10" fill="#161b22" stroke="#30363d" stroke-width="1.2"/>
+  <text x="34" y="325" fill="#e6edf3" font-family="-apple-system, BlinkMacSystemFont, 'Noto Sans CJK SC', 'Noto Sans CJK HK', 'Microsoft YaHei', sans-serif" font-size="13.5" font-weight="700">模型研发到生产准入的五阶闭环门禁 (model_registry.sqlite 6 表全链路留痕)</text>
+  <text x="926" y="325" text-anchor="end" fill="#8b949e" font-family="'JetBrains Mono', 'Fira Code', monospace" font-size="10">hygiene_pass==1 &amp;&amp; verdict=='PASS' &amp;&amp; open_P0==0</text>
+
+  
+    <rect x="30" y="338" width="166" height="118" rx="8" fill="#1f242d" stroke="#58a6ff" stroke-width="1.3"/>
+    <rect x="40" y="347" width="64" height="17" rx="4" fill="#58a6ff" fill-opacity="0.18" stroke="#58a6ff" stroke-width="0.8"/>
+    <text x="72" y="359" text-anchor="middle" fill="#58a6ff" font-family="'JetBrains Mono', 'Fira Code', monospace" font-size="9.2" font-weight="700">STAGE 01</text>
+    <text x="40" y="376" fill="#e6edf3" font-family="-apple-system, BlinkMacSystemFont, 'Noto Sans CJK SC', 'Noto Sans CJK HK', 'Microsoft YaHei', sans-serif" font-size="11.3" font-weight="700">开训前 4 项硬自检</text>
+    <text x="40" y="392" fill="#8b949e" font-family="-apple-system, BlinkMacSystemFont, 'Noto Sans CJK SC', 'Noto Sans CJK HK', 'Microsoft YaHei', sans-serif" font-size="9.7">• 色序 RGB/BGR 实证探针</text><text x="40" y="408" fill="#8b949e" font-family="-apple-system, BlinkMacSystemFont, 'Noto Sans CJK SC', 'Noto Sans CJK HK', 'Microsoft YaHei', sans-serif" font-size="9.7">• Oracle 恒等自检损失 ≈ 0</text><text x="40" y="424" fill="#8b949e" font-family="-apple-system, BlinkMacSystemFont, 'Noto Sans CJK SC', 'Noto Sans CJK HK', 'Microsoft YaHei', sans-serif" font-size="9.7">• Step-0 各分项梯度平衡</text><text x="40" y="440" fill="#8b949e" font-family="-apple-system, BlinkMacSystemFont, 'Noto Sans CJK SC', 'Noto Sans CJK HK', 'Microsoft YaHei', sans-serif" font-size="9.7">• 四联靶点拼图防掩码裁零</text>
+    <line x1="196" y1="397.0" x2="208" y2="397.0" stroke="#58a6ff" stroke-width="1.5" marker-end="url(#arr2Blu)"/>
+    <rect x="211" y="338" width="166" height="118" rx="8" fill="#1f242d" stroke="#d29922" stroke-width="1.3"/>
+    <rect x="221" y="347" width="64" height="17" rx="4" fill="#d29922" fill-opacity="0.18" stroke="#d29922" stroke-width="0.8"/>
+    <text x="253" y="359" text-anchor="middle" fill="#d29922" font-family="'JetBrains Mono', 'Fira Code', monospace" font-size="9.2" font-weight="700">STAGE 02</text>
+    <text x="221" y="376" fill="#e6edf3" font-family="-apple-system, BlinkMacSystemFont, 'Noto Sans CJK SC', 'Noto Sans CJK HK', 'Microsoft YaHei', sans-serif" font-size="11.3" font-weight="700">每 4 轮 EMA 防塌缩早检</text>
+    <text x="221" y="392" fill="#8b949e" font-family="-apple-system, BlinkMacSystemFont, 'Noto Sans CJK SC', 'Noto Sans CJK HK', 'Microsoft YaHei', sans-serif" font-size="9.7">• 不中断导出 epXX_ema</text><text x="221" y="408" fill="#8b949e" font-family="-apple-system, BlinkMacSystemFont, 'Noto Sans CJK SC', 'Noto Sans CJK HK', 'Microsoft YaHei', sans-serif" font-size="9.7">• 全量跑专属 50 + 191 图</text><text x="221" y="424" fill="#8b949e" font-family="-apple-system, BlinkMacSystemFont, 'Noto Sans CJK SC', 'Noto Sans CJK HK', 'Microsoft YaHei', sans-serif" font-size="9.7">• 禁抽样；监控实拍幅值比</text><text x="221" y="440" fill="#8b949e" font-family="-apple-system, BlinkMacSystemFont, 'Noto Sans CJK SC', 'Noto Sans CJK HK', 'Microsoft YaHei', sans-serif" font-size="9.7">• 异常即刻预警调参止损</text>
+    <line x1="377" y1="397.0" x2="389" y2="397.0" stroke="#58a6ff" stroke-width="1.5" marker-end="url(#arr2Blu)"/>
+    <rect x="392" y="338" width="166" height="118" rx="8" fill="#1f242d" stroke="#a371f7" stroke-width="1.3"/>
+    <rect x="402" y="347" width="64" height="17" rx="4" fill="#a371f7" fill-opacity="0.18" stroke="#a371f7" stroke-width="0.8"/>
+    <text x="434" y="359" text-anchor="middle" fill="#a371f7" font-family="'JetBrains Mono', 'Fira Code', monospace" font-size="9.2" font-weight="700">STAGE 03</text>
+    <text x="402" y="376" fill="#e6edf3" font-family="-apple-system, BlinkMacSystemFont, 'Noto Sans CJK SC', 'Noto Sans CJK HK', 'Microsoft YaHei', sans-serif" font-size="11.3" font-weight="700">Layer 1 裸模型定量主评</text>
+    <text x="402" y="392" fill="#8b949e" font-family="-apple-system, BlinkMacSystemFont, 'Noto Sans CJK SC', 'Noto Sans CJK HK', 'Microsoft YaHei', sans-serif" font-size="9.7">• 专属 50 图 N&gt;=15 硬门禁</text><text x="402" y="408" fill="#8b949e" font-family="-apple-system, BlinkMacSystemFont, 'Noto Sans CJK SC', 'Noto Sans CJK HK', 'Microsoft YaHei', sans-serif" font-size="9.7">• cos&gt;=0.85 · r∈[0.80,1.20]</text><text x="402" y="424" fill="#8b949e" font-family="-apple-system, BlinkMacSystemFont, 'Noto Sans CJK SC', 'Noto Sans CJK HK', 'Microsoft YaHei', sans-serif" font-size="9.7">• FP%&lt;=1.5% · DC&lt;=0.10u8</text><text x="402" y="440" fill="#8b949e" font-family="-apple-system, BlinkMacSystemFont, 'Noto Sans CJK SC', 'Noto Sans CJK HK', 'Microsoft YaHei', sans-serif" font-size="9.7">• Erf=BN=IN=0 · ORT&lt;1e-4</text>
+    <line x1="558" y1="397.0" x2="570" y2="397.0" stroke="#58a6ff" stroke-width="1.5" marker-end="url(#arr2Blu)"/>
+    <rect x="573" y="338" width="166" height="118" rx="8" fill="#1f242d" stroke="#e83e6b" stroke-width="1.3"/>
+    <rect x="583" y="347" width="64" height="17" rx="4" fill="#e83e6b" fill-opacity="0.18" stroke="#e83e6b" stroke-width="0.8"/>
+    <text x="615" y="359" text-anchor="middle" fill="#e83e6b" font-family="'JetBrains Mono', 'Fira Code', monospace" font-size="9.2" font-weight="700">STAGE 04</text>
+    <text x="583" y="376" fill="#e6edf3" font-family="-apple-system, BlinkMacSystemFont, 'Noto Sans CJK SC', 'Noto Sans CJK HK', 'Microsoft YaHei', sans-serif" font-size="11.3" font-weight="700">Layer 2 Rust 实机闭环</text>
+    <text x="583" y="392" fill="#8b949e" font-family="-apple-system, BlinkMacSystemFont, 'Noto Sans CJK SC', 'Noto Sans CJK HK', 'Microsoft YaHei', sans-serif" font-size="9.7">• 真实 pm-sdk + wgpu 管线</text><text x="583" y="408" fill="#8b949e" font-family="-apple-system, BlinkMacSystemFont, 'Noto Sans CJK SC', 'Noto Sans CJK HK', 'Microsoft YaHei', sans-serif" font-size="9.7">• 实拍 RAW + 最差 Top-5</text><text x="583" y="424" fill="#8b949e" font-family="-apple-system, BlinkMacSystemFont, 'Noto Sans CJK SC', 'Noto Sans CJK HK', 'Microsoft YaHei', sans-serif" font-size="9.7">• 保护区零破坏 (0.0 u8)</text><text x="583" y="440" fill="#8b949e" font-family="-apple-system, BlinkMacSystemFont, 'Noto Sans CJK SC', 'Noto Sans CJK HK', 'Microsoft YaHei', sans-serif" font-size="9.7">• 视口与分块导出像素一致</text>
+    <line x1="739" y1="397.0" x2="751" y2="397.0" stroke="#58a6ff" stroke-width="1.5" marker-end="url(#arr2Blu)"/>
+    <rect x="754" y="338" width="166" height="118" rx="8" fill="#1f242d" stroke="#3fb950" stroke-width="1.3"/>
+    <rect x="764" y="347" width="64" height="17" rx="4" fill="#3fb950" fill-opacity="0.18" stroke="#3fb950" stroke-width="0.8"/>
+    <text x="796" y="359" text-anchor="middle" fill="#3fb950" font-family="'JetBrains Mono', 'Fira Code', monospace" font-size="9.2" font-weight="700">STAGE 05</text>
+    <text x="764" y="376" fill="#e6edf3" font-family="-apple-system, BlinkMacSystemFont, 'Noto Sans CJK SC', 'Noto Sans CJK HK', 'Microsoft YaHei', sans-serif" font-size="11.3" font-weight="700">promote_model 门禁上线</text>
+    <text x="764" y="392" fill="#8b949e" font-family="-apple-system, BlinkMacSystemFont, 'Noto Sans CJK SC', 'Noto Sans CJK HK', 'Microsoft YaHei', sans-serif" font-size="9.7">• 校验 PASS + 0 未闭环 P0</text><text x="764" y="408" fill="#8b949e" font-family="-apple-system, BlinkMacSystemFont, 'Noto Sans CJK SC', 'Noto Sans CJK HK', 'Microsoft YaHei', sans-serif" font-size="9.7">• 自动备份旧权重支持回滚</text><text x="764" y="424" fill="#8b949e" font-family="-apple-system, BlinkMacSystemFont, 'Noto Sans CJK SC', 'Noto Sans CJK HK', 'Microsoft YaHei', sans-serif" font-size="9.7">• 原子更新清单 SHA-256</text><text x="764" y="440" fill="#8b949e" font-family="-apple-system, BlinkMacSystemFont, 'Noto Sans CJK SC', 'Noto Sans CJK HK', 'Microsoft YaHei', sans-serif" font-size="9.7">• 落账 deployments 审计表</text>
+    
+
+  <!-- Early Stop-Loss Feedback Loop: Stage 02 bottom (x=368) -> down to y=486 -> left to x=62 -> up to Stage 01 bottom (y=459) -->
+  <path d="M 368 456 L 368 486 L 62 486 L 62 460" fill="none" stroke="#d29922" stroke-width="1.5" stroke-dasharray="4,3" marker-end="url(#arr2Amb)"/>
+  <rect x="82" y="473" width="356" height="25" rx="12.5" fill="#161b22" stroke="#d29922" stroke-width="1.1"/>
+  <text x="260" y="489" text-anchor="middle" fill="#d29922" font-family="-apple-system, BlinkMacSystemFont, 'Noto Sans CJK SC', 'Noto Sans CJK HK', 'Microsoft YaHei', sans-serif" font-size="9.5" font-weight="700">早检塌缩预警 (50图 r≈0.85+ 但 191图 cos&gt;=0.70, r&lt;0.50) → 止损调参</text>
+
+  <!-- 6-Table Registry Lineage Pill -->
+  <rect x="450" y="473" width="474" height="25" rx="12.5" fill="#1f242d" stroke="#30363d" stroke-width="1"/>
+  <text x="687" y="489" text-anchor="middle" fill="#8b949e" font-family="'JetBrains Mono', 'Fira Code', monospace" font-size="9.2">models → model_runs → model_artifacts → eval_records ↔ model_issues → deployments</text>
+</svg>

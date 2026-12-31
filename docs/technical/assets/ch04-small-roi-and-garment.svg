@@ -1,0 +1,170 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 560" width="960" height="560">
+  <defs>
+    <marker id="arr-b" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 0 1.5 L 8.5 5 L 0 8.5 z" fill="#58a6ff"/>
+    </marker>
+    <marker id="arr-g" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 0 1.5 L 8.5 5 L 0 8.5 z" fill="#3fb950"/>
+    </marker>
+    <marker id="arr-p" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 0 1.5 L 8.5 5 L 0 8.5 z" fill="#a371f7"/>
+    </marker>
+    <marker id="arr-a" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 0 1.5 L 8.5 5 L 0 8.5 z" fill="#d29922"/>
+    </marker>
+    <pattern id="pad-stripe" width="8" height="8" patternUnits="userSpaceOnUse" patternTransform="rotate(45)">
+      <line x1="0" y1="0" x2="0" y2="8" stroke="#8b949e" stroke-width="1.4" stroke-opacity="0.25"/>
+    </pattern>
+  </defs>
+
+  <!-- Outer Dark Frame -->
+  <rect width="960" height="560" rx="14" fill="#0d1117" stroke="#30363d" stroke-width="1.5"/>
+
+  <!-- Main Header -->
+  <text x="28" y="34" fill="#e6edf3" font-family="-apple-system, BlinkMacSystemFont, 'Noto Sans CJK SC', 'Noto Sans CJK HK', 'Microsoft YaHei', sans-serif" font-size="17" font-weight="700">自适应局部高分重解析：远景小人物 (&lt; 35%) 自动放大与四边触边非对称外扩</text>
+  <text x="28" y="55" fill="#8b949e" font-family="-apple-system, BlinkMacSystemFont, 'Noto Sans CJK SC', 'Noto Sans CJK HK', 'Microsoft YaHei', sans-serif" font-size="12">突破全图固定缩放瓶颈：远景单人自动聚焦 D-FINE 局部框获 3×–5× 分辨率增益，越界礼服/头冠按需连通补齐</text>
+
+  <!-- ==================== LEFT CARD: SMALL ROI AUTO-ZOOM ==================== -->
+  <rect x="24" y="70" width="446" height="404" rx="10" fill="#161b22" stroke="#30363d" stroke-width="1.2"/>
+  <rect x="38" y="83" width="262" height="24" rx="6" fill="#58a6ff" fill-opacity="0.16" stroke="#58a6ff" stroke-width="1"/>
+  <text x="48" y="99" fill="#58a6ff" font-family="-apple-system, BlinkMacSystemFont, 'Noto Sans CJK SC', 'Noto Sans CJK HK', 'Microsoft YaHei', sans-serif" font-size="12.2" font-weight="700">Stage A · 单人远景 (&lt; 35% 画幅) 自动放大</text>
+  <text x="454" y="99" text-anchor="end" fill="#8b949e" font-family="'JetBrains Mono', 'SFMono-Regular', Consolas, 'Liberation Mono', monospace" font-size="9.8">should_crop_single_person</text>
+
+  <!-- Wide Scenic Landscape Frame -->
+  <rect x="38" y="118" width="244" height="172" rx="7" fill="#1f242d" stroke="#30363d" stroke-width="1.2"/>
+  <text x="48" y="135" fill="#e6edf3" font-family="-apple-system, BlinkMacSystemFont, 'Noto Sans CJK SC', 'Noto Sans CJK HK', 'Microsoft YaHei', sans-serif" font-size="10.2" font-weight="600">广角风光原图 (代理长边 2048px)</text>
+  <!-- Mountains & horizon silhouette -->
+  <path d="M 38 228 L 88 184 L 132 214 L 194 166 L 252 212 L 282 194 L 282 228 Z" fill="#0d1117" fill-opacity="0.45"/>
+  <line x1="38" y1="228" x2="282" y2="228" stroke="#30363d" stroke-width="1"/>
+  <text x="48" y="156" fill="#8b949e" font-family="-apple-system, BlinkMacSystemFont, 'Noto Sans CJK SC', 'Noto Sans CJK HK', 'Microsoft YaHei', sans-serif" font-size="9.8">91% 像素属天空/远山背景，全图直缩</text>
+  <text x="48" y="170" fill="#8b949e" font-family="-apple-system, BlinkMacSystemFont, 'Noto Sans CJK SC', 'Noto Sans CJK HK', 'Microsoft YaHei', sans-serif" font-size="9.8">会导致远景人物严重欠采样</text>
+
+  <!-- Tiny Lone Subject (< 35% area, ~9% shown) -->
+  <rect x="136" y="188" width="46" height="82" rx="3" fill="#58a6ff" fill-opacity="0.15" stroke="#58a6ff" stroke-width="1.6"/>
+  <rect x="140" y="194" width="38" height="70" rx="2" fill="none" stroke="#3fb950" stroke-width="1" stroke-dasharray="2 2"/>
+  <circle cx="159" cy="206" r="5.5" fill="#58a6ff"/>
+  <path d="M 151 214 L 167 214 L 172 246 L 165 262 L 153 262 L 146 246 Z" fill="#58a6ff" fill-opacity="0.72"/>
+  <text x="159" y="283" text-anchor="middle" fill="#58a6ff" font-family="'JetBrains Mono', 'SFMono-Regular', Consolas, 'Liberation Mono', monospace" font-size="9.5" font-weight="600">占比 ≈ 9% (&lt;35%)</text>
+
+  <!-- Zoom Projection Lines to High-Res Model Input -->
+  <line x1="182" y1="188" x2="322" y2="122" stroke="#58a6ff" stroke-width="1.3" stroke-dasharray="4 3"/>
+  <line x1="182" y1="270" x2="322" y2="286" stroke="#58a6ff" stroke-width="1.3" stroke-dasharray="4 3"/>
+  <path d="M 286 204 L 316 204" fill="none" stroke="#58a6ff" stroke-width="2" marker-end="url(#arr-b)"/>
+
+  <!-- Target 768x1024 Tensor Box -->
+  <rect x="322" y="118" width="132" height="172" rx="7" fill="#1f242d" stroke="#58a6ff" stroke-width="1.6"/>
+  <!-- Letterbox side padding -->
+  <rect x="324" y="120" width="19" height="168" rx="4" fill="url(#pad-stripe)"/>
+  <rect x="433" y="120" width="19" height="168" rx="4" fill="url(#pad-stripe)"/>
+  <!-- Zoomed crisp subject occupying full height -->
+  <circle cx="388" cy="154" r="13.5" fill="#58a6ff" fill-opacity="0.35" stroke="#58a6ff" stroke-width="1.8"/>
+  <path d="M 369 172 L 407 172 L 419 236 L 405 265 L 371 265 L 357 236 Z" fill="#58a6ff" fill-opacity="0.32" stroke="#58a6ff" stroke-width="1.8"/>
+  <text x="388" y="135" text-anchor="middle" fill="#e6edf3" font-family="'JetBrains Mono', 'SFMono-Regular', Consolas, 'Liberation Mono', monospace" font-size="10" font-weight="700">768×1024 输入</text>
+  <text x="388" y="282" text-anchor="middle" fill="#3fb950" font-family="-apple-system, BlinkMacSystemFont, 'Noto Sans CJK SC', 'Noto Sans CJK HK', 'Microsoft YaHei', sans-serif" font-size="10" font-weight="600">3×–5× 等效像素增益</text>
+
+  <!-- Effective Pixel Density Comparison & Gate Rules -->
+  <rect x="38" y="302" width="416" height="160" rx="7" fill="#1f242d" stroke="#30363d" stroke-width="1"/>
+  <text x="52" y="322" fill="#e6edf3" font-family="-apple-system, BlinkMacSystemFont, 'Noto Sans CJK SC', 'Noto Sans CJK HK', 'Microsoft YaHei', sans-serif" font-size="11.5" font-weight="700">人物有效采样分辨率对比与安全门控 (body_parser.rs)</text>
+
+  <!-- Bar 1: Full-frame naive -->
+  <text x="52" y="344" fill="#8b949e" font-family="-apple-system, BlinkMacSystemFont, 'Noto Sans CJK SC', 'Noto Sans CJK HK', 'Microsoft YaHei', sans-serif" font-size="10.5">全图直缩</text>
+  <rect x="108" y="333" width="56" height="14" rx="3" fill="#e83e6b" fill-opacity="0.72"/>
+  <text x="172" y="344" fill="#e83e6b" font-family="-apple-system, BlinkMacSystemFont, 'Noto Sans CJK SC', 'Noto Sans CJK HK', 'Microsoft YaHei', sans-serif" font-size="10.2">仅 ~120×240 px（五官、手指、鞋袜糊连）</text>
+
+  <!-- Bar 2: Auto-zoom ROI (fits cleanly inside x <= 444!) -->
+  <text x="52" y="366" fill="#e6edf3" font-family="-apple-system, BlinkMacSystemFont, 'Noto Sans CJK SC', 'Noto Sans CJK HK', 'Microsoft YaHei', sans-serif" font-size="10.5" font-weight="600">ROI 放大</text>
+  <rect x="108" y="355" width="184" height="14" rx="3" fill="#3fb950" fill-opacity="0.86"/>
+  <text x="300" y="366" fill="#3fb950" font-family="-apple-system, BlinkMacSystemFont, 'Noto Sans CJK SC', 'Noto Sans CJK HK', 'Microsoft YaHei', sans-serif" font-size="10.2" font-weight="600">满血 768×1024 → 384×512</text>
+
+  <line x1="52" y1="379" x2="440" y2="379" stroke="#30363d" stroke-width="1"/>
+  <text x="52" y="399" fill="#8b949e" font-family="-apple-system, BlinkMacSystemFont, 'Noto Sans CJK SC', 'Noto Sans CJK HK', 'Microsoft YaHei', sans-serif" font-size="10.4">• <tspan fill="#e6edf3" font-weight="600">触发门控</tspan>：唯一主体，且姿态框与服饰框宽高 ≥ 16 px、面积占比均 &lt; 35%</text>
+  <text x="52" y="419" fill="#8b949e" font-family="-apple-system, BlinkMacSystemFont, 'Noto Sans CJK SC', 'Noto Sans CJK HK', 'Microsoft YaHei', sans-serif" font-size="10.4">• <tspan fill="#e6edf3" font-weight="600">零补边污染</tspan>：四周各扩 8% 等比缩放，逆投影抽头严格钳制于非补边有效区</text>
+  <text x="52" y="439" fill="#8b949e" font-family="-apple-system, BlinkMacSystemFont, 'Noto Sans CJK SC', 'Noto Sans CJK HK', 'Microsoft YaHei', sans-serif" font-size="10.4">• <tspan fill="#e6edf3" font-weight="600">多人防吞并</tspan>：多脸合照严禁单骨架退回全图框，防止远景路人吞并前景主角</text>
+
+  <!-- ==================== RIGHT CARD: 4-EDGE GARMENT EXPANSION ==================== -->
+  <rect x="490" y="70" width="446" height="404" rx="10" fill="#161b22" stroke="#30363d" stroke-width="1.2"/>
+  <rect x="504" y="83" width="286" height="24" rx="6" fill="#a371f7" fill-opacity="0.18" stroke="#a371f7" stroke-width="1"/>
+  <text x="516" y="99" fill="#a371f7" font-family="-apple-system, BlinkMacSystemFont, 'Noto Sans CJK SC', 'Noto Sans CJK HK', 'Microsoft YaHei', sans-serif" font-size="12.5" font-weight="700">Stage B · 四边触边游程扫描与非对称补解析</text>
+  <text x="920" y="99" text-anchor="end" fill="#8b949e" font-family="'JetBrains Mono', 'SFMono-Regular', Consolas, 'Liberation Mono', monospace" font-size="10.5">garment.rs</text>
+
+  <!-- Right Geometric Canvas -->
+  <rect x="504" y="118" width="418" height="260" rx="7" fill="#1f242d" stroke="#30363d" stroke-width="1.2"/>
+
+  <!-- Outer Expanded Rect (expanded_rect) -->
+  <rect x="530" y="132" width="366" height="232" rx="6" fill="#a371f7" fill-opacity="0.07" stroke="#a371f7" stroke-width="1.6" stroke-dasharray="6 4"/>
+  <text x="540" y="148" fill="#a371f7" font-family="'JetBrains Mono', 'SFMono-Regular', Consolas, 'Liberation Mono', monospace" font-size="10" font-weight="700">expanded_rect (二次补解析域)</text>
+
+  <!-- Inner Original Pose Crop (orig_rect: x=638..788, y=176..278) -->
+  <rect x="638" y="176" width="150" height="102" rx="4" fill="#58a6ff" fill-opacity="0.10" stroke="#58a6ff" stroke-width="1.8"/>
+  <!-- Inner Feather Protection Band (fade = max((x1-x0)/12, 1)) -->
+  <rect x="647" y="184" width="132" height="86" rx="3" fill="none" stroke="#3fb950" stroke-width="1" stroke-dasharray="3 2" stroke-opacity="0.78"/>
+
+  <!-- Bride Silhouette extending across all 4 borders! -->
+  <path d="M 695 176 L 702 146 L 713 156 L 724 146 L 731 176 Z" fill="#d29922" fill-opacity="0.45" stroke="#d29922" stroke-width="1.5"/>
+  <circle cx="713" cy="196" r="13" fill="#161b22" stroke="#e6edf3" stroke-width="1.6"/>
+  <path d="M 695 212 L 731 212 L 748 278 L 678 278 Z" fill="#58a6ff" fill-opacity="0.32" stroke="#58a6ff" stroke-width="1.4"/>
+  <path d="M 695 215 L 564 232 L 570 252 L 688 242 Z" fill="#a371f7" fill-opacity="0.34" stroke="#a371f7" stroke-width="1.5"/>
+  <path d="M 731 215 L 856 232 L 850 252 L 738 242 Z" fill="#a371f7" fill-opacity="0.34" stroke="#a371f7" stroke-width="1.5"/>
+  <path d="M 678 278 L 748 278 L 826 346 L 598 346 Z" fill="#a371f7" fill-opacity="0.32" stroke="#a371f7" stroke-width="1.6"/>
+
+  <!-- Unconnected bystander garment blob strictly inside expanded_rect (REJECTED by BFS!) -->
+  <path d="M 838 294 C 854 288, 876 298, 878 324 L 836 324 Z" fill="#e83e6b" fill-opacity="0.22" stroke="#e83e6b" stroke-width="1.3" stroke-dasharray="3 2"/>
+  <text x="857" y="284" text-anchor="middle" fill="#e83e6b" font-family="-apple-system, BlinkMacSystemFont, 'Noto Sans CJK SC', 'Noto Sans CJK HK', 'Microsoft YaHei', sans-serif" font-size="9.2" font-weight="600">旁人断连衣角</text>
+  <text x="857" y="338" text-anchor="middle" fill="#e83e6b" font-family="-apple-system, BlinkMacSystemFont, 'Noto Sans CJK SC', 'Noto Sans CJK HK', 'Microsoft YaHei', sans-serif" font-size="8.8">(BFS 不可达剔除)</text>
+
+  <!-- Highlighted Clipped Run-Length Seed Segments on the 4 Borders of orig_rect -->
+  <line x1="693" y1="176" x2="733" y2="176" stroke="#d29922" stroke-width="3.5"/>
+  <line x1="676" y1="278" x2="750" y2="278" stroke="#d29922" stroke-width="3.5"/>
+  <line x1="638" y1="218" x2="638" y2="248" stroke="#d29922" stroke-width="3.5"/>
+  <line x1="788" y1="218" x2="788" y2="248" stroke="#d29922" stroke-width="3.5"/>
+
+  <!-- 4 Asymmetric Expansion Arrows & Exact Formulas -->
+  <!-- Top: +ceil(h/3) -->
+  <line x1="756" y1="174" x2="756" y2="140" stroke="#d29922" stroke-width="1.6" marker-end="url(#arr-a)"/>
+  <rect x="764" y="140" width="120" height="26" rx="4" fill="#0d1117" fill-opacity="0.92" stroke="#d29922" stroke-width="0.9"/>
+  <text x="824" y="152" text-anchor="middle" fill="#d29922" font-family="'JetBrains Mono', 'SFMono-Regular', Consolas, 'Liberation Mono', monospace" font-size="9.5" font-weight="700">上扩 +ceil(h/3)</text>
+  <text x="824" y="163" text-anchor="middle" fill="#8b949e" font-family="-apple-system, BlinkMacSystemFont, 'Noto Sans CJK SC', 'Noto Sans CJK HK', 'Microsoft YaHei', sans-serif" font-size="8.8">连续 ≥ ceil(w/6) 触顶</text>
+
+  <!-- Left: +1.0w (+h/4 bottom) -->
+  <line x1="634" y1="204" x2="542" y2="204" stroke="#a371f7" stroke-width="1.6" marker-end="url(#arr-p)"/>
+  <rect x="542" y="169" width="88" height="27" rx="4" fill="#0d1117" fill-opacity="0.92" stroke="#a371f7" stroke-width="0.9"/>
+  <text x="586" y="181" text-anchor="middle" fill="#a371f7" font-family="'JetBrains Mono', 'SFMono-Regular', Consolas, 'Liberation Mono', monospace" font-size="9.5" font-weight="700">左扩 +1.0w</text>
+  <text x="586" y="192" text-anchor="middle" fill="#8b949e" font-family="-apple-system, BlinkMacSystemFont, 'Noto Sans CJK SC', 'Noto Sans CJK HK', 'Microsoft YaHei', sans-serif" font-size="8.8">下联动 +h/4</text>
+
+  <!-- Right: +1.0w (+h/4 bottom) -->
+  <line x1="792" y1="204" x2="884" y2="204" stroke="#a371f7" stroke-width="1.6" marker-end="url(#arr-p)"/>
+  <rect x="796" y="170" width="88" height="26" rx="4" fill="#0d1117" fill-opacity="0.92" stroke="#a371f7" stroke-width="0.9"/>
+  <text x="840" y="182" text-anchor="middle" fill="#a371f7" font-family="'JetBrains Mono', 'SFMono-Regular', Consolas, 'Liberation Mono', monospace" font-size="9.5" font-weight="700">右扩 +1.0w</text>
+  <text x="840" y="193" text-anchor="middle" fill="#8b949e" font-family="-apple-system, BlinkMacSystemFont, 'Noto Sans CJK SC', 'Noto Sans CJK HK', 'Microsoft YaHei', sans-serif" font-size="8.8">连续 ≥ ceil(h/6)</text>
+
+  <!-- Bottom: +1.0h (+w/3 left & right) -->
+  <line x1="713" y1="282" x2="713" y2="354" stroke="#3fb950" stroke-width="1.8" marker-end="url(#arr-g)"/>
+  <rect x="616" y="302" width="194" height="32" rx="4" fill="#0d1117" fill-opacity="0.92" stroke="#3fb950" stroke-width="1"/>
+  <text x="713" y="316" text-anchor="middle" fill="#3fb950" font-family="'JetBrains Mono', 'SFMono-Regular', Consolas, 'Liberation Mono', monospace" font-size="9.8" font-weight="700">下扩 +1.0h (左右联动 +w/3)</text>
+  <text x="713" y="329" text-anchor="middle" fill="#8b949e" font-family="-apple-system, BlinkMacSystemFont, 'Noto Sans CJK SC', 'Noto Sans CJK HK', 'Microsoft YaHei', sans-serif" font-size="9">Clothes≥0.5 连续 ≥ ceil(w/4) · BFS 生长</text>
+
+  <!-- Right Card Footer Box (padded cleanly inside 418px!) -->
+  <rect x="504" y="390" width="418" height="72" rx="7" fill="#1f242d" stroke="#30363d" stroke-width="1"/>
+  <rect x="504" y="390" width="4" height="72" rx="2" fill="#a371f7"/>
+  <text x="518" y="410" fill="#e6edf3" font-family="-apple-system, BlinkMacSystemFont, 'Noto Sans CJK SC', 'Noto Sans CJK HK', 'Microsoft YaHei', sans-serif" font-size="11.5" font-weight="600">截断边种子四连通 BFS 融合与原框内器官保护</text>
+  <text x="518" y="429" fill="#8b949e" font-family="-apple-system, BlinkMacSystemFont, 'Noto Sans CJK SC', 'Noto Sans CJK HK', 'Microsoft YaHei', sans-serif" font-size="10.1">• 仅从截断边确权像素 (≥128) 向外 BFS 扩展 (alpha≥32)，剔除断连路人衣角</text>
+  <text x="518" y="447" fill="#8b949e" font-family="-apple-system, BlinkMacSystemFont, 'Noto Sans CJK SC', 'Noto Sans CJK HK', 'Microsoft YaHei', sans-serif" font-size="10.1">• 内侧 fade = max((x1−x0)/12, 1) 渐隐过渡，严密保护既有 AllSkin / Hair / AllFace</text>
+
+  <!-- ==================== BOTTOM WORKFLOW PIPELINE BAR ==================== -->
+  <rect x="24" y="486" width="912" height="56" rx="9" fill="#161b22" stroke="#30363d" stroke-width="1.2"/>
+
+  <rect x="38" y="498" width="194" height="32" rx="6" fill="#1f242d" stroke="#58a6ff" stroke-width="1"/>
+  <text x="135" y="518" text-anchor="middle" fill="#e6edf3" font-family="-apple-system, BlinkMacSystemFont, 'Noto Sans CJK SC', 'Noto Sans CJK HK', 'Microsoft YaHei', sans-serif" font-size="11.5" font-weight="600">1. 初始 +8% 姿态框高分推理</text>
+  <line x1="236" y1="514" x2="258" y2="514" stroke="#8b949e" stroke-width="1.5" marker-end="url(#arr-b)"/>
+
+  <rect x="264" y="498" width="204" height="32" rx="6" fill="#1f242d" stroke="#d29922" stroke-width="1"/>
+  <text x="366" y="518" text-anchor="middle" fill="#e6edf3" font-family="-apple-system, BlinkMacSystemFont, 'Noto Sans CJK SC', 'Noto Sans CJK HK', 'Microsoft YaHei', sans-serif" font-size="11.5" font-weight="600">2. 四边非贴界游程触边检测</text>
+  <line x1="472" y1="514" x2="494" y2="514" stroke="#8b949e" stroke-width="1.5" marker-end="url(#arr-a)"/>
+
+  <rect x="500" y="498" width="198" height="32" rx="6" fill="#1f242d" stroke="#a371f7" stroke-width="1"/>
+  <text x="599" y="518" text-anchor="middle" fill="#e6edf3" font-family="-apple-system, BlinkMacSystemFont, 'Noto Sans CJK SC', 'Noto Sans CJK HK', 'Microsoft YaHei', sans-serif" font-size="11.5" font-weight="600">3. 非对称几何外扩二次推理</text>
+  <line x1="702" y1="514" x2="724" y2="514" stroke="#8b949e" stroke-width="1.5" marker-end="url(#arr-g)"/>
+
+  <rect x="730" y="498" width="192" height="32" rx="6" fill="#1f242d" stroke="#3fb950" stroke-width="1"/>
+  <text x="826" y="518" text-anchor="middle" fill="#e6edf3" font-family="-apple-system, BlinkMacSystemFont, 'Noto Sans CJK SC', 'Noto Sans CJK HK', 'Microsoft YaHei', sans-serif" font-size="11.5" font-weight="600">4. 边界种子 BFS + 测地门控融合</text>
+</svg>

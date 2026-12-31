@@ -9,6 +9,12 @@
 
 ## 全栈技术全景图
 
+<p align="center">
+  <img src="technical/assets/ch00-system-panorama.svg" width="100%" alt="PixelMaster Studio 九大核心技术子系统全景图">
+  <br>
+  <sub><i>图 0.1：PixelMaster Studio 全本地场景线性暗房、多模态人像 AI 引擎与底层资源/研发底座全景拓扑。</i></sub>
+</p>
+
 ```mermaid
 flowchart TD
     RAW["双引擎 RAW 与光学色彩 (Ch.2)"] --> GPU["Direct-GPU S0-S7 零回读管线与亿像素分块导出 (Ch.3)"]

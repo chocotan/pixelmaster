@@ -1,0 +1,160 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 748" width="960" height="748">
+  <defs>
+    <marker id="c-blue" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6" markerHeight="6" orient="auto">
+      <path d="M 0 1.5 L 9 5 L 0 8.5 z" fill="#58a6ff"/>
+    </marker>
+    <marker id="c-purple" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6" markerHeight="6" orient="auto">
+      <path d="M 0 1.5 L 9 5 L 0 8.5 z" fill="#a371f7"/>
+    </marker>
+    <marker id="c-green" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6" markerHeight="6" orient="auto">
+      <path d="M 0 1.5 L 9 5 L 0 8.5 z" fill="#3fb950"/>
+    </marker>
+    <marker id="c-amber" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6" markerHeight="6" orient="auto">
+      <path d="M 0 1.5 L 9 5 L 0 8.5 z" fill="#d29922"/>
+    </marker>
+    <marker id="c-rose" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6" markerHeight="6" orient="auto">
+      <path d="M 0 1.5 L 9 5 L 0 8.5 z" fill="#e83e6b"/>
+    </marker>
+  </defs>
+  <rect width="960" height="748" rx="14" fill="#0d1117" stroke="#30363d" stroke-width="1.5"/>
+  <text x="26" y="32" fill="#e6edf3" font-family="-apple-system, BlinkMacSystemFont, 'Noto Sans CJK SC', 'Noto Sans CJK HK', 'Microsoft YaHei', sans-serif" font-size="17" font-weight="700">五组高难部位双阶段 / 多视角协同神经网络管线蓝图</text>
+  <text x="26" y="52" fill="#8b949e" font-family="-apple-system, BlinkMacSystemFont, 'Noto Sans CJK SC', 'Noto Sans CJK HK', 'Microsoft YaHei', sans-serif" font-size="11.5">结构引导与高频纹理修复解耦 · 前置佩戴/几何门控短路 · 跨尺度合成与暗瞳/卧蚕/织物安全护栏</text>
+  <rect x="20" y="64" width="178" height="24" rx="5" fill="#1f242d" stroke="#30363d" stroke-width="1"/>
+  <text x="109.0" y="80" text-anchor="middle" fill="#8b949e" font-family="-apple-system, BlinkMacSystemFont, 'Noto Sans CJK SC', 'Noto Sans CJK HK', 'Microsoft YaHei', sans-serif" font-size="10.8" font-weight="700">协同管线与几何预处理</text>
+  <rect x="210" y="64" width="232" height="24" rx="5" fill="#1f242d" stroke="#30363d" stroke-width="1"/>
+  <text x="326.0" y="80" text-anchor="middle" fill="#8b949e" font-family="-apple-system, BlinkMacSystemFont, 'Noto Sans CJK SC', 'Noto Sans CJK HK', 'Microsoft YaHei', sans-serif" font-size="10.8" font-weight="700">阶段一：门控 / 结构引导 / 粗塑</text>
+  <rect x="456" y="64" width="238" height="24" rx="5" fill="#1f242d" stroke="#30363d" stroke-width="1"/>
+  <text x="575.0" y="80" text-anchor="middle" fill="#8b949e" font-family="-apple-system, BlinkMacSystemFont, 'Noto Sans CJK SC', 'Noto Sans CJK HK', 'Microsoft YaHei', sans-serif" font-size="10.8" font-weight="700">阶段二：条件修复 / 概率分割 / 精修</text>
+  <rect x="708" y="64" width="232" height="24" rx="5" fill="#1f242d" stroke="#30363d" stroke-width="1"/>
+  <text x="824.0" y="80" text-anchor="middle" fill="#8b949e" font-family="-apple-system, BlinkMacSystemFont, 'Noto Sans CJK SC', 'Noto Sans CJK HK', 'Microsoft YaHei', sans-serif" font-size="10.8" font-weight="700">频段合成与解剖硬护栏</text>
+  <rect x="20" y="98" width="920" height="116" rx="10" fill="#161b22" stroke="#30363d" stroke-width="1.1"/>
+  <rect x="20" y="98" width="6" height="116" rx="3" fill="#58a6ff"/>
+  <rect x="34" y="110" width="32" height="20" rx="5" fill="#58a6ff" fill-opacity="0.2"/>
+  <text x="50" y="124" text-anchor="middle" fill="#58a6ff" font-family="'JetBrains Mono', 'SFMono-Regular', Consolas, 'Liberation Mono', monospace" font-size="11" font-weight="700">01</text>
+  <text x="73" y="124" fill="#e6edf3" font-family="-apple-system, BlinkMacSystemFont, 'Noto Sans CJK SC', 'Noto Sans CJK HK', 'Microsoft YaHei', sans-serif" font-size="12" font-weight="700">服装去褶金字塔</text>
+  <text x="34" y="143" fill="#58a6ff" font-family="'JetBrains Mono', 'SFMono-Regular', Consolas, 'Liberation Mono', monospace" font-size="9.8">ClothesWrinkle</text>
+  <text x="34" y="170" fill="#e6edf3" font-family="-apple-system, BlinkMacSystemFont, 'Noto Sans CJK SC', 'Noto Sans CJK HK', 'Microsoft YaHei', sans-serif" font-size="10">衣物连通域定位</text>
+  <text x="34" y="188" fill="#8b949e" font-family="-apple-system, BlinkMacSystemFont, 'Noto Sans CJK SC', 'Noto Sans CJK HK', 'Microsoft YaHei', sans-serif" font-size="9.6">宽高比 &gt;2:1 自动二分切块</text>
+  <line x1="196" y1="156.0" x2="210" y2="156.0" stroke="#58a6ff" stroke-width="1.6" marker-end="url(#c-blue)"/>
+  <rect x="212" y="108" width="228" height="96" rx="8" fill="#1f242d" stroke="#58a6ff" stroke-opacity="0.5" stroke-width="1"/>
+  <text x="223" y="127" fill="#58a6ff" font-family="'JetBrains Mono', 'SFMono-Regular', Consolas, 'Liberation Mono', monospace" font-size="10.5" font-weight="700">clothes_wrinkle_guide [3ch]</text>
+  <text x="223" y="148" fill="#e6edf3" font-family="-apple-system, BlinkMacSystemFont, 'Noto Sans CJK SC', 'Noto Sans CJK HK', 'Microsoft YaHei', sans-serif" font-size="10">输入 t12 (256 对齐动态尺寸)</text>
+  <text x="223" y="167" fill="#e6edf3" font-family="-apple-system, BlinkMacSystemFont, 'Noto Sans CJK SC', 'Noto Sans CJK HK', 'Microsoft YaHei', sans-serif" font-size="10">输出三通道折痕引导 t52/t78/t92</text>
+  <text x="223" y="186" fill="#8b949e" font-family="-apple-system, BlinkMacSystemFont, 'Noto Sans CJK SC', 'Noto Sans CJK HK', 'Microsoft YaHei', sans-serif" font-size="9.6">投影汇入全图 1/8 条件网格 t98</text>
+  <line x1="440" y1="156.0" x2="456" y2="156.0" stroke="#58a6ff" stroke-width="1.6" marker-end="url(#c-blue)"/>
+  <rect x="458" y="108" width="234" height="96" rx="8" fill="#1f242d" stroke="#58a6ff" stroke-opacity="0.5" stroke-width="1"/>
+  <text x="469" y="127" fill="#58a6ff" font-family="'JetBrains Mono', 'SFMono-Regular', Consolas, 'Liberation Mono', monospace" font-size="10.5" font-weight="700">clothes_wrinkle_repair</text>
+  <text x="469" y="148" fill="#e6edf3" font-family="-apple-system, BlinkMacSystemFont, 'Noto Sans CJK SC', 'Noto Sans CJK HK', 'Microsoft YaHei', sans-serif" font-size="10">1024 尺度 512 对齐原图 t26</text>
+  <text x="469" y="167" fill="#e6edf3" font-family="-apple-system, BlinkMacSystemFont, 'Noto Sans CJK SC', 'Noto Sans CJK HK', 'Microsoft YaHei', sans-serif" font-size="10">+ 64 对齐 1/8 折痕引导图 t98</text>
+  <text x="469" y="186" fill="#8b949e" font-family="-apple-system, BlinkMacSystemFont, 'Noto Sans CJK SC', 'Noto Sans CJK HK', 'Microsoft YaHei', sans-serif" font-size="9.6">联合预测无褶服装 RGB t109</text>
+  <line x1="692" y1="156.0" x2="708" y2="156.0" stroke="#58a6ff" stroke-width="1.6" marker-end="url(#c-blue)"/>
+  <rect x="710" y="108" width="218" height="96" rx="8" fill="#1f242d" stroke="#30363d" stroke-width="1"/>
+  <text x="720" y="127" fill="#e6edf3" font-family="-apple-system, BlinkMacSystemFont, 'Noto Sans CJK SC', 'Noto Sans CJK HK', 'Microsoft YaHei', sans-serif" font-size="10.6" font-weight="700">织物印花与纽扣零涂抹</text>
+  <text x="720" y="148" fill="#e6edf3" font-family="-apple-system, BlinkMacSystemFont, 'Noto Sans CJK SC', 'Noto Sans CJK HK', 'Microsoft YaHei', sans-serif" font-size="9.8">• 面积滤波先逆缩放再求 i16 字节差</text>
+  <text x="720" y="167" fill="#e6edf3" font-family="-apple-system, BlinkMacSystemFont, 'Noto Sans CJK SC', 'Noto Sans CJK HK', 'Microsoft YaHei', sans-serif" font-size="9.8">• 高斯金字塔粗/细褶皱双频段合成</text>
+  <text x="720" y="186" fill="#8b949e" font-family="-apple-system, BlinkMacSystemFont, 'Noto Sans CJK SC', 'Noto Sans CJK HK', 'Microsoft YaHei', sans-serif" font-size="9.5">• 上/下装 4 滑杆分控 + 脸发皮否决</text>
+  <rect x="20" y="226" width="920" height="116" rx="10" fill="#161b22" stroke="#30363d" stroke-width="1.1"/>
+  <rect x="20" y="226" width="6" height="116" rx="3" fill="#a371f7"/>
+  <rect x="34" y="238" width="32" height="20" rx="5" fill="#a371f7" fill-opacity="0.2"/>
+  <text x="50" y="252" text-anchor="middle" fill="#a371f7" font-family="'JetBrains Mono', 'SFMono-Regular', Consolas, 'Liberation Mono', monospace" font-size="11" font-weight="700">02</text>
+  <text x="73" y="252" fill="#e6edf3" font-family="-apple-system, BlinkMacSystemFont, 'Noto Sans CJK SC', 'Noto Sans CJK HK', 'Microsoft YaHei', sans-serif" font-size="12" font-weight="700">AI 双眼皮生成</text>
+  <text x="34" y="271" fill="#a371f7" font-family="'JetBrains Mono', 'SFMono-Regular', Consolas, 'Liberation Mono', monospace" font-size="9.8">EyelidEnhance</text>
+  <text x="34" y="298" fill="#e6edf3" font-family="-apple-system, BlinkMacSystemFont, 'Noto Sans CJK SC', 'Noto Sans CJK HK', 'Microsoft YaHei', sans-serif" font-size="10">1024² LM194 配准 &amp; 旋正</text>
+  <text x="34" y="316" fill="#8b949e" font-family="-apple-system, BlinkMacSystemFont, 'Noto Sans CJK SC', 'Noto Sans CJK HK', 'Microsoft YaHei', sans-serif" font-size="9.6">右眼水平镜像规范化 / u_ml 对称</text>
+  <line x1="196" y1="284.0" x2="210" y2="284.0" stroke="#a371f7" stroke-width="1.6" marker-end="url(#c-purple)"/>
+  <rect x="212" y="236" width="228" height="96" rx="8" fill="#1f242d" stroke="#a371f7" stroke-opacity="0.5" stroke-width="1"/>
+  <text x="223" y="255" fill="#a371f7" font-family="'JetBrains Mono', 'SFMono-Regular', Consolas, 'Liberation Mono', monospace" font-size="10.5" font-weight="700">eyelid_remover (512²)</text>
+  <text x="223" y="276" fill="#e6edf3" font-family="-apple-system, BlinkMacSystemFont, 'Noto Sans CJK SC', 'Noto Sans CJK HK', 'Microsoft YaHei', sans-serif" font-size="10">rgb [1,3,512,512] → delta [1,3,512²]</text>
+  <text x="223" y="295" fill="#e6edf3" font-family="-apple-system, BlinkMacSystemFont, 'Noto Sans CJK SC', 'Noto Sans CJK HK', 'Microsoft YaHei', sans-serif" font-size="10">抹除原生杂乱多层眼皮褶皱</text>
+  <text x="223" y="314" fill="#8b949e" font-family="-apple-system, BlinkMacSystemFont, 'Noto Sans CJK SC', 'Noto Sans CJK HK', 'Microsoft YaHei', sans-serif" font-size="9.6">按人脸缓存 256² 干净底图 tile_clean</text>
+  <line x1="440" y1="284.0" x2="456" y2="284.0" stroke="#a371f7" stroke-width="1.6" marker-end="url(#c-purple)"/>
+  <rect x="458" y="236" width="234" height="96" rx="8" fill="#1f242d" stroke="#a371f7" stroke-opacity="0.5" stroke-width="1"/>
+  <text x="469" y="255" fill="#a371f7" font-family="'JetBrains Mono', 'SFMono-Regular', Consolas, 'Liberation Mono', monospace" font-size="10.5" font-weight="700">eyelid_generator (256²)</text>
+  <text x="469" y="276" fill="#e6edf3" font-family="-apple-system, BlinkMacSystemFont, 'Noto Sans CJK SC', 'Noto Sans CJK HK', 'Microsoft YaHei', sans-serif" font-size="10">tile_clean [1,3,256²] + 3px guide</text>
+  <text x="469" y="295" fill="#e6edf3" font-family="-apple-system, BlinkMacSystemFont, 'Noto Sans CJK SC', 'Noto Sans CJK HK', 'Microsoft YaHei', sans-serif" font-size="10">6 款式 Tikhonov 四次多项式弧线</text>
+  <text x="469" y="314" fill="#8b949e" font-family="-apple-system, BlinkMacSystemFont, 'Noto Sans CJK SC', 'Noto Sans CJK HK', 'Microsoft YaHei', sans-serif" font-size="9.6">切换款式/滑杆免重跑第一阶段</text>
+  <line x1="692" y1="284.0" x2="708" y2="284.0" stroke="#a371f7" stroke-width="1.6" marker-end="url(#c-purple)"/>
+  <rect x="710" y="236" width="218" height="96" rx="8" fill="#1f242d" stroke="#30363d" stroke-width="1"/>
+  <text x="720" y="255" fill="#e6edf3" font-family="-apple-system, BlinkMacSystemFont, 'Noto Sans CJK SC', 'Noto Sans CJK HK', 'Microsoft YaHei', sans-serif" font-size="10.6" font-weight="700">亮度自适应与眼球零侵入</text>
+  <text x="720" y="276" fill="#e6edf3" font-family="-apple-system, BlinkMacSystemFont, 'Noto Sans CJK SC', 'Noto Sans CJK HK', 'Microsoft YaHei', sans-serif" font-size="9.8">• |yaw|&gt;55° 或可见度 &lt;0.50 自动跳过</text>
+  <text x="720" y="295" fill="#e6edf3" font-family="-apple-system, BlinkMacSystemFont, 'Noto Sans CJK SC', 'Noto Sans CJK HK', 'Microsoft YaHei', sans-serif" font-size="9.8">• 上睑中位亮度 v_luma 标定引导增益</text>
+  <text x="720" y="314" fill="#8b949e" font-family="-apple-system, BlinkMacSystemFont, 'Noto Sans CJK SC', 'Noto Sans CJK HK', 'Microsoft YaHei', sans-serif" font-size="9.5">• 巩膜 / 虹膜 / 眉毛语义与轮廓硬归零</text>
+  <rect x="20" y="354" width="920" height="116" rx="10" fill="#161b22" stroke="#30363d" stroke-width="1.1"/>
+  <rect x="20" y="354" width="6" height="116" rx="3" fill="#3fb950"/>
+  <rect x="34" y="366" width="32" height="20" rx="5" fill="#3fb950" fill-opacity="0.2"/>
+  <text x="50" y="380" text-anchor="middle" fill="#3fb950" font-family="'JetBrains Mono', 'SFMono-Regular', Consolas, 'Liberation Mono', monospace" font-size="11" font-weight="700">03</text>
+  <text x="73" y="380" fill="#e6edf3" font-family="-apple-system, BlinkMacSystemFont, 'Noto Sans CJK SC', 'Noto Sans CJK HK', 'Microsoft YaHei', sans-serif" font-size="12" font-weight="700">佩戴门控眼镜祛反光</text>
+  <text x="34" y="399" fill="#3fb950" font-family="'JetBrains Mono', 'SFMono-Regular', Consolas, 'Liberation Mono', monospace" font-size="9.8">GlassesGlare</text>
+  <text x="34" y="426" fill="#e6edf3" font-family="-apple-system, BlinkMacSystemFont, 'Noto Sans CJK SC', 'Noto Sans CJK HK', 'Microsoft YaHei', sans-serif" font-size="10">256² 对齐人脸门控裁片</text>
+  <text x="34" y="444" fill="#8b949e" font-family="-apple-system, BlinkMacSystemFont, 'Noto Sans CJK SC', 'Noto Sans CJK HK', 'Microsoft YaHei', sans-serif" font-size="9.6">+ 768×384 宽×高双眼横带</text>
+  <line x1="196" y1="412.0" x2="210" y2="412.0" stroke="#3fb950" stroke-width="1.6" marker-end="url(#c-green)"/>
+  <rect x="212" y="364" width="228" height="96" rx="8" fill="#1f242d" stroke="#3fb950" stroke-opacity="0.5" stroke-width="1"/>
+  <text x="223" y="383" fill="#3fb950" font-family="'JetBrains Mono', 'SFMono-Regular', Consolas, 'Liberation Mono', monospace" font-size="10.5" font-weight="700">glasses_gate (5D 分类器)</text>
+  <text x="223" y="404" fill="#e6edf3" font-family="-apple-system, BlinkMacSystemFont, 'Noto Sans CJK SC', 'Noto Sans CJK HK', 'Microsoft YaHei', sans-serif" font-size="10">face [1,3,256,256] → scores [1,5]</text>
+  <text x="223" y="423" fill="#e6edf3" font-family="-apple-system, BlinkMacSystemFont, 'Noto Sans CJK SC', 'Noto Sans CJK HK', 'Microsoft YaHei', sans-serif" font-size="10">NONE 裸脸 / SUNGLASS 墨镜短路退出</text>
+  <text x="223" y="442" fill="#8b949e" font-family="-apple-system, BlinkMacSystemFont, 'Noto Sans CJK SC', 'Noto Sans CJK HK', 'Microsoft YaHei', sans-serif" font-size="9.6">仅 CLEAR (透明镜片) 放行修复网</text>
+  <line x1="440" y1="412.0" x2="456" y2="412.0" stroke="#3fb950" stroke-width="1.6" marker-end="url(#c-green)"/>
+  <rect x="458" y="364" width="234" height="96" rx="8" fill="#1f242d" stroke="#3fb950" stroke-opacity="0.5" stroke-width="1"/>
+  <text x="469" y="383" fill="#3fb950" font-family="'JetBrains Mono', 'SFMono-Regular', Consolas, 'Liberation Mono', monospace" font-size="10.5" font-weight="700">glasses_glare (384×768)</text>
+  <text x="469" y="404" fill="#e6edf3" font-family="-apple-system, BlinkMacSystemFont, 'Noto Sans CJK SC', 'Noto Sans CJK HK', 'Microsoft YaHei', sans-serif" font-size="10">band [1,3,384,768] (NCHW 眼带)</text>
+  <text x="469" y="423" fill="#e6edf3" font-family="-apple-system, BlinkMacSystemFont, 'Noto Sans CJK SC', 'Noto Sans CJK HK', 'Microsoft YaHei', sans-serif" font-size="10">双头输出 1ch aux 掩码 + 3ch RGB</text>
+  <text x="469" y="442" fill="#8b949e" font-family="-apple-system, BlinkMacSystemFont, 'Noto Sans CJK SC', 'Noto Sans CJK HK', 'Microsoft YaHei', sans-serif" font-size="9.6">精准剥离绿/紫 AR 镀膜反射炫光</text>
+  <line x1="692" y1="412.0" x2="708" y2="412.0" stroke="#3fb950" stroke-width="1.6" marker-end="url(#c-green)"/>
+  <rect x="710" y="364" width="218" height="96" rx="8" fill="#1f242d" stroke="#30363d" stroke-width="1"/>
+  <text x="720" y="383" fill="#e6edf3" font-family="-apple-system, BlinkMacSystemFont, 'Noto Sans CJK SC', 'Noto Sans CJK HK', 'Microsoft YaHei', sans-serif" font-size="10.6" font-weight="700">双重暗瞳硬护栏 &amp; 保眼神光</text>
+  <text x="720" y="404" fill="#e6edf3" font-family="-apple-system, BlinkMacSystemFont, 'Noto Sans CJK SC', 'Noto Sans CJK HK', 'Microsoft YaHei', sans-serif" font-size="9.8">• 裸脸与墨镜 0 ms 修复开销零误触发</text>
+  <text x="720" y="423" fill="#e6edf3" font-family="-apple-system, BlinkMacSystemFont, 'Noto Sans CJK SC', 'Noto Sans CJK HK', 'Microsoft YaHei', sans-serif" font-size="9.8">• apply_yjfg_target_pupil_gate：</text>
+  <text x="720" y="442" fill="#8b949e" font-family="-apple-system, BlinkMacSystemFont, 'Noto Sans CJK SC', 'Noto Sans CJK HK', 'Microsoft YaHei', sans-serif" font-size="9.5">  瞳孔核 luma&lt;0.22 禁变暗 + 保白高光</text>
+  <rect x="20" y="482" width="920" height="116" rx="10" fill="#161b22" stroke="#30363d" stroke-width="1.1"/>
+  <rect x="20" y="482" width="6" height="116" rx="3" fill="#d29922"/>
+  <rect x="34" y="494" width="32" height="20" rx="5" fill="#d29922" fill-opacity="0.2"/>
+  <text x="50" y="508" text-anchor="middle" fill="#d29922" font-family="'JetBrains Mono', 'SFMono-Regular', Consolas, 'Liberation Mono', monospace" font-size="11" font-weight="700">04</text>
+  <text x="73" y="508" fill="#e6edf3" font-family="-apple-system, BlinkMacSystemFont, 'Noto Sans CJK SC', 'Noto Sans CJK HK', 'Microsoft YaHei', sans-serif" font-size="12" font-weight="700">祛眼袋与保卧蚕</text>
+  <text x="34" y="527" fill="#d29922" font-family="'JetBrains Mono', 'SFMono-Regular', Consolas, 'Liberation Mono', monospace" font-size="9.8">EyeBag + AegyosalSeg</text>
+  <text x="34" y="554" fill="#e6edf3" font-family="-apple-system, BlinkMacSystemFont, 'Noto Sans CJK SC', 'Noto Sans CJK HK', 'Microsoft YaHei', sans-serif" font-size="10">1024² LM194 配准空间</text>
+  <text x="34" y="572" fill="#8b949e" font-family="-apple-system, BlinkMacSystemFont, 'Noto Sans CJK SC', 'Noto Sans CJK HK', 'Microsoft YaHei', sans-serif" font-size="9.6">双眼下窗 + 384×128 卧蚕横带</text>
+  <line x1="196" y1="540.0" x2="210" y2="540.0" stroke="#d29922" stroke-width="1.6" marker-end="url(#c-amber)"/>
+  <rect x="212" y="492" width="228" height="96" rx="8" fill="#1f242d" stroke="#d29922" stroke-opacity="0.5" stroke-width="1"/>
+  <text x="223" y="511" fill="#d29922" font-family="'JetBrains Mono', 'SFMono-Regular', Consolas, 'Liberation Mono', monospace" font-size="10.5" font-weight="700">eye_bag ([B,3,384,512])</text>
+  <text x="223" y="532" fill="#e6edf3" font-family="-apple-system, BlinkMacSystemFont, 'Noto Sans CJK SC', 'Noto Sans CJK HK', 'Microsoft YaHei', sans-serif" font-size="10">B=1/2 左右眼打包单次批推理</text>
+  <text x="223" y="551" fill="#e6edf3" font-family="-apple-system, BlinkMacSystemFont, 'Noto Sans CJK SC', 'Noto Sans CJK HK', 'Microsoft YaHei', sans-serif" font-size="10">双头输出修复色 t41 + 概率掩码 t15</text>
+  <text x="223" y="570" fill="#8b949e" font-family="-apple-system, BlinkMacSystemFont, 'Noto Sans CJK SC', 'Noto Sans CJK HK', 'Microsoft YaHei', sans-serif" font-size="9.6">4 px 紧致包围盒裁剪 + 边缘斜坡羽化</text>
+  <line x1="440" y1="540.0" x2="456" y2="540.0" stroke="#d29922" stroke-width="1.6" marker-end="url(#c-amber)"/>
+  <rect x="458" y="492" width="234" height="96" rx="8" fill="#1f242d" stroke="#d29922" stroke-opacity="0.5" stroke-width="1"/>
+  <text x="469" y="511" fill="#d29922" font-family="'JetBrains Mono', 'SFMono-Regular', Consolas, 'Liberation Mono', monospace" font-size="10.5" font-weight="700">eye_aegyosal_seg (128×384)</text>
+  <text x="469" y="532" fill="#e6edf3" font-family="-apple-system, BlinkMacSystemFont, 'Noto Sans CJK SC', 'Noto Sans CJK HK', 'Microsoft YaHei', sans-serif" font-size="10">t126 [1,3,128,384] 独立横带分割</text>
+  <text x="469" y="551" fill="#e6edf3" font-family="-apple-system, BlinkMacSystemFont, 'Noto Sans CJK SC', 'Noto Sans CJK HK', 'Microsoft YaHei', sans-serif" font-size="10">输出连续卧蚕概率平面 t28 ∈ [0,1]</text>
+  <text x="469" y="570" fill="#8b949e" font-family="-apple-system, BlinkMacSystemFont, 'Noto Sans CJK SC', 'Noto Sans CJK HK', 'Microsoft YaHei', sans-serif" font-size="9.6">经 r=25 盒式平滑生成软保护场 W</text>
+  <line x1="692" y1="540.0" x2="708" y2="540.0" stroke="#d29922" stroke-width="1.6" marker-end="url(#c-amber)"/>
+  <rect x="710" y="492" width="218" height="96" rx="8" fill="#1f242d" stroke="#30363d" stroke-width="1"/>
+  <text x="720" y="511" fill="#e6edf3" font-family="-apple-system, BlinkMacSystemFont, 'Noto Sans CJK SC', 'Noto Sans CJK HK', 'Microsoft YaHei', sans-serif" font-size="10.6" font-weight="700">泪沟消除与笑眼卧蚕解耦</text>
+  <text x="720" y="532" fill="#e6edf3" font-family="-apple-system, BlinkMacSystemFont, 'Noto Sans CJK SC', 'Noto Sans CJK HK', 'Microsoft YaHei', sans-serif" font-size="9.8">• 合成权重 α = m·g·(1 − keep·W)·q</text>
+  <text x="720" y="551" fill="#e6edf3" font-family="-apple-system, BlinkMacSystemFont, 'Noto Sans CJK SC', 'Noto Sans CJK HK', 'Microsoft YaHei', sans-serif" font-size="9.8">• 拖动保卧蚕滑杆免重跑双神经网络</text>
+  <text x="720" y="570" fill="#8b949e" font-family="-apple-system, BlinkMacSystemFont, 'Noto Sans CJK SC', 'Noto Sans CJK HK', 'Microsoft YaHei', sans-serif" font-size="9.5">• 鼻翼膨胀与上睑多边形硬排除防越界</text>
+  <rect x="20" y="610" width="920" height="116" rx="10" fill="#161b22" stroke="#30363d" stroke-width="1.1"/>
+  <rect x="20" y="610" width="6" height="116" rx="3" fill="#e83e6b"/>
+  <rect x="34" y="622" width="32" height="20" rx="5" fill="#e83e6b" fill-opacity="0.2"/>
+  <text x="50" y="636" text-anchor="middle" fill="#e83e6b" font-family="'JetBrains Mono', 'SFMono-Regular', Consolas, 'Liberation Mono', monospace" font-size="11" font-weight="700">05</text>
+  <text x="73" y="636" fill="#e6edf3" font-family="-apple-system, BlinkMacSystemFont, 'Noto Sans CJK SC', 'Noto Sans CJK HK', 'Microsoft YaHei', sans-serif" font-size="12" font-weight="700">偏航角下颌与颈颌网</text>
+  <text x="34" y="655" fill="#e83e6b" font-family="'JetBrains Mono', 'SFMono-Regular', Consolas, 'Liberation Mono', monospace" font-size="9.8">Jawline · DoubleChin · Neck</text>
+  <text x="34" y="682" fill="#e6edf3" font-family="-apple-system, BlinkMacSystemFont, 'Noto Sans CJK SC', 'Noto Sans CJK HK', 'Microsoft YaHei', sans-serif" font-size="10">1536² 偏航比 yaw 路由</text>
+  <text x="34" y="700" fill="#8b949e" font-family="-apple-system, BlinkMacSystemFont, 'Noto Sans CJK SC', 'Noto Sans CJK HK', 'Microsoft YaHei', sans-serif" font-size="9.6">+ Felzenszwalb 2D-EDT 距离场</text>
+  <line x1="196" y1="668.0" x2="210" y2="668.0" stroke="#e83e6b" stroke-width="1.6" marker-end="url(#c-rose)"/>
+  <rect x="212" y="620" width="228" height="96" rx="8" fill="#1f242d" stroke="#e83e6b" stroke-opacity="0.5" stroke-width="1"/>
+  <text x="223" y="639" fill="#e83e6b" font-family="'JetBrains Mono', 'SFMono-Regular', Consolas, 'Liberation Mono', monospace" font-size="10.5" font-weight="700">jawline_front / side &amp; 粗颈纹</text>
+  <text x="223" y="660" fill="#e6edf3" font-family="-apple-system, BlinkMacSystemFont, 'Noto Sans CJK SC', 'Noto Sans CJK HK', 'Microsoft YaHei', sans-serif" font-size="10">前置 double_chin_fold [1,5,384,576]</text>
+  <text x="223" y="679" fill="#e6edf3" font-family="-apple-system, BlinkMacSystemFont, 'Noto Sans CJK SC', 'Noto Sans CJK HK', 'Microsoft YaHei', sans-serif" font-size="10">|yaw|≤0.22: jawline_front (512×768)</text>
+  <text x="223" y="698" fill="#8b949e" font-family="-apple-system, BlinkMacSystemFont, 'Noto Sans CJK SC', 'Noto Sans CJK HK', 'Microsoft YaHei', sans-serif" font-size="9.6">|yaw|&gt;0.22: jawline_side (768×512)</text>
+  <line x1="440" y1="668.0" x2="456" y2="668.0" stroke="#e83e6b" stroke-width="1.6" marker-end="url(#c-rose)"/>
+  <rect x="458" y="620" width="234" height="96" rx="8" fill="#1f242d" stroke="#e83e6b" stroke-opacity="0.5" stroke-width="1"/>
+  <text x="469" y="639" fill="#e83e6b" font-family="'JetBrains Mono', 'SFMono-Regular', Consolas, 'Liberation Mono', monospace" font-size="10.5" font-weight="700">jawline_side_hd &amp; 稀疏细颈纹</text>
+  <text x="469" y="660" fill="#e6edf3" font-family="-apple-system, BlinkMacSystemFont, 'Noto Sans CJK SC', 'Noto Sans CJK HK', 'Microsoft YaHei', sans-serif" font-size="10">侧脸串联 jawline_side_hd (30px 渐隐)</text>
+  <text x="469" y="679" fill="#e6edf3" font-family="-apple-system, BlinkMacSystemFont, 'Noto Sans CJK SC', 'Noto Sans CJK HK', 'Microsoft YaHei', sans-serif" font-size="10">后置 double_chin_shadow 重塑颌下影</text>
+  <text x="469" y="698" fill="#8b949e" font-family="-apple-system, BlinkMacSystemFont, 'Noto Sans CJK SC', 'Noto Sans CJK HK', 'Microsoft YaHei', sans-serif" font-size="9.6">颈纹 coarse→detail (t18&gt;0.01 128²)</text>
+  <line x1="692" y1="668.0" x2="708" y2="668.0" stroke="#e83e6b" stroke-width="1.6" marker-end="url(#c-rose)"/>
+  <rect x="710" y="620" width="218" height="96" rx="8" fill="#1f242d" stroke="#30363d" stroke-width="1"/>
+  <text x="720" y="639" fill="#e6edf3" font-family="-apple-system, BlinkMacSystemFont, 'Noto Sans CJK SC', 'Noto Sans CJK HK', 'Microsoft YaHei', sans-serif" font-size="10.6" font-weight="700">前后夹持轮廓与稀疏路由</text>
+  <text x="720" y="660" fill="#e6edf3" font-family="-apple-system, BlinkMacSystemFont, 'Noto Sans CJK SC', 'Noto Sans CJK HK', 'Microsoft YaHei', sans-serif" font-size="9.8">• 折痕抹除与颌下阴影前后夹持下颌线</text>
+  <text x="720" y="679" fill="#e6edf3" font-family="-apple-system, BlinkMacSystemFont, 'Noto Sans CJK SC', 'Noto Sans CJK HK', 'Microsoft YaHei', sans-serif" font-size="9.8">• 右向侧脸自动水平镜像对齐再逆投影</text>
+  <text x="720" y="698" fill="#8b949e" font-family="-apple-system, BlinkMacSystemFont, 'Noto Sans CJK SC', 'Noto Sans CJK HK', 'Microsoft YaHei', sans-serif" font-size="9.5">• 12×10 热图稀疏批调度 269.8KB 细网</text>
+</svg>

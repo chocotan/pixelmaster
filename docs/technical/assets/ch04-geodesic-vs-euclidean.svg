@@ -1,0 +1,193 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 560" width="960" height="560">
+  <defs>
+    <marker id="arr-red" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 0 1.5 L 8.5 5 L 0 8.5 z" fill="#e83e6b"/>
+    </marker>
+    <marker id="arr-blue" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 0 1.5 L 8.5 5 L 0 8.5 z" fill="#58a6ff"/>
+    </marker>
+    <pattern id="bg-gap-hatch" width="8" height="8" patternUnits="userSpaceOnUse" patternTransform="rotate(45)">
+      <line x1="0" y1="0" x2="0" y2="8" stroke="#d29922" stroke-width="1.6" stroke-opacity="0.48"/>
+    </pattern>
+    <pattern id="bleed-hatch" width="7" height="7" patternUnits="userSpaceOnUse" patternTransform="rotate(-35)">
+      <line x1="0" y1="0" x2="0" y2="7" stroke="#e83e6b" stroke-width="2.2" stroke-opacity="0.78"/>
+    </pattern>
+  </defs>
+
+  <!-- Outer Dark Frame -->
+  <rect width="960" height="560" rx="14" fill="#0d1117" stroke="#30363d" stroke-width="1.5"/>
+
+  <!-- Main Header -->
+  <text x="28" y="34" fill="#e6edf3" font-family="-apple-system, BlinkMacSystemFont, 'Noto Sans CJK SC', 'Noto Sans CJK HK', 'Microsoft YaHei', sans-serif" font-size="17" font-weight="700">多人贴邻合照实例归属切分：传统欧氏最近邻 vs 512px 多源测地距离流形</text>
+  <text x="28" y="55" fill="#8b949e" font-family="-apple-system, BlinkMacSystemFont, 'Noto Sans CJK SC', 'Noto Sans CJK HK', 'Microsoft YaHei', sans-serif" font-size="12">重叠人物裁片内语义分割均输出 WholePerson ≈ 1.0；OwnershipMap 凭背景势垒与色彩/肤衣梯度精准隔离发梢与交叠裙摆</text>
+
+  <!-- ==================== LEFT CARD: EUCLIDEAN FAILURE ==================== -->
+  <rect x="24" y="70" width="446" height="404" rx="10" fill="#161b22" stroke="#30363d" stroke-width="1.2"/>
+  <rect x="38" y="83" width="232" height="24" rx="6" fill="#e83e6b" fill-opacity="0.16" stroke="#e83e6b" stroke-width="1"/>
+  <text x="50" y="99" fill="#e83e6b" font-family="-apple-system, BlinkMacSystemFont, 'Noto Sans CJK SC', 'Noto Sans CJK HK', 'Microsoft YaHei', sans-serif" font-size="12.5" font-weight="700">✗ 传统欧氏框 / 最近邻切分病理</text>
+  <text x="454" y="99" text-anchor="end" fill="#8b949e" font-family="'JetBrains Mono', 'SFMono-Regular', Consolas, 'Liberation Mono', monospace" font-size="10.5">Euclidean Voronoi</text>
+
+  <!-- Left Scene Viewport -->
+  <rect x="38" y="116" width="418" height="264" rx="8" fill="#1f242d" stroke="#30363d" stroke-width="1"/>
+
+  <!-- Expanded Overlapping Crop Boxes -->
+  <rect x="56" y="128" width="230" height="238" rx="4" fill="none" stroke="#58a6ff" stroke-width="1.1" stroke-dasharray="4 3" stroke-opacity="0.52"/>
+  <text x="64" y="358" fill="#58a6ff" font-family="'JetBrains Mono', 'SFMono-Regular', Consolas, 'Liberation Mono', monospace" font-size="9.5" fill-opacity="0.85">Crop A (+8%)</text>
+  <rect x="200" y="128" width="236" height="238" rx="4" fill="none" stroke="#a371f7" stroke-width="1.1" stroke-dasharray="4 3" stroke-opacity="0.62"/>
+  <text x="428" y="142" text-anchor="end" fill="#a371f7" font-family="'JetBrains Mono', 'SFMono-Regular', Consolas, 'Liberation Mono', monospace" font-size="9.5" fill-opacity="0.9">Crop B (+8%)</text>
+
+  <!-- Narrow Background Gap strictly between upper heads/shoulders (above arm!) -->
+  <rect x="220" y="154" width="30" height="74" rx="4" fill="#0d1117" fill-opacity="0.82" stroke="#30363d" stroke-width="1"/>
+  <text x="235" y="188" text-anchor="middle" fill="#8b949e" font-family="-apple-system, BlinkMacSystemFont, 'Noto Sans CJK SC', 'Noto Sans CJK HK', 'Microsoft YaHei', sans-serif" font-size="9.5">背景</text>
+  <text x="235" y="202" text-anchor="middle" fill="#8b949e" font-family="-apple-system, BlinkMacSystemFont, 'Noto Sans CJK SC', 'Noto Sans CJK HK', 'Microsoft YaHei', sans-serif" font-size="9.5">空隙</text>
+
+  <!-- Subject A (Left, Blue #58a6ff, shifted down cleanly below callout 1) -->
+  <path d="M 124 210 C 120 172, 145 160, 170 162 C 194 164, 210 175, 217 198 C 210 209, 204 218, 199 224 L 128 224 Z" fill="#58a6ff" fill-opacity="0.28" stroke="#58a6ff" stroke-width="1.5"/>
+  <!-- Hair fringe protruding right towards gap (STOLEN BY B!) -->
+  <path d="M 201 176 C 213 180, 219 191, 218 208 C 212 214, 205 212, 200 204 Z" fill="url(#bleed-hatch)" stroke="#e83e6b" stroke-width="1.8"/>
+  <!-- Subject A Gown & Torso (left of bisector x=250) -->
+  <path d="M 140 224 L 194 224 L 216 286 L 250 326 L 250 356 L 96 356 L 120 286 Z" fill="#58a6ff" fill-opacity="0.26" stroke="#58a6ff" stroke-width="1.6"/>
+  <!-- Subject A Head -->
+  <circle cx="168" cy="196" r="21" fill="#161b22" stroke="#58a6ff" stroke-width="2"/>
+  <text x="168" y="200" text-anchor="middle" fill="#58a6ff" font-family="-apple-system, BlinkMacSystemFont, 'Noto Sans CJK SC', 'Noto Sans CJK HK', 'Microsoft YaHei', sans-serif" font-size="11.5" font-weight="700">主体 A</text>
+
+  <!-- Subject A Outstretched Sleeve & Wide Gown Tail crossing Euclidean Midline (STOLEN BY B!) -->
+  <path d="M 196 234 L 250 250 L 283 260 L 278 276 L 250 268 L 199 252 Z" fill="#58a6ff" fill-opacity="0.24" stroke="#58a6ff" stroke-width="1.2"/>
+  <path d="M 250 250 L 283 260 L 278 276 L 250 268 Z" fill="url(#bleed-hatch)" stroke="#e83e6b" stroke-width="1.8"/>
+  <path d="M 250 326 L 292 345 L 292 356 L 250 356 Z" fill="url(#bleed-hatch)" stroke="#e83e6b" stroke-width="1.8"/>
+
+  <!-- Subject B (Right, Purple #a371f7) -->
+  <path d="M 274 210 C 272 173, 296 161, 322 161 C 348 161, 368 175, 366 210 Z" fill="#a371f7" fill-opacity="0.24" stroke="#a371f7" stroke-width="1.5"/>
+  <path d="M 282 224 L 358 224 L 382 290 L 398 356 L 256 356 L 255 306 Z" fill="#a371f7" fill-opacity="0.24" stroke="#a371f7" stroke-width="1.6"/>
+  <circle cx="320" cy="196" r="21" fill="#161b22" stroke="#a371f7" stroke-width="2"/>
+  <text x="320" y="200" text-anchor="middle" fill="#a371f7" font-family="-apple-system, BlinkMacSystemFont, 'Noto Sans CJK SC', 'Noto Sans CJK HK', 'Microsoft YaHei', sans-serif" font-size="11.5" font-weight="700">主体 B</text>
+
+  <!-- Euclidean Bisector Line -->
+  <line x1="250" y1="122" x2="250" y2="372" stroke="#e83e6b" stroke-width="2" stroke-dasharray="6 4"/>
+  <rect x="256" y="123" width="96" height="19" rx="4" fill="#0d1117" stroke="#e83e6b" stroke-width="0.9"/>
+  <text x="304" y="136" text-anchor="middle" fill="#e83e6b" font-family="-apple-system, BlinkMacSystemFont, 'Noto Sans CJK SC', 'Noto Sans CJK HK', 'Microsoft YaHei', sans-serif" font-size="10" font-weight="600">欧氏中垂切分线</text>
+
+  <!-- Euclidean Jump Arrow across gap -->
+  <path d="M 298 188 C 272 170, 242 170, 222 184" fill="none" stroke="#e83e6b" stroke-width="1.8" marker-end="url(#arr-red)"/>
+
+  <!-- Callout Badges on Left Canvas (completely non-overlapping!) -->
+  <rect x="46" y="130" width="142" height="22" rx="4" fill="#0d1117" fill-opacity="0.94" stroke="#e83e6b" stroke-width="1"/>
+  <text x="117" y="145" text-anchor="middle" fill="#e83e6b" font-family="-apple-system, BlinkMacSystemFont, 'Noto Sans CJK SC', 'Noto Sans CJK HK', 'Microsoft YaHei', sans-serif" font-size="10.5" font-weight="600">① 跨空隙“瞬移”偷碎发</text>
+  <line x1="176" y1="152" x2="206" y2="180" stroke="#e83e6b" stroke-width="1.2"/>
+
+  <rect x="294" y="284" width="154" height="36" rx="4" fill="#0d1117" fill-opacity="0.94" stroke="#e83e6b" stroke-width="1"/>
+  <text x="371" y="299" text-anchor="middle" fill="#e83e6b" font-family="-apple-system, BlinkMacSystemFont, 'Noto Sans CJK SC', 'Noto Sans CJK HK', 'Microsoft YaHei', sans-serif" font-size="10.5" font-weight="600">② 伸臂衣袖与宽摆婚纱</text>
+  <text x="371" y="313" text-anchor="middle" fill="#e6edf3" font-family="-apple-system, BlinkMacSystemFont, 'Noto Sans CJK SC', 'Noto Sans CJK HK', 'Microsoft YaHei', sans-serif" font-size="9.8">越过中线被强行划归主体 B</text>
+  <line x1="294" y1="293" x2="281" y2="274" stroke="#e83e6b" stroke-width="1.2"/>
+  <line x1="316" y1="320" x2="286" y2="345" stroke="#e83e6b" stroke-width="1.2"/>
+
+  <!-- Left Explanation Footer -->
+  <rect x="38" y="390" width="418" height="72" rx="7" fill="#1f242d" stroke="#30363d" stroke-width="1"/>
+  <rect x="38" y="390" width="4" height="72" rx="2" fill="#e83e6b"/>
+  <text x="52" y="410" fill="#e6edf3" font-family="-apple-system, BlinkMacSystemFont, 'Noto Sans CJK SC', 'Noto Sans CJK HK', 'Microsoft YaHei', sans-serif" font-size="11.5" font-weight="600">病理根源：几何距离对背景间隙与衣物边缘“完全失明”</text>
+  <text x="52" y="429" fill="#8b949e" font-family="-apple-system, BlinkMacSystemFont, 'Noto Sans CJK SC', 'Noto Sans CJK HK', 'Microsoft YaHei', sans-serif" font-size="10.5">• Crop B 跨过背景墙空隙扫及 A 外侧弱发丝，无势垒阻断导致局部调色串色</text>
+  <text x="52" y="447" fill="#8b949e" font-family="-apple-system, BlinkMacSystemFont, 'Noto Sans CJK SC', 'Noto Sans CJK HK', 'Microsoft YaHei', sans-serif" font-size="10.5">• 欧氏平分线无视织物颜色连续性，硬生生腰斩搭肩衣袖与铺地长裙摆</text>
+
+  <!-- ==================== RIGHT CARD: GEODESIC MANIFOLD ==================== -->
+  <rect x="490" y="70" width="446" height="404" rx="10" fill="#161b22" stroke="#30363d" stroke-width="1.2"/>
+  <rect x="504" y="83" width="262" height="24" rx="6" fill="#3fb950" fill-opacity="0.16" stroke="#3fb950" stroke-width="1"/>
+  <text x="516" y="99" fill="#3fb950" font-family="-apple-system, BlinkMacSystemFont, 'Noto Sans CJK SC', 'Noto Sans CJK HK', 'Microsoft YaHei', sans-serif" font-size="12.5" font-weight="700">✓ PixelMaster 512px 测地流形归属切分</text>
+  <text x="920" y="99" text-anchor="end" fill="#8b949e" font-family="'JetBrains Mono', 'SFMono-Regular', Consolas, 'Liberation Mono', monospace" font-size="10.5">GRID_MAX_EDGE = 512</text>
+
+  <!-- Right Scene Viewport -->
+  <rect x="504" y="116" width="418" height="264" rx="8" fill="#1f242d" stroke="#30363d" stroke-width="1"/>
+
+  <!-- Background High-Barrier Wall strictly in the head/shoulder gap (y=152..228, above the arm!) -->
+  <rect x="692" y="152" width="28" height="76" rx="4" fill="url(#bg-gap-hatch)" stroke="#d29922" stroke-width="1.5"/>
+  <rect x="650" y="124" width="114" height="20" rx="4" fill="#0d1117" stroke="#d29922" stroke-width="1"/>
+  <text x="707" y="138" text-anchor="middle" fill="#d29922" font-family="'JetBrains Mono', 'SFMono-Regular', Consolas, 'Liberation Mono', monospace" font-size="10" font-weight="700">U&lt;0.20 → +2500/步</text>
+  <line x1="706" y1="144" x2="706" y2="152" stroke="#d29922" stroke-width="1.2"/>
+
+  <!-- Subject A Clean Manifold (Blue #58a6ff) — keeps ALL hair fringe, arm, & wedding gown! -->
+  <path d="M 596 210 C 592 172, 617 160, 642 162 C 666 164, 682 175, 689 198 C 682 209, 676 218, 671 224 L 600 224 Z" fill="#58a6ff" fill-opacity="0.30" stroke="#58a6ff" stroke-width="1.7"/>
+  <!-- Hair fringe cleanly owned by A -->
+  <path d="M 673 176 C 685 180, 690 191, 689 208 C 683 214, 677 212, 672 204 Z" fill="#58a6ff" fill-opacity="0.52" stroke="#58a6ff" stroke-width="1.8"/>
+  <!-- Subject A Gown & Full Gown Hem cleanly owned by A -->
+  <path d="M 612 224 L 666 224 L 688 286 L 762 345 L 762 356 L 566 356 L 592 286 Z" fill="#58a6ff" fill-opacity="0.28" stroke="#58a6ff" stroke-width="1.8"/>
+  <!-- Subject A Outstretched Arm cleanly owned by A (passes below the upper background gap!) -->
+  <path d="M 668 234 L 754 260 L 749 276 L 671 252 Z" fill="#58a6ff" fill-opacity="0.44" stroke="#58a6ff" stroke-width="1.8"/>
+
+  <!-- Subject B Clean Manifold (Green #3fb950) -->
+  <path d="M 744 210 C 742 173, 766 161, 792 161 C 818 161, 838 175, 836 210 Z" fill="#3fb950" fill-opacity="0.26" stroke="#3fb950" stroke-width="1.7"/>
+  <path d="M 752 224 L 828 224 L 852 290 L 868 356 L 764 356 C 764 342, 738 324, 726 306 Z" fill="#3fb950" fill-opacity="0.26" stroke="#3fb950" stroke-width="1.8"/>
+
+  <!-- Geodesic Wavefront Rings inside Subject A -->
+  <circle cx="640" cy="196" r="29" fill="none" stroke="#58a6ff" stroke-width="0.9" stroke-dasharray="3 3" stroke-opacity="0.65"/>
+  <path d="M 598 268 Q 642 282 682 266" fill="none" stroke="#58a6ff" stroke-width="1" stroke-dasharray="3 3" stroke-opacity="0.7"/>
+  <path d="M 582 322 Q 655 336 724 326" fill="none" stroke="#58a6ff" stroke-width="1" stroke-dasharray="3 3" stroke-opacity="0.7"/>
+
+  <!-- Subject A Face Core Seed + Skeleton Chain -->
+  <circle cx="640" cy="196" r="20" fill="#161b22" stroke="#58a6ff" stroke-width="2.2"/>
+  <circle cx="640" cy="196" r="6.5" fill="#58a6ff"/>
+  <line x1="640" y1="216" x2="618" y2="236" stroke="#58a6ff" stroke-width="2.2"/>
+  <line x1="640" y1="216" x2="664" y2="236" stroke="#58a6ff" stroke-width="2.2"/>
+  <line x1="618" y1="236" x2="664" y2="236" stroke="#58a6ff" stroke-width="2.2"/>
+  <line x1="624" y1="292" x2="662" y2="292" stroke="#58a6ff" stroke-width="2.2"/>
+  <line x1="618" y1="236" x2="624" y2="292" stroke="#58a6ff" stroke-width="2.2"/>
+  <line x1="664" y1="236" x2="662" y2="292" stroke="#58a6ff" stroke-width="2.2"/>
+  <!-- Directed arm chain: shoulder -> elbow -> wrist -->
+  <line x1="664" y1="236" x2="708" y2="251" stroke="#e6edf3" stroke-width="2" marker-end="url(#arr-blue)"/>
+  <line x1="708" y1="251" x2="746" y2="265" stroke="#e6edf3" stroke-width="2" marker-end="url(#arr-blue)"/>
+  <circle cx="618" cy="236" r="4" fill="#e6edf3" stroke="#58a6ff" stroke-width="1.5"/>
+  <circle cx="664" cy="236" r="4" fill="#e6edf3" stroke="#58a6ff" stroke-width="1.5"/>
+  <circle cx="624" cy="292" r="4" fill="#e6edf3" stroke="#58a6ff" stroke-width="1.5"/>
+  <circle cx="662" cy="292" r="4" fill="#e6edf3" stroke="#58a6ff" stroke-width="1.5"/>
+
+  <!-- Subject B Face Core Seed + Skeleton Chain -->
+  <circle cx="790" cy="196" r="20" fill="#161b22" stroke="#3fb950" stroke-width="2.2"/>
+  <circle cx="790" cy="196" r="6.5" fill="#3fb950"/>
+  <line x1="790" y1="216" x2="766" y2="236" stroke="#3fb950" stroke-width="2.2"/>
+  <line x1="790" y1="216" x2="816" y2="236" stroke="#3fb950" stroke-width="2.2"/>
+  <line x1="766" y1="236" x2="816" y2="236" stroke="#3fb950" stroke-width="2.2"/>
+  <line x1="766" y1="236" x2="772" y2="292" stroke="#3fb950" stroke-width="2.2"/>
+  <line x1="816" y1="236" x2="818" y2="292" stroke="#3fb950" stroke-width="2.2"/>
+  <line x1="772" y1="292" x2="818" y2="292" stroke="#3fb950" stroke-width="2.2"/>
+  <circle cx="766" cy="236" r="4" fill="#e6edf3" stroke="#3fb950" stroke-width="1.5"/>
+  <circle cx="816" cy="236" r="4" fill="#e6edf3" stroke="#3fb950" stroke-width="1.5"/>
+  <circle cx="772" cy="292" r="4" fill="#e6edf3" stroke="#3fb950" stroke-width="1.5"/>
+  <circle cx="818" cy="292" r="4" fill="#e6edf3" stroke="#3fb950" stroke-width="1.5"/>
+
+  <!-- Highlighted True Geodesic RGB/Skin-Cloth Seam along touching gown & sleeve -->
+  <path d="M 755 258 L 750 278 M 725 308 C 742 324, 761 340, 763 357" fill="none" stroke="#d29922" stroke-width="2.8"/>
+
+  <!-- Callouts on Right Canvas (zero overlap with Subject A's hair/head!) -->
+  <rect x="512" y="124" width="124" height="34" rx="4" fill="#0d1117" fill-opacity="0.94" stroke="#58a6ff" stroke-width="1"/>
+  <text x="574" y="138" text-anchor="middle" fill="#58a6ff" font-family="-apple-system, BlinkMacSystemFont, 'Noto Sans CJK SC', 'Noto Sans CJK HK', 'Microsoft YaHei', sans-serif" font-size="10" font-weight="600">三级净化种子落点</text>
+  <text x="574" y="152" text-anchor="middle" fill="#8b949e" font-family="'JetBrains Mono', 'SFMono-Regular', Consolas, 'Liberation Mono', monospace" font-size="9.2">Face≥160 / Cov≥0.5</text>
+  <line x1="596" y1="158" x2="624" y2="184" stroke="#58a6ff" stroke-width="1.1"/>
+
+  <rect x="774" y="294" width="140" height="54" rx="4" fill="#0d1117" fill-opacity="0.94" stroke="#3fb950" stroke-width="1"/>
+  <text x="844" y="310" text-anchor="middle" fill="#3fb950" font-family="-apple-system, BlinkMacSystemFont, 'Noto Sans CJK SC', 'Noto Sans CJK HK', 'Microsoft YaHei', sans-serif" font-size="10" font-weight="600">色彩+肤衣梯度吸附边界</text>
+  <text x="844" y="325" text-anchor="middle" fill="#e6edf3" font-family="-apple-system, BlinkMacSystemFont, 'Noto Sans CJK SC', 'Noto Sans CJK HK', 'Microsoft YaHei', sans-serif" font-size="9.5">禁跨膝逆流爬升 (裕度 &lt; 120)</text>
+  <text x="844" y="340" text-anchor="middle" fill="#d29922" font-family="-apple-system, BlinkMacSystemFont, 'Noto Sans CJK SC', 'Noto Sans CJK HK', 'Microsoft YaHei', sans-serif" font-size="9.5">单侧 1 格 (~3px) 零凹陷交叠</text>
+  <line x1="774" y1="328" x2="758" y2="338" stroke="#d29922" stroke-width="1.2"/>
+
+  <!-- Right Explanation Footer -->
+  <rect x="504" y="390" width="418" height="72" rx="7" fill="#1f242d" stroke="#30363d" stroke-width="1"/>
+  <rect x="504" y="390" width="4" height="72" rx="2" fill="#3fb950"/>
+  <text x="518" y="410" fill="#e6edf3" font-family="-apple-system, BlinkMacSystemFont, 'Noto Sans CJK SC', 'Noto Sans CJK HK', 'Microsoft YaHei', sans-serif" font-size="11.5" font-weight="600">流形传播机制：8 邻域并行 Dijkstra + 有界测地让渡门控</text>
+  <text x="518" y="429" fill="#8b949e" font-family="-apple-system, BlinkMacSystemFont, 'Noto Sans CJK SC', 'Noto Sans CJK HK', 'Microsoft YaHei', sans-serif" font-size="10.5">• 背景空隙与对角夹断 (diag_pinch) 叠加 +2500 势垒，彻底封死隔空跳变</text>
+  <text x="518" y="447" fill="#8b949e" font-family="-apple-system, BlinkMacSystemFont, 'Noto Sans CJK SC', 'Noto Sans CJK HK', 'Microsoft YaHei', sans-serif" font-size="10.5">• 有向父子四肢链延展至衣袖末梢，色差/肤衣权重将分界线锚定于衣领裙边</text>
+
+  <!-- ==================== BOTTOM FORMULA & LEGEND BAR ==================== -->
+  <rect x="24" y="486" width="912" height="56" rx="9" fill="#161b22" stroke="#30363d" stroke-width="1.2"/>
+  <text x="40" y="509" fill="#58a6ff" font-family="-apple-system, BlinkMacSystemFont, 'Noto Sans CJK SC', 'Noto Sans CJK HK', 'Microsoft YaHei', sans-serif" font-size="11.5" font-weight="700">测地边转移代价：<tspan fill="#e6edf3" font-family="'JetBrains Mono', 'SFMono-Regular', Consolas, 'Liberation Mono', monospace" font-size="10.8" font-weight="400">c(u→v) = ℓ_uv · [1.0 + 10.0·‖I_u−I_v‖₂ + 2.5·|S_u−S_v| + 4.0·(1−U(v))]</tspan></text>
+  <text x="920" y="509" text-anchor="end" fill="#d29922" font-family="'JetBrains Mono', 'SFMono-Regular', Consolas, 'Liberation Mono', monospace" font-size="10.6">(若 U(v)&lt;0.20 或对角夹断则 c = 2500·ℓ_uv)</text>
+
+  <!-- Legend Chips -->
+  <circle cx="46" cy="528" r="4.5" fill="#58a6ff"/>
+  <text x="56" y="532" fill="#8b949e" font-family="-apple-system, BlinkMacSystemFont, 'Noto Sans CJK SC', 'Noto Sans CJK HK', 'Microsoft YaHei', sans-serif" font-size="10.8">主体 A 测地流形与净化骨架</text>
+  <circle cx="220" cy="528" r="4.5" fill="#3fb950"/>
+  <text x="230" y="532" fill="#8b949e" font-family="-apple-system, BlinkMacSystemFont, 'Noto Sans CJK SC', 'Noto Sans CJK HK', 'Microsoft YaHei', sans-serif" font-size="10.8">主体 B 测地流形与净化骨架</text>
+  <rect x="396" y="523" width="12" height="10" rx="2" fill="url(#bleed-hatch)" stroke="#e83e6b" stroke-width="1"/>
+  <text x="414" y="532" fill="#8b949e" font-family="-apple-system, BlinkMacSystemFont, 'Noto Sans CJK SC', 'Noto Sans CJK HK', 'Microsoft YaHei', sans-serif" font-size="10.8">欧氏误切串色区</text>
+  <rect x="524" y="523" width="12" height="10" rx="2" fill="url(#bg-gap-hatch)" stroke="#d29922" stroke-width="1"/>
+  <text x="542" y="532" fill="#8b949e" font-family="-apple-system, BlinkMacSystemFont, 'Noto Sans CJK SC', 'Noto Sans CJK HK', 'Microsoft YaHei', sans-serif" font-size="10.8">背景高势垒阻断带 (+2500)</text>
+  <line x1="704" y1="528" x2="722" y2="528" stroke="#d29922" stroke-width="2.6"/>
+  <text x="728" y="532" fill="#8b949e" font-family="-apple-system, BlinkMacSystemFont, 'Noto Sans CJK SC', 'Noto Sans CJK HK', 'Microsoft YaHei', sans-serif" font-size="10.8">色彩吸附边界 + 1 格无缝交叠</text>
+</svg>

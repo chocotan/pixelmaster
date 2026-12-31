@@ -1,0 +1,186 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 656" width="960" height="656">
+  <defs>
+    <linearGradient id="hdrGrad1" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#e83e6b" stop-opacity="0.18"/>
+      <stop offset="50%" stop-color="#58a6ff" stop-opacity="0.12"/>
+      <stop offset="100%" stop-color="#3fb950" stop-opacity="0.15"/>
+    </linearGradient>
+    <marker id="arrowBlue" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 0 1.5 L 8.5 5 L 0 8.5 z" fill="#58a6ff"/>
+    </marker>
+    <marker id="arrowGreen" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 0 1.5 L 8.5 5 L 0 8.5 z" fill="#3fb950"/>
+    </marker>
+    <marker id="arrowPink" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 0 1.5 L 8.5 5 L 0 8.5 z" fill="#e83e6b"/>
+    </marker>
+  </defs>
+  <rect width="960" height="656" rx="14" fill="#0d1117" stroke="#30363d" stroke-width="1.5"/>
+  <rect x="18" y="16" width="924" height="52" rx="10" fill="url(#hdrGrad1)" stroke="#30363d" stroke-width="1"/>
+  <text x="34" y="38" fill="#e6edf3" font-family="-apple-system, BlinkMacSystemFont, 'Noto Sans CJK SC', 'Noto Sans CJK HK', 'Microsoft YaHei', sans-serif" font-size="15.5" font-weight="700">48 GiB 九分区严格非借用持久化缓存 × 自适应显存协调器与零显存选片流水线</text>
+  <text x="34" y="57" fill="#8b949e" font-family="-apple-system, BlinkMacSystemFont, 'Noto Sans CJK SC', 'Noto Sans CJK HK', 'Microsoft YaHei', sans-serif" font-size="11.3">编译期常量断言总和 == 48.0 GiB (Non-Borrowing)  |  24 GiB SpoolBudget  |  6 / 12 / 24 GB 统一物理 GPU 账本  |  LIFO 视口优先胶片带</text>
+  <rect x="18" y="80" width="472" height="558" rx="10" fill="#161b22" stroke="#30363d" stroke-width="1"/>
+  <rect x="32" y="92" width="8" height="18" rx="3" fill="#58a6ff"/>
+  <text x="46" y="106" fill="#e6edf3" font-family="-apple-system, BlinkMacSystemFont, 'Noto Sans CJK SC', 'Noto Sans CJK HK', 'Microsoft YaHei', sans-serif" font-size="13.2" font-weight="700">48.0 GiB 九分区不互借磁盘缓存 (CachePartition)</text>
+  <rect x="384" y="91" width="92" height="20" rx="10" fill="#1f242d" stroke="#58a6ff" stroke-width="0.9"/>
+  <text x="430" y="105" text-anchor="middle" fill="#58a6ff" font-family="'JetBrains Mono', 'SFMono-Regular', Consolas, 'Liberation Mono', monospace" font-size="10.2" font-weight="700">Σ = 48.0 GiB</text>
+  <rect x="32.0" y="120" width="146.8" height="22" rx="3" fill="#58a6ff" fill-opacity="0.88"/>
+  <text x="106.0" y="135" text-anchor="middle" fill="#0d1117" font-family="'JetBrains Mono', 'SFMono-Regular', Consolas, 'Liberation Mono', monospace" font-size="9.8" font-weight="700">16G</text>
+  <rect x="180.0" y="120" width="146.8" height="22" rx="3" fill="#a371f7" fill-opacity="0.88"/>
+  <text x="254.0" y="135" text-anchor="middle" fill="#0d1117" font-family="'JetBrains Mono', 'SFMono-Regular', Consolas, 'Liberation Mono', monospace" font-size="9.8" font-weight="700">16G</text>
+  <rect x="328.0" y="120" width="54.3" height="22" rx="3" fill="#3fb950" fill-opacity="0.88"/>
+  <text x="355.8" y="135" text-anchor="middle" fill="#0d1117" font-family="'JetBrains Mono', 'SFMono-Regular', Consolas, 'Liberation Mono', monospace" font-size="9.8" font-weight="700">6G</text>
+  <rect x="383.5" y="120" width="26.6" height="22" rx="3" fill="#d29922" fill-opacity="0.88"/>
+  <text x="397.4" y="135" text-anchor="middle" fill="#0d1117" font-family="'JetBrains Mono', 'SFMono-Regular', Consolas, 'Liberation Mono', monospace" font-size="9.8" font-weight="700">3G</text>
+  <rect x="411.2" y="120" width="17.3" height="22" rx="3" fill="#388bfd" fill-opacity="0.88"/>
+  <text x="420.5" y="135" text-anchor="middle" fill="#0d1117" font-family="'JetBrains Mono', 'SFMono-Regular', Consolas, 'Liberation Mono', monospace" font-size="9.8" font-weight="700">2G</text>
+  <rect x="429.8" y="120" width="17.3" height="22" rx="3" fill="#e83e6b" fill-opacity="0.88"/>
+  <text x="439.0" y="135" text-anchor="middle" fill="#0d1117" font-family="'JetBrains Mono', 'SFMono-Regular', Consolas, 'Liberation Mono', monospace" font-size="9.8" font-weight="700">2G</text>
+  <rect x="448.2" y="120" width="17.3" height="22" rx="3" fill="#2ea043" fill-opacity="0.88"/>
+  <text x="457.5" y="135" text-anchor="middle" fill="#0d1117" font-family="'JetBrains Mono', 'SFMono-Regular', Consolas, 'Liberation Mono', monospace" font-size="9.8" font-weight="700">2G</text>
+  <rect x="466.8" y="120" width="3.4" height="22" rx="3" fill="#8b949e" fill-opacity="0.88"/>
+  <rect x="471.4" y="120" width="3.4" height="22" rx="3" fill="#6e7681" fill-opacity="0.88"/>
+  <rect x="32" y="152" width="444" height="34" rx="6" fill="#1f242d" stroke="#30363d" stroke-width="0.8"/>
+  <text x="39" y="166" fill="#e6edf3" font-family="'JetBrains Mono', 'SFMono-Regular', Consolas, 'Liberation Mono', monospace" font-size="9.8" font-weight="700">RawFixedDecode</text>
+  <text x="39" y="179" fill="#8b949e" font-family="'JetBrains Mono', 'SFMono-Regular', Consolas, 'Liberation Mono', monospace" font-size="9.0">/raw-decode</text>
+  <rect x="208" y="157" width="192.0" height="10" rx="3" fill="#0d1117" stroke="#30363d" stroke-width="0.6"/>
+  <rect x="208" y="157" width="192.0" height="10" rx="3" fill="#58a6ff"/>
+  <text x="468" y="166" text-anchor="end" fill="#58a6ff" font-family="'JetBrains Mono', 'SFMono-Regular', Consolas, 'Liberation Mono', monospace" font-size="10.2" font-weight="700">16 GiB</text>
+  <text x="208" y="180" fill="#8b949e" font-family="-apple-system, BlinkMacSystemFont, 'Noto Sans CJK SC', 'Noto Sans CJK HK', 'Microsoft YaHei', sans-serif" font-size="9.3">PMRAW01\0 剥离 1.0f16 Alpha 省 25%</text>
+  <rect x="32" y="191" width="444" height="34" rx="6" fill="#1f242d" stroke="#30363d" stroke-width="0.8"/>
+  <text x="39" y="205" fill="#e6edf3" font-family="'JetBrains Mono', 'SFMono-Regular', Consolas, 'Liberation Mono', monospace" font-size="9.8" font-weight="700">RequestCache</text>
+  <text x="39" y="218" fill="#8b949e" font-family="'JetBrains Mono', 'SFMono-Regular', Consolas, 'Liberation Mono', monospace" font-size="9.0">/retouch-results</text>
+  <rect x="208" y="196" width="192.0" height="10" rx="3" fill="#0d1117" stroke="#30363d" stroke-width="0.6"/>
+  <rect x="208" y="196" width="192.0" height="10" rx="3" fill="#a371f7"/>
+  <text x="468" y="205" text-anchor="end" fill="#a371f7" font-family="'JetBrains Mono', 'SFMono-Regular', Consolas, 'Liberation Mono', monospace" font-size="10.2" font-weight="700">16 GiB</text>
+  <text x="208" y="219" fill="#8b949e" font-family="-apple-system, BlinkMacSystemFont, 'Noto Sans CJK SC', 'Noto Sans CJK HK', 'Microsoft YaHei', sans-serif" font-size="9.3">仅定稿预览稀疏 ROI 增量 (草稿留 RAM)</text>
+  <rect x="32" y="230" width="444" height="34" rx="6" fill="#1f242d" stroke="#30363d" stroke-width="0.8"/>
+  <text x="39" y="244" fill="#e6edf3" font-family="'JetBrains Mono', 'SFMono-Regular', Consolas, 'Liberation Mono', monospace" font-size="9.8" font-weight="700">BaseCache</text>
+  <text x="39" y="257" fill="#8b949e" font-family="'JetBrains Mono', 'SFMono-Regular', Consolas, 'Liberation Mono', monospace" font-size="9.0">/ai/analysis</text>
+  <rect x="208" y="235" width="192.0" height="10" rx="3" fill="#0d1117" stroke="#30363d" stroke-width="0.6"/>
+  <rect x="208" y="235" width="72.0" height="10" rx="3" fill="#3fb950"/>
+  <text x="468" y="244" text-anchor="end" fill="#3fb950" font-family="'JetBrains Mono', 'SFMono-Regular', Consolas, 'Liberation Mono', monospace" font-size="10.2" font-weight="700">6 GiB</text>
+  <text x="208" y="258" fill="#8b949e" font-family="-apple-system, BlinkMacSystemFont, 'Noto Sans CJK SC', 'Noto Sans CJK HK', 'Microsoft YaHei', sans-serif" font-size="9.3">PMAIC12\0 人脸 / 194 点 / 语义分割 / 流场</text>
+  <rect x="32" y="269" width="444" height="34" rx="6" fill="#1f242d" stroke="#30363d" stroke-width="0.8"/>
+  <text x="39" y="283" fill="#e6edf3" font-family="'JetBrains Mono', 'SFMono-Regular', Consolas, 'Liberation Mono', monospace" font-size="9.8" font-weight="700">StagingReserve</text>
+  <text x="39" y="296" fill="#8b949e" font-family="'JetBrains Mono', 'SFMono-Regular', Consolas, 'Liberation Mono', monospace" font-size="9.0">/staging</text>
+  <rect x="208" y="274" width="192.0" height="10" rx="3" fill="#0d1117" stroke="#30363d" stroke-width="0.6"/>
+  <rect x="208" y="274" width="36.0" height="10" rx="3" fill="#d29922"/>
+  <text x="468" y="283" text-anchor="end" fill="#d29922" font-family="'JetBrains Mono', 'SFMono-Regular', Consolas, 'Liberation Mono', monospace" font-size="10.2" font-weight="700">3 GiB</text>
+  <text x="208" y="297" fill="#8b949e" font-family="-apple-system, BlinkMacSystemFont, 'Noto Sans CJK SC', 'Noto Sans CJK HK', 'Microsoft YaHei', sans-serif" font-size="9.3">PMCBLOB1 4 MiB zstd 原子发布暂存区</text>
+  <rect x="32" y="308" width="444" height="34" rx="6" fill="#1f242d" stroke="#30363d" stroke-width="0.8"/>
+  <text x="39" y="322" fill="#e6edf3" font-family="'JetBrains Mono', 'SFMono-Regular', Consolas, 'Liberation Mono', monospace" font-size="9.8" font-weight="700">OrtOptimizedGraph</text>
+  <text x="39" y="335" fill="#8b949e" font-family="'JetBrains Mono', 'SFMono-Regular', Consolas, 'Liberation Mono', monospace" font-size="9.0">/ai/optimized-retouch</text>
+  <rect x="208" y="313" width="192.0" height="10" rx="3" fill="#0d1117" stroke="#30363d" stroke-width="0.6"/>
+  <rect x="208" y="313" width="24.0" height="10" rx="3" fill="#388bfd"/>
+  <text x="468" y="322" text-anchor="end" fill="#388bfd" font-family="'JetBrains Mono', 'SFMono-Regular', Consolas, 'Liberation Mono', monospace" font-size="10.2" font-weight="700">2 GiB</text>
+  <text x="208" y="336" fill="#8b949e" font-family="-apple-system, BlinkMacSystemFont, 'Noto Sans CJK SC', 'Noto Sans CJK HK', 'Microsoft YaHei', sans-serif" font-size="9.3">ORT Level-3 编译图 (.ort 绑动态库指纹)</text>
+  <rect x="32" y="347" width="444" height="34" rx="6" fill="#241822" stroke="#e83e6b" stroke-width="1.2"/>
+  <text x="39" y="361" fill="#e6edf3" font-family="'JetBrains Mono', 'SFMono-Regular', Consolas, 'Liberation Mono', monospace" font-size="9.8" font-weight="700">OriginalPyramidAndThumbs</text>
+  <text x="39" y="374" fill="#8b949e" font-family="'JetBrains Mono', 'SFMono-Regular', Consolas, 'Liberation Mono', monospace" font-size="9.0">/original-pyramid</text>
+  <rect x="208" y="352" width="192.0" height="10" rx="3" fill="#0d1117" stroke="#30363d" stroke-width="0.6"/>
+  <rect x="208" y="352" width="24.0" height="10" rx="3" fill="#e83e6b"/>
+  <text x="468" y="361" text-anchor="end" fill="#e83e6b" font-family="'JetBrains Mono', 'SFMono-Regular', Consolas, 'Liberation Mono', monospace" font-size="10.2" font-weight="700">2 GiB</text>
+  <text x="208" y="375" fill="#8b949e" font-family="-apple-system, BlinkMacSystemFont, 'Noto Sans CJK SC', 'Noto Sans CJK HK', 'Microsoft YaHei', sans-serif" font-size="9.3">384px 缩略图 + 256..2048px 原图金字塔</text>
+  <rect x="32" y="386" width="444" height="34" rx="6" fill="#1f242d" stroke="#30363d" stroke-width="0.8"/>
+  <text x="39" y="400" fill="#e6edf3" font-family="'JetBrains Mono', 'SFMono-Regular', Consolas, 'Liberation Mono', monospace" font-size="9.8" font-weight="700">EffectPyramidAndSnapshots</text>
+  <text x="39" y="413" fill="#8b949e" font-family="'JetBrains Mono', 'SFMono-Regular', Consolas, 'Liberation Mono', monospace" font-size="9.0">/effect-pyramid</text>
+  <rect x="208" y="391" width="192.0" height="10" rx="3" fill="#0d1117" stroke="#30363d" stroke-width="0.6"/>
+  <rect x="208" y="391" width="24.0" height="10" rx="3" fill="#2ea043"/>
+  <text x="468" y="400" text-anchor="end" fill="#2ea043" font-family="'JetBrains Mono', 'SFMono-Regular', Consolas, 'Liberation Mono', monospace" font-size="10.2" font-weight="700">2 GiB</text>
+  <text x="208" y="414" fill="#8b949e" font-family="-apple-system, BlinkMacSystemFont, 'Noto Sans CJK SC', 'Noto Sans CJK HK', 'Microsoft YaHei', sans-serif" font-size="9.3">L2/L3 定稿效果金字塔 (256..2048px)</text>
+  <rect x="32" y="425" width="444" height="34" rx="6" fill="#1f242d" stroke="#30363d" stroke-width="0.8"/>
+  <text x="39" y="439" fill="#e6edf3" font-family="'JetBrains Mono', 'SFMono-Regular', Consolas, 'Liberation Mono', monospace" font-size="9.8" font-weight="700">WgpuPipelineCache</text>
+  <text x="39" y="452" fill="#8b949e" font-family="'JetBrains Mono', 'SFMono-Regular', Consolas, 'Liberation Mono', monospace" font-size="9.0">/gpu</text>
+  <rect x="208" y="430" width="192.0" height="10" rx="3" fill="#0d1117" stroke="#30363d" stroke-width="0.6"/>
+  <rect x="208" y="430" width="6.0" height="10" rx="3" fill="#8b949e"/>
+  <text x="468" y="439" text-anchor="end" fill="#8b949e" font-family="'JetBrains Mono', 'SFMono-Regular', Consolas, 'Liberation Mono', monospace" font-size="10.2" font-weight="700">0.5 GiB</text>
+  <text x="208" y="453" fill="#8b949e" font-family="-apple-system, BlinkMacSystemFont, 'Noto Sans CJK SC', 'Noto Sans CJK HK', 'Microsoft YaHei', sans-serif" font-size="9.3">PMWGPUP1 着色器管线缓存 (≤128 MiB/槽)</text>
+  <rect x="32" y="464" width="444" height="34" rx="6" fill="#1f242d" stroke="#30363d" stroke-width="0.8"/>
+  <text x="39" y="478" fill="#e6edf3" font-family="'JetBrains Mono', 'SFMono-Regular', Consolas, 'Liberation Mono', monospace" font-size="9.8" font-weight="700">IndexAndControl</text>
+  <text x="39" y="491" fill="#8b949e" font-family="'JetBrains Mono', 'SFMono-Regular', Consolas, 'Liberation Mono', monospace" font-size="9.0">/index</text>
+  <rect x="208" y="469" width="192.0" height="10" rx="3" fill="#0d1117" stroke="#30363d" stroke-width="0.6"/>
+  <rect x="208" y="469" width="6.0" height="10" rx="3" fill="#8b949e"/>
+  <text x="468" y="478" text-anchor="end" fill="#8b949e" font-family="'JetBrains Mono', 'SFMono-Regular', Consolas, 'Liberation Mono', monospace" font-size="10.2" font-weight="700">0.5 GiB</text>
+  <text x="208" y="492" fill="#8b949e" font-family="-apple-system, BlinkMacSystemFont, 'Noto Sans CJK SC', 'Noto Sans CJK HK', 'Microsoft YaHei', sans-serif" font-size="9.3">SQLite WAL 索引 + publication.lock + flock</text>
+  <rect x="32" y="508" width="444" height="116" rx="8" fill="#121820" stroke="#e83e6b" stroke-width="1.1" stroke-dasharray="4 2"/>
+  <text x="42" y="527" fill="#e83e6b" font-family="-apple-system, BlinkMacSystemFont, 'Noto Sans CJK SC', 'Noto Sans CJK HK', 'Microsoft YaHei', sans-serif" font-size="11.0" font-weight="700">非借用隔离防火墙：狂滚 5,000 张缩略图绝不挤出精修与 RAW 缓存</text>
+  <text x="42" y="546" fill="#e6edf3" font-family="-apple-system, BlinkMacSystemFont, 'Noto Sans CJK SC', 'Noto Sans CJK HK', 'Microsoft YaHei', sans-serif" font-size="9.6">• 淘汰严格限定 WHERE partition = ?1，5,000 张缩略图仅在 2 GiB 分区内自循环；</text>
+  <text x="42" y="563" fill="#e6edf3" font-family="-apple-system, BlinkMacSystemFont, 'Noto Sans CJK SC', 'Noto Sans CJK HK', 'Microsoft YaHei', sans-serif" font-size="9.6">• RawFixedDecode (16G) / RequestCache (16G) / BaseCache (6G) 零驱逐、零穿透；</text>
+  <text x="42" y="580" fill="#3fb950" font-family="-apple-system, BlinkMacSystemFont, 'Noto Sans CJK SC', 'Noto Sans CJK HK', 'Microsoft YaHei', sans-serif" font-size="9.6">• PMRAW01\0 剥离恒定 1.0f16 Alpha：8 B/px → 6 B/px，立省 25% 磁盘与带宽；</text>
+  <text x="42" y="597" fill="#8b949e" font-family="-apple-system, BlinkMacSystemFont, 'Noto Sans CJK SC', 'Noto Sans CJK HK', 'Microsoft YaHei', sans-serif" font-size="9.4">• 联动：24 GiB SpoolBudget + 卷底线 max(8G, min(64G, 5%)) + OS flock 防误删。</text>
+  <text x="42" y="614" fill="#8b949e" font-family="'JetBrains Mono', 'SFMono-Regular', Consolas, 'Liberation Mono', monospace" font-size="8.7">PinLevel: Normal(0) &lt; SoftProject(1) &lt; SoftBatch(2) &lt; HardPinned(永不驱逐)</text>
+  <rect x="502" y="80" width="440" height="214" rx="10" fill="#161b22" stroke="#30363d" stroke-width="1"/>
+  <rect x="516" y="92" width="8" height="18" rx="3" fill="#a371f7"/>
+  <text x="530" y="106" fill="#e6edf3" font-family="-apple-system, BlinkMacSystemFont, 'Noto Sans CJK SC', 'Noto Sans CJK HK', 'Microsoft YaHei', sans-serif" font-size="12.6" font-weight="700">自适应 6 / 12 / 24 GB 显存协调器 (GlobalGpuBudgetCoordinator)</text>
+  <text x="516" y="124" fill="#8b949e" font-family="-apple-system, BlinkMacSystemFont, 'Noto Sans CJK SC', 'Noto Sans CJK HK', 'Microsoft YaHei', sans-serif" font-size="9.9">NVML / 统一内存探针 + 物理 UUID 合并 wgpu 与 ORT 账本 | 预留 = peak × 1.25 + 256M</text>
+  <rect x="516" y="134" width="412" height="35" rx="6" fill="#1f242d" stroke="#d29922" stroke-width="0.9"/>
+  <rect x="516" y="134" width="5" height="35" rx="2" fill="#d29922"/>
+  <text x="527" y="148" fill="#d29922" font-family="-apple-system, BlinkMacSystemFont, 'Noto Sans CJK SC', 'Noto Sans CJK HK', 'Microsoft YaHei', sans-serif" font-size="10.5" font-weight="700">6–8 GB 甜点卡</text>
+  <text x="527" y="162" fill="#8b949e" font-family="'JetBrains Mono', 'SFMono-Regular', Consolas, 'Liberation Mono', monospace" font-size="8.9">tier_8gb + LowVram6GB</text>
+  <text x="694" y="148" fill="#e6edf3" font-family="'JetBrains Mono', 'SFMono-Regular', Consolas, 'Liberation Mono', monospace" font-size="9.3">app_cap 3.5–4.0G | ORT ≤2.0G | 底线 512M</text>
+  <text x="694" y="162" fill="#8b949e" font-family="-apple-system, BlinkMacSystemFont, 'Noto Sans CJK SC', 'Noto Sans CJK HK', 'Microsoft YaHei', sans-serif" font-size="9.4">并发 4 | 常驻 8 / 切图 4 / L2=2</text>
+  <rect x="516" y="174" width="412" height="35" rx="6" fill="#1f242d" stroke="#58a6ff" stroke-width="0.9"/>
+  <rect x="516" y="174" width="5" height="35" rx="2" fill="#58a6ff"/>
+  <text x="527" y="188" fill="#58a6ff" font-family="-apple-system, BlinkMacSystemFont, 'Noto Sans CJK SC', 'Noto Sans CJK HK', 'Microsoft YaHei', sans-serif" font-size="10.5" font-weight="700">12–16 GB 主流卡</text>
+  <text x="527" y="202" fill="#8b949e" font-family="'JetBrains Mono', 'SFMono-Regular', Consolas, 'Liberation Mono', monospace" font-size="8.9">tier_12gb/16gb + Std12GB</text>
+  <text x="694" y="188" fill="#e6edf3" font-family="'JetBrains Mono', 'SFMono-Regular', Consolas, 'Liberation Mono', monospace" font-size="9.3">app_cap 4.5–5.0G | ORT ≤2.5G | 底线 768M</text>
+  <text x="694" y="202" fill="#8b949e" font-family="-apple-system, BlinkMacSystemFont, 'Noto Sans CJK SC', 'Noto Sans CJK HK', 'Microsoft YaHei', sans-serif" font-size="9.4">并发 5 | 常驻 22 / 切图 12 / L2=4</text>
+  <rect x="516" y="214" width="412" height="35" rx="6" fill="#1f242d" stroke="#3fb950" stroke-width="0.9"/>
+  <rect x="516" y="214" width="5" height="35" rx="2" fill="#3fb950"/>
+  <text x="527" y="228" fill="#3fb950" font-family="-apple-system, BlinkMacSystemFont, 'Noto Sans CJK SC', 'Noto Sans CJK HK', 'Microsoft YaHei', sans-serif" font-size="10.5" font-weight="700">24 GB 工作站卡</text>
+  <text x="527" y="242" fill="#8b949e" font-family="'JetBrains Mono', 'SFMono-Regular', Consolas, 'Liberation Mono', monospace" font-size="8.9">tier_24gb + HighVram24GB</text>
+  <text x="694" y="228" fill="#e6edf3" font-family="'JetBrains Mono', 'SFMono-Regular', Consolas, 'Liberation Mono', monospace" font-size="9.3">app_cap 6.0 GiB  | ORT ≤3.0G | 底线 1024M</text>
+  <text x="694" y="242" fill="#8b949e" font-family="-apple-system, BlinkMacSystemFont, 'Noto Sans CJK SC', 'Noto Sans CJK HK', 'Microsoft YaHei', sans-serif" font-size="9.4">并发 6 | 常驻 32 / 切图 20 / L2=6</text>
+  <rect x="516" y="258" width="412" height="25" rx="5" fill="#121820" stroke="#30363d" stroke-width="0.8"/>
+  <text x="722" y="274" text-anchor="middle" fill="#a371f7" font-family="-apple-system, BlinkMacSystemFont, 'Noto Sans CJK SC', 'Noto Sans CJK HK', 'Microsoft YaHei', sans-serif" font-size="9.4" font-weight="600">压力防线：16 轮 LRU 回收 → DegradeToCpu → 导出瓦片 2048→256px + 30s 空闲修剪</text>
+  <rect x="502" y="306" width="440" height="162" rx="10" fill="#161b22" stroke="#30363d" stroke-width="1"/>
+  <rect x="516" y="318" width="8" height="18" rx="3" fill="#e83e6b"/>
+  <text x="530" y="332" fill="#e6edf3" font-family="-apple-system, BlinkMacSystemFont, 'Noto Sans CJK SC', 'Noto Sans CJK HK', 'Microsoft YaHei', sans-serif" font-size="13.0" font-weight="700">4 线程 LIFO ThumbPool (容量 64) 与视口优先极速胶片带</text>
+  <rect x="516" y="348" width="100" height="48" rx="6" fill="#1f242d" stroke="#8b949e" stroke-width="0.9" stroke-dasharray="3 2"/>
+  <text x="566" y="367" text-anchor="middle" fill="#8b949e" font-family="'JetBrains Mono', 'SFMono-Regular', Consolas, 'Liberation Mono', monospace" font-size="9.4" font-weight="700">pop_front()</text>
+  <text x="566" y="384" text-anchor="middle" fill="#8b949e" font-family="-apple-system, BlinkMacSystemFont, 'Noto Sans CJK SC', 'Noto Sans CJK HK', 'Microsoft YaHei', sans-serif" font-size="9.3">满 64 丢弃滑过帧</text>
+  <line x1="638" y1="372" x2="620" y2="372" stroke="#e83e6b" stroke-width="1.5" marker-end="url(#arrowPink)"/>
+  <rect x="640" y="348" width="154" height="48" rx="6" fill="#241822" stroke="#e83e6b" stroke-width="1.2"/>
+  <text x="717" y="365" text-anchor="middle" fill="#e6edf3" font-family="'JetBrains Mono', 'SFMono-Regular', Consolas, 'Liberation Mono', monospace" font-size="10.0" font-weight="700">VecDeque (Cap = 64)</text>
+  <rect x="650" y="373" width="20" height="15" rx="2.5" fill="#30363d"/>
+  <text x="660.0" y="384" text-anchor="middle" fill="#8b949e" font-family="-apple-system, BlinkMacSystemFont, 'Noto Sans CJK SC', 'Noto Sans CJK HK', 'Microsoft YaHei', sans-serif" font-size="8.2" font-weight="700">旧</text>
+  <rect x="673" y="373" width="18" height="15" rx="2.5" fill="#30363d"/>
+  <rect x="694" y="373" width="18" height="15" rx="2.5" fill="#6e5620"/>
+  <rect x="715" y="373" width="18" height="15" rx="2.5" fill="#d29922"/>
+  <rect x="736" y="373" width="18" height="15" rx="2.5" fill="#c93b63"/>
+  <rect x="757" y="373" width="28" height="15" rx="2.5" fill="#e83e6b"/>
+  <text x="771.0" y="384" text-anchor="middle" fill="#ffffff" font-family="-apple-system, BlinkMacSystemFont, 'Noto Sans CJK SC', 'Noto Sans CJK HK', 'Microsoft YaHei', sans-serif" font-size="8.2" font-weight="700">视口</text>
+  <line x1="796" y1="363" x2="816" y2="363" stroke="#3fb950" stroke-width="1.5" marker-end="url(#arrowGreen)"/>
+  <line x1="816" y1="382" x2="798" y2="382" stroke="#58a6ff" stroke-width="1.5" marker-end="url(#arrowBlue)"/>
+  <rect x="818" y="348" width="110" height="48" rx="6" fill="#1f242d" stroke="#3fb950" stroke-width="1.1"/>
+  <text x="873" y="366" text-anchor="middle" fill="#3fb950" font-family="'JetBrains Mono', 'SFMono-Regular', Consolas, 'Liberation Mono', monospace" font-size="9.4" font-weight="700">pop_back (LIFO)</text>
+  <text x="873" y="383" text-anchor="middle" fill="#e6edf3" font-family="-apple-system, BlinkMacSystemFont, 'Noto Sans CJK SC', 'Noto Sans CJK HK', 'Microsoft YaHei', sans-serif" font-size="9.3">4 线程优先解当前屏</text>
+  <rect x="516" y="407" width="200" height="48" rx="6" fill="#1f242d" stroke="#30363d" stroke-width="0.9"/>
+  <text x="526" y="425" fill="#58a6ff" font-family="-apple-system, BlinkMacSystemFont, 'Noto Sans CJK SC', 'Noto Sans CJK HK', 'Microsoft YaHei', sans-serif" font-size="10.0" font-weight="700">双水位 GPU 纹理 LRU</text>
+  <text x="526" y="443" fill="#8b949e" font-family="'JetBrains Mono', 'SFMono-Regular', Consolas, 'Liberation Mono', monospace" font-size="9.2">1024 上限 → 批量裁至 896 张</text>
+  <rect x="726" y="407" width="202" height="48" rx="6" fill="#1f242d" stroke="#30363d" stroke-width="0.9"/>
+  <text x="736" y="425" fill="#d29922" font-family="-apple-system, BlinkMacSystemFont, 'Noto Sans CJK SC', 'Noto Sans CJK HK', 'Microsoft YaHei', sans-serif" font-size="10.0" font-weight="700">邻片预取与 SingleFlight 提权</text>
+  <text x="736" y="443" fill="#8b949e" font-family="-apple-system, BlinkMacSystemFont, 'Noto Sans CJK SC', 'Noto Sans CJK HK', 'Microsoft YaHei', sans-serif" font-size="9.2">±4 高优 / ±15 窗口 | 点击零重解</text>
+  <rect x="502" y="480" width="440" height="158" rx="10" fill="#161b22" stroke="#30363d" stroke-width="1"/>
+  <rect x="516" y="492" width="8" height="18" rx="3" fill="#3fb950"/>
+  <text x="530" y="506" fill="#e6edf3" font-family="-apple-system, BlinkMacSystemFont, 'Noto Sans CJK SC', 'Noto Sans CJK HK', 'Microsoft YaHei', sans-serif" font-size="13.0" font-weight="700">离线 AI 智能选片流水线 (pm-culling-v1)</text>
+  <rect x="826" y="491" width="102" height="20" rx="10" fill="#12261e" stroke="#3fb950" stroke-width="1"/>
+  <text x="877" y="505" text-anchor="middle" fill="#3fb950" font-family="'JetBrains Mono', 'SFMono-Regular', Consolas, 'Liberation Mono', monospace" font-size="10.0" font-weight="700">0 MB GPU VRAM</text>
+  <rect x="516" y="522" width="124" height="62" rx="6" fill="#1f242d" stroke="#30363d" stroke-width="0.9"/>
+  <text x="578" y="539" text-anchor="middle" fill="#58a6ff" font-family="-apple-system, BlinkMacSystemFont, 'Noto Sans CJK SC', 'Noto Sans CJK HK', 'Microsoft YaHei', sans-serif" font-size="10.0" font-weight="700">1. 内嵌预览直提</text>
+  <text x="578" y="556" text-anchor="middle" fill="#e6edf3" font-family="'JetBrains Mono', 'SFMono-Regular', Consolas, 'Liberation Mono', monospace" font-size="9.0">LibRaw 1280px JPEG</text>
+  <text x="578" y="572" text-anchor="middle" fill="#8b949e" font-family="-apple-system, BlinkMacSystemFont, 'Noto Sans CJK SC', 'Noto Sans CJK HK', 'Microsoft YaHei', sans-serif" font-size="9.0">免除全图 RAW 解拜耳</text>
+  <line x1="642" y1="553" x2="656" y2="553" stroke="#58a6ff" stroke-width="1.4" marker-end="url(#arrowBlue)"/>
+  <rect x="658" y="522" width="132" height="62" rx="6" fill="#1f242d" stroke="#3fb950" stroke-width="0.9"/>
+  <text x="724" y="539" text-anchor="middle" fill="#3fb950" font-family="-apple-system, BlinkMacSystemFont, 'Noto Sans CJK SC', 'Noto Sans CJK HK', 'Microsoft YaHei', sans-serif" font-size="10.0" font-weight="700">2. 纯 CPU 并发推理</text>
+  <text x="724" y="556" text-anchor="middle" fill="#e6edf3" font-family="'JetBrains Mono', 'SFMono-Regular', Consolas, 'Liberation Mono', monospace" font-size="8.9">SCRFD + LM142 (2..4核)</text>
+  <text x="724" y="572" text-anchor="middle" fill="#8b949e" font-family="-apple-system, BlinkMacSystemFont, 'Noto Sans CJK SC', 'Noto Sans CJK HK', 'Microsoft YaHei', sans-serif" font-size="9.0">法向 EAR + 眼/AF 锐度</text>
+  <line x1="792" y1="553" x2="806" y2="553" stroke="#3fb950" stroke-width="1.4" marker-end="url(#arrowGreen)"/>
+  <rect x="808" y="522" width="120" height="62" rx="6" fill="#1f242d" stroke="#d29922" stroke-width="0.9"/>
+  <text x="868" y="539" text-anchor="middle" fill="#d29922" font-family="-apple-system, BlinkMacSystemFont, 'Noto Sans CJK SC', 'Noto Sans CJK HK', 'Microsoft YaHei', sans-serif" font-size="10.0" font-weight="700">3. 双门控连拍择优</text>
+  <text x="868" y="556" text-anchor="middle" fill="#e6edf3" font-family="'JetBrains Mono', 'SFMono-Regular', Consolas, 'Liberation Mono', monospace" font-size="8.9">EXIF Δt + dHash/HSV</text>
+  <text x="868" y="572" text-anchor="middle" fill="#8b949e" font-family="-apple-system, BlinkMacSystemFont, 'Noto Sans CJK SC', 'Noto Sans CJK HK', 'Microsoft YaHei', sans-serif" font-size="9.0">睁眼 ≫ 锐度 → Pick</text>
+  <text x="516" y="605" fill="#8b949e" font-family="-apple-system, BlinkMacSystemFont, 'Noto Sans CJK SC', 'Noto Sans CJK HK', 'Microsoft YaHei', sans-serif" font-size="9.5">• 后台批量筛片全程零 GPU 显存占用，前台 4K/5K wgpu 调色与精修保持满帧零抖动；</text>
+  <text x="516" y="624" fill="#8b949e" font-family="-apple-system, BlinkMacSystemFont, 'Noto Sans CJK SC', 'Noto Sans CJK HK', 'Microsoft YaHei', sans-serif" font-size="9.5">• 单图指标按文件指纹原子持久化至 culling_v1/*.json，二次打开工程毫秒级瞬时命中。</text>
+</svg>
