@@ -72,20 +72,20 @@ PixelMaster Studio 首先是一套面向真实拍摄工作流的无损 RAW 暗�
 <tr>
 <td width="50%" valign="top">
 
-### ☀️ 光影与影调
-**曝光、对比度、高光、阴影、白色、黑色**、实时直方图、区域曲线与 RGB/分通道点曲线。支持 **LibRaw** 主流相机 RAW 场景线性解码、自定义 **`.dcp`** 相机配置文件与 **HDR EXR** 高动态输出。
+### ☀️ 光影与双引擎 RAW 解码
+**曝光、对比度、高光、阴影、白色、黑色**、实时直方图、区域曲线与 RGB/分通道点曲线。**LibRaw + Rawler** 双解码引擎覆盖主流 Bayer RAW、富士 X-Trans、Apple ProRAW JPEG-XL DNG、LinearRaw 与 DNG Stage-2 `OpcodeList2/GainMap`，支持自定义 **`.dcp`** 相机配置、**Lightroom `.xmp` 预设导入**与 **HDR EXR** 高动态输出。
 
-### 🎨 色彩与本地 AI 追色
-白平衡吸管、**8 色 HSL 混色器**、**三轮色彩分级**、**点颜色**局部微调与黑白混合；内置**离线空间语义 AI 追色**，一键学习任意参考图色调风格，自参照严格零漂移。
+### 🎨 色彩、AI 追色与 3D 打光
+Ohno 黑体白平衡与吸管、**8 色 HSL 混色器**、**三轮色彩分级**、**点颜色**微调与黑白混合；内置**离线空间语义 AI 追色**（自参照严格零漂移）与 **3D 法线人像重打光**，自由塑造主光、补光与轮廓光氛围。
 
 </td>
 <td width="50%" valign="top">
 
-### ✨ 光学矫正与 AI RAW 降噪
-集成 **Lensfun** 镜头畸变与暗角配置文件、自动水平与透视裁剪，并在线性管线中直接支持 **RawNIND** Bayer RAW 神经网络降噪。
+### ✨ 物理光学、X-Trans/Bayer AI 降噪与 2.5D 虚化
+集成 **Lensfun** 镜头畸变/暗角矫正、无档案镜头**自动横向色差拟合**、自动水平与透视裁剪；支持 **RawNIND** Bayer RAW 降噪与**富士 X-Trans 联合 AI 去马赛克降噪**，以及基于单目深度的 **GPU 2.5D 光学镜头虚化**。
 
-### ⚡ 为大批量选片与出图而生
-原生 **`.pmn`** 多图工程、**5,000+ 张级**胶片带高速看图选片与评星筛选、跨照片参数同步（`Ctrl+Shift+S`），以及非阻塞多线程批量导出（**JPEG / PNG / TIFF / HDR EXR**）。
+### ⚡ 5K 极速选片、批导出与无头 CLI
+原生 **`.pmn`** 多图工程、**5,000+ 张级**胶片带高速看图选片与离线 AI 质量筛选、跨照片参数同步（`Ctrl+Shift+S`）、6 GB 显存即可稳定导出亿像素成片的多线程批量导出（支持 Display P3 / Adobe RGB / 目标体积上限 / 画框水印），并提供 **`pm-cli` 无头命令行工具**。
 
 </td>
 </tr>
@@ -258,6 +258,14 @@ cargo run --release --locked --features local-retouch
 cargo run --release --locked -- /path/to/photos
 cargo run --release --locked -- '/path/to/项目.pmn'
 
+# 使用无头 CLI 查看元数据、单张渲染或批量套用 .xmp 预设导出
+cargo run --release --locked -p pm-cli -- info photo.arw
+cargo run --release --locked -p pm-cli -- render photo.arw -o out.jpg --color-space p3 --max-kb 2048
+cargo run --release --locked -p pm-cli -- batch ./raws ./exports --preset film.xmp
+
+# 运行工作区单向依赖、管线缓存、双语翻译与着色器基线门禁
+cargo run -p xtask -- baseline-run
+
 # 校验发布模型清单与 SHA-256 锁定
 python3 scripts/fetch-release-models.py --dry-run
 
@@ -316,28 +324,38 @@ models/
 <details>
 <summary><strong>工作区架构与模型训练文档</strong></summary>
 
-### 原生 Rust 工作区（8 个核心 Crate）
+### 原生 Rust 工作区（10 个 Crate）
 
 ```text
-  RAW / Image / .pmn
+  RAW / Image / .pmn / .xmp
          │
          ▼
-  pm-domain · pm-engine · pm-cache    ── LibRaw 解码、DCP 色彩、工程与持久化缓存
+  pm-domain · pm-engine · pm-cache    ── 双引擎 RAW 解码、DCP/XMP/光学模型、工程与 9 分区缓存
          │
          ▼
-  pm-render-contract · pm-gpu-engine  ── 单源 WGSL ABI 契约、wgpu 实时视口与分块导出
+  pm-render-contract · pm-gpu-engine  ── 单源 WGSL ABI、零回读 Direct-GPU 视口、2.5D 虚化/打光与分块导出
          │
          ▼
-  pm-ai                               ── ONNX Runtime 推理池、多模型语义分析与形变求解
+  pm-ai                               ── ONNX Runtime 推理池、多模态语义分析、AI 降噪与形变求解
          │
          ▼
-  pm-sdk                              ── 无 GUI 依赖的无头照片会话、精修与管线编排
+  pm-sdk                              ── 无 GUI 依赖的无头照片会话、57 阶段精修与导出编排
          │
-         ▼
-  pm-desktop                          ── 原生 egui / winit 跨平台暗室工作台
+     ┌───┴────┐
+     ▼        ▼
+  pm-desktop  pm-cli                  ── 原生 egui/winit 暗室工作台 & 无头批处理 CLI（xtask 负责架构与质量门禁）
 ```
 
-- **公开技术文档**：[`docs/README.md`](docs/README.md)（[工作区与 GPU 架构](docs/technical/architecture.md) · [推理管线设计](docs/technical/inference-pipeline.md) · [模型训练算法](docs/technical/model-training.md) · [照片会话与工具接入](docs/technical/ui-sessions.md) · [功能验收与 RAW 时序基准](docs/technical/phase-one.md)）。
+- **九大技术白皮书（[`docs/README.md`](docs/README.md)）**：
+  1. [系统总架构、单源 WGSL ABI 与无头会话引擎](docs/technical/architecture.md)
+  2. [双引擎场景线性 RAW、X-Trans/Bayer AI 降噪与色彩光学](docs/technical/raw-and-color-science.md)
+  3. [零回读 Direct-GPU 渲染、L3 增量传递、2.5D 特效与亿像素导出](docs/technical/gpu-rendering-and-export.md)
+  4. [多人检测配准、512px 测地归属切分与全场景语义蒙版](docs/technical/multi-person-and-masking.md)
+  5. [57 阶段本地 AI 人像精修 DAG、双网协同与高低频肤质引擎](docs/technical/portrait-retouch-engine.md)
+  6. [神经位移场、全身比例求解与无折叠雅可比实时 GPU 液化](docs/technical/geometric-sculpting-and-liquify.md)
+  7. [SAM 2 + LaMa 交互式智能消除、深度辅助祛路人与无缝泊松修复](docs/technical/smart-removal-and-healing.md)
+  8. [自适应显存分级治理、48 GiB 九分区缓存、5K 选片与 `.pmn` 容器](docs/technical/caching-vram-and-culling.md)
+  9. [模型训练算法、抗弱正例塌缩损失体系与双层闭环验收](docs/technical/model-training.md)
 - **模型合同与公开训练指引**：[`ml/README.md`](ml/README.md) 与 [`ml/models/`](ml/models/)；项目目录规范见 [`AGENTS.md`](AGENTS.md)。本源码仓库不包含原始图片、私有标注或模型权重。
 - **官方网站源码**：[`website/`](website/index.html)（推送 `main` 时自动部署至 [pixmaster.art](https://pixmaster.art/)）。
 
